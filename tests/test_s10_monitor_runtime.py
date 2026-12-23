@@ -132,7 +132,7 @@ def test_pro_entrypoint_and_build_inputs_are_complete(pro_bundle, pro_entrypoint
     manifest = yaml.safe_load((SOURCE / 'driver.yaml').read_text())
     cards = {c['name']: c['type'] for c in manifest['cards']}
     tools = {t['name']: t['type'] for t in pro_bundle.bundle.get_all_tools()}
-    assert tools == {**cards, 'odom': 'sensor'}
+    assert tools == cards
     for line in (SOURCE / 'Dockerfile').read_text().splitlines():
         if line.startswith('COPY ') and '--from=' not in line:
             for name in line.split()[1:-1]:

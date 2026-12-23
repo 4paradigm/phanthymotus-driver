@@ -71,7 +71,8 @@ class CoreBridge:
             raise ValueError(f"bridge lane {lane!r} was created with different queue settings")
         return _BridgePublisher(self, lane, topic, msg_type, serialize_message)
 
-    def publish(self, lane, topic, msg_type, serialize_message, message):
+    def publish(self, lane, topic, msg_type, serialize_message, message) -> bool:
+        """Report local queue acceptance. DDS delivery happens in a separate process."""
         try:
             item = (topic, _TYPE_NAMES[msg_type.__name__], serialize_message(message))
             process = self._processes.get(lane)
@@ -89,11 +90,9 @@ class CoreBridge:
                     accepted = False
                 if not accepted:
                     self._dropped[lane] += 1
-                    if not self._latest_only[lane]:
-                        return False
+                    return False
             self._counts[lane] += 1
-            if not self._latest_only[lane]:
-                return True
+            return True
         except Exception as exc:
             self._errors[lane] = self._errors.get(lane, 0) + 1
             count = self._errors[lane]
@@ -101,8 +100,7 @@ class CoreBridge:
             if count == 1 or count % 100 == 0:
                 print(f"[dds-bridge] enqueue failed lane={lane} topic={_safe_topic(topic)} "
                       f"count={count}: {exc!r}", flush=True)
-            if not self._latest_only.get(lane, True):
-                return False
+            return False
 
     def _restart_lane(self, lane):
         with self._lock:

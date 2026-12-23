@@ -468,7 +468,8 @@ def test_robot_ros_samples_are_forwarded_to_agent_core(s10_ros, monkeypatch):
     loco_definition = next(card for card in state_card.get_tools() if card["name"] == "loco_state")
     assert loco_definition["topic_out"] == [{"topic": "/robot/loco_state", "format": "data/json"}]
     odom_definition = next(card for card in state_card.get_tools() if card["name"] == "odom")
-    assert odom_definition["topic_out"] == [nodes.topics["odom"]]
+    assert odom_definition["topic_out"] == [
+        nodes.topics["odom"], {"topic": "/robot/state/odometry", "format": "data/json"}]
 
     # An unsynchronized robot clock uses the receipt of each new MotionInfo.
     # Navi can use these sample times without a separate component timestamp.
@@ -701,6 +702,7 @@ def test_camera_ros_topics_are_not_subscribed(monkeypatch):
     sensor_msg.PointCloud2 = type("PointCloud2", (), {})
     monkeypatch.setitem(__import__("sys").modules, "sensor_msgs.msg", sensor_msg)
     nodes = device.S10Nodes.__new__(device.S10Nodes)
+    nodes.publishers = {}
     subscriptions = []
     nodes.robot = SimpleNamespace(
         get_topic_names_and_types=lambda: [

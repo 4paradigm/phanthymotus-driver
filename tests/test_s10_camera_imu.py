@@ -140,6 +140,46 @@ def test_full_rate_imu_order_and_outage_recovery(pro_bundle, monkeypatch):
     assert p["gyro_frame_id"] == "base_link"
 
 
+@pytest.mark.parametrize("missing", [None, "orientation", "angular_velocity", "linear_acceleration"])
+def test_odom_uses_body_measurement_between_imu_previews(pro_bundle, monkeypatch, missing):
+    nodes = pro_bundle.nodes
+    now = 0
+    monkeypatch.setattr(pro_bundle.device.time, "monotonic_ns", lambda: now)
+    monkeypatch.setattr(pro_bundle.device.time, "monotonic", lambda: now / 1e9)
+    monkeypatch.setattr(pro_bundle.device.time, "time", lambda: 1000. + now / 1e9)
+    receive = nodes.robot.subscriptions["/IMU"]
+    receive(sample())
+    now = 5_000_000
+    msg = sample(STAMP + now)
+    msg["orientation"]["z"] = -math.sqrt(.5)
+    msg["angular_velocity"]["z"] = .37
+    msg["linear_acceleration"]["x"] = -.62
+    if missing:
+        msg[missing + "_covariance"] = [-1.] + [0.] * 8
+    receive(msg)
+    now += 10_000_000
+    nodes.robot.subscriptions["/MOTION_INFO"](speed())
+
+    assert len(nodes.publishers["imu"].messages) == 1
+    assert last(nodes, "imu")["timestamp_ms"] == STAMP // 1_000_000
+    full_axes = missing in (None, "orientation")
+    assert last(nodes, "imu_camera")["stamp_ns"] == STAMP + (5_000_000 if full_axes else 0)
+    snapshot = last(nodes, "odom_state")
+    # The display snapshot timestamps arrival, independently of the measurement clock.
+    assert snapshot["sample_timestamps_ms"]["imu"] == 1_000_005
+    body = snapshot["imu"]
+    if missing == "orientation":
+        assert "quaternion" not in body and "euler_angle" not in body
+    else:
+        assert body["quaternion"] == pytest.approx([math.sqrt(.5), 0., 0., -math.sqrt(.5)])
+        assert body["euler_angle"] == pytest.approx([0., 0., -math.pi / 2])
+    for key, field in (("angular_velocity", "gyroscope"), ("linear_acceleration", "accelerometer")):
+        if key == missing:
+            assert field not in body
+        else:
+            assert body[field] == [msg[key][axis] for axis in "xyz"]
+
+
 @pytest.mark.parametrize("fault", ["no_stamp", "bad_ns", "zero", "negative", "nan", "inf",
                                   "accel_cov", "gyro_cov", "missing", "bad_frame"])
 def test_invalid_measurement_still_reports_preview(pro_bundle, fault):
@@ -395,6 +435,54 @@ def test_negative_stamp_uses_receipt_time_for_preview_only(pro_bundle, monkeypat
     assert last(nodes, "imu")["timestamp_ms"] == 1_234_250
     assert not nodes.publishers["imu_camera"].messages
     assert nodes.camera_imu.status()["reason"] == "invalid_measurement_stamp"
+
+
+def test_rejection_logs_only_reason_changes_with_cooldown(pro_bundle, monkeypatch, capsys):
+    now = 0.
+    monkeypatch.setattr(pro_bundle.device.time, "monotonic", lambda: now)
+    stream = pro_bundle.nodes.camera_imu
+    for now in (0., 1., 11.):
+        stream.sample(sample(frame="private_frame"), STAMP, int(now * 1e9))
+    stream.sample(sample(), STAMP, int(now * 1e9))
+    stream.sample(sample(frame="private_frame"), STAMP, int(now * 1e9))
+    stream.sample(sample(), STAMP + 1, int(now * 1e9))
+    stream.sample(sample(frame="private_frame"), STAMP, int(now * 1e9))
+    logs = capsys.readouterr().out
+    assert logs.count("camera IMU rejected: unsupported_input_frame") == 2
+    assert "private_frame" not in logs
+    assert stream.status()["rejected_samples"] == 5
+
+
+def test_missing_algorithm_publisher_keeps_preview_and_odom(s10_ros, monkeypatch):
+    from types import SimpleNamespace
+
+    device, ros2 = s10_ros
+    create = device.CoreBridge.create_publisher
+
+    def create_publisher(self, lane, *args, **kwargs):
+        if lane == "imu_camera":
+            raise OSError()
+        return create(self, lane, *args, **kwargs)
+
+    monkeypatch.setattr(device.CoreBridge, "create_publisher", create_publisher)
+    cameras = {k: "rtsp://example/" + k for k in device.CAMERA_LANES}
+    nodes = device.S10Nodes({"camera_rtsp": cameras, "media_workers": True}, "test", ros2)
+    try:
+        sensor = device.S10StatePlugin(SimpleNamespace(start=lambda: None), nodes)
+        expected = [{"topic": "/test/state/imu", "format": "data/json"}]
+        cards = {t["name"]: t for t in sensor.get_tools()}
+        assert cards["imu"]["topic_out"] == expected
+        assert len(cards["odom"]["topic_out"]) == 2
+        for action in ("start", "stop", "info"):
+            result = sensor.dispatch(action, {"_tool_name": "imu"})
+            assert result["topic_out"] == expected
+        assert result["imu_status"]["reason"] == "imu_bridge_error"
+        nodes.robot.subscriptions["/IMU"](sample())
+        nodes.robot.subscriptions["/MOTION_INFO"](speed())
+        assert last(nodes, "imu")["angular_velocity"]["z"] == -.03
+        assert last(nodes, "odom_state")["imu"]["gyroscope"][2] == -.03
+    finally:
+        nodes.close()
 
 
 def test_preview_and_camera_indices_survive_start_stop(pro_bundle):

@@ -20,6 +20,8 @@ from basic_server import BasicServerClient, _protocol_int
 from common.vendor_runtime import action_schema, tool
 from camera_imu import CameraImu, imu_preview
 from domain_bridge import CoreBridge
+from display_odometry import DisplayOdometry
+from odom_state import OdomTelemetry
 from media_workers import MediaWorkers, encode_pointcloud
 from undistortion import CameraUndistortion
 from chassis_settings import GAITS, MODES, NAVIGATION, S10ChassisSettings
@@ -194,6 +196,7 @@ class S10Nodes:
                 "imu_camera", self.topics["imu_camera"]["topic"], String,
                 queue_depth=40, latest_only=False)
         except Exception as error:
+            del self.topics["imu_camera"]
             print(f"[ros2] camera IMU publisher unavailable: {type(error).__name__}", flush=True)
         from std_msgs.msg import UInt8MultiArray
         self.lidar_publishers = {
@@ -206,6 +209,18 @@ class S10Nodes:
             lane: self.bridge.create_publisher(lane, self.topics[lane]["topic"], CompressedImage)
             for lane in CAMERA_LANES
         }
+        # Create the optional output last. A failed publisher must not be
+        # registered as a stream or take the original velocity port offline.
+        self.odom_output_error = None
+        self._odom_warning_at = {}
+        odometry_topic = base + "state/odometry"
+        try:
+            self.publishers["odom_state"] = self.bridge.create_publisher(
+                "odom_state", odometry_topic, String)
+        except Exception as exc:
+            self._odom_failure("publisher_init", exc)
+        else:
+            self.topics["odom_state"] = {"topic": odometry_topic, "format": "data/json"}
         self.media_workers = None
         self._front_camera_frame = None
         self.camera_undistortion = CameraUndistortion(CAMERA_LANES)
@@ -242,6 +257,8 @@ class S10Nodes:
         self.body_height_m = None
         self.body_height_received_at = None
         self._imu_samples = deque(maxlen=250)
+        self._display_pose = DisplayOdometry()
+        self._odom_telemetry = OdomTelemetry()
         self._imu_preview_last = -math.inf
         self._imu_notice_enabled = True
         self._imu_notice_due = None
@@ -254,6 +271,7 @@ class S10Nodes:
             "battery": topics.get("battery", "/BATTERY_DATA"),
             "loco_state": topics.get("motion_info", "/MOTION_INFO"),
             "odom": topics.get("motion_info", "/MOTION_INFO"),
+            "odom_state": topics.get("motion_info", "/MOTION_INFO"),
             "lidar_cloud": topics.get("lidar_cloud", topics.get("lidar", "/DEPTH_POINTS")),
             "lidar_map": topics.get("lidar_map", "/ACCUMULATED_POINTS_MAP"),
         }
@@ -297,6 +315,8 @@ class S10Nodes:
         if hasattr(self.robot, "create_timer"):
             self._imu_status_timer = self.robot.create_timer(0.5, self._imu_unavailable)
             self._media_discovery_timer = self.robot.create_timer(2.0, self._scan_media_topics)
+            if "odom_state" in self.publishers:
+                self._odom_status_timer = self.robot.create_timer(.5, lambda: self._publish_odom_state())
         if self.media_workers is None:
             raise ValueError("media_workers must be enabled for RTSP camera streams")
         self._camera_owners_lock = threading.Lock()
@@ -359,6 +379,10 @@ class S10Nodes:
                 # Probe every PointCloud2 source, but keep the configured map
                 # lane separate and publish only the selected cloud candidate.
                 self._subscribe_lidar_candidate(topic, PointCloud2, discovered=True)
+        # Reuse the graph scan only for discovery. Odometry has its own reader
+        # and never runs on a LiDAR or camera callback.
+        if "odom_state" in self.publishers:
+            self._display_pose.observe(self.robot, discovered, self._sensor_qos)
 
     def _subscribe_lidar_candidate(self, topic, message_type, discovered=False):
         from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
@@ -431,6 +455,18 @@ class S10Nodes:
                         self.robot.count_publishers(topic) for topic in sources)
                 except (AttributeError, RuntimeError, TypeError, ValueError):
                     result[key]["robot_publishers"] = None
+            if key == "odom_state":
+                # MotionInfo triggers each snapshot. Pose is independently optional.
+                info = self._odom_telemetry.info()
+                pose_source = info["pose_source"]
+                try:
+                    pose_publishers = self.robot.count_publishers(pose_source) if pose_source else None
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    pose_publishers = None
+                result[key].update(motion_source=self._source_topics[key],
+                                   motion_publishers=result[key]["robot_publishers"],
+                                   pose_source=pose_source, pose_publishers=pose_publishers,
+                                   pose_reason=info["errors"].get("pose"))
             lane = self.bridge.stats(key)
             result[key]["bridge_enqueued"] = lane["enqueued"]
             result[key]["bridge_dropped"] = lane["dropped"]
@@ -475,8 +511,43 @@ class S10Nodes:
         from std_msgs.msg import String
         message = String()
         message.data = self.json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
-        self.publishers[key].publish(message)
+        if self.publishers[key].publish(message) is False:
+            self._record_stream(key, "dropped")
+            return False
         self._record_stream(key, "published")
+        return True
+
+    def _odom_failure(self, stage, exc=None):
+        # Expose the stage and exception type, never the input or exception payload.
+        reason = type(exc).__name__ if exc is not None else "bridge_rejected"
+        self.odom_output_error = f"odom_{stage}_failed: {reason}"
+        now = time.monotonic()
+        if now - self._odom_warning_at.get(stage, -math.inf) >= 60.:
+            self._odom_warning_at[stage] = now
+            print(f"[s10] {self.odom_output_error}", flush=True)
+
+    def _publish_odom_state(self, twist=None, robot_ms=None):
+        if "odom_state" not in self.publishers:
+            return
+        stage = "snapshot"
+        try:
+            if twist is None:
+                state = self._odom_telemetry.timeout_snapshot()
+                if state is None:
+                    return
+            else:
+                self._record_stream("odom_state", "received")
+                state = self._odom_telemetry.motion(twist, robot_ms, self._display_pose)
+            stage = "publish"
+            if self._publish_json("odom_state", state) is False:
+                self._odom_failure(stage)
+                return
+            # An invalidation from the timer does not establish recovery.
+            if twist is not None:
+                self.odom_output_error = None
+        except Exception as exc:
+            self._odom_failure(stage, exc)
+            self._record_stream("odom_state", "dropped")
 
     def _forward_imu(self, msg):
         self._record_stream("imu", "received")
@@ -490,8 +561,12 @@ class S10Nodes:
             if type(sec) is int and type(nanosec) is int and sec >= 0 and 0 <= nanosec < 1_000_000_000:
                 source_stamp_ns = sec * 1_000_000_000 + nanosec or None
 
-        # Front-depth pose and the algorithm stream need every input, including
-        # those arriving between dashboard updates. Keep orientation internal.
+        # Share the body measurement before preview throttling or camera clock
+        # checks. Odometry uses its own receipt time and per-field validity.
+        if "odom_state" in self.publishers:
+            self._odom_telemetry.observe_body(values)
+
+        # Front-depth pose keeps the original orientation and acceleration.
         pose = {}
         for group in ("orientation", "linear_acceleration"):
             vector = values.get(group) if isinstance(values, dict) else None
@@ -642,6 +717,7 @@ class S10Nodes:
 
     def _forward_loco_state(self, msg):
         self._record_stream("loco_state", "received")
+        self._record_stream("odom", "received")
         from common.vendor_runtime import jsonable
         values = jsonable(msg)
         data = values.get("data", values)
@@ -684,6 +760,9 @@ class S10Nodes:
         self._publish_json("odom", build_sample(
             stamp_ms=stamp_ms, twist=twist,
             vendor={"motion_state": motion, "gait_state": gait, **stamp_provenance}))
+
+        self._odom_telemetry.observe_velocity(twist)
+        self._publish_odom_state(twist, vendor_ms)
 
     def _forward_lidar(self, source, msg=None):
         if msg is None:
@@ -793,6 +872,7 @@ class S10Nodes:
                                  MAX_LIDAR_RENDER_POINTS)
 
     def close(self):
+        self._display_pose.close()
         if self.media_workers is not None:
             self.media_workers.close()
         self.robot.destroy_node()
@@ -1003,11 +1083,6 @@ class S10StatePlugin:
         if self.camera_undistortion is None:
             self.camera_undistortion = CameraUndistortion(CAMERA_LANES)
 
-    def _imu_outputs(self):
-        # Canvas connections resolve by index. Keep the JSON preview first.
-        topics = self.nodes.topics if self.nodes else {}
-        return [topics[key] for key in ("imu", "imu_camera") if key in topics]
-
     def _camera_info(self, name):
         optics = self.camera_undistortion.declaration(name)
         details = optics.pop("undistortion", {})
@@ -1031,7 +1106,7 @@ class S10StatePlugin:
             "joints": "山猫 S10 16 个轮足关节角度（原生协议 10Hz）",
             "joint_state": "山猫 S10 轮足关节位置、速度、力矩和温度（原生协议 10Hz）",
             "loco_state": "山猫 S10 运动状态、步态、模式和速度（原生协议 10Hz）",
-            "odom": "山猫 S10 本体速度里程计（未提供位姿，机体坐标系）",
+            "odom": "山猫 S10 机体速度里程计，第二口提供位姿、相对位移和累计里程",
             "battery": "山猫 S10 电池电量、电压、温度和充电状态",
             "lidar_cloud": "山猫 S10 原始实时激光雷达点云",
             "lidar_map": "山猫 S10 累积/定位点云地图",
@@ -1041,9 +1116,7 @@ class S10StatePlugin:
             cards[camera] = f"山猫 S10 机载相机 {camera.removeprefix('camera_')} 图像流"
         definitions = []
         for name, description in cards.items():
-            outputs = [topics[name]] if name in topics else None
-            if name == "imu" and outputs:
-                outputs = self._imu_outputs()
+            outputs = self._outputs(name) or None
             definition = tool(name, "sensor", description, topic_out=outputs)
             if name in CAMERA_MOUNTS and outputs:
                 definition["camera_info"] = [self._camera_info(name)]
@@ -1061,16 +1134,25 @@ class S10StatePlugin:
             definitions.append(definition)
         return definitions
 
+    def _outputs(self, name):
+        # Canvas wires select by index. Keep the preview and velocity first.
+        topics = self.nodes.topics if self.nodes else {}
+        if name not in topics:
+            return []
+        outputs = [topics[name]]
+        if name == "imu" and "imu_camera" in topics:
+            outputs.append(topics["imu_camera"])
+        if name == "odom" and "odom_state" in self.nodes.publishers:
+            outputs.append(topics["odom_state"])
+        return outputs
+
     def _topic_result(self, name, state):
-        if name == "imu" and self.nodes and name in self.nodes.topics:
-            outputs = self._imu_outputs()
-            result = {"state": state, "topic_out": outputs}
-            if state == "ready" and hasattr(self.nodes, "camera_imu"):
-                result["imu_status"] = self.nodes.camera_imu.status()
-            return result
         result = {"state": state}
-        if self.nodes and name in self.nodes.topics:
-            result["topic_out"] = [self.nodes.topics[name]]
+        outputs = self._outputs(name)
+        if outputs:
+            result["topic_out"] = outputs
+        if name == "imu" and state == "ready" and hasattr(self.nodes, "camera_imu"):
+            result["imu_status"] = self.nodes.camera_imu.status()
         return result
 
     def start(self): self.native.start()
@@ -1107,12 +1189,30 @@ class S10StatePlugin:
             if name in CAMERA_MOUNTS and self.nodes and hasattr(self.nodes, "release_camera"):
                 self.nodes.release_camera(name, "card")
             return self._topic_result(name, "idle")
-        if action == "info":
+        # A sensor call with empty arguments is dispatched using the tool name.
+        if action == "info" or name == action == "odom":
             result = self._topic_result(name, "ready")
             if name in CAMERA_MOUNTS and self.nodes:
                 result["camera_info"] = [self._camera_info(name)]
                 result["undistortion"] = self.camera_undistortion.status(name)
                 result["config"] = self.camera_undistortion.settings(name)
+            if name == "odom":
+                telemetry = getattr(self.nodes, "_odom_telemetry", None)
+                result.update((telemetry or OdomTelemetry()).info())
+                error = self.nodes.odom_output_error if self.nodes else None
+                if self.nodes and "odom_state" not in self.nodes.publishers:
+                    error = error or "odom_publisher_unavailable"
+                if error:
+                    result["errors"]["output"] = error
+                    result["available"] = False
+                    result["state"] = "error"
+                # Navi caches this declaration. Advertise the receipt-time fallback
+                # and keep each sample's actual clock in vendor.stamp_source.
+                result["odom_interface"] = build_interface(
+                    provides=["vx", "vy", "wz"], frame="body", rate_hz=20,
+                    pose_drift="none", timing={"stamp_source": "received"})
+                if result.get("topic_out"):
+                    result["odom_interface"]["topic"] = result["topic_out"][0]["topic"]
             if name == "loco_state":
                 result["odom_interface"] = build_interface(
                     provides=["vx", "vy", "wz"], frame="body", rate_hz=10,

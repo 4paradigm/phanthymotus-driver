@@ -97,6 +97,11 @@ class CameraImu:
 
     def _reject(self, reason):
         self._rejected += 1
+        if reason != self._reason:
+            now = time.monotonic()
+            if now - self._last_error_log.get(reason, -math.inf) >= 10:
+                self._last_error_log[reason] = now
+                print(f"[ros2] camera IMU rejected: {reason}", flush=True)
         self._reason = reason
 
     def record_failure(self, stage, error=None):
