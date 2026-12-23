@@ -4,23 +4,28 @@ import asyncio
 import logging
 import math
 import os
-import ssl
 import threading
 import time
-from urllib.parse import urlsplit
+from functools import partial
 from uuid import uuid4
 
 import aiohttp
 
 from common.logsafe import scrub
 from common.vendor_runtime import action_schema, tool
+from .arm_teach import core_tls_context
 
 
 TOPICS = ("joint/state", "robot/system_status", "safety/estop_status", "plan/status")
 GROUPS = {"waist": ("body", 4), "head": ("head", 2),
           "left_arm": ("left_arm", 7), "right_arm": ("right_arm", 7)}
+# Estimated software deadband for settled feedback, also the exclusive lower
+# bound for gesture amplitude. This is not a measured head accuracy rating.
 HEAD_TARGET_TOLERANCE_DEG = 0.5
-# iNex HMI distinguishes the head servo group from the motion partition and power bit.
+# iNex SDK 1.0.3 defines three independent fields. robot_config.h:45
+# identifies head motion, robot_manager_msgs.h:69 maps bit 2 to body and
+# bit 3 to head. hardware_types.h:27 calls group 4 External. Verify its
+# head-only routing on the target HMI before enabling automatic power.
 HEAD_SERVO_GROUP = 4
 HEAD_MOTION_PART = 3
 HEAD_POWER_MASK = 1 << 3
@@ -32,10 +37,31 @@ HEAD_YAW_AMPLITUDE_MAX_DEG = min(-HEAD_MODEL_LIMITS_DEG[0][0], HEAD_MODEL_LIMITS
 # head_joint_max_vel_deg_s in the Helios-2.1 iNex motion configuration.
 HEAD_PTP_MAX_SPEED_DEG_S = 25.0
 HEAD_PTP_MIN_SPEED_DEG_S = HEAD_PTP_MAX_SPEED_DEG_S / 100  # iNex HMI minimum: 1%.
-MAX_SEQUENCE_SECONDS = 52.0
+# Driver scheduling estimates, not measured firmware deadlines. Keep 13 s
+# of Core's 65 s for cleanup (halt and release RPCs, planner confirmation)
+# and ACP retries. Socket close and scheduling delays are not guaranteed.
+ACP_TIMEOUT_SECONDS = 65
+RPC_TIMEOUT_S = 0.45
+HALT_CONFIRM_S = 2.0  # Same observation window as joint_controller.START_READY_TIMEOUT_S.
+ACP_ATTEMPTS = 3
+ACP_REQUEST_S = 3
+ACP_BACKOFF_S = 0.3
+# 2 * 0.45 + 2.0 + 3 * 3 + 2 * 0.3 = 12.5 s, rounded up to 13 s.
+CLEANUP_RESERVE_S = math.ceil(2 * RPC_TIMEOUT_S + HALT_CONFIRM_S
+                              + ACP_ATTEMPTS * ACP_REQUEST_S + (ACP_ATTEMPTS - 1) * ACP_BACKOFF_S)
+MAX_SEQUENCE_SECONDS = ACP_TIMEOUT_SECONDS - CLEANUP_RESERVE_S
+# Give a delayed MCP write about one ACP retry window (9.6 s rounded
+# up) from worker start. It must not add 10 s after a full sequence.
 MCP_RESPONSE_TIMEOUT_SECONDS = 10.0
+# Cap startup at roughly 60% of the sequence budget. The planned motion
+# time is always reserved first, even when a power reply is slow.
+POWER_ON_TIMEOUT_S = 30.0
+# Match TeachSession's 1 s stale-sample cutoff for this same iNex stream.
+FEEDBACK_MAX_AGE_S = 1.0
 LOCAL_HEAD_CONTROL_URL = "ws://127.0.0.1:8888/ws"
 DEFAULT_HEAD_CONTROL_ENABLED = False
+# Single-reader estimate. A 0.15 s interval plus one 0.1 s receive poll
+# leaves 0.15 s for normal jitter relative to the joint driver's 0.4 s beat.
 LEASE_INTERVAL_S = 0.15
 logger = logging.getLogger(__name__)
 AMPLITUDES = {
@@ -96,22 +122,22 @@ class HeadMotionCancelled(RuntimeError):
     """The operator stopped the gesture before it completed."""
 
 
-async def notify_completion(action_id, status, result):
-    core_url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
-    endpoint = urlsplit(core_url)
-    ca_file = os.environ.get("AGENT_CORE_CA_CERT") or None
-    loopback = endpoint.hostname in {"localhost", "127.0.0.1", "::1"}
-    if endpoint.scheme != "https" and not (endpoint.scheme == "http" and loopback):
-        raise RuntimeError("Agent Core completion requires HTTPS outside loopback")
-    context = ssl.create_default_context(cafile=ca_file)
-    # Agent Core uses a self-signed certificate without SAN (README_dev.md § ACP).
-    context.check_hostname = False
-    if not ca_file:
-        context.verify_mode = ssl.CERT_NONE
+def completion_callback():
+    endpoint = os.environ.get("AGENT_CORE_URL", "https://127.0.0.1:15678").rstrip("/")
+    cert = os.getenv("AGENT_CORE_CA_CERT")
+    if cert is not None and not cert.strip():
+        raise ValueError("Empty Core CA path")
+    # Load the mounted certificate before admitting motion, as in TeachingCard.
+    return partial(notify_completion, core_url=endpoint, context=core_tls_context(endpoint))
+
+
+async def notify_completion(action_id, status, result, *, core_url, context):
+    # notify_core accepts an HTTP success alone. Head completion additionally
+    # requires a JSON acknowledgement for this exact action before rearming.
     payload = {"action_id": action_id, "status": status, "result": result,
                "tool": HeliosHead.PREFIX, "ts": time.time()}
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as client:
-        for attempt in range(3):
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=ACP_REQUEST_S)) as client:
+        for attempt in range(ACP_ATTEMPTS):
             try:
                 async with client.post(
                     f"{core_url}/api/acp/complete", json=payload, ssl=context,
@@ -124,9 +150,9 @@ async def notify_completion(action_id, status, result):
                     return
                 raise RuntimeError("Agent Core did not acknowledge the action ID")
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RuntimeError):
-                if attempt == 2:
+                if attempt + 1 == ACP_ATTEMPTS:
                     raise
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(ACP_BACKOFF_S)
 
 
 class InexHeadSession:
@@ -142,6 +168,8 @@ class InexHeadSession:
 
     def control_transferred(self):
         self.owned = False
+        if self.motion_requested:
+            raise RuntimeError("iNex 控制权已转移，未确认头部停止，请立即在 HMI 核对头部状态")
         raise RuntimeError("iNex 控制权已转移，请在 HMI 核对头部状态")
 
     async def receive(self, timeout, *, renew=True):
@@ -165,7 +193,7 @@ class InexHeadSession:
         if type(request_id) is int and request_id in self.pending:
             self.pending[request_id] = message
 
-    async def rpc(self, method, params, timeout=0.45, *, check_feedback=None):
+    async def rpc(self, method, params, timeout=RPC_TIMEOUT_S, *, check_feedback=None):
         self.serial += 1
         request_id = self.serial
         deadline = time.monotonic() + timeout
@@ -242,7 +270,7 @@ class InexHeadSession:
     def check(self, *, require_power=True):
         if self.cancelled.is_set():
             raise HeadMotionCancelled("Head action cancelled")
-        if any(topic not in self.state or time.monotonic() - self.state[topic][0] > 1
+        if any(topic not in self.state or time.monotonic() - self.state[topic][0] > FEEDBACK_MAX_AGE_S
                for topic in TOPICS):
             raise RuntimeError("Missing or stale iNex feedback")
         estop = self.state[TOPICS[2]][1].get("estop_active")
@@ -307,10 +335,9 @@ class InexHeadSession:
         if self.state[TOPICS[1]][1]["powered_mask"] & HEAD_POWER_MASK:
             return
         requested_at = time.monotonic()
-        deadline = min(deadline, requested_at + 30)
+        deadline = min(deadline, requested_at + POWER_ON_TIMEOUT_S)
         if deadline <= requested_at:
             raise TimeoutError("剩余时间不足，无法为头部上电")
-        # The factory HMI uses group 4 for the head; group 0 powers the entire robot.
         reply = await self.rpc("robot/power_on", {"group": HEAD_SERVO_GROUP},
                                timeout=deadline - requested_at, check_feedback=check_idle)
         if not isinstance(reply, dict) or type(reply.get("code")) is not int or reply["code"] != 0:
@@ -338,7 +365,7 @@ class InexHeadSession:
             positions[target] = [math.degrees(value) for value in values]
         return positions
 
-    async def move(self, target, speed):
+    async def move(self, target, speed_deg_s):
         if self.check():
             raise RuntimeError("iNex planner is busy")
         current = self.positions()["head"]
@@ -351,12 +378,16 @@ class InexHeadSession:
         positions = self.positions()
         positions["head"] = target
         self.motion_requested = True
-        reply = await self.rpc("robot/start_movetojoint",
-                               dict(positions, part=HEAD_MOTION_PART, speed_scale=speed))
+        reply = await self.rpc("robot/start_movetojoint", dict(
+            positions, part=HEAD_MOTION_PART, speed_scale=speed_deg_s / HEAD_PTP_MAX_SPEED_DEG_S,
+        ))
         active = reply.get("motion_active") if isinstance(reply, dict) else None
         if type(active) is not int or active != 1:
             raise RuntimeError("iNex did not start head motion")
-        wait_seconds = max(8.0, 4.0 + 2 * travel_deg / (speed * HEAD_PTP_MAX_SPEED_DEG_S))
+        # Estimate twice constant-speed travel for acceleration/deceleration
+        # plus 4 s for dispatch and settling. Keep an 8 s floor for short
+        # moves. The outer sequence deadline can expire sooner.
+        wait_seconds = max(8.0, 4.0 + 2 * travel_deg / speed_deg_s)
         deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline:
             moving = self.check()
@@ -384,7 +415,7 @@ class InexHeadSession:
         # Ignore idle feedback cached before the stop acknowledgement.
         self.state.pop("plan/status", None)
         self.state.pop("joint/state", None)
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + HALT_CONFIRM_S
         while (remaining := deadline - time.monotonic()) > 0:
             await self.receive(remaining)
             if "plan/status" in self.state and "joint/state" in self.state:
@@ -398,6 +429,8 @@ class InexHeadSession:
 
     async def close(self):
         if not self.owned:
+            # No authority to interrupt another operator. HMI takeover is
+            # not proof of standstill. Propagate the control error to Core.
             return
         try:
             if self.motion_requested:
@@ -469,7 +502,7 @@ class HeliosHead:
             "allOf": [{"if": {"properties": {"action": {"enum": motion_actions}}},
                        "then": {"required": ["confirm_motion"]}}],
             "x-is-dangerous": True,
-            "x-completion": {"actions": motion_actions, "timeout": 65},
+            "x-completion": {"actions": motion_actions, "timeout": ACP_TIMEOUT_SECONDS},
             "x-hooks": {"on_interrupt_motion": {"action": "cancel"}, "on_interrupt_all": {"action": "cancel"}},
             "x-resource": "head",
         })
@@ -531,10 +564,14 @@ class HeliosHead:
                 return {"error": "上次动作回执未获 Core 确认，请检查 Core 连接并重启驱动"}
             if self.cancelled is not None:
                 return {"error": "Head action already running"}
+            try:
+                callback = completion_callback()
+            except (OSError, ValueError, RuntimeError):
+                return {"error": "无法初始化回执，请检查 AGENT_CORE_URL 的 HTTPS 地址和 AGENT_CORE_CA_CERT 证书"}
             action_id = _AdmittedHeadAction(f"head_gesture_{uuid4().hex}")
             cancelled = threading.Event()
             worker = threading.Thread(
-                target=self.run_action, args=(action_id, waypoints, speed, result, cancelled),
+                target=self.run_action, args=(action_id, waypoints, speed, result, cancelled, callback),
                 name="helios-head-gesture", daemon=True,
             )
             if self.motion_gate is not None and not self.motion_gate.acquire(blocking=False):
@@ -555,7 +592,8 @@ class HeliosHead:
         if isinstance(action_id, _AdmittedHeadAction):
             action_id.response_written.set()
 
-    def run_action(self, action_id, waypoints, speed, result, cancelled):
+    def run_action(self, action_id, waypoints, speed, result, cancelled, callback):
+        response_deadline = time.monotonic() + MCP_RESPONSE_TIMEOUT_SECONDS
         try:
             asyncio.run(self.execute(waypoints, speed, cancelled))
             status = "completed"
@@ -574,9 +612,9 @@ class HeliosHead:
                 self.motion_gate.release()
         completion_failed = False
         try:
-            if not action_id.response_written.wait(MCP_RESPONSE_TIMEOUT_SECONDS):
+            if not action_id.response_written.wait(max(0, response_deadline - time.monotonic())):
                 raise TimeoutError("MCP response hook did not release the completion")
-            asyncio.run(notify_completion(str(action_id), status, {"state": status, **result}))
+            asyncio.run(callback(str(action_id), status, {"state": status, **result}))
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError, RuntimeError) as exc:
             completion_failed = True
             reason = scrub(str(exc)).replace("\r", " ").replace("\n", " ")[:180]
@@ -640,6 +678,8 @@ class HeliosHead:
                             raise ValueError(f"头部目标 {target} 超出 iNex 允许范围")
                         distance = max(abs(a - b) for a, b in zip(current, target))
                         needs_motion |= distance > HEAD_TARGET_TOLERANCE_DEG
+                        # Estimate 0.8 s per point for heartbeat and start
+                        # round trips plus settling, separate from dwell.
                         planned_seconds += distance / speed_deg_s + 0.8 + hold
                         current = target
                     if not needs_motion:
@@ -650,11 +690,10 @@ class HeliosHead:
                     remaining = sequence_deadline - time.monotonic()
                     if planned_seconds > remaining:
                         raise ValueError("等待头部上电后剩余时间不足，请缩短动作")
-                    speed_scale = speed_deg_s / HEAD_PTP_MAX_SPEED_DEG_S
 
                     async def run_waypoints():
                         for target, hold in waypoints:
-                            await session.move(list(target), speed=speed_scale)
+                            await session.move(list(target), speed_deg_s)
                             if hold:
                                 await session.dwell(hold)
 

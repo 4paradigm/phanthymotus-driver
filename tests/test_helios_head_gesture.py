@@ -3,6 +3,7 @@ import io
 import json
 import math
 import ssl
+import subprocess
 import threading
 import time
 from unittest.mock import AsyncMock, Mock
@@ -12,6 +13,25 @@ import pytest
 from common.vendor_runtime import DriverBundle, make_handler
 from rokae.helios import head
 from rokae.helios.head import HeliosHead, InexHeadSession
+
+
+def make_cert(root):
+    cert = root / "core.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=phanthy-motus", "-keyout", str(root / "core.key"), "-out", str(cert)],
+                   check=True, capture_output=True)
+    return cert
+
+
+@pytest.fixture(scope="module")
+def core_cert(tmp_path_factory):
+    return make_cert(tmp_path_factory.mktemp("head-core"))
+
+
+@pytest.fixture
+def configured_core(monkeypatch, core_cert):
+    monkeypatch.setenv("AGENT_CORE_URL", "https://127.0.0.1:15678")
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", str(core_cert))
 
 
 def enabled_driver(**kwargs):
@@ -29,7 +49,7 @@ def enabled_driver(**kwargs):
         ("reset", [((0, 0), 0)]),
     ],
 )
-def test_head_gesture_defaults(monkeypatch, action, waypoints):
+def test_head_gesture_defaults(monkeypatch, configured_core, action, waypoints):
     driver = enabled_driver()
     execute = AsyncMock()
     monkeypatch.setattr(driver, "execute", execute)
@@ -96,7 +116,7 @@ def test_head_gesture_displays_parameter_ranges_and_defaults():
     ("reset", "speed", 30, False),
     ("reset", "speed", None, False),
 ])
-def test_head_gesture_parameter_ranges(monkeypatch, action, parameter, value, accepted):
+def test_head_gesture_parameter_ranges(monkeypatch, configured_core, action, parameter, value, accepted):
     driver = enabled_driver()
     worker = Mock()
     monkeypatch.setattr(head.threading, "Thread", worker)
@@ -126,7 +146,7 @@ def test_head_gesture_rejects_unconfirmed_motion_before_creating_worker(monkeypa
     worker.assert_not_called()
 
 
-def test_head_gesture_requires_explicit_enable_and_honors_saved_disable(monkeypatch):
+def test_head_gesture_requires_explicit_enable_and_honors_saved_disable(monkeypatch, configured_core):
     monkeypatch.delenv("HELIOS_HEAD_CONTROL_URL", raising=False)
     driver = HeliosHead({})
     # Core strips sensitive config values when exporting a solution.
@@ -176,7 +196,7 @@ def capture_completion(monkeypatch):
     complete = threading.Event()
     sent = []
 
-    async def record(*args):
+    async def record(*args, **kwargs):
         sent.append(args)
         complete.set()
 
@@ -189,7 +209,7 @@ def capture_completion(monkeypatch):
     return receipt
 
 
-def test_mcp_response_precedes_immediate_error_completion(monkeypatch):
+def test_mcp_response_precedes_immediate_error_completion(monkeypatch, configured_core):
     driver = enabled_driver()
     bundle = DriverBundle([driver])
     executing_failed = threading.Event()
@@ -201,7 +221,7 @@ def test_mcp_response_precedes_immediate_error_completion(monkeypatch):
         executing_failed.set()
         raise RuntimeError("Initial feedback rejected")
 
-    async def record_completion(action_id, status, result):
+    async def record_completion(action_id, status, result, **kwargs):
         completions.append((action_id, status, result))
         completion_sent.set()
 
@@ -299,6 +319,18 @@ def test_head_rejects_boolean_position_feedback_before_sending_motion(group, mon
         asyncio.run(session.move([0, 5], 0.4))
 
     rpc.assert_not_awaited()
+
+
+def test_body_power_bit_does_not_count_as_head_power():
+    # robot_manager_msgs.h, RobotSystemStatus.powered_mask (iNex SDK 1.0.3).
+    session = InexHeadSession(None, threading.Event())
+    session.state = {key: (time.monotonic(), value) for key, value in feedback().items()}
+    status = session.state["robot/system_status"][1]
+    status["powered_mask"] = 0b0100
+    with pytest.raises(RuntimeError, match="Head is not powered"):
+        session.check()
+    status["powered_mask"] = 0b1000
+    assert session.check() is False
 
 
 def test_head_rejects_boolean_position_received_with_heartbeat(monkeypatch):
@@ -444,7 +476,7 @@ def test_slow_power_reply_is_not_lost_during_heartbeat():
 ])
 @pytest.mark.parametrize("release_error", [None, "timeout", "rpc_error"])
 def test_head_socket_execution_reports_terminal_state_and_releases(
-    monkeypatch, caplog, interrupt, power_case, release_error,
+    monkeypatch, caplog, configured_core, interrupt, power_case, release_error,
 ):
     monkeypatch.delenv("HELIOS_HEAD_CONTROL_URL", raising=False)
     driver = enabled_driver()
@@ -524,6 +556,7 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
                     return
             elif method == "robot/start_movetojoint":
                 assert params["part"] == 3
+                assert params["speed_scale"] == 0.4
                 assert power_case == "already_powered" or power_confirmed
                 motions.append(params["head"])
                 result = {"motion_active": 1}
@@ -570,7 +603,7 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
             return Socket()
 
     monkeypatch.setattr(head.aiohttp, "ClientSession", Client)
-    result = driver.dispatch("nod", {"cycles": 1, "confirm_motion": True})
+    result = driver.dispatch("nod", {"cycles": 1, "speed": 10, "confirm_motion": True})
     driver.response_sent(result["action_id"])
     action_id, status, receipt = complete()
     assert result["state"] == "running"
@@ -581,6 +614,7 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
     if interrupt == "transfer":
         assert status == receipt["state"] == "error"
         assert "控制权已转移" in receipt["error"]
+        assert "未确认头部停止" in receipt["error"]
         assert sent[-1] == "robot/start_movetojoint"
         assert motions == [[0, 12]]
         return
@@ -601,28 +635,77 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
     assert sent[-1] == "session/release"
 
 
-@pytest.mark.parametrize("host,ca_file,tls_mode,check_hostname", [
-    ("127.0.0.1", None, ssl.CERT_NONE, False),
-    ("localhost", "core-ca.pem", ssl.CERT_REQUIRED, False),
-    ("helios-core", None, ssl.CERT_NONE, False),
-    ("core.example", "core-ca.pem", ssl.CERT_REQUIRED, False),
-])
+@pytest.mark.parametrize("failure", ["http", "missing", "invalid", "empty"])
+def test_invalid_core_configuration_prevents_motion_but_not_cancel(
+    failure, monkeypatch, tmp_path, configured_core,
+):
+    driver = enabled_driver()
+    if failure == "http":
+        monkeypatch.setenv("AGENT_CORE_URL", "http://127.0.0.1:15678")
+    else:
+        path = tmp_path / "bad.pem"
+        if failure == "invalid":
+            path.write_text("not a certificate")
+        monkeypatch.setenv("AGENT_CORE_CA_CERT", "" if failure == "empty" else str(path))
+    worker = Mock()
+    monkeypatch.setattr(head.threading, "Thread", worker)
+    assert "AGENT_CORE_CA_CERT" in driver.dispatch("nod", {"confirm_motion": True})["error"]
+    worker.assert_not_called()
+    assert driver.dispatch("cancel", {}) == {"state": "cancel_requested"}
+
+
+def test_head_completion_rejects_untrusted_peer_then_accepts_mounted_cert(monkeypatch, core_cert, tmp_path):
+    from aiohttp import web
+
+    other_cert = make_cert(tmp_path)
+
+    async def exercise():
+        received = []
+
+        async def complete(request):
+            body = await request.json()
+            received.append(body["action_id"])
+            return web.json_response({"ok": True, "action_id": body["action_id"]})
+
+        app = web.Application()
+        app.router.add_post("/api/acp/complete", complete)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(core_cert, core_cert.with_suffix(".key"))
+        runner = web.AppRunner(app)
+        await runner.setup()
+        try:
+            await web.TCPSite(runner, "127.0.0.1", 0, ssl_context=tls).start()
+            monkeypatch.setenv("AGENT_CORE_URL", f"https://127.0.0.1:{runner.addresses[0][1]}")
+            monkeypatch.setattr(head, "ACP_ATTEMPTS", 1)
+            monkeypatch.setenv("AGENT_CORE_CA_CERT", str(other_cert))
+            with pytest.raises(head.aiohttp.ClientConnectorCertificateError):
+                await head.completion_callback()("untrusted", "error", {})
+            assert not received
+            monkeypatch.setenv("AGENT_CORE_CA_CERT", str(core_cert))
+            await head.completion_callback()("trusted", "completed", {})
+            assert received == ["trusted"]
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "core.example"])
+@pytest.mark.parametrize("use_default", [True, False])
 def test_completion_retries_until_core_acknowledges_the_same_action(
-    monkeypatch, host, ca_file, tls_mode, check_hostname,
+    monkeypatch, host, use_default, core_cert, configured_core,
 ):
     monkeypatch.setenv("AGENT_CORE_URL", f"https://{host}:15678/")
-    if ca_file:
-        monkeypatch.setenv("AGENT_CORE_CA_CERT", ca_file)
-    else:
-        monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
-    context = ssl.create_default_context()
+    if use_default:
+        monkeypatch.delenv("AGENT_CORE_CA_CERT")
     contexts = []
+    create_context = ssl.create_default_context
 
     def make_context(cafile):
         contexts.append(cafile)
-        return context
+        return create_context(cafile=str(core_cert))
 
-    monkeypatch.setattr(head.ssl, "create_default_context", make_context)
+    monkeypatch.setattr(ssl, "create_default_context", make_context)
     monkeypatch.setattr(head.asyncio, "sleep", AsyncMock())
     captured = []
     replies = iter([
@@ -658,18 +741,18 @@ def test_completion_retries_until_core_acknowledges_the_same_action(
             return Response()
 
     monkeypatch.setattr(head.aiohttp, "ClientSession", Client)
-    asyncio.run(head.notify_completion("head_gesture_test", "error", {"error": "Head is not powered"}))
+    asyncio.run(head.completion_callback()("head_gesture_test", "error", {"error": "Head is not powered"}))
 
     assert len(captured) == 3
-    assert contexts == [ca_file]
+    assert contexts == ["/run/helios-core-ca/cert.pem" if use_default else str(core_cert)]
     expected = {
         "action_id": "head_gesture_test", "status": "error",
         "result": {"error": "Head is not powered"}, "tool": "head_gesture",
     }
     for url, options in captured:
         assert url == f"https://{host}:15678/api/acp/complete"
-        assert options["ssl"].verify_mode == tls_mode
-        assert options["ssl"].check_hostname is check_hostname
+        assert options["ssl"].verify_mode == ssl.CERT_REQUIRED
+        assert options["ssl"].check_hostname is False
         assert options["allow_redirects"] is False
         assert {key: value for key, value in options["json"].items() if key != "ts"} == expected
 
@@ -680,14 +763,13 @@ def test_unconfirmed_completion_blocks_next_motion(monkeypatch, capsys, reply_wr
     execute = AsyncMock()
     notify = AsyncMock(side_effect=RuntimeError("Agent Core did not acknowledge the action ID"))
     monkeypatch.setattr(driver, "execute", execute)
-    monkeypatch.setattr(head, "notify_completion", notify)
     cancelled = threading.Event()
     action_id = head._AdmittedHeadAction("head_gesture_test")
     if reply_written:
         driver.response_sent(action_id)
     else:
         monkeypatch.setattr(head, "MCP_RESPONSE_TIMEOUT_SECONDS", 0)
-    driver.run_action(action_id, [], 25, {}, cancelled)
+    driver.run_action(action_id, [], 25, {}, cancelled, notify)
     if reply_written:
         notify.assert_awaited_once_with("head_gesture_test", "completed", {"state": "completed"})
         reason = "did not acknowledge"
@@ -707,7 +789,22 @@ def test_unconfirmed_completion_blocks_next_motion(monkeypatch, capsys, reply_wr
     execute.assert_awaited_once()
 
 
-def test_head_and_teaching_share_motion_gate(monkeypatch):
+def test_long_motion_does_not_add_another_mcp_timeout(monkeypatch):
+    driver = enabled_driver()
+    clock = Mock()
+    clock.monotonic.side_effect = [0, head.MAX_SEQUENCE_SECONDS]
+    monkeypatch.setattr(head, "time", clock)
+    monkeypatch.setattr(driver, "execute", AsyncMock())
+    action_id = head._AdmittedHeadAction("head_gesture_test")
+    action_id.response_written = Mock()
+    driver.run_action(action_id, [], 25, {}, threading.Event(), AsyncMock())
+    action_id.response_written.wait.assert_called_once_with(0)
+    schema = driver.get_tool()["inputSchema"]
+    assert head.MAX_SEQUENCE_SECONDS == 52
+    assert schema["x-completion"]["timeout"] == head.MAX_SEQUENCE_SECONDS + head.CLEANUP_RESERVE_S
+
+
+def test_head_and_teaching_share_motion_gate(monkeypatch, configured_core):
     gate = threading.Lock()
     driver = enabled_driver(motion_gate=gate)
     execute = AsyncMock()
