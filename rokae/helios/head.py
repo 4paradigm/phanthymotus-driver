@@ -414,14 +414,14 @@ class HeliosHead:
                 self.shutdown_deadline = time.monotonic() + SHUTDOWN_WAIT_S
             if self.cancelled is not None:
                 self.cancelled.set()
-            return self.worker
+            return self.worker, self.shutdown_deadline
 
     def stop(self):
-        worker = self.begin_shutdown()
+        worker, deadline = self.begin_shutdown()
         if worker is not None and worker is not threading.current_thread():
-            worker.join(timeout=max(0, self.shutdown_deadline - time.monotonic()))
+            worker.join(timeout=max(0, deadline - time.monotonic()))
             if worker.is_alive():
-                raise RuntimeError(f"等待 {SHUTDOWN_WAIT_S} 秒后头部动作线程仍未退出，请在 iNex HMI 确认头部状态")
+                raise RuntimeError(f"等待 {SHUTDOWN_WAIT_S:g} 秒后头部动作线程仍未退出，请在 iNex HMI 确认头部状态")
 
     def get_tool(self):
         motion_actions = list(MOTION_ACTION_PARAMS)

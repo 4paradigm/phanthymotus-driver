@@ -281,20 +281,7 @@ class InexSession:
             msg = await self.receive(deadline)
             if type(msg.get("id")) is not int or msg["id"] != request_id:
                 continue
-            if method == "robot/power_on":
-                return checked_result(method, msg)
-            reply = msg.get("result")
-            if msg.get("error") is not None or not isinstance(reply, dict):
-                raise RuntimeError(f"iNex rejected {method}: {msg.get('error')}")
-            for field in ("status", "reject_reason", "error_code"):
-                if field in reply and _integer(reply[field], field) != 0:
-                    raise RuntimeError(f"iNex rejected {method}: {field}={reply[field]}")
-            # The HMI lease messages use mine; motion messages must provide
-            # an explicit success code, not just a JSON-RPC result object.
-            if not method.startswith("session/") and not ({"status", "error_code"} & reply.keys()):
-                fields = ", ".join(sorted(reply)[:12]) or "none"
-                raise RuntimeError(f"iNex {method} did not acknowledge success (result fields: {fields})")
-            return reply
+            return checked_result(method, msg)
 
     async def sample(self, *, deadline=math.inf):
         baseline = time.monotonic()

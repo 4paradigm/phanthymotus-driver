@@ -13,7 +13,8 @@ import aiohttp
 import pytest
 
 from common.vendor_runtime import DriverBundle, make_handler, marked_strings
-from rokae.helios.arm_teach import ArmTeach, core_tls_context, notify_core
+from rokae.helios.acp import core_tls_context
+from rokae.helios.arm_teach import ArmTeach, notify_core
 from rokae.helios.teach_inex import ESTOP, JOINT, PLAN, SYSTEM, TeachSession
 
 

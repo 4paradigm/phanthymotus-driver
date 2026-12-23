@@ -47,13 +47,24 @@ def test_motion_requires_explicit_success(session, result):
     assert not session.pending
 
 
-@pytest.mark.parametrize("result, accepted", [
-    ({"code": 0}, True), ({"code": 0, "status": 0}, True),
-    ({"status": 0}, False), ({"code": True}, False), ({"code": 0.0}, False),
-    ({"code": 1, "status": 0}, False), ({"code": 0, "error_code": 1}, False),
-    ({"code": 0, "ok": False}, False),
+@pytest.mark.parametrize("method, result, accepted", [
+    ("robot/halt", {"status": 0.0}, False),
+    ("robot/halt", {"status": 0, "ok": False}, False),
+    ("robot/halt", {"status": 0}, True),
+    ("plan/cancel", {"error_code": 0}, True),
+    ("plan/cancel", {"error_code": 0, "reject_reason": 1}, False),
+    ("session/status", {"mine": True}, True),
+    ("session/status", {"mine": True, "ok": False}, False),
+    ("robot/power_on", {"code": 0}, True),
+    ("robot/power_on", {"code": 0, "status": 0}, True),
+    ("robot/power_on", {"status": 0}, False),
+    ("robot/power_on", {"code": True}, False),
+    ("robot/power_on", {"code": 0.0}, False),
+    ("robot/power_on", {"code": 1, "status": 0}, False),
+    ("robot/power_on", {"code": 0, "error_code": 1}, False),
+    ("robot/power_on", {"code": 0, "ok": False}, False),
 ])
-def test_websocket_power_acknowledgement_is_consistent(result, accepted):
+def test_websocket_acknowledgement_is_consistent(method, result, accepted):
     reply = {"id": 1, "result": result}
     joint = joint_controller.InexSession("left")
     joint.socket = Mock(send_json=AsyncMock())
@@ -62,7 +73,7 @@ def test_websocket_power_acknowledgement_is_consistent(result, accepted):
     head = InexHeadSession(Mock(send_json=AsyncMock(), receive_json=AsyncMock(return_value=reply)),
                            threading.Event())
     for client in (joint, head):
-        request = client.rpc("robot/power_on", {"group": 4})
+        request = client.rpc(method, {"group": 4} if method == "robot/power_on" else {})
         if accepted:
             assert asyncio.run(request) == result
         else:
