@@ -1249,8 +1249,10 @@ class A3Nodes:
 
         # BMS and emergency topics publish at ~100 Hz; decode and forward only
         # the latest received sample at 1 Hz so silent periods emit nothing.
+        # Use a dedicated group so 500 Hz IMU on the default group cannot starve it.
         if hasattr(self.robot, "create_timer"):
-            self._slow_state_timer = self.robot.create_timer(1.0, self._publish_slow_states)
+            self._slow_state_timer = self.robot.create_timer(
+                1.0, self._publish_slow_states, callback_group=MutuallyExclusiveCallbackGroup())
 
         self.audio_topics = {}
         self._audio_publishers = {}
@@ -2011,11 +2013,13 @@ class A3Nodes:
         raw = self._protobuf_json(channel)
         timestamp = (raw.get("header") or {}).get("timestamp") or {}
         packs = raw.get("bms_datas") or []
+        sample_time_s = int(timestamp.get("seconds") or 0)
         out = {
-            "sample_time_s": int(timestamp.get("seconds") or 0),
             "charger_connected": any(pack.get("charger_state") == "ChargerConnected" for pack in packs),
             "charging": any(pack.get("power_supply_status") == "PowerSupplyStatus_CHARGING" for pack in packs),
         }
+        if sample_time_s:
+            out["sample_time_s"] = sample_time_s
         for index, pack in enumerate(packs):
             out[f"pack{index}_soc_percent"] = pack.get("charge") or 0
             out[f"pack{index}_voltage_v"] = (pack.get("voltage") or 0) / 1000
@@ -3396,7 +3400,8 @@ class BatteryPlugin:
                 "battery",
                 self.nodes.streams["battery"],
                 "Dual-pack battery state stream published at 1 Hz only when fresh BMS messages arrive "
-                "(silent when no messages are received). Fields: sample_time_s (int epoch seconds), "
+                "(silent when no messages are received). Fields: optional sample_time_s (int epoch seconds, "
+                "omitted when the message carries no timestamp), "
                 "charger_connected (bool), charging (bool), and per pack i: pack{i}_soc_percent (%), "
                 "pack{i}_voltage_v (V), pack{i}_current_a (A; positive=charging, negative=discharging), "
                 "pack{i}_temperature_c (C), and optional pack{i}_fault (present only on abnormal status). "
@@ -3612,9 +3617,9 @@ class McModePlugin:
     RESOURCES = ["base", "leg", "arm_l", "arm_r", "hand_l", "hand_r", "waist", "head"]
 
     ACTIONS = {
-        "get_state": ([], "查询当前姿态、切换状态，以及 stand/lie_down 此刻是否可执行"),
-        "stand": ([], "起立到可控站立态 MOTION（经 skillpilot，与遥控器同链路："
-                      "[PD_STAND →] GET_UP → MOTION）；完成后 ACP 回报，已在 MOTION 时直接返回 done"),
+        "get_state": ([], "Query current posture, transition state, and whether stand/lie_down are currently available."),
+        "stand": ([], "Stand up to controllable MOTION posture via SkillPilot (same path as the remote: "
+                      "[PD_STAND ->] GET_UP -> MOTION); reports completion via ACP, or returns done immediately if already in MOTION."),
         "lie_down": ([], "Lie down from standing via SkillPilot (LIE_DOWN -> PASSIVE zero-torque state); "
                          "reports completion via ACP, or returns done immediately if already lying down. "
                          "In PASSIVE state, auto_charging.charge_start is rejected because it requires MOTION."),
@@ -3633,8 +3638,9 @@ class McModePlugin:
         schema["x-completion"] = {"actions": ["stand", "lie_down"],
                                   "timeout": self.COMPLETION_TIMEOUT_S}
         return tool("mc_mode", "actuator",
-                    "整机姿态：stand 起立到可控站立态 MOTION（其他运动卡的前提），lie_down 躺下，"
-                    "两者与遥控器同走 skillpilot；get_state 查看当前姿态与可执行动作",
+                    "Whole-body posture control: stand transitions to controllable MOTION posture (prerequisite for other motion cards), "
+                    "lie_down transitions to lying down, both via SkillPilot on the same path as the remote; "
+                    "get_state queries current posture and available actions.",
                     schema)
 
     def start(self):
@@ -6542,7 +6548,7 @@ class AutoChargingPlugin:
 
     ACTIONS = {
         "charge_start": ([], "Start autonomous charging (navigate to the dock and plug in; requires MOTION posture and fresh Idle or Finished SkillPilotState)."),
-        "charge_stop": (["confirm"], "Stop autonomous charging (cancels navigation while docking; unplugs and ends charging when docked). Requires confirm=true while actively charging."),
+        "charge_stop": (["confirm"], "Stop autonomous charging (cancels navigation while docking; unplugs and ends charging when docked). Requires boolean confirm=true unless fresh SkillPilotState reports not charging."),
         "reset": ([], "Clear Failed state and return to Idle."),
         "state": ([], "Read SkillPilot MQTT auto-charging state; returns unknown when feedback is missing or older than 5 s."),
     }
@@ -6570,7 +6576,7 @@ class AutoChargingPlugin:
         schema = action_schema(self.ACTIONS, {
             "confirm": {
                 "type": "boolean",
-                "description": "Required true to confirm charge_stop while the robot is actively charging.",
+                "description": "Required true to confirm charge_stop unless fresh SkillPilotState reports not charging.",
             },
         })
         schema["x-is-dangerous"] = True
@@ -6586,9 +6592,9 @@ class AutoChargingPlugin:
             "actuator",
             "Autonomous charging control via MDU SkillPilotService/AutoCharging HTTP RPC and SkillPilotState "
             "MQTT feedback. charge_start requires MOTION posture and fresh Idle or Finished state; "
-            "charge_stop requires boolean confirm=true while actively charging (not required when cancelling "
-            "an in-progress charge_start); reset clears Failed state back to Idle; lifecycle stop cancels "
-            "an active charge_start.",
+            "charge_stop requires boolean confirm=true unless fresh SkillPilotState reports not charging "
+            "(card stop and motion interrupt do not require confirm); reset clears Failed state back to Idle; "
+            "lifecycle stop cancels an active charge_start.",
             schema,
         )
 
@@ -6681,15 +6687,20 @@ class AutoChargingPlugin:
                 pending.stop_in_flight = False
 
     @classmethod
-    def _is_charging_status(cls, status) -> bool:
-        if not isinstance(status, dict):
+    def _is_known_not_charging(cls, status) -> bool:
+        if not status or status.get("auto_charging") == cls._CHARGING_STATE:
             return False
-        if status.get("auto_charging") == cls._CHARGING_STATE:
-            return True
         battery = status.get("battery")
-        return isinstance(battery, str) and "Charging" in battery and "NotCharging" not in battery
+        return isinstance(battery, str) and "NotCharging" in battery
 
     def _stop_charge(self, *, active_only=False, confirm=None):
+        if not active_only and confirm is not True:
+            _, status = self.nodes.skill_status_sample()
+            if not self._is_known_not_charging(status):
+                return _rejected(
+                    "INVALID_ARGUMENT",
+                    "charge_stop requires boolean confirm=true when charging or when fresh SkillPilotState not-charging status is unavailable",
+                )
         with self._lock:
             pending = self._pending
             starting = self._starting
@@ -6713,13 +6724,6 @@ class AutoChargingPlugin:
             return self._stop_charge(active_only=active_only, confirm=confirm)
         if active_only:
             return {"state": "idle"}
-        if confirm is not True:
-            _, status = self.nodes.skill_status_sample()
-            if self._is_charging_status(status):
-                return _rejected(
-                    "INVALID_ARGUMENT",
-                    "charge_stop requires boolean confirm=true while robot is charging",
-                )
         after = time.monotonic()
         response = self._submit_command("charge_stop")
         with self._lock:

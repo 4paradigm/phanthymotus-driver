@@ -120,8 +120,8 @@ class FakeNode:
             return True
         return False
 
-    def create_timer(self, period, callback):
-        timer = types.SimpleNamespace(period=period, callback=callback)
+    def create_timer(self, period, callback, callback_group=None):
+        timer = types.SimpleNamespace(period=period, callback=callback, callback_group=callback_group)
         self.timers.append(timer)
         return timer
 
@@ -4957,7 +4957,7 @@ class RpcDispatchTests(unittest.TestCase):
         done = threading.Event()
         with patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
             start = charging.dispatch("charge_start", {})
-            self._charging_status("Plugging")
+            self._charging_status("Plugging", battery="BatteryState_DualBattery_NotCharging_Normal")
             self.assertNotIn("action_id", charging.dispatch("charge_stop", {}))
             self.assertEqual(charging.dispatch("interrupt_charge", {}), {"state": "stopping"})
             self._charging_status("Charging")
@@ -5155,6 +5155,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
 
         charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle", battery="BatteryState_DualBattery_NotCharging_Normal")
         done = threading.Event()
         with patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
             stop = charging.dispatch("charge_stop", {})
@@ -5187,10 +5188,20 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(schema["x-hooks"], {"on_interrupt_motion": {"action": "interrupt_charge"}})
         self.assertNotIn("charge_stop", schema["x-action-params"]["reset"]["description"])
         self.assertNotIn("先 charge_stop", charging_tool["description"])
+        self.assertNotIn("not required when cancelling an in-progress charge_start", charging_tool["description"])
+        self.assertIn("not charging", charging_tool["description"])
 
-        mc_schema = find_plugin(self.plugins, "mc_mode").get_tool()["inputSchema"]
+        mc_tool = find_plugin(self.plugins, "mc_mode").get_tool()
+        mc_schema = mc_tool["inputSchema"]
         self.assertNotIn("x-is-dangerous", mc_schema)
         self.assertNotIn("confirm", mc_schema["properties"])
+        for text in (
+            mc_tool["description"],
+            mc_schema["x-action-params"]["get_state"]["description"],
+            mc_schema["x-action-params"]["stand"]["description"],
+            mc_schema["x-action-params"]["lie_down"]["description"],
+        ):
+            self.assertTrue(text.isascii(), f"mc_mode description must be English: {text!r}")
         lie_desc = mc_schema["x-action-params"]["lie_down"]["description"]
         self.assertIn("PASSIVE", lie_desc)
         self.assertIn("charge_start", lie_desc)
@@ -5212,60 +5223,107 @@ class RpcDispatchTests(unittest.TestCase):
         calls = self.transport.calls_to("SkillPilotService", "AutoCharging")
         self.assertEqual([body["command"] for _, body in calls], ["AutoChargingCommand_STOP"])
 
-    def test_charge_stop_confirmation_follows_battery_enum_and_freshness(self):
+    def test_charge_stop_confirmation_is_default_deny_until_fresh_not_charging(self):
         charging = find_plugin(self.plugins, "auto_charging")
-        self._charging_status("Idle", battery="BatteryState_DualBattery_Charging")
-        rejected = charging.dispatch("charge_stop", {})
-        self.assertEqual(rejected["state"], "rejected")
-        self.assertEqual(rejected["code"], "INVALID_ARGUMENT")
-        self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
 
-        with patch.object(charging, "_track", return_value="auto_charging_ok"):
-            allowed = charging.dispatch("charge_stop", {"confirm": True})
-        self.assertEqual(allowed["action_id"], "auto_charging_ok")
-
-        # NotCharging, Navigating, and stale (>5 s) states do not require confirm.
-        cases = [
-            ("not_charging", lambda: self._charging_status("Idle", battery="BatteryState_DualBattery_NotCharging_Normal")),
-            ("navigating", lambda: self._charging_status("Navigating")),
-            ("stale_charging", lambda: (self._charging_status("Charging", battery="BatteryState_DualBattery_Charging"),
-                                        setattr(self.nodes, "_skill_status_received_at", self.nodes._skill_status_received_at - 6))),
+        # Any missing, stale, unknown, or charging state rejects unconfirmed charge_stop.
+        denied_cases = [
+            ("never_received", lambda: self.nodes._clear_skill_state()),
+            ("stale_not_charging", lambda: (
+                self._charging_status("Idle", battery="BatteryState_DualBattery_NotCharging_Normal"),
+                setattr(self.nodes, "_skill_status_received_at", self.nodes._skill_status_received_at - 6),
+            )),
+            ("battery_missing", lambda: self._charging_status("Idle")),
+            ("battery_unknown", lambda: self._charging_status("Idle", battery="BatteryState_UNKNOWN")),
+            ("auto_charging_charging", lambda: self._charging_status(
+                "Charging", battery="BatteryState_DualBattery_NotCharging_Normal")),
+            ("idle_dual_battery_charging", lambda: self._charging_status(
+                "Idle", battery="BatteryState_DualBattery_Charging")),
         ]
-        for label, setup in cases:
-            with self.subTest(case=label):
+        for label, setup in denied_cases:
+            with self.subTest(denied=label):
                 self.transport.calls.clear()
                 setup()
-                with patch.object(charging, "_track", return_value=f"act_{label}"):
-                    res = charging.dispatch("charge_stop", {})
-                self.assertEqual(res["action_id"], f"act_{label}")
-                calls = self.transport.calls_to("SkillPilotService", "AutoCharging")
-                self.assertEqual([body["command"] for _, body in calls], ["AutoChargingCommand_STOP"])
+                rejected = charging.dispatch("charge_stop", {})
+                self.assertEqual(rejected["state"], "rejected")
+                self.assertEqual(rejected["code"], "INVALID_ARGUMENT")
+                self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
+                with patch.object(charging, "_track", return_value=f"confirmed_{label}"):
+                    allowed = charging.dispatch("charge_stop", {"confirm": True})
+                self.assertEqual(allowed["action_id"], f"confirmed_{label}")
+                self.assertEqual(
+                    [body["command"] for _, body in self.transport.calls_to("SkillPilotService", "AutoCharging")],
+                    ["AutoChargingCommand_STOP"],
+                )
 
-    def test_charge_stop_not_blocked_during_charge_start_or_hooks_while_charging(self):
+        # Fresh non-charging states allow unconfirmed charge_stop.
+        for state in ("Idle", "Navigating"):
+            with self.subTest(allowed=state):
+                self.transport.calls.clear()
+                self._charging_status(state, battery="BatteryState_DualBattery_NotCharging_Normal")
+                with patch.object(charging, "_track", return_value=f"act_{state}"):
+                    res = charging.dispatch("charge_stop", {})
+                self.assertEqual(res["action_id"], f"act_{state}")
+                self.assertEqual(
+                    [body["command"] for _, body in self.transport.calls_to("SkillPilotService", "AutoCharging")],
+                    ["AutoChargingCommand_STOP"],
+                )
+
+    def test_charge_stop_gate_applies_during_charge_start_but_hooks_bypass(self):
         charging = find_plugin(self.plugins, "auto_charging")
-        self._charging_status("Charging", battery="BatteryState_DualBattery_Charging")
+        self._charging_status("Idle", battery="BatteryState_DualBattery_NotCharging_Normal")
+        self.nodes._skill_status_received_at -= 6  # stale -> default-deny for charge_stop
 
         # Idle interrupt_charge and lifecycle stop never require confirm.
         self.assertEqual(charging.dispatch("interrupt_charge", {}), {"state": "idle"})
         self.assertEqual(charging.dispatch("stop", {}), {"state": "idle"})
         self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
 
-        # Active charge_start (_pending) allows charge_stop / interrupt_charge / stop without confirm.
-        charging._pending = device._ChargingAction("act_start", "charge_start", 0.0, time.monotonic() + 60)
-        res = charging.dispatch("charge_stop", {})
+        # Active charge_start (_pending): unconfirmed charge_stop is rejected without mutating _pending.
+        pending = device._ChargingAction("act_start", "charge_start", 0.0, time.monotonic() + 60)
+        charging._pending = pending
+        rejected = charging.dispatch("charge_stop", {})
+        self.assertEqual(rejected["state"], "rejected")
+        self.assertEqual(rejected["code"], "INVALID_ARGUMENT")
+        self.assertIs(charging._pending, pending)
+        self.assertFalse(pending.stopping)
+        self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
+
+        res = charging.dispatch("charge_stop", {"confirm": True})
         self.assertEqual(res, {"header": {"code": "0"}})
         self.assertEqual([body["command"] for _, body in self.transport.calls_to("SkillPilotService", "AutoCharging")],
                          ["AutoChargingCommand_STOP"])
-        self.assertEqual(charging.dispatch("interrupt_charge", {}), {"state": "stopping"})
-        self.assertEqual(charging.dispatch("stop", {}), {"state": "stopping"})
+
+        # interrupt_charge and lifecycle stop still send STOP on stale state without confirm.
+        for hook_action in ("interrupt_charge", "stop"):
+            with self.subTest(pending_hook=hook_action):
+                self.transport.calls.clear()
+                charging._pending = device._ChargingAction("act_start", "charge_start", 0.0, time.monotonic() + 60)
+                hook_res = charging.dispatch(hook_action, {})
+                self.assertEqual(hook_res, {"header": {"code": "0"}})
+                self.assertEqual(
+                    [body["command"] for _, body in self.transport.calls_to("SkillPilotService", "AutoCharging")],
+                    ["AutoChargingCommand_STOP"],
+                )
         charging._pending = None
 
-        # In-flight charge_start (_starting) defers stop without requiring confirm.
+        # In-flight charge_start (_starting): unconfirmed charge_stop leaves _stop_requested False;
+        # confirm=True, interrupt_charge, and stop all set _stop_requested True.
         charging._starting = True
         try:
-            deferred = charging.dispatch("charge_stop", {})
-            self.assertEqual(deferred["state"], "stopping")
-            self.assertTrue(charging._stop_requested)
+            self.transport.calls.clear()
+            rejected = charging.dispatch("charge_stop", {})
+            self.assertEqual(rejected["state"], "rejected")
+            self.assertEqual(rejected["code"], "INVALID_ARGUMENT")
+            self.assertFalse(charging._stop_requested)
+            self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
+
+            for action, args in (("charge_stop", {"confirm": True}), ("interrupt_charge", {}), ("stop", {})):
+                with self.subTest(starting_action=action):
+                    charging._stop_requested = False
+                    deferred = charging.dispatch(action, args)
+                    self.assertEqual(deferred["state"], "stopping")
+                    self.assertTrue(charging._stop_requested)
         finally:
             charging._starting = False
             charging._stop_requested = False
@@ -5459,9 +5517,15 @@ class MirrorStreamTests(unittest.TestCase):
         self.assertIsNot(bms_group, estop_group)
         self.assertIsNot(bms_group, nodes._joint_callback_group)
         self.assertIsNot(estop_group, nodes._joint_callback_group)
+        timer_group = nodes._slow_state_timer.callback_group
+        self.assertIsNotNone(timer_group)
+        self.assertIsNot(timer_group, bms_group)
+        self.assertIsNot(timer_group, estop_group)
+        self.assertIsNot(timer_group, nodes._joint_callback_group)
         battery_desc = find_plugin(plugins, "battery").get_tool()["description"]
         self.assertIn("pack{i}_current_a", battery_desc)
         self.assertIn("silent", battery_desc)
+        self.assertIn("omitted", battery_desc)
 
     def test_slow_state_timer_publishes_only_latest_and_stays_silent_without_new_messages(self):
         bms_topic = "/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel"
@@ -5576,18 +5640,19 @@ class MirrorStreamTests(unittest.TestCase):
         self.assertNotIn("pack0_fault", out)
         self.assertNotIn("ABNORMAL", json.dumps(out))
 
-        # c) Omitted proto3 zero fields default to 0.
-        with patch.object(nodes, "_protobuf_json", return_value={"bms_datas": [{}]}):
-            out = nodes._decode_bms(wrapper)
-        self.assertEqual(out, {
-            "sample_time_s": 0,
-            "charger_connected": False,
-            "charging": False,
-            "pack0_soc_percent": 0,
-            "pack0_voltage_v": 0.0,
-            "pack0_current_a": 0.0,
-            "pack0_temperature_c": 0.0,
-        })
+        # c) Omitted proto3 zero fields default to 0; missing/zero timestamp omits sample_time_s.
+        for payload in ({"bms_datas": [{}]}, {"header": {"timestamp": {"seconds": "0"}}, "bms_datas": [{}]}):
+            with patch.object(nodes, "_protobuf_json", return_value=payload):
+                out = nodes._decode_bms(wrapper)
+            self.assertNotIn("sample_time_s", out)
+            self.assertEqual(out, {
+                "charger_connected": False,
+                "charging": False,
+                "pack0_soc_percent": 0,
+                "pack0_voltage_v": 0.0,
+                "pack0_current_a": 0.0,
+                "pack0_temperature_c": 0.0,
+            })
 
         # d) Non-normal abnormal_state emits pack{i}_fault verbatim.
         faulted = {
