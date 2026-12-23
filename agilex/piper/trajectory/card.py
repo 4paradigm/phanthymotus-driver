@@ -163,6 +163,11 @@ class Card:
             frames, timing = servo_adapter.schedule(path)
             result['sampled_model_envelope'] = sampled_envelope(frames)
             if self.executor:
+                deadline = self.executor.deadline_ms()
+                result['execution_deadline_ms'] = deadline
+                if deadline is not None and timing['proposed_ms'] > deadline:
+                    result['execution_ready'] = False
+                    result['execution_blockers'].append('execution_deadline_exceeded')
                 try:
                     self.executor.check_path(frames)
                     result['workcell_preview']='passed'

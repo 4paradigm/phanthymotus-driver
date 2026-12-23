@@ -43,9 +43,10 @@ def schedule(path):
         raise ValueError('expected_40ms_ik_path')
     q = [tuple(map(math.radians,six(p['joints_deg']))) for p in path]
     duration = path[-1]['ms']
+    changes = [delta(a,b) for a,b in zip(q,q[1:])]
     # Leave 20% of each nominal step for feedback error. This is a timing
     # proposal only, not an acceleration- or jerk-qualified motion plan.
-    slots = [max(1,math.ceil(delta(a,b)/(.8*STEP))) for a,b in zip(q,q[1:])]
+    slots = [max(1,math.ceil(change/(.8*STEP))) for change in changes]
     count = sum(slots)
     if count > 12000:
         raise ValueError('servo_plan_too_long')
@@ -56,6 +57,10 @@ def schedule(path):
         frames.append(end)
     return frames, dict(profile='2d2b249',period_ms=PERIOD,frames=len(frames),
                         requested_ms=duration,proposed_ms=count*PERIOD,
+                        minimum_ms_at_step_limit=math.ceil(sum(changes)*PERIOD/STEP),
+                        requested_peak_joint_deg_s=round(math.degrees(max(changes))/.04,3),
+                        requested_peak_step_deg_at_20hz=round(math.degrees(max(changes))*PERIOD/40,3),
+                        step_limit_deg=round(math.degrees(STEP),3),
                         retimed=count*PERIOD!=duration,
                         peak_step_deg=round(math.degrees(max(delta(a,b) for a,b in zip(frames,frames[1:]))),6))
 

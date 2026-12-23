@@ -230,3 +230,23 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(result['state'],'feedback_available')
         self.assertEqual(executor.target_binding({'right_can_interface':'legacy'}),('right','legacy'))
         self.assertEqual(executor.target_binding({'target_arm':'left','right_can_interface':'legacy'}),('left',''))
+
+    def test_deadline_rejects_slow_preview_and_execution(self):
+        self.config['execution_deadline_s']=10
+        snapshot=feedback()
+        snapshot.update(can_interface='test',motion_enabled=True,
+                        control_mode='CAN_CTRL(0x1)',enabled=[True]*6,
+                        joints_deg=[-3.187,86.937,-94.92,2.583,23.924,2.007])
+        snapshot['faults']['teach_status']='DISABLED(0x0)'
+        self.runner.validator=card.validate
+        c=card.Card('test',lambda:snapshot,self.runner)
+        result=c.dispatch('preview',{})
+        self.assertEqual(result['state'],'preview_only',result)
+        self.assertIn('execution_deadline_exceeded',result['execution_blockers'])
+        self.assertFalse(result['execution_ready'])
+        timing=result['offline_servo_timing']
+        self.assertGreater(timing['minimum_ms_at_step_limit'],10000)
+        self.assertGreater(timing['requested_peak_step_deg_at_20hz'],timing['step_limit_deg'])
+        result=c.dispatch('execute',{'accepted_ms':timing['proposed_ms'],'confirm_motion':True})
+        self.assertEqual(result['reason'],'execution_deadline_exceeded')
+        self.assertEqual(self.runtime.calls,[])

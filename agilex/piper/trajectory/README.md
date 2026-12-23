@@ -13,10 +13,16 @@ an XZ-plane figure eight relative to the measured starting pose. Preview
 reports sampled joint angles and a proposed servo duration. The virtual TCP
 and sampled capsule collision model require physical calibration and additional
 validation before motion.
-The initial demonstration defaults are width 100 mm, height 150 mm and
-requested planning duration 10 seconds. The servo schedule may increase
-the proposed duration to satisfy its per-frame limits. Height can be requested
-up to 200 mm, but the current pose and IK reachability determine feasibility.
+The demonstration defaults are width 100 mm, height 150 mm and requested
+planning duration 10 seconds. The Shanghai test configuration also specifies
+an actual execution deadline of 10 seconds. The verified legacy servo profile
+cannot achieve that deadline for the supplied starting pose: preview reports
+the retimed duration, a lower bound under the step limit, and the nominal
+joint velocity and step required by the requested schedule. A slow plan is
+blocked with `execution_deadline_exceeded`; an elapsed deadline during motion
+aborts the sequence through the existing stop path. The faster control profile
+requires separate hardware interface and tracking validation.
+Height can be requested up to 200 mm, subject to IK reachability.
 
 Use `execution_readiness` for an explicit list of current blockers.
 `get_status` also reports joint limits and the modeled XYZ position when
