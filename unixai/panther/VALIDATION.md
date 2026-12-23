@@ -242,5 +242,6 @@ This follow-up adds no Docker packages, mounts or card declarations.
 
 ## Host static localization adaptation - 2026-12-23
 
-- **Scope**: offline unit tests only (`unixai/panther/tests/test_host_localization.py`); **not verified on physical Panther hardware**.
+- **Hardware run on `ae319a3`** (one Panther, saved map): `load_map` returned `localized`; `navigate_to_tag` completed a 0.67 m goal with about 0.23 m overshoot; the next 3.6 m goal aborted about 0.7 m short. Self returns at base_link x 0.15..0.27, y -0.18..-0.08 passed the old `self_filter_box_m` and blocked the Nav2 controller and spin recovery.
+- **Filter box change**: the wider box covers all 676 near-body returns in 10 recorded `/scan` frames. **Navigation with the new box, and building a new map, are not verified on hardware yet.**
 - **Covered offline**: host socket detection and `/unix_slam/*` fallback when absent; `_host_mode` protocol, empty-reply, `ok: false`, and connection errors; `list_maps`; `load_map` (success without `_call`, unknown map, switch failure clearing `active_map` and blocking navigation, unsettled `_localize` returning `localizing` and blocking navigation); `start_mapping` (duplicate, missing-scan, and active-nav guards; rollback to previous map or `idle`; combined error when rollback fails); `stop_mapping` (archive-before-switch order, missing `<name>.yaml` guard, switch-failure cleanup); archived `free_thresh` clamping (`0.25 -> 0.196` leaving vendor original and `0.196` untouched); and `unload_map`.
