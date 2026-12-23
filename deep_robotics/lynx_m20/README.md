@@ -77,64 +77,15 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 ## gas_sensor
 
-M20 Pro only. The `gas_sensor` sensor card reads six verified concentrations
-from the local GOS gas-modbus UDP relay (default `127.0.0.1:8686`, configured
-by `gas_sensor.host` / `gas_sensor.udp_port` in YAML): CO/H2S/CO2/NOX in PPM,
-O2 in %VOL and EX in %LEL. No serial access, Modbus writes, alarm interpretation
-or unverified hardware metrics are provided. It has no public action, query
-button or arguments: the bundle lifecycle starts it, it publishes `data/json`
-flat samples on `/<ns>/lynx_m20/gas_sensor`; internal `start`/`stop`/`info`
-and the tool-name default cover lifecycle/diagnostics; MCP `info` retains
-`topic_out` metadata, published samples do not.
+M20 Pro 六气体只读卡。通过 GOS 原厂 gas-modbus 的 UDP 中继读取 CO、H₂S、CO₂、NOX（ppm）、O₂（%VOL）和 EX（%LEL）。中继地址由 `gas_sensor.host` 和 `gas_sensor.udp_port` 配置，默认 `127.0.0.1:8686`。卡片不直接访问串口，不写 Modbus 寄存器，不解释报警或校准状态。
 
-On M20 Pro, the card is discoverable by default, including when its config
-section is absent or null. A non-mapping section disables only the gas card.
-Standard never registers it. Set
-`M20_GAS_SENSOR_ENABLED=false` in `/opt/phanthy-motus/.env` (or
-`gas_sensor.enabled: false` in YAML) to explicitly hide it.
+- **输出**　通过 `/<ns>/lynx_m20/gas_sensor` 发布扁平 `data/json`。使用中继给出的工程量 `value`，不按 `magnification` 再次换算。六项显示统一保留两位小数并附单位（例如 `0.00 ppm` 和 `20.91 %VOL`），只影响显示，不表示测量精度。过期、无效或停止时显示 `—`，且 `fresh=false`。MCP 的 `info` 和默认工具调用另含 `topic_out`。卡片由生命周期管理，不提供模型业务动作。
 
-Discovery never acquires the relay. The vendor relay keeps only its last
-receiver, so the operator must confirm on site that nothing else consumes it
-before setting `M20_GAS_RELAY_EXCLUSIVE=true` in the host's persistent
-`/opt/phanthy-motus/.env`. Without that authorization, the registered card
-accepts start as `ready` without opening a socket. This is a deliberate exception
-to the usual sensor `running` response: only an authorized receiver can run.
-The start response, status frame and `info` report `ready` with the same
-explanation in `error`, unavailable readings and `fresh=false`. Stopping clears
-that explanation in the final `idle` frame. An unavailable publisher or failed
-status publication fails start. A module or constructor failure skips only this
-card. Shared bridge startup errors still fail the driver.
+- **注册**　与 `odometry`、`navigation` 一样仅在 Pro 上可用。市场清单对应默认 Standard 型号，Pro 工具以运行时 `tools/list` 为准。Pro 默认注册，缺省或空配置段兼容默认值。设置 `gas_sensor.enabled: false` 或环境变量 `M20_GAS_SENSOR_ENABLED=false` 可隐藏。非法配置段、模块加载、构造或发布器创建失败会记录日志并跳过本卡。共享 Bridge 启动失败仍由 Driver 处理。已保存的画布若引用缺失的工具，须先恢复该工具或调整画布。
 
-The observed relay supplies decimal `value` in the stated engineering unit.
-Treat `magnification` as metadata and do not rescale the value again. The
-vendor has not confirmed calibration or alarm semantics.
+- **授权**　原厂中继只保留最后一个接收端。确认现场独占后，才可在宿主 `/opt/phanthy-motus/.env` 设置 `M20_GAS_RELAY_EXCLUSIVE=true`。两个环境变量都由 `env_file` 提供，镜像切换后仍生效。变量缺失时使用 YAML 默认值；显式设置时去除首尾空白，忽略大小写，仅 `true` 生效。MCP 不能授权。未获独占授权时 `start` 不创建 socket，返回 `ready`，且与 `info` 和状态帧一样，通过 `error` 说明原因。只有采集启动后才返回 `running`，实际读数可用性看 `fresh`。
 
-Both variables reach the container through the standard `env_file`, so the
-device-specific authorization is reused across image updates
-until explicitly revoked. `service.yml` deliberately does not list them in
-`environment`, because a Compose default would override `.env`. An absent
-variable keeps its YAML default; `false` or any value other than `true` fails
-closed. MCP arguments cannot authorize the takeover.
-
-`start` registers the receiver once (repeated start does not register twice).
-If initial registration is refused or reset, the worker uses the same retry path.
-If the relay stays silent for 15 s (for example after it restarts and forgets
-its receiver), the card re-sends the registration on the same socket; no extra
-socket is opened. Samples older than three seconds or invalid/disconnected data
-expose `—` values and `fresh=false`. The 3 s freshness window is a conservative
-operational estimate (on-site fresh readings were observed with sub-second age;
-the maximum frame interval is not validated). The 15 s silence retry is a
-rate-limited recovery default, not a vendor timing guarantee. Non-transient
-socket errors terminate the worker, clear readings and fail closed. An initial
-registration failure persists in info and is published as an error until stop
-or a new start. A DDS publication failure invalidates readings but keeps
-the same receiver for the next sample or invalidation retry. A failed final
-publication preserves the disconnect reason in `info`. After a fatal socket
-error, retry the system lifecycle start or restart the driver through the
-official deployment workflow if recovery is needed. `stop` releases the local
-worker and socket without destroying the shared DDS Bridge. Vendor-side
-unregistration is not guaranteed. Start after stop/disconnect opens a new
-receiver and waits for a new sample.
+- **恢复与停止**　重复启动不重复登记。首次登记遇到拒绝或连接重置，或中继重启后静默时，沿用同一 socket 每 15 秒重登记。3 秒过期阈值基于现场亚秒级读数保守选取，15 秒为限频重试间隔，两者均非厂商保证。短时发布失败会撤销读数并保留接收端，等待新样本或重试失效帧。致命通信错误会保留原因并释放接收端，需要重新启动卡片。停止后发布 `idle` 并释放本地接收线程和 socket，保留共享 Bridge，不保证原厂端注销。停止未确认时应重试 `stop`，期间拒绝重启。
 
 ## Battery
 

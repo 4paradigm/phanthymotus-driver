@@ -23,7 +23,7 @@ MAGIC = bytes.fromhex("22010f01")
 
 
 def env_flag(name: str, default: bool) -> bool:
-    """Deployment env overrides YAML; any value other than "true" fails closed."""
+    """Only a trimmed, case-insensitive true enables a deployment override."""
     value = os.environ.get(name)
     return default if value is None else value.strip().lower() == "true"
 
@@ -73,9 +73,7 @@ def decode_frame(raw: bytes) -> dict[str, float]:
 def _format_display_value(value: float | None, unit: str) -> str:
     if value is None:
         return "—"
-    number = float(value)
-    rendered = str(int(number)) if number.is_integer() else f"{number:.3f}"
-    return f"{rendered} {unit}"
+    return f"{value:.2f} {unit}"
 
 
 class GasSensorPlugin:
@@ -110,17 +108,13 @@ class GasSensorPlugin:
         )
 
     def prepare_publisher(self) -> None:
+        # Registration owns error handling. Never advertise a missing DDS lane.
         if self.publisher is None:
-            try:
-                from std_msgs.msg import String
+            from std_msgs.msg import String
 
-                self.publisher = self.nodes.core.create_publisher(String, self.topic, 10)
-            except Exception as exc:
-                self._clear_sample("gas publisher unavailable")
-                logging.getLogger(__name__).warning(
-                    "gas_sensor registered without a publisher (%s); start will report error",
-                    type(exc).__name__,
-                )
+            self.publisher = self.nodes.core.create_publisher(String, self.topic, 10)
+            if self.publisher is None:
+                raise RuntimeError("gas publisher unavailable")
 
     def start(self) -> dict:
         # DriverBundle.start_all() does not acquire the dispatch lock.
@@ -145,9 +139,7 @@ class GasSensorPlugin:
             if self.error:
                 result["error"] = self.error
             elif not self.exclusive_authorized:
-                result["error"] = (
-                    "Exclusive relay registration requires on-site confirmation and M20_GAS_RELAY_EXCLUSIVE=true"
-                )
+                result["error"] = "Relay blocked: confirm M20_GAS_RELAY_EXCLUSIVE on site"
             return result
 
     def _info(self) -> dict:

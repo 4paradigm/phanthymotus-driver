@@ -227,32 +227,33 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 nodes.core.start.assert_called_once()
                 nodes.close.assert_not_called()
 
-    def test_optional_gas_publisher_failure_does_not_abort_driver_startup(self):
-        nodes = Mock(is_pro=True, streams={})
-        with (
-            patch.dict(
-                os.environ,
-                {"M20_MODEL_VARIANT": "pro", "M20_GAS_RELAY_EXCLUSIVE": "true"},
-                clear=True,
-            ),
-            patch.object(device, "M20Nodes", return_value=nodes),
-            patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=Mock())}),
-            patch.object(nodes.core, "create_publisher", side_effect=AttributeError("missing API")),
-        ):
-            plugins = device.build_plugins(
-                {"battery": {"enabled": False}}, "lynx_m20", Mock()
-            )
-            gas = next(plugin for plugin in plugins if type(plugin).__name__ == "GasSensorPlugin")
-            self.assertIsNone(gas.publisher)
-            self.assertEqual("gas publisher unavailable", gas.dispatch("info", {})["error"])
-            with patch("socket.socket") as sock:
-                for authorized in (False, True):
-                    gas.exclusive_authorized = authorized
-                    self.assertEqual("error", gas.start()["state"])
-                    self.assertEqual("gas publisher unavailable", gas.dispatch("info", {})["error"])
+    def test_failed_gas_publisher_is_not_advertised_to_core(self):
+        from common.vendor_runtime import DriverBundle
+
+        for authorized, failure in (("false", None), ("true", RuntimeError("duplicate lane"))):
+            nodes = Mock(is_pro=True, streams={}, rtsp_streams={}, state_output=[])
+            nodes.core.create_publisher.return_value = None
+            nodes.core.create_publisher.side_effect = failure
+            with (
+                self.subTest(authorized=authorized),
+                patch.dict(os.environ, {
+                    "M20_MODEL_VARIANT": "pro", "M20_GAS_RELAY_EXCLUSIVE": authorized,
+                }, clear=True),
+                patch.object(device, "M20Nodes", return_value=nodes),
+                patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=Mock())}),
+                patch("socket.socket") as sock,
+                self.assertLogs(level="WARNING") as logs,
+            ):
+                plugins = device.build_plugins({"battery": {"enabled": False}}, "test", Mock())
+                bundle = DriverBundle(plugins)
+                names = {tool["name"] for tool in bundle.get_all_tools()}
+                self.assertNotIn("gas_sensor", names)
+                self.assertTrue({"state", "motion", "navigation"} <= names)
+                self.assertIsNone(bundle.dispatch("gas_sensor", {"action": "start"}))
+                nodes.core.start.assert_called_once()
+                nodes.close.assert_not_called()
                 sock.assert_not_called()
-            nodes.core.start.assert_called_once()
-        nodes.close.assert_not_called()
+            self.assertTrue(any("gas_sensor" in line for line in logs.output))
 
     def test_bridge_worker_failure_triggers_existing_shutdown_path(self):
         instance = object.__new__(bridge.CoreBridge)

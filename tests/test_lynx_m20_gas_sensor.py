@@ -138,6 +138,7 @@ class IntegrationTests(unittest.TestCase):
             fake.connect.assert_called_once_with(("127.0.0.1", 8686))
             fake.send.assert_called_once_with(b"read")
             published = [json.loads(c.args[0].data) for c in card.publisher.publish.call_args_list]
+            sample = next(p for p in published if p["fresh"])
             self.assertEqual(
                 {
                     "Carbon Monoxide",
@@ -150,10 +151,13 @@ class IntegrationTests(unittest.TestCase):
                     "fresh",
                     "age_s",
                 },
-                set(next(p for p in published if p["fresh"])),
+                set(sample),
             )
             self.assertEqual("gas relay disconnected", published[-1]["error"])
-            self.assertTrue(any(p["fresh"] and p["Oxygen"] == "20.910 %VOL" for p in published))
+            self.assertEqual("0.00 ppm", sample["Carbon Monoxide"])
+            self.assertEqual("277.00 ppm", sample["Carbon Dioxide"])
+            self.assertEqual("20.91 %VOL", sample["Oxygen"])
+            self.assertEqual("0.00 %LEL", sample["Combustible Gas"])
             self.assertEqual("—", card.dispatch("info", {})["Oxygen"])
             self.assertEqual("idle", card.dispatch("stop", {})["state"])
             fake.close.assert_called()
@@ -165,6 +169,7 @@ class DeploymentTests(unittest.TestCase):
             (None, False, False),
             (None, True, True),
             ("true", False, True),
+            (" TRUE ", False, True),
             ("false", True, False),
             ("typo", True, False),
             ("", True, False),
@@ -255,7 +260,7 @@ class DeploymentTests(unittest.TestCase):
                 streams=streams,
                 rtsp_streams={},
                 motion_event_topic="/test/events",
-                core=Mock(),
+                core=core,
                 robot=Mock(),
                 close=Mock(),
                 state_output=[],
@@ -290,6 +295,7 @@ class DeploymentTests(unittest.TestCase):
                 cfg["gas_sensor"] = section
             else:
                 cfg.pop("gas_sensor", None)
+            core = Mock()
             environ = {"M20_MODEL_VARIANT": mode}
             if env is not None:
                 environ["M20_GAS_SENSOR_ENABLED"] = env
@@ -297,16 +303,15 @@ class DeploymentTests(unittest.TestCase):
                 self.subTest(mode=mode, section=section, env=env),
                 patch.dict(os.environ, environ, clear=True),
                 patch.object(device, "M20Nodes", side_effect=make_nodes),
-                patch(
-                    "deep_robotics.lynx_m20.gas_sensor.GasSensorPlugin.prepare_publisher"
-                ) as prepare,
+                patch.dict(sys.modules, {"std_msgs.msg": types.SimpleNamespace(String=Mock())}),
             ):
                 bundle = DriverBundle(
                     device.build_plugins({**cfg, "battery": {"enabled": False}}, "test", Mock())
                 )
                 names = {t["name"] for t in bundle.get_all_tools()}
                 self.assertEqual(expected_gas, "gas_sensor" in names)
-                self.assertEqual(expected_gas, prepare.called)
+                topics = [call.args[1] for call in core.create_publisher.call_args_list]
+                self.assertEqual(int(expected_gas), topics.count("/test/lynx_m20/gas_sensor"))
                 if not expected_gas:
                     with patch("socket.socket") as sock:
                         self.assertIsNone(bundle.dispatch("gas_sensor", {"action": "start"}))
@@ -332,6 +337,7 @@ class DeploymentTests(unittest.TestCase):
                 ("ready", False, "—"), (blocked["state"], blocked["fresh"], blocked["Oxygen"])
             )
             self.assertIn("M20_GAS_RELAY_EXCLUSIVE", blocked["error"])
+            self.assertLessEqual(len(blocked["error"]), 60)
             self.assertEqual(blocked["error"], start["error"])
             for action in ("info", "gas_sensor"):
                 info = card.dispatch(action, {})
@@ -497,7 +503,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(1, len(clients))
         relay.sendto(packet(), peer)
         wait_frame(lambda frame: frame["fresh"])
-        self.assertEqual("20.910 %VOL", card.dispatch("info", {})["Oxygen"])
+        self.assertEqual("20.91 %VOL", card.dispatch("info", {})["Oxygen"])
         wait_frame(lambda frame: not frame["fresh"])
         self.assertEqual("—", card.dispatch("info", {})["Oxygen"])
         relay.sendto(packet(), peer)
