@@ -12,6 +12,19 @@ from test_driver import driver, FakeNode, FakeRos1, LINK_ORDER, JOINT_NAMES, ROO
 
 
 class SensorTests(unittest.TestCase):
+    def test_chassis_telemetry_imu_precedes_invalid_controller_fallback(self):
+        topic='/motus/kuavo5w/chassis/imu'
+        self.assertIn('/motus/kuavo5w/chassis/odom',self.ros.subscriptions)
+        self.assertIn('/motus/kuavo5w/chassis/amcl_pose',self.ros.subscriptions)
+        self.assertTrue({'/odom', '/move_base/amcl_pose', '/imu'}.isdisjoint(self.ros.subscriptions))
+        self.ros.subscriptions[topic][1]({'header':{'frame_id':'imu_link'},
+            'orientation':dict(w=1.,x=0.,y=0.,z=0.),'orientation_covariance':[0.]*9,
+            'angular_velocity':dict(x=1.,y=2.,z=3.),'linear_acceleration':dict(x=0.,y=0.,z=9.81)})
+        self.ros.raw()
+        sample=self.hub.snapshot('imu')
+        self.assertTrue(sample['valid'])
+        self.assertEqual(sample['vendor']['topic'],topic)
+
     def setUp(self):
         self.ros, self.node = FakeRos1(), FakeNode()
         self.hub = driver.KuavoSensors({}, 'test', self.ros, self.node)
@@ -21,7 +34,7 @@ class SensorTests(unittest.TestCase):
         self.hub.close()
 
     def odom(self, vx=1., vy=2., wz=3., child='base_link', secs=0):
-        self.ros.subscriptions['/odom'][1]({
+        self.ros.subscriptions['/motus/kuavo5w/chassis/odom'][1]({
             'header': {'stamp': {'secs': secs, 'nsecs': 0}, 'frame_id': 'odom'},
             'child_frame_id': child,
             'pose': {'pose': {'position': dict(x=0., y=0., z=0.)}},
@@ -140,7 +153,7 @@ class SensorTests(unittest.TestCase):
             'linear_acceleration': dict(x=0., y=0., z=9.81)})
         sample = self.hub.snapshot('imu')
         self.assertTrue(sample['valid'])
-        self.assertEqual(sample['vendor']['topic'], '/imu')
+        self.assertEqual(sample['vendor']['topic'], '/motus/kuavo5w/chassis/imu')
         self.assertEqual(sample['quaternion'], [1., 0., 0., 0.])
         self.assertEqual(sample['rpy'], [0., 0., 0.])
         self.assertIsNone(sample['free_acceleration'])
@@ -527,7 +540,7 @@ class SensorTests(unittest.TestCase):
         with patch.object(ros, 'subscribe', wraps=ros.subscribe) as subscribe:
             hub = driver.KuavoSensors({}, 'test', ros, FakeNode())
         try:
-            call = next(c for c in subscribe.call_args_list if c.args[0] == '/odom')
+            call = next(c for c in subscribe.call_args_list if c.args[0] == '/motus/kuavo5w/chassis/odom')
             self.assertEqual(call.kwargs.get('throttle_ms', 0), 0)
         finally:
             hub.close()
@@ -572,7 +585,7 @@ class SensorTests(unittest.TestCase):
         self.assertFalse(self.hub.snapshot('loco_state')['valid'])
         self.odom(vx=math.nan)
         self.assertFalse(self.hub.snapshot('loco_state')['valid'])
-        self.ros.subscriptions['/odom'][1]({})
+        self.ros.subscriptions['/motus/kuavo5w/chassis/odom'][1]({})
         self.assertEqual(self.hub.snapshot('loco_state')['twist'], [None] * 6)
 
     def test_odom_receipt_time_is_stable_and_capture_time_remains_separate(self):
@@ -658,11 +671,11 @@ class SensorTests(unittest.TestCase):
         self.assertEqual([p['format'] for p in tool['topic_out']], ['data/json', 'state/odom'])
 
     def test_loco_display_falls_back_to_explicit_odom_frame_and_expires(self):
-        self.ros.subscriptions['/odom'][1]({'header': {'frame_id': 'odom'}, 'child_frame_id': 'base_link',
+        self.ros.subscriptions['/motus/kuavo5w/chassis/odom'][1]({'header': {'frame_id': 'odom'}, 'child_frame_id': 'base_link',
             'pose': {'pose': {'position': dict(x=1., y=2., z=0.), 'orientation': dict(w=1., x=0., y=0., z=0.)}},
             'twist': {'twist': {'linear': dict(x=0., y=0., z=0.), 'angular': dict(x=0., y=0., z=0.)}}})
         display = self.hub.loco_display()
-        self.assertEqual((display['frame_id'], display['pose_source']), ('odom', '/odom'))
+        self.assertEqual((display['frame_id'], display['pose_source']), ('odom', '/motus/kuavo5w/chassis/odom'))
         self.assertFalse(display['localization_valid'])
         self.hub._seen['loco_state'] -= 1
         self.assertFalse(self.hub.loco_display()['valid'])

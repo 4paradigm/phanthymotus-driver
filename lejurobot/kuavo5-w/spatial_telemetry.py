@@ -19,7 +19,7 @@ def stamp_ns(header):
     return s*10**9+n
 
 
-def odometry_pose(message, epoch):
+def odometry_pose(message, epoch, source='/odom'):
     header = message['header']
     ns = stamp_ns(header)
     raw = message['pose']['pose']
@@ -38,7 +38,7 @@ def odometry_pose(message, epoch):
                 child_frame_id=message['child_frame_id'], position=p, quaternion=q, covariance=cov)
     quality = dict(profile='motus_slam/1', status='tracking', stamp_ns=ns,
                    stamp_source='measurement', clock_id='ros1_odom_header', epoch=epoch,
-                   pose_reference='body', pose_source='/odom',
+                   pose_reference='body', pose_source=source,
                    timestamp_semantics='vendor_ros_header', synchronization='unverified',
                    measurement=dict(schema='motus.slam_frame/1', stamp_ns=ns,
                                     frame_id=header['frame_id'], clock_id='ros1_odom_header',

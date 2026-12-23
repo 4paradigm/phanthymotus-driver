@@ -96,7 +96,7 @@ Dashboard/PR镜像部署片段把宿主机 `/opt/phanthy-motus/drivers/lejurobot
 不会因此伪造传感数据或放开运动。
 
 默认ROS网络：上位机容器通过127.0.0.1登录本机，ROS_IP=192.168.26.12；
-控制下位机192.168.26.1/lab；独立底盘192.168.26.22/jt；ROS master为192.168.26.1:11311。
+控制下位机192.168.26.1/lab；独立底盘192.168.26.22/jt。控制器ROS master为192.168.26.1:11311；底盘原生导航、状态和键盘守护使用底盘自己的ROS master（SSH到底盘后为127.0.0.1:11311）。`provisioning.master`仍用于控制器/桥接；可用`provisioning.chassis.master`覆盖底盘原生主站，旧配置未提供该字段时也默认使用底盘本机。两套主站不混用：开机遥控释放前对上位机G12和`/move_base/base_cmd_vel`的检查从控制器发布者建立只读TCPROS连接，核对发布者及消息类型，不把这些话题转发或注册到底盘控制图中。
 `provisioning` 可覆盖master、每台机器的address/user/ros_ip/workspace及上位机head_workspace；
 地址/账号也可用 `KUAVO_<ROLE>_ADDRESS/USER/ROS_IP/WORKSPACE` 环境变量覆盖。
 自动发现对应用户及/home下的厂商应用/控制工作区，匹配不唯一就报错，不猜测另一份工作区。
@@ -172,6 +172,15 @@ controller/host/chassis分别报告checking/ready/blocked及错误，不传输�
 不自动再次拉起；需要现场排障。源码升级可安装到磁盘供下次开机使用，不重启当前控制器。
 关闭auto_initialize_and_pause会禁用该服务未来自动开机启动，保留当前运行进程；不把配置切换当成急停。
 
+正常空闲交接（遥控/上层速度通路准备、AUTO进入建图）先核验底盘健康、跟踪器已结束且队列为空、
+新鲜静止里程计和上层零速度，再切换速度来源，不主动进入软急停。核验贯穿交接，
+状态改变或反馈过期会拒绝交接并请求软停。已有软停、活动任务仍走停车清理流程；
+保存/加载地图及跟踪器故障恢复涉及运行时变化，继续保留停车确认，不属于热交接。
+
+软停后无需新建卡片：在现有 `controlled_spatial` 调用 `resume_control` 恢复遥控通路。
+如仍有未确认任务，先用同卡片的 `stop_nav` 清理并确认停车，再恢复。恢复不会重放旧导航、
+速度或姿态目标；实体急停、硬件故障、未完成的地图操作会阻止恢复。恢复使能前需现场就绪、摇杆回中。
+
 监管服务等待厂商H12服务/ROS master，检查真实控制节点和原始关节发布者，忽略joy、bridge及自身订阅者。
 启动前检查 `/opt/drake/lib/libdrake.so`，显式传入库路径。固定版本63/20关节及厂商服务来源通过后，
 只请求一次初始化，等待其后新鲜BaseArm(mode=3)反馈，再请求enable=false并确认新false。
@@ -180,12 +189,34 @@ controller/host/chassis分别报告checking/ready/blocked及错误，不传输�
 开机状态超过3秒未更新会阻止运动。新运动动作在参数/限位通过后自动恢复，不恢复旧目标；
 相机、音频或基础遥测的start/info不会触发enable=true。
 
+新安装默认启用开机 G12 遥控交接（`host_runtime.remote_ready_on_first_boot: true`）。驱动在上述初始化并暂停后为本次下位机开机做 **一次** G12 交接。监管服务本身依然不请求恢复控制。交接要求 G12 来源、摇杆回中、机型和全身暂停反馈均已确认，且没有活动任务或用户控制请求。残留操作须先核验，前置条件不足时保留暂停并报告原因。
+
+普通启动的 60 秒窗口和交接前最多 20 秒的底盘反馈等待是工程超时预算。若在前 60 秒内发现可核验的旧地图事务，同次开机窗口最多延长到 180 秒；此前真机冷启动曾在控制器就绪超过 100 秒后仍读不到厂商 WebSocket，后来在延长窗口内完成了交接。180 秒是留有余量的上限。等待期间重查停止、连接代次和控制权限；控制写入开始后不自动重试整段交接。
+
+建图键盘每 80 ms 尝试发送一次帧。300 ms 租约约为 3.75 个发送周期，用来容忍少量晚到帧并限制失联后的继续输出；底盘健康反馈也独立限制为 300 ms，持续按键不能延长过期反馈的有效期。单帧底盘反馈超过 300 ms 时主动终止当前键盘会话并要求操作员重新打开面板，这是故意的 fail-safe 设计：宁可中断重开，也不在反馈过期时继续下发速度。这些是工程配置，尚无当前镜像下浏览器到车端延迟或底盘状态抖动分布的实测报告。驱动维护者应在真机采集状态帧间隔、端到端延迟和断流至停稳时间后，再评估这些阈值。
+
+开机完成报告早于独立使能来源校验时，显示 `waiting/waiting_for_enable_verification`，在原60秒窗口内继续只读等待，不提前消费控制器交接许可。停止、用户动作、连接变更和窗口过期仍会终止交接。
+
+机器人型号参数发现尚未完成或校验已过期时同样先等待，显示 `waiting/waiting_for_robot_identity`。后台发现恢复后才允许继续；不绕过型号校验，不延长开机窗口。 G12来源/回中或开机心跳晚到也先等待，对应 `waiting_for_verified_neutral_g12` 和 `waiting_for_fresh_boot_feedback`。所有只读准备共享单调时钟截止时间，冻结的旧反馈不能延长等待；桥接握手后、首个控制写入前再次统一核对依赖。
+
+导航Web连接不可用时，遥控交接改用底盘本机ROS只读检查：两次健康/AUTO/非建图/非运动状态，中间核对新鲜且持续静止的里程计。该备用操作不发模式、使能、软停或任务命令；实际控制交接仍保留原有保护检查。
+
+遥控准备由容器后台执行，不依赖画布开启智能控制。交接先建立上下两块板之间的速度桥，成功后登记遥控路由；空闲时由G12控制，底盘控制卡执行时临时接管，正常完成后归还。显式停车、急停、故障或未确认结束的操作不会自动恢复遥控。已有 `/config/config.yaml` 不会随镜像升级覆盖，旧配置需在 `host_runtime` 下补上 `remote_ready_on_first_boot: true`；仅修改配置不会立即使能当前机器人。
+
+驱动先确认底盘软停、清理旧任务并暂停原生跟踪器，在软停保护下恢复全身BaseArm和上层速度通路。最终由底盘本机再次核对AUTO、非建图、健康/使能、连续零速度输出、新鲜G12回中及里程计停稳，确认`nav_mpc_move_base`来源后才解除软停；全程只发零速度，不发位移或关节目标。上位机Linux boot ID许可在MCP接收请求前消费，下位机boot ID许可在任何控制写入前原子消费，两者均存入现有持久化数据库；因此即使容器在收到下位机反馈前重启，也不能重新登记自动恢复。容器重启、失败、重连、用户停止都不重试；已经在运行的外部控制器也不会自动接管。删除持久化数据库会丢失该历史，因此不应把清库作为恢复遥控的办法。
+
+卡片生命周期start不取消/抢占这次启动准备；底盘卡只返回ready并说明准备已延后。遥控已就绪时，两张底盘卡start保留现有上层通路，`base_servo.start`只挂接输入并保持paused，需显式resume接管。任何运动、建图、导航或停止请求都会撤销尚未完成的自动交接；旧后台流程不能在任务开始后恢复遥控。建图仍走MANUAL网页键盘，上层速度关闭；原生导航走AUTO/`nav_mpc_path_track`，上层速度关闭；这两种任务不会因启动准备而被切回遥控。
+
+诊断见`base_drive.info.control_ownership.boot_remote`（以及其他含control_ownership的info）：`waiting/preparing/ready/skipped/error`是交接结果，当前使能仍看独立实时反馈。若宿主机缺少或无法读取 `/proc/sys/kernel/random/boot_id`，开机自动交接会安全降级为 `skipped`（`persistent_host_boot_permit_unavailable`），可通过该字段定位。升级后必须让新的下位机监管服务在下次正常开机生效；旧服务不提供boot ID/G12校验信息时自动交接会跳过。仅只读使用可设置`remote_ready_on_first_boot: false`或`motion_enabled: false`。
+
 ### 数据桥接、相机和人工排障
 
 上下位机kuavo_msgs可能同名但MD5不同；自动部署会从实际控制器导出生成的Python msg/srv，
 仅供bridge/rosapi进程优先加载，不覆盖厂商工作区。消息映射变化时重载bridge，不重启控制器。
 本地固定助手每5秒检查基础bridge/电池服务；头部RGB/深度卡缺帧时分别请求固定的head/depth操作，
 不接受任意unit或命令。wrapper将旧版rosbridge绑定到loopback，设置TCP_NODELAY/2MB缓冲；不改系统ROS包。
+电池与底盘遥测读取子进程（`host/battery_relay.py`）仅在子进程内将厂商默认底盘主机名 `m485-73` 映射到底盘地址；
+若现场底盘主机名不同，可通过环境变量 `KUAVO_BATTERY_CHASSIS_HOSTNAME` 指定。
 
 默认自动输出joints/imu/loco_state/battery/laser_scan及四路图像；运行中的相机卡缺帧约每5秒重试，
 未运行的头部卡不启动相机。speaker.start同时唤醒底盘服务检查。首次安装尚未完成时卡可能返回starting/error，
@@ -285,7 +316,7 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 下位机已显式安装的开机服务负责初始化后暂停；驱动容器本身不创建硬件控制进程。
 普通执行动作会按需恢复控制并确认兼容MPC模式，已移除对外的 `switch_mode` 卡。
 `motion_enabled` 默认 `true`，未配置该字段时也默认开启；双臂/下肢关节动作还必须配置现场核验的限位，见下节。
-该开关仅允许处理运动请求，后台检查、读取传感器、卡片start/info不会触发恢复或发运动目标；原有运行时检查仍生效。
+该开关允许运动请求及上述显式配置的一次性开机遥控交接；传感器读取、卡片start/info不会触发恢复或发运动目标；原有运行时检查仍生效。
 如需只读运行，可在实际加载的配置文件中设置 `motion_enabled: false` 并重启驱动；此时拒绝运动、
 恢复控制及模式切换，仍允许状态/传感器/模型读取、软件暂停和 `stop_move`。该字段必须是 YAML 布尔值。
 `base_drive.info.feedback.motion_enabled` 与执行卡 `info.motion_enabled` 可确认当前配置。
@@ -347,7 +378,7 @@ sensor/actuator 卡片实现系统生命周期动作；`model` 为读取型 reso
 业务参数通过 `x-action-params` 分组并声明动作各自的 required；`dispatch()` 返回普通 dict，HTTP 层只包装一次 MCP content。
 `config.yaml` 的 `plugins.<card>.enabled` 决定卡片是否暴露。
 
-初始化流程等待实际BaseArm反馈（mode=3），再进入软件暂停；新的运动动作自动恢复控制。
+初始化流程等待实际BaseArm反馈（mode=3），再进入软件暂停；启用一次性开机遥控交接且全部保护通过时会准备G12，其他情况下保留暂停。新的运动动作仍可按需准备控制。
 不提供单独的模式切换/恢复卡，底盘、手臂等执行卡的 `stop_move` 和中断 hook 仍会全身软件暂停。
 底盘执行卡已从 `loco` 更名为 `base_drive`，动作、单位、ACP及`base`资源锁保持一致。
 旧部署配置的`plugins.loco`自动迁移为新名称；若同时指定`plugins.base_drive`，以新键为准。
@@ -366,8 +397,9 @@ sensor/actuator 卡片实现系统生命周期动作；`model` 为读取型 reso
 
 | 动作 | 参数 | 行为 |
 | --- | --- | --- |
-| `start_mapping` | `map_name` | 按厂商流程启动 Cartographer，随后恢复上位遥控器所需的 AUTO 速度通路；不覆盖已有同名地图 |
+| `start_mapping` | `map_name` | 按厂商流程在MANUAL启动Cartographer，保持网页键盘通路、关闭上位速度；不覆盖已有同名地图 |
 | `stop_mapping` | 无 | 保存地图/路网、重启厂商地图服务，载入并确认地图文件身份 |
+| `reconcile_mapping` | `map_name`、`confirm_abandon=true` | 仅在底盘已重启且旧任务不再可能运行时，放弃对应的失效建图记录；不保存、不删除文件/点位，不发运动或恢复控制 |
 | `tag_place` | `name`，可选 `description` | 保存当前 map 系 x/y/yaw；建图期间先绑定当前建图会话 |
 | `untag_place` / `list_tags` | `name` / 无 | 删除/列出当前地图语义点，列表含相对距离和方向 |
 | `list_maps` / `load_map` | 无 / `map_name` | 列出底盘和上位机归档地图 / 如有需要从归档恢复到底盘，再载入并切回自动模式 |
@@ -401,7 +433,8 @@ SSH RPC 辅助源码随镜像构建，每次在底盘执行固定操作，使用
 
 导航的提交、查询和取消均核验为同一服务提供者。ACP 使用厂商返回的 task_id 跟踪，
 到达还需核对地图、位姿和零速反馈；不是“服务返回 success 就完成”。
-速度上限默认0.15m/s、可设范围0.05–0.5m/s，实际速度由厂商规划器和避障决定。避障距离为0.5m。
+速度上限默认0.15m/s、可设范围0.05–0.5m/s，实际速度由厂商规划器和避障决定。直达导航避障距离为0.2m（仍待当前镜像完整真机运动验收）。
+工程护栏阈值说明：到达复核容差 `0.15 m / 0.15 rad` 是在厂商 `0.10` 目标阈值之上留出的停稳滑行与定位抖动余量；打点激光匹配分数阈值 `0.3`、速度桥限幅 `0.8 m/s` / `1.0 rad/s` 为工程保守阈值；正常导航完成后空闲 `10 s` 交回 G12 为已确认的产品约定。
 `base_drive` 和新卡共用内部 base 动作锁及 Agent Core 的 base 资源声明，中断走 `stop_nav`。地图流程每次ChangeMode均等待实际模式反馈再发下一条命令，不把接口应答当作模式已切换；载图若收到厂商8211模式前置条件拒绝，保留错误ACP但不遗留“远端仍在执行”的锁，允许重试。超时/断连仍保留未确认状态。
 停止会先请求全身禁用，不因旧导航提交阻塞这一步，再按顺序原生取消并核实停稳。
 
@@ -415,8 +448,20 @@ SSH RPC 辅助源码随镜像构建，每次在底盘执行固定操作，使用
 匹配明确时才向 Cartographer 发初始位姿，并用激光与回读位姿复核。
 如果起点匹配不明确，载图结果会提示定位未确认。回到起点附近、停稳后重新调用 `load_map`。
 旧地图没有建图起点记录时，继续使用厂商原有的定位流程。
-`base_drive`和`controlled_spatial`可以同时start；start共用准备结果，不因卡片都开启就占用运动锁。只有正在执行的动作互斥。建图前停止自动位姿/速度动作并暂停`base_servo`输入，松开遥控器；停稳检查使用连续新鲜原始`/odom`，不以网页残留的非零velocity误判。`start_mapping`在厂商MANUAL模式启动建图后切回AUTO，并同时确认建图仍有效和AUTO模式反馈；全身板G12遥控器经MPC使用底盘的自动速度源，若一直停留在MANUAL，输入会被底盘仲裁屏蔽。AUTO在这里表示速度输入通路，不代表自动探索，驱动不发送探索目标。全身软件暂停或底盘软急停仍会阻止遥控运动；切换底盘模式不会解除这两层暂停。驱动不关闭厂商遥控节点，但自动命令与遥控命令会共享厂商底盘控制链路，不能保证同时操作的结果；不要在自动动作期间拨动摇杆。`stop_move`是全身软件暂停，也会影响经过全身控制器的遥控输入，并非只取消MCP请求。
+`base_drive`和`controlled_spatial`可以同时start，共用底盘预检。已有建图会话时，两张卡的start只报告准备已延后，不取消任务、不切模式、不解除暂停；`base_servo.start`只连接输入并保持paused。厂商跟踪器队列为空且明确发布`FINISH_STOP`时可能不再发布速度；此时暂停确认使用底盘软停和新鲜静止里程计，不等待不存在的空闲零速流。已结清但遗留的`chassis_preparation.delivery_uncertain=false`记录，在无控制/地图/导航任务且两次新鲜网页反馈确认空闲时，可通过只读`held_stationary`再次确认软停、跟踪器结束和静止里程计后自动核销；不解除软停、不恢复运动。真正未确认的释放请求、导航提交和其他忙状态仍保留阻断。
+
+建图采用厂家网页的手动通路：`start_mapping`先关闭上位机速度输出、确认底盘软停并取消旧原生任务，在底盘MANUAL模式开始建图，之后保持MANUAL。无需G12遥控器，不再为遥控器恢复AUTO。全身BaseArm与底盘MANUAL是不同状态。`executing`仅表示操作已开始，ACP完成才确认建图就绪；若此期间打开`mapping_console`，面板自动等待同一次建图完成后再准备键盘，不发送方向或解除软停。停止、保存、断线、失焦或该次建图失败会取消等待，旧面板不会接管新建图会话。
+
+`start_mapping`是本次建图遥控授权，返回及完成ACP都会用英文提示调用`mapping_console`、不要使用G12遥控器。在15678画布执行`controlled_spatial.mapping_console`打开内嵌面板（`motus.workbench/1`）后，面板取得焦点即自动准备键盘控制，无需额外启用确认。键盘准备异步检查/停止旧任务，确认MANUAL建图和驱动使能，并收到首帧零速后才释放底盘软停；不调用全身使能，也不解除硬件急停/碰撞/故障。准备期间的方向输入被丢弃，就绪后必须重新按键。`keyboard_open/command/release/status`保留为工作台内部租约接口，不作为独立的画布/LLM动作；操作者只使用`mapping_console`。停止或ROS重连使旧页面授权失效，必须重新打开面板才能重新取得控制。
+
+按住Alt+W/S或I/K前后移动，Alt+A/D或J/L左右转向（不是平移）；也可按住方向按钮。上限0.15m/s、0.3rad/s，松开按键或Alt发送零速；面板失焦、页面隐藏或关闭会撤销控制。浏览器和底盘侧各有300ms心跳租约，底盘临时守护进程通过固定本机WebSocket `RobotMotion{vx,vy=0,vw}`发令，SSH断连/EOF、租约失效、MANUAL/建图/健康状态丢失时发零并请求底盘软停；这不是硬实时制动时延承诺。进程通过现有SSH流临时运行，不安装服务、不新增远程包或端口。
+
+整个建图会话禁止`base_drive`、`base_servo.resume`及原生导航接管，即使键盘暂时未按下。独立的arm/head/leg可在全身控制已就绪且无需共享使能/模式变更时并行；否则明确拒绝准备，不暗中改变控制状态。`stop_mapping`自动撤销面板授权、释放键盘并等待确认停稳，无需人工先点释放；停止未确认时不提交保存。键盘仍占用时载图、删除继续拒绝。确认停止失败会持久化阻塞标记，`stop_nav`经原生软停及里程计确认后才能清除。保存/载图保持底盘软停，服务重启后再次确认，地图流程不会恢复键盘或全身控制。结束建图后，上位机底盘动作重新预检，不能复用建图前的启动缓存。`stop_move`/`stop_nav`仍是全身暂停，并同时撤销键盘租约。外部厂家网页/遥控器不在本驱动内仲裁，不能与画布同时驾驶。
 建图、保存、载图和导航都返回 action_id 并通过 ACP 报终态。保存地图含厂商最终轨迹优化，可能耗时数分钟；保存响应最多等待25分钟，保存及随后的自动载图最多共30分钟。单独载图和启动建图最多150秒。HTTP调用立即返回executing，不等待优化结束；`info`在此期间显示saving及英文等待说明。保存期间缺少地图TF/定位帧不代表优化已失败，不要重启建图或重复提交保存。
+
+若进程/机器曾重启，数据库可能仍保留`saving / ChangeCartoMap`等未确认阶段。卡片启动、状态/地图查询及地图/导航操作遇到这类无本地工作线程的旧会话时，会自动核对并清理失效会话记录，无需人工执行恢复动作。清理要求底盘确实已在旧操作之后重启，连续两次新鲜状态均明确未建图、未行驶且三类任务列表为空，同时没有其他控制权或停止不确定性；任何信息缺失或变化都保留记录，后续请求间隔至少2秒再自动核查。新记录使用底盘boot ID区分开机；旧记录还要求底盘开机时间晚于旧命令、时钟一致。容器重启、地图列表出现文件、或者网页显示未建图，都不能单独证明旧保存请求已结束；不要为绕过检查而重启正在保存的底盘。自动清理只原子整理本地会话/转换记录，保留审计、地图和点位，不切模式、不恢复运动，也不清理导航/软停等其他保护。清理后继续原请求；若原请求是`stop_mapping`，则返回`completion_basis=obsolete_mapping_session_cleared`、`map_saved=false`，不声称保存成功。`info.mapping_cleanup`提供自动检查状态；`stop`/`stop_nav`不等待此检查。
+
+恢复后，`delete_map(map_name, confirm_delete=true)`可删除未被使用的残缺地图，包括0字节PGM或缺少部分配套文件的失败产物。删除按实际存在文件的大小、修改时间及SHA-256清单再次核对，不允许删除活动地图；备份和载入仍保留完整地图校验，不会把残缺文件当作有效地图。
 
 地图数据统一使用上位机持久目录 `/opt/phanthy-motus/data`（Compose 同路径挂载）：
 
@@ -431,16 +476,22 @@ SSH RPC 辅助源码随镜像构建，每次在底盘执行固定操作，使用
 保存建图成功后才把会话内的点绑定到最终地图身份。
 丢失提交/地图操作确认时不自动重试，也不因容器重启忘掉在途状态；`info` 可查看 pending。
 已知任务可再次 `stop_nav` 请求取消；提交去向、解除请求或地图变更仍不明时保持阻断，
-需要现场核对厂商状态后恢复，不提供“忽略错误继续运动”的复位入口。若`stop_mapping`已在SaveCartoMap阶段超时，可再次调用`stop_mapping`接续收尾：只读等待原保存生成完整文件（含在同步保存完成后写入的有效`.path`，且所有文件连续2秒不变），不会再次提交SaveCartoMap；随后载图并绑定原会话的语义点。保存未确认前`load_map`仍会拒绝，不能清除记录强行载图。地图转换与原生导航的阻断原因分别提示；被阻断的leg等运动请求不会发出目标或主动暂停机器人。`stop_nav`仍请求全身暂停，但不会把未确认的地图操作当作已完成。
+需要现场核对厂商状态后恢复，不提供“忽略错误继续运动”的复位入口。若`stop_mapping`已在SaveCartoMap阶段超时，可再次调用`stop_mapping`接续收尾：只读等待原保存生成完整文件（含在同步保存完成后写入的有效`.path`，且所有文件连续2秒不变），不会再次提交SaveCartoMap；随后绑定已保存文件的指纹和原会话语义点，不自动载图。保存未确认前`load_map`仍会拒绝，不能清除记录强行载图。地图转换与原生导航的阻断原因分别提示；被阻断的leg等运动请求不会发出目标或主动暂停机器人。`stop_nav`仍请求全身暂停，但不会把未确认的地图操作当作已完成。
 运行期间不要用另一客户端切换地图/改变坐标原点：周期核对不是原子的跨系统锁。
 
 离线测试覆盖任务ID、取消顺序、重启保留、地图指纹、语义点、地图转换和两卡互斥。
 已在真机只读确认服务同源、地图列表/PGM/YAML指纹及新鲜状态；
 已有现场建图、保存、载图和小范围导航/取消记录；这些不代表全场景运动验收，不能以单元测试替代现场验证。
 
+同一次建图可以反复打开 mapping_console：离开面板会释放控制并确认停车，执行 tag_place 后重新打开面板即可继续采图，地图会话和已打点不变。base_drive 与 controlled_spatial 可以同时 start，共享预检；执行时按底盘资源互斥。base_drive/base_servo 接管不能仅依据上位机 enable_vel_control 标志：还需在停车并暂停旧跟踪器、确认上位机零输出后，将底盘 mux 切为 nav_mpc_move_base 并核实反馈，再发布新目标。原生导航接管、地图流程、停止或重连后，上位机通路需重新确认。定时 move 的 ACP 仍仅表示发令持续时间和厂商看门狗窗口结束，不表示实测发生位移。
+
+键盘守护因租约等原因主动停车时，stopped 确认可能在驱动等待 ready 的读取中到达。当该帧确认厂商 RobotMotion 零速已发送且新鲜里程计已连续静止时记为键盘停车（兼容旧版软件急停停车确认），退出时保留该确认；不再等待第二帧后将连接关闭误报为停止未确认。真实未确认仍保留保护。面板在停止警告后每秒只读刷新 keyboard_status，收到 idle 且 busy=false 才清除旧警告，不自动重新接管。info.keyboard.last_failure 保留经过白名单过滤的失败原因，避免把所有错误归为同一条泛化信息。
+
+键盘SSH回复按块读取并保留未完成JSON行，避免逐字节读取超时后丢掉半帧及随后的停车确认。方向/状态请求回复期限仍为1.5秒，释放租约为12秒、全身停止为60秒；这只影响等待回复，不延长300ms运动租约。回复超时明确表示停止未确认，不能声称键盘已释放；键盘空闲状态也不能替代全身停止的独立确认。MANUAL 键盘松键只发送 RobotMotion 零速并保持会话，再按方向可继续；退出、断连或心跳超时发送零速并确认新鲜里程计静止，不要求 soft_estop=true，不反复切换调度软停。孤立会话的停止恢复使用同一零速链路。此修改尚未完成真机运动验收。
+
 #### 厂商保存与载图耗时
 
-`SaveCartoMap` 是同步的地图收尾调用，包含 Cartographer 最终优化及地图输出，并非只写一张 PGM 图片。现场 2026-11-20 的一次保存从约 00:31:59 持续到 00:51:08；期间仍有优化进度和剩余工作项，约19分钟主要发生在厂商内部。该实例不能作为正常固定耗时；轨迹、约束积压和计算资源都会影响保存，驱动不通过中断优化或改厂商SLAM参数来假装加速。保存之后仍按厂商流程重启地图服务、载入栅格/路网并确认模式。
+`SaveCartoMap` 是同步的地图收尾调用，包含 Cartographer 最终优化及地图输出，并非只写一张 PGM 图片。现场 2026-11-20 的一次保存从约 00:31:59 持续到 00:51:08；期间仍有优化进度和剩余工作项，约19分钟主要发生在厂商内部。该实例不能作为正常固定耗时；轨迹、约束积压和计算资源都会影响保存，驱动不通过中断优化或改厂商SLAM参数来假装加速。保存之后收尾建图服务并保持停车；载入栅格/路网和重定位由显式 load_map 执行。
 
 驱动减少了可避免的开销：模式已由新鲜反馈确认时不重复切换；载图等待使用轻量地图名查询，完成时再核对完整地图指纹；同一张内容未变、此前已确认载入且仍定位初始化的地图，重复 `load_map` 不再重载 Cartographer/路网，保留当前定位。内容变化、定位未初始化或无法证明状态时仍走完整载图流程。模式切换始终等待实际反馈，不能仅凭命令应答跳过前置条件。
 `info.map_transition.stage`、`map_stage_elapsed_s` 和 `last_map_operation`，以及地图ACP中的 `timing`，给出当前阶段/累计耗时和各命令阶段耗时（含模式确认），用于区分厂商优化、重启、加载与通信等待。它们是实测耗时，不是预计完成百分比。
@@ -586,11 +637,11 @@ python3 -c "import hashlib,rospy; print(hashlib.sha256(rospy.get_param('/humanoi
 
 | 卡片/操作 | 实际执行者与通路 | 控制模式 | 组合规则 |
 | --- | --- | --- | --- |
-| `base_drive.move/move_relative` | 驱动定时/里程计闭环 → `/cmd_vel` → 上位机MPC → 底盘 | BaseArm；上位机速度输出开启 | 独占base；可并行arm/head/leg；显式命令会暂停base_servo |
-| `base_servo` | ActuCore navi速度流 → ControlSink → `/cmd_vel` → 上位机MPC → 底盘 | BaseArm；上位机速度输出开启 | 独占base；可并行arm/head/leg；显式底盘/导航命令优先，之后须resume并发送新帧 |
+| `base_drive.move/move_relative` | 驱动定时/里程计闭环 → `/cmd_vel` → 上位机MPC → 底盘 | BaseArm（3）、底盘AUTO；上位机速度输出开启 | 独占base；可并行arm/head/leg；显式命令会暂停base_servo |
+| `base_servo` | ActuCore navi速度流 → ControlSink → `/cmd_vel` → 上位机MPC → 底盘 | BaseArm（3）、底盘AUTO；上位机速度输出开启 | 独占base；可并行arm/head/leg；显式底盘/导航命令优先，之后须resume并发送新帧 |
 | `controlled_spatial.navigate_*` | 厂商MoveToTarget → 原生路径规划/跟踪 → `nav_mpc_path_track` | BaseArm、底盘AUTO；上位机速度输出关闭 | 独占base；目标已确认且任务正常时可并行arm/head/leg；不与遥控器/其它底盘动作同时控制 |
-| `controlled_spatial.start_mapping` | 厂商Cartographer；遥控采图走G12 → 上位机MPC | 全身保持BaseArm；建图切换后确认底盘AUTO及上位机速度输出开启 | 建图转换期间占用base；采图时只选一个底盘输入，遥控器与自动速度流不要同时发令 |
-| `controlled_spatial.stop_mapping/load_map` | 厂商地图服务 | 只在底盘停稳后切换底盘MANUAL，结束恢复AUTO；不改全身BaseArm | 地图转换独占base；未确认的转换不能被新底盘运动覆盖 |
+| `controlled_spatial.start_mapping/mapping_console` | 厂商Cartographer；画布键盘 → 底盘临时看门狗 → RobotMotion | 底盘MANUAL；上位机速度输出关闭；面板不使能全身 | 建图会话独占底盘通路；启动其它卡不抢权；独立关节仅在共享状态已就绪时并行 |
+| `controlled_spatial.stop_mapping/load_map` | 厂商地图服务 | 先释放键盘并确认停稳；按当前模式选择MANUAL零速/AUTO调度停车，再确认MANUAL；保存后回AUTO并停车、不会载图，load_map独立载图和定位；不改全身BaseArm | 地图转换独占base；未确认的转换不能被新底盘运动覆盖 |
 | `arm` | `/kuavo_arm_traj` → 厂商全身控制器 | BaseArm；不修改底盘速度开关 | 独占arms，与base/head/leg独立 |
 | `head` | `/robot_head_motion_data` → 厂商头部控制 | BaseArm；不修改底盘速度开关 | 独占head，与base/arms/leg独立 |
 | `leg` | 下肢关节轨迹/躯干位姿 → 厂商MPC/WBC | BaseArm；不修改底盘速度开关 | 独占lower_body，包含腰；与base/arms/head独立 |
@@ -752,6 +803,10 @@ SDK 对 effort 单位同时允许 N·m 或 A，因此默认 tau=null、单位未
 `odom_interface` 明确提供输出 `topic`、10Hz频率和 `timing.stamp_source: received`。速度摘要的顶层时间戳固定为驱动收到ROS消息的主机时间；厂商时间和选择原因保留于 `vendor.source_timing`，原始ROS header及 `pose` / `vendor.motus_slam` 的采集时间保持不变，避免把接收时间冒充测量时间。跨板时钟及测量到接收的延迟上限尚未验证，因此不虚报 `max_measurement_delay_ms`；navi仍可提示未声明测量延迟并保留通用有效期。当前Agent Core还必须将该声明按连线话题转发为navi的 `odom_interfaces`，仅在驱动info中存在声明不等于navi已经收到；此驱动不修改ActuCore或Agent Core。
 底盘里程计的只读输出独立于全身控制栈的启动/机型探测；探测失败会阻止运动，不会阻止读取已存在的有效 `/odom`。
 默认仅接受 child_frame_id 为 base_link/base_footprint 的 odom；真机名称不同时先核实 TF/发布器，再配置 `sensors.odom_body_frames`。
+
+驱动对里程计、AMCL 和标准 IMU 各订阅一路，默认使用 `/motus/kuavo5w/chassis/` 下的底盘中继话题。可分别用 `sensors.odom_topic`、`sensors.amcl_topic` 和 `sensors.imu_topic` 指定其他来源。旧配置若已设置 `imu_topic: /imu`，升级后仍使用该话题；需要改用底盘 IMU 时，设为 `/motus/kuavo5w/chassis/imu`。上层厂家控制器所用的 `/odom` 兼容发布独立保留。
+
+上位机仅在没有其他 `/odom` 发布者时为厂家控制器转发底盘里程计，沿用原始 ROS 时间戳。300 ms 门限依赖两端时钟同步。2026-12-18 在 Kuavo 5-W 真机上通过同一条 SSH 连接采样 12 次，底盘时钟比上位机快约 0.52–1.34 ms，最短往返 0.82 ms，两端均报告 NTP 已同步。这是当次时钟偏差，未测量里程计端到端延迟，也不代表持续监测。
 不将未经定位和漂移核实的 pose 提升为标准导航位姿。
 
 未将 `currentMpcTarget`、`optimizedState_mrt` 等期望量当作传感器；尚未实现 `motus.control/1` 连续控制入口。
@@ -841,27 +896,112 @@ requires fresh `/enable_vel_control_state` feedback after changing it. This
 state is latched, not a periodic heartbeat: a confirmed value is retained within
 the same bridge connection and invalidated on reconnect. Otherwise upper MPC output
 can select `nav_mpc_move_base` and override the native navigation velocity.
-After confirming the upper velocity switch, the goal RPC calls the chassis
-`SetDispatchMode.STATUS_IDLE` to return control to the factory dispatcher. It
-submits `MoveToTarget` only after that call succeeds. If the chassis still reports
+After confirming the upper velocity switch, the goal RPC holds the chassis
+software stop, cancels the dispatch task, and pauses the actual LQR tracker via
+`/path_track_request_service` (`OP_PAUSE`). It requires fresh paused/empty-task
+feedback, at least 0.3 s of zero tracker output, and fresh stationary odometry.
+The factory `MotionState` header holds the last event timestamp even while
+publishing continuously; tracker feedback is checked using new nonlatched
+messages from `/lqr_path_track`, rather than rejecting that event timestamp.
+`SetDispatchMode.STATUS_IDLE` returns control to the dispatcher but does **not**
+select a mux velocity source. The driver explicitly requests
+`nav_mpc_path_track` on `/twist_mux_new/in/switch/nav_source` and waits for a new
+acknowledgement from `/twist_mux_new/out/nav_source_used`; an old latched value
+does not count. Only then does it submit `MoveToTarget`. After acceptance, it
+requires new nonlatched `map`-frame tracking-path messages whose endpoint matches
+the requested goal (within 0.1 m, stable across at least three samples over
+0.2 s). This prevents resuming a different old path while new planning is pending.
+It then resumes the tracker, rechecks source ownership, and releases the software stop.
+Any unresolved step retains/reasserts the stop and reports its stage; an uncertain
+goal delivery remains blocked until reconciled. If the chassis still reports
 `nav_mpc_move_base` five seconds after accepting the goal, the driver stops and
 cancels the task.
 `navigate_to_pose` and `navigate_to_tag` accept a 0.05–0.5 m/s linear speed
 limit (default 0.15 m/s). The factory planner and obstacle handling determine
 the actual speed.
-`base_drive` and `base_servo` restore this switch before publishing; starting
-mapping restores the upper MPC remote-control route without resuming motors.
-Stops retain the software stop and require native cancellation plus fresh
-stationary odometry. Factory historical task queries can retain status 1 after
+`base_drive` and `base_servo` restore this switch before publishing. Mapping
+keeps the chassis in MANUAL with upper MPC velocity disabled; canvas keyboard
+commands use the guarded factory RobotMotion route instead.
+Stops retain the software stop and require native dispatch cancellation, a
+confirmed LQR pause/zero output, and fresh stationary odometry. The factory's
+dispatch cancellation can leave a direct LQR point task active; its path DELETE
+also rejects the currently executing edge. The driver therefore holds that task
+paused until a new goal is accepted, rather than claiming the path was deleted.
+Factory historical task queries can retain status 1 after
 a goal has been replaced; that history alone does not prove it is still active.
 
-On the commissioned robot, a supervised `navigate_to_pose` test with a 0.2 m
+In an earlier commissioned-robot validation, a supervised `navigate_to_pose` test with a 0.2 m
 forward target and 0.1 m/s requested speed kept `nav_mpc_path_track` selected.
 Map feedback recorded approximately 0.150 m displacement and 0.050 m remaining
 error; native status changed from 1 to 2 and the driver completed after its
 stationary check. The factory request uses a 0.1 m position threshold. The test
 ended with confirmed whole-body disable and chassis software stop. This checks
 the short navigation/control-ownership path, not long-route or obstacle trials.
+
+On 2026-11-25, a new 0.2 m trial did not move meaningfully: the installed
+`mcrp_global_planner/MCRPlanner` crashed in
+`PathOptimizer::objectiveFunction()` during global planning. The driver held the
+software stop when it could not confirm a replacement path. Under operator
+authorization, changing only the planner plugin and its startup-config reference
+to a private copy using the factory-listed, installed `navfn/NavfnROS` produced
+a seven-pose map-frame plan in approximately 85 ms, with the requested endpoint.
+The original factory YAML, costmaps, footprint, obstacle settings and speed
+parameters were unchanged. This was a planning-only check, not a successful
+motion test. A subsequent power cycle restored the factory MCR selection; the
+private config and rollback record for that trial remain under
+`~/.motus/navfn-validation-20261125/` on the chassis.
+
+The current driver checks the active global planner before each native navigation
+submission. If Navfn is already selected, this check does not restart LQR. If it
+finds the factory MCR planner, it confirms that the chassis is held and stationary,
+copies the factory YAML to `~/.motus/driver-navigation/global_planner.yaml` with
+Navfn selected, updates the runtime planner and startup YAML parameters, and
+restarts the LQR tracking node. It verifies the new process, planner parameters,
+planning service ownership and tracker map readiness before continuing. An
+unrecognized planner or an unconfirmed restart aborts the submission.
+
+The factory YAML stays intact. The runtime parameter changes can remain in effect
+after a failed navigation or driver exit. If a later factory stack restart restores
+MCR, the next navigation can apply the fallback again. The adjacent
+`rollback.json` records the previous parameter values for manual recovery. If
+restart confirmation times out, the driver best-effort restores the ROS parameters
+before raising, though a respawned vendor node still needs a chassis reboot or
+manual restart to reload them; an operator can undo the private config by removing
+`~/.motus/driver-navigation/` and restoring `/lqr_path_track/global_planner_plugin`
+and `/lqr_path_track/startup_global_planner_yaml` (or `/leju_node/service_move_to_target_driver`).
+
+On 2026-11-27 the MCR optimizer failed again during the reported P1 request
+(02:22:20); the LQR process respawned and the driver could not confirm the new
+path. The driver now detects a changed LQR URI/PID during path confirmation and
+reports the specific failure. `load_map` also reports an error completion when
+localization remains unconfirmed, retaining its detailed result in
+`info.last_map_localization`. Relocalization uses the chassis-local software
+hold and fresh odometry; `/enable_control_state` belongs to the other ROS master.
+Its TF listener waits for a scan covered by its actual timestamp history.
+
+A blocked native submission must not delay the physical stop request. Stop now
+requests an independent chassis hold before waiting for submission ordering.
+A chassis-local stop generation prevents an older navigation/preparation helper
+from subsequently releasing that hold. Cancellation and stationary confirmation
+are still required before clearing the unresolved-task record; a zero command
+on the upper-MPC route cannot cancel a native tracker on another mux input.
+
+The current vendor binaries still need investigation: a held Navfn `GetPlan`
+diagnostic blocked in `GlobalPlannerService::makePlanServiceCallback()` calling
+`makePlan()` on the same mutex; tracker pause/cancel replies also did not always
+produce the requested runtime state. Small navigation trials did not pass the
+complete acceptance/arrival/stop checks in that diagnostic run. A successful
+planner switch only confirms readiness to submit a goal. Path confirmation,
+velocity source verification and the separate stop-release checks still apply.
+
+`stop_nav` judges completion by a confirmed chassis output hold, fresh stationary
+odometry and a stop generation that prevents older driver requests releasing the
+hold. A missing factory `CAR_PAUSED` acknowledgement alone no longer leaves the
+driver task pending. Cancellation/pause are attempted, and their outcomes are
+retained in `info.last_navigation_stop`; successful physical stop clears the
+pending task in persistent storage. The output hold remains asserted after an
+explicit stop. A subsequent control action must prepare its own route; clearing
+metadata does not claim the factory tracker queue is empty or resume motion.
 
 ### 2026-11-20 camera/navi geometry verification
 
@@ -1012,3 +1152,13 @@ The candidate was reverted after validation; this is not a full live container
 upgrade. Native IMU silence was reproduced even in an independent SDK reader as
 root, then recovered by a camera-only device soft reboot. See the spatial input
 audit for timing, geometry limitations and deployment status.
+
+## 当前真机运行时与导航护栏摘要
+
+- **双 ROS 主站与跨主站遥测**：控制器主站为 `192.168.26.1:11311`，底盘原生导航/状态/键盘守护使用底盘本机主站（`127.0.0.1:11311`，可由 `provisioning.chassis.master` 覆盖），两套主站不混用。`host/battery_relay.py` 将底盘电池、激光、IMU、AMCL 与相机状态转发到私有 `/motus/kuavo5w/chassis/*` 话题，并提供受控 `/odom` 回退；`camera_head` 与 `camera_depth` 发布到各自独立的 `body_mount` 话题。
+- **建图起点坐标系 (`mapping_origin`)**：开始建图时自动记录起点关键帧作为 `(0, 0, 0)`，不依赖手动打 `P0` 点；位姿、点位列表、画布预览与 `navigate_to_pose` / `navigate_to_tag` 统一使用同一坐标系，并在下发底盘目标前执行逆变换。
+- **热交接、10 秒空闲窗口与软停恢复**：正常空闲交接（遥控、上层速度通路、AUTO 进建图）在核验底盘健康、跟踪器空闲、新鲜静止里程计与上层零速度后直接切换，不主动进入软急停。导航完成后保持导航通路 10 秒以便连续导航复用，超时无新目标再自动交回 G12 遥控。软停后可在现有 `controlled_spatial` 卡片直接调用 `resume_control`（有未确认任务时先 `stop_nav`）。
+- **开机一次性 G12 交接与自启开关**：新安装默认启用 `host_runtime.remote_ready_on_first_boot`。普通开机窗口为 60 秒，发现可核验的旧地图事务时最长 180 秒；任何控制写入开始后均不自动重试。只需关闭自动交接时，可将 `remote_ready_on_first_boot` 设为 `false`；需要关闭控制器开机初始化时，再关闭 `auto_initialize_and_pause` 或对应的 systemd 服务。
+- **建图键盘与恢复**：`keyboard_*` 仅作内部/工作台通道，不暴露在公有 MCP `action` 枚举中；停止或关闭 SSH 流异常时仍持久化 `keyboard_stop_unconfirmed` 栅栏，避免未确认停车放行后续控制。桥接 SSH 载荷采用显式模块拼接与 zlib 压缩。
+- **原生导航与规划器护栏**：提交目标至路径/mux/软停释放确认期间持续投递已核验内部地图，覆盖 `LocalObstacleAvoider` 延迟初始化；跟踪器卡死（如 `OP_CANCEL` 残留、`PAUSE_REJECT_AVOIDING`、`100728837`）仅在确认取消、软停且新鲜静止里程计后执行受控复位；导航默认避障间距 `avoid_distance=0.2` m，同步 TEB 基线并确保 Navfn `inflation_radius >= 0.70` m（适配 0.68 m 足迹），厂家明确错误直接透传。
+- **日志原子写与 fd-1 约束**：`host/battery_relay.py`、`host/upper_velocity_bridge.py` 与 `host/controller_boot.py` 均在子进程/长驻入口启用 `logsafe.install()`；`upper_observer()` 保持协议 stdout (fd 1) 完整，不使用 `os.dup2(2, 1)`，诊断输出经 logging 定向到 stderr。
