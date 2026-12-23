@@ -1,0 +1,749 @@
+"""Read-only Q5 IMU sensor card.
+
+Primary source: RealSense ROS 2 topics `/camera/camera/accel/sample` and
+`/camera/camera/gyro/sample` via `Q5SdkClient.sensor_snapshot("imu")`.
+
+Optional fallback (fail-closed by default; enabled only when an operator sets
+`ssh_host` via `configSchema` / `action: "config"`, `Q5_IMU_SSH_*` env vars, or
+`config.yaml`): read-only HID-IIO sysfs (`accel_3d` / `gyro_3d`) over SSH via
+the bundle's shared `q5_ssh` helper.
+
+Why a local `/sys/bus/iio` read inside `embodied-robotera-q5` does not work:
+Q5 uses a two-host hardware topology (same as `mic`, `speaker`, and
+`camera_rgb`). This driver container runs on the external Jetson Orin
+(`nvidia-desktop`), while the RealSense D455 USB camera and its HID-IIO
+`accel_3d`/`gyro_3d` sysfs nodes are physically attached to the separate
+internal x86 NUC (`192.168.8.100:2222`). On that NUC's vendor `developer`
+container, `/sys` is mounted read-only (blocking `realsense2_camera_node` from
+enabling HID scan elements), and RobotEra confirmed neither `/livox/imu`
+(no navigation license) nor D455 ROS IMU is currently available on the unit.
+
+Expected source path:
+The ROS 2 RealSense topics (`/camera/camera/accel/sample`,
+`/camera/camera/gyro/sample`) are currently inactive on shipped Q5 units, so
+out of the box with `ssh_host: ""` this card publishes `available: false`.
+The ROS 2 path is the intended long-term source once RobotEra fixes the NUC
+container's `/sys` mount; the opt-in SSH HID-IIO reader is only the interim
+workaround until then.
+
+Default host-key mode persists `known_hosts` under `/opt/phanthy-motus/data/q5_ssh_known_hosts`
+with `StrictHostKeyChecking=accept-new` (verified across container restarts
+after initial trust; falls back to an ephemeral `0o700` temp directory only
+when that mount is absent, e.g. in offline tests). After reflashing the NUC or
+if the file is corrupted, delete `/opt/phanthy-motus/data/q5_ssh_known_hosts`
+(or remove the stale entry with `ssh-keygen -R`) to re-trust the new key. Set
+`Q5_SSH_KNOWN_HOSTS` to a pre-seeded file to enforce `StrictHostKeyChecking=yes`
+from first connect.
+
+RealSense D455 exposes a 6-axis IMU without orientation, so
+`orientation_xyzw` and `euler_rpy_rad` are always `None`.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import subprocess
+import tempfile
+import threading
+import time
+
+import q5_ssh
+from q5_sdk_client import (
+    IMU_SOURCE_TOPICS,
+    empty_imu_stream,
+    snapshot_imu_streams,
+    summarize_imu_streams,
+)
+from sensor_contract import topic_out
+
+try:
+    from rclpy.node import Node
+    from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+    from std_msgs.msg import String
+
+    _HAS_ROS2 = True
+    _QOS = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
+                      history=HistoryPolicy.KEEP_LAST, depth=1,
+                      durability=DurabilityPolicy.VOLATILE)
+except Exception:
+    _HAS_ROS2 = False
+
+CARD = "imu"
+TYPE = "sensor"
+TOPIC = "/{ns}/q5/imu"
+FMT = "data/json"
+HZ = 10.0
+IIO_SAMPLE_HZ = 10.0
+NODE = "q5_imu"
+DESC = "Q5 相机 IMU：RealSense 线加速度与角速度实时数据（10 Hz，只读，无姿态输出；可选共享 SSH 配置回退读取 HID-IIO，默认关闭；常驻采集）"
+
+SSH_ENV_KEYS = {
+    "ssh_host": "Q5_IMU_SSH_HOST",
+    "ssh_port": "Q5_IMU_SSH_PORT",
+    "ssh_user": "Q5_IMU_SSH_USER",
+    "ssh_pass": "Q5_IMU_SSH_PASS",
+}
+
+IIO_SOURCE_TOPICS = {
+    "linear_acceleration": "ssh-iio://accel_3d",
+    "angular_velocity": "ssh-iio://gyro_3d",
+}
+
+IIO_MAX_ABS_VALUE = 10000.0
+_SSH_KEEPALIVE_OPTS = ("-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3")
+_SSH_BACKOFF_SCHEDULE = (2.0, 4.0, 8.0, 10.0)
+_MAX_STDERR_READ_BYTES = 4096
+
+_REMOTE_IIO_SCRIPT = r"""import json, sys, time
+from pathlib import Path
+
+hz = float(sys.argv[1]) if len(sys.argv) > 1 else 10.0
+period = 1.0 / (hz if hz > 0 else 10.0)
+
+devices = {}
+for path in sorted(Path("/sys/bus/iio/devices").glob("iio:device*")):
+    name_file = path / "name"
+    if name_file.exists():
+        devices[name_file.read_text().strip()] = path
+
+accel_dir = devices.get("accel_3d")
+gyro_dir = devices.get("gyro_3d")
+if accel_dir is None or gyro_dir is None:
+    sys.stderr.write("missing accel_3d or gyro_3d IIO device\n")
+    sys.exit(2)
+
+def _read_float(path, default=None):
+    if not path.exists():
+        if default is not None:
+            return default
+        raise FileNotFoundError(str(path))
+    return float(path.read_text().strip())
+
+accel_scale = _read_float(accel_dir / "in_accel_scale")
+accel_offset = _read_float(accel_dir / "in_accel_offset", 0.0)
+gyro_scale = _read_float(gyro_dir / "in_anglvel_scale")
+gyro_offset = _read_float(gyro_dir / "in_anglvel_offset", 0.0)
+
+try:
+    while True:
+        t0 = time.monotonic()
+        accel = [
+            (_read_float(accel_dir / f"in_accel_{axis}_raw") + accel_offset) * accel_scale
+            for axis in ("x", "y", "z")
+        ]
+        gyro = [
+            (_read_float(gyro_dir / f"in_anglvel_{axis}_raw") + gyro_offset) * gyro_scale
+            for axis in ("x", "y", "z")
+        ]
+        payload = {"ts_ms": int(time.time() * 1000), "accel": accel, "gyro": gyro}
+        sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+        remaining = period - (time.monotonic() - t0)
+        if remaining > 0:
+            time.sleep(remaining)
+except (BrokenPipeError, KeyboardInterrupt):
+    sys.exit(0)
+"""
+
+
+def _vec3(raw) -> list[float] | None:
+    if not isinstance(raw, dict):
+        return None
+    axes = []
+    for axis in ("x", "y", "z"):
+        value = raw.get(axis)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        value = float(value)
+        if not math.isfinite(value):
+            return None
+        axes.append(value)
+    return axes
+
+
+def _parse_iio_vec3(raw) -> dict[str, float] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+        return None
+    coords = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None
+        value = float(item)
+        if not math.isfinite(value) or abs(value) > IIO_MAX_ABS_VALUE:
+            return None
+        coords.append(value)
+    return {"x": coords[0], "y": coords[1], "z": coords[2]}
+
+
+def _parse_iio_line(line: str) -> tuple[dict, set[str]] | None:
+    """Parse one JSON line from the remote HID-IIO reader; returns (parsed, present_keys)."""
+    if not isinstance(line, str):
+        return None
+    text = line.strip()
+    if not text:
+        return None
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    ts_raw = obj.get("ts_ms")
+    ts_ms = ts_raw if isinstance(ts_raw, int) and not isinstance(ts_raw, bool) and ts_raw > 0 else None
+    parsed = {
+        "linear_acceleration": _parse_iio_vec3(obj.get("accel")),
+        "angular_velocity": _parse_iio_vec3(obj.get("gyro")),
+        "message_timestamp_ms": ts_ms,
+    }
+    present = {key for key in ("accel", "gyro") if key in obj}
+    return parsed, present
+
+
+def _resolve_initial_ssh_config(plugin_config: dict | None) -> dict:
+    cfg = plugin_config if isinstance(plugin_config, dict) else {}
+    defaults = {
+        "ssh_host": "",
+        "ssh_port": q5_ssh.DEFAULT_SSH_PORT,
+        "ssh_user": "",
+        "ssh_pass": "",
+    }
+    resolved = {}
+    for key, env_name in SSH_ENV_KEYS.items():
+        if env_name in os.environ:
+            resolved[key] = os.environ[env_name]
+        elif key in cfg:
+            resolved[key] = cfg[key]
+        else:
+            resolved[key] = defaults[key]
+    return q5_ssh.validate_ssh_config(
+        resolved["ssh_host"],
+        resolved["ssh_port"],
+        resolved["ssh_user"],
+        resolved["ssh_pass"],
+    )
+
+
+class _RemoteIioReader:
+    """Read-only background SSH reader for Q5 HID-IIO accel_3d and gyro_3d sysfs."""
+
+    def __init__(
+        self,
+        cfg: dict,
+        hz: float = HZ,
+        *,
+        popen_factory=subprocess.Popen,
+    ):
+        self._cfg = q5_ssh.validate_ssh_config(
+            cfg.get("ssh_host", ""),
+            cfg.get("ssh_port", q5_ssh.DEFAULT_SSH_PORT),
+            cfg.get("ssh_user", ""),
+            cfg.get("ssh_pass", ""),
+        )
+        self._hz = float(hz) if isinstance(hz, (int, float)) and not isinstance(hz, bool) and hz > 0 else HZ
+        self._popen_factory = popen_factory
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._proc = None
+        self._streams: dict[str, dict] = {}
+        self._failures = 0
+
+    def start(self) -> None:
+        if not self._cfg["ssh_host"]:
+            return
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            thread = threading.Thread(target=self._run, daemon=True, name="q5_imu_ssh_iio")
+            self._thread = thread
+            thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop_event.set()
+        with self._lock:
+            proc = self._proc
+            thread = self._thread
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        proc.kill()
+            except Exception:
+                pass
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        with self._lock:
+            if self._proc is proc:
+                self._proc = None
+            if self._thread is thread and (thread is None or not thread.is_alive()):
+                self._thread = None
+
+    def ingest_line(self, line: str) -> bool:
+        result = _parse_iio_line(line)
+        if result is None:
+            return False
+        parsed, present_keys = result
+        now_monotonic = time.monotonic()
+        received_at_ms = int(time.time() * 1000)
+        message_ts_ms = parsed["message_timestamp_ms"]
+        accepted = False
+        with self._lock:
+            for field, raw_key in (("linear_acceleration", "accel"), ("angular_velocity", "gyro")):
+                vec = parsed[field]
+                if vec is not None:
+                    self._streams[field] = {
+                        "value": vec,
+                        "frame_id": None,
+                        "received_at_ms": received_at_ms,
+                        "message_timestamp_ms": message_ts_ms,
+                        "received_monotonic": now_monotonic,
+                        "source_topic": IIO_SOURCE_TOPICS[field],
+                    }
+                    accepted = True
+                elif raw_key in present_keys:
+                    # Explicitly invalid/non-finite vector invalidates any cached sample.
+                    self._streams.pop(field, None)
+        return accepted
+
+    def _log_failure(self, detail: str) -> None:
+        self._failures += 1
+        if self._failures == 1 or self._failures % 10 == 0:
+            safe = q5_ssh.escape_log_text(detail.strip(), self._cfg["ssh_pass"])
+            print(f"[{CARD}] ssh-iio fallback failed ({self._failures}): {safe}", flush=True)
+
+    def _run(self) -> None:
+        secret = self._cfg["ssh_pass"]
+        backoff_idx = 0
+        while not self._stop_event.is_set():
+            proc = None
+            stderr_file = None
+            err_detail = ""
+            got_sample = False
+            try:
+                cmd, env = q5_ssh.build_ssh_command(
+                    self._cfg,
+                    ["python3", "-", f"{self._hz:.3f}"],
+                    extra_ssh_opts=list(_SSH_KEEPALIVE_OPTS),
+                )
+                # Use a temporary file for stderr so verbose remote errors cannot deadlock stdout.
+                stderr_file = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
+                proc = self._popen_factory(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr_file,
+                    text=True,
+                    env=env,
+                )
+                with self._lock:
+                    if self._stop_event.is_set():
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        break
+                    self._proc = proc
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.write(_REMOTE_IIO_SCRIPT)
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        if self._stop_event.is_set():
+                            break
+                        if self.ingest_line(line):
+                            got_sample = True
+                            if self._failures > 0:
+                                print(f"[{CARD}] ssh-iio fallback recovered after {self._failures} failure(s)", flush=True)
+                                self._failures = 0
+                            backoff_idx = 0
+                try:
+                    rc = proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    rc = None
+                if not self._stop_event.is_set() and ((rc is not None and rc != 0) or not got_sample):
+                    try:
+                        stderr_file.seek(0)
+                        err_detail = stderr_file.read(_MAX_STDERR_READ_BYTES)
+                    except Exception:
+                        err_detail = ""
+                    detail = err_detail or f"ssh exited with status {rc}"
+                    self._log_failure(detail)
+            except Exception as exc:
+                if not self._stop_event.is_set():
+                    self._log_failure(q5_ssh.redact_secret(str(exc), secret))
+            finally:
+                if proc is not None:
+                    try:
+                        if proc.poll() is None:
+                            proc.terminate()
+                    except Exception:
+                        pass
+                    for pipe in (proc.stdin, proc.stdout):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except Exception:
+                                pass
+                if stderr_file is not None:
+                    try:
+                        stderr_file.close()
+                    except Exception:
+                        pass
+                with self._lock:
+                    if self._proc is proc:
+                        self._proc = None
+
+            if self._stop_event.is_set():
+                break
+            delay = _SSH_BACKOFF_SCHEDULE[min(backoff_idx, len(_SSH_BACKOFF_SCHEDULE) - 1)]
+            backoff_idx += 1
+            self._stop_event.wait(delay)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            raw_streams = {k: dict(v) for k, v in self._streams.items()}
+        return snapshot_imu_streams(raw_streams, IIO_SOURCE_TOPICS, time.monotonic())
+
+
+def _normalize_stream(stream: dict | None, default_topic: str) -> dict:
+    meta = empty_imu_stream(default_topic)
+    if isinstance(stream, dict):
+        for key in meta:
+            if key in stream:
+                meta[key] = stream[key]
+        meta["source_topic"] = stream.get("source_topic") or default_topic
+        meta["available"] = bool(meta["available"])
+        meta["fresh"] = bool(meta["fresh"])
+        meta["stale"] = bool(meta["stale"])
+        if meta["available"] and meta["fresh"]:
+            vec = _vec3(stream.get("value"))
+            if vec is None:
+                meta["value"] = None
+                meta["fresh"] = False
+            else:
+                meta["value"] = {"x": vec[0], "y": vec[1], "z": vec[2]}
+        else:
+            meta["value"] = None
+    return meta
+
+
+def merge_snapshots(ros_snap: dict | None, iio_snap: dict | None) -> dict:
+    """Merge primary ROS 2 and optional SSH-IIO snapshots independently per vector."""
+    ros_streams = ros_snap.get("streams") if isinstance(ros_snap, dict) and isinstance(ros_snap.get("streams"), dict) else {}
+    iio_streams = iio_snap.get("streams") if isinstance(iio_snap, dict) and isinstance(iio_snap.get("streams"), dict) else {}
+
+    merged = {}
+    for field, ros_topic in IMU_SOURCE_TOPICS.items():
+        ros_s = _normalize_stream(ros_streams.get(field), ros_topic)
+        iio_s = _normalize_stream(iio_streams.get(field), IIO_SOURCE_TOPICS[field])
+
+        if ros_s["fresh"] and ros_s["value"] is not None:
+            chosen = ros_s
+        elif iio_s["fresh"] and iio_s["value"] is not None:
+            chosen = iio_s
+        elif ros_s["available"]:
+            chosen = ros_s
+        elif iio_s["available"]:
+            chosen = iio_s
+        else:
+            chosen = empty_imu_stream(ros_topic)
+        merged[field] = chosen
+
+    return summarize_imu_streams(merged)
+
+
+def build(snap: dict | None) -> dict:
+    snap = snap if isinstance(snap, dict) else {}
+    raw_streams = snap.get("streams") if isinstance(snap.get("streams"), dict) else {}
+    accel_meta = _normalize_stream(raw_streams.get("linear_acceleration"), IMU_SOURCE_TOPICS["linear_acceleration"])
+    accel_vec = _vec3(accel_meta.pop("value"))
+    gyro_meta = _normalize_stream(raw_streams.get("angular_velocity"), IMU_SOURCE_TOPICS["angular_velocity"])
+    gyro_vec = _vec3(gyro_meta.pop("value"))
+
+    streams = {
+        "linear_acceleration": accel_meta,
+        "angular_velocity": gyro_meta,
+    }
+    available = bool(snap.get("available", False))
+    fresh = bool(snap.get("fresh", False))
+    stale = bool(snap.get("stale", False))
+
+    # Only report a top-level frame_id when both live vectors share the exact same frame.
+    common_frame = (
+        accel_meta["frame_id"]
+        if fresh and accel_meta["frame_id"] and accel_meta["frame_id"] == gyro_meta["frame_id"]
+        else None
+    )
+
+    data = {
+        "timestamp_ms": int(time.time() * 1000),
+        "received_at_ms": snap.get("received_at_ms"),
+        "fresh": fresh,
+        "available": available,
+        "age_ms": snap.get("age_ms"),
+        "stale": stale,
+        "frame_id": common_frame,
+        "accel_frame_id": accel_meta["frame_id"],
+        "gyro_frame_id": gyro_meta["frame_id"],
+        # RealSense D455 camera IMU exposes accel and gyro only; never fabricate orientation.
+        "orientation_xyzw": None,
+        "euler_rpy_rad": None,
+        "linear_acceleration_m_s2": accel_vec,
+        "angular_velocity_rad_s": gyro_vec,
+        "streams": streams,
+        "source_topics": [accel_meta["source_topic"], gyro_meta["source_topic"]],
+    }
+
+    if not available:
+        data["message"] = "未收到相机 IMU 消息（/camera/camera/accel/sample、/camera/camera/gyro/sample）"
+    elif stale and (accel_meta["fresh"] or gyro_meta["fresh"]):
+        expired = [name for name, meta in streams.items() if meta["stale"]]
+        data["message"] = f"相机 IMU 部分数据已过期: {', '.join(expired)}"
+    elif stale:
+        data["message"] = "相机 IMU 消息已过期"
+    elif accel_vec is None and gyro_vec is None:
+        data["message"] = "相机 IMU 数据无效"
+    elif accel_vec is None:
+        data["message"] = "仅收到陀螺仪数据，等待加速度计消息"
+    elif gyro_vec is None:
+        data["message"] = "仅收到加速度计数据，等待陀螺仪消息"
+    return data
+
+
+def _build_config_schema() -> dict:
+    return {
+        "type": "object",
+        "properties": {
+            "ssh_host": {
+                "type": "string",
+                "scope": "shared",
+                "description": "Optional remote NUC host for read-only HID-IIO IMU fallback (empty string disables fallback)",
+                "default": "",
+            },
+            "ssh_port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535,
+                "scope": "shared",
+                "description": "SSH port for the Q5 developer container",
+                "default": q5_ssh.DEFAULT_SSH_PORT,
+            },
+            "ssh_user": {
+                "type": "string",
+                "scope": "shared",
+                "description": "SSH username for the Q5 developer container",
+                "default": "",
+            },
+            "ssh_pass": {
+                "type": "string",
+                "format": "password",
+                "scope": "shared",
+                "description": "SSH password for the Q5 developer container (must be re-entered whenever host, port, or user changes; rejections show in data.config_error and logs)",
+            },
+        },
+    }
+
+
+def _build_tool(topic: str) -> dict:
+    # Keep `config` out of inputSchema.enum (even with additionalProperties: False):
+    # Agent Core dispatches action="config" directly from configSchema without
+    # validating against inputSchema, so credentials stay hidden from the LLM.
+    return {
+        "name": CARD,
+        "type": TYPE,
+        "multiInstance": False,
+        "description": DESC,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["info", "start", "stop"]},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "configSchema": _build_config_schema(),
+        "topic_out": topic_out(topic, FMT),
+    }
+
+
+class Plugin:
+    def __init__(self, plugin_config, namespace, executor, client):
+        self._client = client
+        self._topic = TOPIC.format(ns=namespace)
+        self._tool = _build_tool(self._topic)
+        rate = (plugin_config or {}).get("publish_rate_hz", HZ)
+        self._hz = float(rate) if isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 0 else HZ
+        self._last_config_error: str | None = None
+        try:
+            self._ssh_cfg = _resolve_initial_ssh_config(plugin_config)
+        except ValueError as exc:
+            self._last_config_error = str(exc)
+            print(f"[{CARD}] invalid initial SSH fallback config ({exc}); fallback disabled", flush=True)
+            self._ssh_cfg = {
+                "ssh_host": "",
+                "ssh_port": q5_ssh.DEFAULT_SSH_PORT,
+                "ssh_user": "",
+                "ssh_pass": "",
+            }
+        self._cfg_lock = threading.Lock()
+        self._iio_reader = _RemoteIioReader(self._ssh_cfg, IIO_SAMPLE_HZ) if self._ssh_cfg["ssh_host"] else None
+        self._node = None
+        self._pub = None
+        self._publish_errors = 0
+        if _HAS_ROS2 and executor is not None:
+            try:
+                self._node = Node(NODE)
+                self._pub = self._node.create_publisher(String, self._topic, _QOS)
+                self._node.create_timer(1.0 / self._hz, self._tick)
+                executor.add_node(self._node)
+            except Exception as e:
+                print(f"[{CARD}] ROS2 publisher unavailable: {e}", flush=True)
+                self._node = None
+                self._pub = None
+
+    def _data(self):
+        ros_snap = self._client.sensor_snapshot("imu")
+        with self._cfg_lock:
+            reader = self._iio_reader
+            last_err = self._last_config_error
+        iio_snap = reader.snapshot() if reader is not None else None
+        data = build(merge_snapshots(ros_snap, iio_snap))
+        if last_err:
+            data["config_error"] = last_err
+            if not data["available"]:
+                base_msg = data.get("message", "")
+                data["message"] = f"{base_msg}；SSH 配置错误: {last_err}" if base_msg else f"SSH 配置错误: {last_err}"
+        return data
+
+    def _tick(self):
+        if self._pub is None:
+            return
+        try:
+            payload = json.dumps(self._data(), ensure_ascii=False, allow_nan=False)
+            msg = String()
+            msg.data = payload
+            self._pub.publish(msg)
+            self._publish_errors = 0
+        except Exception as exc:
+            # An exception escaping a timer callback stops the bundle's executor.
+            self._publish_errors += 1
+            if self._publish_errors == 1 or self._publish_errors % 100 == 0:
+                print(f"[{CARD}] publish skipped ({self._publish_errors}): {exc}", flush=True)
+
+    def get_tool(self):
+        return self._tool
+
+    def start(self):
+        with self._cfg_lock:
+            reader = self._iio_reader
+        if reader is not None:
+            reader.start()
+        # Deliberately always report "running" per README_dev.md; availability lives in data.available.
+        return {"state": "running"}
+
+    def stop(self):
+        # Container-shutdown hook (called by Q5Bundle.stop_all()): terminates the SSH
+        # reader subprocess. Distinct from dispatch("stop").
+        with self._cfg_lock:
+            reader = self._iio_reader
+        if reader is not None:
+            reader.stop()
+        return {"state": "idle"}
+
+    def _apply_config(self, args: dict | None) -> dict:
+        updates = args if isinstance(args, dict) else {}
+        with self._cfg_lock:
+            current = dict(self._ssh_cfg)
+            merged = dict(current)
+            for key in SSH_ENV_KEYS:
+                if key in updates:
+                    merged[key] = updates[key]
+            try:
+                validated = q5_ssh.validate_ssh_config(
+                    merged["ssh_host"],
+                    merged["ssh_port"],
+                    merged["ssh_user"],
+                    merged["ssh_pass"],
+                )
+                # Compare normalized values so e.g. port "2222" matches stored 2222,
+                # while still blocking credential reuse on any real endpoint change.
+                endpoint_changed = (
+                    validated["ssh_host"] != current["ssh_host"]
+                    or validated["ssh_port"] != current["ssh_port"]
+                    or validated["ssh_user"] != current["ssh_user"]
+                )
+                if validated["ssh_host"] and endpoint_changed and "ssh_pass" not in updates:
+                    raise ValueError("ssh_pass must be provided when changing ssh_host, ssh_port, or ssh_user")
+            except ValueError as exc:
+                self._last_config_error = str(exc)
+                secret = updates.get("ssh_pass") if isinstance(updates.get("ssh_pass"), str) else current.get("ssh_pass", "")
+                safe = q5_ssh.escape_log_text(str(exc), secret)
+                print(f"[{CARD}] rejected SSH fallback config: {safe}", flush=True)
+                return {"configured": False, "error": str(exc)}
+
+            self._last_config_error = None
+
+            if validated == current and (self._iio_reader is not None) == bool(validated["ssh_host"]):
+                existing = self._iio_reader
+                reused = True
+            else:
+                old_reader = self._iio_reader
+                self._ssh_cfg = validated
+                new_reader = _RemoteIioReader(validated, IIO_SAMPLE_HZ) if validated["ssh_host"] else None
+                self._iio_reader = new_reader
+                reused = False
+
+        if reused:
+            # No-op reconnect on unchanged config (Agent Core replays config before start).
+            if existing is not None:
+                existing.start()
+        else:
+            if old_reader is not None:
+                old_reader.stop()
+            if new_reader is not None:
+                new_reader.start()
+        return {
+            "configured": True,
+            "ssh_host": validated["ssh_host"],
+            "ssh_port": validated["ssh_port"],
+            "ssh_user": validated["ssh_user"],
+            "fallback_enabled": bool(validated["ssh_host"]),
+        }
+
+    def dispatch(self, action, args):
+        if action == "start":
+            return self.start()
+        if action == "stop":
+            # Canvas stop action: no-op for always-on sensor so q5_bus_bridge stays live.
+            # Disable the SSH fallback at runtime via action="config" with ssh_host="".
+            return {"state": "idle"}
+        if action == "config":
+            return self._apply_config(args)
+        if action == "info":
+            return {
+                "state": "running",
+                "data": self._data(),
+                "topic_out": topic_out(self._topic, FMT),
+            }
+        return None
+
+
+def make_plugin(plugin_config, namespace, executor, client):
+    return Plugin(plugin_config, namespace, executor, client)

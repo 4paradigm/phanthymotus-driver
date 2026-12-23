@@ -1,0 +1,5 @@
+CommonRequest header
+TaskState task_type
+---
+CommonResponse header
+string data

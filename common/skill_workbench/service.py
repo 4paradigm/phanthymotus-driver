@@ -84,7 +84,7 @@ class TeachingPlugin:
             "_trace_id": {"type": "string", "x-ui-hidden": True},
             "draft_id": {"type": "string", "description": "当前示教草稿 ID"},
             "filename": {"type": "string", "description": "已有完整录制文件"},
-            "asset_id": {"type": "string", "description": "技能指令中的资产 ID；预览和正式执行都必须传同一个 ID"},
+            "asset_id": {"type": "string", "description": "保存返回的 32 位资产 ID；也可填对应的 <ID>.json 文件名。预览和正式执行须使用同一资产"},
             "execute": {"type": "boolean", "default": False, "description": "正式执行必须为 true；先 preview，按 confirmation_required 判断是否需要人工确认"},
             "preview_id": {"type": "string", "description": "本次 preview 返回的完整编号，正式执行必填；不得省略或自行编造"},
             "workspace_clear": {"type": "boolean", "description": "用户确认本次活动空间已清空"},
@@ -175,6 +175,7 @@ class TeachingPlugin:
         result = {'device_binding': digest(self.adapter.execution_binding())}
         if asset_id:
             asset, recording = self._read_asset(asset_id)
+            asset_id = asset['id']
             if not asset.get('effect_confirmed') or asset.get('trial', {}).get('status') != 'completed':
                 raise ValueError('successful_trial_required')
             result.update(asset_id=asset_id, asset_binding=digest({
@@ -293,7 +294,8 @@ class TeachingPlugin:
         if not args.get("asset_id"):
             raise ValueError("missing_asset_id: 预览和正式执行均须传技能指令中的 asset_id；没有执行动作")
         context = self.adapter.execution_context() if hasattr(self.adapter, 'execution_context') else None
-        _, recording = self._read_asset(args["asset_id"])
+        asset, recording = self._read_asset(args["asset_id"])
+        args = dict(args, asset_id=asset['id'])
         policy = self._execution_policy(args)
         automatic = policy.get('enabled') is True
         if args.get("execute") is True:
@@ -314,9 +316,17 @@ class TeachingPlugin:
                               "preview_id": result["preview_id"], **({} if automatic else {"workspace_clear": False, "take_control": False})})
         return result
 
+    @staticmethod
+    def _canonical_asset_id(value):
+        # Operators commonly copy the JSON filename shown by ls. Only the
+        # exact basename is accepted; paths and arbitrary suffixes stay invalid.
+        match = re.fullmatch(r"([a-f0-9]{32})(?:\.json)?", value.strip()) if isinstance(value, str) else None
+        if not match:
+            raise ValueError("invalid_teaching_asset_id: 请输入保存返回的 32 位资产 ID，或 <资产 ID>.json 文件名")
+        return match.group(1)
+
     def _read_asset(self, asset_id):
-        if not isinstance(asset_id, str) or not re.fullmatch(r"[a-f0-9]{32}", asset_id):
-            raise ValueError("invalid_teaching_asset_id")
+        asset_id = self._canonical_asset_id(asset_id)
         fd = os.open(self.directory / (asset_id + ".json"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "r", encoding="utf-8") as stream:
             info = os.fstat(stream.fileno())

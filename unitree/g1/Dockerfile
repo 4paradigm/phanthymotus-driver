@@ -51,6 +51,8 @@ COPY resource/       /work/resource/
 COPY common/ /work/common/
 COPY main.py   /work/main.py
 COPY device.py /work/device.py
+COPY camera_specs.py /work/camera_specs.py
+COPY loco_servo.py /work/loco_servo.py
 COPY led_control.py /work/led_control.py
 COPY rpc_proxy.py /work/rpc_proxy.py
 COPY ext_devices.py /work/ext_devices.py
@@ -68,7 +70,6 @@ COPY servo.py /work/servo.py
 COPY arm_sdk.py /work/arm_sdk.py
 COPY trajectory.py trajectory_control.py playback_speed.py /work/
 COPY teaching.py /work/teaching.py
-COPY skill_workbench/ /work/skill_workbench/
 COPY arm_stream.py low_state.py sdk_adapter.py motion_control.py teleop_control.py teleop_bus.py ros_spin.py /work/
 COPY motion/ /work/motion/
 RUN python3 -c 'import sys, numpy, casadi, pinocchio; from pinocchio import casadi as cpin; assert sys.executable == "/usr/bin/python3"; assert numpy.__version__ == "2.2.6"; assert casadi.__version__ == "3.8.1"; assert pinocchio.__version__ == "4.1.0"; cpin.Model(pinocchio.buildSampleModelManipulator())'

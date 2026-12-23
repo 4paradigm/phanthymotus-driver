@@ -101,6 +101,13 @@ plugins:
       right: {pitch_rad: 0.0, yaw_rad: -0.6}
       up: {pitch_rad: -0.3, yaw_rad: 0.0}
       down: {pitch_rad: 0.3, yaw_rad: 0.0}
+  head_servo:
+    enabled: true
+    # Live output needs dry_run=false plus confirm=true on start/resume.
+    # Rates, limits and gains default from head_servo.py's constants; set
+    # expected_hz, control_rate_hz, angular_acceleration, max_wy/max_wz,
+    # pitch/yaw_min/max_deg, max_lead_deg, stiffness or damping here to override.
+    dry_run: true
   joint_override:
     enabled: true
   joint_bridge:
@@ -162,3 +169,17 @@ plugins:
     playback_stiffness: [200.0, 30.0, 30.0, 15.0, 30.0, 15.0, 40.0, 40.0, 20.0, 40.0, 20.0, 100.0, 100.0]
     playback_damping: [3.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 3.0, 3.0]
     recordings_dir: "/opt/phanthy-motus/data/recordings"
+  teleop_control:
+    enabled: true
+    mode: "shadow"           # shadow (safe VR preview) | live (100Hz dual-arm override)
+    position_scale: 1.0      # [estimated] 1:1 human-to-robot relative wrist mapping
+    max_joint_speed_rad_s: 1.0  # [estimated] conservative default joint speed clamp (rad/s)
+    orientation_weight: 0.12 # [estimated] soft 5-DOF forearm orientation guidance weight
+    entry_blend_sec: 0.4     # [estimated] smooth engage blend duration (s)
+    release_ramp_sec: 0.3    # [estimated] smooth Y+B override weight ramp-down duration (s)
+    rate_hz: 100.0           # [vendor_baseline] matches motion_recorder playback_rate_hz
+    feedback_hz: 30.0        # [estimated] AR skeleton/status feedback publish rate
+    # [vendor_baseline] Official T800 dual-arm gains (J13..J17 left, J18..J22 right),
+    # matching motion_recorder playback_stiffness[1:11] / playback_damping[1:11].
+    arm_stiffness: [30.0, 30.0, 15.0, 30.0, 15.0, 40.0, 40.0, 20.0, 40.0, 20.0]
+    arm_damping: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]

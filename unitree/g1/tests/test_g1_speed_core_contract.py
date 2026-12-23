@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from skill_workbench import TeachingPlugin
+from common.skill_workbench import TeachingPlugin
 from teaching import G1TeachingAdapter
 from playback_speed import PlaybackSpeedCard
 

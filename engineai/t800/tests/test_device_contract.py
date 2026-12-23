@@ -133,8 +133,8 @@ class FakeNode:
         self.publishers.append(publisher)
         return publisher
 
-    def create_subscription(self, message_type, topic, callback, qos):
-        subscription = types.SimpleNamespace(topic=topic, callback=callback)
+    def create_subscription(self, message_type, topic, callback, qos, *, callback_group=None):
+        subscription = types.SimpleNamespace(topic=topic, callback=callback, callback_group=callback_group)
         self.subscriptions.append(subscription)
         return subscription
 
@@ -197,6 +197,9 @@ def install_ros_stubs():
     rclpy_qos.DurabilityPolicy = types.SimpleNamespace(VOLATILE=1)
     sys.modules["rclpy.node"] = rclpy_node
     sys.modules["rclpy.qos"] = rclpy_qos
+    groups = types.ModuleType("rclpy.callback_groups")
+    groups.MutuallyExclusiveCallbackGroup = object
+    sys.modules["rclpy.callback_groups"] = groups
 
     std_msgs = types.ModuleType("std_msgs.msg")
     std_msgs.Header = type("Header", (Message,), {})
@@ -315,6 +318,27 @@ CONFIG = {
 
 
 class DevicePluginContractTests(unittest.TestCase):
+    def test_state_feedback_readers_do_not_share_callback_groups(self):
+        self.state.start()
+        self.addCleanup(self.state.stop)
+        groups = {s.topic: s.callback_group for s in self.state._sub_node.subscriptions}
+        readers = [groups[CONFIG["topics"][key]] for key in ("joint_state", "motor_debug", "motion_state")]
+        self.assertNotIn(None, readers)
+        self.assertEqual(len(set(readers)), 3)
+
+    def test_interrupt_invalidates_all_queued_outputs(self):
+        group = self.device.MotionInterruptGroup()
+        start = group.motion_ticket("teleop_control")
+        gesture = group.motion_ticket("gesture")
+        group.cancel_pending("teleop_control")
+        self.assertIsNot(start, group.motion_ticket("teleop_control"))
+        self.assertIs(gesture, group.motion_ticket("gesture"))
+        during = []
+        group.register("gesture", lambda: during.append(group.motion_ticket("gesture")))
+        group.interrupt()
+        self.assertEqual(during, [None])
+        self.assertIsNot(gesture, group.motion_ticket("gesture"))
+
     @classmethod
     def setUpClass(cls):
         cls.device = load_device()
@@ -327,7 +351,33 @@ class DevicePluginContractTests(unittest.TestCase):
     def tearDown(self):
         self.device._notify_acp_completion = self._original_notify_acp
 
+    def test_stream_interrupt_registration_independent_of_teleop(self):
+        from main import T800DeviceBundle
+        from virtual_gamepad import VirtualGamepadPlugin
+        names = {"joint_override", "joint_bridge", "virtual_gamepad"}
+        for enabled in (None, False, True):
+            plugins = {key: {"enabled": True} for key in names}
+            if enabled is not None:
+                plugins["teleop_control"] = {"enabled": enabled}
+            with mock.patch.dict(sys.modules, {"device": self.device}):
+                bundle = T800DeviceBundle(dict(CONFIG, plugins=plugins), "robot", FakeRos())
+            group = bundle._motion_interrupt_group
+            self.assertEqual(group.blocking_outputs(), [])
+            pad = next(plugin for plugin in bundle._plugins if isinstance(plugin, VirtualGamepadPlugin))
+            pad._lcm = mock.Mock()
+            bundle._active_plugins = [pad]
+            self.addCleanup(pad.stop)
+            for y in (.1, .2):
+                result = bundle.dispatch("virtual_gamepad", {"action": "sticks", "left_y": y, "duration": -1})
+                self.assertNotIn("error", result)
+                self.assertEqual(group.blocking_outputs(), ["virtual_gamepad"])
+            outputs = group.interrupt()["outputs"]
+            self.assertFalse(pad.motion_active())
+            self.assertTrue(names.issubset(outputs))
+            self.assertEqual("teleop_control" in outputs, bool(enabled))
+
     def test_complete_tool_surface_is_declared(self):
+        from teleop_control import TeleopControlPlugin
         from virtual_gamepad import VirtualGamepadPlugin
 
         motion_mode = self.device.SafeMotionModePlugin(CONFIG, "robot", self.ros, self.state)
@@ -357,6 +407,7 @@ class DevicePluginContractTests(unittest.TestCase):
             self.device.MotionEventsPlugin(CONFIG, "robot", self.ros),
             self.device.NativeInterfaceProbePlugin(CONFIG, "robot", self.ros),
             VirtualGamepadPlugin({}, "robot", self.ros),
+            TeleopControlPlugin(CONFIG, "robot", self.ros, self.state, auto_loop=False),
         ]
         names = set()
         definitions = []
@@ -373,11 +424,11 @@ class DevicePluginContractTests(unittest.TestCase):
              "loco", "safe_motion_mode", "dance", "joint_plan", "joint_plan_state", "gesture", "head",
              "joint_override", "joint_bridge",
              "led", "tts", "mic", "speaker", "pointcloud", "camera", "depth",
-             "motor_power", "native_node_control", "virtual_gamepad", "safety", "native_sdk"},
+             "motor_power", "native_node_control", "virtual_gamepad", "safety", "native_sdk", "teleop_control"},
             names,
         )
-        self.assertEqual(44, len(names))
-        self.assertEqual(44, len(definitions), "tool names must be unique")
+        self.assertEqual(45, len(names))
+        self.assertEqual(45, len(definitions), "tool names must be unique")
         for tool in definitions:
             schema = tool.get("inputSchema")
             self.assertEqual("object", schema.get("type"), tool["name"])

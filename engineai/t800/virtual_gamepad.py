@@ -67,6 +67,8 @@ def encode_gamepad(digital_states: list[int], analog_states: list[float], timest
 class VirtualGamepadPlugin:
     """Publish buttons and sticks to Native SDK's input-command arbiter."""
 
+    replaces_own_stream = True
+
     def __init__(self, config: dict, namespace: str, ros2):
         self._config = config
         self._url = str(config.get("url", "udpm://239.255.76.67:7667?ttl=1"))
@@ -122,6 +124,9 @@ class VirtualGamepadPlugin:
 
     def stop(self) -> None:
         self.halt()
+
+    def motion_active(self) -> bool:
+        return self._stream.snapshot().active
 
     def halt(self) -> None:
         """Release all virtual inputs without tearing down the LCM client."""

@@ -1,0 +1,7 @@
+CommonRequest header
+uint32 resource_type
+string old_resource_name
+string new_resource_name
+int32 duration
+---
+CommonResponse header

@@ -1174,6 +1174,11 @@ class KuavoBundle:
         motion_enabled = config.get("motion_enabled", True)
         if type(motion_enabled) is not bool:
             raise ValueError("motion_enabled must be a YAML boolean")
+        plugins_cfg = config.get('plugins', {})
+        capture_config = plugins_cfg.get('vision_capture', {})
+        capture_enabled = capture_config.get('enabled', True) if isinstance(capture_config, dict) else None
+        if type(capture_enabled) is not bool:
+            raise ValueError('plugins.vision_capture.enabled must be a YAML boolean')
         self.ros1, self.namespace = ros1, namespace
         for topic, message_type in (
             ("/cmd_vel", "geometry_msgs/Twist"),
@@ -1211,12 +1216,43 @@ class KuavoBundle:
         self._stop_epoch = 0
         self.plugins = [BaseDrivePlugin(self), ArmPlugin(self), LowerBodyPlugin(self),
                         HeadPlugin(self)]
+        # One recorder shared by teleop_control and kuavo5w_teaching, created on
+        # first use by kuavo_teleop.teach.shared_recorder().
+        self.teleop_recorder = None
+        teleop_config = plugins_cfg.get('teleop_control')
+        if teleop_config is None:
+            # Persisted operator configs survive image upgrades. Absence must
+            # never turn a newly shipped motion card on automatically.
+            teleop_config = {'enabled': False}
+        if not isinstance(teleop_config, dict) or type(teleop_config.get('enabled', False)) is not bool:
+            raise ValueError('plugins.teleop_control.enabled must be a YAML boolean')
+        self._teleop_loaded = teleop_config.get('enabled', False)
+        teleop = None
+        if self._teleop_loaded:
+            from kuavo_teleop import KuavoTeleopPlugin
+            teleop = KuavoTeleopPlugin(teleop_config, namespace, ros2_node, bundle=self)
+            self.plugins.append(teleop)
+        teaching_config = plugins_cfg.get('kuavo5w_teaching')
+        if teaching_config is None:
+            # Teaching only makes sense next to the teleop card that feeds it.
+            teaching_config = {'enabled': self._teleop_loaded}
+        if not isinstance(teaching_config, dict) or type(teaching_config.get('enabled', False)) is not bool:
+            raise ValueError('plugins.kuavo5w_teaching.enabled must be a YAML boolean')
+        self._teaching_loaded = teaching_config.get('enabled', False)
+        if self._teaching_loaded:
+            from kuavo_teleop.teaching import KuavoTeachingPlugin
+            self.plugins.append(KuavoTeachingPlugin(teaching_config, namespace, ros2_node,
+                                                   bundle=self, control=teleop))
         self.spatial = ControlledSpatialPlugin(self, config.get('controlled_spatial', {}))
         self.spatial_map = SpatialMap(ros2_node, namespace, self.spatial.archive,
                                       self.spatial.store, self.spatial.preview_pose_updates)
         self.base_servo = BaseServo(self, ros2_node)
         if "plugins" in config:
             plugin_config = dict(config['plugins'])
+            if 'teleop_control' in plugin_config:
+                plugin_config['teleop_control'] = teleop_config
+            if 'kuavo5w_teaching' in plugin_config:
+                plugin_config['kuavo5w_teaching'] = teaching_config
             # Preserve old deployments, but an explicit new setting wins.
             if 'base_drive' not in plugin_config and 'loco' in plugin_config:
                 plugin_config['base_drive'] = plugin_config['loco']
@@ -1229,8 +1265,22 @@ class KuavoBundle:
             self._enabled = {"base_drive", "base_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "speaker", "ext_mic",
                              *SENSOR_CARDS, *PERIPHERAL_CARDS}
         aliases = {'loco': 'base_drive', 'camera_rgb': 'camera_left', 'camera_rgb_right': 'camera_right'}
+        if self._teleop_loaded:
+            self._enabled.add('teleop_control')
+        if self._teaching_loaded:
+            self._enabled.add('kuavo5w_teaching')
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}
         self._auto_start = [aliases.get(name, name) for name in self._auto_start if name not in ('state', 'switch_mode', 'waist', 'mic')]
+        # Existing configurations keep their RGB allowlist. Exposing capture
+        # does not start a sensor or record anything at boot. Unlike teleop,
+        # this card never enables motion and only writes media on request.
+        rgb = [name for name in ('camera_head', 'camera_left', 'camera_right') if name in self._enabled]
+        if rgb and capture_enabled:
+            from vision_capture import VisionCapturePlugin
+            self.plugins.append(VisionCapturePlugin(self.peripherals, rgb))
+            self._enabled.add('vision_capture')
+        else:
+            self._enabled.discard('vision_capture')
 
     def twist(self, topic, x=0.0, y=0.0, z=0.0, pitch=0.0, yaw=0.0):
         self.ros1.publish(topic, "geometry_msgs/Twist", {
@@ -1761,6 +1811,34 @@ class KuavoBundle:
                 return plugin.dispatch(action, args)
         return None
 
+    def control_blocker(self):
+        """Why streamed arm commands may not be sent right now, or None.
+
+        Caller holds tracker.lock. Read-only: never prepares or enables anything.
+        """
+        if self._closing or self._transition is not None:
+            return 'robot_control_transition_or_shutdown'
+        if self.state.motion_send_uncertain or self._resume_unresolved() or self._mode_unresolved():
+            return 'robot_control_reconciliation_required'
+        if self.spatial.unresolved():
+            return 'spatial_control_busy'
+        return None
+
+    def action_response_sent(self, action_id):
+        """`common.vendor_runtime.DriverBundle.action_response_sent`, with this
+        bundle's sanitised logging; this driver serves MCP from its own main.py."""
+        if not action_id:
+            return
+        for plugin in self.plugins:
+            hook = getattr(plugin, 'response_sent', None)
+            if hook is None:
+                continue
+            try:
+                hook(action_id)
+            except Exception as exc:
+                print(f'[bundle] {type(plugin).__name__} response hook failed: {_safe_log(str(exc))}',
+                      flush=True)
+
     def close(self):
         with self.tracker.lock:
             if self._closing:
@@ -1774,6 +1852,13 @@ class KuavoBundle:
             if result.get("error"):
                 print(f"[shutdown] {_safe_log(result.get('error'))}", flush=True)
         self.base_servo.close()
+        # Every card's `stop` is its lifecycle marker: a no-op for the plain
+        # actuators, real teardown for the ones that own a stream or a thread.
+        for plugin in self.plugins:
+            try:
+                plugin.stop()
+            except Exception as exc:
+                print(f'[shutdown] {plugin.PREFIX} stop failed: {_safe_log(str(exc))}', flush=True)
         self.state.close()
         self.spatial_map.close()
         self.spatial.close()
