@@ -313,47 +313,41 @@ def test_inspire_eef_profile_and_alignment_planner():
     prof = eef_grasp_mod.build_inspire_eef_profile()
     assert prof["schema"] == "motus.eef_profile/1"
     assert prof["name"] == "tianyi_inspire_rh56"
-    assert prof["approach_mode"] == "lateral"
-    assert prof["arms"]["arm_l"]["approach_mode"] == "lateral"
-    assert prof["arms"]["arm_r"]["approach_mode"] == "lateral"
-    assert prof["arms"]["arm_l"]["roll_rad"] == pytest.approx(-0.17, abs=1e-4)
-    assert prof["arms"]["arm_r"]["roll_rad"] == pytest.approx(0.17, abs=1e-4)
-    assert prof["arms"]["arm_l"]["tcp_offset"][3:] == pytest.approx(
-        [0.0, math.sqrt(0.5), 0.0, math.sqrt(0.5)], abs=1e-5
-    )
-    assert prof["arms"]["arm_r"]["tcp_offset"][3:] == pytest.approx(
-        [math.sqrt(0.5), 0.0, math.sqrt(0.5), 0.0], abs=1e-5
-    )
+    assert prof["approach_mode"] == "side"
+    assert prof["approach_tilt_rad"] == pytest.approx(0.17, abs=1e-4)
+    assert prof["arms"]["arm_l"]["approach_mode"] == "side"
+    assert prof["arms"]["arm_r"]["approach_mode"] == "side"
+    assert prof["arms"]["arm_l"]["roll_rad"] == pytest.approx(0.0, abs=1e-4)
+    assert prof["arms"]["arm_r"]["roll_rad"] == pytest.approx(0.0, abs=1e-4)
+    assert prof["arms"]["arm_l"]["tcp_offset"][3:] == pytest.approx([0.0, 1.0, 0.0, 0.0], abs=1e-5)
+    assert prof["arms"]["arm_r"]["tcp_offset"][3:] == pytest.approx([1.0, 0.0, 0.0, 0.0], abs=1e-5)
 
-    # Small object -> auto selects pinch with shorter insert & downward Y bias
+    # Small object -> auto selects pinch with fingertip-aligned shorter insert & downward Y bias
     pinch_plan = eef_grasp_mod.plan_grasp_alignment(
         None,
-        handoff={"arm": "arm_r", "standoff_m": 0.10, "target_extent_m": [0.025, 0.09]},
+        handoff={"arm": "arm_r", "standoff_m": 0.12, "target_extent_m": [0.025, 0.09]},
     )
     assert pinch_plan["side"] == "right"
     assert pinch_plan["grasp_type"] == "pinch"
     assert pinch_plan["preshape_angles"][5] == 90  # thumb pre-opposed
-    assert pinch_plan["align_and_insert"]["insert_depth_m"] == pytest.approx(0.085, abs=1e-4)
+    assert pinch_plan["align_and_insert"]["insert_depth_m"] == pytest.approx(0.075, abs=1e-4)
     assert pinch_plan["align_and_insert"]["offset_tcp"][1] < 0.0
 
-    # Cup (6.5 cm) -> power grasp; lateral palm-normal insert backs off gently for palm pad
-    # while mirrored dx_tcp shifts the palm pocket forward along +X_torso to object center.
+    # Cup (6.5 cm) -> power grasp; pure axial C-mouth insertion with zero cross-axis hack
     plan_r = eef_grasp_mod.plan_grasp_alignment(
-        "right", handoff={"standoff_m": 0.10, "target_extent_m": [0.065, 0.11]}
+        "right", handoff={"standoff_m": 0.12, "target_extent_m": [0.065, 0.11]}
     )
     plan_l = eef_grasp_mod.plan_grasp_alignment(
-        "left", handoff={"standoff_m": 0.10, "target_extent_m": [0.065, 0.11]}
+        "left", handoff={"standoff_m": 0.12, "target_extent_m": [0.065, 0.11]}
     )
     assert plan_r["grasp_type"] == "power"
-    assert plan_r["align_and_insert"]["insert_depth_m"] == pytest.approx(0.0975, abs=1e-4)
-    assert plan_r["align_and_insert"]["offset_tcp"][0] == -plan_l["align_and_insert"]["offset_tcp"][0]
-    assert plan_l["align_and_insert"]["offset_tcp"][0] == pytest.approx(0.0228, abs=1e-4)
-    assert prof["arms"]["arm_l"]["tcp_offset"][:3] == pytest.approx([0.036, 0.0, -0.125], abs=1e-4)
-    # Lateral palm-normal insert depth decreases cleanly as object width grows (palm seats on side wall)
-    slim_plan = eef_grasp_mod.plan_grasp_alignment("left", object_width_m=0.045)
-    std_plan = eef_grasp_mod.plan_grasp_alignment("left", object_width_m=0.075)
+    assert plan_r["align_and_insert"]["insert_depth_m"] == pytest.approx(0.1422, abs=1e-3)
+    assert plan_r["align_and_insert"]["offset_tcp"] == [0.0, 0.0, 0.0]
+    assert plan_l["align_and_insert"]["offset_tcp"] == [0.0, 0.0, 0.0]
+    assert prof["arms"]["arm_l"]["tcp_offset"][:3] == pytest.approx([0.045, 0.0, -0.125], abs=1e-4)
+    # Wider mugs back off from palm web so the web seats gently without shoving the mug
+    std_plan = eef_grasp_mod.plan_grasp_alignment("left", object_width_m=0.065)
     mug_plan = eef_grasp_mod.plan_grasp_alignment("left", object_width_m=0.095)
-    assert slim_plan["align_and_insert"]["insert_depth_m"] > std_plan["align_and_insert"]["insert_depth_m"]
     assert std_plan["align_and_insert"]["insert_depth_m"] > mug_plan["align_and_insert"]["insert_depth_m"]
 
     # Oversized object -> wide grasp + explicit warning
@@ -384,13 +378,13 @@ def test_eef_grasp_plugin_exposes_eef_profile_and_keeps_hand_plugin_clean(monkey
     assert tool["inputSchema"]["x-resource"] == ["hand_l", "hand_r"]
     eef.start()
 
-    # 1. info() declares motus.eef_profile/1 with default `lateral` approach mode (enabling armnavi auto selection)
+    # 1. info() declares motus.eef_profile/1 with default `side` C-mouth forward approach mode
     info = eef.dispatch("info", {})
     assert info["state"] == "ready"
     assert info["eef_profile"]["schema"] == "motus.eef_profile/1"
-    assert info["eef_profile"]["approach_mode"] == "lateral"
-    assert info["eef_profile"]["arms"]["arm_l"]["approach_mode"] == "lateral"
-    assert info["eef_profile"]["arms"]["arm_r"]["approach_mode"] == "lateral"
+    assert info["eef_profile"]["approach_mode"] == "side"
+    assert info["eef_profile"]["arms"]["arm_l"]["approach_mode"] == "side"
+    assert info["eef_profile"]["arms"]["arm_r"]["approach_mode"] == "side"
 
     # 2. prepare_grasp sends pre-shape with inverted wire polarity (1.0 - angle/100)
     handoff = {"arm": "arm_r", "standoff_m": 0.12, "target_extent_m": [0.065, 0.10]}

@@ -1122,30 +1122,31 @@ def test_arm_move_ctrl_owner_latched_and_released_by_arm_stop(monkeypatch, ros_s
 
 
 def test_eef_grasp_palm_pocket_calibration_and_height_aware_selection():
-    """Verify official CAD -12.5 cm palm-pocket TCP, lateral palm-normal approach,
-    width-adaptive backoff, and height/angled-aware auto grasp_type selection in eef_grasp."""
+    """Verify official CAD C-mouth forward TCP `(0.045, 0, -0.125)`, `side` approach with
+    10 deg tilt, 3D-extent width inference, and height/angled-aware grasp selection."""
     eef_spec = importlib.util.spec_from_file_location("tianyi_eef_geom_test", TIANYI_DIR / "eef_grasp.py")
     eef_mod = importlib.util.module_from_spec(eef_spec)
     eef_spec.loader.exec_module(eef_mod)
 
     prof = eef_mod.build_inspire_eef_profile()
-    assert prof["tcp_offset"][:3] == pytest.approx([0.036, 0.0, -0.125])
+    assert prof["tcp_offset"][:3] == pytest.approx([0.045, 0.0, -0.125])
     assert prof["finger_length_m"] == pytest.approx(0.075)
-    assert prof["standoff_m"] == pytest.approx(0.10)
-    assert prof["approach_mode"] == "lateral"
-    assert prof["arms"]["arm_l"]["approach_mode"] == "lateral"
-    assert prof["arms"]["arm_r"]["approach_mode"] == "lateral"
-    assert prof["arms"]["arm_l"]["roll_rad"] == pytest.approx(-0.17)
-    assert prof["arms"]["arm_r"]["roll_rad"] == pytest.approx(0.17)
+    assert prof["standoff_m"] == pytest.approx(0.12)
+    assert prof["approach_mode"] == "side"
+    assert prof["approach_tilt_rad"] == pytest.approx(0.17)
+    assert prof["arms"]["arm_l"]["approach_mode"] == "side"
+    assert prof["arms"]["arm_r"]["approach_mode"] == "side"
+    assert prof["arms"]["arm_l"]["tcp_offset"][3:] == pytest.approx([0.0, 1.0, 0.0, 0.0])
+    assert prof["arms"]["arm_r"]["tcp_offset"][3:] == pytest.approx([1.0, 0.0, 0.0, 0.0])
 
-    # 1. Upright 6.5 cm bottle -> power grasp with flat thumb-tucked preshape (`thumb_rot=15`),
-    #    lateral palm-normal insert (~9.75 cm out of 10 cm), and width-proportional Stage-1 cradle
+    # 1. Upright 6.2 cm object (3D PCA overrides noisy 11.15 cm 2D bbox) -> power grasp
+    #    with open C-mouth preshape (`thumb_rot=75`) and axial insertion into C-mouth center
     upright_handoff = {
         "arm": "arm_l",
-        "standoff_m": 0.10,
-        "target_extent_m": [0.1115, 0.167],  # noisy inflated 2D VOP bbox
-        "approach_mode": "lateral",
-        "approach_tilt_rad": 0.0,
+        "standoff_m": 0.12,
+        "target_extent_m": [0.1115, 0.167],
+        "approach_mode": "side",
+        "approach_tilt_rad": 0.17,
         "object_geometry": {
             "extents_3d": [0.0649, 0.0591, 0.1874],
             "height_above_table_m": 0.2065,
@@ -1156,37 +1157,29 @@ def test_eef_grasp_palm_pocket_calibration_and_height_aware_selection():
     assert plan_bottle["side"] == "left"
     assert plan_bottle["object_width_m"] == pytest.approx(0.062, abs=0.001)
     assert plan_bottle["grasp_type"] == "power"
-    assert plan_bottle["preshape_angles"][5] == 15  # thumb tucked flat during lateral insert
-    stage1 = eef_mod.compute_stage1_opposition_angles(
-        plan_bottle["preshape_angles"], plan_bottle["grasp_angles"], grasp_type="power"
-    )
-    assert 35 <= stage1[0] <= 45 and stage1[4] == 0 and stage1[5] == plan_bottle["grasp_angles"][5]
-    assert plan_bottle["align_and_insert"]["insert_depth_m"] == pytest.approx(0.099, abs=0.002)
-    assert plan_bottle["align_and_insert"]["offset_tcp"][0] == pytest.approx(0.0217, abs=0.001)
+    assert plan_bottle["preshape_angles"] == [0, 0, 0, 0, 0, 75]
+    assert plan_bottle["align_and_insert"]["insert_depth_m"] == pytest.approx(0.1417, abs=0.002)
+    assert plan_bottle["align_and_insert"]["offset_tcp"] == [0.0, 0.0, 0.0]
 
-    # 2. Wider 9.2 cm mug -> wide grasp with flat thumb-tucked preshape (`thumb_rot=10`) & gentler cradle
+    # 2. Wider 9.2 cm mug/box -> wide grasp with wider C-mouth (`thumb_rot=60`) and web backoff
     wide_plan = eef_mod.plan_grasp_alignment("left", grasp_type="auto", object_width_m=0.092)
     assert wide_plan["grasp_type"] == "wide"
-    assert wide_plan["preshape_angles"][5] == 10
-    wide_stage1 = eef_mod.compute_stage1_opposition_angles(
-        wide_plan["preshape_angles"], wide_plan["grasp_angles"], grasp_type="wide"
-    )
-    assert wide_stage1[0] < stage1[0]
+    assert wide_plan["preshape_angles"] == [0, 0, 0, 0, 0, 60]
     assert wide_plan["align_and_insert"]["insert_depth_m"] < plan_bottle["align_and_insert"]["insert_depth_m"]
 
     # 3. Low/flat tabletop object (remote/mouse/pen, height 3.5 cm, angled approach) -> auto pinch!
     flat_handoff = {
         "arm": "arm_r",
-        "standoff_m": 0.10,
+        "standoff_m": 0.12,
         "target_extent_m": [0.055, 0.035],
-        "approach_mode": "lateral",
+        "approach_mode": "side",
         "approach_tilt_rad": 0.55,
         "object_geometry": {"height_above_table_m": 0.035, "lying_flat": True},
     }
     plan_flat = eef_mod.plan_grasp_alignment("auto", grasp_type="auto", handoff=flat_handoff)
     assert plan_flat["side"] == "right"
     assert plan_flat["grasp_type"] == "pinch"
-    assert plan_flat["align_and_insert"]["insert_depth_m"] == pytest.approx(0.085, abs=0.001)
+    assert plan_flat["align_and_insert"]["insert_depth_m"] == pytest.approx(0.075, abs=0.001)
     assert plan_flat["align_and_insert"]["offset_tcp"][1] == pytest.approx(0.0)
 
     # 4. Wide flat object (8.5 cm wide, 3.5 cm tall) -> wide instead of pinch
@@ -1194,7 +1187,7 @@ def test_eef_grasp_palm_pocket_calibration_and_height_aware_selection():
         "arm": "arm_r",
         "standoff_m": 0.16,
         "target_extent_m": [0.085, 0.035],
-        "approach_mode": "lateral",
+        "approach_mode": "side",
         "approach_tilt_rad": 0.55,
     }
     plan_wide_flat = eef_mod.plan_grasp_alignment("auto", grasp_type="auto", handoff=wide_flat_handoff)
