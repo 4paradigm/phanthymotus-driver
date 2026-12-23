@@ -86,9 +86,13 @@ def build_descriptor(
         lower = list(_FALLBACK_LOWER)
         upper = list(_FALLBACK_UPPER)
 
-    max_vel = [float(max_speed_rad_s)] * DOF
+    # max_delta_per_step is the nominal per-frame slew limit (max_speed_rad_s / expected_hz).
+    # max_velocity is the hard ControlSink safety ceiling with 1.6x timing-jitter headroom so
+    # a clamped step arriving a few ms early (e.g. dt=14ms vs 20ms) is never falsely rejected
+    # into a multi-frame stall cascade.
     period = 1.0 / float(expected_hz)
-    max_delta = [v * period for v in max_vel]
+    max_delta = [float(max_speed_rad_s) * period] * DOF
+    max_vel = [float(max_speed_rad_s) * 1.6] * DOF
     return {
         'control_interface': 'motus.control/1',
         'mode': 'joint_position',
