@@ -35,7 +35,19 @@
 {"is_estop": false, "is_power_on": false, "is_remote_estop": false, "state": "online", "work_time": 1115}
 ```
 
-### 来源位依据与验证边界
+### 上电位依据与实机样本
+
+2026-11-30 核对机载 iNex 的 `web_ui_component/resources/js/app.js`。在 `onSystemStatus` 中，第 82 行标注 `powered_mask` 的位 0、1、2、3 分别为左臂、右臂、躯干、头部，第 87 行读取该字段。急停卡用 `0x0F` 判断这四个部件是否有任一上电。
+
+2026-12-01 的 Helios-2.1 只读探针从 `robot/system_status` 的 `params` 中提取并保存了以下两个字段。当时现场 Compose 文件指向 `release.261201.c1dfe12`（`c1dfe12`）。这是直接读取 iNex 的历史摘录，未经过本 PR 的卡片。
+
+```json
+{"powered_mask": 8, "activity": 0}
+```
+
+按上述 HMI 定义，`8` 仅置位头部，对应 `is_power_on=true`。此样本与前述零值覆盖了两种输入，没有逐一实测双臂和躯干上电，也不能据此推断急停来源。
+
+### 急停来源位依据与验证边界
 
 在机载 iNex 1.0.9 的 `safety_component::on_update` 和 `EstopDetector::build_source_mask` 中核对了输入与掩码的对应关系。软件急停请求对应位 0（`0x01`），硬件状态字的位 12 和位 11 分别对应来源位 1（`0x02`）和位 2（`0x04`）。整体急停以 `estop_active` 为准。
 

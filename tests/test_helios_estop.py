@@ -23,7 +23,7 @@ def test_estop_source_and_power_flags():
             "estop_active": bool(mask), "source_mask": mask,
         }})
         assert (result["is_estop"], result["is_remote_estop"]) == (physical, remote)
-    for mask, powered in [(0, False), (1, True), (8, True), (16, False)]:
+    for mask, powered in [(0, False), (1, True), (2, True), (4, True), (8, True), (16, False)]:
         assert parse_power({"method": "robot/system_status",
                             "params": {"powered_mask": mask}}) is powered
 
@@ -33,6 +33,9 @@ def test_recorded_inex_replies(monkeypatch):
     assert parse_estop({"jsonrpc": "2.0", "method": "safety/estop_status", "params": {
         "estop_active": 0, "phase": 0, "source_mask": 0,
     }}) == {"estop_active": False, "is_estop": False, "is_remote_estop": False}
+    assert parse_power({"method": "robot/system_status", "params": {
+        "powered_mask": 8, "activity": 0,
+    }}) is True
     monkeypatch.setattr(estop, "UPTIME_REQUEST_ID", 17)
     assert estop.parse_uptime({"id": 17, "jsonrpc": "2.0", "result": {"system_uptime_s": 21168}}) == 21168
 
