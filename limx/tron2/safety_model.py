@@ -9,17 +9,15 @@ import numpy as np
 
 from common.control.collision_guard import CapsuleSpec, CollisionGuard, ContactableObject, StaticObstacle
 from skeleton import JOINT_NAMES, MODEL_PATH
-from vendor import ARM_LOWER, ARM_UPPER, HEAD_RAD_LIMITS
+from state import ARM_LOWER, ARM_UPPER, HEAD_RAD_LIMITS
 
-# Provisional engineering envelopes, not survey/CAD data. resource/SOURCE.md
-# explicitly excludes the display fingers from physical use. Verify on site.
+# CAD matched against tron2_sim MuJoCo geoms; physical sh-tron2 site survey pending.
 CALIBRATION_VERIFIED = False
 DEFAULT_SCENE = Path(__file__).with_name("safety_scene.json")
 SIDES = (("L", "left"), ("R", "right"))
 # Historical TRON2 handeye.json and robot_model.py at d6e31601. D405
 # optical (+right, +down, +forward) -> TCP, no renderer axis flip.
 TCP_DEPTH = .131
-TIP_DEPTH = .181
 HALF_OPENING = .0425
 T_TCP_FROM_COLOR = {
     "L": np.array([
@@ -45,6 +43,8 @@ class DachFK:
         lookup = {name: i for i, name in enumerate(JOINT_NAMES)}
         self.lower = np.array((*ARM_LOWER, *(v[0] for v in HEAD_RAD_LIMITS)))
         self.upper = np.array((*ARM_UPPER, *(v[1] for v in HEAD_RAD_LIMITS)))
+        # IK candidates must fit both exact URDF stops and rounded SDK bounds.
+        self.ik_lower, self.ik_upper = self.lower.copy(), self.upper.copy()
         self.frames = []
         self.origin = np.tile(np.eye(4), (16, 1, 1))
         self.skew = np.zeros((16, 3, 3))
@@ -62,6 +62,9 @@ class DachFK:
             i = lookup.get(name)
             if i is not None:
                 self.origin[i] = transform
+                limits = j.find("limit")
+                self.ik_lower[i] = max(self.lower[i], float(limits.get("lower")))
+                self.ik_upper[i] = min(self.upper[i], float(limits.get("upper")))
                 x, y, z = map(float, j.find("axis").get("xyz").split())
                 self.skew[i] = [[0, -z, y], [z, 0, -x], [-y, x, 0]]
             self.frames.append((j.find("parent").get("link"), j.find("child").get("link"), i, transform))
@@ -98,7 +101,7 @@ def _geometry(fk):
     origin = (0., 0., 0.)
     capsules = [
         CapsuleSpec(body, (0, 0, -.040), (.025, 0, .172), .103),
-        CapsuleSpec(column, origin, offsets["base_3_Link"], .068),
+        CapsuleSpec(column, origin, offsets["base_3_Link"], .060),
         CapsuleSpec(neck, origin, offsets[head], .061),
         CapsuleSpec(head, (0, -.082, 0), (0, .022, 0), .096),
     ]
@@ -111,7 +114,7 @@ def _geometry(fk):
                 "grasper", "d405"))
         tips = [f"finger_{s}_{jaw}_tip" for jaw in "ab"]
         chain = [pitch, roll, upper, elbow, forearm, bend, wrist, palm]
-        for a, b, radius in zip(chain, chain[1:], (.058, .055, .052, .051, .045, .043, .041)):
+        for a, b, radius in zip(chain, chain[1:], (.058, .055, .052, .051, .045, .041, .041)):
             capsules.append(CapsuleSpec(a, origin, offsets[b], radius))
             ignore.append((a, b))
         # Color imager housing: enclose the 42x42x22 mm box extending
@@ -124,11 +127,10 @@ def _geometry(fk):
         # No measured jaw opening in q16. Enclose the entire 85 mm stroke.
         # Proximal jaw roots remain non-contactable; only pads/tips exempt.
         for tip, sign in zip(tips, (1, -1)):
-            capsules.append(CapsuleSpec(palm, (0, 0, -.108),
-                                        (0, sign * (HALF_OPENING + .017), -.108), .014))
-            z = -(.118 + TIP_DEPTH) / 2
-            capsules.append(CapsuleSpec(tip, (0, 0, z),
-                                        (0, sign * (HALF_OPENING + .012), z), .035, True))
+            y = sign * (HALF_OPENING + .012)
+            capsules.append(CapsuleSpec(palm, (0, 0, -.094), (0, y, -.094), .012))
+            for z in (-.126, -.164):
+                capsules.append(CapsuleSpec(tip, (0, 0, z), (0, y, z), .017, True))
         # The shoulder socket, short elbow coupling and rigid wrist assembly
         # share material. Keep upper-arm vs wrist and all opposing links live.
         ignore.extend([(body, pitch), (body, roll), (column, pitch), (column, roll),

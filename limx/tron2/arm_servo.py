@@ -9,6 +9,7 @@ import asyncio
 import json
 import math
 import os
+import re
 from pathlib import Path
 import threading
 import time
@@ -93,6 +94,7 @@ class ArmServoPlugin:
         if type(dry) is not bool:
             raise ValueError('loco_servo_arm.dry_run must be boolean')
         self.dry_run = dry
+        self.verify_only = False
         self.descriptor_raw = build_descriptor(hz)
         self.descriptor = parse_descriptor(self.descriptor_raw)
         self.publisher = None
@@ -123,6 +125,8 @@ class ArmServoPlugin:
             'inputSchema': {'type': 'object', 'properties': {
                 'action': {'type': 'string', 'enum': ['start', 'stop', 'pause', 'resume', 'info', 'config']},
                 'input_topic': {'type': 'string', 'description': 'Topic carrying the control/joint command stream.'},
+                'verify_only': {'type': 'boolean', 'enum': [True],
+                    'description': 'Isolated dry-run verification only. Use the same unique topic to start and stop.'},
                 'dry_run': {'type': 'boolean', 'description': 'Required for config. True validates only, false enables output. Resume after changing this option.'}},
                 'required': ['action'],
                 'x-action-params': {
@@ -138,7 +142,7 @@ class ArmServoPlugin:
     def info(self):
         return {'state': 'ready' if self.running else 'idle',
             'paused': self.running and self.paused,
-            'input': self.input_topic, 'dry_run': self.dry_run,
+            'input': self.input_topic, 'dry_run': self.dry_run, 'verify_only': self.verify_only,
             'control_interface': self.descriptor_raw, 'output_target_hz': OUTPUT_HZ,
             'commands_submitted': self.commands, 'gripper_commands_acknowledged': self.gripper_commands, 'targets_applied': self.applied,
             'mailbox_overwritten': self.overwritten, 'last_outcome': self.last_outcome,
@@ -382,6 +386,26 @@ class ArmServoPlugin:
 
     async def call(self, args):
         action = args.get('action', 'info')
+        verify = args.get('verify_only', False)
+        if 'verify_only' in args:
+            topic = args.get('input_topic')
+            if (verify is not True or action not in ('start', 'stop') or not isinstance(topic, str)
+                    or not re.fullmatch(r'/verify_safety_guard/v[0-9a-f]{32}', topic)):
+                raise ValueError('Invalid verification action or topic')
+            if action == 'start':
+                if self.running or self.watchdog_task is not None or args.get('dry_run') is not True:
+                    raise ValueError('Verification requires an idle servo and explicit dry_run')
+                safety = safety_for(self.reader)
+                safety._require_idle(clearing=True)
+                status = safety.status()
+                if (status['busy'] or status['motion_uncertain'] or status['manual_unload_required']
+                        or status['holding'] is not None or status['recovery'] != 'idle'
+                        or status['intrusion']['intruded']):
+                    raise ValueError('Verification requires idle safety')
+            elif not (self.verify_only and self.running and self.dry_run and topic == self.input_topic):
+                raise ValueError('Verification session not owned')
+        if self.verify_only and action not in ('info', 'stop', 'pause'):
+            raise ValueError('Verification session active')
         if action == 'info':
             return self.info()
         if action == 'config':
@@ -408,32 +432,41 @@ class ArmServoPlugin:
             self.sink = ControlSink(self.descriptor, self._apply, on_watchdog=self._clear,
                 future_tolerance_ms=20, require_live_lease=True,
                 on_abort=self._clear, collision_guard=self, on_collision_abort=self._collision_abort)
+            if verify:
+                self._prior_dry_run = self.dry_run
+                self.dry_run = self.verify_only = True
             self.input_topic = topic
             self.running, self.paused, self.error = True, False, None
             try:
                 self._subscription_generation += 1
                 sid = self._subscription_generation
                 self.subscription = self.publisher.subscribe_json(topic, lambda raw: self._receive(raw, self._generation)
-                    if sid == self._subscription_generation else None)
+                    if not verify and sid == self._subscription_generation else None)
                 self.watchdog_task = asyncio.create_task(self._watchdog())
             except Exception:
                 self.running = False
+                if verify:
+                    self.dry_run, self.verify_only = self._prior_dry_run, False
                 raise
             return self.info()
         if action in ('stop', 'pause'):
             self.paused = True
-            await safety_for(self.reader).cancel_and_wait()
-            await self._cancel_output()
+            if not self.verify_only:
+                await safety_for(self.reader).cancel_and_wait()
+                await self._cancel_output()
             if action == 'stop':
                 self.running = False
                 self._subscription_generation += 1
                 if self.subscription is not None:
                     self.publisher.unsubscribe(self.subscription)
                     self.subscription = None
+                if self.verify_only:
+                    self.dry_run, self.verify_only = self._prior_dry_run, False
                 if self.watchdog_task is not None:
-                    self.watchdog_task.cancel()
-                    await asyncio.gather(self.watchdog_task, return_exceptions=True)
-                    self.watchdog_task = None
+                    # Detach before yielding: a concurrent start owns its new watchdog.
+                    watchdog, self.watchdog_task = self.watchdog_task, None
+                    watchdog.cancel()
+                    await asyncio.gather(watchdog, return_exceptions=True)
             return self.info()
         if action == 'resume':
             if not self.running:

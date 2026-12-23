@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from urllib.parse import urlparse
 
 import aiohttp
-from state import joint_state, select_fields, STATUS_FIELDS, battery_state
+from state import ARM_LOWER, ARM_UPPER, HEAD_RAD_LIMITS, joint_state, select_fields, STATUS_FIELDS, battery_state
 
 HEAD_API_PORT = 8888  # Read-only vendor UI endpoint, on the same robot host.
 POSE_JOINT_POLL_SECONDS = .1
@@ -19,17 +19,6 @@ def reject_constant(value):
     raise ValueError('Non-finite JSON number')
 
 
-# LimX SDK guide 3.6.1: left arm 7 then right arm 7 (radians), no head.
-ARM_LOWER = (-3.1416, -.2618, -3.6652, -2.6180, -1.7453, -.7854, -1.5708,
-             -3.1416, -3.1940, -1.4835, -2.6180, -1.3963, -.7854, -1.5708)
-ARM_UPPER = (2.6005, 3.1940, 1.4835, .2618, 1.3963, .7854, 1.5708,
-             2.6005, .2618, 3.6652, .2618, 1.7453, .7854, 1.5708)
-
-
-# Operator requests the DACH manual/URDF limits for both axes. Pitch motion
-# was reported working on 0.7.3; yaw endpoints are not yet field-verified.
-# Preserve native vendor signs and exact degree-to-radian conversion.
-HEAD_RAD_LIMITS = ((math.radians(-45), math.radians(60)), (-math.pi/2, math.pi/2))
 HEAD_DEG_LIMITS = ((-45, 60), (-90, 90))
 # Temporary command margin after +90deg stopped at +88.94deg in field feedback.
 # This is not a measured mechanical limit; negative endpoint remains unverified.

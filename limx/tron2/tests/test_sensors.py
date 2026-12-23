@@ -552,6 +552,30 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             adapter.call('battery_state', {'action': 'start'})
 
+    async def test_guard_verification_cannot_clear_or_interrupt_live_state(self):
+        self.adapter.enabled.append('safety_guard')
+        report = dict(action='report_intrusion', source='floor', intruded=True, min_distance_m=.01)
+        clear = dict(action='clear_latch', confirm_scene_safe=True, verify_only=True)
+        for args in (dict(report, verify_only=True), dict(report, intruded=1), dict(report, ttl_s=0),
+                     dict(report, source='verify_safety_guard:' + 'a' * 32, verify_only=True)):
+            error, _ = await self.call('safety_guard', **args)
+            self.assertTrue(error, args)
+        error, status = await self.call('safety_guard', **report)
+        self.assertFalse(error, status)
+        self.assertTrue(status['intrusion']['intruded'])
+        error, result = await self.call('safety_guard', action='check_safety', q_waypoints=[[0] * 16], objects=[])
+        self.assertFalse(error, result)
+        self.assertEqual(result['kind'], 'dynamic_intrusion')
+        error, _ = await self.call('safety_guard', **clear)
+        self.assertTrue(error)
+        error, status = await self.call('safety_guard', **dict(report, intruded=False))
+        self.assertFalse(error, status)
+        self.assertFalse(status['intrusion']['intruded'])
+        self.adapter.reader.motion_uncertain = True
+        error, _ = await self.call('safety_guard', **clear)
+        self.assertTrue(error)
+        self.assertTrue(self.adapter.reader.motion_uncertain)
+
     async def test_arm_guard_errors_reach_mcp_without_motion(self):
         self.adapter.enabled.extend(['arm_control', 'safety_guard'])
         reader = self.adapter.reader
@@ -578,8 +602,8 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.adapter.enabled.append('safety_guard')
         tool = next(t for t in self.adapter.tools() if t['name'] == 'safety_guard')
         self.assertEqual(set(tool['inputSchema']['properties']['action']['enum']),
-                         {'status', 'check_safety', 'set_contactable', 'set_holding', 'reload_scene', 'clear_latch'})
-        self.assertEqual(tool['inputSchema']['x-action-params']['clear_latch']['params'], ['confirm_scene_safe'])
+                         {'status', 'check_safety', 'set_contactable', 'set_holding', 'reload_scene', 'clear_latch', 'report_intrusion'})
+        self.assertEqual(tool['inputSchema']['x-action-params']['clear_latch']['params'], ['confirm_scene_safe', 'verify_only'])
         self.assertEqual(tool['inputSchema']['properties']['confirm_scene_safe']['type'], 'boolean')
         error, result = await self.call('safety_guard', action='status', _trace_id='ok')
         self.assertFalse(error, result)
@@ -593,6 +617,31 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             error, result = await self.call('safety_guard', **args)
             self.assertTrue(error, result)
             self.assertFalse(result['motion_sent'])
+
+    async def test_guard_check_overlays_are_private_and_additive(self):
+        self.adapter.enabled.append('safety_guard')
+        safety = self.adapter.safety
+        obj = dict(name='test', center=[0, 0, 0], half_extents_or_radius_height=[.25] * 3)
+        spec = dict(arm='left', offset_in_tcp=[0, 0, 0], half_length=.08, radius=.03)
+        check = dict(action='check_safety', q_waypoints=[[0.] * 16])
+        original = safety.guard
+        error, result = await self.call('safety_guard', **check, objects=[obj], holding=spec)
+        self.assertFalse(error, result)
+        self.assertEqual(result['kind'], 'external_collision')
+        self.assertIs(safety.guard, original)
+        self.assertFalse(original.contactable)
+        self.assertIsNone(original.held_object)
+        error, result = await self.call('safety_guard', action='set_contactable', objects=[obj])
+        self.assertFalse(error, result)
+        error, result = await self.call('safety_guard', **check, objects=[])
+        self.assertFalse(error, result)
+        self.assertEqual(result['kind'], 'external_collision')
+        error, result = await self.call('safety_guard', action='set_holding', holding=spec)
+        self.assertFalse(error, result)
+        for replacement in (None, dict(spec, arm="right")):
+            error, _ = await self.call('safety_guard', **check, holding=replacement)
+            self.assertTrue(error)
+        self.assertEqual(safety.guard.held_object.arm, 'left')
 
     async def test_guard_operator_clear_requires_idle_and_explicit_true(self):
         self.adapter.enabled.append('safety_guard')
@@ -950,12 +999,15 @@ class PackagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             for name in ('main.py','device.py','vendor.py','arm_servo.py','stand.py','sit_down.py','walk.py','state.py','reset.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','ros2.py','config.yaml',
-                         'safety.py','safety_model.py','safety_guard.py','safety_scene.json'):
+                         'safety.py','safety_model.py','safety_guard.py','safety_scene.json','arm_ik.py','intrusion.py'):
                 shutil.copyfile(DRIVER/name, root/name)
+            (root/'tools').mkdir()
+            shutil.copyfile(DRIVER/'tools/verify_safety_guard.py', root/'tools/verify_safety_guard.py')
             shutil.copytree(DRIVER/'resource', root/'resource')
             shutil.copytree(DRIVER/'head_follow', root/'head_follow')
             shutil.copytree(DRIVER.parents[1]/'common', root/'common')
-            script = ('from pathlib import Path; import main, device, vendor, state, ros2, common, skeleton, safety_model; '
+            script = ('from pathlib import Path; import main, device, vendor, state, ros2, common, skeleton, safety_model, arm_ik, intrusion, runpy; '
+                'assert callable(runpy.run_path("tools/verify_safety_guard.py")["main"]); '
                 'assert safety_model.build_guard().static_obstacles; '
                 'assert "<robot" in skeleton.model()["urdf"]; '
                 'assert device.VERSION == '+repr(VERSION)+'; assert Path(common.__file__).parent.resolve() == Path('+

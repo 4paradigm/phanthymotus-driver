@@ -6,6 +6,7 @@ import math
 import time
 
 from common.control.retractor import SafeBreadcrumbRetractor
+from intrusion import DynamicIntrusionMonitor
 import safety_model
 from skeleton import skeleton_stream
 from vendor import MoveError, HEAD_RAD_LIMITS, validate_movej
@@ -23,6 +24,8 @@ class Tron2Safety:
     def __init__(self, reader, reset=None, scene_path=None):
         self.reader, self.reset, self.scene_path = reader, reset, scene_path
         self.guard = safety_model.build_guard(scene_path)
+        self.intrusion = DynamicIntrusionMonitor()
+        self.guard.dynamic_intrusion_provider = self.intrusion
         self.retractor = SafeBreadcrumbRetractor()
         self.adapter = self._task = self._last_abort = None
         self._state, self._reason = 'idle', ''
@@ -57,6 +60,7 @@ class Tron2Safety:
         return {
             'busy': self.busy, 'recovery': self._state, 'reason': self._reason,
             'manual_unload_required': self._manual, 'last_abort': self._last_abort,
+            'intrusion': self.intrusion(),
             'motion_uncertain': bool(getattr(self.reader, 'motion_uncertain', False)),
             'breadcrumbs': len(self.retractor), 'calibration_verified': safety_model.CALIBRATION_VERIFIED,
             'holding': asdict(self.guard.held_object) if self.guard.held_object else None,
@@ -72,12 +76,6 @@ class Tron2Safety:
         serial = getattr(self.reader, 'serial', None)
         if self._serial and serial and self._serial != serial:
             raise ValueError('Robot identity changed; reinitialize safety')
-        for key in ('walk', 'stand', 'sit_down'):
-            owner = getattr(self.reader, key, None)
-            task = getattr(owner, 'task', None)
-            if ((task is not None and not task.done()) or getattr(owner, 'pending', None)
-                    or getattr(owner, 'state', 'idle') not in ('idle', 'completed', 'stopped', 'rejected')):
-                raise ValueError('Lower motion not idle')
         self._require_idle(clearing=True)
         self._state, self._reason, self._manual = 'idle', '', False
         self.reader.motion_uncertain = False
@@ -86,6 +84,13 @@ class Tron2Safety:
         # Operator reset may clear a terminal unconfirmed state, never an owner.
         if not clearing:
             self.ensure_available()
+        else:
+            for key in ('walk', 'stand', 'sit_down'):
+                owner = getattr(self.reader, key, None)
+                task = getattr(owner, 'task', None)
+                if ((task is not None and not task.done()) or getattr(owner, 'pending', None)
+                        or getattr(owner, 'state', 'idle') not in ('idle', 'completed', 'stopped', 'rejected')):
+                    raise ValueError('Lower motion not idle')
         if self.adapter is not None:
             servo = self.adapter.arm_servo
             servo._check_owners(require_stopped=clearing)

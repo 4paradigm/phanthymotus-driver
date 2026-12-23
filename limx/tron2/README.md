@@ -176,6 +176,12 @@ python3 -m pytest tests/test_dockerfile_copies.py -q
 
 输出前检查与卡片开关无关。`status` 查看最近拦截、回撤和持物状态，不会停止运动，也不能替代控制器急停。`check_safety` 只检查提供的 `q_waypoints`（1～64 行，每行左臂 7、右臂 7、pitch、yaw，单位 rad），不自动补当前姿态、不发指令。单行只检查姿态；多行按关节插值检查，结果不能替代实际下发时的检查。
 
+`check_safety` 可临时追加 `objects`，或在未声明持物时传 `holding` 模拟负载。仅本次预检有效，不替换现场障碍、已声明持物或入侵监测。
+
+- `report_intrusion` 由外部传感器持续上报 `intruded`（布尔）、`source`（独立来源名）和 `min_distance_m`（非负米数），`ttl_s` 默认 1.5 秒。`false` 仅清除该来源的报警。默认超时失效；如启用 `fail_closed_on_stale`，已接入的真实来源超时后仍暂停，需刷新心跳。`status.intrusion` 显示当前判定。`verify_safety_guard:` 前缀保留给临时验证。
+- 从驱动目录运行 `python3 tools/verify_safety_guard.py --mode readonly --report-out report.json`，默认检查 `http://127.0.0.1:15791/mcp`。只读模式核对上海场景、碰撞用例和 500 次预检往返延迟。`--mode dry-run-servo` 另启隔离的空跑流并模拟入侵，仅限空闲且现场安全时使用。结果不代表实机运动验收。
+- `arm_ik.py` 仅用于离线规划，输入 16 维关节角（rad）和 `base_Link` 下的瓶身中心（米），保持另一臂和头部不变。直立圆瓶默认半径 33.5 mm、高 231 mm。仅离线竖直起落段按平底瓶与标定支撑面检查；空中段仍用完整持物胶囊。`driver_authorized=False`，规划成功也不授予执行权限，不能绕过电机输出前检查。
+
 - `set_contactable` 用 `objects` 整体替换可接触物。每项包含 `name`、`center` 和 `half_extents_or_radius_height`（三轴半尺寸或半径、全高），均在 `base_Link` 下以米计。仅指尖可接触，不能覆盖静态障碍。
 - `set_holding` 的 `holding` 包含 `arm`（`left` 或 `right`）、`offset_in_tcp`（中心偏移三元组）、`half_length` 和 `radius`（米）。`axis_in_tcp` 是瓶身胶囊轴在 TCP 坐标系下的单位向量，省略或传 `null` 时沿局部 +X；`half_length` 是不含两端半球的直段半长。
 - `set_holding` 只声明几何状态，不驱动或锁定夹爪。正常作业时仍可控制持物侧；回撤忙碌或要求人工卸载时，持物侧禁止开合和调力。确认已卸载后，用 `set_holding` 显式传 `holding: null`。
