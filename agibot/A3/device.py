@@ -52,11 +52,13 @@ from agibot.A3.teleop_motion_player import DEFAULT_MDU_HOST, MOTION_PLAYER_PORT,
 from common.vendor_runtime import action_schema, jsonable, tool
 try:
     from .domain_bridge import BridgePublisher, CoreBridge
+    from .leg_odometry import SOURCE_TOPIC, LegOdometryStream, orientation_yaw
     from .skill_state import TOPIC as SKILL_STATE_TOPIC, SkillStateSubscriber
     from . import cameras as a3_cameras
     from . import face_play as a3_face
 except ImportError:  # main.py loads this module as a top-level file in the image
     from domain_bridge import BridgePublisher, CoreBridge
+    from leg_odometry import SOURCE_TOPIC, LegOdometryStream, orientation_yaw
     from skill_state import TOPIC as SKILL_STATE_TOPIC, SkillStateSubscriber
     import cameras as a3_cameras
     import face_play as a3_face
@@ -897,13 +899,21 @@ class A3Nodes:
         # robot's BEST_EFFORT writers under CycloneDDS.
         sensor_qos = qos_profile_sensor_data
         self.loco_odometry = None
-        if config.get("plugins", {}).get("loco", {}).get("enabled"):
+        # One leg-odometry subscription feeds both the loco card's turn
+        # confirmation and the odom card's stream; create it when either is on.
+        self.leg_odom = LegOdometryStream(config.get("plugins", {}).get("odom"))
+        # Why no sample will ever be published, or None once the stream can flow.
+        self.leg_odom_error = None
+        # Only the loco card confirms turns from this stream.
+        self._loco_reads_leg_odometry = bool(config.get("plugins", {}).get("loco", {}).get("enabled"))
+        if self._loco_reads_leg_odometry or self.leg_odom.enabled:
             try:
                 from nav_msgs.msg import Odometry
-                self.robot.create_subscription(Odometry, "/legged_odometry_node/legged_odometry",
+                self.robot.create_subscription(Odometry, SOURCE_TOPIC,
                                                self._on_loco_odometry, sensor_qos)
             except ImportError as exc:
                 print(f"[loco] leg odometry unavailable: {exc}", flush=True)
+                self.leg_odom_error = f"腿部里程计订阅未创建（{exc}）；请重新构建并部署镜像后重启驱动"
         # The A3 audio publisher is RELIABLE. BEST_EFFORT does not match it in
         # DDS, so the old subscription could be discovered but receive zero
         # samples. Keep camera/lidar on sensor QoS, audio on a reliable profile.
@@ -930,6 +940,18 @@ class A3Nodes:
             self._joint_timer = self.robot.create_timer(0.1, self._publish_joint_streams)
         self._imu_pub = self.core.create_publisher(
             String, _core_topic(namespace, "state/imu"), 5)
+        self._odom_pub = None
+        self._odom_timer = None
+        if self.leg_odom.enabled:
+            self._odom_pub = self.core.create_publisher(
+                String, _core_topic(namespace, "state/odom"), 5)
+            if hasattr(self.robot, "create_timer"):
+                self._odom_timer = self.robot.create_timer(
+                    1.0 / self.leg_odom.rate_hz, self._publish_odom)
+            else:
+                # Without a timer nothing drains the buffer, so no sample
+                # would ever be published.
+                self.leg_odom_error = "运行环境不支持定时器，无法按固定频率发布里程计数据"
         self._media_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="a3_media")
         # rclpy's default callback group is mutually exclusive.  A high-rate
         # JointState callback can otherwise occupy the only group while image
@@ -1854,7 +1876,19 @@ class A3Nodes:
         return self._wrapper_msg_type
 
     def _on_loco_odometry(self, msg):
-        self.loco_odometry = LocoOdometry.from_odometry(msg, self.robot.get_clock().now().nanoseconds)
+        # With loco off nothing reads the turn confirmation; the odom card
+        # buffers the raw message itself.
+        if self._loco_reads_leg_odometry:
+            self.loco_odometry = LocoOdometry.from_odometry(msg, self.robot.get_clock().now().nanoseconds)
+        self.leg_odom.collect(msg)
+
+    def _publish_odom(self):
+        sample = self.leg_odom.sample()
+        if sample is None:
+            return
+        output = self._String()
+        output.data = json.dumps(sample, allow_nan=False)
+        self._odom_pub.publish(output)
 
     def _make_wrapper(self, topic: str, proto_dict: dict):
         """Serialize a protobuf payload dict into a RosMsgWrapper message.
@@ -3405,6 +3439,53 @@ class EstopPlugin:
                           "请重新构建并部署镜像后重启驱动"}
 
 
+class OdomPlugin:
+    """Leg-odometry sensor card; A3Nodes publishes the stream, the card declares it."""
+
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self.topic = _core_topic(nodes.namespace, "state/odom")
+        self.stream = [{"topic": self.topic, "format": "state/odom"}]
+
+    def get_tool(self):
+        return tool("odom", "sensor",
+                    f"腿部里程计（位姿 x/y/yaw + 机体系速度 vx/vy/wz，{self.nodes.leg_odom.rate_hz:g}Hz）",
+                    {"type": "object", "properties": {}}, topic_out=self.stream)
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def unavailable(self):
+        """Why no sample will ever arrive, or None once the stream can flow."""
+        reason = self.nodes.leg_odom_error
+        if not reason:
+            return None
+        return {"state": "unavailable", "topic_out": self.stream, "reason": reason}
+
+    def dispatch(self, action, args):
+        if action == "stop":
+            return {"state": "idle"}
+        missing = self.unavailable()
+        if missing:
+            # No subscription means no sample; say so rather than report running.
+            return missing
+        if action == "start":
+            return {"state": "running"}
+        if action == "info":
+            # odom_interface tells a consumer which axes this card measures (motus.odom/1).
+            return {"state": "running", "topic_out": self.stream,
+                    "odom_interface": self.nodes.leg_odom.interface,
+                    # What the robot test settled, where the next person looks.
+                    "odom_measured": self.nodes.leg_odom.MEASURED,
+                    **self.nodes.leg_odom.stats()}
+        # A direct call answers with the latest sample, like the imu card does.
+        return {"state": "running", "topic_out": self.stream,
+                "odom": self.nodes.leg_odom.last_sample()}
+
+
 class ModelPlugin:
     def __init__(self, nodes):
         self.nodes = nodes
@@ -3803,11 +3884,10 @@ class LocoOdometry:
         if stamp_ns <= 0 or not -0.05 <= age <= cls.MAX_AGE_S or not all(frames):
             return None
         q = msg.pose.pose.orientation
-        norm_sq = q.w**2 + q.x**2 + q.y**2 + q.z**2
         rate = math.degrees(msg.twist.twist.angular.z)
-        if not 0.9 <= norm_sq <= 1.1 or not math.isfinite(rate):
+        yaw = orientation_yaw(q.w, q.x, q.y, q.z)
+        if yaw is None or not math.isfinite(rate):
             return None
-        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), norm_sq - 2 * (q.y**2 + q.z**2))
         return cls(stamp_ns, time.monotonic() - max(0.0, age), frames, math.degrees(yaw), rate)
 
 
@@ -7323,7 +7403,8 @@ def build_plugins(config, namespace, ros2):
     resource list; speaker handles PCM playback and volume/mute; motion_play and
     face_play expose their own resource-list queries; controlled_spatial merges
     mapping + navigation + relocalization + map_get (incl. the map resource
-    list); spatial_map is the sensor/mapping visualization card. wakeup dropped
+    list); spatial_map is the sensor/mapping visualization card; odom republishes
+    the leg odometry as motus.odom/1 for navi. wakeup dropped
     (AimDK v3.2 exposes no raw mic stream — only wake-word events, useless
     without audio access). loco/waist_control need ros2_plugin_proto
     (dev-kit prebuilt) to publish their RosMsgWrapper commands and are withheld
@@ -7359,6 +7440,8 @@ def build_plugins(config, namespace, ros2):
         plugins["battery"] = BatteryPlugin(nodes)
     if enabled("estop"):
         plugins["estop"] = EstopPlugin(nodes)
+    if enabled("odom"):
+        plugins["odom"] = OdomPlugin(nodes)
     if enabled("vision_capture"):
         from vision_capture import FRAME_KEY, VisionCapturePlugin
         stream = FRAME_KEY.replace("camera_", "", 1)

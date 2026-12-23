@@ -142,6 +142,60 @@ represented by joint angles alone.
 The remaining camera preview streams are rate-limited before JPEG encoding.
 This bounds queue growth and keeps the latest frame available to the dashboard.
 
+## Leg odometry: `odom`
+
+`odom` republishes the robot's `/legged_odometry_node/legged_odometry`
+(nav_msgs/Odometry) as `motus.odom/1` on `state/odom`, for ActuCore's `navi`
+card (stuck detection and self-motion compensation). `rate_hz` (default 10) is
+the publish interval; values outside (0, 50] fall back to the default. Each
+sample carries the window's mean twist and the
+newest pose, so every reading is averaged rather than sampled. An interval in
+which no reading arrives publishes nothing: silence rather than a sample with
+`null` axes, so a consumer sees a stopped stream as stopped.
+
+- Only `vx`/`vy`/`wz` are declared. The node also fills `vz`/`wx`/`wy`; they are
+  published as `null` until they have been measured against a known trajectory
+  on the robot.
+- The node publishes its twist in the **odometry frame**, not in
+  `child_frame_id`: passed on unchanged, a walk straight ahead did not read as
+  forward motion (2026-12-18). The card rotates each reading's twist by that
+  reading's own yaw into the body frame and averages the rotated readings, so
+  `frame: body` describes what it publishes. `vendor.twist_odom` is the newest
+  reading's twist before that rotation and `pose.yaw` the yaw it was rotated
+  by. If a firmware update makes the node state its twist in `child_frame_id`
+  as nav_msgs/Odometry prescribes, the rotation would be wrong; those two
+  fields are published so that this can be diagnosed.
+- `frame: body` was checked on `a3-016` (2026-12-18) by a strafe left and by
+  a walk after a right turn: in both, the integrated twist followed the
+  robot's heading rather than a fixed axis. The node's own pose change is not
+  taken as evidence, as README_dev.md ("Verifying `frame`") rules out. The
+  readings are in `info()` under `odom_measured`.
+- The scale was checked against ground truth on the same robot (2026-12-21)
+  with a tape-measured walk and a full turn in place, and read within about 2%
+  of both, inside the 20% margin navi's stuck detector works with. The figures
+  are in `info()` under `odom_measured`.
+- `pose` is dead reckoning from wherever the node started (`pose_drift`:
+  `unbounded`), in the node's own frame, named by `pose.frame_id`. It is not a
+  map pose; `controlled_spatial` is the card for that.
+- `stamp_ms` is the time this driver received the sample's newest reading, and
+  the interface declares `timing: {stamp_source: received}`, as
+  `tianyi2.0/loco_state.py` does. navi ages a sample against its own clock and
+  requires that declaration: it reports one without `timing` invalid and drops
+  it, `provides` and `rate_hz` included. The robot's own clock is not quoted:
+  on `a3-016` it can run ahead of the host's, and navi drops a sample stamped
+  after its own clock. The accepted cost is that a reading delayed in transport
+  reads as new. `resolve_stamp_ms(..., quote_vendor=False)` still measures the
+  robot's clock: `vendor.stamp_reason` says why the arrival time stands in and
+  `vendor.stamp_skew_ms` how far that clock sits from the host's.
+
+The subscription is shared with `loco`, which reads the same topic to confirm
+relative turns; it exists when either card is enabled.
+
+`info()` reports `samples` (published since the driver started),
+`last_sample_ago_ms` and `odom_measured`, the outcome of the robot test. A
+robot standing still still publishes leg odometry, so `samples` staying at 0
+means the topic is not arriving.
+
 ## Cameras: `ext_camera`
 
 `ext_camera` is one multi-instance sensor card for all ten streams in
