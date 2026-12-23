@@ -689,8 +689,10 @@ The original `tts` card can be used without any changes.
 
 - The same event is throttled for 0.5 s. Hearing events cannot interrupt
   thinking, speaking or error animations. A 0.3 s grace period lets a new
-  sentence cancel a pending speech release. A busy screen defers hook
-  processing. Automatic requests have a one-second reply budget.
+  sentence cancel a pending speech release. Speech end releases only the
+  speaking animation. If it was unbound, throttled or rejected, hearing and
+  thinking animations stay up until their own release. A busy screen defers
+  hook processing. Automatic requests have a one-second reply budget.
 - Accepted or unknown manual playback from either card suppresses ordinary
   effects for 10 s per repetition, up to 120 s. An infinite video
   (`loop_count: 0`) holds until replaced or reset. `reset` requests calm.
@@ -709,9 +711,14 @@ to release an automatic effect. A busy screen returns `state=stopping` while
 Core polls `info` for the result. Once stopping finishes, `info` keeps the stop
 outcome for Core and checks current service readiness when the screen is free.
 The `x-stop` contract treats `unknown` and
-`rejected` as unsuccessful releases. Driver shutdown also tries to release the
-effect but does not wait for an in-flight request. Check the screen and use
-`reset` after reconnecting if a loop remains.
+`rejected` as unsuccessful releases.
+
+Driver shutdown also tries to release the effect. It closes media submissions
+and stops scheduling further SFTP batches. Outstanding submissions and their
+ACP notifications share a three-second grace period during shutdown. An I/O
+operation can outlast this window. A missing receipt leaves the outcome
+unknown. Check the screen before resubmitting and use `reset` after
+reconnecting if a loop remains.
 
 ### Drawing and text
 

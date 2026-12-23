@@ -62,7 +62,6 @@ class SpeakingArbiter:
         self.manual_until = 0.0
         self._last = {}
         self._display_seq = 0
-        self._speech_display_seq = None
         self._single = None
         self._expiry = None
         self._error_hold = False
@@ -159,7 +158,6 @@ class SpeakingArbiter:
                     trace == self.native_trace or (trace is None and self.pending_release != self.speech_seq))):
                 return {"state": "skipped", "request_sent": False}
             self.speech_seq += 1
-            self._speech_display_seq = self._display_seq
             self.speaking = True
             self.native_trace = trace
             if error and "on_error" in self.effects:
@@ -255,10 +253,9 @@ class SpeakingArbiter:
         self.pending_release = None
         self.speaking = False
         self.native_trace = None
-        # An error keeps its three-second window. A late speech timer must
-        # not clear a newly selected thinking face or a manual replacement.
-        if self.showing == "on_speaking" or (
-                self._speech_display_seq == self._display_seq and self.showing != "on_error"):
+        # Speech can be tracked even if its visual was skipped or rejected.
+        # Only the speaking visual belongs to this terminal event.
+        if self.showing == "on_speaking":
             self._release(reply_timeout=self.HOOK_REPLY_TIMEOUT_SEC)
 
     def _release(self, *, reply_timeout=None, clear_unknown=True):

@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -145,6 +146,42 @@ class ScreenTransferTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "关闭"):
             self.service.publish(CLIP, self.deadline)
         self.run.assert_not_called()
+
+    def test_stop_during_upload_does_not_wait_for_io_or_start_rename(self):
+        uploading, release = threading.Event(), threading.Event()
+        outcomes = []
+
+        def batch(cmd, **options):
+            if options["cwd"]:
+                uploading.set()
+                release.wait(4)
+                (Path(options["cwd"]) / "check.mp4").write_bytes(CLIP)
+            return subprocess.CompletedProcess(cmd, 0, b"")
+
+        def publish():
+            try:
+                outcomes.append(self.service.publish(CLIP, self.deadline))
+            except RuntimeError as exc:
+                outcomes.append(str(exc))
+
+        self.run.side_effect = batch
+        sender = threading.Thread(target=publish, daemon=True)
+        stop = threading.Thread(target=self.service.stop, daemon=True)
+        sender.start()
+        try:
+            self.assertTrue(uploading.wait(1))
+            stop.start()
+            stop.join(1)
+            self.assertFalse(stop.is_alive(), "stop is blocked by an SFTP batch")
+        finally:
+            release.set()
+            sender.join(2)
+            if stop.ident is not None:
+                stop.join(2)
+        self.assertEqual(len(outcomes), 1)
+        self.assertIn("关闭", outcomes[0])
+        self.assertEqual(self.run.call_count, 2)  # Listing and upload only.
+        self.assertTrue(self.service.timer.finished.is_set())
 
     def test_no_arbitrary_picture_paths_or_nonregular_downloads(self):
         base = transfer.PLAYER_DIR

@@ -28,9 +28,16 @@ class ScreenTransfer:
     def __init__(self):
         self.lock = threading.Lock()
         self.timer = None
-        self.closed = False
+        self._closed = threading.Event()
+
+    def _check_open(self):
+        if self._closed.is_set():
+            raise RuntimeError("临时视频服务已关闭")
 
     def _batch(self, commands, deadline, cwd=None):
+        # A running batch has its own timeout. Do not start the next one
+        # (in particular the final rename) if shutdown began during I/O.
+        self._check_open()
         try:
             peer = IPv4Address(os.environ.get("Q1_ROBOT_IP", ""))
         except ValueError:
@@ -109,7 +116,7 @@ class ScreenTransfer:
 
     def _on_idle(self):
         with self.lock:
-            if self.closed or self.timer is not threading.current_thread():
+            if self._closed.is_set() or self.timer is not threading.current_thread():
                 return
             self.timer = None
             try:
@@ -119,13 +126,12 @@ class ScreenTransfer:
                 print("[screen_media] idle cleanup failed; deferred until next upload", flush=True)
 
     def publish(self, data, deadline):
+        self._check_open()
         if not data or len(data) > MAX_VIDEO_BYTES:
             raise ValueError("临时视频为空或超过 4 MiB")
         if not self.lock.acquire(timeout=max(0, deadline - time.monotonic())):
             raise RuntimeError("等待媒体目录超时，未发送播放请求")
         try:
-            if self.closed:
-                raise RuntimeError("临时视频服务已关闭")
             if self._sweep(deadline) >= MAX_CLIPS:
                 raise RuntimeError("临时视频数量已达上限，请稍后再试")
             stem = f"motus-{int(time.time())}-{uuid.uuid4().hex}"
@@ -133,6 +139,7 @@ class ScreenTransfer:
                 self.timer.cancel()
             self.timer = threading.Timer(RETENTION + 15, self._on_idle)
             self.timer.daemon = True
+            self._check_open()
             self.timer.start()
             with tempfile.TemporaryDirectory(prefix="q1-upload-") as directory:
                 (Path(directory) / "clip.mp4").write_bytes(data)
@@ -150,7 +157,9 @@ class ScreenTransfer:
             self.lock.release()
 
     def stop(self):
-        with self.lock:
-            self.closed = True
-            if self.timer:
-                self.timer.cancel()
+        # The transfer lock is held across network I/O. Publish installs the
+        # timer before checking this flag, so stop can cancel it without waiting.
+        self._closed.set()
+        timer = self.timer
+        if timer is not None:
+            timer.cancel()

@@ -232,6 +232,34 @@ class ScreenStatesTest(unittest.TestCase):
         f.idle()
         self.assert_emotion(f.playbacks[-1], "calm", 1)
 
+    def test_speech_end_preserves_existing_visual_when_speech_never_took_over(self):
+        for cause in ("unbound", "throttled", "rejected"):
+            with self.subTest(cause=cause):
+                f = self.fixture(on_speaking={}) if cause == "unbound" else self.fixture()
+                if cause == "throttled":
+                    self.assertTrue(f.start()["accepted"])
+                    f.idle()
+                    f.now += .3
+                    f.run_timers()
+                prior = "on_hearing" if cause == "unbound" else "on_thinking"
+                self.assertTrue(hook(f, prior)["accepted"])
+                if cause == "rejected":
+                    f.responses.append(speech.REJECTED)
+                result = f.start("utterance")
+                self.assertEqual(result["state"], "rejected" if cause == "rejected" else "skipped")
+                self.assertTrue(f.info()["speaking"])
+                self.assertEqual(f.info()["showing"], prior)
+                count = len(f.playbacks)
+                f.idle("utterance", True)
+                f.now += .3
+                f.run_timers()
+                self.assertFalse(f.info()["speaking"])
+                self.assertFalse(f.info()["native_speech"])
+                self.assertEqual(f.info()["showing"], prior)
+                self.assertEqual(len(f.playbacks), count)
+                f.idle()  # The actual end of the turn can still release the prior visual.
+                self.assert_emotion(f.playbacks[-1], "calm", 1)
+
     def test_error_speech_without_an_error_binding_uses_speaking(self):
         f = self.fixture(on_error={})
         hook(f, "on_speaking", error=True)

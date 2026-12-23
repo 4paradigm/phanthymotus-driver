@@ -169,15 +169,18 @@ class ScreenMp4Tests(unittest.TestCase):
                 self.assertEqual(self.screen._request.call_count, 0 if outcome == "error" else 1)
 
     def test_workbench_polls_bounded_history_without_posting_acp(self):
-        from common.vendor_runtime import marked_strings
+        from common.vendor_runtime import DriverBundle, marked_strings
+        bundle = DriverBundle([self.card])
         tokens = []
         with patch.object(media, "HISTORY_SIZE", 1), patch.object(media, "SYNC_WAIT", .03):
-            for _ in range(2):
+            for client, action, args in (
+                    (bundle, "screen_media", {"action": "draw", "_screen_poll": True}),
+                    (self.card, "draw", {})):
                 release = threading.Event()
                 with patch.object(self.card, "_prepare", side_effect=lambda *_: (
                         release.wait(4) and {"path": "/opt/fixture.mp4"})):
                     try:
-                        pending = self.card.dispatch("draw", {"drawing": "[]", "_screen_poll": True})
+                        pending = client.dispatch(action, {**args, "drawing": "[]"})
                         tokens.append(pending["action_id"])
                         self.assertFalse(marked_strings(pending))
                         self.assertEqual(self.card.dispatch("info", pending)["state"], "pending")
@@ -191,10 +194,86 @@ class ScreenMp4Tests(unittest.TestCase):
                         time.sleep(.01)
                     self.assertTrue(result["accepted"])
                     self.assertFalse(marked_strings(result))
+        with self.card._state:
+            self.assertTrue(self.card._state.wait_for(lambda: not self.card._inflight, timeout=1))
         self.assertNotEqual(*tokens)
         for token in (tokens[0], "missing", []):
             self.assertEqual(self.card.dispatch("info", {"action_id": token})["state"], "error")
         self.assertEqual(self.screen._request.call_count, 2)
+
+    def test_shutdown_bounds_blocked_preparation_and_refuses_late_uploads(self):
+        from common.vendor_runtime import DriverBundle
+        bundle = DriverBundle([self.card])
+        blocked, release, notified = threading.Event(), threading.Event(), threading.Event()
+        workers = []
+
+        def encode(*args, **kwargs):
+            workers.append(threading.current_thread())
+            blocked.set()
+            release.wait(4)
+            return b"clip"
+
+        with patch.object(media, "SYNC_WAIT", .03), patch.object(media, "SHUTDOWN_GRACE", .05), \
+                patch.object(media, "encode_mp4", side_effect=encode), \
+                patch.object(self.card.transfer, "publish", return_value="/opt/test.mp4") as upload, \
+                patch("common.snapshot_archive.acp_notify", side_effect=lambda *a, **kw: notified.set()) as notify:
+            try:
+                pending = bundle.dispatch("screen_media", {"action": "draw", "drawing": "[]"})
+                self.assertTrue(blocked.wait(1))
+                bundle.action_response_sent(pending["action_id"])
+                shutdown = threading.Thread(target=self.card.stop, daemon=True)
+                shutdown.start()
+                shutdown.join(1)
+                self.assertFalse(shutdown.is_alive(), "shutdown waited for a stalled encoder")
+                self.assertTrue(workers[0].daemon)
+                with patch("screen_media.threading.Thread.start") as start:
+                    self.assertFalse(self.card.dispatch("draw", DRAW)["request_sent"])
+                    start.assert_not_called()
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(2)
+            self.assertTrue(notified.is_set())
+            notify.assert_called_once()
+            result = self.card.dispatch("info", {"action_id": pending["action_id"]})
+            self.assertEqual(result["state"], "error")
+            self.assertIs(result["request_sent"], False)
+            upload.assert_not_called()
+            self.screen._request.assert_not_called()
+
+    def test_shutdown_waits_for_accepted_submission_notification_outside_lock(self):
+        from common.vendor_runtime import DriverBundle
+        bundle = DriverBundle([self.card])
+        release, posting, delivered = threading.Event(), threading.Event(), threading.Event()
+
+        def notify(*args, **kwargs):
+            posting.set()
+            delivered.wait(4)
+
+        def prepare(*_):
+            release.wait(4)
+            return {"path": "/opt/test.mp4"}
+
+        with patch.object(media, "SYNC_WAIT", .03), patch.object(self.card, "_prepare", side_effect=prepare), \
+                patch("common.snapshot_archive.acp_notify", side_effect=notify) as post:
+            try:
+                pending = bundle.dispatch("screen_media", {"action": "draw", "drawing": "[]"})
+                bundle.action_response_sent(pending["action_id"])
+                release.set()
+                self.assertTrue(posting.wait(1))
+                shutdown = threading.Thread(target=self.card.stop, daemon=True)
+                shutdown.start()
+                self.assertTrue(self.screen.closed.wait(1))
+                shutdown.join(.05)
+                self.assertTrue(shutdown.is_alive(), "shutdown abandoned the ACP notification")
+            finally:
+                release.set()
+                delivered.set()
+            shutdown.join(1)
+            self.assertFalse(shutdown.is_alive())
+            self.assertEqual(post.call_args.args[1], "completed")
+            post.assert_called_once()
+            self.screen._request.assert_called_once()
 
     def test_image_origin_and_size_limits(self):
         picture = media.render_drawing(DRAW, FONT)

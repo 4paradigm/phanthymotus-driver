@@ -34,6 +34,7 @@ FONT_PATH = "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"
 PROTOCOL = "motus.workbench/1"
 PREPARED_ACTIONS = ("show_text", "draw", "show_drawing", "show_image")
 SYNC_WAIT = 1.0
+SHUTDOWN_GRACE = 3.0  # Allow one ACP notification timeout across all submissions.
 HISTORY_SIZE = 16
 # Up to 10 s for preparation and 15 s for the native worker. Declare this
 # explicitly so Core does not estimate show_text as speech from its length.
@@ -396,7 +397,9 @@ class ScreenMediaCard:
         self.mode = os.environ.get("Q1_SCREEN_MODE") or config.get("mode", "image")
         self.transfer = ScreenTransfer() if self.mode == "mp4" else None
         self._history = OrderedDict()
-        self._history_lock = threading.Lock()
+        self._state = threading.Condition()
+        self._closing = threading.Event()
+        self._inflight = set()
 
     def get_tool(self):
         from common.vendor_runtime import action_schema, tool
@@ -470,12 +473,33 @@ class ScreenMediaCard:
         self.screen.start()
 
     def stop(self):
-        self.screen.stop()
-        self.images.stop()
+        # Only bundle shutdown closes submissions. A canvas stop just ends hooks.
+        with self._state:
+            if self._closing.is_set():
+                return
+            self._closing.set()
+        deadline = time.monotonic() + SHUTDOWN_GRACE
         if self.transfer:
             self.transfer.stop()
+        self.screen.stop()
+        self.images.stop()
+        with self._state:
+            remaining = max(0, deadline - time.monotonic())
+            if not self._state.wait_for(lambda: not self._inflight, timeout=remaining):
+                print(f"[screen_media] shutdown with {len(self._inflight)} unfinished submissions", flush=True)
+
+    def _check_open(self):
+        if self._closing.is_set() or self.screen.closed.is_set():
+            raise RuntimeError("屏幕驱动已关闭，未发送播放请求")
+
+    def _finished(self, future):
+        with self._state:
+            self._inflight.discard(future)
+            if not self._inflight:
+                self._state.notify_all()
 
     def _prepare(self, action, args):
+        self._check_open()
         deadline = time.monotonic() + 10
         if self.mode not in ("image", "mp4"):
             raise ValueError("Q1_SCREEN_MODE 须为 image 或 mp4")
@@ -506,9 +530,11 @@ class ScreenMediaCard:
             data = render_image_bytes(raw, args)
         else:
             data = render_image(args)
+        self._check_open()
         if not self.transfer:
             return {"path": self.images.publish(data)}
         clip = encode_mp4(data, seconds, frames=frames, deadline=deadline)
+        self._check_open()
         remote = self.transfer.publish(clip, deadline)
         if time.monotonic() >= deadline:
             raise RuntimeError("屏幕视频准备超时，未发送播放请求")
@@ -522,7 +548,7 @@ class ScreenMediaCard:
                 "message": "正在处理屏幕请求，请用 action_id 查询结果，勿重复提交"}
 
     def _status(self, token):
-        with self._history_lock:
+        with self._state:
             entry = self._history.get(token) if isinstance(token, str) else None
         if entry is None:
             raise ValueError("提交编号不存在或已过期")
@@ -535,17 +561,22 @@ class ScreenMediaCard:
         """Register the ACP callback only after the runtime writes the initial reply."""
         if not isinstance(token, ScreenAction):
             return
-        with self._history_lock:
+        with self._state:
             future, token.future = token.future, None
         if future is None:
             return
 
+        # done() becomes true before callbacks run. Drain through the ACP
+        # notification even if it runs on the thread writing the MCP reply.
         def notify(done):
-            from common.snapshot_archive import acp_notify
+            try:
+                from common.snapshot_archive import acp_notify
 
-            result = done.result()
-            status = "completed" if result.get("accepted") is True else "error"
-            acp_notify(str(token), status, result, self.PREFIX, verify_ack=True)
+                result = done.result()
+                status = "completed" if result.get("accepted") is True else "error"
+                acp_notify(str(token), status, result, self.PREFIX, verify_ack=True)
+            finally:
+                self._finished(done)
 
         future.add_done_callback(notify)
 
@@ -567,17 +598,26 @@ class ScreenMediaCard:
                           "playback_completed": None, "message": "屏幕请求异常，结果未知，请勿重复提交"}
             future.set_result({**result, "requested_action": action})
 
-        threading.Thread(target=submit, name="q1-screen-submit", daemon=False).start()
+        with self._state:
+            self._check_open()
+            threading.Thread(target=submit, name="q1-screen-submit", daemon=True).start()
+            self._inflight.add(future)
         try:
-            return future.result(timeout=SYNC_WAIT)
+            result = future.result(timeout=SYNC_WAIT)
         except FutureTimeout:
             token = ScreenAction(future)
-            with self._history_lock:
+            with self._state:
                 self._history[str(token)] = (action, future)
                 if len(self._history) > HISTORY_SIZE:
                     self._history.popitem(last=False)
-            # The workbench calls MCP directly and never registers an ACP waiter.
-            return self._pending(str(token) if args.get("_screen_poll") is True else token, action)
+            # DriverBundle supplies _tool_name and acknowledges the MCP reply.
+            # Direct calls and the workbench only poll the returned ID.
+            if "_tool_name" not in args or args.get("_screen_poll") is True:
+                future.add_done_callback(self._finished)
+                token = str(token)
+            return self._pending(token, action)
+        self._finished(future)
+        return result
 
     def dispatch(self, action, args):
         try:
