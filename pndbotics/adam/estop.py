@@ -99,6 +99,7 @@ class EStopPlugin:
         self._status_reader = status_reader or self._read_pac_status
         self._state = None
         self._received_at_ms = None
+        self._poll_started = None
         self._active = False
         self.servo_active = False
         self._lock = threading.Lock()
@@ -158,6 +159,7 @@ class EStopPlugin:
         return state
 
     def _refresh(self):
+        started = time.monotonic()
         try:
             state = self._status_reader()
         except Exception as exc:
@@ -167,6 +169,10 @@ class EStopPlugin:
             and isinstance(state.get("rcu_power_enabled"), bool)
         )
         with self._lock:
+            # A concurrent info query may have completed a newer poll.
+            if self._poll_started is not None and started < self._poll_started:
+                return
+            self._poll_started = started
             self._state = state
             # Freshness denotes a complete physical sample, not merely that a
             # polling attempt finished. Drop the timestamp immediately when
@@ -184,8 +190,13 @@ class EStopPlugin:
         return build(state, received_at_ms, stale_after_ms=self._stale_after_ms)
 
     def cached_status(self):
-        """Return the latest PAC status without polling the device."""
-        return self._data()
+        """For the writer, include blocking PAC and FSM reads in sample age."""
+        with self._lock:
+            state, received, started = self._state, self._received_at_ms, self._poll_started
+        data = build(state, received, stale_after_ms=self._stale_after_ms)
+        data["poll_age_ms"] = (None if started is None or received is None
+                               else int((time.monotonic() - started) * 1000))
+        return data
 
     def _tick(self):
         if self._pub is None or not (self._active or self.servo_active):

@@ -6,8 +6,12 @@ from types import ModuleType, SimpleNamespace
 # These tests do not exercise vision or require NumPy.
 if "numpy" not in sys.modules and find_spec("numpy") is None:
     sys.modules["numpy"] = ModuleType("numpy")
-
-from device import ArmControlPlugin
+    try:
+        from device import ArmControlPlugin
+    finally:
+        del sys.modules["numpy"]
+else:
+    from device import ArmControlPlugin
 
 
 class FakePublisher:

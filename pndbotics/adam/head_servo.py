@@ -6,7 +6,9 @@ import math
 import time
 
 from common.control import ControlSink, parse_descriptor
-from device import ADAM_PRO_JOINTS, HEAD_JOINT_CONTROLS, UPPER_BODY_MAX_VELOCITY_RAD_S
+from device import (
+    ADAM_PRO_JOINTS, HEAD_JOINT_CONTROLS, RL_OWNED_STATES, UPPER_BODY_MAX_VELOCITY_RAD_S,
+)
 
 FORMAT = "control/head_velocity"
 AXES = ("pitch", "yaw")  # wy positive down, wz positive left
@@ -17,6 +19,7 @@ WATCHDOG_MS = 500
 MAX_SPEED = UPPER_BODY_MAX_VELOCITY_RAD_S
 PINNED_STEP = 1e-6  # Descriptor steps must be positive. Hard limits pin vx..wx.
 MAX_AGE = 0.15
+MAX_PAC_AGE_MS = 1000  # Two nominal 2 Hz polls, including time spent reading PAC.
 STILL_RAD_S = 0.15
 LEAD = math.radians(5)  # limit stored motion to ~175 ms at the rate ceiling
 HARD_LIMITS = tuple(math.radians(HEAD_JOINT_CONTROLS[a][3]) for a in AXES)
@@ -165,7 +168,9 @@ class HeadServoPlugin:
         topic = topic.strip() if isinstance(topic, str) else ""
         if not topic.startswith("/") or topic == "/":
             return error("请连接 Navi 的 head_cmd（control/head_velocity）")
-        instance = args.get("instance_id", "")
+        instance = args.get("instance_id")
+        if not isinstance(instance, str) or not instance.strip():
+            return error("请提供画布 instance_id 并确认允许静止时保持全身 31 轴")
         arm = self.arm
         token = object()
         with self.lifecycle:
@@ -178,7 +183,7 @@ class HeadServoPlugin:
                     return error("切换输入前请先停止 head_servo")
                 with arm.target_lock:
                     return self._info()
-            if not isinstance(instance, str) or self.authorized_instance != instance:
+            if self.authorized_instance != instance:
                 return error("请在 head_servo 齿轮中确认允许静止时保持全身 31 轴")
             if self.executor is None or not self.feedback or not self.power:
                 return error("需要 ROS 2、state 和 estop")
@@ -221,7 +226,7 @@ class HeadServoPlugin:
                 return self._info()
 
     def _abort_start(self, reason):
-        # No session was published. Attempt both cleanups independently.
+        # A failed detach still needs live feedback for the subsequent stop.
         failures = [f"head_servo 启动失败，{reason}"]
         try:
             self.arm.detach_target_provider(self)
@@ -233,9 +238,10 @@ class HeadServoPlugin:
             if not reserved:
                 self.instance = None
         try:
-            self._monitor(False)
+            self._monitor(reserved)
         except Exception as exc:
-            failures.append(f"停止反馈监测失败，{exc}")
+            operation = "维持" if reserved else "停止"
+            failures.append(f"{operation}反馈监测失败，{exc}")
         return {**error("；".join(failures)), "reserved": reserved}
 
     def _hold(self):
@@ -281,10 +287,14 @@ class HeadServoPlugin:
         power = self.power.cached_status()
         if power.get("emergency_stop") is not False:
             raise ValueError(power.get("message") or "PAC power or estop unavailable")
+        pac_age = power.get("poll_age_ms")
+        if not isinstance(pac_age, (int, float)) or not 0 <= pac_age <= MAX_PAC_AGE_MS:
+            raise ValueError(f"PAC age {pac_age} ms outside 0..{MAX_PAC_AGE_MS} ms")
         # Reuse the PAC monitor's cached FSM snapshot. The controller may
-        # enter walking mode between reservation and the first nonzero frame.
-        if power.get("fsm_state") == "STAND_WALK":
-            raise ValueError("RL controller is in STAND_WALK")
+        # take ownership between reservation and the first nonzero frame.
+        mode = power.get("fsm_state")
+        if mode in RL_OWNED_STATES:
+            raise ValueError(f"RL controller is in {mode}")
         motors = state.motor_state
         if len(motors) != len(ADAM_PRO_JOINTS):
             raise ValueError(f"expected {len(ADAM_PRO_JOINTS)} motors, received {len(motors)}")
@@ -357,6 +367,7 @@ class HeadServoPlugin:
             return None if pair is None else dict(zip(AXES, map(math.degrees, pair)))
         # Show fresh physical angles even before the first velocity frame.
         # Info never polls a device or takes ownership.
+        power = self.power.cached_status() if self.power else {}
         actual = age = None
         if self.feedback:
             sample, stamp = self.feedback.servo_feedback()
@@ -378,7 +389,9 @@ class HeadServoPlugin:
             "topic_in": [{"format": FORMAT, **({"topic": self.topic} if self.topic else {})}],
             "input_topic": self.topic, "actual_deg": degrees(actual),
             "feedback_age_ms": None if age is None else round(age * 1000, 1),
-            "emergency_stop": self.power.cached_status().get("emergency_stop") if self.power else None,
+            "emergency_stop": power.get("emergency_stop"),
+            "estop_age_ms": power.get("poll_age_ms"),
+            "fsm_state": power.get("fsm_state"),
             "target_deg": degrees(self.target), "rate_rad_s": dict(zip(AXES, self.rate)),
             "limits_deg": degrees(LIMITS), "reason": self.reason,
             "lowcmd_active": reserved and self.arm.lowcmd_active and not self.fault and self.target is not None,
@@ -399,9 +412,11 @@ class HeadServoPlugin:
                 return self._disconnect()
             if action == "config":
                 # Agent Core sends instance-scoped config before start.
-                instance = args.get("instance_id", self.instance or "")
+                instance = args.get("instance_id")
                 allow = args.get("allow_full_body_hold")
-                if not isinstance(instance, str) or not isinstance(allow, bool):
+                if allow is True and (not isinstance(instance, str) or not instance.strip()):
+                    return error("授权接管 31 轴需要非空的画布 instance_id")
+                if not isinstance(allow, bool):
                     return error("需要布尔值 allow_full_body_hold")
                 self.authorized_instance = instance if allow else None
                 if not allow and self.instance is not None:

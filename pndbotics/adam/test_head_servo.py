@@ -40,7 +40,7 @@ class HeadTests(unittest.TestCase):
         self.arm.start = Mock()
         self.motors = [SimpleNamespace(q=-i/100., dq=0., state=0) for i in range(31)]
         self.sample = SimpleNamespace(motor_state=self.motors, tick=1)
-        self.power = {"emergency_stop": False}
+        self.power = {"emergency_stop": False, "poll_age_ms": 0}
         self.stamp = self.now
         self.state = Mock()
         self.state.servo_feedback.side_effect = lambda: (self.sample, self.stamp)
@@ -458,21 +458,65 @@ class HeadTests(unittest.TestCase):
         bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
         # Include the optional FSM cards without enabling them on Adam.
         bundle._tool_map = {"arm_control": self.arm}
-        for name, actions in (("loco", ("move", "set_height")),
-                              ("motion", ("play",)), ("tracking_motion", ("play",)),
-                              ("posture", ("set_mode", "wait_mode")),
-                              ("control_mode", ("set_rl", "set_traditional"))):
-            plugin = bundle._tool_map[name] = Mock()
-            for action in actions:
+        for cls in (device.RlLocoPlugin, device.MotionPlugin, device.TrackingMotionPlugin,
+                    device.PosturePlugin, device.ControlModePlugin):
+            plugin = cls({}, "", None, Mock())
+            tool = plugin.get_tool()
+            name = "alias_" + tool["name"]
+            bundle._tool_map[name] = plugin
+            plugin.dispatch = Mock(return_value={"success": True})
+            verbs = set(tool["inputSchema"]["properties"]["action"]["enum"])
+            allowed = {"get_state", "info", "stop", "start"}
+            self.assertEqual(verbs - allowed, set(plugin.RL_MOTION_ACTIONS))
+            for action in verbs - allowed:
                 self.assertEqual(bundle.dispatch(name, {"action": action})["code"], "RESOURCE_BUSY")
             plugin.dispatch.assert_not_called()
-            read = "stop" if name in ("loco", "motion") else "get_state"
-            bundle.dispatch(name, {"action": read})
-            plugin.dispatch.assert_called_once()
+            for action in verbs & allowed:
+                self.assertTrue(bundle.dispatch(name, {"action": action})["success"])
+
+    def test_unknown_loco_verb_never_enters_walking_mode(self):
+        grpc = Mock()
+        loco = device.RlLocoPlugin({}, "", None, grpc)
+        self.assertIsNone(loco.dispatch("unknown", {}))
+        self.assertFalse(grpc.mock_calls)
+
+    def test_consent_and_start_require_named_instances(self):
+        for extra in ({}, {"instance_id": ""}, {"instance_id": "  "}, {"instance_id": None}):
+            config = dict(extra, allow_full_body_hold=True)
+            self.assertEqual("error", self.servo.dispatch("config", config)["state"])
+            self.assertEqual("error", self.servo.dispatch("start", dict(extra, input_topic=TOPIC))["state"])
+        self.assertIsNone(self.arm.target_provider)
+        self.start()
+        self.servo.dispatch("config", {"allow_full_body_hold": False})
+        self.assertIsNone(self.arm.target_provider)
+
+    def test_pac_age_includes_slow_poll_and_blocks_takeover(self):
+        def read():
+            self.now += 1.1
+            return {"actuator_status": True, "rcu_power_enabled": True}
+
+        self.servo.power = device.EStopPlugin({}, "adam", None, None, status_reader=read)
+        self.start()
+        self.servo.power._refresh()
+        self.assertGreater(self.servo.dispatch("info", {})["estop_age_ms"], 1000)
+        self.send()
+        self.assertIsNone(self.tick())
+        self.assertIn("PAC age", self.servo.fault)
+
+    def test_late_pac_reply_cannot_replace_newer_stop(self):
+        def slow_read():
+            self.now += .1
+            power._status_reader = lambda: {"actuator_status": False, "rcu_power_enabled": False}
+            power._refresh()
+            return {"actuator_status": True, "rcu_power_enabled": True}
+
+        power = device.EStopPlugin({}, "adam", None, None, status_reader=slow_read)
+        power._refresh()
+        self.assertTrue(power.cached_status()["emergency_stop"])
 
     def test_stop_cancels_slow_preflight_without_releasing_next_session(self):
         bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
-        bundle._tool_map = {"arm_control": self.arm, "posture": Mock()}
+        bundle._tool_map = {"arm_control": self.arm, "posture": device.PosturePlugin({}, "", None, Mock())}
         bundle._grpc = Mock()
         self.servo.conflict = bundle._motion_conflict
         entered, finish = threading.Event(), threading.Event()
@@ -513,7 +557,9 @@ class HeadTests(unittest.TestCase):
             finish.wait(5)
             return {"success": True}
 
-        bundle._tool_map = {"arm_control": self.arm, "control_mode": SimpleNamespace(dispatch=switch)}
+        control = device.ControlModePlugin({}, "", None, Mock())
+        control.dispatch = switch
+        bundle._tool_map = {"arm_control": self.arm, "control_mode": control}
         self.servo.dispatch("config", ALLOW)
         with ThreadPoolExecutor(max_workers=2) as pool:
             request = pool.submit(bundle.dispatch, "control_mode", {"action": "set_rl"})
@@ -527,21 +573,25 @@ class HeadTests(unittest.TestCase):
             self.assertTrue(request.result(timeout=2)["success"])
         self.start()
 
-    def test_walking_between_reservation_and_first_frame_blocks_takeover(self):
+    def test_rl_ownership_blocks_takeover_resume_and_tracking(self):
         self.start()
-        self.power["fsm_state"] = "STAND_WALK"
-        self.send()
-        self.assertIsNone(self.tick())
-        self.assertIn("STAND_WALK", self.servo.fault)
-        self.assertEqual("error", self.servo.dispatch("resume", {})["state"])
-        self.power["fsm_state"] = "STOP"
-        self.assertEqual("running", self.servo.dispatch("resume", {})["state"])
-        self.assertIsNone(self.tick())
-        self.send()
-        self.assertIsNotNone(self.tick())
-        self.power["fsm_state"] = "STAND_WALK"
-        self.assertIsNone(self.tick())
-        self.assertTrue(self.servo.paused)
+        for active in (False, True):
+            if active:
+                self.send()
+                self.assertIsNotNone(self.tick())
+            for mode in ("STAND_WALK", "MULTI_AGENT", "MOTION_TRACK"):
+                with self.subTest(active=active, mode=mode):
+                    self.power["fsm_state"] = mode
+                    self.send()
+                    self.assertIsNone(self.tick())
+                    self.assertIn(mode, self.servo.fault)
+                    self.assertEqual("error", self.servo.dispatch("resume", {})["state"])
+                    self.power["fsm_state"] = "STOP"
+                    self.assertEqual("running", self.servo.dispatch("resume", {})["state"])
+                    self.assertIsNone(self.tick())
+                    if active:
+                        self.send()
+                        self.assertIsNotNone(self.tick())
 
     def test_failed_subscription_releases_reservation_for_retry(self):
         self.servo.dispatch("config", ALLOW)
@@ -552,24 +602,34 @@ class HeadTests(unittest.TestCase):
         self.node.create_subscription.side_effect = None
         self.start()
 
-    def test_start_failure_reports_cleanup_failures_and_still_disables_monitors(self):
+    def test_failed_detach_keeps_monitors_until_stop_retry(self):
         self.servo.dispatch("config", ALLOW)
         self.node.create_subscription.side_effect = RuntimeError("bad ROS topic")
-        self.state.set_servo_active.side_effect = [None, RuntimeError("polling error")]
         with patch.dict(sys.modules, self.ros_modules), patch.object(
                 self.arm, "detach_target_provider", side_effect=RuntimeError("release error")):
             result = self.servo.dispatch("start", START)
         self.assertEqual("error", result["state"])
         self.assertTrue(result["reserved"])
-        for reason in ("bad ROS topic", "release error", "polling error"):
+        for reason in ("bad ROS topic", "release error"):
             self.assertIn(reason, result["error"])
+        self.assertTrue(self.estop.servo_active)
+        self.state.set_servo_active.assert_called_with(True)
+        self.assertIsNone(self.tick())
+        self.assertFalse(self.servo.stop()["reserved"])
         self.assertFalse(self.estop.servo_active)
         self.state.set_servo_active.assert_called_with(False)
-        self.assertIsNone(self.tick())
-        self.state.set_servo_active.side_effect = None
-        self.assertFalse(self.servo.stop()["reserved"])
         self.node.create_subscription.side_effect = None
         self.start()
+
+    def test_monitor_cleanup_error_after_successful_detach(self):
+        self.servo.dispatch("config", ALLOW)
+        self.node.create_subscription.side_effect = RuntimeError("bad ROS topic")
+        self.state.set_servo_active.side_effect = [None, RuntimeError("polling error")]
+        with patch.dict(sys.modules, self.ros_modules):
+            result = self.servo.dispatch("start", START)
+        self.assertFalse(result["reserved"])
+        self.assertIn("polling error", result["error"])
+        self.assertFalse(self.estop.servo_active)
 
     def test_motion_already_running_blocks_start(self):
         bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
@@ -581,8 +641,10 @@ class HeadTests(unittest.TestCase):
         for flag in ("motion_playing", "tracking_playing"):
             bundle._grpc.get_robot_state.return_value = {"success": True, flag: True}
             self.assertIn("RESOURCE_BUSY", self.servo.dispatch("start", START)["error"])
-        bundle._grpc.get_robot_state.return_value = {"success": True, "fsm_state": "STAND_WALK"}
-        self.assertIn("STAND_WALK", self.servo.dispatch("start", START)["error"])
+        for mode in ("STAND_WALK", "MULTI_AGENT", "MOTION_TRACK"):
+            bundle._grpc.get_robot_state.return_value = {
+                "success": True, "fsm_state": mode, "motion_playing": False, "tracking_playing": False}
+            self.assertIn(mode, self.servo.dispatch("start", START)["error"])
         self.assertIsNone(self.arm.target_provider)
         self.pub.Write.assert_not_called()
         bundle._grpc.get_robot_state.return_value = {"success": False}
