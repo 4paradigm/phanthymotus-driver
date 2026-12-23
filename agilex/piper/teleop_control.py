@@ -55,6 +55,7 @@ DEFAULT_MAX_LEAD_DEG = 2.0
 DEFAULT_MAX_TRACKING_ERR_DEG = 4.5
 STALL_PROGRESS_DEG = 0.15
 STALL_TIMEOUT_S = 0.45
+DUAL_SETTLE_TIMEOUT_S = 3.0
 DEFAULT_GRIPPER_TORQUE_NM = 0.5
 RECENT_EVENTS_MAXLEN = 30
 
@@ -584,7 +585,7 @@ class TeleopControl:
         submitted_epoch = None
         last_target = None
         watches = [None] * 6
-        stall_threshold = min(self.max_lead_deg * 0.7, 0.5)
+        stall_threshold = min(self.max_lead_deg * 0.7, 1.0)
         last_log_at = 0.0
         last_guards_logged = ()
         resting = None
@@ -648,6 +649,7 @@ class TeleopControl:
                 if card_state == 'preview':
                     resting = None
                     if last_target is None:
+                        max_err = 0.0
                         with self.lock:
                             self.joints = list(measured.joints_deg)
                             self._sync_target()
@@ -678,58 +680,72 @@ class TeleopControl:
                             raise RuntimeError(f'Measured joints diverged from teleop tracking target ({detail}).')
 
                     with self.lock:
-                        slewed = _slew_twist(self.twist, target_twist, period, self.lin_accel, self.ang_accel)
-                        q_next, pos, rot, tgt_pos, tgt_rot, applied, guards, limited, sigma_min = self._kin.step(
-                            np.radians(last_target), self._target_pos, self._target_rot, slewed, period,
-                            lo_rad, hi_rad,
-                            **self.workspace,
-                        )
-                        clamped, scale = _coordinated_target(
-                            np.degrees(q_next), last_target, measured.joints_deg, bounds,
-                            self.max_hw_step_deg, self.max_lead_deg,
-                        )
-                        # Rounding and per-axis lead/step clamps can change the Cartesian direction.
-                        pos, rot, _ = self._kin.fk_and_jacobian(np.radians(clamped))
-                        before, before_rot, _ = self._kin.fk_and_jacobian(np.radians(last_target))
-                        violation = workspace_violation(workspace_margins(before, **self.workspace),
-                                                        workspace_margins(pos, **self.workspace))
-                        if not violation and not any(applied) and clamped != last_target:
-                            violation = 'path_guard'
-                        if not violation and any(applied[:3]):
-                            eff_vel = np.asarray(applied[:3], dtype=float)
-                            ws_guarded = any(g in WORKSPACE_GUARDS for g in guards)
-                            if ws_guarded:
-                                path_ref = before
-                            else:
-                                eff_dir = eff_vel / float(np.linalg.norm(eff_vel))
-                                path_ref = self._target_pos + eff_dir * ((before - self._target_pos) @ eff_dir)
-                                if float(np.linalg.norm(before - path_ref)) > CROSS_TRACK_M:
-                                    path_ref = before
-                            projected = path_reference(before, pos, path_ref, eff_vel, period)
-                            if projected is None:
-                                violation = 'path_guard'
-                            else:
-                                tgt_pos = projected
-                        if violation:
-                            if violation not in guards:
-                                guards.append(violation)
+                        if max_err > self.max_lead_deg:
+                            # Transient overshoot between max_lead_deg and max_tracking_err_deg:
+                            # hold last_target until feedback catches up (stall/divergence watchdogs stay active).
                             clamped = last_target
-                            pos, rot = before, before_rot
-                            applied = (0.0,) * 6
-                            tgt_pos, tgt_rot = self._target_pos.copy(), rot.copy()
-                        elif scale < 1:
-                            # Ramp from the bounded request, not a velocity we could not submit.
-                            applied = tuple(float(v * scale) for v in applied)
-                            tgt_rot = rot.copy()
-                            if not any(slewed[:3]):
-                                tgt_pos = pos.copy()
-                        self._target_pos, self._target_rot = tgt_pos, tgt_rot
-                        self.twist = applied
-                        self.guards = guards
-                        self.limited_joints = limited
-                        self.manipulability = sigma_min
-                        self.joints = list(clamped)
-                        self.pose = [round(float(v) * 1000.0, 2) for v in pos] + [round(v, 2) for v in _mat_to_rpy_deg(rot)]
+                            self.twist = (0.0,) * 6
+                            guards, limited = ['lead_wait'], []
+                            self.guards = guards
+                            self.limited_joints = limited
+                        else:
+                            slewed = _slew_twist(self.twist, target_twist, period, self.lin_accel, self.ang_accel)
+                            q_next, pos, rot, tgt_pos, tgt_rot, applied, guards, limited, sigma_min = self._kin.step(
+                                np.radians(last_target), self._target_pos, self._target_rot, slewed, period,
+                                lo_rad, hi_rad,
+                                **self.workspace,
+                            )
+                            clamped, scale = _coordinated_target(
+                                np.degrees(q_next), last_target, measured.joints_deg, bounds,
+                                self.max_hw_step_deg, self.max_lead_deg,
+                            )
+                            # Rounding and per-axis lead/step clamps can change the Cartesian direction.
+                            pos, rot, _ = self._kin.fk_and_jacobian(np.radians(clamped))
+                            before, before_rot, _ = self._kin.fk_and_jacobian(np.radians(last_target))
+                            violation = workspace_violation(workspace_margins(before, **self.workspace),
+                                                            workspace_margins(pos, **self.workspace))
+                            if not violation and not any(applied) and clamped != last_target:
+                                violation = 'path_guard'
+                            if not violation and clamped != last_target and any(applied[:3]):
+                                eff_vel = np.asarray(applied[:3], dtype=float)
+                                ws_guarded = any(g in WORKSPACE_GUARDS for g in guards)
+                                if ws_guarded:
+                                    path_ref = before
+                                else:
+                                    eff_dir = eff_vel / float(np.linalg.norm(eff_vel))
+                                    path_ref = self._target_pos + eff_dir * ((before - self._target_pos) @ eff_dir)
+                                    if float(np.linalg.norm(before - path_ref)) > CROSS_TRACK_M:
+                                        path_ref = before
+                                projected = path_reference(before, pos, path_ref, eff_vel, period)
+                                if projected is None:
+                                    violation = 'path_guard'
+                                else:
+                                    tgt_pos = projected
+                            if violation:
+                                if violation not in guards:
+                                    guards.append(violation)
+                                clamped = last_target
+                                pos, rot = before, before_rot
+                                applied = (0.0,) * 6
+                                tgt_pos, tgt_rot = self._target_pos.copy(), rot.copy()
+                            elif scale == 0.0 and any(applied):
+                                if 'lead_wait' not in guards:
+                                    guards.append('lead_wait')
+                                applied = (0.0,) * 6
+                                tgt_pos, tgt_rot = self._target_pos.copy(), rot.copy()
+                            elif scale < 1:
+                                # Ramp from the bounded request, not a velocity we could not submit.
+                                applied = tuple(float(v * scale) for v in applied)
+                                tgt_rot = rot.copy()
+                                if not any(slewed[:3]):
+                                    tgt_pos = pos.copy()
+                            self._target_pos, self._target_rot = tgt_pos, tgt_rot
+                            self.twist = applied
+                            self.guards = guards
+                            self.limited_joints = limited
+                            self.manipulability = sigma_min
+                            self.joints = list(clamped)
+                            self.pose = [round(float(v) * 1000.0, 2) for v in pos] + [round(v, 2) for v in _mat_to_rpy_deg(rot)]
                         guards_key = (tuple(guards), tuple(limited))
                         if guards_key != last_guards_logged:
                             last_guards_logged = guards_key
@@ -780,12 +796,19 @@ class TeleopControl:
                         if resting is None or measured.feedback_time < resting[0] or max(
                                 abs(a - b) for a, b in zip(measured.joints_deg, resting[1])) > .1:
                             resting = (measured.feedback_time, tuple(measured.joints_deg))
-                        stable = measured.feedback_time - resting[0] >= .5
+                        rest_elapsed = measured.feedback_time - resting[0]
+                        stable = rest_elapsed >= .5
+                        controller_idle = False
                         if stable:
                             from agilex.piper.user_motion import require_controller_idle
-                            require_controller_idle(driver)
+                            try:
+                                require_controller_idle(driver)
+                                controller_idle = True
+                            except RuntimeError:
+                                if rest_elapsed >= DUAL_SETTLE_TIMEOUT_S:
+                                    raise
                         with self.lock:
-                            self.settled = stable and self.input_state != 'preview'
+                            self.settled = stable and controller_idle and self.input_state != 'preview'
                     last_target = None
                     watches = [None] * 6
                     last_guards_logged = ()

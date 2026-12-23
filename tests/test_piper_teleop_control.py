@@ -1245,6 +1245,70 @@ def test_feedback_lead_scales_all_joints_together():
         pad._coordinated_target([1]*6, [0]*6, [2]*6, bounds, .6, 1.5)
 
 
+def test_transient_lead_overshoot_pauses_instead_of_disarming(monkeypatch):
+    env = _make_hw_env(monkeypatch, extra_teleop={
+        'max_hardware_step_deg': 1.5, 'max_lead_deg': 1.5, 'max_tracking_error_deg': 4.5,
+    })
+    try:
+        env.sdk.follow = False
+        sent = []
+        monkeypatch.setattr(env.sdk, 'JointCtrl', lambda *target: sent.append(target))
+
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+
+        env.feed(True, {'ly': 1.0})
+        _wait_until(lambda: len(sent) >= 1)
+        # Simulate transient 2.2 deg overshoot (> max_lead_deg=1.5, < max_tracking_error_deg=4.5).
+        target_snapshot = sent[-1]
+        env.sdk.raw = (target_snapshot[0], target_snapshot[1] - 2200, *target_snapshot[2:])
+        env.feed(True, {'ly': 1.0})
+        waited = _wait_info(env, lambda s: 'lead_wait' in s['guards'])
+        assert waited['hardware_state'] == 'streaming' and waited['hardware_reason'] is None
+        frames_during_wait = len(sent)
+
+        # Once feedback catches up inside max_lead_deg, streaming resumes without disarming.
+        env.sdk.raw = target_snapshot
+        env.feed(True, {'ly': 1.0})
+        _wait_until(lambda: len(sent) > frames_during_wait)
+        resumed = env.bundle.dispatch(pad.NAME, {'action': 'info'})
+        assert resumed['hardware_state'] == 'streaming' and resumed['hardware_reason'] is None
+    finally:
+        env.cleanup()
+
+
+def test_dual_settle_waits_for_controller_idle_before_allowing_switch(monkeypatch):
+    env = _make_hw_env(monkeypatch, DUAL)
+    try:
+        env.feed(False)
+        right = env.card.right.runtime.connected().arm
+        right.raw = env.sdk.raw
+        for side in ('left', 'right'):
+            env.bundle.dispatch(pad.NAME, dict(action='arm', side=side, workspace_clear=True, take_control=True))
+            _wait_info(env, lambda s: s['arms'][side]['hardware_state'] == 'armed')
+        _wait_info(env, lambda s: s['ready_to_select'])
+
+        # Move left briefly, then simulate controller taking >0.5s to flip reached=True after hold.
+        env.feed(True, {'ly': .5})
+        _wait_info(env, lambda s: s['arms']['left']['applied_frames'] >= 2)
+        env.sdk.reached = False
+        env.feed(False)
+        time.sleep(0.65)
+        env.feed(False)
+        still_waiting = env.bundle.dispatch(pad.NAME, {'action': 'info'})
+        assert still_waiting['arms']['left']['hardware_state'] == 'armed'
+        assert still_waiting['arms']['right']['hardware_state'] == 'armed'
+        assert still_waiting['ready_to_select'] is False
+
+        # Once firmware reports reached=True, ready_to_select opens cleanly without disarming.
+        env.sdk.reached = True
+        env.feed(False)
+        _wait_info(env, lambda s: s['ready_to_select'])
+    finally:
+        env.cleanup()
+
+
 def test_epoch_change_during_hardware_control_cannot_rebind(monkeypatch):
     env = _make_hw_env(monkeypatch)
     try:
