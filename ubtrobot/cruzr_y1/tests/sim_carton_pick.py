@@ -23,21 +23,24 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 import carton_pick
+from carton_camera import PICTURE_HEIGHT, PAD_TOP, Camera
 from carton_kinematics import ARM_JOINT_FIELDS, ArmModel
 from carton_pick import CartonPickPlugin
 
 URDF = (HERE.parent / 'resource' / 'cruzr_y1.urdf').read_text(encoding='utf-8')
 LEFT = ArmModel(URDF, 'left')
 RIGHT = ArmModel(URDF, 'right')
-TABLE = [[300, 112], [310, 105], [320, 98], [330, 92], [340, 86], [350, 80], [360, 74],
-         [370, 69], [380, 64], [390, 59], [400, 55], [410, 50], [420, 46]]
 
 ROBOT = {
-    'measured': True, 'cm_per_pixel': 0.35, 'grasp_distance_cm': 48, 'forward_scale': 0.9, 'sideways_scale': 0.8,
-    'align_tolerance_cm': 4, 'grip_below_top_cm': 6, 'clamp_below_wrist_m': 0.10, 'shoulder_height_m': 0.875,
-    'front_offset_m': 0.275, 'hook_depth_m': 0.10, 'wrist_behind_tip_m': 0.20, 'min_spread_m': 0.15,
+    'measured': True, 'grasp_distance_cm': 35, 'align_distance_cm': 55, 'forward_scale': 0.9, 'sideways_scale': 0.8,
+    'align_tolerance_cm': 4, 'grip_below_top_cm': 6, 'clamp_below_wrist_m': 0.15, 'shoulder_height_m': 0.875,
+    'front_offset_m': 0.275, 'hook_depth_m': 0.0, 'wrist_behind_tip_m': 0.10, 'min_spread_m': 0.15,
     'max_spread_m': 0.55, 'lift_range_m': [-0.35, 0.4], 'min_move_m': 0.01,
 }
+
+# The head camera as the calibration record describes it, and where it sits on
+# the robot: the same distance behind the front edge as the card is told.
+CAMERA_POSE = {'height_m': 1.605, 'pitch_down_deg': 40.06, 'yaw_deg': 0.3, 'front_offset_m': 0.20}
 
 
 class World:
@@ -52,6 +55,7 @@ class World:
     def __init__(self, box_x, box_y, width, height):
         self.box = {'x': box_x, 'y': box_y, 'width': width, 'height': height}
         self.base = [0.0, 0.0]
+        self.camera = Camera(**CAMERA_POSE)
         self.lift = 0.0
         self.joints = {'left': [0.0] * 7, 'right': [0.0] * 7}
         self.held = False
@@ -61,18 +65,33 @@ class World:
         return self.box['x'] - self.base[0] - self.FRONT_OFFSET_M
 
     def frame(self):
-        """The box as the camera sees it: closer means larger and lower in the image."""
-        distance = max(self.near_face(), 0.25)
-        focal = 138.0   # a 0.51 m box is 147 pixels wide at 0.48 m
-        width_px = focal * self.box['width'] / distance * (1.25 if self.held else 1.0)
-        center_px = 320 - focal * (self.box['y'] - self.base[1]) / distance
-        height_px = focal * self.box['height'] / distance
-        nearest = min(TABLE, key=lambda row: abs(row[1] - distance * 100))
-        bottom = 440 if self.held else nearest[0]
+        """The box as the camera sees it, from where it stands in front of the robot.
+
+        The eight corners of the box go through the real camera model and are
+        enclosed in one rectangle, which is what a detector hands out. A
+        corner outside the picture is not seen, as with a real camera: close
+        in, the bottom of the picture cuts the box off. The camera is fixed
+        to the robot, so it moves with the base; a box that is held rises
+        with the torso.
+        """
+        box, base = self.box, self.base
+        rise = 0.22 if self.held else 0.0
+        corners = []
+        for x in (box['x'], box['x'] + box['width']):
+            for y in (box['y'] - box['width'] / 2, box['y'] + box['width'] / 2):
+                for z in (0.0, box['height']):
+                    # The camera sits behind the robot's front edge, so the
+                    # box is that much further from it than from the edge.
+                    pixel = self.camera.project(x - base[0] - self.FRONT_OFFSET_M + self.camera.front_offset,
+                                                y - base[1], z + rise - self.camera.height)
+                    if pixel is not None and 0 <= pixel[1] - PAD_TOP <= PICTURE_HEIGHT - 1:
+                        corners.append(pixel)
+        if not corners:
+            return {'timestamp': time.time(), 'objects': []}
         # The time on the robot, as the real detector stamps its frames.
         return {'timestamp': time.time(), 'objects': [{'name': 'cardboard box', 'confidence': 0.95,
-                                                      'bbox': [center_px - width_px / 2, bottom - height_px,
-                                                               center_px + width_px / 2, bottom]}]}
+                                                       'bbox': [min(p[0] for p in corners), min(p[1] for p in corners),
+                                                                max(p[0] for p in corners), max(p[1] for p in corners)]}]}
 
 
 class SimVision:
@@ -223,7 +242,7 @@ def run(box_x, box_y, width=0.51, height=0.22):
     carton_pick.ARM_JOINT_FIELDS = ARM_JOINT_FIELDS
     world = World(box_x, box_y, width, height)
     base, arm, lift = SimBase(world), SimArm(world), SimLift(world)
-    config = {'camera_topic': '/head/camera/rgb', 'robot': ROBOT, 'distance_table': TABLE, 'retry_distances_cm': [44, 52]}
+    config = {'robot': ROBOT, 'camera': CAMERA_POSE, 'camera_trusted': True, 'retry_distances_cm': [30, 40]}
     plugin = CartonPickPlugin(config, SimWorker(), None, URDF, 'cruzr', None,
                               parts={'vision': SimVision(world), 'base': base, 'arm': arm, 'lift': lift})
     base.notify = plugin._base_notified

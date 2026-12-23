@@ -21,7 +21,8 @@ def build(box=(NEAR + 0.80, 0.0), config=None):
     world = sim.World(box[0], box[1], 0.51, 0.22)
     base, arm, lift = sim.SimBase(world), sim.SimArm(world), sim.SimLift(world)
     worker = sim.SimWorker()
-    settings = {'robot': dict(sim.ROBOT), 'distance_table': sim.TABLE, 'retry_distances_cm': [44, 52], **(config or {})}
+    settings = {'robot': dict(sim.ROBOT), 'camera': dict(sim.CAMERA_POSE), 'camera_trusted': True,
+                'retry_distances_cm': [30, 40], **(config or {})}
     plugin = CartonPickPlugin(settings, worker, None, sim.URDF, 'cruzr', None,
                               parts={'vision': sim.SimVision(world), 'base': base, 'arm': arm, 'lift': lift})
     base.notify = plugin._base_notified
@@ -70,6 +71,43 @@ class CartonPickTests(unittest.TestCase):
         self.assertEqual('box_width_unreasonable', result['result']['error'])
         self.assertEqual([], base.moves)
 
+    def test_a_box_of_another_depth_is_left_alone(self):
+        # The height is worked out from the depth the card is told, 0.51 m.
+        # A box 0.40 m wide is 0.40 m deep here, and reads 11 cm high: wrong,
+        # so it must not be grasped. Its width gives it away.
+        for width in (0.40, 0.60):
+            with self.subTest(width=width):
+                plugin, world, base, arm, lift, worker = build()
+                world.box['width'] = width
+                result = self.run_action(plugin, 'pick')
+                self.assertEqual(('error', 'box_width_unreasonable'), (result['status'], result['result']['error']))
+                self.assertEqual([], base.moves)
+                self.assertEqual(0, arm.moves)
+
+    def test_a_box_too_close_to_be_seen_whole_is_left_alone(self):
+        # 40 cm from the front edge: the bottom of the picture cuts the box
+        # off, so where it is cannot be read. The robot keeps its distance.
+        plugin, world, base, arm, lift, worker = build((NEAR + 0.40, 0.0))
+        result = self.run_action(plugin, 'pick')
+        self.assertEqual('error', result['status'])
+        self.assertIn(result['result']['error'], ('box_width_unreasonable', 'box_height_unreasonable', 'box_distance_unreasonable'))
+        self.assertEqual([], base.moves)
+        self.assertEqual(0, arm.moves)
+
+    def test_the_last_stretch_is_driven_on_the_base_not_seen(self):
+        # Aligned 55 cm from the box, the base then drives 20 cm forward on
+        # its own measure of the distance, with nothing seen in between:
+        # close in, the bottom of the picture cuts the box off.
+        plugin, world, base, arm, lift, worker = build()
+        seen = []
+        real_measure = plugin._measure
+        plugin._measure = lambda: seen.append(world.near_face()) or real_measure()
+        self.run_action(plugin, 'pick')
+        # Everything the card measured was seen no closer than the align distance.
+        self.assertTrue(seen and min(seen) >= 0.50, seen)
+        # In all the base drove the 45 cm from 80 cm to the 35 cm grasp distance.
+        self.assertAlmostEqual(0.45 / sim.ROBOT['forward_scale'], sum(x for x, y in base.moves if x > 0), delta=0.06)
+
     def test_an_estop_while_the_arms_move_cancels_them(self):
         plugin, world, base, arm, lift, worker = build()
         arm.on_move = lambda: setattr(worker, 'estop', True)
@@ -111,7 +149,7 @@ class CartonPickTests(unittest.TestCase):
         self.assertTrue(world.held)
         # The base levelled itself with the box and stopped at the grasp distance.
         self.assertAlmostEqual(0.15, world.base[1], delta=0.03)
-        self.assertAlmostEqual(48, world.near_face() * 100, delta=5)
+        self.assertAlmostEqual(35, world.near_face() * 100, delta=5)
         # The lift went down to the box and came back up with it.
         self.assertLess(min(lift.calls), -0.2)
         self.assertEqual(lift.calls[-1], 0.0)
@@ -212,7 +250,7 @@ class CartonPickTests(unittest.TestCase):
         self.addCleanup(setattr, carton_pick, 'Vision', original)
         world = sim.World(NEAR + 0.80, 0.0, 0.51, 0.22)
         camera, vop = FakeCamera(), FakeVop()
-        plugin = CartonPickPlugin({'robot': dict(sim.ROBOT), 'distance_table': sim.TABLE}, sim.SimWorker(), None, sim.URDF,
+        plugin = CartonPickPlugin({'robot': dict(sim.ROBOT), 'camera': dict(sim.CAMERA_POSE)}, sim.SimWorker(), None, sim.URDF,
                                   'robot', None, parts={'base': sim.SimBase(world), 'arm': sim.SimArm(world),
                                                         'lift': sim.SimLift(world), 'camera': camera, 'vop': vop})
         self.assertTrue(plugin.owns_vision)

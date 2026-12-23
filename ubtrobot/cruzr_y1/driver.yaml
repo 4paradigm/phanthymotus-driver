@@ -14,6 +14,7 @@ cards:
   - { name: base_servo, type: actuator }
   - { name: arm_gesture, type: actuator }
   - { name: arm_control, type: actuator }
+  - { name: carton_pick, type: actuator }
   - { name: camera, type: sensor }
   - { name: camera_left, type: sensor }
   - { name: camera_right, type: sensor }
@@ -26,7 +27,6 @@ cards:
   - { name: controlled_spatial, type: actuator }
   - { name: spatial_map, type: actuator }
   - { name: lifting, type: actuator }
-  - { name: carton_pick, type: actuator }
   - { name: chest_panel, type: actuator }
   - { name: model, type: resource }
   - { name: speaker, type: actuator }

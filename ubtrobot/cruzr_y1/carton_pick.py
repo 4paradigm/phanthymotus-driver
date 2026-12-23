@@ -19,9 +19,10 @@ import urllib.request
 from uuid import uuid4
 
 from camera import CameraCard
+from carton_camera import Camera
 from carton_kinematics import (ARM_JOINT_FIELDS, ArmModel, left_raw_to_symmetric_deg, mirror_signs,
                                right_raw_to_symmetric_deg, symmetric_deg_to_left_raw, symmetric_deg_to_right_raw)
-from carton_plan import aligned, base_moves, box_geometry, lift_target, wrist_targets
+from carton_plan import aligned, approach_moves, base_moves, box_geometry, lift_target, wrist_targets
 from cards import BaseDrivePlugin, _acp_notify
 from common.vendor_runtime import tool, action_schema
 from device import _motion_schema, _require_confirmation
@@ -34,13 +35,13 @@ except ImportError:  # the joint control card arrives with its own pull request
 
 TERMINAL = ('succeeded', 'failed', 'stopped')
 BOX_NAMES = ('cardboard box', 'box')
-ROBOT_DIMENSIONS = ('cm_per_pixel', 'grasp_distance_cm', 'forward_scale', 'sideways_scale', 'align_tolerance_cm',
+ROBOT_DIMENSIONS = ('grasp_distance_cm', 'align_distance_cm', 'forward_scale', 'sideways_scale', 'align_tolerance_cm',
                     'grip_below_top_cm', 'clamp_below_wrist_m', 'shoulder_height_m', 'front_offset_m', 'hook_depth_m',
                     'wrist_behind_tip_m', 'min_spread_m', 'max_spread_m', 'lift_range_m')
-# Bottom edge of the box in the image (640 wide) against its distance from the
-# robot's front, in centimetres. Replace with the values from calibration.
-DEFAULT_DISTANCE_TABLE = [[300, 112], [310, 105], [320, 98], [330, 92], [340, 86], [350, 80], [360, 74],
-                          [370, 69], [380, 64], [390, 59], [400, 55], [410, 50], [420, 46]]
+# How the head camera is mounted: its height above the floor, how far it looks
+# down, and how far behind the robot's front edge it sits. The height and the
+# tilt are from the calibration record; the front offset has not been measured.
+DEFAULT_CAMERA = {'height_m': 1.605, 'pitch_down_deg': 40.06, 'yaw_deg': 0.3, 'front_offset_m': 0.0}
 JOINT_TOLERANCE_DEG = 0.3
 STEP_MARGIN_DEG = 2.0
 MAX_STEPS_PER_TARGET = 12
@@ -48,9 +49,13 @@ APPROACH_ABOVE_M = 0.10
 # Limits that keep a single mistake small, whatever the camera or the planner says.
 MAX_STEP_FORWARD_M = 0.20
 MAX_STEP_SIDEWAYS_M = 0.30
-BOX_WIDTH_CM = (20.0, 80.0)
 BOX_HEIGHT_CM = (8.0, 60.0)
-BOX_DISTANCE_CM = (30.0, 150.0)
+# A box is only taken whole from the picture when its bottom is in view, which
+# it is from the align distance onwards; below that the picture cuts it off.
+BOX_DISTANCE_CM = (45.0, 150.0)
+# How far the measured width of a box may differ from its depth, which is
+# what the card is told and what it works the height out from.
+BOX_WIDTH_TOLERANCE_CM = 4.0
 WRIST_X_M = (0.25, 0.85)
 WRIST_Y_M = 0.60
 WRIST_Z_M = (0.02, 1.30)
@@ -150,9 +155,17 @@ class CartonPickPlugin:
         self.left_model = ArmModel(urdf, 'left')
         self.right_model = ArmModel(urdf, 'right')
         self.signs = mirror_signs(urdf)
-        self.table = [list(row) for row in config.get('distance_table', DEFAULT_DISTANCE_TABLE)]
+        self.eye = Camera(**{**DEFAULT_CAMERA, **(config.get('camera') or {})})
+        # The camera's pose has yet to be checked on the robot, against a
+        # board lying on the floor at a measured distance. Until then what it
+        # measures is not to be trusted, and the card does not grasp.
+        self.camera_trusted = config.get('camera_trusted') is True
+        # How deep the boxes are that the robot may pick, front to back. A
+        # box seen from above shows its top as well as its front, and the
+        # depth is what tells the height of it from the picture.
+        self.box_depth_m = float(config.get('box_depth_m', 0.51))
         self.max_moves = int(config.get('max_align_moves', 8))
-        self.retry_cm = [float(v) for v in config.get('retry_distances_cm', [44, 52])]
+        self.retry_cm = [float(v) for v in config.get('retry_distances_cm', [30, 40])]
         self.lift_m = float(config.get('lift_position_m', -0.32))
         self.max_forward_m = float(config.get('max_forward_m', 1.5))
         self.min_confidence = float(config.get('min_confidence', 0.6))
@@ -217,7 +230,7 @@ class CartonPickPlugin:
     def get_tool(self):
         schema = action_schema({
             'start': ([], '启动一个头部相机和物体识别，并检查标定和手臂状态；不产生运动。'),
-            'info': ([], '读取卡片状态、标定参数和机器人尺寸是否已测量。'),
+            'info': ([], '读取卡片状态，以及机器人尺寸是否已测量、相机姿态是否已复核。'),
             'status': ([], '查询当前动作的进度和最近结果。'),
             'snapshot': ([], '读取双臂当前的关节角度，用于测量。'),
             'pick': ([], '识别前方的纸箱，根据它的位置和大小决定动作：对准、降下机身、双臂夹住并抬起。会移动底盘、机身和双臂。'),
@@ -296,13 +309,11 @@ class CartonPickPlugin:
             if (item.get('name') or '').lower() not in BOX_NAMES or item.get('confidence', 0) < self.min_confidence:
                 continue
             left, top, right, bottom = item['bbox']
-            box = {'width': right - left, 'height': bottom - top, 'bottom': bottom, 'center': (left + right) / 2.0}
+            box = {'width': right - left, 'height': bottom - top, 'bottom': bottom, 'center': (left + right) / 2.0,
+                   'bbox': [left, top, right, bottom]}
             if best is None or box['width'] * box['height'] > best['width'] * best['height']:
                 best = box
         return best
-
-    def _distance_cm(self, bottom):
-        return min(self.table, key=lambda row: abs(row[0] - bottom))[1]
 
     def _move(self, x, y):
         """One base move, watched while it runs.
@@ -452,16 +463,25 @@ class CartonPickPlugin:
         box = self._box(self._frame())
         self._check(box is not None, 'no_box')
         self.last_box = box
-        geometry = box_geometry(box, self._distance_cm(box['bottom']), self.robot['cm_per_pixel'])
+        measured = self.eye.measure_box(box['bbox'], self.box_depth_m)
+        self._check(measured is not None, 'box_not_on_the_floor')
+        geometry = box_geometry(measured)
         # A misdetection must not turn into a wild motion: only a box of a
-        # plausible size, within reach, is ever approached.
-        self._check(BOX_WIDTH_CM[0] <= geometry['width_cm'] <= BOX_WIDTH_CM[1], 'box_width_unreasonable')
+        # plausible size, within reach, is ever approached. The height is
+        # worked out from the depth the card is told, so a box of another
+        # depth reads wrong and is left alone: its width has to agree.
+        depth_cm = self.box_depth_m * 100.0
+        self._check(abs(geometry['width_cm'] - depth_cm) <= BOX_WIDTH_TOLERANCE_CM, 'box_width_unreasonable')
         self._check(BOX_HEIGHT_CM[0] <= geometry['height_cm'] <= BOX_HEIGHT_CM[1], 'box_height_unreasonable')
         self._check(BOX_DISTANCE_CM[0] <= geometry['distance_cm'] <= BOX_DISTANCE_CM[1], 'box_distance_unreasonable')
         return geometry
 
     def _align(self, robot):
-        """Move the base until the box is level with the robot at grasp distance."""
+        """Move the base until the box is level with the robot, at the distance it can be seen whole.
+
+        Closer than this the bottom of the picture cuts the box off, and its
+        distance can no longer be read from the picture.
+        """
         for _ in range(self.max_moves):
             geometry = self._measure()
             if aligned(geometry, robot):
@@ -472,9 +492,13 @@ class CartonPickPlugin:
             self._move(*moves[0])
         raise RuntimeError('align_failed')
 
-    def _grasp(self, robot, lift, height_offset_m=0.0):
-        """Joint values that put the clamp on the box, optionally raised by `height_offset_m`."""
-        geometry = self._measure()
+    def _grasp(self, geometry, robot, lift, height_offset_m=0.0):
+        """Joint values that put the clamp on the box, optionally raised by `height_offset_m`.
+
+        `geometry` is the box as measured where it could be seen whole, with
+        its distance set to where the base has driven since: close in, the
+        picture no longer shows where the box is.
+        """
         targets = wrist_targets(geometry, robot, lift)
         if targets is None:
             raise RuntimeError('box_too_wide')
@@ -537,9 +561,16 @@ class CartonPickPlugin:
         self._wait_arm()
         self._check(self._wrist_x() <= TUCKED_WRIST_X_M, 'arms_not_tucked')
 
+    def _approach(self, robot):
+        """Drive the last stretch up to the box, as far as the base is told it has gone."""
+        for move in approach_moves(robot):
+            self._move(*move)
+        self._log('approached', distance_cm=robot['grasp_distance_cm'])
+
     def _pick(self):
         self._check(self.robot.get('measured') is True and all(k in self.robot for k in ROBOT_DIMENSIONS),
                     'robot_dimensions_not_measured')
+        self._check(self.camera_trusted, 'camera_pose_not_checked')
         self.deadline = time.monotonic() + self.max_run_s
         position = self.lift.dispatch('info', {}).get('position')
         self._check(isinstance(position, (int, float)), 'lift_position_unavailable')
@@ -554,15 +585,19 @@ class CartonPickPlugin:
         self._measure()
         for attempt, distance in enumerate([self.robot['grasp_distance_cm']] + self.retry_cm):
             robot = {**self.robot, 'grasp_distance_cm': distance}
-            geometry = self._align(robot)
+            # The box is measured where it can be seen whole; the base then
+            # drives the rest of the way on its own measure of the distance.
+            seen = self._align(robot)
+            self._approach(robot)
+            geometry = {**seen, 'distance_cm': distance}
             # The arms are tucked in before the torso moves, so that a torso
             # going down cannot drive them into anything.
             self._tuck_arms()
             self._lift_to(lift_target(geometry, robot) or self._fail('lift_out_of_range'))
             self.grasp_lift = self.lift_position
-            above = self._grasp(robot, self.lift_position, APPROACH_ABOVE_M)
+            above = self._grasp(geometry, robot, self.lift_position, APPROACH_ABOVE_M)
             self._move_joints(above[0], above[1], above[2])
-            grasp = self._grasp(robot, self.lift_position)
+            grasp = self._grasp(geometry, robot, self.lift_position)
             self._move_joints(grasp[0], grasp[1], grasp[2])
             self._log('grasp', **geometry)
             self._lift_to(self.initial_lift)
@@ -637,7 +672,7 @@ class CartonPickPlugin:
         if action == 'info':
             return {'state': self.state, 'camera_topic': self.camera_topic, 'vision_open': self.vision is not None,
                     'target_distance_cm': self.robot.get('grasp_distance_cm'), 'dimensions_measured': self.robot.get('measured') is True,
-                    'latest': self.latest}
+                    'camera_pose_checked': self.camera_trusted, 'latest': self.latest}
         if action == 'status':
             with self.lock:
                 active, latest = self.active, self.latest
@@ -656,7 +691,7 @@ class CartonPickPlugin:
             except Exception as exc:
                 return {'state': 'error', 'error': str(exc) or 'cancelled'}
             return {'state': 'ready', 'target_distance_cm': self.robot.get('grasp_distance_cm'),
-                    'dimensions_measured': self.robot.get('measured') is True}
+                    'dimensions_measured': self.robot.get('measured') is True, 'camera_pose_checked': self.camera_trusted}
         if action == 'cancel':
             with self.lock:
                 active = self.active

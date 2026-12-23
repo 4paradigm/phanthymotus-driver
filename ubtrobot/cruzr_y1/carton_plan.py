@@ -4,7 +4,6 @@ The plan follows from the box as measured in the image and from a few measured
 dimensions of the robot, so a box at another place or of another width gets
 another set of joint targets instead of a stored sequence of poses.
 """
-IMAGE_CENTER_X = 320.0
 CLAMP_CLEARANCE_M = 0.03
 WRIST_DROP = 0.30
 
@@ -24,12 +23,16 @@ class Plan:
                 'right_joints_deg': [round(v * 57.2958, 1) for v in self.right_joints], 'box': self.box}
 
 
-def box_geometry(box, distance_cm, cm_per_pixel):
-    """The box in centimetres: distance, sideways offset and width."""
-    return {'distance_cm': round(distance_cm, 1),
-            'offset_cm': round((box['center'] - IMAGE_CENTER_X) * cm_per_pixel, 1),
-            'width_cm': round(box['width'] * cm_per_pixel, 1),
-            'height_cm': round(box['height'] * cm_per_pixel, 1)}
+def box_geometry(measured):
+    """The box in centimetres, from what the camera measured of it.
+
+    Distance is from the robot's front edge to the near face of the box, the
+    sideways offset is positive when the box is to the robot's right.
+    """
+    return {'distance_cm': round(measured['distance_m'] * 100.0, 1),
+            'offset_cm': round(measured['offset_m'] * 100.0, 1),
+            'width_cm': round(measured['width_m'] * 100.0, 1),
+            'height_cm': round(measured['height_m'] * 100.0, 1)}
 
 
 # One base move is kept small, so that a wrong measurement or a wrong sign
@@ -39,7 +42,7 @@ MAX_STEP_SIDEWAYS_M = 0.30
 
 
 def base_moves(geometry, robot):
-    """Base moves in metres that bring the robot level with the box at grasp distance.
+    """Base moves in metres that bring the robot level with the box, as far ahead of it as it is to be aligned.
 
     Sideways first, so the box stays in view, then forward; each one capped.
     """
@@ -47,15 +50,33 @@ def base_moves(geometry, robot):
     if abs(geometry['offset_cm']) > robot['align_tolerance_cm']:
         sideways = -geometry['offset_cm'] / 100.0 / robot['sideways_scale']
         moves.append((0.0, round(max(-MAX_STEP_SIDEWAYS_M, min(MAX_STEP_SIDEWAYS_M, sideways)), 2)))
-    if abs(geometry['distance_cm'] - robot['grasp_distance_cm']) > robot['align_tolerance_cm']:
-        forward = (geometry['distance_cm'] - robot['grasp_distance_cm']) / 100.0 / robot['forward_scale']
+    if abs(geometry['distance_cm'] - robot['align_distance_cm']) > robot['align_tolerance_cm']:
+        forward = (geometry['distance_cm'] - robot['align_distance_cm']) / 100.0 / robot['forward_scale']
         moves.append((round(max(-MAX_STEP_FORWARD_M, min(MAX_STEP_FORWARD_M, forward)), 2), 0.0))
     return moves
 
 
 def aligned(geometry, robot):
     return (abs(geometry['offset_cm']) <= robot['align_tolerance_cm']
-            and abs(geometry['distance_cm'] - robot['grasp_distance_cm']) <= robot['align_tolerance_cm'])
+            and abs(geometry['distance_cm'] - robot['align_distance_cm']) <= robot['align_tolerance_cm'])
+
+
+def approach_moves(robot):
+    """Base moves in metres that carry the robot from where it aligned to where it grasps.
+
+    The last stretch is driven on the base's own measure of how far it has
+    gone, not on the picture: close in, the bottom of the picture cuts the
+    box off and its distance can no longer be seen. Each move is capped, so
+    that a base that drives further than it is told cannot run the robot into
+    the box in one go.
+    """
+    forward = (robot['align_distance_cm'] - robot['grasp_distance_cm']) / 100.0 / robot['forward_scale']
+    if forward <= 0:
+        return []
+    steps = [MAX_STEP_FORWARD_M] * int(forward // MAX_STEP_FORWARD_M)
+    if forward - sum(steps) > 1e-9:
+        steps.append(round(forward - sum(steps), 2))
+    return [(step, 0.0) for step in steps]
 
 
 def lift_target(geometry, robot):
@@ -79,8 +100,8 @@ def wrist_targets(geometry, robot, lift):
     # image (positive to the robot's right) shifts both wrists the same way.
     centre_y = -geometry['offset_cm'] / 100.0
     # Where the near face of the box ends up once the base is aligned, plus
-    # how far the hook reaches into the box's side wall, less the wrist's own
-    # distance behind the hook.
+    # how far the jaw reaches past it, less the wrist's own distance behind
+    # the tip of the jaw.
     near_face = robot['front_offset_m'] + robot['grasp_distance_cm'] / 100.0
     forward = near_face + robot['hook_depth_m'] - robot['wrist_behind_tip_m']
     # Height above the floor, which is the frame the kinematics works in.
@@ -89,9 +110,9 @@ def wrist_targets(geometry, robot, lift):
             (round(forward, 4), round(centre_y - spread, 4), round(height, 4)))
 
 
-def plan(box, distance_cm, robot, left_model, right_model):
+def plan(measured, robot, left_model, right_model):
     """The grasp for one box: lift position and joint values for both arms, or a reason."""
-    geometry = box_geometry(box, distance_cm, robot['cm_per_pixel'])
+    geometry = box_geometry(measured)
     lift = lift_target(geometry, robot)
     if lift is None:
         return None, 'lift_out_of_range'
