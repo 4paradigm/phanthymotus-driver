@@ -51,6 +51,12 @@ class _FakeSensors:
     def joint_positions(self):
         return (list(self.positions), time.monotonic())
 
+    def runtime_urdf(self, card='arm'):
+        assert card == 'arm'
+        if not self.verified:
+            return None
+        return self._urdf if isinstance(self._urdf, str) and self._urdf.strip() else None
+
 
 class _FakeRos1:
     def __init__(self):
@@ -603,3 +609,53 @@ def test_velocity_feedforward_and_unverified_info_hides_fabricated_limits(monkey
         assert all(0.0 < v <= math.degrees(2.0) + 1e-6 for v in traj_msgs[-1]['velocity'])
     finally:
         servo.close()
+
+
+def test_stale_post_enable_hold_rebases_outside_submit_and_watchdog_hold_failure_blocks_motion(monkeypatch):
+    """Post-enable stale hold rebases to measured pose outside submit(); watchdog hold failure latches motion_blocked."""
+    _String = _install_std_msgs(monkeypatch)
+
+    # 1. Slow start_motion causes post-enable _fresh() to fail: baseline must be rebased to measured (0.0), not stale target
+    bundle = _FakeBundle(verified_bounds=True)
+    orig_start_motion = bundle.start_motion
+
+    def _slow_start_motion(*args, **kwargs):
+        time.sleep(0.08)
+        return orig_start_motion(*args, **kwargs)
+
+    bundle.start_motion = _slow_start_motion
+    node = _FakeNode()
+    servo = ArmServo(bundle, node)
+    try:
+        assert servo.dispatch('start', {'input_topic': '/actucore/ik/cmd'})['state'] == 'ready'
+        # Command expires during slow start_motion (ttl=40ms < 80ms delay)
+        stale_cmd = _cmd([0.015] * 14, seq=1)
+        stale_cmd['ttl_ms'] = 40
+        node.subscriptions[0].cb(_String(json.dumps(stale_cmd)))
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and servo.info()['last'] is None:
+            time.sleep(0.01)
+        assert servo._sink._last_values == pytest.approx([0.0] * 14)
+    finally:
+        servo.close()
+
+    # 2. Watchdog hold failure (missing sensor feedback on tick) latches motion_send_uncertain & motion_blocked and pauses
+    bundle2 = _FakeBundle(verified_bounds=True)
+    node2 = _FakeNode()
+    servo2 = ArmServo(bundle2, node2)
+    try:
+        assert servo2.dispatch('start', {'input_topic': '/actucore/ik/cmd'})['state'] == 'ready'
+        node2.subscriptions[0].cb(_String(json.dumps(_cmd([0.01] * 14, seq=1))))
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and servo2.info()['applied'] < 1:
+            time.sleep(0.005)
+        # Drop sensor feedback so watchdog hold fails on tick()
+        bundle2.sensors.joint_positions = lambda: None
+        deadline = time.monotonic() + 1.2
+        while time.monotonic() < deadline and not bundle2.state.motion_blocked:
+            time.sleep(0.02)
+        assert bundle2.state.motion_send_uncertain is True
+        assert bundle2.state.motion_blocked is True
+        assert any(r == 'arm_servo_stop_send_failed' and exp is None for r, _, exp in bundle2.paused_calls)
+    finally:
+        servo2.close()

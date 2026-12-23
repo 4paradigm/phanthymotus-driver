@@ -85,10 +85,9 @@ def build_descriptor(
         lower = list(_FALLBACK_LOWER)
         upper = list(_FALLBACK_UPPER)
 
-    # max_delta_per_step is the nominal per-frame slew limit (max_speed_rad_s / expected_hz).
-    # max_velocity is the hard ControlSink safety ceiling with >=3x timing-jitter headroom so
-    # two legitimate 50-100Hz frames arriving a few ms apart due to OS/DDS scheduling jitter
-    # are never falsely rejected by ControlSink._check_hard_limits(abs(dq)/dt > max_velocity).
+    # max_delta_per_step is the nominal per-frame rate guard (max_speed_rad_s / expected_hz = 0.02 rad at 50 Hz).
+    # max_velocity (3.0 rad/s, below vendor arm joint peak) is the hard ControlSink ceiling verified on
+    # Kuavo 5-W #026 (525 applied / 0 clamped / 0 rejected at 50 Hz over rosbridge).
     period = 1.0 / float(expected_hz)
     max_delta = [float(max_speed_rad_s) * period] * DOF
     max_vel = [max(3.0, float(max_speed_rad_s) * 3.0)] * DOF
@@ -169,6 +168,8 @@ class ArmServo:
         self._session = 0
         self._command_session = 0
         self._active_command = None
+        self._needs_rebase = False
+        self._hold_failed = False
         self._bounds_verified_mono = 0.0
         self._last_applied_rad: list[float] | None = None
         self._last_applied_mono = 0.0
@@ -218,11 +219,7 @@ class ArmServo:
             return None, False
 
     def _verified_runtime_urdf(self) -> str | None:
-        _, verified = self._verified_bounds()
-        if not verified:
-            return None
-        urdf = getattr(self.bundle.sensors, '_urdf', None)
-        return urdf if isinstance(urdf, str) and urdf.strip() else None
+        return self.bundle.sensors.runtime_urdf('arm')
 
     def _measured_arm_rad(self) -> list[float] | None:
         measured = self.bundle.sensors.joint_positions()
@@ -247,15 +244,14 @@ class ArmServo:
         )
 
     def _new_sink(self):
+        # ControlSink defaults to hold_on_command_expiry=False, which is intentional for
+        # joint_position: holding the last target across a single delayed frame is safe, while
+        # stream loss is protected by watchdog_ms (400 ms).
         sink = ControlSink(
             self._descriptor(),
             self._apply,
             on_watchdog=self._hold,
             on_abort=self._hold,
-            # joint_position sink: holding the last target across a single delayed frame is safe;
-            # firing _hold() on command TTL expiry yanks the arm backward to lagging measured pose
-            # and drops the lease mid-trajectory. Stream loss is protected by watchdog_ms (400ms).
-            hold_on_command_expiry=False,
         )
         measured = self._measured_arm_rad()
         if measured is not None:
@@ -427,27 +423,45 @@ class ArmServo:
                             raise RuntimeError('missing measured arm joint_positions for first-frame step clamp')
                     self._command_session = session
                     self._active_command = command
+                    self._needs_rebase = False
+                    self._hold_failed = False
                     try:
                         outcome = sink.submit(command)
                     finally:
                         self._active_command = None
+                    # Rebase outside submit() so submit()'s tail cannot overwrite the held measured pose.
+                    if self._needs_rebase:
+                        self._needs_rebase = False
+                        measured_after = self._measured_arm_rad()
+                        if measured_after is not None:
+                            sink.rebase(measured_after)
                     with self._lock:
                         self._last = {'verdict': outcome.verdict.value, 'reason': outcome.reason}
                         if outcome.verdict.value in ('rejected', 'dropped', 'aborted'):
                             self._last_reject = self._last
                 with self._lock:
                     if self._sink is sink and not self._paused:
+                        self._hold_failed = False
                         sink.tick()
                         if self._lease is not None:
                             if self.bundle.ros1.connection != (True, self._lease[2]):
                                 raise ConnectionError('connection changed during arm servo')
             except Exception as exc:
+                hold_failed = self._hold_failed
+                self._hold_failed = False
                 with self._lock:
                     if self._session == session:
                         self._error = str(exc).encode('unicode_escape').decode('ascii')[:400]
                         self.mark_paused()
+                    if hold_failed:
+                        self.bundle.state.motion_send_uncertain = True
+                        self.bundle.state.motion_blocked = True
                 aid = getattr(exc, 'action_id', None) or (self._lease[0] if self._lease else None)
-                if aid is not None:
+                if hold_failed:
+                    # Mirror preempt(): lease was already finished inside _hold()'s finally, so pause
+                    # unconditionally without an already-cleared expected lease guard.
+                    self.bundle.pause('arm_servo_stop_send_failed', status='error')
+                elif aid is not None:
                     self.bundle.pause('arm_servo_failure', status='error', expected=('arms', aid))
                 with self._lock:
                     self._lease = None
@@ -458,22 +472,10 @@ class ArmServo:
             raise InterruptedError('arm servo superseded by stop')
 
     def _fresh(self) -> bool:
-        """Re-check active command TTL (capped at MAX_COMMAND_TTL_MS) and obs age after start_motion."""
+        """Re-check active command TTL and obs age via ControlSink.is_fresh after start_motion."""
+        sink = self._sink
         cmd = self._active_command
-        if not isinstance(cmd, dict):
-            return False
-        now_ms = int(time.time() * 1000)
-        try:
-            stamp_ms = int(cmd['stamp_ms'])
-            ttl_ms = min(int(cmd['ttl_ms']), MAX_COMMAND_TTL_MS)
-            obs_ms = int(cmd['obs_stamp_ms'])
-        except (KeyError, TypeError, ValueError):
-            return False
-        if ttl_ms <= 0 or stamp_ms + ttl_ms < now_ms:
-            return False
-        if (now_ms - obs_ms) > MAX_OBS_AGE_MS:
-            return False
-        return True
+        return bool(sink is not None and isinstance(cmd, dict) and sink.is_fresh(cmd))
 
     def _publish_arm_deg(self, deg_values: list[float], vel_deg_s: list[float] | None = None):
         # Vendor `/kuavo_arm_traj` expects names ['joint1'..'joint14'] (same convention as device.py:559).
@@ -513,8 +515,8 @@ class ArmServo:
         self._last_vel_rad_s = vel_rad
         return [math.degrees(v) for v in vel_rad]
 
-    def _hold_current_pose(self):
-        # Let stale/unavailable sensor reads propagate so preempt() marks motion_send_uncertain
+    def _hold_current_pose(self, *, rebase: bool = True):
+        # Let stale/unavailable sensor reads propagate so preempt() / _run() marks motion_send_uncertain
         # instead of silently finishing the lease without holding the arms.
         measured = self._measured_arm_rad()
         if measured is None:
@@ -524,7 +526,7 @@ class ArmServo:
         self._last_applied_mono = 0.0
         self._last_vel_rad_s = [0.0] * DOF
         self._publish_arm_deg(deg_values, vel_deg_s=[0.0] * DOF)
-        if self._sink is not None:
+        if rebase and self._sink is not None:
             try:
                 self._sink.rebase(measured)
             except ValueError:
@@ -579,7 +581,8 @@ class ArmServo:
             self._current()
             self.bundle.state.require_motion((CARD_CONTROL_MODE,))
             if lease_just_acquired and not self._fresh():
-                self._hold()
+                self._hold(rebase=False)
+                self._needs_rebase = True
                 return
             aid, _, generation, *_ = self._lease
             if not self.bundle.tracker.current('arms', aid):
@@ -590,12 +593,15 @@ class ArmServo:
             self._publish_arm_deg(deg_values, vel_deg_s=vel_deg_s)
             self._applied += 1
 
-    def _hold(self):
+    def _hold(self, *, rebase: bool = True):
         if self._lease is not None:
             aid = self._lease[0]
             if self.bundle.tracker.current('arms', aid):
                 try:
-                    self._hold_current_pose()
+                    self._hold_current_pose(rebase=rebase)
+                except Exception:
+                    self._hold_failed = True
+                    raise
                 finally:
                     self.bundle.tracker.finish(
                         'arms', aid, self.PREFIX, 'cancelled', {'reason': 'servo_hold'}

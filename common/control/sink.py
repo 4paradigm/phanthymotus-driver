@@ -399,6 +399,27 @@ class ControlSink:
         """Whether a confirmed joint/pose slew baseline has been recorded."""
         return self._last_values is not None
 
+    def is_fresh(self, message: dict) -> bool:
+        """Check command TTL and observation age against this sink's descriptor without side effects."""
+        if not isinstance(message, dict):
+            return False
+        now = self._wall_clock()
+        stamp = message.get("stamp_ms")
+        ttl = message.get("ttl_ms")
+        if not _finite_number(stamp) or not _finite_number(ttl) or ttl <= 0:
+            return False
+        ttl_cap = self.descriptor.max_command_ttl_ms
+        if ttl_cap is not None:
+            ttl = min(ttl, ttl_cap)
+        if now - stamp > ttl:
+            return False
+        obs_stamp = message.get("obs_stamp_ms")
+        max_obs_age = self.descriptor.max_obs_age_ms
+        if max_obs_age is not None and obs_stamp is not None:
+            if not _finite_number(obs_stamp) or (now - obs_stamp) > max_obs_age:
+                return False
+        return True
+
     def rebase(self, actual_values) -> None:
         """Synchronise the slew baseline after a driver's confirmed output.
 

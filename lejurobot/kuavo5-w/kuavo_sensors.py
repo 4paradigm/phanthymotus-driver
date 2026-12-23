@@ -432,6 +432,15 @@ class KuavoSensors:
         with self._lock:
             return self._joint_bounds(card)
 
+    def runtime_urdf(self, card='arm'):
+        """Return the validated runtime URDF XML under _lock, or None when unverified."""
+        with self._lock:
+            try:
+                self._joint_bounds(card)
+            except (RuntimeError, ValueError, TypeError):
+                return None
+            return self._urdf if isinstance(self._urdf, str) and self._urdf.strip() else None
+
     def height_target(self, height, with_pose=False):
         target, pose, _ = self._height_plan(height)
         return (target, pose) if with_pose else target
