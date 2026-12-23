@@ -1,12 +1,11 @@
 """Grip and chord semantics adapted from agibot/A3/teleop_session.py.
 
-Called synchronously for every PICO edge under the card lock. Only the last
-pose is consumed by the independent Adam output clock.
+Only admission and button edges run under the writer lock. The ROS callback
+parses and validates first. The output clock consumes the latest pose.
 """
 
 from collections import deque
 
-from common.teleop_contract import validate_input
 from adam_teleop_motion import heading, SIDES
 
 # Three 50 Hz Adam periods, over four frames at the observed 72 Hz.
@@ -23,6 +22,10 @@ class Operator:
         self.gaps = deque(maxlen=1024)
         self.gap_count = self.over_limit = self.max_gap_ns = self.max_delivery_ns = 0
         self.timeouts = self.stale_frames = 0
+        self.timeout_sites = {}
+        self.max_before_callback_ns = self.max_decode_ns = self.max_lock_ns = 0
+        self.late_previous = 0
+        self.last_timeout = None
         self.end_interval()
         self.reset("waiting_baseline_confirmation")
 
@@ -54,30 +57,49 @@ class Operator:
             max_ms=round(self.max_gap_ns / 1e6, 3) if self.gap_count else None,
             over_limit=self.over_limit,
             timeouts=self.timeouts,
+            timeout_sites=dict(self.timeout_sites),
+            late_previous=self.late_previous,
+            max_before_callback_ms=round(self.max_before_callback_ns / 1e6, 3),
+            max_decode_ms=round(self.max_decode_ns / 1e6, 3),
+            max_lock_ms=round(self.max_lock_ns / 1e6, 3),
+            last_timeout=dict(self.last_timeout) if self.last_timeout else None,
             stale_frames=self.stale_frames,
             max_delivery_ms=round(self.max_delivery_ns / 1e6, 3),
         )
 
-    def expire(self, now):
+    def expire(self, now, *, site="writer_start", holding=False):
         if self.previous_stamp is None or self.expired:
             return
         if not 0 <= now - self.previous_stamp <= MAX_AGE_NS:
             self.expired = True
             self.timeouts += 1
-            self.reset("input_stale")
+            self.timeout_sites[site] = self.timeout_sites.get(site, 0) + 1
+            self.last_timeout = dict(
+                site=site,
+                sequence=self.last["sequence"],
+                age_ms=round((now - self.previous_stamp) / 1e6, 3),
+                mapped=self.align is not None,
+                engaged=self.engaged,
+            )
+            # Before takeover the heading is a calibration, not a target.
+            # As in A3, drop button dwell and grip readiness independently.
+            # A held robot (even grips open) must instead unload.
+            self.reset("input_stale", forget=holding or self.engaged)
 
-    def receive(self, value, now):
-        self.expire(now)
-        try:
-            frame = validate_input(value, now_ns=now, clock_id=self.clock_id, max_age_ns=MAX_AGE_NS)
-        except ValueError as exc:
-            if str(exc) != "input_stale":
-                raise
-            self.stale_frames += 1
-            self.reset("input_stale")
+    def reject_stale(self, *, holding):
+        self.stale_frames += 1
+        self.reset("input_stale", forget=holding or self.engaged)
+
+    def receive(self, frame, now, *, entered_ns, decoded_ns, holding):
+        """Admit a wire-validated frame. Recheck its age after lock contention."""
+        stamp = frame["received_monotonic_ns"]
+        self.max_lock_ns = max(self.max_lock_ns, now - decoded_ns)
+        self.max_decode_ns = max(self.max_decode_ns, decoded_ns - entered_ns)
+        self.max_before_callback_ns = max(self.max_before_callback_ns, entered_ns - stamp)
+        if not 0 <= now - stamp <= MAX_AGE_NS:
+            self.reject_stale(holding=holding)
             return
         identity = tuple(frame[k] for k in ("instance_id", "device_id", "connection_epoch", "space_epoch"))
-        stamp = frame["received_monotonic_ns"]
         if self.identity:
             if identity[:2] != self.identity[:2]:
                 raise ValueError("source_changed_restart_required")
@@ -96,6 +118,22 @@ class Operator:
         # on another clock and must never be subtracted from local arrival.
         if self.previous_stamp is not None:
             gap = stamp - self.previous_stamp
+            # Here compare two producer timestamps. Comparing admission time
+            # to the old stamp conflates a gap with delivery of the new frame.
+            # The writer independently checks freshness at each use.
+            if not self.expired and gap <= MAX_AGE_NS < now - self.previous_stamp:
+                self.late_previous += 1
+            self.expire(stamp, site="receive", holding=holding)
+            # Attribute a timeout to the next accepted frame, even if the writer
+            # noticed the silence first. A connection change ends the interval.
+            if self.expired and self.last_timeout is not None:
+                self.last_timeout.update(
+                    next_sequence=frame["sequence"],
+                    gap_ms=round(gap / 1e6, 3),
+                    delivery_ms=round((now - stamp) / 1e6, 3),
+                    callback_before_validation_ms=round((now - entered_ns) / 1e6, 3),
+                    lock_ms=round((now - decoded_ns) / 1e6, 3),
+                )
             self.gaps.append(gap)
             self.gap_count += 1
             self.max_gap_ns = max(self.max_gap_ns, gap)

@@ -16,7 +16,7 @@ ARM_NAMES = tuple(f"{joint}_{side.title()}" for side in SIDES for joint in NAMES
 # to weight angular residuals, without assuming a calibrated contact TCP.
 PALM_LENGTH = 0.105
 SHOULDER_Y = 0.165094
-AXES = np.eye(3)[[1, 0, 2, 1, 2, 1, 0]]
+AXIS_INDEX = (1, 0, 2, 1, 2, 1, 0)
 # Same normal-equation regularization as adam-studio/motion.solve_delta.
 DAMPING_SQ = 0.00005
 
@@ -85,7 +85,9 @@ class Chain:
             ]
         )
         tilt = np.asarray(quat_xyzw_to_rot([sign * 0.173648, 0, 0, 0.984808]))
-        self.mounts = (tilt, tilt.T, *([np.eye(3)] * 5))
+        self.tilt = tilt
+        self.posture = abs(self.offsets[2, 1]) * np.eye(7)[2:4]
+        self.damping = {size: DAMPING_SQ * np.eye(size) for size in (5, 8)}
         # Shoulder pitch and roll intersect here. Forward and lateral moves
         # near extension must not ask the solver to lengthen the arm.
         self.center = self.offsets[0] + tilt @ [0.0, self.offsets[1, 1], 0.0]
@@ -98,17 +100,31 @@ class Chain:
         if sign < 0:
             self.lo[1], self.hi[1] = -self.hi[1], -self.lo[1]
 
-    def fk(self, q):
-        """Wrist pivot, absolute orientation and spatial 6 x 7 Jacobian."""
-        p, rot = np.zeros(3), np.eye(3)
-        axes, origins = [], []
-        for xyz, fixed, axis, angle in zip(self.offsets, self.mounts, AXES, q):
-            p = p + rot @ xyz
-            rot = rot @ fixed
-            origins.append(p)
-            axes.append(rot @ axis)
-            rot = rot @ rotation(axis, angle)
-        return p, rot, np.vstack((np.cross(axes, p - origins).T, np.transpose(axes)))
+    def fk(self, q, *, jacobian=True):
+        """Wrist pivot, absolute orientation and optional spatial Jacobian."""
+        p, rot = self.offsets[0].copy(), self.tilt
+        if jacobian:
+            axes = np.empty((7, 3))
+            origins = np.empty_like(axes)
+        for i, axis in enumerate(AXIS_INDEX):
+            if i:
+                p += rot @ self.offsets[i]
+                if i == 1:
+                    rot = rot @ self.tilt.T
+            if jacobian:
+                origins[i], axes[i] = p, rot[:, axis]
+            # All seven joint axes are canonical in their local frames.
+            # Rotate just the other two basis vectors, avoiding seven
+            # Rodrigues matrix constructions per FK.
+            c, s = math.cos(q[i]), math.sin(q[i])
+            j, k = (axis + 1) % 3, (axis + 2) % 3
+            r = np.eye(3)
+            r[j, j] = r[k, k] = c
+            r[j, k], r[k, j] = -s, s
+            rot = rot @ r
+        if not jacobian:
+            return p, rot, None
+        return p, rot, np.vstack((np.cross(axes, p - origins).T, axes.T))
 
     def step(self, q, target, orientation, max_step, reference):
         start, initial = reference
@@ -122,22 +138,22 @@ class Chain:
             jac, error = jac[:3, :4], goal - p
         else:
             jac[3:] *= PALM_LENGTH
-            error = np.r_[goal - p, PALM_LENGTH * rotvec(orientation @ rot.T)]
+            error = np.concatenate((goal - p, PALM_LENGTH * rotvec(orientation @ rot.T)))
         # At extension the elbow Jacobian cannot select a flexion branch.
         # Use the change in squared shoulder-to-wrist distance (cosine rule)
         # to prefer bending over twisting the upper arm. These are soft
         # objectives, with weight from the lateral yaw offset in metres.
         change = (goal - self.center) @ (goal - self.center) - base @ base
-        bend = -math.acos(np.clip(math.cos(initial[3]) + change / (2 * self.upper * self.lower), -1.0, 1.0))
+        bend = -math.acos(min(1.0, max(-1.0, math.cos(initial[3]) + change / (2 * self.upper * self.lower))))
         weight = abs(self.offsets[2, 1])
-        jac = np.vstack((jac, np.eye(jac.shape[1])[2:4] * weight))
-        error = np.r_[error, weight * ([initial[2], bend] - q[2:4])]
+        jac = np.vstack((jac, self.posture[:, : jac.shape[1]]))
+        error = np.concatenate((error, weight * ([initial[2], bend] - q[2:4])))
         # Remove joints pushing out of a limit and solve again for the rest.
         move = np.zeros(7)
         free = np.arange(jac.shape[1])
         while len(free):
             a = jac[:, free]
-            move[free] = a.T @ np.linalg.solve(a @ a.T + DAMPING_SQ * np.eye(len(error)), error)
+            move[free] = a.T @ np.linalg.solve(a @ a.T + self.damping[len(error)], error)
             blocked = ((q[free] <= self.lo[free]) & (move[free] < 0)) | (
                 (q[free] >= self.hi[free]) & (move[free] > 0)
             )
@@ -147,7 +163,7 @@ class Chain:
             free = free[~blocked]
         move *= min(1.0, max_step / max(1e-12, abs(move).max()))
         out = np.clip(q + move, self.lo, self.hi)
-        wrist, _, _ = self.fk(out)
+        wrist, _, _ = self.fk(out, jacobian=False)
         if self.sign * wrist[1] < SHOULDER_Y:
             raise ValueError("wrist_inside_keepout")
         return out, float(np.linalg.norm(target - wrist))
@@ -170,9 +186,10 @@ class Motion:
     def rebase(self, frame, q):
         self.validate_seed(q)
         self.origin = []
+        self.errors = [0.0, 0.0]
         for chain, side, sl in zip(self.arms, SIDES, SLICES):
             a = q[sl]
-            wrist, rot, _ = chain.fk(a)
+            wrist, rot, _ = chain.fk(a, jacobian=False)
             if chain.sign * wrist[1] < SHOULDER_Y:
                 raise ValueError(side + "_start_inside_keepout")
             self.origin.append((wrist, rot, frame[side], a.copy()))

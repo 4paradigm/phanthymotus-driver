@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 import time
 import uuid
 
@@ -29,6 +30,7 @@ def unique_fields(pairs):
 
 class RosLink:
     def __init__(self, executor, card, token):
+        from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
         from rclpy.node import Node
         from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
         from std_msgs.msg import String
@@ -54,7 +56,10 @@ class RosLink:
             self.node.create_subscription(
                 String, wire.COMMAND_TOPIC, lambda msg: card.receive(token, msg.data), qos
             )
-            self.node.create_timer(0.1, report)
+            # A reliable feedback publish may block. Preserve ordered input
+            # edges in the default group, separate from the display timer.
+            self.report_group = MutuallyExclusiveCallbackGroup()
+            self.node.create_timer(0.1, report, callback_group=self.report_group)
             if executor.add_node(self.node) is False:
                 raise RuntimeError("ROS executor rejected teleop_control")
         except Exception:
@@ -76,12 +81,15 @@ class TeleopControl:
         self.executor = executor
         self.clock, self.link_factory = clock, link_factory
         self.lock = arm.target_lock
+        self.previous_switch_interval = None
         self.release_timeout = False
         self.terminal_only = False
         self.link = self.instance = self.authorized = self.token = None
         self.op = Operator(wire.host_clock_id())
         self.q = self.release_ns = self.last_tick = self.anchor = None
         self.fault = ""
+        self.last_deadline = None
+        self.cycle_peaks = {}
         self.paused = self.closing = False
         self.writes = self.hand_writes = self.sequence = 0
         self.max_grip, self.scale, self.wrist_scale = 0, 0.55, 0.4
@@ -212,6 +220,8 @@ class TeleopControl:
         self.token = object()
         self.paused = self.closing = self.release_timeout = False
         self.sequence = self.writes = self.hand_writes = 0
+        self.last_deadline = None
+        self.cycle_peaks = {}
         self.last_release_reason = self.latest_output = self.processed = self.fingers = None
         self.arm.attach_target_provider(self)
         try:
@@ -224,6 +234,12 @@ class TeleopControl:
         except Exception:
             self._detach()
             raise
+        # CPython's normal 5 ms GIL quantum can consume a 20 ms budget
+        # on repeated NumPy calls. Limit it only while this card is running.
+        interval = sys.getswitchinterval()
+        if interval > 0.001:
+            self.previous_switch_interval = interval
+            sys.setswitchinterval(0.001)
         self.input_after_ns = self.clock()
         self.instance = instance
         return self.info()
@@ -267,6 +283,23 @@ class TeleopControl:
             return {"state": "error", "error": str(exc)}
 
     def receive(self, token, data):
+        entered_ns = self.clock()
+        if token is not self.token:
+            return
+        error = None
+        stamp = None
+        try:
+            if not isinstance(data, str) or len(data.encode()) > wire.MAX_WIRE_BYTES:
+                raise ValueError("frame_too_large")
+            value = json.loads(data, object_pairs_hook=unique_fields)
+            if isinstance(value, dict):
+                stamp = value.get("received_monotonic_ns")
+            frame = wire.validate_input(
+                value, now_ns=entered_ns, clock_id=self.op.clock_id, max_age_ns=MAX_AGE_NS
+            )
+        except (ValueError, TypeError, OverflowError, RecursionError, KeyError) as exc:
+            error = str(exc) or "invalid_input"
+        decoded_ns = self.clock()
         with self.lock:
             if (
                 not self.reserved
@@ -275,19 +308,22 @@ class TeleopControl:
                 or self.paused
                 or self.closing
                 or self.release_ns is not None
+                or (type(stamp) is int and stamp < self.input_after_ns)
             ):
                 return
-            try:
-                if not isinstance(data, str) or len(data.encode()) > wire.MAX_WIRE_BYTES:
-                    raise ValueError("frame_too_large")
-                value = json.loads(data, object_pairs_hook=unique_fields)
-                if isinstance(value, dict) and value.get("received_monotonic_ns") < self.input_after_ns:
-                    return
-                self.op.receive(value, self.clock())
-                if self.op.align is None:
-                    self._release()
-            except (ValueError, TypeError, OverflowError, RecursionError, KeyError):
+            holding = self.q is not None
+            if error == "input_stale":
+                self.op.reject_stale(holding=holding)
+            elif error:
                 self.op.reset("invalid_input")
+            else:
+                try:
+                    self.op.receive(
+                        frame, self.clock(), entered_ns=entered_ns, decoded_ns=decoded_ns, holding=holding
+                    )
+                except ValueError:
+                    self.op.reset("invalid_input")
+            if self.op.align is None:
                 self._release()
 
     def _release(self):
@@ -361,24 +397,40 @@ class TeleopControl:
         else:
             self.q = self.anchor = self.last_tick = None
 
+    def _solve(self, frame, dt):
+        # The sole writer owns Motion and q. During an active stream detach
+        # waits for this writer's terminal packet. Let input/stop invalidate
+        # the generation while NumPy runs. Never unlock during first takeover.
+        q, align, limit = self.q, self.op.align, self.arm.velocity_limit * dt
+        self.lock.release()
+        try:
+            return self.servo.step(frame, q, align, limit)
+        finally:
+            self.lock.acquire()
+
     def sample_locked(self, dt, *, releasing):
         """LowCmdTargetProvider: no DDS write or network query during sampling."""
         if not self.reserved or self.fault:
             return None
         now = self.clock()
-        self.op.expire(now)
+        self.op.expire(now, holding=self.q is not None)
         if self.q is None and not self.op.engaged and not self.terminal_only:
             return None
         if self.last_tick is not None and not 0 <= now - self.last_tick <= MAX_AGE_NS:
             raise RuntimeError("write_loop_stalled")
         takeover = self.q is None or self.terminal_only
         actual, stamp = self._sample(takeover)
+        sampled_ns = self.clock()
+        step_ns = cpu_ns = None
         frame = self.op.last
+        epoch, generation = self.op.epoch, self.op.generation
         if self.terminal_only:
             self.servo.validate_seed(actual)
             self.q = actual
         elif takeover:
             self._takeover(actual)
+        if self.last_tick is not None:
+            self._peak("period", now - self.last_tick)
         self.last_tick = now
         # One common input horizon at SDK speed, also A3 Replay's .15 rad guard.
         lead = self.arm.velocity_limit * wire.MAX_INPUT_AGE_NS / 1e9
@@ -392,22 +444,36 @@ class TeleopControl:
         if moving:
             self.processed = frame
             try:
-                if self.anchor != self.op.generation:
+                if self.anchor != generation:
                     self._anchor(frame, self.q)
-                proposed = self.servo.step(frame, self.q, self.op.align, self.arm.velocity_limit * dt)
-                if abs(proposed - actual).max() <= lead:
-                    candidate = proposed
-                else:
-                    self.op.reset("tracking_lag_regrip", forget=False)
+                elif not takeover:
+                    step_start = self.clock()
+                    cpu_start = time.thread_time_ns()
+                    try:
+                        proposed = self._solve(frame, dt)
+                    finally:
+                        cpu_ns = time.thread_time_ns() - cpu_start
+                        step_ns = self.clock() - step_start
+                    # A newer pose is allowed, a grip edge or stale result is not.
+                    if (
+                        generation == self.op.generation
+                        and self.op.engaged
+                        and 0 <= self.clock() - frame["received_monotonic_ns"] <= MAX_AGE_NS
+                    ):
+                        if abs(proposed - actual).max() <= lead:
+                            candidate = proposed
+                        else:
+                            self.op.reset("tracking_lag_regrip", forget=False)
             except (ValueError, np.linalg.LinAlgError) as exc:
-                self.op.reset(str(exc), forget=False)
+                if generation == self.op.generation:
+                    self.op.reset(str(exc), forget=False)
 
         if self.max_grip and self.release_ns is None:
             try:
                 self.hand.stream_positions()
             except ValueError as exc:
                 self.op.reset(str(exc))
-        self.op.expire(self.clock())
+        self.op.expire(self.clock(), site="writer_end", holding=True)
         if not self.op.engaged:
             candidate = self.q
         if takeover and not self.terminal_only and not self.op.engaged:
@@ -415,18 +481,51 @@ class TeleopControl:
             return None
         if self.op.align is None:
             self._release()
-        if self.clock() - stamp > MAX_FEEDBACK_NS or self.clock() - now > self.arm.period * 1e9:
+        finished = self.clock()
+        feedback_elapsed = finished - stamp
+        work_elapsed = finished - now
+        self._peak("feedback_age", feedback_elapsed)
+        self._peak("sample", sampled_ns - now)
+        self._peak("cycle", work_elapsed)
+        if step_ns is not None:
+            self._peak("motion_step", step_ns)
+            self._peak("motion_cpu", cpu_ns)
+        if feedback_elapsed > MAX_FEEDBACK_NS or work_elapsed > self.arm.period * 1e9:
+            # Snapshot the failing cycle, not the most recent successful output.
+            # Keep the evidence across stop/release. No logging in the writer.
+            self.last_deadline = dict(
+                feedback_expired=feedback_elapsed > MAX_FEEDBACK_NS,
+                cycle_overrun=work_elapsed > self.arm.period * 1e9,
+                feedback_age_ms=round(feedback_elapsed / 1e6, 3),
+                cycle_ms=round(work_elapsed / 1e6, 3),
+                budget_ms=round(self.arm.period * 1e3, 3),
+                sample_ms=round((sampled_ns - now) / 1e6, 3),
+                feedback_at_start_ms=round((now - stamp) / 1e6, 3),
+                motion_cpu_ms=None if cpu_ns is None else round(cpu_ns / 1e6, 3),
+                motion_step_ms=None if step_ns is None else round(step_ns / 1e6, 3),
+                sequence=frame["sequence"] if frame else None,
+                takeover=takeover,
+                releasing=releasing,
+                terminal_only=self.terminal_only,
+            )
             raise RuntimeError("control_deadline_exceeded")
-        self.pending = (candidate, actual, stamp, frame, self.op.epoch, self.op.generation, moving, dt)
+        self.pending = (candidate, actual, stamp, frame, epoch, generation, moving, dt)
         return (actual.tolist() if takeover else None), dict(enumerate(candidate[17:].tolist(), 17))
 
-    def on_written(self, terminal):
+    def _peak(self, name, ns):
+        self.cycle_peaks[name] = max(ns, self.cycle_peaks.get(name, 0))
+
+    def on_written(self, terminal, *, lock_ns, write_ns):
         """The writer has accepted this sample. Never act on a superseded grip."""
         with self.lock:
+            self._peak("writer_lock", lock_ns)
+            self._peak("dds_write", write_ns)
             candidate, actual, stamp, frame, epoch, generation, moving, dt = self.pending
             self.q = candidate
             sent = self.clock()
-            self.op.expire(sent)
+            self.op.expire(sent, site="after_write", holding=True)
+            if self.op.align is None:
+                self._release()
             if (
                 self.op.engaged
                 and self.op.generation == generation
@@ -460,23 +559,22 @@ class TeleopControl:
                 self.input_after_ns = sent
                 return actual.tolist()
 
+    def _phase(self):
+        if self.fault:
+            return "fault"
+        if not self.reserved:
+            return "idle"
+        if self.release_ns is not None:
+            return "releasing"
+        if self.q is None:
+            return "ready"
+        return "active" if self.op.engaged else "hold"
+
     def info(self, *, include_timing=True):
         with self.lock:
             frame = self.op.last
             progress = self.state.servo_feedback()[1] if self.state and self.reserved else None
-            phase = (
-                "fault"
-                if self.fault
-                else "idle"
-                if not self.reserved
-                else "releasing"
-                if self.release_ns is not None
-                else "active"
-                if self.op.engaged and self.q is not None
-                else "hold"
-                if self.q is not None
-                else "ready"
-            )
+            phase = self._phase()
             tool = self.get_tool()
             return {
                 "state": "error" if self.fault else "running" if self.reserved else "idle",
@@ -500,7 +598,15 @@ class TeleopControl:
                 "hand_writes": self.hand_writes,
                 "max_grip_percent": self.max_grip,
                 "source_sequence": frame["sequence"] if frame else None,
-                **({"input_stats": self.op.timing()} if include_timing else {}),
+                **(
+                    dict(
+                        input_stats=self.op.timing(),
+                        cycle_peaks_ms={k: round(v / 1e6, 3) for k, v in self.cycle_peaks.items()},
+                        last_deadline=dict(self.last_deadline) if self.last_deadline else None,
+                    )
+                    if include_timing
+                    else {}
+                ),
                 "input_age_ms": round((self.clock() - frame["received_monotonic_ns"]) / 1e6, 1)
                 if frame
                 else None,
@@ -516,7 +622,7 @@ class TeleopControl:
             f = self.op.last
             if not self.reserved or token is not self.token or not f:
                 return None
-            status = self.info(include_timing=False)
+            phase, reason = self._phase(), self.fault or self.op.reason
             self.sequence += 1
             return dict(
                 schema=wire.FEEDBACK_SCHEMA,
@@ -530,17 +636,17 @@ class TeleopControl:
                 connection_epoch=f["connection_epoch"],
                 space_epoch=f["space_epoch"],
                 mapping_epoch=self.op.epoch,
-                state=status["phase"],
-                reason=status["reason"],
+                state=phase,
+                reason=reason,
                 capabilities=["dual_arm_teleop"],
                 execution=dict(
                     mode="live",
-                    output_active=status["lowcmd_active"],
+                    output_active=self.q is not None and not self.fault,
                     ownership_held=self.q is not None,
                     physical_confirmed=False,
                 ),
                 receipts=[],
-                text=f"Adam {status['phase']} {status['reason']}",
+                text=f"Adam {phase} {reason}",
             )
 
     def stop(self, *, retry=False):
@@ -575,6 +681,11 @@ class TeleopControl:
         except RuntimeError as exc:
             self.release_timeout = True
             return {**self.info(), "state": "error", "error": str(exc), "release_uncertain": True}
+        finally:
+            if self.previous_switch_interval is not None:
+                if sys.getswitchinterval() == 0.001:
+                    sys.setswitchinterval(self.previous_switch_interval)
+                self.previous_switch_interval = None
         with self.lock:
             self.instance = None
             self.paused = self.release_timeout = False

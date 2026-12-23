@@ -1650,8 +1650,8 @@ class LowCmdTargetProvider(Protocol):
     Return (optional full-body seed, joint targets in radians) or None to
     suppress the whole packet. The writer alone commits targets, counts
     successful writes and controls release. Exceptions suspend the provider.
-    An optional on_written(terminal) callback runs on this worker after a
-    successful Write. On the last packet it can return a fresh hold seed.
+    An optional on_written callback receives the terminal flag, writer
+    lock wait and DDS duration after success. It may return a final hold seed.
     """
 
     name: str
@@ -1882,7 +1882,9 @@ class ArmControlPlugin:
             time.sleep(0.01)
 
     def _write_command(self, dt: float):
+        waiting = time.perf_counter_ns()
         with self._lock:
+            lock_ns = time.perf_counter_ns() - waiting
             if not self._state_ready.is_set() or self._hold_q is None:
                 return
             now = time.monotonic()
@@ -1959,8 +1961,10 @@ class ArmControlPlugin:
                 motor.kp = kp * arm_scale
                 motor.kd = kd
                 motor.ki = 0.0
+            sending = time.perf_counter_ns()
             if self._publisher.Write(command) is False:
                 raise RuntimeError("DDS rejected LowCmd")
+            write_ns = time.perf_counter_ns() - sending
             with self._lock:
                 self._writes += 1
                 if provider is not None:
@@ -1974,7 +1978,7 @@ class ArmControlPlugin:
                 # Publish a receipt before another owner can detach or rearm.
                 written = getattr(provider, "on_written", None)
                 if written is not None:
-                    final_pose = written(finish_release)
+                    final_pose = written(finish_release, lock_ns=lock_ns, write_ns=write_ns)
                     if finish_release and final_pose is not None:
                         self._seed_hold_locked(final_pose)
         except Exception as exc:
@@ -1987,10 +1991,15 @@ class ArmControlPlugin:
         self._read_initial_state()
         interval = 1.0 / self._rate_hz
         previous = time.monotonic()
-        while not self._stop_event.wait(interval):
+        delay = interval
+        while not self._stop_event.wait(delay):
             now = time.monotonic()
             self._write_command(min(0.1, now - previous))
             previous = now
+            # A streaming servo's period is start-to-start. Skip missed slots
+            # instead of sending catch-up commands after a stall.
+            remaining = interval - (time.monotonic() - now)
+            delay = remaining if self._target_provider is not None and remaining > 0 else interval
 
     # Grouped moves are the primary way an agent steers one body segment: a
     # shoulder is pitch+roll+yaw on one side, an elbow is the single bend, a

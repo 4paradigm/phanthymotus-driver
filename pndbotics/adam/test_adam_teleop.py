@@ -73,6 +73,7 @@ class ManufacturerModel(unittest.TestCase):
 
 class LivePath(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())
         self.time = 5_000_000_000
         self.seq = 0
         self.q = np.array([0.0] * 17 + [-0.05, 0.0, 0.0, -0.16, 0.0, 0.0, 0.0] * 2)
@@ -307,6 +308,275 @@ class LivePath(unittest.TestCase):
         self.assertEqual((stats["intervals"], stats["p95_ms"], stats["p99_ms"]), (2, 61, 61))
         self.assertEqual((stats["over_limit"], stats["timeouts"]), (1, 1))
         self.pub.Write.assert_not_called()
+
+    def test_trace_fresh_frame_after_reference_expiry(self):
+        self.connect()
+        self.chord("xa")
+        self.send()
+        self.time += 5_000_000
+        f = self.frame(grip=1.0)
+        self.time += 40_000_000
+        self.card.receive(self.card.token, json.dumps(f))
+        self.tick()
+        info = self.card.info()
+        stats = info["input_stats"]
+        self.assertEqual((stats["over_limit"], stats["timeouts"], stats["late_previous"]), (0, 0, 1))
+        self.assertEqual(stats["max_delivery_ms"], 40)
+        self.assertEqual(stats["max_ms"], 25)
+        self.assertTrue(info["mapped"])
+        self.assertEqual(info["phase"], "active")
+        self.assertEqual(info["writes"], 1)
+
+    def test_real_gap_while_waiting_keeps_heading_but_requires_open_grips(self):
+        self.connect()
+        self.chord("xa")
+        self.send()
+        self.time += 45_000_000
+        self.send(grip=1.0)
+        info = self.card.info()
+        trace = info["input_stats"]["last_timeout"]
+        self.assertEqual((trace["site"], trace["age_ms"], trace["gap_ms"]), ("receive", 65, 65))
+        self.assertTrue(info["mapped"])
+        self.send(grip=1.0)
+        self.pub.Write.assert_not_called()
+        self.send()
+        self.send(grip=1.0)
+        self.assertEqual(self.card.info()["phase"], "active")
+
+    def test_writer_timeout_before_takeover_drops_grip_and_chord(self):
+        self.connect()
+        self.chord("xa")
+        self.send()
+        self.time += 61_000_000
+        self.tick()
+        self.send(grip=1.0)
+        self.pub.Write.assert_not_called()
+        self.assertTrue(self.card.info()["mapped"])
+        self.send(connection_epoch=9)
+        self.assertFalse(self.card.info()["mapped"])
+        for _ in range(35):
+            self.send("xa", connection_epoch=9)
+        self.time += 61_000_000
+        for _ in range(35):
+            self.send("xa", connection_epoch=9)
+        self.assertFalse(self.card.info()["mapped"])
+
+    def test_expired_frame_before_takeover_never_arms(self):
+        self.connect()
+        self.chord("xa")
+        self.send()
+        f = self.frame(grip=1.0)
+        self.time += 61_000_000
+        self.card.receive(self.card.token, json.dumps(f))
+        self.send(grip=1.0)
+        self.assertTrue(self.card.info()["mapped"])
+        self.pub.Write.assert_not_called()
+
+    def test_gap_while_holding_must_unload(self):
+        self.engage()
+        self.send()
+        self.time += 41_000_000
+        # The output clock still ticks. Simulate silent input, not a writer stall.
+        self.tick()
+        self.send(grip=1.0)
+        self.assertEqual(self.card.info()["phase"], "releasing")
+        self.assertFalse(self.card.info()["mapped"])
+
+    def test_fresh_sample_after_slow_dispatch_remains_active(self):
+        self.engage()
+        for _ in range(12):
+            # Interleave the 50 Hz clock. The last tick sees age 50 ms,
+            # then a fresh frame arrives with a 25 ms gap and 45 ms delivery.
+            self.time += 25_000_000
+            self.tick()
+            self.time += 25_000_000
+            self.tick()
+            f = self.frame(grip=1.0)
+            f["received_monotonic_ns"] = self.time - 45_000_000
+            self.card.receive(self.card.token, json.dumps(f))
+            self.tick()
+            self.send(grip=1.0, received_monotonic_ns=self.time + 10_000_000)
+            self.send(grip=1.0)
+        self.assertEqual(self.card.info()["phase"], "active")
+        self.assertEqual(self.card.info()["input_stats"]["timeouts"], 0)
+
+    def test_preempt_ik_with_grip_release_and_regrip(self):
+        self.engage(30)
+        f = self.frame(grip=1.0, right=0.07, trigger=1.0)
+        self.card.receive(self.card.token, json.dumps(f))
+        self.sample()
+        started, proceed = threading.Event(), threading.Event()
+        step = self.card.servo.step
+
+        def blocking(*args):
+            started.set()
+            if not proceed.wait(2):
+                raise RuntimeError("input blocked behind IK")
+            return step(*args)
+
+        initial = self.q.copy()
+        with patch.object(self.card.servo, "step", side_effect=blocking):
+            writer = threading.Thread(target=self.arm._write_command, args=(0.02,))
+            writer.start()
+            try:
+                self.assertTrue(started.wait(1))
+                for i, g in enumerate((0.0, 1.0), 1):
+                    packet = dict(
+                        f, sequence=f["sequence"] + i, source_monotonic_ns=f["source_monotonic_ns"] + i
+                    )
+                    packet["left"] = pose(0.0, "", "xy", g, 0.0)
+                    packet["right"] = pose(0.08, "", "ab", g, 0.0)
+                    self.card.receive(self.card.token, json.dumps(packet))
+            finally:
+                proceed.set()
+                writer.join(1)
+        self.assertFalse(writer.is_alive())
+        self.assertEqual(self.card.info()["phase"], "active")
+        np.testing.assert_array_equal(self.card.q, initial)
+        self.assertEqual(self.card.hand_writes, 0)
+        self.send(grip=1.0, right=0.08)
+        np.testing.assert_array_equal(self.card.q, initial)
+
+    def test_switch_interval_restored_after_stop(self):
+        sys.setswitchinterval(0.005)
+        self.connect()
+        self.assertAlmostEqual(sys.getswitchinterval(), 0.001)
+        self.card.stop()
+        self.assertAlmostEqual(sys.getswitchinterval(), 0.005)
+
+    def test_lock_delay_counts_toward_current_frame_age(self):
+        self.connect()
+        f = self.frame()
+        decoded = threading.Event()
+        original = wire.validate_input
+
+        def notify(*args, **kwargs):
+            result = original(*args, **kwargs)
+            decoded.set()
+            return result
+
+        with patch.object(wire, "validate_input", side_effect=notify):
+            with self.card.lock:
+                worker = threading.Thread(target=self.card.receive, args=(self.card.token, json.dumps(f)))
+                worker.start()
+                self.assertTrue(decoded.wait(1))
+                self.time += 61_000_000
+            worker.join(1)
+        info = self.card.info()
+        self.assertEqual(info["input_stats"]["stale_frames"], 1)
+        self.assertIsNone(info["source_sequence"])
+        self.pub.Write.assert_not_called()
+
+    def test_real_active_gap_rejects_new_gripped_pose(self):
+        self.engage()
+        self.time += 41_000_000
+        self.tick()
+        self.send(grip=1.0, right=0.04)
+        info = self.card.info()
+        self.assertEqual(info["phase"], "releasing")
+        self.assertEqual(info["last_release_reason"], "input_stale")
+        self.assertEqual(info["input_stats"]["last_timeout"]["gap_ms"], 61)
+        self.assertFalse(info["mapped"])
+
+    def test_feedback_delay_snapshot_survives_fault_release(self):
+        trace = self._inject_step_delay(3, 149)
+        self.assertEqual(trace["feedback_at_start_ms"], 149)
+        self.assertIn("motion_cpu_ms", trace)
+        self.assertTrue(self.card.dispatch("stop", {})["release_uncertain"])
+        self.sample()
+        with patch.object(device.time, "sleep", side_effect=lambda _: self.tick()):
+            info = self.card.dispatch("stop", {})
+        self.assertFalse(info["reserved"])
+        self.assertEqual(info["last_deadline"], trace)
+        self.assertIn("writer_lock", info["cycle_peaks_ms"])
+        self.assertIn("dds_write", info["cycle_peaks_ms"])
+        self.connect()
+        self.assertIsNone(self.card.info()["last_deadline"])
+        self.assertFalse(self.card.info()["cycle_peaks_ms"])
+
+    def test_servo_period_subtracts_work_without_catchup(self):
+        self.connect()
+        delays = []
+        cost = iter([3_000_000, 22_000_000])
+
+        def wait(timeout):
+            delays.append(timeout)
+            self.time += round(timeout * 1e9)
+            return len(delays) == 3
+
+        def work(dt):
+            self.time += next(cost)
+
+        with (
+            patch.object(self.arm._stop_event, "wait", side_effect=wait),
+            patch.object(self.arm, "_write_command", side_effect=work),
+        ):
+            self.arm._run()
+        np.testing.assert_allclose(delays, [0.02, 0.017, 0.02])
+
+    def test_pause_while_solving_does_not_publish_candidate(self):
+        self.engage(30)
+        q = self.q.copy()
+        step = self.card.servo.step
+
+        def pause(*args):
+            result = step(*args)
+            self.card.dispatch("pause", {})
+            return result
+
+        with patch.object(self.card.servo, "step", side_effect=pause):
+            self.send(grip=1.0, right=0.04, trigger=1.0)
+        np.testing.assert_array_equal(q, self.q)
+        self.assertEqual(self.card.info()["phase"], "releasing")
+        self.assertEqual(self.card.hand_writes, 0)
+
+    def test_trace_writer_expiry_before_receive(self):
+        self.connect()
+        self.send()
+        frame = self.frame()
+        self.time += 42_000_000
+        self.tick()
+        self.card.receive(self.card.token, json.dumps(frame))
+        stats = self.card.info()["input_stats"]
+        self.assertEqual(stats["timeout_sites"], {"writer_start": 1})
+        self.assertEqual(stats["last_timeout"]["gap_ms"], 20)
+        self.assertEqual(stats["last_timeout"]["delivery_ms"], 42)
+        self.pub.Write.assert_not_called()
+
+    def _inject_step_delay(self, step_ms, feedback_ms):
+        self.engage()
+        f = self.frame(grip=1.0, right=0.001)
+        self.card.receive(self.card.token, json.dumps(f))
+        self.sample()
+        self.node.stamp -= feedback_ms * 1_000_000
+        step = self.card.servo.step
+
+        def injected(*args):
+            self.time += step_ms * 1_000_000
+            return step(*args)
+
+        with patch.object(self.card.servo, "step", side_effect=injected):
+            self.arm._write_command(0.02)
+        info = self.card.info()
+        self.assertEqual(info["reason"], "control_deadline_exceeded")
+        self.assertTrue(info["release_uncertain"])
+        self.assertTrue(info["reserved"])
+        self.assertEqual(self.pub.Write.call_count, 1)
+        self.assertEqual(info["last_deadline"]["sequence"], f["sequence"])
+        self.assertEqual(info["last_deadline"]["motion_step_ms"], step_ms)
+        self.assertEqual(info["last_deadline"]["feedback_age_ms"], step_ms + feedback_ms)
+        self.assertNotIn("last_deadline", self.card.info(include_timing=False))
+        return info["last_deadline"]
+
+    def test_trace_slow_step(self):
+        trace = self._inject_step_delay(21, 1)
+        self.assertTrue(trace["cycle_overrun"])
+        self.assertFalse(trace["feedback_expired"])
+
+    def test_trace_feedback_aged_during_step(self):
+        trace = self._inject_step_delay(3, 149)
+        self.assertFalse(trace["cycle_overrun"])
+        self.assertTrue(trace["feedback_expired"])
 
     def test_delivery_delay_and_stale_frame_end_engagement(self):
         self.engage()
