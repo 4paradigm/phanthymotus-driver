@@ -147,13 +147,22 @@ class ChargerReader:
             ws = await session.ws_connect(self.url, max_msg_size=8 * 1024 * 1024,
                                           timeout=4)
             while not self._stop.is_set():
-                msg = await ws.receive(timeout=2)
+                try:
+                    msg = await ws.receive(timeout=2)
+                except asyncio.TimeoutError:
+                    # No frame yet: keep the socket; staleness is judged from
+                    # the last frame's age, not by reconnecting.
+                    continue
+                if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING,
+                                aiohttp.WSMsgType.ERROR):
+                    raise ConnectionError("AGVInfo websocket closed")
                 if msg.type != aiohttp.WSMsgType.BINARY:
                     continue
                 try:
                     reading = parse_frame(msg.data)
                 except ValueError as exc:
-                    self._error = str(exc)
+                    with self._lock:
+                        self._error = str(exc)
                     continue
                 if reading is None:
                     continue

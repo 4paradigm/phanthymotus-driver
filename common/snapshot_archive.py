@@ -259,21 +259,31 @@ def _publish(path, data):
 # -- ACP terminal event ---------------------------------------------------------
 
 def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
-               hostname_whitelist=("localhost", "127.0.0.1")):
+               hostname_whitelist=("localhost", "127.0.0.1"), ca_cert=None):
     """POST one terminal event to Agent Core's ``/api/acp/complete``.
 
     Never raises: a lost callback is logged and reported as False. TLS checks are
     skipped only for https URLs whose host is exactly in *hostname_whitelist*
-    (the local self-signed Core), never by substring.
+    (the local self-signed Core), never by substring.  With *ca_cert* the Core
+    is always verified against that CA (hostname included) and a plaintext URL
+    is refused without sending anything.
     """
-    url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
     payload = json.dumps({"action_id": action_id, "status": status, "result": result,
                           "tool": tool, "ts": time.time()}, default=str).encode()
-    context = ssl.create_default_context()
-    parts = urlsplit(url)
-    if parts.scheme == "https" and parts.hostname in set(hostname_whitelist):
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
+    if ca_cert is not None:
+        from common.vendor_runtime import pinned_core_context
+        try:
+            url, context = pinned_core_context(ca_cert)
+        except (RuntimeError, OSError) as exc:
+            print(f"[{tool}] ACP callback refused for action {action_id}: {exc}", flush=True)
+            return False
+    else:
+        url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+        context = ssl.create_default_context()
+        parts = urlsplit(url)
+        if parts.scheme == "https" and parts.hostname in set(hostname_whitelist):
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
     failure = None
     for attempt in range(retries + 1):
         if attempt:

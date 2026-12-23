@@ -15,10 +15,13 @@ It MOVES THE BASE (a few cm per step, net displacement ~0).  Run it only with
 a person next to the robot and the e-stop in reach, with the base 0.5-0.8 m in
 front of the dock (rear facing it) and no go_home/dock_here running:
 
-  docker exec -it embodied-rokae-helios-home sh -c \\
-    'PYTHONPATH=/driver:/opt/vmr-runtime/vmr-sdk/lib \\
-     LD_LIBRARY_PATH=/opt/vmr-runtime/vmr-sdk/lib \\
-     /opt/vmr-runtime/sdk-python/bin/python3.12 -P -m rokae.helios_home.chassis_probe --confirm'
+  sudo docker exec -i embodied-rokae-helios-home sh -c \
+    'PYTHONPATH=/driver:/opt/vmr-runtime/vmr-sdk/lib \
+     LD_LIBRARY_PATH=/opt/vmr-runtime/vmr-sdk/lib \
+     /opt/vmr-runtime/sdk-python/bin/python3.12 - --confirm' \
+    < scripts/rokae_helios_chassis_probe.py
+
+It is a development tool and is NOT part of the driver image.
 
 Results: printed table + /var/lib/helios-home/traces/probe-<time>.json
 (raw 20 Hz commands, poses and dock-vision features).  Ctrl-C stops the base.

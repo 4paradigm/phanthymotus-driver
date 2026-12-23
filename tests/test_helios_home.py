@@ -82,14 +82,13 @@ class FakeClient:
 
     def charge(self, x, y, theta, *, dock_type=None, timeout=900,
                stop_dist=None, slow_dist=None, approach=True, coarse_dock=True,
-               coarse_max_distance=0.3, dock_method="vslot", dock_opts=None,
+               dock_method="vslot", dock_opts=None,
                navigate=True, nav_standoff=0.0):
         self.charged = (x, y, theta, dock_type, timeout)
         self.navigate = navigate
         self.nav_standoff = nav_standoff
         self.avoidance = (stop_dist, slow_dist, approach)
         self.coarse_dock = coarse_dock
-        self.coarse_max_distance = coarse_max_distance
         self.dock_method = dock_method
         self.dock_opts = dock_opts
         return self.job
@@ -406,34 +405,42 @@ def test_undock_aborts_when_relay_rejected():
 
 
 def test_registration_requires_ca():
-    from rokae.helios_home import registration
+    from common.vendor_runtime import start_registration
     with pytest.raises(RuntimeError, match="AGENT_CORE_CA_CERT"):
-        registration.start_registration(15753, {}, "rokae-helios-home-driver")
+        start_registration(15753, {}, "rokae-helios-home-driver", ca_cert="")
 
 
-def test_agent_core_url_rejects_plaintext(monkeypatch):
+def test_agent_core_url_rejects_plaintext(monkeypatch, tmp_path):
     """Registration/ACP must never send pinned-CA traffic over plain http."""
-    from rokae.helios_home import registration
+    import ssl
+    from common.vendor_runtime import pinned_core_context
+    monkeypatch.setattr(ssl, "create_default_context", lambda cafile=None: ("ctx", cafile))
     monkeypatch.delenv("AGENT_CORE_URL", raising=False)
-    assert registration.agent_core_url().startswith("https://")
+    assert pinned_core_context("/ca.pem")[0].startswith("https://")
     for bad in ("http://phanthy-motus:15678", "HTTP://phanthy-motus:15678",
                 "ftp://phanthy-motus:15678", "phanthy-motus:15678", ""):
         monkeypatch.setenv("AGENT_CORE_URL", bad)
         with pytest.raises(RuntimeError, match="https://"):
-            registration.agent_core_url()
-    # A trailing slash is fine; malformed absolute URLs are not.
+            pinned_core_context("/ca.pem")
     monkeypatch.setenv("AGENT_CORE_URL", "https://phanthy-motus:15678/")
-    assert registration.agent_core_url() == "https://phanthy-motus:15678"
+    url, ctx = pinned_core_context("/ca.pem")
+    assert url == "https://phanthy-motus:15678" and ctx == ("ctx", "/ca.pem")
+
+
+def test_shared_helpers_keep_default_behaviour_without_ca(monkeypatch):
+    """Other drivers call the shared helpers without ca_cert: unchanged."""
+    import inspect
+    from common import snapshot_archive, vendor_runtime
+    assert inspect.signature(vendor_runtime.start_registration).parameters["ca_cert"].default is None
+    assert inspect.signature(snapshot_archive.acp_notify).parameters["ca_cert"].default is None
 
 
 def test_deliver_refuses_http_core_url(monkeypatch):
     """ACP completion must not fall back to plaintext when Core URL is http."""
     from rokae.helios_home.card import HomeCard
     import tempfile
-    from urllib.request import urlopen
     called = []
-    monkeypatch.setattr("rokae.helios_home.card.urlopen",
-                        lambda *a, **k: called.append(a))
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: called.append(a))
     monkeypatch.setenv("AGENT_CORE_CA_CERT", "/nonexistent/ca.pem")
     monkeypatch.setenv("AGENT_CORE_URL", "http://phanthy-motus:15678")
     plugin = HomeCard({"db_path": tempfile.mktemp()}, notify=None, charger=None)
@@ -713,62 +720,6 @@ def test_worker_configure_avoidance_applies_distances():
         worker._configure_avoidance(None, 0.8)
 
 
-def test_worker_snapshot_reports_sensor_channels():
-    from rokae.helios_home.vmr_worker import Worker
-
-    worker = object.__new__(Worker)
-    worker.sensors = {"point_cloud": None, "obstacle": None,
-                      "virtual_obstacle_count": 0, "received_at": None}
-    worker.sensors_lock = __import__("threading").Lock()
-    # Two parallel rear-side walls of a dock corridor.
-    points = []
-    for i in range(12):
-        x = -0.15 - i * 0.08
-        points.append(type("P", (), {"x": x, "y": 0.35, "z": 0.0})())
-        points.append(type("P", (), {"x": x, "y": -0.35, "z": 0.0})())
-    worker._receive_point_cloud(type("C", (), {
-        "points": points, "timestamp_ns": 123, "location": -1})())
-    snap = worker._sensor_snapshot()
-    assert snap["point_cloud"]["points"] == 24
-    # Opaque SDK frame must never leak into the JSON-serializable snapshot.
-    assert "_frame" not in snap["point_cloud"]
-    # Alignment is computed lazily off the callback thread.
-    assert worker._latest_alignment() is not None
-    assert snap["virtual_obstacle_count"] == 0
-
-
-def test_dock_align_detects_lateral_offset_and_heading():
-    from rokae.helios_home import dock_align
-
-    # Corridor centred at y=0, robot at origin -> no correction needed.
-    straight = [(x, side, 0.0) for x in (-0.2 - i * 0.1 for i in range(10))
-                for side in (0.35, -0.35)]
-    aligned = dock_align.estimate_alignment(straight)
-    assert aligned is not None
-    assert abs(aligned["lateral"]) < 0.05
-    assert abs(aligned["heading_error"]) < 0.1
-    assert dock_align.reverse_correction(aligned) == pytest.approx(0.0, abs=0.1)
-
-    # Corridor shifted to +y: robot is left of centre -> steer accordingly.
-    shifted = [(x, side + 0.15, z) for x, side, z in straight]
-    off = dock_align.estimate_alignment(shifted)
-    assert off is not None
-    assert off["lateral"] > 0.05
-    assert dock_align.reverse_correction(off) != 0
-
-    # No structure -> no alignment.
-    assert dock_align.estimate_alignment([(-0.3, 0.1, 0)]) is None
-
-
-def test_rear_sector_filters_front_and_height():
-    from rokae.helios_home import dock_align
-
-    pts = [(-0.5, 0.2, 0.0), (0.5, 0.2, 0.0), (-0.5, 0.2, 1.5)]
-    selected = dock_align.rear_sector(pts)
-    assert len(selected) == 1
-    assert selected[0] == (-0.5, 0.2, 0.0)
-
-
 def test_worker_relay_raises_when_rejected():
     from rokae.helios_home.vmr_worker import Worker
 
@@ -797,63 +748,6 @@ def test_worker_rejects_locations_without_timestamp():
         "x": 1.0, "y": 2.0, "theta": 0.3, "confidence": 0.9,
         "status": 0, "timestamp_ns": 12345})())
     assert worker.latest["x"] == 1.0
-
-
-def test_reverse_align_hard_distance_bound(monkeypatch):
-    """Hardware-free proof that coarse reverse cannot exceed the distance cap."""
-    from rokae.helios_home.vmr_worker import Worker
-
-    class Twist:
-        def __init__(self):
-            self.linear = type("L", (), {"x": 0.0})()
-            self.angular = type("A", (), {"z": 0.0})()
-
-    class Nav:
-        def __init__(self):
-            self.commands = []
-
-        def has_nav_dev(self):
-            return True
-
-        async def async_set_third_speed_ctrl(self):
-            return True
-
-        async def async_close_third_speed_ctrl(self):
-            return True
-
-        def Twist(self):
-            return Twist()
-
-        async def async_send_third_expected_speed(self, twist):
-            self.commands.append(twist.linear.x)
-            return True
-
-    worker = object.__new__(Worker)
-    worker.nav = Nav()
-    worker.sensors = {"point_cloud": {"alignment": {
-        "lateral": 0.0, "heading_error": 0.0,
-    }, "received_at": __import__("time").monotonic()}}
-    worker.sensors_lock = threading.Lock()
-    worker._on_dock = lambda: False
-    # Simulate a live point cloud that keeps refreshing the alignment timestamp.
-    def keep_fresh():
-        with worker.sensors_lock:
-            worker.sensors["point_cloud"]["received_at"] = __import__("time").monotonic()
-    worker._latest_alignment = lambda max_age_s=0.5: (keep_fresh(),
-        worker.sensors["point_cloud"]["alignment"])[1]
-    job = {"cancel": threading.Event()}
-
-    # 0.2 m at 0.12 m/s; with a long time budget it must stop at the cap.
-    result = asyncio.run(worker._reverse_align(
-        job, 10.0, reverse_speed=0.12, max_distance=0.2,
-        max_duration=10.0, tick=0.01))
-    assert result["reason"] == "distance_reached"
-    assert result["distance_m"] <= 0.2 + 1e-6
-    # Stopped on distance, well before the 10 s time budget (0.2/0.12 ~ 1.7 s).
-    assert result["duration_s"] < 3.0
-    # Reverse commands are negative; a zero-speed stop is appended at release.
-    assert worker.nav.commands and all(v <= 0 for v in worker.nav.commands)
-    assert worker.nav.commands[-1] == 0.0
 
 
 def test_cancel_during_charging_confirmation_is_reported_cancelled(home):
@@ -929,39 +823,6 @@ def test_undock_is_cancellable(home):
     assert cancelled
 
 
-def test_coarse_dock_stays_off_without_cloud_subscription(home):
-    """No point-cloud subscription means coarse docking can never run.
-
-    Integration guard: even if coarse_dock is requested, with no live cloud
-    data the worker must skip _reverse_align entirely (no base motion from an
-    unavailable capability) and let the VMR V-block do the final dock.
-    """
-    import asyncio
-    from rokae.helios_home.vmr_worker import Worker
-
-    worker = object.__new__(Worker)
-    worker.point_cloud = None  # no subscription -> no sensor data
-    worker.sensors = {"point_cloud": None}
-    worker.sensors_lock = threading.Lock()
-    worker.nav = object()  # must never be touched
-    calls = []
-
-    async def fake_reverse_align(*a, **kw):
-        calls.append(1)
-        return {"state": "skipped"}
-
-    worker._reverse_align = fake_reverse_align
-    job = {"cancel": threading.Event(), "handle": None}
-    worker.jobs = {"j": job}
-    worker.jobs_lock = threading.Lock()
-    # Simulate charge with coarse requested but no cloud data available.
-    has_cloud = (worker.point_cloud is not None
-                 and (worker.sensors.get("point_cloud") or {}).get("points", 0) > 0)
-    assert has_cloud is False
-    # The guard in _charge_async uses exactly `has_cloud`; no calls expected.
-    assert calls == []
-
-
 def test_default_config_uses_safe_vslot_dock():
     """Shipped config must use the safe V-slot reverse dock with bounded speeds."""
     import yaml
@@ -973,74 +834,14 @@ def test_default_config_uses_safe_vslot_dock():
     # Safety bounds must be present and slow.
     assert 0 < cfg.get("vslot_slow_speed_mps", 0) < cfg.get("vslot_fast_speed_mps", 0) <= 0.3
     assert 0 < cfg.get("vslot_max_distance_m", 0) <= 1.0
-
-
-def test_point_cloud_callback_is_bounded(home):
-    """SDK callback must stay O(1500), never fit the full 60k-point frame."""
-    plugin, fake, _, _ = home
-    from rokae.helios_home.vmr_worker import Worker
-
-    worker = object.__new__(Worker)
-    worker.sensors = {"point_cloud": None}
-    worker.sensors_lock = threading.Lock()
-    big = [type("P", (), {"x": -0.5 - i * 0.001, "y": 0.3, "z": 0.0})()
-           for i in range(60000)]
-    worker._receive_point_cloud(type("C", (), {
-        "points": big, "timestamp_ns": 1, "location": -1})())
-    with worker.sensors_lock:
-        before = dict(worker.sensors["point_cloud"])
-    # Only O(1) scalars are copied in the callback; no per-point work, no
-    # derived sample list.  Sampling happens lazily in _latest_alignment.
-    assert before["points"] == 60000
-    assert "sample" not in before
-    assert "_frame" in before  # opaque ref, stripped before serialization
-
-
-def test_reverse_align_respects_near_expired_budget():
-    """A near-zero remaining budget must not allow 20 s of extra reversing."""
-    from rokae.helios_home.vmr_worker import Worker
-
-    class Twist:
-        def __init__(self):
-            self.linear = type("L", (), {"x": 0.0})()
-            self.angular = type("A", (), {"z": 0.0})()
-
-    class Nav:
-        def __init__(self):
-            self.commands = []
-
-        def has_nav_dev(self):
-            return True
-
-        async def async_set_third_speed_ctrl(self):
-            return True
-
-        async def async_close_third_speed_ctrl(self):
-            return True
-
-        def Twist(self):
-            return Twist()
-
-        async def async_send_third_expected_speed(self, twist):
-            self.commands.append(twist.linear.x)
-            return True
-
-    worker = object.__new__(Worker)
-    worker.nav = Nav()
-    worker.sensors = {"point_cloud": {"alignment": {
-        "lateral": 0.0, "heading_error": 0.0,
-    }, "received_at": __import__("time").monotonic()}}
-    worker.sensors_lock = threading.Lock()
-    worker._on_dock = lambda: False
-    worker._latest_alignment = lambda max_age_s=0.5: worker.sensors["point_cloud"]["alignment"]
-    job = {"cancel": threading.Event()}
-
-    # Only 0.05 s left but default max_duration is 20 s.
-    result = asyncio.run(worker._reverse_align(
-        job, 0.05, reverse_speed=0.12, max_distance=0.3,
-        max_duration=20.0, tick=0.01))
-    assert result["duration_s"] < 0.5
-    assert len(worker.nav.commands) <= 6
+    # Vision-ranged reverse: 14 seated runs on 2026-12-23 needed 0.98-1.40 m;
+    # the cap is that envelope + 0.1 m and the code clamps it to 1.5 m.
+    assert 1.40 <= cfg["vslot_vision_max_distance_m"] <= 1.5
+    # Commanded fallback bound: commanded/executed measured 1.02-1.35.
+    assert 1.35 <= cfg["vslot_cmd_cap_factor"] <= 1.6
+    # Contact push-in is bounded to a few cm past the first charge_arrive.
+    assert 0 < cfg["vslot_push_min_m"] <= cfg["vslot_push_max_m"] <= 0.04
+    assert 0 <= cfg["vslot_seat_overtravel_m"] <= 0.02
 
 
 def test_vslot_dock_slows_down_and_stops_on_arrival():
@@ -1155,59 +956,6 @@ def test_vslot_dock_never_exceeds_cap():
     assert result["distance_m"] <= 0.1 + 0.02  # cap + estimation slack
     reverse_cmds = [c for c in worker.nav.commands if c < 0]
     assert all(abs(c) <= 0.3 for c in reverse_cmds)  # speed bound
-
-
-def test_reverse_align_fails_when_zero_speed_unconfirmed():
-    """Unconfirmed zero-speed/release must fail the charge, not report done."""
-    from rokae.helios_home.vmr_worker import Worker
-
-    class Twist:
-        def __init__(self):
-            self.linear = type("L", (), {"x": 1.0, "y": 0.0})()
-            self.angular = type("A", (), {"z": 0.0})()
-
-    class Nav:
-        def __init__(self):
-            self.zero_calls = 0
-
-        def has_nav_dev(self):
-            return True
-
-        async def async_set_third_speed_ctrl(self):
-            return True
-
-        async def async_close_third_speed_ctrl(self):
-            return True  # release OK, but zero-speed will fail
-
-        def Twist(self):
-            return Twist()
-
-        async def async_send_third_expected_speed(self, twist):
-            if twist.linear.x == 0.0:
-                self.zero_calls += 1
-            return {"err_code": 9, "err_message": "speed rejected"} if twist.linear.x == 0.0 else True
-
-    worker = object.__new__(Worker)
-    worker.nav = Nav()
-    worker.sensors = {"point_cloud": None}
-    worker.sensors_lock = threading.Lock()
-    worker._latest_alignment = lambda max_age_s=0.5: None  # immediate stop
-    job = {"cancel": threading.Event()}
-    with pytest.raises(RuntimeError, match="stop not confirmed"):
-        asyncio.run(worker._reverse_align(job, 10.0, max_distance=0.3))
-    assert worker.nav.zero_calls >= 3
-
-
-def test_charge_rejects_bad_coarse_distance():
-    from rokae.helios_home.vmr_worker import Worker
-
-    class RobotTask:
-        pass
-
-    worker = object.__new__(Worker)
-    worker.robot_task = RobotTask()
-    with pytest.raises(ValueError, match="coarse_max_distance"):
-        worker.charge({"x": 0, "y": 0, "theta": 0, "coarse_max_distance": 5.0})
 
 
 def test_confirm_cancel_retries_until_stop_confirmed(home):
@@ -1503,10 +1251,11 @@ def _run_dock(sim, timeout=20.0, vision=True, **kw):
     return asyncio.run(w._vslot_dock(job, timeout, **opts))
 
 
-def test_vslot_docks_when_chassis_executes_half_the_commanded_speed():
-    """On-robot regression: near the pile the chassis ran ~50% of the
-    commanded reverse; a 1:1 command bound stopped it ~30 cm short."""
-    sim = SimBase(speed_scale=0.5)
+def test_vslot_docks_when_chassis_executes_less_than_commanded():
+    """On-robot the chassis executes 74-98 % of the commanded reverse
+    (commanded/executed 1.02-1.35 over 16 runs); a 1:1 command bound would
+    stop it short, the measured 1.5 factor must not."""
+    sim = SimBase(speed_scale=0.72)
     start_x = sim.x
     r = _run_dock(sim)
     assert r["docked"] is True, r
@@ -2110,8 +1859,20 @@ def test_missed_vslot_dock_does_not_start_vmr_charge_task():
     assert started == []
 
 
+def _load_probe():
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).parents[1] / "scripts/rokae_helios_chassis_probe.py"
+    if not path.is_file():
+        pytest.skip("development script not present (driver image)")
+    spec = importlib.util.spec_from_file_location("rokae_helios_chassis_probe", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def test_chassis_probe_refuses_without_confirm(monkeypatch, capsys):
-    from rokae.helios_home import chassis_probe as cp
+    cp = _load_probe()
     monkeypatch.setattr("sys.argv", ["chassis_probe"])
     assert cp.main() == 1
     assert "--confirm" in capsys.readouterr().out
@@ -2119,7 +1880,7 @@ def test_chassis_probe_refuses_without_confirm(monkeypatch, capsys):
 
 def test_chassis_probe_analysis_measures_latency_speed_and_coast():
     import math as _m
-    from rokae.helios_home import chassis_probe as cp
+    cp = _load_probe()
     samples, x = [], 0.0
     for i in range(80):
         t = i * 0.05
@@ -2241,23 +2002,160 @@ def test_stall_window_allows_slow_chassis_start():
     assert not any(h["outcome"] == "stalled" for h in r["history"])
 
 
-def test_docked_vslot_skips_vmr_charge_task():
+def _charge_worker(task_result=1, task_raises=False):
     from rokae.helios_home.vmr_worker import Worker
 
     w = object.__new__(Worker)
     w.nav = object()
     w.jobs_lock = threading.Lock()
     w.jobs = {"j": {"cancel": threading.Event()}}
-    started = []
-    w.robot_task = SimpleNamespace(async_charge_task=lambda pose: started.append(pose))
+    calls = []
+
+    async def run():
+        if task_raises:
+            raise RuntimeError("boom")
+        return {"err_code": 0, "result": task_result}
+
+    def charge_task(pose):
+        calls.append(("task", pose.x, pose.y, pose.theta))
+        return _Fut(run)
+
+    def relay(on):
+        calls.append(("relay", on))
+        return True
+
+    w.robot_task = SimpleNamespace(async_charge_task=charge_task, charge_relay=relay,
+                                   RobotPose=lambda: SimpleNamespace(x=0, y=0, theta=0))
+    w._odom_pose = lambda: (1.0, 2.0, 0.5)
 
     async def ok(job, budget, **kw):
         return {"state": "docked", "docked": True, "reason": "on_dock"}
 
     w._vslot_dock = ok
-    res = asyncio.run(w._charge_async("j", SimpleNamespace(x=0, y=0, theta=0), 5.0,
+    return w, calls
+
+
+def test_seated_dock_turns_charging_on_and_ignores_task_code():
+    """Seated: relay on, then the VMR charge task at the CURRENT pose as a
+    trigger; its result=1 (seen on the robot) does not fail the dock."""
+    w, calls = _charge_worker(task_result=1)
+    res = asyncio.run(w._charge_async("j", SimpleNamespace(x=9, y=9, theta=0), 5.0,
                                       navigate=False, dock_opts={"align": False}))
-    assert started == [] and res["charge_task"] == "skipped_on_dock"
+    assert calls[0] == ("relay", True)
+    assert calls[1] == ("task", 1.0, 2.0, 0.5)
+    assert res["coarse_dock"]["docked"] is True
+    assert "result=1" in res["charge_task"]
+
+
+def test_seated_dock_can_skip_charge_task():
+    w, calls = _charge_worker()
+    res = asyncio.run(w._charge_async("j", SimpleNamespace(x=0, y=0, theta=0), 5.0,
+                                      navigate=False,
+                                      dock_opts={"align": False,
+                                                 "charge_task_when_docked": False}))
+    assert [c[0] for c in calls] == ["relay"] and res["charge_task"] == "skipped_on_dock"
+
+
+class SpringSim(SimBase):
+    """charge_arrive closes ``early`` before the seat (spring contacts);
+    current flows only when pressed to within ``press`` of the seat."""
+
+    def __init__(self, early=0.02, press=0.006, **kw):
+        super().__init__(**kw)
+        self.early, self.press = early, press
+
+    def step(self):
+        import math as _m
+        now = self._t.monotonic()
+        super().step()
+        aligned = abs(self.y) <= self.seat_tol and abs(_m.degrees(self.yaw)) <= 2.0
+        if aligned and self.x <= self.seat_x + self.early and self.seated_at is None:
+            self.seated_at = now
+
+    def charging(self):
+        return self.x <= self.seat_x + self.press
+
+
+def test_push_in_seats_spring_contacts_after_charge_arrive():
+    """On-robot: stopping at the first charge_arrive left the contacts
+    without current (8 of 8).  Push on to the measured seat, bounded."""
+    sim = SpringSim(x=1.35, early=0.02, press=0.006)
+    start = sim.x
+    r = _run_dock(sim, seat_overtravel_m=0.015, push_min_m=0.012, push_max_m=0.035,
+                  push_speed=0.03, seat_apex_x=-0.75, vision_max_distance=1.5)
+    assert r["docked"] is True, r
+    assert sim.charging(), sim.x
+    # never more than push_max past the first contact
+    assert start - sim.min_x <= (start - (sim.seat_x + 0.02)) + 0.035 + 0.003
+
+
+def test_push_in_stops_when_pressed_home():
+    """Block reached before the push target: stop on no-progress."""
+    sim = SpringSim(x=1.2, early=0.005, press=0.0)
+    r = _run_dock(sim, seat_overtravel_m=0.015, push_min_m=0.012, push_max_m=0.035,
+                  push_speed=0.03, seat_apex_x=-0.75, vision_max_distance=1.5)
+    assert r["docked"] is True
+    assert sim.min_x >= sim.seat_x - 1e-9
+
+
+def test_nav_step_reports_step_error_not_rebind():
+    from rokae.helios_home.vmr_worker import Worker
+
+    class Nav:
+        def __init__(self):
+            self.binds = 0
+
+        async def async_close_third_speed_ctrl(self):
+            return True
+
+        async def async_set_third_speed_ctrl(self):
+            self.binds += 1
+            return False                       # re-bind fails
+
+        def async_RotateInPlace(self, deg):
+            raise RuntimeError("rotate rejected")
+
+    w = object.__new__(Worker)
+    w.nav = Nav()
+    w.jobs_lock = threading.Lock()
+    job = {"cancel": threading.Event()}
+    import time as _t
+    err = asyncio.run(w._nav_step(job, _t.monotonic() + 5, "rotate", 3.0))
+    assert "rotate rejected" in err and w.nav.binds == 1
+
+    async def ok_rotate(*a):
+        return 0
+    w.nav.async_RotateInPlace = lambda deg: _Fut(ok_rotate)
+    err = asyncio.run(w._nav_step(job, _t.monotonic() + 5, "rotate", 3.0))
+    assert "re-bind" in err
+
+
+def test_charge_confirmation_fails_closed_without_charger(tmp_path, monkeypatch):
+    fake = FakeClient()
+    monkeypatch.setattr(card, "VmrClient", lambda config: fake)
+    received, done = [], threading.Event()
+
+    def notify(action_id, status, result):
+        received.append((action_id, status, result))
+        done.set()
+
+    plugin = card.HomeCard({"db_path": str(tmp_path / "d.db"), "charge_timeout_s": 60},
+                           notify=notify, charger=None)
+    plugin.start()
+    try:
+        plugin.dispatch("register_dock", {"name": "main"})
+        plugin.dispatch("go_home", {"name": "main", "confirm_move": True, "timeout": 60})
+        assert done.wait(5)
+        assert received[-1][1] == "error" and "charger" in received[-1][2]["error"]
+    finally:
+        plugin.stop()
+
+
+def test_legacy_cloud_dock_is_rejected():
+    from rokae.helios_home.vmr_worker import Worker
+    w = object.__new__(Worker)
+    with pytest.raises(ValueError, match="vslot"):
+        w.charge({"x": 0, "y": 0, "theta": 0, "dock_method": "cloud"})
 
 
 def test_on_dock_without_current_reports_unpowered_pile(home):
@@ -2276,7 +2174,6 @@ def test_default_config_reads_negative_charging_current():
     from pathlib import Path
     cfg = yaml.safe_load(Path("rokae/helios_home/config.yaml").read_text())
     assert cfg["charging_current_negative"] is True
-    assert cfg["vslot_seat_overtravel_m"] <= 0.0
     assert cfg["vslot_align_mode"] == "step"
 
 

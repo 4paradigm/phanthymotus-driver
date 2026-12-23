@@ -343,12 +343,41 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
     return Handler
 
 
+def pinned_core_context(ca_cert: str):
+    """TLS context that verifies Agent Core against a pinned CA file.
+
+    Returns ``(url, context)``.  Refuses a plaintext ``AGENT_CORE_URL``: with a
+    pinned CA configured, http:// would silently send driver traffic in the
+    clear and make the context a no-op.
+    """
+    import ssl
+    from urllib.parse import urlsplit
+
+    if not ca_cert:
+        raise RuntimeError("AGENT_CORE_CA_CERT is required for a CA-pinned Core connection")
+    url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+    parts = urlsplit(url)
+    if parts.scheme.lower() != "https" or not parts.netloc:
+        raise RuntimeError(
+            "AGENT_CORE_URL must be an https:// URL (got "
+            f"{parts.scheme or 'no-scheme'}://{parts.netloc or 'no-host'})")
+    return url, ssl.create_default_context(cafile=ca_cert)
+
+
 def start_registration(
     port: int,
     config: dict,
     driver_id: str,
     advertise_host: str = "localhost",
+    ca_cert: str | None = None,
 ) -> None:
+    """Register with Agent Core and keep re-announcing.
+
+    Without ``ca_cert`` the local self-signed Core is accepted unverified (the
+    historical behaviour of every driver).  With ``ca_cert`` the Core
+    certificate and hostname are verified against that CA and plaintext URLs
+    are refused (fail closed).
+    """
     import ssl
     import time
     import urllib.request
@@ -361,9 +390,12 @@ def start_registration(
         "transport": "http",
         "category": "driver",
     }).encode()
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    if ca_cert is not None:
+        url, context = pinned_core_context(ca_cert)
+    else:
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
 
     def loop():
         announced = False

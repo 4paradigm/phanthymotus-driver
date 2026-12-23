@@ -64,70 +64,46 @@ Calibration: seat the base on the dock by hand and read `dock_vision.apex_y`,
 `vslot_angle_ref` and `vslot_seat_apex_x`.  With `vslot_seat_apex_x` set, the
 measured range to the block also governs speed and hard-stops overtravel.
 
-**Dock moved by hand (tens of cm).**  `go_home` navigates to a staging pose
-`nav_standoff_m` in front of the stored dock, so a moved dock is approached
-head-on and stays in the camera view.  The recognition ROI covers about
-±0.35 m sideways, ±0.3 m along the axis and ±10° (replayed on the 183 recorded
-frames of 2026-12-23: all fitted, no detections with the block cut out).  With
-`vslot_seat_apex_x` calibrated, the measured range to the block -- not the
-blind `vslot_max_distance_m` -- decides how far to reverse, bounded by
-`vslot_vision_max_distance_m`; a dock pushed away is reached, one pushed closer
-is not rammed.  Alignment allows `vslot_align_timeout_s` for a 0.3 m strafe and
-stops for good (`align_no_response`) if commanded motion does not change the
-measured error within `vslot_align_response_s` (chassis not executing, or
-frozen vision).  After a vision-ranged, confirmed dock the seated pose is stored
-as the dock (`dock_relearn`, bounded by `dock_relearn_max_m`), so the next
-`go_home` stages in front of where the dock really is.
+**Dock moved by hand.**  `go_home` navigates to a staging pose
+`nav_standoff_m` in front of the stored dock.  The recognition ROI covers about
+±0.35 m sideways, ±0.3 m along the axis and ±10°.  With `vslot_seat_apex_x`
+calibrated, the measured range to the block decides how far to reverse,
+bounded by `vslot_vision_max_distance_m`.  After a vision-ranged dock the
+seated pose is stored as the dock (`dock_relearn`, bounded by
+`dock_relearn_max_m`).
 
-Before aligning (and before/after a back-off) the base is commanded to zero
-until localization shows it still (`vslot_settle_s`): on the robot it kept
-reversing ~0.12 m for up to ~1 s after the command changed.  Divergence is
-judged only once the base answers the alignment commands
-(`vslot_diverge_grace_s`).  A missed V-slot dock ends the action with its real
-reason; the VMR charge task is not started (`vslot_charge_on_miss: false`).
+**Alignment** (`vslot_align_mode: step`).  The base is stopped until
+localization shows it still, the dock is measured from frames captured on the
+still base, then the base rotates in place (`RotateInPlace`) and strafes
+(`moveRelative`, +/-90 deg) by the measured errors with VMR's closed loop, and
+measures again.  Step sizes subtract the measured actuator bias.  A strafe that
+localization shows going away from the dock axis stops the dock
+(`align_diverging`); when the step budget is used up, errors within the insert
+abort tolerance go on to the insert.
 
-**Step alignment** (`vslot_align_mode: step`, default).  The chassis answers
-raw speed commands with 0.4-2 s dead time, coasts ~1 s and ignores small or
-short commands in some directions (chassis probe), so a 20 Hz servo overshoots
-or stalls.  The base now measures while still, rotates in place
-(`RotateInPlace`) and strafes (`moveRelative`, direction +/-90 deg) by the
-measured errors with VMR's own closed loop, stops, and measures again (up to
-`vslot_max_align_steps`).  A step that makes the error clearly worse stops the
-dock (`align_diverging`); the first strafe is capped at 0.15 m.
+**Seat.**  The first `charge_arrive` closes 1.2-2.4 cm before the calibrated
+seat (spring contacts).  The base keeps reversing slowly to the measured seat
+(`vslot_seat_overtravel_m`), at least `vslot_push_min_m` and at most
+`vslot_push_max_m` past the first contact, and stops early when pressed home.
+Reaching the seat without `charge_arrive` ends the dock with
+`at_seat_no_contact` (pile off or contacts open), with no retry.  When seated,
+the charging relay is switched on and the VMR charge task is issued at the
+current pose as a trigger; its result code does not decide success -- the card
+confirms charging from the measured current (`charging_current_negative: true`
+on this chassis).  A missed dock ends with its real reason and does not start
+the charge task.
 
-Step sizing is calibrated on the robot: `moveRelative` runs ~1.5 cm long,
-`RotateInPlace` ~0.7 deg long, and rotations under ~2.4 deg are unreliable, so
-the bias is subtracted (lateral bias re-estimated from localization after each
-strafe), small rotations use a 2.5 deg minimum, the target is 1.5 cm / 1.5 deg,
-and only a strafe that localization shows going the wrong way stops the dock.
-Every measurement uses only frames captured on the still base after the step.
-When the step budget is used up, errors within the insert abort tolerance go
-on to the insert.
+Every dock run is logged to `dock_trace_dir`
+(`/var/lib/helios-home/traces/dock-<time>.jsonl`, newest 40 kept); the action
+result names the file.  On-robot measurements behind the configuration are in
+[VALIDATION.md](VALIDATION.md).  `scripts/rokae_helios_chassis_probe.py`
+measures the chassis response; it is a supervised development tool and is not
+part of the image.
 
-**Seat safety.**  With the seat calibrated, reversing ends at the measured seat
-(`vslot_seat_overtravel_m: 0`; on the robot contacts closed ~1.3 cm before it
-thanks to the springs).  Arriving there without `charge_arrive` ends the dock
-for good with `at_seat_no_contact` (pile off or contacts open) -- it never
-pushes on or retries.  After `charge_arrive` the VMR charge task is not
-started (`vslot_charge_task_when_docked: false`); success is confirmed from
-the charger current (`charging_current_negative: true` on this chassis), and
-"seated but no current" is reported as an unpowered pile.
-
-Every dock run is logged to `dock_trace_dir` (default
-`/var/lib/helios-home/traces/dock-<time>.jsonl`, newest 40 kept): each speed
-command with phase, localization pose, dock features and errors, settle
-results and attempt outcomes.  The action result names the file.
-
-`chassis_probe.py` measures the chassis response (latency, executed speed and
-sign, coasting, reverse-to-strafe transition) with the same speed interface.
-It moves the base a few cm per axis; run it only supervised, see its docstring.
-
-Perception timing: the SDK queues every 15 Hz frame while the plain-Python fit
-runs at ~4 Hz.  Frames whose queue delay exceeds 0.35 s are dropped unfitted, so
-the fit is always current (previously the backlog grew to several seconds and the
-"latest" fit showed the dock where it was seconds earlier).  Each detection
-carries its SDK capture stamp and is matched to the localization pose with the
-same stamp.  The worker restarts the perception process if it exits.
+Perception timing: the SDK queues every rear cloud while the plain-Python fit
+runs at ~4 Hz; the perception process restarts its subscription when the queue
+delay passes 2 s or no cloud arrives for 4 s.  Each detection carries its SDK
+capture stamp and is matched to the localization pose with the same stamp.
 
 Auto re-dock (`auto_redock`, default off): after a successful dock the card
 watches `charge_arrive`.  If the base leaves the dock, stays within
@@ -158,10 +134,11 @@ full runtime. `charger` publishes on `/rokae_helios/state/charger`.
 default, `charge_arrive`/on-dock confirmation. Set `require_on_dock: false` only
 if the installed pile does not report that signal.
 
-Registration uses a driver-local CA-pinned helper (`registration.py`) and verifies
-the Core certificate hostname. The service maps `phanthy-motus` to loopback and
-uses `https://phanthy-motus:15678`, matching the supplied certificate CN. The
-shared `common/vendor_runtime.py` remains unchanged.
+Registration and ACP completion use the shared helpers
+(`common.vendor_runtime.start_registration`, `common.snapshot_archive.acp_notify`)
+with their CA-pinned option (`ca_cert`): the Core certificate and hostname are
+verified and plaintext URLs are refused.  The service maps `phanthy-motus` to
+loopback and uses `https://phanthy-motus:15678`, matching the certificate CN.
 
-This revision does not move the robot during build or tests; motion must be
-validated on a cleared floor with a physical e-stop.
+Build and unit tests do not move the robot.  Motion was validated on the robot
+with a physical e-stop; see [VALIDATION.md](VALIDATION.md).

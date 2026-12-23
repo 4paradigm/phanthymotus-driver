@@ -23,11 +23,10 @@ nav_standoff_m: 0.45          # 导航停在存储桩位前方此距离（米）
 dock_relearn: true            # 视觉测距入桩并确认充电后，把贴桩位姿写回桩位（跟随人为挪桩）
 dock_relearn_max_m: 0.8       # 重学桩位最大偏移（米），超过不写回
 # 最后对接方式：vslot = 低速直线倒车贴桩，靠桩上的 V 型槽机械导向。
-# 不订阅点云（避免 C++ 回调抢占 worker RPC 线程导致 snapshot 超时）。
+# 感知在独立进程 dock_vision 中运行（避免 C++ 回调抢占 worker RPC 线程）。
 # 倒车逐帧实时决策：到位信号(charge_arrive/电流)即停，距离仅为安全上限。
-dock_method: vslot            # vslot | cloud（cloud 为旧点云纠偏，默认不用）
+dock_method: vslot            # 唯一支持的对接方式：V 型块视觉对准 + 入桩
 coarse_dock: true             # 启用最后对接（vslot 阶段）
-coarse_max_distance_m: 0.3    # 仅 cloud 模式使用
 # V 型槽对接安全参数（用户可调；桩前 30-50cm 开始，最后减速）
 vslot_max_distance_m: 0.6     # 盲倒车安全上限（米，无视觉测距时）；到位信号会提前停
 vslot_fast_speed_mps: 0.15    # 离桩较远时的倒车速度（米/秒）
@@ -42,16 +41,19 @@ vslot_align_from_m: 0.50      # 距安全上限剩余小于此值开始对准（
 vslot_y_ref: -0.0388          # 对准基准：V槽顶点横向 apex_y（米，实测）
 vslot_angle_ref: 92.1         # 对准基准：角平分线角 bis（度，实测）
 vslot_seat_apex_x: -0.7383    # 贴桩时实测 apex_x（米）；用于视觉测距决定倒车距离、限速和防过冲
-vslot_vision_max_distance_m: 1.3  # 视觉测距入桩的绝对倒车上限（米）；1.0 时桩挪远后差约 5 cm 就被截停（07:34 日志）
+vslot_vision_max_distance_m: 1.5  # 视觉测距入桩的绝对倒车上限（米）。依据：2026-12-23 共 14 次视觉测距入桩，实测贴桩所需倒车 0.98–1.40 m（桩被挪远至约 0.4 m），1.5 = 实测最大 + 0.1；代码硬上限 1.5
 vslot_at_seat_m: 0.03         # 到达视觉贴桩点（剩余 < 此值）仍无 charge_arrive → 判桩未上电/触点不通，停止不再重试
-vslot_charge_task_when_docked: false  # charge_arrive 后不再下发 VMR 充电任务（实测返回 result=1 把成功变失败）
+vslot_charge_task_when_docked: true   # 贴桩后先开继电器，再下发 VMR 充电任务触发充电；其返回码不决定成败，由充电电流确认。实测不下发时 8 次贴桩均无电流
+vslot_push_min_m: 0.012       # 首次 charge_arrive 后至少再压入（米）；实测 charge_arrive 比贴桩基准早 1.2–2.4 cm（弹簧触点）
+vslot_push_max_m: 0.035       # 首次 charge_arrive 后最多再压入（米），硬上限；顶死（1.5 s 不动）提前停
+vslot_push_speed_mps: 0.03    # 压入速度（米/秒）
 vslot_align_mode: step        # step: 静止测量→VMR 闭环原地转/定距平移→停稳再测；servo: 旧的 20Hz 速度伺服
 vslot_step_lateral_sign: 1    # step 模式横移方向（moveRelative 方向角 +90°=左，实测确认）；首步限 15 cm；定位显示反向移动才判发散停止
 vslot_max_align_steps: 8      # step 模式最多测量-移动轮数；用完后误差在 abort 容差内（3cm/3°）也进桩，由 V 槽+入桩伺服收尾
 vslot_step_lat_tol_m: 0.015   # step 模式对准目标 横向（米）；实测 moveRelative 比指令多走约 1.5 cm，再小会来回过冲
 vslot_step_ang_tol_deg: 1.5   # step 模式对准目标 角度（度）；实测 < 2.4° 的原地转不执行或转到约 3.7°
 vslot_stall_start_s: 3.0      # 从静止起步的倒车段额外容忍时间（秒），底盘起步延迟可达 2 s
-vslot_seat_overtravel_m: 0.0  # 视觉测距入桩的最远停止点 = 贴桩基准 + 此值（米）。实测上电点在基准前约 1.3 cm（弹簧），故不再超出基准
+vslot_seat_overtravel_m: 0.015  # 视觉测距入桩的最远停止点 = 贴桩基准 + 此值（米）；压入也以此为目标。实测 charge_arrive 在基准前 1.2–2.4 cm、停在 arrive 处 8 次均未上电；到此仍无 arrive 判桩未上电，停止不重试
 vslot_decouple: true          # 横向误差用"车体到桩轴线的距离"，与朝向解耦（全向底盘）
 vslot_k_lat: 0.0              # 横向偏差→yaw（差速底盘用；全向底盘用 linear.y，置 0 解耦）
 vslot_k_ang: 0.02             # 角度纠偏增益（bis偏差→yaw，度→rad/s）
@@ -70,7 +72,7 @@ vslot_fine_ang_tol_deg: 0.8   # 细容差 角度（度）
 vslot_pre_align: true
 vslot_align_timeout_s: 60.0   # 原地对准超时（秒）；step 模式每轮（测量+转+移+停稳）约 6-9 s；超时算本次失败→退出重来
 vslot_align_response_s: 3.0   # 对准指令发出后此时间内视觉误差不变 → 底盘不执行或视觉冻结，停止不重试
-vslot_max_align_shift_m: 0.5  # 单次原地对准最大位移（米），超过即停
+vslot_max_align_shift_m: 0.6  # 单次原地对准最大位移（米），超过即停。依据：挪桩包络横向 ±0.35 m + 分步过冲约 0.05 m×步；0.5 时桩横移 0.47 m 被截停（09:27）
 vslot_settle_s: 2.5           # 对准/回退前先发零速并等车真正停稳的最长时间（秒）；实测倒车后会再滑行约 1 s
 vslot_diverge_grace_s: 1.5    # 对准开始后此时间内不判发散（底盘响应新指令约有 1 s 延迟）
 vslot_charge_on_miss: false   # V 槽入桩失败时是否仍下发 VMR 充电任务（false：直接报真实失败原因）
@@ -92,7 +94,7 @@ vslot_abort_ang_tol_deg: 3.0  # 入桩中角度偏差持续超此值 → 本次�
 vslot_bad_duration_s: 0.5     # 偏差持续多久才判失败（秒）
 vslot_commit_m: 0.06          # 最后这段已进 V 槽，不再因偏差中止
 vslot_seat_wait_s: 1.5        # 到上限后等 charge_arrive 的时间（秒），防止慢信号导致反复顶桩
-vslot_cmd_cap_factor: 2.0     # 定位正常时，指令累计倒车上限 = 上限×此值（底盘近桩会自动减速，实测只走一半）
+vslot_cmd_cap_factor: 1.5     # 定位正常时，指令累计倒车上限 = 上限×此值。依据：2026-12-23 十六次实测 指令/实走 = 1.02–1.35（含一次卡住重试）
 vslot_stall_s: 2.0            # 发倒车指令但定位不动超过此时间 → 判卡住（人/障碍）
 # 掉桩自动回充：成功充电后被人推离桩、静止一段时间，自动重新回桩（会主动运动，默认关）
 auto_redock: false

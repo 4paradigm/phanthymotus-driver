@@ -30,8 +30,10 @@ def _optional_module(name):
 
 def _task_error(result, label):
     """Map an SDK task result to an error string, or None when it succeeded."""
-    if result is None:
+    if result is None or result is True:
         return None
+    if result is False:
+        return f"{label} rejected"
     if isinstance(result, dict):
         err_code = result.get("err_code")
         err_message = result.get("err_message") or ""
@@ -158,14 +160,15 @@ _VSLOT_OPTS = (
     "max_lateral_speed", "fine_from_m", "coarse_lat_tol_m", "coarse_ang_tol_deg",
     "fine_lat_tol_m", "fine_ang_tol_deg", "lateral_sign", "yaw_sign",
     "max_attempts", "backoff_m", "abort_lat_tol_m", "abort_ang_tol_deg",
-    "bad_duration_s", "commit_m", "seat_wait_s", "stall_s", "stall_min_progress_m",
+    "bad_duration_s", "commit_m", "seat_wait_s", "stall_s",
     "pre_align", "align_timeout_s", "align_hold_s", "align_min_lateral_speed",
     "align_min_yaw_rate", "diverge_lat_m", "diverge_ang_deg", "require_vision",
     "vision_wait_s", "seat_apex_x", "seat_overtravel_m", "cmd_cap_factor",
     "align_lat_tol_m", "align_ang_tol_deg", "decouple", "vision_max_distance",
-    "align_response_s", "max_align_shift_m", "settle_s", "settle_still_m",
+    "align_response_s", "max_align_shift_m", "settle_s",
     "diverge_grace_s", "align_mode", "step_lateral_sign", "max_align_steps",
     "stall_start_s", "at_seat_m", "step_lat_tol", "step_ang_tol",
+    "push_min_m", "push_max_m", "push_speed",
 )
 # Options used by _charge_async only (not passed to _vslot_dock).
 _CHARGE_OPTS = ("charge_on_miss", "charge_task_when_docked", "nav_standoff")
@@ -264,80 +267,7 @@ class Worker:
         # On this VMR SDK those callbacks are delivered from C++ threads; even
         # an O(1) Python callback starves the worker's RPC thread and makes
         # every snapshot time out (reproduced on-robot: 0.3s -> 5s timeout).
-        # Coarse point-cloud docking is therefore disabled; the VMR
-        # async_charge_task V-block performs the final dock itself.
-
-    def _receive_point_cloud(self, cloud):
-        """Zero-copy SDK callback: never touch per-point attributes here.
-
-        The SDK calls this at frame rate from a C++ thread while holding the
-        GIL.  Any per-point Python work (list comprehension, attribute access,
-        fitting) steals GIL from the HTTP/RPC threads and makes the whole
-        driver unresponsive.  Store only the opaque frame reference + scalars;
-        all sampling/fitting happens lazily in _latest_alignment, on demand,
-        off the SDK callback thread and throttled to ~10 Hz.
-        """
-        try:
-            points = getattr(cloud, "points", None)
-            reading = {
-                "_frame": cloud,  # opaque; consumed synchronously by alignment
-                "points": len(points) if points is not None else 0,
-                "timestamp_ns": _jsonable(getattr(cloud, "timestamp_ns", None)),
-                "received_at": time.monotonic(),
-                "rear": getattr(cloud, "location", None) in (None, -1),
-            }
-        except Exception:
-            return
-        with self.sensors_lock:
-            self.sensors["point_cloud"] = reading
-            self.sensors["received_at"] = time.monotonic()
-
-    def _latest_alignment(self, max_age_s=0.5, min_interval_s=0.1):
-        from . import dock_align
-        with self.sensors_lock:
-            value = dict(self.sensors.get("point_cloud") or {})
-        age = (time.monotonic() - value.get("received_at", 0)
-               if value.get("received_at") else 999)
-        if age > max_age_s:
-            return None
-        now = time.monotonic()
-        # Throttle fitting to ~10 Hz and cache per frame.
-        cached = getattr(self, "_align_cache", None)
-        stamp = value.get("timestamp_ns")
-        if cached and cached[0] == stamp and now - cached[2] < min_interval_s:
-            return cached[1]
-        cloud = value.get("_frame")
-        points = getattr(cloud, "points", None) if cloud is not None else None
-        if not value.get("rear") or not points:
-            return None
-        try:
-            stride = max(1, len(points) // 1500)
-            sample = [(p.x, p.y, p.z) for p in points[::stride]
-                      if _finite(p.x, p.y, p.z)]
-        except Exception:
-            return None
-        if not sample:
-            return None
-        alignment = dock_align.estimate_alignment(sample)
-        self._align_cache = (stamp, alignment, now)
-        return alignment
-
-    def _receive_obstacle(self, info):
-        try:
-            reading = {
-                "is_blocked": bool(getattr(info, "is_blocked", False)),
-                "is_slowed_down": bool(getattr(info, "is_slowed_down", False)),
-                "nearest_obstacle": [
-                    _jsonable(getattr(info, "nearest_obstacle_x", None)),
-                    _jsonable(getattr(info, "nearest_obstacle_y", None)),
-                ],
-                "blocked_reason": _jsonable(getattr(info, "blocked_reason", None)),
-                "received_at": time.monotonic(),
-            }
-        except Exception:
-            return
-        with self.sensors_lock:
-            self.sensors["obstacle"] = reading
+        # Perception runs in its own process (dock_vision).
 
     def capabilities(self):
         """Report optional VMR modules so callers know what docking/avoidance exists."""
@@ -535,10 +465,9 @@ class Worker:
         return applied
 
     def charge(self, args):
+        if str(args.get("dock_method", "vslot")) != "vslot":
+            raise ValueError("dock_method must be 'vslot' (the legacy cloud dock was removed)")
         x, y, theta = args.get("x"), args.get("y"), args.get("theta")
-        coarse_max_distance = float(args.get("coarse_max_distance", 0.3))
-        if not _finite(coarse_max_distance) or not 0.01 <= coarse_max_distance <= 1.0:
-            raise ValueError("coarse_max_distance must be between 0.01 and 1.0 m")
         if not _finite(x, y, theta):
             raise ValueError("charge pose must contain finite x, y and theta")
         dock_type = args.get("dock_type")
@@ -567,7 +496,7 @@ class Worker:
                                  "done": threading.Event()}
         threading.Thread(target=self._run_charge,
                          args=(job_id, pose, timeout, approach, avoidance, coarse_dock,
-                               coarse_max_distance, dock_method, dock_opts, navigate),
+                               dock_method, dock_opts, navigate),
                          name="helios-home-charge", daemon=True).start()
         return {"job_id": job_id, "accepted": True, "avoidance": avoidance,
                 "dock_method": dock_method, "navigate": navigate}
@@ -596,98 +525,6 @@ class Worker:
         if error:
             raise RuntimeError(error)
         return result
-
-    async def _reverse_align(self, job, timeout, reverse_speed=0.12,
-                             max_distance=0.3, max_duration=20.0, tick=0.05):
-        # `timeout` is the remaining share of the caller's total budget; never
-        # run longer than it even if the caller passes a large max_duration.
-        max_duration = max(0.0, min(max_duration, timeout))
-        """Last-N-cm closed-loop reverse, correcting from the rear point cloud.
-
-        Uses SDK third-party speed control (~20 Hz) so the chassis keeps its own
-        obstacle stopping active.  Hard-bounded by travelled distance so the
-        base can never reverse past the dock; on_dock/charge confirmation also
-        stops it.  The chassis then performs the final V-block dock.
-        """
-        from . import dock_align
-        nav = self.nav
-        if not getattr(nav, "has_nav_dev", lambda: True)():
-            return {"state": "skipped", "reason": "nav device unavailable"}
-        bound = await nav.async_set_third_speed_ctrl()
-        result = _task_error(bound, "VMR speed-control bind")
-        if result:
-            return {"state": "skipped", "reason": result}
-        started = time.monotonic()
-        last = started
-        travelled = 0.0
-        corrections = 0
-        reason = "corridor_lost"
-        stop_confirmed = False
-        release_confirmed = False
-        try:
-            while time.monotonic() - started < max_duration:
-                if job["cancel"].is_set():
-                    reason = "cancelled"
-                    break
-                # Hard distance bound: integrate commanded speed over elapsed
-                # time so we never reverse further than max_distance.
-                if travelled >= max_distance:
-                    reason = "distance_reached"
-                    break
-                if self._on_dock():
-                    reason = "on_dock"
-                    break
-                alignment = self._latest_alignment()
-                if alignment is None:
-                    reason = "corridor_lost"
-                    break
-                # Predict this tick's travel before commanding it, so the hard
-                # cap is never exceeded (not even by one tick of overshoot).
-                if travelled + abs(reverse_speed) * tick > max_distance:
-                    reason = "distance_reached"
-                    break
-                omega = dock_align.reverse_correction(alignment)
-                twist = nav.Twist()
-                twist.linear.x = -abs(reverse_speed)
-                twist.angular.z = omega
-                sent = await nav.async_send_third_expected_speed(twist)
-                if _task_error(sent, "VMR speed command"):
-                    reason = "speed_command_rejected"
-                    break
-                corrections += 1
-                await asyncio.sleep(tick)
-                now = time.monotonic()
-                travelled += abs(reverse_speed) * (now - last)
-                last = now
-        finally:
-            # Order matters: command zero speed and confirm before releasing SDK
-            # control.  Otherwise the chassis may keep executing the last
-            # reverse velocity after we hand control back (safety issue).
-            try:
-                zero = nav.Twist()
-                zero.linear.x = 0.0
-                zero.linear.y = 0.0
-                zero.angular.z = 0.0
-                for _ in range(3):
-                    if not _task_error(await nav.async_send_third_expected_speed(zero),
-                                       "VMR zero-speed"):
-                        stop_confirmed = True
-                        break
-                    await asyncio.sleep(0.05)
-            except Exception:
-                stop_confirmed = False
-            try:
-                closed = await nav.async_close_third_speed_ctrl()
-                release_confirmed = not _task_error(closed, "VMR release speed ctrl")
-            except Exception:
-                release_confirmed = False
-        if not (stop_confirmed and release_confirmed):
-            raise RuntimeError(
-                "VMR coarse reverse stop not confirmed "
-                f"(zero={stop_confirmed}, release={release_confirmed})")
-        return {"state": "completed", "corrections": corrections,
-                "distance_m": round(travelled, 3), "reason": reason,
-                "duration_s": round(time.monotonic() - started, 2)}
 
     def _on_dock(self):
         """True when VMR reports charge-arrive (best-effort stop signal)."""
@@ -905,14 +742,15 @@ class Worker:
                           diverge_lat_m=0.015, diverge_ang_deg=3.0,
                           require_vision=False, vision_wait_s=1.5,
                           seat_apex_x=None, seat_overtravel_m=0.02,
-                          odom_disagree_m=0.10, cmd_cap_factor=2.0,
+                          odom_disagree_m=0.10, cmd_cap_factor=1.5,
                           align_lat_tol_m=None, align_ang_tol_deg=None,
                           decouple=True, vision_max_distance=None,
                           align_response_s=3.0, max_align_shift_m=0.5,
                           settle_s=2.5, settle_still_m=0.004, diverge_grace_s=1.5,
                           align_mode="step", step_lateral_sign=1.0, max_align_steps=6,
                           stall_start_s=3.0, at_seat_m=0.03,
-                          step_lat_tol=0.015, step_ang_tol=1.5):
+                          step_lat_tol=0.015, step_ang_tol=1.5,
+                          push_min_m=0.012, push_max_m=0.035, push_speed=0.03):
         """Final-metre dock into the V block: align, insert, seat, retry.
 
         Position is tracked ABSOLUTELY along the docking axis for the whole
@@ -989,7 +827,7 @@ class Worker:
         max_attempts = max(1, min(int(max_attempts), 5))
         backoff_m = max(0.0, min(float(backoff_m), 0.4))
         commit_m = max(0.0, float(commit_m))
-        cmd_cap_factor = max(1.0, min(float(cmd_cap_factor), 3.0))
+        cmd_cap_factor = max(1.0, min(float(cmd_cap_factor), 2.0))
         seat_apex_x = float(seat_apex_x) if _finite(seat_apex_x) else None
         vision_max_distance = (max(max_distance, min(float(vision_max_distance), 1.5))
                                if _finite(vision_max_distance) else max_distance)
@@ -999,11 +837,10 @@ class Worker:
         # A still base may legitimately report a bit-identical pose until the
         # chassis starts (up to ~2 s): only call the pose frozen after the
         # stall detector would have fired.
-        # Bit-identical runs of up to 1.6 s were seen on a still base and the
-        # chassis may need ~2 s to start; a frozen pose is also bounded by the
-        # commanded distance (2 s at 0.15 m/s) so it cannot run away.
-        frozen_s = 2.0
-        frozen_cmd_m = 0.30
+        # Bit-identical poses for up to 3.7 s were logged on a still base that
+        # had been commanded to move (chassis dead time); a frozen pose is
+        # bounded by the commanded distance instead, so it cannot run away.
+        frozen_cmd_m = 0.32
         step_capable = all(hasattr(nav, n) for n in (
             "async_moveRelative", "async_RotateInPlace", "MoveRelativeInfo"))
 
@@ -1026,10 +863,13 @@ class Worker:
                 track["odom_last"], track["odom_changed"] = cur, now
                 track["cmd_at_change"] = track["s_cmd"]
             elif track["vx_rev"] != 0.0 and (
-                    now - track["odom_changed"] > frozen_s
-                    or abs(track["s_cmd"] - track.get("cmd_at_change", 0.0)) > frozen_cmd_m):
-                # Bit-identical pose for >1 s while commanding motion: the
-                # localization stream is frozen, not the base.  Stop trusting.
+                    abs(track["s_cmd"] - track.get("cmd_at_change", 0.0)) > frozen_cmd_m):
+                # Bit-identical pose while more than ``frozen_cmd_m`` of
+                # reverse was commanded: the localization is frozen, not the
+                # base.  Stop trusting it.  (A time rule misfired on the
+                # robot: the chassis may sit still for 3 s after a command
+                # while the pose stream is alive, which then cut a dock short
+                # on the commanded bound.)
                 track["odom_ok"] = False
                 return None
             dx, dy = cur[0] - o0[0], cur[1] - o0[1]
@@ -1447,6 +1287,15 @@ class Worker:
                             outcome = "at_seat_no_contact" if at_seat else "cap_reached"
                             fatal = True
 
+                if docked and outcome == "on_dock" and track["s_cmd"] > 0.05:
+                    # (Already seated before any reverse: nothing to push.)
+                    push = await self._vslot_push_in(
+                        job, deadline, send, update_position, track, runlog,
+                        seat_overtravel_m=seat_overtravel_m, push_min_m=push_min_m,
+                        push_max_m=push_max_m, push_speed=push_speed, tick=tick)
+                    if push in ("cancelled", "timeout", "speed_command_rejected"):
+                        outcome, fatal = push, True
+
                 history.append({"attempt": attempts, "outcome": outcome,
                                 "s": round(track["s"], 3)})
                 runlog.write(ev="attempt", attempt=attempts, outcome=outcome,
@@ -1520,6 +1369,15 @@ class Worker:
         return result
 
     async def _nav_step(self, job, deadline, kind, value, timeout_s=15.0):
+        """Run one VMR step; report a re-bind failure only if the step was ok."""
+        self._rebind_error = None
+        try:
+            err = await self._nav_step_once(job, deadline, kind, value, timeout_s)
+        except Exception as exc:          # SDK raised: report it, not the re-bind
+            err = f"VMR {kind} step raised {type(exc).__name__}: {exc}"
+        return err or self._rebind_error
+
+    async def _nav_step_once(self, job, deadline, kind, value, timeout_s=15.0):
         """One bounded VMR closed-loop motion (rotate or relative move).
 
         The chassis answers raw speed commands with 0.4-2 s dead time, ~1 s
@@ -1558,10 +1416,10 @@ class Worker:
                 return "cancelled"
             return _task_error(result, f"VMR {kind} step")
         finally:
-            bound = _task_error(await nav.async_set_third_speed_ctrl(),
-                                "VMR speed-control re-bind")
-            if bound:
-                return bound
+            # Re-bind always; its error is reported by the caller only if the
+            # step itself succeeded (never mask the step's own failure).
+            self._rebind_error = _task_error(await nav.async_set_third_speed_ctrl(),
+                                             "VMR speed-control re-bind")
 
     def _fresh_measurement_start(self):
         """Drop the fused track and accept only frames captured from now on.
@@ -1835,6 +1693,60 @@ class Worker:
                 return "speed_command_rejected"
             await asyncio.sleep(tick)
 
+    async def _vslot_push_in(self, job, deadline, send, update_position, track, runlog,
+                             *, seat_overtravel_m, push_min_m, push_max_m, push_speed,
+                             tick):
+        """Seat the contacts after ``charge_arrive``, then stop.
+
+        On the robot charge_arrive closed 1.2-2.4 cm BEFORE the calibrated
+        seat (spring contacts) and stopping right there left the contacts
+        barely touching: in 8 of 8 seated runs on 2026-12-23 no charging
+        current followed.  Keep reversing slowly to the measured seat
+        (``s_goal + seat_overtravel_m``), at least ``push_min_m`` and never
+        more than ``push_max_m`` past the first contact; stop early when the
+        base no longer moves (fully home against the block).
+        """
+        s0 = update_position()
+        goal = track.get("s_goal")
+        target = s0 + push_min_m
+        if goal is not None:
+            target = max(target, goal + seat_overtravel_m)
+        target = min(target, s0 + push_max_m)
+        speed = max(0.01, min(float(push_speed), 0.05))
+        t_end = time.monotonic() + (target - s0) / speed * 2.0 + 2.5
+        track["ph"] = "push_in"
+        runlog.write(ev="push_in_start", s=round(s0, 4), target=round(target, 4),
+                     s_goal=goal)
+        still_ref = (time.monotonic(), s0)
+        reason = "target"
+        while True:
+            if job["cancel"].is_set():
+                reason = "cancelled"
+                break
+            now = time.monotonic()
+            if now >= deadline:
+                reason = "timeout"
+                break
+            s = update_position()
+            if s >= target:
+                break
+            if now >= t_end:
+                reason = "time"
+                break
+            if s - still_ref[1] >= 0.003:
+                still_ref = (now, s)
+            elif now - still_ref[0] >= 1.5:
+                reason = "blocked"      # pressed fully against the block
+                break
+            if not await send(-min(speed, (target - s) / tick)):
+                reason = "speed_command_rejected"
+                break
+            await asyncio.sleep(tick)
+        await send()
+        runlog.write(ev="push_in_end", reason=reason, s=round(track["s"], 4),
+                     pushed=round(track["s"] - s0, 4), on_dock=self._on_dock())
+        return reason
+
     async def _vslot_backoff(self, job, deadline, send, update_position, track,
                              backoff_m, speed, tick):
         """Drive straight forward (away from the post) by ``backoff_m``.
@@ -1873,7 +1785,7 @@ class Worker:
         return False
 
     async def _charge_async(self, job_id, pose, timeout, approach=True,
-                            avoidance=None, coarse_dock=True, coarse_max_distance=0.3,
+                            avoidance=None, coarse_dock=True,
                             dock_method="vslot", dock_opts=None, navigate=True):
         with self.jobs_lock:
             job = self.jobs.get(job_id)
@@ -1911,20 +1823,10 @@ class Worker:
                 raise RuntimeError("charge task cancelled")
             coarse_budget = deadline - time.monotonic()
             opts = dock_opts or {}
-            if coarse_dock and coarse_budget > 0:
-                if dock_method == "vslot":
-                    # V-block mechanical guide: slow straight reverse, stop on
-                    # live arrival/current signal.  No point-cloud subscription
-                    # needed, so the worker RPC thread stays responsive.
-                    coarse = await self._vslot_dock(
-                        job, coarse_budget, **_vslot_kwargs(opts))
-                else:
-                    # Legacy point-cloud corridor alignment (kept for opt-in).
-                    has_cloud = (self.point_cloud is not None
-                                 and (self.sensors.get("point_cloud") or {}).get("points", 0) > 0)
-                    if has_cloud:
-                        coarse = await self._reverse_align(
-                            job, coarse_budget, max_distance=coarse_max_distance)
+            if coarse_dock and coarse_budget > 0 and dock_method == "vslot":
+                # V-block dock with vision alignment; perception lives in
+                # the dock_vision process, so the RPC thread stays free.
+                coarse = await self._vslot_dock(job, coarse_budget, **_vslot_kwargs(opts))
                 if job["cancel"].is_set():
                     raise RuntimeError("charge task cancelled")
                 if (dock_method == "vslot" and isinstance(coarse, dict)
@@ -1937,15 +1839,49 @@ class Worker:
                         f"V-slot dock failed: {coarse.get('reason')} after "
                         f"{coarse.get('attempts')} attempt(s), moved "
                         f"{coarse.get('distance_m')} m; trace {coarse.get('trace_file')}")
-        if (dock_method == "vslot" and isinstance(coarse, dict) and coarse.get("docked")
-                and not (dock_opts or {}).get("charge_task_when_docked")):
-            # Contacts closed (charge_arrive).  The VMR charge task run on top
-            # of a finished dock answered result=1 on the robot and turned a
-            # good dock into an error; charging is confirmed by the card from
-            # the charger telemetry instead.
-            extras = {"coarse_dock": coarse, "charge_task": "skipped_on_dock"}
+        if dock_method == "vslot" and isinstance(coarse, dict) and coarse.get("docked"):
+            # Seated (charge_arrive).  Charging still has to be switched on:
+            # with the VMR charge task skipped, none of 8 seated runs drew
+            # current; with it (07:10) the pile charged although the task
+            # answered result=1.  So: relay on, then the charge task as a
+            # best-effort trigger whose result code does not decide success
+            # -- the card confirms charging from the measured current.
+            extras = {"coarse_dock": coarse}
             if avoidance is not None:
                 extras["avoidance"] = avoidance
+            try:
+                extras["relay"] = bool(self.robot_task.charge_relay(True))
+            except Exception as exc:
+                extras["relay"] = f"error: {exc}"
+            if not (dock_opts or {}).get("charge_task_when_docked", True):
+                extras["charge_task"] = "skipped_on_dock"
+                return extras
+            budget = min(deadline - time.monotonic(), 30.0)
+            if budget <= 0:
+                extras["charge_task"] = "no_time"
+                return extras
+            # Target = where the base is seated now (not the stored dock
+            # pose, which may be stale after the dock was moved), so the task
+            # has nowhere to drive to.
+            here = self._odom_pose()
+            charge_pose = pose
+            if here is not None:
+                charge_pose = self.robot_task.RobotPose()
+                charge_pose.x, charge_pose.y, charge_pose.theta = here
+            handle = self.robot_task.async_charge_task(charge_pose)
+            with self.jobs_lock:
+                job["handle"] = handle
+                job["loop"] = asyncio.get_running_loop()
+            if job["cancel"].is_set():
+                handle.cancel()
+            try:
+                res = await asyncio.wait_for(handle.future, budget)
+                extras["charge_task"] = _task_error(res, "VMR charge task") or "ok"
+            except asyncio.TimeoutError:
+                handle.cancel()
+                extras["charge_task"] = "timeout"
+            if job["cancel"].is_set():
+                raise RuntimeError("charge task cancelled")
             return extras
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -1985,13 +1921,12 @@ class Worker:
         return result
 
     def _run_charge(self, job_id, pose, timeout, approach=True, avoidance=None,
-                    coarse_dock=True, coarse_max_distance=0.3,
+                    coarse_dock=True,
                     dock_method="vslot", dock_opts=None, navigate=True):
         try:
             result = asyncio.run(self._charge_async(job_id, pose, timeout,
                                                     approach, avoidance, coarse_dock,
-                                                    coarse_max_distance, dock_method,
-                                                    dock_opts, navigate))
+                                                    dock_method, dock_opts, navigate))
             self._emit({"event": "charge_done", "job_id": job_id,
                         "ok": True, "result": _jsonable(result)})
         except Exception as exc:

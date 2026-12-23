@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 from .card import HomeCard
 from .charger import ChargerReader, ChargerSensor
-from .registration import start_registration
+from common.vendor_runtime import start_registration
 
 
 def main():
@@ -52,8 +52,9 @@ def main():
     signal.signal(signal.SIGINT, shutdown)
     try:
         bundle.start_all()
+        # CA-pinned (fails closed without AGENT_CORE_CA_CERT or on http://).
         start_registration(port, config, "rokae-helios-home-driver",
-                           ca_cert=os.environ.get("AGENT_CORE_CA_CERT"))
+                           ca_cert=os.environ.get("AGENT_CORE_CA_CERT") or "")
         print(f"[home] MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:

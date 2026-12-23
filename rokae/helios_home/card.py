@@ -6,12 +6,11 @@ import concurrent.futures
 import json
 import math
 import os
-import ssl
 import threading
 import time
-from urllib.request import Request, urlopen
 from uuid import uuid4
 
+from common.snapshot_archive import acp_notify
 from common.vendor_runtime import action_schema, tool
 
 from .store import DockStore
@@ -63,7 +62,6 @@ class HomeCard:
         self.slow_dist = config.get("nav_slow_dist_m")
         self.approach_first = bool(config.get("navigate_approach", True))
         self.coarse_dock = bool(config.get("coarse_dock", True))
-        self.coarse_max_distance = float(config.get("coarse_max_distance_m", 0.3))
         self.dock_method = str(config.get("dock_method", "vslot"))
         # V-slot reverse: safety-capped, frame-by-frame, stop on live signal.
         self.dock_opts = {
@@ -111,8 +109,8 @@ class HomeCard:
             "vision_wait_s": float(config.get("vslot_vision_wait_s", 1.5)),
             "seat_apex_x": (float(config["vslot_seat_apex_x"])
                             if config.get("vslot_seat_apex_x") is not None else None),
-            "seat_overtravel_m": float(config.get("vslot_seat_overtravel_m", 0.02)),
-            "cmd_cap_factor": float(config.get("vslot_cmd_cap_factor", 2.0)),
+            "seat_overtravel_m": float(config.get("vslot_seat_overtravel_m", 0.015)),
+            "cmd_cap_factor": float(config.get("vslot_cmd_cap_factor", 1.5)),
             # Stationary alignment target before insertion (tighter than the
             # coarse insert deadzone now that the fused track is ~mm-level).
             "align_lat_tol_m": float(config.get("vslot_align_lat_tol_m", 0.008)),
@@ -121,9 +119,9 @@ class HomeCard:
             "decouple": bool(config.get("vslot_decouple", True)),
             # Dock moved by hand: with seat_apex_x calibrated the measured
             # range decides how far to reverse, bounded by this hard cap.
-            "vision_max_distance": float(config.get("vslot_vision_max_distance_m", 1.0)),
+            "vision_max_distance": float(config.get("vslot_vision_max_distance_m", 1.5)),
             "align_response_s": float(config.get("vslot_align_response_s", 3.0)),
-            "max_align_shift_m": float(config.get("vslot_max_align_shift_m", 0.5)),
+            "max_align_shift_m": float(config.get("vslot_max_align_shift_m", 0.6)),
             # Stop for real before aligning; ignore divergence while the
             # chassis is still answering the previous command.
             "settle_s": float(config.get("vslot_settle_s", 2.5)),
@@ -131,7 +129,11 @@ class HomeCard:
             # Start the VMR charge task even when the V-slot dock missed.
             "charge_on_miss": bool(config.get("vslot_charge_on_miss", False)),
             # Run the VMR charge task even after charge_arrive (old behaviour).
-            "charge_task_when_docked": bool(config.get("vslot_charge_task_when_docked", False)),
+            "charge_task_when_docked": bool(config.get("vslot_charge_task_when_docked", True)),
+            # Seat the spring contacts after charge_arrive (bounded push-in).
+            "push_min_m": float(config.get("vslot_push_min_m", 0.012)),
+            "push_max_m": float(config.get("vslot_push_max_m", 0.035)),
+            "push_speed": float(config.get("vslot_push_speed_mps", 0.03)),
             # Measure-step-measure alignment with VMR closed-loop motions
             # ("step") or the continuous 20 Hz speed servo ("servo").
             "align_mode": str(config.get("vslot_align_mode", "step")),
@@ -527,7 +529,6 @@ class HomeCard:
                 dock_type=dock_type, timeout=int(timeout),
                 stop_dist=self.stop_dist, slow_dist=self.slow_dist,
                 approach=self.approach_first, coarse_dock=self.coarse_dock,
-                coarse_max_distance=self.coarse_max_distance,
                 dock_method=self.dock_method, dock_opts=self.dock_opts,
                 navigate=navigate, nav_standoff=self.nav_standoff,
             )
@@ -603,14 +604,19 @@ class HomeCard:
             # A cancel arriving in any blocking phase must win over completion.
             if job["cancel"].is_set():
                 raise RuntimeError("charge task cancelled")
-            if self.require_charge_confirmation and self.charger is not None:
+            if self.require_charge_confirmation:
+                if self.charger is None:
+                    # Fail closed: success requires a measured charging current.
+                    raise RuntimeError("charge confirmation required but no charger telemetry")
                 charger_state = self.charger.wait_charging(self.charge_confirm_timeout)
                 if job["cancel"].is_set():
                     raise RuntimeError("charge task cancelled during charging confirmation")
                 result = dict(result or {})
                 result["charger"] = charger_state
                 if not charger_state.get("charge_confirmed"):
-                    if charger_state.get("on_dock"):
+                    coarse = result.get("coarse_dock") if isinstance(result, dict) else None
+                    seated = isinstance(coarse, dict) and coarse.get("docked")
+                    if charger_state.get("on_dock") or seated:
                         raise RuntimeError(
                             "seated on the dock (charge_arrive) but no charging current; "
                             "check that the charging pile is powered on")
@@ -782,7 +788,9 @@ class HomeCard:
                     and coarse.get("vision_range")):
                 return
             dock = job.get("dock") or {}
-            map_name, snapshot = self._map_and_snapshot()
+            # Direct snapshot: no worker restart from the job thread.
+            snapshot = self.client.snapshot()
+            map_name = snapshot.get("map_name")
             if map_name != job.get("map_name"):
                 return
             self._require_localization(snapshot)
@@ -949,23 +957,5 @@ class HomeCard:
         if not ca:
             print(f"[home] AGENT_CORE_CA_CERT missing; {action_id} not reported", flush=True)
             return
-        from .registration import agent_core_url
-        try:
-            url = agent_core_url()  # fail closed on http:// Core URL
-        except RuntimeError as exc:
-            print(f"[home] refusing ACP report for {action_id}: {exc}", flush=True)
-            return
-        context = ssl.create_default_context(cafile=ca)
-        payload = {"action_id": action_id, "status": status, "result": result,
-                   "tool": "home", "ts": time.time()}
-        request = Request(url + "/api/acp/complete", data=json.dumps(payload).encode(),
-                          headers={"Content-Type": "application/json"}, method="POST")
-        for attempt in range(3):
-            try:
-                with urlopen(request, timeout=5, context=context) as response:
-                    if 200 <= response.status < 300:
-                        return
-            except Exception:
-                if attempt == 2:
-                    print(f"[home] ACP report failed for {action_id}", flush=True)
-                time.sleep(0.3)
+        # Shared helper, CA-pinned: verifies Core and refuses http:// URLs.
+        acp_notify(action_id, status, result, "home", retries=2, ca_cert=ca)
