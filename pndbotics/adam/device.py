@@ -27,6 +27,7 @@ import time
 import uuid
 import zlib
 from pathlib import Path
+from typing import Protocol
 
 import numpy as np
 
@@ -865,13 +866,13 @@ class StatePlugin:
     """Subscribes DDS rt/lowstate and publishes body state to ROS2."""
 
     PREFIX = "state"
-    _servo_active = False
 
     def __init__(self, plugin_config: dict, namespace: str, executor,
                  variant: str, dds_lowstate_sub=None, **kwargs):
         self._namespace = namespace
         self._variant = variant
         self._running = False
+        self._servo_active = False
         self._executor = executor
         self._poll_lifecycle_lock = threading.Lock()
         self._poll_thread = None
@@ -988,6 +989,10 @@ class StatePlugin:
         self._running = True
         self._node.set_active(True)
         self._start_dds_polling()
+
+    def servo_feedback(self):
+        """Return cached LowState and monotonic time of its last tick change."""
+        return self._node.servo_feedback()
 
     def set_servo_active(self, active):
         # Canvas cards stop concurrently. A sensor stop may disable its ROS
@@ -1266,6 +1271,10 @@ class RlLocoPlugin:
         # action_id of the timed stop currently armed, if any.  Agent Core
         # holds a pending action until this card reports it finished.
         self._pending_action_id = None
+
+    def move_pending(self):
+        with self._move_lock:
+            return self._pending_action_id is not None
 
     def get_tool(self) -> dict:
         return {
@@ -1624,6 +1633,28 @@ class ControlModePlugin(_RlActionPlugin):
 # ArmPlugin — DDS rt/lowcmd upper body control
 # ===========================================================================
 
+UPPER_BODY_MAX_VELOCITY_RAD_S = 0.5
+
+
+class LowCmdTargetProvider(Protocol):
+    """One source of targets, sampled under the writer lock without I/O.
+
+    Return (optional full-body seed, joint targets in radians) or None to
+    suppress the whole packet. The writer alone commits targets, counts
+    successful writes and controls release. Exceptions suspend the provider.
+    """
+
+    name: str
+    fault: str
+    writes: int
+
+    def sample_locked(
+        self, dt: float, *, releasing: bool,
+    ) -> tuple[list[float] | None, dict[int, float]] | None: ...
+
+    def fault_locked(self, reason: str) -> None: ...
+
+
 class ArmControlPlugin:
     """Human-facing Adam Pro arm control over the vendor's DDS lowcmd API.
 
@@ -1634,9 +1665,9 @@ class ArmControlPlugin:
     """
 
     PREFIX = "arm"
-    _DOF = 31
+    _DOF = len(ADAM_PRO_JOINTS)
     _RATE_HZ = 50.0
-    _MAX_VELOCITY_RAD_S = 0.5
+    _MAX_VELOCITY_RAD_S = UPPER_BODY_MAX_VELOCITY_RAD_S
     _DEFAULT_TRANSITION_SECONDS = 2.0
     _RELEASE_SECONDS = 1.5
     # Peak derivative of the quintic ease in `_ease`: 30u^2(1-u)^2 reaches
@@ -1683,8 +1714,8 @@ class ArmControlPlugin:
         self._soft_arms = False
         # Lifecycle and RL requests may wait for I/O. Never hold the writer
         # lock across those waits. The writer only ever takes _lock.
-        self._worker_lock = threading.RLock()
-        self._head_servo = None
+        self.lifecycle_lock = threading.RLock()
+        self._target_provider: LowCmdTargetProvider | None = None
         self._release_started_at = None
         self._writes = 0
         self._last_error = None
@@ -1775,20 +1806,85 @@ class ArmControlPlugin:
         self._seg_start.clear()
         self._target_q.clear()
 
+    @property
+    def target_lock(self):
+        """Serialize target callbacks with sampling. Never wait for I/O here."""
+        return self._lock
+
+    @property
+    def target_provider(self):
+        """Current reservation. Read under lifecycle_lock or target_lock."""
+        return self._target_provider
+
+    @property
+    def lowcmd_active(self):
+        return self._active
+
+    def writer_matched(self):
+        return self._publisher is not None and self._publisher.IsMatched()
+
+    def attach_target_provider(self, provider: LowCmdTargetProvider):
+        """Reserve under lifecycle_lock. The first seed activates the writer."""
+        with self._lock:
+            if self._target_provider is not None:
+                raise RuntimeError("等待上次控制权释放，请重试 stop")
+            if self._active or self._streaming or self._release_started_at is not None:
+                raise RuntimeError("RESOURCE_BUSY: rt/lowcmd 正被占用")
+            if self._publisher is None:
+                raise RuntimeError("需要 LowCmd 发布器")
+            if not self._state_ready.is_set():
+                raise RuntimeError("等待 rt/lowstate 初始反馈")
+            self._target_provider = provider
+
+    def begin_release_locked(self, provider, *, terminal_only):
+        """Called with target_lock when retiring the input session."""
+        if self._target_provider is provider and self._active:
+            if terminal_only:
+                # A suspended stream must never replay a ramp with stale gains.
+                self._release_started_at = time.monotonic() - self._RELEASE_SECONDS
+            elif self._release_started_at is None:
+                self._release_started_at = time.monotonic()
+
+    def detach_target_provider(self, provider):
+        """Wait outside target_lock. Keep the reservation on any failed release."""
+        deadline = time.monotonic() + self._RELEASE_SECONDS + 0.5
+        while True:
+            with self._lock:
+                if self._target_provider is not provider:
+                    return
+                if not self._active and self._release_started_at is None:
+                    self._target_provider = None
+                    return
+                if provider.fault or time.monotonic() >= deadline:
+                    raise RuntimeError(f"LowCmd 释放未确认，{provider.fault or 'timeout'}，请排查后重试 stop")
+            time.sleep(0.01)
+
     def _write_command(self, dt: float):
         with self._lock:
             if not self._state_ready.is_set() or self._hold_q is None:
                 return
             now = time.monotonic()
-            servo = self._head_servo
-            if servo is not None:
+            provider = self._target_provider
+            if provider is not None:
                 try:
-                    if not servo.sample_locked(dt):
+                    releasing = self._release_started_at is not None
+                    # Do not integrate missed ticks after a writer stall.
+                    step = min(max(dt, 0.), 1.5 / self._rate_hz)
+                    sample = provider.sample_locked(step, releasing=releasing)
+                    if sample is None:
                         return
+                    seed, updates = sample
+                    if seed is not None:
+                        self._seed_hold_locked(seed)
+                        self._active = True
+                        self._soft_arms = False
+                    for index, target in updates.items():
+                        self._seg_current[index] = self._target_q[index] = target
+                        if releasing:
+                            self._hold_q[index] = target
                 except Exception as exc:
-                    # Never fall through to publishing the previous full-body
-                    # command after losing feedback, power or the DDS peer.
-                    servo.fault_locked(str(exc))
+                    # Never fall through to an old full-body command.
+                    provider.fault_locked(str(exc))
                     return
             active = self._active
             streaming = self._streaming
@@ -1845,8 +1941,8 @@ class ArmControlPlugin:
                 raise RuntimeError("DDS rejected LowCmd")
             with self._lock:
                 self._writes += 1
-                if servo is not None:
-                    servo.writes += 1
+                if provider is not None:
+                    provider.writes += 1
                 self._last_error = None
                 if finish_release:
                     self._release_started_at = None
@@ -1856,8 +1952,8 @@ class ArmControlPlugin:
         except Exception as exc:
             with self._lock:
                 self._last_error = f"rt/lowcmd write failed: {exc}"
-                if servo is not None:
-                    servo.fault_locked(self._last_error)
+                if provider is not None:
+                    provider.fault_locked(self._last_error)
 
     def _run(self):
         self._read_initial_state()
@@ -1999,7 +2095,7 @@ class ArmControlPlugin:
         }
 
     def start(self):
-        with self._worker_lock:
+        with self.lifecycle_lock:
             if self._thread is None or not self._thread.is_alive():
                 self._stop_event.clear()
                 self._thread = threading.Thread(target=self._run, daemon=True,
@@ -2025,9 +2121,9 @@ class ArmControlPlugin:
     def _stop_and_wait(self):
         """Stop action lifecycle: ramp gains down, then end lowcmd ownership."""
         with self._lock:
-            if self._head_servo is not None:
+            if self._target_provider is not None:
                 return {"success": False, "code": "RESOURCE_BUSY",
-                        "message": "Stop head_servo to release LowCmd"}
+                        "message": f"Stop {self._target_provider.name} to release LowCmd"}
             if not (self._active or self._streaming):
                 return {"success": True, "state": "idle"}
             self._release_started_at = time.monotonic()
@@ -2074,9 +2170,9 @@ class ArmControlPlugin:
             return {"success": False, "code": "INVALID_ARGUMENT",
                     "message": "no upper-body joints were selected"}
         with self._lock:
-            if self._head_servo is not None:
+            if self._target_provider is not None:
                 return {"success": False, "code": "RESOURCE_BUSY",
-                        "message": "head_servo owns LowCmd"}
+                        "message": f"{self._target_provider.name} owns LowCmd"}
             target_q = self._target_q.copy()
             target_q.update({self._joint_index(name): value
                              for name, value in targets.items()})
@@ -2243,7 +2339,7 @@ class ArmControlPlugin:
             self.start()
             return {"state": "ready"}
         if action == "stop":
-            with self._worker_lock:
+            with self.lifecycle_lock:
                 return self._stop_and_wait()
         if action == "reset":
             error = self._ready_error()
@@ -5334,10 +5430,8 @@ class AdamDeviceBundle:
     def _motion_conflict(self):
         """Read once on reservation, never call gRPC in the LowCmd loop."""
         loco = self._tool_map.get("loco")
-        if loco is not None:
-            with loco._move_lock:
-                if loco._pending_action_id is not None:
-                    return "loco.move is still running"
+        if loco is not None and loco.move_pending():
+            return "loco.move is still running"
         # RL gRPC may be offline in developer mode. The stationary LowState
         # check and the local reservation do not depend on this service.
         if self._grpc is not None:
@@ -5352,15 +5446,15 @@ class AdamDeviceBundle:
             return {"error": f"Unknown tool: {tool_name}"}
         action = args.pop("action", tool_name)
         args["_tool_name"] = tool_name
-        servo = self._tool_map.get("head_servo")
-        if servo is not None and (
+        arm = self._tool_map.get("arm_control")
+        if arm is not None and (
                 (tool_name == "loco" and action not in ("info", "start", "stop"))
                 or (tool_name in ("motion", "tracking_motion") and action == "play")):
-            # Atomic with servo start. Stop and telemetry must remain available.
-            with servo.arm._worker_lock:
-                if servo.arm._head_servo is not None:
+            # Atomic with provider attachment. Stop and telemetry stay available.
+            with arm.lifecycle_lock:
+                if arm.target_provider is not None:
                     return {"success": False, "code": "RESOURCE_BUSY",
-                            "message": "Stop head_servo before requesting RL motion"}
+                            "message": f"Stop {arm.target_provider.name} before requesting RL motion"}
                 result = plugin.dispatch(action, args)
         else:
             result = plugin.dispatch(action, args)

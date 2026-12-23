@@ -6,15 +6,16 @@ import math
 import time
 
 from common.control import ControlSink, parse_descriptor
-from device import ArmControlPlugin, HEAD_JOINT_CONTROLS
+from device import ADAM_PRO_JOINTS, HEAD_JOINT_CONTROLS, UPPER_BODY_MAX_VELOCITY_RAD_S
 
 FORMAT = "control/head_velocity"
 AXES = ("pitch", "yaw")  # wy positive down, wz positive left
-# Match Navi / Tianyi stream timing. Observation age includes camera + VOP.
+# Three observed 10 Hz Navi periods from receipt of detections at Navi.
+# See HEAD_SERVO.md for clock semantics and the measured feedback margins.
+MAX_OBS_AGE_MS = 300
 WATCHDOG_MS = 500
-MAX_SPEED = ArmControlPlugin._MAX_VELOCITY_RAD_S
-# About seven nominal LowCmd ticks without a new LowState. The takeover
-# velocity check applies once, not while tracking a person.
+MAX_SPEED = UPPER_BODY_MAX_VELOCITY_RAD_S
+PINNED_STEP = 1e-6  # Descriptor steps must be positive. Hard limits pin vx..wx.
 MAX_AGE = 0.15
 STILL_RAD_S = 0.15
 LEAD = math.radians(5)  # limit stored motion to ~175 ms at the rate ceiling
@@ -35,12 +36,12 @@ def build_descriptor():
             "lower": [0.] * 4 + [-MAX_SPEED] * 2,
             "upper": [0.] * 4 + [MAX_SPEED] * 2,
             "min_magnitude": [0.] * 6,
-            "max_delta_per_step": [0.1] * 6, "zero_immediate": True,
+            "max_delta_per_step": [PINNED_STEP] * 4 + [0.1] * 2, "zero_immediate": True,
         },
         "groups": [{"name": "head", "offset": 0, "count": 6,
                     "unit": "rad/s", "resource": "head"}],
         "rate": {"max_hz": 30., "expected_hz": 15., "watchdog_ms": WATCHDOG_MS,
-                 "max_obs_age_ms": 600},
+                 "max_obs_age_ms": MAX_OBS_AGE_MS},
         "force_torque": None,
     }
 
@@ -57,13 +58,15 @@ class HeadServoPlugin:
     separate lock for them and never wait while holding the controller lock.
     """
 
+    name = "head_servo"
+
     def __init__(self, arm, executor, feedback, power, conflict=None):
         self.arm = arm
         self.executor = executor
         self.feedback = feedback
         self.power = power
-        self.indices = tuple(arm._joint_index(HEAD_JOINT_CONTROLS[a][1]) for a in AXES)
-        self.lifecycle = arm._worker_lock
+        self.indices = tuple(ADAM_PRO_JOINTS.index(HEAD_JOINT_CONTROLS[a][1]) for a in AXES)
+        self.lifecycle = arm.lifecycle_lock
         self.conflict = conflict
         self.authorized_instance = None
         self.instance = None
@@ -80,9 +83,10 @@ class HeadServoPlugin:
 
     def get_tool(self):
         return {
-            "name": "head_servo", "type": "actuator", "multiInstance": False,
+            "name": self.name, "type": "actuator", "multiInstance": False,
             "description": "Adam Pro 头部跟随。接 Navi 的 head_cmd，首个非零速度接管 31 轴，"
-                           "除颈部外保持接管姿态。仅用于静止支撑状态，不能与行走或上肢动作并用。",
+                           "其余 29 轴保持接管姿态，无动态平衡。仅限可靠支撑、静止且现场人员"
+                           "手持实体急停时使用，不能与行走或上肢动作并用。",
             "topic_in": [{"format": FORMAT, "desc": "wy 俯仰向下为正，wz 偏航向左为正，rad/s"}],
             "inputSchema": {
                 "type": "object", "required": ["action"],
@@ -161,24 +165,21 @@ class HeadServoPlugin:
             return error("请连接 Navi 的 head_cmd（control/head_velocity）")
         instance = args.get("instance_id", "")
         arm = self.arm
-        with arm._lock:
+        with arm.target_lock:
             if self.session is not None:
                 if instance != self.instance:
                     return error("head_servo 正在被另一个画布实例使用")
                 if topic != self.topic:
                     return error("切换输入前请先停止 head_servo")
                 return self._info()
-            if arm._head_servo is not None:
-                return error("等待上次控制权释放，请重试 stop")
             if not isinstance(instance, str) or self.authorized_instance != instance:
                 return error("请在 head_servo 齿轮中确认允许静止时保持全身 31 轴")
-            if arm._active or arm._streaming or arm._release_started_at is not None:
-                return error("RESOURCE_BUSY: rt/lowcmd 正被占用")
-            if arm._publisher is None or self.executor is None or not self.feedback or not self.power:
-                return error("需要 ROS 2、LowCmd、state 和 estop")
-            if not arm._state_ready.is_set():
-                return error("等待 rt/lowstate 初始反馈")
-            arm._head_servo = self
+            if self.executor is None or not self.feedback or not self.power:
+                return error("需要 ROS 2、state 和 estop")
+        try:
+            arm.attach_target_provider(self)
+        except RuntimeError as exc:
+            return error(str(exc))
         token = object()
         try:
             conflict = self.conflict() if self.conflict else ""
@@ -189,11 +190,10 @@ class HeadServoPlugin:
             self._new_sink()
             subscription = self._subscribe(topic, token)
         except Exception as exc:
-            with arm._lock:
-                arm._head_servo = None
+            arm.detach_target_provider(self)
             self._monitor(False)
             return error(f"head_servo 启动失败，{exc}")
-        with arm._lock:
+        with arm.target_lock:
             self.subscription, self.session, self.topic = subscription, token, topic
             self.instance = instance
             self.fault = self.reason = ""
@@ -226,13 +226,8 @@ class HeadServoPlugin:
             frame = json.loads(payload)
         except (ValueError, TypeError, RecursionError):
             frame = None
-        with self.arm._lock:
+        with self.arm.target_lock:
             if token is not self.session or self.session is None or self.paused:
-                return
-            # Reject cross-wired base commands before delta clamping.
-            values = frame.get("values") if isinstance(frame, dict) else None
-            if isinstance(values, list) and any(values[:4]):
-                self.reason = "expected head-only twist"
                 return
             self._tick()
             try:
@@ -243,20 +238,20 @@ class HeadServoPlugin:
             self.reason = "" if outcome.applied else outcome.reason
 
     def _sample(self, *, takeover=False):
-        state, stamp = self.feedback._node.servo_feedback()
+        state, stamp = self.feedback.servo_feedback()
         if state is None or stamp is None:
             raise ValueError("no rt/lowstate feedback")
         age = time.monotonic() - stamp
         if not 0 <= age <= MAX_AGE:
             raise ValueError(f"lowstate age {age:.3f}s outside 0..{MAX_AGE}s")
-        power = self.power._data()
+        power = self.power.cached_status()
         if power.get("emergency_stop") is not False:
             raise ValueError(power.get("message") or "PAC power or estop unavailable")
-        if not self.arm._publisher.IsMatched():
+        if not self.arm.writer_matched():
             raise ValueError("rt/lowcmd has no matched DDS reader")
         motors = state.motor_state
-        if len(motors) != self.arm._DOF:
-            raise ValueError(f"expected 31 motors, received {len(motors)}")
+        if len(motors) != len(ADAM_PRO_JOINTS):
+            raise ValueError(f"expected {len(ADAM_PRO_JOINTS)} motors, received {len(motors)}")
         q = []
         for i, motor in enumerate(motors):
             if motor.state or not math.isfinite(motor.q) or not math.isfinite(motor.dq):
@@ -275,25 +270,19 @@ class HeadServoPlugin:
         self.fault = self.reason = reason or "LowCmd feedback unavailable"
         self.paused = True
 
-    def sample_locked(self, dt):
-        """Under the shared writer lock. False suppresses this entire packet."""
-        arm = self.arm
-        releasing = arm._release_started_at is not None
+    def sample_locked(self, dt, *, releasing):
+        """Return a fresh takeover pose if needed and just the neck targets."""
         if self.fault or (self.session is None and not releasing):
-            return False
+            return None
         if not self.paused:
             self._tick()
-        if self.target is None and not releasing and not any(self.rate):
-            return False
-        q = self._sample(takeover=self.target is None)
+        takeover = self.target is None
+        if takeover and not releasing and not any(self.rate):
+            return None
+        q = self._sample(takeover=takeover)
         actual = tuple(q[i] for i in self.indices)
-        if self.target is None:
-            # The first nonzero frame seeds all axes from ONE current sample.
-            arm._seed_hold_locked(q)
-            arm._active = True
-            arm._soft_arms = False
+        if takeover:
             self.target = actual
-        step = min(max(dt, 0.), 1.5 / arm._rate_hz)
         targets = []
         for axis, measured, target, rate, limit, brake in zip(
                 AXES, actual, self.target, self.rate, LIMITS, self.brake):
@@ -308,15 +297,11 @@ class HeadServoPlugin:
                 # to the boundary. Never integrate missed ticks after a stall.
                 lo = max(min(-limit, target), min(measured - LEAD, target))
                 hi = min(max(limit, target), max(measured + LEAD, target))
-                target = max(lo, min(hi, target + rate * step))
+                target = max(lo, min(hi, target + rate * dt))
             targets.append(target)
         self.target = tuple(targets)
         self.brake = (False, False)
-        for i, target in zip(self.indices, targets):
-            arm._seg_current[i] = arm._target_q[i] = target
-            if releasing:
-                arm._hold_q[i] = target
-        return True
+        return (q if takeover else None), dict(zip(self.indices, targets))
 
     def _info(self):
         def degrees(pair):
@@ -325,14 +310,14 @@ class HeadServoPlugin:
         # Info never polls a device or takes ownership.
         actual = age = None
         if self.feedback:
-            sample, stamp = self.feedback._node.servo_feedback()
+            sample, stamp = self.feedback.servo_feedback()
             if sample is not None and stamp is not None:
                 age = time.monotonic() - stamp
-                if 0 <= age <= MAX_AGE and len(sample.motor_state) == self.arm._DOF:
+                if 0 <= age <= MAX_AGE and len(sample.motor_state) == len(ADAM_PRO_JOINTS):
                     angles = tuple(sample.motor_state[i].q for i in self.indices)
                     if all(map(math.isfinite, angles)):
                         actual = angles
-        reserved = self.arm._head_servo is self
+        reserved = self.arm.target_provider is self
         state = "paused" if self.paused else "running"
         if self.session is None:
             state = "releasing" if reserved else "idle"
@@ -342,17 +327,17 @@ class HeadServoPlugin:
             "topic_in": [{"format": FORMAT, **({"topic": self.topic} if self.topic else {})}],
             "input_topic": self.topic, "actual_deg": degrees(actual),
             "feedback_age_ms": None if age is None else round(age * 1000, 1),
-            "emergency_stop": self.power._data().get("emergency_stop") if self.power else None,
+            "emergency_stop": self.power.cached_status().get("emergency_stop") if self.power else None,
             "target_deg": degrees(self.target), "rate_rad_s": dict(zip(AXES, self.rate)),
             "limits_deg": degrees(LIMITS), "reason": self.reason,
-            "lowcmd_active": reserved and self.arm._active and not self.fault and self.target is not None,
+            "lowcmd_active": reserved and self.arm.lowcmd_active and not self.fault and self.target is not None,
             "reserved": reserved, "fault": self.fault, "writes": self.writes,
             "stats": self.sink.stats() if self.sink else {},
         }
 
     def dispatch(self, action, args):
         if action == "info":
-            with self.arm._lock:
+            with self.arm.target_lock:
                 return self._info()
         with self.lifecycle:
             if self.instance is not None and args.get("instance_id", self.instance) != self.instance:
@@ -371,7 +356,7 @@ class HeadServoPlugin:
                 return {"state": "configured", "allow_full_body_hold": allow}
             if action == "start":
                 return self._connect(args)
-            with self.arm._lock:
+            with self.arm.target_lock:
                 if action not in ("pause", "resume"):
                     return None
                 if self.session is None:
@@ -400,24 +385,22 @@ class HeadServoPlugin:
 
     def _disconnect(self):
         arm = self.arm
-        with arm._lock:
-            if arm._head_servo is not self:
+        with arm.target_lock:
+            if arm.target_provider is not self:
                 return self._info()
             self._hold()
             self.paused = True
             subscription, self.subscription = self.subscription, None
             self.session = None
             self.topic = ""
-            if arm._active:
-                if self.fault or self.target is None:
-                    # After an interrupted stream, do not re-enable stale gains
-                    # or old pose targets. Retry only the terminal release packet.
-                    self.fault = ""
-                    self.target = None
-                    arm._release_started_at = time.monotonic() - arm._RELEASE_SECONDS
-                elif arm._release_started_at is None:
-                    self.brake = (True, True)
-                    arm._release_started_at = time.monotonic()
+            terminal_only = bool(self.fault) or self.target is None
+            if terminal_only:
+                # Seed the terminal packet from fresh feedback after a fault.
+                self.fault = ""
+                self.target = None
+            else:
+                self.brake = (True, True)
+            arm.begin_release_locked(self, terminal_only=terminal_only)
         cleanup_error = None
         if subscription is not None:
             try:
@@ -425,18 +408,14 @@ class HeadServoPlugin:
                     cleanup_error = "Failed to remove head_cmd subscription"
             except Exception as exc:
                 cleanup_error = str(exc)
-        deadline = time.monotonic() + arm._RELEASE_SECONDS + 0.5
-        while True:
-            with arm._lock:
-                if arm._release_started_at is None:
-                    arm._head_servo = None
-                    self.target = self.instance = None
-                    self.fault = self.reason = ""
-                    result = self._info()
-                    break
-                if self.fault or time.monotonic() >= deadline:
-                    failure = error(f"LowCmd 释放未确认，{self.fault or 'timeout'}，请排查后重试 stop")
-                    return {**self._info(), **failure}
-            time.sleep(0.01)
+        try:
+            arm.detach_target_provider(self)
+        except RuntimeError as exc:
+            with arm.target_lock:
+                return {**self._info(), **error(str(exc))}
+        with arm.target_lock:
+            self.target = self.instance = None
+            self.fault = self.reason = ""
+            result = self._info()
         self._monitor(False)
         return {**result, **error(cleanup_error)} if cleanup_error else result

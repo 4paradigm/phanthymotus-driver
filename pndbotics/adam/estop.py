@@ -183,6 +183,10 @@ class EStopPlugin:
             received_at_ms = self._received_at_ms
         return build(state, received_at_ms, stale_after_ms=self._stale_after_ms)
 
+    def cached_status(self):
+        """Return the latest PAC status without polling the device."""
+        return self._data()
+
     def _tick(self):
         if self._pub is None or not (self._active or self.servo_active):
             return

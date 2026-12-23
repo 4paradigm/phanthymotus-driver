@@ -42,9 +42,9 @@ class HeadTests(unittest.TestCase):
         self.power = {"emergency_stop": False}
         self.stamp = self.now
         self.state = Mock()
-        self.state._node.servo_feedback.side_effect = lambda: (self.sample, self.stamp)
+        self.state.servo_feedback.side_effect = lambda: (self.sample, self.stamp)
         self.estop = Mock()
-        self.estop._data.return_value = self.power
+        self.estop.cached_status.return_value = self.power
         self.servo = HeadServoPlugin(self.arm, Mock(), self.state, self.estop)
         self.seq = 0
 
@@ -75,7 +75,7 @@ class HeadTests(unittest.TestCase):
 
     def test_canvas_negotiation_and_lifecycle(self):
         self.servo.start()
-        self.assertIsNone(self.arm._head_servo)
+        self.assertIsNone(self.arm.target_provider)
         self.assertEqual(self.servo.get_tool()["topic_in"][0]["format"], "control/head_velocity")
         info = self.servo.dispatch("info", {})
         self.assertEqual(info["control_interface"], build_descriptor())
@@ -123,6 +123,19 @@ class HeadTests(unittest.TestCase):
         self.servo.receive(self.servo.session, "{")
         self.pub.Write.assert_not_called()
 
+    def test_pinned_axes_rejected_by_sink_without_extending_motion(self):
+        self.start()
+        self.send(ttl_ms=150)
+        self.assertGreater(self.tick()[16], self.motors[16].q)
+        self.now += .1
+        for i, name in enumerate(("vx", "vy", "vz", "wx")):
+            for value in (-1., 1e-9):
+                values = [0.] * 4 + [.1, .1]
+                values[i] = value
+                self.send(values=values, ttl_ms=500)
+                self.assertIn(name, self.servo.reason)
+        self.assertEqual(self.tick(.04), [m.q for m in self.motors])
+
     def test_stop_stale_callbacks_and_reconnect(self):
         self.start()
         old_callback = self.node.create_subscription.call_args.args[2]
@@ -133,7 +146,7 @@ class HeadTests(unittest.TestCase):
             self.assertEqual("idle", self.servo.stop()["state"])
         self.assertIsNone(self.tick())
         self.assertFalse(self.servo.stop()["reserved"])
-        self.assertIsNone(self.arm._head_servo)
+        self.assertIsNone(self.arm.target_provider)
         self.assertFalse(self.arm._active)
         self.assertFalse(self.arm._streaming)
         self.assertEqual(0., self.pub.Write.call_args.args[0].motor_cmd[self.servo.indices[0]].kp)
@@ -144,6 +157,26 @@ class HeadTests(unittest.TestCase):
         self.assertEqual("", self.servo.reason)
         self.tick()
         self.assertTrue(self.arm._active)
+
+    def test_release_ramps_upper_kp_with_legs_and_damping_unchanged(self):
+        self.start()
+        self.send()
+        self.tick()
+        with patch.object(time, "sleep", side_effect=lambda _: self.tick()):
+            self.assertEqual("idle", self.servo.stop()["state"])
+        packets = [call.args[0].motor_cmd for call in self.pub.Write.call_args_list]
+        for i in range(len(self.motors)):
+            gains = [frame[i].kp for frame in packets]
+            if i < device.ADAM_PRO_JOINTS.index("waistRoll"):
+                self.assertEqual(gains, [gains[0]] * len(gains))
+            else:
+                self.assertGreater(gains[0], gains[len(gains) // 2])
+                self.assertGreater(gains[len(gains) // 2], 0.)
+                self.assertEqual(gains[-1], 0.)
+                self.assertEqual(gains, sorted(gains, reverse=True))
+            self.assertTrue(all(frame[i].kd == packets[0][i].kd for frame in packets))
+            self.assertEqual(packets[-1][i].q, self.motors[i].q)
+        self.assertIsNone(self.tick())
 
     def test_busy_both_ways(self):
         self.arm._active = True
@@ -183,15 +216,33 @@ class HeadTests(unittest.TestCase):
 
     def test_spinning_or_incomplete_robot_does_not_activate(self):
         self.start()
-        self.motors[0].dq = 1.
+        self.motors[0].dq = .151
         self.send()
         self.tick()
         self.assertTrue(self.servo.paused)
+        self.assertIn("0.151 > 0.15", self.servo.fault)
         self.motors.pop()
-        self.servo.dispatch("resume", {})
+        result = self.servo.dispatch("resume", {})
+        self.assertIn(f"expected {len(device.ADAM_PRO_JOINTS)} motors", result["error"])
         self.send()
         self.tick()
         self.pub.Write.assert_not_called()
+
+    def test_takeover_speed_gate_applies_only_to_fresh_seeds(self):
+        self.start()
+        self.motors[0].dq = -.11042  # observed peak magnitude in three idle captures
+        self.send()
+        self.assertIsNotNone(self.tick())
+        self.motors[16].dq = .3
+        self.assertIsNotNone(self.tick())
+        self.assertIsNone(self.tick(.16, fresh=False))
+        self.stamp = self.now
+        self.assertIn("0.300 > 0.15", self.servo.dispatch("resume", {})["error"])
+        self.motors[16].dq = 0.
+        self.assertEqual("running", self.servo.dispatch("resume", {})["state"])
+        self.assertIsNone(self.tick())
+        self.send()
+        self.assertIsNotNone(self.tick())
 
     def test_stale_or_duplicate_feedback(self):
         node = SimpleNamespace(_lock=threading.Lock(), _latest_state=None,
@@ -271,7 +322,7 @@ class HeadTests(unittest.TestCase):
         self.arm._state_ready.set()
         self.start()
         self.servo.dispatch("config", dict(ALLOW, allow_full_body_hold=False))
-        self.assertIsNone(self.arm._head_servo)
+        self.assertIsNone(self.arm.target_provider)
         self.assertEqual("error", self.servo.dispatch("start", START)["state"])
 
     def test_feedback_loss_requires_resume_and_new_frame(self):
@@ -304,7 +355,7 @@ class HeadTests(unittest.TestCase):
         with patch.object(time, "sleep", side_effect=lambda _: self.tick()):
             self.pub.Write.return_value = False
             self.assertEqual("error", self.servo.stop()["state"])
-            self.assertIs(self.arm._head_servo, self.servo)
+            self.assertIs(self.arm.target_provider, self.servo)
             self.assertEqual("error", self.servo.dispatch("start", START)["state"])
             self.assertEqual("releasing", self.servo.dispatch("info", {})["state"])
             self.pub.Write.return_value = True
@@ -317,7 +368,7 @@ class HeadTests(unittest.TestCase):
             self.assertEqual(0., last[16].kp)
             self.assertEqual(self.motors[0].q, last[0].q)
             self.assertEqual(3, self.pub.Write.call_count)
-            self.assertIsNone(self.arm._head_servo)
+            self.assertIsNone(self.arm.target_provider)
 
     def test_per_axis_stop_and_watchdog_rebase(self):
         self.start()
@@ -336,7 +387,7 @@ class HeadTests(unittest.TestCase):
     def test_conflicting_motion_requests(self):
         self.start()
         bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
-        bundle._tool_map = {"head_servo": self.servo, "motion": Mock(), "loco": Mock()}
+        bundle._tool_map = {"arm_control": self.arm, "motion": Mock(), "loco": Mock()}
         for name, action in (("loco", "move"), ("loco", "set_height"), ("motion", "play")):
             self.assertEqual(bundle.dispatch(name, {"action": action})["code"], "RESOURCE_BUSY")
         bundle.dispatch("loco", {"action": "stop"})
@@ -347,7 +398,7 @@ class HeadTests(unittest.TestCase):
         self.node.create_subscription.side_effect = RuntimeError("bad ROS topic")
         with patch.dict(sys.modules, self.ros_modules):
             self.assertIn("bad ROS topic", self.servo.dispatch("start", START)["error"])
-        self.assertIsNone(self.arm._head_servo)
+        self.assertIsNone(self.arm.target_provider)
         self.node.create_subscription.side_effect = None
         self.start()
 
@@ -364,7 +415,7 @@ class HeadTests(unittest.TestCase):
         bundle._grpc.get_robot_state.return_value = {"success": False}
         loco._pending_action_id = "walking"
         self.assertIn("loco.move", self.servo.dispatch("start", START)["error"])
-        self.assertIsNone(self.arm._head_servo)
+        self.assertIsNone(self.arm.target_provider)
         loco._pending_action_id = None
         self.start()
 
@@ -388,8 +439,13 @@ class HeadTests(unittest.TestCase):
 
     def test_observation_expiry_and_delayed_tick(self):
         self.start()
-        self.send(obs_stamp_ms=int(self.now * 1000) - 560)
-        self.tick()
+        self.assertEqual(build_descriptor()["rate"]["max_obs_age_ms"], 300)
+        for age in (301, 300):
+            self.send(obs_stamp_ms=int(self.now * 1000) - age)
+            self.assertIn("observation", self.servo.reason)
+            self.assertIsNone(self.tick())
+        self.send(obs_stamp_ms=int(self.now * 1000) - 260, ttl_ms=500)
+        self.assertGreater(self.tick()[16], self.motors[16].q)
         self.assertEqual(self.tick(.03), [m.q for m in self.motors])
         self.send(.5, .5, ttl_ms=500)
         out = self.tick(.2)
@@ -422,6 +478,15 @@ class HeadTests(unittest.TestCase):
         self.motors[pitch].q -= math.radians(10.)
         self.assertIsNone(self.tick())
         self.assertIn("tracking error", self.servo.fault)
+
+        self.assertTrue(self.servo.dispatch("info", {})["reserved"])
+        self.motors[1].q += .01
+        self.assertEqual("running", self.servo.dispatch("resume", {})["state"])
+        self.assertIsNone(self.tick())
+        self.send()
+        out = self.tick()
+        self.assertEqual(out[1], self.motors[1].q)
+        self.assertAlmostEqual(out[pitch], self.motors[pitch].q + .002)
 
     def test_estop_during_stream_prevents_release_until_power_restored(self):
         self.start()
