@@ -78,6 +78,48 @@ def preview(monkeypatch):
     ros.executor_core.remove_node.assert_called_once_with(node)
 
 
+def test_capped_base_preview_is_simulator_only():
+    cfg = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
+    with pytest.raises(ValueError, match='without a hardware runtime'):
+        pad.TeleopControl(None, cfg, runtime=object(), preview_base_top_m=.2)
+    info = pad.TeleopControl(None, cfg, preview_base_top_m=.2).dispatch('info', {})
+    assert info['workspace']['base_top_mm'] == 200
+    assert info['workspace']['r_max_mm'] is None
+    assert info['limits']['reach_margin_mm'] is None
+    original = pad.TeleopControl(None, cfg, runtime=object()).dispatch('info', {})
+    assert original['workspace']['r_max_mm'] == 540
+    assert original['workspace']['base_top_mm'] is None
+
+
+def test_body_margin_is_independent_of_site_config(monkeypatch):
+    cfg = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
+    for settings in ({'joint_margin_deg': 3, 'workspace': {'z_min_m': .09}},
+                     {'workspace': {'joint_margin_deg': 3, 'z_min_m': .09}}):
+        card = pad.TeleopControl(None, {**cfg, 'teleop_control': settings})
+        info = card.dispatch('info', {})
+        assert info['joint_margin_deg'] == 3
+        assert info['workspace']['configured_fields'] == ['z_min_m']
+        assert info['workspace']['z_min_mm'] == 90
+        assert info['workspace']['r_min_mm'] == 150
+        assert info['constraint_state'] == 'inactive'
+
+
+def test_preview_reports_soft_and_workspace_margins(preview):
+    bundle, _, _ = preview
+    card = bundle.plugins[0]
+    card.joints = [7.65, 34.48, -55.95, 5.43, 64.4, 8.52]
+    card._sync_target()
+    limits = bundle.dispatch(pad.NAME, {'action': 'info'})['limits']
+    assert limits['source'] == 'preview' and limits['nearest_joint'] == 'J5'
+    assert limits['soft_margin_deg'][4] == pytest.approx(3.6)
+    assert limits['base_margin_mm'] > 0
+    card.joints = [-9.39, 11.92, -42.29, .97, 41.9, -3.23]
+    card._sync_target()
+    limits = bundle.dispatch(pad.NAME, {'action': 'info'})['limits']
+    assert limits['base_margin_mm'] == pytest.approx(-1.3, abs=.1)
+    assert limits['sigma_min'] < pad.SINGULARITY_SIGMA_MIN
+
+
 def test_cartesian_translation_slew_boost_and_gripper(preview):
     bundle, feed, _ = preview
     first_active = feed()
@@ -153,7 +195,8 @@ def test_clik_vertical_precision_and_position_priority_limit_yield(preview):
         if 'floor_guard' in out['guards']:
             break
     assert 'floor_guard' in out['guards']
-    assert out['simulated_pose_mm_deg'][2] >= 48.0
+    assert out['simulated_pose_mm_deg'][2] >= 50.0
+    assert out['constraint_state'] == 'blocked'
     assert max_xy < 0.5
     assert out['limited_joints'] == []
 
@@ -163,6 +206,7 @@ def test_clik_vertical_precision_and_position_priority_limit_yield(preview):
         lifted = feed(True, {'r2': 1.0})
     assert lifted['simulated_pose_mm_deg'][2] > z_floor + 8.0
     assert 'floor_guard' not in lifted['guards']
+    assert lifted['constraint_state'] != 'blocked'
 
     # Push straight outward (+X via LY=1) until hitting reach sphere; retracting must work.
     for _ in range(160):
@@ -386,6 +430,41 @@ def test_hardware_deadman_release_holds_and_resumes_cleanly(monkeypatch):
         env.feed(True, {'r2': 1.0})
         resumed = _wait_info(env, lambda s: s['hardware_state'] == 'streaming' and s['applied_frames'] >= frames_before_resume + 2)
         assert resumed['hardware_state'] == 'streaming'
+    finally:
+        env.cleanup()
+
+
+@pytest.mark.parametrize('fault', ['ps_stop', 'stale', 'release'])
+def test_inflight_motion_rechecks_input_before_joint_submission(monkeypatch, fault):
+    env = _make_hw_env(monkeypatch, {'hardware_gripper_enabled': True})
+    try:
+        env.sdk.gripper_enabled = True
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        initial = env.sdk.raw
+        mode = env.sdk.MotionCtrl_2
+
+        def interrupt(*args):
+            # Inject between mode selection and JointCtrl, only on the first send.
+            env.sdk.MotionCtrl_2 = mode
+            mode(*args)
+            if fault == 'stale':
+                env.clock.return_value += pad.MAX_AGE + 1
+            elif fault == 'ps_stop':
+                env.feed(True, buttons_override={'ps': True})
+            env.feed(False)
+            if fault != 'release':
+                env.feed(True, {'ly': 1.0})
+
+        monkeypatch.setattr(env.sdk, 'MotionCtrl_2', interrupt)
+        env.feed(True, {'ly': 1.0}, {'circle': True})
+        _wait_until(lambda: any(c[0] == 'joints' for c in env.sdk.calls))
+        assert [c[1] for c in env.sdk.calls if c[0] == 'joints'] == [initial]
+        assert not any(c[0] == 'gripper' for c in env.sdk.calls)
+        if fault != 'release':
+            result = _wait_info(env, lambda s: s['hardware_state'] == 'disarmed')
+            assert result['hardware_reason'] == fault
     finally:
         env.cleanup()
 
@@ -635,6 +714,10 @@ def test_hardware_arm_requires_deadman_release_if_already_held_and_rejects_busy_
     {'speed_percent': True},
     {'speed_percent': 2.5},
     {'workspace': {'z_min_m': float('inf')}},
+    {'workspace': False},
+    {'workspace': {'floor_mm': 60}},
+    {'workspace': {'joint_margin_deg': 2}, 'joint_margin_deg': 1},
+    {'workspace': {'r_min_m': .3, 'r_max_m': .2}},
 ])
 def test_invalid_teleop_config_rejected(bad_cfg):
     config = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
@@ -743,6 +826,81 @@ def test_hardware_bounded_lead_prevents_false_diverge_on_lagging_arm(monkeypatch
         disarmed = env.bundle.dispatch(pad.NAME, {'action': 'disarm'})
         assert disarmed['hardware_state'] == 'disarmed'
         assert disarmed['hold_submitted'] is True
+    finally:
+        env.cleanup()
+
+
+def test_step_and_lead_must_both_hold_after_sdk_rounding():
+    assert pad._bounded_target(10, 0, .0006, -20, 20, .8, .5) == .5
+    assert pad._bounded_target(-10, 0, -.0006, -20, 20, .8, .5) == -.5
+    with pytest.raises(ValueError, match='step and feedback lead'):
+        pad._bounded_target(10, 0, 2.5, -20, 20, .8, 1.5)
+    with pytest.raises(ValueError, match='Non-finite'):
+        pad._bounded_target(float('nan'), 0, 0, -20, 20, .8, 1.5)
+
+
+def test_release_during_gripper_feedback_prevents_submission(monkeypatch):
+    env = _make_hw_env(monkeypatch, {'hardware_gripper_enabled': True})
+    try:
+        env.sdk.gripper_enabled = True
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        read = env.driver.get_gripper
+
+        def release():
+            feedback = read()
+            env.feed(False)
+            return feedback
+
+        monkeypatch.setattr(env.driver, 'get_gripper', release)
+        env.feed(True, buttons_override={'circle': True})
+        result = _wait_info(env, lambda s: s['hardware_state'] == 'disarmed')
+        assert result['hardware_reason'] == 'deadman_released_during_submission'
+        assert not any(c[0] == 'gripper' for c in env.sdk.calls)
+    finally:
+        env.cleanup()
+
+
+def test_stall_requires_sustained_error_and_directional_progress():
+    watches = [None] * 6
+    def check(goal, actual, now):
+        return pad._stalled_joint(watches, [goal] * 6, [actual] * 6, now, .5)
+
+    assert check(0, 0, 0) is None
+    assert check(1, 0, 5) is None  # idle time does not count
+    assert check(1, .2, 5.4) is None  # progress
+    assert check(1, .2, 5.6) is None
+    assert check(-1, .2, 5.7) is None  # reversal
+    assert check(-1, .4, 6.0) is None
+    assert check(-1, .4, 6.2) == 0  # movement away is not progress
+    assert check(.4, .4, 6.3) is None
+    assert check(-1, .4, 8) is None
+
+
+def test_single_axis_stall_while_other_joints_follow(monkeypatch):
+    env = _make_hw_env(monkeypatch, {'hardware_rate_hz': 20})
+    try:
+        initial = env.sdk.raw
+        def frozen_j1(*target):
+            env.sdk.raw = (initial[0], *target[1:])
+
+        monkeypatch.setattr(env.sdk, 'JointCtrl', frozen_j1)
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        env.feed(True, {'lx': .9, 'ly': .45})
+        info = _wait_info(env, lambda s: s['hardware_state'] == 'disarmed' and s['hardware_reason'])
+        assert 'stalled J1' in info['hardware_reason']
+        assert info['hold_submitted'] and env.sdk.raw[1:] != initial[1:]
+        limits = info['limits']
+        assert limits['source'] == 'last_feedback' and len(limits['soft_margin_deg']) == 6
+        trace = env.bundle.dispatch(pad.NAME, {'action': 'trace'})
+        assert trace['hardware_reason'] == info['hardware_reason']
+        samples = trace['samples']
+        assert 2 <= len(samples) <= 40
+        assert samples[-1]['measured_deg'][0] == 0
+        assert abs(samples[-1]['previous_target_deg'][0]) >= .5
     finally:
         env.cleanup()
 

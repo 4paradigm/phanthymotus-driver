@@ -13,30 +13,61 @@ default; set `0.0` for the Joint 6 flange):
 - `LY` / `-LX`: base-frame X / Y translation; `R2` / `L2`: +Z / -Z translation
 - `D-Pad X` / `RY` / `RX`: Roll / Pitch / Yaw angular velocity
 - `Circle` / `Square` / `Cross`: open / close / toggle gripper; `Triangle`: toggle boost
-- `PS`: immediate freeze (`ps_stop`)
+- `PS`: request a software stop (`ps_stop`); not a physical emergency stop.
 
 Explicit `arm(workspace_clear=true, take_control=true)` engages guarded 20 Hz
 CAN joint streaming on the shared `PiperRuntime` (same CAN handle, `operation`
 mutex, `motion_enabled` permission gate, `checked_state(ready=True)`, and
 `send_target` with `speed_percent: 15` [1..30], `max_hardware_step_deg: 0.8`,
 bounded lead `max_lead_deg: 1.5`, and `max_tracking_error_deg: 3.5` plus a
-0.45 s stall watchdog; unchanged joint targets are not re-sent).
+0.45 s per-joint stall watchdog; unchanged joint targets are not re-sent).
+Each axis must make progress toward its own outstanding target. Another
+axis moving cannot mask a stall. A stall ends the session, not just one
+direction of movement; inspect `hardware_state` and `hardware_reason`.
+`info.limits` reports signed J1–J6 soft margins (degrees), modeled base,
+floor and reach margins (mm), and minimum Jacobian singular value. Negative
+means beyond that software boundary, not necessarily a physical collision.
+Check the source: preview or last loop feedback (age since local loop sample,
+not encoder time). `trace` retains up to 40 feedback samples with previous
+targets and guards in memory until the next arm request; no disk logging.
 `hardware_gripper_enabled` defaults to `false` so initial real-arm trials stay
-six-axis only. Releasing the deadman, 150 ms input timeout, PS stop, permission
-revocation, stale feedback (>0.5 s), tracking divergence/stall, `disarm`, or
-`stop` submits a measured-pose hold (`hold=True`) retaining motor torque; a
-failed hold enters `stop_unconfirmed` and blocks re-arming until inspected and
-cleared via `stop`.
+six-axis only. Pending gripper inputs are discarded on release. Input faults
+during control are latched across incoming frames. Joint and gripper submissions
+recheck the deadman, input age and permission after feedback reads. Releasing
+during a submission can end the session (`deadman_released_during_submission`).
+A target must meet both the step and feedback lead limits after SDK rounding;
+incompatible bounds end the session.
+
+After a joint submission attempt, release, input timeout (150 ms), PS stop,
+permission revocation, stale feedback (>0.5 s), divergence/stall, `disarm` or
+`stop` trigger a best-effort measured-pose hold. This retains motor torque;
+submission is not confirmation of physical standstill. A failed hold enters
+`stop_unconfirmed` and blocks re-arming until inspected and cleared via `stop`.
 
 `start` returns lifecycle `state: "ready"` (`stop` returns `"idle"`); `info`
 reports `state`, `input_state`, `input_error`, joints, Cartesian pose (`mm`,
 `deg`), active workspace/singularity guards, `limited_joints`, `manipulability`,
 `hardware_state`, `tracking_error_deg`, `max_tracking_error_seen_deg`,
 `hold_submitted`, `recent_events`, gripper opening, slew-limited twist, and
-input age. Optional `teleop_control.workspace` defaults (`z_min_m: 0.05`,
-`r_min_m: 0.15`, `r_max_m: 0.54`, `joint_margin_deg: 2.0`) are URDF-derived
-software pre-guards; real-hardware workspace bounds, tracking lag, and physical
-acceptance still require supervised on-robot verification.
+input age. Read `constraint_state` separately: `inactive` (no current preview),
+`clear`, `damped` (near singularity), `limited` (constrained request), or
+`blocked` (step suppressed). These describe solver output, not motion permission
+or physical progress. A hardware exit is reported by `hardware_state` and
+`hardware_reason`; it never auto-rearms.
+
+Body: `teleop_control.joint_margin_deg` defaults to 2 degrees inside the effective
+joint limits. The former `workspace.joint_margin_deg` is accepted instead, not
+alongside it. Site: `teleop_control.workspace` accepts base-frame tip height
+`z_min_m` (0.05), XY radius `r_min_m` (0.15), and shoulder distance `r_max_m`
+(0.54). See `info.workspace.configured_fields` for explicit site settings.
+Defaults are compatibility guards, not measurements of a particular workstation.
+
+The solver projects predicted boundary crossings, retries a translation-error
+rejection once at half rate, and checks modeled tip margins after IK and after
+hardware command rounding. An already negative margin may not get worse.
+These are discrete target checks only: no swept-volume, other-arm, cable,
+person or full-tool collision detection. Verify installation, tool geometry,
+lag and stopping behavior under supervision before real use.
 
 The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
 **On camera** (`piper_camera_live`) and **Depth camera** (`piper_camera_depth`).

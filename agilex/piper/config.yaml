@@ -6,6 +6,12 @@ data_dir: /opt/phanthy-motus/data/piper
 async_actions: true
 teleop_control:
   enabled: false  # Opt-in gamepad teleop (dry-run by default; explicit arm required for CAN motion).
+  # Body constraint: joint_margin_deg defaults to 2 degrees inside SDK/deployment limits.
+  # Installation-specific tip guards, metres in base frame. Verify for each station.
+  # workspace:
+  #   z_min_m: 0.05  # base Z, not measured clearance above the table
+  #   r_min_m: 0.15  # horizontal distance from the base axis
+  #   r_max_m: 0.54  # 3D distance from the shoulder
 # Deployment may narrow these limits; SDK limits always apply as well.
 joint_limits_deg:
   - [-150, 150]

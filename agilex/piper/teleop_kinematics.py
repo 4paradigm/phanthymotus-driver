@@ -1,0 +1,333 @@
+"""PiPER FK, constrained differential IK and modeled tip boundaries (no ROS or SDK)."""
+import math
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+import numpy as np
+
+PREVIEW_CROSS_TRACK_M = 0.0005
+SINGULARITY_SIGMA_MIN = 0.035
+DAMPING = 0.025              # Base DLS damping; increases adaptively near singularities
+MAX_STEP_RAD = 0.05          # Direction-preserving per-step joint clamp (~2.86 deg)
+POS_PRIORITY_WEIGHT = np.array([1.0, 1.0, 1.0, 0.15, 0.15, 0.15], dtype=float)
+MAX_CONSTRAINED_POS_ERR_M = 0.0015  # 1.5 mm stall threshold when locked joints block translation
+SHOULDER_Z_M = 0.123         # joint1 Z origin from piper_description.urdf
+TIP_OFFSET_Z_M = 0.1358      # link6 -> gripper tip from piper_description.urdf
+URDF_PATH = Path(__file__).with_name('resource') / 'upstream' / 'piper_description.urdf'
+
+
+def _rot_rpy(roll, pitch, yaw):
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return np.array([
+        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+        [-sp, cp * sr, cp * cr],
+    ], dtype=float)
+
+
+def _rot_axis(axis, angle):
+    norm = float(np.linalg.norm(axis))
+    a = axis / (norm or 1.0)
+    c, s = math.cos(angle), math.sin(angle)
+    skew = np.array([[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]])
+    return np.eye(3) + s * skew + (1.0 - c) * (skew @ skew)
+
+
+def _exp_so3(rotvec):
+    angle = float(np.linalg.norm(rotvec))
+    return np.eye(3) if angle < 1e-12 else _rot_axis(rotvec / angle, angle)
+
+
+def _log_so3(rot):
+    tr = max(-1.0, min(1.0, (float(np.trace(rot)) - 1.0) * 0.5))
+    theta = math.acos(tr)
+    vec = np.array([rot[2, 1] - rot[1, 2], rot[0, 2] - rot[2, 0], rot[1, 0] - rot[0, 1]], dtype=float)
+    return 0.5 * vec if theta < 1e-7 else (theta / (2.0 * math.sin(theta))) * vec
+
+
+def _mat_to_rpy_deg(rot):
+    pitch = math.asin(max(-1.0, min(1.0, -float(rot[2, 0]))))
+    if abs(math.cos(pitch)) > 1e-6:
+        roll = math.atan2(float(rot[2, 1]), float(rot[2, 2]))
+        yaw = math.atan2(float(rot[1, 0]), float(rot[0, 0]))
+    else:
+        roll = 0.0
+        yaw = math.atan2(-float(rot[0, 1]), float(rot[1, 1]))
+    return [math.degrees(roll), math.degrees(pitch), math.degrees(yaw)]
+
+
+def workspace_margins(pos, *, z_min_m, r_min_m, r_max_m, base_top_m=None):
+    """Signed tip margins, not collision distances. A capped base includes its top."""
+    radial = math.hypot(*pos[:2]) - r_min_m
+    margins = {'floor_guard': float(pos[2]) - z_min_m,
+               'base_guard': radial if base_top_m is None else max(radial, float(pos[2]) - base_top_m)}
+    if r_max_m is not None:
+        margins['reach_guard'] = r_max_m - math.dist(pos, (0, 0, SHOULDER_Z_M))
+    return margins
+
+
+def workspace_violation(before, after):
+    # Allow recovery from an initial violation, never deepen it.
+    return next((key for key, value in after.items() if value < min(0., before[key]) - 1e-10), None)
+
+
+def _tangent_correction(violation, pos, delta, jac, velocity):
+    """Cancel small inward FK residuals only for a tangential request."""
+    if violation == 'floor_guard':
+        normal = np.array([0., 0., 1.])
+    elif violation == 'base_guard':
+        normal = np.array([*pos[:2], 0.])
+    else:
+        normal = np.array([0., 0., SHOULDER_Z_M]) - pos
+    length = np.linalg.norm(normal)
+    if length < 1e-6:
+        return None
+    normal /= length
+    if abs(normal @ velocity) > 1e-9:
+        return None
+    gradient = normal @ jac[:3]
+    norm_sq = gradient @ gradient
+    if norm_sq < 1e-10:
+        return None
+    # 20 micrometres for joint rounding; final rounded FK is checked separately.
+    return gradient * ((2e-5 - normal @ delta) / norm_sq)
+
+
+def _guard_workspace(pos, twist, dt, *, z_min_m, r_min_m, r_max_m, base_top_m=None):
+    """One-way velocity projection against floor, base cylinder, and reach sphere."""
+    v = np.array(twist[:3], dtype=float)
+    w = np.array(twist[3:], dtype=float)
+    guards = []
+
+    if pos[2] + dt * v[2] <= z_min_m and v[2] < 0.0:
+        v[2] = 0.0
+        guards.append('floor_guard')
+
+    xy = pos[:2]
+    r_xy = float(np.linalg.norm(xy))
+    if (base_top_m is not None and pos[2] + dt * v[2] <= base_top_m
+            and r_xy <= r_min_m and v[2] < 0):
+        v[2] = 0.
+        guards.append('base_guard')
+    below_cap = base_top_m is None or min(pos[2], pos[2] + dt * v[2]) <= base_top_m
+    if below_cap and r_xy > 1e-6:
+        radial = xy / r_xy
+        inward = float(np.dot(v[:2], radial))
+        if inward < 0.0 and r_xy + dt * inward <= r_min_m:
+            v[:2] -= inward * radial
+            if 'base_guard' not in guards:
+                guards.append('base_guard')
+
+    rel = pos - np.array([0.0, 0.0, SHOULDER_Z_M])
+    r_reach = float(np.linalg.norm(rel))
+    if r_max_m is not None and r_reach > 1e-6 and np.linalg.norm(rel + dt * v) >= r_max_m:
+        outward_dir = rel / r_reach
+        outward = float(np.dot(v, outward_dir))
+        if outward > 0.0:
+            v -= outward * outward_dir
+            guards.append('reach_guard')
+
+    # A nearly normal push must not turn into a sideways crawl along the wall.
+    if guards and np.linalg.norm(v) < 0.1 * np.linalg.norm(twist[:3]):
+        v.fill(0.)
+    return tuple(float(x) for x in (*v, *w)), guards
+
+
+def _soft_bounds_rad(bounds_deg, margin_deg):
+    soft = []
+    for lo, hi in bounds_deg:
+        margin = min(margin_deg, max(0.0, (hi - lo) / 4.0))
+        soft.append((lo + margin, hi - margin))
+    return np.radians([lo for lo, _ in soft]), np.radians([hi for _, hi in soft])
+
+
+class _PiperKinematics:
+    """Pure-NumPy 6-axis FK and damped least-squares differential IK from the official URDF."""
+
+    def __init__(self, urdf_path=URDF_PATH, *, tip_offset_z_m=TIP_OFFSET_Z_M):
+        root = ET.parse(urdf_path).getroot()
+        joints = {j.attrib['name']: j for j in root.findall('joint')}
+        self._chain = []
+        for idx in range(1, 7):
+            joint = joints[f'joint{idx}']
+            origin = joint.find('origin')
+            axis = joint.find('axis')
+            xyz = np.fromstring(origin.attrib.get('xyz', '0 0 0'), sep=' ') if origin is not None else np.zeros(3)
+            rpy = [float(v) for v in (origin.attrib.get('rpy', '0 0 0').split() if origin is not None else (0, 0, 0))]
+            ax = np.fromstring(axis.attrib.get('xyz', '0 0 1'), sep=' ') if axis is not None else np.array([0., 0., 1.])
+            tf = np.eye(4)
+            tf[:3, :3] = _rot_rpy(*rpy)
+            tf[:3, 3] = xyz
+            self._chain.append((tf, ax))
+        self._tip = np.eye(4)
+        self._tip[:3, 3] = (0.0, 0.0, float(tip_offset_z_m))
+
+    def fk_and_jacobian(self, q_rad):
+        transform = np.eye(4)
+        origins, axes = [], []
+        for (tf, axis), angle in zip(self._chain, q_rad):
+            transform = transform @ tf
+            origins.append(transform[:3, 3].copy())
+            axes.append((transform[:3, :3] @ axis).copy())
+            rot = np.eye(4)
+            rot[:3, :3] = _rot_axis(axis, float(angle))
+            transform = transform @ rot
+        tip = transform @ self._tip
+        pos = tip[:3, 3]
+        jac = np.empty((6, 6), dtype=float)
+        for i in range(6):
+            jac[:3, i] = np.cross(axes[i], pos - origins[i])
+            jac[3:, i] = axes[i]
+        return pos, tip[:3, :3], jac
+
+    def step(self, q_rad, target_pos, target_rot, twist, dt, lo_rad, hi_rad, *,
+             z_min_m, r_min_m, r_max_m, base_top_m=None):
+        workspace = dict(z_min_m=z_min_m, r_min_m=r_min_m, r_max_m=r_max_m, base_top_m=base_top_m)
+        pos, rot, jac = self.fk_and_jacobian(q_rad)
+        sigma_min = float(np.linalg.svd(jac, compute_uv=False)[-1])
+        velocity = np.asarray(twist[:3], dtype=float)
+        speed = np.linalg.norm(velocity)
+        if r_max_m is not None or not speed or dt <= 0:
+            return self._step(q_rad, target_pos, target_rot, twist, dt, lo_rad, hi_rad,
+                              pos, rot, jac, sigma_min, workspace)
+
+        # Simulator only. Preserve the lateral reference across retries and blocked
+        # ticks, but don't accumulate unachievable travel along the command.
+        direction = velocity / speed
+        reference = target_pos + direction * ((pos - target_pos) @ direction)
+        for scale in (1., .5):
+            result = self._step(q_rad, reference, target_rot, twist, dt * scale, lo_rad, hi_rad,
+                                pos, rot, jac, sigma_min, workspace)
+            q, tip, rotation, _, goal_rot, applied, guards, limited, _ = result
+            delta = tip - pos
+            travel = float(delta @ direction)
+            projected = reference + travel * direction
+            sideways = np.linalg.norm(delta - travel * direction)
+            if (0 < travel <= speed * dt * scale + 1e-5 and sideways <= .25 * travel
+                    and np.linalg.norm(tip - projected) <= PREVIEW_CROSS_TRACK_M):
+                return (q, tip, rotation, projected, goal_rot, tuple(x * scale for x in applied),
+                        guards, limited, sigma_min)
+            if not any(applied) and any(g in workspace_margins(pos, **workspace) for g in guards):
+                return q_rad, pos, rot, reference, rot.copy(), (0.0,) * 6, guards, limited, sigma_min
+        guards.append('path_guard')
+        return q_rad, pos, rot, reference, rot.copy(), (0.0,) * 6, guards, limited, sigma_min
+
+    def _step(self, q_rad, target_pos, target_rot, twist, dt, lo_rad, hi_rad,
+              pos, rot, jac, sigma_min, workspace):
+        base_top_m, r_min_m = workspace['base_top_m'], workspace['r_min_m']
+        guarded_twist, guards = _guard_workspace(pos, twist, dt, **workspace)
+        lam = DAMPING
+        if sigma_min < SINGULARITY_SIGMA_MIN:
+            # Increase damping continuously as the smallest singular value falls.
+            lam = DAMPING + (SINGULARITY_SIGMA_MIN - sigma_min) * 0.8
+            guards.append('singularity_slowdown')
+        if dt <= 0.0 or not any(guarded_twist):
+            return q_rad, pos, rot, pos.copy(), rot.copy(), guarded_twist, guards, [], sigma_min
+        # Sync target on workspace boundaries so no windup accumulates against blocked axes.
+        margins = workspace_margins(pos, **workspace)
+        if any(g in margins for g in guards):
+            target_pos, target_rot = pos.copy(), rot.copy()
+        next_tgt_pos = target_pos + np.asarray(guarded_twist[:3], dtype=float) * dt
+        next_tgt_rot = _exp_so3(np.asarray(guarded_twist[3:], dtype=float) * dt) @ target_rot
+
+        linear_preview = workspace['r_max_m'] is None and any(guarded_twist[:3]) and not any(guarded_twist[3:])
+        q_cur, limited = self._solve(q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, linear_preview)
+        new_pos, new_rot, _ = self.fk_and_jacobian(q_cur)
+        if limited:
+            guards.append('joint_limit_guard')
+            if np.linalg.norm(next_tgt_pos - new_pos) > MAX_CONSTRAINED_POS_ERR_M:
+                # Retry once at half speed from the current pose, without accumulated error.
+                v = np.asarray(guarded_twist[:3]) * (dt / 2)
+                w = np.asarray(guarded_twist[3:]) * (dt / 2)
+                retry_origin = target_pos if workspace['r_max_m'] is None else pos
+                next_tgt_pos, next_tgt_rot = retry_origin + v, _exp_so3(w) @ rot
+                q_cur, retry_limits = self._solve(q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, linear_preview)
+                limited = sorted(set(limited).union(retry_limits))
+                new_pos, new_rot, _ = self.fk_and_jacobian(q_cur)
+                if (np.linalg.norm(next_tgt_pos - new_pos) > MAX_CONSTRAINED_POS_ERR_M
+                        or (v.any() and np.dot(new_pos - pos, v) <= 0)
+                        or (w.any() and np.dot(_log_so3(new_rot @ rot.T), w) <= 0)):
+                    return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, guards, limited, sigma_min
+                guarded_twist = tuple(x * .5 for x in guarded_twist)
+                next_tgt_pos = new_pos.copy()
+            # Do not integrate wrist error while yielding at a joint limit.
+            next_tgt_rot = new_rot.copy()
+
+        # Validate FK rather than relying solely on the commanded velocity.
+        violation = workspace_violation(margins, workspace_margins(new_pos, **workspace))
+        if violation:
+            if violation not in guards:
+                guards.append(violation)
+            normal_guard = violation
+            if (violation == 'base_guard' and base_top_m is not None
+                    and pos[2] - base_top_m > math.hypot(*pos[:2]) - r_min_m):
+                normal_guard = 'floor_guard'  # top face, not the cylindrical side
+            correction = _tangent_correction(normal_guard, pos, new_pos - pos, jac, guarded_twist[:3])
+            if correction is not None and np.linalg.norm(correction) <= .1 * np.linalg.norm(q_cur - q_rad):
+                candidate = q_cur + correction
+                if (np.all(candidate >= lo_rad) and np.all(candidate <= hi_rad)
+                        and np.max(np.abs(candidate - q_rad)) <= MAX_STEP_RAD):
+                    p, r, _ = self.fk_and_jacobian(candidate)
+                    if (not workspace_violation(margins, workspace_margins(p, **workspace))
+                            and np.linalg.norm(p - next_tgt_pos) <= MAX_CONSTRAINED_POS_ERR_M
+                            and np.dot(p - pos, guarded_twist[:3]) >= 0):
+                        return candidate, p, r, p.copy(), r.copy(), guarded_twist, guards, limited, sigma_min
+            return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, guards, limited, sigma_min
+        # Without a site reach sphere the IK target can run beyond the physical arm.
+        # Discard unsatisfied motion instead of accumulating it through a reversal.
+        if workspace['r_max_m'] is None and np.linalg.norm(next_tgt_pos - new_pos) > MAX_CONSTRAINED_POS_ERR_M:
+            guards.append('ik_residual')
+            return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, guards, limited, sigma_min
+        return q_cur, new_pos, new_rot, next_tgt_pos, next_tgt_rot, guarded_twist, guards, limited, sigma_min
+
+    def _solve(self, q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, linear_preview):
+        # Tighten position tracking only for pure translation in the local simulator.
+        # Keep the existing damped solve and all joint bounds.
+        tolerance = 1e-8 if linear_preview else 1e-4
+        q_cur = q_rad.copy()
+        limited_set = set()
+        for _ in range(3):
+            p_cur, r_cur, j_cur = self.fk_and_jacobian(q_cur)
+            err = np.concatenate((next_tgt_pos - p_cur, _log_so3(next_tgt_rot @ r_cur.T)))
+            if float(np.linalg.norm(err[:3])) < tolerance and float(np.linalg.norm(err[3:])) < 1e-3:
+                break
+            free = np.ones(6, dtype=bool)
+            dq = np.zeros(6, dtype=float)
+            # Active-set projection: lock limit-bound joints and solve position-priority over remaining joints.
+            for _as in range(4):
+                idx = np.flatnonzero(free)
+                if len(idx) < 3:
+                    dq = np.zeros(6, dtype=float)
+                    break
+                j_sub = j_cur[:, idx]
+                if len(idx) < 6:
+                    j_w = j_sub * POS_PRIORITY_WEIGHT[:, None]
+                    e_w = err * POS_PRIORITY_WEIGHT
+                else:
+                    j_w = j_sub
+                    e_w = err
+                if linear_preview:
+                    j_w = j_w.copy()
+                    e_w = e_w.copy()
+                    j_w[:3] *= 10
+                    e_w[:3] *= 10
+                dq_sub = j_w.T @ np.linalg.solve(j_w @ j_w.T + (lam * lam) * np.eye(6), e_w)
+                dq = np.zeros(6, dtype=float)
+                dq[idx] = dq_sub
+                largest = float(np.max(np.abs(dq)))
+                if largest > MAX_STEP_RAD:
+                    dq *= MAX_STEP_RAD / largest
+                q_raw = q_cur + dq
+                viol = [int(i) for i in idx if q_raw[i] < lo_rad[i] - 1e-6 or q_raw[i] > hi_rad[i] + 1e-6]
+                if not viol:
+                    break
+                for i in viol:
+                    free[i] = False
+                    limited_set.add(f'J{i + 1}')
+            else:
+                dq = np.zeros(6, dtype=float)
+            q_cur = np.clip(q_cur + dq, lo_rad, hi_rad)
+
+        return q_cur, sorted(limited_set)

@@ -13,10 +13,13 @@ import threading
 from threading import Lock
 import time
 from time import monotonic_ns
-import xml.etree.ElementTree as ET
 
 import numpy as np
 
+from agilex.piper.teleop_kinematics import (
+    SINGULARITY_SIGMA_MIN, TIP_OFFSET_Z_M, _PiperKinematics, _mat_to_rpy_deg,
+    _soft_bounds_rad, workspace_margins, workspace_violation,
+)
 from common import teleop_contract as contract
 from common.vendor_runtime import action_schema, tool
 
@@ -37,23 +40,13 @@ MAX_ANG_SPEED = 0.75         # rad/s
 DEFAULT_LIN_ACCEL = 0.60     # m/s^2 slew limiter (<=270 ms ramp-down from boost)
 DEFAULT_ANG_ACCEL = 2.00     # rad/s^2 slew limiter (<=325 ms ramp-down from boost)
 
-# URDF-derived workspace guard defaults evaluated on the FK tip (configurable per site):
-# - piper_description.urdf shoulder origin Z = 0.123 m; link2 + link3 + wrist + tip ~= 0.68 m
-# - r_max_m = 0.54 m keeps ~20% margin inside full kinematic extension
-# - r_min_m = 0.15 m keeps FK tip clear of the base column radius
-# - z_min_m = 0.05 m provides a virtual tabletop clearance above base Z = 0
+# Compatibility defaults for installations without explicit site bounds.
 DEFAULT_Z_MIN_M = 0.05
 DEFAULT_R_MIN_M = 0.15
 DEFAULT_R_MAX_M = 0.54
 DEFAULT_JOINT_MARGIN_DEG = 2.0
-SINGULARITY_SIGMA_MIN = 0.035
 
-# Hardware execution defaults (active only after explicit `arm`).
-# Calibrated on Shanghai PiPER #018 (`can_a`, Jetson Orin NX, 2026-12-22):
-# - speed_percent=5 crawled (~5 deg/s) and hit 3.0 deg tracking error after 7 ticks;
-# - speed_percent=10 with 0.6 deg/tick ran 390 ticks (~19.5 s) before open-loop lag tripped 3.0 deg;
-# - speed_percent=15 with bounded lead (1.5 deg) and 0.8 deg/tick keeps firmware responsive while
-#   software linear/angular speeds and slew limits govern actual end-effector pace.
+# Hardware execution defaults (active only after explicit arm; require site validation).
 DEFAULT_HW_RATE_HZ = 20.0
 DEFAULT_SPEED_PERCENT = 15
 MAX_SPEED_PERCENT = 30
@@ -65,14 +58,7 @@ STALL_TIMEOUT_S = 0.45
 DEFAULT_GRIPPER_TORQUE_NM = 0.5
 RECENT_EVENTS_MAXLEN = 30
 
-DAMPING = 0.025              # Base DLS damping; increases adaptively near singularities
-MAX_STEP_RAD = 0.05          # Direction-preserving per-step joint clamp (~2.86 deg)
-POS_PRIORITY_WEIGHT = np.array([1.0, 1.0, 1.0, 0.15, 0.15, 0.15], dtype=float)
-MAX_CONSTRAINED_POS_ERR_M = 0.0015  # 1.5 mm stall threshold when locked joints block translation
-SHOULDER_Z_M = 0.123         # joint1 Z origin from piper_description.urdf
-TIP_OFFSET_Z_M = 0.1358      # link6 -> gripper tip from piper_description.urdf
 DEFAULT_WORK_POSE_DEG = (0.0, 80.0, -75.0, 0.0, 40.0, 0.0)
-URDF_PATH = Path(__file__).with_name('resource') / 'upstream' / 'piper_description.urdf'
 FATAL_INPUT_STATES = frozenset(('ps_stop', 'disconnected', 'invalid_input', 'out_of_order', 'source_changed'))
 
 
@@ -112,48 +98,6 @@ def _validate(frame, clock, now):
     return frame
 
 
-def _rot_rpy(roll, pitch, yaw):
-    cr, sr = math.cos(roll), math.sin(roll)
-    cp, sp = math.cos(pitch), math.sin(pitch)
-    cy, sy = math.cos(yaw), math.sin(yaw)
-    return np.array([
-        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
-        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
-        [-sp, cp * sr, cp * cr],
-    ], dtype=float)
-
-
-def _rot_axis(axis, angle):
-    norm = float(np.linalg.norm(axis))
-    a = axis / (norm or 1.0)
-    c, s = math.cos(angle), math.sin(angle)
-    skew = np.array([[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]])
-    return np.eye(3) + s * skew + (1.0 - c) * (skew @ skew)
-
-
-def _exp_so3(rotvec):
-    angle = float(np.linalg.norm(rotvec))
-    return np.eye(3) if angle < 1e-12 else _rot_axis(rotvec / angle, angle)
-
-
-def _log_so3(rot):
-    tr = max(-1.0, min(1.0, (float(np.trace(rot)) - 1.0) * 0.5))
-    theta = math.acos(tr)
-    vec = np.array([rot[2, 1] - rot[1, 2], rot[0, 2] - rot[2, 0], rot[1, 0] - rot[0, 1]], dtype=float)
-    return 0.5 * vec if theta < 1e-7 else (theta / (2.0 * math.sin(theta))) * vec
-
-
-def _mat_to_rpy_deg(rot):
-    pitch = math.asin(max(-1.0, min(1.0, -float(rot[2, 0]))))
-    if abs(math.cos(pitch)) > 1e-6:
-        roll = math.atan2(float(rot[2, 1]), float(rot[2, 2]))
-        yaw = math.atan2(float(rot[1, 0]), float(rot[0, 0]))
-    else:
-        roll = 0.0
-        yaw = math.atan2(-float(rot[0, 1]), float(rot[1, 1]))
-    return [math.degrees(roll), math.degrees(pitch), math.degrees(yaw)]
-
-
 def _slew_twist(current, target, dt, max_lin_accel, max_ang_accel):
     """Rate-limit Cartesian velocity changes smoothly (like PR #937's slew limiter)."""
     if dt <= 0.0:
@@ -168,155 +112,32 @@ def _slew_twist(current, target, dt, max_lin_accel, max_ang_accel):
     return tuple(out)
 
 
-def _guard_workspace(pos, twist, *, z_min_m, r_min_m, r_max_m):
-    """One-way velocity projection against floor, base cylinder, and reach sphere."""
-    v = np.array(twist[:3], dtype=float)
-    w = np.array(twist[3:], dtype=float)
-    guards = []
-
-    if pos[2] <= z_min_m and v[2] < 0.0:
-        v[2] = 0.0
-        guards.append('floor_guard')
-
-    xy = pos[:2]
-    r_xy = float(np.linalg.norm(xy))
-    if r_xy <= r_min_m and r_xy > 1e-6:
-        radial = xy / r_xy
-        inward = float(np.dot(v[:2], radial))
-        if inward < 0.0:
-            v[:2] -= inward * radial
-            guards.append('base_guard')
-
-    rel = pos - np.array([0.0, 0.0, SHOULDER_Z_M])
-    r_reach = float(np.linalg.norm(rel))
-    if r_reach >= r_max_m and r_reach > 1e-6:
-        outward_dir = rel / r_reach
-        outward = float(np.dot(v, outward_dir))
-        if outward > 0.0:
-            v -= outward * outward_dir
-            guards.append('reach_guard')
-
-    return tuple(float(x) for x in (*v, *w)), guards
+def _bounded_target(goal, previous, measured, low, high, step, lead):
+    """Intersect constraints on the SDK's integer millidegree grid."""
+    if not all(math.isfinite(v) for v in (goal, previous, measured, low, high)):
+        raise ValueError('Non-finite teleop joint target or feedback.')
+    lower = math.ceil(max(low, previous - step, measured - lead) * 1000 - 1e-8)
+    upper = math.floor(min(high, previous + step, measured + lead) * 1000 + 1e-8)
+    if lower > upper:
+        raise ValueError('No joint command satisfies both step and feedback lead limits.')
+    return min(upper, max(lower, round(goal * 1000))) / 1000
 
 
-def _soft_bounds_rad(bounds_deg, margin_deg):
-    soft = []
-    for lo, hi in bounds_deg:
-        margin = min(margin_deg, max(0.0, (hi - lo) / 4.0))
-        soft.append((lo + margin, hi - margin))
-    return np.radians([lo for lo, _ in soft]), np.radians([hi for _, hi in soft])
-
-
-class _PiperKinematics:
-    """Pure-NumPy 6-axis FK and damped least-squares differential IK from the official URDF."""
-
-    def __init__(self, urdf_path=URDF_PATH, *, tip_offset_z_m=TIP_OFFSET_Z_M):
-        root = ET.parse(urdf_path).getroot()
-        joints = {j.attrib['name']: j for j in root.findall('joint')}
-        self._chain = []
-        for idx in range(1, 7):
-            joint = joints[f'joint{idx}']
-            origin = joint.find('origin')
-            axis = joint.find('axis')
-            xyz = np.fromstring(origin.attrib.get('xyz', '0 0 0'), sep=' ') if origin is not None else np.zeros(3)
-            rpy = [float(v) for v in (origin.attrib.get('rpy', '0 0 0').split() if origin is not None else (0, 0, 0))]
-            ax = np.fromstring(axis.attrib.get('xyz', '0 0 1'), sep=' ') if axis is not None else np.array([0., 0., 1.])
-            tf = np.eye(4)
-            tf[:3, :3] = _rot_rpy(*rpy)
-            tf[:3, 3] = xyz
-            self._chain.append((tf, ax))
-        self._tip = np.eye(4)
-        self._tip[:3, 3] = (0.0, 0.0, float(tip_offset_z_m))
-
-    def fk_and_jacobian(self, q_rad):
-        transform = np.eye(4)
-        origins, axes = [], []
-        for (tf, axis), angle in zip(self._chain, q_rad):
-            transform = transform @ tf
-            origins.append(transform[:3, 3].copy())
-            axes.append((transform[:3, :3] @ axis).copy())
-            rot = np.eye(4)
-            rot[:3, :3] = _rot_axis(axis, float(angle))
-            transform = transform @ rot
-        tip = transform @ self._tip
-        pos = tip[:3, 3]
-        jac = np.empty((6, 6), dtype=float)
-        for i in range(6):
-            jac[:3, i] = np.cross(axes[i], pos - origins[i])
-            jac[3:, i] = axes[i]
-        return pos, tip[:3, :3], jac
-
-    def step(self, q_rad, target_pos, target_rot, twist, dt, lo_rad, hi_rad, *, z_min_m, r_min_m, r_max_m):
-        pos, rot, jac = self.fk_and_jacobian(q_rad)
-        sigma_min = float(np.linalg.svd(jac, compute_uv=False)[-1])
-        guarded_twist, guards = _guard_workspace(pos, twist, z_min_m=z_min_m, r_min_m=r_min_m, r_max_m=r_max_m)
-        lam = DAMPING
-        if sigma_min < SINGULARITY_SIGMA_MIN:
-            # Adaptive DLS damping damps only the singular direction without stalling healthy axes.
-            lam = DAMPING + (SINGULARITY_SIGMA_MIN - sigma_min) * 0.8
-            guards.append('singularity_slowdown')
-        if dt <= 0.0 or not any(guarded_twist):
-            return q_rad, pos, rot, pos.copy(), rot.copy(), guarded_twist, guards, [], sigma_min
-        # Sync target on workspace boundaries so no windup accumulates against blocked axes.
-        if any(g in guards for g in ('floor_guard', 'base_guard', 'reach_guard')):
-            target_pos, target_rot = pos.copy(), rot.copy()
-        next_tgt_pos = target_pos + np.asarray(guarded_twist[:3], dtype=float) * dt
-        next_tgt_rot = _exp_so3(np.asarray(guarded_twist[3:], dtype=float) * dt) @ target_rot
-
-        q_cur = q_rad.copy()
-        limited_set = set()
-        for _ in range(3):
-            p_cur, r_cur, j_cur = self.fk_and_jacobian(q_cur)
-            err = np.concatenate((next_tgt_pos - p_cur, _log_so3(next_tgt_rot @ r_cur.T)))
-            if float(np.linalg.norm(err[:3])) < 1e-4 and float(np.linalg.norm(err[3:])) < 1e-3:
-                break
-            free = np.ones(6, dtype=bool)
-            dq = np.zeros(6, dtype=float)
-            # Active-set projection: lock limit-bound joints and solve position-priority over remaining joints.
-            for _as in range(4):
-                idx = np.flatnonzero(free)
-                if len(idx) < 3:
-                    dq = np.zeros(6, dtype=float)
-                    break
-                j_sub = j_cur[:, idx]
-                if len(idx) < 6:
-                    j_w = j_sub * POS_PRIORITY_WEIGHT[:, None]
-                    e_w = err * POS_PRIORITY_WEIGHT
-                else:
-                    j_w = j_sub
-                    e_w = err
-                dq_sub = j_w.T @ np.linalg.solve(j_w @ j_w.T + (lam * lam) * np.eye(6), e_w)
-                dq = np.zeros(6, dtype=float)
-                dq[idx] = dq_sub
-                largest = float(np.max(np.abs(dq)))
-                if largest > MAX_STEP_RAD:
-                    dq *= MAX_STEP_RAD / largest
-                q_raw = q_cur + dq
-                viol = [int(i) for i in idx if q_raw[i] < lo_rad[i] - 1e-6 or q_raw[i] > hi_rad[i] + 1e-6]
-                if not viol:
-                    break
-                for i in viol:
-                    free[i] = False
-                    limited_set.add(f'J{i + 1}')
-            else:
-                dq = np.zeros(6, dtype=float)
-            q_cur = np.clip(q_cur + dq, lo_rad, hi_rad)
-
-        new_pos, new_rot, _ = self.fk_and_jacobian(q_cur)
-        limited = sorted(limited_set)
-        if limited:
-            guards.append('joint_limit_guard')
-            if float(np.linalg.norm(next_tgt_pos - new_pos)) > MAX_CONSTRAINED_POS_ERR_M:
-                # Translation cannot be preserved within 1.5 mm -> stall cleanly with zero windup.
-                return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, guards, limited, sigma_min
-            # Sync target rotation so yielded wrist angle never accumulates windup.
-            next_tgt_rot = new_rot.copy()
-        # Prevent pure wrist rotation from dipping below the virtual tabletop when already near floor.
-        if new_pos[2] < z_min_m - 1e-4 and new_pos[2] < pos[2]:
-            if 'floor_guard' not in guards:
-                guards.append('floor_guard')
-            return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, guards, limited, sigma_min
-        return q_cur, new_pos, new_rot, next_tgt_pos, next_tgt_rot, guarded_twist, guards, limited, sigma_min
+def _stalled_joint(watches, target, measured, now, threshold):
+    """Track sustained error against the last submitted command, independently per axis."""
+    for i, (goal, actual) in enumerate(zip(target, measured)):
+        error = goal - actual
+        if abs(error) < threshold:
+            watches[i] = None
+            continue
+        direction = 1 if error > 0 else -1
+        watch = watches[i]
+        if (watch is None or direction != watch[0]
+                or (actual - watch[1]) * direction >= STALL_PROGRESS_DEG):
+            watches[i] = (direction, actual, now)
+        elif now - watch[2] >= STALL_TIMEOUT_S:
+            return i
+    return None
 
 
 def compute_twist(axes, *, boost_active, linear_speed=DEFAULT_LIN_SPEED,
@@ -356,7 +177,7 @@ def _cfg_bool(cfg, key, default=False):
 
 
 class TeleopControl:
-    def __init__(self, ros2, config, runtime=None):
+    def __init__(self, ros2, config, runtime=None, *, preview_base_top_m=None):
         self.ros = ros2
         self.runtime = runtime
         self.lock = Lock()
@@ -387,13 +208,28 @@ class TeleopControl:
         self.max_tracking_err_deg = _cfg_num(cfg, 'max_tracking_error_deg', DEFAULT_MAX_TRACKING_ERR_DEG, 0.5, 20.0)
         self.hardware_gripper_enabled = _cfg_bool(cfg, 'hardware_gripper_enabled', False)
         self.gripper_torque_nm = _cfg_num(cfg, 'gripper_torque_nm', DEFAULT_GRIPPER_TORQUE_NM, 0.05, 1.0)
-        ws = cfg.get('workspace') or {}
+        ws = cfg.get('workspace', {})
         if not isinstance(ws, dict):
             raise ValueError('teleop_control.workspace must be a mapping')
+        allowed = {'z_min_m', 'r_min_m', 'r_max_m', 'joint_margin_deg'}
+        if set(ws) - allowed:
+            raise ValueError('Unknown teleop_control.workspace setting')
+        self.workspace_overrides = sorted(set(ws) - {'joint_margin_deg'})
         self.z_min_m = _cfg_num(ws, 'z_min_m', DEFAULT_Z_MIN_M, -0.2, 0.5)
         self.r_min_m = _cfg_num(ws, 'r_min_m', DEFAULT_R_MIN_M, 0.0, 0.4)
         self.r_max_m = _cfg_num(ws, 'r_max_m', DEFAULT_R_MAX_M, self.r_min_m + 0.05, 0.70)
-        self.joint_margin_deg = _cfg_num(ws, 'joint_margin_deg', DEFAULT_JOINT_MARGIN_DEG, 0.0, 20.0)
+        self.workspace = dict(z_min_m=self.z_min_m, r_min_m=self.r_min_m, r_max_m=self.r_max_m)
+        # Local geometry demo only. Not selectable by the canvas or deployment YAML.
+        if preview_base_top_m is not None:
+            if runtime is not None:
+                raise ValueError('Preview workspace requires a simulator without a hardware runtime')
+            if not math.isfinite(preview_base_top_m) or preview_base_top_m <= self.z_min_m:
+                raise ValueError('Preview base top must be above the floor')
+            self.workspace.update(base_top_m=preview_base_top_m, r_max_m=None)
+        if 'joint_margin_deg' in ws and 'joint_margin_deg' in cfg:
+            raise ValueError('Specify joint_margin_deg only once')
+        self.joint_margin_deg = _cfg_num(ws if 'joint_margin_deg' in ws else cfg,
+                                         'joint_margin_deg', DEFAULT_JOINT_MARGIN_DEG, 0.0, 20.0)
         self._kin = _PiperKinematics(tip_offset_z_m=self.tip_offset_z_m) if self.bounds else None
         if self.bounds:
             self._lo_rad, self._hi_rad = _soft_bounds_rad(self.bounds, self.joint_margin_deg)
@@ -410,8 +246,11 @@ class TeleopControl:
         self._hw_tracking_err_deg = 0.0
         self._hw_max_tracking_err_deg = 0.0
         self._hw_target_twist = (0.0,) * 6
-        self._hw_pending_gripper = None
+        self._input_fault = None
+        self._release_epoch = 0
         self._events = deque(maxlen=RECENT_EVENTS_MAXLEN)
+        self._trace = deque(maxlen=40)
+        self._hw_bounds = None
         self._reset(reset_gripper=True)
 
     def _record_event(self, kind, detail=None):
@@ -435,6 +274,8 @@ class TeleopControl:
 
     def _sync_target(self):
         self.pose, self.manipulability, self._target_pos, self._target_rot = self._pose_from_joints(self.joints)
+        self._preview_path = None
+        self._preview_tip = self._target_pos.copy()
 
     def _reset(self, *, reset_gripper=False):
         self.topic = self.source = self.stamp = None
@@ -462,6 +303,7 @@ class TeleopControl:
             'arm': (['workspace_clear', 'take_control'], 'Enable guarded real-arm CAN teleoperation on shared PiperRuntime'),
             'disarm': ([], 'Stop hardware teleoperation and submit measured-pose hold'),
             'info': ([], 'Read joints, Cartesian pose, guards, hardware state, gripper, and input health'),
+            'trace': ([], 'Read the last 40 hardware feedback samples and preceding targets'),
             'stop': ([], 'Disarm, unbind gamepad, and clear stop_unconfirmed after inspection'),
         }, {
             'input_topic': {'type': 'string', 'description': 'Connected gamepad topic'},
@@ -536,8 +378,11 @@ class TeleopControl:
             with self.lock:
                 if self.input_state == 'preview':
                     self._block('release_required')
+                self._input_fault = None
                 self._hw_cancel.clear()
                 self._hw_state = 'arming'
+                self._trace.clear()
+                self._hw_bounds = None
                 self._hw_reason = None
                 self._hw_hold_submitted = False
                 self._hw_hold_error = None
@@ -597,6 +442,7 @@ class TeleopControl:
         period = 1.0 / self.hardware_rate_hz
 
         with self.lock:
+            self._hw_bounds = (np.degrees(lo_rad), np.degrees(hi_rad))
             self.joints = list(initial.joints_deg)
             self._sync_target()
             self.twist = (0.0,) * 6
@@ -605,16 +451,28 @@ class TeleopControl:
 
         attempted = False
         needs_release_hold = False
+        submitted_epoch = None
         last_target = None
-        progress_joints = None
-        progress_at = None
+        watches = [None] * 6
+        stall_threshold = min(self.max_lead_deg * 0.7, 0.5)
         last_log_at = 0.0
         last_guards_logged = ()
         reason = 'disarmed'
 
+        def require_live_input():
+            # SDK mode selection and feedback reads can outlast a deadman press.
+            self._check_hw_active()
+            with self.lock:
+                if self._input_fault:
+                    raise RuntimeError(self._input_fault)
+                if self.input_state != 'preview' or self._release_epoch != epoch:
+                    raise RuntimeError('deadman_released_during_submission')
+                if self.stamp is None or not 0 <= monotonic_ns() - self.stamp <= MAX_AGE:
+                    raise RuntimeError('stale')
+
         def mark_attempted():
             nonlocal attempted
-            self._check_hw_active()
+            require_live_input()
             attempted = True
 
         try:
@@ -627,16 +485,24 @@ class TeleopControl:
                     now_ns = monotonic_ns()
                     if self.stamp is not None and (now_ns - self.stamp) > MAX_AGE:
                         self._block('stale')
+                    if self._input_fault:
+                        reason = self._input_fault
+                        break
                     card_state = self.input_state
+                    epoch = self._release_epoch
+                    if needs_release_hold and epoch != submitted_epoch:
+                        card_state = 'ready'  # even a short release between ticks requires a hold
+                    self._trace.append({
+                        'monotonic_s': tick_start, 'measured_deg': tuple(measured.joints_deg),
+                        'previous_target_deg': last_target, 'input_state': card_state,
+                        'previous_guards': tuple(self.guards), 'limited_joints': tuple(self.limited_joints),
+                    })
                     target_twist = self._hw_target_twist
                     pending_grip = self._hw_pending_gripper
                     self._hw_pending_gripper = None
 
-                if card_state in FATAL_INPUT_STATES:
+                if card_state in FATAL_INPUT_STATES or (card_state == 'stale' and attempted):
                     reason = card_state
-                    break
-                if card_state == 'stale' and attempted:
-                    reason = 'stale'
                     break
 
                 if card_state == 'preview':
@@ -647,8 +513,6 @@ class TeleopControl:
                             self.twist = (0.0,) * 6
                             self._record_event('streaming_start', f'joints={[round(v, 2) for v in measured.joints_deg]}')
                         last_target = tuple(round(float(v), 3) for v in measured.joints_deg)
-                        progress_joints = tuple(measured.joints_deg)
-                        progress_at = tick_start
                     else:
                         errs = [abs(t - m) for t, m in zip(last_target, measured.joints_deg)]
                         max_err = max(errs)
@@ -663,36 +527,39 @@ class TeleopControl:
                             with self.lock:
                                 self._record_event('diverged', detail)
                             raise RuntimeError(f'Measured joints diverged from teleop tracking target ({detail}).')
-                        if progress_joints is None or any(
-                                abs(m - p) >= STALL_PROGRESS_DEG
-                                for m, p in zip(measured.joints_deg, progress_joints)):
-                            progress_joints = tuple(measured.joints_deg)
-                            progress_at = tick_start
+                        stalled = _stalled_joint(watches, last_target, measured.joints_deg,
+                                                 tick_start, stall_threshold)
+                        if stalled is not None:
+                            detail = (f'stalled J{stalled + 1} target={last_target[stalled]:.2f} '
+                                      f'measured={measured.joints_deg[stalled]:.2f} err={errs[stalled]:.2f}deg')
+                            with self.lock:
+                                self._record_event('diverged', detail)
+                            raise RuntimeError(f'Measured joints diverged from teleop tracking target ({detail}).')
 
                     with self.lock:
                         slewed = _slew_twist(self.twist, target_twist, period, self.lin_accel, self.ang_accel)
                         q_next, pos, rot, tgt_pos, tgt_rot, applied, guards, limited, sigma_min = self._kin.step(
                             np.radians(last_target), self._target_pos, self._target_rot, slewed, period,
                             lo_rad, hi_rad,
-                            z_min_m=self.z_min_m, r_min_m=self.r_min_m, r_max_m=self.r_max_m,
+                            **self.workspace,
                         )
                         q_deg = [float(v) for v in np.degrees(q_next)]
                         clamped = tuple(
-                            round(
-                                min(
-                                    h_hi,
-                                    max(
-                                        h_lo,
-                                        max(m - self.max_lead_deg, min(m + self.max_lead_deg,
-                                            max(prev - self.max_hw_step_deg, min(prev + self.max_hw_step_deg, q)))),
-                                    ),
-                                ),
-                                3,
-                            )
-                            for q, prev, m, h_lo, h_hi in zip(q_deg, last_target, measured.joints_deg, hard_lo, hard_hi)
+                            _bounded_target(q, prev, m, low, high, self.max_hw_step_deg, self.max_lead_deg)
+                            for q, prev, m, low, high in zip(q_deg, last_target, measured.joints_deg, hard_lo, hard_hi)
                         )
-                        if any(abs(c - q) > 1e-3 for c, q in zip(clamped, q_deg)):
-                            pos, rot, _ = self._kin.fk_and_jacobian(np.radians(clamped))
+                        # Rounding and per-axis lead/step clamps can change the Cartesian direction.
+                        pos, rot, _ = self._kin.fk_and_jacobian(np.radians(clamped))
+                        before, before_rot, _ = self._kin.fk_and_jacobian(np.radians(last_target))
+                        violation = workspace_violation(workspace_margins(before, **self.workspace),
+                                                        workspace_margins(pos, **self.workspace))
+                        if violation:
+                            if violation not in guards:
+                                guards.append(violation)
+                            clamped = last_target
+                            pos, rot = before, before_rot
+                            applied = (0.0,) * 6
+                        if violation or any(abs(c - q) > 1e-3 for c, q in zip(clamped, q_deg)):
                             tgt_pos, tgt_rot = pos.copy(), rot.copy()
                         self._target_pos, self._target_rot = tgt_pos, tgt_rot
                         self.twist = applied
@@ -707,26 +574,14 @@ class TeleopControl:
                             if guards:
                                 self._record_event('guards', f'guards={guards} limited={limited}')
 
-                    lead_errs = [abs(c - m) for c, m in zip(clamped, measured.joints_deg)]
-                    max_lead_err = max(lead_errs)
-                    if (progress_at is not None
-                            and max_lead_err >= min(self.max_lead_deg * 0.7, 0.5)
-                            and (tick_start - progress_at) >= STALL_TIMEOUT_S):
-                        idx = lead_errs.index(max_lead_err)
-                        detail = (f'stalled J{idx + 1} target={clamped[idx]:.2f} '
-                                  f'measured={measured.joints_deg[idx]:.2f} err={max_lead_err:.2f}deg')
-                        with self.lock:
-                            self._record_event('diverged', detail)
-                        raise RuntimeError(f'Measured joints diverged from teleop tracking target ({detail}).')
-
                     if clamped != last_target:
-                        send_target(driver, clamped, self.speed_percent, 'joints', self._check_hw_active,
-                                    on_submission=mark_attempted, on_target_submission=self._check_hw_active)
+                        send_target(driver, clamped, self.speed_percent, 'joints', require_live_input,
+                                    on_submission=mark_attempted, on_target_submission=require_live_input)
+                        submitted_epoch = epoch
                         last_target = clamped
                         needs_release_hold = True
                         with self.lock:
                             self._hw_applied += 1
-                            self._hw_state = 'streaming'
                             if tick_start - last_log_at >= 1.0:
                                 last_log_at = tick_start
                                 self._record_event(
@@ -736,14 +591,13 @@ class TeleopControl:
                                     f'err={self._hw_tracking_err_deg:.2f}deg max_err={self._hw_max_tracking_err_deg:.2f}deg '
                                     f'guards={guards}',
                                 )
-                    else:
-                        with self.lock:
-                            self._hw_state = 'streaming'
+                    with self.lock:
+                        self._hw_state = 'streaming'
 
                     if pending_grip is not None and self.hardware_gripper_enabled:
                         driver.command_gripper(
                             pending_grip, self.gripper_torque_nm,
-                            require_enabled=True, require_permission=self._check_hw_active,
+                            require_enabled=True, require_permission=require_live_input,
                         )
                         with self.lock:
                             self._record_event('gripper_cmd', f'width_mm={pending_grip:.1f}')
@@ -755,8 +609,7 @@ class TeleopControl:
                         with self.lock:
                             self._record_event('release_hold', f'joints={[round(v, 2) for v in measured.joints_deg]}')
                     last_target = None
-                    progress_joints = None
-                    progress_at = None
+                    watches = [None] * 6
                     last_guards_logged = ()
                     with self.lock:
                         self.joints = list(measured.joints_deg)
@@ -796,13 +649,19 @@ class TeleopControl:
         return {'state': 'disarmed', 'reason': reason, 'hold_submitted': attempted, 'hold_error': None}
 
     def stop(self):
+        with self._hw_lifecycle:
+            self._stop_locked()
+
+    def _stop_locked(self):
         with self.lock:
             was_unconfirmed = self._hw_state == 'stop_unconfirmed'
         self.disarm()
         with self.lock:
+            if self._hw_thread is not None and self._hw_thread.is_alive():
+                raise RuntimeError('Teleop worker is still stopping; stop not confirmed.')
             node, self.node = self.node, None
             self._reset(reset_gripper=False)
-            if was_unconfirmed and (self._hw_thread is None or not self._hw_thread.is_alive()):
+            if was_unconfirmed:
                 self._hw_state = 'disarmed'
                 self._hw_hold_error = None
         if node is not None:
@@ -813,6 +672,14 @@ class TeleopControl:
 
     def _block(self, reason, *, error=None):
         prev_state = self.input_state
+        if prev_state == 'preview':
+            self._release_epoch += 1
+        self._hw_pending_gripper = None
+        # A following neutral frame must not erase a fault between worker ticks.
+        if self._hw_state in ('arming', 'armed', 'streaming') and (
+                reason in FATAL_INPUT_STATES or (reason == 'stale' and (
+                    prev_state == 'preview' or self._hw_state == 'streaming'))):
+            self._input_fault = self._input_fault or reason
         self.input_state = reason
         self.input_error = None if error is None else str(error)[:160]
         self.released = False
@@ -864,20 +731,20 @@ class TeleopControl:
             if curr_buttons['ps']:
                 return self._block('ps_stop')
             held = self._deadman_held(frame)
-            if not held and not frame['active']:
-                self.input_state, self.released, self.twist, self._hw_target_twist = 'ready', True, (0.0,) * 6, (0.0,) * 6
+            if not held:
+                if self.input_state == 'preview':
+                    self._release_epoch += 1
+                self._hw_pending_gripper = None
+                if not frame['active']:
+                    self.released = True
+                if not self.released:
+                    return self._block('release_required')
+                self.input_state = 'ready'
+                self.twist = self._hw_target_twist = (0.0,) * 6
                 self.guards, self.limited_joints, self.boost_active = [], [], False
-                if self._hw_state not in ('armed', 'streaming', 'disarming'):
+                if self._hw_state not in ('arming', 'armed', 'streaming', 'disarming'):
                     self._sync_target()
                 return
-            if not held:
-                self.input_state, self.twist, self._hw_target_twist = 'ready', (0.0,) * 6, (0.0,) * 6
-                self.guards, self.limited_joints, self.boost_active = [], [], False
-                if self._hw_state not in ('armed', 'streaming', 'disarming'):
-                    self._sync_target()
-                if self.released:
-                    return
-                return self._block('release_required')
             if not self.released or not frame['active']:
                 return self._block('release_required')
 
@@ -922,8 +789,18 @@ class TeleopControl:
             q_next, pos, rot, tgt_pos, tgt_rot, applied, guards, limited, sigma_min = self._kin.step(
                 np.radians(self.joints), self._target_pos, self._target_rot, slewed, dt,
                 self._lo_rad, self._hi_rad,
-                z_min_m=self.z_min_m, r_min_m=self.r_min_m, r_max_m=self.r_max_m,
+                **self.workspace,
             )
+            if self.workspace['r_max_m'] is None:
+                self._preview_path = None
+                if dt > 0 and any(slewed[:3]):
+                    self._preview_path = {
+                        'request_m_s': list(slewed[:3]),
+                        'velocity_m_s': ((pos - self._preview_tip) / dt).round(5).tolist(),
+                        'reference_mm': (tgt_pos * 1000).round(3).tolist(),
+                        'cross_track_mm': round(float(np.linalg.norm(pos - tgt_pos)) * 1000, 3),
+                    }
+                self._preview_tip = pos.copy()
             self._target_pos, self._target_rot = tgt_pos, tgt_rot
             self.twist = applied
             self.guards = guards
@@ -932,6 +809,39 @@ class TeleopControl:
             self.joints = [float(v) for v in np.degrees(q_next)]
             self.pose = [round(float(v) * 1000.0, 2) for v in pos] + [round(v, 2) for v in _mat_to_rpy_deg(rot)]
             self.input_state = 'preview'
+
+    def _limit_info(self):
+        if not self._kin:
+            return None
+        if self._trace:
+            sample = self._trace[-1]
+            q = sample['measured_deg']
+            lo, hi = self._hw_bounds
+            source = 'last_feedback'
+            age_ms = round((time.monotonic() - sample['monotonic_s']) * 1000, 1)
+        else:
+            q = self.joints
+            lo, hi = np.degrees(self._lo_rad), np.degrees(self._hi_rad)
+            source, age_ms = 'preview', None
+        p, _, jac = self._kin.fk_and_jacobian(np.radians(q))
+        margins = np.minimum(hi - q, q - lo)
+        clearance = workspace_margins(p, **self.workspace)
+        return {
+            'source': source, 'sample_age_ms': age_ms,
+            'soft_margin_deg': margins.round(3).tolist(),
+            'nearest_joint': f'J{int(np.argmin(margins)) + 1}',
+            'base_margin_mm': round(clearance['base_guard'] * 1000, 1),
+            'floor_margin_mm': round(clearance['floor_guard'] * 1000, 1),
+            'reach_margin_mm': round(clearance['reach_guard'] * 1000, 1) if 'reach_guard' in clearance else None,
+            'sigma_min': round(float(np.linalg.svd(jac, compute_uv=False)[-1]), 5),
+        }
+
+    def _constraint_state(self, input_state):
+        if input_state != 'preview':
+            return 'inactive'
+        if any(g != 'singularity_slowdown' for g in self.guards):
+            return 'limited' if any(self.twist) else 'blocked'
+        return 'damped' if self.guards else 'clear'
 
     def _snapshot_info(self):
         with self.lock:
@@ -942,6 +852,8 @@ class TeleopControl:
             return {
                 'state': 'ready' if self.node is not None else 'idle',
                 'input_state': input_state,
+                'constraint_state': self._constraint_state(input_state),
+                'preview_path': self._preview_path if input_state == 'preview' else None,
                 'input_error': self.input_error,
                 'dry_run': not hw_live,
                 'hardware_state': self._hw_state,
@@ -961,12 +873,18 @@ class TeleopControl:
                 'guards': [] if stale else list(self.guards),
                 'limited_joints': [] if stale else list(self.limited_joints),
                 'manipulability': round(self.manipulability, 4),
-                'workspace': {'z_min_mm': round(self.z_min_m * 1000, 1),
+                'joint_margin_deg': self.joint_margin_deg,
+                'workspace': {'frame': 'base', 'configured_fields': self.workspace_overrides.copy(),
+                              'z_min_mm': round(self.z_min_m * 1000, 1),
                               'r_min_mm': round(self.r_min_m * 1000, 1),
-                              'r_max_mm': round(self.r_max_m * 1000, 1)},
+                              'base_top_mm': (round(self.workspace['base_top_m'] * 1000, 1)
+                                              if 'base_top_m' in self.workspace else None),
+                              'r_max_mm': (round(self.r_max_m * 1000, 1)
+                                           if self.workspace['r_max_m'] is not None else None)},
                 'simulated_joints_deg': self.joints.copy(),
                 'simulated_pose_mm_deg': self.pose.copy(),
                 'simulated_gripper_mm': self.width,
+                'limits': self._limit_info(),
                 'recent_events': list(self._events),
             }
 
@@ -976,6 +894,7 @@ class TeleopControl:
             'arm': {'workspace_clear', 'take_control'},
             'disarm': set(),
             'info': set(),
+            'trace': set(),
             'stop': set(),
         }
         if action not in allowed:
@@ -984,6 +903,10 @@ class TeleopControl:
         extra = set(args) - allowed[action] - {'_tool_name', 'action', 'instance_id', 'input_topic'}
         if extra:
             raise ValueError(f'Unsupported parameter(s) for teleop_control {action}: {sorted(extra)}')
+        if action == 'trace':
+            with self.lock:
+                return {'hardware_state': self._hw_state, 'hardware_reason': self._hw_reason,
+                        'samples': list(self._trace)}
         if action == 'stop':
             self.stop()
             with self.lock:

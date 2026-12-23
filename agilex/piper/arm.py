@@ -569,7 +569,7 @@ class PiperDriver:
         return self._wait_confirmation(lambda s: s.control_mode == state.control_mode and teaching_stopped(s),
                                        sent_at, "已停止示教活动；未接管电脑控制。")
 
-    def _gripper_command(self, width, torque, enabled=True):
+    def _gripper_command(self, width, torque, enabled=True, *, require_permission=None, require_enabled=None):
         from agilex.piper.control import ready_to_move
         with self._send_lock:
             self._check_cancelled()
@@ -581,7 +581,14 @@ class PiperDriver:
             if (not math.isfinite(width) or not low <= width <= high
                     or not math.isfinite(torque) or not 0 < torque <= 1):
                 raise ValueError("夹爪开度或力矩超过限位")
+            if require_enabled is not None:
+                from agilex.piper.monitor import fresh_gripper
+                fresh_gripper(grip)
+                if require_enabled and not grip.enabled:
+                    raise RuntimeError("Gripper must be enabled before hardware gripper control.")
             self._check_cancelled()
+            if require_permission is not None:
+                require_permission()
             self.arm.GripperCtrl(round(width*1000), round(torque*1000), 1 if enabled else 0, 0)
 
     def hold_gripper(self, torque=.5):
@@ -594,18 +601,9 @@ class PiperDriver:
         """Submit one non-blocking gripper target under the send lock for streaming loops."""
         if isinstance(width, bool) or not isinstance(width, (int, float)) or not math.isfinite(width):
             raise ValueError("夹爪开度必须是有限数值")
-        from agilex.piper.monitor import fresh_gripper
-        with self._send_lock:
-            self._check_cancelled()
-            if require_permission is not None:
-                require_permission()
-            grip = self.get_gripper()
-            fresh_gripper(grip)
-            if require_enabled and not grip.enabled:
-                raise RuntimeError("Gripper must be enabled before hardware gripper control.")
-            low, high = self.gripper_range()
-            target_width = min(high, max(low, float(width)))
-            self._gripper_command(target_width, torque)
+        low, high = self.gripper_range()
+        self._gripper_command(min(high, max(low, float(width))), torque,
+                              require_permission=require_permission, require_enabled=require_enabled)
 
     def move_gripper(self, width, torque=.5):
         self._gripper_command(width, torque)
