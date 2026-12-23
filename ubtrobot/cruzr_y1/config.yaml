@@ -57,7 +57,7 @@ plugins:
       measured: false
       grasp_distance_cm: 35
       # Where the box is seen whole and the base is aligned with it. Closer
-      # than about 47 cm the bottom of the picture cuts the box off.
+      # than about 45 cm the bottom of the picture cuts the box off.
       align_distance_cm: 55
       forward_scale: 0.9
       sideways_scale: 0.8
@@ -72,16 +72,17 @@ plugins:
       max_spread_m: 0.55
       lift_range_m: [-0.35, 0.4]
       min_move_m: 0.01
-    # How the head camera is mounted. Height and tilt are from the calibration
-    # record; front_offset_m, its distance behind the robot's front edge, has
-    # not been measured. The card refuses to grasp until `camera_trusted` is
-    # set to true, which is to be done only after the pose has been checked on
-    # the robot against a board on the floor at a measured distance.
+    # How the head camera is mounted, measured on 2026-12-23 from a board
+    # lying on the floor 62 cm from the robot's front edge. Height and tilt
+    # are from the pose of its 54 corners; the tilt was confirmed from the
+    # place of the board's centre in the picture, and the distance behind
+    # the front edge follows from the board's distance as measured with a
+    # rule. The camera's yaw is read from the same pose.
     camera:
-      height_m: 1.605
-      pitch_down_deg: 40.06
-      yaw_deg: 0.3
-      front_offset_m: 0.0
+      height_m: 1.581
+      pitch_down_deg: 40.8
+      yaw_deg: 0.4
+      front_offset_m: 0.19
     camera_trusted: false
     # Depth, front to back, of the boxes the robot may pick.
     box_depth_m: 0.51

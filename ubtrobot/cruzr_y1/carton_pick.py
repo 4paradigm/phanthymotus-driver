@@ -39,9 +39,9 @@ ROBOT_DIMENSIONS = ('grasp_distance_cm', 'align_distance_cm', 'forward_scale', '
                     'grip_below_top_cm', 'clamp_below_wrist_m', 'shoulder_height_m', 'front_offset_m', 'hook_depth_m',
                     'wrist_behind_tip_m', 'min_spread_m', 'max_spread_m', 'lift_range_m')
 # How the head camera is mounted: its height above the floor, how far it looks
-# down, and how far behind the robot's front edge it sits. The height and the
-# tilt are from the calibration record; the front offset has not been measured.
-DEFAULT_CAMERA = {'height_m': 1.605, 'pitch_down_deg': 40.06, 'yaw_deg': 0.3, 'front_offset_m': 0.0}
+# down, and how far behind the robot's front edge it sits. Measured on
+# 2026-12-23 from a board lying on the floor at a measured distance.
+DEFAULT_CAMERA = {'height_m': 1.581, 'pitch_down_deg': 40.8, 'yaw_deg': 0.4, 'front_offset_m': 0.19}
 JOINT_TOLERANCE_DEG = 0.3
 STEP_MARGIN_DEG = 2.0
 MAX_STEPS_PER_TARGET = 12
@@ -156,9 +156,9 @@ class CartonPickPlugin:
         self.right_model = ArmModel(urdf, 'right')
         self.signs = mirror_signs(urdf)
         self.eye = Camera(**{**DEFAULT_CAMERA, **(config.get('camera') or {})})
-        # The camera's pose has yet to be checked on the robot, against a
-        # board lying on the floor at a measured distance. Until then what it
-        # measures is not to be trusted, and the card does not grasp.
+        # The camera's pose was measured from a board on the floor. The card
+        # still does not grasp until what it measures has been compared with
+        # a rule on the robot itself, box by box.
         self.camera_trusted = config.get('camera_trusted') is True
         # How deep the boxes are that the robot may pick, front to back. A
         # box seen from above shows its top as well as its front, and the

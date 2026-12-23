@@ -3,7 +3,8 @@ import unittest
 
 from carton_camera import Camera, CX, CY, PAD_TOP
 
-CAMERA = Camera(1.605, 40.06)
+# The head camera as measured on the robot on 2026-12-23.
+CAMERA = Camera(1.581, 40.8, 0.4, 0.19)
 
 
 class CameraTests(unittest.TestCase):
@@ -16,22 +17,22 @@ class CameraTests(unittest.TestCase):
             self.assertAlmostEqual(pixel[1] + PAD_TOP, shown[1], delta=0.05)
 
     def test_the_chessboard_appears_where_it_was_measured(self):
-        # The board lay 0.954 m ahead of the camera, 0.1985 m to its left and
-        # 0.735 m below it, as the pose found from its 117 corners says; its
-        # centre showed at (288.3, 178.6) in the camera's own picture.
-        #
-        # Not checked in this test: the pose and the picture disagree by
-        # about two degrees of tilt, several centimetres at a metre's reach.
-        # The board may not have been level. Until that is told apart on the
-        # robot, with the board on the floor at a measured distance, what the
-        # camera measures is not to be trusted for grasping.
-        u, v = CAMERA.project(0.954, 0.1985, -0.7351)
-        self.assertNotAlmostEqual(288.3, u, delta=3.0)
+        # A board of 10 by 7 squares, 2.4 cm each, lay flat on the floor with
+        # its centre 0.62 m from the robot's front edge and its long side
+        # parallel to it. Its centre showed at (327.7, 327.0) in the camera's
+        # own picture, 146 pixels below the centre of the picture.
+        u, v = CAMERA.project(0.62 + CAMERA.front_offset, -0.06, -CAMERA.height)
+        self.assertAlmostEqual(327.7, u, delta=12.0)
+        self.assertAlmostEqual(327.0, v - PAD_TOP, delta=8.0)
+        # Where the board showed is what fixes the tilt: 146 pixels below the
+        # centre of the picture, with the floor 1.58 m down and 0.81 m ahead.
+        self.assertAlmostEqual(146.4, v - PAD_TOP - CY, delta=8.0)
 
-    def test_the_floor_starts_about_two_thirds_of_a_metre_ahead(self):
-        # With the camera looking down 40.06 degrees from 1.605 m.
-        self.assertLess(CAMERA.ground(323, 359)[0], 0.70)
-        self.assertGreater(CAMERA.ground(323, 359)[0], 0.62)
+    def test_the_floor_starts_about_45_cm_ahead_of_the_front_edge(self):
+        # With the camera 1.58 m up, looking down 40.8 degrees, 0.19 m behind the front edge.
+        nearest = CAMERA.ground(323, 359)[0] - CAMERA.front_offset
+        self.assertLess(nearest, 0.48)
+        self.assertGreater(nearest, 0.42)
         # Near the top of the picture the floor is many metres away.
         self.assertGreater(CAMERA.ground(323, 10)[0], 5.0)
 
@@ -39,8 +40,10 @@ class CameraTests(unittest.TestCase):
         # A 0.51 m wide, 0.51 m deep, 0.22 m high box whose near face is 0.80 m
         # ahead of the camera. All eight corners are in view, as with a real
         # detector: the top of the picture is the far edge of the box's top.
-        corners = [CAMERA.project(0.80, left, up - CAMERA.height) for left in (-0.255, 0.255) for up in (0.0, 0.22)]
-        corners += [CAMERA.project(1.31, left, up - CAMERA.height) for left in (-0.255, 0.255) for up in (0.22,)]
+        front = 0.80   # the box's near face, from the robot's front edge
+        near = front + CAMERA.front_offset   # the same place, from the camera
+        corners = [CAMERA.project(near, left, up - CAMERA.height) for left in (-0.255, 0.255) for up in (0.0, 0.22)]
+        corners += [CAMERA.project(near + 0.51, left, up - CAMERA.height) for left in (-0.255, 0.255) for up in (0.22,)]
         bbox = [min(p[0] for p in corners), min(p[1] for p in corners), max(p[0] for p in corners), max(p[1] for p in corners)]
         box = CAMERA.measure_box(bbox, 0.51)
         self.assertAlmostEqual(0.80, box['distance_m'], delta=0.01)
@@ -50,15 +53,17 @@ class CameraTests(unittest.TestCase):
 
     def test_a_box_whose_depth_is_not_its_width(self):
         # 0.51 m wide, 0.30 m deep: the depth has to be told, a rectangle cannot show it.
-        corners = [CAMERA.project(0.80, left, up - CAMERA.height) for left in (-0.255, 0.255) for up in (0.0, 0.22)]
-        corners += [CAMERA.project(1.10, left, up - CAMERA.height) for left in (-0.255, 0.255) for up in (0.22,)]
+        near = 0.80 + CAMERA.front_offset
+        corners = [CAMERA.project(near, left, up - CAMERA.height) for left in (-0.255, 0.255) for up in (0.0, 0.22)]
+        corners += [CAMERA.project(near + 0.30, left, up - CAMERA.height) for left in (-0.255, 0.255) for up in (0.22,)]
         bbox = [min(p[0] for p in corners), min(p[1] for p in corners), max(p[0] for p in corners), max(p[1] for p in corners)]
         box = CAMERA.measure_box(bbox, 0.30)
         self.assertAlmostEqual(0.51, box['width_m'], delta=0.01)
         self.assertAlmostEqual(0.22, box['height_m'], delta=0.01)
 
     def test_a_box_off_to_the_side_is_measured_there(self):
-        corners = [CAMERA.project(1.00, left, up - CAMERA.height) for left in (-0.05, 0.45) for up in (0.0, 0.22)]
+        near = 1.00 + CAMERA.front_offset
+        corners = [CAMERA.project(near, left, up - CAMERA.height) for left in (-0.05, 0.45) for up in (0.0, 0.22)]
         bbox = [min(p[0] for p in corners), min(p[1] for p in corners), max(p[0] for p in corners), max(p[1] for p in corners)]
         box = CAMERA.measure_box(bbox, 0.0)
         # To the robot's left is a negative sideways offset. The bottom edge's

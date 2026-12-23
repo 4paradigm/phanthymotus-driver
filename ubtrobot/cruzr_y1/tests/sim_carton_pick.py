@@ -38,9 +38,9 @@ ROBOT = {
     'max_spread_m': 0.55, 'lift_range_m': [-0.35, 0.4], 'min_move_m': 0.01,
 }
 
-# The head camera as the calibration record describes it, and where it sits on
-# the robot: the same distance behind the front edge as the card is told.
-CAMERA_POSE = {'height_m': 1.605, 'pitch_down_deg': 40.06, 'yaw_deg': 0.3, 'front_offset_m': 0.20}
+# The head camera as it was measured on the robot on 2026-12-23: the same
+# values the card is configured with.
+CAMERA_POSE = {'height_m': 1.581, 'pitch_down_deg': 40.8, 'yaw_deg': 0.4, 'front_offset_m': 0.19}
 
 
 class World:
