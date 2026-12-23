@@ -1,5 +1,6 @@
 """Passive live-color sensor/resource; lifecycle is independent of arm control."""
 import math
+import os
 from functools import partial
 from pathlib import Path
 import threading
@@ -30,6 +31,30 @@ def camera_settings(config):
     if isinstance(warmup, bool) or not isinstance(warmup, (int, float)) or not math.isfinite(warmup) or not 0 <= warmup <= 10:
         raise ValueError('相机预热时间必须在 [0, 10] 秒内')
     return settings
+
+
+def usb_serial_from_sysfs(path):
+    """USB descriptor serial of the USB device owning a sysfs video-node path."""
+    if not path:
+        return None
+    try:
+        resolved = Path(path).resolve(strict=True)
+        for parent in resolved.parents:
+            if (parent / 'idVendor').is_file():
+                return (parent / 'serial').read_text(encoding='ascii').strip() or None
+    except (OSError, UnicodeError):
+        return None
+    return None
+
+
+def video_serial(device, sysfs_root='/sys'):
+    """Resolve a V4L2 character device to its USB descriptor serial via sysfs."""
+    try:
+        number = getattr(Path(device).stat(), 'st_rdev', 0)
+        path = Path(sysfs_root) / 'dev' / 'char' / f'{os.major(number)}:{os.minor(number)}'
+    except (OSError, ValueError, AttributeError):
+        return None
+    return usb_serial_from_sysfs(path)
 
 
 def offline_image(width, height):
@@ -116,6 +141,7 @@ class PiperCameraLive:
         self._capture_fps = self._publish_fps = 0.
         self._publisher = None
         self._metadata = None
+        self._video_serial = None
 
     def _outputs(self):
         return [{'topic': self.topic, 'format': self.FORMAT}]
@@ -161,7 +187,22 @@ class PiperCameraLive:
                 result['status'] = self._state
                 result['device'] = 'PiPER ' + self.runtime.config.get('can_interface', 'can0')
                 result['error'] = public_error(result['error']) if result['error'] else None
+            result['camera_info'] = self._camera_info()
             return result
+
+    def _usb_serial(self):
+        # The device is fixed by config; retry only while sysfs has not yielded
+        # a serial yet (for example, before the node re-enumerates).
+        if self._video_serial is None:
+            self._video_serial = video_serial(self.settings['device'])
+        return self._video_serial
+
+    def _camera_info(self):
+        from common.camera_info import build
+        return [build(
+            topic=self.topic, id='agilex/piper/color', format=self.FORMAT,
+            width=self.settings['width'], height=self.settings['height'], source='unknown',
+            vendor={'serial': self._usb_serial()})]
 
     def _enabled(self):
         return self.settings['enabled'] and self.runtime.camera_enabled

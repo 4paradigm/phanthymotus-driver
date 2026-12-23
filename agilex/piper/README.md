@@ -69,9 +69,56 @@ camera permission are enabled. Optional photo capture/import remains available.
 Depth camera publishes `image/depth-zlib` on the sibling `/camera/depth` topic:
 640×480 little-endian `uint16` millimetres, zero for invalid depth, at up to
 15 Hz (6 Hz on USB 2). A single-frame queue keeps the newest SDK frame, and
-the selected profile controls the rate. Depth uses the sensor's native
-coordinates. Its `camera_info` carries the RealSense factory intrinsics once
-frames arrive.
+the selected profile controls the rate. Frames are always rescaled to
+millimetres before publishing; invalid or out-of-range samples become zero.
+
+#### Camera identity and calibration (`camera_info`)
+
+Both camera cards declare `camera_info` from `info()` in every state; vendor
+fields are nullable and never guessed.
+
+| port | `id` | `format` | geometry | `vendor` keys |
+|---|---|---|---|---|
+| `/camera/live` | `agilex/piper/color` | `image/jpeg` | configured `width` × `height` | `serial` |
+| `/camera/depth` | `intel/realsense/depth` | `image/depth-zlib` | 640 × 480 | `serial`, `sdk_serial`, `realsense_distortion_model`, optional `realsense_rgbd` |
+
+- **`vendor.serial` is the pairing identity.** On both ports it is the **USB
+  descriptor serial** of the camera's USB device, read the same way: the color
+  card resolves `/dev/piper-camera-*` through `/sys/dev/char/<major>:<minor>`
+  to the USB parent's `serial` file; the depth card resolves
+  `rs.camera_info.physical_port` (the sysfs video-node path) to that same USB
+  parent. It is cached after the first successful read and is `null` when sysfs
+  cannot resolve it. Consumers pairing RGB with depth compare
+  `color.vendor.serial` with `depth.vendor.serial` only.
+- **`vendor.sdk_serial`** is `rs.camera_info.serial_number` on the depth device.
+  The SDK serial can differ from the USB descriptor serial (see "Optional
+  RealSense depth" below), so never compare it with the color port's
+  `vendor.serial`. `camera.depth.serial` selects the depth device by this SDK
+  serial.
+- **Color `source: "unknown"`** means the live card does not claim measured
+  color intrinsics (`K`, `D`, `half_fov_rad` are `null`). When the depth card
+  finds a factory color profile at the configured live resolution, those
+  intrinsics are published as `vendor.realsense_rgbd.color`; consumers needing
+  color K for RGB-D read them there, not from the color port.
+- **Depth intrinsics** (`K`, `D` from the opened depth profile, `source:
+  "derived-from-K"`, `vendor.realsense_distortion_model`) appear once the first
+  frame's metadata arrives; before that `K`/`D` are `null` and `source` is
+  `"unknown"`.
+- **`vendor.realsense_rgbd`** is optional and contains exactly two keys:
+  - `color`: `{K, D, distortion_model, width, height, vendor:
+    {realsense_distortion_model}}` from the factory color profile at the live
+    card's configured size.
+  - `depth_to_color`: `{rotation, rotation_order, translation,
+    translation_unit}` — the factory extrinsics mapping native depth-frame
+    points into the color frame. `rotation` is 9 numbers in **column-major**
+    order (reshape `(3, 3)` with `order="F"`); `rotation_order` is always
+    `"column-major"`. `translation` is 3 numbers in **metres**;
+    `translation_unit` is always `"m"`.
+  When no color profile matches or the extrinsics are invalid, the block is
+  absent and the depth card keeps streaming depth-only. There is no
+  `depth_scale_m` in this block: the published topic is already in millimetres
+  (multiply by `0.001` for metres); never use the sensor's native scale as the
+  topic scale.
 
 Long-running requests return a unique `action_id`; their real completed, error
 or cancelled result is POSTed to Core. Receipt timeout is 90 seconds, allowing
@@ -148,10 +195,12 @@ device number, so the override maps exactly three nodes of that camera: set
 (the metadata node beside it) and `PIPER_DEPTH_USB_DEVICE` (its
 `/dev/bus/usb/BBB/DDD`). As with color, recreate the service after
 re-enumeration. With more than one RealSense visible, set `camera.depth.serial`
-to the value reported by `rs.camera_info.serial_number`. The SDK serial can
-differ from the USB enumeration serial. When only one device is visible, the
-serial may be omitted. Only the depth sensor is opened, so the color
-V4L2 stream and photo capture keep working beside it.
+to the value reported by `rs.camera_info.serial_number` (published as
+`vendor.sdk_serial`). The SDK serial can differ from the USB descriptor serial
+published as `vendor.serial`; only the latter pairs the RGB and depth ports.
+When only one device is visible, the serial may be omitted. Only the depth
+sensor is opened, so the color V4L2 stream and photo capture keep working
+beside it.
 
 Each depth interface needs one capture owner. For a camera already acquired
 by a workcell RGB-D driver, use that driver's existing canvas outputs.
