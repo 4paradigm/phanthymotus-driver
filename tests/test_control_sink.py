@@ -755,6 +755,44 @@ def test_velocity_limit_tolerates_single_burst_jitter_when_opted_in_only():
             break
     assert rejected is True
 
+    # Exact boundary test: sender stepping at EXACT max_delta_per_step (0.0165 rad = 0.5 rad/s * 33 ms)
+    # with bunched bridge arrival times 0/40/60/90/120 ms MUST NOT false-reject!
+    clock2, apply2 = FakeClock(), Recorder()
+    sink2 = ControlSink(
+        raw,
+        apply2,
+        clock=clock2,
+        wall_clock=clock2,
+        burst_velocity_window=True,
+    )
+    arrivals = (0, 40, 60, 90, 120)
+    stamps = (0, 33, 66, 99, 132)
+    t0 = clock2()
+    for idx, (arr, st) in enumerate(zip(arrivals, stamps), start=1):
+        if idx > 1:
+            clock2.advance(arr - arrivals[idx - 2])
+        out = sink2.submit(message(clock2, [0.0165 * (idx - 1), 0.0], seq=idx, stamp_ms=t0 + st))
+        assert out.verdict is Verdict.APPLIED, (idx, arr, out)
+
+    # High-rate blast hole check: 1 ms wall spacing with forged +33 ms stamps at 0.0165/step
+    # MUST be rejected by frame 3 (2 ms wall time), well before the 16-entry history cap!
+    clock3, apply3 = FakeClock(), Recorder()
+    sink3 = ControlSink(
+        raw,
+        apply3,
+        clock=clock3,
+        wall_clock=clock3,
+        burst_velocity_window=True,
+    )
+    t3 = clock3()
+    assert sink3.submit(message(clock3, [0.0, 0.0], seq=1, stamp_ms=t3)).verdict is Verdict.APPLIED
+    clock3.advance(1)
+    assert sink3.submit(message(clock3, [0.0165, 0.0], seq=2, stamp_ms=t3 + 33)).verdict is Verdict.APPLIED
+    clock3.advance(1)
+    blast_out = sink3.submit(message(clock3, [0.0330, 0.0], seq=3, stamp_ms=t3 + 66))
+    assert blast_out.verdict is Verdict.REJECTED
+    assert "would move at" in blast_out.reason
+
 
 # ── 7. force-torque abort ────────────────────────────────────────────────────
 

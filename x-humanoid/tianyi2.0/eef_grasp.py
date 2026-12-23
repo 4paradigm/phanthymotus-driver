@@ -85,6 +85,11 @@ INSPIRE_DEFAULT_STANDOFF_M = 0.16
 # Default insert carries palm pocket across standoff (16 cm) + ~2.2 cm median-depth-to-center offset.
 INSPIRE_DEFAULT_INSERT_M = 0.182
 INSPIRE_DEFAULT_RETREAT_M = 0.14
+# Natural ergonomic downward pitch (~15 deg) for tabletop side grasping on Tianyi 2.0:
+# reaching forward to tabletop height (-0.36..-0.41 m below shoulder) at 0 deg forced
+# left_wrist_pitch_joint to -39 deg, stalling motor 16 at its -22.3 deg mechanical stop;
+# 0.26 rad keeps wrist_pitch comfortably in [+14 deg, -8 deg] across the tabletop reach.
+INSPIRE_DEFAULT_APPROACH_TILT_RAD = 0.26
 # Maximum comfortable span between opposed thumb tip and curled fingers (~11 cm).
 INSPIRE_MAX_GRASP_WIDTH_M = 0.11
 
@@ -123,6 +128,7 @@ _THUMB_OPPOSITION_STAGE_THRESHOLD = 45
 def build_inspire_eef_profile(
     *,
     approach_mode: str = "side",
+    approach_tilt_rad: float = INSPIRE_DEFAULT_APPROACH_TILT_RAD,
     standoff_m: float = INSPIRE_DEFAULT_STANDOFF_M,
     insert_depth_m: float = INSPIRE_DEFAULT_INSERT_M,
     retreat_m: float = INSPIRE_DEFAULT_RETREAT_M,
@@ -137,7 +143,7 @@ def build_inspire_eef_profile(
         "name": "tianyi_inspire_rh56",
         "tcp_offset": list(RIGHT_PALM_TCP_OFFSET),
         "approach_mode": str(approach_mode or "side"),
-        "approach_tilt_rad": 0.0,
+        "approach_tilt_rad": float(approach_tilt_rad),
         "standoff_m": float(standoff_m),
         "insert_depth_m": float(insert_depth_m),
         "retreat_m": float(retreat_m),
@@ -380,8 +386,8 @@ def plan_grasp_alignment(
     )
     if gtype == "pinch":
         # Opposed thumb + index pinch zone sits ~3.5-5.0 cm forward of the -5.0 cm palm TCP;
-        # keep slightly more margin on angled/top_down approaches so fingertips clear the tabletop.
-        pinch_back = 0.050 if (approach_mode == "top_down" or approach_tilt >= 0.35) else 0.035
+        # keep slightly more margin on steep angled/top_down approaches (>= 0.40 rad) so fingertips clear the tabletop.
+        pinch_back = 0.050 if (approach_mode == "top_down" or approach_tilt >= 0.40) else 0.035
         insert_depth_m = max(0.0, standoff_m - pinch_back)
     elif gtype == "wide":
         insert_depth_m = max(0.0, standoff_m + min(0.026, surface_to_center_m))
@@ -393,7 +399,7 @@ def plan_grasp_alignment(
     dx_tcp = 0.0
     dy_tcp = 0.0
     if gtype == "pinch":
-        dy_tcp = 0.0 if (approach_mode == "top_down" or approach_tilt >= 0.35) else -0.012
+        dy_tcp = 0.0 if (approach_mode == "top_down" or approach_tilt >= 0.40) else -0.012
     elif gtype in ("power", "wide"):
         # Compute lateral palm clearance dynamically from the measured object width
         # rather than assuming one fixed bottle radius:
@@ -1025,8 +1031,20 @@ class TianyiEefGraspPlugin:
         )
 
     def is_holding(self, side: str = "both") -> bool:
-        """True if `eef_grasp` currently holds an object on `side` ('left'/'right'/'both')."""
-        want = {"left", "right"} if side == "both" else {side}
+        """True if `eef_grasp` currently holds an object on `side` ('left'/'right'/'both').
+
+        Fails closed (checks both sides) for empty, 'auto', 'both', 'all', or
+        unrecognized side tokens so callers cannot bypass the hold guard.
+        """
+        raw = str(side or "").strip().lower()
+        if raw in ("", "both", "all", "auto"):
+            want = {"left", "right"}
+        else:
+            try:
+                norm = normalize_side(raw)
+                want = {"left", "right"} if norm == "both" else {norm}
+            except ValueError:
+                want = {"left", "right"}
         with self._state_lock:
             return bool(self._holding_sides & want)
 

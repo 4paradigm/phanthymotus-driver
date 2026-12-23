@@ -241,8 +241,11 @@ def test_descriptor_matches_tianyi_urdf_links_joints_and_limits():
     assert "urdf_ref" not in raw
     assert [g.name for g in desc.groups] == ["arm_l", "arm_r"]
     assert desc.resources == ("arm_l", "arm_r")
-    assert raw["groups"][0]["tip_link"] == "left_palm_link"
-    assert raw["groups"][1]["tip_link"] == "right_palm_link"
+    assert "tip_link" not in raw["groups"][0]
+    assert "tip_link" not in raw["groups"][1]
+    # Wrist pitch lower bound tightened from -45 deg to -20 deg (measured motor 16 stall at -22.3 deg)
+    assert math.degrees(desc.lower[5]) == pytest.approx(-20.0, abs=0.05)
+    assert math.degrees(desc.lower[12]) == pytest.approx(-20.0, abs=0.05)
 
     # Cross-check against the real Tianyi 2.0 URDF file on disk
     root = ET.parse(URDF_PATH).getroot()
@@ -250,8 +253,8 @@ def test_descriptor_matches_tianyi_urdf_links_joints_and_limits():
     urdf_joints = {el.attrib["name"]: el for el in root.findall("joint")}
 
     assert desc.frame in urdf_links
-    assert raw["groups"][0]["tip_link"] in urdf_links
-    assert raw["groups"][1]["tip_link"] in urdf_links
+    assert arm_servo_mod.LEFT_TIP_LINK in urdf_links
+    assert arm_servo_mod.RIGHT_TIP_LINK in urdf_links
 
     for idx, jname in enumerate(desc.joint_names):
         assert jname in urdf_joints, f"{jname} missing from tianyi2_model.urdf"
@@ -268,6 +271,9 @@ def test_descriptor_matches_tianyi_urdf_links_joints_and_limits():
         elif jname == "right_shoulder_roll_joint":
             assert math.isclose(desc.lower[idx], urdf_lo, abs_tol=2e-3)
             assert math.isclose(desc.upper[idx], math.radians(2.0), abs_tol=1e-5)
+        elif jname in ("left_wrist_pitch_joint", "right_wrist_pitch_joint"):
+            assert math.isclose(desc.lower[idx], math.radians(-20.0), abs_tol=1e-5)
+            assert math.isclose(desc.upper[idx], urdf_hi, abs_tol=2e-3)
         else:
             assert math.isclose(desc.lower[idx], urdf_lo, abs_tol=2e-3)
             assert math.isclose(desc.upper[idx], urdf_hi, abs_tol=2e-3)
@@ -915,8 +921,19 @@ def test_eef_grasp_protects_servo_and_arm_gesture_even_when_arm_servo_disabled(m
     assert info["eef_profile"]["source"] == "estimated"
     assert info["eef_profile"]["standoff_m"] == pytest.approx(eef_mod.INSPIRE_DEFAULT_STANDOFF_M)
 
-    # Hold on left only: servo.start/resume and arm_gesture.reset must be blocked even with arm_servo=None
+    # Hold on left only: servo.start/resume and arm_gesture.reset must be blocked even with arm_servo=None;
+    # per-side is_holding must allow right-only hand actions while blocking left/both/auto/unknown!
     bundle._eef_grasp._holding_sides.add("left")
+    assert bundle._eef_grasp.is_holding("left") is True
+    assert bundle._eef_grasp.is_holding("right") is False
+    assert bundle._eef_grasp.is_holding("auto") is True
+    assert bundle._eef_grasp.is_holding("both") is True
+    assert bundle._eef_grasp.is_holding("arm_l") is True
+    assert bundle._eef_grasp.is_holding("arm_r") is False
+    assert bundle._eef_grasp.is_holding("weird_side") is True
+    assert bundle._hand_motion_problem("right") == ""
+    assert bundle._hand_motion_problem("auto") != ""
+
     blk_servo = bundle.dispatch("servo", {"action": "start", "input_topic": "/actucore/vla/cmd"})
     assert blk_servo["state"] == "error" and blk_servo["owner"] == "eef_grasp"
     blk_resume = bundle.dispatch("servo", {"action": "resume"})
@@ -924,9 +941,13 @@ def test_eef_grasp_protects_servo_and_arm_gesture_even_when_arm_servo_disabled(m
     blk_gest = bundle.dispatch("arm_gesture", {"action": "reset", "side": "left"})
     assert blk_gest["state"] == "error" and blk_gest["owner"] == "eef_grasp"
 
-    # release(side="auto") with only "left" held must release "left" (not hardcoded "right")!
+    # While servo (26-DoF) is active, eef_grasp.grasp is blocked, but safety-positive eef_grasp.release
+    # MUST stay reachable!
+    bundle._servo = SimpleNamespace(reserves_arms_and_hands=lambda: True)
     bundle._eef_grasp.start()
-    rel = bundle._eef_grasp.dispatch("release", {"side": "auto"})
+    blk_grasp = bundle.dispatch("eef_grasp", {"action": "grasp", "side": "left"})
+    assert blk_grasp["state"] == "error" and blk_grasp["owner"] == "servo"
+    rel = bundle.dispatch("eef_grasp", {"action": "release", "side": "auto"})
     assert rel["released"] is True and rel["side"] == "left"
     assert bundle._eef_grasp.held_sides() == []
     bundle._eef_grasp.stop()
@@ -1109,6 +1130,7 @@ def test_eef_grasp_palm_pocket_calibration_and_height_aware_selection():
     prof = eef_mod.build_inspire_eef_profile()
     assert prof["tcp_offset"][:3] == pytest.approx([0.032, 0.0, -0.050])
     assert prof["finger_length_m"] == pytest.approx(0.090)
+    assert prof["approach_tilt_rad"] == pytest.approx(0.26)
 
     # 1. Upright 6.5 cm bottle -> power grasp with ~2.28 cm surface-to-center and ~1.45 cm extra lateral clear
     upright_handoff = {

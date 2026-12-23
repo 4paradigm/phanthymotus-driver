@@ -327,6 +327,10 @@ class TianyiDeviceBundle:
                  remote_mics: list = None):
         self._cfg = cfg
         self._plugins: list = []
+        import threading as _threading
+        self._hand_command_lock = _threading.RLock()
+        self._arm_command_lock = _threading.RLock()
+        self._arm_owner = ""
         plugins_cfg = cfg.get("plugins", {})
 
         if plugins_cfg.get("state", {}).get("enabled", False):
@@ -452,9 +456,6 @@ class TianyiDeviceBundle:
             self._plugins.append(self._eef_grasp)
             print("[bundle] TianyiEefGraspPlugin loaded")
 
-        import threading as _arm_threading
-        self._hand_command_lock = _arm_threading.RLock()
-
         self._servo = None
         if plugins_cfg.get("servo", {}).get("enabled", False):
             from servo import TianyiServoPlugin
@@ -465,8 +466,6 @@ class TianyiDeviceBundle:
             self._plugins.append(self._servo)
             print("[bundle] TianyiServoPlugin loaded")
 
-        self._arm_command_lock = _arm_threading.RLock()
-        self._arm_owner = ""
         self._arm_servo = None
         if plugins_cfg.get("arm_servo", {}).get("enabled", False):
             from arm_servo import TianyiArmServoPlugin
@@ -717,9 +716,15 @@ class TianyiDeviceBundle:
                             if self._arm_owner == "arm.move_ctrl":
                                 self._arm_owner = ""
                     return result
-        if tool_name in ("hand", "eef_grasp", "weigh") and action not in ("info", "start", "stop"):
+        if tool_name in ("hand", "eef_grasp") and action not in ("info", "start", "stop"):
             with self._hand_command_lock:
-                if self._servo_active():
+                # Keep `eef_grasp.release` (safety-positive open hand) reachable even while
+                # `servo` is streaming; only block finger-closing/pre-shape motions.
+                blocks_on_servo = (
+                    tool_name == "hand"
+                    or (tool_name == "eef_grasp" and action in ("prepare_grasp", "grasp", "hold"))
+                )
+                if blocks_on_servo and self._servo_active():
                     return {
                         "state": "error",
                         "owner": "servo",
@@ -728,7 +733,7 @@ class TianyiDeviceBundle:
                             f"pause/stop servo before {tool_name}.{action}"
                         ),
                     }
-                if tool_name in ("hand", "weigh"):
+                if tool_name == "hand":
                     side = str(args.get("side") or "both")
                     problem = self._hand_motion_problem(side)
                     if problem:

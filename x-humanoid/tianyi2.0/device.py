@@ -3911,12 +3911,12 @@ class ArmPlugin:
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action == "move_pos":
-            self._sequence.cancel()
             poses = self._requested_poses(args)
             speed = args.get("speed", 0.5)
             validated = self._validate_command(poses, speed=speed)
             if isinstance(validated, dict):
                 return validated
+            self._sequence.cancel()
             poses, speed = validated
             motor_ids = self._motor_ids()
             check = self._feedback.preflight(self._pos_publisher, motor_ids)
@@ -3937,7 +3937,6 @@ class ArmPlugin:
         elif action == "move_traj":
             return self._handle_move_traj(args)
         elif action == "move_ctrl":
-            self._sequence.cancel()
             poses = self._requested_poses(args)
             kp = args.get("kp", [self._DEFAULT_KP] * 7)
             kd = args.get("kd", [self._DEFAULT_KD] * 7)
@@ -3945,6 +3944,7 @@ class ArmPlugin:
                 poses, kp=kp, kd=kd)
             if isinstance(validated, dict):
                 return validated
+            self._sequence.cancel()
             poses, kp, kd = validated
             motor_ids = self._motor_ids()
             check = self._feedback.preflight(self._ctrl_publisher, motor_ids)

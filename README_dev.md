@@ -1702,10 +1702,9 @@ have a protection it does not have.
 的全部区别：后者把一个机器人到不了的躯干姿态挂进链里，每一拍的手臂解都差同样
 一点，没有一处报错，看起来像标定问题。
 
-#### Optional IK & End-Effector Extensions (`urdf_topic`, `groups[].tip_link`, `motus.grasp/1`)
+#### Optional IK & End-Effector Extensions (`urdf_topic`, `motus.grasp/1`)
 
-- **`urdf_topic`** (optional string in the `motus.control/1` descriptor): ROS 2 topic carrying the robot's URDF XML on `std_msgs/String` with `RELIABLE` + `TRANSIENT_LOCAL` QoS (`common.control.LatchedUrdfPublisher`). Allows generic processors such as ActuCore `ik` to fetch kinematics over DDS with zero per-robot file paths.
-- **`groups[].tip_link`** (optional string on arm groups): exact URDF link name for that arm's flange/palm (e.g. `left_palm_link`, `right_palm_link`) paired with the descriptor's `frame` (e.g. `torso_link`), so `ik` resolves the exact active kinematic chain.
+- **`urdf_topic`** (optional string in the `motus.control/1` descriptor): ROS 2 topic carrying the robot's URDF XML on `std_msgs/String` with `RELIABLE` + `TRANSIENT_LOCAL` QoS (`common.control.LatchedUrdfPublisher`). Allows generic processors such as ActuCore `ik` to fetch kinematics over DDS with zero per-robot file paths; `ik` infers each arm group's tip link directly from the URDF and `joint_names`.
 - **`motus.grasp/1`** (`control/grasp` input, `state/grasp` output): optional lightweight JSON wire protocol between visual manipulation cards (e.g. `armnavi`) and hand/gripper drivers (e.g. `eef_grasp`). Commands carry `{"schema": "motus.grasp/1", "req_id", "op": "prepare_grasp"|"grasp"|"hold"|"release", "side", "grasp_type", "force_level", "object_width_m", "handoff", "stamp_ms"}`; state replies echo `req_id` with `status: "done"|"error"`, `held`, `grasp_status`, and optional `align_and_insert` parameters. Consumers subscribe `state/grasp` with `BEST_EFFORT` QoS (compatible with both `RELIABLE` and `BEST_EFFORT` socket-bridged publishers) and retry idempotently with the same `req_id` until acknowledged. Hand drivers also declare `motus.eef_profile/1` in `info()["eef_profile"]` so Agent Core forwards TCP geometry and envelope radius to `armnavi` / `ik` on canvas start.
 
 ### Message

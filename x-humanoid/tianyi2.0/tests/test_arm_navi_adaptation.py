@@ -320,12 +320,12 @@ def test_inspire_eef_profile_and_alignment_planner():
     # Small object -> auto selects pinch with shorter insert & downward Y bias
     pinch_plan = eef_grasp_mod.plan_grasp_alignment(
         None,
-        handoff={"arm": "arm_r", "standoff_m": 0.12, "target_extent_m": [0.025, 0.05]},
+        handoff={"arm": "arm_r", "standoff_m": 0.12, "target_extent_m": [0.025, 0.09]},
     )
     assert pinch_plan["side"] == "right"
     assert pinch_plan["grasp_type"] == "pinch"
     assert pinch_plan["preshape_angles"][5] == 90  # thumb pre-opposed
-    assert pinch_plan["align_and_insert"]["insert_depth_m"] == pytest.approx(0.095, abs=1e-4)
+    assert pinch_plan["align_and_insert"]["insert_depth_m"] == pytest.approx(0.085, abs=1e-4)
     assert pinch_plan["align_and_insert"]["offset_tcp"][1] < 0.0
 
     # Cup (6.5 cm) -> power grasp; mirrored lateral offset between left and right hand,
@@ -337,16 +337,17 @@ def test_inspire_eef_profile_and_alignment_planner():
         "left", handoff={"standoff_m": 0.12, "target_extent_m": [0.065, 0.11]}
     )
     assert plan_r["grasp_type"] == "power"
-    assert plan_r["align_and_insert"]["insert_depth_m"] == pytest.approx(0.12 + 0.01625, abs=1e-4)
+    assert plan_r["align_and_insert"]["insert_depth_m"] == pytest.approx(0.12 + 0.02275, abs=1e-4)
     assert plan_r["align_and_insert"]["offset_tcp"][0] == -plan_l["align_and_insert"]["offset_tcp"][0]
-    assert prof["arms"]["arm_l"]["tcp_offset"][:3] == pytest.approx([0.032, 0.0, -0.068], abs=1e-4)
+    assert prof["arms"]["arm_l"]["tcp_offset"][:3] == pytest.approx([0.032, 0.0, -0.050], abs=1e-4)
+    assert prof["approach_tilt_rad"] == pytest.approx(0.26, abs=1e-4)
     # Lateral palm clearance scales dynamically with measured object width (slim vs standard vs wide)
     slim_plan = eef_grasp_mod.plan_grasp_alignment("left", object_width_m=0.045)
     std_plan = eef_grasp_mod.plan_grasp_alignment("left", object_width_m=0.070)
     mug_plan = eef_grasp_mod.plan_grasp_alignment("left", object_width_m=0.095)
     assert slim_plan["align_and_insert"]["offset_tcp"][0] < std_plan["align_and_insert"]["offset_tcp"][0]
     assert std_plan["align_and_insert"]["offset_tcp"][0] < mug_plan["align_and_insert"]["offset_tcp"][0]
-    assert std_plan["align_and_insert"]["offset_tcp"][0] == pytest.approx(0.028, abs=1e-4)
+    assert std_plan["align_and_insert"]["offset_tcp"][0] == pytest.approx(0.017, abs=1e-4)
 
     # Oversized object -> wide grasp + explicit warning
     wide_plan = eef_grasp_mod.plan_grasp_alignment("right", object_width_m=0.14)

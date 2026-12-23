@@ -89,15 +89,17 @@ RIGHT_TIP_LINK = "right_palm_link"
 _URDF_PATH = Path(__file__).resolve().parent / "resource" / "tianyi2_model.urdf"
 
 
-# Streaming safety envelope for shoulder roll inward adduction (measured on
-# Tianyi 2.0 10.100.129.72, 2026-12-23): although the CAD URDF allows -15 deg
-# inward on left_shoulder_roll_joint (+15 deg on right), with the arm down/forward
-# motor 12 physically stalls at -0.063 rad (-3.6 deg) and trips err=5 (motor_stall).
-# Clamping streaming inward roll to ±2.0 deg (±0.0349 rad) keeps encoder rest
-# readings (observed ±0.001 rad near 0) safely inside the envelope while preventing
-# IK/ControlSink from driving the upper arm into torso/stop interference.
+# Streaming safety envelopes tightened from Tianyi 2.0 real-hardware measurements
+# (`10.100.129.72`, 2026-12-23):
+# - shoulder_roll inward adduction: CAD URDF allows ±15 deg, but motor 12 physically
+#   stalls at -0.063 rad (-3.6 deg, err=5). Clamping to ±2.0 deg keeps encoder rest
+#   readings inside the envelope while preventing torso/stop interference.
+# - wrist_pitch downward/upward extension: CAD URDF allows -45 deg, but motor 16
+#   (left_wrist_pitch_joint) physically stalls at -22.29 deg (err=5, cur=+5.01 A).
+#   Clamping both arms' streaming wrist_pitch lower bound to -20.0 deg prevents stalls.
 _LEFT_SHOULDER_ROLL_MIN_DEG = -2.0
 _RIGHT_SHOULDER_ROLL_MAX_DEG = 2.0
+_WRIST_PITCH_MIN_DEG = -20.0
 
 
 def _arm_limits_rad() -> tuple[list[float], list[float]]:
@@ -109,6 +111,8 @@ def _arm_limits_rad() -> tuple[list[float], list[float]]:
                 lo_deg = max(float(lo_deg), _LEFT_SHOULDER_ROLL_MIN_DEG)
             elif side_idx == 1 and j_idx == 1:
                 hi_deg = min(float(hi_deg), _RIGHT_SHOULDER_ROLL_MAX_DEG)
+            elif j_idx == 5:
+                lo_deg = max(float(lo_deg), _WRIST_PITCH_MIN_DEG)
             lower.append(round(math.radians(lo_deg), 6))
             upper.append(round(math.radians(hi_deg), 6))
     return lower, upper
@@ -149,7 +153,6 @@ def build_descriptor(
                 "count": 7,
                 "unit": "rad",
                 "resource": "arm_l",
-                "tip_link": LEFT_TIP_LINK,
             },
             {
                 "name": "arm_r",
@@ -157,7 +160,6 @@ def build_descriptor(
                 "count": 7,
                 "unit": "rad",
                 "resource": "arm_r",
-                "tip_link": RIGHT_TIP_LINK,
             },
         ],
         "rate": {
@@ -388,6 +390,8 @@ class TianyiArmServoPlugin:
                     self._urdf_node = node
                 except Exception:
                     return False
+            # Periodic refresh handles domain-bridge restarts (TRANSIENT_LOCAL latch
+            # already serves late-joining subscribers on an unbroken DDS transport).
             return self._urdf_pub.republish_if_stale(self._urdf_node, interval_s=5.0)
 
     def reserves_arms(self) -> bool:

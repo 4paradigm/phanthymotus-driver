@@ -98,10 +98,10 @@ class Verdict(str, Enum):
 # Verdicts that mean the command never reached `apply`.
 _NOT_APPLIED = (Verdict.DROPPED, Verdict.REJECTED, Verdict.ABORTED)
 
-# Opt-in socket-bridge burst-velocity window constants (estimated from ~15–20 ms
-# domain-bridge arrival jitter at 30 Hz, bounded so sustained overspeed is caught
-# within ~2 nominal periods while keeping the ring buffer tiny):
-_BURST_WINDOW_TICKS = 1.9       # sustained wall-clock check horizon in nominal periods
+# Opt-in socket-bridge burst-velocity window constants (for 30 Hz domain-bridge
+# transport whose arrival jitter is bounded below 1 nominal period `1 / expected_hz`
+# — observed ~14–20 ms bursts on Tianyi 2.0 `10.100.129.72`, 2026-12-23):
+_BURST_WINDOW_TICKS = 2.0       # sustained wall-clock check horizon in nominal periods
 _HISTORY_SPAN_TICKS = 4.0       # retain ~4 nominal periods of applied history
 _HISTORY_MIN_MS = 200           # minimum history retention floor (ms)
 _HISTORY_MAX_ENTRIES = 16       # hard cap on retained history entries
@@ -319,7 +319,7 @@ class ControlSink:
             if isinstance(raw_stamp, (int, float)) and not isinstance(raw_stamp, bool)
             else None
         )
-        self._apply_history.append((now, values))
+        self._apply_history.append((now, self._last_msg_stamp_ms, values))
         expected_hz = self.descriptor.expected_hz
         keep_ms = (
             max(_HISTORY_MIN_MS, int(_HISTORY_SPAN_TICKS * 1000.0 / expected_hz))
@@ -766,33 +766,42 @@ class ControlSink:
             # Opt-in socket-bridge jitter handling: when a frame arrives earlier than
             # `1 / expected_hz` in wall time, derive the per-step interval from the
             # sender's own `stamp_ms` gap (capped at `nom_dt`). A sender that truly
-            # blasts faster than nominal rate has small `stamp_dt` and is rejected on
-            # the very first frame; a sender that forges `stamp_ms` is caught by the
-            # sustained wall-clock history check over ~2 nominal ticks (`1.9 * nom_dt`).
+            # sends faster than nominal rate has small `stamp_dt` and is rejected on
+            # the very first early frame; a sender that forges `stamp_ms` is bounded
+            # against wall-clock history allowing at most ONE nominal period (`nom_dt`)
+            # of cumulative transport jitter over any history anchor (closing both
+            # boundary false-rejects at exact `max_delta_per_step` and high-rate blasts).
             step_dt = wall_dt
-            if (
+            has_stamp = (
                 isinstance(msg_stamp_ms, (int, float))
                 and not isinstance(msg_stamp_ms, bool)
-                and self._last_msg_stamp_ms is not None
-            ):
+            )
+            if has_stamp and self._last_msg_stamp_ms is not None:
                 stamp_dt = (float(msg_stamp_ms) - float(self._last_msg_stamp_ms)) / 1000.0
                 if stamp_dt > wall_dt:
                     step_dt = min(stamp_dt, nom_dt)
             checks: list[tuple[tuple[float, ...], float]] = [(self._last_values, step_dt)]
-            if step_dt > wall_dt:
+            if step_dt > wall_dt and self._apply_history:
                 window_s = _BURST_WINDOW_TICKS * nom_dt
-                anchor = None
-                for ts_h, vals_h in reversed(self._apply_history):
-                    span_s = (now - ts_h) / 1000.0
-                    if span_s >= window_s:
-                        anchor = (vals_h, span_s)
+                anchors: list[tuple[int, int | None, tuple[float, ...]]] = []
+                # Always include the oldest retained entry (catches 1 ms blasts on frame 3)
+                # plus the most recent entry spanning >= 2 nominal periods when present.
+                oldest = self._apply_history[0]
+                if oldest[0] < self._last_apply_ms:
+                    anchors.append(oldest)
+                for entry in reversed(self._apply_history):
+                    if entry[0] < self._last_apply_ms and (now - entry[0]) / 1000.0 >= window_s:
+                        if not anchors or entry is not anchors[0]:
+                            anchors.append(entry)
                         break
-                if anchor is None and self._apply_history:
-                    ts_0, vals_0 = self._apply_history[0]
-                    if ts_0 < self._last_apply_ms:
-                        anchor = (vals_0, max((now - ts_0) / 1000.0, nom_dt))
-                if anchor is not None:
-                    checks.append(anchor)
+                for ts_h, st_h, vals_h in anchors:
+                    wall_span = max((now - ts_h) / 1000.0, 1e-6)
+                    eff_span = wall_span
+                    if has_stamp and st_h is not None:
+                        stamp_span = (float(msg_stamp_ms) - float(st_h)) / 1000.0
+                        if stamp_span > wall_span:
+                            eff_span = min(stamp_span, wall_span + nom_dt)
+                    checks.append((vals_h, eff_span))
         else:
             checks = [(self._last_values, wall_dt)]
 
