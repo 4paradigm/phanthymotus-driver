@@ -90,6 +90,50 @@ def test_capped_base_preview_is_simulator_only():
     original = pad.TeleopControl(None, cfg, runtime=object()).dispatch('info', {})
     assert original['workspace']['r_max_mm'] == 540
     assert original['workspace']['base_top_mm'] is None
+    capped = pad.TeleopControl(
+        None,
+        {**cfg, 'teleop_control': {'workspace': {'z_min_m': .02, 'base_top_m': .22}}},
+        runtime=object(),
+    ).dispatch('info', {})
+    assert capped['workspace']['z_min_mm'] == 20
+    assert capped['workspace']['base_top_mm'] == 220
+    assert capped['workspace']['r_max_mm'] == 540
+    with pytest.raises(ValueError, match='base_top_m'):
+        pad.TeleopControl(
+            None,
+            {**cfg, 'teleop_control': {'workspace': {'z_min_m': .10, 'base_top_m': .05}}},
+            runtime=object(),
+        )
+    with pytest.raises(ValueError, match='not both'):
+        pad.TeleopControl(
+            None,
+            {**cfg, 'teleop_control': {'workspace': {'base_top_m': .22}}},
+            preview_base_top_m=.2,
+        )
+
+
+def test_operator_axis_inversion_applies_to_single_and_dual_teleop(monkeypatch):
+    cfg = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
+    with pytest.raises(ValueError, match='invert_y'):
+        pad.TeleopControl(None, {**cfg, 'teleop_control': {'invert_y': 'yes'}})
+    with pytest.raises(ValueError, match='invert_x'):
+        pad.TeleopControl(None, {**cfg, 'teleop_control': {'invert_x': 1}})
+
+    bundle, feed, _, node, ros = _make_preview(monkeypatch, extra_teleop={'invert_y': True})
+    try:
+        feed(False)
+        feed(True, {'lx': 1.0})
+        out = feed(True, {'lx': 1.0})
+        assert out['twist'][1] > 0.0
+    finally:
+        bundle.stop_all()
+
+    env = _make_hw_env(monkeypatch, {**DUAL, 'invert_x': True, 'invert_y': True})
+    try:
+        assert env.card.left.invert_x is True and env.card.left.invert_y is True
+        assert env.card.right.invert_x is True and env.card.right.invert_y is True
+    finally:
+        env.cleanup()
 
 
 def test_body_margin_is_independent_of_site_config(monkeypatch):
@@ -902,6 +946,25 @@ def test_hardware_gripper_default_off_and_gated_when_enabled(monkeypatch):
     finally:
         env2.cleanup()
 
+    # Syncs initial physical gripper openness on arm so Cross toggles in the right direction.
+    env_sync = _make_hw_env(monkeypatch, extra_teleop={'hardware_gripper_enabled': True})
+    try:
+        env_sync.sdk.gripper_enabled = True
+        env_sync.sdk.width = 65.0
+        env_sync.feed(False)
+        env_sync.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        armed = _wait_info(env_sync, lambda s: s['hardware_state'] == 'armed')
+        assert armed['hardware_gripper_enabled'] is True
+        assert armed['gripper_closed'] is False
+        assert armed['simulated_gripper_mm'] == pytest.approx(65.0)
+        env_sync.feed(True, buttons_override={'cross': True})
+        _wait_until(lambda: any(c[0] == 'gripper' for c in env_sync.sdk.calls))
+        assert [c for c in env_sync.sdk.calls if c[0] == 'gripper'][0][1] == 0
+        closed_info = _wait_info(env_sync, lambda s: s['gripper_closed'] is True)
+        assert closed_info['simulated_gripper_mm'] == pytest.approx(0.0)
+    finally:
+        env_sync.cleanup()
+
     # Enabled + gripper NOT enabled: refuses gripper command, aborts streaming, submits arm hold after motion.
     env3 = _make_hw_env(monkeypatch, extra_teleop={'hardware_gripper_enabled': True})
     try:
@@ -913,6 +976,7 @@ def test_hardware_gripper_default_off_and_gated_when_enabled(monkeypatch):
         aborted = _wait_info(env3, lambda s: s['hardware_state'] == 'disarmed' and s['hardware_reason'])
         assert 'gripper' in aborted['hardware_reason'].lower()
         assert aborted['hold_submitted'] is True
+        assert aborted['gripper_closed'] is True and aborted['simulated_gripper_mm'] == pytest.approx(env3.sdk.width)
         assert [c for c in env3.sdk.calls if c[0] == 'gripper'] == []
     finally:
         env3.cleanup()

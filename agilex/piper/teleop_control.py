@@ -17,7 +17,7 @@ from time import monotonic_ns
 import numpy as np
 
 from agilex.piper.teleop_kinematics import (
-    TIP_OFFSET_Z_M, _PiperKinematics, _mat_to_rpy_deg,
+    CROSS_TRACK_M, TIP_OFFSET_Z_M, WORKSPACE_GUARDS, _PiperKinematics, _mat_to_rpy_deg,
     _soft_bounds_rad, path_reference, workspace_margins, workspace_violation,
 )
 from common import teleop_contract as contract
@@ -48,11 +48,11 @@ DEFAULT_JOINT_MARGIN_DEG = 2.0
 
 # Hardware execution defaults (active only after explicit arm; require site validation).
 DEFAULT_HW_RATE_HZ = 20.0
-DEFAULT_SPEED_PERCENT = 15
+DEFAULT_SPEED_PERCENT = 20
 MAX_SPEED_PERCENT = 30
-DEFAULT_MAX_HW_STEP_DEG = 0.8
-DEFAULT_MAX_LEAD_DEG = 1.5
-DEFAULT_MAX_TRACKING_ERR_DEG = 3.5
+DEFAULT_MAX_HW_STEP_DEG = 1.5
+DEFAULT_MAX_LEAD_DEG = 2.0
+DEFAULT_MAX_TRACKING_ERR_DEG = 4.5
 STALL_PROGRESS_DEG = 0.15
 STALL_TIMEOUT_S = 0.45
 DEFAULT_GRIPPER_TORQUE_NM = 0.5
@@ -163,15 +163,17 @@ def _clamp(value, limit):
 
 def compute_twist(axes, *, boost_active, linear_speed=DEFAULT_LIN_SPEED,
                   angular_speed=DEFAULT_ANG_SPEED, boost_linear=DEFAULT_BOOST_LIN,
-                  boost_angular=DEFAULT_BOOST_ANG):
+                  boost_angular=DEFAULT_BOOST_ANG, invert_x=False, invert_y=False):
     """Map PR #937 gamepad axes into a clamped base-frame 6-DoF Cartesian velocity."""
     lin_ceiling = min(boost_linear, MAX_LIN_SPEED)
     ang_ceiling = min(boost_angular, MAX_ANG_SPEED)
     lin_scale = min(boost_linear if boost_active else linear_speed, lin_ceiling)
     ang_scale = min(boost_angular if boost_active else angular_speed, ang_ceiling)
+    x_sign = -1.0 if invert_x else 1.0
+    y_sign = 1.0 if invert_y else -1.0
     return (
-        _clamp(axes['ly'] * lin_scale, lin_ceiling),
-        _clamp(-axes['lx'] * lin_scale, lin_ceiling),
+        _clamp(x_sign * axes['ly'] * lin_scale, lin_ceiling),
+        _clamp(y_sign * axes['lx'] * lin_scale, lin_ceiling),
         _clamp((axes['r2'] - axes['l2']) * lin_scale, lin_ceiling),
         _clamp(axes['dpad_x'] * ang_scale, ang_ceiling),
         _clamp(axes['ry'] * ang_scale, ang_ceiling),
@@ -236,21 +238,28 @@ class TeleopControl:
         self.max_tracking_err_deg = _cfg_num(cfg, 'max_tracking_error_deg', DEFAULT_MAX_TRACKING_ERR_DEG, 0.5, 20.0)
         self.hardware_gripper_enabled = _cfg_bool(cfg, 'hardware_gripper_enabled', False)
         self.gripper_torque_nm = _cfg_num(cfg, 'gripper_torque_nm', DEFAULT_GRIPPER_TORQUE_NM, 0.05, 1.0)
+        self.invert_x = _cfg_bool(cfg, 'invert_x', False)
+        self.invert_y = _cfg_bool(cfg, 'invert_y', False)
         ws = cfg.get('workspace', {})
         if not isinstance(ws, dict):
             raise ValueError('teleop_control.workspace must be a mapping')
-        allowed = {'z_min_m', 'r_min_m', 'r_max_m', 'joint_margin_deg'}
+        allowed = {'z_min_m', 'r_min_m', 'r_max_m', 'base_top_m', 'joint_margin_deg'}
         if set(ws) - allowed:
             raise ValueError('Unknown teleop_control.workspace setting')
-        self.workspace_overrides = sorted(set(ws) - {'joint_margin_deg'})
+        self.workspace_overrides = sorted(k for k, v in ws.items() if k != 'joint_margin_deg' and v is not None)
         self.z_min_m = _cfg_num(ws, 'z_min_m', DEFAULT_Z_MIN_M, -0.2, 0.5)
         self.r_min_m = _cfg_num(ws, 'r_min_m', DEFAULT_R_MIN_M, 0.0, 0.4)
         self.r_max_m = _cfg_num(ws, 'r_max_m', DEFAULT_R_MAX_M, self.r_min_m + 0.05, 0.70)
         self.workspace = dict(z_min_m=self.z_min_m, r_min_m=self.r_min_m, r_max_m=self.r_max_m)
-        # Local geometry demo only. Not selectable by the canvas or deployment YAML.
+        if 'base_top_m' in ws and ws['base_top_m'] is not None:
+            base_top_m = _cfg_num(ws, 'base_top_m', None, self.z_min_m + 1e-3, 0.5)
+            self.workspace['base_top_m'] = base_top_m
+        # Simulator-only unbounded-reach preview; deployment YAML base_top_m keeps r_max_m active.
         if preview_base_top_m is not None:
             if runtime is not None:
                 raise ValueError('Preview workspace requires a simulator without a hardware runtime')
+            if 'base_top_m' in self.workspace:
+                raise ValueError('Specify base_top_m either in workspace or preview_base_top_m, not both')
             if not math.isfinite(preview_base_top_m) or preview_base_top_m <= self.z_min_m:
                 raise ValueError('Preview base top must be above the floor')
             self.workspace.update(base_top_m=preview_base_top_m, r_max_m=None)
@@ -547,9 +556,20 @@ class TeleopControl:
         lo_rad, hi_rad = _soft_bounds_rad(bounds, self.joint_margin_deg)
         period = 1.0 / self.hardware_rate_hz
 
+        initial_grip = None
+        if self.hardware_gripper_enabled:
+            try:
+                initial_grip = driver.get_gripper()
+            except Exception:
+                initial_grip = None
+
         with self.lock:
             self._hw_bounds = (np.degrees(lo_rad), np.degrees(hi_rad))
             self.joints = list(initial.joints_deg)
+            if initial_grip is not None and not initial_grip.error_code and math.isfinite(initial_grip.width_mm):
+                low, high = float(self.grip[0]), float(self.grip[1])
+                self.width = min(high, max(low, float(initial_grip.width_mm)))
+                self.gripper_closed = self.width <= (low + high) * 0.5
             self._sync_target()
             self.twist = (0.0,) * 6
             # Require a fresh released deadman after arming completes; any press during
@@ -675,8 +695,17 @@ class TeleopControl:
                                                         workspace_margins(pos, **self.workspace))
                         if not violation and not any(applied) and clamped != last_target:
                             violation = 'path_guard'
-                        if not violation and any(applied) and any(slewed[:3]):
-                            projected = path_reference(before, pos, self._target_pos, slewed[:3], period)
+                        if not violation and any(applied[:3]):
+                            eff_vel = np.asarray(applied[:3], dtype=float)
+                            ws_guarded = any(g in WORKSPACE_GUARDS for g in guards)
+                            if ws_guarded:
+                                path_ref = before
+                            else:
+                                eff_dir = eff_vel / float(np.linalg.norm(eff_vel))
+                                path_ref = self._target_pos + eff_dir * ((before - self._target_pos) @ eff_dir)
+                                if float(np.linalg.norm(before - path_ref)) > CROSS_TRACK_M:
+                                    path_ref = before
+                            projected = path_reference(before, pos, path_ref, eff_vel, period)
                             if projected is None:
                                 violation = 'path_guard'
                             else:
@@ -729,12 +758,15 @@ class TeleopControl:
                         self._hw_state = 'streaming'
 
                     if pending_grip is not None and self.hardware_gripper_enabled:
+                        grip_width, grip_closed = pending_grip
                         driver.command_gripper(
-                            pending_grip, self.gripper_torque_nm,
+                            grip_width, self.gripper_torque_nm,
                             require_enabled=True, require_permission=require_live_input,
                         )
                         with self.lock:
-                            self._record_event('gripper_cmd', f'width_mm={pending_grip:.1f}')
+                            self.width = grip_width
+                            self.gripper_closed = grip_closed
+                            self._record_event('gripper_cmd', f'width_mm={grip_width:.1f}')
                 else:
                     if needs_release_hold:
                         send_target(driver, measured.joints_deg, self.speed_percent, 'joints',
@@ -939,14 +971,14 @@ class TeleopControl:
                 self.boost_toggled = not self.boost_toggled
             self.boost_active = bool(frame['boost'] or self.boost_toggled)
 
-            gripper_changed = False
+            gripper_request = None
             if curr_buttons['circle'] and not prev_buttons.get('circle', False):
-                self.width, self.gripper_closed, gripper_changed = float(self.grip[1]), False, True
+                gripper_request = (float(self.grip[1]), False)
             elif curr_buttons['square'] and not prev_buttons.get('square', False):
-                self.width, self.gripper_closed, gripper_changed = float(self.grip[0]), True, True
+                gripper_request = (float(self.grip[0]), True)
             elif curr_buttons['cross'] and not prev_buttons.get('cross', False):
-                self.gripper_closed = not self.gripper_closed
-                self.width, gripper_changed = float(self.grip[0] if self.gripper_closed else self.grip[1]), True
+                next_closed = not (self._hw_pending_gripper[1] if self._hw_pending_gripper is not None else self.gripper_closed)
+                gripper_request = (float(self.grip[0] if next_closed else self.grip[1]), next_closed)
 
             axes = {k: a['value'][0] for k, a in frame['controls']['axes'].items()}
             target_twist = compute_twist(
@@ -956,6 +988,8 @@ class TeleopControl:
                 angular_speed=self.ang_speed,
                 boost_linear=self.boost_lin,
                 boost_angular=self.boost_ang,
+                invert_x=self.invert_x,
+                invert_y=self.invert_y,
             )
 
             if self._hw_state == 'disarming':
@@ -968,10 +1002,16 @@ class TeleopControl:
             # Hardware mode: keep ROS callback strictly non-blocking; 20Hz worker performs IK & CAN writes.
             if self._hw_state in ('armed', 'streaming'):
                 self._hw_target_twist = target_twist
-                if gripper_changed and self.hardware_gripper_enabled:
-                    self._hw_pending_gripper = self.width
+                if gripper_request is not None:
+                    if self.hardware_gripper_enabled:
+                        self._hw_pending_gripper = gripper_request
+                    else:
+                        self.width, self.gripper_closed = gripper_request
                 self.input_state = 'preview'
                 return
+
+            if gripper_request is not None:
+                self.width, self.gripper_closed = gripper_request
 
             # Dry-run simulation mode: integrate locally without any hardware access.
             dt = min((stamp - previous) / 1e9, MAX_AGE / 1e9) if self.input_state == 'preview' else 0.0
@@ -1059,6 +1099,7 @@ class TeleopControl:
                 'input_topic': self.topic,
                 'age_ms': None if age is None else age / 1e6,
                 'boost_active': self.boost_active,
+                'hardware_gripper_enabled': self.hardware_gripper_enabled,
                 'gripper_closed': self.gripper_closed,
                 'twist': [0.0] * 6 if stale else [round(v, 4) for v in self.twist],
                 'guards': [] if stale else list(self.guards),

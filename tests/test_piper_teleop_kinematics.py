@@ -30,6 +30,9 @@ def test_preview_keeps_original_line_or_stops(start, direction, min_progress):
     for _ in range(300):
         q, tip, _, target, rot, applied, guards, *_ = kin.step(
             q, target, rot, (*(.08 * axis), 0, 0, 0), .02, lo, hi, **DEMO)
+        if any(g in ('floor_guard', 'base_guard', 'reach_guard') for g in guards):
+            assert min(workspace_margins(tip, **DEMO).values()) >= -1e-9
+            break
         along = (tip - origin) @ axis
         assert along >= progress - 1e-10
         assert np.linalg.norm(tip - origin - along * axis) <= .0005
@@ -113,3 +116,32 @@ def test_tip_margins_across_axes_and_reversals(pose):
                 assert np.all(lo <= q) and np.all(q <= hi)
                 for name, margin in workspace_margins(tip, **SITE).items():
                     assert margin >= min(0., old[name]) - 1e-9, (name, axis, sign, tick)
+
+
+def test_direction_change_reanchors_instead_of_path_guard_deadlock():
+    kin = _PiperKinematics()
+    lo, hi = _soft_bounds_rad([(-150, 150), (0, 180), (-170, 0), (-100, 100), (-70, 70), (-120, 120)], 2)
+    q = np.radians([0, 80, -75, 0, 40, 0])
+    pos, rot, _ = kin.fk_and_jacobian(q)
+    stale_target = pos + np.array([0.0, 0.0008, 0.0])  # 0.8 mm off-axis from previous Y motion
+    q, tip, _, tgt, _, applied, guards, *_ = kin.step(
+        q, stale_target, rot, (0.05, 0.0, 0.0, 0.0, 0.0, 0.0), 0.05, lo, hi, **SITE)
+    assert 'path_guard' not in guards
+    assert applied[0] > 0.04 and tip[0] > pos[0] + 0.001
+
+
+def test_diagonal_push_on_base_wall_slides_tangentially_without_path_guard():
+    kin = _PiperKinematics()
+    lo, hi = _soft_bounds_rad([(-150, 150), (0, 180), (-170, 0), (-100, 100), (-70, 70), (-120, 120)], 2)
+    q = np.radians([-17.65, 11.45, -42.02, -16.05, 40.49, 12.03])
+    pos, rot, _ = kin.fk_and_jacobian(q)
+    target = pos.copy()
+    start = pos.copy()
+    for _ in range(5):
+        old_margin = workspace_margins(pos, **SITE)['base_guard']
+        q, pos, rot, target, _, applied, guards, *_ = kin.step(
+            q, target, rot, (-0.02, 0.05, 0.0, 0.0, 0.0, 0.0), 0.05, lo, hi, **SITE)
+        assert 'base_guard' in guards and 'path_guard' not in guards
+        assert np.linalg.norm(applied[:3]) > 0.02
+        assert workspace_margins(pos, **SITE)['base_guard'] >= min(0.0, old_margin) - 1e-9
+    assert np.linalg.norm(pos - start) > 0.005

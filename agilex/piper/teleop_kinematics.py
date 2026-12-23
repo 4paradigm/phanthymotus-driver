@@ -13,6 +13,7 @@ POS_PRIORITY_WEIGHT = np.array([1.0, 1.0, 1.0, 0.15, 0.15, 0.15], dtype=float)
 MAX_CONSTRAINED_POS_ERR_M = 0.0015  # 1.5 mm stall threshold when locked joints block translation
 SHOULDER_Z_M = 0.123         # joint1 Z origin from piper_description.urdf
 TIP_OFFSET_Z_M = 0.1358      # link6 -> gripper tip from piper_description.urdf
+WORKSPACE_GUARDS = frozenset(('floor_guard', 'base_guard', 'reach_guard'))
 URDF_PATH = Path(__file__).with_name('resource') / 'upstream' / 'piper_description.urdf'
 
 
@@ -208,18 +209,24 @@ class _PiperKinematics:
                               pos, rot, jac, sigma_min, workspace)
 
         # Preserve the lateral reference across retries and blocked
-        # ticks, but don't accumulate unachievable travel along the command.
+        # ticks, but re-anchor when a direction change places pos off the old line.
         direction = velocity / speed
         reference = target_pos + direction * ((pos - target_pos) @ direction)
+        if float(np.linalg.norm(pos - reference)) > CROSS_TRACK_M:
+            reference = pos.copy()
         for scale in (1., .5):
             result = self._step(q_rad, reference, target_rot, twist, dt * scale, lo_rad, hi_rad,
                                 pos, rot, jac, sigma_min, workspace)
             q, tip, rotation, _, goal_rot, applied, guards, limited, _ = result
-            projected = path_reference(pos, tip, reference, velocity, dt * scale)
-            if projected is not None:
-                return (q, tip, rotation, projected, goal_rot, tuple(x * scale for x in applied),
-                        guards, limited, sigma_min)
-            if not any(applied) and any(g in workspace_margins(pos, **workspace) for g in guards):
+            eff_vel = np.asarray(applied[:3], dtype=float)
+            ws_guarded = any(g in WORKSPACE_GUARDS for g in guards)
+            if float(np.linalg.norm(eff_vel)) > 0.0:
+                path_ref = pos if ws_guarded else reference
+                projected = path_reference(pos, tip, path_ref, eff_vel, dt * scale)
+                if projected is not None:
+                    return (q, tip, rotation, projected, goal_rot, tuple(x * scale for x in applied),
+                            guards, limited, sigma_min)
+            elif ws_guarded:
                 return q_rad, pos, rot, reference, rot.copy(), (0.0,) * 6, guards, limited, sigma_min
         guards.append('path_guard')
         return q_rad, pos, rot, reference, rot.copy(), (0.0,) * 6, guards, limited, sigma_min

@@ -81,9 +81,12 @@ enable motors, or start teleoperation. See [teaching exit](TEACHING_EXIT.md).
 Explicit `arm(workspace_clear=true, take_control=true)` engages guarded 20 Hz
 CAN joint streaming on the shared `PiperRuntime` (same CAN handle, `operation`
 mutex, `motion_enabled` permission gate, `checked_state(ready=True)`, and
-`send_target` with `speed_percent: 15` [1..30], `max_hardware_step_deg: 0.8`,
-bounded lead `max_lead_deg: 1.5`, and `max_tracking_error_deg: 3.5` plus a
+`send_target` with `speed_percent: 20` [1..30], `max_hardware_step_deg: 1.5`,
+bounded lead `max_lead_deg: 2.0`, and `max_tracking_error_deg: 4.5` plus a
 0.45 s per-joint stall watchdog; unchanged joint targets are not re-sent).
+Optional `invert_x` / `invert_y` booleans flip base-frame X/Y stick signs for
+front-facing operators, and optional `workspace.base_top_m` caps the base guard
+cylinder height.
 Each axis must make progress toward its own outstanding target. Another
 axis moving cannot mask a stall. A stall ends the session, not just one
 direction of movement; inspect `hardware_state` and `hardware_reason`.
@@ -95,7 +98,10 @@ not encoder time). `trace` retains up to 40 feedback samples with previous
 targets, requested twists and guards until the next arm request. Repeated
 idle samples are coalesced; the trace is not a fixed-duration recording.
 `hardware_gripper_enabled` defaults to `false` so initial real-arm trials stay
-six-axis only. Pending gripper inputs are discarded on release. Input faults
+six-axis only. When enabled, arming syncs the initial open/closed toggle state
+from live gripper feedback and requires the gripper motor to be already enabled
+(disarm/stop never drops an active grasp). Pending gripper inputs are discarded
+on release. Input faults
 during control are latched across incoming frames. Joint and gripper submissions
 recheck the deadman, input age and permission after feedback reads. Releasing
 during a submission can end the session (`deadman_released_during_submission`).
