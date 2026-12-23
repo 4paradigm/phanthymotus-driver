@@ -1,4 +1,5 @@
 """Numeric geometry/time regressions for Panther's PR519-compatible inputs."""
+import math
 import sys
 import threading
 import unittest
@@ -187,6 +188,51 @@ class RuntimeContractTest(unittest.TestCase):
         runtime._publish_mount(msg)
         self.assertEqual(packets[-1]['source'], 'tf')
         np.testing.assert_array_equal(packets[-1]['matrix'], np.eye(4))
+
+    def head_chain_runtime(self, pan_deg, tilt_deg, **zeros):
+        """TF as the vendor publishes it: the pan angle on the tilt joint and vice versa."""
+        from camera import PantherCameraRuntime
+        runtime = object.__new__(PantherCameraRuntime)
+        runtime._config = {'estimated_body_mount': {
+            'enabled': True, 'model_frame': 'link_rgbd', 'source_frame': 'camera_link',
+            'head_chain': dict(body_frame='body_link', pitch_link='link_head0', yaw_link='link_head1', **zeros)}}
+        def pose(axis, degrees, xyz):
+            matrix = np.eye(4); matrix[:3, 3] = xyz
+            c, s = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+            matrix[:3, :3] = [[c, 0, s], [0, 1, 0], [-s, 0, c]] if axis == 'y' else [[c, -s, 0], [s, c, 0], [0, 0, 1]]
+            return matrix
+        optical = np.eye(4); optical[:3, :3] = [[0, 0, 1], [-1, 0, 0], [0, -1, 0]]
+        frames = {('base_link', 'body_link'): pose('z', 0, [.19, 0, 1.36]),
+                  ('body_link', 'link_head0'): pose('y', pan_deg, [.02, 0, .11]),
+                  ('link_head0', 'link_head1'): pose('z', tilt_deg, [0, 0, .07]),
+                  ('link_head1', 'link_rgbd'): pose('z', 0, [.08, 0, .10]),
+                  ('camera_link', 'optical'): optical, ('body_link', 'optical'): np.eye(4)}
+        runtime._lookup_matrix = lambda target, source, message: frames[target, source].copy()
+        return runtime, frames
+
+    def test_head_chain_exchanges_the_pan_and_tilt_feedback(self):
+        runtime, _ = self.head_chain_runtime(pan_deg=0, tilt_deg=30)
+        matrix, estimated = runtime._mount_matrix('body_link', NS(header=header()))
+        self.assertTrue(estimated)  # the direct body-camera TF is not used
+        # Looking down 30 deg: the optical axis drops and stays in the middle plane.
+        np.testing.assert_allclose(matrix[:3, 2], [math.cos(math.radians(30)), 0, -.5], atol=1e-9)
+        c, s = math.cos(math.radians(30)), .5
+        np.testing.assert_allclose(matrix[:3, 3], [.02 + .08*c + .17*s, 0, .11 + .17*c - .08*s], atol=1e-9)
+        # The pan rides on the tilt: at 90 deg the camera looks level to the left.
+        runtime, _ = self.head_chain_runtime(pan_deg=90, tilt_deg=30)
+        matrix, _ = runtime._mount_matrix('base_link', NS(header=header()))
+        np.testing.assert_allclose(matrix[:3, 2], [0, 1, 0], atol=1e-9)
+        np.testing.assert_allclose(matrix[:3, 3] - [.19, 0, 1.36], [.02 + .17*s, .08, .11 + .17*c], atol=1e-9)
+
+    def test_head_chain_adds_zero_offsets_and_rejects_another_axis(self):
+        runtime, frames = self.head_chain_runtime(pan_deg=-4, tilt_deg=25, pitch_zero_deg=5, yaw_zero_deg=4)
+        matrix, _ = runtime._mount_matrix('body_link', NS(header=header()))
+        np.testing.assert_allclose(matrix[:3, 2], [math.cos(math.radians(30)), 0, -.5], atol=1e-9)
+        # A vendor model with the channels fixed must not be exchanged a second time.
+        swapped = dict(frames)
+        frames['body_link', 'link_head0'] = swapped['link_head0', 'link_head1']
+        with self.assertRaisesRegex(ValueError, 'head TF is not a rotation about y'):
+            runtime._mount_matrix('body_link', NS(header=header()))
 
     def test_missing_optional_imu_does_not_restart_camera_service(self):
         import threading

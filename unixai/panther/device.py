@@ -108,6 +108,8 @@ def _notify_completion(action_id, status: str, result: dict, tool: str) -> None:
 
 
 def _message_dict(value):
+    if hasattr(value, "tolist"):  # rclpy returns numeric arrays as array.array or numpy
+        value = value.tolist()
     if value is None or isinstance(value, (str, int, bool)):
         return value
     if isinstance(value, float):

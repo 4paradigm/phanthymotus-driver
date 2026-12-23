@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 import zlib
+from array import array
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
@@ -20,9 +21,11 @@ sys.path[:0] = [str(ROOT), str(ROOT.parents[1])]
 
 from contracts import RIGHT_ARM_JOINTS, parse_joint_limits  # noqa: E402
 from common import vendor_runtime  # noqa: E402
+from device import PantherDevice  # noqa: E402
 from pick_place import PickPlacePlugin  # noqa: E402
-from pick_place.gripper import CLOSED_POSITION, GripperCurve, feedback_position  # noqa: E402
-from pick_place.inputs import ObservationInputs, ObservationTimeout, _forward, resolve_topics  # noqa: E402
+from pick_place.gripper import CLOSED_POSITION, GripperCurve, feedback_position, touching  # noqa: E402
+from pick_place.geometry import decode_depth  # noqa: E402
+from pick_place.inputs import MIN_DEPTH_FRAMES, ObservationInputs, ObservationTimeout, _forward, fuse_depth, resolve_topics  # noqa: E402
 from pick_place.kinematics import (Chain, IKError, side_rotation, straight_path, timed,  # noqa: E402
                                    top_down_rotation)
 from pick_place.scene import (SceneError, check_place_area, estimate_object, finger_obstacles,  # noqa: E402
@@ -32,7 +35,7 @@ from pick_place.transfer import (SIDE_GRASP_SEEDS_DEG, BodyStateUnavailable, Tra
 
 URDF = (ROOT / "resource" / "panther.urdf").read_text()
 LIMITS = parse_joint_limits(URDF)
-TOOL = (-0.013, 0.0, -0.133)
+TOOL = (0.012, 0.0, -0.157)
 K = np.array([[522.754, 0, 323.204], [0, 522.828, 242.012], [0, 0, 1.0]])
 WIDTH, HEIGHT = 640, 480
 # Top-grasp scene: a desk low enough for a vertical hand with the 133 mm tool.
@@ -259,6 +262,51 @@ class GripperTests(unittest.TestCase):
         self.assertIsNone(feedback_position({"fresh": True, "data": {"position": []}}))
 
 
+class GripperFeedbackTests(unittest.TestCase):
+    def test_position_is_read_from_the_arrays_rclpy_returns(self):
+        class JointState:
+            def __init__(self, position):
+                self.name, self.position = ["joint_rf"], position
+
+            def get_fields_and_field_types(self):
+                return {"name": "", "position": ""}
+
+        for position in (array("d", [0.142]), np.array([0.142])):
+            device = object.__new__(PantherDevice)
+            device._get = lambda name: (JointState(position), time.monotonic())
+            state = device.gripper_state()["right"]
+            self.assertEqual(state["data"], {"name": ["joint_rf"], "position": [0.142]})
+            self.assertEqual(feedback_position(dict(state, fresh=True)), 0.142)
+
+
+class TouchingTests(unittest.TestCase):
+    def test_readings_from_the_robot(self):
+        # (command, settled position, effort) on 2026-12-23.
+        for empty in ((0.50, 0.4998, 0.052), (0.60, 0.60, 0.017), (0.927, 0.927, 0.386)):
+            self.assertIsNone(touching(*empty), empty)
+        self.assertIsNone(touching(0.4846, 0.484, 0.06))  # fingers just reaching the bottle
+        self.assertEqual(touching(0.5138, 0.512, 0.135), "finger_effort")
+        self.assertEqual(touching(0.50, 0.48, None), "finger_stop_position")
+
+
+class JointZeroTests(unittest.TestCase):
+    ZERO = np.radians([5.5, 2.9, 1.4, 1.1, -3.9, -1.0, -0.1, -0.1])
+
+    def test_readings_are_corrected_before_the_urdf_geometry(self):
+        corrected = Chain(URDF, "body_link", "right_connector", RIGHT_ARM_JOINTS, TOOL, self.ZERO)
+        q = np.asarray(side_ready(), dtype=float)
+        np.testing.assert_allclose(corrected.fk(q), chain().fk(q + self.ZERO), atol=1e-12)
+        # Solutions are robot readings again, inside the robot's own limits.
+        target = corrected.fk(q)
+        target[0, 3] += 0.02
+        solved = corrected.solve(target, q, LIMITS)
+        np.testing.assert_allclose(corrected.fk(solved)[:3, 3], target[:3, 3], atol=0.001)
+
+    def test_malformed_correction_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "joint_zero"):
+            Chain(URDF, "body_link", "right_connector", RIGHT_ARM_JOINTS, TOOL, [0.0] * 7)
+
+
 class SceneTests(unittest.TestCase):
     def setUp(self):
         self.camera = camera_pose()
@@ -419,6 +467,19 @@ class SidePlanTests(unittest.TestCase):
         self.observation = side_observation((BOTTLE, behind))
         self.assertEqual(self.make()["grasp_mode"], "side")
 
+    def test_bottle_depth_split_into_patches_is_not_its_own_obstacle(self):
+        # A clear bottle: no depth between the label and the base.
+        self.observation = side_observation((BOTTLE,))
+        depth = decode_side_depth(self.observation).copy()
+        points = deproject_all(depth, self.camera)
+        heights = points[..., 2] - SIDE_TABLE_Z
+        depth[(heights > 0.055) & (heights < 0.085)] = 0
+        self.observation["depth_zlib"] = zlib.compress(depth.tobytes())
+        scene = estimate_object(depth, K, self.camera,
+                                [round((self.pick[0] + 1) * WIDTH / 2), round((self.pick[1] + 1) * HEIGHT / 2)])
+        self.assertLess(scene["heights"][scene["object_mask"]].min(), 0.05)
+        self.assertEqual(self.make()["grasp_mode"], "side")
+
     def test_long_box_is_gripped_across_its_narrow_side(self):
         # 70 x 40 mm box turned -5 deg, 50 mm fingers: several approaches fit; straight from the shoulder
         # would close across about 50 mm, so the hand turns to approach along its length instead.
@@ -442,6 +503,13 @@ class SidePlanTests(unittest.TestCase):
         check_clear_joint_move(arm, side_ready(), side_ready(), scene)
         with self.assertRaisesRegex(IKError, "fingertips"):
             check_clear_joint_move(arm, side_ready(), dipped, scene)
+
+
+def deproject_all(depth, camera):
+    v, u = np.mgrid[0:HEIGHT, 0:WIDTH]
+    z = depth / 1000
+    local = np.stack(((u - K[0, 2]) / K[0, 0] * z, (v - K[1, 2]) / K[1, 1] * z, z), -1)
+    return local @ camera[:3, :3].T + camera[:3, 3]
 
 
 def decode_side_depth(observation_):
@@ -562,6 +630,7 @@ class FakeDevice:
         self.claimed = None
         self.gripper_position = 0.0
         self.stop_position = GripperCurve().position(stop_width_mm) if stop_width_mm else None
+        self.soft_position = None  # where a soft object starts to push back without stopping the fingers
         self.trajectory_gate = None
         self.release_error = None
         self.feedback_lost_after = None  # gripper feedback goes stale after this many gripper commands
@@ -638,7 +707,10 @@ class FakeDevice:
         sent = sum(1 for call in self.calls if call[0] == "gripper")
         if self.feedback_lost_after is not None and sent > self.feedback_lost_after:
             return {"right": {"fresh": False, "data": {"position": [self.gripper_position]}}}
-        return {"right": {"fresh": True, "data": {"position": [self.gripper_position]}}}
+        effort = 0.03
+        if self.soft_position is not None and self.holding_zone():
+            effort = max(effort, 4 * (self.gripper_position - self.soft_position))
+        return {"right": {"fresh": True, "data": {"position": [self.gripper_position], "effort": [effort]}}}
 
 
 class FakeInputs:
@@ -749,6 +821,7 @@ class PluginTests(unittest.TestCase):
         bad = self.plugin.dispatch("config", {"ready_joints_deg": "0,0,0,0,0,0,0,170"})
         self.assertEqual(bad["code"], "INVALID_CONFIG")
         self.assertEqual(self.plugin.dispatch("config", {"squeeze_mm": 40})["code"], "INVALID_CONFIG")
+        self.assertEqual(self.plugin.dispatch("config", {"squeeze_mm": 0})["code"], "INVALID_CONFIG")
         self.assertEqual(self.plugin.dispatch("config", {"unknown": 1})["code"], "INVALID_CONFIG")
         self.assertEqual(self.plugin.dispatch("config", {"grasp_mode": "front"})["code"], "INVALID_CONFIG")
         fresh = PickPlacePlugin(self.device, {}, lambda *a: None, inputs=FakeInputs(None))
@@ -762,11 +835,19 @@ class PluginTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             PickPlacePlugin(self.device, {"finger_width_mm": 0}, lambda *a: None, inputs=FakeInputs(None))
 
-    def test_card_stays_off_and_unlisted_until_validated_on_the_robot(self):
+    def test_shipped_configuration_is_on_listed_and_runs_as_it_did_on_the_robot(self):
         import yaml
-        config = yaml.safe_load((ROOT / "config.yaml").read_text())
-        self.assertIs(config["plugins"]["vision_pick_and_drop"]["enabled"], False)
-        self.assertNotIn("vision_pick_and_drop", (ROOT / "driver.yaml").read_text())
+        config = yaml.safe_load((ROOT / "config.yaml").read_text())["plugins"]["vision_pick_and_drop"]
+        self.assertIs(config["enabled"], True)
+        cards = yaml.safe_load((ROOT / "driver.yaml").read_text())["cards"]
+        self.assertIn({"name": "vision_pick_and_drop", "type": "actuator"}, cards)
+        shipped = PickPlacePlugin(self.device, config, lambda *a: None, inputs=FakeInputs(None))._config
+        self.assertEqual((shipped["joint_speed_deg_s"], shipped["linear_speed_mm_s"], shipped["squeeze_mm"],
+                          shipped["open_margin_mm"], shipped["grasp_mode"]), (5, 15, 5, 35, "side"))
+        # Eight zeros or an empty pose would move the arm away from the measured ready pose.
+        self.assertEqual([float(v) for v in shipped["ready_joints_deg"].split(",")],
+                         [-27.8, -1.6, -11.7, 15.4, -95.3, -11.7, 0, -1.9])
+        self.assertEqual(shipped["observation_joints_deg"], "")
 
     def test_observe_does_not_move_without_observation_pose(self):
         result = self.observe()
@@ -839,6 +920,38 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(result["observation_required"])
         self.assertNotIn(("claim", "right"), self.device.calls)
 
+    def test_fingers_keep_closing_until_they_touch_an_overestimated_object(self):
+        for abort in (True, False):
+            with self.subTest(abort=abort):
+                width = min(BOX["size"][:2]) * 1000 - 11  # narrower than the first command
+                self.device.stop_position = GripperCurve().position(width)
+                self.device.calls.clear()
+                self.plugin.dispatch("config", {"abort_on_missed_grasp": abort})
+                self.observe()
+                self.plugin.dispatch("grab_by", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                                 "delta_x": 0, "delta_y": -60, "confirm_motion": True})
+                _, status, result, _ = self.wait()
+                self.assertEqual(status, "completed", result)
+                self.assertEqual(result["grasp"]["detected"], abort)
+                if abort:  # stopped at the first step past contact
+                    curve = GripperCurve()
+                    squeeze = curve.width(result["grasp"]["stopped_position"]) - curve.width(
+                        result["grasp"]["commanded_position"])
+                    self.assertGreater(squeeze, 1)
+                    self.assertLess(squeeze, 4)
+
+    def test_soft_object_that_gives_way_is_felt_by_the_effort(self):
+        curve = GripperCurve()
+        self.device.stop_position = None
+        self.device.soft_position = curve.position(min(BOX["size"][:2]) * 1000 - 8)
+        self.observe()
+        self.plugin.dispatch("grab_by", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                         "delta_x": 0, "delta_y": -60, "confirm_motion": True})
+        _, status, result, _ = self.wait()
+        self.assertEqual(status, "completed", result)
+        self.assertEqual((result["grasp"]["detected"], result["grasp"]["method"]), (True, "finger_effort"))
+        self.assertGreaterEqual(result["grasp"]["effort"], 0.12)
+
     def test_missed_grasp_returns_empty_and_reports(self):
         self.device.stop_position = None  # nothing between the fingers
         self.observe()
@@ -850,6 +963,9 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(result["recovery_required"])
         self.assertFalse(result["transfer_completed"])
         self.assertEqual(self.device.calls[-1], ("release",))
+        # The fingers open at the pick point, before the arm lifts.
+        kinds = [call[0] for call in self.device.calls if call[0] in ("arm", "gripper")]
+        self.assertEqual(kinds[-5:], ["gripper", "gripper", "arm", "arm", "gripper"])
 
     def test_observe_needs_fresh_lift_and_odometry(self):
         for missing in ("lift", "odom"):
@@ -1173,13 +1289,18 @@ class InputTests(unittest.TestCase):
         inputs = ObservationInputs(lambda: FakeDevice().camera_info("rgb"))
         inputs._topics = [RGB_TOPIC, DEPTH_TOPIC, RGB_TOPIC + "/objects"]
         jpeg = cv2.imencode(".jpg", np.zeros((HEIGHT, WIDTH, 3), np.uint8))[1].tobytes()
-        depth = zlib.compress(render(camera_pose()).tobytes())
+        whole = render(camera_pose())
+        patchy = whole.copy()
+        patchy[HEIGHT // 2:] = 0  # every other frame loses half of the scene, like a clear bottle
+        depths = [zlib.compress(frame.tobytes()) for frame in (whole, patchy)]
         stop = threading.Event()
 
         def feed():
             while not stop.is_set():
                 now = time.time()
                 stamp = int(now * 1e9)
+                depths.reverse()
+                depth = depths[0]
                 header = stamp - ROBOT_CLOCK_OFFSET_NS  # robot ROS timeline, unrelated to wall time
                 inputs.receive("rgb", {"format": "jpeg", "data": jpeg, "frame_id": "camera_color_optical_frame",
                                        "stamp_ns": stamp, "header_stamp_ns": header, "received_at": now})
@@ -1204,9 +1325,20 @@ class InputTests(unittest.TestCase):
         self.assertEqual((photo["width"], photo["height"]), (WIDTH, HEIGHT))
         self.assertLessEqual(photo["synchronization"]["rgb_depth_skew_ms"], 200)
         self.assertGreater(photo["captured_at"], photo["synchronization"]["settled_after"])
+        self.assertGreaterEqual(photo["synchronization"]["depth_frames"], MIN_DEPTH_FRAMES)
+        np.testing.assert_array_equal(decode_depth(photo["depth_zlib"], WIDTH, HEIGHT), whole)
         # Freshness and pairing used the DDS source clock; the header stamp is kept for TF only.
         self.assertEqual(photo["synchronization"]["timestamp_source"], "dds_source_timestamp")
         self.assertAlmostEqual((photo["rgb_stamp_ns"] - photo["rgb_header_stamp_ns"]) / 1e9, 3600.0)
+
+    def test_fused_depth_takes_the_nearest_surface_seen_often_enough(self):
+        def fused(values):
+            frames = [zlib.compress(np.full((HEIGHT, WIDTH), value, "<u2").tobytes()) for value in values]
+            return set(decode_depth(fuse_depth(frames, WIDTH, HEIGHT), WIDTH, HEIGHT).ravel().tolist())
+
+        self.assertEqual(fused([900] * 9 + [600] * 5 + [0] * 6), {600})  # the bottle, the table behind it, nothing
+        self.assertEqual(fused([900] * 9 + [600] * 5 + [500] * 2 + [0] * 4), {600})  # a passing reflection
+        self.assertEqual(fused([500] * 2 + [0] * 18), {0})  # nothing but the reflection
 
     def test_snapshot_times_out_and_says_which_pairing_failed(self):
         import cv2

@@ -18,6 +18,8 @@ from .geometry import deproject, project, ray
 MIN_DEPTH_MM = 150
 MAX_DEPTH_MM = 2500
 SAMPLE_STEP = 2
+# Neighbouring depth points closer than this belong to the same object.
+LINK_M = 0.012
 
 
 class SceneError(ValueError):
@@ -116,12 +118,21 @@ def estimate_object(depth, k, camera, pixel_xy, *, max_radius_m=0.075, max_tilt_
         for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
             neighbour = lookup.get((x + dx, y + dy))
             if (neighbour is not None and neighbour not in reached
-                    and np.linalg.norm(points[current] - points[neighbour]) < 0.012):
+                    and np.linalg.norm(points[current] - points[neighbour]) < LINK_M):
                 reached.add(neighbour)
                 queue.append(neighbour)
     selected = np.array(sorted(reached))
     if selected.size < 20:
         raise SceneError("Insufficient connected depth on the selected object")
+    # A clear bottle returns depth in patches (cap, label, base) at slightly
+    # different distances. Patches above or below one another belong to the
+    # object too: keep joining those within the link distance seen from above.
+    # Left out, the bottle's own cap or base would count as an obstacle.
+    joined, separate = selected, np.setdiff1d(candidates, selected)
+    while joined.size and separate.size:
+        gaps = np.linalg.norm(offsets[separate][:, None] - offsets[joined][None], axis=2).min(axis=1)
+        joined, separate = separate[gaps < LINK_M], separate[gaps >= LINK_M]
+        selected = np.union1d(selected, joined)
     footprint = offsets[selected]
     if np.max(np.linalg.norm(footprint, axis=1)) > 0.95 * max_radius_m:
         raise SceneError("The selected object is too large or touches a neighbouring object")

@@ -23,9 +23,8 @@ required for discovery.
 - Manipulation: `vision_pick_and_drop` observes a table with the head RGB-D
   camera and VOP, then picks and places one object with the right arm and
   gripper: level fingers from the side by default, or top-down. Same MCP/ACP contract as RealMan RM75's card; see
-  [pick_place/README.md](pick_place/README.md). It stays disabled and out of
-  `driver.yaml` until its calibration and a low-speed run pass on the robot;
-  transfers are also refused until a measured `ready_joints_deg` is configured.
+  [pick_place/README.md](pick_place/README.md). Its poses and calibration were
+  measured on one robot; measure them again before using it on another.
 
 The audio cards run in separate domain-42 processes and use the host PulseAudio
 server; they never open ALSA devices directly. `PANTHER_PULSE_SERVER=auto`
@@ -135,9 +134,14 @@ actual image timestamp, never latest TF. The development robot's camera and
 `base_link` TF trees are disconnected. `estimated_body_mount` now explicitly
 connects them numerically inside this driver: capture-time `base_link <-
 link_rgbd`, a configured installation offset, then vendor `camera_link <-
-optical`. The default offset assumes CAD `link_rgbd` and vendor `camera_link`
-origins coincide. This is an **installation estimate**, not measured calibration:
-packets report `source: configured_cad_estimate` and `accuracy_validated: false`.
+optical`. The offset was fitted on one robot from photographs of its right hand and
+the desk plane (2026-12-23); packets still report `source: configured_cad_estimate`
+and `accuracy_validated: false`, because another robot needs its own fit.
+`head_chain` rebuilds the neck: the robot reports pan on `joint_head0` and tilt on
+`joint_head1`, while the vendor URDF tilts `link_head0` and pans `link_head1`, so the
+vendor TF turns a nod into a turn. The driver takes the two angles from that TF,
+exchanges them and adds the fitted zero offsets; without `head_chain` the vendor TF
+is used as it is.
 Head joints still participate through the live capture-time TF chain. No
 competing static transform is broadcast into the host graph. A real native
 body-camera TF always takes precedence; disable `estimated_body_mount.enabled`
@@ -455,8 +459,8 @@ put the degree range first so narrow cards show the safety limit. The old
 ## Deliberately deferred
 
 - Continuous 50 Hz dual-arm servo: watchdog/hold behavior needs a hardware test.
-- `vision_pick_and_drop`: ready pose, tool point, camera mount, finger size and
-  a low-speed first run need a hardware test before it is enabled.
+- `vision_pick_and_drop` from above (`grasp_mode: top`) and with the left arm: only
+  the right arm's side grasp has run on the robot.
 - Emergency-stop card: no trustworthy ROS emergency-stop state or command was
   identified. Driver `stop` actions are not represented as hardware e-stop.
 

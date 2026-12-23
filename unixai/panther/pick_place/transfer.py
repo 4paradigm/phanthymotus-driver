@@ -33,7 +33,7 @@ import numpy as np
 from spatial_inputs import body_drift
 
 from .geometry import decode_depth, intrinsics_matrix, pixel, transform
-from .gripper import CLOSED_POSITION, GripperCurve, feedback_position
+from .gripper import CLOSED_POSITION, GripperCurve, feedback_effort, feedback_position, touching
 from .kinematics import IKError, axis_rotation, side_rotation, straight_path, timed, top_down_rotation
 from .scene import (SceneError, check_place_area, estimate_object, finger_obstacles, image_directions,
                     swept_obstacles, table_point)
@@ -165,12 +165,24 @@ def measure(observation, selected, displacement_mm):
     return scene, pick_pixel, place_pixel, place_centre
 
 
+# A clear bottle measured 55 to 68 mm wide in photographs, and the fingers first
+# pressed on its waist at about 52 mm (2026-12-23): more than the squeeze covers.
+SEARCH_STEP_MM = 2
+SEARCH_LIMIT_MM = 20
+
+
 def widths(config, curve, width_mm):
     if width_mm < 3:
         raise TransferRejected("The selected object is too thin to grasp")
     if width_mm > curve.max_width - 10:
         raise TransferRejected(f"Object is {width_mm:.0f} mm wide; the gripper opens to {curve.max_width:.0f} mm")
     return min(curve.max_width, width_mm + config["open_margin_mm"]), max(0.0, width_mm - config["squeeze_mm"])
+
+
+def search_positions(curve, close_width_mm):
+    """Finger commands tried after the first close when nothing was touched, each 2 mm narrower."""
+    return [curve.position(close_width_mm - extra)
+            for extra in range(SEARCH_STEP_MM, SEARCH_LIMIT_MM + 1, SEARCH_STEP_MM) if close_width_mm - extra >= 0]
 
 
 def segment_builder(config):
@@ -285,6 +297,7 @@ def plan_top(scene, place_centre, config, chain, limits, current_q, ready_q, cur
             "segments": segments, "pick_mm": (pick * 1000).tolist(), "place_mm": (place * 1000).tolist(),
             "object_width_mm": width_mm,
             "open_position": curve.position(open_width), "close_position": curve.position(close_width),
+            "search_positions": search_positions(curve, close_width),
             "open_width_mm": open_width, "close_width_mm": close_width,
             "closing_axis": axis.tolist(), "place_closing_axis": place_axis.tolist(),
         }
@@ -428,6 +441,7 @@ def plan_side(scene, place_centre, config, chain, limits, current_q, ready_q, cu
                 "segments": segments, "pick_mm": (pick * 1000).tolist(), "place_mm": (place * 1000).tolist(),
                 "object_width_mm": width_mm,
                 "open_position": curve.position(open_width), "close_position": curve.position(close_width),
+                "search_positions": search_positions(curve, close_width),
                 "open_width_mm": open_width, "close_width_mm": close_width,
                 "closing_axis": closing.tolist(), "place_closing_axis": place_closing.tolist(),
                 "approach_axis": direction.tolist(), "grasp_height_mm": grasp_height * 1000,
@@ -455,6 +469,7 @@ class Transfer:
         self.holding_object_possible = False
         self.release_completed = False
         self.grasp = None
+        self.effort = None
 
     def stage(self, name):
         self.last_completed_stage = self.current_stage
@@ -494,7 +509,8 @@ class Transfer:
         stable, previous = 0, None
         for _ in range(30):
             self.check_cancel()
-            value = feedback_position(self.device.gripper_state().get(self.side))
+            state = self.device.gripper_state().get(self.side)
+            value, self.effort = feedback_position(state), feedback_effort(state)
             if value is not None and previous is not None and abs(value - previous) < 0.003:
                 stable += 1
                 if stable >= 3:
@@ -519,14 +535,16 @@ class Transfer:
         self.move("pick_descend")
         self.stage("pick_close")
         self.holding_object_possible = True
-        command = self.plan["close_position"]
-        stopped = self.gripper(command, settle_s=0.6)
-        # Fingers stopped short of the narrower command => something is between them.
-        # 0.012 is about 1.5 mm of finger travel mid-range on the 2026-12-04 curve:
-        # four times the 0.003 settling band, under the default 5 mm squeeze.
-        detected = None if stopped is None else command - stopped >= 0.012
-        self.grasp = {"commanded_position": command, "stopped_position": stopped, "detected": detected,
-                      "method": "finger_stop_position"}
+        # Not for a soft object declared with abort_on_missed_grasp off: it would give way at every step.
+        search = self.plan["search_positions"] if self.config["abort_on_missed_grasp"] else []
+        for index, command in enumerate([self.plan["close_position"], *search]):
+            stopped = self.gripper(command, settle_s=0.2 if index else 0.6)
+            method = None if stopped is None else touching(command, stopped, self.effort)
+            if stopped is None or method:
+                break
+        detected = None if stopped is None else method is not None
+        self.grasp = {"commanded_position": command, "stopped_position": stopped, "effort": self.effort,
+                      "detected": detected, "method": method}
         if detected is None:
             # The object may or may not be held: put it back down where it stood, never carry it.
             self.stage("unverified_open")
@@ -539,11 +557,12 @@ class Transfer:
                                              "verified. The gripper was opened at the pick point and the arm "
                                              "returned to the ready pose without transferring.")
         if detected is False and self.config["abort_on_missed_grasp"]:
-            self.stage("pick_lift")
-            self.move("pick_lift")
+            # Open where the object stands: a soft one that gave way like air is not dropped from the lift.
             self.stage("missed_open")
             self.gripper(self.plan["open_position"], settle_s=0.6)
             self.holding_object_possible = False
+            self.stage("pick_lift")
+            self.move("pick_lift")
             self.stage("returning")
             self.move_return_from_pick()
             raise GraspMissed("The fingers closed past the object width; nothing was grasped. "

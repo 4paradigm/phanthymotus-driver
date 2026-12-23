@@ -36,12 +36,22 @@ import zlib
 
 import numpy as np
 
+from .geometry import decode_depth
 
 INPUT_FORMATS = ("image/depth-zlib", "image/jpeg", "data/json")
 INPUT_NAMES = ("深度图像", "RGB 图像", "VOP 物品列表")
 MAX_FRAME_AGE = 1.0
 MAX_RGBD_SKEW = 0.2
 STEADY_SECONDS = 0.6
+# Depth on a clear bottle comes and goes for several frames at a time (80
+# consecutive frames at 7.5 Hz, 2026-12-23): its upper half was missing in about
+# half of them, the table behind showing instead, and a reflection hanging 5 cm
+# in front of it showed in about 7. So a pixel takes the nearest surface that at
+# least this share of the frames saw: the median lost the bottle in a third of
+# the windows, the plain nearest one would keep the reflection.
+DEPTH_SEEN_SHARE = 0.2
+MIN_DEPTH_FRAMES = 20
+MAX_DEPTH_FRAMES = 25
 MAX_OBJECTS_PAYLOAD_BYTES = 256 * 1024
 MAX_OBJECT_NAME_BYTES = 256
 DEPTH_FORMAT = "16UC1; compressedDepth zlib"
@@ -75,11 +85,21 @@ class ObservationTimeout(RuntimeError):
         self.diagnostics = diagnostics
 
 
+def fuse_depth(payloads, width, height):
+    """Per pixel the nearest depth ``DEPTH_SEEN_SHARE`` of the frames reached, compressed like its inputs."""
+    frames = np.stack([decode_depth(payload, width, height) for payload in payloads])
+    # Zero means no depth: sort it behind the readings.
+    frames = np.sort(np.where(frames == 0, np.uint16(0xFFFF), frames), axis=0)
+    near = frames[int((len(frames) - 1) * DEPTH_SEEN_SHARE)]
+    return zlib.compress(np.where(near == 0xFFFF, 0, near).astype("<u2").tobytes(), 1)
+
+
 def new_diagnostics():
     """Counters filled while ``observe`` waits; returned with OBSERVATION_TIMEOUT."""
     return {"window_restarts": {"robot_moved": 0, "inputs_not_fresh": 0, "scene_changed": 0},
             "largest_motion": {}, "rgb_frames_checked": 0, "vop_results_after_settle": 0,
-            "vop_results_unpaired": {"no_rgb_within_0_2_s": 0, "no_depth_within_0_2_s": 0, "too_old": 0}}
+            "vop_results_unpaired": {"no_rgb_within_0_2_s": 0, "no_depth_within_0_2_s": 0,
+                                     "too_few_depth_frames": 0, "too_old": 0}}
 
 
 def _finite(value):
@@ -475,10 +495,12 @@ class ObservationInputs:
                     _, shape = self._thumbnail(rgb["data"])
                     if shape != (geometry["height"], geometry["width"]):
                         raise ValueError("RGB dimensions do not match the camera calibration")
-                    decoder = zlib.decompressobj()
-                    expected = geometry["width"] * geometry["height"] * 2
-                    if len(decoder.decompress(depth["data"], expected + 1)) != expected or not decoder.eof:
-                        raise ValueError("Depth dimensions do not match the camera calibration")
+                    window = [d for d in buffers["depth"] if d["stamp_ns"] / 1e9 > after
+                              and d["frame_id"] == geometry["frame_id"]][-MAX_DEPTH_FRAMES:]
+                    if len(window) < MIN_DEPTH_FRAMES:
+                        unpaired["too_few_depth_frames"].add(objects["timestamp"])
+                        continue
+                    fused = fuse_depth([d["data"] for d in window], geometry["width"], geometry["height"])
                     if check() is False:
                         after = time.time() + 0.15
                         first_detection = baseline = None
@@ -488,7 +510,7 @@ class ObservationInputs:
                     if self.identity() != identity:
                         raise RuntimeError("Observation input source changed")
                     return {
-                        "jpeg": rgb["data"], "depth_zlib": depth["data"],
+                        "jpeg": rgb["data"], "depth_zlib": fused,
                         "captured_at": rgb["stamp_ns"] / 1e9, "depth_captured_at": depth["stamp_ns"] / 1e9,
                         "rgb_stamp_ns": rgb["stamp_ns"], "depth_stamp_ns": depth["stamp_ns"],
                         "rgb_header_stamp_ns": rgb["header_stamp_ns"],
@@ -506,6 +528,7 @@ class ObservationInputs:
                             "capture_time_approximate": True,
                             "settled_after": after,
                             "window_restarts": restarts,
+                            "depth_frames": len(window),
                             "rgb_depth_skew_ms": abs(rgb["stamp_ns"] - depth["stamp_ns"]) / 1e6,
                         },
                     }

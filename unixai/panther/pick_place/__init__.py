@@ -34,11 +34,11 @@ STILL_LIFT_M = 0.001
 
 CONFIG_PROPERTIES = {
     "joint_speed_deg_s": {
-        "type": "number", "minimum": 1, "maximum": 30, "default": 15,
+        "type": "number", "minimum": 1, "maximum": 30, "default": 5,
         "description": "本卡片最快关节速度（°/s），1～30，且不超过 arm_control.max_speed_deg_s。",
     },
     "linear_speed_mm_s": {
-        "type": "number", "minimum": 5, "maximum": 100, "default": 40,
+        "type": "number", "minimum": 5, "maximum": 100, "default": 15,
         "description": "夹爪直线下降、抬起和水平搬运的速度（mm/s），5～100。",
     },
     "ready_joints_deg": {
@@ -65,11 +65,11 @@ CONFIG_PROPERTIES = {
         "description": "仅 top：指尖位于物体顶面以下的深度（mm）；指尖最低离桌面 10 mm。",
     },
     "squeeze_mm": {
-        "type": "number", "minimum": 0, "maximum": 15, "default": 5,
-        "description": "夹紧指令比测得物体宽度窄多少（mm）。越大夹得越紧；夹爪没有力控，不要用 close 合到底。",
+        "type": "number", "minimum": 3, "maximum": 15, "default": 5,
+        "description": "夹紧指令比测得物体宽度窄多少（mm）。越大夹得越紧；太小夹不住，也判断不出是否夹到；夹爪没有力控，不要用 close 合到底。",
     },
     "open_margin_mm": {
-        "type": "number", "minimum": 5, "maximum": 40, "default": 15,
+        "type": "number", "minimum": 5, "maximum": 40, "default": 35,
         "description": "下降前张开宽度比物体宽多少（mm），不超过全开宽度。",
     },
     "place_release_height_mm": {
@@ -78,7 +78,7 @@ CONFIG_PROPERTIES = {
     },
     "abort_on_missed_grasp": {
         "type": "boolean", "default": True,
-        "description": "按手指停住的位置判断没夹到时，抬起张爪返回预备姿态并报错，不再搬运。软物体可能被误判，可关闭。",
+        "description": "按手指停住的位置和受力判断没夹到时，原地张爪后抬起，返回预备姿态并报错，不再搬运。软物体可能被误判，可关闭。",
     },
     "observe_timeout_s": {
         "type": "number", "minimum": 5, "maximum": 60, "default": 20,
@@ -115,7 +115,10 @@ class PickPlacePlugin:
         self._joints = tuple(f"joint_{prefix}{i}" for i in range(8))
         self._base_link = driver_config.get("base_link", "body_link")
         self._tip_link = driver_config.get("tip_link", f"{self._side}_connector")
-        self._tool_offset = [float(v) for v in driver_config.get("tool_offset_m", [-0.013, 0.0, -0.133])]
+        self._tool_offset = [float(v) for v in driver_config.get("tool_offset_m", [0.012, 0.0, -0.157])]
+        self._joint_zero = [math.radians(float(v)) for v in driver_config.get("joint_zero_deg", [0.0] * 8)]
+        if len(self._joint_zero) != 8 or not all(abs(value) <= math.radians(10) for value in self._joint_zero):
+            raise ValueError("vision_pick_and_drop joint_zero_deg needs 8 angles within 10 degrees")
         self._curve = GripperCurve(driver_config.get("gripper_curve"))
         self._fingers_m = (float(driver_config.get("finger_thickness_mm", 15)) / 1000,
                            float(driver_config.get("finger_width_mm", 30)) / 1000)
@@ -409,7 +412,8 @@ class PickPlacePlugin:
         digest = hashlib.sha256(urdf.encode()).hexdigest()
         cached_digest, chain = self._chain_cache
         if cached_digest != digest:
-            chain = Chain(urdf, self._base_link, self._tip_link, self._joints, self._tool_offset)
+            chain = Chain(urdf, self._base_link, self._tip_link, self._joints, self._tool_offset,
+                          self._joint_zero)
             self._chain_cache = (digest, chain)
         return chain
 

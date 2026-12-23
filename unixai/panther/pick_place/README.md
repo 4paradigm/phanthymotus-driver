@@ -53,8 +53,8 @@ VOP 须订阅同一 RGB，物品列表主题为 `<RGB 主题>/objects`。卡片�
 | 运动 | 控制器笛卡尔 `rm_movel` | 实机 URDF 上的数值 IK + `FollowJointTrajectory` 多点轨迹 |
 | 抓法 | 从正上方 | 默认侧抓（手指水平、物体半高处）；可选从正上方 |
 | 下降深度 | 配置的固定距离 | 由深度测出物体高度：侧抓在半高，top 指尖到顶面下 `grasp_depth_mm`，离桌面至少 10 mm |
-| 夹爪 | 力度寄存器 | 无力控：按测得宽度张开，合到“宽度 − `squeeze_mm`” |
-| 夹到判断 | 不判断（`grasp_checked=false`） | 按手指停住的位置判断 |
+| 夹爪 | 力度寄存器 | 无力控：按测得宽度张开，合到“宽度 − `squeeze_mm`”，没碰到就小步继续合 |
+| 夹到判断 | 不判断（`grasp_checked=false`） | 按手指停住的位置和受力判断 |
 | 观察位 | 每次移到配置关节角 | 可选；为空时不动手臂 |
 
 代码来源：`geometry.py` 的请求坐标函数和 `inputs.py` 的静止窗口快照逻辑抄自 RM75（FR3 另有一份），
@@ -72,10 +72,12 @@ VOP 须订阅同一 RGB，物品列表主题为 `<RGB 主题>/objects`。卡片�
    和 RM75 一样按 DDS 发布时间戳（本机墙钟，和 VOP 结果的时间同一个钟）判断新鲜度、配对 RGB-D 和 VOP；
    图像头里的时间是机器人 ROS 时间线（`ros_domain_0`，与墙钟的对应关系未核实），只用来在 TF 里查拍摄时刻的相机位姿，
    不与墙钟比较。
-3. 保存一份 RGB、深度、物品列表、内参、拍摄时刻相机位姿、升降高度和底盘里程计位姿，
+3. 把静止后最近 20～25 帧深度合成一张：每个像素取至少 20% 的帧看到过的最近表面。
+   透明瓶子的深度会连续几帧消失、露出后面的桌子，偶尔还有悬在瓶前的反光，只用一帧或取中值都会丢瓶身。
+4. 保存一份 RGB、合成后的深度、物品列表、内参、拍摄时刻相机位姿、升降高度和底盘里程计位姿，
    只存在内存里。
 
-第 2 步最多等 `observe_timeout_s`（默认 20 s）。超时返回 `OBSERVATION_TIMEOUT`，结果里的
+第 2～3 步最多等 `observe_timeout_s`（默认 20 s）。超时返回 `OBSERVATION_TIMEOUT`，结果里的
 `diagnostics` 说明卡在哪一步：
 
 - `window_restarts`：静止窗口被打断的次数，分 `robot_moved`（关节/升降变化超限）、
@@ -83,12 +85,12 @@ VOP 须订阅同一 RGB，物品列表主题为 `<RGB 主题>/objects`。卡片�
 - `largest_motion`：每个头部/手臂关节和升降在两次检查之间的最大变化（°/mm），
   用来判断是真在动还是反馈本身抖动超过 0.2° / 1 mm；
 - `rgb_frames_checked`、`vop_results_after_settle`：静止后检查过的 RGB 帧数和收到的 VOP 结果数；
-- `vop_results_unpaired`：VOP 结果没配上 RGB-D 的原因（0.2 s 内没有 RGB、没有深度、结果已超过 1 s）；
+- `vop_results_unpaired`：VOP 结果没配上 RGB-D 的原因（0.2 s 内没有 RGB、没有深度、静止后的深度还不到 20 帧、结果已超过 1 s）；
 - 输入一直没就绪时是 `inputs_missing`。
 
 结果包含 `observation_id`、`captured_at`、`width/height`、`objects`、`count`、`objects_timestamp`、
 `synchronization` 和 `camera_pose_source`。`camera_pose_source` 为 `configured_cad_estimate` 时，
-相机到头部的安装偏移还是 CAD 估计，见下文“上机前”。
+相机安装偏移用的是 `config.yaml` 里的值，见下文“换机器人”。
 
 ## 位置坐标
 
@@ -143,7 +145,8 @@ X 向右、Y 向下为正，可以直接填 VOP 的 `position`。
 2. 张开到“物体宽度 + `open_margin_mm`”（不超过全开）。
 3. top：移到抓取点上方 `approach_height_mm`，竖直下降。
    side：移到物体前方退让点上方 `approach_height_mm`，竖直下降到物体半高，再水平推进到指尖刚过物体中心。
-4. 夹到“物体宽度 − `squeeze_mm`”对应的位置，等手指停稳；按停住位置判断是否夹到。
+4. 夹到“物体宽度 − `squeeze_mm`”对应的位置，等手指停稳，判断是否夹到；没碰到就每次再合 2 mm，
+   碰到即停，最多再合 20 mm（`abort_on_missed_grasp=false` 时不小步合拢）。
 5. 竖直抬起，水平移到放置点上方（可按 `rotation_deg` 转动夹爪），竖直下降到物体底面离桌面
    `place_release_height_mm`，张开；top 竖直抬起，side 先沿原方向水平退出再抬起。
 6. 回预备姿态，合上空夹爪。卡片不负责回到厂商休息姿态（它在 URDF 限位之外）。
@@ -168,9 +171,15 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
 曲线穿过 0→97 mm、0.316→73 mm（7.3 cm 硬物）、0.67→27 mm（2.7 cm 硬物）、0.927→0 mm 四个点，
 空夹 `set 0.5`（约 50 mm）目测一致。换夹爪后在 `config.yaml` 的 `gripper_curve` 里重新标定。
 
-夹到判断：下发位置比物体窄，手指被物体挡住时会停在比命令更开的位置；停住位置比命令至少开
-0.012（约 1.5 mm）判为夹到。没夹到且 `abort_on_missed_grasp=true` 时，抬起、张开、回预备姿态、
-合爪，返回 `code: "GRASP_NOT_DETECTED"`。软物体可能被压缩到命令位置而误判，可以关闭该配置。
+夹到判断，满足一条即为夹到，结果写在 `grasp.method`：
+
+- `finger_stop_position`：手指被物体挡住，停住位置比命令至少开 0.012（约 1.5 mm）；
+- `finger_effort`：软物体会让手指走到命令位置，但有反力，停稳后受力 ≥ 0.12。命令位置大于 0.90 时
+  手指自己快碰到一起，受力不作数。
+
+深度测出的透明瓶子偏宽（照片测得 55～68 mm，手指约到 52 mm 才压到瓶腰），所以第一次合拢没碰到时要小步继续合。
+一直没夹到且 `abort_on_missed_grasp=true` 时，原地张开、抬起、回预备姿态、合爪，返回
+`code: "GRASP_NOT_DETECTED"`。比矿泉水瓶更软的物体可能一直压到上限仍判为没夹到，可以关闭该配置。
 
 读不到夹爪反馈（话题过期、没有数据或数值无效，3 秒内凑不出稳定读数）时无法判断是否夹到，
 不论 `abort_on_missed_grasp` 怎么配都不搬运，返回 `code: "GRIPPER_FEEDBACK_UNAVAILABLE"`：
@@ -178,14 +187,14 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
 - 合爪后读不到：在抓取点原地张爪把物体留在原处，抬起回预备姿态，不合爪。因为张爪也无法确认，
   `holding_object_possible` 保持 true、`recovery_required=true`，需人工确认夹爪是空的。
 
-夹爪反馈在接近全开时有时出现 `-32.7xx`，看起来像厂商节点的数值解码问题（真实值应接近 0），
-尚未与厂商确认。本卡片把 `[-0.1, 1.1]` 以外的反馈当作无效样本忽略，不做改写。
+夹爪反馈的位置和受力在零附近时会出现 `-32.76x`，像是小的负值被厂商节点错误解码，尚未与厂商确认。
+本卡片把 `[-0.1, 1.1]` 以外的位置当作无效样本忽略，负的受力按 0 算。
 
 ## 结果
 
 成功时 `result` 包含 `pick_pixel`、`place_pixel`（`grab_to`）、`pick_body_mm`、`place_body_mm`、
 `object_width_mm/length_mm/height_mm`、`gripper_open_width_mm`、`gripper_close_width_mm`、
-`grasp`（命令位置、停住位置、`detected`）、`grasp_checked`、`transfer_completed`、`return_completed`、
+`grasp`（命令位置、停住位置、受力 `effort`、`detected`、`method`）、`grasp_checked`、`transfer_completed`、`return_completed`、
 `stage`、`last_completed_stage`、`holding_object_possible`、`release_completed`、`recovery_required`、
 `observation` 和 `observation_required`，含义与 RM75 相同。
 
@@ -204,48 +213,45 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
 
 | 配置 | 默认值 | 含义 |
 | --- | --- | --- |
-| `joint_speed_deg_s` | 15 | 最快关节速度，1～30 °/s，且不超过 `arm_control.max_speed_deg_s` |
-| `linear_speed_mm_s` | 40 | 直线升降和水平搬运速度，5～100 mm/s |
-| `ready_joints_deg` | 空 | 预备姿态 8 个关节角（°）。为空时拒绝搬运（`CONFIG_REQUIRED`） |
+| `joint_speed_deg_s` | 5 | 最快关节速度，1～30 °/s，且不超过 `arm_control.max_speed_deg_s` |
+| `linear_speed_mm_s` | 15 | 直线升降和水平搬运速度，5～100 mm/s |
+| `ready_joints_deg` | `config.yaml` 的值 | 预备姿态 8 个关节角（°）。为空时拒绝搬运（`CONFIG_REQUIRED`） |
 | `observation_joints_deg` | 空 | 观察姿态；为空时 `observe` 不动手臂 |
 | `grasp_mode` | side | 抓法：`side` 手指水平侧抓，`top` 从正上方竖直抓 |
 | `approach_height_mm` | 100 | 抓取/放置点上方的接近和抬起高度 |
 | `grasp_depth_mm` | 25 | 仅 top：指尖在物体顶面以下的深度 |
-| `squeeze_mm` | 5 | 夹紧命令比物体窄的毫米数 |
-| `open_margin_mm` | 15 | 下降前张开比物体宽的毫米数 |
+| `squeeze_mm` | 5 | 第一次夹紧命令比物体窄的毫米数，3～15；再小就夹不住，也判断不出是否夹到 |
+| `open_margin_mm` | 35 | 下降前张开比物体宽的毫米数 |
 | `place_release_height_mm` | 10 | 放置时物体底面离桌面的高度 |
 | `abort_on_missed_grasp` | true | 没夹到时返回而不继续搬运 |
 | `observe_timeout_s` | 20 | `observe` 等静止 RGB-D 和 VOP 结果的最长时间，5～60 s |
 | `observe_after_transfer` | false | 搬运后是否再拍一张照片（同 RM75） |
 
 `config.yaml` 的 `vision_pick_and_drop` 段保存硬件相关的值：`side`、`base_link`、`tip_link`、
-`tool_offset_m`（夹爪连接件到两指尖中点）、`gripper_curve`、`finger_thickness_mm` / `finger_width_mm`
+`tool_offset_m`（夹爪连接件到两指尖中点）、`joint_zero_deg`（各关节读数到 URDF 角度的零位差）、`gripper_curve`、`finger_thickness_mm` / `finger_width_mm`
 （手指沿闭合方向的厚度和横向宽度：12-17 实测厚 10 mm、宽 27 mm）、`finger_length_mm`
 （指尖到夹爪掌心，12-17 实测 70 多 mm、取 70 mm，决定侧抓能伸多深、多深的物体放得进手指），以及 `grasp_mode` 和两个姿态的默认值。
 
-## 上机前
+## 画布里保存的配置
 
-卡片默认关闭（`config.yaml` 中 `enabled: false`），也不在 `driver.yaml` 中列出，
-以免未经真机验证的运动随镜像发布。测量时只在临时测试容器（`run-pr-image.sh` 启动的）里打开：
+Agent Core 会在 Driver 重启后把画布上保存的配置写回卡片，盖过 `config.yaml`。画布里如果存着旧的姿态
+（例如 8 个 0），`observe` 会真的把手臂移过去。换镜像后先打开卡片配置核对：`ready_joints_deg` 是上面测得的值，
+`observation_joints_deg` 不需要时留空。
 
-```bash
-docker exec embodied-unixai-panther sed -i \
-  '/^  vision_pick_and_drop:/,/enabled:/s/enabled: false/enabled: true/' /work/config.yaml
-docker restart embodied-unixai-panther
-```
+## 换机器人
 
-以下各项需要在真机上测量，未完成时卡片会拒绝或精度未知：
+`config.yaml` 里的姿态、偏移和零位是 2026-12-23 在一台 Panther 的右臂上测的。换一台机器人、换夹爪或拆装过相机后要重测：
 
-1. **预备姿态**：用 `arm_control` 低速找一个手抬离底座、夹爪可以安全开合、又不挡头部相机视线的姿态，
+1. **预备姿态**：用 `arm_control` 低速找一个夹爪可以安全开合、手离开底座和桌沿、又不挡头部相机视线的姿态，
    填入 `ready_joints_deg`。8 个关节都必须在 URDF 限位内（厂商休息姿态的 `joint_ra0` 约 −64°，
    超出 −39.9° 的下限，不能作为目标）。
-2. **工具点**：`tool_offset_m` 的 z 已于 12-17 按卷尺照片测为 −0.133 m（厂商 URDF 只到手指下转轴约 −0.089 m，少了约 45 mm 指垫）。上机后再复核一次：让夹爪竖直悬在已知高度的桌面上方，比较 FK 与实测指尖高度；x 仍是 URDF 值。
-3. **相机安装偏移**：Driver 目前把 `link_rgbd` 与 Orbbec `camera_link` 当作重合（CAD 估计）。
-   用一个已知位置的标记物测出偏移，填入 `camera.estimated_body_mount`，所有使用相机位姿的卡片同时受益。
-4. **手指尺寸**：已于 12-17 实测：厚 10 mm、宽 27 mm、指尖到掌心 70 多 mm（配置 70），
-   全开时两指内侧间距约 100 mm（与 `gripper_curve` 的约 98 mm 相符）。
-5. 首次搬运用低速（如 `joint_speed_deg_s: 5`、`linear_speed_mm_s: 15`）和硬质、宽 3～6 cm 的物体。
-6. 以上都通过后，提交测得的值，把 `enabled` 改为 `true`，并在 `driver.yaml` 的 `cards` 中列出本卡片。
+2. **相机、关节零位和工具点**：低头让相机看到桌面和手，手臂在桌面上方停若干位置各拍一张，记下关节读数，
+   一起拟合 `camera.estimated_body_mount`（含 `head_chain` 的零位）、`joint_zero_deg` 和 `tool_offset_m`，
+   以照片里的指尖位置和桌面水平为准。不修正时拟合出的桌面倾斜 2～4°、手偏 9 mm；修正后约 0.2°、5 mm。
+3. **手指尺寸和开口曲线**：`finger_*_mm`、`gripper_curve`。
+4. 首次搬运用默认低速，物体单独放在桌面上，旁边留人能随时停止。
+
+没测准之前把 `enabled` 改为 `false`。
 
 ## 阈值依据
 
@@ -253,10 +259,13 @@ docker restart embodied-unixai-panther
 | --- | --- | --- |
 | 手指尺寸 | 厚 10、宽 27、长 70 mm | 12-17 真机实测 |
 | 夹爪开口曲线 | `gripper_curve` | 12-04 右夹爪实测 4 个点；12-17 实测全开内侧约 100 mm，与曲线约 98 mm 相符 |
-| `tool_offset_m` | `[-0.013, 0, -0.133]` | z 为 12-17 卷尺照片实测（连接件接缝 4.7 cm、指尖 18 cm，两个手指转轴位置与 URDF 吻合；厂商 URDF 推算的 −0.085 少了约 45 mm 指垫）；x 仍取 URDF，**待上机复核**。侧抓手指离桌 8 mm、物体顶面下 5 mm、关节运动中指尖离桌 30 mm、top 指尖离桌 10 mm 都以它为准，运行时不会再测指尖实际位置；误差超过 8 mm 侧抓可能碰桌，必须在第一次搬运前按上机前第 2 条测准 |
+| `tool_offset_m`、`joint_zero_deg` | `[0.012, 0, -0.157]` 等 | 12-23 用 14 张手部照片拟合，指尖误差约 5 mm。侧抓手指离桌 8 mm、物体顶面下 5 mm、关节运动中指尖离桌 30 mm、top 指尖离桌 10 mm 都以它为准，运行时不会再测指尖实际位置 |
+| 深度合成 | 20～25 帧，20% 分位 | 12-23 对同一瓶连续 80 帧：瓶身上半在约一半帧里消失，瓶前 5 cm 的反光约 7 帧出现。中值在约三分之一的窗口里丢瓶身，直接取最近会留下反光。仍不完整时规划阶段拒绝，重新 `observe` 即可 |
 | 机身漂移 | 底盘 10 mm / 1°、升降 3 mm | 估计：1° 在手臂最远约 0.6 m 处约 10 mm，与底盘 10 mm 相当；升降 3 mm 小于侧抓 8 mm 的桌面间隙。拍照检查和轨迹中检查共用 `spatial_inputs.body_drift` 这一份值 |
 | 关节跟踪误差中止 | 1.5° | 估计：满臂展时指尖约 15 mm；第一次低速搬运时按实际跟踪误差收紧 |
-| 夹到判断 | 指令与停住位置差 ≥ 0.012 | 按 12-04 曲线，中段约 1.5 mm 指尖行程：是稳定判据 0.003 的 4 倍，小于默认 `squeeze_mm` 5 mm |
+| 夹到判断：位置 | 指令与停住位置差 ≥ 0.012 | 按 12-04 曲线，中段约 1.5 mm 指尖行程：是稳定判据 0.003 的 4 倍，小于 `squeeze_mm` 下限 3 mm |
+| 夹到判断：受力 | ≥ 0.12，命令位置 ≤ 0.90 | 12-23 右夹爪实测：空手在 0～0.90 停稳后都 ≤ 0.05，合到底 0.3～0.5；夹半瓶水的软瓶子在 0.484、0.498、0.513 处为 0.06、0.11、0.135 |
+| 小步合拢 | 每步 2 mm，最多 20 mm | 透明瓶子测宽 55～68 mm，手指约 52 mm 才压到瓶腰 |
 
 ## 生命周期
 

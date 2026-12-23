@@ -42,10 +42,19 @@ plugins:
       enabled: true
       model_frame: "link_rgbd"
       source_frame: "camera_link"
-      # Assembly estimate: CAD RGB-D origin coincides with vendor camera origin.
-      # Not a measured optical/installation calibration; adjust after calibration.
-      translation_m: [0.0, 0.0, 0.0]
-      rpy_rad: [0.0, 0.0, 0.0]
+      # Fitted on 2026-12-23 together with head_chain and the right arm's
+      # joint_zero_deg, from photographs of the hand and the desk plane.
+      translation_m: [-0.001, 0.019, -0.014]
+      rpy_rad: [0.0122, 0.0, 0.0]
+      # The robot reports pan on joint_head0 and tilt on joint_head1, while the
+      # vendor URDF tilts link_head0 and pans link_head1, so the vendor TF shows
+      # a nod as a turn. Rebuild the neck from the two TF angles, exchanged.
+      head_chain:
+        body_frame: "body_link"
+        pitch_link: "link_head0"
+        yaw_link: "link_head1"
+        pitch_zero_deg: 5.9
+        yaw_zero_deg: 1.6
   camera_color: {enabled: true}
   camera_depth: {enabled: true}
   camera_left: {enabled: true}
@@ -145,7 +154,8 @@ plugins:
     yaw_min_deg: -90.0
     yaw_max_deg: 90.0
     pitch_min_deg: -86.0
-    pitch_max_deg: 20.0
+    # 50 deg down shows the desk in front of the robot (reached on 2026-12-23).
+    pitch_max_deg: 50.0
     high_speed_deg_s: 20.0
     low_speed_deg_s: 10.0
     publish_rate_hz: 20.0
@@ -153,11 +163,10 @@ plugins:
     home_pose_deg: {yaw_deg: 0.0, pitch_deg: 0.0}
 
   vision_pick_and_drop:
-    # Off, and absent from driver.yaml, until the ready pose, tool point,
-    # camera mount and finger size are measured and a low-speed run passes on
-    # the robot (pick_place/README.md, "上机前"). Until then enable it only in a
-    # throwaway test container.
-    enabled: false
+    # Measured and run at low speed on one robot with a water bottle on
+    # 2026-12-23. The poses, offsets and zeros below belong to that robot:
+    # measure them again on another one (pick_place/README.md, "换机器人").
+    enabled: true
     # Only the right arm and gripper were measured (2026-12-04); the left arm
     # is under repair.
     side: right
@@ -165,19 +174,21 @@ plugins:
     # head camera and both arms are mounted.
     base_link: body_link
     tip_link: right_connector
-    # Fingertips (midpoint between the two) in right_connector. Measured from a
-    # tape photo on 2026-12-17: the connector seam is at 4.7 cm, the finger
-    # pivots at 9.5 and 13.5 cm (4.8 and 8.9 cm in the URDF), the tips at 18 cm,
-    # so z = -0.133 m. The vendor URDF stops at the lower pivot (about -0.089 m)
-    # and leaves out the 45 mm finger pads. x is still the URDF value. Every
-    # table clearance check depends on it (pick_place/README.md, "阈值依据");
-    # check it on the robot before the first transfer.
-    tool_offset_m: [-0.013, 0.0, -0.133]
-    # Raised pose where the open gripper clears the base, joint_ra0..ra7 in
-    # degrees. The vendor rest pose is outside the URDF limits and too low to
-    # open the gripper. Leave empty until measured on the robot: transfers are
-    # refused without it. Card configuration can also set both poses.
-    ready_joints_deg: ""
+    # Fingertips (midpoint between the two) in right_connector, fitted with
+    # joint_zero_deg from photographs of the hand on 2026-12-23. The vendor URDF
+    # stops at the lower finger pivot (about -0.089 m) and leaves out the pads.
+    # Every table clearance check depends on it (pick_place/README.md, "阈值依据").
+    tool_offset_m: [0.012, 0.0, -0.157]
+    # Added to the joint_ra0..ra7 readings before the URDF geometry. Fitted on
+    # 2026-12-23 from 14 photographs of the hand: without it the table comes out
+    # tilted by 2-4 degrees and the hand 9 mm off, with it 0.2 degrees and 5 mm.
+    joint_zero_deg: [5.5, 2.9, 1.4, 1.1, -3.9, -1.0, -0.1, -0.1]
+    # Pose where the open gripper clears the base and the desk edge and stays
+    # out of the camera's view of the desk, joint_ra0..ra7 in degrees (lift
+    # 0.62 m, 2026-12-23). The vendor rest pose is outside the URDF limits and
+    # too low to open the gripper. Transfers are refused when it is empty. Card
+    # configuration can also set both poses.
+    ready_joints_deg: "-27.8, -1.6, -11.7, 15.4, -95.3, -11.7, 0, -1.9"
     # Empty: observe does not move the arm.
     observation_joints_deg: ""
     # width_mm = offset + amplitude * cos(phase + rate * position), measured on

@@ -108,9 +108,13 @@ def side_rotation(approach, closing_axis):
 
 
 class Chain:
-    """Movable joints between ``base`` and ``tip`` in the order given by ``joints``."""
+    """Movable joints between ``base`` and ``tip`` in the order given by ``joints``.
 
-    def __init__(self, urdf: str, base: str, tip: str, joints, tool_offset=(0.0, 0.0, 0.0)):
+    ``joint_zero`` (radians) is added to every joint reading before the URDF
+    geometry is applied. Joint vectors and limits stay in robot readings.
+    """
+
+    def __init__(self, urdf: str, base: str, tip: str, joints, tool_offset=(0.0, 0.0, 0.0), joint_zero=None):
         root = ET.fromstring(urdf)
         by_child = {}
         for joint in root.findall("joint"):
@@ -156,12 +160,16 @@ class Chain:
             raise ValueError(f"chain {base}->{tip} moves {movable}, expected {list(self.joints)}")
         self.tool = np.eye(4)
         self.tool[:3, 3] = np.asarray(tool_offset, dtype=float)
+        self.joint_zero = np.zeros(len(self.joints)) if joint_zero is None else np.asarray(joint_zero, dtype=float)
+        if self.joint_zero.shape != (len(self.joints),) or not np.isfinite(self.joint_zero).all():
+            raise ValueError(f"joint_zero needs {len(self.joints)} finite values")
 
     def frames(self, q):
         """Base-frame tip pose plus each movable joint's axis and origin."""
         q = np.asarray(q, dtype=float)
         if q.shape != (len(self.joints),) or not np.isfinite(q).all():
             raise ValueError("joint vector does not match the chain")
+        q = q + self.joint_zero
         pose = np.eye(4)
         axes, origins = [], []
         for transform, axis, index in self.segments:

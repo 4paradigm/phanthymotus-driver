@@ -69,16 +69,49 @@ class GripperCurve:
         return min(max(position, 0.0), CLOSED_POSITION)
 
 
-def feedback_position(state):
-    """Finger position from ``PantherDevice.gripper_state()[side]``, or None."""
+# Settled effort that means the fingers press on something. Measured on the right
+# gripper on 2026-12-23: 0.05 or less empty at every position up to 0.90, and on
+# a soft half-full water bottle 0.06, 0.11 and 0.135 at positions 0.484, 0.498
+# and 0.513 while the fingers still reached each command. Beyond that range it
+# says nothing: closed on itself the empty gripper reads 0.3 to 0.5.
+CONTACT_EFFORT = 0.12
+EFFORT_POSITION_LIMIT = 0.90
+
+
+def _feedback(state, field):
     if not isinstance(state, dict) or not state.get("fresh"):
         return None
     data = state.get("data") or {}
-    positions = data.get("position") if isinstance(data, dict) else None
-    if not isinstance(positions, list) or not positions:
+    values = data.get(field) if isinstance(data, dict) else None
+    if not isinstance(values, list) or not values:
         return None
-    value = positions[0]
+    value = values[0]
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
+    return float(value)
+
+
+def feedback_position(state):
+    """Finger position from ``PantherDevice.gripper_state()[side]``, or None."""
+    value = _feedback(state, "position")
     low, high = VALID_FEEDBACK
-    return float(value) if low <= value <= high else None
+    return value if value is not None and low <= value <= high else None
+
+
+def feedback_effort(state):
+    """Finger effort from the same state, or None. Negative readings count as none, as for the position."""
+    value = _feedback(state, "effort")
+    return None if value is None else max(value, 0.0)
+
+
+def touching(command, stopped, effort):
+    """How the settled fingers show that something is between them, or None."""
+    # Stopped short of the narrower command. 0.012 is about 1.5 mm of finger
+    # travel mid-range: four times the 0.003 settling band, under the smallest
+    # squeeze_mm (3 mm).
+    if command - stopped >= 0.012:
+        return "finger_stop_position"
+    # A soft object gives way all the way to the command, but pushes back.
+    if effort is not None and effort >= CONTACT_EFFORT and command <= EFFORT_POSITION_LIMIT:
+        return "finger_effort"
+    return None

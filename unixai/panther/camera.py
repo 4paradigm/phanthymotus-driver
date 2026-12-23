@@ -14,8 +14,10 @@ import time
 import zlib
 from uuid import uuid4
 
+import numpy as np
+
 from common.camera_info import build as build_camera_info
-from spatial_inputs import CLOCK_ID, make_geometry, metric_depth, transform_matrix, imu_packet, stamp_ns, mount_offset_matrix
+from spatial_inputs import CLOCK_ID, make_geometry, metric_depth, transform_matrix, imu_packet, stamp_ns, mount_offset_matrix, corrected_head_matrix
 
 
 class PantherCameraRuntime:
@@ -359,7 +361,8 @@ class PantherCameraRuntime:
                     length_unit="m", transform_direction="body_from_camera",
                     accuracy_validated=False,
                     provenance={"estimated_mount_config": self._config.get("estimated_body_mount", {}),
-                                "native_tf_preferred": True},
+                                "native_tf_preferred": not self._config.get(
+                                    "estimated_body_mount", {}).get("head_chain")},
                     status="unavailable" if self._mount_error else "available", reason=self._mount_error)
 
     def _lookup_matrix(self, target, source, message):
@@ -373,18 +376,30 @@ class PantherCameraRuntime:
 
     def _mount_matrix(self, parent_frame, message):
         """``parent_from_optical`` at the message's capture time; True if CAD-estimated."""
-        try:
-            return self._lookup_matrix(parent_frame, message.header.frame_id, message), False
-        except Exception:
-            estimate = self._config.get("estimated_body_mount", {})
-            if not estimate.get("enabled", False):
-                raise
-            # Compose only in this driver. No competing TF authority or
-            # changes to the host's robot_description/static TF tree.
-            body_from_model = self._lookup_matrix(parent_frame, estimate["model_frame"], message)
-            source_from_optical = self._lookup_matrix(
-                estimate["source_frame"], message.header.frame_id, message)
-            return body_from_model @ mount_offset_matrix(estimate) @ source_from_optical, True
+        estimate = self._config.get("estimated_body_mount", {})
+        chain = estimate.get("head_chain") if estimate.get("enabled", False) else None
+        if not chain:
+            # With a head_chain every TF through the head carries the exchanged
+            # angles, so a direct body-camera TF would be wrong as well.
+            try:
+                return self._lookup_matrix(parent_frame, message.header.frame_id, message), False
+            except Exception:
+                if not estimate.get("enabled", False):
+                    raise
+        # Compose only in this driver. No competing TF authority or
+        # changes to the host's robot_description/static TF tree.
+        body_from_model = (self._head_model_matrix(parent_frame, estimate["model_frame"], chain, message)
+                           if chain else self._lookup_matrix(parent_frame, estimate["model_frame"], message))
+        source_from_optical = self._lookup_matrix(
+            estimate["source_frame"], message.header.frame_id, message)
+        return body_from_model @ mount_offset_matrix(estimate) @ source_from_optical, True
+
+    def _head_model_matrix(self, parent_frame, model_frame, chain, message):
+        body, pitch_link, yaw_link = chain["body_frame"], chain["pitch_link"], chain["yaw_link"]
+        head = corrected_head_matrix(self._lookup_matrix(body, pitch_link, message),
+                                     self._lookup_matrix(pitch_link, yaw_link, message), chain)
+        parent = np.eye(4) if parent_frame == body else self._lookup_matrix(parent_frame, body, message)
+        return parent @ head @ self._lookup_matrix(yaw_link, model_frame, message)
 
     def capture_transform(self, parent_frame, frame_id, capture_ns, wait_s=0.0):
         """Same rule as body_mount for one frame already published, e.g. a saved photo.
