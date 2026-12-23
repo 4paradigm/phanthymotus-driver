@@ -130,6 +130,9 @@ def interpret_response(code, status, message, spec, *, reason=None):
               "response_code": code, "response_status": status,
               "response_reason": reason,
               "message": message or ("服务已接受播放请求；未确认屏幕播放完成" if accepted else "屏幕请求被拒绝")}
+    if not accepted and spec["type"] == "image":
+        result["message"] += ("\n若固件不支持原生图片，可设置 Q1_SCREEN_MODE=mp4，"
+                              "并配置 Q1_ROBOT_IP 和 SFTP 上传权限。")
     result.update(media_type=spec["type"], loop_count=spec["loop_count"])
     return result
 

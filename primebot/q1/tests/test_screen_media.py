@@ -235,6 +235,14 @@ class ScreenMediaTests(unittest.TestCase):
             self.assertIs(result["accepted"],accepted)
             self.assertIsNone(result["playback_completed"])
             self.assertEqual(result["loop_count"],3)
+            self.assertNotIn("Q1_SCREEN_MODE", result["message"])
+
+    def test_only_rejected_images_add_a_compatibility_hint_to_the_vendor_message(self):
+        spec = playback_spec("show_image", {"path": "/opt/demo.png"})
+        result = interpret_response(5, 2, "文件无法读取", spec, reason=38)
+        self.assertIn("文件无法读取", result["message"])
+        self.assertIn("Q1_SCREEN_MODE=mp4", result["message"])
+        self.assertEqual(interpret_response(0, 1, "已受理", spec)["message"], "已受理")
 
     def _serve(self, handler):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -387,6 +395,8 @@ class ScreenMediaTests(unittest.TestCase):
         self.assertEqual(response["response_code"], 5)
         self.assertEqual(response["response_status"], 2)
         self.assertEqual(response["response_reason"], 26)
+        self.assertIn("Q1_SCREEN_MODE=mp4", response["message"])
+        self.assertIn("SFTP", response["message"])
         self.assertFalse(response["accepted"])
         self.assertIsNone(response["playback_completed"])
         client.call_async.assert_called_once_with(request)

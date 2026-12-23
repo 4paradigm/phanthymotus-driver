@@ -71,7 +71,7 @@ screen_media:
 
 默认图片模式和 MP4 兼容模式使用相同的启动命令。使用 MP4 兼容模式时，在项目 `.env` 中保存 `Q1_SCREEN_MODE=mp4`，将 `id_ed25519` 和已核对的 `known_hosts` 放在 Jetson 专用目录 `/etc/phanthy-motus/q1-screen`。可用 `Q1_SCREEN_AUTH_DIR` 指定其他绝对路径，目录应位于 AgentCore 共享工作目录 `/opt/phanthy-motus` 之外。
 
-独立部署和 Dashboard 重新部署都会将该目录只读挂载到 `/run/q1-screen`。目录不存在时 Compose 会创建空目录，驱动仍可启动。缺少凭证时，需要 SFTP 传输的操作会返回 `request_sent=false`。详见 [MP4 兼容模式](README.md#mp4-compatibility-mode)。
+独立部署和 Dashboard 重新部署都会将该目录只读挂载到 `/run/q1-screen`。目录不存在时 Compose 会创建空目录，驱动仍可启动。MP4 模式启动时会检查本体 IP、SFTP 账号与目录格式，以及两个凭证文件是否存在。用不带 `action_id` 的 `info` 可以重新检查，`sftp_config_error` 为空仅表示本地配置检查通过。缺少凭证时，需要 SFTP 传输的操作会返回 `request_sent=false`。详见 [MP4 兼容模式](README.md#mp4-compatibility-mode)。
 
 ```bash
 docker compose --env-file .env -f compose.jetson.yaml config

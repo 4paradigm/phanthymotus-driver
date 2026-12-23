@@ -69,6 +69,25 @@ class ScreenMp4Tests(unittest.TestCase):
         self.assertNotIn("duration_sec", native.get_tool()["inputSchema"]["properties"])
         self.assertIn("'image' === 'mp4'", native.dispatch("ui", {})["html"])
 
+    def test_start_and_info_check_local_settings_without_blocking_other_actions(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(transfer, "AUTH", Path(directory)), \
+                patch.object(self.screen, "start") as start, patch.object(subprocess, "run") as sftp, \
+                patch("builtins.print") as log:
+            self.card.start()
+            start.assert_called_once_with()
+            self.screen._request.assert_not_called()
+            self.assertIn("Q1_SCREEN_AUTH_DIR", str(log.call_args_list))
+            self.assertIn("Q1_SCREEN_AUTH_DIR", self.card.dispatch("info", {})["sftp_config_error"])
+            self.assertTrue(self.card.dispatch("play_video", {"path": "/opt/demo.mp4"})["accepted"])
+            self.assertTrue(self.card.dispatch("reset", {})["accepted"])
+
+            for name in ("id_ed25519", "known_hosts"):
+                (transfer.AUTH / name).touch()
+            self.assertIsNone(self.card.dispatch("info", {})["sftp_config_error"])
+            with patch.dict(os.environ, Q1_SCREEN_SFTP_USER="invalid user"):
+                self.assertIn("SFTP", self.card.dispatch("info", {})["sftp_config_error"])
+            sftp.assert_not_called()
+
     def test_all_inputs_share_one_playback_path_and_never_open_http(self):
         picture = media.render_drawing(DRAW, FONT)
         with patch.object(media, "encode_mp4", return_value=b"clip") as encode, \

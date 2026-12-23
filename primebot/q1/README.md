@@ -755,6 +755,9 @@ events, set `Q1_SCREEN_EFFECTS=builtin` in the deployment environment and start
 `screen_media` on the canvas. For speech alone, leave the preset unset and set
 only `screen_media.effects.on_speaking.emotion` to `speaking` in the YAML
 configuration. Starting the container alone triggers no effect.
+With effects configured, Core sends the internal `effect` action with a
+`hook_id` from `x-hooks`. Only the raw MCP schema accepts this action.
+The workbench, canvas action menu and model tools omit it.
 Use `info.speech_effect` to check `enabled`, `active` (canvas started), `hooks`
 (bound events), `speaking` and `native_speech`. The `showing` field tracks the
 current request, including accepted and unknown results. Verify the physical
@@ -923,7 +926,9 @@ ASCII filename. The same size and pixel limits apply to this transfer.
 
 The default `image` mode needs firmware with native image support. Successful
 native image playback remains unverified on hardware. The Q1 Explorer running
-v1.0.0.4 rejected it with code 5 and reason 38.
+v1.0.0.4 rejected it with code 5 and reason 38. On rejection, the driver
+preserves the vendor response and suggests MP4 mode for incompatible
+firmware. It never switches modes or resends the request automatically.
 
 A container path is valid only if the Q1 firmware process can see that same
 path. For text, drawings, uploads and downloaded images, the driver renders
@@ -973,6 +978,13 @@ recording after submission. It does not stream live pen coordinates.
 Use an authorized device identity. A dedicated SFTP-only identity limits access.
 The player must be able to read the media directory on the Q1. A successful
 manual SSH transfer alone does not establish SFTP availability.
+
+In MP4 mode, startup checks the `Q1_ROBOT_IP` setting, SFTP account and directory
+syntax, and the presence of both mounted files. The driver logs a warning
+on failure and keeps local video playback and expressions available.
+Use `info` without an action ID to repeat the check. A null `sftp_config_error`
+means the local checks passed. Only a transfer can verify authentication,
+network reachability and directory access.
 
 | Deployment setting | Meaning |
 | --- | --- |

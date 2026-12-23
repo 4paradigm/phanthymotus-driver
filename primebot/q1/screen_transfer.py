@@ -34,10 +34,9 @@ class ScreenTransfer:
         if self._closed.is_set():
             raise RuntimeError("临时视频服务已关闭")
 
-    def _batch(self, commands, deadline, cwd=None):
-        # A running batch has its own timeout. Do not start the next one
-        # (in particular the final rename) if shutdown began during I/O.
-        self._check_open()
+    @staticmethod
+    def validate_config():
+        """Check deployment settings and file metadata without opening keys or connecting."""
         try:
             peer = IPv4Address(os.environ.get("Q1_ROBOT_IP", ""))
         except ValueError:
@@ -51,9 +50,20 @@ class ScreenTransfer:
             raise ValueError("请检查 Q1 屏幕专用 SFTP 账号及目录配置")
         identity = AUTH / "id_ed25519"
         hosts = AUTH / "known_hosts"
-        if not identity.is_file() or not hosts.is_file():
+        try:
+            mounted = identity.is_file() and hosts.is_file()
+        except OSError:
+            mounted = False
+        if not mounted:
             raise RuntimeError("MP4 模式缺少 SFTP 凭证，请检查 Q1_SCREEN_AUTH_DIR 只读挂载到 "
                                "/run/q1-screen 的 id_ed25519 和 known_hosts 文件")
+        return peer, user, remote, identity, hosts
+
+    def _batch(self, commands, deadline, cwd=None):
+        # A running batch has its own timeout. Do not start the next one
+        # (in particular the final rename) if shutdown began during I/O.
+        self._check_open()
+        peer, user, remote, identity, hosts = self.validate_config()
         cmd = ["sftp", "-q", "-F", "/dev/null", "-b", "-", "-i", str(identity),
                "-oBatchMode=yes", "-oIdentitiesOnly=yes", "-oIdentityAgent=none",
                "-oStrictHostKeyChecking=yes", "-oUpdateHostKeys=no",

@@ -78,6 +78,18 @@ class ScreenTransferTests(unittest.TestCase):
         self.assertEqual(self.run.call_count, 2)
         self.assertFalse(Path(self.run.call_args.kwargs["cwd"]).exists())
 
+    def test_config_check_uses_local_metadata_and_rechecks_the_mount(self):
+        with patch.object(Path, "open", side_effect=AssertionError("opened a credential")):
+            self.service.validate_config()
+        with patch.object(Path, "is_file", side_effect=PermissionError("private")):
+            with self.assertRaisesRegex(RuntimeError, "SFTP") as error:
+                self.service.validate_config()
+            self.assertNotIn("private", str(error.exception))
+        (self.auth / "known_hosts").unlink()
+        with self.assertRaisesRegex(RuntimeError, "SFTP"):
+            self.service.publish(CLIP, self.deadline)
+        self.run.assert_not_called()
+
     def test_input_and_configuration_checks_precede_transfer(self):
         for value in (b"", b"x" * (transfer.MAX_VIDEO_BYTES + 1)):
             with self.assertRaises(ValueError):

@@ -110,11 +110,11 @@ class SpeechFaceTest(unittest.TestCase):
         schema = enabled.media.get_tool()["inputSchema"]
         self.assertNotIn("x-hooks", enabled.expression.get_tool()["inputSchema"])
         self.assertIsNone(enabled.expression.dispatch("effect", {"hook_id": "on_speaking"}))
-        for internal in ("start", "stop"):
+        for internal in ("start", "stop", "effect"):
             self.assertIn(internal, schema["properties"]["action"]["enum"])
             self.assertNotIn(internal, schema["x-action-params"])
-        self.assertNotIn("effect", schema["properties"]["action"]["enum"])
-        self.assertNotIn("effect", schema["x-action-params"])
+        self.assertNotIn("effect", schema["x-workbench"]["actions"])
+        self.assertEqual(set(schema["properties"]["hook_id"]["enum"]), {"on_speaking", "on_idle"})
         self.assertTrue({"start", "stop", "effect", "info"}.isdisjoint(schema["x-completion"]["actions"]))
         self.assertEqual(schema["x-hooks"], {
             hook: {"action": "effect", "params": {"hook_id": hook}}
@@ -127,6 +127,8 @@ class SpeechFaceTest(unittest.TestCase):
                 disabled = self.fixture(config)
                 schema = disabled.media.get_tool()["inputSchema"]
                 self.assertNotIn("x-hooks", schema)
+                self.assertNotIn("effect", schema["properties"]["action"]["enum"])
+                self.assertNotIn("hook_id", schema["properties"])
                 self.assertFalse(disabled.info()["enabled"])
                 self.assertFalse(disabled.info()["active"])
                 self.assertIsNone(disabled.player.events)

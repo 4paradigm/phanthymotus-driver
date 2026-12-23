@@ -464,14 +464,33 @@ class ScreenMediaCard:
         schema["x-action-params"]["info"]["readOnly"] = True
         description = "Q1 屏幕图片、视频、文字、绘图及恢复表情。回执仅确认请求受理。"
         if self.screen.speech_effect is not None:
+            # Core calls hooks on the raw MCP tool. Keep effect out of the
+            # x-action-params menu and the workbench's callable actions.
+            hooks = list(self.screen.speech_effect.hooks)
+            schema["properties"]["action"]["enum"].append("effect")
+            schema["properties"]["hook_id"] = {"type": "string", "enum": hooks}
+            schema["if"] = {"properties": {"action": {"const": "effect"}}}
+            schema["then"] = {"required": ["hook_id"]}
             schema["x-hooks"] = {hook: {"action": "effect", "params": {"hook_id": hook}}
-                                 for hook in self.screen.speech_effect.hooks}
+                                 for hook in hooks}
             schema["x-stop"] = {"pending_states": ["stopping"], "pending_flags": {"speech_stop_pending": True},
                                 "failed_states": ["unknown", "rejected"]}
             description += "画布启动后按对话状态联动表情。"
         return tool(self.PREFIX, "actuator", description, schema)
 
+    def _sftp_config_error(self):
+        try:
+            self.transfer.validate_config()
+        except (ValueError, RuntimeError) as exc:
+            return str(exc)
+        return None
+
     def start(self):
+        # The shared player can still play expressions and robot-local videos.
+        if self.transfer:
+            error = self._sftp_config_error()
+            if error:
+                print(f"[screen_media] {error}", flush=True)
         self.screen.start()
 
     def stop(self):
@@ -628,9 +647,14 @@ class ScreenMediaCard:
             if action == "ui":
                 html = Path(__file__).with_name("screen_media.html").read_text(encoding="utf-8")
                 return {"protocol": PROTOCOL, "html": html.replace("__Q1_SCREEN_MODE__", "mp4" if self.transfer else "image")}
-            if action == "info" and args.get("action_id") not in (None, ""):
-                return self._status(args["action_id"])
-            if action in ("info", "play_video", "reset"):
+            if action == "info":
+                if args.get("action_id") not in (None, ""):
+                    return self._status(args["action_id"])
+                result = self.screen.submit(action, args, self.PREFIX)
+                if self.transfer:
+                    result = {**result, "sftp_config_error": self._sftp_config_error()}
+                return result
+            if action in ("play_video", "reset"):
                 return self.screen.submit(action, args, self.PREFIX)
             if action in PREPARED_ACTIONS:
                 return self._submit_media(action, args)

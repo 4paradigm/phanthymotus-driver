@@ -76,6 +76,30 @@ class ScreenStatesTest(unittest.TestCase):
         self.assertEqual(len(f.playbacks), 1)
         self.assertEqual(f.info()["showing"], "on_thinking")
 
+    def test_all_six_hook_calls_match_the_raw_schema_only(self):
+        schema = self.fixture().media.get_tool()["inputSchema"]
+        self.assertNotIn("effect", schema["x-action-params"])
+        self.assertNotIn("effect", schema["x-workbench"]["actions"])
+        self.assertEqual(schema["if"]["properties"]["action"]["const"], "effect")
+        self.assertEqual(schema["then"]["required"], ["hook_id"])
+        ids = schema["properties"]["hook_id"]["enum"]
+        self.assertCountEqual(ids, [*EFFECTS, "on_idle"])
+        for name, binding in schema["x-hooks"].items():
+            self.assertIn(binding["action"], schema["properties"]["action"]["enum"])
+            self.assertEqual(binding["params"], {"hook_id": name})
+
+        # The production image can run these contracts without test-only packages.
+        try:
+            from jsonschema import Draft202012Validator
+        except ImportError:
+            return
+        validator = Draft202012Validator(schema)
+        for binding in schema["x-hooks"].values():
+            validator.validate({"action": binding["action"], **binding["params"]})
+        validator.validate({"action": "reset"})
+        self.assertFalse(validator.is_valid({"action": "effect"}))
+        self.assertFalse(validator.is_valid({"action": "effect", "hook_id": "invalid"}))
+
     def test_registered_states_and_turn_end(self):
         f = self.fixture()
         schema = f.media.get_tool()["inputSchema"]
