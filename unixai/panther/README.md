@@ -249,10 +249,12 @@ are limited to loopback without an Origin header.
 
 Send timestamped commands with `obs_stamp_ms`, `stamp_ms`, `ttl_ms`, `source`
 and increasing `seq` (15 Hz nominal, 30 Hz max). `max_obs_age_ms` defaults to
-1500 (configurable 300–5000). TTL, observation expiry or 300 ms silence holds
+5000 ms to allow a 50-step chunk at 15 Hz plus about 1 s of cloud inference.
+Use `stop` before changing it via `config` (integer 300–5000 ms), then `start`
+to use the new descriptor. TTL, observation expiry or 300 ms silence still holds
 the last position with zero target velocity. Fresh commands can resume after a
 watchdog hold, not after explicit pause. Before `ControlSink`, arm predictions
-up to 0.05 rad beyond either limit are clipped to the URDF range and gripper
+up to 0.12 rad beyond either limit are clipped to the URDF range and gripper
 targets in [-0.25, 1.25] to [0, 1]. Larger excursions or non-finite values reject
 the entire frame. The sink limits arm target changes to 30° per policy step. A separate
 50 Hz tracker limits actual writes to 20°/s (at most the 30°/s arm ceiling)

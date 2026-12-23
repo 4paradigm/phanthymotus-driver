@@ -25,7 +25,9 @@ OUTPUT_HZ = 50
 MAX_HZ = 30.0
 FEEDBACK_AGE_S = 0.3
 START_LIMIT_TOL_RAD = 0.12
-ARM_OVERSHOOT_TOL_RAD = 0.05
+ARM_OVERSHOOT_TOL_RAD = 0.12
+MIN_OBS_AGE_MS = 300
+MAX_OBS_AGE_MS = 5000
 GRIPPER_SPEED = 2.0
 
 
@@ -33,6 +35,12 @@ def _sides(side):
     if side not in ("left", "right", "both"):
         raise ValueError("side must be left, right or both")
     return tuple(ARMS) if side == "both" else (side,)
+
+
+def _obs_age_ms(value):
+    if type(value) is not int or not MIN_OBS_AGE_MS <= value <= MAX_OBS_AGE_MS:
+        raise ValueError(f"max_obs_age_ms must be an integer in [{MIN_OBS_AGE_MS}, {MAX_OBS_AGE_MS}]")
+    return value
 
 
 def _clamp(value, lo, hi):
@@ -88,7 +96,7 @@ class ArmServoPlugin:
         self._accel = setting("max_accel_rad_s2", 1.5, 0., 1.5)
         self._rate = {"expected_hz": setting("expected_hz", 15., 0., MAX_HZ), "max_hz": MAX_HZ,
                       "watchdog_ms": int(setting("watchdog_ms", 300, 1, 300)),
-                      "max_obs_age_ms": int(setting("max_obs_age_ms", 1500, 300, 5000))}
+                      "max_obs_age_ms": _obs_age_ms(config.get("max_obs_age_ms", MAX_OBS_AGE_MS))}
         self._samples = {}  # Protected by device._lock, never by the output gate in a ROS callback.
         self._state_stop = threading.Event()
         self._state_thread = None
@@ -136,7 +144,9 @@ class ArmServoPlugin:
     def get_tool(self):
         with self._lock:
             settings = {"dry_run": {"type": "boolean", "default": self._dry_run},
-                        "side": {"type": "string", "enum": ["left", "right", "both"], "default": self._side}}
+                        "side": {"type": "string", "enum": ["left", "right", "both"], "default": self._side},
+                        "max_obs_age_ms": {"type": "integer", "minimum": MIN_OBS_AGE_MS,
+                                           "maximum": MAX_OBS_AGE_MS, "default": self._rate["max_obs_age_ms"]}}
             actions = {"start": {"params": ["input_topic"]}, "config": {"params": list(settings)},
                        **{a: {"params": []} for a in ("stop", "pause", "resume", "info")}}
             return {"name": "arm_servo", "type": "actuator", "multiInstance": False,
@@ -547,12 +557,17 @@ class ArmServoPlugin:
                     sides = _sides(side)
                     if side != self._side and self._process is not None:
                         raise RuntimeError("stop before changing side")
+                    current_age = self._rate["max_obs_age_ms"]
+                    age = _obs_age_ms(args.get("max_obs_age_ms", current_age))
+                    if age != current_age and self._process is not None:
+                        raise RuntimeError("stop before changing max_obs_age_ms")
                     dry = args.get("dry_run", self._dry_run)
                     if type(dry) is not bool:
                         raise ValueError("dry_run must be boolean")
                     if dry != self._dry_run:
                         self._pause()
                     self._side, self._sides, self._dry_run = side, sides, dry
+                    self._rate["max_obs_age_ms"] = age
                 elif action != "info":
                     raise ValueError("unknown arm_servo action")
                 return self.info()

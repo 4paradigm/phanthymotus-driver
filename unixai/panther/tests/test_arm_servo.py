@@ -126,7 +126,7 @@ def test_descriptor_and_measured_state_order(rig, side, lanes):
     assert tool["topic_out"] == [{"format": "state/joint", "topic": "/test/panther/arm_servo/state"}]
     desc = parse_descriptor(cfg["control_interface"])
     assert (desc.mode, desc.dof) == ("joint_position", 9 * len(lanes))
-    assert (desc.expected_hz, desc.max_hz, desc.watchdog_ms, desc.max_obs_age_ms) == (15, 30, 300, 1500)
+    assert (desc.expected_hz, desc.max_hz, desc.watchdog_ms, desc.max_obs_age_ms) == (15, 30, 300, 5000)
     names, values = [], []
     for i, lane in enumerate(lanes):
         names.extend((LEFT_NAMES if lane == "l" else RIGHT_NAMES) + [f"joint_{lane}f"])
@@ -152,8 +152,7 @@ def test_descriptor_and_measured_state_order(rig, side, lanes):
 
 
 @pytest.mark.parametrize("key,bad", [("expected_hz", 0), ("expected_hz", 30.1), ("max_speed_deg_s", 31),
-                                     ("max_obs_age_ms", 299), ("max_obs_age_ms", 5001), ("dry_run", 0),
-                                     ("max_accel_rad_s2", float("nan")), ("side", "wrong")])
+                                     ("dry_run", 0), ("max_accel_rad_s2", float("nan")), ("side", "wrong")])
 def test_invalid_settings(rig, key, bad):
     with pytest.raises(ValueError):
         servo.ArmServoPlugin(rig.dev, {key: bad})
@@ -163,8 +162,57 @@ def test_configured_caps_and_observation_window(rig):
     rig.dev._cfg["plugins"]["arm_control"]["max_speed_deg_s"] = 15.
     with pytest.raises(ValueError):
         servo.ArmServoPlugin(rig.dev, {"max_speed_deg_s": 16.})
-    card = servo.ArmServoPlugin(rig.dev, {"max_speed_deg_s": 15., "max_obs_age_ms": 5000, "expected_hz": 30})
-    assert card.info()["control_interface"]["rate"]["max_obs_age_ms"] == 5000
+    default = servo.ArmServoPlugin(rig.dev, {"max_speed_deg_s": 15.})
+    assert default.info()["control_interface"]["rate"]["max_obs_age_ms"] == 5000
+    card = servo.ArmServoPlugin(rig.dev, {"max_speed_deg_s": 15., "max_obs_age_ms": 1500, "expected_hz": 30})
+    assert card.info()["control_interface"]["rate"]["max_obs_age_ms"] == 1500
+
+
+@pytest.mark.parametrize("bad", [True, False, 300.5, 5000., "300", None, 299, 5001])
+def test_observation_window_requires_bounded_integer(rig, bad):
+    with pytest.raises(ValueError, match="max_obs_age_ms"):
+        servo.ArmServoPlugin(rig.dev, {"max_obs_age_ms": bad})
+    result = rig.card.dispatch("config", {"max_obs_age_ms": bad, "dry_run": False})
+    assert result["state"] == "error" and "max_obs_age_ms" in result["error"]
+    assert rig.card.info()["dry_run"]
+    assert rig.card.info()["control_interface"]["rate"]["max_obs_age_ms"] == 5000
+
+
+def test_observation_window_schema_and_session_boundary(rig):
+    card = rig.card
+    tool = card.get_tool()
+    for schema in ("inputSchema", "configSchema"):
+        assert tool[schema]["properties"]["max_obs_age_ms"] == {
+            "type": "integer", "minimum": 300, "maximum": 5000, "default": 5000}
+    assert "max_obs_age_ms" in tool["inputSchema"]["x-action-params"]["config"]["params"]
+    assert rig.configure(max_obs_age_ms=300)["control_interface"]["rate"]["max_obs_age_ms"] == 300
+    assert card.get_tool()["control_interface"]["rate"]["max_obs_age_ms"] == 300
+    rig.start(dry_run=True)
+    rig.send(RIGHT + [.4])
+    rig.tick()
+    assert rig.configure(max_obs_age_ms=300)["state"] == "running"
+    for state in ("running", "paused"):
+        if state == "paused":
+            card.dispatch("pause", {})
+        result = card.dispatch("config", {"max_obs_age_ms": 5000, "dry_run": False})
+        assert result == {"state": "error", "error": "stop before changing max_obs_age_ms"}
+        assert card.info()["state"] == state and card.info()["dry_run"]
+        assert card._sink.descriptor.max_obs_age_ms == 300
+        assert card.info()["control_interface"]["rate"]["max_obs_age_ms"] == 300
+    assert card.dispatch("stop", {})["state"] == "idle"
+    rig.configure(max_obs_age_ms=5000)
+    rig.start(dry_run=True)
+    assert card._sink.descriptor.max_obs_age_ms == 5000
+
+
+def test_default_window_accepts_full_cloud_chunk_with_one_observation(rig):
+    rig.start(dry_run=True)
+    observed = rig.ms() - 1000
+    for seq in range(1, 51):
+        rig.send(RIGHT + [.4], seq, obs_stamp_ms=observed)
+        rig.tick(1 / 15)
+        assert rig.card.info()["last_command"]["verdict"] == "applied"
+    assert rig.card.info()["holds"] == 0
 
 
 def test_unverified_limits_fail_closed_and_dry_run_change_requires_resume(rig):
@@ -299,7 +347,7 @@ def test_invalid_gripper_rejects_entire_command(rig, raw):
     rig.dev._dual_arm_pub.publish.assert_not_called()
 
 
-@pytest.mark.parametrize("overshoot", [.03, .05])
+@pytest.mark.parametrize("overshoot", [.03, .09, .12])
 def test_policy_noise_clips_at_both_urdf_edges_without_changing_input(rig, overshoot):
     rig.start("both")
     values = [*LEFT, .3, *RIGHT, .4]
@@ -311,7 +359,7 @@ def test_policy_noise_clips_at_both_urdf_edges_without_changing_input(rig, overs
     assert (cmd["values"][2], cmd["values"][9 + 4]) == (-overshoot, overshoot)
 
 
-@pytest.mark.parametrize("overshoot", [.0501, .10])
+@pytest.mark.parametrize("overshoot", [.1201, .20])
 def test_excessive_policy_overshoot_rejects_whole_frame(rig, overshoot):
     rig.start()
     values = RIGHT + [1.]
@@ -327,7 +375,7 @@ def test_excessive_policy_overshoot_rejects_whole_frame(rig, overshoot):
 def test_step_clamp_cannot_mask_raw_limit_and_old_observations(rig):
     rig.start()
     for i, (value, changes, verdict) in enumerate([
-        (.9, {}, "rejected"), (.3, {"obs_stamp_ms": rig.ms() - 1600}, "dropped"),
+        (.93, {}, "rejected"), (.3, {"obs_stamp_ms": rig.ms() - 5100}, "dropped"),
         (.3, {"ttl_ms": 10}, "dropped"), (float("nan"), {}, "rejected"),
         (.7, {}, "clamped"),
     ]):
@@ -341,7 +389,7 @@ def test_step_clamp_cannot_mask_raw_limit_and_old_observations(rig):
 @pytest.mark.parametrize("kind", ["watchdog", "ttl", "observation"])
 def test_expiry_freezes_even_an_all_zero_target(rig, kind):
     rig.start()
-    options = {"watchdog": {}, "ttl": {"ttl_ms": 70}, "observation": {"obs_stamp_ms": rig.ms() - 1430}}
+    options = {"watchdog": {}, "ttl": {"ttl_ms": 70}, "observation": {"obs_stamp_ms": rig.ms() - 4930}}
     rig.send([0.] * 9, **options[kind])
     rig.tick()
     assert rig.card._limiter.v[0] > 0
