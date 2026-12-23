@@ -19,11 +19,10 @@ plugins:
     rotate_only: false
     # 只有站立/行走状态才执行速度指令；只有没接底盘的台架才需要关。
     require_standing: true
-    speed_preset: normal  # 前后速度上限：slow=.30、normal=.60、fast=1.00 m/s。
+    speed_preset: normal  # 前后速度上限：slow=0.30、normal=0.60 m/s。
     min_vx: 0.25  # m/s，向规划器声明的最低稳定前进速度；2026-12-21 一台 Go2 实测 0.20 m/s 持续 3 s 只前进 0.09 m。不做最低速度补偿。
     min_wz: 0.0  # rad/s，向规划器声明的最小稳定转向；未实测。
-    # 按 expected_hz 换算每帧速度变化上限。默认 min_vx=0.25 m/s、10 Hz 时，平移加速度 ≤ 2.5 m/s² 效果相同。
-    linear_acceleration: 0.3  # m/s²，前后步长不低于 min_vx。
+    linear_acceleration: 2.5  # m/s²，低于 min_vx × expected_hz（默认 2.5）时不会更慢。
     angular_acceleration: 2.0  # rad/s²，转向步长不低于 min_wz。
     wz_limit: 1.0  # rad/s，不超过本卡的转向上限。
   obstacles_avoid:

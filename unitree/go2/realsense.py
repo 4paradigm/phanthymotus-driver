@@ -110,12 +110,14 @@ def read_intrinsics(usb_path, timeout=PROBE_SECONDS):
     out = ctx.Queue(maxsize=1)
     proc = ctx.Process(target=_probe, args=(usb_path, out), name='go2_realsense_probe', daemon=True)
     proc.start()
+    deadline = time.monotonic() + timeout
     try:
         result = out.get(timeout=timeout)
     except queue.Empty:
         result = {'error': 'RealSense intrinsics probe timed out'}
+    else:
+        proc.join(timeout=max(0., min(1., deadline - time.monotonic())))
     finally:
-        proc.join(timeout=1.0)
         if proc.is_alive():
             proc.kill()
             proc.join(timeout=0.5)

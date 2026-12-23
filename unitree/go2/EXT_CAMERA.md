@@ -150,9 +150,11 @@ it is streaming. Consumers such as `measure` and `navi` join it by `topic`.
   source (`unavailable` for an unmapped frame), or null before its first frame.
 - A plain USB camera, an RGB size without SDK intrinsics, or a failed probe is
   declared with `K: null`, `source: unknown`; a probe failure is also reported
-  as `camera_info_error`. The probe timeout is 5 s. For 5 s after failure,
-  calls for the same USB path and serial reuse the error without blocking on
-  another probe. The next `config` or `start` after that interval retries.
+  as `camera_info_error`. Once the child starts, the probe waits up to 5 s
+  for the result and normal exit combined, plus at most 0.5 s after a kill.
+  For 5 s after failure, calls for the same USB path and serial reuse the error
+  without blocking on another probe. The next `config` or `start` after that
+  interval retries.
   Capture can still start without calibration. The probe timeout and retry
   interval are both estimates.
 

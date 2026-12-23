@@ -73,6 +73,52 @@ class DepthEncodingTests(unittest.TestCase):
                 rs.encode_depth(bad, .001)
 
 
+class IntrinsicsProbeTests(unittest.TestCase):
+    def probe(self, arrival, exits=False):
+        ctx = mock.Mock()
+        proc = ctx.Process.return_value
+        self.elapsed = 0.
+        self.events = []
+
+        def get(timeout):
+            self.elapsed += min(arrival, timeout)
+            if arrival > timeout:
+                raise queue.Empty
+            return {'intrinsics': {'fx': 383.2}}
+
+        def join(timeout):
+            self.events.append(('join', timeout))
+            self.elapsed += timeout
+            if exits:
+                proc.is_alive.return_value = False
+
+        def kill():
+            self.events.append(('kill', self.elapsed))
+
+        ctx.Queue.return_value.get.side_effect = get
+        proc.is_alive.return_value = True
+        proc.join.side_effect = join
+        proc.kill.side_effect = kill
+        with mock.patch.object(rs.mp, 'get_context', return_value=ctx), \
+             mock.patch.object(rs.time, 'monotonic', side_effect=lambda: 100. + self.elapsed):
+            return rs.read_intrinsics('/usb', timeout=2.)
+
+    def test_timeout_kills_immediately_then_joins(self):
+        with self.assertRaisesRegex(RuntimeError, 'timed out'):
+            self.probe(arrival=3.)
+        self.assertEqual(self.events, [('kill', 2.), ('join', .5)])
+        self.assertLessEqual(self.elapsed, 2.5)
+
+    def test_late_result_survives_a_stuck_child(self):
+        self.assertEqual(self.probe(arrival=1.75), {'fx': 383.2})
+        self.assertEqual(self.events, [('join', .25), ('kill', 2.), ('join', .5)])
+        self.assertLessEqual(self.elapsed, 2.5)
+
+    def test_normal_exit_gets_one_second_without_a_kill(self):
+        self.assertEqual(self.probe(arrival=.25, exits=True), {'fx': 383.2})
+        self.assertEqual(self.events, [('join', 1.)])
+
+
 class StatusQueue(queue.Queue):
     def cancel_join_thread(self):
         pass

@@ -850,6 +850,8 @@ class ExtCameraPlugin:
 
         A probe can take seconds; holding the lock for it would stall `info`
         for every other instance.
+        Agent Core reads `camera_info` from `info` once just before starting
+        consumers, so returning early would start navi without intrinsics.
         """
         with self._lock:
             path = args.get('device_path') or self._instance_configs.get(instance_id, {}).get('device_path')

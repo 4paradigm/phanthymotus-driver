@@ -21,16 +21,14 @@ import time
 from common.control import ControlSink, parse_descriptor
 
 AXES = ["vx", "vy", "vz", "wx", "wy", "wz"]
-# Command ceilings, not measured chassis capability. The forward tiers are the
-# S10 Pro servo's (0.30 / 0.60 / 1.00 m/s), far below the 3.8 m/s loco already
-# clamps Move to; navi's real-robot runs on Go2 peaked at 0.55 m/s.
-VX_LIMIT, WZ_LIMIT = 1.0, 1.0
-SPEED_PRESETS = {"slow": .30, "normal": .60, "fast": 1.00}
+WZ_LIMIT = 1.0  # Yaw command ceiling (rad/s).
+# S10 Pro's 1.00 m/s tier is omitted because no Go2 stop was measured near it.
+SPEED_PRESETS = {"slow": .30, "normal": .60}
 # min_vx: at 0.20 m/s for 3 s one Go2 moved only 0.09 m (2026-12-21). Declared
 # to the planner; slower commands are not boosted.
 DEFAULT_SETTINGS = {"dry_run": True, "rotate_only": False, "require_standing": True,
                     "speed_preset": "normal", "min_vx": 0.25, "min_wz": 0.,
-                    "linear_acceleration": .3, "angular_acceleration": 2.,
+                    "linear_acceleration": 2.5, "angular_acceleration": 2.,
                     "wz_limit": WZ_LIMIT}
 # Bundle keys in config.yaml's loco_servo block that are not card settings.
 BUNDLE_KEYS = ("enabled", "expected_hz")
@@ -41,13 +39,13 @@ MAX_HZ = 20.0
 # tick gaps have a 100 ms median and p99 at most 121 ms. The only 489 ms gap
 # preceded navi's first non-zero command 0.9 s into a run (0 to 0.47 m/s).
 # Mid-stream gaps across all six runs were at most 129 ms.
-# 500 ms covers the longest observed gap and bounds blind travel at 0.5 m
-# at 1.0 m/s when commands stop and RPCs are healthy.
-# If a Move reply is lost, we wait up to MOVE_TIMEOUT_S before sending the
-# first StopMove, about 0.6 s after the last accepted command at 10 Hz and
-# at most about 1.0 s (derived, not measured). No stop arrives while DDS is down.
-# After a zero command, forward speed fell below 0.05 m/s within 160-180 ms,
-# measured only at 0.07-0.26 m/s. Stop latency at higher speed was not measured.
+# At 0.60 m/s, 500 ms covers the longest gap and bounds blind travel at 0.3 m
+# with healthy RPCs. A lost Move reply can delay StopMove by MOVE_TIMEOUT_S,
+# at most about 1.0 s total or 0.6 m (derived, not measured). No stop arrives
+# while DDS is down.
+# Go2 stops measured on 2026-12-21 and 2026-12-23 from 0.07-0.44 m/s:
+# speed fell below 0.05 m/s within 0.22 s. From 0.44 m/s the dog travelled
+# 4 cm after StopMove. Stops from higher speeds were not measured.
 WATCHDOG_MS = 500
 MAX_COMMAND_TTL_MS = 500
 MAX_OBS_AGE_MS = 500
@@ -71,7 +69,7 @@ def _validated_settings(values):
         if type(result[key]) is not bool:
             raise ValueError(f"{key} must be a boolean")
     if result["speed_preset"] not in SPEED_PRESETS:
-        raise ValueError("speed_preset must be slow, normal or fast")
+        raise ValueError("speed_preset must be slow or normal")
     for key in ("min_vx", "min_wz", "linear_acceleration", "angular_acceleration", "wz_limit"):
         value = result[key]
         allow_zero = key in ("min_vx", "min_wz")
@@ -83,7 +81,7 @@ def _validated_settings(values):
         if not valid:
             raise ValueError(f"{key} must be a finite {'nonnegative' if allow_zero else 'positive'} number")
         result[key] = float(value)
-    if result["min_vx"] > min(SPEED_PRESETS[result["speed_preset"]], VX_LIMIT):
+    if result["min_vx"] > SPEED_PRESETS[result["speed_preset"]]:
         raise ValueError("min_vx must not exceed the selected forward-speed limit")
     if result["wz_limit"] > WZ_LIMIT:
         raise ValueError("wz_limit must not exceed the chassis yaw limit")
@@ -94,7 +92,7 @@ def _validated_settings(values):
 
 def build_descriptor(expected_hz=DEFAULT_EXPECTED_HZ, settings=None):
     settings = _validated_settings(settings or {})
-    vx = 0. if settings["rotate_only"] else min(SPEED_PRESETS[settings["speed_preset"]], VX_LIMIT)
+    vx = 0. if settings["rotate_only"] else SPEED_PRESETS[settings["speed_preset"]]
     # Cross the gait deadband in one step (README_dev.md, limits.min_magnitude).
     vx_floor = min(vx, settings["min_vx"])
     linear_step = settings["linear_acceleration"] / expected_hz
@@ -171,13 +169,13 @@ class LocoServoPlugin:
             "rotate_only": {"type": "boolean", "description": "只转不走：平移清零，保留转向。"},
             "require_standing": {"type": "boolean", "description": "要求机器狗处于站立/行走状态才执行指令；只有没接底盘的台架才需要关掉。"},
             "speed_preset": {"type": "string", "enum": list(SPEED_PRESETS),
-                             "description": "前后速度上限：slow=0.30、normal=0.60、fast=1.00 m/s，远低于 loco 的 3.8 m/s；非实测最低速度，不放大指令。修改后重启 navi 读取新上限。"},
+                             "description": "前后速度上限：slow=0.30、normal=0.60 m/s。修改后重启 navi 读取新上限。"},
             "min_vx": {"type": "number", "minimum": 0, "maximum": SPEED_PRESETS[self._settings["speed_preset"]],
                        "description": "实测最小稳定前后速度，向规划器声明，不抬高执行速度；0 表示不声明。"},
             "min_wz": {"type": "number", "minimum": 0, "maximum": WZ_LIMIT,
                        "description": "最小稳定转向角速度（rad/s），左右共用。0 表示不声明；须小于或等于 wz_limit。修改后重启 navi 读取规划下限。"},
             "linear_acceleration": {"type": "number", "exclusiveMinimum": 0,
-                                    "description": "平移加速度（m/s²），每帧速度变化上限不低于 min_vx。默认 0.25 m/s、10 Hz 下，设为 2.5 及以下效果相同。零速立即停车。"},
+                                    "description": "平移加速度（m/s²），低于 min_vx × expected_hz（默认 2.5）时不会更慢。零速立即停车。"},
             "angular_acceleration": {"type": "number", "exclusiveMinimum": 0,
                                      "description": "转向加速度（rad/s²），每帧角速度变化上限不低于 min_wz。"},
             "wz_limit": {"type": "number", "exclusiveMinimum": 0, "maximum": WZ_LIMIT,
@@ -312,10 +310,12 @@ class LocoServoPlugin:
 
     def _start(self, args):
         with self.chassis_lifecycle:
-            if self._running:
-                return {"state": "error", "message": "loco_servo 已在运行"}
-            if self._node is not None:
-                # Tear down the previous stream unless its timer still owes a stop.
+            with self._lock:
+                if self._running:
+                    return {"state": "error", "message": "loco_servo 已在运行"}
+                has_node = self._node is not None
+            if has_node:
+                # A deferred stop keeps its timer until the new one takes over.
                 stopped = self._stop(restarting=True)
                 if stopped["state"] == "error":
                     return stopped
@@ -350,7 +350,8 @@ class LocoServoPlugin:
                 self._disarm_message = None
                 self._receive_error = None
                 self._topic = topic
-            self._close(*old)
+            if old[0] is not None:
+                self._close(*old)
         print(f"[loco_servo] streaming from {topic} (dry_run={self._dry_run})", flush=True)
         return {"state": "ready", "input": topic, "control_interface": self._interface()}
 
@@ -372,7 +373,8 @@ class LocoServoPlugin:
                 return {"state": "idle", "message": STOP_DEFERRED_MESSAGE}
             node, ticker = self._node, self._ticker
             self._node = self._ticker = None
-        self._close(node, ticker)
+        if node is not None:
+            self._close(node, ticker)
         return {"state": "idle"}
 
     def _halt(self, paused):
@@ -415,7 +417,7 @@ class LocoServoPlugin:
             node.create_subscription(String, topic, self._on_message, 1)
             # The watchdog needs its own clock when messages stop. Retry an
             # unconfirmed StopMove once per tick (0.5 s timeout) unless locked.
-            ticker = node.create_timer(TICK_S, self._tick)
+            ticker = node.create_timer(TICK_S, lambda: self._tick(node))
             self._executor.add_node(node)
         except Exception:
             node.destroy_node()
@@ -471,8 +473,11 @@ class LocoServoPlugin:
                       "reason": self._last_refusal_reason if refused_now else outcome.reason,
                       "output": list(self._last_output), "dry_run": self._dry_run}
 
-    def _tick(self):
+    def _tick(self, source=None):
         with self._lock:
+            # A queued callback may outlive its node.
+            if self._node is None or (source is not None and source is not self._node):
+                return
             try:
                 if self._stop_pending or (self._stop_deferred and self._standing_problem() is None):
                     self._hold()
@@ -482,6 +487,12 @@ class LocoServoPlugin:
                 if not self._running:
                     raise
                 self._disarm(f"loco_servo 定时器异常：{type(exc).__name__}: {exc}")
+            if self._running or self._stop_pending or self._stop_deferred:
+                return
+            node, ticker = self._node, self._ticker
+            self._node = self._ticker = None
+        # Destroy the node off its own timer callback.
+        threading.Thread(target=self._close, args=(node, ticker), daemon=True).start()
 
     def _apply(self, values, _gripper=None):
         values = [0.0 if value == 0 else value for value in values]
@@ -528,11 +539,14 @@ class LocoServoPlugin:
     def receive_fault(self, reason, broken):
         with self._lock:
             self._receive_error = reason
-            if broken:
-                if self._running:
-                    self._disarm(reason)
-                else:
-                    self._tick()
+            if not broken:
+                return
+            if self._running:
+                self._disarm(reason)
+                return
+            node = self._node
+        if node is not None:
+            self._tick(node)
 
     def _disarm(self, reason):
         with self._lock:

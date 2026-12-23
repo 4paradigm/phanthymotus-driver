@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+import sys
 import threading
 import time
 from unittest.mock import Mock
@@ -22,7 +23,7 @@ from go2_loco_servo_fakes import (AGILE, DAMPING, STAND_LOCK, FakeLoco, FakeProx
                                   walk_then_lock)
 from common.control import parse_descriptor
 
-STEP = 0.25              # default min_vx exceeds linear_acceleration / expected_hz
+STEP = 0.25              # default min_vx equals linear_acceleration / expected_hz
 YAW_STEP = 2.0 / 10
 
 
@@ -170,6 +171,39 @@ def test_dry_run_reaches_neither_move_nor_stop():
 
 # ── holding and stopping ─────────────────────────────────────────────────────
 
+def _assert_tick_closes(c, tick):
+    pair = c._node, c._ticker
+    assert all(pair)
+    original = c._close
+    entered, release = threading.Event(), threading.Event()
+    caller = threading.current_thread()
+
+    def close(node, ticker):
+        nonlocal worker
+        worker = threading.current_thread()
+        entered.set()
+        if worker is not caller:
+            release.wait(timeout=2)
+        original(node, ticker)
+
+    worker = None
+    c._close = Mock(side_effect=close)
+    try:
+        tick()
+        assert entered.wait(timeout=1)
+        assert worker is not caller and worker.daemon
+        assert c._lock.acquire(timeout=1)
+        try:
+            assert c._node is c._ticker is None
+        finally:
+            c._lock.release()
+    finally:
+        release.set()
+    worker.join(timeout=1)
+    assert not worker.is_alive()
+    c._close.assert_called_once_with(*pair)
+
+
 def test_receive_fault_stops_once_and_requires_a_new_start():
     proxy = FakeProxy()
     c = started(proxy=proxy)
@@ -197,12 +231,13 @@ def test_receive_fault_retries_an_unconfirmed_stop_without_a_tick():
     c.receive_fault("spin failed", broken=True)
     assert proxy.stops == 1 and c.dispatch("info", {})["stop_pending"]
     proxy.stop_ret = 0
-    c.receive_fault("still failing", broken=True)
+    _assert_tick_closes(c, lambda: c.receive_fault("still failing", broken=True))
     info = c.dispatch("info", {})
     assert proxy.stops == 2 and not info["stop_pending"]
     assert info["state"] == "error" and "spin failed" in info["message"]
     assert info["receive_error"] == "still failing"
     c.receive_fault("again", broken=True)
+    c._close.assert_called_once()
     assert proxy.stops == 2
 
 
@@ -304,15 +339,20 @@ def test_disarm_error_survives_stop_retries_until_an_explicit_stop():
     proxy = FakeProxy(move_ret=3104, stop_ret=42)
     c = started(proxy=proxy)
     send(c, [0.02, 0, 0, 0, 0, 0])
+    pair = c._node, c._ticker
+    c._close = Mock()
     stopped = c.dispatch("stop", {})
     assert stopped["state"] == "error" and "StopMove returned 42" in stopped["message"]
     assert c.dispatch("start", {"input_topic": "/t"})["state"] == "error"
     info = c.dispatch("info", {})
     assert info["state"] == "error" and "Move returned 3104" in info["message"]
     assert info["stop_pending"] and info["stop_error"] == "StopMove returned 42"
-    proxy.stop_ret = 0
     c._tick()
-    assert proxy.stop_timeouts == [0.5] * 4
+    assert (c._node, c._ticker) == pair and all(pair)
+    c._close.assert_not_called()
+    proxy.stop_ret = 0
+    _assert_tick_closes(c, c._tick)
+    assert proxy.stop_timeouts == [0.5] * 5
     retried = c.dispatch("info", {})
     assert not retried["stop_pending"] and retried["stop_error"] is None
     assert retried["state"] == "error" and retried["message"] == info["message"]
@@ -335,6 +375,32 @@ def test_a_disarmed_stream_starts_again_cleanly():
     assert info["sdk_errors"] == 0
     send(c, [0.02, 0, 0, 0, 0, 0])
     assert len(proxy.moves) == 2
+
+
+def test_a_queued_tick_cannot_touch_a_restarted_stream(monkeypatch):
+    first, second = Mock(), Mock()
+    monkeypatch.setitem(sys.modules, "rclpy.node", Mock(Node=Mock(side_effect=[first, second])))
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", Mock())
+    c = loco_servo.LocoServoPlugin({}, "go2", Mock(), FakeProxy())
+    assert c.dispatch("start", {"input_topic": "/old"})["state"] == "ready"
+    old_tick = first.create_timer.call_args.args[1]
+    c.receive_fault("disconnected", broken=True)
+    info = c.dispatch("info", {})
+    _assert_tick_closes(c, old_tick)
+    first.create_timer.return_value.cancel.assert_called_once()
+    first.destroy_node.assert_called_once()
+    assert c.dispatch("info", {}) == info
+    assert info["state"] == "error" and "disconnected" in info["message"]
+
+    assert c.dispatch("start", {"input_topic": "/new"})["state"] == "ready"
+    assert c.dispatch("info", {})["state"] == "running"
+    c._sink.tick = Mock()
+    old_tick()
+    c._sink.tick.assert_not_called()
+    c.receive_fault("second fault", broken=True)
+    old_tick()
+    assert c._node is second and c._ticker is second.create_timer.return_value
+    c._close.assert_called_once()
 
 
 def test_resume_after_pause_ramps_up_from_zero():
@@ -538,11 +604,13 @@ def test_stop_while_locked_keeps_one_stop_for_unlock(before_stop):
     assert (c._node, c._ticker) == pair
     c._close.assert_not_called()
     c._tick()
+    assert (c._node, c._ticker) == pair
+    c._close.assert_not_called()
     assert proxy.stops == 0
     state.code = AGILE
     send(c, [0.3, 0, 0, 0, 0, 0], seq=4)
     assert len(proxy.moves) == 1
-    c._tick()
+    _assert_tick_closes(c, c._tick)
     c._tick()
     info = c.dispatch("info", {})
     assert proxy.stops == 1 and not info["stop_deferred"]
@@ -573,7 +641,7 @@ def test_unconfirmed_deferred_stop_reports_error_then_idle_without_resuming():
     assert info["state"] == "idle" and "message" not in info
     for action in ("resume", "pause"):
         assert c.dispatch(action, {}) == {"state": "idle"}
-    assert c.dispatch("config", {"speed_preset": "fast"})["state"] == "idle"
+    assert c.dispatch("config", {"speed_preset": "normal"})["state"] == "idle"
     send(c, [0.3, 0, 0, 0, 0, 0], seq=2)
     c._tick()
     assert len(proxy.moves) == 1 and proxy.stops == 3
@@ -598,7 +666,11 @@ def test_ended_stream_waits_for_loco_before_paying_the_deferred_stop():
     c.dispatch("stop", {})
     state.code = AGILE
     loco.moving = True
+    pair = c._node, c._ticker
+    c._close = Mock()
     c._tick()
+    assert (c._node, c._ticker) == pair and all(pair)
+    c._close.assert_not_called()
     assert proxy.stops == 0 and c.dispatch("info", {})["stop_deferred"]
     loco.moving = False
     c._tick()
