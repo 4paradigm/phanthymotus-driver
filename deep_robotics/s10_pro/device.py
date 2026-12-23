@@ -121,6 +121,35 @@ def _notify_acp_async(action_id, status, result, tool_name):
     threading.Thread(target=worker, daemon=True, name=f"s10-acp-{tool_name}").start()
 
 
+def _body_imu_payload(values):
+    """Preserve the original flat ROS message and extract a usable measurement time."""
+    if not isinstance(values, dict):
+        return {}, None
+    groups = ("orientation", "angular_velocity", "linear_acceleration")
+    payload = {}
+    for group in groups:
+        vector = values.get(group)
+        if isinstance(vector, dict):
+            for axis in "xyzw":
+                if axis in vector:
+                    payload[f"{group}_{axis}"] = vector[axis]
+
+    header = values.get("header")
+    stamp = header.get("stamp") if isinstance(header, dict) else None
+    stamp_ns = None
+    if isinstance(stamp, dict):
+        sec, ns = stamp.get("sec"), stamp.get("nanosec")
+        if type(sec) is int and type(ns) is int and 0 <= ns < 1_000_000_000:
+            # Keep signed ROS times on the old topic. The algorithm needs a positive stamp.
+            payload.update(sec=sec, nanosec=ns)
+            if sec >= 0:
+                stamp_ns = sec * 1_000_000_000 + ns or None
+    for key, value in values.items():
+        if key != "header" and key not in groups:
+            payload[key] = value
+    return payload, stamp_ns
+
+
 def _imu_roll_pitch(payload):
     """Extract body (roll, pitch) in radians via full-quadrant atan2."""
     if not isinstance(payload, dict):
@@ -168,6 +197,8 @@ class S10Nodes:
         base = prefix
         self.topics = {
             "imu": {"topic": base + "state/imu", "format": "data/json"},
+            # Direct ROS subscribers keep the original topic outside the card's two ports.
+            "imu_legacy": {"topic": base + "imu", "format": "data/json"},
             # The camera_ prefix is reserved for internal video lanes.
             "imu_camera": {"name": "camera_imu", "topic": base + "camera/rgbd/imu",
                            "format": "sensor/imu",
@@ -265,6 +296,7 @@ class S10Nodes:
         imu_topic = topics.get("imu", "/IMU")
         self._source_topics = {
             "imu": imu_topic,
+            "imu_legacy": imu_topic,
             "imu_camera": imu_topic,
             "joints": topics.get("joints", "/JOINTS_DATA_10HZ"),
             "joint_state": topics.get("joints", "/JOINTS_DATA_10HZ"),
@@ -553,28 +585,15 @@ class S10Nodes:
         self._record_stream("imu", "received")
         from common.vendor_runtime import jsonable
         values = jsonable(msg)
-        header = values.get("header") if isinstance(values, dict) else None
-        stamp = header.get("stamp") if isinstance(header, dict) else None
-        source_stamp_ns = None
-        if isinstance(stamp, dict):
-            sec, nanosec = stamp.get("sec"), stamp.get("nanosec")
-            if type(sec) is int and type(nanosec) is int and sec >= 0 and 0 <= nanosec < 1_000_000_000:
-                source_stamp_ns = sec * 1_000_000_000 + nanosec or None
+        self._record_stream("imu_legacy", "received")
+        payload, source_stamp_ns = _body_imu_payload(values)
 
         # Share the body measurement before preview throttling or camera clock
         # checks. Odometry uses its own receipt time and per-field validity.
         if "odom_state" in self.publishers:
             self._odom_telemetry.observe_body(values)
 
-        # Front-depth pose keeps the original orientation and acceleration.
-        pose = {}
-        for group in ("orientation", "linear_acceleration"):
-            vector = values.get(group) if isinstance(values, dict) else None
-            if isinstance(vector, dict):
-                for axis in "xyzw":
-                    if axis in vector:
-                        pose[f"{group}_{axis}"] = vector[axis]
-        attitude = _imu_roll_pitch(pose)
+        attitude = _imu_roll_pitch(payload)
         now = time.monotonic()
         with self._motion_lock:
             if attitude is not None:
@@ -586,6 +605,7 @@ class S10Nodes:
         if now - self._imu_preview_last >= 1.0 / 30.0:
             self._imu_preview_last = now
             self._publish_json("imu", imu_preview(values, source_stamp_ns))
+        self._publish_json("imu_legacy", payload)
 
     def set_imu_notices(self, enabled):
         # The shared subscription continues to serve passive monitors and depth.

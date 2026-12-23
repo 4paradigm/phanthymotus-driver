@@ -72,7 +72,7 @@ class CameraImu:
         self._frame = None
         self._input_frame_id = None
         self._reason = "waiting_for_body_imu"
-        self._attempts = self._max_gap = 0
+        self._validated = self._max_gap = 0
         self._rejected = 0
         self._failures = {"sample": 0, "encoding": 0, "bridge": 0}
         self._last_error_log = {}
@@ -87,7 +87,7 @@ class CameraImu:
                 **({"reason": reason} if reason else {}),
                 "epoch": self._epoch if self._stamp is not None else None,
                 "input_frame_id": self._input_frame_id,
-                "publication_attempts": self._attempts,
+                "validated_samples": self._validated,
                 "rejected_samples": self._rejected,
                 **{f"{stage}_failures": n for stage, n in self._failures.items()},
                 "max_capture_gap_ns": self._max_gap,
@@ -153,7 +153,7 @@ class CameraImu:
                     self._offset = min(self._offset + drift, offset)
             self._stamp, self._received, self._frame = stamp_ns, now_ns, frame
             self._reason = None
-            self._attempts += 1
+            self._validated += 1
             # One ROS Imu message carries both vectors with the same capture stamp.
             # Preserve native vectors and let consumers rotate them exactly once.
             axes = frame or "s10_pro_imu_flu_model"

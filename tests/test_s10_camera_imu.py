@@ -117,6 +117,8 @@ def test_full_rate_imu_order_and_outage_recovery(pro_bundle, monkeypatch):
     packets = [json.loads(msg.data) for msg in nodes.publishers["imu_camera"].messages]
     assert [p["stamp_ns"] for p in packets] == [STAMP + i * 5_000_000 for i in range(200)]
     assert len({p["epoch"] for p in packets}) == 1
+    legacy = [json.loads(m.data) for m in nodes.publishers["imu_legacy"].messages]
+    assert [m["sec"] * 10**9 + m["nanosec"] for m in legacy] == [p["stamp_ns"] for p in packets]
     previews = [json.loads(m.data) for m in nodes.publishers["imu"].messages]
     assert 25 <= len(previews) <= 30
     assert all(b["timestamp_ms"] - a["timestamp_ms"] >= 33 for a, b in zip(previews, previews[1:]))
@@ -265,7 +267,7 @@ def test_discontinuity_and_recovery(pro_bundle, late_by_ns):
     status = stream.status()
     assert status["reason"] == "duplicate_or_reordered_stamp"
     assert status["epoch"] == q["epoch"]
-    assert status["publication_attempts"] == 2 and status["rejected_samples"] == 4
+    assert status["validated_samples"] == 2 and status["rejected_samples"] == 4
     next_stamp = q["stamp_ns"] + 5_000_000
     r = stream.sample(sample(next_stamp), next_stamp, t + 615_000_000)
     assert r["stamp_ns"] == next_stamp
@@ -378,7 +380,7 @@ def test_fifo_full_and_serialization_failure_are_not_publications(pro_bundle, mo
     nodes.robot.subscriptions["/IMU"](sample(STAMP + now))
     status = pro_bundle.bundle.dispatch("imu", {"action": "info"})["imu_status"]
     assert status["state"] == "available" and status["bridge_failures"] == 2
-    assert status["publication_attempts"] == 43 and status["rejected_samples"] == 0
+    assert status["validated_samples"] == 43 and status["rejected_samples"] == 0
     assert status["epoch"] == json.loads(fifo.get_nowait()[2])["epoch"]
     stats = nodes.stream_status()[lane]
     assert (stats["received"], stats["published"], stats["dropped"]) == (43, 41, 2)

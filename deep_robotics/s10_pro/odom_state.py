@@ -105,6 +105,7 @@ class OdomTelemetry:
         self._velocity_at = None
         self._samples = 0
         self._last = self._pose_at = self._imu_at = None
+        self._timeout_reported = False
         self._mileage = None
         self._updates = deque(maxlen=100)
         self._speed_stamp = self._speed_advanced = self._speed_received = None
@@ -169,6 +170,7 @@ class OdomTelemetry:
                 errors["length"] = "stale_lio_mileage"
 
             self._last, self._pose_at, self._imu_at = now, pose_at, imu_at
+            self._timeout_reported = False
             self._samples += 1
             self._latest = snapshot
             self._updates.append((now, stamps.get("pose"), stamps.get("imu"),
@@ -193,11 +195,14 @@ class OdomTelemetry:
         return sample
 
     def timeout_snapshot(self):
+        """Invalidate the last display snapshot once per MotionInfo outage."""
         with self._lock:
             now = time.monotonic()
-            if self._last is None or now - self._last <= MAX_AGE_S:
+            if self._last is None or self._timeout_reported or now - self._last <= MAX_AGE_S:
                 return None
-            return self._view(now)
+            snapshot = self._view(now)
+            self._timeout_reported = True
+            return snapshot
 
     def info(self):
         with self._lock:

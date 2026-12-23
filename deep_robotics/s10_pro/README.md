@@ -272,9 +272,10 @@ timestamps observed in those snapshots. With MotionInfo at 20 Hz and no LIO,
   alone does not start the LIO reader. Without a fresh LIO pose, `position`,
   `rpy` and `displacement` are null and velocity keeps updating.
 - Pose and speed expire after 500 ms. The body IMU expires after 250 ms.
-  On a timeout the snapshot invalidates stale values and retains the last
-  mileage with its original sample time and an error. The first port only
-  publishes on MotionInfo.
+  When MotionInfo stops, the timer emits one invalid snapshot after expiry.
+  It retains the last mileage with its original sample time and an error.
+  The next MotionInfo sample rearms the notice. Polling `info` still reports
+  the current age. The first port only publishes on MotionInfo.
 
 ### Compare mileage and displacement
 
@@ -324,11 +325,11 @@ start a new measurement. Travel during the gap is excluded.
   `lio_mileage_storage_unavailable` is reported. The driver leaves the file
   intact. Resolve the file or lock issue before restarting the reader.
 - `displacement.distance` is the 3D distance from the current segment origin.
-  After a gap of up to 2 s the same publisher and frame can resume that
-  origin when the position differs by at most 0.30 m, yaw by at most
-  0.35 rad and the clock intervals agree within 200 ms. Longer outages,
-  source changes and discontinuities start a new segment. Mileage excludes
-  the gap in both cases.
+  A pose gap over 500 ms, a publisher or frame change, or a clock reset
+  starts a new segment. Two consecutive valid samples establish the new
+  origin. The driver keeps the accumulated mileage and skips the gap.
+  Source and monotonic receipt intervals must agree within 200 ms.
+  A constant offset between clocks cancels out in this comparison.
 
 ### Publishing cost
 
@@ -420,12 +421,23 @@ once after at least 500 ms without input. The preview uses receipt time in
 milliseconds if source time is invalid. The algorithm stream always requires
 measurement time.
 
-**Migration.** The first port keeps index 0 and changes topic and JSON shape.
-It replaces the former flat `/{namespace}/imu` output. Update direct subscribers
-and check any saved canvas connections that still reference that path.
-Orientation and covariance are absent from the preview. The depth pose cache
-still receives the original full-rate measurements. For the complete vendor
-message, use the body `/IMU` source. The native TCP read actions are unchanged.
+### Compatibility with the original IMU topic
+
+Direct ROS subscribers can keep using `/{namespace}/imu` as a ROS String.
+The driver forwards the original flat JSON including `orientation_*`,
+`angular_velocity_*`, `linear_acceleration_*`, `sec`, `nanosec` and any
+covariance arrays from the source. It uses the same body subscription and
+a separate latest-only bridge queue of depth one. Each incoming sample
+is serialized independently of the 30 Hz preview. This costs one additional
+publisher process and one serialization per sample. The compatibility topic
+is available directly over ROS and keeps the card at two visible ports.
+
+**Canvas migration.** Connections that resolve output 0 by index now receive
+`/{namespace}/state/imu`. Update consumers of flat keys such as
+`angular_velocity_z` to read `angular_velocity.z`. Consumers that need
+orientation or covariance can subscribe directly to `/{namespace}/imu`.
+The depth pose cache still reads each body measurement. The native TCP
+read actions are unchanged.
 
 On Agent Core versions without a dedicated IMU renderer, **监控** shows at most
 the first 120 characters of each algorithm message. Subscribe to the second
@@ -466,7 +478,7 @@ latency of up to 1 ms per second can be absorbed by the delay baseline.
 This guard never modifies the source time. The info response
 reports the current `imu_status.epoch`, input rejections (`rejected_samples`),
 and separate `sample_failures`, `encoding_failures` and `bridge_failures`
-counters. `publication_attempts` counts samples that pass validation before
+counters. `validated_samples` counts samples that pass validation before
 encoding and enqueue. Only successful local enqueues count as `published`.
 Unexpected exceptions log their stage and type at most once per stage every
 10 seconds. A change to a rejection reason is logged at most once per

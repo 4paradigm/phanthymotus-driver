@@ -14,9 +14,9 @@ LIO_TOPICS = ("/LIO_ODOM", "/LIO_ODOM_HIGH_FREQUENCY")
 MIN_STEP_M = 0.02
 MILEAGE_PATH = "/opt/phanthy-motus/data/s10_pro/lio_mileage.json"
 MAX_AGE_S = 0.5
+MAX_INTERVAL_SKEW_S = 0.20
 STORAGE_UNAVAILABLE = "lio_mileage_storage_unavailable"
 SAVE_FAILED = "lio_mileage_save_failed"
-RESUME_S = 2.0
 
 
 def attitude(q):
@@ -85,35 +85,19 @@ def _yaw(current, origin):
     return math.atan2(math.sin(angle), math.cos(angle))
 
 
+def _continuous_time(dt, elapsed):
+    # Compare source and monotonic receipt intervals. A fixed robot clock
+    # offset cancels out, while a gap or clock reset starts a new segment.
+    return (0 < dt <= MAX_AGE_S and 0 <= elapsed <= MAX_AGE_S
+            and abs(dt - elapsed) <= MAX_INTERVAL_SKEW_S)
+
+
 def _continuous(old, sample):
     dt = (sample.stamp_ns - old.stamp_ns) / 1e9
-    elapsed = sample.arrival - old.arrival
-    wall_dt = (sample.wall_ms - old.wall_ms) / 1000
-    # If the host and sensor clocks stepped together, use elapsed monotonic
-    # time. A source-only rollback must still start a new segment.
-    if sample.frame == "map":
-        # A common offset cancels out. Never join segments across a time
-        # reset, even if the robot and receiver adjusted their clocks together.
-        if abs(dt - elapsed) > 0.20:
-            return False
-    elif (0.05 < abs(wall_dt - elapsed) < 1.0 and abs(dt - wall_dt) < 0.015):
-        dt = elapsed
     # Reject relocalizations and implausible leaps, without smoothing motion.
-    return (old.frame == sample.frame and 0 < dt <= MAX_AGE_S
-            and 0 <= elapsed <= MAX_AGE_S
+    return (old.frame == sample.frame and _continuous_time(dt, sample.arrival - old.arrival)
             and math.hypot(*_delta(sample, old)) <= 0.10 + 5 * dt
             and abs(_yaw(sample, old)) <= 0.15 + 6 * dt)
-
-
-def _nearby_after_gap(old, first):
-    # A short interruption may preserve the coordinate origin, never the mileage anchor.
-    dt = (first.stamp_ns - old.stamp_ns) / 1e9
-    elapsed = first.arrival - old.arrival
-    return (old.frame == first.frame and old.child == first.child
-            and 0 < dt <= RESUME_S and 0 < elapsed <= RESUME_S
-            and abs(dt - elapsed) <= .20
-            and math.hypot(*_delta(first, old)) <= .30
-            and abs(_yaw(first, old)) <= .35)
 
 
 class _MileageFile:
@@ -180,7 +164,6 @@ class DisplayOdometry:
         self._latest = {}
         self._active = None
         self._origin = None
-        self._resume = None
         self._reason = "waiting_for_odometry_frame_pose"
         self._motion_clock = None
         self._length = 0.
@@ -236,7 +219,9 @@ class DisplayOdometry:
                 return
             if not store.ready:
                 return  # Never replace a corrupt file or another writer's total.
-            store.save(self._length)
+            with self._lock:
+                total = self._length
+            store.save(total)
             with self._lock:
                 self._storage_error = None
         except Exception as exc:
@@ -284,7 +269,7 @@ class DisplayOdometry:
                 self._handles.clear()
                 self._publishers.clear()
                 self._latest.clear()
-                self._active = self._origin = self._resume = None
+                self._active = self._origin = None
                 self._reason = "odometry_reader_unavailable"
             if executor:
                 executor.shutdown(timeout_sec=.5)
@@ -301,7 +286,7 @@ class DisplayOdometry:
                 infos = node.get_publishers_info_by_topic(key) if key in candidates else []
                 gid = bytes(infos[0].endpoint_gid) if len(infos) == 1 else None
                 with self._lock:
-                    if gid != self._publishers.get(key):
+                    if key in self._publishers and gid != self._publishers[key]:
                         self._invalidate(key, "odometry_publisher_changed")
                     if gid is None:
                         self._publishers.pop(key, None)
@@ -321,12 +306,7 @@ class DisplayOdometry:
                     self._invalidate(key, "odometry_subscription_unavailable")
 
     def _invalidate(self, key, reason):
-        old, _ = self._latest.pop(key, (None, None))
-        if self._active == key and old is not None and reason == "stale_odometry_pose":
-            self._resume = (key, self._publishers.get(key), old, self._origin)
-        elif self._resume and self._resume[0] == key:
-            if old is not None or reason != "waiting_for_continuous_odometry":
-                self._resume = None
+        self._latest.pop(key, None)
         if self._meter_key == key:
             self._meter_key = self._anchor = None
         if self._active == key:
@@ -369,8 +349,7 @@ class DisplayOdometry:
             if robot_ms == previous:
                 return
             dt = (robot_ms - previous) / 1000
-            if dt < 0 or now - arrival > RESUME_S or abs(dt - (now - arrival)) > 0.20:
-                self._resume = None
+            if not _continuous_time(dt, now - arrival):
                 for key in LIO_TOPICS:
                     pair = self._latest.get(key)
                     if pair and pair[0].frame == "map":
@@ -431,12 +410,6 @@ class DisplayOdometry:
             if self._active != key:
                 self._active = key
                 self._origin = first if now - first.arrival <= MAX_AGE_S else sample
-                if self._resume:
-                    previous_key, gid, old, origin = self._resume
-                    self._resume = None
-                    if (previous_key == key and gid == self._publishers.get(key)
-                            and _nearby_after_gap(old, first)):
-                        self._origin = origin
             origin = self._origin
         delta = _delta(sample, origin)
         return {

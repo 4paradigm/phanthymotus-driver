@@ -191,6 +191,17 @@ def test_frozen_frames_and_reacquisition(rig):
     assert fresh["displacement"]["origin"]["position"]["x"] == 20.
 
 
+def test_discovery_distinguishes_first_publisher_from_replacement(rig):
+    assert rig.send(0)["errors"]["pose"] == "waiting_for_odometry_frame_pose"
+    rig.send(50, pose(50))
+    assert rig.send(150, pose(150))["available"]
+    rig.pubs[LIO] = [NS(endpoint_gid=[88])]
+    rig.scan()
+    assert rig.send(170)["errors"]["pose"] == "odometry_publisher_changed"
+    assert not rig.send(200, pose(200))["available"]
+    assert rig.send(300, pose(300))["available"]
+
+
 def test_duplicate_writer_failover_and_type_change(rig):
     rig.send(0, pose(0))
     rig.send(100, pose(100))
@@ -231,16 +242,19 @@ def test_pose_reader_failure_is_local_to_display(rig, monkeypatch):
     assert last(rig.nodes, "odom")["twist"] == [-.2, .07, None, None, None, -.03]
 
 
-@pytest.mark.parametrize("step", [-.25, .25])
-def test_shared_clock_adjustment_does_not_reset_a_continuous_pose(rig, monkeypatch, step):
+@pytest.mark.parametrize("step_ms", [-250, 250])
+def test_shared_clock_step_starts_new_segment_without_counting_jump(rig, monkeypatch, step_ms):
     rig.send(0, pose(0))
     rig.send(100, pose(100, (.1, 0., 0.)))
     original = time.time
-    monkeypatch.setattr("time.time", lambda: original() + step)
-    sample = rig.send(200, pose(200 + int(1000*step), (.2, 0., 0.)))
+    monkeypatch.setattr(time, "time", lambda: original() + step_ms / 1000)
+    first = rig.send(200, pose(200 + step_ms, (.2, 0., 0.)))
+    assert not first["available"] and first["length"] == pytest.approx(.1)
+    sample = rig.send(300, pose(300 + step_ms, (.3, 0., 0.)))
     assert sample["available"]
-    assert sample["displacement"]["distance"] == pytest.approx(.2)
-    assert sample["displacement"]["origin"]["position"]["x"] == 0.
+    assert sample["displacement"]["origin"]["position"]["x"] == .2
+    assert sample["displacement"]["distance"] == pytest.approx(.1)
+    assert sample["length"] == pytest.approx(.2)
 
 
 def test_high_rate_source_limits_work_not_legacy_publishers(rig):
@@ -308,6 +322,19 @@ def test_two_lio_topics_do_not_double_count_or_bridge_offsets(rig):
     assert q["position"] is q["pose_source"] is None
     assert q["length"] == pytest.approx(.6)
     assert q["errors"]["length"] == "stale_lio_mileage"
+
+
+def test_mileage_save_leaves_snapshot_lock_free(rig):
+    meter = rig.nodes._display_pose
+    rig.send(0, pose(0))
+    rig.send(100, pose(100, (.1, 0., 0.)))
+    writes = []
+
+    def save(total):
+        writes.append((total, meter._lock.locked()))
+
+    meter._checkpoint(NS(ready=True, save=save))
+    assert writes == [(.1, False)]
 
 
 def test_mileage_file_restart_lock_and_corruption(rig, monkeypatch, tmp_path):
@@ -645,6 +672,31 @@ def test_motion_snapshot_rate_is_independent_of_pose_updates(rig, with_pose):
     assert len(rig.nodes.publishers["odom_state"].messages) == 12
 
 
+def test_timeout_notice_once_per_motion_info_outage(rig, monkeypatch):
+    messages = rig.nodes.publishers["odom_state"].messages
+    for cycle, ms in enumerate((0, 3000), start=1):
+        fresh = rig.send(ms)
+        assert fresh["v"] == -.2 and odom_info(rig)["velocity_available"]
+        assert len(messages) == 2 * cycle - 1
+        start = time.monotonic()
+        with monkeypatch.context() as mp:
+            elapsed = .5
+            mp.setattr(time, "monotonic", lambda: start + elapsed)
+            rig.nodes._publish_odom_state()
+            assert len(messages) == 2 * cycle - 1
+            for elapsed in (1., 1.5, 2., 2.5):
+                # Reading info neither consumes the notice nor rearms it.
+                info = odom_info(rig)
+                assert info["errors"]["speed"] == "stale_motion_info"
+                assert info["last_sample_ago_ms"] == elapsed * 1000
+                rig.nodes._publish_odom_state()
+                assert len(messages) == 2 * cycle
+        stale = last(rig.nodes, "odom_state")
+        assert stale["v"] is None and stale["errors"]["speed"] == "stale_motion_info"
+        assert stale["timestamp_ms"] == fresh["timestamp_ms"]
+        assert len(rig.nodes.publishers["odom"].messages) == cycle
+
+
 def test_snapshot_lifecycle_and_health(rig, monkeypatch):
     initial = odom_info(rig)
     assert initial["state"] == "waiting" and initial["samples"] == 0
@@ -690,7 +742,7 @@ def test_snapshot_lifecycle_and_health(rig, monkeypatch):
 
 
 @pytest.mark.parametrize("silent", [False, True])
-def test_short_lio_gap_resumes_origin_without_gap_mileage(rig, silent):
+def test_short_lio_gap_resets_origin_without_gap_mileage(rig, silent):
     rig.send(0, pose(0, (1., 0., 0.)))
     first = rig.send(100, pose(100, (1.1, 0., 0.)))
     if not silent:
@@ -700,14 +752,15 @@ def test_short_lio_gap_resumes_origin_without_gap_mileage(rig, silent):
     back = rig.send(770, pose(770, (1.2, 0., 0.)))
     assert not back["available"] and back["position"] is None
     q = rig.send(870, pose(870, (1.3, 0., 0.)))
-    assert q["displacement"]["origin"] == first["displacement"]["origin"]
-    assert q["displacement"]["distance"] == pytest.approx(.3)
+    assert q["displacement"]["origin"] != first["displacement"]["origin"]
+    assert q["displacement"]["origin"]["position"]["x"] == 1.2
+    assert q["displacement"]["distance"] == pytest.approx(.1)
     assert q["length"] == pytest.approx(.2)
     assert "length" not in q["errors"] and q["available"]
 
 
 @pytest.mark.parametrize("reason", ["long", "publisher", "yaw", "clock", "frame", "jump"])
-def test_do_not_restore_different_segments(rig, reason):
+def test_gap_does_not_bridge_segments(rig, reason):
     rig.send(0, pose(0))
     rig.send(100, pose(100, (.1, 0., 0.)))
     rig.send(680)
@@ -726,7 +779,7 @@ def test_do_not_restore_different_segments(rig, reason):
     assert q["displacement"]["distance"] == pytest.approx(.1)
 
 
-def test_native_resume_with_live_motion_clock(rig):
+def test_native_lio_gap_resets_origin_with_live_motion_clock(rig):
     offset = 156600
     rig.send(0, motion=stamped_speed(offset))
     def send(ms, x):
@@ -737,9 +790,10 @@ def test_native_resume_with_live_motion_clock(rig):
         stale = rig.send(t, motion=stamped_speed(offset+t))
     assert not stale["available"] and stale["length"] == pytest.approx(.1)
     assert stale["sample_timestamps_ms"]["length"] == a["sample_timestamps_ms"]["length"]
-    send(850, 1.2)
+    assert not send(850, 1.2)["available"]
     b = send(950, 1.3)
-    assert b["displacement"]["origin"] == a["displacement"]["origin"]
+    assert b["displacement"]["origin"]["position"]["x"] == 1.2
+    assert b["displacement"]["distance"] == pytest.approx(.1)
     assert b["length"] == pytest.approx(.2) and b["child_frame_id"] == ""
 
 
