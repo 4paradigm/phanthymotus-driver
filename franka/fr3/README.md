@@ -38,8 +38,13 @@ reports `waiting_for_camera` only when no RGB source is fresh.
 (30 seconds by default), with a default recording of 5 seconds. It returns an
 `action_id` and the planned MP4 path on admission. Wait for its ACP terminal
 status or check `info.last_recording` before using the file. Only one video
-can record at a time. `cancel` aborts that recording and `stop` also disables
-the capture card. A photo can be taken from the same source during recording.
+can record at a time. While completion delivery is pending,
+`info.active_recording.state` is `stopping` even if `last_recording` already
+contains the result. Wait for `active_recording` to clear before recording
+again. A photo can be taken from the same source during recording.
+`cancel` targets only the video. `stop` disables capture and reports
+`stopping` while a photo or recording is still being cleaned up. Check
+`info.state` for `idle` before restarting a stopped card.
 
 The photo and video `captured_at` values use the ROS publication timestamp of
 the first saved RGB frame. The camera stream has no hardware shutter timestamp.
@@ -66,17 +71,24 @@ to finish and leave hidden temporary files alone.
 The FR3 image installs Ubuntu's FFmpeg runtime for libx264 encoding and
 ffprobe validation. The shared ROS base omits these tools. OpenCV's bundled
 libraries do not supply the ffprobe CLI, and the encoder-only wheel used by
-A3 also lacks ffprobe. The earlier ARM64 image comparison measured about
-99 MiB of additional compressed dependencies. FR3 keeps ffprobe so it can
-verify the published file’s codec, dimensions, frame count and duration.
+A3 also lacks ffprobe. FR3 uses ffprobe to verify the codec, dimensions,
+frame count and duration before publishing a video.
+
+The ARM64 manifests for `release.261216.4ef55b6` and `release.261216.336e8c3`
+have identical digests for all 16 layers preceding the runtime package
+installation. The recorded install commands differ only by the addition
+of `ffmpeg`. The compressed package layer grew from 68,817,190 to
+172,935,371 bytes (+99.3 MiB). This compares layers on the same base across
+two builds. Package repository updates can affect the exact delta.
 
 The FR3 driver maintainers own `core_acp.py` for both `joint_control` and
 `vision_capture`. This adapter preserves the arm callback's strict JSON,
-mounted-CA verification and action ID acknowledgement. The shared
-`common.snapshot_archive.acp_notify` lacks the first two options. When
-updating ACP delivery, check both implementations and run the FR3 callback
-and capture tests. Consolidation requires those guarantees for both cards
-and separate validation across drivers.
+mounted-CA verification and action ID acknowledgement. On main, the shared
+`common.snapshot_archive.acp_notify` supports acknowledgement and a mounted
+CA, but its `require_ca_cert` mode disables hostname checks and its JSON
+encoder allows non-finite numbers. FR3 requires hostname verification for
+named Core services and rejects non-finite numbers before sending. Keep
+both guarantees when consolidating these callbacks.
 
 The default Core endpoint is `https://phanthy-motus:15678`. Both cards verify
 the certificate against the mounted CA and check the hostname even though

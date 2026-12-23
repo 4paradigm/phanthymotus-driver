@@ -194,11 +194,36 @@ def test_bad_jpeg_and_rebinding_leave_no_photo(capture, jpeg, monkeypatch, tmp_p
     assert not list(tmp_path.rglob("*.jpg"))
 
 
-def test_stop_during_photo_write_cleans_hidden_file(capture, jpeg, monkeypatch, tmp_path):
-    card, _, _ = capture
+@pytest.mark.parametrize("with_video", [False, True])
+def test_stop_during_photo_write_cleans_hidden_file(capture, jpeg, monkeypatch, tmp_path, with_video):
+    card, _, notify = capture
     install_frames(card, jpeg, monkeypatch)
-    monkeypatch.setattr(media.os, "fsync", lambda fd: card.stop())
+    if with_video:
+        def wait_for_cancel(session, source, temporary):
+            assert session.cancel_event.wait(3)
+            raise RuntimeError("cancelled")
+
+        monkeypatch.setattr(card, "_encoder_available", lambda: True)
+        monkeypatch.setattr(card, "_encode", wait_for_cancel)
+        take = card.dispatch("record_video", {})
+        card.response_sent(take["action_id"])
+    observed = []
+
+    def stop_during_write(fd):
+        if not with_video:
+            assert card.dispatch("cancel", {})["state"] == "idle"
+            assert not card._photo.is_set()
+        observed.append(card.stop()["state"])
+        assert card._photo.is_set()
+        observed.append(card.dispatch("info", {})["state"])
+        observed.append(card.start()["code"])
+
+    monkeypatch.setattr(media.os, "fsync", stop_during_write)
     result = card.dispatch("capture_photo", {})
+    assert observed == ["stopping", "stopping", "CAPTURE_STOPPING"]
+    assert card.dispatch("info", {})["state"] == "idle"
+    if with_video:
+        assert wait_terminal(card, notify, take, acknowledged=True)[0] == "cancelled"
     assert result["code"] == "CAPTURE_FAILED"
     assert not list((tmp_path / "photos").iterdir())
 
@@ -311,6 +336,35 @@ def test_already_removed_temporary_file_preserves_published_video(capture, monke
     assert Path(result["file_path"]).read_bytes() == b"encoded"
 
 
+def test_recording_stays_busy_until_completion_delivery_returns(capture, monkeypatch):
+    card, _, notify = capture
+    entered, release = threading.Event(), threading.Event()
+
+    def deliver(*args):
+        entered.set()
+        release.wait(3)
+
+    notify.side_effect = deliver
+    monkeypatch.setattr(card, "_encoder_available", lambda: True)
+    monkeypatch.setattr(card, "_record", lambda *args: {"ok": True})
+    take = card.dispatch("record_video", {})
+    card.response_sent(take["action_id"])
+    try:
+        assert entered.wait(2)
+        info = card.dispatch("info", {})
+        assert info["active_recording"]["state"] == "stopping"
+        assert info["last_recording"]["status"] == "completed"
+        assert card.dispatch("record_video", {})["code"] == "RECORD_IN_PROGRESS"
+    finally:
+        release.set()
+    assert wait_terminal(card, notify, take, acknowledged=True)[0] == "completed"
+    assert card.dispatch("info", {})["active_recording"] is None
+    notify.reset_mock()
+    next_take = card.dispatch("record_video", {})
+    assert next_take["ok"]
+    assert wait_terminal(card, notify, next_take)[0] == "completed"
+
+
 def test_immediate_error_waits_for_admission_and_runs_one_callback(capture, monkeypatch):
     from common.snapshot_archive import CompletionGate
 
@@ -329,7 +383,9 @@ def test_immediate_error_waits_for_admission_and_runs_one_callback(capture, monk
     end = time.monotonic() + 2
     while not card.dispatch("info", {})["last_recording"] and time.monotonic() < end:
         time.sleep(0.01)
-    assert card.dispatch("info", {})["last_recording"]["status"] == "error"
+    info = card.dispatch("info", {})
+    assert info["last_recording"]["status"] == "error"
+    assert info["active_recording"]["state"] == "stopping"
     notify.assert_not_called()
     assert wait_terminal(card, notify, result)[0] == "error"
     assert observed == [(result["action_id"], 10.0)]
@@ -514,15 +570,6 @@ def test_stop_reports_stopping_until_the_recording_worker_exits(capture, monkeyp
     assert wait_terminal(card, notify, take)[0] == "cancelled"
     assert card.stop() == {"ok": True, "state": "idle"}
     assert not list(tmp_path.rglob("*.mp4"))
-
-
-def test_stop_disables_capture_while_the_photo_drains(capture):
-    card, _, _ = capture
-    photo = threading.Event()
-    card._photo = photo
-    assert card.stop() == {"ok": True, "state": "idle"}
-    assert photo.is_set()
-    assert card.dispatch("info", {})["state"] == "idle"
 
 
 def test_channel_mapping_requires_an_absolute_archive_location(monkeypatch):

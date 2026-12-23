@@ -108,9 +108,8 @@ class Recording:
     stopping: bool = False
 
     def info(self):
-        state = "stopping" if self.stopping else "recording"
-        if self.slot.last:
-            state = self.slot.last["status"]
+        # The result can be final while the admission gate or ACP still owns the slot.
+        state = "stopping" if self.stopping or self.slot.last is not None else "recording"
         return {"action_id": self.action_id, "state": state, "source": self.source.public(),
                 "duration_s": self.duration_s, "started_at": self.started_at}
 
@@ -419,15 +418,22 @@ class VisionCapturePlugin:
 
     def _interrupt(self, stop):
         with self._lock:
+            photo = self._photo if stop else None
             if stop:
                 self._enabled = False
-                if self._photo is not None:
-                    self._photo.set()
+                if photo is not None:
+                    photo.set()
             session = self._recording
             if session is None:
-                return {"ok": True, "state": "idle"}
+                return {"ok": True, "state": "stopping" if photo is not None else "idle"}
             session.stopping = True
-        return session.slot.stop()
+        result = session.slot.stop()
+        # Joining the video worker does not wait for a concurrent photo write.
+        if photo is not None:
+            with self._lock:
+                if self._photo is photo:
+                    result["state"] = "stopping"
+        return result
 
     def stop(self):
         return self._interrupt(stop=True)
@@ -446,7 +452,7 @@ class VisionCapturePlugin:
             active = session.info() if session else None
             last = session.slot.last if session and session.slot.last else self._last_recording
             if not self._enabled:
-                state = "stopping" if session else "idle"
+                state = "stopping" if session or self._photo is not None else "idle"
             else:
                 state = "ready" if sources else "waiting_for_camera"
             return {"ok": True, "state": state, "message": problem,
