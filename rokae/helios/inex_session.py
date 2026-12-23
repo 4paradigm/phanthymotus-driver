@@ -31,6 +31,11 @@ def checked_result(method, response):
         if type(code) is not int or code != 0:
             detail = f" (iNex code {code})" if type(code) is int else ""
             raise InexRpcError(f"iNex 头部上电失败{detail}")
+    elif method == "robot/plan_limits":
+        # This read-only query can return its capacity without a motion acknowledgement.
+        limit = result.get("max_waypoints")
+        if type(limit) is not int or limit < 1:
+            raise InexRpcError("Invalid iNex robot/plan_limits max_waypoints")
     elif method.startswith(("robot/", "plan/")) and not ({"status", "error_code"} & result.keys()):
         fields = ", ".join(sorted(result)[:12]) or "none"
         raise InexRpcError(f"iNex {method} did not acknowledge success (result fields: {fields})")

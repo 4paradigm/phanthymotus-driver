@@ -59,7 +59,7 @@ class Wire:
         elif method == "robot/get_soft_limits":
             result.update(n=7, q_min_deg=[-robot.limits] * 7, q_max_deg=[robot.limits] * 7)
         elif method == "robot/plan_limits":
-            result["max_waypoints"] = 20
+            result = {"max_waypoints": 20}  # Query data without a motion acknowledgement.
         elif method == "robot/set_motion_profile":
             robot.drag = params["profile"] == 5
         elif method == "robot/load_joint_waypoints":

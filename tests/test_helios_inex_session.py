@@ -8,7 +8,7 @@ import pytest
 
 from rokae.helios import inex_session, joint_controller
 from rokae.helios.head import InexHeadSession
-from rokae.helios.inex_session import JOINT, PLAN, InexRpcError
+from rokae.helios.inex_session import JOINT, PLAN, InexRpcError, checked_result
 from rokae.helios.teach_inex import TeachSession
 
 
@@ -40,6 +40,28 @@ def test_motion_requires_explicit_success(session, result):
     with pytest.raises(InexRpcError, match="robot/halt"):
         asyncio.run(session.request_halt())
     assert not session.pending
+
+
+@pytest.mark.parametrize("ack", [{}, {"status": 0}, {"error_code": 0}])
+def test_plan_limits_accepts_data_with_or_without_ack(ack):
+    result = {"max_waypoints": 20, **ack}
+    assert checked_result("robot/plan_limits", {"result": result}) == result
+
+
+@pytest.mark.parametrize("result", [
+    {}, {"status": 0}, {"max_waypoints": True}, {"max_waypoints": 0}, {"max_waypoints": -1},
+    {"max_waypoints": "20"}, {"max_waypoints": 2.5}, {"max_waypoints": 20, "status": 1},
+    {"max_waypoints": 20, "error_code": 1}, {"max_waypoints": 20, "reject_reason": 1},
+    {"max_waypoints": 20, "ok": False},
+])
+def test_plan_limits_rejects_invalid_capacity_or_explicit_failure(result):
+    with pytest.raises(InexRpcError, match="robot/plan_limits"):
+        checked_result("robot/plan_limits", {"result": result})
+
+
+def test_limits_data_does_not_acknowledge_a_motion_command():
+    with pytest.raises(InexRpcError, match="robot/load_joint_waypoints"):
+        checked_result("robot/load_joint_waypoints", {"result": {"max_waypoints": 20}})
 
 
 def test_release_matches_ids_and_requires_fresh_status(session):
