@@ -35,23 +35,22 @@ STOP_BUDGET_S = 4 * STOP_GRACE_S + 5.0
 HARD_MAX_LINEAR_M_S = 3.0
 HARD_MAX_ANGULAR_DEG_S = 180.0
 # Worker setup (feedback 3 s, rest wait 4 s, speed-control acquisition up to ~11 s), the start
-# grace (5 s), settling (<= 6 s) and release (5 s).
+# grace (5 s), settling (<= 9 s) and release (5 s).
 OVERHEAD_S = 40.0
 # The calibrated command time may exceed the requested duration; both stay within this.
 MOVE_MAX_DURATION_S = MOVE_COMPLETION_TIMEOUT_S - 2 * STOP_GRACE_S - OVERHEAD_S - 15.0
 
 # Per direction: scale = actual / commanded cruise speed, accel and decel in m/s^2 or deg/s^2,
-# lag_s = delay from the zero command to braking, fitted together to 41 moves traced on
-# 2026-12-21 (0.2, 0.5 and 1 m/s to about 1 m; 2 to 10, 30, 90 and 180 deg/s), judged by localization.
-# The braking curves give the 1.35 m/s^2. Turns were refitted to 25 turns of
-# 2026-12-22, judged by wheel odometry x 1.081, the ratio to the chassis's three gyros (which
+# lag_s = delay from the zero command to braking. Straight moves are fitted together to 41 moves
+# traced on 2026-12-21/22 (0.2 to 3 m/s commanded, 1 to 7 m, up to 1.5 m/s reached), judged by
+# localization: 39 of them within 4.5 %. The 1.35 m/s^2 fitted before came from 1 m moves only and
+# made 3 to 7 m moves 10 to 19 % too long. Turns are fitted to 25 turns of 2026-12-22, judged by wheel odometry x 1.081, the ratio to the chassis's three gyros (which
 # agree within 1.2 % over four turns); left and right came out alike and no error entry is needed: the means
 # fit within 2 % from 30 to 180 deg/s and from 90 to 360 deg, single turns scatter by 2 to 3 deg (sd).
 # error = [[speed, error], ...]: measured minus requested travel (m or deg) at a commanded speed,
-# ascending; it is compensated. Not covered yet: 1 m/s held at full speed, 0.2 and 0.5 m/s sideways
-# (taken from forward and backward), anything faster than 1 m/s.
-_TRANSLATE = {"scale": 1.0, "accel": 0.29, "decel": 1.35, "lag_s": 0.42,
-              "error": [[0.2, -0.01], [0.5, 0.03], [1.0, 0.0]]}
+# ascending; it is compensated. Not covered yet: sideways other than 1 m/s x 1 s (taken from forward
+# and backward), anything that gets faster than 1.5 m/s.
+_TRANSLATE = {"scale": 1.0, "accel": 0.29, "decel": 0.44, "lag_s": 0.10, "error": []}
 _TURN = {"scale": 1.09, "accel": 56.0, "decel": 110.0, "lag_s": 0.165, "error": []}
 CALIBRATION = {**{direction: _TRANSLATE for direction in ("forward", "backward", "left", "right")},
                "turn_left": _TURN, "turn_right": _TURN}
