@@ -11,7 +11,8 @@ from unittest.mock import Mock, patch
 Q1 = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Q1))
 sys.path.insert(0, str(Q1.parents[1]))
-from loco_servo import DESCRIPTOR, WATCHDOG_MS, ZERO, LocoServoCard, VelocityStream
+from loco_servo import (DESCRIPTOR, MAX_OBSERVATION_AGE_MS, WATCHDOG_MS, ZERO,
+                        LocoServoCard, VelocityStream)
 from common.control.sink import Outcome, Verdict
 from servo_protocol import MAX_LINEAR_SPEED, validate_frame
 
@@ -99,6 +100,18 @@ class AdmissionTest(unittest.TestCase):
         result = self.stream.submit(command(1, 20_200, source="high", priority=60))
         self.assertEqual(result["verdict"], "applied")
         self.assertEqual(self.stream.info()["holder"], "high")
+
+    def test_observation_age_allows_one_navi_detection_interval_but_not_more(self):
+        self.assertEqual(
+            self.stream.submit(command(obs_stamp_ms=19_600))["verdict"],
+            "applied",
+        )
+        self.assertEqual(
+            self.stream.submit(command(2, obs_stamp_ms=19_450))["verdict"],
+            "dropped",
+        )
+        self.assertIn("observation 550.0 ms old, limit 500 ms",
+                      self.stream.info()["last_command"]["reason"])
 
     def test_command_expiry_uses_shared_sink_and_accepts_fresh_command(self):
         self.assertEqual(self.stream.submit(command(obs_stamp_ms=19_750))["verdict"], "applied")
@@ -393,6 +406,12 @@ class CardTest(unittest.TestCase):
 
 
 class VendorLinkIntegrationTest(unittest.TestCase):
+    def test_descriptor_keeps_fast_watchdog_and_allows_navi_observation_jitter(self):
+        self.assertEqual(DESCRIPTOR["rate"]["watchdog_ms"], 300)
+        self.assertEqual(DESCRIPTOR["rate"]["max_command_ttl_ms"], 300)
+        self.assertEqual(MAX_OBSERVATION_AGE_MS, 500)
+        self.assertEqual(DESCRIPTOR["rate"]["max_obs_age_ms"], 500)
+
     def test_live_card_sends_admitted_velocity_and_zero_over_the_vendor_link(self):
         ros, link = Mock(), Mock()
         link.velocity_status.return_value = {

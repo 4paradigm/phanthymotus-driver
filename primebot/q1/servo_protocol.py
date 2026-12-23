@@ -12,7 +12,10 @@ MAX_ACCEL_STEP = 0.20
 MAX_LINEAR_SPEED = 0.30
 MAX_YAW_SPEED = 0.30
 MAX_AGE_MS = 300
-MAX_OBSERVATION_AGE_MS = MAX_AGE_MS
+# Navi's object detections arrive at roughly 4 Hz on Q1. Keep the command
+# watchdog at 300 ms so a broken command stream still brakes quickly, but allow
+# one detector interval plus scheduling jitter for the observation timestamp.
+MAX_OBSERVATION_AGE_MS = 500
 FUTURE_TOLERANCE_MS = 50
 
 

@@ -152,9 +152,9 @@ on a Q1 or confirmed against a Q1 vendor safety specification.
 | Minimum command magnitude | `0` | Q1 deadband has not been measured; controller owns gait deadband |
 | Linear and yaw caps | `0.30 m/s` and `0.30 rad/s` | Initial software envelope, not Q1-validated |
 | Command lease | `300 ms` | Starting value copied from the R1 watchdog, not Q1-validated |
-| Observation age | `300 ms` | Capped at the command lease; not Q1-validated |
+| Observation age | `500 ms` | Matches Q1 Navi object-detection cadence; independent from the command watchdog |
 
-At the linear cap, 300 ms permits 9 cm of constant-speed travel before braking.
+At the linear cap, the 300 ms command lease permits 9 cm of constant-speed travel before braking. Observation age is intentionally 500 ms because Q1 object detections arrive at about 4 Hz; the shorter lease still zeros the output when commands stop.
 The software envelope and deadband remain unvalidated on Q1. `info` reports
 `envelope_validated_on_q1=false` and `deadband_validated_on_q1=false` until an
 attended commissioning run records live start and motion, stream-loss/watchdog
