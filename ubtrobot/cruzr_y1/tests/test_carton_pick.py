@@ -4,6 +4,7 @@ The world, camera and robot come from sim_carton_pick, so these tests run the
 real card, planner and URDF kinematics end to end.
 """
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -33,11 +34,75 @@ class CartonPickTests(unittest.TestCase):
         carton_pick.ARM_JOINT_FIELDS = sim.ARM_JOINT_FIELDS
         self.addCleanup(setattr, carton_pick, 'ARM_JOINT_FIELDS', self.fields)
 
-    def run_action(self, plugin, action):
-        reply = plugin.dispatch(action, {})
-        self.assertEqual('running', reply['state'])
+    def run_action(self, plugin, action, args=None):
+        reply = plugin.dispatch(action, {'confirm_motion': True, **(args or {})})
+        self.assertEqual('running', reply['state'], reply)
         plugin.thread.join(timeout=10)
         return plugin.latest
+
+    def test_pick_and_place_need_the_callers_confirmation(self):
+        for action in ('pick', 'place'):
+            with self.subTest(action=action):
+                plugin, world, base, arm, lift, worker = build()
+                for args in ({}, {'confirm_motion': False}, {'confirm_motion': 1}, {'confirm_motion': 'true'}):
+                    reply = plugin.dispatch(action, args)
+                    self.assertEqual(('error', 'confirm_motion=true is required for physical motion'),
+                                     (reply['state'], reply['error']))
+                self.assertEqual([], base.moves)
+                self.assertEqual(0, arm.moves)
+                self.assertEqual([], lift.calls)
+
+    def test_a_stale_frame_stops_everything(self):
+        plugin, world, base, arm, lift, worker = build()
+        stale = world.frame()
+        stale['timestamp'] -= 10
+        plugin.vision.latest = lambda after=None, timeout_s=5.0: stale
+        result = self.run_action(plugin, 'pick')
+        self.assertEqual('vision_frame_stale', result['result']['error'])
+        self.assertEqual([], base.moves)
+
+    def test_a_box_of_an_unreasonable_size_is_not_approached(self):
+        plugin, world, base, arm, lift, worker = build()
+        frame = world.frame()
+        frame['objects'][0]['bbox'] = [300, 400, 320, 420]   # a speck, far too small for a box
+        plugin.vision.latest = lambda after=None, timeout_s=5.0: frame
+        result = self.run_action(plugin, 'pick')
+        self.assertEqual('box_width_unreasonable', result['result']['error'])
+        self.assertEqual([], base.moves)
+
+    def test_an_estop_while_the_arms_move_cancels_them(self):
+        plugin, world, base, arm, lift, worker = build()
+        arm.on_move = lambda: setattr(worker, 'estop', True)
+        result = self.run_action(plugin, 'pick')
+        self.assertEqual(('error', 'estop_active'), (result['status'], result['result']['error']))
+        self.assertGreaterEqual(arm.cancelled, 1)
+        # Whatever the torso was doing stopped there: it neither rose nor fell afterwards.
+        self.assertEqual(1, len(set(lift.calls)))
+
+    def test_a_person_stepping_in_front_stops_the_base(self):
+        plugin, world, base, arm, lift, worker = build()
+        person = {'name': 'person', 'confidence': 0.9, 'bbox': [200, 100, 300, 400]}
+        def someone_appears():
+            if base.moves:
+                frame = world.frame()
+                frame['objects'].append(person)
+                plugin.vision.latest = lambda after=None, timeout_s=5.0: frame
+        base.hold_s, base.on_move = 1.2, someone_appears
+        result = self.run_action(plugin, 'pick')
+        self.assertEqual(('error', 'person_in_path'), (result['status'], result['result']['error']))
+        self.assertGreaterEqual(base.stopped, 1)
+
+    def test_safety_sources_that_cannot_be_read_stop_the_card(self):
+        plugin, world, base, arm, lift, worker = build()
+        worker.unreadable = True
+        result = self.run_action(plugin, 'pick')
+        self.assertEqual('safety_status_unknown', result['result']['error'])
+        self.assertEqual([], base.moves)
+
+    def test_one_base_move_is_never_larger_than_the_cap(self):
+        plugin, world, base, arm, lift, worker = build((NEAR + 1.40, 0.0))
+        result = self.run_action(plugin, 'pick')
+        self.assertTrue(all(abs(x) <= 0.20 + 1e-9 and abs(y) <= 0.30 + 1e-9 for x, y in base.moves), base.moves)
 
     def test_the_robot_decides_the_grasp_from_where_the_box_is(self):
         plugin, world, base, arm, lift, worker = build((NEAR + 0.80, 0.15))
@@ -70,7 +135,7 @@ class CartonPickTests(unittest.TestCase):
 
     def test_no_box_is_reported_and_nothing_moves(self):
         plugin, world, base, arm, lift, worker = build()
-        plugin.vision.latest = lambda after=None, timeout_s=5.0: {'timestamp': 2.0, 'objects': []}
+        plugin.vision.latest = lambda after=None, timeout_s=5.0: {'timestamp': time.time(), 'objects': []}
         result = self.run_action(plugin, 'pick')
         self.assertEqual('no_box', result['result']['error'])
         self.assertEqual([], base.moves)
@@ -78,9 +143,10 @@ class CartonPickTests(unittest.TestCase):
     def test_a_person_in_the_path_blocks_the_base(self):
         plugin, world, base, arm, lift, worker = build()
         plugin.vision.latest = lambda after=None, timeout_s=5.0: {
-            'timestamp': 2.0, 'objects': [{'name': 'person', 'confidence': 0.9, 'bbox': [200, 100, 300, 400]}]}
+            'timestamp': time.time(), 'objects': [{'name': 'person', 'confidence': 0.9, 'bbox': [200, 100, 300, 400]}]}
         result = self.run_action(plugin, 'pick')
-        self.assertEqual('no_box', result['result']['error'])
+        self.assertEqual('person_in_path', result['result']['error'])
+        self.assertEqual([], base.moves)
 
     def test_an_estop_blocks_everything(self):
         plugin, world, base, arm, lift, worker = build()
@@ -88,10 +154,11 @@ class CartonPickTests(unittest.TestCase):
         result = self.run_action(plugin, 'pick')
         self.assertEqual('estop_active', result['result']['error'])
         self.assertEqual([], base.moves)
+        self.assertEqual(0, arm.moves)
 
     def test_cancel_during_alignment_keeps_the_arms_still(self):
         plugin, world, base, arm, lift, worker = build()
-        plugin.dispatch('pick', {})
+        plugin.dispatch('pick', {'confirm_motion': True})
         plugin.dispatch('cancel', {})
         plugin.thread.join(timeout=10)
         self.assertEqual('cancelled', plugin.latest['status'])
@@ -102,7 +169,8 @@ class CartonPickTests(unittest.TestCase):
         self.run_action(plugin, 'pick')
         result = self.run_action(plugin, 'place')
         self.assertEqual(('completed', 'placed'), (result['status'], result['result']['result']))
-        self.assertLess(min(lift.calls[-2:]), -0.2)
+        # The box goes back down at the height it was grasped at.
+        self.assertAlmostEqual(min(lift.calls), lift.calls[-2], delta=0.03)
 
     def test_snapshot_reports_the_joint_angles(self):
         plugin, *_ = build()
@@ -127,7 +195,7 @@ class CartonPickTests(unittest.TestCase):
                 self.calls.append(arguments)
                 return {'state': 'running'}
 
-        frames = {'timestamp': 3.0, 'objects': [{'name': 'cardboard box', 'confidence': 0.9, 'bbox': [240, 200, 400, 420]}]}
+        frames = {'timestamp': time.time(), 'objects': [{'name': 'cardboard box', 'confidence': 0.9, 'bbox': [240, 200, 400, 420]}]}
 
         class FakeVision:
             made = []

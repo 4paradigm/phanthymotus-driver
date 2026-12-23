@@ -16,6 +16,7 @@ import json
 import math
 import sys
 import threading
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -53,7 +54,6 @@ class World:
         self.base = [0.0, 0.0]
         self.lift = 0.0
         self.joints = {'left': [0.0] * 7, 'right': [0.0] * 7}
-        self.stamp = 1.0
         self.held = False
 
     def near_face(self):
@@ -69,7 +69,8 @@ class World:
         height_px = focal * self.box['height'] / distance
         nearest = min(TABLE, key=lambda row: abs(row[1] - distance * 100))
         bottom = 440 if self.held else nearest[0]
-        return {'timestamp': self.stamp, 'objects': [{'name': 'cardboard box', 'confidence': 0.95,
+        # The time on the robot, as the real detector stamps its frames.
+        return {'timestamp': time.time(), 'objects': [{'name': 'cardboard box', 'confidence': 0.95,
                                                       'bbox': [center_px - width_px / 2, bottom - height_px,
                                                                center_px + width_px / 2, bottom]}]}
 
@@ -90,19 +91,26 @@ class SimBase:
         self.world = world
         self.moves = []
         self.notify = None
+        self.stopped = 0
+        self.hold_s = 0.0      # how long a move takes before it reports
+        self.on_move = None    # called when a move starts, for tests
 
     def dispatch(self, action, args):
         if action != 'move_relative':
+            if action == 'stop_move':
+                self.stopped += 1
             return {'state': 'idle'}
         self.moves.append((args['x'], args['y']))
         ident = 'move-%d' % len(self.moves)
         threading.Thread(target=self._finish, args=(ident, args), daemon=True).start()
+        if self.on_move:
+            self.on_move()
         return {'state': 'moving', 'action_id': ident}
 
     def _finish(self, ident, args):
+        time.sleep(self.hold_s)
         self.world.base[0] += args['x'] * ROBOT['forward_scale']
         self.world.base[1] += args['y'] * ROBOT['sideways_scale']
-        self.world.stamp += 1.0
         self.notify(ident, 'completed', {}, 'base_drive')
 
 
@@ -113,6 +121,8 @@ class SimArm:
         self.world = world
         self.current = {'left': {f: 0.0 for f in ARM_JOINT_FIELDS}, 'right': {f: 0.0 for f in ARM_JOINT_FIELDS}}
         self.moves = 0
+        self.cancelled = 0
+        self.on_move = None    # called after a move is applied, for tests
 
     def dispatch(self, action, args):
         if action == 'start':
@@ -128,21 +138,35 @@ class SimArm:
                 for field in ARM_JOINT_FIELDS:
                     if args.get(prefix + field) is not None:
                         self.current[side][field] = args[prefix + field]
-            self.moves += 0
             self._apply()
+            if self.on_move:
+                self.on_move()
             return {'state': 'running', 'action_id': 'arm-%d' % self.moves}
         if action == 'action_status':
             return {'state': 'succeeded'} if self.moves else {'state': 'idle'}
+        if action == 'cancel':
+            self.cancelled += 1
+            return {'state': 'idle'}
+        if action == 'home':
+            # The factory home pose, which has the arms hanging close to the body.
+            tucked = LEFT.inverse((0.30, 0.22, 0.55), 0.0)
+            for side, prefix in (('left', 'l_'), ('right', 'r_')):
+                for index, field in enumerate(ARM_JOINT_FIELDS):
+                    self.current[side][field] = round(math.degrees(tucked[index]), 2)
+            self.moves += 1
+            self._apply()
+            return {'state': 'running', 'action_id': 'arm-home'}
         return {'state': 'idle'}
 
     def _apply(self):
-        """Symmetric degrees back to raw joint values for the kinematics."""
+        """Each arm's symmetric degrees back to its own raw joint values."""
         from carton_kinematics import mirror_signs
         signs = mirror_signs(URDF)
         for index, field in enumerate(ARM_JOINT_FIELDS):
-            value = math.radians(self.current['left'][field])
-            self.world.joints['left'][index] = value
-            self.world.joints['right'][index] = value * signs[index]
+            # As the arm_control card reads them: the left arm in raw degrees,
+            # the right arm with each angle multiplied by its mirror sign.
+            self.world.joints['left'][index] = math.radians(self.current['left'][field])
+            self.world.joints['right'][index] = math.radians(self.current['right'][field]) * signs[index]
 
 
 class SimLift:
@@ -169,9 +193,12 @@ class SimLift:
 class SimWorker:
     def __init__(self):
         self.estop = False
+        self.unreadable = False
 
     def call(self, method, **params):
         if method == 'estop.latest':
+            if self.unreadable:
+                return {'estop': None, 'sources': {}}
             system = {'available': True, 'estop': self.estop, 'fault': False}
             return {'estop': None, 'sources': {'system': system}}
 
@@ -202,7 +229,7 @@ def run(box_x, box_y, width=0.51, height=0.22):
     base.notify = plugin._base_notified
     trace = []
     real_move = plugin._move_joints
-    def traced(left, right):
+    def traced(left, right, targets=None):
         trace.append(('wrist', LEFT.position(left, world.lift), RIGHT.position(right, world.lift)))
         return real_move(left, right)
     plugin._move_joints = traced
@@ -212,7 +239,7 @@ def run(box_x, box_y, width=0.51, height=0.22):
             trace.append(('base', list(world.base), [args['x'], args['y']]))
         return real_dispatch(action, args)
     base.dispatch = traced_base
-    plugin.dispatch('pick', {})
+    plugin.dispatch('pick', {'confirm_motion': True})
     plugin.thread.join(timeout=10)
     result = plugin.latest
     held = world.held

@@ -24,6 +24,7 @@ from carton_kinematics import (ARM_JOINT_FIELDS, ArmModel, left_raw_to_symmetric
 from carton_plan import aligned, base_moves, box_geometry, lift_target, wrist_targets
 from cards import BaseDrivePlugin, _acp_notify
 from common.vendor_runtime import tool, action_schema
+from device import _motion_schema, _require_confirmation
 from lift import LiftPlugin
 
 try:
@@ -40,10 +41,25 @@ ROBOT_DIMENSIONS = ('cm_per_pixel', 'grasp_distance_cm', 'forward_scale', 'sidew
 # robot's front, in centimetres. Replace with the values from calibration.
 DEFAULT_DISTANCE_TABLE = [[300, 112], [310, 105], [320, 98], [330, 92], [340, 86], [350, 80], [360, 74],
                           [370, 69], [380, 64], [390, 59], [400, 55], [410, 50], [420, 46]]
-JOINT_TOLERANCE_DEG = 1.0
+JOINT_TOLERANCE_DEG = 0.3
 STEP_MARGIN_DEG = 2.0
 MAX_STEPS_PER_TARGET = 12
 APPROACH_ABOVE_M = 0.10
+# Limits that keep a single mistake small, whatever the camera or the planner says.
+MAX_STEP_FORWARD_M = 0.20
+MAX_STEP_SIDEWAYS_M = 0.30
+BOX_WIDTH_CM = (20.0, 80.0)
+BOX_HEIGHT_CM = (8.0, 60.0)
+BOX_DISTANCE_CM = (30.0, 150.0)
+WRIST_X_M = (0.25, 0.85)
+WRIST_Y_M = 0.60
+WRIST_Z_M = (0.02, 1.30)
+WRIST_TOLERANCE_M = 0.005
+# The arms must be tucked in before the torso goes down, so that they cannot
+# be driven into the floor or into the box: this far forward, at most.
+TUCKED_WRIST_X_M = 0.35
+DEFAULT_MAX_FRAME_AGE_S = 1.5
+DEFAULT_MAX_RUN_S = 600
 
 
 class Cancelled(Exception):
@@ -78,6 +94,7 @@ class Vision:
         self.lock = threading.Lock()
         self.frame = None
         self.topic = topic
+        self.ros2 = ros2
         self.node = None
         if topic:
             from rclpy.node import Node
@@ -107,6 +124,15 @@ class Vision:
                 return None
             time.sleep(0.05)
 
+    def close(self):
+        if self.node is not None:
+            try:
+                self.ros2.executor_core.remove_node(self.node)
+                self.node.destroy_node()
+            except Exception:
+                pass
+            self.node = None
+
 
 class CartonPickPlugin:
     def __init__(self, config, worker, gate, urdf, namespace, ros2, parts=None):
@@ -131,10 +157,14 @@ class CartonPickPlugin:
         self.max_forward_m = float(config.get('max_forward_m', 1.5))
         self.min_confidence = float(config.get('min_confidence', 0.6))
         self.vop_url = config.get('vop_url', 'http://127.0.0.1:15720/mcp')
+        self.max_frame_age_s = float(config.get('max_frame_age_s', DEFAULT_MAX_FRAME_AGE_S))
+        self.max_run_s = float(config.get('max_run_s', DEFAULT_MAX_RUN_S))
+        self.deadline = None
         self.camera_instance = config.get('camera_instance', 'carton_pick')
         self.owns_vision = 'vision' not in (parts or {})
         self.base_done = {}
         self.base_events = {}
+        self.grasp_lift = None
         parts = parts or {}
         if not parts.get('arm') and ArmControlPlugin is None:
             raise RuntimeError('arm_control_unavailable: the joint control card is not installed')
@@ -169,6 +199,11 @@ class CartonPickPlugin:
             self.camera.dispatch('stop', {'instance_id': self.camera_instance})
         except Exception:
             pass
+        if self.vision is not None:
+            try:
+                self.vision.close()
+            except Exception:
+                pass
         self.vision = None
         self.camera_topic = ''
 
@@ -185,13 +220,15 @@ class CartonPickPlugin:
             'info': ([], '读取卡片状态、标定参数和机器人尺寸是否已测量。'),
             'status': ([], '查询当前动作的进度和最近结果。'),
             'snapshot': ([], '读取双臂当前的关节角度，用于测量。'),
-            'pick': ([], '识别前方的纸箱，根据它的位置和大小决定动作：对准、降下机身、双臂夹住并抬起。'),
-            'place': ([], '把夹着的纸箱放到地面，手臂收回。'),
+            'pick': ([], '识别前方的纸箱，根据它的位置和大小决定动作：对准、降下机身、双臂夹住并抬起。会移动底盘、机身和双臂。'),
+            'place': ([], '把夹着的纸箱放到地面，手臂收回。会移动机身和双臂。'),
             'cancel': ([], '取消当前动作，机器人保持安全姿势。'),
             'stop': ([], '关闭卡片；不改变机器人姿势。')},
             {})
-        schema.update({'x-resource': 'carton_pick', 'x-is-dangerous': True,
-                       'x-completion': {'actions': ['pick', 'place'], 'timeout': 900}})
+        _motion_schema(schema, ('pick', 'place'))
+        schema.update({'x-resource': ['base', 'torso', 'arm_l', 'arm_r'], 'x-is-dangerous': True,
+                       'x-completion': {'actions': ['pick', 'place'], 'timeout': 660},
+                       'x-hooks': {'on_interrupt_motion': {'action': 'cancel'}, 'on_interrupt_all': {'action': 'cancel'}}})
         return tool('carton_pick', 'actuator', 'Y1 视觉抓取纸箱：自动识别、对准、夹起并确认夹稳，可放下或取消。', schema)
 
     def start(self):
@@ -210,6 +247,10 @@ class CartonPickPlugin:
             raise RuntimeError(error)
 
     def _safety_clear(self):
+        """Refuse unless the safety sources can be read and none reports e-stop or fault."""
+        self._check(self.cancelled.is_set() is False, '')
+        if self.deadline is not None:
+            self._check(time.monotonic() < self.deadline, 'run_timeout')
         safety = self.worker.call('estop.latest')
         safety = safety if isinstance(safety, dict) else {}
         sources = safety.get('sources')
@@ -218,9 +259,35 @@ class CartonPickPlugin:
             raise RuntimeError('estop_active')
         self._check(any(s.get('available') for s in sources), 'safety_status_unknown')
 
+    def _person_near(self, frame=None):
+        """Whether someone stands in front of the robot, close enough to be in the way."""
+        frame = frame or self.vision.latest(timeout_s=0.0)
+        if frame is None:
+            return False
+        for item in frame.get('objects') or []:
+            if (item.get('name') or '').lower() != 'person':
+                continue
+            left, top, right, bottom = item['bbox']
+            if bottom > 330 and 160 <= (left + right) / 2.0 <= 480:
+                return True
+        return False
+
+    def _area_clear(self):
+        """Before any motion: safety sources clean, and nobody in front of the robot."""
+        self._safety_clear()
+        frame = self._frame()
+        self._check(not self._person_near(frame), 'person_in_path')
+
     def _frame(self, after=None):
+        """A frame younger than `max_frame_age_s`, otherwise the camera or the detector is stale."""
+        self._check(self.vision is not None, 'vision_closed')
         frame = self.vision.latest(after=after)
         self._check(frame is not None, 'no_vision_frame')
+        try:
+            age = time.time() - float(frame.get('timestamp'))
+        except (TypeError, ValueError):
+            age = float('inf')
+        self._check(age <= self.max_frame_age_s, 'vision_frame_stale')
         return frame
 
     def _box(self, frame):
@@ -234,41 +301,52 @@ class CartonPickPlugin:
                 best = box
         return best
 
-    def _person_in_path(self, frame):
-        for item in frame.get('objects') or []:
-            if (item.get('name') or '').lower() != 'person':
-                continue
-            left, top, right, bottom = item['bbox']
-            if bottom > 330 and 160 <= (left + right) / 2.0 <= 480:
-                return True
-        return False
-
     def _distance_cm(self, bottom):
         return min(self.table, key=lambda row: abs(row[0] - bottom))[1]
 
     def _move(self, x, y):
-        frame = self._frame()
-        self._check(not self._person_in_path(frame), 'person_in_path')
-        self._safety_clear()
+        """One base move, watched while it runs.
+
+        Before it starts the area in front must be clear and the safety sources
+        clean. While it runs the same is watched about twice a second; at the
+        first sign of trouble the base is stopped and the whole action ends.
+        """
+        self._check(abs(x) <= MAX_STEP_FORWARD_M + 1e-9 and abs(y) <= MAX_STEP_SIDEWAYS_M + 1e-9, 'move_too_large')
         if x > 0:
-            self.forward_m += x
-            self._check(self.forward_m <= self.max_forward_m, 'forward_limit_exceeded')
-        before = frame['timestamp']
+            self._check(self.forward_m + x <= self.max_forward_m, 'forward_limit_exceeded')
+        before = self._frame()['timestamp']
+        self._area_clear()
         reply = self.base.dispatch('move_relative', {'x': x, 'y': y, 'yaw': 0, 'speed': 'low', 'confirm_motion': True})
         self._check(reply.get('state') != 'error', str(reply.get('error')))
+        if x > 0:
+            self.forward_m += x
         ident = reply.get('action_id')
         event = threading.Event()
         with self.lock:
             # Register first, then look: a fast move may have reported already.
             self.base_events[ident] = event
             done = self.base_done.get(ident)
-        if done is None:
-            self._check(event.wait(130), 'base_move_timeout')
-            done = self.base_done.get(ident, ('error', {}))
+        limit = time.monotonic() + 130
+        try:
+            while done is None:
+                self._check(event.wait(0.5) or time.monotonic() < limit, 'base_move_timeout')
+                done = self.base_done.get(ident)
+                if done is None:
+                    self._safety_clear()
+                    self._check(not self._person_near(), 'person_in_path')
+        except BaseException:
+            self._stop_base()
+            raise
         status, result = done
         self._check(status == 'completed', 'base_move_failed:' + str(result.get('error')))
         self._check(self._frame(after=before) is not None, 'no_vision_frame')
         self._log('move', x=x, y=y)
+
+    def _stop_base(self):
+        try:
+            self.base.dispatch('stop_move', {})
+        except Exception:
+            pass
 
     def _current_deg(self):
         info = self.arm.dispatch('info', {})
@@ -278,22 +356,53 @@ class CartonPickPlugin:
                 {field: current.get('r_' + field) for field in ARM_JOINT_FIELDS})
 
     def _wait_arm(self):
+        """Wait for one arm move, stopping it if e-stop, a fault or a timeout comes in between."""
         deadline = time.monotonic() + 320
-        while time.monotonic() < deadline:
-            status = self.arm.dispatch('action_status', {})
-            if status.get('state') in TERMINAL:
-                self._check(status['state'] == 'succeeded', 'arm_failed:' + status['state'])
-                return
-            time.sleep(0.5)
+        try:
+            while time.monotonic() < deadline:
+                self._safety_clear()
+                status = self.arm.dispatch('action_status', {})
+                if status.get('state') in TERMINAL:
+                    self._check(status['state'] == 'succeeded', 'arm_failed:' + status['state'])
+                    return
+                time.sleep(0.5)
+        except Cancelled:
+            raise
+        except BaseException:
+            self._stop_arm()
+            raise
         raise RuntimeError('arm_timeout')
 
-    def _move_joints(self, left_raw, right_raw):
-        """Step both arms towards raw URDF joint values, at most 30 degrees per move."""
+    def _stop_arm(self):
+        try:
+            self.arm.dispatch('cancel', {})
+        except Exception:
+            pass
+
+    def _wrists_now(self):
+        """Where both wrists are, from the joints the arms report now."""
+        lift = self.lift.dispatch('info', {}).get('position')
+        self._check(isinstance(lift, (int, float)), 'lift_position_unavailable')
+        left_now, right_now = self._current_deg()
+        left = self.left_model.position(
+            symmetric_deg_to_left_raw([left_now[field] for field in ARM_JOINT_FIELDS]), lift)
+        right = self.right_model.position(
+            symmetric_deg_to_right_raw([right_now[field] for field in ARM_JOINT_FIELDS], self.signs), lift)
+        return left, right
+
+    def _move_joints(self, left_raw, right_raw, targets=None):
+        """Step both arms towards raw URDF joint values, at most 30 degrees per move.
+
+        With `targets` (where both wrists have to end up) the arms are stepped
+        until the wrists really are there, within WRIST_TOLERANCE_M: a joint
+        that is a degree off can put the wrist centimetres away from the box.
+        """
         left_target = dict(zip(ARM_JOINT_FIELDS, left_raw_to_symmetric_deg(left_raw)))
         right_target = dict(zip(ARM_JOINT_FIELDS, right_raw_to_symmetric_deg(right_raw, self.signs)))
         self._log('arm_target', left=[round(v, 1) for v in left_target.values()],
                   right=[round(v, 1) for v in right_target.values()])
         for _ in range(MAX_STEPS_PER_TARGET):
+            self._area_clear()
             left_now, right_now = self._current_deg()
             step = {}
             for prefix, target, now in (('l_', left_target, left_now), ('r_', right_target, right_now)):
@@ -302,31 +411,54 @@ class CartonPickPlugin:
                     if abs(delta) > JOINT_TOLERANCE_DEG:
                         step[prefix + field] = round(now[field] + max(-30.0 + STEP_MARGIN_DEG, min(30.0 - STEP_MARGIN_DEG, delta)), 2)
             if not step:
-                return
+                break
             reply = self.arm.dispatch('move_separate', {**step, 'confirm_motion': True})
             self._check(reply.get('state') != 'error', str(reply.get('error')))
             self._wait_arm()
-        raise RuntimeError('joints_not_reached')
+        if targets is not None:
+            for wrist, target in zip(self._wrists_now(), targets):
+                self._check(all(abs(a - b) <= WRIST_TOLERANCE_M for a, b in zip(wrist, target)), 'wrist_target_not_reached')
+        else:
+            left_now, right_now = self._current_deg()
+            for target, now in ((left_target, left_now), (right_target, right_now)):
+                self._check(all(abs(target[field] - now[field]) <= JOINT_TOLERANCE_DEG for field in ARM_JOINT_FIELDS),
+                            'joints_not_reached')
 
     def _lift(self, position):
         self._log('lift', position_m=position)
         reply = self.lift.dispatch('set_position', {'position_m': position, 'confirm_motion': True})
         self._check(reply.get('state') != 'error', str(reply.get('error')))
         deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            status = self.lift.dispatch('action_status', {})
-            if status.get('state') == 'idle':
-                outcome = (status.get('latest') or {}).get('status')
-                self._check(outcome == 'completed', 'lift_failed:' + str(outcome))
-                return
-            time.sleep(0.2)
+        try:
+            while time.monotonic() < deadline:
+                self._safety_clear()
+                status = self.lift.dispatch('action_status', {})
+                if status.get('state') == 'idle':
+                    outcome = (status.get('latest') or {}).get('status')
+                    self._check(outcome == 'completed', 'lift_failed:' + str(outcome))
+                    return
+                time.sleep(0.2)
+        except Cancelled:
+            raise
+        except BaseException:
+            try:
+                self.lift.dispatch('stop', {})
+            except Exception:
+                pass
+            raise
         raise RuntimeError('lift_timeout')
 
     def _measure(self):
         box = self._box(self._frame())
         self._check(box is not None, 'no_box')
         self.last_box = box
-        return box_geometry(box, self._distance_cm(box['bottom']), self.robot['cm_per_pixel'])
+        geometry = box_geometry(box, self._distance_cm(box['bottom']), self.robot['cm_per_pixel'])
+        # A misdetection must not turn into a wild motion: only a box of a
+        # plausible size, within reach, is ever approached.
+        self._check(BOX_WIDTH_CM[0] <= geometry['width_cm'] <= BOX_WIDTH_CM[1], 'box_width_unreasonable')
+        self._check(BOX_HEIGHT_CM[0] <= geometry['height_cm'] <= BOX_HEIGHT_CM[1], 'box_height_unreasonable')
+        self._check(BOX_DISTANCE_CM[0] <= geometry['distance_cm'] <= BOX_DISTANCE_CM[1], 'box_distance_unreasonable')
+        return geometry
 
     def _align(self, robot):
         """Move the base until the box is level with the robot at grasp distance."""
@@ -347,9 +479,17 @@ class CartonPickPlugin:
         if targets is None:
             raise RuntimeError('box_too_wide')
         targets = tuple((x, y, z + height_offset_m) for x, y, z in targets)
+        for x, y, z in targets:
+            self._check(WRIST_X_M[0] <= x <= WRIST_X_M[1] and abs(y) <= WRIST_Y_M and WRIST_Z_M[0] <= z <= WRIST_Z_M[1],
+                        'wrist_target_out_of_bounds')
+        self._area_clear()
         left = self.left_model.inverse(targets[0], lift)
         right = self.right_model.inverse(targets[1], lift)
         self._check(left is not None and right is not None, 'wrists_out_of_reach')
+        # The solution must really put the wrists there, within a centimetre.
+        for model, solution, target in ((self.left_model, left, targets[0]), (self.right_model, right, targets[1])):
+            reached = model.position(solution, lift)
+            self._check(all(abs(a - b) <= 0.01 for a, b in zip(reached, target)), 'wrist_target_out_of_reach')
         return left, right, targets
 
     def _lift_to(self, position):
@@ -376,11 +516,33 @@ class CartonPickPlugin:
         self._log('grasp_check', grasped=grasped)
         return grasped
 
+    def _wrist_x(self):
+        """How far forward the wrists are, from the joints the arms are in now."""
+        left_now, right_now = self._current_deg()
+        lift = self.lift.dispatch('info', {}).get('position')
+        self._check(isinstance(lift, (int, float)), 'lift_position_unavailable')
+        left = self.left_model.position(symmetric_deg_to_left_raw([left_now[field] for field in ARM_JOINT_FIELDS]), lift)
+        right = self.right_model.position(
+            symmetric_deg_to_right_raw([right_now[field] for field in ARM_JOINT_FIELDS], self.signs), lift)
+        return max(left[0], right[0])
+
+    def _tuck_arms(self):
+        """Fold the arms in when they reach out, and make sure they really are in."""
+        if self._wrist_x() <= TUCKED_WRIST_X_M:
+            return
+        self._area_clear()
+        self._log('arms_home')
+        reply = self.arm.dispatch('home', {'confirm_motion': True})
+        self._check(reply.get('state') != 'error', str(reply.get('error')))
+        self._wait_arm()
+        self._check(self._wrist_x() <= TUCKED_WRIST_X_M, 'arms_not_tucked')
+
     def _pick(self):
         self._check(self.robot.get('measured') is True and all(k in self.robot for k in ROBOT_DIMENSIONS),
                     'robot_dimensions_not_measured')
+        self.deadline = time.monotonic() + self.max_run_s
         position = self.lift.dispatch('info', {}).get('position')
-        self._check(position is not None, 'lift_position_unavailable')
+        self._check(isinstance(position, (int, float)), 'lift_position_unavailable')
         self.initial_lift = position
         started = self.arm.dispatch('start', {})
         self._check(started.get('state') == 'ready', str(started.get('error')))
@@ -388,14 +550,20 @@ class CartonPickPlugin:
         left_now, right_now = self._current_deg()
         self.home_left = symmetric_deg_to_left_raw([left_now[field] for field in ARM_JOINT_FIELDS])
         self.home_right = symmetric_deg_to_right_raw([right_now[field] for field in ARM_JOINT_FIELDS], self.signs)
-        self._safety_clear()
+        self._area_clear()
         self._measure()
         for attempt, distance in enumerate([self.robot['grasp_distance_cm']] + self.retry_cm):
             robot = {**self.robot, 'grasp_distance_cm': distance}
             geometry = self._align(robot)
+            # The arms are tucked in before the torso moves, so that a torso
+            # going down cannot drive them into anything.
+            self._tuck_arms()
             self._lift_to(lift_target(geometry, robot) or self._fail('lift_out_of_range'))
-            self._move_joints(*self._grasp(robot, self.lift_position, APPROACH_ABOVE_M)[:2])
-            self._move_joints(*self._grasp(robot, self.lift_position)[:2])
+            self.grasp_lift = self.lift_position
+            above = self._grasp(robot, self.lift_position, APPROACH_ABOVE_M)
+            self._move_joints(above[0], above[1], above[2])
+            grasp = self._grasp(robot, self.lift_position)
+            self._move_joints(grasp[0], grasp[1], grasp[2])
             self._log('grasp', **geometry)
             self._lift_to(self.initial_lift)
             if self._verify_grasp():
@@ -411,10 +579,14 @@ class CartonPickPlugin:
         self._move_joints(self.home_left, self.home_right)
 
     def _place(self):
-        self._check(self.initial_lift is not None, 'nothing_held')
-        self._lift(self.lift_m)
+        """Set the box down: the torso returns to the height it grasped at, then the arms open."""
+        self._check(self.grasp_lift is not None, 'nothing_held')
+        self.deadline = time.monotonic() + self.max_run_s
+        self._area_clear()
+        self._lift(self.grasp_lift)
         self._retract()
         self._lift(self.initial_lift)
+        self.grasp_lift = None
         return {'result': 'placed'}
 
     def _safe_stop(self):
@@ -493,8 +665,10 @@ class CartonPickPlugin:
             self.cancelled.set()
             self._safe_stop()
             return {'state': 'cancelling', 'action_id': active}
-        if action == 'pick':
-            return self._begin(self._pick)
-        if action == 'place':
-            return self._begin(self._place)
+        if action in ('pick', 'place'):
+            try:
+                _require_confirmation(args if isinstance(args, dict) else {})
+            except ValueError as exc:
+                return {'state': 'error', 'error': str(exc)}
+            return self._begin(self._pick if action == 'pick' else self._place)
         return {'state': 'error', 'error': 'unknown_action:' + action}

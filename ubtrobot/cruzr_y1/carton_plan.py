@@ -32,18 +32,24 @@ def box_geometry(box, distance_cm, cm_per_pixel):
             'height_cm': round(box['height'] * cm_per_pixel, 1)}
 
 
-def base_moves(geometry, robot):
-    """Base motion in metres that brings the robot level with the box at grasp distance.
+# One base move is kept small, so that a wrong measurement or a wrong sign
+# costs one short move and not a drive across the room.
+MAX_STEP_FORWARD_M = 0.20
+MAX_STEP_SIDEWAYS_M = 0.30
 
-    Two moves, in order: sideways first so the box stays in view, then forward.
+
+def base_moves(geometry, robot):
+    """Base moves in metres that bring the robot level with the box at grasp distance.
+
+    Sideways first, so the box stays in view, then forward; each one capped.
     """
-    sideways = -geometry['offset_cm'] / 100.0 / robot['sideways_scale']
-    forward = (geometry['distance_cm'] - robot['grasp_distance_cm']) / 100.0 / robot['forward_scale']
     moves = []
-    if abs(sideways) > robot['min_move_m']:
-        moves.append((0.0, round(sideways, 2)))
-    if abs(forward) > robot['min_move_m']:
-        moves.append((round(forward, 2), 0.0))
+    if abs(geometry['offset_cm']) > robot['align_tolerance_cm']:
+        sideways = -geometry['offset_cm'] / 100.0 / robot['sideways_scale']
+        moves.append((0.0, round(max(-MAX_STEP_SIDEWAYS_M, min(MAX_STEP_SIDEWAYS_M, sideways)), 2)))
+    if abs(geometry['distance_cm'] - robot['grasp_distance_cm']) > robot['align_tolerance_cm']:
+        forward = (geometry['distance_cm'] - robot['grasp_distance_cm']) / 100.0 / robot['forward_scale']
+        moves.append((round(max(-MAX_STEP_FORWARD_M, min(MAX_STEP_FORWARD_M, forward)), 2), 0.0))
     return moves
 
 
