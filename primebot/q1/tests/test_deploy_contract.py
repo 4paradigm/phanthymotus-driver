@@ -27,6 +27,13 @@ class DeployContract(unittest.TestCase):
             device, = service["devices"]
             self.assertTrue(device.endswith(":/dev/q1-camera:rw"))
 
+    def test_pulse_override_requires_socket_directory_and_sink(self):
+        import yaml
+
+        service = yaml.safe_load((HERE / "deploy/compose.pulse.yaml").read_text())["services"]["primebot-q1"]
+        self.assertIn("${Q1_PULSE_DIR:?", service["volumes"][0])
+        self.assertIn("${Q1_PULSE_PLAYBACK_SINK:?", service["environment"]["Q1_PULSE_PLAYBACK_SINK"])
+
     def test_dashboard_fragment(self):
         self.check((HERE / 'deploy' / 'service.yml').read_text())
 

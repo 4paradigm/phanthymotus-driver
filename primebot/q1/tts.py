@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from acp import PipeAction
 from common.vendor_runtime import action_schema, tool
+from volume_rpc import failure, volume_payload
 
 SERVICES = {"speak": "PlayTts", "get_volume": "GetVolume", "set_volume": "SetVolume",
             "interrupt": "StopTtsTraceId"}
@@ -22,16 +23,14 @@ STOPPING = ("interrupt", "interrupt_all")
 FIRMWARE_TRACE = re.compile(r"(q1-tts-[0-9a-f]{32})_[A-Za-z0-9]+")
 
 
-def failure(code, message, uncertain=False, **extra):
-    return {"ret": 1, "error": code, "message": message, "execution_uncertain": uncertain, **extra}
-
-
 class SpeechAction(PipeAction):
     """A sentence accepted by the firmware, awaiting its terminal status."""
 
 
 def request_payload(action, args):
     """Validate the public arguments of *action*; return the IPC payload."""
+    if action in ("get_volume", "set_volume"):
+        return volume_payload(action, args)
     if not isinstance(args, dict):
         raise ValueError("arguments must be an object")
     if action == "speak":
@@ -41,11 +40,6 @@ def request_payload(action, args):
         if type(interrupt) is not bool:
             raise ValueError("interrupt must be boolean")
         return {"text": text, "interrupt": interrupt}
-    if action == "set_volume":
-        volume = args.get("volume")
-        if type(volume) is not int or not 0 <= volume <= 100:
-            raise ValueError("volume must be an integer between 0 and 100")
-        return {"volume": volume}
     if action == "interrupt":
         trace = args.get("trace_id")
         if not isinstance(trace, str) or not trace.strip() or len(trace) > 128:

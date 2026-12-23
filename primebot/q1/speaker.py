@@ -466,11 +466,12 @@ class SpeakerCard:
     def _info(self):
         stream = self.stream
         live = stream.blocks if stream and stream.live else None
-        state = "idle"
-        if stream is not None:
+        if stream is None:
+            state = "idle"  # Stopping detaches PCM even while native speech still owns the output.
+        elif self.speech_traces:
+            state = "paused"
+        else:
             state = "running" if stream.thread.is_alive() else "error"
-            if self.speech_traces:
-                state = "paused"
         return {
             "state": state,
             "live": bool(stream and stream.live),

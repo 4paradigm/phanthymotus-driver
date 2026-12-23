@@ -342,6 +342,19 @@ class SpeakerTest(unittest.TestCase):
             SpeakerCard(Mock(), Mock(), config, mic_server="tcp:mic")._open_output(False)
             playback.assert_called_with("board", 2, server="unix:/old", live=False)
 
+    def test_volume_works_without_importing_the_native_speech_card(self):
+        link = Mock()
+        link.request.return_value = {"ret": 0, "volume": 32}
+        with patch.dict(sys.modules, {"tts": None}), patch.dict(os.environ, {}, clear=True):
+            sys.modules.pop("volume_rpc", None)
+            from volume_rpc import RobotVolume
+
+            volume = RobotVolume(link, 2)
+            self.assertEqual(volume.call("set_volume", {"volume": 32}), link.request.return_value)
+            with self.assertRaises(ValueError):
+                volume.call("set_volume", {"volume": False})
+            link.request.assert_called_once_with("tts", ("set_volume", {"volume": 32}), 2)
+
     def test_volume_uses_shared_tts_services_and_checks_mismatched_readback(self):
         from tts import TtsSession
 
@@ -480,7 +493,14 @@ class SpeakerTest(unittest.TestCase):
         link.request.return_value = {"ret": 1, "execution_uncertain": True}
         action = speech.dispatch("speak", {"text": "two"})["action_id"]
         self.assertEqual(card.dispatch("info", {})["state"], "paused")
-        card.stop()
+        card.topic = "/test/mic"
+        stopped = card.dispatch("stop", {})
+        self.assertEqual(stopped["state"], "idle")
+        self.assertEqual(stopped["topic_in"], [])
+        self.assertFalse(stopped["output_open"])
+        self.assertEqual(card.dispatch("info", {})["state"], "idle")
+        self.assertIn(action, card.speech_traces)
+        self.assertEqual(card.dispatch("start", {"input_topic": "/test/mic"})["state"], "error")
         # No writer remains, so EOF must also release ownership.
         with patch("acp.acp_notify"), patch("acp.Thread", side_effect=RuntimeError):
             speech.response_sent(action)

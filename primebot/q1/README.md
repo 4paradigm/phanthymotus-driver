@@ -536,6 +536,7 @@ board's audio user to identify the speaker. Apply the optional
 [Pulse override](deploy/compose.pulse.yaml) to the host's existing Compose
 project. Set `Q1_PULSE_DIR` to the directory containing the audio user's
 `native` socket and `Q1_PULSE_PLAYBACK_SINK` to the selected sink name.
+Compose rejects the override if either value is empty or missing.
 The override mounts the socket directory and defaults `Q1_SPEAKER_PULSE_SERVER`
 to `unix:/run/q1-pulse/native`. The container needs permission to connect to that socket.
 
@@ -552,7 +553,8 @@ Playback and `pactl` use the first configured server in this order:
 Set the playback server explicitly when recording and playback use different
 hosts. Playback settings do not enable recording. To record from the same
 mounted socket, set `Q1_MIC_PULSE_SERVER=unix:/run/q1-pulse/native` as well.
-Board-local playback uses `libpulse0` and volume control uses `pactl` from
+Volume changes affect all streams on the selected sink and persist after
+the speaker stops. Board-local playback uses `libpulse0` and volume control uses `pactl` from
 `pulseaudio-utils`.
 
 ## Photos and video with `vision_capture`

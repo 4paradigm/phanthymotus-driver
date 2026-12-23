@@ -5,7 +5,21 @@ import os
 from subprocess import CalledProcessError, TimeoutExpired, run
 from threading import Lock
 
-import tts
+
+def failure(code, message, uncertain=False, **extra):
+    return {"ret": 1, "error": code, "message": message, "execution_uncertain": uncertain, **extra}
+
+
+def volume_payload(action, args):
+    """Shared argument contract for Q1 speaker and native speech volume."""
+    if not isinstance(args, dict):
+        raise ValueError("arguments must be an object")
+    if action == "get_volume":
+        return {}
+    volume = args.get("volume")
+    if type(volume) is not int or not 0 <= volume <= 100:
+        raise ValueError("volume must be an integer between 0 and 100")
+    return {"volume": volume}
 
 
 class SpeakerError(Exception):
@@ -20,9 +34,9 @@ class RobotVolume:
         self.lock = Lock()
 
     def call(self, action, args):
-        payload = tts.request_payload(action, args)
+        payload = volume_payload(action, args)
         if not self.lock.acquire(blocking=False):
-            return tts.failure("busy", "音量接口正在处理上一次请求")
+            return failure("busy", "音量接口正在处理上一次请求")
         try:
             if self.pulse_sink:
                 return {"ret": 0, "volume": self._call_pulse(payload.get("volume"))}
@@ -30,15 +44,15 @@ class RobotVolume:
             reply = self.link.request("tts", (action, payload), self.timeout)
             if "ret" not in reply:
                 state = reply.get("state", "invalid_response")
-                return tts.failure(state, reply.get("message") or "Q1 音量服务未返回结果", state == "unknown")
+                return failure(state, reply.get("message") or "Q1 音量服务未返回结果", state == "unknown")
             if reply["ret"] != 0:
                 return reply
             volume = reply.get("volume")
             if type(volume) is not int or not 0 <= volume <= 100:
-                return tts.failure("invalid_response", "Q1 音量服务返回了无效音量", action == "set_volume")
+                return failure("invalid_response", "Q1 音量服务返回了无效音量", action == "set_volume")
             return reply
         except (SpeakerError, OSError, RuntimeError, ValueError) as exc:
-            return tts.failure("volume_error", str(exc), action == "set_volume")
+            return failure("volume_error", str(exc), action == "set_volume")
         finally:
             self.lock.release()
 
