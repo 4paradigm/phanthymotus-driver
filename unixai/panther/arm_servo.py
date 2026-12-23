@@ -171,6 +171,8 @@ class ArmServoPlugin:
                      "idle" if self._process is None else "paused" if self._paused else
                      "running" if self._target is not None else "ready")
             return {"state": state, "side": self._side, "dry_run": self._dry_run,
+                    "input": self._input if self._process is not None else None,
+                    "paused": self._process is not None and self._paused,
                     "input_topic": self._input, "limits_verified": verified,
                     "control_interface": self._descriptor(limits), "output_target_hz": OUTPUT_HZ,
                     "max_speed_deg_s": math.degrees(self._speed), "max_accel_rad_s2": self._accel,

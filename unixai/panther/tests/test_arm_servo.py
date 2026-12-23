@@ -504,6 +504,29 @@ def test_explicit_commands_pause_only_on_conflicting_ownership(rig):
     assert "arm_control" in card.dispatch("resume", {})["error"]
 
 
+@pytest.mark.parametrize("args,topic", [
+    ({}, "/actucore/vla/cmd"),
+    ({"input_topic": "/test/vla/cmd"}, "/test/vla/cmd"),
+])
+def test_info_reports_bound_input_and_pause_state_for_core(rig, args, topic):
+    card = rig.card
+
+    def check(state, bound, paused):
+        info = card.info()
+        assert info["state"] == state
+        assert info["input"] == bound
+        assert info["paused"] is paused
+        return info
+
+    check("idle", None, False)
+    card.dispatch("start", args)
+    assert check("ready", topic, False)["input_topic"] == topic
+    card.dispatch("pause", {})
+    check("paused", topic, True)
+    card.dispatch("stop", {})
+    assert check("idle", None, False)["input_topic"] == topic
+
+
 @pytest.mark.parametrize("topic", [None, ""])
 def test_blank_input_uses_default_vla_topic(rig, topic):
     result = rig.card.dispatch("start", {"input_topic": topic})
