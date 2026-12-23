@@ -103,6 +103,7 @@ class Card:
         if self.executor:
             actions.update(execute=(list(FIELDS)+['accepted_ms','confirm_motion'],
                                     '执行经过现场确认的轨迹。先 preview，并核对建议时长。'),
+                           execution_readiness=([], '只读查询执行许可、工作空间、连接和控制器状态'),
                            execution_status=([], '查询轨迹执行进度及反馈'),
                            cancel_execution=([], '请求停止轨迹任务，查询状态确认'))
             props.update(accepted_ms={'type':'integer','minimum':1},
@@ -131,7 +132,8 @@ class Card:
                        for k,v in args.items()):
                     raise ValueError('invalid_parameters')
                 return dict(result,**self.executor.launch(args,accepted,confirm))
-            if action not in ('get_status','preview'):
+            if action not in ('get_status','preview','execution_readiness') or (
+                    action=='execution_readiness' and (not self.executor or args)):
                 raise ValueError('motion_or_unknown_action_denied')
             if any(k not in FIELDS or type(v)!=int or not FIELDS[k][1]<=v<=FIELDS[k][2]
                    for k,v in args.items()):
@@ -142,12 +144,29 @@ class Card:
             except ValueError:
                 raise ValueError('invalid_feedback') from None
             result.update({k:s.get(k) for k in ('connected','fresh','can_interface','feedback_time',
-                                               'joints_deg','busy','motion_enabled','control_mode','enabled','faults')})
+                                               'joints_deg','joint_limits_deg','busy','motion_enabled',
+                                               'control_mode','enabled','faults')})
+            if self.executor and action in ('get_status','preview','execution_readiness'):
+                readiness = self.executor.readiness(s)
+                result.update(readiness)
+                if action=='execution_readiness':
+                    return dict(result,state='preflight_ready' if readiness['execution_ready'] else 'blocked')
             q, limits = validate(s,self.binding)
             if action == 'get_status':
-                return dict(result,state='feedback_available')
+                return dict(result,state='feedback_available',
+                            modeled_xyz_mm=list(arm.tip(arm.fk(q)[-1])))
             path, gap = preview(q,limits,**args)
-            _, timing = servo_adapter.schedule(path)
+            frames, timing = servo_adapter.schedule(path)
+            if self.executor:
+                try:
+                    self.executor.check_path(frames)
+                    result['workcell_preview']='passed'
+                except ValueError as exc:
+                    result['workcell_preview']='blocked'
+                    blockers = result['execution_blockers']
+                    if str(exc) not in blockers:
+                        blockers.append(str(exc))
+                    result['execution_ready']=False
             return dict(result,state='preview_only',plane='base_XZ',samples=len(path),
                         offline_servo_timing=timing,
                         duration_ms=path[-1]['ms'], min_self_gap_mm=gap,

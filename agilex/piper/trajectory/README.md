@@ -2,14 +2,21 @@
 
 This plugin reuses the existing PiPER runtime's passive monitor snapshot and
 the upstream URDF. Enable `trajectory.enabled` in the PiPER driver configuration
-to expose `piper_trajectory`. Set `trajectory.right_can_interface` only after
-identifying the physical right arm on site.
+to expose `piper_trajectory`. The current Shanghai test configuration binds the
+right arm to `can_b` in both `can_interface` and `trajectory.right_can_interface`.
+The robot-specific binding must be reviewed before general deployment.
 
 The `get_status` action checks the current feedback and `preview` computes
 an XZ-plane figure eight relative to the measured starting pose. Preview
 reports sampled joint angles and a proposed servo duration. The virtual TCP
 and sampled capsule collision model require physical calibration and additional
 validation before motion.
+
+Use `execution_readiness` for an explicit list of current blockers.
+`get_status` also reports joint limits and the modeled XYZ position when
+feedback is valid. `preview` checks the full resampled command sequence against
+the configured workcell and reports the result without submitting commands.
+A ready preflight is only a software check of feedback and the static model.
 
 The execution path is opt-in through `trajectory.execution_enabled` and
 the existing driver motion permission. It uses the shared runtime operation

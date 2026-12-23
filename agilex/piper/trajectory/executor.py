@@ -66,6 +66,45 @@ class Executor:
         with self.lock:
             return dict(self.task)
 
+    def readiness(self, snapshot):
+        """Report all current blockers without connecting or submitting commands."""
+        blockers = []
+        if self.config.get('execution_enabled') is not True:
+            blockers.append('trajectory_execution_disabled')
+        if snapshot.get('motion_enabled') is not True:
+            blockers.append('driver_motion_disabled')
+        guard = None
+        try:
+            guard = Workcell(self.config)
+        except ValueError as exc:
+            blockers.append(str(exc))
+        try:
+            q,bounds = self.validator(snapshot, self.config.get('right_can_interface',''))
+            if any(not low<=v<=high for v,(low,high) in zip(map(math.degrees,q),bounds)):
+                blockers.append('joint_limit')
+            if guard is not None:
+                guard.check(q)
+        except (ValueError, TypeError, AttributeError) as exc:
+            blockers.append(str(exc))
+        if snapshot.get('connected') is True and snapshot.get('fresh') is True:
+            mode = snapshot.get('control_mode')
+            if not isinstance(mode, str) or not mode.startswith('CAN_CTRL'):
+                blockers.append('controller_not_in_can_mode')
+            enabled = snapshot.get('enabled')
+            if not isinstance(enabled, (list,tuple)) or len(enabled) != 6 or not all(x is True for x in enabled):
+                blockers.append('motors_not_ready')
+            faults = snapshot.get('faults') or {}
+            if not isinstance(faults, dict) or not str(faults.get('teach_status','')).startswith(
+                    ('DISABLED','STOP_RECORDING','TERMINATE_EXECUTION')):
+                blockers.append('teaching_state_not_ready')
+        return {'execution_ready': not blockers, 'execution_blockers': blockers}
+
+    def check_path(self, frames):
+        """Validate resampled targets using the configured static workcell."""
+        guard = Workcell(self.config)
+        for target in frames:
+            guard.check(target)
+
     def update(self, **fields):
         with self.lock:
             self.task.update(fields)

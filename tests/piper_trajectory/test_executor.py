@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from agilex.piper.trajectory import card, executor, servo_adapter
+from .test_card import feedback
 
 
 class Runtime:
@@ -150,3 +151,44 @@ class ExecutorTests(unittest.TestCase):
         result=self.run_task()
         self.assertEqual(result['reason'],'trajectory_feedback_stale')
         self.assertFalse(self.runtime.calls)
+
+    def test_readiness_lists_all_static_and_live_blockers(self):
+        self.config.update(execution_enabled=False, workspace_mm=None)
+        snapshot = feedback()
+        snapshot.update(connected=False, fresh=False, can_interface='can_b')
+        self.runner.validator = card.validate
+        c = card.Card('test', lambda: snapshot, self.runner)
+        result = c.dispatch('execution_readiness', {})
+        self.assertEqual(result['state'], 'blocked')
+        self.assertEqual(set(result['execution_blockers']),
+                         {'trajectory_execution_disabled','driver_motion_disabled',
+                          'workcell_unconfigured','driver_disconnected'})
+        self.assertFalse(result['motion_output'])
+        self.assertEqual(self.runtime.calls, [])
+
+    def test_readiness_does_not_start_motion(self):
+        snapshot = feedback()
+        snapshot.update(can_interface='test', motion_enabled=True,
+                        control_mode='CAN_CTRL(0x1)', enabled=[True]*6)
+        snapshot['faults']['teach_status']='DISABLED(0x0)'
+        self.runner.validator = card.validate
+        c = card.Card('test', lambda: snapshot, self.runner)
+        result = c.dispatch('execution_readiness', {})
+        self.assertEqual(result['state'], 'preflight_ready', result)
+        self.assertTrue(result['execution_ready'])
+        self.assertFalse(result['executed'])
+        self.assertEqual(self.runtime.calls, [])
+
+    def test_preview_checks_configured_obstacles(self):
+        self.config['obstacles_mm']=[[[-1000,-1000,-1000],[1000,1000,1000]]]
+        snapshot = feedback()
+        snapshot.update(can_interface='test',motion_enabled=True,
+                        control_mode='CAN_CTRL(0x1)',enabled=[True]*6)
+        snapshot['faults']['teach_status']='DISABLED(0x0)'
+        self.runner.validator = card.validate
+        c = card.Card('test',lambda:snapshot,self.runner)
+        result = c.dispatch('preview', {'width_mm':10,'height_mm':10,'duration_s':10})
+        self.assertEqual(result['state'],'preview_only',result)
+        self.assertEqual(result['workcell_preview'],'blocked')
+        self.assertIn('workcell_obstacle',result['execution_blockers'])
+        self.assertFalse(result['execution_ready'])
