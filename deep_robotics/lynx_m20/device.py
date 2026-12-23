@@ -893,9 +893,10 @@ def build_plugins(config, namespace, ros2):
                 gas_cfg = gas_config(config)
                 if gas_cfg["enabled"] is True:
                     gas = GasSensorPlugin(nodes, gas_cfg, namespace)
-                    plugins.append(gas)
                     gas.prepare_publisher()
-            except (ImportError, SyntaxError, OSError, RuntimeError, ValueError, TypeError) as exc:
+                    plugins.append(gas)
+            except Exception as exc:
+                # Isolate the optional payload, never shared bridge startup.
                 logging.getLogger(__name__).warning(
                     "Skipping gas_sensor during registration (%s)", type(exc).__name__
                 )

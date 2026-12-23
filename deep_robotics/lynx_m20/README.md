@@ -99,11 +99,11 @@ before setting `M20_GAS_RELAY_EXCLUSIVE=true` in the host's persistent
 `/opt/phanthy-motus/.env`. Without that authorization, the registered card
 accepts start as `ready` without opening a socket. This is a deliberate exception
 to the usual sensor `running` response: only an authorized receiver can run.
-The status frame and `info` both
-report `ready` with the authorization reason, unavailable readings and
-`fresh=false`. Stopping clears the reason in the final `idle` frame. A missing publisher or
-failed status publication fails start. A missing gas module is logged and
-skipped without disabling other cards.
+The start response, status frame and `info` report `ready` with the same
+explanation in `error`, unavailable readings and `fresh=false`. Stopping clears
+that explanation in the final `idle` frame. An unavailable publisher or failed
+status publication fails start. A module or constructor failure skips only this
+card. Shared bridge startup errors still fail the driver.
 
 The observed relay supplies decimal `value` in the stated engineering unit.
 Treat `magnification` as metadata and do not rescale the value again. The
@@ -128,13 +128,13 @@ rate-limited recovery default, not a vendor timing guarantee. Non-transient
 socket errors terminate the worker, clear readings and fail closed. An initial
 registration failure persists in info and is published as an error until stop
 or a new start. A DDS publication failure invalidates readings but keeps
-the same receiver for
-the next sample or invalidation retry. After a fatal socket error, retry the
-system lifecycle start or restart the driver through the official deployment
-workflow if recovery is needed. `stop` releases the local worker and socket
-without destroying the shared DDS Bridge; it does not guarantee vendor-side
-unregistration. Start after stop/disconnect opens a new receiver and waits for
-a new sample.
+the same receiver for the next sample or invalidation retry. A failed final
+publication preserves the disconnect reason in `info`. After a fatal socket
+error, retry the system lifecycle start or restart the driver through the
+official deployment workflow if recovery is needed. `stop` releases the local
+worker and socket without destroying the shared DDS Bridge. Vendor-side
+unregistration is not guaranteed. Start after stop/disconnect opens a new
+receiver and waits for a new sample.
 
 ## Battery
 

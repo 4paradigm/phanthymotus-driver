@@ -115,7 +115,7 @@ class GasSensorPlugin:
                 from std_msgs.msg import String
 
                 self.publisher = self.nodes.core.create_publisher(String, self.topic, 10)
-            except (ImportError, OSError, RuntimeError, ValueError, TypeError) as exc:
+            except Exception as exc:
                 self._clear_sample("gas publisher unavailable")
                 logging.getLogger(__name__).warning(
                     "gas_sensor registered without a publisher (%s); start will report error",
@@ -176,12 +176,13 @@ class GasSensorPlugin:
         try:
             self._publish()
         except Exception:
-            self._clear_sample("gas telemetry publication failed")
+            with self.lock:
+                self._clear_sample(self.error or "gas telemetry publication failed")
             return False
         return True
 
     def _loop(self, sock: socket.socket) -> None:
-        last_fresh = False
+        needs_invalidation = False
         last_activity = monotonic()
         try:
             while not self.cancel.is_set():
@@ -193,8 +194,8 @@ class GasSensorPlugin:
                     # on the same socket once the relay has been silent long enough.
                     if self.cancel.is_set():
                         break
-                    if last_fresh and not self._telemetry()["fresh"]:
-                        last_fresh = not self._publish_sample()
+                    if needs_invalidation and not self._telemetry()["fresh"]:
+                        needs_invalidation = not self._publish_sample()
                     if monotonic() - last_activity >= self.RESEND_INTERVAL_S:
                         last_activity = monotonic()
                         try:
@@ -202,11 +203,6 @@ class GasSensorPlugin:
                         except (ConnectionRefusedError, ConnectionResetError):
                             pass
                     continue
-                except OSError:
-                    if not self.cancel.is_set():
-                        self._clear_sample("gas relay disconnected")
-                        self._publish()
-                    break
 
                 if self.cancel.is_set():
                     break
@@ -214,8 +210,8 @@ class GasSensorPlugin:
                     sample = decode_frame(raw)
                 except (ValueError, TypeError, KeyError, OverflowError):
                     self._clear_sample("invalid relay frame")
-                    if last_fresh:
-                        last_fresh = not self._publish_sample()
+                    if needs_invalidation:
+                        needs_invalidation = not self._publish_sample()
                     continue
 
                 last_activity = monotonic()
@@ -223,15 +219,23 @@ class GasSensorPlugin:
                     self.sample, self.received_mono = sample, last_activity
                     self.error = None
                 self._publish_sample()
-                last_fresh = True
-        except Exception:
-            # Fatal receive or re-registration errors release the receiver.
-            self._clear_sample("gas telemetry unavailable")
-            try:
-                # Best effort: revoke the last valid frame before releasing the socket.
-                self._publish()
-            except Exception:
-                logging.getLogger(__name__).warning("Could not publish final gas invalidation")
+                # A failed publish can leave an earlier fresh frame on Canvas.
+                # Invalidate it on silence, even if this send did not succeed.
+                needs_invalidation = True
+        except Exception as exc:
+            if not self.cancel.is_set():
+                reason = (
+                    "gas relay disconnected"
+                    if isinstance(exc, OSError)
+                    else "gas telemetry unavailable"
+                )
+                self._clear_sample(reason)
+                # There will be no next tick. Allow one last retry before releasing the socket.
+                for _ in range(2):
+                    if self._publish_sample():
+                        break
+                else:
+                    logging.getLogger(__name__).warning("Could not publish final gas invalidation")
         finally:
             sock.close()
 
@@ -253,9 +257,7 @@ class GasSensorPlugin:
                 return self._info()
             with self.lock:
                 self._stop_needs_publish = True
-            result = self._info()
-            result.pop("error", None)
-            return result
+            return self._info()
 
         self.cancel.clear()
         sock = None

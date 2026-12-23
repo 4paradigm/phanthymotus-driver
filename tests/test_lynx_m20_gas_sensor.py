@@ -185,7 +185,7 @@ class DeploymentTests(unittest.TestCase):
                         ):
                             result = card.dispatch("start", {"allow_exclusive_registration": True})
                         self.assertEqual("ready", result["state"])
-                        self.assertNotIn("error", result)
+                        self.assertIn("M20_GAS_RELAY_EXCLUSIVE", result["error"])
                         sock.assert_not_called()
 
     def test_authorized_deployment_starts_relay(self):
@@ -307,6 +307,10 @@ class DeploymentTests(unittest.TestCase):
                 names = {t["name"] for t in bundle.get_all_tools()}
                 self.assertEqual(expected_gas, "gas_sensor" in names)
                 self.assertEqual(expected_gas, prepare.called)
+                if not expected_gas:
+                    with patch("socket.socket") as sock:
+                        self.assertIsNone(bundle.dispatch("gas_sensor", {"action": "start"}))
+                        sock.assert_not_called()
                 self.assertNotIn("capabilities", names)
                 self.assertTrue({"state", "motion", "charging", "device", "lights"}.issubset(names))
                 self.assertEqual(mode == "pro", "navigation" in names)
@@ -321,12 +325,14 @@ class DeploymentTests(unittest.TestCase):
         ):
             card = GasSensorPlugin(types.SimpleNamespace(core=Mock()), gas_config({}), "test")
             card.prepare_publisher()
-            self.assertEqual("ready", card.start()["state"])
+            start = card.start()
+            self.assertEqual("ready", start["state"])
             blocked = json.loads(card.publisher.publish.call_args.args[0].data)
             self.assertEqual(
                 ("ready", False, "—"), (blocked["state"], blocked["fresh"], blocked["Oxygen"])
             )
             self.assertIn("M20_GAS_RELAY_EXCLUSIVE", blocked["error"])
+            self.assertEqual(blocked["error"], start["error"])
             for action in ("info", "gas_sensor"):
                 info = card.dispatch(action, {})
                 self.assertEqual("ready", info["state"])
@@ -497,14 +503,38 @@ class RecoveryTests(unittest.TestCase):
         nodes.core.create_publisher.assert_called_once()
         nodes.core.destroy_node.assert_not_called()
 
-    def test_disabled_card_cannot_acquire_relay_and_actions_are_hidden(self):
+    def test_publish_failure_followed_by_silence_revokes_last_reading(self):
+        relay = Mock()
+        relay.recv.side_effect = [packet(), packet(), socket.timeout(), socket.timeout(), OSError()]
+        self._patch_modules({"std_msgs.msg": types.SimpleNamespace(String=type("String", (), {}))})
         card = GasSensorPlugin(
-            None, {"enabled": False, "allow_exclusive_registration": True}, "test"
+            Mock(), {"enabled": True, "allow_exclusive_registration": True}, "test"
         )
-        with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket") as sock:
-            self.assertEqual("error", card.dispatch("start", {})["state"])
-            sock.assert_not_called()
-        self.assertEqual(card.get_tool()["inputSchema"], {"type": "object", "properties": {}})
+        card.prepare_publisher()
+        delivered = []
+        failed = set()
+
+        def publish(msg):
+            frame = json.loads(msg.data)
+            # Lose the second reading and the first disconnect notification.
+            if (frame["fresh"] and delivered) or frame.get("error") == "gas relay disconnected":
+                if frame["state"] not in failed:
+                    failed.add(frame["state"])
+                    raise RuntimeError("temporary DDS failure")
+            delivered.append(frame)
+
+        card.publisher.publish.side_effect = publish
+        with patch("socket.socket", return_value=relay):
+            card.start()
+            card.worker.join(1)
+        relay.close.assert_called_once()
+        first, invalid, final = delivered
+        self.assertTrue(first["fresh"])
+        self.assertEqual("gas telemetry publication failed", invalid["error"])
+        self.assertFalse(invalid["fresh"])
+        self.assertEqual("—", invalid["Oxygen"])
+        self.assertEqual("gas relay disconnected", final["error"])
+        self.assertEqual(final["error"], card.dispatch("info", {})["error"])
 
     def test_transient_publish_failure_recovers_on_same_receiver(self):
         relay, nodes = Mock(), Mock()
@@ -689,12 +719,16 @@ class RecoveryTests(unittest.TestCase):
                     card._loop(relay)
                 relay.close.assert_called_once()
                 self.assertTrue(attempted[0]["fresh"])
-                self.assertEqual(3, len(attempted))
+                # One final retry is reserved for a failed disconnect notification.
+                self.assertEqual(4 if scenario == "persistent_publish" else 3, len(attempted))
                 final = attempted[-1]
                 self.assertEqual(
                     ("error", False, "—"), (final["state"], final["fresh"], final["Oxygen"])
                 )
-                self.assertFalse(card.dispatch("info", {})["fresh"])
+                info = card.dispatch("info", {})
+                self.assertFalse(info["fresh"])
+                self.assertEqual("gas relay disconnected", info["error"])
+                self.assertEqual(info["error"], final["error"])
                 if scenario != "persistent_publish":
                     self.assertEqual(final, delivered[-1])
 

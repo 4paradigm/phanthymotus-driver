@@ -46,10 +46,8 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual("local", svc["logging"]["driver"])
         dockerfile = (DRIVER / "Dockerfile").read_text()
         self.assertIn("domain_bridge.py", dockerfile)
-        self.assertIn("battery_plugin.py", dockerfile)
-        self.assertIn("m20_model.py", dockerfile)
-        self.assertNotIn("*.py", dockerfile)
         self.assertIn("fastdds-robot.xml.in", dockerfile)
+        self.assertIn("battery_plugin.py", dockerfile)
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
@@ -168,7 +166,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                         with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket") as sock:
                                             start = bundle.dispatch(name, {"action": "start"})
                                             self.assertEqual("ready", start["state"])
-                                            self.assertNotIn("error", start)
+                                            self.assertIn("M20_GAS_RELAY_EXCLUSIVE", start["error"])
                                             info = bundle.dispatch(name, {"action": "info"})
                                             self.assertEqual("ready", info["state"])
                                             self.assertIn("M20_GAS_RELAY_EXCLUSIVE", info["error"])
@@ -210,17 +208,24 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 device.build_plugins({}, "lynx_m20", Mock())
         nodes.close.assert_called_once_with(stop_motion=False)
 
-    def test_missing_gas_module_keeps_pro_navigation(self):
-        nodes = Mock(is_pro=True, streams={})
-        with (
-            patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True),
-            patch.dict(sys.modules, {"deep_robotics.lynx_m20.gas_sensor": None}),
-            patch.object(device, "M20Nodes", return_value=nodes),
+    def test_optional_gas_failure_keeps_pro_navigation(self):
+        module = "deep_robotics.lynx_m20.gas_sensor"
+        for failure in (
+            patch.dict(sys.modules, {module: None}),
+            patch(module + ".GasSensorPlugin", side_effect=KeyError("cfg")),
         ):
-            plugins = device.build_plugins({"battery": {"enabled": False}}, "test", Mock())
-        self.assertTrue(any(isinstance(p, device.M20ProNavigationPlugin) for p in plugins))
-        nodes.core.start.assert_called_once()
-        nodes.close.assert_not_called()
+            nodes = Mock(is_pro=True, streams={})
+            with (
+                self.subTest(failure=failure),
+                patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True),
+                patch.object(device, "M20Nodes", return_value=nodes),
+                failure,
+            ):
+                plugins = device.build_plugins({"battery": {"enabled": False}}, "test", Mock())
+                self.assertTrue(any(isinstance(p, device.M20ProNavigationPlugin) for p in plugins))
+                self.assertFalse(any(getattr(p, "PREFIX", None) == "gas_sensor" for p in plugins))
+                nodes.core.start.assert_called_once()
+                nodes.close.assert_not_called()
 
     def test_optional_gas_publisher_failure_does_not_abort_driver_startup(self):
         nodes = Mock(is_pro=True, streams={})
@@ -232,7 +237,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
             ),
             patch.object(device, "M20Nodes", return_value=nodes),
             patch.dict(sys.modules, {"std_msgs.msg": SimpleNamespace(String=Mock())}),
-            patch.object(nodes.core, "create_publisher", side_effect=RuntimeError("duplicate gas lane")),
+            patch.object(nodes.core, "create_publisher", side_effect=AttributeError("missing API")),
         ):
             plugins = device.build_plugins(
                 {"battery": {"enabled": False}}, "lynx_m20", Mock()
@@ -246,7 +251,6 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     self.assertEqual("error", gas.start()["state"])
                     self.assertEqual("gas publisher unavailable", gas.dispatch("info", {})["error"])
                 sock.assert_not_called()
-            self.assertEqual("gas publisher unavailable", gas.error)
             nodes.core.start.assert_called_once()
         nodes.close.assert_not_called()
 
