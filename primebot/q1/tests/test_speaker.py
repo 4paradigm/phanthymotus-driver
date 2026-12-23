@@ -291,7 +291,8 @@ class SpeakerTest(unittest.TestCase):
         qos, node = Mock(), Mock()
         modules = {"audio_msgs.msg": Mock(), "rclpy.node": node, "rclpy.qos": qos,
                    "rclpy.exceptions": Mock(), "rclpy.validate_full_topic_name": Mock()}
-        with patch.dict(sys.modules, modules), patch("speaker.Thread"), patch.dict(os.environ, {}, clear=True):
+        with patch.dict(sys.modules, modules), patch("speaker.Thread"), patch.dict(os.environ, {}, clear=True), \
+                patch.object(SpeakerCard, "_open_output", return_value=Mock(target_buffer_ms=None)):
             card = SpeakerCard(Mock(), Mock(), {"live_topics": ["/legacy/mic"]})
             self.addCleanup(card.stop)
             schema = card.get_tool()["inputSchema"]
@@ -524,6 +525,112 @@ class SpeakerTest(unittest.TestCase):
         with patch.dict(os.environ, {"Q1_SPEAKER_HOST": "10.1.1.108"}, clear=False):
             card = SpeakerCard(SimpleNamespace(), Mock(), {"host": "", "port": 6001, "timeout_s": 2})
             self.assertEqual(card._tcp_endpoint(), (("10.1.1.108", 6001), None))
+
+    def test_canvas_start_connects_before_subscribing_and_reuses_the_socket(self):
+        modules = {name: Mock() for name in ("audio_msgs.msg", "rclpy.node", "rclpy.qos",
+                                            "rclpy.exceptions", "rclpy.validate_full_topic_name")}
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=True), \
+                patch("speaker.socket.create_connection") as connect, patch("speaker.enable_playback") as enable:
+            card = SpeakerCard(Mock(), Mock(), {"live_topics": ["/remote_control/mic"]})
+            self.addCleanup(card.stop)
+            card._tcp_endpoint = Mock(return_value=(("10.1.1.100", 6001), ("10.1.1.99", 0)))
+            topic = {"input_topic": "/remote_control/mic"}
+            output = Mock(target_buffer_ms=None)
+            sent = threading.Event()
+            output.sendall.side_effect = lambda pcm: sent.set()
+            connect.side_effect = [ConnectionRefusedError(), output]
+            reply = card.dispatch("start", topic)
+            self.assertEqual(reply["state"], "ready")
+            self.assertTrue(reply["output_open"])
+            self.assertFalse(card.stream.live_pulse)
+            self.assertEqual(card.dispatch("start", topic)["state"], "ready")
+            enable.assert_called_once_with("10.1.1.100", ("10.1.1.99", 0), 2)
+            card.stream.offer(_make_chunk(bytes(1024)))
+            self.assertTrue(sent.wait(1))
+            self.assertEqual(len(output.sendall.call_args.args[0]), 3072)
+            self.assertEqual(connect.call_count, 2)
+            self.assertEqual(connect.call_args_list[0], connect.call_args_list[1])
+            card.stop()
+            output.close.assert_called_once()
+            connect.side_effect = [ConnectionRefusedError(), ConnectionRefusedError()]
+            failed = card.dispatch("start", topic)
+            self.assertEqual(failed["state"], "error")
+            self.assertIn("6001", failed["error"])
+            self.assertIsNone(card.stream)
+            self.assertEqual(card.ros.executor_core.add_node.call_count, 1)
+
+    def test_stop_cancels_pending_start(self):
+        modules = {name: Mock() for name in ("audio_msgs.msg", "rclpy.node", "rclpy.qos",
+                                            "rclpy.exceptions", "rclpy.validate_full_topic_name")}
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=True):
+            card = SpeakerCard(Mock(), Mock(), {})
+            entered, release = threading.Event(), threading.Event()
+            output = Mock(target_buffer_ms=None)
+
+            def slow_open(live):
+                entered.set()
+                release.wait(2)
+                return output
+
+            card._open_output = slow_open
+            result = {}
+            worker = threading.Thread(target=lambda: result.update(card.dispatch("start", {"input_topic": "/mic"})))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                self.assertEqual(card.dispatch("stop", {})["state"], "idle")
+            finally:
+                release.set()
+                worker.join(2)
+            self.assertEqual(result["state"], "error")
+            output.close.assert_called_once()
+            card.ros.executor_core.add_node.assert_not_called()
+
+    def test_only_refused_default_endpoint_can_load_a_module(self):
+        with patch.dict(os.environ, {}, clear=True), patch("speaker.socket.create_connection") as connect, \
+                patch("speaker.enable_playback") as enable:
+            for config, failure in (({}, TimeoutError()), ({"host": "other"}, ConnectionRefusedError()),
+                                    ({"port": 6002}, ConnectionRefusedError())):
+                card = SpeakerCard(Mock(), Mock(), config)
+                card._tcp_endpoint = Mock(return_value=(("127.0.0.1", card.port), None))
+                connect.side_effect = None
+                self.assertIs(card._open_output(True), connect.return_value)
+                connect.side_effect = failure
+                with self.assertRaises(type(failure)):
+                    card._open_output(True)
+            enable.assert_not_called()
+
+    def test_playback_bootstrap_limits_access_and_reports_errors(self):
+        from tcp_playback import enable_playback
+
+        with tempfile.TemporaryDirectory() as folder, patch("tcp_playback.SSH_DIR", Path(folder)), \
+                patch.dict(os.environ, {}, clear=True), patch("tcp_playback.subprocess.run") as run:
+            run.return_value.returncode = 0
+            wired = ("10.1.1.100", ("10.1.1.99", 0), 2)
+            with self.assertRaisesRegex(OSError, "Q1_SPEAKER_SSH_DIR"):
+                enable_playback(*wired)
+            run.assert_not_called()
+            for name in ("id_ed25519", "known_hosts"):
+                (Path(folder) / name).touch()
+            enable_playback(*wired)
+            args, = run.call_args.args
+            self.assertEqual(args[0], "ssh")
+            self.assertIn("StrictHostKeyChecking=yes", args)
+            self.assertIn("BatchMode=yes", args)
+            self.assertIn("10.1.1.99", args)
+            self.assertEqual(args[-2], "run@10.1.1.100")
+            self.assertIn("listen=10.1.1.100 port=6001 playback=true record=false", args[-1])
+            self.assertEqual(run.call_args.kwargs["timeout"], 2)
+            enable_playback("127.0.0.1", None, 2)
+            local, = run.call_args.args
+            self.assertEqual(local[:3], ["pactl", "load-module", "module-simple-protocol-tcp"])
+            self.assertIn("listen=127.0.0.1", local)
+            run.return_value.returncode = 255
+            with self.assertRaisesRegex(OSError, "SSH"):
+                enable_playback(*wired)
+            run.side_effect = subprocess.TimeoutExpired("ssh", 2)
+            with self.assertRaisesRegex(OSError, "超时"):
+                enable_playback(*wired)
 
     def test_pulse_partial_write_deadline_and_next_block(self):
         # Replace libpulse while using the real PulsePlayback setup and write loop.

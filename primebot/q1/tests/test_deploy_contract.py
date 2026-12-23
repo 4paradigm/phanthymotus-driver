@@ -37,6 +37,16 @@ class DeployContract(unittest.TestCase):
     def test_dashboard_fragment(self):
         self.check((HERE / 'deploy' / 'service.yml').read_text())
 
+    def test_speaker_bootstrap_is_packaged_with_read_only_board_identity(self):
+        import yaml
+
+        service = yaml.safe_load((HERE / "deploy/service.yml").read_text())["primebot-q1"]
+        mount, = [v for v in service["volumes"] if "Q1_SPEAKER_SSH_DIR" in v]
+        self.assertTrue(mount.endswith(":/run/q1-speaker-ssh:ro"))
+        dockerfile = (HERE / "Dockerfile").read_text()
+        self.assertIn("openssh-client", dockerfile)
+        self.assertIn("tcp_playback.py", dockerfile)
+
     def test_reader_and_deployment_are_ros2_only(self):
         dockerfile = (HERE / 'Dockerfile').read_text()
         service = (HERE / 'deploy' / 'service.yml').read_text()

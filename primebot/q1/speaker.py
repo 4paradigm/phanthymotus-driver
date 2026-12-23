@@ -10,6 +10,7 @@ import time
 from threading import Event, Lock, Thread
 
 from common.vendor_runtime import action_schema, tool
+from tcp_playback import enable_playback
 from volume_rpc import RobotVolume, SpeakerError
 
 FORMAT = "audio/pcm-16k"
@@ -115,7 +116,7 @@ class LiveQueue(queue.Queue):
 
 
 class Stream:
-    def __init__(self, open_output, *, live=False, open_immediately=False):
+    def __init__(self, open_output, *, live=False, open_immediately=False, connect_tcp=False):
         self.open_output = open_output
         self.live = live
         self.live_pulse = live and open_immediately
@@ -134,7 +135,7 @@ class Stream:
         self.error = ""
         self.next_send = 0.0
         self.resample = Resample()
-        if open_immediately:
+        if open_immediately or connect_tcp:
             self._connect()
         self._start_writer()
 
@@ -355,12 +356,15 @@ class SpeakerCard:
         self.pulse_server = (os.environ.get("Q1_SPEAKER_PULSE_SERVER") or config.get("pulse_server")
                              or os.environ.get("PULSE_SERVER") or mic_server or "").strip()
         self.volume = RobotVolume(link, self.timeout, pulse_sink=self.pulse_sink, pulse_server=self.pulse_server)
+        self.auto_tcp = not self.configured_host and not self.pulse_sink and self.port == 6001
+        self.starting = None
         self.lock = Lock()
         self.node = self.stream = self.topic = None
         self.speech_traces = set()
 
     def pause_for_speech(self, trace):
         with self.lock:
+            self.starting = None
             if not self.speech_traces and self.stream is not None:
                 self.stream.pause()
             self.speech_traces.add(trace)
@@ -399,6 +403,7 @@ class SpeakerCard:
             self._detach()
 
     def _detach(self):
+        self.starting = None
         if self.node is not None:
             self.ros.executor_core.remove_node(self.node)
             self.node.destroy_node()
@@ -428,7 +433,16 @@ class SpeakerCard:
 
             return PulsePlayback(self.pulse_sink, self.timeout, server=self.pulse_server, live=live)
         target, source_address = self._tcp_endpoint()
-        return socket.create_connection(target, self.timeout, source_address=source_address)
+        try:
+            return socket.create_connection(target, self.timeout, source_address=source_address)
+        except ConnectionRefusedError:
+            if not self.auto_tcp:
+                raise
+        enable_playback(target[0], source_address, self.timeout)
+        try:
+            return socket.create_connection(target, self.timeout, source_address=source_address)
+        except OSError as exc:
+            raise OSError(f"Q1:6001 加载播放模块后仍无法连接：{exc}") from exc
 
     def _attach(self, topic, live):
         from audio_msgs.msg import AudioChunk
@@ -445,23 +459,44 @@ class SpeakerCard:
             raise SpeakerError("PCM-16k 输入话题名称无效") from exc
         if type(live) is not bool:
             raise SpeakerError("live 必须是布尔值")
-        if topic == self.topic and live == self.stream.live and self.stream.thread.is_alive():
-            return
-        self._detach()
-        self.node = Node("primebot_q1_speaker", context=self.ros.ctx_core,
-                         start_parameter_services=False)
-        try:
-            self.stream = Stream(lambda: self._open_output(live), live=live,
-                                 open_immediately=live and bool(self.pulse_sink))
-            qos = qos_profile_sensor_data
-            if live:
-                qos = QoSProfile(depth=LIVE_MAX_BLOCKS, reliability=ReliabilityPolicy.BEST_EFFORT)
-            self.node.create_subscription(AudioChunk, topic, self.stream.offer, qos)
-            self.ros.executor_core.add_node(self.node)
-            self.topic = topic
-        except Exception:
+        with self.lock:
+            if self.speech_traces:
+                raise SpeakerError("Q1 正在语音播报，请在播报结束后启动扬声器")
+            if self.starting is not None:
+                raise SpeakerError("Q1 扬声器正在启动")
+            if (topic == self.topic and live == self.stream.live and self.stream.thread.is_alive()
+                    and not self.stream.error):
+                return {**self._info(), "state": "ready"}
             self._detach()
+            self.starting = attempt = object()
+        # Stop and native speech can cancel a pending board connection.
+        try:
+            stream = Stream(lambda: self._open_output(live), live=live, connect_tcp=self.auto_tcp,
+                            open_immediately=live and bool(self.pulse_sink))
+        except Exception:
+            with self.lock:
+                if self.starting is attempt:
+                    self.starting = None
             raise
+        with self.lock:
+            if self.starting is not attempt:
+                stream.close()
+                raise SpeakerError("Q1 扬声器启动已取消")
+            self.starting = None
+            self.stream = stream
+            try:
+                self.node = Node("primebot_q1_speaker", context=self.ros.ctx_core,
+                                 start_parameter_services=False)
+                qos = qos_profile_sensor_data
+                if live:
+                    qos = QoSProfile(depth=LIVE_MAX_BLOCKS, reliability=ReliabilityPolicy.BEST_EFFORT)
+                self.node.create_subscription(AudioChunk, topic, stream.offer, qos)
+                self.ros.executor_core.add_node(self.node)
+                self.topic = topic
+                return {**self._info(), "state": "ready"}
+            except Exception:
+                self._detach()
+                raise
 
     def _info(self):
         stream = self.stream
@@ -499,14 +534,11 @@ class SpeakerCard:
                 return {**result, "state": "error"}
             return result
         try:
+            if action == "start":
+                topic = args.get("input_topic")
+                return self._attach(topic, args.get("live", topic in self.live_topics))
             with self.lock:
-                if action == "start":
-                    if self.speech_traces:
-                        raise SpeakerError("Q1 正在语音播报，请在播报结束后启动扬声器")
-                    topic = args.get("input_topic")
-                    self._attach(topic, args.get("live", topic in self.live_topics))
-                    return {**self._info(), "state": "ready"}
-                elif action == "stop":
+                if action == "stop":
                     self._detach()
                 elif action not in ("info", self.PREFIX):
                     return None
