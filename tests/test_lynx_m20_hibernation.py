@@ -44,7 +44,9 @@ class HibernateCardTests(unittest.TestCase):
         self.native = Mock(enabled=True)
         self.native.read_report.return_value = reply({"ControlUsageMode": 0})
         self.motion = {"state": 4, "age_s": 0.1, "vel_x": 0.0, "vel_y": 0.0, "vel_yaw": 0.0}
-        self.nodes = Mock(native=self.native, is_pro=False)
+        self.nodes = Mock(native=self.native, is_pro=False,
+                          chassis_command_lock=threading.Lock(), sleep_interlock=False)
+        self.nodes.run_motion.side_effect = lambda command, *args: device.M20Nodes.run_motion(self.nodes, command, *args)
         self.nodes.motion_active.return_value = False
         self.nodes.motion_summary.side_effect = lambda: self.motion.copy()
         self.plugin = device.M20HibernatePlugin(self.nodes)
@@ -155,8 +157,8 @@ class HibernateCardTests(unittest.TestCase):
     def test_unconfirmed_hibernation_requires_verified_wake(self):
         # A single read is enough to exercise the non-matching reply branches.
         self.plugin.CONFIRM_WAIT_S = 0
-        motion = device.M20MotionPlugin(self.nodes, self.plugin)
-        nav = device.M20ProNavigationPlugin(self.nodes, self.plugin)
+        motion = device.M20MotionPlugin(self.nodes)
+        nav = device.M20ProNavigationPlugin(self.nodes)
         goal = {"x": 1, "y": 2, "yaw": 0}
         self.native.request.side_effect = [TimeoutError(), reply({"Sleep": False})]
         result = self.call("hibernate", confirm=True)
@@ -205,7 +207,7 @@ class HibernateCardTests(unittest.TestCase):
         self.native.request.return_value = reply({"ErrorCode": 9})
         self.assertEqual("rejected", self.call("hibernate", confirm=True)["state"])
         self.native.request.assert_called_once_with(1101, 6, {"Sleep": True})
-        self.assertEqual("moved", self.plugin.run_motion(lambda: "moved"))
+        self.assertEqual("moved", self.nodes.run_motion(lambda: "moved"))
 
     def test_motion_and_sleep_writes_do_not_queue_during_a_write(self):
         entered, release = threading.Event(), threading.Event()
@@ -223,7 +225,8 @@ class HibernateCardTests(unittest.TestCase):
             try:
                 self.assertTrue(entered.wait(2))
                 self.assertEqual("chassis_busy", self.call("wake", confirm=True)["reason"])
-                self.assertEqual("chassis_busy", self.plugin.run_motion(Mock())["reason"])
+                self.assertEqual("chassis_busy", self.nodes.run_motion(Mock())["reason"])
+                self.assertFalse(self.call("check")["sleep_ready"])
                 self.assertEqual("idle", self.call("stop")["state"])
             finally:
                 release.set()
@@ -254,16 +257,35 @@ class HibernateCardTests(unittest.TestCase):
         self.assertEqual(5.0, clock[0] - started)
         self.assertTrue(result["confirmation_timed_out"])
         self.assertFalse(result["physical_state_confirmed"])
-        self.assertEqual("sleep_not_cleared", self.plugin.run_motion(Mock())["reason"])
+        self.assertEqual("sleep_not_cleared", self.nodes.run_motion(Mock())["reason"])
 
     def test_ros_stand_transition_starts_after_releasing_the_interlock(self):
         self.nodes.motion_summary.return_value = {"state": 1}
         self.nodes.motion_summary.side_effect = None
         self.nodes.publish_motion_state.side_effect = lambda state: {"motion_state": state}
-        motion = device.M20MotionPlugin(self.nodes, self.plugin)
+        motion = device.M20MotionPlugin(self.nodes)
         with patch.object(device.threading, "Thread", side_effect=lambda target, daemon: Mock(start=target)):
             motion.dispatch("stand", {"transport": "ros2"})
         self.assertEqual([call(1), call(17)], self.nodes.publish_motion_state.call_args_list)
+
+    def test_read_only_pro_check_does_not_hold_the_motion_lock(self):
+        self.nodes.is_pro = True
+        entered, release = threading.Event(), threading.Event()
+
+        def request(*_):
+            entered.set()
+            self.assertTrue(release.wait(2))
+            return reply({"ErrorCode": 0, "Status": 0})
+
+        self.native.request.side_effect = request
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(self.call, "check")
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual("moved", self.nodes.run_motion(lambda: "moved"))
+            finally:
+                release.set()
+            self.assertTrue(task.result()["sleep_ready"])
 
 
 if __name__ == "__main__":

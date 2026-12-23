@@ -135,6 +135,8 @@ class M20Nodes:
         self._motion_condition = threading.Condition(threading.Lock())
         self._motion_command = None
         self._motion_shutdown = False
+        self.chassis_command_lock = threading.Lock()
+        self.sleep_interlock = False
         self.motion_event_topic = f"/{namespace}/lynx_m20/motion_events"
         self.motion_event_pub = self.core.create_publisher(String, self.motion_event_topic, 50)
         self._motion_event_seq = 0
@@ -504,6 +506,18 @@ class M20Nodes:
         with self._motion_condition:
             return self._motion_command is not None
 
+    def run_motion(self, command, *args):
+        # Never queue a new movement behind a sleep or wake command.
+        if not self.chassis_command_lock.acquire(blocking=False):
+            return {"state": "precondition_failed", "reason": "chassis_busy", "message": "The chassis is busy."}
+        try:
+            if self.sleep_interlock:
+                return {"state": "precondition_failed", "reason": "sleep_not_cleared",
+                        "message": "Wake the robot and wait for confirmation first."}
+            return command(*args)
+        finally:
+            self.chassis_command_lock.release()
+
     def snapshot(self):
         errors = self.core.errors()
         with self.lock:
@@ -622,9 +636,8 @@ class M20MotionPlugin:
         "velocity": (["transport", "x", "y", "yaw", "duration"], "导航模式速度控制；duration>0 时到期自动停止，0 表示持续到显式 stopmotion"),
         "stopmotion": (["transport"], "立即发送零速度，停止当前移动或转向"),
     }
-    def __init__(self, nodes, hibernation=None):
+    def __init__(self, nodes):
         self.nodes = nodes
-        self.hibernation = hibernation
     def get_tool(self):
         return tool("motion", "actuator", "山猫 M20 官方运动状态、步态和速度控制", action_schema(self.ACTIONS, {
             "transport": {"type": "string", "enum": ["native", "ros2"], "default": "native", "description": "控制通道；推荐 native，axis 仅支持 native"},
@@ -650,8 +663,8 @@ class M20MotionPlugin:
     def stop(self): self.nodes.stop_velocity()
     def dispatch(self, action, args):
         try:
-            if self.hibernation is not None and action in ("stand", "lie", "gait", "axis", "velocity"):
-                result = self.hibernation.run_motion(self._dispatch, action, args)
+            if action in ("stand", "lie", "gait", "axis", "velocity"):
+                result = self.nodes.run_motion(self._dispatch, action, args)
             else:
                 result = self._dispatch(action, args)
             if action == "stand" and args.get("transport", "native") != "native" and "transition" in result:
@@ -668,10 +681,7 @@ class M20MotionPlugin:
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if self.nodes.motion_summary()["state"] == 1:
-                if self.hibernation is None:
-                    self.nodes.publish_motion_state(17)
-                else:
-                    self.hibernation.run_motion(self.nodes.publish_motion_state, 17)
+                self.nodes.run_motion(self.nodes.publish_motion_state, 17)
                 return
             time.sleep(0.1)
 
@@ -875,20 +885,12 @@ def _reported_mode(report: dict | None) -> str | None:
     return None
 
 
-def _sleep_flag(value: object) -> bool | None:
-    if type(value) is bool or (type(value) is int and value in (0, 1)):
-        return bool(value)
-    return None
-
-
 class M20HibernatePlugin:
     CONFIRM_WAIT_S = 5.0
     POLL_INTERVAL_S = 0.25
 
     def __init__(self, nodes):
         self.nodes = nodes
-        self._command_lock = threading.Lock()
-        self._motion_blocked = False
         self._woke_at = 0.0
 
     def get_tool(self):
@@ -914,18 +916,6 @@ class M20HibernatePlugin:
     def stop(self):
         pass
 
-    def run_motion(self, command, *args):
-        # A new motion request must never queue behind sleep or wake.
-        if not self._command_lock.acquire(blocking=False):
-            return {"state": "precondition_failed", "reason": "chassis_busy", "message": "The chassis is busy."}
-        try:
-            if self._motion_blocked:
-                return {"state": "precondition_failed", "reason": "sleep_not_cleared",
-                        "message": "Wake the robot and wait for confirmation first."}
-            return command(*args)
-        finally:
-            self._command_lock.release()
-
     def _check(self) -> dict:
         motion = self.nodes.motion_summary()
         age = motion.get("age_s")
@@ -940,7 +930,7 @@ class M20HibernatePlugin:
         blockers = {}
         if self.nodes.native.enabled is False:
             blockers["disabled"] = "Enable basic_server first."
-        if self._motion_blocked:
+        if self.nodes.sleep_interlock:
             blockers["sleep_not_cleared"] = "Wake the robot and wait for confirmation first."
         if active:
             blockers["chassis_motion_active"] = "Stop chassis motion first."
@@ -984,20 +974,20 @@ class M20HibernatePlugin:
             return {"state": "idle"}
         if action == "info":
             return {"state": "ready", **self._check()}
-        if action not in HIBERNATION_ACTIONS:
+        if action == "check":
+            return {"state": "ready", **self._preflight()}
+        if action not in ("hibernate", "wake"):
             raise ValueError(f"Unsupported hibernation action: {action}")
-        if action != "check" and args.get("confirm") is not True:
+        if args.get("confirm") is not True:
             return {"state": "confirmation_required", "message": "Select Confirm (true) in the confirmation menu.",
                     "physical_state_confirmed": False}
-        if not self._command_lock.acquire(blocking=False):
+        if not self.nodes.chassis_command_lock.acquire(blocking=False):
             return {"state": "precondition_failed", "reason": "chassis_busy",
                     "sleep_ready": False, "message": "The chassis is busy. Try again shortly."}
         try:
-            if action == "check":
-                return {"state": "ready", **self._preflight()}
             return self._execute(action)
         finally:
-            self._command_lock.release()
+            self.nodes.chassis_command_lock.release()
 
     def _execute(self, action: str) -> dict:
         if action == "hibernate":
@@ -1007,11 +997,11 @@ class M20HibernatePlugin:
                         "physical_state_confirmed": False}
 
         sleep = action == "hibernate"
-        was_blocked = self._motion_blocked
-        self._motion_blocked = True
+        was_blocked = self.nodes.sleep_interlock
+        self.nodes.sleep_interlock = True
         reply = _send_native_command(self.nodes.native, 1101, 6, {"Sleep": sleep})
         if reply["state"] in ("disabled", "rejected"):
-            self._motion_blocked = was_blocked
+            self.nodes.sleep_interlock = was_blocked
             message = ("Enable basic_server first." if reply["state"] == "disabled"
                        else f"The robot rejected the command (error {reply['vendor_error_code']}).")
             return {**reply, "message": message, "action": action, "physical_state_confirmed": False}
@@ -1030,7 +1020,7 @@ class M20HibernatePlugin:
 
         if matched and not sleep:
             self._woke_at = time.monotonic()
-            self._motion_blocked = False
+            self.nodes.sleep_interlock = False
 
         message = "The robot is hibernating." if sleep else "The robot is awake."
         if not matched:
@@ -1053,7 +1043,10 @@ class M20HibernatePlugin:
         code = items.get("Code", 0)
         if type(code) not in (int, str) or code not in (0, "0", "0x0000"):
             return None
-        return _sleep_flag(items.get("Sleep"))
+        sleep = items.get("Sleep")
+        if type(sleep) is bool or (type(sleep) is int and sleep in (0, 1)):
+            return bool(sleep)
+        return None
 
     def _navigation_idle(self) -> bool:
         result = _send_native_command(self.nodes.native, 1007, 1)
@@ -1069,9 +1062,7 @@ class M20HibernatePlugin:
 
 
 class M20ProNavigationPlugin:
-    def __init__(self, nodes, hibernation=None):
-        self.nodes = nodes
-        self.hibernation = hibernation
+    def __init__(self, nodes): self.nodes = nodes
     def get_tool(self):
         return tool("navigation", "actuator", "仅 M20 Pro：原生单点导航、取消、状态与定位初始化", action_schema(
             {"goal": (["x", "y", "yaw"], "下发单点导航"), "cancel": ([], "取消任务"), "status": ([], "查询任务状态"), "localize": (["x", "y", "yaw"], "初始化定位")},
@@ -1088,22 +1079,19 @@ class M20ProNavigationPlugin:
         if action != "goal":
             raise ValueError(f"Unsupported navigation action: {action}")
         items = {"Value": 0, "MapID": 0, "PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "AngleYaw": args["yaw"], "PointInfo": args.get("point_type", 1), "Gait": GAITS[args.get("gait", "agile_flat")], "Speed": args.get("speed", 0), "Manner": int(bool(args.get("reverse", False))), "ObsMode": 0 if args.get("avoid_obstacles", True) else 1, "NavMode": int(bool(args.get("autonomous", True)))}
-        if self.hibernation is not None:
-            return self.hibernation.run_motion(self.nodes.native.request, 1003, 1, items)
-        return self.nodes.native.request(1003, 1, items)
+        return self.nodes.run_motion(self.nodes.native.request, 1003, 1, items)
 
 
 def build_plugins(config, namespace, ros2):
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
-    hibernation = M20HibernatePlugin(nodes)
     plugins = [
-        M20StatePlugin(nodes), M20MotionPlugin(nodes, hibernation), M20MotionEventsPlugin(nodes),
-        M20ChargePlugin(nodes), hibernation, M20LightsPlugin(nodes),
+        M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes),
+        M20ChargePlugin(nodes), M20HibernatePlugin(nodes), M20LightsPlugin(nodes),
     ]
     if nodes.is_pro:
-        plugins.append(M20ProNavigationPlugin(nodes, hibernation))
+        plugins.append(M20ProNavigationPlugin(nodes))
     try:
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
