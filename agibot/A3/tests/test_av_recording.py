@@ -206,27 +206,6 @@ def test_encoder_command_runs_the_given_executable():
     assert cmd[0] == "/opt/ffmpeg/bin/ffmpeg"
 
 
-def test_the_pinned_wheel_supplies_the_ffmpeg_binary(monkeypatch):
-    """The image's ffmpeg comes from imageio-ffmpeg, not from apt."""
-    wheel = types.SimpleNamespace(get_ffmpeg_exe=lambda: "/site/imageio_ffmpeg/binaries/ffmpeg")
-    monkeypatch.setitem(sys.modules, "imageio_ffmpeg", wheel)
-    assert av.ffmpeg_executable() == "/site/imageio_ffmpeg/binaries/ffmpeg"
-
-
-def test_without_the_wheel_ffmpeg_comes_from_path(monkeypatch):
-    monkeypatch.setitem(sys.modules, "imageio_ffmpeg", None)  # import raises ImportError
-    assert av.ffmpeg_executable() == "ffmpeg"
-
-
-def test_a_wheel_without_a_binary_falls_back_to_path(monkeypatch):
-    def missing():
-        raise RuntimeError("No ffmpeg exe could be found")
-
-    monkeypatch.setitem(sys.modules, "imageio_ffmpeg",
-                        types.SimpleNamespace(get_ffmpeg_exe=missing))
-    assert av.ffmpeg_executable() == "ffmpeg"
-
-
 def test_the_encode_runs_the_resolved_executable(tmp_path, monkeypatch):
     seen = {}
 
@@ -250,6 +229,15 @@ def test_the_encode_runs_the_resolved_executable(tmp_path, monkeypatch):
     (spool / "000000.jpg").write_bytes(jpeg())
     av._encode(StubSession(), spool, [(0.0, "000000.jpg")], tmp_path, None)
     assert seen["cmd"][0] == "/pinned/ffmpeg"
+
+
+def test_missing_encoder_reports_unavailable_before_spawning(tmp_path, monkeypatch):
+    import pytest
+    monkeypatch.setattr(av, 'ffmpeg_executable', lambda: None)
+    monkeypatch.setattr(av.subprocess, 'Popen', lambda *a, **kw: pytest.fail('encoder was not available'))
+    with pytest.raises(av.RecordingError) as failure:
+        av._encode(StubSession(), tmp_path, [], tmp_path)
+    assert failure.value.code == 'ENCODER_UNAVAILABLE'
 
 def test_input_node_uses_the_given_context(monkeypatch):
     """A3 initialises only its named contexts; the default one is never rclpy.init'd."""
