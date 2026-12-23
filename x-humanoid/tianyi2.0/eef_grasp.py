@@ -40,56 +40,51 @@ FORCE_LEVELS = ("gentle", "medium", "firm")
 #   left_palm_link  +Y_palm = thumb side; right_palm_link -Y_palm = thumb side.
 #
 # TCP frame contract (`motus.eef_profile/1`):
-#   +Z_tcp = approach / insertion axis pointing toward the object (= -Z_palm)
-#   +Y_tcp = kept upright (+Z_torso) on side/front approaches (= thumb side!)
-#   +X_tcp = completes right-handed frame
+#   +Z_tcp = approach / insertion axis pointing OUT OF THE PALM toward the object (= +X_palm)
+#   +Y_tcp = kept upright (+Z_torso) (= thumb side)
+#   +X_tcp = completes right-handed frame (along extended fingers: -Z_palm on left, +Z_palm on right)
 #
-# Therefore:
-#   left_palm_link  -> TCP: R = diag(-1, +1, -1) = R_y(pi), quat = [0, 1, 0, 0]
-#   right_palm_link -> TCP: R = diag(+1, -1, -1) = R_x(pi), quat = [1, 0, 0, 0]
+# Why palm-normal lateral approach (`+Z_tcp = +X_palm`) instead of fingertip-forward (`-Z_palm`):
+#   A five-finger hand opens sideways (C-shape facing `+X_palm`). Approaching along `-Z_palm`
+#   (from behind the bottle straight forward along `+X_torso`) forces the 14 cm fingers and
+#   opposed thumb to slide past the bottle front — any 1-2 cm camera error pokes/pushes the
+#   bottle away. Approaching along `+X_palm` (left arm stops 12 cm to the LEFT and glides
+#   right `-Y`; right arm stops 12 cm to the RIGHT and glides left `+Y`) sweeps the fingers
+#   cleanly behind the bottle, the thumb in front, and seats the bottle straight into the
+#   open palm pocket with zero forward poking!
+#
+# Therefore (`R_flange_tcp` columns = `[X_tcp, Y_tcp, Z_tcp]` in `*_palm_link`):
+#   left_palm_link  -> TCP: X=-Z_palm, Y=+Y_palm, Z=+X_palm -> R_y(+pi/2), quat = [0, +0.70710678, 0, +0.70710678]
+#   right_palm_link -> TCP: X=+Z_palm, Y=-Y_palm, Z=+X_palm -> quat = [+0.70710678, 0, +0.70710678, 0]
 #
 # Functional grasp pocket relative to `{left,right}_palm_link` (which is already
 # 8.48 cm distal from `wrist_roll_link` per `resource/tianyi2_model.urdf`):
 #   - URDF distances from `left_palm_link`: thumb base at -1.5 cm, palm/thumb-web
-#     grasp pocket center at -5.0 cm, MCP knuckles at -6.55 cm, PIP at -10.3 cm,
-#     extended fingertips at -14.05 cm;
-#   - calibrated on Tianyi 2.0 (10.100.129.72, 2026-12-23):
-#       * -11.5 cm stopped the palm pocket 6.4 cm short (extended fingertips hit front);
-#       * -6.8 cm placed MCP knuckles behind the bottle center and left the palm/thumb
-#         web ~2.5 cm short; -5.0 cm places the true palm/thumb-web pocket at TCP so
-#         MCP knuckles sit ~1.5 cm forward of the object center for clean 90° finger wrap.
-#       * +3.2 cm is the Inspire hand's own fixed palm-pocket normal offset
-#         (independent of object size); object-size-dependent lateral clearance
-#         during insertion is computed dynamically from measured `width_m` in
-#         `plan_grasp_alignment()` using `_INSPIRE_FINGER_HALF_THICKNESS_M` +
-#         `_INSERT_LATERAL_AIR_GAP_M`.
+#     grasp pocket center at -5.0 cm, MCP knuckles at -6.55 cm, extended fingertips at -14.05 cm;
+#   - +3.2 cm along `+X_palm` is the Inspire hand's own palm-pocket center normal offset.
 INSPIRE_GRASP_POCKET_XYZ = (0.032, 0.0, -0.050)
-LEFT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 0.0, 1.0, 0.0, 0.0)
-RIGHT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 1.0, 0.0, 0.0, 0.0)
+_SQRT1_2 = math.sqrt(0.5)
+LEFT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 0.0, _SQRT1_2, 0.0, _SQRT1_2)
+RIGHT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, _SQRT1_2, 0.0, _SQRT1_2, 0.0)
 
 # Extended fingertip overhang distal to the -5.0 cm palm-pocket TCP (14.05 - 5.0 = 9.05 cm).
 INSPIRE_FINGER_LENGTH_M = 0.090
-# Physical half-thickness of Inspire RH56 fingers/palm pad (~0.9 cm) plus target
-# non-contact air gap (~0.5 cm) used by `plan_grasp_alignment()` to derive
-# object-width-adaptive lateral insertion clearance (`0.5 * width_m + 0.9 + 0.5 cm`):
-# keeps a 5 mm non-contact margin during straight insertion while staying well within
-# Inspire curled-finger wrap reach so the object seats cleanly into the palm pocket.
-_INSPIRE_FINGER_HALF_THICKNESS_M = 0.009
-_INSERT_LATERAL_AIR_GAP_M = 0.005
-# Estimated radial capsule radius across palm/fingers (~9 cm width, pending caliper
-# measurement; finger length is represented by the palm_link -> tcp_offset segment).
+# Physical half-thickness of Inspire RH56 palm pad (~0.6 cm) used to back off lateral
+# palm-normal insertion so the palm seats gently against the object's side wall
+# (`palm_backoff = max(0, 0.5 * width_m + 0.006 - 0.032)`).
+_INSPIRE_PALM_PAD_M = 0.006
+# Estimated radial capsule radius across palm/fingers (~9 cm width, pending caliper measurement).
 INSPIRE_ENVELOPE_RADIUS_M = 0.045
-# 16 cm standoff leaves ~7.0 cm clear air gap in front of extended fingertips (~9.0 cm overhang)
-# so wrist reorientation and transparent-object depth jitter during `approach` never brush the object.
-INSPIRE_DEFAULT_STANDOFF_M = 0.16
-# Default insert carries palm pocket across standoff (16 cm) + ~2.2 cm median-depth-to-center offset.
-INSPIRE_DEFAULT_INSERT_M = 0.182
+# 12 cm lateral standoff puts the open palm ~9 cm clear to the left/right of a 6.5 cm bottle
+# wall before gliding straight inward (`-Y` left / `+Y` right) to seat the object in the palm.
+INSPIRE_DEFAULT_STANDOFF_M = 0.12
+# Default lateral palm-normal insert across standoff (12 cm) minus ~0.6 cm nominal backoff.
+INSPIRE_DEFAULT_INSERT_M = 0.114
 INSPIRE_DEFAULT_RETREAT_M = 0.14
-# Natural ergonomic downward pitch (~15 deg) for tabletop side grasping on Tianyi 2.0:
-# reaching forward to tabletop height (-0.36..-0.41 m below shoulder) at 0 deg forced
-# left_wrist_pitch_joint to -39 deg, stalling motor 16 at its -22.3 deg mechanical stop;
-# 0.26 rad keeps wrist_pitch comfortably in [+14 deg, -8 deg] across the tabletop reach.
-INSPIRE_DEFAULT_APPROACH_TILT_RAD = 0.26
+# Natural ergonomic downward finger pitch (~15 deg via TCP `roll_rad`: -0.26 on left, +0.26 on right)
+# for tabletop side grasping on Tianyi 2.0: keeps wrist_pitch comfortably in [-14 deg, -3 deg]
+# (far from motor 16's -22.3 deg mechanical stop) across the entire sideways glide!
+INSPIRE_DEFAULT_FINGER_PITCH_RAD = 0.26
 # Maximum comfortable span between opposed thumb tip and curled fingers (~11 cm).
 INSPIRE_MAX_GRASP_WIDTH_M = 0.11
 
@@ -101,12 +96,12 @@ _FORCE_BIAS = {
     "firm": 10,
 }
 
-# Estimated pre-shape poses (0=open, 100=closed): thumb is rotated into opposition BEFORE
-# closing fingers so the thumb never collides with the curling index finger.
+# Pre-shape poses (0=open, 100=closed): fingers straight open and thumb rotated into open
+# C-opposition (bend=0) so an object glides straight between thumb and fingers during lateral insert.
 _PRESHAPE_ANGLES: dict[str, tuple[int, ...]] = {
-    "power": (10, 10, 10, 10, 10, 80),
+    "power": (5, 5, 5, 5, 0, 70),
     "pinch": (85, 85, 20, 15, 25, 90),
-    "wide": (0, 0, 0, 0, 0, 65),
+    "wide": (0, 0, 0, 0, 0, 60),
     "support": (45, 45, 45, 45, 10, 25),
 }
 
@@ -127,23 +122,29 @@ _THUMB_OPPOSITION_STAGE_THRESHOLD = 45
 
 def build_inspire_eef_profile(
     *,
-    approach_mode: str = "side",
-    approach_tilt_rad: float = INSPIRE_DEFAULT_APPROACH_TILT_RAD,
+    approach_mode: str = "custom",
+    finger_pitch_rad: float = INSPIRE_DEFAULT_FINGER_PITCH_RAD,
     standoff_m: float = INSPIRE_DEFAULT_STANDOFF_M,
     insert_depth_m: float = INSPIRE_DEFAULT_INSERT_M,
     retreat_m: float = INSPIRE_DEFAULT_RETREAT_M,
 ) -> dict[str, Any]:
     """Build Tianyi 2.0's `motus.eef_profile/1` declaration for Inspire 6-DoF hands.
 
-    Returned from `TianyiEefGraspPlugin.dispatch("info", ...)` so `agent-core`
-    forwards it automatically to `armnavi` and `ik` on canvas start.
+    Uses palm-normal lateral approach (`+Z_tcp = +X_palm`):
+    - `arm_l` stops `standoff_m` to the LEFT (`+Y_torso`) and approaches rightward `[0, -1, 0]`
+    - `arm_r` stops `standoff_m` to the RIGHT (`-Y_torso`) and approaches leftward `[0, +1, 0]`
+    so fingers always sweep cleanly behind the object while the open palm cradles it sideways.
     """
+    mode = str(approach_mode or "custom").strip().lower()
+    pitch = float(finger_pitch_rad)
     return {
         "schema": EEF_PROFILE_SCHEMA,
         "name": "tianyi_inspire_rh56",
         "tcp_offset": list(RIGHT_PALM_TCP_OFFSET),
-        "approach_mode": str(approach_mode or "side"),
-        "approach_tilt_rad": float(approach_tilt_rad),
+        "approach_mode": mode,
+        "approach_dir": [0.0, 1.0, 0.0] if mode == "custom" else None,
+        "approach_tilt_rad": 0.0,
+        "roll_rad": +pitch,
         "standoff_m": float(standoff_m),
         "insert_depth_m": float(insert_depth_m),
         "retreat_m": float(retreat_m),
@@ -157,10 +158,16 @@ def build_inspire_eef_profile(
             "arm_l": {
                 "name": "tianyi_inspire_rh56_left",
                 "tcp_offset": list(LEFT_PALM_TCP_OFFSET),
+                "approach_mode": mode,
+                "approach_dir": [0.0, -1.0, 0.0] if mode == "custom" else None,
+                "roll_rad": -pitch,
             },
             "arm_r": {
                 "name": "tianyi_inspire_rh56_right",
                 "tcp_offset": list(RIGHT_PALM_TCP_OFFSET),
+                "approach_mode": mode,
+                "approach_dir": [0.0, 1.0, 0.0] if mode == "custom" else None,
+                "roll_rad": +pitch,
             },
         },
     }
@@ -376,48 +383,40 @@ def plan_grasp_alignment(
             pass
 
     # Median depth over a front surface sits ~0.15*W behind the frontmost tangent,
-    # so add ~0.35 * width (clamped [1.2, 2.8] cm, default 2.2 cm) to align the
-    # -5.0 cm palm/thumb-web pocket with the object's geometric center while placing
-    # the MCP knuckles ~1.5 cm forward for clean 90° finger wrap.
+    # so shift the palm pocket forward along `+X_torso` by `surface_to_center_m`
+    # (`+dx_tcp` on left arm where `+X_tcp = +X_torso`, `-dx_tcp` on right arm where
+    # `+X_tcp = -X_torso`) so the -5.0 cm palm pocket aligns with the object's geometric
+    # center while the thumb sweeps in front and the four fingers sweep behind.
     surface_to_center_m = (
         max(0.012, min(0.028, 0.35 * float(width_m)))
         if width_m is not None
         else 0.022
     )
-    if gtype == "pinch":
-        # Opposed thumb + index pinch zone sits ~3.5-5.0 cm forward of the -5.0 cm palm TCP;
-        # keep slightly more margin on steep angled/top_down approaches (>= 0.40 rad) so fingertips clear the tabletop.
-        pinch_back = 0.050 if (approach_mode == "top_down" or approach_tilt >= 0.40) else 0.035
-        insert_depth_m = max(0.0, standoff_m - pinch_back)
-    elif gtype == "wide":
-        insert_depth_m = max(0.0, standoff_m + min(0.026, surface_to_center_m))
-    elif gtype == "support":
-        insert_depth_m = max(0.0, standoff_m + 0.018)
-    else:
-        insert_depth_m = max(0.0, standoff_m + surface_to_center_m)
+    obj_half_w = 0.5 * float(width_m) if width_m is not None else 0.0325
+    # Along the palm-normal `+Z_tcp` insertion axis (`-Y` left / `+Y` right),
+    # `INSPIRE_GRASP_POCKET_XYZ[0]` (3.2 cm) already offsets the palm plane from TCP.
+    # Back off only for wider objects so the palm pad seats gently against the side wall.
+    palm_backoff = max(
+        0.0,
+        min(0.035, obj_half_w + _INSPIRE_PALM_PAD_M - float(INSPIRE_GRASP_POCKET_XYZ[0])),
+    )
 
     dx_tcp = 0.0
     dy_tcp = 0.0
     if gtype == "pinch":
+        insert_depth_m = max(0.0, standoff_m - max(0.015, palm_backoff))
+        # Pull pinch slightly backward along `-X_torso` so opposed thumb+index fingertips meet the object.
+        dx_tcp = -0.025 if resolved_side == "left" else +0.025
         dy_tcp = 0.0 if (approach_mode == "top_down" or approach_tilt >= 0.40) else -0.012
     elif gtype in ("power", "wide"):
-        # Compute lateral palm clearance dynamically from the measured object width
-        # rather than assuming one fixed bottle radius:
-        #   desired palm-plane offset = object half-width + finger half-thickness + air gap
-        # Subtract the hand's static tcp_offset.x so narrow bottles, standard 7 cm
-        # bottles, and 9.5 cm mugs all get the same ~0.5 cm non-contact air gap
-        # during straight insertion while remaining within Inspire finger wrap reach.
-        obj_half_w = 0.5 * float(width_m) if width_m is not None else 0.0325
-        desired_lateral_m = (
-            obj_half_w + _INSPIRE_FINGER_HALF_THICKNESS_M + _INSERT_LATERAL_AIR_GAP_M
-        )
-        palm_clear = max(
-            0.0,
-            min(0.045, desired_lateral_m - float(INSPIRE_GRASP_POCKET_XYZ[0])),
-        )
-        dx_tcp = +palm_clear if resolved_side == "left" else -palm_clear
+        insert_depth_m = max(0.0, standoff_m - palm_backoff)
+        dx_tcp = +surface_to_center_m if resolved_side == "left" else -surface_to_center_m
     elif gtype == "support":
+        insert_depth_m = max(0.0, standoff_m - palm_backoff)
         dy_tcp = -0.025
+    else:
+        insert_depth_m = max(0.0, standoff_m - palm_backoff)
+        dx_tcp = +surface_to_center_m if resolved_side == "left" else -surface_to_center_m
 
     warnings: list[str] = []
     if width_m is not None and width_m > INSPIRE_MAX_GRASP_WIDTH_M:
@@ -620,8 +619,10 @@ class TianyiEefGraspPlugin:
                 return default
             return max(lo, min(hi, val)) if math.isfinite(val) else default
 
-        raw_mode = str(self._cfg.get("approach_mode") or "side").strip().lower()
-        self._approach_mode = raw_mode if raw_mode in ("side", "top", "front") else "side"
+        raw_mode = str(self._cfg.get("approach_mode") or "custom").strip().lower()
+        self._approach_mode = (
+            raw_mode if raw_mode in ("custom", "side", "top_down", "front") else "custom"
+        )
         self._standoff_m = _cfg_float("standoff_m", INSPIRE_DEFAULT_STANDOFF_M, 0.0, 0.5)
         self._insert_depth_m = _cfg_float("insert_depth_m", INSPIRE_DEFAULT_INSERT_M, 0.0, 0.5)
         self._retreat_m = _cfg_float("retreat_m", INSPIRE_DEFAULT_RETREAT_M, 0.0, 0.5)

@@ -313,9 +313,18 @@ def test_inspire_eef_profile_and_alignment_planner():
     prof = eef_grasp_mod.build_inspire_eef_profile()
     assert prof["schema"] == "motus.eef_profile/1"
     assert prof["name"] == "tianyi_inspire_rh56"
-    assert prof["approach_mode"] == "side"
-    assert prof["arms"]["arm_l"]["tcp_offset"][3:] == [0.0, 1.0, 0.0, 0.0]
-    assert prof["arms"]["arm_r"]["tcp_offset"][3:] == [1.0, 0.0, 0.0, 0.0]
+    assert prof["approach_mode"] == "custom"
+    # Palm-normal lateral approach: left arm moves rightward [0,-1,0], right arm moves leftward [0,+1,0]
+    assert prof["arms"]["arm_l"]["approach_dir"] == [0.0, -1.0, 0.0]
+    assert prof["arms"]["arm_r"]["approach_dir"] == [0.0, 1.0, 0.0]
+    assert prof["arms"]["arm_l"]["roll_rad"] == pytest.approx(-0.26, abs=1e-4)
+    assert prof["arms"]["arm_r"]["roll_rad"] == pytest.approx(0.26, abs=1e-4)
+    assert prof["arms"]["arm_l"]["tcp_offset"][3:] == pytest.approx(
+        [0.0, math.sqrt(0.5), 0.0, math.sqrt(0.5)], abs=1e-5
+    )
+    assert prof["arms"]["arm_r"]["tcp_offset"][3:] == pytest.approx(
+        [math.sqrt(0.5), 0.0, math.sqrt(0.5), 0.0], abs=1e-5
+    )
 
     # Small object -> auto selects pinch with shorter insert & downward Y bias
     pinch_plan = eef_grasp_mod.plan_grasp_alignment(
@@ -325,11 +334,11 @@ def test_inspire_eef_profile_and_alignment_planner():
     assert pinch_plan["side"] == "right"
     assert pinch_plan["grasp_type"] == "pinch"
     assert pinch_plan["preshape_angles"][5] == 90  # thumb pre-opposed
-    assert pinch_plan["align_and_insert"]["insert_depth_m"] == pytest.approx(0.085, abs=1e-4)
+    assert pinch_plan["align_and_insert"]["insert_depth_m"] == pytest.approx(0.105, abs=1e-4)
     assert pinch_plan["align_and_insert"]["offset_tcp"][1] < 0.0
 
-    # Cup (6.5 cm) -> power grasp; mirrored lateral offset between left and right hand,
-    # and insert_depth_m carries the palm pocket past the front surface to object center.
+    # Cup (6.5 cm) -> power grasp; lateral palm-normal insert backs off gently for palm pad
+    # while mirrored dx_tcp shifts the palm pocket forward along +X_torso to object center.
     plan_r = eef_grasp_mod.plan_grasp_alignment(
         "right", handoff={"standoff_m": 0.12, "target_extent_m": [0.065, 0.11]}
     )
@@ -337,17 +346,16 @@ def test_inspire_eef_profile_and_alignment_planner():
         "left", handoff={"standoff_m": 0.12, "target_extent_m": [0.065, 0.11]}
     )
     assert plan_r["grasp_type"] == "power"
-    assert plan_r["align_and_insert"]["insert_depth_m"] == pytest.approx(0.12 + 0.02275, abs=1e-4)
+    assert plan_r["align_and_insert"]["insert_depth_m"] == pytest.approx(0.1135, abs=1e-4)
     assert plan_r["align_and_insert"]["offset_tcp"][0] == -plan_l["align_and_insert"]["offset_tcp"][0]
+    assert plan_l["align_and_insert"]["offset_tcp"][0] == pytest.approx(0.0228, abs=1e-4)
     assert prof["arms"]["arm_l"]["tcp_offset"][:3] == pytest.approx([0.032, 0.0, -0.050], abs=1e-4)
-    assert prof["approach_tilt_rad"] == pytest.approx(0.26, abs=1e-4)
-    # Lateral palm clearance scales dynamically with measured object width (slim vs standard vs wide)
+    # Lateral palm-normal insert depth decreases cleanly as object width grows (palm seats on side wall)
     slim_plan = eef_grasp_mod.plan_grasp_alignment("left", object_width_m=0.045)
     std_plan = eef_grasp_mod.plan_grasp_alignment("left", object_width_m=0.070)
     mug_plan = eef_grasp_mod.plan_grasp_alignment("left", object_width_m=0.095)
-    assert slim_plan["align_and_insert"]["offset_tcp"][0] < std_plan["align_and_insert"]["offset_tcp"][0]
-    assert std_plan["align_and_insert"]["offset_tcp"][0] < mug_plan["align_and_insert"]["offset_tcp"][0]
-    assert std_plan["align_and_insert"]["offset_tcp"][0] == pytest.approx(0.017, abs=1e-4)
+    assert slim_plan["align_and_insert"]["insert_depth_m"] > std_plan["align_and_insert"]["insert_depth_m"]
+    assert std_plan["align_and_insert"]["insert_depth_m"] > mug_plan["align_and_insert"]["insert_depth_m"]
 
     # Oversized object -> wide grasp + explicit warning
     wide_plan = eef_grasp_mod.plan_grasp_alignment("right", object_width_m=0.14)
