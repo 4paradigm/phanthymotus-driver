@@ -1557,7 +1557,6 @@ Each hook entry maps a `hook_id` to an action + params that will be called direc
 | `on_interrupt_speak` | User barge-in (speech) | Stop TTS |
 | `on_interrupt_motion` | Emergency stop | Stop locomotion |
 | `on_interrupt_all` | Full interrupt | Stop all outputs |
-| `on_interrupt_recording` | Driver-defined, via explicit recording stop | T800 joint recorder `record_stop` |
 | `on_interrupt_vision_capture` | Driver-defined, via explicit video cancellation | Kuavo 5-W `vision_capture.cancel` |
 | `on_notify` | LLM produced a notify-worthy content string | Speak it (`{"action": "speak"}`), or flash/blink if no speaker |
 
