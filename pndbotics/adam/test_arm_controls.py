@@ -3,46 +3,17 @@
 from __future__ import annotations
 
 import math
-import sys
 import time
 import types
 import unittest
 
-sys.modules.setdefault("numpy", types.ModuleType("numpy"))
-
+from lowcmd_fixtures import (FakePublisher as _FakePublisher,
+                             fake_lowcmd as _fake_lowcmd,
+                             prime_arm_plugin as _prime_arm_plugin)
 import device
 from device import (ADAM_PRO_JOINTS, ARM_ACTIONS, ARM_JOINT_CONTROLS,
                     ARM_POSES, ArmControlPlugin, ArmGesturePlugin, HandPlugin,
                     HandGesturePlugin, _arm_target_radians)
-
-
-class _FakePublisher:
-    def __init__(self):
-        self.commands = []
-
-    def Write(self, command, **kwargs):
-        self.commands.append(command)
-
-
-def _fake_lowcmd(dof):
-    return types.SimpleNamespace(
-        mode_pr=0,
-        motor_cmd=[types.SimpleNamespace(mode=0, q=0.0, dq=0.0, tau=0.0,
-                                         kp=0.0, kd=0.0, ki=0.0)
-                   for _ in range(dof)],
-    )
-
-
-def _prime_arm_plugin(publisher):
-    plugin = ArmControlPlugin({}, "", None, dds_lowcmd_pub=publisher)
-    plugin._hold_q = [index / 100.0 for index in range(31)]
-    plugin._current_q = plugin._hold_q.copy()
-    plugin._seg_current = plugin._hold_q.copy()
-    plugin._seg_start = {}
-    plugin._seg_span = plugin._DEFAULT_TRANSITION_SECONDS
-    plugin._seg_started_at = time.monotonic()
-    plugin._state_ready.set()
-    return plugin
 
 
 class ArmControlTests(unittest.TestCase):
@@ -227,11 +198,17 @@ class ArmControlTests(unittest.TestCase):
         neck = ADAM_PRO_JOINTS.index("neckYaw")
         plugin._target_q[waist] = 0.2
         plugin._target_q[neck] = 0.1
+        plugin._seg_start = {waist: 0., neck: 0.}
         original_factory = getattr(device, "pnd_adam_msg_dds__LowCmd_", None)
         device.pnd_adam_msg_dds__LowCmd_ = _fake_lowcmd
         try:
             plugin._release_started_at = time.monotonic() - 2.0
             plugin._write_command(0.02)
+            # The worker can tick again before the stopping thread wakes up.
+            plugin._write_command(0.02)
+            self.assertEqual(len(publisher.commands), 1)
+            self.assertFalse(plugin._streaming)
+            self.assertEqual(plugin._seg_start, {})
         finally:
             if original_factory is None:
                 del device.pnd_adam_msg_dds__LowCmd_

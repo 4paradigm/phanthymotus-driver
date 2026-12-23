@@ -1947,6 +1947,10 @@ class ArmControlPlugin:
                 if finish_release:
                     self._release_started_at = None
                     self._active = False
+                    # Retire the segment with its targets. The writer may
+                    # tick again before the thread waiting in stop wakes up.
+                    self._streaming = False
+                    self._seg_start.clear()
                     self._target_q.clear()
                     self._soft_arms = True
         except Exception as exc:

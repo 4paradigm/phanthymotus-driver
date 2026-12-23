@@ -10,8 +10,8 @@ from device import ADAM_PRO_JOINTS, HEAD_JOINT_CONTROLS, UPPER_BODY_MAX_VELOCITY
 
 FORMAT = "control/head_velocity"
 AXES = ("pitch", "yaw")  # wy positive down, wz positive left
-# Three observed 10 Hz Navi periods from receipt of detections at Navi.
-# See HEAD_SERVO.md for clock semantics and the measured feedback margins.
+# Three observed 10 Hz periods after Navi receives the VOP detections.
+# Camera acquisition and upstream VOP latency are outside this budget.
 MAX_OBS_AGE_MS = 300
 WATCHDOG_MS = 500
 MAX_SPEED = UPPER_BODY_MAX_VELOCITY_RAD_S
@@ -58,7 +58,8 @@ class HeadServoPlugin:
     separate lock for them and never wait while holding the controller lock.
     """
 
-    name = "head_servo"
+    PREFIX = "head_servo"
+    name = PREFIX
 
     def __init__(self, arm, executor, feedback, power, conflict=None):
         self.arm = arm
@@ -190,9 +191,18 @@ class HeadServoPlugin:
             self._new_sink()
             subscription = self._subscribe(topic, token)
         except Exception as exc:
-            arm.detach_target_provider(self)
-            self._monitor(False)
-            return error(f"head_servo 启动失败，{exc}")
+            # No input session was published, so there is no active ramp to
+            # monitor. Attempt both cleanups even if the first one fails.
+            failures = [f"head_servo 启动失败，{exc}"]
+            try:
+                arm.detach_target_provider(self)
+            except RuntimeError as detach_error:
+                failures.append(f"释放预留失败，{detach_error}，请重试 stop")
+            try:
+                self._monitor(False)
+            except Exception as monitor_error:
+                failures.append(f"停止反馈监测失败，{monitor_error}")
+            return {**error("；".join(failures)), "reserved": arm.target_provider is self}
         with arm.target_lock:
             self.subscription, self.session, self.topic = subscription, token, topic
             self.instance = instance
@@ -247,8 +257,6 @@ class HeadServoPlugin:
         power = self.power.cached_status()
         if power.get("emergency_stop") is not False:
             raise ValueError(power.get("message") or "PAC power or estop unavailable")
-        if not self.arm.writer_matched():
-            raise ValueError("rt/lowcmd has no matched DDS reader")
         motors = state.motor_state
         if len(motors) != len(ADAM_PRO_JOINTS):
             raise ValueError(f"expected {len(ADAM_PRO_JOINTS)} motors, received {len(motors)}")
@@ -263,6 +271,12 @@ class HeadServoPlugin:
             angle = q[i]
             if abs(angle) > limit:
                 raise ValueError(f"{axis}: {math.degrees(angle):.2f}° outside ±{math.degrees(limit):g}°")
+        if not self.arm.writer_matched():
+            # Discovery can lag startup. Once we own the body, loss of the
+            # reader is a fault, including during release or fault recovery.
+            if self.arm.lowcmd_active:
+                raise ValueError("rt/lowcmd has no matched DDS reader")
+            return None
         return q
 
     def fault_locked(self, reason):
@@ -280,6 +294,13 @@ class HeadServoPlugin:
         if takeover and not releasing and not any(self.rate):
             return None
         q = self._sample(takeover=takeover)
+        if q is None:
+            # Discard the unmatched command. Discovery alone must never start
+            # motion or accumulate slew steps before the next fresh command.
+            self._hold()
+            self.sink.rebase([0.] * 6)
+            self.reason = "waiting for rt/lowcmd DDS reader and a fresh head_cmd"
+            return None
         actual = tuple(q[i] for i in self.indices)
         if takeover:
             self.target = actual

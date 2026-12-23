@@ -100,6 +100,8 @@ plugins:
   waist:
     enabled: true
   head_servo:
+    # Register the card so the canvas can configure it. No takeover until
+    # allow_full_body_hold (default false) and a fresh nonzero head_cmd.
     enabled: true
   head:
     enabled: true

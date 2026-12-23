@@ -10,12 +10,9 @@ description: "PNDbotics Adam — RL gRPC运动控制 + FSM/动作/安全执行 +
 build_context_extras:
   - ../../common
 # Cards this bundle exposes, for resource-center's driver marketplace listing.
-# Kept in sync by hand with config.yaml's `plugins.*.enabled` — the state,
-# estop, loco, focused RL execution, camera, capture, arm, hand, hand_state and
-# model and mic plugins are enabled, so every tool
-# they expose is listed. camera_pointcloud is included even though its nested
-# `camera.pointcloud.enabled` defaults to false — that only gates whether the
-# point-cloud stream auto-starts, not whether the card is discoverable.
+# Keep in sync with config.yaml. arm, waist, head and head_servo are
+# discoverable by default. head_servo requires per-instance full-body
+# consent before start. camera_pointcloud has a separate stream switch.
 cards:
   - { name: mic,                type: sensor }
   - { name: joints,             type: sensor }

@@ -66,6 +66,8 @@ class AdamStatePluginTests(unittest.TestCase):
             _topic_robot_state="/adam/state/robot",
             _topic_imu="/adam/state/imu",
             _topic_battery="/adam/state/battery",
+            _topic_leg_odom_json="/adam/state/leg_odometry",
+            _topic_leg_odom="/adam/state/odom",
             set_active=mock.Mock(),
         )
         with mock.patch.object(self.device, "_StatePublisherNode", return_value=node):
@@ -91,6 +93,35 @@ class AdamStatePluginTests(unittest.TestCase):
             [{"topic": "/adam/state/robot", "format": "data/json"}],
             plugin.dispatch("info", {"_tool_name": "robot_state"})["topic_out"],
         )
+
+
+class AdamHeadServoTests(unittest.TestCase):
+    def test_bundled_card_is_discoverable_but_requires_explicit_consent(self):
+        import yaml
+
+        device = load_device()
+        config = yaml.safe_load((DRIVER / "config.yaml").read_text())
+        # Keep the shipped arm and head settings. No hardware plugins or ROS.
+        for name, settings in config["plugins"].items():
+            if name not in ("arm", "head_servo"):
+                settings["enabled"] = False
+        with mock.patch.dict(sys.modules, {"device": device}), \
+             mock.patch.object(sys, "path", [str(DRIVER), *sys.path]), \
+             mock.patch.object(device, "HAS_ROS2", True):
+            sys.modules.pop("head_servo", None)
+            bundle = device.AdamDeviceBundle(config, "adam", mock.Mock(), None)
+        servo = bundle._tool_map["head_servo"]
+        self.assertEqual(servo.PREFIX, "head_servo")
+        tool = servo.get_tool()
+        self.assertIs(tool["configSchema"]["properties"]["allow_full_body_hold"]["default"], False)
+        self.assertEqual(tool["topic_in"][0]["format"], "control/head_velocity")
+        result = bundle.dispatch("head_servo", {"action": "start", "input_topic": "/navi/head_cmd"})
+        self.assertEqual(result["state"], "error")
+        self.assertIn("31 轴", result["error"])
+        info = bundle.dispatch("head_servo", {"action": "info"})
+        self.assertFalse(info["reserved"])
+        self.assertEqual(info["writes"], 0)
+        self.assertEqual(info["control_interface"]["rate"]["max_obs_age_ms"], 300)
 
 
 class AdamBatteryPayloadTests(unittest.TestCase):

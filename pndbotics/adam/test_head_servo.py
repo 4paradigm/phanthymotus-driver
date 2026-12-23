@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from test_arm_controls import _fake_lowcmd, _prime_arm_plugin
+from lowcmd_fixtures import fake_lowcmd, prime_arm_plugin
 import device
 from head_servo import HeadServoPlugin, LEAD, build_descriptor
 
@@ -26,7 +26,7 @@ class HeadTests(unittest.TestCase):
         self.now = 1000.
         for name in ("time", "monotonic"):
             stack.enter_context(patch.object(time, name, lambda: self.now))
-        stack.enter_context(patch.object(device, "pnd_adam_msg_dds__LowCmd_", _fake_lowcmd, create=True))
+        stack.enter_context(patch.object(device, "pnd_adam_msg_dds__LowCmd_", fake_lowcmd, create=True))
         self.node = Mock()
         self.ros_modules = {
             "rclpy.node": SimpleNamespace(Node=Mock(return_value=self.node)),
@@ -35,7 +35,7 @@ class HeadTests(unittest.TestCase):
         self.pub = Mock()
         self.pub.Write.return_value = True
         self.pub.IsMatched.return_value = True
-        self.arm = _prime_arm_plugin(self.pub)
+        self.arm = prime_arm_plugin(self.pub)
         self.arm.start = Mock()
         self.motors = [SimpleNamespace(q=-i/100., dq=0., state=0) for i in range(31)]
         self.sample = SimpleNamespace(motor_state=self.motors, tick=1)
@@ -257,18 +257,64 @@ class HeadTests(unittest.TestCase):
         self.assertTrue(self.servo.paused)
         self.pub.Write.assert_not_called()
 
-    def test_power_match_and_motor_fault(self):
+    def test_discovery_discards_unmatched_commands_without_latching_a_fault(self):
         self.start()
-        for power, match, state in ((True, True, 0), (None, True, 0),
-                                    (False, False, 0), (False, True, 1)):
+        self.pub.IsMatched.return_value = False
+        for _ in range(4):
+            self.send(.5, 0.)
+            self.assertIsNone(self.tick())
+        info = self.servo.dispatch("info", {})
+        self.assertEqual("running", info["state"])
+        self.assertFalse(info["fault"])
+        self.assertFalse(info["lowcmd_active"])
+        self.assertIn("waiting", info["reason"])
+        self.pub.IsMatched.return_value = True
+        self.assertIsNone(self.tick())  # a match cannot replay the last velocity
+        self.motors[0].q += .01
+        self.send(.5, 0.)
+        out = self.tick()
+        self.assertEqual(out[0], self.motors[0].q)
+        self.assertAlmostEqual(out[16], self.motors[16].q + .002)
+
+    def test_reader_loss_after_takeover_requires_resume_and_fresh_input(self):
+        self.start()
+        self.send()
+        self.tick()
+        self.pub.IsMatched.return_value = False
+        self.assertIsNone(self.tick())
+        self.assertIn("no matched DDS reader", self.servo.fault)
+        self.assertEqual("error", self.servo.dispatch("resume", {})["state"])
+        self.pub.IsMatched.return_value = True
+        self.send()
+        self.assertIsNone(self.tick())
+        self.assertEqual("running", self.servo.dispatch("resume", {})["state"])
+        self.assertIsNone(self.tick())
+        self.send()
+        self.assertIsNotNone(self.tick())
+
+    def test_power_and_motor_fault(self):
+        self.start()
+        for power, state in ((True, 0), (None, 0), (False, 1)):
             self.power["emergency_stop"] = power
-            self.pub.IsMatched.return_value = match
             self.motors[1].state = state
             self.servo.dispatch("resume", {})
             self.send()
             self.tick()
             self.assertTrue(self.servo.paused)
         self.pub.Write.assert_not_called()
+
+    def test_dds_write_does_not_hold_target_lock(self):
+        def write(_command):
+            if not self.arm.target_lock.acquire(blocking=False):
+                return False
+            self.arm.target_lock.release()
+            return True
+
+        self.pub.Write.side_effect = write
+        self.start()
+        self.send()
+        self.tick()
+        self.assertEqual(self.servo.writes, 1, self.servo.fault)
 
     def test_write_failure_pauses(self):
         self.start()
@@ -286,6 +332,28 @@ class HeadTests(unittest.TestCase):
             out = self.tick()
         self.assertAlmostEqual(out[pitch], self.motors[pitch].q + LEAD)
         self.assertAlmostEqual(out[yaw], self.motors[yaw].q - LEAD)
+
+    def test_low_speed_lag_catchup_and_zero_do_not_generate_a_target_jump(self):
+        # Approximate the observed slow yaw, lag and catch-up with fresh
+        # 10 Hz inputs and stationary feedback between encoder changes.
+        self.start()
+        yaw = self.servo.indices[1]
+        self.motors[yaw].q = math.radians(13.)
+        target = self.motors[yaw].q
+        for i in range(65):
+            if i % 5 == 0:
+                self.send(0., -.046)
+            if i == 60:
+                self.motors[yaw].q -= math.radians(2.82)
+            new = self.tick()[yaw]
+            self.assertAlmostEqual(new - target, -.046 * .02)
+            target = new
+        self.send(0., 0.)
+        hold = self.motors[yaw].q
+        self.assertEqual(self.tick()[yaw], hold)
+        self.motors[yaw].q += math.radians(.01)
+        for _ in range(30):
+            self.assertEqual(self.tick()[yaw], hold)
 
     def test_active_limits_in_both_directions(self):
         pitch, yaw = self.servo.indices
@@ -402,6 +470,25 @@ class HeadTests(unittest.TestCase):
         self.node.create_subscription.side_effect = None
         self.start()
 
+    def test_start_failure_reports_cleanup_failures_and_still_disables_monitors(self):
+        self.servo.dispatch("config", ALLOW)
+        self.node.create_subscription.side_effect = RuntimeError("bad ROS topic")
+        self.state.set_servo_active.side_effect = [None, RuntimeError("polling error")]
+        with patch.dict(sys.modules, self.ros_modules), patch.object(
+                self.arm, "detach_target_provider", side_effect=RuntimeError("release error")):
+            result = self.servo.dispatch("start", START)
+        self.assertEqual("error", result["state"])
+        self.assertTrue(result["reserved"])
+        for reason in ("bad ROS topic", "release error", "polling error"):
+            self.assertIn(reason, result["error"])
+        self.assertFalse(self.estop.servo_active)
+        self.state.set_servo_active.assert_called_with(False)
+        self.assertIsNone(self.tick())
+        self.state.set_servo_active.side_effect = None
+        self.assertFalse(self.servo.stop()["reserved"])
+        self.node.create_subscription.side_effect = None
+        self.start()
+
     def test_motion_already_running_blocks_start(self):
         bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
         loco = device.RlLocoPlugin({}, "", None, Mock())
@@ -505,13 +592,13 @@ class HeadTests(unittest.TestCase):
 
 
 class WorkerTests(unittest.TestCase):
-    @patch.object(device, "pnd_adam_msg_dds__LowCmd_", _fake_lowcmd, create=True)
+    @patch.object(device, "pnd_adam_msg_dds__LowCmd_", fake_lowcmd, create=True)
     def test_shared_feedback_outlives_concurrent_canvas_sensor_stops(self):
         # Exercise the real polling and 50 Hz writer threads with local I/O.
         publisher = Mock()
         written = threading.Event()
         publisher.Write.side_effect = lambda _: written.set() or True
-        arm = _prime_arm_plugin(publisher)
+        arm = prime_arm_plugin(publisher)
         arm._RELEASE_SECONDS = .2
         self.addCleanup(arm.stop)
         reader = Mock()
