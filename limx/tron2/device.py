@@ -586,8 +586,9 @@ class Adapter:
                 raise MoveError('机器人连接或上肢配置已改变，复位中止', None)
 
         try:
+            servo_paused = False
             if getattr(self, 'arm_servo', None) is not None:
-                await self.arm_servo.preempt()
+                servo_paused = await self.arm_servo.preempt()
             await self.motion.ensure_available()
             checkpoint()
             read = getattr(reader, 'read_gripper', None)
@@ -601,11 +602,11 @@ class Adapter:
             if (not has_rpc and not release and isinstance(raw, dict) and raw.get('result', 'success') == 'success'
                     and not {'left_opening', 'right_opening'}.intersection(raw)
                     and all(v is None for k, v in raw.items() if k != 'result')):
-                return
+                return servo_paused
             if raw is None or raw == {}:
                 if release:
                     raise MoveError('无有效夹爪状态，不能松爪或复位', False)
-                return
+                return servo_paused
             state = gripper_state_data(raw)
             held = [side for side in ('left', 'right') if 10 <= state[side]['opening'] <= 75]
             if held and not release:
@@ -617,6 +618,7 @@ class Adapter:
                 except asyncio.TimeoutError as exc:
                     raise MoveError('松爪完成确认超时，机械臂未复位，请检查夹爪', None) from exc
                 checkpoint()
+            return servo_paused
         finally:
             self._reset_cancel = None
 
@@ -659,6 +661,7 @@ class Adapter:
             if self._reset_cancel is not None and args.get('action') in ('start', 'resume'):
                 raise MoveError('机械臂正在准备复位，不能启动伺服', False)
             return await self.arm_servo.call(args)
+        servo_paused = False
         # Explicit commands outrank the stream. Await its in-flight send and
         # release writer ownership before admitting another motor owner.
         if (name == 'pose' and data.get('status') == 'validated' or
@@ -671,11 +674,11 @@ class Adapter:
                 raise MoveError('机械臂正在准备复位，暂不接受其他动作', False)
             if name == 'arm_control' and data.get('action') in ('reset', 'reset_to_work') and (
                     self.reader.configuration.get('mode') == 'upper_limb' or args.get('release_gripper')):
-                await self._prepare_reset(args)
+                servo_paused = await self._prepare_reset(args)
                 # Re-plan from fresh joint feedback after any gripper movement.
                 data = self.call(name, args)
             elif getattr(self, 'arm_servo', None) is not None:
-                await self.arm_servo.preempt()
+                servo_paused = await self.arm_servo.preempt()
                 if self._reset_cancel is not None:
                     raise MoveError('机械臂正在准备复位，暂不接受其他动作', False)
         if name=='loco_leg':
@@ -693,12 +696,17 @@ class Adapter:
             data = await self.cameras[name].call(args.get('action', 'info'))
         if name == 'arm_control' and data.get('action') in ARM_ACTIONS:
             action = data['action']
+            details = {key: data[key] for key in (
+                'pose_sha256', 'home_source', 'routed_via_intermediate', 'routed_via_high_retract',
+                'stages_total', 'target_pose', 'reset_head', 'head_target_deg') if key in data}
+            if servo_paused is True:
+                details['servo_paused'] = True
+                details['servo_pause_hint'] = (
+                    "loco_servo_arm was paused by arm_control; call loco_servo_arm(action='resume') "
+                    'before resuming VLA streaming')
             if action == 'move':
-                data = await self.motion.dispatch(action, data['joint'], data['time'], {})
+                data = await self.motion.dispatch(action, data['joint'], data['time'], details)
             else:
-                details = {key: data[key] for key in (
-                    'pose_sha256', 'home_source', 'routed_via_intermediate', 'routed_via_high_retract',
-                    'stages_total', 'target_pose', 'reset_head', 'head_target_deg') if key in data}
                 stages = data['stages']
                 if action in ('raise_to_workbench', 'reset_to_work') or len(stages) > 1:
                     data = await self.motion.dispatch_stages(action, stages, details)

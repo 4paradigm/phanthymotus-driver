@@ -188,6 +188,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def start(self):
         return await self.p.call({'action': 'start', 'input_topic': '/test/control'})
 
+    async def test_preempt_reports_only_a_new_pause(self):
+        self.assertIs(await self.p.preempt(), False)
+        await self.start()
+        self.assertIs(await self.p.preempt(), True)
+        self.assertTrue(self.p.paused)
+        self.assertIs(await self.p.preempt(), False)
+        await self.p.call({'action': 'resume'})
+        self.assertIs(await self.p.preempt(), True)
+
     async def test_start_stop_inert_and_restartable(self):
         with self.assertRaises(ValueError):
             await self.p.call({'action': 'start'})
@@ -424,6 +433,71 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_arm_preemption_receipt_is_local_to_admission_and_acp(self):
+        from device import Adapter
+        from reset import DEFAULT_NATURAL_HOME_Q, HomeFileMissingError
+        from workbench import WORKBENCH_READY_Q
+
+        reader = Reader()
+        reader.ws, reader.serial = SimpleNamespace(closed=False), 'DACH_TRON2A_TEST'
+        reader.read_gripper = AsyncMock(return_value={})
+        adapter = Adapter(None, {'enabled_cards': ['arm_control', 'loco_servo_arm']}, reader=reader)
+        adapter.reset.load = unittest.mock.Mock(side_effect=HomeFileMissingError)
+        servo = adapter.arm_servo
+        servo.publisher = Bus()
+        self.addAsyncCleanup(servo.close)
+        self.addAsyncCleanup(adapter.motion.close)
+        report = adapter.motion.report = AsyncMock(return_value=True)
+
+        async def send(target, duration):
+            reader.q[:14] = target
+            return {'status': 'accepted', 'message': 'vendor ACK', 'motion_sent': True}
+
+        reader.send_movej = send
+        adapter.motion.wait_for_arrival = AsyncMock(side_effect=lambda job: {'arrival_verified': True})
+
+        async def check(action, paused, expected='completed', **kwargs):
+            report.reset_mock()
+            accepted = await adapter.execute_tool('arm_control', dict(action=action, **kwargs))
+            await adapter.motion.task
+            report.assert_awaited_once()
+            key, status, result = report.await_args.args
+            self.assertEqual(key, accepted['action_id'])
+            self.assertEqual(status, expected)
+            self.assertEqual(accepted['message'], 'vendor ACK')
+            for receipt in (accepted, result):
+                if paused:
+                    self.assertIs(receipt['servo_paused'], True)
+                    self.assertEqual(receipt['servo_pause_hint'],
+                        "loco_servo_arm was paused by arm_control; call loco_servo_arm(action='resume') "
+                        'before resuming VLA streaming')
+                else:
+                    self.assertNotIn('servo_paused', receipt)
+                    self.assertNotIn('servo_pause_hint', receipt)
+            self.assertEqual(servo.paused, servo.running)
+            return result
+
+        await check('move', False, joint=[0.] * 14)
+        await servo.call({'action': 'start', 'input_topic': '/test/control'})
+        await check('move', True, joint=list(DEFAULT_NATURAL_HOME_Q))
+        await check('move', False, joint=list(DEFAULT_NATURAL_HOME_Q))
+        await servo.call({'action': 'resume'})
+        self.assertEqual((await check('reset', True))['stages_total'], 1)
+        await servo.call({'action': 'resume'})
+        await check('raise_to_workbench', True)
+        self.assertEqual(reader.q[:14], list(WORKBENCH_READY_Q))
+        await servo.call({'action': 'resume'})
+        reader.read_gripper.return_value = {'result': 'success'}  # Arm-only transport.
+        self.assertEqual((await check('reset', True))['stages_total'], 2)
+        await servo.call({'action': 'resume'})
+        reader.read_gripper.return_value = dict(result='success', left_opening=94, right_opening=94,
+                                                left_speed=0, right_speed=0, left_force=0, right_force=0)
+        await check('reset_to_work', True, reset_head=False)
+        await servo.call({'action': 'resume'})
+        adapter.motion.wait_for_arrival.side_effect = ValueError('feedback lost')
+        failed = await check('move', True, expected='error', joint=[0.] * 14)
+        self.assertEqual(failed['error'], 'feedback lost')
+
     async def test_public_mcp_lifecycle_and_declared_config(self):
         from device import Adapter
         a = Adapter(lambda *args: None, {'enabled_cards': ['loco_servo_arm'],

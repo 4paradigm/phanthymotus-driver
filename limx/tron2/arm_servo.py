@@ -572,9 +572,12 @@ class ArmServoPlugin:
             return self.info()
         raise ValueError('不支持的loco_servo_arm动作')
 
-    async def preempt(self):
-        if self.running:
-            await self.call({'action': 'pause'})
+    async def preempt(self) -> bool:
+        if not self.running:
+            return False
+        newly_paused = not self.paused
+        await self.call({'action': 'pause'})
+        return newly_paused
 
     async def close(self):
         await self.call({'action': 'stop'})

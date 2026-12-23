@@ -151,6 +151,35 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.reader.send_gripper.await_count, 1)
         self.assertIsNone(self.controller.active)
 
+    async def _check_measured_stop(self, opening_mm, stopped_raw, expected_status):
+        self.reader.read_gripper.return_value = sample(stopped_raw, left_speed=0)
+        admission = await self.controller.dispatch('open',
+            {'opening_mm': opening_mm, 'speed': 30, 'force': 20})
+        self.assertFalse(admission['target_opening_verified'])
+        await self.controller.task
+        self.reader.send_gripper.assert_awaited_once()
+        self.assertAlmostEqual(self.reader.send_gripper.await_args.args[0]['left_opening'],
+                               opening_mm * 94 / 85, places=6)
+        action_id, status, result = self.report.await_args.args
+        self.assertEqual(action_id, admission['action_id'])
+        self.assertEqual(result['reported_opening'], stopped_raw)
+        self.assertFalse(result['grasp_verified'])
+        self.assertEqual(status, expected_status)
+        self.assertEqual(result['target_opening_verified'], status == 'completed')
+        if status == 'completed':
+            self.assertGreaterEqual(result['verified_samples'], 3)
+        else:
+            self.assertEqual(result['error_code'], 'target_not_reached')
+
+    async def test_measured_stop_75mm_at_raw81(self):
+        await self._check_measured_stop(75, 81, 'completed')
+
+    async def test_measured_stop_80mm_at_raw87(self):
+        await self._check_measured_stop(80, 87, 'completed')
+
+    async def test_measured_stop_75mm_at_raw75_still_misses_target(self):
+        await self._check_measured_stop(75, 75, 'error')
+
     async def test_fault_before_dispatch_prevents_send(self):
         self.reader.read_gripper.return_value = sample(result='fail_motor')
         with self.assertRaises(ValueError): await self.dispatch()
