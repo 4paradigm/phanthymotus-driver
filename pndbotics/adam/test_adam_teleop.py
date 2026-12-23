@@ -129,6 +129,7 @@ class LivePath(unittest.TestCase):
         )
         r = c.dispatch("start", {"input_topic": wire.COMMAND_TOPIC})
         self.assertEqual(r["state"], "running", r)
+        self.addCleanup(c.pool.shutdown)
 
     def frame(self, keys="", grip=0.0, left=0.0, right=0.0, trigger=0.0, **kwargs):
         self.seq += 1
@@ -157,6 +158,10 @@ class LivePath(unittest.TestCase):
         self.tick()
 
     def tick(self):
+        # Advance virtual time only after the real worker got its time slice.
+        # Race tests call _write_command directly while the worker is blocked.
+        if self.card.ik is not None and not self.card.ik.cancelled():
+            self.card.ik.result(timeout=1)
         self.sample()
         self.arm._write_command(0.02)
         if self.card.q is not None:
@@ -403,39 +408,78 @@ class LivePath(unittest.TestCase):
     def test_preempt_ik_with_grip_release_and_regrip(self):
         self.engage(30)
         f = self.frame(grip=1.0, right=0.07, trigger=1.0)
-        self.card.receive(self.card.token, json.dumps(f))
-        self.sample()
         started, proceed = threading.Event(), threading.Event()
-        step = self.card.servo.step
+        step = Motion.step
 
         def blocking(*args):
             started.set()
             if not proceed.wait(2):
-                raise RuntimeError("input blocked behind IK")
+                raise RuntimeError("writer or input blocked behind IK")
             return step(*args)
 
         initial = self.q.copy()
-        with patch.object(self.card.servo, "step", side_effect=blocking):
-            writer = threading.Thread(target=self.arm._write_command, args=(0.02,))
-            writer.start()
+        with patch.object(Motion, "step", blocking):
+            self.card.receive(self.card.token, json.dumps(f))
+            job = self.card.ik
             try:
                 self.assertTrue(started.wait(1))
-                for i, g in enumerate((0.0, 1.0), 1):
-                    packet = dict(
-                        f, sequence=f["sequence"] + i, source_monotonic_ns=f["source_monotonic_ns"] + i
-                    )
-                    packet["left"] = pose(0.0, "", "xy", g, 0.0)
-                    packet["right"] = pose(0.08, "", "ab", g, 0.0)
-                    self.card.receive(self.card.token, json.dumps(packet))
+                for g in (1.0, 0.0, 1.0):
+                    self.sample()
+                    self.arm._write_command(0.02)
+                    self.assertFalse(job.done())
+                    self.card.receive(self.card.token, json.dumps(self.frame(grip=g, right=0.08)))
+                    self.assertIs(self.card.ik, job)
             finally:
                 proceed.set()
-                writer.join(1)
-        self.assertFalse(writer.is_alive())
+                job.result(timeout=1)
+        self.tick()
         self.assertEqual(self.card.info()["phase"], "active")
-        np.testing.assert_array_equal(self.card.q, initial)
+        self.assertEqual(self.card.writes, 5)
+        self.assertEqual(self.card.ik_stats["submitted"], 1)
         self.assertEqual(self.card.hand_writes, 0)
         self.send(grip=1.0, right=0.08)
+        self.assertEqual(self.card.ik_stats["discarded"], 1)
         np.testing.assert_array_equal(self.card.q, initial)
+
+    def test_only_newest_input_after_busy_worker(self):
+        self.engage()
+        self.card.receive(self.card.token, json.dumps(self.frame(grip=1.0, right=0.01)))
+        job = self.card.ik
+        job.result(timeout=1)
+        for x in (0.02, 0.03):
+            self.card.receive(self.card.token, json.dumps(self.frame(grip=1.0, right=x)))
+            self.assertIs(self.card.ik, job)
+        self.tick()
+        self.assertEqual(self.card.latest_output["sequence"], self.seq - 2)
+        self.assertEqual(self.card.ik.result(timeout=1)[0].frame["sequence"], self.seq)
+        self.tick()
+        self.assertEqual(self.card.latest_output["sequence"], self.seq)
+        self.assertIsNone(self.card.ik)
+        self.assertEqual(self.card.ik_stats["applied"], 2)
+
+    def test_late_ik_holds_without_replaying_then_recovers(self):
+        self.engage(30)
+        initial = self.q.copy()
+        step = Motion.step
+
+        def delayed(*args):
+            self.time += 20_177_000
+            return step(*args)
+
+        with patch.object(Motion, "step", delayed):
+            self.send(grip=1.0, right=0.02, trigger=1.0)
+        self.assertEqual(self.card.ik_stats["over_budget"], 1)
+        self.assertEqual(self.card.hand_writes, 0)
+        # Two late jobs separated by waiting for input span over 60 ms
+        # but consume only 40.354 ms of failed solver work.
+        with patch.object(Motion, "step", delayed):
+            self.send(grip=1.0, right=0.02, trigger=1.0)
+        self.assertEqual(self.card.info()["phase"], "active")
+        np.testing.assert_array_equal(self.q, initial)
+        self.send(grip=1.0, right=0.02, trigger=1.0)
+        self.assertEqual(self.card.ik_stats["applied"], 1)
+        self.assertEqual(self.card.hand_writes, 1)
+        self.assertEqual(self.card.info()["phase"], "active")
 
     def test_switch_interval_restored_after_stop(self):
         sys.setswitchinterval(0.005)
@@ -479,9 +523,9 @@ class LivePath(unittest.TestCase):
         self.assertFalse(info["mapped"])
 
     def test_feedback_delay_snapshot_survives_fault_release(self):
-        trace = self._inject_step_delay(3, 149)
+        trace = self._inject_writer_delay(3, 149)
         self.assertEqual(trace["feedback_at_start_ms"], 149)
-        self.assertIn("motion_cpu_ms", trace)
+        self.assertIn("ik_ready", trace)
         self.assertTrue(self.card.dispatch("stop", {})["release_uncertain"])
         self.sample()
         with patch.object(device.time, "sleep", side_effect=lambda _: self.tick()):
@@ -497,34 +541,38 @@ class LivePath(unittest.TestCase):
     def test_servo_period_subtracts_work_without_catchup(self):
         self.connect()
         delays = []
-        cost = iter([3_000_000, 22_000_000])
+        cost = iter([(0, 3_000_000), (0, 22_000_000), (40_000_000, 2_000_000)])
 
         def wait(timeout):
             delays.append(timeout)
             self.time += round(timeout * 1e9)
-            return len(delays) == 3
+            return len(delays) == 4
 
         def work(dt):
-            self.time += next(cost)
+            prepare, write = next(cost)
+            self.time += prepare
+            issued_at = self.time / 1e9
+            self.time += write
+            return issued_at
 
         with (
             patch.object(self.arm._stop_event, "wait", side_effect=wait),
             patch.object(self.arm, "_write_command", side_effect=work),
         ):
             self.arm._run()
-        np.testing.assert_allclose(delays, [0.02, 0.017, 0.02])
+        np.testing.assert_allclose(delays, [0.02, 0.017, 0.0, 0.018])
 
     def test_pause_while_solving_does_not_publish_candidate(self):
         self.engage(30)
         q = self.q.copy()
-        step = self.card.servo.step
+        step = Motion.step
 
         def pause(*args):
             result = step(*args)
             self.card.dispatch("pause", {})
             return result
 
-        with patch.object(self.card.servo, "step", side_effect=pause):
+        with patch.object(Motion, "step", pause):
             self.send(grip=1.0, right=0.04, trigger=1.0)
         np.testing.assert_array_equal(q, self.q)
         self.assertEqual(self.card.info()["phase"], "releasing")
@@ -543,38 +591,223 @@ class LivePath(unittest.TestCase):
         self.assertEqual(stats["last_timeout"]["delivery_ms"], 42)
         self.pub.Write.assert_not_called()
 
-    def _inject_step_delay(self, step_ms, feedback_ms):
+    def _inject_writer_delay(self, step_ms, feedback_ms):
         self.engage()
         f = self.frame(grip=1.0, right=0.001)
         self.card.receive(self.card.token, json.dumps(f))
         self.sample()
         self.node.stamp -= feedback_ms * 1_000_000
-        step = self.card.servo.step
+        self.card.ik.result(timeout=1)
+        sample = self.card._sample
 
         def injected(*args):
+            result = sample(*args)
             self.time += step_ms * 1_000_000
-            return step(*args)
+            return result
 
-        with patch.object(self.card.servo, "step", side_effect=injected):
+        with patch.object(self.card, "_sample", side_effect=injected):
             self.arm._write_command(0.02)
         info = self.card.info()
-        self.assertEqual(info["reason"], "control_deadline_exceeded")
-        self.assertTrue(info["release_uncertain"])
+        if step_ms + feedback_ms > 150:
+            self.assertEqual(info["reason"], "stale_lowstate")
+        elif step_ms + 20 > 60:
+            self.assertEqual(info["reason"], "write_loop_stalled")
+            self.assertEqual(info["last_limit"]["gap_ms"], step_ms + 20)
+        else:
+            self.assertEqual(info["phase"], "active")
+        self.assertEqual(info["release_uncertain"], info["phase"] == "fault")
         self.assertTrue(info["reserved"])
         self.assertEqual(self.pub.Write.call_count, 1)
         self.assertEqual(info["last_deadline"]["sequence"], f["sequence"])
-        self.assertEqual(info["last_deadline"]["motion_step_ms"], step_ms)
+        self.assertEqual(info["last_deadline"]["sample_ms"], step_ms)
         self.assertEqual(info["last_deadline"]["feedback_age_ms"], step_ms + feedback_ms)
         self.assertNotIn("last_deadline", self.card.info(include_timing=False))
         return info["last_deadline"]
 
-    def test_trace_slow_step(self):
-        trace = self._inject_step_delay(21, 1)
+    def test_deadline_stop_confirms_only_after_terminal_write(self):
+        trace = self._inject_writer_delay(41, 1)
+        self.time += 20_000_000
+        self.q[18] = 0.2
+        observed = []
+        self.pub.Write.side_effect = lambda _: observed.append(self.card.info()["release_uncertain"])
+        with patch.object(device.time, "sleep", side_effect=lambda _: self.tick()):
+            result = self.card.dispatch("stop", {})
+        self.assertEqual(observed, [True])
+        self.assertFalse(result["release_uncertain"])
+        self.assertFalse(result["reserved"])
+        self.assertEqual(result["first_fault"], "write_loop_stalled")
+        self.assertEqual(result["last_deadline"], trace)
+        motors = self.pub.Write.call_args.args[0].motor_cmd
+        self.assertEqual(motors[18].q, 0.2)
+        self.assertTrue(all(m.kp == 0 for m in motors[12:]))
+        self.tick()
+        self.assertEqual(self.pub.Write.call_count, 2)
+
+    def test_deadline_stop_rejected_write_keeps_fault_and_reservation(self):
+        self._inject_writer_delay(41, 1)
+        self.pub.Write.return_value = False
+        with patch.object(device.time, "sleep", side_effect=lambda _: self.tick()):
+            result = self.card.dispatch("stop", {})
+            self.assertTrue(result["release_uncertain"])
+            self.assertEqual(result["first_fault"], "write_loop_stalled")
+            self.assertIn("DDS rejected", result["reason"])
+            self.assertIs(self.arm.target_provider, self.card)
+            self.assertEqual(result["writes"], 1)
+            self.pub.Write.return_value = True
+            self.time += 20_000_000
+            result = self.card.dispatch("stop", {})
+        self.assertFalse(result["reserved"])
+        self.assertEqual(result["writes"], 2)
+
+    def test_deadline_stop_requires_new_tick_and_stationary_feedback(self):
+        self._inject_writer_delay(41, 1)
+        with patch.object(device.time, "sleep", side_effect=lambda _: self.arm._write_command(0.02)):
+            result = self.card.dispatch("stop", {})
+            self.assertEqual(result["reason"], "waiting_new_lowstate")
+            self.assertTrue(result["release_uncertain"])
+            self.sample(dq=0.3)
+            result = self.card.dispatch("stop", {})
+        self.assertIn("not_still", result["reason"])
+        self.assertTrue(result["release_uncertain"])
+        self.assertEqual(self.pub.Write.call_count, 1)
+
+    def test_grip_release_during_packet_construction_vetoes_first_write(self):
+        self.connect()
+        self.chord("xa")
+        self.send()
+
+        def release(n):
+            self.card.receive(self.card.token, json.dumps(self.frame()))
+            return packet(n)
+
+        with patch.object(device, "pnd_adam_msg_dds__LowCmd_", release):
+            self.send(grip=1.0)
+        self.tick()
+        self.pub.Write.assert_not_called()
+        self.assertFalse(self.arm.lowcmd_active)
+        self.assertIsNone(self.card.q)
+
+    def test_pause_after_solve_before_write_vetoes_target(self):
+        self.engage(30)
+        initial = self.q.copy()
+
+        def pause(n):
+            self.card.dispatch("pause", {})
+            return packet(n)
+
+        with patch.object(device, "pnd_adam_msg_dds__LowCmd_", pause):
+            self.send(grip=1.0, right=0.04, trigger=1.0)
+        self.assertEqual(self.card.writes, 1)
+        self.tick()
+        self.assertEqual(self.card.info()["phase"], "releasing")
+        self.assertEqual(self.card.hand_writes, 0)
+        np.testing.assert_array_equal(self.q, initial)
+        np.testing.assert_array_equal([m.q for m in self.pub.Write.call_args.args[0].motor_cmd], initial)
+
+    def test_stale_ik_source_with_newer_live_input(self):
+        self.engage(30)
+        initial = self.q.copy()
+        f = self.frame(grip=1.0, right=0.04, trigger=1.0)
+        self.time += 30_000_000
+        self.tick()
+        self.card.receive(self.card.token, json.dumps(f))
+        self.card.ik.result(timeout=1)
+        self.card.receive(self.card.token, json.dumps(self.frame(grip=1.0)))
+        self.time += 11_000_000
+        self.tick()
+        self.assertTrue(self.card.op.engaged)
+        self.assertEqual(self.card.ik_stats["discarded"], 1)
+        self.assertEqual(self.card.hand_writes, 0)
+        np.testing.assert_array_equal(self.q, initial)
+
+    def test_stuck_solver_releases_even_with_fresh_input(self):
+        self.engage()
+        initial = self.q.copy()
+        waiting = threading.Event()
+        step = Motion.step
+
+        def blocked(*args):
+            waiting.wait(2)
+            return step(*args)
+
+        with patch.object(Motion, "step", blocked):
+            try:
+                for _ in range(5):
+                    self.card.receive(self.card.token, json.dumps(self.frame(grip=1.0, right=0.05)))
+                    self.sample()
+                    self.arm._write_command(0.02)
+                self.assertEqual(self.card.last_release_reason, "ik_stalled")
+                self.assertEqual(self.card.ik_stats["submitted"], 1)
+            finally:
+                waiting.set()
+                self.card.ik.result(timeout=1)
+        self.tick()
+        np.testing.assert_array_equal(self.card.q, initial)
+
+    def test_stop_does_not_wait_for_ik_or_reuse_across_sessions(self):
+        self.engage()
+        initial = self.q.copy()
+        waiting = threading.Event()
+        started = threading.Event()
+        step = Motion.step
+
+        def blocked(*args):
+            started.set()
+            waiting.wait(2)
+            return step(*args)
+
+        def advance(_):
+            self.time += 20_000_000
+            self.sample()
+            self.arm._write_command(0.02)
+
+        with patch.object(Motion, "step", blocked):
+            self.card.receive(self.card.token, json.dumps(self.frame(grip=1.0, right=0.05)))
+            job = self.card.ik
+            try:
+                self.assertTrue(started.wait(1))
+                with patch.object(device.time, "sleep", side_effect=advance):
+                    result = self.card.dispatch("stop", {})
+                self.assertFalse(result["reserved"])
+                self.assertFalse(job.done())
+                self.engage()
+            finally:
+                waiting.set()
+                job.result(timeout=1)
+        self.tick()
+        np.testing.assert_array_equal(self.card.q, initial)
+        self.assertEqual(self.card.ik_stats["applied"], 0)
+
+    def test_isolated_writer_overrun_drops_target_and_recovers_without_regrip(self):
+        trace = self._inject_writer_delay(21, 1)
         self.assertTrue(trace["cycle_overrun"])
         self.assertFalse(trace["feedback_expired"])
+        self.assertEqual(self.card.ik_stats["applied"], 0)
+        self.time -= 10_000_000  # next frame arrives 10 ms after the skipped slot
+        self.send(grip=1.0, right=0.02)
+        self.assertEqual(self.card.ik_stats["applied"], 1)
+        self.assertEqual(self.card.info()["cycle_overruns"], 1)
 
-    def test_trace_feedback_aged_during_step(self):
-        trace = self._inject_step_delay(3, 149)
+    def test_worker_failure_is_not_replayed(self):
+        self.engage()
+        with patch.object(Motion, "step", side_effect=RuntimeError("broken worker")):
+            self.send(grip=1.0, right=0.02)
+        self.assertEqual(self.card.last_release_reason, "ik_worker_failed")
+        self.assertEqual(self.card.info()["first_fault"], "broken worker")
+        self.assertEqual(self.card.ik_stats["applied"], 0)
+
+    def test_actual_send_gap_caps_speed_and_preserves_normal_tracking_lag(self):
+        self.engage()
+        initial = self.q.copy()
+        self.q[20] -= 0.03
+        self.time -= 10_000_000
+        self.send(grip=1.0, right=0.06)
+        self.assertAlmostEqual(self.card.info()["tracking_error_rad"], 0.03)
+        self.assertGreater(abs(self.q - initial).max(), 0)
+        self.assertLessEqual(abs(self.q - initial).max(), 0.005001)
+
+    def test_trace_feedback_aged_during_sample(self):
+        trace = self._inject_writer_delay(3, 149)
         self.assertFalse(trace["cycle_overrun"])
         self.assertTrue(trace["feedback_expired"])
 

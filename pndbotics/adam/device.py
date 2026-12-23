@@ -1650,8 +1650,9 @@ class LowCmdTargetProvider(Protocol):
     Return (optional full-body seed, joint targets in radians) or None to
     suppress the whole packet. The writer alone commits targets, counts
     successful writes and controls release. Exceptions suspend the provider.
-    An optional on_written callback receives the terminal flag, writer
-    lock wait and DDS duration after success. It may return a final hold seed.
+    An optional before_write_locked callback can veto a packet after construction.
+    An optional on_written callback receives the terminal flag, lock waits
+    and DDS duration after success. It may return a final hold seed.
     """
 
     name: str
@@ -1889,6 +1890,7 @@ class ArmControlPlugin:
                 return
             now = time.monotonic()
             provider = self._target_provider
+            activating = False
             if provider is not None:
                 try:
                     releasing = self._release_started_at is not None
@@ -1899,6 +1901,7 @@ class ArmControlPlugin:
                         return
                     seed, updates = sample
                     if seed is not None:
+                        activating = not self._active
                         self._seed_hold_locked(seed)
                         self._active = True
                         self._soft_arms = False
@@ -1961,11 +1964,32 @@ class ArmControlPlugin:
                 motor.kp = kp * arm_scale
                 motor.kd = kd
                 motor.ki = 0.0
+            validate = getattr(provider, "before_write_locked", None)
+            if validate is not None:
+                waiting = time.perf_counter_ns()
+                with self._lock:
+                    error = None
+                    try:
+                        valid = validate(time.perf_counter_ns() - waiting)
+                    except Exception as exc:
+                        valid, error = False, str(exc)
+                    if not valid:
+                        # A grip edge can cancel the first packet during
+                        # construction. Never start a ramp for an unsent seed.
+                        if activating:
+                            self._active = False
+                            self._release_started_at = None
+                            self._target_q.clear()
+                        if error is not None:
+                            provider.fault_locked(error)
+                        return
+            issued_at = time.monotonic()
             sending = time.perf_counter_ns()
             if self._publisher.Write(command) is False:
                 raise RuntimeError("DDS rejected LowCmd")
-            write_ns = time.perf_counter_ns() - sending
+            sent = time.perf_counter_ns()
             with self._lock:
+                receipt_lock_ns = time.perf_counter_ns() - sent
                 self._writes += 1
                 if provider is not None:
                     provider.writes += 1
@@ -1978,9 +2002,11 @@ class ArmControlPlugin:
                 # Publish a receipt before another owner can detach or rearm.
                 written = getattr(provider, "on_written", None)
                 if written is not None:
-                    final_pose = written(finish_release, lock_ns=lock_ns, write_ns=write_ns)
+                    final_pose = written(finish_release, lock_ns=lock_ns,
+                                         write_ns=sent - sending, receipt_lock_ns=receipt_lock_ns)
                     if finish_release and final_pose is not None:
                         self._seed_hold_locked(final_pose)
+            return issued_at
         except Exception as exc:
             with self._lock:
                 self._last_error = f"rt/lowcmd write failed: {exc}"
@@ -1991,15 +2017,25 @@ class ArmControlPlugin:
         self._read_initial_state()
         interval = 1.0 / self._rate_hz
         previous = time.monotonic()
+        due = previous + interval
         delay = interval
         while not self._stop_event.wait(delay):
             now = time.monotonic()
-            self._write_command(min(0.1, now - previous))
+            issued_at = self._write_command(min(0.1, now - previous))
             previous = now
-            # A streaming servo's period is start-to-start. Skip missed slots
-            # instead of sending catch-up commands after a stall.
-            remaining = interval - (time.monotonic() - now)
-            delay = remaining if self._target_provider is not None and remaining > 0 else interval
+            # Keep the servo phase across ordinary wake-up jitter. If work
+            # consumed an entire slot, start ONE fresh sample, never replay
+            # missed ticks or sleep a full period on top of a blocked Write.
+            end = time.monotonic()
+            if self._target_provider is None:
+                due, delay = end + interval, interval
+            else:
+                # If the actual send was closer to the next slot, it has
+                # already filled it. Rephase from that send, not DDS return.
+                if issued_at is not None and issued_at - due >= interval / 2:
+                    due = issued_at
+                due = max(due + interval, end)
+                delay = due - end
 
     # Grouped moves are the primary way an agent steers one body segment: a
     # shoulder is pitch+roll+yaw on one side, an elbow is the single bend, a

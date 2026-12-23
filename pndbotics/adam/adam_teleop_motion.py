@@ -195,6 +195,22 @@ class Motion:
             self.origin.append((wrist, rot, frame[side], a.copy()))
         self.last = frame
 
+    def limit_elapsed(self, target, q, align, limit):
+        """Short writer intervals can require a smaller step than the worker planned."""
+        delta = target - q
+        peak = abs(delta).max()
+        if peak <= limit + 1e-8:
+            return target
+        out = q + delta * (limit / peak)
+        for i, (side, sl, chain) in enumerate(zip(SIDES, SLICES, self.arms)):
+            wrist, _, _ = chain.fk(out[sl], jacobian=False)
+            if chain.sign * wrist[1] < SHOULDER_Y:
+                raise ValueError("wrist_inside_keepout")
+            start, _, ref, _ = self.origin[i]
+            offset = align @ (np.asarray(self.last[side]["position"]) - ref["position"]) * self.scale
+            self.errors[i] = float(np.linalg.norm(start + offset - wrist))
+        return out
+
     def step(self, frame, q, align, max_step):
         if frame is self.last:
             self.errors = [0.0, 0.0]
