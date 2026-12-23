@@ -214,9 +214,11 @@ plugins:
     head_playback_damping: [3.0, 3.0]
     torso_drag_damping: 5.0        # [estimated] elevated viscous drag damping on 19 kg torso yaw (confirmed non-oscillatory on Shanghai 008 T800)
     head_drag_damping: [3.0, 3.0]  # [vendor_baseline] matches head_servo damping (3.0) and firmware arm drag damping
-  # On-demand interactive teaching cards (like motion_recorder): start() moves zero joints,
-  # and every physical action is gated by x-is-dangerous + confirm=true + lower_body_balance.
+  # Fail-closed by default via dry_run: true (matching head_servo.dry_run and teleop_control.mode="shadow"):
+  # start() moves zero joints, and hardware actuation requires dry_run=false (via card config) + confirm=true + lower_body_balance.
   point2point_teach:
     enabled: true
+    dry_run: true
   trajectory_teach:
     enabled: true
+    dry_run: true

@@ -235,6 +235,7 @@ class _TeachHarness:
 
         teach_cfg = {
             "db_path": str(tmp_path / "teach.db"),
+            "dry_run": False,
             "gravity_scale": 0.90,
             "record_hz": 50.0,
             "control_rate_hz": 100.0,
@@ -685,18 +686,115 @@ def test_p2p_tool_schema_and_confirm_gates(tmp_path: Path) -> None:
     assert tool["name"] == "point2point_teach"
     assert tool["type"] == "actuator"
     schema = tool["inputSchema"]
-    assert schema["x-resource"] == ["torso", "arm_l", "arm_r", "head"]
+    assert schema["x-resource"] == ["waist", "arm_l", "arm_r", "head"]
     assert schema["properties"]["side"]["enum"] == ["left", "right", "arms", "upper_body"]
     assert schema["x-is-dangerous"] is True
     assert schema["properties"]["confirm"]["default"] is False
     assert schema["x-completion"]["actions"] == ["play"]
+    assert tool["configSchema"]["properties"]["dry_run"]["scope"] == "instance"
 
-    traj_schema = env.traj.get_tool()["inputSchema"]
-    assert traj_schema["x-resource"] == ["torso", "arm_l", "arm_r", "head"]
+    traj_tool = env.traj.get_tool()
+    traj_schema = traj_tool["inputSchema"]
+    assert traj_schema["x-resource"] == ["waist", "arm_l", "arm_r", "head"]
     assert traj_schema["properties"]["side"]["enum"] == ["left", "right", "arms", "upper_body"]
+    assert traj_tool["configSchema"]["properties"]["dry_run"]["scope"] == "instance"
 
     no_confirm = env.p2p.dispatch("begin_drag", {"side": "right"})
     assert no_confirm["state"] == "error" and no_confirm["code"] == "confirm_required"
+
+
+def test_default_dry_run_fails_closed_and_config_toggle_gates_hardware(tmp_path: Path) -> None:
+    # Bare config omitting dry_run completely must default fail-closed (dry_run=True).
+    bare_ctrl = AT.T800ArmTeachController(
+        {"plugins": {"arm_teach": {"db_path": str(tmp_path / "bare.db")}}},
+        None,
+        _FakeState(),
+    )
+    assert bare_ctrl.dry_run("point2point_teach") is True
+    assert bare_ctrl.dry_run("trajectory_teach") is True
+
+    # Explicit dry_run=True harness checks read-only verbs, hardware blocks, and live toggle.
+    env = _TeachHarness(tmp_path, config_overrides={"dry_run": True})
+    env.set_arm_deg("right", [0.0, 5.0, 0.0, -25.0, 0.0])
+
+    assert env.p2p.dispatch("status", {})["dry_run"] is True
+    assert env.traj.dispatch("status", {})["dry_run"] is True
+
+    # Read-only / planning actions remain available in dry_run without publishing hardware commands.
+    assert env.p2p.dispatch("record_point", {"side": "right", "name": "P1"})["name"] == "P1"
+    assert env.p2p.dispatch("preview", {"side": "right", "kind": "point", "name": "P1"})["within_limits"] is True
+    env.controller.store.save_trajectory(
+        "right", "T1", [(0.0, [0.0, 5.0, 0.0, -25.0, 0.0]), (1.0, [-15.0, 5.0, 0.0, -45.0, 0.0])]
+    )
+    assert env.traj.dispatch("preview", {"side": "right", "name": "T1"})["within_limits"] is True
+
+    # Every physical actuation verb is refused with dry_run_active and publishes zero commands.
+    assert env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})["code"] == "dry_run_active"
+    assert env.p2p.dispatch("play", {"side": "right", "kind": "point", "name": "P1", "confirm": True})["code"] == "dry_run_active"
+    assert env.traj.dispatch("start_recording", {"side": "right", "name": "R1", "confirm": True})["code"] == "dry_run_active"
+    assert env.traj.dispatch("play", {"side": "right", "name": "T1", "confirm": True})["code"] == "dry_run_active"
+    assert env.pub.snapshot() == []
+
+    # Invalid dry_run type is rejected.
+    assert env.p2p.dispatch("config", {"dry_run": "false"})["code"] == "invalid_argument"
+
+    # Enabling live output on point2point_teach leaves trajectory_teach fail-closed.
+    assert env.p2p.dispatch("config", {"dry_run": False})["dry_run"] is False
+    assert env.traj.dispatch("status", {})["dry_run"] is True
+    assert env.traj.dispatch("start_recording", {"side": "right", "name": "R1", "confirm": True})["code"] == "dry_run_active"
+
+    # Switching dry_run back to True mid-drag immediately halts and releases hardware override.
+    assert env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})["state"] == "dragging"
+    _wait_until(lambda: env.p2p.motion_active())
+    assert env.p2p.dispatch("config", {"dry_run": True})["dry_run"] is True
+    assert env.p2p.motion_active() is False
+    assert env.pub.snapshot()[-1].weight == 0.0
+    assert env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})["code"] == "dry_run_active"
+
+
+def test_runtime_stop_halts_live_drag_and_playback_without_deadlock(tmp_path: Path) -> None:
+    env = _TeachHarness(tmp_path)
+    env.set_arm_deg("right", [0.0, 5.0, 0.0, -25.0, 0.0])
+
+    # 1. Runtime MCP stop mid-drag returns promptly (< 1s), releases override, and keeps controller started.
+    assert env.p2p.dispatch("begin_drag", {"side": "right", "confirm": True})["state"] == "dragging"
+    _wait_until(lambda: env.p2p.motion_active())
+    t0 = time.monotonic()
+    stop_drag = env.p2p.dispatch("stop", {})
+    assert time.monotonic() - t0 < 1.0
+    assert stop_drag == {"state": "idle"}
+    assert env.p2p.motion_active() is False
+    assert env.pub.snapshot()[-1].weight == 0.0
+    assert env.controller._started is True
+
+    # 2. Runtime MCP stop mid-playback returns promptly (< 1s) and releases override.
+    env.controller.store.save_trajectory(
+        "right",
+        "long_play",
+        [(0.0, [0.0, 5.0, 0.0, -25.0, 0.0]), (4.0, [-40.0, 5.0, 0.0, -75.0, 0.0])],
+    )
+    play_res = env.traj.dispatch(
+        "play", {"side": "right", "name": "long_play", "timing": "recorded", "rate": "0.25x", "confirm": True}
+    )
+    assert play_res["state"] == "starting"
+    _wait_until(lambda: env.traj.dispatch("status", {}).get("state") == "playing")
+    t1 = time.monotonic()
+    stop_play = env.traj.dispatch("stop", {})
+    assert time.monotonic() - t1 < 1.0
+    assert stop_play == {"state": "idle"}
+    assert env.traj.motion_active() is False
+    assert env.pub.snapshot()[-1].weight == 0.0
+
+    # 3. If halt() cannot join a wedged worker and returns "stopping", stop_session propagates it honestly.
+    orig_halt = env.controller.halt
+    env.controller._owner = "point2point_teach"
+    env.controller.halt = lambda: {"state": "stopping", "owner": "point2point_teach"}  # type: ignore[method-assign]
+    try:
+        wedged = env.p2p.dispatch("stop", {})
+        assert wedged == {"state": "stopping", "owner": "point2point_teach"}
+    finally:
+        env.controller.halt = orig_halt  # type: ignore[method-assign]
+        env.controller._owner = None
 
 
 def test_p2p_full_lifecycle_drag_record_sequence_play_and_acp(tmp_path: Path) -> None:
@@ -738,6 +836,8 @@ def test_p2p_full_lifecycle_drag_record_sequence_play_and_acp(tmp_path: Path) ->
     aid, acp_status, payload, plugin = env.acp_events[0]
     assert aid == action_id and acp_status == "completed" and plugin == "point2point_teach"
     assert payload["points"] == 2
+    assert "max_error_deg" in payload and "end_error_deg" in payload
+    assert payload["max_error_deg"] >= payload["end_error_deg"]
     msgs = env.pub.snapshot()
     assert any(m.weight == 1.0 and max(m.stiffness) > 0.0 for m in msgs)
     fade_weights = [m.weight for m in msgs if 0.0 < m.weight < 1.0]
@@ -1309,10 +1409,20 @@ def test_t800_package_wiring_and_metadata_contracts(tmp_path: Path) -> None:
     plugins = cfg["plugins"]
     assert "arm_teach" in plugins
     assert plugins["point2point_teach"]["enabled"] is True
+    assert plugins["point2point_teach"]["dry_run"] is True
     assert plugins["trajectory_teach"]["enabled"] is True
-    # Upper-body playback gains loaded from config.yaml align with motion_recorder.
-    cfg_copy = {"plugins": {"arm_teach": {**plugins["arm_teach"], "db_path": str(tmp_path / "cfg_teach.db")}}}
+    assert plugins["trajectory_teach"]["dry_run"] is True
+    # Upper-body playback gains loaded from config.yaml align with motion_recorder, and dry_run defaults fail-closed.
+    cfg_copy = {
+        "plugins": {
+            "arm_teach": {**plugins["arm_teach"], "db_path": str(tmp_path / "cfg_teach.db")},
+            "point2point_teach": dict(plugins["point2point_teach"]),
+            "trajectory_teach": dict(plugins["trajectory_teach"]),
+        }
+    }
     ctrl = AT.T800ArmTeachController(cfg_copy, None, _FakeState())
+    assert ctrl.dry_run("point2point_teach") is True
+    assert ctrl.dry_run("trajectory_teach") is True
     assert list(ctrl._playback_stiffness["upper_body"]) == plugins["motion_recorder"]["playback_stiffness"]
     assert list(ctrl._playback_damping_by_group["upper_body"]) == plugins["motion_recorder"]["playback_damping"]
 

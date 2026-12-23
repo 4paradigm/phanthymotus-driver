@@ -316,9 +316,10 @@ Domain 42 处理，仅读取挂载的 `/opt/phanthy-motus/dds-local.xml` 回环�
 
 ### 前置条件与拖动原理
 
-- 机器人必须处于 `lower_body_balance` 状态，所选部位全部电机在线无故障、关节与 IMU 反馈新鲜、机身横滚/俯仰倾角 `< 0.25 rad`（上述 4 项均严格 fail-closed）；电源检查（`/hardware/power_info`）为 best-effort——因实测 T800 在 `lower_body_balance` 下 BMS 话题会周期性停更 20–30 s，仅在遥测新鲜时拦截欠使能或故障码，避免误中断。选择 `upper_body` 时还会通过 `joint_plan` 头部锁与 `head` / `gesture` / `joint_plan` 互斥，且两卡活动期间 `head_servo` 统一按 `motion_active()` 拒绝抢占。
+- 两张卡片默认启用但处于安全空跑模式（`dry_run: true`，与同驱动 `head_servo.dry_run` / `teleop_control.mode="shadow"` 一致的 fail-closed 默认）：容器启动与 `start` 不下发任何关节指令，`info`/`status`/`list`/`preview`/空闲态 `record_point`/`save_sequence`/`delete` 可正常只读或规划；执行物理动作（`begin_drag`/`start_recording`/`play`/`resume`）前，需先在画布卡片配置或 `action="config"` 中将对应卡片切换为 `dry_run=false`，且单次调用仍须显式传入 `confirm=true`。切换回 `dry_run=true` 会立即停止并释放该卡活动覆盖。
+- 机器人必须处于 `lower_body_balance` 状态，所选部位全部电机在线无故障、关节与 IMU 反馈新鲜、机身横滚/俯仰倾角 `< 0.25 rad`（上述 4 项均严格 fail-closed）；电源检查（`/hardware/power_info`）为 best-effort——因实测 T800 在 `lower_body_balance` 下 BMS 话题会周期性停更 20–30 s，仅在遥测新鲜时拦截欠使能或故障码，避免误中断。资源标签声明为 `x-resource: ["waist", "arm_l", "arm_r", "head"]`；选择 `upper_body` 时还会通过 `joint_plan` 头部锁与 `head` / `gesture` / `joint_plan` 互斥，且两卡活动期间 `head_servo` 统一按 `motion_active()` 拒绝抢占。
 - 进入拖动时，驱动以 100 Hz 向 `/motion/joint_override_command` 下发 `kp=0`、阻尼（双臂/头 `kd=3.0`、腰 `kd=5.0`）与基于实测位姿和 IMU 倾角实时计算的前馈重力矩 `feed_forward_torque = scale * tau_g(q)`（默认 `scale=0.90`，距硬限位 `0.10 rad` 内外向力矩清零，逐轴上限：腰 `6 N·m`、双臂 `[18, 18, 8, 8, 4] N·m`、头 `[4, 2] N·m`）。在线采点（`record_point`）与结束录轨（`stop_recording`）时，若实机机械限位轻微越过 URDF 软限位（`≤ 3.5°`，如上海 008 直臂自然下垂肘部实测 `+15.87°` vs 软限位 `+13.29°`），驱动会将其钳回软限位并在返回结果中通过 `clamped_joints` 显式披露原实测角与钳位角；超出 `3.5°` 的越限仍原样拒绝。
-- 回放时对齐官方 `motion_recorder` 上半身增益（腰 `kp=200, kd=3`；左臂 `[30, 30, 15, 30, 15], kd=1`；右臂 `[40, 40, 20, 40, 20], kd=1`；头 `[100, 100], kd=3`）并叠加重力前馈；正常回放结束默认执行 `1.2 s` 余弦平滑权重淡出交权（`release_ramp_sec`），`stop_motion` 触发设备级运动中断（同步停止同机其他运行中的运动输出）并连续发送 5 帧 `weight=0.0` 覆盖释放以防单包 DDS 丢失。
+- 回放时对齐官方 `motion_recorder` 上半身增益（腰 `kp=200, kd=3`；左臂 `[30, 30, 15, 30, 15], kd=1`；右臂 `[40, 40, 20, 40, 20], kd=1`；头 `[100, 100], kd=3`）并叠加重力前馈，回放完成报告全程跟踪误差峰值 `max_error_deg` 与终点稳态误差 `end_error_deg`；正常回放结束默认执行 `1.2 s` 余弦平滑权重淡出交权（`release_ramp_sec`）。注意 `stop_motion` 触发**设备级** `MotionInterruptGroup` 中断（除立即连续发送 5 帧 `weight=0.0` 释放示教覆盖外，还会同步停止同机正在运行的其他注册输出，包括 `speaker`、`head_servo` 等）；仅需结束本卡拖动请优先使用 `end_drag` / `stop_recording` 或 `stop`。
 - 关键安全参数与来源（`config.yaml` 中 `plugins.arm_teach` 可覆盖）：
 
 | 参数 | 默认值 | 来源 | 说明 |

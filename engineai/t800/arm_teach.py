@@ -214,7 +214,19 @@ class T800ArmTeachController:
         self._ros2 = ros2
         self._state = state
         self._model = model or T800ArmGravityModel()
-        teach_cfg = dict(config.get("plugins", {}).get("arm_teach", {}))
+        plugins_cfg = config.get("plugins", {})
+        teach_cfg = dict(plugins_cfg.get("arm_teach", {}))
+
+        raw_default_dry_run = teach_cfg.get("dry_run", True)
+        if not isinstance(raw_default_dry_run, bool):
+            raise TypeError("arm_teach.dry_run must be boolean")
+        self._dry_run_by_owner: dict[str, bool] = {}
+        for owner_name in ("point2point_teach", "trajectory_teach"):
+            owner_cfg = plugins_cfg.get(owner_name, {}) or {}
+            owner_dry_run = owner_cfg.get("dry_run", raw_default_dry_run)
+            if not isinstance(owner_dry_run, bool):
+                raise TypeError(f"{owner_name}.dry_run must be boolean")
+            self._dry_run_by_owner[owner_name] = owner_dry_run
 
         db_path = os.environ.get("T800_TEACH_DB") or teach_cfg.get("db_path") or DEFAULT_TEACH_DB
         self.store = store or TeachStore(db_path)
@@ -559,6 +571,32 @@ class T800ArmTeachController:
                 self._ros2.executor_robot.add_node(self._node)
             self._started = True
 
+    def dry_run(self, owner: str) -> bool:
+        with self._lock:
+            return bool(self._dry_run_by_owner.get(owner, True))
+
+    def configure(self, owner: str, args: dict) -> dict:
+        if "dry_run" in args and args["dry_run"] is not None:
+            new_dry_run = args["dry_run"]
+            if not isinstance(new_dry_run, bool):
+                return _error_reply("invalid_argument", "dry_run 必须是布尔值")
+            if new_dry_run:
+                halt_res = self.stop_session(owner)
+                if halt_res.get("state") == "stopping":
+                    return _error_reply("busy", "示教会话仍在停止中，暂无法切换安全空跑模式", **halt_res)
+                if halt_res.get("release_failed"):
+                    return _error_reply(
+                        "override_release_failed",
+                        "切换 dry_run 时覆盖释放失败，请调用 stop_motion 确认释放后重试",
+                        release_failed=True,
+                    )
+            with self._lock:
+                self._dry_run_by_owner[owner] = new_dry_run
+        with self._lock:
+            cur_dry_run = bool(self._dry_run_by_owner.get(owner, True))
+            started = self._started
+        return {"state": "ready" if started else "idle", "dry_run": cur_dry_run}
+
     def stop_session(self, owner: str) -> dict:
         """Halt any active session for `owner` without tearing down the shared ROS node.
 
@@ -568,7 +606,11 @@ class T800ArmTeachController:
         """
         with self._lock:
             should_halt = self._owner == owner or self._release_failed
-        halt_res = self.halt() if should_halt else {}
+        halt_res: dict = {}
+        if should_halt:
+            halt_res = self.halt()
+        if halt_res.get("state") == "stopping":
+            return dict(halt_res)
         if halt_res.get("release_failed"):
             return {"state": "idle", "release_failed": True}
         return {"state": "idle"}
@@ -578,7 +620,11 @@ class T800ArmTeachController:
             res = self.halt()
             with self._lock:
                 self._started_owners.clear()
-            self._teardown_ros_node()
+                worker_alive = self._worker is not None and self._worker.is_alive()
+            if not worker_alive:
+                self._teardown_ros_node()
+            if res.get("state") == "stopping":
+                return dict(res)
             return {"state": "idle", "release_failed": True} if res.get("release_failed") else {"state": "idle"}
 
         with self._lock:
@@ -588,12 +634,12 @@ class T800ArmTeachController:
             halt_res = self.halt()
         with self._lock:
             self._started_owners.discard(owner)
-            other_running = self._owner not in (None, owner) and (
-                (self._worker is not None and self._worker.is_alive()) or self._paused
-            )
-            should_teardown = not self._started_owners and not other_running
+            any_running = (self._worker is not None and self._worker.is_alive()) or self._paused
+            should_teardown = not self._started_owners and not any_running
         if should_teardown:
             self._teardown_ros_node()
+        if halt_res.get("state") == "stopping":
+            return dict(halt_res)
         if halt_res.get("release_failed"):
             return {"state": "idle", "release_failed": True}
         return {"state": "idle"}
@@ -843,6 +889,11 @@ class T800ArmTeachController:
     ) -> None:
         if self._override_pub is None:
             raise RuntimeError("关节覆盖发布器未初始化")
+        if float(weight) > 0.0:
+            with self._lock:
+                active_owner = self._owner
+                if active_owner is not None and self._dry_run_by_owner.get(active_owner, True):
+                    raise RuntimeError(f"{active_owner} 处于安全空跑模式 (dry_run=true)，禁止下发非零关节覆盖")
         indices = TEACH_INDICES[side]
         dof = len(indices)
         self._last_release_side = side
@@ -888,12 +939,13 @@ class T800ArmTeachController:
 
     def status(self, owner: str) -> dict:
         with self._lock:
+            cur_dry_run = bool(self._dry_run_by_owner.get(owner, True))
             active_here = self._owner == owner and (
                 (self._worker is not None and self._worker.is_alive()) or self._paused
             )
             if active_here:
-                return dict(self._status_by_owner[owner])
-            out = {"state": "idle", "release_failed": self._release_failed}
+                return {"dry_run": cur_dry_run, **self._status_by_owner[owner]}
+            out = {"state": "idle", "dry_run": cur_dry_run, "release_failed": self._release_failed}
             if self._last_op_by_owner.get(owner):
                 out["last_operation"] = dict(self._last_op_by_owner[owner])
             return out
@@ -924,6 +976,13 @@ class T800ArmTeachController:
             )
         ready_ev = threading.Event()
         with self._lock:
+            if self._dry_run_by_owner.get(owner, True):
+                return _error_reply(
+                    "dry_run_active",
+                    f"{owner} 当前处于安全空跑模式 (dry_run=true)，未下发关节控制指令；"
+                    "请先通过卡片配置或 config 动作设置 dry_run=false 后再执行",
+                    dry_run=True,
+                )
             if self._release_failed:
                 return _error_reply("override_release_failed", "上次覆盖释放失败，请先调用 stop_motion 确认释放后再试")
             if self._worker is not None and self._worker.is_alive():
@@ -1213,9 +1272,10 @@ class T800ArmTeachController:
 
     # ── Playback & Pause/Resume Implementation ────────────────────────────────
 
-    def _publish_position_hold(self, side: str, q_cmd_deg: Sequence[float], qd_cmd_deg_s: Sequence[float], q_meas_rad: Sequence[float], torso_yaw: float, roll: float, pitch: float, weight: float = 1.0) -> None:
+    def _publish_position_hold(self, side: str, q_cmd_deg: Sequence[float], qd_cmd_deg_s: Sequence[float], q_meas_rad: Sequence[float], torso_yaw: float, roll: float, pitch: float, weight: float = 1.0) -> float:
         q_meas_deg = [math.degrees(v) for v in q_meas_rad]
-        if distance(q_meas_deg, q_cmd_deg) > self._max_tracking_error_deg:
+        err_deg = distance(q_meas_deg, q_cmd_deg)
+        if err_deg > self._max_tracking_error_deg:
             raise RuntimeError(f"关节跟踪误差超过 {self._max_tracking_error_deg}° 安全阈值，已中止回放")
         q_cmd_rad = [math.radians(v) for v in q_cmd_deg]
         qd_cmd_rad_s = [math.radians(v) for v in qd_cmd_deg_s]
@@ -1241,6 +1301,7 @@ class T800ArmTeachController:
             damping=self._playback_damping_by_group[side],
             feed_forward_torque=ff,
         )
+        return err_deg
 
     def _smooth_release_hold(self, side: str, end_pose_deg: Sequence[float]) -> bool:
         """Cosine-fade override weight 1.0 -> 0.0 on normal completion to avoid snap-back.
@@ -1311,13 +1372,17 @@ class T800ArmTeachController:
         last_report = t0
         report(phase, progress=0.0, **(extra_meta or {}))
         result: dict | None = None
+        peak_err_deg = 0.0
         try:
             while not self._cancel.is_set():
                 q_arm, _dq, torso_yaw, roll, pitch = self._check_ready(side)
                 elapsed = self._clock() - t0
                 t_eval = min(elapsed, traj.duration)
                 q_cmd_deg, qd_cmd_deg_s = traj.sample(t_eval)
-                self._publish_position_hold(side, q_cmd_deg, qd_cmd_deg_s, q_arm, torso_yaw, roll, pitch, weight=1.0)
+                tick_err = self._publish_position_hold(
+                    side, q_cmd_deg, qd_cmd_deg_s, q_arm, torso_yaw, roll, pitch, weight=1.0
+                )
+                peak_err_deg = max(peak_err_deg, tick_err)
                 if elapsed >= traj.duration:
                     break
                 if self._clock() - last_report >= 0.25:
@@ -1341,7 +1406,10 @@ class T800ArmTeachController:
             settle_end = self._clock() + hold_sec
             while not self._cancel.is_set() and self._clock() < settle_end:
                 q_arm, _dq, torso_yaw, roll, pitch = self._check_ready(side)
-                self._publish_position_hold(side, traj.end_deg, [0.0] * dof, q_arm, torso_yaw, roll, pitch, weight=1.0)
+                tick_err = self._publish_position_hold(
+                    side, traj.end_deg, [0.0] * dof, q_arm, torso_yaw, roll, pitch, weight=1.0
+                )
+                peak_err_deg = max(peak_err_deg, tick_err)
                 if self._wait_step(min(period, max(0.0, settle_end - self._clock()))):
                     result = {"state": "cancelled"}
                     return result
@@ -1349,11 +1417,16 @@ class T800ArmTeachController:
                 result = {"state": "cancelled"}
                 return result
             q_arm, _dq, _torso, _roll, _pitch = self._check_ready(side)
-            err_deg = distance([math.degrees(v) for v in q_arm], traj.end_deg)
+            end_err_deg = distance([math.degrees(v) for v in q_arm], traj.end_deg)
+            peak_err_deg = max(peak_err_deg, end_err_deg)
             if release_on_end and not self._smooth_release_hold(side, traj.end_deg):
                 result = {"state": "cancelled"}
                 return result
-            result = {"state": "completed", "max_error_deg": round(err_deg, 3)}
+            result = {
+                "state": "completed",
+                "max_error_deg": round(peak_err_deg, 3),
+                "end_error_deg": round(end_err_deg, 3),
+            }
             return result
         finally:
             if release_on_end:
@@ -1465,7 +1538,7 @@ class T800ArmTeachController:
                 simplified = trace.path()[1:]
                 if not simplified:
                     self._publish_release(side)
-                    return {"state": "completed", "name": name, "max_error_deg": 0.0}
+                    return {"state": "completed", "name": name, "max_error_deg": 0.0, "end_error_deg": 0.0}
                 start_now, _ = self._clamp_measured_to_soft_limits(side, self._snapshot_arm(side)["joints_deg"])
                 path_traj = build_smooth_path_trajectory(
                     start_now,
@@ -1509,6 +1582,7 @@ class T800ArmTeachController:
             prev_t = self._clock()
             next_tick = prev_t
             last_report = prev_t
+            peak_err_deg = 0.0
 
             while not self._cancel.is_set():
                 q_arm, _dq, torso_yaw, roll, pitch = self._check_ready(side)
@@ -1529,7 +1603,10 @@ class T800ArmTeachController:
                 target_deg = trace.at(position_s)
                 raw_vel_deg_s = trace.vel_at(position_s)
                 vel_deg_s = [v * speed_mult for v in raw_vel_deg_s]
-                self._publish_position_hold(side, target_deg, vel_deg_s, q_arm, torso_yaw, roll, pitch, weight=1.0)
+                tick_err = self._publish_position_hold(
+                    side, target_deg, vel_deg_s, q_arm, torso_yaw, roll, pitch, weight=1.0
+                )
+                peak_err_deg = max(peak_err_deg, tick_err)
 
                 if pausing and speed_mult == 0.0:
                     # Enter active hover-hold pause state while keeping arm suspended.
@@ -1564,7 +1641,10 @@ class T800ArmTeachController:
                     hold_next = self._clock()
                     while not self._cancel.is_set() and not self._resume_event.is_set():
                         hq, _hdq, h_torso, h_roll, h_pitch = self._check_ready(side)
-                        self._publish_position_hold(side, pause_pose, [0.0] * dof, hq, h_torso, h_roll, h_pitch, weight=1.0)
+                        hold_err = self._publish_position_hold(
+                            side, pause_pose, [0.0] * dof, hq, h_torso, h_roll, h_pitch, weight=1.0
+                        )
+                        peak_err_deg = max(peak_err_deg, hold_err)
                         hold_next += period
                         rem = hold_next - self._clock()
                         if rem > 0.0:
@@ -1624,7 +1704,10 @@ class T800ArmTeachController:
             settle_end = self._clock() + self._END_SETTLE_SEC
             while not self._cancel.is_set() and self._clock() < settle_end:
                 q_arm, _dq, torso_yaw, roll, pitch = self._check_ready(side)
-                self._publish_position_hold(side, trace.angles[-1], [0.0] * dof, q_arm, torso_yaw, roll, pitch, weight=1.0)
+                settle_err = self._publish_position_hold(
+                    side, trace.angles[-1], [0.0] * dof, q_arm, torso_yaw, roll, pitch, weight=1.0
+                )
+                peak_err_deg = max(peak_err_deg, settle_err)
                 if self._wait_step(min(period, max(0.0, settle_end - self._clock()))):
                     return {"state": "cancelled", "name": name}
             if self._cancel.is_set():
@@ -1632,12 +1715,14 @@ class T800ArmTeachController:
 
             q_arm, _dq, _t, _r, _p = self._check_ready(side)
             final_err = distance([math.degrees(v) for v in q_arm], trace.angles[-1])
+            peak_err_deg = max(peak_err_deg, final_err)
             if not self._smooth_release_hold(side, trace.angles[-1]):
                 return {"state": "cancelled", "name": name}
             return {
                 "state": "completed",
                 "name": name,
-                "max_error_deg": round(final_err, 3),
+                "max_error_deg": round(peak_err_deg, 3),
+                "end_error_deg": round(final_err, 3),
                 "duration_s": trace.duration,
                 "action_id": active_action_id,
             }
@@ -1668,8 +1753,14 @@ class T800ArmTeachController:
 
     def p2p_dispatch(self, action: str, args: dict) -> dict:
         if action in ("start", "point2point_teach"):
+            if "dry_run" in args and args["dry_run"] is not None:
+                cfg_res = self.configure("point2point_teach", args)
+                if cfg_res.get("state") == "error":
+                    return cfg_res
             self.start("point2point_teach")
-            return {"state": "ready"}
+            return {"state": "ready", "dry_run": self.dry_run("point2point_teach")}
+        if action == "config":
+            return self.configure("point2point_teach", args)
         if action == "info":
             return {
                 "state": "ready" if self._started else "idle",
@@ -1804,8 +1895,14 @@ class T800ArmTeachController:
 
     def traj_dispatch(self, action: str, args: dict) -> dict:
         if action in ("start", "trajectory_teach"):
+            if "dry_run" in args and args["dry_run"] is not None:
+                cfg_res = self.configure("trajectory_teach", args)
+                if cfg_res.get("state") == "error":
+                    return cfg_res
             self.start("trajectory_teach")
-            return {"state": "ready"}
+            return {"state": "ready", "dry_run": self.dry_run("trajectory_teach")}
+        if action == "config":
+            return self.configure("trajectory_teach", args)
         if action == "info":
             return {
                 "state": "ready" if self._started else "idle",
@@ -1864,6 +1961,13 @@ class T800ArmTeachController:
                 return {"state": st["state"], "rate": str(rate)}
 
         if action == "resume":
+            if self.dry_run("trajectory_teach"):
+                return _error_reply(
+                    "dry_run_active",
+                    "trajectory_teach 当前处于安全空跑模式 (dry_run=true)，未下发关节控制指令；"
+                    "请先通过卡片配置或 config 动作设置 dry_run=false 后再执行",
+                    dry_run=True,
+                )
             blockers = self.check_interrupt_blockers(exclude=("trajectory_teach",))
             if blockers:
                 return _error_reply("motion_busy", f"其他运动输出正在占用设备: {', '.join(blockers)}", blocking_outputs=blockers)
@@ -2019,7 +2123,7 @@ class Point2PointTeachPlugin:
     """Single-arm, dual-arm, and upper-body gravity-compensated drag point & sequence teaching card."""
 
     PREFIX = "point2point_teach"
-    SELF_ARBITRATED_ACTIONS = ("end_drag", "record_point", "save_sequence", "preview", "delete")
+    SELF_ARBITRATED_ACTIONS = ("config", "end_drag", "record_point", "save_sequence", "preview", "delete")
 
     def __init__(self, controller: T800ArmTeachController):
         self._controller = controller
@@ -2055,6 +2159,7 @@ class Point2PointTeachPlugin:
         actions = {
             "start": ([], "启动点位示教卡片"),
             "stop": ([], "停用卡片并停止当前拖动或回放"),
+            "config": (["dry_run"], "更新本卡安全空跑开关（dry_run=true 禁止下发关节指令，false 允许真机示教）"),
             "info": ([], "返回点位示教能力与状态"),
             "status": ([], "查看拖动、回放进度和最近一次结果"),
             "list": (["side"], "列出所选部位的点位和序列"),
@@ -2070,6 +2175,11 @@ class Point2PointTeachPlugin:
         schema = action_schema(
             actions,
             {
+                "dry_run": {
+                    "type": "boolean",
+                    "enum": [False, True],
+                    "description": "安全空跑模式（true 禁止下发关节控制指令，false 允许真机示教）",
+                },
                 "side": {
                     "type": "string",
                     "enum": list(TEACH_GROUPS),
@@ -2090,10 +2200,10 @@ class Point2PointTeachPlugin:
             "T800 点位示教动作",
             completion=(["play"], POINT2POINT_TIMEOUT_S),
         )
-        optional = {"speed_pct", "blend_deg"}
+        optional = {"dry_run", "speed_pct", "blend_deg"}
         for act_name, (params, _desc) in actions.items():
             schema["x-action-params"][act_name]["required"] = [p for p in params if p not in optional]
-        schema["x-resource"] = ["torso", "arm_l", "arm_r", "head"]
+        schema["x-resource"] = ["waist", "arm_l", "arm_r", "head"]
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {
             "on_interrupt_motion": {"action": "stop_motion"},
@@ -2103,7 +2213,20 @@ class Point2PointTeachPlugin:
             "name": self.PREFIX,
             "type": "actuator",
             "multiInstance": False,
-            "description": "T800 无 VR 单臂/双臂/上半身重力补偿拖动点位示教、实测点位记录、预览与有序回放（运动/电机/关节/IMU 严格 fail-closed，电源遥测新鲜时校验）。",
+            "description": "T800 无 VR 单臂/双臂/上半身重力补偿拖动点位示教、实测点位记录、预览与有序回放（默认 dry_run=true 安全空跑，真机动作需先配置 dry_run=false 且 confirm=true；运动/电机/关节/IMU 严格 fail-closed，电源遥测新鲜时校验）。",
+            "configSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": self._controller.dry_run(self.PREFIX),
+                        "scope": "instance",
+                        "title": "安全空跑模式（true 禁止下发关节控制 / false 允许真机示教）",
+                        "description": "默认 true（安全空跑，不下发关节覆盖指令）；确认周围安全并准备真机示教前切换为 false。",
+                    },
+                },
+            },
             "inputSchema": schema,
         }
 
@@ -2115,7 +2238,7 @@ class TrajectoryTeachPlugin:
     """Single-arm, dual-arm, and upper-body gravity-compensated continuous trajectory teaching card."""
 
     PREFIX = "trajectory_teach"
-    SELF_ARBITRATED_ACTIONS = ("stop_recording", "pause", "set_rate", "preview", "delete")
+    SELF_ARBITRATED_ACTIONS = ("config", "stop_recording", "pause", "set_rate", "preview", "delete")
 
     def __init__(self, controller: T800ArmTeachController):
         self._controller = controller
@@ -2151,6 +2274,7 @@ class TrajectoryTeachPlugin:
         actions = {
             "start": ([], "启动轨迹示教卡片"),
             "stop": ([], "停用卡片并停止当前录制或回放"),
+            "config": (["dry_run"], "更新本卡安全空跑开关（dry_run=true 禁止下发关节指令，false 允许真机示教）"),
             "info": ([], "返回轨迹示教能力与状态"),
             "status": ([], "查看录制、回起点、回放进度和最近结果"),
             "list": (["side"], "列出所选部位已保存的轨迹"),
@@ -2167,6 +2291,11 @@ class TrajectoryTeachPlugin:
         schema = action_schema(
             actions,
             {
+                "dry_run": {
+                    "type": "boolean",
+                    "enum": [False, True],
+                    "description": "安全空跑模式（true 禁止下发关节控制指令，false 允许真机示教）",
+                },
                 "side": {
                     "type": "string",
                     "enum": list(TEACH_GROUPS),
@@ -2202,11 +2331,11 @@ class TrajectoryTeachPlugin:
             "T800 轨迹示教动作",
             completion=(["play", "resume"], TRAJECTORY_TIMEOUT_S),
         )
-        optional = {"timing", "rate", "speed_pct"}
+        optional = {"dry_run", "timing", "rate", "speed_pct"}
         for act_name, (params, _desc) in actions.items():
             schema["x-action-params"][act_name]["required"] = [p for p in params if p not in optional]
         schema["x-action-params"]["set_rate"]["required"] = ["rate", "confirm"]
-        schema["x-resource"] = ["torso", "arm_l", "arm_r", "head"]
+        schema["x-resource"] = ["waist", "arm_l", "arm_r", "head"]
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {
             "on_interrupt_motion": {"action": "stop_motion"},
@@ -2216,7 +2345,20 @@ class TrajectoryTeachPlugin:
             "name": self.PREFIX,
             "type": "actuator",
             "multiInstance": False,
-            "description": "T800 无 VR 单臂/双臂/上半身重力补偿拖动轨迹录制、预览、自动回起点与可暂停调速回放（运动/电机/关节/IMU 严格 fail-closed，电源遥测新鲜时校验）。",
+            "description": "T800 无 VR 单臂/双臂/上半身重力补偿拖动轨迹录制、预览、自动回起点与可暂停调速回放（默认 dry_run=true 安全空跑，真机动作需先配置 dry_run=false 且 confirm=true；运动/电机/关节/IMU 严格 fail-closed，电源遥测新鲜时校验）。",
+            "configSchema": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": self._controller.dry_run(self.PREFIX),
+                        "scope": "instance",
+                        "title": "安全空跑模式（true 禁止下发关节控制 / false 允许真机示教）",
+                        "description": "默认 true（安全空跑，不下发关节覆盖指令）；确认周围安全并准备真机示教前切换为 false。",
+                    },
+                },
+            },
             "inputSchema": schema,
         }
 
