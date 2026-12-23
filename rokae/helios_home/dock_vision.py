@@ -45,14 +45,18 @@ import time
 
 
 # ROI for the vertical V guide faces (metres, base frame).  z>0.12 excludes the
-# floor / floor guide line that polluted earlier fits.  The x window is wide
-# enough to see the block from ~50 cm out (the seated apex is ~0.75 m behind
-# the base origin); walls and clutter that enter the wider window are rejected
-# by the V-geometry checks below, not by the ROI.  Override per robot with
+# floor / floor guide line that polluted earlier fits.  The window covers a
+# dock moved by hand up to ~0.35 m sideways / 0.3 m along the axis / 10 deg
+# from where the base stops (seated apex ~0.74 m behind the base origin, the
+# block is 0.55 m wide): the old -0.40..0.30 m lateral window clipped one face
+# at 0.2 m and lost the block entirely at 0.3 m.  Walls and clutter in the
+# wider window are rejected by the V-geometry checks, not by the ROI
+# (replayed on the 183 recorded frames: same fits, no detections with the
+# block cut out).  Override per robot with
 # HELIOS_DOCK_ROI="x_lo,x_hi,y_lo,y_hi,z_lo,z_hi".
-VX_LO, VX_HI = -1.40, -0.40
+VX_LO, VX_HI = -1.65, -0.40
 VZ_LO, VZ_HI = 0.12, 0.50
-VY_LO, VY_HI = -0.40, 0.30
+VY_LO, VY_HI = -0.75, 0.70
 MAX_SAMPLE = 12000  # bound per-frame point scan (plain Python); ROI cut comes next
 MAX_ROI = 900      # bound RANSAC cost after ROI filtering
 RANSAC_ITERS = 120
@@ -66,6 +70,7 @@ INC_REF = 40.0
 INC_TOL = 12.0
 MAX_APEX_GAP = 0.08    # a face must reach within 8 cm of the fitted vertex
 MIN_FACE_SPAN = 0.06   # each face must be at least 6 cm long
+MAX_FACE_LEN = 0.40    # measured face is 0.292 m; ignore line points farther out
 MAX_FACE_RMS = 0.010   # orthogonal fit residual per face (m)
 MIN_OPENING_X = 0.5    # V must open toward the base (+x), cos of max tilt
 
@@ -81,9 +86,53 @@ MIN_VALID_IN_WIN = 3
 MAX_APEX_Y_MAD = 0.008
 MAX_BIS_MAD = 1.0
 
-# On-robot aligned references (12-frame medians).
-APEX_Y_REF = -0.046
-BISECTOR_REF = 92.8
+# On-robot aligned references (seated, 25-frame medians, 2026-12-23).
+APEX_Y_REF = -0.0388
+BISECTOR_REF = 92.1
+
+# SDK delivery backlog.  The VMR SDK converts every cloud of all four depth
+# cameras (~19k points each, 15 Hz) into Python objects BEFORE the callback
+# runs and delivers only ~18 clouds/s in total (~4.5/s for the rear camera,
+# measured on the robot with an empty callback), so a per-process queue grows
+# ~0.55 s per second no matter what the callback does.  A fresh subscription
+# starts with an empty queue, so the process exits (code RESTART_EXIT) once the
+# queue delay passes RESTART_LAG_S and the client respawns it at once.  Old
+# frames are still correct for the dock (static in the map frame): the worker
+# pairs each detection with the localization pose of its SDK capture stamp.
+RESTART_LAG_S = 2.0
+RESTART_MIN_AGE_S = 3.0
+RESTART_EXIT = 75
+
+
+class FrameClock:
+    """Map SDK capture stamps to this host's monotonic clock.
+
+    The SDK stamps frames with the VMR host clock, which is offset from the
+    container clock by an unknown constant (~17 s on the robot), so the lag
+    cannot be read off ``time.time() - stamp``.  The smallest observed
+    ``arrival_mono - stamp`` over a sliding window is the transport latency
+    plus that offset; a frame's backlog is how far it exceeds that floor.
+    The window lets the floor follow a clock step instead of sticking to a
+    stale minimum forever.
+    """
+
+    def __init__(self, window=150):
+        self.window = int(window)
+        self.offsets = []
+        self.floor = None
+
+    def lag(self, stamp_ns, arrival_mono):
+        """Seconds this frame waited in the SDK queue (>= 0), or None."""
+        if not stamp_ns:
+            return None
+        off = arrival_mono - stamp_ns / 1e9
+        self.offsets.append(off)
+        if len(self.offsets) > self.window:
+            self.offsets.pop(0)
+            self.floor = min(self.offsets)
+        elif self.floor is None or off < self.floor:
+            self.floor = off
+        return max(0.0, off - self.floor)
 
 # Where the worker reads the latest features.
 DEFAULT_STATE_PATH = "/tmp/helios-dock-vision.json"
@@ -212,8 +261,38 @@ def _ray(line, apex):
     return (dx, dy), front[int(0.05 * (m - 1))], front[int(0.95 * (m - 1))], behind
 
 
+def _clip_face(line, apex):
+    """Keep only the part of ``line`` that can be a guide face from ``apex``.
+
+    A guide face runs from the vertex TOWARD the base (+x in the base frame;
+    the V opens toward the robot) for at most ``MAX_FACE_LEN``.  Sequential
+    RANSAC lines are unbounded, so a face whose extension happens to be
+    colinear with a panel or wall elsewhere in the (wide) ROI collects those
+    far points too and used to be rejected as an X/T junction.  Points beyond
+    the face length on either side are dropped and the face is refitted; a
+    genuine crossing at the vertex still shows up as points just behind it.
+    """
+    dx, dy = line["d"]
+    if dx < 0:
+        dx, dy = -dx, -dy
+    ax, ay = apex
+    near = [p for p in line["pts"]
+            if -MAX_FACE_LEN <= (p[0] - ax) * dx + (p[1] - ay) * dy <= MAX_FACE_LEN]
+    if len(near) == len(line["pts"]):
+        return line
+    if len(near) < RANSAC_MIN:
+        return None
+    return _fit_from(near)
+
+
 def _evaluate_pair(a, b, inc_ref=INC_REF, inc_tol=INC_TOL):
     """Score a line pair as the V guide block; None if geometry is implausible."""
+    apex = _intersect(a, b)
+    if apex is None:
+        return None
+    a, b = _clip_face(a, apex), _clip_face(b, apex)
+    if a is None or b is None:
+        return None
     apex = _intersect(a, b)
     if apex is None:
         return None
@@ -505,29 +584,39 @@ def main():
     # shared by all processes on the host).  The worker fuses them in the map
     # frame with the localization pose of the same instant (dock_track).
     dets = []
+    clock = FrameClock()
+    stats = {"fitted": 0, "lag_s": None, "restart": False}
+    started = time.monotonic()
 
     def on_cloud(cloud):
         nonlocal latest
         if getattr(cloud, "location", None) != -2:
             return
         # Stamp the frame BEFORE fitting (plain-Python fit takes tens of ms;
-        # stamping after it would misplace a moving base by ~1 cm).  If the
-        # SDK frame stamp is wall-clock and plausible, back-date to capture.
-        entry_mono, entry_wall = time.monotonic(), time.time()
+        # stamping after it would misplace a moving base by ~1 cm).
+        entry_mono = time.monotonic()
         frame_ts_ns = _jsonable_ns(getattr(cloud, "timestamp_ns", None))
-        captured = entry_mono
-        if frame_ts_ns:
-            lag = entry_wall - frame_ts_ns / 1e9
-            if 0.0 <= lag <= 0.5:
-                captured = entry_mono - lag
+        lag = clock.lag(frame_ts_ns, entry_mono)
+        captured = entry_mono - (lag or 0.0)
+        stats["lag_s"] = None if lag is None else round(lag, 3)
+        if lag is not None and lag > RESTART_LAG_S and \
+                entry_mono - started >= RESTART_MIN_AGE_S:
+            stats["restart"] = True
         try:
             feats = compute_features(getattr(cloud, "points", ()) or ())
         except Exception:
             return
+        stats["fitted"] += 1
         if feats.get("valid"):
-            dets.append({"t": round(captured, 4), "ax": feats["apex_x"],
-                         "ay": feats["apex_y"], "bis": feats["bis"],
-                         "rms": feats.get("rms")})
+            det = {"t": round(captured, 4), "rx": round(entry_mono, 4),
+                   "ax": feats["apex_x"],
+                   "ay": feats["apex_y"], "bis": feats["bis"],
+                   "rms": feats.get("rms")}
+            if frame_ts_ns:
+                # SDK capture stamp: the worker interpolates the localization
+                # pose on the SAME clock (pose stamps), immune to queue lag.
+                det["ns"] = frame_ts_ns
+            dets.append(det)
             if len(dets) > 12:
                 dets.pop(0)
         out = filt.update(feats)
@@ -538,6 +627,8 @@ def main():
             "count": feats.get("count", 0),
             "ts": time.monotonic(),
             "frame_ts_ns": frame_ts_ns,
+            "lag_s": stats["lag_s"],
+            "fitted": stats["fitted"],
             "dets": list(dets),
         })
         latest = out
@@ -545,6 +636,7 @@ def main():
     point_cloud.point_cloud_pub(on_cloud)
 
     # Emit at ~20 Hz regardless of callback rate; mark stale if no frames.
+    # Exit for a fresh subscription when the SDK queue delay grows too long.
     # If the stream silently stops, ``stale`` tells the worker to fall back to
     # straight reverse.  We do NOT re-subscribe here: repeated pub() calls can
     # stack callbacks, and the SDK callback itself is what delivers frames.
@@ -555,6 +647,13 @@ def main():
             out["stale"] = True
         else:
             out["stale"] = not bool(latest["ts"])
+        if stats["restart"]:
+            # Queue delay too long: hand the last detections over and exit;
+            # the client respawns a fresh subscription with an empty queue.
+            out["stale"] = True
+            out["restarting"] = True
+            _atomic_write(state_path, out)
+            os._exit(RESTART_EXIT)
         if now - prev_write >= 0.05:
             _atomic_write(state_path, out)
             prev_write = now

@@ -10,6 +10,7 @@ import socket
 import sys
 import threading
 import time
+import types
 import uuid
 
 from common import logsafe
@@ -107,7 +108,8 @@ _VSLOT_OPTS = (
     "pre_align", "align_timeout_s", "align_hold_s", "align_min_lateral_speed",
     "align_min_yaw_rate", "diverge_lat_m", "diverge_ang_deg", "require_vision",
     "vision_wait_s", "seat_apex_x", "seat_overtravel_m", "cmd_cap_factor",
-    "align_lat_tol_m", "align_ang_tol_deg", "decouple",
+    "align_lat_tol_m", "align_ang_tol_deg", "decouple", "vision_max_distance",
+    "align_response_s", "max_align_shift_m",
 )
 _VSLOT_BOOL = ("align", "pre_align", "require_vision", "decouple")
 
@@ -342,20 +344,26 @@ class Worker:
                          reading["yaw"]))
             if len(hist) > 400:
                 del hist[:len(hist) - 400]
+            # Same poses keyed by the SDK stamp.  The rear point cloud carries
+            # a stamp on the same VMR clock, so a detection is matched to the
+            # pose of its capture instant no matter how long the frame queued.
+            shist = getattr(self, "pose_hist_sdk", None)
+            if shist is None:
+                shist = self.pose_hist_sdk = []
+            sdk_s = float(stamp) / 1e9
+            if not shist or sdk_s > shist[-1][0]:
+                shist.append((sdk_s, reading["x"], reading["y"], reading["yaw"]))
+            if len(shist) > 400:
+                del shist[:len(shist) - 400]
 
-    def _pose_at(self, t, max_extrapolate_s=0.15):
-        """Localization pose at monotonic time ``t`` (interpolated)."""
-        lock = getattr(self, "latest_lock", None)
-        if lock is None:
-            return None
-        with lock:
-            hist = list(getattr(self, "pose_hist", None) or ())
+    @staticmethod
+    def _interp_pose(hist, t, max_extrapolate_s):
         if not hist or t < hist[0][0]:
             return None
         if t >= hist[-1][0]:
             if t - hist[-1][0] > max_extrapolate_s:
                 return None
-            return hist[-1][1:]
+            return tuple(hist[-1][1:4])
         lo, hi = 0, len(hist) - 1
         while hi - lo > 1:
             mid = (lo + hi) // 2
@@ -369,6 +377,24 @@ class Worker:
         w = (t - a[0]) / max(b[0] - a[0], 1e-9)
         dyaw = math.atan2(math.sin(b[3] - a[3]), math.cos(b[3] - a[3]))
         return (a[1] + w * (b[1] - a[1]), a[2] + w * (b[2] - a[2]), a[3] + w * dyaw)
+
+    def _pose_at_sdk(self, sdk_s, max_extrapolate_s=0.15):
+        """Localization pose at SDK-clock time ``sdk_s`` (interpolated)."""
+        lock = getattr(self, "latest_lock", None)
+        if lock is None:
+            return None
+        with lock:
+            hist = list(getattr(self, "pose_hist_sdk", None) or ())
+        return self._interp_pose(hist, sdk_s, max_extrapolate_s)
+
+    def _pose_at(self, t, max_extrapolate_s=0.15):
+        """Localization pose at monotonic time ``t`` (interpolated)."""
+        lock = getattr(self, "latest_lock", None)
+        if lock is None:
+            return None
+        with lock:
+            hist = list(getattr(self, "pose_hist", None) or ())
+        return self._interp_pose(hist, t, max_extrapolate_s)
 
     def snapshot(self):
         deadline = time.monotonic() + 2
@@ -469,6 +495,11 @@ class Worker:
         if not isinstance(dock_opts, dict):
             dock_opts = {}
         navigate = bool(args.get("navigate", True))
+        standoff = args.get("nav_standoff", 0.0)
+        if not _finite(standoff) or not 0.0 <= float(standoff) <= 1.0:
+            raise ValueError("nav_standoff must be between 0 and 1 m")
+        if dock_method == "vslot" and coarse_dock and float(standoff) > 0:
+            dock_opts = dict(dock_opts, nav_standoff=float(standoff))
         with self.jobs_lock:
             self.jobs[job_id] = {"handle": None, "loop": None,
                                  "cancel": threading.Event(),
@@ -640,12 +671,23 @@ class Worker:
                 ax, ay, bis = float(det["ax"]), float(det["ay"]), float(det["bis"])
             except (KeyError, TypeError, ValueError):
                 continue
-            if t <= tracker.last_mono or not _finite(t, ax, ay, bis):
+            # Tracker time = when the detection reached us (``rx``): the dock
+            # is static in the map, so a frame that queued in the SDK is still
+            # valid evidence; hold/expiry must not count its queue delay
+            # (on-robot the delay grows past the 3 s hold).  The pose is
+            # matched by the SDK capture stamp (same clock as pose stamps).
+            rx = det.get("rx")
+            t_track = float(rx) if _finite(rx) else t
+            ns = det.get("ns")
+            if _finite(ns) and ns:
+                pose = self._pose_at_sdk(float(ns) / 1e9)
+            else:
+                pose = self._pose_at(t)
+            if t_track <= tracker.last_mono or not _finite(t_track, ax, ay, bis):
                 continue
-            pose = self._pose_at(t)
             if pose is None:
                 continue
-            tracker.add(t, *base_to_map(pose, ax, ay, bis))
+            tracker.add(t_track, *base_to_map(pose, ax, ay, bis))
         now = time.monotonic()
         est = tracker.estimate(now)
         if est is None:
@@ -674,7 +716,7 @@ class Worker:
                 return {k: fused[k] for k in ("apex_x", "apex_y", "bis")}
         return self._direct_dock_features(raw, max_age_s)
 
-    def _direct_dock_features(self, d, max_age_s=0.4):
+    def _direct_dock_features(self, d, max_age_s=0.4, max_lag_s=0.5):
         """Read latest V-guide fit from the standalone vision process.
 
         Returns {'apex_x', 'apex_y', 'bis'} or None if stale/missing/unstable.
@@ -685,6 +727,11 @@ class Worker:
         if d is None or d.get("stale") or d.get("error"):
             return None
         if "stable" in d and not d.get("stable"):
+            return None
+        lag = d.get("lag_s")
+        if _finite(lag) and float(lag) > max_lag_s:
+            # Base-frame values from a queued frame describe where the dock
+            # WAS relative to the base; only the map-frame track may use them.
             return None
         ts = d.get("ts")
         if not _finite(ts) or (time.monotonic() - float(ts)) > max_age_s:
@@ -755,7 +802,8 @@ class Worker:
                           seat_apex_x=None, seat_overtravel_m=0.02,
                           odom_disagree_m=0.10, cmd_cap_factor=2.0,
                           align_lat_tol_m=None, align_ang_tol_deg=None,
-                          decouple=True):
+                          decouple=True, vision_max_distance=None,
+                          align_response_s=3.0, max_align_shift_m=0.5):
         """Final-metre dock into the V block: align, insert, seat, retry.
 
         Position is tracked ABSOLUTELY along the docking axis for the whole
@@ -828,11 +876,17 @@ class Worker:
         commit_m = max(0.0, float(commit_m))
         cmd_cap_factor = max(1.0, min(float(cmd_cap_factor), 3.0))
         seat_apex_x = float(seat_apex_x) if _finite(seat_apex_x) else None
+        vision_max_distance = (max(max_distance, min(float(vision_max_distance), 1.5))
+                               if _finite(vision_max_distance) else max_distance)
+        # Vision decides how far to reverse only when the seated range is
+        # calibrated and vision is on; otherwise the blind cap applies.
+        vision_range = bool(align and seat_apex_x is not None)
 
         # ---- absolute position along the docking axis --------------------
         track = {"s_cmd": 0.0, "vx_rev": 0.0, "last": time.monotonic(),
                  "odom0": self._odom_pose(), "odom_ok": None, "s": 0.0,
-                 "odom_last": None, "odom_changed": time.monotonic()}
+                 "odom_last": None, "odom_changed": time.monotonic(),
+                 "s_goal": None}
         track["odom_ok"] = track["odom0"] is not None
 
         def s_odom():
@@ -955,18 +1009,41 @@ class Worker:
             # so a 1:1 command bound stopped it ~30 cm short.  Localization is
             # the primary measure; the command bound only catches a frozen or
             # lost pose, scaled by ``cmd_cap_factor``.
+            limit = travel_limit()
             if track["odom_ok"]:
-                cmd_cap = max_distance * cmd_cap_factor
+                cmd_cap = limit * cmd_cap_factor
             else:
-                cmd_cap = max_distance + 0.03
-            rem = min(max_distance - track["s"], cmd_cap - track["s_cmd"])
+                cmd_cap = limit + 0.03
+            rem = min(limit - track["s"], cmd_cap - track["s_cmd"])
             gov = rem
             if seat_apex_x is not None and feats is not None:
                 vis = seat_apex_x - feats["apex_x"]
                 gov = min(gov, max(vis, 0.0))
                 if vis < -abs(seat_overtravel_m):
                     rem = min(rem, 0.0)
+            elif track["s_goal"] is not None:
+                # Block occluded in the last centimetres: keep the measured
+                # seat position, now tracked by odometry/commands.
+                gov = min(gov, max(track["s_goal"] - track["s"], 0.0))
             return rem, gov
+
+        def update_goal(feats):
+            """Where the seat is along the docking axis, from vision.
+
+            ``s_goal`` = current position + measured range to the seat.  A
+            dock moved away by hand needs MORE reverse than the blind
+            ``max_distance``; one moved closer needs less.  The vision cap
+            ``vision_max_distance`` bounds it absolutely.
+            """
+            if not vision_range or feats is None:
+                return
+            track["s_goal"] = track["s"] + (seat_apex_x - feats["apex_x"])
+
+        def travel_limit():
+            if vision_range and track["s_goal"] is not None:
+                return max(0.0, min(track["s_goal"] + abs(seat_overtravel_m),
+                                    vision_max_distance))
+            return max_distance
 
         def stop_reason():
             if job["cancel"].is_set():
@@ -1001,6 +1078,7 @@ class Worker:
                         break
                     update_position()
                     feats = self._dock_vision_features() if align else None
+                    update_goal(feats)
                     rem, gov = remaining_now(feats)
                     if rem <= 0:
                         outcome = "seat_check"
@@ -1046,14 +1124,17 @@ class Worker:
                             min_lat=align_min_lateral_speed,
                             min_yaw=align_min_yaw_rate,
                             diverge_lat=diverge_lat_m, diverge_ang=diverge_ang_deg,
-                            tick=tick, vision_wait_s=vision_wait_s)
+                            tick=tick, vision_wait_s=vision_wait_s,
+                            response_s=align_response_s,
+                            max_shift=max_align_shift_m)
                         if res == "aligned":
                             aligned_once = True
                             bad_since = None
                             stall_ref = None
                             continue
                         if res in ("cancelled", "timeout", "speed_command_rejected",
-                                   "align_diverging", "on_dock"):
+                                   "align_diverging", "on_dock", "align_no_response",
+                                   "align_too_far"):
                             outcome = res
                             docked = res == "on_dock"
                             fatal = res != "on_dock"
@@ -1179,6 +1260,9 @@ class Worker:
                   "distance_m": round(track["s"], 3),
                   "commanded_m": round(track["s_cmd"], 3),
                   "position_source": "localization" if track["odom_ok"] else "commanded",
+                  # True when the measured range to the block (not the blind
+                  # cap) decided the reverse distance.
+                  "vision_range": track["s_goal"] is not None,
                   "reason": reason,
                   "attempts": attempts,
                   "history": history,
@@ -1186,7 +1270,7 @@ class Worker:
         if align_trace:
             result["align_trace"] = align_trace[-150:]
         summary = {k: result[k] for k in ("state", "reason", "attempts", "distance_m",
-                                          "commanded_m", "position_source",
+                                          "commanded_m", "position_source", "vision_range",
                                           "duration_s", "history")}
         try:
             _atomic_json(trace_path + ".last", summary)
@@ -1198,16 +1282,28 @@ class Worker:
                                  gov, *, k_lat, k_ang, k_y, lateral_sign, yaw_sign,
                                  max_lateral_speed, max_yaw_rate, lat_tol, ang_tol,
                                  timeout_s, hold_s, min_lat, min_yaw,
-                                 diverge_lat, diverge_ang, tick, vision_wait_s):
+                                 diverge_lat, diverge_ang, tick, vision_wait_s,
+                                 response_s=3.0, max_shift=0.5):
         """Hold x=0 and strafe/rotate onto the dock axis (omni chassis).
 
         Returns "aligned", "align_timeout", "align_diverging", "on_dock",
-        "cancelled", "timeout" or "speed_command_rejected".
+        "align_no_response", "align_too_far", "cancelled", "timeout" or
+        "speed_command_rejected".
+
+        "align_no_response": motion was commanded for ``response_s`` but the
+        measured error did not change -- the chassis is not executing or the
+        vision is frozen (on-robot: 3 x 8 s of strafe commands with a constant
+        10.7 cm error, from a perception backlog); retrying cannot help.
+        "align_too_far": the base moved more than ``max_shift`` sideways in
+        this phase, far beyond any plausible dock displacement.
         """
         t0 = time.monotonic()
         best_lat = best_ang = None
         ok_since = None
         lost_since = None
+        pose0 = self._odom_pose()
+        moving_since = None
+        ref_err = None
         while True:
             if job["cancel"].is_set():
                 return "cancelled"
@@ -1218,9 +1314,15 @@ class Worker:
                 return "align_timeout"
             if self._on_dock():
                 return "on_dock"
+            pose = self._odom_pose()
+            if pose0 is not None and pose is not None and \
+                    math.hypot(pose[0] - pose0[0], pose[1] - pose0[1]) > max_shift:
+                await send()
+                return "align_too_far"
             feats = self._dock_vision_features()
             if feats is None:
                 lost_since = lost_since or now
+                moving_since = None
                 if now - lost_since >= vision_wait_s:
                     return "align_timeout"
                 if not await send():
@@ -1239,6 +1341,7 @@ class Worker:
                 return "align_diverging"
             if a_lat <= lat_tol and a_ang <= ang_tol:
                 ok_since = ok_since or now
+                moving_since = None
                 if not await send():
                     return "speed_command_rejected"
                 trace("align", feats, e_lat, e_ang, 0.0, 0.0, gov, attempt)
@@ -1258,6 +1361,18 @@ class Worker:
                 if abs(z) < min_yaw:
                     z = math.copysign(min_yaw, z or e_ang)
                 z *= yaw_sign
+            # Response check: commanded motion must change the MEASURED error
+            # within ``response_s`` (even the minimum nudge moves >= 3 cm or
+            # 3 deg in 3 s).  A moving pose with a constant error means the
+            # vision is frozen, so pose motion alone does not count.
+            if moving_since is None:
+                moving_since, ref_err = now, (e_lat, e_ang)
+            elif (abs(e_lat - ref_err[0]) > 0.006
+                  or abs(e_ang - ref_err[1]) > 0.6):
+                moving_since, ref_err = now, (e_lat, e_ang)
+            elif now - moving_since >= response_s:
+                await send()
+                return "align_no_response"
             trace("align", feats, e_lat, e_ang, y, z, gov, attempt)
             if not await send(0.0, y, z):
                 return "speed_command_rejected"
@@ -1315,7 +1430,19 @@ class Worker:
         coarse = None
         if approach and self.nav is not None:
             if navigate:
-                await self._navigate_async(job, pose, max(0.1, deadline - time.monotonic()))
+                # Stage in front of the dock (the base faces away from it), so
+                # a dock moved by hand is approached head-on, kept in view and
+                # never driven into sideways; the vision-ranged final dock
+                # covers the rest.
+                standoff = float((dock_opts or {}).get("nav_standoff") or 0.0)
+                target = pose
+                if standoff > 0:
+                    target = types.SimpleNamespace(
+                        x=pose.x + standoff * math.cos(pose.theta),
+                        y=pose.y + standoff * math.sin(pose.theta),
+                        theta=pose.theta)
+                await self._navigate_async(job, target,
+                                           max(0.1, deadline - time.monotonic()))
             elif dock_method == "vslot" and (dock_opts or {}).get("align"):
                 # dock_here: the base was put near the dock by hand.  Only
                 # proceed when the dock is actually recognised behind it.

@@ -83,9 +83,10 @@ class FakeClient:
     def charge(self, x, y, theta, *, dock_type=None, timeout=900,
                stop_dist=None, slow_dist=None, approach=True, coarse_dock=True,
                coarse_max_distance=0.3, dock_method="vslot", dock_opts=None,
-               navigate=True):
+               navigate=True, nav_standoff=0.0):
         self.charged = (x, y, theta, dock_type, timeout)
         self.navigate = navigate
+        self.nav_standoff = nav_standoff
         self.avoidance = (stop_dist, slow_dist, approach)
         self.coarse_dock = coarse_dock
         self.coarse_max_distance = coarse_max_distance
@@ -1846,3 +1847,189 @@ def test_rotation_only_does_not_command_lateral_motion():
     assert align, "expected a stationary alignment phase"
     assert all(abs(y) < 0.011 for y, _ in align)      # at most the min-speed nudge
     assert any(abs(z) > 0 for _, z in align)
+
+
+# ---- dock moved by hand (tens of cm) -------------------------------------
+
+_SEAT = dict(seat_apex_x=-0.75, vision_max_distance=1.0, seat_overtravel_m=0.02)
+
+
+def test_vslot_dock_moved_away_needs_vision_range():
+    """Dock pushed 0.3 m farther: the blind 0.6 m cap stops short; with the
+    calibrated seat range the measured distance decides and it seats."""
+    blind = SimBase(x=1.65)
+    r = _run_dock(blind, max_attempts=1)
+    assert r["docked"] is False
+    sim = SimBase(x=1.65)
+    r = _run_dock(sim, **_SEAT)
+    assert r["docked"] is True, r
+    assert r["vision_range"] is True
+    assert r["attempts"] == 1
+
+
+def test_vslot_dock_moved_closer_never_overdrives():
+    """Dock pushed 0.3 m toward the base: stop at the seat, no ramming."""
+    sim = SimBase(x=1.05)
+    r = _run_dock(sim, **_SEAT)
+    assert r["docked"] is True, r
+    assert r["distance_m"] <= 0.30 + 0.03
+
+
+@pytest.mark.parametrize("y,yaw_deg,x", [(0.30, 0, 1.35), (-0.30, 0, 1.35),
+                                         (0.20, 8, 1.55), (-0.25, -10, 1.20)])
+def test_vslot_dock_moved_sideways_and_turned(y, yaw_deg, x):
+    import math as _m
+    sim = SimBase(x=x, y=y, yaw=_m.radians(yaw_deg))
+    r = _run_dock(sim, align_timeout_s=10.0, **_SEAT)
+    assert r["docked"] is True, (r["reason"], r["history"])
+    assert abs(sim.y) <= sim.seat_tol
+
+
+def test_fused_vision_docks_moved_dock_with_noisy_frames():
+    import math as _m
+    for seed in range(2):
+        sim = NoisySim(x=1.6, y=0.25, yaw=_m.radians(-6), seed=seed)
+        r = _run_dock(sim, timeout=40.0, align_timeout_s=10.0,
+                      align_lat_tol_m=0.008, align_ang_tol_deg=1.0, **_SEAT)
+        assert r["docked"] is True, (seed, r["reason"], r["history"])
+
+
+def test_vslot_vision_range_is_hard_capped():
+    """A (mis)detection far away can never buy more than the vision cap."""
+    sim = SimBase(x=2.2, seat_x=0.75)           # seat 1.45 m away
+    start = sim.x
+    r = _run_dock(sim, max_attempts=1, **_SEAT)
+    assert r["docked"] is False
+    assert start - sim.min_x <= 1.0 + 0.03
+
+
+def test_align_without_chassis_response_stops_without_retry():
+    """On-robot: strafe commanded for 3 x 8 s while the error never changed.
+    Now: stop after the response window, do not retry."""
+    sim = SimBase(x=1.2, y=0.1, blocked=True)
+    r = _run_dock(sim, align_response_s=0.5, align_timeout_s=5.0, **_SEAT)
+    assert r["reason"] == "align_no_response", r
+    assert r["attempts"] == 1
+
+
+def test_fusion_matches_pose_by_sdk_stamp_despite_queue_lag():
+    """Frames that waited ~3 s in the SDK queue are placed with the pose of
+    their capture stamp, and the track is not expired by that queue delay."""
+    import math as _m
+    import time as _t
+    from types import SimpleNamespace as NS
+    from rokae.helios_home.vmr_worker import Worker
+    from rokae.helios_home.dock_track import map_to_base
+
+    w = object.__new__(Worker)
+    w.latest_lock = threading.Lock()
+    w.latest = None
+    w._dock_tracker = None
+    offset = 17.0                               # VMR clock ahead of ours
+    now = _t.monotonic()
+    dock = (0.0, 0.0, _m.radians(92.1))
+    poses = []
+    # base strafed 0.3 m to the left during the last 3 s
+    for i in range(41):
+        t = now - 4.0 + 0.1 * i
+        y = 0.3 * min(1.0, max(0.0, (t - (now - 3.0)) / 3.0))
+        poses.append((t, (1.2, y, 0.0)))
+        w._receive_location(NS(x=1.2, y=y, theta=0.0, confidence=1.0, status=0,
+                               timestamp_ns=int((t + offset) * 1e9)))
+    dets = []
+    for k, (t, pose) in enumerate(poses[:10]):  # captured ~4 s ago at y=0,
+        ax, ay, bis = map_to_base(pose, *dock)  # delivered just now
+        dets.append({"t": t, "rx": now - 0.5 + 0.05 * k, "ax": ax, "ay": ay,
+                     "bis": bis, "ns": int((t + offset) * 1e9)})
+    w._odom_pose = lambda: (1.2, 0.3, 0.0)
+    f = w._fused_dock_features({"dets": dets})
+    assert f is not None
+    # dock seen from the CURRENT pose: 0.3 m to the right of the base
+    assert abs(f["apex_y"] - (-0.3)) < 0.005, f
+
+
+def test_direct_fit_ignored_when_frames_are_queued(tmp_path):
+    import json as _json
+    import time as _time
+    from rokae.helios_home.vmr_worker import Worker
+
+    w = object.__new__(Worker)
+    d = {"apex_x": -0.9, "apex_y": 0.0, "bis": 92.0, "stable": True,
+         "ts": _time.monotonic(), "lag_s": 1.8}
+    assert w._direct_dock_features(d) is None
+    d["lag_s"] = 0.1
+    assert w._direct_dock_features(d) is not None
+
+
+
+def _dock_after(home, coarse, monkeypatch, seated):
+    plugin, fake, received, done = home
+    plugin.dispatch("register_dock", {"name": "main"})
+    fake.job.result = {"state": "completed", "coarse_dock": coarse}
+    snap = dict(fake.snapshot())
+    snap["pose"] = seated
+    monkeypatch.setattr(fake, "snapshot", lambda: snap)
+    plugin.dispatch("go_home", {"name": "main", "confirm_move": True, "timeout": 60})
+    assert done.wait(5)
+    return plugin.store.get("helioslab", "main")
+
+
+def test_vision_ranged_dock_relearns_moved_dock(home, monkeypatch):
+    seated = {"x": 1.5 + 0.2, "y": -2.0 - 0.15, "yaw": 0.35}
+    dock = _dock_after(home, {"docked": True, "vision_range": True},
+                       monkeypatch, seated)
+    assert (dock["x"], dock["y"], dock["theta"]) == (seated["x"], seated["y"], seated["yaw"])
+
+
+def test_blind_or_far_dock_is_not_relearned(home, monkeypatch):
+    seated = {"x": 1.5 + 0.2, "y": -2.0, "yaw": 0.3}
+    dock = _dock_after(home, {"docked": True, "vision_range": False},
+                       monkeypatch, seated)
+    assert (dock["x"], dock["y"]) == (1.5, -2.0)
+
+
+def test_relearn_rejects_implausible_shift(home, monkeypatch):
+    seated = {"x": 1.5 + 2.0, "y": -2.0, "yaw": 0.3}
+    dock = _dock_after(home, {"docked": True, "vision_range": True},
+                       monkeypatch, seated)
+    assert (dock["x"], dock["y"]) == (1.5, -2.0)
+
+
+def test_go_home_passes_nav_standoff(home):
+    plugin, fake, _, done = home
+    plugin.nav_standoff = 0.45
+    plugin.dispatch("register_dock", {"name": "main"})
+    plugin.dispatch("go_home", {"name": "main", "confirm_move": True, "timeout": 60})
+    assert fake.nav_standoff == 0.45
+    assert done.wait(5)
+
+
+def test_worker_navigates_to_staging_pose_in_front_of_dock():
+    import math as _m
+    from rokae.helios_home.vmr_worker import Worker
+
+    w = object.__new__(Worker)
+    seen = {}
+
+    async def nav(job, pose, timeout):
+        seen["pose"] = (pose.x, pose.y, pose.theta)
+
+    w._navigate_async = nav
+    w.nav = object()
+    w.jobs_lock = threading.Lock()
+    job = {"cancel": threading.Event()}
+    w.jobs = {"j": job}
+    pose = SimpleNamespace(x=1.0, y=2.0, theta=_m.pi / 2)
+
+    class Stop(Exception):
+        pass
+
+    def stop_here(*a, **k):
+        raise Stop()
+
+    w.robot_task = SimpleNamespace(async_charge_task=stop_here)
+    with pytest.raises(Stop):
+        asyncio.run(w._charge_async("j", pose, 5.0, approach=True, coarse_dock=False,
+                                    dock_opts={"nav_standoff": 0.45}))
+    x, y, th = seen["pose"]
+    assert abs(x - 1.0) < 1e-9 and abs(y - 2.45) < 1e-9 and th == pose.theta

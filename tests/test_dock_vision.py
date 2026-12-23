@@ -240,3 +240,69 @@ def test_filter_stays_stable_while_base_moves():
                            "apex_y": -0.09 + 0.005 * k, "bis": 96.0 - 0.4 * k})
     assert out["stable"] is True
     assert abs(out["apex_y"] - (-0.09 + 0.005 * 7)) < 0.006   # median lags 2 frames
+
+
+@pytest.mark.parametrize("apex", [(-1.45, 0.30), (-1.45, -0.35), (-0.95, 0.35),
+                                  (-1.15, -0.30)])
+def test_dock_moved_by_hand_stays_inside_roi(apex):
+    """A dock moved ~0.3 m sideways / along the axis is still fitted (the old
+    -0.40..0.30 m lateral window lost it)."""
+    pts = make_wide_v(apex=apex, rays=(71, -71), length=0.29)
+    f = dv.compute_features([P(*p) for p in pts])
+    assert f["valid"], f
+    assert abs(f["apex_x"] - apex[0]) < 0.015
+    assert abs(f["apex_y"] - apex[1]) < 0.015
+
+
+def test_face_colinear_with_far_panel_is_still_a_v():
+    """One face's extension lines up with a panel 0.5 m away (seen on the
+    recorded clouds once the ROI was widened): the unbounded RANSAC line
+    used to cross the vertex and be rejected as an X/T junction."""
+    apex = (-1.13, 0.27)
+    pts = make_wide_v(apex=apex, rays=(79, -68), length=0.29)
+    a = math.radians(79)
+    pts += [(apex[0] - math.cos(a) * t, apex[1] - math.sin(a) * t, 0.3)
+            for t in [0.45 + 0.4 * i / 120 for i in range(120)]]
+    f = dv.compute_features([P(*p) for p in pts])
+    assert f["valid"], f
+    assert abs(f["apex_x"] - apex[0]) < 0.015
+    assert abs(f["apex_y"] - apex[1]) < 0.015
+
+
+def test_x_junction_at_vertex_still_rejected():
+    """Lines that really cross at the vertex are not a V."""
+    pts = make_wide_v(apex=(-1.0, 0.0), rays=(70, -70, 250, -250), length=0.25)
+    f = dv.compute_features([P(*p) for p in pts])
+    assert not f["valid"]
+
+
+def test_frame_clock_measures_queue_backlog_despite_clock_offset():
+    """SDK stamps are ~17 s off the container clock; the lag is the excess
+    over the best observed arrival, so a growing SDK queue is measured."""
+    clk = dv.FrameClock()
+    offset = 17.3          # VMR clock ahead of ours
+    # fresh frames: 15 Hz, 60 ms transport
+    for i in range(10):
+        stamp = 100.0 + i / 15.0
+        lag = clk.lag(int((stamp + offset) * 1e9), stamp + 0.06)
+        assert lag < 0.01
+    # backlog: arrival 2 s after capture
+    stamp = 101.0
+    assert abs(clk.lag(int((stamp + offset) * 1e9), stamp + 2.06) - 2.0) < 0.01
+    assert clk.lag(None, 5.0) is None
+
+
+def test_frame_clock_floor_follows_clock_step():
+    clk = dv.FrameClock(window=20)
+    for i in range(20):
+        clk.lag(int((50.0 + i) * 1e9), 10.0 + i)          # offset -40
+    for i in range(25):                                    # clock stepped +1 s
+        lag = clk.lag(int((80.0 + i) * 1e9), 39.0 + i)     # offset -41
+    assert lag < 0.01
+
+
+def test_restart_policy_constants():
+    """Queue delay grows ~0.55 s/s on the robot; restart well before the
+    worker's tracker window (4 s) would be exceeded."""
+    assert 0.5 < dv.RESTART_LAG_S < 3.0
+    assert dv.RESTART_EXIT == 75

@@ -58,6 +58,7 @@ class VmrClient:
         # callback cannot starve the worker's RPC thread. Writes features to a
         # fixed atomic JSON file that the worker reads on demand.
         self._vision_process = None
+        self._vision_env = None
         self.vision_state_path = os.environ.get(
             "HELIOS_DOCK_VISION_PATH", "/tmp/helios-dock-vision.json")
         self.dock_vision_enabled = bool(config.get("dock_vision_enabled", True))
@@ -106,6 +107,7 @@ class VmrClient:
             self._jobs.clear()
 
     def _watchdog_loop(self, process):
+        next_vision_check = time.monotonic() + 1.0
         while True:
             with self._lock:
                 if self._process is not process:
@@ -115,7 +117,33 @@ class VmrClient:
                 print(f"[home] VMR worker exited unexpectedly (code {code})", flush=True)
                 self._fail_all(f"VMR worker exited unexpectedly (code {code})")
                 return
+            if time.monotonic() >= next_vision_check:
+                next_vision_check = time.monotonic() + 0.4
+                self._revive_vision_process()
             time.sleep(0.2)
+
+    def _revive_vision_process(self):
+        """Reap and respawn a dead dock-vision process.
+
+        On the robot the perception child died mid-session and stayed a
+        zombie; every later dock then ran blind (or on a frozen state file).
+        """
+        with self._lock:
+            proc = self._vision_process
+            env = getattr(self, "_vision_env", None)
+        if proc is None or env is None:
+            return
+        code = proc.poll()        # also reaps the zombie
+        if code is None:
+            return
+        if code != 75:      # 75 = planned restart to flush the SDK queue
+            print(f"[home] dock vision exited (code {code}); restarting", flush=True)
+        else:
+            self._vision_restarts = getattr(self, "_vision_restarts", 0) + 1
+        with self._lock:
+            if self._vision_process is proc:
+                self._vision_process = None
+        self._start_vision_process(env)
 
     def _start_vision_process(self, env):
         """Spawn the standalone dock-vision process (best-effort)."""
@@ -124,6 +152,7 @@ class VmrClient:
         with self._lock:
             if self._vision_process is not None and self._vision_process.poll() is None:
                 return
+            self._vision_env = dict(env)
         ven = dict(env)
         ven["VMR_HOST"] = self.host
         ven["VMR_PORT"] = str(self.port)
@@ -144,6 +173,7 @@ class VmrClient:
         with self._lock:
             proc = self._vision_process
             self._vision_process = None
+            self._vision_env = None
         if proc is not None and proc.poll() is None:
             proc.terminate()
             try:
@@ -304,10 +334,10 @@ class VmrClient:
     def charge(self, x, y, theta, *, dock_type=None, timeout=900,
                stop_dist=None, slow_dist=None, approach=True, coarse_dock=True,
                coarse_max_distance=0.3, dock_method="vslot", dock_opts=None,
-               navigate=True):
+               navigate=True, nav_standoff=0.0):
         args = {"x": float(x), "y": float(y), "theta": float(theta), "timeout": timeout,
                 "approach": bool(approach), "coarse_dock": bool(coarse_dock),
-                "navigate": bool(navigate),
+                "navigate": bool(navigate), "nav_standoff": float(nav_standoff or 0.0),
                 "coarse_max_distance": float(coarse_max_distance),
                 "dock_method": str(dock_method), "dock_opts": dock_opts or {}}
         if dock_type is not None:

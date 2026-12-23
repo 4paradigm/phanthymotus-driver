@@ -119,10 +119,21 @@ class HomeCard:
             "align_ang_tol_deg": float(config.get("vslot_align_ang_tol_deg", 1.0)),
             # Lateral error = base distance from the dock axis (heading-free).
             "decouple": bool(config.get("vslot_decouple", True)),
+            # Dock moved by hand: with seat_apex_x calibrated the measured
+            # range decides how far to reverse, bounded by this hard cap.
+            "vision_max_distance": float(config.get("vslot_vision_max_distance_m", 1.0)),
+            "align_response_s": float(config.get("vslot_align_response_s", 3.0)),
+            "max_align_shift_m": float(config.get("vslot_max_align_shift_m", 0.5)),
         }
         # Auto re-dock after the base is knocked / pushed off a dock it had
         # successfully docked on.  Opt-in: it starts motion without a new
         # command, so it is off unless enabled in config or via set_auto_redock.
+        # After a vision-ranged dock, store the seated pose as the dock.
+        self.dock_relearn = bool(config.get("dock_relearn", True))
+        self.dock_relearn_max_m = float(config.get("dock_relearn_max_m", 0.8))
+        # Navigate to a staging pose this far in front of the stored dock so a
+        # dock moved by hand is approached from the front and seen by vision.
+        self.nav_standoff = float(config.get("nav_standoff_m", 0.0))
         self.auto_redock = bool(config.get("auto_redock", False))
         self.redock_grace_s = float(config.get("auto_redock_grace_s", 20))
         self.redock_max_offset_m = float(config.get("auto_redock_max_offset_m", 1.0))
@@ -499,7 +510,7 @@ class HomeCard:
                 approach=self.approach_first, coarse_dock=self.coarse_dock,
                 coarse_max_distance=self.coarse_max_distance,
                 dock_method=self.dock_method, dock_opts=self.dock_opts,
-                navigate=navigate,
+                navigate=navigate, nav_standoff=self.nav_standoff,
             )
             with self._lock:
                 job["job_id"] = charge_job.job_id
@@ -593,6 +604,8 @@ class HomeCard:
             print(f"[home] {job['action_id']} stop pending; job kept for retry", flush=True)
             return
         self._log_dock_result(job, status, result)
+        if status == "completed":
+            self._relearn_dock(job, result)
         if job.get("internal"):
             with self._lock:
                 if self._job is job:
@@ -728,6 +741,41 @@ class HomeCard:
             except Exception as exc:
                 return {"state": "cancelling", "error": str(exc) or type(exc).__name__}
         return {"state": "cancelling", "action_id": job["action_id"]}
+
+    def _relearn_dock(self, job, result):
+        """Move the stored dock to where the base actually seated.
+
+        A hand-moved dock is found by vision, but navigation still targets the
+        stored pose.  After a vision-ranged, confirmed dock the seated pose IS
+        the dock, so store it: the next go_home stages in front of the real
+        dock and repeated small moves never accumulate.  Bounded by
+        ``dock_relearn_max_m`` so a localization error cannot drag it away.
+        """
+        if not self.dock_relearn:
+            return
+        try:
+            coarse = result.get("coarse_dock") if isinstance(result, dict) else None
+            if not (isinstance(coarse, dict) and coarse.get("docked")
+                    and coarse.get("vision_range")):
+                return
+            dock = job.get("dock") or {}
+            map_name, snapshot = self._map_and_snapshot()
+            if map_name != job.get("map_name"):
+                return
+            self._require_localization(snapshot)
+            pose = snapshot.get("pose") or {}
+            shift = math.hypot(pose["x"] - dock["x"], pose["y"] - dock["y"])
+            if shift < 0.02:
+                return
+            if shift > self.dock_relearn_max_m:
+                print(f"[home] dock {dock.get('name')!r} not relearned: seated "
+                      f"{shift:.2f} m from stored pose", flush=True)
+                return
+            self.store.upsert(map_name, dock["name"], pose["x"], pose["y"], pose["yaw"],
+                              select=False)
+            print(f"[home] dock {dock['name']!r} relearned: moved {shift:.3f} m", flush=True)
+        except Exception as exc:
+            print(f"[home] dock relearn skipped: {exc}", flush=True)
 
     def _log_dock_result(self, job, status, result):
         """One container-log line per dock so on-robot failures are diagnosable."""

@@ -64,6 +64,28 @@ Calibration: seat the base on the dock by hand and read `dock_vision.apex_y`,
 `vslot_angle_ref` and `vslot_seat_apex_x`.  With `vslot_seat_apex_x` set, the
 measured range to the block also governs speed and hard-stops overtravel.
 
+**Dock moved by hand (tens of cm).**  `go_home` navigates to a staging pose
+`nav_standoff_m` in front of the stored dock, so a moved dock is approached
+head-on and stays in the camera view.  The recognition ROI covers about
+±0.35 m sideways, ±0.3 m along the axis and ±10° (replayed on the 183 recorded
+frames of 2026-12-23: all fitted, no detections with the block cut out).  With
+`vslot_seat_apex_x` calibrated, the measured range to the block -- not the
+blind `vslot_max_distance_m` -- decides how far to reverse, bounded by
+`vslot_vision_max_distance_m`; a dock pushed away is reached, one pushed closer
+is not rammed.  Alignment allows `vslot_align_timeout_s` for a 0.3 m strafe and
+stops for good (`align_no_response`) if commanded motion does not change the
+measured error within `vslot_align_response_s` (chassis not executing, or
+frozen vision).  After a vision-ranged, confirmed dock the seated pose is stored
+as the dock (`dock_relearn`, bounded by `dock_relearn_max_m`), so the next
+`go_home` stages in front of where the dock really is.
+
+Perception timing: the SDK queues every 15 Hz frame while the plain-Python fit
+runs at ~4 Hz.  Frames whose queue delay exceeds 0.35 s are dropped unfitted, so
+the fit is always current (previously the backlog grew to several seconds and the
+"latest" fit showed the dock where it was seconds earlier).  Each detection
+carries its SDK capture stamp and is matched to the localization pose with the
+same stamp.  The worker restarts the perception process if it exits.
+
 Auto re-dock (`auto_redock`, default off): after a successful dock the card
 watches `charge_arrive`.  If the base leaves the dock, stays within
 `auto_redock_max_offset_m` of it and stops moving for `auto_redock_grace_s`, it
