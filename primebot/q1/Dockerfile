@@ -29,7 +29,6 @@ COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py rela
      joints.py joints_reader.py skeleton_model.py expression.py vision_capture.py config.yaml primebot/q1/
 COPY speaker.py pulse_playback.py tcp_playback.py volume_rpc.py primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
-COPY deploy/compose.pulse.yaml /deploy/
 RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && python3 -c "from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume, StopTtsTraceId; from aimdk_msgs.msg import TtsStatus; from rclpy.type_support import check_for_type_support; [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume, StopTtsTraceId, TtsStatus)]"'
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 # The review runner starts Python directly with its own PYTHONPATH and does

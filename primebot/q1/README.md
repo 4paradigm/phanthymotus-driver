@@ -482,18 +482,23 @@ converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback
   `error`, `message` and `execution_uncertain`. The speaker also keeps
   `state: error` on failure. Invalid levels produce MCP error `-32602`.
 - `info` reports the input topic, `live`, sample counts, dropped samples and playback
-  errors. With Pulse it also reports the negotiated buffer duration.
+  errors. Connection and write failures report `state: error` until a successful
+  write. With Pulse it also reports the negotiated buffer duration.
 
 Native `tts.speak` takes priority over PCM. Before sending a sentence to the
-firmware, the driver closes the PCM output and discards queued audio. The
+firmware, the driver interrupts TCP playback and discards queued audio. It
+waits up to 200 ms for the writer, allowing a slow connection or drain to
+finish in the background before restarting the writer. The
 subscription remains attached, `info` reports `paused` and new PCM is ignored.
 A new `start` is refused while native speech owns the output. After the last
 sentence ends, fails or is cancelled, playback resumes on fresh input unless
 `speaker.stop` was called. A rejected request releases its hold immediately.
 
-Canvas instances default to live playback for microphone input, regardless
-of the topic name. For files or synthesized speech, switch off **实时播放**
-in the Speaker card settings before starting. The canvas applies the saved
+Speaker plays all sources at their original pace by default, regardless of
+the topic name. Microphones work without configuration. For lower latency
+under jitter, enable **实时播放** in the Speaker card settings for a microphone.
+Leave it disabled for files and synthesized speech to avoid trimming or
+dropping late audio. The canvas applies the saved
 `live` setting with `config` for that instance before `start`. Changing it
 takes effect on the next start. Direct calls without an `instance_id` default
 to paced playback. An explicit `live` value on `start` overrides the setting
@@ -546,8 +551,10 @@ use the configured timeout independently.
 Provision access once per robot. Browser clients need no SSH credentials.
 
 - On Jetson, the dashboard mounts `Q1_SPEAKER_SSH_DIR` (default
-  `/home/nvidia/.ssh/q1-driver-access`) read-only at `/run/q1-speaker-ssh`.
-  Create this directory as the deployment user before starting Compose.
+  `/opt/phanthy-motus/q1-speaker-ssh`) read-only at `/run/q1-speaker-ssh`.
+  Create this directory before starting Compose. If keys are already in
+  `/home/nvidia/.ssh/q1-driver-access`, set `Q1_SPEAKER_SSH_DIR` to that
+  directory in the host Compose environment to reuse them.
   Use a dedicated directory containing a restricted `id_ed25519` for the board's
   `run` account and a verified `known_hosts` entry for `Q1_ROBOT_IP`. The key
   must work without a password prompt. SSH runs only the setup command over
@@ -558,8 +565,9 @@ Provision access once per robot. Browser clients need no SSH credentials.
   the same server selection as playback and volume control. It refuses to
   load modules on a remote Pulse server.
 
-Raw TCP playback has no authentication. Keep the robot link private. The
-module listens on the wired Q1 address or on loopback for onboard playback.
+Raw TCP playback has no authentication. Any host that can reach port 6001
+on the wired Q1 address can send audio, including other hosts on the same
+Ethernet subnet. Keep the robot link private. Onboard setup uses loopback.
 `stop` closes the stream and leaves the shared listener available. If the
 audio server restarts, the next refused connection triggers setup again.
 To remove a listener manually when idle, identify its ID and matching address

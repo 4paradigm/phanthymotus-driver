@@ -9,7 +9,7 @@ primebot-q1:
     - "${Q1_CAMERA_ISP_DEVICE:-/dev/null}:/dev/q1-camera:rw"
   volumes:
     # Dedicated Q1 board identity only. Do not mount the user's entire .ssh directory.
-    - "${Q1_SPEAKER_SSH_DIR:-/home/nvidia/.ssh/q1-driver-access}:/run/q1-speaker-ssh:ro"
+    - "${Q1_SPEAKER_SSH_DIR:-/opt/phanthy-motus/q1-speaker-ssh}:/run/q1-speaker-ssh:ro"
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - /opt/phanthy-motus/models/q1:/opt/phanthy-motus/models/q1:ro
     - /opt/phanthy-motus/data/vision_capture:/opt/phanthy-motus/data/vision_capture

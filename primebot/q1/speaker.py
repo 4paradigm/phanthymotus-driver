@@ -124,6 +124,7 @@ class Stream:
         self.input_lock = Lock()
         self.blocks = LiveQueue() if live else queue.Queue(maxsize=FILE_MAX_BLOCKS + 1)
         self.stopping = Event()
+        self.resume_pending = False
         self.received = self.sent = self.dropped = self.invalid = 0
         self.last_input_at = None
         self.max_input_gap_ms = 0.0
@@ -141,25 +142,37 @@ class Stream:
 
     def _start_writer(self):
         try:
+            self.writer_active = True
             self.thread = Thread(target=self.run, name="q1-pcm-output", daemon=True)
             self.thread.start()
         except RuntimeError:
+            self.writer_active = False
             self._disconnect()
             raise
 
     def close(self):
         with self.input_lock:
+            self.resume_pending = False
             self.stopping.set()
             if self.blocks.empty():
                 self.blocks.put_nowait((None, 0))  # Wake an idle writer.
+        output = self.output
+        if isinstance(output, socket.socket):
+            try:
+                output.shutdown(socket.SHUT_RDWR)  # Interrupt a blocked TCP write.
+            except OSError:
+                pass  # Already disconnected.
         if self.thread.is_alive():
-            self.thread.join()
+            self.thread.join(timeout=0.2)
 
     def pause(self):
         self.close()
         # The DDS subscription stays attached. No old PCM may cross a TTS handoff.
-        while not self.blocks.empty():
-            block, _ = self.blocks.get_nowait()
+        while True:
+            try:
+                block, _ = self.blocks.get_nowait()
+            except queue.Empty:
+                break
             if block is not None:
                 self.dropped += len(block) // 2
         self.last_input_at = None
@@ -171,12 +184,20 @@ class Stream:
     def resume(self):
         # Reconnect on the first fresh frame, outside the ACP completion thread.
         with self.input_lock:
-            self.stopping.clear()
-            try:
-                self._start_writer()
-            except RuntimeError as exc:
-                self.stopping.set()
-                self.error = f"无法恢复播放：{exc}"
+            if self.writer_active:
+                # A slow connect or drain is still unwinding. Never run two writers.
+                self.resume_pending = True
+            else:
+                self._resume_locked()
+
+    def _resume_locked(self):
+        self.resume_pending = False
+        self.stopping.clear()
+        try:
+            self._start_writer()
+        except RuntimeError as exc:
+            self.stopping.set()
+            self.error = f"无法恢复播放：{exc}"
 
     def _arrival(self, msg, now):
         stamp = getattr(getattr(msg, "header", None), "stamp", None)
@@ -268,6 +289,9 @@ class Stream:
     def _write(self, block, arrival, now):
         if self.output is None:
             self._connect()
+        if self.stopping.is_set():
+            self.dropped += len(block) // 2
+            return
         queue_wait = time.monotonic() - arrival
         if self.live and queue_wait > self.queue_limit:
             self.dropped += len(block) // 2
@@ -332,7 +356,8 @@ class Stream:
                 try:
                     self._write(block, arrival, now)
                 except OSError as exc:
-                    self.error = f"播放输出连接或写入失败：{exc}"
+                    if not self.stopping.is_set():
+                        self.error = f"播放输出连接或写入失败：{exc}"
                     self.dropped += len(block) // 2
                     self._disconnect()
                     retry_after = time.monotonic() + 1.0
@@ -341,6 +366,10 @@ class Stream:
             logging.exception("PCM output stopped")
         finally:
             self._disconnect()
+            with self.input_lock:
+                self.writer_active = False
+                if self.resume_pending:
+                    self._resume_locked()
 
 
 class SpeakerCard:
@@ -395,8 +424,8 @@ class SpeakerCard:
         definition = tool(self.PREFIX, "actuator", "启元 Q1 扬声器：播放 PCM-16k 音频流并调节音量",
                           schema, topic_in=[AUDIO_INPUT])
         definition["configSchema"] = {"type": "object", "properties": {"live": {
-            "type": "boolean", "title": "实时播放", "scope": "instance", "default": True,
-            "description": "麦克风保持开启。文件和合成语音请关闭，按原节奏播放。下次启动生效。",
+            "type": "boolean", "title": "实时播放", "scope": "instance", "default": False,
+            "description": "默认按原节奏播放。麦克风可开启以降低延迟，拥堵时会丢弃过期音频。下次启动生效。",
         }}}
         return definition
 
@@ -465,7 +494,7 @@ class SpeakerCard:
         from audio_msgs.msg import AudioChunk
         from rclpy.exceptions import InvalidTopicNameException
         from rclpy.node import Node
-        from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
         from rclpy.validate_full_topic_name import validate_full_topic_name
 
         if not isinstance(topic, str) or not topic.startswith("/"):
@@ -504,9 +533,8 @@ class SpeakerCard:
             try:
                 self.node = Node("primebot_q1_speaker", context=self.ros.ctx_core,
                                  start_parameter_services=False)
-                qos = qos_profile_sensor_data
-                if live:
-                    qos = QoSProfile(depth=LIVE_MAX_BLOCKS, reliability=ReliabilityPolicy.BEST_EFFORT)
+                # Both modes must receive a complete eight-chunk browser burst.
+                qos = QoSProfile(depth=LIVE_MAX_BLOCKS, reliability=ReliabilityPolicy.BEST_EFFORT)
                 self.node.create_subscription(AudioChunk, topic, stream.offer, qos)
                 self.ros.executor_core.add_node(self.node)
                 self.topic = topic
@@ -523,7 +551,7 @@ class SpeakerCard:
         elif self.speech_traces:
             state = "paused"
         else:
-            state = "running" if stream.thread.is_alive() else "error"
+            state = "running" if stream.thread.is_alive() and not stream.error else "error"
         return {
             "state": state,
             "live": bool(stream and stream.live),
@@ -561,8 +589,7 @@ class SpeakerCard:
                             return {"state": "error", "adapter_ok": False, "error": "live 必须是布尔值"}
                         self.live_by_instance[owner] = args["live"]
                         return {"state": "ready", "adapter_ok": True}
-                    # Canvas instances default to live. Unconfigured direct calls retain paced playback.
-                    live = args.get("live", self.live_by_instance.get(owner, bool(owner)))
+                    live = args.get("live", self.live_by_instance.get(owner, False))
                 return self._attach(args.get("input_topic"), live)
             with self.lock:
                 if action == "stop":

@@ -42,6 +42,7 @@ class DeployContract(unittest.TestCase):
 
         service = yaml.safe_load((HERE / "deploy/service.yml").read_text())["primebot-q1"]
         mount, = [v for v in service["volumes"] if "Q1_SPEAKER_SSH_DIR" in v]
+        self.assertIn(":-/opt/phanthy-motus/q1-speaker-ssh}", mount)
         self.assertTrue(mount.endswith(":/run/q1-speaker-ssh:ro"))
         dockerfile = (HERE / "Dockerfile").read_text()
         self.assertIn("openssh-client", dockerfile)

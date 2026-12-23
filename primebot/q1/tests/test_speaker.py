@@ -301,7 +301,7 @@ class SpeakerTest(unittest.TestCase):
             topic = {"input_topic": "/another/mic"}
             self.assertFalse(card.dispatch("start", topic)["live"])
             self.assertTrue(card.dispatch("start", {**topic, "live": True})["live"])
-            qos.QoSProfile.assert_called_once_with(depth=12, reliability=qos.ReliabilityPolicy.BEST_EFFORT)
+            qos.QoSProfile.assert_called_with(depth=12, reliability=qos.ReliabilityPolicy.BEST_EFFORT)
             self.assertIsInstance(card.stream.blocks, LiveQueue)
             stream = card.stream
             card.dispatch("start", {**topic, "live": True})
@@ -309,24 +309,23 @@ class SpeakerTest(unittest.TestCase):
             self.assertIs(card.stream, stream)
             self.assertEqual(node.Node.call_count, 2)
             self.assertFalse(card.dispatch("start", {**topic, "live": False})["live"])
-            self.assertIs(node.Node.return_value.create_subscription.call_args.args[3],
-                          qos.qos_profile_sensor_data)
+            self.assertIs(node.Node.return_value.create_subscription.call_args.args[3], qos.QoSProfile.return_value)
 
     def test_canvas_playback_mode_is_per_instance_and_independent_of_topic(self):
         with patch.dict(os.environ, {}, clear=True):
             card = SpeakerCard(Mock(), Mock(), {})
         prop = card.get_tool()["configSchema"]["properties"]["live"]
-        self.assertEqual((prop["scope"], prop["type"], prop["default"]), ("instance", "boolean", True))
+        self.assertEqual((prop["scope"], prop["type"], prop["default"]), ("instance", "boolean", False))
         card._attach = Mock(side_effect=lambda topic, live: live)
         args = {"input_topic": "/custom/audio", "instance_id": "a"}
-        self.assertTrue(card.dispatch("start", args))
-        self.assertTrue(card.dispatch("config", {"instance_id": "a", "live": False})["adapter_ok"])
+        self.assertFalse(card.dispatch("start", args))
+        self.assertTrue(card.dispatch("config", {"instance_id": "a", "live": True})["adapter_ok"])
         for invalid in ({"instance_id": "a", "live": "false"}, {"instance_id": []}, {"instance_id": "a"}):
             self.assertFalse(card.dispatch("config", invalid)["adapter_ok"])
-        self.assertTrue(card.dispatch("start", {**args, "live": True}))
-        self.assertFalse(card.dispatch("start", args))
-        self.assertFalse(card.dispatch("start", {**args, "input_topic": "/remote_control/mic"}))
-        self.assertTrue(card.dispatch("start", {**args, "instance_id": "b"}))
+        self.assertFalse(card.dispatch("start", {**args, "live": False}))
+        self.assertTrue(card.dispatch("start", args))
+        self.assertTrue(card.dispatch("start", {**args, "input_topic": "/remote_control/mic"}))
+        self.assertFalse(card.dispatch("start", {**args, "instance_id": "b"}))
         self.assertFalse(card.dispatch("start", {"input_topic": "/remote_control/mic"}))
 
     def test_pulse_playback_and_volume_use_the_same_server(self):
@@ -450,6 +449,70 @@ class SpeakerTest(unittest.TestCase):
         self.assertIsNone(stream.playback_buffer_ms)
         output.sendall.assert_not_called()
 
+    def test_slow_connection_cannot_block_speech_or_replay_old_pcm(self):
+        entered, release, sent = threading.Event(), threading.Event(), threading.Event()
+        old, fresh = Mock(), Mock()
+        fresh.sendall.side_effect = lambda pcm: sent.set()
+
+        def connect():
+            if entered.is_set():
+                return fresh
+            entered.set()
+            release.wait(4)
+            return old
+
+        for stop in (False, True):
+            with self.subTest(stop=stop):
+                entered.clear()
+                release.clear()
+                sent.clear()
+                card = SpeakerCard(Mock(), Mock(), {})
+                stream = card.stream = Stream(connect)
+                writer = stream.thread
+                try:
+                    stream.offer(_make_chunk(bytes(640)))
+                    self.assertTrue(entered.wait(2))
+                    card.pause_for_speech("test")
+                    self.assertTrue(writer.is_alive())
+                    self.assertEqual(card.dispatch("info", {})["state"], "paused")
+                    card.finish_speech("test")
+                    self.assertIs(stream.thread, writer)
+                    if stop:
+                        card.stop()
+                    release.set()
+                    writer.join(2)
+                    self.assertFalse(writer.is_alive())
+                    old.sendall.assert_not_called()
+                    if stop:
+                        self.assertIs(stream.thread, writer)
+                    else:
+                        stream.offer(_make_chunk(bytes(640)))
+                        self.assertTrue(sent.wait(2))
+                finally:
+                    release.set()
+                    card.stop()
+
+    def test_info_exposes_writer_failure_until_a_successful_write(self):
+        card = SpeakerCard(Mock(), Mock(), {})
+        output = Mock()
+        output.sendall.side_effect = [OSError("unavailable"), None]
+        failed, recovered = threading.Event(), threading.Event()
+        output.close.side_effect = failed.set
+        stream = card.stream = Stream(lambda: output)
+        self.addCleanup(card.stop)
+        stream.offer(_make_chunk(bytes(640)))
+        self.assertTrue(failed.wait(2))
+        info = card.dispatch("info", {})
+        self.assertEqual(info["state"], "error")
+        self.assertIn("unavailable", info["error"])
+        self.assertTrue(stream.thread.is_alive())
+        output.close.side_effect = recovered.set
+        time.sleep(1.05)  # Wait out the writer's retry delay.
+        stream.offer(_make_chunk(bytes(640)))
+        stream.offer(_make_chunk(MOTUS_AUDIO_EOF))
+        self.assertTrue(recovered.wait(2))
+        self.assertEqual(card.dispatch("info", {})["state"], "running")
+
     def test_native_speech_holds_pcm_until_the_last_terminal_event(self):
         from tts import NativeTtsCard
 
@@ -552,19 +615,26 @@ class SpeakerTest(unittest.TestCase):
             topic = {"input_topic": "/remote_control/mic", "instance_id": "speaker-1"}
             output = Mock(target_buffer_ms=None)
             sent = threading.Event()
-            output.sendall.side_effect = lambda pcm: sent.set()
+            written = bytearray()
+
+            def send(pcm):
+                written.extend(pcm)
+                if len(written) >= 3072:
+                    sent.set()
+
+            output.sendall.side_effect = send
             connect.side_effect = [ConnectionRefusedError(), output]
             reply = card.dispatch("start", topic)
             self.assertEqual(reply["state"], "ready")
             self.assertTrue(reply["output_open"])
-            self.assertTrue(reply["live"])
+            self.assertFalse(reply["live"])
             self.assertFalse(card.stream.live_pulse)
             self.assertEqual(card.dispatch("start", topic)["state"], "ready")
             enable.assert_called_once()
             self.assertEqual(enable.call_args.args[:2], ("10.1.1.100", ("10.1.1.99", 0)))
             card.stream.offer(_make_chunk(bytes(1024)))
             self.assertTrue(sent.wait(1))
-            self.assertEqual(len(output.sendall.call_args.args[0]), 3072)
+            self.assertEqual(written, bytes(3072))
             self.assertEqual(connect.call_count, 2)
             for attempt in connect.call_args_list:
                 self.assertEqual(attempt.args[0], ("10.1.1.100", 6001))
@@ -694,8 +764,8 @@ class SpeakerTest(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "超时"):
                 enable_playback(*wired, server="")
 
-    def test_pulse_partial_write_deadline_and_next_block(self):
-        # Replace libpulse while using the real PulsePlayback setup and write loop.
+    @staticmethod
+    def _mock_pulse():
         pa = Mock()
         pa.pa_threaded_mainloop_start.return_value = 0
         pa.pa_context_connect.return_value = 0
@@ -704,6 +774,42 @@ class SpeakerTest(unittest.TestCase):
         pa.pa_stream_get_state.return_value = 2  # PA_STREAM_READY
         pa.pa_stream_get_device_name.return_value = b"test-sink"
         pa.pa_stream_get_buffer_attr.return_value = None
+        return pa
+
+    def test_pulse_drain_releases_operation_and_cancels_only_on_timeout(self):
+        pa = self._mock_pulse()
+        with patch("pulse_playback._pulse", return_value=pa):
+            output = PulsePlayback("test-sink", timeout=0.02, server="", live=False)
+        self.addCleanup(output.close)
+        results = iter([1, 0, None])
+
+        def drain(_stream, callback, _data):
+            result = next(results)
+            if result is not None:
+                callback(None, result, None)
+            return 42
+
+        pa.pa_stream_drain.side_effect = drain
+        output.drain()
+        with self.assertRaisesRegex(OSError, "finish playback"):
+            output.drain()
+        pa.pa_operation_cancel.assert_not_called()
+        with self.assertRaises(TimeoutError):
+            output.drain()
+        pa.pa_operation_cancel.assert_called_once_with(42)
+        self.assertEqual(pa.pa_operation_unref.call_count, 3)
+
+    def test_pulse_setup_failure_releases_stream_context_and_loop(self):
+        pa = self._mock_pulse()
+        pa.pa_stream_get_device_name.return_value = b"unexpected"
+        with patch("pulse_playback._pulse", return_value=pa), self.assertRaisesRegex(OSError, "not assigned"):
+            PulsePlayback("test-sink", timeout=0.1, server="", live=True)
+        pa.pa_stream_unref.assert_called_once_with(pa.pa_stream_new.return_value)
+        pa.pa_context_unref.assert_called_once_with(pa.pa_context_new.return_value)
+        pa.pa_threaded_mainloop_free.assert_called_once_with(pa.pa_threaded_mainloop_new.return_value)
+
+    def test_pulse_partial_write_deadline_and_next_block(self):
+        pa = self._mock_pulse()
         writes = []
 
         def write(_stream, data, size, *_):
@@ -817,6 +923,9 @@ class SpeakerTest(unittest.TestCase):
                 self.assertEqual(call("get_volume")["volume"], 0)
                 self.assertEqual(call("start", input_topic="/bad topic")["state"], "error")
                 args = {"input_topic": topic, "instance_id": "canvas-speaker"}
+                self.assertFalse(call("start", **args)["live"])
+                self.assertTrue(call("config", instance_id=args["instance_id"], live=True)["adapter_ok"])
+                self.assertFalse(call("info")["live"])
                 self.assertTrue(call("start", **args)["live"])
                 self.assertTrue(call("config", instance_id=args["instance_id"], live=False)["adapter_ok"])
                 self.assertTrue(call("info")["live"])
