@@ -146,9 +146,21 @@ def test_evaluate_grasp_feedback_inspire_wire_polarity():
     assert empty["object_detected"] is False
     assert empty["status"] == "closed_empty"
 
-    # Effort spike detects held object even when gap is small
+    # Real Tianyi 2.0 idle baseline effort (0.17..0.25) with full closure must NOT false-trigger held!
+    idle_eff = [0.25, 0.25, 0.25, 0.17, 0.25, 0.25]
+    empty_idle = eef_mod.evaluate_grasp_feedback(
+        cmd, [0.25, 0.25, 0.25, 0.25, 0.30, 0.10],
+        measured_efforts=idle_eff,
+        baseline_efforts=idle_eff,
+    )
+    assert empty_idle["held"] is False
+    assert empty_idle["status"] == "closed_empty"
+
+    # Real effort jump (>= 0.25 above baseline, or >= 0.45 absolute) detects held object even with small gap
     effort_held = eef_mod.evaluate_grasp_feedback(
-        cmd, [0.28, 0.28, 0.28, 0.28, 0.32, 0.10], measured_efforts=[0.0, 0.0, 0.22, 0.0, 0.0, 0.0]
+        cmd, [0.28, 0.28, 0.28, 0.28, 0.32, 0.10],
+        measured_efforts=[0.25, 0.25, 0.55, 0.17, 0.25, 0.25],
+        baseline_efforts=idle_eff,
     )
     assert effort_held["held"] is True
     assert effort_held["status"] == "held"

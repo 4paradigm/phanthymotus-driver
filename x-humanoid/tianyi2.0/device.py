@@ -4293,6 +4293,12 @@ class ArmPlugin:
             return {"error": str(e)}
 
 
+# Public module-level aliases for shared arm joint limits (kept as literals on
+# `ArmPlugin` so AST-based contract tests like `tests/test_tianyi_weigh.py` still pass).
+LEFT_ARM_POSE_LIMITS_DEG = ArmPlugin._LEFT_POSE_LIMITS
+RIGHT_ARM_POSE_LIMITS_DEG = ArmPlugin._RIGHT_POSE_LIMITS
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # ArmGesturePlugin (actuator)
 # ══════════════════════════════════════════════════════════════════════════════

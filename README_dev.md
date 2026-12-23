@@ -1775,6 +1775,15 @@ only the step clamp. This opt-in is valid only for `twist`; other modes and
 omitted/false declarations keep the ordinary clamp. Freshness, ordering,
 arbitration and all other checks still apply to zero commands.
 
+For position-mode cards delivered over a jittery socket bridge (e.g. Tianyi 2.0's
+cross-domain bridge), `ControlSink(..., burst_velocity_window=True)` is an opt-in
+allowance (default `False`) for frames that arrive earlier than `1 / expected_hz`
+in wall time: each individual frame is still capped by `max_delta_per_step` and
+checked against `min(stamp_dt, 1 / expected_hz)`, while sustained wall-clock
+velocity is checked over a `1.9 / expected_hz` sliding window (meaning a single
+bunched pair of frames can briefly exceed `max_velocity` instantaneously up to the
+per-step clamp, and sustained rate over ~2 nominal ticks is bounded to `<= max_velocity`).
+
 ### `response` — optional, driver-owned closed-loop response
 
 Limits say what a robot accepts; response says what its measured motion does

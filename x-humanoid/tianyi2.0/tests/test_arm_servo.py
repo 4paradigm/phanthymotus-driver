@@ -238,7 +238,7 @@ def test_descriptor_matches_tianyi_urdf_links_joints_and_limits():
     assert desc.frame == "torso_link"
     assert desc.force_torque is None
     assert raw["urdf_topic"] == "/tianyi/arm_servo/urdf"
-    assert raw["urdf_ref"] == "model"
+    assert "urdf_ref" not in raw
     assert [g.name for g in desc.groups] == ["arm_l", "arm_r"]
     assert desc.resources == ("arm_l", "arm_r")
     assert raw["groups"][0]["tip_link"] == "left_palm_link"

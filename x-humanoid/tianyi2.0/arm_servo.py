@@ -33,7 +33,12 @@ import time
 from pathlib import Path
 
 from common.control import ControlSink, LatchedUrdfPublisher, Verdict, parse_descriptor
-from device import ArmPlugin, _RATED_MOTOR_CURRENT_A, _RELIABLE_QOS
+from device import (
+    LEFT_ARM_POSE_LIMITS_DEG,
+    RIGHT_ARM_POSE_LIMITS_DEG,
+    _RATED_MOTOR_CURRENT_A,
+    _RELIABLE_QOS,
+)
 
 # ── Action space (exact URDF joint names) ────────────────────────────────────
 
@@ -85,9 +90,9 @@ _URDF_PATH = Path(__file__).resolve().parent / "resource" / "tianyi2_model.urdf"
 
 
 def _arm_limits_rad() -> tuple[list[float], list[float]]:
-    """Single source of truth for joint limits (ArmPlugin deg -> rad, matching URDF)."""
+    """Single source of truth for joint limits (shared `device.py` deg tables -> rad, matching URDF)."""
     lower, upper = [], []
-    for table in (ArmPlugin._LEFT_POSE_LIMITS, ArmPlugin._RIGHT_POSE_LIMITS):
+    for table in (LEFT_ARM_POSE_LIMITS_DEG, RIGHT_ARM_POSE_LIMITS_DEG):
         for lo_deg, hi_deg in table:
             lower.append(round(math.radians(lo_deg), 6))
             upper.append(round(math.radians(hi_deg), 6))
@@ -148,7 +153,6 @@ def build_descriptor(
         },
         # Wrist FT sensors are not yet wired into this card's sink; report null honestly.
         "force_torque": None,
-        "urdf_ref": "model",
     }
     if urdf_topic:
         raw["urdf_topic"] = str(urdf_topic)
@@ -230,6 +234,7 @@ class TianyiArmServoPlugin:
         self._last_values: list[float] | None = None
         self._last_outcome: dict | None = None
         self._last_safety_error: str = ""
+        self._apply_aborted: bool = False
         self._rejects: list[str] = []
 
         # Live domain-0 safety & feedback state (aligned with PR #790 head_servo).
@@ -804,7 +809,18 @@ class TianyiArmServoPlugin:
                         self._record(Verdict.ABORTED.value, msg)
                         return
                     sink.rebase(measured[0] + measured[1])
+            self._apply_aborted = False
             outcome = sink.submit(payload)
+            if self._apply_aborted:
+                # `_apply` intercepted a mid-submit safety fault or publish failure;
+                # restore sink baseline to physical reality so `_last_values` never
+                # advances to an unsent command.
+                measured = self._fresh_measured_arm_pose()
+                if measured is not None:
+                    sink.rebase(measured[0] + measured[1])
+                else:
+                    sink.reset()
+                return
         self._record(outcome.verdict.value, outcome.reason, outcome.warnings)
 
     def _tick(self):
@@ -925,12 +941,14 @@ class TianyiArmServoPlugin:
                 return
         problem = self._safety_problem()
         if problem:
+            self._apply_aborted = True
             with self._lock:
                 self._safety_blocked += 1
                 self._last_safety_error = problem
             self._record(Verdict.ABORTED.value, problem)
             return
         if not self._publish_arms(values[LEFT_ARM], values[RIGHT_ARM], arm_speed=arm_speed):
+            self._apply_aborted = True
             return
         with self._lock:
             self._last_values = [float(v) for v in values]

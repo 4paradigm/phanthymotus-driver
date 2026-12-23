@@ -356,6 +356,7 @@ def evaluate_grasp_feedback(
     *,
     grasp_type: str = "power",
     measured_efforts: Sequence[float] | None = None,
+    baseline_efforts: Sequence[float] | None = None,
 ) -> dict[str, Any]:
     """Classify grasp outcome from live Inspire hand state feedback.
 
@@ -401,14 +402,29 @@ def evaluate_grasp_feedback(
     max_gap = max(gaps) if gaps else 0.0
     mean_closure = sum(closure_pct[i] for i in active_idx) / max(1, len(active_idx))
 
+    # Measured on Tianyi 2.0 (`10.100.129.72`, 24.4 Hz `/inspire_hand/state/*`):
+    # idle open Inspire RH56 fingers report baseline effort 0.17..0.25 with no load.
+    # Require a >=0.25 jump above pre-grasp baseline (or >=0.45 absolute when no
+    # baseline was captured) so empty-air closures never falsely report `held=True`.
     effort_hit = False
     if measured_efforts is not None and len(measured_efforts) >= 6:
+        has_base = baseline_efforts is not None and len(baseline_efforts) >= 6
         for i in active_idx:
             try:
                 ef = float(measured_efforts[i])
             except (TypeError, ValueError):
                 continue
-            if math.isfinite(ef) and abs(ef) >= 0.15:
+            if not math.isfinite(ef):
+                continue
+            if has_base:
+                try:
+                    base_ef = float(baseline_efforts[i])
+                except (TypeError, ValueError):
+                    base_ef = 0.0
+                if math.isfinite(base_ef) and (abs(ef) - abs(base_ef)) >= 0.25:
+                    effort_hit = True
+                    break
+            elif abs(ef) >= 0.45:
                 effort_hit = True
                 break
 
@@ -885,7 +901,7 @@ class TianyiEefGraspPlugin:
                 "at_monotonic": time.monotonic(),
             }
 
-    def _fresh_feedback(self, side: str, max_age_s: float = 2.0) -> dict | None:
+    def _fresh_feedback(self, side: str, max_age_s: float = 0.5) -> dict | None:
         with self._state_lock:
             entry = self._hand_feedback.get(side)
         if not entry:
@@ -1008,8 +1024,10 @@ class TianyiEefGraspPlugin:
             sides = ["left", "right"] if side == "both" else [side]
 
             staged = False
+            baseline_efforts_by_side: dict[str, list[float] | None] = {}
             for s in sides:
                 fb = self._fresh_feedback(s)
+                baseline_efforts_by_side[s] = fb["efforts"] if fb else None
                 if needs_staged_thumb_opposition(
                     target_angles, fb["positions"] if fb else None
                 ):
@@ -1040,6 +1058,7 @@ class TianyiEefGraspPlugin:
                     fb["positions"] if fb else None,
                     grasp_type=plan["grasp_type"],
                     measured_efforts=fb["efforts"] if fb else None,
+                    baseline_efforts=baseline_efforts_by_side.get(s),
                 )
             primary_fb = feedback_by_side[sides[0]]
             if len(sides) == 1:

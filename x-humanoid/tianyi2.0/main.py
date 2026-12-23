@@ -648,15 +648,15 @@ class TianyiDeviceBundle:
                         self._base_owner = ""
                 return result
         arm_servo = self._arm_servo
-        arm_motions = {
-            "arm": {"move_pos", "move_ctrl", "move_traj"},
-            "arm_gesture": {"salute", "welcome", "raise", "shake_hands", "high_five", "clarify", "reset"},
-        }
+        # Fail-closed action classification: every verb on `arm` / `arm_gesture` except
+        # read-only/lifecycle/stop actions is treated as a motion command so newly added
+        # verbs can never silently bypass `arm_servo` or `eef_grasp` mutual exclusion.
+        arm_non_motion = {"info", "start", "stop", "cancel"}
         arm_releases = {
             "arm": {"stop"},
             "arm_gesture": {"cancel"},
         }
-        arm_motion_action = action in arm_motions.get(tool_name, set())
+        arm_motion_action = tool_name in ("arm", "arm_gesture") and bool(action) and action not in arm_non_motion
         arm_release_action = action in arm_releases.get(tool_name, set())
         needs_hand_guard = self._eef_grasp is not None and (
             (tool_name == "servo" and action in ("start", "resume"))
@@ -754,7 +754,7 @@ class TianyiDeviceBundle:
         if self._eef_grasp is not None and self._eef_grasp.is_holding(side):
             return (
                 f"eef_grasp is currently holding an object on {self._eef_grasp.held_sides()}; "
-                "call eef_grasp.release before commanding hand"
+                "call eef_grasp.release before running conflicting hand/arm-gesture/servo actions"
             )
         return ""
 
