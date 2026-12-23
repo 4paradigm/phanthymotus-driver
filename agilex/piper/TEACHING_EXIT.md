@@ -2,8 +2,10 @@
 
 `arm_control` now exposes `exit_teaching_and_hold` with the English label
 **Exit teaching and hold**. It takes no parameters and participates in the same
-asynchronous task, completion, Stop and feedback lifecycle as Move. Move itself
-continues to reject teaching mode.
+asynchronous task, completion, Stop and feedback lifecycle as Move. Unlike
+Move, it never follows the hold with a separate movement. It requires the
+existing deployment motion permission and does not grant it. Keep the workspace
+clear: switching modes can restore stiffness. It does not arm teleoperation.
 
 The action requires fresh, finite, in-limit joint feedback, no fault, all six
 arm motors already enabled, and teaching recording/playback stopped. It queries
@@ -27,8 +29,7 @@ healthy and enabled. It cannot undo an already transmitted mode change or
 guarantee a hold after feedback/control is lost. No failure falls back to reset.
 
 The completion result includes the firmware, measured/target angles and maximum
-observed drift. `info` and the background parameter stream expose actual task
-phase/results; accepting a task is not completion.
+observed drift. `info` and `get_status` expose actual task phase/results; accepting a task is not completion.
 
 ## Evidence and limits
 

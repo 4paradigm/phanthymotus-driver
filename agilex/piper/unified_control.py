@@ -18,7 +18,7 @@ from agilex.piper.user_motion import (vector, target_pose, joint_target, execute
                                      tcp_transform, Transform, failure_feedback, require_controller_idle)
 
 
-USER_TASKS = {'move', 'pose', 'set_joints', 'reset', 'set_gripper_opening'}
+USER_TASKS = {'move', 'pose', 'set_joints', 'reset', 'set_gripper_opening', 'exit_teaching_and_hold'}
 OFFICIAL_ZERO_JOINTS = (0., 0., 0., 0., 0., 0.)
 
 
@@ -109,6 +109,9 @@ class UnifiedControlPlugin(IntentControlPlugin):
             'reset': (['speed_percent'],
                       'Return to ' + ('recorded joint position ' if self.return_preset()['source'] == 'operator_recorded' else 'official zero position ')
                       + str(self.return_preset()['joints_deg']) + ' deg. This does not clear controller faults. Verify the return path on site. Gripper unchanged.'),
+            'exit_teaching_and_hold': ([], 'Exit stopped teaching and hold measured joints. Keep the arm stationary. '
+                                       'Requires motion permission, six enabled motors and supported PiPER 1.x firmware '
+                                       'from 1.8.5. No homing or teleop arming.'),
             'stop_motion': ([], 'Cancel preparation or motion; keep motor torque.'),
             'set_gripper_opening': (['width_mm'], 'Set gripper opening in millimetres.'),
             'read_feedback': ([], 'Read current gripper opening, signed torque, enable state and fault code.'),
@@ -142,6 +145,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
                 'oneOf': [{'const': p, 'title': 'Linear' if p == 'linear' else 'Point-to-point'} for p in paths]}
         schema = action_schema(actions, props)
         labels = {'select_action': 'Choose an action', 'move': 'Move relative', 'pose': 'Move to pose', 'set_joints': 'Set joints',
+                  'exit_teaching_and_hold': 'Exit teaching and hold',
                   'reset': 'Reset', 'stop_motion': 'Stop', 'set_gripper_opening': 'Set gripper', 'read_feedback': 'Read feedback',
                   'get_status': 'Get status', 'start': 'Start', 'stop': 'Stop card', 'info': 'Info'}
         schema['properties']['action'].update(title='Action', default='select_action',
@@ -265,6 +269,9 @@ class UnifiedControlPlugin(IntentControlPlugin):
         return state
 
     def _execute_task(self, action, args):
+        if action == 'exit_teaching_and_hold':
+            # The parent owns the standalone hold task, with no follow-up target.
+            return super()._execute_task(action, args)
         with self.operation(CONTROL, action):
             setup_control_attempted = False
             self._phase('preparing', action=action, started_at=time.time(), result=None, error=None,

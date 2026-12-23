@@ -90,7 +90,9 @@ class UnifiedTests(unittest.TestCase):
         self.assertIn('tip-relative', arm['description'])
         self.assertIn('Every control action first exits', arm['description'])
         self.assertIn('Read feedback', arm['description'])
-        for old in ('move_forward', 'exit_teaching_and_hold', 'enable', 'switch', 'move_joint', 'set_position', 'open_gripper', 'close_gripper'):
+        self.assertEqual(schema['x-action-params']['exit_teaching_and_hold']['params'], [])
+        self.assertIn('exit_teaching_and_hold', schema['x-completion']['actions'])
+        for old in ('move_forward', 'enable', 'switch', 'move_joint', 'set_position', 'open_gripper', 'close_gripper'):
             with self.subTest(old=old), self.assertRaisesRegex(ValueError, 'replaced'):
                 self.call(old)
         self.assertEqual(self.sdk.calls, [])
@@ -212,6 +214,32 @@ class UnifiedTests(unittest.TestCase):
             self.assertIn({'const': 'reset', 'title': 'Reset'}, labels)
         finally:
             for plugin in plugins: plugin.stop()
+
+    def test_explicit_teaching_exit_holds_only_measured_pose(self):
+        self.sdk.mode = 'TEACHING_MODE(0x2)'
+        self.sdk.teach = 'STOP_RECORDING(0x2)'
+        target = tuple(self.sdk.raw)
+        with patch('agilex.piper.intent_control.exit_teaching_and_hold', side_effect=fast_exit):
+            result = self.call('exit_teaching_and_hold')
+        self.assertEqual(result['state'], 'completed')
+        self.assertTrue(result['executed'])
+        self.assertTrue(result['control_mode'].startswith('CAN_CTRL'))
+        self.assertEqual(set(self.targets('joints')), {target})
+        self.assertEqual({c[0] for c in self.sdk.calls}, {'firmware_query', 'mode', 'joints'})
+        self.sdk.calls.clear()
+        self.assertFalse(self.call('exit_teaching_and_hold')['executed'])
+        self.assertEqual(self.sdk.calls, [])
+
+    def test_explicit_teaching_exit_requires_permission_and_stopped_recording(self):
+        self.sdk.mode = 'TEACHING_MODE(0x2)'
+        self.runtime.motion_enabled = False
+        with self.assertRaisesRegex(RuntimeError, 'disabled'):
+            self.call('exit_teaching_and_hold')
+        self.runtime.motion_enabled = True
+        self.sdk.teach = 'START_RECORDING(0x1)'
+        with self.assertRaisesRegex(RuntimeError, 'Teaching'):
+            self.call('exit_teaching_and_hold')
+        self.assertEqual(self.sdk.calls, [])
 
     def test_reset_exits_teaching_then_moves_to_official_zero(self):
         self.sdk.mode = 'TEACHING_MODE(0x2)'
