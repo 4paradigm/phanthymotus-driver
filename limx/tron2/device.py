@@ -18,7 +18,13 @@ from stand import Stand
 from reset import ResetPose
 from skeleton import skeleton_stream, joints_stream, model
 from state import battery_stream
-from completion import ArmCompletion, MotionPeers, ACP_TIMEOUT
+from completion import ArmCompletion, MotionPeers, ACP_TIMEOUT, ARM_ACP_TIMEOUT, arm_feedback
+from workbench import (
+    RAISE_TO_WORKBENCH_DEFAULT_TIME,
+    plan_raise_to_workbench,
+    plan_reset_stages,
+    validate_raise_time,
+)
 from pose import Pose, tool as pose_tool, arguments as pose_arguments
 from head import HeadCompletion, tool as head_tool, arguments as head_arguments, card_degrees, COORDINATE_CONVENTION
 from camera import CameraStream, CAMERA_SOURCES
@@ -47,7 +53,7 @@ DESCRIPTIONS = {
     'camera_left': 'Read-only corrected TRON2 left wrist RGB stream, up to 10 fps, with independent start, stop and info. Reception time is not measurement time.',
     'camera_right': 'Read-only corrected TRON2 right wrist RGB stream, up to 10 fps, with independent start, stop and info. Reception time is not measurement time.',
     'joint_state': 'Legacy skeleton stream using the current configuration and vendor URDF. Prefer the joints card.',
-    'arm_control': 'TRON2 dual-arm control. Move accepts 14 joint targets in radians. Reset returns the arms to their neutral hanging pose. Both actions return an action ID and report completion through ACP after feedback confirms the target.',
+    'arm_control': 'TRON2 dual-arm control. Move accepts 14 joint targets in radians. raise_to_workbench lifts arms safely to the workbench-ready pose, routing via a sideways intermediate pose when arms are low. Reset returns arms to their neutral hanging pose, clearing the workbench sideways first when raised. All actions return an action ID and report completion through ACP after feedback confirms arrival.',
 }
 
 
@@ -216,7 +222,7 @@ class Adapter:
                 'type': 'object',
                 'additionalProperties': False,
                 'properties': {
-                    'action': {'type': 'string', 'enum': ['move', 'reset']},
+                    'action': {'type': 'string', 'enum': ['move', 'raise_to_workbench', 'reset']},
                     'joint': {
                         'type': ['array', 'string'],
                         'maxLength': 4096,
@@ -230,16 +236,23 @@ class Adapter:
                         'minimum': 0.1,
                         'maximum': 60,
                         'default': 8.0,
-                        'description': 'Movement duration in seconds for move; reset computes its duration from the saved home',
+                        'description': 'Movement duration in seconds: move accepts 0.1–60 (default 8.0); raise_to_workbench accepts 2.0–60 per stage (default 4.0); reset computes duration per stage automatically.',
                     },
                     **metadata_properties(),
                 },
                 'required': ['action'],
-                'x-completion': {'actions': ['move', 'reset'], 'timeout': ACP_TIMEOUT},
+                'allOf': [
+                    {
+                        'if': {'properties': {'action': {'const': 'raise_to_workbench'}}, 'required': ['action']},
+                        'then': {'properties': {'time': {'minimum': 2.0, 'default': 4.0}}},
+                    },
+                ],
+                'x-completion': {'actions': ['move', 'raise_to_workbench', 'reset'], 'timeout': ARM_ACP_TIMEOUT},
                 'x-resource': ['arm_l', 'arm_r'],
                 'x-action-params': {
                     'move': {'params': ['joint', 'time'], 'description': 'Set 14 absolute joint targets for both arms.'},
-                    'reset': {'params': [], 'description': 'Return to the neutral hanging pose and report completion through ACP after fresh feedback confirms it.'},
+                    'raise_to_workbench': {'params': ['time'], 'description': 'Raise both arms safely to the workbench-ready pose via the sideways intermediate waypoint when low. Optional time per stage (2.0–60.0s, default 4.0s).'},
+                    'reset': {'params': [], 'description': 'Return to the neutral hanging pose, clearing the workbench sideways first when raised, and report completion through ACP after fresh feedback confirms it.'},
                 },
             },
         }
@@ -503,17 +516,37 @@ class Adapter:
             return self.streams[name].info()  # Lifecycle I/O is awaited in the RPC path.
         if name == 'arm_control':
             if action in ('start', 'stop'):
-                return {'state': 'ready' if action == 'start' else 'idle',
-                        'motion_sent': False, 'lifecycle_only': True}
+                cancel_requested = self.motion.cancel_arm_stages() if action == 'stop' else False
+                result = {'state': 'ready' if action == 'start' else 'idle',
+                          'motion_sent': False, 'lifecycle_only': True}
+                if cancel_requested:
+                    result['cancel_requested'] = True
+                return result
             if action == 'info':
                 return {'state': self.motion.active['state'] if self.motion.active else
                         'ready' if self.reader.connected else 'offline',
                         'joint_count': 14, 'position_unit': 'rad', 'motion_sent': False,
                         'motion': self.motion.summary(),
                         'motion_readiness': motion_readiness(self.reader.sample('robot_status')['data'] or {}),
-                        'home': self.reset.call('info')}
+                        'home': self.reset.call('info', allow_builtin_fallback=True)}
+            if action == 'raise_to_workbench':
+                stage_time = validate_raise_time(args.get('time', RAISE_TO_WORKBENCH_DEFAULT_TIME))
+                if self.reader.configuration.get('mode') != 'upper_limb':
+                    raise ValueError('raise_to_workbench requires an identified DACH upper_limb robot; no motion sent')
+                status = self.reader.sample('robot_status')
+                if not status['available']:
+                    raise ValueError('Fresh robot status is required; no motion sent')
+                readiness = motion_readiness(status['data'])
+                if not readiness['ready']:
+                    raise MoveError(readiness['reason'] + '; no motion sent', False, 'vendor_not_ready')
+                _, current_q, _ = arm_feedback(self.reader)
+                return plan_raise_to_workbench(current_q, stage_time)
             if action == 'reset':
-                return {**self.reset.call('execute'), 'action': 'reset'}
+                reset_data = self.reset.call('execute', allow_builtin_fallback=True)
+                return plan_reset_stages(
+                    reset_data,
+                    enable_workbench_routing=self.reader.configuration.get('mode') == 'upper_limb',
+                )
             if action != 'move':
                 raise ValueError('Unsupported actuator action')
             joint = args.get('joint')
@@ -636,7 +669,7 @@ class Adapter:
         # release writer ownership before admitting another motor owner.
         if getattr(self, 'arm_servo', None) is not None and (
                 name == 'pose' and data.get('status') == 'validated' or
-                name == 'arm_control' and data.get('action') in ('move', 'reset') or
+                name == 'arm_control' and data.get('action') in ('move', 'raise_to_workbench', 'reset') or
                 name == 'move_head' and data.get('action') == 'move' or
                 (name == 'gripper' or name in GRIPPER_SIDES) and data.get('action') in ('open', 'close', 'recover') or
                 name == 'head_visual_follow' and (args.get('action', 'follow') == 'follow' or
@@ -661,12 +694,21 @@ class Adapter:
             if args.get('action') == 'start' and any(peer.closed for peer in self.vision_motions.values()):
                 raise ValueError('Driver is shutting down')
             return await self.streams[name].call(args.get('action', 'info'))
-        if name == 'arm_control' and data.get('action') in ('move', 'reset'):
+        if name == 'arm_control' and data.get('action') in ('move', 'raise_to_workbench', 'reset'):
             action = data['action']
-            target = data['joint'] if action == 'move' else data['target_q']
-            duration = data['time'] if action == 'move' else data['duration_seconds']
-            details = {key: data[key] for key in ('pose_sha256',) if key in data}
-            data = await self.motion.dispatch(action, target, duration, details)
+            if action == 'move':
+                data = await self.motion.dispatch(action, data['joint'], data['time'], {})
+            else:
+                details = {key: data[key] for key in (
+                    'pose_sha256', 'home_source', 'routed_via_intermediate',
+                    'stages_total', 'target_pose') if key in data}
+                stages = data['stages']
+                if action == 'raise_to_workbench' or len(stages) > 1:
+                    data = await self.motion.dispatch_stages(action, stages, details)
+                else:
+                    stage = stages[0]
+                    details['stage_target_pose'] = stage['target_pose']
+                    data = await self.motion.dispatch(action, stage['target_q'], stage['duration'], details)
         if name == 'pose' and data.get('status')=='validated':
             data=await self.pose.execute(args)
         if name == 'move_head' and data.get('action') == 'move':

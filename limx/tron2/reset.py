@@ -11,8 +11,18 @@ ARM_NAMES = ['proximal_pitch_L_Joint', 'proximal_roll_L_Joint', 'proximal_yaw_L_
              'proximal_pitch_R_Joint', 'proximal_roll_R_Joint', 'proximal_yaw_R_Joint',
              'elbow_R_Joint', 'wrist_yaw_R_Joint', 'wrist_pitch_R_Joint', 'wrist_roll_R_Joint']
 
+# Built-in DACH natural-hanging fallback used ONLY by arm_control.reset when
+# home.json is absent on an identified DACH (upper_limb) robot.
+DEFAULT_NATURAL_HOME_Q = (
+    0.0, 0.0, 1.48, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, -1.48, 0.0, 0.0, 0.0, 0.0,
+)
 
 RESET_SPEED_SCALE = 1.2
+
+
+class HomeFileMissingError(ValueError):
+    """Raised only when home.json does not exist (distinct from corrupt/invalid files)."""
 
 
 def duration_for_change(delta_degrees):
@@ -27,6 +37,9 @@ class ResetPose:
     def __init__(self, path, reader):
         self.path, self.reader = Path(path), reader
 
+    def _is_dach_upper_limb(self):
+        return self.reader.configuration.get('mode') == 'upper_limb'
+
     def load(self):
         try:
             with self.path.open('rb') as file:
@@ -34,6 +47,10 @@ class ResetPose:
             if len(raw) > 16384:
                 raise ValueError('Home pose file is too large')
             pose = json.loads(raw)
+        except FileNotFoundError as exc:
+            if not self.path.is_symlink():
+                raise HomeFileMissingError('Configure a valid saved home.json on the Jetson; no motion sent') from exc
+            raise ValueError('Configure a valid saved home.json on the Jetson; no motion sent') from exc
         except (OSError, ValueError, UnicodeError) as exc:
             raise ValueError('Configure a valid saved home.json on the Jetson; no motion sent') from exc
         if not isinstance(pose, dict) or pose.get('schema') != 'tron2-arms-reset-pose-v1' \
@@ -47,24 +64,44 @@ class ResetPose:
         target, _ = validate_movej(pose.get('target_q'), 8)
         return pose, target, hashlib.sha256(raw).hexdigest()
 
-    def call(self, action):
+    def call(self, action, *, allow_builtin_fallback=False):
         if action == 'info':
             try:
                 _, target, digest = self.load()
                 return {'configured': True, 'joint_count': len(target), 'pose_sha256': digest,
+                        'home_source': 'home_file', 'fallback_available': False,
                         'motion_sent': False}
+            except HomeFileMissingError as exc:
+                fallback = allow_builtin_fallback and self._is_dach_upper_limb()
+                info = {'configured': False, 'fallback_available': fallback,
+                        'error': str(exc), 'motion_sent': False}
+                if fallback:
+                    info['home_source'] = 'builtin_dach_default'
+                return info
             except ValueError as exc:
-                return {'configured': False, 'error': str(exc), 'motion_sent': False}
+                return {'configured': False, 'fallback_available': False,
+                        'error': str(exc), 'motion_sent': False}
         if action != 'execute':
             raise ValueError('Unsupported reset action')
-        pose, target, digest = self.load()
+        try:
+            pose, target, digest = self.load()
+            home_source = 'home_file'
+        except HomeFileMissingError:
+            if not allow_builtin_fallback:
+                raise
+            pose, target, digest = None, list(DEFAULT_NATURAL_HOME_Q), None
+            home_source = 'builtin_dach_default'
         status = self.reader.sample('robot_status')
         joint = self.reader.sample('joint_state')
         if not status['available'] or not joint['available']:
             raise ValueError('Fresh robot status and joint samples are required; no motion sent')
-        if pose['accid'] != self.reader.serial \
-                or pose['firmware'] != status['data'].get('sw_version'):
-            raise ValueError('Home pose robot identity or firmware mismatch; no motion sent')
+        if home_source == 'home_file':
+            if pose['accid'] != self.reader.serial \
+                    or pose['firmware'] != status['data'].get('sw_version'):
+                raise ValueError('Home pose robot identity or firmware mismatch; no motion sent')
+        else:
+            if not self._is_dach_upper_limb():
+                raise ValueError('Built-in natural home fallback requires an identified DACH upper_limb robot; no motion sent')
         current = joint['data']['q']
         if len(current) < 14:
             raise ValueError('Expected at least 14 arm joint positions; no motion sent')
@@ -73,13 +110,17 @@ class ResetPose:
             if not set(ARM_NAMES) <= set(names):
                 raise ValueError('Unsupported named arm feedback; no motion sent')
             current = [current[names.index(name)] for name in ARM_NAMES]
-        delta = max(abs(math.degrees(a-b)) for a, b in zip(current[:14], target))
+        else:
+            current = list(current[:14])
+        delta = max(abs(math.degrees(a-b)) for a, b in zip(current, target))
         # Share the same20% faster timing with automatic pose preparation.
         duration = duration_for_change(delta)
         validate_movej(target, duration)
         result = {'action': action, 'motion_sent': False, 'target_q': target,
-                  'duration_seconds': duration, 'max_joint_change_deg': delta,
-                  'pose_sha256': digest, 'head_policy': 'unchanged',
-                  'gripper_policy': 'unchanged', 'path_validated': False,
-                  'home_target': 'natural_arms_down'}
+                  'current_q': current, 'duration_seconds': duration,
+                  'max_joint_change_deg': delta, 'home_source': home_source,
+                  'head_policy': 'unchanged', 'gripper_policy': 'unchanged',
+                  'path_validated': False, 'home_target': 'natural_arms_down'}
+        if digest is not None:
+            result['pose_sha256'] = digest
         return result

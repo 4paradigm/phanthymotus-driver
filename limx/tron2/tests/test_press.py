@@ -14,10 +14,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from device import Adapter
 from pick_place import inputs as ip, motion
 from pick_place.geometry import load_config, plan_press, validate_press_args
+from reset import HomeFileMissingError
 from ros2 import JsonPublisher
 from test_pick_geometry import bridge_meta, observation, profile
 from test_pick_inputs import FakeBus, image, jpeg, Z
-from test_pick_motion import CLAW, MOVE, fake_robot
+from test_pick_motion import CLAW, MOVE, Q, fake_robot
 from test_sensors import settings
 
 PRESS, PICK = 'press', 'vision_pick_and_drop'
@@ -596,6 +597,26 @@ class PressDriver(unittest.IsolatedAsyncioTestCase):
         await self.run_job(OBSERVE)
         self.assertIsNone(self.a.pick_place.observation)
         self.assertEqual(self.reader.commands[-1]['data']['left_opening'], 0)
+
+    async def test_workbench_and_vision_motions_exclude_each_other(self):
+        a = self.a
+        await a.execute_tool(PICK, dict(action='start', input_topics=list(ip.TOPICS)))
+        a.publisher.feed(time.time())
+        with patch.object(a.reset, 'load', side_effect=HomeFileMissingError):
+            for action, start in [('raise_to_workbench', self.ws.q), ('reset', Q)]:
+                self.ws.q = start
+                self.ws.tick()
+                for name in (PICK, PRESS):
+                    with self.subTest(action=action, vision=name):
+                        with patch.object(a.vision_motions[name], 'active', {'state': 'moving'}):
+                            with self.assertRaisesRegex(ValueError, 'Vision motion'):
+                                await a.execute_tool('arm_control', dict(action=action))
+                        with patch.object(a.motion, 'active', dict(action=action, state='moving')):
+                            result = await a.execute_tool(name, OBSERVE)
+                            self.assertIn('Arm, head or gripper busy', result['message'])
+                            self.assertFalse(result['motion_sent'])
+        self.assertFalse(self.reader.commands)
+        self.post.assert_not_called()
 
     async def test_two_way_exclusion(self):
         a = self.a
