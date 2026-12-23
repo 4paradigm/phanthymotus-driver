@@ -1420,6 +1420,29 @@ class PantherArmClaimTest(unittest.TestCase):
         self.assertEqual(self.device.switches, [])
         self.assertIsNone(self.device._arm_active)
 
+    def test_claim_and_live_teleop_exclude_each_other(self):
+        self.device._joint_limits = {name: (-1.0, 1.0) for name in
+                                     (*device_module.LEFT_ARM_JOINTS, *device_module.RIGHT_ARM_JOINTS)}
+        self.device.arm_joint_positions = lambda: [0.0] * 16
+        self.device.teleop_prepare(live=True, enable_gripper=False)
+        with self.assertRaisesRegex(RuntimeError, "while teleop_control is active"):
+            self.device.claim_arm("right", "vision_pick_and_drop")
+        self.assertEqual(self.device.switches, [])
+        self.assertIsNone(self.device._arm_active)
+        self.device.teleop_release()
+        claim = self.device.claim_arm("right", "vision_pick_and_drop")
+        with self.assertRaisesRegex(RuntimeError, "teleop_control cannot start"):
+            self.device.teleop_prepare(live=True)
+        self.assertFalse(self.device._teleop_active)
+        # A failed restore keeps teleoperation out too, until arm_control recover.
+        self.device.switch_error = "switch_controller timed out"
+        with self.assertRaises(RuntimeError):
+            self.device.release_arm(claim)
+        self.device.switch_error = None
+        with self.assertRaises(device_module.ArmControllerFault):
+            self.device.teleop_prepare(live=True)
+        self.assertFalse(self.device._teleop_active)
+
     def test_body_motion_cancels_the_running_trajectory(self):
         claim = self.device.claim_arm("right", "vision_pick_and_drop")
         inside = [0.0, -0.5, -0.2, 0.0, -1.0, 0.0, 0.0, 0.0]
