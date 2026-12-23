@@ -515,6 +515,69 @@ class RepeatingCommandTests(unittest.TestCase):
         self.assertNotIn(1, published[first_new + 1:])
         stream.stop()
 
+    def test_retarget_updates_active_command_without_emitting_zero(self):
+        published = []
+        stops = []
+        stream = RepeatingCommand(
+            lambda cmd: published.append(cmd["value"]),
+            lambda: stops.append(0),
+            rate_hz=100,
+        )
+        stream.retarget({"value": 1}, 0.5)
+        time.sleep(0.03)
+        stream.retarget({"value": 2}, 0.5)
+        time.sleep(0.03)
+        self.assertIn(1, published)
+        self.assertIn(2, published)
+        self.assertEqual([], stops)
+        self.assertEqual(2, published[-1])
+        self.assertTrue(stream.snapshot().active)
+        self.assertTrue(stream.stop())
+        self.assertEqual([0], stops)
+
+    def test_retarget_extends_lease_and_expires_to_stop(self):
+        published = []
+        stopped = threading.Event()
+        stream = RepeatingCommand(
+            lambda cmd: published.append(cmd["value"]),
+            stopped.set,
+            rate_hz=100,
+        )
+        stream.retarget({"value": 1}, 0.06)
+        time.sleep(0.03)
+        stream.retarget({"value": 2}, 0.08)
+        time.sleep(0.04)
+        self.assertFalse(stopped.is_set())
+        self.assertTrue(stopped.wait(0.5))
+        self.assertFalse(stream.snapshot().active)
+        self.assertIn(2, published)
+
+    def test_retarget_zero_duration_stops_immediately(self):
+        stops = []
+        stream = RepeatingCommand(lambda _cmd: None, lambda: stops.append(0), rate_hz=100)
+        stream.retarget({"value": 1}, -1)
+        snapshot = stream.retarget({"value": 2}, 0)
+        self.assertFalse(snapshot.active)
+        self.assertEqual([0], stops)
+
+    def test_retarget_publish_failure_stops_and_emits_zero(self):
+        calls = []
+        stops = []
+
+        def publish(cmd):
+            calls.append(cmd["value"])
+            if cmd["value"] == 2:
+                raise RuntimeError("boom")
+
+        stream = RepeatingCommand(publish, lambda: stops.append(0), rate_hz=100)
+        stream.retarget({"value": 1}, -1)
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            stream.retarget({"value": 2}, -1)
+        snapshot = stream.snapshot()
+        self.assertFalse(snapshot.active)
+        self.assertEqual("boom", snapshot.error)
+        self.assertEqual([0], stops)
+
 
 class NativeSdkManagerTests(unittest.TestCase):
     def test_external_mode_is_observation_only(self):

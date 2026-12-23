@@ -140,7 +140,7 @@ class DualDomainROS2:
 
 class T800DeviceBundle:
     _MOTION_OUTPUT_TOOLS = frozenset({
-        "loco", "safe_motion_mode", "dance", "joint_plan", "gesture",
+        "loco", "loco_relative_move", "safe_motion_mode", "dance", "joint_plan", "gesture",
         "joint_override", "joint_bridge", "virtual_gamepad", "gait",
         "motion_recorder", "head", "head_servo", "speaker", "teleop_control",
     })
@@ -335,6 +335,17 @@ class T800DeviceBundle:
             self._streaming_servos["head_servo"] = instance
             self._plugins.append(instance)
 
+        if plugins.get("loco_relative_move", {}).get("enabled", False):
+            from loco_relative_move import LocoRelativeMovePlugin
+
+            instance = LocoRelativeMovePlugin(config, namespace, ros2, state)
+            instance.set_interrupt_group(motion_interrupt_group)
+            motion_interrupt_group.register(
+                "loco_relative_move", instance.halt, instance.motion_active
+            )
+            instances["loco_relative_move"] = instance
+            self._plugins.append(instance)
+
         virtual_gamepad_config = plugins.get("virtual_gamepad", {})
         if virtual_gamepad_config.get("enabled", False):
             instance = VirtualGamepadPlugin(virtual_gamepad_config, namespace, ros2)
@@ -374,7 +385,7 @@ class T800DeviceBundle:
                 [
                     instances[key]
                     for key in (
-                        "locomotion", "joint_override", "joint_bridge",
+                        "locomotion", "loco_relative_move", "joint_override", "joint_bridge",
                         "virtual_gamepad", "gesture", "motion_recorder", "head",
                         "head_servo", "speaker", "teleop_control",
                     )

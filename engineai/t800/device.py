@@ -5701,7 +5701,10 @@ class SafetyControlPlugin:
             return {"error": f"unknown safety action: {action}"}
         stopped_streams = []
         for control in self._controls:
-            if action == "soft_stop" and not isinstance(control, LocomotionPlugin):
+            if action == "soft_stop" and not (
+                isinstance(control, LocomotionPlugin)
+                or getattr(control, "IS_BASE_LOCOMOTION", False)
+            ):
                 continue
             halt = getattr(control, "halt", None)
             if callable(halt):
