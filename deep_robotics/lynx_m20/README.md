@@ -99,7 +99,9 @@ before setting `M20_GAS_RELAY_EXCLUSIVE=true` in the host's persistent
 `/opt/phanthy-motus/.env`. Without that authorization, the registered card
 accepts start as `ready` without opening a socket. The status frame and `info` both
 report `ready` with the authorization reason, unavailable readings and
-`fresh=false`. Stopping clears the reason in the final `idle` frame. Publishing failures still fail start.
+`fresh=false`. Stopping clears the reason in the final `idle` frame. A missing publisher or
+failed status publication fails start. A missing gas module is logged and
+skipped without disabling other cards.
 
 The observed relay supplies decimal `value` in the stated engineering unit.
 Treat `magnification` as metadata and do not rescale the value again. The
@@ -121,7 +123,9 @@ expose `—` values and `fresh=false`. The 3 s freshness window is a conservativ
 operational estimate (on-site fresh readings were observed with sub-second age;
 the maximum frame interval is not validated). The 15 s silence retry is a
 rate-limited recovery default, not a vendor timing guarantee. Non-transient
-socket errors terminate the worker, clear readings and fail closed; retry the
+socket errors terminate the worker, clear readings and fail closed. A DDS
+publication failure invalidates readings but keeps the same receiver for
+the next sample or invalidation retry. After a fatal socket error, retry the
 system lifecycle start or restart the driver through the official deployment
 workflow if recovery is needed. `stop` releases the local worker and socket
 without destroying the shared DDS Bridge; it does not guarantee vendor-side

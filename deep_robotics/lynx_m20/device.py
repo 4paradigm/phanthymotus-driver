@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import struct
@@ -885,19 +886,19 @@ def build_plugins(config, namespace, ros2):
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
-        from deep_robotics.lynx_m20.gas_sensor import GasSensorPlugin, gas_config
-        gas_cfg = gas_config(config)
-        # The gas module and its relay exist only on M20 Pro.
-        if nodes.is_pro and gas_cfg["enabled"] is True:
-            gas = GasSensorPlugin(nodes, namespace, gas_cfg)
-            # Declare its lane before Bridge.start; no vendor registration here.
-            # A broken optional publisher must be reported by the card after
-            # the shared bridge starts, without taking down motion and state.
+        if nodes.is_pro:
             try:
-                gas.prepare_publisher()
-            except (ImportError, OSError, RuntimeError, ValueError, TypeError):
-                pass
-            plugins.append(gas)
+                from deep_robotics.lynx_m20.gas_sensor import GasSensorPlugin, gas_config
+
+                gas_cfg = gas_config(config)
+                if gas_cfg["enabled"] is True:
+                    gas = GasSensorPlugin(nodes, gas_cfg, namespace)
+                    plugins.append(gas)
+                    gas.prepare_publisher()
+            except (ImportError, SyntaxError, OSError, RuntimeError, ValueError, TypeError) as exc:
+                logging.getLogger(__name__).warning(
+                    "gas_sensor registration failed (%s)", type(exc).__name__
+                )
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 

@@ -210,6 +210,18 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 device.build_plugins({}, "lynx_m20", Mock())
         nodes.close.assert_called_once_with(stop_motion=False)
 
+    def test_missing_gas_module_keeps_pro_navigation(self):
+        nodes = Mock(is_pro=True, streams={})
+        with (
+            patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True),
+            patch.dict(sys.modules, {"deep_robotics.lynx_m20.gas_sensor": None}),
+            patch.object(device, "M20Nodes", return_value=nodes),
+        ):
+            plugins = device.build_plugins({"battery": {"enabled": False}}, "test", Mock())
+        self.assertTrue(any(isinstance(p, device.M20ProNavigationPlugin) for p in plugins))
+        nodes.core.start.assert_called_once()
+        nodes.close.assert_not_called()
+
     def test_optional_gas_publisher_failure_does_not_abort_driver_startup(self):
         nodes = Mock(is_pro=True, streams={})
         with (
@@ -229,7 +241,12 @@ class RuntimeIntegrationTests(unittest.TestCase):
             )
             gas = next(plugin for plugin in plugins if type(plugin).__name__ == "GasSensorPlugin")
             self.assertIsNone(gas.publisher)
-            self.assertEqual("error", gas.start()["state"])
+            with patch("socket.socket") as sock:
+                for authorized in (False, True):
+                    gas.exclusive_authorized = authorized
+                    self.assertEqual("error", gas.start()["state"])
+                    self.assertEqual("gas publisher unavailable", gas.dispatch("info", {})["error"])
+                sock.assert_not_called()
             self.assertEqual("gas publisher unavailable", gas.error)
             nodes.core.start.assert_called_once()
         nodes.close.assert_not_called()
