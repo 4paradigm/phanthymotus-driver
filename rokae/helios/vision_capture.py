@@ -1,9 +1,7 @@
 """Save JPEG photos and MP4 video from the Helios native colour cameras."""
 import os
-from contextlib import suppress
 from pathlib import Path, PurePosixPath
 import subprocess
-import sys
 from threading import Event, RLock, Thread, Timer
 import time
 from uuid import uuid4
@@ -11,7 +9,7 @@ from uuid import uuid4
 from common import snapshot_archive as archive
 from common.vendor_runtime import action_schema, tool
 from .camera import camera_instance_id, selected_camera
-from .camera_capture import SOURCES, jpeg_dimensions
+from .camera_capture import SOURCES, STARTUP_TIMEOUT_S, jpeg_dimensions
 
 
 DATA_DIR = Path("/opt/phanthy-motus/data")
@@ -19,9 +17,12 @@ CORE_RESOURCE_DIR = PurePosixPath("/work/resource")
 ENCODER_ERROR_BYTES = 1024
 DEFAULT_DURATION_S = 5
 MAX_DURATION_S = 60
-RESPONSE_WAIT_S = 5.0
 LIFECYCLE_ACTIONS = ("start", "stop")
 CAMERA_ACTIONS = ("capture_image", "record_video", "start_recording", "stop_recording")
+
+
+def _error(code, message):
+    return {**archive.error(code, message), "error": message}
 
 
 class _MediaFiles:
@@ -29,7 +30,7 @@ class _MediaFiles:
 
     def __init__(self, folder):
         self.folder = Path(folder)
-        self.channel_dir = self.channel_output_dir()
+        self.channel_output_dir()  # Validate the initial mount without caching the override.
 
     def channel_output_dir(self):
         override = os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR", "").strip()
@@ -57,15 +58,21 @@ class _MediaFiles:
         return path
 
     def result(self, path, state):
-        return {"state": state, "filename": path.name, "path": str(path),
-                "channel_reply_path": str(self.channel_dir / path.name),
+        return {**archive.ok(state), "filename": path.name, "path": str(path), "file_path": str(path),
+                "channel_reply_path": str(self.channel_output_dir() / path.name),
                 "mime": "image/jpeg" if path.suffix == ".jpg" else "video/mp4"}
 
     def manage(self, action, args):
         self.folder.mkdir(parents=True, exist_ok=True)
         if action == "list":
-            return {"state": "listed", "files": [self.result(p, "saved") for p in sorted(self.folder.iterdir())
-                    if not p.name.startswith(".") and not p.is_symlink() and p.is_file() and p.suffix in (".jpg", ".mp4")]}
+            entries = []
+            for suffix, mime in ((".jpg", "image/jpeg"), (".mp4", "video/mp4")):
+                files = archive.list_files(self.folder, directory="", suffix=suffix, mime=mime)
+                for entry in files["files"]:
+                    path = Path(entry["path"])
+                    if not path.is_symlink():
+                        entries.append(self.result(path, "saved"))
+            return archive.ok("listed", files=entries)
         name = args.get("name")
         suffix = Path(name).suffix if isinstance(name, str) else ""
         if suffix not in (".jpg", ".mp4"):
@@ -73,7 +80,17 @@ class _MediaFiles:
         result = archive.delete_file(self.folder, name, directory="", suffix=suffix)
         if not result["ok"]:
             raise ValueError(result["message"])
-        return {"state": "deleted", "filename": name}
+        return result
+
+
+def _write_all(pipe, data):
+    # Raw stdin can be closed by RecordingSlot.stop without waiting on a buffered writer lock.
+    pending = memoryview(data)
+    while pending:
+        written = pipe.write(pending)
+        if not written:
+            raise BrokenPipeError("Video encoder stopped reading")
+        pending = pending[written:]
 
 
 def _write_frames(job, pipe, fps):
@@ -83,26 +100,30 @@ def _write_frames(job, pipe, fps):
     base = time.monotonic()
     deadline = base + duration
     limit = round(duration * fps)
+    next_tick = base
     for index in range(1, limit + 1):
+        # Skip missed slots after a pause instead of catching up with a burst.
+        next_tick = max(next_tick, time.monotonic() - 1 / fps) + 1 / fps
         # fdsrc timestamps pipe reads. Reassemble each JPEG before decoding it.
-        pipe.write(f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(frame)}\r\n\r\n".encode())
-        pipe.write(frame)
-        pipe.write(b"\r\n")
-        pipe.flush()
-        if job["finish"].wait(min(deadline, base + index / fps) - time.monotonic()):
+        _write_all(pipe, f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(frame)}\r\n\r\n".encode())
+        _write_all(pipe, frame)
+        _write_all(pipe, b"\r\n")
+        if job["finish"].wait(min(deadline, next_tick) - time.monotonic()):
             break
         remaining = deadline - time.monotonic()
         if index == limit or remaining <= 0:
             break
         try:
-            frame, received = job["capture"].frame_after(received, timeout=min(2 / fps, remaining))
+            frame, received = job["capture"].frame_after(received, timeout=min(STARTUP_TIMEOUT_S, remaining))
         except ValueError:
-            if job["finish"].is_set() or (remaining < 2 / fps and time.monotonic() >= deadline):
+            # End a short take at its deadline, but never turn one stalled frame into a movie.
+            at_end = remaining < STARTUP_TIMEOUT_S and time.monotonic() >= deadline
+            if job["finish"].is_set() or (index > 1 and at_end):
                 break
             raise
         if job["finish"].is_set() or time.monotonic() >= deadline:
             break
-    pipe.write(b"--frame--\r\n")
+    _write_all(pipe, b"--frame--\r\n")
 
 
 def _drain_encoder_errors(pipe, tail):
@@ -114,44 +135,76 @@ def _drain_encoder_errors(pipe, tail):
 
 
 class _MediaSession:
-    """One recording slot per physical camera, also supporting manual finish."""
+    """Adapt the shared recording slot to one camera and its manual finish action."""
 
-    def __init__(self, cameras, files, notify, gate):
+    def __init__(self, cameras, files, notify):
         self.cameras = cameras
         self.files = files
-        self.control = RLock()
         self.operation = RLock()
         self.notify = notify
         self.recording = None
-        self.last_recording = None
-        self.gate = gate
+        self.slot = archive.RecordingSlot(VisionCapture.TOOL_NAME, notify=self._complete)
+        self.control = self.slot.lock
+
+    def _complete(self, action_id, status, result):
+        with self.control:
+            job = self.recording
+            if not result["ok"]:
+                result.update(state=status, error=result["message"])
+        try:
+            if job["duration"] is not None:
+                self.notify(action_id, status, result)
+        finally:
+            with self.control:
+                job["result"] = result
+                self.recording = None
+                job["done"].set()
 
     def stop(self):
         with self.control:
-            job = self.recording
-            if job:
-                job["cancel"].set()
-                # Wake a sleeping worker and interrupt any blocking encoder write.
-                job["finish"].set()
-                process = job.get("process")
-                if process is not None and process.poll() is None:
-                    process.kill()
-        if job:
-            job["thread"].join(timeout=5)
-            if job["thread"].is_alive():
-                return {"state": "error", "error": "Recording is still stopping"}
-        return {"state": "idle"}
+            if self.recording:
+                self.recording["finish"].set()
+        if self.slot.stop()["state"] == "stopping":
+            return _error("RECORD_STOPPING", "Recording is still stopping")
+        return archive.ok("idle")
 
-    def record(self, job):
-        path = job["path"]
-        temp = path.with_name("." + job["id"] + ".mp4")
-        process = None
-        watchdog = None
-        errors = bytearray()
-        reader = None
+    def _release(self, camera, result):
         try:
-            fps = self.cameras.fps
-            width, height = jpeg_dimensions(job["first_frame"][0])
+            self.cameras.release(camera)
+        except Exception as exc:
+            # A published file is still usable. Preserve the primary outcome.
+            result["cleanup_error"] = str(exc)
+
+    def record(self, job, session):
+        path = job["path"]
+        temp = path.with_name("." + session.action_id + ".mp4")
+        session.set_temp_output(temp)
+        result = {}
+        try:
+            self._encode(job, session, temp)
+            result = self.files.result(path, "recorded")
+            result["camera"] = job["camera"]
+            with self.control:
+                if not session.cancelled:
+                    archive.publish_file(temp, path)
+                    session.set_final_output(path)
+                else:
+                    # Never report a filename that this take did not publish.
+                    result = archive.error("RECORD_CANCELLED", "Video recording was cancelled")
+        except Exception as exc:
+            result = _error("RECORD_FAILED", str(exc) or type(exc).__name__)
+        finally:
+            archive.remove_partial(temp)
+            self._release(job["camera"], result)
+        return result
+
+    def _encode(self, job, session, temp):
+        fps = self.cameras.fps
+        width, height = jpeg_dimensions(job["first_frame"][0])
+        errors = bytearray()
+        with self.control:
+            if session.cancelled:
+                return
             process = subprocess.Popen(
                 ["gst-launch-1.0", "-q",
                  "fdsrc", "fd=0", "do-timestamp=true", "!", "multipartdemux", "single-stream=true", "!",
@@ -159,60 +212,37 @@ class _MediaSession:
                  "jpegdec", "!", "videoconvert", "!", "video/x-raw,format=I420", "!",
                  "x264enc", "speed-preset=ultrafast", "tune=zerolatency", "threads=2", "!",
                  "mp4mux", "!", "filesink", f"location={temp}"],
-                stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-            reader = Thread(target=_drain_encoder_errors, args=(process.stderr, errors), daemon=True)
+                stdin=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+            session.set_process(process)
+        reader = Thread(target=_drain_encoder_errors, args=(process.stderr, errors), daemon=True)
+        watchdog = Timer(MAX_DURATION_S + 12, process.kill)
+        watchdog.daemon = True
+        try:
             reader.start()
-            with self.control:
-                job["process"] = process
-                if job["cancel"].is_set():
-                    raise ValueError("Recording was cancelled")
-            watchdog = Timer(MAX_DURATION_S + 12, process.kill)
-            watchdog.daemon = True
             watchdog.start()
             _write_frames(job, process.stdin, fps)
             process.stdin.close()
             if process.wait(timeout=8):
                 raise ValueError("Video encoding failed")
-            with self.control:
-                if job["cancel"].is_set():
-                    job["result"] = {"state": "cancelled"}
-                else:
-                    # Publish only a completed file and never overwrite an existing recording.
-                    archive.publish_file(temp, path)
-                    job["result"] = {**self.files.result(path, "recorded"), "camera": job["camera"]}
         except Exception as exc:
-            job["result"] = {"state": "cancelled"} if job["cancel"].is_set() else {
-                "state": "error", "error": str(exc) or type(exc).__name__}
-        finally:
-            if watchdog is not None:
-                watchdog.cancel()
-            if process is not None and process.poll() is None:
-                process.kill()
-                process.wait()
-            if process is not None and process.stdin is not None:
-                with suppress(BrokenPipeError):
-                    process.stdin.close()
-            if reader is not None and reader.ident is not None:
+            archive.terminate_process(process)
+            if reader.ident is not None:
                 reader.join(timeout=1)
-                detail = errors.decode("utf-8", errors="replace").strip()
-                if detail and job["result"]["state"] == "error":
-                    job["result"]["error"] += f": {detail}"
-            archive.remove_partial(temp)
-            try:
-                self.cameras.release(job["camera"])
-            except Exception as exc:
-                # A published MP4 is still usable. Report cleanup separately to the caller.
-                job["result"]["cleanup_error"] = str(exc)
-            finally:
-                with self.control:
-                    self.last_recording = job["result"]
-                    self.recording = None
-            if job["duration"]:
-                self.gate.wait(job["id"], RESPONSE_WAIT_S)
-                self.notify(job, job["result"])
+            else:
+                process.stderr.close()
+            detail = errors.decode("utf-8", errors="replace").strip()
+            if detail:
+                raise ValueError(f"{exc}: {detail}") from exc
+            raise
+        finally:
+            watchdog.cancel()
+            session.set_process(None)
 
     def photo(self, args, camera):
+        # Helios exposes a flat images mount, not save_photo's photos/ subdirectory.
         path = self.files.path(args.get("image_name"), ".jpg")
+        result = self.files.result(path, "captured")
+        result["camera"] = camera
         requested = time.monotonic()
         capture = self.cameras.acquire(camera)
         try:
@@ -223,20 +253,20 @@ class _MediaSession:
                 archive.publish_file(temp, path)
             finally:
                 archive.remove_partial(temp)
+        except Exception as exc:
+            result = _error("CAPTURE_FAILED", str(exc))
         finally:
-            self.cameras.release(camera)
-        return {**self.files.result(path, "captured"), "camera": camera}
+            self._release(camera, result)
+        return result
 
     def finish_recording(self):
         with self.control:
             job = self.recording
-            if job:
-                job["finish"].set()
-        if not job:
-            return {"state": "idle"}
-        job["thread"].join(timeout=12)
-        if job["thread"].is_alive():
-            return {"state": "recording", "action_id": str(job["id"])}
+            if not job:
+                return archive.ok("idle")
+            job["finish"].set()
+        if not job["done"].wait(12):
+            return archive.ok("recording", action_id=str(job["id"]))
         return job["result"]
 
     def begin_recording(self, action, args, camera):
@@ -246,44 +276,39 @@ class _MediaSession:
         path = self.files.path(args.get("video_name"), ".mp4")
         with self.control:
             if self.recording:
-                raise ValueError("A recording is already in progress")
+                return _error("RECORD_IN_PROGRESS", "A recording is already in progress")
         requested = time.monotonic()
         capture = self.cameras.acquire(camera)
-        action_id = archive.AdmittedAction(uuid4().hex) if duration is not None else uuid4().hex
         try:
-            first_frame = capture.frame_after(requested)
-            job = {"id": action_id, "camera": camera, "capture": capture,
-                   "instance_id": args.get("instance_id", ""),
-                   "first_frame": first_frame, "path": path, "duration": duration,
-                   "cancel": Event(), "finish": Event(),
-                   "result": {"state": "error", "error": "Recording aborted"}}
-            job["thread"] = Thread(target=self.record, args=(job,), daemon=True)
-            # operation serializes admission and stop for this camera.
+            job = {"camera": camera, "capture": capture, "instance_id": args.get("instance_id", ""),
+                   "first_frame": capture.frame_after(requested), "path": path, "duration": duration,
+                   "finish": Event(), "done": Event()}
             with self.control:
-                if duration is not None:
-                    self.gate.open(action_id)
+                reply = self.slot.start(lambda session: self.record(job, session), duration_s=duration)
+                if not reply["ok"]:
+                    raise ValueError(reply["message"])
+                action_id = reply["action_id"]
+                job["id"] = action_id
                 self.recording = job
-                job["thread"].start()
+                if duration is None:
+                    # Manual recordings return their result via stop_recording, without ACP.
+                    self.slot.response_sent(action_id)
+                    action_id = str(action_id)
         except Exception:
-            with self.control:
-                self.recording = None
-                self.gate.close(action_id)
             self.cameras.release(camera)
             raise
-        return {"state": "recording", "action_id": job["id"], "camera": camera}
-
+        return archive.ok("recording", action_id=action_id, camera=camera)
 
 
 class VisionCapture:
-    TOOL_NAME = "vision_capture"
+    PREFIX = TOOL_NAME = "vision_capture"
 
     def __init__(self, cameras, *, folder=DATA_DIR / "images"):
         self._files = _MediaFiles(folder)
         self.folder = self._files.folder
         self._lock = RLock()
         self._instances = set()
-        self._gate = archive.CompletionGate()
-        self._sessions = {camera: _MediaSession(cameras, self._files, self.notify, self._gate) for camera in SOURCES}
+        self._sessions = {camera: _MediaSession(cameras, self._files, self.notify) for camera in SOURCES}
 
     def get_tools(self):
         schema = action_schema(
@@ -311,12 +336,9 @@ class VisionCapture:
                              "description": "Recording duration in seconds"},
             },
         )
-        schema["allOf"] = [
-            {"if": {"properties": {"action": {"enum": list(LIFECYCLE_ACTIONS)}}},
-             "then": {"required": ["instance_id"]}},
-            {"if": {"properties": {"action": {"enum": list(CAMERA_ACTIONS)}}},
-             "then": {"required": ["camera"], "properties": {"camera": {"enum": list(SOURCES)}}}},
-        ]
+        for action in CAMERA_ACTIONS:
+            schema["x-action-params"][action]["required"] = ["camera"]
+        schema["x-action-params"]["delete"]["required"] = ["name"]
         schema["x-completion"] = {"actions": ["record_video"], "timeout": 80}
         definition = tool(self.TOOL_NAME, "actuator",
                           "Choose one of five Helios upper-body colour cameras in the Camera action field. "
@@ -325,20 +347,12 @@ class VisionCapture:
         definition["multiInstance"] = True
         return [definition]
 
-    def notify(self, job, result):
-        action_id = str(job["id"])
-        url = os.environ.get("AGENT_CORE_URL", "").rstrip("/")
-        if not url:
-            print(f"[vision_capture] ACP delivery skipped for action_id={action_id}: AGENT_CORE_URL is unset",
-                  file=sys.stderr, flush=True)
-            return
-        status = {"recorded": "completed", "cancelled": "cancelled"}.get(result["state"], "error")
-        archive.acp_notify(action_id, status, result, self.TOOL_NAME,
-                           hostname_whitelist=("localhost", "127.0.0.1", "::1", "helios-core"))
+    def notify(self, action_id, status, result):
+        archive.acp_notify(action_id, status, result, self.TOOL_NAME, retries=2, require_ca_cert=True)
 
     def response_sent(self, action_id):
-        if isinstance(action_id, archive.AdmittedAction):
-            self._gate.release(action_id)
+        for session in self._sessions.values():
+            session.slot.response_sent(action_id)
 
     def start(self):
         pass  # The driver can start before any camera is needed.
@@ -369,7 +383,7 @@ class VisionCapture:
                             if was_started:
                                 self._instances.add(instance)
                             return result
-        return {"state": "idle"}
+        return archive.ok("idle")
 
     def dispatch(self, action, args):
         if args.get("_tool_name", self.TOOL_NAME) != self.TOOL_NAME:
@@ -381,26 +395,28 @@ class VisionCapture:
             if action == "start":
                 with self._lock:
                     self._instances.add(instance)
-                return {"state": "ready"}
+                return archive.ok("ready")
             if action == "stop":
                 return self._stop_instance(instance)
             if action == "info":
                 with self._lock:
                     ready = instance in self._instances if instance else bool(self._instances)
-                result = {"state": "ready" if ready else "idle", "topic_out": [],
-                          "output_dir": str(self.folder), "channel_output_dir": str(self._files.channel_dir)}
+                result = {**archive.ok("ready" if ready else "idle"), "topic_out": [],
+                          "output_dir": str(self.folder), "channel_output_dir": str(self._files.channel_output_dir())}
                 if args.get("camera") not in (None, ""):
                     camera = selected_camera(args, None)
                     session = self._sessions[camera]
                     with session.control:
                         result.update(camera=camera, recording=bool(session.recording),
-                                      last_recording=session.last_recording)
+                                      last_recording=session.slot.last["result"] if session.slot.last else None)
                         if session.recording:
                             result["state"] = "recording"
                 return result
             if action not in CAMERA_ACTIONS:
                 raise ValueError("Unsupported vision_capture action")
-            camera = selected_camera(args, None)
+            if not isinstance(args.get("camera"), str) or args["camera"] not in SOURCES:
+                raise ValueError("Select a camera: " + ", ".join(SOURCES))
+            camera = args["camera"]
             session = self._sessions[camera]
             with session.operation:
                 if action == "capture_image":
@@ -409,4 +425,4 @@ class VisionCapture:
                     return session.finish_recording()
                 return session.begin_recording(action, args, camera)
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
-            return {"state": "error", "error": str(exc)}
+            return _error("INVALID_ARGUMENT" if isinstance(exc, ValueError) else "CAPTURE_FAILED", str(exc))

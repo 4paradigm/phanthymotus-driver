@@ -77,6 +77,7 @@ def test_card_contract(camera_rig, tmp_path):
     cameras, workers = camera_rig
     bundle = DriverBundle([VisionCapture(cameras, folder=tmp_path)])
     tool, = bundle.get_all_tools()
+    assert VisionCapture.PREFIX == tool["name"]
     assert (tool["name"], tool["type"]) == ("vision_capture", "actuator")
     assert "topic_in" not in tool and not tool.get("topic_out")
     assert tool["multiInstance"] is True
@@ -89,6 +90,7 @@ def test_card_contract(camera_rig, tmp_path):
         "Head Rear Left Fisheye", "Head Rear Right Fisheye"]
     assert schema["x-completion"]["actions"] == ["record_video"]
     for action in ("capture_image", "record_video", "start_recording", "stop_recording"):
+        assert schema["x-action-params"][action]["required"] == ["camera"]
         assert "camera" in schema["x-action-params"][action]["params"]
         assert "instance_id" not in schema["x-action-params"][action]["params"]
     for action in ("start", "stop"):
@@ -132,9 +134,8 @@ def test_photo_without_preview_for_each_camera(camera, camera_rig, tmp_path, mon
     prior_photo = Path(result["path"]).read_bytes()
     assert jpeg_dimensions(prior_photo) == (32, 32)
     assert prior_photo == CAMERA_FRAMES[camera]
-    assert card.dispatch("capture_image", args) == {
-        "state": "error", "error": "File already exists: sample.jpg",
-    }
+    duplicate = card.dispatch("capture_image", args)
+    assert not duplicate["ok"] and duplicate["error"] == "File already exists: sample.jpg"
     assert len(workers) == 1
     assert Path(result["path"]).read_bytes() == prior_photo
     assert card.dispatch("list", {})["files"][0]["channel_reply_path"] == result["channel_reply_path"]
@@ -174,7 +175,7 @@ def test_unavailable_camera_fails_without_fallback_or_file(tmp_path):
     card = VisionCapture(CameraSources({}, factory=unavailable), folder=tmp_path)
     for _ in range(2):
         result = card.dispatch("capture_image", {"camera": "head_rgb"})
-        assert result == {"state": "error", "error": "camera unavailable"}
+        assert result["state"] == "error" and result["error"] == "camera unavailable"
     assert attempted == [SOURCES["head_rgb"]["device_name"]] * 2
     assert not list(tmp_path.iterdir())
 
@@ -192,7 +193,7 @@ def record_once(monkeypatch, tmp_path):
                 command = [sys.executable, "-c", encoder, output]
             return popen(command, **kwargs)
 
-        def notify(self, job, result):
+        def notify(self, action_id, status, result):
             results.append(result)
             completed.set()
 
@@ -204,6 +205,8 @@ def record_once(monkeypatch, tmp_path):
         assert start["state"] == "recording"
         card.response_sent(start["action_id"])
         assert completed.wait(4)
+        # Join the terminal callback before inspecting the slot.
+        card.dispatch("stop_recording", args)
         info = card.dispatch("info", args)
         assert not info["recording"] and results == [info["last_recording"]]
         return card, results[0]
@@ -271,8 +274,8 @@ def test_video_completion_and_overlapping_preview(camera_rig, tmp_path, monkeypa
     completed = threading.Event()
     results = {}
 
-    def notify(self, job, result):
-        results[job["id"]] = result
+    def notify(self, action_id, status, result):
+        results[action_id] = result
         completed.set()
 
     monkeypatch.setattr(VisionCapture, "notify", notify)
@@ -339,47 +342,48 @@ def test_plain_core_recordings_release_on_last_card_stop(camera_rig, tmp_path):
         card.stop()
 
 
-@pytest.mark.parametrize("core_url", [
-    "https://127.0.0.1:15678",
-    "https://localhost:15678/",
-    "https://helios-core:15678",
-    "https://example.invalid:15678",
-])
-def test_acp_uses_core_tls_policy_for_configured_url(core_url, monkeypatch, tmp_path):
+@pytest.mark.parametrize("core_url", ["https://127.0.0.1:15678", "https://localhost:15678/"])
+def test_acp_verifies_mounted_certificate_and_retries(core_url, monkeypatch, tmp_path):
     monkeypatch.setenv("AGENT_CORE_URL", core_url)
+    cert = tmp_path / "cert.pem"
+    cert.touch()
+    monkeypatch.setenv("AGENT_CORE_CA_CERT", str(cert))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     received = []
 
+    def load_context(*, cafile):
+        assert cafile == str(cert)
+        return context
+
     def complete(request, *, timeout, context):
-        verify = "example.invalid" in core_url
-        assert context.check_hostname is verify
-        assert context.verify_mode == (ssl.CERT_REQUIRED if verify else ssl.CERT_NONE)
+        assert not context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
         assert timeout == 3
         received.append((request.full_url, json.loads(request.data)))
+        if len(received) < 3:
+            raise URLError("transient failure")
         return nullcontext()
 
+    monkeypatch.setattr(ssl, "create_default_context", load_context)
     monkeypatch.setattr("urllib.request.urlopen", complete)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
     card = VisionCapture(CameraSources({}), folder=tmp_path)
-    result = {"state": "recorded", "channel_reply_path": "/work/resource/images/clip.mp4"}
-    card.notify({"id": "capture-job"}, result)
-    (url, payload), = received
+    result = {"ok": True, "state": "recorded", "channel_reply_path": "/work/resource/images/clip.mp4"}
+    card.notify("capture-job", "completed", result)
+    assert len(received) == 3 and received[0] == received[1] == received[2]
+    url, payload = received[-1]
     assert url == core_url.rstrip("/") + "/api/acp/complete"
-    assert payload["action_id"] == "capture-job"
-    assert payload["status"] == "completed"
+    assert payload["action_id"] == "capture-job" and payload["status"] == "completed"
     assert payload["result"] == result
 
 
-def test_acp_failure_logs_action_id(monkeypatch, tmp_path, capsys):
-    monkeypatch.setenv("AGENT_CORE_URL", "https://helios-core:15678")
-
-    def unavailable(*args, **kwargs):
-        raise URLError("Core is unreachable")
-
-    monkeypatch.setattr("urllib.request.urlopen", unavailable)
+def test_acp_missing_certificate_fails_closed(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("AGENT_CORE_URL", "https://127.0.0.1:15678")
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: pytest.fail("unverified request"))
     card = VisionCapture(CameraSources({}), folder=tmp_path)
-    card.notify({"id": "capture-job"}, {"state": "recorded"})
+    card.notify("capture-job", "completed", {"ok": True, "state": "recorded"})
     log = capsys.readouterr().out
-    assert "ACP callback failed for action capture-job" in log
-    assert "Core is unreachable" in log
+    assert "capture-job" in log and "AGENT_CORE_CA_CERT" in log
 
 
 def test_attachment_paths_follow_persistent_mount(monkeypatch):
@@ -397,6 +401,7 @@ def test_record_video_waits_for_mcp_response_before_acp_callback(camera_rig, tmp
     completed = threading.Event()
     received = []
 
+    release_callback = threading.Event()
     real_popen = subprocess.Popen
 
     def fail_immediately(command, *args, **kwargs):
@@ -404,9 +409,10 @@ def test_record_video_waits_for_mcp_response_before_acp_callback(camera_rig, tmp
             raise OSError("encoder launch failed")
         return real_popen(command, *args, **kwargs)
 
-    def notify(self, job, result):
-        received.append((str(job["id"]), result))
+    def notify(self, action_id, status, result):
+        received.append((str(action_id), result))
         completed.set()
+        release_callback.wait(3)
 
     monkeypatch.setattr(vision_capture.subprocess, "Popen", fail_immediately)
     monkeypatch.setattr(VisionCapture, "notify", notify)
@@ -416,7 +422,54 @@ def test_record_video_waits_for_mcp_response_before_acp_callback(camera_rig, tmp
     assert not completed.wait(0.05)
     bundle.action_response_sent(start["action_id"])
     assert completed.wait(2)
-    assert received == [(start["action_id"], {"state": "error", "error": "encoder launch failed"})]
+    try:
+        busy = bundle.dispatch("vision_capture", {"action": "start_recording", "camera": "head_rgb"})
+        assert busy["code"] == "RECORD_IN_PROGRESS"
+    finally:
+        release_callback.set()
+    (action_id, result), = received
+    assert action_id == start["action_id"] and not result["ok"]
+    assert result["state"] == "error" and result["message"] == result["error"] == "encoder launch failed"
+
+
+def test_photo_release_failure_preserves_file_and_refreshes_channel(camera_rig, tmp_path, monkeypatch):
+    pool, _ = camera_rig
+    card = VisionCapture(pool, folder=tmp_path)
+    release = pool.release
+
+    def fail_release(camera):
+        release(camera)
+        raise RuntimeError("release failed")
+
+    monkeypatch.setattr(pool, "release", fail_release)
+    monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/work/new")
+    result = card.dispatch("capture_image", {"camera": "head_rgb", "image_name": "sample"})
+    assert result["ok"] and result["cleanup_error"] == "release failed"
+    assert Path(result["path"]).read_bytes() == CAMERA_FRAMES["head_rgb"]
+    assert result["channel_reply_path"] == "/work/new/sample.jpg"
+    monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/work/latest")
+    assert card.dispatch("info", {})["channel_output_dir"] == "/work/latest"
+    assert card.dispatch("list", {})["files"][0]["channel_reply_path"] == "/work/latest/sample.jpg"
+
+
+def test_recording_recovers_from_transient_frame_gap(record_once):
+    def factory(source, callback, fps):
+        program = f"""import sys, time
+frame = {CAMERA_FRAMES["head_rgb"]!r}
+sys.stdout.buffer.write(frame)
+sys.stdout.buffer.flush()
+time.sleep(.35)
+while True:
+    sys.stdout.buffer.write(frame)
+    sys.stdout.buffer.flush()
+    time.sleep(.06)
+"""
+        return CameraCapture(source, callback, fps, device_resolver=lambda _: "test",
+                             command_builder=lambda *_: [sys.executable, "-c", program])
+
+    _, result = record_once(CameraSources({}, factory=factory), COPY_INPUT)
+    assert result["ok"] and result["state"] == "recorded"
+    assert 1 < Path(result["path"]).read_bytes().count(CAMERA_FRAMES["head_rgb"]) < 15
 
 
 def test_custom_media_directory_needs_explicit_channel_mount(tmp_path, monkeypatch):
