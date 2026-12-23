@@ -41,6 +41,7 @@ HEAD_PTP_MAX_SPEED_DEG_S = 25.0
 HEAD_PTP_MIN_SPEED_DEG_S = HEAD_PTP_MAX_SPEED_DEG_S / 100  # iNex HMI minimum: 1%.
 # Keep the motion budget independent of the time needed to clean up.
 MAX_SEQUENCE_SECONDS = 52
+CONNECT_TIMEOUT_S = 5
 RPC_TIMEOUT_S = 0.45
 # Match the post-halt observation window in joint_controller.InexSession._stop.
 # The head checks fresh planner and joint feedback. Physical stop time is unverified.
@@ -54,6 +55,8 @@ CLEANUP_RESERVE_S = math.ceil(
     + SOCKET_CLOSE_RESERVE_S + ACP_ATTEMPTS * ACP_REQUEST_S + (ACP_ATTEMPTS - 1) * ACP_BACKOFF_S
 )
 ACP_TIMEOUT_SECONDS = MAX_SEQUENCE_SECONDS + CLEANUP_RESERVE_S
+# A connection may still be in flight when Driver shutdown begins.
+SHUTDOWN_WAIT_S = CONNECT_TIMEOUT_S + CLEANUP_RESERVE_S
 COMPLETION_ERROR = "上次动作回执未获 Core 确认，请检查 Core 连接并重启驱动"
 # Give a delayed MCP write about one ACP retry window (9.6 s rounded
 # up) from worker start. It must not add 10 s after a full sequence.
@@ -408,22 +411,25 @@ class HeliosHead:
         self.active_id = None
         self.last_error = None
         self.completion_failed = False
+        self.shutdown_deadline = None
 
     def start(self):
         pass
 
-    def _request_cancel(self):
+    def begin_shutdown(self):
         with self.lock:
+            if self.shutdown_deadline is None:
+                self.shutdown_deadline = time.monotonic() + SHUTDOWN_WAIT_S
             if self.cancelled is not None:
                 self.cancelled.set()
             return self.worker
 
     def stop(self):
-        worker = self._request_cancel()
+        worker = self.begin_shutdown()
         if worker is not None and worker is not threading.current_thread():
-            worker.join(timeout=5.0)
+            worker.join(timeout=max(0, self.shutdown_deadline - time.monotonic()))
             if worker.is_alive():
-                raise RuntimeError("等待 5 秒后头部动作线程仍未退出，请在 iNex HMI 确认头部状态")
+                raise RuntimeError(f"等待 {SHUTDOWN_WAIT_S} 秒后头部动作线程仍未退出，请在 iNex HMI 确认头部状态")
 
     def get_tool(self):
         motion_actions = list(MOTION_ACTION_PARAMS)
@@ -482,13 +488,13 @@ class HeliosHead:
                     if not self.motion_enabled and self.cancelled is not None:
                         self.cancelled.set()
                 return {"state": "configured", "motion_enabled": self.motion_enabled}
-        if action == "cancel":
-            self._request_cancel()
-            return {"state": "cancel_requested"}
-        if action == "stop":
+        if action in ("cancel", "stop"):
             with self.lock:
                 if self.cancelled is not None:
                     self.cancelled.set()
+                if action == "cancel":
+                    return {"state": "cancel_requested"}
+                if self.cancelled is not None:
                     # A plain ID correlates the stop with the original ACP
                     # result without opening its MCP response gate.
                     return {"state": "stopping", "action_id": self.active_id}
@@ -511,6 +517,8 @@ class HeliosHead:
             "speed_deg_s": speed,
         }
         with self.lock:
+            if self.shutdown_deadline is not None:
+                return {"error": "驱动正在关闭，不能启动新的头部动作"}
             if not self.motion_enabled:
                 return {"error": "请在 Motus 卡片设置中启用 iNex 头部控制"}
             if self.completion_failed:
@@ -565,13 +573,14 @@ class HeliosHead:
             # execute() has released iNex control. A slow ACP reply must not hold the teaching lock.
             if self.motion_gate is not None:
                 self.motion_gate.release()
-        completion_failed = False
+        # Only a successfully acknowledged callback may rearm motion.
+        completion_failed = True
         try:
             if not action_id.response_written.wait(max(0, response_deadline - time.monotonic())):
                 raise TimeoutError("MCP response hook did not release the completion")
             asyncio.run(callback(str(action_id), status, {"state": status, **result}))
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError, RuntimeError) as exc:
-            completion_failed = True
+            completion_failed = False
+        except (Exception, asyncio.CancelledError) as exc:
             reason = scrub(str(exc)).replace("\r", " ").replace("\n", " ")[:180]
             print(f"[head_gesture] completion callback failed for {action_id}: "
                   f"{type(exc).__name__}: {reason}", flush=True)
@@ -602,8 +611,10 @@ class HeliosHead:
         if cancelled.is_set():
             raise HeadMotionCancelled("Head action cancelled")
         async with aiohttp.ClientSession() as client:
-            socket = await asyncio.wait_for(client.ws_connect(self.url), 5)
+            socket = await asyncio.wait_for(client.ws_connect(self.url), CONNECT_TIMEOUT_S)
             async with socket:
+                if cancelled.is_set():
+                    raise HeadMotionCancelled("Head action cancelled")
                 session = InexHeadSession(socket, cancelled)
                 failure = None
                 try:

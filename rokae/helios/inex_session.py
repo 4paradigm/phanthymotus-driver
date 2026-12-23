@@ -79,9 +79,9 @@ class InexSocketSession:
         if not isinstance(message, dict):
             raise RuntimeError("invalid iNex message")
         method, data = message.get("method"), message.get("params")
-        if method == "session/control" and self.owned:
-            if not isinstance(data, dict) or data.get("mine") is not True:
-                self.control_transferred()
+        # Owner broadcasts may omit mine. Only explicit loss revokes control.
+        if method == "session/control" and self.owned and isinstance(data, dict) and data.get("mine") is False:
+            self.control_transferred()
         if method:
             if method in TOPICS and not isinstance(data, dict):
                 raise RuntimeError(f"invalid iNex {method} feedback")

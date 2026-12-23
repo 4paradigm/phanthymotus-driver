@@ -44,6 +44,7 @@ def main():
     arm_control = None
     if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
         arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
+    head = HeliosHead(config, motion_gate=motion_gate)
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
@@ -51,7 +52,7 @@ def main():
                HeliosImu(config, namespace, ros2),
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
                HeliosRelativeMove(config),
-               HeliosHead(config, motion_gate=motion_gate),
+               head,
                HeliosJointMove(config, controller=arm_control),
                # Shares arm_control's controller: one iNex lease holder per process.
                HeliosWaist(config, controller=arm_control),
@@ -88,6 +89,8 @@ def main():
               f"motion_transport={motion}", flush=True)
         server.serve_forever()
     finally:
+        # Start head cleanup immediately while stop_all unwinds the other cards.
+        head.begin_shutdown()
         bundle.stop_all()
         depth_card.join()
         executor.shutdown()

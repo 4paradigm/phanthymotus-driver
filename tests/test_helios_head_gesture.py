@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import math
+from pathlib import Path
 import ssl
 import subprocess
 import threading
@@ -9,6 +10,7 @@ import time
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
+import yaml
 
 from common.vendor_runtime import DriverBundle, load_config, make_handler
 from rokae.helios import head
@@ -941,6 +943,20 @@ def test_unconfirmed_completion_blocks_next_motion(monkeypatch, capsys, reply_wr
     execute.assert_awaited_once()
 
 
+@pytest.mark.parametrize("failure", [TypeError("invalid reply"), KeyError("ok"), asyncio.CancelledError()])
+def test_callback_exception_keeps_motion_blocked(monkeypatch, capsys, failure):
+    driver = enabled_driver()
+    monkeypatch.setattr(driver, "execute", AsyncMock())
+    action_id = head._AdmittedHeadAction("head_gesture_bad_ack")
+    driver.response_sent(action_id)
+    driver.run_action(action_id, [], 25, {}, threading.Event(), AsyncMock(side_effect=failure))
+
+    assert type(failure).__name__ in capsys.readouterr().out
+    assert driver.dispatch("info", {})["completion_failed"] is True
+    assert driver.dispatch("start", {})["state"] == "error"
+    assert "回执未获 Core 确认" in driver.dispatch("nod", {"confirm_motion": True})["error"]
+
+
 def test_lost_completion_does_not_hide_unconfirmed_stop():
     driver = enabled_driver()
     driver.completion_failed = True
@@ -967,6 +983,32 @@ def test_long_motion_does_not_add_another_mcp_timeout(monkeypatch):
     assert schema["x-completion"]["timeout"] == head.MAX_SEQUENCE_SECONDS + head.CLEANUP_RESERVE_S
 
 
+def test_shutdown_starts_cancellation_before_join_and_blocks_new_actions():
+    driver = enabled_driver()
+    driver.cancelled = threading.Event()
+    driver.worker = Mock(spec=threading.Thread)
+    driver.begin_shutdown()
+    assert driver.cancelled.is_set()
+    driver.worker.join.assert_not_called()
+    driver.worker = driver.cancelled = None  # the worker has finished
+    assert "关闭" in driver.dispatch("nod", {"confirm_motion": True})["error"]
+
+
+def test_shutdown_during_connect_does_not_acquire_control(monkeypatch, timed_session):
+    driver = enabled_driver()
+    driver.cancelled = threading.Event()
+    client = head.aiohttp.ClientSession()
+
+    async def connect(url):
+        driver.begin_shutdown()
+        return client.ws_connect.return_value
+
+    client.ws_connect.side_effect = connect
+    with pytest.raises(head.HeadMotionCancelled):
+        asyncio.run(driver.execute([((0, 10), 0)], 25, driver.cancelled))
+    timed_session.acquire_control.assert_not_awaited()
+
+
 def test_shutdown_cancels_and_joins_head_worker():
     driver = enabled_driver()
     driver.stop()  # idle
@@ -982,6 +1024,19 @@ def test_shutdown_cancels_and_joins_head_worker():
         worker.join(timeout=1)
 
 
+def test_shutdown_join_uses_remaining_time_after_other_cards_stop(monkeypatch):
+    clock = Mock()
+    clock.monotonic.return_value = 10
+    monkeypatch.setattr(head, "time", clock)
+    driver = enabled_driver()
+    worker = driver.worker = Mock(spec=threading.Thread)
+    worker.is_alive.return_value = False
+    driver.begin_shutdown()
+    clock.monotonic.return_value += 8
+    driver.stop()
+    worker.join.assert_called_once_with(timeout=head.SHUTDOWN_WAIT_S - 8)
+
+
 def test_shutdown_reports_stuck_head_worker_and_continues_cleanup(capsys):
     driver = enabled_driver()
     driver.cancelled = threading.Event()
@@ -992,7 +1047,10 @@ def test_shutdown_reports_stuck_head_worker_and_continues_cleanup(capsys):
     DriverBundle([other, driver]).stop_all()
 
     assert driver.cancelled.is_set()
-    worker.join.assert_called_once_with(timeout=5.0)
+    timeout = worker.join.call_args.kwargs["timeout"]
+    service = Path(head.__file__).parent / "deploy" / "service.yml"
+    grace = yaml.safe_load(service.read_text(encoding="utf-8"))["rokae-helios"]["stop_grace_period"]
+    assert head.CLEANUP_RESERVE_S <= timeout < int(grace.removesuffix("s"))
     assert driver.worker is worker
     output = capsys.readouterr().out
     assert "HeliosHead stop failed" in output and "iNex HMI" in output

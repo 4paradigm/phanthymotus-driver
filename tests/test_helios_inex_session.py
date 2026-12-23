@@ -133,6 +133,16 @@ def test_send_timeout_cleans_up_the_writer(session):
     session.socket.receive_json.assert_not_called()
 
 
+@pytest.mark.parametrize("broadcast", [{"owner_name": "HMI"}, {"held": True}, {"mine": True}])
+def test_control_broadcast_without_explicit_loss_keeps_lease(session, broadcast):
+    session.socket.receive_json.side_effect = [
+        {"method": "session/control", "params": broadcast},
+        {"id": 1, "result": {"mine": True}},
+    ]
+    asyncio.run(session.renew_lease())
+    assert session.owned and not session.pending
+
+
 def test_takeover_blocks_halt_and_release(session):
     session.socket.receive_json.return_value = {"method": "session/control", "params": {"mine": False}}
     with pytest.raises(RuntimeError):

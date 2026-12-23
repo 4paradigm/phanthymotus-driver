@@ -102,5 +102,7 @@ rokae-helios:
       max-file: "3"
   # Shutdown confirms the arm is standing still: halt, up to 4 s of feedback
   # polling, then cancel and a queue check, each RPC capped at 6 s.
-  stop_grace_period: 30s
+  # Head cancellation starts before plugin teardown. Allow its 44 s worker
+  # deadline plus time for the remaining Driver shutdown work.
+  stop_grace_period: 60s
   restart: always
