@@ -565,3 +565,91 @@ def test_event_driven_dispatch_preserves_50hz_stream(monkeypatch):
         assert servo.info()['applied'] == total
     finally:
         servo.close()
+
+
+def test_binary_udp_fast_bridge_and_velocity_feedforward_100hz(monkeypatch):
+    """100 Hz ArmServo uses loopback binary UDP fast bridge with velocity feedforward when alive."""
+    import socket
+    from arm_fast_client import ArmFastBridgeClient, decode_sensor_packet, encode_cmd_packet
+    from host.arm_fast_bridge import decode_cmd_packet, encode_sensor_packet
+
+    # 1. Packet codec round-trip + NaN rejection
+    pkt = encode_cmd_packet(7, [1.5] * 14, vel_deg_s=[10.0] * 14, stamp_ns=123456)
+    seq, ts, pos, vel = decode_cmd_packet(pkt)
+    assert seq == 7 and ts == 123456
+    assert pos == pytest.approx([1.5] * 14)
+    assert vel == pytest.approx([10.0] * 14)
+    with pytest.raises(ValueError):
+        encode_cmd_packet(1, [float('nan')] * 14)
+
+    spkt = encode_sensor_packet(999, [0.1] * 20, [0.2] * 20)
+    sts, sq, sv = decode_sensor_packet(spkt)
+    assert sts == 999 and sq[4] == pytest.approx(0.1) and sv[4] == pytest.approx(0.2)
+
+    # 2. End-to-end loopback UDP fast bridge with 100 Hz ArmServo
+    _String = _install_std_msgs(monkeypatch)
+    cmd_rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    cmd_rx.bind(('127.0.0.1', 0))
+    cmd_rx.settimeout(1.0)
+    cmd_port = cmd_rx.getsockname()[1]
+
+    # Pick an ephemeral free port for sensor RX
+    tmp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    tmp_sock.bind(('127.0.0.1', 0))
+    sen_port = tmp_sock.getsockname()[1]
+    tmp_sock.close()
+
+    bundle = _FakeBundle(verified_bounds=True)
+    node = _FakeNode()
+    servo = ArmServo(
+        bundle,
+        node,
+        config={
+            'expected_hz': 100.0,
+            'max_speed_rad_s': 2.0,
+            'fast_bridge': True,
+            'fast_bridge_cmd_port': cmd_port,
+            'fast_bridge_sensor_port': sen_port,
+        },
+    )
+    sen_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        # Before host bridge heartbeat arrives, transport falls back to rosbridge
+        assert servo.info()['transport'] == 'rosbridge'
+        # Push a binary KSEN sensor packet to wake fast bridge
+        sen_tx.sendto(encode_sensor_packet(time.time_ns(), [0.0] * 20, [0.0] * 20), ('127.0.0.1', sen_port))
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and servo.info()['transport'] != 'udp_binary':
+            time.sleep(0.01)
+        assert servo.info()['transport'] == 'udp_binary'
+
+        assert servo.dispatch('start', {'input_topic': '/actucore/ik/cmd'})['state'] == 'ready'
+        # Send frame 1 and wait until applied, then send frame 2 15ms later to verify non-zero velocity feedforward
+        node.subscriptions[0].cb(_String(json.dumps(_cmd([0.01] * 14, seq=1))))
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and servo.info()['applied'] < 1:
+            time.sleep(0.005)
+        time.sleep(0.015)
+        node.subscriptions[0].cb(_String(json.dumps(_cmd([0.02] * 14, seq=2))))
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and servo.info()['applied'] < 2:
+            time.sleep(0.005)
+
+        received = []
+        t_end = time.monotonic() + 1.0
+        while time.monotonic() < t_end and len(received) < 2:
+            try:
+                data, _ = cmd_rx.recvfrom(512)
+                received.append(decode_cmd_packet(data))
+            except socket.timeout:
+                break
+        # Must have bypassed rosbridge completely (zero ros1.published) and sent binary UDP packets
+        assert bundle.ros1.published == []
+        assert len(received) == 2  # frame 1 + frame 2
+        # Frame 2 has non-zero clamped velocity feedforward in deg/s
+        assert received[1][3] is not None
+        assert received[1][3][0] > 0.0
+    finally:
+        servo.close()
+        cmd_rx.close()
+        sen_tx.close()

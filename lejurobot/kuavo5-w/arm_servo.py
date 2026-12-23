@@ -19,6 +19,7 @@ import threading
 import time
 
 from common.control import ControlSink, LatchedUrdfPublisher
+from arm_fast_client import ArmFastBridgeClient
 
 ARM_JOINT_NAMES = tuple(
     f'zarm_{side}{i}_joint' for side in ('l', 'r') for i in range(1, 8)
@@ -39,11 +40,13 @@ CARD_CONTROL_MODE = 3
 # - DEFAULT_MAX_SPEED_RAD_S (1.0 rad/s): conservative estimated cap (~57 deg/s, well below vendor joint peak);
 #   `max_delta_per_step = max_speed_rad_s / expected_hz` is derived directly from this cap.
 DEFAULT_EXPECTED_HZ = 50.0
-MAX_HZ = 50.0
+MAX_HZ = 100.0
 WATCHDOG_MS = 250
 MAX_OBS_AGE_MS = 300
 MAX_COMMAND_TTL_MS = 300
 DEFAULT_MAX_SPEED_RAD_S = 1.0
+BOUNDS_CACHE_TTL_S = 0.5
+VELOCITY_EMA_ALPHA = 0.6
 # Fallback bounds exposed in info() before runtime model discovery completes;
 # live motion in _apply() still requires verified sensors.joint_bounds('arm').
 _FALLBACK_LOWER = tuple([-math.pi] * DOF)
@@ -162,6 +165,19 @@ class ArmServo:
         self._session = 0
         self._command_session = 0
         self._active_command = None
+        self._bounds_verified_mono = 0.0
+        self._last_applied_rad: list[float] | None = None
+        self._last_applied_mono = 0.0
+        self._last_vel_rad_s: list[float] | None = None
+        use_fast_bridge = bool(cfg.get('fast_bridge', True)) and not dry_run
+        self._fast_bridge = (
+            ArmFastBridgeClient(
+                cmd_port=int(cfg.get('fast_bridge_cmd_port', 15751)),
+                sensor_port=int(cfg.get('fast_bridge_sensor_port', 15752)),
+            )
+            if use_fast_bridge
+            else None
+        )
 
     def tool(self) -> dict:
         return {
@@ -214,6 +230,10 @@ class ArmServo:
         return urdf if isinstance(urdf, str) and urdf.strip() else None
 
     def _measured_arm_rad(self) -> list[float] | None:
+        if self._fast_bridge is not None:
+            fast = self._fast_bridge.latest_arm_rad(max_age_s=MAX_OBS_AGE_MS / 1000.0)
+            if fast is not None:
+                return fast
         measured = self.bundle.sensors.joint_positions()
         end = ARM_JOINT_OFFSET + DOF
         if not measured or len(measured[0]) < end:
@@ -263,6 +283,7 @@ class ArmServo:
                 'input': self._topic,
                 'urdf_topic': self._urdf_topic,
                 'urdf_published': self._urdf_pub.published,
+                'transport': 'udp_binary' if (self._fast_bridge and self._fast_bridge.alive) else 'rosbridge',
                 'dry_run': self._dry_run,
                 'limits_verified': verified,
                 'control_interface': build_descriptor(
@@ -453,7 +474,9 @@ class ArmServo:
             return False
         return True
 
-    def _publish_arm_deg(self, deg_values: list[float]):
+    def _publish_arm_deg(self, deg_values: list[float], vel_deg_s: list[float] | None = None):
+        if self._fast_bridge is not None and self._fast_bridge.publish_arm_deg(deg_values, vel_deg_s=vel_deg_s):
+            return
         # Vendor `/kuavo_arm_traj` expects names ['joint1'..'joint14'] (same convention as device.py:559).
         self.bundle.ros1.publish(
             '/kuavo_arm_traj',
@@ -462,10 +485,34 @@ class ArmServo:
                 'header': {'seq': 0, 'stamp': {'secs': 0, 'nsecs': 0}, 'frame_id': ''},
                 'name': [f'joint{i}' for i in range(1, DOF + 1)],
                 'position': deg_values,
-                'velocity': [],
+                'velocity': vel_deg_s if vel_deg_s is not None else [],
                 'effort': [],
             },
         )
+
+    def _compute_vel_deg_s(self, rad_values: list[float], now_mono: float) -> list[float]:
+        """Compute EMA-smoothed joint velocity feedforward (deg/s), clamped to ±max_speed."""
+        if self._last_applied_rad is None or self._last_applied_mono <= 0.0:
+            self._last_applied_rad = list(rad_values)
+            self._last_applied_mono = now_mono
+            self._last_vel_rad_s = [0.0] * DOF
+            return [0.0] * DOF
+        dt = now_mono - self._last_applied_mono
+        if dt <= 1e-4 or dt > 0.25:
+            self._last_applied_rad = list(rad_values)
+            self._last_applied_mono = now_mono
+            self._last_vel_rad_s = [0.0] * DOF
+            return [0.0] * DOF
+        cap = self._max_speed
+        prev_v = self._last_vel_rad_s or [0.0] * DOF
+        vel_rad = []
+        for cur, prev, pv in zip(rad_values, self._last_applied_rad, prev_v):
+            raw_v = max(-cap, min(cap, (cur - prev) / dt))
+            vel_rad.append(VELOCITY_EMA_ALPHA * raw_v + (1.0 - VELOCITY_EMA_ALPHA) * pv)
+        self._last_applied_rad = list(rad_values)
+        self._last_applied_mono = now_mono
+        self._last_vel_rad_s = vel_rad
+        return [math.degrees(v) for v in vel_rad]
 
     def _hold_current_pose(self):
         # Let stale/unavailable sensor reads propagate so preempt() marks motion_send_uncertain
@@ -474,24 +521,35 @@ class ArmServo:
         if measured is None:
             raise RuntimeError('missing measured arm joint_positions during hold')
         deg_values = [math.degrees(v) for v in measured]
-        self._publish_arm_deg(deg_values)
+        self._last_applied_rad = list(measured)
+        self._last_applied_mono = 0.0
+        self._last_vel_rad_s = [0.0] * DOF
+        self._publish_arm_deg(deg_values, vel_deg_s=[0.0] * DOF)
         if self._sink is not None:
             try:
                 self._sink.rebase(measured)
             except ValueError:
                 pass
 
+    def _ensure_bounds_verified(self, now_mono: float) -> None:
+        """Re-confirm runtime arm bounds periodically without locking sensors at 100 Hz."""
+        if (now_mono - self._bounds_verified_mono) >= BOUNDS_CACHE_TTL_S or self._bounds_verified_mono <= 0.0:
+            self.bundle.sensors.joint_bounds('arm')
+            self._bounds_verified_mono = now_mono
+
     def _apply(self, values, _gripper=None):
         if len(values) != DOF:
             raise ValueError(f'arm_servo expects {DOF} values, got {len(values)}')
-        deg_values = [math.degrees(float(v)) for v in values]
+        rad_values = [float(v) for v in values]
+        deg_values = [math.degrees(v) for v in rad_values]
         if self._dry_run:
             with self._lock:
                 self._applied += 1
             return
 
+        now_mono = time.monotonic()
         # Re-confirm runtime arm bounds remain verified (hard-limit enforcement itself lives in ControlSink).
-        self.bundle.sensors.joint_bounds('arm')
+        self._ensure_bounds_verified(now_mono)
 
         if self._lease is None:
             self.bundle.state.require_motion((CARD_CONTROL_MODE,))
@@ -505,13 +563,16 @@ class ArmServo:
                 'arms',
                 self.PREFIX,
                 (CARD_CONTROL_MODE,),
-                lambda: self._publish_arm_deg(hold_deg),
+                lambda: self._publish_arm_deg(hold_deg, vel_deg_s=[0.0] * DOF),
                 self._current,
                 request_epoch=self._epoch,
                 notify=False,
             )
             with self._lock:
                 self._lease = lease
+                self._last_applied_rad = list(measured)
+                self._last_applied_mono = 0.0
+                self._last_vel_rad_s = [0.0] * DOF
 
         with self._lock:
             self._current()
@@ -524,7 +585,8 @@ class ArmServo:
                 raise InterruptedError('arm servo ownership was cancelled')
             if self.bundle.ros1.connection != (True, generation):
                 raise ConnectionError('connection changed during arm servo')
-            self._publish_arm_deg(deg_values)
+            vel_deg_s = self._compute_vel_deg_s(rad_values, time.monotonic())
+            self._publish_arm_deg(deg_values, vel_deg_s=vel_deg_s)
             self._applied += 1
 
     def _hold(self):
@@ -564,6 +626,8 @@ class ArmServo:
         self._closed.set()
         self._wakeup.set()
         self.preempt()
+        if self._fast_bridge is not None:
+            self._fast_bridge.close()
         sub = None
         with self._lock:
             sub = self._subscription

@@ -297,8 +297,10 @@ class KuavoSensors:
                     self._data.pop('joints', None)
                     self._seen.pop('joints', None)
                 if self._raw_topic != topic or self._raw_generation != generation:
+                    # Throttle raw 500 Hz sensor stream to 100 Hz on rosbridge to avoid saturating Tornado JSON CPU.
                     self.ros1.subscribe(topic, 'kuavo_msgs/sensorsData',
-                        lambda msg, source=topic, session=generation: self._on_raw(msg, source, session))
+                        lambda msg, source=topic, session=generation: self._on_raw(msg, source, session),
+                        throttle_ms=10)
                 self._raw_topic = topic
                 self._raw_generation = generation
                 self._profile = params
