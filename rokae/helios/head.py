@@ -238,7 +238,7 @@ class InexHeadSession(InexSocketSession):
             raise RuntimeError("Head is not powered")
         profile = system.get("profile")
         if type(profile) is not int or profile != JOINT_POSITION_PROFILE:
-            raise RuntimeError("iNex 当前未处于关节位置控制模式")
+            raise RuntimeError("iNex 当前未处于关节位置控制模式或未报告 profile，请在 HMI 核对关节位置控制模式")
         allowed_states = ((CONTROLLER_READY, CONTROLLER_RUNNING) if require_power
                           else (CONTROLLER_IDLE, CONTROLLER_READY, CONTROLLER_RUNNING))
         state = system.get("state")

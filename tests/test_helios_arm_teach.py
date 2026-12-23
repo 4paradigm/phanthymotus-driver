@@ -55,7 +55,7 @@ class Wire:
         if method == "session/acquire":
             self.owned = robot.owner
             result = {"mine": self.owned}
-        elif method in ("session/status", "session/heartbeat"):
+        elif method == "session/status":
             result = {"mine": self.owned}
         elif method == "robot/get_soft_limits":
             result.update(n=7, q_min_deg=[-robot.limits] * 7, q_max_deg=[robot.limits] * 7)

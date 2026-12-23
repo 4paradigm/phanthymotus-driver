@@ -149,13 +149,16 @@ class InexSocketSession:
         if status.get("mine") is not True:
             self.control_transferred()
 
-    async def renew_lease(self, *, verify=False):
+    async def renew_lease(self, *, allow_status_only=False):
         reply = await self.rpc("session/heartbeat", {})
         if reply.get("mine") is False:
             self.control_transferred()
         if reply.get("ok", True) is not True:
             raise RuntimeError("iNex 控制权续期失败")
-        if verify or ("mine" not in reply and reply.get("ok") is True):
+        # Teaching firmware may acknowledge heartbeat with status=0 only.
+        # Confirm ownership explicitly before resuming playback in that case.
+        if "mine" not in reply and (reply.get("ok") is True or
+                                    (allow_status_only and reply.get("status") == 0)):
             await self.confirm_lease()
         elif reply.get("mine") is not True:
             raise RuntimeError("无法确认 iNex 控制权")

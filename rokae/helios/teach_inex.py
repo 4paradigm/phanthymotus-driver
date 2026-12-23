@@ -137,7 +137,7 @@ class TeachSession(InexSocketSession):
         await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": value})
 
     async def refresh(self):
-        await self.renew_lease()
+        await self.renew_lease(allow_status_only=True)
         await self.wait_for(set(TOPICS), since=time.monotonic(), timeout=1.5)
 
     @asynccontextmanager

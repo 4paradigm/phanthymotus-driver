@@ -147,6 +147,28 @@ def test_release_and_status_use_the_shared_deadlines(monkeypatch, session):
     assert not client.owned and not client.pending
 
 
+@pytest.mark.parametrize("ownership", [{"mine": True}, {"mine": False}, {}, {"mine": 1}])
+def test_teach_status_only_heartbeat_requires_confirmed_ownership(ownership):
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(side_effect=[
+        {"id": 1, "result": {"status": 0}}, {"id": 2, "result": ownership},
+    ]))
+    client = TeachSession(socket, "left")
+    client.owned = True
+    client.wait_for = AsyncMock()
+    if ownership.get("mine") is True:
+        asyncio.run(client.refresh())
+        client.wait_for.assert_awaited_once()
+        assert client.owned
+    else:
+        with pytest.raises(RuntimeError, match="操控权已转移"):
+            asyncio.run(client.refresh())
+        client.wait_for.assert_not_awaited()
+        assert not client.owned
+    assert [call.args[0]["method"] for call in socket.send_json.await_args_list] == [
+        "session/heartbeat", "session/status",
+    ]
+
+
 def test_halt_does_not_queue_a_heartbeat_before_its_reply():
     socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(return_value={"id": 1, "result": {"status": 0}}))
     client = InexHeadSession(socket, threading.Event())
