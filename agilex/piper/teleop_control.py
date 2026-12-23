@@ -18,7 +18,7 @@ import numpy as np
 
 from agilex.piper.teleop_kinematics import (
     SINGULARITY_SIGMA_MIN, TIP_OFFSET_Z_M, _PiperKinematics, _mat_to_rpy_deg,
-    _soft_bounds_rad, workspace_margins, workspace_violation,
+    _soft_bounds_rad, path_reference, workspace_margins, workspace_violation,
 )
 from common import teleop_contract as contract
 from common.vendor_runtime import action_schema, tool
@@ -300,6 +300,8 @@ class TeleopControl:
     def get_tool(self):
         schema = action_schema({
             'start': (['input_topic'], 'Bind PR #937 gamepad (dry-run preview only; never opens CAN)'),
+            'exit_teaching_and_hold': (['workspace_clear', 'take_control'],
+                'Exit stopped teaching and hold the measured pose. Requires a stationary, enabled arm. Does not arm teleop.'),
             'arm': (['workspace_clear', 'take_control'], 'Enable guarded real-arm CAN teleoperation on shared PiperRuntime'),
             'disarm': ([], 'Stop hardware teleoperation and submit measured-pose hold'),
             'info': ([], 'Read joints, Cartesian pose, guards, hardware state, gripper, and input health'),
@@ -308,13 +310,14 @@ class TeleopControl:
         }, {
             'input_topic': {'type': 'string', 'description': 'Connected gamepad topic'},
             'workspace_clear': {'type': 'boolean', 'enum': [False, True], 'default': False,
-                                'description': 'Confirm the physical workspace is clear before arming'},
+                                'description': 'Confirm the physical workspace is clear'},
             'take_control': {'type': 'boolean', 'enum': [False, True], 'default': False,
                              'description': 'Confirm exclusive operator control of the arm'},
         })
         schema.update({
             'additionalProperties': False,
             'x-resource': 'arm',
+            'x-manual-execution': True,
             'x-is-dangerous': True,
             'x-hooks': {h: {'action': 'disarm'} for h in ('on_interrupt_motion', 'on_interrupt_all')},
         })
@@ -358,6 +361,58 @@ class TeleopControl:
         if self.runtime.driver is not None:
             self.runtime.driver._check_cancelled()
 
+    def _require_released_input(self):
+        if self.node is not None and (
+                self.input_state != 'ready' or self.stamp is None
+                or not 0 <= monotonic_ns() - self.stamp <= MAX_AGE
+                or self.prev_buttons['l1'] or self.prev_buttons['r1']):
+            raise RuntimeError('Release both deadman buttons and wait for fresh input first.')
+
+    def _exit_teaching(self, args):
+        from agilex.piper.intent_teaching import exit_teaching_and_hold
+        from agilex.piper.runtime import confirm
+
+        confirm(args, 'workspace_clear')
+        confirm(args, 'take_control')
+        with self._hw_lifecycle, self.lock:
+            if self.runtime is None or self._hw_state != 'disarmed':
+                raise RuntimeError('Teaching exit requires a disarmed hardware runtime.')
+            self._require_released_input()
+            self.runtime.require_motion_permission()
+            self._hw_cancel.clear()
+            self._hw_state = 'exiting_teaching'
+
+        switching = False
+
+        def check_exit():
+            self._check_hw_active()
+            with self.lock:
+                self._require_released_input()
+
+        def on_switch():
+            nonlocal switching
+            check_exit()
+            switching = True
+
+        try:
+            with self.runtime.operation(NAME, 'exit_teaching_and_hold'):
+                self._check_hw_active()
+                driver = self.runtime.connected(cancel_event=self.runtime.cancel)
+                result = exit_teaching_and_hold(driver, on_switch=on_switch, require_permission=check_exit)
+                check_exit()
+                with self.lock:
+                    self._hw_state = 'disarmed'
+                    self._hw_reason = None
+                return {**result, 'state': 'completed', 'hardware_state': 'disarmed'}
+        except BaseException as exc:
+            with self.lock:
+                self._hw_state = 'stop_unconfirmed' if switching else 'disarmed'
+                self._hw_reason = str(exc)
+                if switching:
+                    self._hw_hold_error = str(exc)
+                    self._hw_hold_submitted = False
+            raise
+
     def _arm(self, args):
         from agilex.piper.runtime import confirm
         confirm(args, 'workspace_clear')
@@ -368,6 +423,8 @@ class TeleopControl:
             with self.lock:
                 if self._hw_state == 'stop_unconfirmed':
                     raise RuntimeError('Previous hardware stop was unconfirmed; inspect the robot and call stop first.')
+                if self._hw_state == 'exiting_teaching':
+                    raise RuntimeError('Teaching exit is still in progress.')
                 if not self.topic:
                     raise RuntimeError('Connect and start a gamepad input_topic before arming.')
                 if self._hw_thread is not None and self._hw_thread.is_alive():
@@ -492,12 +549,17 @@ class TeleopControl:
                     epoch = self._release_epoch
                     if needs_release_hold and epoch != submitted_epoch:
                         card_state = 'ready'  # even a short release between ticks requires a hold
+                    target_twist = self._hw_target_twist
+                    # Preserve the last movement through prolonged neutral input.
+                    if (self._trace and card_state != 'preview' and self._trace[-1]['input_state'] != 'preview'
+                            and self._trace[-1]['previous_target_deg'] is None):
+                        self._trace.pop()
                     self._trace.append({
                         'monotonic_s': tick_start, 'measured_deg': tuple(measured.joints_deg),
                         'previous_target_deg': last_target, 'input_state': card_state,
-                        'previous_guards': tuple(self.guards), 'limited_joints': tuple(self.limited_joints),
+                        'requested_twist': target_twist, 'previous_guards': tuple(self.guards),
+                        'limited_joints': tuple(self.limited_joints),
                     })
-                    target_twist = self._hw_target_twist
                     pending_grip = self._hw_pending_gripper
                     self._hw_pending_gripper = None
 
@@ -543,7 +605,10 @@ class TeleopControl:
                             lo_rad, hi_rad,
                             **self.workspace,
                         )
-                        q_deg = [float(v) for v in np.degrees(q_next)]
+                        # Scale the joint vector together before enforcing the SDK grid.
+                        delta = np.degrees(q_next) - last_target
+                        scale = max(1., np.max(np.abs(delta)) / self.max_hw_step_deg)
+                        q_deg = last_target + delta / scale
                         clamped = tuple(
                             _bounded_target(q, prev, m, low, high, self.max_hw_step_deg, self.max_lead_deg)
                             for q, prev, m, low, high in zip(q_deg, last_target, measured.joints_deg, hard_lo, hard_hi)
@@ -553,14 +618,25 @@ class TeleopControl:
                         before, before_rot, _ = self._kin.fk_and_jacobian(np.radians(last_target))
                         violation = workspace_violation(workspace_margins(before, **self.workspace),
                                                         workspace_margins(pos, **self.workspace))
+                        if not violation and not any(applied) and clamped != last_target:
+                            violation = 'path_guard'
+                        if not violation and any(applied) and any(slewed[:3]):
+                            projected = path_reference(before, pos, self._target_pos, slewed[:3], period)
+                            if projected is None:
+                                violation = 'path_guard'
+                            else:
+                                tgt_pos = projected
                         if violation:
                             if violation not in guards:
                                 guards.append(violation)
                             clamped = last_target
                             pos, rot = before, before_rot
                             applied = (0.0,) * 6
-                        if violation or any(abs(c - q) > 1e-3 for c, q in zip(clamped, q_deg)):
-                            tgt_pos, tgt_rot = pos.copy(), rot.copy()
+                            tgt_pos, tgt_rot = self._target_pos.copy(), rot.copy()
+                        elif scale > 1 or any(abs(c - q) > 1e-3 for c, q in zip(clamped, q_deg)):
+                            tgt_rot = rot.copy()
+                            if not any(slewed[:3]):
+                                tgt_pos = pos.copy()
                         self._target_pos, self._target_rot = tgt_pos, tgt_rot
                         self.twist = applied
                         self.guards = guards
@@ -587,7 +663,8 @@ class TeleopControl:
                                 self._record_event(
                                     'stream',
                                     f'frames={self._hw_applied} joints={[round(v, 1) for v in measured.joints_deg]} '
-                                    f'pose={[round(v, 1) for v in self.pose[:3]]} '
+                                    f'target_pose_mm={[round(v, 1) for v in self.pose[:3]]} '
+                                    f'requested_twist={[round(v, 4) for v in target_twist]} '
                                     f'err={self._hw_tracking_err_deg:.2f}deg max_err={self._hw_max_tracking_err_deg:.2f}deg '
                                     f'guards={guards}',
                                 )
@@ -657,6 +734,8 @@ class TeleopControl:
             was_unconfirmed = self._hw_state == 'stop_unconfirmed'
         self.disarm()
         with self.lock:
+            if self._hw_state == 'exiting_teaching':
+                raise RuntimeError('Teaching exit cancellation pending; check status before retrying.')
             if self._hw_thread is not None and self._hw_thread.is_alive():
                 raise RuntimeError('Teleop worker is still stopping; stop not confirmed.')
             node, self.node = self.node, None
@@ -672,6 +751,8 @@ class TeleopControl:
 
     def _block(self, reason, *, error=None):
         prev_state = self.input_state
+        if self._hw_state == 'exiting_teaching':
+            self._hw_cancel.set()
         if prev_state == 'preview':
             self._release_epoch += 1
         self._hw_pending_gripper = None
@@ -731,6 +812,8 @@ class TeleopControl:
             if curr_buttons['ps']:
                 return self._block('ps_stop')
             held = self._deadman_held(frame)
+            if self._hw_state == 'exiting_teaching' and (frame['active'] or curr_buttons['l1'] or curr_buttons['r1']):
+                return self._block('release_required')
             if not held:
                 if self.input_state == 'preview':
                     self._release_epoch += 1
@@ -791,16 +874,15 @@ class TeleopControl:
                 self._lo_rad, self._hi_rad,
                 **self.workspace,
             )
-            if self.workspace['r_max_m'] is None:
-                self._preview_path = None
-                if dt > 0 and any(slewed[:3]):
-                    self._preview_path = {
-                        'request_m_s': list(slewed[:3]),
-                        'velocity_m_s': ((pos - self._preview_tip) / dt).round(5).tolist(),
-                        'reference_mm': (tgt_pos * 1000).round(3).tolist(),
-                        'cross_track_mm': round(float(np.linalg.norm(pos - tgt_pos)) * 1000, 3),
-                    }
-                self._preview_tip = pos.copy()
+            self._preview_path = None
+            if dt > 0 and any(slewed[:3]):
+                self._preview_path = {
+                    'request_m_s': list(slewed[:3]),
+                    'velocity_m_s': ((pos - self._preview_tip) / dt).round(5).tolist(),
+                    'reference_mm': (tgt_pos * 1000).round(3).tolist(),
+                    'cross_track_mm': round(float(np.linalg.norm(pos - tgt_pos)) * 1000, 3),
+                }
+            self._preview_tip = pos.copy()
             self._target_pos, self._target_rot = tgt_pos, tgt_rot
             self.twist = applied
             self.guards = guards
@@ -848,7 +930,7 @@ class TeleopControl:
             age = None if self.stamp is None else monotonic_ns() - self.stamp
             stale = age is not None and age > MAX_AGE and self.node is not None
             input_state = 'stale' if stale else self.input_state
-            hw_live = self._hw_state in ('arming', 'armed', 'streaming', 'disarming')
+            hw_live = self._hw_state in ('exiting_teaching', 'arming', 'armed', 'streaming', 'disarming')
             return {
                 'state': 'ready' if self.node is not None else 'idle',
                 'input_state': input_state,
@@ -891,6 +973,7 @@ class TeleopControl:
     def dispatch(self, action, args):
         allowed = {
             'start': {'input_topic'},
+            'exit_teaching_and_hold': {'workspace_clear', 'take_control'},
             'arm': {'workspace_clear', 'take_control'},
             'disarm': set(),
             'info': set(),
@@ -912,6 +995,8 @@ class TeleopControl:
             with self.lock:
                 return {'state': 'idle', 'input_state': 'idle', 'dry_run': True,
                         'hardware_state': self._hw_state, 'hold_error': self._hw_hold_error}
+        if action == 'exit_teaching_and_hold':
+            return self._exit_teaching(args)
         if action == 'arm':
             return self._arm(args)
         if action == 'disarm':

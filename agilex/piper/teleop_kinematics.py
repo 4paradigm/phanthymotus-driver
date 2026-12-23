@@ -5,7 +5,7 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
-PREVIEW_CROSS_TRACK_M = 0.0005
+CROSS_TRACK_M = 0.0005
 SINGULARITY_SIGMA_MIN = 0.035
 DAMPING = 0.025              # Base DLS damping; increases adaptively near singularities
 MAX_STEP_RAD = 0.05          # Direction-preserving per-step joint clamp (~2.86 deg)
@@ -56,6 +56,20 @@ def _mat_to_rpy_deg(rot):
         roll = 0.0
         yaw = math.atan2(-float(rot[0, 1]), float(rot[1, 1]))
     return [math.degrees(roll), math.degrees(pitch), math.degrees(yaw)]
+
+
+def path_reference(start, tip, reference, velocity, dt):
+    """Project onto the requested line, never onto the previous off-line tip."""
+    speed = np.linalg.norm(velocity)
+    direction = np.asarray(velocity) / speed
+    delta = tip - start
+    travel = float(delta @ direction)
+    projected = reference + direction * ((tip - reference) @ direction)
+    if (0 < travel <= speed * dt + 1e-5
+            and np.linalg.norm(delta - travel * direction) <= .25 * travel
+            and np.linalg.norm(tip - projected) <= CROSS_TRACK_M):
+        return projected
+    return None
 
 
 def workspace_margins(pos, *, z_min_m, r_min_m, r_max_m, base_top_m=None):
@@ -189,11 +203,11 @@ class _PiperKinematics:
         sigma_min = float(np.linalg.svd(jac, compute_uv=False)[-1])
         velocity = np.asarray(twist[:3], dtype=float)
         speed = np.linalg.norm(velocity)
-        if r_max_m is not None or not speed or dt <= 0:
+        if not speed or dt <= 0:
             return self._step(q_rad, target_pos, target_rot, twist, dt, lo_rad, hi_rad,
                               pos, rot, jac, sigma_min, workspace)
 
-        # Simulator only. Preserve the lateral reference across retries and blocked
+        # Preserve the lateral reference across retries and blocked
         # ticks, but don't accumulate unachievable travel along the command.
         direction = velocity / speed
         reference = target_pos + direction * ((pos - target_pos) @ direction)
@@ -201,12 +215,8 @@ class _PiperKinematics:
             result = self._step(q_rad, reference, target_rot, twist, dt * scale, lo_rad, hi_rad,
                                 pos, rot, jac, sigma_min, workspace)
             q, tip, rotation, _, goal_rot, applied, guards, limited, _ = result
-            delta = tip - pos
-            travel = float(delta @ direction)
-            projected = reference + travel * direction
-            sideways = np.linalg.norm(delta - travel * direction)
-            if (0 < travel <= speed * dt * scale + 1e-5 and sideways <= .25 * travel
-                    and np.linalg.norm(tip - projected) <= PREVIEW_CROSS_TRACK_M):
+            projected = path_reference(pos, tip, reference, velocity, dt * scale)
+            if projected is not None:
                 return (q, tip, rotation, projected, goal_rot, tuple(x * scale for x in applied),
                         guards, limited, sigma_min)
             if not any(applied) and any(g in workspace_margins(pos, **workspace) for g in guards):
@@ -232,8 +242,8 @@ class _PiperKinematics:
         next_tgt_pos = target_pos + np.asarray(guarded_twist[:3], dtype=float) * dt
         next_tgt_rot = _exp_so3(np.asarray(guarded_twist[3:], dtype=float) * dt) @ target_rot
 
-        linear_preview = workspace['r_max_m'] is None and any(guarded_twist[:3]) and not any(guarded_twist[3:])
-        q_cur, limited = self._solve(q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, linear_preview)
+        pure_translation = any(guarded_twist[:3]) and not any(guarded_twist[3:])
+        q_cur, limited = self._solve(q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, pure_translation)
         new_pos, new_rot, _ = self.fk_and_jacobian(q_cur)
         if limited:
             guards.append('joint_limit_guard')
@@ -241,9 +251,8 @@ class _PiperKinematics:
                 # Retry once at half speed from the current pose, without accumulated error.
                 v = np.asarray(guarded_twist[:3]) * (dt / 2)
                 w = np.asarray(guarded_twist[3:]) * (dt / 2)
-                retry_origin = target_pos if workspace['r_max_m'] is None else pos
-                next_tgt_pos, next_tgt_rot = retry_origin + v, _exp_so3(w) @ rot
-                q_cur, retry_limits = self._solve(q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, linear_preview)
+                next_tgt_pos, next_tgt_rot = target_pos + v, _exp_so3(w) @ rot
+                q_cur, retry_limits = self._solve(q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, pure_translation)
                 limited = sorted(set(limited).union(retry_limits))
                 new_pos, new_rot, _ = self.fk_and_jacobian(q_cur)
                 if (np.linalg.norm(next_tgt_pos - new_pos) > MAX_CONSTRAINED_POS_ERR_M
@@ -275,17 +284,16 @@ class _PiperKinematics:
                             and np.dot(p - pos, guarded_twist[:3]) >= 0):
                         return candidate, p, r, p.copy(), r.copy(), guarded_twist, guards, limited, sigma_min
             return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, guards, limited, sigma_min
-        # Without a site reach sphere the IK target can run beyond the physical arm.
         # Discard unsatisfied motion instead of accumulating it through a reversal.
-        if workspace['r_max_m'] is None and np.linalg.norm(next_tgt_pos - new_pos) > MAX_CONSTRAINED_POS_ERR_M:
+        if np.linalg.norm(next_tgt_pos - new_pos) > MAX_CONSTRAINED_POS_ERR_M:
             guards.append('ik_residual')
             return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, guards, limited, sigma_min
         return q_cur, new_pos, new_rot, next_tgt_pos, next_tgt_rot, guarded_twist, guards, limited, sigma_min
 
-    def _solve(self, q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, linear_preview):
-        # Tighten position tracking only for pure translation in the local simulator.
+    def _solve(self, q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, pure_translation):
+        # Tighten position tracking for pure translation.
         # Keep the existing damped solve and all joint bounds.
-        tolerance = 1e-8 if linear_preview else 1e-4
+        tolerance = 1e-8 if pure_translation else 1e-4
         q_cur = q_rad.copy()
         limited_set = set()
         for _ in range(3):
@@ -308,7 +316,7 @@ class _PiperKinematics:
                 else:
                     j_w = j_sub
                     e_w = err
-                if linear_preview:
+                if pure_translation:
                     j_w = j_w.copy()
                     e_w = e_w.copy()
                     j_w[:3] *= 10

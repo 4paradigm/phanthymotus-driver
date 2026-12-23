@@ -15,6 +15,11 @@ default; set `0.0` for the Joint 6 flange):
 - `Circle` / `Square` / `Cross`: open / close / toggle gripper; `Triangle`: toggle boost
 - `PS`: request a software stop (`ps_stop`); not a physical emergency stop.
 
+If teaching is stopped but still owns the arm, use the separate manual
+`teleop_control.exit_teaching_and_hold` action before arming. Both physical
+confirmations and deployment motion permission are required. It does not home,
+enable motors, or start teleoperation. See [teaching exit](TEACHING_EXIT.md).
+
 Explicit `arm(workspace_clear=true, take_control=true)` engages guarded 20 Hz
 CAN joint streaming on the shared `PiperRuntime` (same CAN handle, `operation`
 mutex, `motion_enabled` permission gate, `checked_state(ready=True)`, and
@@ -29,7 +34,8 @@ floor and reach margins (mm), and minimum Jacobian singular value. Negative
 means beyond that software boundary, not necessarily a physical collision.
 Check the source: preview or last loop feedback (age since local loop sample,
 not encoder time). `trace` retains up to 40 feedback samples with previous
-targets and guards in memory until the next arm request; no disk logging.
+targets, requested twists and guards until the next arm request. Repeated
+idle samples are coalesced; the trace is not a fixed-duration recording.
 `hardware_gripper_enabled` defaults to `false` so initial real-arm trials stay
 six-axis only. Pending gripper inputs are discarded on release. Input faults
 during control are latched across incoming frames. Joint and gripper submissions
@@ -64,7 +70,11 @@ Defaults are compatibility guards, not measurements of a particular workstation.
 
 The solver projects predicted boundary crossings, retries a translation-error
 rejection once at half rate, and checks modeled tip margins after IK and after
-hardware command rounding. An already negative margin may not get worse.
+hardware command rounding. Preview and hardware share the direction and
+0.5 mm modeled cross-track checks regardless of the reach sphere. Hardware scales
+the joint step as a vector before checking individual lead limits and rounding.
+A rejected translation reports `path_guard`; this is not a guarantee of physical
+TCP accuracy. An already negative workspace margin may not get worse.
 These are discrete target checks only: no swept-volume, other-arm, cable,
 person or full-tool collision detection. Verify installation, tool geometry,
 lag and stopping behavior under supervision before real use.
@@ -84,7 +94,6 @@ motor state, faults, capabilities and actual task outcomes.
 | Reset | Configured `intent_control.reset_joints_deg`; otherwise the official six-zero target; joint trajectory, gripper unchanged |
 | Set gripper | `set_gripper_opening`, `width_mm`, effective SDK/deployment bounds, normally 0–70 mm, default 20 mm adjusted to bounds |
 | Read feedback | `read_feedback`, no inputs. Returns measured opening (mm), signed torque (N·m), enable state, fault code, timestamp and sample age (ms). Missing, stale or future-dated feedback returns `unavailable`. |
-| Exit teaching and hold | Switch from stopped teaching to CAN and hold measured joints; no homing or teleop arming. Requires motion permission. See [requirements and verification](TEACHING_EXIT.md). |
 | Stop | Cancel current preparation/movement and attempt a measured hold; retain motor torque |
 | Get status | Passive actual feedback and per-action task/completion-delivery records |
 

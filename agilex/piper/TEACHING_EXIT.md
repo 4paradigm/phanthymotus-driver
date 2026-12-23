@@ -1,11 +1,12 @@
 # Exit teaching and hold
 
-`arm_control` now exposes `exit_teaching_and_hold` with the English label
-**Exit teaching and hold**. It takes no parameters and participates in the same
-asynchronous task, completion, Stop and feedback lifecycle as Move. Unlike
-Move, it never follows the hold with a separate movement. It requires the
-existing deployment motion permission and does not grant it. Keep the workspace
-clear: switching modes can restore stiffness. It does not arm teleoperation.
+On the opt-in PiPER gamepad card, explicitly select
+`teleop_control.exit_teaching_and_hold` with `workspace_clear=true` and
+`take_control=true`. This synchronous operation shares the arm mutex and
+requires the existing deployment motion permission. It cannot grant permission.
+Keep the workspace clear: switching modes can restore stiffness. Release the
+gamepad before the request and keep it neutral if connected. No `arm_control`
+card is needed. Start, deadman and Arm never request this switch.
 
 The action requires fresh, finite, in-limit joint feedback, no fault, all six
 arm motors already enabled, and teaching recording/playback stopped. It queries
@@ -23,13 +24,13 @@ Completion requires fresh feedback newer than the command, CAN mode, all arm
 motors enabled, the controller's reached flag, and each joint within 0.5 degrees
 of the captured pose continuously for 0.5 seconds. The switch/hold deadline is
 5 seconds. Mode ownership loss, fault, stale feedback, changed enables or drift
-above 1 degree fails the task. Stop prevents further old targets and allows
-one best-effort hold at the latest measured pose only if CAN control remains
-healthy and enabled. It cannot undo an already transmitted mode change or
+above 1 degree fails the task. Disarm and Stop request cancellation. A failed switch attempt latches
+`stop_unconfirmed`; inspect the physical arm before clearing via Stop. It cannot undo an already transmitted mode change or
 guarantee a hold after feedback/control is lost. No failure falls back to reset.
 
 The completion result includes the firmware, measured/target angles and maximum
-observed drift. `info` and `get_status` expose actual task phase/results; accepting a task is not completion.
+observed drift. Wait for the action result and verify CAN feedback. Teleoperation remains
+disarmed and requires a separate explicit Arm request.
 
 ## Evidence and limits
 

@@ -351,6 +351,100 @@ def _make_hw_env(monkeypatch, extra_teleop=None, motion_enabled=True):
     )
 
 
+def test_teaching_exit_is_explicit_and_only_on_teleop(monkeypatch):
+    env = _make_hw_env(monkeypatch)
+    try:
+        action = 'exit_teaching_and_hold'
+        schemas = {tool['name']: tool['inputSchema'] for tool in env.bundle.get_all_tools()}
+        assert action not in schemas['arm_control']['x-action-params']
+        assert schemas[pad.NAME]['x-manual-execution']
+        assert schemas[pad.NAME]['x-action-params'][action]['params'] == ['workspace_clear', 'take_control']
+        args = dict(action=action, workspace_clear=True, take_control=True, input_topic='/teleop/gamepad')
+        env.sdk.mode = 'TEACHING_MODE(0x2)'
+        env.sdk.teach = 'STOP_RECORDING(0x2)'
+        target = env.sdk.raw
+        env.feed(False)
+        for key in ('workspace_clear', 'take_control'):
+            with pytest.raises(ValueError, match=key):
+                env.bundle.dispatch(pad.NAME, {**args, key: False})
+        env.feed(True)
+        with pytest.raises(RuntimeError, match='Release'):
+            env.bundle.dispatch(pad.NAME, args)
+        env.feed(False)
+        env.clock.return_value += pad.MAX_AGE + 1
+        with pytest.raises(RuntimeError, match='fresh'):
+            env.bundle.dispatch(pad.NAME, args)
+        env.feed(False)
+        env.runtime.motion_enabled = False
+        with pytest.raises(RuntimeError, match='disabled'):
+            env.bundle.dispatch(pad.NAME, args)
+        env.runtime.motion_enabled = True
+        env.sdk.teach = 'START_RECORDING(0x1)'
+        with pytest.raises(RuntimeError, match='Teaching'):
+            env.bundle.dispatch(pad.NAME, args)
+        assert env.sdk.calls == []
+        env.sdk.teach = 'STOP_RECORDING(0x2)'
+        result = env.bundle.dispatch(pad.NAME, args)
+        assert result['executed'] and result['control_mode'].startswith('CAN_CTRL')
+        assert result['hardware_state'] == 'disarmed'
+        assert {c[0] for c in env.sdk.calls} == {'firmware_query', 'mode', 'joints'}
+        assert all(c[1] == target for c in env.sdk.calls if c[0] == 'joints')
+        env.sdk.calls.clear()
+        assert not env.bundle.dispatch(pad.NAME, args)['executed']
+        assert env.sdk.calls == []
+    finally:
+        env.cleanup()
+
+
+def test_teaching_exit_cannot_ignore_disarm(monkeypatch):
+    env = _make_hw_env(monkeypatch)
+    try:
+        env.feed(False)
+        env.sdk.mode = 'TEACHING_MODE(0x2)'
+        env.sdk.teach = 'STOP_RECORDING(0x2)'
+        args = dict(action='exit_teaching_and_hold', workspace_clear=True, take_control=True)
+
+        def interrupt(*args):
+            env.card.disarm()
+
+        monkeypatch.setattr(env.sdk, 'MotionCtrl_2', interrupt)
+        with pytest.raises(RuntimeError, match='cancelled'):
+            env.bundle.dispatch(pad.NAME, args)
+        assert env.bundle.dispatch(pad.NAME, {'action': 'info'})['hardware_state'] == 'stop_unconfirmed'
+        assert not any(c[0] == 'joints' for c in env.sdk.calls)
+        with pytest.raises(RuntimeError, match='disarmed'):
+            env.bundle.dispatch(pad.NAME, args)
+    finally:
+        env.cleanup()
+
+
+@pytest.mark.parametrize('sign', [-1, 1])
+def test_xy_step_scaling_preserves_line_after_sdk_rounding(monkeypatch, sign):
+    import numpy as np
+
+    env = _make_hw_env(monkeypatch, dict(hardware_rate_hz=20, max_hardware_step_deg=.6,
+                                        linear_speed_m_s=.05))
+    try:
+        start = env.sdk.raw = (10300, 31400, -74100, -4500, 62800, 10100)
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, dict(action='arm', workspace_clear=True, take_control=True))
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        env.feed(True, {'lx': sign})
+        _wait_info(env, lambda s: s['applied_frames'] >= 12)
+        env.feed(False)
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        targets = [start] + [c[1] for c in env.sdk.calls if c[0] == 'joints']
+        assert np.max(np.abs(np.diff(targets, axis=0))) <= 600
+        tip = np.array([env.card._kin.fk_and_jacobian(np.radians(np.array(q) / 1000))[0] for q in targets])
+        delta = tip - tip[0]
+        assert -sign * delta[-1, 1] > .004
+        assert np.linalg.norm(delta[:, [0, 2]], axis=1).max() <= .0005
+        trace = env.bundle.dispatch(pad.NAME, {'action': 'trace'})['samples']
+        assert any(-sign * t['requested_twist'][1] > 0 for t in trace)
+    finally:
+        env.cleanup()
+
+
 def test_hardware_arm_requires_confirmations_permission_and_idle_gate(monkeypatch):
     env = _make_hw_env(monkeypatch, motion_enabled=False)
     try:
