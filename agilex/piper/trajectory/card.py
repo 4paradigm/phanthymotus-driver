@@ -19,7 +19,7 @@ def validate(s, binding):
     if s.get('connected') is not True:
         raise ValueError('driver_disconnected')
     if not binding or binding != s.get('can_interface'):
-        raise ValueError('right_interface_unverified')
+        raise ValueError('target_interface_unverified')
     stamp = s.get('feedback_time')
     if s.get('fresh') is not True or not numeric(stamp) or abs(time.time()-stamp) > .5:
         raise ValueError('stale_feedback')
@@ -72,7 +72,7 @@ def preview(q, bounds, **params):
                 raise ValueError('joint_limit')
             if abs(q[i]-previous[i]) > .04*speed:
                 raise ValueError('joint_velocity')
-        bodies = collision.bodies(arm.fk(q),'right')
+        bodies = collision.bodies(arm.fk(q),'arm')
         gap = collision.nearest((bodies[i],bodies[j]) for i,j in collision.SELF)
         if gap['blocked']:
             raise ValueError('possible_self_collision')
@@ -83,10 +83,11 @@ def preview(q, bounds, **params):
 
 
 class Card:
-    def __init__(self, binding, reader, executor=None):
+    def __init__(self, binding, reader, executor=None, arm_side='right'):
         self.binding = binding
         self.reader = reader
         self.executor = executor
+        self.arm_side = arm_side
 
     def start(self):
         pass
@@ -97,7 +98,7 @@ class Card:
 
     def get_tool(self):
         actions = {'get_status':([], '读取驱动反馈和预览阻塞原因'),
-                   'preview':(list(FIELDS),'按右臂当前姿态预览 XZ 平面 8 字，禁止宣称已运动'),
+                   'preview':(list(FIELDS),'按已配置机械臂当前姿态预览 XZ 平面 8 字，禁止宣称已运动'),
                    'start':([], '初始化本卡，不启动驱动'), 'stop':([], '结束本卡调用，不控制机械臂'),
                    'info':([], '查看能力')}
         props = {k:dict(type='integer',default=d,minimum=l,maximum=h) for k,(d,l,h) in FIELDS.items()}
@@ -111,10 +112,10 @@ class Card:
                          confirm_motion={'type':'boolean','default':False})
         schema = action_schema(actions,props)
         schema['properties']['action']['default']='get_status'
-        return tool(NAME,'actuator','右臂 IK 轨迹预览。真机执行须由现场操作员授权并确认工作空间。',schema)
+        return tool(NAME,'actuator',f'{self.arm_side} PiPER IK 轨迹预览。真机执行须由现场操作员授权并确认工作空间。',schema)
 
     def dispatch(self, action, args):
-        result = dict(arm='right', executed=False, motion_output=False,
+        result = dict(arm=self.arm_side, executed=False, motion_output=False,
                       collision_scope='sampled_self_only', tcp_calibrated=False)
         args = {k:v for k,v in args.items() if k not in ('instance_id','_tool_name','_trace_id')}
         try:

@@ -92,12 +92,12 @@ class Tests(unittest.TestCase):
             ({'busy':True},'driver_busy_or_unknown'),({'faults':None},'fault_or_unknown'),
             ({'joints_deg':[math.nan]*6},'invalid_feedback'),({'joints_deg':[]},'invalid_joints'),
             ({'joint_limits_deg':None},'invalid_limits'),
-            ({'can_interface':'other'},'right_interface_unverified'),
+            ({'can_interface':'other'},'target_interface_unverified'),
             ({'joint_limits_deg':[[-1,1]]*6},'joint_limit')]:
             with self.subTest(change=change):
                 r = card.Card('fixture',lambda:dict(feedback(),**change)).dispatch('preview',{})
                 self.assertEqual(r['reason'],reason)
-        self.assertEqual(card.Card('',feedback).dispatch('preview',{})['reason'],'right_interface_unverified')
+        self.assertEqual(card.Card('',feedback).dispatch('preview',{})['reason'],'target_interface_unverified')
 
     def test_no_forwarding(self):
         adapter = card.Card('fixture',lambda:self.fail('unexpected driver call'))

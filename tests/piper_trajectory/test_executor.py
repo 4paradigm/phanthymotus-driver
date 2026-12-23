@@ -219,3 +219,14 @@ class ExecutorTests(unittest.TestCase):
         self.assertIn('joint_limit',result['execution_blockers'])
         self.assertEqual(result['joint_limit_violations'][0]['joint'],5)
         self.assertAlmostEqual(result['joint_limit_violations'][0]['actual_deg'],75.924)
+
+    def test_explicit_left_arm_identity(self):
+        side,binding=executor.target_binding(dict(target_arm='left',target_can_interface='can_b'))
+        snapshot=feedback()
+        snapshot['can_interface']='can_b'
+        c=card.Card(binding,lambda:snapshot,arm_side=side)
+        result=c.dispatch('get_status',{})
+        self.assertEqual(result['arm'],'left')
+        self.assertEqual(result['state'],'feedback_available')
+        self.assertEqual(executor.target_binding({'right_can_interface':'legacy'}),('right','legacy'))
+        self.assertEqual(executor.target_binding({'target_arm':'left','right_can_interface':'legacy'}),('left',''))

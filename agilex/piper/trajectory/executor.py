@@ -9,9 +9,19 @@ from . import arm, collision, servo_adapter as servo
 NAME = 'piper_trajectory'
 
 
+def target_binding(config):
+    """Read explicit arm identity; retain compatibility with right-arm profiles."""
+    side = config.get('target_arm','right')
+    if side not in ('left','right'):
+        raise ValueError('invalid_target_arm')
+    if 'target_can_interface' in config:
+        return side,config['target_can_interface']
+    return side,config.get('right_can_interface','') if side=='right' else ''
+
+
 def capsule_boxes(q):
     """Axis-aligned envelopes of the sampled capsules, including margin."""
-    for name,a,b,radius in collision.bodies(arm.fk(q),'right'):
+    for name,a,b,radius in collision.bodies(arm.fk(q),'arm'):
         pad = radius + collision.MARGIN
         yield name, [min(x,y)-pad for x,y in zip(a,b)], [max(x,y)+pad for x,y in zip(a,b)]
 
@@ -24,7 +34,7 @@ def sampled_envelope(frames):
         for name,a,b in capsule_boxes(q):
             lo = [min(x,y) for x,y in zip(lo,a)]
             hi = [max(x,y) for x,y in zip(hi,b)]
-            if name != 'right base':
+            if name != 'arm base':
                 moving_lo = [min(x,y) for x,y in zip(moving_lo,a)]
                 moving_hi = [max(x,y) for x,y in zip(moving_hi,b)]
     return dict(all_links_mm=[lo,hi],moving_links_mm=[moving_lo,moving_hi])
@@ -62,7 +72,7 @@ class Workcell:
         return value
 
     def check(self, q):
-        bodies = collision.bodies(arm.fk(q), 'right')
+        bodies = collision.bodies(arm.fk(q), 'arm')
         if collision.nearest((bodies[i], bodies[j]) for i,j in collision.SELF)['blocked']:
             raise ValueError('self_collision')
         lo, hi = self.workspace
@@ -71,7 +81,7 @@ class Workcell:
                 raise ValueError('workspace_limit')
             # The fixed mounting base is allowed to contact the support surface.
             # All moving link capsules must remain above that surface.
-            if self.table_z is not None and name != 'right base' and lower[2] <= self.table_z:
+            if self.table_z is not None and name != 'arm base' and lower[2] <= self.table_z:
                 raise ValueError('table_collision')
             for l,h in self.obstacles:
                 if all(x<=v and y>=u for x,y,u,v in zip(lower,upper,l,h)):
@@ -107,7 +117,8 @@ class Executor:
         except ValueError as exc:
             blockers.append(str(exc))
         try:
-            q,bounds = self.validator(snapshot, self.config.get('right_can_interface',''))
+            _,binding = target_binding(self.config)
+            q,bounds = self.validator(snapshot,binding)
             for i,(value,(low,high),(model_low,model_high,_)) in enumerate(
                     zip(map(math.degrees,q),bounds,arm.LIMITS),1):
                 low = max(low, math.degrees(model_low))
@@ -193,8 +204,8 @@ class Executor:
 
         try:
             self.runtime.require_motion_permission()
-            q,bounds = self.validator(runtime.read_monitor_snapshot(),
-                                      self.config.get('right_can_interface',''))
+            _,binding = target_binding(self.config)
+            q,bounds = self.validator(runtime.read_monitor_snapshot(),binding)
             path,_ = self.planner(q,bounds,**params)
             frames,timing = servo.schedule(path)
             if accepted_ms != timing['proposed_ms']:

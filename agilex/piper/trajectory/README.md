@@ -3,7 +3,9 @@
 This plugin reuses the existing PiPER runtime's passive monitor snapshot and
 the upstream URDF. Enable `trajectory.enabled` in the PiPER driver configuration
 to expose `piper_trajectory`. The current Shanghai test configuration binds the
-right arm to `can_b` in both `can_interface` and `trajectory.right_can_interface`.
+physically verified left arm to `can_b` in both `can_interface` and
+`trajectory.target_can_interface`, with `trajectory.target_arm: left`.
+Older right-arm configurations using `trajectory.right_can_interface` remain supported.
 The robot-specific binding must be reviewed before general deployment.
 
 The `get_status` action checks the current feedback and `preview` computes
@@ -28,7 +30,7 @@ the existing driver motion permission. It uses the shared runtime operation
 gate, requires an already connected and enabled arm, and does not automatically
 connect, enable or switch modes. The operator must provide the measured
 `workspace_mm` and `obstacles_mm` boxes (two XYZ millimetre corners per box)
-in the right arm's base frame. Include the parked left arm and fixtures, and
+in the active arm's base frame. Include the parked other arm and fixtures, and
 set `table_z_mm` to the measured support surface height. Fixed base contact
 with the support plane is allowed; moving link capsules are checked against
 the table separately. Do not include the support plane as an obstacle box

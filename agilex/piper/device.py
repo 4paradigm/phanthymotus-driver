@@ -244,8 +244,9 @@ def build_plugins(config, namespace, ros2):
     trajectory = config.get('trajectory') or {}
     if trajectory.get('enabled') is True:
         from agilex.piper.trajectory.card import Card, preview, validate
-        from agilex.piper.trajectory.executor import Executor
+        from agilex.piper.trajectory.executor import Executor, target_binding
 
+        side, binding = target_binding(trajectory)
         executor = Executor(runtime, trajectory, preview, validate)
-        plugins.append(Card(trajectory.get('right_can_interface', ''), runtime.read_monitor_snapshot, executor))
+        plugins.append(Card(binding, runtime.read_monitor_snapshot, executor, arm_side=side))
     return plugins
