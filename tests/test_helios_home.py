@@ -2033,3 +2033,104 @@ def test_worker_navigates_to_staging_pose_in_front_of_dock():
                                     dock_opts={"nav_standoff": 0.45}))
     x, y, th = seen["pose"]
     assert abs(x - 1.0) < 1e-9 and abs(y - 2.45) < 1e-9 and th == pose.theta
+
+
+class LaggySim(SimBase):
+    """Chassis that executes each speed command ``delay`` s late (on-robot the
+    base kept reversing ~1 s after the command switched to alignment)."""
+
+    def __init__(self, delay=0.25, **kw):
+        super().__init__(**kw)
+        self.delay = delay
+        self.queue = []
+
+    def step(self):
+        now = self._t.monotonic()
+        while self.queue and self.queue[0][0] <= now - self.delay:
+            self.cmd = self.queue.pop(0)[1]
+        super().step()
+
+    async def async_send_third_expected_speed(self, twist):
+        self.step()
+        cmd = (twist.linear.x, twist.linear.y, twist.angular.z)
+        self.queue.append((self._t.monotonic(), cmd))
+        self.commands.append((self.x, *cmd))
+        return True
+
+
+@pytest.mark.parametrize("y,yaw_deg", [(0.10, 4), (-0.15, -3)])
+def test_lagging_chassis_settles_before_align_and_docks(y, yaw_deg):
+    import math as _m
+    sim = LaggySim(x=1.45, y=y, yaw=_m.radians(yaw_deg))
+    r = _run_dock(sim, timeout=40.0, align_timeout_s=10.0, settle_s=1.5,
+                  diverge_grace_s=0.6, **_SEAT)
+    assert r["docked"] is True, (r["reason"], r["history"])
+
+
+def test_run_log_records_commands_poses_and_outcome(tmp_path):
+    sim = SimBase(x=1.2, y=0.05)
+    w = _sim_worker(sim)
+    w.trace_dir = str(tmp_path)
+    opts = dict(_FAST)
+    opts.update(_SEAT)
+    r = asyncio.run(w._vslot_dock({"cancel": threading.Event()}, 20.0, **opts))
+    assert r["docked"] is True
+    files = list(tmp_path.glob("dock-*.jsonl"))
+    assert len(files) == 1 and r["trace_file"] == str(files[0])
+    import json as _json
+    recs = [_json.loads(line) for line in files[0].read_text().splitlines()]
+    evs = {rec["ev"] for rec in recs}
+    assert {"start", "cmd", "settle", "attempt", "end"} <= evs
+    cmd = next(rec for rec in recs if rec["ev"] == "cmd" and rec["ph"] == "align")
+    assert cmd["pose"] is not None and cmd["f"] is not None
+    assert recs[-1]["ev"] == "end" and recs[-1]["state"] == "docked"
+
+
+def test_missed_vslot_dock_does_not_start_vmr_charge_task():
+    from rokae.helios_home.vmr_worker import Worker
+
+    w = object.__new__(Worker)
+    w.nav = object()
+    w.jobs_lock = threading.Lock()
+    w.jobs = {"j": {"cancel": threading.Event()}}
+    started = []
+    w.robot_task = SimpleNamespace(async_charge_task=lambda pose: started.append(pose))
+
+    async def miss(job, budget, **kw):
+        return {"state": "not_docked", "reason": "align_diverging", "attempts": 2,
+                "distance_m": 0.3, "trace_file": "/x/dock-1.jsonl"}
+
+    w._vslot_dock = miss
+    pose = SimpleNamespace(x=0.0, y=0.0, theta=0.0)
+    with pytest.raises(RuntimeError, match="align_diverging"):
+        asyncio.run(w._charge_async("j", pose, 5.0, navigate=False,
+                                    dock_opts={"align": False}))
+    assert started == []
+
+
+def test_chassis_probe_refuses_without_confirm(monkeypatch, capsys):
+    from rokae.helios_home import chassis_probe as cp
+    monkeypatch.setattr("sys.argv", ["chassis_probe"])
+    assert cp.main() == 1
+    assert "--confirm" in capsys.readouterr().out
+
+
+def test_chassis_probe_analysis_measures_latency_speed_and_coast():
+    import math as _m
+    from rokae.helios_home import chassis_probe as cp
+    samples, x = [], 0.0
+    for i in range(80):
+        t = i * 0.05
+        v = 0.05 if 0.5 <= t < 2.3 else 0.0       # 0.5 s late, 0.8 s coast
+        x += v * 0.05
+        samples.append({"t": t, "pose": [1 + x * _m.cos(0.4), 2 + x * _m.sin(0.4), 0.4]})
+    segs = cp.analyse(samples, [
+        {"label": "x_fwd", "cmd": [0.05, 0, 0], "t0": 0.0, "t1": 1.5},
+        {"label": "x_fwd", "cmd": [0, 0, 0], "t0": 1.5, "t1": 3.95}])
+    run, coast = segs
+    assert 0.45 <= run["first_motion_s"] <= 0.6
+    assert abs(run["end_vel_xyz"][0] - 0.05) < 0.005 and abs(run["end_vel_xyz"][1]) < 1e-3
+    assert 0.03 < coast["disp_fwd_m"] < 0.05 and 0.6 <= coast["still_after_s"] <= 0.9
+    for _, steps in cp.SEQUENCE:
+        for x, y, z, _dur in steps:
+            assert abs(x) <= cp.MAX_X and abs(y) <= cp.MAX_Y and abs(z) <= cp.MAX_Z

@@ -124,6 +124,12 @@ class HomeCard:
             "vision_max_distance": float(config.get("vslot_vision_max_distance_m", 1.0)),
             "align_response_s": float(config.get("vslot_align_response_s", 3.0)),
             "max_align_shift_m": float(config.get("vslot_max_align_shift_m", 0.5)),
+            # Stop for real before aligning; ignore divergence while the
+            # chassis is still answering the previous command.
+            "settle_s": float(config.get("vslot_settle_s", 2.5)),
+            "diverge_grace_s": float(config.get("vslot_diverge_grace_s", 1.5)),
+            # Start the VMR charge task even when the V-slot dock missed.
+            "charge_on_miss": bool(config.get("vslot_charge_on_miss", False)),
         }
         # Auto re-dock after the base is knocked / pushed off a dock it had
         # successfully docked on.  Opt-in: it starts motion without a new

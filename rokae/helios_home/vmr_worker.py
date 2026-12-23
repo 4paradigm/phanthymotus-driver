@@ -73,6 +73,60 @@ def _atomic_json(path, payload):
     os.replace(tmp, path)
 
 
+class _RunLog:
+    """Per-run dock log on persistent storage (one JSON object per line).
+
+    /tmp is a tmpfs that is lost on container recreation and the old trace was
+    truncated per run, so failed on-robot runs left no evidence.  Each run gets
+    its own file in ``trace_dir`` with every speed command, the localization
+    pose and the dock features, on one monotonic time base; the newest
+    ``keep`` files are kept.
+    """
+
+    def __init__(self, trace_dir, kind="dock", keep=40):
+        self.fh = None
+        self.path = None
+        self.t0 = time.monotonic()
+        if not trace_dir:
+            return
+        try:
+            os.makedirs(trace_dir, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+            self.path = os.path.join(trace_dir, f"{kind}-{stamp}.jsonl")
+            self.fh = open(self.path, "a", buffering=1)
+            old = sorted(f for f in os.listdir(trace_dir) if f.endswith(".jsonl"))
+            for f in old[:-keep]:
+                try:
+                    os.remove(os.path.join(trace_dir, f))
+                except OSError:
+                    pass
+        except OSError:
+            self.fh = None
+
+    def write(self, **record):
+        if self.fh is None:
+            return
+        record = {"t": round(time.monotonic() - self.t0, 3), **record}
+        try:
+            self.fh.write(json.dumps(record, default=str) + "\n")
+        except (OSError, ValueError):
+            pass
+
+    def close(self):
+        if self.fh is not None:
+            try:
+                self.fh.close()
+            except OSError:
+                pass
+            self.fh = None
+
+
+def _round_pose(pose):
+    if pose is None:
+        return None
+    return [round(pose[0], 4), round(pose[1], 4), round(math.degrees(pose[2]), 2)]
+
+
 def _jsonable(value, depth=0):
     if depth > 4:
         return str(value)
@@ -109,7 +163,8 @@ _VSLOT_OPTS = (
     "align_min_yaw_rate", "diverge_lat_m", "diverge_ang_deg", "require_vision",
     "vision_wait_s", "seat_apex_x", "seat_overtravel_m", "cmd_cap_factor",
     "align_lat_tol_m", "align_ang_tol_deg", "decouple", "vision_max_distance",
-    "align_response_s", "max_align_shift_m",
+    "align_response_s", "max_align_shift_m", "settle_s", "settle_still_m",
+    "diverge_grace_s",
 )
 _VSLOT_BOOL = ("align", "pre_align", "require_vision", "decouple")
 
@@ -803,7 +858,8 @@ class Worker:
                           odom_disagree_m=0.10, cmd_cap_factor=2.0,
                           align_lat_tol_m=None, align_ang_tol_deg=None,
                           decouple=True, vision_max_distance=None,
-                          align_response_s=3.0, max_align_shift_m=0.5):
+                          align_response_s=3.0, max_align_shift_m=0.5,
+                          settle_s=2.5, settle_still_m=0.004, diverge_grace_s=1.5):
         """Final-metre dock into the V block: align, insert, seat, retry.
 
         Position is tracked ABSOLUTELY along the docking axis for the whole
@@ -848,6 +904,11 @@ class Worker:
         stop_confirmed = False
         release_confirmed = False
         align_trace = []
+        runlog = _RunLog(getattr(self, "trace_dir", None)
+                         or os.environ.get("HELIOS_DOCK_TRACE_DIR"))
+        runlog.write(ev="start", max_distance=max_distance, align=align,
+                     seat_apex_x=seat_apex_x, y_ref=y_ref, angle_ref=angle_ref,
+                     pose=_round_pose(self._odom_pose()))
         trace_path = str(getattr(self, "vision_state_path",
                                  "/tmp/helios-dock-vision.json")) + ".trace"
         if align:
@@ -886,7 +947,7 @@ class Worker:
         track = {"s_cmd": 0.0, "vx_rev": 0.0, "last": time.monotonic(),
                  "odom0": self._odom_pose(), "odom_ok": None, "s": 0.0,
                  "odom_last": None, "odom_changed": time.monotonic(),
-                 "s_goal": None}
+                 "s_goal": None, "ph": "approach", "f": None}
         track["odom_ok"] = track["odom0"] is not None
 
         def s_odom():
@@ -933,7 +994,56 @@ class Worker:
                               "VMR speed command")
             track["vx_rev"] = -float(x) if not err else 0.0
             track["last"] = time.monotonic()
+            runlog.write(ev="cmd", ph=track["ph"], x=round(float(x), 4),
+                         y=round(float(y), 4), z=round(float(z), 4),
+                         ok=err is None, pose=_round_pose(self._odom_pose()),
+                         s=round(track["s"], 4), s_cmd=round(track["s_cmd"], 4),
+                         f=track["f"])
             return err is None
+
+        async def settle(reason):
+            """Command zero and wait until the base is actually still.
+
+            On-robot the chassis kept reversing ~0.12 m for up to ~1 s after
+            the command switched from reverse to the stationary alignment, so
+            alignment started from a moving base and its first errors were
+            meaningless.  Returns the time it took and the drift, logged.
+            """
+            prev_ph = track["ph"]
+            track["ph"] = "settle"
+            t_start = time.monotonic()
+            p_start = self._odom_pose()
+            ref, ref_t = p_start, t_start
+            still = False
+            while time.monotonic() - t_start < settle_s:
+                if job["cancel"].is_set() or time.monotonic() >= deadline:
+                    break
+                if not await send():
+                    break
+                await asyncio.sleep(tick)
+                cur = self._odom_pose()
+                now = time.monotonic()
+                if cur is None or ref is None:
+                    ref, ref_t = cur, now
+                    continue
+                moved = (math.hypot(cur[0] - ref[0], cur[1] - ref[1]) > settle_still_m
+                         or abs(math.atan2(math.sin(cur[2] - ref[2]),
+                                           math.cos(cur[2] - ref[2]))) > math.radians(0.3))
+                if moved:
+                    ref, ref_t = cur, now
+                elif now - ref_t >= 0.3:
+                    still = True
+                    break
+            p_end = self._odom_pose()
+            drift = None
+            if p_start is not None and p_end is not None:
+                drift = round(math.hypot(p_end[0] - p_start[0], p_end[1] - p_start[1]), 4)
+            update_position()
+            runlog.write(ev="settle", reason=reason, still=still,
+                         took_s=round(time.monotonic() - t_start, 3), drift_m=drift,
+                         pose=_round_pose(p_end))
+            track["ph"] = prev_ph
+            return still
 
         def errors(feats):
             """(lateral, heading) errors, decoupled for an omni base.
@@ -958,6 +1068,10 @@ class Worker:
 
         def trace(phase, feats, e_lat, e_ang, y, z, remaining, attempt):
             now = time.monotonic()
+            track["ph"] = phase
+            if feats is not None:
+                track["f"] = [round(feats["apex_x"], 4), round(feats["apex_y"], 4),
+                              round(feats["bis"], 2), round(e_lat, 4), round(e_ang, 2)]
             if feats is None or now - last_trace[0] < 0.2:   # ~5 Hz
                 return
             last_trace[0] = now
@@ -978,6 +1092,7 @@ class Worker:
             """Record WHY vision was not used (the first on-robot failure
             left no trace at all because only usable frames were logged)."""
             now = time.monotonic()
+            track["ph"], track["f"] = "blind", None
             if now - last_trace[0] < 0.2:
                 return
             last_trace[0] = now
@@ -1066,6 +1181,7 @@ class Worker:
                 bad_since = None
                 stall_ref = None        # (time, s) for stall detection
                 hyst = {"lat": False, "ang": False}
+                settled = False
 
                 # ---------------- approach / align / insert ---------------
                 while True:
@@ -1110,6 +1226,13 @@ class Worker:
 
                     # ---- stationary alignment before entering the guide ----
                     if align and in_window and feats is not None and not aligned_once:
+                        if not settled:
+                            # Stop for real first, then re-read the fit: the
+                            # base may coast several cm after the reverse.
+                            settled = True
+                            stall_ref = None
+                            await settle("pre_align")
+                            continue
                         res = await self._vslot_align_phase(
                             job, deadline, send, errors, trace, attempts, gov,
                             k_lat=k_lat, k_ang=k_ang, k_y=k_y,
@@ -1126,7 +1249,8 @@ class Worker:
                             diverge_lat=diverge_lat_m, diverge_ang=diverge_ang_deg,
                             tick=tick, vision_wait_s=vision_wait_s,
                             response_s=align_response_s,
-                            max_shift=max_align_shift_m)
+                            max_shift=max_align_shift_m,
+                            diverge_grace_s=diverge_grace_s)
                         if res == "aligned":
                             aligned_once = True
                             bad_since = None
@@ -1146,6 +1270,12 @@ class Worker:
                     speed = slow_speed if gov <= slow_when_remaining else fast_speed
                     step = min(speed, rem / tick)
                     y = z = 0.0
+                    if not (align and in_window and feats is not None):
+                        track["ph"] = "approach"
+                        if feats is not None:
+                            el, ea = errors(feats)
+                            track["f"] = [round(feats["apex_x"], 4), round(feats["apex_y"], 4),
+                                          round(feats["bis"], 2), round(el, 4), round(ea, 2)]
                     if align and in_window and feats is not None:
                         e_lat, e_ang = errors(feats)
                         fine = gov <= fine_from_m
@@ -1220,19 +1350,23 @@ class Worker:
 
                 history.append({"attempt": attempts, "outcome": outcome,
                                 "s": round(track["s"], 3)})
+                runlog.write(ev="attempt", attempt=attempts, outcome=outcome,
+                             s=round(track["s"], 4), s_goal=track["s_goal"],
+                             pose=_round_pose(self._odom_pose()), f=track["f"])
                 reason = outcome
                 if docked or fatal or attempts >= max_attempts:
                     break
 
                 # ---------------- back off straight, then retry -----------
+                await settle("pre_backoff")
+                track["ph"] = "backoff"
                 r = await self._vslot_backoff(job, deadline, send, update_position,
                                               track, backoff_m, slow_speed, tick)
                 if r:
                     reason, fatal = r, True
                     history.append({"attempt": attempts, "outcome": r})
                     break
-                await send()
-                await asyncio.sleep(0.3)      # let the fit settle
+                await settle("post_backoff")
         finally:
             # CRITICAL: command + CONFIRM zero before releasing SDK control.
             try:
@@ -1269,8 +1403,15 @@ class Worker:
                   "duration_s": round(time.monotonic() - started, 2)}
         if align_trace:
             result["align_trace"] = align_trace[-150:]
-        summary = {k: result[k] for k in ("state", "reason", "attempts", "distance_m",
+        if runlog.path:
+            result["trace_file"] = runlog.path
+        runlog.write(ev="end", **{k: result[k] for k in (
+            "state", "reason", "attempts", "distance_m", "commanded_m",
+            "position_source", "vision_range", "history")})
+        runlog.close()
+        summary = {k: result.get(k) for k in ("state", "reason", "attempts", "distance_m",
                                           "commanded_m", "position_source", "vision_range",
+                                          "trace_file",
                                           "duration_s", "history")}
         try:
             _atomic_json(trace_path + ".last", summary)
@@ -1283,7 +1424,7 @@ class Worker:
                                  max_lateral_speed, max_yaw_rate, lat_tol, ang_tol,
                                  timeout_s, hold_s, min_lat, min_yaw,
                                  diverge_lat, diverge_ang, tick, vision_wait_s,
-                                 response_s=3.0, max_shift=0.5):
+                                 response_s=3.0, max_shift=0.5, diverge_grace_s=1.5):
         """Hold x=0 and strafe/rotate onto the dock axis (omni chassis).
 
         Returns "aligned", "align_timeout", "align_diverging", "on_dock",
@@ -1302,6 +1443,7 @@ class Worker:
         ok_since = None
         lost_since = None
         pose0 = self._odom_pose()
+        responding = False
         moving_since = None
         ref_err = None
         while True:
@@ -1332,13 +1474,23 @@ class Worker:
             lost_since = None
             e_lat, e_ang = errors(feats)
             a_lat, a_ang = abs(e_lat), abs(e_ang)
-            best_lat = a_lat if best_lat is None else min(best_lat, a_lat)
-            best_ang = a_ang if best_ang is None else min(best_ang, a_ang)
             # Wrong sign / wrong frame shows up as growing error: stop for
-            # good rather than drive the base away from the dock.
-            if a_lat > best_lat + diverge_lat or a_ang > best_ang + diverge_ang:
-                await send()
-                return "align_diverging"
+            # good rather than drive the base away from the dock.  Judged once
+            # the base has started answering the alignment commands (pose
+            # moved), or after ``diverge_grace_s``: the chassis answers a new
+            # command with up to ~1 s delay, and errors before that do not
+            # reflect the alignment at all.
+            if not responding and pose0 is not None and pose is not None and (
+                    math.hypot(pose[0] - pose0[0], pose[1] - pose0[1]) > 0.005
+                    or abs(math.atan2(math.sin(pose[2] - pose0[2]),
+                                      math.cos(pose[2] - pose0[2]))) > math.radians(0.5)):
+                responding = True
+            if responding or now - t0 >= diverge_grace_s:
+                best_lat = a_lat if best_lat is None else min(best_lat, a_lat)
+                best_ang = a_ang if best_ang is None else min(best_ang, a_ang)
+                if a_lat > best_lat + diverge_lat or a_ang > best_ang + diverge_ang:
+                    await send()
+                    return "align_diverging"
             if a_lat <= lat_tol and a_ang <= ang_tol:
                 ok_since = ok_since or now
                 moving_since = None
@@ -1470,6 +1622,16 @@ class Worker:
                             job, coarse_budget, max_distance=coarse_max_distance)
                 if job["cancel"].is_set():
                     raise RuntimeError("charge task cancelled")
+                if (dock_method == "vslot" and isinstance(coarse, dict)
+                        and coarse.get("state") == "not_docked"
+                        and not opts.get("charge_on_miss")):
+                    # Do not start the VMR charge task off the dock: it only
+                    # fails with "charger has no voltage" and hides the real
+                    # reason of the miss.
+                    raise RuntimeError(
+                        f"V-slot dock failed: {coarse.get('reason')} after "
+                        f"{coarse.get('attempts')} attempt(s), moved "
+                        f"{coarse.get('distance_m')} m; trace {coarse.get('trace_file')}")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(f"charge task exceeded total {timeout:g}s budget")

@@ -79,6 +79,22 @@ frozen vision).  After a vision-ranged, confirmed dock the seated pose is stored
 as the dock (`dock_relearn`, bounded by `dock_relearn_max_m`), so the next
 `go_home` stages in front of where the dock really is.
 
+Before aligning (and before/after a back-off) the base is commanded to zero
+until localization shows it still (`vslot_settle_s`): on the robot it kept
+reversing ~0.12 m for up to ~1 s after the command changed.  Divergence is
+judged only once the base answers the alignment commands
+(`vslot_diverge_grace_s`).  A missed V-slot dock ends the action with its real
+reason; the VMR charge task is not started (`vslot_charge_on_miss: false`).
+
+Every dock run is logged to `dock_trace_dir` (default
+`/var/lib/helios-home/traces/dock-<time>.jsonl`, newest 40 kept): each speed
+command with phase, localization pose, dock features and errors, settle
+results and attempt outcomes.  The action result names the file.
+
+`chassis_probe.py` measures the chassis response (latency, executed speed and
+sign, coasting, reverse-to-strafe transition) with the same speed interface.
+It moves the base a few cm per axis; run it only supervised, see its docstring.
+
 Perception timing: the SDK queues every 15 Hz frame while the plain-Python fit
 runs at ~4 Hz.  Frames whose queue delay exceeds 0.35 s are dropped unfitted, so
 the fit is always current (previously the backlog grew to several seconds and the

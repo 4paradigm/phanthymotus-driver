@@ -63,6 +63,10 @@ vslot_pre_align: true
 vslot_align_timeout_s: 20.0   # 原地对准超时（秒），桩横移 30cm 按 5cm/s 需 6s+；超时算本次失败→退出重来
 vslot_align_response_s: 3.0   # 对准指令发出后此时间内视觉误差不变 → 底盘不执行或视觉冻结，停止不重试
 vslot_max_align_shift_m: 0.5  # 单次原地对准最大位移（米），超过即停
+vslot_settle_s: 2.5           # 对准/回退前先发零速并等车真正停稳的最长时间（秒）；实测倒车后会再滑行约 1 s
+vslot_diverge_grace_s: 1.5    # 对准开始后此时间内不判发散（底盘响应新指令约有 1 s 延迟）
+vslot_charge_on_miss: false   # V 槽入桩失败时是否仍下发 VMR 充电任务（false：直接报真实失败原因）
+dock_trace_dir: /var/lib/helios-home/traces  # 每次入桩的完整日志（指令/位姿/视觉），保留最近 40 个
 vslot_align_hold_s: 0.3       # 进入对准容差后需保持（秒）
 vslot_align_lat_tol_m: 0.008  # 原地对准目标 横向（米）；融合跟踪精度约毫米级
 vslot_align_ang_tol_deg: 1.0  # 原地对准目标 角度（度）

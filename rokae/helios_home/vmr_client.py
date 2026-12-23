@@ -62,6 +62,10 @@ class VmrClient:
         self.vision_state_path = os.environ.get(
             "HELIOS_DOCK_VISION_PATH", "/tmp/helios-dock-vision.json")
         self.dock_vision_enabled = bool(config.get("dock_vision_enabled", True))
+        # Persistent per-run dock logs (the container /tmp is a tmpfs).
+        self.trace_dir = str(config.get("dock_trace_dir") or os.path.join(
+            os.path.dirname(str(config.get("db_path", "/var/lib/helios-home/docks.db"))),
+            "traces"))
 
     @property
     def installed(self):
@@ -197,6 +201,8 @@ class VmrClient:
             parent, child = socket.socketpair()
             env = dict(os.environ)
             env["HELIOS_DOCK_VISION_PATH"] = self.vision_state_path
+            if self.trace_dir:
+                env["HELIOS_DOCK_TRACE_DIR"] = self.trace_dir
             env["PYTHONPATH"] = os.pathsep.join(
                 part for part in ("/driver", str(self.lib), env.get("PYTHONPATH")) if part)
             env["LD_LIBRARY_PATH"] = os.pathsep.join(
