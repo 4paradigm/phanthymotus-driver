@@ -184,7 +184,8 @@ class ArmControlTests(unittest.TestCase):
         )
         # R_shoulder_yaw raw [-172, 142] * (-1) => symmetric [-142, 172], matching left.
         self.assertEqual(
-            'Upper-arm twist, absolute deg. Range [-142.0, 172.0]. Empty keeps the current angle.',
+            'Upper-arm twist, absolute deg. With the arm hanging, a negative elbow_roll bends the forearm inward at 0, '
+            'forward at -90, backward at 90. Range [-142.0, 172.0]. Empty keeps the current angle.',
             schema['properties']['shoulder_yaw']['description'],
         )
         self.assertAlmostEqual(-142.0, schema['properties']['r_shoulder_yaw']['minimum'], places=1)
@@ -581,6 +582,7 @@ class ArmControlTests(unittest.TestCase):
                 self.assertEqual('error', res['state'], res)
                 self.assertIn('self_collision', res['error'])
                 self.assertIn(part, res['error'])
+                self.assertIn(' is clear' if label == 'path only' else 'too close as well', res['error'])
                 self.assertFalse(any(m == 'skills.start' for m, _ in worker.calls))
                 self.assertIsNone(gate.owner)
                 self.assertEqual([], events)
@@ -591,7 +593,7 @@ class ArmControlTests(unittest.TestCase):
             ('raise up', {}, {'side': 'both', 'shoulder_pitch': 90.0}),
             ('out to the side', {}, {'side': 'both', 'shoulder_roll': -90.0}),
             ('lower to hanging', {'shoulder_pitch': 0.0}, {'side': 'both', 'shoulder_pitch': -90.0}),
-            ('bend elbow after twist', {'shoulder_yaw': 90.0}, {'side': 'both', 'elbow_roll': -90.0}),
+            ('bend elbow forward after twist', {'shoulder_yaw': -90.0}, {'side': 'both', 'elbow_roll': -90.0}),
             ('leave the chassis sideways', {'lift': 0.0}, {'side': 'both', 'shoulder_roll': -90.0}),
         )
         for label, pose, target in cases:
@@ -774,8 +776,8 @@ class ArmControlTests(unittest.TestCase):
 
     def test_described_zero_pose_and_direction_match_urdf(self):
         # Hand direction from the shoulder, as (forward, left, up), for the left arm.
-        def direction(pitch, roll, elbow=0.0):
-            q = [math.radians(v) for v in (pitch, roll, 0.0, elbow, 0.0, 0.0, 0.0)]
+        def direction(pitch, roll, elbow=0.0, yaw=0.0):
+            q = [math.radians(v) for v in (pitch, roll, yaw, elbow, 0.0, 0.0, 0.0)]
             points, _ = _arm_fk(self.urdf_text, LEFT_ARM_JOINTS, q)
             start, end = (points[4], points[5]) if elbow else (points[1], points[3])
             delta = [e - s for s, e in zip(start, end)]
@@ -788,6 +790,8 @@ class ArmControlTests(unittest.TestCase):
             ((0, 0, 1), (90.0, 0.0)),
             ((0, 1, 0), (-90.0, -90.0)),
             ((0, -1, 0), (-90.0, 0.0, -90.0)),
+            ((1, 0, 0), (-90.0, 0.0, -90.0, -90.0)),
+            ((-1, 0, 0), (-90.0, 0.0, -90.0, 90.0)),
         ):
             with self.subTest(pose=pose):
                 for want, got in zip(expected, direction(*pose)):
@@ -797,7 +801,8 @@ class ArmControlTests(unittest.TestCase):
         for prefix in ('', 'l_', 'r_'):
             self.assertIn('-90 = arm hanging down, 0 = arm level forward', props[prefix + 'shoulder_pitch']['description'])
             self.assertIn('0 = at the side, -90 = level out to the side', props[prefix + 'shoulder_roll']['description'])
-            self.assertIn('0 = straight, negative bends the forearm inward', props[prefix + 'elbow_roll']['description'])
+            self.assertIn('inward at 0, forward at -90, backward at 90', props[prefix + 'shoulder_yaw']['description'])
+            self.assertIn('0 = straight, negative bends the forearm to the side set by shoulder_yaw', props[prefix + 'elbow_roll']['description'])
 
     def test_large_move_is_one_workflow_and_completion_reports_measured_angles(self):
         class MovingWorker(FakeArmWorker):

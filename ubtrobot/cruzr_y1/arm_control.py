@@ -61,7 +61,8 @@ ARM_JOINT_DESCRIPTIONS = (
 ARM_JOINT_REFERENCES = {
     'shoulder_pitch': '-90 = arm hanging down, 0 = arm level forward, 90 = arm straight up. ',
     'shoulder_roll': 'With the arm hanging, 0 = at the side, -90 = level out to the side. ',
-    'elbow_roll': '0 = straight, negative bends the forearm inward. ',
+    'shoulder_yaw': 'With the arm hanging, a negative elbow_roll bends the forearm inward at 0, forward at -90, backward at 90. ',
+    'elbow_roll': '0 = straight, negative bends the forearm to the side set by shoulder_yaw (inward at 0). ',
 }
 
 DEFAULT_HOLD_LIMIT_TOLERANCE_DEG = 0.5

@@ -162,6 +162,9 @@ class ArmCollisionModel:
                 {side: [a + (b - a) * done for a, b in zip(start[side], goal[side])] for side in start}, lift)
             for pair, distance in current.items():
                 if distance < allowed[pair]:
+                    at_goal = self.clearances(goal, lift)
+                    goal_clear = all(at_goal[p] >= allowed[p] for p in allowed)
                     raise ValueError(
                         f'self_collision: {pair[0]} would come closer than {MARGIN_M * 100:.0f} cm to '
-                        f'{pair[1]} at {done * 100:.0f}% of the way to the target')
+                        f'{pair[1]} at {done * 100:.0f}% of the way to the target; the target pose itself is '
+                        + ('clear' if goal_clear else 'too close as well'))
