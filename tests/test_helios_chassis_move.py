@@ -580,10 +580,10 @@ def test_schema():
     schema = HeliosChassisMove(ENABLED).get_tools()[0]["inputSchema"]
     assert schema["x-resource"] == "base"
     assert schema["x-completion"]["actions"] == ["move", "stop_move"]
-    assert schema["x-completion"]["timeout"] == 3600
+    assert schema["x-completion"]["timeout"] == 87
     assert schema["x-hooks"]["on_interrupt_all"] == {"action": "stop_move"}
     assert schema["x-action-params"]["move"]["params"] == ["vx", "vy", "vyaw", "duration_s"]
-    assert schema["properties"]["duration_s"]["maximum"] == MOVE_MAX_DURATION_S
+    assert schema["properties"]["duration_s"]["maximum"] == 12
     hidden = HeliosChassisMove({"chassis_motion_enabled": True}).get_tools()[0]["inputSchema"]
     assert "vy" not in hidden["properties"] and hidden["x-action-params"]["move"]["params"] == ["vx", "vyaw", "duration_s"]
 
@@ -624,7 +624,9 @@ def test_lateral_needs_its_own_opt_in(monkeypatch):
         HeliosChassisMove({"chassis_motion_enabled": True}).dispatch("move", {"vy": 0.1, "duration_s": 1})
 
 
-@pytest.mark.parametrize("key,value", [("chassis_max_linear_m_s", 4), ("chassis_max_angular_deg_s", 0),
+@pytest.mark.parametrize("key,value", [("chassis_max_linear_m_s", 1.6), ("chassis_max_angular_deg_s", 0),
+                                       ("chassis_max_angular_deg_s", 181), ("chassis_max_duration_s", 0.01),
+                                       ("chassis_max_duration_s", 3526), ("chassis_max_duration_s", True),
                                        ("chassis_calibration", [1]),
                                        ("chassis_calibration", {"up": {"scale": 1}}),
                                        ("chassis_calibration", {"left": {"gain": 1}}),
@@ -666,13 +668,44 @@ def test_a_bad_deployment_calibration_disables_only_this_cards_move(monkeypatch,
     assert HeliosChassisMove({}).dispatch("info", {})["calibration_error"] is None
 
 
-def test_the_default_speed_limit_is_the_fastest_speed_tested_and_can_be_raised():
+def test_the_default_limits_are_what_was_tested_on_the_robot():
     shipped = yaml.safe_load((DRIVER / "config.yaml").read_text())
     assert shipped["chassis_max_linear_m_s"] == HeliosChassisMove({})._max_linear == 1.5
     schema = HeliosChassisMove(ENABLED).get_tools()[0]["inputSchema"]["properties"]
     assert (schema["vx"]["minimum"], schema["vy"]["maximum"]) == (-1.5, 1.5)
-    move, _, _, _ = card({**ENABLED, "chassis_max_linear_m_s": 3})
-    assert move.dispatch("move", {"vx": 3, "duration_s": 1})["state"] == "running"
+    assert shipped["chassis_max_duration_s"] == HeliosChassisMove({})._max_duration == 12
+    move, calls, _, _ = card()
+    with pytest.raises(ValueError, match="between 0.05 and 12 s"):
+        move.dispatch("move", {"vx": 0.1, "duration_s": 12.5})
+    assert not calls and move.dispatch("info", {})["limits"]["max_duration_s"] == 12
+    assert move.dispatch("move", {"vx": 0.1, "duration_s": 12})["state"] == "running"
+
+
+def test_a_longer_move_is_an_explicit_choice_in_the_configuration():
+    move, _, _, _ = card({**ENABLED, "chassis_max_duration_s": 60})
+    schema = move.get_tools()[0]["inputSchema"]
+    assert schema["properties"]["duration_s"]["maximum"] == 60 and schema["x-completion"]["timeout"] == 135
+    assert move.dispatch("move", {"vx": 0.1, "duration_s": 60})["state"] == "running"
+
+
+@pytest.mark.parametrize("limit", [12, MOVE_MAX_DURATION_S])
+def test_core_waits_longer_than_the_slowest_accepted_move(limit):
+    # The slowest base a calibration can describe still stops inside the static completion timeout.
+    slow = {name: {"scale": 0.5, "accel": 0.1} for name in ("forward", "backward")}
+    move, _, _, _ = card({**ENABLED, "chassis_max_duration_s": limit, "chassis_calibration": slow})
+    timeout = move.get_tools()[0]["inputSchema"]["x-completion"]["timeout"]
+    longest = 0
+    for duration in (limit / 4, limit / 2, limit - 1, limit):
+        try:
+            applied = bd.plan(1.5, 0, 0, duration, move._calibration).command_s
+            reply = move.dispatch("move", {"vx": 1.5, "duration_s": duration})
+        except ValueError as exc:
+            assert "shorten" in str(exc) and applied > limit + 15
+            continue
+        if reply.get("state") == "running":
+            longest = max(longest, reply["expected_duration_s"])
+        move, _, _, _ = card({**ENABLED, "chassis_max_duration_s": limit, "chassis_calibration": slow})
+    assert 0 < longest + STOP_GRACE_S <= timeout <= 3600
 
 
 def test_the_speed_limit_holds_for_the_diagonal():
@@ -701,20 +734,22 @@ def test_move_runs_the_worker_with_the_calibration_and_completes():
 
 
 def test_the_longest_move_stays_inside_the_static_completion_timeout():
-    move, _, _, _ = card({**ENABLED, "chassis_max_linear_m_s": 3})  # the longest ramp
-    reply = move.dispatch("move", {"vx": 3, "duration_s": MOVE_MAX_DURATION_S})
+    config = {**ENABLED, "chassis_max_duration_s": MOVE_MAX_DURATION_S}
+    move, _, _, _ = card(config)
+    assert move.get_tools()[0]["inputSchema"]["x-completion"]["timeout"] == 3600
+    reply = move.dispatch("move", {"vx": 1.5, "duration_s": MOVE_MAX_DURATION_S})
     assert reply["expected_duration_s"] < 3600
-    slow, _, _, _ = card({**ENABLED, "chassis_calibration": {"forward": {"scale": 0.5}}})
+    slow, _, _, _ = card({**config, "chassis_calibration": {"forward": {"scale": 0.5}}})
     with pytest.raises(ValueError, match="shorten"):
         slow.dispatch("move", {"vx": 1, "duration_s": MOVE_MAX_DURATION_S})
 
 
 def test_stop_move_confirms_through_the_worker():
     move, calls, procs, notified = card()
-    move.dispatch("move", {"vx": 0.5, "duration_s": 20})
+    move.dispatch("move", {"vx": 0.5, "duration_s": 10})
     reply = move.dispatch("stop_move", {})
     assert reply["state"] == "stopping"
-    # Core must not hold the base for the longest move's 3600 s if a stop is never reported.
+    # Core must not hold the base for the longest move's timeout if a stop is never reported.
     assert 2 * STOP_GRACE_S < reply["expected_duration_s"] <= 60
     assert wait_for(lambda: any(n[0] == reply["action_id"] for n in notified))
     assert next(n for n in notified if n[0] == reply["action_id"])[1] == "completed"

@@ -6,10 +6,10 @@ Same card contract as `agilex/bunker-mini` `base_drive`: `move` drives at a cons
 
 | Parameter | Unit | Notes |
 |---|---|---|
-| `vx` | m/s | forward positive; `vx` and `vy` together stay within `chassis_max_linear_m_s` (default 1.5, the fastest speed tested on the robot; at most 3.0) |
+| `vx` | m/s | forward positive; `vx` and `vy` together stay within `chassis_max_linear_m_s` (1.5, the fastest speed tested on the robot; may only be lowered) |
 | `vy` | m/s | left positive; shown and accepted only with `HELIOS_CHASSIS_ALLOW_LATERAL=1` |
-| `vyaw` | °/s | counter-clockwise positive, `≤ chassis_max_angular_deg_s` (default 180) |
-| `duration_s` | s | 0.05 to 3525; a move so small that its calibrated command time is below 0.02 s is refused |
+| `vyaw` | °/s | counter-clockwise positive, `≤ chassis_max_angular_deg_s` (180, tested; may only be lowered) |
+| `duration_s` | s | 0.05 to `chassis_max_duration_s` (default 12, the longest move tested on the robot; `config.yaml` can raise it to at most 3525); a move so small that its calibrated command time is below 0.02 s is refused |
 
 Movement is off by default: `HELIOS_CHASSIS_MOTION_ENABLED=1` (or `chassis_motion_enabled: true`) enables it; an empty variable falls back to `config.yaml`, and any other value than `1` (also `true`) keeps it off. With the bot's quick-test script the variables are passed through `sudo`:
 
@@ -17,7 +17,7 @@ Movement is off by default: `HELIOS_CHASSIS_MOTION_ENABLED=1` (or `chassis_motio
 curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo HELIOS_CHASSIS_MOTION_ENABLED=1 HELIOS_CHASSIS_ALLOW_LATERAL=1 bash -s -- <image>
 ```
 
-The `move` reply carries `action_id`, `applied_duration_s` (the calibrated command time), `expected_duration_s` (the worker budget plus 10 s; Core uses it as the dynamic completion wait) and `nominal_velocity_target` (speed × duration per axis). The static `x-completion.timeout` is 3600 s; the duration limit keeps the worker budget (40 s overhead + the longer of requested and applied duration) and stop grace inside it.
+The `move` reply carries `action_id`, `applied_duration_s` (the calibrated command time), `expected_duration_s` (the worker budget plus 10 s; Core uses it as the dynamic completion wait) and `nominal_velocity_target` (speed × duration per axis). The static `x-completion.timeout` is `chassis_max_duration_s` + 75 s (87 s by default): the worker overhead (40 s), 15 s by which the applied duration may exceed the requested one, and the stop grace. Core caps every wait at 3600 s, which gives the 3525 s.
 
 ## Execution
 
@@ -29,7 +29,7 @@ Each move runs `base_drive_worker.py` under the SDK's CPython 3.12 (`/opt/sdk-py
 - zero speed and release on every exit; if the SDK rejects them, a still base (≤ 5 mm / 0.5° for 1 s) confirms the stop;
 - the result on a dedicated pipe, stdout left to the container log with `[base_drive pid=…]` lines; the worker exits right after writing it.
 
-The card (`HeliosChassisMove`, a subclass of `HeliosRelativeMove`) owns the worker lifecycle: asynchronous `stop_move` confirmed by the worker (its reply carries an `expected_duration_s` of 45 s, so a stop does not get the static 3600 s), an unconfirmed-stop latch cleared only by a confirmed `stop_move` recovery, completions posted after the reply that carries the `action_id`. `base_drive` and `loco_relative_move` are linked in `main.py`: while one has a worker running or stopping, the other refuses `move`.
+The card (`HeliosChassisMove`, a subclass of `HeliosRelativeMove`) owns the worker lifecycle: asynchronous `stop_move` confirmed by the worker (its reply carries an `expected_duration_s` of 45 s, so a stop does not get the longest move's static timeout), an unconfirmed-stop latch cleared only by a confirmed `stop_move` recovery, completions posted after the reply that carries the `action_id`. `base_drive` and `loco_relative_move` are linked in `main.py`: while one has a worker running or stopping, the other refuses `move`.
 
 ## Open loop with calibration
 
@@ -47,7 +47,7 @@ The card (`HeliosChassisMove`, a subclass of `HeliosRelativeMove`) owns the work
 
 The straight values are fitted, together with the start detection below, to 41 robot moves of 2026-12-21 and 2026-12-22 (`release.261222.7f2f2f6`, `77b88b2`, `3362ad1`, `831cecd`): 0.2 to 3 m/s commanded, 1 to 7 m long, up to 1.5 m/s reached. 39 of them end within 4.5 % of the model and no `error` entry is needed. The previous 1.35 m/s² and 0.42 s came from moves of about 1 m only, which never got faster than 0.6 m/s; with them, moves of 3 to 6 m ended 10 to 19 % too far.
 
-**Stopping distance.** After the zero command the base rolled 0.4 m from 0.6 m/s, 1.1 m from 1 m/s, 1.4 m from 1.1 m/s and 2.3 m (3 s) from 1.5 m/s. This also applies to `stop_move`. The model gives about 11 m from 3 m/s; that has not been measured.
+**Stopping distance.** After the zero command the base rolled 0.4 m from 0.6 m/s, 1.1 m from 1 m/s, 1.4 m from 1.1 m/s and 2.3 m (3 s) from 1.5 m/s. This also applies to `stop_move`.
 
 The turning values were refitted to 25 turns of 2026-12-22 (`release.261222.3362ad1`). Their reference is wheel odometry × 1.081: over four 90° turns the three gyros in the chassis agree within 1.5° per turn and the wheels read 0.922 to 0.927 of them (0.921 to 0.939 over all 14 turns with a gyro recording), while localization drifted by up to 3° per turn and jumped by 3.7° at rest. Left and right need the same values; the separate ones of the previous revision had followed the scatter.
 
@@ -70,7 +70,7 @@ End points of the robot moves, recomputed for the command times of this calibrat
 
 These runs are also the ones the calibration was fitted to, so new runs will scatter a little more. The same 90 or 180°/s command ends 2 to 3° apart (standard deviation), and most of the turn is then ramp and coast: a start dated 0.1 s wrong costs 3° at 30°/s, 13° at 90°/s and 25° at 180°/s. Open loop cannot remove that: turn at 30°/s, where six repeats stayed within 1.1°, or use `loco_relative_move` where the angle matters. Two further left moves braked at once after the zero command, rolled back 8 cm and ended at 59 and 74 cm; they are left out of the fit. Two backward moves of 2026-12-22 braked the same way and ended at 65 and 75 cm while the chassis reported `122/2` (see Still open). Not covered: sideways other than 1 m/s × 1 s (taken from forward and backward).
 
-The base has not been driven faster than 1.5 m/s, which it reached as commanded; its physical limit is not below that and not known. A short move at a higher commanded speed does not get there either: 3 m/s × 1 s peaks at about 1 m/s. The default limit is therefore 1.5 m/s. `chassis_max_linear_m_s` can be raised to 3.0, but beyond 1.5 m/s the command time is extrapolated from the same ramp: measure such a speed first, with space to spare.
+The base has not been driven faster than 1.5 m/s, which it reached as commanded; its physical limit is not below that and not known. A short move at a higher commanded speed does not get there either: 3 m/s × 1 s peaks at about 1 m/s. The limit is therefore 1.5 m/s and `chassis_max_linear_m_s` can only lower it: beyond that the command time would be extrapolated from the same ramp, and the stopping distance has not been measured. Raising it takes new measurements and a change of `MAX_LINEAR_M_S`.
 
 **Measured error.** `error: [[speed, error], ...]` per direction holds what was measured on the floor at a commanded speed: measured minus requested travel, in m or degrees, positive when the base went too far. It is taken off the travel before the time is computed: interpolated between speeds, proportional to the speed below the first point, constant above the last, and never more than half the travel. If a repeat still shows an error, add it to the entry.
 

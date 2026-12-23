@@ -33,22 +33,29 @@ MOVE_COMPLETION_TIMEOUT_S = 3600
 MOVE_COMPLETION_GRACE_S = 10.0
 # A stop takes up to 2 x STOP_GRACE_S and may queue behind another one; posting it takes up to 5 s.
 STOP_BUDGET_S = 4 * STOP_GRACE_S + 5.0
-DEFAULT_MAX_LINEAR_M_S = 1.5  # the fastest straight speed driven on the robot; config.yaml may raise it
-HARD_MAX_LINEAR_M_S = 3.0
-HARD_MAX_ANGULAR_DEG_S = 180.0
+# The fastest speeds driven on the robot; config.yaml may only lower them.
+MAX_LINEAR_M_S = 1.5
+MAX_ANGULAR_DEG_S = 180.0
+# The longest move driven on the robot; config.yaml may raise it to MOVE_MAX_DURATION_S.
+DEFAULT_MAX_DURATION_S = 12.0
 # Worker setup (feedback 3 s, rest wait 4 s, speed-control acquisition up to ~11 s), the start
 # grace (5 s), settling (<= 9 s) and release (5 s).
 OVERHEAD_S = 40.0
-# The calibrated command time may exceed the requested duration; both stay within this.
-MOVE_MAX_DURATION_S = MOVE_COMPLETION_TIMEOUT_S - 2 * STOP_GRACE_S - OVERHEAD_S - 15.0
+# The calibrated command time may exceed the requested duration by this much.
+COMMAND_MARGIN_S = 15.0
+# What a move takes besides its duration at most: Core's static completion timeout for the card.
+COMPLETION_OVERHEAD_S = OVERHEAD_S + COMMAND_MARGIN_S + 2 * STOP_GRACE_S
+# Core caps every completion wait at an hour.
+MOVE_MAX_DURATION_S = MOVE_COMPLETION_TIMEOUT_S - COMPLETION_OVERHEAD_S
 
 # Per direction: scale = actual / commanded cruise speed, accel and decel in m/s^2 or deg/s^2,
 # lag_s = delay from the zero command to braking. Straight moves are fitted together to 41 moves
 # traced on 2026-12-21/22 (0.2 to 3 m/s commanded, 1 to 7 m, up to 1.5 m/s reached), judged by
 # localization: 39 of them within 4.5 %. The 1.35 m/s^2 fitted before came from 1 m moves only and
-# made 3 to 7 m moves 10 to 19 % too long. Turns are fitted to 25 turns of 2026-12-22, judged by wheel odometry x 1.081, the ratio to the chassis's three gyros (which
-# agree within 1.2 % over four turns); left and right came out alike and no error entry is needed: the means
-# fit within 2 % from 30 to 180 deg/s and from 90 to 360 deg, single turns scatter by 2 to 3 deg (sd).
+# made 3 to 7 m moves 10 to 19 % too long. Turns are fitted to 25 turns of 2026-12-22, judged by
+# wheel odometry x 1.081, the ratio to the chassis's three gyros (which agree within 1.2 % over four
+# turns); left and right came out alike and no error entry is needed: the means fit within 2 % from
+# 30 to 180 deg/s and from 90 to 360 deg, single turns scatter by 2 to 3 deg (sd).
 # error = [[speed, error], ...]: measured minus requested travel (m or deg) at a commanded speed,
 # ascending; it is compensated. Not covered yet: sideways other than 1 m/s x 1 s (taken from forward
 # and backward), anything that gets faster than 1.5 m/s.
@@ -119,11 +126,15 @@ class HeliosChassisMove(HeliosRelativeMove):
         if popen is not None:
             kwargs["popen"] = popen
         super().__init__(config, namespace, ros2, **kwargs)
-        self._max_linear = _positive(config, "chassis_max_linear_m_s", DEFAULT_MAX_LINEAR_M_S)
-        self._max_angular_deg = _positive(config, "chassis_max_angular_deg_s", HARD_MAX_ANGULAR_DEG_S)
-        if self._max_linear > HARD_MAX_LINEAR_M_S or self._max_angular_deg > HARD_MAX_ANGULAR_DEG_S:
-            raise ValueError(f"base_drive limits must stay within {HARD_MAX_LINEAR_M_S:g} m/s "
-                             f"and {HARD_MAX_ANGULAR_DEG_S:g}°/s")
+        self._max_linear = _positive(config, "chassis_max_linear_m_s", MAX_LINEAR_M_S)
+        self._max_angular_deg = _positive(config, "chassis_max_angular_deg_s", MAX_ANGULAR_DEG_S)
+        if self._max_linear > MAX_LINEAR_M_S or self._max_angular_deg > MAX_ANGULAR_DEG_S:
+            raise ValueError(f"base_drive limits may only be lowered below the tested {MAX_LINEAR_M_S:g} m/s "
+                             f"and {MAX_ANGULAR_DEG_S:g}°/s")
+        self._max_duration = _positive(config, "chassis_max_duration_s", DEFAULT_MAX_DURATION_S)
+        if not MOVE_MIN_DURATION_S <= self._max_duration <= MOVE_MAX_DURATION_S:
+            raise ValueError(f"chassis_max_duration_s must be between {MOVE_MIN_DURATION_S:g} "
+                             f"and {MOVE_MAX_DURATION_S:g} s")
         # Off unless the deployment opts in (empty variable: config.yaml decides).
         self._enabled = _flag("HELIOS_CHASSIS_MOTION_ENABLED", config, "chassis_motion_enabled")
         self._allow_lateral = _flag("HELIOS_CHASSIS_ALLOW_LATERAL", config, "chassis_allow_lateral")
@@ -155,9 +166,9 @@ class HeliosChassisMove(HeliosRelativeMove):
                if self._allow_lateral else {}),
             "vyaw": {"type": "number", "minimum": -ang, "maximum": ang, "default": 0,
                      "description": "Yaw rate in degrees/s (positive = counter-clockwise / left)"},
-            "duration_s": {"type": "number", "minimum": MOVE_MIN_DURATION_S, "maximum": MOVE_MAX_DURATION_S,
+            "duration_s": {"type": "number", "minimum": MOVE_MIN_DURATION_S, "maximum": self._max_duration,
                            "description": f"Nominal duration in seconds ({MOVE_MIN_DURATION_S:g} to "
-                                          f"{MOVE_MAX_DURATION_S:g}); the speed is applied for a calibrated "
+                                          f"{self._max_duration:g}); the speed is applied for a calibrated "
                                           "time so that the base covers speed x duration"},
         }
         move_params = ["vx", "vy", "vyaw", "duration_s"] if self._allow_lateral else ["vx", "vyaw", "duration_s"]
@@ -175,14 +186,15 @@ class HeliosChassisMove(HeliosRelativeMove):
                 "info": {"params": [], "description": "Limits, motion switches, calibration and the last "
                                                      "move's result"},
             },
-            "x-completion": {"actions": ["move", "stop_move"], "timeout": MOVE_COMPLETION_TIMEOUT_S,
+            "x-completion": {"actions": ["move", "stop_move"],
+                             "timeout": math.ceil(self._max_duration + COMPLETION_OVERHEAD_S),
                              "grace": MOVE_COMPLETION_GRACE_S},
             "x-resource": "base",
             "x-hooks": {"on_interrupt_motion": {"action": "stop_move"},
                         "on_interrupt_all": {"action": "stop_move"}},
         }
         return [tool("base_drive", "actuator",
-                     f"Helios 底盘移动：按速度和时长开环移动（≤{lin:g} m/s、≤{ang:g}°/s），目标距离为速度×时长；"
+                     f"Helios 底盘移动：按速度和时长开环移动（≤{lin:g} m/s、≤{ang:g}°/s、单次≤{self._max_duration:g} s），目标距离为速度×时长；"
                      "发令时长按各方向标定值换算，停稳后返回实测位移和误差；stop_move 停车。",
                      schema)]
 
@@ -198,7 +210,7 @@ class HeliosChassisMove(HeliosRelativeMove):
             raise RuntimeError(self._calibration_error)
         vx, vy, vyaw, duration = self._validate(args)
         move = plan(vx, vy, vyaw, duration, self._calibration)
-        if move.command_s > MOVE_MAX_DURATION_S + 5:
+        if move.command_s > self._max_duration + COMMAND_MARGIN_S:
             raise ValueError(f"the calibrated command time {move.command_s:.0f} s is too long; shorten duration_s")
         if move.command_s < MIN_COMMAND_S:
             raise ValueError("the move is too small: the base would not start before it has to stop; "
@@ -221,8 +233,8 @@ class HeliosChassisMove(HeliosRelativeMove):
         if args.get("duration_s") is None:
             raise ValueError("duration_s is required")
         duration = _number(args, "duration_s")
-        if not MOVE_MIN_DURATION_S <= duration <= MOVE_MAX_DURATION_S:
-            raise ValueError(f"duration_s must be between {MOVE_MIN_DURATION_S:g} and {MOVE_MAX_DURATION_S:g} s")
+        if not MOVE_MIN_DURATION_S <= duration <= self._max_duration:
+            raise ValueError(f"duration_s must be between {MOVE_MIN_DURATION_S:g} and {self._max_duration:g} s")
         vx, vy, vyaw = (_number(args, key) for key in ("vx", "vy", "vyaw"))
         if vy and not self._allow_lateral:
             raise ValueError("lateral movement (vy) is disabled (chassis_allow_lateral / HELIOS_CHASSIS_ALLOW_LATERAL)")
@@ -262,7 +274,7 @@ class HeliosChassisMove(HeliosRelativeMove):
         return {"state": "moving" if busy else "ready",
                 "motion_enabled": self._enabled,
                 "limits": {"max_linear_m_s": self._max_linear, "max_angular_deg_s": self._max_angular_deg,
-                           "min_duration_s": MOVE_MIN_DURATION_S, "max_duration_s": MOVE_MAX_DURATION_S,
+                           "min_duration_s": MOVE_MIN_DURATION_S, "max_duration_s": self._max_duration,
                            "lateral_enabled": self._allow_lateral},
                 "calibration": self._calibration,
                 "calibration_error": self._calibration_error,

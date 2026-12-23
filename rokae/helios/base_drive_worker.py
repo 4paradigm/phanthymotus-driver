@@ -42,7 +42,7 @@ POS_UNIT, YAW_UNIT = 0.03, math.radians(1.5)
 JUMP_INTERVALS_S = 0.3  # pose jump limit widened by this much travel at the commanded speed
 # Settling after zero: still within these bounds for SETTLE_WINDOW_S, at most SETTLE_LIMIT_S.
 SETTLE_M, SETTLE_RAD = 0.003, math.radians(0.3)
-SETTLE_WINDOW_S, SETTLE_LIMIT_S = 0.4, 9.0  # measured: 3 s from 1.5 m/s, so about 6 s from 3 m/s
+SETTLE_WINDOW_S, SETTLE_LIMIT_S = 0.4, 9.0  # measured: 3 s from 1.5 m/s
 TRACE_PERIOD_S, TRACE_SAMPLES = 0.05, 160  # logged for calibration: first and last 8 s of a move
 TRACE_LINE_BYTES = 3500  # split longer traces: common.logsafe cuts a record at about 4 KB
 
