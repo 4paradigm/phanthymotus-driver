@@ -151,19 +151,6 @@ class Executor:
         for target in frames:
             guard.check(target)
 
-    def deadline_ms(self):
-        seconds = self.config.get('execution_deadline_s')
-        if seconds is None:
-            return None
-        if type(seconds) is not int or seconds <= 0:
-            raise ValueError('invalid_execution_deadline')
-        return seconds * 1000
-
-    def check_deadline(self, duration_ms):
-        limit = self.deadline_ms()
-        if limit is not None and duration_ms > limit:
-            raise ValueError('execution_deadline_exceeded')
-
     def update(self, **fields):
         with self.lock:
             self.task.update(fields)
@@ -179,7 +166,6 @@ class Executor:
             raise ValueError('trajectory_execution_disabled')
         if confirm is not True or type(accepted_ms) is not int or accepted_ms <= 0:
             raise ValueError('motion_confirmation_and_duration_required')
-        self.check_deadline(accepted_ms)
         self.runtime.require_motion_permission()
         guard = Workcell(self.config)
         with self.lock:
@@ -224,7 +210,6 @@ class Executor:
             frames,timing = servo.schedule(path)
             if accepted_ms != timing['proposed_ms']:
                 raise ValueError('duration_not_accepted')
-            self.check_deadline(timing['proposed_ms'])
             for target in frames:
                 if self.cancel.is_set():
                     raise RuntimeError('trajectory_cancelled')
@@ -244,11 +229,6 @@ class Executor:
     def _execute(self, driver, frames, observe, permission, guard, send,
                  require_idle, mark_attempted, failure_feedback):
         require_idle(driver)
-        deadline_ms = self.deadline_ms()
-        deadline = None
-        def check_clock():
-            if deadline is not None and time.monotonic() >= deadline:
-                raise RuntimeError('execution_deadline_missed')
         last = None
         sent_count = 0
         attempted = False
@@ -263,16 +243,12 @@ class Executor:
                     self.cancel.wait(max(0,last+.05-time.monotonic()))
                     if time.monotonic()-last >= .15:
                         raise RuntimeError('trajectory_deadline_missed')
-                check_clock()
                 state,actual = observe()
                 if servo.delta(actual,target) > servo.STEP or (
                         i and servo.delta(actual,frames[i-1]) > servo.STEP):
                     raise RuntimeError('trajectory_tracking_error')
                 started = time.monotonic()
-                if deadline_ms is not None and deadline is None:
-                    deadline = started + deadline_ms/1000
                 def frame_permission():
-                    check_clock()
                     permission()
                     if time.monotonic()-started >= .14:
                         raise RuntimeError('trajectory_submission_timeout')
@@ -284,7 +260,6 @@ class Executor:
                 self.update(frames_sent=sent_count,motion_output=True)
                 # Await a new measurement before issuing any later target.
                 while True:
-                    check_clock()
                     measured,actual = observe()
                     if measured.feedback_time > sent_at and servo.delta(actual,target) <= math.radians(.05):
                         break
@@ -295,9 +270,7 @@ class Executor:
                             actual_xyz_mm=list(arm.tip(arm.fk(actual)[-1])),
                             target_joints_deg=list(map(math.degrees,target)))
             permission()
-            check_clock()
             require_idle(driver)
-            check_clock()
             return dict(state='completed',executed=True)
         except Exception as exc:
             held = False

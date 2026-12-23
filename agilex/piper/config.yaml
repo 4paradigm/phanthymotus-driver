@@ -9,7 +9,6 @@ trajectory:
   target_arm: left  # Shanghai test unit: physical left arm confirmed.
   target_can_interface: can_b
   execution_enabled: false
-  execution_deadline_s: 10  # Reject slower plans; do not accelerate beyond the validated profile.
   workspace_mm: null  # Surveyed base-frame keep-in box, two XYZ corners.
   obstacles_mm: null  # Surveyed keep-out boxes, including the parked other arm.
   table_z_mm: null  # Measured support-surface height in the active arm base frame.
