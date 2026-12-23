@@ -56,16 +56,21 @@ FORCE_LEVELS = ("gentle", "medium", "firm")
 #   - verified on Tianyi 2.0 (10.100.129.72, 2026-12-23):
 #       * -11.5 cm placed extended fingertips on the bottle front surface while
 #         stopping the palm pocket 6.4 cm short; -6.8 cm aligns TCP with MCP.
-#       * +3.2 cm lateral offset + 0.8 cm palm_clear (= 4.0 cm) was tighter than
-#         bottle radius (3.5 cm) + finger half-thickness (~1.0 cm) = 4.5 cm, so
-#         extended fingertips grazed and tipped the bottle during straight
-#         insertion; +4.5 cm + 1.5 cm palm_clear (= 6.0 cm) leaves ~1.5 cm clean
-#         air gap while curled Inspire fingers (~8.5 cm sweep) still wrap firmly.
-INSPIRE_GRASP_POCKET_XYZ = (0.045, 0.0, -0.068)
+#       * +3.2 cm is the Inspire hand's own fixed palm-pocket normal offset
+#         (independent of object size); object-size-dependent lateral clearance
+#         during insertion is computed dynamically from measured `width_m` in
+#         `plan_grasp_alignment()` using `_INSPIRE_FINGER_HALF_THICKNESS_M` +
+#         `_INSERT_LATERAL_AIR_GAP_M`.
+INSPIRE_GRASP_POCKET_XYZ = (0.032, 0.0, -0.068)
 LEFT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 0.0, 1.0, 0.0, 0.0)
 RIGHT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 1.0, 0.0, 0.0, 0.0)
 
 INSPIRE_FINGER_LENGTH_M = 0.073
+# Physical half-thickness of Inspire RH56 fingers/palm pad (~1.0 cm) plus target
+# non-contact air gap (~1.5 cm) used by `plan_grasp_alignment()` to derive
+# object-width-adaptive lateral insertion clearance (`0.5 * width_m + 1.0 + 1.5 cm`).
+_INSPIRE_FINGER_HALF_THICKNESS_M = 0.010
+_INSERT_LATERAL_AIR_GAP_M = 0.015
 # Estimated radial capsule radius across palm/fingers (~9 cm width, pending caliper
 # measurement; finger length is represented by the palm_link -> tcp_offset segment).
 INSPIRE_ENVELOPE_RADIUS_M = 0.045
@@ -320,10 +325,20 @@ def plan_grasp_alignment(
     if gtype == "pinch":
         dy_tcp = -0.012
     elif gtype in ("power", "wide"):
-        # Extra 1.5 cm outward palm clearance during straight insertion (on top of
-        # 4.5 cm TCP lateral offset -> 6.0 cm total) so extended fingers (~1 cm
-        # half-thickness) glide past a 7 cm bottle without poking it over.
-        palm_clear = 0.015
+        # Compute lateral palm clearance dynamically from the measured object width
+        # rather than assuming one fixed bottle radius:
+        #   desired palm-plane offset = object half-width + finger half-thickness + air gap
+        # Subtract the hand's static tcp_offset.x so narrow bottles, standard 7 cm
+        # bottles, and 9.5 cm mugs all get the same ~1.5 cm non-contact air gap
+        # during straight insertion while remaining within Inspire finger wrap reach.
+        obj_half_w = 0.5 * float(width_m) if width_m is not None else 0.0325
+        desired_lateral_m = (
+            obj_half_w + _INSPIRE_FINGER_HALF_THICKNESS_M + _INSERT_LATERAL_AIR_GAP_M
+        )
+        palm_clear = max(
+            0.0,
+            min(0.045, desired_lateral_m - float(INSPIRE_GRASP_POCKET_XYZ[0])),
+        )
         dx_tcp = +palm_clear if resolved_side == "left" else -palm_clear
     elif gtype == "support":
         dy_tcp = -0.025
