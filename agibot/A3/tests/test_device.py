@@ -692,11 +692,10 @@ class ToolInventoryTests(unittest.TestCase):
                             if line.startswith("COPY ") and line.endswith("/work/agibot/A3/")))
 
     def test_ffmpeg_is_installed_from_the_hashed_lock_not_unsigned_apt(self):
-        # ffmpeg comes from the imageio-ffmpeg wheel pinned in
-        # requirements.media.lock; the ros-base apt sources are unsigned.
+        # The shared media lock keeps both drivers on the same encoder.
         dockerfile = (DEVICE_DIR / "Dockerfile").read_text(encoding="utf-8")
-        lock = (DEVICE_DIR / "requirements.media.lock").read_text(encoding="utf-8")
-        self.assertIn("COPY requirements.media.lock ", dockerfile)
+        lock = (REPO_ROOT / "common" / "requirements.media.lock").read_text(encoding="utf-8")
+        self.assertIn("COPY common/requirements.media.lock ", dockerfile)
         self.assertIn("--require-hashes", dockerfile)
         self.assertNotIn("--allow-unauthenticated", dockerfile)
         self.assertNotIn("AllowInsecureRepositories", dockerfile)
