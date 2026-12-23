@@ -20,8 +20,7 @@ def build(box=(NEAR + 0.80, 0.0), config=None):
     world = sim.World(box[0], box[1], 0.51, 0.22)
     base, arm, lift = sim.SimBase(world), sim.SimArm(world), sim.SimLift(world)
     worker = sim.SimWorker()
-    settings = {'camera_topic': '/head/camera/rgb', 'robot': dict(sim.ROBOT), 'distance_table': sim.TABLE,
-                'retry_distances_cm': [44, 52], **(config or {})}
+    settings = {'robot': dict(sim.ROBOT), 'distance_table': sim.TABLE, 'retry_distances_cm': [44, 52], **(config or {})}
     plugin = CartonPickPlugin(settings, worker, None, sim.URDF, 'cruzr', None,
                               parts={'vision': sim.SimVision(world), 'base': base, 'arm': arm, 'lift': lift})
     base.notify = plugin._base_notified
@@ -111,10 +110,60 @@ class CartonPickTests(unittest.TestCase):
         self.assertEqual({field: 0.0 for field in sim.ARM_JOINT_FIELDS}, snapshot['left_deg'])
         self.assertEqual(snapshot['left_deg'], snapshot['right_deg'])
 
-    def test_start_refuses_without_a_vision_frame(self):
+    def test_the_card_opens_its_own_camera_and_detector_and_releases_them(self):
+        class FakeCamera:
+            def __init__(self):
+                self.calls = []
+
+            def dispatch(self, action, args):
+                self.calls.append((action, args.get('instance_id')))
+                return {'state': 'running', 'topic_out': [{'topic': '/robot/camera/head/rgb', 'format': 'image/jpeg'}]}
+
+        class FakeVop:
+            def __init__(self):
+                self.calls = []
+
+            def call(self, arguments):
+                self.calls.append(arguments)
+                return {'state': 'running'}
+
+        frames = {'timestamp': 3.0, 'objects': [{'name': 'cardboard box', 'confidence': 0.9, 'bbox': [240, 200, 400, 420]}]}
+
+        class FakeVision:
+            made = []
+
+            def __init__(self, namespace, ros2, topic):
+                self.topic = topic
+                FakeVision.made.append(topic)
+
+            def latest(self, after=None, timeout_s=5.0):
+                return frames
+
+        original = carton_pick.Vision
+        carton_pick.Vision = FakeVision
+        self.addCleanup(setattr, carton_pick, 'Vision', original)
+        world = sim.World(NEAR + 0.80, 0.0, 0.51, 0.22)
+        camera, vop = FakeCamera(), FakeVop()
+        plugin = CartonPickPlugin({'robot': dict(sim.ROBOT), 'distance_table': sim.TABLE}, sim.SimWorker(), None, sim.URDF,
+                                  'robot', None, parts={'base': sim.SimBase(world), 'arm': sim.SimArm(world),
+                                                        'lift': sim.SimLift(world), 'camera': camera, 'vop': vop})
+        self.assertTrue(plugin.owns_vision)
+        self.assertEqual('ready', plugin.dispatch('start', {})['state'])
+        self.assertEqual(('start', 'carton_pick'), camera.calls[0])
+        self.assertEqual({'action': 'start', 'input_topic': '/robot/camera/head/rgb'}, vop.calls[0])
+        self.assertEqual(['/robot/camera/head/rgb/objects'], FakeVision.made)
+        self.assertEqual('/robot/camera/head/rgb', plugin.dispatch('info', {})['camera_topic'])
+        plugin.dispatch('stop', {})
+        self.assertEqual({'action': 'stop'}, vop.calls[-1])
+        self.assertEqual(('stop', 'carton_pick'), camera.calls[-1])
+        self.assertIsNone(plugin.vision)
+
+    def test_a_detector_started_by_someone_else_is_left_alone(self):
         plugin, *_ = build()
-        plugin.vision.latest = lambda after=None, timeout_s=0.0: None
-        self.assertEqual('no_vision_frame', plugin.dispatch('start', {})['error'])
+        self.assertFalse(plugin.owns_vision)
+        original = plugin.vision
+        plugin.dispatch('stop', {})
+        self.assertIs(original, plugin.vision)
 
 
 if __name__ == '__main__':

@@ -53,7 +53,6 @@ plugins:
     enabled: true
     # Test branch: these dimensions are assumed, not measured on the robot.
     # The card refuses to grasp until `measured` is set to true.
-    camera_topic: ''
     robot:
       measured: false
       cm_per_pixel: 0.35

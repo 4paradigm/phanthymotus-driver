@@ -15,8 +15,10 @@ the robot first; until they are marked measured, the card refuses to grasp.
 import json
 import threading
 import time
+import urllib.request
 from uuid import uuid4
 
+from camera import CameraCard
 from carton_kinematics import (ARM_JOINT_FIELDS, ArmModel, left_raw_to_symmetric_deg, mirror_signs,
                                right_raw_to_symmetric_deg, symmetric_deg_to_left_raw, symmetric_deg_to_right_raw)
 from carton_plan import aligned, base_moves, box_geometry, lift_target, wrist_targets
@@ -46,6 +48,27 @@ APPROACH_ABOVE_M = 0.10
 
 class Cancelled(Exception):
     pass
+
+
+class VopClient:
+    """Calls the vop tool of the perception server on this robot."""
+
+    def __init__(self, url):
+        self.url, self._id = url, 0
+
+    def call(self, arguments):
+        self._id += 1
+        payload = json.dumps({'jsonrpc': '2.0', 'id': self._id, 'method': 'tools/call',
+                              'params': {'name': 'vop', 'arguments': arguments}}).encode()
+        request = urllib.request.Request(self.url, data=payload, headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                reply = json.loads(response.read())
+        except OSError as exc:
+            raise RuntimeError('vop_unreachable:' + type(exc).__name__) from None
+        if 'error' in reply:
+            raise RuntimeError('vop_error:' + str(reply['error']))
+        return json.loads(reply['result']['content'][0]['text'])
 
 
 class Vision:
@@ -89,6 +112,7 @@ class CartonPickPlugin:
     def __init__(self, config, worker, gate, urdf, namespace, ros2, parts=None):
         self.worker = worker
         self.gate = gate
+        self.namespace, self.ros2 = namespace, ros2
         self.lock = threading.RLock()
         self.cancelled = threading.Event()
         self.thread = None
@@ -106,7 +130,9 @@ class CartonPickPlugin:
         self.lift_m = float(config.get('lift_position_m', -0.32))
         self.max_forward_m = float(config.get('max_forward_m', 1.5))
         self.min_confidence = float(config.get('min_confidence', 0.6))
-        self.camera_topic = config.get('camera_topic', '')
+        self.vop_url = config.get('vop_url', 'http://127.0.0.1:15720/mcp')
+        self.camera_instance = config.get('camera_instance', 'carton_pick')
+        self.owns_vision = 'vision' not in (parts or {})
         self.base_done = {}
         self.base_events = {}
         parts = parts or {}
@@ -115,7 +141,36 @@ class CartonPickPlugin:
         self.base = parts.get('base') or BaseDrivePlugin(config.get('base_drive', {}), worker, gate, notify=self._base_notified)
         self.arm = parts.get('arm') or ArmControlPlugin(config.get('arm_control', {}), worker, gate, urdf)
         self.lift = parts.get('lift') or LiftPlugin(config.get('lifting', {}), worker, gate, urdf)
-        self.vision = parts.get('vision') or Vision(namespace, ros2, self.camera_topic + '/objects' if self.camera_topic else '')
+        self.camera = parts.get('camera') or CameraCard({}, namespace, worker, ros2)
+        self.vop = parts.get('vop') or VopClient(self.vop_url)
+        self.vision = parts.get('vision')
+        self.camera_topic = ''
+
+    def _open_vision(self):
+        """Start a head camera and the detector on it, then follow the detections."""
+        reply = self.camera.dispatch('start', {'instance_id': self.camera_instance, 'device_path': 'camera-head-rgbd',
+                                               'channel': 'rgb'})
+        topics = [entry.get('topic') for entry in reply.get('topic_out') or []]
+        self._check(bool(topics) and isinstance(topics[0], str), 'camera_not_available:' + str(reply.get('error')))
+        self.camera_topic = topics[0]
+        self.vop.call({'action': 'start', 'input_topic': self.camera_topic})
+        self.vision = Vision(self.namespace, self.ros2, self.camera_topic + '/objects')
+        self._check(self._frame() is not None, 'no_vision_frame')
+
+    def _close_vision(self):
+        """Release what the card started; leaves cameras and detectors started by others alone."""
+        if not self.owns_vision:
+            return
+        try:
+            self.vop.call({'action': 'stop'})
+        except Exception:
+            pass
+        try:
+            self.camera.dispatch('stop', {'instance_id': self.camera_instance})
+        except Exception:
+            pass
+        self.vision = None
+        self.camera_topic = ''
 
     def _base_notified(self, ident, status, result, name):
         with self.lock:
@@ -126,7 +181,7 @@ class CartonPickPlugin:
 
     def get_tool(self):
         schema = action_schema({
-            'start': ([], '检查标定、视觉话题和手臂状态；不产生运动。'),
+            'start': ([], '启动一个头部相机和物体识别，并检查标定和手臂状态；不产生运动。'),
             'info': ([], '读取卡片状态、标定参数和机器人尺寸是否已测量。'),
             'status': ([], '查询当前动作的进度和最近结果。'),
             'snapshot': ([], '读取双臂当前的关节角度，用于测量。'),
@@ -403,10 +458,14 @@ class CartonPickPlugin:
 
     def dispatch(self, action, args):
         if action == 'stop':
+            if self.active:
+                self.cancelled.set()
+            self._close_vision()
             return {'state': 'idle'}
         if action == 'info':
-            return {'state': self.state, 'camera_topic': self.camera_topic, 'target_distance_cm': self.robot.get('grasp_distance_cm'),
-                    'dimensions_measured': self.robot.get('measured') is True, 'latest': self.latest}
+            return {'state': self.state, 'camera_topic': self.camera_topic, 'vision_open': self.vision is not None,
+                    'target_distance_cm': self.robot.get('grasp_distance_cm'), 'dimensions_measured': self.robot.get('measured') is True,
+                    'latest': self.latest}
         if action == 'status':
             with self.lock:
                 active, latest = self.active, self.latest
@@ -419,8 +478,8 @@ class CartonPickPlugin:
                 return {'state': 'error', 'error': str(exc)}
         if action == 'start':
             try:
-                self._check(self.camera_topic, 'camera_topic_not_configured')
-                self._check(self._frame() is not None, 'no_vision_frame')
+                if self.vision is None:
+                    self._open_vision()
                 self._safety_clear()
             except Exception as exc:
                 return {'state': 'error', 'error': str(exc) or 'cancelled'}
