@@ -337,7 +337,7 @@ def test_inspire_eef_profile_and_alignment_planner():
         "left", handoff={"standoff_m": 0.12, "target_extent_m": [0.065, 0.11]}
     )
     assert plan_r["grasp_type"] == "power"
-    assert plan_r["align_and_insert"]["insert_depth_m"] == pytest.approx(0.12 + 0.0325, abs=1e-4)
+    assert plan_r["align_and_insert"]["insert_depth_m"] == pytest.approx(0.12 + 0.01625, abs=1e-4)
     assert plan_r["align_and_insert"]["offset_tcp"][0] == -plan_l["align_and_insert"]["offset_tcp"][0]
     assert prof["arms"]["arm_l"]["tcp_offset"][:3] == pytest.approx([0.045, 0.0, -0.068], abs=1e-4)
 

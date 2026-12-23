@@ -72,8 +72,8 @@ INSPIRE_ENVELOPE_RADIUS_M = 0.045
 # 16 cm standoff leaves ~8.7 cm clear air gap in front of extended fingertips (~7.3 cm overhang)
 # so wrist reorientation and transparent-object depth jitter during `approach` never brush the object.
 INSPIRE_DEFAULT_STANDOFF_M = 0.16
-# Default insert carries palm pocket across standoff (16 cm) + ~3 cm front-surface-to-center depth.
-INSPIRE_DEFAULT_INSERT_M = 0.19
+# Default insert carries palm pocket across standoff (16 cm) + ~1.5 cm median-depth-to-center offset.
+INSPIRE_DEFAULT_INSERT_M = 0.175
 INSPIRE_DEFAULT_RETREAT_M = 0.14
 # Maximum comfortable span between opposed thumb tip and curled fingers (~11 cm).
 INSPIRE_MAX_GRASP_WIDTH_M = 0.11
@@ -297,21 +297,21 @@ def plan_grasp_alignment(
         except (TypeError, ValueError):
             pass
 
-    # Depth-camera target_position_base lies on the object's front surface rather
-    # than its geometric center; for palm-enclosing grasps (power/wide/support),
-    # add half the object width so the palm pocket reaches the object axis and
-    # curling fingers wrap behind it instead of touching only the front surface.
+    # Median depth over a cylindrical object already sits ~1-1.5 cm behind the front
+    # tangent, so add ~0.25 * width (clamped [1.0, 2.0] cm, default 1.5 cm) rather
+    # than a full radius; verified on Tianyi 2.0 opaque-bottle video (2026-12-23)
+    # where +3.5 cm over-inserted the wrist base ~2 cm past the bottle center.
     surface_to_center_m = (
-        max(0.015, min(0.040, 0.5 * float(width_m)))
+        max(0.010, min(0.020, 0.25 * float(width_m)))
         if width_m is not None
-        else 0.030
+        else 0.015
     )
     if gtype == "pinch":
         insert_depth_m = max(0.0, standoff_m - 0.025)
     elif gtype == "wide":
-        insert_depth_m = max(0.0, standoff_m + min(0.030, surface_to_center_m))
+        insert_depth_m = max(0.0, standoff_m + min(0.018, surface_to_center_m))
     elif gtype == "support":
-        insert_depth_m = max(0.0, standoff_m + 0.025)
+        insert_depth_m = max(0.0, standoff_m + 0.015)
     else:
         insert_depth_m = max(0.0, standoff_m + surface_to_center_m)
 
