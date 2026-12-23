@@ -242,7 +242,7 @@ class GasSensorPlugin:
     def _open(self) -> dict:
         with self.lock:
             if self._stop_pending:
-                return {"state": "error", "error": "gas stop not confirmed; retry stop"}
+                return {**self._info(), "error": "gas stop not confirmed; retry stop"}
             if self.worker is not None and self.worker.is_alive():
                 return self._info()
         if self.publisher is None:
@@ -310,7 +310,7 @@ class GasSensorPlugin:
                 if worker.is_alive():
                     with self.lock:
                         self.error = "gas worker has not stopped; retry stop"
-                    return {"state": "error", "error": self.error}
+                        return self._info()
 
             with self.lock:
                 self.worker = None

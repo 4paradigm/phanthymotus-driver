@@ -394,12 +394,23 @@ class RecoveryTests(unittest.TestCase):
         card.prepare_publisher()
         card.worker = Mock()
         card.worker.is_alive.return_value = True
-        self.assertEqual("error", card.dispatch("stop", {})["state"])
-        self.assertEqual("error", card.dispatch("info", {})["state"])
+        stopped = card.dispatch("stop", {})
+        info = card.dispatch("info", {})
+        self.assertEqual("error", info["state"])
+        self.assertFalse(info["fresh"])
+        self.assertIsNone(info["age_s"])
+        self.assertEqual("—", info["Oxygen"])
+        self.assertEqual(card.get_tool()["topic_out"], info["topic_out"])
         card.worker.is_alive.return_value = False
         with patch("deep_robotics.lynx_m20.gas_sensor.socket.socket") as sock:
-            self.assertEqual("error", card.dispatch("start", {})["state"])
+            blocked = card.dispatch("start", {})
             sock.assert_not_called()
+        for reply, reason in (
+            (stopped, "gas worker has not stopped; retry stop"),
+            (blocked, "gas stop not confirmed; retry stop"),
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual({**info, "error": reason}, reply)
         self.assertEqual("idle", card.dispatch("stop", {})["state"])
 
     def test_stop_status_publish_can_retry_without_reopening_relay(self):
