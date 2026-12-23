@@ -122,7 +122,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | PncService@ADU:53176 | ActionNaviToPose / ActionNaviToPoint / … | `controlled_spatial` (`navigate_to_pose`/`navigate_to_tag`) | `task_id=0` auto-assigns; driver remembers the assigned id |
 | PncService@ADU:53176 | ActionGetState | `controlled_spatial` navigation completion polling | |
 | PncService@ADU:53176 | ActionCancelTask / ActionEmergencyStop / … | `controlled_spatial` (`stop_nav`) | |
-| SkillPilotService@MDU:52893 | AutoCharging | `auto_charging` | START/STOP/RESET; trigger AGENT=1. START requires MOTION posture and a fresh Idle/Finished SkillPilot state; `charge_stop` requires boolean `confirm=true` unless fresh `SkillPilotState` confirms not charging (`auto_charging != AutoChargingState_Charging` and `battery` contains `NotCharging`), including while a `charge_start` is in progress (card `stop` and `interrupt_charge` do not require confirm); RESET clears Failed back to Idle. ACP holds `base` during docking and stopping. |
+| SkillPilotService@MDU:52893 | AutoCharging | `auto_charging` | START/STOP/RESET; trigger AGENT=1. START requires MOTION posture and a fresh Idle/Finished SkillPilot state; `charge_stop` requires boolean `confirm=true` (otherwise rejected with `user_confirmation_required`) unless fresh `SkillPilotState` confirms not charging (`auto_charging != AutoChargingState_Charging` and `battery` contains `NotCharging`), including while a `charge_start` is in progress (card `stop` and `interrupt_charge` do not require confirm); RESET clears Failed back to Idle. ACP holds `base` during docking and stopping. |
 
 ### ROS 2 topics (robot domain 232, BEST_EFFORT QoS)
 
@@ -149,8 +149,8 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 
 | Topic | pb type | Driver tool | Notes |
 |---|---|---|---|
-| `/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel` | BmsStateChannel | `battery` | ~100 Hz on robot; dedicated `MutuallyExclusiveCallbackGroup` on `robot` node; latest raw sample decoded at 1 Hz on its own `MutuallyExclusiveCallbackGroup` timer (nothing published while silent) into optional `sample_time_s` (omitted when timestamp is absent or 0), `charger_connected`, `charging`, per-pack `pack{i}_soc_percent`/`pack{i}_voltage_v`/`pack{i}_current_a`/`pack{i}_temperature_c` (0.1 °C temperature unit inferred from live readings; not documented by vendor), and optional `pack{i}_fault`. |
-| `/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel` | EmergencyStateChannel | `estop` | ~100 Hz on robot; dedicated `MutuallyExclusiveCallbackGroup` on `robot` node; latest raw sample decoded via `_protobuf_flat_json` and published at 1 Hz (nothing published while silent). |
+| `/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel` | BmsStateChannel | `battery` | ~100 Hz on robot; dedicated `MutuallyExclusiveCallbackGroup` on `robot` node; decoded and published inside the subscription callback at 1 Hz (silent when no messages arrive) into optional `sample_time_s` (omitted when timestamp is absent or 0), `charger_connected`, `charging`, per-pack `pack{i}_soc_percent`/`pack{i}_voltage_v`/`pack{i}_current_a`/`pack{i}_temperature_c` (raw mV, mA, and 0.1 °C units inferred from live readings; not documented by vendor), and optional `pack{i}_fault`. |
+| `/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel` | EmergencyStateChannel | `estop` | ~100 Hz on robot; dedicated `MutuallyExclusiveCallbackGroup` on `robot` node; decoded via `_protobuf_flat_json` inside the subscription callback and published at 1 Hz during steady state or immediately when non-`header_*` state changes (silent when no messages arrive). |
 
 ### MQTT skill state
 

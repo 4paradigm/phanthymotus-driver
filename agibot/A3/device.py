@@ -857,8 +857,6 @@ class A3Nodes:
         self.values = {}
         self._skill_status_received_at = 0.0
         self._skill_state_subscriber = None
-        self._slow_state_pending = {}
-        self._slow_state_streams = {}
 
         self._String = String
         self._JointState = JointState
@@ -1207,37 +1205,58 @@ class A3Nodes:
             bms_topic = "/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel"
             estop_topic = "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel"
 
-            def subscribe_slow_state(key, robot_topic, decoder):
+            def subscribe_slow_state(key, robot_topic, decoder, publish_on_change=False):
                 core_topic = _core_topic(namespace, key)
                 pub = self.core.create_publisher(String, core_topic, 5)
-                self._slow_state_streams[key] = (pub, decoder)
                 received = 0
+                last_handled_at = None
+                last_state = None
 
                 def on_state(msg):
-                    nonlocal received
-                    with self.lock:
-                        received += 1
-                        count = received
-                        self._slow_state_pending[key] = msg
-                    if count == 1 or count % 6000 == 0:
-                        print(f"[state] received={count} key={key} topic={robot_topic}", flush=True)
+                    nonlocal received, last_handled_at, last_state
+                    received += 1
+                    if received == 1 or received % 6000 == 0:
+                        print(f"[state] received={received} key={key} topic={robot_topic}", flush=True)
+                    now = time.monotonic()
+                    due = last_handled_at is None or now - last_handled_at >= 1.0
+                    if not due and not publish_on_change:
+                        return
+                    try:
+                        value = decoder(msg)
+                    except Exception as exc:
+                        if not publish_on_change:
+                            last_handled_at = now
+                        count = self._stream_errors.get(key, 0) + 1
+                        self._stream_errors[key] = count
+                        if count == 1 or count % 100 == 0:
+                            print(f"[state] decode failed key={key} topic={robot_topic} "
+                                  f"count={count} error={exc}", flush=True)
+                        return
+                    if publish_on_change:
+                        # Publish estop transitions immediately instead of waiting for the 1 Hz
+                        # cadence; exclude header_* timestamps so steady state stays at 1 Hz.
+                        state = {k: v for k, v in value.items() if not k.startswith("header_")}
+                        if not due and state == last_state:
+                            return
+                    output = self._String()
+                    output.data = json.dumps(value, ensure_ascii=False)
+                    pub.publish(output)
+                    last_handled_at = now
+                    if publish_on_change:
+                        last_state = state
 
                 # Separate mutually exclusive groups stop high-rate odom/IMU on the
                 # default group from starving BMS/estop and keep the two isolated.
                 group = MutuallyExclusiveCallbackGroup()
-                try:
-                    self.robot.create_subscription(
-                        wrapper_type, robot_topic, on_state, sensor_qos, callback_group=group)
-                except TypeError:
-                    # Test doubles and old rclpy releases may not expose callback_group.
-                    self.robot.create_subscription(wrapper_type, robot_topic, on_state, sensor_qos)
+                self.robot.create_subscription(
+                    wrapper_type, robot_topic, on_state, sensor_qos, callback_group=group)
                 self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": "data/json"}
 
             # BMS/emergency writers on the robot use the sensor-data
             # (BEST_EFFORT) profile.  Do not force RELIABLE here: DDS treats
             # that as incompatible and the state stream then stays empty.
             subscribe_slow_state("battery", bms_topic, self._decode_bms)
-            subscribe_slow_state("estop", estop_topic, self._decode_emergency)
+            subscribe_slow_state("estop", estop_topic, self._decode_emergency, publish_on_change=True)
             print(f"[state] subscribed battery={bms_topic} estop={estop_topic}", flush=True)
         else:
             missing = "a3_aimdk protobuf" if self._pb is None else "ros2_plugin_proto RosMsgWrapper"
@@ -1246,13 +1265,6 @@ class A3Nodes:
         plugins_cfg = config.get("plugins", {})
         if plugins_cfg.get("auto_charging", {}).get("enabled"):
             self._start_skill_state(namespace)
-
-        # BMS and emergency topics publish at ~100 Hz; decode and forward only
-        # the latest received sample at 1 Hz so silent periods emit nothing.
-        # Use a dedicated group so 500 Hz IMU on the default group cannot starve it.
-        if hasattr(self.robot, "create_timer"):
-            self._slow_state_timer = self.robot.create_timer(
-                1.0, self._publish_slow_states, callback_group=MutuallyExclusiveCallbackGroup())
 
         self.audio_topics = {}
         self._audio_publishers = {}
@@ -1365,27 +1377,6 @@ class A3Nodes:
                     raise ValueError(f"未收到实时地图定位数据 ({issue})，请先检查定位与 DDS 配置")
                 self._localization_ready.wait(
                     min(0.05, remaining) if self._localization_relay is not None else remaining)
-
-    def _publish_slow_states(self):
-        with self.lock:
-            pending = [(key, self._slow_state_pending.pop(key))
-                       for key in self._slow_state_streams
-                       if key in self._slow_state_pending]
-        for key, msg in pending:
-            pub, decoder = self._slow_state_streams[key]
-            try:
-                value = decoder(msg)
-            except Exception as exc:
-                count = self._stream_errors.get(key, 0) + 1
-                self._stream_errors[key] = count
-                if count == 1 or count % 100 == 0:
-                    robot_topic = self.streams[key]["robot_topic"]
-                    print(f"[state] decode failed key={key} topic={robot_topic} "
-                          f"count={count} error={exc}", flush=True)
-                continue
-            output = self._String()
-            output.data = json.dumps(value, ensure_ascii=False)
-            pub.publish(output)
 
     def _audio_chunk(self, msg):
         out = self._AudioChunk()
@@ -2002,14 +1993,8 @@ class A3Nodes:
         return bytes(data)
 
     def _decode_bms(self, msg):
-        if self._pb is None:
-            return self._wrapper_json(msg)
         channel = self._pb["bms"]()
-        try:
-            channel.ParseFromString(self._wrapper_bytes(msg))
-        except Exception:
-            self._log_pb_decode_failure("battery", msg)
-            return self._wrapper_json(msg)
+        channel.ParseFromString(self._wrapper_bytes(msg))
         raw = self._protobuf_json(channel)
         timestamp = (raw.get("header") or {}).get("timestamp") or {}
         packs = raw.get("bms_datas") or []
@@ -2031,22 +2016,9 @@ class A3Nodes:
         return out
 
     def _decode_emergency(self, msg):
-        if self._pb is None:
-            return self._wrapper_json(msg)
         channel = self._pb["estop"]()
-        try:
-            channel.ParseFromString(self._wrapper_bytes(msg))
-        except Exception:
-            self._log_pb_decode_failure("estop", msg)
-            return self._wrapper_json(msg)
+        channel.ParseFromString(self._wrapper_bytes(msg))
         return self._protobuf_flat_json(channel)
-
-    def _log_pb_decode_failure(self, key, msg):
-        count = self._stream_errors.get(key, 0) + 1
-        self._stream_errors[key] = count
-        if count == 1 or count % 100 == 0:
-            print(f"[state] protobuf decode failed key={key} count={count} "
-                  f"bytes={len(self._wrapper_bytes(msg))}", flush=True)
 
     @staticmethod
     def _protobuf_json(message):
@@ -2064,14 +2036,6 @@ class A3Nodes:
         flat = {}
         _flatten_json(nested, "", flat)
         return flat
-
-    @classmethod
-    def _wrapper_json(cls, msg):
-        return {
-            "serialization_type": str(getattr(msg, "serialization_type", "")),
-            "context": [str(item) for item in getattr(msg, "context", [])],
-            "data_size": len(cls._wrapper_bytes(msg)),
-        }
 
     def _start_skill_state(self, namespace):
         status_type = (self._pb or {}).get("skill")
@@ -3440,9 +3404,14 @@ class EstopPlugin:
 
     def get_tool(self):
         if self.has_stream:
-            return _stream_tool("estop", self.nodes.streams["estop"],
-                                "急停状态流（有线/无线/软件急停 + 各类传感器报警）")
-        return tool("estop", "sensor", "急停状态（a3_aimdk protobuf 未加载）",
+            return _stream_tool(
+                "estop",
+                self.nodes.streams["estop"],
+                "Emergency-stop state stream (wired/wireless/software e-stop and sensor alarms), "
+                "published at 1 Hz during steady state, immediately when state changes, and silent "
+                "when no messages are received.",
+            )
+        return tool("estop", "sensor", "Emergency-stop state stream (unavailable: a3_aimdk protobuf not loaded)",
                     topic_out=[{"topic": _core_topic(self.nodes.namespace, "estop"),
                                 "format": "data/json"}])
 
@@ -6576,7 +6545,7 @@ class AutoChargingPlugin:
         schema = action_schema(self.ACTIONS, {
             "confirm": {
                 "type": "boolean",
-                "description": "Required true to confirm charge_stop unless fresh SkillPilotState reports not charging.",
+                "description": "True when the user has confirmed this charge_stop; required unless fresh SkillPilotState reports not charging.",
             },
         })
         schema["x-is-dangerous"] = True
@@ -6698,8 +6667,8 @@ class AutoChargingPlugin:
             _, status = self.nodes.skill_status_sample()
             if not self._is_known_not_charging(status):
                 return _rejected(
-                    "INVALID_ARGUMENT",
-                    "charge_stop requires boolean confirm=true when charging or when fresh SkillPilotState not-charging status is unavailable",
+                    "user_confirmation_required",
+                    "charge_stop is not confirmed, and the robot is charging or no fresh SkillPilotState shows that it is not charging",
                 )
         with self._lock:
             pending = self._pending

@@ -120,8 +120,8 @@ class FakeNode:
             return True
         return False
 
-    def create_timer(self, period, callback, callback_group=None):
-        timer = types.SimpleNamespace(period=period, callback=callback, callback_group=callback_group)
+    def create_timer(self, period, callback):
+        timer = types.SimpleNamespace(period=period, callback=callback)
         self.timers.append(timer)
         return timer
 
@@ -5181,6 +5181,7 @@ class RpcDispatchTests(unittest.TestCase):
         schema = charging_tool["inputSchema"]
         self.assertTrue(schema["x-is-dangerous"])
         self.assertEqual(schema["properties"]["confirm"]["type"], "boolean")
+        self.assertIn("user has confirmed", schema["properties"]["confirm"]["description"])
         self.assertNotIn("confirm", schema.get("required", []))
         self.assertEqual(schema["x-action-params"]["charge_stop"]["params"], ["confirm"])
         for other in ("charge_start", "reset", "state"):
@@ -5214,7 +5215,8 @@ class RpcDispatchTests(unittest.TestCase):
             with self.subTest(args=args):
                 result = charging.dispatch("charge_stop", args)
                 self.assertEqual(result["state"], "rejected")
-                self.assertEqual(result["code"], "INVALID_ARGUMENT")
+                self.assertEqual(result["code"], "user_confirmation_required")
+                self.assertNotIn("confirm=true", result["reason"].lower())
         self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
 
         with patch.object(charging, "_track", return_value="auto_charging_confirmed"):
@@ -5246,7 +5248,8 @@ class RpcDispatchTests(unittest.TestCase):
                 setup()
                 rejected = charging.dispatch("charge_stop", {})
                 self.assertEqual(rejected["state"], "rejected")
-                self.assertEqual(rejected["code"], "INVALID_ARGUMENT")
+                self.assertEqual(rejected["code"], "user_confirmation_required")
+                self.assertNotIn("confirm=true", rejected["reason"].lower())
                 self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
                 with patch.object(charging, "_track", return_value=f"confirmed_{label}"):
                     allowed = charging.dispatch("charge_stop", {"confirm": True})
@@ -5284,7 +5287,8 @@ class RpcDispatchTests(unittest.TestCase):
         charging._pending = pending
         rejected = charging.dispatch("charge_stop", {})
         self.assertEqual(rejected["state"], "rejected")
-        self.assertEqual(rejected["code"], "INVALID_ARGUMENT")
+        self.assertEqual(rejected["code"], "user_confirmation_required")
+        self.assertNotIn("confirm=true", rejected["reason"].lower())
         self.assertIs(charging._pending, pending)
         self.assertFalse(pending.stopping)
         self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
@@ -5314,7 +5318,8 @@ class RpcDispatchTests(unittest.TestCase):
             self.transport.calls.clear()
             rejected = charging.dispatch("charge_stop", {})
             self.assertEqual(rejected["state"], "rejected")
-            self.assertEqual(rejected["code"], "INVALID_ARGUMENT")
+            self.assertEqual(rejected["code"], "user_confirmation_required")
+            self.assertNotIn("confirm=true", rejected["reason"].lower())
             self.assertFalse(charging._stop_requested)
             self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
 
@@ -5470,19 +5475,15 @@ class MirrorStreamTests(unittest.TestCase):
         self.assertEqual(payload["name"], ["left_shoulder_pitch_joint"])
         self.assertEqual(self.nodes.snapshot("arm_state")["position"], [0.1])
 
-    def test_battery_and_estop_latest_sample_publish_is_limited_to_1hz(self):
-        timers = self.nodes.robot.timers
-        slow_state_timer = next(timer for timer in timers
-                                if timer.callback == self.nodes._publish_slow_states)
-        self.assertEqual(slow_state_timer.period, 1.0)
-
-    def _build_nodes_with_fake_pb(self):
+    def _build_nodes_with_fake_pb(self, *, parse_fn=None):
         class FakePbChannel:
             def __init__(self):
                 self.payload = b""
 
             def ParseFromString(self, data):
                 self.payload = bytes(data)
+                if parse_fn is not None:
+                    parse_fn(self.payload)
 
         bms_pb2 = types.SimpleNamespace(BmsStateChannel=FakePbChannel)
         state_pb2 = types.SimpleNamespace(EmergencyStateChannel=FakePbChannel)
@@ -5517,69 +5518,157 @@ class MirrorStreamTests(unittest.TestCase):
         self.assertIsNot(bms_group, estop_group)
         self.assertIsNot(bms_group, nodes._joint_callback_group)
         self.assertIsNot(estop_group, nodes._joint_callback_group)
-        timer_group = nodes._slow_state_timer.callback_group
-        self.assertIsNotNone(timer_group)
-        self.assertIsNot(timer_group, bms_group)
-        self.assertIsNot(timer_group, estop_group)
-        self.assertIsNot(timer_group, nodes._joint_callback_group)
+        self.assertFalse(hasattr(nodes, "_slow_state_timer"))
         battery_desc = find_plugin(plugins, "battery").get_tool()["description"]
         self.assertIn("pack{i}_current_a", battery_desc)
         self.assertIn("silent", battery_desc)
         self.assertIn("omitted", battery_desc)
+        estop_desc = find_plugin(plugins, "estop").get_tool()["description"]
+        self.assertTrue(estop_desc.isascii())
+        self.assertIn("1 Hz", estop_desc)
+        self.assertIn("immediately", estop_desc)
+        self.assertIn("silent", estop_desc)
+        degraded_estop = find_plugin(self.plugins, "estop").get_tool()["description"]
+        self.assertTrue(degraded_estop.isascii())
 
-    def test_slow_state_timer_publishes_only_latest_and_stays_silent_without_new_messages(self):
+        # Do not silently fall back to the default callback group if callback_group is unsupported.
+        orig_create_sub = FakeNode.create_subscription
+        def legacy_create_sub(node, msg_type, topic, callback, qos):
+            return orig_create_sub(node, msg_type, topic, callback, qos)
+        with patch.object(FakeNode, "create_subscription", legacy_create_sub):
+            with self.assertRaises(TypeError):
+                self._build_nodes_with_fake_pb()
+
+    def test_battery_callback_throttles_decoding_and_publishing_to_1hz(self):
         bms_topic = "/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel"
-        estop_topic = "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel"
-        with patch.object(device.A3Nodes, "_decode_bms", side_effect=lambda msg: {"seq": msg.data}) as decode_bms, \
-                patch.object(device.A3Nodes, "_decode_emergency", side_effect=lambda msg: {"estop": msg.data}) as decode_estop:
+        now = [10.0]
+        with patch.object(device.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(device.A3Nodes, "_decode_bms", side_effect=lambda msg: {"seq": msg.data}) as decode_bms:
             _, nodes = self._build_nodes_with_fake_pb()
             bms_cb = dict(nodes.robot.subscriptions)[bms_topic]
-            estop_cb = dict(nodes.robot.subscriptions)[estop_topic]
             bms_pub = nodes.core.publishers["/test_ns/battery"]
-            estop_pub = nodes.core.publishers["/test_ns/estop"]
 
-            for seq in (1, 2, 3):
-                bms_cb(types.SimpleNamespace(data=seq))
-                estop_cb(types.SimpleNamespace(data=seq * 10))
-            # Callbacks only buffer latest raw messages; no decoding or publishing yet.
+            # No messages yet -> silent.
             self.assertEqual(bms_pub.published, [])
-            self.assertEqual(estop_pub.published, [])
-            self.assertEqual(decode_bms.call_count, 0)
-            self.assertEqual(decode_estop.call_count, 0)
 
-            nodes._publish_slow_states()
-            self.assertEqual(len(bms_pub.published), 1)
-            self.assertEqual(len(estop_pub.published), 1)
-            self.assertEqual(json.loads(bms_pub.published[0].data), {"seq": 3})
-            self.assertEqual(json.loads(estop_pub.published[0].data), {"estop": 30})
+            bms_cb(types.SimpleNamespace(data=1))
+            now[0] = 10.2
+            bms_cb(types.SimpleNamespace(data=2))
+            now[0] = 10.99
+            bms_cb(types.SimpleNamespace(data=3))
+            self.assertEqual(decode_bms.call_count, 1)
+            self.assertEqual([json.loads(m.data) for m in bms_pub.published], [{"seq": 1}])
+
+            now[0] = 11.0
+            bms_cb(types.SimpleNamespace(data=4))
+            self.assertEqual(decode_bms.call_count, 2)
+            self.assertEqual([json.loads(m.data) for m in bms_pub.published], [{"seq": 1}, {"seq": 4}])
             self.assertNotIn("battery", nodes.values)
+
+    def test_estop_callback_publishes_edges_immediately_and_steady_state_at_1hz(self):
+        estop_topic = "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel"
+        now = [10.0]
+        payloads = {
+            b"idle1": {"header": {"timestamp": {"seconds": "100"}}, "data": {}},
+            b"idle2": {"header": {"timestamp": {"seconds": "101"}}, "data": {}},
+            b"idle3": {"header": {"timestamp": {"seconds": "102"}}, "data": {}},
+            b"press1": {"header": {"timestamp": {"seconds": "103"}}, "data": {"wired_estop": True}},
+            b"press2": {"header": {"timestamp": {"seconds": "104"}}, "data": {"wired_estop": True}},
+            # Releasing a switch omits the default-false proto3 field.
+            b"release": {"header": {"timestamp": {"seconds": "105"}}, "data": {}},
+            b"after1": {"header": {"timestamp": {"seconds": "106"}}, "data": {}},
+            b"after2": {"header": {"timestamp": {"seconds": "107"}}, "data": {}},
+        }
+        _, nodes = self._build_nodes_with_fake_pb()
+        estop_cb = dict(nodes.robot.subscriptions)[estop_topic]
+        estop_pub = nodes.core.publishers["/test_ns/estop"]
+
+        with patch.object(device.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(device.A3Nodes, "_protobuf_json", side_effect=lambda ch: payloads[ch.payload]):
+            estop_cb(types.SimpleNamespace(data=b"idle1"))
+            now[0] = 10.5
+            estop_cb(types.SimpleNamespace(data=b"idle2"))  # header-only change within 1 s -> skipped
+            self.assertEqual(len(estop_pub.published), 1)
+
+            now[0] = 11.0
+            estop_cb(types.SimpleNamespace(data=b"idle3"))  # 1 Hz steady-state tick
+            self.assertEqual(len(estop_pub.published), 2)
+
+            now[0] = 11.2
+            estop_cb(types.SimpleNamespace(data=b"press1"))  # switch pressed -> immediate
+            self.assertEqual(len(estop_pub.published), 3)
+            self.assertTrue(json.loads(estop_pub.published[-1].data)["data_wired_estop"])
+
+            now[0] = 11.5
+            estop_cb(types.SimpleNamespace(data=b"press2"))  # still pressed, header-only -> skipped
+            self.assertEqual(len(estop_pub.published), 3)
+
+            now[0] = 11.6
+            estop_cb(types.SimpleNamespace(data=b"release"))  # switch released (field vanishes) -> immediate
+            self.assertEqual(len(estop_pub.published), 4)
+            self.assertNotIn("data_wired_estop", json.loads(estop_pub.published[-1].data))
+
+            # 1 Hz window resets from the 11.6 s edge publish.
+            now[0] = 12.1
+            estop_cb(types.SimpleNamespace(data=b"after1"))
+            self.assertEqual(len(estop_pub.published), 4)
+            now[0] = 12.6
+            estop_cb(types.SimpleNamespace(data=b"after2"))
+            self.assertEqual(len(estop_pub.published), 5)
             self.assertNotIn("estop", nodes.values)
 
-            # Second tick with no new messages must publish nothing for either key.
-            nodes._publish_slow_states()
-            self.assertEqual(len(bms_pub.published), 1)
+    def test_slow_state_decode_failure_does_not_publish_or_spin_or_block_other_stream(self):
+        bms_topic = "/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel"
+        estop_topic = "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel"
+        now = [20.0]
+        parse_calls = []
+
+        def parse_fn(data):
+            parse_calls.append(data)
+            if data.startswith(b"bad"):
+                raise ValueError("corrupt protobuf")
+
+        _, nodes = self._build_nodes_with_fake_pb(parse_fn=parse_fn)
+        bms_cb = dict(nodes.robot.subscriptions)[bms_topic]
+        estop_cb = dict(nodes.robot.subscriptions)[estop_topic]
+        bms_pub = nodes.core.publishers["/test_ns/battery"]
+        estop_pub = nodes.core.publishers["/test_ns/estop"]
+
+        def fake_pb_json(ch):
+            if ch.payload == b"ok_bms":
+                return {"bms_datas": [{"charge": 80}]}
+            return {"data": {"wired_estop": False}}
+
+        with patch.object(device.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(device.A3Nodes, "_protobuf_json", side_effect=fake_pb_json):
+            # Battery parse failure: no wrapper metadata published, error recorded, throttled for 1 s.
+            bms_cb(types.SimpleNamespace(data=b"bad_bms_1"))
+            now[0] = 20.05
+            bms_cb(types.SimpleNamespace(data=b"bad_bms_2"))
+            now[0] = 20.5
+            bms_cb(types.SimpleNamespace(data=b"bad_bms_3"))
+            self.assertEqual(bms_pub.published, [])
+            self.assertEqual(nodes._stream_errors.get("battery"), 1)
+            self.assertEqual(parse_calls, [b"bad_bms_1"])
+
+            # Estop still publishes normally while battery is failing.
+            estop_cb(types.SimpleNamespace(data=b"ok_estop"))
             self.assertEqual(len(estop_pub.published), 1)
 
-    def test_slow_state_decode_exception_in_one_key_does_not_block_the_other(self):
-        topics = {
-            "battery": "/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel",
-            "estop": "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel",
-        }
-        decoders = {"battery": "_decode_bms", "estop": "_decode_emergency"}
-        for failing, healthy in (("battery", "estop"), ("estop", "battery")):
-            with self.subTest(failing=failing):
-                with patch.object(device.A3Nodes, decoders[failing], side_effect=RuntimeError(f"corrupt {failing}")), \
-                        patch.object(device.A3Nodes, decoders[healthy], return_value={"ok": healthy}):
-                    _, nodes = self._build_nodes_with_fake_pb()
-                    subs = dict(nodes.robot.subscriptions)
-                    subs[topics[failing]](types.SimpleNamespace(data=b"bad"))
-                    subs[topics[healthy]](types.SimpleNamespace(data=b"good"))
-                    nodes._publish_slow_states()
-                self.assertEqual(nodes.core.publishers[f"/test_ns/{failing}"].published, [])
-                self.assertEqual(nodes._stream_errors.get(failing), 1)
-                healthy_pub = nodes.core.publishers[f"/test_ns/{healthy}"]
-                self.assertEqual(len(healthy_pub.published), 1)
-                self.assertEqual(json.loads(healthy_pub.published[0].data), {"ok": healthy})
+            # Estop parse failure does not publish wrapper metadata or block battery recovery.
+            now[0] = 21.0
+            estop_cb(types.SimpleNamespace(data=b"bad_estop"))
+            self.assertEqual(len(estop_pub.published), 1)
+            self.assertEqual(nodes._stream_errors.get("estop"), 1)
+
+            bms_cb(types.SimpleNamespace(data=b"ok_bms"))
+            self.assertEqual(len(bms_pub.published), 1)
+            self.assertEqual(json.loads(bms_pub.published[0].data)["pack0_soc_percent"], 80)
+
+            # Estop recovers on next valid message once due (1.0 s after 20.5 s).
+            now[0] = 21.5
+            estop_cb(types.SimpleNamespace(data=b"ok_estop"))
+            self.assertEqual(len(estop_pub.published), 2)
 
     def test_decode_bms_outputs_explicit_fields_and_filters_vendor_internals(self):
         _, nodes = self._build_nodes_with_fake_pb()
@@ -5823,9 +5912,6 @@ class MirrorStreamTests(unittest.TestCase):
                 for col in range(3):
                     self.assertAlmostEqual(relative_total[row][col], relative_corrections[side][row][col],
                                            delta=0.003, msg=f"{side} relative correction {relative_total}")
-
-    def test_battery_estop_republish_matches_1hz_state_cadence(self):
-        self.assertAlmostEqual(self.nodes._slow_state_timer.period, 1.0)
 
     def test_o10_flexion_feedback_is_inverted_from_command_counts(self):
         msg = types.SimpleNamespace(
