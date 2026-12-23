@@ -1552,10 +1552,18 @@ Each hook entry maps a `hook_id` to an action + params that will be called direc
 | `on_kws_wakeup` | Wake word detected | LED solid / chime |
 | `on_thinking` | LLM turn starts | LED breathe animation |
 | `on_error` | LLM call fails after retries | LED red flash |
+| `on_speaking` | A speaker starts speaking (perception TTS; A3 `tts` card on `speak`) | LED / face talking |
+| `on_idle` | LLM turn ends — every turn, including failed ones (fired alongside `on_error`, arrival order not guaranteed). Speakers also fire it when speech ends; the A3 `tts` card adds `{"after_speech": true}` | LED / face back to idle |
 | `on_interrupt_speak` | User barge-in (speech) | Stop TTS |
 | `on_interrupt_motion` | Emergency stop | Stop locomotion |
 | `on_interrupt_all` | Full interrupt | Stop all outputs |
 | `on_notify` | LLM produced a notify-worthy content string | Speak it (`{"action": "speak"}`), or flash/blink if no speaker |
+
+Drivers may define `on_interrupt_*` IDs. Agent Core exempts a bound interrupt action from
+the normal wait and uses the bindings' `x-resource` values to determine its scope.
+An explicit LLM interrupt can also notify other devices bound to the same ID.
+Use separate IDs for independent actions. Registering an ID does not schedule it or
+subscribe it to `on_interrupt_speak` or `on_interrupt_all`.
 
 `on_notify` fires with `extra_params={"text": "..."}` — the text is merged into whatever static
 `action`/`params` your binding declares. A speech-capable tool typically just needs `{"action":

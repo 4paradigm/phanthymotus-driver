@@ -1,4 +1,4 @@
-"""Shared wire contract for the three Helios iNex WebSocket clients."""
+"""Shared wire contract for the Helios head and teaching WebSocket clients."""
 
 import asyncio
 import threading
@@ -8,19 +8,15 @@ import pytest
 
 from rokae.helios.head import InexHeadSession
 from rokae.helios.inex_session import JOINT, PLAN, InexRpcError
-from rokae.helios.joint_controller import InexSession
 from rokae.helios.teach_inex import TeachSession
 
 
-@pytest.fixture(params=["head", "joint", "teach"])
+@pytest.fixture(params=["head", "teach"])
 def session(request):
     socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock())
     if request.param == "head":
         client = InexHeadSession(socket, threading.Event())
         client.next_beat = float("inf")
-    elif request.param == "joint":
-        client = InexSession("left")
-        client.socket = socket
     else:
         client = TeachSession(socket, "right")
     client.owned = True

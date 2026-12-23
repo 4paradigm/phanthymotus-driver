@@ -40,7 +40,9 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `dance` | actuator | 舞蹈列表、播放、停止和状态；官方基线为 `dance.mnn` + `dance.npz` |
 | `joint_plan` | actuator | 索引/名称关节轨迹、头部/单臂姿态、当前位置保持、取消、复位和预置动作 |
 | `motion_recorder` | actuator | 按指定采样率录制关节轨迹，手动/定时停止均自动落盘，并支持管理与回放 |
+| `teleop_control` | actuator | 接收 PICO 双手输入，预览双臂姿态或在满足条件时控制 J13–J22 |
 | `head` | actuator | 头部语义控制：点头、摇头、预设视线与 rotate_to 绝对角度 |
+| `head_servo` | actuator | `motus.control/1` 头部连续角速度伺服：接收 `navi` 头部端口（`head_cmd`）的 `twist` 速度流驱动 J23/J24 跟踪目标（需 `lower_body_balance`，默认 `dry_run=true`；明确的运动指令会先暂停它） |
 | `joint_plan_state` | sensor | 规划 request id、状态和进度 |
 | `gesture` | actuator | 官方完整挥手/握手多步序列及任意自定义关节动作队列 |
 | `joint_override` | actuator | 指定关节 100 Hz 覆盖控制 |
@@ -103,6 +105,58 @@ Gesture/Head 的 planner cancel 无论发布
 成功还是重试，都会保留 request-id 门禁直到 planner 反馈 `IDLE`；发布失败
 可再次调用 `stop_gesture` 重试。interrupt/stop 路径不会因
 `reset_after=true` 启动一个未纳入 ACP 的新复位动作。
+
+`head_servo` 接收 `motus.control/1` `twist`（`control/head_velocity`，6-DOF）头部角速度流。
+`start` 默认订阅 `/actucore/navi/head_cmd`，即 ActuCore `navi` 的 port 2（头部端口，
+不是底盘的 `/actucore/navi/cmd`）。该端口和 `control/head_velocity` 格式由
+`phanthymotus` PR #476 引入；#476 合并之前，画布上没有能连接这张卡的输出端。
+描述符将 `vx/vy/vz/wx` 固定为 `[0, 0]`，仅开放 `wy`（俯仰，下正上负，默认
+`±0.6 rad/s`）与 `wz`（偏航，左正右负，默认 `±1.0 rad/s`）。卡片在 bundle
+启动时保持惰性，仅在 MCP `start` 后订阅 Domain 42 速度话题，并经
+`common.control.ControlSink` 严格校验（强制 `obs_stamp_ms` 且年龄 < 600 ms、
+`ttl_ms` ≤ 500 ms；命令或观测时间戳超前主机超过 50 ms 时拒绝，
+剩余租约必须 > 0）后积分转换为 Domain 69 的
+`/motion/joint_override_command`（`J23_HEAD_PITCH`、`J24_HEAD_YAW`）。状态切换
+（`watchdog_hold`、`resumed_from_watchdog`、`paused`、`resumed_from_pause`）
+会同步上报至 `MotionEventsPlugin` 活动流，不额外暴露卡片 `topic_out` 也不逐帧刷屏。默认开启
+`dry_run=true` 供首次上机空跑验流；启用、启动或恢复真机输出（`dry_run=false`）
+必须显式传入 `confirm=true`，且要求机器人处于 `lower_body_balance` 且
+`/motion/motion_state`、`/hardware/joint_state`、`/hardware/power_info` 与
+`fault_summary` 均新鲜健康（任一路缺失/过期均 fail-closed 阻断且不推进速度斜坡）。
+
+与其它卡的关系和 R1 `loco_servo` 一致：**明确指令优先于正在运行的速度流。**
+除 `speaker` 外，任何运动输出卡（`head`、`dance`、`gesture`、`joint_plan`、`loco` 等）
+的非停止类 action 执行前，bundle 会先暂停 `head_servo` 并发送 `weight=0.0` 释放
+头部覆盖，再执行该指令；`head_servo` 不会拒绝明确指令，需要时用 `resume` 恢复跟随。
+若释放包发送失败，`head_servo` 的 `motion_active()` 为真，bundle 的通用运动门禁会
+拒绝这条明确指令，直到释放重试成功（fail-closed，不让两路同时写头部关节）。
+反方向上，`start`/`resume` 时若 `head`、`dance`、`gesture`、`motion_recorder`、
+`joint_override`、`joint_bridge` 正在运动，或 `joint_plan` 的头部有占用者，
+`head_servo` 会拒绝启动或恢复。在 `pause`/`stop`/`halt`/安全阻断或切回 `dry_run`
+时自动释放头部覆盖。
+
+视觉输入的 `expected_hz`（默认 15 Hz）与关节执行的 `control_rate_hz`（默认
+100 Hz，配置范围 `[50, 200]`）独立。输入帧的新鲜度、仲裁、步进钳位
+（`limits.max_delta_per_step = angular_acceleration / expected_hz`）与硬限位
+统一由共享 `ControlSink` 按公开描述符执行并维护基线/rebase；执行循环仅在有效
+租约内按真实周期将已准入速度积分转换为连续关节目标，并裁剪软限位/位置前瞻、
+每周期复核状态与头部仲裁。限位后的速度与有效位置增量保持一致，不再朝限位外施加速度参考。
+调度落后时最多积分两个执行周期，不补跑积压周期，也不通过重复发送来延长输入租约。
+运行中收紧速度、角度或前瞻限制会撤销旧租约并真实保持，需新输入重新准入。
+新角度范围若排除了当前实际角度或已有目标则拒绝配置；执行期间实际角度已在软限位外
+时释放覆盖并报错，不能用一次位置跳变将头部拉回边界。
+
+显式零速度、命令 TTL/观测寿命到期以及 watchdog 会实际发送零速度保持，保持目标
+在进入保持时锚定到当前角度；继续运行时仅重复健康的静止保持，不沿用过期速度。
+这些停止可能不经过常规加速度斜坡。暂停/停止/安全异常则释放覆盖，释放后的姿态由
+固件控制，不能将其等同于保持。`info.desired_command` 表示已准入的期望，
+`last_command` 与 `last_published` 仅在成功调用硬件发布接口后更新，后者包含
+位置、速度与覆盖权重；发布成功不代表电机已到位，实际角度仍以 `actual_deg` 为准。
+`info` 同时显示执行频率、线程状态和剩余租约。原版 `navi.rotate_to` 发送
+固定 `source` 的速度流。若单独重启 navi 后序号回到 1，低于或等于已接收序号的命令会被丢弃。
+此时停止并重新启动头部跟随链即可开启新的控制会话。水杯的识别与选择由上游负责。
+`joint_override` / `joint_bridge` 的活动流继续采用保守互斥；本卡不保证与这两类
+活动流并行，即使其当前载荷只指定手臂关节。
 
 `virtual_gamepad` 使用 Native SDK 官方通道
 `virtual_gamepad/gamepad_keys`，默认连接 `udpm://239.255.76.67:7667?ttl=1`。
@@ -233,6 +287,26 @@ PulseAudio——这是官方「aplay 播放 + pactl 音量」模型成立的前�
 缓冲会造成明显延迟）。`aplay` 带 `--buffer-time=100000 --period-time=20000`
 压低读前缓冲；部署侧设置 `PULSE_LATENCY_MSEC=40` 控制 PulseAudio
 tsched 延迟上限（见 `deploy/service.yml`）。
+
+## PICO 双臂遥操
+
+T800 主进程通过 CycloneDDS 连接本体。PICO 输入与反馈由单独的 FastDDS 子进程在
+Domain 42 处理，仅读取挂载的 `/opt/phanthy-motus/dds-local.xml` 回环配置。
+配置缺失或不符合回环要求时，该卡保持 `unavailable` 状态（不影响同 bundle 其余卡片的 `/health`），仅在调用 `start` 或切换 `mode="live"` 时 fail-closed 返回 `teleop_bridge_unavailable`。
+固定的 ARM64 基础镜像已提供 `ros-humble-rmw-fastrtps-cpp`，构建时检查两种 RMW 均可用。
+
+`teleop_control` 在双臂求解和下发前共用输入帧的 300 ms 有效期。过期目标会丢弃。
+关节反馈超过 200 ms 时立即释放覆盖控制。若反馈在距原采样不足 300 ms 时恢复、
+电机和运动状态正常，保留校准。等待反馈恢复后，松开任一侧 Grip，再双握接回。
+持续断流、关节数据损坏或电机故障会清除基准，排除异常后需要重新校准。
+
+`status` 中的 `session_state` 和 `reason` 表示当前状态。以下统计在新会话开始时重置。
+
+- `last_ik_timing` 分别记录提交时输入帧年龄、排队、求解和结果读取等待时间，单位为毫秒。
+- `received_count`、`rejected_count`、`override_sent_count` 从驱动启动起累计。统计单次测试请取前后差值。
+- `ik_timeout_count` 按过期请求计数。`ik_timeout_ms` 是最近一次检测到过期时的输入帧年龄。
+  `last_ik_timeout` 记录该帧序号、检测阶段和可用的计时数据。
+- `joint_gap_count` 统计进入短暂关节反馈中断处理的次数。
 
 ## 运行
 
