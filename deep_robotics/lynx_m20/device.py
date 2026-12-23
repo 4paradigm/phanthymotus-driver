@@ -846,16 +846,12 @@ class M20LightsPlugin:
         return _send_lights(self.nodes.native, LIGHT_SWITCHES[front], LIGHT_SWITCHES[rear])
 
 
-AUTO_SLEEP_MIN_MINUTES = 5
-AUTO_SLEEP_MAX_MINUTES = 30
-SLEEP_CONFIRM_MAX_WAIT_S = 15
 STATIONARY_SPEED_LIMIT = 0.05
 MODE_NAMES = {0: "normal", 1: "navigation", 2: "assist"}
 HIBERNATION_ACTIONS = {
-    "check": ([], "检查休眠条件"),
-    "hibernate": (["confirm", "wait_confirm_s"], "进入休眠"),
-    "wake": (["confirm", "wait_confirm_s"], "唤醒机器人"),
-    "auto_sleep": (["enabled", "minutes", "confirm", "wait_confirm_s"], "设置自动休眠"),
+    "check": ([], "Check sleep readiness"),
+    "hibernate": (["confirm"], "Enter hibernation"),
+    "wake": (["confirm"], "Wake robot"),
 }
 
 
@@ -886,6 +882,7 @@ def _sleep_flag(value: object) -> bool | None:
 
 
 class M20HibernatePlugin:
+    CONFIRM_WAIT_S = 5.0
     POLL_INTERVAL_S = 0.25
 
     def __init__(self, nodes):
@@ -896,15 +893,11 @@ class M20HibernatePlugin:
 
     def get_tool(self):
         schema = action_schema(HIBERNATION_ACTIONS, {
-            "confirm": {"type": "boolean", "default": False, "description": "确认现场安全后执行"},
-            "wait_confirm_s": {
-                "type": "number", "minimum": 0, "maximum": SLEEP_CONFIRM_MAX_WAIT_S, "default": 0,
-                "description": "回读重试时间。0 秒时只回读一次。",
-            },
-            "enabled": {"type": "boolean", "default": True, "description": "自动休眠开关"},
-            "minutes": {
-                "type": "integer", "minimum": AUTO_SLEEP_MIN_MINUTES, "maximum": AUTO_SLEEP_MAX_MINUTES,
-                "default": AUTO_SLEEP_MIN_MINUTES, "description": "自动休眠空闲时间（分钟）",
+            "confirm": {
+                "type": "boolean", "default": False, "enum": [False, True],
+                "oneOf": [{"const": False, "title": "Do not execute (false)"},
+                          {"const": True, "title": "Confirm (true)"}],
+                "description": "Confirm that the area is safe before executing.",
             },
         })
         schema["properties"]["action"].update(
@@ -913,7 +906,7 @@ class M20HibernatePlugin:
         )
         schema["x-is-dangerous"] = True
         schema["x-resource"] = "base"
-        return tool("hibernation", "actuator", "山猫 M20 休眠、唤醒和自动休眠管理", schema)
+        return tool("hibernation", "actuator", "Lynx M20 hibernation and wake control", schema)
 
     def start(self):
         pass
@@ -924,11 +917,11 @@ class M20HibernatePlugin:
     def run_motion(self, command, *args):
         # A new motion request must never queue behind sleep or wake.
         if not self._command_lock.acquire(blocking=False):
-            return {"state": "precondition_failed", "reason": "chassis_busy", "message": "底盘正在处理其他请求。"}
+            return {"state": "precondition_failed", "reason": "chassis_busy", "message": "The chassis is busy."}
         try:
             if self._motion_blocked:
                 return {"state": "precondition_failed", "reason": "sleep_not_cleared",
-                        "message": "请先执行唤醒并确认回读成功。"}
+                        "message": "Wake the robot and wait for confirmation first."}
             return command(*args)
         finally:
             self._command_lock.release()
@@ -946,25 +939,25 @@ class M20HibernatePlugin:
         ))
         blockers = {}
         if self.nodes.native.enabled is False:
-            blockers["disabled"] = "请先启用 basic_server。"
+            blockers["disabled"] = "Enable basic_server first."
         if self._motion_blocked:
-            blockers["sleep_not_cleared"] = "请先执行唤醒并确认回读成功。"
+            blockers["sleep_not_cleared"] = "Wake the robot and wait for confirmation first."
         if active:
-            blockers["chassis_motion_active"] = "请先停止底盘运动。"
+            blockers["chassis_motion_active"] = "Stop chassis motion first."
         if not fresh or motion.get("state") != MOTION_STATES["lie"]:
-            blockers["fresh_lying_feedback_required"] = "请确认机器人已趴下并等待最新 /MOTION_INFO。"
+            blockers["fresh_lying_feedback_required"] = "Ensure the robot is lying down and /MOTION_INFO is up to date."
         elif not valid:
-            blockers["invalid_velocity"] = "运动速度反馈不完整。"
+            blockers["invalid_velocity"] = "Velocity feedback is incomplete."
         elif moving:
-            blockers["robot_moving"] = "请等待机器人静止。"
+            blockers["robot_moving"] = "Wait until the robot is stationary."
         if mode == "navigation":
-            blockers["navigation_mode_active"] = "请先退出导航模式。"
-        elif self._woke_at and mode is None:
-            blockers["mode_unconfirmed"] = "请等待唤醒后的模式上报。"
+            blockers["navigation_mode_active"] = "Exit navigation mode first."
+        elif mode is None:
+            blockers["mode_unconfirmed"] = "Wait for current mode feedback confirming normal or assist mode."
         return {
+            "message": " ".join(blockers.values()) or "Local sleep readiness checks passed.",
             "sleep_ready": not blockers,
             "sleep_blockers": list(blockers),
-            "message": "".join(blockers.values()) or "本地休眠条件通过，请确认现场安全。",
             "actual_mode": mode,
             "motion_state": motion.get("state"),
             "motion_age_s": _state_json_value(age),
@@ -973,55 +966,61 @@ class M20HibernatePlugin:
             "measured_moving": moving,
         }
 
+    def _preflight(self) -> dict:
+        check = self._check()
+        if check["sleep_ready"] and self.nodes.is_pro:
+            if not self._navigation_idle():
+                return {**check, "sleep_ready": False, "sleep_blockers": ["navigation_not_idle"],
+                        "message": "Ensure the navigation task has ended."}
+            check = self._check()
+        if check["sleep_ready"]:
+            check["message"] = "Ready to hibernate. Select Enter hibernation and confirm."
+        return check
+
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
             return {"state": "idle"}
-        if action in ("info", "check"):
+        if action == "info":
             return {"state": "ready", **self._check()}
-        if action not in ("hibernate", "wake", "auto_sleep"):
+        if action not in HIBERNATION_ACTIONS:
             raise ValueError(f"Unsupported hibernation action: {action}")
-        if args.get("confirm") is not True:
-            return {"state": "confirmation_required", "message": "请确认现场安全后执行。",
+        if action != "check" and args.get("confirm") is not True:
+            return {"state": "confirmation_required", "message": "Select Confirm (true) in the confirmation menu.",
                     "physical_state_confirmed": False}
-        wait_s = args.get("wait_confirm_s")
-        if wait_s in (None, ""):
-            wait_s = 0
-        if type(wait_s) not in (int, float) or not 0 <= wait_s <= SLEEP_CONFIRM_MAX_WAIT_S:
-            raise ValueError(f"确认等待时长须为 0 至 {SLEEP_CONFIRM_MAX_WAIT_S} 秒。")
         if not self._command_lock.acquire(blocking=False):
-            return {"state": "precondition_failed", "reason": "chassis_busy"}
+            return {"state": "precondition_failed", "reason": "chassis_busy",
+                    "sleep_ready": False, "message": "The chassis is busy. Try again shortly."}
         try:
-            return self._execute(action, args, wait_s)
+            if action == "check":
+                return {"state": "ready", **self._preflight()}
+            return self._execute(action)
         finally:
             self._command_lock.release()
 
-    def _execute(self, action: str, args: dict, wait_s: float) -> dict:
+    def _execute(self, action: str) -> dict:
         if action == "hibernate":
-            check = self._check()
-            if check["sleep_ready"] and self.nodes.is_pro:
-                if not self._navigation_idle():
-                    return {"state": "precondition_failed", "reason": "navigation_not_idle",
-                            "message": "请先确认导航任务已经结束。", "physical_state_confirmed": False}
-                check = self._check()
+            check = self._preflight()
             if not check["sleep_ready"]:
                 return {**check, "state": "precondition_failed", "reason": check["sleep_blockers"][0],
                         "physical_state_confirmed": False}
 
-        target = self._target(action, args)
+        sleep = action == "hibernate"
         was_blocked = self._motion_blocked
-        self._motion_blocked = was_blocked or "Sleep" in target
-        reply = _send_native_command(self.nodes.native, 1101, 6, target)
+        self._motion_blocked = True
+        reply = _send_native_command(self.nodes.native, 1101, 6, {"Sleep": sleep})
         if reply["state"] in ("disabled", "rejected"):
             self._motion_blocked = was_blocked
-            return {**reply, "action": action, "physical_state_confirmed": False}
+            message = ("Enable basic_server first." if reply["state"] == "disabled"
+                       else f"The robot rejected the command (error {reply['vendor_error_code']}).")
+            return {**reply, "message": message, "action": action, "physical_state_confirmed": False}
 
         # A timed-out write may still take effect. Only a verified wake clears the interlock.
-        deadline = time.monotonic() + wait_s
+        deadline = time.monotonic() + self.CONFIRM_WAIT_S
         while True:
             observed = self._readback()
-            matched = all(observed[key] == value for key, value in target.items())
+            matched = observed is sleep
             remaining = deadline - time.monotonic()
             if matched or remaining <= 0:
                 break
@@ -1029,54 +1028,32 @@ class M20HibernatePlugin:
             if time.monotonic() >= deadline:
                 break
 
-        if target.get("Sleep") is False and observed["Sleep"] is False:
-            if action == "wake" or was_blocked:
-                self._woke_at = time.monotonic()
+        if matched and not sleep:
+            self._woke_at = time.monotonic()
             self._motion_blocked = False
-        elif observed["Sleep"] is True:
-            self._motion_blocked = True
 
-        return {
-            **reply,
+        message = "The robot is hibernating." if sleep else "The robot is awake."
+        if not matched:
+            message = "The operation could not be confirmed. Check the robot's state."
+        result = {
             "state": "confirmed" if matched else reply["state"],
+            "message": message,
             "write_state": reply["state"],
             "action": action,
-            "sleep": observed["Sleep"],
-            "auto_sleep": observed["Auto"],
-            "auto_sleep_minutes": observed["Time"],
+            "sleep": observed,
             "physical_state_confirmed": matched,
-            "confirmation_timed_out": wait_s > 0 and not matched,
-            "message": "已通过回读确认。" if matched else "回读尚未确认操作结果，请核实现场状态。",
+            "confirmation_timed_out": not matched,
         }
+        for key, value in reply.items():
+            result.setdefault(key, value)
+        return result
 
-    @staticmethod
-    def _target(action: str, args: dict) -> dict:
-        if action != "auto_sleep":
-            return {"Sleep": action == "hibernate"}
-        enabled = args.get("enabled")
-        if type(enabled) is not bool:
-            raise ValueError("自动休眠开关必须为布尔值。")
-        if not enabled:
-            return {"Auto": False}
-        minutes = args.get("minutes")
-        if minutes in (None, ""):
-            minutes = AUTO_SLEEP_MIN_MINUTES
-        if type(minutes) is not int or not AUTO_SLEEP_MIN_MINUTES <= minutes <= AUTO_SLEEP_MAX_MINUTES:
-            raise ValueError("自动休眠时长须为 5 至 30 的整数分钟。")
-        return {"Sleep": False, "Auto": True, "Time": minutes}
-
-    def _readback(self) -> dict:
+    def _readback(self) -> bool | None:
         items = _status_items(_send_native_command(self.nodes.native, 1101, 7))
         code = items.get("Code", 0)
         if type(code) not in (int, str) or code not in (0, "0", "0x0000"):
-            items = {}
-        auto = _sleep_flag(items.get("Auto"))
-        minutes = items.get("Time")
-        if type(minutes) is not int or not (
-            AUTO_SLEEP_MIN_MINUTES <= minutes <= AUTO_SLEEP_MAX_MINUTES or (auto is False and minutes == 0)
-        ):
-            minutes = None
-        return {"Sleep": _sleep_flag(items.get("Sleep")), "Auto": auto, "Time": minutes}
+            return None
+        return _sleep_flag(items.get("Sleep"))
 
     def _navigation_idle(self) -> bool:
         result = _send_native_command(self.nodes.native, 1007, 1)

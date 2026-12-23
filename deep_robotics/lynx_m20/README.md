@@ -43,7 +43,7 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
-- 休眠：独立 `hibernation` Actuator 卡片（Standard / Pro 均注册），支持手动休眠、唤醒、自动休眠设置和条件检查。详见下文 [休眠](#休眠)。
+- 休眠：独立 `hibernation` Actuator 卡片（Standard / Pro 均注册），支持休眠条件检查、进入休眠和唤醒。详见下文 [休眠](#休眠)。
 - 设备状态：16 关节反馈、双电池和温度。
 - `imu` 将 `/IMU` 的姿态、角速度和线加速度等字段以 `data/json` 发布到 `/<ns>/lynx_m20/imu`。
 - **Standard 和 Pro** 的 `joints` 在 `/<ns>/lynx_m20/state/joints` 输出 `sensor/skeleton`，画布通过 `model` 加载骨架。原始关节 JSON 请从聚合状态 `state.joints` 读取。
@@ -132,13 +132,12 @@ the standalone `lights` card with `"off"`/`"on"` switch values. See
 
 | 画布操作 | MCP action | 使用方法 |
 | --- | --- | --- |
-| 检查休眠条件 | `check` | 查看 `sleep_ready` 和 `sleep_blockers`。`info` 同样返回本地预检。 |
-| 进入休眠 | `hibernate` | 停止底盘、趴下并退出导航模式。驱动检查新鲜 `/MOTION_INFO`、实测速度、速度流及模式反馈，Pro 还核对导航任务空闲。通过后以 `1101/6` 发送 `Sleep: true`。 |
-| 唤醒机器人 | `wake` | 确认现场安全后以 `1101/6` 发送 `Sleep: false`。 |
-| 设置自动休眠 | `auto_sleep` | 设置 `enabled`。开启时填写 `minutes`（5–30 的整数，留空为 5），关闭时忽略时长。启用指令同时发送 `Sleep: false`。 |
+| Check sleep readiness | `check` | 直接执行，查看检查结果及阻塞原因。Pro 还检查导航任务状态。`info` 返回本地预检。 |
+| Enter hibernation | `hibernate` | 停止底盘、趴下并退出导航模式。在确认下拉框选择 `Confirm (true)`。驱动实时复检全部休眠条件，通过后以 `1101/6` 发送 `Sleep: true`。 |
+| Wake robot | `wake` | 在确认下拉框选择 `Confirm (true)`，驱动以 `1101/6` 发送 `Sleep: false`。 |
 
-三个写操作都要求 `confirm: true`。驱动通过 `1101/7` 内部回读。`wait_confirm_s` 默认为 0，回读一次。可设置最多 15 秒的时间来重试回读。回读与目标一致时返回 `confirmed`。
+进入休眠和唤醒均要求 `confirm: true`，确认下拉框默认选择 `Do not execute (false)`。驱动使用 `1101/7` 自动回读，重试时间默认 5 秒，回读与目标一致时返回 `confirmed`。
 
 休眠或唤醒结果不明确时，驱动限制新的底盘运动和导航目标，仍可停止运动、软急停或取消导航。可以重新执行 `wake`，回读确认唤醒后恢复运动。后续手动休眠会读取新的模式反馈。原 `device` 卡的 `sleep` 和 `wake` 分别迁移为 `hibernation` 的 `hibernate` 和 `wake`。协议字段见[云深处 M20 模式接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)。
 
-休眠、唤醒及自动休眠的实际效果尚待真机验证。
+休眠和唤醒的实际效果尚待真机验证。
