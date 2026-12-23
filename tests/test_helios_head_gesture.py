@@ -95,11 +95,11 @@ def timed_session(monkeypatch, mock_head_socket):
 
 
 @pytest.mark.parametrize("action, args, expected_seconds", [
-    ("nod", {}, 4 * 2.35 + (12 + 3 * 12.5) / 25),
-    ("scan", {}, 8 * 2.35 + (25 + 7 * 25.5) / 25 + 4 * 1.9),
-    ("shake", {"cycles": 5}, 3.35 + 9 * (1.35 + 1.5 * 50.5 / 25) + 3.37),
+    ("nod", {}, 4 * (0.9 + 2 + 0.9)),
+    ("scan", {}, 8 * 3.25 + (25 + 7 * 25.5) / 25 + 4 * 1.9),
+    ("shake", {"cycles": 5}, 4.25 + 9 * (2.25 + 1.5 * 50.5 / 25) + 4.27),
 ])
-def test_preflight_reserves_exact_execution_timeouts(monkeypatch, timed_session, action, args, expected_seconds):
+def test_preflight_reserves_travel_dwell_and_one_inflight_renewal(monkeypatch, timed_session, action, args, expected_seconds):
     driver = enabled_driver()
     waypoints = driver.build_waypoints(action, head._motion_values(action, args))
     clock = Mock()
@@ -115,8 +115,32 @@ def test_preflight_reserves_exact_execution_timeouts(monkeypatch, timed_session,
     assert len(limits) == len(waypoints) + sum(bool(hold) for _, hold in waypoints)
     assert sum(limits) == pytest.approx(expected_seconds)
     deadline = timed_session.ensure_head_power.await_args.args[0]
-    assert deadline + sum(limits) == pytest.approx(100 + head.MAX_SEQUENCE_SECONDS)
+    # The frozen clock leaves enough surplus for every renewal tail.
+    reserved = sum(limits) - (len(waypoints) - 1) * 0.9
+    assert deadline + reserved == pytest.approx(100 + head.MAX_SEQUENCE_SECONDS)
     assert timed_session.move.await_count == len(waypoints)
+
+
+def test_slow_renewal_never_spends_next_move_or_cleanup_time(monkeypatch, timed_session):
+    clock = Mock()
+    clock.monotonic.return_value = 0
+    monkeypatch.setattr(head, "time", clock)
+    limits = []
+
+    async def use_remaining_power_time(deadline):
+        clock.monotonic.return_value = deadline - 0.1
+
+    async def use_whole_window(coro, timeout):
+        if timed_session.ensure_head_power.await_count:
+            limits.append(timeout)
+            clock.monotonic.return_value += timeout
+        return await coro
+
+    timed_session.ensure_head_power.side_effect = use_remaining_power_time
+    monkeypatch.setattr(head.asyncio, "wait_for", use_whole_window)
+    asyncio.run(enabled_driver().execute([((25, 0), 0), ((0, 0), 0)], 25, threading.Event()))
+    assert limits == pytest.approx([4.25, 3.37 + 0.1])
+    assert clock.monotonic() == pytest.approx(head.MAX_SEQUENCE_SECONDS)
 
 
 @pytest.mark.parametrize("action, args", [
@@ -154,6 +178,7 @@ def test_no_motion_and_late_power_do_not_start_a_waypoint(monkeypatch, timed_ses
 
 def test_waypoint_timeout_prevents_later_motion_and_runs_cleanup(monkeypatch, timed_session):
     driver = enabled_driver()
+    monkeypatch.setattr(head, "RENEWAL_TIMEOUT_S", 0)
     monkeypatch.setattr(head, "_move_timeout", lambda *args: 0.01)
     cancelled = threading.Event()
 
@@ -624,6 +649,43 @@ def test_halt_cannot_use_cached_idle_feedback(monkeypatch, caplog):
     ]
 
 
+def test_head_start_and_halt_use_controller_deadlines_without_slowing_heartbeat():
+    session = InexHeadSession(None, threading.Event())
+    session.owned = True
+    readings = feedback()
+    session.state = {topic: (time.monotonic(), data) for topic, data in readings.items()}
+
+    async def reply(method, params, timeout=None):
+        if method == "session/heartbeat":
+            assert timeout is None and session.rpc_timeout == 0.45
+            return {"mine": True}
+        assert timeout == 2
+        if method == "robot/start_movetojoint":
+            readings[head.JOINT]["pos"]["head"][0] = math.radians(25)
+            return {"motion_active": 1}
+        assert method == "robot/halt"
+        return {"status": 0}
+
+    session.rpc = AsyncMock(side_effect=reply)
+    asyncio.run(session.move([25, 0], 25))
+    asyncio.run(session.request_halt())
+    assert [call.args[0] for call in session.rpc.await_args_list] == [
+        "session/heartbeat", "robot/start_movetojoint", "robot/halt",
+    ]
+
+
+def test_head_cannot_release_a_teaching_admission_or_a_plain_id():
+    driver = enabled_driver()
+    teach = head.AdmittedAction("point2point_teach", "teach-id")
+    motion = head.AdmittedAction(driver.PREFIX, "head-id")
+    driver.response_sent(teach)
+    driver.response_sent(str(motion))
+    assert not teach.written.done() and not motion.written.done()
+    driver.response_sent(motion)
+    driver.response_sent(motion)
+    assert motion.written.done() and not teach.written.done()
+
+
 def test_slow_power_reply_is_not_lost_during_heartbeat():
     socket = Mock()
     socket.send_json = AsyncMock()
@@ -859,7 +921,7 @@ def test_invalid_core_configuration_prevents_motion_but_not_cancel(
     monkeypatch.setattr(head.threading, "Thread", worker)
     assert "AGENT_CORE_CA_CERT" in driver.dispatch("nod", {"confirm_motion": True})["error"]
     worker.assert_not_called()
-    assert driver.dispatch("cancel", {}) == {"state": "cancel_requested"}
+    assert driver.dispatch("cancel", {}) == {"state": "idle", "reason": "no_active_motion"}
 
 
 def test_head_completion_rejects_untrusted_peer_then_accepts_mounted_cert(monkeypatch, core_cert, tmp_path):
@@ -972,7 +1034,7 @@ def test_unconfirmed_completion_blocks_next_motion(monkeypatch, capsys, reply_wr
     notify = AsyncMock(side_effect=RuntimeError("Agent Core did not acknowledge the action ID"))
     monkeypatch.setattr(driver, "execute", execute)
     cancelled = threading.Event()
-    action_id = head._AdmittedHeadAction("head_gesture_test")
+    action_id = head.AdmittedAction(driver.PREFIX, "head_gesture_test")
     if reply_written:
         driver.response_sent(action_id)
     else:
@@ -1004,7 +1066,7 @@ def test_unconfirmed_completion_blocks_next_motion(monkeypatch, capsys, reply_wr
 def test_callback_exception_keeps_motion_blocked(monkeypatch, capsys, failure):
     driver = enabled_driver()
     monkeypatch.setattr(driver, "execute", AsyncMock())
-    action_id = head._AdmittedHeadAction("head_gesture_bad_ack")
+    action_id = head.AdmittedAction(driver.PREFIX, "head_gesture_bad_ack")
     driver.response_sent(action_id)
     driver.run_action(action_id, [], 25, {}, threading.Event(), AsyncMock(side_effect=failure))
 
@@ -1029,14 +1091,14 @@ def test_long_motion_does_not_add_another_mcp_timeout(monkeypatch):
     clock.monotonic.side_effect = [0, head.MAX_SEQUENCE_SECONDS]
     monkeypatch.setattr(head, "time", clock)
     monkeypatch.setattr(driver, "execute", AsyncMock())
-    action_id = head._AdmittedHeadAction("head_gesture_test")
-    action_id.response_written = Mock()
+    action_id = head.AdmittedAction(driver.PREFIX, "head_gesture_test")
+    action_id.written = Mock()
     driver.run_action(action_id, [], 25, {}, threading.Event(), AsyncMock())
-    action_id.response_written.wait.assert_called_once_with(0)
+    action_id.written.result.assert_called_once_with(timeout=0)
     schema = driver.get_tool()["inputSchema"]
     assert head.MAX_SEQUENCE_SECONDS == 52
     assert head.HALT_CONFIRM_S == 4
-    assert head.CLEANUP_RESERVE_S == 39  # halt, confirmation, release/status, socket close, ACP
+    assert head.CLEANUP_RESERVE_S == 40  # halt, confirmation, release/status, socket close, ACP
     assert schema["x-completion"]["timeout"] == head.MAX_SEQUENCE_SECONDS + head.CLEANUP_RESERVE_S
 
 

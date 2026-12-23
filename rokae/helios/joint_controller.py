@@ -19,7 +19,8 @@ import aiohttp
 
 from .feedback import GROUPS, validate_url
 from .inex_sdk_rpc import PART_AXES, PART_IDS
-from .inex_session import ESTOP, JOINT, PLAN, SYSTEM, TOPICS
+from .inex_session import (ESTOP, JOINT, LEASE_RELEASE_TIMEOUT_S, PLAN, RPC_REPLY_TIMEOUT_S,
+                           SYSTEM, TOPICS, checked_result)
 from .joint_move import (Feedback, LeaseReleaseUnconfirmed, MotionNotSubmitted, STATIONARY_SPEED_DEG_S,
                          finite)
 
@@ -46,10 +47,6 @@ INEX_MACHINE_ID_FILE = Path("/opt/helios-inex-config/machine_id")
 STATIONARY_SAMPLES = 3
 START_READY_TIMEOUT_S = 2.0
 LEASE_HEARTBEAT_S = 0.4
-RPC_REPLY_TIMEOUT_S = 2.0
-#: The vendor iNex server can take several seconds to acknowledge
-#: session/release on the robot (ms-1826), far beyond the normal RPC deadline.
-LEASE_RELEASE_TIMEOUT_S = 12.0
 #: InexJointController.release waits for the whole close(): native worker,
 #: heartbeat, session/release, session/status and the socket close.
 RELEASE_WAIT_S = LEASE_RELEASE_TIMEOUT_S + 8
@@ -284,6 +281,8 @@ class InexSession:
             msg = await self.receive(deadline)
             if type(msg.get("id")) is not int or msg["id"] != request_id:
                 continue
+            if method == "robot/power_on":
+                return checked_result(method, msg)
             reply = msg.get("result")
             if msg.get("error") is not None or not isinstance(reply, dict):
                 raise RuntimeError(f"iNex rejected {method}: {msg.get('error')}")

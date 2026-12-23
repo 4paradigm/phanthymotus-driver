@@ -8,6 +8,10 @@ from .inex_sdk_rpc import InexRpcError
 
 SYSTEM, PLAN, ESTOP, JOINT = "robot/system_status", "plan/status", "safety/estop_status", "joint/state"
 TOPICS = (SYSTEM, PLAN, ESTOP, JOINT)
+RPC_REPLY_TIMEOUT_S = 2.0
+#: The vendor iNex server can take several seconds to acknowledge
+#: session/release on the robot (ms-1826), far beyond the normal RPC deadline.
+LEASE_RELEASE_TIMEOUT_S = 12.0
 
 
 def checked_result(method, response):
@@ -46,9 +50,7 @@ class InexSocketSession:
     """Subclasses own socket lifetime, renewal cadence and motion-specific checks."""
 
     rpc_timeout = 3.0
-    # None keeps the teaching client's normal RPC deadline.
-    release_timeout = None
-    release_status_timeout = None
+    halt_timeout = None  # Teaching retains its normal RPC deadline.
 
     def __init__(self, socket, part):
         self.socket = socket
@@ -164,12 +166,12 @@ class InexSocketSession:
         # An expected control notification may precede the release reply.
         # Disconnect alone can leave an orphaned lease on the HMI.
         self.owned = False
-        await self.rpc("session/release", {}, timeout=self.release_timeout)
-        status = await self.rpc("session/status", {}, timeout=self.release_status_timeout)
+        await self.rpc("session/release", {}, timeout=LEASE_RELEASE_TIMEOUT_S)
+        status = await self.rpc("session/status", {}, timeout=RPC_REPLY_TIMEOUT_S)
         if status.get("mine") is not False:
             raise RuntimeError("cannot confirm iNex control lease was released")
 
     async def request_halt(self):
         if not self.owned:
             raise RuntimeError("iNex control lease is not held")
-        await self.rpc("robot/halt", {"part": self.part, "brake_level": 0})
+        await self.rpc("robot/halt", {"part": self.part, "brake_level": 0}, timeout=self.halt_timeout)

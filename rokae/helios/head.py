@@ -1,6 +1,7 @@
 """Head-only position control via the Helios iNex HMI protocol."""
 
 import asyncio
+from concurrent.futures import TimeoutError as FutureTimeout
 import logging
 import math
 import os
@@ -13,10 +14,10 @@ import aiohttp
 
 from common.logsafe import scrub
 from common.vendor_runtime import action_schema, tool
-from .arm_teach import core_tls_context
+from .acp import AdmittedAction, core_tls_context, response_sent
 from .feedback import validate_url
-from .inex_session import ESTOP, JOINT, PLAN, SYSTEM, TOPICS, InexRpcError, InexSocketSession
-from .joint_controller import LEASE_RELEASE_TIMEOUT_S, RPC_REPLY_TIMEOUT_S
+from .inex_session import (ESTOP, JOINT, LEASE_RELEASE_TIMEOUT_S, PLAN, RPC_REPLY_TIMEOUT_S,
+                           SYSTEM, TOPICS, InexRpcError, InexSocketSession)
 
 
 GROUPS = {"waist": ("body", 4), "head": ("head", 2),
@@ -43,6 +44,9 @@ HEAD_PTP_MIN_SPEED_DEG_S = HEAD_PTP_MAX_SPEED_DEG_S / 100  # iNex HMI minimum: 1
 MAX_SEQUENCE_SECONDS = 52
 CONNECT_TIMEOUT_S = 5
 RPC_TIMEOUT_S = 0.45
+# An inline heartbeat may still be waiting for ownership confirmation
+# when the final joint feedback arrives.
+RENEWAL_TIMEOUT_S = 2 * RPC_TIMEOUT_S
 # Match the post-halt observation window in joint_controller.InexSession._stop.
 # The head checks fresh planner and joint feedback. Physical stop time is unverified.
 HALT_CONFIRM_S = 4.0
@@ -51,7 +55,7 @@ ACP_ATTEMPTS = 3
 ACP_REQUEST_S = 3
 ACP_BACKOFF_S = 0.3
 CLEANUP_RESERVE_S = math.ceil(
-    RPC_TIMEOUT_S + HALT_CONFIRM_S + LEASE_RELEASE_TIMEOUT_S + RPC_REPLY_TIMEOUT_S
+    RPC_REPLY_TIMEOUT_S + HALT_CONFIRM_S + LEASE_RELEASE_TIMEOUT_S + RPC_REPLY_TIMEOUT_S
     + SOCKET_CLOSE_RESERVE_S + ACP_ATTEMPTS * ACP_REQUEST_S + (ACP_ATTEMPTS - 1) * ACP_BACKOFF_S
 )
 ACP_TIMEOUT_SECONDS = MAX_SEQUENCE_SECONDS + CLEANUP_RESERVE_S
@@ -104,11 +108,12 @@ PARAMETERS = {
 
 
 def _move_timeout(distance_deg, speed_deg_s):
-    # One software budget from lease renewal through arrival. Allow a
-    # heartbeat, optional ownership check and start RPC, plus 50% of travel
-    # for acceleration and settling (at least one feedback freshness window).
+    # Arrival feedback can be buffered during the last inline renewal.
+    # The start acknowledgement shares the travel window, bounded by the
+    # normal controller RPC deadline even if no feedback arrives.
     travel = distance_deg / speed_deg_s
-    return 3 * RPC_TIMEOUT_S + travel + max(FEEDBACK_MAX_AGE_S, travel / 2)
+    travel_window = RPC_TIMEOUT_S + travel + max(FEEDBACK_MAX_AGE_S, travel / 2)
+    return RENEWAL_TIMEOUT_S + max(RPC_REPLY_TIMEOUT_S, travel_window) + RENEWAL_TIMEOUT_S
 
 
 def _motion_values(action, args):
@@ -168,8 +173,7 @@ async def notify_completion(action_id, status, result, *, core_url, context):
 
 class InexHeadSession(InexSocketSession):
     rpc_timeout = RPC_TIMEOUT_S
-    release_timeout = LEASE_RELEASE_TIMEOUT_S
-    release_status_timeout = RPC_REPLY_TIMEOUT_S
+    halt_timeout = RPC_REPLY_TIMEOUT_S
 
     def __init__(self, socket, cancelled):
         super().__init__(socket, HEAD_MOTION_PART)
@@ -328,7 +332,7 @@ class InexHeadSession(InexSocketSession):
         self.motion_requested = True
         reply = await self.rpc("robot/start_movetojoint", dict(
             positions, part=HEAD_MOTION_PART, speed_scale=speed_deg_s / HEAD_PTP_MAX_SPEED_DEG_S,
-        ))
+        ), timeout=RPC_REPLY_TIMEOUT_S)
         active = reply.get("motion_active") if isinstance(reply, dict) else None
         if type(active) is not int or active != 1:
             raise RuntimeError("iNex did not start head motion")
@@ -384,18 +388,6 @@ class InexHeadSession(InexSocketSession):
                 failures.append("未确认 iNex 控制权已释放，请在 HMI 核对")
         if failures:
             raise RuntimeError("。".join(failures))
-
-
-class _AdmittedHeadAction(str):
-    """Carry an action's reply gate through the runtime as a JSON string."""
-
-    __slots__ = ("response_written",)
-    response_mark = "head_gesture_admitted"
-
-    def __new__(cls, action_id):
-        admitted = super().__new__(cls, action_id)
-        admitted.response_written = threading.Event()
-        return admitted
 
 
 class HeliosHead:
@@ -492,14 +484,15 @@ class HeliosHead:
             with self.lock:
                 if self.cancelled is not None:
                     self.cancelled.set()
-                if action == "cancel":
-                    return {"state": "cancel_requested"}
-                if self.cancelled is not None:
+                    if action == "cancel":
+                        return {"state": "cancel_requested"}
                     # A plain ID correlates the stop with the original ACP
                     # result without opening its MCP response gate.
                     return {"state": "stopping", "action_id": self.active_id}
                 if self.last_error:
                     return {"state": "error", "error": self.last_error}
+                if action == "cancel":
+                    return {"state": "idle", "reason": "no_active_motion"}
                 return {"state": "idle"}
         if action not in MOTION_ACTION_PARAMS:
             return {"error": "未知头部动作"}
@@ -529,7 +522,7 @@ class HeliosHead:
                 callback = completion_callback()
             except (OSError, ValueError, RuntimeError):
                 return {"error": "无法初始化回执，请检查 AGENT_CORE_URL 的 HTTPS 地址和 AGENT_CORE_CA_CERT 证书"}
-            action_id = _AdmittedHeadAction(f"head_gesture_{uuid4().hex}")
+            action_id = AdmittedAction(self.PREFIX, f"head_gesture_{uuid4().hex}")
             cancelled = threading.Event()
             worker = threading.Thread(
                 target=self.run_action, args=(action_id, waypoints, speed, result, cancelled, callback),
@@ -552,8 +545,7 @@ class HeliosHead:
         return {"state": "running", "action_id": action_id, **result}
 
     def response_sent(self, action_id):
-        if isinstance(action_id, _AdmittedHeadAction):
-            action_id.response_written.set()
+        response_sent(self.PREFIX, action_id)
 
     def run_action(self, action_id, waypoints, speed, result, cancelled, callback):
         response_deadline = time.monotonic() + MCP_RESPONSE_TIMEOUT_SECONDS
@@ -576,8 +568,10 @@ class HeliosHead:
         # Only a successfully acknowledged callback may rearm motion.
         completion_failed = True
         try:
-            if not action_id.response_written.wait(max(0, response_deadline - time.monotonic())):
-                raise TimeoutError("MCP response hook did not release the completion")
+            try:
+                action_id.written.result(timeout=max(0, response_deadline - time.monotonic()))
+            except FutureTimeout as exc:
+                raise TimeoutError("MCP response hook did not release the completion") from exc
             asyncio.run(callback(str(action_id), status, {"state": status, **result}))
             completion_failed = False
         except (Exception, asyncio.CancelledError) as exc:
@@ -660,12 +654,17 @@ class HeliosHead:
                         move_s = _move_timeout(distance, speed_deg_s)
                         # A renewal already in flight at the end of dwell may
                         # need both heartbeat and status before returning.
-                        dwell_s = hold + 2 * RPC_TIMEOUT_S if hold else 0
+                        dwell_s = hold + RENEWAL_TIMEOUT_S if hold else 0
                         plan.append((target, hold, move_s, dwell_s))
                         current = target
                     if not needs_motion:
                         return
-                    planned_seconds = sum(move_s + dwell_s for _, _, move_s, dwell_s in plan)
+                    # Reserve all travel and dwell windows and one full renewal
+                    # overrun. Later renewals can use time saved by earlier
+                    # waypoints, never a future travel window or cleanup time.
+                    travel_remaining = sum(move_s - RENEWAL_TIMEOUT_S + dwell_s
+                                           for _, _, move_s, dwell_s in plan)
+                    planned_seconds = travel_remaining + RENEWAL_TIMEOUT_S
                     if planned_seconds > sequence_deadline - time.monotonic():
                         raise ValueError("预计动作时间过长，请减少次数、幅度或停留时间")
                     await session.ensure_head_power(sequence_deadline - planned_seconds)
@@ -674,11 +673,11 @@ class HeliosHead:
                         raise ValueError("等待头部上电后剩余时间不足，请缩短动作")
 
                     for target, hold, move_s, dwell_s in plan:
-                        # Use the exact preflight limits. Never let a slow point
-                        # spend the next point's allowance or the cleanup reserve.
                         remaining = sequence_deadline - time.monotonic()
-                        if remaining < move_s + dwell_s:
+                        if remaining < travel_remaining:
                             raise TimeoutError("剩余时间不足，未下发下一个头部动作")
+                        travel_remaining -= move_s - RENEWAL_TIMEOUT_S + dwell_s
+                        move_s = min(move_s, remaining - travel_remaining - dwell_s)
                         try:
                             await asyncio.wait_for(session.move(list(target), speed_deg_s), move_s)
                         except asyncio.TimeoutError as exc:

@@ -47,6 +47,29 @@ def test_motion_requires_explicit_success(session, result):
     assert not session.pending
 
 
+@pytest.mark.parametrize("result, accepted", [
+    ({"code": 0}, True), ({"code": 0, "status": 0}, True),
+    ({"status": 0}, False), ({"code": True}, False), ({"code": 0.0}, False),
+    ({"code": 1, "status": 0}, False), ({"code": 0, "error_code": 1}, False),
+    ({"code": 0, "ok": False}, False),
+])
+def test_websocket_power_acknowledgement_is_consistent(result, accepted):
+    reply = {"id": 1, "result": result}
+    joint = joint_controller.InexSession("left")
+    joint.socket = Mock(send_json=AsyncMock())
+    joint.receive = AsyncMock(return_value=reply)
+    joint.require_lease = Mock()
+    head = InexHeadSession(Mock(send_json=AsyncMock(), receive_json=AsyncMock(return_value=reply)),
+                           threading.Event())
+    for client in (joint, head):
+        request = client.rpc("robot/power_on", {"group": 4})
+        if accepted:
+            assert asyncio.run(request) == result
+        else:
+            with pytest.raises(InexRpcError):
+                asyncio.run(request)
+
+
 @pytest.mark.parametrize("ack", [{}, {"status": 0}, {"error_code": 0}])
 def test_plan_limits_accepts_data_with_or_without_ack(ack):
     result = {"max_waypoints": 20, **ack}
@@ -84,23 +107,22 @@ def test_release_matches_ids_and_requires_fresh_status(session):
     assert not session.owned
 
 
-def test_head_release_and_status_can_outlast_motion_rpc(monkeypatch):
+def test_release_and_status_use_the_shared_deadlines(monkeypatch, session):
     clock = Mock()
     clock.monotonic.return_value = 0
     monkeypatch.setattr(inex_session, "time", clock)
-    socket = Mock(send_json=AsyncMock())
-    client = InexHeadSession(socket, threading.Event())
-    client.owned = True
+    client = session
+    socket = client.socket
     received = []
 
     async def delayed_reply(timeout):
         request = socket.send_json.await_args.args[0]
         method = request["method"]
         received.append((method, timeout))
-        # A feedback frame arrives one second into each RPC. Its reply
+        # Release may take longer than a normal teaching RPC. Its reply
         # must still be read even though a normal head RPC would expire.
         if len(received) in (1, 3):
-            clock.monotonic.return_value += 1
+            clock.monotonic.return_value += 4 if method == "session/release" else 1
             return {"method": JOINT, "params": {}}
         return {"id": request["id"], "result": {"mine": False} if method == "session/status" else {}}
 
@@ -108,8 +130,8 @@ def test_head_release_and_status_can_outlast_motion_rpc(monkeypatch):
     asyncio.run(client.release_lease())
     release = joint_controller.LEASE_RELEASE_TIMEOUT_S
     status = joint_controller.RPC_REPLY_TIMEOUT_S
-    assert release > status > client.rpc_timeout
-    assert received == [("session/release", release), ("session/release", release - 1),
+    assert release == 12 and status == 2
+    assert received == [("session/release", release), ("session/release", release - 4),
                         ("session/status", status), ("session/status", status - 1)]
     assert not client.owned and not client.pending
 
