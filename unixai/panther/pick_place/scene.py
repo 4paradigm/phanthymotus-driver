@@ -20,10 +20,24 @@ MAX_DEPTH_MM = 2500
 SAMPLE_STEP = 2
 # Neighbouring depth points closer than this belong to the same object.
 LINK_M = 0.012
+# A clear bottle can return only its label and cap. Seen from above the cap starts
+# about 16 mm behind the front of the label, so a patch wholly above or below the
+# selected one belongs to the same object up to this distance.
+STACKED_LINK_M = 0.020
+MIN_PATCH_POINTS = 20
+# A point this far below the table (its fit takes points within 4 mm) was read
+# through a clear object.
+SEEN_THROUGH_M = 0.005
+# How far from the line of sight the visible part of a clear object may be.
+SIGHT_LINE_M = 0.030
 
 
 class SceneError(ValueError):
     """The photograph does not support a safe grasp or placement."""
+
+
+class NoSurface(SceneError):
+    """The selected point shows no usable surface, as on the clear part of a bottle."""
 
 
 def point_cloud(depth, k, camera):
@@ -41,7 +55,7 @@ def surface_point(depth, k, camera, pixel_xy, radius=3):
     window = depth[max(0, y - radius):y + radius + 1, max(0, x - radius):x + radius + 1]
     values = window[(window >= MIN_DEPTH_MM) & (window <= MAX_DEPTH_MM)]
     if values.size < 5:
-        raise SceneError(f"Pixel {list(pixel_xy)} has no valid depth; choose a point on a visible surface")
+        raise NoSurface(f"Pixel {list(pixel_xy)} has no valid depth; choose a point on a visible surface")
     local = deproject(k, [x], [y], [float(np.median(values)) / 1000])[0]
     return camera[:3, :3] @ local + camera[:3, 3]
 
@@ -51,7 +65,7 @@ def fit_table(points, target, *, max_tilt_deg=10.0, seed=42):
     horizontal = np.linalg.norm((points - target)[:, :2], axis=1)
     ring = points[(horizontal > 0.075) & (horizontal < 0.4) & (points[:, 2] < target[2] + 0.02)]
     if len(ring) < 100:
-        raise SceneError("Insufficient table depth around the selected object")
+        raise NoSurface("Insufficient table depth around the selected object")
     rng = np.random.default_rng(seed)
     if len(ring) > 4000:
         ring = ring[rng.choice(len(ring), 4000, replace=False)]
@@ -74,7 +88,7 @@ def fit_table(points, target, *, max_tilt_deg=10.0, seed=42):
         if inliers.sum() > best.sum():
             best = inliers
     if best.sum() < max(100, 0.3 * len(ring)):
-        raise SceneError("No level table surface was found under the selected object")
+        raise NoSurface("No level table surface was found under the selected object")
     table_points = ring[best]
     centre = table_points.mean(axis=0)
     _, _, axes = np.linalg.svd(table_points - centre, full_matrices=False)
@@ -92,47 +106,118 @@ def plane_basis(normal):
     return np.column_stack((first, np.cross(normal, first)))
 
 
+def patches(points, grid, candidates):
+    """``candidates`` split into groups of neighbouring pixels closer than ``LINK_M``."""
+    lookup = {tuple(grid[index]): index for index in candidates}
+    found = []
+    while lookup:
+        _, first = lookup.popitem()
+        patch, queue = [first], deque([first])
+        while queue:
+            current = queue.popleft()
+            x, y = grid[current]
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+                neighbour = lookup.get((x + dx, y + dy))
+                if neighbour is not None and np.linalg.norm(points[current] - points[neighbour]) < LINK_M:
+                    del lookup[(x + dx, y + dy)]
+                    patch.append(neighbour)
+                    queue.append(neighbour)
+        found.append(np.array(sorted(patch)))
+    return found
+
+
+def seen_through(depth, k, camera, pixel_xy, points, grid, max_tilt_deg):
+    """Pixel on the visible part of a clear object whose selected point has no depth of its own.
+
+    The camera reads nothing, or the floor, through the clear part of a bottle.
+    Returns a pixel of the largest patch above the table that comes within
+    ``SIGHT_LINE_M`` of the line of sight: smaller ones can be the far side bent
+    through the bottle. ``None`` when there is none, and when the selected point
+    reads as the table itself, which may be exactly what was selected.
+    """
+    around = np.linalg.norm(grid * SAMPLE_STEP - np.asarray(pixel_xy), axis=1) < 40
+    if around.sum() < 100:
+        return None
+    # The table fills most of the surroundings; look for it below a point just above them.
+    above = np.median(points[around], axis=0) + (0, 0, 0.05)
+    try:
+        table, normal = fit_table(points, above, max_tilt_deg=max_tilt_deg)
+    except SceneError:
+        return None
+    heights = (points - table) @ normal
+    try:
+        height = float((surface_point(depth, k, camera, pixel_xy) - table) @ normal)
+    except SceneError:
+        height = None
+    if height is not None and -SEEN_THROUGH_M < height < 0.01:
+        return None
+    direction = camera[:3, :3] @ deproject(k, [pixel_xy[0]], [pixel_xy[1]], [1.0])[0]
+    direction /= np.linalg.norm(direction)
+    rays = points - camera[:3, 3]
+    distance = np.linalg.norm(rays - np.outer(rays @ direction, direction), axis=1)
+    raised = np.flatnonzero(around & (heights > 0.01))
+    within = [patch for patch in patches(points, grid, raised)
+              if patch.size >= MIN_PATCH_POINTS and distance[patch].min() < SIGHT_LINE_M]
+    if not within:
+        return None
+    # Its middle, away from the edges where depth mixes with the background.
+    pixels = grid[max(within, key=len)]
+    middle = pixels[np.argmin(np.linalg.norm(pixels - pixels.mean(axis=0), axis=1))]
+    return tuple(int(value) * SAMPLE_STEP for value in middle)
+
+
 def estimate_object(depth, k, camera, pixel_xy, *, max_radius_m=0.075, max_tilt_deg=10.0):
     """Footprint, height and narrowest closing direction of the selected object."""
     points, grid = point_cloud(depth, k, camera)
+    options = {"max_radius_m": max_radius_m, "max_tilt_deg": max_tilt_deg}
+    try:
+        return _estimate_at(depth, k, camera, pixel_xy, points, grid, **options)
+    except NoSurface:
+        visible = seen_through(depth, k, camera, pixel_xy, points, grid, max_tilt_deg)
+        if visible is None:
+            raise
+    return _estimate_at(depth, k, camera, visible, points, grid, **options)
+
+
+def _estimate_at(depth, k, camera, pixel_xy, points, grid, *, max_radius_m, max_tilt_deg):
     target = surface_point(depth, k, camera, pixel_xy)
     table, normal = fit_table(points, target, max_tilt_deg=max_tilt_deg)
     heights = (points - table) @ normal
     target_height = float((target - table) @ normal)
     if target_height < 0.01:
-        raise SceneError(f"Selected point is only {target_height * 1000:.1f} mm above the table; "
-                         "objects must stand at least 10 mm above it")
+        raise NoSurface(f"Selected point is only {target_height * 1000:.1f} mm above the table; objects must "
+                        "stand at least 10 mm above it (on a clear object, choose its label or cap)")
     basis = plane_basis(normal)
     offsets = (points - target) @ basis
     near = np.linalg.norm(offsets, axis=1) < max_radius_m
     raised = heights > max(0.006, 0.2 * target_height)
     candidates = np.flatnonzero(near & raised)
-    if candidates.size < 20:
-        raise SceneError("Insufficient depth on the selected object")
-    lookup = {tuple(grid[index]): index for index in candidates}
+    if candidates.size < MIN_PATCH_POINTS:
+        raise NoSurface("Insufficient depth on the selected object")
     seed = int(candidates[np.argmin(np.linalg.norm(points[candidates] - target, axis=1))])
-    reached, queue = {seed}, deque([seed])
-    while queue:
-        current = queue.popleft()
-        x, y = grid[current]
-        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
-            neighbour = lookup.get((x + dx, y + dy))
-            if (neighbour is not None and neighbour not in reached
-                    and np.linalg.norm(points[current] - points[neighbour]) < LINK_M):
-                reached.add(neighbour)
-                queue.append(neighbour)
-    selected = np.array(sorted(reached))
-    if selected.size < 20:
-        raise SceneError("Insufficient connected depth on the selected object")
+    groups = patches(points, grid, candidates)
+    selected = next(patch for patch in groups if seed in patch)
+    if selected.size < MIN_PATCH_POINTS:
+        raise NoSurface("Insufficient connected depth on the selected object")
     # A clear bottle returns depth in patches (cap, label, base) at slightly
     # different distances. Patches above or below one another belong to the
     # object too: keep joining those within the link distance seen from above.
     # Left out, the bottle's own cap or base would count as an obstacle.
-    joined, separate = selected, np.setdiff1d(candidates, selected)
-    while joined.size and separate.size:
-        gaps = np.linalg.norm(offsets[separate][:, None] - offsets[joined][None], axis=2).min(axis=1)
-        joined, separate = separate[gaps < LINK_M], separate[gaps >= LINK_M]
-        selected = np.union1d(selected, joined)
+    separate = [patch for patch in groups if seed not in patch]
+    joining = True
+    while joining and separate:
+        joining, apart = False, []
+        for patch in separate:
+            low, high = heights[selected].min(), heights[selected].max()
+            stacked = heights[patch].min() > high or heights[patch].max() < low
+            gap = np.linalg.norm(offsets[patch][:, None] - offsets[selected][None], axis=2).min(axis=1)
+            belongs = patch if stacked and gap.min() < STACKED_LINK_M else patch[gap < LINK_M]
+            if belongs.size:
+                selected, joining = np.union1d(selected, belongs), True
+            rest = np.setdiff1d(patch, belongs)
+            if rest.size:
+                apart.append(rest)
+        separate = apart
     footprint = offsets[selected]
     if np.max(np.linalg.norm(footprint, axis=1)) > 0.95 * max_radius_m:
         raise SceneError("The selected object is too large or touches a neighbouring object")

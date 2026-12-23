@@ -480,6 +480,62 @@ class SidePlanTests(unittest.TestCase):
         self.assertLess(scene["heights"][scene["object_mask"]].min(), 0.05)
         self.assertEqual(self.make()["grasp_mode"], "side")
 
+    def clear_bottle(self, seen_z=None, others=()):
+        """Only label and cap return depth; the clear part reads nothing or the plane at ``seen_z``."""
+        label = {"centre": BOTTLE["centre"], "size": (0.060, 0.060, 0.080), "yaw": 0.0}
+        cap = {"centre": BOTTLE["centre"], "size": (0.028, 0.028, 0.176), "yaw": 0.0}
+        self.observation = side_observation((label, cap, *others))
+        depth = decode_side_depth(self.observation).copy()
+        points = deproject_all(depth, self.camera)
+        heights = points[..., 2] - SIDE_TABLE_Z
+        on_bottle = np.abs(points[..., :2] - BOTTLE["centre"]).max(axis=-1) < 0.032
+        clear = on_bottle & (heights > 0.070) & (heights < 0.165)
+        if seen_z is None:
+            depth[clear] = 0
+        else:
+            v, u = np.nonzero(clear)
+            rays = np.stack(((u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones(len(u))), -1)
+            down = (rays @ self.camera[:3, :3].T)[:, 2]
+            depth[clear] = np.round((seen_z - self.camera[2, 3]) / down * 1000)
+        self.observation["depth_zlib"] = zlib.compress(depth.tobytes())
+
+        def middle(region):
+            rows, columns = np.nonzero(region)
+            index = np.argmin(np.hypot(rows - rows.mean(), columns - columns.mean()))
+            return int(columns[index]), int(rows[index])
+
+        # VOP selects the middle of the whole bottle: just above the label.
+        x, y = middle(clear & (heights > 0.085) & (heights < 0.095))
+        self.assertTrue(clear[y - 3:y + 4, x - 3:x + 4].all())
+        return depth, (x, y), middle(on_bottle & (heights > 0.03) & (heights < 0.05))
+
+    def test_cap_floating_over_the_label_belongs_to_the_bottle(self):
+        depth, _, label_pixel = self.clear_bottle()
+        scene = estimate_object(depth, K, self.camera, label_pixel)
+        self.assertAlmostEqual(scene["height_m"], 0.176, delta=0.005)
+        self.pick = [(label_pixel[0] - WIDTH / 2) / (WIDTH / 2), (label_pixel[1] - HEIGHT / 2) / (HEIGHT / 2)]
+        self.assertEqual(self.make()["grasp_mode"], "side")
+
+    def test_point_on_the_clear_part_selects_the_visible_part(self):
+        # No depth at all, and the floor seen through the bottle (118 mm below the table on 2026-12-23).
+        for seen_z in (None, SIDE_TABLE_Z - 0.118):
+            with self.subTest(seen_z=seen_z):
+                depth, clear_pixel, _ = self.clear_bottle(seen_z)
+                scene = estimate_object(depth, K, self.camera, clear_pixel)
+                self.assertAlmostEqual(scene["height_m"], 0.176, delta=0.005)
+                np.testing.assert_allclose(scene["centre"][:2], BOTTLE["centre"], atol=0.012)
+        # Reading as the table itself, it may be the table that was selected.
+        depth, clear_pixel, _ = self.clear_bottle(SIDE_TABLE_Z)
+        with self.assertRaises(SceneError):
+            estimate_object(depth, K, self.camera, clear_pixel)
+
+    def test_taller_neighbour_does_not_join_the_bottle(self):
+        x, y = BOTTLE["centre"]
+        cup = {"centre": (x, y + 0.060), "size": (0.030, 0.030, 0.120), "yaw": 0.0}  # 15 mm beside the label
+        depth, _, label_pixel = self.clear_bottle(others=(cup,))
+        scene = estimate_object(depth, K, self.camera, label_pixel)
+        self.assertLess(scene["points"][scene["object_mask"]][:, 1].max(), y + 0.036)
+
     def test_long_box_is_gripped_across_its_narrow_side(self):
         # 70 x 40 mm box turned -5 deg, 50 mm fingers: several approaches fit; straight from the shoulder
         # would close across about 50 mm, so the hand turns to approach along its length instead.
