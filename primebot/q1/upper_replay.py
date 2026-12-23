@@ -481,8 +481,11 @@ class UpperReplay:
                 pose = self.feedback(now)
                 check_limits(UPPER, pose, FEEDBACK_LIMIT_MARGIN)
                 initial = _clamp_to_limits(UPPER, pose)
-                # Lock both waist joints to the live standing pose; drive only the 8 arm joints.
-                play_frames = [(t, initial[:2] + q[-8:]) for t, q in frames]
+                # Lock both waist joints to frame 0's neutral standing pose (recorded at t=0
+                # in steady walk_run) for 10-joint clips so consecutive replays never ratchet
+                # prior gravity sag; legacy 8-joint clips hold live waist.
+                locked_waist = frames[0][1][:2] if len(frames[0][1]) == len(UPPER) else initial[:2]
+                play_frames = [(t, locked_waist + q[-8:]) for t, q in frames]
                 approach_ns = math.ceil(distance(initial, play_frames[0][1]) * NS / APPROACH_VELOCITY)
                 caps = segment_caps(play_frames)
                 required_s = approach_ns / NS + sum(

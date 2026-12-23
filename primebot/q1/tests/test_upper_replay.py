@@ -707,20 +707,24 @@ class ReplayTest(unittest.TestCase):
             self.assertTrue(all(v == (0., 0.) for v in waist_ff))
             self.assertAlmostEqual(max(q[2] for q in commands), STAND[2] + .20, delta=.01)
 
-    def test_live_waist_offset_stays_locked_without_swinging_to_recorded_waist(self):
+    def test_10_joint_replay_aligns_waist_smoothly_to_frame0_neutral_and_locks(self):
         live = STAND[:1] + (STAND[1] + .30,) + STAND[2:]
         self.now += 10_000_000
         self.replay.observe(self.now, live)
         started = self.play()
-        self.assertEqual(started["phase"], "trajectory")
-        for _ in range(250):
+        self.assertEqual(started["phase"], "approach")
+        self.now += 10_000_000
+        self.replay.observe(self.now, live)
+        self.replay.tick()
+        self.assertLessEqual(abs(self.commands[0][1] - live[1]), APPROACH_VELOCITY * .01 + 1e-9)
+        for _ in range(500):
             self.now += 10_000_000
             self.replay.observe(self.now, self.commands[-1] if self.commands else live)
             self.replay.tick()
             if not self.replay.playing:
                 break
         self.assertEqual(self.replay.state, "commands_sent")
-        self.assertTrue(all(q[:2] == live[:2] for q in self.commands))
+        self.assertEqual(self.commands[-1][:2], STAND[:2])
         self.assertIsNone(self.replay.failure)
 
     def test_oversized_persisted_clip_is_skipped_on_load(self):

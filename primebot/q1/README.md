@@ -615,13 +615,15 @@ transition, file import or robot-side save is performed.
 3. `action_recording.play_replay` requires `confirm=true`, defaults to 1x and accepts
    `speed_scale` from 0.5 to 2 and an optional `clip_name` to select a saved
    clip (or omit `clip_name` to replay the latest clip). Captures persist all
-   ten upper-body joints (`version=2`), while playback defaults to locking both
-   waist joints (`waist_roll_joint`, `waist_yaw_joint`) at the live standing
-   pose measured at play start (`initial[:2]`, clamped to SDK limits) and
-   driving only the eight arm joints (waist velocity feedforward stays `0.0`).
-   This eliminates balance-induced waist wobble recorded during arm teaching and
-   keeps arm retiming from being throttled by waist velocity caps. Legacy v1
-   eight-joint JSON clips remain readable under the same waist-locked behavior.
+   ten upper-body joints (`version=2`). For 10-joint clips, playback defaults to
+   locking both waist joints (`waist_roll_joint`, `waist_yaw_joint`) at the
+   clip's frame-0 neutral standing pose (`frames[0][:2]`, recorded at `t=0` in
+   steady `BIPED_WALK_RUN`): the approach phase smoothly aligns the waist back
+   to `frames[0][:2]` at `0.40 rad/s`, and the trajectory phase drives only the
+   eight arm joints (waist velocity feedforward stays `0.0`), preventing gravity
+   sag from ratcheting across consecutive replays. Legacy v1 eight-joint JSON
+   clips have no waist columns and remain readable holding the live standing
+   waist pose measured at play start (`initial[:2]`, clamped to SDK limits).
    Clips must last 1–30 s, stay within the SDK joint limits across all stored
    joints, and pass feedback validation. At 30 s of sample time, capture
    automatically validates the last in-range frame and the preceding trajectory,
