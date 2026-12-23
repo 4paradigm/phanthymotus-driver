@@ -63,10 +63,10 @@ class StateTests(unittest.TestCase):
         self.assertEqual([j['name'] for j in packet['joints']], skeleton.JOINT_NAMES)
         self.assertEqual(packet['joints'][14]['q'], .14)
         self.assertEqual(packet['joints'][15]['q'], .15)
-        self.assertEqual(packet['joints'][3]['label'], '肘')
-        self.assertEqual(packet['joints'][3]['group'], '左臂')
-        self.assertEqual(packet['joints'][10]['group'], '右臂')
-        self.assertEqual(packet['joints'][14]['group'], '头部')
+        self.assertEqual(packet['joints'][3]['label'], 'Elbow')
+        self.assertEqual(packet['joints'][3]['group'], 'Left arm')
+        self.assertEqual(packet['joints'][10]['group'], 'Right arm')
+        self.assertEqual(packet['joints'][14]['group'], 'Head')
         self.assertAlmostEqual(packet['joints'][3]['q_deg'], math.degrees(.03))
         self.assertNotIn('imu_quat', packet)
         sample['data'] = state.joint_state(joints(names=list(reversed(skeleton.JOINT_NAMES))))
@@ -170,13 +170,19 @@ class CacheTests(unittest.TestCase):
             self.reader.accept_info(bad)
         self.assertFalse(self.reader.connected)
 
-    def test_auto_identity_is_bound_once_per_process(self):
+    def test_auto_identity_is_bound_once_per_connection(self):
         reader = RobotReader(settings(serial=''))
         reader.accept_info(info())
         self.assertEqual(reader.serial, 'DACH_TRON2A_TEST')
-        reader.disconnect('Disconnected')
         with self.assertRaises(ValueError):
             reader.accept_info(info('OTHER'))
+        self.assertEqual(reader.serial, 'DACH_TRON2A_TEST')
+        reader.disconnect('Disconnected')
+        self.assertIsNone(reader.serial)
+        self.assertEqual(reader.configuration['state'], 'pending')
+        reader.accept_info(info('WF_TRON2A_TEST'))
+        self.assertEqual(reader.serial, 'WF_TRON2A_TEST')
+        self.assertEqual(reader.configuration['mode'], 'wheel_foot')
 
 
 class JointPublicationTests(unittest.IsolatedAsyncioTestCase):
@@ -339,7 +345,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                 requests.append(body)
                 if body['title'] == 'request_get_joint_state':
                     await ws.send_json({'title': 'response_get_joint_state', 'accid': 'DACH_TRON2A_TEST',
-                        'guid': body['guid'], 'data': joints()})
+                        'guid': body['guid'], 'data': joints(q=[0.] * 16)})
                 else:
                     ack = {'title': 'response_movej', 'accid': 'DACH_TRON2A_TEST', 'guid': body['guid']}
                     # These wrong ACKs must never satisfy the pending command.
@@ -385,6 +391,10 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         await runner.cleanup()
 
 
+# Mirror the shoulder roll so the right D405 clears the torso during ACK tests.
+ACK_TARGET = [.1] * 8 + [-.1] + [.1] * 5
+
+
 class MCPTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.published = []
@@ -394,7 +404,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.adapter.motion.wait_for_arrival = AsyncMock(return_value={'arrival_verified': True})
         self.adapter.motion.report = AsyncMock(return_value=True)
         self.adapter.reader.accept_info(info())
-        self.adapter.reader.joints = state.joint_state(joints())
+        self.adapter.reader.joints = state.joint_state(joints(q=[0.] * 16))
         self.adapter.reader.joints_at = time.monotonic()
         self.adapter.reader.joints_received = time.time()
         app = web.Application()
@@ -542,6 +552,92 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             adapter.call('battery_state', {'action': 'start'})
 
+    async def test_arm_guard_errors_reach_mcp_without_motion(self):
+        self.adapter.enabled.extend(['arm_control', 'safety_guard'])
+        reader = self.adapter.reader
+        reader.ws = types.SimpleNamespace(closed=False, send_json=AsyncMock())
+        guard = self.adapter.safety.guard
+        guard.dynamic_intrusion_provider = lambda: {'intruded': True, 'source': 'floor', 'min_distance_m': .01}
+        error, result = await self.call('arm_control', action='move', joint=[0.] * 14, time=2)
+        self.assertTrue(error, result)
+        self.assertEqual(result['safety']['kind'], 'dynamic_intrusion')
+        guard.dynamic_intrusion_provider = None
+        error, result = await self.call('arm_control', action='move', joint=[.1] * 14, time=2)
+        self.assertTrue(error, result)
+        self.assertEqual(result['safety']['kind'], 'self_collision')
+        self.assertLess(result['safety']['min_clearance_m'], 0)
+        error, status = await self.call('safety_guard', action='status')
+        self.assertFalse(error, status)
+        self.assertEqual(status['last_abort'], result['safety'])
+        reader.ws.send_json.assert_not_called()
+
+    async def test_guard_is_always_installed_and_card_is_optional(self):
+        self.assertIs(self.adapter.reader.safety, self.adapter.safety)
+        with self.assertRaises(ValueError):
+            self.adapter.call('safety_guard', {'action': 'status'})
+        self.adapter.enabled.append('safety_guard')
+        tool = next(t for t in self.adapter.tools() if t['name'] == 'safety_guard')
+        self.assertEqual(set(tool['inputSchema']['properties']['action']['enum']),
+                         {'status', 'check_safety', 'set_contactable', 'set_holding', 'reload_scene', 'clear_latch'})
+        self.assertEqual(tool['inputSchema']['x-action-params']['clear_latch']['params'], ['confirm_scene_safe'])
+        self.assertEqual(tool['inputSchema']['properties']['confirm_scene_safe']['type'], 'boolean')
+        error, result = await self.call('safety_guard', action='status', _trace_id='ok')
+        self.assertFalse(error, result)
+        self.assertIn('busy', result)
+        for args in (
+                {'action': 'check_safety', 'q_waypoints': [[0] * 18]},
+                {'action': 'check_safety', 'q_waypoints': [[True] * 16]},
+                {'action': 'set_contactable', 'objects': [{}]},
+                {'action': 'set_holding'},
+                {'action': 'reload_scene', 'path': '/tmp/not-trusted'}):
+            error, result = await self.call('safety_guard', **args)
+            self.assertTrue(error, result)
+            self.assertFalse(result['motion_sent'])
+
+    async def test_guard_operator_clear_requires_idle_and_explicit_true(self):
+        self.adapter.enabled.append('safety_guard')
+        safety = self.adapter.safety
+        reader = self.adapter.reader
+        reader.ws = types.SimpleNamespace(closed=False, send_json=AsyncMock())
+        spec = dict(arm='left', offset_in_tcp=[0, 0, 0], half_length=.08, radius=.03)
+        for axis in ([False, 0, 1], [0, 2, 0], [0, 1]):
+            error, _ = await self.call('safety_guard', action='set_holding', holding=dict(spec, axis_in_tcp=axis))
+            self.assertTrue(error)
+        error, result = await self.call('safety_guard', action='set_holding', holding=dict(spec, axis_in_tcp=[0, 1, 0]))
+        self.assertFalse(error, result)
+        self.assertEqual(result['holding']['axis_in_tcp'], [0, 1, 0])
+
+        safety._state, safety._manual, reader.motion_uncertain = 'unconfirmed', True, True
+        clear = dict(action='clear_latch', confirm_scene_safe=True)
+        invalid = [{'action': 'clear_latch'}]
+        invalid.extend(dict(clear, confirm_scene_safe=v) for v in (False, 1, 'true', None))
+        for args in invalid:
+            error, _ = await self.call('safety_guard', **args)
+            self.assertTrue(error, args)
+        servo = self.adapter.arm_servo
+        servo.running = servo.paused = True
+        try:
+            error, _ = await self.call('safety_guard', **clear)
+            self.assertTrue(error)
+        finally:
+            servo.running = servo.paused = False
+        safety._task = asyncio.create_task(asyncio.Event().wait())
+        try:
+            error, _ = await self.call('safety_guard', **clear)
+            self.assertTrue(error)
+        finally:
+            safety._task.cancel()
+            await asyncio.gather(safety._task, return_exceptions=True)
+        error, before = await self.call('safety_guard', action='status')
+        self.assertFalse(error, before)
+        self.assertTrue(before['busy'] and before['motion_uncertain'] and before['manual_unload_required'])
+        error, after = await self.call('safety_guard', **clear)
+        self.assertFalse(error, after)
+        self.assertEqual(after['recovery'], 'idle')
+        self.assertFalse(after['busy'] or after['motion_uncertain'] or after['manual_unload_required'])
+        self.assertEqual(after['holding'], result['holding'])
+        reader.ws.send_json.assert_not_called()
+
     async def test_arm_control_tool_appears_when_enabled(self):
         adapter = Adapter(lambda *args: None, settings(enabled_cards=['arm_control']))
         tools = adapter.tools()
@@ -613,7 +709,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             await reader.receive(ws, time.monotonic()+1)
         reader.ws = types.SimpleNamespace(closed=False, send_json=send)
         ids = set()
-        for joint in ([.1]*14, json.dumps([.1]*14)):
+        for joint in (ACK_TARGET, json.dumps(ACK_TARGET)):
             with self.subTest(joint_type=type(joint).__name__):
                 sent.clear()
                 error, result = await self.call('arm_control', action='move', joint=joint,
@@ -624,7 +720,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result['motion_sent'])
                 self.assertEqual(len(sent), 1)
                 self.assertEqual(sent[0]['title'], 'request_movej')
-                self.assertEqual(sent[0]['data'], {'joint': [.1]*14, 'time': 1.5})
+                self.assertEqual(sent[0]['data'], {'joint': ACK_TARGET, 'time': 1.5})
                 self.assertNotIn('_trace_id', sent[0])
                 self.assertNotIn(result['action_id'], ids)
                 ids.add(result['action_id'])
@@ -707,7 +803,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
     def reset_pose_fixture(self, path, **updates):
         pose = {'schema': 'tron2-arms-reset-pose-v1', 'scope': 'arms_only',
                 'unit': 'rad', 'joint_names': ARM_NAMES, 'accid': 'DACH_TRON2A_TEST',
-                'firmware': 'TEST_FW', 'target_q': [.1]*14,
+                'firmware': 'TEST_FW', 'target_q': ACK_TARGET,
                 'head_policy': 'unchanged', 'gripper_policy': 'unchanged', **updates}
         path.write_text(json.dumps(pose))
         self.adapter.reset.path = path
@@ -771,7 +867,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result['status'], 'accepted')
             self.assertFalse(result['arrival_verified'])
             self.assertEqual(len(sent), 1)
-            self.assertEqual(sent[0]['data'], {'joint': [.1]*14, 'time': 8/1.2})
+            self.assertEqual(sent[0]['data'], {'joint': ACK_TARGET, 'time': 8/1.2})
             await self.adapter.motion.task
             self.assertEqual(self.adapter.motion.report.await_args.args[:2],
                              (result['action_id'], 'completed'))
@@ -782,7 +878,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             self.reset_pose_fixture(Path(temp)/'home.json')
             names = list(reversed(skeleton.JOINT_NAMES))
             self.adapter.reader.joints = state.joint_state(joints(
-                names=names, q=list(reversed([.1]*14+[1, -1]))))
+                names=names, q=list(reversed(ACK_TARGET+[1, -1]))))
             self.adapter.reader.ws = types.SimpleNamespace(closed=False)
             self.adapter.reader.send_movej = AsyncMock(return_value={'status': 'accepted', 'motion_sent': True})
             error, result = await self.call('arm_control', action='reset')
@@ -792,7 +888,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             terminal = self.adapter.motion.report.await_args.args[2]
             self.assertTrue(terminal['at_home'])
             self.assertTrue(terminal['reset_verified'])
-            self.adapter.reader.send_movej.assert_awaited_once_with([.1]*14, 8/1.2)
+            self.adapter.reader.send_movej.assert_awaited_once_with(ACK_TARGET, 8/1.2)
 
     async def test_json_rpc_notification_and_parse_errors(self):
         async with self.session.post(self.url+'/mcp', json={
@@ -853,12 +949,14 @@ class PackagingTests(unittest.TestCase):
         from device import VERSION
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for name in ('main.py','device.py','vendor.py','arm_servo.py','stand.py','sit_down.py','walk.py','state.py','reset.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','ros2.py','config.yaml'):
+            for name in ('main.py','device.py','vendor.py','arm_servo.py','stand.py','sit_down.py','walk.py','state.py','reset.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','ros2.py','config.yaml',
+                         'safety.py','safety_model.py','safety_guard.py','safety_scene.json'):
                 shutil.copyfile(DRIVER/name, root/name)
             shutil.copytree(DRIVER/'resource', root/'resource')
             shutil.copytree(DRIVER/'head_follow', root/'head_follow')
             shutil.copytree(DRIVER.parents[1]/'common', root/'common')
-            script = ('from pathlib import Path; import main, device, vendor, state, ros2, common, skeleton; '
+            script = ('from pathlib import Path; import main, device, vendor, state, ros2, common, skeleton, safety_model; '
+                'assert safety_model.build_guard().static_obstacles; '
                 'assert "<robot" in skeleton.model()["urdf"]; '
                 'assert device.VERSION == '+repr(VERSION)+'; assert Path(common.__file__).parent.resolve() == Path('+
                 repr(str(root/'common'))+').resolve()')
@@ -870,10 +968,22 @@ class PackagingTests(unittest.TestCase):
         source = ast.parse((DRIVER/'vendor.py').read_text())
         calls = [n for n in ast.walk(source) if isinstance(n,ast.Call)
                  and isinstance(n.func,ast.Attribute) and n.func.attr == 'send_json']
-        self.assertEqual(len(calls),6)
-        payloads = [{k.value:v for k,v in zip(c.args[0].keys,c.args[0].values)} for c in calls]
+        self.assertEqual(len(calls), 7)
+        payloads = [{k.value: v for k, v in zip(c.args[0].keys, c.args[0].values)} for c in calls]
         literal = [p for p in payloads if isinstance(p['title'], ast.Constant)]
-        self.assertEqual({p['title'].value for p in literal}, {'request_get_joint_state', 'request_movej', 'request_moveh', 'request_servoj'})
+        self.assertCountEqual([p['title'].value for p in literal], [
+            'request_enable_imu', 'request_get_joint_state', 'request_movej', 'request_moveh',
+            'request_servoj', 'request_servoj'])
+        methods = {fn.name: fn for fn in ast.walk(source) if isinstance(fn, ast.AsyncFunctionDef)}
+        for method in ('send_pose_servoj', 'send_arm_servoj', '_gripper_request'):
+            own = [p for c, p in zip(calls, payloads) if c in ast.walk(methods[method])]
+            self.assertEqual(len(own), 1)
+            title = own[0]['title']
+            if method == '_gripper_request':
+                self.assertIsInstance(title, ast.Name)
+                self.assertEqual(title.id, 'title')
+            else:
+                self.assertEqual(title.value, 'request_servoj')
         query = next(p for p in literal if p['title'].value == 'request_get_joint_state')
         self.assertEqual(query['data'].keys, [])
         for filename in ('motion.py','control.py','record.py','teach.py'):
@@ -900,7 +1010,7 @@ class PackagingTests(unittest.TestCase):
                 with patch.dict(os.environ,CONFIG_PATH=str(path)), self.assertRaisesRegex(ValueError, 'read-only sensor'): load()
                 path.write_text(yaml.safe_dump(config))
                 with patch.dict(os.environ,CONFIG_PATH=str(path)):
-                    self.assertEqual(set(load()['enabled_cards']),{'battery', 'joints', 'loco_leg', 'loco_servo_arm', 'arm_control', 'move_head', 'pose', 'gripper', 'camera', 'camera_left', 'camera_right', 'head_visual_follow'})
+                    self.assertEqual(set(load()['enabled_cards']),{'battery', 'joints', 'loco_leg', 'loco_servo_arm', 'arm_control', 'move_head', 'pose', 'gripper', 'camera', 'camera_left', 'camera_right', 'head_visual_follow', 'safety_guard'})
 
     def test_camera_only_and_fixed_source_configuration(self):
         load = self.function('load_settings')

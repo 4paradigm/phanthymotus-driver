@@ -444,7 +444,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             async for msg in ws:
                 data=json.loads(msg.data);self.requests.append(data)
                 title=data['title'];payload=None
-                if title=='request_get_joint_state': payload=joints()
+                if title=='request_get_joint_state': payload=joints(q=[0.] * 16, timestamp=len(self.requests))
                 if title=='request_get_limx_2fclaw_state':
                     payload=sample(self.opening,timestamp=len(self.requests))
                     payload['right_opening']=self.right_opening
@@ -700,7 +700,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             for _ in range(100):
                 if self.reader.sample('joint_state')['available']:break
                 await asyncio.sleep(.005)
-            result=await call('arm_control',{'action':'move','joint':[.2]*14,'time':.1})
+            result=await call('arm_control',{'action':'move','joint':[.2] + [0.] * 13,'time':.1})
             self.assertFalse(result['isError'])
             result=await call('gripper_left',{'action':'open','opening_mm':mm(94), 'speed':30, 'force':20})
             self.assertTrue(result['isError'])
@@ -715,7 +715,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         try:
             result=await call('gripper_left',{'action':'open','opening_mm':mm(94), 'speed':30, 'force':20})
             self.assertFalse(result['isError'])
-            result=await call('arm_control',{'action':'move','joint':[.2]*14,'time':.1})
+            result=await call('arm_control',{'action':'move','joint':[.2] + [0.] * 13,'time':.1})
             self.assertTrue(result['isError'])
             self.assertFalse(any(r['title']=='request_movej' for r in self.requests))
         finally:
@@ -841,7 +841,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         try:
             right=adapter.grippers['gripper_right']
             right.active={'state':'blocked_requires_operator_check','action_id':'right-failed'}
-            arm=await call('arm_control',{'action':'move','joint':[.2]*14,'time':.1})
+            arm=await call('arm_control',{'action':'move','joint':[.2] + [0.] * 13,'time':.1})
             self.assertTrue(arm['isError'])
             with patch.multiple('gripper',POLL_SECONDS=.005,STABILITY_SECONDS=.015):
                 left=await call('gripper_left',{'action':'open','opening_mm':mm(50),'speed':10,'force':10})

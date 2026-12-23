@@ -13,6 +13,7 @@
 | `camera` | sensor | 按需读取头部RGB，原始JPEG限10fps发布，不录像 | `/limx_tron2/camera`（image/jpeg） |
 | `camera_left` | sensor | 左腕RGB校正图像，独立启停，限10fps | `/limx_tron2/camera_left`（image/jpeg） |
 | `camera_right` | sensor | 右腕RGB校正图像，独立启停，限10fps | `/limx_tron2/camera_right`（image/jpeg） |
+| `safety_guard` | actuator | 碰撞预检、场景和持物状态管理 | 无 |
 | `arm_control` | actuator | move自定义目标、reset复位并自动校验；ACP完成通知 | 无 |
 | `move_head` | actuator | 俯仰-60～45°（上正）、偏航-88～88°（自身左正）绝对目标；ACP确认到位 | 无 |
 | `head_visual_follow` | actuator | 平滑人物跟随；不跟随模式含暂停与头部复位；ACP会话跟踪 | 左侧输入 `/limx_tron2/camera/objects`（data/json） |
@@ -104,7 +105,7 @@ VOP发布时间、可选处理耗时、本地接收时间只用于新鲜度/重�
 - 厂家关节时间戳的时钟及单位尚未验证，因此 `robot_timestamp` 仅作为原始值保留，`measurement_time_verified` 为 `false`。接收年龄不能证明测量数据的真实年龄。
 - 默认超过5秒没有对应数据则`available: false`、`sample_status: stale`、缓存`data: null`。骨架发布空joints与不可用状态。断连时立即清空。
 
-关节传感器start/stop兼容单实例生命周期，不启动/停止机器人，也不停止后台采样。info读取缓存，不额外请求机器人。camera的start/stop实际开启/释放只读视频连接。公开传感器及 arm_control/pose/move_head/gripper/head_visual_follow/loco_leg/loco_servo_arm 动作卡片和 model resource；不提供独立robot_status/reset_pose卡片或助手卡片。
+关节传感器start/stop兼容单实例生命周期，不启动/停止机器人，也不停止后台采样。info读取缓存，不额外请求机器人。camera的start/stop实际开启/释放只读视频连接。公开传感器及 arm_control/pose/move_head/gripper/head_visual_follow/loco_leg/loco_servo_arm/safety_guard 动作卡片和 model resource；不提供独立robot_status/reset_pose卡片或助手卡片。
 
 兼容Agent Core自动注入的instance_id和_trace_id：最长128字符、无控制字符，不参与机器人请求或回显。关节传感器通过内部info查看当前原始缓存。
 
@@ -170,6 +171,19 @@ python3 -m pytest tests/test_dockerfile_copies.py -q
 测试包含真实本机 HTTP / WebSocket 服务、请求关联及超时、序列号约束、重连、断连清空、过期数据、卡片生命周期、ROS2 JSON 发布的模拟验证和镜像入口布局。测试不驱动实体机器人。
 
 发布后使用check.py核对当前源码版本、骨架与动作声明、Core注册及实时关节；使用--camera核对三路实际DDS图像。该检查不会执行运动，不能代替move/reset的实际动作验收。
+
+## safety_guard：DACH 双臂和头部碰撞预检
+
+输出前检查与卡片开关无关。`status` 查看最近拦截、回撤和持物状态，不会停止运动，也不能替代控制器急停。`check_safety` 只检查提供的 `q_waypoints`（1～64 行，每行左臂 7、右臂 7、pitch、yaw，单位 rad），不自动补当前姿态、不发指令。单行只检查姿态；多行按关节插值检查，结果不能替代实际下发时的检查。
+
+- `set_contactable` 用 `objects` 整体替换可接触物。每项包含 `name`、`center` 和 `half_extents_or_radius_height`（三轴半尺寸或半径、全高），均在 `base_Link` 下以米计。仅指尖可接触，不能覆盖静态障碍。
+- `set_holding` 的 `holding` 包含 `arm`（`left` 或 `right`）、`offset_in_tcp`（中心偏移三元组）、`half_length` 和 `radius`（米）。`axis_in_tcp` 是瓶身胶囊轴在 TCP 坐标系下的单位向量，省略或传 `null` 时沿局部 +X；`half_length` 是不含两端半球的直段半长。
+- `set_holding` 只声明几何状态，不驱动或锁定夹爪。正常作业时仍可控制持物侧；回撤忙碌或要求人工卸载时，持物侧禁止开合和调力。确认已卸载后，用 `set_holding` 显式传 `holding: null`。
+- `clear_latch` 仅供现场操作员使用。先停止所有控制任务和指令流，确认机器人完全静止、现场安全，再显式传 `confirm_scene_safe: true` 解除锁定。此操作不会停止运动、发送动作或清除持物声明。
+- `reload_scene` 只重读本地 `safety_scene.json`，不接受远程路径。静止且无控制任务时才更新。上海前台预设含低桌、桌裙、弧形大理石挑檐和前挡板；现场重测相对基座位置后再使用。 默认上海场景下，从标准 home 出发的自由空间预设 `wave`、`salute`、`welcome` 会因桌裙碰撞在预检时被拒绝。
+- 碰撞拒绝目标后，回撤要求新鲜反馈、已核验 home 和经检查的路径；不能验证时不自动运动。持物时若无已验证的低位支撑点，保持夹持并按 `manual_unload_required` 人工卸载。动态侵入暂停不等于几何碰撞回撤。
+
+模型使用 DACH URDF 运动链和历史标定（`d6e31601` 的 TRON2 仿真资产与手眼参数）：TCP 和指尖距夹爪原点沿局部 −Z 分别为 131、181 mm，最大开口 85 mm。D405 安装外参不代表完整外壳测量。胶囊和分段包围盒是近似，关节采样不是连续碰撞证明；须复核实机外廓、工具、场景及余量，不能替代硬件安全链。镜像安装 `python3-numpy`；本地测试需另装 NumPy。
 
 ## arm_control 动作
 

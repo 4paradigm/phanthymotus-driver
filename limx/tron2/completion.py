@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from skeleton import skeleton_stream
 from reset import duration_for_change
-from vendor import MoveError, validate_movej, motion_readiness
+from vendor import MoveError, validate_movej, motion_readiness, require_motion, safety_for
 
 ACP_TIMEOUT = 120
 POSE_ACP_TIMEOUT = 480
@@ -90,10 +90,32 @@ class ArmCompletion:
         if self.closed or self.active:
             raise self.blocked_error()
 
+    def _preflight_sequence(self, sequence):
+        # Check the *whole* plan before even the preparatory MoveJ or MoveH.
+        safety = safety_for(self.reader)
+        path = [safety.current_q()]
+        for frame in sequence:
+            kind = frame.get('kind', 'arm')
+            if kind == 'trajectory':
+                path.extend(p['joint'] + [0., 0.] for p in frame['path'].screening_frames())
+            elif kind == 'head':
+                path.append(path[-1][:14] + frame['head_joint'])
+            elif kind == 'gripper':
+                if frame['gripper']['side'] == safety.protected_arm:
+                    raise MoveError('Pose would command a loaded gripper', False, 'gripper_holding')
+            else:
+                path.append(frame['joint'] + path[-1][14:])
+        safety.require_trajectory(path)
+
     async def dispatch(self, action, target, duration, details, *, sequence=None, guard=None):
         await self.ensure_available()
         target, duration = self.validate(target, duration)
         self.feedback()
+        if sequence is None:
+            require_motion(self.reader, target)
+        else:
+            self._preflight_sequence(sequence)
+            details = {**details, 'collision_checked': True}
         future = asyncio.get_running_loop().create_future()
         # A disconnected RPC caller must not cancel the one physical send or
         # abandon its owner. Retrieve a late admission error without hiding it.
@@ -274,8 +296,17 @@ class ArmCompletion:
                     previous_sent=any_sent
                     any_sent=True if previous_sent is True else None  # Outcome unknown until exact ACK.
                     try:
-                        reply=(await self.pose_head.send(frame['head_joint'],job['duration']) if kind=='head'
-                               else await self.send(job['target'],job['duration']))
+                        if kind == 'head':
+                            def before_head():
+                                if job['cancel_sequence']:
+                                    raise MoveError('Pose stopped before head centering', False, 'pose_cancelled')
+                                try:
+                                    self._sequence_feedback(job, expected, centering=True)
+                                except ValueError as exc:
+                                    raise MoveError(str(exc), False, 'pose_feedback') from exc
+                            reply = await self.pose_head.send(frame['head_joint'], job['duration'], guard=before_head)
+                        else:
+                            reply = await self.send(job['target'], job['duration'])
                     except (ValueError,OSError) as exc:
                         if not admitted and (getattr(exc,'motion_sent',None) is False or getattr(exc,'code',None)=='vendor_rejected'):
                             self.active=None

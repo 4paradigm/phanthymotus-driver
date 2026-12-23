@@ -1,0 +1,393 @@
+"""ROS-free collision checks on link capsules, in metres and radians."""
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass, replace
+from typing import Protocol
+
+import numpy as np
+
+
+def _dot(a, b):
+    return np.einsum("...i,...i->...", a, b)
+
+
+def _div(n, d):
+    return n / np.where(d == 0, 1.0, d)
+
+
+def segment_segment_distance(a, b, c, d):
+    """Euclidean distance for broadcastable (..., 3) segment endpoints."""
+    a, b, c, d = (np.asarray(x, dtype=float) for x in (a, b, c, d))
+    u, v, w = b - a, d - c, c - a
+
+    def point_segment(p, direction, norm2):
+        t = np.clip(_div(_dot(p, direction), norm2), 0, 1)
+        r = p - t[..., None] * direction
+        return _dot(r, r)
+
+    # Boundary minima, valid also for zero lengths or parallel lines.
+    uu, vv = _dot(u, u), _dot(v, v)
+    best = np.minimum(np.minimum(point_segment(w, u, uu), point_segment(w + v, u, uu)),
+                      np.minimum(point_segment(-w, v, vv), point_segment(u - w, v, vv)))
+    # Interior stationary point. Avoid cancellation in uu*vv - uv**2.
+    n = np.cross(u, v)
+    nn = _dot(n, n)
+    s, t = _dot(np.cross(w, v), n), _dot(np.cross(w, u), n)
+    interior = (nn > 0) & (s >= 0) & (s <= nn) & (t >= 0) & (t <= nn)
+    return np.sqrt(np.where(interior, np.minimum(best, _div(_dot(w, n)**2, nn)), best))
+
+
+def segment_box_distance(a, b, center, half_extents, rotation_matrix=None):
+    """Exact distance to a solid AABB or OBB; rotation maps box to world."""
+    a, b = np.asarray(a, float) - center, np.asarray(b, float) - center
+    if rotation_matrix is not None:
+        a = np.einsum("...i,...ij->...j", a, rotation_matrix)
+        b = np.einsum("...i,...ij->...j", b, rotation_matrix)
+    a, b, h = np.broadcast_arrays(a, b, np.asarray(half_extents, float))
+    v = b - a
+    # Six slab crossings partition [0,1] into at most seven pieces. On
+    # each, squared distance is quadratic on the axes outside the box.
+    cuts = np.concatenate((_div(-h - a, v), _div(h - a, v)), axis=-1)
+    ends = np.ones_like(cuts[..., :1])
+    cuts = np.concatenate((ends - 1, np.sort(np.clip(cuts, 0, 1)), ends), axis=-1)
+    lo, hi = cuts[..., :-1], cuts[..., 1:]
+    a, v, h = (x[..., None, :] for x in (a, v, h))
+    mid = a + (0.5 * (lo + hi))[..., None] * v
+    active = np.where(np.abs(mid) > h, v, 0.0)
+    t = np.clip(_div(_dot(np.copysign(h, mid) - a, active), _dot(active, active)), lo, hi)
+    r = np.maximum(np.abs(a + t[..., None] * v) - h, 0.0)
+    return np.sqrt(np.min(_dot(r, r), axis=-1))
+
+
+def _name(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("expected a nonempty name")
+
+
+def _number(x, *, zero=False):
+    if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, float, np.integer, np.floating)):
+        raise ValueError("expected a number")
+    if not math.isfinite(x) or x < 0 or (x == 0 and not zero):
+        raise ValueError("invalid dimension or limit")
+
+
+def _array(x, shape):
+    a = np.asarray(x)
+    if a.dtype.kind not in "iuf" or a.shape != shape or not np.isfinite(a).all():
+        raise ValueError(f"expected finite array of shape {shape}")
+    return a.astype(float, copy=False)
+
+
+def _rotation(r):
+    if (not np.isfinite(r).all() or np.max(np.abs(r.swapaxes(-1, -2) @ r - np.eye(3))) > 1e-6
+            or np.any(np.linalg.det(r) < 0)):
+        raise ValueError("non-rigid rotation")
+
+
+@dataclass(frozen=True)
+class CapsuleSpec:
+    link_name: str
+    p0: tuple
+    p1: tuple
+    radius: float
+    is_finger_tip: bool = False
+
+    def __post_init__(self):
+        _name(self.link_name)
+        _number(self.radius)
+        if not isinstance(self.is_finger_tip, bool):
+            raise ValueError("invalid finger tip flag")
+        for field in ("p0", "p1"):
+            object.__setattr__(self, field, tuple(_array(getattr(self, field), (3,))))
+
+
+@dataclass(frozen=True)
+class StaticObstacle:
+    name: str
+    center: tuple
+    half_extents: tuple
+    rotation_matrix: tuple | None = None
+    margin_m: float = 0.015
+
+    def __post_init__(self):
+        _name(self.name)
+        _number(self.margin_m, zero=True)
+        object.__setattr__(self, "center", tuple(_array(self.center, (3,))))
+        h = _array(self.half_extents, (3,))
+        if np.any(h <= 0):
+            raise ValueError("invalid half extents")
+        object.__setattr__(self, "half_extents", tuple(h))
+        if self.rotation_matrix is not None:
+            r = _array(self.rotation_matrix, (3, 3))
+            _rotation(r)
+            object.__setattr__(self, "rotation_matrix", tuple(map(tuple, r)))
+
+
+@dataclass(frozen=True)
+class ContactableObject:
+    """Three box half-extents, or (radius, full height) enclosed by an AABB."""
+    name: str
+    center: tuple
+    half_extents_or_radius_height: tuple
+    approach_speed_scale: float = 0.35
+    max_gripper_force: int = 40
+
+    def __post_init__(self):
+        _name(self.name)
+        object.__setattr__(self, "center", tuple(_array(self.center, (3,))))
+        dims = tuple(self.half_extents_or_radius_height)
+        if len(dims) not in (2, 3) or self.approach_speed_scale > 1:
+            raise ValueError("invalid shape or approach scale")
+        if type(self.max_gripper_force) is not int or self.max_gripper_force <= 0:
+            raise ValueError("max_gripper_force must be a positive integer")
+        for x in (*dims, self.approach_speed_scale):
+            _number(x)
+        object.__setattr__(self, "half_extents_or_radius_height", dims)
+
+
+def _unit_axis(value):
+    axis = _array(value, (3,))
+    if any(isinstance(x, (bool, np.bool_)) for x in value) or abs(np.linalg.norm(axis) - 1.0) > 1e-8:
+        raise ValueError("held axis must be a unit vector")
+    return axis
+
+
+@dataclass(frozen=True)
+class HeldObjectSpec:
+    """Capsule centred at offset_in_tcp; omitted axis uses the guard’s TCP axis."""
+    arm: str
+    offset_in_tcp: tuple
+    half_length: float
+    radius: float
+    axis_in_tcp: tuple | None = None
+
+    def __post_init__(self):
+        _name(self.arm)
+        _number(self.half_length, zero=True)
+        _number(self.radius)
+        object.__setattr__(self, "offset_in_tcp", tuple(_array(self.offset_in_tcp, (3,))))
+        if self.axis_in_tcp is not None:
+            object.__setattr__(self, "axis_in_tcp", tuple(_unit_axis(self.axis_in_tcp)))
+
+    def half_axis(self, default_axis):
+        """TCP-frame displacement from capsule centre to a segment endpoint."""
+        axis = default_axis if self.axis_in_tcp is None else self.axis_in_tcp
+        return np.asarray(axis) * self.half_length
+
+
+class DynamicIntrusionProvider(Protocol):
+    def __call__(self) -> dict: ...
+
+
+@dataclass(frozen=True)
+class SafetyCheckResult:
+    safe: bool
+    kind: str
+    min_clearance_m: float = math.inf
+    closest_pair: tuple[str, str] = ("", "")
+    violating_step: int | None = None
+    in_contactable_approach: bool = False
+    recommended_speed_scale: float = 1.0
+    max_gripper_force: int | None = None
+    reason: str = ""
+
+    def to_dict(self):
+        data = asdict(self)
+        if not math.isfinite(self.min_clearance_m):
+            data["min_clearance_m"] = None
+        return data
+
+
+class CollisionGuard:
+    """fk(q) maps each link (and active TCP) to a homogeneous world transform.
+
+    Invalid configuration or FK raises: callers must never emit on exception.
+    All per-pose working arrays are local; setters replace entire snapshots.
+    """
+
+    def __init__(self, capsules, fk, ignore_pairs=(), static_obstacles=(), contactable=(),
+                 *, tcp_links=None, held_ignore_links=None, held_axis_in_tcp=(0, 0, 1),
+                 dynamic_intrusion_provider: DynamicIntrusionProvider | None = None):
+        self.capsules = tuple(capsules)
+        if not self.capsules or not all(isinstance(c, CapsuleSpec) for c in self.capsules):
+            raise ValueError("expected robot capsules")
+        self.fk = fk
+        self.dynamic_intrusion_provider = dynamic_intrusion_provider
+        self.tcp_links = dict(tcp_links or {"left": "left_tcp", "right": "right_tcp"})
+        self.held_ignore_links = {k: frozenset(v) for k, v in (held_ignore_links or {}).items()}
+        self.held_axis_in_tcp = _unit_axis(held_axis_in_tcp).copy()
+        self.held_object = None
+        self._names = tuple(c.link_name for c in self.capsules)
+        self._local = np.array([(c.p0, c.p1) for c in self.capsules])
+        self._radius = np.array([c.radius for c in self.capsules], float)
+        self._tips = np.array([c.is_finger_tip for c in self.capsules])
+        self.ignore_pairs = frozenset(frozenset((a, b)) for a, b in ignore_pairs)
+        pairs = [(i, j) for i, a in enumerate(self._names) for j, b in enumerate(self._names[:i])
+                 if a != b and {a, b} not in self.ignore_pairs]
+        self._pairs = np.array(pairs, dtype=int).reshape(-1, 2).T
+        self.static_obstacles = tuple(static_obstacles)
+        if not all(isinstance(o, StaticObstacle) for o in self.static_obstacles):
+            raise ValueError("expected static obstacles")
+        self.set_contactable(contactable)
+
+    @property
+    def contactable(self):
+        return self._scene[0]
+
+    def set_contactable(self, objects):
+        objects = tuple(objects)
+        boxes = list(self.static_obstacles)
+        static_names = {o.name for o in boxes}
+        for o in objects:
+            if not isinstance(o, ContactableObject) or o.name in static_names:
+                raise ValueError("invalid contactable object or static name conflict")
+            h = o.half_extents_or_radius_height
+            if len(h) == 2:
+                h = (h[0], h[0], h[1] / 2)
+            boxes.append(StaticObstacle(o.name, o.center, h, margin_m=0.0))
+        rotations = np.array([np.eye(3) if o.rotation_matrix is None else o.rotation_matrix
+                              for o in boxes], float).reshape(-1, 3, 3)
+        half = np.array([o.half_extents for o in boxes], float).reshape(-1, 3)
+        outer = np.einsum("nij,nj->ni", np.abs(rotations), half)
+        self._scene = (objects, tuple(o.name for o in boxes),
+                       np.array([o.center for o in boxes], float), half, rotations, outer,
+                       np.array([o.margin_m for o in boxes], float))
+
+    def set_holding(self, spec_or_none):
+        if spec_or_none is not None:
+            if not isinstance(spec_or_none, HeldObjectSpec) or spec_or_none.arm not in self.tcp_links:
+                raise ValueError("expected a held object with a known TCP")
+        self.held_object = spec_or_none
+
+    def _intrusion(self):
+        try:
+            data = self.dynamic_intrusion_provider()
+            source = data["source"]
+            _name(source)
+            distance = float(data["min_distance_m"])
+            if not math.isfinite(distance) or not isinstance(data["intruded"], bool):
+                raise ValueError("invalid intrusion report")
+            if not data["intruded"]:
+                return None
+        except Exception:
+            source, distance = "intrusion provider unavailable", 0.0
+        return SafetyCheckResult(False, "dynamic_intrusion", distance, ("robot", source),
+                                 reason=source, recommended_speed_scale=0.0)
+
+    def check_pose(self, q, *, holding=None):
+        if self.dynamic_intrusion_provider is not None:
+            pause = self._intrusion()
+            if pause is not None:
+                return pause
+        q = _array(q, (len(q),))
+        if not q.size:
+            raise ValueError("empty joint vector")
+        held = self.held_object if holding is None or holding is True else holding
+        if held is False:
+            held = None
+        if holding is True and held is None:
+            raise ValueError("missing held object specification")
+        names, radius, local = self._names, self._radius, self._local
+        links = names
+        left, right = self._pairs
+        if held is not None:
+            if not isinstance(held, HeldObjectSpec) or held.arm not in self.tcp_links:
+                raise ValueError("unknown held object")
+            links += (self.tcp_links[held.arm],)
+            names += ("held_object",)
+            radius = np.append(radius, held.radius)
+            delta = held.half_axis(self.held_axis_in_tcp)
+            ends = [held.offset_in_tcp - delta, held.offset_in_tcp + delta]
+            local = np.concatenate((local, [ends]))
+            adjacent = self.held_ignore_links.get(held.arm, ())
+            other = np.array([i for i, link in enumerate(self._names) if link not in adjacent], int)
+            left = np.concatenate((left, np.full_like(other, len(self._names))))
+            right = np.concatenate((right, other))
+
+        frames = self.fk(q)
+        transforms = _array([frames[name] for name in links], (len(links), 4, 4))
+        rotation = transforms[:, :3, :3]
+        _rotation(rotation)
+        if np.any(np.abs(transforms[:, 3] - (0, 0, 0, 1)) > 1e-8):
+            raise ValueError("invalid FK transform")
+        world = local @ rotation.swapaxes(1, 2) + transforms[:, None, :3, 3]
+        a, b = world[:, 0], world[:, 1]
+        best, pair, kind = math.inf, ("", ""), "safe"
+        if left.size:
+            gap = segment_segment_distance(a[left], b[left], a[right], b[right])
+            gap -= radius[left] + radius[right]
+            k = np.argmin(gap)
+            if not np.isfinite(gap).all():
+                raise ValueError("invalid link distance")
+            best, i, j = float(gap[k]), left[k], right[k]
+            pair = (names[i], names[j])
+            kind = "held_object_collision" if i == len(self._names) else "self_collision"
+
+        speed, force = 1.0, None
+        objects, labels, centers, half, rotations, outer, margins = self._scene
+        if labels:
+            # World AABBs lower-bound distance. Cull only when a box cannot
+            # improve the exact minimum or affect fingertip slowdown.
+            span = np.abs(a - b) * 0.5
+            offset = np.abs(((a + b) * 0.5)[:, None] - centers)
+            lower = (offset - span[:, None] - outer).max(axis=-1)
+            lower -= radius[:, None] + margins
+            n = len(self.static_obstacles)
+            candidates = lower <= max(best, 0.05 if objects else 0.0) + 1e-10
+            if held is not None:
+                candidates[-1, n:] = False
+            i, j = np.nonzero(candidates)
+            if len(i):
+                gap = segment_box_distance(a[i], b[i], centers[j], half[j], rotations[j])
+                gap -= radius[i] + margins[j]
+                if not np.isfinite(gap).all():
+                    raise ValueError("invalid obstacle distance")
+                for k in np.flatnonzero(j >= n):
+                    if self._tips[i[k]]:
+                        if gap[k] <= 0.05:
+                            obj = objects[j[k] - n]
+                            speed = min(speed, float(obj.approach_speed_scale))
+                            force = min(force or math.inf, obj.max_gripper_force)
+                        gap[k] = math.inf
+                k = np.argmin(gap)
+                if gap[k] < best:
+                    best, pair = float(gap[k]), (names[i[k]], labels[j[k]])
+                    kind = ("held_object_collision" if i[k] == len(self._names)
+                            else "external_collision")
+        safe = best > 1e-10
+        return SafetyCheckResult(safe, "safe" if safe else kind, best, pair,
+                                 in_contactable_approach=force is not None,
+                                 recommended_speed_scale=speed, max_gripper_force=force,
+                                 reason="" if safe else f"{kind}: {pair[0]} vs {pair[1]} ({best:.6g} m)")
+
+    def check_trajectory(self, q_waypoints, *, max_step_rad=0.05, holding=None):
+        """Check endpoints and interior samples. violating_step is a zero-based sample index."""
+        _number(max_step_rad)
+        step = min(max_step_rad, 0.05)
+        path = np.asarray(q_waypoints)
+        if path.ndim != 2 or not path.size:
+            raise ValueError("expected a nonempty matrix of waypoints")
+        path = _array(path, path.shape)
+        budget = np.sum(np.ceil(np.max(np.abs(np.diff(path, axis=0)), axis=1) / step))
+        if budget + len(path) > 100000:
+            raise ValueError("trajectory sampling budget exceeded")
+        best = None
+        count, speed, force = 0, 1.0, None
+        start = path[0]
+        for end in path:
+            steps = max(1, math.ceil(float(np.max(np.abs(end - start))) / step))
+            for k in range(1, steps + 1):
+                q = end if k == steps else start + (end - start) * (k / steps)
+                result = self.check_pose(q, holding=holding)
+                if not result.safe:
+                    return replace(result, violating_step=count)
+                count += 1
+                if best is None or result.min_clearance_m < best.min_clearance_m:
+                    best = result
+                if result.in_contactable_approach:
+                    speed = min(speed, result.recommended_speed_scale)
+                    force = min(force or math.inf, result.max_gripper_force)
+            start = end
+        return replace(best, in_contactable_approach=force is not None,
+                       recommended_speed_scale=speed, max_gripper_force=force)

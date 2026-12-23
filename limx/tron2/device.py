@@ -7,6 +7,8 @@ import os
 import time
 
 import aiohttp
+import safety_guard
+from safety import Tron2Safety
 from aiohttp import web
 from vendor import MoveError, RobotReader, validate_movej, reject_constant, motion_readiness
 from walk import Walk, form_number
@@ -55,7 +57,7 @@ class Adapter:
         self.publish = publish
         self.settings = settings
         self.enabled = settings['enabled_cards']
-        if set(self.enabled) - (set(SENSOR_TOPICS) | set(CAMERA_SOURCES) | ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES))):
+        if set(self.enabled) - (set(SENSOR_TOPICS) | set(CAMERA_SOURCES) | ({'safety_guard', 'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES))):
             raise ValueError('Unknown TRON2 card in configuration')
         if 'head_visual_follow' in self.enabled and (not {'camera','move_head'} <= set(self.enabled) or not {'joint_state','joints'} & set(self.enabled)):
             raise ValueError('头部跟随需要joint_state、camera和move_head')
@@ -71,6 +73,7 @@ class Adapter:
         self.core_ssl = True
         self.session = session
         self.reset = ResetPose(settings.get('home_file', '/config/tron2/home.json'), self.reader)
+        self.safety = self.reader.safety = Tron2Safety(self.reader, self.reset)
         self.motion = ArmCompletion(self.reader, self.report_completion)
         self.pose = Pose(self.reader,self.motion,self.reset)
         self.head = HeadCompletion(self.reader, self.report_head_completion)
@@ -91,6 +94,7 @@ class Adapter:
         self.camera = self.cameras['camera']
         from arm_servo import ArmServoPlugin
         self.arm_servo = ArmServoPlugin(self, settings.get('loco_servo_arm', {}))
+        self.safety.adapter = self
 
     async def _report_lower_completion(self, tool, action_id, status, result):
         # Core associates each instance with the unique action_id returned to it.
@@ -188,6 +192,8 @@ class Adapter:
 
     def tools(self):
         tools = []
+        if 'safety_guard' in self.enabled:
+            tools.append(safety_guard.tool(metadata_properties()))
         if 'loco_servo_arm' in self.enabled:
             tools.append(self.arm_servo.get_tool())
         if 'loco_leg' in self.enabled:
@@ -214,7 +220,7 @@ class Adapter:
                                    **metadata_properties()}},
                 'topic_out': [{'topic': CAMERA_SOURCES[name][0], 'format': 'image/jpeg'}]})
         for name in self.enabled:
-            if name in ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or name in CAMERA_SOURCES:
+            if name in ({'safety_guard', 'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or name in CAMERA_SOURCES:
                 continue
             tools.append({'name': name, 'type': 'sensor', 'multiInstance': False,
                 'description': DESCRIPTIONS[name],
@@ -280,6 +286,8 @@ class Adapter:
 
     def call(self, name, args):
         allowed = {'action', 'instance_id', '_trace_id'}
+        if name == 'safety_guard':
+            allowed |= {'q_waypoints', 'holding', 'objects', 'confirm_scene_safe'}
         if name == 'loco_servo_arm':
             allowed |= {'input_topic', 'input_topics', 'dry_run'}
         if name == 'head_visual_follow':
@@ -304,6 +312,8 @@ class Adapter:
             if not isinstance(value, str) or len(value) > 128 or any(
                     ord(c) < 32 or ord(c) == 127 for c in value):
                 raise ValueError('Invalid Core metadata: ' + key)
+        if name == 'safety_guard' and name in self.enabled:
+            return safety_guard.call(self.safety, args)
         if name == 'loco_servo_arm' and name in self.enabled:
             if args.get('action', 'info') not in ('info', 'start', 'stop', 'pause', 'resume', 'config'):
                 raise ValueError('Unsupported loco_servo_arm action')
@@ -516,13 +526,21 @@ class Adapter:
                         not getattr(self.reader, 'connected', False)):
                     break
                 await asyncio.sleep(.05)
+        if name == 'safety_guard' and isinstance(args, dict) and args.get('action') == 'check_safety':
+            return await asyncio.to_thread(self.call, name, args)
         data = self.call(name, args)
+        if (name in ('arm_control', 'pose', 'move_head', 'head_visual_follow') and args.get('action') == 'stop' or
+                name == 'head_visual_follow' and args.get('action') == 'not_follow' and
+                args.get('non_follow_action', 'pause') == 'pause'):
+            await self.safety.cancel_and_wait()
         if name == 'loco_leg':
             if args.get('action') == 'stop':
                 return await self.close_lower()
             if self._lower_stopping and args.get('action') != 'info':
                 raise ValueError('下肢任务正在停止，暂不接受新动作')
         if name == 'loco_servo_arm' and name in self.enabled:
+            if args.get('action') in ('start', 'resume'):
+                self.safety.ensure_available()
             return await self.arm_servo.call(args)
         # Explicit commands outrank the stream. Await its in-flight send and
         # release writer ownership before admitting another motor owner.
@@ -533,7 +551,9 @@ class Adapter:
                 (name == 'gripper' or name in GRIPPER_SIDES) and data.get('action') in ('open', 'close', 'recover') or
                 name == 'head_visual_follow' and (args.get('action', 'follow') == 'follow' or
                     args.get('action') == 'not_follow' and args.get('non_follow_action') == 'reset')):
+            self.safety.ensure_available()
             await self.arm_servo.preempt()
+            self.safety.ensure_available()
         if name=='loco_leg':
             action=args.get('action','info')
             if action=='stand_down':action='sit_down'
@@ -609,9 +629,12 @@ class Adapter:
                     error = False
                 except (ValueError, TypeError) as exc:
                     data, error = {'error': str(exc)[:240],
-                        'read_only': params.get('name') not in self.enabled or params.get('name') not in ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or
+                        'read_only': params.get('name') not in self.enabled or params.get('name') not in ({'safety_guard', 'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or
                             params.get('name') in GRIPPER_SIDES and params.get('arguments', {}).get('action') not in MOTION_ACTIONS,
                         'motion_sent': getattr(exc, 'motion_sent', False)}, True
+                    if isinstance(exc, MoveError) and getattr(exc, 'safety', None) is not None:
+                        data['safety'] = exc.safety
+                        data['error_code'] = exc.code
                     if params.get('name') == 'gripper' and 'gripper' in self.enabled:
                         arguments=params.get('arguments',{})
                         side=arguments.get('side') if isinstance(arguments,dict) else None
@@ -644,6 +667,7 @@ class Adapter:
             ready = all(info['available'] for info in cameras.values())
         return {'walk':self.walk.info(), 'sit_down':self.sit_down.info(), 'stand': self.stand.info(), 'version': VERSION, 'read_only': not set(self.enabled) & ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose'} | set(GRIPPER_SIDES)), 'ready': ready,
             'loco_servo_arm': self.arm_servo.info(),
+            'safety_guard': self.safety.status(),
             'arm_motion': self.motion.summary(),
             'head_motion': self.head.summary(),
             'pose_motion': self.pose.motion_summary(),

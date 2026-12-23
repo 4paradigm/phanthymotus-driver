@@ -19,6 +19,10 @@ from state import joint_state
 from skeleton import JOINT_NAMES
 from completion import ArmCompletion, arm_feedback
 
+# Mirror shoulder roll so both arms move outwards, clear of the torso.
+TARGET = [.1] * 8 + [-.1] + [.1] * 5
+FAR_TARGET = [.2] * 8 + [-.2] + [.2] * 5
+
 class CompletionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.reader=RobotReader(settings()); self.reader.accept_info(info())
@@ -42,7 +46,7 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
         async def run():
             while True: self.feedback(q,dq); await asyncio.sleep(.02)
         self.pump_task=asyncio.create_task(run())
-    async def dispatch(self): return await self.motion.dispatch('move',[.1]*14,.1,{})
+    async def dispatch(self): return await self.motion.dispatch('move',TARGET,.1,{})
 
     async def test_ack_is_not_completion_then_distinct_stable_feedback_completes(self):
         accepted=await self.dispatch()
@@ -51,7 +55,7 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
         self.report.assert_not_called()
         with self.assertRaisesRegex(MoveError,'busy'): await self.dispatch()
         self.reader.send_movej.assert_awaited_once()
-        self.pump([.1]*14+[0,0])
+        self.pump(TARGET+[0,0])
         await self.motion.task
         args=self.report.await_args.args
         self.assertEqual(args[0],accepted['action_id']); self.assertEqual(args[1],'completed')
@@ -62,7 +66,7 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
         await self.motion.task
 
     async def test_cached_target_or_off_target_cannot_complete_and_latches_owner(self):
-        self.feedback([.1]*14+[0,0])
+        self.feedback(TARGET+[0,0])
         await self.dispatch(); await self.motion.task
         self.assertEqual(self.report.await_args.args[1],'error')
         self.assertFalse(self.motion.last['arrival_verified'])
@@ -70,7 +74,7 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
         self.reader.send_movej.assert_awaited_once()
 
     async def test_fast_feedback_at_target_never_claims_stationary_arrival(self):
-        await self.dispatch(); self.pump([.1]*14+[0,0],dq=[1]*16)
+        await self.dispatch(); self.pump(TARGET+[0,0],dq=[1]*16)
         await self.motion.task
         self.assertEqual(self.report.await_args.args[1],'error')
 
@@ -78,7 +82,7 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
         accepted=await self.dispatch()
         self.reader.disconnect('test'); self.reader.accept_info(info())
         self.reader.ws=types.SimpleNamespace(closed=False)
-        self.feedback([.1]*14+[0,0]); await self.motion.task
+        self.feedback(TARGET+[0,0]); await self.motion.task
         self.assertEqual(self.report.await_args.args[:2],(accepted['action_id'],'error'))
         self.assertIsNotNone(self.motion.active)
 
@@ -90,13 +94,13 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_ack_returns_tracking_id_without_resending(self):
         self.reader.send_movej.side_effect=MoveError('ACK timeout',True)
         accepted=await self.dispatch(); self.assertEqual(accepted['status'],'ack_unverified')
-        self.pump([.1]*14+[0,0]); await self.motion.task
+        self.pump(TARGET+[0,0]); await self.motion.task
         self.reader.send_movej.assert_awaited_once()
         self.assertEqual(self.report.await_args.args[:2],(accepted['action_id'],'completed'))
 
     async def test_callback_failure_preserves_local_owner_and_shutdown_reports_error(self):
         self.report.return_value=False
-        await self.dispatch(); self.pump([.1]*14+[0,0]); await self.motion.task
+        await self.dispatch(); self.pump(TARGET+[0,0]); await self.motion.task
         self.assertFalse(self.motion.last['callback_delivered'])
         with self.assertRaises(MoveError): await self.dispatch()
         self.motion=ArmCompletion(self.reader,self.report)
@@ -112,7 +116,7 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
         caller=asyncio.create_task(self.dispatch()); await asyncio.sleep(.02)
         caller.cancel(); await asyncio.gather(caller,return_exceptions=True)
         self.assertIsNotNone(self.motion.active)
-        gate.set(); self.pump([.1]*14+[0,0]); await self.motion.task
+        gate.set(); self.pump(TARGET+[0,0]); await self.motion.task
         self.reader.send_movej.assert_awaited_once(); self.report.assert_awaited_once()
 
     async def test_named_feedback_is_reordered_before_verification(self):
@@ -125,7 +129,7 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
         self.reader.send_movej.assert_not_called()
 
     async def test_reset_failure_reports_acp_error_without_claiming_home(self):
-        admission=await self.motion.dispatch('reset',[.1]*14,.1,{'pose_sha256':'test-home'})
+        admission=await self.motion.dispatch('reset',TARGET,.1,{'pose_sha256':'test-home'})
         self.assertFalse(admission['reset_verified']);self.assertIsNone(admission['at_home'])
         # No new feedback: the cached sample cannot pass automatic reset verification.
         await self.motion.task
@@ -139,7 +143,7 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
         entered=asyncio.Event(); release=asyncio.Event()
         async def report(*args): entered.set();await release.wait();return True
         self.report.side_effect=report
-        first=await self.dispatch();self.pump([.1]*14+[0,0])
+        first=await self.dispatch();self.pump(TARGET+[0,0])
         await asyncio.wait_for(entered.wait(),1)
         followup=asyncio.create_task(self.dispatch());await asyncio.sleep(.02)
         self.assertFalse(followup.done());self.reader.send_movej.assert_awaited_once()
@@ -170,12 +174,12 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
             url='http://127.0.0.1:'+str(server.sockets[0].getsockname()[1])
             async def pump():
                 while True:
-                    r.joints=joint_state(joints(q=[.1]*14+[0,0]));r.joints_at=time.monotonic();r.joints_received=time.time()
+                    r.joints=joint_state(joints(q=TARGET+[0,0]));r.joints_at=time.monotonic();r.joints_received=time.time()
                     await asyncio.sleep(.02)
             try:
                 with patch.dict(os.environ,AGENT_CORE_URL=url),patch('completion.STABILITY_SECONDS',.05):
                     async with session.post('http://127.0.0.1:'+str(rpc_server.sockets[0].getsockname()[1])+'/mcp',json={
-                        'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'arm_control','arguments':{'action':'move','joint':[.1]*14,'time':.1,'_trace_id':'test'}}}) as reply:
+                        'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'arm_control','arguments':{'action':'move','joint':TARGET,'time':.1,'_trace_id':'test'}}}) as reply:
                         result=await reply.json()
                     admission=json.loads(result['result']['content'][0]['text'])
                     self.assertFalse(result['result']['isError']);pending.add(admission['action_id'])
@@ -206,7 +210,7 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
             path=Path(temp)/'home.json'
             path.write_text(json.dumps({'schema':'tron2-arms-reset-pose-v1','scope':'arms_only',
                 'unit':'rad','joint_names':ARM_NAMES,'accid':'DACH_TRON2A_TEST','firmware':'TEST_FW',
-                'target_q':[.1]*14,'head_policy':'unchanged','gripper_policy':'unchanged'}))
+                'target_q':TARGET,'head_policy':'unchanged','gripper_policy':'unchanged'}))
             raw=path.read_bytes()
             async with aiohttp.ClientSession(trust_env=False) as session:
                 adapter=Adapter(lambda *args:None,settings(enabled_cards=['joint_state','arm_control'],home_file=str(path)),session=session)
@@ -226,7 +230,7 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
                     return result
                 try:
                     with patch.dict(os.environ,AGENT_CORE_URL=url),patch.object(adapter.reset,'call',side_effect=short_prepare):
-                        for action,args in (('move',{'joint':[.2]*14,'time':.1}),
+                        for action,args in (('move',{'joint':FAR_TARGET,'time':.1}),
                                             ('reset',{})):
                             terminal.clear(); count=len(received)
                             async with session.post(url+'/mcp',json={'jsonrpc':'2.0','id':1,'method':'tools/call',
@@ -240,7 +244,7 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(len(received),count)
                             if action=='reset':
                                 self.assertFalse(admission['reset_verified']);self.assertIsNone(admission['at_home'])
-                            expected=[.2]*14 if action=='move' else [.1]*14
+                            expected=FAR_TARGET if action=='move' else TARGET
                             self.assertEqual(r.send_movej.await_args.args[0],expected)
                             async def pump():
                                 while True:

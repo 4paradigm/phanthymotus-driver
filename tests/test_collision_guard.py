@@ -1,0 +1,236 @@
+"""Analytic geometry, actuator admission, and fail-closed retreat without ROS."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from common.control import (
+    CapsuleSpec, CollisionGuard, ContactableObject, HeldObjectSpec,
+    SafeBreadcrumbRetractor, StaticObstacle, Verdict,
+)
+from common.control.collision_guard import segment_box_distance, segment_segment_distance
+from test_control_sink import FakeClock, Recorder, descriptor_dict, make_sink, message
+
+
+def test_segment_pairs_skew_parallel_degenerate_and_clamped():
+    start = np.zeros((5, 3))
+    end = np.array([[1, 0, 0]] * 4 + [[0, 0, 0]])
+    other = np.array([[.5, -1, 2], [.25, 1, 0], [2, 1, 0], [2, 3, 4], [1, 2, 2]])
+    last = np.array([[.5, 1, 2], [.75, 1, 0], [2, -1, 0], [2, 3, 4], [1, 2, 2]])
+    expected = [2, 1, 1, np.sqrt(26), 3]
+    np.testing.assert_allclose(segment_segment_distance(start, end, other, last), expected)
+    np.testing.assert_allclose(segment_segment_distance(last, other, end, start), expected)
+
+
+def test_exact_corner_distance_rotated_box_intersection_and_point():
+    # Closest point (1.5, 1.5, 2) is interior to the segment, beyond three faces.
+    start = np.array([[0., 3, 2], [-2, 0, 0], [2, 2, 2]])
+    end = np.array([[3., 0, 2], [2, 0, 0], [2, 2, 2]])
+    expected = [np.sqrt(1.5), 0, np.sqrt(3)]
+    half = np.ones(3)
+    np.testing.assert_allclose(segment_box_distance(start, end, np.zeros(3), half), expected)
+    rot = np.array([[.6, -.8, 0], [.8, .6, 0], [0, 0, 1.]])
+    center = np.array([1., 3, 5])
+    result = segment_box_distance(start @ rot.T + center, end @ rot.T + center, center, half, rot)
+    np.testing.assert_allclose(result, expected, atol=1e-12)
+
+
+def fk(q):
+    tool = np.eye(4)
+    tool[:3, 3] = (q[0], 0, q[1])
+    return {"tool": tool, "left_tcp": tool, "torso": np.eye(4)}
+
+
+def guard(tip=False, **kwargs):
+    tool = CapsuleSpec("tool", (0, 0, 0), (0, .01, 0), .01, is_finger_tip=tip)
+    return CollisionGuard([tool], fk, **kwargs)
+
+
+def test_only_fingertips_can_touch_and_never_override_static_geometry():
+    bottle = ContactableObject("bottle", (0, 0, 0), (.02, .12))
+    hand = guard(tip=True, contactable=[bottle])
+    result = hand.check_pose([0, 0])
+    assert result.safe and result.in_contactable_approach
+    assert result.recommended_speed_scale == .35 and result.max_gripper_force == 40
+    assert type(result.max_gripper_force) is int
+    approach = hand.check_trajectory([[0, 0], [.01, 0]])
+    assert type(approach.max_gripper_force) is int and approach.max_gripper_force == 40
+    for invalid in (40.0, True, 0):
+        with pytest.raises(ValueError):
+            ContactableObject("bad", (0, 0, 0), (.02, .12), max_gripper_force=invalid)
+    assert guard(contactable=[bottle]).check_pose([0, 0]).kind == "external_collision"
+    lip = StaticObstacle("lip", (0, 0, 0), (.01, .01, .01))
+    fixed = guard(tip=True, contactable=[bottle], static_obstacles=[lip])
+    assert fixed.check_pose([0, 0]).kind == "external_collision"
+    assert all(fixed.check_pose([x, 0]).safe for x in (-.2, .2))
+    swept = fixed.check_trajectory([[-.2, 0], [.2, 0]])
+    assert swept.kind == "external_collision" and swept.violating_step > 0
+
+
+def test_held_capsule_can_hit_torso_when_links_are_clear():
+    torso = CapsuleSpec("torso", (0, 0, 0), (0, 0, .1), .04)
+    hand = CollisionGuard([torso], fk)
+    hand.set_holding(HeldObjectSpec("left", (0, 0, 0), .08, .03))
+    assert hand.check_pose([0, .15], holding=False).safe
+    assert hand.check_pose([0, .15]).kind == "held_object_collision"
+
+
+def test_held_axis_override_applies_before_and_after_release():
+    args = ("left", (0, 0, 0), .06, .02)
+    for invalid in ((0, 0), (0, 0, 0), (1, 1, 0), (np.nan, 0, 0), (np.inf, 0, 0), (True, 0, 0)):
+        with pytest.raises(ValueError):
+            HeldObjectSpec(*args, axis_in_tcp=invalid)
+
+    # The payload extends towards the torso only with the local X override.
+    torso = CapsuleSpec("torso", (0, 0, 0), (0, 0, 0), .01)
+    probe = CollisionGuard([torso], fk, held_axis_in_tcp=(0, 1, 0))
+    assert probe.check_pose((0, .07), holding=HeldObjectSpec(*args)).safe
+    wrist = CapsuleSpec("tool", (.15, 0, 0), (.15, .01, 0), .01)
+    hand = CollisionGuard([wrist], fk, held_axis_in_tcp=(0, 1, 0))
+    for held, blocked in ((HeldObjectSpec(*args), False),
+                          (HeldObjectSpec(*args, axis_in_tcp=(1, 0, 0)), True)):
+        assert probe.check_pose((.07, 0), holding=held).safe is not blocked
+        hand.set_holding(held)
+        # The returning wrist passes 70 mm to the side of the placed centre.
+        plan = SafeBreadcrumbRetractor().plan_retract(
+            (.2, .2), True, hand, (.12, .1), lambda q: (.2, .1))
+        assert plan.manual_unload_required is blocked
+        assert ("open_gripper" in [s.action for s in plan.steps]) is not blocked
+
+
+def test_sink_checks_clamped_candidate_after_limits_no_latch_except_force():
+    clock, motor, aborted = FakeClock(), Recorder(), []
+    box = StaticObstacle("edge", (.1, 0, 0), (.01, .01, .01))
+    sink = make_sink(clock, motor, descriptor_dict(force_torque=[1, 1]),
+                     collision_guard=guard(static_obstacles=[box]), on_collision_abort=aborted.append)
+    assert sink.submit(message(clock, [2, 0])).verdict == Verdict.REJECTED
+    assert sink.submit(message(clock, [0, 0], seq=2)).applied
+    result = sink.submit(message(clock, [.8, 0], seq=3))
+    assert result.verdict == Verdict.ABORTED and not sink.aborted
+    assert result.collision == aborted[0].to_dict()
+    assert result.collision["kind"] == "external_collision"
+    assert set(result.collision["closest_pair"]) == {"tool", "edge"}
+    assert result.collision["min_clearance_m"] < 0 and len(motor.calls) == 1
+    assert sink.submit(message(clock, [-.1, 0], seq=4)).applied
+    assert sink.force_torque([2, 0]).verdict == Verdict.ABORTED and sink.aborted
+    assert not sink.submit(message(clock, [-.2, 0], seq=5)).applied
+    assert len(motor.calls) == 2 and len(aborted) == 1
+
+
+def test_dynamic_hold_drops_command_then_resumes_without_replay():
+    clock, motor, events = FakeClock(), Recorder(), []
+    state = dict(intruded=True, source="scan", min_distance_m=.01)
+    sink = make_sink(clock, motor, collision_guard=guard(dynamic_intrusion_provider=lambda: state),
+                     on_watchdog=lambda: events.append("hold"), on_collision_abort=events.append)
+    cmd = message(clock, [0, 0])
+    assert sink.submit(cmd).verdict == Verdict.DROPPED
+    assert sink.holding and not sink.aborted and events == ["hold"] and not motor.calls
+    state["intruded"] = False
+    assert not sink.submit(cmd).applied
+    assert sink.submit(message(clock, [0, 0], seq=2)).applied
+    assert not sink.holding and len(motor.calls) == 1
+
+
+def test_guard_fault_and_guard_latency_cannot_reach_motor():
+    clock, motor = FakeClock(), Recorder()
+
+    def slow(q):
+        clock.advance(101)
+        return SimpleNamespace(safe=True, kind="safe")
+
+    for check in (slow, None):
+        sink = make_sink(clock, motor, collision_guard=SimpleNamespace(check_pose=check))
+        assert not sink.submit(message(clock, [0, 0])).applied
+    assert not motor.calls
+
+
+def test_release_requires_supported_vertical_descent_and_clear_lift():
+    history = SafeBreadcrumbRetractor(max_points=1)
+    history.record((.9, .2), True)
+    pose = [.2, .2]
+    history.record(pose, True)
+    pose[0] = .21
+    history.record(pose, True)
+    assert len(history) == 1
+    hand = guard(tip=True, held_ignore_links={"left": ["tool"]})
+    hand.set_holding(HeldObjectSpec("left", (0, 0, 0), .06, .02))
+    args = ((.3, .2), True, hand, (0, .2))
+    plan = history.plan_retract(*args, lambda q: (.2, .1) if q == (.2, .2) else None)
+    assert not plan.manual_unload_required
+    assert [s.action for s in plan.steps] == [
+        "move", "lower_to_release", "open_gripper", "lift", "move_to_safe_home",
+    ]
+    assert plan.steps[1].q == plan.steps[2].q == (.2, .1)
+    assert plan.steps[0].q == plan.steps[3].q == (.2, .2)
+    for callback in (None, lambda q: None, lambda q: (.4, .1), lambda q: (q[0], .3)):
+        plan = history.plan_retract(*args, callback)
+        assert plan.manual_unload_required and plan.steps[-1].q == (0, .2)
+        assert all(s.action in {"move", "move_to_safe_home"} for s in plan.steps)
+
+    original = hand.check_trajectory
+    hand.check_trajectory = lambda path, holding: (
+        SimpleNamespace(safe=False, kind="external_collision") if not holding
+        else original(path, holding=holding)
+    )
+    plan = history.plan_retract(*args, lambda q: (q[0], .1))
+    assert plan.manual_unload_required and all(s.action != "open_gripper" for s in plan.steps)
+
+
+def test_retract_checks_wrist_against_placed_payload_without_mutating_guard():
+    # The wrist ends at the placed bottle center on the otherwise clear path home.
+    wrist = CapsuleSpec("tool", (.15, 0, 0), (.15, .01, 0), .01)
+    hand = CollisionGuard([wrist], fk)
+    held = HeldObjectSpec("left", (0, 0, 0), .06, .02)
+    hand.set_holding(held)
+    hover, lower, home = (.2, .2), (.2, .1), (.05, .1)
+    assert hand.check_trajectory([hover, home], holding=False).safe
+    plan = SafeBreadcrumbRetractor().plan_retract(hover, True, hand, home, lambda q: lower)
+    assert plan.manual_unload_required and [s.action for s in plan.steps] == ["move_to_safe_home"]
+    assert hand.held_object is held and hand.contactable == ()
+
+
+def test_expired_collision_holds_without_starting_recovery():
+    clock, motor, events = FakeClock(), Recorder(), []
+    hand = guard(static_obstacles=[StaticObstacle("edge", (0, 0, 0), (.01, .01, .01))])
+
+    def slow(q):
+        clock.advance(101)
+        return hand.check_pose(q)
+
+    sink = make_sink(clock, motor, collision_guard=SimpleNamespace(check_pose=slow),
+                     on_watchdog=lambda: events.append("hold"), on_collision_abort=events.append)
+    outcome = sink.submit(message(clock, [0, 0]))
+    assert outcome.verdict == Verdict.DROPPED and sink.holding and not sink.aborted
+    assert events == ["hold"] and not motor.calls
+
+
+def test_no_partial_retraction_when_home_path_unverified():
+    history = SafeBreadcrumbRetractor()
+    history.record((.2, 0))
+    block = StaticObstacle("wall", (0, 0, 0), (.01, .01, .01))
+    hand = guard(static_obstacles=[block])
+    assert not history.plan_retract((.3, 0), False, hand, (-.2, 0)).steps
+    assert not history.plan_retract((.3, 0), True, hand, (.2, 0)).steps
+    with pytest.raises(ValueError):
+        history.record([float("nan"), 0])
+
+
+def test_ignore_pair_is_symmetric_and_only_masks_self_collisions():
+    tool = CapsuleSpec("tool", (0, 0, 0), (0, .01, 0), .01)
+    torso = CapsuleSpec("torso", (0, 0, 0), (0, 0, .1), .04)
+    links = [tool, torso]
+    assert CollisionGuard(links, fk).check_pose([0, 0]).kind == "self_collision"
+    ignored = [("torso", "tool")]
+    assert CollisionGuard(links, fk, ignore_pairs=ignored).check_pose([0, 0]).safe
+    box = StaticObstacle("wall", (0, 0, 0), (.1, .1, .1))
+    system = CollisionGuard(links, fk, ignore_pairs=ignored, static_obstacles=[box])
+    assert system.check_pose([0, 0]).kind == "external_collision"
+
+
+def test_dynamic_intrusion_blocks_recovery_even_with_home_shortcut():
+    r = SafeBreadcrumbRetractor()
+    r.record((.2, 0))
+    hand = guard(dynamic_intrusion_provider=lambda: {})  # provider unavailable
+    plan = r.plan_retract((.3, 0), False, hand, (.4, 0))
+    assert not plan.steps and "intrusion" in plan.reason
