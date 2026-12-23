@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -235,7 +236,6 @@ def _validated_wrist_extrinsics(raw, side: str) -> dict | None:
     """
     if not isinstance(raw, dict) or not raw:
         return None
-    import math as _math
     parent_frame = str(
         raw.get("parent_frame")
         or ("left_palm_link" if side == "left" else "right_palm_link")
@@ -252,7 +252,7 @@ def _validated_wrist_extrinsics(raw, side: str) -> dict | None:
         mat = raw["matrix"]
         if (not isinstance(mat, (list, tuple)) or len(mat) != 4
                 or any(not isinstance(row, (list, tuple)) or len(row) != 4 for row in mat)
-                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and _math.isfinite(float(v))
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
                            for row in mat for v in row)):
             raise ValueError("wrist_camera extrinsics.matrix must be a finite 4x4 matrix")
         m = [[float(v) for v in row] for row in mat]
@@ -277,12 +277,12 @@ def _validated_wrist_extrinsics(raw, side: str) -> dict | None:
         tr = raw.get("translation")
         qt = raw.get("quaternion")
         if (not isinstance(tr, (list, tuple)) or len(tr) != 3
-                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and _math.isfinite(float(v)) for v in tr)):
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in tr)):
             raise ValueError("wrist_camera extrinsics.translation must be 3 finite numbers")
         if (not isinstance(qt, (list, tuple)) or len(qt) != 4
-                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and _math.isfinite(float(v)) for v in qt)):
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in qt)):
             raise ValueError("wrist_camera extrinsics.quaternion must be 4 finite numbers")
-        norm = _math.sqrt(sum(float(v) ** 2 for v in qt))
+        norm = math.sqrt(sum(float(v) ** 2 for v in qt))
         if abs(norm - 1.0) > 0.05:
             raise ValueError(f"wrist_camera extrinsics.quaternion must be unit-norm (got {norm:.4f})")
         out["translation"] = [float(v) for v in tr]

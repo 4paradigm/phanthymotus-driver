@@ -98,6 +98,14 @@ class Verdict(str, Enum):
 # Verdicts that mean the command never reached `apply`.
 _NOT_APPLIED = (Verdict.DROPPED, Verdict.REJECTED, Verdict.ABORTED)
 
+# Opt-in socket-bridge burst-velocity window constants (estimated from ~15–20 ms
+# domain-bridge arrival jitter at 30 Hz, bounded so sustained overspeed is caught
+# within ~2 nominal periods while keeping the ring buffer tiny):
+_BURST_WINDOW_TICKS = 1.9       # sustained wall-clock check horizon in nominal periods
+_HISTORY_SPAN_TICKS = 4.0       # retain ~4 nominal periods of applied history
+_HISTORY_MIN_MS = 200           # minimum history retention floor (ms)
+_HISTORY_MAX_ENTRIES = 16       # hard cap on retained history entries
+
 
 @dataclass
 class Outcome:
@@ -313,9 +321,13 @@ class ControlSink:
         )
         self._apply_history.append((now, values))
         expected_hz = self.descriptor.expected_hz
-        keep_ms = max(200, int(4000.0 / expected_hz)) if expected_hz > 0 else 200
+        keep_ms = (
+            max(_HISTORY_MIN_MS, int(_HISTORY_SPAN_TICKS * 1000.0 / expected_hz))
+            if expected_hz > 0
+            else _HISTORY_MIN_MS
+        )
         cutoff = now - keep_ms
-        while len(self._apply_history) > 16 or (
+        while len(self._apply_history) > _HISTORY_MAX_ENTRIES or (
             len(self._apply_history) > 2 and self._apply_history[0][0] < cutoff
         ):
             self._apply_history.pop(0)
@@ -768,7 +780,7 @@ class ControlSink:
                     step_dt = min(stamp_dt, nom_dt)
             checks: list[tuple[tuple[float, ...], float]] = [(self._last_values, step_dt)]
             if step_dt > wall_dt:
-                window_s = 1.9 * nom_dt
+                window_s = _BURST_WINDOW_TICKS * nom_dt
                 anchor = None
                 for ts_h, vals_h in reversed(self._apply_history):
                     span_s = (now - ts_h) / 1000.0

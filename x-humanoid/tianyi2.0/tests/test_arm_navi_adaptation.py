@@ -169,6 +169,20 @@ def _motor_msg(stamp_ns: int, pairs: dict[int, float]):
 
 
 def test_torso_camera_fk_matches_urdf_and_calibrated_head_pitch():
+    import xml.etree.ElementTree as ET
+
+    # Verify resource/tianyi2_model.urdf head chain origins/tilt match head_body_mount.py constants
+    urdf_root = ET.parse(TIANYI_DIR / "resource" / "tianyi2_model.urdf").getroot()
+    joints = {j.attrib["name"]: j for j in urdf_root.findall("joint")}
+    yaw_origin = joints["head_yaw_joint"].find("origin")
+    pitch_origin = joints["head_pitch_joint"].find("origin")
+    yaw_xyz = tuple(float(v) for v in yaw_origin.attrib["xyz"].split())
+    pitch_xyz = tuple(float(v) for v in pitch_origin.attrib["xyz"].split())
+    pitch_rpy = tuple(float(v) for v in pitch_origin.attrib["rpy"].split())
+    assert yaw_xyz == pytest.approx(hbm_mod._TORSO_TO_HEAD_YAW_XYZ_M, abs=1e-5)
+    assert pitch_xyz == pytest.approx(hbm_mod._HEAD_YAW_TO_PITCH_XYZ_M, abs=1e-5)
+    assert pitch_rpy[1] == pytest.approx(hbm_mod._HEAD_PITCH_STATIC_RAD, abs=1e-4)
+
     mat = hbm_mod.compute_torso_from_camera(head_roll=0.0, head_pitch=0.0, head_yaw=0.0)
     M = np.asarray(mat, dtype=np.float64)
     assert M.shape == (4, 4)

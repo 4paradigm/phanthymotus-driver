@@ -653,10 +653,10 @@ The Agent Core Web Dashboard automatically selects a renderer based on the `form
 | `control/grasp` | Text / KV panel | `motus.grasp/1` grasp commands (e.g. `armnavi -> eef_grasp`) |
 | (no hint) | Activity stream | Fallback when no format specified |
 
-The last three carry a declared schema rather than free-form JSON, and the port
-format is what a *consumer* matches on when wiring a canvas — the renderer is
-incidental. `control/*` is an **input** port on a driver command card;
-`state/odom` is an output.
+The `state/*` and `control/*` entries above carry a declared schema rather than
+free-form JSON, and the port format is what a *consumer* matches on when wiring
+a canvas — the renderer is incidental (all fall back to the JSON/KV viewer).
+`control/*` is an **input** port on a driver command card; `state/*` is an output.
 
 ### Depth Rendering — `image/depth-zlib`
 
@@ -1724,6 +1724,13 @@ have a protection it does not have.
     "values": [...],                # engineering units, descriptor.joint_names order
     "gripper": 0.04,
     "chunk": {"index": 3, "size": 50},   # optional, for debugging
+    # Optional `control/eef` (`mode: "eef_pose"`) planner metadata (e.g. armnavi -> ik):
+    "arm": "arm_r",                      # optional target arm group on multi-arm robots
+    "scene": {                           # optional live environment obstacle snapshot in `frame`
+        "frame": "torso_link",
+        "table": {"z_m": -0.35, "x_min_m": 0.25, "x_max_m": 0.90, "y_min_m": -0.5, "y_max_m": 0.5},
+        "obstacles": [{"center": [0.42, 0.12, -0.22], "radius_m": 0.05}],
+    },
 }
 ```
 

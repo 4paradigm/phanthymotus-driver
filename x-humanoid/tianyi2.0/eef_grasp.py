@@ -69,14 +69,15 @@ INSPIRE_DEFAULT_RETREAT_M = 0.14
 # Maximum comfortable span between opposed thumb tip and curled fingers (~11 cm).
 INSPIRE_MAX_GRASP_WIDTH_M = 0.11
 
-# Force-level additive closure bias (0..100 scale, higher = tighter grip).
+# Engineering estimates for Inspire RH56 closure control (0..100 scale, higher = tighter grip;
+# pending real-hand object-grasp calibration on Tianyi 2.0).
 _FORCE_BIAS = {
     "gentle": -8,
     "medium": 0,
     "firm": 10,
 }
 
-# Pre-shape poses (0=open, 100=closed): thumb is rotated into opposition BEFORE
+# Estimated pre-shape poses (0=open, 100=closed): thumb is rotated into opposition BEFORE
 # closing fingers so the thumb never collides with the curling index finger.
 _PRESHAPE_ANGLES: dict[str, tuple[int, ...]] = {
     "power": (10, 10, 10, 10, 10, 80),
@@ -85,7 +86,7 @@ _PRESHAPE_ANGLES: dict[str, tuple[int, ...]] = {
     "support": (45, 45, 45, 45, 10, 25),
 }
 
-# Nominal closure targets for a ~6.5 cm diameter object (adjusted by width & force).
+# Estimated nominal closure targets for a ~6.5 cm diameter object (adjusted by width & force).
 _BASE_GRASP_ANGLES: dict[str, tuple[int, ...]] = {
     "power": (78, 80, 80, 78, 66, 80),
     "pinch": (90, 90, 74, 76, 70, 90),
@@ -816,6 +817,8 @@ class TianyiEefGraspPlugin:
             "status": "error" if is_err else "done",
             "side": (res or {}).get("side", cmd_args.get("side", "auto")),
             "held": (res or {}).get("held"),
+            "hand_locked": (res or {}).get("hand_locked"),
+            "held_sides": (res or {}).get("held_sides"),
             "grasp_status": (res or {}).get("grasp_status"),
             "align_and_insert": (res or {}).get("align_and_insert"),
             "error": str((res or {}).get("error") or "") if is_err else "",
@@ -1060,6 +1063,8 @@ class TianyiEefGraspPlugin:
                     else:
                         # Conservative latch: lock hand when held=True or feedback unavailable/uncertain (None).
                         self._holding_sides.add(s)
+                hand_locked = any(s in self._holding_sides for s in sides)
+                held_sides = sorted(self._holding_sides)
             return {
                 **result,
                 "mode": action,
@@ -1067,6 +1072,8 @@ class TianyiEefGraspPlugin:
                 "force_level": plan["force_level"],
                 "staged_thumb_opposition": staged,
                 "held": agg_held,
+                "hand_locked": hand_locked,
+                "held_sides": held_sides,
                 "object_detected": agg_detected,
                 "grasp_status": agg_status,
                 "feedback": feedback_by_side if len(sides) > 1 else primary_fb,

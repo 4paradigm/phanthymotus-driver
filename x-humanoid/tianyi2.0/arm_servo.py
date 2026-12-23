@@ -438,7 +438,7 @@ class TianyiArmServoPlugin:
             # re-anchor ControlSink to fresh measured arm joints so dry-run commands cannot
             # walk the slew baseline away from the stationary physical arm.
             if new_dry_run is False and running:
-                pre_safety = self._safety_problem(require_fresh=False)
+                pre_safety = self._safety_problem(require_fresh=True)
                 if pre_safety:
                     return {"state": "error", "error": pre_safety}
                 if was_dry_run and sink is not None:
@@ -503,6 +503,8 @@ class TianyiArmServoPlugin:
 
         effective_dry_run = arg_dry_run if arg_dry_run is not None else self._dry_run
         if not effective_dry_run:
+            # Domain-0 safety subscriptions open in `_open(topic)` below; reject any already-latched
+            # fault here, while `_on_message` enforces `require_fresh=True` on every live command.
             pre_safety = self._safety_problem(require_fresh=False)
             if pre_safety:
                 return {"state": "error", "error": pre_safety}
@@ -583,7 +585,7 @@ class TianyiArmServoPlugin:
             if problem:
                 return {"state": "error", "error": str(problem)}
         if not self._dry_run:
-            pre_safety = self._safety_problem(require_fresh=False)
+            pre_safety = self._safety_problem(require_fresh=True)
             if pre_safety:
                 return {"state": "error", "error": pre_safety}
         with self._sink_lock:

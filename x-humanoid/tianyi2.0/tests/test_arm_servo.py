@@ -444,8 +444,19 @@ def test_dry_run_and_config_actions(ros_stubs):
     assert info["dry_run_applied"] == 1
     assert info["last_values"] == [0.0] * 14
 
-    # Config rejects out-of-range arm_speed, accepts valid updates
+    # Config rejects out-of-range arm_speed, blocks dry_run->False without fresh telemetry,
+    # and accepts valid updates once healthy domain-0 status is present.
     assert plugin.dispatch("config", {"arm_speed": 3.0})["state"] == "error"
+    assert plugin.dispatch("config", {"dry_run": False, "arm_speed": 0.8})["state"] == "error"
+    plugin._on_arm_status(SimpleNamespace(status=[
+        SimpleNamespace(name=mid, pos=0.0, error=0)
+        for mid in list(range(11, 18)) + list(range(21, 28))
+    ]))
+    plugin._on_power_status(SimpleNamespace(
+        is_estop=SimpleNamespace(data=False),
+        is_remote_estop=SimpleNamespace(data=False),
+        is_power_on=SimpleNamespace(data=True),
+    ))
     cfg = plugin.dispatch("config", {"dry_run": False, "arm_speed": 0.8})
     assert cfg["status"] == "ok"
     assert cfg["dry_run"] is False
@@ -942,3 +953,135 @@ def test_arm_servo_descriptor_matches_enforced_sink_max_velocity(ros_stubs):
     assert list(plugin._descriptor.max_velocity) == [0.4] * 14
     assert plugin._sink._burst_velocity_window is True
     plugin.stop()
+
+
+def test_live_resume_and_config_dry_run_false_require_fresh_safety_telemetry(ros_stubs):
+    """Switching dry_run->False while running and resuming live mode must fail closed
+    when `/arm/status` or `/power/board/key_status` is missing or stale."""
+    ros2 = _fake_ros2()
+    plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.5, "dry_run": True}, "tianyi", ros2)
+    assert plugin.dispatch("start", {"input_topic": "/actucore/ik/cmd"})["state"] == "running"
+
+    # Without fresh domain-0 safety telemetry, toggling dry_run -> False MUST fail closed
+    bad_live = plugin.dispatch("config", {"dry_run": False})
+    assert bad_live["state"] == "error"
+    assert plugin.dispatch("info", {})["dry_run"] is True
+
+    # Feed fresh healthy status -> dry_run -> False succeeds
+    arm_st = SimpleNamespace(status=[
+        SimpleNamespace(name=mid, pos=0.0, error=0)
+        for mid in list(range(11, 18)) + list(range(21, 28))
+    ])
+    pwr_ok = SimpleNamespace(
+        is_estop=SimpleNamespace(data=False),
+        is_remote_estop=SimpleNamespace(data=False),
+        is_power_on=SimpleNamespace(data=True),
+    )
+    plugin._on_arm_status(arm_st)
+    plugin._on_power_status(pwr_ok)
+    ok_live = plugin.dispatch("config", {"dry_run": False})
+    assert ok_live["status"] == "ok" and ok_live["dry_run"] is False
+
+    # Pause, let power status expire -> resume MUST fail closed
+    assert plugin.dispatch("pause", {})["state"] == "paused"
+    plugin._power_status_mono -= arm_servo_mod.STATUS_MAX_AGE_S + 2.0
+    bad_resume = plugin.dispatch("resume", {})
+    assert bad_resume["state"] == "error"
+    assert plugin.dispatch("info", {})["state"] == "paused"
+
+    # Refresh power status -> resume succeeds
+    plugin._on_power_status(pwr_ok)
+    assert plugin.dispatch("resume", {})["state"] == "running"
+    plugin.stop()
+
+
+def test_arm_move_ctrl_owner_latched_and_released_by_arm_stop(monkeypatch, ros_stubs):
+    """Bundle arbitration sets `_arm_owner` on `arm.move_ctrl` and clears it on `arm.stop`."""
+    import threading
+
+    if "cv2" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "cv2", types.ModuleType("cv2"))
+    ext_stub = types.ModuleType("ext_devices")
+    ext_stub.DEFAULT_SENDER_PATH = ""
+    ext_stub.DEFAULT_SENDER_PORT = 0
+    ext_stub.probe_remote_host = lambda *a, **kw: None
+    monkeypatch.setitem(sys.modules, "ext_devices", ext_stub)
+    if "mcp" not in sys.modules:
+        mcp_mod = types.ModuleType("mcp")
+        mcp_server = types.ModuleType("mcp.server")
+        mcp_fast = types.ModuleType("mcp.server.fastmcp")
+        mcp_fast.FastMCP = object
+        monkeypatch.setitem(sys.modules, "mcp", mcp_mod)
+        monkeypatch.setitem(sys.modules, "mcp.server", mcp_server)
+        monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", mcp_fast)
+    rclpy_ctx_mod = types.ModuleType("rclpy.context")
+    rclpy_ctx_mod.Context = object
+    monkeypatch.setitem(sys.modules, "rclpy.context", rclpy_ctx_mod)
+    sys.modules["rclpy"].Context = object
+    exec_mod = types.ModuleType("rclpy.executors")
+    exec_mod.MultiThreadedExecutor = object
+    monkeypatch.setitem(sys.modules, "rclpy.executors", exec_mod)
+    bridge_stub = types.ModuleType("bridge_integration")
+    bridge_stub.enable = lambda *a, **kw: None
+    monkeypatch.setitem(sys.modules, "bridge_integration", bridge_stub)
+    slam_stub = types.ModuleType("slamtec_client")
+    slam_stub.SlamtecClient = object
+    monkeypatch.setitem(sys.modules, "slamtec_client", slam_stub)
+    for mod_name in ("fastapi", "uvicorn", "starlette", "starlette.applications", "starlette.routing", "starlette.responses"):
+        if mod_name not in sys.modules:
+            m = types.ModuleType(mod_name)
+            m.FastAPI = object
+            m.Starlette = object
+            m.Route = object
+            m.JSONResponse = object
+            monkeypatch.setitem(sys.modules, mod_name, m)
+
+    main_spec = importlib.util.spec_from_file_location("tianyi_main_arm_stop_release", TIANYI_DIR / "main.py")
+    main_mod = importlib.util.module_from_spec(main_spec)
+    main_spec.loader.exec_module(main_mod)
+
+    class _FakeArm:
+        PREFIX = "arm"
+        def get_tool(self):
+            return {"name": "arm", "type": "actuator"}
+        def is_active(self):
+            return False
+        def dispatch(self, action, args):
+            return {"state": "ok", "action": action}
+
+    class _FakeArmGesture:
+        PREFIX = "arm_gesture"
+        def get_tool(self):
+            return {"name": "arm_gesture", "type": "actuator"}
+        def is_active(self):
+            return False
+
+    ros2 = _fake_ros2()
+    bundle = object.__new__(main_mod.TianyiDeviceBundle)
+    bundle._arm = _FakeArm()
+    bundle._arm_gesture = _FakeArmGesture()
+    bundle._arm_owner = ""
+    bundle._arm_command_lock = threading.RLock()
+    bundle._arm_servo = arm_servo_mod.TianyiArmServoPlugin(
+        {"dry_run": True}, "tianyi", ros2, conflict=bundle._arm_motion_problem
+    )
+    bundle._servo = None
+    bundle._eef_grasp = None
+    bundle._hand = None
+    bundle._hand_command_lock = threading.RLock()
+    bundle._loco_servo = None
+    bundle._plugins = [bundle._arm, bundle._arm_gesture, bundle._arm_servo]
+    bundle._started_plugins = set(bundle._plugins)
+
+    # arm.move_ctrl latches _arm_owner and blocks arm_servo.start
+    assert bundle.dispatch("arm", {"action": "move_ctrl"})["state"] == "ok"
+    assert bundle._arm_owner == "arm.move_ctrl"
+    blocked = bundle.dispatch("arm_servo", {"action": "start", "input_topic": "/actucore/ik/cmd"})
+    assert blocked["state"] == "error" and "arm.move_ctrl" in blocked["error"]
+
+    # arm.stop clears _arm_owner and allows arm_servo.start to succeed
+    assert bundle.dispatch("arm", {"action": "stop"})["state"] == "ok"
+    assert bundle._arm_owner == ""
+    started = bundle.dispatch("arm_servo", {"action": "start", "input_topic": "/actucore/ik/cmd"})
+    assert started["state"] == "running"
+    bundle._arm_servo.stop()

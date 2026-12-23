@@ -653,6 +653,7 @@ class TianyiDeviceBundle:
             "arm_gesture": {"salute", "welcome", "raise", "shake_hands", "high_five", "clarify", "reset"},
         }
         arm_releases = {
+            "arm": {"stop"},
             "arm_gesture": {"cancel"},
         }
         arm_motion_action = action in arm_motions.get(tool_name, set())
@@ -711,12 +712,10 @@ class TianyiDeviceBundle:
                             ok or code in ("arm_no_motion", "arm_feedback_timeout")
                         ):
                             self._arm_owner = "arm.move_ctrl"
-                        elif tool_name == "arm" and action == "move_pos" and ok:
-                            # Returning motors to position control clears a prior force_position latch
+                        elif tool_name == "arm" and action in ("move_pos", "stop") and ok:
+                            # Returning motors to position control or stopping arm clears a prior force_position latch.
                             if self._arm_owner == "arm.move_ctrl":
                                 self._arm_owner = ""
-                        elif arm_release_action and ok and self._arm_owner.startswith(tool_name):
-                            self._arm_owner = ""
                     return result
         if tool_name in ("hand", "eef_grasp", "weigh") and action not in ("info", "start", "stop"):
             with self._hand_command_lock:

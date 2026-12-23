@@ -130,8 +130,8 @@ def compute_torso_from_camera(
     """Compute 4x4 `torso_link <- camera_optical` from live head joints (rad).
 
     Follows Tianyi 2.0's official CAD head chain (`torso_link` -> `head_yaw_joint`
-    at `z = +0.16787 m` -> `head_pitch_joint` at `(+0.0258, 0, +0.029)` with 15°
-    static tilt -> `head_roll_joint` -> camera mount offset `cam_xyz_in_head` with
+    at `(-0.002, 0, +0.16787)` -> `head_pitch_joint` at `(+0.01455, 0, +0.0304)` with
+    15° static tilt -> `head_roll_joint` -> camera mount offset `cam_xyz_in_head` with
     total downward pitch `pitch_offset_rad`). Independent of leg lift and waist
     joints, matching `arm_servo`'s `torso_link` and `resource/tianyi2_model.urdf`.
     """
