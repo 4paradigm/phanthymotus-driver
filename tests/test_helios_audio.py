@@ -262,16 +262,26 @@ def test_speaker_leaves_line_out_on_if_it_was_already_on():
     assert mixer.on is True and mixer.history == []
 
 
-def test_speaker_switches_topic_and_bounds_its_queue():
+@pytest.fixture
+def queued_speaker():
     spk, ros, processes = speaker(FakeMixer())
+    # Park the consumer before start. Clearing _writer after start leaves the
+    # thread draining frames while the test inspects the queue.
+    spk._write_loop = lambda process, q, stop: stop.wait()
+    try:
+        yield spk, ros, processes
+    finally:
+        spk.dispatch("stop", {})
+
+
+def test_speaker_switches_topic_and_bounds_its_queue(queued_speaker):
+    spk, ros, processes = queued_speaker
     spk.dispatch("start", {"input_topic": "/a"})
     spk.dispatch("start", {"input_topic": "/b"})
     assert "/a" not in ros.subscriptions and "/b" in ros.subscriptions and len(processes) == 2
-    spk._writer = None  # freeze the writer: queue fills and drops oldest instead of blocking
     for _ in range(200):  # 200 whole frames into a 94-frame queue
         ros.subscriptions["/b"](AUDIO_FORMAT, b"\x00\x00" * FRAME_SAMPLES)
     assert spk.dispatch("info", {})["dropped"] > 0
-    spk.dispatch("stop", {})
 
 
 def test_bundle_routes_mic_and_speaker():
@@ -465,10 +475,9 @@ def test_speaker_without_keep_alive_cleans_up_when_aplay_exits_while_idle():
     assert processes[0].stdin.getvalue() == b""  # no silence written with keep-alive off
 
 
-def test_speaker_splits_large_chunks_so_the_queue_bounds_delay():
-    spk, ros, processes = speaker(FakeMixer())
+def test_speaker_splits_large_chunks_so_the_queue_bounds_delay(queued_speaker):
+    spk, ros, _ = queued_speaker
     spk.dispatch("start", {"input_topic": "/tts"})
-    spk._writer = None  # freeze the writer so the queue is not drained
     callback = ros.subscriptions["/tts"]
     data = b"\x00\x00" * (16000 * 4 + 100)  # one 4 s chunk: 125 whole frames and a partial tail
     callback(AUDIO_FORMAT, data)
@@ -478,7 +487,6 @@ def test_speaker_splits_large_chunks_so_the_queue_bounds_delay():
     frames = list(spk._queue.queue)
     assert all(len(f) == FRAME_SAMPLES * 2 for f in frames)  # whole 32 ms frames, newest kept
     assert len(spk._partial) == len(data) % (FRAME_SAMPLES * 2)  # the tail waits for more
-    spk.dispatch("stop", {})
 
 
 class RecordingStdin:
@@ -912,14 +920,13 @@ def test_keep_alive_warms_the_amplifier_up_before_the_first_audio():
     spk.dispatch("stop", {})
 
 
-def test_speaker_rejects_an_oversized_audio_message_before_splitting_it():
+def test_speaker_rejects_an_oversized_audio_message_before_splitting_it(queued_speaker):
     # A malformed or hostile publisher can send a huge AudioChunk; splitting it frame by frame
     # on the ROS executor thread would hold up stop/start and other callbacks. It is rejected
     # whole, like the S10 card's MAX_AUDIO_FRAME_BYTES, and the queue is left untouched.
     from rokae.helios.audio import MAX_AUDIO_CHUNK_BYTES
-    spk, ros, processes = speaker(FakeMixer())
+    spk, ros, _ = queued_speaker
     spk.dispatch("start", {"input_topic": "/tts"})
-    spk._writer = None  # freeze the writer so the queue is not drained
     callback = ros.subscriptions["/tts"]
     split = []
     spk._enqueue = lambda q, frame: split.append(len(frame))
@@ -931,7 +938,6 @@ def test_speaker_rejects_an_oversized_audio_message_before_splitting_it():
     # A normal 2 s TTS chunk at the limit's side still plays.
     callback(AUDIO_FORMAT, b"\x01\x00" * 16000 * 2)
     assert len(split) == 2 * 1000 // 32  # whole frames; the 16 ms tail waits for the next chunk
-    spk.dispatch("stop", {})
 
 
 def test_tts_arriving_during_the_warm_up_keeps_its_first_frames():
@@ -989,19 +995,17 @@ def test_tts_prebuffer_and_catch_up_bursts_are_played_whole():
     spk.dispatch("stop", {})
 
 
-def test_tts_chunks_fill_whole_frames_and_the_last_bit_still_plays():
-    # 100 ms TTS chunks are not a whole number of 32 ms frames. The remainder joins the next
-    # chunk instead of taking a queue slot of its own; the very end plays once nothing follows.
-    stdin = RecordingStdin()
-    spk, ros, _ = speaker_with(stdin)
+def test_tts_chunks_fill_whole_frames(queued_speaker):
+    # The remainder of each 100 ms chunk joins the next chunk.
+    spk, ros, _ = queued_speaker
     spk.dispatch("start", {"input_topic": "/perception/tts"})
-    spk._writer_stop.set()  # hold the writer to count the queue first
-    spk._writer.join(timeout=2)
     callback = ros.subscriptions["/perception/tts"]
     for i in range(10):  # 1 s of TTS
         callback(AUDIO_FORMAT, array.array("h", [1000 + i] * 1600).tobytes())
     assert spk._queue.qsize() == 31 and len(spk._partial) == 16000 * 2 - 31 * FRAME_SAMPLES * 2
-    spk.dispatch("stop", {})
+
+
+def test_tts_tail_plays_when_queue_runs_dry():
     # The writer flushes the tail when the queue runs dry.
     stdin = RecordingStdin()
     spk, ros, _ = speaker_with(stdin)
