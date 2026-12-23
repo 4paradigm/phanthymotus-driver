@@ -498,6 +498,10 @@ class HeadBodyMountSource:
                 # Rotate camera optical +Z (column 2 of T_torso_cam) into gravity-aligned world
                 # frame via R_y(torso_pitch) so combined torso pitch + head yaw projects accurately
                 # onto camera roll vs pitch instead of adding torso_pitch as a scalar.
+                # Note: `torso_pitch = waist_pitch + hip_pitch` deliberately matches the calibrated
+                # parallel-linkage leg model in `compute_body_from_camera` (line 104) where
+                # `knee_pitch` does not enter torso tilt (verified on Tianyi 2.0 `10.100.129.72`:
+                # 0.27 deg vs camera IMU).
                 torso_pitch = waist[32] + leg[51]
                 z_world_z = (
                     -math.sin(torso_pitch) * matrix[0][2]

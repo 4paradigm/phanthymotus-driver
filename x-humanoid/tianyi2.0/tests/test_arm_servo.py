@@ -942,15 +942,24 @@ def test_eef_grasp_protects_servo_and_arm_gesture_even_when_arm_servo_disabled(m
     blk_gest = bundle.dispatch("arm_gesture", {"action": "reset", "side": "left"})
     assert blk_gest["state"] == "error" and blk_gest["owner"] == "eef_grasp"
 
-    # While servo (26-DoF) is active, eef_grasp.grasp is blocked, but safety-positive eef_grasp.release
-    # MUST stay reachable!
+    # While servo (26-DoF) is active, it overwrites `/inspire_hand/ctrl/*` at 30 Hz, so
+    # BOTH `eef_grasp.grasp` and `eef_grasp.release` must be blocked until servo pauses/stops.
     bundle._servo = SimpleNamespace(reserves_arms_and_hands=lambda: True)
     bundle._eef_grasp.start()
     blk_grasp = bundle.dispatch("eef_grasp", {"action": "grasp", "side": "left"})
     assert blk_grasp["state"] == "error" and blk_grasp["owner"] == "servo"
+    blk_rel = bundle.dispatch("eef_grasp", {"action": "release", "side": "auto"})
+    assert blk_rel["state"] == "error" and blk_rel["owner"] == "servo"
+    # Once servo yields, `eef_grasp.release(side="auto")` succeeds cleanly.
+    bundle._servo = SimpleNamespace(reserves_arms_and_hands=lambda: False)
     rel = bundle.dispatch("eef_grasp", {"action": "release", "side": "auto"})
     assert rel["released"] is True and rel["side"] == "left"
     assert bundle._eef_grasp.held_sides() == []
+    # Schema exposes start/stop actions and declarative eef_profile flag
+    tool_def = bundle._eef_grasp.get_tool()
+    assert tool_def.get("x-declares-eef-profile") is True
+    action_enum = tool_def["inputSchema"]["properties"]["action"]["enum"]
+    assert "start" in action_enum and "stop" in action_enum
     bundle._eef_grasp.stop()
 
 

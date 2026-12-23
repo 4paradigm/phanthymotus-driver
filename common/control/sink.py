@@ -102,6 +102,7 @@ _NOT_APPLIED = (Verdict.DROPPED, Verdict.REJECTED, Verdict.ABORTED)
 # transport whose arrival jitter is bounded below 1 nominal period `1 / expected_hz`
 # — observed ~14–20 ms bursts on Tianyi 2.0 `10.100.129.72`, 2026-12-23):
 _BURST_WINDOW_TICKS = 2.0       # sustained wall-clock check horizon in nominal periods
+_BURST_JITTER_SLACK_TICKS = 0.6 # max cumulative transport-jitter slack (<= 0.6 nominal period, ~20 ms @ 30 Hz)
 _HISTORY_SPAN_TICKS = 4.0       # retain ~4 nominal periods of applied history
 _HISTORY_MIN_MS = 200           # minimum history retention floor (ms)
 _HISTORY_MAX_ENTRIES = 16       # hard cap on retained history entries
@@ -252,7 +253,7 @@ class ControlSink:
         self._last_values: tuple[float, ...] | None = None
         self._last_apply_ms: int | None = None
         self._last_msg_stamp_ms: int | None = None
-        self._apply_history: list[tuple[int, tuple[float, ...]]] = []
+        self._apply_history: list[tuple[int, int | None, tuple[float, ...]]] = []
         self._command_expires_ms: float | None = None
         # Highest-priority source seen recently, and the last seq per source.
         self._holder: str | None = None
@@ -800,7 +801,7 @@ class ControlSink:
                     if has_stamp and st_h is not None:
                         stamp_span = (float(msg_stamp_ms) - float(st_h)) / 1000.0
                         if stamp_span > wall_span:
-                            eff_span = min(stamp_span, wall_span + nom_dt)
+                            eff_span = min(stamp_span, wall_span + _BURST_JITTER_SLACK_TICKS * nom_dt)
                     checks.append((vals_h, eff_span))
         else:
             checks = [(self._last_values, wall_dt)]

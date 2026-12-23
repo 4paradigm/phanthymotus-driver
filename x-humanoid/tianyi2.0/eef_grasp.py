@@ -581,7 +581,7 @@ def evaluate_grasp_feedback(
                     base_ef = float(baseline_efforts[i])
                 except (TypeError, ValueError):
                     base_ef = 0.0
-                if math.isfinite(base_ef) and (abs(ef) - abs(base_ef)) >= 0.25:
+                if math.isfinite(base_ef) and abs(ef - base_ef) >= 0.25:
                     effort_hit = True
                     break
             elif abs(ef) >= 0.45:
@@ -696,6 +696,7 @@ class TianyiEefGraspPlugin:
         return {
             "name": "eef_grasp",
             "type": "actuator",
+            "x-declares-eef-profile": True,
             "description": (
                 "天轶 2.0 末端抓取执行器（Inspire 灵巧手）— 配合 armnavi 抵近后的预塑形、分阶段抓取、"
                 "稳定握持与安全释放；并在 info() 中声明 motus.eef_profile/1 供 armnavi / ik 自动对齐 TCP。"
@@ -705,8 +706,9 @@ class TianyiEefGraspPlugin:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["prepare_grasp", "grasp", "hold", "release", "info"],
+                        "enum": ["start", "stop", "prepare_grasp", "grasp", "hold", "release", "info"],
                         "description": (
+                            "start/stop=启停域42控制桥接 | "
                             "prepare_grasp=抵近后按目标尺寸预塑形并计算对准推进参数 | "
                             "grasp/hold=分阶段对指抓握并校验反馈 | "
                             "release=先松四指再回大拇指安全释放 | "

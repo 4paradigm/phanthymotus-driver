@@ -718,11 +718,12 @@ class TianyiDeviceBundle:
                     return result
         if tool_name in ("hand", "eef_grasp") and action not in ("info", "start", "stop"):
             with self._hand_command_lock:
-                # Keep `eef_grasp.release` (safety-positive open hand) reachable even while
-                # `servo` is streaming; only block finger-closing/pre-shape motions.
+                # 26-DoF `servo` continuously writes `/inspire_hand/ctrl/*` at ~30 Hz, so
+                # even `eef_grasp.release` would be overwritten on the next tick. Require
+                # pausing/stopping `servo` before any hand motion (including release).
                 blocks_on_servo = (
                     tool_name == "hand"
-                    or (tool_name == "eef_grasp" and action in ("prepare_grasp", "grasp", "hold"))
+                    or (tool_name == "eef_grasp" and action in ("prepare_grasp", "grasp", "hold", "release"))
                 )
                 if blocks_on_servo and self._servo_active():
                     return {

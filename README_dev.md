@@ -1778,10 +1778,12 @@ For position-mode cards delivered over a jittery socket bridge (e.g. Tianyi 2.0'
 cross-domain bridge), `ControlSink(..., burst_velocity_window=True)` is an opt-in
 allowance (default `False`) for frames that arrive earlier than `1 / expected_hz`
 in wall time: each individual frame is still capped by `max_delta_per_step` and
-checked against `min(stamp_dt, 1 / expected_hz)`, while sustained wall-clock
-velocity is checked over a `1.9 / expected_hz` sliding window (meaning a single
-bunched pair of frames can briefly exceed `max_velocity` instantaneously up to the
-per-step clamp, and sustained rate over ~2 nominal ticks is bounded to `<= max_velocity`).
+checked against `min(stamp_dt, 1 / expected_hz)` (so a sender genuinely producing
+frames faster than nominal rate is rejected on the very first early frame), while
+sustained wall-clock velocity is checked against both the `2.0 / expected_hz`
+horizon and the oldest retained anchor (up to `4.0 / expected_hz`), permitting at
+most `0.6 / expected_hz` of cumulative transport-jitter slack (`<= 1.15 × max_velocity`
+over the 4-tick retention window even if a sender forges `stamp_ms`).
 
 ### `response` — optional, driver-owned closed-loop response
 
