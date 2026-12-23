@@ -52,6 +52,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `led` | actuator | 众擎协议定义的 11 种灯效 |
 | `tts` | actuator | 众擎 TTS 消息；topic 可配置 |
 | `mic` | sensor | 内置麦克风 PCM-16 16kHz 采集，缓冲 1024 字节发布（满足 perception ASR 协议） |
+| `ext_mic` | sensor | 按实例选择 T800 上的 USB 麦克风，经 PulseAudio 输出 16 kHz 单声道音频，可连接 ASR |
 | `speaker` | actuator | 订阅画布连接的 `audio/pcm-16k` 流，经官方 ALSA `aplay` 接口播放到机器人喇叭；音量经官方 `pactl` 接口控制 |
 | `pointcloud` | sensor | Odin2 原始/SLAM 点云转发（`sensor/pointcloud` 二进制渲染流） |
 | `camera` | sensor | Odin2 双目 JPEG 图像转发（左/右目 `image/jpeg` 流） |
@@ -258,6 +259,36 @@ Odin2 主驱动和标定深度节点由 `deploy/engineai-odin2.service` 与
 部署文档恢复它们，再启动 T800 driver。
 仓库提供幂等恢复脚本：`sudo bash deploy/install_odin2_services.sh`；脚本会
 重建官方 depth 节点、读取当前 Odin2 标定，并安装/启用两个 systemd 单元。
+
+**外接 USB 麦克风（`ext_mic`）**
+
+1. 将 USB 麦克风或无线接收器插在 T800 上，确认宿主机 `pactl list sources` 有对应的 USB 输入源。
+   例如 DJI 接收器可显示为 `Wireless Mic Rx`。驱动沿用现有 PulseAudio 挂载和工具，不修改系统默认音源。
+2. 在画布添加 `ext_mic`，从该卡的配置中选择设备，连接 `ext_mic → asr`。每个实例只用一个输入，
+   多个实例应选择不同设备。测试外接收音时只给该 ASR 接这一条音频线，避免重复收音。
+3. 如需自动解除静音，打开这张卡的齿轮，启用「启动时自动解除静音」并保存。
+   `auto_unmute` 是实例级布尔值，默认关闭。保存配置不会录音或修改静音状态。
+   启用后，仅当所选输入原本静音时，卡片才在启动采集时解除系统静音。
+   同时使用这个输入的其他程序也能收到声音。运行中手动静音后，卡片不会反复解除。
+4. 启动后在卡片信息中查看 `device_index`、`auto_unmute`、`chunks_published` 和 `age_sec`。驱动收到首帧才报告运行。
+   若后插入设备，可刷新工具列表后重开配置。设备断开后检查 `last_error`，重新接好并确认选项后再启动。
+   采集中也可以保存设备和开关。若设置有变化，`config`、`info` 和 `status` 返回 `pending_restart: true`。
+   当前收音仍使用原设备和原开关，信息中显示的是正在使用的值。停止该实例后再启动，最后保存的设置才生效。
+   若要立即结束收音，请停止实例。仅关闭自动解除静音开关不会让正在收音的设备立即静音。
+5. 停止、采集异常或驱动正常退出时，卡片会恢复本次解除的静音。原本未静音的输入保持不变。
+   如设备被拔出或编号变化，卡片不会对新设备写入。遇到恢复失败或驱动被强制结束，请手动核对系统静音。
+
+`tools/list` 与 `info` 共用 3 秒的 USB 设备列表缓存，包含空列表和扫描错误。
+单次列表扫描超时为 0.6 秒。画布的设备选项还依赖 Agent Core 收到驱动注册更新。
+热插拔后若选项未更新，可等下一轮注册（正常间隔约 30 秒）后重开配置。
+`info` 还会返回 `available_devices` 和该实例的输出话题。
+每次 `start` 都重新核对机载设备。未选择设备时只在恰好有一个 USB 输入源时自动选择。
+设备列表排除 T800 机内的讯飞 `AIUI-USB-MC` 麦克风阵列及输出监听源。
+设备选择字段 `device_index` 保存 PulseAudio 源名。已选择的设备不在列表中时启动报错。
+方案迁移到另一台机器人时可能保留原机的源名。首次启动前请重新选择目标机上的麦克风并核对自动解除静音开关。
+输出话题为 `/<namespace>/ext_mic/<instance_id>/audio`，实例 ID 中的连字符替换为下划线。
+`parec` 请求 16 kHz、单声道、S16_LE，重采样及声道混合由宿主音频服务负责。
+每条 `audio_msgs/msg/AudioChunk` 含 1024 字节（32 ms），格式为 `audio/pcm-16k`。
 
 `speaker` 按众擎飞书《ROS2 接口开发文档》第8章实现：播放走官方 ALSA
 接口 `aplay`（`-t raw -f S16_LE -r 16000 -c 1`，从 stdin 流式播放），
