@@ -1568,9 +1568,10 @@ class PluginTest(unittest.TestCase):
             archive = store = preview_pose_updates = provisioner = None
             def __init__(self, *args, **kwargs): pass
             def tools(self): return []
+            def tool(self): return {"name": "unrelated"}
         collaborators = ("KuavoSensors", "StartupChecks", "Peripherals", "Speaker", "Microphones",
                          "RobotState", "ActionTracker", "BaseDrivePlugin", "ArmPlugin",
-                         "LowerBodyPlugin", "HeadPlugin", "ControlledSpatialPlugin", "SpatialMap", "BaseServo")
+                         "LowerBodyPlugin", "HeadPlugin", "ControlledSpatialPlugin", "SpatialMap", "BaseServo", "ArmServo")
         namespace = {name: Inert for name in collaborators}
         namespace.update(SENSOR_CARDS=(), PERIPHERAL_CARDS=())
         tree = ast.parse((DRIVER / "device.py").read_text())

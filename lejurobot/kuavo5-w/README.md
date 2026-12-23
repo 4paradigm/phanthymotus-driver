@@ -306,6 +306,7 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | `base_drive` | `move`、`move_relative`、`stop_move` | `/cmd_vel`；相对位姿动作使用新鲜 `/odom` 闭环 |
 | `base_servo` | `pause`、`resume`；生命周期 `start/stop/info` | ActuCore navi 的 `control/velocity` → `/cmd_vel` |
 | `arm` | `set`、`zero`、`stop_move` | `/kuavo_arm_traj` |
+| `arm_servo` | `pause`、`resume`；生命周期 `start/stop/info` | ActuCore `ik` 的 `control/joint` → `ControlSink` → `/kuavo_arm_traj` |
 | `leg` | `set`、`zero`、`move_joints`、`stop_move` | `/lb_leg_traj` |
 | `head` | `move_pos`、`zero`、`stop_move` | `/robot_head_motion_data`；停止残余速度用`/cmd_head_vel` |
 | `controlled_spatial` | 建图、保存、打点、载图、按坐标/语义点导航、`stop_nav` | 原生 Leju 导航服务 + JaTen 地图 API |
@@ -316,6 +317,8 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | `model` | resource 读取 | 本地 `resource/kuavo5w_model.urdf` 参考骨架；离线可读 |
 
 `base_servo` 是轮式底盘连续伺服卡。在画布将 ActuCore navi 的 `control/velocity` 输出连接到它；Agent Core 在 start 传入 `input_topic`，并从返回值读取 `control_interface` 描述符。相机/深度连接对应传感器，里程计连接 `loco_state` 的 odom 流。
+
+`arm_servo` 是 14-DoF 双臂连续伺服卡（`motus.control/1` `joint_position`，弧度输入，采用原始 URDF 关节正方向，与 `arm.set` 对 1/4/7 轴取反的卡片方向约定不同）：在画布上将 `joints`（`sensor/skeleton`）连入 ActuCore `ik`，再将 `ik` 的 `control/joint` 连入 `arm_servo`；`arm_servo` 在 `/<ns>/arm_servo/urdf` 上以 `TRANSIENT_LOCAL` QoS 发布通过校验的实时双臂 URDF（`info()` 返回 `urdf_topic` 与 `urdf_published`）。支持 `dry_run`（只校验不发 ROS1）；非 `dry_run` 下须 `limits_verified=true`（实测关节限位校验通过）才允许发令。显式 `arm` 动作会抢占并暂停 `arm_servo` 流，待 `arm` 动作结束后须显式 `resume` 才能恢复接收。
 
 视觉导航接线：`camera_head → vop → navi`（检测结果）、`camera_depth → navi`（米制深度）、`loco_state` 的 `state/odom → navi`，最后 `navi → base_servo`。需要预览叠加时，也可将 `camera_head` 的图像直接连入 navi。**不要把底盘 camera_left/right 的检测框与头部 camera_depth 混用**；它们来自不同镜头，像素位置不对应。底盘RGB如需视觉深度，应从同一路RGB生成 visual_depth。头部相机可转动，当前 navi 不补偿头部姿态，因此导航前须让头部朝正前，导航期间保持不动。
 
@@ -591,7 +594,8 @@ python3 -c "import hashlib,rospy; print(hashlib.sha256(rospy.get_param('/humanoi
 | `controlled_spatial.navigate_*` | 厂商MoveToTarget → 原生路径规划/跟踪 → `nav_mpc_path_track` | BaseArm、底盘AUTO；上位机速度输出关闭 | 独占base；目标已确认且任务正常时可并行arm/head/leg；不与遥控器/其它底盘动作同时控制 |
 | `controlled_spatial.start_mapping` | 厂商Cartographer；遥控采图走G12 → 上位机MPC | 全身保持BaseArm；建图切换后确认底盘AUTO及上位机速度输出开启 | 建图转换期间占用base；采图时只选一个底盘输入，遥控器与自动速度流不要同时发令 |
 | `controlled_spatial.stop_mapping/load_map` | 厂商地图服务 | 只在底盘停稳后切换底盘MANUAL，结束恢复AUTO；不改全身BaseArm | 地图转换独占base；未确认的转换不能被新底盘运动覆盖 |
-| `arm` | `/kuavo_arm_traj` → 厂商全身控制器 | BaseArm；不修改底盘速度开关 | 独占arms，与base/head/leg独立 |
+| `arm` | `/kuavo_arm_traj` → 厂商全身控制器 | BaseArm；不修改底盘速度开关 | 独占arms，与base/head/leg独立；显式命令会暂停arm_servo |
+| `arm_servo` | ActuCore `ik` 关节流 → `ControlSink` → `/kuavo_arm_traj` | BaseArm；不修改底盘速度开关 | 独占arms，与base/head/leg独立；显式 `arm` 命令优先并暂停本流，结束后须 `resume` |
 | `head` | `/robot_head_motion_data` → 厂商头部控制 | BaseArm；不修改底盘速度开关 | 独占head，与base/arms/leg独立 |
 | `leg` | 下肢关节轨迹/躯干位姿 → 厂商MPC/WBC | BaseArm；不修改底盘速度开关 | 独占lower_body，包含腰；与base/arms/head独立 |
 | `speaker` | PCM流 → 底盘播放服务 → 扬声器 | 不参与运动模式 | 可与执行/传感器卡并行 |
@@ -754,7 +758,7 @@ SDK 对 effort 单位同时允许 N·m 或 A，因此默认 tau=null、单位未
 默认仅接受 child_frame_id 为 base_link/base_footprint 的 odom；真机名称不同时先核实 TF/发布器，再配置 `sensors.odom_body_frames`。
 不将未经定位和漂移核实的 pose 提升为标准导航位姿。
 
-未将 `currentMpcTarget`、`optimizedState_mrt` 等期望量当作传感器；尚未实现 `motus.control/1` 连续控制入口。
+未将 `currentMpcTarget`、`optimizedState_mrt` 等期望量当作传感器；`base_servo`（`twist`）与 `arm_servo`（`joint_position`）为当前已实现的 `motus.control/1` 连续控制入口。
 未因通用 SDK 列出相机、电池、手爪、语音或双足步态，就假定该台 5-W 安装并开放了这些功能。
 
 ## 构建和部署

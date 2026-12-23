@@ -463,7 +463,7 @@ class DriverContractTests(unittest.TestCase):
                 self.assertEqual(actions, set(schema['x-workbench']['actions']))
                 self.assertLessEqual(set(schema['x-action-params']), actions)
             else:
-                self.assertEqual(actions - ({"start", "stop", "info"} if name == "base_servo" else set()),
+                self.assertEqual(actions - ({"start", "stop", "info"} if name in ("base_servo", "arm_servo") else set()),
                                  set(schema["x-action-params"]))
             self.assertTrue(all(set(a["params"]) <= set(schema["properties"])
                                 for a in schema["x-action-params"].values()))
