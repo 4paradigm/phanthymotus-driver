@@ -88,6 +88,7 @@ class ExpressionContracts(unittest.TestCase):
             result = card.dispatch("info", {})
         self.assertEqual(result["state"], "error")
         self.assertFalse(result["request_sent"])
+        self.assertEqual(result["emotions"], EMOTIONS)
 
     def test_info_preserves_catalog_and_cannot_expose_media_actions(self):
         card = self.card()

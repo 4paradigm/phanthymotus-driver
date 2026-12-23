@@ -12,7 +12,7 @@ EFFECTS = {
     "on_hearing": {"emotion": "listening", "repeat": 1},
     "on_thinking": {"emotion": "thinking", "repeat": 0},
     "on_speaking": {"emotion": "speaking", "repeat": 0},
-    "on_error": {"emotion": "confused", "repeat": 1},
+    "on_error": {"emotion": "confused", "repeat": 0},
 }
 
 
@@ -76,6 +76,16 @@ class ScreenStatesTest(unittest.TestCase):
                 self.assertEqual(hook(f, "on_hearing")["state"], "skipped")
                 self.assertEqual(f.info()["showing"], state)
                 self.assertEqual(len(f.playbacks), 1)
+
+    def test_builtin_manual_face_protects_the_screen_for_ten_seconds(self):
+        f = self.fixture()
+        self.assertTrue(f.expression.dispatch("play", {"emotion": "happy"})["accepted"])
+        f.now += 9.9
+        self.assertEqual(hook(f, "on_thinking")["state"], "skipped")
+        f.now += .1
+        self.assertTrue(hook(f, "on_thinking")["accepted"])
+        self.assertEqual(len(f.playbacks), 2)
+        self.assert_emotion(f.playbacks[-1], "thinking", 0)
 
     def test_only_error_can_take_over_manual_hold(self):
         f = self.fixture()

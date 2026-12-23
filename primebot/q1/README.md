@@ -623,9 +623,9 @@ and uses a standing check, clip durations and a firmware watchdog. Q1 shares
 the screen lock with `expression`, defers events while it is busy and matches
 native speech traces to the current canvas session. A shared playback callback
 alone cannot handle those differences. Q1 has no heartbeat-based replay if the
-firmware replaces an animation. The [policy test](tests/test_screen_a3_contract.py)
-compares the shared hook names, busy states and timing constants with A3 when
-both drivers are present in the checkout.
+firmware replaces an animation. The [Q1 behavior tests](tests/test_screen_states.py)
+exercise priority, throttling, manual takeover, error recovery and timed
+handback with a simulated clock. They run from a Q1-only checkout.
 
 #### Selecting media
 
@@ -646,13 +646,13 @@ screen_media:
 - Choose one of `emotion` and `e_path` per enabled effect. A nonempty YAML
   selection overrides the preset for that event. The preset fills in empty
   entries, so leave `Q1_SCREEN_EFFECTS` unset to enable only selected events.
-- `repeat: 0` loops the animation and is required for `on_speaking`. For a
+- `repeat: 0` loops the animation and is required for `on_speaking` and
+  `on_error`. The error animation has its own three-second timer. For a
   finite effect, set `duration_s` to the measured seconds per play, greater
   than 0 and at most 3600. The card schedules a return to idle at the later of half the total
   duration and 0.3 s before its estimated end. For the example this is 2.1 s.
   Omit the duration when unknown. The driver then waits for a subsequent event
-  instead of guessing the end time. `on_error` uses its own timer regardless of
-  `repeat` or duration.
+  instead of guessing the end time.
 - Configure idle separately with `idle_e_path` to play a Q1-local MP4 once on
   release, or loop that MP4 with `idle_hold: true`. Startup plays no idle media.
 
@@ -692,7 +692,9 @@ The original `tts` card can be used without any changes.
 
 Stopping `screen_media` on the canvas leaves manual content in place and tries
 to release an automatic effect. A busy screen returns `state=stopping` while
-Core polls `info` for the result. The `x-stop` contract treats `unknown` and
+Core polls `info` for the result. Once stopping finishes, `info` keeps the stop
+outcome for Core and checks current service readiness when the screen is free.
+The `x-stop` contract treats `unknown` and
 `rejected` as unsuccessful releases. Driver shutdown also tries to release the
 effect but does not wait for an in-flight request. Check the screen and use
 `reset` after reconnecting if a loop remains.
@@ -765,8 +767,10 @@ selected by the SDK's direct wired link to `Q1_ROBOT_IP`. The default port is 15
 and `screen_media.image_port` to a free port. Host networking is already used by
 the Q1 deployment. The Compose service also exposes `Q1_SCREEN_IMAGE_HOST` and
 `Q1_SCREEN_IMAGE_PORT` (the nonempty environment values override YAML).
-Only generated PNG content is served, via unique URLs; the latest 16 images
-are retained in memory and cleared when the driver stops. The listener lasts
+Only generated PNGs are served. Anyone who can reach this port and obtains
+a live image URL can fetch it without authentication. Keep the listener on a
+trusted network and keep the URLs private. The latest 16 images are retained
+in memory and cleared when the driver stops. The listener lasts
 for the driver process's lifetime. Canvas stop leaves the displayed media and
 its temporary URL available to the firmware until the driver shuts down.
 The robot must be able to fetch this address. The loopback address is usable

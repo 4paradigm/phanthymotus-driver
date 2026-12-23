@@ -634,9 +634,13 @@ class SpeechFaceTest(unittest.TestCase):
             self.assertEqual(arbiter.showing, "on_speaking")
             self.assertEqual(len(f.playbacks), 1)
             requests = f.player._request.call_count
-            info = self.call_without_waiting(lambda: f.media.dispatch("info", {}))
+            with patch.object(f.player, "lock") as screen_lock:
+                info = self.call_without_waiting(lambda: f.media.dispatch("info", {}))
+                screen_lock.acquire.assert_not_called()
             self.assertEqual(info["state"], "stopping")
             self.assertIs(info["speech_stop_pending"], True)
+            self.assertIs(info["busy"], True)
+            self.assertIs(info["request_sent"], False)
             self.assertEqual(f.player._request.call_count, requests)
             self.assertEqual(self.call_without_waiting(lambda: f.media.dispatch("stop", {}))["state"], "stopping")
             self.assertEqual(self.call_without_waiting(lambda: f.start("new"))["state"], "skipped")
@@ -644,11 +648,12 @@ class SpeechFaceTest(unittest.TestCase):
             f.player.lock.release()
             stop_thread.join(2)
         f.wait_deferred()
+        f.player._request.assert_called_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
         info = f.media.dispatch("info", {})
         self.assertEqual(info["state"], "idle")
         self.assertIs(info["speech_stop_pending"], False)
         self.assertIs(info["speech_release"]["accepted"], True)
-        f.player._request.assert_called_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
+        f.player._request.assert_called_with("info", {}, reply_timeout=STOP_REPLY_TIMEOUT)
         f.run_timers()
         self.assertEqual(len(f.playbacks), 2)
         self.assert_emotion(f.playbacks[-1], "calm", 1)
@@ -701,6 +706,33 @@ class SpeechFaceTest(unittest.TestCase):
         self.assert_emotion(f.playbacks[-1], "calm", 1)
         self.assertEqual(f.media.dispatch("start", {})["state"], "ready")
         self.assertEqual(f.media.dispatch("info", {})["state"], "ready")
+
+    def test_stop_result_survives_live_info_changes_and_timeouts(self):
+        f = self.fixture()
+        f.start()
+        f.responses.append(REJECTED)
+        self.assertEqual(f.media.dispatch("stop", {})["state"], "rejected")
+        for readiness in (False, True, None):
+            query = dict(UNKNOWN) if readiness is None else {
+                "state": "ready" if readiness else "warming", "service_ready": readiness,
+                "service": "/fixture", "request_sent": False}
+            with patch.object(f.player, "_request", return_value=query) as request:
+                info = f.media.dispatch("info", {})
+                request.assert_called_once_with("info", {}, reply_timeout=STOP_REPLY_TIMEOUT)
+            self.assertEqual(info["state"], "rejected")
+            self.assertEqual(info["speech_release"], REJECTED)
+            self.assertIs(info["service_ready"], readiness)
+            self.assertFalse(info["request_sent"])
+            self.assertFalse(info["speech_effect"]["active"])
+
+    def test_start_after_driver_shutdown_returns_an_error_envelope(self):
+        f = self.fixture()
+        f.media.stop()
+        result = f.media.dispatch("start", {})
+        self.assertEqual(result["state"], "error")
+        self.assertIs(result["request_sent"], False)
+        self.assertIs(result["accepted"], False)
+        self.assertIsNone(result["playback_completed"])
 
     def test_stop_schema_declares_core_pending_and_failed_states(self):
         f = self.fixture()

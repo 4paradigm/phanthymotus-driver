@@ -35,7 +35,7 @@ class DeployContract(unittest.TestCase):
 
     def test_conversation_effects_are_opt_in_on_screen_media_only(self):
         import yaml
-        repeats = {"on_kws_wakeup": 1, "on_hearing": 1, "on_thinking": 0, "on_speaking": 0, "on_error": 1}
+        repeats = {"on_kws_wakeup": 1, "on_hearing": 1, "on_thinking": 0, "on_speaking": 0, "on_error": 0}
         disabled = {hook: {"emotion": "", "e_path": "", "repeat": count} for hook, count in repeats.items()}
         for fragment in ("config.yaml", "deploy/config.jetson.yaml"):
             with self.subTest(fragment=fragment):

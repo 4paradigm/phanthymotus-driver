@@ -41,7 +41,7 @@ class ScreenPlayerContracts(unittest.TestCase):
         config = {"effects": {"on_kws_wakeup": {"emotion": "happy"},
                               "on_hearing": {"e_path": "/opt/hear.mp4", "duration_s": 2.5, "repeat": 2},
                               "on_speaking": {"emotion": "cool"},
-                              "on_error": {"e_path": "/opt/error.mp4", "repeat": 4}}}
+                              "on_error": {"e_path": "/opt/error.mp4"}}}
         with patch.dict(os.environ, {"Q1_SCREEN_EFFECTS": "builtin"}, clear=True):
             effects, idle, durations = effect_requests(config)
         self.assertEqual(playback_spec(*effects["on_kws_wakeup"])["emotion_ids"], [3003])
@@ -51,6 +51,15 @@ class ScreenPlayerContracts(unittest.TestCase):
         self.assertEqual(playback_spec(*effects["on_error"])["loop_count"], 0)
         self.assertEqual(durations, {"on_hearing": 5.0})
         self.assertEqual(playback_spec(*idle)["emotion_ids"], [3001])
+
+    def test_error_loop_is_not_silently_overridden(self):
+        with patch.dict(os.environ, {}, clear=True):
+            for effect in ({"emotion": "confused"}, {"e_path": "/opt/error.mp4"}):
+                with self.subTest(effect=effect):
+                    with self.assertRaisesRegex(ValueError, "on_error.*repeat"):
+                        effect_requests({"effects": {"on_error": {**effect, "repeat": 1}}})
+                    bindings, _, _ = effect_requests({"effects": {"on_error": {**effect, "repeat": 0}}})
+                    self.assertEqual(playback_spec(*bindings["on_error"])["loop_count"], 0)
 
     def test_partial_binding_without_speech_and_invalid_effects(self):
         with patch.dict(os.environ, {}, clear=True):

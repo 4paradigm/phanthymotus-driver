@@ -57,7 +57,7 @@ BUILTIN_EFFECTS = {
     "on_hearing": ("listening", 1),
     "on_thinking": ("thinking", 0),
     "on_speaking": ("speaking", 0),
-    "on_error": ("confused", 1),
+    "on_error": ("confused", 0),
 }
 
 
@@ -90,8 +90,8 @@ def effect_requests(config):
         repeat = loop_count(repeat)
         if hook == "on_speaking" and repeat != 0:
             raise ValueError("说话表情 repeat 必须为 0（持续循环至语音结束）")
-        if hook == "on_error":
-            repeat = 0  # A3 holds the loop for three seconds, independent of repeat.
+        if hook == "on_error" and repeat != 0:
+            raise ValueError("on_error 的 repeat 必须为 0（循环播放，由三秒定时器结束）")
         binding = ("play_video", {"path": path, "loop_count": repeat}) if path else (
             "play_effect", {"emotion": emotion, "loop_count": repeat})
         playback_spec(*binding)
@@ -387,6 +387,14 @@ class ScreenPlayer:
             stop_info = self.speech_effect.stop_status() if stop_query else None
             if stop_info is not None:
                 result = {**stop_info, "request_sent": False}
+                if not stop_info["speech_stop_pending"]:
+                    # Core must still see a failed stop even if a different
+                    # caller has queried the service since the release.
+                    live = self._request("info", {}, reply_timeout=STOP_REPLY_TIMEOUT)
+                    result["service_ready"] = live.get("service_ready")
+                    for field in ("service", "native_speech_error"):
+                        if field in live:
+                            result[field] = live[field]
             elif prepare is not None and action == "play_video":
                 # Leave room in Core's 20 s workbench call for the 10 s preparation budget.
                 result = self._request(action, args, reply_timeout=CALL_TIMEOUT + 2)

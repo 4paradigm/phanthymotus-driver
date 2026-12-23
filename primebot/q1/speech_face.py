@@ -72,7 +72,8 @@ class SpeakingArbiter:
         # card in. Use the same lock as stop and event admission.
         with self._deferred_lock:
             if self.closed.is_set():
-                return {"state": "error", "request_sent": False}
+                return {"state": "error", "request_sent": False, "accepted": False,
+                        "playback_completed": None, "message": "屏幕驱动已关闭"}
             if self._stop_result is not None and self._stop_result["speech_stop_pending"]:
                 return dict(self._stop_result)
             self._stop_result = None

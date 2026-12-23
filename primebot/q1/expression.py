@@ -72,6 +72,6 @@ class ExpressionCard:
         if self.closed.is_set():
             return {"state": "error", "request_sent": False, "message": "表情驱动已关闭"}
         result = self.screen.submit(action, args, self.PREFIX)
-        if action == "info" and "service_ready" in result:
-            return {**result, "emotions": EMOTIONS}
+        if action == "info":
+            return {**result, "emotions": dict(EMOTIONS)}
         return result
