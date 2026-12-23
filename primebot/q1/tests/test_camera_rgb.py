@@ -49,6 +49,8 @@ class CameraLifecycleTest(unittest.TestCase):
             self.assertEqual(started["state"], "running")
             self.assertFalse(started["available"])
             self.assertEqual(card.dispatch("info", {})["state"], "starting")
+            declaration = parse(card.dispatch("info", {})["camera_info"][0])
+            self.assertEqual((declaration.width, declaration.height), (640, 464))
             card._clear_frame("capture interrupted")
             self.assertEqual(card.dispatch("info", {})["state"], "reconnecting")
 
