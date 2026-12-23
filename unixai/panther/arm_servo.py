@@ -24,6 +24,8 @@ JTC = tuple(f"{side}_arm_joint_trajectory_position_controller" for side in ARMS)
 OUTPUT_HZ = 50
 MAX_HZ = 30.0
 FEEDBACK_AGE_S = 0.3
+START_LIMIT_TOL_RAD = 0.12
+ARM_OVERSHOOT_TOL_RAD = 0.05
 GRIPPER_SPEED = 2.0
 
 
@@ -261,11 +263,16 @@ class ArmServoPlugin:
 
     def _measured_start(self, limits):
         joints, values, _ = self._feedback(self._sides, both_arms=True)
+        # Gravity can carry resting elbows past the stop. Bound the hold, not the sensor cache.
+        held = {}
         for name in ALL_JOINTS:
             lo, hi = limits[name]
-            if not lo <= joints[name] <= hi:
+            if not lo - START_LIMIT_TOL_RAD <= joints[name] <= hi + START_LIMIT_TOL_RAD:
                 raise ValueError(f"measured {name} outside URDF limits; cannot hold")
-        self._arms = [joints[name] for name in ALL_JOINTS]
+            held[name] = _clamp(joints[name], lo, hi)
+        self._arms = [held[name] for name in ALL_JOINTS]
+        for i, side in enumerate(self._sides):
+            values[i * 9:i * 9 + 8] = [held[name] for name in ARMS[side]]
         return values
 
     def _prepare_hardware(self, limits):
@@ -359,20 +366,18 @@ class ArmServoPlugin:
             deadline = received + self._rate["watchdog_ms"] / 1000
             if deadline <= time.monotonic():
                 raise ValueError("input expired in receiver queue")
-            # ControlSink clamps steps before checking limits. Reject raw URDF violations,
-            # but saturate small policy overshoots on the normalized gripper axes.
+            # Reject large excursions before ControlSink can mask them with a step clamp.
             d = self._sink.descriptor
             values = command.get("values") if isinstance(command, dict) else None
             if isinstance(values, (list, tuple)) and len(values) == d.dof:
                 command = {**command, "values": list(values)}
                 for i, name in enumerate(d.joint_names):
                     value = finite_number(values[i], name)
-                    is_gripper = i % 9 == 8
-                    lo, hi = (-.25, 1.25) if is_gripper else (d.lower[i], d.upper[i])
+                    tolerance = .25 if i % 9 == 8 else ARM_OVERSHOOT_TOL_RAD
+                    lo, hi = d.lower[i] - tolerance, d.upper[i] + tolerance
                     if not lo <= value <= hi:
                         raise ValueError(f"{name} outside [{lo}, {hi}]")
-                    if is_gripper:
-                        command["values"][i] = _clamp(value, 0., 1.)
+                    command["values"][i] = _clamp(value, d.lower[i], d.upper[i])
             outcome = self._sink.submit(command)
             self._last_command = {"verdict": outcome.verdict.value, "reason": outcome.reason}
             if outcome.applied:

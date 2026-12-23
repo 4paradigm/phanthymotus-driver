@@ -199,6 +199,38 @@ def test_unverified_limits_fail_closed_and_dry_run_change_requires_resume(rig):
 
 
 @pytest.mark.parametrize("side", ["right", "left", "both"])
+def test_resting_elbows_clip_hold_and_rebase_but_not_feedback(rig, side):
+    left, right = LEFT.copy(), RIGHT.copy()
+    left[4], right[4] = .04, .08
+    rig.feedback(left=left, right=right)
+    rig.start(side)
+    rig.card._publish_state()
+    measured = rig.dev._bridge.publish.call_args.args[1]["values"]
+    assert measured[4::9] == {"left": [.04], "right": [.08], "both": [.04, .08]}[side]
+
+    left[4] = right[4] = 0.
+    baseline = {"left": left + [.3], "right": right + [.4], "both": [*left, .3, *right, .4]}[side]
+    assert rig.card._arms == left + right
+    assert rig.card._sink._last_values == tuple(baseline)
+    assert rig.card._limiter.q == baseline
+    rig.send(baseline)
+    rig.tick()
+    assert rig.dev._dual_arm_pub.publish.call_args.args[0].data == left + right
+
+
+@pytest.mark.parametrize("bad_side", ["left", "right"])
+def test_large_elbow_offset_blocks_takeover_even_on_unselected_arm(rig, bad_side):
+    pose = (LEFT if bad_side == "left" else RIGHT).copy()
+    pose[4] = .20
+    rig.feedback(**{bad_side: pose})
+    rig.configure(side="right", dry_run=False)
+    result = rig.card.dispatch("start", {})
+    assert result["state"] == "error" and f"joint_{bad_side[0]}a4" in result["error"]
+    rig.dev._switch_controllers_exact.assert_not_called()
+    rig.dev._dual_arm_pub.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("side", ["right", "left", "both"])
 def test_measured_takeover_chunk_smoothing_and_gripper_rate(rig, side):
     rig.start(side)
     lane = 0 if side == "left" else 8
@@ -265,6 +297,31 @@ def test_invalid_gripper_rejects_entire_command(rig, raw):
     assert rig.card.info()["last_command"]["verdict"] == "rejected"
     assert rig.card._target is None
     rig.dev._dual_arm_pub.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("overshoot", [.03, .05])
+def test_policy_noise_clips_at_both_urdf_edges_without_changing_input(rig, overshoot):
+    rig.start("both")
+    values = [*LEFT, .3, *RIGHT, .4]
+    values[2], values[9 + 4] = -overshoot, overshoot  # la2 lower and ra4 upper are zero.
+    cmd = rig.send(values)
+    rig.tick()
+    assert rig.card.info()["last_command"]["verdict"] == "applied"
+    assert rig.card._target[2] == rig.card._target[9 + 4] == 0.
+    assert (cmd["values"][2], cmd["values"][9 + 4]) == (-overshoot, overshoot)
+
+
+@pytest.mark.parametrize("overshoot", [.0501, .10])
+def test_excessive_policy_overshoot_rejects_whole_frame(rig, overshoot):
+    rig.start()
+    values = RIGHT + [1.]
+    values[4] = overshoot
+    rig.send(values)
+    rig.tick()
+    assert rig.card.info()["last_command"]["verdict"] == "rejected"
+    assert rig.card._target is None
+    rig.dev._dual_arm_pub.publish.assert_not_called()
+    rig.dev._right_gripper_pub.publish.assert_not_called()
 
 
 def test_step_clamp_cannot_mask_raw_limit_and_old_observations(rig):

@@ -238,7 +238,10 @@ writes motors. Changing `dry_run` pauses an active session; only `resume`
 re-arms it. Hardware start/resume requires verified live ∩ bundled URDF limits,
 motion readiness, fresh feedback for all 16 arm joints and selected grippers,
 and active controllers. An unverified descriptor is for inspection only.
-The opposite arm holds the pose measured at each takeover, not zeros.
+At start/resume, a resting joint may measure up to 0.12 rad beyond a limit
+due to gravity. Larger offsets on either arm block takeover. The 16-axis hold
+(including the opposite arm), sink baseline and limiter start at the measured
+pose clipped to the URDF limits. `state/joint` still reports the measured pose.
 A live teleop takeover, an explicit arm move or a selected gripper command
 pauses the stream. Pause/stop restores any JTCs switched by this card; stop
 also tears down the input. No home motion is generated. Like teleop, MCP calls
@@ -248,10 +251,10 @@ Send timestamped commands with `obs_stamp_ms`, `stamp_ms`, `ttl_ms`, `source`
 and increasing `seq` (15 Hz nominal, 30 Hz max). `max_obs_age_ms` defaults to
 1500 (configurable 300–5000). TTL, observation expiry or 300 ms silence holds
 the last position with zero target velocity. Fresh commands can resume after a
-watchdog hold, not after explicit pause. Raw arm targets must respect URDF limits.
-Only gripper targets may overshoot: values in [-0.25, 1.25] are clipped to [0, 1]
-before `ControlSink`; larger excursions or non-finite values reject the entire
-command. The sink limits arm target changes to 30° per policy step. A separate
+watchdog hold, not after explicit pause. Before `ControlSink`, arm predictions
+up to 0.05 rad beyond either limit are clipped to the URDF range and gripper
+targets in [-0.25, 1.25] to [0, 1]. Larger excursions or non-finite values reject
+the entire frame. The sink limits arm target changes to 30° per policy step. A separate
 50 Hz tracker limits actual writes to 20°/s (at most the 30°/s arm ceiling)
 and 1.5 rad/s². Grippers slew at ≤2/s, with 0.02 deadband and ≥50 ms spacing.
 This is not collision protection or a hardware e-stop. Physical hold, controller
