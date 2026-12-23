@@ -257,8 +257,20 @@ def test_descriptor_matches_tianyi_urdf_links_joints_and_limits():
         assert jname in urdf_joints, f"{jname} missing from tianyi2_model.urdf"
         lim = urdf_joints[jname].find("limit")
         assert lim is not None
-        assert math.isclose(desc.lower[idx], float(lim.attrib["lower"]), abs_tol=2e-3)
-        assert math.isclose(desc.upper[idx], float(lim.attrib["upper"]), abs_tol=2e-3)
+        urdf_lo = float(lim.attrib["lower"])
+        urdf_hi = float(lim.attrib["upper"])
+        # Streaming limits must always stay within or tighter than the CAD URDF limits
+        assert desc.lower[idx] >= urdf_lo - 2e-3
+        assert desc.upper[idx] <= urdf_hi + 2e-3
+        if jname == "left_shoulder_roll_joint":
+            assert math.isclose(desc.lower[idx], math.radians(-2.0), abs_tol=1e-5)
+            assert math.isclose(desc.upper[idx], urdf_hi, abs_tol=2e-3)
+        elif jname == "right_shoulder_roll_joint":
+            assert math.isclose(desc.lower[idx], urdf_lo, abs_tol=2e-3)
+            assert math.isclose(desc.upper[idx], math.radians(2.0), abs_tol=1e-5)
+        else:
+            assert math.isclose(desc.lower[idx], urdf_lo, abs_tol=2e-3)
+            assert math.isclose(desc.upper[idx], urdf_hi, abs_tol=2e-3)
 
 
 def test_tool_schema_claims_arms_only_and_never_locks_hands():

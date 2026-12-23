@@ -89,11 +89,26 @@ RIGHT_TIP_LINK = "right_palm_link"
 _URDF_PATH = Path(__file__).resolve().parent / "resource" / "tianyi2_model.urdf"
 
 
+# Streaming safety envelope for shoulder roll inward adduction (measured on
+# Tianyi 2.0 10.100.129.72, 2026-12-23): although the CAD URDF allows -15 deg
+# inward on left_shoulder_roll_joint (+15 deg on right), with the arm down/forward
+# motor 12 physically stalls at -0.063 rad (-3.6 deg) and trips err=5 (motor_stall).
+# Clamping streaming inward roll to ±2.0 deg (±0.0349 rad) keeps encoder rest
+# readings (observed ±0.001 rad near 0) safely inside the envelope while preventing
+# IK/ControlSink from driving the upper arm into torso/stop interference.
+_LEFT_SHOULDER_ROLL_MIN_DEG = -2.0
+_RIGHT_SHOULDER_ROLL_MAX_DEG = 2.0
+
+
 def _arm_limits_rad() -> tuple[list[float], list[float]]:
-    """Single source of truth for joint limits (shared `device.py` deg tables -> rad, matching URDF)."""
+    """Streaming joint limits derived from `device.py` deg tables -> rad, tightened for physical safety."""
     lower, upper = [], []
-    for table in (LEFT_ARM_POSE_LIMITS_DEG, RIGHT_ARM_POSE_LIMITS_DEG):
-        for lo_deg, hi_deg in table:
+    for side_idx, table in enumerate((LEFT_ARM_POSE_LIMITS_DEG, RIGHT_ARM_POSE_LIMITS_DEG)):
+        for j_idx, (lo_deg, hi_deg) in enumerate(table):
+            if side_idx == 0 and j_idx == 1:
+                lo_deg = max(float(lo_deg), _LEFT_SHOULDER_ROLL_MIN_DEG)
+            elif side_idx == 1 and j_idx == 1:
+                hi_deg = min(float(hi_deg), _RIGHT_SHOULDER_ROLL_MAX_DEG)
             lower.append(round(math.radians(lo_deg), 6))
             upper.append(round(math.radians(hi_deg), 6))
     return lower, upper
