@@ -10,9 +10,12 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
-from common.vendor_runtime import DriverBundle, make_handler
+from common.vendor_runtime import DriverBundle, load_config, make_handler
 from rokae.helios import head
 from rokae.helios.head import HeliosHead, InexHeadSession
+
+
+TEST_CONFIG = {"state_url": "ws://inex.test:8888/ws"}
 
 
 def make_cert(root):
@@ -35,7 +38,7 @@ def configured_core(monkeypatch, core_cert):
 
 
 def enabled_driver(**kwargs):
-    driver = HeliosHead({}, **kwargs)
+    driver = HeliosHead(TEST_CONFIG, **kwargs)
     assert driver.dispatch("config", {"head_control": "enabled"})["motion_enabled"]
     return driver
 
@@ -163,7 +166,7 @@ def test_waypoint_timeout_prevents_later_motion_and_runs_cleanup(monkeypatch, ti
 
 
 def test_head_gesture_schema_requires_confirmation_only_for_motion():
-    schema = HeliosHead({}).get_tool()["inputSchema"]
+    schema = HeliosHead(TEST_CONFIG).get_tool()["inputSchema"]
     motion_actions = ["nod", "shake", "scan", "reset"]
     assert schema["x-is-dangerous"] is True
     confirmation = schema["properties"]["confirm_motion"]
@@ -181,7 +184,7 @@ def test_head_gesture_schema_requires_confirmation_only_for_motion():
 
 
 def test_head_gesture_displays_parameter_ranges_and_defaults():
-    fields = HeliosHead({}).get_tool()["inputSchema"]["properties"]
+    fields = HeliosHead(TEST_CONFIG).get_tool()["inputSchema"]["properties"]
     expected = {
         "cycles": "1–5",
         "speed": "0.25–25",
@@ -239,9 +242,32 @@ def test_head_gesture_rejects_unconfirmed_motion_before_creating_worker(monkeypa
     worker.assert_not_called()
 
 
+def test_head_uses_shared_state_url(monkeypatch):
+    monkeypatch.delenv("CONFIG_PATH", raising=False)
+    monkeypatch.delenv("HELIOS_STATE_URL", raising=False)
+    config = load_config(head.__file__)
+    assert HeliosHead(config).url == config["state_url"]
+
+    override = "wss://hmi.test:9443/ws"
+    monkeypatch.setenv("HELIOS_STATE_URL", override)
+    assert HeliosHead(config).url == override
+
+
+@pytest.mark.parametrize("source", ["config", "environment"])
+def test_head_rejects_invalid_state_url_at_startup(monkeypatch, source):
+    invalid = "ws://user:password@inex.test/ws"
+    monkeypatch.delenv("HELIOS_STATE_URL", raising=False)
+    config = dict(TEST_CONFIG)
+    if source == "environment":
+        monkeypatch.setenv("HELIOS_STATE_URL", invalid)
+    else:
+        config["state_url"] = invalid
+    with pytest.raises(ValueError, match="state_url"):
+        HeliosHead(config)
+
+
 def test_head_gesture_requires_explicit_enable_and_honors_saved_disable(monkeypatch, configured_core):
-    monkeypatch.delenv("HELIOS_HEAD_CONTROL_URL", raising=False)
-    driver = HeliosHead({})
+    driver = HeliosHead(TEST_CONFIG)
     # Core strips sensitive config values when exporting a solution.
     field = driver.get_tool()["configSchema"]["properties"]["head_control"]
     assert not field.get("x-sensitive")
@@ -572,7 +598,7 @@ def test_slow_power_reply_is_not_lost_during_heartbeat():
 def test_head_socket_execution_reports_terminal_state_and_releases(
     monkeypatch, caplog, configured_core, interrupt, power_case, release_error,
 ):
-    monkeypatch.delenv("HELIOS_HEAD_CONTROL_URL", raising=False)
+    monkeypatch.delenv("HELIOS_STATE_URL", raising=False)
     driver = enabled_driver()
     complete = capture_completion(monkeypatch)
     motions = []
@@ -702,7 +728,7 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
             return None
 
         async def ws_connect(self, url):
-            assert url == "ws://127.0.0.1:8888/ws"
+            assert url == TEST_CONFIG["state_url"]
             return Socket()
 
     monkeypatch.setattr(head.aiohttp, "ClientSession", Client)

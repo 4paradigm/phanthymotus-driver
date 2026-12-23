@@ -163,7 +163,7 @@ image='<Bot 构建的 Helios 镜像完整名称>'
 
 ## 头部动作
 
-`head_gesture` 的 **Head Control** 默认为 **Disabled**。现场确认允许上电和运动后，在卡片设置中选择 **Enabled** 并保存。每次运动仍需单独确认。卡片默认使用本机 iNex WebSocket `ws://127.0.0.1:8888/ws`。部署时也可显式设置 `HELIOS_HEAD_CONTROL_URL`，直接运行 Driver 时可设置 `config.yaml` 的 `head_control_url`。将卡片的 **Head Control** 设为 **Disabled** 会禁止新的头部动作并请求取消正在执行的动作。
+`head_gesture` 的 **Head Control** 默认为 **Disabled**。现场确认允许上电和运动后，在卡片设置中选择 **Enabled** 并保存。每次运动仍需单独确认。卡片启动时与示教、关节控制共用 iNex WebSocket 地址，优先读取 `HELIOS_STATE_URL`，未设置时使用 `config.yaml` 的 `state_url`。启用前请确认共享地址指向目标机器的 iNex HMI。将卡片的 **Head Control** 设为 **Disabled** 会禁止新的头部动作并请求取消正在执行的动作。
 
 头部动作与单臂示教、回放互斥，忙时直接拒绝请求。执行时，卡片申请空闲的 iNex 控制权，检查急停、位置控制模式、规划器状态及软限位。卡片在受理动作前按示教卡的规则加载 Core 的 HTTPS 证书，地址或证书配置无效时拒绝新动作，仍可取消。动作需要移动且头部未上电时，卡片向 iNex 请求为组 4 上电，等待头部上电反馈后开始动作。上电、移动和观察停留期间持续续约。控制权转移后终止后续指令，不抢回控制权；若已下发运动，卡片会报错提示尚未确认停止。动作结束后请求释放控制权，再查询 `session/status`。只有明确收到 `mine: false` 才确认已释放；无法确认时回报 `error`。释放控制权不会给头部下电。控制权由其他会话持有时，先由当前操作员释放。
 

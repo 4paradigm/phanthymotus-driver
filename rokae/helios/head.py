@@ -14,6 +14,7 @@ import aiohttp
 from common.logsafe import scrub
 from common.vendor_runtime import action_schema, tool
 from .arm_teach import core_tls_context
+from .feedback import validate_url
 from .inex_session import ESTOP, JOINT, PLAN, SYSTEM, TOPICS, InexRpcError, InexSocketSession
 
 
@@ -58,7 +59,6 @@ MCP_RESPONSE_TIMEOUT_SECONDS = 10.0
 POWER_ON_TIMEOUT_S = 30.0
 # Match TeachSession's 1 s stale-sample cutoff for this same iNex stream.
 FEEDBACK_MAX_AGE_S = 1.0
-LOCAL_HEAD_CONTROL_URL = "ws://127.0.0.1:8888/ws"
 DEFAULT_HEAD_CONTROL_ENABLED = False
 # Single-reader estimate. A 0.15 s interval plus one 0.1 s receive poll
 # leaves 0.15 s for normal jitter relative to the joint driver's 0.4 s beat.
@@ -394,8 +394,7 @@ class HeliosHead:
 
     def __init__(self, config, *, motion_gate=None):
         self.motion_gate = motion_gate
-        configured_url = os.environ.get("HELIOS_HEAD_CONTROL_URL") or config.get("head_control_url")
-        self.url = configured_url or LOCAL_HEAD_CONTROL_URL
+        self.url = validate_url(os.getenv("HELIOS_STATE_URL", config["state_url"]))
         self.motion_enabled = DEFAULT_HEAD_CONTROL_ENABLED
         self.lock = threading.Lock()
         self.cancelled = None
