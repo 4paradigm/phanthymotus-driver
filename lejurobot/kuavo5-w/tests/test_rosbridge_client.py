@@ -157,7 +157,16 @@ class RosbridgeClientTests(unittest.TestCase):
                 client._closed.set()
         with patch.object(module.websocket, 'WebSocketApp', App):
             client._run()
-        self.assertEqual(calls, [{'ping_interval': 10, 'ping_timeout': 5, 'skip_utf8_validation': True}])
+        import socket as _socket
+        self.assertEqual(
+            calls,
+            [{
+                'ping_interval': 10,
+                'ping_timeout': 5,
+                'skip_utf8_validation': True,
+                'sockopt': ((_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1),),
+            }],
+        )
 
     def test_actual_protocol_result_unblocks_service(self):
         thread, results, errors = self.call_async()

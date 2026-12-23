@@ -1650,12 +1650,19 @@ from it.
              "max_obs_age_ms": 300},
     "force_torque": [30.0, 30.0, 30.0, 5.0, 5.0, 5.0],   # or null — REQUIRED either way
     "urdf_ref": "mcp__<id>__model",
+    "urdf_topic": "/<ns>/arm_servo/urdf",                # optional latched TRANSIENT_LOCAL std_msgs/String topic
 }
 ```
 
 `force_torque` must be present **even as `null`**. `parse_descriptor` rejects a
 descriptor that omits it, because omitting it is how a robot ends up assumed to
 have a protection it does not have.
+
+`urdf_topic` is optional for `joint_position` servo cards: when present, the
+driver publishes the robot URDF once with `TRANSIENT_LOCAL + RELIABLE` QoS
+(`common.control.LatchedUrdfPublisher`) so downstream generic processors such
+as ActuCore `ik` can fetch the model directly over DDS without per-robot paths
+or an MCP round-trip.
 
 #### `groups` — 混合向量，以及 `advisory`
 
