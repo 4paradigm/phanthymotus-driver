@@ -593,7 +593,8 @@ class ArmControlTests(unittest.TestCase):
             ('raise up', {}, {'side': 'both', 'shoulder_pitch': 90.0}),
             ('out to the side', {}, {'side': 'both', 'shoulder_roll': -90.0}),
             ('lower to hanging', {'shoulder_pitch': 0.0}, {'side': 'both', 'shoulder_pitch': -90.0}),
-            ('bend elbow forward after twist', {'shoulder_yaw': -90.0}, {'side': 'both', 'elbow_roll': -90.0}),
+            ('bend elbow forward after twist', {'shoulder_roll': -7.5, 'shoulder_yaw': -90.0},
+             {'side': 'both', 'elbow_roll': -90.0}),
             ('leave the chassis sideways', {'lift': 0.0}, {'side': 'both', 'shoulder_roll': -90.0}),
         )
         for label, pose, target in cases:
@@ -638,6 +639,31 @@ class ArmControlTests(unittest.TestCase):
                 else:
                     self.assertLess(closest, MARGIN_M + 0.02, (elbow, yaw))
         self.assertEqual({True, False}, seen)
+
+    def test_repeated_small_moves_cannot_creep_past_the_margin(self):
+        model = parse_arm_urdf(self.urdf_text)[2]
+
+        def arms(elbow):
+            pose = self._pose(shoulder_pitch=-60.0, l_elbow_roll=elbow)
+            return {'left': [pose[n] for n in LEFT_ARM_JOINTS], 'right': [pose[n] for n in RIGHT_ARM_JOINTS]}
+
+        def closest(elbow):
+            return min(model.clearances(arms(elbow), 0.38).values())
+
+        elbow = 0.0
+        while elbow > -110.0:
+            try:
+                model.check_path(arms(elbow), arms(elbow - 0.5), 0.38)
+            except ValueError:
+                break
+            elbow -= 0.5
+        self.assertGreaterEqual(closest(elbow), MARGIN_M)
+        self.assertLess(closest(elbow - 0.5), MARGIN_M)
+        # Already inside the margin: only the way out is open.
+        inside = elbow - 1.0
+        with self.assertRaisesRegex(ValueError, 'already within 2 cm of right arm and would get closer'):
+            model.check_path(arms(inside), arms(inside - 0.5), 0.38)
+        model.check_path(arms(inside), arms(elbow + 10.0), 0.38)
 
     def test_home_unconfigured_rejected_preset_ignores_side_and_matches_gesture_timeout(self):
         card_none, worker_none, gate_none, _, _ = self._make_card(cfg={})

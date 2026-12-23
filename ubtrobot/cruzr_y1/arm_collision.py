@@ -148,23 +148,31 @@ class ArmCollisionModel:
     def check_path(self, start, goal, lift):
         """Raise ValueError if the straight joint path brings two parts closer than MARGIN_M.
 
-        A pair that already starts closer than that may move, but not get closer.
+        A pair that already starts closer than that must not end up closer, so repeated
+        small moves cannot creep in. On the way a pair may dip up to STEP_M below its start,
+        because hands resting by the chassis dip slightly before they swing clear.
         """
         first = self.clearances(start, lift)
-        allowed = {pair: min(MARGIN_M, distance - STEP_M) for pair, distance in first.items()}
+        at_goal = self.clearances(goal, lift)
+        goal_limits = {pair: min(MARGIN_M, distance - 1e-9) for pair, distance in first.items()}
+        limits = {pair: min(MARGIN_M, distance - STEP_M) for pair, distance in first.items()}
         travel = ARM_REACH_M * sum(abs(b - a) for side in start for a, b in zip(start[side], goal[side]))
         done, current = 0.0, first
         while travel and done < 1.0:
             # No distance can change faster than travel, so this step cannot skip a contact.
-            spare = min(current[pair] - allowed[pair] for pair in current)
+            spare = min(current[pair] - limits[pair] for pair in current)
             done = min(1.0, done + max(spare, STEP_M) / travel)
             current = self.clearances(
                 {side: [a + (b - a) * done for a, b in zip(start[side], goal[side])] for side in start}, lift)
+            if done >= 1.0:
+                current, limits = at_goal, goal_limits
             for pair, distance in current.items():
-                if distance < allowed[pair]:
-                    at_goal = self.clearances(goal, lift)
-                    goal_clear = all(at_goal[p] >= allowed[p] for p in allowed)
+                if distance < limits[pair]:
+                    goal_clear = all(at_goal[p] >= goal_limits[p] for p in goal_limits)
+                    problem = (
+                        f'is already within {MARGIN_M * 100:.0f} cm of {pair[1]} and would get closer'
+                        if first[pair] < MARGIN_M else f'would come closer than {MARGIN_M * 100:.0f} cm to {pair[1]}')
                     raise ValueError(
-                        f'self_collision: {pair[0]} would come closer than {MARGIN_M * 100:.0f} cm to '
-                        f'{pair[1]} at {done * 100:.0f}% of the way to the target; the target pose itself is '
+                        f'self_collision: {pair[0]} {problem} '
+                        f'at {done * 100:.0f}% of the way to the target; the target pose itself is '
                         + ('clear' if goal_clear else 'too close as well'))
