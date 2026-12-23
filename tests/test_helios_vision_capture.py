@@ -1,5 +1,5 @@
+from base64 import b64decode
 from contextlib import nullcontext
-from io import BytesIO
 import json
 from pathlib import Path
 import shutil
@@ -10,14 +10,35 @@ import threading
 import time
 from urllib.error import URLError
 
-from PIL import Image
 import pytest
 
 from common.vendor_runtime import DriverBundle
-from rokae.helios.camera_capture import SOURCES, CameraCapture, CameraSources
+from rokae.helios.camera_capture import SOURCES, CameraCapture, CameraSources, jpeg_dimensions
 from rokae.helios import vision_capture
 from rokae.helios.vision_capture import DATA_DIR, VisionCapture
 
+
+# Five solid 32x32 JPEGs (quality 75, 4:2:0) share the same header through SOS.
+# Keep the per-camera scan data and end markers separate to avoid duplicating the tables.
+JPEG_HEADER = b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIs"
+    "IxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIy"
+    "MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAgACADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAA"
+    "AAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAk"
+    "M2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKT"
+    "lJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QA"
+    "HwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdh"
+    "cRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hp"
+    "anN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk"
+    "5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwA="
+)
+CAMERA_FRAMES = {
+    "chest_rgb": JPEG_HEADER + bytes.fromhex("e2e8a28af993f710a28a2800a28a2800a28a2803ffd9"),  # red
+    "head_rgb": JPEG_HEADER + bytes.fromhex("f1ca28a2bf713cc0a28a2800a28a2800a28a2803ffd9"),  # blue
+    "head_front_fisheye": JPEG_HEADER + bytes.fromhex("e2a8a28af9a3e3c28a28a0028a28a0028a28a00fffd9"),  # green
+    "head_rear_left_fisheye": JPEG_HEADER + bytes.fromhex("f62a28a2bf0d3d30a28a2800a28a2800a28a2803ffd9"),  # yellow
+    "head_rear_right_fisheye": JPEG_HEADER + bytes.fromhex("f34a28a2be94fb00a28a2800a28a2800a28a2803ffd9"),  # purple
+}
 
 HAS_VIDEO_ENCODER = bool(shutil.which("gst-inspect-1.0")) and subprocess.run(
     ["gst-inspect-1.0", "x264enc"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -34,14 +55,11 @@ def channel_mount(monkeypatch):
 @pytest.fixture
 def camera_rig():
     workers = []
-    colors = dict(zip(SOURCES, ("red", "blue", "green", "yellow", "purple")))
 
     def factory(source, callback, fps):
         key = next(k for k, v in SOURCES.items() if v is source)
-        buffer = BytesIO()
-        Image.new("RGB", (32, 32), colors[key]).save(buffer, "JPEG")
         program = f"""import sys, time
-frame = bytes.fromhex('{buffer.getvalue().hex()}')
+frame = bytes.fromhex('{CAMERA_FRAMES[key].hex()}')
 while True:
     sys.stdout.buffer.write(frame)
     sys.stdout.buffer.flush()
@@ -111,13 +129,9 @@ def test_photo_without_preview_for_each_camera(camera, camera_rig, tmp_path, mon
     assert result["channel_reply_path"] == "/work/media/sample.jpg" and result["mime"] == "image/jpeg"
     assert [source for source, _ in workers] == [camera]
     assert workers[0][1].snapshot()["state"] == "idle"
-    with Image.open(result["path"]) as photo:
-        assert photo.format == "JPEG" and photo.size == (32, 32)
-        expected = {"chest_rgb": (255, 0, 0), "head_rgb": (0, 0, 255),
-                    "head_front_fisheye": (0, 128, 0), "head_rear_left_fisheye": (255, 255, 0),
-                    "head_rear_right_fisheye": (128, 0, 128)}
-        assert max(abs(a - b) for a, b in zip(photo.getpixel((0, 0)), expected[camera])) <= 3
     prior_photo = Path(result["path"]).read_bytes()
+    assert jpeg_dimensions(prior_photo) == (32, 32)
+    assert prior_photo == CAMERA_FRAMES[camera]
     assert card.dispatch("capture_image", args) == {
         "state": "error", "error": "File already exists: sample.jpg",
     }
