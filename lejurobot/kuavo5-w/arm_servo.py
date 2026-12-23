@@ -149,6 +149,7 @@ class ArmServo:
         self._subscription_generation = 0
         self._thread = None
         self._closed = threading.Event()
+        self._wakeup = threading.Event()
         self._latest = None
         self._paused = True
         self._topic = ''
@@ -378,11 +379,16 @@ class ArmServo:
             if (not self._paused and self._subscription is not None
                     and (generation is None or generation == self._subscription_generation)):
                 self._latest = command
+                self._wakeup.set()
 
     def _run(self):
         period = 1.0 / self._expected_hz
-        while not self._closed.wait(period):
+        while not self._closed.is_set():
+            self._wakeup.wait(period)
+            if self._closed.is_set():
+                break
             with self._lock:
+                self._wakeup.clear()
                 if self._paused or self._subscription is None:
                     continue
                 if self._epoch != self.bundle._stop_epoch:
@@ -487,10 +493,8 @@ class ArmServo:
         # Re-confirm runtime arm bounds remain verified (hard-limit enforcement itself lives in ControlSink).
         self.bundle.sensors.joint_bounds('arm')
 
-        # Re-validate live control state on every frame so external disable / mode drop stops streaming immediately.
-        self.bundle.state.require_motion((CARD_CONTROL_MODE,))
-
         if self._lease is None:
+            self.bundle.state.require_motion((CARD_CONTROL_MODE,))
             # Read measured pose BEFORE start_motion so a stale sensor read fails cleanly
             # instead of throwing inside _publish_motion_locked (which latches motion_send_uncertain).
             measured = self._measured_arm_rad()
@@ -558,6 +562,7 @@ class ArmServo:
 
     def close(self):
         self._closed.set()
+        self._wakeup.set()
         self.preempt()
         sub = None
         with self._lock:

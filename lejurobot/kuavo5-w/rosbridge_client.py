@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
 import time
 from uuid import uuid4
@@ -311,7 +312,12 @@ class RosbridgeClient:
                     return
                 self._ws = app
             try:
-                app.run_forever(ping_interval=10, ping_timeout=5, skip_utf8_validation=True)
+                app.run_forever(
+                    ping_interval=10,
+                    ping_timeout=5,
+                    skip_utf8_validation=True,
+                    sockopt=((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),),
+                )
             except Exception as exc:
                 self._on_error(app, exc)
             finally:

@@ -545,3 +545,23 @@ def test_hold_failure_during_preempt_propagates_and_marks_uncertain(monkeypatch)
         assert bundle.state.motion_blocked is True
     finally:
         servo.close()
+
+
+def test_event_driven_dispatch_preserves_50hz_stream(monkeypatch):
+    """50 Hz incoming frames wake _run immediately without beat-frequency frame drops."""
+    _String = _install_std_msgs(monkeypatch)
+    bundle = _FakeBundle(verified_bounds=True)
+    node = _FakeNode()
+    servo = ArmServo(bundle, node, config={'expected_hz': 50.0, 'dry_run': True})
+    try:
+        assert servo.dispatch('start', {'input_topic': '/actucore/ik/cmd'})['state'] == 'ready'
+        total = 25
+        for seq in range(1, total + 1):
+            node.subscriptions[0].cb(_String(json.dumps(_cmd([0.005 * seq] * 14, seq=seq))))
+            time.sleep(0.02)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and servo.info()['applied'] < total:
+            time.sleep(0.01)
+        assert servo.info()['applied'] == total
+    finally:
+        servo.close()
