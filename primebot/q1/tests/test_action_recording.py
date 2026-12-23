@@ -1079,6 +1079,24 @@ class ActionRecordingReplayMergeTests(unittest.TestCase):
             self.assertEqual(played["state"], "playing")
         self.assertEqual(self.vendor.writes.count("abort_capture"), 1)
 
+    def test_exit_capture_normalizes_failure_or_unknown_after_confirmed_abort(self):
+        for reply in (
+            {"error": "capture_too_short", "accepted": False},
+            {"state": "unknown", "error": "capture_link_unavailable", "accepted": False},
+        ):
+            with self.subTest(reply=reply):
+                self.vendor.writes.clear()
+                self.replay_link.responses["finish"] = reply
+                self.assertEqual(self.call("capture_replay", confirm=True)["state"], "capturing")
+                ended = self.call("finish_replay_capture")
+                self.assertEqual(ended["state"], "error")
+                self.assertEqual(ended["teaching"], "ended")
+                self.assertIs(ended["body_control_reserved"], False)
+                self.assertEqual(self.vendor.writes, ["record", "abort_capture"])
+                info = self.call("info")
+                self.assertEqual(info["state"], "ready")
+                self.assertIsNone(info["session"])
+
 
 if __name__ == "__main__":
     unittest.main()

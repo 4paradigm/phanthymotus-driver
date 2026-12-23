@@ -95,7 +95,10 @@ def _check_name_available(rows, name):
 
 def _guard(info, common, posture):
     """The preset card's standing guard, plus an idle motion player."""
-    PresetController._standing_guard(info, posture, modes=RECORDING_MODES)
+    PresetController._standing_guard(
+        info, posture, modes=RECORDING_MODES,
+        mode_error='当前模式不支持上肢示教录制；请先通过 switch_replay_mode(replay_mode="walk_run", confirm=true) 切回 BIPED_WALK_RUN 等站立模式',
+    )
     # The legs can be stationary while an upper-body preset still plays.
     if common[1]["player"] != 0:
         raise ValueError("A factory motion is still playing. No command was sent.")

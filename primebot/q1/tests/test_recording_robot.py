@@ -542,6 +542,21 @@ class RecordingLibraryTests(unittest.TestCase):
         self.assertEqual(channel.send.call_args_list[0].args[0][:2], ("abort_capture", None))
         robot._lock.release.assert_called_once_with()
 
+    def test_guard_rejects_custom_upper_with_teaching_specific_message(self):
+        info_msg = NS(current_action=NS(value=1014), action_desc="BIPED_CUSTOM_UPPER",
+                      status=NS(value=100), switch_ready=True, source="")
+        state_msg = NS(action_info=info_msg, is_moving=False, is_fallen=False,
+                       lift_state=NS(is_lifted=False), task_info=NS(task_id=0),
+                       motion_status=NS(player_state=NS(value=0), motion="", current_steps=0))
+        torso = NS(pose=NS(pose=NS(orientation=NS(w=1, x=0, y=0, z=0))))
+        common = (2.0, common_state(state_msg))
+        info = reconcile_action(action_info(info_msg), common, 2.2)
+        with self.assertRaises(ValueError) as ctx:
+            _guard(info, common, select_posture({TORSO_ORIENTATION: (2.0, torso)}, 2.2))
+        self.assertIn("switch_replay_mode", str(ctx.exception))
+        self.assertIn("BIPED_WALK_RUN", str(ctx.exception))
+        self.assertNotIn("站立互动／舞蹈", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

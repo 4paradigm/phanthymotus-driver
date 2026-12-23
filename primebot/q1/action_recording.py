@@ -355,7 +355,11 @@ class ActionRecordingCard:
             return self._capture_unknown(session, exit_reply)
         with self._lock:
             self._clear_session_locked(session)
-        return {**result, "teaching": "ended"}
+        outcome = {**result, "teaching": "ended", "body_control_reserved": False}
+        if outcome.get("state") in (None, "unknown", "capturing"):
+            outcome["state"] = "error"
+            outcome.setdefault("execution_confirmed", False)
+        return outcome
 
     def _list(self):
         try:

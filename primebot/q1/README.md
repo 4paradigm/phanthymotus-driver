@@ -552,7 +552,8 @@ transition, file import or robot-side save is performed.
 1. `action_recording.capture_replay` requires `confirm=true` (and
    `output_enabled=true`) because it locks `BODY`, starts Q1 factory upper-body
    teaching via `RecordMotion(RECORD_AREA_UPPER, RECORD_OP_START=1)` from steady
-   standing (keeping the legs steady while the arms can be guided freely), and
+   standing (`BIPED_WALK_RUN` etc. — **not** `BIPED_CUSTOM_UPPER`; keeping the
+   legs steady while the arms can be guided freely), and
    samples measured feedback locally for up to 30 s. Replay requires
    `/upper_body_joint_states` (ROS 2 `sensor_msgs/msg/JointState`) with both
    waist and all eight arm joints identified by name, equal name/position
@@ -560,6 +561,11 @@ transition, file import or robot-side save is performed.
    about 49 Hz. The dashboard joints card keeps its existing `Q1_JOINT_TOPIC`
    source. Verify the upper stream on each robot before commissioning. There is
    no HAL fallback.
+   **Required mode order:** `BIPED_WALK_RUN` (`walk_run`) →
+   `capture_replay(confirm=true)` → `finish_replay_capture` →
+   `switch_replay_mode(replay_mode="custom_upper", confirm=true)` →
+   `play_replay(confirm=true)`. `BIPED_CUSTOM_UPPER` is required only during
+   `play_replay`; switch back to `walk_run` before capturing again.
    `action_recording.finish_replay_capture` validates and saves named clips
    under `replay_storage_dir` (default `/opt/phanthy-motus/data/q1_replays`,
    mounted in `deploy/service.yml`) so they survive restarts, and keeps an
@@ -579,7 +585,8 @@ transition, file import or robot-side save is performed.
    and verify clock behaviour (local feedback age 0–200 ms, capture gaps at most 200 ms),
    exclusive command ownership, mode, stop behavior and
    the robot-specific motion envelope before enabling. An operator must keep
-   the robot in stable BIPED_CUSTOM_UPPER with no other controller publishing.
+   the robot in stable `BIPED_CUSTOM_UPPER` during `play_replay` (and switch
+   back to `BIPED_WALK_RUN` for `capture_replay`) with no other controller publishing.
    The experimental bounds below are software limits, not safety ratings.
    **Persistent output setting on the Orin.** The standard service mounts
    `/opt/phanthy-motus/data/q1_settings` read-only at `/etc/phanthy-motus/q1`.
@@ -731,7 +738,15 @@ Accordingly, slow-down spans `0.14–0.175 rad`, path-time hold engages at
 `tracking_hold_timeout` after `1000 ms`) and releases after two samples at
 or below `0.12 rad`. The `0.25 rad` hard tracking limit corresponds to at
 most `5.0 N·m` of static PD torque (`kp * err`), well below the `22.0 N·m`
-rated arm limit. The `100 ms` tick watchdog and `200 ms` feedback freshness
+rated arm limit. On Shanghai Q1 028 (`kp=20`), unlocked-waist replay measured
+static gravity sag on `waist_roll_joint` up to `0.1587–0.1602 rad` (the basis
+for exempting `waist_roll_joint` from global slowdown/hold); with waist-locked
+replay (`f2a8dfd`), measured `waist_roll_error_rad` dropped to `0.0027 rad`.
+Because `waist_roll_joint` has SDK limits of `±0.2618 rad` (`±0.3118 rad` with
+the `0.05 rad` live feedback margin), `WAIST_ROLL_TRACKING_LIMIT = 0.30 rad`
+serves as an independent cross-zero tracking abort for non-zero locked or
+offset targets, while `check_limits` continues to enforce the nominal joint
+limit boundary. The `100 ms` tick watchdog and `200 ms` feedback freshness
 gate absorb occasional single-thread container jitter and dropped packets
 while still halting promptly on loss of control or feedback. Validate
 tracking, stop and mode loss under supervision before considering merge.

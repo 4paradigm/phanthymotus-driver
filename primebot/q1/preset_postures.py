@@ -120,10 +120,11 @@ class PresetController:
             raise ValueError("运控报告倒地、被提起、移动中或对应状态未知，未发送动作")
 
     @classmethod
-    def _standing_guard(cls, info, posture, *, require_rpc=True, modes=STANDING_MODES):
+    def _standing_guard(cls, info, posture, *, require_rpc=True, modes=STANDING_MODES,
+                        mode_error="当前模式不支持站立互动／舞蹈，请先通过官方方式调整"):
         cls._stable(info, require_rpc=require_rpc)
         if info["value"] not in modes:
-            raise ValueError("当前模式不支持站立互动／舞蹈，请先通过官方方式调整")
+            raise ValueError(mode_error)
         if (posture.get("upright") is not True or posture.get("age_s") is None
                 or not 0 <= posture["age_s"] <= .5):
             raise ValueError("姿态数据缺失、过期或不满足直立条件")
