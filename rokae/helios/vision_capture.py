@@ -175,9 +175,10 @@ class _MediaSession:
             self.pending_manual_result = None
             if self.recording:
                 self.recording["finish"].set()
-        if self.slot.stop()["state"] == "stopping":
-            return _error("RECORD_STOPPING", "Recording is still stopping")
-        return archive.ok("idle")
+        # Cancellation has already taken effect even when the encoder thread
+        # needs longer than the short join window.  Report that state directly
+        # instead of turning a successful stop request into an error.
+        return self.slot.stop()
 
     def _release(self, camera, result):
         try:
@@ -259,7 +260,10 @@ class _MediaSession:
         result = self.files.result(path, "captured")
         result["camera"] = camera
         requested = time.monotonic()
-        capture = self.cameras.acquire(camera)
+        try:
+            capture = self.cameras.acquire(camera)
+        except Exception as exc:
+            return _error("CAPTURE_FAILED", str(exc) or type(exc).__name__)
         try:
             frame, _ = capture.frame_after(requested)
             temp = self.files.folder / ("." + uuid4().hex + ".jpg")
@@ -302,7 +306,10 @@ class _MediaSession:
             if self.recording:
                 return _error("RECORD_IN_PROGRESS", "A recording is already in progress")
         requested = time.monotonic()
-        capture = self.cameras.acquire(camera)
+        try:
+            capture = self.cameras.acquire(camera)
+        except Exception as exc:
+            return _error("CAPTURE_FAILED", str(exc) or type(exc).__name__)
         try:
             job = {"camera": camera, "capture": capture, "instance_id": args.get("instance_id", ""),
                    "first_frame": capture.frame_after(requested), "path": path, "duration": duration,
@@ -310,7 +317,10 @@ class _MediaSession:
             with self.control:
                 reply = self.slot.start(lambda session: self.record(job, session), duration_s=duration)
                 if not reply["ok"]:
-                    raise ValueError(reply["message"])
+                    # RecordingSlot carries the authoritative busy/error code.
+                    # Preserve it instead of remapping it to INVALID_ARGUMENT.
+                    self.cameras.release(camera)
+                    return {**reply, "error": reply.get("message", "Recording could not start")}
                 action_id = reply["action_id"]
                 job["id"] = action_id
                 self.pending_manual_result = None
@@ -319,9 +329,9 @@ class _MediaSession:
                     # Manual recordings return their result via stop_recording, without ACP.
                     self.slot.response_sent(action_id)
                     action_id = str(action_id)
-        except Exception:
+        except Exception as exc:
             self.cameras.release(camera)
-            raise
+            return _error("CAPTURE_FAILED", str(exc) or type(exc).__name__)
         return archive.ok("recording", action_id=action_id, camera=camera)
 
 
