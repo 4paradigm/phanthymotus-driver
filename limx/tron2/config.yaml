@@ -19,3 +19,12 @@ plugins:
   camera_left: {enabled: true}
   camera_right: {enabled: true}
   head_visual_follow: {enabled: true}
+  teach:
+    enabled: true
+    data_dir: /opt/phanthy-motus/data/tron2-teach
+    max_recording_s: 120
+    sample_ms: 50
+    poll_interval_seconds: 0.05
+    max_gap_ms: 500
+    drag_start_timeout_s: 15
+    drag_exit_timeout_s: 15

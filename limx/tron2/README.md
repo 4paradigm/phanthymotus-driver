@@ -16,6 +16,7 @@
 | `arm_control` | actuator | move自定义目标、reset复位并自动校验；ACP完成通知 | 无 |
 | `move_head` | actuator | 俯仰-60～45°（上正）、偏航-88～88°（自身左正）绝对目标；ACP确认到位 | 无 |
 | `head_visual_follow` | actuator | 平滑人物跟随；不跟随模式含暂停与头部复位；ACP会话跟踪 | 左侧输入 `/limx_tron2/camera/objects`（data/json） |
+| `teach` | actuator | 双臂14轴+头部2轴+双夹爪拖拽示教录制、本地轨迹管理与ServoJ限速回放；暂停/恢复/急停及ACP通知 | 无 |
 | `model` | resource | 随DACH/WF/SF构型选择官方URDF，供平台自动加载 | 无 |
 
 夹爪卡片说明见 [夹爪卡片使用说明](GRIPPER.md)。只填写side（left/right）、opening_mm（0至85mm）、speed、force；没有action/close/recover选项。驱动按底层值=毫米数×94/85名义换算，0mm闭合。非法输入在占用任务和发送前拒绝，两侧独立管理；合法指令仍保留未到位或断连保护。
@@ -293,3 +294,25 @@ vyaw采用现场提供的轮足标定关系：厂家z=1.5对应90deg/s，因此z
 本次转向标定结果中vendor_z_command为厂家原始z，commanded_vyaw_deg_s为卡片设定速度；不再把厂家z标为rad/s。该关系与此前45deg/s指令实测72.6deg/s的记录不一致，需在当前设备上重新实测确认，不宣称已完成物理精度验收。
 
 最新现场标定：旧映射下vyaw=22.5、duration=4实际约转360°，对应厂家z=1.5、平均90deg/s，因此当前改为z=vyaw/60，输入范围±90deg/s（厂家z仍为±1.5）。22.5deg/s改发z=0.375。该关系由单次总转角估算，包含起停过程，不宣称精确转角或稳态标定已经验证；不再采用此前z=vyaw/15关系。
+
+## 示教录制与回放（`teach`）
+
+对标越疆 `dobot/cra` 的 `teach` 卡片契约，面向 TRON2 DACH 上肢构型（左臂 7 轴 + 右臂 7 轴 + 头部 2 轴 + 可选左右双夹爪），复用底层 `RobotReader`、16 轴 `request_servoj`、`request_set_limx_2fclaw_cmd` 与 ACP 完成回调，不引入新增第三方依赖。
+
+| action | 参数与行为 |
+| --- | --- |
+| `info` | 纯只读说明与参数契约，不产生运动副作用 |
+| `list_trajectories` | 列出本地轨迹名称、录制时间、时长、点数与完整性（由新到旧） |
+| `start_trajectory` | `name`（1–80 可见字符，重名报错）、`include_gripper`（默认 `true`）、`confirm_move=true`；进入柔顺拖拽模式（`compliant_enable=true`）后回调 ACP 并后台采集；操作者手动退出拖拽、达到时长上限或发生故障时自动保存并主动发一条 ACP 通知 |
+| `stop_trajectory` | `confirm_move=true`；退出拖拽并确认 16 轴停稳后保存为 `recorded`；若已因外部退出拖拽自动完成，直接返回其结果 |
+| `delete_trajectory` | `name`、`confirm_move=true`；录制、回放或暂停占用期间禁止删除 |
+| `play` | `name`、`speed`（`0.25x`/`0.5x`/`1x`/`1.5x`/`2x`，默认 `0.5x`）、`approach_speed`（`slow`/`normal`/`fast`，默认 `slow`）、`pause_at_start`、`return_to_start`、`confirm_move=true`；强校验 `developer_mode` + 碰撞保护开启 + 非拖拽状态 + `motor=OK`，先平滑过渡到起点并验到位，再以 50 Hz ServoJ 同步回放 16 轴与双夹爪 |
+| `pause` | `confirm_move=true`；沿当前路径 0.5 秒线性减速到停并确认静止，保持占用 |
+| `resume` | `confirm_move=true`；确认停稳、安全就绪且 16 轴仍在暂停点 1° 内，沿路径 0.5 秒加速继续（被人挪动后须先 `stop_motion` 再重新 `play`） |
+| `stop_motion` | `confirm_move=true`；立即停止发帧或中止录制，等待停稳并释放占用 |
+
+### 存储、部署与安全边界
+
+- **本地持久化**：每条轨迹存放在 `<TRON2_TEACH_DATA_DIR>/<sha256(nfc_name)[:32]>/`（含 `manifest.json`、`raw.jsonl`、`samples.json` 与 SHA-256 校验和）。因 `deploy/service.yml` 启用了 `read_only: true`，已挂载可写卷 `${TRON2_TEACH_DATA_DIR:-/opt/phanthy-motus/data/tron2-teach}:/work/data/tron2-teach`。
+- **上肢双向互斥**：`teach` 与 `arm_control`、`pose`、`move_head`、`gripper`、`loco_servo_arm` 及 `head_visual_follow` 共享上肢互斥锁，录制/回放/暂停期间拒绝其他上肢运动插入。
+- **不虚报完成**：所有回放与停止均以新鲜静止关节反馈为准；遇到断连、反馈过期、跟踪误差超 8° 或厂商 `notify_servoj` 故障立即停止发帧并诚实回报错误。
