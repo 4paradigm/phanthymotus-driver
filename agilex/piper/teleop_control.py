@@ -7,6 +7,7 @@ motion permission gate, measured feedback freshness checks, and measured hold.
 from collections import deque
 import json
 import math
+import os
 from pathlib import Path
 import socket
 import threading
@@ -123,6 +124,23 @@ def _bounded_target(goal, previous, measured, low, high, step, lead):
     return min(upper, max(lower, round(goal * 1000))) / 1000
 
 
+def _coordinated_target(goal, previous, measured, bounds, step, lead):
+    """Use the tightest joint's remaining travel, including feedback lag."""
+    delta = np.asarray(goal) - previous
+    scale = 1.
+    for change, prev, actual, (low, high) in zip(delta, previous, measured, bounds):
+        if abs(prev - actual) > lead + 1e-8:
+            raise RuntimeError('Feedback outside the permitted teleop lead.')
+        if change:
+            room = min(high, actual + lead) - prev if change > 0 else prev - max(low, actual - lead)
+            scale = min(scale, max(0., min(step, room)) / abs(change))
+    target = tuple(
+        _bounded_target(prev + scale * change, prev, actual, low, high, step, lead)
+        for change, prev, actual, (low, high) in zip(delta, previous, measured, bounds)
+    )
+    return target, scale
+
+
 def _stalled_joint(watches, target, measured, now, threshold):
     """Track sustained error against the last submitted command, independently per axis."""
     for i, (goal, actual) in enumerate(zip(target, measured)):
@@ -176,6 +194,14 @@ def _cfg_bool(cfg, key, default=False):
     return value
 
 
+def teleop_side(cfg):
+    configured = cfg.get('deadman_side')
+    side = os.environ.get('PIPER_TELEOP_SIDE', configured if configured is not None else 'any')
+    if side not in ('any', 'left', 'right') or ('deadman_side' in cfg and side != configured):
+        raise ValueError('Invalid or conflicting PiPER teleop side')
+    return side
+
+
 class TeleopControl:
     def __init__(self, ros2, config, runtime=None, *, preview_base_top_m=None):
         self.ros = ros2
@@ -190,10 +216,8 @@ class TeleopControl:
         cfg = config.get('teleop_control') or {}
         if not isinstance(cfg, dict):
             raise ValueError('teleop_control config must be a mapping')
-        side = str(cfg.get('deadman_side', 'any')).strip().lower()
-        if side not in ('any', 'left', 'right'):
-            raise ValueError("deadman_side must be 'any', 'left', or 'right'")
-        self.deadman_side = side
+        self.deadman_side = teleop_side(cfg)
+        self.can_interface = config.get('can_interface', 'can0')
         self.tip_offset_z_m = _cfg_num(cfg, 'tip_offset_z_m', TIP_OFFSET_Z_M, 0.0, 0.30)
         self.lin_speed = _cfg_num(cfg, 'linear_speed_m_s', DEFAULT_LIN_SPEED, 0.01, MAX_LIN_SPEED)
         self.ang_speed = _cfg_num(cfg, 'angular_speed_rad_s', DEFAULT_ANG_SPEED, 0.05, MAX_ANG_SPEED)
@@ -325,6 +349,8 @@ class TeleopControl:
                       'PR #937 Cartesian gamepad teleoperation (dry-run by default; explicit arm for guarded CAN control).',
                       schema, topic_in=[{'format': 'data/teleop-gamepad'}])
         result['title'] = 'Teleop Control'
+        if self.deadman_side != 'any':
+            result['title'] += f' ({self.deadman_side})'
         return result
 
     def start(self):
@@ -344,7 +370,8 @@ class TeleopControl:
         from rclpy.qos import qos_profile_sensor_data
         from std_msgs.msg import String
 
-        node = Node('piper_gamepad_preview', context=self.ros.ctx_core)
+        suffix = '' if self.deadman_side == 'any' else '_' + self.deadman_side
+        node = Node('piper_gamepad_preview' + suffix, context=self.ros.ctx_core)
         try:
             node.create_subscription(String, topic, lambda msg: self._receive(node, msg.data),
                                      qos_profile_sensor_data)
@@ -494,8 +521,6 @@ class TeleopControl:
     def _hw_stream(self, driver, initial, checked_state, send_target):
         bounds = driver.joint_bounds_deg()
         lo_rad, hi_rad = _soft_bounds_rad(bounds, self.joint_margin_deg)
-        hard_lo = [lo for lo, _ in bounds]
-        hard_hi = [hi for _, hi in bounds]
         period = 1.0 / self.hardware_rate_hz
 
         with self.lock:
@@ -605,13 +630,9 @@ class TeleopControl:
                             lo_rad, hi_rad,
                             **self.workspace,
                         )
-                        # Scale the joint vector together before enforcing the SDK grid.
-                        delta = np.degrees(q_next) - last_target
-                        scale = max(1., np.max(np.abs(delta)) / self.max_hw_step_deg)
-                        q_deg = last_target + delta / scale
-                        clamped = tuple(
-                            _bounded_target(q, prev, m, low, high, self.max_hw_step_deg, self.max_lead_deg)
-                            for q, prev, m, low, high in zip(q_deg, last_target, measured.joints_deg, hard_lo, hard_hi)
+                        clamped, scale = _coordinated_target(
+                            np.degrees(q_next), last_target, measured.joints_deg, bounds,
+                            self.max_hw_step_deg, self.max_lead_deg,
                         )
                         # Rounding and per-axis lead/step clamps can change the Cartesian direction.
                         pos, rot, _ = self._kin.fk_and_jacobian(np.radians(clamped))
@@ -633,7 +654,9 @@ class TeleopControl:
                             pos, rot = before, before_rot
                             applied = (0.0,) * 6
                             tgt_pos, tgt_rot = self._target_pos.copy(), rot.copy()
-                        elif scale > 1 or any(abs(c - q) > 1e-3 for c, q in zip(clamped, q_deg)):
+                        elif scale < 1:
+                            # Ramp from the bounded request, not a velocity we could not submit.
+                            applied = tuple(float(v * scale) for v in applied)
                             tgt_rot = rot.copy()
                             if not any(slewed[:3]):
                                 tgt_pos = pos.copy()
@@ -769,18 +792,17 @@ class TeleopControl:
         self._hw_target_twist = (0.0,) * 6
         self.guards = []
         self.limited_joints = []
-        self._sync_target()
-        if reason == 'ps_stop':
+        if prev_state != reason:
+            self._sync_target()
+        if reason in FATAL_INPUT_STATES:
             self.boost_toggled = False
-        if reason in FATAL_INPUT_STATES or (reason == 'stale' and prev_state != 'stale'):
+        if prev_state != reason and (reason in FATAL_INPUT_STATES or reason == 'stale'):
             self._record_event(f'input_{reason}', self.input_error)
 
     def _deadman_held(self, frame):
-        if self.deadman_side == 'left':
-            return frame['deadman_left']
-        if self.deadman_side == 'right':
-            return frame['deadman_right']
-        return frame['deadman_left'] or frame['deadman_right']
+        if self.deadman_side == 'any':
+            return frame['deadman_left'] or frame['deadman_right']
+        return frame['deadman_' + self.deadman_side]
 
     def _receive(self, node, raw):
         with self.lock:
@@ -793,12 +815,29 @@ class TeleopControl:
                 frame = _validate(json.loads(raw), self.clock, now)
             except (ValueError, TypeError, OverflowError, RecursionError) as exc:
                 return self._block('invalid_input', error=exc)
+            # #937 emits disconnected heartbeats before the first device epoch.
+            # Never bind these placeholders or change a live session's owner.
+            curr_buttons = {k: b['pressed'] for k, b in frame['controls']['buttons'].items()}
+            if self.source is None:
+                if not frame['connected']:
+                    return self._block('disconnected')
+                if curr_buttons['ps']:
+                    return self._block('ps_stop')
+                if frame['active'] or frame['deadman_left'] or frame['deadman_right']:
+                    return self._block('release_required')
             source = tuple(frame[k] for k in ('instance_id', 'device_id', 'connection_epoch', 'space_epoch'))
-            if self.source is not None and source != self.source:
-                return self._block('source_changed')
             stamp = frame['received_monotonic_ns']
-            if frame['sequence'] <= self.seq or (self.stamp is not None and stamp <= self.stamp):
+            if self.source is not None and source != self.source:
+                if not (self._hw_state == 'disarmed' and self.input_state == 'disconnected'
+                        and source[:2] == self.source[:2] and source[3] == self.source[3]
+                        and source[2] > self.source[2] and stamp > self.stamp):
+                    return self._block('source_changed')
+                if not frame['connected'] or frame['active'] or any(curr_buttons.values()):
+                    return self._block('disconnected')
+            elif frame['sequence'] <= self.seq or (self.stamp is not None and stamp <= self.stamp):
                 return self._block('out_of_order')
+            if (frame['deadman_left'], frame['deadman_right']) != (curr_buttons['l1'], curr_buttons['r1']):
+                return self._block('invalid_input', error='Inconsistent gamepad deadman flags.')
             if self.stamp is not None and now - self.stamp > MAX_AGE:
                 self._block('stale')
             previous = self.stamp
@@ -806,13 +845,17 @@ class TeleopControl:
             self.input_error = None
             if not frame['connected']:
                 return self._block('disconnected')
-            curr_buttons = {k: b['pressed'] for k, b in frame['controls']['buttons'].items()}
             prev_buttons = self.prev_buttons
             self.prev_buttons = curr_buttons
             if curr_buttons['ps']:
                 return self._block('ps_stop')
             held = self._deadman_held(frame)
-            if self._hw_state == 'exiting_teaching' and (frame['active'] or curr_buttons['l1'] or curr_buttons['r1']):
+            if self.deadman_side != 'any':
+                # Both consumers require a released frame between arm selections.
+                if frame['deadman_right' if self.deadman_side == 'left' else 'deadman_left']:
+                    self.boost_toggled = False
+                    return self._block('release_required')
+            if self._hw_state == 'exiting_teaching' and (frame['active'] or held):
                 return self._block('release_required')
             if not held:
                 if self.input_state == 'preview':
@@ -947,6 +990,7 @@ class TeleopControl:
                 'hold_error': self._hw_hold_error,
                 'mode': 'cartesian',
                 'deadman_side': self.deadman_side,
+                'can_interface': self.can_interface if self.runtime is not None else None,
                 'input_topic': self.topic,
                 'age_ms': None if age is None else age / 1e6,
                 'boost_active': self.boost_active,

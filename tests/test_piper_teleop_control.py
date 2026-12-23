@@ -218,12 +218,64 @@ def test_clik_vertical_precision_and_position_priority_limit_yield(preview):
     assert pulled['simulated_pose_mm_deg'][0] < x_wall - 8.0
 
 
+def test_disconnected_start_does_not_pin_placeholder_epoch(preview):
+    bundle, feed, _ = preview
+    for _ in range(3):
+        assert feed(False, connected=False, connection_epoch=22)['input_state'] == 'disconnected'
+    assert feed(False, connection_epoch=23)['input_state'] == 'ready'
+    assert feed(True, connection_epoch=23)['input_state'] == 'preview'
+    assert feed(False, connected=False, connection_epoch=23)['input_state'] == 'disconnected'
+    assert feed(True, connection_epoch=24)['input_state'] != 'preview'
+    result = feed(False, connection_epoch=24, sequence=0)
+    assert result['input_state'] == 'ready'
+    assert feed(True, connection_epoch=24)['input_state'] == 'preview'
+    assert feed(False, connection_epoch=23)['input_state'] == 'source_changed'
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+def test_two_arm_routing_requires_release_between_sides(monkeypatch, side):
+    bundle, feed, _, _, _ = _make_preview(monkeypatch, {'deadman_side': side})
+    try:
+        def press(left, right):
+            return feed(left or right, {'ly': 1.0}, {'l1': left, 'r1': right})
+
+        assert press(False, False)['input_state'] == 'ready'
+        assert press(True, False)['input_state'] == ('preview' if side == 'left' else 'release_required')
+        assert press(True, True)['input_state'] == 'release_required'
+        assert press(False, True)['input_state'] == 'release_required'
+        assert press(False, False)['input_state'] == 'ready'
+        assert press(False, True)['input_state'] == ('preview' if side == 'right' else 'release_required')
+        assert press(True, False)['input_state'] == 'release_required'
+        assert feed(False, deadman_right=True)['input_state'] == 'invalid_input'
+    finally:
+        bundle.stop_all()
+
+
+def test_teleop_instance_registration(monkeypatch):
+    from agilex.piper import main
+
+    launch = Mock()
+    monkeypatch.setattr(main, 'run_driver', launch)
+    for side in ('left', 'right'):
+        config = dict(can_interface='can_' + side, ros_namespace='piper_' + side,
+                      name='PiPER', teleop_control={'enabled': True})
+        monkeypatch.setattr(main, 'load_config', Mock(return_value=config))
+        monkeypatch.setenv('PIPER_TELEOP_SIDE', side)
+        main.main()
+        assert launch.call_args.args[1] == 'agilex-piper-driver-' + side
+        assert launch.call_args.kwargs['config']['teleop_control']['deadman_side'] == side
+    monkeypatch.setenv('PIPER_TELEOP_SIDE', 'left')
+    with pytest.raises(ValueError, match='conflicting'):
+        main.main()
+
+
 def test_deadman_side_left_only(monkeypatch):
     bundle, feed, _, node, ros = _make_preview(monkeypatch, {'deadman_side': 'left'})
     try:
         assert feed(False)['input_state'] == 'ready'
         r1_only = feed(True, {'ly': 1.0}, {'l1': False, 'r1': True}, deadman_left=False, deadman_right=True)
-        assert r1_only['input_state'] == 'ready' and r1_only['twist'] == [0.0] * 6
+        assert r1_only['input_state'] == 'release_required' and r1_only['twist'] == [0.0] * 6
+        assert feed(False)['input_state'] == 'ready'
         assert feed(True, {'ly': 1.0}, {'l1': True, 'r1': False})['input_state'] == 'preview'
     finally:
         bundle.stop_all()
@@ -920,6 +972,64 @@ def test_hardware_bounded_lead_prevents_false_diverge_on_lagging_arm(monkeypatch
         disarmed = env.bundle.dispatch(pad.NAME, {'action': 'disarm'})
         assert disarmed['hardware_state'] == 'disarmed'
         assert disarmed['hold_submitted'] is True
+    finally:
+        env.cleanup()
+
+
+def test_lagged_xy_motion_does_not_alternate_between_clipping_and_path_stops(monkeypatch):
+    import numpy as np
+
+    env = _make_hw_env(monkeypatch, dict(hardware_rate_hz=20, max_hardware_step_deg=.6,
+                                        linear_speed_m_s=.05))
+    try:
+        start = env.sdk.raw = (18000, 16500, -45800, -52200, 26100, 47700)
+        targets = [start]
+
+        def tick(_):
+            env.sdk.raw = tuple(round(a + .25 * (b - a)) for a, b in zip(env.sdk.raw, targets[-1]))
+            if len(ticks) == 40:
+                env.card._hw_cancel.set()
+                return
+            ticks.append(targets[-1])
+            env.feed(True, {'lx': -1})
+
+        ticks = []
+        monkeypatch.setattr(env.sdk, 'JointCtrl', lambda *target: targets.append(target))
+        monkeypatch.setattr(env.card._hw_cancel, 'wait', tick)
+        env.feed(False)
+        env.feed(True, {'lx': -1})
+        env.feed(True, {'lx': -1})
+        env.card._hw_run()
+        assert len(ticks) == 40
+        tips = np.array([env.card._kin.fk_and_jacobian(np.radians(np.array(q) / 1000))[0] for q in ticks])
+        assert np.all(np.diff(tips[:, 1]) > 0)
+        assert np.max(np.linalg.norm((tips - tips[0])[:, [0, 2]], axis=1)) <= .0005
+    finally:
+        env.cleanup()
+
+
+def test_feedback_lead_scales_all_joints_together():
+    bounds = [(-90, 90)] * 6
+    q, scale = pad._coordinated_target([1, -2, 0, 1, 0, 0], [0]*6, [-1.4, 0, 0, 0, 0, 0],
+                                       bounds, .6, 1.5)
+    assert scale == pytest.approx(.1)
+    assert q == (.1, -.2, 0, .1, 0, 0)
+    with pytest.raises(RuntimeError, match='lead'):
+        pad._coordinated_target([1]*6, [0]*6, [2]*6, bounds, .6, 1.5)
+
+
+def test_epoch_change_during_hardware_control_cannot_rebind(monkeypatch):
+    env = _make_hw_env(monkeypatch)
+    try:
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, dict(action='arm', workspace_clear=True, take_control=True))
+        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        env.feed(True, {'ly': 1.0})
+        _wait_info(env, lambda s: s['applied_frames'] >= 2)
+        env.feed(False, connection_epoch=2)
+        end = _wait_info(env, lambda s: s['hardware_state'] == 'disarmed')
+        assert end['hardware_reason'] == 'source_changed' and end['hold_submitted']
+        assert env.feed(True, connection_epoch=2)['input_state'] == 'source_changed'
     finally:
         env.cleanup()
 

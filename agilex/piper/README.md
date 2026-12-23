@@ -15,6 +15,29 @@ default; set `0.0` for the Joint 6 flange):
 - `Circle` / `Square` / `Cross`: open / close / toggle gripper; `Triangle`: toggle boost
 - `PS`: request a software stop (`ps_stop`); not a physical emergency stop.
 
+The first disconnected heartbeat does not select a device. After a disconnect,
+a disarmed preview accepts a newer connection epoch from the same device,
+instance and space only with buttons released. A source change during hardware
+control ends the session. Stop and start to bind another device; reconnecting
+does not restore motion permission or arm the session automatically.
+
+**Two arms, one gamepad (alternating selection only).** Run one stock entry
+point per arm with separate `CONFIG_PATH` files, CAN interfaces, MCP ports,
+ROS namespaces and data directories. Enable teleop explicitly on both. Set
+`PIPER_TELEOP_SIDE=left` on one and `right` on the other, or use the
+matching YAML `teleop_control.deadman_side` values. Conflicting settings
+fail startup. The standard entry point suffixes the registration ID by side.
+A custom launcher calling `run_driver` directly must set distinct IDs and
+set the side in YAML or the environment. Verify physical left/right ownership independently:
+CAN names do not imply a side. Never share the source with an `any` instance.
+
+Connect the same gamepad topic to both cards. L1 selects left, R1 right.
+Pressing both suppresses both requests; release both before switching sides.
+Each instance needs its own authorization and checks. These are independent
+consumers, not a synchronized stop or collision interlock. Confirm standstill
+before switching and use only separately safeguarded, non-overlapping work
+areas. Do not use for coordinated motion or shared loads.
+
 If teaching is stopped but still owns the arm, use the separate manual
 `teleop_control.exit_teaching_and_hold` action before arming. Both physical
 confirmations and deployment motion permission are required. It does not home,
@@ -72,7 +95,8 @@ The solver projects predicted boundary crossings, retries a translation-error
 rejection once at half rate, and checks modeled tip margins after IK and after
 hardware command rounding. Preview and hardware share the direction and
 0.5 mm modeled cross-track checks regardless of the reach sphere. Hardware scales
-the joint step as a vector before checking individual lead limits and rounding.
+the entire step to the tightest joint step or feedback lead allowance before
+per-axis SDK rounding checks. The next slew starts from the scaled request.
 A rejected translation reports `path_guard`; this is not a guarantee of physical
 TCP accuracy. An already negative workspace margin may not get worse.
 These are discrete target checks only: no swept-volume, other-arm, cable,

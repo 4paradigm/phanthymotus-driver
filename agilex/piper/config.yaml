@@ -6,6 +6,8 @@ data_dir: /opt/phanthy-motus/data/piper
 async_actions: true
 teleop_control:
   enabled: false  # Opt-in gamepad teleop (dry-run by default; explicit arm required for CAN motion).
+  # For paired deployments select one side per instance via PIPER_TELEOP_SIDE
+  # or deadman_side: left / right. Default any is for a single arm only.
   # Body constraint: joint_margin_deg defaults to 2 degrees inside SDK/deployment limits.
   # Installation-specific tip guards, metres in base frame. Verify for each station.
   # workspace:
