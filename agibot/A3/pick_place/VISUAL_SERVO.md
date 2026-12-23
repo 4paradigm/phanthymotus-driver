@@ -42,3 +42,29 @@ vision.json 须提供 topics（键 chest_front_d457_rgb、chest_front_d457_depth
 新增 servo_live_prepare / servo_live_step / servo_live_status / servo_live_cancel。前两项要求显式 confirm=SOFT_OBJECT_SUPERVISED，且卡片配置 hardware_execution_enabled 和 visual_servo_execution_enabled 都为 true。默认缺少开关时拒绝。prepare 需要已检查的右臂 sample scene、最新五组完整关节历史。step 要求同一图像时间的关节配对和当前小于 200 ms 的完整关节反馈，重算 IK/碰撞并发送现有 arm_control.send，duration_ms=200。错误和取消对本会话曾发送的 arm stream 调用 arm_control.stop，并区分 software_stop_confirmed 与 physical_stop_confirmed。会话锁阻止本卡其他计划操作。只做右臂接近，不闭手。
 
 该适配已经用替代卡片完成离线测试，未连接机器人。当前 upstream 的 JointRepeatChannel 每次 send 会替换上次发送并重新取得锁，可能出现发送间隙和窗口后阻尼，尚不具备持续保持的实机验收。真实周期、软件停止确认、MDU 控制权和急停联锁仍需测试；不能启用自动连续抓取。PR939/944 尚未集成。测试过程中未更改机器人当前配置，也未构建新镜像；50cafb9 不含本轮新增接口。
+
+
+## 画布视觉输入与目标配置
+
+抓取卡片使用与 VOP 一致的 `topic_in`、`configSchema`、`start` 和 `info` 协议。
+控制台在启动时将连接来源传为 `input_topics`，卡片通过驱动已有的 core ROS 节点订阅。
+连接方式如下。
+
+- RGB 相机输出 `image/jpeg`，连接 VOP 和抓取卡片的 RGB 输入。
+- VOP 输出 `data/json`，连接抓取卡片的 VOP 输入。消息沿用 VOP 的 `image_stamp`、`timestamp`、`objects` 和像素 `bbox`。
+- 深度相机输出 `image/depth-zlib`，连接抓取卡片的深度输入。
+
+三个来源都必须接入。默认按 A3 话题的 `/objects`、`_rgb`、`_depth` 后缀识别角色，与连线顺序无关。
+其他命名可在卡片设置指定 VOP、RGB 和深度话题。卡片拒绝缺失、重复或无法识别的来源。
+
+卡片设置中的 `target_label` 填 VOP 类别名称，例如 `cup`。可选 `target_id` 用于同类目标消歧。
+`place_id`、`profile_json` 和 `provenance_json` 沿用已有抓取 profile 与 RGB-D 配准来源结构。
+修改话题后重新启动项目使订阅生效。修改目标后清除旧的视觉反馈。
+运行时也可通过 `configure_target` 修改目标，其他卡片或 Skill 通过 MCP 调用 `target_info` 读取。
+
+`info` 返回真实绑定的 `topic_in`、接收计数和 `vision_error`，`stream_status` 返回时间匹配后的视觉目标反馈。
+启动订阅和改变目标均不会发送运动指令。配置缺失、配准校验失败或时间匹配失败时，错误由状态接口返回。
+标定和配准仍使用已有几何校验。端口协议对齐不能替代现场几何参数的有效性验证。
+
+离线测试通过模拟 core ROS 订阅，注入按相机及 VOP 源码构造的消息，覆盖配置、三路输入、目标几何结果、停止释放订阅和旧回调隔离。
+机械臂及手部执行继续使用驱动内部现有卡片实例的 dispatch 接口。

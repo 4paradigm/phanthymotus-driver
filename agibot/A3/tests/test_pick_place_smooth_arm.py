@@ -20,7 +20,9 @@ class StagedTests(unittest.TestCase):
             self.calls.append((action,deepcopy(args)))
             if action == "stop":
                 return {"state":"idle"}
-            self.q = dict(zip(ARM_NAMES,args["left"]+args["right"]))
+            for side in ("left", "right"):
+                if side in args:
+                    self.q.update(zip((n for n in ARM_NAMES if n.startswith(side + "_")), args[side]))
             return {"state":"published"}
         self.arm = SimpleNamespace(dispatch=dispatch)
         def wait(seconds):
@@ -28,7 +30,7 @@ class StagedTests(unittest.TestCase):
             return self.cancel.is_set()
         self.output = StagedArmOutput(self.arm,lambda:dict(self.q),cancelled=self.cancel,
                                       clock=lambda:self.now,wait=wait)
-        self.args={"left":[0.]*7,"right":[.05]+[0.]*6,"duration_ms":200}
+        self.args={"right":[.05]+[0.]*6,"duration_ms":200}
 
     def test_small_move_sends_one_target_and_left_stays_fixed(self):
         result=self.output.dispatch("send",self.args)
@@ -37,15 +39,30 @@ class StagedTests(unittest.TestCase):
         previous=0.
         for action,args in self.calls:
             self.assertEqual(action,"send")
-            self.assertEqual(args["left"],[0.]*7)
+            self.assertNotIn("left",args)
             self.assertLessEqual(abs(args["right"][0]-previous),.100001)
             previous=args["right"][0]
         self.assertAlmostEqual(previous,.05)
         self.assertEqual(self.output.status()["completed_stages"],len(self.calls))
 
+    def test_left_move_sends_only_left_target(self):
+        self.output.dispatch("send", {"left": [.05] + [0.] * 6, "duration_ms": 200})
+        self.assertIn("left", self.calls[0][1])
+        self.assertNotIn("right", self.calls[0][1])
+
+    def test_preview_selects_both_arm_sides(self):
+        from agibot.A3.pick_place.arm_test import ArmCardProbe
+        packet = {"header": {"stamp": {"sec": 100, "nanosec": 0}},
+                  "name": list(ARM_NAMES), "position": [0.] * 14}
+        probe = ArmCardProbe(self.arm, lambda: packet, {}, clock=lambda: 100.)
+        for side in ("left", "right"):
+            result = probe.preview(side + "_elbow_joint", .05, 200)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(set(result["command"]), {side, "duration_ms"})
+
     def test_feedback_error_blocks_later_goals(self):
         def wait(seconds):
-            self.q["left_elbow_joint"] += .04
+            self.q["right_elbow_joint"] += .04
             return False
         self.output.wait=wait
         with self.assertRaisesRegex(ValueError,"TRACKING_ERROR"):

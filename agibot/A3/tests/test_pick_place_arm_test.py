@@ -30,18 +30,27 @@ class ProbeTests(unittest.TestCase):
         result=card.dispatch("arm_test_preview",{"test_joint":"right_elbow_joint","delta_rad":.005})
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["target_rad"]["right_elbow_joint"], .005)
-        self.assertEqual(result["command"]["left"], [0.]*7)
+        self.assertNotIn("left", result["command"])
         self.assertFalse(result["motion_ready"])
         self.assertEqual(self.arm.calls, [])
         self.assertIn("arm_test_preview",card.get_tool()["inputSchema"]["properties"]["action"]["enum"])
 
     def test_preview_rejects_invalid_or_stale_target_without_dispatch(self):
-        for kwargs in ({"delta":.005}, {"joint":"left_elbow_joint","delta":.005},
+        for kwargs in ({"delta":.005}, {"joint":"head_yaw_joint","delta":.005},
                        {"joint":"right_elbow_joint","delta":float('nan')}, {"duration_ms":True}):
             self.assertFalse(self.probe.preview(**kwargs)["ok"])
         self.now=101.
         self.assertEqual(self.probe.preview()["code"],"ARM_FEEDBACK_STALE")
         self.assertEqual(self.arm.calls, [])
+
+    def test_target_configuration_exposed_to_other_callers(self):
+        card = PickPlacePlugin()
+        self.assertEqual(card.dispatch("configure_target", {"target_label": " "})["code"], "TARGET_LABEL_REQUIRED")
+        self.assertTrue(card.dispatch("configure_target", {"target_label": " cup ", "target_id": "7"})["ok"])
+        self.assertEqual(card.dispatch("target_info", {})["target"], {"target_label": "cup", "target_id": "7"})
+        schema = card.get_tool()["inputSchema"]
+        self.assertIn("target_info", schema["properties"]["action"]["enum"])
+        self.assertIn("target_label", schema["x-action-params"]["configure_target"]["params"])
 
     def test_live_send_rebuilds_target_after_preview(self):
         self.probe.preview("right_elbow_joint",.005)

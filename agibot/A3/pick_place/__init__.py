@@ -49,13 +49,21 @@ class PickPlacePlugin:
         self.servo_composed = None
         self.live_arm_servo = None
         self.arm_test = None
+        self.target_config = None
+        self.vision_config = {}
+        from .canvas_vision import CanvasVision
+        self.canvas_vision = CanvasVision(self)
 
     def get_tool(self):
         actions = {
+            "start": ([], "Subscribe to the connected RGB, depth and VOP streams"),
+            "stop": ([], "Stop observation subscriptions and owned execution"),
+            "info": ([], "Report actual connected visual streams and target configuration"),
+            "config": ([], "Apply webpage target and visual input configuration"),
             "offline": (["operation"], "Recommended checked offline flow: prepare/step/status/cancel/reset; virtual time only"),
-            "arm_test_preview": ([], "Read-only current pose or optional right-joint delta preview; no commands"),
+            "arm_test_preview": ([], "Read-only current pose or optional arm-joint delta preview; no commands"),
             "arm_test_hold": (["confirm"], "Supervised 200 ms current-pose send; physical motion interface"),
-            "arm_test_move": (["confirm", "test_joint", "delta_rad"], "Supervised bounded right joint increment, max 0.1 rad"),
+            "arm_test_move": (["confirm", "test_joint", "delta_rad"], "Supervised bounded arm joint increment, max 0.1 rad"),
             "arm_test_smooth": (["confirm", "test_joint", "delta_rad"], "Single joint target through arm_control with feedback check; hardware action"),
             "arm_test_status": ([], "Read empty-hand test receipt; not physical completion"),
             "arm_test_stop": ([], "Stop the stream owned by this card"),
@@ -64,9 +72,11 @@ class PickPlacePlugin:
             "servo_live_step": (["confirm"], "Send one bounded checked arm target; physical motion"),
             "servo_live_status": ([], "Read real arm adapter status"),
             "servo_live_cancel": ([], "Stop the owned arm_control stream"),
+            "configure_target": (["target_label"], "Configure the target category and optional target identifier"),
+            "target_info": ([], "Read the configured target category and visual dependencies"),
             "inspect": ([], "Offline capability and startup identifier; no motion"),
             "stream_frame": (["frame"], "Store a timestamped chest RGB or depth frame; no motion"),
-            "stream_observe": (["vop", "provenance", "profile", "target_label", "place_id"],
+            "stream_observe": (["vop", "provenance", "profile", "place_id"],
                                "Match VOP image_stamp to buffered RGB-D and return visual feedback"),
             "stream_status": ([], "Read current visual feedback and buffer sizes"),
             "stream_reset": ([], "Clear visual feedback and historical frames"),
@@ -97,8 +107,16 @@ class PickPlacePlugin:
         }
         properties = {k: {"type": "string", "minLength": 1}
                       for k in ("target_id", "target_label", "place_id", "plan_id", "request_id", "startup_id", "trajectory_id")}
+        properties["target_label"].update(title="待抓取目标类别", description="输入 VOP 输出中的类别名称，例如 cup")
+        properties["target_id"].update(title="目标标识（可选）", description="用于同类目标消歧；没有稳定标识时留空")
+        properties["input_topic"] = {"type": "string"}
+        properties["input_topics"] = {"type": "array", "items": {"type": "string"}}
+        properties["profile_json"] = {"type": "string", "title": "抓取标定与场景配置 JSON"}
+        properties["provenance_json"] = {"type": "string", "title": "RGB-D 配准来源 JSON"}
+        for key, title in (("vop_topic", "VOP 结果话题"), ("chest_front_d457_rgb_topic", "RGB 话题"), ("chest_front_d457_depth_topic", "深度话题")):
+            properties[key] = {"type": "string", "title": title}
         properties["test_duration_ms"] = {"type": "integer", "minimum": 100, "maximum": 1000, "default": 200}
-        properties["test_joint"] = {"type": "string", "enum": ["right_" + name + "_joint" for name in (
+        properties["test_joint"] = {"type": "string", "enum": [side + "_" + name + "_joint" for side in ("left", "right") for name in (
             "shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist_roll", "wrist_pitch", "wrist_yaw")]}
         properties["delta_rad"] = {"type": "number", "minimum": -.1, "maximum": .1}
         properties["confirm"] = {"type": "string", "enum": ["SOFT_OBJECT_SUPERVISED"],
@@ -118,19 +136,30 @@ class PickPlacePlugin:
         for action in ("arm_test_hold", "arm_test_move", "arm_test_smooth"):
             schema["x-action-params"][action]["params"].append("test_duration_ms")
         schema["x-action-params"]["arm_test_preview"]["params"] += ["test_joint", "delta_rad", "test_duration_ms"]
-        schema["x-action-params"]["stream_observe"]["params"].append("target_id")
+        schema["x-action-params"]["configure_target"]["params"].append("target_id")
+        schema["x-action-params"]["stream_observe"]["params"] += ["target_label", "target_id"]
         for preview_action in ("preview", "preview_cached"):
             schema["x-action-params"][preview_action]["params"] += ["target_id", "target_label"]
         schema["x-action-params"]["offline"].update(
             params=["operation", "sample_id", "side", "ticks", "target_label", "target_id"], required=["operation"],
         )
+        config_fields = ["target_label", "target_id", "place_id", "profile_json", "provenance_json",
+                         "vop_topic", "chest_front_d457_rgb_topic", "chest_front_d457_depth_topic"]
+        schema["x-action-params"]["config"]["params"] = config_fields
+        schema["x-action-params"]["start"]["params"] = ["input_topic", "input_topics"]
         schema["x-resource"] = ["arm_l", "arm_r", "hand_l", "hand_r"]
         schema["allOf"] = [{"if": {"properties": {"action": {"const": action}},
                                     "required": ["action"]}, "then": {"required": fields}}
                            for action, (fields, _) in actions.items() if fields]
-        return tool(self.PREFIX, "actuator",
-                    "A3 checked replay plus config-gated supervised soft-object execution; composes existing cards",
-                    schema)
+        definition = tool(self.PREFIX, "actuator",
+                    "A3 抓取。视觉依赖 RGB、配准深度及 VOP 识别结果；执行时调用 arm_control 与 hand_control。使用 configure_target 设置类别，通过 target_info 读取。",
+                    schema, topic_in=[
+                        {"format": "data/json", "desc": "VOP 目标检测结果", "port_id": "vop"},
+                        {"format": "image/jpeg", "desc": "RGB 源图像", "port_id": "rgb"},
+                        {"format": "image/depth-zlib", "desc": "深度源图像", "port_id": "depth"}])
+        definition["configSchema"] = {"type": "object", "properties": {
+            key: {**deepcopy(properties[key]), "scope": "instance"} for key in config_fields}}
+        return definition
 
     def start(self):
         with self.lock:
@@ -150,6 +179,7 @@ class PickPlacePlugin:
     def stop(self):
         with self.lock:
             self.closed = True
+            self.canvas_vision.close()
             if self.arm_test is not None:
                 self.arm_test.stop()
             if self.live_arm_servo is not None:
@@ -185,9 +215,36 @@ class PickPlacePlugin:
 
     def _dispatch(self, action, args):
         with self.lock:
+            if action == "config":
+                if self.task and self.task.get("state") in ("executing", "simulating"):
+                    return {"ok": False, "code": "BUSY"}
+                candidate = deepcopy(self.vision_config)
+                for key in ("place_id", "vop_topic", "chest_front_d457_rgb_topic", "chest_front_d457_depth_topic"):
+                    if key in args:
+                        if not isinstance(args[key], str):
+                            raise ValueError(key + " must be a string")
+                        candidate[key] = args[key].strip()
+                for key in ("profile", "provenance"):
+                    if key + "_json" in args:
+                        value = json.loads(args[key + "_json"])
+                        if not isinstance(value, dict):
+                            raise ValueError(key + " must be a JSON object")
+                        candidate[key] = value
+                if "target_label" in args:
+                    result = self._dispatch("configure_target", {
+                        "target_label": args["target_label"], "target_id": args.get("target_id") or None})
+                    if not result.get("ok"):
+                        return result
+                self.vision_config = candidate
+                if self.observation_history:
+                    self.observation_history.clear()
+                return {"ok": True, **self.canvas_vision.status()}
             if action == "start":
                 self.start()
-                return {"state": "ready"}
+                return self.canvas_vision.start(args)
+            if action == "info":
+                return {**self._dispatch("inspect", {}), **self.canvas_vision.status(),
+                        "state": "stopped" if self.closed else self.canvas_vision.status()["state"]}
             if action == "stop":
                 self.stop()
                 return {"state": "idle"}
@@ -344,6 +401,23 @@ class PickPlacePlugin:
                                                        "group_capture_times": matched["group_capture_times"]}
                     return result
                 return self.visual_servo.status()
+            if action == "configure_target":
+                label = args.get("target_label")
+                target_id = args.get("target_id")
+                if not isinstance(label, str) or not label.strip():
+                    return {"ok": False, "code": "TARGET_LABEL_REQUIRED"}
+                if target_id is not None and (not isinstance(target_id, str) or not target_id.strip()):
+                    return {"ok": False, "code": "INVALID_TARGET_ID"}
+                if (self.task and self.task.get("state") in ("executing", "simulating")) or (self.live_arm_servo and self.live_arm_servo.state in ("ready", "tracking")):
+                    return {"ok": False, "code": "BUSY"}
+                self.target_config = {"target_label": label.strip(), "target_id": target_id.strip() if target_id else None}
+                if self.observation_history:
+                    self.observation_history.clear()
+                return {"ok": True, **self.target_config, "hardware_commands_sent": 0}
+            if action == "target_info":
+                return {"ok": True, "target": deepcopy(self.target_config),
+                        "visual_inputs": ["RGB", "registered depth", "VOP detections"],
+                        "camera_subscription": bool(self.canvas_vision.subscriptions), "hardware_commands_sent": 0}
             if action in ("stream_frame", "stream_observe", "stream_status", "stream_reset"):
                 if self.closed:
                     return {"ok": False, "code": "PLUGIN_STOPPED"}
@@ -354,8 +428,13 @@ class PickPlacePlugin:
                 if action == "stream_frame":
                     return history.push_encoded(args["frame"])
                 if action == "stream_observe":
+                    target = self.target_config or {}
+                    label = args.get("target_label") or target.get("target_label")
+                    if not label:
+                        return {"ok": False, "code": "TARGET_LABEL_REQUIRED", "hardware_commands_sent": 0}
+                    target_id = args.get("target_id") if args.get("target_label") else args.get("target_id", target.get("target_id"))
                     return history.observe(args["vop"], args["provenance"], args["profile"],
-                                           args["target_label"], args["place_id"], args.get("target_id"))
+                                           label, args["place_id"], target_id)
                 if action == "stream_reset":
                     history.clear()
                     if self.joint_history is not None:
@@ -388,7 +467,7 @@ class PickPlacePlugin:
                 enabled = bool(self.config.get("hardware_execution_enabled", False))
                 return {"ok": True, "state": "stopped" if self.closed else "ready", "startup_id": self.startup_id,
                         "hardware_execution_enabled": enabled, "hardware_dependencies_ready": dependencies,
-                        "hand_profiles_configured": profiles, "camera_subscription": False,
+                        "hand_profiles_configured": profiles, "camera_subscription": bool(self.canvas_vision.subscriptions),
                         "mode": "offline_and_supervised_composition", "recommended_entry": "offline",
                         "plan_ready": self.plan is not None,
                         "closed": self.closed}

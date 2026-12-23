@@ -22,14 +22,17 @@ class StagedArmOutput:
     def dispatch(self, action, args):
         if action != "send":
             raise ValueError("staged output accepts send only")
-        if any(len(args[side]) != 7 for side in ("left", "right")):
-            raise ValueError("COMPLETE_14_JOINT_TARGET_REQUIRED")
-        target = dict(zip(ARM_NAMES, list(args["left"]) + list(args["right"])))
+        sides = [side for side in ("left", "right") if side in args]
+        if not sides or any(len(args[side]) != 7 for side in sides):
+            raise ValueError("INVALID_ARM_TARGET")
+        selected_names = tuple(name for side in sides for name in ARM_NAMES if name.startswith(side + "_"))
+        target = {name: value for side in sides for name, value in zip(
+            (name for name in ARM_NAMES if name.startswith(side + "_")), args[side])}
         if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
                for v in target.values()):
             raise ValueError("INVALID_JOINT_TARGET")
         start = self.feedback()
-        distance = max(abs(target[n] - start[n]) for n in ARM_NAMES)
+        distance = max(abs(target[n] - start[n]) for n in selected_names)
         if distance > .101:
             raise ValueError("TARGET_CHANGED_BEFORE_SEQUENCE")
         stage_ms = args["duration_ms"]
@@ -52,7 +55,7 @@ class StagedArmOutput:
                 if self.cancelled.is_set():
                     raise InterruptedError("CANCELLED")
                 measured = self.feedback()
-                error = max(abs(measured[n] - previous[n]) for n in ARM_NAMES)
+                error = max(abs(measured[n] - previous[n]) for n in selected_names)
                 if error > .03:
                     raise ValueError("TRACKING_ERROR")
                 goal = dict(target)
@@ -65,8 +68,8 @@ class StagedArmOutput:
                     raise InterruptedError("CANCELLED")
                 self.receipt["attempted_arm_calls"] += 1
                 reply = self.arm.dispatch("send", {
-                    "left": [goal[n] for n in ARM_NAMES[:7]],
-                    "right": [goal[n] for n in ARM_NAMES[7:]],
+                    **{side: [goal[n] for n in selected_names if n.startswith(side + "_")]
+                       for side in sides},
                     "duration_ms": stage_ms,
                 })
                 if not isinstance(reply, dict) or reply.get("state") != "published" or reply.get("ok") is False:
@@ -80,7 +83,7 @@ class StagedArmOutput:
                 if self.wait(stage_ms / 1000.):
                     raise InterruptedError("CANCELLED")
                 measured = self.feedback()
-                error = max(abs(measured[n]-goal[n]) for n in ARM_NAMES)
+                error = max(abs(measured[n]-goal[n]) for n in selected_names)
                 with self.lock:
                     self.receipt["max_tracking_error_rad"] = max(
                         self.receipt["max_tracking_error_rad"], error)

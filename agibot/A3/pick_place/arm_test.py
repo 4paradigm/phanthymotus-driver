@@ -50,14 +50,20 @@ class ArmCardProbe:
             raise ValueError("INVALID_JOINT_DELTA")
         if joint is None and delta != 0:
             raise ValueError("TEST_JOINT_REQUIRED")
-        if joint is not None and (joint not in RIGHT_ARM or not 0 < abs(delta) <= .1):
-            raise ValueError("RIGHT_ARM_DELTA_MAX_0_1_RAD")
+        if joint is not None and (joint not in ARM_NAMES or not 0 < abs(delta) <= .1):
+            raise ValueError("ARM_DELTA_MAX_0_1_RAD")
         current = self.current()
         q = dict(current)
         if joint is not None:
             q[joint] += delta
-        return current, q, {"left": [q[n] for n in ARM_NAMES[:7]],
-                           "right": [q[n] for n in RIGHT_ARM], "duration_ms": duration_ms}
+        command = {"duration_ms": duration_ms}
+        if joint is None:
+            command.update(left=[q[n] for n in ARM_NAMES[:7]], right=[q[n] for n in RIGHT_ARM])
+        else:
+            side = "left" if joint.startswith("left_") else "right"
+            names = ARM_NAMES[:7] if side == "left" else RIGHT_ARM
+            command[side] = [q[n] for n in names]
+        return current, q, command
 
     def preview(self, joint=None, delta=0., duration_ms=200):
         with self.lock:
