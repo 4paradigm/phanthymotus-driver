@@ -3,13 +3,11 @@
 import asyncio
 import time
 
+from .inex_sdk_rpc import InexRpcError
+
 
 SYSTEM, PLAN, ESTOP, JOINT = "robot/system_status", "plan/status", "safety/estop_status", "joint/state"
 TOPICS = (SYSTEM, PLAN, ESTOP, JOINT)
-
-
-class InexRpcError(RuntimeError):
-    """An iNex reply rejected a request or failed protocol validation."""
 
 
 def checked_result(method, response):

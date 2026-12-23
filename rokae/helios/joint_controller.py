@@ -19,6 +19,7 @@ import aiohttp
 
 from .feedback import GROUPS, validate_url
 from .inex_sdk_rpc import PART_AXES, PART_IDS
+from .inex_session import ESTOP, JOINT, PLAN, SYSTEM, TOPICS
 from .joint_move import (Feedback, LeaseReleaseUnconfirmed, MotionNotSubmitted, STATIONARY_SPEED_DEG_S,
                          finite)
 
@@ -42,8 +43,6 @@ POWER_TIMEOUT_S = 12.0
 #: instead of the whole container failing to start on a missing bind source.
 INEX_SDK_DIR = Path("/opt/helios-inex-sdk")
 INEX_MACHINE_ID_FILE = Path("/opt/helios-inex-config/machine_id")
-SYSTEM, PLAN, ESTOP, JOINT = "robot/system_status", "plan/status", "safety/estop_status", "joint/state"
-TOPICS = (SYSTEM, PLAN, ESTOP, JOINT)
 STATIONARY_SAMPLES = 3
 START_READY_TIMEOUT_S = 2.0
 LEASE_HEARTBEAT_S = 0.4

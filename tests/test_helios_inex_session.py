@@ -6,10 +6,15 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from rokae.helios import inex_session, joint_controller
+from rokae.helios import inex_sdk_rpc, inex_session, joint_controller
 from rokae.helios.head import InexHeadSession
 from rokae.helios.inex_session import JOINT, PLAN, InexRpcError, checked_result
 from rokae.helios.teach_inex import TeachSession
+
+
+def test_joint_and_socket_clients_share_protocol_definitions():
+    assert joint_controller.TOPICS is inex_session.TOPICS
+    assert InexRpcError is inex_sdk_rpc.InexRpcError
 
 
 @pytest.fixture(params=["head", "teach"])

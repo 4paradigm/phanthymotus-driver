@@ -621,12 +621,19 @@ class HeliosHead:
                     await session.acquire_control()
                     await socket.send_json({"jsonrpc": "2.0", "method": "subscribe",
                                             "params": list(TOPICS)})
-                    deadline = time.monotonic() + 2
-                    while len(session.state) < len(TOPICS):
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise TimeoutError("Missing initial iNex feedback")
-                        await session.receive(remaining)
+                    subscribed_at = time.monotonic()
+                    deadline = subscribed_at + 2
+                    # Early frames can age out before the last topic arrives.
+                    # Require a complete, fresh set received after subscribing.
+                    while True:
+                        if cancelled.is_set():
+                            raise HeadMotionCancelled("Head action cancelled")
+                        now = time.monotonic()
+                        if now >= deadline:
+                            raise TimeoutError("Missing or stale initial iNex feedback")
+                        if session.fresh(TOPICS, max(subscribed_at, now - FEEDBACK_MAX_AGE_S)):
+                            break
+                        await session.receive(deadline - now)
                     if session.check(require_power=False):
                         raise RuntimeError("iNex planner is busy")
                     soft_limits = await session.head_limits()

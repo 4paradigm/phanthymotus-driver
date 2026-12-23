@@ -75,14 +75,18 @@ def test_head_gesture_defaults(monkeypatch, configured_core, action, waypoints):
 
 
 @pytest.fixture
-def timed_session(monkeypatch):
+def mock_head_socket(monkeypatch):
     client = MagicMock()
     client.__aenter__.return_value = client
     socket = MagicMock(send_json=AsyncMock())
     client.ws_connect = AsyncMock(return_value=socket)
     monkeypatch.setattr(head.aiohttp, "ClientSession", lambda: client)
+
+
+@pytest.fixture
+def timed_session(monkeypatch, mock_head_socket):
     session = Mock(spec=InexHeadSession)
-    session.state = feedback()
+    session.fresh.return_value = True
     session.check.return_value = False
     session.positions.return_value = {"head": [0, 0]}
     session.head_limits.return_value = head.HEAD_MODEL_LIMITS_DEG
@@ -165,6 +169,59 @@ def test_waypoint_timeout_prevents_later_motion_and_runs_cleanup(monkeypatch, ti
     assert cancelled.is_set()
     timed_session.move.assert_awaited_once()
     timed_session.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("case", ["staggered", "cached", "timeout", "cancel"])
+def test_initial_feedback_must_be_fresh_together(monkeypatch, mock_head_socket, case):
+    clock = Mock()
+    clock.monotonic.return_value = 10.0
+    monkeypatch.setattr(head, "time", clock)
+    cancelled = threading.Event()
+    session = InexHeadSession(None, cancelled)
+    session.acquire_control = AsyncMock()
+    session.head_limits = AsyncMock(return_value=head.HEAD_MODEL_LIMITS_DEG)
+    session.ensure_head_power = AsyncMock()
+    session.move = AsyncMock()
+    session.close = AsyncMock()
+    monkeypatch.setattr(head, "InexHeadSession", lambda *_: session)
+
+    readings = feedback()
+    if case == "cached":
+        session.state = {topic: (9.9, data) for topic, data in readings.items()}
+
+    async def receive(remaining):
+        now = clock.monotonic()
+        assert remaining == pytest.approx(12.0 - now)
+        if now == 10.0:
+            # The joint frame arrives first, then ages out before the last topic.
+            session.state[head.JOINT] = (10.1, readings[head.JOINT])
+            clock.monotonic.return_value = 10.1
+        elif now == 10.1:
+            for topic in head.TOPICS:
+                if topic != head.JOINT:
+                    session.state[topic] = (11.2, readings[topic])
+            clock.monotonic.return_value = 11.2
+            if case == "cancel":
+                cancelled.set()
+        elif case == "timeout":
+            clock.monotonic.return_value = 12.0
+        else:
+            session.state[head.JOINT] = (11.3, readings[head.JOINT])
+            clock.monotonic.return_value = 11.3
+
+    session.receive = AsyncMock(side_effect=receive)
+    run = enabled_driver().execute([((0, 10), 0)], 25, cancelled)
+    if case in ("timeout", "cancel"):
+        with pytest.raises(TimeoutError if case == "timeout" else head.HeadMotionCancelled):
+            asyncio.run(run)
+        session.head_limits.assert_not_awaited()
+        session.ensure_head_power.assert_not_awaited()
+        session.move.assert_not_awaited()
+    else:
+        asyncio.run(run)
+        assert session.receive.await_count == 3
+        session.move.assert_awaited_once()
+    session.close.assert_awaited_once()
 
 
 def test_head_gesture_schema_requires_confirmation_only_for_motion():
