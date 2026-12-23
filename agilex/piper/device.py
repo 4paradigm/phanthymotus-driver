@@ -232,6 +232,8 @@ def build_plugins(config, namespace, ros2):
     from agilex.piper.intent_monitor import add_intent_monitor
     from agilex.piper.camera_live import add_camera_live
     from agilex.piper.camera_depth import PiperCameraDepth
+    from agilex.piper.eef_feedback import EefFeedback
+    from agilex.piper.scene_inspect import SceneInspect
 
     runtime = UnifiedControlPlugin(config, namespace, ros2)
     plugins = add_intent_monitor([runtime], config, ros2, joints_card=True)
@@ -241,4 +243,5 @@ def build_plugins(config, namespace, ros2):
         from agilex.piper.three_view_card import ThreeViewLive
 
         plugins.append(ThreeViewLive(namespace, ros2, three_view))
+    plugins.extend((SceneInspect(namespace, ros2), EefFeedback(runtime, ros2)))
     return plugins
