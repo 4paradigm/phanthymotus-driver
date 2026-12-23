@@ -351,7 +351,7 @@ class SpeakerCard:
         self.configured_host = (os.environ.get("Q1_SPEAKER_HOST") or config.get("host") or "").strip()
         self.port = int(config.get("port", 6001))
         self.timeout = float(config.get("timeout_s", 2))
-        self.live_topics = config.get("live_topics", [])
+        self.live_by_instance = {}
         self.pulse_sink = (os.environ.get("Q1_PULSE_PLAYBACK_SINK") or config.get("pulse_sink") or "").strip()
         self.pulse_server = (os.environ.get("Q1_SPEAKER_PULSE_SERVER") or config.get("pulse_server")
                              or os.environ.get("PULSE_SERVER") or mic_server or "").strip()
@@ -379,6 +379,7 @@ class SpeakerCard:
 
     def get_tool(self):
         schema = action_schema({
+            "config": (["live"], "设置下次启动时的播放模式"),
             "start": (["input_topic", "live"], "订阅已连接的 PCM-16k 音频"),
             "stop": ([], "停止接收并清空播放队列"),
             "info": ([], "查看播放状态"),
@@ -386,13 +387,18 @@ class SpeakerCard:
             "set_volume": (["volume"], "设置扬声器音量"),
         }, {
             "input_topic": {"type": "string"},
-            "live": {"type": "boolean", "description": "实时源启用低延迟播放，省略时使用 speaker.live_topics 配置"},
+            "live": {"type": "boolean", "description": "麦克风开启实时播放，文件和合成语音关闭。start 可覆盖卡片设置。"},
             "volume": {"type": "integer", "minimum": 0, "maximum": 100},
         })
         schema["x-resource"] = "mouth"
         schema["x-action-params"]["set_volume"]["required"] = ["volume"]
-        return tool(self.PREFIX, "actuator", "启元 Q1 扬声器：播放 PCM-16k 音频流并调节音量",
-                    schema, topic_in=[AUDIO_INPUT])
+        definition = tool(self.PREFIX, "actuator", "启元 Q1 扬声器：播放 PCM-16k 音频流并调节音量",
+                          schema, topic_in=[AUDIO_INPUT])
+        definition["configSchema"] = {"type": "object", "properties": {"live": {
+            "type": "boolean", "title": "实时播放", "scope": "instance", "default": True,
+            "description": "麦克风保持开启。文件和合成语音请关闭，按原节奏播放。下次启动生效。",
+        }}}
+        return definition
 
     def start(self):
         # The driver starts independently of the canvas. Attach only on canvas start.
@@ -432,17 +438,28 @@ class SpeakerCard:
             from pulse_playback import PulsePlayback
 
             return PulsePlayback(self.pulse_sink, self.timeout, server=self.pulse_server, live=live)
+        deadline = time.monotonic() + min(self.timeout, 2.0)
         target, source_address = self._tcp_endpoint()
-        try:
+        if not self.auto_tcp:
             return socket.create_connection(target, self.timeout, source_address=source_address)
+
+        def remaining():
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise TimeoutError("Q1:6001 播放连接启动超时")
+            return seconds
+
+        try:
+            output = socket.create_connection(target, remaining(), source_address=source_address)
         except ConnectionRefusedError:
-            if not self.auto_tcp:
-                raise
-        enable_playback(target[0], source_address, self.timeout)
-        try:
-            return socket.create_connection(target, self.timeout, source_address=source_address)
-        except OSError as exc:
-            raise OSError(f"Q1:6001 加载播放模块后仍无法连接：{exc}") from exc
+            enable_playback(target[0], source_address, remaining(), server=self.pulse_server)
+            try:
+                output = socket.create_connection(target, remaining(), source_address=source_address)
+            except OSError as exc:
+                raise OSError(f"Q1:6001 加载播放模块后仍无法连接：{exc}") from exc
+        # The startup deadline must not shorten subsequent audio writes.
+        output.settimeout(self.timeout)
+        return output
 
     def _attach(self, topic, live):
         from audio_msgs.msg import AudioChunk
@@ -534,9 +551,19 @@ class SpeakerCard:
                 return {**result, "state": "error"}
             return result
         try:
-            if action == "start":
-                topic = args.get("input_topic")
-                return self._attach(topic, args.get("live", topic in self.live_topics))
+            if action in ("config", "start"):
+                owner = args.get("instance_id", "")
+                if not isinstance(owner, str):
+                    return {"state": "error", "adapter_ok": False, "error": "instance_id 必须是字符串"}
+                with self.lock:
+                    if action == "config":
+                        if type(args.get("live")) is not bool:
+                            return {"state": "error", "adapter_ok": False, "error": "live 必须是布尔值"}
+                        self.live_by_instance[owner] = args["live"]
+                        return {"state": "ready", "adapter_ok": True}
+                    # Canvas instances default to live. Unconfigured direct calls retain paced playback.
+                    live = args.get("live", self.live_by_instance.get(owner, bool(owner)))
+                return self._attach(args.get("input_topic"), live)
             with self.lock:
                 if action == "stop":
                     self._detach()

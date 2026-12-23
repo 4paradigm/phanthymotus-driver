@@ -491,11 +491,13 @@ A new `start` is refused while native speech owns the output. After the last
 sentence ends, fails or is cancelled, playback resumes on fresh input unless
 `speaker.stop` was called. A rejected request releases its hold immediately.
 
-For canvases that supply only `input_topic`, list the microphone topics in
-`speaker.live_topics` in `config.yaml`. The bundled configuration lists
-`/remote_control/mic`. For custom configurations, add the topics you use.
-Unlisted topics use paced playback unless `live: true` is supplied.
-An explicit `live` value always takes priority.
+Canvas instances default to live playback for microphone input, regardless
+of the topic name. For files or synthesized speech, switch off **实时播放**
+in the Speaker card settings before starting. The canvas applies the saved
+`live` setting with `config` for that instance before `start`. Changing it
+takes effect on the next start. Direct calls without an `instance_id` default
+to paced playback. An explicit `live` value on `start` overrides the setting
+for that call only.
 
 For live input, DDS and the playback queue each
 hold up to twelve 32 ms blocks so two browser bursts can briefly overlap.
@@ -520,8 +522,8 @@ again. Severe stalls can still cause lost syllables.
 
 `info` reports the input samples skipped by each policy as
 `skipped_quiet_samples` and `trimmed_samples`, separately from
-`dropped_input_samples` (overflows, late or unwritten audio). File and TTS
-playback remain paced and bypass both policies.
+`dropped_input_samples` (overflows, late or unwritten audio). Paced playback
+bypasses both policies.
 
 Onboard, the default backend sends PCM to the vendor TCP endpoint at `127.0.0.1:6001`
 and shares the native TTS volume services on the vendor link.
@@ -537,19 +539,24 @@ for playback. Only a refused connection triggers setup. Speaker loads
 `module-simple-protocol-tcp` for 48 kHz mono S16LE playback with recording
 disabled, then reconnects before reporting `ready`. A failed setup returns
 `state: error`. Explicit host overrides, custom ports and Pulse sinks bypass
-automatic setup.
+automatic setup. The initial connection, module setup and retry share
+one timeout (`speaker.timeout_s`, capped at 2 seconds). Subsequent writes
+use the configured timeout independently.
 
 Provision access once per robot. Browser clients need no SSH credentials.
 
 - On Jetson, the dashboard mounts `Q1_SPEAKER_SSH_DIR` (default
   `/home/nvidia/.ssh/q1-driver-access`) read-only at `/run/q1-speaker-ssh`.
+  Create this directory as the deployment user before starting Compose.
   Use a dedicated directory containing a restricted `id_ed25519` for the board's
   `run` account and a verified `known_hosts` entry for `Q1_ROBOT_IP`. The key
   must work without a password prompt. SSH runs only the setup command over
   the direct Ethernet link. Existing listeners work without a key.
 - On the board, the driver needs access to the audio user's local Pulse
   socket. For a container, mount its directory and set
-  `Q1_SPEAKER_PULSE_SERVER` to the corresponding `unix:/...` path.
+  `Q1_SPEAKER_PULSE_SERVER` to the corresponding `unix:/...` path. Setup uses
+  the same server selection as playback and volume control. It refuses to
+  load modules on a remote Pulse server.
 
 Raw TCP playback has no authentication. Keep the robot link private. The
 module listens on the wired Q1 address or on loopback for onboard playback.

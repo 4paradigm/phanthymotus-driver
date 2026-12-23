@@ -13,8 +13,6 @@ mic:
   pulse_server: ""
   source: alsa_input.platform-aw89403_sound.pro-input-0
 speaker:
-  # Canvas versions that only forward input_topic use these live sources.
-  live_topics: ["/remote_control/mic"]
   pulse_server: ""
   pulse_sink: ""
   host: ""

@@ -1,7 +1,6 @@
 """Enable the Q1 SDK playback endpoint when the board refuses TCP 6001."""
 
 from ipaddress import IPv4Address
-import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -10,7 +9,7 @@ import subprocess
 SSH_DIR = Path("/run/q1-speaker-ssh")
 
 
-def enable_playback(host, source_address, timeout):
+def enable_playback(host, source_address, timeout, *, server):
     # The SDK uses raw PCM without authentication. Never bind to all interfaces.
     address = IPv4Address(host)
     if address.is_unspecified or address.is_multicast:
@@ -31,13 +30,11 @@ def enable_playback(host, source_address, timeout):
             "-o", f"UserKnownHostsFile={hosts}", "-o", "UpdateHostKeys=no",
             f"run@{address}", 'export XDG_RUNTIME_DIR=/run/user/$(id -u) && exec ' + shlex.join(command),
         ]
-    else:
+    elif server:
         # Do not load a module on a remote recording server.
-        server = os.getenv("Q1_SPEAKER_PULSE_SERVER") or os.getenv("PULSE_SERVER")
-        if server:
-            if not server.startswith("unix:/"):
-                raise OSError("Q1:6001 自动开启需要本机 Pulse 套接字")
-            command.insert(1, "--server=" + server)
+        if not server.startswith("unix:/"):
+            raise OSError("Q1:6001 自动开启需要本机 Pulse 套接字")
+        command.insert(1, "--server=" + server)
     try:
         result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired as exc:

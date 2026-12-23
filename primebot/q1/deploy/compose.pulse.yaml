@@ -5,8 +5,3 @@ services:
     environment:
       Q1_SPEAKER_PULSE_SERVER: "${Q1_SPEAKER_PULSE_SERVER:-unix:/run/q1-pulse/native}"
       Q1_PULSE_PLAYBACK_SINK: "${Q1_PULSE_PLAYBACK_SINK:?Set Q1_PULSE_PLAYBACK_SINK to the playback sink name}"
-    logging:
-      driver: local
-      options:
-        max-size: "10m"
-        max-file: "3"
