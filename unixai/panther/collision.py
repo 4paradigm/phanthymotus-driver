@@ -45,7 +45,6 @@ class Primitive:
 
 @dataclass
 class LinkNode:
-    name: str
     parent: Optional[str]
     joint_type: str  # "revolute" | "continuous" | "prismatic" | "fixed"
     axis: Tuple[float, float, float]  # joint axis in the joint frame
@@ -165,21 +164,22 @@ class PantherCollision:
                                 float(mimic.get("offset", "0")))
             for joint in self.root.findall("joint") for mimic in joint.findall("mimic")
         }
-        self.mesh_boxes: Dict[str, List[Tuple[Primitive, Tuple[float, float, float],
+        self.link_boxes: Dict[str, List[Tuple[Primitive, Tuple[float, float, float],
                                                 Tuple[Tuple[float, float, float], ...]]]] = {}
         self.nodes: Dict[str, LinkNode] = {}
         self.joint_for_child: Dict[str, str] = {}
         self._build_model()
         self.moveable_pairs: List[Tuple[str, str]] = []
-        self.ground_links: List[Tuple[str, str]] = []
+        self.ground_links: List[str] = []
         self._select_pairs()
         required = {link for pair in self.moveable_pairs for link in pair}
-        required.update(link for link, _ in self.ground_links)
+        required.update(self.ground_links)
+        # Load the base even in a reduced model without arm pairs.
         required.add("base_link")
         self._load_box_collisions(required)
-        missing = required - self.mesh_boxes.keys()
+        missing = required - self.link_boxes.keys()
         if missing:
-            raise ValueError("mesh collision model missing required box geometry: "
+            raise ValueError("collision model missing required box geometry: "
                              + ", ".join(sorted(missing)))
 
     def _load_box_collisions(self, required) -> None:
@@ -204,13 +204,13 @@ class PantherCollision:
                 rpy = tuple(_parse_floats(origin.get("rpy", "0 0 0"))) if origin is not None else (0., 0., 0.)
                 if len(xyz) != 3 or len(rpy) != 3 or not all(math.isfinite(v) for v in (*xyz, *rpy)):
                     raise ValueError(f"invalid collision box origin for {name}")
-                self.mesh_boxes.setdefault(name, []).append((
+                self.link_boxes.setdefault(name, []).append((
                     Primitive(hx=size[0] / 2, hy=size[1] / 2, hz=size[2] / 2),
                     xyz, contracts.rpy_rotation(rpy)))
-        if not self.mesh_boxes:
+        if not self.link_boxes:
             raise ValueError("URDF has no box collision geometry")
-        if "base_link" not in self.mesh_boxes:
-            raise ValueError("mesh collision model has no base geometry")
+        if "base_link" not in self.link_boxes:
+            raise ValueError("collision model has no base geometry")
 
     def _build_model(self) -> None:
         root = self.root
@@ -260,7 +260,7 @@ class PantherCollision:
                     rpy = tuple(_parse_floats(origin_elem.get("rpy", "0 0 0")))
                     jorigin_rot = contracts.rpy_rotation(rpy)
             self.nodes[name] = LinkNode(
-                name=name, parent=None if name == "base_link" else parent_for_child.get(name),
+                parent=None if name == "base_link" else parent_for_child.get(name),
                 joint_type=jtype, axis=jaxis, origin_xyz=jorigin, origin_rot=jorigin_rot,
             )
 
@@ -288,7 +288,7 @@ class PantherCollision:
         for g in grippers:
             self.moveable_pairs.extend((g, a) for a in arm_names)
             self.moveable_pairs.append((g, "body_link"))
-        self.ground_links = [(n, "arm") for n in arm_names + grippers]
+        self.ground_links = arm_names + grippers
 
     # ------------------------------------------------------------------
     # Forward kinematics
@@ -348,7 +348,7 @@ class PantherCollision:
     def check_state(self, joints: JointMap, lifting_m: float) -> Optional[List[Dict]]:
         """Return None if clear; otherwise list of violation dicts."""
         pose = self.pose(joints, lifting_m)
-        world_boxes = {name: self._world_mesh_boxes(pose, name) for name in self.mesh_boxes}
+        world_boxes = {name: self._world_boxes(pose, name) for name in self.link_boxes}
         violations: List[Dict] = []
         for a, b in self.moveable_pairs:
             if a not in pose or b not in pose:
@@ -376,7 +376,7 @@ class PantherCollision:
             if best < self.clearance:
                 violations.append({"pair": (a, b), "type": "box/box",
                                    "distance_m": round(best, 4)})
-        for name, _ in self.ground_links:
+        for name in self.ground_links:
             if name not in pose:
                 continue
             bottoms = []
@@ -392,11 +392,11 @@ class PantherCollision:
                                    "distance_m": round(bottom - self.floor_z, 4)})
         return violations if violations else None
 
-    def _world_mesh_boxes(self, pose, link_name):
-        """Return (primitive, center, rotation) for the link's mesh-derived boxes."""
+    def _world_boxes(self, pose, link_name):
+        """Return the link's collision boxes in the base frame."""
         link_origin, link_rotation = pose[link_name]
         result = []
-        for primitive, offset, local_rotation in self.mesh_boxes.get(link_name, ()):
+        for primitive, offset, local_rotation in self.link_boxes.get(link_name, ()):
             rotated_offset = _matvec(link_rotation, offset)
             center = tuple(link_origin[i] + rotated_offset[i] for i in range(3))
             result.append((primitive, center, _matmul(link_rotation, local_rotation)))

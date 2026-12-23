@@ -741,6 +741,9 @@ class PantherDriverTest(unittest.TestCase):
         model = DRIVER / "resource" / "panther.urdf"
         self.assertTrue(model.exists())
         model_text = model.read_text(encoding="utf-8")
+        source = (model.parent / "SOURCE.md").read_text(encoding="utf-8")
+        digest = hashlib.sha256(model.read_bytes()).hexdigest()
+        self.assertIn(f"runtime SHA-256 is\n`{digest}`", source)
         self.assertIn('<robot\n  name="pmm_urdf">', model_text)
         self.assertIn("joint_la0", model_text)
         self.assertIn("package://pmm_urdf/meshes/", model_text)

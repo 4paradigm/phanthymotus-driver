@@ -453,24 +453,28 @@ gripper settling. The collision primitives are
 convex boxes, and the `lifting` card translates the moving assembly vertically
 with the arms held fixed. A violation at any sampled height, including the
 initial height, rejects the command.
-Both lift actions are mutually exclusive with arm and gripper commands. Each commanded
+### Motion interlocks
+
+Both lift actions are mutually exclusive with `arm_control` and `gripper`
+commands. During live PICO teleoperation, the operator coordinates the arms
+and grippers with the lift. Each commanded
 gripper blocks lift reservation until fresh post-command feedback is stable
 for 0.5 s at the target or after observed motion (including contact with an
 object). Missing feedback and `stop` do not clear this reservation. A new
 gripper command restarts the affected side's window. Arms and grippers can
 still work together when no lift is active.
-The lift reserves the interlock before checking clearance and releases it only
-after 0.5 s of fresh feedback within a 1.5 mm position span, even away from
-the target. The span over the entire settling window must be at most 1.5 mm
-to allow the 1 mm quantization observed on the robot without accepting drift
-(1.5 mm in 0.5 s is a mean rate of about 3 mm/s). The controller reports zero
-velocity in all 595 recorded stationary samples, so the driver does not rely
-on the velocity field: settling is derived from the position span alone.
-A request already within 1 mm of the measured height is a no-op. After
-publication, the driver checks for a stable stop regardless of target error.
-When motion has not been observed, it skips the first 3 s of feedback (the
-operator's measured startup bound) before starting the 0.5 s stability window.
-A feedback gap restarts the window. Elapsed time alone never releases the lock.
+
+The lift reserves the interlock before checking clearance. A request within
+1 mm of the measured height is a no-op. After publication, a 0.5 s window
+of fresh readings spanning at most 1.5 mm releases the reservation regardless
+of target error. A gap over 0.5 s restarts the window. Settling uses position
+alone; slow drift within this span also qualifies.
+
+**Delayed start:** If no motion is observed, the window starts after the
+3 s startup interval measured by the operator. A queued or stalled command
+can therefore release the interlock after about 3.5 s at its initial height.
+If the controller starts later, arm and gripper commands may already be
+running. The interlock only holds the checked pose until release.
 
 ### Recovery
 
@@ -508,10 +512,13 @@ clearance is a conservative lower bound from the separating axes. The
 designed shoulder/chest and same-arm gripper interfaces are excluded. Setting
 `plugins.collision.enabled: false` prevents new lift motion. Both
 `set_position` and `home` use the same fail-closed reservation, fresh-feedback
-checks, lift-path collision check and settling interlock. Gripper card startup
-requires active controllers and returns `waiting_for_data` with
-`feedback_unavailable_sides` when feedback is unavailable, without treating
-either side as settled.
+checks, lift-path collision check and settling interlock.
+
+`gripper.start` and `gripper.info` require active controllers. Callers that
+previously caught an exception for missing or stale feedback should now read
+`state` and `feedback_unavailable_sides`. A pending command takes precedence
+and returns `moving`; otherwise unavailable feedback returns `waiting_for_data`.
+Only fresh feedback on both sides with no pending command returns `ready`.
 
 The card and driver match the Panther Pro controller limits of 0.10–0.65 m.
 A full-range move checks 12 heights including both endpoints. The 5 cm

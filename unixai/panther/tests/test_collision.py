@@ -38,10 +38,10 @@ def test_joint_origin_and_fixed_descendant():
 
 def test_runtime_urdf_loads_embedded_box_collisions():
     checker = _checker()
-    assert sum(len(boxes) for boxes in checker.mesh_boxes.values()) == 48
-    assert len(checker.mesh_boxes["base_link"]) == 15
+    assert sum(len(boxes) for boxes in checker.link_boxes.values()) == 48
+    assert len(checker.link_boxes["base_link"]) == 15
     assert all(prim.hx > 0 and prim.hy > 0 and prim.hz > 0
-               for boxes in checker.mesh_boxes.values() for prim, _, _ in boxes)
+               for boxes in checker.link_boxes.values() for prim, _, _ in boxes)
     model = ET.parse(_URDF_PATH).getroot()
     for link in model.findall("link"):
         for collision in list(link.findall("collision")):
@@ -161,8 +161,17 @@ def test_unchecked_vendor_mesh_collisions_are_ignored():
     root = ET.parse(_URDF_PATH).getroot()
     head = root.find("link[@name='link_head0']")
     assert head.find("collision/geometry/mesh") is not None
-    assert "link_head0" not in checker.mesh_boxes
-    assert "base_link" in checker.mesh_boxes
+    assert "link_head0" not in checker.link_boxes
+    assert "base_link" in checker.link_boxes
+
+
+def test_missing_base_boxes_rejected():
+    model = ET.parse(_URDF_PATH).getroot()
+    base = model.find("link[@name='base_link']")
+    for box in base.findall("collision"):
+        base.remove(box)
+    with pytest.raises(ValueError, match="no base geometry"):
+        PantherCollision(ET.tostring(model, encoding="unicode"))
 
 
 def test_floor_covers_lifted_grippers():
@@ -176,12 +185,12 @@ def test_floor_covers_lifted_grippers():
 @pytest.mark.parametrize("master,finger", [("joint_lf", "link_lf11"), ("joint_rf", "link_rf11")])
 def test_gripper_feedback_moves_mimic_collision_box(master, finger):
     checker = _checker()
-    open_box, = checker._world_mesh_boxes(checker.pose({master: 1.0}, 0.8), finger)
-    closed_box, = checker._world_mesh_boxes(checker.pose({master: 0.0}, 0.8), finger)
+    open_box, = checker._world_boxes(checker.pose({master: 1.0}, 0.8), finger)
+    closed_box, = checker._world_boxes(checker.pose({master: 0.0}, 0.8), finger)
     # This finger attaches to the fixed palm, so its motion depends on mimic resolution.
     assert open_box[2] != closed_box[2]
     assert (finger, "base_link") in checker.moveable_pairs
-    assert (finger, "arm") in checker.ground_links
+    assert finger in checker.ground_links
 
 
 def test_folded_arm_detected():
@@ -215,14 +224,14 @@ def test_ground_checks_arm_penetration_without_pair_clearance(monkeypatch, botto
     checker = _checker()
     box = Primitive(hx=0.02, hy=0.02, hz=0.02)
     identity = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
-    checker.mesh_boxes = {"link_la7": [box], "body_link": [box], "base_link": [box]}
+    checker.link_boxes = {"link_la7": [box], "body_link": [box], "base_link": [box]}
     checker.moveable_pairs = []
 
     def world_boxes(_pose, name):
         z = checker.floor_z + bottom + box.hz if name == "link_la7" else -1.0
-        return [(box, (0, 0, z), identity)] if name in checker.mesh_boxes else []
+        return [(box, (0, 0, z), identity)] if name in checker.link_boxes else []
 
-    monkeypatch.setattr(checker, "_world_mesh_boxes", world_boxes)
+    monkeypatch.setattr(checker, "_world_boxes", world_boxes)
     violations = checker.check_state({}, 0.5) or []
     assert [v["pair"] for v in violations] == (
         [("link_la7::ground", "floor")] if expect_floor_hit else [])
