@@ -1,4 +1,4 @@
-"""Bumi's two camera ports, as data — `motus.camera/1`.
+"""Bumi's camera outputs, as data — `motus.camera/1`.
 
 Separate from `device.py` for one reason: that module imports `rclpy`, which
 does not exist on a laptop, so anything living in it can only be tested on a
@@ -111,6 +111,19 @@ SPECS = {
                            "运行时内参顶掉。",
                    "depth_aligned_to": "color"},
     },
+    "camera_preview": {
+        # Keep this identity and unknown geometry even while stabilization is
+        # off: consumers may cache declarations across a runtime toggle.
+        "id": "noetix/bumi/camera_color/stabilized",
+        "pipeline": ["noetix/bumi/camera_color",
+                     "noetix/bumi/preview-stabilization",
+                     "noetix/bumi/camera_color/stabilized"],
+        "width": _WIDTH, "height": _HEIGHT,
+        "source": "unknown",
+        "vendor": {"note": "仅供观看的 RGB 预览，防抖可能逐帧改变像素映射与裁剪。"
+                           "静态几何未知，不能复用原始 RGB 内参，也没有配对的防抖深度流。"
+                           "防抖关闭时仍保留独立 ID 和 unknown 声明。"},
+    },
 }
 
 # `_camera_subprocess` prints one line with this prefix once the pipeline is up.
@@ -119,13 +132,15 @@ SPECS = {
 # it also stays in `docker logs`, which is where somebody debugging a wrong
 # field of view will look first.
 INTRINSICS_MARKER = "[camera_subprocess] INTRINSICS "
+STABILIZATION_MARKER = "[camera_subprocess] STABILIZATION "
 
-# RealSense stream name → the tool that publishes it.
+# Tool → RealSense stream whose static geometry it preserves. The preview
+# deliberately has no entry: raw intrinsics do not describe its dynamic warp.
 _STREAM_OF_TOOL = {"camera": "color", "depth": "depth"}
 
 
-def parse_intrinsics_line(line: str) -> dict:
-    """The intrinsics out of a forwarded log line, or `{}`.
+def parse_camera_line(line: str, marker: str) -> dict:
+    """A camera payload from a forwarded log line, or `{}`.
 
     Returns `{}` for anything unparseable rather than raising: this runs on the
     thread that forwards the camera's stdout, and a malformed line must not take
@@ -135,14 +150,26 @@ def parse_intrinsics_line(line: str) -> dict:
 
     if not isinstance(line, str):
         return {}
-    index = line.find(INTRINSICS_MARKER)
+    index = line.find(marker)
     if index < 0:
         return {}
     try:
-        payload = json.loads(line[index + len(INTRINSICS_MARKER):])
+        payload = json.loads(line[index + len(marker):])
     except Exception:                                         # noqa: BLE001
         return {}
     return payload if isinstance(payload, dict) else {}
+
+
+def parse_intrinsics_line(line: str) -> dict:
+    return parse_camera_line(line, INTRINSICS_MARKER)
+
+
+def intrinsic_matrix(intrinsics):
+    """Return row-major RGB intrinsics for both declaration and preview projection."""
+    fx, fy, cx, cy = (intrinsics.get(k) for k in ('fx', 'fy', 'ppx', 'ppy'))
+    if (all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+            for v in (fx, fy, cx, cy)) and fx > 0 and fy > 0):
+        return [float(fx), 0., float(cx), 0., float(fy), float(cy), 0., 0., 1.]
 
 
 def _from_intrinsics(spec: dict, intrinsics: dict) -> dict:
@@ -157,14 +184,9 @@ def _from_intrinsics(spec: dict, intrinsics: dict) -> dict:
     """
     width = intrinsics.get("width")
     height = intrinsics.get("height")
-    fx = intrinsics.get("fx")
-    fy = intrinsics.get("fy")
-    ppx = intrinsics.get("ppx")
-    ppy = intrinsics.get("ppy")
-    if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
-               for v in (width, height, fx, fy, ppx, ppy)):
-        return {}
-    if not (width > 0 and height > 0 and fx > 0 and fy > 0):
+    matrix = intrinsic_matrix(intrinsics)
+    if matrix is None or not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                                 and v > 0 for v in (width, height)):
         return {}
 
     coeffs = intrinsics.get("coeffs") or []
@@ -193,9 +215,7 @@ def _from_intrinsics(spec: dict, intrinsics: dict) -> dict:
         "height": int(height),
         "distortion_model": model,
         "D": coeffs or None,
-        "K": [float(fx), 0.0, float(ppx),
-              0.0, float(fy), float(ppy),
-              0.0, 0.0, 1.0],
+        "K": matrix,
         "half_fov_rad": None,
         "half_fov_v_rad": None,
         "source": "derived-from-K",
@@ -213,10 +233,14 @@ DEFAULT_CAMERA_TO_BODY = {
 }
 
 
+def frame_time(frame):
+    """SDK milliseconds and clock domain, before any host-time mapping."""
+    return float(frame.get_timestamp()), str(frame.get_frame_timestamp_domain()).rsplit(".", 1)[-1]
+
+
 def _convert_frame(frame, clock_map, received_ns: int) -> int:
     """Map a RealSense frame's source timestamp (ms) into `host_realtime` ns."""
-    source_ms = float(frame.get_timestamp())
-    domain = str(frame.get_frame_timestamp_domain()).rsplit(".", 1)[-1]
+    source_ms, domain = frame_time(frame)
     return clock_map.convert(source_ms, domain, received_ns)
 
 
@@ -405,7 +429,8 @@ def declare(
         "measured_on": spec.get("measured_on", ""),
         "vendor": dict(spec.get("vendor") or {}),
     }
-    stream = (intrinsics or {}).get(_STREAM_OF_TOOL.get(tool_name, ""))
+    stream_name = _STREAM_OF_TOOL.get(tool_name)
+    stream = (intrinsics or {}).get(stream_name) if stream_name else None
     if isinstance(stream, dict):
         runtime = _from_intrinsics(spec, stream)
         if runtime:
@@ -413,13 +438,8 @@ def declare(
 
     ns = (namespace or "").strip("/")
     if ns:
-        mount = build_static_body_mount(
-            ns, mount_config, body_frame=body_frame,
-            epoch=epoch or "configured_mount_v1",
-        )
         vendor = dict(fields.get("vendor") or {})
         vendor.update(
-            frame_id=f"{ns}_rgb_optical",
             clock_id="host_realtime",
             timestamp_semantics="source_capture_mapped",
             clock_reference={
@@ -428,8 +448,16 @@ def declare(
                 "timestamp_basis": "host_realtime",
             },
         )
-        if mount is not None:
-            vendor["body_mount"] = mount
+        # Preview shares the color timestamp, but its warp can change both
+        # frame_id and geometry at runtime. Only RGB-D has a static mount.
+        if stream_name:
+            vendor["frame_id"] = f"{ns}_rgb_optical"
+            mount = build_static_body_mount(
+                ns, mount_config, body_frame=body_frame,
+                epoch=epoch or "configured_mount_v1",
+            )
+            if mount is not None:
+                vendor["body_mount"] = mount
         fields["vendor"] = vendor
 
     return [build(topic=topic, format=fmt, id=spec["id"],
