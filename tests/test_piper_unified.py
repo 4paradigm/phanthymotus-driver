@@ -72,7 +72,7 @@ class UnifiedTests(unittest.TestCase):
     def test_three_card_schema_topics_and_legacy_request_rejection(self):
         self.config['camera'] = {'live': {'enabled': True}}
         tools = {t['name']: t for t in self.bundle.get_all_tools()}
-        self.assertEqual(set(tools), {'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_camera_depth'})
+        self.assertEqual(set(tools), {'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_camera_depth', 'health_check'})
         arm = tools['arm_control']
         self.assertEqual(arm['title'], 'Arm control')
         schema = arm['inputSchema']
@@ -782,8 +782,13 @@ class UnifiedTests(unittest.TestCase):
         cached = original()
         self.sdk.GetArmEndPoseMsgs = lambda: cached
         self.sdk.follow_pose = False
-        with self.assertRaisesRegex(RuntimeError, 'timed out'):
-            self.call('pose', pose_mm_deg=[200,0,250,180,0,90])
+        # Keep the cached pose fresh but strictly older than submission. The
+        # simulated motion deadline advances independently of host CPU speed.
+        from itertools import count
+        ticks = count(1)
+        with patch('time.time', new=lambda: cached.time_stamp + next(ticks) * 1e-6):
+            with self.assertRaisesRegex(RuntimeError, 'timed out'):
+                self.call('pose', pose_mm_deg=[200,0,250,180,0,90])
 
     def test_tip_arrival_uses_rotational_offset_not_only_sdk_reference(self):
         self.config['intent_control']['tcp_offset_mm_deg'] = [0,0,100,0,0,0]

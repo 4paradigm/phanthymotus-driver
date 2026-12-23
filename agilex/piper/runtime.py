@@ -338,7 +338,11 @@ class PiperRuntime:
     def read_gripper_snapshot(self):
         return self._read_passive_feedback({"gripper": None, "reasons": {}}, include_arm=False)
 
-    def _read_passive_feedback(self, result, *, include_arm):
+    def read_health_snapshot(self):
+        return self._read_passive_feedback(
+            {"gripper": None, "reasons": {}}, include_arm=True, diagnostics=True)
+
+    def _read_passive_feedback(self, result, *, include_arm, diagnostics=False):
         if not self.connection_lock.acquire(blocking=False):
             result["reasons"]["connection"] = "连接正在变更，本次监控读取不等待"
             return result
@@ -351,6 +355,19 @@ class PiperRuntime:
             except Exception as exc:
                 result["reasons"]["gripper"] = str(exc)
             if not include_arm:
+                return result
+            if diagnostics:
+                result.update(motion_enabled=self.motion_enabled, busy=self.gate.locked(),
+                              firmware=self.firmware_version)
+                if not self.firmware_version:
+                    try:
+                        result["firmware"] = self.driver.firmware(query=False)
+                    except (AttributeError, RuntimeError):
+                        pass  # Optional cache only. Never issue a firmware query.
+                try:
+                    result["arm"] = self.driver.health_feedback()
+                except Exception as exc:
+                    result["reasons"]["feedback"] = str(exc)
                 return result
             try:
                 state = self.driver.get_state()

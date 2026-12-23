@@ -98,7 +98,10 @@ class PiperDriver:
             raise
         return self
 
-    def _raw_state(self):
+    def _read_feedback(self, *, diagnostics=False):
+        # Preserve the existing controller clock tolerance. Diagnostics require
+        # non-negative ages for every observed frame.
+        min_age = 0. if diagnostics else -.5
         if self.arm is None:
             raise RuntimeError("请先 connect()")
         joints = self.arm.GetArmJointMsgs()
@@ -106,13 +109,17 @@ class PiperDriver:
         motors = self.arm.GetArmLowSpdInfoMsgs()
         now = time.time()
         required = (0x2A1, 0x2A5, 0x2A6, 0x2A7, *range(0x261, 0x267))
+        if diagnostics:
+            required += (0x2A2, 0x2A3, 0x2A4)
         frame_times = None
         if hasattr(self.arm, "frame_times"):
             with self.arm.frame_lock:
                 frame_times = [self.arm.frame_times.get(i, 0.) for i in required]
-            if any(abs(now-stamp) > .5 for stamp in frame_times):
+                if diagnostics:
+                    now = time.time()  # Sample after copying stamps to avoid a receive race.
+            if any(not min_age <= now - stamp <= .5 for stamp in frame_times):
                 raise RuntimeError("某个关节或电机 CAN 帧超过 0.5 秒未更新")
-        if any(abs(now - stamp) > 0.5 for stamp in (joints.time_stamp, status.time_stamp, motors.time_stamp)):
+        if any(not min_age <= now - stamp <= .5 for stamp in (joints.time_stamp, status.time_stamp, motors.time_stamp)):
             raise RuntimeError("CAN 关节、状态或电机反馈超过 0.5 秒未更新")
         msg = status.arm_status
         raw = tuple(getattr(joints.joint_state, f"joint_{i}") for i in range(1, 7))
@@ -129,7 +136,30 @@ class PiperDriver:
             str(msg._teach_status), int(msg._err_code),
             min(frame_times) if frame_times else min(joints.time_stamp, status.time_stamp, motors.time_stamp), faults
         )
-        return raw, state, int(msg._arm_status)
+        return raw, state, int(msg._arm_status), motors, zip(required, frame_times or ()), now
+
+    def _raw_state(self):
+        raw, state, status, *_ = self._read_feedback()
+        return raw, state, status
+
+    def health_feedback(self):
+        """Use the same low-speed messages as the fault flags."""
+        _, state, _, motors, frames, now = self._read_feedback(diagnostics=True)
+        ages = {hex(can_id): round((now - stamp) * 1000, 1) for can_id, stamp in frames}
+        if not ages:
+            raise RuntimeError("Per-frame CAN timestamps unavailable")
+        enabled = state.enabled
+        if len(enabled) != 6 or not all(math.isfinite(v) for v in state.joints_deg):
+            raise RuntimeError("Incomplete six-axis feedback")
+        rows = []
+        for i, active in enumerate(enabled, 1):
+            motor = getattr(motors, f"motor_{i}")
+            values = (motor.motor_temp, motor.foc_temp, motor.vol)
+            if motor.can_id != 0x260 + i or not all(math.isfinite(v) for v in values):
+                raise RuntimeError(f"Invalid motor feedback for J{i}")
+            rows.append(dict(joint=i, enabled=active, motor_temp_c=values[0],
+                             driver_temp_c=values[1], bus_voltage_v=values[2] / 10))
+        return state, rows, ages
 
     def get_state(self):
         """Return fresh feedback, without sending a movement command."""
