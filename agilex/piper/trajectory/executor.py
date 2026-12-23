@@ -166,6 +166,16 @@ class Executor:
             raise ValueError('trajectory_execution_disabled')
         if confirm is not True or type(accepted_ms) is not int or accepted_ms <= 0:
             raise ValueError('motion_confirmation_and_duration_required')
+        return self._launch(params, accepted_ms)
+
+    def launch_current(self, params):
+        if target_binding(self.config) != ('left', 'can_b'):
+            raise ValueError('target_interface_unverified')
+        return self._launch(params, None)
+
+    def _launch(self, params, accepted_ms):
+        if self.config.get('execution_enabled') is not True:
+            raise ValueError('trajectory_execution_disabled')
         self.runtime.require_motion_permission()
         guard = Workcell(self.config)
         with self.lock:
@@ -208,7 +218,7 @@ class Executor:
             q,bounds = self.validator(runtime.read_monitor_snapshot(),binding)
             path,_ = self.planner(q,bounds,**params)
             frames,timing = servo.schedule(path)
-            if accepted_ms != timing['proposed_ms']:
+            if accepted_ms is not None and accepted_ms != timing['proposed_ms']:
                 raise ValueError('duration_not_accepted')
             for target in frames:
                 if self.cancel.is_set():

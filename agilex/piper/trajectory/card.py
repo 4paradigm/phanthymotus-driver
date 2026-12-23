@@ -99,6 +99,7 @@ class Card:
 
     def get_tool(self):
         actions = {'get_status':([], '读取驱动反馈和预览阻塞原因'),
+                   'preview_current':([], '从当前姿态预览默认 8 字，返回简明结果'),
                    'preview':(list(FIELDS),'按已配置机械臂当前姿态预览 XZ 平面 8 字，禁止宣称已运动'),
                    'start':([], '初始化本卡，不启动驱动'), 'stop':([], '结束本卡调用，不控制机械臂'),
                    'info':([], '查看能力')}
@@ -110,11 +111,13 @@ class Card:
                            execution_readiness=([], '只读查询执行许可、工作空间、连接和控制器状态'),
                            execution_status=([], '查询轨迹执行进度及反馈'),
                            cancel_execution=([], '请求停止轨迹任务，查询状态确认'))
+            if (self.arm_side, self.binding) == ('left', 'can_b'):
+                actions['draw_eight'] = (list(FIELDS), '真机画8字：从 CAN-B 左臂当前姿态开始；宽、高和规划时长可选，实际执行使用建议时长')
             props.update(accepted_ms={'type':'integer','minimum':1},
                          confirm_motion={'type':'boolean','default':False})
         schema = action_schema(actions,props)
         schema['properties']['action']['default']='get_status'
-        return tool(NAME,'actuator',f'{self.arm_side} PiPER IK 轨迹预览。真机执行须由现场操作员授权并确认工作空间。',schema)
+        return tool(NAME,'actuator',f'{self.arm_side} PiPER 8 字轨迹规划与控制。真机执行须由现场操作员授权并确认工作空间。',schema)
 
     def dispatch(self, action, args):
         result = dict(arm=self.arm_side, executed=False, motion_output=False,
@@ -129,6 +132,11 @@ class Card:
             if self.executor and action in ('execution_status','cancel_execution') and not args:
                 state = self.executor.status() if action=='execution_status' else self.executor.stop()
                 return dict(result,**state)
+            if self.executor and action == 'draw_eight' and (self.arm_side, self.binding) == ('left', 'can_b'):
+                if any(k not in FIELDS or type(v) != int or not FIELDS[k][1] <= v <= FIELDS[k][2]
+                       for k, v in args.items()):
+                    raise ValueError('invalid_parameters')
+                return dict(result, **self.executor.launch_current(dict(CARD_DEFAULTS, **args)))
             if self.executor and action=='execute':
                 accepted = args.pop('accepted_ms',None)
                 confirm = args.pop('confirm_motion',None)
@@ -136,8 +144,8 @@ class Card:
                        for k,v in args.items()):
                     raise ValueError('invalid_parameters')
                 return dict(result,**self.executor.launch(dict(CARD_DEFAULTS,**args),accepted,confirm))
-            if action not in ('get_status','preview','execution_readiness') or (
-                    action=='execution_readiness' and (not self.executor or args)):
+            if action not in ('get_status','preview','preview_current','execution_readiness') or (
+                    action=='execution_readiness' and (not self.executor or args) or action=='preview_current' and args):
                 raise ValueError('motion_or_unknown_action_denied')
             if any(k not in FIELDS or type(v)!=int or not FIELDS[k][1]<=v<=FIELDS[k][2]
                    for k,v in args.items()):
@@ -150,7 +158,7 @@ class Card:
             result.update({k:s.get(k) for k in ('connected','fresh','can_interface','feedback_time',
                                                'joints_deg','joint_limits_deg','busy','motion_enabled',
                                                'control_mode','enabled','faults')})
-            if self.executor and action in ('get_status','preview','execution_readiness'):
+            if self.executor and action in ('get_status','preview','preview_current','execution_readiness'):
                 readiness = self.executor.readiness(s)
                 result.update(readiness)
                 if action=='execution_readiness':
@@ -172,6 +180,12 @@ class Card:
                     if str(exc) not in blockers:
                         blockers.append(str(exc))
                     result['execution_ready']=False
+            if action == 'preview_current':
+                return dict(state='preview_only', arm=self.arm_side, can_interface=self.binding,
+                            center_mm=[round(v, 1) for v in path[0]['xyz_mm']],
+                            proposed_ms=timing['proposed_ms'], motion_output=False,
+                            workcell_preview=result.get('workcell_preview', 'unchecked'),
+                            execution_blockers=result.get('execution_blockers'), **CARD_DEFAULTS)
             return dict(result,state='preview_only',plane='base_XZ',samples=len(path),
                         offline_servo_timing=timing,
                         duration_ms=path[-1]['ms'], min_self_gap_mm=gap,
