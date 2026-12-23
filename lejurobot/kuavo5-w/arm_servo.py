@@ -19,7 +19,6 @@ import threading
 import time
 
 from common.control import ControlSink, LatchedUrdfPublisher
-from arm_fast_client import ArmFastBridgeClient
 
 ARM_JOINT_NAMES = tuple(
     f'zarm_{side}{i}_joint' for side in ('l', 'r') for i in range(1, 8)
@@ -29,16 +28,16 @@ DOF = len(ARM_JOINT_NAMES)
 ARM_JOINT_OFFSET = 4
 CARD_CONTROL_MODE = 3
 
-# Safety & streaming thresholds (initial conservative estimates aligned with sibling arm servo cards):
-# - DEFAULT_EXPECTED_HZ (50 Hz) / MAX_HZ (50 Hz): Kuavo `/kuavo_arm_traj` tracks single-point JointState
-#   targets directly without inter-frame spline interpolation; 20 Hz (50 ms steps) showed visible stepping
-#   during Kuavo 5-W #026 dual-arm circle+square tests, whereas 50 Hz (20 ms steps) cuts per-step delta
-#   from 0.05 rad to 0.02 rad at 1.0 rad/s.
-# - WATCHDOG_MS (250 ms): ~12 missed frames at 50 Hz before holding measured pose on stream stall.
-# - MAX_OBS_AGE_MS (300 ms): aligned with sibling arm servos (rm75/tianyi2.0) to cap observation staleness.
-# - MAX_COMMAND_TTL_MS (300 ms): caps upstream `ttl_ms` in both ControlSink and post-enable `_fresh()`.
-# - DEFAULT_MAX_SPEED_RAD_S (1.0 rad/s): conservative estimated cap (~57 deg/s, well below vendor joint peak);
-#   `max_delta_per_step = max_speed_rad_s / expected_hz` is derived directly from this cap.
+# Safety & streaming thresholds (verified on Kuavo 5-W #026 at 50 Hz):
+# - DEFAULT_EXPECTED_HZ (50 Hz) / MAX_HZ (100 Hz): Kuavo `/kuavo_arm_traj` tracks single-point JointState
+#   targets directly without inter-frame spline interpolation; 50 Hz (20 ms steps) cuts per-step delta
+#   from 0.05 rad (20 Hz) to 0.02 rad at 1.0 rad/s, while MAX_HZ=100 Hz leaves headroom for visual servoing.
+# - WATCHDOG_MS (400 ms): ~20 missed frames at 50 Hz before holding measured pose on stream stall.
+# - MAX_OBS_AGE_MS (600 ms): absorbs brief ROS 1/2 bridge scheduling jitter while still rejecting stale sensors.
+# - MAX_COMMAND_TTL_MS (400 ms): caps upstream `ttl_ms` in both ControlSink and post-enable `_fresh()`.
+# - DEFAULT_MAX_SPEED_RAD_S (1.0 rad/s): conservative nominal slew cap (~57 deg/s, well below vendor joint peak);
+#   `max_delta_per_step = max_speed_rad_s / expected_hz` enforces per-step rate, while `max_velocity` carries
+#   >=3x jitter headroom (>=3.0 rad/s) so two valid frames arriving a few ms apart are not falsely rejected.
 DEFAULT_EXPECTED_HZ = 50.0
 MAX_HZ = 100.0
 WATCHDOG_MS = 400
@@ -47,8 +46,8 @@ MAX_COMMAND_TTL_MS = 400
 DEFAULT_MAX_SPEED_RAD_S = 1.0
 BOUNDS_CACHE_TTL_S = 0.5
 VELOCITY_EMA_ALPHA = 0.6
-# Fallback bounds exposed in info() before runtime model discovery completes;
-# live motion in _apply() still requires verified sensors.joint_bounds('arm').
+# Fallback bounds used only in dry_run mode when no live hardware model is attached;
+# live motion in _apply() and info()['control_interface'] require verified sensors.joint_bounds('arm').
 _FALLBACK_LOWER = tuple([-math.pi] * DOF)
 _FALLBACK_UPPER = tuple([math.pi] * DOF)
 
@@ -174,15 +173,6 @@ class ArmServo:
         self._last_applied_rad: list[float] | None = None
         self._last_applied_mono = 0.0
         self._last_vel_rad_s: list[float] | None = None
-        use_fast_bridge = bool(cfg.get('fast_bridge', True)) and not dry_run
-        self._fast_bridge = (
-            ArmFastBridgeClient(
-                cmd_port=int(cfg.get('fast_bridge_cmd_port', 15751)),
-                sensor_port=int(cfg.get('fast_bridge_sensor_port', 15752)),
-            )
-            if use_fast_bridge
-            else None
-        )
 
     def tool(self) -> dict:
         return {
@@ -191,7 +181,7 @@ class ArmServo:
             'multiInstance': False,
             'description': (
                 'Kuavo 5-W 14维双臂连续伺服卡（rad，motus.control/1 joint_position）；'
-                '可直连 ActuCore ik / vla 卡片，经 ControlSink 限位、步长与 300ms 看门狗保护后下发 /kuavo_arm_traj；'
+                f'可直连 ActuCore ik / vla 卡片，经 ControlSink 限位、步长与 {WATCHDOG_MS}ms 看门狗保护后下发 /kuavo_arm_traj；'
                 '与 arm 卡片互斥，显式 arm 命令会暂停本流。'
             ),
             'topic_in': [
@@ -235,10 +225,6 @@ class ArmServo:
         return urdf if isinstance(urdf, str) and urdf.strip() else None
 
     def _measured_arm_rad(self) -> list[float] | None:
-        if self._fast_bridge is not None:
-            fast = self._fast_bridge.latest_arm_rad(max_age_s=MAX_OBS_AGE_MS / 1000.0)
-            if fast is not None:
-                return fast
         measured = self.bundle.sensors.joint_positions()
         end = ARM_JOINT_OFFSET + DOF
         if not measured or len(measured[0]) < end:
@@ -267,8 +253,8 @@ class ArmServo:
             on_watchdog=self._hold,
             on_abort=self._hold,
             # joint_position sink: holding the last target across a single delayed frame is safe;
-            # firing _hold() on 50ms command TTL expiry yanks the arm backward to lagging measured pose
-            # and drops the lease mid-trajectory. Stream loss is protected by watchdog_ms (250ms).
+            # firing _hold() on command TTL expiry yanks the arm backward to lagging measured pose
+            # and drops the lease mid-trajectory. Stream loss is protected by watchdog_ms (400ms).
             hold_on_command_expiry=False,
         )
         measured = self._measured_arm_rad()
@@ -291,14 +277,17 @@ class ArmServo:
                 'input': self._topic,
                 'urdf_topic': self._urdf_topic,
                 'urdf_published': self._urdf_pub.published,
-                'transport': 'udp_binary' if (self._fast_bridge and self._fast_bridge.alive) else 'rosbridge',
                 'dry_run': self._dry_run,
                 'limits_verified': verified,
-                'control_interface': build_descriptor(
-                    bounds,
-                    expected_hz=self._expected_hz,
-                    max_speed_rad_s=self._max_speed,
-                    urdf_topic=self._urdf_topic,
+                'control_interface': (
+                    build_descriptor(
+                        bounds,
+                        expected_hz=self._expected_hz,
+                        max_speed_rad_s=self._max_speed,
+                        urdf_topic=self._urdf_topic,
+                    )
+                    if (verified or self._dry_run)
+                    else None
                 ),
                 'applied': self._applied,
                 'last': self._last,
@@ -430,7 +419,7 @@ class ArmServo:
                 session = self._session
             try:
                 if command is not None:
-                    if sink._last_values is None:
+                    if not sink.has_baseline:
                         measured = self._measured_arm_rad()
                         if measured is not None:
                             sink.rebase(measured)
@@ -487,8 +476,6 @@ class ArmServo:
         return True
 
     def _publish_arm_deg(self, deg_values: list[float], vel_deg_s: list[float] | None = None):
-        if self._fast_bridge is not None and self._fast_bridge.publish_arm_deg(deg_values, vel_deg_s=vel_deg_s):
-            return
         # Vendor `/kuavo_arm_traj` expects names ['joint1'..'joint14'] (same convention as device.py:559).
         self.bundle.ros1.publish(
             '/kuavo_arm_traj',
@@ -640,8 +627,6 @@ class ArmServo:
         self._closed.set()
         self._wakeup.set()
         self.preempt()
-        if self._fast_bridge is not None:
-            self._fast_bridge.close()
         sub = None
         with self._lock:
             sub = self._subscription

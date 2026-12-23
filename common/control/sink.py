@@ -394,6 +394,11 @@ class ControlSink:
                 ))
         return None
 
+    @property
+    def has_baseline(self) -> bool:
+        """Whether a confirmed joint/pose slew baseline has been recorded."""
+        return self._last_values is not None
+
     def rebase(self, actual_values) -> None:
         """Synchronise the slew baseline after a driver's confirmed output.
 

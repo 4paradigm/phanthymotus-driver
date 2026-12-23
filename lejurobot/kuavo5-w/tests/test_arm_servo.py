@@ -568,64 +568,25 @@ def test_event_driven_dispatch_preserves_50hz_stream(monkeypatch):
         servo.close()
 
 
-def test_binary_udp_fast_bridge_and_velocity_feedforward_100hz(monkeypatch):
-    """100 Hz ArmServo uses loopback binary UDP fast bridge with velocity feedforward when alive."""
-    import socket
-    from arm_fast_client import ArmFastBridgeClient, decode_sensor_packet, encode_cmd_packet
-    from host.arm_fast_bridge import decode_cmd_packet, encode_sensor_packet
-
-    # 1. Packet codec round-trip + NaN rejection
-    pkt = encode_cmd_packet(7, [1.5] * 14, vel_deg_s=[10.0] * 14, stamp_ns=123456)
-    seq, ts, pos, vel = decode_cmd_packet(pkt)
-    assert seq == 7 and ts == 123456
-    assert pos == pytest.approx([1.5] * 14)
-    assert vel == pytest.approx([10.0] * 14)
-    with pytest.raises(ValueError):
-        encode_cmd_packet(1, [float('nan')] * 14)
-
-    spkt = encode_sensor_packet(999, [0.1] * 20, [0.2] * 20)
-    sts, sq, sv = decode_sensor_packet(spkt)
-    assert sts == 999 and sq[4] == pytest.approx(0.1) and sv[4] == pytest.approx(0.2)
-
-    # 2. End-to-end loopback UDP fast bridge with 100 Hz ArmServo
+def test_velocity_feedforward_and_unverified_info_hides_fabricated_limits(monkeypatch):
+    """ArmServo computes EMA velocity feedforward on /kuavo_arm_traj and omits fabricated limits before verification."""
     _String = _install_std_msgs(monkeypatch)
-    cmd_rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    cmd_rx.bind(('127.0.0.1', 0))
-    cmd_rx.settimeout(1.0)
-    cmd_port = cmd_rx.getsockname()[1]
 
-    # Pick an ephemeral free port for sensor RX
-    tmp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    tmp_sock.bind(('127.0.0.1', 0))
-    sen_port = tmp_sock.getsockname()[1]
-    tmp_sock.close()
+    # 1. Before runtime limits are verified (non-dry-run), info() must not expose fabricated [-pi, pi] limits
+    unverified_bundle = _FakeBundle(verified_bounds=False)
+    unverified_servo = ArmServo(unverified_bundle, _FakeNode())
+    unverified_info = unverified_servo.info()
+    assert unverified_info['limits_verified'] is False
+    assert unverified_info['control_interface'] is None
+    unverified_servo.close()
 
+    # 2. Verified ArmServo publishes EMA-smoothed velocity feedforward over rosbridge and uses sink.has_baseline
     bundle = _FakeBundle(verified_bounds=True)
     node = _FakeNode()
-    servo = ArmServo(
-        bundle,
-        node,
-        config={
-            'expected_hz': 100.0,
-            'max_speed_rad_s': 2.0,
-            'fast_bridge': True,
-            'fast_bridge_cmd_port': cmd_port,
-            'fast_bridge_sensor_port': sen_port,
-        },
-    )
-    sen_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    servo = ArmServo(bundle, node, config={'expected_hz': 100.0, 'max_speed_rad_s': 2.0})
     try:
-        # Before host bridge heartbeat arrives, transport falls back to rosbridge
-        assert servo.info()['transport'] == 'rosbridge'
-        # Push a binary KSEN sensor packet to wake fast bridge
-        sen_tx.sendto(encode_sensor_packet(time.time_ns(), [0.0] * 20, [0.0] * 20), ('127.0.0.1', sen_port))
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline and servo.info()['transport'] != 'udp_binary':
-            time.sleep(0.01)
-        assert servo.info()['transport'] == 'udp_binary'
-
         assert servo.dispatch('start', {'input_topic': '/actucore/ik/cmd'})['state'] == 'ready'
-        # Send frame 1 and wait until applied, then send frame 2 15ms later to verify non-zero velocity feedforward
+        assert servo._sink.has_baseline is True
         node.subscriptions[0].cb(_String(json.dumps(_cmd([0.01] * 14, seq=1))))
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline and servo.info()['applied'] < 1:
@@ -636,21 +597,9 @@ def test_binary_udp_fast_bridge_and_velocity_feedforward_100hz(monkeypatch):
         while time.monotonic() < deadline and servo.info()['applied'] < 2:
             time.sleep(0.005)
 
-        received = []
-        t_end = time.monotonic() + 1.0
-        while time.monotonic() < t_end and len(received) < 2:
-            try:
-                data, _ = cmd_rx.recvfrom(512)
-                received.append(decode_cmd_packet(data))
-            except socket.timeout:
-                break
-        # Must have bypassed rosbridge completely (zero ros1.published) and sent binary UDP packets
-        assert bundle.ros1.published == []
-        assert len(received) == 2  # frame 1 + frame 2
-        # Frame 2 has non-zero clamped velocity feedforward in deg/s
-        assert received[1][3] is not None
-        assert received[1][3][0] > 0.0
+        traj_msgs = [msg for topic, _, msg in bundle.ros1.published if topic == '/kuavo_arm_traj']
+        assert len(traj_msgs) >= 2  # frame 1 + frame 2
+        # Final frame carries non-zero clamped velocity feedforward in deg/s
+        assert all(0.0 < v <= math.degrees(2.0) + 1e-6 for v in traj_msgs[-1]['velocity'])
     finally:
         servo.close()
-        cmd_rx.close()
-        sen_tx.close()
