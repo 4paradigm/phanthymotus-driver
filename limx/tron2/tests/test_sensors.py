@@ -570,7 +570,21 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(error)
         error, status = await self.call('safety_guard', **dict(report, intruded=False))
         self.assertFalse(error, status)
-        self.assertFalse(status['intrusion']['intruded'])
+        self.assertTrue(status['intrusion']['intruded'])  # Early false cannot cancel the alert.
+
+    async def test_guard_verification_never_clears_pinned_or_uncertain_state(self):
+        self.adapter.enabled.append('safety_guard')
+        clear = dict(action='clear_latch', confirm_scene_safe=True, verify_only=True)
+        safety = self.adapter.safety
+        original = safety.guard
+        error, result = await self.call('safety_guard', **clear)
+        self.assertFalse(error, result)
+        self.assertIs(original, safety.guard)
+        safety._manual_arm = 'left'
+        error, _ = await self.call('safety_guard', **clear)
+        self.assertTrue(error)
+        self.assertEqual(safety._manual_arm, 'left')
+        safety._manual_arm = None
         self.adapter.reader.motion_uncertain = True
         error, _ = await self.call('safety_guard', **clear)
         self.assertTrue(error)
@@ -602,9 +616,9 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.adapter.enabled.append('safety_guard')
         tool = next(t for t in self.adapter.tools() if t['name'] == 'safety_guard')
         self.assertEqual(set(tool['inputSchema']['properties']['action']['enum']),
-                         {'status', 'check_safety', 'set_contactable', 'set_holding', 'reload_scene', 'clear_latch', 'report_intrusion'})
-        self.assertEqual(tool['inputSchema']['x-action-params']['clear_latch']['params'], ['confirm_scene_safe', 'verify_only'])
-        self.assertEqual(tool['inputSchema']['properties']['confirm_scene_safe']['type'], 'boolean')
+                         {'status', 'check_safety', 'set_contactable', 'set_holding', 'reload_scene', 'report_intrusion'})
+        for hidden in ('clear_latch', 'confirm_scene_safe', 'operator_token'):
+            self.assertNotIn(hidden, json.dumps(tool))
         error, result = await self.call('safety_guard', action='status', _trace_id='ok')
         self.assertFalse(error, result)
         self.assertIn('busy', result)
@@ -643,6 +657,33 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(error)
         self.assertEqual(safety.guard.held_object.arm, 'left')
 
+    async def test_guard_operator_secret_is_conditional_and_never_echoed(self):
+        self.adapter.enabled.append('safety_guard')
+        clear = dict(action='clear_latch', confirm_scene_safe=True)
+        secret = 'test-only-密钥'
+        with patch.dict(os.environ):
+            for value in (None, ''):
+                if value is None:
+                    os.environ.pop('SAFETY_OPERATOR_TOKEN', None)
+                else:
+                    os.environ['SAFETY_OPERATOR_TOKEN'] = value
+                self.adapter.reader.motion_uncertain = True
+                error, result = await self.call('safety_guard', **clear)
+                self.assertFalse(error, result)
+                self.assertFalse(result['motion_uncertain'])
+            self.adapter.reader.motion_uncertain = True
+            os.environ['SAFETY_OPERATOR_TOKEN'] = secret
+            invalid = [clear, dict(clear, verify_only=1, operator_token=secret),
+                       dict(action='status', operator_token=secret)]
+            invalid.extend(dict(clear, operator_token=x) for x in (None, 1, True, '', 'invalid-token'))
+            for args in invalid:
+                error, result = await self.call('safety_guard', **args)
+                self.assertTrue(error)
+                self.assertNotIn(secret, str(result))
+                self.assertNotIn('invalid-token', str(result))
+                self.assertTrue(self.adapter.reader.motion_uncertain)
+
+    @patch.dict(os.environ, SAFETY_OPERATOR_TOKEN='test-only-密钥')
     async def test_guard_operator_clear_requires_idle_and_explicit_true(self):
         self.adapter.enabled.append('safety_guard')
         safety = self.adapter.safety
@@ -657,8 +698,8 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['holding']['axis_in_tcp'], [0, 1, 0])
 
         safety._state, safety._manual, reader.motion_uncertain = 'unconfirmed', True, True
-        clear = dict(action='clear_latch', confirm_scene_safe=True)
-        invalid = [{'action': 'clear_latch'}]
+        clear = dict(action='clear_latch', confirm_scene_safe=True, operator_token='test-only-密钥')
+        invalid = [dict(action='clear_latch', operator_token=clear['operator_token'])]
         invalid.extend(dict(clear, confirm_scene_safe=v) for v in (False, 1, 'true', None))
         for args in invalid:
             error, _ = await self.call('safety_guard', **args)
@@ -684,7 +725,9 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(error, after)
         self.assertEqual(after['recovery'], 'idle')
         self.assertFalse(after['busy'] or after['motion_uncertain'] or after['manual_unload_required'])
-        self.assertEqual(after['holding'], result['holding'])
+        self.assertIsNone(after['holding'])
+        self.assertIsNone(safety.protected_arm)
+        self.assertNotIn(clear['operator_token'], str(after))
         reader.ws.send_json.assert_not_called()
 
     async def test_arm_control_tool_appears_when_enabled(self):

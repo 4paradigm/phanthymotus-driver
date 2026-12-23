@@ -1,5 +1,7 @@
 """TRON2 MCP entry point. This card never enables or bypasses output checks."""
+import hmac
 import math
+import os
 import re
 from copy import copy
 
@@ -18,18 +20,19 @@ PARAMS = {
 OPTIONAL = {
     "check_safety": ["objects", "holding"],
     "report_intrusion": ["ttl_s", "verify_only"],
-    "clear_latch": ["verify_only"],
+    "clear_latch": ["verify_only", "operator_token"],
 }
 
 
 def tool(metadata):
+    public = {name: params for name, params in PARAMS.items() if name != "clear_latch"}
     return {
         "name": "safety_guard", "type": "actuator", "multiInstance": False,
         "description": "碰撞预检和场景管理，不下发动作；关闭卡片不会关闭电机输出前检查。",
         "inputSchema": {
             "type": "object", "additionalProperties": False, "required": ["action"],
             "properties": {
-                "action": {"type": "string", "enum": list(PARAMS)},
+                "action": {"type": "string", "enum": list(public)},
                 "q_waypoints": {"type": "array", "minItems": 1, "maxItems": 64,
                                 "items": {"type": "array", "minItems": 16, "maxItems": 16,
                                           "items": {"type": "number"}},
@@ -40,8 +43,6 @@ def tool(metadata):
                             "properties": {"axis_in_tcp": {"type": ["array", "null"], "minItems": 3,
                                                            "maxItems": 3, "items": {"type": "number"}}},
                             "description": "arm, offset_in_tcp, half_length, radius，单位m；可选单位向量axis_in_tcp，默认+X。卸载后传null。"},
-                "confirm_scene_safe": {"type": "boolean", "enum": [True],
-                                       "description": "仅限现场操作员：确认机器人已完全停止且现场安全后，显式传true解除锁定。"},
                 "intruded": {"type": "boolean", "description": "当前来源是否检测到入侵。"},
                 "source": {"type": "string", "minLength": 1, "maxLength": 128},
                 "min_distance_m": {"type": "number", "minimum": 0},
@@ -50,7 +51,7 @@ def tool(metadata):
                 **metadata,
             },
             "x-action-params": {action: {"params": params + OPTIONAL.get(action, [])}
-                                for action, params in PARAMS.items()},
+                                for action, params in public.items()},
         },
     }
 
@@ -141,7 +142,19 @@ def call(safety, args):
                         or state["holding"] is not None or state["recovery"] != "idle"
                         or state["intrusion"]["intruded"]):
                     raise ValueError("Verification cannot clear a live or latched state")
-            safety.clear_latch(args["confirm_scene_safe"])
+                safety.clear_latch(args["confirm_scene_safe"], verify_only=True)
+            else:
+                expected = os.environ.get("SAFETY_OPERATOR_TOKEN")
+                if expected:
+                    supplied = args.get("operator_token")
+                    try:
+                        authorized = isinstance(supplied, str) and hmac.compare_digest(
+                            expected.encode(), supplied.encode())
+                    except UnicodeError:
+                        authorized = False
+                    if not authorized:
+                        raise ValueError("Operator authorization required")
+                safety.clear_latch(args["confirm_scene_safe"])
         return safety.status()
     except (OverflowError, OSError) as exc:
         raise ValueError("Invalid safety input or unreadable local scene") from exc

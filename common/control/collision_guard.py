@@ -7,6 +7,9 @@ from typing import Protocol
 
 import numpy as np
 
+MAX_SAMPLES = 8000
+_CONTACT_MARGIN_M = .010
+
 
 def _dot(a, b):
     return np.einsum("...i,...i->...", a, b)
@@ -334,6 +337,8 @@ class CollisionGuard:
             lower = (offset - span[:, None] - outer).max(axis=-1)
             lower -= radius[:, None] + margins
             n = len(self.static_obstacles)
+            if objects:
+                lower[:, n:] -= _CONTACT_MARGIN_M
             candidates = lower <= max(best, 0.05 if objects else 0.0) + 1e-10
             if held is not None:
                 candidates[-1, n:] = False
@@ -350,6 +355,8 @@ class CollisionGuard:
                             speed = min(speed, float(obj.approach_speed_scale))
                             force = min(force or math.inf, obj.max_gripper_force)
                         gap[k] = math.inf
+                    else:
+                        gap[k] -= _CONTACT_MARGIN_M
                 k = np.argmin(gap)
                 if gap[k] < best:
                     best, pair = float(gap[k]), (names[i[k]], labels[j[k]])
@@ -362,21 +369,27 @@ class CollisionGuard:
                                  reason="" if safe else f"{kind}: {pair[0]} vs {pair[1]} ({best:.6g} m)")
 
     def check_trajectory(self, q_waypoints, *, max_step_rad=0.05, holding=None):
-        """Check endpoints and interior samples. violating_step is a zero-based sample index."""
+        """Sample by L1 joint travel. violating_step is a zero-based sample index."""
         _number(max_step_rad)
         step = min(max_step_rad, 0.05)
         path = np.asarray(q_waypoints)
         if path.ndim != 2 or not path.size:
             raise ValueError("expected a nonempty matrix of waypoints")
-        path = _array(path, path.shape)
-        budget = np.sum(np.ceil(np.max(np.abs(np.diff(path, axis=0)), axis=1) / step))
-        if budget + len(path) > 100000:
+        if len(path) > MAX_SAMPLES:
+            raise ValueError("trajectory sampling budget exceeded")
+        # Include one initial sample, then at least one per edge (even repeats).
+        # Check the exact counts before integer conversion or any FK evaluation.
+        with np.errstate(over="ignore", invalid="ignore"):
+            path = _array(path, path.shape)
+            travel = np.abs(np.diff(path, axis=0, prepend=path[:1])).sum(axis=1)
+            counts = np.maximum(1, np.ceil(travel / step))
+            budget = counts.sum()
+        if not math.isfinite(budget) or budget > MAX_SAMPLES:
             raise ValueError("trajectory sampling budget exceeded")
         best = None
         count, speed, force = 0, 1.0, None
         start = path[0]
-        for end in path:
-            steps = max(1, math.ceil(float(np.max(np.abs(end - start))) / step))
+        for end, steps in zip(path, counts.astype(int).tolist()):
             for k in range(1, steps + 1):
                 q = end if k == steps else start + (end - start) * (k / steps)
                 result = self.check_pose(q, holding=holding)

@@ -107,6 +107,8 @@ class ArmServoPlugin:
         self.gripper_target = None
         self.gripper_task = None
         self.gripper_commands = 0
+        self._speed_scale = 1.0
+        self._gripper_limits = {}
         self.deadline = 0.
         self.output_task = self.watchdog_task = None
         self.commands = self.applied = self.overwritten = 0
@@ -202,7 +204,7 @@ class ArmServoPlugin:
         result = safety.check_trajectory([safety.current_q(), target])
         self._speed_scale = result.recommended_speed_scale
         if result.safe:
-            self._gripper_limits = (int(100 * self._speed_scale),
+            self._gripper_limits = (max(1, int(100 * self._speed_scale)),
                                     min(50, int(result.max_gripper_force)) if result.in_contactable_approach else 50)
         return result
 

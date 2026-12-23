@@ -37,7 +37,35 @@ class MonitorTests(unittest.TestCase):
         monitor.update(True, "side", .12, ttl_s=1.)
         self.assertEqual(monitor(), {"intruded": True, "source": "side", "min_distance_m": .12})
         monitor.update(False, "side", 1.)
+        self.assertEqual(monitor(), {"intruded": True, "source": "side", "min_distance_m": .12})
+        now[0] += 1.
         self.assertEqual(monitor()["source"], "front")
+        now[0] += 1.
+        self.assertFalse(monitor()["intruded"])
+
+    def test_real_alarm_cannot_be_shortened_but_healthy_heartbeat_outlasts_it(self):
+        now = [10.]
+        monitor = DynamicIntrusionMonitor(fail_closed_on_stale=True, clock=lambda: now[0])
+        monitor.update(True, "front", .12, ttl_s=5.)
+        now[0] = 11.
+        monitor.update(True, "front", .75, ttl_s=1.)
+        now[0] = 13.
+        self.assertEqual(monitor(), {"intruded": True, "source": "front", "min_distance_m": .12})
+        monitor.update(False, "front", 1., ttl_s=5.)
+        self.assertTrue(monitor()["intruded"])
+        now[0] = 15.
+        self.assertEqual(monitor(), {"intruded": False, "source": "front", "min_distance_m": 1.})
+        now[0] = 18.
+        self.assertEqual(monitor()["source"], "stale:front")
+
+    def test_verification_can_clear_early_without_registering_a_sensor(self):
+        now = [10.]
+        monitor = DynamicIntrusionMonitor(fail_closed_on_stale=True, clock=lambda: now[0])
+        source = "verify_safety_guard:" + "a" * 32
+        monitor.update(True, source, .08)
+        self.assertTrue(monitor()["intruded"])
+        monitor.update(False, source, .08)
+        self.assertFalse(monitor()["intruded"])
         now[0] += 2.
         self.assertFalse(monitor()["intruded"])
 
@@ -114,6 +142,9 @@ class VerifyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_report_holds_stream_until_clear_and_fresh_command(self):
         await self.servo.call({"action": "start", "input_topic": "/test/heartbeat"})
+        now = [10.]
+        self.safety.intrusion._clock = lambda: now[0]
+        self.assertFalse(self.safety.intrusion()["intruded"])
         hazard = {"source": "front", "min_distance_m": .12, "ttl_s": 5.}
         state = await self.guard("report_intrusion", intruded=True, **hazard)
         self.assertTrue(state["intrusion"]["intruded"])
@@ -123,6 +154,12 @@ class VerifyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.servo.last_outcome["verdict"], "dropped")
         self.assertIsNone(self.safety.status()["last_abort"])
         self.assertFalse(self.safety.busy)
+        state = await self.guard("report_intrusion", intruded=False, **hazard)
+        self.assertTrue(state["intrusion"]["intruded"])
+        now[0] += 5.
+        self.assertEqual(self.safety.intrusion()["source"], "stale:front")
+        result = await self.guard("check_safety", q_waypoints=[[0.] * 16])
+        self.assertEqual(result["kind"], "dynamic_intrusion")
         state = await self.guard("report_intrusion", intruded=False, **hazard)
         self.assertFalse(state["intrusion"]["intruded"])
         self.assertEqual(self.socket.packets, [])

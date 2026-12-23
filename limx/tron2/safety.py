@@ -24,12 +24,13 @@ class Tron2Safety:
     def __init__(self, reader, reset=None, scene_path=None):
         self.reader, self.reset, self.scene_path = reader, reset, scene_path
         self.guard = safety_model.build_guard(scene_path)
-        self.intrusion = DynamicIntrusionMonitor()
+        self.intrusion = DynamicIntrusionMonitor(fail_closed_on_stale=True)
         self.guard.dynamic_intrusion_provider = self.intrusion
         self.retractor = SafeBreadcrumbRetractor()
         self.adapter = self._task = self._last_abort = None
         self._state, self._reason = 'idle', ''
         self._manual = self._submitted = False
+        self._manual_arm = None
         self._serial = getattr(reader, 'serial', None)
         self._stamp = None
 
@@ -39,6 +40,8 @@ class Tron2Safety:
 
     @property
     def protected_arm(self):
+        if self._manual_arm is not None:
+            return self._manual_arm
         held = self.guard.held_object
         return held.arm if held is not None and (self.busy or self._manual) else None
 
@@ -59,7 +62,8 @@ class Tron2Safety:
     def status(self):
         return {
             'busy': self.busy, 'recovery': self._state, 'reason': self._reason,
-            'manual_unload_required': self._manual, 'last_abort': self._last_abort,
+            'manual_unload_required': self._manual or self._manual_arm is not None,
+            'last_abort': self._last_abort,
             'intrusion': self.intrusion(),
             'motion_uncertain': bool(getattr(self.reader, 'motion_uncertain', False)),
             'breadcrumbs': len(self.retractor), 'calibration_verified': safety_model.CALIBRATION_VERIFIED,
@@ -68,8 +72,8 @@ class Tron2Safety:
             'static_obstacles': [obj.name for obj in self.guard.static_obstacles],
         }
 
-    def clear_latch(self, confirm_scene_safe):
-        if confirm_scene_safe is not True:
+    def clear_latch(self, confirm_scene_safe, *, verify_only=False):
+        if type(verify_only) is not bool or confirm_scene_safe is not True:
             raise ValueError('Explicit confirmation of a safe scene required')
         if self._task is not None and not self._task.done():
             raise ValueError('Recovery is still active')
@@ -77,6 +81,12 @@ class Tron2Safety:
         if self._serial and serial and self._serial != serial:
             raise ValueError('Robot identity changed; reinitialize safety')
         self._require_idle(clearing=True)
+        if verify_only:
+            return
+        guard = copy(self.guard)
+        guard.set_holding(None)
+        self.guard = guard
+        self._manual_arm = None
         self._state, self._reason, self._manual = 'idle', '', False
         self.reader.motion_uncertain = False
 
@@ -106,23 +116,26 @@ class Tron2Safety:
         if any(getattr(self.reader, key, None) for key in ('move_pending', 'head_pending', '_pose_servo', 'gripper_pending')):
             raise ValueError('Motion transport in use')
 
+    def _require_scene_editable(self):
+        if self._manual or self._manual_arm is not None:
+            raise ValueError('manual unload required; operator clear_latch required')
+        self._require_idle()
+
     # Publish one snapshot atomically. In-flight read-only checks keep the old scene.
     def set_contactable(self, objects):
-        self._require_idle()
+        self._require_scene_editable()
         guard = copy(self.guard)
         guard.set_contactable(objects)
         self.guard = guard
 
     def set_holding(self, spec):
-        self._require_idle()
+        self._require_scene_editable()
         guard = copy(self.guard)
         guard.set_holding(spec)
         self.guard = guard
-        if spec is None:
-            self._manual = False
 
     def reload_scene(self):
-        self._require_idle()
+        self._require_scene_editable()
         guard = safety_model.build_guard(self.scene_path)
         guard.set_holding(self.guard.held_object)
         guard.dynamic_intrusion_provider = self.guard.dynamic_intrusion_provider
@@ -184,7 +197,7 @@ class Tron2Safety:
         return self._require_step(self.current_q(), q, servo=True)
 
     def _require_step(self, current, q, *, servo):
-        if servo and _delta(current, q) <= .05:
+        if servo and sum(abs(a - b) for a, b in zip(current, q)) <= .05:
             result = self._require_check(self.guard.check_pose, q)
         else:
             result = self.require_trajectory([current, q])
@@ -223,7 +236,10 @@ class Tron2Safety:
         if self.busy or result.safe or result.kind == 'dynamic_intrusion':
             return
         self._last_abort = result.to_dict()
-        self._manual = self.guard.held_object is not None
+        held = self.guard.held_object
+        if self._manual_arm is None and held is not None:
+            self._manual_arm = held.arm
+            self._manual = True
         self._submitted = False
         try:
             if self.adapter is None or self.reset is None:
@@ -232,6 +248,8 @@ class Tron2Safety:
             if servo.running:
                 servo.paused = True
                 servo._clear()
+            if self._manual_arm is not None and (held is None or held.arm != self._manual_arm):
+                raise ValueError('Manual unload arm no longer matches held geometry')
             if servo.dry_run:
                 raise ValueError('Dry run; no automatic motion')
             loop = asyncio.get_running_loop()

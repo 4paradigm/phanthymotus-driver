@@ -68,6 +68,50 @@ def test_only_fingertips_can_touch_and_never_override_static_geometry():
     assert swept.kind == "external_collision" and swept.violating_step > 0
 
 
+def test_contactable_margin_is_non_tip_only_and_survives_broad_phase():
+    objects = [ContactableObject("water", (0, 0, 0), (.02, .12))]
+    wrist = guard(contactable=objects)
+    result = wrist.check_pose([.039, 0])
+    assert result.kind == "external_collision" and result.closest_pair == ("tool", "water")
+    assert result.min_clearance_m == pytest.approx(-.001)
+    assert wrist.check_pose([.041, 0]).safe
+    tip = guard(tip=True, contactable=objects)
+    assert tip.check_pose([.079, 0]).in_contactable_approach
+    assert not tip.check_pose([.081, 0]).in_contactable_approach
+
+    # 65 mm raw clearance would be culled by the 60 mm self gap without the margin.
+    torso = CapsuleSpec("torso", (.175, 0, 0), (.175, .01, 0), .01)
+    hand = CollisionGuard([*wrist.capsules, torso], fk, contactable=objects)
+    assert hand.check_pose([.095, 0]).min_clearance_m == pytest.approx(.055)
+
+
+def test_l1_sweep_detects_diagonal_crossing_even_for_large_requested_step():
+    obstacle = StaticObstacle("edge", (0, 0, 0), (.002,) * 3, margin_m=0)
+    hand = guard(static_obstacles=[obstacle])
+    path = [[-.02, -.02], [.02, .02]]
+    assert all(hand.check_pose(q).safe for q in path)
+    result = hand.check_trajectory(path, max_step_rad=1.)
+    assert result.kind == "external_collision" and result.violating_step == 1
+
+
+def test_l1_budget_counts_initial_and_repeated_samples_before_fk():
+    hand = guard()
+    seen = []
+    hand.fk = lambda q: seen.append(tuple(q)) or fk(q)
+    single = [[0., 0.]]
+    assert hand.check_trajectory(single).safe and len(seen) == 1
+    seen.clear()
+    path = single * 7998 + [[.03, -.03]]  # initial + 7997 repeats + two steps
+    assert hand.check_trajectory(path).safe and len(seen) == 8000
+    assert seen[-2:] == [(.015, -.015), (.03, -.03)]
+    seen.clear()
+    for too_many in (single + path, single * 8001, [[0., 0.], [200., -200.]],
+                     [[1e308, 0.], [-1e308, 0.]]):
+        with pytest.raises(ValueError, match="budget"):
+            hand.check_trajectory(too_many)
+    assert not seen
+
+
 def test_held_capsule_can_hit_torso_when_links_are_clear():
     torso = CapsuleSpec("torso", (0, 0, 0), (0, 0, .1), .04)
     hand = CollisionGuard([torso], fk)

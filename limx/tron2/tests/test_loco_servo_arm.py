@@ -6,7 +6,7 @@ import math
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from arm_servo import ArmServoPlugin, Limiter, build_descriptor, MAX_VELOCITY, MAX_ACCELERATION, CONTROL_JOINT_NAMES
 from common.control import parse_descriptor
@@ -110,6 +110,27 @@ async def feed(p, msg):
 
 
 class ContractTests(unittest.TestCase):
+    def test_servo_limits_before_first_check(self):
+        p = plugin()
+        self.assertEqual(p._speed_scale, 1.0)
+        self.assertEqual(p._gripper_limits, {})
+
+    def test_sub_percent_approach_keeps_positive_gripper_speed(self):
+        p = plugin()
+        p.reader.safety = Mock()
+        result = p.reader.safety.check_trajectory.return_value
+        result.safe = result.in_contactable_approach = True
+        result.max_gripper_force = 40
+        for scale, speed in ((.005, 1), (.35, 35)):
+            result.recommended_speed_scale = scale
+            p.check_pose(message()['values'])
+            self.assertEqual(p._speed_scale, scale)
+            self.assertEqual(p._gripper_limits, (speed, 40))
+        result.in_contactable_approach = False
+        result.recommended_speed_scale = 1.0
+        p.check_pose(message()['values'])
+        self.assertEqual(p._gripper_limits, (100, 50))
+
     def test_descriptor_and_card_follow_r1_structure(self):
         d = parse_descriptor(build_descriptor())
         self.assertEqual(d.dof, 18)

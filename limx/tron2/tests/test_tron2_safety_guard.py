@@ -220,6 +220,15 @@ class GuardedTransportTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(MoveError):
             await self.send(CLIP)
         self.assertTrue(self.safety.status()["manual_unload_required"])
+        # A stale/missing payload projection must not unprotect the latched hand.
+        self.safety.guard.set_holding(None)
+        self.safety._manual = False  # Only the pinned arm remains.
+        with self.assertRaises(ValueError):
+            self.safety.set_holding(None)
+        with self.assertRaises(MoveError):
+            await self.send(TORSO)  # Another abort cannot overwrite the pin.
+        self.assertTrue(self.safety.status()["manual_unload_required"])
+        self.assertEqual(self.safety.protected_arm, "left")
         request = {"left_opening": 94, "left_speed": 70, "left_force": 30}
         with self.assertRaises(MoveError) as error:
             await self.reader.send_gripper(request)
@@ -230,14 +239,14 @@ class GuardedTransportTests(unittest.IsolatedAsyncioTestCase):
             await self.reader.send_arm_grippers((1., .5), token)
         self.assertEqual(self.socket.packets[-1]["data"],
                          {"right_opening": 50, "right_speed": 100, "right_force": 50})
-        self.safety.set_holding(None)
+        self.safety.clear_latch(True)
         await self.reader.send_gripper(request)
         self.assertEqual(self.socket.packets[-1]["data"], request)
 
     async def test_servoj_fast_path_and_measured_breadcrumb(self):
         guard, history = self.safety.guard, self.safety.retractor
         for send in (self.reader.send_arm_servoj, self.reader.send_pose_servoj):
-            for delta in (.05, .051):
+            for delta in ((.05,), (.051,), (.03, .03)):
                 with (
                     self.subTest(writer=send.__name__, delta=delta),
                     self.reader.pose_servo({}) as token,
@@ -246,11 +255,11 @@ class GuardedTransportTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(history, "record", wraps=history.record) as record,
                 ):
                     start = self.socket.feedback.q = [0.] * 16
-                    target = [delta] + start[1:]
+                    target = list(delta) + start[len(delta):]
                     await send(target, token)
                     self.assertEqual(self.socket.packets[-1]["data"]["q"], target)
                     self.assertEqual(list(record.call_args.args[0]), start)
-                    if delta <= .05:
+                    if sum(delta) <= .05:
                         sweep.assert_not_called()
                         pose.assert_called_once()
                         self.assertEqual(list(pose.call_args.args[0]), target)
@@ -259,8 +268,9 @@ class GuardedTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_servoj_short_step_still_checks_freshness_and_held_collision(self):
         self.safety.set_holding(HELD)
-        # Consecutive samples 0.0383 rad apart straddle the marble lip.
-        start, target = np.linspace(BELOW, CLIP, 11)[7:9].tolist()
+        # Consecutive samples straddle the marble lip inside the L1 fast path.
+        start, target = np.linspace(BELOW, CLIP, 21)[14:16].tolist()
+        self.assertLessEqual(np.sum(np.abs(np.subtract(start, target))), .05)
         self.assertTrue(self.safety.guard.check_pose(start).safe)
         self.socket.feedback.q = start
         for send in (self.reader.send_arm_servoj, self.reader.send_pose_servoj):
@@ -519,6 +529,33 @@ class GuardedTransportTests(unittest.IsolatedAsyncioTestCase):
         await self.retract_holding()
         self.assertEqual(self.safety.status()["recovery"], "refused")
         self.assertEqual(self.socket.packets, [])
+
+    async def test_completed_loaded_recovery_pins_arm_until_operator_clear(self):
+        await self.retract_holding()
+        safety = self.safety
+        self.assertEqual(safety.status()["recovery"], "completed")
+        guard = safety.guard
+        right = HeldObjectSpec("right", HELD.offset_in_tcp, HELD.half_length, HELD.radius)
+        for setter, args in ((safety.set_holding, (None,)), (safety.set_holding, (right,)),
+                             (safety.set_contactable, ([bottle(.2)],)), (safety.reload_scene, ())):
+            with self.subTest(setter=setter.__name__, args=args), self.assertRaisesRegex(
+                    ValueError, "manual unload required; operator clear_latch required"):
+                setter(*args)
+        for invalid in (False, 1, "true", None):
+            with self.assertRaises(ValueError):
+                safety.clear_latch(invalid)
+        with self.reader.pose_servo({}), self.assertRaises(ValueError):
+            safety.clear_latch(True)
+        safety.clear_latch(True, verify_only=True)
+        self.assertIs(safety.guard, guard)
+        self.assertEqual(guard.held_object, HELD)
+        self.assertTrue(safety.status()["manual_unload_required"])
+        self.assertEqual(safety.protected_arm, "left")
+        safety.clear_latch(True)
+        self.assertFalse(safety.status()["manual_unload_required"])
+        self.assertIsNone(safety.protected_arm)
+        self.assertIsNone(safety.guard.held_object)
+        self.assertEqual(guard.held_object, HELD)  # Existing readers keep their snapshot.
 
     async def test_verified_home_retraction_never_opens(self):
         home = await self.retract_holding()
