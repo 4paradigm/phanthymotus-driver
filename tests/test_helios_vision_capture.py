@@ -152,7 +152,7 @@ def test_preview_and_capture_share_one_producer(camera_rig, tmp_path):
     source = cameras.acquire("head_rgb", preview)
     try:
         timestamp = time.monotonic()
-        assert source.frame_since(timestamp)
+        assert source.frame_after(timestamp)[1] > timestamp
         assert source.snapshot()["frame_count"] >= 2
         result = card.dispatch("capture_image", {"camera": "head_rgb"})
         assert result["state"] == "captured" and len(workers) == 1
@@ -179,10 +179,94 @@ def test_unavailable_camera_fails_without_fallback_or_file(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.fixture
+def record_once(monkeypatch, tmp_path):
+    def record(pool, encoder):
+        completed = threading.Event()
+        results = []
+        popen = subprocess.Popen
+
+        def launch(command, **kwargs):
+            if command[0] == "gst-launch-1.0":
+                output = command[-1].removeprefix("location=")
+                command = [sys.executable, "-c", encoder, output]
+            return popen(command, **kwargs)
+
+        def notify(self, job, result):
+            results.append(result)
+            completed.set()
+
+        monkeypatch.setattr(subprocess, "Popen", launch)
+        monkeypatch.setattr(VisionCapture, "notify", notify)
+        card = VisionCapture(pool, folder=tmp_path)
+        args = {"camera": "head_rgb", "duration": 1}
+        start = card.dispatch("record_video", args)
+        assert start["state"] == "recording"
+        card.response_sent(start["action_id"])
+        assert completed.wait(4)
+        info = card.dispatch("info", args)
+        assert not info["recording"] and results == [info["last_recording"]]
+        return card, results[0]
+
+    return record
+
+
+# A subprocess that consumes the input pipe without requiring GStreamer.
+COPY_INPUT = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
+
+
+def test_release_timeout_reports_cleanup_and_allows_reopen(camera_rig, record_once, monkeypatch):
+    pool, workers = camera_rig
+    stop = CameraCapture.stop
+
+    def fail_once(self):
+        monkeypatch.setattr(CameraCapture, "stop", stop)
+        raise RuntimeError("camera capture worker did not stop")
+
+    monkeypatch.setattr(CameraCapture, "stop", fail_once)
+    card, result = record_once(pool, COPY_INPUT)
+    assert result["state"] == "recorded" and Path(result["path"]).exists()
+    assert result["cleanup_error"] == "camera capture worker did not stop"
+    try:
+        assert card.dispatch("start_recording", {"camera": "head_rgb"})["state"] == "recording"
+        assert len(workers) == 2 and workers[0][1].snapshot()["state"] == "idle"
+    finally:
+        card.stop()
+
+
+def test_stalled_camera_does_not_encode_the_cached_frame_repeatedly(record_once, tmp_path):
+    def factory(source, callback, fps):
+        program = (f"import sys, time; sys.stdout.buffer.write({CAMERA_FRAMES['head_rgb']!r}); "
+                   "sys.stdout.buffer.flush(); time.sleep(5)")
+        return CameraCapture(source, callback, fps, device_resolver=lambda _: "test",
+                             command_builder=lambda *_: [sys.executable, "-c", program])
+
+    _, result = record_once(CameraSources({}, factory=factory), COPY_INPUT)
+    assert result["state"] == "error" and "No fresh JPEG" in result["error"]
+    assert not list(tmp_path.iterdir())
+
+
+def test_encoder_large_stderr_returns_only_tail(camera_rig, record_once, tmp_path):
+    pool, _ = camera_rig
+    _, result = record_once(pool, """
+import sys
+sys.stderr.write("discard this prefix" + "x" * 200000 + "encoder failed")
+sys.exit(1)
+""")
+    assert result["state"] == "error" and result["error"].endswith("encoder failed")
+    assert "discard this prefix" not in result["error"]
+    assert len(result["error"]) <= vision_capture.ENCODER_ERROR_BYTES + 100
+    assert not list(tmp_path.iterdir())
+
+
 @requires_video_encoder
 @requires_video_decoder
 def test_video_completion_and_overlapping_preview(camera_rig, tmp_path, monkeypatch):
     pool, workers = camera_rig
+    # A valid JPEG comment forces each image across multiple fdsrc reads.
+    frame = CAMERA_FRAMES["head_front_fisheye"]
+    large_frame = frame[:2] + b"\xff\xfe\x40\x02" + b"x" * 16384 + frame[2:]
+    monkeypatch.setitem(CAMERA_FRAMES, "head_front_fisheye", large_frame)
     monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/work/attachments")
     completed = threading.Event()
     results = {}

@@ -211,14 +211,14 @@ class CameraCapture:
         with self._lock:
             self._listeners.remove(listener)
 
-    def frame_since(self, since, timeout=STARTUP_TIMEOUT_S):
-        """Wait for a JPEG received at or after the specified monotonic time."""
+    def frame_after(self, after, timeout=STARTUP_TIMEOUT_S):
+        """Read a strictly newer JPEG and its monotonic timestamp atomically."""
         with self._frames:
-            self._frames.wait_for(lambda: (self._received is not None and self._received >= since)
+            self._frames.wait_for(lambda: (self._received is not None and self._received > after)
                                   or self._stopping.is_set(), timeout)
-            if self._jpeg is None or self._received < since or self._stopping.is_set():
+            if self._jpeg is None or self._received <= after or self._stopping.is_set():
                 raise ValueError(f"No fresh JPEG frame from {self.source['label']}")
-            return self._jpeg
+            return self._jpeg, self._received
 
     @staticmethod
     def _terminate(process):
@@ -324,7 +324,11 @@ class CameraSources:
         with self._locks[camera]:
             if camera in self._sources:
                 capture, users = self._sources[camera]
-            else:
+                if users == 0:
+                    # A previous stop failed. Reap that worker before reopening the device.
+                    capture.stop()
+                    del self._sources[camera]
+            if camera not in self._sources:
                 capture = self._factory(SOURCES[camera], None, self.fps)
                 try:
                     capture.start()
@@ -343,6 +347,7 @@ class CameraSources:
             if listener is not None:
                 capture.detach(listener)
             if users == 1:
+                self._sources[camera] = (capture, 0)
                 capture.stop()
                 del self._sources[camera]
             else:

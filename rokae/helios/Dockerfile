@@ -77,6 +77,7 @@ COPY deploy/ /deploy/
 ENV PYTHONPATH=/driver PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null && command -v aplay >/dev/null && command -v arecord >/dev/null \
+    && gst-inspect-1.0 multipartdemux >/dev/null \
     && gst-inspect-1.0 jpegdec >/dev/null && gst-inspect-1.0 x264enc >/dev/null && gst-inspect-1.0 mp4mux >/dev/null \
     && test -s /opt/orbbec-sdk/OrbbecSDKConfig.xml \
     && python3 -c "import ctypes; ctypes.CDLL('/opt/orbbec-sdk/libOrbbecSDK.so.2.9.3')" \

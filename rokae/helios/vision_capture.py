@@ -16,7 +16,7 @@ from .camera_capture import SOURCES, jpeg_dimensions
 
 DATA_DIR = Path("/opt/phanthy-motus/data")
 CORE_RESOURCE_DIR = PurePosixPath("/work/resource")
-FRAME_STALE_S = 2.0
+ENCODER_ERROR_BYTES = 1024
 DEFAULT_DURATION_S = 5
 MAX_DURATION_S = 60
 RESPONSE_WAIT_S = 5.0
@@ -76,6 +76,43 @@ class _MediaFiles:
         return {"state": "deleted", "filename": name}
 
 
+def _write_frames(job, pipe, fps):
+    """Pace fast sources, but never replay a cached frame to fill a slow stream."""
+    frame, received = job["first_frame"]
+    duration = job["duration"] or MAX_DURATION_S
+    base = time.monotonic()
+    deadline = base + duration
+    limit = round(duration * fps)
+    for index in range(1, limit + 1):
+        # fdsrc timestamps pipe reads. Reassemble each JPEG before decoding it.
+        pipe.write(f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(frame)}\r\n\r\n".encode())
+        pipe.write(frame)
+        pipe.write(b"\r\n")
+        pipe.flush()
+        if job["finish"].wait(min(deadline, base + index / fps) - time.monotonic()):
+            break
+        remaining = deadline - time.monotonic()
+        if index == limit or remaining <= 0:
+            break
+        try:
+            frame, received = job["capture"].frame_after(received, timeout=min(2 / fps, remaining))
+        except ValueError:
+            if job["finish"].is_set() or (remaining < 2 / fps and time.monotonic() >= deadline):
+                break
+            raise
+        if job["finish"].is_set() or time.monotonic() >= deadline:
+            break
+    pipe.write(b"--frame--\r\n")
+
+
+def _drain_encoder_errors(pipe, tail):
+    """Drain concurrently so a full stderr pipe cannot block the encoder."""
+    with pipe:
+        for chunk in iter(lambda: pipe.read(4096), b""):
+            tail.extend(chunk)
+            del tail[:-ENCODER_ERROR_BYTES]
+
+
 class _MediaSession:
     """One recording slot per physical camera, also supporting manual finish."""
 
@@ -110,16 +147,21 @@ class _MediaSession:
         temp = path.with_name("." + job["id"] + ".mp4")
         process = None
         watchdog = None
+        errors = bytearray()
+        reader = None
         try:
             fps = self.cameras.fps
-            width, height = jpeg_dimensions(job["first_frame"])
+            width, height = jpeg_dimensions(job["first_frame"][0])
             process = subprocess.Popen(
                 ["gst-launch-1.0", "-q",
-                 "fdsrc", "fd=0", "!", f"image/jpeg,width={width},height={height},framerate={fps}/1", "!",
+                 "fdsrc", "fd=0", "do-timestamp=true", "!", "multipartdemux", "single-stream=true", "!",
+                 f"image/jpeg,width={width},height={height},framerate={fps}/1", "!",
                  "jpegdec", "!", "videoconvert", "!", "video/x-raw,format=I420", "!",
                  "x264enc", "speed-preset=ultrafast", "tune=zerolatency", "threads=2", "!",
                  "mp4mux", "!", "filesink", f"location={temp}"],
-                stdin=subprocess.PIPE)
+                stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+            reader = Thread(target=_drain_encoder_errors, args=(process.stderr, errors), daemon=True)
+            reader.start()
             with self.control:
                 job["process"] = process
                 if job["cancel"].is_set():
@@ -127,15 +169,7 @@ class _MediaSession:
             watchdog = Timer(MAX_DURATION_S + 12, process.kill)
             watchdog.daemon = True
             watchdog.start()
-            base = time.monotonic()
-            limit = round(job["duration"] * fps) if job["duration"] else MAX_DURATION_S * fps
-            for i in range(limit):
-                if job["cancel"].is_set() or (i and job["finish"].is_set()):
-                    break
-                frame = job["first_frame"] if i == 0 else job["capture"].frame_since(
-                    time.monotonic() - FRAME_STALE_S, timeout=0)
-                process.stdin.write(frame)
-                job["finish"].wait(max(0, base + (i + 1) / fps - time.monotonic()))
+            _write_frames(job, process.stdin, fps)
             process.stdin.close()
             if process.wait(timeout=8):
                 raise ValueError("Video encoding failed")
@@ -158,11 +192,21 @@ class _MediaSession:
             if process is not None and process.stdin is not None:
                 with suppress(BrokenPipeError):
                     process.stdin.close()
+            if reader is not None and reader.ident is not None:
+                reader.join(timeout=1)
+                detail = errors.decode("utf-8", errors="replace").strip()
+                if detail and job["result"]["state"] == "error":
+                    job["result"]["error"] += f": {detail}"
             archive.remove_partial(temp)
-            with self.control:
+            try:
                 self.cameras.release(job["camera"])
-                self.last_recording = job["result"]
-                self.recording = None
+            except Exception as exc:
+                # A published MP4 is still usable. Report cleanup separately to the caller.
+                job["result"]["cleanup_error"] = str(exc)
+            finally:
+                with self.control:
+                    self.last_recording = job["result"]
+                    self.recording = None
             if job["duration"]:
                 self.gate.wait(job["id"], RESPONSE_WAIT_S)
                 self.notify(job, job["result"])
@@ -172,7 +216,7 @@ class _MediaSession:
         requested = time.monotonic()
         capture = self.cameras.acquire(camera)
         try:
-            frame = capture.frame_since(requested)
+            frame, _ = capture.frame_after(requested)
             temp = self.files.folder / ("." + uuid4().hex + ".jpg")
             try:
                 temp.write_bytes(frame)
@@ -207,7 +251,7 @@ class _MediaSession:
         capture = self.cameras.acquire(camera)
         action_id = archive.AdmittedAction(uuid4().hex) if duration is not None else uuid4().hex
         try:
-            first_frame = capture.frame_since(requested)
+            first_frame = capture.frame_after(requested)
             job = {"id": action_id, "camera": camera, "capture": capture,
                    "instance_id": args.get("instance_id", ""),
                    "first_frame": first_frame, "path": path, "duration": duration,
