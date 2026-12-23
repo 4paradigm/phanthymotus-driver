@@ -514,8 +514,9 @@ def test_fresh_caps_generous_upstream_ttl_and_fails_closed_without_command():
     servo = ArmServo(bundle, _FakeNode(), config={'expected_hz': 20.0})
     # Missing active command fails closed
     assert servo._fresh() is False
-    # Upstream claims ttl_ms=10_000 ms, but stamp is 400 ms old (> MAX_COMMAND_TTL_MS=300 ms) -> rejected
-    old_ms = int(time.time() * 1000) - 400
+    # Upstream claims ttl_ms=10_000 ms, but stamp is older than MAX_COMMAND_TTL_MS -> rejected
+    from arm_servo import MAX_COMMAND_TTL_MS
+    old_ms = int(time.time() * 1000) - (MAX_COMMAND_TTL_MS + 100)
     servo._active_command = {'stamp_ms': old_ms, 'ttl_ms': 10_000, 'obs_stamp_ms': int(time.time() * 1000)}
     assert servo._fresh() is False
 

@@ -41,9 +41,9 @@ CARD_CONTROL_MODE = 3
 #   `max_delta_per_step = max_speed_rad_s / expected_hz` is derived directly from this cap.
 DEFAULT_EXPECTED_HZ = 50.0
 MAX_HZ = 100.0
-WATCHDOG_MS = 250
-MAX_OBS_AGE_MS = 300
-MAX_COMMAND_TTL_MS = 300
+WATCHDOG_MS = 400
+MAX_OBS_AGE_MS = 600
+MAX_COMMAND_TTL_MS = 400
 DEFAULT_MAX_SPEED_RAD_S = 1.0
 BOUNDS_CACHE_TTL_S = 0.5
 VELOCITY_EMA_ALPHA = 0.6
@@ -87,12 +87,12 @@ def build_descriptor(
         upper = list(_FALLBACK_UPPER)
 
     # max_delta_per_step is the nominal per-frame slew limit (max_speed_rad_s / expected_hz).
-    # max_velocity is the hard ControlSink safety ceiling with 1.6x timing-jitter headroom so
-    # a clamped step arriving a few ms early (e.g. dt=14ms vs 20ms) is never falsely rejected
-    # into a multi-frame stall cascade.
+    # max_velocity is the hard ControlSink safety ceiling with >=3x timing-jitter headroom so
+    # two legitimate 50-100Hz frames arriving a few ms apart due to OS/DDS scheduling jitter
+    # are never falsely rejected by ControlSink._check_hard_limits(abs(dq)/dt > max_velocity).
     period = 1.0 / float(expected_hz)
     max_delta = [float(max_speed_rad_s) * period] * DOF
-    max_vel = [float(max_speed_rad_s) * 1.6] * DOF
+    max_vel = [max(3.0, float(max_speed_rad_s) * 3.0)] * DOF
     return {
         'control_interface': 'motus.control/1',
         'mode': 'joint_position',
@@ -164,6 +164,7 @@ class ArmServo:
         self._lease = None
         self._error = None
         self._last = None
+        self._last_reject = None
         self._applied = 0
         self._epoch = None
         self._session = 0
@@ -301,6 +302,7 @@ class ArmServo:
                 ),
                 'applied': self._applied,
                 'last': self._last,
+                'last_reject': self._last_reject,
                 'sink_counters': dict(self._sink.counters) if self._sink is not None else {},
                 'error': self._error,
                 'control_ownership': self.bundle.control_ownership(),
@@ -442,6 +444,8 @@ class ArmServo:
                         self._active_command = None
                     with self._lock:
                         self._last = {'verdict': outcome.verdict.value, 'reason': outcome.reason}
+                        if outcome.verdict.value in ('rejected', 'dropped', 'aborted'):
+                            self._last_reject = self._last
                 with self._lock:
                     if self._sink is sink and not self._paused:
                         sink.tick()
