@@ -62,8 +62,20 @@ BASIC_POSTURES = {
     "stand_up": (1007, "自主站起"),
     "store_default": (1001, "折叠收储"),
 }
-MODE_NAMES = {1002: "BIPED_WALK_RUN", 1005: "BIPED_WHOLE_BODY_CTRL",
+MODE_NAMES = {1002: "BIPED_WALK_RUN", 1005: "BIPED_WHOLE_BODY_CTRL", 1014: "BIPED_CUSTOM_UPPER",
               **{number: name.upper() for name, (number, _) in BASIC_POSTURES.items()}}
+REPLAY_SWITCH_TARGETS = {1002, 1014}
+REPLAY_SWITCH_SOURCE_MODES = STANDING_MODES | {1014}
+MODE_BY_NAME = {name: number for number, name in MODE_NAMES.items()}
+
+
+def _mode_id(info):
+    value = info.get("value")
+    if value in MODE_NAMES:
+        return value
+    if value == 0:
+        return MODE_BY_NAME.get(info.get("description"), 0)
+    return value
 BASIC_DESCRIPTIONS = {
     "lie_face_up": "仰面躺下（1010）。从稳定站立姿态执行，确认身后和全身落地范围平坦、无障碍。",
     "lie_face_down": "趴下／俯卧（1009）。从稳定站立姿态执行，确认身前和全身落地范围平坦、无障碍。",
@@ -253,17 +265,57 @@ class PresetController:
                 "message": "官方运控已接受基础姿态请求；切换到目标模式后才算完成。"
                            "请求不会自动重发，也不会自动切换到被动或阻尼模式。"}
 
-    def _wait_mode(self, target, original):
+    def switch_replay_mode(self, target):
+        try:
+            return {**self._switch_replay_mode(target), **self.sent}
+        except Exception as exc:
+            return {"state": "unknown" if any(self.sent.values()) else "rejected",
+                    "accepted": None if any(self.sent.values()) else False, "execution_confirmed": False,
+                    "message": str(exc), **self.sent}
+
+    def _switch_replay_mode(self, target):
+        if target not in REPLAY_SWITCH_TARGETS:
+            raise ValueError("不支持的目标运控模式")
+        info, posture = self._query_posture()
+        current = _mode_id(info)
+        self._standing_guard({**info, "value": current}, posture, modes=REPLAY_SWITCH_SOURCE_MODES)
+        if current == target:
+            return {"state": "ready", "accepted": True, "already_in_mode": True,
+                    "mode": MODE_NAMES[target], "mode_value": target,
+                    "current_action": info, "execution_confirmed": True,
+                    "message": f"已处于 {MODE_NAMES[target]} 模式，无需切换"}
+        if target == 1014 and current == 1012:
+            raise ValueError("当前处于越障模式，请先切换至 BIPED_WALK_RUN 后再进入上肢控制模式")
+        steps = [1002, 1014] if target == 1014 and current == 1005 else [target]
+        origin = current
+        for step in steps:
+            failure = self._issue("set_mode", step)
+            if failure:
+                return failure
+            self._wait_mode(step, origin, normalize_mode=True,
+                            interrupt_message="运控进入其他模式，取消后续切换",
+                            timeout_message="未确认目标模式就绪；不自动重试")
+            origin = step
+        return {"state": "ready", "accepted": True,
+                "mode": MODE_NAMES[target], "mode_value": target,
+                "previous_mode": MODE_NAMES.get(current, str(current)),
+                "execution_confirmed": True,
+                "message": f"已切换至 {MODE_NAMES[target]} 模式并确认就绪"}
+
+    def _wait_mode(self, target, original, *, normalize_mode=False,
+                   interrupt_message="运控进入其他模式，取消后续动作",
+                   timeout_message="未确认目标模式就绪，未发送后续动作；不自动重试"):
         t = self.transport
         deadline = time.monotonic() + 6
         while time.monotonic() < deadline:
             t.pause(.5)
             info = t.query()
-            if info["value"] == target and info["status"] == 100 and info["switch_ready"]:
+            value = _mode_id(info) if normalize_mode else info["value"]
+            if value == target and info["status"] == 100 and info["switch_ready"]:
                 return
-            if info["value"] not in {original, target}:
-                raise ValueError("运控进入其他模式，取消后续动作")
-        raise TimeoutError("未确认目标模式就绪，未发送后续动作；不自动重试")
+            if value not in {original, target}:
+                raise ValueError(interrupt_message)
+        raise TimeoutError(timeout_message)
 
     @staticmethod
     def _accepted(action, response):
