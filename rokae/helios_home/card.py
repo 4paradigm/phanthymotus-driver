@@ -139,6 +139,10 @@ class HomeCard:
             "max_align_steps": int(config.get("vslot_max_align_steps", 6)),
             "stall_start_s": float(config.get("vslot_stall_start_s", 3.0)),
             "at_seat_m": float(config.get("vslot_at_seat_m", 0.03)),
+            # Step-alignment target, matched to what the chassis can execute
+            # (moves overshoot ~1.5 cm, rotations < ~2.4 deg are unreliable).
+            "step_lat_tol": float(config.get("vslot_step_lat_tol_m", 0.015)),
+            "step_ang_tol": float(config.get("vslot_step_ang_tol_deg", 1.5)),
         }
         # Auto re-dock after the base is knocked / pushed off a dock it had
         # successfully docked on.  Opt-in: it starts motion without a new

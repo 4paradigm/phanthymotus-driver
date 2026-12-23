@@ -95,6 +95,15 @@ measured errors with VMR's own closed loop, stops, and measures again (up to
 `vslot_max_align_steps`).  A step that makes the error clearly worse stops the
 dock (`align_diverging`); the first strafe is capped at 0.15 m.
 
+Step sizing is calibrated on the robot: `moveRelative` runs ~1.5 cm long,
+`RotateInPlace` ~0.7 deg long, and rotations under ~2.4 deg are unreliable, so
+the bias is subtracted (lateral bias re-estimated from localization after each
+strafe), small rotations use a 2.5 deg minimum, the target is 1.5 cm / 1.5 deg,
+and only a strafe that localization shows going the wrong way stops the dock.
+Every measurement uses only frames captured on the still base after the step.
+When the step budget is used up, errors within the insert abort tolerance go
+on to the insert.
+
 **Seat safety.**  With the seat calibrated, reversing ends at the measured seat
 (`vslot_seat_overtravel_m: 0`; on the robot contacts closed ~1.3 cm before it
 thanks to the springs).  Arriving there without `charge_arrive` ends the dock

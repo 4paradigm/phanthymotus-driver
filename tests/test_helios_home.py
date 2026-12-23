@@ -2214,7 +2214,7 @@ def test_step_align_uses_vmr_motions_and_docks(y, yaw_deg):
 
 
 def test_step_align_wrong_lateral_sign_stops():
-    sim = StepSim(x=1.45, y=0.10)
+    sim = StepSim(x=1.45, y=0.10, odom=True)
     r = _run_dock(sim, timeout=30.0, align_mode="step", settle_s=0.4,
                   step_lateral_sign=-1.0, **_SEAT)
     assert r["docked"] is False and r["reason"] == "align_diverging", r
@@ -2278,3 +2278,56 @@ def test_default_config_reads_negative_charging_current():
     assert cfg["charging_current_negative"] is True
     assert cfg["vslot_seat_overtravel_m"] <= 0.0
     assert cfg["vslot_align_mode"] == "step"
+
+
+
+class RealStepSim(StepSim):
+    """StepSim with the actuator errors measured on the robot: strafes run
+    1-4 cm long, rotations ~0.7 deg long, rotations under 2.4 deg are either
+    ignored or turn ~3.7 deg."""
+
+    def __init__(self, seed=0, **kw):
+        import random as _r
+        super().__init__(**kw)
+        self.rng = _r.Random(seed)
+
+    def async_RotateInPlace(self, deg):
+        import math as _m
+
+        async def run():
+            await asyncio.sleep(0.02)
+            self.steps.append(("rot", deg))
+            if abs(deg) < 2.4:
+                actual = 0.0 if self.rng.random() < 0.5 else _m.copysign(3.7, deg)
+            else:
+                actual = deg + _m.copysign(self.rng.uniform(0.3, 1.2), deg)
+            self.yaw += _m.radians(actual)
+            return 0
+        return _Fut(run)
+
+    def async_moveRelative(self, move):
+        import math as _m
+
+        async def run():
+            await asyncio.sleep(0.02)
+            self.steps.append(("move", move.move_dist, move.move_angle))
+            a = self.yaw + _m.radians(move.move_angle)
+            d = move.move_dist + self.rng.uniform(0.008, 0.035)
+            self.x += d * _m.cos(a)
+            self.y += d * _m.sin(a)
+            return 0
+        return _Fut(run)
+
+
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("y,yaw_deg", [(0.05, 3.0), (-0.13, -1.7), (0.35, 12.0),
+                                       (-0.32, 0.7)])
+def test_step_align_converges_with_measured_actuator_errors(seed, y, yaw_deg):
+    """Robot-calibrated actuator errors (the old 1:1 sizing + growth check
+    stopped 9 of 11 runs): align and dock in one attempt."""
+    import math as _m
+    sim = RealStepSim(seed=seed, x=1.45, y=y, yaw=_m.radians(yaw_deg), seat_tol=0.03)
+    r = _run_dock(sim, timeout=60.0, align_mode="step", settle_s=0.3,
+                  align_timeout_s=30.0, max_align_steps=8, max_attempts=1,
+                  abort_lat_tol_m=0.03, abort_ang_tol_deg=3.0, **_SEAT)
+    assert r["docked"] is True, (seed, r["reason"], r["history"])

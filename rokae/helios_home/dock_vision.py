@@ -102,6 +102,7 @@ BISECTOR_REF = 92.1
 RESTART_LAG_S = 2.0
 RESTART_MIN_AGE_S = 3.0
 RESTART_EXIT = 75
+STALL_RESTART_S = 4.0
 
 
 class FrameClock:
@@ -647,6 +648,11 @@ def main():
             out["stale"] = True
         else:
             out["stale"] = not bool(latest["ts"])
+        if latest["ts"] and now - latest["ts"] > STALL_RESTART_S:
+            # The SDK stopped delivering clouds to this subscription (seen on
+            # the robot: state frozen for 35 s while another SDK client ran);
+            # a fresh process re-subscribes.
+            stats["restart"] = True
         if stats["restart"]:
             # Queue delay too long: hand the last detections over and exit;
             # the client respawns a fresh subscription with an empty queue.
