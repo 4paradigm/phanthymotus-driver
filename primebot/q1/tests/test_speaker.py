@@ -318,22 +318,24 @@ class SpeakerTest(unittest.TestCase):
             self.assertFalse(card.dispatch("start", {**topic, "live": False})["live"])
             self.assertIs(node.Node.return_value.create_subscription.call_args.args[3], qos.QoSProfile.return_value)
 
-    def test_canvas_playback_mode_is_shared_and_independent_of_topic(self):
+    def test_canvas_playback_mode_is_per_instance_and_independent_of_topic(self):
         with patch.dict(os.environ, {}, clear=True):
             card = SpeakerCard(Mock(), Mock(), {})
         prop = card.get_tool()["configSchema"]["properties"]["live"]
-        self.assertEqual((prop["scope"], prop["type"], prop["default"]), ("shared", "boolean", False))
+        self.assertEqual((prop["scope"], prop["type"], prop["default"]), ("instance", "boolean", False))
         card._attach = Mock(side_effect=lambda topic, live: live)
         args = {"input_topic": "/custom/audio", "instance_id": "a"}
         self.assertFalse(card.dispatch("start", args))
-        self.assertTrue(card.dispatch("config", {"live": True})["adapter_ok"])
-        for invalid in ({"live": "false"}, {"instance_id": []}, {}):
+        self.assertTrue(card.dispatch("config", {"live": True, "instance_id": "a"})["adapter_ok"])
+        for invalid in ({"live": "false", "instance_id": "a"}, {"instance_id": []}, {},
+                        {"live": True}):
             self.assertFalse(card.dispatch("config", invalid)["adapter_ok"])
         self.assertFalse(card.dispatch("start", {**args, "live": False}))
         self.assertTrue(card.dispatch("start", args))
+        self.assertFalse(card.dispatch("start", {"input_topic": "/other/audio", "instance_id": "b"}))
         self.assertTrue(card.dispatch("start", {**args, "input_topic": "/remote_control/mic"}))
-        self.assertTrue(card.dispatch("start", {"input_topic": "/other/audio", "instance_id": "b"}))
-        self.assertTrue(card.dispatch("start", {"input_topic": "/remote_control/mic"}))
+        self.assertFalse(card.dispatch("start", {"input_topic": "/other/audio", "instance_id": "b"}))
+        self.assertFalse(card.dispatch("start", {"input_topic": "/remote_control/mic"}))
 
     def test_pulse_playback_and_volume_use_the_same_server(self):
         config = {"pulse_sink": "board", "pulse_server": "tcp:board"}
@@ -630,19 +632,17 @@ class SpeakerTest(unittest.TestCase):
                     sent.set()
 
             output.sendall.side_effect = send
-            connect.side_effect = [ConnectionRefusedError(), output]
+            connect.side_effect = [output, output]
             reply = card.dispatch("start", topic)
             self.assertEqual(reply["state"], "ready")
             self.assertTrue(reply["output_open"])
             self.assertFalse(reply["live"])
             self.assertFalse(card.stream.live_pulse)
             self.assertEqual(card.dispatch("start", topic)["state"], "ready")
-            enable.assert_called_once()
-            self.assertEqual(enable.call_args.args[:2], ("10.1.1.100", ("10.1.1.99", 0)))
             card.stream.offer(_make_chunk(bytes(1024)))
             self.assertTrue(sent.wait(1))
             self.assertEqual(written, bytes(3072))
-            self.assertEqual(connect.call_count, 2)
+            self.assertEqual(connect.call_count, 1)
             for attempt in connect.call_args_list:
                 self.assertEqual(attempt.args[0], ("10.1.1.100", 6001))
                 self.assertEqual(attempt.kwargs["source_address"], ("10.1.1.99", 0))
@@ -694,27 +694,16 @@ class SpeakerTest(unittest.TestCase):
                 connect.side_effect = failure
                 with self.assertRaises(type(failure)):
                     card._open_output(True)
-            enable.assert_not_called()
 
-    def test_bootstrap_shares_a_deadline_and_restores_write_timeout(self):
+    def test_external_refused_endpoint_requires_preconfigured_listener(self):
         with patch.dict(os.environ, {}, clear=True), patch("speaker.socket.create_connection") as connect, \
-                patch("speaker.enable_playback") as enable, patch("speaker.time.monotonic") as clock:
+                patch("speaker.enable_playback") as enable:
             card = SpeakerCard(Mock(), Mock(), {"timeout_s": 8})
-            card._tcp_endpoint = Mock(return_value=(("127.0.0.1", 6001), None))
-            clock.side_effect = [10, 10.25, 10.5, 11.75]
-            output = Mock()
-            connect.side_effect = [ConnectionRefusedError(), output]
-            self.assertIs(card._open_output(True), output)
-            self.assertEqual([c.args[1] for c in connect.call_args_list], [1.75, 0.25])
-            enable.assert_called_once_with("127.0.0.1", None, 1.5, server="")
-            output.settimeout.assert_called_once_with(8)
-
-            card.timeout = 0.5
-            clock.side_effect = [10, 10, 10.5]
+            card._tcp_endpoint = Mock(return_value=(("10.1.1.100", 6001), ("10.1.1.99", 0)))
             connect.side_effect = ConnectionRefusedError()
-            with self.assertRaisesRegex(TimeoutError, "6001"):
+            enable.side_effect = OSError("请先预配置监听")
+            with self.assertRaisesRegex(OSError, "预配置"):
                 card._open_output(True)
-            self.assertEqual(enable.call_count, 1)
 
     def test_onboard_bootstrap_uses_resolved_local_pulse_server(self):
         for env, config, expected in (
@@ -739,37 +728,19 @@ class SpeakerTest(unittest.TestCase):
                     card._open_output(True)
                     self.assertEqual(run.call_args.args[0][:3], ["pactl", "--server=" + expected, "load-module"])
 
-    def test_playback_bootstrap_limits_access_and_reports_errors(self):
+    def test_playback_requires_preconfigured_external_listener(self):
         from tcp_playback import enable_playback
 
-        with tempfile.TemporaryDirectory() as folder, patch("tcp_playback.SSH_DIR", Path(folder)), \
-                patch.dict(os.environ, {}, clear=True), patch("tcp_playback.subprocess.run") as run:
+        with patch.dict(os.environ, {}, clear=True), patch("tcp_playback.subprocess.run") as run:
             run.return_value.returncode = 0
             wired = ("10.1.1.100", ("10.1.1.99", 0), 2)
-            with self.assertRaisesRegex(OSError, "Q1_SPEAKER_SSH_DIR"):
+            with self.assertRaisesRegex(OSError, "预配置"):
                 enable_playback(*wired, server="")
             run.assert_not_called()
-            for name in ("id_ed25519", "known_hosts"):
-                (Path(folder) / name).touch()
-            enable_playback(*wired, server="tcp:remote")
-            args, = run.call_args.args
-            self.assertEqual(args[0], "ssh")
-            self.assertIn("StrictHostKeyChecking=yes", args)
-            self.assertIn("BatchMode=yes", args)
-            self.assertIn("10.1.1.99", args)
-            self.assertEqual(args[-2], "run@10.1.1.100")
-            self.assertIn("listen=10.1.1.100 port=6001 playback=true record=false", args[-1])
-            self.assertEqual(run.call_args.kwargs["timeout"], 2)
             enable_playback("127.0.0.1", None, 2, server="")
             local, = run.call_args.args
             self.assertEqual(local[:3], ["pactl", "load-module", "module-simple-protocol-tcp"])
             self.assertIn("listen=127.0.0.1", local)
-            run.return_value.returncode = 255
-            with self.assertRaisesRegex(OSError, "SSH"):
-                enable_playback(*wired, server="")
-            run.side_effect = subprocess.TimeoutExpired("ssh", 2)
-            with self.assertRaisesRegex(OSError, "超时"):
-                enable_playback(*wired, server="")
 
     @staticmethod
     def _mock_pulse():
@@ -931,10 +902,10 @@ class SpeakerTest(unittest.TestCase):
                 self.assertEqual(call("start", input_topic="/bad topic")["state"], "error")
                 args = {"input_topic": topic, "instance_id": "canvas-speaker"}
                 self.assertFalse(call("start", **args)["live"])
-                self.assertTrue(call("config", live=True)["adapter_ok"])
+                self.assertTrue(call("config", live=True, instance_id="canvas-speaker")["adapter_ok"])
                 self.assertFalse(call("info")["live"])
                 self.assertTrue(call("start", **args)["live"])
-                self.assertTrue(call("config", live=False)["adapter_ok"])
+                self.assertTrue(call("config", live=False, instance_id="canvas-speaker")["adapter_ok"])
                 self.assertTrue(call("info")["live"])
                 started = call("start", **args)
                 self.assertEqual(started["state"], "ready")
@@ -982,3 +953,4 @@ class SpeakerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

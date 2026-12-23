@@ -676,28 +676,15 @@ Set `Q1_SPEAKER_HOST` in the Compose environment or `speaker.host` in
 [PrimeBot SDK audio interfaces](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/docs/zh/接口说明.md)
 
 With the default TCP settings, connect the microphone to Speaker and run the
-canvas. Before subscribing, Speaker connects to port 6001 and keeps that socket
-for playback. Only a refused connection triggers setup. Speaker loads
-`module-simple-protocol-tcp` for 48 kHz mono S16LE playback with recording
-disabled, then reconnects before reporting `ready`. A failed setup returns
-`state: error`. Explicit host overrides, custom ports and Pulse sinks bypass
-automatic setup. The initial connection, module setup and retry share
-one timeout (`speaker.timeout_s`, capped at 2 seconds). Subsequent writes
-use the configured timeout independently.
-
-Provision access once per robot. Browser clients need no SSH credentials.
-
-- On Jetson, the dashboard mounts `Q1_SPEAKER_SSH_DIR` (default
-  `/opt/phanthy-motus/q1-speaker-ssh`) read-only at `/run/q1-speaker-ssh`.
-  Create this directory before starting Compose. Compose may create an empty
-  directory as root if it is missing. An empty directory cannot authorize
-  automatic setup. If keys are already in
-  `/home/nvidia/.ssh/q1-driver-access`, set `Q1_SPEAKER_SSH_DIR` to that
-  directory in the host Compose environment to reuse them.
-  Use a dedicated directory containing a restricted `id_ed25519` for the board's
-  `run` account and a verified `known_hosts` entry for `Q1_ROBOT_IP`. The key
-  must work without a password prompt. SSH runs only the setup command over
-  the direct Ethernet link. Existing listeners work without a key.
+canvas. The driver connects to port 6001 before subscribing and keeps that
+socket for playback. The Q1 board must already expose the listener. The driver
+does not mount SSH credentials or provision a Pulse module from the playback
+request. On an external Jetson, configure `module-simple-protocol-tcp` on the
+board during deployment, bind it to the Q1 wired address, and verify it with
+`pactl list short modules` before starting the card. A refused connection
+returns `state: error` with a pre-provisioning message. The connection timeout
+is `speaker.timeout_s`, capped at 2 seconds. Subsequent writes use the
+configured timeout independently.
 - On the board, the driver needs access to the audio user's local Pulse
   socket. For a container, mount its directory and set
   `Q1_SPEAKER_PULSE_SERVER` to the corresponding `unix:/...` path. Setup uses
@@ -706,12 +693,11 @@ Provision access once per robot. Browser clients need no SSH credentials.
 
 Raw TCP playback has no authentication. Any host that can reach port 6001
 on the wired Q1 address can send audio, including other hosts on the same
-Ethernet subnet. Keep the robot link private. Onboard setup uses loopback.
-`stop` closes the stream and leaves the shared listener available. If the
-audio server restarts, the next refused connection triggers setup again.
-To remove a listener manually when idle, identify its ID and matching address
-and port with `pactl list short modules` on the board, then run
-`pactl unload-module <ID>` as the audio user.
+Ethernet subnet. Keep the robot link private and restrict the listener at
+deployment time. `stop` closes the stream and leaves the shared listener
+available. To remove a listener manually when idle, identify its ID and
+matching address and port with `pactl list short modules` on the board, then
+run `pactl unload-module <ID>` as the audio user.
 
 For board-local Pulse/PipeWire playback, run `pactl list short sinks` as the
 board's audio user to identify the speaker. Apply the optional
