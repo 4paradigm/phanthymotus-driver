@@ -15,6 +15,8 @@ from typing import Callable, Iterable, Sequence
 
 import numpy as np
 
+from playback_speed import PLAY_BUDGET, ReplayTempo
+
 
 T800_JOINT_NAMES = (
     "J00_HIP_PITCH_L",
@@ -584,6 +586,70 @@ def validate_recording_document(
     return frames, dict(metadata)
 
 
+class JointTrajectoryInterpolator:
+    """Hermite path in original recording seconds, independent of the replay clock."""
+
+    def __init__(self, frames: list[dict], joint_indices: Sequence[int]):
+        indices = validate_joint_indices(joint_indices)
+        timestamps = np.asarray([float(frame["timestamp"]) for frame in frames], dtype=float)
+        if timestamps.ndim != 1 or len(timestamps) < 2:
+            raise ValueError("at least two timestamped frames are required")
+        timestamps = (timestamps - timestamps[0]) / 1000.0
+        if not np.all(np.isfinite(timestamps)) or np.any(np.diff(timestamps) <= 0):
+            raise ValueError("frame timestamps must be strictly increasing")
+
+        positions = np.asarray(
+            [[float(frame["positions"][index]) for index in indices] for frame in frames],
+            dtype=float,
+        )
+        if positions.shape != (len(frames), len(indices)):
+            raise ValueError("each frame must contain all requested joint positions")
+        if not np.all(np.isfinite(positions)):
+            raise ValueError("joint positions must be finite")
+        self.indices = indices
+        self.timestamps = timestamps
+        self.duration_1x = float(timestamps[-1])
+        self.positions = positions
+        self.limits = np.asarray([T800_JOINT_VELOCITY_LIMITS[i] for i in indices])
+        self.tangents = np.gradient(positions, timestamps, axis=0)
+        # Velocity in normalized phase u is a*u² + b*u + c, in rad/s.
+        slopes = np.diff(positions, axis=0) / np.diff(timestamps)[:, None]
+        left, right = self.tangents[:-1], self.tangents[1:]
+        self.a = 3 * (left + right - 2 * slopes)
+        self.b = 2 * (3 * slopes - 2 * left - right)
+
+    def speed_bounds(self, initial_scale: float = 1.0, *, budget=PLAY_BUDGET):
+        # Bound the unclipped curve at both endpoints and every interior
+        # extremum. Position clipping can only reduce this bound.
+        u = np.divide(-self.b, 2 * self.a, out=np.zeros_like(self.a), where=self.a != 0)
+        u = np.clip(u, 0.0, 1.0)
+        extrema = (self.a * u + self.b) * u + self.tangents[:-1]
+        peaks = np.maximum(np.abs(self.tangents).max(axis=0), np.abs(extrema).max(axis=0))
+        if not np.all(np.isfinite(peaks)) or np.any(peaks * max(1.0, initial_scale) > self.limits):
+            raise ValueError("derived joint velocity exceeds URDF safety limit")
+        ratios = np.divide(self.limits, peaks, out=np.full_like(peaks, np.inf), where=peaks > 0)
+        minimum = min(1.0, max(ReplayTempo.MIN_SCALE, self.duration_1x / budget))
+        return minimum, min(ReplayTempo.MAX_SCALE, float(ratios.min()))
+
+    def sample(self, t_1x):
+        """Evaluate one time or an array of times, zeroing velocity on clipped plateaus."""
+        times = np.clip(t_1x, 0.0, self.duration_1x)
+        i = np.minimum(np.searchsorted(self.timestamps, times, side="right") - 1,
+                       len(self.timestamps) - 2)
+        dt = self.timestamps[i + 1] - self.timestamps[i]
+        u = np.expand_dims((times - self.timestamps[i]) / dt, -1)
+        left, right = self.positions[i], self.positions[i + 1]
+        a, b, c = self.a[i], self.b[i], self.tangents[i]
+        raw = left + np.expand_dims(dt, -1) * u * (c + u * (b / 2 + u * a / 3))
+        pos = np.clip(raw, np.minimum(left, right), np.maximum(left, right))
+        vel = (a * u + b) * u + c
+        # Use the exact knot values, including the very last endpoint.
+        pos = np.where(u == 1, right, pos)
+        vel = np.where(u == 1, self.tangents[i + 1], np.where(raw == pos, vel, 0.0))
+        vel = np.where(left == right, 0.0, vel)
+        return pos, vel
+
+
 def resample_joint_trajectory(
     frames: list[dict],
     *,
@@ -595,6 +661,20 @@ def resample_joint_trajectory(
     max_samples: int | None = None,
 ) -> list[tuple[list[float], list[float]]]:
     """Build a bounded C1 trajectory with a quintic entry blend."""
+    return prepare_joint_trajectory(
+        JointTrajectoryInterpolator(frames, joint_indices),
+        current_positions=current_positions, playback_rate_hz=playback_rate_hz,
+        speed_scale=speed_scale, entry_blend_sec=entry_blend_sec,
+        max_samples=max_samples, realtime=False,
+    )
+
+
+def prepare_joint_trajectory(
+    trajectory: JointTrajectoryInterpolator, *, current_positions: Sequence[float],
+    playback_rate_hz: float, speed_scale: float, entry_blend_sec: float,
+    max_samples: int | None, realtime: bool,
+) -> list[tuple[list[float], list[float]]]:
+    """Validate the entry and return either its prefix or a full fixed-rate replay."""
     playback_rate_hz = float(playback_rate_hz)
     speed_scale = float(speed_scale)
     entry_blend_sec = float(entry_blend_sec)
@@ -604,29 +684,14 @@ def resample_joint_trajectory(
         raise ValueError("speed_scale must be positive and finite")
     if not math.isfinite(entry_blend_sec) or entry_blend_sec <= 0:
         raise ValueError("entry_blend_sec must be positive and finite")
-    indices = validate_joint_indices(joint_indices)
-    timestamps = np.asarray([float(frame["timestamp"]) for frame in frames], dtype=float)
-    if timestamps.ndim != 1 or len(timestamps) < 2:
-        raise ValueError("at least two timestamped frames are required")
-    timestamps = (timestamps - timestamps[0]) / 1000.0 / float(speed_scale)
-    if np.any(np.diff(timestamps) <= 0):
-        raise ValueError("frame timestamps must be strictly increasing")
-
-    positions = np.asarray(
-        [[float(frame["positions"][index]) for index in indices] for frame in frames],
-        dtype=float,
-    )
-    if positions.shape != (len(frames), len(indices)):
-        raise ValueError("each frame must contain all requested joint positions")
-    if not np.all(np.isfinite(positions)):
-        raise ValueError("joint positions must be finite")
+    indices = trajectory.indices
     if len(current_positions) <= max(indices):
         raise ValueError("current joint state is unavailable for entry blend")
     current = np.asarray([float(current_positions[index]) for index in indices], dtype=float)
     if current.shape != (len(indices),) or not np.all(np.isfinite(current)):
         raise ValueError("current joint state is unavailable for entry blend")
 
-    duration = float(timestamps[-1])
+    duration = trajectory.duration_1x / speed_scale
     sample_count = max(2, int(math.ceil(duration * playback_rate_hz)) + 1)
     blend_count = max(2, int(math.ceil(entry_blend_sec * playback_rate_hz)) + 1)
     total_sample_count = sample_count + blend_count - 1
@@ -635,31 +700,15 @@ def resample_joint_trajectory(
             f"playback sample count {total_sample_count} exceeds maximum "
             f"{int(max_samples)}"
         )
-    sample_times = np.linspace(0.0, duration, sample_count)
-    tangents = np.gradient(positions, timestamps, axis=0)
-    segments = np.searchsorted(timestamps, sample_times, side="right") - 1
-    segments = np.clip(segments, 0, len(timestamps) - 2)
-    left_time = timestamps[segments]
-    segment_duration = timestamps[segments + 1] - left_time
-    phase = (sample_times - left_time) / segment_duration
-    phase2 = phase * phase
-    phase3 = phase2 * phase
-    left_position = positions[segments]
-    right_position = positions[segments + 1]
-    sampled_positions = (
-        (2.0 * phase3 - 3.0 * phase2 + 1.0)[:, None] * left_position
-        + (phase3 - 2.0 * phase2 + phase)[:, None]
-        * segment_duration[:, None] * tangents[segments]
-        + (-2.0 * phase3 + 3.0 * phase2)[:, None] * right_position
-        + (phase3 - phase2)[:, None]
-        * segment_duration[:, None] * tangents[segments + 1]
-    )
-    sampled_positions = np.clip(
-        sampled_positions,
-        np.minimum(left_position, right_position),
-        np.maximum(left_position, right_position),
-    )
-    sampled_velocities = np.gradient(sampled_positions, sample_times, axis=0)
+    if realtime:
+        # The clock emits the join itself at t=0. Match its analytic tangent.
+        sample_times = np.array([0.0])
+        sampled_positions = trajectory.positions[:1]
+        sampled_velocities = trajectory.tangents[:1] * speed_scale
+    else:
+        sample_times = np.linspace(0.0, duration, sample_count)
+        sampled_positions, _ = trajectory.sample(sample_times * speed_scale)
+        sampled_velocities = np.gradient(sampled_positions, sample_times, axis=0)
 
     blend_times = np.linspace(0.0, entry_blend_sec, blend_count)
     delta = sampled_positions[0] - current
@@ -687,10 +736,7 @@ def resample_joint_trajectory(
     blend_velocities = np.gradient(blend_positions, blend_times, axis=0)
     sampled_positions = np.vstack((blend_positions, sampled_positions[1:]))
     sampled_velocities = np.vstack((blend_velocities, sampled_velocities[1:]))
-    velocity_limits = np.asarray(
-        [T800_JOINT_VELOCITY_LIMITS[index] for index in indices],
-        dtype=float,
-    )
+    velocity_limits = trajectory.limits
     feedforward_peak = np.max(np.abs(sampled_velocities), axis=0)
     combined_times = np.concatenate(
         (blend_times, entry_blend_sec + sample_times[1:])
@@ -724,7 +770,7 @@ def resample_joint_trajectory(
         )
     return [
         (sampled_positions[index].tolist(), sampled_velocities[index].tolist())
-        for index in range(len(sampled_positions))
+        for index in range(blend_count - 1 if realtime else len(sampled_positions))
     ]
 
 

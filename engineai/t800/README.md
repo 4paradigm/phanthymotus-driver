@@ -40,6 +40,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `dance` | actuator | 舞蹈列表、播放、停止和状态；官方基线为 `dance.mnn` + `dance.npz` |
 | `joint_plan` | actuator | 索引/名称关节轨迹、头部/单臂姿态、当前位置保持、取消、复位和预置动作 |
 | `motion_recorder` | actuator | 按指定采样率录制关节轨迹，手动/定时停止均自动落盘，并支持管理与回放 |
+| `motion_speed_control` | actuator | 在 `motion_recorder` 上肢回放期间平滑调速，查询目标倍率和当前倍率 |
 | `teleop_control` | actuator | 接收 PICO 双手输入，预览双臂姿态或在满足条件时控制 J13–J22 |
 | `head` | actuator | 头部语义控制：点头、摇头、预设视线与 rotate_to 绝对角度 |
 | `head_servo` | actuator | `motus.control/1` 头部连续角速度伺服：接收 `navi` 头部端口（`head_cmd`）的 `twist` 速度流驱动 J23/J24 跟踪目标（需 `lower_body_balance`，默认 `dry_run=true`；明确的运动指令会先暂停它） |
@@ -223,6 +224,27 @@ worker 永久挂起；超时会先发一次 ACP error，同时本地门禁继续
 或 joint override release 发布失败均可通过 status 查看并重试 stop，避免
 Agent Core 清除全局 pending 后实体动作仍继续运行。同一次设备级 interrupt 也会
 取消仍在执行的 Gait、Gesture 与 Head。
+
+**上肢回放实时调速**
+
+启用 `motion_recorder` 时默认注册 `motion_speed_control`。用
+`motion_recorder.play(name="demo", speed_scale=1.0)` 开始回放后，先查询
+`motion_speed_control.info`。等到 `phase="playing"` 且 `active=true`，即可在同一
+`action_id` 内依次调用 `preset(preset="0.5x")`、`set_speed(speed_scale=1.5)`、
+`preset(preset="2x")`。调速只影响这次录制的上肢轨迹，不调行走、手势、头控或遥操。
+
+- `preset` 支持 `0.5x`、`0.75x`、`1x`、`1.05x`、`1.1x`、`1.25x`、`1.5x`、`2x`。
+  `set_speed` 接受 0.5 到 2 的数值。倍率每秒最多变化 2，位置和速度按同一时钟推进。
+- `info` 返回请求值 `requested_speed_scale`、目标值 `speed_scale`、瞬时值
+  `current_speed_scale` 和可用范围 `min_speed_scale`、`max_speed_scale`。
+  轨迹峰值速度、回放采样数和 ACP 时长预算会限制范围。`clamped=true` 表示目标已被限制。
+- 准备中或无回放时返回 `no_adjustable_replay`。固定接入段（默认 0.5 秒）返回
+  `replay_blending`，不会缓存请求。`play` 仍接受 0.1 到 5 倍，超出实时范围时
+  按固定倍率播放，调速返回 `unadjustable_initial_speed`。原速或初始倍率下轨迹
+  超过关节速度限制时拒绝回放。
+- 调速卡使用独立资源 `t800_replay_tempo`。其 `stop` 不终止回放。
+  要立即释放覆盖请调用 `motion_recorder.stop_playback`。
+
 MCP registration 与 ACP completion 共用同一套严格验证 transport。容器内
 必须显式设置 `AGENT_CORE_URL`；HTTPS 还必须设置 `AGENT_CORE_CA_CERT`，并且
 URL hostname 必须出现在 Agent Core 服务端证书的 SAN 中。默认部署约定为
