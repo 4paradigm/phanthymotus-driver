@@ -136,7 +136,7 @@ image='<Bot 构建的 Helios 镜像完整名称>'
 - 底盘唤醒和轮子转向期间（最长约 2.7 s）不计时，按里程计的起步行程反推真正起步的时刻，从那一刻开始计时。
 - 停稳后返回实测位移和误差（定位优先，否则里程计），用于标定。开环无法修正每次加速快慢的差异，速度越高、时间越短越明显；要求终点准确时用 `loco_relative_move`。
 
-运动默认关闭：部署时设置 `HELIOS_CHASSIS_MOTION_ENABLED=1`（横移另设 `HELIOS_CHASSIS_ALLOW_LATERAL=1`），变量为空时按 `config.yaml`。速度上限 `chassis_max_linear_m_s`（3.0，`vx` 与 `vy` 的合速度）和 `chassis_max_angular_deg_s`（180）只能调低。动作在独立 SDK 子进程中执行，连接、底盘唤醒和刹车码容忍、获取控速重试、零速与释放确认、`stop_move` 异步确认和未确认停车锁存都与 `loco_relative_move` 共用同一套实现（`relative_move_worker.serve`）。两张卡互斥：一张在走或在停时，另一张的 `move` 被拒绝。
+运动默认关闭：部署时设置 `HELIOS_CHASSIS_MOTION_ENABLED=1`（横移另设 `HELIOS_CHASSIS_ALLOW_LATERAL=1`），变量为空时按 `config.yaml`。速度上限 `chassis_max_linear_m_s`（`vx` 与 `vy` 的合速度）默认 1.5，即真机测过的最高直线速度，配置最高可调到 3.0；`chassis_max_angular_deg_s` 默认 180，只能调低。动作在独立 SDK 子进程中执行，连接、底盘唤醒和刹车码容忍、获取控速重试、零速与释放确认、`stop_move` 异步确认和未确认停车锁存都与 `loco_relative_move` 共用同一套实现（`relative_move_worker.serve`）。两张卡互斥：一张在走或在停时，另一张的 `move` 被拒绝。
 
 ### 相对移动
 

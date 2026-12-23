@@ -32,6 +32,7 @@ MOVE_COMPLETION_TIMEOUT_S = 3600
 MOVE_COMPLETION_GRACE_S = 10.0
 # A stop takes up to 2 x STOP_GRACE_S and may queue behind another one; posting it takes up to 5 s.
 STOP_BUDGET_S = 4 * STOP_GRACE_S + 5.0
+DEFAULT_MAX_LINEAR_M_S = 1.5  # the fastest straight speed driven on the robot; config.yaml may raise it
 HARD_MAX_LINEAR_M_S = 3.0
 HARD_MAX_ANGULAR_DEG_S = 180.0
 # Worker setup (feedback 3 s, rest wait 4 s, speed-control acquisition up to ~11 s), the start
@@ -117,10 +118,10 @@ class HeliosChassisMove(HeliosRelativeMove):
         if popen is not None:
             kwargs["popen"] = popen
         super().__init__(config, namespace, ros2, **kwargs)
-        self._max_linear = _positive(config, "chassis_max_linear_m_s", HARD_MAX_LINEAR_M_S)
+        self._max_linear = _positive(config, "chassis_max_linear_m_s", DEFAULT_MAX_LINEAR_M_S)
         self._max_angular_deg = _positive(config, "chassis_max_angular_deg_s", HARD_MAX_ANGULAR_DEG_S)
         if self._max_linear > HARD_MAX_LINEAR_M_S or self._max_angular_deg > HARD_MAX_ANGULAR_DEG_S:
-            raise ValueError(f"base_drive limits may only be lowered below {HARD_MAX_LINEAR_M_S:g} m/s "
+            raise ValueError(f"base_drive limits must stay within {HARD_MAX_LINEAR_M_S:g} m/s "
                              f"and {HARD_MAX_ANGULAR_DEG_S:g}°/s")
         # Off unless the deployment opts in (empty variable: config.yaml decides).
         self._enabled = _flag("HELIOS_CHASSIS_MOTION_ENABLED", config, "chassis_motion_enabled")

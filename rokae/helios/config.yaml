@@ -28,7 +28,7 @@ imu_cameras:
 # base_drive: open-loop timed movement (same SDK host/port as odometry above).
 chassis_motion_enabled: false  # opt in per deployment: HELIOS_CHASSIS_MOTION_ENABLED=1
 chassis_allow_lateral: false   # opt in per deployment: HELIOS_CHASSIS_ALLOW_LATERAL=1
-chassis_max_linear_m_s: 3.0     # card cap (may only be lowered); the chassis applies its own physical limit
+chassis_max_linear_m_s: 1.5     # vx and vy together; tested on the robot up to 1.5, at most 3.0
 chassis_max_angular_deg_s: 180
 # base_drive calibration per direction (forward, backward, left, right, turn_left, turn_right).
 # Enter the error measured at a speed (measured - requested, m or deg) and it is compensated, e.g.

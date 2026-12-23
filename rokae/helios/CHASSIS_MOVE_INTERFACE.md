@@ -6,7 +6,7 @@ Same card contract as `agilex/bunker-mini` `base_drive`: `move` drives at a cons
 
 | Parameter | Unit | Notes |
 |---|---|---|
-| `vx` | m/s | forward positive; `vx` and `vy` together stay within `chassis_max_linear_m_s` (default 3.0, may only be lowered) |
+| `vx` | m/s | forward positive; `vx` and `vy` together stay within `chassis_max_linear_m_s` (default 1.5, the fastest speed tested on the robot; at most 3.0) |
 | `vy` | m/s | left positive; shown and accepted only with `HELIOS_CHASSIS_ALLOW_LATERAL=1` |
 | `vyaw` | °/s | counter-clockwise positive, `≤ chassis_max_angular_deg_s` (default 180) |
 | `duration_s` | s | 0.05 to 3525 |
@@ -70,7 +70,7 @@ End points of the robot moves, recomputed for the command times of this calibrat
 
 These runs are also the ones the calibration was fitted to, so new runs will scatter a little more. The same 90 or 180°/s command ends 2 to 3° apart (standard deviation), and most of the turn is then ramp and coast: a start dated 0.1 s wrong costs 3° at 30°/s, 13° at 90°/s and 25° at 180°/s. Open loop cannot remove that: turn at 30°/s, where six repeats stayed within 1.1°, or use `loco_relative_move` where the angle matters. Two further left moves braked at once after the zero command, rolled back 8 cm and ended at 59 and 74 cm; they are left out of the fit. Two backward moves of 2026-12-22 braked the same way and ended at 65 and 75 cm while the chassis reported `122/2` (see Still open). Not covered: sideways other than 1 m/s × 1 s (taken from forward and backward).
 
-The base has not been driven faster than 1.5 m/s, which it reached as commanded; its physical limit is not below that and not known. A short move at a higher commanded speed does not get there either: 3 m/s × 1 s peaks at about 1 m/s. Beyond 1.5 m/s the command time is extrapolated from the same ramp. Measure such a speed first, with space to spare.
+The base has not been driven faster than 1.5 m/s, which it reached as commanded; its physical limit is not below that and not known. A short move at a higher commanded speed does not get there either: 3 m/s × 1 s peaks at about 1 m/s. The default limit is therefore 1.5 m/s. `chassis_max_linear_m_s` can be raised to 3.0, but beyond 1.5 m/s the command time is extrapolated from the same ramp: measure such a speed first, with space to spare.
 
 **Measured error.** `error: [[speed, error], ...]` per direction holds what was measured on the floor at a commanded speed: measured minus requested travel, in m or degrees, positive when the base went too far. It is taken off the travel before the time is computed: interpolated between speeds, proportional to the speed below the first point, constant above the last, and never more than half the travel. If a repeat still shows an error, add it to the entry.
 

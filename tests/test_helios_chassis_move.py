@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from common import logsafe
 from rokae.helios import base_drive_worker as bd
@@ -599,7 +600,7 @@ def test_move_is_off_unless_enabled(monkeypatch):
         HeliosChassisMove({"chassis_motion_enabled": True}).dispatch("move", {"vx": 0.1, "duration_s": 1})
 
 
-@pytest.mark.parametrize("args", [{"vx": 0.1}, {"vx": 0.1, "duration_s": 0.01}, {"vx": 3.5, "duration_s": 1},
+@pytest.mark.parametrize("args", [{"vx": 0.1}, {"vx": 0.1, "duration_s": 0.01}, {"vx": 1.6, "duration_s": 1},
                                   {"vyaw": 200, "duration_s": 1}, {"duration_s": 1},
                                   {"vx": float("nan"), "duration_s": 1}, {"vx": True, "duration_s": 1}])
 def test_rejects_invalid_moves(args):
@@ -655,6 +656,15 @@ def test_a_bad_deployment_calibration_disables_only_this_cards_move(monkeypatch,
     assert HeliosChassisMove({}).dispatch("info", {})["calibration_error"] is None
 
 
+def test_the_default_speed_limit_is_the_fastest_speed_tested_and_can_be_raised():
+    shipped = yaml.safe_load((DRIVER / "config.yaml").read_text())
+    assert shipped["chassis_max_linear_m_s"] == HeliosChassisMove({})._max_linear == 1.5
+    schema = HeliosChassisMove(ENABLED).get_tools()[0]["inputSchema"]["properties"]
+    assert (schema["vx"]["minimum"], schema["vy"]["maximum"]) == (-1.5, 1.5)
+    move, _, _, _ = card({**ENABLED, "chassis_max_linear_m_s": 3})
+    assert move.dispatch("move", {"vx": 3, "duration_s": 1})["state"] == "running"
+
+
 def test_the_speed_limit_holds_for_the_diagonal():
     move, calls, _, _ = card({**ENABLED, "chassis_max_linear_m_s": 1.0})
     with pytest.raises(ValueError, match="together exceed"):
@@ -681,7 +691,7 @@ def test_move_runs_the_worker_with_the_calibration_and_completes():
 
 
 def test_the_longest_move_stays_inside_the_static_completion_timeout():
-    move, _, _, _ = card()
+    move, _, _, _ = card({**ENABLED, "chassis_max_linear_m_s": 3})  # the longest ramp
     reply = move.dispatch("move", {"vx": 3, "duration_s": MOVE_MAX_DURATION_S})
     assert reply["expected_duration_s"] < 3600
     slow, _, _, _ = card({**ENABLED, "chassis_calibration": {"forward": {"scale": 0.5}}})
