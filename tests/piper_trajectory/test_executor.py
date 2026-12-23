@@ -192,3 +192,30 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(result['workcell_preview'],'blocked')
         self.assertIn('workcell_obstacle',result['execution_blockers'])
         self.assertFalse(result['execution_ready'])
+
+    def test_table_clearance_and_envelope(self):
+        from agilex.piper.trajectory import arm
+        self.config['table_z_mm']=0
+        executor.Workcell(self.config).check(arm.HOME)
+        envelope=executor.sampled_envelope([arm.HOME])
+        self.assertLess(envelope['all_links_mm'][0][2],0)
+        self.assertGreater(envelope['moving_links_mm'][0][2],0)
+        self.config['table_z_mm']=100
+        with self.assertRaisesRegex(ValueError,'table_collision'):
+            executor.Workcell(self.config).check(arm.HOME)
+        self.config['table_z_mm']=None
+        with self.assertRaisesRegex(ValueError,'table_height_unconfigured'):
+            executor.Workcell(self.config)
+
+    def test_readiness_reports_j5_violation(self):
+        snapshot=feedback()
+        snapshot.update(can_interface='test',motion_enabled=True,
+                        control_mode='CAN_CTRL(0x1)',enabled=[True]*6)
+        snapshot['faults']['teach_status']='DISABLED(0x0)'
+        snapshot['joints_deg'][4]=75.924
+        self.runner.validator=card.validate
+        c=card.Card('test',lambda:snapshot,self.runner)
+        result=c.dispatch('execution_readiness',{})
+        self.assertIn('joint_limit',result['execution_blockers'])
+        self.assertEqual(result['joint_limit_violations'][0]['joint'],5)
+        self.assertAlmostEqual(result['joint_limit_violations'][0]['actual_deg'],75.924)

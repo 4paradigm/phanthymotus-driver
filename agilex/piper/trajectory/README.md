@@ -17,6 +17,11 @@ Use `execution_readiness` for an explicit list of current blockers.
 feedback is valid. `preview` checks the full resampled command sequence against
 the configured workcell and reports the result without submitting commands.
 A ready preflight is only a software check of feedback and the static model.
+Readiness reports the joint number, measured angle and effective limit for
+out-of-range joints. Preview also returns sampled capsule envelopes for all
+links and moving links in base-frame millimetres. These envelopes describe
+the proposed model trajectory and are useful when surveying the actual cell;
+they do not establish safe workspace dimensions.
 
 The execution path is opt-in through `trajectory.execution_enabled` and
 the existing driver motion permission. It uses the shared runtime operation
@@ -24,7 +29,11 @@ gate, requires an already connected and enabled arm, and does not automatically
 connect, enable or switch modes. The operator must provide the measured
 `workspace_mm` and `obstacles_mm` boxes (two XYZ millimetre corners per box)
 in the right arm's base frame. Include the parked left arm and fixtures, and
-verify the actual installed TCP and enclosure on site. The capsule proxy and
+set `table_z_mm` to the measured support surface height. Fixed base contact
+with the support plane is allowed; moving link capsules are checked against
+the table separately. Do not include the support plane as an obstacle box
+intersecting the fixed base.
+Verify the actual installed TCP and enclosure on site. The capsule proxy and
 static boxes cannot detect people or a moving left arm.
 
 Preflight with `preview`; the returned `offline_servo_timing.proposed_ms` provides

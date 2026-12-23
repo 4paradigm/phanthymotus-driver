@@ -6,6 +6,7 @@ import time
 from common.vendor_runtime import action_schema, tool
 from . import arm, collision, servo_adapter
 from .path import plan, FIELDS
+from .executor import sampled_envelope
 
 NAME = 'piper_trajectory'
 
@@ -157,6 +158,7 @@ class Card:
                             modeled_xyz_mm=list(arm.tip(arm.fk(q)[-1])))
             path, gap = preview(q,limits,**args)
             frames, timing = servo_adapter.schedule(path)
+            result['sampled_model_envelope'] = sampled_envelope(frames)
             if self.executor:
                 try:
                     self.executor.check_path(frames)

@@ -9,6 +9,27 @@ from . import arm, collision, servo_adapter as servo
 NAME = 'piper_trajectory'
 
 
+def capsule_boxes(q):
+    """Axis-aligned envelopes of the sampled capsules, including margin."""
+    for name,a,b,radius in collision.bodies(arm.fk(q),'right'):
+        pad = radius + collision.MARGIN
+        yield name, [min(x,y)-pad for x,y in zip(a,b)], [max(x,y)+pad for x,y in zip(a,b)]
+
+
+def sampled_envelope(frames):
+    """Diagnostic envelope of all sampled poses, in the robot base frame."""
+    lo,hi = [math.inf]*3,[-math.inf]*3
+    moving_lo,moving_hi = lo.copy(),hi.copy()
+    for q in frames:
+        for name,a,b in capsule_boxes(q):
+            lo = [min(x,y) for x,y in zip(lo,a)]
+            hi = [max(x,y) for x,y in zip(hi,b)]
+            if name != 'right base':
+                moving_lo = [min(x,y) for x,y in zip(moving_lo,a)]
+                moving_hi = [max(x,y) for x,y in zip(moving_hi,b)]
+    return dict(all_links_mm=[lo,hi],moving_links_mm=[moving_lo,moving_hi])
+
+
 class Workcell:
     """Conservative keep-in box and surveyed keep-out boxes, in base-frame mm.
 
@@ -21,6 +42,12 @@ class Workcell:
         if not isinstance(obstacles, list):
             raise ValueError('workcell_unconfigured')
         self.obstacles = [self.box(box) for box in obstacles]
+        self.table_z = config.get('table_z_mm')
+        if 'table_z_mm' in config and self.table_z is None:
+            raise ValueError('table_height_unconfigured')
+        if self.table_z is not None and (type(self.table_z) not in (int,float)
+                                         or not math.isfinite(self.table_z)):
+            raise ValueError('invalid_table_height')
 
     @staticmethod
     def box(value):
@@ -39,13 +66,13 @@ class Workcell:
         if collision.nearest((bodies[i], bodies[j]) for i,j in collision.SELF)['blocked']:
             raise ValueError('self_collision')
         lo, hi = self.workspace
-        for _, a, b, radius in bodies:
-            # Bounding box encloses the full capsule, with conservative margin.
-            radius += collision.MARGIN
-            lower = [min(x,y)-radius for x,y in zip(a,b)]
-            upper = [max(x,y)+radius for x,y in zip(a,b)]
+        for name,lower,upper in capsule_boxes(q):
             if any(x < l or y > h for x,y,l,h in zip(lower,upper,lo,hi)):
                 raise ValueError('workspace_limit')
+            # The fixed mounting base is allowed to contact the support surface.
+            # All moving link capsules must remain above that surface.
+            if self.table_z is not None and name != 'right base' and lower[2] <= self.table_z:
+                raise ValueError('table_collision')
             for l,h in self.obstacles:
                 if all(x<=v and y>=u for x,y,u,v in zip(lower,upper,l,h)):
                     raise ValueError('workcell_obstacle')
@@ -69,6 +96,7 @@ class Executor:
     def readiness(self, snapshot):
         """Report all current blockers without connecting or submitting commands."""
         blockers = []
+        violations = []
         if self.config.get('execution_enabled') is not True:
             blockers.append('trajectory_execution_disabled')
         if snapshot.get('motion_enabled') is not True:
@@ -80,7 +108,13 @@ class Executor:
             blockers.append(str(exc))
         try:
             q,bounds = self.validator(snapshot, self.config.get('right_can_interface',''))
-            if any(not low<=v<=high for v,(low,high) in zip(map(math.degrees,q),bounds)):
+            for i,(value,(low,high),(model_low,model_high,_)) in enumerate(
+                    zip(map(math.degrees,q),bounds,arm.LIMITS),1):
+                low = max(low, math.degrees(model_low))
+                high = min(high, math.degrees(model_high))
+                if not low<=value<=high:
+                    violations.append(dict(joint=i,actual_deg=value,limits_deg=[low,high]))
+            if violations:
                 blockers.append('joint_limit')
             if guard is not None:
                 guard.check(q)
@@ -97,7 +131,8 @@ class Executor:
             if not isinstance(faults, dict) or not str(faults.get('teach_status','')).startswith(
                     ('DISABLED','STOP_RECORDING','TERMINATE_EXECUTION')):
                 blockers.append('teaching_state_not_ready')
-        return {'execution_ready': not blockers, 'execution_blockers': blockers}
+        return {'execution_ready': not blockers, 'execution_blockers': blockers,
+                'joint_limit_violations': violations}
 
     def check_path(self, frames):
         """Validate resampled targets using the configured static workcell."""

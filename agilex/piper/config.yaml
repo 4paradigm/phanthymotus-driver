@@ -10,6 +10,7 @@ trajectory:
   execution_enabled: false
   workspace_mm: null  # Surveyed base-frame keep-in box, two XYZ corners.
   obstacles_mm: null  # Surveyed keep-out boxes, including the parked left arm.
+  table_z_mm: null  # Measured support-surface height in the right-arm base frame.
 # Deployment may narrow these limits; SDK limits always apply as well.
 joint_limits_deg:
   - [-150, 150]
