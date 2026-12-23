@@ -65,8 +65,8 @@ def encode_sensor_packet(stamp_ns: int, joint_q, joint_v) -> bytes:
 
 
 def main():
+    import genpy.dynamic
     import rospy
-    from kuavo_msgs.msg import sensorsData
     from sensor_msgs.msg import JointState
 
     rospy.init_node('motus_kuavo5w_arm_fast_bridge', anonymous=False)
@@ -84,26 +84,37 @@ def main():
     sen_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sen_target = ('127.0.0.1', sen_port)
     last_sen_mono = [0.0]
+    sensor_cls = [None]
 
-    def on_sensors(msg):
+    def on_sensors(raw_msg):
         now = time.monotonic()
         if now - last_sen_mono[0] < min_sen_dt:
             return
-        q = msg.joint_data.joint_q
-        v = msg.joint_data.joint_v
-        if len(q) < SENSOR_DOF:
-            return
-        last_sen_mono[0] = now
-        stamp_ns = msg.header.stamp.to_nsec() if msg.header.stamp.to_nsec() > 0 else time.time_ns()
         try:
+            cls = sensor_cls[0]
+            if cls is None:
+                header = raw_msg._connection_header
+                msg_type = header.get('type', 'kuavo_msgs/sensorsData')
+                msg_def = header.get('message_definition', '')
+                if not msg_def or len(msg_def) > 262144:
+                    return
+                cls = genpy.dynamic.generate_dynamic(msg_type, msg_def)[msg_type]
+                sensor_cls[0] = cls
+            msg = cls().deserialize(raw_msg._buff)
+            q = msg.joint_data.joint_q
+            v = msg.joint_data.joint_v
+            if len(q) < SENSOR_DOF:
+                return
+            last_sen_mono[0] = now
+            stamp_ns = msg.header.stamp.to_nsec() if msg.header.stamp.to_nsec() > 0 else time.time_ns()
             pkt = encode_sensor_packet(stamp_ns, q, v)
             sen_sock.sendto(pkt, sen_target)
-        except Exception:
-            pass
+        except Exception as exc:
+            rospy.logwarn_throttle(10.0, 'arm_fast_bridge sensor decode failed: %s', type(exc).__name__)
 
     use_shm = bool(rospy.get_param('/use_shm_communication', False))
     sen_topic = '/sensors_data_raw_shm' if use_shm else '/sensors_data_raw'
-    sub = rospy.Subscriber(sen_topic, sensorsData, on_sensors, queue_size=1, tcp_nodelay=True)
+    sub = rospy.Subscriber(sen_topic, rospy.AnyMsg, on_sensors, queue_size=1, tcp_nodelay=True)
 
     stop_ev = threading.Event()
     rospy.loginfo(
