@@ -1174,6 +1174,11 @@ class KuavoBundle:
         motion_enabled = config.get("motion_enabled", True)
         if type(motion_enabled) is not bool:
             raise ValueError("motion_enabled must be a YAML boolean")
+        plugins_cfg = config.get('plugins', {})
+        capture_config = plugins_cfg.get('vision_capture', {})
+        capture_enabled = capture_config.get('enabled', True) if isinstance(capture_config, dict) else None
+        if type(capture_enabled) is not bool:
+            raise ValueError('plugins.vision_capture.enabled must be a YAML boolean')
         self.ros1, self.namespace = ros1, namespace
         for topic, message_type in (
             ("/cmd_vel", "geometry_msgs/Twist"),
@@ -1211,7 +1216,6 @@ class KuavoBundle:
         self._stop_epoch = 0
         self.plugins = [BaseDrivePlugin(self), ArmPlugin(self), LowerBodyPlugin(self),
                         HeadPlugin(self)]
-        plugins_cfg = config.get('plugins', {})
         # One recorder shared by teleop_control and kuavo5w_teaching, created on
         # first use by kuavo_teleop.teach.shared_recorder().
         self.teleop_recorder = None
@@ -1267,6 +1271,16 @@ class KuavoBundle:
             self._enabled.add('kuavo5w_teaching')
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}
         self._auto_start = [aliases.get(name, name) for name in self._auto_start if name not in ('state', 'switch_mode', 'waist', 'mic')]
+        # Existing configurations keep their RGB allowlist. Exposing capture
+        # does not start a sensor or record anything at boot. Unlike teleop,
+        # this card never enables motion and only writes media on request.
+        rgb = [name for name in ('camera_head', 'camera_left', 'camera_right') if name in self._enabled]
+        if rgb and capture_enabled:
+            from vision_capture import VisionCapturePlugin
+            self.plugins.append(VisionCapturePlugin(self.peripherals, rgb))
+            self._enabled.add('vision_capture')
+        else:
+            self._enabled.discard('vision_capture')
 
     def twist(self, topic, x=0.0, y=0.0, z=0.0, pitch=0.0, yaw=0.0):
         self.ros1.publish(topic, "geometry_msgs/Twist", {
