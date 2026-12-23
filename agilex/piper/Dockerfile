@@ -17,25 +17,23 @@ RUN missing=""; \
         && rm -rf /var/lib/apt/lists/*; \
     fi
 WORKDIR /work
+COPY piper_shared/requirements.txt /work/agilex/piper_shared/requirements.txt
 COPY requirements.txt /work/agilex/piper/requirements.txt
 # COS publication/access dependency and exact pinned artifact: SDK_ARTIFACT.md.
 # The SDK URL can be replaced by an approved COS artifact without editing code.
 # pip verifies its hash before installation and removes its temporary download;
 # --no-cache-dir prevents the ZIP/wheel cache from becoming an image layer.
-RUN sed '/^piper-sdk @ /d' /work/agilex/piper/requirements.txt > /tmp/piper-dependencies.txt \
+RUN sed '/^piper-sdk @ /d; /^-r /d' /work/agilex/piper_shared/requirements.txt /work/agilex/piper/requirements.txt > /tmp/piper-dependencies.txt \
     && pip3 install --no-cache-dir --only-binary=pyrealsense2 -i ${PYPI_MIRROR} -r /tmp/piper-dependencies.txt \
        "${PIPER_SDK_URL}#sha256=${PIPER_SDK_SHA256}" \
     && rm /tmp/piper-dependencies.txt
 COPY common/ /work/common/
-COPY main.py device.py runtime.py cards.py arm.py arm_control.py control.py mac_can.py camera_capture.py config.yaml driver.yaml /work/agilex/piper/
-COPY monitor.py monitor_bundle.py /work/agilex/piper/
-COPY status_card.py direct_control.py /work/agilex/piper/
-COPY intent_control.py intent_motion.py intent_monitor.py intent_teaching.py /work/agilex/piper/
-COPY unified_control.py user_motion.py path_capability.py preset.py /work/agilex/piper/
-COPY completion.py /work/agilex/piper/
-COPY camera_live.py camera_worker.py camera_owner.py camera_depth.py /work/agilex/piper/
-COPY three_view_card.py /work/agilex/piper/
-COPY resource/ /work/agilex/piper/resource/
+COPY piper_shared/*.py /work/agilex/piper_shared/
+COPY piper_shared/resource/ /work/agilex/piper_shared/resource/
+COPY main.py device.py runtime.py cards.py arm.py arm_control.py camera_capture.py config.yaml driver.yaml /work/agilex/piper/
+COPY monitor_bundle.py status_card.py direct_control.py /work/agilex/piper/
+COPY intent_control.py intent_teaching.py unified_control.py path_capability.py preset.py /work/agilex/piper/
+COPY camera_depth.py three_view_card.py /work/agilex/piper/
 COPY deploy/ /deploy/
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 \
     RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 PIPER_MOTION_ENABLED=0 PIPER_CAMERA_ENABLED=0

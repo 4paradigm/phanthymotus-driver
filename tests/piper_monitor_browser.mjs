@@ -30,7 +30,7 @@ import json, math, sys
 from pathlib import Path
 sys.path.insert(0, 'tests')
 from test_piper_monitor import snapshot, forward, multiply, rotation
-from agilex.piper.monitor import monitor_frame, load_model, RESOURCE_DIR
+from agilex.piper_shared.monitor import monitor_frame, load_model, RESOURCE_DIR
 source = (RESOURCE_DIR / 'upstream/piper_description.urdf').read_text()
 frames = []
 for degrees in ([0]*6, [15,30,-40,20,-10,60], [-90,100,-110,-50,35,-80]):

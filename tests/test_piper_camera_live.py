@@ -12,9 +12,9 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from agilex.piper.camera_live import PiperCameraLive, add_camera_live, camera_settings, offline_image
-from agilex.piper.camera_owner import CameraOwner
-from agilex.piper.camera_worker import CameraSession, Mailbox, encode_frame
+from agilex.piper_shared.camera_live import PiperCameraLive, add_camera_live, camera_settings, offline_image
+from agilex.piper_shared.camera_owner import CameraOwner
+from agilex.piper_shared.camera_worker import CameraSession, Mailbox, encode_frame
 from common.vendor_runtime import DriverBundle
 
 
@@ -70,7 +70,7 @@ class LiveCameraTests(unittest.TestCase):
             topic='/agilex/piper/rgb', data_dir=Path(self.tmp.name), camera_enabled=True)
         self.transports = []
         self.sessions = []
-        self.path_patch = patch('agilex.piper.camera_live.Path.exists', return_value=True)
+        self.path_patch = patch('agilex.piper_shared.camera_live.Path.exists', return_value=True)
         self.path_patch.start()
         self.addCleanup(self.path_patch.stop)
 
@@ -147,7 +147,7 @@ class LiveCameraTests(unittest.TestCase):
 
     def test_missing_camera_never_opens_session_and_stop_cancels_retries(self):
         plugin = self.make()
-        with patch('agilex.piper.camera_live.Path.exists', return_value=False):
+        with patch('agilex.piper_shared.camera_live.Path.exists', return_value=False):
             plugin.start()
             self.wait(lambda: plugin.info()['state'] == 'offline')
             self.assertIn('不存在', plugin.info()['错误原因'])

@@ -8,7 +8,7 @@ from unittest.mock import patch
 from agilex.piper.arm_control import ArmControlPlugin
 from agilex.piper.monitor_bundle import add_monitor
 from agilex.piper.status_card import split_status_card
-from agilex.piper.camera_live import add_camera_live
+from agilex.piper_shared.camera_live import add_camera_live
 from common.vendor_runtime import DriverBundle
 from test_piper_controls import Driver
 

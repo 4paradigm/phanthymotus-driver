@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from piper_legacy_fixture import build_plugins
-from agilex.piper.intent_motion import DIRECTIONS, end_pose, move_cartesian
+from agilex.piper_shared.intent_motion import DIRECTIONS, end_pose, move_cartesian
 from agilex.piper.intent_control import TASK_ACTIONS
 from common.vendor_runtime import DriverBundle
 from test_piper_controls import Driver, SDK

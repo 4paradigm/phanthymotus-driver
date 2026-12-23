@@ -9,12 +9,13 @@ import time
 
 from common.vendor_runtime import action_schema
 from agilex.piper.intent_control import CONTROL, IntentControlPlugin, public_error
-from agilex.piper.intent_motion import (DirectionUnavailable, checked_state, cartesian_start_check,
-                                       end_pose, JOG_SPEED_PERCENT)
+from agilex.piper_shared.intent_motion import (DirectionUnavailable, checked_state, cartesian_start_check,
+                                       JOG_SPEED_PERCENT)
 from agilex.piper.intent_teaching import exit_teaching_and_hold
-from agilex.piper.path_capability import path_capability, adapter_serial
-from agilex.piper.completion import ActionCompletions, run_async
-from agilex.piper.user_motion import (vector, target_pose, joint_target, execute_target,
+from agilex.piper.path_capability import path_capability
+from agilex.piper_shared.connection import adapter_serial
+from agilex.piper_shared.completion import ActionCompletions, run_async
+from agilex.piper_shared.user_motion import (vector, target_pose, joint_target, execute_target,
                                      tcp_transform, Transform, failure_feedback, require_controller_idle)
 
 
@@ -219,7 +220,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
             if math.dist(result['translation_mm'], (0, 0, 0)) > 10 or any(abs(v) > 5 for v in result['rotation_deg']):
                 raise ValueError('Move allows at most 10 mm translation and 5 degrees per rotation axis.')
         if action == 'pose':
-            from agilex.piper.user_motion import validate_numeric_pose
+            from agilex.piper_shared.user_motion import validate_numeric_pose
             supplied = [v for v in result['pose_mm_deg'] if v is not None]
             validate_numeric_pose(supplied)
             if any(v is not None and abs(v) > 180 for v in result['pose_mm_deg'][3:]):

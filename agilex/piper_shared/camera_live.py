@@ -6,17 +6,21 @@ import threading
 import time
 
 from common.vendor_runtime import action_schema, tool
-from agilex.piper.camera_owner import CameraOwner
-from agilex.piper.camera_worker import CameraSession
+from .cards import public_error
+from .camera_owner import CameraOwner
+from .camera_worker import CameraSession
 
 
 def camera_settings(config):
     camera = config.get('camera', {})
     live = camera.get('live', {})
-    settings = dict(enabled=live.get('enabled', False), device=camera.get('device') or '/dev/piper-camera-1',
+    settings = dict(enabled=live.get('enabled', False), fourcc=live.get('fourcc', 'YUYV'),
+                    device=camera.get('device') or '/dev/piper-camera-1',
                     width=live.get('width', 640), height=live.get('height', 480),
                     fps=live.get('fps', 10), jpeg_quality=live.get('jpeg_quality', 80),
                     warmup_seconds=camera.get('warmup_seconds', 3))
+    if settings['fourcc'] not in ('YUYV', 'MJPG'):
+        raise ValueError('Select YUYV or MJPG for the color device.')
     if type(settings['enabled']) is not bool:
         raise ValueError('camera.live.enabled 必须是布尔值')
     if settings['device'] not in ('/dev/piper-camera-1', '/dev/piper-camera-2'):
@@ -153,7 +157,6 @@ class PiperCameraLive:
                         错误原因=self._error, publishing=self._publisher is not None,
                         topic_out=self._outputs())
             if getattr(self.runtime, 'interface_language', None) == 'en':
-                from agilex.piper.intent_control import public_error
                 keys = {'状态': 'status', '设备名称': 'device', '实际分辨率': 'resolution', '采集帧率': 'capture_fps',
                         '发布帧率': 'publish_fps', '目标帧率': 'target_fps', '有效帧数': 'frames',
                         '最后有效时间': 'last_valid_time', '错误原因': 'error'}
@@ -208,7 +211,6 @@ class PiperCameraLive:
             return getattr(self, action)()
         except RuntimeError as exc:
             if english:
-                from agilex.piper.intent_control import public_error
                 raise RuntimeError(public_error(exc)) from exc
             raise
 

@@ -1,0 +1,34 @@
+mcp_port: 15752
+name: PiPER Dual-Arm System
+ros_namespace: piper_dual
+data_dir: /opt/phanthy-motus/data/piper_dual
+arms:
+  left:
+    name: PiPER A
+    can_interface: can_a
+    ros_namespace: piper_a
+    data_dir: /opt/phanthy-motus/data/piper_a
+    camera:
+      device: /dev/piper-camera-1
+      live: &live {enabled: true, fourcc: MJPG, width: 640, height: 480, fps: 10, jpeg_quality: 82}
+  right:
+    name: PiPER B
+    can_interface: can_b
+    ros_namespace: piper_b
+    data_dir: /opt/phanthy-motus/data/piper_b
+    camera:
+      device: /dev/piper-camera-2
+      live: *live
+joint_limits_deg: [[-150, 150], [0, 180], [-170, 0], [-100, 100], [-70, 70], [-120, 120]]
+gripper_limits_mm: [0, 70]
+# Left and right are the operator's physical sides.
+sources:
+  front: /piper_front/piper/camera/live
+  left: /piper_a/piper/camera/live
+  right: /piper_b/piper/camera/live
+  left_joints: /piper_a/piper/state/joints
+  right_joints: /piper_b/piper/state/joints
+ros:
+  robot_domain_id: 42
+  core_domain_id: 42
+  robot_interface: lo

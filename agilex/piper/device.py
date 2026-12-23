@@ -1,11 +1,10 @@
 """Ten focused cards on one shared PiPER runtime and CAN connection."""
 from dataclasses import asdict
 import math
-import time
 
 from agilex.piper.cards import TITLES, build_tools
-from agilex.piper.control import healthy, mode_name, ready_to_move, teaching_stopped
-from agilex.piper.runtime import PiperRuntime, confirm, number
+from agilex.piper_shared.control import healthy, mode_name, ready_to_move, teaching_stopped
+from agilex.piper.runtime import PiperRuntime, number
 
 
 class PiperPlugin(PiperRuntime):
@@ -229,8 +228,8 @@ class PiperPlugin(PiperRuntime):
 
 def build_plugins(config, namespace, ros2):
     from agilex.piper.unified_control import UnifiedControlPlugin
-    from agilex.piper.intent_monitor import add_intent_monitor
-    from agilex.piper.camera_live import add_camera_live
+    from agilex.piper_shared.intent_monitor import add_intent_monitor
+    from agilex.piper_shared.camera_live import add_camera_live
     from agilex.piper.camera_depth import PiperCameraDepth
 
     runtime = UnifiedControlPlugin(config, namespace, ros2)

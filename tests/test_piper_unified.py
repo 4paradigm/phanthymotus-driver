@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from agilex.piper.device import build_plugins
 from agilex.piper.intent_teaching import exit_teaching_and_hold
-from agilex.piper.user_motion import (Transform, rotation, euler, orientation_error, vector,
+from agilex.piper_shared.user_motion import (Transform, rotation, euler, orientation_error, vector,
                                       execute_target, target_pose)
 from agilex.piper.path_capability import path_capability, driver_digest, configuration_digest
 from agilex.piper.preset import capture_position
@@ -135,7 +135,7 @@ class UnifiedTests(unittest.TestCase):
         msg = self.sdk.GetArmGripperMsgs()
         now = msg.time_stamp
         msg.time_stamp = now + .1
-        with patch('agilex.piper.monitor.time.time', return_value=now), \
+        with patch('agilex.piper_shared.monitor.time.time', return_value=now), \
                 patch.object(self.sdk, 'GetArmGripperMsgs', return_value=msg):
             result = self.call('read_feedback')
         self.assertEqual(result['state'], 'unavailable')
@@ -506,7 +506,7 @@ class UnifiedTests(unittest.TestCase):
         self.assertIsNone(self.call('get_status')['snapshot']['tip_pose_mm_deg'])
 
     def test_parallel_tip_translation_is_independent_of_unknown_tool_length(self):
-        from agilex.piper.user_motion import target_pose
+        from agilex.piper_shared.user_motion import target_pose
         args={'translation_mm':[1,2,3],'rotation_deg':[0,0,0]}
         self.sdk.pose = (200000,10000,250000,103579,76749,102160)
         self.config['intent_control']['tcp_verified'] = False
