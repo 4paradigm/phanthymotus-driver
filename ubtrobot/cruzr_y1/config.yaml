@@ -29,13 +29,9 @@ plugins:
     enabled: false
     # To enable, also add { name: arm_control, type: actuator } to driver.yaml
     # cards, right after arm_gesture.
-    # Conservative estimates, not hardware-measured thresholds.
-    # The step cap is kept small because large-angle moves have not been
-    # validated on hardware and the factory planner sets the motion speed;
-    # hold_limit_tolerance_deg is an estimated margin for stationary joints
-    # reading slightly past a URDF limit. The worker's 1 s joint-feedback age
-    # limit (factory_ros.py) is an estimate too.
-    max_step_deg: 30.0
+    # Estimated margin for stationary joints reading slightly past a URDF
+    # limit, not hardware-measured. The worker's 1 s joint-feedback age limit
+    # (factory_ros.py) is an estimate too.
     hold_limit_tolerance_deg: 0.5
     home_preset: avatar_downward
   joints:
