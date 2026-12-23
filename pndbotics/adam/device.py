@@ -1712,9 +1712,10 @@ class ArmControlPlugin:
         self._active = False
         self._streaming = False
         self._soft_arms = False
-        # Lifecycle and RL requests may wait for I/O. Never hold the writer
-        # lock across those waits. The writer only ever takes _lock.
         self.lifecycle_lock = threading.RLock()
+        # Serialize RL transitions independently. A slow RPC must not keep
+        # stop or the writer from acquiring their respective locks.
+        self.rl_request_lock = threading.Lock()
         self._target_provider: LowCmdTargetProvider | None = None
         self._release_started_at = None
         self._writes = 0
@@ -1828,6 +1829,8 @@ class ArmControlPlugin:
         with self._lock:
             if self._target_provider is not None:
                 raise RuntimeError("等待上次控制权释放，请重试 stop")
+            if self.rl_request_lock.locked():
+                raise RuntimeError("RESOURCE_BUSY: RL 状态切换或动作请求正在执行")
             if self._active or self._streaming or self._release_started_at is not None:
                 raise RuntimeError("RESOURCE_BUSY: rt/lowcmd 正被占用")
             if self._publisher is None:
@@ -5440,8 +5443,11 @@ class AdamDeviceBundle:
         # check and the local reservation do not depend on this service.
         if self._grpc is not None:
             state = self._grpc.get_robot_state()
-            if state.get("success") and (state.get("motion_playing") or state.get("tracking_playing")):
-                return "RL motion is still playing"
+            if state.get("success"):
+                if state.get("fsm_state") == "STAND_WALK":
+                    return "RL controller is in STAND_WALK"
+                if state.get("motion_playing") or state.get("tracking_playing"):
+                    return "RL motion is still playing"
         return ""
 
     def dispatch(self, tool_name: str, args: dict) -> dict:
@@ -5453,12 +5459,17 @@ class AdamDeviceBundle:
         arm = self._tool_map.get("arm_control")
         if arm is not None and (
                 (tool_name == "loco" and action not in ("info", "start", "stop"))
-                or (tool_name in ("motion", "tracking_motion") and action == "play")):
-            # Atomic with provider attachment. Stop and telemetry stay available.
-            with arm.lifecycle_lock:
-                if arm.target_provider is not None:
+                or (tool_name in ("motion", "tracking_motion") and action == "play")
+                or (tool_name == "posture" and action in ("set_mode", "wait_mode"))
+                or (tool_name == "control_mode" and action in ("set_rl", "set_traditional"))):
+            # Check and attach are ordered by target_lock. The RL lock alone
+            # stays held during the RPC, so a competing reservation fails fast.
+            with arm.rl_request_lock:
+                with arm.target_lock:
+                    provider = arm.target_provider
+                if provider is not None:
                     return {"success": False, "code": "RESOURCE_BUSY",
-                            "message": f"Stop {arm.target_provider.name} before requesting RL motion"}
+                            "message": f"Stop {provider.name} before requesting RL motion"}
                 result = plugin.dispatch(action, args)
         else:
             result = plugin.dispatch(action, args)

@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -455,11 +456,92 @@ class HeadTests(unittest.TestCase):
     def test_conflicting_motion_requests(self):
         self.start()
         bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
-        bundle._tool_map = {"arm_control": self.arm, "motion": Mock(), "loco": Mock()}
-        for name, action in (("loco", "move"), ("loco", "set_height"), ("motion", "play")):
-            self.assertEqual(bundle.dispatch(name, {"action": action})["code"], "RESOURCE_BUSY")
-        bundle.dispatch("loco", {"action": "stop"})
-        bundle._tool_map["loco"].dispatch.assert_called_once()
+        # Include the optional FSM cards without enabling them on Adam.
+        bundle._tool_map = {"arm_control": self.arm}
+        for name, actions in (("loco", ("move", "set_height")),
+                              ("motion", ("play",)), ("tracking_motion", ("play",)),
+                              ("posture", ("set_mode", "wait_mode")),
+                              ("control_mode", ("set_rl", "set_traditional"))):
+            plugin = bundle._tool_map[name] = Mock()
+            for action in actions:
+                self.assertEqual(bundle.dispatch(name, {"action": action})["code"], "RESOURCE_BUSY")
+            plugin.dispatch.assert_not_called()
+            read = "stop" if name in ("loco", "motion") else "get_state"
+            bundle.dispatch(name, {"action": read})
+            plugin.dispatch.assert_called_once()
+
+    def test_stop_cancels_slow_preflight_without_releasing_next_session(self):
+        bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
+        bundle._tool_map = {"arm_control": self.arm, "posture": Mock()}
+        bundle._grpc = Mock()
+        self.servo.conflict = bundle._motion_conflict
+        entered, finish = threading.Event(), threading.Event()
+
+        def blocked_state():
+            entered.set()
+            finish.wait(5)
+            return {"success": True, "fsm_state": "STAND_WALK"}
+
+        bundle._grpc.get_robot_state.side_effect = blocked_state
+        self.servo.dispatch("config", ALLOW)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.servo.dispatch, "start", START)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual("starting", self.servo.dispatch("info", {})["state"])
+                self.assertEqual("RESOURCE_BUSY", bundle.dispatch("posture", {"action": "set_mode"})["code"])
+                self.assertEqual("idle", pool.submit(self.servo.stop).result(timeout=2)["state"])
+                self.node.create_subscription.assert_not_called()
+                bundle._grpc.get_robot_state.side_effect = None
+                bundle._grpc.get_robot_state.return_value = {"success": True, "fsm_state": "STOP"}
+                self.start()
+            finally:
+                finish.set()
+            self.assertIn("取消", first.result(timeout=2)["error"])
+        self.node.create_subscription.assert_called_once()
+        self.assertIs(self.arm.target_provider, self.servo)
+        self.send()
+        self.assertIsNotNone(self.tick())
+        self.assertEqual(2, bundle._grpc.get_robot_state.call_count)
+
+    def test_inflight_rl_transition_excludes_servo_without_blocking_stop(self):
+        bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
+        entered, finish = threading.Event(), threading.Event()
+
+        def switch(_action, _args):
+            entered.set()
+            finish.wait(5)
+            return {"success": True}
+
+        bundle._tool_map = {"arm_control": self.arm, "control_mode": SimpleNamespace(dispatch=switch)}
+        self.servo.dispatch("config", ALLOW)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            request = pool.submit(bundle.dispatch, "control_mode", {"action": "set_rl"})
+            try:
+                self.assertTrue(entered.wait(2))
+                start = pool.submit(self.servo.dispatch, "start", START).result(timeout=2)
+                self.assertIn("RESOURCE_BUSY", start["error"])
+                self.assertEqual("idle", pool.submit(self.servo.stop).result(timeout=2)["state"])
+            finally:
+                finish.set()
+            self.assertTrue(request.result(timeout=2)["success"])
+        self.start()
+
+    def test_walking_between_reservation_and_first_frame_blocks_takeover(self):
+        self.start()
+        self.power["fsm_state"] = "STAND_WALK"
+        self.send()
+        self.assertIsNone(self.tick())
+        self.assertIn("STAND_WALK", self.servo.fault)
+        self.assertEqual("error", self.servo.dispatch("resume", {})["state"])
+        self.power["fsm_state"] = "STOP"
+        self.assertEqual("running", self.servo.dispatch("resume", {})["state"])
+        self.assertIsNone(self.tick())
+        self.send()
+        self.assertIsNotNone(self.tick())
+        self.power["fsm_state"] = "STAND_WALK"
+        self.assertIsNone(self.tick())
+        self.assertTrue(self.servo.paused)
 
     def test_failed_subscription_releases_reservation_for_retry(self):
         self.servo.dispatch("config", ALLOW)
@@ -499,6 +581,10 @@ class HeadTests(unittest.TestCase):
         for flag in ("motion_playing", "tracking_playing"):
             bundle._grpc.get_robot_state.return_value = {"success": True, flag: True}
             self.assertIn("RESOURCE_BUSY", self.servo.dispatch("start", START)["error"])
+        bundle._grpc.get_robot_state.return_value = {"success": True, "fsm_state": "STAND_WALK"}
+        self.assertIn("STAND_WALK", self.servo.dispatch("start", START)["error"])
+        self.assertIsNone(self.arm.target_provider)
+        self.pub.Write.assert_not_called()
         bundle._grpc.get_robot_state.return_value = {"success": False}
         loco._pending_action_id = "walking"
         self.assertIn("loco.move", self.servo.dispatch("start", START)["error"])

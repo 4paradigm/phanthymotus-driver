@@ -71,6 +71,7 @@ class HeadServoPlugin:
         self.conflict = conflict
         self.authorized_instance = None
         self.instance = None
+        self._starting = None
         self.node = self.subscription = self.session = self.sink = None
         self.topic = ""
         self.paused = False
@@ -166,53 +167,76 @@ class HeadServoPlugin:
             return error("请连接 Navi 的 head_cmd（control/head_velocity）")
         instance = args.get("instance_id", "")
         arm = self.arm
-        with arm.target_lock:
+        token = object()
+        with self.lifecycle:
+            if self.instance is not None and instance != self.instance:
+                return error("head_servo 正在被另一个画布实例使用")
+            if self._starting is not None:
+                return error("head_servo 正在启动")
             if self.session is not None:
-                if instance != self.instance:
-                    return error("head_servo 正在被另一个画布实例使用")
                 if topic != self.topic:
                     return error("切换输入前请先停止 head_servo")
-                return self._info()
+                with arm.target_lock:
+                    return self._info()
             if not isinstance(instance, str) or self.authorized_instance != instance:
                 return error("请在 head_servo 齿轮中确认允许静止时保持全身 31 轴")
             if self.executor is None or not self.feedback or not self.power:
                 return error("需要 ROS 2、state 和 estop")
-        try:
-            arm.attach_target_provider(self)
-        except RuntimeError as exc:
-            return error(str(exc))
-        token = object()
+            try:
+                arm.attach_target_provider(self)
+            except RuntimeError as exc:
+                return error(str(exc))
+            with arm.target_lock:
+                self._starting, self.instance = token, instance
+
+        # Keep the reservation, but allow stop and revocation during gRPC.
+        # A cancelled start must never activate or detach a newer session.
         try:
             conflict = self.conflict() if self.conflict else ""
-            if conflict:
-                raise RuntimeError("RESOURCE_BUSY: " + conflict)
-            self._monitor(True)
-            arm.start()
-            self._new_sink()
-            subscription = self._subscribe(topic, token)
+            failure = f"RESOURCE_BUSY: {conflict}" if conflict else ""
         except Exception as exc:
-            # No input session was published, so there is no active ramp to
-            # monitor. Attempt both cleanups even if the first one fails.
-            failures = [f"head_servo 启动失败，{exc}"]
+            failure = f"读取运动状态失败，{exc}"
+
+        with self.lifecycle:
+            if self._starting is not token:
+                return error("head_servo 启动已取消")
+            if failure:
+                return self._abort_start(failure)
             try:
-                arm.detach_target_provider(self)
-            except RuntimeError as detach_error:
-                failures.append(f"释放预留失败，{detach_error}，请重试 stop")
-            try:
-                self._monitor(False)
-            except Exception as monitor_error:
-                failures.append(f"停止反馈监测失败，{monitor_error}")
-            return {**error("；".join(failures)), "reserved": arm.target_provider is self}
-        with arm.target_lock:
-            self.subscription, self.session, self.topic = subscription, token, topic
-            self.instance = instance
-            self.fault = self.reason = ""
-            self.writes = 0
-            self.target = None
-            self.paused = False
-            self.brake = (False, False)
-            self.rate = (0., 0.)
-            return self._info()
+                self._monitor(True)
+                arm.start()
+                self._new_sink()
+                subscription = self._subscribe(topic, token)
+            except Exception as exc:
+                return self._abort_start(str(exc))
+            with arm.target_lock:
+                self._starting = None
+                self.subscription, self.session, self.topic = subscription, token, topic
+                self.fault = self.reason = ""
+                self.writes = 0
+                self.target = None
+                self.paused = False
+                self.brake = (False, False)
+                self.rate = (0., 0.)
+                return self._info()
+
+    def _abort_start(self, reason):
+        # No session was published. Attempt both cleanups independently.
+        failures = [f"head_servo 启动失败，{reason}"]
+        try:
+            self.arm.detach_target_provider(self)
+        except RuntimeError as exc:
+            failures.append(f"释放预留失败，{exc}，请重试 stop")
+        with self.arm.target_lock:
+            self._starting = None
+            reserved = self.arm.target_provider is self
+            if not reserved:
+                self.instance = None
+        try:
+            self._monitor(False)
+        except Exception as exc:
+            failures.append(f"停止反馈监测失败，{exc}")
+        return {**error("；".join(failures)), "reserved": reserved}
 
     def _hold(self):
         self._apply([0.] * 6, None)
@@ -257,6 +281,10 @@ class HeadServoPlugin:
         power = self.power.cached_status()
         if power.get("emergency_stop") is not False:
             raise ValueError(power.get("message") or "PAC power or estop unavailable")
+        # Reuse the PAC monitor's cached FSM snapshot. The controller may
+        # enter walking mode between reservation and the first nonzero frame.
+        if power.get("fsm_state") == "STAND_WALK":
+            raise ValueError("RL controller is in STAND_WALK")
         motors = state.motor_state
         if len(motors) != len(ADAM_PRO_JOINTS):
             raise ValueError(f"expected {len(ADAM_PRO_JOINTS)} motors, received {len(motors)}")
@@ -340,7 +368,9 @@ class HeadServoPlugin:
                         actual = angles
         reserved = self.arm.target_provider is self
         state = "paused" if self.paused else "running"
-        if self.session is None:
+        if self._starting is not None:
+            state = "starting"
+        elif self.session is None:
             state = "releasing" if reserved else "idle"
         return {
             "state": state,
@@ -357,13 +387,15 @@ class HeadServoPlugin:
         }
 
     def dispatch(self, action, args):
+        if action == "start":
+            return self._connect(args)
         if action == "info":
             with self.arm.target_lock:
                 return self._info()
         with self.lifecycle:
             if self.instance is not None and args.get("instance_id", self.instance) != self.instance:
                 return error("head_servo 正在被另一个画布实例使用")
-            if action == "stop":
+            if action == "stop" or (action == "pause" and self._starting is not None):
                 return self._disconnect()
             if action == "config":
                 # Agent Core sends instance-scoped config before start.
@@ -375,8 +407,6 @@ class HeadServoPlugin:
                 if not allow and self.instance is not None:
                     return self._disconnect()
                 return {"state": "configured", "allow_full_body_hold": allow}
-            if action == "start":
-                return self._connect(args)
             with self.arm.target_lock:
                 if action not in ("pause", "resume"):
                     return None
@@ -409,6 +439,7 @@ class HeadServoPlugin:
         with arm.target_lock:
             if arm.target_provider is not self:
                 return self._info()
+            self._starting = None
             self._hold()
             self.paused = True
             subscription, self.subscription = self.subscription, None

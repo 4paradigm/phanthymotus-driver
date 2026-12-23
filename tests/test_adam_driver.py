@@ -54,22 +54,29 @@ class AdamHandStatePluginTests(unittest.TestCase):
         self.assertEqual([{"topic": "/adam/state/hand", "format": "data/json"}], result["topic_out"])
 
 
+def fake_state_node():
+    # Bundle construction enumerates all default StatePlugin outputs, including
+    # both leg odometry topics, before head_servo can use the shared feedback.
+    return types.SimpleNamespace(
+        _topic_skeleton="/adam/state/joints",
+        _topic_motor_state="/adam/state/motors",
+        _topic_robot_state="/adam/state/robot",
+        _topic_imu="/adam/state/imu",
+        _topic_battery="/adam/state/battery",
+        _topic_leg_odom_json="/adam/state/leg_odometry",
+        _topic_leg_odom="/adam/state/odom",
+        servo_feedback=mock.Mock(return_value=(None, None)),
+        set_active=mock.Mock(),
+    )
+
+
 class AdamStatePluginTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.device = load_device()
 
     def _plugin(self):
-        node = types.SimpleNamespace(
-            _topic_skeleton="/adam/state/joints",
-            _topic_motor_state="/adam/state/motors",
-            _topic_robot_state="/adam/state/robot",
-            _topic_imu="/adam/state/imu",
-            _topic_battery="/adam/state/battery",
-            _topic_leg_odom_json="/adam/state/leg_odometry",
-            _topic_leg_odom="/adam/state/odom",
-            set_active=mock.Mock(),
-        )
+        node = fake_state_node()
         with mock.patch.object(self.device, "_StatePublisherNode", return_value=node):
             return self.device.StatePlugin({}, "adam", mock.Mock(), "pro")
 
@@ -101,12 +108,13 @@ class AdamHeadServoTests(unittest.TestCase):
 
         device = load_device()
         config = yaml.safe_load((DRIVER / "config.yaml").read_text())
-        # Keep the shipped arm and head settings. No hardware plugins or ROS.
+        node = fake_state_node()
         for name, settings in config["plugins"].items():
-            if name not in ("arm", "head_servo"):
+            if name not in ("arm", "head_servo", "state", "leg_odometry"):
                 settings["enabled"] = False
         with mock.patch.dict(sys.modules, {"device": device}), \
              mock.patch.object(sys, "path", [str(DRIVER), *sys.path]), \
+             mock.patch.object(device, "_StatePublisherNode", return_value=node), \
              mock.patch.object(device, "HAS_ROS2", True):
             sys.modules.pop("head_servo", None)
             bundle = device.AdamDeviceBundle(config, "adam", mock.Mock(), None)
@@ -119,6 +127,8 @@ class AdamHeadServoTests(unittest.TestCase):
         self.assertEqual(result["state"], "error")
         self.assertIn("31 轴", result["error"])
         info = bundle.dispatch("head_servo", {"action": "info"})
+        self.assertIs(servo.feedback, bundle._tool_map["motor_state"])
+        node.servo_feedback.assert_called_once_with()
         self.assertFalse(info["reserved"])
         self.assertEqual(info["writes"], 0)
         self.assertEqual(info["control_interface"]["rate"]["max_obs_age_ms"], 300)
