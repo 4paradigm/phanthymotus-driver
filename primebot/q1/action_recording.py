@@ -85,6 +85,7 @@ class ActionRecordingCard:
         self._operation = Lock()
         self._shutdown = Event()
         self._capture_poll = 0.2
+        self._capture_ended = None
         self._watching = None
         self._last_playback = None
         self._session = None
@@ -203,6 +204,7 @@ class ActionRecordingCard:
             with self._lock:
                 session = self._session
             if session and session.kind == "capture" and not session.uncertain:
+                self._signal_capture_exit(session)
                 self._exit_capture(session, self._stop_replay())
         if self._replay is not None:
             self._replay.stop()
@@ -262,8 +264,10 @@ class ActionRecordingCard:
         session = Session("capture", owner, action_id=f"q1_capture_{uuid4().hex}")
         if not self._motion_link.reserve_teaching(session.action_id):
             return self._reject("Body control is busy or unavailable.")
+        ended = Event()
         with self._lock:
             self._session = session
+            self._capture_ended = ended
         try:
             start = self.robot.start_recording()
         except Exception as exc:
@@ -279,28 +283,41 @@ class ActionRecordingCard:
         if result.get("state") != "capturing":
             return self._exit_capture(session, result)
         try:
-            Thread(target=self._watch_capture, args=(session,), daemon=True, name="q1-capture").start()
+            Thread(target=self._watch_capture, args=(session, ended), daemon=True, name="q1-capture").start()
         except RuntimeError:
             return self._exit_capture(session, {"state": "error", "error": "capture_monitor_unavailable"})
         return {**result, "teaching": "vendor_upper"}
 
-    def _watch_capture(self, session):
+    def _signal_capture_exit(self, session):
+        with self._lock:
+            if self._session is session and self._capture_ended is not None:
+                self._capture_ended.set()
+
+    def _watch_capture(self, session, ended):
         # Sample time can stall. Bound the vendor session independently of ROS time.
         deadline = time.monotonic() + CAPTURE_SECONDS + 1
-        while not self._shutdown.wait(self._capture_poll):
+        while not self._shutdown.is_set() and not ended.wait(self._capture_poll):
             with self._lock:
                 if self._session is not session:
                     return
             # A read-only poll must not reject a concurrent manual finish.
             info = self._replay_info()
+            if self._shutdown.is_set() or ended.is_set():
+                return
             if info.get("state") == "capturing" and time.monotonic() < deadline:
                 continue
-            with self._operation:
+            # Never queue behind a foreground finish/stop/play operation; if one
+            # already holds _operation, re-check after it finishes.
+            if not self._operation.acquire(blocking=False):
+                continue
+            try:
                 with self._lock:
-                    if self._session is not session:
+                    if self._session is not session or ended.is_set():
                         return
                 self._exit_capture(session, info)
                 return
+            finally:
+                self._operation.release()
 
     def _cancel_capture(self, session, owner, *, allow_project_stop=False):
         if session.uncertain or (owner and owner != session.owner and not (allow_project_stop and not session.owner)):
@@ -309,10 +326,14 @@ class ActionRecordingCard:
             with self._lock:
                 if self._session is not session or self._session.uncertain:
                     return self._reject("Verify teaching status on the original card.")
+            self._signal_capture_exit(session)
             return self._exit_capture(session, self._stop_replay())
 
     def _capture_unknown(self, session, reply):
         with self._lock:
+            if self._capture_ended is not None:
+                self._capture_ended.set()
+                self._capture_ended = None
             self._session = replace(session, uncertain=True)
         return {"state": "unknown", "accepted": None, "execution_confirmed": False,
                 "error": "upper_teaching_unconfirmed", "vendor": reply,
@@ -434,6 +455,9 @@ class ActionRecordingCard:
     def _clear_session_locked(self, session):
         # Serialize the release with the session transition. Only its own token
         # can release the reservation on the shared motion link.
+        if session.kind == "capture" and self._capture_ended is not None:
+            self._capture_ended.set()
+            self._capture_ended = None
         self._motion_link.release_teaching(str(session.action_id))
         self._session = None
 
@@ -772,6 +796,7 @@ class ActionRecordingCard:
                     raw_name = args.get("clip_name")
                     if raw_name not in (None, "") and (not isinstance(raw_name, str) or not valid_clip_name(raw_name.strip())):
                         return {"error": "invalid_clip_name", "accepted": False}
+                    self._signal_capture_exit(session)
                     return self._exit_capture(session, self._sample("finish", args))
                 if session is not None:
                     return self._reject("A library recording or playback session is active or unconfirmed. "

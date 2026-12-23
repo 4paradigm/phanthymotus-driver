@@ -1054,6 +1054,31 @@ class ActionRecordingReplayMergeTests(unittest.TestCase):
         self.assertEqual(self.call("confirm_session_ended")["state"], "rejected")
         self.assertEqual(self.call("finish_replay_capture")["teaching"], "ended")
 
+    def test_capture_watcher_never_blocks_immediate_play_after_manual_finish(self):
+        in_info = Event()
+        release_info = Event()
+        blocked_once = False
+
+        def info_reply(_args):
+            nonlocal blocked_once
+            if self.replay_link.state == "capturing" and not blocked_once:
+                blocked_once = True
+                in_info.set()
+                release_info.wait(2)
+                return {"state": "ready", "output_enabled": True, "execution_confirmed": False}
+            return {"state": self.replay_link.state, "output_enabled": True, "execution_confirmed": False}
+
+        self.replay_link.responses["info"] = info_reply
+        self.assertEqual(self.call("capture_replay", confirm=True)["state"], "capturing")
+        self.assertTrue(in_info.wait(1))
+        finished = self.call("finish_replay_capture")
+        self.assertEqual(finished["teaching"], "ended")
+        release_info.set()
+        for _ in range(5):
+            played = self.call("play_replay", confirm=True)
+            self.assertEqual(played["state"], "playing")
+        self.assertEqual(self.vendor.writes.count("abort_capture"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
