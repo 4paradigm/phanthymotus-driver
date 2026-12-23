@@ -243,7 +243,9 @@ def build_plugins(config, namespace, ros2):
         plugins.append(ThreeViewLive(namespace, ros2, three_view))
     trajectory = config.get('trajectory') or {}
     if trajectory.get('enabled') is True:
-        from agilex.piper.trajectory.card import Card
+        from agilex.piper.trajectory.card import Card, preview, validate
+        from agilex.piper.trajectory.executor import Executor
 
-        plugins.append(Card(trajectory.get('right_can_interface', ''), runtime.read_monitor_snapshot))
+        executor = Executor(runtime, trajectory, preview, validate)
+        plugins.append(Card(trajectory.get('right_can_interface', ''), runtime.read_monitor_snapshot, executor))
     return plugins

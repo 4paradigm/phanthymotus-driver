@@ -7,6 +7,9 @@ async_actions: true
 trajectory:
   enabled: false
   right_can_interface: ""  # Set only after physical arm identification.
+  execution_enabled: false
+  workspace_mm: null  # Surveyed base-frame keep-in box, two XYZ corners.
+  obstacles_mm: null  # Surveyed keep-out boxes, including the parked left arm.
 # Deployment may narrow these limits; SDK limits always apply as well.
 joint_limits_deg:
   - [-150, 150]

@@ -1,4 +1,4 @@
-"""Read-only trajectory plugin using the existing PiPER runtime."""
+"""Trajectory preview and supervised execution using the shared PiPER runtime."""
 import json
 import math
 import time
@@ -82,15 +82,17 @@ def preview(q, bounds, **params):
 
 
 class Card:
-    def __init__(self, binding, reader):
+    def __init__(self, binding, reader, executor=None):
         self.binding = binding
         self.reader = reader
+        self.executor = executor
 
     def start(self):
         pass
 
     def stop(self):
-        pass
+        if self.executor:
+            self.executor.stop()
 
     def get_tool(self):
         actions = {'get_status':([], '读取驱动反馈和预览阻塞原因'),
@@ -98,9 +100,16 @@ class Card:
                    'start':([], '初始化本卡，不启动驱动'), 'stop':([], '结束本卡调用，不控制机械臂'),
                    'info':([], '查看能力')}
         props = {k:dict(type='integer',default=d,minimum=l,maximum=h) for k,(d,l,h) in FIELDS.items()}
+        if self.executor:
+            actions.update(execute=(list(FIELDS)+['accepted_ms','confirm_motion'],
+                                    '执行经过现场确认的轨迹。先 preview，并核对建议时长。'),
+                           execution_status=([], '查询轨迹执行进度及反馈'),
+                           cancel_execution=([], '请求停止轨迹任务，查询状态确认'))
+            props.update(accepted_ms={'type':'integer','minimum':1},
+                         confirm_motion={'type':'boolean','default':False})
         schema = action_schema(actions,props)
         schema['properties']['action']['default']='get_status'
-        return tool(NAME,'actuator','右臂 IK 只读预览。画8只调用 preview，无真机执行能力。',schema)
+        return tool(NAME,'actuator','右臂 IK 轨迹预览。真机执行须由现场操作员授权并确认工作空间。',schema)
 
     def dispatch(self, action, args):
         result = dict(arm='right', executed=False, motion_output=False,
@@ -108,7 +117,20 @@ class Card:
         args = {k:v for k,v in args.items() if k not in ('instance_id','_tool_name','_trace_id')}
         try:
             if action in ('info','start','stop'):
-                return dict(result,state='read_only')
+                if action=='stop':
+                    self.stop()
+                enabled = bool(self.executor and self.executor.config.get('execution_enabled') is True)
+                return dict(result,state='ready' if enabled else 'read_only', execution_enabled=enabled)
+            if self.executor and action in ('execution_status','cancel_execution') and not args:
+                state = self.executor.status() if action=='execution_status' else self.executor.stop()
+                return dict(result,**state)
+            if self.executor and action=='execute':
+                accepted = args.pop('accepted_ms',None)
+                confirm = args.pop('confirm_motion',None)
+                if any(k not in FIELDS or type(v)!=int or not FIELDS[k][1]<=v<=FIELDS[k][2]
+                       for k,v in args.items()):
+                    raise ValueError('invalid_parameters')
+                return dict(result,**self.executor.launch(args,accepted,confirm))
             if action not in ('get_status','preview'):
                 raise ValueError('motion_or_unknown_action_denied')
             if any(k not in FIELDS or type(v)!=int or not FIELDS[k][1]<=v<=FIELDS[k][2]

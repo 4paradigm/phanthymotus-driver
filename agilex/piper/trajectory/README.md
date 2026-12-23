@@ -9,7 +9,27 @@ The `get_status` action checks the current feedback and `preview` computes
 an XZ-plane figure eight relative to the measured starting pose. Preview
 reports sampled joint angles and a proposed servo duration. The virtual TCP
 and sampled capsule collision model require physical calibration and additional
-validation before motion. The plugin has no motion command or CAN ownership.
+validation before motion.
+
+The execution path is opt-in through `trajectory.execution_enabled` and
+the existing driver motion permission. It uses the shared runtime operation
+gate, requires an already connected and enabled arm, and does not automatically
+connect, enable or switch modes. The operator must provide the measured
+`workspace_mm` and `obstacles_mm` boxes (two XYZ millimetre corners per box)
+in the right arm's base frame. Include the parked left arm and fixtures, and
+verify the actual installed TCP and enclosure on site. The capsule proxy and
+static boxes cannot detect people or a moving left arm.
+
+Preflight with `preview`; the returned `offline_servo_timing.proposed_ms` provides
+the duration to accept. The `execute` action takes the same path parameters,
+`accepted_ms` and explicit `confirm_motion: true`. The worker recalculates the
+plan from recent feedback, checks the time and all frames, claims the shared
+driver operation, then streams joint targets at no more than 20 Hz and 1%
+speed with fresh tracking feedback. A missed deadline, an invalid state or a
+tracking error aborts the sequence. Poll `execution_status`; use
+`cancel_execution` to stop further targets. When a command has already been
+attempted, the worker attempts a measured hold where permitted and reports
+`stop_unconfirmed` until the operator verifies stationary feedback.
 
 The servo adapter prepares frames for the previously inspected 20 Hz
 PiPER servo protocol. ROS loopback and dual-arm simulation code are kept in
@@ -22,4 +42,5 @@ python -m unittest discover -s tests/piper_trajectory -t tests
 ```
 
 Physical feedback, deployed collision geometry, continuous execution and
-stop behavior still require robot-side validation.
+stop behavior still require robot-side validation. Keep execution disabled
+until the robot master has verified the installation and stop behavior.
