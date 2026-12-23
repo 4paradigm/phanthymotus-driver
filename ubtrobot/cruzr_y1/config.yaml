@@ -26,7 +26,7 @@ plugins:
   arm_gesture:
     enabled: true
   arm_control:
-    enabled: false
+    enabled: true
     # To enable, also add { name: arm_control, type: actuator } to driver.yaml
     # cards, right after arm_gesture.
     # Estimated margin for stationary joints reading slightly past a URDF
@@ -49,6 +49,34 @@ plugins:
   loco_state:
     enabled: true
     hz: 10
+  carton_pick:
+    enabled: true
+    # Test branch: these dimensions are assumed, not measured on the robot.
+    # The card refuses to grasp until `measured` is set to true.
+    camera_topic: ''
+    robot:
+      measured: false
+      cm_per_pixel: 0.35
+      grasp_distance_cm: 48
+      forward_scale: 0.9
+      sideways_scale: 0.8
+      align_tolerance_cm: 4
+      grip_below_top_cm: 6
+      clamp_below_wrist_m: 0.10
+      shoulder_height_m: 0.875
+      front_offset_m: 0.275
+      hook_depth_m: 0.10
+      wrist_behind_tip_m: 0.20
+      min_spread_m: 0.15
+      max_spread_m: 0.55
+      lift_range_m: [-0.35, 0.4]
+      min_move_m: 0.01
+    distance_table: [[300, 112], [310, 105], [320, 98], [330, 92], [340, 86], [350, 80], [360, 74],
+                     [370, 69], [380, 64], [390, 59], [400, 55], [410, 50], [420, 46]]
+    retry_distances_cm: [44, 52]
+    max_align_moves: 8
+    max_forward_m: 1.5
+    min_confidence: 0.6
   lifting:
     enabled: true
     direct_min_position_m: -0.35

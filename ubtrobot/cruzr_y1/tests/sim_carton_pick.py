@@ -1,0 +1,307 @@
+"""A small simulation of the carton pick: a box on the floor, a camera, and the robot's kinematics.
+
+Runs the real card, the real planner and the real URDF kinematics against a
+simulated world, so the whole decision chain can be checked without hardware:
+
+    python3 sim_carton_pick.py            # table of runs
+    python3 sim_carton_pick.py --svg out  # also draws each run (top view)
+
+The world is simple on purpose. The camera turns the box into an image frame
+the way vop would (a box closer to the robot looks larger and lower), the base
+moves by odometry, the lift follows its target, and the arms follow the joint
+commands. Grasping succeeds only when the wrists really end up on the two sides
+of the box at the right height, which is judged with forward kinematics.
+"""
+import json
+import math
+import sys
+import threading
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
+import carton_pick
+from carton_kinematics import ARM_JOINT_FIELDS, ArmModel
+from carton_pick import CartonPickPlugin
+
+URDF = (HERE.parent / 'resource' / 'cruzr_y1.urdf').read_text(encoding='utf-8')
+LEFT = ArmModel(URDF, 'left')
+RIGHT = ArmModel(URDF, 'right')
+TABLE = [[300, 112], [310, 105], [320, 98], [330, 92], [340, 86], [350, 80], [360, 74],
+         [370, 69], [380, 64], [390, 59], [400, 55], [410, 50], [420, 46]]
+
+ROBOT = {
+    'measured': True, 'cm_per_pixel': 0.35, 'grasp_distance_cm': 48, 'forward_scale': 0.9, 'sideways_scale': 0.8,
+    'align_tolerance_cm': 4, 'grip_below_top_cm': 6, 'clamp_below_wrist_m': 0.10, 'shoulder_height_m': 0.875,
+    'front_offset_m': 0.275, 'hook_depth_m': 0.10, 'wrist_behind_tip_m': 0.20, 'min_spread_m': 0.15,
+    'max_spread_m': 0.55, 'lift_range_m': [-0.35, 0.4], 'min_move_m': 0.01,
+}
+
+
+class World:
+    """Where things are: the box on the floor and the robot's base.
+
+    `box_x` is measured from the robot's base to the near face of the box;
+    `box_y` is the sideways offset of the box's centre, positive to the left.
+    """
+
+    FRONT_OFFSET_M = 0.275   # half of the robot's 550 mm length
+
+    def __init__(self, box_x, box_y, width, height):
+        self.box = {'x': box_x, 'y': box_y, 'width': width, 'height': height}
+        self.base = [0.0, 0.0]
+        self.lift = 0.0
+        self.joints = {'left': [0.0] * 7, 'right': [0.0] * 7}
+        self.stamp = 1.0
+        self.held = False
+
+    def near_face(self):
+        """Distance from the robot's front edge to the near face of the box, in metres."""
+        return self.box['x'] - self.base[0] - self.FRONT_OFFSET_M
+
+    def frame(self):
+        """The box as the camera sees it: closer means larger and lower in the image."""
+        distance = max(self.near_face(), 0.25)
+        focal = 138.0   # a 0.51 m box is 147 pixels wide at 0.48 m
+        width_px = focal * self.box['width'] / distance * (1.25 if self.held else 1.0)
+        center_px = 320 - focal * (self.box['y'] - self.base[1]) / distance
+        height_px = focal * self.box['height'] / distance
+        nearest = min(TABLE, key=lambda row: abs(row[1] - distance * 100))
+        bottom = 440 if self.held else nearest[0]
+        return {'timestamp': self.stamp, 'objects': [{'name': 'cardboard box', 'confidence': 0.95,
+                                                      'bbox': [center_px - width_px / 2, bottom - height_px,
+                                                               center_px + width_px / 2, bottom]}]}
+
+
+class SimVision:
+    def __init__(self, world):
+        self.world = world
+
+    def latest(self, after=None, timeout_s=5.0):
+        frame = self.world.frame()
+        if after is not None and frame['timestamp'] <= after:
+            return None
+        return frame
+
+
+class SimBase:
+    def __init__(self, world):
+        self.world = world
+        self.moves = []
+        self.notify = None
+
+    def dispatch(self, action, args):
+        if action != 'move_relative':
+            return {'state': 'idle'}
+        self.moves.append((args['x'], args['y']))
+        ident = 'move-%d' % len(self.moves)
+        threading.Thread(target=self._finish, args=(ident, args), daemon=True).start()
+        return {'state': 'moving', 'action_id': ident}
+
+    def _finish(self, ident, args):
+        self.world.base[0] += args['x'] * ROBOT['forward_scale']
+        self.world.base[1] += args['y'] * ROBOT['sideways_scale']
+        self.world.stamp += 1.0
+        self.notify(ident, 'completed', {}, 'base_drive')
+
+
+class SimArm:
+    """The arms as the joint control card drives them, in symmetric degrees."""
+
+    def __init__(self, world):
+        self.world = world
+        self.current = {'left': {f: 0.0 for f in ARM_JOINT_FIELDS}, 'right': {f: 0.0 for f in ARM_JOINT_FIELDS}}
+        self.moves = 0
+
+    def dispatch(self, action, args):
+        if action == 'start':
+            return {'state': 'ready'}
+        if action == 'info':
+            current = {}
+            for side, prefix in (('left', 'l_'), ('right', 'r_')):
+                current.update({prefix + f: v for f, v in self.current[side].items()})
+            return {'state': 'ready', 'current_deg': current}
+        if action == 'move_separate':
+            self.moves += 1
+            for side, prefix in (('left', 'l_'), ('right', 'r_')):
+                for field in ARM_JOINT_FIELDS:
+                    if args.get(prefix + field) is not None:
+                        self.current[side][field] = args[prefix + field]
+            self.moves += 0
+            self._apply()
+            return {'state': 'running', 'action_id': 'arm-%d' % self.moves}
+        if action == 'action_status':
+            return {'state': 'succeeded'} if self.moves else {'state': 'idle'}
+        return {'state': 'idle'}
+
+    def _apply(self):
+        """Symmetric degrees back to raw joint values for the kinematics."""
+        from carton_kinematics import mirror_signs
+        signs = mirror_signs(URDF)
+        for index, field in enumerate(ARM_JOINT_FIELDS):
+            value = math.radians(self.current['left'][field])
+            self.world.joints['left'][index] = value
+            self.world.joints['right'][index] = value * signs[index]
+
+
+class SimLift:
+    def __init__(self, world):
+        self.world = world
+        self.calls = []
+
+    def dispatch(self, action, args):
+        if action == 'info':
+            return {'state': 'idle', 'position': self.world.lift}
+        if action == 'set_position':
+            self.calls.append(args['position_m'])
+            # A box only comes up with the clamp if the hooks are really on its
+            # two sides at the moment the lift starts to rise.
+            if args['position_m'] > self.world.lift:
+                self.world.held = grasp_is_real(self.world)
+            self.world.lift = args['position_m']
+            return {'state': 'moving', 'action_id': 'lift'}
+        if action == 'action_status':
+            return {'state': 'idle', 'latest': {'status': 'completed'}}
+        return {'state': 'idle'}
+
+
+class SimWorker:
+    def __init__(self):
+        self.estop = False
+
+    def call(self, method, **params):
+        if method == 'estop.latest':
+            system = {'available': True, 'estop': self.estop, 'fault': False}
+            return {'estop': None, 'sources': {'system': system}}
+
+
+def grasp_is_real(world):
+    """Forward kinematics decides whether the hooks really sit on the two sides of the box."""
+    left = LEFT.position(world.joints['left'], world.lift)
+    right = RIGHT.position(world.joints['right'], world.lift)
+    near_face = ROBOT['front_offset_m'] + ROBOT['grasp_distance_cm'] / 100.0
+    forward = near_face + ROBOT['hook_depth_m'] - ROBOT['wrist_behind_tip_m']
+    clamp_z = (world.box['height'] * 100.0 - ROBOT['grip_below_top_cm']) / 100.0 + ROBOT['clamp_below_wrist_m']
+    centre_y = world.box['y'] - world.base[1]
+    half = world.box['width'] / 2 + 0.03
+    wanted = [(forward, centre_y + half, clamp_z), (forward, centre_y - half, clamp_z)]
+    for wrist, target in zip((left, right), wanted):
+        if any(abs(a - b) > 0.03 for a, b in zip(wrist, target)):
+            return False
+    return True
+
+
+def run(box_x, box_y, width=0.51, height=0.22):
+    carton_pick.ARM_JOINT_FIELDS = ARM_JOINT_FIELDS
+    world = World(box_x, box_y, width, height)
+    base, arm, lift = SimBase(world), SimArm(world), SimLift(world)
+    config = {'camera_topic': '/head/camera/rgb', 'robot': ROBOT, 'distance_table': TABLE, 'retry_distances_cm': [44, 52]}
+    plugin = CartonPickPlugin(config, SimWorker(), None, URDF, 'cruzr', None,
+                              parts={'vision': SimVision(world), 'base': base, 'arm': arm, 'lift': lift})
+    base.notify = plugin._base_notified
+    trace = []
+    real_move = plugin._move_joints
+    def traced(left, right):
+        trace.append(('wrist', LEFT.position(left, world.lift), RIGHT.position(right, world.lift)))
+        return real_move(left, right)
+    plugin._move_joints = traced
+    real_dispatch = base.dispatch
+    def traced_base(action, args):
+        if action == 'move_relative':
+            trace.append(('base', list(world.base), [args['x'], args['y']]))
+        return real_dispatch(action, args)
+    base.dispatch = traced_base
+    plugin.dispatch('pick', {})
+    plugin.thread.join(timeout=10)
+    result = plugin.latest
+    held = world.held
+    if held:
+        trace.append(('wrist', LEFT.position(world.joints['left'], world.lift), RIGHT.position(world.joints['right'], world.lift)))
+    trace.append(('final', list(world.base)))
+    return {'status': result['status'] if result else 'timeout', 'error': (result or {}).get('result', {}).get('error'),
+            'moves': len(base.moves), 'base_y': round(world.base[1], 3), 'base_x': round(world.base[0], 3),
+            'held_for_real': held, 'retried': (result or {}).get('result', {}).get('retried', False),
+            'lift': [round(v, 3) for v in lift.calls], 'trace': trace, 'box': dict(world.box),
+            'joints': {side: list(values) for side, values in world.joints.items()}, 'final_lift': world.lift}
+
+
+def _scene(row, case):
+    """One run drawn from above and from the side, in metres."""
+    box, trace = row['box'], row['trace']
+    scale, margin = 260.0, 20   # pixels per metre
+    xs = [0.0, box['x'] + box['width'] / 2] + [p[0] for kind, *rest in trace if kind == 'base' for p in rest[:1]]
+    width_px = int(margin * 2 + 1.6 * scale)
+    height_px = int(margin * 2 + 1.3 * scale)
+    def top(x, y):
+        return margin + (0.9 - y) * scale, margin + (1.45 - x) * scale
+    parts = ['<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">' % (width_px, height_px, width_px, height_px),
+             '<rect width="100%" height="100%" fill="#fbfaf7"/>']
+    for step in (0.25, 0.5, 0.75, 1.0, 1.25):
+        px, _ = top(step, 0)
+        parts.append('<line x1="%d" y1="%.0f" x2="%d" y2="%.0f" stroke="#e6e2da"/>' % (margin, px, width_px - margin, px))
+        parts.append('<text x="%d" y="%.0f" font-size="11" fill="#9a948a">%d cm</text>' % (margin + 2, px - 3, step * 100))
+    # the robot: 0.55 m long, 0.65 m wide, drawn where it started and where it ended
+    for base, dash in (([0.0, 0.0], '4 3'), ([trace[-1][1][0], trace[-1][1][1]], '')):
+        x0, y0 = top(base[0] - 0.275, base[1] + 0.325)
+        x1, y1 = top(base[0] + 0.275, base[1] - 0.325)
+        parts.append('<rect x="%.0f" y="%.0f" width="%.0f" height="%.0f" rx="6" fill="%s" stroke="#3b3a36" stroke-dasharray="%s"/>' % (
+            x0, y0, x1 - x0, y1 - y0, '#dfe6f5' if dash else '#b9c9ea', dash))
+    # the path the base took
+    points = ' '.join('%.0f,%.0f' % top(p[0], p[1]) for kind, *rest in trace if kind == 'base' for p in rest[:1])
+    if points:
+        parts.append('<polyline points="%s" fill="none" stroke="#c9822b" stroke-width="2"/>' % points)
+    # the box on the floor
+    bx0, by0 = top(box['x'], box['y'] + box['width'] / 2)
+    bx1, by1 = top(box['x'] + box['width'], box['y'] - box['width'] / 2)
+    parts.append('<rect x="%.0f" y="%.0f" width="%.0f" height="%.0f" fill="#f0dcb5" stroke="#a97c2b"/>' % (bx0, by0, bx1 - bx0, by1 - by0))
+    # both arms, at the grasp (or at the last target reached)
+    wrists = [rest for kind, *rest in trace if kind == 'wrist']
+    if wrists:
+        left, right = wrists[-1]
+        for shoulder, wrist in ((L_LEFT_SHOULDER, left), (L_RIGHT_SHOULDER, right)):
+            sx, sy = top(shoulder[0] + trace[-1][1][0], shoulder[1] + trace[-1][1][1])
+            wx, wy = top(wrist[0], wrist[1])
+            parts.append('<line x1="%.0f" y1="%.0f" x2="%.0f" y2="%.0f" stroke="#2b6cb0" stroke-width="4" stroke-linecap="round"/>' % (sx, sy, wx, wy))
+            parts.append('<circle cx="%.0f" cy="%.0f" r="5" fill="%s"/>' % (wx, wy, '#2f9e44' if row['held_for_real'] else '#c92a2a'))
+    label = 'held' if row['held_for_real'] else (row['error'] or row['status'])
+    parts.append('<text x="%d" y="%d" font-size="13" fill="#3b3a36">box %s, %d cm wide, %d cm high - %s%s</text>' % (
+        margin, 14, '(%d cm ahead, %d cm %s)' % (round((case[0] - World.FRONT_OFFSET_M) * 100), abs(case[1]) * 100,
+                                                 'left' if case[1] >= 0 else 'right'), box['width'] * 100, box['height'] * 100, label,
+        ' (after a retry)' if row['retried'] else ''))
+    parts.append('</svg>')
+    return ''.join(parts)
+
+
+L_LEFT_SHOULDER = (0.0, 0.086)
+L_RIGHT_SHOULDER = (0.0, -0.086)
+
+
+def main():
+    near = World.FRONT_OFFSET_M
+    cases = [(near + 0.80, 0.0), (near + 0.80, 0.15), (near + 0.80, -0.20), (near + 0.60, 0.05), (near + 1.10, 0.30),
+             (near + 0.80, 0.0, 0.40), (near + 0.80, 0.0, 0.60), (near + 0.40, 0.0)]
+    rows = [run(*case) for case in cases]
+    print('%-14s %-10s %-22s %-5s %-6s %-7s %s' % ('box (x, y)', 'result', 'error', 'moves', 'base x', 'base y', 'really held'))
+    for case, row in zip(cases, rows):
+        print('%-14s %-10s %-22s %-5d %-6.2f %-7.2f %s' % (str(case[:2]), row['status'], row['error'] or '-', row['moves'],
+                                                       row['base_x'], row['base_y'], row['held_for_real']))
+    print('held:', sum(1 for r in rows if r['held_for_real']), 'of', len(rows))
+    if '--html' in sys.argv:
+        path = Path(sys.argv[sys.argv.index('--html') + 1])
+        panels = ''.join('<div class="panel">%s</div>' % _scene(row, case) for case, row in zip(cases, rows))
+        path.write_text('<!doctype html><meta charset="utf-8"><title>Cruzr Y1 carton pick simulation</title>'
+                        '<style>body{font-family:-apple-system,sans-serif;background:#f4f1ea;margin:16px}'
+                        'h1{font-size:18px}p{max-width:70em;color:#4a463e}.panel{display:inline-block;margin:8px;'
+                        'background:#fff;border:1px solid #e3ded3;border-radius:8px;padding:6px;vertical-align:top}</style>'
+                        '<h1>Cruzr Y1 sees a box and decides how to grasp it</h1>'
+                        '<p>Each picture is one run of the real card code against the simulated robot, seen from above '
+                        '(the robot faces up the page). Blue is the robot, sand is the box, the orange line is where the '
+                        'base drove, the thick lines are the two arms and the dots are the wrists. A green dot means the '
+                        'hooks really ended up on the two sides of the box; red means they did not. %d of %d runs held '
+                        'the box.</p>%s' % (sum(1 for r in rows if r['held_for_real']), len(rows), panels), encoding='utf-8')
+        print('written', path)
+
+
+if __name__ == '__main__':
+    main()

@@ -979,6 +979,7 @@ class BatterySensorPlugin(_JsonSensorPlugin):
 def build_plugins(config: dict, namespace: str, ros2):
     from cards import ModelPlugin, MotionGate, BaseDrivePlugin, LocoStatePlugin, FactoryMotionPlugin
     from arm_control import ArmControlPlugin
+    from carton_pick import CartonPickPlugin
     from lift import LiftPlugin
     from chest_panel import ChestPanelPlugin
     from base_servo import BaseServoPlugin
@@ -1002,6 +1003,8 @@ def build_plugins(config: dict, namespace: str, ros2):
         cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))
     if enabled('arm_control'):
         cards.append(ArmControlPlugin(plugins.get('arm_control', {}), worker, gate, model.urdf))
+    if enabled('carton_pick'):
+        cards.append(CartonPickPlugin(plugins.get('carton_pick', {}), worker, gate, model.urdf or '<robot/>', namespace, ros2))
     if enabled('camera'):
         cards.append(CameraCard(plugins.get('camera', {}), namespace, worker, ros2))
     for side in ('left','right'):
