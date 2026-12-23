@@ -34,6 +34,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `ros_graph` | sensor | 实时发现固件节点、topic、service 和尚未映射的新接口 |
 | `model` | resource | 官方 `serial_t800.urdf` |
 | `loco` | actuator | 100 Hz 速度控制；定时/持续、相对位移、转角和圆弧开环动作 |
+| `loco_relative_move` | actuator | 基于 Odin2 里程计、机身 IMU 与运控状态的闭环相对位移与原地转向（先平移停稳再旋转，不含避障） |
 | `odometer` | sensor | Odin2 位置、航向、速度、累计/单次里程，以及运动轨迹和朝向鸟瞰画面 |
 | `safe_motion_mode` | actuator | 仅提供 stand/sit/lie 三种安全姿态；非站立姿态互切时自动经过 stand，返回完整语义转换路径 |
 | `gait` | actuator | 基于 Native SDK motion state 的步态选择；自动适配 `rl_basic`/`walk` 版本差异 |
@@ -69,6 +70,19 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 基础运动协议没有供控制闭环使用的定位反馈，因此它们仍是开环动作并返回
 `open_loop: true`。若 Odin2 固件提供配置中的 odometry topic，
 `motion_command_trace` 会把它用于状态显示，但不会据此闭环控制动作。
+
+需要闭环相对移动时使用 `loco_relative_move`（参考 G1/Q1 方案）：仅依赖
+Odin2 里程计、机身 IMU 与运控状态，执行“先平移至目标并停稳，再原地旋转，
+若旋转引起位移漂移超过容差则自动回修”，绝不同时输出平移与转向速度。
+启动与运行期间要求 `motion_state` 新鲜且处于行走模式（`rl_basic` / `walk` /
+`lower_body_balance`），并持续监控里程计新鲜度/跳变/重置、IMU 新鲜度、
+倾角（持续 25° / 立即 35°）、跌倒角速度（3.0 rad/s）及超速。**不含避障**，
+仅限空旷平地使用。配置中 `min_translation_speed`、`min_rotation_speed`、
+`brake_lead_m`、`yaw_brake_lead_deg` 等参数当前为保守估值，需在真机上结合
+Odin2 坐标系（确认与机身前/左方向一致）与收步滑行距离完成校准。
+`stop_move` 注册为 `on_interrupt_motion` hook，停止未确认或触发安全故障时
+锁存 `faulted=true` 并拦截新运动，待再次 `stop_move` 从新鲜反馈确认停稳后解锁。
+`safety.soft_stop` 同样会停止正在执行的 `loco_relative_move`。
 
 `odometer` 同时发布 `data/json` 状态面板和 `sensor/mapping` 鸟瞰画面。画面以
 当前单次行程起点为原点，显示运动轨迹、当前位置和朝向箭头；`reset_trip` 会

@@ -642,6 +642,16 @@ class VendoredContractTests(unittest.TestCase):
             service,
         )
 
+    def test_loco_relative_move_is_declared_across_metadata_config_and_dockerfile(self):
+        config_text = (ROOT / "config.yaml").read_text(encoding="utf-8")
+        driver_text = (ROOT / "driver.yaml").read_text(encoding="utf-8")
+        dockerfile_text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("  loco_relative_move:\n    enabled: true", config_text)
+        self.assertIn(
+            "- { name: loco_relative_move,      type: actuator }", driver_text
+        )
+        self.assertIn("loco_relative_move.py", dockerfile_text)
+
 
 if __name__ == "__main__":
     unittest.main()
