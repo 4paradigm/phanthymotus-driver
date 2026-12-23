@@ -30,7 +30,7 @@ WORKDIR /work
 COPY deploy/service.yml deploy/camera-relay.yml /deploy/
 COPY common/ common/
 COPY camera_rgb.py camera_isp.py camera_relay.py primebot/q1/
-COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py acp.py action_recording.py recording_robot.py \
+COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py waist.py acp.py action_recording.py recording_robot.py \
      vendor_link.py sdk_network.py imu.py imu_source.py preset_postures.py preset_robot.py mic.py tts.py \
      joints.py joints_reader.py skeleton_model.py expression.py speech_face.py screen_speech.py \
      screen_player.py screen_media.py screen_media.html \

@@ -335,6 +335,143 @@ While a motion is running, select `status` or `stop_move` on either Q1 locomotio
 
 After a successful stop, the originating card reports `cancelled` to Core using the original `action_id`. The card status becomes `stopped`. An ordinary agent-issued actuator call on the occupied base goes through the ACP barrier; use the canvas control above for an immediate operator stop.
 
+## Waist turns with `waist`
+
+Unlike `loco` and `preset_postures`, which are enabled by default, **`waist` starts
+disabled**. Turning the waist requires the undocumented upper-body mode
+`BIPED_CUSTOM_UPPER` (1014), which also drives both arms. Every frame on
+`/aima/mc/custom/joint/command` must carry commands for all ten upper-body joints.
+
+Add **PrimeBot Q1 Explorer Bundle → waist** to the panel. After each driver startup,
+the operator must select **启用腰部卡** (`start`) before running `turn`. Use `stop`
+to disable the card again. While disabled, `turn` returns “腰部卡已停用” and sends
+no commands to the robot, even with `confirm=true`.
+
+As with `preset_postures` and `action_recording`, check that the waist and both arms
+have room to move and explicitly pass `confirm=true` for every `turn`. The controls
+`center`, `stop_move`, `status`, `info`, `start` and `stop` require no confirmation.
+
+| Parameter | Range | Meaning |
+|---|---|---|
+| `yaw_deg` | −60 to 60 | Waist yaw target from upright; positive turns to the robot's left |
+| `roll_deg` | −5 to 5 | Waist roll target from upright; positive leans to the robot's left, as for yaw |
+| `hold_s` | 0 to 10 (default 1) | Hold at the target before returning; with 0 a fresh reading may show the joint still in motion because it lags 0.3–0.5 s |
+| `duration_s` | 0.5 to 10 (default 1.5) | One-way transition time; lengthened automatically so the cosine profile never exceeds 0.6 rad/s (a conservative estimate, not a measured limit) |
+
+While still in `BIPED_WALK_RUN`, the card waits up to 1 s for all ten joints on
+`/aima/hal/joint/state` to establish the start pose, then up to 1 s for the MC to subscribe
+to the command topic. As soon as it requests `BIPED_CUSTOM_UPPER`, the card streams frames
+holding that pose. The MC ignores them until it enters the mode. If entry confirmation
+times out, the card reports `error` and attempts to restore `BIPED_WALK_RUN`.
+On successful entry, it eases the waist to the target
+at 100 Hz (stiffness 20, damping 3, as in the SDK example), holds, eases back to the start
+pose and switches back to `BIPED_WALK_RUN`. Only then is the action `completed`. The result
+reports `target_yaw_deg`, `target_roll_deg`, `transition_s` and `transition_completed`.
+The last field tells you whether the command profile finished, not whether the joint
+reached the target. The card reads `measured_yaw_deg` and `measured_roll_deg` at the end
+of the hold, in degrees rounded to two decimal places. If stopped during the outward
+turn or hold, it samples both angles when it handles the stop, before returning.
+`measurement_note` then reads “停止时的实测角度，随后已回正到起始姿态”. In either case,
+if the joint state is incomplete or more than 0.3 s old, both fields are `null` and
+`measurement_note` explains why.
+
+The SDK limits are
+±90° yaw and ±15° roll; the card keeps a margin because exceeding them can trip the
+firmware's joint protection.
+
+### Holding a pose with `keep`
+
+| Parameter / action | Meaning |
+|---|---|
+| `keep` (boolean, default `false`) | On `turn`: stay at the target instead of returning; `hold_s` is ignored |
+| `turn` while held | Relative: `yaw_deg` and `roll_deg` are added to the held target. Needs `confirm=true` |
+| `center` | Ease back to the start pose and switch to `BIPED_WALK_RUN`. No confirmation |
+
+With `keep=true` the card eases to the target, settles 0.3 s and reports the `turn`
+`completed` to Agent Core with the measured angles, but stays in `BIPED_CUSTOM_UPPER`
+and keeps streaming the held pose at 100 Hz. `status` then shows `state` `held`,
+`held: true`, `target_yaw_deg`, `target_roll_deg` and the measured angles.
+The measured fields are refreshed from joint state while it is fresh and become
+unavailable when that state is older than 0.3 s.
+There is no time limit.
+
+While held, each `turn` is relative to the held target, for example +30° followed by
+`yaw_deg=10` holds 40°. A sum outside −60…60° yaw or −5…5° roll is refused with
+“累计…超出…” and nothing moves. A relative turn completes on arrival; another `turn`
+during its transition is refused with “上一条指令仍在执行”.
+
+`center` eases back to the start pose at the 0.6 rad/s cap and then switches to
+`BIPED_WALK_RUN`; it completes after the switch, with `centered: true` and the angles
+measured before the return. Without a held pose `center` sends nothing and says so.
+`stop_move`, `stop` (disabling the card), the interrupt hooks and a driver shutdown end
+a hold the same way. A relative turn still moving is then reported `cancelled`.
+
+The body stays reserved while the waist is held.
+
+| Command | Refusal |
+|---|---|
+| `loco` and `loco_relative_move` motion commands | `error` is “腰部保持中，请先用 waist 的 center 回正” alongside the current motion state |
+| `preset_postures` | `state: busy`, `accepted: false`, `execution_confirmed: false`, `message` is “腰部保持中，请先用 waist 的 center 回正” |
+| `action_recording` requests that need body control | `state: rejected`, `accepted: false`, `message` is “Body control is busy or its status is unknown. No command was sent.” |
+
+Falls, lifts, a stale MC state and mode takeovers end a hold exactly as they end a turn
+(below).
+
+The card shares the locomotion worker, so a turn is refused while `loco`,
+`loco_relative_move`, a preset or an `action_recording` session is running, and the reverse.
+Because both cards use the same worker, calling `stop_move` on `waist` also stops
+an active `loco` action, and vice versa. This shared emergency stop is intentional and
+matches the `on_interrupt_motion` and `on_interrupt_all` bindings. Calling `stop` disables
+that card and cancels the active task only if it belongs to that card.
+
+The card sets `x-is-dangerous` to `true`, declares `x-resource`
+`base`, `waist`, `arm_l` and `arm_r`, and binds `on_interrupt_motion` / `on_interrupt_all`
+to `stop_move`, which ends the turn or hold early and eases back to the starting pose
+at the 0.6 rad/s peak speed limit before leaving the mode. A stop during the return
+also uses this limit for the remaining distance, ignoring `duration_s`. A stopped
+turn reports `stopped` in `status` and `cancelled` to Agent Core.
+
+Before the card sends the `BIPED_CUSTOM_UPPER` request, `stop_move` cancels preparation
+without requesting that mode or sending any joint frames. Once the request is sent,
+`stop_move` cannot interrupt the wait for entry. The card holds the start pose while
+it waits. The confirmation loop has a 2 s timeout after the request succeeds. Service
+calls have separate timeouts (up to 1 s for discovery and 2 s for a response).
+If stopped before the waist leaves the start pose, the card skips the return motion
+and the 0.3 s settling hold and goes straight back to `BIPED_WALK_RUN` after entry.
+
+- If the robot falls, is lifted or another controller changes the mode, the card stops
+  turning the waist within 0.1 s (MC state arrives at 50 Hz). It sends at most one more
+  frame, then stops publishing and reports `error`. The upper body no longer receives
+  a command stream. The card sends no further `SetMcAction` requests. A mode switch
+  already requested may still take effect.
+- If the MC state goes stale (older than 0.1 s), the card stops publishing all waist
+  commands, including hold frames, and reports `error`. If the last sample still shows
+  `BIPED_CUSTOM_UPPER` and is at most 0.5 s old, the card requests `BIPED_WALK_RUN`
+  once on exit. It sends no hold frames while the state is stale and cannot confirm
+  the switch.
+
+To recover, use the remote control to switch to `BIPED_WALK_RUN` or the MC's damping or
+standing mode. Check that the robot is standing steadily before sending another command.
+The card does not try to take the mode back on its own.
+
+With no complete joint state, or no subscriber on the
+command topic, it sends no joint command and never leaves `BIPED_WALK_RUN`. If the driver
+shuts down mid-turn, a hard 6 s deadline covers the return at the speed cap, settling
+and the switch to `BIPED_WALK_RUN`, including all service calls. This leaves 1 s before
+the parent terminates the child at 7 s. If the MC service does not respond in time,
+the card gives up and logs a warning. The robot may still be in `BIPED_CUSTOM_UPPER`.
+Use the remote control to restore `BIPED_WALK_RUN`. On the robot, `docker stop` took
+1.67 s during a turn.
+
+Measured with the same command sequence on the Shanghai Q1 Explorer (2026-12-17, stiffness 20): commands of +5°, +20°
+and ±60° reached 3.9°, 17.7° and about ±55° from the start pose.
+Mode changes in both directions were accepted every time.
+With the card image (2026-12-18), a 5° roll to the right measured 7.5°: roll overshoots
+under gravity where yaw falls short, so the card limits roll to ±5° until a larger roll has
+been measured. The joint leans right for positive `waist_roll_joint`, so the card negates roll
+both ways.
+`/aima/hal/joint/state` arrives at about 19 Hz.
+
 ## Deployment
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
@@ -493,17 +630,20 @@ anywhere, from the repository root:
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests --ignore=primebot/q1/tests/test_battery.py
 ```
 
-Two tests run inside the driver image, against local publishers on isolated domains and
+Three tests run inside the driver image, against local publishers on isolated domains and
 never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
-process) and `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
+process), `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
 `McCommonState` playback states: a gesture completing, a routine interrupted by
-`stop_motion`, a basic posture settling):
+`stop_motion`, a basic posture settling) and `test_waist_robot.py` (a simulated MC on domains
+91/92 for `waist`: a full turn, a stop during the transition and during the hold, a lift, the mode being taken away,
+missing joint state, no command subscriber and exclusion against `loco`):
 
 ```bash
 docker run --rm --network none \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
   <driver image> bash -ec '/usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
-    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py'
+    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py &&
+    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_waist_robot.py'
 ```
 
 The image registers its ROS and overlay paths both through environment variables and a
