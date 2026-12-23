@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import threading
 import time
@@ -130,6 +131,9 @@ class ControlledSpatialPlugin:
         self.root.mkdir(parents=True, exist_ok=True)
         self.store = SpatialStore(config.get('native_slam_db_path', '/opt/phanthy-motus/data/controlled_spatial.db'))
         self.vendor_dir = Path(config.get('vendor_map_dir', '/home/unix_ai/map_dir'))
+        self.host_socket = Path(config.get(
+            'localization_manager_socket',
+            '/opt/phanthy-motus/data/localization_control/control.sock'))
         self.lock = threading.RLock()
         self.operations = threading.Lock()
         self.node = None
@@ -412,6 +416,37 @@ class ControlledSpatialPlugin:
             raise RuntimeError(response.message or name + ' failed')
         return response
 
+    def _host_managed(self):
+        return self.host_socket.is_socket()
+
+    def _host_mode(self, action, map_name=None):
+        request = {'action': action} if map_name is None else {'action': action, 'map_name': map_name}
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(45)
+                client.connect(str(self.host_socket))
+                client.sendall((json.dumps(request) + '\n').encode('utf-8'))
+                with client.makefile('rb') as stream:
+                    response = stream.readline()
+        except OSError as exc:
+            raise RuntimeError(f'Host localization manager unavailable: {exc}') from exc
+        if not response:
+            raise RuntimeError('Host localization manager returned an empty response')
+        try:
+            result = json.loads(response.decode('utf-8'))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise RuntimeError(f'Host localization manager returned invalid JSON: {exc}') from exc
+        if not isinstance(result, dict) or result.get('ok') is not True:
+            detail = result.get('error') if isinstance(result, dict) else None
+            raise RuntimeError(detail or f'Host localization mode {action!r} failed')
+        return result
+
+    def _vendor_files(self, name):
+        if not self.vendor_dir.is_dir():
+            return []
+        return [p for p in self.vendor_dir.glob(name + '*')
+                if p.name == name or p.name.startswith(name + '.')]
+
     def current_pose(self):
         with self.lock:
             if (self.pose is None or time.monotonic() - self.pose_received > 3
@@ -468,8 +503,8 @@ class ControlledSpatialPlugin:
         with self.lock:
             if self.nav:
                 raise RuntimeError('Stop navigation before setting the pose')
-        if not self.initial_pose_pub.get_subscription_count():
-            raise RuntimeError('No SLAM subscriber on /initialpose')
+        if not self._wait_until(lambda: self.initial_pose_pub.get_subscription_count() > 0, timeout=15):
+            raise RuntimeError('No localization subscriber on /initialpose')
         message = self.initial_pose_type()
         stamp = self.node.get_clock().now()
         message.header.frame_id = 'map'
@@ -490,7 +525,7 @@ class ControlledSpatialPlugin:
 
         # Check the live base-frame TF after the seed, allowing for SLAM's
         # scan-matching period. A cached /pose message cannot confirm the seed.
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 10
         stable_since = None
         last_stamp = stamp_s
         while time.monotonic() < deadline:
@@ -525,8 +560,7 @@ class ControlledSpatialPlugin:
         """Mirror native artifacts into the same persistent map root as G1/Tianyi."""
         target = self.root / safe_name(name)
         target.mkdir(parents=True, exist_ok=True)
-        files = [p for p in self.vendor_dir.glob(name + '*')
-                 if p.name == name or p.name.startswith(name + '.')]
+        files = self._vendor_files(name)
         if not files:
             raise RuntimeError('Vendor reported save success but no native map files found in ' + str(self.vendor_dir))
         for path in files:
@@ -534,6 +568,16 @@ class ControlledSpatialPlugin:
                 shutil.copytree(path, target / path.name, dirs_exist_ok=True)
             else:
                 shutil.copy2(path, target / path.name)
+        yaml_path = target / f'{name}.yaml'
+        if yaml_path.is_file():
+            # Unknown 205 pixels have occupancy probability 0.196; vendor 0.25 treats them as free.
+            content = yaml_path.read_text(encoding='utf-8')
+            updated = re.sub(
+                r'(?m)^(free_thresh:\s*)([\d.]+)',
+                lambda m: m.group(0) if float(m.group(2)) <= 0.196 else f'{m.group(1)}0.196',
+                content)
+            if updated != content:
+                yaml_path.write_text(updated, encoding='utf-8')
         with self.lock:
             grid = self.grid
         if grid is not None:
@@ -570,19 +614,49 @@ class ControlledSpatialPlugin:
 
     def _dispatch(self, action, args):
         if action == 'list_maps':
+            if self._host_managed():
+                vendor_maps = sorted(
+                    p.name for p in self.root.iterdir()
+                    if p.is_dir() and (p / f'{p.name}.yaml').is_file())
+                return {'maps': self.store.maps(), 'vendor_maps': vendor_maps}
             response = self._call('get_map_list')
             return {'maps': self.store.maps(), 'vendor_maps': list(response.map_names)}
         if action == 'start_mapping':
             if self.mapping:
                 raise RuntimeError('Mapping already active; save it before starting another map')
             name = safe_name(args.get('map_name', ''))
-            names = self._call('get_map_list').map_names
-            if name in names or any(m['name'] == name for m in self.store.maps()):
+            host = self._host_managed()
+            if host and not name.isascii():
+                raise ValueError('Map name must use ASCII letters, numbers, underscores or hyphens')
+            if host:
+                exists = (any(m['name'] == name for m in self.store.maps())
+                          or (self.root / name).exists()
+                          or bool(self._vendor_files(name)))
+            else:
+                exists = (name in self._call('get_map_list').map_names
+                          or any(m['name'] == name for m in self.store.maps()))
+            if exists:
                 raise ValueError('Map already exists; use a new map name')
             self._require_scan()
+            previous_map = self.active_map
             self._transition()
-            self._call('reset')
-            self._call('set_localization_mode', data=False)
+            if host:
+                self._host_mode('mapping')
+            try:
+                if host and not self._wait_until(lambda: self.services['reset'].service_is_ready(), timeout=30):
+                    raise RuntimeError('/unix_slam/reset is unavailable')
+                self._call('reset')
+                self._call('set_localization_mode', data=False)
+            except Exception as exc:
+                if host:
+                    try:
+                        if previous_map:
+                            self._host_mode('static', previous_map)
+                        else:
+                            self._host_mode('idle')
+                    except Exception as rb_exc:
+                        raise RuntimeError(f'{exc}; rollback failed: {rb_exc}') from exc
+                raise
             with self.lock:
                 self.active_map = name
                 self.mapping = True
@@ -603,17 +677,40 @@ class ControlledSpatialPlugin:
                 raise RuntimeError('Wait for the mapping start pose before saving')
             self._call('save_map', map_name=name)
             target = self._archive(name)
-            self._call('set_localization_mode', data=True)
+            host = self._host_managed()
+            if host:
+                if not (target / f'{name}.yaml').is_file():
+                    raise RuntimeError(f'Archived map {name} is missing {name}.yaml')
+                try:
+                    self._host_mode('static', name)
+                except Exception as exc:
+                    with self.lock:
+                        self.mapping = False
+                        self.active_map = None
+                        self.localization_verified = False
+                    raise RuntimeError(
+                        f'Map {name} was saved to {target}, but switching to static '
+                        f'localization failed: {exc}. Retry with load_map.') from exc
+            else:
+                self._call('set_localization_mode', data=True)
             with self.lock:
                 self.mapping = False
                 self.localization_verified = False
-            return {'state': 'saved', 'map_name': name, 'path': str(target)}
+            result = {'state': 'saved', 'map_name': name, 'path': str(target)}
+            if host:
+                result['message'] = (
+                    'Map saved. Run load_map from the mapping start position '
+                    'and heading before navigating.')
+            return result
         if action == 'load_map':
             if self.mapping:
                 raise RuntimeError('Save the active mapping session first')
             name = safe_name(args.get('map_name', ''))
             seed = self.store.map_start_pose(name)
-            if name not in self._call('get_map_list').map_names:
+            host = self._host_managed()
+            if host and not (self.root / name / f'{name}.yaml').is_file():
+                raise ValueError('Unknown map')
+            if not host and name not in self._call('get_map_list').map_names:
                 # Restore only this card's archived artifacts; never overwrite a native map.
                 source = self.root / name
                 if not source.is_dir():
@@ -628,8 +725,11 @@ class ControlledSpatialPlugin:
                         else:
                             shutil.copy2(path, dest)
             self._transition()
-            self._call('load_map', map_name=name)
-            self._call('set_localization_mode', data=True)
+            if host:
+                self._host_mode('static', name)
+            else:
+                self._call('load_map', map_name=name)
+                self._call('set_localization_mode', data=True)
             with self.lock:
                 self.active_map = name
                 self.localized_after = time.monotonic()
@@ -640,7 +740,7 @@ class ControlledSpatialPlugin:
                 return {**result, 'message': 'This map has no saved start pose. Build and save a new map to use verified navigation.'}
             result['seed_source'] = 'mapping_start_pose'
             try:
-                if not self._wait_until(lambda: self.grid is not None):
+                if not self._wait_until(lambda: self.grid is not None, timeout=30 if host else 8):
                     raise RuntimeError('No fresh occupancy grid after loading the map')
                 pose = self._localize(seed)
             except RuntimeError as exc:
@@ -661,8 +761,9 @@ class ControlledSpatialPlugin:
             # The vendor API has no separate unload call. Disabling localization
             # and resetting SLAM clears the chassis-side map while leaving the
             # archived map and its tags available for a later load_map.
-            self._call('set_localization_mode', data=False)
-            self._call('reset')
+            if not self._host_managed():
+                self._call('set_localization_mode', data=False)
+                self._call('reset')
             with self.lock:
                 self.localized_after = time.monotonic()
                 self.pose_stamp_after = self.node.get_clock().now().nanoseconds / 1e9 if self.node else 0.0
