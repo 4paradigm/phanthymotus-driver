@@ -30,7 +30,6 @@ class _MediaFiles:
 
     def __init__(self, folder):
         self.folder = Path(folder)
-        self.channel_output_dir()  # Validate the initial mount without caching the override.
 
     def channel_output_dir(self):
         override = os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR", "").strip()
@@ -53,7 +52,7 @@ class _MediaFiles:
             raise ValueError(problem)
         path = self.folder / (stem + ext)
         if path.exists():
-            raise ValueError(f"File already exists: {path.name}")
+            raise FileExistsError(f"File already exists: {path.name}")
         self.folder.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -70,16 +69,22 @@ class _MediaFiles:
                 files = archive.list_files(self.folder, directory="", suffix=suffix, mime=mime)
                 for entry in files["files"]:
                     path = Path(entry["path"])
-                    if not path.is_symlink():
-                        entries.append(self.result(path, "saved"))
-            return archive.ok("listed", files=entries)
+                    if path.is_symlink():
+                        continue
+                    try:
+                        modified = path.stat().st_mtime_ns
+                    except FileNotFoundError:
+                        continue  # Deleted while listing.
+                    entries.append((modified, self.result(path, "saved")))
+            entries.sort(key=lambda item: item[0], reverse=True)
+            return archive.ok("listed", files=[entry for _, entry in entries])
         name = args.get("name")
         suffix = Path(name).suffix if isinstance(name, str) else ""
         if suffix not in (".jpg", ".mp4"):
             raise ValueError("Enter the complete file name, including .jpg or .mp4")
         result = archive.delete_file(self.folder, name, directory="", suffix=suffix)
         if not result["ok"]:
-            raise ValueError(result["message"])
+            result["error"] = result["message"]
         return result
 
 
@@ -124,6 +129,8 @@ def _write_frames(job, pipe, fps):
         if job["finish"].is_set() or time.monotonic() >= deadline:
             break
     _write_all(pipe, b"--frame--\r\n")
+    if job["duration"] is None and not job["finish"].is_set():
+        job["duration_limit_reached"] = True
 
 
 def _drain_encoder_errors(pipe, tail):
@@ -143,6 +150,7 @@ class _MediaSession:
         self.operation = RLock()
         self.notify = notify
         self.recording = None
+        self.pending_manual_result = None
         self.slot = archive.RecordingSlot(VisionCapture.TOOL_NAME, notify=self._complete)
         self.control = self.slot.lock
 
@@ -157,11 +165,14 @@ class _MediaSession:
         finally:
             with self.control:
                 job["result"] = result
+                if job["duration"] is None and status != "cancelled":
+                    self.pending_manual_result = result
                 self.recording = None
                 job["done"].set()
 
     def stop(self):
         with self.control:
+            self.pending_manual_result = None
             if self.recording:
                 self.recording["finish"].set()
         if self.slot.stop()["state"] == "stopping":
@@ -184,6 +195,8 @@ class _MediaSession:
             self._encode(job, session, temp)
             result = self.files.result(path, "recorded")
             result["camera"] = job["camera"]
+            if job.get("duration_limit_reached"):
+                result["duration_limit_reached"] = True
             with self.control:
                 if not session.cancelled:
                     archive.publish_file(temp, path)
@@ -191,6 +204,8 @@ class _MediaSession:
                 else:
                     # Never report a filename that this take did not publish.
                     result = archive.error("RECORD_CANCELLED", "Video recording was cancelled")
+        except FileExistsError:
+            result = _error("FILE_EXISTS", f"File already exists: {path.name}")
         except Exception as exc:
             result = _error("RECORD_FAILED", str(exc) or type(exc).__name__)
         finally:
@@ -249,10 +264,15 @@ class _MediaSession:
             frame, _ = capture.frame_after(requested)
             temp = self.files.folder / ("." + uuid4().hex + ".jpg")
             try:
-                temp.write_bytes(frame)
+                with temp.open("wb") as output:
+                    output.write(frame)
+                    output.flush()
+                    os.fsync(output.fileno())
                 archive.publish_file(temp, path)
             finally:
                 archive.remove_partial(temp)
+        except FileExistsError:
+            result = _error("FILE_EXISTS", f"File already exists: {path.name}")
         except Exception as exc:
             result = _error("CAPTURE_FAILED", str(exc))
         finally:
@@ -263,10 +283,14 @@ class _MediaSession:
         with self.control:
             job = self.recording
             if not job:
-                return archive.ok("idle")
+                result = self.pending_manual_result
+                self.pending_manual_result = None
+                return result or archive.ok("idle")
             job["finish"].set()
         if not job["done"].wait(12):
             return archive.ok("recording", action_id=str(job["id"]))
+        with self.control:
+            self.pending_manual_result = None
         return job["result"]
 
     def begin_recording(self, action, args, camera):
@@ -289,6 +313,7 @@ class _MediaSession:
                     raise ValueError(reply["message"])
                 action_id = reply["action_id"]
                 job["id"] = action_id
+                self.pending_manual_result = None
                 self.recording = job
                 if duration is None:
                     # Manual recordings return their result via stop_recording, without ACP.
@@ -315,7 +340,9 @@ class VisionCapture:
             {
                 "capture_image": (["camera", "image_name"], "Save a new JPEG snapshot"),
                 "record_video": (["camera", "video_name", "duration"], "Record an MP4 for the specified duration"),
-                "start_recording": (["camera", "video_name"], "Start an MP4 recording"),
+                "start_recording": (["camera", "video_name"],
+                                    f"Record up to {MAX_DURATION_S} seconds. Call stop_recording to get the file "
+                                    "even after automatic completion."),
                 "stop_recording": (["camera"], "Finish and save the selected camera's recording"),
                 "list": ([], "List saved media"),
                 "delete": (["name"], "Delete the specified media file"),
@@ -390,6 +417,9 @@ class VisionCapture:
             return None
         try:
             instance = camera_instance_id(args, required=action in LIFECYCLE_ACTIONS)
+            # A bad media mapping must not prevent the rest of the driver from starting.
+            if action in ("start", "capture_image", "start_recording", "record_video", "list"):
+                self._files.channel_output_dir()
             if action in ("list", "delete"):
                 return self._files.manage(action, args)
             if action == "start":
@@ -424,5 +454,7 @@ class VisionCapture:
                 if action == "stop_recording":
                     return session.finish_recording()
                 return session.begin_recording(action, args, camera)
+        except FileExistsError as exc:
+            return _error("FILE_EXISTS", str(exc))
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             return _error("INVALID_ARGUMENT" if isinstance(exc, ValueError) else "CAPTURE_FAILED", str(exc))

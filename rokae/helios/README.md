@@ -181,8 +181,10 @@ image='<Bot 构建的 Helios 镜像完整名称>'
 |---|---|
 | `capture_image` | 等待新一帧并保存 JPG。可用 `image_name` 指定不带扩展名的文件名 |
 | `record_video` | 录制 1–60 秒的无声 MP4，默认 5 秒。可用 `video_name` 指定不带扩展名的文件名。开始时返回 `recording` 和 `action_id`，文件写完后通过 ACP 返回 `recorded` 和路径，也可用 `list` 查看 |
-| `start_recording` / `stop_recording` | 手动开始和结束保存，单次最多 60 秒 |
-| `list` / `delete` | 列出或删除媒体。删除时用 `name` 指定带扩展名的文件名 |
+| `start_recording` / `stop_recording` | 手动录像达到 60 秒时自动保存。在同一机位开始下一次录像前，首次调用 `stop_recording` 仍会返回文件路径和 `duration_limit_reached=true`，再次调用返回 `idle` |
+| `list` / `delete` | 按修改时间从新到旧混排列出照片和视频。删除时用 `name` 指定带扩展名的文件名，文件不存在时返回 `NOT_FOUND` |
+
+`camera_rgb` 与 `vision_capture` 的机位显示名称统一使用英文，机位 ID 不变。保存时遇到重名返回 `FILE_EXISTS`，保留原文件。若媒体目录映射无效，拍摄卡会在请求时报告配置错误，其他卡片仍能启动。
 
 录像复用镜像中的 GStreamer JPEG 解码和 MP4 封装能力，通过 Ubuntu 的 `gstreamer1.0-plugins-ugly` 提供 `x264enc`。应用通过标准 Compose 挂载把媒体保存到宿主机 `/opt/phanthy-motus/data/images`，Core 默认在 `/work/resource/images` 读取。使用其他映射时，将同一宿主机目录挂到 Core 允许发送的目录，再在部署环境中将 `PHANTHY_CHANNEL_OUTPUT_DIR` 设为 Core 容器内该目录的绝对路径。例如使用 `/work/attachments/helios`，返回的附件路径就是 `/work/attachments/helios/<文件名>`。
 

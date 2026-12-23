@@ -1,6 +1,7 @@
 from base64 import b64decode
 from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
 import shutil
 import ssl
@@ -135,12 +136,22 @@ def test_photo_without_preview_for_each_camera(camera, camera_rig, tmp_path, mon
     assert jpeg_dimensions(prior_photo) == (32, 32)
     assert prior_photo == CAMERA_FRAMES[camera]
     duplicate = card.dispatch("capture_image", args)
-    assert not duplicate["ok"] and duplicate["error"] == "File already exists: sample.jpg"
+    assert duplicate["code"] == "FILE_EXISTS" and duplicate["error"] == "File already exists: sample.jpg"
     assert len(workers) == 1
     assert Path(result["path"]).read_bytes() == prior_photo
     assert card.dispatch("list", {})["files"][0]["channel_reply_path"] == result["channel_reply_path"]
-    assert card.dispatch("delete", {"name": "../sample.jpg"})["state"] == "error"
+    assert card.dispatch("delete", {"name": "../sample.jpg"})["code"] == "INVALID_ARGUMENT"
     assert card.dispatch("delete", {"name": "sample.jpg"})["state"] == "deleted"
+    assert card.dispatch("delete", {"name": "sample.jpg"})["code"] == "NOT_FOUND"
+
+
+def test_list_orders_media_together_by_modification_time(tmp_path):
+    card = VisionCapture(CameraSources({}), folder=tmp_path)
+    for stamp, name in enumerate(["old.jpg", "middle.mp4", "new.jpg"], 1):
+        path = tmp_path / name
+        path.touch()
+        os.utime(path, (stamp, stamp))
+    assert [f["filename"] for f in card.dispatch("list", {})["files"]] == ["new.jpg", "middle.mp4", "old.jpg"]
 
 
 def test_preview_and_capture_share_one_producer(camera_rig, tmp_path):
@@ -180,24 +191,29 @@ def test_unavailable_camera_fails_without_fallback_or_file(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def replace_encoder(monkeypatch, encoder):
+    popen = subprocess.Popen
+
+    def launch(command, **kwargs):
+        if command[0] == "gst-launch-1.0":
+            output = command[-1].removeprefix("location=")
+            command = [sys.executable, "-c", encoder, output]
+        return popen(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+
+
 @pytest.fixture
 def record_once(monkeypatch, tmp_path):
     def record(pool, encoder):
         completed = threading.Event()
         results = []
-        popen = subprocess.Popen
-
-        def launch(command, **kwargs):
-            if command[0] == "gst-launch-1.0":
-                output = command[-1].removeprefix("location=")
-                command = [sys.executable, "-c", encoder, output]
-            return popen(command, **kwargs)
 
         def notify(self, action_id, status, result):
             results.append(result)
             completed.set()
 
-        monkeypatch.setattr(subprocess, "Popen", launch)
+        replace_encoder(monkeypatch, encoder)
         monkeypatch.setattr(VisionCapture, "notify", notify)
         card = VisionCapture(pool, folder=tmp_path)
         args = {"camera": "head_rgb", "duration": 1}
@@ -216,6 +232,39 @@ def record_once(monkeypatch, tmp_path):
 
 # A subprocess that consumes the input pipe without requiring GStreamer.
 COPY_INPUT = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
+
+
+def test_late_manual_stop_collects_only_the_finished_take(camera_rig, tmp_path, monkeypatch):
+    pool, _ = camera_rig
+    card = VisionCapture(pool, folder=tmp_path)
+    replace_encoder(monkeypatch, COPY_INPUT)
+    monkeypatch.setattr(vision_capture, "MAX_DURATION_S", 1)
+    args = {"camera": "head_rgb", "video_name": "short"}
+    assert card.dispatch("start_recording", args)["state"] == "recording"
+    deadline = time.monotonic() + 5
+    while card.dispatch("info", args)["recording"]:
+        assert time.monotonic() < deadline
+        time.sleep(.02)
+    assert card.dispatch("stop_recording", {"camera": "chest_rgb"})["state"] == "idle"
+    result = card.dispatch("stop_recording", args)
+    assert result["state"] == "recorded" and result["duration_limit_reached"]
+    assert result["filename"] == "short.mp4" and Path(result["path"]).is_file()
+    assert card.dispatch("stop_recording", args)["state"] == "idle"
+
+
+def test_publish_collision_preserves_winner(camera_rig, record_once, monkeypatch, tmp_path):
+    pool, _ = camera_rig
+    publish = vision_capture.archive.publish_file
+
+    def race(temp, path):
+        path.write_bytes(b"other camera")
+        publish(temp, path)
+
+    monkeypatch.setattr(vision_capture.archive, "publish_file", race)
+    card, video = record_once(pool, COPY_INPUT)
+    photo = card.dispatch("capture_image", {"camera": "head_rgb"})
+    assert video["code"] == photo["code"] == "FILE_EXISTS"
+    assert [p.read_bytes() for p in tmp_path.iterdir()] == [b"other camera"] * 2
 
 
 def test_release_timeout_reports_cleanup_and_allows_reopen(camera_rig, record_once, monkeypatch):
@@ -472,10 +521,24 @@ while True:
     assert 1 < Path(result["path"]).read_bytes().count(CAMERA_FRAMES["head_rgb"]) < 15
 
 
-def test_custom_media_directory_needs_explicit_channel_mount(tmp_path, monkeypatch):
+@pytest.mark.parametrize("override", ["", "relative", "/work/../images"])
+def test_bad_channel_mount_only_fails_media_requests(camera_rig, tmp_path, monkeypatch, override):
     monkeypatch.delenv("PHANTHY_CHANNEL_OUTPUT_DIR", raising=False)
-    with pytest.raises(ValueError, match="PHANTHY_CHANNEL_OUTPUT_DIR"):
-        VisionCapture(CameraSources({}), folder=tmp_path)
+    if override:
+        monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", override)
+    pool, workers = camera_rig
+    card = VisionCapture(pool, folder=tmp_path)
+    card.start()
+    args = {"camera": "head_rgb", "instance_id": "a"}
+    for action in ("start", "info", "capture_image", "start_recording", "record_video", "list"):
+        result = card.dispatch(action, args)
+        assert result["code"] == "INVALID_ARGUMENT" and "PHANTHY_CHANNEL_OUTPUT_DIR" in result["error"]
+    assert not workers
+    assert card.dispatch("stop", args)["state"] == "idle"
+    monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/work/media")
+    assert card.dispatch("start", args)["state"] == "ready"
+    card.stop()
+
 
 @pytest.mark.parametrize("duration", [True, None, "5", 0, 61, float("nan")])
 def test_bad_duration_never_opens_a_camera(camera_rig, tmp_path, duration):
