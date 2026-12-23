@@ -35,6 +35,7 @@ COPY unified_control.py user_motion.py path_capability.py preset.py /work/agilex
 COPY completion.py /work/agilex/piper/
 COPY camera_live.py camera_worker.py camera_owner.py camera_depth.py /work/agilex/piper/
 COPY three_view_card.py /work/agilex/piper/
+COPY trajectory/ /work/agilex/piper/trajectory/
 COPY resource/ /work/agilex/piper/resource/
 COPY deploy/ /deploy/
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 \

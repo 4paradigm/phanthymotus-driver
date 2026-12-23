@@ -4,6 +4,9 @@ ros_namespace: ""
 can_interface: can0
 data_dir: /opt/phanthy-motus/data/piper
 async_actions: true
+trajectory:
+  enabled: false
+  right_can_interface: ""  # Set only after physical arm identification.
 # Deployment may narrow these limits; SDK limits always apply as well.
 joint_limits_deg:
   - [-150, 150]

@@ -1,0 +1,139 @@
+"""Read-only trajectory plugin using the existing PiPER runtime."""
+import json
+import math
+import time
+
+from common.vendor_runtime import action_schema, tool
+from . import arm, collision, servo_adapter
+from .path import plan, FIELDS
+
+NAME = 'piper_trajectory'
+
+
+def numeric(x):
+    return type(x) in (int, float) and math.isfinite(x)
+
+
+def validate(s, binding):
+    if s.get('connected') is not True:
+        raise ValueError('driver_disconnected')
+    if not binding or binding != s.get('can_interface'):
+        raise ValueError('right_interface_unverified')
+    stamp = s.get('feedback_time')
+    if s.get('fresh') is not True or not numeric(stamp) or abs(time.time()-stamp) > .5:
+        raise ValueError('stale_feedback')
+    if s.get('busy') is not False or s.get('active_action') or s.get('active_card'):
+        raise ValueError('driver_busy_or_unknown')
+    f = s.get('faults') or {}
+    if f.get('error_code') != 0 or f.get('motor_faults') != [] or not f.get('arm_status','').startswith('NORMAL'):
+        raise ValueError('fault_or_unknown')
+    q, limits = s.get('joints_deg'), s.get('joint_limits_deg')
+    if not isinstance(q,list) or len(q)!=6 or not all(map(numeric,q)):
+        raise ValueError('invalid_joints')
+    if not isinstance(limits,list) or len(limits)!=6 or not all(
+            isinstance(p,list) and len(p)==2 and all(map(numeric,p)) and p[0]<p[1] for p in limits):
+        raise ValueError('invalid_limits')
+    return tuple(map(math.radians,q)), limits
+
+
+def solve_pose(goal, attitude, q):
+    # Keep the measured orientation instead of the simulator's global home pose.
+    for _ in range(10):
+        frames = arm.fk(q)
+        pos = arm.tip(frames[-1])
+        rotation = frames[-1][1]
+        delta = arm.sub(goal,pos)
+        if math.dist(goal,pos)<.005 and max(map(math.dist,rotation,attitude))<1e-5:
+            return q
+        dr = [arm.cross(a,b) for a,b in zip(rotation,attitude)]
+        error = delta + tuple(sum(row)/2 for row in zip(*dr))
+        cols = [arm.cross(r[2],arm.sub(pos,p))+r[2] for p,r in frames[1:]]
+        dq = arm.solve([list(row) for row in zip(*cols,error)])
+        if max(map(abs,dq)) > .2:
+            raise ValueError('ik_discontinuity')
+        q = tuple(a+b for a,b in zip(q,dq))
+    raise ValueError('ik_no_convergence')
+
+
+def preview(q, bounds, **params):
+    offsets = plan(**params)
+    frame = arm.fk(q)[-1]
+    center = arm.tip(frame)
+    path = []
+    minimum = math.inf
+    previous = q
+    for ms in range(0,len(offsets),40):
+        goal = arm.add(center,offsets[ms])
+        q = solve_pose(goal,frame[1],previous)
+        angles = list(map(math.degrees,q))
+        for i,(lo,hi,speed) in enumerate(arm.LIMITS):
+            if not lo<=q[i]<=hi or not bounds[i][0]<=angles[i]<=bounds[i][1]:
+                raise ValueError('joint_limit')
+            if abs(q[i]-previous[i]) > .04*speed:
+                raise ValueError('joint_velocity')
+        bodies = collision.bodies(arm.fk(q),'right')
+        gap = collision.nearest((bodies[i],bodies[j]) for i,j in collision.SELF)
+        if gap['blocked']:
+            raise ValueError('possible_self_collision')
+        minimum = min(minimum,gap['gap_mm'])
+        path.append(dict(ms=ms, joints_deg=angles, xyz_mm=goal))
+        previous = q
+    return path, minimum
+
+
+class Card:
+    def __init__(self, binding, reader):
+        self.binding = binding
+        self.reader = reader
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def get_tool(self):
+        actions = {'get_status':([], '读取驱动反馈和预览阻塞原因'),
+                   'preview':(list(FIELDS),'按右臂当前姿态预览 XZ 平面 8 字，禁止宣称已运动'),
+                   'start':([], '初始化本卡，不启动驱动'), 'stop':([], '结束本卡调用，不控制机械臂'),
+                   'info':([], '查看能力')}
+        props = {k:dict(type='integer',default=d,minimum=l,maximum=h) for k,(d,l,h) in FIELDS.items()}
+        schema = action_schema(actions,props)
+        schema['properties']['action']['default']='get_status'
+        return tool(NAME,'actuator','右臂 IK 只读预览。画8只调用 preview，无真机执行能力。',schema)
+
+    def dispatch(self, action, args):
+        result = dict(arm='right', executed=False, motion_output=False,
+                      collision_scope='sampled_self_only', tcp_calibrated=False)
+        args = {k:v for k,v in args.items() if k not in ('instance_id','_tool_name','_trace_id')}
+        try:
+            if action in ('info','start','stop'):
+                return dict(result,state='read_only')
+            if action not in ('get_status','preview'):
+                raise ValueError('motion_or_unknown_action_denied')
+            if any(k not in FIELDS or type(v)!=int or not FIELDS[k][1]<=v<=FIELDS[k][2]
+                   for k,v in args.items()):
+                raise ValueError('invalid_parameters')
+            s = self.reader()
+            try:
+                json.dumps(s, allow_nan=False)
+            except ValueError:
+                raise ValueError('invalid_feedback') from None
+            result.update({k:s.get(k) for k in ('connected','fresh','can_interface','feedback_time',
+                                               'joints_deg','busy','motion_enabled','control_mode','enabled','faults')})
+            q, limits = validate(s,self.binding)
+            if action == 'get_status':
+                return dict(result,state='feedback_available')
+            path, gap = preview(q,limits,**args)
+            _, timing = servo_adapter.schedule(path)
+            return dict(result,state='preview_only',plane='base_XZ',samples=len(path),
+                        offline_servo_timing=timing,
+                        duration_ms=path[-1]['ms'], min_self_gap_mm=gap,
+                        keyframes=path[::max(1,len(path)//16)][:16]+[path[-1]])
+        except (OSError,RuntimeError):
+            reason = 'driver_unavailable'
+        except ValueError as e:
+            reason = str(e)
+        except (TypeError,AttributeError,KeyError,IndexError,OverflowError):
+            reason = 'invalid_feedback'
+        return dict(result,state='blocked',reason=reason)
