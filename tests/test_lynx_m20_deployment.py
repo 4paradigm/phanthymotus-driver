@@ -149,6 +149,10 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         cards = bundle.get_all_tools()
                         extra = {"odometry", "navigation"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
+                        hibernation = next(plugin for plugin in plugins if isinstance(plugin, device.M20HibernatePlugin))
+                        for plugin in plugins:
+                            if isinstance(plugin, (device.M20MotionPlugin, device.M20ProNavigationPlugin)):
+                                self.assertIs(hibernation, plugin.hibernation)
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
                         base = "/lynx_m20/lynx_m20"

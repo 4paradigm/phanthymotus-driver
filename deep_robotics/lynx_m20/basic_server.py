@@ -92,6 +92,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
+        self._received_at = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -109,6 +110,14 @@ class BasicServerClient:
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             self.latest[key] = payload
+            self._received_at[key] = time.monotonic()
+
+    def read_report(self, key: str, *, since: float, max_age: float) -> dict | None:
+        with self._state_lock:
+            received_at = self._received_at.get(key, 0.0)
+            if received_at <= since or time.monotonic() - received_at > max_age:
+                return None
+            return self.latest.get(key)
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -119,11 +128,15 @@ class BasicServerClient:
             self._tcp.sendall(encode_frame(message_id, message_type, command, items))
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
+                reply = None
                 for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
                     self._remember(payload)
                     body = payload.get("PatrolDevice", {})
                     if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
-                        return payload
+                        reply = payload
+                # A pushed status report can follow the reply in the same read.
+                if reply is not None:
+                    return reply
             raise TimeoutError("basic_server TCP 响应超时")
 
     def send_velocity(self, command: int, items: dict) -> dict:
@@ -162,6 +175,8 @@ class BasicServerClient:
                 except OSError: pass
                 self._tcp = None
             self._decoder = StreamDecoder()
+            with self._state_lock:
+                self._received_at.clear()
 
     def _close_udp(self):
         with self._udp_lock:
