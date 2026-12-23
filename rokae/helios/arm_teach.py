@@ -219,8 +219,7 @@ class TeachingCard:
                     return {"state": "cancelled"}
                 return await perform(session, report)
             finally:
-                if session.owned:
-                    await session.rpc("session/release", {})
+                await session.release_lease()
 
     @staticmethod
     def schema(actions, properties, optional=(), timeout=PLAY_TIMEOUT + 30):

@@ -43,6 +43,7 @@ class Robot:
 class Wire:
     def __init__(self, robot):
         self.robot = robot
+        self.owned = False
         self.pending = []
 
     async def send_json(self, message):
@@ -51,7 +52,10 @@ class Wire:
         robot.calls.append((method, params))
         result = {"status": 0}
         if method == "session/acquire":
-            result = {"mine": robot.owner}
+            self.owned = robot.owner
+            result = {"mine": self.owned}
+        elif method in ("session/status", "session/heartbeat"):
+            result = {"mine": self.owned}
         elif method == "robot/get_soft_limits":
             result.update(n=7, q_min_deg=[-robot.limits] * 7, q_max_deg=[robot.limits] * 7)
         elif method == "robot/plan_limits":
@@ -69,6 +73,7 @@ class Wire:
         elif method == "robot/halt":
             robot.running = False
         elif method == "session/release":
+            self.owned = False
             robot.released.set()
         self.pending.append({"id": message["id"], "result": result})
 

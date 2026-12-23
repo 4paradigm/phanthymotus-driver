@@ -1,0 +1,71 @@
+"""Shared wire contract for the three Helios iNex WebSocket clients."""
+
+import asyncio
+import threading
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from rokae.helios.head import InexHeadSession
+from rokae.helios.inex_session import JOINT, PLAN, InexRpcError
+from rokae.helios.joint_controller import InexSession
+from rokae.helios.teach_inex import TeachSession
+
+
+@pytest.fixture(params=["head", "joint", "teach"])
+def session(request):
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock())
+    if request.param == "head":
+        client = InexHeadSession(socket, threading.Event())
+        client.next_beat = float("inf")
+    elif request.param == "joint":
+        client = InexSession("left")
+        client.socket = socket
+    else:
+        client = TeachSession(socket, "right")
+    client.owned = True
+    return client
+
+
+@pytest.mark.parametrize("message", [None, {"method": JOINT, "params": []},
+                                      {"method": PLAN, "params": {"head": False}}])
+def test_malformed_feedback_never_replaces_state(session, message):
+    session.socket.receive_json.return_value = message
+    with pytest.raises(RuntimeError, match="invalid iNex"):
+        asyncio.run(session.receive(1))
+    assert not session.state
+
+
+@pytest.mark.parametrize("result", [{}, {"status": False}, {"error_code": 1},
+                                    {"status": 0, "reject_reason": 2}, {"status": 0, "ok": False}])
+def test_motion_requires_explicit_success(session, result):
+    session.socket.receive_json.return_value = {"id": 1, "result": result}
+    with pytest.raises(InexRpcError, match="robot/halt"):
+        asyncio.run(session.request_halt())
+    assert not session.pending
+
+
+def test_release_matches_ids_and_requires_fresh_status(session):
+    session.socket.receive_json.side_effect = [
+        {"method": "session/control", "params": {"mine": False}},
+        {"id": 1, "result": {}},
+        {"id": 1, "result": {"mine": False}},
+        {"id": 2, "result": {"mine": True}},
+    ]
+    with pytest.raises(RuntimeError, match="cannot confirm"):
+        asyncio.run(session.release_lease())
+    assert [c.args[0]["method"] for c in session.socket.send_json.await_args_list] == [
+        "session/release", "session/status",
+    ]
+    assert not session.owned
+
+
+def test_takeover_blocks_halt_and_release(session):
+    session.socket.receive_json.return_value = {"method": "session/control", "params": {"mine": False}}
+    with pytest.raises(RuntimeError):
+        asyncio.run(session.receive(1))
+    assert not session.owned
+    with pytest.raises(RuntimeError, match="lease is not held"):
+        asyncio.run(session.request_halt())
+    asyncio.run(session.release_lease())
+    session.socket.send_json.assert_not_called()

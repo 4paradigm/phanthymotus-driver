@@ -169,7 +169,8 @@ def test_head_gesture_requires_explicit_enable_and_honors_saved_disable(monkeypa
     worker.assert_not_called()
     assert call("config", head_control="enabled")["motion_enabled"]
     assert "confirm_motion=true" in call("nod")["error"]
-    assert call("nod", confirm_motion=True)["state"] == "running"
+    action = call("nod", confirm_motion=True)
+    assert action["state"] == "running"
     worker.return_value.start.assert_called_once()
 
     assert call("config", head_control="disabled") == {
@@ -178,7 +179,7 @@ def test_head_gesture_requires_explicit_enable_and_honors_saved_disable(monkeypa
     assert driver.cancelled.is_set()
     assert "启用 iNex" in call("nod", confirm_motion=True)["error"]
     assert call("cancel") == {"state": "cancel_requested"}
-    assert call("stop") == {"state": "idle"}
+    assert call("stop") == {"state": "stopping", "action_id": action["action_id"]}
 
 
 def test_head_gesture_never_acquires_control_from_another_operator(monkeypatch):
@@ -433,13 +434,13 @@ def test_halt_cannot_use_cached_idle_feedback(monkeypatch, caplog):
     session = InexHeadSession(None, threading.Event())
     session.owned = session.motion_requested = True
     session.state = {key: (0, value) for key, value in feedback().items()}
-    session.rpc = AsyncMock(return_value={"status": 0})
+    session.rpc = AsyncMock(side_effect=[{"status": 0}, {}, {"mine": False}])
     session.receive = AsyncMock()
     with pytest.raises(RuntimeError, match="未确认头部停止"):
         asyncio.run(session.close())
     assert "未确认头部规划器停止" in caplog.text
     assert [call.args for call in session.rpc.await_args_list] == [
-        ("robot/halt", {"part": 3, "brake_level": 0}), ("session/release", {}),
+        ("robot/halt", {"part": 3, "brake_level": 0}), ("session/release", {}), ("session/status", {}),
     ]
 
 
@@ -474,7 +475,7 @@ def test_slow_power_reply_is_not_lost_during_heartbeat():
     (None, "outside_limits"),
     (None, "boolean_position"),
 ])
-@pytest.mark.parametrize("release_error", [None, "timeout", "rpc_error"])
+@pytest.mark.parametrize("release_error", [None, "timeout", "rpc_error", "still_held", "missing_mine"])
 def test_head_socket_execution_reports_terminal_state_and_releases(
     monkeypatch, caplog, configured_core, interrupt, power_case, release_error,
 ):
@@ -482,6 +483,7 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
     driver = enabled_driver()
     complete = capture_completion(monkeypatch)
     motions = []
+    stops = []
     sent = []
     readings = feedback()
     if power_case != "already_powered":
@@ -511,7 +513,12 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
 
             result = {}
             if method == "session/status":
-                result = {"held": False}
+                result = {"held": False, "mine": False}
+                if "session/release" in sent:
+                    if release_error == "still_held":
+                        result = {"held": True, "mine": True}
+                    elif release_error == "missing_mine":
+                        result = {"held": False}
             elif method == "session/acquire":
                 assert params == {"name": "Motus Helios Head", "force": False}
                 result = {"mine": True}
@@ -549,6 +556,8 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
                 return
             elif method == "session/release":
                 assert params == {}
+                # The HMI can notify loss of ownership before acknowledging release.
+                self.pending.append({"method": "session/control", "params": {"mine": False}})
                 if release_error == "timeout":
                     raise asyncio.TimeoutError()
                 if release_error == "rpc_error":
@@ -559,14 +568,15 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
                 assert params["speed_scale"] == 0.4
                 assert power_case == "already_powered" or power_confirmed
                 motions.append(params["head"])
-                result = {"motion_active": 1}
+                result = {"motion_active": 1, "status": 0}
                 if interrupt:
                     schema = driver.get_tool()["inputSchema"]
                     assert "nod" in schema["x-completion"]["actions"]
                     if interrupt == "transfer":
                         self.pending.append({"method": "session/control", "params": {"mine": False}})
                     elif interrupt.startswith("halt_") or interrupt == "stop":
-                        assert driver.dispatch("stop", {}) == {"state": "idle"}
+                        stops.append(driver.dispatch("stop", {}))
+                        assert driver.dispatch("info", {})["state"] == "stopping"
                     else:
                         # Core dispatches the system hook directly while the motion is pending.
                         binding = schema["x-hooks"][interrupt]
@@ -604,8 +614,11 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
 
     monkeypatch.setattr(head.aiohttp, "ClientSession", Client)
     result = driver.dispatch("nod", {"cycles": 1, "speed": 10, "confirm_motion": True})
+    worker = driver.worker
     driver.response_sent(result["action_id"])
     action_id, status, receipt = complete()
+    worker.join(timeout=2)
+    assert not worker.is_alive()
     assert result["state"] == "running"
     assert action_id == result["action_id"]
     failure = {"rejected": "上电失败", "estop_on_power": "Emergency stop",
@@ -618,13 +631,25 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
         assert sent[-1] == "robot/start_movetojoint"
         assert motions == [[0, 12]]
         return
-    if interrupt and interrupt.startswith("halt_"):
-        assert status == receipt["state"] == "error"
-        assert "未确认头部停止" in receipt["error"]
-        assert "robot/halt failed" in caplog.text
-        assert sent[-2:] == ["robot/halt", "session/release"]
-        return
-    assert status == ("error" if failure else "cancelled" if interrupt else "completed") == receipt["state"]
+    if stops:
+        assert stops == [{"state": "stopping", "action_id": action_id}]
+        assert type(stops[0]["action_id"]) is str
+        halt_failed = interrupt.startswith("halt_")
+        final = driver.dispatch("stop", {})
+        if halt_failed or release_error:
+            assert final == {"state": "error", "error": receipt["error"]}
+        else:
+            assert final == {"state": "idle"}
+        if halt_failed:
+            assert "未确认头部停止" in receipt["error"]
+            assert "robot/halt failed" in caplog.text
+    if release_error:
+        assert "控制权已释放" in receipt["error"]
+        assert "release failed" in caplog.text
+    expected = "cancelled" if interrupt else "completed"
+    if release_error or failure or (interrupt and interrupt.startswith("halt_")):
+        expected = "error"
+    assert status == receipt["state"] == expected
     if failure:
         assert failure in receipt["error"]
         assert not motions
@@ -632,7 +657,10 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
         assert motions == ([[0, 12]] if interrupt else [[0, 12], [0, 0]])
     assert sent.count("robot/power_on") == (power_case in {"unpowered", "rejected", "estop_on_power"})
     assert ("robot/halt" in sent) is bool(interrupt)
-    assert sent[-1] == "session/release"
+    if release_error in ("timeout", "rpc_error"):
+        assert sent[-1] == "session/release"
+    else:
+        assert sent[-2:] == ["session/release", "session/status"]
 
 
 @pytest.mark.parametrize("failure", ["http", "missing", "invalid", "empty"])

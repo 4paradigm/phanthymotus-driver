@@ -623,11 +623,11 @@ def test_servo_feedback_releases_socket_before_stop_verification():
 
         wire._receive_packet = pending_packet
         session.tracking = SimpleNamespace(position=lambda now: (now, pose(1)))
-        session.state[PLAN] = {session.group: {"plan_mode": 4}}
         async with session.servo_feedback() as read_cached:
             await asyncio.wait_for(receiving.wait(), 1)
             now = time.monotonic()
-            session.received.update(dict.fromkeys(TOPICS, now))
+            session.state = {topic: (now, {}) for topic in TOPICS}
+            session.state[PLAN] = (now, {session.group: {"plan_mode": 4}})
             assert read_cached(now) == (now, pose(1), True)
             assert wire.reading
         assert cancelled.is_set() and not wire.reading

@@ -18,6 +18,7 @@ from uuid import uuid4
 import aiohttp
 
 from .feedback import GROUPS, validate_url
+from .inex_session import ESTOP, JOINT, PLAN, SYSTEM, TOPICS, InexSocketSession
 from .joint_move import Feedback, MotionNotSubmitted, STATIONARY_SPEED_DEG_S, finite
 
 
@@ -28,8 +29,6 @@ PARTS = {"left": 1, "right": 2}
 #: instead of the whole container failing to start on a missing bind source.
 INEX_SDK_DIR = Path("/opt/helios-inex-sdk")
 INEX_MACHINE_ID_FILE = Path("/opt/helios-inex-config/machine_id")
-SYSTEM, PLAN, ESTOP, JOINT = "robot/system_status", "plan/status", "safety/estop_status", "joint/state"
-TOPICS = (SYSTEM, PLAN, ESTOP, JOINT)
 STATIONARY_SAMPLES = 3
 START_READY_TIMEOUT_S = 2.0
 LEASE_HEARTBEAT_S = 0.4
@@ -65,19 +64,18 @@ def missing_motion_artifacts():
     return missing
 
 
-class InexSession:
+class InexSession(InexSocketSession):
+    rpc_timeout = 2.0
+
     def __init__(self, side):
-        self.part = PARTS[side]
+        super().__init__(None, PARTS[side])
         self.group = side + "_arm"
-        self.socket = None
         self.client = None
         self.lock = asyncio.Lock()
-        self.messages = {}
-        self.serial = self.sequence = 0
+        self.sequence = 0
         self.task = None
         self.phase = None
         self.observed_running = False
-        self.owned = False
         self.keepalive = None
         self.lease_error = None
         self.lease_renewed_at = 0.0
@@ -124,18 +122,8 @@ class InexSession:
         return message
 
     async def renew_lease(self):
-        heartbeat = await self.rpc("session/heartbeat", {})
-        if heartbeat.get("ok") is False or heartbeat.get("mine") is False:
-            self.owned = False
-            raise RuntimeError("cannot verify iNex control lease")
-        await self._confirm_lease()
+        await super().renew_lease(verify=True)
         self.lease_renewed_at = time.monotonic()
-
-    async def _confirm_lease(self):
-        status = await self.rpc("session/status", {})
-        if status.get("mine") is not True:
-            self.owned = False
-            raise RuntimeError("cannot verify iNex control lease")
 
     async def _native_command(self, action, args, *, phase=None, cancel=None):
         request = json.dumps([action, args], allow_nan=False).encode() + b"\n"
@@ -151,7 +139,7 @@ class InexSession:
         if action in ("start", "resume"):
             # The SDK reply can arrive with pre-start feedback still buffered
             # on the WebSocket. Consume earlier frames before sampling again.
-            await self._confirm_lease()
+            await self.confirm_lease()
         return result
 
     async def open(self, url):
@@ -159,10 +147,7 @@ class InexSession:
         self.socket = await asyncio.wait_for(self.client.ws_connect(url, max_msg_size=256 * 1024), 3)
         await self.socket.send_json({"jsonrpc": "2.0", "method": "subscribe", "params": list(TOPICS)})
         await self.ready_feedback(lease=False)
-        reply = await self.rpc("session/acquire", {"name": "Motus Helios Joint Move", "force": False}, lease=False)
-        if reply.get("mine") is not True:
-            raise RuntimeError("iNex control is already owned")
-        self.owned = True
+        await self.acquire_lease("Motus Helios Joint Move")
         self.lease_renewed_at = time.monotonic()
         await self.ready_feedback()
         self.keepalive = asyncio.create_task(self.heartbeat())
@@ -181,14 +166,7 @@ class InexSession:
             await asyncio.gather(self.keepalive, return_exceptions=True)
         if self.client is not None:
             try:
-                if self.owned:
-                    # The HMI can retain an orphaned lease after a disconnect.
-                    # A release notification can arrive before the RPC reply.
-                    self.owned = False
-                    await self.rpc("session/release", {}, lease=False)
-                    status = await self.rpc("session/status", {}, lease=False)
-                    if status.get("mine") is not False:
-                        raise RuntimeError("cannot confirm iNex control lease was released")
+                await self.release_lease()
             finally:
                 try:
                     if self.socket is not None:
@@ -208,65 +186,30 @@ class InexSession:
             self.owned = False
             self.lease_error = str(exc)
 
-    async def receive(self, deadline):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("waiting for iNex reply or feedback")
-        msg = await self.socket.receive_json(timeout=remaining)
-        if not isinstance(msg, dict):
-            raise RuntimeError("invalid iNex message")
-        method, data = msg.get("method"), msg.get("params")
-        if method == "session/control" and isinstance(data, dict) and data.get("mine") is False and self.owned:
-            self.owned = False
-            raise RuntimeError("iNex control lease was lost")
-        if method in TOPICS:
-            if not isinstance(data, dict):
-                raise RuntimeError(f"invalid iNex {method} feedback")
-            self.messages[method] = (time.monotonic(), data)
-            if method == JOINT:
-                self.sequence += 1
-            if method == PLAN and self.phase == "running":
-                plan = data.get(self.group, {})
-                if isinstance(plan, dict) and plan.get("plan_mode") == 3 and plan.get("planner_state") == 1:
-                    self.observed_running = True
-        return msg
+    def observe(self, method, data, stamp):
+        if method == JOINT:
+            self.sequence += 1
+        if method == PLAN and self.phase == "running":
+            plan = data.get(self.group, {})
+            if isinstance(plan, dict) and plan.get("plan_mode") == 3 and plan.get("planner_state") == 1:
+                self.observed_running = True
 
     def require_lease(self):
         if not self.owned:
             raise RuntimeError(self.lease_error or "iNex control lease is not held")
 
-    async def rpc(self, method, params, *, lease=True):
-        if lease:
+    async def rpc(self, method, params, timeout=None):
+        if method not in ("session/acquire", "session/release", "session/status"):
             self.require_lease()
-        self.serial += 1
-        request_id = self.serial
-        await asyncio.wait_for(self.socket.send_json({"jsonrpc": "2.0", "id": request_id,
-                                                      "method": method, "params": params}), 1)
-        deadline = time.monotonic() + 2
-        while True:
-            msg = await self.receive(deadline)
-            if type(msg.get("id")) is not int or msg["id"] != request_id:
-                continue
-            reply = msg.get("result")
-            if msg.get("error") is not None or not isinstance(reply, dict):
-                raise RuntimeError(f"iNex rejected {method}: {msg.get('error')}")
-            for field in ("status", "reject_reason", "error_code"):
-                if field in reply and _integer(reply[field], field) != 0:
-                    raise RuntimeError(f"iNex rejected {method}: {field}={reply[field]}")
-            # The HMI lease messages use mine; motion messages must provide
-            # an explicit success code, not just a JSON-RPC result object.
-            if not method.startswith("session/") and not ({"status", "error_code"} & reply.keys()):
-                fields = ", ".join(sorted(reply)[:12]) or "none"
-                raise RuntimeError(f"iNex {method} did not acknowledge success (result fields: {fields})")
-            return reply
+        return await super().rpc(method, params, timeout)
 
     async def sample(self, *, deadline=math.inf):
         baseline = time.monotonic()
         deadline = min(deadline, baseline + 1.5)
-        while any(self.messages.get(topic, (0,))[0] < baseline for topic in TOPICS):
-            await self.receive(deadline)
-        stamp = min(self.messages[topic][0] for topic in TOPICS)
-        sys, plan, estop, joints = (self.messages[topic][1] for topic in TOPICS)
+        while not self.fresh(TOPICS, baseline):
+            await self.receive(deadline - time.monotonic())
+        stamp = min(self.state[topic][0] for topic in TOPICS)
+        sys, plan, estop, joints = (self.topic_data(topic) for topic in TOPICS)
         selected = plan.get(self.group)
         if not isinstance(selected, dict):
             raise RuntimeError("missing selected-arm planner feedback")
@@ -359,7 +302,7 @@ class InexSession:
             raise RuntimeError("unknown native iNex planner state")
 
         # Use joint feedback collected after the controller confirms idle.
-        await self._confirm_lease()
+        await self.confirm_lease()
         return await self.feedback()
 
     async def soft_limits(self, target_side=None):
@@ -409,7 +352,7 @@ class InexSession:
 
     async def halt(self):
         if self.native is None:
-            await self.rpc("robot/halt", {"part": self.part, "brake_level": 0})
+            await self.request_halt()
         else:
             await self._native_command("halt", ())
 

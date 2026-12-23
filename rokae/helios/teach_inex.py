@@ -8,14 +8,10 @@ import time
 import aiohttp
 
 from .feedback import parse_state
+from .inex_session import ESTOP, JOINT, PLAN, SYSTEM, TOPICS, InexSocketSession
 from .teach_tracking import SCOPE, ServoTracking
 
 PART = {"left": 1, "right": 2}
-SYSTEM = "robot/system_status"
-PLAN = "plan/status"
-ESTOP = "safety/estop_status"
-JOINT = "joint/state"
-TOPICS = (SYSTEM, PLAN, ESTOP, JOINT)
 PLAY_TIMEOUT = 300
 
 
@@ -30,35 +26,25 @@ async def connection(url, side):
             yield session
 
 
-class TeachSession:
+class TeachSession(InexSocketSession):
     def __init__(self, socket, side):
-        self.socket = socket
+        super().__init__(socket, PART[side])
         self.side = side
-        self.part = PART[side]
         self.group = side + "_arm"
-        self.serial = 0
-        self.state = {}
-        self.received = {}
-        self.owned = False
         self.waypoint_motion_at = 0.0
         self.tracking = None
 
-    async def receive(self, timeout):
-        msg = await self.socket.receive_json(timeout=max(0.001, timeout))
-        method = msg.get("method")
-        if method in TOPICS:
-            self.state[method] = msg["params"]
-            self.received[method] = time.monotonic()
-            if method == PLAN:
-                planner = self.state[PLAN].get(self.group, {})
-                if planner.get("plan_mode") == 3 and planner.get("planner_state") in (1, 2):
-                    self.waypoint_motion_at = self.received[method]
+    def observe(self, method, data, stamp):
+        if method == PLAN:
+            planner = data.get(self.group, {})
+            if planner.get("plan_mode") == 3 and planner.get("planner_state") in (1, 2):
+                self.waypoint_motion_at = stamp
         elif method == SCOPE and self.tracking is not None:
-            self.tracking.ingest(msg["params"].get("events"), time.monotonic())
-        elif method == "session/control" and self.owned and msg.get("params", {}).get("mine") is False:
-            self.owned = False
-            raise RuntimeError("iNex 操控权已转移，请在 HMI 核对手臂状态")
-        return msg
+            self.tracking.ingest(data.get("events"), stamp)
+
+    def control_transferred(self):
+        self.owned = False
+        raise RuntimeError("iNex 操控权已转移，请在 HMI 核对手臂状态")
 
     async def enable_servo_tracking(self):
         # t_us is iNex monotonic time. Socket peers on different hosts do not
@@ -89,7 +75,7 @@ class TeachSession:
             while True:
                 await self.refresh()
                 self.motor_ready()
-                if self.state[PLAN][self.group].get("planner_state") == 4:
+                if self.topic_data(PLAN)[self.group].get("planner_state") == 4:
                     raise RuntimeError("ServoJ 规划器报告故障")
 
         reader = asyncio.create_task(monitor())
@@ -97,10 +83,10 @@ class TeachSession:
         def read_cached(now):
             if reader.done():
                 reader.result()
-            if any(now - self.received[topic] > 1 for topic in TOPICS):
+            if not self.fresh(TOPICS, now - 1):
                 raise TimeoutError("iNex 反馈更新中断")
             sample_at, measured = self.tracking.position(now)
-            return sample_at, measured, self.state[PLAN][self.group].get("plan_mode") == 4
+            return sample_at, measured, self.topic_data(PLAN)[self.group].get("plan_mode") == 4
 
         try:
             yield read_cached
@@ -112,30 +98,13 @@ class TeachSession:
 
     async def wait_for(self, topics, since=0, timeout=3):
         deadline = time.monotonic() + timeout
-        while any(t not in self.state or self.received[t] < since for t in topics):
+        while not self.fresh(topics, since):
             if time.monotonic() >= deadline:
                 raise TimeoutError("等待 iNex 新鲜状态超时")
             await self.receive(deadline - time.monotonic())
 
-    async def rpc(self, method, params):
-        self.serial += 1
-        req_id = self.serial
-        await self.socket.send_json({"jsonrpc": "2.0", "method": method, "params": params, "id": req_id})
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            msg = await self.receive(deadline - time.monotonic())
-            if msg.get("id") != req_id:
-                continue
-            if msg.get("error") is not None:
-                raise RuntimeError(f"{method}: {msg['error']}")
-            reply = msg.get("result")
-            if not isinstance(reply, dict) or any(reply.get(k, 0) != 0 for k in ("status", "reject_reason", "error_code")):
-                raise RuntimeError(f"{method}: {reply}")
-            return reply
-        raise TimeoutError(f"{method} 应答超时")
-
     def angles(self):
-        joints = parse_state({"method": JOINT, "params": self.state[JOINT]})
+        joints = parse_state({"method": JOINT, "params": self.topic_data(JOINT)})
         return [math.degrees(j["q"]) for j in joints if j["name"].startswith(self.side + "_joint_")]
 
     async def snapshot(self):
@@ -147,23 +116,20 @@ class TeachSession:
         return {"side": self.side, "joints_deg": self.angles(), "min_deg": low, "max_deg": high}
 
     def motor_ready(self):
-        sys = self.state[SYSTEM]
-        if self.state[ESTOP].get("estop_active") != 0 or sys.get("state") not in (1, 2):
+        sys = self.topic_data(SYSTEM)
+        if self.topic_data(ESTOP).get("estop_active") != 0 or sys.get("state") not in (1, 2):
             raise RuntimeError("请在原厂 HMI 确认已上电、急停已解除且无故障")
         if not (sys.get("powered_mask", 0) & (1 << (self.part - 1))):
             raise RuntimeError("所选手臂未上电")
 
     def idle(self):
         self.motor_ready()
-        if self.state[SYSTEM]["state"] != 1 or self.state[PLAN].get("global_active") != 0:
+        if self.topic_data(SYSTEM)["state"] != 1 or self.topic_data(PLAN).get("global_active") != 0:
             raise RuntimeError("请等待原厂规划器及机器人静止")
 
     async def acquire(self):
         self.idle()
-        rep = await self.rpc("session/acquire", {"name": "Motus Helios Arm Teach", "force": False})
-        if rep.get("mine") is not True:
-            raise RuntimeError("iNex 操控权已被占用")
-        self.owned = True
+        await self.acquire_lease("Motus Helios Arm Teach")
         await self.wait_for(set(TOPICS), since=time.monotonic())
         self.idle()
 
@@ -171,10 +137,7 @@ class TeachSession:
         await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": value})
 
     async def refresh(self):
-        heartbeat = await self.rpc("session/heartbeat", {})
-        if heartbeat.get("mine") is False:
-            self.owned = False
-            raise RuntimeError("iNex 操控权已转移，请在 HMI 核对手臂状态")
+        await self.renew_lease()
         await self.wait_for(set(TOPICS), since=time.monotonic(), timeout=1.5)
 
     @asynccontextmanager
@@ -226,7 +189,7 @@ class TeachSession:
         while not cancelled.is_set():
             await self.refresh()
             self.motor_ready()
-            planner = self.state[PLAN][self.group]
+            planner = self.topic_data(PLAN)[self.group]
             state = planner.get("planner_state")
             if state == 4:
                 raise RuntimeError(f"单臂轨迹规划故障 {planner.get('last_fault')}")
@@ -234,7 +197,7 @@ class TeachSession:
                 idx = planner.get("waypoint_idx")
                 if isinstance(idx, int) and 0 <= idx < len(points):
                     report(phase, waypoint=points[idx]["name"], waypoint_index=idx)
-            if state in (0, 3) and self.state[PLAN].get("global_active") == 0:
+            if state in (0, 3) and self.topic_data(PLAN).get("global_active") == 0:
                 error = max(abs(q - t) for q, t in zip(self.angles(), target))
                 seen_running = self.waypoint_motion_at >= started
                 if seen_running and error <= 0.5:
@@ -247,14 +210,14 @@ class TeachSession:
         return {"state": "cancelled"}
 
     async def halt(self):
-        await self.rpc("robot/halt", {"part": self.part, "brake_level": 0})
+        await self.request_halt()
         await self.wait_stopped()
 
     async def wait_stopped(self):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             await self.wait_for({PLAN, JOINT}, since=time.monotonic())
-            if self.state[PLAN][self.group].get("planner_state") in (0, 3):
+            if self.topic_data(PLAN)[self.group].get("planner_state") in (0, 3):
                 return
         raise TimeoutError("尚未确认规划器停止，请现场核对")
 
