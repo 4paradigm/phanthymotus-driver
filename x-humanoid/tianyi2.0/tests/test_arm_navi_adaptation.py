@@ -339,7 +339,7 @@ def test_inspire_eef_profile_and_alignment_planner():
     assert plan_r["grasp_type"] == "power"
     assert plan_r["align_and_insert"]["insert_depth_m"] == pytest.approx(0.12 + 0.0325, abs=1e-4)
     assert plan_r["align_and_insert"]["offset_tcp"][0] == -plan_l["align_and_insert"]["offset_tcp"][0]
-    assert prof["arms"]["arm_l"]["tcp_offset"][:3] == pytest.approx([0.032, 0.0, -0.068], abs=1e-4)
+    assert prof["arms"]["arm_l"]["tcp_offset"][:3] == pytest.approx([0.045, 0.0, -0.068], abs=1e-4)
 
     # Oversized object -> wide grasp + explicit warning
     wide_plan = eef_grasp_mod.plan_grasp_alignment("right", object_width_m=0.14)

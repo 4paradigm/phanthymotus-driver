@@ -53,11 +53,15 @@ FORCE_LEVELS = ("gentle", "medium", "firm")
 #   - URDF distances from `left_palm_link`: thumb base at -1.5 cm, MCP knuckles
 #     (palm grasp pocket center) at -6.55 cm, PIP at -10.3 cm, extended fingertips
 #     at -14.05 cm;
-#   - verified on Tianyi 2.0 (10.100.129.72, 2026-12-23): the previous -11.5 cm
-#     offset placed extended fingertips on the bottle front surface (+0.3 cm) while
-#     stopping the palm pocket 6.4 cm short; -6.8 cm aligns the TCP with the MCP
-#     palm pocket (+3.2 cm toward palm normal) with ~7.3 cm fingertip overhang.
-INSPIRE_GRASP_POCKET_XYZ = (0.032, 0.0, -0.068)
+#   - verified on Tianyi 2.0 (10.100.129.72, 2026-12-23):
+#       * -11.5 cm placed extended fingertips on the bottle front surface while
+#         stopping the palm pocket 6.4 cm short; -6.8 cm aligns TCP with MCP.
+#       * +3.2 cm lateral offset + 0.8 cm palm_clear (= 4.0 cm) was tighter than
+#         bottle radius (3.5 cm) + finger half-thickness (~1.0 cm) = 4.5 cm, so
+#         extended fingertips grazed and tipped the bottle during straight
+#         insertion; +4.5 cm + 1.5 cm palm_clear (= 6.0 cm) leaves ~1.5 cm clean
+#         air gap while curled Inspire fingers (~8.5 cm sweep) still wrap firmly.
+INSPIRE_GRASP_POCKET_XYZ = (0.045, 0.0, -0.068)
 LEFT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 0.0, 1.0, 0.0, 0.0)
 RIGHT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 1.0, 0.0, 0.0, 0.0)
 
@@ -65,11 +69,11 @@ INSPIRE_FINGER_LENGTH_M = 0.073
 # Estimated radial capsule radius across palm/fingers (~9 cm width, pending caliper
 # measurement; finger length is represented by the palm_link -> tcp_offset segment).
 INSPIRE_ENVELOPE_RADIUS_M = 0.045
-# 14 cm standoff leaves ~6.7 cm clear air gap in front of extended fingertips (~7.3 cm overhang)
-# so wrist reorientation during `approach` never sweeps the object before `align_and_insert`.
-INSPIRE_DEFAULT_STANDOFF_M = 0.14
-# Default insert carries palm pocket across standoff (14 cm) + ~3 cm front-surface-to-center depth.
-INSPIRE_DEFAULT_INSERT_M = 0.17
+# 16 cm standoff leaves ~8.7 cm clear air gap in front of extended fingertips (~7.3 cm overhang)
+# so wrist reorientation and transparent-object depth jitter during `approach` never brush the object.
+INSPIRE_DEFAULT_STANDOFF_M = 0.16
+# Default insert carries palm pocket across standoff (16 cm) + ~3 cm front-surface-to-center depth.
+INSPIRE_DEFAULT_INSERT_M = 0.19
 INSPIRE_DEFAULT_RETREAT_M = 0.14
 # Maximum comfortable span between opposed thumb tip and curled fingers (~11 cm).
 INSPIRE_MAX_GRASP_WIDTH_M = 0.11
@@ -316,7 +320,10 @@ def plan_grasp_alignment(
     if gtype == "pinch":
         dy_tcp = -0.012
     elif gtype in ("power", "wide"):
-        palm_clear = 0.008
+        # Extra 1.5 cm outward palm clearance during straight insertion (on top of
+        # 4.5 cm TCP lateral offset -> 6.0 cm total) so extended fingers (~1 cm
+        # half-thickness) glide past a 7 cm bottle without poking it over.
+        palm_clear = 0.015
         dx_tcp = +palm_clear if resolved_side == "left" else -palm_clear
     elif gtype == "support":
         dy_tcp = -0.025
