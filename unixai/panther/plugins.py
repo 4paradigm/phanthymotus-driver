@@ -2,8 +2,36 @@
 
 from __future__ import annotations
 
+import math
+
 from common.camera_info import build as build_camera_info
-from contracts import ARM_JOINT_FIELDS, ARM_MAX_SPEED_DEG_S, odom_interface
+from contracts import (
+    ARM_JOINT_FIELDS,
+    ARM_MAX_SPEED_DEG_S,
+    HEAD_GESTURE_ACTIONS,
+    HEAD_GESTURE_CYCLES_DEFAULT,
+    HEAD_GESTURE_CYCLES_MAX,
+    HEAD_GESTURE_CYCLES_MIN,
+    HEAD_GESTURE_NOD_DEFAULT_DEG,
+    HEAD_GESTURE_NOD_MAX_DEG,
+    HEAD_GESTURE_NOD_MIN_DEG,
+    HEAD_GESTURE_SCAN_DEFAULT_DEG,
+    HEAD_GESTURE_SCAN_HOLD_DEFAULT_S,
+    HEAD_GESTURE_SCAN_HOLD_MAX_S,
+    HEAD_GESTURE_SCAN_HOLD_MIN_S,
+    HEAD_GESTURE_SCAN_MAX_DEG,
+    HEAD_GESTURE_SCAN_MIN_DEG,
+    HEAD_GESTURE_SHAKE_DEFAULT_DEG,
+    HEAD_GESTURE_SHAKE_MAX_DEG,
+    HEAD_GESTURE_SHAKE_MIN_DEG,
+    HEAD_GESTURE_SPEED_DEFAULT,
+    HEAD_GESTURE_SPEED_RATIOS,
+    effective_head_cfg_bounds_deg,
+    head_gesture_amplitude_bounds_deg,
+    head_gesture_completion_timeout_s,
+    head_gesture_speeds_deg_s,
+    odom_interface,
+)
 from panther_media import ENCODE_TIMEOUT_S, MAX_DURATION_S
 
 
@@ -138,12 +166,18 @@ class ActuatorPlugin:
             self.device.arm({"action": "stop"})
         elif self.name == "head":
             self.device.head({"action": "stop"})
+        elif self.name == "head_gesture":
+            self.device.head_gesture({"action": "stop"})
         elif self.name == "vision_capture":
             self.device.vision_capture({"action": "stop"})
 
     def dispatch(self, action, args):
         payload = dict(args); payload["action"] = action
         return self.method(payload)
+
+    def response_sent(self, action_id):
+        if self.name == "head_gesture":
+            self.device.head_gesture_response_sent(action_id)
 
 
 class CameraPlugin:
@@ -484,14 +518,26 @@ def build_plugins(config, namespace, device):
              "info": {"params": [], "description": "Read controller and feedback readiness"}}, "waist")
         plugins.append(ActuatorPlugin(device, "lifting", "Panther lifting position control", schema, device.lifting))
     if on("head"):
+        head_limits = device.schema_joint_limits_deg() or {}
+        try:
+            raw_yaw_min, raw_yaw_max, raw_pitch_min, raw_pitch_max = effective_head_cfg_bounds_deg(
+                enabled["head"], head_limits
+            )
+        except (ValueError, TypeError, RuntimeError):
+            raw_yaw_min, raw_yaw_max, raw_pitch_min, raw_pitch_max = -90.0, 90.0, -86.0, 20.0
+        # Round inward to 0.1 deg so every advertised slider value stays inside the bundled URDF.
+        yaw_min = math.ceil(raw_yaw_min * 10.0) / 10.0
+        yaw_max = math.floor(raw_yaw_max * 10.0) / 10.0
+        pitch_min = math.ceil(raw_pitch_min * 10.0) / 10.0
+        pitch_max = math.floor(raw_pitch_max * 10.0) / 10.0
         schema = _action_schema(
             ["start", "info", "look", "home", "stop"],
-            {"yaw_deg": {"type": "number", "minimum": enabled["head"].get("yaw_min_deg", -90.0),
-                         "maximum": enabled["head"].get("yaw_max_deg", 90.0),
-                         "description": f"[{enabled['head'].get('yaw_min_deg', -90.0):g}, {enabled['head'].get('yaw_max_deg', 90.0):g}] deg; +left, -right"},
-             "pitch_deg": {"type": "number", "minimum": enabled["head"].get("pitch_min_deg", -86.0),
-                           "maximum": enabled["head"].get("pitch_max_deg", 20.0),
-                           "description": f"[{enabled['head'].get('pitch_min_deg', -86.0):g}, {enabled['head'].get('pitch_max_deg', 20.0):g}] deg; +down, -up"},
+            {"yaw_deg": {"type": "number", "minimum": yaw_min,
+                         "maximum": yaw_max,
+                         "description": f"[{yaw_min:g}, {yaw_max:g}] deg; +left, -right"},
+             "pitch_deg": {"type": "number", "minimum": pitch_min,
+                           "maximum": pitch_max,
+                           "description": f"[{pitch_min:g}, {pitch_max:g}] deg; +down, -up"},
              "speed": {"type": "string", "enum": ["low", "high"], "default": "high",
                        "description": f"low={enabled['head'].get('low_speed_deg_s', 10.0):g} deg/s; high={enabled['head'].get('high_speed_deg_s', 20.0):g} deg/s"}},
             {"look": {"params": ["yaw_deg", "pitch_deg", "speed"], "description": "Move smoothly to a pan/tilt target"},
@@ -502,5 +548,111 @@ def build_plugins(config, namespace, device):
             {"actions": ["look", "home"], "timeout": 30}, True,
         )
         plugins.append(ActuatorPlugin(device, "head", "Panther head pan/tilt control using live URDF limits", schema, device.head))
+    if on("head_gesture") and not on("head"):
+        print(
+            "[head_gesture] plugins.head is disabled; skipping head_gesture registration",
+            flush=True,
+        )
+    if on("head") and on("head_gesture"):
+        head_cfg = {**enabled.get("head", {}), **enabled.get("head_gesture", {})}
+        head_limits = device.schema_joint_limits_deg() or {}
+        try:
+            bounds = head_gesture_amplitude_bounds_deg(head_cfg, head_limits)
+            speeds = head_gesture_speeds_deg_s(head_cfg)
+            timeout_s = head_gesture_completion_timeout_s(head_cfg, head_limits)
+        except (ValueError, TypeError, RuntimeError) as exc:
+            # Fall back to safe static hints so a misconfigured head block never
+            # prevents the rest of the bundle from registering; dispatch still
+            # validates config, bundled URDF, and live URDF strictly.
+            print(
+                f"[head_gesture] invalid head config ({exc}); using fallback schema hints",
+                flush=True,
+            )
+            bounds = {
+                "nod": (HEAD_GESTURE_NOD_MIN_DEG, HEAD_GESTURE_NOD_MAX_DEG, HEAD_GESTURE_NOD_DEFAULT_DEG),
+                "shake": (HEAD_GESTURE_SHAKE_MIN_DEG, HEAD_GESTURE_SHAKE_MAX_DEG, HEAD_GESTURE_SHAKE_DEFAULT_DEG),
+                "scan": (HEAD_GESTURE_SCAN_MIN_DEG, HEAD_GESTURE_SCAN_MAX_DEG, HEAD_GESTURE_SCAN_DEFAULT_DEG),
+            }
+            speeds = head_gesture_speeds_deg_s({})
+            timeout_s = 120
+        nod_min, nod_max, nod_default = bounds["nod"]
+        shake_min, shake_max, shake_default = bounds["shake"]
+        scan_min, scan_max, scan_default = bounds["scan"]
+        speed_label = (
+            f"low=0.3x ({speeds['low']:g} deg/s), "
+            f"medium=0.6x ({speeds['medium']:g} deg/s), "
+            f"high=1.0x ({speeds['high']:g} deg/s)"
+        )
+        schema = _action_schema(
+            ["start", "info", "nod", "shake", "scan", "reset", "cancel", "stop"],
+            {
+                "cycles": {
+                    "type": "integer",
+                    "minimum": HEAD_GESTURE_CYCLES_MIN,
+                    "maximum": HEAD_GESTURE_CYCLES_MAX,
+                    "default": HEAD_GESTURE_CYCLES_DEFAULT,
+                    "description": f"[{HEAD_GESTURE_CYCLES_MIN}, {HEAD_GESTURE_CYCLES_MAX}] gesture repetitions (default {HEAD_GESTURE_CYCLES_DEFAULT})",
+                },
+                "nod_amplitude_deg": {
+                    "type": "number",
+                    "minimum": nod_min,
+                    "maximum": nod_max,
+                    "default": nod_default,
+                    "description": f"[{nod_min:g}, {nod_max:g}] deg; downward nod pitch amplitude (default {nod_default:g} deg)",
+                },
+                "shake_amplitude_deg": {
+                    "type": "number",
+                    "minimum": shake_min,
+                    "maximum": shake_max,
+                    "default": shake_default,
+                    "description": f"[{shake_min:g}, {shake_max:g}] deg; left/right shake yaw amplitude (default {shake_default:g} deg)",
+                },
+                "scan_amplitude_deg": {
+                    "type": "number",
+                    "minimum": scan_min,
+                    "maximum": scan_max,
+                    "default": scan_default,
+                    "description": f"[{scan_min:g}, {scan_max:g}] deg; left/right scan yaw amplitude (default {scan_default:g} deg)",
+                },
+                "scan_hold_s": {
+                    "type": "number",
+                    "minimum": HEAD_GESTURE_SCAN_HOLD_MIN_S,
+                    "maximum": HEAD_GESTURE_SCAN_HOLD_MAX_S,
+                    "default": HEAD_GESTURE_SCAN_HOLD_DEFAULT_S,
+                    "description": f"[{HEAD_GESTURE_SCAN_HOLD_MIN_S:g}, {HEAD_GESTURE_SCAN_HOLD_MAX_S:g}] s; pause on each side during scan (default {HEAD_GESTURE_SCAN_HOLD_DEFAULT_S:g} s)",
+                },
+                "speed": {
+                    "type": "string",
+                    "title": f"Speed (low=0.3/{speeds['low']:g}, medium=0.6/{speeds['medium']:g}, high=1.0/{speeds['high']:g} deg/s; default {HEAD_GESTURE_SPEED_DEFAULT})",
+                    "enum": list(HEAD_GESTURE_SPEED_RATIOS),
+                    "default": HEAD_GESTURE_SPEED_DEFAULT,
+                    "description": f"{speed_label}; default {HEAD_GESTURE_SPEED_DEFAULT}",
+                },
+            },
+            {
+                "nod": {"params": ["cycles", "nod_amplitude_deg", "speed"],
+                        "description": f"Nod the head down and back smoothly (defaults: cycles={HEAD_GESTURE_CYCLES_DEFAULT}, amplitude={nod_default:g} deg, speed={HEAD_GESTURE_SPEED_DEFAULT})"},
+                "shake": {"params": ["cycles", "shake_amplitude_deg", "speed"],
+                          "description": f"Shake the head left and right, then return home (defaults: cycles={HEAD_GESTURE_CYCLES_DEFAULT}, amplitude={shake_default:g} deg, speed={HEAD_GESTURE_SPEED_DEFAULT})"},
+                "scan": {"params": ["cycles", "scan_amplitude_deg", "scan_hold_s", "speed"],
+                         "description": f"Look left and right with pauses, then return home (defaults: cycles={HEAD_GESTURE_CYCLES_DEFAULT}, amplitude={scan_default:g} deg, hold={HEAD_GESTURE_SCAN_HOLD_DEFAULT_S:g} s, speed={HEAD_GESTURE_SPEED_DEFAULT})"},
+                "reset": {"params": [],
+                          "description": f"Return the head to its home pose at low speed (0.3x = {speeds['low']:g} deg/s)"},
+                "cancel": {"params": [], "description": "Stop and cancel the active head gesture immediately"},
+                "stop": {"params": [], "description": "Cancel the active head gesture"},
+                "start": {"params": [], "description": "Check controller and feedback readiness"},
+                "info": {"params": [], "description": "Read controller and feedback readiness"},
+            },
+            "head",
+            {"actions": list(HEAD_GESTURE_ACTIONS), "timeout": timeout_s},
+            True,
+        )
+        plugins.append(ActuatorPlugin(
+            device,
+            "head_gesture",
+            "Panther semantic head gestures (nod, shake, scan, reset) using live URDF limits",
+            schema,
+            device.head_gesture,
+        ))
     return plugins
 

@@ -151,6 +151,10 @@ plugins:
     publish_rate_hz: 20.0
     # Runtime-verified channel order: yaw -> joint_head0, pitch -> joint_head1.
     home_pose_deg: {yaw_deg: 0.0, pitch_deg: 0.0}
+  # Semantic head gestures verified on Panther hardware (2026-12-21,
+  # VALIDATION.md); shake/scan bounds derive from bundled + live URDF limits.
+  head_gesture:
+    enabled: true
 
   arm_servo:
     enabled: true

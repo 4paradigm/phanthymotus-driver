@@ -16,7 +16,7 @@ required for discovery.
 
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
-- Actuators: `base_drive`, `base_servo`, `arm_control`, `arm_servo`, `gripper`, `lifting`, and `head`.
+- Actuators: `base_drive`, `base_servo`, `arm_control`, `arm_servo`, `gripper`, `lifting`, `head`, and `head_gesture`.
 - Teleoperation: `teleop_control` for PICO dual-arm control and trajectory teaching.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
@@ -472,7 +472,50 @@ Motion-card angles are exposed in degrees. The ROS messages and live URDF still
 use radians, so conversion happens only at the robot boundary. The head mapping
 follows physical-robot testing rather than the vendor URDF axis labels:
 `yaw_deg` controls the first head channel (`joint_head0`) and `pitch_deg`
-controls the second (`joint_head1`).
+controls the second (`joint_head1`). Both `head` and `head_gesture` serialize
+stopping the previous head worker, waiting for it to exit, and starting the
+replacement under `_head_arb_lock` after input/limit validation; if a prior head
+worker has not finished stopping within the join timeout, the new command is
+rejected with `previous head motion is still stopping; call stop and retry`
+rather than launching a second concurrent trajectory publisher.
+
+`head_gesture` builds semantic 2-DOF head gestures (`nod`, `shake`, `scan`, and
+`reset`, with `reset` enforced low-speed only) on top of the same verified head
+controller and shared `head` resource gate as `head`. It is enabled by default
+(`plugins.head_gesture.enabled: true` in `config.yaml`) following hardware
+verification on Beijing 3F UniX AI Panther Pro (`10.100.129.74`, recorded in
+`VALIDATION.md`, 2026-12-21). Both `head` and `head_gesture` intersect
+configured head bounds, the bundled vendor URDF (`resource/panther.urdf`), and
+live `/robot_description` limits before motion begins; segments use cosine
+easing scaled so peak velocity stays at or below the selected speed tier
+(`low=0.3x`, `medium=0.6x`, `high=1.0x` of configured `high_speed_deg_s`, i.e.
+`6 / 12 / 20 deg/s` on shipped config, with `reset` always running at `low`),
+and `/joint_states` freshness plus
+controller active state are re-checked during execution (controller cache
+freshness allows `3.5 s` — >2 cycles of the `1.0 s` poll timer — and fails
+closed on stale/missing/inactive state). Schema amplitude bounds and defaults
+are derived via `device.schema_joint_limits_deg()` inside the verified Panther
+envelope (`joint_head0` `[-0.349, 1.482] rad` / `[-20.0, 84.9] deg`, live
+`[-19.94, 85.94] deg`): `nod` `[5, 20]°` (default `12°`), `shake` and `scan`
+`[5, 15]°` (default `15°`), and `scan_hold_s` `[0.2, 1.0] s` (default `0.8 s`).
+Every field description and the `speed` title show the active defaults directly
+on the card, and `cancel` exposes a visible stop action in the canvas dropdown.
+Only `head_gesture` rejects an out-of-limit starting pose (`head home` remains
+the recovery path). `x-completion.timeout` is derived from the configured
+worst-case duration (with the shipped config and bundled URDF, `72.0 s` for
+`cycles: 3` at `low` speed) plus a conservative 15 s delivery buffer (`87 s`
+total; only the 5 s HTTP response barrier is on the critical path;
+`_notify_completion` retries run in a detached thread), and ACP completion
+waits behind `CompletionGate` until the MCP HTTP response carrying the
+driver-minted `action_id` is written. Calling `cancel` / `stop` (or starting a
+new `head` / `head_gesture` motion) cancels any in-flight gesture cleanly; a
+runtime freshness or controller abort ends the gesture with `status="error"`
+and leaves `head_forward_position_controller` holding its last commanded
+setpoint rather than returning home. The `head` card's schema bounds likewise
+reflect `config ∩ bundled URDF` (rounded inward to `0.1°`, so `yaw_deg`
+advertises `[-19.9, 84.9]°` instead of `[-90, 90]°`).
+Offline unit tests cover bundled URDF validation, limit intersection, planning,
+arbitration, runtime aborts, response ordering, hold timing, and cancellation.
 
 `arm_control move` exposes one eight-axis pose. `side=left` and `side=right`
 apply it directly to one arm; `side=both` mirrors it across the sagittal plane
