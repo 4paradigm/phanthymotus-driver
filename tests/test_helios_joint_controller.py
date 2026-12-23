@@ -229,12 +229,13 @@ def test_post_load_readiness_failure_cancels_only_the_unstarted_queue():
     asyncio.run(check())
 
 
-def test_unknown_halt_acknowledgement_does_not_cancel_or_claim_stop():
+@pytest.mark.parametrize("reply", [{"unexpected": True}, {"motion_mode": 0, "motion_active": 0}])
+def test_halt_without_explicit_acknowledgement_does_not_cancel_or_claim_joint_stop(reply):
     async def check():
         adapter, ws = session("left")
         task = await adapter.move((10,) * 7, 10)
-        ws.halt_reply = {"unexpected": True}
-        with pytest.raises(RuntimeError, match=r"halt did not acknowledge success \(result fields: unexpected\)"):
+        ws.halt_reply = reply
+        with pytest.raises(RuntimeError, match="halt did not acknowledge success"):
             await adapter.stop()
         assert adapter.task == task
         assert ws.sent[-1][0] == "robot/halt"
