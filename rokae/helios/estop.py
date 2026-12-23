@@ -58,10 +58,14 @@ def parse_power(message):
 
 
 def parse_uptime(message):
-    if not isinstance(message, dict) or message.get("id") != UPTIME_REQUEST_ID:
+    if not isinstance(message, dict) or "id" not in message:
+        return None
+    if type(message["id"]) is not int:
+        raise ValueError("invalid iNex uptime reply id")
+    if message["id"] != UPTIME_REQUEST_ID:
         return None
     result = message.get("result")
-    uptime = result.get("system_uptime_s", result.get("uptime_s")) if isinstance(result, dict) else None
+    uptime = result.get("system_uptime_s") if isinstance(result, dict) else None
     if type(uptime) is not int or uptime < 0:
         raise ValueError("invalid iNex system uptime")
     return uptime

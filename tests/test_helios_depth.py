@@ -99,10 +99,9 @@ def test_helios_compose_can_disable_arm_motion_without_host_artifacts(tmp_path, 
     del base_without_logging["services"]["rokae-helios"]["logging"]
     disabled = resolve(yaml.safe_dump(base_without_logging), "-f", str(deploy / "compose.no-arm-motion.yml"))
     assert disabled["environment"]["HELIOS_JOINT_MOVE_ENABLED"] == "0"
-    # Only the three arm-specific binds are removed. Persistent data stays mounted.
-    retained = {mount["target"]: mount["source"] for mount in disabled["volumes"]}
-    assert retained == {target: source for target, source in default_sources.items()
-                        if target not in artifact_targets.values()}
+    assert {mount["target"] for mount in disabled["volumes"]} == {
+        "/dev", "/run/udev", "/opt/phanthy-motus/dds-local.xml",
+    }
     assert set(expected_sources.values()).isdisjoint(mount["source"] for mount in disabled["volumes"])
     assert defaults["environment"]["AGENT_CORE_URL"] == "https://127.0.0.1:15678"
     # `check_hostname` is off for Core's SAN-less certificate, so the callback

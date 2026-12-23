@@ -118,10 +118,14 @@ class HeliosJoints:
                 publisher.publish(msg)
 
     def _configure_state_url(self, value):
+        if value is None:
+            return
         if not isinstance(value, str):
             raise ValueError("state_url must be a string")
         value = value.strip()
-        url = validate_url(self._default_url if value in ("", "default") else value)
+        if not value:
+            return
+        url = validate_url(self._default_url if value == "default" else value)
         if url == self.client.url:
             return
         replacement = self._new_client(url)

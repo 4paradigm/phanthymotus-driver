@@ -27,6 +27,26 @@ def test_estop_source_and_power_flags():
                             "params": {"powered_mask": mask}}) is powered
 
 
+def test_recorded_inex_replies(monkeypatch):
+    # Read-only captures in VALIDATION.md. The probe used integer request ID 17.
+    assert parse_estop({"jsonrpc": "2.0", "method": "safety/estop_status", "params": {
+        "estop_active": 0, "phase": 0, "source_mask": 0,
+    }}) == {"estop_active": False, "is_estop": False, "is_remote_estop": False}
+    monkeypatch.setattr(estop, "UPTIME_REQUEST_ID", 17)
+    assert estop.parse_uptime({"id": 17, "jsonrpc": "2.0", "result": {"system_uptime_s": 21168}}) == 21168
+
+
+def test_uptime_rejects_unobserved_fields_and_id_types():
+    for result in ({"uptime_s": 30}, {"system_uptime_s": True}, {"system_uptime_s": -1}):
+        with pytest.raises(ValueError, match="uptime"):
+            estop.parse_uptime({"id": 1, "result": result})
+    for invalid_id in ("1", True, 1.0):
+        with pytest.raises(ValueError, match="id"):
+            estop.parse_uptime({"id": invalid_id, "result": {"system_uptime_s": 30}})
+    assert estop.parse_uptime({"id": 2, "result": {"system_uptime_s": 30}}) is None
+    assert estop.parse_uptime({"method": "session/hello"}) is None
+
+
 def test_estop_publishes_changed_state_before_periodic_refresh(monkeypatch):
     now = 10.0
     monkeypatch.setattr(estop, "time", SimpleNamespace(monotonic=lambda: now))
@@ -204,7 +224,9 @@ def test_estop_shared_state_url_switches_all_sources(monkeypatch, use_env_overri
             assert joints.client.url == joints.scope_client.url == alternate
             await expect_source("alternate", "primary", True, 220)
             active = connections["alternate"].copy()
-            await dispatch("config", tool_name="joints", state_url=alternate)
+            for saved in (None, "", alternate):
+                await dispatch("config", tool_name="joints", state_url=saved)
+                assert joints.client.url == joints.scope_client.url == alternate
             await dispatch("config")
             assert connections["alternate"] == active
 

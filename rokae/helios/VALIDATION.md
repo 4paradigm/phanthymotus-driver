@@ -10,6 +10,37 @@
 
 这些结果仅说明调试实现的数据链路可用，不代表当前时刻所有卡片都在线，也不是 bot 构建镜像的验收。历史机器日志、画布布局和操作记录保存在开发工作区，不随 Driver 镜像发布。
 
+## estop
+
+### Helios-2.1 实机只读记录
+
+以下报文直接采自机载 iNex，采集时间早于下方 Driver 镜像复测。
+
+2026-11-27 收到的急停通知。2026-11-30 再次订阅时收到 40 帧，留存的样本同样为零掩码。
+
+```json
+{"jsonrpc": "2.0", "method": "safety/estop_status", "params": {"estop_active": 0, "phase": 0, "source_mask": 0}}
+```
+
+2026-11-30 查询控制服务运行时间。探针使用整数 ID 17，回复原样返回该 ID。Driver 使用整数 ID 1，仅匹配本次请求的 ID。
+
+```jsonl
+{"jsonrpc": "2.0", "id": 17, "method": "system/uptime", "params": {}}
+{"id": 17, "jsonrpc": "2.0", "result": {"system_uptime_s": 21168}}
+```
+
+2026-12-01 在同机临时 Core 和 ARM64 Driver 上复测 [`release.261130.1256eb4`（提交 `1256eb4`）](https://github.com/4paradigm/phanthymotus-driver/pull/642#issuecomment-7274000106)。对照 iNex 的 `source_mask=0`、`powered_mask=0`，卡片返回如下。随后监控流的 `work_time` 增至 1117 秒。卡片停止后清空数据，重启后恢复，切换地址后 3 条连接均迁移并可切回。
+
+```json
+{"is_estop": false, "is_power_on": false, "is_remote_estop": false, "state": "online", "work_time": 1115}
+```
+
+### 来源位依据与验证边界
+
+在机载 iNex 1.0.9 的 `safety_component::on_update` 和 `EstopDetector::build_source_mask` 中核对了输入与掩码的对应关系。软件急停请求对应位 0（`0x01`），硬件状态字的位 12 和位 11 分别对应来源位 1（`0x02`）和位 2（`0x04`）。整体急停以 `estop_active` 为准。
+
+留存的实机报文只能验证未触发状态。非零掩码用例是合成测试，仍需将带有已知来源的非零原始通知与同一时刻的卡片输出逐项对照，并记录镜像和提交。上述历史复测不覆盖后续提交。
+
 ## 手臂控制真机验证
 
 截至 2026-12-10，现场测试人员已确认珞石 Helios-2.1 的 `arm_control` 通过真机画布验证。标准部署默认启用原生 iNex 运动通道。
