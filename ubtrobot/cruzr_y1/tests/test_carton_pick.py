@@ -17,8 +17,9 @@ from carton_pick import CartonPickPlugin
 NEAR = sim.World.FRONT_OFFSET_M
 
 
-def build(box=(NEAR + 0.80, 0.0), config=None):
-    world = sim.World(box[0], box[1], 0.51, 0.22)
+def build(box=(NEAR + 0.80, 0.0), config=None, size=(0.51, 0.22, None)):
+    """The card against a simulated robot. `size` is the box's width, height and depth."""
+    world = sim.World(box[0], box[1], size[0], size[1], size[2])
     base, arm, lift = sim.SimBase(world), sim.SimArm(world), sim.SimLift(world)
     worker = sim.SimWorker()
     settings = {'robot': dict(sim.ROBOT), 'camera': dict(sim.CAMERA_POSE), 'camera_trusted': True,
@@ -71,18 +72,43 @@ class CartonPickTests(unittest.TestCase):
         self.assertEqual('box_width_unreasonable', result['result']['error'])
         self.assertEqual([], base.moves)
 
-    def test_a_box_of_another_depth_is_left_alone(self):
-        # The height is worked out from the depth the card is told, 0.51 m.
-        # A box 0.40 m wide is 0.40 m deep here, and reads 11 cm high: wrong,
-        # so it must not be grasped. Its width gives it away.
+    def test_a_box_of_another_size_is_left_alone(self):
+        # The card is told the boxes are 0.51 m wide and 0.51 m deep, and works
+        # the height out from the depth. A box of another width is another
+        # kind of box, and its width, which the picture shows, gives it away.
         for width in (0.40, 0.60):
             with self.subTest(width=width):
-                plugin, world, base, arm, lift, worker = build()
-                world.box['width'] = width
+                plugin, world, base, arm, lift, worker = build(size=(width, 0.22, width))
                 result = self.run_action(plugin, 'pick')
                 self.assertEqual(('error', 'box_width_unreasonable'), (result['status'], result['result']['error']))
                 self.assertEqual([], base.moves)
                 self.assertEqual(0, arm.moves)
+
+    def test_a_box_that_is_not_as_deep_as_it_is_wide_is_grasped_when_told(self):
+        # The box on the robot: 47 cm wide, 35 cm deep, 29 cm high. The card
+        # has to be told all three, since a picture shows the width alone.
+        plugin, world, base, arm, lift, worker = build(size=(0.47, 0.29, 0.35),
+                                                       config={'box_width_m': 0.47, 'box_depth_m': 0.35, 'box_height_m': 0.29})
+        result = self.run_action(plugin, 'pick')
+        self.assertEqual(('completed', 'holding'), (result['status'], result['result']['result']), result)
+        self.assertTrue(world.held)
+        self.assertAlmostEqual(47, result['result']['box']['width_cm'], delta=1)
+        self.assertAlmostEqual(29, result['result']['box']['height_cm'], delta=2)
+
+    def test_a_box_less_deep_than_the_card_assumes_is_left_standing(self):
+        # The card is told boxes are 51 cm wide, 51 cm deep and 22 cm high; the
+        # box in front of it is 47 cm wide, 35 cm deep and 29 cm high. Read as
+        # 51 cm deep it comes out 51 cm wide, which passes, but 10 cm high
+        # instead of 29. Were only the width looked at, the robot would walk
+        # up, lower itself and put its arms round the box at a height fit for
+        # a box a third as high. The height is what gives the box away, and
+        # the robot must not move at all.
+        plugin, world, base, arm, lift, worker = build(size=(0.47, 0.29, 0.35))
+        result = self.run_action(plugin, 'pick')
+        self.assertEqual(('error', 'box_height_unreasonable'), (result['status'], result['result']['error']))
+        self.assertEqual([], base.moves)
+        self.assertEqual(0, arm.moves)
+        self.assertEqual([], lift.calls)
 
     def test_a_box_too_close_to_be_seen_whole_is_left_alone(self):
         # 40 cm from the front edge: the bottom of the picture cuts the box

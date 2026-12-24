@@ -41,7 +41,8 @@ ROBOT_DIMENSIONS = ('grasp_distance_cm', 'align_distance_cm', 'forward_scale', '
 # How the head camera is mounted: its height above the floor, how far it looks
 # down, and how far behind the robot's front edge it sits. Measured on
 # 2026-12-23 from a board lying on the floor at a measured distance.
-DEFAULT_CAMERA = {'height_m': 1.581, 'pitch_down_deg': 40.8, 'yaw_deg': 0.4, 'front_offset_m': 0.19}
+DEFAULT_CAMERA = {'height_m': 1.581, 'pitch_down_deg': 40.8, 'yaw_deg': 0.4, 'front_offset_m': 0.19,
+                  'distance_correction_m': 0.035}
 JOINT_TOLERANCE_DEG = 0.3
 STEP_MARGIN_DEG = 2.0
 MAX_STEPS_PER_TARGET = 12
@@ -49,13 +50,13 @@ APPROACH_ABOVE_M = 0.10
 # Limits that keep a single mistake small, whatever the camera or the planner says.
 MAX_STEP_FORWARD_M = 0.20
 MAX_STEP_SIDEWAYS_M = 0.30
-BOX_HEIGHT_CM = (8.0, 60.0)
 # A box is only taken whole from the picture when its bottom is in view, which
 # it is from the align distance onwards; below that the picture cuts it off.
 BOX_DISTANCE_CM = (45.0, 150.0)
-# How far the measured width of a box may differ from its depth, which is
-# what the card is told and what it works the height out from.
+# How far the width and the height of a box may differ from those of the box
+# the card is told about, which is what decides whether a box is that kind.
 BOX_WIDTH_TOLERANCE_CM = 4.0
+BOX_HEIGHT_TOLERANCE_CM = 5.0
 WRIST_X_M = (0.25, 0.85)
 WRIST_Y_M = 0.60
 WRIST_Z_M = (0.02, 1.30)
@@ -160,10 +161,16 @@ class CartonPickPlugin:
         # still does not grasp until what it measures has been compared with
         # a rule on the robot itself, box by box.
         self.camera_trusted = config.get('camera_trusted') is True
-        # How deep the boxes are that the robot may pick, front to back. A
-        # box seen from above shows its top as well as its front, and the
-        # depth is what tells the height of it from the picture.
+        # The boxes the robot may pick, front to back and across. A box seen
+        # from above shows its top as well as its front, and the depth is
+        # what tells the height of it from the picture, which the picture
+        # cannot: it is told. The width is measured in the picture, and has
+        # to agree with what is told, or the box is another kind and is left
+        # alone. Where only the depth is told, the boxes are taken to be as
+        # wide as they are deep.
         self.box_depth_m = float(config.get('box_depth_m', 0.51))
+        self.box_width_m = float(config.get('box_width_m', self.box_depth_m))
+        self.box_height_m = float(config.get('box_height_m', 0.22))
         self.max_moves = int(config.get('max_align_moves', 8))
         self.retry_cm = [float(v) for v in config.get('retry_distances_cm', [30, 40])]
         self.lift_m = float(config.get('lift_position_m', -0.32))
@@ -466,13 +473,20 @@ class CartonPickPlugin:
         measured = self.eye.measure_box(box['bbox'], self.box_depth_m)
         self._check(measured is not None, 'box_not_on_the_floor')
         geometry = box_geometry(measured)
-        # A misdetection must not turn into a wild motion: only a box of a
-        # plausible size, within reach, is ever approached. The height is
-        # worked out from the depth the card is told, so a box of another
-        # depth reads wrong and is left alone: its width has to agree.
-        depth_cm = self.box_depth_m * 100.0
-        self._check(abs(geometry['width_cm'] - depth_cm) <= BOX_WIDTH_TOLERANCE_CM, 'box_width_unreasonable')
-        self._check(BOX_HEIGHT_CM[0] <= geometry['height_cm'] <= BOX_HEIGHT_CM[1], 'box_height_unreasonable')
+        # A misdetection must not turn into a wild motion: only a box of the
+        # kind the card is told about, within reach, is ever approached.
+        #
+        # Three things are checked, and all three are needed. The width is
+        # read in the picture, and says whether this is the box that is
+        # expected. The height is worked out from the depth the card is
+        # told, since a picture does not show depth; so a box that is less
+        # deep than the card assumes reads too low, by more than its width
+        # differs, and the height is what gives it away. A box 47 cm wide
+        # and 35 cm deep, taken for one 51 cm wide and deep, reads 51 cm
+        # wide but 10 cm high instead of 29: wide enough to pass, and far
+        # too low to grasp.
+        self._check(abs(geometry['width_cm'] - self.box_width_m * 100.0) <= BOX_WIDTH_TOLERANCE_CM, 'box_width_unreasonable')
+        self._check(abs(geometry['height_cm'] - self.box_height_m * 100.0) <= BOX_HEIGHT_TOLERANCE_CM, 'box_height_unreasonable')
         self._check(BOX_DISTANCE_CM[0] <= geometry['distance_cm'] <= BOX_DISTANCE_CM[1], 'box_distance_unreasonable')
         return geometry
 

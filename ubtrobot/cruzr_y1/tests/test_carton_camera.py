@@ -78,6 +78,25 @@ class CameraTests(unittest.TestCase):
         # the camera looks down more steeply than half its field of view.
         self.assertGreater(CAMERA.measure_box([100, 62, 200, 63], 0.5)['distance_m'], 5.0)
 
+    def test_boxes_read_as_far_as_a_rule_puts_them_with_the_correction(self):
+        # On the robot, a box 47 cm wide, 35 cm deep and 29 cm high was put at
+        # three distances from the front edge and measured with a rule. These
+        # are the rectangles the detector gave for it, and, without the
+        # correction, how far it read each time.
+        on_robot = Camera(1.581, 40.8, 0.4, 0.19)
+        corrected = Camera(1.581, 40.8, 0.4, 0.19, distance_correction_m=0.035)
+        for rule, rectangle, read in ((0.63, [287.8, 287.9, 400.2, 386.6], 0.593),
+                                      (0.76, [282.2, 267.0, 386.5, 359.2], 0.734),
+                                      (0.94, [289.0, 246.9, 386.2, 331.6], 0.896)):
+            with self.subTest(rule=rule):
+                self.assertAlmostEqual(read, on_robot.measure_box(rectangle, 0.35)['distance_m'], delta=0.002)
+                after = corrected.measure_box(rectangle, 0.35)['distance_m']
+                self.assertAlmostEqual(rule, after, delta=0.012)
+        # The correction moves the sideways offset and the size of a box not at all.
+        plain, fixed = on_robot.measure_box([287.8, 287.9, 400.2, 386.6], 0.35), corrected.measure_box([287.8, 287.9, 400.2, 386.6], 0.35)
+        for key in ('offset_m', 'width_m', 'height_m'):
+            self.assertAlmostEqual(plain[key], fixed[key], places=9)
+
 
 if __name__ == '__main__':
     unittest.main()

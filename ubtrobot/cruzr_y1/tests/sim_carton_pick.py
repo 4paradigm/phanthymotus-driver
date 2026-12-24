@@ -48,12 +48,15 @@ class World:
 
     `box_x` is measured from the robot's base to the near face of the box;
     `box_y` is the sideways offset of the box's centre, positive to the left.
+    `width` is across the box, from the robot's point of view, and `depth`
+    from its near face to its far face; a box is as deep as it is wide unless
+    told otherwise.
     """
 
     FRONT_OFFSET_M = 0.275   # half of the robot's 550 mm length
 
-    def __init__(self, box_x, box_y, width, height):
-        self.box = {'x': box_x, 'y': box_y, 'width': width, 'height': height}
+    def __init__(self, box_x, box_y, width, height, depth=None):
+        self.box = {'x': box_x, 'y': box_y, 'width': width, 'height': height, 'depth': width if depth is None else depth}
         self.base = [0.0, 0.0]
         self.camera = Camera(**CAMERA_POSE)
         self.lift = 0.0
@@ -73,11 +76,16 @@ class World:
         in, the bottom of the picture cuts the box off. The camera is fixed
         to the robot, so it moves with the base; a box that is held rises
         with the torso.
+
+        The camera here is an ideal one: the rectangle ends exactly where the
+        box meets the floor. On the robot the detector's rectangle runs a few
+        rows below that, which is what the card's distance correction makes
+        up for, and which this simulation knows nothing of.
         """
         box, base = self.box, self.base
         rise = 0.22 if self.held else 0.0
         corners = []
-        for x in (box['x'], box['x'] + box['width']):
+        for x in (box['x'], box['x'] + box['depth']):
             for y in (box['y'] - box['width'] / 2, box['y'] + box['width'] / 2):
                 for z in (0.0, box['height']):
                     # The camera sits behind the robot's front edge, so the
@@ -276,7 +284,7 @@ def _scene(row, case):
     """One run drawn from above and from the side, in metres."""
     box, trace = row['box'], row['trace']
     scale, margin = 260.0, 20   # pixels per metre
-    xs = [0.0, box['x'] + box['width'] / 2] + [p[0] for kind, *rest in trace if kind == 'base' for p in rest[:1]]
+    xs = [0.0, box['x'] + box['depth'] / 2] + [p[0] for kind, *rest in trace if kind == 'base' for p in rest[:1]]
     width_px = int(margin * 2 + 1.6 * scale)
     height_px = int(margin * 2 + 1.3 * scale)
     def top(x, y):
@@ -299,7 +307,7 @@ def _scene(row, case):
         parts.append('<polyline points="%s" fill="none" stroke="#c9822b" stroke-width="2"/>' % points)
     # the box on the floor
     bx0, by0 = top(box['x'], box['y'] + box['width'] / 2)
-    bx1, by1 = top(box['x'] + box['width'], box['y'] - box['width'] / 2)
+    bx1, by1 = top(box['x'] + box['depth'], box['y'] - box['width'] / 2)
     parts.append('<rect x="%.0f" y="%.0f" width="%.0f" height="%.0f" fill="#f0dcb5" stroke="#a97c2b"/>' % (bx0, by0, bx1 - bx0, by1 - by0))
     # both arms, at the grasp (or at the last target reached)
     wrists = [rest for kind, *rest in trace if kind == 'wrist']

@@ -18,7 +18,8 @@ PAD_TOP = 60
 
 
 class Camera:
-    def __init__(self, height_m, pitch_down_deg, yaw_deg=0.0, front_offset_m=0.0, sideways_offset_m=0.0):
+    def __init__(self, height_m, pitch_down_deg, yaw_deg=0.0, front_offset_m=0.0, sideways_offset_m=0.0,
+                 distance_correction_m=0.0):
         self.height = float(height_m)
         self.pitch = math.radians(float(pitch_down_deg))
         self.yaw = math.radians(float(yaw_deg))
@@ -26,6 +27,14 @@ class Camera:
         # and to the side of the robot's centre line (positive to the left).
         self.front_offset = float(front_offset_m)
         self.sideways_offset = float(sideways_offset_m)
+        # How much further away boxes are than where the bottom edge of their
+        # rectangle puts them. The detector draws its rectangle round what it
+        # takes to be the box, and its bottom edge falls a few rows below the
+        # edge where the box meets the floor, taking in a little of the floor.
+        # A lower row is a nearer point, so boxes read as nearer than they
+        # are, by about the same amount at every distance. Measured on the
+        # robot with a rule: add it, as a positive distance.
+        self.distance_correction = float(distance_correction_m)
 
     def undistort(self, u, v):
         """Pixel to undistorted pixel, undoing the lens distortion."""
@@ -99,7 +108,7 @@ class Camera:
         # looks wider: read the width at its distance.
         near_top_z = self.range(centre, bottom) - height * math.sin(self.pitch)
         width = (right - left) * near_top_z / FX
-        return {'distance_m': ahead - self.front_offset,
+        return {'distance_m': ahead - self.front_offset + self.distance_correction,
                 'offset_m': -(sideways + self.sideways_offset),
                 'width_m': width,
                 'height_m': height}

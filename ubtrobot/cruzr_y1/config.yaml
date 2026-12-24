@@ -83,9 +83,22 @@ plugins:
       pitch_down_deg: 40.8
       yaw_deg: 0.4
       front_offset_m: 0.19
+      # Boxes read 2.6 to 4.4 cm nearer than a rule puts them, because the
+      # bottom of the detector's rectangle falls a few rows below the edge
+      # where a box meets the floor. Measured the same day at 63, 76 and
+      # 94 cm, with a box 47 cm wide, 35 cm deep and 29 cm high; the mean
+      # of the three is added.
+      distance_correction_m: 0.035
     camera_trusted: false
-    # Depth, front to back, of the boxes the robot may pick.
-    box_depth_m: 0.51
+    # The box the robot may pick: 47 cm wide, 35 cm deep and 29 cm high, as
+    # measured with a rule. A picture shows its width, and from the depth,
+    # which a picture does not show, its height is worked out. A box is taken
+    # to be this kind only if both the width and the height so read agree
+    # with these, within 4 cm and 5 cm. A box of another depth would be read
+    # too low, and be grasped at the wrong height, so it is left alone.
+    box_width_m: 0.47
+    box_depth_m: 0.35
+    box_height_m: 0.29
     retry_distances_cm: [30, 40]
     max_align_moves: 8
     max_forward_m: 1.5
