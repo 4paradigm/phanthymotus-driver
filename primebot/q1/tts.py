@@ -98,6 +98,8 @@ class NativeTtsCard:
         if action not in (*SERVICES, "interrupt_all"):
             return None
         payload = request_payload(action, args)
+        if action in ("get_volume", "set_volume") and self.speaker is not None and self.speaker.pulse_sink:
+            return self.speaker.volume.call(action, args)
         # A stopped card refuses new speech but can still silence what it said.
         with self._lock:
             cancelled = None if action in STOPPING else self._cancelled

@@ -182,8 +182,9 @@ class Stream:
         self.last_input_at = None
         self.playback_buffer_ms = None
         if self.live:
-            self.blocks.recovering = False
-            self.blocks.burst_end = 0.0
+            with self.blocks.mutex:
+                self.blocks.recovering = False
+                self.blocks.burst_end = 0.0
 
     def resume(self):
         # Reconnect on the first fresh frame, outside the ACP completion thread.
@@ -389,7 +390,6 @@ class SpeakerCard:
         self.pulse_server = (os.environ.get("Q1_SPEAKER_PULSE_SERVER") or config.get("pulse_server")
                              or os.environ.get("PULSE_SERVER") or mic_server or "").strip()
         self.volume = RobotVolume(link, self.timeout, pulse_sink=self.pulse_sink, pulse_server=self.pulse_server)
-        self.auto_tcp = not self.configured_host and not self.pulse_sink and self.port == 6001
         self.starting = None
         self.lock = Lock()
         self.node = self.stream = self.topic = None
@@ -471,30 +471,11 @@ class SpeakerCard:
             from pulse_playback import PulsePlayback
 
             return PulsePlayback(self.pulse_sink, self.timeout, server=self.pulse_server, live=live)
-        deadline = time.monotonic() + min(self.timeout, 2.0)
         target, source_address = self._tcp_endpoint()
-        if not self.auto_tcp:
-            try:
-                return socket.create_connection(target, self.timeout, source_address=source_address)
-            except OSError as exc:
-                if self.configured_host and self.port == 6001:
-                    raise OSError("Q1:6001 预配置监听不可用，请先在 Q1 板端配置 module-simple-protocol-tcp") from exc
-                raise
-
-        def remaining():
-            seconds = deadline - time.monotonic()
-            if seconds <= 0:
-                raise TimeoutError("Q1:6001 播放连接启动超时")
-            return seconds
-
         try:
-            output = socket.create_connection(target, remaining(), source_address=source_address)
-        except ConnectionRefusedError:
-            enable_playback(target[0], source_address, remaining(), server=self.pulse_server)
-            try:
-                output = socket.create_connection(target, remaining(), source_address=source_address)
-            except OSError as exc:
-                raise OSError(f"Q1:6001 加载播放模块后仍无法连接：{exc}") from exc
+            output = socket.create_connection(target, min(self.timeout, 2.0), source_address=source_address)
+        except OSError as exc:
+            raise OSError("Q1:6001 预配置监听不可用，请先在 Q1 板端配置 module-simple-protocol-tcp") from exc
         # The startup deadline must not shorten subsequent audio writes.
         output.settimeout(self.timeout)
         return output

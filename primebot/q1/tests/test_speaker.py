@@ -717,8 +717,7 @@ class SpeakerTest(unittest.TestCase):
                 connect.side_effect = None
                 self.assertIs(card._open_output(True), connect.return_value)
                 connect.side_effect = failure
-                expected = OSError if config.get("host") else type(failure)
-                with self.assertRaises(expected):
+                with self.assertRaises(OSError):
                     card._open_output(True)
 
     def test_external_refused_endpoint_requires_preconfigured_listener(self):
@@ -731,42 +730,12 @@ class SpeakerTest(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "预配置"):
                 card._open_output(True)
 
-    def test_onboard_bootstrap_uses_resolved_local_pulse_server(self):
-        for env, config, expected in (
-            ({"Q1_SPEAKER_PULSE_SERVER": "unix:/override"}, {"pulse_server": "unix:/card"}, "unix:/override"),
-            ({"PULSE_SERVER": "unix:/default"}, {"pulse_server": "unix:/card"}, "unix:/card"),
-            ({}, {"pulse_server": "unix:/card"}, "unix:/card"),
-            ({"PULSE_SERVER": "unix:/default"}, {}, "unix:/default"),
-            ({}, {}, "unix:/mic"),
-            ({}, {"pulse_server": "tcp:remote"}, None),
-        ):
-            with self.subTest(expected=expected), patch.dict(os.environ, env, clear=True), \
-                    patch("speaker.socket.create_connection", side_effect=[ConnectionRefusedError(), Mock()]), \
-                    patch("tcp_playback.subprocess.run") as run:
-                card = SpeakerCard(Mock(), Mock(), config, mic_server="unix:/mic")
-                card._tcp_endpoint = Mock(return_value=(("127.0.0.1", 6001), None))
-                if expected is None:
-                    with self.assertRaisesRegex(OSError, "本机"):
-                        card._open_output(True)
-                    run.assert_not_called()
-                else:
-                    run.return_value.returncode = 0
-                    card._open_output(True)
-                    self.assertEqual(run.call_args.args[0][:3], ["pactl", "--server=" + expected, "load-module"])
-
     def test_playback_requires_preconfigured_external_listener(self):
         from tcp_playback import enable_playback
 
-        with patch.dict(os.environ, {}, clear=True), patch("tcp_playback.subprocess.run") as run:
-            run.return_value.returncode = 0
-            wired = ("10.1.1.100", ("10.1.1.99", 0), 2)
+        for args in (("10.1.1.100", ("10.1.1.99", 0), 2), ("127.0.0.1", None, 2)):
             with self.assertRaisesRegex(OSError, "预配置"):
-                enable_playback(*wired, server="")
-            run.assert_not_called()
-            enable_playback("127.0.0.1", None, 2, server="")
-            local, = run.call_args.args
-            self.assertEqual(local[:3], ["pactl", "load-module", "module-simple-protocol-tcp"])
-            self.assertIn("listen=127.0.0.1", local)
+                enable_playback(*args, server="")
 
     @staticmethod
     def _mock_pulse():

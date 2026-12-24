@@ -17,7 +17,7 @@ class DeployContract(unittest.TestCase):
     def test_camera_relay_is_packaged_and_uses_only_the_selected_device(self):
         import yaml
         dockerfile = (HERE / "Dockerfile").read_text()
-        self.assertIn("deploy/camera-relay.yml deploy/compose.pulse.yaml /deploy/", dockerfile)
+        self.assertIn("deploy/camera-relay.yml /deploy/", dockerfile)
         for module in ("camera_isp.py", "camera_rgb.py", "camera_relay.py"):
             self.assertIn(module, dockerfile)
         for fragment in ("service.yml", "camera-relay.yml"):
@@ -45,7 +45,6 @@ class DeployContract(unittest.TestCase):
         dockerfile = (HERE / "Dockerfile").read_text()
         self.assertIn("tcp_playback.py", dockerfile)
         self.assertNotIn("openssh-client", dockerfile)
-        self.assertIn("deploy/compose.pulse.yaml", dockerfile)
 
     def test_reader_and_deployment_are_ros2_only(self):
         dockerfile = (HERE / 'Dockerfile').read_text()
