@@ -160,6 +160,8 @@ plugins:
     stop_timeout: 10
   mic:
     enabled: true
+  ext_mic:
+    enabled: true  # Expose the card. Only a canvas instance can start recording.
   speaker:
     enabled: true
   vision:
