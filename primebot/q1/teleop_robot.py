@@ -65,9 +65,7 @@ class UpperBodyTeleopBackend:
 
     def _check_standing(self, *, require_custom_upper=False):
         if require_custom_upper:
-            info = self._motion.standing_mode(target=CUSTOM_UPPER_MODE)
-            if info.action_desc != CUSTOM_UPPER_MODE:
-                raise ValueError("Q1 已退出上肢遥操模式")
+            info = self._motion.teleop_stream_mode()
         else:
             info = self._motion.confirmed_mode(CUSTOM_UPPER_MODE)
             if info.action_desc not in ALLOWED_ENTRY_MODES:

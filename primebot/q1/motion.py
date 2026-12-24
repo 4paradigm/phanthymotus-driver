@@ -80,6 +80,13 @@ class MotionController:
         self.sample = (time.monotonic(), msg)
 
     def standing_mode(self, *, transitioning=False, target=WALK):
+        return self._standing_mode(transitioning=transitioning, target=target)
+
+    def teleop_stream_mode(self):
+        """Validate telemetry for a caller already holding teleop authority."""
+        return self._standing_mode(target=waist.CUSTOM_UPPER[0], teleop_stream=True)
+
+    def _standing_mode(self, *, transitioning=False, target, teleop_stream=False):
         sample = self.sample
         fault = body_fault(sample)
         if fault == "stale":
@@ -96,7 +103,9 @@ class MotionController:
         roll, pitch = msg.posture.roll, msg.posture.pitch
         if not (math.isfinite(roll) and math.isfinite(pitch) and math.cos(roll) * math.cos(pitch) > .85):
             raise ValueError("机身尚未直立，请先站稳再移动")
-        if msg.is_moving or msg.motion_status.player_state.value != 0:
+        if teleop_stream and mode != target:
+            raise ValueError("Q1 已退出上肢遥操模式")
+        if (msg.is_moving and not teleop_stream) or msg.motion_status.player_state.value != 0:
             raise ValueError("机器人正在移动或执行姿态动作，请等动作结束并站稳后再试")
         if not transitioning and (info.status.value != McActionStatus.RUNNING or
                                   (mode != target and not info.switch_ready)):

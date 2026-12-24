@@ -500,7 +500,7 @@ class TestQ1TeleopControl(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "模式正在变化"):
             controller.confirmed_mode(CUSTOM_UPPER_MODE)
 
-    def test_motion_flag_blocks_upper_body_stream_and_takeover(self):
+    def test_motion_flag_waived_only_for_authorized_upper_body_stream(self):
         from importlib import import_module
         from types import SimpleNamespace as NS
         from unittest.mock import patch
@@ -521,6 +521,11 @@ class TestQ1TeleopControl(unittest.TestCase):
                     motion_status=NS(player_state=NS(value=0)))
         controller.observe(sample)
         controller.read_mode = Mock(return_value=info)
+        self.assertIs(controller.teleop_stream_mode(), info)
+        sample.motion_status.player_state.value = 1
+        with self.assertRaisesRegex(ValueError, "执行姿态动作"):
+            controller.teleop_stream_mode()
+        sample.motion_status.player_state.value = 0
         with self.assertRaisesRegex(ValueError, "正在移动"):
             controller.standing_mode(target=CUSTOM_UPPER_MODE)
         with self.assertRaisesRegex(ValueError, "正在移动"):
@@ -528,6 +533,8 @@ class TestQ1TeleopControl(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "正在移动"):
             controller.standing_mode()
         info.action_desc = motion.WALK
+        with self.assertRaisesRegex(ValueError, "已退出上肢遥操模式"):
+            controller.teleop_stream_mode()
         with self.assertRaisesRegex(ValueError, "正在移动"):
             controller.standing_mode(target=CUSTOM_UPPER_MODE)
 
