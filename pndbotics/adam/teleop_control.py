@@ -121,6 +121,9 @@ class TeleopControl:
         self.fault = ""
         self.pool = self.ik = self.pending = self.ik_since = None
         self.release_events = deque(maxlen=32)
+        self.history = deque(maxlen=150)
+        self.fault_traces = deque(maxlen=2)
+        self.cycle_row = None
         self.release_event = None
         self.last_feedback_ns = self.last_ik_ns = self.last_written_ns = None
         self.ik_stats = {}
@@ -138,7 +141,14 @@ class TeleopControl:
         self.input_after_ns = 0
 
     def get_tool(self):
-        actions = {"info": [], "config": [], "start": ["input_topic"], "stop": [], "pause": [], "resume": []}
+        actions = {
+            "info": ["include_trace"],
+            "config": [],
+            "start": ["input_topic"],
+            "stop": [],
+            "pause": [],
+            "resume": [],
+        }
         fields = {
             "allow_full_body_hold": dict(
                 type="boolean",
@@ -178,6 +188,7 @@ class TeleopControl:
                 "properties": {
                     "action": {"type": "string", "enum": list(actions)},
                     "instance_id": {"type": "string"},
+                    "include_trace": {"type": "boolean", "default": False},
                     "input_topic": {"type": "string"},
                     "input_topics": {"type": "array", "items": {"type": "string"}},
                     "config": {"type": "object", "properties": fields},
@@ -255,7 +266,7 @@ class TeleopControl:
         if self.max_grip and not self.hand:
             raise ValueError("hand_unavailable")
         self.servo = Motion(self.scale, self.wrist_scale, self.arm.joint_names)
-        self.op = Operator(wire.host_clock_id(), bool(self.max_grip))
+        self.op = Operator(wire.host_clock_id(), bool(self.max_grip), hold_ns=round(self.arm.period * 1e9))
         self.server = uuid.uuid4().hex
         self.token = object()
         self.paused = self.closing = self.release_timeout = False
@@ -267,7 +278,14 @@ class TeleopControl:
         self.cycle_peaks = {}
         self.last_release_reason = self.latest_output = self.processed = self.fingers = None
         self.ik_stats = dict(
-            submitted=0, applied=0, discarded=0, expired=0, over_budget=0, not_ready=0, lead_holds=0
+            submitted=0,
+            applied=0,
+            discarded=0,
+            expired=0,
+            over_budget=0,
+            not_ready=0,
+            lead_holds=0,
+            lead_slows=0,
         )
         # One full lead at the arm speed limit bounds loss of following.
         # No extension to the validity of any individual pose.
@@ -311,6 +329,12 @@ class TeleopControl:
                 raise ValueError("invalid_instance")
             if self.reserved and instance != self.instance:
                 raise ValueError("RESOURCE_BUSY: another instance")
+            if action == "info" and args.get("include_trace") is True:
+                with self.lock:
+                    traces = list(self.fault_traces)
+                    result = self.info()
+                # No trace copying or JSON encoding on the writer lock.
+                return {**result, "fault_traces": deepcopy(traces)}
             if action == "stop":
                 return self.stop(explicit=True)
             if action == "config":
@@ -391,7 +415,7 @@ class TeleopControl:
         frame = self.op.last
         detail = self.last_limit if self.last_limit and self.last_limit["reason"] == reason else None
         if reason == "input_stale":
-            detail = dict(age_ms=round(self.op.stale_age_ns / 1e6, 3), limit_ms=MAX_AGE_NS / 1e6)
+            detail = dict(age_ms=round(self.op.stale_age_ns / 1e6, 3), limit_ms=self.op.stale_limit_ns / 1e6)
         self.release_event = dict(
             session_id=self.server,
             mapping_epoch=self.op.epoch,
@@ -410,6 +434,62 @@ class TeleopControl:
             completed_ns=None,
         )
         self.release_events.append(self.release_event)
+        if reason not in ("operator_finish", "paused", "stopping", "release_buttons_then_regrip"):
+            self._freeze_trace(reason)
+
+    def _freeze_trace(self, reason):
+        event = self.release_event
+        if "trace_ns" in event:
+            return
+        event["trace_ns"] = self.clock()
+        # Earlier rows are immutable. Only the last row may have a pending
+        # DDS receipt. Do not let a late receipt rewrite the fault snapshot.
+        rows = list(self.history)
+        if rows:
+            rows[-1] = rows[-1].copy()
+        self.fault_traces.append(
+            dict(trace_ns=event["trace_ns"], session_id=self.server, reason=reason, cycles=rows)
+        )
+
+    def _trace_sample(self, frame, actual, stamp, msg):
+        error = abs(self.q - actual)
+        axis = int(error.argmax())
+        held_axis = int(error[:17].argmax())
+        now = self.clock()
+        self.tracking_error = float(error[axis])
+        self.cycle_row = dict(
+            monotonic_ns=now,
+            feedback_ns=stamp,
+            tick=int(self.lowstate_tick),
+            mode_pr=getattr(msg, "mode_pr", None),
+            arm_modes=tuple(getattr(m, "mode", None) for m in msg.motor_state[17:]),
+            received_ns=frame["received_monotonic_ns"],
+            source_ns=frame["source_monotonic_ns"],
+            callback_ns=self.op.callback_ns,
+            decoded_ns=self.op.decoded_ns,
+            admitted_ns=self.op.admitted_ns,
+            sequence=frame["sequence"],
+            input_age_ms=(now - frame["received_monotonic_ns"]) / 1e6,
+            grips=tuple(frame[side]["grip"] for side in SIDES),
+            engaged=self.op.engaged,
+            mapping_epoch=self.op.epoch,
+            generation=self.op.generation,
+            previous_q=tuple(self.q[17:].tolist()),
+            measured_q=tuple(actual[17:].tolist()),
+            measured_dq=tuple(float(m.dq) for m in msg.motor_state[17:]),
+            held_axis=held_axis,
+            held_error_rad=float(error[held_axis]),
+            axis=axis,
+            error_rad=self.tracking_error,
+            lead_hold=False,
+            paused=not self.op.engaged,
+            releasing=self.release_ns is not None,
+            ik_q=None,
+            written_q=None,
+            write_ns=None,
+            interval_ms=None,
+        )
+        self.history.append(self.cycle_row)
 
     def _release(self):
         if self.q is not None and self.release_ns is None:
@@ -454,7 +534,7 @@ class TeleopControl:
             if takeover and abs(m.dq) > STILL_RAD_S:
                 self.last_limit = dict(reason="not_still", axis=i, dq=m.dq, limit_rad_s=STILL_RAD_S)
                 raise ValueError(f"not_still_{i}")
-        return np.array([float(m.q) for m in motors]), stamp
+        return np.array([float(m.q) for m in motors]), stamp, msg
 
     def _fingers(self, frame, dt):
         goal = self.fingers.copy()
@@ -478,6 +558,11 @@ class TeleopControl:
     def _anchor(self, frame, q):
         self.servo.rebase(frame, q)
         self.anchor = self.op.generation
+        # A finished result from a previous grip cannot seed this grip.
+        if self.ik is not None and self.ik.done():
+            self.ik = None
+            self.ik_stats["discarded"] += 1
+        self.blocked_axis = None
         self.processed = frame
         self.ik_since = self.clock() if self.ik is not None else None
         self.unserved_since = self.ik_since
@@ -492,6 +577,7 @@ class TeleopControl:
             tolerance = self.hand.stream_step(self.arm.period, 100)
             if abs(self.fingers - self.hand.grip_shape(0)).max() > tolerance:
                 raise ValueError("open_both_hands_before_start")
+        self.history.clear()
         self.q = q.copy()
         self.last_ik_ns = self.last_written_ns = self.release_event = None
         self.terminal_written = False
@@ -503,6 +589,7 @@ class TeleopControl:
             self.fault = self.op.reason
             self.first_fault = self.first_fault or self.fault
             self._record_release(self.fault)
+            self._freeze_trace(self.fault)
             self.release_event["error"] = self.fault
             if self.last_limit and self.last_limit["reason"] == self.fault:
                 self.release_event["error_limit"] = self.last_limit
@@ -534,7 +621,7 @@ class TeleopControl:
         self.ik = self.pool.submit(job.solve, self.clock, self.arm.velocity_limit * self.arm.period)
         self.ik_stats["submitted"] += 1
 
-    def _take_ready(self, actual, lead, dt):
+    def _take_ready(self, actual, dt):
         # Called under target_lock after checking current LowState and power.
         # No waits, retries or catch-up steps on the sole LowCmd writer.
         if self.ik is None:
@@ -573,15 +660,46 @@ class TeleopControl:
             self.op.reset("ik_worker_failed")
             self.first_fault = self.first_fault or str(target)[:180] or type(target).__name__
             return None, self.q
-        target = job.motion.limit_elapsed(target, self.q, job.align, self.arm.velocity_limit * dt)
+        self.cycle_row.update(
+            ik_q=tuple(target[17:].tolist()),
+            ik_sequence=job.frame["sequence"],
+            ik_received_ns=job.frame["received_monotonic_ns"],
+        )
         self.last_ik_ns = job.submitted_ns + queue_ns + wall
-        if abs(target - actual).max() > lead:
+        # Keep one write horizon in reserve. Slow only steps that would
+        # increase the lead. A reversal can always reduce an existing lag.
+        margin = self.arm.velocity_limit * MAX_WRITE_GAP_NS / 1e9
+        ceiling = MAX_LEAD_RAD - margin
+        delta = target - self.q
+        error = self.q - actual
+        outward = np.sign(delta) * error
+        scale = min(1.0, (MAX_LEAD_RAD - float(outward.max())) / (2 * margin))
+        step = self.arm.velocity_limit * dt * scale
+        target = job.motion.limit_elapsed(target, self.q, job.align, step)
+        blocked = (outward >= ceiling) | (abs(target - actual) > np.maximum(ceiling, abs(error)))
+        if blocked.any():
+            axis = int(blocked.argmax())
             self.unserved_since = None
             self.expired_results = 0
-            # The last accepted command is still within bounds. Hold until
-            # feedback catches up instead of requiring an operator regrip.
             self.ik_stats["lead_holds"] += 1
+            self.cycle_row["lead_hold"] = True
+            now = self.clock()
+            if self.blocked_axis != axis:
+                self.blocked_axis, self.blocked_since = axis, now
+            elif now - self.blocked_since >= self.ik_progress_limit_ns:
+                self.last_limit = dict(
+                    reason="tracking_stalled",
+                    axis=axis,
+                    error_rad=float(abs(error[axis])),
+                    candidate_error_rad=float(abs(target[axis] - actual[axis])),
+                    limit_rad=ceiling,
+                    wait_ms=(now - self.blocked_since) / 1e6,
+                    limit_ms=self.ik_progress_limit_ns / 1e6,
+                )
+                self.op.reset("tracking_stalled")
             return None, self.q
+        self.blocked_axis = None
+        self.ik_stats["lead_slows"] += int(scale < 1 and abs(delta).max() > step + 1e-8)
         return job, target
 
     def _discard_expired(self):
@@ -619,7 +737,7 @@ class TeleopControl:
             self._check_gap(now)
             dt = min(dt, (now - self.last_send_ns) / 1e9)
         takeover = self.q is None or self.terminal_only
-        actual, stamp = self._sample(takeover)
+        actual, stamp, msg = self._sample(takeover)
         sampled_ns = self.clock()
         ready = None
         frame = self.op.last
@@ -629,14 +747,13 @@ class TeleopControl:
             self.q = actual
         elif takeover:
             self._takeover(actual)
-        lead = MAX_LEAD_RAD
-        self.tracking_error = float(abs(self.q - actual).max())
-        if self.release_ns is None and self.tracking_error > lead:
+        self._trace_sample(frame, actual, stamp, msg)
+        if self.release_ns is None and self.tracking_error > MAX_LEAD_RAD:
             self.last_limit = dict(
                 reason="tracking_error",
-                axis=int(abs(self.q - actual).argmax()),
+                axis=self.cycle_row["axis"],
                 error_rad=self.tracking_error,
-                limit_rad=lead,
+                limit_rad=MAX_LEAD_RAD,
             )
             raise RuntimeError("tracking_error")
         if self.closing or releasing:
@@ -648,7 +765,7 @@ class TeleopControl:
                 if self.anchor != generation:
                     self._anchor(frame, self.q)
                 elif not takeover:
-                    ready, candidate = self._take_ready(actual, lead, dt)
+                    ready, candidate = self._take_ready(actual, dt)
                     if ready is None and self.op.engaged:
                         self._check_ik_progress(now)
             except (ValueError, np.linalg.LinAlgError) as exc:
@@ -762,6 +879,16 @@ class TeleopControl:
         with self.lock:
             if self.last_send_ns is not None:
                 self._peak("period", self.sending_ns - self.last_send_ns)
+            self.cycle_row.update(
+                write_ns=self.sending_ns,
+                dds_duration_ns=write_ns,
+                receipt_lock_ns=receipt_lock_ns,
+                interval_ms=None
+                if self.last_send_ns is None
+                else (self.sending_ns - self.last_send_ns) / 1e6,
+                written_q=tuple(self.pending[0][17:].tolist()),
+                releasing=self.release_ns is not None,
+            )
             self.last_send_ns = self.sending_ns
             self._peak("writer_lock", lock_ns)
             self._peak("dds_write", write_ns)

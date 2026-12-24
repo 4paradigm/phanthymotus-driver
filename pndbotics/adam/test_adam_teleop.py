@@ -377,10 +377,10 @@ class LivePath(unittest.TestCase):
         self.assertTrue(self.card.info()["mapped"])
         self.pub.Write.assert_not_called()
 
-    def test_gap_while_holding_must_unload(self):
+    def test_sustained_gap_while_holding_must_unload(self):
         self.engage()
         self.send()
-        self.time += 41_000_000
+        self.time += 60_000_000
         # The output clock still ticks. Simulate silent input, not a writer stall.
         self.tick()
         self.send(grip=1.0)
@@ -507,16 +507,69 @@ class LivePath(unittest.TestCase):
         self.assertIsNone(info["source_sequence"])
         self.pub.Write.assert_not_called()
 
+    def test_writer_gap_cancels_pending_ik_and_requires_regrip_not_calibration(self):
+        self.engage()
+        self.time += 20_000_000
+        self.tick()
+        self.time += 20_000_000
+        self.tick()
+        # A delayed pose is admitted but cannot survive the next tick.
+        f = self.frame(grip=1.0, right=0.06)
+        f["received_monotonic_ns"] -= 59_000_000
+        self.card.receive(self.card.token, json.dumps(f))
+        before = self.q.copy()
+        self.time += 8_187_000
+        self.tick()
+        self.assertEqual(self.card.info()["input_stats"]["last_timeout"]["age_ms"], 67.187)
+        self.assertEqual(self.card.info()["phase"], "hold")
+        self.time -= 10_000_000
+        self.send(grip=1.0, right=0.08)
+        self.send(grip=1.0, right=0.08)
+        self.assertEqual(self.card.info()["phase"], "hold")
+        self.send()
+        self.send(grip=1.0, right=0.08)
+        np.testing.assert_array_equal(self.q, before)
+        self.send(grip=1.0, right=0.09)
+        self.assertGreater(abs(self.q - before).max(), 0)
+        self.assertEqual(self.card.info()["mapping_epoch"], 1)
+        self.assertEqual(self.card.info()["release_events"], [])
+
+    def test_receive_gap_rejects_held_pose_before_release_deadline(self):
+        self.engage()
+        before = self.q.copy()
+        self.time += 47_187_000
+        self.tick()
+        self.send(grip=1.0, right=0.05)
+        self.assertEqual(self.card.info()["phase"], "hold")
+        self.assertTrue(self.card.info()["mapped"])
+        self.assertEqual(self.card.info()["input_stats"]["last_timeout"]["site"], "receive")
+        np.testing.assert_array_equal(self.q, before)
+        self.send(grip=1.0, space_epoch=2)
+        self.assertEqual(self.card.info()["last_release_reason"], "input_epoch_changed")
+
+    def test_delayed_callback_cannot_extend_silence_after_writer_timeout(self):
+        self.engage()
+        f = self.frame(grip=1.0, right=0.04)
+        self.tick()
+        self.time += 47_187_000
+        self.tick()
+        self.time += 12_813_000
+        self.card.receive(self.card.token, json.dumps(f))
+        event = self.card.info()["release_events"][-1]
+        self.assertEqual(event["reason"], "input_stale")
+        self.assertEqual(event["limit"]["age_ms"], 80)
+        self.assertFalse(self.card.info()["mapped"])
+
     def test_real_active_gap_rejects_new_gripped_pose(self):
         self.engage()
-        self.time += 41_000_000
+        self.time += 60_000_000
         self.tick()
         self.send(grip=1.0, right=0.04)
         info = self.card.info()
         self.assertEqual(info["phase"], "releasing")
         self.assertEqual(info["last_release_reason"], "input_stale")
-        self.assertEqual(info["input_stats"]["last_timeout"]["gap_ms"], 61)
-        self.assertEqual(info["release_events"][-1]["limit"], {"age_ms": 61.0, "limit_ms": 60.0})
+        self.assertEqual(info["input_stats"]["last_timeout"]["gap_ms"], 80)
+        self.assertEqual(info["release_events"][-1]["limit"], {"age_ms": 80.0, "limit_ms": 80.0})
         self.assertEqual(info["release_events"][-1]["input_age_ms"], 0)
         self.assertFalse(info["mapped"])
 
@@ -810,6 +863,8 @@ class LivePath(unittest.TestCase):
         events = self.card.info()["release_events"]
         self.assertEqual([e["mapping_epoch"] for e in events], list(range(2, 34)))
         self.assertTrue(all(e["reason"] == "tracking_lost" and e["terminal_written"] for e in events))
+        traces = self.card.dispatch("info", {"include_trace": True})["fault_traces"]
+        self.assertEqual([t["trace_ns"] for t in traces], [e["trace_ns"] for e in events[-2:]])
 
     def test_stop_does_not_wait_for_ik_or_reuse_across_sessions(self):
         self.engage()
@@ -1180,6 +1235,136 @@ class LivePath(unittest.TestCase):
         self.arm._write_command(0.02)
         self.assertTrue(self.card.stop()["release_uncertain"])
         self.assertEqual(self.card.writes, 1)
+
+    def test_right_shoulder_fault_trace_survives_terminal_retry(self):
+        self.engage()
+        for _ in range(151):
+            self.send(grip=1.0, right=0.01)
+        self.send()
+        self.send(grip=1.0)
+        self.send(grip=1.0, right=0.03)
+        previous = self.q.copy()
+        self.q[24] += 0.1945130866465217
+        self.q[12] += 0.02
+        self.time += 20_000_000
+        self.sample()
+        self.node.state.mode_pr = 0
+        self.node.state.motor_state[24].mode = 1
+        self.node.state.motor_state[24].dq = 0.33
+        self.arm._write_command(0.02)
+        self.assertEqual(self.card.fault, "tracking_error")
+        self.assertEqual(self.card.info()["ik_stats"]["lead_holds"], 0)
+        self.assertNotIn("fault_traces", self.card.dispatch("info", {}))
+        report = self.card.dispatch("info", {"include_trace": True})
+        json.dumps(report, allow_nan=False)
+        trace = report["fault_traces"][-1]
+        self.assertEqual(trace["trace_ns"], report["release_events"][-1]["trace_ns"])
+        rows = trace["cycles"]
+        self.assertEqual(len(rows), 150)
+        self.assertTrue(rows[-4]["paused"])
+        self.assertEqual(rows[-4]["grips"], (0, 0))
+        self.assertTrue(rows[-1]["engaged"])
+        self.assertEqual(rows[-1]["grips"], (1, 1))
+        self.assertEqual(rows[-1]["axis"], 24)
+        self.assertEqual(rows[-1]["held_axis"], 12)
+        self.assertAlmostEqual(rows[-1]["held_error_rad"], 0.02)
+        self.assertAlmostEqual(rows[-1]["error_rad"], 0.1945130866465217)
+        self.assertEqual(rows[-1]["measured_dq"][7], 0.33)
+        self.assertEqual(rows[-1]["arm_modes"][7], 1)
+        self.assertEqual(rows[-1]["mode_pr"], 0)
+        self.assertLessEqual(rows[-1]["received_ns"], rows[-1]["callback_ns"])
+        self.assertLessEqual(rows[-1]["admitted_ns"], rows[-1]["monotonic_ns"])
+        self.assertIsNone(rows[-1]["written_q"])
+        self.assertEqual(rows[-2]["written_q"], tuple(previous[17:]))
+        self.assertEqual(rows[-1]["previous_q"], rows[-2]["written_q"])
+        self.assertIsNotNone(rows[-2]["ik_q"])
+        self.assertEqual(rows[-2]["interval_ms"], 20)
+        self.assertTrue(self.card.dispatch("stop", {})["release_uncertain"])
+        self.time += 20_000_000
+        with patch.object(device.time, "sleep", side_effect=lambda _: self.tick()):
+            result = self.card.dispatch("stop", {})
+        self.assertTrue(result["terminal_written"])
+        self.assertFalse(result["reserved"])
+        self.assertEqual(result["first_fault"], "tracking_error")
+        self.assertEqual(self.card.dispatch("info", {"include_trace": True})["fault_traces"][-1], trace)
+
+    def test_reversal_can_reduce_existing_shoulder_lag_above_soft_ceiling(self):
+        self.engage()
+        before = self.q.copy()
+        self.q[24] += 0.13
+
+        def reverse(motion, frame, q, align, max_step):
+            out = q.copy()
+            out[24] += max_step
+            return out
+
+        with patch.object(Motion, "step", reverse):
+            self.send(grip=1.0)
+        self.assertAlmostEqual(self.q[24] - before[24], 0.01)
+        self.assertEqual(self.card.ik_stats["lead_holds"], 0)
+
+    def test_unilateral_grip_loss_with_lag_keeps_last_write_and_drops_old_pose(self):
+        self.engage()
+        self.send(grip=1.0, right=0.06)
+        previous = self.q.copy()
+        self.q[24] += 0.10
+        f = self.frame(grip=1.0, right=0.08)
+        f["right"]["grip"] = 0.1
+        self.card.receive(self.card.token, json.dumps(f))
+        self.tick()
+        row = self.card.history[-1]
+        self.assertTrue(row["paused"])
+        self.assertEqual(row["grips"], (1, 0.1))
+        np.testing.assert_array_equal(self.q, previous)
+        self.send(grip=1.0, right=0.09)
+        self.assertEqual(self.card.info()["phase"], "hold")
+        self.send()
+        self.send(grip=1.0, right=0.13)
+        np.testing.assert_array_equal(self.q, previous)
+        self.assertEqual(self.card.info()["mapping_epoch"], 1)
+
+    def test_shoulder_lead_is_bounded_and_recovers_without_regrip(self):
+        self.q[27] = -0.36
+        self.engage()
+        self.card.servo.wrist_scale = 0
+        start = self.q.copy()
+        for n in range(1, 23):
+            f = self.frame(grip=1.0)
+            f["right"]["position"] = (np.array([0.225, 0.026, 0.071]) * min(n / 18, 1)).tolist()
+            self.card.receive(self.card.token, json.dumps(f))
+            self.q[24] = start[24]
+            self.tick()
+            self.assertLessEqual(abs(self.q[24] - start[24]), 0.12)
+        self.assertGreater(self.card.ik_stats["lead_slows"], 0)
+        self.assertGreater(self.card.ik_stats["lead_holds"], 0)
+        self.assertTrue(self.card.history[-1]["lead_hold"])
+        last = self.q.copy()
+        f = self.frame(grip=1.0)
+        f["right"]["position"] = [0.225, 0.026, 0.071]
+        self.card.receive(self.card.token, json.dumps(f))
+        self.tick()
+        self.assertGreater(abs(self.q[24] - last[24]), 0)
+        self.assertLessEqual(abs(self.q - last).max(), 0.010001)
+        self.assertEqual(self.card.info()["phase"], "active")
+
+    def test_frozen_shoulder_eventually_unloads_without_more_outward_travel(self):
+        self.q[27] = -0.36
+        self.engage()
+        self.card.servo.wrist_scale = 0
+        start = self.q[24]
+        for n in range(1, 52):
+            f = self.frame(grip=1.0)
+            f["right"]["position"] = (np.array([0.225, 0.026, 0.071]) * min(n / 18, 1)).tolist()
+            self.card.receive(self.card.token, json.dumps(f))
+            self.q[24] = start
+            self.tick()
+            if self.card.release_ns:
+                break
+        event = self.card.info()["release_events"][-1]
+        self.assertEqual(event["reason"], "tracking_stalled")
+        self.assertEqual(event["limit"]["axis"], 24)
+        self.assertGreaterEqual(event["limit"]["wait_ms"], 300)
+        self.assertLessEqual(abs(self.q[24] - start), 0.12)
 
     def test_deviation(self):
         self.engage()

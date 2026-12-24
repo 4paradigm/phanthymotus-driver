@@ -14,7 +14,8 @@ TRIGGER_DEADBAND = 0.05
 
 
 class Operator:
-    def __init__(self, clock_id, hands_enabled=False):
+    def __init__(self, clock_id, hands_enabled=False, *, hold_ns=0):
+        self.release_age_ns = MAX_AGE_NS + hold_ns
         self.hands_enabled = hands_enabled
         self.clock_id = clock_id
         self.last = self.identity = self.align = None
@@ -26,6 +27,7 @@ class Operator:
         self.max_before_callback_ns = self.max_decode_ns = self.max_lock_ns = 0
         self.late_previous = 0
         self.last_timeout = self.stale_age_ns = None
+        self.stale_limit_ns = MAX_AGE_NS
         self.end_interval()
         self.reset("waiting_baseline_confirmation")
 
@@ -50,6 +52,7 @@ class Operator:
 
         return dict(
             limit_ms=MAX_AGE_NS // 1_000_000,
+            release_ms=self.release_age_ns / 1e6,
             intervals=self.gap_count,
             window=len(gaps),
             p95_ms=percentile(95),
@@ -68,10 +71,18 @@ class Operator:
         )
 
     def expire(self, now, *, site="writer_start", holding=False):
-        if self.previous_stamp is None or self.expired:
+        if self.previous_stamp is None:
             return
-        if not 0 <= now - self.previous_stamp <= MAX_AGE_NS:
-            self.stale_age_ns = now - self.previous_stamp
+        age = now - self.previous_stamp
+        if self.expired:
+            if holding and self.align is not None and age >= self.release_age_ns:
+                self.stale_age_ns = age
+                self.stale_limit_ns = self.release_age_ns
+                self.reset("input_stale")
+            return
+        if not 0 <= age <= MAX_AGE_NS:
+            self.stale_age_ns = age
+            self.stale_limit_ns = self.release_age_ns if holding and age >= 0 else MAX_AGE_NS
             self.expired = True
             self.timeouts += 1
             self.timeout_sites[site] = self.timeout_sites.get(site, 0) + 1
@@ -82,13 +93,16 @@ class Operator:
                 mapped=self.align is not None,
                 engaged=self.engaged,
             )
-            # Before takeover the heading is a calibration, not a target.
-            # As in A3, drop button dwell and grip readiness independently.
-            # A held robot (even grips open) must instead unload.
-            self.reset("input_stale", forget=holding or self.engaged)
+            # Cancel motion now. Allow at most one output slot for a fresh
+            # sample before unloading. Held buttons never re-enable motion.
+            if holding and MAX_AGE_NS < age < self.release_age_ns:
+                self.reset("input_gap_regrip", forget=False)
+            else:
+                self.reset("input_stale", forget=holding or self.engaged)
 
     def reject_stale(self, *, holding, age_ns):
         self.stale_age_ns = age_ns
+        self.stale_limit_ns = MAX_AGE_NS
         self.stale_frames += 1
         self.reset("input_stale", forget=holding or self.engaged)
 
@@ -126,6 +140,9 @@ class Operator:
             if not self.expired and gap <= MAX_AGE_NS < now - self.previous_stamp:
                 self.late_previous += 1
             self.expire(stamp, site="receive", holding=holding)
+            # A delayed callback cannot rescue an already expired hold.
+            if self.expired:
+                self.expire(now, site="receive", holding=holding)
             # Attribute a timeout to the next accepted frame, even if the writer
             # noticed the silence first. A connection change ends the interval.
             if self.expired and self.last_timeout is not None:
@@ -144,6 +161,7 @@ class Operator:
         self.previous_stamp = stamp
         self.expired = False
         self.last, self.identity = frame, identity
+        self.callback_ns, self.decoded_ns, self.admitted_ns = entered_ns, decoded_ns, now
         if not all(frame[k]["tracked"] for k in (*SIDES, "head_reference")):
             self.reset("tracking_lost")
             return
