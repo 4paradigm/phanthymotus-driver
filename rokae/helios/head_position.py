@@ -68,6 +68,7 @@ class HeadPositionSession(InexSession):
     def __init__(self):
         super().__init__("head")
         self.submitted = False
+        self.hold_requested = False
 
     async def acquire(self):
         await self.wait_feedback()
@@ -134,6 +135,7 @@ class HeadPositionSession(InexSession):
         bounds = await self.limits()
         await self.wait_feedback()
         self.check_cancel(cancel)
+        self.hold_requested = True
         await self.renew_lease(hold=True)
         self.check_cancel(cancel)
         if self.is_moving():
@@ -150,18 +152,20 @@ class HeadPositionSession(InexSession):
         if all(abs(a - b) <= ANGLE_TOLERANCE for a, b in zip(actual, target)):
             return actual
         positions["head"] = list(target)
-        # A lost start reply is ambiguous, so cleanup is required from this point.
+        # Once sent, a failed or missing acknowledgement can still leave the head moving.
         self.submitted = True
+        reply = {}
         try:
             reply = await self.rpc("robot/start_movetojoint", {
                 **positions, "part": self.part, "speed_scale": SPEED_SCALE,
             }, feedback_ack=True)
-        except InexRejected:
-            self.submitted = False
+        except InexRejected as exc:
+            reply = exc.result
             raise
-        active = reply.get("motion_active")
-        if type(active) is int and active == 0:
-            self.submitted = False
+        finally:
+            active = reply.get("motion_active")
+            if type(active) is int and active == 0:
+                self.submitted = False
         if type(active) is not int or active != 1:
             raise RuntimeError("iNex did not confirm that head motion started")
         submitted_at = time.monotonic()
@@ -220,7 +224,7 @@ class HeadPositionSession(InexSession):
         self.stopping = True
         if self.submitted:
             await attempt(partial(self.halt, lease=False), "Head braking request failed")
-        if self.owned:
+        if self.owned and self.hold_requested:
             await attempt(self.drop_hold, "Failed to clear the head motion hold")
         if self.submitted:
             await attempt(self.confirm_standstill, "Head standstill unconfirmed")
@@ -320,7 +324,7 @@ class HeliosHeadPosition:
         if action not in MOVE_ACTIONS:
             return None
         if self.control is None:
-            return {"state": "unavailable", "error": "HELIOS_JOINT_MOVE_ENABLED=0"}
+            raise RuntimeError("Head motion is disabled (HELIOS_JOINT_MOVE_ENABLED=0)")
         if args.get("confirm_motion") is not True:
             raise ValueError("Set confirm_motion=true to confirm this head motion")
         target = target_angles(action, args)
@@ -330,24 +334,24 @@ class HeliosHeadPosition:
                 endpoint = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
                 context = core_tls_context(endpoint)
                 completion = partial(notify_core, endpoint=endpoint, context=context, tool_name=self.PREFIX)
-        except ValueError:
-            return {"error": "AGENT_CORE_URL must be a valid HTTPS URL"}
+        except ValueError as exc:
+            raise ValueError("AGENT_CORE_URL must be a valid HTTPS URL") from exc
         except OSError as exc:
-            return {"error": error_text(exc)}
+            raise RuntimeError(error_text(exc)) from exc
         with self.condition:
             if not self.enabled:
-                return {"error": "The head card is stopped"}
+                raise RuntimeError("The head card is stopped")
             if not self.motion_gate.acquire(blocking=False):
-                return {"error": "The Helios driver is running another motion"}
+                raise RuntimeError("The Helios driver is running another motion")
             admission = AcceptedTeachAction(self.PREFIX, prefix="helios-head")
             self.cancel = cancel = threading.Event()
             try:
                 threading.Thread(target=self.run_action, args=(admission, target, cancel, completion),
                                  name=self.PREFIX, daemon=True).start()
-            except RuntimeError as exc:
+            except RuntimeError:
                 self.cancel = None
                 self.motion_gate.release()
-                return {"error": error_text(exc)}
+                raise
         return {"state": "running", "action_id": admission, "target_deg": dict(zip(ANGLES, target))}
 
     def response_sent(self, action_id):

@@ -23,7 +23,7 @@ STATE_URL = "ws://127.0.0.1:8888/ws"
 
 class InexSocket:
     def __init__(self, *, mine=True, limit=90, estop=0, powered_mask=8, profile=1,
-                 bad_joint=None, reject_start=False, cancel=None, head_speed_deg_s=0, omit_velocities=False,
+                 bad_joint=None, cancel=None, head_speed_deg_s=0, omit_velocities=False,
                  lose_lease=None, notify_takeover=True, reject_drop_hold=False, halt_reply=None,
                  halt_stops=True, release_delay=0, planner=None, after_halt_plan=None,
                  start_reply=None, status_timeouts=0, reject_renewal=False, takeover_during_halt=False):
@@ -32,7 +32,7 @@ class InexSocket:
         self.positions = {name: [0.0] * len(joints) for name, joints in GROUPS.items()}
         self.mine, self.limit, self.estop = mine, limit, estop
         self.powered_mask, self.profile, self.bad_joint = powered_mask, profile, bad_joint
-        self.reject_start, self.cancel = reject_start, cancel
+        self.cancel = cancel
         self.head_speed_deg_s = head_speed_deg_s
         self.omit_velocities = omit_velocities
         self.lose_lease = lose_lease
@@ -85,19 +85,19 @@ class InexSocket:
         elif method == "robot/get_soft_limits":
             result = {"status": 0, "n": 2, "q_min_deg": [-self.limit, -30], "q_max_deg": [self.limit, 40]}
         elif method == "robot/start_movetojoint":
-            if self.reject_start:
-                result = {"status": 1}
-            else:
-                result = {"motion_active": 1} if self.start_reply is None else self.start_reply
-                self.started = True
+            result = {"motion_active": 1} if self.start_reply is None else self.start_reply
+            self.started = True
+            if result.get("motion_active") != 0:
                 self.positions["head"] = list(map(math.radians, params["head"]))
-                if self.cancel is not None:
-                    self.active = 1
-                    self.cancel.set()
-                if self.lose_lease is not None:
-                    self.owner = "other" if self.lose_lease == "taken" else None
-                    self.active = 1
-                    self.pending_takeover = self.notify_takeover
+            if result.get("status") and result.get("motion_active") == 1:
+                self.active = 1
+            if self.cancel is not None:
+                self.active = 1
+                self.cancel.set()
+            if self.lose_lease is not None:
+                self.owner = "other" if self.lose_lease == "taken" else None
+                self.active = 1
+                self.pending_takeover = self.notify_takeover
         elif method == "robot/halt":
             if self.halt_stops:
                 self.active = 0
@@ -245,12 +245,35 @@ def test_head_allows_the_same_feedback_age_as_the_arm(monkeypatch):
         session.is_moving()
 
 
-def test_rejected_start_does_not_stop_an_unrelated_move():
-    socket = InexSocket(reject_start=True)
-    with pytest.raises(RuntimeError, match="rejected robot/start_movetojoint"):
+@pytest.mark.parametrize(("reply", "should_brake"), [
+    ({"status": 1, "motion_active": 1}, True),
+    ({"reject_reason": 1}, True),
+    ({"error_code": 1, "motion_active": False}, True),
+    ({"status": 1, "motion_active": 0}, False),
+])
+def test_start_rejection_brakes_unless_motion_is_explicitly_inactive(reply, should_brake, monkeypatch):
+    socket = InexSocket(start_reply=reply)
+    use_socket(monkeypatch, socket)
+    card = HeliosHeadPosition(InexJointController(STATE_URL), motion_gate=threading.Lock())
+    with pytest.raises(RuntimeError, match="rejected robot/start_movetojoint") as raised:
+        asyncio.run(card._execute((15, 0), threading.Event()))
+    commands = dict(socket.commands)
+    if should_brake:
+        assert commands["robot/halt"] == {"part": 3, "brake_level": 0}
+        assert "Head standstill confirmed" in str(raised.value)
+    else:
+        assert "robot/halt" not in commands
+    assert "session/release" in commands
+
+
+def test_preflight_failure_releases_lease_without_clearing_an_unrequested_hold(monkeypatch):
+    socket = InexSocket(reject_drop_hold=True)
+    monkeypatch.setattr(HeadPositionSession, "limits", AsyncMock(side_effect=RuntimeError("limits unavailable")))
+    with pytest.raises(RuntimeError, match="^limits unavailable$"):
         asyncio.run(run_session(socket, (15, 0)))
-    assert "robot/halt" not in dict(socket.commands)
-    assert "session/release" in dict(socket.commands)
+    commands = dict(socket.commands)
+    assert "session/release" in commands
+    assert "session/heartbeat" not in commands
 
 
 @pytest.mark.parametrize("halt_reply", [{"status": 0}, {}])
@@ -424,7 +447,7 @@ def test_cancel_keeps_cancelled_result_when_only_lease_release_is_unconfirmed(mo
 
 
 def test_cleanup_failure_keeps_original_motion_error(monkeypatch):
-    socket = InexSocket(reject_start=True, reject_drop_hold=True)
+    socket = InexSocket(start_reply={"status": 1}, reject_drop_hold=True)
     use_socket(monkeypatch, socket)
     controller = InexJointController(STATE_URL)
     card = HeliosHeadPosition(controller, motion_gate=threading.Lock())
@@ -444,6 +467,8 @@ def test_cleanup_checks_standstill_even_if_drop_hold_fails(monkeypatch):
 
     async def release():
         await session.acquire()
+        await session.renew_lease(hold=True)
+        session.hold_requested = True
         session.submitted = True
         await session.release()
 
@@ -493,7 +518,8 @@ def test_card_dispatch_respects_confirmation_lifecycle_and_shared_gate(monkeypat
     with pytest.raises(ValueError, match="pitch"):
         bundle.dispatch("head", {"action": "move_pos", "pitch": 41, "confirm_motion": True})
     with gate:
-        assert "error" in bundle.dispatch("head", {"action": "look_at", "confirm_motion": True})
+        with pytest.raises(RuntimeError, match="running another motion"):
+            bundle.dispatch("head", {"action": "look_at", "confirm_motion": True})
     execute.assert_not_called()
     accepted = bundle.dispatch("head", {"action": "move_pos", "yaw": 8, "pitch": None, "confirm_motion": True})
     assert accepted["state"] == "running"
@@ -505,7 +531,8 @@ def test_card_dispatch_respects_confirmation_lifecycle_and_shared_gate(monkeypat
                       "target_deg": {"yaw": 8, "pitch": 0}, "actual_deg": {"yaw": 8, "pitch": 0}}
     assert bundle.dispatch("head", {"action": "status"})["last_result"] == result
     assert bundle.dispatch("head", {"action": "stop"}) == {"state": "idle"}
-    assert "error" in bundle.dispatch("head", {"action": "look_at", "confirm_motion": True})
+    with pytest.raises(RuntimeError, match="head card is stopped"):
+        bundle.dispatch("head", {"action": "look_at", "confirm_motion": True})
 
 
 @pytest.mark.parametrize("stop_action", ["stop", "cancel"])
@@ -561,8 +588,9 @@ def test_disabled_motion_keeps_form_available_without_admitting_an_action(monkey
     assert card.dispatch("info", {})["name"] == "head"
     for action in ("start", "status"):
         assert card.dispatch(action, {})["state"] == "unavailable"
-    assert card.dispatch("move_pos", {"confirm_motion": True})["state"] == "unavailable"
-    assert card.dispatch("look_at", {"confirm_motion": True})["state"] == "unavailable"
+    for action in ("move_pos", "look_at"):
+        with pytest.raises(RuntimeError, match="HELIOS_JOINT_MOVE_ENABLED=0"):
+            card.dispatch(action, {"confirm_motion": True})
     assert card.dispatch("stop", {}) == {"state": "idle"}
     tls_context.assert_not_called()
 
@@ -571,9 +599,8 @@ def test_invalid_completion_endpoint_reports_an_english_error(monkeypatch):
     monkeypatch.setenv("AGENT_CORE_URL", "http://localhost:15678")
     card = HeliosHeadPosition(InexJointController(STATE_URL), motion_gate=threading.Lock())
     card.start()
-    assert card.dispatch("look_at", {"confirm_motion": True}) == {
-        "error": "AGENT_CORE_URL must be a valid HTTPS URL",
-    }
+    with pytest.raises(ValueError, match="AGENT_CORE_URL must be a valid HTTPS URL"):
+        card.dispatch("look_at", {"confirm_motion": True})
     assert card.cancel is None
 
 

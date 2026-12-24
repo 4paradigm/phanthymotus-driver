@@ -32,6 +32,7 @@ PARTS = PART_IDS
 # include/robot_manager/robot_manager_msgs.h:69-70.
 # https://github.com/4paradigm/phanthymotus-driver/pull/649
 HEAD_PART = 3
+HMI_PARTS = {**PARTS, "head": HEAD_PART}
 #: Per part: joint/state group, plan/status group, axis count, powered_mask bit.
 #: "body" is the four-axis waist: leg lift j1..j3 and waist yaw j4.
 LAYOUT = {
@@ -72,6 +73,10 @@ RELEASE_WAIT_S = LEASE_RELEASE_TIMEOUT_S + 8
 
 class InexRejected(RuntimeError):
     """An explicit error from the HMI, distinct from an ambiguous transport failure."""
+
+    def __init__(self, message, *, result=None):
+        super().__init__(message)
+        self.result = {} if result is None else result
 
 
 def _integer(value, name):
@@ -144,7 +149,7 @@ class InexSession:
 
     def __init__(self, side):
         self.side = side
-        self.part = HEAD_PART if side == "head" else PARTS[side]
+        self.part = HMI_PARTS[side]
         self.group, self.plan_group, self.axes, self.power_bit = LAYOUT[side]
         self.snapshot = None
         self.socket = None
@@ -365,7 +370,7 @@ class InexSession:
                 raise RuntimeError(f"iNex rejected {method}: {msg.get('error')}")
             for field in ("status", "reject_reason", "error_code"):
                 if field in reply and _integer(reply[field], field) != 0:
-                    raise InexRejected(f"iNex rejected {method}: {field}={reply[field]}")
+                    raise InexRejected(f"iNex rejected {method}: {field}={reply[field]}", result=reply)
             # Some head HMI replies omit status. Those callers verify the
             # motion result from feedback and still reject explicit errors.
             if not feedback_ack and not method.startswith("session/") and not ({"status", "error_code"} & reply.keys()):
@@ -488,7 +493,7 @@ class InexSession:
     async def soft_limits(self, target_side=None, *, lease=True):
         side = self.side if target_side is None else target_side
         axes = LAYOUT[side][2]
-        part = HEAD_PART if side == "head" else PARTS[side]
+        part = HMI_PARTS[side]
         result = await self.rpc("robot/get_soft_limits", {"part": part}, lease=lease)
         if _integer(result.get("n"), "soft limit axis count") != axes:
             raise RuntimeError("invalid iNex soft limit count")
