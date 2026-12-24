@@ -1585,6 +1585,14 @@ def test_eef_grasp_release_and_stop_preempt_blocking_grasp_wait(ros_stubs, monke
     assert grasp_res.get("interrupted") is True
     assert rel_res.get("mode") == "release"
 
+    # Also verify an interrupted `control/grasp` command is mapped to `status: "error"`
+    # and NOT cached in `_completed_acks` (so `armnavi` never retreats on an empty hand).
+    plugin._command_executor = lambda op, a: {"state": "interrupted", "interrupted": True, "side": "left", "held": None}
+    ack_int = plugin._handle_grasp_cmd("req-int-1", "grasp", {"side": "left"})
+    assert ack_int["status"] == "error"
+    assert ack_int["error"]
+    assert "req-int-1" not in plugin._completed_acks
+
     # Also verify `arm_servo.info()` exposes `effective_max_arm_speed` reflecting burst headroom
     arm_plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.5, "burst_jitter_slack_ticks": 0.6}, "tianyi", ros2)
     info = arm_plugin.dispatch("info", {})

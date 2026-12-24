@@ -839,6 +839,24 @@ def test_velocity_limit_tolerates_single_burst_jitter_when_opted_in_only():
                 break
         assert rejected_sustained is True, f"expected sustained {fast_wall_ms} ms spacing to be rejected"
 
+    # High-rate (200 Hz, 5 ms spacing) micro-step blast (> 16 frames within 200 ms) must
+    # preserve the oldest 200 ms anchor rather than evicting it at entry #16, keeping
+    # the sustained velocity ceiling bounded to <= 1.15x max_velocity at any blast rate.
+    clock7, apply7 = FakeClock(), Recorder()
+    sink7 = ControlSink(raw, apply7, clock=clock7, wall_clock=clock7, burst_velocity_window=True)
+    t7 = clock7()
+    assert sink7.submit(message(clock7, [0.0, 0.0], seq=1, stamp_ms=t7)).verdict is Verdict.APPLIED
+    rejected_200hz = False
+    for seq_n in range(2, 45):
+        clock7.advance(5)
+        # 0.0029 rad / 5 ms = 0.58 rad/s (1.16x of 0.5 rad/s) with forged +6 ms stamps
+        out = sink7.submit(message(clock7, [0.0029 * (seq_n - 1), 0.0], seq=seq_n, stamp_ms=t7 + 6 * (seq_n - 1)))
+        if out.verdict is Verdict.REJECTED:
+            assert "would move at" in out.reason
+            rejected_200hz = True
+            break
+    assert rejected_200hz is True, "200 Hz micro-step blast at 1.16x max_velocity must be rejected"
+
 
 # ── 7. force-torque abort ────────────────────────────────────────────────────
 

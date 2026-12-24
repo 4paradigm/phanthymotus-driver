@@ -144,7 +144,7 @@ def build_inspire_eef_profile(
     """Build Tianyi 2.0's `motus.eef_profile/1` declaration for Inspire 6-DoF hands.
 
     Uses C-mouth forward insertion (`+Z_tcp = -Z_palm`, `approach_mode="side"`):
-    `armnavi` aligns the open C-mouth (`x_palm = +4.5 cm, z_palm = -12.5 cm`) behind the
+    `armnavi` aligns the open C-mouth (`x_palm = +5.8 cm, z_palm = -12.5 cm`) behind the
     object along `shoulder -> object` (with automatic multi-candidate obstacle detours and
     flat-object pitch adaptation) so the four fingers pass on the outer side and the open
     thumb passes on the inner side cleanly into the web of the thumb.
@@ -430,7 +430,7 @@ def plan_grasp_alignment(
     # Axial C-mouth insertion along `+Z_tcp = -Z_palm`:
     # - Median front-surface depth sits ~0.15*W behind the frontmost tangent, so advancing
     #   by `surface_to_center_m ≈ 0.35*W` seats the object's true geometric center in the
-    #   C-mouth pocket (`x_palm=+4.5 cm, z_palm=-12.5 cm`).
+    #   C-mouth pocket (`x_palm=+5.8 cm, z_palm=-12.5 cm`).
     # - For wider objects (`0.5*W > _INSPIRE_WEB_DEPTH_M`), back off slightly so the thumb
     #   web (-3.2 cm behind TCP) seats gently against the front wall without shoving it.
     # - For `pinch` (small/flat/lying objects), fingertips sit ~7.5 cm ahead of the palm
@@ -760,7 +760,7 @@ class TianyiEefGraspPlugin:
                     },
                     "wait_s": {
                         "type": "number",
-                        "description": "grasp/hold 后等待手部反馈判稳的秒数（默认 0.35，0 表示不等待）",
+                        "description": "grasp/hold 后等待手部反馈判稳的秒数（默认 0.95，0 表示不等待）",
                     },
                 },
                 "required": ["action"],
@@ -1082,7 +1082,16 @@ class TianyiEefGraspPlugin:
                     res = self.dispatch(op, cmd_args)
             except Exception as exc:
                 res = {"state": "error", "error": str(exc)}
-            is_err = isinstance(res, dict) and (res.get("state") == "error" or "error" in res)
+            is_err = isinstance(res, dict) and (
+                res.get("state") in ("error", "interrupted")
+                or bool(res.get("interrupted"))
+                or "error" in res
+            )
+            err_msg = ""
+            if is_err:
+                err_msg = str((res or {}).get("error") or (res or {}).get("message") or "")
+                if not err_msg and ((res or {}).get("interrupted") or (res or {}).get("state") == "interrupted"):
+                    err_msg = "抓握动作被中断"
             ack = {
                 "schema": "motus.grasp/1",
                 "req_id": req_id,
@@ -1094,7 +1103,7 @@ class TianyiEefGraspPlugin:
                 "held_sides": (res or {}).get("held_sides"),
                 "grasp_status": (res or {}).get("grasp_status"),
                 "align_and_insert": (res or {}).get("align_and_insert"),
-                "error": str((res or {}).get("error") or "") if is_err else "",
+                "error": err_msg,
                 "stamp_ms": int(time.time() * 1000),
             }
         finally:

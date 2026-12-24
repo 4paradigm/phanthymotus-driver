@@ -343,10 +343,14 @@ class ControlSink:
                 else _HISTORY_MIN_MS
             )
             cutoff = now - keep_ms
-            while len(self._apply_history) > _HISTORY_MAX_ENTRIES or (
-                len(self._apply_history) > 2 and self._apply_history[0][0] < cutoff
-            ):
+            while len(self._apply_history) > 2 and self._apply_history[0][0] < cutoff:
                 self._apply_history.pop(0)
+            # Under a high-rate blast (> _HISTORY_MAX_ENTRIES within `keep_ms`), evict
+            # interior samples (index 1) rather than the oldest anchor (index 0) so the
+            # full `keep_ms` retention horizon (`max(200 ms, 4 / expected_hz)`) stays
+            # intact and the <= 1.15x sustained ceiling holds at any blast rate.
+            while len(self._apply_history) > _HISTORY_MAX_ENTRIES:
+                self._apply_history.pop(1)
         self._command_expires_ms = expires_at_ms if hold_on_expiry else None
         self._active = True
         self._holding = False

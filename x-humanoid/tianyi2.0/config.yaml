@@ -128,7 +128,7 @@ plugins:
     # - 注意：与 hand 卡共享 x-resource: ["hand_l", "hand_r"]，同画布请二选一避免资源冲突。
     enabled: true
     stage_delay_s: 0.25
-    feedback_wait_s: 0.35
+    feedback_wait_s: 0.95
   servo:
     # 执行模型（VLA 等）的连续控制入口：26 维 = 14 臂(rad) + 12 指(0 张开..1 握紧)。
     #
