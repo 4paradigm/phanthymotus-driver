@@ -33,6 +33,53 @@
 
 控制链使用独立1秒HTTP超时，不继承通用50秒worker超时。ControlSink看门狗回调仅清零本地指令、标记待停；Drive/Stop/ObserveStatus在控制锁外通过单一I/O通道顺序执行。stop/pause先标记暂停/终止，再至多等待I/O锁150ms；已阻塞则返回stop_outcome_unconfirmed并保留资源。获得通道后Stop和状态查询各受1秒传输超时限制，线程退出检查200ms；未确认停车/线程退出前不释放资源，需重试stop。info不等待生命周期锁；配置和resume不能绕过未完成停车。硬件Drive仍带100ms看门狗和绝对过期时间；HTTP超时并不能取消已经送到板端的RPC，不将超时解释为停车完成。
 
+### loco_servo — Navi 连续速度控制
+
+这是独立的单实例执行卡。原有 `base_servo` 的名称、参数和连线保留。每个画布只接一张底盘速度执行卡。`base_drive` 继续负责定时、定距和定角度动作，感知、路径决策和避障由上游提供。
+
+#### 接线与启动
+
+1. 在左侧 Y1 工具列表搜索 `loco_servo`，从工具旁的齿轮进入共享配置。第一次保留 `dry_run=true`。共享齿轮在项目运行期间锁定。需要持久保存时，先关闭智能控制，保存后重启项目。运行中的调整见下文。
+2. 将 Navi 的 `control/velocity` 输出接到本卡。将 `loco_state` 的第二口 `state/odom` 接回 Navi，按导航任务接好目标和深度等感知输入。本卡自行旁听同一 Y1 的里程计。
+3. 启动项目，点卡片右上角的「详情」查看模式、收帧、校验和输出速度。卡面只提供 `pause` 和 `resume`。调用 `info` 可查看完整的 `input_topic`、`control_interface`、限幅后的 `output` 与 `counts`。空跑不占用底盘，不调用准入、运动或停车接口。
+4. 关闭空跑后，启动项目只会返回 `state=ready`、`armed=false`、`awaiting_confirmation=true`。此时没有订阅速度流。仅在现场具备测试条件且操作者明确同意本次运动后，选择 `resume`，将 `confirm_motion` 填为布尔值 `true` 并执行。每次恢复都需要本次确认。确认字段不写入共享配置。每次执行前核对表单，先前输入的内容可能仍在。通过「详情」核对实控状态或检查 `info` 中的 `armed=true`。只有本次准入后的新指令可生效。
+5. `pause` 取消等待或暂停并解绑订阅，中断钩子也调用它。关闭项目会调用 `stop`。有过运动指令时，须收到停车回执且原厂状态报告 `moving=false` 才可交权。停车超时或状态未知时保留占用，处理现场异常后重试暂停或停止，核对控制权已释放。若单独重启 Navi 导致序号重置，需暂停再恢复本卡，实控要重新确认。也可一起重启项目。回退时关闭项目，再将 Navi 的速度输出改接原卡，按原卡流程启动。
+
+#### 运行中调参和控制权交接
+
+- **画布临时调参**　项目运行时先执行 `pause`，再选择 `resume`。可以填写 `speed_preset`、`wz_limit`、`rotate_only`，留空沿用当前配置。实控仍需本次确认。仅在恢复成功后使用新值。调参不会写回共享齿轮。后续画布动作可能重发保存的配置，查看现值用 `info`。
+- **驱动即时调参**　通过 MCP 给 `loco_servo` 发送 `{"action":"config","speed_preset":"slow"}` 等配置。相同配置不打断控制，无效组合整批拒绝。运行中收紧限速、减小加速度或切到只转时，驱动清队列并停车，实控须确认停稳，随后仅接收配置变更后的新指令。保留当前来源和序号校验，从零重新加速。等待在途写入超时或停车失败时保留旧设置和控制权，先处理故障并重试暂停。
+- **需要重新确认的情况**　切换空跑模式会暂停。实控期间扩大运动范围、增加加速度、调整车身尺寸或最小速度时也会暂停。检查 `state`、`armed`，通过 `resume` 恢复。关闭空跑或保存设置不会自动取得实控权。
+- **Navi 重新协商**　驱动立即按新设置限幅，已启动的 Navi 沿用启动时读取的参数。`navi_restart_required=true` 表示当前控制接口与本卡启动时不同。需要让规划器采用新上限、阈值或车身尺寸时，先保存设置再一起重启项目。尤其在车身外缘扩大时，核对新尺寸已生效再恢复实控。
+- **自动交接**　`base_drive.move`、`base_drive.move_relative`、`controlled_spatial.navigate_to_pose` 和 `controlled_spatial.navigate_to_tag` 通过参数及运动确认检查后，可以请求实控中的新卡暂停。确认停止与释放后才能接管。相对移动在交接完成后读取里程计原点。交接期间拒绝第三方抢占，停车结果未知时不执行新动作。动作结束后伺服保持暂停，不重放旧速度。空跑只旁听。旧 `base_servo`、其他控制者和地图编辑沿用原有互斥规则。
+
+#### 参数与协议
+
+| 配置 | 行为 |
+|---|---|
+| `speed_preset` | `slow`、`normal`、`fast` 分别为 0.15、0.30、0.50 m/s。默认 normal。选择 `custom` 时使用 `max_linear_speed_mps`。所有档位都受本机 `base_drive` 平移上限约束。 |
+| `max_vy`、`wz_limit` | 分别限制横移（m/s）和转向（rad/s）。默认本机上限。`max_vy=0` 可禁用横移，Navi 在下次协商时读取该约束。对 X、Y 等比例限幅，保留斜向目标方向，平移合速不能突破当前档位。 |
+| `linear_acceleration`、`angular_acceleration` | 默认 0.3 m/s²、0.6 rad/s²。按照新帧的单调接收间隔限制平移速度矢量和角速度增量，单次最多增加一个期望周期的步长。明确给零的轴直接归零。 |
+| `rotate_only` | 开启后强制清零前后和横移，只保留转向。与 `dry_run` 一起提供给 Navi。 |
+| `min_vx`、`min_vy`、`min_wz`、`min_wz_moving` | 依次为前后、横移、原地转向和移动中转向的实测最小有效速度，单位 m/s 或 rad/s。未标定时保持全 0。非零阈值仅供 Navi 规划使用，执行端不抬高小指令。见[最小有效速度离线标定](LOCO_CALIBRATION.md)。 |
+| `footprint_half_width` | 导航姿态下从底盘中心线到左右最外缘的较大值（m），包含双臂、附件及实际载荷。填实测值后通过 `control_interface.footprint.half_width` 提供给 Navi。未测填 0，省略整个 footprint，使用 Navi 自身默认值。 |
+| `turn_radius_m` | 从原地旋转中心到最远外缘的实测距离（m）。填 0 不声明。非零时必须填写半宽，且半径不小于半宽。 |
+
+输入为 Core 域 42 的 `std_msgs/String`，默认话题 `/actucore/navi/cmd`，画布接线提供的 `input_topic` 优先。协议为 `motus.control/1`，`mode=twist`，机身坐标系 `base_link`。六轴顺序为 `[vx, vy, vz, wx, wy, wz]`，只接受前后、横移和转向。转向使用 rad/s，区别于 `base_drive.move` 的度每秒。
+
+`ControlSink` 校验消息、时效、来源和序号。默认期望 10 Hz，速度下发上限 20 Hz。非零指令取最新帧，合法零速立即锁存停车，后续运动不能覆盖。TTL 上限 500 ms，观测有效期 500 ms，未来时间容差 50 ms，接收看门狗 300 ms，硬件看门狗默认 100 ms。刷新只沿用原速度与截止时间。剩余不足 20 ms 不发 Drive。硬件看门狗超时也终止旧帧刷新。控制器、里程计、厂商接口的时钟需分别核对。
+
+#### 用 info 定位速度问题
+
+诊断接口仍兼容 `read` 别名。画布通过「详情」调用 `info`，仅展示摘要。
+
+- `counts.received / validated / dry_run_frames` 分别统计本次会话接收、校验通过和空跑校验通过的帧数。`coalesced` 统计被更新运动帧替换的数量。
+- `drive_calls` 统计发往 worker 的速度请求，包含刷新。`accepted` 只计成功回执，`applied` 只计成功的新运动帧。`rejected / expired / refused / rpc_errors` 分别跟踪输入拒绝、时效问题、后端拒绝和调用异常。时效拒绝也可能计入输入拒绝。`stop_calls` 是停车请求次数。
+- `last_command` 包含序号、观测及指令时间、接收时间、处理时间、排队耗时和限幅前后速度。`last_drive` 显示最近一次请求、是否刷新、回执和往返时间。两者按 `seq` 关联。`stop_reason` 记录最近一次归零原因。若 10 Hz 时观测已过 420 ms，只剩 80 ms，下一帧到来前仍应停车。此时先排查上游延迟和时钟偏差。
+- `measured` 是最近一条有效的 `motus.odom/1` 机身速度，未知轴为 null。缺少有效反馈或样本超过 500 ms 时整项为 null。按时间戳对齐时检查 `clock_verified`。空跑拟输出、厂商接受和实车运动是三项独立证据。
+
+新卡与原卡、定距移动和原厂导航共用 Y1 的 MotionGate。实控需确认原厂导航空闲、底盘静止且处于正常自主模式。worker 用会话和递增序号拒绝迟到的写入。主进程和 worker 需要使用同一版镜像。此机制仅约束本驱动链路，其他控制终端仍需现场协调。
+
 ### arm_gesture
 
 `action`先选类别，画布按x-action-params显示该类别专属的预设下拉；只用驱动现有协议，不修改前端。类别为posture（16）、box_handling（39）、depalletize（22）、pick_place（45）、eef_cnc（15）、lift_planning（2）、maintenance（14），共153项，每项有中文名称，执行映射仍使用原厂avatar动作。

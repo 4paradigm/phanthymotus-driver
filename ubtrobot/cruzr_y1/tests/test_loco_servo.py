@@ -1,0 +1,670 @@
+"""以模拟时钟、真实画布包装层和模拟原厂接口回放 Y1 速度流。"""
+import json
+import math
+import sys
+import threading
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from base_servo import BaseServoPlugin
+from canvas_lifecycle import CanvasCard
+from cards import MotionGate
+from common.odom import build_sample
+from common.vendor_runtime import DriverBundle
+from loco_servo import LocoServoPlugin, OWNER
+from native_backend import NativeBackend
+
+
+class ServoTests(unittest.TestCase):
+    def setUp(self):
+        self.ms = -1000
+        clock = SimpleNamespace(monotonic=lambda: (self.ms + 1_000_000) / 1000,
+                                time=lambda: (self.ms + 1_000_000_000) / 1000)
+        for name in ('loco_stream', 'native_backend', 'base_servo', 'common.control.sink'):
+            self.enter(patch(name + '.time', clock))
+        self.node = Mock()
+        self.ros = SimpleNamespace(ctx_core=object(), executor_core=Mock())
+        self.enter(patch.dict(sys.modules, {
+            'rclpy.node': SimpleNamespace(Node=Mock(return_value=self.node)),
+            'rclpy.qos': SimpleNamespace(qos_profile_sensor_data=object()),
+            'std_msgs.msg': SimpleNamespace(String=object())}))
+        self.gate, self.worker, self.rpc = MotionGate(), Mock(), Mock()
+        self.status = dict(mode='CHASSIS_MODE_AUTONOMOUS', moving=False, estop=False, fault=False)
+        self.writes = []
+        self.rpc.call.side_effect = self.factory_call
+        backend = NativeBackend(Mock(), self.rpc, Mock())
+        backend.spatial.idle = Mock()
+        self.worker.call.side_effect = lambda method, **kw: backend.call(method, kw)
+        self.card = LocoServoPlugin({}, {}, 'test', self.ros, self.worker, self.gate)
+        self.bundle = DriverBundle([CanvasCard(self.card)])
+        self.bundle.start_all()
+
+    def enter(self, patcher):
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def factory_call(self, board, device, operation, args=None, **kwargs):
+        if operation == 'ObserveStatus':
+            return {'current': self.status}
+        if operation not in ('Drive', 'Stop'):
+            raise AssertionError(operation)
+        self.writes.append((self.ms, operation, args))
+        return {}
+
+    def call(self, action, **kwargs):
+        with patch('threading.Thread') as thread:
+            thread.return_value.is_alive.return_value = False
+            return self.bundle.dispatch('loco_servo', {'action': action, **kwargs})
+
+    def activate(self, dry=False, **kwargs):
+        self.assertEqual('idle', self.call('config', dry_run=dry, **kwargs)['state'])
+        self.assertEqual('ready', self.call('start')['state'])
+        if not dry:
+            self.assertTrue(self.call('resume', confirm_motion=True)['armed'])
+        self.ms = 0
+
+    def send(self, seq=1, x=.30, y=0, w=0, age=0, **kwargs):
+        now = 1_000_000_000 + self.ms
+        msg = dict(schema='motus.control/1', mode='twist', dof=6, source='navi', seq=seq,
+                   priority=50, values=[x, y, 0, 0, 0, w], stamp_ms=now,
+                   obs_stamp_ms=now-age, ttl_ms=200)
+        msg.update(kwargs)
+        data = SimpleNamespace(data=json.dumps(msg))
+        self.card._receive(data, self.card.stream)
+        return data
+
+    def test_clean_start_and_manual_confirmation_through_canvas(self):
+        self.assertEqual('idle', self.call('info')['state'])
+        self.call('config', dry_run=False)
+        waiting = self.call('start', input_topic='/custom/cmd', instance_id='one')
+        self.assertTrue(waiting['awaiting_confirmation'])
+        self.assertFalse(waiting['armed'])
+        self.assertEqual('error', self.call('start')['state'])
+        for bad in (False, 1, 'true', None):
+            self.assertEqual('error', self.call('resume', confirm_motion=bad)['state'])
+        self.node.create_subscription.assert_not_called()
+        self.worker.call.assert_not_called()
+        self.assertIsNone(self.gate.owner)
+        self.assertEqual('paused', self.call('pause')['state'])
+        self.assertEqual('paused', self.call('config', dry_run=False)['state'])
+        armed = self.call('resume', confirm_motion=True)
+        self.assertTrue(armed['armed'])
+        self.assertEqual('/custom/cmd', armed['topic_in'][0]['topic'])
+        self.assertEqual(OWNER, self.gate.owner)
+        self.assertEqual('ready', self.call('config', dry_run=False)['state'])
+        self.assertEqual('paused', self.call('config', dry_run=True)['state'])
+        self.assertFalse(self.call('info')['armed'])
+        self.assertIsNone(self.gate.owner)
+        self.assertEqual('idle', self.call('stop', instance_id='one')['state'])
+        self.assertIsNone(self.gate.owner)
+        self.assertFalse(self.writes)
+
+    def test_invalid_config_cannot_fall_back_to_real_mode(self):
+        self.call('config', dry_run=False)
+        self.assertEqual('error', self.call('config', confirm_motion=True)['state'])
+        self.assertEqual('error', self.call('start')['state'])
+        self.assertEqual('idle', self.call('config', dry_run=True)['state'])
+        for topic in ('bad', '/bad/', '/bad//cmd', '/1bad', None):
+            self.assertEqual('error', self.call('start', input_topic=topic)['state'])
+        self.assertEqual('ready', self.call('start')['state'])
+        self.worker.call.assert_not_called()
+
+    def test_dry_run_never_claims_or_calls_worker_and_ignores_stale_odom(self):
+        self.gate.claim('cruzr_servo')
+        self.activate(dry=True)
+        self.send()
+        self.card._tick()
+        info = self.call('read')
+        self.assertIsNone(info['measured'])
+        self.assertEqual(1, info['counts']['dry_run_frames'])
+        self.assertEqual(0, info['counts']['drive_calls'])
+        self.assertAlmostEqual(.03, info['output'][0])
+        sample = build_sample(stamp_ms=1_000_000_000, twist=[.02, None, None, None, None, -.3])
+        def publish(**extra):
+            self.card._odom(SimpleNamespace(data=json.dumps({**sample, **extra})), self.card.stream)
+        publish(frame='world')
+        publish(units={'angular': 'deg/s'})
+        self.assertIsNone(self.call('info')['measured'])
+        publish()
+        self.assertEqual(.02, self.call('read')['measured']['vx'])
+        self.assertIsNone(self.call('read')['measured']['vy'])
+        self.ms += 501
+        self.card._tick()
+        self.assertIsNone(self.call('read')['measured'])
+        self.call('pause')
+        self.call('resume')
+        self.call('stop')
+        self.assertEqual('cruzr_servo', self.gate.owner)
+        self.worker.call.assert_not_called()
+
+    def replay(self, age):
+        self.activate()
+        for self.ms in range(0, 1000, 20):
+            if self.ms % 100 == 0:
+                self.send(self.ms // 100 + 1, age=age)
+            self.card._tick()
+        speeds = [args['velocity']['linear_x'] for _, name, args in self.writes if name == 'Drive']
+        stops = sum(name == 'Stop' for _, name, _ in self.writes)
+        return self.call('read'), speeds, stops
+
+    def test_300ms_healthy_lease_ramps_without_renewing_original_ttl(self):
+        info, speeds, stops = self.replay(300)
+        self.assertAlmostEqual(.30, max(speeds))
+        self.assertEqual(0, stops)
+        self.assertEqual(10, info['counts']['applied'])
+        self.assertEqual(len(speeds), info['counts']['accepted'])
+        self.assertEqual(len(speeds), info['counts']['drive_calls'])
+        self.assertGreater(len(speeds), 10)
+        self.assertEqual(1_000_001_100, info['last_drive']['expires_wall_ms'])
+        self.assertEqual(300, info['last_command']['observation_age_ms'])
+
+    def test_420ms_cannot_bridge_a_gap_longer_than_remaining_observation(self):
+        info, speeds, stops = self.replay(420)
+        self.assertEqual((10, 10), (len(speeds), stops))
+        self.assertAlmostEqual(.03, max(speeds))
+        self.assertEqual('observation_expired', info['stop_reason'])
+        self.assertTrue(info['stop_confirmed'])
+        self.assertTrue(all(args['watchdog_timeout'] <= 80_000_000
+                            for _, op, args in self.writes if op == 'Drive'))
+
+    def test_490ms_expired_before_rpc_never_counts_as_applied(self):
+        info, speeds, stops = self.replay(490)
+        self.assertEqual(([], 0), (speeds, stops))
+        self.assertEqual(10, info['counts']['validated'])
+        self.assertEqual(10, info['counts']['expired'])
+        self.assertEqual(0, info['counts']['applied'])
+        self.assertEqual('insufficient_watchdog_budget', info['stop_reason'])
+
+    def test_510ms_dropped_before_backend(self):
+        info, speeds, stops = self.replay(510)
+        self.assertEqual(([], 0), (speeds, stops))
+        self.assertEqual(10, info['counts']['rejected'])
+        self.assertEqual(0, info['counts']['validated'])
+
+    def test_direction_and_combined_acceleration(self):
+        self.activate(speed_preset='custom')
+        for i in range(1, 33):
+            self.ms += 50
+            self.card._tick()
+            self.ms += 50
+            self.send(i, .6, -.6, 2.)
+            self.card._tick()
+            x, y, *_, yaw = self.card.stream.output
+            self.assertAlmostEqual(x, -y)
+            self.assertAlmostEqual(min(.8, i * .03), math.hypot(x, y))
+            self.assertAlmostEqual(min(1., i * .06), yaw)
+        self.ms += 50
+        self.card._tick()
+        self.ms += 50
+        self.send(33, 0, -.8)
+        self.card._tick()
+        self.assertAlmostEqual(-.8 / math.sqrt(2) - .03, self.card.stream.output[1])
+        self.assertEqual(0, self.card.stream.output[0])
+
+    def test_rotation_only_clears_translation_and_restart_requires_new_input(self):
+        self.activate(rotate_only=True, wz_limit=.1)
+        for i in range(1, 4):
+            self.ms += 50
+            self.card._tick()
+            self.ms += 50
+            self.send(i, -.3, .2, -.3)
+            self.card._tick()
+        self.assertEqual((0, 0, 0, 0, 0, -.1), self.card.stream.output)
+        self.send(4, .2, .2, 0)
+        self.card._tick()
+        self.assertEqual('Stop', self.writes[-1][1])
+        self.call('stop')
+        self.call('config', rotate_only=False)
+        self.call('start')
+        self.call('resume', confirm_motion=True)
+        self.card._tick()
+        self.assertFalse(any(self.card.stream.output))
+
+    def test_zero_is_immediate_before_latest_motion_and_not_replaced_by_invalid_zero(self):
+        self.activate()
+        self.send()
+        self.card._tick()
+        self.ms = 5
+        self.send(2, x=-.1)
+        self.send(3, x=0)
+        self.send(4, x=0, frame='map')
+        self.send(5, x=0, y=.3)
+        self.card._tick()
+        self.assertEqual(['Drive', 'Stop'], [op for _, op, _ in self.writes])
+        self.ms = 100
+        self.card._tick()
+        self.assertAlmostEqual(.03, self.writes[-1][2]['velocity']['linear_y'])
+        self.assertEqual(0, self.writes[-1][2]['velocity']['linear_x'])
+
+    def test_invalid_frames_before_motion_do_not_reach_worker(self):
+        self.activate()
+        for i, changes in enumerate((
+            {'frame': 'map'}, {'frame': None}, {'mode': 'joint_position'},
+            {'dof': 3}, {'schema': 'motus.control/2'}, {'ttl_ms': 501},
+            {'obs_stamp_ms': None}, {'obs_stamp_ms': 1_000_100_000},
+            {'values': [0, 0, 1, 0, 0, 0]}, {'values': [0, 0, 0, .1, 0, 0]},
+            {'values': [0, 0, 0, 0, -.1, 0]}, {'gripper': 1},
+            {'values': [True] * 6}, {'values': [math.nan] * 6},
+            {'seq': False}, {'ttl_ms': 0}, {'stamp_ms': 1_000_300_000},
+        )):
+            self.ms += 100
+            self.send(**{'seq': i, **changes})
+            self.card._tick()
+        self.assertEqual(i + 1, self.card.stream.counts['rejected'])
+        self.assertFalse(self.writes)
+        json.dumps(self.call('info'), allow_nan=False)
+
+    def test_replay_and_old_session_never_move(self):
+        self.activate()
+        self.send(2, -.3)
+        self.card._tick()
+        self.assertLess(self.card.stream.output[0], 0)
+        self.ms += 10
+        self.send(2, x=0)
+        self.send(1)
+        self.ms += 50
+        self.card._tick()
+        self.assertEqual(2, self.card.stream.counts['rejected'])
+        self.assertEqual(1, self.card.stream.counts['applied'])
+        old = self.card.stream
+        queued = self.send(3)
+        self.call('pause')
+        self.ms += 100
+        self.assertEqual('error', self.call('resume')['state'])
+        self.call('resume', confirm_motion=True)
+        self.card._receive(queued, old)
+        self.card._receive(queued, self.card.stream)
+        self.card._tick()
+        self.assertEqual(1, self.card.stream.counts['received'])
+        self.assertEqual(1, self.card.stream.counts['rejected'])
+        self.assertIsNone(self.card.stream.last_drive)
+
+    def test_pending_age_is_charged_and_same_command_never_increases_speed(self):
+        self.activate()
+        self.send()
+        self.ms = 60
+        self.card._tick()
+        self.assertEqual(60, self.card.stream.last['wait_ms'])
+        self.ms = 120
+        self.card._tick()
+        self.assertEqual(1, self.card.stream.counts['applied'])
+        self.assertEqual(2, self.card.stream.counts['accepted'])
+        self.assertAlmostEqual(.03, self.card.stream.output[0])
+        self.ms = 200
+        self.card._tick()
+        self.assertEqual('Stop', self.writes[-1][1])
+        self.assertEqual('ttl_expired', self.card.stream.stop_reason)
+
+    def test_shared_gate_both_orders_and_foreign_navigation(self):
+        old = BaseServoPlugin({}, {}, 'test', self.ros, self.worker, self.gate)
+        self.activate()
+        with patch('threading.Thread') as thread:
+            thread.return_value.is_alive.return_value = False
+            self.assertEqual('error', old.dispatch('start', dict(dry_run=False, confirm_motion=True))['state'])
+            self.assertEqual(OWNER, self.gate.owner)
+            self.call('pause')
+            self.assertEqual('ready', old.dispatch('start', dict(dry_run=False, confirm_motion=True))['state'])
+            self.assertIn('cruzr_servo', self.call('resume', confirm_motion=True)['error'])
+            self.assertEqual('cruzr_servo', self.gate.owner)
+            old.stop()
+        for other in ('cruzr_move_1', 'factory_navigation'):
+            self.gate.claim(other)
+            self.assertIn(other, self.call('resume', confirm_motion=True)['error'])
+            self.assertEqual(other, self.gate.owner)
+            self.gate.release(other)
+        self.assertFalse(self.writes)
+
+    def test_failed_admission_and_partial_subscription_never_brake(self):
+        self.call('config', dry_run=False)
+        self.call('start')
+        self.status['estop'] = True
+        self.assertEqual('error', self.call('resume', confirm_motion=True)['state'])
+        self.status['estop'] = False
+        self.node.create_subscription.side_effect = [Mock(), RuntimeError('ROS failed')]
+        self.assertEqual('error', self.call('resume', confirm_motion=True)['state'])
+        self.node.destroy_subscription.assert_called_once()
+        self.assertIsNone(self.gate.owner)
+        self.assertFalse(self.writes)
+
+    def test_stop_unconfirmed_retains_ownership_and_requires_retry(self):
+        self.activate()
+        self.send()
+        self.card._tick()
+        self.status['moving'] = True
+        self.assertEqual('error', self.call('stop')['state'])
+        self.assertEqual(OWNER, self.gate.owner)
+        self.assertFalse(self.call('info')['stop_confirmed'])
+        self.assertEqual('error', self.call('resume', confirm_motion=True)['state'])
+        self.status['moving'] = False
+        self.assertEqual('idle', self.call('stop')['state'])
+        self.assertIsNone(self.gate.owner)
+
+    def test_backend_expiry_and_blocked_drive_do_not_authorize_refresh_or_handover(self):
+        self.activate()
+        real = self.worker.call.side_effect
+        entered, release = threading.Event(), threading.Event()
+
+        def slow(method, **kw):
+            if method == 'chassis.drive':
+                entered.set()
+                release.wait(2)
+                return {'accepted': False, 'expired': True}
+            return real(method, **kw)
+
+        self.worker.call.side_effect = slow
+        self.send()
+        t = threading.Thread(target=self.card._tick)
+        t.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.assertEqual('error', self.call('stop')['state'])
+            self.assertEqual(OWNER, self.gate.owner)
+            self.assertFalse(self.call('info')['armed'])
+        finally:
+            release.set()
+            t.join(1)
+        self.assertEqual(0, self.card.stream.counts['applied'])
+        self.assertEqual(1, self.card.stream.counts['expired'])
+        self.assertEqual('idle', self.call('stop')['state'])
+        self.assertIsNone(self.gate.owner)
+
+    def test_worker_stall_must_not_revive_expired_hardware_watchdog(self):
+        self.activate()
+        self.send()
+        self.card._tick()
+        self.ms = 80
+        self.send(2)
+        self.ms = 150
+        self.card._tick()
+        self.card._tick()
+        self.assertEqual(['Drive', 'Stop'], [op for _, op, _ in self.writes])
+        self.assertEqual('hardware_watchdog_expired', self.card.stream.stop_reason)
+        self.send(3)
+        self.card._tick()
+        self.assertAlmostEqual(.03, self.writes[-1][2]['velocity']['linear_x'])
+
+    def test_reordered_motion_does_not_replace_newer_pending_command(self):
+        self.activate()
+        self.send(1)
+        self.card._tick()
+        self.ms = 90
+        self.card._tick()
+        self.ms = 100
+        self.send(3, x=.3)
+        self.send(2, x=-.3)
+        self.card._tick()
+        self.assertEqual(2, len(self.writes))
+        self.ms = 140
+        self.card._tick()
+        self.assertEqual(3, self.card.stream.last_drive['seq'])
+        self.assertAlmostEqual(.06, self.writes[-1][2]['velocity']['linear_x'])
+        self.assertEqual([0, 90, 140], [stamp for stamp, _, _ in self.writes])
+
+    def test_backend_rejection_or_timeout_stays_paused_until_explicit_cleanup(self):
+        for failure in ({'accepted': False, 'reason': 'denied'}, TimeoutError('timeout')):
+            with self.subTest(failure=failure):
+                self.activate()
+                real = self.worker.call.side_effect
+                def deny(method, **kw):
+                    if method == 'chassis.drive':
+                        if isinstance(failure, Exception):
+                            raise failure
+                        return failure
+                    return real(method, **kw)
+                self.worker.call.side_effect = deny
+                self.send()
+                self.card._run()
+                info = self.call('info')
+                self.assertFalse(info['armed'])
+                self.assertEqual('error', info['state'])
+                self.assertEqual(0, info['counts']['applied'])
+                self.assertEqual(1, info['counts']['refused'] + info['counts']['rpc_errors'])
+                self.assertIsNotNone(info['last_drive']['reason'])
+                self.assertEqual(OWNER, self.gate.owner)
+                self.worker.call.side_effect = real
+                self.assertEqual('idle', self.call('stop')['state'])
+                self.assertIsNone(self.gate.owner)
+
+    def test_stopping_during_admission_prevents_any_output(self):
+        self.call('config', dry_run=False)
+        self.call('start')
+        entered = threading.Event()
+        results = []
+        def slow_admission(method, **kw):
+            self.assertEqual('chassis.servo_admit', method)
+            entered.set()
+            self.assertTrue(self.card.cancel.wait(1))
+            return {'admitted': True, 'servo_session': kw['servo_session']}
+        self.worker.call.side_effect = slow_admission
+        t = threading.Thread(target=lambda: results.append(self.card.dispatch('resume', {'confirm_motion': True})))
+        t.start()
+        self.assertTrue(entered.wait(1))
+        self.assertEqual('paused', self.card.dispatch('pause', {})['state'])
+        t.join(1)
+        self.assertEqual('error', results[0]['state'])
+        self.assertEqual(1, self.worker.call.call_count)
+        self.assertFalse(self.card.active)
+        self.assertFalse(self.card.subscriptions)
+        self.assertIsNone(self.gate.owner)
+
+    def test_yaw_and_sideslip_custom_limits_preserve_direction(self):
+        self.activate(speed_preset='custom', max_linear_speed_mps=.6,
+                      max_vy=.15, linear_acceleration=.5, wz_limit=.2)
+        for i in range(12):
+            self.ms += 50
+            self.card._tick()
+            self.ms += 50
+            self.send(i, -.6, .3, .5)
+            self.card._tick()
+            x, y, *_, yaw = self.card.stream.output
+            self.assertAlmostEqual(x, -2 * y)
+            self.assertLessEqual(y, .15)
+            self.assertLessEqual(yaw, .2)
+        self.assertAlmostEqual(-.30, x)
+        self.assertAlmostEqual(.15, y)
+        self.assertAlmostEqual(.2, yaw)
+
+    def test_first_echoed_descriptor_with_foreign_frame_fails_closed(self):
+        self.activate()
+        self.send(control_interface={'frame': 'world'})
+        self.card._tick()
+        self.assertFalse(self.writes)
+        self.assertEqual('base_link_required', self.card.stream.last['reason'])
+
+    def test_unconfirmed_or_old_worker_cannot_arm(self):
+        self.call('config', dry_run=False)
+        self.call('start')
+        self.worker.call.side_effect = lambda *a, **kw: {'admitted': True}
+        self.assertEqual('error', self.call('resume', confirm_motion=True)['state'])
+        self.assertTrue(self.call('read')['awaiting_confirmation'])
+        self.assertIsNone(self.gate.owner)
+        self.node.create_subscription.assert_not_called()
+
+    def test_queued_frame_from_before_watchdog_gap_is_not_replayed(self):
+        self.activate()
+        self.send()
+        self.card._tick()
+        self.ms = 60
+        self.card._tick()
+        self.ms = 120
+        self.send(2, age=420)
+        self.ms = 185
+        self.card._tick()
+        self.assertFalse(any(self.card.stream.output))
+        self.assertEqual('hardware_watchdog_expired', self.card.stream.stop_reason)
+        self.assertEqual(['Drive', 'Drive', 'Stop'], [op for _, op, _ in self.writes])
+
+    def test_long_rpc_gap_discards_pending_pre_stop_motion_even_when_ttl_also_elapsed(self):
+        self.activate()
+        self.send()
+        self.card._tick()
+        self.ms = 80
+        self.send(2, x=-.3)
+        self.ms = 215
+        self.card._tick()
+        self.card._tick()
+        self.assertEqual(['Drive', 'Stop'], [name for _, name, _ in self.writes])
+        self.assertFalse(self.card.stream.pending)
+
+    def test_adopt_start_settings_and_report_limits_without_lifting_small_commands(self):
+        info = self.call('start', input_topics=['/test/speed'], speed_preset='slow',
+                         max_vy=0, min_vx=.04, min_wz=.1)
+        self.assertEqual('/test/speed', info['input'])
+        self.assertEqual(.15, info['vx_limit'])
+        self.assertEqual(0, info['vy_limit'])
+        self.assertEqual(0, info['control_interface']['limits']['upper'][1])
+        self.send(1, x=.01, y=.2, w=.02)
+        self.card._tick()
+        info = self.call('info')
+        self.assertEqual((.01, 0, 0, 0, 0, .02), info['output'])
+        self.assertEqual('navi', info['last']['source'])
+        self.assertGreater(info['lease_remaining_ms'], 0)
+        self.worker.call.assert_not_called()
+
+    def test_live_tightening_stops_discards_old_frames_and_keeps_arbitration(self):
+        self.activate()
+        self.send(4)
+        self.card._tick()
+        original = self.card.session
+        self.ms += 10
+        old = self.send(5)
+        self.assertIsNotNone(self.card.stream.pending)
+        updated = self.call('config', speed_preset='slow', linear_acceleration=.2)
+        self.assertTrue(updated['changed'] and updated['armed'] and updated['navi_restart_required'])
+        self.assertEqual(original, self.card.session)
+        self.assertEqual(['Drive', 'Stop'], [e[1] for e in self.writes])
+        self.assertIsNone(self.card.stream.pending)
+        self.assertFalse(any(self.card.stream.output))
+        self.ms += 100
+        self.card._receive(old, self.card.stream)
+        self.card._tick()
+        self.assertEqual('before_loco_servo_config', self.card.stream.last['reason'])
+        self.send(4)
+        self.card._tick()
+        self.assertIn('not newer', self.card.stream.last['reason'])
+        self.assertEqual(2, len(self.writes))
+        self.send(6)
+        self.card._tick()
+        self.assertAlmostEqual(.02, self.card.stream.output[0])
+        self.assertFalse(self.call('config', speed_preset='slow')['changed'])
+        self.assertEqual(['Drive', 'Stop', 'Drive'], [e[1] for e in self.writes])
+        for i in range(7, 17):
+            self.ms += 50
+            self.card._tick()
+            self.ms += 50
+            self.send(i)
+            self.card._tick()
+        self.assertAlmostEqual(.15, self.card.stream.output[0])
+
+    def test_live_increase_requires_new_confirmation_and_no_automatic_resume(self):
+        self.activate()
+        self.send(1)
+        self.card._tick()
+        reply = self.call('config', speed_preset='fast')
+        self.assertEqual('paused', reply['state'])
+        self.assertFalse(reply['armed'])
+        self.assertIsNone(self.gate.owner)
+        self.assertEqual(['Drive', 'Stop'], [e[1] for e in self.writes])
+        self.assertEqual('error', self.call('resume', speed_preset='slow')['state'])
+        self.assertEqual('fast', self.call('info')['speed_preset'])
+        self.assertEqual('error', self.call('resume', speed_preset='unknown', confirm_motion=True)['state'])
+        self.assertIsNone(self.gate.owner)
+        result = self.call('resume', confirm_motion=True, speed_preset='slow',
+                           rotate_only=True, wz_limit=.12)
+        self.assertTrue(result['armed'])
+        self.assertEqual(.15, result['vx_limit'])
+        self.assertFalse(any(result['output']))
+        self.ms += 100
+        self.send(2, x=.1, w=.3)
+        self.card._tick()
+        self.assertEqual((0, 0, 0, 0, 0, .06), self.card.stream.output)
+        self.assertEqual('paused', self.call('config', rotate_only=False)['state'])
+
+    def test_dry_tuning_and_mode_transition_never_arm(self):
+        self.activate(dry=True)
+        self.send(1)
+        self.card._tick()
+        self.assertEqual('error', self.call('config', footprint_half_width=.41, turn_radius_m=.3)['state'])
+        self.assertNotIn('footprint', self.call('info')['control_interface'])
+        still = self.call('config', footprint_half_width=.41, turn_radius_m=.56, max_vy=0)
+        self.assertEqual('ready', still['state'])
+        self.assertTrue(still['navi_restart_required'])
+        self.assertEqual(.56, still['control_interface']['footprint']['turn_radius_m'])
+        self.assertFalse(any(self.card.stream.output))
+        self.ms += 100
+        self.send(2, x=.03, y=.2)
+        self.card._tick()
+        self.assertEqual((.03, 0), self.card.stream.output[:2])
+        switched = self.call('config', dry_run=False)
+        self.assertEqual('paused', switched['state'])
+        self.assertFalse(switched['armed'])
+        self.assertFalse(self.card.subscriptions)
+        self.assertEqual('error', self.call('resume')['state'])
+        self.assertIsNone(self.gate.owner)
+        self.worker.call.assert_not_called()
+
+    def test_unconfirmed_stop_on_live_change_keeps_ownership_and_old_settings(self):
+        self.activate()
+        self.send(1)
+        self.card._tick()
+        self.status['moving'] = True
+        self.assertEqual('error', self.call('config', speed_preset='slow')['state'])
+        state = self.call('info')
+        self.assertEqual('normal', state['speed_preset'])
+        self.assertEqual(OWNER, state['owner'])
+        self.assertFalse(state['armed'])
+        self.assertFalse(state['stop_confirmed'])
+        self.ms += 50
+        self.send(2)
+        self.card._tick()
+        self.assertEqual(['Drive', 'Stop'], [e[1] for e in self.writes])
+        self.status['moving'] = False
+        self.assertEqual('paused', self.call('pause')['state'])
+        self.assertIsNone(self.gate.owner)
+
+    def test_blocked_change_never_releases_or_arms(self):
+        self.activate()
+        self.send(1)
+        self.card._tick()
+        with self.card.io:
+            reply = self.call('config', max_vy=0)
+        self.assertIn('busy_stop_unconfirmed', reply['error'])
+        self.assertEqual(OWNER, self.gate.owner)
+        self.assertFalse(self.card.active)
+        self.assertEqual(.3, self.call('info')['vy_limit'])
+        self.assertEqual('idle', self.call('stop')['state'])
+        self.assertEqual('Stop', self.writes[-1][1])
+
+    def test_queued_resume_cannot_confirm_changed_speed(self):
+        self.activate()
+        self.send(1)
+        self.card._tick()
+        original = self.card.lifecycle
+        queued, proceed = threading.Event(), threading.Event()
+
+        class TrackedLock:
+            def __enter__(self):
+                if threading.current_thread() is worker:
+                    queued.set()
+                    proceed.wait(2)
+                original.acquire()
+
+            def __exit__(self, *args):
+                original.release()
+
+        self.card.lifecycle = TrackedLock()
+        results = []
+        worker = threading.Thread(target=lambda: results.append(
+            self.card.dispatch('resume', {'confirm_motion': True})))
+        worker.start()
+        try:
+            self.assertTrue(queued.wait(1))
+            self.assertEqual('paused', self.call('config', speed_preset='fast')['state'])
+        finally:
+            proceed.set()
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual('loco_servo_start_cancelled', results[0]['error'])
+        self.assertFalse(self.call('info')['armed'])
+        self.assertIsNone(self.gate.owner)

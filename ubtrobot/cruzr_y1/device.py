@@ -981,6 +981,7 @@ def build_plugins(config: dict, namespace: str, ros2):
     from lift import LiftPlugin
     from chest_panel import ChestPanelPlugin
     from base_servo import BaseServoPlugin
+    from loco_servo import LocoServoPlugin
     from controlled_spatial import ControlledSpatial
     from spatial_map import SpatialMapPlugin
     from camera import CameraCard, StereoCameraCard
@@ -997,6 +998,9 @@ def build_plugins(config: dict, namespace: str, ros2):
         cards.append(BaseDrivePlugin(plugins.get('base_drive', {}), worker, gate))
     if enabled('base_servo'):
         cards.append(BaseServoPlugin(plugins.get('base_servo',{}),plugins.get('base_drive',{}),namespace,ros2,worker,gate))
+    if enabled('loco_servo'):
+        cards.append(LocoServoPlugin(plugins['loco_servo'], plugins.get('base_drive', {}),
+                                     namespace, ros2, worker, gate))
     if enabled('arm_gesture'):
         cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))
     if enabled('camera'):

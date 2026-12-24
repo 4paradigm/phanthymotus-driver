@@ -1,0 +1,492 @@
+"""优必选 Y1 的 Navi 连续速度卡。画布启动与实际取得底盘控制权分开。"""
+from __future__ import annotations
+
+import copy
+import json
+import re
+import threading
+import uuid
+
+from common import odom
+from device import WorkerClient
+from loco_settings import (DEFAULT_TOPIC, RESUME_TUNING, configure, defaults,
+                           definition, descriptor)
+from loco_stream import VelocityStream, finite, monotonic_ms, wall_ms
+
+OWNER = 'cruzr_loco_servo'
+
+
+def _json(message):
+    try:
+        if isinstance(message.data, str) and len(message.data) <= 65536:
+            return json.loads(message.data)
+    except (ValueError, RecursionError):
+        pass
+    return None
+
+
+class LocoServoPlugin:
+    def __init__(self, config, drive_config, namespace, ros2, worker, gate):
+        self.worker, self.gate = worker, gate
+        if isinstance(worker, WorkerClient):
+            transport = worker._transport if worker._transport != worker._http_transport else None
+            self.worker = WorkerClient(worker.base_url, timeout_s=1., transport=transport)
+        self.ros2, self.namespace = ros2, namespace
+        self.drive, self.hz = drive_config, config.get('expected_hz', 10)
+        self.settings = defaults(config, self.drive)
+        self.raw = descriptor(self.settings, self.drive, self.hz)
+        self.watchdog = self.drive.get('watchdog_ms', 100)
+        if type(self.watchdog) is not int or not 20 <= self.watchdog <= 1000:
+            raise ValueError('watchdog_ms_out_of_range')
+        self.topic = DEFAULT_TOPIC
+        self.odom_topic = f'/{namespace}/state/odom'
+        self.lock = threading.RLock()
+        self.lifecycle, self.io = threading.Lock(), threading.Lock()
+        self.wake, self.cancel = threading.Event(), threading.Event()
+        self.running = self.paused = self.active = False
+        self.generation = self.stopping = 0
+        self.error = self.config_error = None
+        self.node = self.thread = self.stream = self.feedback = None
+        self.subscriptions = []
+        self.session = None
+        self.seq = 0
+        self.stop_confirmed = None
+        self.tuning = False
+        self.start_raw = None
+        self.gate.bind_servo(OWNER, self.pause_for_explicit_command)
+
+    def pause_for_explicit_command(self, reason):
+        """The gate reserves the next owner until this stop has been confirmed."""
+        result = self.dispatch('pause', {'_handover_reason': reason})
+        return result['state'] == 'paused' and result.get('terminal_confirmed') is True
+
+    def get_tool(self):
+        with self.lock:
+            return definition(self.settings, self.drive, self.raw)
+
+    def start(self):
+        return {'state': 'idle'}
+
+    def stop(self):
+        return self.dispatch('stop', {})
+
+    def _info(self):
+        with self.lock:
+            stream = self.stream
+            waiting = self.running and not self.paused and not self.active
+            armed = self.active and self.session is not None
+            mode = ('故障，须检查停车结果' if self.error else '未启动' if not self.running
+                    else '已暂停' if self.paused else '待确认，使用 resume 并填写 confirm_motion=true'
+                    if waiting else '实控' if armed else '空跑')
+            feedback = self.feedback
+            if feedback and not odom.is_fresh(feedback, wall_ms(), 500):
+                feedback = None
+            limits = self.raw['limits']['upper']
+            last = stream.last if stream else None
+            summary = f"Y1 底盘连续速度控制 · {mode}。"
+            if stream and self.active:
+                counts = stream.counts
+                x, y, *_, yaw = stream.output
+                summary += (f"接收 {counts['received']} 帧，校验通过 {counts['validated']} 帧，"
+                            f"底盘接受 {counts['applied']} 帧。"
+                            f"输出 vx {x:.3f}、vy {y:.3f} m/s，wz {yaw:.3f} rad/s。")
+                if stream.stop_reason:
+                    summary += f"最近停车原因 {stream.stop_reason}。"
+            changed = self.running and self.raw != self.start_raw
+            if changed:
+                summary += '控制接口已变化，Navi 重启后重新协商。'
+            if self.paused and stream and (stream.stop_reason or '').startswith('handover:'):
+                summary += f'已为 {stream.stop_reason.split(":", 1)[1]} 暂停。'
+            return copy.deepcopy({
+                'navi_restart_required': changed,
+                'tuning': self.tuning,
+                'state': ('error' if self.error else 'idle' if not self.running
+                          else 'paused' if self.paused else 'ready'),
+                'description': summary, 'input': self.topic, **self.settings,
+                'vx_limit': limits[0], 'vy_limit': limits[1],
+                'chassis_reserved': self.session is not None,
+                'last': last,
+                'lease_remaining_ms': max(0., stream.remaining()) if stream and stream.deadline else 0.,
+                'input_queue': {
+                    'pending': int(bool(stream and stream.pending)),
+                    'coalesced': stream.counts['coalesced'] if stream else 0,
+                    'last_wait_ms': last.get('wait_ms') if last else None,
+                },
+                'error': self.error, 'config_error': self.config_error,
+                'armed': armed, 'awaiting_confirmation': waiting,
+                'control_interface': self.raw, 'input_topic': self.topic,
+                'topic_in': [{'format': 'control/velocity', 'topic': self.topic}],
+                'owner': self.gate.owner, 'stop_confirmed': self.stop_confirmed,
+                'stop_reason': stream.stop_reason if stream else None,
+                'counts': dict(stream.counts) if stream else {},
+                'last_command': stream.last if stream else None,
+                'last_drive': stream.last_drive if stream else None,
+                'output': stream.output if stream and self.active else None,
+                'odom_topic': self.odom_topic, 'measured': feedback,
+            })
+
+    def _receive(self, message, stream):
+        when, stamp = monotonic_ms(), wall_ms()
+        command = _json(message)
+        with self.lock:
+            if self.active and not self.tuning and not self.cancel.is_set() and stream is self.stream:
+                stream.put(command, when, stamp)
+                self.wake.set()
+
+    def _odom(self, message, stream):
+        sample = _json(message)
+        if (not isinstance(sample, dict) or sample.get('schema') != odom.SCHEMA or
+                sample.get('frame') != odom.BODY_FRAME or
+                not isinstance(sample.get('twist'), list) or len(sample['twist']) != 6 or
+                not finite(sample.get('stamp_ms')) or not odom.is_fresh(sample, wall_ms(), 500)):
+            return
+        units = sample.get('units')
+        if not isinstance(units, dict) or units.get('linear') != 'm/s' or units.get('angular') != 'rad/s':
+            return
+        values = {key: odom.axis(sample, key) for key in ('vx', 'vy', 'wz')}
+        if not any(map(finite, values.values())):
+            return
+        vendor = sample.get('vendor')
+        timing = vendor.get('timing') if isinstance(vendor, dict) else None
+        mapping = timing.get('clock_mapping') if isinstance(timing, dict) else None
+        with self.lock:
+            if self.active and stream is self.stream and (
+                    not self.feedback or sample['stamp_ms'] > self.feedback['stamp_ms']):
+                self.feedback = {
+                    'stamp_ms': sample['stamp_ms'], 'received_ms': wall_ms(),
+                    'clock_verified': isinstance(mapping, dict) and mapping.get('verified') is True,
+                    'units': {'linear': 'm/s', 'angular': 'rad/s'},
+                    **{k: v if finite(v) else None for k, v in values.items()},
+                }
+
+    def _subscribe(self, stream):
+        from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
+        from std_msgs.msg import String
+        if self.node is None:
+            node = Node('cruzr_loco_servo', namespace=self.namespace, context=self.ros2.ctx_core)
+            self.ros2.executor_core.add_node(node)
+            self.node = node
+        for topic, callback in ((self.topic, self._receive), (self.odom_topic, self._odom)):
+            self.subscriptions.append(self.node.create_subscription(
+                String, topic, lambda msg, cb=callback: cb(msg, stream), qos_profile_sensor_data))
+
+    def _activate(self, args):
+        if not self.settings['dry_run']:
+            if args.get('confirm_motion') is not True:
+                raise ValueError('confirm_motion=true required for this resume')
+            self.gate.claim(OWNER)
+            self.session, self.seq = uuid.uuid4().hex, 0
+        try:
+            if self.session:
+                result = self.worker.call('chassis.servo_admit', confirm_motion=True,
+                                          servo_session=self.session)
+                if result.get('admitted') is not True or result.get('servo_session') != self.session:
+                    raise RuntimeError('loco_servo_admission_or_session_not_confirmed')
+            stream = VelocityStream(self.raw, self.settings)
+            self._subscribe(stream)
+            with self.lock:
+                if self.cancel.is_set():
+                    raise RuntimeError('loco_servo_start_cancelled')
+                self.stream, self.feedback, self.error = stream, None, None
+                self.stop_confirmed = None
+                self.active, self.paused = True, False
+                self.thread = threading.Thread(target=self._run, name='y1-loco-servo', daemon=True)
+                self.thread.start()
+        except Exception:
+            self.active = False
+            self.thread = None
+            self._release()
+            raise
+
+    def _release(self):
+        while self.subscriptions:
+            self.node.destroy_subscription(self.subscriptions[-1])
+            self.subscriptions.pop()
+        if self.session:
+            self.gate.release(OWNER)
+            self.session = None
+
+    def _write(self, method, **params):
+        # Stop 和 Drive 共享序号。超时的旧请求在 worker 中也不能跨越后续停车。
+        if not self.session or self.gate.owner != OWNER:
+            raise RuntimeError('loco_servo_ownership_changed')
+        self.seq += 1
+        return self.worker.call(method, servo_session=self.session, servo_seq=self.seq, **params)
+
+    def _brake(self):
+        # 调用者持有 io。没有下发过速度的会话绝不对底盘发 Stop。
+        with self.lock:
+            needed = self.stop_confirmed is False
+            if needed:
+                self.stream.counts['stop_calls'] += 1
+        if needed:
+            result = self._write('chassis.stop', if_driver_owned=True)
+            if result.get('accepted') is not True or self.worker.call('chassis.status').get('moving') is not False:
+                raise RuntimeError('loco_servo_physical_stop_unconfirmed')
+        with self.lock:
+            if needed:
+                self.stop_confirmed = True
+            if self.stream:
+                self.stream.brake = False
+
+    def _drive_once(self, stream, values, expiry, fresh):
+        with self.lock:
+            sent, stamp = monotonic_ms(), wall_ms()
+            if not self.active or self.tuning or stream.brake or self.cancel.is_set():
+                return
+            if min(expiry - stamp, stream.remaining()) < 20:
+                stream.counts['expired'] += 1
+                stream.hold('insufficient_watchdog_budget')
+                return
+            self.stop_confirmed = False
+            stream.counts['drive_calls'] += 1
+            stream.next_send = sent + 1000 / stream.rate['max_hz']
+            stream.hardware_deadline = sent + self.watchdog
+            stream.refresh_at = sent + self.watchdog / 2 if stream.remaining() > self.watchdog else stream.deadline
+            record = {'values': list(values), 'stamp_ms': stamp, 'refresh': not fresh,
+                      'seq': stream.command_seq, 'expires_wall_ms': expiry, 'accepted': None}
+            stream.last_drive = record
+        try:
+            result = self._write('chassis.drive', vx=values[0], vy=values[1], wz=values[5],
+                                 watchdog_ms=self.watchdog, expires_wall_ms=expiry)
+        except Exception as exc:
+            with self.lock:
+                record['reason'] = str(exc)
+                stream.counts['rpc_errors'] += 1
+            raise
+        finally:
+            with self.lock:
+                record.update(rpc_ms=round(monotonic_ms() - sent, 3), returned_ms=wall_ms())
+        with self.lock:
+            record['accepted'] = result.get('accepted') is True
+            if record['accepted']:
+                stream.counts['accepted'] += 1
+                stream.counts['applied'] += int(fresh)
+                stream.expire()
+            elif result.get('expired') is True:
+                stream.counts['expired'] += 1
+                record['reason'] = 'backend_expired'
+                stream.hold('backend_expired')
+            else:
+                stream.counts['refused'] += 1
+                record['reason'] = result.get('reason') or 'backend_refused'
+                raise RuntimeError(record['reason'])
+
+    def _tick(self):
+        with self.io:
+            with self.lock:
+                if not self.active or self.tuning or self.cancel.is_set():
+                    return
+                stream = self.stream
+                command = stream.advance()
+            if command:
+                self._drive_once(stream, *command)
+            if stream.brake:
+                self._brake()
+
+    def _run(self):
+        try:
+            while not self.cancel.is_set():
+                self.wake.wait(.01)
+                self.wake.clear()
+                self._tick()
+        except Exception as exc:
+            with self.lock:
+                self.active, self.paused = False, True
+                self.error = str(exc)
+                self.stream.hold('rpc_error')
+            try:
+                with self.io:
+                    self._brake()
+            except Exception as stop_error:
+                with self.lock:
+                    self.error += '; ' + str(stop_error)
+
+    def _halt(self, stop, handover=None):
+        with self.lock:
+            self.active, self.paused = False, not stop and self.running
+            if stop:
+                self.running = False
+            if self.stream:
+                self.stream.pending = None
+                self.stream.hold('stop' if stop else f'handover:{handover}' if handover else 'pause')
+            self.cancel.set()
+            self.wake.set()
+        if not self.io.acquire(timeout=.15):
+            raise RuntimeError('loco_servo_io_busy_stop_unconfirmed')
+        try:
+            self._brake()
+        finally:
+            self.io.release()
+        if self.thread:
+            self.thread.join(timeout=.2)
+            if self.thread.is_alive():
+                raise RuntimeError('loco_servo_thread_stop_unconfirmed')
+            self.thread = None
+        self._release()
+        self.error = None
+        return {'state': 'paused' if self.paused else 'idle', 'terminal_confirmed': True}
+
+    def _requires_pause(self, candidate, raw):
+        if candidate['dry_run'] != self.settings['dry_run']:
+            return True
+        if not self.session:
+            return False
+        # 实控不允许后台配置重放自动扩大运动范围。调整车宽/标定也需重新核对规划。
+        old, new = self.raw['limits'], raw['limits']
+        return (self.settings['rotate_only'] and not candidate['rotate_only']
+                or any(b > a for key in ('upper', 'max_delta_per_step')
+                       for a, b in zip(old[key], new[key]))
+                or self.raw.get('footprint') != raw.get('footprint')
+                or any(old.get(k) != new.get(k) for k in ('min_magnitude', 'min_magnitude_moving')))
+
+    def _tune_active(self, candidate, raw):
+        # lifecycle 串行化动作。阻断旧帧与刷新后再等在途 Drive，等待时不持有状态锁。
+        with self.lock:
+            if not self.active or self.cancel.is_set():
+                raise RuntimeError('loco_servo_config_cancelled')
+            self.tuning = True
+            self.stream.pending = None
+            self.stream.hold('config_changed')
+        try:
+            if not self.io.acquire(timeout=.15):
+                raise RuntimeError('loco_servo_io_busy_stop_unconfirmed')
+            try:
+                self._brake()
+                with self.lock:
+                    if not self.active or self.cancel.is_set():
+                        raise RuntimeError('loco_servo_config_cancelled')
+                    self.stream.reconfigure(raw, candidate)
+                    self.settings, self.raw = candidate, raw
+            finally:
+                self.io.release()
+        except Exception:
+            # 恢复接收之前锁住所有写入路径，不能在停车失败和外层清理之间漏发。
+            self.cancel.set()
+            raise
+        finally:
+            with self.lock:
+                self.tuning = False
+
+    def _configure(self, args):
+        try:
+            candidate = configure(self.settings, args, self.drive)
+            raw = descriptor(candidate, self.drive, self.hz)
+        except ValueError as exc:
+            self.config_error = str(exc)
+            raise
+        # Core 会在 pause/resume 等动作前重放共享配置。相同配置不停车、不重置序号。
+        changed = candidate != self.settings
+        if changed:
+            with self.lock:
+                active = self.active
+                if not active and (self.session or self.thread or self.subscriptions):
+                    raise RuntimeError('pause_or_stop_loco_servo_first')
+            try:
+                if active and not self._requires_pause(candidate, raw):
+                    self._tune_active(candidate, raw)
+                else:
+                    if active:
+                        self._halt(False)
+                    with self.lock:
+                        self.settings, self.raw = candidate, raw
+                        if self.running and not self.paused and candidate['dry_run']:
+                            self.paused = True
+            except Exception as exc:
+                # 停车失败保留旧配置和底盘所有权。明确重试 pause/stop 才能交权。
+                with self.lock:
+                    self.active, self.paused = False, True
+                    self.cancel.set()
+                    self.wake.set()
+                    self.error = str(exc)
+                raise
+        self.config_error = None
+        state = self._info()
+        return {'ok': True, 'state': state['state'], 'changed': changed,
+                'armed': state['armed'], 'navi_restart_required': state['navi_restart_required'],
+                'control_interface': state['control_interface'], **self.settings}
+
+    def dispatch(self, action, args):
+        if action in ('info', 'read'):
+            return self._info()
+        halting = action in ('pause', 'stop')
+        with self.lock:
+            # 取消在途准入和已排队的恢复请求，避免旧确认跨过 pause/stop。
+            if halting:
+                self.stopping += 1
+                self.generation += 1
+                self.cancel.set()
+                self.wake.set()
+            generation = self.generation
+        with self.lifecycle:
+            try:
+                if halting:
+                    return self._halt(action == 'stop', args.get('_handover_reason'))
+                if action == 'config':
+                    result = self._configure(args)
+                    if result['changed']:
+                        # 排队中的旧 resume 不能替操作者确认刚变更的运动范围。
+                        with self.lock:
+                            self.generation += 1
+                    return result
+                if self.config_error:
+                    raise ValueError(self.config_error)
+                if self.session or self.thread or self.subscriptions:
+                    raise RuntimeError('pause_or_stop_loco_servo_first')
+                with self.lock:
+                    if self.stopping or generation != self.generation:
+                        raise RuntimeError('loco_servo_start_cancelled')
+                    self.cancel.clear()
+                if action == 'start':
+                    if self.running:
+                        raise RuntimeError('loco_servo_already_started')
+                    topics = args.get('input_topics') or []
+                    if not isinstance(topics, list) or len(topics) > 1:
+                        raise ValueError('one_absolute_input_topic_required')
+                    topic = args.get('input_topic', topics[0] if topics else DEFAULT_TOPIC)
+                    if (not isinstance(topic, str) or not re.fullmatch(r'(/[A-Za-z_]\w*)+', topic, re.ASCII)
+                            or (topics and topic != topics[0])):
+                        raise ValueError('one_absolute_input_topic_required')
+                    overrides = {key: args[key] for key in self.settings if key in args}
+                    if overrides:
+                        self._configure(overrides)
+                    self.topic, self.running, self.paused = topic, True, False
+                    self.start_raw = self.raw
+                    self.stream = self.feedback = self.stop_confirmed = None
+                    # 普通画布 start 不携带本次人工确认。实控只由独立 resume 激活。
+                    if self.settings['dry_run']:
+                        try:
+                            self._activate(args)
+                        except Exception:
+                            self.running = False
+                            raise
+                elif action == 'resume':
+                    if not self.running:
+                        raise RuntimeError('start_loco_servo_before_resume')
+                    # 画布暂停后可以就地调整常用参数，绝不通过 resume 切换空跑或绕过确认。
+                    overrides = {key: args[key] for key in RESUME_TUNING if key in args}
+                    original = self.settings, self.raw
+                    if overrides:
+                        updated = configure(self.settings, overrides, self.drive)
+                        updated_raw = descriptor(updated, self.drive, self.hz)
+                        with self.lock:
+                            self.settings, self.raw = updated, updated_raw
+                    try:
+                        self._activate(args)
+                    except Exception:
+                        with self.lock:
+                            self.settings, self.raw = original
+                        raise
+                else:
+                    raise ValueError('unknown_loco_servo_action')
+                return self._info()
+            except Exception as exc:
+                if halting:
+                    self.error = str(exc)
+                return {'state': 'error', 'error': str(exc), 'terminal_confirmed': False}
+            finally:
+                if halting:
+                    with self.lock:
+                        self.stopping -= 1
+                        self.generation += 1

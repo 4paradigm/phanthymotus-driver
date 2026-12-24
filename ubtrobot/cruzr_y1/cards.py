@@ -172,12 +172,43 @@ class MotionGate:
     def __init__(self):
         self.lock = threading.RLock()
         self.owner = None
+        self._servo_owner = self._pause_servo = self._handover = None
+
+    def bind_servo(self, owner, pause):
+        """Only the single continuous velocity card may volunteer to yield."""
+        with self.lock:
+            if self._pause_servo is not None:
+                raise ValueError('loco_servo_already_bound')
+            self._servo_owner, self._pause_servo = owner, pause
 
     def claim(self, owner):
         with self.lock:
+            if self._handover is not None:
+                raise ValueError('base_handover_pending:' + self._handover)
             if self.owner is not None:
                 raise ValueError("base_busy:" + self.owner)
             self.owner = owner
+
+    def claim_explicit(self, owner, reason):
+        """Call only after validating the requested motion and its confirmation."""
+        with self.lock:
+            if self.owner is None or self.owner != self._servo_owner or self._handover is not None:
+                return self.claim(owner)
+            # Reserve the gap between release and takeover, including against
+            # a concurrent resume. Never hold the gate lock across a stop RPC.
+            self._handover = owner
+        try:
+            try:
+                confirmed = self._pause_servo(reason)
+            except Exception as exc:
+                raise ValueError('loco_servo_stop_unconfirmed') from exc
+            with self.lock:
+                if confirmed is not True or self.owner is not None:
+                    raise ValueError('loco_servo_stop_unconfirmed')
+                self.owner = owner
+        finally:
+            with self.lock:
+                self._handover = None
 
     def release(self, owner):
         with self.lock:
@@ -312,26 +343,27 @@ class BaseDrivePlugin:
                     if math.hypot(velocity["vx"],velocity["vy"]) > self._max_linear + 1e-9 or abs(velocity["wz"]) > self._max_angular + 1e-9:
                         raise ValueError("velocity exceeds configured driver cap")
                     ident, cancelled = "cruzr_move_" + uuid4().hex, threading.Event()
-                    self.gate.claim(ident)
+                    self.gate.claim_explicit(ident, 'base_drive.move')
                     self._active = (ident, cancelled)
                     threading.Thread(target=self._move, args=(ident, cancelled, duration, velocity), daemon=True).start()
                     return {"state": "moving", "action_id": ident}
                 if action == 'move_relative':
-                    with self.gate.lock:
-                        if self.gate.owner:
-                            raise ValueError('base_busy:'+self.gate.owner)
                     x,y,yaw = [_finite_number(args.get(k),k) for k in ('x','y','yaw')]
                     if math.hypot(x,y)>5 or abs(yaw)>180:
                         raise ValueError('relative_target_exceeds_5m_or_180deg')
                     speed=args.get('speed','low')
                     if speed not in ('low','medium','high'):
                         raise ValueError('invalid_speed_preset')
-                    self._relative_frame=None
-                    initial=self._odom_pose()
-                    px,py,pa=initial
-                    target=(px+math.cos(pa)*x-math.sin(pa)*y,py+math.sin(pa)*x+math.cos(pa)*y,pa+math.radians(yaw))
                     ident,cancelled='cruzr_move_'+uuid4().hex,threading.Event()
-                    self.gate.claim(ident)
+                    self.gate.claim_explicit(ident, 'base_drive.move_relative')
+                    # The origin must be measured after the previous owner stopped.
+                    try:
+                        self._relative_frame=None
+                        px,py,pa=self._odom_pose()
+                    except Exception:
+                        self.gate.release(ident)
+                        raise
+                    target=(px+math.cos(pa)*x-math.sin(pa)*y,py+math.sin(pa)*x+math.cos(pa)*y,pa+math.radians(yaw))
                     self._active=(ident,cancelled)
                     threading.Thread(target=self._relative,args=(ident,cancelled,target,speed),daemon=True).start()
                     return {'state':'moving','action_id':ident}
@@ -531,7 +563,10 @@ class BuiltinSkillPlugin:
                     raise ValueError("skill_action_active")
                 ident = f"cruzr_{self.name}_{uuid4().hex}"
                 if self.gate:
-                    self.gate.claim(ident)
+                    if self.skill == 'Navigation':
+                        self.gate.claim_explicit(ident, self.name + '.' + action)
+                    else:
+                        self.gate.claim(ident)
                 self.cancel_requested = threading.Event()
                 self.started = False
                 self.active = ident
