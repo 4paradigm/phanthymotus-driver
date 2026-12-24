@@ -385,6 +385,7 @@ class VisionCapturePlugin:
                 source=module.RosNodeInput(
                     camera_topic=self._camera_topic, audio_topic=self._audio_topic,
                     executor=self._executor,
+                    collect_audio=collect_audio,
                     audio_tap_register=self._audio_tap_register,
                     audio_tap_unregister=self._audio_tap_unregister),
                 origin_delay_s=module.RECORD_START_DELAY_S,

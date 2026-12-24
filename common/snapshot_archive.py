@@ -19,8 +19,9 @@ Contract for every card built on this module:
 Media archive and recording: agibot/A3, deep_robotics/s10_pro, lejurobot/kuavo5-w,
 and primebot/q1.
 Completion helpers are also used by qarmbot/armcafe and unixai/panther.
-The ``vision_capture`` recording core is still copied per driver; lifting it in
-beside this module is tracked in #999.
+The recording loop that writes the videos is shared by A3 and S10 in
+``media_collect.py`` and ``av_recording.py`` beside this module; G1 and bumi
+still carry their own copies, to be moved in #999.
 """
 
 from __future__ import annotations

@@ -2,14 +2,15 @@
 
 These cover the shared recorder (``common/av_recording.py``) and collector
 (``common/media_collect.py``) with no ROS and, for the encode, no real ffmpeg.
-A3's capture endpoint labels 16 kHz but delivers 128 samples every 10 ms
-(12.8 kHz), so its burst assembler stretches each burst to the wall clock as
-well as aligning it; that timing is covered here.
+The burst assembler is covered with A3's case in mind: its capture endpoint
+labels 16 kHz but delivers 128 samples every 10 ms (12.8 kHz), so each burst
+is stretched to the wall clock as well as aligned.
 """
 
 from array import array
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -233,14 +234,53 @@ def test_encoder_command_matches_h264_aac():
     assert cmd[0] == "ffmpeg"
 
 
-def test_encoder_command_uses_fps_mode_not_vsync():
-    """The pinned ffmpeg 9 wheel rejects -vsync ("Unrecognized option") and the
-    whole encode fails before writing a frame; -fps_mode is its replacement."""
+def test_encoder_command_spells_vfr_by_ffmpeg_version():
+    """-vsync was replaced by -fps_mode in ffmpeg 5.1; the caller picks the
+    spelling its build accepts (A3's pinned wheel is ffmpeg 9, S10's apt build
+    is 4.4)."""
     for audio in (Path("/tmp/a.wav"), None):
-        cmd = av.encoder_command(Path("/tmp/a.jpg"), audio, Path("/tmp/out.mp4"), 10.0)
-        assert "-fps_mode" in cmd
-        assert cmd[cmd.index("-fps_mode") + 1] == "vfr"
-        assert "-vsync" not in cmd
+        modern = av.encoder_command(Path("/tmp/a.jpg"), audio, Path("/tmp/out.mp4"), 10.0,
+                                    fps_mode=True)
+        assert modern[modern.index("-fps_mode") + 1] == "vfr"
+        assert "-vsync" not in modern
+        older = av.encoder_command(Path("/tmp/a.jpg"), audio, Path("/tmp/out.mp4"), 10.0,
+                                   fps_mode=False)
+        assert older[older.index("-vsync") + 1] == "vfr"
+        assert "-fps_mode" not in older
+
+
+def test_encoder_command_asks_the_executable_once():
+    """The spelling follows the executable's own version, and each executable
+    is probed once however many commands are built from it."""
+    versions = {"/opt/ffmpeg9/bin/ffmpeg": "ffmpeg version 9.0.2 Copyright",
+                "/usr/bin/ffmpeg": "ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright"}
+    asked = []
+
+    def version_of(cmd, **_):
+        asked.append(cmd[0])
+        return types.SimpleNamespace(stdout=versions[cmd[0]] + "\n")
+
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(av.subprocess, "run", version_of)
+    try:
+        for _ in range(2):
+            modern = av.encoder_command(Path("/tmp/a.jpg"), None, Path("/tmp/out.mp4"), 10.0,
+                                        executable="/opt/ffmpeg9/bin/ffmpeg")
+            older = av.encoder_command(Path("/tmp/a.jpg"), None, Path("/tmp/out.mp4"), 10.0,
+                                       executable="/usr/bin/ffmpeg")
+            assert "-fps_mode" in modern and "-vsync" not in modern
+            assert "-vsync" in older and "-fps_mode" not in older
+    finally:
+        monkey.undo()
+    assert sorted(asked) == ["/opt/ffmpeg9/bin/ffmpeg", "/usr/bin/ffmpeg"]
+    # An executable that cannot be asked keeps the spelling every build accepts.
+    monkey.setattr(av.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("gone")))
+    try:
+        fallback = av.encoder_command(Path("/tmp/a.jpg"), None, Path("/tmp/out.mp4"), 10.0,
+                                      executable="/missing/ffmpeg")
+    finally:
+        monkey.undo()
+    assert "-vsync" in fallback
 
 
 def test_encoder_command_runs_the_given_executable():
@@ -304,16 +344,80 @@ class FailedEncoder:
         return self.returncode
 
 
-def host_for(tmp_path):
-    return av.RecordingHost(
-        output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
-        executor=types.SimpleNamespace(context=None, add_node=lambda node: None,
-                                       remove_node=lambda node: None))
-
-
 def test_encoder_command_video_only_has_no_audio_stream():
     cmd = av.encoder_command(Path("/tmp/a.jpg"), None, Path("/tmp/out.mp4"), 10.0)
     assert "aac" not in cmd
     assert cmd.count("-i") == 1
     assert "-map" in cmd and "1:a:0" not in cmd
     assert "-crf" in cmd
+
+
+def _take_with_counting_source(monkeypatch, collect_raises=False, first_stop_raises=False):
+    """Run one take on a source that counts its calls.
+
+    Collection and the encode are stubbed, so the take is short and what is
+    left is the recorder's own start/stop sequencing.
+    """
+    calls = []
+
+    class Source:
+        def start(self, put):
+            calls.append("start")
+
+        def stop(self):
+            calls.append("stop")
+            if first_stop_raises and calls.count("stop") == 1:
+                raise RuntimeError("stop failed once")
+
+    def fake_collect(buffer, directory, duration_s, cancel, **kwargs):
+        if collect_raises:
+            raise av.RecordingError("VIDEO_UNAVAILABLE", "no frame")
+        (directory / "000000.jpg").write_bytes(jpeg())
+        return types.SimpleNamespace(frames=[(0.0, "000000.jpg")], audio_info={})
+
+    class Done:
+        stdin, returncode = None, None
+
+        def __init__(self, cmd):
+            self.cmd = cmd
+
+        def poll(self):
+            if self.returncode is None:
+                Path(self.cmd[-1]).write_bytes(b"mp4")
+                self.returncode = 0
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr(av, "collect", fake_collect)
+    monkeypatch.setattr(av, "ffmpeg_executable", lambda: "/pinned/ffmpeg")
+    monkeypatch.setattr(av, "_supports_fps_mode", lambda executable: True)
+    stub_encoder(monkeypatch, lambda cmd, **kwargs: Done(cmd))
+    host = av.RecordingHost(output_dir=Path(tempfile.mkdtemp()), source=Source())
+    result = av.record_av(host, StubSession())
+    return result, calls
+
+
+def test_a_successful_take_stops_the_source_once(tmp_path, monkeypatch):
+    """The source is stopped when collection ends, before the encode, and the
+    cleanup does not stop it a second time."""
+    result, calls = _take_with_counting_source(monkeypatch)
+    assert result["ok"] is True
+    assert calls == ["start", "stop"]
+
+
+def test_a_failed_collection_still_stops_the_source(tmp_path, monkeypatch):
+    result, calls = _take_with_counting_source(monkeypatch, collect_raises=True)
+    assert result["code"] == "VIDEO_UNAVAILABLE"
+    assert calls == ["start", "stop"]
+
+
+def test_a_failed_stop_is_retried_during_cleanup(tmp_path, monkeypatch):
+    """A stop that raises may have left a callback running; cleanup tries again."""
+    result, calls = _take_with_counting_source(monkeypatch, first_stop_raises=True)
+    assert result["ok"] is True
+    assert calls == ["start", "stop", "stop"]

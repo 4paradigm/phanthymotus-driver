@@ -14,15 +14,15 @@ the card hands to them.
 
 from typing import Callable, Optional
 
-from common.av_recording import (  # the shared recorder, re-exported for the card and its tests
-    InputBuffer, RecordingHost, encoder_command, prepare_frames, record_av)
+from common.av_recording import (  # the shared recorder, re-exported for the card
+    RecordingHost, record_av)
 from common.media_collect import RecordingError, SampleClockAssembler
 
-# The names above are the shared recorder's; they are re-exported so the card
-# and its tests keep one module to import. ``ffmpeg_executable`` is looked up
-# through the shared module, so patch ``common.av_recording`` for that.
+# The shared recorder's names are re-exported so the card keeps one module to
+# import. ``ffmpeg_executable`` is looked up through the shared module, so
+# patch ``common.av_recording`` for that.
 __all__ = ["RecordingHost", "record_av", "BridgeInput", "message_stamp_ns",
-           "SampleClockAssembler", "InputBuffer", "prepare_frames", "encoder_command"]
+           "SampleClockAssembler"]
 
 
 def message_stamp_ns(message):

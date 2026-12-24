@@ -27,7 +27,6 @@ DRIVER = ROOT / "deep_robotics" / "s10_pro"
 sys.path.insert(0, str(ROOT))
 
 from common import snapshot_archive as sa  # noqa: E402
-from deep_robotics.s10_pro import av_recording  # noqa: E402
 from common import av_recording as shared_recording  # noqa: E402
 from common import media_collect  # noqa: E402
 from deep_robotics.s10_pro.domain_bridge import CoreBridge  # noqa: E402
@@ -734,7 +733,7 @@ def test_bridge_tap_failures_are_throttled(capsys):
 
 
 def test_input_buffer_rejects_stale_stamps():
-    buffer = av_recording.InputBuffer()
+    buffer = shared_recording.InputBuffer()
     buffer.put("video", time.time_ns() - 5_000_000_000, _jpeg())
     with pytest.raises(media_collect.RecordingError) as raised:
         buffer.get(0.01)
@@ -743,23 +742,23 @@ def test_input_buffer_rejects_stale_stamps():
 
 def test_encoder_command_spells_vfr_by_ffmpeg_version():
     def flag(**options):
-        command = av_recording.encoder_command(Path("frames.ffconcat"), None, Path("o.mp4"), 10, **options)
+        command = shared_recording.encoder_command(Path("frames.ffconcat"), None, Path("o.mp4"), 10, **options)
         return "-fps_mode" if "-fps_mode" in command else "-vsync"
     # The image's apt ffmpeg is 4.4 (no -fps_mode); A3's pinned wheel is ffmpeg 9
     # (no -vsync). Each gets the spelling it accepts.
     assert flag(fps_mode=False) == "-vsync" and flag(fps_mode=True) == "-fps_mode"
-    command = av_recording.encoder_command(Path("frames.ffconcat"), None, Path("o.mp4"), 10)
+    command = shared_recording.encoder_command(Path("frames.ffconcat"), None, Path("o.mp4"), 10)
     assert command[command.index("-crf") + 1] == "18"
     assert command[command.index("-enc_time_base:v") + 1] == "1:1000"
     assert command[command.index("-x264-params") + 1] == "fps=30/1:force-cfr=0"
     assert command[command.index("-c:v") + 1] == "libx264"
-    with_audio = av_recording.encoder_command(Path("f"), Path("a.wav"), Path("o.mp4"), 10)
+    with_audio = shared_recording.encoder_command(Path("f"), Path("a.wav"), Path("o.mp4"), 10)
     assert with_audio[with_audio.index("-c:a") + 1] == "aac"
 
 
 def test_concat_list_carries_real_frame_durations(tmp_path):
     frames = [(0.0, "000000.jpg"), (0.07, "000001.jpg"), (0.2, "000002.jpg")]
-    listing, kept = av_recording.prepare_frames(tmp_path, frames, 1)
+    listing, kept = shared_recording.prepare_frames(tmp_path, frames, 1)
     assert kept == 3
     lines = listing.read_text().splitlines()
     assert lines == ["ffconcat version 1.0",
@@ -768,7 +767,7 @@ def test_concat_list_carries_real_frame_durations(tmp_path):
                      "file '000002.jpg'", "duration 0.800",
                      "file '000002.jpg'"]
     # Same-millisecond frames keep the first instead of aborting the take.
-    listing, kept = av_recording.prepare_frames(
+    listing, kept = shared_recording.prepare_frames(
         tmp_path, [(0.0, "a"), (0.1001, "b"), (0.1004, "c"), (0.2, "d")], 1)
     assert kept == 3 and "file 'c'" not in listing.read_text()
 

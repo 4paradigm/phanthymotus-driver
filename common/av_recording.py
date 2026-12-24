@@ -16,6 +16,7 @@ imports it one-way.
 """
 
 
+import re
 import subprocess
 import tempfile
 import threading
@@ -122,22 +123,21 @@ def prepare_frames(directory, frames, duration_s):
 
 
 _FPS_MODE_MIN = (5, 1)  # ffmpeg 5.1 replaced -vsync with -fps_mode; 9 dropped -vsync.
-_fps_mode = None
+_fps_mode = {}
 
 
 def _supports_fps_mode(executable):
     """True when *executable* is ffmpeg 5.1 or newer. Asked once per executable."""
-    global _fps_mode
-    if _fps_mode is None:
+    if executable not in _fps_mode:
         try:
             first = subprocess.run([executable, "-version"], stdin=subprocess.DEVNULL,
                                    capture_output=True, text=True, timeout=10).stdout.splitlines()[0]
-            numbers = __import__("re").findall(r"(\d+)", first.split("ffmpeg version", 1)[1])
+            numbers = re.findall(r"(\d+)", first.split("ffmpeg version", 1)[1])
             version = tuple(int(n) for n in numbers[:2])
-            _fps_mode = version >= _FPS_MODE_MIN
+            _fps_mode[executable] = version >= _FPS_MODE_MIN
         except Exception:
-            _fps_mode = False  # the old spelling is accepted by every older build
-    return _fps_mode
+            _fps_mode[executable] = False  # the old spelling is accepted by every older build
+    return _fps_mode[executable]
 
 
 def encoder_command(listing, audio, output, duration_s, crf=18, executable="ffmpeg",
@@ -235,6 +235,15 @@ def _encode(session, spool_dir, frames, output_dir, audio_path=None):
                 return path, temp, kept
 
 
+def stop_source(source):
+    """Call ``source.stop()`` and report whether it returned without raising."""
+    try:
+        source.stop()
+        return True
+    except Exception:
+        return False
+
+
 def record_av(host, session, *, collect_audio=True, video_min_width=None,
               video_wait_s=0.0, audio_meta=None):
     """Collect JPEG/PCM, then mux H.264+AAC through ffmpeg.
@@ -246,6 +255,7 @@ def record_av(host, session, *, collect_audio=True, video_min_width=None,
     """
     buffer = InputBuffer()
     complete = False
+    stopped = False
     try:
         directory = host.output_dir / "videos"
         directory.mkdir(parents=True, exist_ok=True)
@@ -260,7 +270,7 @@ def record_av(host, session, *, collect_audio=True, video_min_width=None,
                              video_min_width=video_min_width,
                              video_wait_s=video_wait_s)
             # Stop feeding the buffer before the CPU-heavy encode.
-            host.source.stop()
+            stopped = stop_source(host.source)
             audio_path = (Path(tmp) / "audio.wav") if collect_audio else None
             path, temp, frames_encoded = _encode(session, Path(tmp), result.frames,
                                                  directory, audio_path)
@@ -302,12 +312,11 @@ def record_av(host, session, *, collect_audio=True, video_min_width=None,
     except Exception as exc:
         return {"ok": False, "code": getattr(exc, "code", "AV_RECORD_FAILED"), "message": str(exc)}
     finally:
-        # Always stop the source, also when the take failed before collection
-        # ended, so no callback keeps writing into a closed buffer.
-        try:
-            host.source.stop()
-        except Exception:
-            pass
+        # Stop the source also when the take failed before collection ended,
+        # so no callback keeps writing into a closed buffer. A stop that
+        # already succeeded is not repeated.
+        if not stopped:
+            stop_source(host.source)
         buffer.close()
         sa.terminate_process(session.process)
         session.set_process(None)

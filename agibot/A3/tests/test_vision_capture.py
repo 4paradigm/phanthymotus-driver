@@ -455,6 +455,9 @@ def test_audio_option_is_validated(snapshot, latest_frames, tmp_path, monkeypatc
     assert av.entered.wait(3)
     assert av.seen[0].include_audio is False
     assert av.kwargs["collect_audio"] is False
+    # The input source has to be told too: with its default it would still open
+    # the mic subscription and the audio tap for a video-only take.
+    assert av.host.kwargs["source"].kwargs["collect_audio"] is False
     av.release.set()
     acp.get(timeout=3)
     assert card.dispatch("record_video", {"include_audio": "yes"})["code"] == "INVALID_AUDIO_OPTION"
@@ -684,6 +687,7 @@ def test_recording_drops_audio_when_both_mics_are_silent(
     admit(card)
     assert av.entered.wait(3)
     assert av.kwargs["collect_audio"] is False
+    assert av.host.kwargs["source"].kwargs["collect_audio"] is False
     assert av.kwargs["audio_meta"]["audio_state"] == "no_signal"
     av.release.set()
     assert acp.get(timeout=3)["status"] == "completed"
