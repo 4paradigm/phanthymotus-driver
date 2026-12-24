@@ -93,13 +93,7 @@ class Plugin:
             phase = self._recording_phase()
             # Report plain JSON only: the slot owns the live encoder process, so
             # the snapshot is rebuilt from our own dict instead of the session.
-            active = None
-            if phase and self._recording:
-                active = dict(self._recording, phase=phase)
-                # ``path`` is the hidden temp file while recording; report the
-                # published name the caller will find instead.
-                if active.pop("final_path", None):
-                    active["path"] = str(self._recording["final_path"])
+            active = dict(self._recording, phase=phase) if (phase and self._recording) else None
         return {"ok": self._camera_ready(), "output_dir": str(self._output_dir),
                 "photos_dir": str(self._output_dir / "photos"),
                 "videos_dir": str(self._output_dir / "videos"), "fps": self._fps,
@@ -170,11 +164,11 @@ class Plugin:
         last = self._recorder.last
         return "notifying" if last and last["action_id"] == action_id else "recording"
 
-    def _set_planned_output(self, temporary, path):
+    def _set_planned_output(self, path):
+        """Record the published name this take will use, for ``info``."""
         with self._recorder.lock:
             if self._recording is not None:
-                self._recording["path"] = str(temporary)
-                self._recording["final_path"] = str(path)
+                self._recording["path"] = str(path)
 
     def _record(self, session):
         """Encode one admitted take; RecordingSlot owns cancel and the ACP event."""
@@ -190,7 +184,7 @@ class Plugin:
             path = directory / f"video_{stamp}.mp4"
             temporary = directory / f".{path.stem}.{uuid4().hex}.tmp.mp4"
             session.set_temp_output(temporary)
-            self._set_planned_output(temporary, path)
+            self._set_planned_output(path)
             process = subprocess.Popen([
                 "ffmpeg", "-y", "-loglevel", "error", "-f", "mjpeg", "-r", str(self._fps), "-i", "-",
                 "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(temporary),
@@ -260,7 +254,7 @@ class Plugin:
                 reply.pop("action_id", None)
                 return reply
             self._recording = {"action_id": str(reply["action_id"]),
-                               "duration_s": requested, "path": None, "final_path": None,
+                               "duration_s": requested, "path": None,
                                "started_at": datetime.now().isoformat(timespec="seconds")}
         return {**reply, "media_type": "video", "requested_duration_s": requested,
                 "message": "Video recording started; completion will be reported asynchronously."}

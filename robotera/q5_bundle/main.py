@@ -59,7 +59,6 @@ from pathlib import Path
 
 import yaml
 
-from control_contract import prepare_call_args
 
 _HAS_ROS2 = False
 
@@ -94,9 +93,11 @@ def _resolve_namespace(cfg: dict) -> str:
 class Q5Bundle(DriverBundle):
     """按 config 装配启用的卡片；对外提供 tools 列表与 dispatch。
 
-    Inherits the shared bundle protocol (including the response-mark hook that
-    releases an admitted recording's completion) and keeps only the Q5-specific
-    argument preparation in ``dispatch``.
+    The whole bundle protocol (start_all / stop_all / get_all_tools / dispatch
+    and the response-mark hook that releases an admitted recording) comes from
+    ``common.vendor_runtime.DriverBundle``.  The base ``dispatch`` adds
+    ``_tool_name`` to the arguments; every Q5 card reads parameters with
+    ``args.get(...)`` and ignores that key.
     """
 
     def __init__(self, cfg, namespace, executor, client):
@@ -113,44 +114,6 @@ class Q5Bundle(DriverBundle):
         super().__init__(plugins)
         print(f"[bundle] {len(self.plugins)} plugins: {[type(p).__module__ for p in self.plugins]}",
               flush=True)
-
-    def start_all(self):
-        for i, p in enumerate(self.plugins):
-            start = getattr(p, "start", None)
-            if not callable(start):
-                continue
-            try:
-                start()
-            except Exception as e:
-                print(f"[bundle] Plugin {i} ({type(p).__module__}) start() FAILED: {e}", flush=True)
-        print(f"[bundle] All {len(self.plugins)} plugins started", flush=True)
-
-    def stop_all(self):
-        for p in self.plugins:
-            stop = getattr(p, "stop", None)
-            if not callable(stop):
-                continue
-            try:
-                stop()
-            except Exception:
-                pass
-        print("[bundle] All plugins stopped")
-
-    def get_all_tools(self):
-        tools = []
-        for p in self.plugins:
-            tools.extend(p.get_tools() if hasattr(p, "get_tools") else [p.get_tool()])
-        return tools
-
-    def dispatch(self, tool_name, args):
-        for p in self.plugins:
-            for tool_def in (p.get_tools() if hasattr(p, "get_tools") else [p.get_tool()]):
-                if tool_def["name"] == tool_name:
-                    call_args = prepare_call_args(tool_def, args)
-                    action = call_args.pop("action", tool_name)
-                    return p.dispatch(action, call_args)
-        return None
-
 
 _bundle = None
 
