@@ -173,8 +173,9 @@ def build_descriptor(
         # and circular chassis support radius (0.37 m, matching base_servo footprint).
         "floor_z_m": 0.0,
         "support_radius_m": 0.37,
-        # Adjacent 2-hop wrist links whose mechanical housing spacing is <20 mm by design
+        # Adjacent 2-hop structural links whose mechanical housing spacing is <20 mm by design
         "disabled_collision_pairs": [
+            ["base_link", "leg_link"],
             ["zarm_l5_link", "zarm_l7_link"],
             ["zarm_r5_link", "zarm_r7_link"],
             ["zarm_l4_link", "zarm_l6_link"],
