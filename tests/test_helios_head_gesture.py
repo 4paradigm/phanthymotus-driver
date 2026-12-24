@@ -88,7 +88,7 @@ def timed_session(monkeypatch, mock_head_socket):
     session = Mock(spec=InexHeadSession)
     session.fresh.return_value = True
     session.check.return_value = False
-    session.positions.return_value = {"head": [0, 0]}
+    session.head_angles_deg.return_value = [0, 0]
     session.head_limits.return_value = head.HEAD_MODEL_LIMITS_DEG
     monkeypatch.setattr(head, "InexHeadSession", lambda *args: session)
     return session
@@ -141,6 +141,23 @@ def test_slow_renewal_never_spends_next_move_or_cleanup_time(monkeypatch, timed_
     asyncio.run(enabled_driver().execute([((25, 0), 0), ((0, 0), 0)], 25, threading.Event()))
     assert limits == pytest.approx([4.25, 3.37 + 0.1])
     assert clock.monotonic() == pytest.approx(head.MAX_SEQUENCE_SECONDS)
+
+
+def test_scan_will_not_start_a_dwell_that_spends_the_return_budget(monkeypatch, timed_session):
+    clock = Mock()
+    clock.monotonic.return_value = 0
+    monkeypatch.setattr(head, "time", clock)
+
+    async def late_move(*_):
+        # Two seconds remain, enough to hold but not to return to center.
+        clock.monotonic.return_value = head.MAX_SEQUENCE_SECONDS - 2
+
+    timed_session.move.side_effect = late_move
+    with pytest.raises(TimeoutError, match="观察停留超时"):
+        asyncio.run(enabled_driver().execute([((25, 0), 1), ((0, 0), 0)], 25, threading.Event()))
+    timed_session.dwell.assert_not_awaited()
+    timed_session.move.assert_awaited_once()
+    timed_session.close.assert_awaited_once()
 
 
 @pytest.mark.parametrize("action, args", [
@@ -468,7 +485,7 @@ def test_mcp_response_precedes_immediate_error_completion(monkeypatch, configure
 
 def feedback():
     return {
-        "joint/state": {"pos": {key: [0.0] * count for key, (_, count) in head.GROUPS.items()}},
+        "joint/state": {"pos": {key: [0.0] * count for key, count in head.FEEDBACK_AXES.items()}},
         "robot/system_status": {"powered_mask": 8, "profile": 1, "state": 1},
         "safety/estop_status": {"estop_active": False},
         "plan/status": {"global_active": 0, **{
@@ -593,6 +610,32 @@ def test_invalid_heartbeat_blocks_new_motion(reply):
     assert not session.motion_requested
 
 
+@pytest.mark.parametrize("mine", [True, False, 1, None])
+def test_head_status_only_heartbeat_checks_ownership_before_move(mine):
+    replies = [
+        {"id": 1, "result": {"status": 0}},
+        {"id": 2, "result": {} if mine is None else {"mine": mine}},
+        {"id": 3, "result": {"status": 0, "motion_active": 1}},
+        {"method": head.JOINT, "params": feedback()[head.JOINT]},
+    ]
+    replies[-1]["params"]["pos"]["head"][1] = math.radians(5)
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(side_effect=replies))
+    session = InexHeadSession(socket, threading.Event())
+    session.owned = True
+    session.state = {key: (time.monotonic(), value) for key, value in feedback().items()}
+    expected = ["session/heartbeat", "session/status"]
+    if mine is True:
+        asyncio.run(session.move([0, 5], 25))
+        expected.append("robot/start_movetojoint")
+        assert session.owned
+    else:
+        with pytest.raises(RuntimeError, match="控制权已转移"):
+            asyncio.run(session.move([0, 5], 25))
+        assert not session.owned
+    assert not session.motion_requested and not session.pending
+    assert [call.args[0]["method"] for call in socket.send_json.await_args_list] == expected
+
+
 def test_scan_dwell_renews_lease_until_operator_takes_over(monkeypatch):
     clock = Mock()
     clock.monotonic.return_value = 0
@@ -661,6 +704,7 @@ def test_head_start_and_halt_use_controller_deadlines_without_slowing_heartbeat(
             return {"mine": True}
         assert timeout == 2
         if method == "robot/start_movetojoint":
+            assert params == {"part": 3, "head": [25, 0], "speed_scale": 1.0}
             readings[head.JOINT]["pos"]["head"][0] = math.radians(25)
             return {"motion_active": 1}
         assert method == "robot/halt"
@@ -806,6 +850,7 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
                     self.pending.append({"id": message["id"], "error": {"code": -32000}})
                     return
             elif method == "robot/start_movetojoint":
+                assert set(params) == {"part", "head", "speed_scale"}
                 assert params["part"] == 3
                 assert params["speed_scale"] == 0.4
                 assert power_case == "already_powered" or power_confirmed
@@ -1154,6 +1199,36 @@ def test_shutdown_join_uses_remaining_time_after_other_cards_stop(monkeypatch):
     clock.monotonic.return_value += 8
     driver.stop()
     worker.join.assert_called_once_with(timeout=head.SHUTDOWN_WAIT_S - 8)
+
+
+def test_head_join_and_other_actuator_shutdown_do_not_wait_for_each_other(monkeypatch):
+    # Importing the driver entry point must not replace pytest's capture streams.
+    monkeypatch.setattr("common.logsafe.install", lambda: None)
+    from rokae.helios.main import stop_plugins
+
+    driver = enabled_driver()
+    driver.cancelled = threading.Event()
+    worker = driver.worker = Mock(spec=threading.Thread)
+    worker.is_alive.return_value = False
+    joining = threading.Event()
+    stopped = threading.Event()
+    observations = []
+
+    def join(timeout):
+        joining.set()
+        observations.append(stopped.wait(2))
+
+    def stop_other():
+        observations.append(driver.cancelled.is_set() and joining.wait(2))
+        stopped.set()
+
+    worker.join.side_effect = join
+    other = Mock()
+    other.stop.side_effect = stop_other
+    stop_plugins(DriverBundle([driver, other]), driver)
+    assert observations == [True, True]
+    worker.join.assert_called_once()
+    other.stop.assert_called_once()
 
 
 def test_shutdown_reports_stuck_head_worker_and_continues_cleanup(capsys):

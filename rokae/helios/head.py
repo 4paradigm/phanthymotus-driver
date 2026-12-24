@@ -20,8 +20,7 @@ from .inex_session import (ESTOP, JOINT, LEASE_RELEASE_TIMEOUT_S, PLAN, RPC_REPL
                            SYSTEM, TOPICS, InexRpcError, InexSocketSession)
 
 
-GROUPS = {"waist": ("body", 4), "head": ("head", 2),
-          "left_arm": ("left_arm", 7), "right_arm": ("right_arm", 7)}
+FEEDBACK_AXES = {"waist": 4, "head": 2, "left_arm": 7, "right_arm": 7}
 # Estimated software deadband for settled feedback, also the exclusive lower
 # bound for gesture amplitude. This is not a measured head accuracy rating.
 HEAD_TARGET_TOLERANCE_DEG = 0.5
@@ -285,7 +284,7 @@ class InexHeadSession(InexSocketSession):
             return
         await self.renew_lease()
         check_idle()
-        self.positions()
+        self.head_angles_deg()
         if self.topic_data(SYSTEM)["powered_mask"] & HEAD_POWER_MASK:
             return
         requested_at = time.monotonic()
@@ -303,36 +302,35 @@ class InexHeadSession(InexSocketSession):
             await self.receive(min(0.1, max(0.001, deadline - time.monotonic())))
         raise TimeoutError("未收到 iNex 头部上电确认")
 
-    def positions(self):
+    def head_angles_deg(self):
         raw = self.topic_data(JOINT).get("pos")
         if not isinstance(raw, dict):
             raise RuntimeError("Invalid iNex joint feedback")
-        positions = {}
-        for source, (target, count) in GROUPS.items():
+        # Validate the entire feedback frame, but expose only head angles.
+        for source, count in FEEDBACK_AXES.items():
             values = raw.get(source)
             if (not isinstance(values, list) or len(values) != count or
                     any(type(value) not in (int, float) or not math.isfinite(value)
                         for value in values)):
                 raise RuntimeError("Invalid iNex joint feedback")
-            positions[target] = [math.degrees(value) for value in values]
-        return positions
+        return [math.degrees(value) for value in raw["head"]]
 
     async def move(self, target, speed_deg_s):
         if self.check():
             raise RuntimeError("iNex planner is busy")
-        current = self.positions()["head"]
+        current = self.head_angles_deg()
         travel_deg = max(abs(a - b) for a, b in zip(current, target))
         if travel_deg <= HEAD_TARGET_TOLERANCE_DEG:
             return
         await self.renew_lease()
         if self.check():
             raise RuntimeError("iNex planner became busy")
-        positions = self.positions()
-        positions["head"] = target
+        self.head_angles_deg()  # Revalidate feedback received during renewal.
         self.motion_requested = True
-        reply = await self.rpc("robot/start_movetojoint", dict(
-            positions, part=HEAD_MOTION_PART, speed_scale=speed_deg_s / HEAD_PTP_MAX_SPEED_DEG_S,
-        ), timeout=RPC_REPLY_TIMEOUT_S)
+        reply = await self.rpc("robot/start_movetojoint", {
+            "part": HEAD_MOTION_PART, "head": target,
+            "speed_scale": speed_deg_s / HEAD_PTP_MAX_SPEED_DEG_S,
+        }, timeout=RPC_REPLY_TIMEOUT_S)
         active = reply.get("motion_active") if isinstance(reply, dict) else None
         if type(active) is not int or active != 1:
             raise RuntimeError("iNex did not start head motion")
@@ -340,7 +338,7 @@ class InexHeadSession(InexSocketSession):
         while True:
             moving = self.check()
             if not moving and all(abs(a - b) <= HEAD_TARGET_TOLERANCE_DEG
-                                  for a, b in zip(self.positions()["head"], target)):
+                                  for a, b in zip(self.head_angles_deg(), target)):
                 self.motion_requested = False
                 return
             await self.receive(0.08)
@@ -365,7 +363,7 @@ class InexHeadSession(InexSocketSession):
                 active = plan.get("global_active")
                 planner = plan["head"].get("planner_state") if "head" in plan else 0
                 if type(active) is int and active == 0 and type(planner) is int and planner in (0, 3):
-                    self.positions()
+                    self.head_angles_deg()
                     return
         raise TimeoutError("未确认头部规划器停止")
 
@@ -632,7 +630,7 @@ class HeliosHead:
                         raise RuntimeError("iNex planner is busy")
                     soft_limits = await session.head_limits()
                     # Never start this limited-range interface from a distant pose.
-                    current = session.positions()["head"]
+                    current = session.head_angles_deg()
                     bounds = tuple((max(low, model_low), min(high, model_high))
                                    for (low, high), (model_low, model_high)
                                    in zip(soft_limits, HEAD_MODEL_LIMITS_DEG))
@@ -681,14 +679,17 @@ class HeliosHead:
                         try:
                             await asyncio.wait_for(session.move(list(target), speed_deg_s), move_s)
                         except asyncio.TimeoutError as exc:
-                            actual = [round(angle, 2) for angle in session.positions()["head"]]
+                            actual = [round(angle, 2) for angle in session.head_angles_deg()]
                             raise TimeoutError(
                                 f"头部动作超时（时限 {move_s:.2f} 秒）。目标 {target}°，实测 {actual}°。{exc}"
                             ) from exc
                         if hold:
                             remaining = sequence_deadline - time.monotonic()
                             try:
-                                await asyncio.wait_for(session.dwell(hold), min(dwell_s, remaining))
+                                available = remaining - travel_remaining
+                                if available < hold:
+                                    raise asyncio.TimeoutError
+                                await asyncio.wait_for(session.dwell(hold), min(dwell_s, available))
                             except asyncio.TimeoutError as exc:
                                 raise TimeoutError(f"头部观察停留超时。{exc}") from exc
                 except Exception as exc:

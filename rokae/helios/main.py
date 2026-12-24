@@ -27,6 +27,27 @@ from .audio import HeliosMic, HeliosSpeaker
 from .head import HeliosHead
 
 
+def stop_plugins(bundle, head):
+    # Start the head join immediately without delaying cancellation of the
+    # other actuators. Keep their original reverse order on the main thread.
+    worker, _ = head.begin_shutdown()
+    if worker is None:
+        bundle.stop_all()
+        return
+    joiner = threading.Thread(target=DriverBundle([head]).stop_all, name="helios-head-shutdown")
+    try:
+        joiner.start()
+    except RuntimeError:
+        # Cancellation has already started. Preserve normal teardown if
+        # the process cannot allocate another thread.
+        bundle.stop_all()
+        return
+    try:
+        DriverBundle(plugin for plugin in bundle.plugins if plugin is not head).stop_all()
+    finally:
+        joiner.join()
+
+
 def main():
     import rclpy
     from rclpy.context import Context
@@ -89,9 +110,7 @@ def main():
               f"motion_transport={motion}", flush=True)
         server.serve_forever()
     finally:
-        # Start head cleanup immediately while stop_all unwinds the other cards.
-        head.begin_shutdown()
-        bundle.stop_all()
+        stop_plugins(bundle, head)
         depth_card.join()
         executor.shutdown()
         server.server_close()
