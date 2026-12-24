@@ -17,10 +17,14 @@ from carton_pick import CartonPickPlugin
 NEAR = sim.World.FRONT_OFFSET_M
 
 
-def build(box=(NEAR + 0.80, 0.0), config=None, size=(0.51, 0.22, None)):
-    """The card against a simulated robot. `size` is the box's width, height and depth."""
+def build(box=(NEAR + 0.80, 0.0), config=None, size=(0.51, 0.22, None), arms_hanging=False):
+    """The card against a simulated robot. `size` is the box's width, height and depth.
+
+    `arms_hanging` starts with the arms at the robot's sides, as they are after
+    the robot is switched on, instead of stretched out straight ahead.
+    """
     world = sim.World(box[0], box[1], size[0], size[1], size[2])
-    base, arm, lift = sim.SimBase(world), sim.SimArm(world), sim.SimLift(world)
+    base, arm, lift = sim.SimBase(world), sim.SimArm(world, hanging=arms_hanging), sim.SimLift(world)
     worker = sim.SimWorker()
     settings = {'robot': dict(sim.ROBOT), 'camera': dict(sim.CAMERA_POSE), 'camera_trusted': True,
                 'retry_distances_cm': [30, 40], **(config or {})}
@@ -43,7 +47,7 @@ class CartonPickTests(unittest.TestCase):
         return plugin.latest
 
     def test_pick_and_place_need_the_callers_confirmation(self):
-        for action in ('align', 'pick', 'place'):
+        for action in ('align', 'approach', 'pick', 'retract', 'place'):
             with self.subTest(action=action):
                 plugin, world, base, arm, lift, worker = build()
                 for args in ({}, {'confirm_motion': False}, {'confirm_motion': 1}, {'confirm_motion': 'true'}):
@@ -53,6 +57,109 @@ class CartonPickTests(unittest.TestCase):
                 self.assertEqual([], base.moves)
                 self.assertEqual(0, arm.moves)
                 self.assertEqual([], lift.calls)
+
+    def test_approach_puts_the_wrists_above_the_box_and_does_not_grasp(self):
+        # The second step of trying the card on the robot: the arms come near
+        # the box for the first time. They end above its two sides, a little
+        # higher than they would to grasp, and the box is left on the floor.
+        # The arms here start stretched out straight, which is not how they
+        # hang on the robot; see the test after this one for what that hides.
+        plugin, world, base, arm, lift, worker = build((NEAR + 0.70, 0.15))
+        result = self.run_action(plugin, 'approach')
+        self.assertEqual(('completed', 'over_the_box'), (result['status'], result['result']['result']), result)
+        self.assertAlmostEqual(0.35, world.near_face(), delta=0.04)
+        self.assertFalse(world.held)
+        self.assertLess(result['result']['torso_m'], -0.1)
+        left = sim.LEFT.position(world.joints['left'], world.lift)
+        right = sim.RIGHT.position(world.joints['right'], world.lift)
+        centre = world.box['y'] - world.base[1]
+        to_grasp = (world.box['height'] - sim.ROBOT['grip_below_top_cm'] / 100.0) + sim.ROBOT['clamp_below_wrist_m']
+        for wrist, side in ((left, 1), (right, -1)):
+            self.assertAlmostEqual(centre + side * (world.box['width'] / 2 + 0.03), wrist[1], delta=0.03)
+            self.assertAlmostEqual(to_grasp + 0.10, wrist[2], delta=0.02)
+        self.assertNotIn('grasp', [record['event'] for record in result['records']])
+
+    def test_retract_after_an_approach_puts_the_arms_and_the_torso_back(self):
+        plugin, world, base, arm, lift, worker = build()
+        self.run_action(plugin, 'approach')
+        self.assertNotEqual(0.0, world.lift)
+        out = {side: list(world.joints[side]) for side in ('left', 'right')}
+        result = self.run_action(plugin, 'retract')
+        self.assertEqual(('completed', 'retracted'), (result['status'], result['result']['result']), result)
+        self.assertEqual(0.0, world.lift)
+        self.assertNotEqual(out, {side: list(world.joints[side]) for side in ('left', 'right')})
+        # The arms are left raised, and were so before the torso went back up.
+        self.assertTrue(plugin._arms_up())
+        events = [record['event'] for record in result['records']]
+        self.assertLess(events.index('arms_up'), events.index('lift'))
+        self.assertFalse(world.held)
+
+    def test_retract_with_nothing_to_put_back_moves_nothing(self):
+        plugin, world, base, arm, lift, worker = build()
+        result = self.run_action(plugin, 'retract')
+        self.assertEqual(('error', 'nothing_to_put_back'), (result['status'], result['result']['error']))
+        self.assertEqual(0, arm.moves)
+        self.assertEqual([], lift.calls)
+
+    def test_approach_is_held_back_by_the_same_guards_as_pick(self):
+        for config, error in (({'robot': {**sim.ROBOT, 'measured': False}}, 'robot_dimensions_not_measured'),
+                              ({'camera_trusted': False}, 'camera_pose_not_checked')):
+            with self.subTest(error=error):
+                plugin, world, base, arm, lift, worker = build(config=config)
+                result = self.run_action(plugin, 'approach')
+                self.assertEqual(('error', error), (result['status'], result['result']['error']))
+                self.assertEqual([], base.moves)
+                self.assertEqual(0, arm.moves)
+                self.assertEqual([], lift.calls)
+
+    def test_arms_hanging_at_the_sides_are_raised_before_the_torso_goes_down(self):
+        # After the robot is switched on its arms hang at its sides. On the
+        # robot the torso used to go down with them so, and the e-stop was
+        # pressed: the card looked at how far forward the wrists were, and
+        # hung they are as far forward as arms held up. The card now raises
+        # the arms to the factory box handling preparation, joint by joint,
+        # and reads the angles back, before the torso moves.
+        plugin, world, base, arm, lift, worker = build(arms_hanging=True)
+        self.assertFalse(plugin._arms_up(), 'arms hanging at the sides are not raised')
+        result = self.run_action(plugin, 'approach')
+        self.assertEqual(('completed', 'over_the_box'), (result['status'], result['result']['result']), result)
+        events = [record['event'] for record in result['records']]
+        # The arms were raised before the torso moved, and not after.
+        self.assertIn('arms_up', events)
+        self.assertLess(events.index('arms_up'), events.index('lift'))
+
+    def test_the_torso_does_not_go_down_unless_the_arms_are_really_raised(self):
+        # The angles are read after the arms are told to rise. If an arm has
+        # not come to the pose, the card finds it in one of two places, both
+        # before the torso moves: as the joints are stepped towards the pose,
+        # or reading the angles back afterwards. Which one depends on how
+        # far the arm is from the pose; that the torso stays put is what counts.
+        for stuck in ({'shoulder_pitch': -75.6}, {'wrist_pitch': 0.0}, {'elbow_yaw': 17.1 - 1.5}):
+            with self.subTest(joint_stuck_at=stuck):
+                plugin, world, base, arm, lift, worker = build(arms_hanging=True)
+                real_apply = arm._apply
+                def apply_but_leave_one_joint_stuck(real_apply=real_apply, stuck=stuck):
+                    real_apply()
+                    for side in ('left', 'right'):
+                        for field, value in stuck.items():
+                            arm.current[side][field] = value
+                    real_apply()
+                arm._apply = apply_but_leave_one_joint_stuck
+                result = self.run_action(plugin, 'approach')
+                self.assertEqual('error', result['status'])
+                self.assertIn(result['result'].get('error'), ('arms_not_raised', 'joints_not_reached'), result)
+                self.assertEqual([], lift.calls, 'the torso did not move')
+                self.assertFalse(world.held)
+
+    def test_arms_already_raised_are_left_alone(self):
+        plugin, world, base, arm, lift, worker = build()
+        for side in ('left', 'right'):
+            arm.current[side] = dict(zip(sim.ARM_JOINT_FIELDS, carton_pick.ARMS_UP_DEG))
+        arm._apply()
+        self.assertTrue(plugin._arms_up())
+        result = self.run_action(plugin, 'approach')
+        self.assertEqual('completed', result['status'], result)
+        self.assertNotIn('arms_up', [record['event'] for record in result['records']])
 
     def test_align_moves_the_base_only_and_stops_where_the_box_is_seen_whole(self):
         # The first step of trying the card on the robot: the base goes to the
@@ -222,14 +329,29 @@ class CartonPickTests(unittest.TestCase):
         # In all the base drove the 45 cm from 80 cm to the 35 cm grasp distance.
         self.assertAlmostEqual(0.45 / sim.ROBOT['forward_scale'], sum(x for x, y in base.moves if x > 0), delta=0.06)
 
-    def test_an_estop_while_the_arms_move_cancels_them(self):
+    def test_an_estop_while_the_arms_are_raised_cancels_them_and_the_torso_never_moves(self):
+        # The arms are raised before the torso goes down. An e-stop as they
+        # begin to move stops them, and the torso, which has not moved yet,
+        # does not move at all.
         plugin, world, base, arm, lift, worker = build()
         arm.on_move = lambda: setattr(worker, 'estop', True)
         result = self.run_action(plugin, 'pick')
         self.assertEqual(('error', 'estop_active'), (result['status'], result['result']['error']))
         self.assertGreaterEqual(arm.cancelled, 1)
-        # Whatever the torso was doing stopped there: it neither rose nor fell afterwards.
-        self.assertEqual(1, len(set(lift.calls)))
+        self.assertEqual([], lift.calls)
+
+    def test_an_estop_while_the_arms_reach_for_the_box_leaves_the_torso_where_it_is(self):
+        # An e-stop later, as the arms go out over the box: the torso is down
+        # by then, and neither rises nor falls afterwards.
+        plugin, world, base, arm, lift, worker = build()
+        def estop_once_the_torso_is_down():
+            if lift.calls:
+                worker.estop = True
+        arm.on_move = estop_once_the_torso_is_down
+        result = self.run_action(plugin, 'pick')
+        self.assertEqual(('error', 'estop_active'), (result['status'], result['result']['error']))
+        self.assertGreaterEqual(arm.cancelled, 1)
+        self.assertEqual(1, len(set(lift.calls)), lift.calls)
 
     def test_a_person_stepping_in_front_stops_the_base(self):
         plugin, world, base, arm, lift, worker = build()

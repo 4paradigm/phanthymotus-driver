@@ -61,9 +61,17 @@ WRIST_X_M = (0.25, 0.85)
 WRIST_Y_M = 0.60
 WRIST_Z_M = (0.02, 1.30)
 WRIST_TOLERANCE_M = 0.005
-# The arms must be tucked in before the torso goes down, so that they cannot
-# be driven into the floor or into the box: this far forward, at most.
-TUCKED_WRIST_X_M = 0.35
+# The arms must be raised before the torso goes down, so that they are not
+# carried towards the floor. They are raised to the pose the factory calls
+# box handling preparation: the arms held out wide and high, the clamps
+# facing each other. These are the joint angles of that pose as the robot
+# reported them after running it, on 2026-12-24, in symmetric degrees as the
+# arm card reports angles: the same for both arms, shoulder to wrist.
+# Measured on the robot in that pose: the clamps 95 cm apart and 123 cm
+# above the floor.
+ARMS_UP_DEG = (-90.33, -68.20, -126.89, -108.19, 17.10, -4.72, -40.28)
+# How far each joint may be from that pose for the arms to count as raised.
+ARMS_UP_TOLERANCE_DEG = 3.0
 DEFAULT_MAX_FRAME_AGE_S = 1.5
 # How long the card looks back for the box when the newest frame does not
 # show it. The detector finds a box in some frames and not in others, so
@@ -171,6 +179,8 @@ class CartonPickPlugin:
         self.latest = None
         self.state = 'idle'
         self.records = []
+        # Where the torso was when an action began, to put it back after.
+        self.initial_lift = None
         self.robot = dict(config.get('robot') or {})
         self.left_model = ArmModel(urdf, 'left')
         self.right_model = ArmModel(urdf, 'right')
@@ -260,14 +270,16 @@ class CartonPickPlugin:
             'status': ([], '查询当前动作的进度和最近结果。'),
             'snapshot': ([], '读取双臂当前的关节角度，用于测量。'),
             'align': ([], '识别前方的纸箱，只移动底盘对准它，停在离它约 55 厘米处。机身和双臂不动。'),
-            'pick': ([], '识别前方的纸箱，根据它的位置和大小决定动作：对准、降下机身、双臂夹住并抬起。会移动底盘、机身和双臂。'),
+            'approach': ([], '【尚未在真机上验证安全，暂勿使用】对准纸箱后走到夹取位置，降下机身，把双臂伸到纸箱上方停住，不夹取。会移动底盘、机身和双臂。'),
+            'pick': ([], '【尚未在真机上验证安全，暂勿使用】识别前方的纸箱，根据它的位置和大小决定动作：对准、降下机身、双臂夹住并抬起。会移动底盘、机身和双臂。'),
+            'retract': ([], '在 approach 之后，把双臂收回、机身升回原来的高度。会移动机身和双臂。'),
             'place': ([], '把夹着的纸箱放到地面，手臂收回。会移动机身和双臂。'),
             'cancel': ([], '取消当前动作，机器人保持安全姿势。'),
             'stop': ([], '关闭卡片；不改变机器人姿势。')},
             {})
-        _motion_schema(schema, ('align', 'pick', 'place'))
+        _motion_schema(schema, ('align', 'approach', 'pick', 'retract', 'place'))
         schema.update({'x-resource': ['base', 'torso', 'arm_l', 'arm_r'], 'x-is-dangerous': True,
-                       'x-completion': {'actions': ['align', 'pick', 'place'], 'timeout': 660},
+                       'x-completion': {'actions': ['align', 'approach', 'pick', 'retract', 'place'], 'timeout': 660},
                        'x-hooks': {'on_interrupt_motion': {'action': 'cancel'}, 'on_interrupt_all': {'action': 'cancel'}}})
         return tool('carton_pick', 'actuator', 'Y1 视觉抓取纸箱：自动识别、对准、夹起并确认夹稳，可放下或取消。', schema)
 
@@ -621,25 +633,33 @@ class CartonPickPlugin:
         self._log('grasp_check', grasped=grasped)
         return grasped
 
-    def _wrist_x(self):
-        """How far forward the wrists are, from the joints the arms are in now."""
-        left_now, right_now = self._current_deg()
-        lift = self._lift_now()
-        left = self.left_model.position(symmetric_deg_to_left_raw([left_now[field] for field in ARM_JOINT_FIELDS]), lift)
-        right = self.right_model.position(
-            symmetric_deg_to_right_raw([right_now[field] for field in ARM_JOINT_FIELDS], self.signs), lift)
-        return max(left[0], right[0])
+    def _arms_up(self):
+        """Whether both arms are in the pose that keeps them clear when the torso goes down.
 
-    def _tuck_arms(self):
-        """Fold the arms in when they reach out, and make sure they really are in."""
-        if self._wrist_x() <= TUCKED_WRIST_X_M:
+        Every joint of each arm is compared with that pose; the arms count
+        as up when the one that is furthest from it is within
+        ARMS_UP_TOLERANCE_DEG. Looking at where the wrists are does not do:
+        arms hanging at the robot's sides are as far forward as arms held
+        up, and on the robot the torso began to go down with them hanging.
+        """
+        left_now, right_now = self._current_deg()
+        return all(max(abs(left_now[field] - wanted), abs(right_now[field] - wanted)) <= ARMS_UP_TOLERANCE_DEG
+                   for field, wanted in zip(ARM_JOINT_FIELDS, ARMS_UP_DEG))
+
+    def _raise_arms(self):
+        """Raise the arms when they are not raised, and make sure they really are.
+
+        The arms go to the angles of the factory box handling preparation,
+        joint by joint. The card moves them itself rather than running the
+        factory's preset, so that it need not change how the arm card is set
+        up for others, and so that it can read the angles afterwards.
+        """
+        if self._arms_up():
             return
         self._area_clear()
-        self._log('arms_home')
-        reply = self.arm.dispatch('home', {'confirm_motion': True})
-        self._check(reply.get('state') != 'error', str(reply.get('error')))
-        self._wait_arm()
-        self._check(self._wrist_x() <= TUCKED_WRIST_X_M, 'arms_not_tucked')
+        self._log('arms_up')
+        self._move_joints(symmetric_deg_to_left_raw(ARMS_UP_DEG), symmetric_deg_to_right_raw(ARMS_UP_DEG, self.signs))
+        self._check(self._arms_up(), 'arms_not_raised')
 
     def _approach(self, robot):
         """Drive the last stretch up to the box, as far as the base is told it has gone."""
@@ -678,22 +698,65 @@ class CartonPickPlugin:
         seen = self._align(self.robot)
         return {'result': 'aligned', 'box': seen, 'distance_cm': self.robot['align_distance_cm']}
 
+    def _reach_over_box(self, robot):
+        """Get the arms to above the box, and stop there.
+
+        Drives the last stretch up to the box on the base's own measure of
+        the distance, raises the arms, lowers the torso, and puts the arms
+        out so that the wrists hang a little above the two sides of the box.
+        Returns the box as it will be grasped.
+
+        The arms are raised before the torso moves, and the card reads their
+        angles to make sure they are: with the arms hanging at the robot's
+        sides, a torso going down would carry them towards the floor.
+        """
+        # The box is measured where it can be seen whole; the base then
+        # drives the rest of the way on the base's own measure of the distance.
+        seen = self._align(robot)
+        self._approach(robot)
+        geometry = {**seen, 'distance_cm': robot['grasp_distance_cm']}
+        # The arms are raised before the torso moves, so that a torso going
+        # down cannot carry them into the floor.
+        self._raise_arms()
+        self._lift_to(lift_target(geometry, robot) or self._fail('lift_out_of_range'))
+        above = self._grasp(geometry, robot, self.lift_position, APPROACH_ABOVE_M)
+        self._move_joints(above[0], above[1], above[2])
+        return geometry
+
+    def _approach_only(self):
+        """Go up to the box and put the arms out above it, and stop there.
+
+        The second step of trying the card on the robot: the arms come near
+        the box for the first time, and do not touch it. The wrists end a
+        little above the two sides of the box. What the card did is left as
+        it is, for someone to look at; `retract` puts it back.
+        """
+        self._begin_pick()
+        geometry = self._reach_over_box(self.robot)
+        self._log('over_the_box', **geometry)
+        return {'result': 'over_the_box', 'box': geometry, 'torso_m': self.lift_position}
+
+    def _retract_only(self):
+        """Put the arms back where they were, and the torso where it was, after an approach.
+
+        The arms go back to where they were and are raised, and only then
+        does the torso go back up, so that it does not carry arms that hang.
+        """
+        self._check(self.initial_lift is not None, 'nothing_to_put_back')
+        self.deadline = time.monotonic() + self.max_run_s
+        self._area_clear()
+        self._retract()
+        self._raise_arms()
+        self._lift(self.initial_lift)
+        self.grasp_lift = None
+        return {'result': 'retracted'}
+
     def _pick(self):
         self._begin_pick()
         for attempt, distance in enumerate([self.robot['grasp_distance_cm']] + self.retry_cm):
             robot = {**self.robot, 'grasp_distance_cm': distance}
-            # The box is measured where it can be seen whole; the base then
-            # drives the rest of the way on its own measure of the distance.
-            seen = self._align(robot)
-            self._approach(robot)
-            geometry = {**seen, 'distance_cm': distance}
-            # The arms are tucked in before the torso moves, so that a torso
-            # going down cannot drive them into anything.
-            self._tuck_arms()
-            self._lift_to(lift_target(geometry, robot) or self._fail('lift_out_of_range'))
+            geometry = self._reach_over_box(robot)
             self.grasp_lift = self.lift_position
-            above = self._grasp(geometry, robot, self.lift_position, APPROACH_ABOVE_M)
-            self._move_joints(above[0], above[1], above[2])
             grasp = self._grasp(geometry, robot, self.lift_position)
             self._move_joints(grasp[0], grasp[1], grasp[2])
             self._log('grasp', **geometry)
@@ -797,10 +860,11 @@ class CartonPickPlugin:
             self.cancelled.set()
             self._safe_stop()
             return {'state': 'cancelling', 'action_id': active}
-        if action in ('align', 'pick', 'place'):
+        if action in ('align', 'approach', 'pick', 'retract', 'place'):
             try:
                 _require_confirmation(args if isinstance(args, dict) else {})
             except ValueError as exc:
                 return {'state': 'error', 'error': str(exc)}
-            return self._begin({'align': self._align_only, 'pick': self._pick, 'place': self._place}[action])
+            return self._begin({'align': self._align_only, 'approach': self._approach_only, 'pick': self._pick,
+                                'retract': self._retract_only, 'place': self._place}[action])
         return {'state': 'error', 'error': 'unknown_action:' + action}

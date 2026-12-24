@@ -174,14 +174,23 @@ class SimBase:
 
 
 class SimArm:
-    """The arms as the joint control card drives them, in symmetric degrees."""
+    """The arms as the joint control card drives them, in symmetric degrees.
 
-    def __init__(self, world):
+    They start stretched out straight ahead, every joint at zero, unless
+    `hanging` is set: then they hang at the robot's sides, as they do after
+    the robot is switched on, by the joint angles it reports then.
+    """
+
+    HANGING = (-75.6, -7.5, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+    def __init__(self, world, hanging=False):
         self.world = world
-        self.current = {'left': {f: 0.0 for f in ARM_JOINT_FIELDS}, 'right': {f: 0.0 for f in ARM_JOINT_FIELDS}}
+        start = self.HANGING if hanging else (0.0,) * len(ARM_JOINT_FIELDS)
+        self.current = {side: dict(zip(ARM_JOINT_FIELDS, start)) for side in ('left', 'right')}
         self.moves = 0
         self.cancelled = 0
         self.on_move = None    # called after a move is applied, for tests
+        self._apply()
 
     def dispatch(self, action, args):
         if action == 'start':
