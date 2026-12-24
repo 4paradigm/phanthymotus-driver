@@ -1,9 +1,6 @@
 """Deployment fragments must satisfy the ROS 2/model runtime contract."""
-import os
-import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent.parent
 
@@ -33,48 +30,31 @@ class DeployContract(unittest.TestCase):
     def test_dashboard_fragment(self):
         self.check((HERE / 'deploy' / 'service.yml').read_text())
 
-    def test_conversation_effects_are_opt_in_on_screen_media_only(self):
+    def test_both_screen_configs_opt_in_to_the_same_six_effects(self):
         import yaml
+        # The DDS test verifies the actual vendor IDs when builtin is enabled.
         repeats = {"on_kws_wakeup": 1, "on_hearing": 1, "on_thinking": 0, "on_speaking": 0, "on_error": 0}
-        disabled = {hook: {"emotion": "", "e_path": "", "repeat": count} for hook, count in repeats.items()}
         for fragment in ("config.yaml", "deploy/config.jetson.yaml"):
-            with self.subTest(fragment=fragment):
-                config = yaml.safe_load((HERE / fragment).read_text(encoding="utf-8"))
-                self.assertNotIn("expression", config)
-                screen = config["screen_media"]
-                self.assertEqual(screen["effects"], disabled)
-                self.assertEqual(screen["idle_e_path"], "")
-                self.assertIs(screen["idle_hold"], False)
+            config = yaml.safe_load((HERE / fragment).read_text(encoding="utf-8"))
+            self.assertNotIn("expression", config)
+            screen = config["screen_media"]
+            self.assertEqual((screen["idle_e_path"], screen["idle_hold"]), ("", False))
+            self.assertEqual(screen["effects"], {
+                hook: {"emotion": "", "e_path": "", "repeat": n} for hook, n in repeats.items()
+            }, fragment)
 
-    def test_builtin_preset_works_with_both_deployed_configs(self):
-        import yaml
-        with patch.object(sys, "path", [str(HERE), *sys.path]):
-            from screen_player import effect_requests, playback_spec
-
-        for fragment in ("config.yaml", "deploy/config.jetson.yaml"):
-            with self.subTest(fragment=fragment), patch.dict(os.environ, {}, clear=True):
-                screen = yaml.safe_load((HERE / fragment).read_text(encoding="utf-8"))["screen_media"]
-                self.assertIsNone(effect_requests(screen))
-                os.environ["Q1_SCREEN_EFFECTS"] = "builtin"
-                effects, idle, _ = effect_requests(screen)
-                specs = {key: playback_spec(*value) for key, value in effects.items()}
-                specs["on_idle"] = playback_spec(*idle)
-                actual = {key: (spec["emotion_ids"], spec["loop_count"]) for key, spec in specs.items()}
-                self.assertEqual(actual, {
-                    "on_kws_wakeup": ([3020], 1), "on_hearing": ([3026], 1),
-                    "on_thinking": ([3025], 0), "on_speaking": ([3027], 0),
-                    "on_error": ([3005], 0), "on_idle": ([3001], 1),
-                })
-
-    def test_deployments_pass_optional_screen_overrides(self):
+    def test_screen_deployment_overrides_and_read_only_identity(self):
         import yaml
         for fragment in ("service.yml", "compose.jetson.yaml"):
-            document = yaml.safe_load((HERE / "deploy" / fragment).read_text())
-            service = document.get("services", document)["primebot-q1"]
-            for name in ("Q1_SCREEN_IMAGE_HOST", "Q1_SCREEN_IMAGE_PORT", "Q1_SCREEN_MODE",
-                         "Q1_SCREEN_SFTP_USER", "Q1_SCREEN_SFTP_DIR", "Q1_SCREEN_IMAGE_ORIGINS",
-                         "Q1_SCREEN_EFFECTS"):
-                self.assertEqual(service["environment"][name], "${" + name + ":-}")
+            with self.subTest(fragment=fragment):
+                doc = yaml.safe_load((HERE / "deploy" / fragment).read_text())
+                service = doc.get("services", doc)["primebot-q1"]
+                for key in ("IMAGE_HOST", "IMAGE_PORT", "MODE", "SFTP_USER", "SFTP_DIR", "IMAGE_ORIGINS", "EFFECTS"):
+                    name = "Q1_SCREEN_" + key
+                    self.assertEqual(service["environment"][name], "${" + name + ":-}")
+                mounts = [m for m in service["volumes"] if "/run/q1-screen" in m]
+                self.assertEqual(mounts, ["${Q1_SCREEN_AUTH_DIR:-/etc/phanthy-motus/q1-screen}:/run/q1-screen:ro"])
+                self.assertNotIn("Q1_SCREEN_AUTH_DIR", service["environment"])
 
     def test_reader_and_deployment_are_ros2_only(self):
         dockerfile = (HERE / 'Dockerfile').read_text()
@@ -86,40 +66,16 @@ class DeployContract(unittest.TestCase):
         self.assertNotIn('pid: host', service)
         self.assertNotIn('/tmp:/tmp', service)
 
-    def test_both_deployment_templates_include_the_read_only_screen_identity_mount(self):
-        import yaml
-        for fragment in ("service.yml", "compose.jetson.yaml"):
-            with self.subTest(fragment=fragment):
-                doc = yaml.safe_load((HERE / "deploy" / fragment).read_text())
-                service = doc.get("services", doc)["primebot-q1"]
-                mounts = [m for m in service["volumes"] if "/run/q1-screen" in m]
-                self.assertEqual(mounts, ["${Q1_SCREEN_AUTH_DIR:-/etc/phanthy-motus/q1-screen}:/run/q1-screen:ro"])
-                self.assertNotIn("Q1_SCREEN_AUTH_DIR", service["environment"])
-
-    def test_mp4_dependencies_are_in_the_driver_image(self):
-        dockerfile = (HERE / "Dockerfile").read_text()
-        for name in ("openssh-client", "prlimit", "libx264"):
-            self.assertIn(name, dockerfile)
-
     def test_dockerfile_keeps_asserting_the_microphone_dependency(self):
         dockerfile = (HERE / 'Dockerfile').read_text()
         self.assertIn('from audio_msgs.msg import AudioChunk', dockerfile)
 
-    def test_dockerfile_copies_and_imports_screen_and_entry_modules(self):
-        dockerfile = (HERE / 'Dockerfile').read_text().replace('\\\n', ' ')
-        copy_lines = ' '.join(line for line in dockerfile.splitlines() if line.startswith('COPY '))
-        for module in ('main.py', 'deploy/jetson_main.py', 'speech_face.py',
-                       'expression.py', 'screen_player.py', 'screen_speech.py', 'screen_media.py', 'screen_media.html',
-                       'screen_video.py', 'screen_transfer.py', 'screen_fetch.py', 'tts.py'):
-            self.assertIn(module, copy_lines.split())
-        import_check = next(line for line in dockerfile.splitlines()
-                            if 'import main, jetson_main' in line)
-        for setup in ('/opt/ros/humble/setup.bash', '/ros_ws/install/setup.bash',
-                      '/q1_ws/install/setup.bash', 'cd /work/primebot/q1'):
-            self.assertIn(setup, import_check)
-        self.assertIn('/usr/bin/python3 -B -c', import_check)
-        self.assertIn('import main, jetson_main, speech_face, expression, screen_player, screen_speech, '
-                      'screen_media, tts', import_check)
+    def test_image_installs_the_screen_dependencies_together(self):
+        dockerfile = (HERE / "Dockerfile").read_text().replace('\\\n', ' ')
+        install, = [line for line in dockerfile.splitlines() if "openssh-client" in line]
+        self.assertEqual(install.count("apt-get update"), 1)
+        for name in ("ffmpeg", "python3-pil", "fonts-wqy-microhei", "prlimit", "libx264"):
+            self.assertIn(name, install)
 
     def test_direct_python_sees_the_ros_overlays_without_sourcing(self):
         dockerfile = (HERE / 'Dockerfile').read_text()

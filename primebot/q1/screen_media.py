@@ -18,12 +18,12 @@ from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
 if __package__:
     from .screen_fetch import fetch_picture
     from .screen_player import ScreenPlayer
-    from .screen_transfer import ScreenTransfer
+    from .screen_transfer import PLAYER_DIR, ScreenTransfer
     from .screen_video import FPS, encode_mp4
 else:
     from screen_fetch import fetch_picture
     from screen_player import ScreenPlayer
-    from screen_transfer import ScreenTransfer
+    from screen_transfer import PLAYER_DIR, ScreenTransfer
     from screen_video import FPS, encode_mp4
 
 WIDTH, HEIGHT = 800, 480
@@ -394,7 +394,9 @@ class ScreenMediaCard:
         self.screen = screen
         self.images = TemporaryImages(config)
         self.font_path = config.get("font_path", FONT_PATH)
-        self.mode = os.environ.get("Q1_SCREEN_MODE") or config.get("mode", "image")
+        mode = os.environ.get("Q1_SCREEN_MODE") or config.get("mode", "image")
+        self.mode = mode if mode in ("image", "mp4") else None
+        self.mode_error = None if self.mode else "Q1_SCREEN_MODE 或 screen_media.mode 须为 image 或 mp4（小写，无空格）"
         self.transfer = ScreenTransfer() if self.mode == "mp4" else None
         self._history = OrderedDict()
         self._state = threading.Condition()
@@ -416,9 +418,15 @@ class ScreenMediaCard:
             "start": ([], "画布启动时启用已配置的状态联动"),
             "stop": ([], "画布停止时关闭状态联动，保留手动显示内容"),
         }
+        if self.mode_error:
+            image_path = self.mode_error
+        else:
+            image_path = (f"MP4 模式仅支持 {PLAYER_DIR}/ 下的普通图片，不含子目录"
+                          if self.transfer else "原生图片模式支持任意目录下固件可读的 JPG、PNG、WEBP、BMP 绝对路径")
+            image_path += "，也可使用允许来源的 HTTP(S) 图片 URL"
         schema = action_schema(actions, {
             "action_id": {"type": "string", "description": "可选，慢请求返回的提交编号"},
-            "path": {"type": "string", "description": "Q1 本机绝对路径，图片也可使用已配置来源的 HTTP(S) URL"},
+            "path": {"type": "string", "description": f"视频使用 Q1 本机任意目录下可读的 MP4 绝对路径。{image_path}。"},
             "loop_count": {"type": "integer", "minimum": 0, "maximum": 2147483647, "default": 1,
                            "description": "循环次数，0 为无限循环"},
             "text": {"type": "string", "description": "1 至 500 字符的待显示文字，支持换行"},
@@ -445,8 +453,6 @@ class ScreenMediaCard:
                 "description": "生成的视频时长（秒），只播放一次"}
             schema["properties"]["animate"] = {
                 "type": "boolean", "default": False, "description": "按绘制顺序逐笔播放图元"}
-            schema["properties"]["path"]["description"] = (
-                "视频使用 Q1 本机 MP4 绝对路径。图片使用 /home/user/motus_screen/ 下的图片或允许来源的 URL")
             for name in PREPARED_ACTIONS:
                 schema["x-action-params"][name]["params"].append("duration_sec")
             schema["x-action-params"]["draw"]["params"].append("animate")
@@ -487,10 +493,9 @@ class ScreenMediaCard:
 
     def start(self):
         # The shared player can still play expressions and robot-local videos.
-        if self.transfer:
-            error = self._sftp_config_error()
-            if error:
-                print(f"[screen_media] {error}", flush=True)
+        error = self._sftp_config_error() if self.transfer else self.mode_error
+        if error:
+            print(f"[screen_media] {error}", flush=True)
         self.screen.start()
 
     def stop(self):
@@ -522,8 +527,8 @@ class ScreenMediaCard:
     def _prepare(self, action, args):
         self._check_open()
         deadline = time.monotonic() + 10
-        if self.mode not in ("image", "mp4"):
-            raise ValueError("Q1_SCREEN_MODE 须为 image 或 mp4")
+        if self.mode_error:
+            raise ValueError(self.mode_error)
         seconds = integer(args.get("duration_sec", 5), 1, 10, "duration_sec") if self.transfer else None
         frames = None
         if action == "show_text":
@@ -645,14 +650,20 @@ class ScreenMediaCard:
             if action in ("start", "stop", "effect"):
                 return self.screen.dispatch(action, args)
             if action == "ui":
+                if self.mode_error:
+                    # Core expects a workbench page even when the entry action fails.
+                    # Use the fixed diagnostic, never the raw deployment value.
+                    return {"protocol": PROTOCOL, "html": f'<p role="alert">{self.mode_error}</p>',
+                            "state": "error", "message": self.mode_error, "request_sent": False}
                 html = Path(__file__).with_name("screen_media.html").read_text(encoding="utf-8")
-                return {"protocol": PROTOCOL, "html": html.replace("__Q1_SCREEN_MODE__", "mp4" if self.transfer else "image")}
+                return {"protocol": PROTOCOL, "html": html.replace("__Q1_SCREEN_MODE__", self.mode)}
             if action == "info":
                 if args.get("action_id") not in (None, ""):
                     return self._status(args["action_id"])
                 result = self.screen.submit(action, args, self.PREFIX)
+                result = {**result, "mode": self.mode, "mode_config_error": self.mode_error}
                 if self.transfer:
-                    result = {**result, "sftp_config_error": self._sftp_config_error()}
+                    result["sftp_config_error"] = self._sftp_config_error()
                 return result
             if action in ("play_video", "reset"):
                 return self.screen.submit(action, args, self.PREFIX)

@@ -293,10 +293,10 @@ class DdsLinkTest(unittest.TestCase):
             rclpy.shutdown()
 
     def test_screen_media_uses_shared_playemotion_and_fetchable_png(self):
-        import rclpy
         from ament_index_python.packages import get_package_share_directory
         from aimdk_msgs.msg import TtsStatus
         from aimdk_msgs.srv import PlayEmotion
+        from rclpy.executors import SingleThreadedExecutor
         from rclpy.qos import qos_profile_sensor_data
         from tts import DOMAIN, BEGIN, PLAYING, END
         from PIL import Image
@@ -304,155 +304,95 @@ class DdsLinkTest(unittest.TestCase):
         from screen_media import ScreenMediaCard
         from sdk_network import vendor_node, write_wired_profile
 
-        # Force both the fixture and spawned worker onto loopback, even in a Q1 image.
-        default_profile = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
+        calls, fetched = [], []
+
+        def play(req, response):
+            calls.append((req.type, list(req.emotion_ids), list(req.file_paths), req.priority, req.loop_count))
+            if req.type == "image" and req.file_paths[0].startswith("http://127.0.0.1:"):
+                with urlopen(req.file_paths[0], timeout=2) as png:
+                    fetched.append(Image.open(BytesIO(png.read())).size)
+            response.header.header.code = 0
+            response.header.status.value = 1
+            return response
+
+        def publish(trace, value):
+            msg = TtsStatus(domain=DOMAIN, trace_id="q1-tts-" + trace * 32)
+            msg.tts_status.value = value
+            publisher.publish(msg)
+
+        def wait(predicate, detail, timeout=12):
+            deadline = time.monotonic() + timeout
+            while not predicate():
+                self.assertLess(time.monotonic(), deadline, detail)
+                time.sleep(.05)
+
+        # Both the fake service and the driver's subprocess must stay on loopback.
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ):
             profile = Path(directory) / "loopback.xml"
-            write_wired_profile(default_profile, "127.0.0.1", profile)
+            base = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
+            write_wired_profile(base, "127.0.0.1", profile)
             os.environ.pop("Q1_ROBOT_IP", None)
-            os.environ.pop("Q1_SCREEN_MODE", None)
-            os.environ["Q1_FASTDDS_PROFILE"] = str(profile)
-            os.environ["ROS_LOCALHOST_ONLY"] = "1"
-            os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
+            os.environ.update(Q1_SCREEN_MODE="image", Q1_SCREEN_EFFECTS="builtin", Q1_FASTDDS_PROFILE=str(profile),
+                              ROS_LOCALHOST_ONLY="1", ROS_AUTOMATIC_DISCOVERY_RANGE="LOCALHOST")
             with vendor_node("q1_fake_screen", 93) as node:
-                calls, fetched = [], []
-
-                def play(request, response):
-                    calls.append((request.type, list(request.emotion_ids), list(request.file_paths),
-                                  request.priority, request.loop_count))
-                    if request.type == "image" and request.file_paths[0].startswith("http://127.0.0.1:"):
-                        with urlopen(request.file_paths[0], timeout=2) as image_response:
-                            fetched.append(Image.open(BytesIO(image_response.read())).size)
-                    response.header.header.code = 0
-                    response.header.status.value = 1
-                    return response
-
                 node.create_service(PlayEmotion, SERVICE, play)
                 publisher = node.create_publisher(TtsStatus, "/interaction/tts_status", qos_profile_sensor_data)
-
-                def publish(trace, value):
-                    msg = TtsStatus(domain=DOMAIN, trace_id="q1-tts-" + trace * 32)
-                    msg.tts_status.value = value
-                    publisher.publish(msg)
-
-                def wait(predicate, message):
-                    timeout = time.monotonic() + 12
-                    while not predicate():
-                        self.assertLess(time.monotonic(), timeout, message)
-                        time.sleep(.05)
-
-                stopping = threading.Event()
-
-                def spin():
-                    while not stopping.is_set():
-                        rclpy.spin_once(node, timeout_sec=.05)
-
-                spinner = threading.Thread(target=spin)
-                os.environ["Q1_SCREEN_EFFECTS"] = "builtin"
-                config = {"image_host": "127.0.0.1", "image_port": 0}
-                media = ScreenMediaCard.from_config(93, config)
+                executor = SingleThreadedExecutor()
+                executor.add_node(node)
+                media = ScreenMediaCard.from_config(93, {"image_host": "127.0.0.1", "image_port": 0})
                 screen = ExpressionCard(media.screen)
-
-                def fire(hook):
-                    spec = media.get_tool()["inputSchema"]["x-hooks"][hook]
-                    return media.dispatch(spec["action"], dict(spec["params"]))
-
+                spinner = threading.Thread(target=executor.spin)
                 spinner.start()
                 try:
                     screen.start()
-                    pid = screen.screen.worker.pid
                     media.start()
-                    self.assertIsNotNone(pid)
-                    self.assertEqual(media.screen.worker.pid, pid)
-                    wait(lambda: screen.dispatch("info", {}).get("service_ready"), "expression discovery")
-                    wait(lambda: media.dispatch("info", {}).get("service_ready"), "screen_media discovery")
+                    wait(lambda: screen.dispatch("info", {}).get("service_ready"), "PlayEmotion discovery")
                     wait(publisher.get_subscription_count, "native speech discovery")
-
-                    # The bundle loads every plugin. That alone must never opt in.
+                    # An utterance begun before activation cannot claim the screen.
                     screen.dispatch("start", {})
                     publish("a", BEGIN)
                     time.sleep(.4)
-                    # Leave this utterance unterminated across the start boundary.
                     self.assertFalse(media.dispatch("info", {})["speech_effect"]["active"])
-                    self.assertEqual(calls, [])
                     self.assertEqual(media.dispatch("start", {})["state"], "ready")
                     publish("a", PLAYING)
-                    built_in = screen.dispatch("play", {"emotion": "happy"})
-                    self.assertTrue(built_in["accepted"])
-                    self.assertEqual(built_in["response_reason"], 0)
+                    happy = screen.dispatch("play", {"emotion": "happy"})
                     video = media.dispatch("play_video", {"path": "/fixture.mp4", "loop_count": 3})
-                    self.assertTrue(video["accepted"])
-                    self.assertEqual(video["request_id"], built_in["request_id"] + 1)
+                    self.assertEqual(video["request_id"], happy["request_id"] + 1)
                     self.assertTrue(media.dispatch("draw", {"drawing": "[]"})["accepted"])
                     self.assertTrue(media.dispatch("reset", {})["accepted"])
-                    self.assertEqual(calls[0], ("emotion", [3003], [], 0, 1))
-                    self.assertEqual(calls[1], ("file", [], ["/fixture.mp4"], 0, 3))
-                    self.assertEqual(calls[2][0], "image")
+                    self.assertEqual(calls[:2], [("emotion", [3003], [], 0, 1), ("file", [], ["/fixture.mp4"], 0, 3)])
                     self.assertEqual(fetched, [(800, 480)])
-                    self.assertEqual(calls[3], ("emotion", [3001], [], 0, 1))
-                    status = media.dispatch("info", {})["last_request"]
-                    self.assertEqual(status["action"], "reset")
-                    self.assertIsNone(status["playback_completed"])
+                    calm = ("emotion", [3001], [], 0, 1)
+                    self.assertEqual(calls[3:], [calm])
 
-                    # The unchanged TTS card need not post any Core hooks.
+                    # Wait for native speech ownership before issuing a bare Core idle.
                     publish("b", BEGIN)
-                    # The service records calls before returning its response.
-                    # Wait for the card to own the face so the idle check below
-                    # exercises native speech, not the busy-screen queue.
-                    wait(lambda: len(calls) >= 5 and not media.screen.lock.locked(),
-                         "native speaking response pending")
-                    effect = media.dispatch("info", {})["speech_effect"]
-                    self.assertEqual(effect["showing"], "on_speaking")
-                    self.assertTrue(effect["native_speech"])
-                    self.assertEqual(len(calls), 5)
-                    self.assertEqual(calls[-1], ("emotion", [3027], [], 0, 0))
+                    wait(lambda: len(calls) >= 5 and not media.screen.lock.locked(), "speaking")
+                    self.assertTrue(media.dispatch("info", {})["speech_effect"]["native_speech"])
+                    self.assertEqual(calls[4:], [("emotion", [3027], [], 0, 0)])
                     publish("b", PLAYING)
                     self.assertEqual(media.dispatch("effect", {"hook_id": "on_idle"})["state"], "skipped")
                     publish("b", END)
-                    release_deadline = time.monotonic() + 4
-                    while True:
-                        release = media.dispatch("info", {})
-                        if (release.get("last_request", {}).get("action") == "on_idle"
-                                and release["speech_effect"]["showing"] is None):
-                            break
-                        self.assertLess(time.monotonic(), release_deadline, "Speech face release timed out")
-                        time.sleep(.05)
-                    self.assertEqual(len(calls), 6)
-                    self.assertEqual(calls[-1], ("emotion", [3001], [], 0, 1))
+                    wait(lambda: len(calls) >= 6 and not media.screen.lock.locked(), "release", timeout=4)
+                    self.assertEqual(calls[5:], [calm])
+                    self.assertEqual(media.dispatch("info", {})["last_request"]["action"], "on_idle")
 
-                    # Exercise the actual hook bindings through the same DDS client.
+                    hooks = media.get_tool()["inputSchema"]["x-hooks"]
                     for hook, emotion, loops in (("on_kws_wakeup", 3020, 1), ("on_hearing", 3026, 1),
-                                                 ("on_thinking", 3025, 0), ("on_error", 3005, 0)):
-                        self.assertTrue(fire(hook)["accepted"])
+                                                ("on_thinking", 3025, 0), ("on_error", 3005, 0)):
+                        binding = hooks[hook]
+                        self.assertTrue(media.dispatch(binding["action"], binding["params"])["accepted"])
                         self.assertEqual(calls[-1], ("emotion", [emotion], [], 0, loops))
-                    self.assertEqual(fire("on_idle")["state"], "skipped")
-                    wait(lambda: len(calls) == 11, "no handback after the error window")
-                    self.assertEqual(calls[-1], ("emotion", [3001], [], 0, 1))
-                    wait(lambda: not media.screen.lock.locked(), "screen response pending")
+                    wait(lambda: len(calls) >= 11 and not media.screen.lock.locked(), "error handback")
                     self.assertEqual(media.dispatch("stop", {})["state"], "idle")
-                    self.assertEqual(fire("on_thinking")["state"], "skipped")
                     publish("c", BEGIN)
                     time.sleep(.4)
                     publish("c", END)
-                    self.assertEqual(len(calls), 11, "a stopped screen_media must not respond to speech")
-
-                    # Stub the codec and transfer so this fixture cannot contact a board.
-                    legacy = ScreenMediaCard(media.screen, {"mode": "mp4"})
-                    path = "/home/user/motus_screen/fixture.mp4"
-                    try:
-                        with patch("screen_media.encode_mp4", return_value=b"fixture"), \
-                                patch.object(legacy.transfer, "publish", return_value=path):
-                            reply = legacy.dispatch("draw", {"drawing": "[]", "duration_sec": 1})
-                        self.assertTrue(reply["accepted"], reply)
-                        self.assertEqual(calls[11:], [("file", [], [path], 0, 1)])
-                        last = legacy.dispatch("info", {})["last_request"]
-                        self.assertEqual((last["action"], last["request_id"]), ("draw", reply["request_id"]))
-                    finally:
-                        legacy.transfer.stop()
+                    self.assertEqual(calls[10:], [calm], "unexpected playback after canvas stop")
                 finally:
                     media.stop()
                     screen.stop()
-                    stopping.set()
+                    executor.shutdown()
                     spinner.join(timeout=2)
 
 

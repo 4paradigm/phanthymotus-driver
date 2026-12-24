@@ -17,14 +17,12 @@ COPY recording_interfaces/srv/*.srv src/aimdk_msgs/srv/
 COPY tts_interfaces/msg/*.msg src/aimdk_msgs/msg/
 COPY tts_interfaces/srv/*.srv src/aimdk_msgs/srv/
 RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select aimdk_msgs --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF && rm -rf build log
-# WenQuanYi Micro Hei covers Chinese text while keeping the font payload small.
-RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good python3-pil fonts-wqy-microhei >/dev/null 2>&1; then \
-      apt-get update && apt-get install -y --no-install-recommends ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good python3-pil fonts-wqy-microhei && rm -rf /var/lib/apt/lists/*; \
-    fi
-# One Q1 image supports both firmware paths. Keep the SFTP cost independently
-# measurable in the registry and reuse the existing media layer on rebuilds.
-RUN if ! command -v sftp >/dev/null || ! command -v ssh >/dev/null; then \
-      apt-get update && apt-get install -y --no-install-recommends openssh-client && rm -rf /var/lib/apt/lists/*; \
+# Install media dependencies and the MP4 transfer client with one package index.
+RUN if ! command -v ffmpeg >/dev/null || ! command -v sftp >/dev/null || ! command -v ssh >/dev/null || \
+       ! dpkg -s gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good python3-pil fonts-wqy-microhei >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends ffmpeg openssh-client \
+        gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good python3-pil fonts-wqy-microhei && \
+      rm -rf /var/lib/apt/lists/*; \
     fi && command -v sftp >/dev/null && command -v ssh >/dev/null && command -v prlimit >/dev/null && ffmpeg -hide_banner -encoders | grep -qw libx264
 WORKDIR /work
 COPY deploy/service.yml deploy/camera-relay.yml /deploy/

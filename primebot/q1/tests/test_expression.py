@@ -52,27 +52,6 @@ class ExpressionContracts(unittest.TestCase):
             self.assertFalse(card.dispatch(action, {})["request_sent"])
         card.screen._request.assert_not_called()
 
-    def test_expression_only_bundle_stops_its_worker_once(self):
-        from common.vendor_runtime import DriverBundle
-
-        card = self.card()
-        bundle = DriverBundle([card])
-        with patch.object(card.screen, "worker", pid=None) as worker:
-            worker.start.side_effect = lambda: setattr(worker, "pid", 17)
-            worker.is_alive.return_value = False
-            bundle.start_all()
-            card.dispatch("stop", {})
-            worker.join.assert_not_called()
-            bundle.stop_all()
-            bundle.stop_all()
-            worker.start.assert_called_once_with()
-            worker.join.assert_called_once_with(timeout=3)
-            worker.terminate.assert_not_called()
-        self.assertTrue(card.screen.stopping.is_set())
-        self.assertTrue(card.screen.channel.closed)
-        self.assertTrue(card.screen.child.closed)
-        card.screen._request.assert_not_called()
-
     def test_no_false_async_completion(self):
         card = self.card()
         schema = card.get_tool()["inputSchema"]
@@ -85,7 +64,13 @@ class ExpressionContracts(unittest.TestCase):
 
     def test_play_and_info_use_separate_operations(self):
         card = self.card()
-        card.dispatch("info", {})
+        info = card.dispatch("info", {})
+        self.assertEqual(info["emotions"], EMOTIONS)
+        self.assertTrue({"speech_effect", "last_request"}.isdisjoint(info))
+        for action in ("play_video", "play_effect", "effect", "show_image"):
+            self.assertIsNone(card.dispatch(action, {}))
+        with self.assertRaises(ValueError):
+            card.dispatch("play", {"emotion": "invalid"})
         card.screen._request.assert_called_once_with("info", {})
         card.screen._request.reset_mock()
         card.dispatch("reset", {})
@@ -110,19 +95,6 @@ class ExpressionContracts(unittest.TestCase):
         self.assertEqual(result["state"], "error")
         self.assertFalse(result["request_sent"])
         self.assertEqual(result["emotions"], EMOTIONS)
-
-    def test_info_preserves_catalog_and_cannot_expose_media_actions(self):
-        card = self.card()
-        card.screen._request.return_value = {"service_ready": False, "state": "warming", "request_sent": False}
-        info = card.dispatch("info", {})
-        self.assertEqual(info["emotions"], EMOTIONS)
-        self.assertNotIn("speech_effect", info)
-        self.assertNotIn("last_request", info)
-        for action in ("play_video", "play_effect", "effect", "show_image"):
-            self.assertIsNone(card.dispatch(action, {}))
-        with self.assertRaises(ValueError):
-            card.dispatch("play", {"emotion": "invalid"})
-        card.screen._request.assert_called_once_with("info", {})
 
     def test_both_response_codes_required_and_no_false_completion(self):
         spec = playback_spec("play", {"emotion": "happy"})

@@ -917,10 +917,17 @@ redirects and checks its format (JPEG, PNG, WEBP or BMP), size (up to 2 MiB)
 and pixel count (up to 4 million). Downloads have a four-second limit.
 The driver sends only a temporary PNG URL or a local MP4 path to PlayEmotion.
 
-For a Q1-local image, use an absolute path. Native mode passes the path directly
-to the firmware and accepts `.jpg`, `.png`, `.webp` and `.bmp`. MP4 mode reads a
-regular picture directly under `/home/user/motus_screen/` via SFTP. Use a simple
-ASCII filename. The same size and pixel limits apply to this transfer.
+Use absolute paths on the Q1 itself. A laptop or Jetson path does not identify
+a file on the robot.
+
+| Action | Native `image` | Compatibility `mp4` |
+| --- | --- | --- |
+| `show_image` with a local path | The firmware can read any accessible directory. The driver checks the extension (`.jpg`, `.png`, `.webp`, `.bmp`) and passes the path through. | SFTP reads a regular file directly under `/home/user/motus_screen/`. No subdirectories. The same size and pixel limits as downloads apply. |
+| `play_video` | Any firmware-readable MP4 absolute path | Same as native mode |
+
+For a local picture in MP4 mode, use a filename such as `welcome.png`. The
+stem must start with an ASCII letter, digit or underscore and may also contain
+periods and hyphens. The supported extensions include `.jpeg` in this mode.
 
 ### Native image delivery
 
@@ -956,11 +963,11 @@ loop count directly to the player. It never uploads or removes that file.
 
 Persist `Q1_SCREEN_MODE=mp4` in the Compose project's `.env` or set
 `screen_media.mode` to `mp4` in the driver configuration. A nonempty environment
-value takes precedence. The workbench shows the active delivery mode.
-Only MP4 mode needs the OpenSSH client. Keeping it in a separate layer of
-the same driver image lets operators switch firmware modes at deployment
-without building or distributing a second image. The build skips installation
-when both `ssh` and `sftp` are present.
+value takes precedence. Use exactly `image` or `mp4` in lower case, without spaces.
+An invalid value logs a startup warning and disables the workbench and image
+preparation. Expressions, reset and existing MP4 playback remain available.
+Use `info` without an action ID to check `mode` and `mode_config_error`.
+The image installs the OpenSSH client with the other media dependencies.
 For `show_text`, `draw`, `show_drawing` and `show_image`, the driver renders
 the content, encodes a silent H.264 clip at 800×480 and 25 fps, transfers it
 over SFTP and requests `PlayEmotion(type="file", loop_count=1)`. The driver
