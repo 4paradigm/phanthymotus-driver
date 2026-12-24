@@ -28,6 +28,9 @@ class _DualPeerLink:
     def request_cancel(self):
         self._peer().request_cancel()
 
+    def require_motion_permission(self):
+        self._peer().runtime.require_motion_permission()
+
     def deliver_frame(self, frame, now):
         self._peer().ingest_validated_frame(frame, now)
 

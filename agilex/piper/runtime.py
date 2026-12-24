@@ -51,6 +51,13 @@ def limits(value, count, label):
     return value
 
 
+MOTION_CARDS = frozenset({
+    "arm_control", "teleop_control", "piper_arm", "piper_joint",
+    "piper_gripper", "piper_enable", "piper_disable",
+})
+PERMISSION_CARDS = MOTION_CARDS | frozenset({"piper_mode", "piper_standby", "piper_can"})
+
+
 class PiperRuntime:
     def __init__(self, config, namespace="piper", ros2=None, driver_factory=PiperDriver):
         self.config = config
@@ -293,14 +300,16 @@ class PiperRuntime:
                 state = self.connected().get_state()
             except Exception:
                 self.previews.invalidate()
-                if self.driver is not None and self.active_card in {"arm_control", "piper_arm", "piper_joint", "piper_gripper", "piper_enable", "piper_disable"}:
+                if self.driver is not None and self.active_card in MOTION_CARDS:
                     self.driver.cancel_motion()
                 raise
             observed = signature(state)
             if self.last_signature is not None and self.last_signature != observed:
                 self.previews.invalidate()
-                if (monitor and self.active_card in {"arm_control", "piper_arm", "piper_joint", "piper_gripper", "piper_enable", "piper_disable"}
-                        and self.active_action not in {"prepare", "enable", "disable", "switch_mode"}):
+                if (monitor and self.active_card in MOTION_CARDS
+                        and self.active_action not in {
+                            "prepare", "enable", "disable", "switch_mode", "exit_teaching_and_hold",
+                        }):
                     self.driver.cancel_motion()
             self.last_signature = observed
             return state
@@ -398,7 +407,7 @@ class PiperRuntime:
             with self.lifecycle:
                 self.motion_enabled = self.manual_motion_permission = False
                 self.previews.invalidate()
-                affected = self.gate.locked() and self.active_card in {"arm_control", "piper_arm", "piper_joint", "piper_gripper", "piper_mode", "piper_enable", "piper_disable", "piper_standby", "piper_can"}
+                affected = self.gate.locked() and self.active_card in PERMISSION_CARDS
                 if affected:
                     self.cancel.set()
                     if self.driver is not None:

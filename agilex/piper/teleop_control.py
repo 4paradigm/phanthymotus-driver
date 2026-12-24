@@ -18,9 +18,10 @@ import numpy as np
 from agilex.piper.intent_motion import fresh
 from agilex.piper.monitor import fresh_gripper
 from agilex.piper.teleop_kinematics import (
-    TIP_OFFSET_Z_M, WORKSPACE_GUARDS, _PiperKinematics, _mat_to_rpy_deg,
+    TIP_OFFSET_Z_M, WORKSPACE_GUARDS, _PiperKinematics,
     _soft_bounds_rad, follows_pivot, line_origin, path_reference, workspace_margins, workspace_violation,
 )
+from agilex.piper.user_motion import euler
 from common import teleop_contract as contract
 from common.vendor_runtime import action_schema, tool
 
@@ -54,6 +55,7 @@ MAX_SPEED_PERCENT = 30
 DEFAULT_MAX_HW_STEP_DEG = 1.5
 DEFAULT_MAX_LEAD_DEG = 4.0
 DEFAULT_MAX_TRACKING_ERR_DEG = 6.0
+MAX_TRACKING_ERR_DEG = 8.0   # Tight hard ceiling above the 6.0 deg unloaded #018 default; verify per site
 # Engineering estimates, not measured stall limits: require 10% of the
 # default step toward a sustained target within nine nominal 20 Hz periods.
 # Uses elapsed time; validate startup lag and encoder noise per installation.
@@ -310,7 +312,10 @@ class TeleopControl:
         self.speed_percent = _cfg_num(cfg, 'speed_percent', DEFAULT_SPEED_PERCENT, 1, MAX_SPEED_PERCENT, integer=True)
         self.max_hw_step_deg = _cfg_num(cfg, 'max_hardware_step_deg', DEFAULT_MAX_HW_STEP_DEG, 0.1, 5.0)
         self.max_lead_deg = _cfg_num(cfg, 'max_lead_deg', DEFAULT_MAX_LEAD_DEG, 0.2, 5.0)
-        self.max_tracking_err_deg = _cfg_num(cfg, 'max_tracking_error_deg', DEFAULT_MAX_TRACKING_ERR_DEG, 0.5, 20.0)
+        self.max_tracking_err_deg = _cfg_num(
+            cfg, 'max_tracking_error_deg', DEFAULT_MAX_TRACKING_ERR_DEG,
+            max(0.5, self.max_lead_deg), MAX_TRACKING_ERR_DEG,
+        )
         self._default_hw_gripper = _cfg_bool(cfg, 'hardware_gripper_enabled', False)
         self.gripper_torque_nm = _cfg_num(cfg, 'gripper_torque_nm', DEFAULT_GRIPPER_TORQUE_NM, 0.05, 1.0)
         # Three-level viewpoint inheritance: YAML default -> start() viewpoint -> per-session arm() override.
@@ -405,6 +410,9 @@ class TeleopControl:
         # disarm bounds its join to 2 s per arm. Teaching exit waits for the
         # actual hold result (5 s switch deadline plus preflight), not an ACP
         # job: do not report completion early. Stop can interrupt the wait.
+        # Note: x-manual-execution is currently a driver-side convention (not yet
+        # enforced by agent-core); non-manual callers rely on the ~5.5 s bound
+        # staying well inside Core's 60 s tool timeout.
         schema = action_schema({
             'start': (['input_topic', 'invert_x', 'invert_y'],
                       'Bind PR #937 gamepad for input monitoring only (never opens CAN)'),
@@ -477,6 +485,8 @@ class TeleopControl:
         if self._hw_cancel.is_set() or (self.runtime is not None and self.runtime.cancel.is_set()):
             raise RuntimeError('Teleop hardware session cancelled.')
         self.runtime.require_motion_permission()
+        if self.peer is not None:
+            self.peer.require_motion_permission()
         if self.runtime.driver is not None:
             self.runtime.driver._check_cancelled()
 
@@ -535,6 +545,8 @@ class TeleopControl:
                 raise RuntimeError('Teaching exit requires a disarmed hardware runtime.')
             self.require_released_input()
             self.runtime.require_motion_permission()
+            if self.peer is not None:
+                self.peer.require_motion_permission()
             self._hw_cancel.clear()
             self._teaching_exit_done.clear()
             self._teaching_exit_thread = threading.current_thread()
@@ -594,6 +606,8 @@ class TeleopControl:
                 if self._hw_thread is not None and self._hw_thread.is_alive():
                     raise RuntimeError('Hardware teleoperation is already active.')
             self.runtime.require_motion_permission()
+            if self.peer is not None:
+                self.peer.require_motion_permission()
             if self.runtime.gate.locked():
                 raise RuntimeError(f'Arm is currently busy with {self.runtime.active_card or "another operation"}.')
             with self.lock:
@@ -1182,7 +1196,7 @@ class TeleopControl:
 
     def _feedback_geometry(self, q, lo, hi):
         p, rot, jac = self._kin.fk_and_jacobian(np.radians(q))
-        pose = [round(float(v) * 1000, 2) for v in p] + [round(v, 2) for v in _mat_to_rpy_deg(rot)]
+        pose = [round(float(v) * 1000, 2) for v in p] + [round(v, 2) for v in euler(rot)]
         margins = np.minimum(hi - q, q - lo)
         clearance = workspace_margins(p, **self.workspace)
         return p, rot, pose, {

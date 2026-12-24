@@ -276,6 +276,7 @@ class ArmControlPlugin(PiperPlugin):
             active = self.active_card
             affected = self.gate.locked() and (
                 active == CONTROL and (target == "all" or self.active_object == target)
+                or active == "teleop_control" and target in {"arm", "gripper", "all"}
                 or active == "piper_photo" and target == "all")
             if affected:
                 self.cancel.set()

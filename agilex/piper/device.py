@@ -205,9 +205,9 @@ class PiperPlugin(PiperRuntime):
                     'message': '已确认失能；相应电机保持力已释放'}
 
     def halt(self, target):
-        affected_cards = {'piper_joint', 'piper_enable', 'piper_disable', 'piper_standby', 'piper_can'}
+        affected_cards = {'piper_joint', 'piper_enable', 'piper_disable', 'piper_standby', 'piper_can', 'teleop_control'}
         if target == 'gripper':
-            affected_cards = {'piper_gripper'}
+            affected_cards = {'piper_gripper', 'teleop_control'}
         elif target == 'all':
             affected_cards |= {'piper_gripper', 'piper_photo'}
         with self.lifecycle:

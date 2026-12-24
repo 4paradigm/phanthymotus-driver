@@ -256,3 +256,19 @@ def test_clik_vertical_precision_and_position_priority_limit_yield():
         slewed = slew(applied, (-0.08, 0.0, 0.0, 0.0, 0.0, 0.0), dt)
         q, tip, rot, target, _, applied, guards, limited, _ = kin.step(q, target, rot, slewed, dt, lo, hi, **SITE)
     assert tip[0] * 1000.0 < x_wall - 8.0
+
+
+def test_kinematics_reuses_user_motion_rotation_and_euler():
+    from agilex.piper import teleop_kinematics as tk
+    from agilex.piper.user_motion import euler, rotation
+
+    assert not hasattr(tk, '_rot_rpy')
+    assert not hasattr(tk, '_mat_to_rpy_deg')
+    # Nominal and near-gimbal-lock round-trips use user_motion's convention.
+    for rpy_deg in ((15.0, -30.0, 45.0), (0.0, 90.0, 0.0), (0.0, -90.0, 0.0)):
+        mat = np.asarray(rotation(rpy_deg), dtype=float)
+        rebuilt = np.asarray(rotation(euler(mat)), dtype=float)
+        assert np.allclose(mat, rebuilt, atol=1e-9)
+    kin = _PiperKinematics()
+    _, rot, _ = kin.fk_and_jacobian(np.radians([0.0, 80.0, -75.0, 0.0, 40.0, 0.0]))
+    assert np.allclose(rot, np.asarray(rotation(euler(rot)), dtype=float), atol=1e-9)

@@ -1127,16 +1127,23 @@ def test_hardware_stops_on_runtime_faults(monkeypatch, fault):
 
 
 def test_hardware_aborts_on_tracking_error_divergence(monkeypatch):
-    env = _make_hw_env(monkeypatch, extra_teleop={'max_tracking_error_deg': 0.5})
+    env = _make_hw_env(monkeypatch, extra_teleop={'max_lead_deg': 1.0, 'max_tracking_error_deg': 1.5})
     try:
+        gate = _StepGate(monkeypatch, env.card)
         env.feed(False)
         env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
-        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        gate.wait_boundary()
+        env.feed(True, {'ly': 1.0})
+        gate.step(2)
+        assert env.card.snapshot_info()['applied_frames'] >= 1
 
         env.sdk.follow = False
-        env.feed(True, {'ly': 1.0})
+        raw = env.sdk.raw
+        env.sdk.raw = (raw[0], raw[1] - 2000, *raw[2:])
+        gate.release()
         aborted = _wait_info(env, lambda s: s['hardware_state'] == 'disarmed' and s['hardware_reason'])
         assert 'diverged' in aborted['hardware_reason'].lower()
+        assert 'stalled' not in aborted['hardware_reason'].lower()
         assert aborted['hold_submitted'] is True
     finally:
         env.cleanup()
@@ -1365,6 +1372,8 @@ def test_hardware_arm_requires_deadman_release_if_already_held_and_rejects_busy_
     {'workspace': {'floor_mm': 60}},
     {'workspace': {'joint_margin_deg': 2}, 'joint_margin_deg': 1},
     {'workspace': {'r_min_m': .3, 'r_max_m': .2}},
+    {'max_tracking_error_deg': 12.0},
+    {'max_lead_deg': 4.0, 'max_tracking_error_deg': 2.0},
 ])
 def test_invalid_teleop_config_rejected(bad_cfg):
     config = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
@@ -2245,3 +2254,98 @@ def test_viewpoint_change_during_active_input_requires_deadman_release(monkeypat
         assert resumed['input_state'] == 'active' and resumed['twist'][0] < 0.0
     finally:
         bundle.stop_all()
+
+
+def test_runtime_halt_block_motion_and_read_state_cancel_active_teleop(monkeypatch):
+    from agilex.piper.arm_control import ArmControlPlugin
+    from agilex.piper.device import PiperPlugin
+
+    def trigger_and_assert(action_name, trigger, *, expected_state='disarmed', expect_hold=True):
+        env = _make_hw_env(monkeypatch)
+        try:
+            gate = _StepGate(monkeypatch, env.card)
+            env.feed(False)
+            env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+            gate.wait_boundary()
+            env.feed(True, {'ly': 1.0})
+            gate.step(2)
+            assert env.card.snapshot_info()['applied_frames'] >= 2
+            env.runtime.read_state()  # prime last_signature before any monitor check
+
+            res = trigger(env)
+            if action_name in ('ten_halt', 'arm_halt', 'ten_halt_gripper', 'arm_halt_gripper'):
+                assert res['state'] == 'stopping'
+                assert res['operation_stopping'] is True
+                assert res['active_card'] == pad.NAME
+            elif action_name == 'unified_stop_motion':
+                assert res['state'] == 'stopping'
+                assert res['operation_stopping'] is True
+                assert env.runtime.task['state'] == 'idle'
+            elif action_name == 'block_motion':
+                assert res['motion_enabled'] is False
+                assert res['operation_stopping'] is True
+                assert env.runtime.cancel.is_set()
+                assert env.driver.cancelled.is_set()
+            elif action_name == 'read_state_sig_change':
+                assert env.driver.cancelled.is_set()
+
+            gate.release()
+            end = _wait_info(env, lambda s: s['hardware_state'] == expected_state)
+            assert end['hold_submitted'] is expect_hold
+            if action_name == 'unified_stop_motion':
+                assert env.runtime.task['state'] == 'idle'
+        finally:
+            env.cleanup()
+
+    trigger_and_assert('ten_halt', lambda env: PiperPlugin.halt(env.runtime, 'arm'))
+    trigger_and_assert('arm_halt', lambda env: ArmControlPlugin.halt(env.runtime, 'arm'))
+    trigger_and_assert('ten_halt_gripper', lambda env: PiperPlugin.halt(env.runtime, 'gripper'))
+    trigger_and_assert('arm_halt_gripper', lambda env: ArmControlPlugin.halt(env.runtime, 'gripper'))
+    trigger_and_assert('unified_stop_motion',
+                       lambda env: env.bundle.dispatch('arm_control', {'action': 'stop_motion'}))
+    trigger_and_assert('block_motion', lambda env: env.runtime.motion_permission('block_motion'))
+
+    def fault_signature(env):
+        env.sdk.mode = 'STANDBY(0x0)'
+        env.runtime.read_state(monitor=True)
+
+    # Leaving CAN_CTRL cancels teleop and blocks hold, yielding stop_unconfirmed.
+    trigger_and_assert('read_state_sig_change', fault_signature,
+                       expected_state='stop_unconfirmed', expect_hold=False)
+
+    # read_state(monitor=True) must NOT cancel an intentional exit_teaching_and_hold switch.
+    env = _make_hw_env(monkeypatch)
+    try:
+        env.runtime.read_state()
+        with env.runtime.operation(pad.NAME, 'exit_teaching_and_hold'):
+            env.sdk.mode = 'STANDBY(0x0)'
+            env.runtime.read_state(monitor=True)
+            assert not env.driver.cancelled.is_set()
+    finally:
+        env.cleanup()
+
+
+def test_dual_primary_block_motion_guards_right_arm_when_left_disarmed(monkeypatch):
+    env = _make_hw_env(monkeypatch, DUAL)
+    try:
+        right_gate = _StepGate(monkeypatch, env.card.right)
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, dict(action='arm', side='right', workspace_clear=True, take_control=True))
+        right_gate.wait_boundary()
+        assert env.card.left.hardware_state() == 'disarmed'
+        assert env.card.right.hardware_state() == 'armed'
+
+        res = env.runtime.motion_permission('block_motion')
+        assert res['motion_enabled'] is False
+        assert env.card.right.runtime.motion_enabled is True
+        right_gate.release()
+        _wait_info(env, lambda s: s['arms']['right']['hardware_state'] == 'disarmed')
+
+        env.feed(False)
+        with pytest.raises(RuntimeError):
+            env.bundle.dispatch(pad.NAME, dict(action='arm', side='right', workspace_clear=True, take_control=True))
+        with pytest.raises(RuntimeError):
+            env.bundle.dispatch(pad.NAME, dict(action='exit_teaching_and_hold', side='right',
+                                               workspace_clear=True, take_control=True))
+    finally:
+        env.cleanup()

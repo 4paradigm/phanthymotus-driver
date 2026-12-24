@@ -5,6 +5,8 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
+from agilex.piper.user_motion import rotation
+
 CROSS_TRACK_M = 0.0005       # 0.5 mm modeled cross-track cap (estimated above 0.001 deg SDK rounding at 0.54 m reach)
 SINGULARITY_SIGMA_MIN = 0.035
 DAMPING = 0.025              # Base DLS damping; increases adaptively near singularities
@@ -15,17 +17,6 @@ SHOULDER_Z_M = 0.123         # joint1 Z origin from piper_description.urdf
 TIP_OFFSET_Z_M = 0.1358      # link6 -> gripper tip from piper_description.urdf
 WORKSPACE_GUARDS = frozenset(('floor_guard', 'base_guard', 'reach_guard'))
 URDF_PATH = Path(__file__).with_name('resource') / 'upstream' / 'piper_description.urdf'
-
-
-def _rot_rpy(roll, pitch, yaw):
-    cr, sr = math.cos(roll), math.sin(roll)
-    cp, sp = math.cos(pitch), math.sin(pitch)
-    cy, sy = math.cos(yaw), math.sin(yaw)
-    return np.array([
-        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
-        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
-        [-sp, cp * sr, cp * cr],
-    ], dtype=float)
 
 
 def _rot_axis(axis, angle):
@@ -46,17 +37,6 @@ def _log_so3(rot):
     theta = math.acos(tr)
     vec = np.array([rot[2, 1] - rot[1, 2], rot[0, 2] - rot[2, 0], rot[1, 0] - rot[0, 1]], dtype=float)
     return 0.5 * vec if theta < 1e-7 else (theta / (2.0 * math.sin(theta))) * vec
-
-
-def _mat_to_rpy_deg(rot):
-    pitch = math.asin(max(-1.0, min(1.0, -float(rot[2, 0]))))
-    if abs(math.cos(pitch)) > 1e-6:
-        roll = math.atan2(float(rot[2, 1]), float(rot[2, 2]))
-        yaw = math.atan2(float(rot[1, 0]), float(rot[0, 0]))
-    else:
-        roll = 0.0
-        yaw = math.atan2(-float(rot[0, 1]), float(rot[1, 1]))
-    return [math.degrees(roll), math.degrees(pitch), math.degrees(yaw)]
 
 
 def line_origin(pos, target, direction):
@@ -192,7 +172,7 @@ class _PiperKinematics:
             rpy = [float(v) for v in (origin.attrib.get('rpy', '0 0 0').split() if origin is not None else (0, 0, 0))]
             ax = np.fromstring(axis.attrib.get('xyz', '0 0 1'), sep=' ') if axis is not None else np.array([0., 0., 1.])
             tf = np.eye(4)
-            tf[:3, :3] = _rot_rpy(*rpy)
+            tf[:3, :3] = np.asarray(rotation(tuple(math.degrees(v) for v in rpy)), dtype=float)
             tf[:3, 3] = xyz
             self._chain.append((tf, ax))
         self._tip = np.eye(4)

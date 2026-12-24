@@ -70,9 +70,10 @@ and `trace.arms` separately, particularly for unconfirmed stops. There is no
 inter-arm collision detection or synchronized motion. Use only isolated,
 non-overlapping workspaces; never use for common loads.
 
-Migration: remove `PIPER_TELEOP_SIDE` and `deadman_side` before enabling
-teleop. Replace separate side instances with one dual card, not two
-single-arm consumers of the same gamepad. Verify physical left/right wiring.
+Migration: unset any leftover `PIPER_TELEOP_SIDE` environment variable (it
+raises a startup error during upgrades or rollbacks) and remove `deadman_side`
+before enabling teleop. Replace separate side instances with one dual card, not
+two single-arm consumers of the same gamepad. Verify physical left/right wiring.
 
 If teaching is stopped but still owns the arm, use the separate manual
 `teleop_control.exit_teaching_and_hold` action before arming. Both physical
