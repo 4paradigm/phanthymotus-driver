@@ -1287,13 +1287,14 @@ class KuavoBundle:
         else:
             self._enabled.discard('vision_capture')
 
-        # Older installations with joints already enabled can use the same
-        # read-only sensor cache. Never give the dry-run cards a motion handle.
+        # The feedback cache is sufficient for passive recording and rehearsal.
+        # A deployment with the arm card disabled cannot opt into playback.
         for name in teach_cards:
             settings = plugins_cfg.get(name, {'enabled': 'joints' in self._enabled})
             if settings.get('enabled', True):
                 from arm_teach import ArmTeachPlugin
-                self.plugins.append(ArmTeachPlugin(name, self.sensors, settings))
+                self.plugins.append(ArmTeachPlugin(name, self.sensors, settings,
+                                                   bundle=self if 'arm' in self._enabled else None))
                 self._enabled.add(name)
 
     def twist(self, topic, x=0.0, y=0.0, z=0.0, pitch=0.0, yaw=0.0):

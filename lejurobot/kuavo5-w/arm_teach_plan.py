@@ -1,4 +1,4 @@
-"""Offline Kuavo arm teaching timelines. Times are seconds, angles radians."""
+"""Kuavo arm teaching timelines. Times are seconds, angles radians."""
 from bisect import bisect_left
 import math
 
@@ -30,6 +30,26 @@ def _validate(frames, dof, timed):
         if timed and (not _finite(t) or t < 0 or t <= previous):
             raise ValueError('采样时间必须严格递增')
         previous = t
+
+
+def peak_speed(frames):
+    """Maximum absolute joint velocity of the linearly interpolated recording."""
+    if not frames or frames[0][0] != 0:
+        raise ValueError('轨迹必须从零秒开始')
+    _validate(frames, len(frames[0][1]), True)
+    peak = max(_distance(a, b) / (tb - ta)
+               for (ta, a), (tb, b) in zip(frames, frames[1:]))
+    if not math.isfinite(peak):
+        raise ValueError('录制轨迹关节速度无效')
+    return peak
+
+
+def live_rates(frames, rates):
+    """Preserve the order of advertised rates that fit the arm speed budget."""
+    peak = peak_speed(frames)
+    if any(not _finite(rate) or rate <= 0 for rate in rates.values()):
+        raise ValueError('回放倍率必须是有限正数')
+    return [name for name, rate in rates.items() if peak * rate <= MAX_SPEED]
 
 
 def trim_frames(frames):
@@ -78,7 +98,7 @@ def _blend(plan, window):
 
 
 def plan_motion(current, frames, kind, *, timing='recorded', speed_pct=10, blend_deg=0):
-    """Return separate approach and playback timelines for software preview."""
+    """Return separate approach and playback timelines."""
     if kind not in ('point', 'sequence', 'trajectory') or timing not in ('recorded', 'path'):
         raise ValueError('无效的示教类型或回放节奏')
     if not _finite(speed_pct) or not 1 <= speed_pct <= 100:
@@ -116,3 +136,32 @@ def sample(plan, t):
     if t == tb:
         return list(b)
     return _mix(a, b, (t - ta) / (tb - ta))
+
+
+def next_sample(plan, cursor, dt, *, preserve_nodes=True):
+    """Advance a validated plan by at most dt (already scaled for playback).
+
+    Visit each waypoint once. Dense recordings can skip intermediate samples,
+    but a reversal along the incoming path must reach its turning point.
+    """
+    if not plan or not _finite(cursor) or cursor < 0 or not _finite(dt) or dt < 0:
+        raise ValueError('回放时间或轨迹无效')
+    end = min(cursor + dt, plan[-1][0])
+    if end <= cursor:
+        return end, sample(plan, end)
+    i = bisect_left(plan, (cursor,))
+    if plan[i][0] == cursor:
+        i += 1
+    if preserve_nodes:
+        end = min(end, plan[i][0])
+    elif plan[i][0] < end:
+        origin = sample(plan, cursor)
+        while plan[i][0] < end:
+            t, q = plan[i]
+            following = plan[i + 1][1]
+            # Using the displacement since the previous command also catches
+            # a reversal after several identical samples at the extremum.
+            if sum((b - a) * (c - b) for a, b, c in zip(origin, q, following)) < 0:
+                return t, list(q)
+            i += 1
+    return end, sample(plan, end)

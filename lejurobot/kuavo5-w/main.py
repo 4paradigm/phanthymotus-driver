@@ -242,13 +242,10 @@ def _handler():
             else:
                 self._error(-32601, f"Method not found: {method}", rid)
                 return
-            try:
-                self._reply(200, {"jsonrpc": "2.0", "id": rid, "result": result})
-            finally:
-                # A trial/playback holds its completion until Core has seen
-                # the accepted action id in this MCP response.
-                for action_id in marked:
-                    _bundle.action_response_sent(action_id)
+            # A broken response must not release a teaching playback for motion.
+            self._reply(200, {"jsonrpc": "2.0", "id": rid, "result": result})
+            for action_id in marked:
+                _bundle.action_response_sent(action_id)
 
         def do_OPTIONS(self):
             if self._local_request():

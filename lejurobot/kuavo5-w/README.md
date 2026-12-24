@@ -28,27 +28,37 @@ plugins:
 录制回放 `teleop_control.play` 会接管双臂并先移向录制起点，每次须确认移动路径、回放空间和双臂接管，并显式传 `confirm: true`。卡面默认不勾选确认。
 无机器人时可使用独立预览入口；配对、录制及验收步骤见 [遥操与示教说明](kuavo_teleop/README.md)。
 
-## 双臂点位与轨迹示教（预演版）
+## 双臂点位与轨迹示教
 
-`point2point_teach` 和 `trajectory_teach` 使用 [T800 示教卡](https://github.com/4paradigm/phanthymotus-driver/pull/981) 的画布表单。
-可选 `arms`（默认，左 7 轴后接右 7 轴）、`left`、`right`。两张卡独立于 PICO，读取
-`joints` 使用的同一份实测反馈，不录制头、腰、下肢或底盘，不需要连接遥操输入。
-旧配置中启用 `joints` 时默认显示两张卡，可分别用 `plugins.<卡名>.enabled: false` 关闭。
+`point2point_teach` 和 `trajectory_teach` 沿用 [T800 示教卡](https://github.com/4paradigm/phanthymotus-driver/pull/981) 的表单。
+`side` 可选 `arms`（默认，左 7 轴后接右 7 轴）、`left`、`right`。两卡独立于 PICO，读取
+`joints` 使用的实测反馈。旧配置启用 `joints` 时默认显示两张卡，可分别用 `plugins.<卡名>.enabled: false` 关闭。
 
-**本版仅支持 `dry_run: true`。** `begin_drag`、`end_drag` 和切换到 `dry_run=false` 会明确报错。
-录制只观察已有运动，不改变电机模式，也不提供重力补偿。请勿直接用手扳动处于位置控制的手臂。
-`play` 在软件中计算关节位置，不向机器人发命令。预演不检查碰撞，也不验证真机可执行性。
+**默认 `dry_run=true`，只做软件预演。真机回放会移动手臂。** 录制只观察已有运动，可配合已调试的遥操使用。
+两卡均不切换控制器模式，不启用电机，不接管头、腰、下肢或底盘。
+本版没有接入重力补偿自由拖动。`begin_drag`、`end_drag` 会返回错误，请勿用手扳动处于位置控制的手臂。
+[乐聚 5-W ROS 1 接口](https://beta.www.lejurobot.com/docs/kuavo-5w-ros1/ros1-sdk/interface-guide/)的
+`/kuavo_arm_traj` 使用 14 个角度值，单臂回放时也会占用双臂，未选侧保持接管时的实测位置。
+该接口的力矩字段不生效。
 
-1. 启动画布，查看 `info.feedback_ready`。没有新鲜反馈时先检查 `feedback_error`。采点、存轨和预览使用当前控制器模型对应的双臂限位。
-2. **点位卡**选 `record_point`，以 `P1`、`P2` 等名称分别保存实测位置。用 `save_sequence` 填入新名称和 `point_names`，例如 `["P1","P2","P1"]`。选 `preview` 或 `play` 时 `kind` 选 `point` 或 `sequence`。预演速度 `speed_pct` 为 1～100，100 对应每轴最多 0.3 rad/s。`blend_deg` 为 0 时经过每个点，非零时在中间点附近圆滑过渡。
-3. **轨迹卡**选 `start_recording`，填名称并确认。卡片以最高约 50 Hz 采集不同的实测帧，`stop_recording` 或达到 300 秒上限时裁剪首尾静止段并保存。全程静止、反馈失效、模型变化或中途取消的录制不会入库。用 `status.last_result` 查看原因。
-4. `preview` 返回起点差值和限位余量。`play` 先模拟移到起点。`recorded` 保留采样节奏，可选 0.25x、0.5x、1x、1.5x、2x，进入回放段后可用 `pause`、`set_rate`、`resume`。`path` 按 `speed_pct` 重新定速。查看 `status.simulated_joints_deg` 可获取当前预演角度。
+### 录制与预演
 
-`start_recording`、`play`、`resume`、`set_rate` 需要 `confirm=true`。预演使用独立的后台 ACP 任务，暂停会结束当前任务，续播会分配新的 `action_id`。
-结果中的 `simulated: true`、`executed: false` 表示仅做了软件预演。`stop_motion` 和停卡只取消本卡任务，不能用于停止机器人。
+1. 启动卡片并检查 `info.feedback_ready`。没有新鲜反馈时先看 `feedback_error`。两卡只接受当前控制器模型和关节限位对应的记录。
+2. **点位卡**选 `record_point`，以 `P1`、`P2` 等名称分别保存实测位置。用 `save_sequence` 填入新名称和 `point_names`，例如 `["P1","P2","P1"]`。`preview` 和 `play` 的 `kind` 选 `point` 或 `sequence`。`speed_pct` 为 1～100，100 对应每轴最多 0.3 rad/s。`blend_deg` 为 0 时逐点发送，非零时在中间点附近圆滑过渡。
+3. **轨迹卡**选 `start_recording`，填名称并确认。以最高约 50 Hz 采集不同实测帧，`stop_recording` 或达到 300 秒时裁剪首尾静止段并保存。全程静止、反馈失效、模型变化或中途取消的录制不会入库，可在 `status.last_result` 查看原因。
+4. `preview` 返回起点差值和限位余量。轨迹 `recorded` 保留录制节奏，`rates` 提供 0.25x、0.5x、1x、1.5x、2x，真机只能使用 `allowed_rates` 中的倍率。该列表按相邻帧最快关节计算，若为空可选 `path` 按 `speed_pct` 重新定速。
+5. `play` 默认只预演。`simulated: true` 表示没有发出运动命令，可用 `status.simulated_joints_deg` 查看进度。预演不检查碰撞，也不能验证真机可执行性。
 
 `list`、`delete` 按部位管理资产。点位和轨迹拒绝同名覆盖，序列可同名更新，被引用的点位需先解除引用才能删除。
 资产按运行时模型指纹校验，保存在 `${KUAVO_DATA_DIR:-/opt/phanthy-motus/data}/kuavo5w/arm_teach.db`。
+
+### 真机回放与停止
+
+- 需要驱动已启用 `arm` 和 `motion_enabled`，控制器已使能并处于 BaseArm 模式 3。先查看 `info.live_ready` 和 `live_error`。卡片不会自动恢复控制或切换模式。结束其他控制源的指令输出，核对手臂负载、回放路径和工作区，现场人员须能随时急停。
+- 在对应卡片的 `start` 或 `config` 请求中同时显式传入 `dry_run=false` 和 `confirm=true`。只修改 YAML 无法授权。若画布隐藏了配置动作，可通过同一设备 MCP 调用 `{"action":"config","dry_run":false,"confirm":true}`。查看 `status.dry_run` 核实模式。每次 `start_recording`、`play`、`resume`、`set_rate` 均须单独传入 `confirm=true`。
+- 收到 `play` 的 `running` 仅表示已受理。轨迹先低速前往起点，确认实测到位后才回放。按录制节奏进入回放段后可 `pause`、`set_rate` 和 `resume`。暂停结束当前 ACP 任务，续播复核姿态和控制权并分配新的 `action_id`。控制器失联、模型变化或反馈中断会结束回放，不自动恢复。
+- 真机以持续更新的实测反馈确认终点，`status.last_result` 可查看 `published`、`tracking_error_rad`、`measured_convergence` 和结束原因。限速、控制周期及等待反馈可能使实际耗时增加。
+- `stop_motion` 在驱动内只终止本卡的采集或指令流，`stop` 还会恢复默认空跑。切回 `dry_run=true` 也会取消当前真机任务。停发指令不能确认机器人已物理停止，`physical_stop_confirmed` 保持为 `false`。
 
 ## 接入架构
 
@@ -401,8 +411,8 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | `base_drive` | `move`、`move_relative`、`stop_move` | `/cmd_vel`；相对位姿动作使用新鲜 `/odom` 闭环 |
 | `base_servo` | `pause`、`resume`；生命周期 `start/stop/info` | ActuCore navi 的 `control/velocity` → `/cmd_vel` |
 | `arm` | `set`、`zero`、`stop_move` | `/kuavo_arm_traj` |
-| `point2point_teach` | 实测采点、编排、预览、软件预演 | 只读双臂关节缓存 |
-| `trajectory_teach` | 实测录轨、预览、变速预演、暂停和续播 | 只读双臂关节缓存 |
+| `point2point_teach` | 实测采点、序列编排、预演、确认后回放 | 关节反馈、`/kuavo_arm_traj` |
+| `trajectory_teach` | 实测录轨、预演、确认后变速回放、暂停和续播 | 关节反馈、`/kuavo_arm_traj` |
 | `leg` | `set`、`zero`、`move_joints`、`stop_move` | `/lb_leg_traj` |
 | `head` | `move_pos`、`zero`、`stop_move` | `/robot_head_motion_data`；停止残余速度用`/cmd_head_vel` |
 | `vision_capture` | `capture_photo`、`record_video`、`cancel`、`list`、`delete`、`info`、`start`、`stop` | 读取 `camera_head`、`camera_left`、`camera_right` 已接收的 JPEG |

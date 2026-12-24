@@ -29,7 +29,7 @@ class McpTests(unittest.TestCase):
         self.log_patch.start()
         self.addCleanup(self.log_patch.stop)
 
-    def http_request(self, headers=(), peer='127.0.0.1', method='POST'):
+    def http_request(self, headers=(), peer='127.0.0.1', method='POST', broken=False):
         # Exercise BaseHTTPRequestHandler's real HTTP parser and response writer.
         body = json.dumps(self.rpc()).encode()
         lines = [f'{method} /mcp HTTP/1.1', f'Content-Length: {len(body)}']
@@ -41,12 +41,27 @@ class McpTests(unittest.TestCase):
             def makefile(self, *args):
                 return io.BytesIO(wire)
             def sendall(self, data):
+                if broken:
+                    raise BrokenPipeError()
                 self.output.extend(data)
         connection = Connection()
         main._handler()(connection, (peer, 12345), types.SimpleNamespace(server_port=15749))
         response = bytes(connection.output)
         head, content = response.split(b'\r\n\r\n', 1)
         return int(head.split(b' ')[1]), head, json.loads(content)
+
+    def test_playback_gate_only_opens_after_successful_reply_write(self):
+        from common.snapshot_archive import AdmittedAction
+        sent = []
+        bundle = types.SimpleNamespace(
+            dispatch=lambda *args: {'state': 'running', 'action_id': AdmittedAction('test_admission')},
+            action_response_sent=sent.append)
+        with patch.object(main, '_bundle', bundle):
+            with self.assertRaises(BrokenPipeError):
+                self.http_request(headers=[('Host', 'localhost:15749')], broken=True)
+            self.assertEqual(sent, [])
+            self.http_request(headers=[('Host', 'localhost:15749')])
+            self.assertEqual(sent, ['test_admission'])
 
     def test_http_rejects_browser_remote_and_rebinding_requests_before_dispatch(self):
         cases = [

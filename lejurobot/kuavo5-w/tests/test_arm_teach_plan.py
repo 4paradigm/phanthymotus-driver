@@ -1,4 +1,4 @@
-"""Software preview only. No controller or ROS modules are required."""
+"""Arm trajectory calculations. No controller or ROS modules are required."""
 import math
 from pathlib import Path
 import sys
@@ -6,10 +6,54 @@ import unittest
 from unittest.mock import patch
 
 with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.path]):
-    from arm_teach_plan import plan_motion, sample, trim_frames
+    from arm_teach_plan import live_rates, next_sample, peak_speed, plan_motion, sample, trim_frames
 
 
 class TeachPlanTests(unittest.TestCase):
+    def test_peak_joint_speed_checks_every_interval_and_filters_live_rates(self):
+        q = [0.] * 14
+        top = [.01] + q[1:-1] + [-.075]
+        trace = [(0., q), (1., top), (1.5, q), (2., q)]
+        self.assertEqual(peak_speed(trace), .15)
+        rates = {'1x': 1., '2x': 2., 'fast': 2.0001}
+        self.assertEqual(live_rates(trace, rates), ['1x', '2x'])
+        self.assertEqual(live_rates([(0., q), (.01, top)], rates), [])
+        self.assertEqual(live_rates([(0., q), (1., q)], rates), list(rates))
+
+    def test_invalid_recorded_speed_inputs_and_nonfinite_results_fail_closed(self):
+        q = [0.] * 7
+        for frames in ([], [(0., q)], [(1., q), (2., q)], [(0., q), (0., q)],
+                       [(0., q), (math.inf, q)], [(0., q), (1., [math.nan] * 7)],
+                       [(0., q), (1., q[:-1])], [(0., q), (1e-320, [1.] * 7)]):
+            with self.assertRaises(ValueError):
+                peak_speed(frames)
+        for rate in (0, -1, math.inf, math.nan, True):
+            with self.assertRaises(ValueError):
+                live_rates([(0., q), (1., q)], {'bad': rate})
+
+    def test_next_sample_stops_at_each_waypoint_and_holds_terminal_pose(self):
+        a, b, c = [[v] * 7 for v in (0., .01, .02)]
+        plan = [(0., a), (.02, b), (.04, c)]
+        self.assertEqual(next_sample(plan, 0., .01), (.01, [.005] * 7))
+        self.assertEqual(next_sample(plan, .01, .04), (.02, b))
+        self.assertEqual(next_sample(plan, .02, 1.), (.04, c))
+        self.assertEqual(next_sample(plan, .04, .1), (.04, c))
+        self.assertEqual(next_sample([(0., a)], 0., .1), (0., a))
+        self.assertEqual(next_sample(plan, .02, 0.), (.02, b))
+        for bad in (-1, math.inf, math.nan, True):
+            with self.assertRaises(ValueError):
+                next_sample(plan, bad, 1.)
+            with self.assertRaises(ValueError):
+                next_sample(plan, .01, bad)
+
+    def test_recorded_next_sample_skips_dense_samples_but_keeps_turning_points(self):
+        a, b, c = [[v] * 7 for v in (0., .001, .002)]
+        out_and_back = [(0., a), (.01, b), (.02, c), (.03, b), (.04, a)]
+        self.assertEqual(next_sample(out_and_back, .005, .05, preserve_nodes=False), (.02, c))
+        self.assertEqual(next_sample(out_and_back, .02, .05, preserve_nodes=False), (.04, a))
+        plateau = [(0., a), (.01, c), (.02, c), (.03, a)]
+        self.assertEqual(next_sample(plateau, 0., .05, preserve_nodes=False), (.02, c))
+
     def test_trim_round_trip_keeps_one_boundary_frame_and_the_interior_pause(self):
         idle = [0.] * 14
         moved = idle[:-1] + [.02]

@@ -69,7 +69,7 @@ plugins:
       rate_hz: 30
       max_joint_speed_rad_s: 0.3
   kuavo5w_teaching: {enabled: true}
-  # Measured arm positions and software rehearsal only. No motor output.
+  # Rehearsal by default. Live playback also requires per-session and per-action confirmation.
   point2point_teach: {enabled: true, dry_run: true}
   trajectory_teach: {enabled: true, dry_run: true}
   # Uses existing RGB streams. Only explicit capture requests write files.
