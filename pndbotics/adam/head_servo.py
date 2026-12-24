@@ -404,6 +404,8 @@ class HeadServoPlugin:
         return {
             "state": state,
             "control_interface": build_descriptor(),
+            "navi_nonzero_obs_stamp_basis": "navi_detection_received",
+            "capture_time_verified": False,
             "topic_in": [{"format": FORMAT, **({"topic": self.topic} if self.topic else {})}],
             "input_topic": self.topic, "actual_deg": degrees(actual),
             "feedback_age_ms": None if age is None else round(age * 1000, 1),
@@ -424,7 +426,12 @@ class HeadServoPlugin:
 
     def dispatch(self, action, args):
         if action == "start":
-            return self._connect(args)
+            reply = self._connect(args)
+            # Actuator startup acknowledges readiness. A repeated start must
+            # still expose a paused session and must never resume it.
+            if reply["state"] == "running":
+                reply["state"] = "ready"
+            return reply
         if action == "info":
             with self.arm.target_lock:
                 return self._info()

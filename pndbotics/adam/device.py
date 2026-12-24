@@ -1126,6 +1126,7 @@ class LocoPlugin:
     """High-level locomotion via the Adam RL gRPC service."""
 
     PREFIX = "loco"
+    # Keep the legacy schema and the shared LowCmd reservation gate in sync.
     RL_MOTION_ACTIONS = ("set_mode", "move", "stand_motion", "stand_action",
                          "stand_dynamic", "clear_error", "carry_box")
 
@@ -1144,11 +1145,7 @@ class LocoPlugin:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": [
-                            "set_mode", "move", "stop", "stand_motion",
-                            "stand_action", "stand_dynamic", "get_state",
-                            "list_actions", "clear_error", "carry_box",
-                        ],
+                        "enum": [*self.RL_MOTION_ACTIONS, "stop", "get_state", "list_actions"],
                     },
                     "mode": {
                         "type": "string",
@@ -2106,7 +2103,8 @@ class ArmControlPlugin:
                 "通过 set_shoulder/set_elbow/set_wrist 选择部位，再设置该部位的一个或多个角度。"
                 "可选 duration_s 放慢动作，加速请求会被限速自动钳位。"
                 "前置条件：机器人已站立，且没有其它卡片正在占用上肢通道；"
-                "执行前确认手臂活动范围内无人和障碍物。stop 会先按厂商顺序释放增益再停止下发。"
+                "执行前确认手臂活动范围内无人和障碍物。手动控制时 stop 会先释放增益再停止下发。"
+                "若返回 lowcmd_owner，请停止对应卡片以释放 LowCmd。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -2143,11 +2141,14 @@ class ArmControlPlugin:
         self._thread = None
 
     def _stop_and_wait(self):
-        """Stop action lifecycle: ramp gains down, then end lowcmd ownership."""
+        """Stop manual arm control. Only the owning card can release its stream."""
         with self._lock:
             if self._target_provider is not None:
-                return {"success": False, "code": "RESOURCE_BUSY",
-                        "message": f"Stop {self._target_provider.name} to release LowCmd"}
+                # Attachment excludes manual control. _active describes the
+                # shared writer, which can still be running for this owner.
+                owner = self._target_provider.name
+                return {"success": True, "state": "idle", "lowcmd_owner": owner,
+                        "message": f"arm_control is idle. Stop {owner} to release LowCmd"}
             if not (self._active or self._streaming):
                 return {"success": True, "state": "idle"}
             self._release_started_at = time.monotonic()
@@ -2291,11 +2292,12 @@ class ArmControlPlugin:
         stays on the ``joints`` and ``motor_state`` sensor cards.
         """
         with self._lock:
-            targets = dict(self._target_q)
+            owner = self._target_provider.name if self._target_provider is not None else None
+            targets = dict(self._target_q) if owner is None else {}
             commanded = list(self._seg_current)
             span = self._seg_span
             started_at = self._seg_started_at
-            active = self._active
+            active = self._active and owner is None
         max_error = 0.0
         joints = {}
         for control, (label, joint, minimum, maximum) in ARM_JOINT_CONTROLS.items():
@@ -2316,6 +2318,7 @@ class ArmControlPlugin:
         tracking = len(targets)
         return {
             "state": "active" if active else "idle",
+            **({"lowcmd_owner": owner} if owner is not None else {}),
             "tracking_joint_count": tracking,
             "settled": bool(tracking) and max_error < math.radians(0.5),
             "segment": {"span_s": round(span, 3),

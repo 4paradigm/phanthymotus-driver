@@ -53,7 +53,7 @@ class HeadTests(unittest.TestCase):
         self.servo.dispatch("config", ALLOW)
         with patch.dict(sys.modules, self.ros_modules):
             result = self.servo.dispatch("start", START)
-        self.assertEqual("running", result["state"], result)
+        self.assertEqual("ready", result["state"], result)
         return result
 
     def send(self, pitch=.1, yaw=-.1, **overrides):
@@ -80,6 +80,8 @@ class HeadTests(unittest.TestCase):
         self.assertEqual(self.servo.get_tool()["topic_in"][0]["format"], "control/head_velocity")
         info = self.servo.dispatch("info", {})
         self.assertEqual(info["control_interface"], build_descriptor())
+        self.assertEqual("navi_detection_received", info["navi_nonzero_obs_stamp_basis"])
+        self.assertFalse(info["capture_time_verified"])
         self.assertAlmostEqual(info["actual_deg"]["pitch"], math.degrees(self.motors[16].q))
         self.assertFalse(info["emergency_stop"])
         self.assertFalse(info["reserved"])
@@ -89,6 +91,7 @@ class HeadTests(unittest.TestCase):
         self.start()
         self.start()
         self.node.create_subscription.assert_called_once()
+        self.assertEqual("running", self.servo.dispatch("info", {})["state"])
         self.assertEqual(TOPIC, self.servo.dispatch("info", {})["topic_in"][0]["topic"])
         self.assertEqual("error", self.servo.dispatch("start", dict(START, input_topic="/other"))["state"])
         self.send(0, 0)
@@ -186,10 +189,39 @@ class HeadTests(unittest.TestCase):
         self.arm._active = False
         self.start()
         self.assertEqual("RESOURCE_BUSY", self.arm._set_targets({"neckYaw": .2})["code"])
-        self.assertEqual("RESOURCE_BUSY", self.arm.dispatch("stop", {})["code"])
+        reply = self.arm.dispatch("stop", {})
+        self.assertTrue(reply["success"])
+        self.assertEqual("idle", reply["state"])
+        self.assertEqual("head_servo", reply["lowcmd_owner"])
+        self.assertIs(self.arm.target_provider, self.servo)
         head = device.HeadControlPlugin(self.arm)
         self.assertEqual("RESOURCE_BUSY", head.dispatch("set_angles", {"yaw_deg": 2})["code"])
         self.pub.Write.assert_not_called()
+
+    def test_arm_stop_does_not_release_active_servo_or_resume_it(self):
+        self.start()
+        self.send()
+        self.tick()
+        self.assertTrue(self.arm.lowcmd_active)
+        self.assertEqual("paused", self.servo.dispatch("pause", {})["state"])
+        self.assertEqual("paused", self.servo.dispatch("start", START)["state"])
+        reply = self.arm.dispatch("stop", {})
+        self.assertEqual("idle", reply["state"])
+        self.assertEqual("head_servo", reply["lowcmd_owner"])
+        self.assertTrue(self.arm.lowcmd_active)
+        state = self.arm.dispatch("get_state", {})
+        self.assertEqual("idle", state["state"])
+        self.assertEqual("head_servo", state["lowcmd_owner"])
+        self.assertEqual(0, state["tracking_joint_count"])
+        self.assertIsNone(self.arm._release_started_at)
+        self.assertFalse(self.arm._stop_event.is_set())
+        self.assertEqual("paused", self.servo.dispatch("info", {})["state"])
+        self.assertIsNotNone(self.tick())
+        self.arm._RELEASE_SECONDS = .05
+        with patch.object(time, "sleep", side_effect=lambda _: self.tick()):
+            self.assertEqual("idle", self.servo.stop()["state"])
+        self.assertIsNone(self.arm.target_provider)
+        self.assertEqual({"success": True, "state": "idle"}, self.arm.dispatch("stop", {}))
 
     def test_busy_while_arm_release_is_pending(self):
         self.servo.dispatch("config", ALLOW)
@@ -434,6 +466,9 @@ class HeadTests(unittest.TestCase):
         self.assertIsNone(self.tick(.16, fresh=False))
         info = self.servo.dispatch("info", {})
         self.assertEqual("paused", info["state"])
+        repeated = self.servo.dispatch("start", START)
+        self.assertEqual("paused", repeated["state"])
+        self.assertEqual(info["fault"], repeated["fault"])
         self.assertTrue(info["reserved"])
         self.assertFalse(info["lowcmd_active"])
         self.assertIsNone(info["actual_deg"])
@@ -457,6 +492,7 @@ class HeadTests(unittest.TestCase):
         with patch.object(time, "sleep", side_effect=lambda _: self.tick()):
             self.pub.Write.return_value = False
             self.assertEqual("error", self.servo.stop()["state"])
+            self.assertEqual("head_servo", self.arm.dispatch("stop", {})["lowcmd_owner"])
             self.assertIs(self.arm.target_provider, self.servo)
             self.assertEqual("error", self.servo.dispatch("start", START)["state"])
             self.assertEqual("releasing", self.servo.dispatch("info", {})["state"])
@@ -491,15 +527,15 @@ class HeadTests(unittest.TestCase):
         bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
         # Include the optional FSM cards without enabling them on Adam.
         bundle._tool_map = {"arm_control": self.arm}
-        for cls in (device.RlLocoPlugin, device.MotionPlugin, device.TrackingMotionPlugin,
-                    device.PosturePlugin, device.ControlModePlugin):
+        for cls in (device.LocoPlugin, device.RlLocoPlugin, device.MotionPlugin,
+                    device.TrackingMotionPlugin, device.PosturePlugin, device.ControlModePlugin):
             plugin = cls({}, "", None, Mock())
             tool = plugin.get_tool()
             name = "alias_" + tool["name"]
             bundle._tool_map[name] = plugin
             plugin.dispatch = Mock(return_value={"success": True})
             verbs = set(tool["inputSchema"]["properties"]["action"]["enum"])
-            allowed = {"get_state", "info", "stop", "start"}
+            allowed = {"get_state", "list_actions", "info", "stop", "start"}
             self.assertEqual(verbs - allowed, set(plugin.RL_MOTION_ACTIONS))
             for action in verbs - allowed:
                 self.assertEqual(bundle.dispatch(name, {"action": action})["code"], "RESOURCE_BUSY")
@@ -661,6 +697,7 @@ class HeadTests(unittest.TestCase):
         return bundle, grpc.get_robot_state
 
     def test_preflight_and_poll_use_same_fsm_fallback(self):
+        # Legacy loco has no move_pending() and must still run the preflight.
         bundle, read = self.bind_rl(loco=device.LocoPlugin({}, "", None, Mock()))
         power = self.servo.power
         read.return_value = {"fsm_state": None, "mode": "STAND_WALK"}
@@ -1009,7 +1046,7 @@ class WorkerTests(unittest.TestCase):
                    "std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}
         servo.dispatch("config", ALLOW)
         with patch.dict(sys.modules, modules):
-            self.assertEqual("running", servo.dispatch("start", START)["state"])
+            self.assertEqual("ready", servo.dispatch("start", START)["state"])
         state.stop()
         power.stop()
         power._tick()
@@ -1022,7 +1059,12 @@ class WorkerTests(unittest.TestCase):
             "ttl_ms": 200, "values": [0., 0., 0., 0., .2, -.2],
         }))
         self.assertTrue(written.wait(1.), servo.dispatch("info", {}))
-        result = servo.stop()
+        # Only the owner may ramp down the writer during canvas teardown.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            head_stop = pool.submit(servo.stop)
+            arm_stop = pool.submit(arm.dispatch, "stop", {})
+            result = head_stop.result(timeout=3)
+            self.assertEqual("idle", arm_stop.result(timeout=3)["state"])
         self.assertEqual("idle", result["state"], result)
         self.assertFalse(result["reserved"])
         self.assertEqual(result["writes"], publisher.Write.call_count)
