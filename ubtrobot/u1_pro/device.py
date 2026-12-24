@@ -522,6 +522,7 @@ class U1Nodes:
         self._camera_callback_group = ReentrantCallbackGroup() if ReentrantCallbackGroup else None
         self._video_users = 0
         self._video_stream = {}
+        self._video_enabled_vision = False
         self._video_lock = threading.Lock()
         self._video_metadata = {}
         self._video_metadata_lock = threading.Lock()
@@ -948,16 +949,25 @@ class U1Nodes:
             return response
         return {"success": bool(getattr(response, "success", False)), "message": message}
 
-    def _ensure_vision_enabled_for_video(self) -> None:
+    def _ensure_vision_enabled_for_video(self) -> bool:
         # In Uworld SDK v1.0.0, set_vision_enabled(False) stops both physical
         # V4L2 camera streams and /robo/video/call/open_stream does not turn
-        # them back on. Ensure vision is enabled before opening video.
+        # them back on. Ensure vision is enabled before opening video and track
+        # whether this driver turned it on so close_video can restore it.
+        current = U1Nodes._system_enabled_value(self.get_system_enabled("vision_enabled_state"))
+        if current is True:
+            return False
+        self.set_system_enabled("vision_enabled", True)
+        return True
+
+    def _restore_vision_disabled_for_video(self) -> None:
+        if not getattr(self, "_video_enabled_vision", False):
+            return
+        self._video_enabled_vision = False
         try:
-            current = U1Nodes._system_enabled_value(self.get_system_enabled("vision_enabled_state"))
-        except Exception:
-            current = None
-        if current is False:
-            self.set_system_enabled("vision_enabled", True)
+            self.set_system_enabled("vision_enabled", False)
+        except Exception as exc:
+            print(f"[U1 video] vision_enabled restore failed: {str(exc)[:160]}", flush=True)
 
     def open_video(self) -> dict:
         with self._video_lock:
@@ -965,11 +975,12 @@ class U1Nodes:
                 self._video_users += 1
                 return {"state": {"state": "OPEN"}, "stream": dict(self._video_stream),
                         "users": self._video_users}
-            self._ensure_vision_enabled_for_video()
-            opened = self.trigger_call("video_open")
-            if _vendor_request_failed(opened):
-                raise RuntimeError("U1 Pro video stream open was rejected")
+            enabled_vision = self._ensure_vision_enabled_for_video()
+            opened = None
             try:
+                opened = self.trigger_call("video_open")
+                if _vendor_request_failed(opened):
+                    raise RuntimeError("U1 Pro video stream open was rejected")
                 state = self.trigger_call("video_state")
                 if _vendor_request_failed(state):
                     raise RuntimeError("U1 Pro video stream state request was rejected")
@@ -979,12 +990,17 @@ class U1Nodes:
                 if str(stream.get("state", "OPEN")).upper() == "CLOSED":
                     raise RuntimeError("U1 Pro video stream remained closed after open_stream")
             except Exception:
-                try:
-                    self.trigger_call("video_close")
-                except Exception:
-                    pass
+                if opened is not None and not _vendor_request_failed(opened):
+                    try:
+                        self.trigger_call("video_close")
+                    except Exception:
+                        pass
+                if enabled_vision:
+                    self._video_enabled_vision = True
+                    self._restore_vision_disabled_for_video()
                 raise
             self._video_stream = stream
+            self._video_enabled_vision = enabled_vision
             self._video_users = 1
             return {"open": opened, "state": state, "stream": dict(stream), "users": 1}
 
@@ -997,11 +1013,10 @@ class U1Nodes:
                 return {"state": "open", "users": self._video_users}
             try:
                 result = self.trigger_call("video_close")
-            except Exception:
+            finally:
                 self._video_users = 0
                 self._video_stream = {}
-                raise
-            self._video_stream = {}
+                self._restore_vision_disabled_for_video()
             if _vendor_request_failed(result):
                 raise RuntimeError("U1 Pro video stream close was rejected")
             return {"state": "closed", "users": 0, "vendor": result}

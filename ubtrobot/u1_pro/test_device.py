@@ -1242,6 +1242,7 @@ class U1CardContractTests(unittest.TestCase):
         self.assertEqual(nodes.trigger_call.call_count, 3)
         self.assertEqual(nodes.close_video(), {"state": "closed", "users": 0, "vendor": {"ok": True}})
         self.assertEqual(nodes.trigger_call.call_args_list[-1], mock.call("video_close"))
+        nodes.set_system_enabled.assert_not_called()
 
     def test_open_video_enables_vision_when_disabled(self):
         import device
@@ -1249,6 +1250,7 @@ class U1CardContractTests(unittest.TestCase):
         nodes = object.__new__(device.U1Nodes)
         nodes._video_users = 0
         nodes._video_stream = {}
+        nodes._video_enabled_vision = False
         nodes._video_lock = threading.Lock()
         order = []
 
@@ -1261,6 +1263,8 @@ class U1CardContractTests(unittest.TestCase):
                                              "frame_payload_size": 8388608, "max_frames": 8}}
             if name == "video_state":
                 return {"ok": True, "data": {"state": "OPEN"}}
+            if name == "video_close":
+                return {"ok": True}
             raise AssertionError(f"unexpected trigger: {name}")
 
         def fake_set(name, enabled):
@@ -1271,23 +1275,50 @@ class U1CardContractTests(unittest.TestCase):
         nodes.set_system_enabled = fake_set
         opened = nodes.open_video()
         self.assertEqual(opened["users"], 1)
+        self.assertTrue(nodes._video_enabled_vision)
+        self.assertEqual(nodes.open_video()["users"], 2)
+        self.assertEqual(nodes.close_video()["users"], 1)
+        self.assertTrue(nodes._video_enabled_vision)
+        self.assertEqual(nodes.close_video()["users"], 0)
+        self.assertFalse(nodes._video_enabled_vision)
         self.assertEqual(order, [
             ("trigger", "vision_enabled_state"),
             ("set", "vision_enabled", True),
             ("trigger", "video_open"),
             ("trigger", "video_state"),
+            ("trigger", "video_close"),
+            ("set", "vision_enabled", False),
         ])
 
-        nodes_fail = object.__new__(device.U1Nodes)
-        nodes_fail._video_users = 0
-        nodes_fail._video_stream = {}
-        nodes_fail._video_lock = threading.Lock()
-        nodes_fail.trigger_call = mock.Mock(return_value={"ok": True, "data": {"enabled": False}})
-        nodes_fail.set_system_enabled = mock.Mock(side_effect=RuntimeError("vision enable failed"))
-        with self.assertRaisesRegex(RuntimeError, "vision enable failed"):
-            nodes_fail.open_video()
-        self.assertEqual(nodes_fail._video_users, 0)
-        self.assertEqual(nodes_fail.trigger_call.call_args_list, [mock.call("vision_enabled_state")])
+        nodes_read_err = object.__new__(device.U1Nodes)
+        nodes_read_err._video_users = 0
+        nodes_read_err._video_stream = {}
+        nodes_read_err._video_enabled_vision = False
+        nodes_read_err._video_lock = threading.Lock()
+        nodes_read_err.trigger_call = mock.Mock(side_effect=RuntimeError("vision state unavailable"))
+        nodes_read_err.set_system_enabled = mock.Mock()
+        with self.assertRaisesRegex(RuntimeError, "vision state unavailable"):
+            nodes_read_err.open_video()
+        nodes_read_err.set_system_enabled.assert_not_called()
+
+        nodes_rollback = object.__new__(device.U1Nodes)
+        nodes_rollback._video_users = 0
+        nodes_rollback._video_stream = {}
+        nodes_rollback._video_enabled_vision = False
+        nodes_rollback._video_lock = threading.Lock()
+        nodes_rollback.trigger_call = mock.Mock(side_effect=[
+            {"ok": True, "data": {"enabled": False}},
+            {"ok": False, "code": "VIDEO_OPEN_FAILED"},
+        ])
+        nodes_rollback.set_system_enabled = mock.Mock(return_value={"ok": True})
+        with self.assertRaisesRegex(RuntimeError, "video stream open was rejected"):
+            nodes_rollback.open_video()
+        self.assertEqual(nodes_rollback._video_users, 0)
+        self.assertFalse(nodes_rollback._video_enabled_vision)
+        self.assertEqual(nodes_rollback.set_system_enabled.call_args_list, [
+            mock.call("vision_enabled", True),
+            mock.call("vision_enabled", False),
+        ])
 
     def test_lifecycle_start_does_not_repeat_robot_initialization(self):
         import device
@@ -1367,7 +1398,7 @@ class U1CardContractTests(unittest.TestCase):
         import device
 
         nodes = FakeNodes()
-        head = device.HeadPlugin(device.AudioPlugin(nodes))
+        head = device.HeadPlugin(device.AudioPlugin(nodes, timer_factory=lambda *a, **kw: mock.Mock()))
         head_schema = head.get_tool()["inputSchema"]
         self.assertEqual(head_schema["x-completion"]["actions"], ["play"])
         self.assertEqual(head_schema["properties"]["name"]["enum"],
@@ -1470,7 +1501,7 @@ class U1CardContractTests(unittest.TestCase):
         import device
 
         nodes = FakeNodes()
-        plugin = device.AudioPlugin(nodes)
+        plugin = device.AudioPlugin(nodes, timer_factory=lambda *a, **kw: mock.Mock())
         plugin.start()
         action = plugin.dispatch("speak", {"text": "hello", "action_id": "request-1"})
         self.assertEqual(action["state"], "queued")
@@ -1680,7 +1711,7 @@ class U1CardContractTests(unittest.TestCase):
                 self.assertEqual(playback["reason"], "x" * 512)
                 self.assertNotIn("progress", playback)
 
-    def test_playback_timeout_uses_sent_text_length_without_floor(self):
+    def test_playback_timeout_uses_sent_text_length(self):
         import device
 
         intervals = []
