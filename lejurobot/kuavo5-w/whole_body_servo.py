@@ -59,12 +59,18 @@ ARM_DOF = len(ARM_JOINT_NAMES)      # 14
 HEAD_DOF = len(HEAD_JOINT_NAMES)    # 2
 DOF = len(WHOLE_BODY_JOINT_NAMES)   # 20
 
-# Kuavo 5-W v63 head hardware limits matching device.HEAD_LIMITS_DEG (+/-30 deg yaw / +/-25 deg pitch;
-# intersected with runtime URDF <limit> when live). Must not be tighter than physical resting range
-# (the head can rest up to +24.8 deg pitch, which would deadlock ControlSink if clipped to +/-22 deg).
-HEAD_BOUNDS_RAD = (
+# Kuavo 5-W v63 head limits: soft braking margin matches head_servo.py (+/-28 deg yaw / +/-22 deg pitch),
+# while hard mechanical stops match device.HEAD_LIMITS_DEG (+/-30 deg yaw / +/-25 deg pitch).
+# At start/resume, if the head is resting outside the soft margin (observed up to +24.8 deg pitch),
+# the commandable bound is widened just enough to cover the measured pose (still clamped to HARD)
+# so ControlSink never deadlocks while preserving braking margin on the opposite side.
+HEAD_HARD_BOUNDS_RAD = (
     (math.radians(-30.0), math.radians(30.0)),
     (math.radians(-25.0), math.radians(25.0)),
+)
+HEAD_BOUNDS_RAD = (
+    (math.radians(-28.0), math.radians(28.0)),
+    (math.radians(-22.0), math.radians(22.0)),
 )
 DEFAULT_HEAD_MAX_SPEED_RAD_S = 0.45
 
@@ -158,6 +164,25 @@ def _parse_urdf_head_bounds(urdf_xml: str) -> list[tuple[float, float]] | None:
         if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
             return None
         out.append((lo, hi))
+    return out
+
+
+def _widen_head_bounds_for_measured(
+    head_bounds: list[tuple[float, float]] | None,
+    q0: list[float] | None,
+    *,
+    jitter_rad: float = 0.005,
+) -> list[tuple[float, float]] | None:
+    """Widen soft head bounds just enough to cover the current measured pose (clamped to HARD stops)."""
+    if not head_bounds or len(head_bounds) != HEAD_DOF or q0 is None or len(q0) != DOF:
+        return head_bounds
+    out: list[tuple[float, float]] = []
+    for i, (lo, hi) in enumerate(head_bounds):
+        h_lo, h_hi = HEAD_HARD_BOUNDS_RAD[i]
+        qm = float(q0[TORSO_DOF + ARM_DOF + i])
+        w_lo = max(h_lo, min(lo, qm - jitter_rad))
+        w_hi = min(h_hi, max(hi, qm + jitter_rad))
+        out.append((w_lo, w_hi))
     return out
 
 
@@ -576,7 +601,8 @@ class WholeBodyServo:
                 if topic != self._input_topic:
                     return {"state": "error", "error": "stop before changing input_topic"}
                 return {
-                    "state": "paused" if self._paused else "running",
+                    "state": "ready",
+                    "stream_state": "paused" if self._paused else "running",
                     "input_topic": topic,
                     "dof": DOF,
                     "urdf_topic": self._urdf_topic,
@@ -604,10 +630,11 @@ class WholeBodyServo:
                 "error": "fresh measured 20-DoF joint baseline unavailable (fail-closed)",
             }
 
+        eff_head_b = _widen_head_bounds_for_measured(head_b, q0)
         desc = build_descriptor(
             leg_b,
             arm_b,
-            head_b,
+            eff_head_b,
             expected_hz=self._expected_hz,
             torso_max_speed_rad_s=self._torso_max_speed,
             arm_max_speed_rad_s=self._arm_max_speed,
@@ -664,7 +691,8 @@ class WholeBodyServo:
             self._worker.start()
 
         out = {
-            "state": "paused" if defer_control else "running",
+            "state": "ready",
+            "stream_state": "paused" if defer_control else "running",
             "input_topic": topic,
             "dof": DOF,
             "urdf_topic": self._urdf_topic,
@@ -774,10 +802,38 @@ class WholeBodyServo:
                 "error": "measured 20-DoF joint baseline unavailable (fail-closed)",
             }
 
+        leg_b, arm_b, head_b = self._get_verified_bounds()
+        eff_head_b = _widen_head_bounds_for_measured(head_b, q0)
+        new_sink = None
+        if (leg_b and arm_b and eff_head_b) or self._dry_run:
+            desc = build_descriptor(
+                leg_b,
+                arm_b,
+                eff_head_b,
+                expected_hz=self._expected_hz,
+                torso_max_speed_rad_s=self._torso_max_speed,
+                arm_max_speed_rad_s=self._arm_max_speed,
+                head_max_speed_rad_s=self._head_max_speed,
+                urdf_topic=self._urdf_topic,
+                dry_run=self._dry_run,
+            )
+            new_sink = ControlSink(
+                desc,
+                apply=self._apply,
+                on_watchdog=self._on_watchdog_hold,
+                hold_on_command_expiry=True,
+                max_ttl_ms=MAX_COMMAND_TTL_MS,
+                require_observation=True,
+            )
+            if q0 is not None:
+                new_sink.rebase(q0)
+
         with self._lock:
             if not self._running or self._sink is None:
                 return {"state": "error", "error": "whole_body_servo is not running"}
-            if q0 is not None:
+            if new_sink is not None:
+                self._sink = new_sink
+            elif q0 is not None:
                 self._sink.rebase(q0)
             self._paused = False
             self._error = None

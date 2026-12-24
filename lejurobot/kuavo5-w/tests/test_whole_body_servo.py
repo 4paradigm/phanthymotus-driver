@@ -260,7 +260,8 @@ def test_start_rejects_flying_wires_and_second_start_on_different_topic(monkeypa
         assert servo.dispatch("start", {})["state"] == "error"
         assert servo.dispatch("start", {"input_topic": "relative/topic"})["state"] == "error"
         st1 = servo.dispatch("start", {"input_topic": "/a/cmd"})
-        assert st1["state"] == "running"
+        assert st1["state"] == "ready"
+        assert st1["stream_state"] == "running"
         st2 = servo.dispatch("start", {"input_topic": "/b/cmd"})
         assert st2["state"] == "error"
         assert "stop before changing" in st2["error"]
@@ -273,7 +274,7 @@ def test_resume_refuses_when_motion_blocked_or_disabled():
     bundle = _FakeBundle(verified=True)
     servo = WholeBodyServo(bundle, node=None)
     try:
-        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "running"
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         servo.mark_paused()
         bundle.state.motion_blocked = True
         res = servo.dispatch("resume")
@@ -291,7 +292,7 @@ def test_atomic_dispatch_splits_leg_arm_head_and_acquires_tracker_leases():
     servo = WholeBodyServo(bundle, node=None)
     try:
         st = servo.dispatch("start", {"input_topic": "/actucore/spatial_action_sequence/cmd"})
-        assert st["state"] == "running"
+        assert st["state"] == "ready"
         vals = [0.005] * TORSO_DOF + [0.01] * ARM_DOF + [0.004] * HEAD_DOF
         info = _feed_and_wait(servo, _make_cmd(vals), want_applied=1)
         assert info["applied_count"] >= 1
@@ -315,7 +316,7 @@ def test_publish_error_pauses_bundle_while_lease_is_current():
     bundle = _FakeBundle(verified=True)
     servo = WholeBodyServo(bundle, node=None)
     try:
-        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "running"
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         # First command succeeds and acquires leases
         info = _feed_and_wait(servo, _make_cmd([0.001] * DOF, seq=1), want_applied=1)
         assert info["applied_count"] >= 1
@@ -371,7 +372,7 @@ def test_watchdog_hold_failure_pauses_bundle_and_marks_uncertain():
     bundle = _FakeBundle(verified=True)
     servo = WholeBodyServo(bundle, node=None)
     try:
-        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "running"
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         info = _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1)
         assert info["applied_count"] >= 1
         assert "arms" in bundle.tracker._active
@@ -397,7 +398,7 @@ def test_preempt_fences_in_flight_publish_via_session():
     bundle = _FakeBundle(verified=True)
     servo = WholeBodyServo(bundle, node=None)
     try:
-        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "running"
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1)
         with servo._lock:
             stale_session = servo._session
@@ -424,7 +425,7 @@ def test_preempt_during_blocking_start_motion_leaves_no_stale_lease():
     bundle.start_motion = _blocking_start
     servo = WholeBodyServo(bundle, node=None)
     try:
-        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "running"
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         servo._on_ros_msg(_FakeMsg(_make_cmd([0.002] * DOF, seq=1)))
         assert entered.wait(timeout=1.0)
         servo.preempt()
@@ -435,3 +436,21 @@ def test_preempt_during_blocking_start_motion_leaves_no_stale_lease():
     finally:
         release.set()
         servo.close()
+
+
+def test_head_soft_bounds_preserve_margin_and_widen_for_resting_pose():
+    from whole_body_servo import HEAD_BOUNDS_RAD, HEAD_HARD_BOUNDS_RAD, _widen_head_bounds_for_measured
+
+    # Soft bounds match head_servo (+/-28 deg yaw, +/-22 deg pitch), keeping braking margin inside HARD
+    assert abs(math.degrees(HEAD_BOUNDS_RAD[0][1]) - 28.0) < 1e-6
+    assert abs(math.degrees(HEAD_BOUNDS_RAD[1][1]) - 22.0) < 1e-6
+    assert abs(math.degrees(HEAD_HARD_BOUNDS_RAD[1][1]) - 25.0) < 1e-6
+
+    # Resting at +24.8 deg pitch widens ONLY upper pitch bound (clamped to +25 deg HARD), keeping -22 deg lower margin
+    q0 = [0.0] * DOF
+    q0[TORSO_DOF + ARM_DOF + 1] = math.radians(24.8)
+    widened = _widen_head_bounds_for_measured(list(HEAD_BOUNDS_RAD), q0)
+    assert widened is not None
+    assert abs(math.degrees(widened[1][0]) - (-22.0)) < 1e-6
+    assert widened[1][1] >= math.radians(24.8)
+    assert widened[1][1] <= HEAD_HARD_BOUNDS_RAD[1][1] + 1e-9
