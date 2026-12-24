@@ -1448,7 +1448,7 @@ class _RlActionPlugin:
     """Small, responsibility-focused cards over the RL gRPC contract."""
     PREFIX = ""
     READ_ACTIONS = ("get_state", "info")
-    LOWCMD_COMPATIBLE_ACTIONS = READ_ACTIONS
+    LOWCMD_COMPATIBLE_ACTIONS = (*READ_ACTIONS, *_lifecycle.LIFECYCLE_ACTIONS)
 
     def __init__(self, plugin_config: dict, namespace: str, executor, grpc_client, read_state=None, **kwargs):
         self._grpc = grpc_client
@@ -1458,6 +1458,12 @@ class _RlActionPlugin:
         return None
 
     def stop(self):
+        return None
+
+    def dispatch(self, action, args):
+        # Stateless RL cards have no start/stop RPC. None is not a lifecycle acknowledgement.
+        if action in _lifecycle.LIFECYCLE_ACTIONS:
+            return _lifecycle.reply(action)
         return None
 
     def _state(self):
@@ -1553,13 +1559,10 @@ class PosturePlugin(_RlActionPlugin):
                     return {"success": True, "state": state, "completed": True}
                 time.sleep(0.2)
             return {"success": False, "code": "TIMEOUT", "state": state, "completed": False}
-        return None
+        return super().dispatch(action, args)
 
 
 class MotionPlugin(_RlActionPlugin):
-    # start acknowledges readiness, stop only calls SetMotion("STOP").
-    LOWCMD_COMPATIBLE_ACTIONS = (*_RlActionPlugin.READ_ACTIONS, "start", "stop")
-
     def get_tool(self):
         return {"name": "motion", "type": "actuator",
                 "description": "播放机器人端上半身动作文件；适用于挥手、招手等动作，不控制行走轨迹。",
@@ -1621,7 +1624,7 @@ class TrackingMotionPlugin(_RlActionPlugin):
                 return state
             denied = self._allowed(state, "available_actions", "SetTrackingMotion")
             return denied or self._grpc.set_tracking_motion(args.get("motion_file", ""))
-        return None
+        return super().dispatch(action, args)
 
 
 class ControlModePlugin(_RlActionPlugin):
@@ -1641,7 +1644,7 @@ class ControlModePlugin(_RlActionPlugin):
             return self._grpc.set_control_mode(1)
         if action == "set_traditional":
             return self._grpc.set_control_mode(0)
-        return None
+        return super().dispatch(action, args)
 
 
 # ===========================================================================
@@ -4582,8 +4585,8 @@ class ZedCameraPlugin:
                         # IMAGE belongs to this grab. Queue it with the pixels
                         # before the next grab can advance the SDK timestamp.
                         try:
-                            stamp_ns = camera.get_timestamp(sl.TIME_REFERENCE.IMAGE).get_nanoseconds()
-                        except (AttributeError, RuntimeError):
+                            stamp_ns = int(camera.get_timestamp(sl.TIME_REFERENCE.IMAGE).get_nanoseconds())
+                        except Exception:
                             stamp_ns = 0  # Unstamped, never substitute publication time.
                         rgb_queue.put_latest((np.array(image.get_data(), copy=True), stamp_ns))
                     except Exception as exc:
@@ -5500,9 +5503,8 @@ class AdamDeviceBundle:
                 result = plugin.dispatch(action, args)
         else:
             result = plugin.dispatch(action, args)
-        # A plugin that only knows its own verbs declines these rather than
-        # failing at them — see common/lifecycle.py. Checked before the None is
-        # turned into an error below, since returning nothing is also a decline.
+        # Only explicit unknown-action replies decline a lifecycle verb.
+        # An unexpected None must still surface as an error (common/lifecycle.py).
         if action in _lifecycle.LIFECYCLE_ACTIONS and _lifecycle.is_declined(result):
             return _lifecycle.reply(action)
         if result is None:

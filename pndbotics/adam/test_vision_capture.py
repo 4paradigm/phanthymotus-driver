@@ -33,8 +33,9 @@ class VisionCaptureTests(unittest.TestCase):
         return camera
 
     def test_zed_rgb_preserves_latest_frame_stamp_without_using_encode_time(self):
-        for stamp_ns in (1_798_096_426_123_456_789, 0, None):
-            with self.subTest(stamp_ns=stamp_ns), patch("device.Node"):
+        valid = 1_798_096_426_123_456_789
+        for result, expected in ((valid, valid), (0, 0), (None, 0), (AttributeError(), 0), (TypeError(), 0)):
+            with self.subTest(result=result), patch("device.Node"):
                 camera = ZedCameraPlugin({}, "adam", Mock())
                 camera._running = True
                 camera._card_enabled.update(camera_depth=False, camera_pointcloud=False)
@@ -46,8 +47,11 @@ class VisionCaptureTests(unittest.TestCase):
                 camera._load_zed_module = lambda: sl
                 camera._camera_metadata = Mock(return_value={})
                 sl.Mat.return_value.get_data.side_effect = [b"first", b"second"]
-                sdk.get_timestamp.return_value.get_nanoseconds.side_effect = [
-                    123, stamp_ns if stamp_ns is not None else AttributeError("unavailable")]
+                stamp = sdk.get_timestamp.return_value
+                stamp.get_nanoseconds.side_effect = [123, result]
+                if isinstance(result, TypeError):
+                    sdk.get_timestamp.side_effect = [stamp, result]
+                camera._set_error = Mock(wraps=camera._set_error)
 
                 def grab(_):
                     if sdk.grab.call_count > 3:
@@ -59,6 +63,7 @@ class VisionCaptureTests(unittest.TestCase):
                 camera._advance_deadline = lambda *_: 0.  # Request RGB on each grab.
                 with patch.dict(sys.modules, {"numpy": np}):
                     camera._capture_loop_body()
+                camera._set_error.assert_called_once()  # Only the final image retrieval failed.
                 self.assertIn("retrieve_image failed", camera._state["error"])
                 self.assertFalse(camera._frame_queues["rgb"]._queue.empty())
                 sdk.get_timestamp.assert_called_with(sl.TIME_REFERENCE.IMAGE)
@@ -74,7 +79,7 @@ class VisionCaptureTests(unittest.TestCase):
                 with patch.dict(sys.modules, {"PIL": Mock()}):
                     camera._rgb_worker()
                 self.assertEqual(b"second", camera._rgb_pub.publish.call_args.args[0].data)
-                self.assertEqual(divmod(stamp_ns or 0, 1_000_000_000), (stamp.sec, stamp.nanosec))
+                self.assertEqual(divmod(expected, 1_000_000_000), (stamp.sec, stamp.nanosec))
 
     def test_tool_matches_tianyi_action_contract(self):
         card = VisionCapturePlugin({}, self._camera())

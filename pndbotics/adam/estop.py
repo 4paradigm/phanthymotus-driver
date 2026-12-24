@@ -81,6 +81,18 @@ def build(state: dict | None, received_at_ms: int | None, *, stale_after_ms: int
     }
 
 
+def _positive_setting(config, key, default, *, scale=1):
+    raw = config.get(key, default)
+    try:
+        value = float(raw) * scale
+    except (TypeError, ValueError, OverflowError):
+        value = None
+    if isinstance(raw, bool) or value is None or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"estop.{key}={raw!r} 必须是可表示的有限正数，"
+                         f"请恢复默认值 {default:g} 后重启驱动")
+    return value
+
+
 class EStopPlugin:
     """Publishes the physical emergency-stop state without issuing commands."""
 
@@ -97,9 +109,7 @@ class EStopPlugin:
         self._grpc = grpc_client
         self._executor = executor
         self._topic = TOPIC.format(namespace=namespace)
-        self._stale_after_ms = int(float(plugin_config.get("state_timeout_sec", 5.0)) * 1000)
         self._pac_url = str(plugin_config.get("pac_url", "http://10.10.20.127:8626")).rstrip("/")
-        self._http_timeout = max(0.1, float(plugin_config.get("http_timeout_sec", 2.0)))
         self._status_reader = status_reader or self._read_pac_status
         self._state = None
         self._received_at_ms = None
@@ -116,16 +126,16 @@ class EStopPlugin:
         self._pub = None
 
         self.startup_error = ""
-        raw_rate = plugin_config.get("poll_rate_hz", 2.0)
         try:
-            self.poll_rate_hz = float(raw_rate)
-        except (ValueError, TypeError, OverflowError):
-            self.poll_rate_hz = None
-        if (isinstance(raw_rate, bool) or self.poll_rate_hz is None
-                or not math.isfinite(self.poll_rate_hz) or self.poll_rate_hz <= 0):
-            self.startup_error = (f"estop.poll_rate_hz={raw_rate!r} 必须是有限正数，"
-                                  "请恢复默认 2 Hz 后重启驱动")
-        elif HAS_ROS2 and executor is not None:
+            self.poll_rate_hz = _positive_setting(plugin_config, "poll_rate_hz", 2.0)
+            self._stale_after_ms = int(_positive_setting(plugin_config, "state_timeout_sec", 5.0, scale=1000))
+            self._http_timeout = max(0.1, _positive_setting(plugin_config, "http_timeout_sec", 2.0))
+        except ValueError as exc:
+            self.startup_error = str(exc)
+            self.poll_rate_hz = self._http_timeout = None
+            self._stale_after_ms = 0
+
+        if not self.startup_error and HAS_ROS2 and executor is not None:
             try:
                 self._node = Node("adam_estop")
                 self._pub = self._node.create_publisher(String, self._topic, QOS)

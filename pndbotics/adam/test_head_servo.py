@@ -137,20 +137,47 @@ class HeadTests(unittest.TestCase):
         self.pub.Write.assert_not_called()
         self.node.create_subscription.assert_not_called()
 
-    def test_incompatible_pac_poll_rate_rejected_before_reservation(self):
-        for hz in (0, -2, float("nan"), float("inf"), -float("inf"), "bad", None, True):
-            with self.subTest(hz=hz), patch("builtins.print") as log:
-                node = Mock()
-                power = self.make_power({"poll_rate_hz": hz}, node)
-                node.assert_not_called()
-                self.assertIn("estop.poll_rate_hz", log.call_args.args[0])
-                self.assertNotIn("ROS", log.call_args.args[0])
-                info = power.dispatch("info", {})
-                self.assertEqual(info["error"], power.start()["error"])
-                self.assertIsNone(info["data"]["emergency_stop"])
-                power._status_reader.assert_not_called()
-                self.assert_power_rejected("estop.poll_rate_hz")
-                self.assertEqual("idle", power.stop()["state"])
+    def test_invalid_estop_settings_rejected_before_reservation(self):
+        invalid = (0, -2, float("nan"), float("inf"), -float("inf"), "bad", None, True)
+        for field in ("poll_rate_hz", "state_timeout_sec", "http_timeout_sec"):
+            values = invalid + (1e308,) if field == "state_timeout_sec" else invalid
+            for value in values:
+                with self.subTest(field=field, value=value), patch("builtins.print") as log:
+                    node = Mock()
+                    power = self.make_power({field: value}, node)
+                    node.assert_not_called()
+                    reason = f"estop.{field}={value!r}"
+                    self.assertIn(reason, log.call_args.args[0])
+                    self.assertNotIn("ROS", log.call_args.args[0])
+                    info = power.dispatch("info", {})
+                    self.assertIn(reason, info["error"])
+                    self.assertIn("重启驱动", info["error"])
+                    self.assertEqual(info["error"], power.start()["error"])
+                    self.assertIsNone(info["data"]["emergency_stop"])
+                    power._status_reader.assert_not_called()
+                    self.assert_power_rejected(reason)
+                    self.assertIsNone(self.servo.dispatch("info", {})["emergency_stop"])
+                    self.assertEqual("idle", power.stop()["state"])
+
+    def test_invalid_estop_timeout_keeps_other_cards_available(self):
+        plugins = {name: {"enabled": False} for name in ("hand", "hand_state", "arm", "model")}
+        for field in ("state_timeout_sec", "http_timeout_sec"):
+            with self.subTest(field=field), patch("builtins.print"):
+                plugins["estop"] = {field: "bad"}
+                bundle = device.AdamDeviceBundle({"plugins": plugins}, "adam", None, Mock())
+                self.assertIn(field, bundle.dispatch("estop", {"action": "info"})["error"])
+                self.assertEqual("ready", bundle.dispatch("loco", {"action": "info"})["state"])
+
+    def test_estop_timeout_defaults_and_numeric_strings(self):
+        for config, stale_ms, http_s in (
+                ({}, 5000, 2.0),
+                ({"state_timeout_sec": "1.25", "http_timeout_sec": "0.05"}, 1250, 0.1)):
+            with self.subTest(config=config):
+                power = self.make_power(config, Mock())
+                self.assertEqual("", power.startup_error)
+                self.assertEqual(stale_ms, power._stale_after_ms)
+                self.assertEqual(http_s, power._http_timeout)
+                power.close()
 
     def test_estop_ros_initialization_failure_blocks_reservation(self):
         for step in ("node", "timer"):
@@ -776,6 +803,25 @@ class HeadTests(unittest.TestCase):
             plugin.dispatch.assert_not_called()
             for action in verbs & allowed:
                 self.assertTrue(bundle.dispatch(name, {"action": action})["success"])
+
+    def test_rl_lifecycle_during_head_reservation(self):
+        self.start()
+        bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
+        for cls in (device.TrackingMotionPlugin, device.PosturePlugin, device.ControlModePlugin):
+            with self.subTest(plugin=cls.__name__):
+                grpc = Mock()
+                read = grpc.get_control_state if cls is device.ControlModePlugin else grpc.get_robot_state
+                read.return_value = {"success": True, "mode": "STOP"}
+                plugin = cls({}, "", None, grpc)
+                name = plugin.get_tool()["name"]
+                bundle._tool_map = {"arm_control": self.arm, name: plugin}
+                for action in ("start", "stop"):
+                    self.assertEqual(device._lifecycle.reply(action), bundle.dispatch(name, {"action": action}))
+                self.assertFalse(grpc.mock_calls)
+                self.assertEqual(read.return_value, bundle.dispatch(name, {"action": "info"}))
+                read.assert_called_once_with()
+                self.assertIs(self.arm.target_provider, self.servo)
+        self.pub.Write.assert_not_called()
 
     def test_rl_stops_do_not_change_lowcmd_ownership(self):
         self.start()
