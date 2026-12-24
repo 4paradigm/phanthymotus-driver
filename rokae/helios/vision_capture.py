@@ -62,32 +62,19 @@ class _MediaFiles:
         return path
 
     def result(self, path, state):
-        return {**archive.ok(state), "filename": path.name, "path": str(path), "file_path": str(path),
+        return {**archive.ok(state), "filename": path.name, "path": str(path),
                 "channel_reply_path": str(self.channel_output_dir() / path.name),
                 "mime": "image/jpeg" if path.suffix == ".jpg" else "video/mp4"}
 
     def manage(self, action, args):
         self.folder.mkdir(parents=True, exist_ok=True)
         if action == "list":
-            entries = []
-            for suffix, mime in ((".jpg", "image/jpeg"), (".mp4", "video/mp4")):
-                files = archive.list_files(self.folder, directory="", suffix=suffix, mime=mime)
-                for entry in files["files"]:
-                    path = Path(entry["path"])
-                    if path.is_symlink():
-                        continue
-                    try:
-                        modified = path.stat().st_mtime_ns
-                    except FileNotFoundError:
-                        continue  # Deleted while listing.
-                    entries.append((modified, self.result(path, "saved")))
-            entries.sort(key=lambda item: item[0], reverse=True)
-            return archive.ok("listed", files=[entry for _, entry in entries])
+            return archive.list_all(self.folder, directory="")
         name = args.get("name")
         suffix = Path(name).suffix if isinstance(name, str) else ""
         if suffix not in (".jpg", ".mp4"):
             raise ValueError("Enter the complete file name, including .jpg or .mp4")
-        result = archive.delete_file(self.folder, name, directory="", suffix=suffix)
+        result = archive.delete_by_ext(self.folder, name, directory="")
         if not result["ok"]:
             result["error"] = result["message"]
         return result
@@ -271,6 +258,8 @@ class _MediaSession:
             return _error("CAPTURE_FAILED", str(exc) or type(exc).__name__)
         try:
             frame, _ = capture.frame_after(requested)
+            if not archive.is_complete_jpeg(frame):
+                raise ValueError("frame is not a complete JPEG")
             temp = self.files.folder / ("." + uuid4().hex + ".jpg")
             try:
                 with temp.open("wb") as output:

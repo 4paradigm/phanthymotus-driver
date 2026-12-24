@@ -120,7 +120,7 @@ def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_pre
     except Exception as exc:
         return error("CAPTURE_FAILED", str(exc))
     data = bytes(frame.data or b"")
-    if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
+    if not is_complete_jpeg(data):
         return error("CAMERA_UNAVAILABLE", "frame is not a complete JPEG")
     try:
         _publish(path, data)
@@ -135,6 +135,11 @@ def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_pre
     if frame.age_s is not None:
         result["frame_age_s"] = round(max(frame.age_s, 0.0), 2)
     return result
+
+
+def is_complete_jpeg(data):
+    """Return whether *data* contains a complete JPEG frame."""
+    return data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")
 
 
 def list_files(output_dir, directory="photos", suffix=".jpg", mime="image/jpeg"):
@@ -165,10 +170,12 @@ def list_files(output_dir, directory="photos", suffix=".jpg", mime="image/jpeg")
     return ok("listed", files=[entry for _, entry in entries])
 
 
-def list_all(output_dir):
-    """List photos and videos in a single call (convenience for the card)."""
-    photos = list_files(output_dir, "photos", ".jpg", "image/jpeg")
-    videos = list_files(output_dir, "videos", ".mp4", "video/mp4")
+def list_all(output_dir, directory=None):
+    """List photos and videos in a single call, optionally in one directory."""
+    folder = directory if directory is not None else "photos"
+    video_folder = directory if directory is not None else "videos"
+    photos = list_files(output_dir, folder, ".jpg", "image/jpeg")
+    videos = list_files(output_dir, video_folder, ".mp4", "video/mp4")
     all_files = list(photos.get("files", [])) + list(videos.get("files", []))
     # Sort across both directories by mtime: filename prefixes differ
     # (photos vs videos, custom vs generated names), so name order is wrong.
@@ -198,15 +205,15 @@ def delete_file(output_dir, name, *, directory="photos", suffix=".jpg"):
     return ok("deleted", filename=name)
 
 
-def delete_by_ext(output_dir, name):
-    """Delete by filename without knowing the directory — tries .jpg then .mp4."""
+def delete_by_ext(output_dir, name, *, directory=None):
+    """Delete by filename without knowing the directory."""
     if not isinstance(name, str):
         return error("INVALID_ARGUMENT", "name must end with .jpg or .mp4")
     ext = Path(name).suffix.lower()
     if ext == ".jpg":
-        return delete_file(output_dir, name, directory="photos", suffix=".jpg")
+        return delete_file(output_dir, name, directory=directory if directory is not None else "photos", suffix=".jpg")
     if ext == ".mp4":
-        return delete_file(output_dir, name, directory="videos", suffix=".mp4")
+        return delete_file(output_dir, name, directory=directory if directory is not None else "videos", suffix=".mp4")
     return error("INVALID_ARGUMENT", "name must end with .jpg or .mp4")
 
 
@@ -336,8 +343,8 @@ def remove_partial(path):
     return None
 
 
-def terminate_process(process):
-    """Close stdin, SIGTERM, wait 2 s, then SIGKILL. Safe on None or exited processes."""
+def terminate_process(process, *, wait_s=2):
+    """Close stdin, SIGTERM, then SIGKILL after a bounded wait."""
     if process is None:
         return
     try:
@@ -348,12 +355,12 @@ def terminate_process(process):
     try:
         if process.poll() is None:
             process.terminate()
-            process.wait(timeout=2)
+            process.wait(timeout=wait_s)
     except Exception:
         try:
             if process.poll() is None:
                 process.kill()
-                process.wait(timeout=2)
+                process.wait(timeout=wait_s)
         except Exception:
             pass
 
@@ -586,10 +593,10 @@ class RecordingSlot:
                 session.set_state("stopping")
                 session.cancel_event.set()
             process = session.process
-        terminate_process(process)
+        terminate_process(process, wait_s=0.2)
         thread = session.thread
         if thread is not threading.current_thread():
-            thread.join(timeout=self._join_timeout_s)
+            thread.join(timeout=min(self._join_timeout_s, 0.2))
         return ok("stopping" if thread.is_alive() else "idle", action_id=session.action_id)
 
     def _run(self, run, session):
@@ -606,7 +613,7 @@ class RecordingSlot:
                 # what the session registered, and the file the adapter reports
                 # in its result if it finished after the stop.
                 paths = [path for path in session.output if path is not None]
-                reported = result.get("file_path") if result.get("ok") else None
+                reported = (result.get("file_path") or result.get("path")) if result.get("ok") else None
                 if reported and reported not in {str(path) for path in paths}:
                     paths.append(Path(reported))
                 failures = [text for text in (remove_partial(path) for path in paths) if text]
