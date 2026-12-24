@@ -15,12 +15,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT.parents[1])]
 
 from base_servo import BaseServoPlugin, ZERO
-from common.motion.odom_tracker import MotionAbort, OdomTracker, quat_to_yaw
 from common.snapshot_archive import AdmittedAction
 from device import PantherDevice
 from loco_relative_move import (
     LocoRelativeMovePlugin,
+    MotionAbort,
+    OdomTracker,
     build_speed_presets,
+    quat_to_yaw,
     validate_relative_move,
 )
 from plugins import build_plugins
