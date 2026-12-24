@@ -18,11 +18,19 @@ from __future__ import annotations
 # writers cannot tear a Docker log record. Must run before anything prints.
 try:
     from common import logsafe
-    from common.vendor_runtime import DriverBundle, marked_strings
     logsafe.install()
 except ImportError as _e:  # running outside the container image
     import sys as _sys
     _sys.stderr.write(f"[bundle] logsafe unavailable ({_e}); stdout unprotected\n")
+
+# Separate guard: a broken vendor_runtime must never skip logsafe.install()
+# above, which has to run before anything prints.
+try:
+    from common.vendor_runtime import DriverBundle, marked_strings
+except ImportError as _e:  # running outside the container image
+    import sys as _sys
+    _sys.stderr.write(f"[bundle] vendor_runtime unavailable ({_e}); "
+                      "no reply marks, plain bundle fallback\n")
 
     def marked_strings(value):
         """No common/ on the path: no card here can mark a reply."""

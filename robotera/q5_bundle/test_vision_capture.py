@@ -141,19 +141,26 @@ class VisionCaptureTests(unittest.TestCase):
             self.assertTrue(release.wait(2))
             return self.plugin._cancelled_result()
 
+        notifications = []
+
+        def record_notify(*args):
+            notifications.append(args)
+
         self.plugin._record = fake_record
-        with patch.object(vision_capture, "_acp_notify", side_effect=lambda *a: None):
+        with patch.object(vision_capture, "_acp_notify", side_effect=record_notify):
             queued = self.plugin.dispatch("record_video", {"duration_s": 5})
             self.plugin.response_sent(queued["action_id"])
             self.assertTrue(entered.wait(1))
             info = self.plugin.dispatch("info", {})
             release.set()
-            # Let the slot deliver its terminal event while _acp_notify is still
-            # patched, so the test never POSTs to a real Agent Core.
-            for _ in range(100):
-                if self.plugin._recorder.last is not None:
+            # The slot commits `last` before it notifies, so wait for the
+            # notification itself; leaving the patch early would let the real
+            # _acp_notify POST to Agent Core.
+            for _ in range(200):
+                if notifications:
                     break
                 time.sleep(0.01)
+        self.assertTrue(notifications, "terminal event was never delivered")
         # The live encoder process must never reach the JSON-RPC writer.
         json.dumps(info)
         active = info["active_recording"]
