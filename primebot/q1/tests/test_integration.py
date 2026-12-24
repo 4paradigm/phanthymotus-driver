@@ -25,6 +25,7 @@ class IntegratedEntryContract(unittest.TestCase):
             return_value=type('LocoStateCard', (), {'samples': 'samples'})())
         scope['ImuCard'] = Mock(
             return_value=type('ImuCard', (), {'samples': object()})())
+        scope["SpeakerCard"].return_value = type("SpeakerCard", (), {"volume": object()})()
         scope['partial'] = partial
         scope['run_link'] = Mock()
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
@@ -44,7 +45,8 @@ class IntegratedEntryContract(unittest.TestCase):
                           "LocoCard", "WaistCard", "JointsCard", "ExpressionCard", "CameraRgbCard", "VisionCaptureCard"])
         link = constructors["VendorLink"].return_value
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
-        constructors["NativeTtsCard"].assert_called_once_with(link, speaker=constructors["SpeakerCard"].return_value)
+        output = constructors["SpeakerCard"].return_value
+        constructors["NativeTtsCard"].assert_called_once_with(link, speaker=output, volume=output.volume)
         speaker = constructors["SpeakerCard"].call_args
         self.assertIs(speaker.args[1], link)
         self.assertIs(speaker.kwargs["mic_server"], constructors["MicCard"].from_ros.return_value.pulse_server)

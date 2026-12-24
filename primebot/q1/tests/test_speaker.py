@@ -281,6 +281,25 @@ class SpeakerTest(unittest.TestCase):
                 self.assertEqual(writes, list(range(1, 9)))
                 self.assertEqual((stream.received, stream.dropped, stream.sent), (4096, 0, 12288))
 
+    def test_unterminated_clip_drains_after_silence_but_preconnect_stays_open(self):
+        closed = threading.Event()
+        output = Mock()
+        output.sendall.return_value = None
+        output.close.side_effect = closed.set
+        stream = Stream(lambda: output, connect_tcp=True)
+        self.addCleanup(stream.close)
+        self.assertFalse(closed.wait(0.95))
+        stream.offer(_make_chunk(bytes(640)))
+        self.assertTrue(closed.wait(2))
+        output.drain.assert_called_once()
+
+    def test_rejects_unbounded_input_before_copy(self):
+        with patch("speaker.Thread"):
+            stream = Stream(Mock())
+        stream.offer(_make_chunk(bytes(256 * 1024 + 2)))
+        self.assertEqual((stream.invalid, stream.dropped), (1, 131073))
+        self.assertTrue(stream.blocks.empty())
+
     def test_full_file_queue_keeps_eof_before_the_next_clip(self):
         with patch("speaker.Thread"):
             stream = Stream(Mock())
@@ -367,6 +386,7 @@ class SpeakerTest(unittest.TestCase):
         card._attach = Mock(side_effect=lambda topic, live: live)
         args = {"input_topic": "/custom/audio", "instance_id": "a"}
         self.assertFalse(card.dispatch("start", args))
+        self.assertEqual(card.dispatch("start", {"instance_id": []})["state"], "error")
         self.assertTrue(card.dispatch("config", {"live": True, "instance_id": "a"})["adapter_ok"])
         for invalid in ({"live": "false", "instance_id": "a"}, {"instance_id": []}, {}):
             self.assertFalse(card.dispatch("config", invalid)["adapter_ok"])
@@ -480,7 +500,14 @@ class SpeakerTest(unittest.TestCase):
                     self.assertEqual((result["ret"], result["state"]), (1, "error"))
                     self.assertTrue(result["error"] and result["message"])
                     self.assertTrue(result["execution_uncertain"])
-            self.assertEqual(card.dispatch("get_volume", {})["state"], "error")
+            from tts import NativeTtsCard
+            speech = NativeTtsCard(card.volume.link, speaker=card, volume=card.volume)
+            for tool in (card, speech):
+                self.assertEqual(tool.dispatch("get_volume", {})["volume"], 100)
+                self.assertEqual(tool.dispatch("set_volume", {"volume": 100})["ret"], 1)
+            speech.stop()
+            self.assertEqual(speech.dispatch("get_volume", {})["error"], "stopped")
+            card.volume.link.request.assert_not_called()
 
     def test_pause_discards_queued_audio_and_the_block_in_preroll(self):
         output = Mock(target_buffer_ms=48)
@@ -536,6 +563,8 @@ class SpeakerTest(unittest.TestCase):
                     writer.join(2)
                     self.assertFalse(writer.is_alive())
                     old.sendall.assert_not_called()
+                    self.assertIsNone(stream.playback_buffer_ms)
+                    self.assertIsNone(stream.output)
                     if stop:
                         self.assertIs(stream.thread, writer)
                     else:
@@ -814,9 +843,11 @@ class SpeakerTest(unittest.TestCase):
 
         class Sink(socketserver.StreamRequestHandler):
             def handle(self):
+                self.request.settimeout(5)
                 data = self.rfile.read()
                 if data:
                     streams.put(data)
+                    received.set()
 
         def respond(request, response):
             nonlocal volume
@@ -888,8 +919,8 @@ class SpeakerTest(unittest.TestCase):
                 deadline = time.monotonic() + 30
                 while (reply := call("get_volume")).get("state") == "error" and time.monotonic() < deadline:
                     time.sleep(0.1)
-                self.assertEqual(reply, {"ret": 0, "volume": 26})
-                self.assertEqual(call("set_volume", volume=0), {"ret": 0, "volume": 0})
+                self.assertEqual(reply, {"ret": 0, "volume": 26, "state": "ready"})
+                self.assertEqual(call("set_volume", volume=0), {"ret": 0, "volume": 0, "state": "ready"})
                 rpc("tools/call", name="speaker", arguments={"action": "set_volume", "volume": 101},
                     error_code=-32602)
                 self.assertEqual(call("get_volume")["volume"], 0)
@@ -909,8 +940,10 @@ class SpeakerTest(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertTrue(audio.get_subscription_count(), "driver did not subscribe to AudioChunk")
 
+                received = threading.Event()
+
                 def receive_audio():
-                    while streams.empty():
+                    while not received.is_set():
                         sink.handle_request()
 
                 receiver = threading.Thread(target=receive_audio)
@@ -930,8 +963,12 @@ class SpeakerTest(unittest.TestCase):
                     self.assertEqual((info["input_samples"], info["output_samples"]), (6, 18))
                     self.assertEqual(info["error"], "")
                 finally:
-                    self.assertEqual(call("stop")["state"], "idle")
-                    receiver.join(timeout=6)
+                    received.set()
+                    try:
+                        self.assertEqual(call("stop")["state"], "idle")
+                    finally:
+                        receiver.join(timeout=6)
+                        self.assertFalse(receiver.is_alive())
             finally:
                 driver.terminate()
                 try:

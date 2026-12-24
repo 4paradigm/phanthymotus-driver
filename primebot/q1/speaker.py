@@ -235,6 +235,11 @@ class Stream:
         if msg.format not in PCM_FORMATS or size % 2:
             self.invalid += 1
             return
+        # Bound the DDS callback even if the sender batches an entire clip.
+        if size > 256 * 1024:
+            self.invalid += 1
+            self.dropped += size // 2
+            return
         pcm = bytes(msg.data)
         now = time.monotonic()
         if pcm == EOF_MARKER:
@@ -268,8 +273,13 @@ class Stream:
                 arrival = min(arrival + len(block) / INPUT_BYTES_PER_SECOND, horizon)
 
     def _connect(self):
-        self.output = self.open_output()
-        self.playback_buffer_ms = getattr(self.output, "target_buffer_ms", None)
+        output = self.open_output()
+        with self.input_lock:
+            if not self.stopping.is_set():
+                self.output = output
+                self.playback_buffer_ms = getattr(output, "target_buffer_ms", None)
+                return
+        output.close()
 
     def _disconnect(self, *, finish=False):
         if self.output is None:
@@ -331,7 +341,7 @@ class Stream:
                     block, arrival = self.blocks.get(timeout=0.1)
                 except queue.Empty:
                     # Sources without an EOF marker finish after silence on the topic.
-                    if not self.live and self.output is None and time.monotonic() - idle >= 0.8:
+                    if not self.live and self.next_send and time.monotonic() - idle >= 0.8:
                         self._disconnect(finish=True)
                     continue
                 if block is None:
@@ -573,18 +583,15 @@ class SpeakerCard:
             if action in ("config", "start"):
                 with self.lock:
                     instance_id = args.get("instance_id")
+                    if instance_id is None:
+                        instance_id = ""
+                    if not isinstance(instance_id, str):
+                        return {"state": "error", "adapter_ok": False, "error": "instance_id 必须是字符串"}
                     if action == "config":
                         if type(args.get("live")) is not bool:
                             return {"state": "error", "adapter_ok": False, "error": "live 必须是布尔值"}
-                        if instance_id is None:
-                            instance_id = ""
-                        if not isinstance(instance_id, str):
-                            return {"state": "error", "adapter_ok": False,
-                                    "error": "instance_id must be a string"}
                         self.live_by_instance[instance_id] = args["live"]
                         return {"state": "ready", "adapter_ok": True}
-                    if instance_id is None:
-                        instance_id = ""
                     live = args.get("live", self.live_by_instance.get(instance_id, False))
                 return self._attach(args.get("input_topic"), live)
             with self.lock:
@@ -595,7 +602,3 @@ class SpeakerCard:
                 return self._info()
         except (SpeakerError, ValueError, RuntimeError, ImportError, OSError) as error:
             return {"state": "error", "error": str(error)}
-
-    def volume_action(self, action, args):
-        """Use the card's configured volume backend for another mouth card."""
-        return self.volume.call(action, args)

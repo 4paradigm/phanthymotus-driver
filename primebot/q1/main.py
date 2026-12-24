@@ -38,7 +38,7 @@ def build_plugins(config, namespace, ros):
         PresetPosturesCard(link),
         ActionRecordingCard(config["ros"]["robot_domain_id"], motion_link=link),
         speaker,
-        NativeTtsCard(link, speaker=speaker),
+        NativeTtsCard(link, speaker=speaker, volume=speaker.volume),
         mic,
         LocoCard(link),
         WaistCard(link),

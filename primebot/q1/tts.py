@@ -7,14 +7,14 @@ from uuid import uuid4
 
 from acp import PipeAction
 from common.vendor_runtime import action_schema, tool
-from volume_rpc import failure, volume_payload
+from volume_rpc import VOLUME_REQUEST_TIMEOUT_S, failure, volume_payload
 
 SERVICES = {"speak": "PlayTts", "get_volume": "GetVolume", "set_volume": "SetVolume",
             "interrupt": "StopTtsTraceId"}
 DOMAIN = "motus_q1_native_tts"
 MAX_TEXT_LENGTH = 360  # At 4 characters/s, leaves 30 seconds in the playback timeout.
 PLAYBACK_TIMEOUT_S = 120
-REQUEST_TIMEOUT_S = 13
+REQUEST_TIMEOUT_S = VOLUME_REQUEST_TIMEOUT_S
 MAX_PLAYING = 16
 PRIORITY_LEVEL = 6
 BEGIN, PLAYING, END, STOP = 1, 2, 3, 4
@@ -51,8 +51,9 @@ def request_payload(action, args):
 class NativeTtsCard:
     PREFIX = "tts"
 
-    def __init__(self, link, *, speaker=None):
+    def __init__(self, link, *, speaker=None, volume=None):
         self.speaker = speaker
+        self.volume = volume
         self.link, self._lock, self._cancelled = link, threading.Lock(), threading.Event()
 
     def get_tool(self):
@@ -97,14 +98,14 @@ class NativeTtsCard:
             return {"state": "ready" if action == "start" else "idle"}
         if action not in (*SERVICES, "interrupt_all"):
             return None
-        payload = request_payload(action, args)
-        if action in ("get_volume", "set_volume") and self.speaker is not None and self.speaker.pulse_sink:
-            return self.speaker.volume_action(action, args)
         # A stopped card refuses new speech but can still silence what it said.
         with self._lock:
             cancelled = None if action in STOPPING else self._cancelled
         if cancelled is not None and cancelled.is_set():
             return failure("stopped", "Start this card before calling it")
+        if action in ("get_volume", "set_volume") and self.volume is not None:
+            return self.volume.call(action, args, cancelled=cancelled)
+        payload = request_payload(action, args)
         if action != "speak":
             return self._request(action, payload, cancelled)
         with ExitStack() as cleanup:

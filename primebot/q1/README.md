@@ -591,7 +591,7 @@ Add **PrimeBot Q1 Explorer Bundle → tts**. The card uses the Q1 vendor DDS lin
 | `speak` | `text` (1–360 characters), `interrupt` (default `false`) | firmware acceptance and an ACP action ID |
 | `interrupt` | `trace_id` from `speak` | requests a stop for that sentence |
 | `interrupt_all` | — | requests a stop for every pending sentence from this card |
-| `get_volume` / `set_volume` | `volume` 0–100 for set | firmware volume |
+| `get_volume` / `set_volume` | `volume` 0–100 for set | selected Pulse sink if configured, otherwise firmware volume |
 
 `interrupt: true` requests pre-emption of the current same-priority sentence.
 ACP waits for a trace-matched terminal event on `/interaction/tts_status`.
@@ -615,7 +615,7 @@ converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback
 - `get_volume` reads the output volume (the highest channel on Pulse).
   `set_volume` takes an integer from 0 to 100 and checks the readback.
   Pulse must report the requested percentage on every channel. As on `tts`,
-  success returns `ret: 0` and `volume`. Device failures return `ret: 1`,
+  success returns `state: ready`, `ret: 0` and `volume`. Pulse reads above 100% report 100, but a write cannot succeed if any channel remains amplified above 100%. Device failures return `ret: 1`,
   `error`, `message` and `execution_uncertain`. The speaker also keeps
   `state: error` on failure. Invalid levels produce MCP error `-32602`.
 - `info` reports the input topic, `live`, sample counts, dropped samples and playback
@@ -631,6 +631,8 @@ A new `start` is refused while native speech owns the output. After the last
 sentence ends, fails or is cancelled, playback resumes on fresh input unless
 `speaker.stop` was called. A rejected request releases its hold immediately.
 
+Each PCM message can contain up to 256 KiB. Larger messages count towards
+`invalid_chunks` and `dropped_input_samples`. The paced queue holds four seconds.
 Speaker plays all sources at their original pace by default, regardless of
 the topic name. Microphones work without configuration. For lower latency
 under jitter, enable **实时播放** in the Speaker card settings for a microphone.
