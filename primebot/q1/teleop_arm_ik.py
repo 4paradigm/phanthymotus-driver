@@ -10,7 +10,8 @@ from typing import Sequence
 
 import numpy as np
 
-from common.control.teleop_geometry import axis_angle_rot, quat_to_rot, rot_log, rot_to_quat, rpy_to_rot
+from common.control.rotation import quat_xyzw_to_rot, rot_to_quat_xyzw
+from teleop_geometry import axis_angle_rot, rot_log, rpy_to_rot
 
 
 # ── URDF Kinematic Chain ──────────────────────────────────────────────────────
@@ -120,7 +121,7 @@ class ArmKinematics:
     ) -> IKResult:
         """Solve damped least-squares IK for one Q1 arm."""
         target_p = np.asarray(target_position, dtype=np.float64)
-        target_r = quat_to_rot(target_orientation_xyzw)
+        target_r = np.asarray(quat_xyzw_to_rot(target_orientation_xyzw), dtype=np.float64)
         lower, upper = self._limits[side]
         q = np.clip(np.asarray(q_seed, dtype=np.float64).copy(), lower, upper)
         w_rot = max(0.0, float(orientation_weight))
@@ -175,7 +176,7 @@ class ArmKinematics:
             converged=pos_err_norm <= position_tolerance_m,
             reachable=pos_err_norm <= reachable_tolerance_m,
             tip_position=[float(pos[0]), float(pos[1]), float(pos[2])],
-            tip_orientation_xyzw=rot_to_quat(rot),
+            tip_orientation_xyzw=rot_to_quat_xyzw(rot),
             chain_points=points,
         )
 

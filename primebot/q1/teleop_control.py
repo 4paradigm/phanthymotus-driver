@@ -54,10 +54,11 @@ from common.teleop_contract import (
     STATE_TOPIC,
     binding_from_topic,
     canonical_instance,
+    host_clock_id,
     validate_input,
 )
 from common.teleop_input import (
-    admit_frame, check_loopback_profile, consume_operator_hold, host_clock_id,
+    admit_frame, check_loopback_profile, consume_operator_hold,
     operator_controls, positive_finite, track_operator_hold, unique_json_pairs,
 )
 from common.vendor_runtime import action_schema

@@ -10,74 +10,6 @@ import numpy as np
 from common.control import rotation
 
 
-def quat_mul(a: Sequence[float], b: Sequence[float]) -> list[float]:
-    ax, ay, az, aw = a
-    bx, by, bz, bw = b
-    return [
-        aw * bx + ax * bw + ay * bz - az * by,
-        aw * by - ax * bz + ay * bw + az * bx,
-        aw * bz + ax * by - ay * bx + az * bw,
-        aw * bw - ax * bx - ay * by - az * bz,
-    ]
-
-
-def quat_inv(q: Sequence[float]) -> list[float]:
-    return [-float(q[0]), -float(q[1]), -float(q[2]), float(q[3])]
-
-
-def quat_normalize(q: Sequence[float]) -> list[float]:
-    norm = rotation.norm(q)
-    if not math.isfinite(norm) or norm < 1e-12:
-        return [0.0, 0.0, 0.0, 1.0]
-    return list(rotation.normalize(q))
-
-
-def quat_rotate(q: Sequence[float], v: Sequence[float]) -> list[float]:
-    return quat_mul(quat_mul(q, [float(v[0]), float(v[1]), float(v[2]), 0.0]), quat_inv(q))[:3]
-
-
-def quat_to_rot(q: Sequence[float]) -> np.ndarray:
-    x, y, z, w = quat_normalize(q)
-    return np.array(
-        [
-            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
-            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
-            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
-        ],
-        dtype=np.float64,
-    )
-
-
-def rot_to_quat(rot: np.ndarray) -> list[float]:
-    m = rot
-    trace = float(m[0, 0] + m[1, 1] + m[2, 2])
-    if trace > 0.0:
-        s = math.sqrt(trace + 1.0) * 2.0
-        w = 0.25 * s
-        x = (m[2, 1] - m[1, 2]) / s
-        y = (m[0, 2] - m[2, 0]) / s
-        z = (m[1, 0] - m[0, 1]) / s
-    elif m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
-        s = math.sqrt(max(1e-12, 1.0 + m[0, 0] - m[1, 1] - m[2, 2])) * 2.0
-        w = (m[2, 1] - m[1, 2]) / s
-        x = 0.25 * s
-        y = (m[0, 1] + m[1, 0]) / s
-        z = (m[0, 2] + m[2, 0]) / s
-    elif m[1, 1] > m[2, 2]:
-        s = math.sqrt(max(1e-12, 1.0 + m[1, 1] - m[0, 0] - m[2, 2])) * 2.0
-        w = (m[0, 2] - m[2, 0]) / s
-        x = (m[0, 1] + m[1, 0]) / s
-        y = 0.25 * s
-        z = (m[1, 2] + m[2, 1]) / s
-    else:
-        s = math.sqrt(max(1e-12, 1.0 + m[2, 2] - m[0, 0] - m[1, 1])) * 2.0
-        w = (m[1, 0] - m[0, 1]) / s
-        x = (m[0, 2] + m[2, 0]) / s
-        y = (m[1, 2] + m[2, 1]) / s
-        z = 0.25 * s
-    return quat_normalize([x, y, z, w])
-
-
 def rpy_to_rot(rpy: Sequence[float]) -> np.ndarray:
     r, p, y = (float(v) for v in rpy)
     cr, sr = math.cos(r), math.sin(r)
@@ -169,7 +101,7 @@ class RelativeMapping:
 
     def calibrate(self, frame: dict, robot_poses: Sequence[Sequence[float]]) -> int:
         """Record operator & robot wrist anchor and align horizontal head yaw."""
-        forward = quat_rotate(frame["head_reference"]["orientation_xyzw"], [1.0, 0.0, 0.0])
+        forward = rotation.quat_rotate(frame["head_reference"]["orientation_xyzw"], [1.0, 0.0, 0.0])
         yaw = math.atan2(forward[1], forward[0])
         alignment = [0.0, 0.0, math.sin(-yaw / 2.0), math.cos(-yaw / 2.0)]
         self.anchor = (copy.deepcopy(frame), copy.deepcopy(robot_poses), alignment)
@@ -184,13 +116,13 @@ class RelativeMapping:
         for side, robot in zip(("left", "right"), robot_poses):
             cur = frame[side]
             start = origin[side]
-            delta = quat_rotate(
+            delta = rotation.quat_rotate(
                 alignment,
                 [float(cur["position"][k]) - float(start["position"][k]) for k in range(3)],
             )
-            rot_delta = quat_mul(cur["orientation_xyzw"], quat_inv(start["orientation_xyzw"]))
-            aligned_rot = quat_mul(quat_mul(alignment, rot_delta), quat_inv(alignment))
+            rot_delta = rotation.quat_mul(cur["orientation_xyzw"], rotation.quat_inverse(start["orientation_xyzw"]))
+            aligned_rot = rotation.quat_mul(rotation.quat_mul(alignment, rot_delta), rotation.quat_inverse(alignment))
             target_pos = [float(robot[k]) + self.scale * delta[k] for k in range(3)]
-            target_quat = quat_normalize(quat_mul(aligned_rot, robot[3:7]))
+            target_quat = list(rotation.normalize(rotation.quat_mul(aligned_rot, robot[3:7])))
             out[side] = (target_pos, target_quat)
         return out

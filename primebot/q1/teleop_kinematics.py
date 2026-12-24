@@ -19,7 +19,8 @@ from typing import Sequence
 
 import numpy as np
 
-from common.control.teleop_geometry import RelativeMapping, axis_angle_rot, rot_to_quat, rpy_to_rot
+from common.control.rotation import rot_to_quat_xyzw
+from teleop_geometry import RelativeMapping, axis_angle_rot, rpy_to_rot
 from teleop_arm_ik import ArmKinematics, IKResult, JointDef
 from joints import JOINT_NAMES
 
@@ -197,7 +198,7 @@ class Q1ArmKinematics(ArmKinematics):
         pos, rot, _, _, points = self._fk_internal(side, q, waist)
         return {
             "position": [float(pos[0]), float(pos[1]), float(pos[2])],
-            "orientation_xyzw": rot_to_quat(rot),
+            "orientation_xyzw": rot_to_quat_xyzw(rot),
             "rotation": rot,
             "chain_points": points,
         }

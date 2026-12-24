@@ -500,7 +500,7 @@ class TestQ1TeleopControl(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "模式正在变化"):
             controller.confirmed_mode(CUSTOM_UPPER_MODE)
 
-    def test_motion_flag_waived_only_for_existing_upper_body_stream(self):
+    def test_motion_flag_blocks_upper_body_stream_and_takeover(self):
         from importlib import import_module
         from types import SimpleNamespace as NS
         from unittest.mock import patch
@@ -521,7 +521,8 @@ class TestQ1TeleopControl(unittest.TestCase):
                     motion_status=NS(player_state=NS(value=0)))
         controller.observe(sample)
         controller.read_mode = Mock(return_value=info)
-        self.assertIs(controller.standing_mode(target=CUSTOM_UPPER_MODE), info)
+        with self.assertRaisesRegex(ValueError, "正在移动"):
+            controller.standing_mode(target=CUSTOM_UPPER_MODE)
         with self.assertRaisesRegex(ValueError, "正在移动"):
             controller.confirmed_mode(CUSTOM_UPPER_MODE)
         with self.assertRaisesRegex(ValueError, "正在移动"):
@@ -632,6 +633,8 @@ class TestQ1TeleopControl(unittest.TestCase):
     def test_waist_and_teleop_are_mutually_exclusive_on_shared_link(self):
         from waist import ACTION, TOOL
 
+        from loco import LocoCard
+
         deadline = time.monotonic() + 5
         replies = Mock()
         motion = Mock(state={"state": "held", "busy": True, "action": ACTION})
@@ -650,11 +653,11 @@ class TestQ1TeleopControl(unittest.TestCase):
         self.assertTrue(replies.call_args.args[0][2]["ok"])
         backend.active = True
 
-        for action in (ACTION, "center"):
-            with self.subTest(action=action):
+        for tool_name, action in ((TOOL, ACTION), (TOOL, "center"), (LocoCard.PREFIX, "move")):
+            with self.subTest(tool=tool_name, action=action):
                 completion = Mock()
                 session.handle("locomotion", action, (action, {
-                    "_tool_name": TOOL, "_completion": completion,
+                    "_tool_name": tool_name, "_completion": completion,
                 }), deadline)
                 self.assertIn("遥操", replies.call_args.args[0][2]["error"])
                 completion.close.assert_called_once_with()

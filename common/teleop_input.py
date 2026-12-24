@@ -34,15 +34,6 @@ def check_loopback_profile(path: str | Path, domain: int = 42) -> None:
     raise ValueError("teleop_requires_loopback_profile")
 
 
-def host_clock_id() -> str:
-    boot_id = Path("/proc/sys/kernel/random/boot_id")
-    if boot_id.is_file():
-        text = boot_id.read_text(encoding="utf-8").strip()
-        if text:
-            return text
-    return "local-host-clock"
-
-
 def unique_json_pairs(pairs):
     out = {}
     for key, value in pairs:
