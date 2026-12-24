@@ -85,6 +85,96 @@ def test_contactable_margin_is_non_tip_only_and_survives_broad_phase():
     assert hand.check_pose([.095, 0]).min_clearance_m == pytest.approx(.055)
 
 
+_FLOOR = StaticObstacle("floor", (0, 0, -.01), (.3, .3, .01))
+
+
+def _retreat(*gaps_mm):
+    # The tool capsule has radius 10 mm; the top face is at z=0.
+    return [(0., .01 + gap / 1000) for gap in gaps_mm]
+
+
+def test_unloaded_retreat_slows_only_the_trajectory_and_keeps_pose_strict():
+    hand = guard(static_obstacles=[_FLOOR])
+    path = _retreat(.7, 9.2, 17, 35)
+    before = hand.check_pose(path[0])
+    assert not before.safe and not hand.check_trajectory(path[:1]).safe
+    result = hand.check_trajectory(path)
+    assert result.safe and 0 < result.recommended_speed_scale <= .35
+    assert not result.in_contactable_approach and result.max_gripper_force is None
+    assert hand.check_pose(path[0]) == before
+    assert hand.check_trajectory(_retreat(.101, 9.2, 8.7, 17)).safe
+    assert hand.check_trajectory(_retreat(.7, .6, 17)).safe
+    assert hand.check_trajectory(_retreat(17, 35)).recommended_speed_scale == 1.
+
+
+@pytest.mark.parametrize("gaps, step", [
+    ((-.5, 35), 0), ((0, 35), 0), ((.05, 35), 0), ((.1, 35), 0),
+    ((.15, .09, 35), 1), ((.7, .59, 35), 1),
+    ((.7, 9.2, 8.9, 8.6, 35), 3),  # Peak, not previous sample.
+    ((.7, 14.9), 1), ((17, 14.9, 35), 1),
+])
+def test_retreat_rejects_contact_deepening_or_uncleared_paths(gaps, step):
+    result = guard(static_obstacles=[_FLOOR]).check_trajectory(_retreat(*gaps))
+    assert not result.safe and result.violating_step == step
+
+
+@pytest.mark.parametrize("margin", [0., .00002])
+def test_retreat_requires_physical_clearance_even_with_tiny_margin(margin):
+    floor = StaticObstacle("floor", _FLOOR.center, _FLOOR.half_extents, margin_m=margin)
+    hand = guard(static_obstacles=[floor])
+    path = _retreat(.05, 35)
+    assert hand.check_pose(path[0]).safe and hand.check_trajectory(path[:1]).safe
+    hit = hand.check_trajectory(path)
+    assert not hit.safe and hit.violating_step == 0
+    clear = hand.check_trajectory(_retreat(.101, 35))
+    assert clear.safe and clear.recommended_speed_scale == 1.
+
+
+def test_retreat_retires_culled_pairs_and_rejects_new_contacts():
+    # A 50 µm self clearance culls the floor at 17 mm; wall stays active or clears.
+    wall = StaticObstacle("wall", (-.01, 0, 0), (.01, .3, .3))
+    fixed = [CapsuleSpec(name, (x, 1, 1), (x, 1, 1), .01)
+             for name, x in (("a", 1.), ("b", 1.02005))]
+
+    def frames(q):
+        return {**fk(q), "a": np.eye(4), "b": np.eye(4)}
+
+    hand = CollisionGuard([*guard().capsules, *fixed], frames, static_obstacles=[_FLOOR, wall])
+    for side in (.02, .03):
+        path = [(.0107, .0107), (side, .027), (side, .0249), (.04, .045)]
+        result = hand.check_trajectory(path)
+        assert not result.safe and result.violating_step == 2
+        assert result.closest_pair == ("tool", "floor")
+        assert result.recommended_speed_scale <= .35
+    # A new entrant is not an escape; neither is a hidden 80 µm raw gap.
+    entered = hand.check_trajectory([(.03, .0107), (.0249, .02), (.04, .04)])
+    assert not entered.safe and entered.violating_step == 1
+    lip = StaticObstacle("lip", (0, 0, -.00938), (.3, .3, .01), margin_m=0.)
+    masked = CollisionGuard(hand.capsules, frames, static_obstacles=[_FLOOR, lip])
+    assert not masked.check_trajectory(_retreat(.7, 35)).safe
+
+
+def test_retreat_never_exempts_payload_self_or_contactable_collisions():
+    path = _retreat(.7, 9.2, 17, 35)
+    hand = guard(static_obstacles=[_FLOOR])
+    held = HeldObjectSpec("left", (0, 0, .2), .03, .02, shape="cylinder")
+    assert not hand.check_trajectory(path, holding=held).safe
+    hand.set_holding(held)
+    assert not hand.check_trajectory(path).safe
+    assert not hand.check_trajectory(path, holding=False).safe
+    torso = CapsuleSpec("torso", (.012, 0, .0255), (.012, 0, .0255), .01)
+    blocked = CollisionGuard([*hand.capsules, torso], fk, static_obstacles=[_FLOOR])
+    assert blocked.check_pose(path[-1]).safe
+    hit = blocked.check_trajectory(path)
+    assert not hit.safe and hit.violating_step == 0
+    item = ContactableObject("item", (.022, 0, .011), (.005, .005, .005), .2, 18)
+    scene = dict(static_obstacles=[_FLOOR], contactable=[item])
+    assert not guard(**scene).check_trajectory(path).safe
+    result = guard(tip=True, **scene).check_trajectory(path)
+    assert result.safe and result.in_contactable_approach
+    assert result.recommended_speed_scale == .2 and result.max_gripper_force == 18
+
+
 def test_l1_sweep_detects_diagonal_crossing_even_for_large_requested_step():
     obstacle = StaticObstacle("edge", (0, 0, 0), (.002,) * 3, margin_m=0)
     hand = guard(static_obstacles=[obstacle])

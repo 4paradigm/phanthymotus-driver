@@ -339,6 +339,33 @@ class SafetyCheckResult:
 
 
 @dataclass
+class _BufferRetreat:
+    """Initial unloaded static-margin violations only. A cleared pair cannot return."""
+    active: dict | None = None
+
+    def apply(self, i, j, gap, margins, n):
+        previous = self.active
+        self.active = {}  # Also retire pairs culled by the broad phase.
+        # Tiny and zero margins can leave an unsafe physical gap even when
+        # the ordinary check passes. Apply the floor only to those rows.
+        for k in np.flatnonzero((j < n) & (gap <= .0001 + 1e-12)):
+            margin = margins[j[k]]
+            raw = gap[k] + margin
+            if raw <= .0001 + 1e-12:
+                gap[k] = min(gap[k], raw - .0001)
+                continue
+            if gap[k] > 1e-10 or margin <= 0:
+                continue
+            pair = i[k], j[k]
+            if previous is not None and pair not in previous:
+                continue
+            start, peak = (raw, raw) if previous is None else previous[pair]
+            if raw + 1e-12 >= max(start - .0001, peak - .0005):
+                self.active[pair] = start, max(peak, raw)
+                gap[k] = raw
+
+
+@dataclass
 class _LiftOff:
     """Conditional trajectory admission. Never shared with another check."""
     held: HeldObjectSpec
@@ -497,7 +524,7 @@ class CollisionGuard:
     def check_pose(self, q, *, holding=None):
         return self._check_pose(q, holding)
 
-    def _check_pose(self, q, holding, lift=None, final=False):
+    def _check_pose(self, q, holding, lift=None, final=False, retreat=None):
         if self.dynamic_intrusion_provider is not None:
             pause = self._intrusion()
             if pause is not None:
@@ -588,15 +615,24 @@ class CollisionGuard:
             n = len(self.static_obstacles)
             if objects:
                 lower[:, n:] -= _CONTACT_MARGIN_M
-            candidates = lower <= max(best, 0.05 if objects else 0.0) + 1e-10
+            cutoff = max(best, 0.05 if objects else 0.0)
+            if retreat is not None:
+                cutoff = max(cutoff, .0001)
+            candidates = lower <= cutoff + 1e-10
             if held is not None and not cylinder:
                 candidates[-1, n:] = False
             i, j = np.nonzero(candidates)
+            if retreat is not None and (not len(i) or held is not None):
+                retreat.active = {}
             if len(i):
                 gap = segment_box_distance(a[i], b[i], centers[j], half[j], rotations[j])
                 gap -= radius[i] + margins[j]
                 if not np.isfinite(gap).all():
                     raise ValueError("invalid obstacle distance")
+                if retreat is not None and held is None:
+                    retreat.apply(i, j, gap, margins, n)
+                    if retreat.active:
+                        speed = .35
                 for k in np.flatnonzero(j >= n):
                     if i[k] < len(self._names) and self._tips[i[k]]:
                         if gap[k] <= 0.05:
@@ -660,23 +696,30 @@ class CollisionGuard:
         lift = None
         if len(path) > 1 and isinstance(held, HeldObjectSpec) and held.shape == "cylinder":
             lift = _LiftOff(held)
+        retreat = None
+        if len(path) > 1 and holding is None and held is None and self.static_obstacles:
+            retreat = _BufferRetreat()
         start = path[0]
         for end, steps in zip(path, counts.astype(int).tolist()):
             for k in range(1, steps + 1):
                 q = end if k == steps else start + (end - start) * (k / steps)
-                if lift is None:
+                if retreat is not None and count + 1 < budget:
+                    result = self._check_pose(q, holding, retreat=retreat)
+                    if not retreat.active:
+                        retreat = None
+                elif lift is None:
                     result = self.check_pose(q, holding=holding)
                 else:
                     result = self._check_pose(q, held, lift, count + 1 == budget)
                     if not lift.supports:
                         lift = None  # No new support exemptions after sample zero.
+                speed = min(speed, result.recommended_speed_scale)
                 if not result.safe:
-                    return replace(result, violating_step=count)
+                    return replace(result, violating_step=count, recommended_speed_scale=speed)
                 count += 1
                 if best is None or result.min_clearance_m < best.min_clearance_m:
                     best = result
                 if result.in_contactable_approach:
-                    speed = min(speed, result.recommended_speed_scale)
                     force = min(force or math.inf, result.max_gripper_force)
             start = end
         return replace(best, in_contactable_approach=force is not None,
