@@ -1,0 +1,165 @@
+"""Control lifecycle with a simulated coordinator and MDU service."""
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+from agibot.A3.teleop_output import ArmLease
+from agibot.A3.teleop_process import TeleopProcessCard
+
+
+class PlayerHandoffTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = str(Path(tmp.name) / "arms.lock")
+        self.card = TeleopProcessCard({"default_mode": "live", "arm_output_lock": self.path})
+        self.player = "active"
+        self.operations = []
+        self.done = threading.Event()
+        self.released = True
+        self.card._spawn = self.spawn
+        self.card._rpc = Mock(side_effect=self.rpc)
+        self.card._signal_group = Mock()
+        for name, method in [
+                ("teleop_motion_player._probe", lambda host: self.player),
+                ("teleop_motion_player._request", self.request),
+                ("teleop_process.acp_notify", lambda *args, **kwargs: self.done.set())]:
+            mock = patch("agibot.A3." + name, side_effect=method)
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.addCleanup(self.card.stop)
+
+    def spawn(self):
+        self.card.process = Mock(pid=11, poll=Mock(return_value=None))
+        self.card.epoch = "test_epoch"
+
+    def request(self, action, host):
+        self.assertEqual(host, "10.42.10.12")
+        self.operations.append(action)
+        self.player = {"start_app": "active", "stop_app": "stopped"}[action]
+
+    def rpc(self, action, args, timeout):
+        if action == "stop":
+            return {"state": "idle", "released": True} if self.released else {
+                "state": "error", "error": "arm_stop_unconfirmed", "released": False}
+        if action == "action_status":
+            return {"active": False, "reason": "replay_completed", "released": self.released}
+        if action == "play":
+            self.assertIs(args.get("execute"), True)
+            return {"state": "running"}
+        if action == "start_difference":
+            return {"ready": False, "can_trial": True, "mode": "move_to_start"}
+        if action == "start":
+            self.assertEqual(self.player, "stopped")
+        return {"state": "ready", "mode": "live"}
+
+    def start(self, player=None):
+        if player is not None:
+            self.player = player
+        return self.card.dispatch("start", {"input_topic": "/teleop/command"})
+
+    def play(self):
+        self.done.clear()
+        result = self.card.teaching("play", "test_epoch", filename="file", execute=True, expected_checksum="bound")
+        self.assertEqual(result["state"], "running", result)
+        self.card.response_sent(result["action_id"])
+        self.assertTrue(self.done.wait(2.))
+        return self.card.dispatch("action_status", {"action_id": result["action_id"]})
+
+    def test_boot_unwired_start_status_and_idle_shutdown_leave_other_projects_alone(self):
+        for state in ("active", "unknown", "stopped"):
+            self.player = state
+            with patch("agibot.A3.teleop_motion_player._probe") as probe:
+                self.card.start()
+                self.card.get_tool()
+                self.card.dispatch("config", {})
+                self.card.dispatch("info", {"input_topic": "/teleop/command"})
+                for args in ({}, {"input_topic": "wrong"}, {"input_topic": "/teleop/command", "mode": "live"}):
+                    self.assertEqual(self.card.dispatch("start", args)["state"], "error")
+                self.card.stop_teaching()
+                self.card.dispatch("stop", {})
+                probe.assert_not_called()
+        self.assertFalse(self.operations)
+        self.card._rpc.assert_not_called()
+        self.assertIsNone(self.card.process)
+
+    def test_preview_session_never_switches_the_player(self):
+        self.card.plugin_config["default_mode"] = "preview"
+        self.card._rpc.side_effect = [{"state": "ready"}, {"state": "idle"}]
+        with patch("agibot.A3.teleop_motion_player._probe") as probe:
+            self.assertEqual(self.start()["state"], "ready")
+            self.assertEqual(self.card.dispatch("stop", {})["state"], "idle")
+            probe.assert_not_called()
+        self.assertFalse(self.operations)
+
+    def test_single_handoff_for_multiple_starts_recordings_and_completed_trials(self):
+        self.assertEqual(self.start()["motion_player"]["state"], "stopped")
+        self.assertEqual(self.start()["state"], "ready")
+        self.card.dispatch("record_start", {})
+        self.card.dispatch("record_stop", {})
+        self.card.dispatch("start_difference", {"filename": "file"})
+        self.assertEqual(self.play()["status"], "completed")
+        self.assertEqual(self.play()["status"], "completed")
+        self.assertEqual(self.operations, ["stop_app"])
+        self.assertEqual(self.card.dispatch("stop", {})["motion_player"]["state"], "active")
+        self.card.stop()
+        self.assertEqual(self.operations, ["stop_app", "start_app"])
+
+    def test_stop_motion_stops_arms_but_only_control_stop_enables_player(self):
+        self.start()
+        self.assertEqual(self.card.stop_teaching()["state"], "idle")
+        self.assertEqual([c.args[0] for c in self.card._rpc.call_args_list], ["start", "stop"])
+        self.assertIsNone(self.card.process)
+        self.assertEqual(self.operations, ["stop_app"])
+        self.card.stop_teaching()
+        self.card.stop()
+        self.card.stop()
+        self.assertEqual(self.operations, ["stop_app", "start_app"])
+
+    def _fail_start(self, *, output_active):
+        self.card._rpc.side_effect = [{"state": "error", "error": "bridge_failed", "output_active": output_active}]
+        self.assertEqual(self.start()["error"], "bridge_failed")
+        self.card.stop()
+
+    def test_failed_start_only_rolls_back_a_player_this_attempt_stopped(self):
+        for state, operations in (("active", ["stop_app", "start_app"]), ("stopped", [])):
+            self.operations.clear()
+            self.player = state
+            self._fail_start(output_active=False)
+            self.assertEqual(self.operations, operations)
+            self.assertIsNone(self.card.process)
+
+    def test_failed_restart_retries_on_next_control_stop(self):
+        self.start()
+        with patch("agibot.A3.teleop_motion_player._request", side_effect=OSError("lost connection")), patch(
+                "agibot.A3.teleop_motion_player._TRANSITION_S", 0.):
+            self.assertEqual(self.card.dispatch("stop", {})["error"], "motion_player_start_app_failed")
+        self.assertEqual(self.card.info()["state"], "error")
+        self.card.stop_teaching()
+        self.assertEqual(self.operations, ["stop_app"])
+        self.assertEqual(self.card.dispatch("stop", {})["state"], "idle")
+        self.assertEqual(self.operations, ["stop_app", "start_app"])
+
+    def test_unconfirmed_stop_blocks_service_restart_even_after_repeated_stop(self):
+        self.start(player="stopped")
+        self.released = False
+        action = self.play()
+        self.assertEqual(action["status"], "error")
+        self.assertEqual(action["result"]["reason"], "arm_stop_unconfirmed")
+        self.card.stop()
+        self.card.stop()
+        self.assertFalse(self.card.output_released)
+        self.assertFalse(self.operations)
+
+    def test_existing_arm_owner_blocks_service_switch(self):
+        other = ArmLease(self.path)
+        other.acquire()
+        try:
+            self.assertEqual(self.start()["error"], "motion_player_arm_output_busy")
+            self.assertFalse(self.operations)
+        finally:
+            other.release()
+        self.assertEqual(self.start()["state"], "ready")
+        self.assertEqual(self.operations, ["stop_app"])

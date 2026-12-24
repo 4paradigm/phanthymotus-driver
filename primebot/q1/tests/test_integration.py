@@ -15,7 +15,7 @@ class IntegratedEntryContract(unittest.TestCase):
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
         names = ("ReplayController", "PlaybackSpeedCard", "BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard",
-                 "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard",
+                 "PresetPosturesCard", "VendorLink", "LocoCard", "WaistCard", "LocoStateCard",
                  "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
         # Cards whose attributes are read need named objects instead of strings.
@@ -43,7 +43,7 @@ class IntegratedEntryContract(unittest.TestCase):
         self.assertIs(vendor_target.keywords["imu_output"], imu.samples)
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
-                          "ActionRecordingCard", "NativeTtsCard", "MicCard", "LocoCard", "PlaybackSpeedCard", "JointsCard", "ExpressionCard",
+                          "ActionRecordingCard", "NativeTtsCard", "MicCard", "LocoCard", "WaistCard", "PlaybackSpeedCard", "JointsCard", "ExpressionCard",
                           "CameraRgbCard", "VisionCaptureCard"])
         constructors["ReplayController"].assert_called_once_with(constructors["VendorLink"].return_value)
         constructors["ActionRecordingCard"].assert_called_once_with(
