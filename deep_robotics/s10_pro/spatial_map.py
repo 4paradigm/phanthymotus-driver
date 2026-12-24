@@ -27,6 +27,24 @@ def encode_mapping(message, map_name=None, max_points=80000):
     return payload, metadata
 
 
+def display_frame(payload, metadata, mode, pose):
+    import math
+    count = metadata["point_count"]
+    points = bytearray(payload[17:17 + count * 12])
+    if mode == "2D":
+        for index in range(8, len(points), 12):
+            struct.pack_into("<f", points, index, 0)
+    valid = pose is not None and all(math.isfinite(v) for v in pose)
+    x, y, yaw = pose if valid else (0., 0., 0.)
+    robot = dict(x=x, y=y, yaw=yaw, pose_available=valid,
+                 marker="triangle", color="#22c55e")
+    data = dict(metadata, active_map=metadata.get("map_name"), robot=robot,
+                pose_available=valid, view_mode=mode)
+    raw = json.dumps(data).encode()
+    return (struct.pack("<fffBI", x, y, yaw, 7, count) + points
+            + struct.pack("<I", len(raw)) + raw)
+
+
 def saved_preview(data, name, limit):
     import numpy as np
     from PIL import Image
@@ -56,6 +74,8 @@ class S10SpatialMap:
 
     def __init__(self, spatial, namespace, nodes):
         self.spatial = spatial
+        spatial._map_monitor = self
+        self._mode = "3D"
         self.nodes = nodes
         topic = "/" + "/".join(filter(None, (namespace.strip("/"), self.PREFIX)))
         self.outputs = [{"topic": topic, "format": "sensor/mapping"}]
@@ -80,12 +100,12 @@ class S10SpatialMap:
     def get_tool(self):
         schema = action_schema({
             "list_maps": ([], "List saved S10 maps."),
-            "select_map": (["map_name"], "Preview saved maps in 2D or show the active live cloud."),
-            "set_3d_recording": (["enabled"], "S10 does not expose separate 3D recording."),
-            "clear_3d_cloud": (["map_name"], "S10 does not expose a safe cloud-clear endpoint."),
-            "clear_trajectory": ([], "S10 spatial_map does not own a trajectory buffer."),
-        }, {"map_name": {"type": "string"}, "enabled": {"type": "boolean"}})
-        return tool(self.PREFIX, "actuator", "S10 live 3D accumulated map", schema,
+            "show_robot": (["view_mode"], "Track the robot on the live map."),
+            "select_map": (["map_name", "view_mode"], "Show a saved 2D grid or the active 3D cloud."),
+        }, {"map_name": {"type": "string"},
+            "view_mode": {"type": "string", "enum": ["2D", "3D"],
+                          "description": "2D saved grid / 3D active point cloud"}})
+        return tool(self.PREFIX, "actuator", "S10 2D / 3D map", schema,
                     topic_out=self.outputs)
 
     def start(self):
@@ -110,7 +130,26 @@ class S10SpatialMap:
         if was_running and self.nodes is not None:
             self.nodes.remove_lidar_map_listener(self._on_pointcloud)
 
+    def live(self, name, mode):
+        self.start()
+        with self._lock:
+            self._reset_display()
+            self._mode = mode
+            self._selected_map = name
+
     def dispatch(self, action, args):
+        if action == "show_robot":
+            mode = args.get("view_mode") or self._mode
+            if mode not in ("2D", "3D"):
+                return {"ok": False, "code": "INVALID_ARGUMENT"}
+            if getattr(self.spatial, "_mapping_before", None) is not None:
+                name = self._selected_map
+            else:
+                name = self.spatial.dispatch("list_maps", {}).get("active_map")
+                if not name:
+                    return {"ok": False, "code": "MAP_UNAVAILABLE"}
+            self.live(name, mode)
+            return self._info()
         if action in (self.PREFIX, "start", "refresh"):
             self.start()
             return self._info()
@@ -129,7 +168,17 @@ class S10SpatialMap:
                     isinstance(item, dict) and item.get("name") == name for item in maps):
                 return {"ok": False, "code": "NOT_FOUND", "error": "unknown map_name"}
             preview = None
-            if result.get("active_map") != name:
+            active = result.get("active_map") == name
+            mode = args.get("view_mode") or ("3D" if active else "2D")
+            if mode not in ("2D", "3D"):
+                return {"ok": False, "code": "INVALID_ARGUMENT", "error": "Choose 2D or 3D"}
+            if mode == "3D" and not active:
+                return {"ok": False, "code": "CLOUD_UNAVAILABLE",
+                        "error": "Live 3D requires the active map. Choose 2D for a saved grid."}
+            if active and self.nodes is not None:
+                self.live(name, mode)
+                return {"ok": True, "selected_map": name, **self._info()}
+            if mode == "2D":
                 try:
                     actual, data = self.spatial.saved_grid(name)
                     if actual != name:
@@ -151,19 +200,12 @@ class S10SpatialMap:
                     threading.Thread(target=self._repeat_preview,
                                      args=(self._preview, preview), daemon=True).start()
             return {"ok": True, "selected_map": name, **self._info()}
-        unsupported = {
-            "set_3d_recording": "S10 exposes a live accumulated cloud but no separate 3D recording control. Use start_mapping/stop_mapping.",
-            "clear_3d_cloud": "S10 has no safe clear-cloud endpoint; robot map data was not changed.",
-            "clear_trajectory": "S10 spatial_map has no trajectory buffer; robot data was not changed.",
-        }
-        if action in unsupported:
-            return {"ok": False, "code": "UNSUPPORTED", "error": unsupported[action]}
         return {"ok": False, "code": "INVALID_ACTION", "error": f"unknown action: {action}"}
 
     def _info(self):
         with self._lock:
             age = None if self._published_at is None else time.monotonic() - self._published_at
-            return {"frame_age_s": age, "waiting_for_cloud": self._running and age is None,
+            return {"view_mode": "2D" if self._preview else self._mode, "frame_age_s": age, "waiting_for_cloud": self._running and age is None,
                     "state": "running" if self._running else "stopped",
                     "map_name": self._selected_map, "point_count": self._last_points,
                     "frame_id": self._last_frame, "error": self._last_error,
@@ -192,9 +234,20 @@ class S10SpatialMap:
                 return
             self._next_frame = now + 0.35
             generation = self._generation
+            mode = self._mode
             map_name = self._selected_map
         try:
             payload, metadata = encode_mapping(message, map_name, self.MAX_POINTS)
+            if len(payload) >= 21:
+                pose = None
+                try:
+                    raw = self.spatial.dispatch("get_pose", {})
+                    candidate = raw.get("pose", raw)
+                    if raw.get("ok", True) and isinstance(candidate, dict):
+                        pose = tuple(float(candidate[k]) for k in ("x", "y", "yaw"))
+                except Exception:
+                    pose = None
+                payload = display_frame(payload, metadata, mode, pose)
             from std_msgs.msg import UInt8MultiArray
             output = UInt8MultiArray()
             output.data = list(payload)

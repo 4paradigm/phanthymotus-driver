@@ -47,30 +47,22 @@ class S10ControlledSpatialPlugin:
         "cancel": "stop_nav",
     }
     ACTIONS = {
-        "start_mapping": (["map_name", "no_activate"],
+        "start_mapping": (["map_name", "view_mode"],
                           "Start mapping while stationary in normal mode and basic gait. Check LiDAR/IMU and plan a loop."),
         "stop_mapping": ([], "Stop mapping and verify the saved map."),
         "tag_place": (["name", "description"], "Tag the current localized pose. Existing names are not replaced."),
-        "untag_place": (["name", "confirm"], "Remove a tag from the current map."),
+        "untag_place": (["name"], "Remove a tag from the current map."),
         "list_tags": ([], "List current map tags with relative positions when localized."),
-        "list_maps": ([], "List saved maps and the verified active map."),
-        "delete_map": (["map_name", "confirm"], "Delete an inactive map and its associated tags."),
-        "load_map": (["map_name", "confirm"], "Load an existing map and restart localization."),
-        "navigate_to_tag": (["tag_name", "speed", "mode", "confirm"], "Navigate autonomously to a named tag with obstacle avoidance."),
-        "navigate_to_pose": (["x", "y", "yaw", "speed", "mode", "confirm"], "Navigate autonomously to a pose with obstacle avoidance. Yaw is in radians."),
-        "stop_nav": (["confirm"], "Cancel the current navigation task."),
+        "list_maps": ([], "Show map storage, saved maps and the verified active map."),
+        "delete_map": (["map_name"], "Delete an inactive map and its associated tags."),
+        "load_map": (["map_name"], "Load an existing map and restart localization."),
+        "navigate_to_tag": (["tag_name", "speed"], "Execute to start autonomous navigation to a named tag with obstacle avoidance."),
+        "navigate_to_pose": (["x", "y", "yaw", "speed", "mode"], "Navigate autonomously to a pose with obstacle avoidance. Yaw is in radians."),
+        "stop_nav": ([], "Cancel the current navigation task."),
         "get_pose": ([], "Get current map pose in meters and radians."),
         "get_localization_quality": ([], "Get S10 localization confidence on a 0–100 scale."),
         # S10-specific capabilities without direct Tianyi equivalents.
-        "info": ([], "Report auto-detected local or external execution path."),
-        "map_disk": ([], "Check free space on the robot map filesystem."),
-        "mapping_status": ([], "Read mapping/localization service status and current mapping path."),
-        "map_activate": (["map_name", "confirm"], "Activate a new map created with no_activate=true."),
-        "status": ([], "Read native navigation status."),
-        "perception_status": ([], "Read native localization and obstacle status."),
-        "localize": (["x", "y", "z", "yaw_degrees", "confirm"], "Initialize localization at a map pose."),
-        "goal": (["x", "y", "z", "yaw_degrees", "point_type", "gait", "speed", "reverse", "avoid_obstacles", "autonomous", "confirm"], "Navigate to one map-coordinate goal."),
-        "route": (["waypoints", "gait", "speed", "reverse", "avoid_obstacles", "autonomous", "confirm"], "Navigate through a sequence of map-coordinate waypoints."),
+        "route": (["waypoints", "gait", "speed", "reverse", "avoid_obstacles", "autonomous"], "Navigate through a sequence of map-coordinate waypoints."),
     }
     CONFIRM_ACTIONS = {"stop_nav", "map_activate", "load_map", "delete_map",
                        "localize", "goal", "route", "untag_place", "navigate_to_tag", "navigate_to_pose"}
@@ -139,11 +131,10 @@ class S10ControlledSpatialPlugin:
 
     def get_tool(self):
         result = tool(self.PREFIX, "actuator",
-                      "山猫 S10 本体建图、地图管理、定位、打点和导航。请在定位正常后打点或导航。建图建议限于 50m×50m；开始前需确认机器人静止站立并处于常规模式-敏捷-基础步态、雷达无遮挡、IMU/雷达在线、环境静态且路线规划为闭环。激活/切换地图会重启定位；start_mapping 可设置 no_activate=true 保留当前活动地图。",
+                      "山猫 S10 本体建图、地图管理、定位、打点和导航。请在定位正常后打点或导航。建图建议限于 50m×50m；开始前需确认机器人静止站立并处于常规模式-敏捷-基础步态、雷达无遮挡、IMU/雷达在线、环境静态且路线规划为闭环。激活/切换地图会重启定位；",
                       action_schema(self.ACTIONS, {
-                           "confirm": {"type": "boolean", "description": "Required true for map activation/application and navigation including stop_nav."},
+                           "view_mode": {"type": "string", "enum": ["2D", "3D"], "default": "3D"},
                            "map_name": {"type": "string", "description": "Optional map name; drmap appends a timestamp."},
-                           "no_activate": {"type": "boolean", "description": "Create the map without replacing the currently active map."},
                           "x": {"type": "number"}, "y": {"type": "number"},
                           "z": {"type": "number", "default": 0},
                           "yaw": {"type": "number", "description": "Target yaw in radians for navigate_to_pose."},
@@ -175,7 +166,7 @@ class S10ControlledSpatialPlugin:
                 "timeout": self._navigation_timeout,
             }
             result["inputSchema"]["x-hooks"] = {
-                "on_interrupt_motion": {"action": "stop_nav", "params": {"confirm": True}},
+                "on_interrupt_motion": {"action": "stop_nav"},
             }
         return result
 
@@ -379,6 +370,12 @@ class S10ControlledSpatialPlugin:
 
     def dispatch(self, action, args):
         action = self.LEGACY_ACTIONS.get(action, action)
+        if action == "start_mapping" and (args.get("view_mode") or "3D") not in ("2D", "3D"):
+            return {"ok": False, "code": "INVALID_ARGUMENT"}
+        if action == "load_map" and not args.get("map_name") and getattr(self, "_latest_saved", None):
+            args = dict(args, map_name=self._latest_saved)
+        if action in self.CONFIRM_ACTIONS and action in self.ACTIONS:
+            args = {"confirm": True, **args}
         if action in self.CONFIRM_ACTIONS and args.get("confirm") is not True:
             return {"ok": False, "code": "INVALID_ARGUMENT", "error": f"{action} requires confirm=true"}
         if action == "start":
@@ -418,7 +415,9 @@ class S10ControlledSpatialPlugin:
                                key=lambda name: (name != active, name not in valid, name))
                 summary = [{"name": name, "status": "当前使用" if name == active else
                             "已保存" if name in valid else "未验证"} for name in names]
-                return {"ok": True, "active_map": active, "map_count": len(names),
+                disk = self._run_drmap(["map", "disk"])
+                storage = disk.get("data") or disk.get("stdout") or disk
+                return {"map_disk": storage, "ok": True, "active_map": active, "map_count": len(names),
                         "map_summary": summary, "maps": data["maps"], "data": data,
                         "mode": result.get("mode"), "exit_code": result.get("exit_code")}
             return result
@@ -436,7 +435,21 @@ class S10ControlledSpatialPlugin:
                 if self.navigation is None:
                     return {"ok": False, "code": "UNAVAILABLE", "error": "native navigation is unavailable"}
                 return self._location_info(action)
-            return self._dispatch_spatial(action, args)
+            result = self._dispatch_spatial(action, args)
+            if result and result.get("ok"):
+                monitor = getattr(self, "_map_monitor", None)
+                if action == "stop_mapping" and result.get("activated"):
+                    self._latest_saved = result["active_map"]
+                if monitor and (action in ("start_mapping", "load_map") or
+                                (action == "stop_mapping" and result.get("activated"))):
+                    name = result.get("active_map") or args.get("map_name")
+                    mode = (args.get("view_mode") or "3D") if action == "start_mapping" else "3D"
+                    try:
+                        monitor.live(name, mode)
+                        result.update(view_mode=mode, topic_out=monitor.outputs)
+                    except Exception as exc:
+                        result["monitor_error"] = str(exc)
+            return result
         finally:
             self._spatial_lock.release()
 
@@ -611,7 +624,7 @@ class S10ControlledSpatialPlugin:
                                               canvas_name.strip() != args["tag_name"].strip()))):
                 return {"ok": False, "code": "INVALID_ARGUMENT",
                         "error": "navigation name must be empty or match tag_name"}
-            unsupported = set(args) - set(self.ACTIONS[action][0]) - {
+            unsupported = set(args) - set(self.ACTIONS[action][0]) - {"confirm",
                 "_tool_name", "point_type", "map_name", "name"}
             if args.get("gait") == "navigation_flat":
                 unsupported.discard("gait")
