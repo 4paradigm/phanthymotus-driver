@@ -757,7 +757,7 @@ class SpeakerTest(unittest.TestCase):
             card = SpeakerCard(Mock(), Mock(), {"timeout_s": 8})
             card._tcp_endpoint = Mock(return_value=(("10.1.1.100", 6001), ("10.1.1.99", 0)))
             connect.side_effect = ConnectionRefusedError()
-            with self.assertRaisesRegex(OSError, "预配置"):
+            with self.assertRaisesRegex(OSError, "preconfigured"):
                 card._open_output(True)
 
     @staticmethod

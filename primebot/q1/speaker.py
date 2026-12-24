@@ -31,6 +31,7 @@ LIVE_RESERVE_BLOCKS = 2  # Keep 64 ms against jitter when shortening pauses.
 LIVE_QUIET_PEAK = 120  # Conservative pause threshold, about -49 dBFS in S16LE.
 MAX_STAMP_AGE_NS = 10_000_000_000
 AUDIO_INPUT = {"format": FORMAT, "message_type": "audio_msgs/msg/AudioChunk"}
+LIVE_MIC_TOPIC = "/remote_control/mic"
 
 
 class Resample:
