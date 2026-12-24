@@ -139,8 +139,9 @@ plugins:
     # 双臂 14-DoF 连续位置伺服（motus.control/1 joint_position），专供 ActuCore ik + armnavi：
     # - 仅占用 arm_l / arm_r，不锁 hand_l / hand_r，与 Inspire 灵巧手抓取无资源冲突；
     # - 使用 URDF 规范关节名、torso_link 参考系并自动发布 latched URDF 话题（urdf_topic）；
-    # - 阈值（expected_hz=30, arm_speed=0.5, watchdog=200ms, max_obs_age=300ms）沿用 servo.py 估算值，
-    #   真机实测验证前默认 dry_run: true（fail-closed），实机核验后再通过画布 config 切 false。
+    # - 阈值依据详见 arm_servo.py（30 Hz / arm_speed=0.5 / watchdog=200ms / max_obs_age=300ms
+    #   并启用 ControlSink require_observation=True）；默认 dry_run: true（fail-closed），
+    #   需在画布/MCP 通过 start 或 config 显式切 dry_run: false 后才向真机电机下发指令。
     enabled: true
     expected_hz: 30
     arm_speed: 0.5
