@@ -953,18 +953,32 @@ class TianyiEefGraspPlugin:
         ):
             now_ms = int(time.time() * 1000)
             if abs(now_ms - int(raw_stamp)) < 86_400_000 and (now_ms - int(raw_stamp)) > 5000:
+                self._publish_grasp_state({
+                    "schema": "motus.grasp/1",
+                    "req_id": req_id,
+                    "op": op,
+                    "status": "error",
+                    "side": str(payload.get("side") or "auto"),
+                    "error": f"stale control/grasp command ({now_ms - int(raw_stamp)} ms old > 5000 ms)",
+                    "stamp_ms": now_ms,
+                })
                 return
+        cached_ack: dict | None = None
         with self._state_lock:
             if req_id == self._in_flight_req_id:
                 return
             if req_id == self._last_req_id:
                 cached_ack = dict(self._last_ack) if isinstance(self._last_ack, dict) else None
-                if cached_ack is not None:
-                    self._publish_grasp_state(cached_ack)
-                return
-            self._in_flight_req_id = req_id
-            self._last_req_id = req_id
-            self._last_ack = None
+                already_done = True
+            else:
+                already_done = False
+                self._in_flight_req_id = req_id
+                self._last_req_id = req_id
+                self._last_ack = None
+        if already_done:
+            if cached_ack is not None:
+                self._publish_grasp_state(cached_ack)
+            return
 
         # Run in a daemon thread so ROS spin callback never blocks on stage_delay_s / feedback_wait_s
         threading.Thread(
@@ -980,19 +994,21 @@ class TianyiEefGraspPlugin:
             for k in ("side", "grasp_type", "force_level", "object_width_m", "handoff", "wait_s")
             if k in payload and payload[k] is not None
         }
-        # Serialize concurrent `control/grasp` commands (and direct MCP calls via RLock) so
-        # back-to-back grasp/release never interleave `/inspire_hand/ctrl/*` writes.
+        # Never hold `_cmd_exec_lock` while invoking `_command_executor` (which enters
+        # `bundle.dispatch` and acquires `_hand_command_lock` first, then enters
+        # `self.dispatch` -> `_cmd_exec_lock`). Keeping strict lock order
+        # `_hand_command_lock -> _cmd_exec_lock` prevents ABBA deadlocks while still
+        # serializing all `/inspire_hand/ctrl/*` writes.
         ack: dict | None = None
         is_err = True
         try:
-            with self._cmd_exec_lock:
-                try:
-                    if self._command_executor is not None:
-                        res = self._command_executor(op, cmd_args)
-                    else:
-                        res = self.dispatch(op, cmd_args)
-                except Exception as exc:
-                    res = {"state": "error", "error": str(exc)}
+            try:
+                if self._command_executor is not None:
+                    res = self._command_executor(op, cmd_args)
+                else:
+                    res = self.dispatch(op, cmd_args)
+            except Exception as exc:
+                res = {"state": "error", "error": str(exc)}
             is_err = isinstance(res, dict) and (res.get("state") == "error" or "error" in res)
             ack = {
                 "schema": "motus.grasp/1",

@@ -1232,3 +1232,62 @@ def test_eef_grasp_transient_error_not_cached_for_same_req_id():
     assert attempts["n"] == 2
 
 
+def test_bundle_and_bridged_grasp_cmd_no_abba_deadlock():
+    """Concurrent bundle MCP `eef_grasp` call and bridged `_handle_grasp_cmd` (whose
+    `_command_executor` re-enters `bundle.dispatch`) must NEVER ABBA-deadlock."""
+    import threading
+
+    eef_spec = importlib.util.spec_from_file_location("tianyi_eef_lock_test", TIANYI_DIR / "eef_grasp.py")
+    eef_mod = importlib.util.module_from_spec(eef_spec)
+    eef_spec.loader.exec_module(eef_mod)
+
+    bundle_hand_lock = threading.RLock()
+    entered_first = threading.Event()
+    release_first = threading.Event()
+    order = []
+
+    def _bundle_dispatch(op, args):
+        with bundle_hand_lock:
+            return card.dispatch(op, args)
+
+    card = eef_mod.TianyiEefGraspPlugin(
+        {"stage_delay_s": 0.0, "feedback_wait_s": 0.0},
+        "robot",
+        ros2=None,
+        command_executor=_bundle_dispatch,
+    )
+    card._started = True
+    card._publish_grasp_state = lambda ack: None
+
+    def _slow_send(side, angles):
+        if not entered_first.is_set():
+            entered_first.set()
+            release_first.wait(1.0)
+        order.append((side, list(angles)))
+        return {"state": "moving", "side": side, "angles": list(angles)}
+
+    card._send_angles = _slow_send
+
+    results = {}
+
+    def _t_bridged():
+        results["bridged"] = card._handle_grasp_cmd("req-lock-1", "prepare_grasp", {"side": "left"})
+
+    def _t_mcp():
+        assert entered_first.wait(1.0)
+        # Re-enter bundle lock while bridged op is in flight — previously ABBA-deadlocked!
+        release_first.set()
+        results["mcp"] = _bundle_dispatch("release", {"side": "left"})
+
+    t1 = threading.Thread(target=_t_bridged, daemon=True)
+    t2 = threading.Thread(target=_t_mcp, daemon=True)
+    t1.start()
+    t2.start()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    assert not t1.is_alive() and not t2.is_alive(), "ABBA deadlock detected!"
+    assert results["bridged"]["status"] == "done"
+    assert results["mcp"]["released"] is True
+
+
+

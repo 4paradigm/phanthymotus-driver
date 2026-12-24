@@ -1782,11 +1782,12 @@ in wall time: each individual frame is still capped by `max_delta_per_step` and
 checked against `min(stamp_dt, 1 / expected_hz)` (so a sender genuinely producing
 frames faster than nominal rate is rejected on the very first early frame), while
 sustained wall-clock velocity is checked against both the `2.0 / expected_hz`
-horizon and the oldest retained anchor (up to `4.0 / expected_hz`), permitting at
-most `0.6 / expected_hz` (~20 ms at 30 Hz, based on 14–20 ms bursts measured on
-Tianyi 2.0 `10.100.129.72`) of cumulative transport-jitter slack (enforcing
-`<= 1.30 × max_velocity` at the 2-tick horizon and `<= 1.15 × max_velocity` over
-the 4-tick retention window even if a sender forges `stamp_ms`).
+horizon and the oldest retained anchor (`max(200 ms, 4.0 / expected_hz)`, i.e.
+~6 ticks at 30 Hz and 4 ticks at ≤ 20 Hz), permitting at most `0.6 / expected_hz`
+(~20 ms at 30 Hz, based on 14–20 ms bursts measured on Tianyi 2.0 `10.100.129.72`)
+of cumulative transport-jitter slack (enforcing `<= 1.30 × max_velocity` at the
+2-tick horizon and `<= 1.15 × max_velocity` over the ≥ 4-tick retention window
+even if a sender forges `stamp_ms`).
 
 ### `response` — optional, driver-owned closed-loop response
 
