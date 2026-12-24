@@ -392,7 +392,12 @@ class BridgeInput:
                 self._bridge.add_tap(self._audio_lane, on_audio)
                 self._taps.append((self._audio_lane, on_audio))
         except Exception:
-            self.stop()
+            # Report why the start failed, not a cleanup error on top of it;
+            # record_av calls stop() again in its cleanup and retries there.
+            try:
+                self.stop()
+            except Exception:
+                pass
             raise
         self.started = True
 

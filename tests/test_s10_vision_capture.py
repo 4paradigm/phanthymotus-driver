@@ -323,6 +323,32 @@ def test_a_failed_camera_release_is_retried_by_the_next_stop():
     assert calls == ["release", "release"]
 
 
+def test_a_failed_start_reports_its_own_error_not_the_cleanup_one():
+    """When a tap cannot be added and the camera release then fails too, the
+    caller sees why the start failed."""
+    class Bridge:
+        def __init__(self):
+            self.added = []
+
+        def add_tap(self, lane, callback):
+            if lane == "mic_audio":
+                raise ValueError("no mic lane")
+            self.added.append(lane)
+
+        def remove_tap(self, lane, callback):
+            self.added.remove(lane)
+
+    def release():
+        raise RuntimeError("release failed")
+
+    bridge = Bridge()
+    source = recording.BridgeInput(bridge, "camera_front", "mic_audio",
+                                   acquire_camera=lambda: True, release_camera=release)
+    with pytest.raises(ValueError, match="no mic lane"):
+        source.start(lambda *item: None)
+    assert bridge.added == []
+
+
 def test_the_result_says_audio_was_requested_when_the_mic_is_off(tmp_path, monkeypatch):
     """include_audio is the track; audio_requested is what the caller asked for."""
     _short(monkeypatch)

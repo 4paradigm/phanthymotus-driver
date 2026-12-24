@@ -211,11 +211,6 @@ class SampleClockAssembler:
         self.clock_end_ns = None
         self.reanchors = 0
 
-    @property
-    def pending_duration_s(self):
-        """Nothing is held back: every chunk is placed as it arrives."""
-        return 0.0
-
     def mark_interrupted(self):
         self.timeline.mark_interrupted()
 
@@ -282,7 +277,7 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
                 # Liveness, not sample-gap validation: a GIL/scheduler stall on
                 # the robot must not abort a healthy stream. Real missing PCM is
                 # caught by AudioTimeline's 250 ms gap check.
-                budget_s = MAX_GAP_S + 0.75 + timeline.pending_duration_s
+                budget_s = MAX_GAP_S + 0.75
                 if idle_s > budget_s:
                     # Keep the video: stop waiting for PCM, mark where it
                     # stopped, and let the window finish.
