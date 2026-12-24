@@ -608,24 +608,22 @@ firmware and has no PCM output. The speaker receives ROS 2
 `audio_msgs/msg/AudioChunk` messages and
 converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback.
 
-- `start` subscribes to the canvas-provided `input_topic`. Pass `live: true` for
-  a microphone or `live: false` for paced playback of files and synthesized
-  speech. Changing the mode on the same topic replaces the subscription.
-  `stop` unsubscribes, discards queued audio and closes the playback connection.
+- `start` subscribes to the canvas-provided `input_topic`. The driver automatically
+  uses low-latency live playback for `/remote_control/mic` and paced playback for
+  files or synthesized speech. `stop` unsubscribes, discards queued audio and
+  closes the playback connection.
 - `get_volume` reads the output volume (the highest channel on Pulse).
   `set_volume` takes an integer from 0 to 100 and checks the readback.
   Pulse must report the requested percentage on every channel. As on `tts`,
-  success returns `state: ready`, `ret: 0` and `volume`. Pulse reads above 100% report 100, but a write cannot succeed if any channel remains amplified above 100%. Device failures return `ret: 1`,
-  `error`, `message` and `execution_uncertain`. The speaker also keeps
-  `state: error` on failure. Invalid levels produce MCP error `-32602`.
-- `info` reports the input topic, `live`, sample counts, dropped samples and playback
-  errors. Connection and write failures report `state: error` until a successful
-  write. With Pulse it also reports the negotiated buffer duration.
+  success returns `state: ready`, `ret: 0` and `volume`. Device failures return
+  `ret: 1`, `error`, `message` and `execution_uncertain`.
+- `info` reports the input topic, playback mode, sample counts, dropped samples,
+  playback errors and the negotiated Pulse buffer duration.
 
-Core's `on_interrupt_all` calls `speaker.interrupt` to discard queued PCM
-without detaching the topic. Audio already sent to the board cannot be
-recalled. Fresh frames, including a continuous microphone feed, play again
-as they arrive. Use `speaker.stop` to disconnect the source until the next start.
+The card is pull-and-use. It has no instance configuration form and does not
+expose an `interrupt` action. Native `tts` playback still pauses PCM internally
+while a sentence owns the speaker, then resumes on fresh input after the
+sentence ends.
 
 Native `tts.speak` takes priority over PCM. Before sending a sentence to the
 firmware, the driver interrupts TCP playback and discards queued audio. It
@@ -643,14 +641,9 @@ of 20 ms each (four seconds) plus an end marker. The DDS subscription accepts
 can contain multiple blocks, and BEST_EFFORT delivery can lose messages
 before the driver sees them. The sample counters cover received PCM only.
 Speaker plays all sources at their original pace by default, regardless of
-the topic name. Microphones work without configuration. For lower latency
-under jitter, enable **实时播放** in the Speaker card settings for a microphone.
-Leave it disabled for files and synthesized speech to avoid trimming or
-dropping late audio. The canvas applies the saved
-`live` setting with `config` for that instance before `start`. Changing it
-takes effect on the next start. Direct calls without an `instance_id` default
-to paced playback. An explicit `live` value on `start` overrides the setting
-for that call only.
+the topic name. Microphones work without configuration. `/remote_control/mic`
+uses live scheduling automatically. Files and synthesized speech use paced
+playback automatically, so no card setting is required.
 
 For live input, DDS and the playback queue each
 hold up to twelve 32 ms blocks so two browser bursts can briefly overlap.

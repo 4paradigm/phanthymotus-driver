@@ -354,7 +354,7 @@ class SpeakerTest(unittest.TestCase):
         self.assertEqual(writes, [77])
         self.assertEqual((stream.received, stream.dropped, stream.sent), (2, 0, 6))
 
-    def test_start_selects_live_policy_and_rebinds_only_when_it_changes(self):
+    def test_start_infers_live_policy_from_the_input_topic(self):
         qos, node = Mock(), Mock()
         modules = {"audio_msgs.msg": Mock(), "rclpy.node": node, "rclpy.qos": qos,
                    "rclpy.exceptions": Mock(), "rclpy.validate_full_topic_name": Mock()}
@@ -363,43 +363,22 @@ class SpeakerTest(unittest.TestCase):
             card = SpeakerCard(Mock(), Mock(), {})
             self.addCleanup(card.stop)
             schema = card.get_tool()["inputSchema"]
-            self.assertIn("live", schema["x-action-params"]["start"]["params"])
-            self.assertEqual(schema["properties"]["live"]["type"], "boolean")
-            topic = {"input_topic": "/another/mic"}
-            self.assertFalse(card.dispatch("start", topic)["live"])
+            self.assertEqual(schema["x-action-params"]["start"]["params"], ["input_topic"])
+            self.assertNotIn("live", schema["properties"])
+            self.assertEqual(card.dispatch("start", {"input_topic": "/another/audio"})["live"], False)
             qos.QoSProfile.assert_called_with(depth=FILE_MAX_BLOCKS + 1, reliability=qos.ReliabilityPolicy.BEST_EFFORT)
-            self.assertTrue(card.dispatch("start", {**topic, "live": True})["live"])
+            self.assertEqual(card.dispatch("start", {"input_topic": LIVE_MIC_TOPIC})["live"], True)
             qos.QoSProfile.assert_called_with(depth=LIVE_MAX_BLOCKS, reliability=qos.ReliabilityPolicy.BEST_EFFORT)
             self.assertIsInstance(card.stream.blocks, LiveQueue)
-            stream = card.stream
-            card.dispatch("start", {**topic, "live": True})
-            self.assertEqual(card.dispatch("start", {**topic, "live": "false"})["state"], "error")
-            self.assertIs(card.stream, stream)
-            self.assertEqual(node.Node.call_count, 2)
-            self.assertFalse(card.dispatch("start", {**topic, "live": False})["live"])
-            qos.QoSProfile.assert_called_with(depth=FILE_MAX_BLOCKS + 1, reliability=qos.ReliabilityPolicy.BEST_EFFORT)
-            self.assertIs(node.Node.return_value.create_subscription.call_args.args[3], qos.QoSProfile.return_value)
-
-    def test_canvas_playback_mode_is_per_instance_and_independent_of_topic(self):
-        with patch.dict(os.environ, {}, clear=True):
-            card = SpeakerCard(Mock(), Mock(), {})
-        prop = card.get_tool()["configSchema"]["properties"]["live"]
-        self.assertEqual((prop["scope"], prop["type"], prop["default"]), ("instance", "boolean", False))
-        card._attach = Mock(side_effect=lambda topic, live: live)
-        args = {"input_topic": "/custom/audio", "instance_id": "a"}
-        self.assertFalse(card.dispatch("start", args))
-        self.assertEqual(card.dispatch("start", {"instance_id": []})["state"], "error")
-        self.assertTrue(card.dispatch("config", {"live": True, "instance_id": "a"})["adapter_ok"])
-        for invalid in ({"live": "false", "instance_id": "a"}, {"instance_id": []}, {}):
-            self.assertFalse(card.dispatch("config", invalid)["adapter_ok"])
-        self.assertTrue(card.dispatch("config", {"live": True})["adapter_ok"])
-        self.assertFalse(card.dispatch("start", {**args, "live": False}))
-        self.assertTrue(card.dispatch("start", args))
-        self.assertFalse(card.dispatch("start", {"input_topic": "/other/audio", "instance_id": "b"}))
-        self.assertTrue(card.dispatch("start", {**args, "input_topic": "/remote_control/mic"}))
-        self.assertFalse(card.dispatch("start", {"input_topic": "/other/audio", "instance_id": "b"}))
-        self.assertTrue(card.dispatch("start", {"input_topic": "/remote_control/mic"}))
-
+    def test_speaker_has_no_instance_config_or_interrupt_action(self):
+        card = SpeakerCard(Mock(), Mock(), {})
+        definition = card.get_tool()
+        self.assertNotIn("configSchema", definition)
+        self.assertNotIn("x-hooks", definition["inputSchema"])
+        actions = set(definition["inputSchema"]["properties"]["action"]["enum"])
+        self.assertNotIn("config", actions)
+        self.assertNotIn("interrupt", actions)
+        self.assertEqual(actions, {"start", "stop", "info", "get_volume", "set_volume"})
     def test_pulse_playback_and_volume_use_the_same_server(self):
         config = {"pulse_sink": "board", "pulse_server": "tcp:board"}
         for env, server, sink in (
@@ -533,38 +512,16 @@ class SpeakerTest(unittest.TestCase):
         self.assertIsNone(stream.playback_buffer_ms)
         output.sendall.assert_not_called()
 
-    def test_global_interrupt_discards_buffered_pcm_without_detaching_or_overriding_native_speech(self):
+    def test_speech_pause_and_resume_keep_the_audio_subscription(self):
         card = SpeakerCard(Mock(), Mock(), {})
         self.addCleanup(card.stop)
-        hook = card.get_tool()["inputSchema"]["x-hooks"]["on_interrupt_all"]["action"]
-        self.assertEqual(card.dispatch(hook, {})["state"], "idle")
         card.topic = "/test/pcm"
         output = Mock(target_buffer_ms=None)
-        sent = threading.Event()
-        output.sendall.side_effect = lambda data: sent.set()
         stream = card.stream = Stream(lambda: output)
-        waiting = threading.Event()
-        wait = stream.stopping.wait
-
-        def hold_block(seconds):
-            waiting.set()
-            return wait(2)
-
-        with patch.object(stream.stopping, "wait", side_effect=hold_block):
-            stream.offer(_make_chunk(bytes(4096)))
-            self.assertTrue(waiting.wait(2))
-            result = card.dispatch(hook, {})
-        self.assertEqual(result["topic_in"][0]["topic"], card.topic)
-        self.assertEqual(result["dropped_input_samples"], 2048)
-        output.sendall.assert_not_called()
         card.pause_for_speech("native")
-        self.assertEqual(card.dispatch(hook, {})["state"], "paused")
-        stream.offer(_make_chunk(bytes(1024)))
+        self.assertEqual(card.dispatch("info", {})["state"], "paused")
         card.finish_speech("native")
-        stream.offer(_make_chunk(bytes(512)))
-        self.assertTrue(sent.wait(2))
-        output.sendall.assert_called_once_with(bytes(1536))
-
+        self.assertEqual(card.dispatch("info", {})["state"], "running")
     def test_slow_connection_cannot_block_speech_or_replay_old_pcm(self):
         entered, release, sent = threading.Event(), threading.Event(), threading.Event()
         old, fresh = Mock(), Mock()
@@ -965,16 +922,16 @@ class SpeakerTest(unittest.TestCase):
                     error_code=-32602)
                 self.assertEqual(call("get_volume")["volume"], 0)
                 self.assertEqual(call("start", input_topic="/bad topic")["state"], "error")
-                args = {"input_topic": topic, "instance_id": "canvas-speaker"}
-                self.assertFalse(call("start", **args)["live"])
-                self.assertTrue(call("config", live=True, instance_id="canvas-speaker")["adapter_ok"])
-                self.assertFalse(call("info")["live"])
-                self.assertTrue(call("start", **args)["live"])
-                self.assertTrue(call("config", live=False, instance_id="canvas-speaker")["adapter_ok"])
-                self.assertTrue(call("info")["live"])
+                args = {"input_topic": topic}
                 started = call("start", **args)
                 self.assertEqual(started["state"], "ready")
                 self.assertFalse(started["live"])
+                self.assertFalse(call("info")["live"])
+                self.assertNotIn("configSchema", tools["speaker"])
+                actions = set(tools["speaker"]["inputSchema"]["properties"]["action"]["enum"])
+                self.assertNotIn("interrupt", actions)
+                self.assertIn("get_volume", actions)
+                self.assertIn("set_volume", actions)
                 deadline = time.monotonic() + 6
                 while not audio.get_subscription_count() and time.monotonic() < deadline:
                     time.sleep(0.05)

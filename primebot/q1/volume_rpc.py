@@ -42,7 +42,7 @@ class RobotVolume:
     def call(self, action, args, *, cancelled=None):
         payload = volume_payload(action, args)
         if not self.lock.acquire(blocking=False):
-            return failure("busy", "音量接口正在处理上一次请求")
+            return failure("busy", "A volume request is already in progress")
         try:
             if self.pulse_sink:
                 return {"ret": 0, "volume": self._call_pulse(payload.get("volume"))}
@@ -51,12 +51,12 @@ class RobotVolume:
             reply = self.link.request("tts", (action, payload), self.timeout, **options)
             if "ret" not in reply:
                 state = reply.get("state", "invalid_response")
-                return failure(state, reply.get("message") or "Q1 音量服务未返回结果", state == "unknown")
+                return failure(state, reply.get("message") or "Q1 volume service returned no result", state == "unknown")
             if reply["ret"] != 0:
                 return reply
             volume = reply.get("volume")
             if type(volume) is not int or not 0 <= volume <= 100:
-                return failure("invalid_response", "Q1 音量服务返回了无效音量", action == "set_volume")
+                return failure("invalid_response", "Q1 volume service returned an invalid volume", action == "set_volume")
             return reply
         except (SpeakerError, OSError, RuntimeError, ValueError) as exc:
             return failure("volume_error", str(exc), action == "set_volume")
@@ -73,9 +73,9 @@ class RobotVolume:
                 return run(["pactl", *arguments], capture_output=True, encoding="utf-8",
                            timeout=max(0, deadline - time.monotonic()), check=True, env=env).stdout
             except TimeoutExpired as exc:
-                raise SpeakerError("Q1 本机音量接口超时，请先读取当前音量") from exc
+                raise SpeakerError("Q1 local volume request timed out. Read the current volume and retry") from exc
             except CalledProcessError as exc:
-                raise SpeakerError(f"Q1 本机音量接口失败：{exc.stderr.strip()[-240:]}") from exc
+                raise SpeakerError(f"Q1 local volume request failed: {exc.stderr.strip()[-240:]}") from exc
 
         if level is not None:
             pactl("set-sink-volume", self.pulse_sink, f"{level}%")
@@ -88,9 +88,9 @@ class RobotVolume:
             values = [raw for raw, _ in matches]
             levels = [percent for _, percent in matches]
             if not matches:
-                raise SpeakerError(f"Q1 无法读取扬声器音量：{self.pulse_sink}")
+                raise SpeakerError(f"Q1 could not read the speaker volume from sink {self.pulse_sink}")
             if level is not None and (max(values) > 65536 or any(v != level for v in levels)):
-                raise SpeakerError(f"Q1 本机音量回读不符，设置 {level}，各声道返回 {levels}")
+                raise SpeakerError(f"Q1 volume readback did not match the requested {level}. Channel values: {levels}")
             return min(100, max(levels))
         except (KeyError, ValueError, StopIteration, TypeError) as exc:
-            raise SpeakerError(f"Q1 无法读取扬声器音量：{self.pulse_sink}") from exc
+            raise SpeakerError(f"Q1 could not read the speaker volume from sink {self.pulse_sink}") from exc

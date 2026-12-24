@@ -203,7 +203,7 @@ class Stream:
             self._start_writer()
         except RuntimeError as exc:
             self.stopping.set()
-            self.error = f"无法恢复播放：{exc}"
+            self.error = f"Playback resume failed: {exc}"
 
     def _arrival(self, msg, now):
         stamp = getattr(getattr(msg, "header", None), "stamp", None)
@@ -294,11 +294,11 @@ class Stream:
                 try:
                     drain()
                 except OSError as exc:
-                    self.error = f"播放结束前未能清空声卡缓冲：{exc}"
+                    self.error = f"Failed to drain the audio output before playback ended: {exc}"
         try:
             self.output.close()
         except OSError as exc:
-            self.error = f"播放输出关闭失败：{exc}"
+            self.error = f"Playback output close failed: {exc}"
         finally:
             self.output = None
             self.next_send = 0.0
@@ -375,12 +375,12 @@ class Stream:
                     self._write(block, arrival, now)
                 except OSError as exc:
                     if not self.stopping.is_set():
-                        self.error = f"播放输出连接或写入失败：{exc}"
+                        self.error = f"Playback output connection or write failed: {exc}"
                     self.dropped += len(block) // 2
                     self._disconnect()
                     retry_after = time.monotonic() + 1.0
         except Exception as exc:
-            self.error = f"播放线程停止：{exc}"
+            self.error = f"Playback thread stopped: {exc}"
             logging.exception("PCM output stopped")
         finally:
             self._disconnect()
@@ -398,7 +398,6 @@ class SpeakerCard:
         self.configured_host = (os.environ.get("Q1_SPEAKER_HOST") or config.get("host") or "").strip()
         self.port = int(config.get("port", 6001))
         self.timeout = float(config.get("timeout_s", 2))
-        self.live_by_instance = {}
         self.pulse_sink = (os.environ.get("Q1_PULSE_PLAYBACK_SINK") or config.get("pulse_sink") or "").strip()
         self.pulse_server = (os.environ.get("Q1_SPEAKER_PULSE_SERVER") or config.get("pulse_server")
                              or os.environ.get("PULSE_SERVER") or mic_server or "").strip()
@@ -431,28 +430,19 @@ class SpeakerCard:
 
     def get_tool(self):
         schema = action_schema({
-            "config": (["live"], "设置下次启动时的播放模式"),
-            "start": (["input_topic", "live"], "订阅已连接的 PCM-16k 音频"),
-            "stop": ([], "停止接收并清空播放队列"),
-            "interrupt": ([], "丢弃当前播放和排队音频，保留订阅以接收新音频"),
-            "info": ([], "查看播放状态"),
-            "get_volume": ([], "读取扬声器音量"),
-            "set_volume": (["volume"], "设置扬声器音量"),
+            "start": (["input_topic"], "Subscribe to the connected PCM-16k audio stream"),
+            "stop": ([], "Stop receiving audio and clear the playback queue"),
+            "info": ([], "View playback status"),
+            "get_volume": ([], "Read the speaker volume"),
+            "set_volume": (["volume"], "Set the speaker volume"),
         }, {
             "input_topic": {"type": "string"},
-            "live": {"type": "boolean", "description": "麦克风开启实时播放，文件和合成语音关闭。start 可覆盖卡片设置。"},
             "volume": {"type": "integer", "minimum": 0, "maximum": 100},
         })
         schema["x-resource"] = "mouth"
-        schema["x-hooks"] = {"on_interrupt_all": {"action": "interrupt"}}
         schema["x-action-params"]["set_volume"]["required"] = ["volume"]
-        definition = tool(self.PREFIX, "actuator", "启元 Q1 扬声器：播放 PCM-16k 音频流并调节音量",
-                          schema, topic_in=[AUDIO_INPUT])
-        definition["configSchema"] = {"type": "object", "properties": {"live": {
-            "type": "boolean", "title": "实时播放", "scope": "instance", "default": False,
-            "description": "默认按原节奏播放。麦克风可开启以降低延迟，拥堵时会丢弃过期音频。下次启动生效。",
-        }}}
-        return definition
+        return tool(self.PREFIX, "actuator", "PrimeBot Q1 speaker: play PCM-16k audio and control the volume",
+                    schema, topic_in=[AUDIO_INPUT])
 
     def start(self):
         # The driver starts independently of the canvas. Attach only on canvas start.
@@ -482,7 +472,7 @@ class SpeakerCard:
 
             wired = wired_endpoint(robot_ip, log_route=False)
         except (OSError, RuntimeError, ValueError) as exc:
-            raise OSError(f"Q1 扬声器有线连接不可用：{exc}") from exc
+            raise OSError(f"Q1 wired speaker connection is unavailable: {exc}") from exc
         if wired:
             return (robot_ip, self.port), (wired[1], 0)
         return ("127.0.0.1", self.port), None
@@ -496,13 +486,13 @@ class SpeakerCard:
         try:
             output = socket.create_connection(target, min(self.timeout, 2.0), source_address=source_address)
         except OSError as exc:
-            raise OSError(f"Q1 {target[0]}:{target[1]} 连接失败：{str(exc) or type(exc).__name__}。"
-                          "请检查网络和板端预配置的 module-simple-protocol-tcp 监听") from exc
+            raise OSError(f"Q1 {target[0]}:{target[1]} connection failed: {str(exc) or type(exc).__name__}."
+                          "Check the network and the preconfigured module-simple-protocol-tcp listener on the board") from exc
         # The startup deadline must not shorten subsequent audio writes.
         output.settimeout(self.timeout)
         return output
 
-    def _attach(self, topic, live):
+    def _attach(self, topic):
         from audio_msgs.msg import AudioChunk
         from rclpy.exceptions import InvalidTopicNameException
         from rclpy.node import Node
@@ -510,18 +500,17 @@ class SpeakerCard:
         from rclpy.validate_full_topic_name import validate_full_topic_name
 
         if not isinstance(topic, str) or not topic.startswith("/"):
-            raise SpeakerError("请连接 PCM-16k 输入话题")
+            raise SpeakerError("Connect a PCM-16k input topic to the speaker")
         try:
             validate_full_topic_name(topic)
         except InvalidTopicNameException as exc:
-            raise SpeakerError("PCM-16k 输入话题名称无效") from exc
-        if type(live) is not bool:
-            raise SpeakerError("live 必须是布尔值")
+            raise SpeakerError("Invalid PCM-16k input topic") from exc
+        live = topic == LIVE_MIC_TOPIC
         with self.lock:
             if self.speech_traces:
-                raise SpeakerError("Q1 正在语音播报，请在播报结束后启动扬声器")
+                raise SpeakerError("Q1 is playing speech. Start the speaker after speech playback ends")
             if self.starting is not None:
-                raise SpeakerError("Q1 扬声器正在启动")
+                raise SpeakerError("Q1 speaker startup is already in progress")
             if (topic == self.topic and live == self.stream.live and self.stream.thread.is_alive()
                     and not self.stream.error):
                 return {**self._info(), "state": "ready"}
@@ -540,7 +529,7 @@ class SpeakerCard:
         with self.lock:
             if self.starting is not attempt:
                 stream.close()
-                raise SpeakerError("Q1 扬声器启动已取消")
+                raise SpeakerError("Q1 speaker startup was cancelled")
             self.starting = None
             self.stream = stream
             try:
@@ -593,35 +582,11 @@ class SpeakerCard:
                 return {**result, "state": "error"}
             return {**result, "state": "ready"}
         try:
-            if action in ("config", "start"):
-                with self.lock:
-                    instance_id = args.get("instance_id")
-                    if instance_id is None:
-                        instance_id = ""
-                    if not isinstance(instance_id, str):
-                        return {"state": "error", "adapter_ok": False, "error": "instance_id 必须是字符串"}
-                    if action == "config":
-                        if type(args.get("live")) is not bool:
-                            return {"state": "error", "adapter_ok": False, "error": "live 必须是布尔值"}
-                        self.live_by_instance[instance_id] = args["live"]
-                        return {"state": "ready", "adapter_ok": True}
-                    if "live" in args:
-                        live = args["live"]
-                    elif instance_id in self.live_by_instance:
-                        live = self.live_by_instance[instance_id]
-                    elif "" in self.live_by_instance and len(self.live_by_instance) == 1:
-                        live = self.live_by_instance[""]
-                    else:
-                        live = False
-                return self._attach(args.get("input_topic"), live)
+            if action == "start":
+                return self._attach(args.get("input_topic"))
             with self.lock:
                 if action == "stop":
                     self._detach()
-                elif action == "interrupt":
-                    # Barge-in flushes PCM. Only lifecycle stop detaches the subscriber.
-                    if self.stream is not None and not self.speech_traces:
-                        self.stream.pause()
-                        self.stream.resume()
                 elif action not in ("info", self.PREFIX):
                     return None
                 return self._info()
