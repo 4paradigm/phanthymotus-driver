@@ -948,12 +948,24 @@ class U1Nodes:
             return response
         return {"success": bool(getattr(response, "success", False)), "message": message}
 
+    def _ensure_vision_enabled_for_video(self) -> None:
+        # In Uworld SDK v1.0.0, set_vision_enabled(False) stops both physical
+        # V4L2 camera streams and /robo/video/call/open_stream does not turn
+        # them back on. Ensure vision is enabled before opening video.
+        try:
+            current = U1Nodes._system_enabled_value(self.get_system_enabled("vision_enabled_state"))
+        except Exception:
+            current = None
+        if current is False:
+            self.set_system_enabled("vision_enabled", True)
+
     def open_video(self) -> dict:
         with self._video_lock:
             if self._video_users:
                 self._video_users += 1
                 return {"state": {"state": "OPEN"}, "stream": dict(self._video_stream),
                         "users": self._video_users}
+            self._ensure_vision_enabled_for_video()
             opened = self.trigger_call("video_open")
             if _vendor_request_failed(opened):
                 raise RuntimeError("U1 Pro video stream open was rejected")

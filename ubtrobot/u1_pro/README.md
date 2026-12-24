@@ -11,7 +11,7 @@
 - `tts`：通过 U1 SDK `play_text` 进行文本播报（文本按 4096 字符截断后发送），支持打断和 ACP 异步完成回报；若超时未收到播放终态事件（按截断后发送文本长度计算 `len(text)/3 + 10` 秒），驱动会先调用 SDK `interrupt` 停止设备侧播报，再释放共享播放槽并回报 `timeout` 错误。真机音量服务不纳入本驱动能力。
 - `expression`、`head`：通过 SDK `play_action` 播放声明的动作名称。动作提交后以 ACP 关联播放结果；`interrupt`/`stop` 会调用 SDK 中断服务。与 `tts` 共享同一个动作执行队列，预设动作 120 秒未收到终态事件时会先调用 SDK `interrupt` 停止设备侧动作，再释放槽位并回报 `timeout` 错误。
 - `system_controls`：统一控制 `wakeup`、`wakeup_followup` 和 `visual_behavior` 三个固件行为开关。
-- `camera_left`、`camera_right`：打开 SDK video stream，并分别订阅 domain `2` 的 `/sensor/camera/left_eye/color/raw`、`/sensor/camera/right_eye/color/raw`，转换后输出 JPEG。SDK 共享内存视频流没有选择左右眼的参数；只有元数据明确标记了对应眼睛时，才会将环形缓冲帧作为该眼的备用输入，避免把一幅画面伪装成左右两路。
+- `camera_left`、`camera_right`：打开 SDK video stream（在 SDK v1.0.0 中若视觉总开关 `vision_enabled` 当前关闭，会先自动重新开启以拉起物理双目相机），并分别订阅 domain `2` 的 `/sensor/camera/left_eye/color/raw`、`/sensor/camera/right_eye/color/raw`，转换后输出 JPEG。SDK 共享内存视频流没有选择左右眼的参数；只有元数据明确标记了对应眼睛时，才会将环形缓冲帧作为该眼的备用输入，避免把一幅画面伪装成左右两路。
 
 ## 启动与行为控制
 

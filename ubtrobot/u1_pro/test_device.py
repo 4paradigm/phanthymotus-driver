@@ -1221,21 +1221,73 @@ class U1CardContractTests(unittest.TestCase):
         nodes._video_stream = {}
         nodes._video_lock = threading.Lock()
         nodes.trigger_call = mock.Mock(side_effect=[
+            {"ok": True, "data": {"enabled": True}},
             {"ok": True, "data": {"path": "/tmp/robo/ipc/video.stream",
                                    "frame_payload_size": 8388608, "max_frames": 8}},
             {"ok": True, "data": {"state": "OPEN"}},
             {"ok": True},
         ])
+        nodes.set_system_enabled = mock.Mock()
         first = nodes.open_video()
         second = nodes.open_video()
         self.assertEqual(first["stream"]["path"], second["stream"]["path"])
         self.assertEqual(nodes._video_users, 2)
-        self.assertEqual(nodes.trigger_call.call_args_list, [mock.call("video_open"),
-                                                              mock.call("video_state")])
+        nodes.set_system_enabled.assert_not_called()
+        self.assertEqual(nodes.trigger_call.call_args_list, [
+            mock.call("vision_enabled_state"),
+            mock.call("video_open"),
+            mock.call("video_state"),
+        ])
         self.assertEqual(nodes.close_video(), {"state": "open", "users": 1})
-        self.assertEqual(nodes.trigger_call.call_count, 2)
+        self.assertEqual(nodes.trigger_call.call_count, 3)
         self.assertEqual(nodes.close_video(), {"state": "closed", "users": 0, "vendor": {"ok": True}})
         self.assertEqual(nodes.trigger_call.call_args_list[-1], mock.call("video_close"))
+
+    def test_open_video_enables_vision_when_disabled(self):
+        import device
+
+        nodes = object.__new__(device.U1Nodes)
+        nodes._video_users = 0
+        nodes._video_stream = {}
+        nodes._video_lock = threading.Lock()
+        order = []
+
+        def fake_trigger(name):
+            order.append(("trigger", name))
+            if name == "vision_enabled_state":
+                return {"ok": True, "data": {"enabled": False}}
+            if name == "video_open":
+                return {"ok": True, "data": {"path": "/tmp/robo/ipc/video.stream",
+                                             "frame_payload_size": 8388608, "max_frames": 8}}
+            if name == "video_state":
+                return {"ok": True, "data": {"state": "OPEN"}}
+            raise AssertionError(f"unexpected trigger: {name}")
+
+        def fake_set(name, enabled):
+            order.append(("set", name, enabled))
+            return {"ok": True, "enabled": enabled}
+
+        nodes.trigger_call = fake_trigger
+        nodes.set_system_enabled = fake_set
+        opened = nodes.open_video()
+        self.assertEqual(opened["users"], 1)
+        self.assertEqual(order, [
+            ("trigger", "vision_enabled_state"),
+            ("set", "vision_enabled", True),
+            ("trigger", "video_open"),
+            ("trigger", "video_state"),
+        ])
+
+        nodes_fail = object.__new__(device.U1Nodes)
+        nodes_fail._video_users = 0
+        nodes_fail._video_stream = {}
+        nodes_fail._video_lock = threading.Lock()
+        nodes_fail.trigger_call = mock.Mock(return_value={"ok": True, "data": {"enabled": False}})
+        nodes_fail.set_system_enabled = mock.Mock(side_effect=RuntimeError("vision enable failed"))
+        with self.assertRaisesRegex(RuntimeError, "vision enable failed"):
+            nodes_fail.open_video()
+        self.assertEqual(nodes_fail._video_users, 0)
+        self.assertEqual(nodes_fail.trigger_call.call_args_list, [mock.call("vision_enabled_state")])
 
     def test_lifecycle_start_does_not_repeat_robot_initialization(self):
         import device
