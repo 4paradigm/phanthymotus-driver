@@ -69,7 +69,13 @@ class _MediaFiles:
     def manage(self, action, args):
         self.folder.mkdir(parents=True, exist_ok=True)
         if action == "list":
-            return archive.list_all(self.folder, directory="")
+            result = archive.list_all(self.folder, directory="")
+            channel_dir = self.channel_output_dir()
+            result["files"] = [
+                {**entry, "channel_reply_path": str(channel_dir / Path(entry["path"]).name)}
+                for entry in result["files"]
+            ]
+            return result
         name = args.get("name")
         suffix = Path(name).suffix if isinstance(name, str) else ""
         if suffix not in (".jpg", ".mp4"):
@@ -143,7 +149,8 @@ class _MediaSession:
         self.notify = notify
         self.recording = None
         self.pending_manual_result = None
-        self.slot = archive.RecordingSlot(VisionCapture.TOOL_NAME, notify=self._complete)
+        self.slot = archive.RecordingSlot(VisionCapture.TOOL_NAME, notify=self._complete,
+                                          join_timeout_s=0.2, terminate_wait_s=0.2)
         self.control = self.slot.lock
 
     def _complete(self, action_id, status, result):
@@ -418,7 +425,10 @@ class VisionCapture:
                         result = session.stop()
                         if result["state"] == "stopping":
                             pending = result
-        return pending or archive.ok("idle")
+        if pending:
+            pending["completion_pending"] = True
+            return {**pending, **archive.ok("idle"), "completion_pending": True}
+        return archive.ok("idle")
 
     def dispatch(self, action, args):
         if args.get("_tool_name", self.TOOL_NAME) != self.TOOL_NAME:

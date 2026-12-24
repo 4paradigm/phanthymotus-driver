@@ -526,7 +526,8 @@ class RecordingSlot:
     """
 
     def __init__(self, tool, *, lock=None, failure_code="RECORD_FAILED", notify=None,
-                 notify_retries=2, response_timeout_s=10.0, join_timeout_s=6.0):
+                 notify_retries=2, response_timeout_s=10.0, join_timeout_s=6.0,
+                 terminate_wait_s=2.0):
         # RLock: _run holds the lock while it commits the terminal state and the
         # session methods it calls re-enter.
         self.lock = lock if lock is not None else threading.RLock()
@@ -538,6 +539,7 @@ class RecordingSlot:
         self._gate = CompletionGate()
         self._response_timeout_s = response_timeout_s
         self._join_timeout_s = join_timeout_s
+        self._terminate_wait_s = terminate_wait_s
         self._active = None
 
     @property
@@ -593,10 +595,10 @@ class RecordingSlot:
                 session.set_state("stopping")
                 session.cancel_event.set()
             process = session.process
-        terminate_process(process, wait_s=0.2)
+        terminate_process(process, wait_s=self._terminate_wait_s)
         thread = session.thread
         if thread is not threading.current_thread():
-            thread.join(timeout=min(self._join_timeout_s, 0.2))
+            thread.join(timeout=self._join_timeout_s)
         return ok("stopping" if thread.is_alive() else "idle", action_id=session.action_id)
 
     def _run(self, run, session):

@@ -153,6 +153,17 @@ def test_list_orders_media_together_by_modification_time(tmp_path):
     assert [f["filename"] for f in card.dispatch("list", {})["files"]] == ["new.jpg", "middle.mp4", "old.jpg"]
 
 
+def test_list_uses_the_same_channel_mount_as_capture(tmp_path, monkeypatch):
+    monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "")
+    monkeypatch.setattr(vision_capture, "DATA_DIR", tmp_path)
+    folder = tmp_path / "images"
+    card = VisionCapture(CameraSources({}), folder=folder)
+    folder.mkdir()
+    (folder / "sample.jpg").write_bytes(CAMERA_FRAMES["head_rgb"])
+    listed = card.dispatch("list", {})["files"][0]
+    assert listed["channel_reply_path"] == "/work/resource/images/sample.jpg"
+
+
 def test_preview_and_capture_share_one_producer(camera_rig, tmp_path):
     cameras, workers = camera_rig
     card = VisionCapture(cameras, folder=tmp_path)
@@ -298,7 +309,7 @@ def test_stop_preserves_pending_encoder_state(tmp_path):
     card._sessions["head_rgb"] = PendingSession()
     card._instances.add("card")
     result = card.dispatch("stop", {"instance_id": "card"})
-    assert result["state"] == "stopping"
+    assert result["state"] == "idle" and result["completion_pending"]
 
 
 def test_stalled_camera_does_not_encode_the_cached_frame_repeatedly(record_once, tmp_path):
