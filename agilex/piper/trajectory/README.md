@@ -26,3 +26,11 @@
 控制器以 MOVE_L 依次执行 80 段，每段至少 125 ms。若到位较慢，总时长会超过
 10 秒。单段超过 1 秒、反馈过期或控制器报错时停止继续下发轨迹。
 不做画布占用、环境建模或整条轨迹的可达性预检。运行前确认起点周围的路径可达且无障碍。
+
+发生 `trajectory_tracking_timeout` 时，先保存同一 task_id 的 `execution_status`。
+points_sent 是已发送的目标数。tracking 在保持指令前记录目标和实测位姿、关节角、
+控制器运动状态、位置与姿态误差。last_pending 是最后一次未超时采样中未满足的条件，
+pending_at_timeout 是超时采样时的条件。若后者为空，可能是反馈到达过晚或轮询延迟。
+hold_submitted 仅表示保持指令已下发。hold_confirmed 需要新的反馈连续至少 0.5 秒
+显示控制器空闲、关节变化不超过 0.1°、末端在保持目标容差内。即使确认保持，
+超时任务仍为 failed。stop_unconfirmed 时不要自动重试。

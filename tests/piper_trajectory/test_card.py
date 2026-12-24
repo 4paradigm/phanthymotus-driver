@@ -139,7 +139,8 @@ class TestEight(unittest.TestCase):
         self.arm.EndPoseCtrl.side_effect = cancel
         self.call('draw_eight')
         result = self.finish()
-        self.assertEqual(result['state'], 'stop_unconfirmed')
+        self.assertEqual(result['state'], 'cancelled')
+        self.assertTrue(result['hold_confirmed'])
         self.assertTrue(result['hold_submitted'])
         self.assertEqual(result['points_sent'], 1)
         self.assertEqual(self.arm.EndPoseCtrl.call_args.args, self.origin)
@@ -151,6 +152,42 @@ class TestEight(unittest.TestCase):
         result = self.finish()
         self.assertEqual(result['reason'], 'trajectory_tracking_timeout')
         self.assertEqual(result['points_sent'], 1)
+        self.assertEqual(result['state'], 'failed')
+        self.assertEqual(result['tracking']['pending_at_timeout'], ['position_error'])
+        self.assertTrue(result['hold_confirmed'])
+
+    def test_timeout_at_tenth_point_preserves_pre_hold_evidence(self):
+        def follow_nine(*raw):
+            if self.arm.EndPoseCtrl.call_count < 10:
+                self.raw = raw
+
+        self.arm.EndPoseCtrl.side_effect = follow_nine
+        with patch.object(card, 'DURATION', 0):
+            self.call('draw_eight')
+            result = self.finish()
+        self.assertEqual(result['points_sent'], 10)
+        self.assertEqual(self.arm.EndPoseCtrl.call_count, 11)  # 10 targets + one measured hold
+        self.assertEqual(self.arm.EndPoseCtrl.call_args.args, self.raw)
+        evidence = result['tracking']
+        self.assertEqual(evidence['point'], 10)
+        self.assertEqual(evidence['last_pending'], ['position_error'])
+        self.assertAlmostEqual(evidence['target_mm'][0], 350)
+        self.assertAlmostEqual(evidence['target_mm'][2], 333.033, places=3)
+        self.assertGreater(evidence['position_error_mm'], .5)
+        self.assertFalse(result['executed'])
+
+    def test_hold_without_stationary_feedback_is_unconfirmed(self):
+        def cancel(*raw):
+            self.call('cancel_execution')
+            self.arm.GetArmStatus.side_effect = lambda: NS(
+                time_stamp=time.time(), arm_status=NS(motion_status=1))
+
+        self.arm.EndPoseCtrl.side_effect = cancel
+        self.call('draw_eight')
+        result = self.finish()
+        self.assertEqual(result['state'], 'stop_unconfirmed')
+        self.assertTrue(result['hold_submitted'])
+        self.assertFalse(result['hold_confirmed'])
 
     def test_registration(self):
         with patch.dict(sys.modules, {'fcntl': Mock()} if sys.platform == 'win32' else {}):

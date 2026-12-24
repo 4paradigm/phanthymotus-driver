@@ -26,6 +26,34 @@ def targets(origin):
         yield origin if i in (SEGMENTS // 2, SEGMENTS) else replace(origin, position_mm=point)
 
 
+def hold_confirmed(driver, target, sent):
+    """Read only. Require advancing feedback for a full stable half second."""
+    deadline = time.monotonic() + 1.5
+    baseline = None
+    previous = sent
+    while time.monotonic() < deadline:
+        state = checked_state(driver, ready=True)
+        status = _status(driver)
+        pose = end_pose(driver)
+        stamp = min(state.feedback_time, status.time_stamp, pose.feedback_time)
+        if (int(status.arm_status.motion_status) != 0
+                or math.dist(pose.position_mm, target.position_mm) > .5
+                or orientation_error(pose.orientation_deg, target.orientation_deg) > 1):
+            baseline = None
+        elif stamp > previous:
+            if baseline is None:
+                baseline = state.joints_deg
+                since = time.monotonic()
+                first_stamp = stamp
+            elif max(abs(a-b) for a, b in zip(state.joints_deg, baseline)) > .1:
+                baseline = None
+            elif stamp - first_stamp >= .5 and time.monotonic() - since >= .5:
+                return True
+        previous = max(previous, stamp)
+        time.sleep(.05)
+    return False
+
+
 class Card:
     def __init__(self, runtime):
         self.runtime = runtime
@@ -129,7 +157,9 @@ class Card:
                            confirmed_mode=ready.control_mode)
         except Exception as exc:
             outcome = dict(state='failed', reason=str(exc), executed=False)
-            if self.result.get('motion_output'):
+            with self.lock:
+                unconfirmed = self.result.get('motion_output') and not self.result.get('hold_confirmed')
+            if unconfirmed:
                 outcome['state'] = 'stop_unconfirmed'
             elif str(exc) == 'trajectory_cancelled':
                 outcome['state'] = 'cancelled'
@@ -153,6 +183,7 @@ class Card:
                 sent = time.time()
                 with self.lock:
                     self.result['points_sent'] = i
+                last_errors = []
                 # A slow move extends the schedule. Never replay missed points in a burst.
                 while True:
                     self._check()
@@ -160,24 +191,46 @@ class Card:
                     status = _status(driver)
                     pose = end_pose(driver)
                     elapsed = time.monotonic() - started
+                    position_error = math.dist(pose.position_mm, target.position_mm)
+                    angle_error = orientation_error(pose.orientation_deg, target.orientation_deg)
+                    motion = int(status.arm_status.motion_status)
+                    stamps = dict(joint=state.feedback_time, status=status.time_stamp, pose=pose.feedback_time)
+                    errors = [key + '_not_updated' for key, stamp in stamps.items() if stamp <= sent]
+                    if motion != 0:
+                        errors.append('controller_moving')
+                    if not position_error <= .5:
+                        errors.append('position_error')
+                    if not angle_error <= 1:
+                        errors.append('orientation_error')
                     if elapsed > 1:
+                        with self.lock:
+                            self.result['tracking'] = dict(
+                                point=i, elapsed_ms=round(elapsed*1000), last_pending=last_errors,
+                                pending_at_timeout=errors, motion_status=motion,
+                                position_error_mm=round(position_error, 4),
+                                orientation_error_deg=round(angle_error, 4),
+                                target_mm=target.position_mm, actual_mm=pose.position_mm,
+                                target_deg=target.orientation_deg, actual_deg=pose.orientation_deg,
+                                joints_deg=state.joints_deg)
                         raise RuntimeError('trajectory_tracking_timeout')
-                    if (elapsed >= DURATION / SEGMENTS
-                            and min(state.feedback_time, status.time_stamp, pose.feedback_time) > sent
-                            and int(status.arm_status.motion_status) == 0
-                            and math.dist(pose.position_mm, target.position_mm) <= .5
-                            and orientation_error(pose.orientation_deg, target.orientation_deg) <= 1):
+                    if elapsed >= DURATION / SEGMENTS and not errors:
                         break
+                    last_errors = errors
                     self.cancel.wait(min(.01, max(.002, DURATION / SEGMENTS - elapsed)))
             self._check()
         except Exception:
             if attempted:
+                submitted = False
+                confirmed = False
                 try:
-                    send_target(driver, end_pose(driver), SPEED_PERCENT, 'pose',
+                    hold = end_pose(driver)
+                    send_target(driver, hold, SPEED_PERCENT, 'pose',
                                 self.runtime.require_motion_permission, hold=True)
+                    submitted = True
+                    confirmed = hold_confirmed(driver, hold, time.time())
+                except Exception as exc:
                     with self.lock:
-                        self.result['hold_submitted'] = True
-                except Exception:
-                    with self.lock:
-                        self.result['hold_submitted'] = False
+                        self.result['hold_error'] = str(exc)
+                with self.lock:
+                    self.result.update(hold_submitted=submitted, hold_confirmed=confirmed)
             raise
