@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import shlex
 import shutil
 import subprocess
@@ -66,13 +67,34 @@ _LEFT_LOWER_RAD = np.array([-3.1416, -0.2618, -3.6652, -2.6180, -1.7453, -0.7854
 _LEFT_UPPER_RAD = np.array([2.6005, 3.1940, 1.4835, 0.2618, 1.3963, 0.7854, 1.5708])
 
 
-class _LeftArmChain:
-    def __init__(self) -> None:
-        self.skew = np.cross(_LEFT_AXES[:, None, :], np.eye(3)).transpose(0, 2, 1)
+class _ArmChain:
+    """Self-contained dual-arm FK matching LimX TRON2 URDF & SDK 3.6.1 limits."""
+
+    def __init__(self, arm: str = "left") -> None:
+        sign = 1.0 if arm == "left" else -1.0
+        self.origins = _LEFT_ORIGINS * np.array([1.0, sign, 1.0])
+        self.axes = np.array(
+            [
+                [0.0, 0.9961947268929313, -0.0871554135479712 * sign],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ]
+        )
+        self.skew = np.cross(self.axes[:, None, :], np.eye(3)).transpose(0, 2, 1)
         self.skew2 = self.skew @ self.skew
+        if arm == "left":
+            self.lower = _LEFT_LOWER_RAD
+            self.upper = _LEFT_UPPER_RAD
+        else:
+            self.lower = np.array([-3.1416, -3.1940, -1.4835, -2.6180, -1.3963, -0.7854, -1.5708])
+            self.upper = np.array([2.6005, 0.2618, 3.6652, 0.2618, 1.7453, 0.7854, 1.5708])
 
     def margin(self, q: np.ndarray) -> float:
-        return math.degrees(float(np.min(np.minimum(q - _LEFT_LOWER_RAD, _LEFT_UPPER_RAD - q))))
+        return math.degrees(float(np.min(np.minimum(q - self.lower, self.upper - q))))
 
     def forward(self, q: np.ndarray):
         theta = q[:, None, None]
@@ -81,9 +103,14 @@ class _LeftArmChain:
         frames[0] = np.eye(3)
         for i in range(7):
             frames[i + 1] = frames[i] @ local[i]
-        origins = np.cumsum(np.einsum("ijk,ik->ij", frames[:-1], _LEFT_ORIGINS), axis=0)
+        origins = np.cumsum(np.einsum("ijk,ik->ij", frames[:-1], self.origins), axis=0)
         tip = origins[-1] + frames[-1] @ _LEFT_TCP
         return tip, frames[-1]
+
+
+class _LeftArmChain(_ArmChain):
+    def __init__(self) -> None:
+        super().__init__("left")
 
 
 def low_point(number: int):
@@ -249,8 +276,9 @@ require(len(list(root.glob("record-*.zip"))) == len(rows), "有未索引录包")
 last_xy = None
 if rows:
     with zipfile.ZipFile(root / rows[-1]["filename"]) as z:
-        pick = json.loads(z.read("manifest.json"))["motion"]["pick_tcp_mm"]
-        last_xy = [pick[0] + 19.03, pick[1] - 8.88]
+        mot = json.loads(z.read("manifest.json"))["motion"]
+        pick = mot["pick_tcp_mm"]
+        last_xy = mot.get("source_xy_mm") or [pick[0] + 19.03, pick[1] - 8.88]
 print(json.dumps(dict(count=len(rows), tasks=list({{r["task"] for r in rows}}),
                       files=[r["filename"] for r in rows], last_xy=last_xy, free=shutil.disk_usage(root).free)))
 """
@@ -262,9 +290,9 @@ print(json.dumps(dict(count=len(rows), tasks=list({{r["task"] for r in rows}}),
             last_xy = None
             if rows:
                 with zipfile.ZipFile(self.output_dir / rows[-1]["filename"]) as z:
-                    pick = json.loads(z.read("manifest.json"))["motion"]["pick_tcp_mm"]
-                    # Invert the left-side grasp offset in upright planning.
-                    last_xy = [pick[0] + 19.03, pick[1] - 8.88]
+                    mot = json.loads(z.read("manifest.json"))["motion"]
+                    pick = mot["pick_tcp_mm"]
+                    last_xy = mot.get("source_xy_mm") or [pick[0] + 19.03, pick[1] - 8.88]
             stats = dict(
                 count=len(rows),
                 tasks=list({r["task"] for r in rows}),
@@ -541,6 +569,407 @@ class Station:
         return self.bottle()["level"]
 
 
+def check_arm_home_path(arm: str, start, target, obstacles_xy):
+    """Verify joint interpolation from side-park to default home avoids all bottles and limits."""
+    chain = _ArmChain(arm)
+    sign = 1.0 if arm == "left" else -1.0
+    pads = np.array(
+        [
+            [x, y, z]
+            for x in (-27, 0, 27)
+            for y in (-55, -28, 0, 28, 55)
+            for z in (-60, -10, 60)
+        ]
+    )
+    for q in np.deg2rad(np.linspace(start, target, 81)):
+        tcp, rot = chain.forward(q)
+        points = tcp + pads @ rot.T
+        require(
+            chain.margin(q) >= 4
+            and points[:, 2].min() > -385
+            and points[:, 0].max() < 598
+            and (sign * points[:, 1]).min() > 30,
+            f"{arm} 空爪回默认路径靠近台面或关节极限",
+        )
+        for xy in obstacles_xy:
+            require(
+                float(np.min(np.linalg.norm(points[:, :2] - xy, axis=1))) > 55,
+                f"{arm} 空爪回默认路径靠近水瓶 {xy}",
+            )
+
+
+def varied_lower_targets(
+    arm: str,
+    count: int,
+    round_idx: int,
+    rng: random.Random,
+    *,
+    existing_xy: list[tuple[float, float]] | None = None,
+) -> list[tuple[float, float]]:
+    """Generate varied, collision-free lower-shelf return coordinates (>= 76 mm apart) across rounds."""
+    occupied = list(existing_xy or ())
+    if arm == "left":
+        base_ys = [252.0, 176.0, 100.0, 24.0] if count >= 4 else [252.0, 172.0, 92.0]
+        y_lo, y_hi = 20.0, 256.0
+    else:
+        tight_center = any(0.0 <= ey < 52.0 for _, ey in occupied)
+        if count >= 4:
+            base_ys = [-52.0, -126.0, -200.0, -274.0] if tight_center else [-38.0, -116.0, -194.0, -270.0]
+        else:
+            base_ys = [-55.0, -145.0, -235.0]
+        y_lo, y_hi = -276.0, -32.0
+    # Alternate depth profiles across rounds: deep under overhang (still Tier-1 deep-wrap reachable),
+    # mid-overhang, lip edge, and staggered.
+    depth_profiles = [
+        (630.0, 646.0),
+        (606.0, 632.0),
+        (620.0, 644.0),
+        (595.0, 622.0),
+    ]
+    x_lo, x_hi = depth_profiles[round_idx % len(depth_profiles)]
+    chosen: list[tuple[float, float]] = []
+    for i in range(min(count, len(base_ys))):
+        by = base_ys[i]
+        tx, ty = round(rng.uniform(x_lo, x_hi), 1), by
+        for _ in range(40):
+            cand_y = round(max(y_lo, min(y_hi, by + rng.uniform(-5.0, 5.0))), 1)
+            cand_x = round(rng.uniform(x_lo, x_hi), 1)
+            if all(math.dist((cand_x, cand_y), c) >= 72.0 for c in chosen + occupied):
+                tx, ty = cand_x, cand_y
+                break
+        chosen.append((tx, ty))
+    return chosen
+
+
+def collect_multi_bottle(
+    target: int,
+    profile: str,
+    *,
+    base_url: str = DEFAULT_BASE_URL,
+    output_dir: Path = export_episode.OUTPUT,
+    source_dir: str = export_episode.SOURCE,
+    container: str = export_episode.CONTAINER,
+    ssh_host: str | None = None,
+    return_after: bool = True,
+    seed: int | None = None,
+) -> None:
+    """Multi-bottle random-selection RUA batch collector with full-round upper->lower restoration."""
+    rng = random.Random(seed)
+    exporter = Exporter(
+        output_dir=output_dir,
+        source_dir=source_dir,
+        container=container,
+        ssh_host=ssh_host,
+    )
+    s = Station(base_url=base_url, exporter=exporter)
+    stats = exporter.progress()
+    count = stats["count"]
+    require(count <= target <= 200, "目标条数或已录条数异常")
+    print(
+        f"[multi] 导出目录已有 {count}/{target} 条，可用 {stats['free'] / 2**30:.1f} GiB",
+        flush=True,
+    )
+    require(stats["free"] > 5 * 2**30, "磁盘可用空间不足 5 GiB")
+
+    def idle_any():
+        a = s.get("agent/status")
+        require(
+            a.get("can_control", True) and not a["active"] and not a["transfer_guard"] and not a["pending"],
+            f"控制权或执行锁异常: {a}",
+        )
+        st = s.get("robot/state?fresh=true")
+        require(
+            st["motion_readiness"]["ready"]
+            and not st["motion"]["busy"]
+            and st["robot_status"]["collision_enable"]
+            and st["robot_status"]["collision_enable_valid"]
+            and max(map(abs, st["joints"]["dq"])) < 0.07
+            and abs(st["head"]["pitch_deg"] + 50) < 1
+            and abs(st["head"]["yaw_deg"]) < 1,
+            "控制器、头部或静止检查未通过",
+        )
+        return st
+
+    def scan_uprights():
+        for _ in range(3):
+            res = s.post("tools/inspect_tabletop/call", arguments={})["result"]["data"]
+            if "uprights" in res:
+                return res
+            time.sleep(0.5)
+        raise RuntimeError("桌面观测失败")
+
+    def home_arm(arm: str):
+        st = idle_any()
+        home_deg = DEFAULT_LEFT_ARM_DEG if arm == "left" else DEFAULT_RIGHT_ARM_DEG
+        q = st["joints"][arm + "_deg"]
+        opening = st["grippers"][arm]["opening_mm"]
+        if not near(q, home_deg):
+            require(opening >= 79, f"{arm} 爪未完全张开，禁止空爪回默认")
+            obs = scan_uprights()["uprights"]
+            obstacles = [o["top_mm"][:2] for o in obs]
+            check_arm_home_path(arm, q, home_deg, obstacles)
+            payload = {arm + "_deg": list(home_deg), "duration_s": 3.0, "wait": True}
+            r = s.post("robot/joints/move", **payload)
+            require(r["status"] == "completed" and r["settled"] and r["target_reached"], f"{arm} 复位未到位")
+            time.sleep(0.3)
+        st = idle_any()
+        require(near(st["joints"][arm + "_deg"], home_deg), f"{arm} 未归位")
+        if st["grippers"][arm]["opening_mm"] >= 4:
+            r = s.post("robot/gripper/set", side=arm, opening_mm=0, speed=60)
+            require(r["status"] == "completed" and r["settled"], f"{arm} 闭爪未停稳")
+            time.sleep(0.25)
+
+    def home_both():
+        home_arm("left")
+        home_arm("right")
+        st = idle_any()
+        require(
+            near(st["joints"]["left_deg"], DEFAULT_LEFT_ARM_DEG)
+            and near(st["joints"]["right_deg"], DEFAULT_RIGHT_ARM_DEG)
+            and st["grippers"]["left"]["opening_mm"] < 4
+            and st["grippers"]["right"]["opening_mm"] < 4,
+            "双臂未完全恢复默认位和闭爪",
+        )
+
+    def run_rua_transfer(dest: str, bottle: dict, number: int, *, low_xy=None) -> tuple[str, dict]:
+        before = s.get("recorder/status")
+        if dest == "upper":
+            require(
+                before["auto"] == {"enabled": True, "task": DEFAULT_TASK}
+                and before["auto_state"] == "armed"
+                and before["state"] == "idle",
+                "自动采集未就绪",
+            )
+        b_idx = bottle["index"]
+        bu, bv = bottle["top_uv"]
+        if dest == "upper":
+            prompt = (
+                f"{DEFAULT_TASK}当前台面有多瓶水，请通过 inspect_tabletop(destination='upper', u={bu:.3f}, v={bv:.3f}) "
+                f"预演并搬运该位置的低台水瓶（参考标注 #{b_idx}）。核对无误后调用 transfer_upright，只执行一次搬运。"
+                f"若有倾倒风险不要松爪，若中断即停止并报告。"
+            )
+        else:
+            lx, ly = low_xy
+            prompt = (
+                f"将高台上位于 u={bu:.3f}, v={bv:.3f}（参考标注 #{b_idx}）的矿泉水瓶直立放回下方低台，放稳后松爪并撤离。"
+                f"请使用 inspect_tabletop(destination='lower', u={bu:.3f}, v={bv:.3f}, low_x_mm={lx}, low_y_mm={ly}) "
+                f"预演并按该落点调用 transfer_upright，只执行一次搬运。预演不通过或有倾倒风险即停止并报告。"
+            )
+        cid = s.post("agent/conversations", title=f"多瓶递水 {number:03d} · {dest} #{b_idx}")["id"]
+        print(
+            f"{time.strftime('%H:%M:%S')} #{number:03d} {dest:5s} bottle=#{b_idx} "
+            f"xy={bottle['top_mm'][:2]} cid={cid}",
+            flush=True,
+        )
+        s.post(
+            f"agent/conversations/{cid}/messages",
+            mode="confirm",
+            profile_id=profile,
+            tool_names=["inspect_tabletop", "transfer_upright"],
+            instruction=prompt,
+        )
+        deadline = time.monotonic() + 240
+        approved = False
+        while True:
+            time.sleep(0.8)
+            a = s.get("agent/status")
+            require(a["active"] in (None, cid) and time.monotonic() < deadline, f"等待执行超时或异常 {cid}")
+            if a["pending"]:
+                req = a["pending"]
+                args = req.get("input") or {}
+                ok = (
+                    not approved
+                    and not a["transfer_guard"]
+                    and req["name"] == "transfer_upright"
+                    and not args.get("align_only")
+                    and bool(args.get("plan_id"))
+                )
+                if ok:
+                    hist = s.get("agent/conversations/" + cid)
+                    matched_plan = False
+                    for row in hist["messages"]:
+                        for blk in row["blocks"]:
+                            if blk["type"] == "tool_result" and blk["tool_name"] == "inspect_tabletop" and not blk.get("is_error"):
+                                d = blk["result"].get("data", {})
+                                if d.get("plan_id") == args["plan_id"]:
+                                    p = d["plan"]
+                                    matched_plan = (
+                                        d.get("destination") == dest
+                                        and d["source"]["level"] != dest
+                                        and p["ik"]["ok"]
+                                        and math.dist(d["source"]["top_mm"][:2], bottle["top_mm"][:2]) < 22.0
+                                        and (low_xy is None or near(p["landing_mm"][:2], low_xy, 1.0))
+                                    )
+                    ok = matched_plan
+                s.post(f"agent/conversations/{cid}/confirm", approval_id=req["approval_id"], approved=ok)
+                if ok:
+                    approved = True
+            if not a["active"]:
+                break
+        conv = s.get("agent/conversations/" + cid)
+        calls = [
+            b
+            for m in conv["messages"]
+            for b in m["blocks"]
+            if b["type"] == "tool_result" and b["tool_name"] == "transfer_upright"
+        ]
+        if not calls:
+            return "no_call", {"cid": cid}
+        call = calls[-1]
+        res = call["result"]
+        data = res.get("data", {})
+        status = res.get("status", "unknown")
+        ver = (call.get("verification") or data.get("verification") or {}).get("status")
+        if status in ("empty_grasp", "unverified") and data.get("grasp") == "empty":
+            return status, data
+        require(
+            approved and status == "completed" and ver == "verified" and data.get("released") and data.get("grasp") == "empty",
+            f"搬运未验收 ({status}/{ver})，检查 {cid}",
+        )
+        after = s.get("recorder/status")
+        if dest == "lower":
+            require(not data.get("recording") and after["records_count"] == before["records_count"], "回程产生意外录包")
+            return "ok", data
+        rec = data.get("recording")
+        if (
+            rec
+            and rec["state"] == "invalid"
+            and rec.get("discarded") is True
+            and not rec["filename"]
+            and after["records_count"] == before["records_count"]
+        ):
+            raise InvalidSample(f"{cid} {rec.get('errors')}")
+        require(
+            rec and rec["state"] == "saved" and rec["validation_passed"] and after["records_count"] == before["records_count"] + 1,
+            f"录包未通过 {rec}",
+        )
+        exporter.export(rec["filename"], cid, number)
+        # Reclaim container staging copy immediately after durable fsync + SHA-256 export.
+        try:
+            s.c.delete(f"recorder/records/{rec['filename']}").raise_for_status()
+        except Exception as exc:
+            print(f"[multi] 警告：删除暂存录包 {rec['filename']} 失败: {exc}", flush=True)
+        return "ok", data
+
+    def restore_all_to_lower(round_idx: int, step_num: int):
+        obs = scan_uprights()["uprights"]
+        uppers = [o for o in obs if o["level"] == "upper"]
+        if not uppers:
+            return
+        print(f"[multi] 第 {round_idx} 轮恢复现场：将 {len(uppers)} 瓶高台水瓶放回低台（不录制）", flush=True)
+        for arm in ("left", "right"):
+            home_both()
+            snap = scan_uprights()["uprights"]
+            arm_uppers = [o for o in snap if o["level"] == "upper" and o["arm_hint"] == arm]
+            if not arm_uppers:
+                continue
+            existing_lowers = [tuple(o["top_mm"][:2]) for o in snap if o["level"] == "lower"]
+            targets = varied_lower_targets(
+                arm, len(arm_uppers), round_idx, rng, existing_xy=existing_lowers
+            )
+            # Place innermost bottles first (ascending |Y|) so the arm never reaches
+            # across already-placed lower-shelf neighbors.
+            remaining_targets = list(targets)
+            for _ in range(len(arm_uppers)):
+                cur_uppers = sorted(
+                    (o for o in scan_uprights()["uprights"] if o["level"] == "upper" and o["arm_hint"] == arm),
+                    key=lambda o: abs(o["top_mm"][1]),
+                )
+                if not cur_uppers or not remaining_targets:
+                    break
+                b = cur_uppers[0]
+                xy = min(remaining_targets, key=lambda p: abs(p[1] - b["top_mm"][1]))
+                remaining_targets.remove(xy)
+                for attempt in range(3):
+                    # Verify slot is feasible before prompting agent; fallback to slightly forward X if needed
+                    cand_xy = xy if attempt == 0 else (round(max(585.0, xy[0] - 18.0 * attempt), 1), xy[1])
+                    bu, bv = b["top_uv"]
+                    chk = s.post(
+                        "tools/inspect_tabletop/call",
+                        arguments={"destination": "lower", "u": bu, "v": bv, "low_x_mm": cand_xy[0], "low_y_mm": cand_xy[1]},
+                    )["result"]["data"]
+                    if not chk.get("plan_id"):
+                        print(f"[multi] 回程预检 {cand_xy} 不可行 ({chk.get('unavailable')})，尝试备选落点", flush=True)
+                        if attempt == 2:
+                            raise RuntimeError(f"回程落点全部不可行: {b} -> {xy}")
+                        continue
+                    st_code, _ = run_rua_transfer("lower", b, step_num, low_xy=cand_xy)
+                    if st_code == "ok":
+                        break
+                    home_arm(arm)
+                    if attempt == 2:
+                        raise RuntimeError(f"回程放回低台失败: {b}")
+                    cur_uppers = [o for o in scan_uprights()["uprights"] if o["level"] == "upper" and o["arm_hint"] == arm]
+                    if not cur_uppers:
+                        break
+                    b = min(cur_uppers, key=lambda o: math.dist(o["top_mm"][:2], b["top_mm"][:2]))
+            home_arm(arm)
+        home_both()
+
+    home_both()
+    require(s.get("recorder/status")["state"] == "idle", "已有录制任务")
+    s.post("recorder/auto", enabled=True, task=DEFAULT_TASK)
+    try:
+        number = count + 1
+        round_idx = 0
+        previous_xy = stats.get("last_xy")
+        consec_failures = 0
+        while number <= target:
+            disk_free = exporter.progress()["free"]
+            require(disk_free > 4_500_000_000, f"剩余空间不足 ({disk_free / 2**30:.2f} GiB)")
+            home_both()
+            obs = scan_uprights()["uprights"]
+            lowers = [o for o in obs if o["level"] == "lower"]
+            if not lowers:
+                round_idx += 1
+                restore_all_to_lower(round_idx, number)
+                continue
+            pool = [o for o in lowers if previous_xy is None or math.dist(o["top_mm"][:2], previous_xy) >= 25.0]
+            candidates = list(pool or lowers)
+            rng.shuffle(candidates)
+            chosen = None
+            for cand in candidates:
+                cu, cv = cand["top_uv"]
+                chk = s.post(
+                    "tools/inspect_tabletop/call",
+                    arguments={"destination": "upper", "u": cu, "v": cv},
+                )["result"]["data"]
+                if chk.get("plan_id"):
+                    chosen = cand
+                    break
+                print(
+                    f"[multi] 随机候选 #{cand['index']} ({cand['top_mm'][:2]}) 当前不可行"
+                    f" ({chk.get('unavailable')})，顺延下一随机瓶",
+                    flush=True,
+                )
+            require(chosen is not None, "当前低台所有剩余水瓶均无法通过上台预演，请检查现场")
+            try:
+                st_code, data = run_rua_transfer("upper", chosen, number)
+            except InvalidSample as exc:
+                print(f"[multi] 第 {number} 条采样不合格已丢弃，继续下一瓶: {exc}", flush=True)
+                s.post("recorder/auto", enabled=True, task=DEFAULT_TASK)
+                home_both()
+                previous_xy = chosen["top_mm"][:2]
+                continue
+            if st_code != "ok":
+                consec_failures += 1
+                print(f"[multi] 第 {number} 条未成功 ({st_code})，已安全退回，累计失败 {consec_failures}", flush=True)
+                home_both()
+                require(consec_failures < 3, "连续多次抓取失败，停止检查现场")
+                continue
+            consec_failures = 0
+            previous_xy = chosen["top_mm"][:2]
+            number += 1
+        if return_after:
+            round_idx += 1
+            restore_all_to_lower(round_idx, number)
+    finally:
+        a = s.get("agent/status")
+        if not a["active"] and s.get("recorder/status")["state"] == "idle":
+            s.post("recorder/auto", enabled=False, task=DEFAULT_TASK)
+    require(exporter.progress()["count"] == target, "最终计数异常")
+
+
 def collect(
     target: int,
     profile: str,
@@ -620,7 +1049,7 @@ def collect(
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", type=int, required=True, help="导出目录最终条数，最多 50")
+    parser.add_argument("--target", type=int, required=True, help="导出目录最终条数")
     parser.add_argument("--profile", required=True, help="已验证的 RUA 模型配置 ID")
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help=f"RUA 服务地址（默认 {DEFAULT_BASE_URL}）")
     parser.add_argument("--output-dir", type=Path, default=export_episode.OUTPUT, help="导出归档目录")
@@ -628,6 +1057,8 @@ def main(argv=None):
     parser.add_argument("--container", default=export_episode.CONTAINER, help="可选：Docker 容器名")
     parser.add_argument("--ssh-host", default=None, help="可选：远程宿主机 user@host；留空则本地导出")
     parser.add_argument("--return-after", action="store_true", help="最后一条保存后将水放回低台并回默认位")
+    parser.add_argument("--multi-bottle", action="store_true", help="多瓶随机抓取与整轮恢复模式（支持双臂悬檐）")
+    parser.add_argument("--seed", type=int, default=None, help="多瓶随机选瓶种子（可选）")
     parser.add_argument(
         "--first-xy",
         type=int,
@@ -637,17 +1068,30 @@ def main(argv=None):
     )
     parser.add_argument("--execute", action="store_true", required=True, help="实际运行双台递水工位")
     args = parser.parse_args(argv)
-    collect(
-        args.target,
-        args.profile,
-        base_url=args.base_url,
-        output_dir=args.output_dir,
-        source_dir=args.source_dir,
-        container=args.container,
-        ssh_host=args.ssh_host,
-        return_after=args.return_after,
-        first_xy=args.first_xy,
-    )
+    if args.multi_bottle:
+        collect_multi_bottle(
+            args.target,
+            args.profile,
+            base_url=args.base_url,
+            output_dir=args.output_dir,
+            source_dir=args.source_dir,
+            container=args.container,
+            ssh_host=args.ssh_host,
+            return_after=args.return_after,
+            seed=args.seed,
+        )
+    else:
+        collect(
+            args.target,
+            args.profile,
+            base_url=args.base_url,
+            output_dir=args.output_dir,
+            source_dir=args.source_dir,
+            container=args.container,
+            ssh_host=args.ssh_host,
+            return_after=args.return_after,
+            first_xy=args.first_xy,
+        )
 
 
 if __name__ == "__main__":

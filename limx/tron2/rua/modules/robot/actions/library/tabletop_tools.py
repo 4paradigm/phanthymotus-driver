@@ -22,11 +22,11 @@ class InspectTabletop(ToolModule):
     order = 1
     modifies_robot_state = False
     description = (
-        "只读。头图测量两层支撑面、直立瓶状物、落点和逆解。搬运时指定 destination=upper（去高台）"
-        "或 lower（回低台），可给瓶盖归一化 u,v 消歧。核对标注图后用 plan_id 调 transfer_upright。"
-        "任意相机也可用 u,v 查可见表面三维点，腕图仅返回彩色相机坐标，不能直接控制机械臂。"
+        "只读。头图测量两层弧形台面、全部直立水瓶（含悬檐下多瓶圆柱中心与相邻间隙）、自动落点与双臂逆解。"
+        "搬运时指定 destination=upper（去高台）或 lower（回低台）；多瓶时传 bottle_index（如 1..N）或瓶盖 u,v 消歧。"
+        "核对标注图后用 plan_id 调 transfer_upright。任意相机也可用 u,v 查可见表面三维点，腕图仅返回彩色相机坐标。"
     )
-    pipeline = "3 组配对深度 → 去噪与彩色重投影 → 工位配准 → 局部测量 / 平面与瓶顶 → 逆解预演"
+    pipeline = "3 组配对深度 → 弧形台面拟合与 RGB+圆柱多瓶检测 → 落点规划与双臂悬檐逆解预演"
     dependencies = ["robot.bridge.latest_pair", "algorithms.rgbd_scene", "algorithms.preview_ik"]
     unit_notes = "u,v 为 0–1 的 RGB 图像坐标，原点在左上。空间为 mm"
     input_schema = dict(
@@ -37,9 +37,11 @@ class InspectTabletop(ToolModule):
             "camera": dict(type="string", enum=["head", "left_wrist", "right_wrist"], description="默认 head"),
             "u": dict(type="number", minimum=0, maximum=1, description="目标在彩色图中的水平位置"),
             "v": dict(type="number", minimum=0, maximum=1, description="目标在彩色图中的垂直位置"),
+            "bottle_index": dict(type="integer", minimum=1, maximum=20, description="仅头图，按标注序号 #1..#N 选择水瓶"),
             "destination": dict(type="string", enum=["upper", "lower"], description="仅头图，选择目的层以预演搬运"),
-            "low_x_mm": dict(type="number", minimum=398, maximum=452, description="仅回低台时与 low_y_mm 同传，base_Link 前方坐标 mm"),
-            "low_y_mm": dict(type="number", minimum=-157, maximum=157, description="仅回低台时与 low_x_mm 同传，同侧横向坐标 mm"),
+            "target_y_mm": dict(type="number", minimum=-285, maximum=285, description="可选：仅上高台时指定高台横向落点 Y (mm)"),
+            "low_x_mm": dict(type="number", minimum=395, maximum=700, description="仅回低台时与 low_y_mm 同传，base_Link 前方坐标 mm"),
+            "low_y_mm": dict(type="number", minimum=-280, maximum=290, description="仅回低台时与 low_x_mm 同传，同侧横向坐标 mm"),
         },
     )
 
@@ -50,6 +52,8 @@ class InspectTabletop(ToolModule):
     async def execute(self, args, ctx):
         camera = args.get("camera", "head")
         destination = args.get("destination")
+        bottle_index = args.get("bottle_index")
+        target_y_mm = args.get("target_y_mm")
         low_xy = None
         if "low_x_mm" in args or "low_y_mm" in args:
             check(
@@ -57,8 +61,10 @@ class InspectTabletop(ToolModule):
                 "指定落点仅用于回低台，需同时给出 low_x_mm 与 low_y_mm",
             )
             low_xy = (args["low_x_mm"], args["low_y_mm"])
+        if target_y_mm is not None:
+            check(destination == "upper", "target_y_mm 仅用于上高台")
         check(("u" in args) == ("v" in args), "u、v 须成对提供")
-        check(camera == "head" or (not destination and "u" in args), "腕图仅可查点")
+        check(camera == "head" or (not destination and bottle_index is None and "u" in args), "腕图仅可查点")
         scene = await observe(ctx, camera)
         data = dict(
             frame="base_Link" if camera == "head" else camera + "_color_optical",
@@ -67,6 +73,7 @@ class InspectTabletop(ToolModule):
             note="可见表面估计，缺测不代表空闲",
         )
         marks = []
+        lines = []
         pixel = None
         if "u" in args:
             data["point"] = await asyncio.to_thread(scene.query, args["u"], args["v"])
@@ -75,19 +82,38 @@ class InspectTabletop(ToolModule):
         if camera == "head":
             try:
                 bench = await asyncio.to_thread(Bench.measure, scene)
+                uprights_info = []
+                for i, o in enumerate(bench.objects, 1):
+                    item = o.describe(scene)
+                    item["index"] = i
+                    item["arm_hint"] = "left" if o.top[1] >= 15.0 else "right"
+                    uprights_info.append(item)
                 data.update(
                     lower_z_mm=bench.lower,
                     upper_z_mm=bench.upper,
-                    uprights=[o.describe(scene) for o in bench.objects],
+                    lip_z_mm=bench.lip_z,
+                    lower_count=sum(1 for o in bench.objects if o.level == "lower"),
+                    upper_count=sum(1 for o in bench.objects if o.level == "upper"),
+                    uprights=uprights_info,
                 )
+                # Draw curved overhang lip polyline
+                lip_pts = [scene.pixel([bench.edge_at(yy), yy, bench.upper]) for yy in range(-280, 281, 40)]
+                lines.append((lip_pts, "#ffc34a", 2))
                 for level, xyz in (("low", [445, -90, bench.lower]), ("high", [690, -88, bench.upper])):
                     marks.append((f"{level} Z {xyz[2]:.0f}", scene.pixel(xyz), "#ffc34a"))
-                for i, o in enumerate(bench.objects):
-                    marks.append((f"#{i + 1} H {o.height:.0f}", scene.pixel(o.top), "cyan"))
+                for i, o in enumerate(bench.objects, 1):
+                    arm_ch = "L" if o.top[1] >= 15.0 else "R"
+                    tag = f"#{i}{arm_ch}"
+                    if o.neighbor_gap_mm is not None and o.neighbor_gap_mm < 22:
+                        tag += "!"
+                    color = "cyan" if o.level == "lower" else "#7cf5ff"
+                    marks.append((tag, scene.pixel(o.top), color))
                 if destination:
-                    source = bench.select(scene, destination, pixel)
+                    source = bench.select(scene, destination, pixel, bottle_index=bottle_index)
                     state = await ctx.robot.get_state(fresh=True)
-                    proposal = await observed_plan(ctx, scene, bench, source, state, low_xy)
+                    proposal = await observed_plan(
+                        ctx, scene, bench, source, state, low_xy, target_y_mm=target_y_mm
+                    )
                     token = secrets.token_hex(6)
                     self.plans[token] = proposal
                     if len(self.plans) > 32:
@@ -98,10 +124,15 @@ class InspectTabletop(ToolModule):
                         destination=destination,
                         plan=proposal.describe(),
                     )
+                    marks.append(("pick", scene.pixel(source.top), "#00ff66"))
                     marks.append(("place", scene.pixel(proposal.target), "lime"))
             except ToolError as exc:
                 data["unavailable"] = str(exc)
-        return dict(status="completed", data=data, _tool_images=[scene.overlay(marks)])
+        try:
+            overlay = scene.overlay(marks, lines=lines) if lines else scene.overlay(marks)
+        except TypeError:
+            overlay = scene.overlay(marks)
+        return dict(status="completed", data=data, _tool_images=[overlay])
 
 
 class TransferUpright(ToolModule):
@@ -111,11 +142,11 @@ class TransferUpright(ToolModule):
     category = "rgbd"
     order = 2
     description = (
-        "真实动作。仅用于本工位密封直立瓶（约 60–68 mm 宽、205–245 mm 高）。"
-        "使用 inspect_tabletop 返回的单次 plan_id，复测后侧夹至最窄、试抬、搬运，检查支撑和瓶顶稳定后分段松开并撤离复查。"
-        "默认完整执行。仅需调试预抓时传 align_only=true。若中断须核对 phase、grasp 和最新图，禁止盲目续动。"
+        "真实动作。支持低台/悬檐下多瓶与高台双向直立搬运（自动选左/右臂、自适应邻瓶间隙张爪、纯 X 水平拉出悬檐后再抬升越台）。"
+        "使用 inspect_tabletop 返回的单次 plan_id，复测后侧夹至 0 mm、试抬、拉出、越台、落稳检查后分段松开并撤离复查。"
+        "默认完整执行。若中断须核对 phase、grasp 和最新图，禁止盲目续动。"
     )
-    pipeline = "复测 → 水平侧抓 → 夹持开度与随动 → 越台 → 落稳检查 → 分段松爪 → 退出 → 双帧复测"
+    pipeline = "复测 → 自适应张爪与纯 X 侧插 → 闭爪至 0 mm → 试抬与纯 X 拉出悬檐 → 越台 → 落稳检查与分段松爪 → 撤离复测"
     dependencies = ["inspect_tabletop", "robot_control.move_eef_pose", "robot_control.set_gripper"]
     input_schema = dict(
         type="object",

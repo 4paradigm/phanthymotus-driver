@@ -1454,3 +1454,87 @@ async def test_upright_empty_grasp_and_isolated_return(monkeypatch) -> None:
     assert not upright.isolated_return(hits, hits, obj, None)
     assert not upright.isolated_return(hits, hits + [0, 50, 0], obj, TEST_HEAD_T)
     assert not upright.isolated_return(hits, hits, upright.Upright("lower", obj.top, obj.floor), TEST_HEAD_T)
+
+
+def test_curved_overhang_multi_bottle_slots_and_dual_arm_planning() -> None:
+    """Verify curved overhang polynomial fit, non-fragmenting upper slots, and dual-arm planning."""
+    station = _make_station_config()
+    # Build synthetic curved overhang upper counter + flat lower counter
+    low = _surface(315, 555, -427.0)
+    y_grid, x_rel = np.mgrid[-290:291:4, 0:180:4]
+    edge_curve = 607.0 - 0.0002 * (y_grid ** 2)
+    up = np.column_stack(((edge_curve + x_rel).ravel(), y_grid.ravel(), np.full(y_grid.size, -144.0)))
+    xyz = np.vstack((low, up))
+
+    # 6 standing bottles (4 left, 2 right) under curved overhang, including tight pair #2/#3
+    objs = [
+        upright.Upright("lower", np.array([644.0, 268.0, -252.0]), -427.0, cap_clipped=True, neighbor_gap_mm=30.0),
+        upright.Upright("lower", np.array([665.0, 185.0, -258.0]), -427.0, cap_clipped=True, neighbor_gap_mm=3.0),
+        upright.Upright("lower", np.array([664.0, 124.0, -254.0]), -427.0, cap_clipped=True, neighbor_gap_mm=3.0),
+        upright.Upright("lower", np.array([680.0, 48.0, -265.0]), -427.0, cap_clipped=True, neighbor_gap_mm=18.0),
+        upright.Upright("lower", np.array([682.0, -37.0, -264.0]), -427.0, cap_clipped=True, neighbor_gap_mm=27.0),
+        upright.Upright("lower", np.array([680.0, -145.0, -259.0]), -427.0, cap_clipped=True, neighbor_gap_mm=50.0),
+    ]
+    bench = upright.Bench(
+        lower=-427.0,
+        upper=-144.0,
+        objects=objs,
+        edge_poly=(-0.0002, 0.0, 607.0),
+        lip_z=-170.0,
+    )
+    assert abs(bench.edge_at(0.0) - 607.0) < 0.1
+    assert bench.edge_at(260.0) < bench.edge_at(0.0) - 10.0
+
+    scene = SimpleNamespace(stamp=1, xyz=xyz, station=station, head_r=station.head_r, head_t=station.head_t)
+    state = dict(
+        connected=True,
+        serial=TEST_ROBOT_SERIAL,
+        motion={"busy": False},
+        head=dict(pitch_deg=-50.0, yaw_deg=0.0),
+        motion_readiness={"ready": True},
+        robot_status=dict(collision_enable=True, collision_enable_valid=True),
+        joints=dict(dq=[0.0] * 14, left_deg=DEFAULT_LEFT_ARM_DEG, right_deg=DEFAULT_RIGHT_ARM_DEG),
+        grippers=dict(left=dict(opening_mm=0.0), right=dict(opening_mm=0.0)),
+        eef=dict(
+            left=dict(position_mm=[473.0, 378.0, -275.0], quaternion_xyzw=[-0.015, -0.565, -0.497, 0.659]),
+            right=dict(position_mm=[473.0, -378.0, -275.0], quaternion_xyzw=[0.015, -0.565, 0.497, 0.659]),
+        ),
+    )
+    # Plan all 6 bottles and verify dual-arm routing, adaptive jaw opening, and zero-crab-walk heading
+    for idx, obj in enumerate(objs):
+        p = upright.plan(scene, bench, obj, state)
+        assert p.overhang is True and p.ik["ok"] is True
+        expected_arm = "left" if idx < 4 else "right"
+        assert p.arm == expected_arm
+        if obj.neighbor_gap_mm is not None and obj.neighbor_gap_mm < 15.0:
+            assert p.open_mm == 65.0
+        elif obj.neighbor_gap_mm is not None and obj.neighbor_gap_mm < 25.0:
+            assert p.open_mm == 70.0
+        # Verify Tier-2 neck fallback activates on deep center reach, Tier-1 deep wrap on normal reach
+        if idx in (3, 4):
+            assert p.grip_height_mm == 150.0 and p.back_mm >= 34.0
+        else:
+            assert p.grip_height_mm == 122.0 and p.back_mm <= 31.0
+
+    # Verify all 8 symmetric upper slots (4 left + 4 right) fill cleanly without fragmentation
+    # regardless of pick order.
+    up_bench = upright.Bench(
+        lower=-427.0,
+        upper=-144.0,
+        objects=[],
+        edge_poly=(-0.0002, 0.0, 607.0),
+        lip_z=-170.0,
+    )
+    placed_upper = []
+    for y_src in (100.0, -120.0, 250.0, -40.0, 25.0, -210.0, 180.0, -160.0):
+        probe_obj = upright.Upright("lower", np.array([640.0, y_src, -250.0]), -427.0)
+        up_bench.objects = list(placed_upper) + [probe_obj]
+        target, _ = up_bench.landing(xyz, probe_obj)
+        for prev in placed_upper:
+            assert math.dist(target[:2], prev.top[:2]) >= 75.0
+        placed_upper.append(upright.Upright("upper", np.array([target[0], target[1], 35.0]), -144.0))
+    assert len(placed_upper) == 8
+
+    # Verify symmetric RIGHT_PARK_DEG transition check
+    assert park_transition(upright.PARK_DEG["right"], arm="right") is False
+    assert park_transition(DEFAULT_RIGHT_ARM_DEG, arm="right") is None

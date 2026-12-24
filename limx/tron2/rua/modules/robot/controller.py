@@ -137,13 +137,17 @@ def _mean_pose(poses: Sequence[Sequence[float]]) -> List[float]:
     return [*mean_xyz, *q_norm]
 
 
-def _pose_window_settled(window: Deque[Tuple[float, List[float]]]) -> bool:
+def _pose_window_settled(
+    window: Deque[Tuple[float, List[float]]],
+    min_window_s: float = SETTLE_WINDOW_S,
+) -> bool:
     """True only when both total excursion and early-vs-late drift stay below strict thresholds."""
-    if len(window) < 4:
+    min_samples = 3 if min_window_s < 0.30 else 4
+    if len(window) < min_samples:
         return False
     first_t, first_pose = window[0]
     span = window[-1][0] - first_t
-    if span < SETTLE_WINDOW_S:
+    if span < min_window_s:
         return False
     if any(not _pose_near(p, first_pose, SETTLE_POS_EXCURSION_M, SETTLE_ANG_EXCURSION_RAD) for _, p in window):
         return False
@@ -1105,9 +1109,11 @@ class RobotController:
         *,
         check_peer_drift: bool = True,
         stabilize_after: bool = True,
+        settle_window_s: Optional[float] = None,
     ) -> Tuple[List[float], bool, bool, Optional[str]]:
         """Wait until BOTH Cartesian TCP window (excursion + drift) AND 7-axis joint velocity `dq` are at rest."""
         window: Deque[Tuple[float, List[float]]] = deque()
+        target_window_s = SETTLE_WINDOW_S if settle_window_s is None else max(0.12, float(settle_window_s))
         started = time.monotonic()
         deadline = started + SETTLE_TIMEOUT_S
         latest_arm = start_arm
@@ -1130,12 +1136,12 @@ class RobotController:
                     peer_drift_count = 0
 
             window.append((now, latest_arm))
-            while len(window) > 1 and window[1][0] <= now - SETTLE_WINDOW_S:
+            while len(window) > 1 and window[1][0] <= now - target_window_s:
                 window.popleft()
 
             arm_dq = (joints.get("dq") or [0.0] * 14)[arm_slice]
             joints_still = all(abs(v) <= SETTLE_JOINT_VEL_TOL for v in arm_dq)
-            if joints_still and _pose_window_settled(window):
+            if joints_still and _pose_window_settled(window, target_window_s):
                 trace = active_trace.get()
                 if trace is not None:
                     trace.settled(window[0][0])
@@ -1167,6 +1173,7 @@ class RobotController:
         *,
         stabilize_after: bool = True,
         payload_sag_mm: float = 0.0,
+        settle_window_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         peer = "right" if arm == "left" else "left"
         start_arm = start_poses[arm]
@@ -1325,6 +1332,7 @@ class RobotController:
             else:
                 self._set_motion_phase("settling", "tron2_rua_movep_ik")
                 need_stabilize = bool(stabilize_after) or bool(segment_error) or stalled_out or bool(peer_error)
+                eff_window = None if (segment_error or stalled_out or peer_error) else settle_window_s
                 final_pose, reached, settled, settle_peer_err = await self._wait_eef_settled(
                     arm,
                     peer,
@@ -1334,6 +1342,7 @@ class RobotController:
                     cancel_event,
                     check_peer_drift=(peer_error is None),
                     stabilize_after=need_stabilize,
+                    settle_window_s=eff_window,
                 )
                 if settle_peer_err and peer_error is None:
                     peer_error = settle_peer_err
@@ -1469,6 +1478,7 @@ class RobotController:
         clip_to_workspace: bool = False,
         stabilize_after: bool = True,
         payload_sag_mm: float = 0.0,
+        settle_window_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Move the measured TCP to the goal. Optional in-process sag estimate is in mm at X=500 mm."""
         if arm not in ("left", "right"):
@@ -1523,6 +1533,7 @@ class RobotController:
                 cancel_event,
                 stabilize_after=stabilize_after,
                 payload_sag_mm=payload_sag_mm,
+                settle_window_s=settle_window_s,
             )
 
         return await self._run_exclusive(

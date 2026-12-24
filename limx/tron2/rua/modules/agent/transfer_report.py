@@ -224,11 +224,14 @@ def report(details):
         )
     locations = []
     for a in attempts:
-        if a.outcome != "verified" or len(a.data.get("after") or []) != 1:
+        placed = a.data.get("placed")
+        if placed is None and len(a.data.get("after") or []) == 1:
+            placed = a.data["after"][0]
+        if a.outcome != "verified" or not placed:
             continue
         try:
             target = a.data["plan"]["landing_mm"]
-            top = a.data["after"][0]["top_mm"]
+            top = placed["top_mm"]
             first = a.data["released_top"]
             if any(len(point) != 3 for point in (target, top, first)):
                 continue

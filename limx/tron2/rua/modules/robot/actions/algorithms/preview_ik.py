@@ -155,27 +155,33 @@ def preview(arm, joints_deg, waypoints):
     return result() if steps else result("empty_path")
 
 
-# Measured empty left arm, TCP (470, 280, -178), away from both supports.
+# Measured empty side-park joints, TCP (470, ±280, -178), away from both supports.
 # Keep the redundant elbow on the same branch over repeated return trips.
 LEFT_PARK_DEG = (-22.08, 58.83, -42.55, -96.45, 58.62, -11.25, .25)
+RIGHT_PARK_DEG = (-22.08, -58.83, 42.55, -96.45, -58.62, -11.25, -.25)
+PARK_DEG = {"left": LEFT_PARK_DEG, "right": RIGHT_PARK_DEG}
 
 
-def park_transition(joints_deg):
+def park_transition(joints_deg, arm: str = "left"):
     """Only a local change at the empty side station, never a general reset."""
-    delta = np.max(abs(_vector(joints_deg, 7) - LEFT_PARK_DEG))
+    if arm not in PARK_DEG:
+        return None
+    target_deg = PARK_DEG[arm]
+    sign = 1 if arm == "left" else -1
+    delta = np.max(abs(_vector(joints_deg, 7) - target_deg))
     if delta <= 2:
         return False
     if delta > 26:
         return None
-    chain = _Chain("left")
-    for q in np.deg2rad(np.linspace(joints_deg, LEFT_PARK_DEG, 27)):
+    chain = _Chain(arm)
+    for q in np.deg2rad(np.linspace(joints_deg, target_deg, 27)):
         pos, rot, _ = chain.forward(q)
         tip = pos - 56 * rot[:, 2]
         if (
             chain.margin(q) < 6
-            or math.dist(pos, [470, 280, -175]) > 15
+            or math.dist(pos, [470, 280 * sign, -175]) > 15
             or tip[0] > 535
-            or tip[1] < 230
+            or sign * tip[1] < 230
             or tip[2] < -208
         ):
             return None

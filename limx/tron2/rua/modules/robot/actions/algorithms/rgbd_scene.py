@@ -97,6 +97,8 @@ class Scene:
     head_r: Optional[np.ndarray] = None
     head_t: Optional[np.ndarray] = None
     station: Optional[StationConfig] = None
+    _rgb_cache: Optional[np.ndarray] = None
+    _uv_cache: Optional[np.ndarray] = None
 
     def __post_init__(self) -> None:
         if self.station is not None:
@@ -108,6 +110,16 @@ class Scene:
             self.head_r = np.asarray(self.head_r, dtype=float)
         if self.head_t is not None:
             self.head_t = np.asarray(self.head_t, dtype=float)
+
+    def rgb_array(self) -> Optional[np.ndarray]:
+        if self._rgb_cache is None and self.jpeg:
+            self._rgb_cache = np.asarray(Image.open(BytesIO(self.jpeg)).convert("RGB"))
+        return self._rgb_cache
+
+    def point_uv(self) -> Optional[np.ndarray]:
+        if self._uv_cache is None and self.optical is not None and self.intrinsics:
+            self._uv_cache = project(self.optical, self.intrinsics)
+        return self._uv_cache
 
     @classmethod
     def decode(
@@ -177,9 +189,13 @@ class Scene:
             result["warning"] = "局部深度不足或跨表面，不给出落点"
         return result
 
-    def overlay(self, marks) -> dict:
+    def overlay(self, marks, lines=None) -> dict:
         image = Image.open(BytesIO(self.jpeg)).convert("RGB")
         draw = ImageDraw.Draw(image)
+        for pts, color, width in lines or ():
+            coords = [(int(px), int(py)) for px, py in pts]
+            if len(coords) >= 2:
+                draw.line(coords, fill=color, width=width)
         for text, (x, y), color in marks:
             x, y = int(x), int(y)
             draw.ellipse((x - 11, y - 11, x + 11, y + 11), outline=color, width=2)
@@ -210,30 +226,35 @@ async def observe(ctx, camera: str = "head") -> Scene:
     if camera == "head":
         station = load_station(getattr(ctx, "station_path", None))
         check_view(await ctx.robot.get_state(fresh=True), station)
-    bridge.touch_monitor_lease(5)
+    bridge.touch_monitor_lease(12)
     start = time.monotonic()
     pairs = []
-    while time.monotonic() - start < 2.2:
+    while time.monotonic() - start < 3.0:
         pair = bridge.latest_pair(camera, max_age=0.25)
         if pair:
             (ts, _, _, _, received), (ds, _, _) = pair
             if (
                 received > start
                 and abs(ts - ds) <= 25_000_000
-                and (not pairs or (ts > pairs[-1][0][0] and ds > pairs[-1][1][0]))
+                and (not pairs or (received > pairs[-1][0][4] and ts != pairs[-1][0][0] and ds != pairs[-1][1][0]))
             ):
                 pairs.append(pair)
-                if len(pairs) == 3:
+                if len(pairs) > 3:
+                    pairs.pop(0)
+                if len(pairs) == 3 and pairs[-1][0][4] - pairs[0][0][4] < 0.65:
                     break
         await asyncio.sleep(0.025)
     require(
-        len(pairs) == 3 and pairs[-1][0][0] - pairs[0][0][0] < 550_000_000,
+        len(pairs) == 3 and pairs[-1][0][4] - pairs[0][0][4] < 0.65,
         "未收到三组连续、新鲜且同步的 RGBD 帧",
     )
     meta = ((bridge.get_metadata() or {}).get("cameras") or {}).get(camera)
     require(meta, "RGBD 相机参数缺失")
     try:
         scene = await asyncio.to_thread(Scene.decode, camera, pairs, meta, station=station)
+        # Use monotonic reception nanoseconds so librealsense global_time slope jitter
+        # never causes false non-monotonic timestamp rejections between observations.
+        scene.stamp = max(int(pairs[-1][0][4] * 1e9), 1)
     except ToolError:
         raise
     except (KeyError, TypeError, ValueError, zlib.error) as exc:

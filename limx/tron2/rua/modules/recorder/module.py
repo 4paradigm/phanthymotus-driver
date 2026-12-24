@@ -110,6 +110,10 @@ class Recorder:
                         landing_mm=data["plan"]["landing_mm"],
                         after=data["after"],
                     )
+                    if "source_xy_mm" in data["plan"]:
+                        motion["source_xy_mm"] = data["plan"]["source_xy_mm"]
+                    if "placed" in data:
+                        motion["placed"] = data["placed"]
                     saved = await asyncio.to_thread(
                         service.save_recording,
                         start_ns=start,

@@ -1363,3 +1363,36 @@ def test_audit_water_passes_valid_batch_and_catches_faults(tmp_path: Path, capsy
     export_episode.process(ep_bad_home.name, source_dir=tmp_path / "bhome/source", output_dir=bad_home_dir, container="")
     with pytest.raises(ValueError, match="未回默认"):
         audit_water.audit_directory(bad_home_dir)
+
+
+def test_collect_multi_bottle_helpers_and_dual_arm_home_path() -> None:
+    """Verify varied_lower_targets separation and dual-arm FK collision guards."""
+    import random
+
+    rng = random.Random(7)
+    for round_idx in range(4):
+        for n_left, n_right in ((4, 3), (3, 4), (4, 4)):
+            left_pts = collect_water.varied_lower_targets("left", n_left, round_idx, rng)
+            right_pts = collect_water.varied_lower_targets(
+                "right", n_right, round_idx, rng, existing_xy=left_pts
+            )
+            assert len(left_pts) == n_left and len(right_pts) == n_right
+            all_pts = left_pts + right_pts
+            for i in range(len(all_pts)):
+                for j in range(i + 1, len(all_pts)):
+                    assert math.dist(all_pts[i], all_pts[j]) >= 72.0
+
+    # Both left and right side-park -> default home paths must pass FK checks against overhang bottles
+    obstacles = [[645.0, 265.0], [650.0, 185.0], [650.0, -145.0]]
+    collect_water.check_arm_home_path(
+        "left",
+        [-17.31, 47.97, -42.03, -105.61, 42.05, -9.25, 38.44],
+        collect_water.DEFAULT_LEFT_ARM_DEG,
+        obstacles,
+    )
+    collect_water.check_arm_home_path(
+        "right",
+        [-22.08, -58.83, 42.55, -96.45, -58.62, -11.25, -0.25],
+        collect_water.DEFAULT_RIGHT_ARM_DEG,
+        obstacles,
+    )
