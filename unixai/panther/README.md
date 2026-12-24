@@ -16,7 +16,7 @@ required for discovery.
 
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
-- Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, `head`, and `head_gesture`.
+- Actuators: `base_drive`, `base_servo`, `arm_control`, `arm_servo`, `gripper`, `lifting`, `head`, and `head_gesture`.
 - Teleoperation: `teleop_control` for PICO dual-arm control and trajectory teaching.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
@@ -203,6 +203,65 @@ stream first and refuses handover if zero output is unconfirmed. Once paused,
 old queued commands cannot resume the stream. A Nav2 cancellation retains
 ownership until its terminal result. This arbitration covers this driver's
 cards; external vendor/remote-control publishers remain separate authorities.
+
+## Continuous arm control: arm_servo
+
+Connect ActuCore VLA `control/joint` → `arm_servo` (default
+`/actucore/vla/cmd`) and `arm_servo` → VLA `state/joint`
+(`/<namespace>/panther/arm_servo/state`). Both are JSON strings on the
+isolated Agent Core domain. Only the driver writes robot-domain commands.
+`start` uses the default VLA topic if `input_topic` is omitted, null or empty.
+Use a `motus.control/1` `joint_position` policy with this **exact** layout:
+
+| `side` | DOF | Action and feedback order |
+|---|---:|---|
+| `right` (default) | 9 | `joint_ra0..7`, `joint_rf` |
+| `left` | 9 | `joint_la0..7`, `joint_lf` |
+| `both` | 18 | left nine, then right nine |
+
+Arm angles are absolute radians; grippers are normalized (0 open, 1 closed).
+The `gripper_l` and `gripper_r` groups reserve `hand_l` and `hand_r`, respectively,
+matching the standalone gripper card.
+Choose `side` while stopped and reconnect the matching model before starting.
+The bundle starts **feedback only**. `state/joint` contains `names`, `values`
+and the oldest local Unix receipt `stamp_ms`, not a new timestamp on old data.
+It runs at 20 Hz during tracking and 5 Hz on standby or pause. Missing, invalid
+or stale (>300 ms) selected feedback skips publication; see `info.feedback`.
+OmniPicker readings in [-0.1, 1.1] are clipped to [0, 1]. At full opening the
+firmware continuously sends `-32.767`. Each such sample counts as a fresh 0
+if the previous value is missing or below 0.15. Otherwise the last reading
+keeps its original timestamp and expires after 300 ms.
+
+The card defaults to `dry_run: true`. Explicit `start(input_topic)` attaches the
+receiver. A dry run validates the stream but never switches controllers or
+writes motors. Changing `dry_run` pauses an active session; only `resume`
+re-arms it. Hardware start/resume requires verified live ∩ bundled URDF limits,
+motion readiness, fresh feedback for all 16 arm joints and selected grippers,
+and active controllers. An unverified descriptor is for inspection only.
+At start/resume, a resting joint may measure up to 0.12 rad beyond a limit
+due to gravity. Larger offsets on either arm block takeover. The 16-axis hold
+(including the opposite arm), sink baseline and limiter start at the measured
+pose clipped to the URDF limits. `state/joint` still reports the measured pose.
+A live teleop takeover, an explicit arm move or a selected gripper command
+pauses the stream. Pause/stop restores any JTCs switched by this card; stop
+also tears down the input. No home motion is generated. Like teleop, MCP calls
+are limited to loopback without an Origin header.
+
+Send timestamped commands with `obs_stamp_ms`, `stamp_ms`, `ttl_ms`, `source`
+and increasing `seq` (15 Hz nominal, 30 Hz max). `max_obs_age_ms` defaults to
+5000 ms to allow a 50-step chunk at 15 Hz plus about 1 s of cloud inference.
+Use `stop` before changing it via `config` (integer 300–5000 ms), then `start`
+to use the new descriptor. TTL, observation expiry or 300 ms silence still holds
+the last position with zero target velocity. Fresh commands can resume after a
+watchdog hold, not after explicit pause. Before `ControlSink`, arm predictions
+up to 0.12 rad beyond either limit are clipped to the URDF range and gripper
+targets in [-0.25, 1.25] to [0, 1]. Larger excursions or non-finite values reject
+the entire frame. The sink limits arm target changes to 30° per policy step. A separate
+50 Hz tracker defaults to 45°/s and 3.0 rad/s². Change `max_speed_deg_s` only
+while stopped (5–45°/s, capped by `teleop_control.max_joint_speed_deg_s` when
+teleop is enabled). Grippers slew at ≤2/s, with 0.02 deadband and ≥50 ms spacing.
+This is not collision protection or a hardware e-stop. Physical hold, controller
+handover and VLA timing still require supervised commissioning.
 
 ## Controlled mapping and navigation
 
@@ -601,7 +660,6 @@ Session counters reset at the next successful input session start.
 
 ## Deliberately deferred
 
-- Continuous 50 Hz dual-arm servo: watchdog/hold behavior needs a hardware test.
 - Emergency-stop card: no trustworthy ROS emergency-stop state or command was
   identified. Driver `stop` actions are not represented as hardware e-stop.
 
@@ -610,7 +668,8 @@ Session counters reset at the next successful input session start.
 ```bash
 python3 scripts/check_service_yml.py unixai/panther
 python3 tests/test_panther_driver.py -v
-python3 -m pytest unixai/panther/test_panther_vision_capture.py
+python3 -m pytest unixai/panther/tests unixai/panther/test_panther_vision_capture.py
+python3 -m pytest tests/test_dockerfile_copies.py -k panther
 ```
 
 Deployment uses the image's `/deploy/service.yml` fragment. The repository

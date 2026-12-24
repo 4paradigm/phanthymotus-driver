@@ -156,9 +156,16 @@ plugins:
   head_gesture:
     enabled: true
 
-  # Continuous 50 Hz arm servo remains disabled until watchdog/hold behavior
-  # has been measured on Panther hardware.
-  servo: {enabled: false}
+  arm_servo:
+    enabled: true
+    # Explicit start only. Keep hardware output off until commissioned.
+    dry_run: true
+    side: right  # left/right: 8 joints + gripper; both: left then right
+    expected_hz: 15.0
+    watchdog_ms: 300
+    max_obs_age_ms: 5000  # 300..5000; independent of command TTL and watchdog
+    max_speed_deg_s: 45.0
+    max_accel_rad_s2: 3.0
   teleop_control:
     enabled: true
     # Default to shadow mode until Panther live teleop measurements/approval are recorded.
