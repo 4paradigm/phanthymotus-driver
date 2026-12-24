@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import json
 import struct
 import threading
@@ -45,27 +44,41 @@ def display_frame(payload, metadata, mode, pose):
             + struct.pack("<I", len(raw)) + raw)
 
 
-def saved_preview(data, name, limit):
+def live_grid(payload, count, pose):
+    """Render measured floor and obstacle samples, leaving unseen cells gray."""
+    import io
+    import math
     import numpy as np
-    from PIL import Image
+    from PIL import Image, ImageDraw
 
-    with Image.open(io.BytesIO(data), formats=["PPM"]) as grid:
-        if grid.mode != "L" or grid.width * grid.height > 16777216:
-            raise ValueError("INVALID_GRID")
-        rows, cols = np.nonzero(np.asarray(grid) < 64)
-        if not len(rows):
-            raise ValueError("EMPTY_GRID")
-        step = (len(rows) + limit - 1) // limit
-        xyz = np.zeros((len(rows[::step]), 3), dtype="<f4")
-        xyz[:, 0] = cols[::step] - grid.width / 2
-        xyz[:, 1] = grid.height / 2 - rows[::step]
-        xyz *= 10 / max(grid.size)
-    count = len(xyz)
-    meta = json.dumps(dict(version=3, source="SAVED_GRID", frame_id="preview",
-                           pose_available=False, map_name=name, point_count=count,
-                           units="normalized")).encode()
-    return (struct.pack("<fffBI", 0, 0, 0, 7, count) + xyz.tobytes()
-            + struct.pack("<I", len(meta)) + meta), count
+    xyz = np.frombuffer(payload, dtype="<f4", offset=17, count=count * 3).reshape(-1, 3)
+    xyz = xyz[np.isfinite(xyz).all(axis=1)]
+    size = 800
+    grid = np.full((size, size), 128, dtype=np.uint8)
+    valid = pose is not None and all(math.isfinite(v) for v in pose)
+    center = np.array(pose[:2] if valid else (0, 0))
+    if len(xyz):
+        floor = np.percentile(xyz[:, 2], 5)
+        pixels = np.rint((xyz[:, :2] - center) * [16, -16] + size / 2)
+        mask = ((pixels >= 0) & (pixels < size)).all(axis=1)
+        x, y = pixels[mask].astype(int).T
+        heights = xyz[mask, 2] - floor
+        for keep, value in ((heights < 0.15, 255), ((heights >= 0.15) & (heights < 1.8), 0)):
+            grid[y[keep], x[keep]] = value
+    image = Image.fromarray(grid).convert("RGB")
+    if valid:
+        angle = pose[2]
+        vertices = [(size / 2 + r * math.cos(angle + a), size / 2 - r * math.sin(angle + a))
+                    for r, a in ((13, 0), (9, 2.45), (9, -2.45))]
+        ImageDraw.Draw(image).polygon(vertices, fill="#22c55e", outline="#095632")
+    out = io.BytesIO()
+    image.save(out, "JPEG", quality=93)
+    return out.getvalue()
+
+
+def saved_preview(data):
+    from deep_robotics.s10_pro.map_view import grid_jpeg
+    return grid_jpeg(data)
 
 
 class S10SpatialMap:
@@ -82,6 +95,9 @@ class S10SpatialMap:
         self._lock = threading.Lock()
         self._running = False
         self._selected_map = None
+        self._image_output = {"topic": topic + "/grid", "format": "image/jpeg"}
+        self.outputs.append(self._image_output)
+        self._image_publisher = None
         self._publisher = None
         self._generation = 0
         self._reset_display()
@@ -175,7 +191,7 @@ class S10SpatialMap:
             if mode == "3D" and not active:
                 return {"ok": False, "code": "CLOUD_UNAVAILABLE",
                         "error": "Live 3D requires the active map. Choose 2D for a saved grid."}
-            if active and self.nodes is not None:
+            if active and mode == "3D" and self.nodes is not None:
                 self.live(name, mode)
                 return {"ok": True, "selected_map": name, **self._info()}
             if mode == "2D":
@@ -183,7 +199,7 @@ class S10SpatialMap:
                     actual, data = self.spatial.saved_grid(name)
                     if actual != name:
                         raise ValueError("MAP_MISMATCH")
-                    preview, count = saved_preview(data, name, self.MAX_POINTS)
+                    preview = saved_preview(data)
                 except (ValueError, OSError, SyntaxError) as exc:
                     return {"ok": False, "code": "GRID_UNAVAILABLE", "error": str(exc)}
             if self.nodes is None:
@@ -194,8 +210,12 @@ class S10SpatialMap:
                     self._reset_display()
                     self._selected_map = name
                 if preview:
+                    from sensor_msgs.msg import CompressedImage
+                    if self._image_publisher is None:
+                        self._image_publisher = self.nodes.bridge.create_publisher(
+                            self.PREFIX, self._image_output["topic"], CompressedImage)
                     self._preview = threading.Event()
-                    self._last_points = count
+                    self._last_points = 0
                     self._last_frame = "preview"
                     threading.Thread(target=self._repeat_preview,
                                      args=(self._preview, preview), daemon=True).start()
@@ -209,18 +229,19 @@ class S10SpatialMap:
                     "state": "running" if self._running else "stopped",
                     "map_name": self._selected_map, "point_count": self._last_points,
                     "frame_id": self._last_frame, "error": self._last_error,
-                    "topic_out": self.outputs}
+                    "topic_out": [self.outputs[1 if self._preview or self._mode == "2D" else 0]]}
 
     def _repeat_preview(self, cancel, payload):
-        from std_msgs.msg import UInt8MultiArray
-        msg = UInt8MultiArray()
-        msg.data = list(payload)
+        from sensor_msgs.msg import CompressedImage
+        msg = CompressedImage()
+        msg.format = "jpeg"
+        msg.data = payload
         while not cancel.is_set():
             with self._lock:
                 if cancel is not self._preview or not self._running:
                     return
                 try:
-                    self._publisher.publish(msg)
+                    self._image_publisher.publish(msg)
                     self._published_at = time.monotonic()
                     self._last_error = None
                 except Exception as exc:
@@ -247,14 +268,26 @@ class S10SpatialMap:
                         pose = tuple(float(candidate[k]) for k in ("x", "y", "yaw"))
                 except Exception:
                     pose = None
-                payload = display_frame(payload, metadata, mode, pose)
+                if mode == "2D":
+                    jpeg = live_grid(payload, metadata["point_count"], pose)
+                else:
+                    payload = display_frame(payload, metadata, mode, pose)
             from std_msgs.msg import UInt8MultiArray
             output = UInt8MultiArray()
             output.data = list(payload)
             with self._lock:
                 if generation != self._generation:
                     return
-                self._publisher.publish(output)
+                if mode == "2D":
+                    from sensor_msgs.msg import CompressedImage
+                    if self._image_publisher is None:
+                        self._image_publisher = self.nodes.bridge.create_publisher(
+                            self.PREFIX, self._image_output["topic"], CompressedImage)
+                    frame = CompressedImage()
+                    frame.format, frame.data = "jpeg", jpeg
+                    self._image_publisher.publish(frame)
+                else:
+                    self._publisher.publish(output)
                 self._published_at = time.monotonic()
                 self._last_points = metadata["point_count"]
                 self._last_frame = metadata["frame_id"]
