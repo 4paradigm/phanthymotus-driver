@@ -849,6 +849,9 @@ class TianyiArmServoPlugin:
         self._record(outcome.verdict.value, outcome.reason, outcome.warnings)
 
     def _tick(self):
+        # Periodically refresh the latched URDF topic (throttled internally to 5 s)
+        # so a restarted domain-42 socket bridge recovers the latch without needing info().
+        self._ensure_urdf_published()
         with self._sink_lock:
             with self._lock:
                 sink = self._sink

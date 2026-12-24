@@ -677,7 +677,7 @@ class TianyiEefGraspPlugin:
         self._retreat_m = _cfg_float("retreat_m", INSPIRE_DEFAULT_RETREAT_M, 0.0, 0.5)
         self._io_lock = threading.RLock()
         self._state_lock = threading.Lock()
-        self._cmd_exec_lock = threading.Lock()
+        self._cmd_exec_lock = threading.RLock()
         self._hand_feedback: dict[str, dict] = {}
         self._last_grasp_plan: dict[str, dict] = {}
         self._holding_sides: set[str] = set()
@@ -980,38 +980,50 @@ class TianyiEefGraspPlugin:
             for k in ("side", "grasp_type", "force_level", "object_width_m", "handoff", "wait_s")
             if k in payload and payload[k] is not None
         }
-        # Serialize concurrent `control/grasp` commands so back-to-back grasp/release
-        # messages never interleave `/inspire_hand/ctrl/*` writes or race on `_holding_sides`.
-        with self._cmd_exec_lock:
-            try:
-                if self._command_executor is not None:
-                    res = self._command_executor(op, cmd_args)
-                else:
-                    res = self.dispatch(op, cmd_args)
-            except Exception as exc:
-                res = {"state": "error", "error": str(exc)}
-        is_err = isinstance(res, dict) and (res.get("state") == "error" or "error" in res)
-        ack = {
-            "schema": "motus.grasp/1",
-            "req_id": req_id,
-            "op": op,
-            "status": "error" if is_err else "done",
-            "side": (res or {}).get("side", cmd_args.get("side", "auto")),
-            "held": (res or {}).get("held"),
-            "hand_locked": (res or {}).get("hand_locked"),
-            "held_sides": (res or {}).get("held_sides"),
-            "grasp_status": (res or {}).get("grasp_status"),
-            "align_and_insert": (res or {}).get("align_and_insert"),
-            "error": str((res or {}).get("error") or "") if is_err else "",
-            "stamp_ms": int(time.time() * 1000),
-        }
-        with self._state_lock:
-            if self._in_flight_req_id == req_id:
-                self._in_flight_req_id = ""
-            if self._last_req_id == req_id:
-                self._last_ack = dict(ack)
-        self._publish_grasp_state(ack)
-        return ack
+        # Serialize concurrent `control/grasp` commands (and direct MCP calls via RLock) so
+        # back-to-back grasp/release never interleave `/inspire_hand/ctrl/*` writes.
+        ack: dict | None = None
+        is_err = True
+        try:
+            with self._cmd_exec_lock:
+                try:
+                    if self._command_executor is not None:
+                        res = self._command_executor(op, cmd_args)
+                    else:
+                        res = self.dispatch(op, cmd_args)
+                except Exception as exc:
+                    res = {"state": "error", "error": str(exc)}
+            is_err = isinstance(res, dict) and (res.get("state") == "error" or "error" in res)
+            ack = {
+                "schema": "motus.grasp/1",
+                "req_id": req_id,
+                "op": op,
+                "status": "error" if is_err else "done",
+                "side": (res or {}).get("side", cmd_args.get("side", "auto")),
+                "held": (res or {}).get("held"),
+                "hand_locked": (res or {}).get("hand_locked"),
+                "held_sides": (res or {}).get("held_sides"),
+                "grasp_status": (res or {}).get("grasp_status"),
+                "align_and_insert": (res or {}).get("align_and_insert"),
+                "error": str((res or {}).get("error") or "") if is_err else "",
+                "stamp_ms": int(time.time() * 1000),
+            }
+        finally:
+            with self._state_lock:
+                if self._in_flight_req_id == req_id:
+                    self._in_flight_req_id = ""
+                if self._last_req_id == req_id:
+                    if not is_err and ack is not None:
+                        # Cache only terminal success acks for idempotent replay; clear
+                        # `_last_req_id` on transient errors so retries with the same req_id
+                        # re-execute instead of wedging a pick loop.
+                        self._last_ack = dict(ack)
+                    else:
+                        self._last_req_id = ""
+                        self._last_ack = None
+        if ack is not None:
+            self._publish_grasp_state(ack)
+        return ack or {"schema": "motus.grasp/1", "req_id": req_id, "op": op, "status": "error"}
 
     def stop(self):
         with self._io_lock:
@@ -1126,6 +1138,12 @@ class TianyiEefGraspPlugin:
                 return {"state": "error", "error": str(exc)}
 
     def dispatch(self, action: str, args: dict) -> dict:
+        if action in ("prepare_grasp", "grasp", "hold", "release"):
+            with self._cmd_exec_lock:
+                return self._dispatch_inner(action, args)
+        return self._dispatch_inner(action, args)
+
+    def _dispatch_inner(self, action: str, args: dict) -> dict:
         args = args or {}
 
         def _parse_handoff(raw):

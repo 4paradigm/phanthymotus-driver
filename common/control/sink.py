@@ -770,9 +770,10 @@ class ControlSink:
             # sender's own `stamp_ms` gap (capped at `nom_dt`). A sender that truly
             # sends faster than nominal rate has small `stamp_dt` and is rejected on
             # the very first early frame; a sender that forges `stamp_ms` is bounded
-            # against wall-clock history allowing at most ONE nominal period (`nom_dt`)
-            # of cumulative transport jitter over any history anchor (closing both
-            # boundary false-rejects at exact `max_delta_per_step` and high-rate blasts).
+            # against wall-clock history allowing at most `_BURST_JITTER_SLACK_TICKS`
+            # (`0.6 * nom_dt`, ~20 ms @ 30 Hz, matching measured 14–20 ms bursts on
+            # Tianyi 2.0) of cumulative transport jitter over any history anchor
+            # (<= 1.30x at the 2-tick horizon, <= 1.15x over the 4-tick retention span).
             step_dt = wall_dt
             has_stamp = (
                 isinstance(msg_stamp_ms, (int, float))

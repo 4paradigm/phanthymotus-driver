@@ -1705,7 +1705,8 @@ have a protection it does not have.
 #### Optional IK & End-Effector Extensions (`urdf_topic`, `motus.grasp/1`)
 
 - **`urdf_topic`** (optional string in the `motus.control/1` descriptor): ROS 2 topic carrying the robot's URDF XML on `std_msgs/String` with `RELIABLE` + `TRANSIENT_LOCAL` QoS (`common.control.LatchedUrdfPublisher`). Allows generic processors such as ActuCore `ik` to fetch kinematics over DDS with zero per-robot file paths; `ik` infers each arm group's tip link directly from the URDF and `joint_names`.
-- **`motus.grasp/1`** (`control/grasp` input, `state/grasp` output): optional lightweight JSON wire protocol between visual manipulation cards (e.g. `armnavi`) and hand/gripper drivers (e.g. `eef_grasp`). Commands carry `{"schema": "motus.grasp/1", "req_id", "op": "prepare_grasp"|"grasp"|"hold"|"release", "side", "grasp_type", "force_level", "object_width_m", "handoff", "stamp_ms"}`; state replies echo `req_id` with `status: "done"|"error"`, `held`, `grasp_status`, and optional `align_and_insert` parameters. Consumers subscribe `state/grasp` with `BEST_EFFORT` QoS (compatible with both `RELIABLE` and `BEST_EFFORT` socket-bridged publishers) and retry idempotently with the same `req_id` until acknowledged. Hand drivers also declare `motus.eef_profile/1` in `info()["eef_profile"]` so Agent Core forwards TCP geometry and envelope radius to `armnavi` / `ik` on canvas start.
+- **`motus.grasp/1`** (`control/grasp` input, `state/grasp` output): optional lightweight JSON wire protocol between visual manipulation cards (e.g. `armnavi`) and hand/gripper drivers (e.g. `eef_grasp`). Commands carry `{"schema": "motus.grasp/1", "req_id", "op": "prepare_grasp"|"grasp"|"hold"|"release", "side", "grasp_type", "force_level", "object_width_m", "handoff", "stamp_ms"}`; state replies echo `req_id` with `status: "done"|"error"`, `held`, `grasp_status`, and optional `align_and_insert` parameters. Consumers subscribe `state/grasp` with `BEST_EFFORT` QoS (compatible with both `RELIABLE` and `BEST_EFFORT` socket-bridged publishers) and retry idempotently with the same `req_id` until acknowledged.
+- **`motus.eef_profile/1` & `x-declares-eef-profile`** (end-effector geometry declaration): hand/gripper cards declare `"x-declares-eef-profile": true` (and/or `control/grasp` / `state/grasp` ports) on their MCP tool definition and return `info()["eef_profile"]` with `{"schema": "motus.eef_profile/1", "name", "tcp_offset": [x,y,z,qx,qy,qz,qw], "approach_mode", "approach_tilt_rad", "roll_rad", "standoff_m", "insert_depth_m", "retreat_m", "envelope_radius_m", "finger_length_m", "source", "arms": {"arm_l": {...}, "arm_r": {...}}}`. Agent Core probes only cards carrying that declaration (never by tool-name heuristics) and injects `eef_profile` into `armnavi` / `ik` on canvas start.
 
 ### Message
 
@@ -1782,8 +1783,10 @@ checked against `min(stamp_dt, 1 / expected_hz)` (so a sender genuinely producin
 frames faster than nominal rate is rejected on the very first early frame), while
 sustained wall-clock velocity is checked against both the `2.0 / expected_hz`
 horizon and the oldest retained anchor (up to `4.0 / expected_hz`), permitting at
-most `0.6 / expected_hz` of cumulative transport-jitter slack (`<= 1.15 × max_velocity`
-over the 4-tick retention window even if a sender forges `stamp_ms`).
+most `0.6 / expected_hz` (~20 ms at 30 Hz, based on 14–20 ms bursts measured on
+Tianyi 2.0 `10.100.129.72`) of cumulative transport-jitter slack (enforcing
+`<= 1.30 × max_velocity` at the 2-tick horizon and `<= 1.15 × max_velocity` over
+the 4-tick retention window even if a sender forges `stamp_ms`).
 
 ### `response` — optional, driver-owned closed-loop response
 

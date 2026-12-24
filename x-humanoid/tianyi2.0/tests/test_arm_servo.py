@@ -1202,3 +1202,33 @@ def test_eef_grasp_palm_pocket_calibration_and_height_aware_selection():
     plan_wide_flat = eef_mod.plan_grasp_alignment("auto", grasp_type="auto", handoff=wide_flat_handoff)
     assert plan_wide_flat["grasp_type"] == "wide"
 
+
+def test_eef_grasp_transient_error_not_cached_for_same_req_id():
+    """Transient error acks must NOT wedge idempotent retries carrying the same req_id."""
+    eef_spec = importlib.util.spec_from_file_location("tianyi_eef_retry_test", TIANYI_DIR / "eef_grasp.py")
+    eef_mod = importlib.util.module_from_spec(eef_spec)
+    eef_spec.loader.exec_module(eef_mod)
+    attempts = {"n": 0}
+
+    def _flaky_exec(op, args):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return {"state": "error", "error": "servo (26-DoF) reserves arms and hands"}
+        return {"state": "moving", "side": "left", "held": True, "hand_locked": True, "held_sides": ["left"]}
+
+    card = eef_mod.TianyiEefGraspPlugin({}, "robot", ros2=None, command_executor=_flaky_exec)
+    published = []
+    card._publish_grasp_state = lambda ack: published.append(ack)
+
+    # First attempt fails transiently -> error published, NOT cached under _last_req_id
+    ack1 = card._handle_grasp_cmd("req-retry-1", "grasp", {"side": "left"})
+    assert ack1["status"] == "error"
+    assert card._last_req_id == ""
+    assert card._last_ack is None
+
+    # Retrying with the exact same req_id re-executes and succeeds, then caches terminal done ack
+    ack2 = card._handle_grasp_cmd("req-retry-1", "grasp", {"side": "left"})
+    assert ack2["status"] == "done"
+    assert attempts["n"] == 2
+
+
