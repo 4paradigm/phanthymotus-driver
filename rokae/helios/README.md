@@ -202,7 +202,7 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 ## 拍照与录像
 
-从基础驱动拖入 `vision_capture`（Actuator）并启动项目。在动作表单的 **Camera** 下拉框中选择 Chest、Head、Head Front Fisheye、Head Rear Left Fisheye 或 Head Rear Right Fisheye，再点击执行。可同时添加多张卡并分别选择机位。每次拍摄或录像都须明确指定机位，选择为空时返回错误。实时画面和帧率可在 `camera_rgb` 查看。
+从基础驱动拖入 `vision_capture`（Actuator）并启动项目。在动作表单的 **Camera** 下拉框中选择胸部 RGB、头部 RGB、头前鱼眼、头后左鱼眼或头后右鱼眼，再点击执行。可同时添加多张卡并分别选择机位。每次拍摄或录像都须明确指定机位，选择为空时返回错误。实时画面和帧率可在 `camera_rgb` 查看。
 
 拍摄完成后释放本次使用的机位，其他使用者仍在使用该机位时继续共享底层采集。拍照、录像、结束录像通过显式的 `camera` 寻址，每个物理机位允许一个录像任务。多个机位可以并行录像。画布和 Skill 可直接传 `camera`、动作及相应参数。生命周期 `start`、`stop` 要求 `instance_id`；无实例 `info` 用于 Core 发现，指定 `camera` 查询录像状态。若画布手动执行未携带实例 ID，使用同一机位的 `stop_recording` 结束对应录像。最后一张已启动卡片停止时，驱动释放未携带实例 ID 的录像。所有实例共享媒体目录，JPG 和 MP4 通过动作结果返回 `filename`、`path`、`channel_reply_path` 和 `mime`。
 
@@ -213,7 +213,7 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 | `start_recording` / `stop_recording` | 手动录像达到 60 秒时自动保存。在同一机位开始下一次录像前，首次调用 `stop_recording` 仍会返回文件路径和 `duration_limit_reached=true`，再次调用返回 `idle` |
 | `list` / `delete` | 按修改时间从新到旧混排列出照片和视频。删除时用 `name` 指定带扩展名的文件名，文件不存在时返回 `NOT_FOUND` |
 
-`camera_rgb` 与 `vision_capture` 的机位显示名称统一使用英文，机位 ID 不变。保存时遇到重名返回 `FILE_EXISTS`，保留原文件。若媒体目录映射无效，拍摄卡会在请求时报告配置错误，其他卡片仍能启动。
+`camera_rgb` 与 `vision_capture` 沿用现有的中文机位显示名称，机位 ID 不变。保存时遇到重名返回 `FILE_EXISTS`，保留原文件。若媒体目录映射无效，拍摄卡会在请求时报告配置错误，其他卡片仍能启动。
 
 录像复用镜像中的 GStreamer JPEG 解码和 MP4 封装能力，通过 Ubuntu 的 `gstreamer1.0-plugins-ugly` 提供 `x264enc`。应用通过标准 Compose 挂载把媒体保存到宿主机 `/opt/phanthy-motus/data/images`，Core 默认在 `/work/resource/images` 读取。使用其他映射时，将同一宿主机目录挂到 Core 允许发送的目录，再在部署环境中将 `PHANTHY_CHANNEL_OUTPUT_DIR` 设为 Core 容器内该目录的绝对路径。例如使用 `/work/attachments/helios`，返回的附件路径就是 `/work/attachments/helios/<文件名>`。
 
@@ -296,4 +296,4 @@ python scripts/check_service_yml.py rokae/helios
 
 两张示教卡共用控制锁，同一时刻只能启动一次拖动、录制或回放。录制使用所选臂七个厂家编码器示波通道的 `t_us` 采样时间（微秒）。以 J1 采样时刻为基准，只在其余六轴均有覆盖的时间段内插值，得到同一时刻的七轴关节角。通道缺失、时间倒退或单轴采样中断超过 1 秒时拒绝或中止录制。既有轨迹继续使用其保存的时间线。按时间回放使用机身 iNex SDK 的 `robot/set_mode`、`plan/servo_cmd` 和单臂 `robot/halt`。SDK、运行时标识 `machine_id` 和运动配置 `robot/motion_params.yaml` 沿用 `arm_control` 的两个只读目录挂载（`/opt/helios-inex-sdk`、`/opt/helios-inex-config`），缺失时只影响手臂相关卡片。SDK 在独立进程内连接与 HMI 同一主机的 7447 端口，回起点之前先核对两路七轴软限位。Driver 从 `motion_params.yaml` 读取所选臂的七轴速度上限，并用厂家 `plan/get_servo_tune` 返回的 ServoJ 速度上限逐轴取小值，再校验所选倍率下的七轴峰值速度。8% 回起点只作用于原厂路点规划。超限时会给出关节号、所需速度与上限，可降低倍率或选择路径模式。路径回放使用原厂 WebSocket 路点接口。
 
-按时间回放时，Driver 只读订阅机身 iNex 的 `diagnostic/scope_stream`，使用所选臂 `state.joint.{side}_arm.jnt_pos_fb_0..6` 的编码器反馈。七轴通道须已启用，Driver 与 iNex 须共享机身单调时钟。Driver 在回起点前核对通道和时间戳，播放时按每一轴的厂家采样时间匹配当时已发布的 ServoJ 目标。任一轴的偏差超过 5°、反馈年龄或采样间隔超过 200 ms，或时间戳异常时中止回放。偏差报错包含关节号、目标角、实测角和样本年龄。\n
+按时间回放时，Driver 只读订阅机身 iNex 的 `diagnostic/scope_stream`，使用所选臂 `state.joint.{side}_arm.jnt_pos_fb_0..6` 的编码器反馈。七轴通道须已启用，Driver 与 iNex 须共享机身单调时钟。Driver 在回起点前核对通道和时间戳，播放时按每一轴的厂家采样时间匹配当时已发布的 ServoJ 目标。任一轴的偏差超过 5°、反馈年龄或采样间隔超过 200 ms，或时间戳异常时中止回放。偏差报错包含关节号、目标角、实测角和样本年龄。
