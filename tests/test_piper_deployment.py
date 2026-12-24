@@ -106,7 +106,7 @@ class PiperDiagnosticTests(unittest.TestCase):
                 self.runtime.config['can_interface'] = 'can1'
                 result = diagnose.diagnose('http://fake/mcp')
                 self.assertTrue(result['passed'], result['errors'])
-                self.assertEqual(set(result['cards']), {'arm_control', 'teleop_control', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_camera_depth', 'ext_camera'})
+                self.assertEqual(set(result['cards']), {'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_camera_depth', 'ext_camera'})
                 calls = [p for method, p in self.requests if method == 'tools/call']
                 self.assertEqual(calls, [
                     {'name': 'arm_control', 'arguments': {'action': 'info'}},
@@ -126,7 +126,8 @@ class PiperDiagnosticTests(unittest.TestCase):
                 self.fail('Mismatched image received a tool call')):
             result = diagnose.diagnose('http://fake/mcp')
         self.assertFalse(result['passed'])
-        self.assertIn('Production tools mismatch', result['errors']['cards'])
+        self.assertIn("missing=['arm_control'", result['errors']['cards'])
+        self.assertIn("unexpected=['piper_status']", result['errors']['cards'])
         self.assertEqual(self.sdk.calls, [])
 
     def test_disconnected_or_stale_snapshot_is_not_a_pass(self):

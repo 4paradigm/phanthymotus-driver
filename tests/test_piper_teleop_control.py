@@ -20,9 +20,8 @@ from test_piper_intent import IntentDriver
 
 def _make_input_env(monkeypatch, extra_teleop=None):
     config = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
-    assert config['teleop_control']['enabled'] is True
-    if extra_teleop:
-        config = {**config, 'teleop_control': {**config['teleop_control'], **extra_teleop}}
+    config['teleop_control'].update(enabled=True)
+    config['teleop_control'].update(extra_teleop or {})
     node = Mock()
     for name in ('rclpy', 'rclpy.node', 'rclpy.qos', 'std_msgs', 'std_msgs.msg'):
         monkeypatch.setitem(sys.modules, name, Mock(Node=Mock(return_value=node)))
@@ -216,55 +215,48 @@ def test_disconnected_start_does_not_pin_placeholder_epoch(input_env):
     assert feed(False, connection_epoch=23)['input_state'] == 'source_changed'
 
 
-@pytest.mark.parametrize('side', ['left', 'right'])
-def test_two_arm_routing_requires_release_between_sides(monkeypatch, side):
-    bundle, feed, _, _, _ = _make_input_env(monkeypatch, {'deadman_side': side})
-    try:
-        def press(left, right):
-            return feed(left or right, {'ly': 1.0}, {'l1': left, 'r1': right})
-
-        assert press(False, False)['input_state'] == 'ready'
-        assert press(True, False)['input_state'] == ('active' if side == 'left' else 'release_required')
-        assert press(True, True)['input_state'] == 'release_required'
-        assert press(False, True)['input_state'] == 'release_required'
-        assert press(False, False)['input_state'] == 'ready'
-        assert press(False, True)['input_state'] == ('active' if side == 'right' else 'release_required')
-        assert press(True, False)['input_state'] == 'release_required'
-        assert feed(False, deadman_right=True)['input_state'] == 'invalid_input'
-    finally:
-        bundle.stop_all()
+def test_teleop_is_opt_in():
+    config = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
+    assert config['teleop_control']['enabled'] is False
+    for settings in ({}, {'teleop_control': {}}):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = DriverBundle(build_plugins({**settings, 'data_dir': tmp}, 'agilex', None))
+            try:
+                assert pad.NAME not in {tool['name'] for tool in bundle.get_all_tools()}
+            finally:
+                bundle.stop_all()
 
 
-def test_teleop_instance_registration(monkeypatch):
-    from agilex.piper import main
-
-    launch = Mock()
-    monkeypatch.setattr(main, 'run_driver', launch)
-    for side in ('left', 'right'):
-        config = dict(can_interface='can_' + side, ros_namespace='piper_' + side,
-                      name='PiPER', teleop_control={'enabled': True})
-        monkeypatch.setattr(main, 'load_config', Mock(return_value=config))
-        monkeypatch.setenv('PIPER_TELEOP_SIDE', side)
-        main.main()
-        assert launch.call_args.args[1] == 'agilex-piper-driver-' + side
-        assert launch.call_args.kwargs['config']['teleop_control']['deadman_side'] == side
-    monkeypatch.setenv('PIPER_TELEOP_SIDE', 'left')
-    with pytest.raises(ValueError, match='conflicting'):
-        main.main()
+def test_legacy_side_cannot_silently_enable_both_buttons(monkeypatch):
+    with pytest.raises(ValueError, match='deadman_side'):
+        pad.TeleopControl(None, {'teleop_control': {'deadman_side': 'left'}})
+    monkeypatch.setenv('PIPER_TELEOP_SIDE', 'right')
+    with pytest.raises(ValueError, match='PIPER_TELEOP_SIDE'):
+        pad.TeleopControl(None, {})
 
 
-def test_deadman_side_left_only(monkeypatch):
-    bundle, feed, _, node, ros = _make_input_env(monkeypatch, {'deadman_side': 'left'})
-    try:
-        assert feed(False)['input_state'] == 'ready'
-        r1_only = feed(True, {'ly': 1.0}, {'l1': False, 'r1': True}, deadman_left=False, deadman_right=True)
-        assert r1_only['input_state'] == 'release_required' and r1_only['twist'] == [0.0] * 6
-        assert feed(False)['input_state'] == 'ready'
-        assert feed(True, {'ly': 1.0}, {'l1': True, 'r1': False})['input_state'] == 'active'
-    finally:
-        bundle.stop_all()
-        node.destroy_node.assert_called_once()
-        ros.executor_core.remove_node.assert_called_once_with(node)
+def test_single_arm_accepts_either_deadman(input_env):
+    _, feed, _ = input_env
+    assert feed(False)['input_state'] == 'ready'
+    assert feed(True, {'ly': 1}, {'l1': False, 'r1': True})['input_state'] == 'active'
+    assert feed(False)['input_state'] == 'ready'
+    assert feed(True, {'ly': 1})['input_state'] == 'active'
+
+
+def test_public_gamepad_validator_is_authoritative(input_env, monkeypatch):
+    _, feed, clock = input_env
+    calls = []
+
+    def validate(value, *, clock_id, now_ns, max_age_ns):
+        calls.append((clock_id, now_ns, max_age_ns))
+        if value['active']:
+            raise ValueError('rejected_by_public_validator')
+        return value
+
+    monkeypatch.setattr(pad.contract, 'validate_gamepad_input', validate, raising=False)
+    assert feed(False)['input_state'] == 'ready'
+    assert calls == [(pad.contract.host_clock_id(), clock.return_value, pad.MAX_AGE)]
+    assert feed(True)['input_state'] == 'invalid_input'
 
 
 @pytest.mark.parametrize('change, buttons_override, reason', [
@@ -442,6 +434,25 @@ def test_dual_rejects_ambiguous_interfaces(monkeypatch):
             'arms': {'left': {'can_interface': 'can0'}, 'right': {'can_interface': right}}}}
         with pytest.raises(ValueError, match='CAN'):
             DualTeleopControl(None, cfg, None)
+
+
+def test_single_card_routes_only_after_full_release(monkeypatch):
+    env = _make_hw_env(monkeypatch, DUAL)
+    try:
+        def press(left, right):
+            arms = env.feed(left or right, {'ly': 1.0}, {'l1': left, 'r1': right})['arms']
+            return [arms[side]['input_state'] for side in ('left', 'right')]
+
+        assert press(False, False) == ['ready', 'ready']
+        assert press(True, False) == ['active', 'release_required']
+        assert press(True, True) == ['release_required'] * 2
+        assert press(False, True) == ['release_required'] * 2
+        assert press(False, False) == ['ready', 'ready']
+        assert press(False, True) == ['release_required', 'active']
+        assert press(True, False) == ['release_required'] * 2
+        assert not env.sdk.calls
+    finally:
+        env.cleanup()
 
 
 def test_dual_one_card_one_subscription_and_separate_teaching_exit(monkeypatch):
@@ -678,10 +689,11 @@ def test_dual_rejects_arm_when_permission_missing_or_peer_cancelling(monkeypatch
         left_gate.wait_boundary()
         assert env.card.left.hardware_state() == 'armed'
 
-        # If armed peer has a pending cancel, arming the other side must be refused deterministically.
-        env.card.left.request_cancel()
-        with pytest.raises(RuntimeError, match='Check both arm states'):
-            env.bundle.dispatch(pad.NAME, dict(action='arm', side='right', workspace_clear=True, take_control=True))
+        # Keep the worker from clearing cancellation before dispatch checks it.
+        with env.card.lock:
+            env.card.left.request_cancel()
+            with pytest.raises(RuntimeError, match='Check both arm states'):
+                env.bundle.dispatch(pad.NAME, dict(action='arm', side='right', workspace_clear=True, take_control=True))
 
         # Once the cancelled peer exits, cancel bit clears so both arms can re-arm without tick-1 abort.
         left_gate.release()
@@ -925,6 +937,8 @@ def test_target_is_not_reported_as_feedback_when_sdk_lags(monkeypatch):
         assert info['pose_mm_deg'] == initial['pose_mm_deg']
         assert info['manipulability'] == initial['manipulability']
         assert info['joints_deg'] == list(env.card.dispatch('trace', {})['samples'][-1]['measured_deg'])
+        env.card._trace.clear()
+        assert env.card.snapshot_info()['limits']['sample_age_ms'] >= 0
         env.card.stop()
         assert env.card.snapshot_info()['limits'] is None
     finally:
@@ -1665,6 +1679,20 @@ def test_release_during_gripper_feedback_prevents_submission(monkeypatch):
         env.cleanup()
 
 
+def test_stall_startup_delay_and_slow_progress_at_deadline():
+    watches = [None] * 6
+
+    def check(now, actual):
+        return pad._stalled_joint(watches, [2] * 6, [actual] * 6, now, 1)
+
+    assert check(0, 0) is None
+    assert check(.449, 0) is None
+    assert check(.45, .15) is None  # progress at the deadline takes precedence
+    assert check(.90, .30) is None
+    assert check(1.349, .44) is None
+    assert check(1.351, .44) == 0
+
+
 def test_stall_requires_sustained_error_and_directional_progress():
     watches = [None] * 6
     def check(goal, actual, now):
@@ -1780,7 +1808,7 @@ def test_card_toggles_enable_gripper_and_invert_axes_without_yaml(monkeypatch):
         env.cleanup()
 
 
-def test_all_actions_return_plain_dicts_and_opt_out_and_public_contract_only(monkeypatch):
+def test_all_actions_return_plain_dicts_and_opt_in_and_public_contract_only(monkeypatch):
     # Verify every teleop_control action returns a plain dict (no {"content": ...} double-encoding).
     env = _make_hw_env(monkeypatch)
     try:

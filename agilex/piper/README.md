@@ -2,8 +2,8 @@
 
 ### Gamepad teleoperation (input-only on start)
 
-`teleop_control` is registered by default (`teleop_control.enabled: true`; set
-`false` to omit the card) using the shipped joint limits. Connect one same-host
+`teleop_control` is disabled by default. Set `teleop_control.enabled: true`
+in the site configuration to register the card. Connect one same-host
 #937 `data/teleop-gamepad` source to **Teleop Control** (merge order: #937
 provides the `sony/dualsense` producer and public `common/teleop_contract.py`
 gamepad validator; until #937 lands, a self-contained local validator handles
@@ -11,13 +11,12 @@ the same wire contract without accessing `common` internals).
 `start` binds the topic for **input monitoring only** without opening CAN,
 running virtual simulation, or sending motion commands (and accepts optional
 `invert_x` / `invert_y` booleans for front-facing operators). Release L1/R1
-once, then hold the configured deadman (`deadman_side`: `any` default, or
-`left`/`right` for dual-arm routing) to verify live `input_state` and requested
+once, then hold L1 or R1 to verify live `input_state` and requested
 `twist` (once armed, drives Cartesian end-effector motion via pure-NumPy damped
 least-squares CLIK over `resource/upstream/piper_description.urdf`,
 `tip_offset_z_m: 0.1358` gripper tip default; set `0.0` for the Joint 6 flange):
 - `LY` / `-LX`: base-frame X / Y translation; `R2` / `L2`: +Z / -Z translation
-- `D-Pad X` / `RY` / `RX`: Roll / Pitch / Yaw angular velocity
+- `D-Pad X` / `RY` / `RX`: Roll / Pitch / Yaw angular velocity (D-Pad Y reserved)
 - `Circle` / `Square` / `Cross`: open / close / toggle gripper; `Triangle`: toggle boost
 - `PS`: request a software stop (`ps_stop`); not a physical emergency stop.
 
@@ -71,25 +70,9 @@ and `trace.arms` separately, particularly for unconfirmed stops. There is no
 inter-arm collision detection or synchronized motion. Use only isolated,
 non-overlapping workspaces; never use for common loads.
 
-**Alternative: separate single-arm instances.** Run one stock entry
-point per arm with separate `CONFIG_PATH` files, CAN interfaces, MCP ports,
-ROS namespaces and data directories. Enable teleop explicitly on both. Set
-`PIPER_TELEOP_SIDE=left` on one and `right` on the other, or use the
-matching YAML `teleop_control.deadman_side` values. Conflicting settings
-fail startup. Setting `deadman_side: left|right` or `PIPER_TELEOP_SIDE=left|right`
-requires a non-empty `ros_namespace` / `ROS_NAMESPACE` and refuses startup under
-the shipped `ros_namespace: ""` to prevent namespace collisions. The standard
-entry point suffixes the registration ID by side.
-A custom launcher calling `run_driver` directly must set distinct IDs and
-set the side in YAML or the environment. Verify physical left/right ownership independently:
-CAN names do not imply a side. Never share the source with an `any` instance.
-
-Connect the same gamepad topic to both cards. L1 selects left, R1 right.
-Pressing both suppresses both requests; release both before switching sides.
-Each instance needs its own authorization and checks. These are independent
-consumers, not a synchronized stop or collision interlock. Confirm standstill
-before switching and use only separately safeguarded, non-overlapping work
-areas. Do not use for coordinated motion or shared loads.
+Migration: remove `PIPER_TELEOP_SIDE` and `deadman_side` before enabling
+teleop. Replace separate side instances with one dual card, not two
+single-arm consumers of the same gamepad. Verify physical left/right wiring.
 
 If teaching is stopped but still owns the arm, use the separate manual
 `teleop_control.exit_teaching_and_hold` action before arming. Both physical
@@ -99,15 +82,11 @@ enable motors, or start teleoperation. See [teaching exit](TEACHING_EXIT.md).
 Explicit `arm(workspace_clear=true, take_control=true)` engages guarded 20 Hz
 CAN joint streaming on the shared `PiperRuntime` (same CAN handle, `operation`
 mutex, `motion_enabled` permission gate, `checked_state(ready=True)`, and
-`send_target` with `speed_percent: 20` [1..30], `max_hardware_step_deg: 1.5`,
-bounded lead `max_lead_deg: 4.0`, and `max_tracking_error_deg: 6.0` plus a
-0.45 s per-joint stall watchdog; unchanged joint targets are not re-sent).
-The `4.0` / `6.0` deg tracking defaults are unloaded compatibility ceilings
-informed by two PiPER #018 runs: `speed_percent: 10`, `step: 0.6` deg,
-`lead: 1.5` deg, `max_err: 3.0` deg (3,852 frames, peak `1.28` deg) and
-`speed_percent: 28`, `step: 1.5` deg, `lead: 4.0` deg, `max_err: 6.0` deg
-(2,770 frames, peak `4.12` deg safely pausing via `lead_wait` and recovering);
-verify on each site and payload.
+`send_target`). See `config.yaml` for tracking limits and their basis.
+Unchanged joint targets are not re-sent. The stall watchdog is an engineering
+estimate, not a measured hardware limit: while joint error persists at or above
+`min(0.7 × max_lead_deg, 1°)`, require 0.15° of progress toward the target
+within 0.45 s. Validate startup lag and low-speed response per site and load.
 `arm` also accepts optional per-session `enable_gripper`, `invert_x`, and
 `invert_y` booleans (defaulting to the YAML config / `start` viewpoint;
 reverted on `disarm`/`stop`), and optional `workspace.base_top_m` caps the base

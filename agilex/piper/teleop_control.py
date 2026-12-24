@@ -54,6 +54,9 @@ MAX_SPEED_PERCENT = 30
 DEFAULT_MAX_HW_STEP_DEG = 1.5
 DEFAULT_MAX_LEAD_DEG = 4.0
 DEFAULT_MAX_TRACKING_ERR_DEG = 6.0
+# Engineering estimates, not measured stall limits: require 10% of the
+# default step toward a sustained target within nine nominal 20 Hz periods.
+# Uses elapsed time; validate startup lag and encoder noise per installation.
 STALL_PROGRESS_DEG = 0.15
 STALL_TIMEOUT_S = 0.45
 DUAL_SETTLE_TIMEOUT_S = 3.0
@@ -62,7 +65,7 @@ RECENT_EVENTS_MAXLEN = 30
 
 FATAL_INPUT_STATES = frozenset(('ps_stop', 'disconnected', 'invalid_input', 'out_of_order', 'source_changed'))
 ALLOWED_TELEOP_KEYS = frozenset({
-    'enabled', 'mode', 'arms', 'deadman_side', 'tip_offset_z_m',
+    'enabled', 'mode', 'arms', 'tip_offset_z_m',
     'linear_speed_m_s', 'angular_speed_rad_s', 'boost_linear_m_s', 'boost_angular_rad_s',
     'max_linear_accel_m_s2', 'max_angular_accel_rad_s2', 'hardware_rate_hz', 'speed_percent',
     'max_hardware_step_deg', 'max_lead_deg', 'max_tracking_error_deg',
@@ -115,8 +118,8 @@ def _req_int(value, name, *, minimum=0):
 
 def _validate(frame, clock, now):
     if hasattr(contract, 'validate_gamepad_input'):
-        return contract.validate_gamepad_input(frame, clock_id=clock, now_ns=now)
-    # Main lacks #937's public gamepad validator; keep this local fallback free of common._* internals.
+        return contract.validate_gamepad_input(frame, clock_id=clock, now_ns=now, max_age_ns=MAX_AGE)
+    # Remove the fallback when the minimum supported common version includes #937.
     if not isinstance(frame, dict):
         raise ValueError('invalid_message')
     try:
@@ -262,14 +265,6 @@ def _opt_bool(args, key, default):
     return args[key]
 
 
-def teleop_side(cfg):
-    configured = cfg.get('deadman_side')
-    side = os.environ.get('PIPER_TELEOP_SIDE', configured if configured is not None else 'any')
-    if side not in ('any', 'left', 'right') or ('deadman_side' in cfg and side != configured):
-        raise ValueError('Invalid or conflicting PiPER teleop side')
-    return side
-
-
 class TeleopControl:
     def __init__(self, ros2, config, runtime=None, *, lock=None, peer=None):
         self.ros = ros2
@@ -300,7 +295,9 @@ class TeleopControl:
         unknown_cfg = sorted(set(cfg) - ALLOWED_TELEOP_KEYS)
         if unknown_cfg:
             raise ValueError(f'Unknown teleop_control setting(s): {unknown_cfg}')
-        self.deadman_side = teleop_side(cfg)
+        if 'PIPER_TELEOP_SIDE' in os.environ:
+            raise ValueError('Remove PIPER_TELEOP_SIDE; use one driver with teleop_control.mode: dual.')
+        self.deadman_side = peer.side if peer is not None else 'any'
         self.can_interface = config.get('can_interface', 'can0')
         self.tip_offset_z_m = _cfg_num(cfg, 'tip_offset_z_m', TIP_OFFSET_Z_M, 0.0, 0.30)
         self.lin_speed = _cfg_num(cfg, 'linear_speed_m_s', DEFAULT_LIN_SPEED, 0.01, MAX_LIN_SPEED)
@@ -367,7 +364,7 @@ class TeleopControl:
         print(f'[teleop_control] {kind}{suffix}', flush=True)
 
     def _clear_feedback(self):
-        self.joints = self.pose = self._limits = None
+        self.joints = self.pose = self._limits = self._feedback_at = None
         self.width = self.gripper_closed = None
         self._settled_stamp = None
 
@@ -404,6 +401,10 @@ class TeleopControl:
                 self._block('release_required', error='viewpoint_changed')
 
     def get_tool(self):
+        # Manual calls: arm returns a snapshot after starting the worker;
+        # disarm bounds its join to 2 s per arm. Teaching exit waits for the
+        # actual hold result (5 s switch deadline plus preflight), not an ACP
+        # job: do not report completion early. Stop can interrupt the wait.
         schema = action_schema({
             'start': (['input_topic', 'invert_x', 'invert_y'],
                       'Bind PR #937 gamepad for input monitoring only (never opens CAN)'),
@@ -440,8 +441,6 @@ class TeleopControl:
                       'PR #937 Cartesian gamepad teleoperation (input-only on start; explicit arm for guarded CAN control).',
                       schema, topic_in=[{'format': 'data/teleop-gamepad'}])
         result['title'] = 'Teleop Control'
-        if self.deadman_side != 'any':
-            result['title'] += f' ({self.deadman_side})'
         return result
 
     def get_tools(self):
@@ -464,8 +463,7 @@ class TeleopControl:
         from rclpy.qos import qos_profile_sensor_data
         from std_msgs.msg import String
 
-        suffix = '' if self.deadman_side == 'any' else '_' + self.deadman_side
-        node = Node('piper_gamepad_teleop' + suffix, context=self.ros.ctx_core)
+        node = Node('piper_gamepad_teleop', context=self.ros.ctx_core)
         try:
             node.create_subscription(String, topic, lambda msg: self._receive(node, msg.data),
                                      qos_profile_sensor_data)
@@ -761,6 +759,7 @@ class TeleopControl:
 
                 with self.lock:
                     self.joints, self.pose, self._limits = feedback_q, pose, limits
+                    self._feedback_at = tick_start
                     if grip is not None:
                         self.width, self.gripper_closed = grip
                     now_ns = monotonic_ns()
@@ -1210,7 +1209,7 @@ class TeleopControl:
             input_state = 'stale' if stale else self.input_state
             limits = None
             if self._limits is not None:
-                elapsed = time.monotonic() - self._trace[-1]['monotonic_s']
+                elapsed = time.monotonic() - self._feedback_at
                 limits = {**self._limits, 'soft_margin_deg': self._limits['soft_margin_deg'].copy(),
                           'sample_age_ms': round(elapsed * 1000, 1)}
             info = {

@@ -5,10 +5,9 @@ can_interface: can0
 data_dir: /opt/phanthy-motus/data/piper
 async_actions: true
 teleop_control:
-  enabled: true  # Input-only gamepad binding on start; CAN motion still requires PIPER_MOTION_ENABLED=1 and explicit arm().
+  enabled: false  # Input-only gamepad binding on start; CAN motion still requires PIPER_MOTION_ENABLED=1 and explicit arm().
   # Single card: mode: dual plus arms.left/right.can_interface (see README).
-  # For separate deployments select one side per instance via PIPER_TELEOP_SIDE
-  # or deadman_side: left / right. Default any is for a single arm only.
+  # Single arm accepts L1 or R1. Dual mode routes L1 to left and R1 to right.
   # Tracking defaults (max_lead_deg: 4.0, max_tracking_error_deg: 6.0) are unloaded compatibility
   # ceilings informed by two PiPER #018 runs: (1) speed=10%, step=0.6 deg, lead=1.5 deg, max_err=3.0 deg
   # -> 3,852 frames, peak 1.28 deg; (2) speed=28%, step=1.5 deg, lead=4.0 deg, max_err=6.0 deg

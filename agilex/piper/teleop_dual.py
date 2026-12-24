@@ -1,5 +1,4 @@
 """One gamepad subscription, two guarded PiPER sessions, alternating motion only."""
-import os
 import threading
 
 from agilex.piper.runtime import PiperRuntime
@@ -9,9 +8,10 @@ from agilex.piper.teleop_control import TeleopControl
 class _DualPeerLink:
     """Declared public peer interface between alternating dual-arm sessions."""
 
-    def __init__(self, arms, peer_side):
+    def __init__(self, arms, side):
+        self.side = side
         self._arms = arms
-        self._peer_side = peer_side
+        self._peer_side = 'right' if side == 'left' else 'left'
 
     def _peer(self):
         return self._arms[self._peer_side]
@@ -40,9 +40,8 @@ class DualTeleopControl:
         cfg = config['teleop_control']
         arms = cfg.get('arms')
         if (not isinstance(arms, dict) or set(arms) != {'left', 'right'}
-                or config.get('can_transport', 'socketcan') != 'socketcan'
-                or 'PIPER_TELEOP_SIDE' in os.environ or 'deadman_side' in cfg):
-            raise ValueError('Dual teleop requires left/right SocketCAN arms and no single-side override.')
+                or config.get('can_transport', 'socketcan') != 'socketcan'):
+            raise ValueError('Dual teleop requires left/right SocketCAN arms.')
         if not config.get('can_interface') or not config.get('joint_limits_deg'):
             raise ValueError('Dual teleop requires a primary CAN interface and joint limits.')
         self.arms = {}
@@ -58,7 +57,7 @@ class DualTeleopControl:
                 raise ValueError('Each arm needs an explicit CAN interface.')
             if (interface == config['can_interface']) != (side == 'left'):
                 raise ValueError('Left must use the primary CAN interface; right must use a different one.')
-            settings = {**cfg, 'deadman_side': side}
+            settings = cfg.copy()
             for key in ('workspace', 'tip_offset_z_m'):
                 if key in params:
                     settings[key] = params[key]
@@ -67,10 +66,9 @@ class DualTeleopControl:
             if side == 'right':
                 local['data_dir'] = str(runtime.data_dir / 'teleop-right')
                 owner = PiperRuntime(local)
-            peer_side = 'right' if side == 'left' else 'left'
             try:
                 arm = TeleopControl(ros, local, runtime=owner, lock=self.lock,
-                                    peer=_DualPeerLink(self.arms, peer_side))
+                                    peer=_DualPeerLink(self.arms, side))
             except Exception:
                 if side == 'right':
                     owner.stop()

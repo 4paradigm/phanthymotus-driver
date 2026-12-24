@@ -76,8 +76,10 @@ def diagnose(endpoint, photos=0):
         cards = [t["name"] for t in rpc(endpoint,"tools/list")["tools"]]
         expected = {"arm_control", "joints", "model", "piper_photo", "piper_camera_live",
                     "piper_camera_depth", "ext_camera"}
-        if not expected <= set(cards) <= expected | {"teleop_control"}:
-            raise RuntimeError(f"Production tools mismatch: expected {sorted(expected)}, received {sorted(cards)}")
+        missing = expected - set(cards)
+        unexpected = set(cards) - expected - {"teleop_control"}
+        if missing or unexpected:
+            raise RuntimeError(f"Production tools mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}")
         return cards
     cards = check("cards", check_cards)
     def snapshot(key):
