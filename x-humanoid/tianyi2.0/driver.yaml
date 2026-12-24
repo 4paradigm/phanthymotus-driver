@@ -37,9 +37,11 @@ cards:
   - { name: head_gesture,       type: actuator }
   - { name: head_servo,         type: actuator }
   - { name: arm,                type: actuator }
+  - { name: arm_servo,          type: actuator }
   - { name: arm_gesture,        type: actuator }
   - { name: waist,              type: actuator }
   - { name: hand,               type: actuator }
+  - { name: eef_grasp,          type: actuator }
   - { name: tts,                type: actuator }
   - { name: voice_play,         type: actuator }
   - { name: nav,                type: actuator }

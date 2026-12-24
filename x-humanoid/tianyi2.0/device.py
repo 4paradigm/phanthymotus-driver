@@ -1972,6 +1972,30 @@ class DepthCameraPlugin:
         self._max_hz = max(1.0, min(float(plugin_config.get("hz", 15)), 30.0))
         self._body_frame = _os.environ.get("CAMERA_BODY_FRAME", "base_link")
         self._body_mount_topic = f"/{namespace}/camera/head/depth/body_mount"
+        self._torso_mount_topic = f"/{namespace}/camera/head/depth/torso_mount"
+        raw_xyz = plugin_config.get("torso_cam_xyz")
+        if raw_xyz is not None:
+            if (
+                isinstance(raw_xyz, (list, tuple))
+                and len(raw_xyz) == 3
+                and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in raw_xyz)
+            ):
+                self._torso_cam_xyz = tuple(float(v) for v in raw_xyz)
+            else:
+                print(f"[CameraDepthPlugin] WARNING: ignoring malformed torso_cam_xyz={raw_xyz!r}", flush=True)
+                self._torso_cam_xyz = None
+        else:
+            self._torso_cam_xyz = None
+        raw_pitch = plugin_config.get("torso_cam_pitch_deg")
+        if raw_pitch is not None:
+            if isinstance(raw_pitch, (int, float)) and not isinstance(raw_pitch, bool) and math.isfinite(float(raw_pitch)):
+                self._torso_cam_pitch_deg = float(raw_pitch)
+            else:
+                print(f"[CameraDepthPlugin] WARNING: ignoring malformed torso_cam_pitch_deg={raw_pitch!r}", flush=True)
+                self._torso_cam_pitch_deg = None
+        else:
+            self._torso_cam_pitch_deg = None
+        self._torso_accuracy_validated = plugin_config.get("torso_accuracy_validated", False) is True
         self._body_mount = None
         self._last_published_at = 0.0
         self._last_received_at = None
@@ -2055,9 +2079,18 @@ class DepthCameraPlugin:
             self._pub = self._pub_node.create_publisher(_CI, self._topic, latest_qos)
         if self._body_mount is None:
             from head_body_mount import HeadBodyMountSource
+            torso_pitch_rad = (
+                math.radians(float(self._torso_cam_pitch_deg))
+                if self._torso_cam_pitch_deg is not None
+                else None
+            )
             self._body_mount = HeadBodyMountSource(
                 self._sub_node, self._pub_node, self._body_mount_topic,
                 body_frame=self._body_frame,
+                torso_topic=self._torso_mount_topic,
+                torso_cam_xyz=self._torso_cam_xyz,
+                torso_pitch_offset_rad=torso_pitch_rad,
+                torso_accuracy_validated=self._torso_accuracy_validated,
             )
         if not self._camera_info_subscriptions:
             for stream in ("depth", "color"):
@@ -2368,6 +2401,11 @@ class DepthCameraPlugin:
         if output_camera is not None:
             target = "color" if registered else "depth"
             mount = self._body_mount.declaration(frame_id) if self._body_mount is not None else None
+            torso_mount = (
+                self._body_mount.torso_declaration(frame_id)
+                if self._body_mount is not None
+                else None
+            )
             vendor = {
                 "input_topic": "/ob_camera_head/depth/image_raw",
                 "frame_id": frame_id,
@@ -2383,6 +2421,8 @@ class DepthCameraPlugin:
             }
             if mount is not None:
                 vendor["body_mount"] = mount
+            if torso_mount is not None:
+                vendor["mounts"] = ([mount] if mount is not None else []) + [torso_mount]
             declaration = build(
                 topic=self._topic, id=f"x-humanoid/tianyi2.0/head/{target}",
                 format="image/depth-zlib", width=640, height=480, distortion_model="pinhole",
@@ -3883,7 +3923,11 @@ class ArmPlugin:
             print(f"[ArmPlugin] WARNING: msg import failed ({e})")
 
     def stop(self):
-        pass
+        self._sequence.cancel()
+
+    def is_active(self) -> bool:
+        """True while a discrete arm.move_traj sequence is running."""
+        return self._sequence.is_active()
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action == "move_pos":
@@ -3897,6 +3941,7 @@ class ArmPlugin:
             check = self._feedback.preflight(self._pos_publisher, motor_ids)
             if check is not None:
                 return check
+            self._sequence.cancel()
             baseline_seq, baseline = self._feedback.snapshot(motor_ids)
             result = self._send_pos(poses, speed)
             if "error" in result:
@@ -3924,6 +3969,7 @@ class ArmPlugin:
             check = self._feedback.preflight(self._ctrl_publisher, motor_ids)
             if check is not None:
                 return check
+            self._sequence.cancel()
             baseline_seq, baseline = self._feedback.snapshot(motor_ids)
             result = self._send_ctrl(poses, kp, kd)
             if "error" in result:
@@ -3945,6 +3991,7 @@ class ArmPlugin:
                 "independent_bilateral_positions": True,
             }
         elif action == "stop":
+            self._sequence.cancel()
             return {"state": "idle"}
         return {"error": f"unknown action: {action}"}
 
@@ -4267,6 +4314,12 @@ class ArmPlugin:
             return {"error": str(e)}
 
 
+# Public module-level aliases for shared arm joint limits (kept as literals on
+# `ArmPlugin` so AST-based contract tests like `tests/test_tianyi_weigh.py` still pass).
+LEFT_ARM_POSE_LIMITS_DEG = ArmPlugin._LEFT_POSE_LIMITS
+RIGHT_ARM_POSE_LIMITS_DEG = ArmPlugin._RIGHT_POSE_LIMITS
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # ArmGesturePlugin (actuator)
 # ══════════════════════════════════════════════════════════════════════════════
@@ -4441,6 +4494,10 @@ class ArmGesturePlugin:
 
     def stop(self):
         self._sequence.cancel()
+
+    def is_active(self) -> bool:
+        """True while a discrete arm trajectory sequence is running."""
+        return self._sequence.is_active()
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action in ("start", "info"):

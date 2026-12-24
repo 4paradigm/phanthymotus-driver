@@ -678,6 +678,186 @@ def test_velocity_limit_rejects():
     assert len(apply.calls) == 1
 
 
+def test_velocity_limit_tolerates_single_burst_jitter_when_opted_in_only():
+    """Default ControlSink strictly enforces wall-clock dt (unchanged for existing drivers).
+    With `burst_velocity_window=True`, single-frame bridge jitter passes at the declared
+    max_velocity while sustained faster-than-limit stepping (including past the 16-entry
+    history cap) is still rejected."""
+    raw = descriptor_dict()
+    del raw["limits"]["max_delta_per_step"]
+    raw["limits"]["max_velocity"] = [0.5, 0.5]  # rad/s at expected_hz=30 (nom_dt=33.3 ms)
+
+    # 1. Default (opt-in off): 14 ms burst at 0.014 rad = 1.0 rad/s > 0.5 -> REJECTED!
+    clock_strict, apply_strict = FakeClock(), Recorder()
+    strict_sink = ControlSink(parse_descriptor(raw), apply_strict, clock=clock_strict, wall_clock=clock_strict)
+    assert strict_sink.submit(message(clock_strict, [0.0, 0.0], seq=1)).verdict is Verdict.APPLIED
+    clock_strict.advance(52)
+    assert strict_sink.submit(message(clock_strict, [0.014, 0.0], seq=2)).verdict is Verdict.APPLIED
+    clock_strict.advance(14)
+    assert strict_sink.submit(message(clock_strict, [0.028, 0.0], seq=3)).verdict is Verdict.REJECTED
+
+    # 2. Opt-in `burst_velocity_window=True`: single bridge burst passes, sustained overspeed rejected!
+    clock, apply = FakeClock(), Recorder()
+    sink = ControlSink(
+        parse_descriptor(raw), apply, clock=clock, wall_clock=clock, burst_velocity_window=True
+    )
+    assert sink.has_baseline is False
+
+    # Frame 1 at t=0
+    assert sink.submit(message(clock, [0.0, 0.0], seq=1)).verdict is Verdict.APPLIED
+    assert sink.has_baseline is True
+    # Advance >16 normal frames to exercise the 16-entry history cap cleanly
+    pos = 0.0
+    prod_ms = clock()
+    for seq in range(2, 22):
+        clock.advance(34)
+        prod_ms += 34
+        pos += 0.010  # ~0.294 rad/s <= 0.5
+        assert sink.submit(message(clock, [pos, 0.0], seq=seq, stamp_ms=prod_ms)).verdict is Verdict.APPLIED
+    assert len(sink._apply_history) <= 16
+
+    # Delayed frame + 14 ms bridge burst where sender produced at nominal 33 ms cadence -> ACCEPTED
+    clock.advance(52)
+    prod_ms += 33
+    pos += 0.014
+    assert sink.submit(message(clock, [pos, 0.0], seq=22, stamp_ms=prod_ms)).verdict is Verdict.APPLIED
+    clock.advance(14)
+    prod_ms += 33
+    pos += 0.014
+    assert sink.submit(message(clock, [pos, 0.0], seq=23, stamp_ms=prod_ms)).verdict is Verdict.APPLIED
+    # Repeating 33/50/16 ms bridge arrival jitter at nominal 33 ms sender cadence -> ACCEPTED
+    seq_n = 23
+    for dt_ms in (33, 50, 16, 33, 50, 17, 33):
+        clock.advance(dt_ms)
+        prod_ms += 33
+        seq_n += 1
+        pos += 0.014
+        assert sink.submit(message(clock, [pos, 0.0], seq=seq_n, stamp_ms=prod_ms)).verdict is Verdict.APPLIED
+
+    # Buggy sender genuinely producing frames every 14 ms (small stamp_ms gap) -> REJECTED immediately!
+    clock.advance(14)
+    seq_n += 1
+    bad_fast = sink.submit(message(clock, [pos + 0.014, 0.0], seq=seq_n, stamp_ms=prod_ms + 14))
+    assert bad_fast.verdict is Verdict.REJECTED
+    assert "would move at" in bad_fast.reason
+
+    # Sender forging nominal +33 ms stamp_ms every 10 ms wall time -> REJECTED by wall-clock window!
+    rejected = False
+    for _ in range(4):
+        clock.advance(10)
+        prod_ms += 33
+        seq_n += 1
+        pos += 0.014
+        out = sink.submit(message(clock, [pos, 0.0], seq=seq_n, stamp_ms=prod_ms))
+        if out.verdict is Verdict.REJECTED:
+            assert "would move at" in out.reason
+            rejected = True
+            break
+    assert rejected is True
+
+    # Exact boundary test: sender stepping at EXACT max_delta_per_step (0.0165 rad = 0.5 rad/s * 33 ms)
+    # with bunched bridge arrival times 0/40/60/90/120 ms MUST NOT false-reject!
+    clock2, apply2 = FakeClock(), Recorder()
+    sink2 = ControlSink(
+        raw,
+        apply2,
+        clock=clock2,
+        wall_clock=clock2,
+        burst_velocity_window=True,
+    )
+    arrivals = (0, 40, 60, 90, 120)
+    stamps = (0, 33, 66, 99, 132)
+    t0 = clock2()
+    for idx, (arr, st) in enumerate(zip(arrivals, stamps), start=1):
+        if idx > 1:
+            clock2.advance(arr - arrivals[idx - 2])
+        out = sink2.submit(message(clock2, [0.0165 * (idx - 1), 0.0], seq=idx, stamp_ms=t0 + st))
+        assert out.verdict is Verdict.APPLIED, (idx, arr, out)
+
+    # High-rate blast hole check: 1 ms wall spacing with forged +33 ms stamps at 0.0165/step
+    # MUST be rejected by frame 3 (2 ms wall time), well before the 16-entry history cap!
+    clock3, apply3 = FakeClock(), Recorder()
+    sink3 = ControlSink(
+        raw,
+        apply3,
+        clock=clock3,
+        wall_clock=clock3,
+        burst_velocity_window=True,
+    )
+    t3 = clock3()
+    assert sink3.submit(message(clock3, [0.0, 0.0], seq=1, stamp_ms=t3)).verdict is Verdict.APPLIED
+    clock3.advance(1)
+    assert sink3.submit(message(clock3, [0.0165, 0.0], seq=2, stamp_ms=t3 + 33)).verdict is Verdict.APPLIED
+    clock3.advance(1)
+    blast_out = sink3.submit(message(clock3, [0.0330, 0.0], seq=3, stamp_ms=t3 + 66))
+    assert blast_out.verdict is Verdict.REJECTED
+    assert "would move at" in blast_out.reason
+
+    # Same-millisecond (wall_dt == 0) blast MUST NOT bypass max_velocity either:
+    # frame 1 & frame 2 at t=0 ms -> frame 3 at t=0 ms with forged +33 ms stamps is rejected!
+    clock4, apply4 = FakeClock(), Recorder()
+    sink4 = ControlSink(
+        raw,
+        apply4,
+        clock=clock4,
+        wall_clock=clock4,
+        burst_velocity_window=True,
+    )
+    t4 = clock4()
+    assert sink4.submit(message(clock4, [0.0, 0.0], seq=1, stamp_ms=t4)).verdict is Verdict.APPLIED
+    assert sink4.submit(message(clock4, [0.0165, 0.0], seq=2, stamp_ms=t4 + 33)).verdict is Verdict.APPLIED
+    same_ms_blast = sink4.submit(message(clock4, [0.0330, 0.0], seq=3, stamp_ms=t4 + 66))
+    assert same_ms_blast.verdict is Verdict.REJECTED
+    assert "would move at" in same_ms_blast.reason
+
+    # Sustained forged-stamp boundary check (pins the exact 200 ms retention-window bound):
+    # At 0.5 rad/s limit (0.0165 rad per 33 ms tick, 200 ms history floor, 0.6-tick = 20 ms slack):
+    # - 31 ms wall spacing (~1.07x) stays within `wall_span + 20 ms` across the 200 ms window -> APPLIED.
+    # - 30 ms wall spacing (~1.10x) reaches 7*0.0165/(210+20 ms) = 0.502 > 0.500 by frame 8 -> REJECTED.
+    # - 26 ms wall spacing (~1.28x) is rejected even earlier -> REJECTED.
+    clock5, apply5 = FakeClock(), Recorder()
+    sink5 = ControlSink(raw, apply5, clock=clock5, wall_clock=clock5, burst_velocity_window=True)
+    t5 = clock5()
+    assert sink5.submit(message(clock5, [0.0, 0.0], seq=1, stamp_ms=t5)).verdict is Verdict.APPLIED
+    for seq_n in range(2, 10):
+        clock5.advance(31)
+        out = sink5.submit(message(clock5, [0.0165 * (seq_n - 1), 0.0], seq=seq_n, stamp_ms=t5 + 33 * (seq_n - 1)))
+        assert out.verdict is Verdict.APPLIED, (seq_n, out)
+
+    for fast_wall_ms in (30, 26):
+        clock6, apply6 = FakeClock(), Recorder()
+        sink6 = ControlSink(raw, apply6, clock=clock6, wall_clock=clock6, burst_velocity_window=True)
+        t6 = clock6()
+        assert sink6.submit(message(clock6, [0.0, 0.0], seq=1, stamp_ms=t6)).verdict is Verdict.APPLIED
+        rejected_sustained = False
+        for seq_n in range(2, 12):
+            clock6.advance(fast_wall_ms)
+            out = sink6.submit(message(clock6, [0.0165 * (seq_n - 1), 0.0], seq=seq_n, stamp_ms=t6 + 33 * (seq_n - 1)))
+            if out.verdict is Verdict.REJECTED:
+                assert "would move at" in out.reason
+                rejected_sustained = True
+                break
+        assert rejected_sustained is True, f"expected sustained {fast_wall_ms} ms spacing to be rejected"
+
+    # High-rate (200 Hz, 5 ms spacing) micro-step blast (> 16 frames within 200 ms) must
+    # preserve the oldest 200 ms anchor rather than evicting it at entry #16, keeping
+    # the sustained velocity ceiling bounded to <= 1.15x max_velocity at any blast rate.
+    clock7, apply7 = FakeClock(), Recorder()
+    sink7 = ControlSink(raw, apply7, clock=clock7, wall_clock=clock7, burst_velocity_window=True)
+    t7 = clock7()
+    assert sink7.submit(message(clock7, [0.0, 0.0], seq=1, stamp_ms=t7)).verdict is Verdict.APPLIED
+    rejected_200hz = False
+    for seq_n in range(2, 45):
+        clock7.advance(5)
+        # 0.0029 rad / 5 ms = 0.58 rad/s (1.16x of 0.5 rad/s) with forged +6 ms stamps
+        out = sink7.submit(message(clock7, [0.0029 * (seq_n - 1), 0.0], seq=seq_n, stamp_ms=t7 + 6 * (seq_n - 1)))
+        if out.verdict is Verdict.REJECTED:
+            assert "would move at" in out.reason
+            rejected_200hz = True
+            break
+    assert rejected_200hz is True, "200 Hz micro-step blast at 1.16x max_velocity must be rejected"
+
+
 # ── 7. force-torque abort ────────────────────────────────────────────────────
 
 def test_force_torque_over_threshold_aborts_and_blocks_further_commands():
@@ -1337,3 +1517,47 @@ def test_a_non_boolean_advisory_is_refused():
     raw["groups"][1]["advisory"] = "false"
     with pytest.raises(DescriptorError, match="advisory"):
         parse_descriptor(raw)
+
+
+def test_default_non_burst_sink_keeps_velocity_check_after_rebase():
+    """On the default (`burst_velocity_window=False`) path, `rebase()` must NOT bypass
+    `max_velocity` on the first post-rebase command."""
+    clock = FakeClock()
+    applied = []
+    raw = descriptor_dict()
+    raw["limits"]["max_velocity"] = [1.0, 1.0]
+    raw["limits"]["max_delta_per_step"] = [100.0, 100.0]
+    sink = make_sink(clock, lambda v, m: applied.append(v), parse_descriptor(raw))
+    assert sink.submit(message(clock, [0.0, 0.0], seq=1)).verdict is Verdict.APPLIED
+    sink.rebase([0.0, 0.0])
+    clock.advance(50)  # 0.2 rad / 0.05 s = 4.0 rad/s > 1.0 rad/s -> MUST reject
+    outcome = sink.submit(message(clock, [0.2, 0.0], seq=2))
+    assert outcome.verdict is Verdict.REJECTED
+    assert "velocity" in outcome.reason.lower() or "limit" in outcome.reason.lower()
+
+
+def test_burst_sink_stats_surfaces_effective_velocity_ceiling_and_strict_hard_limits():
+    """`ControlSink.stats()` exposes `effective_velocity_ceiling_factor` when
+    `burst_velocity_window=True`, and hard-limit rejection remains strictly unchanged
+    for every value outside `[lower, upper]`."""
+    clock = FakeClock()
+    applied = []
+    raw = descriptor_dict()
+    raw["limits"]["lower"] = [-0.035, -1.0]
+    raw["limits"]["upper"] = [2.6, 1.0]
+    raw["limits"]["max_delta_per_step"] = [0.02, 0.05]
+    raw["limits"]["max_velocity"] = [0.6, 1.0]
+
+    sink = ControlSink(
+        parse_descriptor(raw),
+        lambda v, m: applied.append(v),
+        clock=clock,
+        wall_clock=clock,
+        burst_velocity_window=True,
+    )
+    assert sink.stats()["effective_velocity_ceiling_factor"] == pytest.approx(1.3)
+    sink.rebase([-0.098, 0.0])
+    clock.advance(40)
+    assert sink.submit(message(clock, [-0.08, 0.0], seq=1)).verdict is Verdict.REJECTED
+
+
