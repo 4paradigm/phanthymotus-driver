@@ -445,9 +445,11 @@ class TianyiDeviceBundle:
             self._plugins.append(NavPlugin(plugins_cfg["nav"], namespace, ros2, slamtec_client))
             print("[bundle] NavPlugin loaded")
 
+        home = None
         if plugins_cfg.get("home", {}).get("enabled", False):
             from device import HomePlugin
-            self._plugins.append(HomePlugin(plugins_cfg["home"], namespace, ros2, slamtec_client))
+            home = HomePlugin(plugins_cfg["home"], namespace, ros2, slamtec_client)
+            self._plugins.append(home)
             print("[bundle] HomePlugin loaded")
 
         if plugins_cfg.get("voice_chat", {}).get("enabled", False):
@@ -456,7 +458,10 @@ class TianyiDeviceBundle:
             print("[bundle] VoiceChatActuatorPlugin loaded")
         if plugins_cfg.get("controlled_spatial", {}).get("enabled", False):
             from controlled_spatial import ControlledSpatialPlugin
-            self._plugins.append(ControlledSpatialPlugin(plugins_cfg["controlled_spatial"], namespace, ros2, slamtec_client))
+            spatial = ControlledSpatialPlugin(plugins_cfg["controlled_spatial"], namespace, ros2, slamtec_client)
+            self._plugins.append(spatial)
+            if home is not None:
+                home.save_docks = spatial.save_docks
             print("[bundle] ControlledSpatialPlugin loaded")
 
         if plugins_cfg.get("controlled_spatial_map", {}).get("enabled", False):

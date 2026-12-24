@@ -133,7 +133,7 @@ def test_home_poll_only_completes_on_done_success():
 
 
 def test_home_poll_does_not_complete_when_action_disappears():
-    module, home, _ = _plugin({"action_state": -1})
+    module, home, client = _plugin({"action_state": -1})
     calls = []
     module._acp_notify = lambda *args: calls.append(args)
     home._MISSING_ACTION_TIMEOUT = -1
@@ -141,6 +141,53 @@ def test_home_poll_does_not_complete_when_action_disappears():
     home._poll_loop("a", "go_home", {})
     assert calls[0][1] == "error"
     assert calls[0][2]["error"] == "action_disappeared"
+    assert client.calls == []
+
+
+def test_home_poll_failed_result_does_not_cancel():
+    module, home, client = _plugin({"action_state": 4, "result": 1, "reason": "blocked", "action_id": 1})
+    client.get_power_status = lambda: {}
+    calls = _notes(module)
+    home._active_poll = "a"
+    home._poll_loop("a", "go_home", {}, 1)
+    assert client.calls == []
+    assert calls[0][1:3] == ("error", {"action": "go_home", "error": "blocked", "elapsed": calls[0][2]["elapsed"]})
+
+
+def test_give_up_reports_no_current_chassis_action():
+    module, home, client = _plugin({"action_state": -1})
+    calls = _notes(module)
+    home._active_poll = "a"
+    home._give_up("a", 1, {"action": "go_home", "error": "stall_timeout"})
+    assert client.calls == []
+    assert calls[0][2]["chassis_cancelled"] is False
+    assert calls[0][2]["chassis_cancel_error"] == "no current chassis action"
+
+
+def test_dock_changes_are_saved_with_the_map():
+    _, home, client = _plugin({})
+    client.delete_home_dock = client.clear_home_docks = lambda *_: {"raw": True}
+    saves = []
+    home.save_docks = lambda: saves.append(1) or {"saved": True, "count": 1}
+    for action, args in (("register_dock", {"display_name": "main"}), ("set_dock", {"dock_id": "dock-a"}),
+                         ("delete_dock", {"dock_id": "dock-a"}), ("clear_docks", {})):
+        assert home.dispatch(action, args)["persistence"] == {"saved": True, "count": 1}
+    assert len(saves) == 4
+
+
+def test_failed_dock_change_is_not_saved():
+    _, home, client = _plugin({})
+    client.clear_home_docks = client.delete_home_dock = lambda *_: {"error": "HTTP 500"}
+    home.save_docks = lambda: (_ for _ in ()).throw(AssertionError("must not save"))
+    assert "persistence" not in home.dispatch("clear_docks", {})
+    assert "persistence" not in home.dispatch("delete_dock", {"dock_id": "dock-a"})
+
+
+def test_register_without_controlled_spatial_says_it_is_not_saved():
+    _, home, _ = _plugin({})
+    result = home.dispatch("register_dock", {"display_name": "main"})
+    assert result["state"] == "registered_and_selected"
+    assert result["persistence"]["saved"] is False
 
 
 def _give_up(current_id, *, stall, timeout):
@@ -242,7 +289,7 @@ def test_give_up_after_stop_neither_cancels_nor_reports():
     calls = _notes(module)
     home._active_poll = "a"
     home.stop()
-    module._give_up_poll(home, "home", "a", 1, {"action": "go_home", "error": "stall_timeout"})
+    home._give_up("a", 1, {"action": "go_home", "error": "stall_timeout"})
     assert client.calls == []
     assert calls == []
 
@@ -287,3 +334,14 @@ def test_nav_give_up_leaves_newer_chassis_action_alone():
     assert client.calls == []
     assert calls[0][2]["error"] == "stall_timeout"
     assert calls[0][2]["chassis_cancelled"] is False
+
+
+def test_nav_give_up_after_stop_neither_cancels_nor_reports():
+    module, nav, client = _nav({"action_state": 1, "result": 0, "action_id": 1})
+    calls = _notes(module)
+    nav._active_poll = "a"
+    nav.stop()
+    nav._poll_loop("a", "move_to", {}, 1)
+    nav._give_up("a", 1, {"action": "move_to", "error": "stall_timeout"})
+    assert client.calls == []
+    assert calls == []

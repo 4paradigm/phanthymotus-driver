@@ -315,6 +315,10 @@ class SlamtecClient:
         """List all registered docks (requires Slamtec firmware >= 4.3.2)."""
         return self._get("/api/core/slam/v1/homedocks")
 
+    def set_home_docks(self, docks: list[dict]) -> dict:
+        """Replace all registered docks (id, pose and metadata of each)."""
+        return self._put("/api/core/slam/v1/homedocks", docks)
+
     def register_home_dock(self, display_name: str) -> dict:
         """Register a dock at the robot's current position."""
         return self._post("/api/core/slam/v1/homedocks/:register", {

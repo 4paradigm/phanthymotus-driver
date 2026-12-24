@@ -6317,45 +6317,79 @@ class VoicePlayActuatorPlugin:
                     "timestamp_ms": int(time.time() * 1000)}
 
 
-def _give_up_poll(plugin, tool: str, action_id: str, chassis_id, result: dict):
-    """Report a poll loop's failure and cancel the chassis action it started.
+class _ChassisActionPoll:
+    """Owns the one chassis action a card is waiting on, and how it gives up."""
 
-    Does nothing when the poll is no longer active (card stopped, explicit
-    cancel or a newer action): that poll would have exited silently anyway.
-    The chassis action is cancelled only while ``actions/:current`` still
-    reports ``chassis_id``; an action that replaced it is left alone. Checking
-    and cancelling are two requests, so an action that becomes current in the
-    milliseconds between them would be the one cancelled.
-    """
-    with plugin._poll_lock:
-        if plugin._active_poll != action_id:
+    _TOOL = ""
+
+    def __init__(self, slamtec_client):
+        self._slamtec = slamtec_client
+        self._poll_lock = threading.Lock()
+        self._active_poll: str | None = None
+
+    def _start_poll(self, action: str, api_result: dict, context: dict) -> str:
+        """Poll the chassis action just started; its outcome is reported over ACP."""
+        from uuid import uuid4
+        action_id = f"{self._TOOL}_{action}_{uuid4().hex[:8]}"
+        with self._poll_lock:
+            self._active_poll = action_id
+        chassis_id = api_result.get("action_id") if isinstance(api_result, dict) else None
+        threading.Thread(
+            target=self._poll_loop,
+            args=(action_id, action, context, chassis_id),
+            daemon=True,
+        ).start()
+        return action_id
+
+    def _is_polling(self, action_id: str) -> bool:
+        with self._poll_lock:
+            return self._active_poll == action_id
+
+    def _clear_poll(self) -> None:
+        with self._poll_lock:
+            self._active_poll = None
+
+    def _give_up(self, action_id: str, chassis_id, result: dict) -> None:
+        """Report a poll loop's failure and cancel the chassis action it started.
+
+        Does nothing when the poll is no longer active (card stopped, explicit
+        cancel or a newer action): that poll would have exited silently anyway.
+        The chassis action is cancelled only while ``actions/:current`` still
+        reports ``chassis_id``; an action that replaced it is left alone.
+        Checking and cancelling are two requests, so an action that becomes
+        current in the milliseconds between them would be the one cancelled.
+        """
+        if not self._is_polling(action_id):
             return
-    result["chassis_cancelled"] = False
-    try:
-        if chassis_id is None:
-            result["chassis_cancel_error"] = "start response had no action_id"
-        else:
-            current = plugin._slamtec.get_nav_status()
-            if isinstance(current, dict) and current.get("error"):
-                result["chassis_cancel_error"] = f"status unavailable: {current['error']}"
-            elif str(current.get("action_id")) == str(chassis_id):
-                cancel = plugin._slamtec.cancel_action()
-                if isinstance(cancel, dict) and cancel.get("error"):
-                    result["chassis_cancel_error"] = cancel["error"]
-                else:
-                    result["chassis_cancelled"] = True
-    except Exception as exc:
-        result["chassis_cancel_error"] = str(exc)
-    _acp_notify(action_id, "error", result, tool)
+        result["chassis_cancelled"] = False
+        try:
+            if chassis_id is None:
+                result["chassis_cancel_error"] = "start response had no action_id"
+            else:
+                current = self._slamtec.get_nav_status()
+                if current.get("error"):
+                    result["chassis_cancel_error"] = f"status unavailable: {current['error']}"
+                elif current.get("action_id") is None:
+                    result["chassis_cancel_error"] = "no current chassis action"
+                elif str(current["action_id"]) == str(chassis_id):
+                    cancel = self._slamtec.cancel_action()
+                    if isinstance(cancel, dict) and cancel.get("error"):
+                        result["chassis_cancel_error"] = cancel["error"]
+                    else:
+                        result["chassis_cancelled"] = True
+        except Exception as exc:
+            result["chassis_cancel_error"] = str(exc)
+        _acp_notify(action_id, "error", result, self._TOOL)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # NavPlugin (actuator)
 # ══════════════════════════════════════════════════════════════════════════════
 
-class NavPlugin:
+class NavPlugin(_ChassisActionPoll):
     """底盘导航控制 — 自主导航/遥控/旋转"""
 
+    _TOOL = "nav"
     _ACP_ACTIONS = frozenset(("move_to", "rotate", "rotate_to"))
     _POLL_INTERVAL = 1.0
     _STALL_TIMEOUT = 60.0
@@ -6364,9 +6398,7 @@ class NavPlugin:
     def __init__(self, plugin_config: dict, namespace: str, ros2, slamtec_client):
         self._ns = namespace
         self._ros2 = ros2
-        self._slamtec = slamtec_client
-        self._poll_lock = threading.Lock()
-        self._active_poll: str | None = None
+        super().__init__(slamtec_client)
 
         # cmd_vel publisher for direct velocity control (domain 0)
         self._vel_node = Node("tianyi2_nav_vel", context=ros2.ctx_tianyi)
@@ -6431,7 +6463,7 @@ class NavPlugin:
             print(f"[NavPlugin] WARNING: msg import failed ({e})")
 
     def stop(self):
-        pass
+        self._clear_poll()
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action == "move_to":
@@ -6480,8 +6512,7 @@ class NavPlugin:
 
         elif action == "cancel":
             result = self._slamtec.cancel_current_action()
-            with self._poll_lock:
-                self._active_poll = None
+            self._clear_poll()
             # Also stop cmd_vel
             if self._vel_pub:
                 try:
@@ -6499,20 +6530,6 @@ class NavPlugin:
             return {"state": "ready"}
         return {"error": f"unknown action: {action}"}
 
-    def _start_poll(self, action: str, api_result: dict, context: dict) -> str | None:
-        """Start ACP polling thread for a Slamtec action. Returns action_id or None."""
-        from uuid import uuid4
-        action_id = f"nav_{action}_{uuid4().hex[:8]}"
-        with self._poll_lock:
-            self._active_poll = action_id
-        chassis_id = api_result.get("action_id") if isinstance(api_result, dict) else None
-        threading.Thread(
-            target=self._poll_loop,
-            args=(action_id, action, context, chassis_id),
-            daemon=True,
-        ).start()
-        return action_id
-
     def _poll_loop(self, action_id: str, action: str, context: dict, chassis_id=None):
         """Poll Slamtec for action completion, then fire ACP callback."""
         t0 = time.time()
@@ -6521,9 +6538,8 @@ class NavPlugin:
 
         while True:
             time.sleep(self._POLL_INTERVAL)
-            with self._poll_lock:
-                if self._active_poll != action_id:
-                    return
+            if not self._is_polling(action_id):
+                return
             elapsed = time.time() - t0
 
             # Check if action is still running
@@ -6534,7 +6550,7 @@ class NavPlugin:
 
             if current.get("error"):
                 if elapsed > self._ACTION_TIMEOUT:
-                    _give_up_poll(self, "nav", action_id, chassis_id, {
+                    self._give_up(action_id, chassis_id, {
                         "action": action, "error": current["error"],
                         "elapsed": round(elapsed, 1), **context,
                     })
@@ -6576,7 +6592,7 @@ class NavPlugin:
                             last_pose = pose
                             last_move_time = time.time()
                         elif time.time() - last_move_time > self._STALL_TIMEOUT:
-                            _give_up_poll(self, "nav", action_id, chassis_id, {
+                            self._give_up(action_id, chassis_id, {
                                 "action": action, "error": "stall_timeout",
                                 "elapsed": round(elapsed, 1), **context,
                             })
@@ -6589,7 +6605,7 @@ class NavPlugin:
 
             # Hard timeout
             if elapsed > self._ACTION_TIMEOUT:
-                _give_up_poll(self, "nav", action_id, chassis_id, {
+                self._give_up(action_id, chassis_id, {
                     "action": action, "error": "timeout", "elapsed": self._ACTION_TIMEOUT, **context,
                 })
                 return
@@ -6599,9 +6615,10 @@ class NavPlugin:
 # HomePlugin (actuator)
 # ══════════════════════════════════════════════════════════════════════════════
 
-class HomePlugin:
+class HomePlugin(_ChassisActionPoll):
     """充电桩管理与回桩控制。回桩动作通过 ACP 异步报告最终结果。"""
 
+    _TOOL = "home"
     _POLL_INTERVAL = 1.0
     _STALL_TIMEOUT = 60.0
     _ACTION_TIMEOUT = 180.0
@@ -6609,9 +6626,9 @@ class HomePlugin:
 
     def __init__(self, plugin_config: dict, namespace: str, ros2, slamtec_client):
         self._ns = namespace
-        self._slamtec = slamtec_client
-        self._poll_lock = threading.Lock()
-        self._active_poll: str | None = None
+        super().__init__(slamtec_client)
+        # Set by the bundle: saves the chassis docks with the loaded map.
+        self.save_docks = None
 
     def get_tool(self) -> dict:
         return {
@@ -6640,7 +6657,7 @@ class HomePlugin:
                 "x-resource": "base",
                 "x-action-params": {
                     "list_docks": {"params": [], "description": "列出当前地图已注册的全部充电桩，返回名称、dock_id 与位姿；可据此选择或删除充电桩"},
-                    "register_dock": {"params": ["display_name"], "description": "将机器人当前定位位姿保存为一个新充电桩，并自动设为当前回桩目标。执行前应让机器人停在实际充电桩的对接位置并确认定位正常；成功后可直接执行 go_home"},
+                    "register_dock": {"params": ["display_name"], "description": "将机器人当前定位位姿保存为一个新充电桩，并自动设为当前回桩目标。执行前应让机器人停在实际充电桩的对接位置并确认定位正常；成功后可直接执行 go_home。充电桩随当前地图保存，重新加载该地图时自动恢复；persistence 返回是否已保存"},
                     "set_dock": {"params": ["dock_id", "pose"], "description": "设置本次及后续回桩使用的当前目标。填写 dock_id 时读取已注册充电桩的位姿；也可直接填写 pose。二者任选其一，位姿必须匹配当前地图"},
                     "delete_dock": {"params": ["dock_id"], "description": "删除 list_docks 返回的指定充电桩记录，不会移动机器人"},
                     "clear_docks": {"params": [], "description": "删除全部已注册充电桩记录，不会移动机器人，操作不可恢复"},
@@ -6656,12 +6673,16 @@ class HomePlugin:
         pass
 
     def stop(self):
-        with self._poll_lock:
-            self._active_poll = None
+        self._clear_poll()
 
     @staticmethod
     def _error(result: dict) -> bool:
         return isinstance(result, dict) and bool(result.get("error"))
+
+    def _save_docks(self) -> dict:
+        if self.save_docks is None:
+            return {"saved": False, "reason": "controlled_spatial is not enabled"}
+        return self.save_docks()
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action == "list_docks":
@@ -6679,6 +6700,7 @@ class HomePlugin:
                     "state": "registered_not_selected",
                     "dock": dock,
                     "error": "registered dock response does not contain pose",
+                    "persistence": self._save_docks(),
                 }
             selected = self._slamtec.set_home_pose(pose)
             if self._error(selected):
@@ -6687,12 +6709,14 @@ class HomePlugin:
                     "dock": dock,
                     "pose": pose,
                     "selection_result": selected,
+                    "persistence": self._save_docks(),
                 }
             return {
                 "state": "registered_and_selected",
                 "dock": dock,
                 "pose": pose,
                 "selection_result": selected,
+                "persistence": self._save_docks(),
             }
         if action == "set_dock":
             dock_id = str(args.get("dock_id", "")).strip()
@@ -6706,14 +6730,23 @@ class HomePlugin:
                         pose = selected["pose"]
             if not isinstance(pose, dict):
                 return {"error": "dock_id or pose is required"}
-            return {"api_result": self._slamtec.set_home_pose(pose), "pose": pose}
+            result = self._slamtec.set_home_pose(pose)
+            if self._error(result):
+                return {"api_result": result, "pose": pose}
+            return {"api_result": result, "pose": pose, "persistence": self._save_docks()}
         if action == "delete_dock":
             dock_id = str(args.get("dock_id", "")).strip()
             if not dock_id:
                 return {"error": "dock_id is required"}
-            return {"api_result": self._slamtec.delete_home_dock(dock_id)}
+            result = self._slamtec.delete_home_dock(dock_id)
+            if self._error(result):
+                return {"api_result": result}
+            return {"api_result": result, "persistence": self._save_docks()}
         if action == "clear_docks":
-            return {"api_result": self._slamtec.clear_home_docks()}
+            result = self._slamtec.clear_home_docks()
+            if self._error(result):
+                return {"api_result": result}
+            return {"api_result": result, "persistence": self._save_docks()}
         if action == "get_dock":
             return {"pose": self._slamtec.get_home_pose()}
         if action == "go_home":
@@ -6731,21 +6764,11 @@ class HomePlugin:
             return response
         if action == "cancel":
             result = self._slamtec.cancel_action()
-            with self._poll_lock:
-                self._active_poll = None
+            self._clear_poll()
             return {"state": "cancelled", "api_result": result}
         if action in ("start", "info"):
             return {"state": "ready"}
         return {"error": f"unknown action: {action}"}
-
-    def _start_poll(self, action: str, api_result: dict, context: dict) -> str:
-        from uuid import uuid4
-        action_id = f"home_{action}_{uuid4().hex[:8]}"
-        with self._poll_lock:
-            self._active_poll = action_id
-        chassis_id = api_result.get("action_id") if isinstance(api_result, dict) else None
-        threading.Thread(target=self._poll_loop, args=(action_id, action, context, chassis_id), daemon=True).start()
-        return action_id
 
     def _poll_loop(self, action_id: str, action: str, context: dict, chassis_id=None):
         t0 = time.time()
@@ -6753,9 +6776,8 @@ class HomePlugin:
         last_move_time = t0
         while True:
             time.sleep(self._POLL_INTERVAL)
-            with self._poll_lock:
-                if self._active_poll != action_id:
-                    return
+            if not self._is_polling(action_id):
+                return
             elapsed = time.time() - t0
             try:
                 current = self._slamtec.get_nav_status()
@@ -6763,7 +6785,7 @@ class HomePlugin:
                 current = {"error": str(exc)}
             if current.get("error"):
                 if elapsed > self._ACTION_TIMEOUT:
-                    _give_up_poll(self, "home", action_id, chassis_id, {"action": action, "error": current["error"], **context})
+                    self._give_up(action_id, chassis_id, {"action": action, "error": current["error"], **context})
                     return
                 continue
 
@@ -6790,7 +6812,7 @@ class HomePlugin:
                 return
             if state == 3:
                 if elapsed > self._ACTION_TIMEOUT:
-                    _give_up_poll(self, "home", action_id, chassis_id, {"action": action, "error": "timeout", "elapsed": self._ACTION_TIMEOUT, **context})
+                    self._give_up(action_id, chassis_id, {"action": action, "error": "timeout", "elapsed": self._ACTION_TIMEOUT, **context})
                     return
                 continue
             if state is None or state == -1:
@@ -6823,12 +6845,12 @@ class HomePlugin:
                         last_pose = pose
                         last_move_time = time.time()
                     elif time.time() - last_move_time > self._STALL_TIMEOUT:
-                        _give_up_poll(self, "home", action_id, chassis_id, {"action": action, "error": "stall_timeout", "elapsed": round(elapsed, 1), **context})
+                        self._give_up(action_id, chassis_id, {"action": action, "error": "stall_timeout", "elapsed": round(elapsed, 1), **context})
                         return
                 except Exception:
                     pass
             if elapsed > self._ACTION_TIMEOUT:
-                _give_up_poll(self, "home", action_id, chassis_id, {"action": action, "error": "timeout", "elapsed": self._ACTION_TIMEOUT, **context})
+                self._give_up(action_id, chassis_id, {"action": action, "error": "timeout", "elapsed": self._ACTION_TIMEOUT, **context})
                 return
 
 
