@@ -16,7 +16,8 @@ required for discovery.
 
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
-- Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, and `head`.
+- Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, `head`, and `head_gesture`.
+- Teleoperation: `teleop_control` for PICO dual-arm control and trajectory teaching.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
 - Media: `vision_capture` takes JPEG photos, records silent MP4 clips, and lists or deletes saved files.
@@ -415,7 +416,50 @@ Motion-card angles are exposed in degrees. The ROS messages and live URDF still
 use radians, so conversion happens only at the robot boundary. The head mapping
 follows physical-robot testing rather than the vendor URDF axis labels:
 `yaw_deg` controls the first head channel (`joint_head0`) and `pitch_deg`
-controls the second (`joint_head1`).
+controls the second (`joint_head1`). Both `head` and `head_gesture` serialize
+stopping the previous head worker, waiting for it to exit, and starting the
+replacement under `_head_arb_lock` after input/limit validation; if a prior head
+worker has not finished stopping within the join timeout, the new command is
+rejected with `previous head motion is still stopping; call stop and retry`
+rather than launching a second concurrent trajectory publisher.
+
+`head_gesture` builds semantic 2-DOF head gestures (`nod`, `shake`, `scan`, and
+`reset`, with `reset` enforced low-speed only) on top of the same verified head
+controller and shared `head` resource gate as `head`. It is enabled by default
+(`plugins.head_gesture.enabled: true` in `config.yaml`) following hardware
+verification on Beijing 3F UniX AI Panther Pro (`10.100.129.74`, recorded in
+`VALIDATION.md`, 2026-12-21). Both `head` and `head_gesture` intersect
+configured head bounds, the bundled vendor URDF (`resource/panther.urdf`), and
+live `/robot_description` limits before motion begins; segments use cosine
+easing scaled so peak velocity stays at or below the selected speed tier
+(`low=0.3x`, `medium=0.6x`, `high=1.0x` of configured `high_speed_deg_s`, i.e.
+`6 / 12 / 20 deg/s` on shipped config, with `reset` always running at `low`),
+and `/joint_states` freshness plus
+controller active state are re-checked during execution (controller cache
+freshness allows `3.5 s` — >2 cycles of the `1.0 s` poll timer — and fails
+closed on stale/missing/inactive state). Schema amplitude bounds and defaults
+are derived via `device.schema_joint_limits_deg()` inside the verified Panther
+envelope (`joint_head0` `[-0.349, 1.482] rad` / `[-20.0, 84.9] deg`, live
+`[-19.94, 85.94] deg`): `nod` `[5, 20]°` (default `12°`), `shake` and `scan`
+`[5, 15]°` (default `15°`), and `scan_hold_s` `[0.2, 1.0] s` (default `0.8 s`).
+Every field description and the `speed` title show the active defaults directly
+on the card, and `cancel` exposes a visible stop action in the canvas dropdown.
+Only `head_gesture` rejects an out-of-limit starting pose (`head home` remains
+the recovery path). `x-completion.timeout` is derived from the configured
+worst-case duration (with the shipped config and bundled URDF, `72.0 s` for
+`cycles: 3` at `low` speed) plus a conservative 15 s delivery buffer (`87 s`
+total; only the 5 s HTTP response barrier is on the critical path;
+`_notify_completion` retries run in a detached thread), and ACP completion
+waits behind `CompletionGate` until the MCP HTTP response carrying the
+driver-minted `action_id` is written. Calling `cancel` / `stop` (or starting a
+new `head` / `head_gesture` motion) cancels any in-flight gesture cleanly; a
+runtime freshness or controller abort ends the gesture with `status="error"`
+and leaves `head_forward_position_controller` holding its last commanded
+setpoint rather than returning home. The `head` card's schema bounds likewise
+reflect `config ∩ bundled URDF` (rounded inward to `0.1°`, so `yaw_deg`
+advertises `[-19.9, 84.9]°` instead of `[-90, 90]°`).
+Offline unit tests cover bundled URDF validation, limit intersection, planning,
+arbitration, runtime aborts, response ordering, hold timing, and cancellation.
 
 `arm_control move` exposes one eight-axis pose. `side=left` and `side=right`
 apply it directly to one arm; `side=both` mirrors it across the sagittal plane
@@ -439,6 +483,122 @@ Independent-arm fields add an `l_` or `r_` prefix. Their compact descriptions
 put the degree range first so narrow cards show the safety limit. The old
 `j0_deg`/`la0_deg`/`ra0_deg`-style keys remain accepted as hidden API aliases.
 
+## PICO teleoperation and trajectory teaching
+
+Connect `teleop_device` to `teleop_control` in Canvas. Connect the paired PICO
+app before starting the project. Shadow is the default. After checking shadow,
+stop the project and select `live` in the `teleop_control` gear before recording
+or replay. The Canvas form exposes the same trajectory actions as G1.
+
+1. In a live project, lower both sets of arms, release both grips, then hold
+   left `X` and right `A` for one second to calibrate.
+2. Select `record_start`, then squeeze both grips to demonstrate the motion.
+   Each gripper keeps its current state on engagement or resume. Move the
+   corresponding trigger by at least 0.03 of its normalized range after
+   engagement to send the first command. Untouched sides send no command.
+   Releasing either grip adds a pause. Use `record_stop` to save the trajectory.
+3. Release both grips and hold left `Y` and right `B` for one second to hand
+   back control. `recordings` lists saved files. Use `inspect` for the timeline
+   and `start_difference` to compare the current pose with the first target.
+4. Select `play` and verify the filename. Check that the arms and grippers
+   have a clear path, including the approach to the starting pose. Only after
+   operator approval for this run, set `confirm` to `true` and execute.
+   Each `play` call requires the literal boolean `true`. Missing or invalid
+   confirmation returns `replay_confirmation_required` before loading the clip.
+   The robot approaches the first target at up to 0.1 rad/s per joint, then
+   follows the recorded targets and pauses. A speed limit can lengthen a segment.
+   Query `action_status` with the returned ID, or stop the project to cancel.
+
+Clips persist in `/opt/phanthy-motus/data/panther/recordings` within the existing
+data mount. They contain the sent targets for all 16 arm joints, available
+measured positions, and enabled gripper commands. Playback uses the live and
+bundled joint limit intersection and rejects an active PICO session. Completion
+reports that the command sequence finished and the Driver released its arm and
+gripper reservations. Physical tracking accuracy is assessed on the robot.
+
+### Panther teaching workbench
+
+The same Driver registers `panther_teaching` alongside `teleop_control`. Connect
+PICO to the latter and the teaching card to the decision core. Both cards
+share a single controller. No additional port or service is needed.
+
+1. Open the teaching card's `ui` action. Check devices and use the existing
+   live teleop calibration. Opening the workbench never activates an arm.
+2. Create a draft, record a demonstration and finish it. Finish clears the
+   mapping and releases the lease. Calibrate again before recording another
+   clip. Alternatively load an existing complete recording.
+3. Inspect the start difference and preview the trial. Verify the approach
+   path, grippers and workspace before confirming. Shadow cannot execute.
+4. After the matching action reports completion, check the physical outcome.
+   Confirm the effect and supply a name and conditions. Core installs the
+   returned Skill. The driver stores the asset under the sibling `skills/`
+   directory. Keep the original recording and asset together.
+5. For each invocation, preview the asset, obtain operator confirmation and
+   run using the one-use preview ID within 60 seconds. Check the matching
+   completion event or `info.last_run`. Stop routes to the original controller.
+
+The canvas and teaching workbench use Chinese labels. Use **导出动作包**
+with a saved skill's `asset_id` to write a `.motus-skill` file on the device.
+Use **导入动作包** to upload a package for a matching Panther Pro. Import
+does not move the robot. Open **录制技能** to inspect the imported draft,
+confirm a local trial and verify the result before enabling the skill. An
+identical locally verified asset can be reused. G1 trajectories are incompatible.
+
+Playback remains fixed-trajectory with manual confirmation for each run.
+
+### Replay guards
+
+Stop teleoperation before changing position scale or mode. Finish recording
+before changing gripper enablement. Both teaching and teleoperation cards
+are registered by the same `teleop_control.enabled` setting.
+
+The following defaults are engineering estimates, not measured Panther
+hardware limits. Validate tracking and stopping on the target hardware.
+
+- 45 deg/s caps joint commands. The 20 ms smoothing constant corresponds
+  to one nominal 50 Hz cycle. The initial approach uses at most 0.1 rad/s
+  with a 120 s timeout to separate slow positioning from normal playback.
+- The 200 ms watchdog bounds gaps between checks. The 50 ms integration
+  cap limits a late command to 2.25 degrees at the default speed.
+- If any joint trails its last command by more than 0.05 rad, pause
+  command advancement. This allowance is slightly above one maximum step
+  at the default speed. Require 0.01 rad at the start and end to check
+  settling. A continuous violation for 0.5 s (25 nominal cycles) aborts
+  replay with `replay_tracking_timeout` and releases control. This checks
+  position tracking and does not detect contact or measure joint torque.
+  The timeout abort and release have only been verified offline with simulated
+  feedback. They have not been exercised on physical Panther hardware.
+
+### Teleop timing
+
+In shadow and live mode the IK position tolerance is 0.4 mm. Each tick blends
+the solution toward the new goal from the last accepted joint target (20 ms
+time constant), then enforces speed and joint limits. A reversing joint takes
+a reduced first step toward its new target without coasting. A late tick gets no
+extra catch-up travel. Grip release, tracking loss and stale input bypass
+smoothing. Recording captures the emitted targets. Playback linearly subdivides
+consecutive active targets up to 300 ms apart at the configured cadence
+(capped at 200 Hz). It preserves recorded endpoints and gripper events, never
+interpolates through a hold or initial wait, and stretches speed-limited moves
+rather than catching up. Old recordings retain any original tracking error.
+
+Use `info.timing` during or after a run. Each p95 and maximum uses up to
+512 recent samples. Rates describe those windows, not instantaneous activity.
+Session counters reset at the next successful input session start.
+
+- `source_gap` and `receive_gap` measure spacing of the same admitted frames on
+  the headset clock and the host receiver clock, respectively. They do not
+  measure one-way Wi-Fi latency. Skipped sequences include normal coalescing.
+- `input_gap` and `input_age` measure admission spacing and time from host
+  receipt to admission. `control_gap` measures time between control ticks.
+- `ik_cost` covers both arms. `output_gap` measures consecutive active target
+  updates (simulated in shadow), including repeats, excluding pauses.
+- `control_overrun_count` counts cycles that exhausted their time budget.
+  `pause_counts` counts transitions out of active tracking into hold by reason.
+- Compare `reused_input_ticks` (same sequence) with `unchanged_target_ticks`
+  (all 16 targets unchanged) over `active_ticks`. These counts can overlap.
+  Stationary hands also produce identical targets.
+
 ## Deliberately deferred
 
 - Continuous 50 Hz dual-arm servo: watchdog/hold behavior needs a hardware test.
@@ -457,3 +617,5 @@ Deployment uses the image's `/deploy/service.yml` fragment. The repository
 `deploy/run-pr-image.sh` helper extracts that fragment, substitutes the tested
 image reference, and starts it as an isolated Compose project.
 
+
+Joint skeleton preview publishes up to 30Hz, bounded by the actual `/joint_states` arrival rate. Each message is a measured pose; no interpolation or predicted lift positions are generated. The matching Core skeleton relay uses latest-only buffering for a slow viewer.

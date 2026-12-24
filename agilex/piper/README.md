@@ -1,8 +1,10 @@
-# PiPER Arm control, Joints and On camera
+# PiPER arm control and monitoring
 
-The current bundle provides three canvas cards: **Arm control** (`arm_control`),
-**Joints** (`joints`) and **On camera** (`piper_camera_live`). Joints and On camera
-are independent read-only sensors. They share the existing driver lifecycle and
+The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
+**On camera** (`piper_camera_live`), **Depth camera** (`piper_camera_depth`),
+and **External RealSense** (`ext_camera`).
+The four sensors (`joints`, `piper_camera_live`, `piper_camera_depth`,
+`ext_camera`) are read-only. They share the existing driver lifecycle and
 keep monitoring when the control card stops. No Parameters or
 `state/parameters` stream is published; **Get status** returns feedback, limits,
 motor state, faults, capabilities and actual task outcomes.
@@ -14,6 +16,7 @@ motor state, faults, capabilities and actual task outcomes.
 | Set joints | Six `joints_deg`, with absolute or relative degree mode |
 | Reset | Configured `intent_control.reset_joints_deg`; otherwise the official six-zero target; joint trajectory, gripper unchanged |
 | Set gripper | `set_gripper_opening`, `width_mm`, effective SDK/deployment bounds, normally 0–70 mm, default 20 mm adjusted to bounds |
+| Read feedback | `read_feedback`, no inputs. Returns measured opening (mm), signed torque (N·m), enable state, fault code, timestamp and sample age (ms). Missing, stale or future-dated feedback returns `unavailable`. |
 | Stop | Cancel current preparation/movement and attempt a measured hold; retain motor torque |
 | Get status | Passive actual feedback and per-action task/completion-delivery records |
 
@@ -41,6 +44,23 @@ limit. Reset is a trajectory, not firmware reset, zero calibration or error
 clearing; its target and source appear in Get status. Physical return paths and
 stopping latency require separate supervised acceptance.
 
+## Three-view live video on ALOHA
+
+Set `enabled` to `true` under `three_view` in the PiPER driver configuration
+to expose **Three-View Live** (`piper_three_view`). The card relays three
+existing `sensor_msgs/CompressedImage` JPEG streams; `three_view.sources` names
+them per view (`front`, `left`, `right`), and the defaults are the ALOHA camera
+bridge's `/aloha_lab/camera/{front,left,right}/jpeg`. Keep JPEG forwarding
+enabled on all three source cameras.
+
+The monitor shows `front_live`, `left_wrist_live`, and `right_wrist_live`
+as soon as the driver receives frames. The three feeds use the standard
+`image/jpeg` format for continuous ROS compressed images and stay live when
+the canvas project is stopped. Frames older than 2 s, stamped more than 0.1 s
+in the future, or not a complete JPEG are dropped; `info` reports per view how
+many frames were relayed and dropped by reason, so a source on a different
+clock shows up there instead of as a silently empty feed.
+
 ## Monitoring and ACP
 
 Joints publishes the official PiPER chain at 10 Hz, with measured radians and
@@ -48,6 +68,12 @@ stale-feedback freezing. `model` returns `{"urdf":"..."}`. Finger translation is
 not animated by the current Core; real opening width is available in Get status.
 On camera publishes the existing JPEG topic when its configured live stream and
 camera permission are enabled. Optional photo capture/import remains available.
+Depth camera publishes `image/depth-zlib` on the sibling `/camera/depth` topic:
+640×480 little-endian `uint16` millimetres, zero for invalid depth, at up to
+15 Hz (6 Hz on USB 2). A single-frame queue keeps the newest SDK frame, and
+the selected profile controls the rate. Depth uses the sensor's native
+coordinates. Its `camera_info` carries the RealSense factory intrinsics once
+frames arrive.
 
 Long-running requests return a unique `action_id`; their real completed, error
 or cancelled result is POSTed to Core. Receipt timeout is 90 seconds, allowing
@@ -90,15 +116,48 @@ credential or site configuration is committed.
 ## Device access and optional camera
 
 `deploy/service.yml` uses host networking for host SocketCAN and loopback DDS,
-with all Linux capabilities dropped and `no-new-privileges`. It grants no host
-`/dev` mount, privileged mode, device wildcard or NET_ADMIN. Configure and bring up
-the CAN interface on the host before starting the driver. The standard fragment
-keeps camera permission at 0 and needs no camera node to exist.
+with all Linux capabilities dropped and `no-new-privileges`. SocketCAN alone
+requires no device mounts. Configure the CAN interface on the host.
 
-For camera-enabled deployments, merge `deploy/camera.compose.yml` into the site's
-Compose configuration and set `PIPER_CAMERA_DEVICE` to the explicitly bound color
-V4L2 path, matching `camera.device` in the driver configuration. For example,
-a site already configured for `/dev/piper-camera-2` can use:
+RealSense hotplug changes the V4L2 and USB node numbers. The standard fragment
+therefore mounts `/dev:/dev:ro` with `c 81:* rw` and `c 189:* rw`, and provides
+a private writable `/dev/shm` for POSIX semaphores and DDS. The read-only
+directory mount still permits device I/O across both classes. Enumeration
+can see other cameras on the host. Reserve the selected serial for this driver
+before starting capture, including on machines shared with other containers.
+Sites requiring device isolation should omit these grants and use explicit
+device mappings, updating them when USB node numbers change.
+
+### Deployment evidence
+
+On the ARM64 Jetson, an isolated container with all capabilities dropped received
+a CAN frame without sending one. A second isolated container with only the exact
+camera node opened it and completed V4L2 QUERYCAP without starting capture. CAN TX
+was unchanged. These passive probes establish minimum access.
+
+The [Jetson Orin NX run on 40689a27](https://github.com/4paradigm/phanthymotus-driver/pull/980#issuecomment-7905353665)
+used image `release.261221.40689a2`, a D435 on USB 3.2, privileged mode off,
+all capabilities dropped and the two rules above. All three streams advanced
+and Core reported 3/3 stopped. Physical unplug and reconnect to the original
+serial remain unverified. Repeat those checks for each candidate image.
+
+A worker still alive after SIGKILL retains its serial. The supervisor reports
+an error and checks for exit before restarting. After an explicit stop, retry
+start once the OS releases the worker. If it remains stuck, check the USB
+device and kernel logs before scheduling a service restart.
+
+### Legacy camera overrides
+
+The standard fragment disables the legacy cards (`PIPER_CAMERA_ENABLED=0`).
+The two Compose overrides below are for legacy cards only. Their device
+mappings add no access to the standard fragment. They also set the legacy
+enable flags. Neither override is required for `ext_camera`.
+
+For legacy single-camera V4L2 deployments (`piper_camera_live` / `piper_photo`),
+merge `deploy/camera.compose.yml` into the site's Compose configuration and set
+`PIPER_CAMERA_DEVICE` to the explicitly bound color V4L2 path, matching
+`camera.device` in the driver configuration. For example, a site already
+configured for `/dev/piper-camera-2` can use:
 
 ```bash
 PIPER_CAMERA_DEVICE=/dev/piper-camera-2 docker compose \
@@ -107,22 +166,38 @@ PIPER_CAMERA_DEVICE=/dev/piper-camera-2 docker compose \
 ```
 
 This command only renders the configuration. Apply the reviewed configuration
-through the site's normal deployment process. The override enables camera access
-and maps exactly that selected path with read/write device permission. It does
-not expose USB buses, other cameras or host device directories. Keep the color
-serial/interface binding; generic `video-index0` may select a depth interface.
-After re-enumeration to a new device number, recreate only the PiPER service to
-refresh the device mapping. Broad hotplug access is deliberately not granted.
+through the site's normal deployment process. Keep the color serial/interface
+binding; generic `video-index0` may select a depth interface. These overrides
+map exact device nodes, so after re-enumeration to a new device number,
+recreate only the PiPER service to refresh the mapping.
+
+### External RealSense (`ext_camera`) and legacy `piper_camera_depth`
+
+`ext_camera` is a multi-instance RealSense sensor card matching `franka/fr3` and
+`realman/rm75_6f_v`: select a RealSense by serial (`realsense://<serial>`) and
+one channel (`rgb`, `depth`, or `infrared`) per card. Multiple cards on the same
+serial share one spawned capture worker (`mp.get_context("spawn")`) so USB stalls
+are isolated from the CAN arm driver. Because `deploy/service.yml` grants non-privileged `/dev:/dev:ro`, `c 81:* rw`,
+`c 189:* rw`, and `/dev/shm` tmpfs, `ext_camera` starts idle and opens a
+RealSense only after the operator selects a serial (`realsense://<serial>`) and
+starts the card; the capture worker retries the same serial in code on
+disconnect (physical USB replug remains an on-site verification item).
+
+The legacy single-instance `piper_camera_depth` card remains available behind
+both `PIPER_CAMERA_ENABLED=1` and `PIPER_DEPTH_ENABLED=1` (via `deploy/depth.compose.yml`, which still requires
+`PIPER_DEPTH_VIDEO_DEVICE`, `PIPER_DEPTH_METADATA_DEVICE`, and
+`PIPER_DEPTH_USB_DEVICE` to be set when that override is merged; with multiple
+RealSense devices visible, set `camera.depth.serial` to the SDK serial). Each
+RealSense camera needs one capture owner: do not run `piper_camera_depth` and
+`ext_camera` against the same RealSense serial simultaneously.
 
 Image-only upgrades preserve old Compose grants. When adopting this fragment,
-remove old `privileged` and `/dev:/dev` entries from the site service as well.
+remove any old `privileged` entry from the site service as well.
 Existing deployments are not rewritten by a source/PR update.
 
-On the ARM64 Jetson, an isolated container with all capabilities dropped received
-a CAN frame without sending one. A second isolated container with only the exact
-camera node opened it and completed V4L2 QUERYCAP without starting capture. CAN TX
-was unchanged. These passive probes establish minimum access; they do not certify
-camera streaming/replug, physical motion or full deployment acceptance.
+Device discovery runs asynchronously at startup. Tool requests refresh the
+cached list after 30 seconds, or 60 seconds for an empty list. Active capture
+retries its selected serial independently of this cache.
 
 ## Verification and operational records
 

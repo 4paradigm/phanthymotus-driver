@@ -4,7 +4,7 @@ import threading
 import re
 
 from common.camera_info import build as camera_info
-from franka.fr3.camera_contract import stream_semantics
+from common.camera_contract import stream_semantics
 from franka.fr3 import camera_backend as shared_camera
 
 

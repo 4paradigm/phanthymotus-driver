@@ -1,0 +1,9 @@
+CommonRequest header
+uint8 operation_type
+uint8 START_PLAY = 1
+uint8 STOP_PLAY = 2
+uint8 resource_type
+string resource_name
+TokenCommon token
+---
+CommonResponse header

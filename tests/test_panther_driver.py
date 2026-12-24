@@ -43,6 +43,25 @@ device_module = _load("device")
 audio = _load("audio")
 
 
+class PantherJointCadenceTest(unittest.TestCase):
+    def test_joint_callback_publishes_at_30_hz_limit(self):
+        device = object.__new__(device_module.PantherDevice)
+        device._lock = threading.RLock()
+        device._last_card_publish = {}
+        published = []
+        device._bridge = SimpleNamespace(publish=lambda *args: published.append(args))
+        device._put = lambda *args: 1
+        device._joints_payload = lambda *args: {'sample': 'joints'}
+        with patch.object(device_module.time, 'monotonic') as clock:
+            for index in range(100):
+                clock.return_value = 100 + index * .01
+                device._on_joints(None)
+        # A 100 Hz source emits every fourth sample: 25 Hz, bounded by 30.
+        # The previous 10 Hz setting cannot satisfy this assertion.
+        self.assertEqual(25, len(published))
+        self.assertTrue(all(card == 'joints' for card, payload in published))
+
+
 class PantherAudioContractTest(unittest.TestCase):
     def test_canvas_audio_ports_and_pulse_commands(self):
         config = {"server": "unix:/run/user/1001/pulse/native",
@@ -95,6 +114,7 @@ class PantherDriverTest(unittest.TestCase):
             "gripper": {"enabled": True},
             "lifting": {"enabled": True, "max_position_m": 0.8, "home_position_m": 0.6},
             "head": {"enabled": True, "low_speed_deg_s": 10.0, "high_speed_deg_s": 20.0},
+            "head_gesture": {"enabled": True},
         }}
         bundle = DriverBundle(plugins.build_plugins(config, "test", FakeDevice()))
         tools = bundle.get_all_tools()
@@ -102,7 +122,7 @@ class PantherDriverTest(unittest.TestCase):
                    allow_nan=False)
         discovered = {tool["name"] for tool in tools}
         expected = {*card_names, "model", "base_drive", "arm_control",
-                    "gripper", "lifting", "head"}
+                    "gripper", "lifting", "head", "head_gesture"}
         self.assertEqual(discovered, expected)
 
     def test_control_cards_use_runtime_safety_checks_and_lifecycle(self):
@@ -133,7 +153,9 @@ class PantherDriverTest(unittest.TestCase):
             "gripper": {"enabled": True},
             "lifting": {"enabled": True, "max_position_m": 0.8, "home_position_m": 0.6},
             "head": {"enabled": True, "low_speed_deg_s": 10.0,
-                     "high_speed_deg_s": 20.0},
+                     "high_speed_deg_s": 20.0,
+                     "home_pose_deg": {"yaw_deg": 0.0, "pitch_deg": 0.0}},
+            "head_gesture": {"enabled": True},
         }}
         tools = {plugin.name: plugin.get_tool()
                  for plugin in plugins.build_plugins(config, "test", FakeDevice())}
@@ -191,11 +213,11 @@ class PantherDriverTest(unittest.TestCase):
             "on_interrupt_motion": {"action": "stop"},
             "on_interrupt_all": {"action": "stop"},
         }
-        for tool_name in ("base_drive", "arm_control", "head"):
+        for tool_name in ("base_drive", "arm_control", "head", "head_gesture"):
             self.assertEqual(tools[tool_name]["inputSchema"]["x-hooks"], expected_hooks)
         self.assertNotIn("x-hooks", tools["gripper"]["inputSchema"])
         self.assertNotIn("x-hooks", tools["lifting"]["inputSchema"])
-        for tool_name in ("base_drive", "arm_control", "gripper", "lifting", "head"):
+        for tool_name in ("base_drive", "arm_control", "gripper", "lifting", "head", "head_gesture"):
             schema = tools[tool_name]["inputSchema"]
             self.assertNotIn("confirm_motion", schema["properties"])
             self.assertNotIn("confirm_motion", json.dumps(schema))
@@ -229,6 +251,7 @@ class PantherDriverTest(unittest.TestCase):
             (device.gripper, {"action": "open"}),
             (device.lifting, {"action": "home"}),
             (device.head, {"action": "home"}),
+            (device.head_gesture, {"action": "nod"}),
         )
         for method, payload in calls:
             with self.subTest(method=method.__name__), self.assertRaisesRegex(
@@ -719,7 +742,7 @@ class PantherDriverTest(unittest.TestCase):
         cards = set(re.findall(r"name:\s*([a-z_]+)", driver_text))
         expected = {"joints", "model", "robot_state", "battery", "imu", "odom", "laser_scan",
                     "camera_color", "camera_depth", "base_drive", "arm_control",
-                    "gripper", "lifting", "head"}
+                    "gripper", "lifting", "head", "head_gesture"}
         self.assertTrue(expected <= cards)
         self.assertFalse({"robot_status", "gripper_state", "lifting_state",
                           "ultrasonic", "nav", "servo"} & cards)
