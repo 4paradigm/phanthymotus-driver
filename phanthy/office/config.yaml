@@ -16,5 +16,5 @@ plugins:
     known_hosts: /opt/phanthy-motus/data/visitor_badge/known_hosts
   remote_screen:
     screen_id: ""
-    pair_code: ""
+    pair_code: ""           # the code displayed by the PC to pair, not a shared secret
     paired_file: /opt/phanthy-motus/data/remote_screen/paired.json

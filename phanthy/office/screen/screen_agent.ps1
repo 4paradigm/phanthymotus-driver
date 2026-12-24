@@ -109,6 +109,16 @@ function Get-DefaultHostName {
     }
 }
 
+function New-PairCode {
+    # Random code this PC displays for the operator to type into the card settings.
+    $alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 32 characters, no 0/O or 1/I
+    $bytes = New-Object byte[] 8
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $chars = -join ($bytes | ForEach-Object { $alphabet[$_ % 32] })
+    return ("{0}-{1}" -f $chars.Substring(0, 4), $chars.Substring(4))
+}
+
 function Normalize-CertSha256 {
     param([string]$Raw)
     if ([string]::IsNullOrWhiteSpace($Raw)) {
@@ -1008,8 +1018,10 @@ function Register-ScreenAgent {
     if ($data.name) { $script:AgentName = [string]$data.name }
     $script:AgentToken = [string]$data.agent_token
 
-    if ($sidChanged) {
+    if ($sidChanged -or $script:PairCodeUnsaved) {
+        # The robot binds screen_id to this code: losing it would lock this PC out.
         Save-ConfigIfConfigured
+        $script:PairCodeUnsaved = $false
     }
 
     $browserLabel = if (-not [string]::IsNullOrWhiteSpace($found.Name)) { $found.Name } else { "未检测到" }
@@ -1161,6 +1173,8 @@ $script:PairCode = if ($PSBoundParameters.ContainsKey("Code")) {
 } else {
     ""
 }
+$script:PairCodeUnsaved = [string]::IsNullOrWhiteSpace($script:PairCode)
+if ($script:PairCodeUnsaved) { $script:PairCode = New-PairCode }
 
 $script:ExplicitBrowser = if (-not [string]::IsNullOrWhiteSpace($Browser)) {
     $Browser.Trim()
@@ -1240,6 +1254,10 @@ if (-not [string]::IsNullOrWhiteSpace($initialBrowser.Path)) {
     }
 }
 
+if (-not $Background) {
+    Write-AgentLog ("本机配对码: {0}（填到机器人 remote_screen 卡片设置的「配对码」，再点击配对按钮）" -f $script:PairCode)
+}
+
 if ($wantAutoStart) {
     # Try one initial registration so robot-assigned screen_id is persisted into config.json.
     $initReg = Register-ScreenAgent
@@ -1262,7 +1280,7 @@ if ($wantAutoStart) {
     if ($wantAutoStart -and $interactiveSetup -and $null -ne $installInfo) {
         try {
             $bgPid = Start-BackgroundAgentProcess -InstalledScript $installInfo.InstalledScript -ConfigPath $installInfo.ConfigPath
-            Write-AgentLog ("已在后台静默启动待机代理 (PID={0})，现在可直接在机器人卡片中点击配对并安全关闭此窗口！" -f $bgPid)
+            Write-AgentLog ("已在后台静默启动待机代理 (PID={0})。记下配对码 {1} 后即可关闭此窗口。" -f $bgPid, $script:PairCode)
             Restore-TlsSupport
             exit 0
         } catch {
@@ -1297,7 +1315,7 @@ try {
             } else {
                 if ($reg.StatusCode -eq 401) {
                     $msg = if ($null -ne $reg.Data -and $reg.Data.message) { [string]$reg.Data.message } else { "配对码无效" }
-                    Write-AgentLog ("注册被拒绝: {0}（请检查 -Code 参数），{1} 秒后重试..." -f $msg, $backoff)
+                    Write-AgentLog ("注册被拒绝: {0}，{1} 秒后重试..." -f $msg, $backoff)
                 } elseif ($reg.StatusCode -gt 0) {
                     Write-AgentLog ("注册失败 (HTTP {0})，{1} 秒后重试..." -f $reg.StatusCode, $backoff)
                 } else {

@@ -12,14 +12,16 @@ Subclasses `common.vendor_runtime.make_handler` without touching `common/`:
   - GET  /screen/media/{media_id}   (Range/206 image & video streaming with CSP sandbox)
   - GET  /screen/agent.ps1          (PowerShell PC standby agent)
   - GET  /screen/agent.py           (Python PC standby agent)
-  - GET  /screen/agent.bat          (Base64 -EncodedCommand Windows launcher w/ SHA-256 verify)
-  - GET  /screen/agent.sh           (POSIX shell launcher w/ SHA-256 verify)
+
+The port is open to the LAN because the screens connect to it. Everything Agent Core
+uses (`remote_screen` / `visitor_badge` calls and `/file/upload`) is loopback-only.
+There is no launcher route: a checksum served next to the script it covers proves
+nothing, so `remote_screen.install_help` puts it in the card settings instead.
 """
 
 from __future__ import annotations
 
-import base64
-import hashlib
+import ipaddress
 import json
 import pathlib
 import queue
@@ -37,97 +39,11 @@ _STAGE_HTML = _SCREEN_DIR / "stage.html"
 _AGENT_PS1 = _SCREEN_DIR / "screen_agent.ps1"
 _AGENT_PY = _SCREEN_DIR / "screen_agent.py"
 
-_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _LOG_TOKEN_RE = re.compile(r"(token=)[^&\s\"']+")
 _MAX_AGENT_JSON_BYTES = 64 * 1024
 _STREAM_CHUNK_BYTES = 64 * 1024
 _MEDIA_CSP = "default-src 'none'; img-src 'self'; media-src 'self'; sandbox"
-
-
-def validate_host_header(raw_host: str) -> str:
-    """Strictly validate HTTP Host header before embedding in generated launchers."""
-    host = (raw_host or "").strip()
-    if not host or len(host) > 255 or not _HOST_RE.fullmatch(host):
-        return ""
-    return host
-
-
-def _sha256_file(path: pathlib.Path) -> str:
-    if not path.is_file():
-        return ""
-    return hashlib.sha256(path.read_bytes()).hexdigest().lower()
-
-
-def build_agent_bat(host: str, agent_ps1_sha256: str) -> bytes:
-    """Generate a UTF-16LE Base64 `-EncodedCommand` Windows `.bat` launcher.
-
-    Zero raw user/host strings are interpolated into `cmd.exe` or PowerShell code;
-    config travels as UTF-8 Base64 JSON decoded via `ConvertFrom-Json`.
-    """
-    cfg_json = json.dumps(
-        {
-            "server": f"http://{host}",
-            "agentSha256": agent_ps1_sha256.lower(),
-        },
-        separators=(",", ":"),
-        ensure_ascii=True,
-    )
-    cfg_b64 = base64.b64encode(cfg_json.encode("utf-8")).decode("ascii")
-
-    ps_script = (
-        "$ErrorActionPreference='Stop';"
-        f"$c=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cfg_b64}'))|ConvertFrom-Json;"
-        "$u=$c.server.TrimEnd('/')+'/screen/agent.ps1';"
-        "$p=Join-Path $env:TEMP 'motus_screen_agent.ps1';"
-        "Invoke-WebRequest -Uri $u -OutFile $p -UseBasicParsing;"
-        "$h=(Get-FileHash -Path $p -Algorithm SHA256).Hash.ToLowerInvariant();"
-        "if($h -ne $c.agentSha256){Remove-Item -Force -ErrorAction SilentlyContinue $p;"
-        "throw ('SHA256 mismatch: expected '+$c.agentSha256+', got '+$h)};"
-        "& $p -Server $c.server"
-    )
-    encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
-    bat_text = (
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        f"powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}\r\n"
-    )
-    return bat_text.encode("utf-8")
-
-
-def build_agent_sh(host: str, agent_py_sha256: str) -> bytes:
-    """Generate a POSIX shell launcher that downloads, verifies SHA-256, and runs `screen_agent.py`."""
-    sha = agent_py_sha256.lower()
-    script = (
-        "#!/usr/bin/env sh\n"
-        "set -eu\n"
-        f"SERVER='http://{host}'\n"
-        f"EXPECTED_SHA='{sha}'\n"
-        "TMP_SCRIPT=\"${TMPDIR:-/tmp}/motus_screen_agent.py\"\n"
-        "URL=\"$SERVER/screen/agent.py\"\n"
-        "if command -v curl >/dev/null 2>&1; then\n"
-        "  curl -fsSL \"$URL\" -o \"$TMP_SCRIPT\"\n"
-        "elif command -v python3 >/dev/null 2>&1; then\n"
-        "  python3 -c \"import sys,urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])\" \"$URL\" \"$TMP_SCRIPT\"\n"
-        "else\n"
-        "  echo '[Motus] Error: curl or python3 is required.' >&2\n"
-        "  exit 1\n"
-        "fi\n"
-        "if command -v sha256sum >/dev/null 2>&1; then\n"
-        "  ACTUAL_SHA=$(sha256sum \"$TMP_SCRIPT\" | awk '{print $1}')\n"
-        "elif command -v shasum >/dev/null 2>&1; then\n"
-        "  ACTUAL_SHA=$(shasum -a 256 \"$TMP_SCRIPT\" | awk '{print $1}')\n"
-        "else\n"
-        "  ACTUAL_SHA=$(python3 -c \"import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())\" \"$TMP_SCRIPT\")\n"
-        "fi\n"
-        "if [ \"$ACTUAL_SHA\" != \"$EXPECTED_SHA\" ]; then\n"
-        "  rm -f \"$TMP_SCRIPT\"\n"
-        "  echo \"[Motus] SHA256 mismatch: expected $EXPECTED_SHA, got $ACTUAL_SHA\" >&2\n"
-        "  exit 1\n"
-        "fi\n"
-        "exec python3 \"$TMP_SCRIPT\" --server \"$SERVER\"\n"
-    )
-    return script.encode("utf-8")
 
 
 def parse_byte_range(range_header: str, total_size: int) -> tuple[int, int] | None:
@@ -162,7 +78,9 @@ def make_office_handler(
     server_name: str,
     driver_id: str,
 ):
-    BaseHandler = make_handler(bundle_getter, server_name, driver_id)
+    BaseHandler = make_handler(
+        bundle_getter, server_name, driver_id, local_only_tools=("remote_screen", "visitor_badge"),
+    )
 
     class OfficeHandler(BaseHandler):
         def log_message(self, fmt, *args):
@@ -361,6 +279,12 @@ def make_office_handler(
                 pass
 
         def do_POST(self):
+            if urlparse(self.path).path == "/file/upload" and not ipaddress.ip_address(
+                self.client_address[0]
+            ).is_loopback:
+                self.close_connection = True
+                self.send_json(403, {"ok": False, "error": "upload requires loopback"})
+                return
             # MUST run before reading body or path checks (see common/file_intake.py)
             if file_intake.serve_upload(self, max_bytes=MAX_VIDEO_BYTES):
                 return
@@ -456,48 +380,6 @@ def make_office_handler(
                     _AGENT_PY,
                     "text/x-python; charset=utf-8",
                     {"Content-Disposition": 'attachment; filename="motus_screen_agent.py"'},
-                )
-                return
-
-            if path == "/screen/agent.bat":
-                host = validate_host_header(self.headers.get("Host", ""))
-                if not host:
-                    self.send_json(400, {"error": "invalid Host header"})
-                    return
-                sha = _sha256_file(_AGENT_PS1)
-                if not sha:
-                    self.send_json(404, {"error": "screen_agent.ps1 not found"})
-                    return
-                bat_bytes = build_agent_bat(host, sha)
-                self._send_bytes(
-                    200,
-                    bat_bytes,
-                    "application/x-bat; charset=utf-8",
-                    {
-                        "Content-Disposition": 'attachment; filename="motus_screen_agent.bat"',
-                        "Cache-Control": "no-store",
-                    },
-                )
-                return
-
-            if path == "/screen/agent.sh":
-                host = validate_host_header(self.headers.get("Host", ""))
-                if not host:
-                    self.send_json(400, {"error": "invalid Host header"})
-                    return
-                sha = _sha256_file(_AGENT_PY)
-                if not sha:
-                    self.send_json(404, {"error": "screen_agent.py not found"})
-                    return
-                sh_bytes = build_agent_sh(host, sha)
-                self._send_bytes(
-                    200,
-                    sh_bytes,
-                    "text/x-shellscript; charset=utf-8",
-                    {
-                        "Content-Disposition": 'attachment; filename="motus_screen_agent.sh"',
-                        "Cache-Control": "no-store",
-                    },
                 )
                 return
 

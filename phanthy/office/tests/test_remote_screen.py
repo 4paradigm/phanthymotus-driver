@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import base64
 import hashlib
 import http.client
 import importlib.util
@@ -74,7 +73,7 @@ def _mcp_rpc(port: int, method: str, params: dict | None = None, req_id: int = 1
 class _OfficeServerHarness:
     """Starts a real ThreadingHTTPServer on an ephemeral port with both office plugins."""
 
-    def __init__(self, tmpdir: str, pair_code: str = "") -> None:
+    def __init__(self, tmpdir: str) -> None:
         self.tmpdir = pathlib.Path(tmpdir)
         self.paired_file = self.tmpdir / "paired.json"
         self.upload_dir = self.tmpdir / "uploads"
@@ -85,7 +84,6 @@ class _OfficeServerHarness:
                 "visitor_badge": {},
                 "remote_screen": {
                     "paired_file": str(self.paired_file),
-                    "pair_code": pair_code,
                 },
             },
         }
@@ -191,10 +189,11 @@ class DriverContractAndSchemaTest(unittest.TestCase):
             plugin = remote_screen.RemoteScreenPlugin({"paired_file": str(paired_path)})
 
             # Register & connect a screen
-            reg = plugin.hub.register_pc_agent(name="会议室PC", screen_id="PC-01", platform="windows", browser="msedge")
+            reg = plugin.hub.register_pc_agent(name="会议室PC", screen_id="PC-01", code="ABCD-2345", platform="windows", browser="msedge")
             self.assertTrue(reg["ok"])
 
             # Pair persists paired.json
+            plugin.dispatch("config", {"screen_id": "", "pair_code": "abcd2345"})
             pair_res = plugin.dispatch("pair", {})
             self.assertIsInstance(pair_res, dict)
             self.assertEqual(pair_res["paired_count"], 1)
@@ -266,7 +265,7 @@ class DriverContractAndSchemaTest(unittest.TestCase):
             self.assertEqual(started["state"], "ready")
             self.assertEqual(started["wired_topic"], "/wired/camera/image")
 
-    def test_pair_with_zero_online_agents_shows_launcher_urls(self) -> None:
+    def test_pair_with_zero_online_agents_shows_verified_install_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             plugin = remote_screen.RemoteScreenPlugin(
                 {"paired_file": str(pathlib.Path(tmpdir) / "paired.json")},
@@ -275,14 +274,76 @@ class DriverContractAndSchemaTest(unittest.TestCase):
             res = plugin.dispatch("pair", {})
             self.assertEqual(res["paired_count"], 0)
             help_msg = res["help"]["screen_id"]
-            self.assertIn(":15750/screen/agent.bat", help_msg)
-            self.assertIn(":15750/screen/agent.sh", help_msg)
-            self.assertIn("开机自启动", help_msg)
+            for name in ("screen_agent.ps1", "screen_agent.py"):
+                self.assertIn(f":15750/screen/{name.replace('screen_', '')}", help_msg)
+                self.assertIn(hashlib.sha256((SCREEN_DIR / name).read_bytes()).hexdigest(), help_msg)
+            # The settings dialog must show the same text after the tool is re-listed.
+            self.assertEqual(plugin.get_tool()["configSchema"]["properties"]["screen_id"]["description"], help_msg)
+
+    def test_posix_install_command_refuses_a_tampered_agent(self) -> None:
+        cmd = remote_screen.install_help(15750).splitlines()[-1]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_bin = pathlib.Path(tmpdir)
+            ran = fake_bin / "ran"
+            served = fake_bin / "served.py"
+            # Stand in for the network: "curl -fsSL URL -o FILE" copies whatever is being served.
+            curl = fake_bin / "curl"
+            curl.write_text(f'#!/bin/sh\ncp "{served}" "$4"\n')
+            curl.chmod(0o755)
+            env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}", "TMPDIR": tmpdir}
+            served.write_text(f"open({str(ran)!r}, 'w').close()\n")
+            proc = subprocess.run(["sh", "-c", cmd], env=env, capture_output=True, timeout=10, check=False)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(ran.exists())
+            served.write_bytes((SCREEN_DIR / "screen_agent.py").read_bytes())
+            proc = subprocess.run(
+                ["sh", "-c", cmd.rsplit(" --server", 1)[0] + " --help"],
+                env=env, capture_output=True, text=True, timeout=10, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("--uninstall", proc.stdout)
+
+    def test_pairing_is_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paired_path = pathlib.Path(tmpdir) / "paired.json"
+            plugin = remote_screen.RemoteScreenPlugin({"paired_file": str(paired_path)})
+            hub = plugin.hub
+            for weak in ("", "1234567", "--------"):
+                self.assertEqual(hub.register_pc_agent(name="x", code=weak)["error"], "invalid_pair_code")
+
+            self.assertTrue(hub.register_pc_agent(name="恶意屏", screen_id="PC-EVIL", code="EVIL-EVIL")["ok"])
+            # The only online screen is a rogue one: no code, or another screen's code, pairs nothing.
+            for code in ("", "TVTV-2345"):
+                self.assertEqual(plugin.dispatch("pair", {"pair_code": code})["paired_count"], 0)
+            self.assertFalse(paired_path.exists())
+            self.assertEqual(plugin.dispatch("connect", {"screen_id": "PC-EVIL"})["error"], "screen_not_paired")
+
+            tv = hub.register_pc_agent(name="电视", screen_id="PC-TV", code="TVTV-2345")
+            res = plugin.dispatch("pair", {"pair_code": "tvtv 2345"})
+            self.assertEqual([p["screen_id"] for p in res["screens"]], ["PC-TV"])
+            self.assertEqual(set(json.loads(paired_path.read_text())["paired"]), {"PC-TV"})
+            self.assertNotIn("TVTV", paired_path.read_text())
+
+            # Nobody else can claim the paired ID, online or after a driver restart.
+            hijack = hub.register_pc_agent(name="电视", screen_id="PC-TV", code="EVIL-EVIL")
+            self.assertEqual(hijack["error"], "invalid_pair_code")
+            self.assertNotIn(tv["agent_token"], json.dumps(hijack))
+            restarted = remote_screen.ScreenHub(paired_file=str(paired_path))
+            self.assertFalse(restarted.register_pc_agent(screen_id="PC-TV", code="EVIL-EVIL")["ok"])
+            self.assertTrue(restarted.register_pc_agent(screen_id="PC-TV", code="TVTV-2345")["ok"])
+            self.assertTrue(restarted.list_screens()["screens"][0]["paired"])
+
+    def test_two_screens_with_one_code_pair_neither(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            plugin = remote_screen.RemoteScreenPlugin({"paired_file": str(pathlib.Path(tmpdir) / "paired.json")})
+            for sid in ("PC-A", "PC-B"):
+                plugin.hub.register_pc_agent(screen_id=sid, code="SAME-2345")
+            self.assertEqual(plugin.dispatch("pair", {"pair_code": "SAME-2345"})["paired_count"], 0)
 
     def test_media_and_url_security_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             plugin = remote_screen.RemoteScreenPlugin({"paired_file": str(pathlib.Path(tmpdir) / "paired.json")})
-            reg = plugin.hub.register_pc_agent(name="PC", screen_id="PC-SEC")
+            reg = plugin.hub.register_pc_agent(name="PC", screen_id="PC-SEC", code="ABCD-2345")
             entry = plugin.hub._screens["PC-SEC"]
             entry.state = "connected"
 
@@ -322,7 +383,7 @@ class DriverContractAndSchemaTest(unittest.TestCase):
 class LiveHttpServerIntegrationTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.harness = _OfficeServerHarness(self._tmp.name, pair_code="PAIR42")
+        self.harness = _OfficeServerHarness(self._tmp.name)
 
     def tearDown(self) -> None:
         self.harness.close()
@@ -330,7 +391,7 @@ class LiveHttpServerIntegrationTest(unittest.TestCase):
 
     def _register_and_connect_via_http(self, screen_id: str = "PC-LIVE") -> tuple[str, str]:
         port = self.harness.port
-        # Bad pair_code rejected 401
+        # A registration without a usable pair code is rejected
         st_bad, _, _ = _http_request(
             port,
             "POST",
@@ -340,7 +401,6 @@ class LiveHttpServerIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(st_bad, 401)
 
-        # Good pair_code succeeds
         st_ok, _, raw = _http_request(
             port,
             "POST",
@@ -348,7 +408,7 @@ class LiveHttpServerIntegrationTest(unittest.TestCase):
             body=json.dumps({
                 "name": "办公室大屏",
                 "screen_id": screen_id,
-                "code": "PAIR42",
+                "code": "PAIR-4242",
                 "platform": "windows",
                 "browser": "msedge",
             }).encode(),
@@ -358,6 +418,8 @@ class LiveHttpServerIntegrationTest(unittest.TestCase):
         reg = json.loads(raw.decode("utf-8"))
         self.assertTrue(reg["ok"])
         agent_tok = reg["agent_token"]
+        paired = self.harness.screen_plugin.dispatch("pair", {"pair_code": "PAIR-4242"})
+        self.assertEqual(paired["paired_count"], 1)
 
         # Connect via MCP tools/call while a worker polls & attaches SSE
         display_tok_box: list[str] = []
@@ -577,47 +639,62 @@ class LiveHttpServerIntegrationTest(unittest.TestCase):
         self.assertEqual(st_u, 200)
         self.assertTrue(json.loads(u_raw.decode("utf-8"))["ok"])
 
-    def test_agent_launchers_embed_sha256_and_reject_forged_host_headers(self) -> None:
+    def test_agent_scripts_served_without_self_certifying_launchers(self) -> None:
         port = self.harness.port
-        expected_ps1_sha = hashlib.sha256((SCREEN_DIR / "screen_agent.ps1").read_bytes()).hexdigest().lower()
-        expected_py_sha = hashlib.sha256((SCREEN_DIR / "screen_agent.py").read_bytes()).hexdigest().lower()
+        for name in ("agent.py", "agent.ps1"):
+            status, _, body = _http_request(port, "GET", f"/screen/{name}")
+            self.assertEqual(status, 200)
+            self.assertEqual(body, (SCREEN_DIR / f"screen_{name}").read_bytes())
+        for name in ("agent.bat", "agent.sh"):
+            self.assertEqual(_http_request(port, "GET", f"/screen/{name}")[0], 404)
 
-        # Valid Host -> valid .bat with UTF-16LE Base64 -EncodedCommand + embedded SHA-256
-        st_bat, hdrs_bat, bat_bytes = _http_request(port, "GET", "/screen/agent.bat", headers={"Host": f"192.168.1.50:{port}"})
-        self.assertEqual(st_bat, 200)
-        self.assertEqual(hdrs_bat.get("cache-control"), "no-store")
-        bat_text = bat_bytes.decode("utf-8")
-        m_enc = re.search(r"powershell\.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand ([A-Za-z0-9+/=]+)", bat_text)
-        self.assertIsNotNone(m_enc, bat_text)
-        self.assertLess(max(len(line) for line in bat_text.splitlines()), 8191)
-        ps_script = base64.b64decode(m_enc.group(1)).decode("utf-16-le")
-        m_cfg = re.search(r"FromBase64String\('([A-Za-z0-9+/=]+)'\)", ps_script)
-        self.assertIsNotNone(m_cfg)
-        cfg = json.loads(base64.b64decode(m_cfg.group(1)).decode("utf-8"))
-        self.assertEqual(cfg["server"], f"http://192.168.1.50:{port}")
-        self.assertEqual(cfg["agentSha256"], expected_ps1_sha)
-
-        # Valid Host -> valid .sh with embedded SHA-256
-        st_sh, _, sh_bytes = _http_request(port, "GET", "/screen/agent.sh", headers={"Host": f"192.168.1.50:{port}"})
-        self.assertEqual(st_sh, 200)
-        sh_text = sh_bytes.decode("utf-8")
-        self.assertIn(f"SERVER='http://192.168.1.50:{port}'", sh_text)
-        self.assertIn(f"EXPECTED_SHA='{expected_py_sha}'", sh_text)
-
-        # Forged / injection Host headers MUST return 400!
-        for bad_host in (
-            '192.168.1.50" & calc & "',
-            "192.168.1.50; rm -rf /",
-            "evil.com'$(whoami)'",
-            "host with spaces",
+    def test_lan_clients_cannot_call_cards_or_upload(self) -> None:
+        port = self.harness.port
+        with mock.patch.object(
+            self.harness.server, "get_request",
+            side_effect=lambda: (self.harness.server.socket.accept()[0], ("10.0.0.9", 40000)),
         ):
-            for ep in ("/screen/agent.bat", "/screen/agent.sh"):
-                st_bad, _, _ = _http_request(port, "GET", ep, headers={"Host": bad_host})
-                self.assertEqual(st_bad, 400, (ep, bad_host))
+            for card in ("remote_screen", "visitor_badge"):
+                _, rpc = _mcp_rpc(port, "tools/call", {"name": card, "arguments": {"action": "info"}})
+                self.assertIn("loopback", rpc["error"]["message"])
+            status, _, _ = _http_request(port, "POST", "/file/upload", body=b"x")
+            self.assertEqual(status, 403)
+            # The screens themselves still have to get in.
+            body = json.dumps({"name": "电视", "code": "TVTV-2345"}).encode()
+            self.assertEqual(_http_request(port, "POST", "/screen/agent/register", body=body)[0], 200)
 
-        # Direct agent.py / agent.ps1 downloads succeed
-        self.assertEqual(_http_request(port, "GET", "/screen/agent.py")[0], 200)
-        self.assertEqual(_http_request(port, "GET", "/screen/agent.ps1")[0], 200)
+    def test_real_python_agent_displays_code_and_keeps_it(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            cfg = pathlib.Path(home) / "config.json"
+            server = f"http://127.0.0.1:{self.harness.port}"
+            cfg.write_text(json.dumps({"server": server, "name": "电视"}), encoding="utf-8")
+            cmd = [sys.executable, "-u", str(SCREEN_DIR / "screen_agent.py"), "--config", str(cfg), "--no-autostart"]
+            env = {**os.environ, "HOME": home, "PYTHONIOENCODING": "utf-8"}
+
+            def run_until_registered() -> str:
+                proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+                killer = threading.Timer(15, proc.kill)
+                killer.start()
+                try:
+                    shown = ""
+                    for line in proc.stdout:
+                        m = re.search(r"本机配对码: (\S{4}-\S{4})", line)
+                        shown = m.group(1) if m else shown
+                        if "已上线待机" in line:
+                            break
+                    return shown
+                finally:
+                    killer.cancel()
+                    proc.kill()
+                    proc.wait()
+                    proc.stdout.close()
+
+            code = run_until_registered()
+            self.assertRegex(code, r"^[A-Z2-9]{4}-[A-Z2-9]{4}$")
+            res = self.harness.screen_plugin.dispatch("pair", {"pair_code": code})
+            self.assertEqual(res["paired_count"], 1)
+            self.assertEqual(json.loads(cfg.read_text(encoding="utf-8"))["code"], code)
+            self.assertEqual(run_until_registered(), code)  # next boot is still the paired screen
 
 
 class PcAgentScriptsAndAutostartTest(unittest.TestCase):

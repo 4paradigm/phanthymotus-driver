@@ -38,6 +38,7 @@ import re
 import shutil
 import signal
 import socket
+import secrets
 import ssl
 import subprocess
 import sys
@@ -68,6 +69,15 @@ _SPKI_B64_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
 def _log(msg: str) -> None:
     ts = time.strftime("%H:%M:%S")
     print(f"[{ts}] [屏幕代理] {msg}", flush=True)
+
+
+_PAIR_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O or 1/I
+
+
+def generate_pair_code() -> str:
+    """Random code this PC displays for the operator to type into the card settings."""
+    chars = "".join(secrets.choice(_PAIR_CODE_ALPHABET) for _ in range(8))
+    return f"{chars[:4]}-{chars[4:]}"
 
 
 def normalize_cert_sha256(raw: str) -> str:
@@ -140,6 +150,10 @@ def save_config_file(path: pathlib.Path, config_data: Dict[str, Any]) -> None:
     }
     tmp_path = path.with_suffix(".json.tmp")
     tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(str(tmp_path), 0o600)  # holds the pair code
+    except OSError:
+        pass
     os.replace(str(tmp_path), str(path))
 
 
@@ -780,7 +794,8 @@ class ScreenAgent:
     ) -> None:
         self.server = server.strip().rstrip("/")
         self.name = (name or socket.gethostname() or "PC").strip()
-        self.code = (code or "").strip()
+        self._code_unsaved = not (code or "").strip()
+        self.code = (code or "").strip() or generate_pair_code()
         self.screen_id = (screen_id or "").strip()
         self.explicit_browser = (browser_path or "").strip()
         self.cert_sha256 = normalize_cert_sha256(cert_sha256)
@@ -874,8 +889,10 @@ class ScreenAgent:
         self.screen_id = new_sid
         self.name = str(data.get("name") or self.name)
         self.agent_token = str(data.get("agent_token") or "")
-        if sid_changed:
+        if sid_changed or self._code_unsaved:
+            # The robot binds screen_id to this code: losing it would lock this PC out.
             self._persist_config_if_configured()
+            self._code_unsaved = False
 
         browser_label = browser_name or "未检测到"
         _log(
@@ -993,7 +1010,7 @@ class ScreenAgent:
                     except HttpError as exc:
                         if exc.status == 401:
                             msg = exc.body.get("message") or "配对码无效"
-                            _log(f"注册被拒绝: {msg}（请检查 --code 参数），{backoff:.0f} 秒后重试...")
+                            _log(f"注册被拒绝: {msg}，{backoff:.0f} 秒后重试...")
                         else:
                             _log(f"注册失败 (HTTP {exc.status})，{backoff:.0f} 秒后重试...")
                         self._sleep_interruptible(backoff)
@@ -1059,7 +1076,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--code",
         default=None,
-        help="屏幕配对码（若机器人启用了配对保护则必填，默认为空）",
+        help="自定义配对码（至少 8 位字母或数字；默认随机生成并显示在窗口里）",
     )
     parser.add_argument(
         "--screen-id",
@@ -1228,6 +1245,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         _log(f"参数错误: {exc}")
         return 2
 
+    if not args.background:
+        _log(f"本机配对码: {agent.code}（填到机器人 remote_screen 卡片设置的「配对码」，再点击配对按钮）")
+
     if want_autostart:
         # Attempt one quick registration first so robot-assigned screen_id is saved into config.json.
         try:
@@ -1253,7 +1273,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         pathlib.Path(info["installed_script"]),
                         pathlib.Path(info["config_path"]),
                     )
-                _log("已在后台静默启动待机代理，现在可直接在机器人卡片中点击配对并安全关闭此窗口！")
+                _log(f"已在后台静默启动待机代理。记下配对码 {agent.code} 后即可关闭此窗口。")
                 return 0
             except Exception as exc:
                 _log(f"警告: 后台拉起失败 ({exc})，将在当前窗口继续保持待机（请最小化不要关闭）。")

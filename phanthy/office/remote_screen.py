@@ -4,9 +4,10 @@
 
 Design invariants:
 * Pure data-casting card (no games, no QR codes, no separate setup webpage).
-* Minimal 1-button pairing in configSchema (`x-options-action: "pair"`): pairs online
-  PC standby agents and persists them to `paired.json`; when none are online, shows
-  direct launcher download links (`/screen/agent.bat` and `/screen/agent.sh`).
+* Pairing (configSchema `x-options-action: "pair"`) works like a TV code: the PC generates
+  and displays a code, the operator types it into the card settings, and only the screen
+  that registered with that code is paired and may be connected. When no PC is online the
+  same button shows install commands that carry the agent's SHA-256.
 * Lazy `rclpy` initialization inside `RosStreamRelay` so deployments and tests without
   ROS 2 installed work cleanly.
 * `dispatch()` always returns a plain `dict` (never pre-wrapped MCP content blocks).
@@ -15,6 +16,7 @@ Design invariants:
 from __future__ import annotations
 
 import collections
+import hashlib
 import hmac
 import json
 import mimetypes
@@ -51,8 +53,43 @@ STREAM_JSON_MIN_INTERVAL_S = 0.1  # ~10 Hz throttle for data/json SSE updates
 
 _SCREEN_ID_RE = re.compile(r"[^A-Za-z0-9._-]")
 _NOT_PAIRED_HELP = (
-    "还没配对电脑屏幕：先在目标电脑运行待机脚本，再点击右侧按钮自动检测并配对。"
+    "还没配对电脑屏幕：点击右侧按钮查看安装命令；在目标电脑运行后，把它显示的配对码填到「配对码」，再点一次。"
 )
+_SCREEN_DIR = pathlib.Path(__file__).resolve().parent / "screen"
+MIN_PAIR_CODE_CHARS = 8
+
+
+def pair_code_digest(code: Any) -> str:
+    """SHA-256 of a normalized pair code; "" when it is too short to authenticate a screen."""
+    normalized = re.sub(r"[^A-Z0-9]", "", str(code or "")[:64].upper())
+    if len(normalized) < MIN_PAIR_CODE_CHARS:
+        return ""
+    return hashlib.sha256(normalized.encode("ascii")).hexdigest()
+
+
+def install_help(port: int) -> str:
+    """Install commands for the canvas settings dialog.
+
+    The agent itself is downloaded over plain HTTP, so its checksum must not travel
+    with it: it reaches the operator through Agent Core's settings dialog, and the
+    server address is this robot's own rather than a request's Host header.
+    """
+    server = f"http://{_detect_lan_ip()}:{port}"
+    ps1 = hashlib.sha256((_SCREEN_DIR / "screen_agent.ps1").read_bytes()).hexdigest()
+    py = hashlib.sha256((_SCREEN_DIR / "screen_agent.py").read_bytes()).hexdigest()
+    return (
+        "请在目标电脑运行下面的命令，再把窗口里显示的配对码填到「配对码」，然后点右侧按钮。\n"
+        "Windows（PowerShell）：\n"
+        f'$f="$env:TEMP\\motus_screen_agent.ps1"; iwr -UseBasicParsing {server}/screen/agent.ps1 -OutFile $f; '
+        f"if((Get-FileHash $f -Algorithm SHA256).Hash -eq '{ps1}')"
+        f"{{powershell -NoProfile -ExecutionPolicy Bypass -File $f -Server {server}}}"
+        "else{del $f; '校验失败，已删除'}\n"
+        "macOS / Linux：\n"
+        f'f="$(mktemp)" && curl -fsSL {server}/screen/agent.py -o "$f" && '
+        f"python3 -c 'import hashlib,sys; sys.exit(hashlib.sha256(open(sys.argv[1],\"rb\").read()).hexdigest()!=\"{py}\")' \"$f\" && "
+        f'python3 "$f" --server {server}'
+    )
+
 
 _MEDIA_MIME_FALLBACKS = {
     ".png": "image/png",
@@ -474,6 +511,7 @@ class ScreenEntry:
     state: str = "standby"  # "standby" | "connecting" | "connected"
     agent_token: str = ""
     display_token: str = ""
+    code_sha256: str = ""
     agent_connected: bool = False
     agent_last_seen: float = 0.0
     platform: str = ""
@@ -522,14 +560,13 @@ class MediaItem:
 class ScreenHub:
     """Thread-safe registry for PC standby agents, SSE viewers, paired screens, and media."""
 
-    def __init__(self, paired_file: str = DEFAULT_PAIRED_PATH, pair_code: str = "") -> None:
+    def __init__(self, paired_file: str = DEFAULT_PAIRED_PATH) -> None:
         self._lock = threading.Lock()
         self._screens: dict[str, ScreenEntry] = {}
         self._media: "collections.OrderedDict[str, MediaItem]" = collections.OrderedDict()
         self._paired_file = pathlib.Path(paired_file)
         self._paired_records: dict[str, dict[str, Any]] = {}
         self._selected_screen_id: str = ""
-        self._pair_code: str = _clean_text(pair_code, 64)
         self._started: bool = True
         self._last_pair_help: str = ""
         self._load_paired_sync()
@@ -575,23 +612,6 @@ class ScreenHub:
     def set_started(self, flag: bool) -> None:
         with self._lock:
             self._started = bool(flag)
-
-    def set_pair_code(self, code: str) -> None:
-        with self._lock:
-            self._pair_code = _clean_text(code, 64)
-
-    def get_pair_code(self) -> str:
-        with self._lock:
-            return self._pair_code
-
-    def verify_pair_code(self, provided: str) -> bool:
-        with self._lock:
-            expected = self._pair_code
-        if not expected:
-            return True
-        if not provided:
-            return False
-        return hmac.compare_digest(str(provided).strip(), expected)
 
     def set_selected_screen_id(self, screen_id: str) -> None:
         sid = normalize_screen_id(screen_id)
@@ -662,17 +682,30 @@ class ScreenHub:
         platform: str = "",
         browser: str = "",
     ) -> dict[str, Any]:
-        if not self.verify_pair_code(code):
-            return {"ok": False, "error": "invalid_pair_code", "message": "屏幕配对码无效"}
+        digest = pair_code_digest(code)
+        if not digest:
+            return {
+                "ok": False,
+                "error": "invalid_pair_code",
+                "message": f"待机脚本必须提供至少 {MIN_PAIR_CODE_CHARS} 位字母或数字的配对码",
+            }
 
         now = time.time()
         with self._lock:
             self._prune_stale_locked()
             sid = normalize_screen_id(screen_id) or f"PC-{secrets.token_hex(2).upper()}"
             clean_name = _clean_text(name, 60) or sid
-            was_paired = sid in self._paired_records
-
+            record = self._paired_records.get(sid)
+            was_paired = record is not None
             entry = self._screens.get(sid)
+            # A screen ID is public; only the code it was first seen with may claim it.
+            owner = entry.code_sha256 if entry else str((record or {}).get("code_sha256") or "")
+            if (entry or record) and not hmac.compare_digest(owner, digest):
+                return {
+                    "ok": False,
+                    "error": "invalid_pair_code",
+                    "message": f"屏幕编号 {sid} 已被另一个配对码占用；如果是本机重装，请先运行 --uninstall 再重新配对",
+                }
             if entry is None:
                 entry = ScreenEntry(
                     screen_id=sid,
@@ -680,6 +713,7 @@ class ScreenHub:
                     state="standby",
                     agent_token=secrets.token_urlsafe(24),
                     display_token=secrets.token_urlsafe(24),
+                    code_sha256=digest,
                     agent_connected=True,
                     agent_last_seen=now,
                     platform=_clean_text(platform, 32),
@@ -936,49 +970,47 @@ class ScreenHub:
             "help": {"screen_id": help_text},
         }
 
-    def pair_online_screens(self, port: int = 15750, saved_screen_id: str = "") -> dict[str, Any]:
-        now = time.time()
+    def pair_screen(self, code: str, port: int = 15750, saved_screen_id: str = "") -> dict[str, Any]:
+        """Pair the one online screen that is displaying `code`; nothing else is ever paired."""
+        digest = pair_code_digest(code)
         with self._lock:
             self._prune_stale_locked()
-            online = sorted(self._screens.values(), key=lambda e: (e.name.lower(), e.screen_id))
-            if online:
-                names = []
-                for entry in online:
-                    entry.paired = True
-                    self._paired_records[entry.screen_id] = {
-                        "screen_id": entry.screen_id,
-                        "name": entry.name,
-                        "platform": entry.platform,
-                        "paired_at": now,
-                    }
-                    names.append(f"{entry.name}({entry.screen_id})")
-                if not self._selected_screen_id and len(online) == 1:
-                    self._selected_screen_id = online[0].screen_id
+            online = len(self._screens)
+            matched = [
+                e for e in self._screens.values()
+                if digest and hmac.compare_digest(e.code_sha256, digest)
+            ]
+            if len(matched) == 1:
+                entry = matched[0]
+                entry.paired = True
+                self._paired_records[entry.screen_id] = {
+                    "screen_id": entry.screen_id,
+                    "name": entry.name,
+                    "platform": entry.platform,
+                    "code_sha256": entry.code_sha256,
+                    "paired_at": time.time(),
+                }
+                self._selected_screen_id = entry.screen_id
                 self._save_paired_locked()
-                joined = "、".join(names)
-                help_msg = f"已检测到并配对 {len(online)} 台电脑屏幕：{joined}。点击保存即可由机器人直接投屏。"
-                self._last_pair_help = help_msg
-                screens_pub = [e.public_dict() for e in online]
-                selected = self._selected_screen_id
+                help_msg = f"已配对：{entry.name}（{entry.screen_id}）。点击保存即可投屏。"
+            elif matched:
+                help_msg = "有多台电脑使用同一个配对码，无法确定是哪一台，没有配对。"
+            elif not online:
+                help_msg = "没有检测到运行待机脚本的电脑。\n" + install_help(port)
+            elif not digest:
+                help_msg = f"检测到 {online} 台待机电脑。请把目标电脑窗口里显示的配对码填到「配对码」，再点右侧按钮。\n还没安装的话：\n" + install_help(port)
             else:
-                lan_ip = _detect_lan_ip()
-                help_msg = (
-                    "未检测到在线的电脑待机脚本，无法直接配对。请先在目标电脑下载并运行待机脚本"
-                    "（首次运行可选择「开机自启动」，之后每次开机自动待机）：\n"
-                    f"Windows：http://{lan_ip}:{port}/screen/agent.bat\n"
-                    f"macOS / Linux：http://{lan_ip}:{port}/screen/agent.sh\n"
-                    "运行后再点击右侧按钮即可完成配对。"
-                )
-                self._last_pair_help = help_msg
-                screens_pub = []
-                selected = self._selected_screen_id
+                help_msg = f"检测到 {online} 台待机电脑，但配对码都对不上，没有配对。请核对目标电脑窗口里显示的配对码。\n还没安装的话：\n" + install_help(port)
+            self._last_pair_help = help_msg
+            selected = self._selected_screen_id
+            paired = [e.public_dict() for e in matched] if len(matched) == 1 else []
 
         choices = self.form_choices(saved_screen_id=saved_screen_id or selected)
         return {
             "status": "ok",
-            "paired_count": len(screens_pub),
+            "paired_count": len(paired),
             "selected_screen_id": selected or None,
-            "screens": screens_pub,
+            "screens": paired,
             "message": help_msg,
             **choices,
         }
@@ -1052,6 +1084,13 @@ class ScreenHub:
                     "error": reason,
                     "message": msg,
                     "available_screens": avail,
+                }
+
+            if not entry.paired:
+                return {
+                    "ok": False,
+                    "error": "screen_not_paired",
+                    "message": f'屏幕 "{entry.name}" 还没有配对，请在卡片设置里填写它显示的配对码',
                 }
 
             if not entry.agent_connected:
@@ -1471,7 +1510,7 @@ class RemoteScreenPlugin:
             "screen_id": normalize_screen_id(str(cfg.get("screen_id") or "")),
             "pair_code": _clean_text(cfg.get("pair_code"), 64),
         }
-        self.hub = ScreenHub(paired_file=paired_file, pair_code=self._cfg["pair_code"])
+        self.hub = ScreenHub(paired_file=paired_file)
         if not self._cfg["screen_id"]:
             self._cfg["screen_id"] = self.hub.get_selected_screen_id()
         self.relay = RosStreamRelay()
@@ -1488,7 +1527,7 @@ class RemoteScreenPlugin:
             "start": (["input_topic"], "Start remote_screen card"),
             "stop": ([], "Stop remote_screen card, close stream relay, and disconnect screens"),
             "info": ([], "Return current card state, online screens, and active stream"),
-            "config": (list(_CONFIG_KEYS), "Save paired screen and optional pair code"),
+            "config": (list(_CONFIG_KEYS), "Save the paired screen and the pair code shown on it"),
             "list_screens": ([], "List online and paired PC screens"),
             "connect": (["screen_id"], "Connect to a paired PC screen and open its fullscreen stage"),
             "disconnect": (["screen_id"], "Disconnect and close the PC fullscreen window"),
@@ -1550,12 +1589,11 @@ class RemoteScreenPlugin:
                 },
                 "pair_code": {
                     "type": "string",
-                    "title": "配对码（可选）",
+                    "title": "配对码",
                     "scope": "shared",
                     "format": "password",
                     "x-sensitive": True,
-                    "advanced": True,
-                    "description": "可选：限制只有持有相同配对码的电脑待机脚本才能注册。",
+                    "description": "填写目标电脑窗口里显示的配对码，再点「已配对屏幕」右侧的按钮。只会配对显示这个码的那一台。",
                 },
             },
         }
@@ -1634,19 +1672,17 @@ class RemoteScreenPlugin:
                 if "pair_code" in args:
                     self._cfg["pair_code"] = _clean_text(args.get("pair_code"), 64)
                 sid = self._cfg["screen_id"]
-                pcode = self._cfg["pair_code"]
             self.hub.set_selected_screen_id(sid)
-            self.hub.set_pair_code(pcode)
             return {"status": "ok", "adapter_ok": True, "screen_id": sid or None}
 
         if act == "pair":
             with self._lock:
                 saved_sid = self._cfg["screen_id"]
-            res = self.hub.pair_online_screens(port=self._port, saved_screen_id=saved_sid)
-            if not saved_sid and res.get("selected_screen_id"):
+                code = args.get("pair_code") or self._cfg["pair_code"]
+            res = self.hub.pair_screen(code, port=self._port, saved_screen_id=saved_sid)
+            if res["paired_count"]:
                 with self._lock:
-                    if not self._cfg["screen_id"]:
-                        self._cfg["screen_id"] = str(res["selected_screen_id"])
+                    self._cfg["screen_id"] = str(res["selected_screen_id"])
             return res
 
         if act == "list_screens":
