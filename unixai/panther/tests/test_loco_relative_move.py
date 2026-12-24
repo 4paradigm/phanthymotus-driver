@@ -496,7 +496,7 @@ class SafetyAndOdomFaultTest(unittest.TestCase):
 
         def inject_jump(count, _cmd):
             if count == 4:
-                device.x += 0.6  # exceeds 0.25m jump threshold
+                device.x += 0.6  # exceeds dt-scaled jump bound (0.0875 m at 20 Hz / 0.125 m at 10 Hz)
 
         device.on_command_hook = inject_jump
         _, _, _, run_move = make_plugin(device)

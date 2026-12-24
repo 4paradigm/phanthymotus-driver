@@ -1183,9 +1183,7 @@ class PantherDevice:
             and self._base_servo._reserved
         ):
             raise RuntimeError("base_servo owns the chassis; confirm its stop first")
-        # getattr keeps unbound-method test doubles (test_base_servo.Device) compatible.
-        rel = getattr(self, "_loco_relative_move", None)
-        if owner != "loco_relative_move" and rel is not None and rel.is_active():
+        if owner != "loco_relative_move" and self._loco_relative_move is not None and self._loco_relative_move.is_active():
             raise RuntimeError("loco_relative_move owns the chassis; stop it and confirm zero velocity first")
         if owner != "controlled_spatial" and self._controlled_spatial is not None and self._controlled_spatial.nav:
             raise RuntimeError("Nav2 owns the chassis; stop navigation and await its terminal result")
@@ -1262,9 +1260,8 @@ class PantherDevice:
                 if action in ("stop", "cancel"):
                     if self._controlled_spatial is not None and self._controlled_spatial.nav:
                         return self._controlled_spatial.stop_nav()
-                    rel = getattr(self, "_loco_relative_move", None)
-                    if rel is not None and rel.is_active():
-                        return rel.cancel_move("cancelled_by_base_drive")
+                    if self._loco_relative_move is not None and self._loco_relative_move.is_active():
+                        return self._loco_relative_move.cancel_move("cancelled_by_base_drive")
                 if action == "move":
                     self.base_check_available("base_drive")
             return self._drive_impl(args)

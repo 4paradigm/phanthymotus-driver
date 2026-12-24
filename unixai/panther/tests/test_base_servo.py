@@ -21,7 +21,7 @@ class Device:
     def __init__(self):
         self._base_gate = threading.RLock()
         self._cfg = {'plugins': {'base_drive': {'max_linear_mps': .5, 'max_angular_deg_s': 45.}}}
-        self._base_servo = self._controlled_spatial = None
+        self._base_servo = self._loco_relative_move = self._controlled_spatial = None
         self._drive_action_id = self._drive_stop_request = None
         self._closed = False
         self.output = []

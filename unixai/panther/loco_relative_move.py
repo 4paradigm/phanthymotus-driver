@@ -318,7 +318,6 @@ class LocoRelativeMovePlugin:
         notify: Callable | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
-        wait: Callable[[threading.Event, float], bool] | None = None,
     ):
         self.device = device
         self._cfg = dict(config or {})
@@ -411,9 +410,7 @@ class LocoRelativeMovePlugin:
         self._notify = notify
         self._clock = clock
         self._sleep = sleep
-        if wait is not None:
-            self._wait = wait
-        elif sleep is time.sleep:
+        if sleep is time.sleep:
             self._wait = lambda cancel, seconds: cancel.wait(seconds)
         else:
             def _sleep_wait(cancel: threading.Event, seconds: float) -> bool:
@@ -535,16 +532,11 @@ class LocoRelativeMovePlugin:
             raise ValueError(f"unsupported loco_relative_move action: {action}")
         return self._start_move(args)
 
-    def _make_tracker(
-        self,
-        *,
-        max_linear_mps: float | None = None,
-        max_angular_rad_s: float | None = None,
-    ) -> OdomTracker:
+    def _make_tracker(self) -> OdomTracker:
         return OdomTracker(
             max_age_s=self._max_odom_age_s,
-            max_linear_mps=self._hard_linear_mps if max_linear_mps is None else max_linear_mps,
-            max_angular_rad_s=self._hard_angular_rad_s if max_angular_rad_s is None else max_angular_rad_s,
+            max_linear_mps=self._hard_linear_mps,
+            max_angular_rad_s=self._hard_angular_rad_s,
             pos_jump_slack_m=self._pos_jump_slack_m,
             yaw_jump_slack_rad=self._yaw_jump_slack_rad,
             jump_speed_factor=self._jump_speed_factor,
@@ -667,10 +659,7 @@ class LocoRelativeMovePlugin:
             self.device.base_check_available(self.NAME, ignore_servo=True)
             topic, cmd_topics = self.device.relative_move_prepare()
 
-            tracker = self._make_tracker(
-                max_linear_mps=max_linear_mps,
-                max_angular_rad_s=max_angular_rad_s,
-            )
+            tracker = self._make_tracker()
             try:
                 initial_pose = tracker.read(self.device.odom_snapshot(), self._clock())
             except MotionAbort as exc:
@@ -1111,7 +1100,10 @@ class LocoRelativeMovePlugin:
             reason = "motion_error"
             error_message = f"{type(exc).__name__}: {exc}"
         finally:
-            stop_confirmed, zero_sent, stop_error = self._confirm_zero_stop()
+            try:
+                stop_confirmed, zero_sent, stop_error = self._confirm_zero_stop()
+            except Exception as exc:
+                stop_confirmed, zero_sent, stop_error = False, 0, f"{type(exc).__name__}: {exc}"
             if not stop_confirmed:
                 status = "error"
                 reason = "stop_unconfirmed"
@@ -1125,6 +1117,11 @@ class LocoRelativeMovePlugin:
             err_x_body, err_y_body = rotate_2d(tx - final_pose.x, ty - final_pose.y, -start_pose.yaw)
             pos_error_m = math.hypot(tx - final_pose.x, ty - final_pose.y)
             yaw_error_deg = math.degrees(tyaw - final_pose.yaw)
+
+            try:
+                elapsed_s = round(max(0.0, self._clock() - started_at), 2)
+            except Exception:
+                elapsed_s = 0.0
 
             result = {
                 "reason": reason,
@@ -1142,7 +1139,7 @@ class LocoRelativeMovePlugin:
                 },
                 "corrections": corrections,
                 "settled": settled,
-                "elapsed_s": round(max(0.0, self._clock() - started_at), 2),
+                "elapsed_s": elapsed_s,
                 "stop_confirmed": stop_confirmed,
                 "zero_commands_sent": zero_sent,
                 "topic": job["topic"],
