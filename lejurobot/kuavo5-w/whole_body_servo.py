@@ -81,6 +81,8 @@ MAX_OBS_AGE_MS = 300
 MAX_COMMAND_TTL_MS = 300
 MAX_MSG_BYTES = 16384
 
+# Speed caps (estimated conservative defaults well below Kuavo URDF motor velocity
+# limits; head 0.45 rad/s matches head_servo.DEFAULT_MAX_WZ).
 DEFAULT_TORSO_MAX_SPEED_RAD_S = 0.35
 DEFAULT_ARM_MAX_SPEED_RAD_S = 1.0
 BOUNDS_CACHE_TTL_S = 0.5
@@ -370,16 +372,21 @@ class WholeBodyServo:
             except Exception:
                 pass
 
-    def _acquire_leases(self, initial_values: list[float]) -> None:
+    def _acquire_leases(self, initial_values: list[float], expected_session: int | None = None) -> None:
         """Acquire arms/lower_body/head ownership via bundle.start_motion."""
         if not hasattr(self.bundle, "start_motion"):
             self.bundle.state.require_motion((CARD_CONTROL_MODE,))
-            self._publish_atomic(initial_values)
+            self._publish_atomic(initial_values, expected_session=expected_session)
             return
 
         def _validate():
             with self._lock:
-                if self._paused or not self._running or self._epoch != getattr(self.bundle, "_stop_epoch", 0):
+                if (
+                    self._paused
+                    or not self._running
+                    or self._epoch != getattr(self.bundle, "_stop_epoch", 0)
+                    or (expected_session is not None and self._session != expected_session)
+                ):
                     raise InterruptedError("whole_body_servo superseded by stop")
             busy = self._tracker_busy_channels()
             if busy:
@@ -392,7 +399,7 @@ class WholeBodyServo:
             zero_head = getattr(self.bundle, "zero_head", None)
             if callable(zero_head):
                 zero_head()
-            self._publish_atomic(initial_values)
+            self._publish_atomic(initial_values, expected_session=expected_session)
 
         lease = self.bundle.start_motion(
             _PRIMARY_CHANNEL,
@@ -404,6 +411,23 @@ class WholeBodyServo:
             notify=False,
         )
         primary_aid, _, generation, *_ = lease
+        # Re-check pause/stop fence AFTER blocking start_motion() returns
+        with self._lock:
+            superseded = (
+                self._paused
+                or not self._running
+                or self._epoch != getattr(self.bundle, "_stop_epoch", 0)
+                or (expected_session is not None and self._session != expected_session)
+            )
+        if superseded:
+            self._hold()
+            tracker = getattr(self.bundle, "tracker", None)
+            if tracker is not None and hasattr(tracker, "finish"):
+                try:
+                    tracker.finish(_PRIMARY_CHANNEL, primary_aid, self.PREFIX, "preempted", {"state": "preempted"})
+                except Exception:
+                    pass
+            raise InterruptedError("whole_body_servo superseded during start_motion")
         leases = {_PRIMARY_CHANNEL: primary_aid}
         tracker = getattr(self.bundle, "tracker", None)
         if tracker is not None and hasattr(tracker, "begin"):
@@ -489,17 +513,20 @@ class WholeBodyServo:
 
     def dispatch(self, action: str, args: dict | None = None) -> dict | None:
         args = dict(args or {})
-        if action == "info":
-            return self._info()
-        if action == "start":
-            return self._start(args)
-        if action == "stop":
-            return self._stop()
-        if action == "pause":
-            return self._pause()
-        if action == "resume":
-            return self._resume()
-        return None
+        try:
+            if action == "info":
+                return self._info()
+            if action == "start":
+                return self._start(args)
+            if action == "stop":
+                return self._stop()
+            if action == "pause":
+                return self._pause()
+            if action == "resume":
+                return self._resume()
+            return None
+        except Exception as exc:
+            return {"state": "error", "error": _safe_err(exc)}
 
     def _info(self) -> dict:
         self._urdf_pub.ensure_published(self.node)
@@ -601,6 +628,20 @@ class WholeBodyServo:
         self._urdf_pub.ensure_published(self.node)
 
         defer_control = bool(self._tracker_busy_channels())
+        # Create subscription BEFORE committing _running=True so a subscription error
+        # never leaves the card falsely reporting running with no input.
+        new_sub = None
+        new_gen = self._sub_generation + 1
+        if self.node is not None and hasattr(self.node, "create_subscription"):
+            from std_msgs.msg import String
+            new_sub = self.node.create_subscription(
+                String,
+                topic,
+                lambda msg, g=new_gen: self._on_ros_msg(msg, g),
+                _qos_best_effort(),
+            )
+        # Allocate a fresh per-session stop_ev so a slow previous worker can never be un-cancelled.
+        worker_stop_ev = threading.Event()
         with self._lock:
             self._input_topic = topic
             self._sink = sink
@@ -611,20 +652,16 @@ class WholeBodyServo:
             self._last_outcome = None
             self._session += 1
             self._epoch = getattr(self.bundle, "_stop_epoch", 0)
-            self._stop_ev.clear()
-            if self.node is not None and hasattr(self.node, "create_subscription"):
-                from std_msgs.msg import String
-                self._sub_generation += 1
-                gen = self._sub_generation
-                self._sub = self.node.create_subscription(
-                    String,
-                    topic,
-                    lambda msg, g=gen: self._on_ros_msg(msg, g),
-                    _qos_best_effort(),
-                )
-            if self._worker is None:
-                self._worker = threading.Thread(target=self._loop, name="kuavo-whole-body-servo", daemon=True)
-                self._worker.start()
+            self._sub_generation = new_gen
+            self._sub = new_sub
+            self._stop_ev = worker_stop_ev
+            self._worker = threading.Thread(
+                target=self._loop,
+                args=(worker_stop_ev,),
+                name="kuavo-whole-body-servo",
+                daemon=True,
+            )
+            self._worker.start()
 
         out = {
             "state": "paused" if defer_control else "running",
@@ -812,9 +849,9 @@ class WholeBodyServo:
             ):
                 self._pending_cmd = payload
 
-    def _loop(self) -> None:
+    def _loop(self, stop_ev: threading.Event) -> None:
         period = 1.0 / max(10.0, self._expected_hz)
-        while not self._stop_ev.wait(period):
+        while not stop_ev.wait(period):
             with self._lock:
                 if not self._running or self._paused or self._sink is None:
                     continue
@@ -938,7 +975,7 @@ class WholeBodyServo:
             self._publish_atomic(vals, expected_session=session)
             return
         if need_lease:
-            self._acquire_leases(vals)
+            self._acquire_leases(vals, expected_session=session)
             return
         with self._lock:
             self._check_live_ownership_locked()

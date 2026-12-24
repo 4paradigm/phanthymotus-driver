@@ -408,3 +408,30 @@ def test_preempt_fences_in_flight_publish_via_session():
         assert bundle.ros1.published == []
     finally:
         servo.close()
+
+
+def test_preempt_during_blocking_start_motion_leaves_no_stale_lease():
+    entered = threading.Event()
+    release = threading.Event()
+    bundle = _FakeBundle(verified=True)
+    orig_start = bundle.start_motion
+
+    def _blocking_start(channel, tool, modes, publish, validate=None, request_epoch=None, notify=True):
+        entered.set()
+        release.wait(timeout=2.0)
+        return orig_start(channel, tool, modes, publish, validate=validate, request_epoch=request_epoch, notify=notify)
+
+    bundle.start_motion = _blocking_start
+    servo = WholeBodyServo(bundle, node=None)
+    try:
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "running"
+        servo._on_ros_msg(_FakeMsg(_make_cmd([0.002] * DOF, seq=1)))
+        assert entered.wait(timeout=1.0)
+        servo.preempt()
+        release.set()
+        time.sleep(0.15)
+        assert bundle.tracker._active == {}
+        assert bundle.ros1.published == []
+    finally:
+        release.set()
+        servo.close()
