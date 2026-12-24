@@ -43,7 +43,7 @@ class CartonPickTests(unittest.TestCase):
         return plugin.latest
 
     def test_pick_and_place_need_the_callers_confirmation(self):
-        for action in ('pick', 'place'):
+        for action in ('align', 'pick', 'place'):
             with self.subTest(action=action):
                 plugin, world, base, arm, lift, worker = build()
                 for args in ({}, {'confirm_motion': False}, {'confirm_motion': 1}, {'confirm_motion': 'true'}):
@@ -53,6 +53,30 @@ class CartonPickTests(unittest.TestCase):
                 self.assertEqual([], base.moves)
                 self.assertEqual(0, arm.moves)
                 self.assertEqual([], lift.calls)
+
+    def test_align_moves_the_base_only_and_stops_where_the_box_is_seen_whole(self):
+        # The first step of trying the card on the robot: the base goes to the
+        # box and stops 55 cm short of it. The torso and the arms do not move.
+        plugin, world, base, arm, lift, worker = build((NEAR + 0.80, 0.15))
+        result = self.run_action(plugin, 'align')
+        self.assertEqual(('completed', 'aligned'), (result['status'], result['result']['result']), result)
+        self.assertAlmostEqual(0.55, world.near_face(), delta=0.04)
+        self.assertAlmostEqual(0.15, world.base[1], delta=0.03)
+        self.assertTrue(base.moves)
+        self.assertEqual(0, arm.moves)
+        self.assertEqual([], lift.calls)
+        self.assertFalse(world.held)
+
+    def test_align_is_held_back_by_the_same_guards_as_pick(self):
+        # It moves the base, so the robot and the camera have to be known first.
+        for config, error in (({'robot': {**sim.ROBOT, 'measured': False}}, 'robot_dimensions_not_measured'),
+                              ({'camera_trusted': False}, 'camera_pose_not_checked')):
+            with self.subTest(error=error):
+                plugin, world, base, arm, lift, worker = build(config=config)
+                result = self.run_action(plugin, 'align')
+                self.assertEqual(('error', error), (result['status'], result['result']['error']))
+                self.assertEqual([], base.moves)
+                self.assertEqual(0, arm.moves)
 
     def test_a_stale_frame_stops_everything(self):
         plugin, world, base, arm, lift, worker = build()

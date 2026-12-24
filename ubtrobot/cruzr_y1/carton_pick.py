@@ -240,14 +240,15 @@ class CartonPickPlugin:
             'info': ([], '读取卡片状态，以及机器人尺寸是否已测量、相机姿态是否已复核。'),
             'status': ([], '查询当前动作的进度和最近结果。'),
             'snapshot': ([], '读取双臂当前的关节角度，用于测量。'),
+            'align': ([], '识别前方的纸箱，只移动底盘对准它，停在离它约 55 厘米处。机身和双臂不动。'),
             'pick': ([], '识别前方的纸箱，根据它的位置和大小决定动作：对准、降下机身、双臂夹住并抬起。会移动底盘、机身和双臂。'),
             'place': ([], '把夹着的纸箱放到地面，手臂收回。会移动机身和双臂。'),
             'cancel': ([], '取消当前动作，机器人保持安全姿势。'),
             'stop': ([], '关闭卡片；不改变机器人姿势。')},
             {})
-        _motion_schema(schema, ('pick', 'place'))
+        _motion_schema(schema, ('align', 'pick', 'place'))
         schema.update({'x-resource': ['base', 'torso', 'arm_l', 'arm_r'], 'x-is-dangerous': True,
-                       'x-completion': {'actions': ['pick', 'place'], 'timeout': 660},
+                       'x-completion': {'actions': ['align', 'pick', 'place'], 'timeout': 660},
                        'x-hooks': {'on_interrupt_motion': {'action': 'cancel'}, 'on_interrupt_all': {'action': 'cancel'}}})
         return tool('carton_pick', 'actuator', 'Y1 视觉抓取纸箱：自动识别、对准、夹起并确认夹稳，可放下或取消。', schema)
 
@@ -581,7 +582,12 @@ class CartonPickPlugin:
             self._move(*move)
         self._log('approached', distance_cm=robot['grasp_distance_cm'])
 
-    def _pick(self):
+    def _begin_pick(self):
+        """What a pick needs before anything moves: the robot and the camera known, the box seen.
+
+        Both guards are looked at here, so that no action which moves the
+        robot can skip them.
+        """
         self._check(self.robot.get('measured') is True and all(k in self.robot for k in ROBOT_DIMENSIONS),
                     'robot_dimensions_not_measured')
         self._check(self.camera_trusted, 'camera_pose_not_checked')
@@ -597,6 +603,20 @@ class CartonPickPlugin:
         self.home_right = symmetric_deg_to_right_raw([right_now[field] for field in ARM_JOINT_FIELDS], self.signs)
         self._area_clear()
         self._measure()
+
+    def _align_only(self):
+        """Move the base until the box is level with the robot where it can be seen whole, and stop there.
+
+        Nothing but the base moves: the torso and the arms are left as they
+        are. This is the first step of trying the card on the robot, before
+        the arms are trusted near a box.
+        """
+        self._begin_pick()
+        seen = self._align(self.robot)
+        return {'result': 'aligned', 'box': seen, 'distance_cm': self.robot['align_distance_cm']}
+
+    def _pick(self):
+        self._begin_pick()
         for attempt, distance in enumerate([self.robot['grasp_distance_cm']] + self.retry_cm):
             robot = {**self.robot, 'grasp_distance_cm': distance}
             # The box is measured where it can be seen whole; the base then
@@ -714,10 +734,10 @@ class CartonPickPlugin:
             self.cancelled.set()
             self._safe_stop()
             return {'state': 'cancelling', 'action_id': active}
-        if action in ('pick', 'place'):
+        if action in ('align', 'pick', 'place'):
             try:
                 _require_confirmation(args if isinstance(args, dict) else {})
             except ValueError as exc:
                 return {'state': 'error', 'error': str(exc)}
-            return self._begin(self._pick if action == 'pick' else self._place)
+            return self._begin({'align': self._align_only, 'pick': self._pick, 'place': self._place}[action])
         return {'state': 'error', 'error': 'unknown_action:' + action}
