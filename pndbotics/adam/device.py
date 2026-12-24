@@ -5490,10 +5490,10 @@ class AdamDeviceBundle:
         action = args.pop("action", tool_name)
         args["_tool_name"] = tool_name
         arm = self._tool_map.get("arm_control")
-        # Only the owning plugin knows which calls can coexist with LowCmd.
-        # New RL actions are gated by default, including undeclared aliases.
-        if (arm is not None and isinstance(plugin, (RlLocoPlugin, LocoPlugin, _RlActionPlugin))
-                and action not in plugin.LOWCMD_COMPATIBLE_ACTIONS):
+        # RL plugins declare which actions can coexist with LowCmd.
+        # An empty declaration gates every action. Unrelated plugins omit it.
+        compatible = getattr(plugin, "LOWCMD_COMPATIBLE_ACTIONS", None)
+        if arm is not None and compatible is not None and action not in compatible:
             # Check and attach are ordered by target_lock. The RL lock alone
             # stays held during the RPC, so a competing reservation fails fast.
             with arm.rl_request_lock:

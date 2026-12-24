@@ -829,6 +829,24 @@ class HeadTests(unittest.TestCase):
             for action in verbs & allowed:
                 self.assertTrue(bundle.dispatch(name, {"action": action})["success"])
 
+    def test_lowcmd_gate_follows_plugin_declaration(self):
+        self.start()
+        bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
+        dispatch = Mock(return_value={"success": True})
+        plugin = SimpleNamespace(LOWCMD_COMPATIBLE_ACTIONS=("stop",), dispatch=dispatch)
+        other = SimpleNamespace(dispatch=Mock(return_value={"success": True}))
+        bundle._tool_map = {"arm_control": self.arm, "new_rl": plugin, "camera": other}
+
+        self.assertEqual("RESOURCE_BUSY", bundle.dispatch("new_rl", {"action": "move"}).get("code"))
+        dispatch.assert_not_called()
+        self.assertTrue(bundle.dispatch("new_rl", {"action": "stop"})["success"])
+        dispatch.assert_called_once()
+        plugin.LOWCMD_COMPATIBLE_ACTIONS = ()
+        self.assertEqual("RESOURCE_BUSY", bundle.dispatch("new_rl", {"action": "stop"}).get("code"))
+        dispatch.assert_called_once()
+        self.assertTrue(bundle.dispatch("camera", {"action": "capture"})["success"])
+        other.dispatch.assert_called_once()
+
     def test_rl_lifecycle_during_head_reservation(self):
         self.start()
         bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
