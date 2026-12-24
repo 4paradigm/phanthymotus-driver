@@ -29,7 +29,6 @@ from common.vendor_runtime import action_schema, jsonable, tool
 SERVICE_TIMEOUT = 10.0
 PLAYBACK_TIMEOUT = 120
 PLAYBACK_EARLY_EVENTS_MAX = 16
-EARLY_COMPLETION_NOTIFY_DELAY = 0.05
 PLAYBACK_TERMINAL_STATUS = {
     "SUCCEEDED": "completed",
     "FAILED": "error",
@@ -1593,22 +1592,15 @@ class AudioPlugin:
                     self._playback_timer.start()
         if early_completion is not None:
             status, state_name, data = early_completion
-            # Best-effort unmeasured delay (0.05 s) so dispatch() returns the
-            # queued tool response before /api/acp/complete reaches Agent Core.
-            # Agent Core's /api/acp/complete does not report whether the id was
-            # already registered, so full ordering guarantees belong there.
-            notify_timer = self._timer_factory(
-                EARLY_COMPLETION_NOTIFY_DELAY,
-                _acp_notify,
-                args=(
-                    active["action_id"],
-                    status,
-                    {"state": state_name.lower() or status, "action_id": active["action_id"], "playback": _bounded_playback(data)},
-                    active["tool_name"],
-                ),
-            )
-            notify_timer.daemon = True
-            notify_timer.start()
+            # The terminal event arrived before dispatch() returned. Return the
+            # settled outcome inline and omit action_id so Agent Core does not
+            # register a pending action or wait on an out-of-band ACP callback.
+            return {
+                "state": state_name.lower() or status,
+                "status": status,
+                "playback": _bounded_playback(data),
+                "request": result,
+            }
         return {"state": "queued", "action_id": action_id, "request": result}
 
     def _on_playback_state(self, event: dict) -> None:

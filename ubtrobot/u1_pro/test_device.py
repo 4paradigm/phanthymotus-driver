@@ -1773,17 +1773,13 @@ class U1CardContractTests(unittest.TestCase):
         nodes.string_call = string_call_with_early_event
         with mock.patch.object(device, "_acp_notify") as notify:
             result = plugin.dispatch("speak", {"text": "hi", "action_id": "fast-1"})
-            self.assertEqual(result["state"], "queued")
+            self.assertEqual(result["state"], "succeeded")
+            self.assertEqual(result["status"], "completed")
+            self.assertNotIn("action_id", result)
+            self.assertEqual(result["playback"]["state"], "SUCCEEDED")
             self.assertIsNone(plugin._active)
-            # Must not notify before dispatch() returns to Agent Core.
+            self.assertEqual(timers, [])
             notify.assert_not_called()
-            self.assertEqual(len(timers), 1)
-            self.assertEqual(timers[0].interval, device.EARLY_COMPLETION_NOTIFY_DELAY)
-            self.assertTrue(timers[0].started)
-            timers[0].callback(*timers[0].args)
-            notify.assert_called_once()
-            self.assertEqual(notify.call_args.args[0], "fast-1")
-            self.assertEqual(notify.call_args.args[1], "completed")
 
     def test_sdk_v1_state_takes_precedence_over_legacy_phase(self):
         import device
