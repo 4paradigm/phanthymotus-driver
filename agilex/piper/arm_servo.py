@@ -104,7 +104,9 @@ class ArmServo:
             return result
 
     def _read(self):
-        states = [checked_state(arm.driver, ready=not self.dry_run) for arm in self.arms]
+        # A dry run only observes joints. Live sends still require enabled CAN control.
+        states = [checked_state(arm.driver, ready=not self.dry_run, allow_teaching=self.dry_run)
+                  for arm in self.arms]
         paired_stamp([s.feedback_time * 1000 for s in states])
         return tuple(math.radians(q) for s in states for q in s.joints_deg)
 

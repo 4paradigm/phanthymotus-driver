@@ -147,6 +147,21 @@ class PairTests(unittest.TestCase):
         self.assertEqual(self.servo.accepted, 1, self.servo.error)
         self.assertFalse(any(a.driver.arm.calls for a in self.servo.arms))
 
+    def test_teaching_feedback_is_dry_run_only(self):
+        self.right.driver.arm.mode = 'TEACHING_MODE(0x2)'
+        with self.assertRaisesRegex(RuntimeError, 'unsupported mode'):
+            self.begin()
+        self.servo.dry_run = True
+        self.right.driver.arm.teach = 'START_RECORDING(0x1)'
+        with self.assertRaisesRegex(RuntimeError, 'Teaching or trajectory'):
+            self.begin()
+        self.right.driver.arm.teach = 'DISABLED(0x0)'
+        self.begin()
+        self.servo.receive(self.command(), self.servo.generation)
+        self.assertEqual(self.servo.accepted, 1, self.servo.error)
+        self.servo.dispatch('stop', {})
+        self.assertFalse(any(a.driver.arm.calls for a in self.servo.arms))
+
     def test_watchdog(self):
         self.begin()
         self.servo.receive(self.command(), self.servo.generation)
