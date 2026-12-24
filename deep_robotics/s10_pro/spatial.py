@@ -343,16 +343,18 @@ class S10ControlledSpatialPlugin:
             shlex.quote(self.directory), " ".join(shlex.quote(part) for part in args))
         return self._run_command(command, parse_json=args[:2] == ["--format", "json"])
 
-    def saved_grid(self, requested):
+    def saved_grid(self, requested, filename="occ_grid.pgm"):
+        if filename not in ("occ_grid.pgm", "occ_grid.yaml", "full_cloud.pcd"):
+            raise ValueError("INVALID_FILE")
         inventory = self._map_inventory()
         name = requested or self._active_map(inventory)
         if not inventory or not name or name not in self._valid_maps(inventory):
             raise ValueError("MAP_UNAVAILABLE")
         if name in (".", "..") or "/" in name or "\\" in name or not name.isprintable():
             raise ValueError("INVALID_MAP_NAME")
-        limit = 16 * 1024 * 1024
+        limit = (96 if filename == "full_cloud.pcd" else 16) * 1024 * 1024
         command = (f'cd -- {shlex.quote(self.directory)} && dir={shlex.quote(name)} && '
-                   'test ! -L "$dir" && file="$dir/occ_grid.pgm" && '
+                   f'test ! -L "$dir" && file="$dir/{filename}" && '
                    f'test ! -L "$file" && test -f "$file" && head -c {limit + 1} -- "$file"')
         result = self._run_command(command, grid=True)
         if not result.get("ok") or not 0 < len(result["grid"]) <= limit:

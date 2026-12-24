@@ -101,5 +101,5 @@ def test_mapping_pose_rejects_stale_or_unrelated_frames():
     card._cache_odom(msg)
     assert card._mapping_pose("map") == (2., 3., 0.)
     assert card._mapping_pose("base_link") is None
-    card._slam_pose = (0., "map", (2., 3., 0.))
+    card._frame_poses["map"] = (0., "map", (2., 3., 0.))
     assert card._mapping_pose("map") is None

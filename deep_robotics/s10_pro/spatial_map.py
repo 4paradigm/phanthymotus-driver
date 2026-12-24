@@ -77,6 +77,52 @@ def live_grid(payload, count, pose):
     return out.getvalue()
 
 
+def pcd_frame(data, name, limit):
+    import io
+    import numpy as np
+    stream = io.BytesIO(data)
+    header = {}
+    for _ in range(64):
+        row = stream.readline(1024).decode("ascii").split()
+        if row:
+            header[row[0]] = row[1:]
+            if row[0] == "DATA":
+                break
+    if (header.get("DATA") != ["binary"] or header.get("FIELDS", [])[:3] != ["x", "y", "z"]
+            or header.get("TYPE", [])[:3] != ["F"] * 3 or header.get("SIZE", [])[:3] != ["4"] * 3):
+        raise ValueError("Unsupported PCD layout")
+    stride = sum(map(int, header["SIZE"]))
+    count = int(header["POINTS"][0])
+    if stride < 12 or count < 1 or stream.tell() + stride * count != len(data):
+        raise ValueError("Invalid PCD size")
+    xyz = np.ndarray((count, 3), dtype="<f4", buffer=data, offset=stream.tell(), strides=(stride, 4))
+    xyz = xyz[::max(1, math.ceil(count / limit))]
+    xyz = xyz[np.isfinite(xyz).all(axis=1)]
+    if not len(xyz):
+        raise ValueError("Empty PCD")
+    return bytes(17) + xyz.tobytes(), dict(version=3, source="PCD", frame_id="map",
+                                         point_count=len(xyz), map_name=name)
+
+
+def overlay(data, config, pose):
+    import io
+    from PIL import Image, ImageDraw
+    with Image.open(io.BytesIO(data)) as image:
+        im = image.convert("RGB")
+    x, y, theta = config["origin"]
+    v = complex(pose[0]-x, pose[1]-y) * complex(math.cos(theta), -math.sin(theta)) / config["resolution"]
+    if not (0 <= v.real < im.width and 0 <= v.imag < im.height):
+        raise ValueError("Pose outside grid")
+    yaw = pose[2] - theta
+    draw = ImageDraw.Draw(im)
+    draw.polygon([(v.real+r*math.cos(yaw+a), im.height-1-v.imag-r*math.sin(yaw+a))
+                  for r, a in ((13, 0), (9, 2.45), (9, -2.45))], fill="#22c55e", outline="#064832")
+    im.thumbnail((1280, 1280))
+    out = io.BytesIO()
+    im.save(out, "JPEG", quality=95)
+    return out.getvalue()
+
+
 def saved_preview(data):
     from deep_robotics.s10_pro.map_view import grid_jpeg
     return grid_jpeg(data)
@@ -101,6 +147,7 @@ class S10SpatialMap:
         self._image_publisher = None
         self._publisher = None
         self._slam_pose = None
+        self._frame_poses = {}
         self._slam_subs = {}
         self._slam_timer = None
         self._generation = 0
@@ -111,8 +158,10 @@ class S10SpatialMap:
         if getattr(self, "_preview", None):
             self._preview.set()
         self._preview = None
+        self._track = False
         self._next_frame = 0.0
         self._slam_pose = None
+        self._frame_poses = {}
         self._pose_valid = False
         self._primary_at = None
         self._source = None
@@ -166,7 +215,7 @@ class S10SpatialMap:
             key = topic.lower().split("/")[-1]
             if key in ("odometry", "lio_odom", "lio_odometry", "mapping_odom", "laser_odom_to_init", "slam_odom") and "nav_msgs/msg/Odometry" in types:
                 kind, cb = Odometry, self._cache_odom
-            elif key in ("cloud_registered", "laser_cloud_map", "cloud_map", "map_cloud", "lasercloudmap") and "sensor_msgs/msg/PointCloud2" in types:
+            elif key in ("slam_accumulated_points_map", "slam_aligned_points", "cloud_registered", "laser_cloud_map", "cloud_map", "map_cloud", "lasercloudmap") and "sensor_msgs/msg/PointCloud2" in types:
                 kind = PointCloud2
                 def cb(msg, source=topic):
                     if getattr(self.spatial, "_mapping_before", None) is not None:
@@ -188,9 +237,10 @@ class S10SpatialMap:
         pose = (p.position.x, p.position.y, yaw)
         if all(math.isfinite(v) for v in pose):
             self._slam_pose = (time.monotonic(), msg.header.frame_id.lstrip("/"), pose)
+            self._frame_poses[self._slam_pose[1]] = self._slam_pose
 
     def _mapping_pose(self, frame):
-        sample = self._slam_pose
+        sample = self._frame_poses.get((frame or "").lstrip("/"))
         if sample and frame and sample[1] == frame.lstrip("/") and time.monotonic() - sample[0] <= 1:
             return sample[2]
         return None
@@ -208,7 +258,7 @@ class S10SpatialMap:
         if action == "show_robot":
             with self._lock:
                 selected = self._selected_map
-                mode = "2D" if self._preview else self._mode
+                mode = self._mode
                 generation = self._generation
             mapping = getattr(self.spatial, "_mapping_before", None) is not None
             if not mapping:
@@ -220,6 +270,9 @@ class S10SpatialMap:
                 if not selected:
                     self.live(active, mode)
                 else:
+                    with self._lock:
+                        if self._preview and generation == self._generation:
+                            self._track = True
                     pose = self.spatial.dispatch("get_pose", {})
                     if not pose.get("ok"):
                         return {**self._info(), "ok": False, "pose_available": False,
@@ -228,9 +281,7 @@ class S10SpatialMap:
                     with self._lock:
                         if self._generation != generation:
                             return {"ok": False, "code": "SELECTION_CHANGED"}
-                        if self._preview:
-                            self._reset_display()
-                            self._mode = mode
+                        self._track = True
             return self._info()
         if action in (self.PREFIX, "start", "refresh"):
             self.start()
@@ -254,18 +305,21 @@ class S10SpatialMap:
             mode = args.get("view_mode") or ("3D" if active else "2D")
             if mode not in ("2D", "3D"):
                 return {"ok": False, "code": "INVALID_ARGUMENT", "error": "Choose 2D or 3D"}
-            if mode == "3D" and not active:
-                return {"ok": False, "code": "CLOUD_UNAVAILABLE",
-                        "error": "Live 3D requires the active map. Choose 2D for a saved grid."}
-            if active and mode == "3D" and self.nodes is not None:
-                self.live(name, mode)
-                return {"ok": True, "selected_map": name, **self._info()}
-            if mode == "2D":
+            if mode == "3D":
+                try:
+                    _, data = self.spatial.saved_grid(name, "full_cloud.pcd")
+                    preview = pcd_frame(data, name, self.MAX_POINTS)
+                except (ValueError, OSError, KeyError, IndexError, TypeError) as exc:
+                    if not active:
+                        return {"ok": False, "code": "CLOUD_UNAVAILABLE", "error": str(exc)}
+                    self.live(name, mode)
+                    return {"ok": True, "selected_map": name, "source_warning": str(exc), **self._info()}
+            else:
                 try:
                     actual, data = self.spatial.saved_grid(name)
                     if actual != name:
                         raise ValueError("MAP_MISMATCH")
-                    preview = saved_preview(data)
+                    preview = (saved_preview(data), data)
                 except (ValueError, OSError, SyntaxError) as exc:
                     return {"ok": False, "code": "GRID_UNAVAILABLE", "error": str(exc)}
             if self.nodes is None:
@@ -280,11 +334,12 @@ class S10SpatialMap:
                     if self._image_publisher is None:
                         self._image_publisher = self.nodes.bridge.create_publisher(
                             self.PREFIX, self._image_output["topic"], CompressedImage)
+                    self._mode = mode
                     self._preview = threading.Event()
                     self._last_points = 0
                     self._last_frame = "preview"
                     threading.Thread(target=self._repeat_preview,
-                                     args=(self._preview, preview), daemon=True).start()
+                                     args=(self._preview, preview, mode, name), daemon=True).start()
             return {"ok": True, "selected_map": name, **self._info()}
         return {"ok": False, "code": "INVALID_ACTION", "error": f"unknown action: {action}"}
 
@@ -293,25 +348,53 @@ class S10SpatialMap:
             age = None if self._published_at is None else time.monotonic() - self._published_at
             return {"source": self._source, "pose_available": self._pose_valid and age is not None and age < 2,
                     "mapping_topics": list(self._slam_subs),
-                    "view_mode": "2D" if self._preview else self._mode, "frame_age_s": age, "waiting_for_cloud": self._running and age is None,
+                    "view_mode": self._mode, "frame_age_s": age, "waiting_for_cloud": self._running and age is None,
                     "state": "running" if self._running else "stopped",
                     "map_name": self._selected_map, "point_count": self._last_points,
                     "frame_id": self._last_frame, "error": self._last_error,
-                    "topic_out": [self.outputs[1 if self._preview or self._mode == "2D" else 0]]}
+                    "topic_out": [self.outputs[1 if self._mode == "2D" else 0]]}
 
-    def _repeat_preview(self, cancel, payload):
+    def _repeat_preview(self, cancel, payload, mode, name):
+        import yaml
         from sensor_msgs.msg import CompressedImage
-        msg = CompressedImage()
-        msg.format = "jpeg"
-        msg.data = payload
+        from std_msgs.msg import UInt8MultiArray
+        config = None
         while not cancel.is_set():
+            pose = None
+            error = None
+            jpeg = payload[0]
+            if self._track:
+                try:
+                    if mode == "2D" and config is None:
+                        config = yaml.safe_load(self.spatial.saved_grid(name, "occ_grid.yaml")[1])
+                    if self.spatial._active_map(self.spatial._map_inventory()) != name:
+                        raise ValueError("MAP_NOT_ACTIVE")
+                    raw = self.spatial.dispatch("get_pose", {})
+                    if not raw.get("ok"):
+                        raise ValueError(raw.get("code", "POSE_UNAVAILABLE"))
+                    pose = tuple(float(raw["pose"][k]) for k in ("x", "y", "yaw"))
+                    if mode == "2D":
+                        jpeg = overlay(payload[1], config, pose)
+                except Exception as exc:
+                    pose, error = None, str(exc)
+            if mode == "2D":
+                msg = CompressedImage()
+                msg.format, msg.data = "jpeg", jpeg
+                pub = self._image_publisher
+            else:
+                msg = UInt8MultiArray()
+                msg.data = list(display_frame(payload[0], payload[1], mode, pose))
+                pub = self._publisher
             with self._lock:
                 if cancel is not self._preview or not self._running:
                     return
                 try:
-                    self._image_publisher.publish(msg)
+                    pub.publish(msg)
                     self._published_at = time.monotonic()
-                    self._last_error = None
+                    self._source = "PGM" if mode == "2D" else "PCD"
+                    self._last_points = 0 if mode == "2D" else payload[1]["point_count"]
+                    self._pose_valid = pose is not None
+                    self._last_error = error
                 except Exception as exc:
                     self._last_error = str(exc)
             cancel.wait(1)
@@ -329,6 +412,8 @@ class S10SpatialMap:
             map_name = self._selected_map
         try:
             payload, metadata = encode_mapping(message, map_name, self.MAX_POINTS)
+            if source and metadata.get("frame_id", "").strip("/") == "base_link":
+                return
             pose = None
             if len(payload) >= 21:
                 pose = None
