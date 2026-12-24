@@ -366,6 +366,27 @@ def make_handler(
     return Handler
 
 
+def pinned_core_context(ca_cert: str):
+    """TLS context that verifies Agent Core against a pinned CA file.
+
+    Returns ``(url, context)``.  Refuses a plaintext ``AGENT_CORE_URL``: with a
+    pinned CA configured, http:// would silently send driver traffic in the
+    clear and make the context a no-op.
+    """
+    import ssl
+    from urllib.parse import urlsplit
+
+    if not ca_cert:
+        raise RuntimeError("AGENT_CORE_CA_CERT is required for a CA-pinned Core connection")
+    url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+    parts = urlsplit(url)
+    if parts.scheme.lower() != "https" or not parts.netloc:
+        raise RuntimeError(
+            "AGENT_CORE_URL must be an https:// URL (got "
+            f"{parts.scheme or 'no-scheme'}://{parts.netloc or 'no-host'})")
+    return url, ssl.create_default_context(cafile=ca_cert)
+
+
 def start_registration(
     port: int,
     config: dict,
@@ -374,8 +395,15 @@ def start_registration(
     *,
     refresh_event: threading.Event | None = None,
     min_refresh_interval_s: float = 5.0,
+    ca_cert: str | None = None,
 ) -> None:
-    """Register periodically, with optional coalesced early heartbeats between successful attempts."""
+    """Register periodically, with optional coalesced early heartbeats between successful attempts.
+
+    Without ``ca_cert`` the local self-signed Core is accepted unverified (the
+    historical behaviour of every driver).  With ``ca_cert`` the Core
+    certificate and hostname are verified against that CA and plaintext URLs
+    are refused (fail closed).
+    """
     import ssl
     import time
     import urllib.request
@@ -388,9 +416,12 @@ def start_registration(
         "transport": "http",
         "category": "driver",
     }).encode()
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    if ca_cert is not None:
+        url, context = pinned_core_context(ca_cert)
+    else:
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
 
     wake = refresh_event if refresh_event is not None else threading.Event()
     min_interval = max(0.0, float(min_refresh_interval_s))
