@@ -43,10 +43,14 @@ def _load_legacy_device():
     cs_spec = importlib.util.spec_from_file_location("camera_specs", BUNDLE / "camera_specs.py")
     cs_mod = importlib.util.module_from_spec(cs_spec)
     cs_spec.loader.exec_module(cs_mod)
+    ssh_spec = importlib.util.spec_from_file_location("q5_ssh", BUNDLE / "q5_ssh.py")
+    ssh_mod = importlib.util.module_from_spec(ssh_spec)
+    ssh_spec.loader.exec_module(ssh_mod)
 
     stubs = {
         "audioop": sys.modules.get("audioop") or types.ModuleType("audioop"),
         "camera_specs": cs_mod,
+        "q5_ssh": ssh_mod,
         "rclpy": fake_rclpy,
         "rclpy.action": fake_rclpy_action,
         "rclpy.node": fake_rclpy_node,

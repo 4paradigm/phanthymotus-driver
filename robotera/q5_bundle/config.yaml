@@ -66,6 +66,7 @@ plugins:
     jpeg_quality: 60
     remote_start:
       enabled: true
+      # Must be a private, loopback, or link-local IP literal (enforced by q5_ssh; hostnames are rejected).
       host: "192.168.8.100"
       user: "developer"
       password: "developer"
@@ -130,6 +131,20 @@ plugins:
     max_step_rad: 0.025
     publish_rate_hz: 20.0
     hold_repetitions: 3
+  head_gesture:
+    enabled: true
+    # Verified on RobotEra Q5 (10.100.128.225): nod 25 deg fast and shake 15 deg
+    # fast (0.75 rad/s average -> 1.875 * 0.75 = 1.41 rad/s quintic peak, 22% of
+    # URDF 6.28 rad/s neck limit) settle cleanly. 0.075 rad/step @ 20 Hz gives a
+    # 1.50 rad/s step-rate ceiling so fast runs at <= 20 Hz without exceeding
+    # publish_rate_hz. Shake at 20 deg exceeded settle_tolerance_rad=0.04 within
+    # 1.0 s; raising _SHAKE_MAX_DEG requires re-measuring settle_timeout_s/tolerance.
+    max_step_rad: 0.075
+    publish_rate_hz: 20.0
+    hold_repetitions: 3
+    limit_margin_rad: 0.01
+    settle_tolerance_rad: 0.04
+    settle_timeout_s: 1.0
   leg_control:
     enabled: true
     # 腿部控制：set 同时设置髋/膝/踝三关节角度(°) + zero 三关节归零。限位从 URDF 读取，超限直接报错。
@@ -143,6 +158,25 @@ plugins:
     hold_repetitions: 3
   odom:
     enabled: true
+  imu:
+    enabled: true
+    publish_rate_hz: 10.0
+    # Primary source is ROS 2 (/camera/camera/accel|gyro/sample).
+    # Intentionally enabled: true with fail-closed ssh_host: "" so the card
+    # stays registered in the Canvas sidebar and operators can configure the
+    # opt-in HID-IIO SSH fallback via the gear UI or Q5_IMU_SSH_* env vars.
+    # Out of the box it publishes available: false until RobotEra enables the
+    # RealSense ROS 2 IMU topics or an operator supplies NUC SSH settings.
+    # imu.ssh_* targets the same Q5 NUC developer container as camera_rgb.remote_start above.
+    # Changing ssh_host, ssh_port, or ssh_user requires re-entering ssh_pass
+    # (rejections appear in data.config_error and container logs).
+    # SSH host keys persist in /opt/phanthy-motus/data/q5_ssh_known_hosts
+    # (accept-new); delete that file after reflashing the NUC to re-trust it,
+    # or set Q5_SSH_KNOWN_HOSTS to a managed file for strict pinning.
+    ssh_host: ""
+    ssh_port: 2222
+    ssh_user: ""
+    ssh_pass: ""
   teleop_state:
     enabled: true
   robot_status:
