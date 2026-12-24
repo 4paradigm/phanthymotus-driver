@@ -253,6 +253,12 @@ def make_handler():
             self._send(405, json.dumps({"error": "Method not allowed"}))
 
         def do_POST(self):
+            # Block cross-origin browser requests on BOTH /file/upload and /mcp
+            # (Agent Core's Python HTTP client never sends a browser Origin header).
+            if self.headers.get("Origin"):
+                self._send(403, json.dumps({"error": "Cross-origin browser requests are forbidden"}))
+                return
+
             # Must run before rfile.read(...) and before any self.path check.
             # Imported inside do_POST so AST-lifted tests remain self-contained.
             try:
@@ -260,11 +266,6 @@ def make_handler():
             except ImportError:
                 _file_intake = None
             if _file_intake is not None and _file_intake.serve_upload(self):
-                return
-
-            # Block cross-origin browser requests (Agent Core's Python HTTP client never sends Origin).
-            if self.headers.get("Origin"):
-                self._send(403, json.dumps({"error": "Cross-origin browser requests are forbidden"}))
                 return
 
             if self.path not in ("/mcp", "/"):

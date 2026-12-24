@@ -346,8 +346,8 @@ class LocoPlugin:
         )
         self._move_ramp_s = max(0.0, float(self._cfg.get("move_ramp_s", 0.4)))
         self._cmd_publish_hz = max(5.0, float(self._cfg.get("cmd_publish_hz", 20.0)))
-        self._status_stale_s = float(self._cfg.get("status_stale_s", 1.5))
-        self._leg_telemetry_stale_s = max(0.1, float(self._cfg.get("leg_telemetry_stale_s", 0.5)))
+        self._status_stale_s = float(self._cfg.get("status_stale_s", 0.5))
+        self._leg_telemetry_stale_s = max(0.05, float(self._cfg.get("leg_telemetry_stale_s", 0.2)))
         self._max_enter_loco_tilt_deg = float(self._cfg.get("max_enter_loco_tilt_deg", 20.0))
         self._enter_loco_timeout_s = float(self._cfg.get("enter_loco_timeout_s", 15.0))
         self._enter_loco_settle_s = max(0.0, float(self._cfg.get("enter_loco_settle_s", 1.0)))
@@ -417,11 +417,10 @@ class LocoPlugin:
                     },
                     "duration": {
                         "type": "number",
-                        "default": self._default_move_duration_s,
                         "maximum": self._max_move_duration_s,
                         "description": (
                             f"行走时长（秒，必填），定时移动范围 (0, {self._max_move_duration_s}]（到期自动停步；"
-                            f"省略时安全回退为 {self._default_move_duration_s} s）；"
+                            f"若底层调用省略则安全回退为 {self._default_move_duration_s} s）；"
                             "显式传入 0 或负数表示持续行走直至调用 stop_move"
                         ),
                     },

@@ -213,8 +213,11 @@ def _grant_fastdds_shm_group(
 ) -> int:
     """Grant group-scoped (0660, NEVER world-writable 0666) access on root-owned Omni SHM files.
 
-    Strictly opt-in: does nothing (returns 0) unless an explicit positive `target_gid`
-    (from `host_services.shm_group_gid` in config.yaml) is supplied.
+    Helper contract: does nothing (returns 0) unless an explicit positive `target_gid`
+    is supplied (no hardcoded GID fallback inside Python). Note that Omni's shipped
+    `config.yaml` sets `host_services.shm_group_gid: 1000` (Jetson Thor L4T `nvidia`
+    GID) by default so zero-SSH Omni deployments work out of the box; comment out or
+    omit `shm_group_gid` in `config.yaml` to disable host `/dev/shm` chmod completely.
 
     Why this is needed and why it does NOT affect Agent Core / Perception:
       * Fleet containers load `/opt/phanthy-motus/dds-local.xml` (`useBuiltinTransports=false`,
@@ -237,6 +240,7 @@ def _grant_fastdds_shm_group(
     if gid is None:
         return 0
     touched: list[str] = []
+    failed_samples: list[str] = []
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     for pattern in ("fastrtps_*", "sem.fastrtps_*"):
         for path in sorted(glob.glob(os.path.join(shm_dir, pattern))):
@@ -263,14 +267,20 @@ def _grant_fastdds_shm_group(
                     else:
                         os.chmod(path, 0o660)
                 touched.append(os.path.basename(path))
-            except OSError:
-                pass
+            except OSError as exc:
+                if len(failed_samples) < 3:
+                    failed_samples.append(f"{os.path.basename(path)}({exc.strerror or exc})")
             finally:
                 if fd >= 0:
                     try:
                         os.close(fd)
                     except OSError:
                         pass
+    if failed_samples:
+        print(
+            f"[host_services] skipped/failed SHM group grant in {shm_dir}: {', '.join(failed_samples)}",
+            flush=True,
+        )
     if touched:
         preview = ", ".join(touched[:12])
         if len(touched) > 12:

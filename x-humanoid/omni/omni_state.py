@@ -730,7 +730,7 @@ class OmniTelemetryHub:
                 return None, None
             return dict(self._cmd_ctrl_kp), max(0.0, time.monotonic() - self._cmd_ctrl_mono)
 
-    def resolve_fsm_state(self, max_age_s: float = 2.0) -> tuple[str, str]:
+    def resolve_fsm_state(self, max_age_s: float = 0.5) -> tuple[str, str]:
         """Resolve logical FSM state (`passive`/`fixed_pose`/`loco_mode`/`run_mode`/`transitional`/`unknown`).
 
         Uses MotionStatus.walk_mode directly whenever it is non-zero. When vendor
@@ -844,9 +844,9 @@ class OmniTelemetryHub:
         out["age_s"] = round(age, 3)
         return out
 
-    def is_estop_active(self, max_age_s: float = 1.5) -> tuple[bool | None, dict]:
-        # Default 1.5 s matches config.yaml status_stale_s (3x vendor cmd_vel_timeout=0.5 s;
-        # ~30 missed frames at live 20 Hz /power/status on omni-87).
+    def is_estop_active(self, max_age_s: float = 0.5) -> tuple[bool | None, dict]:
+        # Default 0.5 s matches config.yaml status_stale_s (vendor cmd_vel_timeout=0.5 s;
+        # ~9.6x measured live /power/status max dt=52.15 ms on omni-87).
         power, age = self.get_power()
         if power is None or age is None:
             return None, {"available": False, "reason": "no_power_status"}

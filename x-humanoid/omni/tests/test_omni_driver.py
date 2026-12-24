@@ -1083,7 +1083,13 @@ def test_unconfirmed_transitions_never_fabricate_fsm_state_and_passive_near_fixe
     backend_noop = FakeMotionBackend()
     notified = []
     loco = LocoPlugin(
-        {"mode_switch_password": op_pwd, "sbus_pulse_timeout_s": 0.25, "fixed_pose_ramp_s": 0.05},
+        {
+            "mode_switch_password": op_pwd,
+            "sbus_pulse_timeout_s": 0.25,
+            "fixed_pose_ramp_s": 0.05,
+            # Static offline hub is not refreshed during the ~0.58 s two-attempt C-pulse poll
+            "status_stale_s": 1.0,
+        },
         "omni_test", hub, backend_noop,
         acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
     )
@@ -1206,6 +1212,7 @@ def test_loco_move_clamps_and_notifies_acp():
     assert "[-0.4, 0.5]" in loco_tool["description"]
     assert "deg/s" in loco_tool["inputSchema"]["x-action-params"]["move"]["description"]
     assert loco_tool["inputSchema"]["properties"]["vyaw"]["maximum"] == 45.0
+    assert "default" not in loco_tool["inputSchema"]["properties"]["duration"]
     assert loco_tool["inputSchema"]["x-action-params"]["move"]["required"] == ["duration"]
 
     # Omitting duration MUST default safely to bounded default_move_duration_s (NEVER unbounded walk!)
@@ -2323,6 +2330,18 @@ def test_mcp_http_server_blocks_cross_origin_and_omits_wildcard_cors(monkeypatch
         assert r_get.getheader("Access-Control-Allow-Origin") is None
         r_get.read()
         conn4.close()
+
+        # 5) Browser cross-origin POST /file/upload -> 403 (Origin guard runs before serve_upload!)
+        conn5 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn5.request(
+            "POST", "/file/upload", body=b"not-a-real-upload",
+            headers={"Content-Type": "multipart/form-data; boundary=x", "Origin": "https://evil.example"},
+        )
+        r_up = conn5.getresponse()
+        assert r_up.status == 403
+        assert r_up.getheader("Access-Control-Allow-Origin") is None
+        r_up.read()
+        conn5.close()
     finally:
         server.shutdown()
         server.server_close()

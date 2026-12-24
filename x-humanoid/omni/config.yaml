@@ -13,9 +13,10 @@ core_domain_id: 42
 host_services:
   auto_start: true
   startup_wait_s: 1.5
-  # Jetson Thor L4T `nvidia` group GID (`getent group nvidia` == 1000 on omni-87)
-  # for opt-in group-scoped 0660 /dev/shm/fastrtps_* access. Update to match
-  # `getent group nvidia` on target host, or omit/comment out to skip SHM chmod.
+  # Enabled by default for zero-SSH Jetson Thor Omni deployments where host
+  # body_control.service (User=root) and rl_control.service (User=nvidia, gid=1000)
+  # share FastDDS SHM/semaphores. Set to match `getent group nvidia` on target host,
+  # or comment out / omit to disable host /dev/shm chmod completely.
   shm_group_gid: 1000
   units:
     - unit: "body_control.service"
@@ -77,13 +78,16 @@ plugins:
     move_ramp_s: 0.4
     # Publish rate while executing timed move() (Hz; rl_control timeout is 0.5s)
     cmd_publish_hz: 20.0
-    # Mode switch safety thresholds
-    # 3x vendor ros_service.yaml cmd_vel_timeout (0.5 s); governs /hric/motion/status
-    # and /power/status e-stop freshness (~30 frames at 20 Hz).
-    status_stale_s: 1.5
-    # Dedicated freshness bound for 400-500 Hz /body/status & /body/cmd_ctrl in the
-    # leg-actuation tracking gate (~200-250 missed frames; 3x tighter than status_stale_s).
-    leg_telemetry_stale_s: 0.5
+    # Mode switch & e-stop freshness bounds (measured live on omni-87, 2026-12-25):
+    # - /power/status (~20 Hz): dt min=48.9 ms, p50=50.6 ms, p99=51.7 ms, max=52.15 ms
+    # - /hric/motion/status (~255 Hz): dt min=0.85 ms, p50=2.48 ms, p99=3.71 ms, max=5.45 ms
+    # 0.5 s matches vendor ros_service.yaml cmd_vel_timeout (0.5 s) and sits ~9.6x above
+    # measured /power/status max inter-arrival jitter (~10 missed frames).
+    status_stale_s: 0.5
+    # Dedicated freshness bound for 400-645 Hz /body/status & /body/cmd_ctrl in the
+    # leg-actuation tracking gate (measured /body/status max dt=2.90 ms, p99=2.13 ms;
+    # 0.2 s gives ~69x jitter margin while bounding stale tracking checks tightly).
+    leg_telemetry_stale_s: 0.2
     max_enter_loco_tilt_deg: 20.0
     enter_loco_timeout_s: 15.0
     # Post-transition zero-velocity settle hold before reporting enter_loco completed
