@@ -28,7 +28,8 @@ async def connection(url, side):
 
 class TeachSession(InexSocketSession):
     # Preserve the deployed teaching client's lenient acknowledgement for
-    # methods such as robot/set_motion_profile that may return an empty result.
+    # both methods below. The profile setter may return an empty result, while
+    # the soft-limit query returns data without a motion status acknowledgement.
     legacy_ack_methods = frozenset({
         "robot/set_motion_profile", "robot/get_soft_limits",
     })

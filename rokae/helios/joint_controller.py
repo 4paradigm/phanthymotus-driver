@@ -281,7 +281,10 @@ class InexSession:
             msg = await self.receive(deadline)
             if type(msg.get("id")) is not int or msg["id"] != request_id:
                 continue
-            return checked_result(method, msg)
+            # The deployed arm/waist client historically ignored the optional
+            # `ok` field. Keep that compatibility until the firmware reply
+            # type is verified, while retaining status/error validation.
+            return checked_result(method, msg, require_boolean_ok=False)
 
     async def sample(self, *, deadline=math.inf):
         baseline = time.monotonic()

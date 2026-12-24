@@ -50,6 +50,7 @@ def test_motion_requires_explicit_success(session, result):
 @pytest.mark.parametrize("method, result, accepted", [
     ("robot/halt", {"status": 0.0}, False),
     ("robot/halt", {"status": 0, "ok": False}, False),
+    ("robot/halt", {"status": 0, "ok": 1}, False),
     ("robot/halt", {"status": 0}, True),
     ("plan/cancel", {"error_code": 0}, True),
     ("plan/cancel", {"error_code": 0, "reject_reason": 1}, False),
@@ -74,7 +75,13 @@ def test_websocket_acknowledgement_is_consistent(method, result, accepted):
                            threading.Event())
     for client in (joint, head):
         request = client.rpc(method, {"group": 4} if method == "robot/power_on" else {})
-        if accepted:
+        # The deployed arm/waist client historically ignored the optional
+        # `ok` field. The new head client keeps the stricter boolean check.
+        client_accepts = accepted or (
+            client is joint and "ok" in result
+            and all(result.get(field, 0) == 0 for field in ("status", "error_code", "reject_reason"))
+        )
+        if client_accepts:
             assert asyncio.run(request) == result
         else:
             with pytest.raises(InexRpcError):

@@ -310,3 +310,6 @@ python scripts/check_service_yml.py rokae/helios
 两张示教卡共用控制锁，同一时刻只能启动一次拖动、录制或回放。录制使用所选臂七个厂家编码器示波通道的 `t_us` 采样时间（微秒）。以 J1 采样时刻为基准，只在其余六轴均有覆盖的时间段内插值，得到同一时刻的七轴关节角。通道缺失、时间倒退或单轴采样中断超过 1 秒时拒绝或中止录制。既有轨迹继续使用其保存的时间线。按时间回放使用机身 iNex SDK 的 `robot/set_mode`、`plan/servo_cmd` 和单臂 `robot/halt`。SDK、运行时标识 `machine_id` 和运动配置 `robot/motion_params.yaml` 沿用 `arm_control` 的两个只读目录挂载（`/opt/helios-inex-sdk`、`/opt/helios-inex-config`），缺失时只影响手臂相关卡片。SDK 在独立进程内连接与 HMI 同一主机的 7447 端口，回起点之前先核对两路七轴软限位。Driver 从 `motion_params.yaml` 读取所选臂的七轴速度上限，并用厂家 `plan/get_servo_tune` 返回的 ServoJ 速度上限逐轴取小值，再校验所选倍率下的七轴峰值速度。8% 回起点只作用于原厂路点规划。超限时会给出关节号、所需速度与上限，可降低倍率或选择路径模式。路径回放使用原厂 WebSocket 路点接口。
 
 按时间回放时，Driver 只读订阅机身 iNex 的 `diagnostic/scope_stream`，使用所选臂 `state.joint.{side}_arm.jnt_pos_fb_0..6` 的编码器反馈。七轴通道须已启用，Driver 与 iNex 须共享机身单调时钟。Driver 在回起点前核对通道和时间戳，播放时按每一轴的厂家采样时间匹配当时已发布的 ServoJ 目标。任一轴的偏差超过 5°、反馈年龄或采样间隔超过 200 ms，或时间戳异常时中止回放。偏差报错包含关节号、目标角、实测角和样本年龄。
+
+
+教学通道对 `robot/set_motion_profile` 和 `robot/get_soft_limits` 保留已部署客户端的兼容性，因为前者可能返回空结果，后者返回软限位数据时可能不带运动状态确认。头部控制仍要求严格的成功确认。

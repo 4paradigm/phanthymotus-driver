@@ -14,7 +14,7 @@ RPC_REPLY_TIMEOUT_S = 2.0
 LEASE_RELEASE_TIMEOUT_S = 12.0
 
 
-def checked_result(method, response, *, require_motion_ack=True):
+def checked_result(method, response, *, require_motion_ack=True, require_boolean_ok=True):
     error = response.get("error")
     if error is not None:
         code = error.get("code") if isinstance(error, dict) else None
@@ -42,7 +42,8 @@ def checked_result(method, response, *, require_motion_ack=True):
           and not ({"status", "error_code"} & result.keys())):
         fields = ", ".join(sorted(result)[:12]) or "none"
         raise InexRpcError(f"iNex {method} did not acknowledge success (result fields: {fields})")
-    if method != "session/heartbeat" and result.get("ok", True) is not True:
+    if (require_boolean_ok and method != "session/heartbeat"
+            and result.get("ok", True) is not True):
         raise InexRpcError(f"iNex rejected {method}")
     return result
 
@@ -53,6 +54,7 @@ class InexSocketSession:
     rpc_timeout = 3.0
     halt_timeout = None  # Teaching retains its normal RPC deadline.
     legacy_ack_methods = frozenset()
+    require_boolean_ok = True
 
     def __init__(self, socket, part):
         self.socket = socket
@@ -136,8 +138,11 @@ class InexSocketSession:
                 await receive(remaining)
                 if check_feedback is not None:
                     check_feedback()
-            return checked_result(method, self.pending[request_id],
-                                  require_motion_ack=method not in self.legacy_ack_methods)
+            return checked_result(
+                method, self.pending[request_id],
+                require_motion_ack=method not in self.legacy_ack_methods,
+                require_boolean_ok=self.require_boolean_ok,
+            )
         finally:
             del self.pending[request_id]
 

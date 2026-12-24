@@ -193,7 +193,7 @@ class InexHeadSession(InexSocketSession):
             return
         try:
             await super().receive(min(timeout, 0.1))
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, TimeoutError):
             return
 
     async def renew_lease(self):
@@ -679,7 +679,7 @@ class HeliosHead:
                         move_s = min(move_s, remaining - travel_remaining - dwell_s)
                         try:
                             await asyncio.wait_for(session.move(list(target), speed_deg_s), move_s)
-                        except asyncio.TimeoutError as exc:
+                        except (asyncio.TimeoutError, TimeoutError) as exc:
                             actual = [round(angle, 2) for angle in session.head_angles_deg()]
                             raise TimeoutError(
                                 f"头部动作超时（时限 {move_s:.2f} 秒）。目标 {target}°，实测 {actual}°。{exc}"
@@ -691,7 +691,7 @@ class HeliosHead:
                                 if available < hold:
                                     raise asyncio.TimeoutError
                                 await asyncio.wait_for(session.dwell(hold), min(dwell_s, available))
-                            except asyncio.TimeoutError as exc:
+                            except (asyncio.TimeoutError, TimeoutError) as exc:
                                 raise TimeoutError(f"头部观察停留超时。{exc}") from exc
                 except Exception as exc:
                     failure = str(exc) or type(exc).__name__
