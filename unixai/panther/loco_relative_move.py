@@ -23,18 +23,25 @@ from uuid import uuid4
 from common.snapshot_archive import AdmittedAction, CompletionGate
 from contracts import finite_number
 
+# --- Anchored to existing Panther base_drive / base_servo contracts ---
 MAX_DISTANCE_M = 5.0
 MAX_YAW_DEG = 180.0
-DEFAULT_PUBLISH_RATE_HZ = 20.0
-DEFAULT_COMPLETION_TIMEOUT_S = 120
-DEFAULT_MAX_MOTION_TIMEOUT_S = 100.0
-DEFAULT_RESPONSE_BARRIER_S = 5.0
+DEFAULT_PUBLISH_RATE_HZ = 20.0            # Matches base_drive.publish_rate_hz
+DEFAULT_MAX_ODOM_AGE_S = 0.5              # Matches base_servo.MAX_OBS_AGE_MS = 500
+DEFAULT_STOP_REPETITIONS = 5              # Matches base_drive.stop_repetitions
+DEFAULT_STOP_MATCH_TIMEOUT_S = 3.0        # Matches base_drive.stop_match_timeout_s
+DEFAULT_RESPONSE_BARRIER_S = 5.0          # Matches HEAD_GESTURE_RESPONSE_BARRIER_S
 
+# --- Hardware-validated tolerances (Beijing 3F Panther Pro 10.100.129.74, 2026-12-24;
+#     see VALIDATION.md: worst observed across 6 moves was 1.33 cm / 0.43 deg) ---
 DEFAULT_POS_TOL_M = 0.025
 DEFAULT_POS_AIM_M = 0.015
 DEFAULT_YAW_TOL_DEG = 1.5
 DEFAULT_YAW_AIM_DEG = 0.8
 
+# --- Conservative engineering estimates (not individually swept on hardware) ---
+DEFAULT_COMPLETION_TIMEOUT_S = 120
+DEFAULT_MAX_MOTION_TIMEOUT_S = 100.0
 DEFAULT_KP_LINEAR = 1.2
 DEFAULT_KP_ANGULAR = 1.5
 DEFAULT_KP_HEADING_HOLD = 0.8
@@ -47,11 +54,16 @@ DEFAULT_MIN_ANGULAR_DEG_S = 4.0
 DEFAULT_HEADING_HOLD_MAX_DEG_S = 15.0
 DEFAULT_HEADING_HOLD_DEADBAND_DEG = 0.5
 
-DEFAULT_MAX_ODOM_AGE_S = 0.5
-DEFAULT_MAX_POS_JUMP_M = 0.25
-DEFAULT_MAX_YAW_JUMP_DEG = 20.0
+# Jump guard scales by sample interval dt (speed_limit * factor * dt + slack)
+# rather than a fixed per-poll constant, tolerating loop jitter while catching
+# discontinuous /odom resets (cf. unitree/g1/relative_feedback.py).
+DEFAULT_POS_JUMP_SLACK_M = 0.15
+DEFAULT_YAW_JUMP_SLACK_DEG = 12.0
+DEFAULT_JUMP_SPEED_FACTOR = 1.5
 
-DEFAULT_STALL_TIMEOUT_S = 4.0
+# Tighter stall window (2.0 s, estimated) to limit blind pushing since this card
+# performs pure-odometry control with no obstacle avoidance or contact sensing.
+DEFAULT_STALL_TIMEOUT_S = 2.0
 DEFAULT_STALL_POS_EPS_M = 0.01
 DEFAULT_STALL_YAW_EPS_DEG = 1.0
 
@@ -63,9 +75,7 @@ DEFAULT_SETTLE_LINEAR_MPS = 0.02
 DEFAULT_SETTLE_ANGULAR_DEG_S = 2.0
 
 DEFAULT_MAX_CORRECTIONS = 2
-DEFAULT_STOP_REPETITIONS = 5
 DEFAULT_STOP_PUBLISH_DURATION_S = 0.5
-DEFAULT_STOP_MATCH_TIMEOUT_S = 3.0
 
 SPEED_TIERS = ("slow", "normal", "fast")
 DEFAULT_SPEED_PRESETS = {
@@ -92,8 +102,6 @@ class Pose2D:
     vx: float | None
     vy: float | None
     wz: float | None
-    stamp_ns: int
-    received: float
 
 
 def _positive_number(value, field: str) -> float:
@@ -130,18 +138,24 @@ def rotate_2d(x: float, y: float, angle: float) -> tuple[float, float]:
 
 
 class OdomTracker:
-    """Validate /odom freshness, _odom_segment continuity, jumps, and unwrap yaw."""
+    """Validate /odom freshness, _odom_segment continuity, time-scaled jumps, and unwrap yaw."""
 
     def __init__(
         self,
         *,
         max_age_s: float = DEFAULT_MAX_ODOM_AGE_S,
-        max_pos_jump_m: float = DEFAULT_MAX_POS_JUMP_M,
-        max_yaw_jump_rad: float = math.radians(DEFAULT_MAX_YAW_JUMP_DEG),
+        max_linear_mps: float = 0.50,
+        max_angular_rad_s: float = math.radians(45.0),
+        pos_jump_slack_m: float = DEFAULT_POS_JUMP_SLACK_M,
+        yaw_jump_slack_rad: float = math.radians(DEFAULT_YAW_JUMP_SLACK_DEG),
+        jump_speed_factor: float = DEFAULT_JUMP_SPEED_FACTOR,
     ):
         self.max_age_s = max_age_s
-        self.max_pos_jump_m = max_pos_jump_m
-        self.max_yaw_jump_rad = max_yaw_jump_rad
+        self.max_linear_mps = max_linear_mps
+        self.max_angular_rad_s = max_angular_rad_s
+        self.pos_jump_slack_m = pos_jump_slack_m
+        self.yaw_jump_slack_rad = yaw_jump_slack_rad
+        self.jump_speed_factor = jump_speed_factor
         self.segment: str | None = None
         self.last_stamp_ns: int | None = None
         self.last_x: float | None = None
@@ -191,12 +205,16 @@ class OdomTracker:
         if self.last_raw_yaw is None:
             unwrapped = raw_yaw
         else:
+            dt = max(0.0, (stamp_ns - self.last_stamp_ns) / 1_000_000_000.0)
             dyaw = math.remainder(raw_yaw - self.last_raw_yaw, math.tau)
             dpos = math.hypot(px - self.last_x, py - self.last_y)
-            if dpos > self.max_pos_jump_m or abs(dyaw) > self.max_yaw_jump_rad:
+            pos_limit = self.jump_speed_factor * self.max_linear_mps * dt + self.pos_jump_slack_m
+            yaw_limit = self.jump_speed_factor * self.max_angular_rad_s * dt + self.yaw_jump_slack_rad
+            if dpos > pos_limit or abs(dyaw) > yaw_limit:
                 raise MotionAbort(
                     "odom_jump",
-                    f"/odom pose jumped (pos={dpos:.3f}m, yaw={math.degrees(dyaw):.1f}deg)",
+                    f"/odom pose jumped over dt={dt:.3f}s (pos={dpos:.3f}m>{pos_limit:.3f}m, "
+                    f"yaw={math.degrees(abs(dyaw)):.1f}deg>{math.degrees(yaw_limit):.1f}deg)",
                 )
             unwrapped = self.unwrapped_yaw + dyaw
 
@@ -221,8 +239,6 @@ class OdomTracker:
             vx=_opt_float("vx"),
             vy=_opt_float("vy"),
             wz=_opt_float("wz"),
-            stamp_ns=stamp_ns,
-            received=float(received),
         )
         self.latest = reading
         return reading
@@ -362,9 +378,14 @@ class LocoRelativeMovePlugin:
         )
 
         self._max_odom_age_s = _positive_number(self._cfg.get("max_odom_age_s", DEFAULT_MAX_ODOM_AGE_S), "max_odom_age_s")
-        self._max_pos_jump_m = _positive_number(self._cfg.get("max_pos_jump_m", DEFAULT_MAX_POS_JUMP_M), "max_pos_jump_m")
-        self._max_yaw_jump_rad = math.radians(
-            _positive_number(self._cfg.get("max_yaw_jump_deg", DEFAULT_MAX_YAW_JUMP_DEG), "max_yaw_jump_deg")
+        self._pos_jump_slack_m = _positive_number(
+            self._cfg.get("pos_jump_slack_m", DEFAULT_POS_JUMP_SLACK_M), "pos_jump_slack_m"
+        )
+        self._yaw_jump_slack_rad = math.radians(
+            _positive_number(self._cfg.get("yaw_jump_slack_deg", DEFAULT_YAW_JUMP_SLACK_DEG), "yaw_jump_slack_deg")
+        )
+        self._jump_speed_factor = _positive_number(
+            self._cfg.get("jump_speed_factor", DEFAULT_JUMP_SPEED_FACTOR), "jump_speed_factor"
         )
 
         self._stall_timeout_s = _positive_number(
@@ -377,7 +398,7 @@ class LocoRelativeMovePlugin:
             _positive_number(self._cfg.get("stall_yaw_eps_deg", DEFAULT_STALL_YAW_EPS_DEG), "stall_yaw_eps_deg")
         )
 
-        self._settle_window_s = _non_negative_number(
+        self._settle_window_s = _positive_number(
             self._cfg.get("settle_window_s", DEFAULT_SETTLE_WINDOW_S), "settle_window_s"
         )
         self._settle_timeout_s = _positive_number(
@@ -541,6 +562,16 @@ class LocoRelativeMovePlugin:
             raise ValueError(f"unsupported loco_relative_move action: {action}")
         return self._start_move(args)
 
+    def _make_tracker(self) -> OdomTracker:
+        return OdomTracker(
+            max_age_s=self._max_odom_age_s,
+            max_linear_mps=self._hard_linear_mps,
+            max_angular_rad_s=self._hard_angular_rad_s,
+            pos_jump_slack_m=self._pos_jump_slack_m,
+            yaw_jump_slack_rad=self._yaw_jump_slack_rad,
+            jump_speed_factor=self._jump_speed_factor,
+        )
+
     def _status(self, *, check_ready: bool) -> dict:
         with self._state_lock:
             active = self._active
@@ -549,11 +580,7 @@ class LocoRelativeMovePlugin:
         odom_ok = False
         odom_error = None
         try:
-            OdomTracker(
-                max_age_s=self._max_odom_age_s,
-                max_pos_jump_m=self._max_pos_jump_m,
-                max_yaw_jump_rad=self._max_yaw_jump_rad,
-            ).read(self.device.odom_snapshot(), self._clock())
+            self._make_tracker().read(self.device.odom_snapshot(), self._clock())
             odom_ok = True
         except MotionAbort as exc:
             odom_error = exc.message
@@ -562,12 +589,8 @@ class LocoRelativeMovePlugin:
         cmd_topics = None
         controllers = None
         if check_ready:
+            topic, cmd_topics = self.device.relative_move_prepare()
             controllers = self.device.controller_states()
-            if controllers.get("movebase3_drive_controller") != "active":
-                raise RuntimeError(
-                    f"controller movebase3_drive_controller is {controllers.get('movebase3_drive_controller')!r}, expected 'active'"
-                )
-            topic, cmd_topics = self.device._select_drive_topic()
         else:
             try:
                 controllers = self.device.controller_states()
@@ -647,17 +670,16 @@ class LocoRelativeMovePlugin:
                 if self._active is not None:
                     raise RuntimeError("loco_relative_move is already running; stop or cancel it first")
 
+            # Check non-servo chassis owners first so a refused move never
+            # unnecessarily pauses a running base_servo stream.
+            self.device.base_check_available(self.NAME, ignore_servo=True)
             if getattr(self.device, "_base_servo", None) is not None:
                 self.device._base_servo.pause_for_explicit_command()
             self.device.base_check_available(self.NAME)
 
             topic, cmd_topics = self.device.relative_move_prepare()
 
-            tracker = OdomTracker(
-                max_age_s=self._max_odom_age_s,
-                max_pos_jump_m=self._max_pos_jump_m,
-                max_yaw_jump_rad=self._max_yaw_jump_rad,
-            )
+            tracker = self._make_tracker()
             try:
                 initial_pose = tracker.read(self.device.odom_snapshot(), self._clock())
             except MotionAbort as exc:
@@ -866,8 +888,6 @@ class LocoRelativeMovePlugin:
             else:
                 ref_pose = pose
                 still_since = now if speed_ok else None
-                if self._settle_window_s == 0.0 and speed_ok:
-                    return pose
 
             if now >= settle_deadline:
                 return pose

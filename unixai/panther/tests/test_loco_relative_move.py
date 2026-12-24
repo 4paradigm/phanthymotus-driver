@@ -552,19 +552,51 @@ class SafetyAndOdomFaultTest(unittest.TestCase):
         snap = {
             "received": 10.0,
             "segment": "s1",
-            "stamp_ns": 500,
+            "stamp_ns": 500_000_000,
             "pose": {"position": [0.0, 0.0, 0.0], "quaternion": yaw_to_quat(0.0)},
         }
         pose = tracker.read(snap, 10.1)
         self.assertEqual(pose.yaw, 0.0)
 
-        regressed = {**snap, "received": 10.15, "stamp_ns": 400}
+        regressed = {**snap, "received": 10.15, "stamp_ns": 400_000_000}
         with self.assertRaises(MotionAbort) as ctx:
             tracker.read(regressed, 10.2)
         self.assertEqual(ctx.exception.reason, "odom_stamp_regressed")
 
         with self.assertRaises(ValueError):
             quat_to_yaw([0.0, 0.0, 0.0, 0.0])
+
+    def test_odom_jump_guard_scales_with_sample_dt(self):
+        # At 0.5 m/s cap (factor 1.5, slack 0.15 m), a 0.30 m displacement over
+        # 0.60 s of loop jitter is physically plausible (limit = 0.60 m), whereas
+        # the same 0.30 m jump over 0.05 s exceeds the 0.1875 m bound.
+        tracker = OdomTracker(max_age_s=1.0, max_linear_mps=0.50, pos_jump_slack_m=0.15)
+        snap0 = {
+            "received": 10.0,
+            "segment": "s1",
+            "stamp_ns": 1_000_000_000,
+            "pose": {"position": [0.0, 0.0, 0.0], "quaternion": yaw_to_quat(0.0)},
+        }
+        tracker.read(snap0, 10.0)
+
+        snap_jitter = {
+            "received": 10.6,
+            "segment": "s1",
+            "stamp_ns": 1_600_000_000,
+            "pose": {"position": [0.30, 0.0, 0.0], "quaternion": yaw_to_quat(0.0)},
+        }
+        pose = tracker.read(snap_jitter, 10.6)
+        self.assertAlmostEqual(pose.x, 0.30)
+
+        snap_jump = {
+            "received": 10.65,
+            "segment": "s1",
+            "stamp_ns": 1_650_000_000,
+            "pose": {"position": [0.60, 0.0, 0.0], "quaternion": yaw_to_quat(0.0)},
+        }
+        with self.assertRaises(MotionAbort) as ctx:
+            tracker.read(snap_jump, 10.65)
+        self.assertEqual(ctx.exception.reason, "odom_jump")
 
 
 class ArbitrationCancelAndAcpTest(unittest.TestCase):
@@ -626,24 +658,36 @@ class ArbitrationCancelAndAcpTest(unittest.TestCase):
             plugin.dispatch("move", {"x": 0.5})
         device._drive_action_id = None
 
-        # Active Nav2 blocks loco_relative_move.
-        device._controlled_spatial = NS(nav={"action_id": "nav1"})
-        with self.assertRaisesRegex(RuntimeError, "Nav2"):
-            plugin.dispatch("move", {"x": 0.5})
-        device._controlled_spatial = None
-
-        # Active base_servo is paused with confirmed zeros before loco_relative_move starts.
+        # Active Nav2 blocks loco_relative_move AND does not pause a running base_servo.
         servo = BaseServoPlugin(device, {})
         device._base_servo = servo
         servo._running = True
         servo._reserved = True
+        servo._paused = False
         servo._stop_confirmed = False
+        device._controlled_spatial = NS(nav={"action_id": "nav1"})
+        with self.assertRaisesRegex(RuntimeError, "Nav2"):
+            plugin.dispatch("move", {"x": 0.5})
+        self.assertFalse(servo._paused)
+        self.assertTrue(servo._reserved)
+        self.assertEqual(device.servo_output, [])
+        device._controlled_spatial = None
+
+        # Active base_servo is paused with confirmed zeros before loco_relative_move starts.
         with patch("base_servo.time.sleep", clock.advance):
             _, (_, status, _, _) = make_plugin(device)[3]({"x": 0.2})
         self.assertEqual(status, "completed")
         self.assertTrue(servo._paused)
         self.assertFalse(servo._reserved)
         self.assertEqual(device.servo_output[-3:], [ZERO] * 3)
+
+    def test_start_routes_through_relative_move_prepare(self):
+        clock = FakeClock()
+        device = SimulatedPantherBase(clock)
+        plugin, _, _, _ = make_plugin(device)
+        device._ensure_motion_ready.side_effect = RuntimeError("motion rejected: fresh joint and hardware state are required")
+        with self.assertRaisesRegex(RuntimeError, "motion rejected"):
+            plugin.dispatch("start", {})
 
     def test_acp_completion_waits_for_response_sent_barrier(self):
         clock = FakeClock()

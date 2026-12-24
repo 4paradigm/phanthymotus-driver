@@ -1172,11 +1172,16 @@ class PantherDevice:
             latest = getattr(self, "_odom_latest", None)
             return dict(latest) if latest is not None else None
 
-    def base_check_available(self, owner):
+    def base_check_available(self, owner, *, ignore_servo: bool = False):
         """Called under _base_gate: a resource label alone is not a motor lock."""
         if self._closed:
             raise RuntimeError("Panther device is closing")
-        if owner != "base_servo" and self._base_servo is not None and self._base_servo._reserved:
+        if (
+            not ignore_servo
+            and owner != "base_servo"
+            and self._base_servo is not None
+            and self._base_servo._reserved
+        ):
             raise RuntimeError("base_servo owns the chassis; confirm its stop first")
         rel = getattr(self, "_loco_relative_move", None)
         if owner != "loco_relative_move" and rel is not None and rel.is_active():

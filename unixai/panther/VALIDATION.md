@@ -239,3 +239,20 @@ This follow-up adds no Docker packages, mounts or card declarations.
     - Existing `head` card regression (`look`, `home`, `stop`, with `yaw_deg` schema bounds `[-19.9, 84.9] deg`) completed normally.
   - **Scope note**: post-`f920c13` edits are limited to gating `head_gesture` registration on `plugins.head.enabled`, removing the unread `"tool"` key in `active`, comments, tests, and this doc update — zero change to any motion, timing, limit, or controller-publishing code verified on `f920c13`. Runtime freshness/controller abort paths (`2.0 s` `/joint_states`, `3.5 s` controller cache — deliberate 2-missed-poll trade-off leaving the controller holding its last setpoint with `status="error"`), `CompletionGate` ordering, and registration-time fallbacks are covered by offline unit tests in `unixai/panther/tests/test_head_gesture.py`.
   - `plugins.head_gesture.enabled` is shipped `true` matching every other Panther motion card except continuous 50 Hz `servo`.
+
+## Closed-loop relative base motion (`loco_relative_move`) — 2026-12-24
+
+- **Machine**: Beijing 3F UniX AI Panther Pro (`10.100.129.74`).
+- **Tested image**: `bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/unixai/panther:release.261223.65d5c5a` (commit `65d5c5a`), running with shipped defaults (`plugins.loco_relative_move.enabled: true`, `movebase3_drive_controller` active, `/cmd_vel` matched, `/odom` fresh).
+- **Measured quantitative moves (body frame, pure `/odom` closed-loop, no obstacle avoidance)**:
+  - Forward `+0.50 m` (`slow`, `panther_relmove_35bcbbd4b17b`): actual `x=0.4888 m, y=0.0006 m, yaw=-0.17 deg`, error **`1.12 cm` / `0.17 deg`**, `0` corrections, `5.18 s`, `stop_confirmed=true` (11 zeros).
+  - Backward `-0.50 m` (`normal`, `panther_relmove_58d12c644b3c`): actual `x=-0.4867 m, y=0.0006 m, yaw=-0.42 deg`, error **`1.33 cm` / `0.42 deg`**, `0` corrections, `3.95 s`, `stop_confirmed=true` (11 zeros).
+  - Strafe left `+0.20 m` (`normal`, `panther_relmove_0d8441c7c274`): actual `x=0.0008 m, y=0.1894 m, yaw=-0.39 deg`, error **`1.07 cm` / `0.39 deg`**, `0` corrections, `3.05 s`, `stop_confirmed=true` (11 zeros).
+  - Strafe right `-0.20 m` (`normal`, `panther_relmove_d5baeed7acf7`): actual `x=0.0001 m, y=-0.1896 m, yaw=0.01 deg`, error **`1.04 cm` / `-0.01 deg`**, `0` corrections, `3.34 s`, `stop_confirmed=true` (10 zeros).
+  - Rotate left `+90 deg` (`normal`, `panther_relmove_dfb167ed4462`): actual `x=0.0003 m, y=-0.0069 m, yaw=90.16 deg`, error **`0.69 cm` / `-0.16 deg`**, `0` corrections, `5.30 s`, `stop_confirmed=true` (10 zeros).
+  - Rotate right `-90 deg` (`normal`, `panther_relmove_ae6cd3fb4cdd`): actual `x=0.0020 m, y=0.0008 m, yaw=-89.57 deg`, error **`0.21 cm` / `-0.43 deg`**, `0` corrections, `5.21 s`, `stop_confirmed=true` (11 zeros).
+- **Arbitration, interruption & canvas UI**:
+  - Calling `base_drive.move` while `loco_relative_move` (`panther_relmove_85c1d26da7d2`, `x=0.5, slow`) was running was rejected via `_base_gate` (`loco_relative_move owns the chassis; stop it and confirm zero velocity first`).
+  - Calling `loco_relative_move.stop` 1 s into that move halted cleanly at `x=0.0969 m` (`status=cancelled`, `reason=cancelled_by_request`, `stop_confirmed=true`, 11 zeros, `1.74 s`).
+  - Verified `loco_relative_move` card rendered and dispatched on the Web Canvas (`panther_relmove_5ac124725225`).
+- **Post-`65d5c5a` review follow-up**: tightened `stall_timeout_s` (`4.0 -> 2.0 s`), scaled `OdomTracker` pose-jump bounds by `/odom` sample `dt` (matching `unitree/g1/relative_feedback.py`), checked non-servo chassis ownership before pausing `base_servo`, routed `start` through `relative_move_prepare()`, dropped unused `Pose2D` fields / unreachable branch, and documented threshold provenance; verified by offline `pytest` suite (`unixai/panther/tests/test_loco_relative_move.py`).
