@@ -133,13 +133,13 @@ the standalone `lights` card with `"off"`/`"on"` switch values. See
 | 画布操作 | MCP action | 使用方法 |
 | --- | --- | --- |
 | Check sleep readiness | `check` | 直接执行，查看检查结果及阻塞原因。Pro 还检查导航任务状态。`info` 返回本地预检。 |
-| Enter hibernation | `hibernate` | 停止底盘、趴下并退出导航模式。在确认下拉框选择 `Confirm (true)`。驱动实时复检全部休眠条件，通过后以 `1101/6` 发送 `Sleep: true`。 |
+| Enter hibernation | `hibernate` | 机器人必须已经停止、趴下并处于常规或辅助模式。在确认下拉框选择 `Confirm (true)`。驱动实时复检全部休眠条件，通过后以 `1101/6` 发送 `Sleep: true`。卡片不会替用户执行趴下或模式切换。 |
 | Wake robot | `wake` | 在确认下拉框选择 `Confirm (true)`，驱动以 `1101/6` 发送 `Sleep: false`。 |
 
 进入休眠和唤醒均要求 `confirm: true`，确认下拉框默认选择 `Do not execute (false)`。驱动使用 `1101/7` 自动回读，重试时间默认 5 秒，回读与目标一致时返回 `confirmed`。
 
-休眠或唤醒结果不明确时，驱动限制新的底盘运动和导航目标，仍可停止运动、软急停或取消导航。唤醒请求在机器人原本已唤醒且回读失败时不会新增互锁。休眠请求回读不明确时，重新执行 `wake`，回读确认唤醒后恢复运动。后续手动休眠会读取新的模式反馈。原 `device` 卡的 `sleep` 和 `wake` 分别迁移为 `hibernation` 的 `hibernate` 和 `wake`。原设备卡的模式切换、自动休眠和独立休眠查询按产品范围移除，旧画布流程需要改用当前休眠卡和现有运动或导航卡。协议字段见[云深处 M20 模式接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)。
+休眠或唤醒结果不明确时，驱动限制新的底盘运动和导航目标，仍可停止运动、软急停或取消导航。唤醒请求在机器人原本已唤醒且回读失败时不会新增互锁。休眠请求回读不明确时，重新执行 `wake`，回读确认唤醒后恢复运动。后续手动休眠会读取新的模式反馈。原 `device` 卡的 `sleep` 和 `wake` 分别迁移为 `hibernation` 的 `hibernate` 和 `wake`。原设备卡的模式切换、自动休眠和独立休眠查询按产品范围移除，旧画布流程需要改用当前休眠卡和机器人端已有模式控制。当前驱动不会替用户切换 `ControlUsageMode`，Pro 导航任务也需要机器人已经处于导航模式。协议字段见[云深处 M20 模式接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)。
 
-`0.05 m/s` 是用于判断静止的保守工程阈值，`5 秒` 是同步回读的固定重试窗口，两者都不是供应商硬件测量值。
+`0.05 m/s` 是用于判断线速度静止的保守工程阈值，`0.05 rad/s` 是用于判断角速度静止的保守工程阈值。`5 秒` 是同步回读的固定重试窗口，两者都不是供应商硬件测量值。M20 Pro 的导航状态 `0` 表示空闲、`4` 表示完成，`0x2300` 表示单点任务完成，`0x2302` 表示任务取消。来源是云深处 M20 导航任务接口。
 
 M20 Pro 真机测试由作者报告已通过休眠卡流程。后续共享运动互锁的代码变更仍应在 M20 Pro 上复测运动、导航与休眠之间的切换。仓库中的离线回归和协议回读测试也已通过。

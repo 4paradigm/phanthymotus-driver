@@ -747,10 +747,12 @@ class M20MotionEventsPlugin:
 class M20ChargePlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tool(self):
-        return tool("charging", "actuator", "山猫 M20 选配自主充电（机器人需已位于充电桩前）", action_schema(
+        schema = action_schema(
             {"start_charging": ([], "进桩充电"), "stop_charging": ([], "退出充电"), "reset": ([], "异常时强制复位")},
             {"transport": {"type": "string", "enum": ["native", "ros2"], "default": "native"}},
-        ))
+        )
+        schema["x-resource"] = "base"
+        return tool("charging", "actuator", "山猫 M20 选配自主充电（机器人需已位于充电桩前）", schema)
     def start(self): pass
     def stop(self): pass
     def dispatch(self, action, args):
@@ -760,10 +762,13 @@ class M20ChargePlugin:
         if action not in values:
             raise ValueError(f"Unsupported charging action: {action}")
         value = values[action]
-        if args.get("transport", "native") == "native": return self.nodes.native.request(2, 24, {"Charge": value})
-        from drdds.msg import StdMsgInt32
-        msg = StdMsgInt32(); msg.value = value; self.nodes.charge_pub.publish(msg)
-        return {"state": "published", "topic": self.nodes.config["topics"]["charge"], "value": value}
+        def send_charge():
+            if args.get("transport", "native") == "native":
+                return self.nodes.native.request(2, 24, {"Charge": value})
+            from drdds.msg import StdMsgInt32
+            msg = StdMsgInt32(); msg.value = value; self.nodes.charge_pub.publish(msg)
+            return {"state": "published", "topic": self.nodes.config["topics"]["charge"], "value": value}
+        return self.nodes.run_motion(send_charge)
 
 
 LIGHT_SWITCHES = {"off": False, "on": True}
@@ -830,14 +835,16 @@ class M20LightsPlugin:
     def __init__(self, nodes): self.nodes = nodes
 
     def get_tool(self):
-        return tool("lights", "actuator", "Lynx M20 front and rear lights control", {
+        schema = {
             "type": "object",
             "properties": {
                 "front": _light_switch_prop("Front lamp: on or off"),
                 "rear": _light_switch_prop("Rear lamp: on or off"),
             },
             "required": ["front", "rear"],
-        })
+        }
+        schema["x-resource"] = "base"
+        return tool("lights", "actuator", "Lynx M20 front and rear lights control", schema)
 
     def start(self): pass
     def stop(self): pass
@@ -855,10 +862,14 @@ class M20LightsPlugin:
             or rear not in LIGHT_SWITCHES
         ):
             raise ValueError("front and rear must each be 'on' or 'off'")
-        return _send_lights(self.nodes.native, LIGHT_SWITCHES[front], LIGHT_SWITCHES[rear])
+        return self.nodes.run_motion(
+            _send_lights, self.nodes.native,
+            LIGHT_SWITCHES[front], LIGHT_SWITCHES[rear],
+        )
 
 
 STATIONARY_SPEED_LIMIT = 0.05  # Conservative engineering threshold in m/s, not a hardware measurement.
+STATIONARY_YAW_LIMIT = 0.05  # Conservative engineering threshold in rad/s, not a hardware measurement.
 MODE_NAMES = {0: "normal", 1: "navigation", 2: "assist"}
 HIBERNATION_ACTIONS = {
     "check": ([], "Check sleep readiness"),
@@ -908,6 +919,8 @@ class M20HibernatePlugin:
             default="check",
             oneOf=[{"const": action, "title": title} for action, (_, title) in HIBERNATION_ACTIONS.items()],
         )
+        schema["x-action-params"]["hibernate"]["required"] = ["confirm"]
+        schema["x-action-params"]["wake"]["required"] = ["confirm"]
         schema["x-is-dangerous"] = True
         schema["x-resource"] = "base"
         return tool("hibernation", "actuator", "Lynx M20 hibernation and wake control", schema)
@@ -924,11 +937,20 @@ class M20HibernatePlugin:
         fresh = type(age) in (int, float) and 0 <= age <= STREAM_STALE_AFTER_S
         speeds = [motion.get(key) for key in ("vel_x", "vel_y", "vel_yaw")]
         valid = all(type(speed) in (int, float) and math.isfinite(speed) for speed in speeds)
-        moving = fresh and valid and any(abs(speed) > STATIONARY_SPEED_LIMIT for speed in speeds)
+        moving = fresh and valid and (
+            any(abs(speed) > STATIONARY_SPEED_LIMIT for speed in speeds[:2])
+            or abs(speeds[2]) > STATIONARY_YAW_LIMIT
+        )
         active = self.nodes.motion_active()
-        mode = _reported_mode(self.nodes.native.read_report(
+        report = self.nodes.native.read_report(
             "1002:6", since=self._woke_at, max_age=STREAM_STALE_AFTER_S,
-        ))
+        )
+        if report is None and self.nodes.native.enabled:
+            try:
+                report = self.nodes.native.request(1002, 6)
+            except (OSError, TimeoutError, ValueError):
+                report = None
+        mode = _reported_mode(report)
         blockers = {}
         if self.nodes.native.enabled is False:
             blockers["disabled"] = "Enable basic_server first."
@@ -1039,6 +1061,8 @@ class M20HibernatePlugin:
         return result
 
     def _readback(self) -> bool | None:
+        # 1101/7 replies use Items.Code for the query result, while write replies
+        # may expose ErrorCode at the envelope or Items level.
         items = _status_items(_send_native_command(self.nodes.native, 1101, 7))
         code = items.get("Code", 0)
         if type(code) not in (int, str) or code not in (0, "0", "0x0000"):

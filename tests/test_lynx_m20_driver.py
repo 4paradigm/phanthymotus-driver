@@ -419,6 +419,7 @@ class LynxM20ContractTests(unittest.TestCase):
     def test_charging_actions_have_distinct_names_and_keep_protocol(self):
         from unittest.mock import Mock
         nodes = Mock()
+        nodes.run_motion.side_effect = lambda command, *args: command(*args)
         plugin = m20.M20ChargePlugin(nodes)
         actions = plugin.get_tool()["inputSchema"]["properties"]["action"]["enum"]
         self.assertEqual({"start_charging", "stop_charging", "reset"}, set(actions))
@@ -434,10 +435,36 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes = Mock()
         motion = m20.M20MotionPlugin(nodes).get_tool()
         navigation = m20.M20ProNavigationPlugin(nodes).get_tool()
+        charging = m20.M20ChargePlugin(nodes).get_tool()
         hibernation = m20.M20HibernatePlugin(nodes).get_tool()
         self.assertEqual("base", motion["inputSchema"]["x-resource"])
         self.assertEqual(["base", "map"], navigation["inputSchema"]["x-resource"])
+        self.assertEqual("base", charging["inputSchema"]["x-resource"])
         self.assertEqual("base", hibernation["inputSchema"]["x-resource"])
+
+    def test_motion_summary_reports_feedback_age(self):
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock = threading.Lock()
+        nodes.values = {"motion_info": {"data": {"motion_state": {"state": 4}}}}
+        nodes._received_at = {"motion_info": time.monotonic()}
+        fresh = nodes.motion_summary()
+        self.assertEqual(4, fresh["state"])
+        self.assertLess(fresh["age_s"], 1)
+
+    def test_hibernation_uses_basic_status_fallback_when_push_is_missing(self):
+        nodes = Mock(native=Mock(enabled=True), is_pro=False, sleep_interlock=False)
+        nodes.native.read_report.return_value = None
+        nodes.native.request.return_value = {
+            "PatrolDevice": {"Type": 1002, "Command": 6,
+                              "Items": {"ControlUsageMode": 0}}
+        }
+        nodes.motion_active.return_value = False
+        nodes.motion_summary.return_value = {
+            "state": 4, "age_s": 0.1, "vel_x": 0, "vel_y": 0, "vel_yaw": 0,
+        }
+        result = m20.M20HibernatePlugin(nodes).dispatch("check", {})
+        self.assertTrue(result["sleep_ready"])
+        nodes.native.request.assert_called_once_with(1002, 6)
 
     def test_unknown_hibernation_and_navigation_actions_fail_without_commands(self):
         from unittest.mock import Mock

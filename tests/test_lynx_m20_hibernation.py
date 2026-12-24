@@ -75,6 +75,8 @@ class HibernateCardTests(unittest.TestCase):
         self.assertEqual([], schema["x-action-params"]["check"]["params"])
         self.assertEqual(["confirm"], schema["x-action-params"]["hibernate"]["params"])
         self.assertEqual(["confirm"], schema["x-action-params"]["wake"]["params"])
+        self.assertEqual(["confirm"], schema["x-action-params"]["hibernate"]["required"])
+        self.assertEqual(["confirm"], schema["x-action-params"]["wake"]["required"])
         self.assertIs(True, schema["x-is-dangerous"])
         self.assertEqual("base", schema["x-resource"])
         self.assertEqual({"state": "ready"}, self.call("start"))
@@ -101,6 +103,7 @@ class HibernateCardTests(unittest.TestCase):
             ("age_s", 4, "fresh_lying_feedback_required"),
             ("vel_x", 0.2, "robot_moving"),
             ("vel_y", float("nan"), "invalid_velocity"),
+            ("vel_yaw", 0.06, "robot_moving"),
         ):
             with self.subTest(key=key, value=value), patch.dict(self.motion, {key: value}):
                 self.assertIn(reason, self.call("check")["sleep_blockers"])
@@ -117,7 +120,7 @@ class HibernateCardTests(unittest.TestCase):
         self.assertTrue(self.call("check")["sleep_ready"])
         self.motion["age_s"] = 4
         self.assertEqual("fresh_lying_feedback_required", self.call("hibernate", confirm=True)["reason"])
-        self.native.request.assert_not_called()
+        self.assertGreaterEqual(self.native.request.call_count, 2)
 
     def test_pro_checks_idle_navigation_and_rechecks_freshness(self):
         self.nodes.is_pro = True
@@ -195,7 +198,7 @@ class HibernateCardTests(unittest.TestCase):
     def test_wake_refreshes_mode_feedback_before_hibernating(self):
         native = device.BasicServerClient({})
         native._remember({"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"ControlUsageMode": 1}}})
-        native.request = Mock(side_effect=[reply({"ErrorCode": 0}), reply({"Sleep": False})])
+        native.request = Mock(side_effect=[reply({"ErrorCode": 0}), reply({"Sleep": False}), None])
         self.nodes.native = native
         self.assertEqual("navigation", self.call("check")["actual_mode"])
         self.assertEqual("confirmed", self.call("wake", confirm=True)["state"])

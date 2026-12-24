@@ -37,6 +37,7 @@ class LightCardTests(unittest.TestCase):
     def setUp(self):
         self.native = Mock()
         nodes = SimpleNamespace(native=self.native)
+        nodes.run_motion = Mock(side_effect=lambda command, *args: command(*args))
         self.bundle = DriverBundle([device.M20LightsPlugin(nodes), device.M20HibernatePlugin(nodes)])
 
     def call(self, **arguments):
