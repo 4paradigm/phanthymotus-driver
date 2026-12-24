@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from urllib.parse import urlparse
 
 import aiohttp
-from state import joint_state, select_fields, STATUS_FIELDS, battery_state
+from state import ARM_LOWER, ARM_UPPER, HEAD_RAD_LIMITS, joint_state, select_fields, STATUS_FIELDS, battery_state
 
 HEAD_API_PORT = 8888  # Read-only vendor UI endpoint, on the same robot host.
 POSE_JOINT_POLL_SECONDS = .1
@@ -19,25 +19,26 @@ def reject_constant(value):
     raise ValueError('Non-finite JSON number')
 
 
-# LimX SDK guide 3.6.1: left arm 7 then right arm 7 (radians), no head.
-ARM_LOWER = (-3.1416, -.2618, -3.6652, -2.6180, -1.7453, -.7854, -1.5708,
-             -3.1416, -3.1940, -1.4835, -2.6180, -1.3963, -.7854, -1.5708)
-ARM_UPPER = (2.6005, 3.1940, 1.4835, .2618, 1.3963, .7854, 1.5708,
-             2.6005, .2618, 3.6652, .2618, 1.7453, .7854, 1.5708)
-
-
-# Operator requests the DACH manual/URDF limits for both axes. Pitch motion
-# was reported working on 0.7.3; yaw endpoints are not yet field-verified.
-# Preserve native vendor signs and exact degree-to-radian conversion.
-HEAD_RAD_LIMITS = ((math.radians(-45), math.radians(60)), (-math.pi/2, math.pi/2))
 HEAD_DEG_LIMITS = ((-45, 60), (-90, 90))
 # Temporary command margin after +90deg stopped at +88.94deg in field feedback.
 # This is not a measured mechanical limit; negative endpoint remains unverified.
 HEAD_YAW_COMMAND_LIMIT_DEG = 88
 
 
+def _moveh_uses_yaw_first(sw_version):
+    if not isinstance(sw_version, str):
+        return False
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", sw_version)
+    if not m:
+        return False
+    try:
+        return tuple(map(int, m.groups())) >= (2, 7, 16)
+    except ValueError:  # Excessively long numeric component.
+        return False
+
+
 def validate_moveh(joint, duration):
-    # Protocol order is pitch,yaw (NOT URDF traversal order). Never clamp.
+    # Internal commands and feedback are pitch,yaw. Never clamp.
     limits = HEAD_RAD_LIMITS
     if not isinstance(joint, list) or len(joint) != 2:
         raise ValueError('MoveH requires exactly pitch,yaw in radians')
@@ -87,6 +88,23 @@ class MoveError(ValueError):
         self.code = code
 
 
+def _require_ack(reply, rejection, motion=True, *, accepted_ok=False):
+    result = reply.get('result') if isinstance(reply, dict) else None
+    if result == 'success' or (accepted_ok and result == 'accepted'):
+        return
+    if result in ('fail', 'failed', 'rejected') or (
+            isinstance(result, str) and re.fullmatch(r'fail_[a-zA-Z0-9_]+', result)):
+        raise MoveError(rejection, motion, 'vendor_rejected')
+    raise MoveError('Malformed vendor acknowledgement; result unknown', motion, 'malformed_ack')
+
+
+def _uncertain_send(exc, sent):
+    if isinstance(exc, MoveError):
+        return exc.code != 'vendor_rejected' and (sent or exc.motion_sent is not False)
+    # Transport errors have already been wrapped as MoveError by the writers.
+    return sent or isinstance(exc, asyncio.CancelledError)
+
+
 def motion_readiness(data):
     """Admit the documented upper-level WebSocket developer mode for MoveJ.
 
@@ -107,6 +125,31 @@ def motion_readiness(data):
     return {'ready': True, 'reason': None}
 
 
+def safety_for(reader):
+    """Standalone transports use the same mandatory guard as the Adapter."""
+    if getattr(reader, 'safety', None) is None:
+        from safety import Tron2Safety
+        reader.safety = Tron2Safety(reader)
+    return reader.safety
+
+
+def require_motion(reader, q):
+    """Complete a partial vendor command from fresh, ordered feedback."""
+    safety = safety_for(reader)
+    start = safety.current_q()
+    if len(q) == 14:
+        q = list(q) + start[14:]
+    elif len(q) == 2:
+        q = start[:14] + list(q)
+    return safety.require(q, start=start)
+
+
+def _require_live_stream(token):
+    # A safety sweep can outlive the accepted command or observation lease.
+    if token is not None and 'deadline' in token and time.monotonic() >= token['deadline']:
+        raise MoveError('Stream lease expired before submission', False, 'lease_expired')
+
+
 class RobotReader:
     def __init__(self, settings):
         self.settings = settings
@@ -125,6 +168,7 @@ class RobotReader:
         self.last_error = None
         self.last_round_trip = None
         self.ws = None
+        self.motion_uncertain = False  # Sticky: never auto-recover after an unconfirmed send.
         self.walk = None
         self.sit_down = None
         self.stand = None
@@ -169,6 +213,8 @@ class RobotReader:
                 pass
 
     def disconnect(self, reason):
+        if getattr(self, 'safety', None) is not None:
+            self.safety.cancel()
         self._startup_calibration = None
         self._skeleton_display_frame = None
         if self.walk is not None:self.walk.disconnect()
@@ -178,6 +224,7 @@ class RobotReader:
             self.stand.disconnect()
         if self._pose_servo is not None:
             self._pose_servo['error'] = 'Robot disconnected during ServoJ'
+            self.motion_uncertain = True
         self.connected = False
         self.ws = None
         for _, future in self.gripper_pending.values():
@@ -267,12 +314,14 @@ class RobotReader:
         body = json.loads(msg.data, parse_constant=reject_constant)
         if not isinstance(body, dict):
             raise ValueError('Expected robot JSON object')
-        if self._pose_servo is not None and body.get('accid') == self.serial and body.get('title') in (
-                'notify_servoJ','notify_servoj','notify_invalid_request'):
-            # ServoJ has no success response. Treat any vendor failure during
-            # this owned output session as a fault, never silently ignore it.
-            self._pose_servo['error'] = 'Vendor ServoJ failure notification'
         pending = self.gripper_pending.get(body.get('guid'))
+        title = body.get('title')
+        if self._pose_servo is not None and body.get('accid') == self.serial and (
+                title in ('notify_servoJ', 'notify_servoj') or
+                (title == 'notify_invalid_request' and not pending)):
+            # A correlated invalid gripper request is not a ServoJ failure.
+            self._pose_servo['error'] = 'Vendor ServoJ failure notification'
+            self.motion_uncertain = True
         if pending and body.get('accid') == self.serial:
             expected, future = pending
             if not future.done() and body.get('title') == expected:
@@ -344,24 +393,30 @@ class RobotReader:
             raise MoveError(readiness['reason'] + '; no motion command sent', False, 'vendor_not_ready')
         if self.move_pending or self.head_pending or self._pose_servo is not None:
             raise MoveError('A MoveJ reply is pending; no additional command sent', False)
+        require_motion(self, q)
         guid = str(uuid.uuid4())
         future = asyncio.get_running_loop().create_future()
         self.move_pending = (guid, future)
+        sent = False
         try:
             try:
                 await asyncio.wait_for(self.ws.send_json({'title': 'request_movej',
                     'accid': self.serial, 'guid': guid, 'timestamp': int(time.time()*1000),
                     'data': {'joint': q, 'time': move_time}}), 5)
+                sent = True
             except (OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 raise MoveError('Send result unknown; do not automatically retry', None) from exc
             try:
                 reply = await asyncio.wait_for(future, self.settings['response_timeout_seconds'])
             except asyncio.TimeoutError as exc:
                 raise MoveError('MoveJ acknowledgement timed out; result unknown, do not automatically retry', True) from exc
-            if not isinstance(reply, dict) or reply.get('result') != 'success':
-                raise MoveError('Vendor rejected MoveJ; no arrival confirmed', True, 'vendor_rejected')
+            _require_ack(reply, 'Vendor rejected MoveJ; no arrival confirmed')
             return {'action': 'move', 'joint_count': 14, 'time': move_time,
                     'status': 'accepted', 'motion_sent': True, 'arrival_verified': False}
+        except (Exception, asyncio.CancelledError) as exc:
+            if _uncertain_send(exc, sent):
+                self.motion_uncertain = True
+            raise
         finally:
             self.move_pending = None
             if not future.done():
@@ -418,23 +473,30 @@ class RobotReader:
             raise MoveError('核对头部模式期间运动状态改变，未发送转动指令',False)
         if guard is not None:
             guard()  # Recheck follow ownership, deadline and feedback AFTER the awaited mode probe.
+        if self._pose_servo is not None:
+            raise MoveError('ServoJ took ownership during the head control probe', False)
+        require_motion(self, q)
         guid = str(uuid.uuid4()); future = asyncio.get_running_loop().create_future()
         self.head_pending = (guid, future)
         sent = False
         try:
             try:
+                wire_q = [q[1], q[0]] if _moveh_uses_yaw_first(status['data'].get('sw_version')) else list(q)
                 await asyncio.wait_for(ws.send_json({'title':'request_moveh','accid':serial,
                     'guid':guid,'timestamp':int(time.time()*1000),
-                    'data':{'joint':q,'time':move_time}}), 5)
+                    'data':{'joint':wire_q,'time':move_time}}), 5)
                 sent = True
                 reply = await asyncio.wait_for(future, self.settings['response_timeout_seconds'])
             except (OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 raise MoveError('Head send/ACK unconfirmed; no automatic retry', True if sent else None) from exc
             if self.ws is not ws or self.serial != serial or not self.connected:
                 raise MoveError('Head connection changed; result unknown', True)
-            if not isinstance(reply, dict) or reply.get('result') != 'success':
-                raise MoveError('Vendor rejected MoveH; no arrival confirmed', True, 'vendor_rejected')
+            _require_ack(reply, 'Vendor rejected MoveH; no arrival confirmed', accepted_ok=True)
             return {'status':'accepted','motion_sent':True,'arrival_verified':False,'head_control':control}
+        except (Exception, asyncio.CancelledError) as exc:
+            if _uncertain_send(exc, sent):
+                self.motion_uncertain = True
+            raise
         finally:
             self.head_pending = None
             if not future.done():
@@ -466,12 +528,18 @@ class RobotReader:
         status = self.sample('robot_status')
         if not status['available'] or not motion_readiness(status['data'])['ready'] or status['data'].get('motor')!='OK':
             raise MoveError('Pose ServoJ robot status not ready',False)
+        q = list(q)
+        safety_for(self).require_servoj(q)
         try:
             await asyncio.wait_for(self.ws.send_json({'title':'request_servoj','accid':self.serial,
                 'guid':str(uuid.uuid4()),'timestamp':int(time.time()*1000),
                 'data':{'q':q,'filter_ratio':1.0}}),.02)
         except (OSError,aiohttp.ClientError,asyncio.TimeoutError) as exc:
+            self.motion_uncertain = True
             raise MoveError('ServoJ socket submission uncertain; no retry',None,'trajectory_send_unknown') from exc
+        except (Exception, asyncio.CancelledError):
+            self.motion_uncertain = True
+            raise
 
     async def send_arm_servoj(self, q, token):
         """General 16-axis stream writer; pose retains its separate zero-head rule."""
@@ -488,12 +556,19 @@ class RobotReader:
         status = self.sample('robot_status')
         if not status['available'] or not motion_readiness(status['data'])['ready'] or status['data'].get('motor') != 'OK':
             raise MoveError('ServoJ robot status not ready', False)
+        q = list(q)
+        safety_for(self).require_servoj(q)
+        _require_live_stream(token)
         try:
             await asyncio.wait_for(self.ws.send_json({'title': 'request_servoj', 'accid': self.serial,
                 'guid': str(uuid.uuid4()), 'timestamp': int(time.time() * 1000),
                 'data': {'q': q, 'filter_ratio': 1.0}}), .02)
         except (OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            self.motion_uncertain = True
             raise MoveError('ServoJ submission uncertain; no retry', None) from exc
+        except (Exception, asyncio.CancelledError):
+            self.motion_uncertain = True
+            raise
 
     async def send_arm_grippers(self, openings, token):
         """Official paired normalized openings, owned by loco_servo_arm.
@@ -511,9 +586,15 @@ class RobotReader:
         status = self.sample('robot_status')
         if not status['available'] or not motion_readiness(status['data'])['ready'] or status['data'].get('motor') != 'OK':
             raise MoveError('Gripper stream robot status not ready', False)
+        speed, force = token.get('gripper_limits', (100, 50))
+        if not 1 <= speed <= 100 or not 0 <= force <= 50:
+            raise MoveError('Gripper limits outside vendor resolution', False)
+        protected = safety_for(self).protected_arm
         data = {}
         for side, opening in zip(('left', 'right'), openings):
-            data.update({side + '_opening': int(opening * 100), side + '_speed': 100, side + '_force': 50})
+            if side == protected:
+                continue  # Preserve the loaded claw as-is, including its force.
+            data.update({side + '_opening': int(opening * 100), side + '_speed': speed, side + '_force': force})
         return await self._gripper_request('request_set_limx_2fclaw_cmd', data, True)
 
     async def _gripper_request(self, title, data, motion):
@@ -525,6 +606,23 @@ class RobotReader:
         ws, serial = self.ws, self.serial
         guid = str(uuid.uuid4())
         future = asyncio.get_running_loop().create_future()
+        if motion:
+            safety = safety_for(self)
+            protected = safety.protected_arm
+            data = dict(data)
+            if protected is not None and any(key.startswith(protected + '_') for key in data):
+                raise MoveError('Cannot command a gripper holding a payload', False, 'gripper_holding')
+            q = safety.current_q()
+            result = safety.require(q, start=q)
+            _require_live_stream(self._pose_servo)
+            if result.in_contactable_approach:
+                for side in ('left', 'right'):
+                    speed, force = side + '_speed', side + '_force'
+                    if speed in data:
+                        data[speed] = min(data[speed], int(100 * result.recommended_speed_scale))
+                        data[force] = min(data[force], int(result.max_gripper_force))
+                        if data[speed] < 1:
+                            raise MoveError('Contact speed below gripper resolution', False)
         self.gripper_pending[guid] = (title.replace('request_', 'response_', 1), future)
         sent = False
         try:
@@ -537,9 +635,12 @@ class RobotReader:
                 raise MoveError('夹爪请求结果未确认；不会自动重发', (True if sent else None) if motion else False) from exc
             if self.ws is not ws or self.serial != serial or not self.connected:
                 raise MoveError('机器人连接已改变，夹爪结果未确认', True if motion else False)
-            if not isinstance(reply, dict) or reply.get('result') != 'success':
-                raise MoveError('厂家拒绝夹爪请求或报告电机故障', True if motion else False, 'vendor_rejected')
+            _require_ack(reply, '厂家拒绝夹爪请求或报告电机故障', motion)
             return reply
+        except (Exception, asyncio.CancelledError) as exc:
+            if motion and _uncertain_send(exc, sent):
+                self.motion_uncertain = True
+            raise
         finally:
             self.gripper_pending.pop(guid, None)
             if not future.done():

@@ -25,6 +25,12 @@ HOME=list(map(math.radians,pose.NOMINAL_HOME))
 
 class PoseTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        # Legacy gestures were designed for open space, not the Shanghai desk.
+        from common.control.collision_guard import StaticObstacle
+        wall = StaticObstacle("far_wall", (3, 0, 0), (.01, 1, 1))
+        self.open_space = patch("safety_model._load_scene", return_value=([wall], [], False))
+        self.open_space.start()
+        self.addCleanup(self.open_space.stop)
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.file=Path(self.tmp.name)/'home.json'
         self.file.write_text(json.dumps({'schema':'tron2-arms-reset-pose-v1','scope':'arms_only','unit':'rad',
@@ -47,6 +53,31 @@ class PoseTests(unittest.IsolatedAsyncioTestCase):
         self.reader.send_gripper=AsyncMock(side_effect=self.fake_gripper_send)
         self.gripper_timing=patch.multiple('gripper',POLL_SECONDS=.001,STABILITY_SECONDS=.005)
         self.gripper_timing.start();self.addCleanup(self.gripper_timing.stop)
+
+    async def test_shanghai_blocks_all_gestures_before_home_or_head_preparation(self):
+        self.open_space.stop()
+        safety = self.adapter.safety
+        safety.reload_scene()
+        self.reader.send_moveh = AsyncMock()
+        self.reader.send_pose_servoj = AsyncMock()
+        q = HOME + [.1, 0.]
+        q[0] = -.05
+        self.accept_feedback(q)
+        for name in ("salute", "wave", "welcome"):
+            with self.subTest(name=name), patch.object(safety, "on_collision_abort") as abort:
+                plan = self.adapter.pose.plan({"pose": name})
+                self.assertEqual([f["kind"] for f in plan["frames"][:2]], ["home", "head"])
+                with self.assertRaises(MoveError) as caught:
+                    await self.adapter.motion.dispatch_sequence(plan, self.adapter.pose.guard)
+                self.assertFalse(caught.exception.motion_sent)
+                self.assertEqual(caught.exception.code, "external_collision")
+                abort.assert_called_once()
+                self.assertIn("table_skirt", abort.call_args.args[0].closest_pair)
+                self.assertIsNone(self.adapter.motion.active)
+        self.reader.send_movej.assert_not_awaited()
+        self.reader.send_moveh.assert_not_awaited()
+        self.reader.send_pose_servoj.assert_not_awaited()
+        self.reader.send_gripper.assert_not_awaited()
 
     async def asyncTearDown(self):
         await self.adapter.motion.close();await self.adapter.head.close()
