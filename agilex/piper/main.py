@@ -7,9 +7,15 @@ from agilex.piper.device import build_plugins
 
 def main():
     config = load_config(__file__)
-    teleop = config.get("teleop_control") or {}
+    raw_teleop = config.get("teleop_control")
+    if raw_teleop is not None and not isinstance(raw_teleop, dict):
+        raise ValueError("teleop_control config must be a mapping")
+    teleop = raw_teleop or {}
+    enabled = teleop.get("enabled", True)
+    if type(enabled) is not bool:
+        raise ValueError("teleop_control.enabled must be a boolean")
     suffix = ""
-    if teleop.get("enabled", True) is True:
+    if enabled:
         from agilex.piper.teleop_control import teleop_side
         side = teleop_side(teleop)
         if side != "any":

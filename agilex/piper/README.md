@@ -68,7 +68,10 @@ point per arm with separate `CONFIG_PATH` files, CAN interfaces, MCP ports,
 ROS namespaces and data directories. Enable teleop explicitly on both. Set
 `PIPER_TELEOP_SIDE=left` on one and `right` on the other, or use the
 matching YAML `teleop_control.deadman_side` values. Conflicting settings
-fail startup. The standard entry point suffixes the registration ID by side.
+fail startup. Setting `deadman_side: left|right` or `PIPER_TELEOP_SIDE=left|right`
+requires a non-empty `ros_namespace` / `ROS_NAMESPACE` and refuses startup under
+the shipped `ros_namespace: ""` to prevent namespace collisions. The standard
+entry point suffixes the registration ID by side.
 A custom launcher calling `run_driver` directly must set distinct IDs and
 set the side in YAML or the environment. Verify physical left/right ownership independently:
 CAN names do not imply a side. Never share the source with an `any` instance.
@@ -91,9 +94,12 @@ mutex, `motion_enabled` permission gate, `checked_state(ready=True)`, and
 `send_target` with `speed_percent: 20` [1..30], `max_hardware_step_deg: 1.5`,
 bounded lead `max_lead_deg: 4.0`, and `max_tracking_error_deg: 6.0` plus a
 0.45 s per-joint stall watchdog; unchanged joint targets are not re-sent).
-The `4.0` / `6.0` deg tracking defaults were exercised on unloaded PiPER #018
-(`speed_percent: 28`, 2,770 frames, peak `4.12` deg safely pausing via
-`lead_wait` and recovering); verify on each site and payload.
+The `4.0` / `6.0` deg tracking defaults are unloaded compatibility ceilings
+informed by two PiPER #018 runs: `speed_percent: 10`, `step: 0.6` deg,
+`lead: 1.5` deg, `max_err: 3.0` deg (3,852 frames, peak `1.28` deg) and
+`speed_percent: 28`, `step: 1.5` deg, `lead: 4.0` deg, `max_err: 6.0` deg
+(2,770 frames, peak `4.12` deg safely pausing via `lead_wait` and recovering);
+verify on each site and payload.
 `arm` also accepts optional per-session `enable_gripper`, `invert_x`, and
 `invert_y` booleans (defaulting to the YAML config / `start` viewpoint;
 reverted on `disarm`/`stop`), and optional `workspace.base_top_m` caps the base

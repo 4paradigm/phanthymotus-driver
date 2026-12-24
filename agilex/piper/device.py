@@ -248,7 +248,10 @@ def build_plugins(config, namespace, ros2):
     configured = ros.get('core_domain_id', 42)
     core_domain = None if configured is None else int(configured)
     plugins.append(PiperExtCameraPlugin(namespace=namespace, domain_id=core_domain))
-    teleop_cfg = config.get('teleop_control') or {}
+    raw_teleop = config.get('teleop_control')
+    if raw_teleop is not None and not isinstance(raw_teleop, dict):
+        raise ValueError('teleop_control config must be a mapping')
+    teleop_cfg = raw_teleop or {}
     teleop_enabled = teleop_cfg.get('enabled', True)
     if type(teleop_enabled) is not bool:
         raise ValueError('teleop_control.enabled must be a boolean')

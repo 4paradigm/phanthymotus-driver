@@ -6,6 +6,43 @@ from agilex.piper.runtime import PiperRuntime
 from agilex.piper.teleop_control import TeleopControl
 
 
+class _DualPeerLink:
+    """Declared public peer interface between alternating dual-arm sessions."""
+
+    def __init__(self, arms, peer_side):
+        self._arms = arms
+        self._peer_side = peer_side
+
+    def _peer(self):
+        return self._arms[self._peer_side]
+
+    def hardware_state(self):
+        return self._peer().hardware_state()
+
+    def is_cancel_requested(self):
+        return self._peer().is_cancel_requested()
+
+    def is_settled(self):
+        return self._peer().is_settled()
+
+    def has_input_fault(self):
+        return self._peer().has_input_fault()
+
+    def is_ready_for_peer_stream(self):
+        peer = self._peer()
+        return (peer.hardware_state() == 'armed' and peer.is_settled()
+                and not peer.is_cancel_requested() and not peer.has_input_fault())
+
+    def request_cancel(self):
+        self._peer().request_cancel()
+
+    def deliver_frame(self, frame, now):
+        self._peer().ingest_validated_frame(frame, now)
+
+    def deliver_input_error(self, exc):
+        self._peer().report_invalid_input(exc)
+
+
 class DualTeleopControl:
     def __init__(self, ros, config, runtime):
         cfg = config['teleop_control']
@@ -37,11 +74,11 @@ class DualTeleopControl:
             if side == 'right':
                 local['data_dir'] = str(runtime.data_dir / 'teleop-right')
                 owner = PiperRuntime(local)
-            arm = TeleopControl(ros, local, runtime=owner)
-            arm.lock = self.lock
+            peer_side = 'right' if side == 'left' else 'left'
+            arm = TeleopControl(ros, local, runtime=owner, lock=self.lock,
+                                peer=_DualPeerLink(self.arms, peer_side))
             self.arms[side] = arm
-        self.left, self.right = self.arms.values()
-        self.left.peer, self.right.peer = self.right, self.left
+        self.left, self.right = self.arms['left'], self.arms['right']
 
     def get_tool(self):
         tool = self.left.get_tool()
@@ -63,8 +100,10 @@ class DualTeleopControl:
         pass
 
     def _info(self):
+        for arm in self.arms.values():
+            arm.drain_preview()
         with self.lock:
-            states = {side: arm.snapshot_info() for side, arm in self.arms.items()}
+            states = {side: arm.snapshot_info(drain=False) for side, arm in self.arms.items()}
             return {'state': states['left']['state'], 'mode': 'dual', 'arms': states,
                     'dry_run': all(s['dry_run'] for s in states.values()),
                     'ready_to_select': all(s['settled_for_selection'] and s['input_state'] == 'ready'
@@ -76,16 +115,17 @@ class DualTeleopControl:
             arm.request_cancel()
 
     def stop(self):
-        self._cancel()
         with self.lifecycle:
+            with self.lock:
+                prior = {side: arm.is_prior_unconfirmed() for side, arm in self.arms.items()}
             self._cancel()
             errors = []
             try:
-                self.left.stop()
+                self.left.stop(clear_unconfirmed=prior['left'])
             except Exception as exc:
                 errors.append(exc)
             try:
-                self.right.stop()
+                self.right.stop(clear_unconfirmed=prior['right'])
             except Exception as exc:
                 errors.append(exc)
             finally:
@@ -113,13 +153,19 @@ class DualTeleopControl:
             self._cancel()
             with self.lifecycle:
                 self._cancel()
+                errors = []
                 for arm in self.arms.values():
-                    arm.disarm()
+                    try:
+                        arm.disarm()
+                    except Exception as exc:
+                        errors.append(exc)
+                if errors:
+                    raise errors[0]
                 return self._info()
         with self.lifecycle:
             if action == 'start':
+                self.left.dispatch(action, args)
                 with self.lock:
-                    self.left.dispatch(action, args)
                     self.right.attach_shared_input(self.left)
                     self.right.apply_viewpoint(self.left.invert_x, self.left.invert_y)
                 return self._info()
@@ -133,7 +179,7 @@ class DualTeleopControl:
                 allowed = ('disarmed', 'armed') if action == 'arm' else ('disarmed',)
                 if (arm.peer.hardware_state() not in allowed
                         or arm.hardware_state() != 'disarmed'
-                        or (arm.peer.hardware_state() != 'disarmed' and arm.peer.is_cancel_requested())):
+                        or arm.peer.is_cancel_requested()):
                     raise RuntimeError('Check both arm states before takeover.')
                 for session in self.arms.values():
                     session.require_released_input()

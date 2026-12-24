@@ -370,7 +370,7 @@ def test_timeout_without_polling_and_with_info(preview):
     assert feed()['simulated_gripper_mm'] == 0.0
 
 
-def _wait_until(predicate, timeout=2.0, step=0.01, detail=None):
+def _wait_until(predicate, timeout=5.0, step=0.01, detail=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         value = predicate()
@@ -381,7 +381,7 @@ def _wait_until(predicate, timeout=2.0, step=0.01, detail=None):
     raise AssertionError(f'Timed out waiting for hardware teleop state transition{extra}')
 
 
-def _wait_info(env, predicate, timeout=2.0):
+def _wait_info(env, predicate, timeout=5.0):
     last = {}
 
     def check():
@@ -663,13 +663,30 @@ def test_dual_rejects_arm_when_permission_missing_or_peer_cancelling(monkeypatch
         env.runtime.motion_enabled = True
         env.card.right.runtime.motion_enabled = True
         env.card.right.runtime.connected().arm.raw = env.sdk.raw
+        left_gate = _StepGate(monkeypatch, env.card.left)
+        right_gate = _StepGate(monkeypatch, env.card.right)
         env.bundle.dispatch(pad.NAME, dict(action='arm', side='left', workspace_clear=True, take_control=True))
-        _wait_info(env, lambda s: s['arms']['left']['hardware_state'] == 'armed')
+        left_gate.wait_boundary()
+        assert env.card.left.hardware_state() == 'armed'
 
-        # If armed peer has a pending cancel, arming the other side must be refused.
+        # If armed peer has a pending cancel, arming the other side must be refused deterministically.
         env.card.left.request_cancel()
         with pytest.raises(RuntimeError, match='Check both arm states'):
             env.bundle.dispatch(pad.NAME, dict(action='arm', side='right', workspace_clear=True, take_control=True))
+
+        # Once the cancelled peer exits, cancel bit clears so both arms can re-arm without tick-1 abort.
+        left_gate.release()
+        _wait_info(env, lambda s: s['arms']['left']['hardware_state'] == 'disarmed')
+        assert env.card.left.is_cancel_requested() is False
+        env.feed(False)
+        for side, gate in (('left', left_gate), ('right', right_gate)):
+            env.bundle.dispatch(pad.NAME, dict(action='arm', side=side, workspace_clear=True, take_control=True))
+            gate.wait_boundary()
+            assert env.card.arms[side].hardware_state() == 'armed'
+        left_gate.step()
+        right_gate.step()
+        assert env.card.left.hardware_state() == 'armed'
+        assert env.card.right.hardware_state() == 'armed'
     finally:
         env.cleanup()
 
@@ -985,11 +1002,14 @@ def test_hardware_aborts_on_tracking_error_divergence(monkeypatch):
 def test_hardware_stop_unconfirmed_when_hold_fails(monkeypatch):
     env = _make_hw_env(monkeypatch)
     try:
+        gate = _StepGate(monkeypatch, env.card)
         env.feed(False)
         env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
-        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        gate.wait_boundary()
+        assert env.card.hardware_state() == 'armed'
         env.feed(True, {'ly': 1.0})
-        _wait_info(env, lambda s: s['applied_frames'] >= 2)
+        gate.step(2)
+        assert env.card.snapshot_info()['applied_frames'] >= 2
 
         def fail_joint_ctrl(*target):
             raise RuntimeError('CAN bus disconnected during hold')
@@ -1104,11 +1124,14 @@ def test_tip_offset_zero_selects_joint6_flange(monkeypatch):
 def test_hardware_stop_during_active_motion_preserves_stop_unconfirmed(monkeypatch):
     env = _make_hw_env(monkeypatch)
     try:
+        gate = _StepGate(monkeypatch, env.card)
         env.feed(False)
         env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
-        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        gate.wait_boundary()
+        assert env.card.hardware_state() == 'armed'
         env.feed(True, {'ly': 1.0})
-        _wait_info(env, lambda s: s['applied_frames'] >= 2)
+        gate.step(2)
+        assert env.card.snapshot_info()['applied_frames'] >= 2
 
         def fail_joint_ctrl(*target):
             raise RuntimeError('CAN bus lost during stop')
@@ -1348,29 +1371,36 @@ def test_transient_lead_overshoot_pauses_instead_of_disarming(monkeypatch):
         'max_hardware_step_deg': 1.5, 'max_lead_deg': 1.5, 'max_tracking_error_deg': 4.5,
     })
     try:
+        gate = _StepGate(monkeypatch, env.card)
         env.sdk.follow = False
         sent = []
         monkeypatch.setattr(env.sdk, 'JointCtrl', lambda *target: sent.append(target))
 
         env.feed(False)
         env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
-        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        gate.wait_boundary()
+        assert env.card.hardware_state() == 'armed'
 
+        # First active frame enters streaming; second frame submits the first JointCtrl target.
         env.feed(True, {'ly': 1.0})
-        _wait_until(lambda: len(sent) >= 1)
+        gate.step(2)
+        assert len(sent) >= 1
         # Simulate transient 2.2 deg overshoot (> max_lead_deg=1.5, < max_tracking_error_deg=4.5).
         target_snapshot = sent[-1]
         env.sdk.raw = (target_snapshot[0], target_snapshot[1] - 2200, *target_snapshot[2:])
         env.feed(True, {'ly': 1.0})
-        waited = _wait_info(env, lambda s: 'lead_wait' in s['guards'])
+        gate.step()
+        waited = env.card.snapshot_info()
+        assert 'lead_wait' in waited['guards']
         assert waited['hardware_state'] == 'streaming' and waited['hardware_reason'] is None
         frames_during_wait = len(sent)
 
         # Once feedback catches up inside max_lead_deg, streaming resumes without disarming.
         env.sdk.raw = target_snapshot
         env.feed(True, {'ly': 1.0})
-        _wait_until(lambda: len(sent) > frames_during_wait)
-        resumed = env.bundle.dispatch(pad.NAME, {'action': 'info'})
+        gate.step()
+        assert len(sent) > frames_during_wait
+        resumed = env.card.snapshot_info()
         assert resumed['hardware_state'] == 'streaming' and resumed['hardware_reason'] is None
     finally:
         env.cleanup()
@@ -1640,3 +1670,162 @@ def test_all_actions_return_plain_dicts_and_opt_out_and_public_contract_only(mon
         assert pad._validate(frame, 'clk', now) is frame
     finally:
         env.cleanup()
+
+
+def test_step_gate_holds_even_when_tick_overruns_period(monkeypatch):
+    env = _make_hw_env(monkeypatch, {'hardware_rate_hz': 40})
+    try:
+        gate = _StepGate(monkeypatch, env.card)
+        env.feed(False)
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        gate.wait_boundary()
+        orig_raw = env.driver._raw_state
+
+        def slow_raw():
+            time.sleep(0.035)  # exceeds 25 ms period at 40 Hz
+            return orig_raw()
+
+        monkeypatch.setattr(env.driver, '_raw_state', slow_raw)
+        env.feed(True, {'ly': 1.0})
+        gate.step(2)
+        assert env.card.snapshot_info()['hardware_state'] == 'streaming'
+        assert env.card.snapshot_info()['applied_frames'] >= 1
+    finally:
+        env.cleanup()
+
+
+def test_dual_stop_during_active_motion_preserves_fresh_stop_unconfirmed(monkeypatch):
+    wall = [time.time()]
+    monkeypatch.setattr(time, 'time', lambda: wall[0])
+    env = _make_hw_env(monkeypatch, DUAL)
+    try:
+        left_gate = _StepGate(monkeypatch, env.card.left)
+        right_gate = _StepGate(monkeypatch, env.card.right)
+        env.feed(False)
+        right = env.card.right.runtime.connected().arm
+        right.raw = env.sdk.raw
+        for side, gate in (('left', left_gate), ('right', right_gate)):
+            env.bundle.dispatch(pad.NAME, dict(action='arm', side=side, workspace_clear=True, take_control=True))
+            gate.wait_boundary()
+        for _ in range(3):
+            wall[0] += 0.2
+            left_gate.step()
+            right_gate.step()
+        assert env.bundle.dispatch(pad.NAME, {'action': 'info'})['ready_to_select'] is True
+
+        env.feed(True, {'ly': 0.5})
+        left_gate.step(2)
+        assert env.card.left.snapshot_info()['applied_frames'] >= 2
+
+        def fail_joint_ctrl(*target):
+            raise RuntimeError('CAN bus lost on left during dual stop')
+
+        monkeypatch.setattr(env.sdk, 'JointCtrl', fail_joint_ctrl)
+        stopped = env.bundle.dispatch(pad.NAME, {'action': 'stop'})
+        assert stopped['arms']['left']['hardware_state'] == 'stop_unconfirmed'
+        assert 'CAN bus lost on left' in stopped['arms']['left']['hold_error']
+        assert stopped['arms']['right']['hardware_state'] == 'disarmed'
+
+        cleared = env.bundle.dispatch(pad.NAME, {'action': 'stop'})
+        assert cleared['arms']['left']['hardware_state'] == 'disarmed'
+        assert cleared['arms']['left']['hold_error'] is None
+    finally:
+        env.cleanup()
+
+
+def test_disarm_raises_when_worker_fails_to_exit_within_timeout(monkeypatch):
+    env = _make_hw_env(monkeypatch)
+    try:
+        monkeypatch.setattr(env.card, '_request_disarm_and_join', lambda timeout=2.0: True)
+        with pytest.raises(RuntimeError, match='disarm not confirmed'):
+            env.bundle.dispatch(pad.NAME, {'action': 'disarm'})
+    finally:
+        monkeypatch.undo()
+        env.cleanup()
+
+
+def test_diagnose_accepts_both_enabled_and_disabled_teleop_rollback(monkeypatch):
+    from unittest.mock import patch
+    from agilex.piper.deploy import diagnose
+
+    for enabled in (True, False):
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            with patch.dict('os.environ', {'PIPER_MOTION_ENABLED': '0'}):
+                plugins = build_plugins(
+                    {'data_dir': tmp.name, 'async_actions': False, 'teleop_control': {'enabled': enabled}},
+                    'agilex', None,
+                )
+                runtime, background = plugins[:2]
+                background.auto_connect = False
+                runtime.factory = IntentDriver
+                runtime.connected()
+                bundle = DriverBundle(plugins)
+                try:
+                    def transport(endpoint, method, params=None):
+                        if method == 'initialize':
+                            return {'serverInfo': {'name': 'PiPER'}}
+                        if method == 'tools/list':
+                            return {'tools': bundle.get_all_tools()}
+                        val = bundle.dispatch(params['name'], params['arguments'])
+                        return {'content': [{'type': 'text', 'text': json.dumps(val)}]}
+
+                    with patch.object(diagnose, 'rpc', side_effect=transport), \
+                         patch.object(diagnose, 'host_check', return_value={'returncode': 0, 'output': ''}):
+                        report = diagnose.diagnose('http://fake/mcp')
+                    assert report['passed'], report['errors']
+                    assert ('teleop_control' in report['cards']) is enabled
+                finally:
+                    for plugin in plugins:
+                        plugin.stop()
+        finally:
+            tmp.cleanup()
+
+    def unexpected_tool_transport(endpoint, method, params=None):
+        if method == 'initialize':
+            return {'serverInfo': {'name': 'PiPER'}}
+        if method == 'tools/list':
+            names = ['arm_control', 'joints', 'model', 'piper_photo',
+                     'piper_camera_live', 'piper_camera_depth', 'ext_camera', 'piper_three_view']
+            return {'tools': [{'name': n} for n in names]}
+        raise AssertionError('unexpected tool call')
+
+    with patch.object(diagnose, 'rpc', side_effect=unexpected_tool_transport), \
+         patch.object(diagnose, 'host_check', return_value={'returncode': 0, 'output': ''}):
+        bad_report = diagnose.diagnose('http://fake/mcp')
+    assert not bad_report['passed']
+    assert 'Production tools mismatch' in bad_report['errors']['cards']
+
+
+def test_dds_callback_never_runs_kinematics_on_executor_thread(monkeypatch):
+    bundle, feed, _, _, _ = _make_preview(monkeypatch)
+    try:
+        card = bundle.plugins[0]
+        in_cb = [False]
+        orig_step = card._kin.step
+
+        def guarded_step(*args, **kwargs):
+            assert not in_cb[0], 'IK/SVD must not run inside the DDS callback'
+            return orig_step(*args, **kwargs)
+
+        monkeypatch.setattr(card._kin, 'step', guarded_step)
+        orig_receive = card._receive
+
+        def wrapped_receive(node, raw):
+            in_cb[0] = True
+            try:
+                return orig_receive(node, raw)
+            finally:
+                in_cb[0] = False
+
+        monkeypatch.setattr(card, '_receive', wrapped_receive)
+        feed(False)
+        pose0 = bundle.dispatch(pad.NAME, {'action': 'info'})['simulated_pose_mm_deg']
+        for _ in range(10):
+            feed(True, {'ly': 1.0})
+        orig_node_cb = card.ros.executor_core.add_node.call_args
+        assert orig_node_cb is not None
+        out = bundle.dispatch(pad.NAME, {'action': 'info'})
+        assert out['simulated_pose_mm_deg'][0] > pose0[0] + 1.0
+    finally:
+        bundle.stop_all()

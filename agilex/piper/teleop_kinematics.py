@@ -5,12 +5,12 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
-CROSS_TRACK_M = 0.0005
+CROSS_TRACK_M = 0.0005       # 0.5 mm modeled cross-track cap (estimated above 0.001 deg SDK rounding at 0.54 m reach)
 SINGULARITY_SIGMA_MIN = 0.035
 DAMPING = 0.025              # Base DLS damping; increases adaptively near singularities
 MAX_STEP_RAD = 0.05          # Direction-preserving per-step joint clamp (~2.86 deg)
 POS_PRIORITY_WEIGHT = np.array([1.0, 1.0, 1.0, 0.15, 0.15, 0.15], dtype=float)
-MAX_CONSTRAINED_POS_ERR_M = 0.0015  # 1.5 mm stall threshold when locked joints block translation
+MAX_CONSTRAINED_POS_ERR_M = 0.0015  # 1.5 mm modeled per-tick translation residual cap under active-set joint locking
 SHOULDER_Z_M = 0.123         # joint1 Z origin from piper_description.urdf
 TIP_OFFSET_Z_M = 0.1358      # link6 -> gripper tip from piper_description.urdf
 WORKSPACE_GUARDS = frozenset(('floor_guard', 'base_guard', 'reach_guard'))
@@ -106,7 +106,7 @@ def _tangent_correction(violation, pos, delta, jac, velocity):
     norm_sq = gradient @ gradient
     if norm_sq < 1e-10:
         return None
-    # 20 micrometres for joint rounding; final rounded FK is checked separately.
+    # 20 um estimated FK tangent rounding margin; final rounded FK is checked separately.
     return gradient * ((2e-5 - normal @ delta) / norm_sq)
 
 

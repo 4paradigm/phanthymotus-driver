@@ -9,8 +9,10 @@ teleop_control:
   # Single card: mode: dual plus arms.left/right.can_interface (see README).
   # For separate deployments select one side per instance via PIPER_TELEOP_SIDE
   # or deadman_side: left / right. Default any is for a single arm only.
-  # Tracking defaults (max_lead_deg: 4.0, max_tracking_error_deg: 6.0) were exercised on
-  # unloaded PiPER #018 (speed_percent: 28, peak 4.12 deg entering lead_wait); verify per site/payload.
+  # Tracking defaults (max_lead_deg: 4.0, max_tracking_error_deg: 6.0) are unloaded compatibility
+  # ceilings informed by two PiPER #018 runs: (1) speed=10%, step=0.6 deg, lead=1.5 deg, max_err=3.0 deg
+  # -> 3,852 frames, peak 1.28 deg; (2) speed=28%, step=1.5 deg, lead=4.0 deg, max_err=6.0 deg
+  # -> 2,770 frames, peak 4.12 deg with 2 lead_wait recoveries. Verify per site and payload.
   # Operator viewpoint axis signs (default false = standing behind the base); also toggleable on card start/arm.
   # invert_x: false
   # invert_y: false
