@@ -419,6 +419,9 @@ class HeadServoPlugin:
             state = "starting"
         elif self.session is None:
             state = "releasing" if reserved else "idle"
+        reason = self.reason
+        if reason == "command predates the current start/resume":
+            reason += ". If this persists, check for clock skew between Navi and the driver."
         return {
             "state": state,
             "control_interface": build_descriptor(),
@@ -437,7 +440,7 @@ class HeadServoPlugin:
             "fsm_status": power.get("fsm_status"),
             "rl_conflict": power.get("rl_conflict"),
             "target_deg": degrees(self.target), "rate_rad_s": dict(zip(AXES, self.rate)),
-            "limits_deg": degrees(LIMITS), "reason": self.reason,
+            "limits_deg": degrees(LIMITS), "reason": reason,
             "lowcmd_active": reserved and self.arm.lowcmd_active and not self.fault and self.target is not None,
             "reserved": reserved, "fault": self.fault, "writes": self.writes,
             "stats": self.sink.stats() if self.sink else {},

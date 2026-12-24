@@ -5409,6 +5409,9 @@ class AdamDeviceBundle:
                 from head_servo import HeadServoPlugin
                 self._plugins.append(HeadServoPlugin(
                     arm, executor, servo_feedback, servo_power, self._motion_conflict))
+            else:
+                print("[adam] WARNING: ROS 2 不可用，未注册 head_servo。"
+                      "请检查 ROS 2 初始化或关闭 plugins.head_servo.enabled", flush=True)
         if hand_state_enabled and self._hand_state_cache is not None and self._ros2_enabled:
             p = HandStatePlugin(
                 plugins_cfg.get("hand_state", {}), namespace, executor,

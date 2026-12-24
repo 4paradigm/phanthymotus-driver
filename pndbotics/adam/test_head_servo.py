@@ -494,8 +494,10 @@ class HeadTests(unittest.TestCase):
         self.servo.dispatch("resume", {})
         self.send(stamp_ms=int(self.now * 1000) - 1)
         self.assertIn("predates", self.servo.reason)
+        self.assertIn("clock skew", self.servo.dispatch("info", {})["reason"])
         self.assertEqual(self.tick(), [m.q for m in self.motors])
         self.send()
+        self.assertEqual("", self.servo.dispatch("info", {})["reason"])
         self.assertNotEqual(self.tick(), [m.q for m in self.motors])
 
     def test_spinning_or_incomplete_robot_does_not_activate(self):
@@ -671,6 +673,23 @@ class HeadTests(unittest.TestCase):
         self.assertFalse(bundle.dispatch("head_servo", {"action": "stop"})["reserved"])
         self.assertNotIn("error", bundle.dispatch("loco", {"action": "info"}))
         bundle.close_all()
+
+    def test_missing_ros2_warns_only_for_enabled_servo(self):
+        plugins = {name: {"enabled": False} for name in
+                   ("state", "estop", "loco", "hand", "hand_state", "model")}
+        for enabled in (True, False):
+            plugins["head_servo"] = {"enabled": enabled}
+            with self.subTest(enabled=enabled), patch.object(device, "HAS_ROS2", False), \
+                    patch("builtins.print") as log:
+                bundle = device.AdamDeviceBundle({"plugins": plugins, "variant": "pro"}, "adam", None, None)
+                self.addCleanup(bundle.close_all)
+                self.assertIn("arm_control", bundle._tool_map)
+                self.assertNotIn("head_servo", bundle._tool_map)
+                warnings = [c.args[0] for c in log.call_args_list if c.args and "head_servo" in c.args[0]]
+                self.assertEqual(int(enabled), len(warnings))
+                if enabled:
+                    self.assertIn("WARNING", warnings[0])
+                    self.assertIn("ROS 2", warnings[0])
 
     def test_topic_registration(self):
         plugins = {name: {"enabled": False} for name in
@@ -915,6 +934,8 @@ class HeadTests(unittest.TestCase):
         info = self.servo.dispatch("info", {})
         self.assertEqual("running", info["state"])
         self.assertIn("waiting", info["reason"])
+        self.assertTrue(info["pac_pending"])
+        self.assertEqual(0, info["writes"])
         self.assertFalse(info["fault"])
         self.assertFalse(info["lowcmd_active"])
         reader.assert_not_called()
