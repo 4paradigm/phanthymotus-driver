@@ -590,7 +590,7 @@ class WholeBodyServo:
         sink = ControlSink(
             desc,
             apply=self._apply,
-            on_watchdog=self._hold,
+            on_watchdog=self._on_watchdog_hold,
             hold_on_command_expiry=True,
             max_ttl_ms=MAX_COMMAND_TTL_MS,
             require_observation=True,
@@ -879,13 +879,17 @@ class WholeBodyServo:
                         pass
                 self._release_leases("error")
 
-    def _publish_atomic(self, values_rad: list[float]) -> None:
+    def _publish_atomic(self, values_rad: list[float], *, expected_session: int | None = None) -> None:
         if len(values_rad) != DOF:
             raise ValueError(f"expected {DOF} joint values, got {len(values_rad)}")
         leg_deg = [math.degrees(float(v)) for v in values_rad[:TORSO_DOF]]
         arm_deg = [math.degrees(float(v)) for v in values_rad[TORSO_DOF : TORSO_DOF + ARM_DOF]]
         head_deg = [math.degrees(float(v)) for v in values_rad[TORSO_DOF + ARM_DOF :]]
         with self._pub_lock:
+            if expected_session is not None:
+                with self._lock:
+                    if not self._running or self._paused or self._session != expected_session:
+                        raise InterruptedError("whole_body_servo publish superseded by pause/stop")
             if self._dry_run:
                 self._applied_count += 1
                 return
@@ -924,19 +928,30 @@ class WholeBodyServo:
 
     def _apply(self, values, gripper=None) -> None:
         vals = list(values)
-        if self._dry_run:
-            self._publish_atomic(vals)
-            return
         with self._lock:
-            need_lease = not self._leases
+            if not self._running or self._paused:
+                raise InterruptedError("whole_body_servo superseded by pause/stop")
+            session = self._session
+            need_lease = not self._dry_run and not self._leases
+        if self._dry_run:
+            self._publish_atomic(vals, expected_session=session)
+            return
         if need_lease:
             self._acquire_leases(vals)
             return
         with self._lock:
             self._check_live_ownership_locked()
-        self._publish_atomic(vals)
+        self._publish_atomic(vals, expected_session=session)
+
+    def _on_watchdog_hold(self) -> None:
+        """ControlSink watchdog/expiry hook: escalate failed holds to _loop error handler."""
+        err = self._hold()
+        if err:
+            self._mark_hold_uncertain(err)
+            raise RuntimeError(err)
 
     def _hold(self) -> str | None:
+        """Publish one measured-pose hold frame (hold != ramped deceleration)."""
         q = self._measured_q20()
         if q is None:
             if self._dry_run:

@@ -365,3 +365,46 @@ def test_preempt_and_pause_hold_measured_pose_and_surface_hold_failure():
         assert bundle.state.motion_blocked is True
     finally:
         servo.close()
+
+
+def test_watchdog_hold_failure_pauses_bundle_and_marks_uncertain():
+    bundle = _FakeBundle(verified=True)
+    servo = WholeBodyServo(bundle, node=None)
+    try:
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "running"
+        info = _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1)
+        assert info["applied_count"] >= 1
+        assert "arms" in bundle.tracker._active
+        # Disconnect rosbridge and let watchdog/TTL expire with no further commands
+        bundle.ros1.fail_on_publish = True
+        deadline = time.monotonic() + 1.2
+        while time.monotonic() < deadline:
+            info = servo.dispatch("info")
+            if info["paused"]:
+                break
+            time.sleep(0.02)
+        info = servo.dispatch("info")
+        assert info["paused"] is True
+        assert bundle.state.motion_send_uncertain is True
+        assert bundle.state.motion_blocked is True
+        assert len(bundle.pause_calls) == 1
+        assert bundle.tracker._active == {}
+    finally:
+        servo.close()
+
+
+def test_preempt_fences_in_flight_publish_via_session():
+    bundle = _FakeBundle(verified=True)
+    servo = WholeBodyServo(bundle, node=None)
+    try:
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "running"
+        _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1)
+        with servo._lock:
+            stale_session = servo._session
+        servo.preempt()
+        bundle.ros1.published.clear()
+        with pytest.raises(InterruptedError):
+            servo._publish_atomic([0.005] * DOF, expected_session=stale_session)
+        assert bundle.ros1.published == []
+    finally:
+        servo.close()
