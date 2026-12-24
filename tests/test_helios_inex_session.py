@@ -89,6 +89,15 @@ def test_teaching_accepts_legacy_profile_ack_without_motion_status():
     assert asyncio.run(client.rpc("robot/set_motion_profile", {"part": 1, "profile": 1})) == {}
 
 
+def test_teaching_accepts_data_only_soft_limits_reply():
+    result = {"n": 7, "q_min_deg": [-1.0] * 7, "q_max_deg": [1.0] * 7}
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(
+        return_value={"id": 1, "result": result}))
+    client = TeachSession(socket, "left")
+    client.owned = True
+    assert asyncio.run(client.rpc("robot/get_soft_limits", {"part": 1})) == result
+
+
 def test_head_rejects_profile_ack_without_motion_status():
     socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(
         return_value={"id": 1, "result": {}}))
