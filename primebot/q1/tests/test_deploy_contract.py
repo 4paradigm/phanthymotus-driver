@@ -17,7 +17,7 @@ class DeployContract(unittest.TestCase):
     def test_camera_relay_is_packaged_and_uses_only_the_selected_device(self):
         import yaml
         dockerfile = (HERE / "Dockerfile").read_text()
-        self.assertIn("deploy/service.yml deploy/camera-relay.yml deploy/compose.pulse.yaml /deploy/", dockerfile)
+        self.assertIn("deploy/service.yml deploy/camera-relay.yml /deploy/", dockerfile)
         for module in ("camera_isp.py", "camera_rgb.py", "camera_relay.py"):
             self.assertIn(module, dockerfile)
         for fragment in ("service.yml", "camera-relay.yml"):

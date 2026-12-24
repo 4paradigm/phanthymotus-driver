@@ -23,7 +23,7 @@ from common.vendor_runtime import DualDomainROS2
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pulse_playback import PulsePlayback
-from speaker import (BLOCK_BYTES, INPUT_BYTES_PER_SECOND, LIVE_BLOCK_S,
+from speaker import (BLOCK_BYTES, FILE_MAX_BLOCKS, INPUT_BYTES_PER_SECOND, LIVE_BLOCK_S, LIVE_MAX_BLOCKS,
                      LIVE_PULSE_PREROLL_S, LiveQueue, Resample, SpeakerCard, Stream)
 
 try:
@@ -367,8 +367,9 @@ class SpeakerTest(unittest.TestCase):
             self.assertEqual(schema["properties"]["live"]["type"], "boolean")
             topic = {"input_topic": "/another/mic"}
             self.assertFalse(card.dispatch("start", topic)["live"])
+            qos.QoSProfile.assert_called_with(depth=FILE_MAX_BLOCKS + 1, reliability=qos.ReliabilityPolicy.BEST_EFFORT)
             self.assertTrue(card.dispatch("start", {**topic, "live": True})["live"])
-            qos.QoSProfile.assert_called_with(depth=12, reliability=qos.ReliabilityPolicy.BEST_EFFORT)
+            qos.QoSProfile.assert_called_with(depth=LIVE_MAX_BLOCKS, reliability=qos.ReliabilityPolicy.BEST_EFFORT)
             self.assertIsInstance(card.stream.blocks, LiveQueue)
             stream = card.stream
             card.dispatch("start", {**topic, "live": True})
@@ -376,6 +377,7 @@ class SpeakerTest(unittest.TestCase):
             self.assertIs(card.stream, stream)
             self.assertEqual(node.Node.call_count, 2)
             self.assertFalse(card.dispatch("start", {**topic, "live": False})["live"])
+            qos.QoSProfile.assert_called_with(depth=FILE_MAX_BLOCKS + 1, reliability=qos.ReliabilityPolicy.BEST_EFFORT)
             self.assertIs(node.Node.return_value.create_subscription.call_args.args[3], qos.QoSProfile.return_value)
 
     def test_canvas_playback_mode_is_per_instance_and_independent_of_topic(self):
@@ -502,6 +504,7 @@ class SpeakerTest(unittest.TestCase):
                     self.assertTrue(result["execution_uncertain"])
             from tts import NativeTtsCard
             speech = NativeTtsCard(card.volume.link, speaker=card, volume=card.volume)
+            self.assertIs(speech.volume, card.volume)
             for tool in (card, speech):
                 self.assertEqual(tool.dispatch("get_volume", {})["volume"], 100)
                 self.assertEqual(tool.dispatch("set_volume", {"volume": 100})["ret"], 1)
@@ -704,10 +707,13 @@ class SpeakerTest(unittest.TestCase):
         with patch.dict(os.environ, {"Q1_ROBOT_IP": "10.1.1.100", "Q1_SPEAKER_HOST": "",
                                      "Q1_PULSE_PLAYBACK_SINK": ""}):
             card = SpeakerCard(SimpleNamespace(), Mock(), {"host": "", "port": 6001, "timeout_s": 2})
-            with patch("sdk_network.wired_endpoint", return_value=("eno1", "10.1.1.99")):
+            addresses = {"eno1": ("10.1.1.99", "255.255.255.0")}
+            with patch("sdk_network.source_address", side_effect=["10.1.1.99", "10.1.1.100"]), \
+                    patch("sdk_network.interface_addresses", return_value=addresses), \
+                    patch("sdk_network.is_wired_port", return_value=True), patch("builtins.print") as log:
                 self.assertEqual(card._tcp_endpoint(), (("10.1.1.100", 6001), ("10.1.1.99", 0)))
-            with patch("sdk_network.wired_endpoint", return_value=None):
                 self.assertEqual(card._tcp_endpoint(), (("127.0.0.1", 6001), None))
+                log.assert_not_called()
             with patch("sdk_network.wired_endpoint", side_effect=RuntimeError("no wired route")), \
                     patch("speaker.socket.create_connection") as connect:
                 with self.assertRaisesRegex(OSError, "no wired route"):

@@ -398,12 +398,17 @@ class SpeakerCard:
         self.pulse_sink = (os.environ.get("Q1_PULSE_PLAYBACK_SINK") or config.get("pulse_sink") or "").strip()
         self.pulse_server = (os.environ.get("Q1_SPEAKER_PULSE_SERVER") or config.get("pulse_server")
                              or os.environ.get("PULSE_SERVER") or mic_server or "").strip()
-        self.volume = RobotVolume(link, VOLUME_REQUEST_TIMEOUT_S,
-                                  pulse_sink=self.pulse_sink, pulse_server=self.pulse_server)
+        self._volume = RobotVolume(link, VOLUME_REQUEST_TIMEOUT_S,
+                                   pulse_sink=self.pulse_sink, pulse_server=self.pulse_server)
         self.starting = None
         self.lock = Lock()
         self.node = self.stream = self.topic = None
         self.speech_traces = set()
+
+    @property
+    def volume(self) -> RobotVolume:
+        """Shared with native TTS so both cards serialize access to the same backend."""
+        return self._volume
 
     def pause_for_speech(self, trace):
         with self.lock:
@@ -471,7 +476,7 @@ class SpeakerCard:
         try:
             from sdk_network import wired_endpoint
 
-            wired = wired_endpoint(robot_ip)
+            wired = wired_endpoint(robot_ip, log_route=False)
         except (OSError, RuntimeError, ValueError) as exc:
             raise OSError(f"Q1 扬声器有线连接不可用：{exc}") from exc
         if wired:
@@ -537,8 +542,9 @@ class SpeakerCard:
             try:
                 self.node = Node("primebot_q1_speaker", context=self.ros.ctx_core,
                                  start_parameter_services=False)
-                # Both modes must receive a complete eight-chunk browser burst.
-                qos = QoSProfile(depth=LIVE_MAX_BLOCKS, reliability=ReliabilityPolicy.BEST_EFFORT)
+                # Allow one DDS message per queued block, including paced playback's EOF slot.
+                # Sources can batch blocks, so depth is a message limit, not a time guarantee.
+                qos = QoSProfile(depth=stream.blocks.maxsize, reliability=ReliabilityPolicy.BEST_EFFORT)
                 self.node.create_subscription(AudioChunk, topic, stream.offer, qos)
                 self.ros.executor_core.add_node(self.node)
                 self.topic = topic

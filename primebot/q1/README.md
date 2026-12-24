@@ -637,7 +637,11 @@ sentence ends, fails or is cancelled, playback resumes on fresh input unless
 `speaker.stop` was called. A rejected request releases its hold immediately.
 
 Each PCM message can contain up to 256 KiB. Larger messages count towards
-`invalid_chunks` and `dropped_input_samples`. The paced queue holds four seconds.
+`invalid_chunks` and `dropped_input_samples`. The paced queue holds up to 200 blocks
+of 20 ms each (four seconds) plus an end marker. The DDS subscription accepts
+201 pending messages in this mode. Send PCM at playback speed. One message
+can contain multiple blocks, and BEST_EFFORT delivery can lose messages
+before the driver sees them. The sample counters cover received PCM only.
 Speaker plays all sources at their original pace by default, regardless of
 the topic name. Microphones work without configuration. For lower latency
 under jitter, enable **实时播放** in the Speaker card settings for a microphone.
@@ -708,7 +712,8 @@ run `pactl unload-module <ID>` as the audio user.
 For board-local Pulse/PipeWire playback, run `pactl list short sinks` as the
 board's audio user to identify the speaker. Apply the optional
 [Pulse override](deploy/compose.pulse.yaml) to the host's existing Compose
-project. Set `Q1_PULSE_DIR` to the directory containing the audio user's
+project. Use the file from this repository for the host-side override.
+Set `Q1_PULSE_DIR` to the directory containing the audio user's
 `native` socket and `Q1_PULSE_PLAYBACK_SINK` to the selected sink name.
 Compose rejects the override if either value is empty or missing.
 The override mounts the socket directory and defaults `Q1_SPEAKER_PULSE_SERVER`
