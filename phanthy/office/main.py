@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Phanthy office-scene MCP driver: the front-desk visitor badge printer. No ROS: it only speaks SSH."""
+"""Phanthy office-scene MCP driver: front-desk visitor badge printer & remote PC screen casting."""
 
 import signal
 import threading
 from http.server import ThreadingHTTPServer
 
 from common import logsafe
-from common.vendor_runtime import DriverBundle, load_config, make_handler, start_registration
+from common.vendor_runtime import DriverBundle, load_config, start_registration
 from device import build_plugins
+from remote_screen import RemoteScreenPlugin
+from screen_http import make_office_handler
 
 DRIVER_ID = "phanthy-office-driver"
 
@@ -16,13 +18,35 @@ def main() -> None:
     logsafe.install()
     config = load_config(__file__)
     port = int(config["mcp_port"])
-    bundle = DriverBundle(build_plugins(config))
+    plugins = build_plugins(config)
+    bundle = DriverBundle(plugins)
+    screen_plugin = next(p for p in plugins if isinstance(p, RemoteScreenPlugin))
+    bundle.start_all()
     start_registration(port, config, DRIVER_ID)
-    server = ThreadingHTTPServer(("", port), make_handler(lambda: bundle, "phanthy-office", DRIVER_ID))
-    # shutdown() blocks until serve_forever returns, so not on the serving thread.
-    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
+    handler_cls = make_office_handler(
+        lambda: bundle,
+        lambda: screen_plugin,
+        "phanthy-office",
+        DRIVER_ID,
+    )
+    server = ThreadingHTTPServer(("", port), handler_cls)
+    stopping = threading.Event()
+
+    def _shutdown(*_):
+        if stopping.is_set():
+            return
+        stopping.set()
+        bundle.stop_all()
+        # shutdown() blocks until serve_forever returns, so not on the serving thread.
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
     print(f"[bundle] {DRIVER_ID} port={port}", flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        bundle.stop_all()
 
 
 if __name__ == "__main__":
