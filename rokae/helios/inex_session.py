@@ -38,6 +38,9 @@ def checked_result(method, response, *, require_motion_ack=True, require_boolean
         limit = result.get("max_waypoints")
         if type(limit) is not int or limit < 1:
             raise InexRpcError("Invalid iNex robot/plan_limits max_waypoints")
+    elif method == "robot/get_soft_limits":
+        # The deployed HMI returns the limit data without a motion status.
+        pass
     elif (require_motion_ack and method.startswith(("robot/", "plan/"))
           and not ({"status", "error_code"} & result.keys())):
         fields = ", ".join(sorted(result)[:12]) or "none"
@@ -54,6 +57,7 @@ class InexSocketSession:
     rpc_timeout = 3.0
     halt_timeout = None  # Teaching retains its normal RPC deadline.
     legacy_ack_methods = frozenset()
+    require_motion_ack = True
     require_boolean_ok = True
 
     def __init__(self, socket, part):
@@ -140,7 +144,8 @@ class InexSocketSession:
                     check_feedback()
             return checked_result(
                 method, self.pending[request_id],
-                require_motion_ack=method not in self.legacy_ack_methods,
+                require_motion_ack=(self.require_motion_ack
+                                     and method not in self.legacy_ack_methods),
                 require_boolean_ok=self.require_boolean_ok,
             )
         finally:

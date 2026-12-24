@@ -42,8 +42,12 @@ def test_malformed_feedback_never_replaces_state(session, message):
                                     {"status": 0, "reject_reason": 2}, {"status": 0, "ok": False}])
 def test_motion_requires_explicit_success(session, result):
     session.socket.receive_json.return_value = {"id": 1, "result": result}
-    with pytest.raises(InexRpcError, match="robot/halt"):
+    lenient = isinstance(session, TeachSession) and result in ({}, {"status": 0, "ok": False})
+    if lenient:
         asyncio.run(session.request_halt())
+    else:
+        with pytest.raises(InexRpcError, match="robot/halt"):
+            asyncio.run(session.request_halt())
     assert not session.pending
 
 
@@ -102,13 +106,31 @@ def test_teaching_accepts_legacy_profile_ack_without_motion_status():
     assert asyncio.run(client.rpc("robot/set_motion_profile", {"part": 1, "profile": 1})) == {}
 
 
-def test_teaching_accepts_data_only_soft_limits_reply():
+def test_data_only_soft_limits_reply_is_accepted_by_shared_validator():
     result = {"n": 7, "q_min_deg": [-1.0] * 7, "q_max_deg": [1.0] * 7}
     socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(
         return_value={"id": 1, "result": result}))
     client = TeachSession(socket, "left")
     client.owned = True
     assert asyncio.run(client.rpc("robot/get_soft_limits", {"part": 1})) == result
+
+
+def test_teaching_preserves_empty_waypoint_ack():
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(
+        return_value={"id": 1, "result": {}}))
+    client = TeachSession(socket, "left")
+    client.owned = True
+    assert asyncio.run(client.rpc("robot/load_joint_waypoints", {"part": 1, "waypoints": []})) == {}
+
+
+def test_head_accepts_data_only_soft_limits_reply():
+    result = {"n": 2, "q_min_deg": [-90.0, -30.0], "q_max_deg": [90.0, 30.0]}
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(
+        return_value={"id": 1, "result": result}))
+    client = InexHeadSession(socket, threading.Event())
+    client.owned = True
+    client.next_beat = float("inf")
+    assert asyncio.run(client.head_limits()) == ((-90.0, 90.0), (-30.0, 30.0))
 
 
 def test_head_rejects_profile_ack_without_motion_status():

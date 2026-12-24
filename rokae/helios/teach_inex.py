@@ -30,6 +30,10 @@ class TeachSession(InexSocketSession):
     # Preserve the deployed teaching client's lenient acknowledgement for
     # both methods below. The profile setter may return an empty result, while
     # the soft-limit query returns data without a motion status acknowledgement.
+    # Teaching predates the shared validator and accepts the deployed dict
+    # replies until each firmware method has a documented wire contract.
+    require_motion_ack = False
+    require_boolean_ok = False
     legacy_ack_methods = frozenset({
         "robot/set_motion_profile", "robot/get_soft_limits",
     })

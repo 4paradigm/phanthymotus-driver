@@ -261,7 +261,8 @@ class InexHeadSession(InexSocketSession):
         if not isinstance(reply, dict):
             raise RuntimeError("iNex 未返回有效的头部软限位")
         status, axes = reply.get("status"), reply.get("n")
-        if type(status) is not int or status != 0 or type(axes) is not int or axes != 2:
+        if ((status is not None and (type(status) is not int or status != 0))
+                or type(axes) is not int or axes != 2):
             raise RuntimeError("iNex 未返回有效的头部软限位")
         lower, upper = reply.get("q_min_deg"), reply.get("q_max_deg")
         if (not isinstance(lower, list) or not isinstance(upper, list)
