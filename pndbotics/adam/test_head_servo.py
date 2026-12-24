@@ -710,12 +710,24 @@ class HeadTests(unittest.TestCase):
             plugin.dispatch = Mock(return_value={"success": True})
             verbs = set(tool["inputSchema"]["properties"]["action"]["enum"])
             allowed = {"get_state", "list_actions", "info", "stop", "start"}
-            self.assertEqual(verbs - allowed, set(plugin.RL_MOTION_ACTIONS))
-            for action in verbs - allowed:
+            for action in (verbs - allowed) | {"new_motion_verb"}:
                 self.assertEqual(bundle.dispatch(name, {"action": action})["code"], "RESOURCE_BUSY")
             plugin.dispatch.assert_not_called()
             for action in verbs & allowed:
                 self.assertTrue(bundle.dispatch(name, {"action": action})["success"])
+
+    def test_rl_stops_do_not_change_lowcmd_ownership(self):
+        self.start()
+        grpc = Mock()
+        bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
+        bundle._tool_map = {"arm_control": self.arm, "loco": device.RlLocoPlugin({}, "", None, grpc),
+                            "motion": device.MotionPlugin({}, "", None, grpc)}
+        bundle.dispatch("loco", {"action": "stop"})
+        bundle.dispatch("motion", {"action": "stop"})
+        grpc.set_velocity.assert_called_once_with(0., 0., 0.)
+        grpc.set_motion.assert_called_once_with("STOP", "")
+        grpc.set_control_mode.assert_not_called()
+        self.assertIs(self.arm.target_provider, self.servo)
 
     def test_unknown_loco_verb_never_enters_walking_mode(self):
         grpc = Mock()
@@ -1113,15 +1125,43 @@ class HeadTests(unittest.TestCase):
         self.assertEqual("idle", self.servo.stop()["state"])
         self.assertEqual(result["writes"], self.pub.Write.call_count)
 
-    def test_monitor_warning_preserves_subscription_error(self):
+    def test_cleanup_warnings_preserve_confirmed_release(self):
         self.start()
         self.node.destroy_subscription.return_value = False
         self.state.set_servo_active.side_effect = RuntimeError("polling error")
         result = self.servo.stop()
         self.assertFalse(result["reserved"])
-        self.assertIn("subscription", result["error"])
+        self.assertEqual("idle", result["state"])
+        self.assertNotIn("error", result)
+        self.assertIn("subscription", result["cleanup_warning"])
         self.assertIn("polling error", result["cleanup_warning"])
         self.pub.Write.assert_not_called()
+
+    def test_subscription_exception_after_tracking_does_not_hide_release(self):
+        self.start()
+        self.send()
+        self.tick()
+        self.node.destroy_subscription.side_effect = RuntimeError("ROS teardown")
+        with patch.object(time, "sleep", side_effect=lambda _: self.tick()):
+            result = self.servo.stop()
+        self.assertEqual("idle", result["state"])
+        self.assertFalse(result["reserved"])
+        self.assertFalse(result["lowcmd_active"])
+        self.assertIn("ROS teardown", result["cleanup_warning"])
+        self.assertEqual(0., self.pub.Write.call_args.args[0].motor_cmd[16].kp)
+
+    def test_subscription_warning_does_not_mask_failed_detach(self):
+        self.start()
+        self.node.destroy_subscription.return_value = False
+        with patch.object(self.arm, "detach_target_provider", side_effect=RuntimeError("release error")):
+            result = self.servo.stop()
+        self.assertEqual("error", result["state"])
+        self.assertTrue(result["reserved"])
+        self.assertIn("release error", result["error"])
+        self.assertIn("subscription", result["cleanup_warning"])
+        self.assertTrue(self.estop.servo_active)
+        self.assertFalse(self.servo.stop()["reserved"])
+        self.node.destroy_subscription.assert_called_once()
 
     def test_motion_already_running_blocks_start(self):
         loco = device.RlLocoPlugin({}, "", None, Mock())

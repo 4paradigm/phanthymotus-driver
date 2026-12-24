@@ -1130,10 +1130,6 @@ class LocoPlugin:
     """High-level locomotion via the Adam RL gRPC service."""
 
     PREFIX = "loco"
-    # AdamDeviceBundle registers RlLocoPlugin. test_conflicting_motion_requests
-    # also constructs this legacy plugin to check the same LowCmd gate.
-    RL_MOTION_ACTIONS = ("set_mode", "move", "stand_motion", "stand_action",
-                         "stand_dynamic", "clear_error", "carry_box")
 
     def __init__(self, plugin_config: dict, namespace: str, executor,
                  grpc_client, **kwargs):
@@ -1150,7 +1146,8 @@ class LocoPlugin:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": [*self.RL_MOTION_ACTIONS, "stop", "get_state", "list_actions"],
+                        "enum": ["set_mode", "move", "stand_motion", "stand_action",
+                                 "stand_dynamic", "clear_error", "carry_box", "stop", "get_state", "list_actions"],
                     },
                     "mode": {
                         "type": "string",
@@ -1290,7 +1287,7 @@ class RlLocoPlugin:
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["move", "set_height", "stop"],
+                    "action": {"type": "string", "enum": [*self.RL_MOTION_ACTIONS, "stop"],
                                "oneOf": [
                                    {"const": "move", "title": "定时移动"},
                                    {"const": "set_height", "title": "设置机身高度"},
@@ -1508,8 +1505,6 @@ class _RlActionPlugin:
 
 
 class PosturePlugin(_RlActionPlugin):
-    RL_MOTION_ACTIONS = ("set_mode", "wait_mode")
-
     PREFIX = "posture"
 
     def get_tool(self):
@@ -1558,8 +1553,6 @@ class PosturePlugin(_RlActionPlugin):
 
 
 class MotionPlugin(_RlActionPlugin):
-    RL_MOTION_ACTIONS = ("play",)
-
     def get_tool(self):
         return {"name": "motion", "type": "actuator",
                 "description": "播放机器人端上半身动作文件；适用于挥手、招手等动作，不控制行走轨迹。",
@@ -1598,8 +1591,6 @@ class MotionPlugin(_RlActionPlugin):
 
 
 class TrackingMotionPlugin(_RlActionPlugin):
-    RL_MOTION_ACTIONS = ("play",)
-
     def get_tool(self):
         return {"name": "tracking_motion", "type": "actuator",
                 "description": "执行机器人端全身轨迹文件；可同时驱动躯干和腿部，执行前须确保周围空间安全。",
@@ -1627,8 +1618,6 @@ class TrackingMotionPlugin(_RlActionPlugin):
 
 
 class ControlModePlugin(_RlActionPlugin):
-    RL_MOTION_ACTIONS = ("set_rl", "set_traditional")
-
     def get_tool(self):
         return {"name": "control_mode", "type": "actuator",
                 "description": "Switch Adam between Traditional and RL control domains",
@@ -5484,7 +5473,10 @@ class AdamDeviceBundle:
         action = args.pop("action", tool_name)
         args["_tool_name"] = tool_name
         arm = self._tool_map.get("arm_control")
-        if arm is not None and action in getattr(type(plugin), "RL_MOTION_ACTIONS", ()):
+        # New RL verbs must take the same gate unless explicitly known to
+        # only query state, acknowledge startup or stop motion.
+        if (arm is not None and isinstance(plugin, (RlLocoPlugin, LocoPlugin, _RlActionPlugin))
+                and action not in ("start", "info", "get_state", "list_actions", "stop", "stop_move")):
             # Check and attach are ordered by target_lock. The RL lock alone
             # stays held during the RPC, so a competing reservation fails fast.
             with arm.rl_request_lock:

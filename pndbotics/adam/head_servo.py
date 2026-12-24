@@ -105,7 +105,7 @@ class HeadServoPlugin:
                     "action": {"type": "string", "enum": ["start", "stop", "pause", "resume", "info", "config"]},
                     "input_topic": {"type": "string"},
                 },
-                "x-resource": ["head", "adam_upper_body"], "x-is-dangerous": True,
+                "x-resource": ["head", "adam_upper_body", "base"], "x-is-dangerous": True,
                 "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                             "on_interrupt_all": {"action": "pause"}},
                 "x-action-params": {
@@ -520,26 +520,29 @@ class HeadServoPlugin:
                 # it pending only if that sample has not run yet.
                 self.brake = (True, True)
             arm.begin_release_locked(self, terminal_only=terminal_only)
-        cleanup_error = None
+        warnings = []
         if subscription is not None:
             try:
                 if self.node.destroy_subscription(subscription) is False:
-                    cleanup_error = "Failed to remove head_cmd subscription"
+                    warnings.append("Failed to remove head_cmd subscription")
             except Exception as exc:
-                cleanup_error = str(exc)
+                warnings.append(f"Failed to remove head_cmd subscription: {exc}")
         try:
             arm.detach_target_provider(self)
         except RuntimeError as exc:
             with arm.target_lock:
-                return {**self._info(), **error(str(exc))}
-        with arm.target_lock:
-            self.target = self.instance = None
-            self.fault = self.reason = ""
-            result = self._info()
-        try:
-            self._monitor(False)
-        except Exception as exc:
-            # The writer has already detached. Keep its confirmed release visible.
-            result["cleanup_warning"] = f"Failed to stop feedback monitoring: {exc}"
-            logging.getLogger(__name__).exception("head_servo feedback cleanup failed")
-        return {**result, **error(cleanup_error)} if cleanup_error else result
+                result = {**self._info(), **error(str(exc))}
+        else:
+            with arm.target_lock:
+                self.target = self.instance = None
+                self.fault = self.reason = ""
+                result = self._info()
+            try:
+                self._monitor(False)
+            except Exception as exc:
+                warnings.append(f"Failed to stop feedback monitoring: {exc}")
+        # Cleanup diagnostics must not change the writer's release verdict.
+        if warnings:
+            result["cleanup_warning"] = "; ".join(warnings)
+            logging.getLogger(__name__).warning("head_servo cleanup: %s", result["cleanup_warning"])
+        return result

@@ -103,11 +103,31 @@ class AdamStatePluginTests(unittest.TestCase):
 
 
 class AdamHeadServoTests(unittest.TestCase):
-    def test_bundled_card_is_discoverable_but_requires_explicit_consent(self):
+    def test_marketplace_matches_default_bundle(self):
         import yaml
 
         device = load_device()
         config = yaml.safe_load((DRIVER / "config.yaml").read_text())
+        manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text())
+        mic = mock.Mock(spec=["get_tool"])
+        mic.get_tool.return_value = {"name": "mic"}
+        with mock.patch.dict(sys.modules, {"adam_mic": types.SimpleNamespace(MicPlugin=lambda *_: mic)}), \
+             mock.patch.object(sys, "path", [str(DRIVER), *sys.path]), \
+             mock.patch.object(device, "Node"), \
+             mock.patch.object(device, "_StatePublisherNode", return_value=fake_state_node()), \
+             mock.patch.object(device, "_HandStatePublisherNode"), \
+             mock.patch.object(device, "HAS_ROS2", True):
+            bundle = device.AdamDeviceBundle(config, "adam", mock.Mock(), None)
+        self.assertCountEqual([card["name"] for card in manifest["cards"]], bundle._tool_map.keys())
+        self.assertNotIn("head_servo", bundle._tool_map)
+
+    def test_opt_in_registration_still_requires_explicit_consent(self):
+        import yaml
+
+        device = load_device()
+        config = yaml.safe_load((DRIVER / "config.yaml").read_text())
+        self.assertIs(config["plugins"]["head_servo"]["enabled"], False)
+        config["plugins"]["head_servo"]["enabled"] = True
         node = fake_state_node()
         for name, settings in config["plugins"].items():
             if name not in ("arm", "head_servo", "state", "leg_odometry"):
@@ -121,6 +141,7 @@ class AdamHeadServoTests(unittest.TestCase):
         servo = bundle._tool_map["head_servo"]
         self.assertEqual(servo.PREFIX, "head_servo")
         tool = servo.get_tool()
+        self.assertCountEqual(tool["inputSchema"]["x-resource"], ["head", "adam_upper_body", "base"])
         self.assertIs(tool["configSchema"]["properties"]["allow_full_body_hold"]["default"], False)
         self.assertEqual(tool["topic_in"][0]["format"], "control/head_velocity")
         result = bundle.dispatch("head_servo", {"action": "start", "input_topic": "/navi/head_cmd"})

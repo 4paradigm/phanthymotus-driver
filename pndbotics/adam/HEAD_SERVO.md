@@ -16,9 +16,13 @@ docker buildx build --platform linux/arm64 --load \
   -t pndbotics-adam:head-servo -f pndbotics/adam/Dockerfile "$ctx"
 ```
 
-按现有 Adam 部署流程使用该镜像，保留 [service.yml](deploy/service.yml) 的 ZED、pyzed、ROS 2 和 DDS 环境。不要同时启动两个 Adam 驱动。确认运行配置是 `variant: pro`，启用了 `camera`、`state`、`estop`、`arm` 和 `head_servo`。驱动和 ActuCore 需时间同步。
+按现有 Adam 部署流程使用该镜像，保留 [service.yml](deploy/service.yml) 的 ZED、pyzed、ROS 2 和 DDS 环境。不要同时启动两个 Adam 驱动。确认运行配置为 `variant: pro`，已启用 `camera`、`state`、`estop` 和 `arm`。
 
-`plugins.head_servo.enabled: true` 和手动头部卡片一样，控制驱动启动时是否注册卡片。设为 `false` 或沿用缺少此项的旧挂载配置时，画布无法发现或配置它。默认注册便于连线，启动驱动时不订阅速度也不接管。每个画布实例的 `allow_full_body_hold` 默认为 `false`，授权和启动须带相同的非空 `instance_id`，由画布随请求传入。未授权的 `start` 不预留资源。
+**头部跟随默认关闭。** Navi 的 300 ms 观测时限从收到检测结果开始计算，无法限制图像采集至检测完成的延迟。仅在静止目标、画面无人等现场条件满足时，在驱动配置文件（镜像内默认 `/work/config.yaml`，设置了 `CONFIG_PATH` 时以该路径为准）中将 `plugins.head_servo.enabled` 设为 `true`，重启驱动后再连接画布。配置为 `false` 或缺少此项时不注册卡片。升级镜像不会覆盖挂载配置中已有的 `true`。
+
+注册卡片不会订阅速度或接管。每个画布实例的 `allow_full_body_hold` 默认为 `false`，授权和启动须带相同的非空 `instance_id`，由画布随请求传入。未授权的 `start` 不预留资源。
+
+驱动和 ActuCore 需同步时钟。`stamp_ms` 或 `obs_stamp_ms` 领先驱动当前时间超过 50 ms 时，驱动拒收该帧。反方向的时差会消耗指令 TTL 和观测时限，早于本次启动或恢复时间的指令也会被拒收。
 
 ## 连线和首次验证
 
@@ -47,7 +51,7 @@ docker buildx build --platform linux/arm64 --load \
 
 - `info.state=starting` 表示已预留 LowCmd，正在检查启动条件。启动时的 gRPC 查询在写线程锁和生命周期锁之外执行。等待查询期间，`stop`、撤销授权或暂停会取消本次启动。已取消的启动不能重新订阅或拆除新会话。RL 状态查询按请求开始时间保留最近的明确证据。取消并成功释放后可重新 `start`。若启动失败且 `reserved=true`，继续监测反馈和供电，排查后重试 `stop`。
 - 启动时检查未完成的行走和 RL 反馈，冲突时返回 `RESOURCE_BUSY`。接管、运行、故障恢复及释放只查缓存，检测到冲突会抑制写入。已接管时继续预留写入器，详见下文的恢复条件。
-- 预留期间拒绝行走、机身高度调整和动作播放，仍允许查询和停止。驱动未注册的 `posture`、`control_mode` 若接入同一分发入口，切换状态和控制域也受互斥保护。`posture.wait_mode` 会先下发状态切换，同样受限。
+- 预留期间拒绝行走、机身高度调整和动作播放，仍允许查询和停止。`loco.stop` 只下发零速度，`motion.stop` 只下发 STOP，两者都不释放头部卡预留的写入器。驱动未注册的 `posture`、`control_mode` 若接入同一分发入口，切换状态和控制域也受互斥保护。`posture.wait_mode` 会先下发状态切换，同样受限。
 - 接收 `std_msgs/String` 中的 `motus.control/1`、`twist` 六维速度。前四项必须为零。按 [Adam Pro 关节顺序](https://wiki.pndbotics.com/robot/body_joint_motor/)，`wy` 对应索引 16 的 `neckPitch`，`wz` 对应索引 15 的 `neckYaw`。Navi 约定俯仰向下为正、偏航向左为正。下文列出历史指令和编码器符号对照，新版仍需用同步画面确认物理方向。
 - 共用 `arm_control` 的 50 Hz 写线程、PD 参数和 0.5 rad/s 速度上限。每帧速度变化最多 0.1 rad/s，显式零速立即生效。首版主动跟随范围为 **Pitch ±45°、Yaw ±55°**。[产品手册](https://wiki.pndbotics.com/robot/humanoid_robot/) 给出的两轴范围均为 ±60°，此前 Adam Pro 仿真模型的俯仰范围约为 ±50°（±0.873 rad）。每轴按较小的范围预留 5°。实测角越界检查和手动 `head_control` 仍沿用 ±60°。接管时若已超出主动范围但仍在实测允许范围内，仅允许向内转动，避免跳到边界。
 - 目标最多继续超前实测角 5°，约合上限速度下 175 ms 的运动量。超过两倍超前量的偏差会报错。无需在中间点逐一到位。
@@ -56,7 +60,7 @@ docker buildx build --platform linux/arm64 --load \
 - 每次启动都等待本轮开始的首次 PAC 轮询返回。`pac_pending=true` 时不复用上轮的正常供电结论。此时收到的速度会清零，即使下一拍前轮询已完成，也不会重放早到的命令。正常反馈就绪后需新的有效非零指令，无需 `resume`。首次轮询已返回但信号不完整、急停触发或读数过期时仍会阻止接管，接管后不适用启动等待。
 - 接管前若 DDS 尚未发现接收端，丢弃本次速度并清零限速基准。`info` 显示等待接收端及新指令，匹配成功后仍需新帧才会接管，无需 `resume`。
 - 接管后 DDS 失配、LowState 的 tick 超过 150 ms 没有变化、实测角越界、急停触发或状态未知、写入失败等会暂停并抑制后续写入。急停卡默认每秒轮询 PAC 两次，通用缓存默认 5 秒过期。头部控制按轮询开始时间另查 `estop_age_ms`，包括等待设备响应的时间。超过 1000 ms（默认两个轮询周期）即暂停，避免长时间阻塞后继续使用旧的供电状态。12 月 24 日正常路径未触及该上限，超时处理仅在离线测试中验证。软件暂停不能代替实体急停。检查 `fault` 和 `reason`，确认现场状态恢复且整机静止后使用 `resume`。收到新非零帧才会从最新全身实测值重新接管。
-- 画布同时停卡时，`arm_control.stop` 和 `arm_control.get_state` 的 `idle` 仅表示手动手臂卡空闲。若返回 `lowcmd_reserved=true` 和 `lowcmd_owner=head_servo`，共享写入器仍由头部卡预留。交权结果以 `head_servo.stop` 和后续状态为准。
+- 画布同时停卡时，`arm_control.stop` 和 `arm_control.get_state` 的 `idle` 仅表示手动手臂卡空闲。若返回 `lowcmd_reserved=true` 和 `lowcmd_owner=head_servo`，共享写入器仍由头部卡预留。交权结果以 `head_servo.stop` 和后续状态为准。若 `stop` 返回 `idle`、`reserved=false` 和 `cleanup_warning`，写入器已交权，但需排查订阅或反馈监测清理异常。若同时返回交权错误和清理警告，以交权错误为准。
 - `stop` 先作废订阅，正常情况下沿用 1.5 秒上身 Kp 衰减，末帧保留原有腿部增益和阻尼。写入失败时资源仍预留，`info` 显示 `releasing`。恢复通信并确认整机静止后重试 `stop`。中断后使用新反馈发送末帧，避免重放旧目标。不要另开写入器抢占。
 - `stats` 统计当前接收会话的协议处理，`writes` 统计本次启动以来 DDS 写入成功的帧数，`actual_deg` 来自有效的实测反馈。写入成功与 `idle` 均不能证明实体到位或其他控制器已经接手。
 
@@ -215,9 +219,13 @@ docker buildx build --platform linux/arm64 --load \
 
 按出站时刻对齐，回放与真机出站目标的平均绝对差为 Yaw 0.145°、Pitch 0.070°。新旧代码对照无法还原真机线程调度或验证故障时的物理响应。
 
+### 2026-12-24 15:13 正常停止回归
+
+[Adam Pro 实测记录](https://github.com/4paradigm/phanthymotus-driver/pull/1001#issuecomment-8024718729) 对应 `3c26e7e2`。接管、双轴对准、零速保持和正常停止期间共记录 2,127 帧连续 LowCmd，上身 Kp 在 1.492 秒内降至零，最终 `idle`、`reserved=false`、`lowcmd_active=false`。本次未触发故障，也未验证后续默认关闭和订阅清理回执改动。
+
 ### 合并前待确认的异常路径
 
-按[本轮评审意见](https://github.com/4paradigm/phanthymotus-driver/pull/1001#issuecomment-8021230509)，合并前需补充以下异常路径的实机证据，或由维护者明确可接受的验证范围及剩余风险。正常跟随与暂停恢复不能覆盖这些情形。
+按[评审意见](https://github.com/4paradigm/phanthymotus-driver/pull/1001#issuecomment-8025214177)，合并前需补充以下异常路径的实机证据，或由维护者明确可接受的验证范围及剩余风险。正常跟随与暂停恢复不能覆盖这些情形。
 
 - 首次 PAC 等待中丢弃早到非零指令、RL/FSM 冲突时拒绝接管、故障后 `resume` 重新采样以及故障后末帧交权，目前仅有离线测试。
 - [厂商手臂例程](https://wiki.pndbotics.com/robot/arm_control/) 中手臂 Kp 约 1.5 秒降至零后仍持续发帧。该例程未说明断流后的控制器行为，也未保证单帧就能使颈部卸力。需确认停发前后的控制器状态、颈部实测角和速度，以及故障恢复与末帧交权时的实际响应。
@@ -231,7 +239,7 @@ docker buildx build --platform linux/arm64 --load \
 
 ## 离线回归
 
-在驱动仓库根目录运行。测试使用本地模拟输入和写入器，无需 ROS 2、机器人或厂商 SDK。`tests/test_adam_driver.py` 检查默认注册、共享 StatePlugin 反馈、协议和未授权启动。完整运动逻辑另由驱动目录的测试覆盖，生产镜像不包含测试文件。
+在驱动仓库根目录运行。测试使用本地模拟输入和写入器，无需 ROS 2、机器人或厂商 SDK。`tests/test_adam_driver.py` 检查默认卡片清单与实际注册结果一致、头部跟随默认关闭、显式启用后的共享 StatePlugin 反馈、协议和未授权启动。完整运动逻辑另由驱动目录的测试覆盖，生产镜像不包含测试文件。
 
 ```bash
 python3 -B -m pytest -q pndbotics/adam/test_head_servo.py
