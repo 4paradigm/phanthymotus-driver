@@ -44,3 +44,9 @@ plugins:
     enabled: true
   ext_camera:
     enabled: true
+    # RealSense 相对机身中心（base_link，躯干中心）的安装位置，用于给 navi 发
+    # 动态 body_mount（地面投影外参），让它按高度滤掉地面。必须在这台狗上实测：
+    #   forward_m 向前、left_m 向左、up_m 向上（米，量到镜头），pitch_down_deg 向下俯角（度），
+    #   measured_on 实测日期。未实测时保持 null：不声明 body_mount，navi 退回 2D 模式。
+    # 在本机确认机身倾斜时地面仍投影到约 0 m 之前，导航部署保持 null。
+    realsense_mount: null
