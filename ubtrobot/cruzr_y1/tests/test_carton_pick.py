@@ -78,6 +78,70 @@ class CartonPickTests(unittest.TestCase):
                 self.assertEqual([], base.moves)
                 self.assertEqual(0, arm.moves)
 
+    def test_the_torso_is_found_before_it_has_ever_moved(self):
+        # On the robot, the lift card tells the position of the torso as a
+        # record about the joint until the torso has moved once, and as one
+        # number after that. The first attempt to align on the robot stopped
+        # at once with the torso not found, for reading the record as a number.
+        plugin, world, base, arm, lift, worker = build()
+        self.assertIsInstance(lift.dispatch('info', {})['position'], dict)
+        self.assertEqual(0.0, plugin._lift_now())
+        result = self.run_action(plugin, 'align')
+        self.assertEqual('completed', result['status'], result)
+        lift.calls.append(-0.3)
+        world.lift = -0.3
+        self.assertEqual(-0.3, plugin._lift_now())
+
+    def test_the_box_is_found_though_the_detector_misses_it_in_most_frames(self):
+        # On the robot the detector left the box out of three frames in four.
+        # Looking at the newest frame alone, the card found no box and would
+        # not move. It now waits for a frame that shows the box, and looks
+        # back through the last few seconds, so it still aligns.
+        plugin, world, base, arm, lift, worker = build()
+        plugin.vision.misses = 0.75
+        result = self.run_action(plugin, 'align')
+        self.assertEqual(('completed', 'aligned'), (result['status'], result['result']['result']), result)
+        self.assertAlmostEqual(0.55, world.near_face(), delta=0.04)
+        self.assertAlmostEqual(0.0, world.base[1], delta=0.03)
+
+    def test_no_box_at_all_still_means_no_box(self):
+        # Looking back is for a box the detector misses now and then. A box
+        # in no frame at all is no box, and the robot keeps still.
+        plugin, world, base, arm, lift, worker = build()
+        plugin.vision.latest = lambda after=None, timeout_s=5.0: {'timestamp': time.time(), 'objects': []}
+        plugin.vision.recent = lambda after=None, within_s=0.0: [{'timestamp': time.time(), 'objects': []}]
+        result = self.run_action(plugin, 'align')
+        self.assertEqual(('error', 'no_box'), (result['status'], result['result']['error']))
+        self.assertEqual([], base.moves)
+
+    def test_a_box_in_an_old_frame_does_not_stand_in_for_a_stale_picture(self):
+        # The camera or the detector may have stopped. A box in a frame from
+        # before then says nothing about where the box is now.
+        plugin, world, base, arm, lift, worker = build()
+        with_box = world.frame()
+        with_box['timestamp'] = time.time() - 10
+        plugin.vision.latest = lambda after=None, timeout_s=5.0: with_box
+        plugin.vision.recent = lambda after=None, within_s=0.0: [with_box]
+        result = self.run_action(plugin, 'align')
+        self.assertEqual(('error', 'vision_frame_stale'), (result['status'], result['result']['error']))
+        self.assertEqual([], base.moves)
+
+    def test_a_person_in_the_newest_frame_stops_the_base_though_an_older_frame_shows_none(self):
+        # Looking back is for the box only. Whether someone stands in front of
+        # the robot is read from the newest frame, and from nothing else.
+        # Here the detector misses the box in the newest frame, which has a
+        # person in it instead: the box is found in an earlier frame, and the
+        # person in the newest one still stops the robot.
+        plugin, world, base, arm, lift, worker = build()
+        person = {'name': 'person', 'confidence': 0.9, 'bbox': [200, 100, 300, 400]}
+        real_latest = plugin.vision.latest
+        def newest_with_a_person(after=None, timeout_s=5.0):
+            return {**real_latest(after, timeout_s), 'objects': [person]}
+        plugin.vision.latest = newest_with_a_person
+        result = self.run_action(plugin, 'align')
+        self.assertEqual(('error', 'person_in_path'), (result['status'], result['result']['error']))
+        self.assertEqual([], base.moves)
+
     def test_a_stale_frame_stops_everything(self):
         plugin, world, base, arm, lift, worker = build()
         stale = world.frame()

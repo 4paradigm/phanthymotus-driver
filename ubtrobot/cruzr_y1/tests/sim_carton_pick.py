@@ -103,14 +103,46 @@ class World:
 
 
 class SimVision:
-    def __init__(self, world):
+    """What the detector gives, as the card's own Vision keeps it: a few seconds of frames.
+
+    `misses` makes the detector leave the box out of that share of its frames,
+    as it does on the robot when the light is poor. The frames are still
+    published, only without the box in them.
+    """
+
+    def __init__(self, world, misses=0.0):
         self.world = world
+        self.misses = misses
+        self.frames = []
+        self.count = 0
+
+    def _publish(self):
+        frame = self.world.frame()
+        self.count += 1
+        if self.misses and (self.count % 100) < self.misses * 100:
+            frame = {**frame, 'objects': []}
+        # The detector on the robot gives about four frames a second. The
+        # simulation runs far faster than that, so time is moved on to its
+        # pace: otherwise the card would have a frame or two to look back
+        # through, where on the robot it has a dozen.
+        stamp = time.time() + self.count * 0.25
+        frame['timestamp'] = stamp
+        self.frames.append(frame)
+        self.frames = [kept for kept in self.frames if stamp - kept['timestamp'] <= 3.0]
+        return frame
 
     def latest(self, after=None, timeout_s=5.0):
-        frame = self.world.frame()
-        if after is not None and frame['timestamp'] <= after:
-            return None
-        return frame
+        for _ in range(16):
+            frame = self._publish()
+            if after is None or frame['timestamp'] > after:
+                return frame
+        return None
+
+    def recent(self, after=None, within_s=0.0):
+        frames = [frame for frame in self.frames if after is None or frame['timestamp'] > after]
+        if not frames:
+            return []
+        return [frame for frame in frames if frames[-1]['timestamp'] - frame['timestamp'] <= within_s]
 
 
 class SimBase:
@@ -203,7 +235,14 @@ class SimLift:
 
     def dispatch(self, action, args):
         if action == 'info':
-            return {'state': 'idle', 'position': self.world.lift}
+            # As the real lift card tells it: a record about the joint until
+            # the torso has moved, and one number after that.
+            if self.calls:
+                position = self.world.lift
+            else:
+                position = {'joint_id': 'prismatic_joint', 'native_joint_id': 'joint-torso-lift', 'units': 'm',
+                            'position': self.world.lift, 'within_limits': True}
+            return {'state': 'idle', 'position': position}
         if action == 'set_position':
             self.calls.append(args['position_m'])
             # A box only comes up with the clamp if the hooks are really on its

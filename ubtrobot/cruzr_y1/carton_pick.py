@@ -65,6 +65,13 @@ WRIST_TOLERANCE_M = 0.005
 # be driven into the floor or into the box: this far forward, at most.
 TUCKED_WRIST_X_M = 0.35
 DEFAULT_MAX_FRAME_AGE_S = 1.5
+# How long the card looks back for the box when the newest frame does not
+# show it. The detector finds a box in some frames and not in others, so
+# one frame without it is not the box being gone; a frame older than this
+# is not used, for the robot may have moved since.
+KEEP_FRAMES_S = 3.0
+# How long the card waits for a frame that shows the box when none has yet.
+WAIT_FOR_BOX_S = 2.0
 DEFAULT_MAX_RUN_S = 600
 
 
@@ -94,11 +101,11 @@ class VopClient:
 
 
 class Vision:
-    """Latest vop frame on the robot's core DDS domain."""
+    """The vop frames on the robot's core DDS domain, newest last."""
 
     def __init__(self, namespace, ros2, topic):
         self.lock = threading.Lock()
-        self.frame = None
+        self.frames = []
         self.topic = topic
         self.ros2 = ros2
         self.node = None
@@ -116,19 +123,31 @@ class Vision:
         except ValueError:
             return
         with self.lock:
-            self.frame = frame
+            self.frames.append(frame)
+            # A few seconds' worth, for the detector misses a box in some
+            # frames and finds it in others.
+            self.frames = [kept for kept in self.frames if frame.get('timestamp', 0) - kept.get('timestamp', 0) <= KEEP_FRAMES_S]
 
     def latest(self, after=None, timeout_s=5.0):
         """The newest frame newer than `after`, or None."""
         deadline = time.monotonic() + timeout_s
         while True:
             with self.lock:
-                frame = self.frame
-            if frame is not None and (after is None or frame.get('timestamp', 0) > after):
-                return frame
+                frames = [frame for frame in self.frames if after is None or frame.get('timestamp', 0) > after]
+            if frames:
+                return frames[-1]
             if time.monotonic() >= deadline:
                 return None
             time.sleep(0.05)
+
+    def recent(self, after=None, within_s=0.0):
+        """The frames newer than `after` and at most `within_s` older than the newest of them."""
+        with self.lock:
+            frames = [frame for frame in self.frames if after is None or frame.get('timestamp', 0) > after]
+        if not frames:
+            return []
+        newest = frames[-1].get('timestamp', 0)
+        return [frame for frame in frames if newest - frame.get('timestamp', 0) <= within_s]
 
     def close(self):
         if self.node is not None:
@@ -302,7 +321,9 @@ class CartonPickPlugin:
     def _frame(self, after=None):
         """A frame younger than `max_frame_age_s`, otherwise the camera or the detector is stale."""
         self._check(self.vision is not None, 'vision_closed')
-        frame = self.vision.latest(after=after)
+        return self._fresh(self.vision.latest(after=after))
+
+    def _fresh(self, frame):
         self._check(frame is not None, 'no_vision_frame')
         try:
             age = time.time() - float(frame.get('timestamp'))
@@ -398,10 +419,21 @@ class CartonPickPlugin:
         except Exception:
             pass
 
+    def _lift_now(self):
+        """Where the torso is, in metres.
+
+        The lift card tells its position as one number once it has moved,
+        and, before that, as a record about the joint with the number in it.
+        """
+        position = self.lift.dispatch('info', {}).get('position')
+        if isinstance(position, dict):
+            position = position.get('position')
+        self._check(isinstance(position, (int, float)) and not isinstance(position, bool), 'lift_position_unavailable')
+        return float(position)
+
     def _wrists_now(self):
         """Where both wrists are, from the joints the arms report now."""
-        lift = self.lift.dispatch('info', {}).get('position')
-        self._check(isinstance(lift, (int, float)), 'lift_position_unavailable')
+        lift = self._lift_now()
         left_now, right_now = self._current_deg()
         left = self.left_model.position(
             symmetric_deg_to_left_raw([left_now[field] for field in ARM_JOINT_FIELDS]), lift)
@@ -467,8 +499,42 @@ class CartonPickPlugin:
             raise
         raise RuntimeError('lift_timeout')
 
+    def _see_box(self, after=None):
+        """The box as the detector shows it, waiting a moment and looking back if the newest frame does not show it.
+
+        The detector finds a box in some frames and not in others, so one
+        frame without it is not the box being gone. The newest frame is
+        looked at first, and it alone decides whether the picture is fresh.
+        When it has no box, the card waits for more frames, a couple of
+        seconds at most, and looks through each of them and through the
+        frames of the last few seconds; the box that fills the most of the
+        picture is taken. Only when no frame of that while shows a box is
+        there no box.
+        """
+        newest = self._frame(after=after)
+        box = self._box(newest)
+        if box is not None:
+            return box
+        deadline = time.monotonic() + WAIT_FOR_BOX_S
+        while True:
+            for frame in reversed(self.vision.recent(after=after, within_s=KEEP_FRAMES_S)):
+                box = self._box(frame)
+                if box is not None:
+                    self._log('box_seen_in_an_earlier_frame', age_s=round(newest['timestamp'] - frame['timestamp'], 2))
+                    return box
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            newer = self.vision.latest(after=newest.get('timestamp'), timeout_s=remaining)
+            if newer is None:
+                return None
+            newest = self._fresh(newer)
+            box = self._box(newest)
+            if box is not None:
+                return box
+
     def _measure(self):
-        box = self._box(self._frame())
+        box = self._see_box()
         self._check(box is not None, 'no_box')
         self.last_box = box
         measured = self.eye.measure_box(box['bbox'], self.box_depth_m)
@@ -558,8 +624,7 @@ class CartonPickPlugin:
     def _wrist_x(self):
         """How far forward the wrists are, from the joints the arms are in now."""
         left_now, right_now = self._current_deg()
-        lift = self.lift.dispatch('info', {}).get('position')
-        self._check(isinstance(lift, (int, float)), 'lift_position_unavailable')
+        lift = self._lift_now()
         left = self.left_model.position(symmetric_deg_to_left_raw([left_now[field] for field in ARM_JOINT_FIELDS]), lift)
         right = self.right_model.position(
             symmetric_deg_to_right_raw([right_now[field] for field in ARM_JOINT_FIELDS], self.signs), lift)
@@ -592,9 +657,7 @@ class CartonPickPlugin:
                     'robot_dimensions_not_measured')
         self._check(self.camera_trusted, 'camera_pose_not_checked')
         self.deadline = time.monotonic() + self.max_run_s
-        position = self.lift.dispatch('info', {}).get('position')
-        self._check(isinstance(position, (int, float)), 'lift_position_unavailable')
-        self.initial_lift = position
+        self.initial_lift = self._lift_now()
         started = self.arm.dispatch('start', {})
         self._check(started.get('state') == 'ready', str(started.get('error')))
         self._check(not self.arm.dispatch('action_status', {}).get('action_id'), 'arm_action_active')
