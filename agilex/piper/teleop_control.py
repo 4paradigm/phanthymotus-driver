@@ -1,24 +1,25 @@
-"""PiPER Cartesian gamepad teleoperation (PR #937 aligned, dry-run + guarded CAN runtime).
+"""PiPER Cartesian gamepad teleoperation (PR #937 aligned, guarded CAN runtime).
 
-Defaults to dry-run preview without opening CAN or sending motion commands.
-Explicit `arm` shares the single PiperRuntime CAN handle, operation mutex,
-motion permission gate, measured feedback freshness checks, and measured hold.
+`start` binds the gamepad topic for input monitoring only (never opens CAN or
+runs virtual simulation). Explicit `arm` shares the single PiperRuntime CAN
+handle, operation mutex, motion permission gate, measured feedback freshness
+checks, and measured hold.
 """
 from collections import deque
 import json
 import math
 import os
-from pathlib import Path
-import socket
 import threading
 import time
 from time import monotonic_ns
 
 import numpy as np
 
+from agilex.piper.intent_motion import fresh
+from agilex.piper.monitor import fresh_gripper
 from agilex.piper.teleop_kinematics import (
-    CROSS_TRACK_M, TIP_OFFSET_Z_M, WORKSPACE_GUARDS, _PiperKinematics, _mat_to_rpy_deg,
-    _soft_bounds_rad, path_reference, workspace_margins, workspace_violation,
+    TIP_OFFSET_Z_M, WORKSPACE_GUARDS, _PiperKinematics, _mat_to_rpy_deg,
+    _soft_bounds_rad, follows_pivot, line_origin, path_reference, workspace_margins, workspace_violation,
 )
 from common import teleop_contract as contract
 from common.vendor_runtime import action_schema, tool
@@ -59,17 +60,45 @@ DUAL_SETTLE_TIMEOUT_S = 3.0
 DEFAULT_GRIPPER_TORQUE_NM = 0.5
 RECENT_EVENTS_MAXLEN = 30
 
-DEFAULT_WORK_POSE_DEG = (0.0, 80.0, -75.0, 0.0, 40.0, 0.0)
 FATAL_INPUT_STATES = frozenset(('ps_stop', 'disconnected', 'invalid_input', 'out_of_order', 'source_changed'))
+ALLOWED_TELEOP_KEYS = frozenset({
+    'enabled', 'mode', 'arms', 'deadman_side', 'tip_offset_z_m',
+    'linear_speed_m_s', 'angular_speed_rad_s', 'boost_linear_m_s', 'boost_angular_rad_s',
+    'max_linear_accel_m_s2', 'max_angular_accel_rad_s2', 'hardware_rate_hz', 'speed_percent',
+    'max_hardware_step_deg', 'max_lead_deg', 'max_tracking_error_deg',
+    'hardware_gripper_enabled', 'gripper_torque_nm', 'invert_x', 'invert_y',
+    'workspace', 'joint_margin_deg',
+})
 
 
-def _clock_id():
-    if hasattr(contract, 'host_clock_id'):
-        return contract.host_clock_id()
-    try:
-        return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-    except OSError:
-        return 'host-' + socket.gethostname()
+def _sanitize_log_text(value, *, limit=200):
+    cleaned = []
+    for ch in str(value):
+        if ch in '\r\n\t':
+            cleaned.append(' ')
+        elif ch.isprintable():
+            cleaned.append(ch)
+        else:
+            cleaned.append(f'\\x{ord(ch):02x}' if ord(ch) <= 0xff else f'\\u{ord(ch):04x}')
+    return ''.join(cleaned).strip()[:limit]
+
+
+def _reject_json_constant(token):
+    raise ValueError('invalid_json')
+
+
+def _validate_pair(value, name, *, low_min=None, high_max=None):
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError(f'{name} must be a 2-element sequence')
+    low, high = value
+    if any(type(v) is bool or not isinstance(v, (int, float)) or not math.isfinite(v) for v in (low, high)):
+        raise ValueError(f'{name} entries must be finite numbers')
+    low, high = float(low), float(high)
+    if not low < high:
+        raise ValueError(f'{name} requires low < high')
+    if (low_min is not None and low < low_min) or (high_max is not None and high > high_max):
+        raise ValueError(f'{name} must be within [{low_min}, {high_max}]')
+    return [low, high]
 
 
 def _req_text(value, name, *, maximum=256):
@@ -242,28 +271,35 @@ def teleop_side(cfg):
 
 
 class TeleopControl:
-    def __init__(self, ros2, config, runtime=None, *, preview_base_top_m=None, lock=None, peer=None):
+    def __init__(self, ros2, config, runtime=None, *, lock=None, peer=None):
         self.ros = ros2
         self.runtime = runtime
         self.peer = peer
-        self.settled = False
-        # Lock hierarchy: _hw_lifecycle -> _preview_lock -> lock.
+        self._armed_at_ns = 0
+        # Lock hierarchy: _hw_lifecycle -> lock.
         self.lock = threading.RLock() if lock is None else lock
-        self._preview_lock = threading.Lock()
-        self._preview_queue = deque(maxlen=256)
-        self._preview_gen = 0
-        self._preview_wake = threading.Event()
-        self._preview_stop = threading.Event()
-        self._preview_thread = None
         self._hw_lifecycle = threading.RLock()
         self._hw_cancel = threading.Event()
+        self._teaching_exit_done = threading.Event()
+        self._teaching_exit_done.set()
+        self._teaching_exit_thread = None
         self._hw_thread = None
-        self.clock = _clock_id()
-        self.bounds = config.get('joint_limits_deg')
-        self.grip = config.get('gripper_limits_mm', [0, 70])
+        self.clock = contract.host_clock_id()
+        raw_bounds = config.get('joint_limits_deg')
+        if raw_bounds is not None:
+            if not isinstance(raw_bounds, (list, tuple)) or len(raw_bounds) != 6:
+                raise ValueError('joint_limits_deg must be a 6-element sequence of [low, high] pairs')
+            self.bounds = [_validate_pair(pair, f'joint_limits_deg[{i}]') for i, pair in enumerate(raw_bounds)]
+        else:
+            self.bounds = None
+        self.grip = _validate_pair(config.get('gripper_limits_mm', [0, 70]), 'gripper_limits_mm',
+                                   low_min=0.0, high_max=200.0)
         cfg = config.get('teleop_control') or {}
         if not isinstance(cfg, dict):
             raise ValueError('teleop_control config must be a mapping')
+        unknown_cfg = sorted(set(cfg) - ALLOWED_TELEOP_KEYS)
+        if unknown_cfg:
+            raise ValueError(f'Unknown teleop_control setting(s): {unknown_cfg}')
         self.deadman_side = teleop_side(cfg)
         self.can_interface = config.get('can_interface', 'can0')
         self.tip_offset_z_m = _cfg_num(cfg, 'tip_offset_z_m', TIP_OFFSET_Z_M, 0.0, 0.30)
@@ -279,15 +315,10 @@ class TeleopControl:
         self.max_lead_deg = _cfg_num(cfg, 'max_lead_deg', DEFAULT_MAX_LEAD_DEG, 0.2, 5.0)
         self.max_tracking_err_deg = _cfg_num(cfg, 'max_tracking_error_deg', DEFAULT_MAX_TRACKING_ERR_DEG, 0.5, 20.0)
         self._default_hw_gripper = _cfg_bool(cfg, 'hardware_gripper_enabled', False)
-        self.hardware_gripper_enabled = self._default_hw_gripper
         self.gripper_torque_nm = _cfg_num(cfg, 'gripper_torque_nm', DEFAULT_GRIPPER_TORQUE_NM, 0.05, 1.0)
         # Three-level viewpoint inheritance: YAML default -> start() viewpoint -> per-session arm() override.
         self._default_invert_x = _cfg_bool(cfg, 'invert_x', False)
         self._default_invert_y = _cfg_bool(cfg, 'invert_y', False)
-        self._start_invert_x = self._default_invert_x
-        self._start_invert_y = self._default_invert_y
-        self.invert_x = self._default_invert_x
-        self.invert_y = self._default_invert_y
         ws = cfg.get('workspace', {})
         if not isinstance(ws, dict):
             raise ValueError('teleop_control.workspace must be a mapping')
@@ -302,27 +333,12 @@ class TeleopControl:
         if 'base_top_m' in ws and ws['base_top_m'] is not None:
             base_top_m = _cfg_num(ws, 'base_top_m', None, self.z_min_m + 1e-3, 0.5)
             self.workspace['base_top_m'] = base_top_m
-        # Simulator-only unbounded-reach preview; deployment YAML base_top_m keeps r_max_m active.
-        if preview_base_top_m is not None:
-            if runtime is not None:
-                raise ValueError('Preview workspace requires a simulator without a hardware runtime')
-            if 'base_top_m' in self.workspace:
-                raise ValueError('Specify base_top_m either in workspace or preview_base_top_m, not both')
-            if not math.isfinite(preview_base_top_m) or preview_base_top_m <= self.z_min_m:
-                raise ValueError('Preview base top must be above the floor')
-            self.workspace.update(base_top_m=preview_base_top_m, r_max_m=None)
         if 'joint_margin_deg' in ws and 'joint_margin_deg' in cfg:
             raise ValueError('Specify joint_margin_deg only once')
         self.joint_margin_deg = _cfg_num(ws if 'joint_margin_deg' in ws else cfg,
                                          'joint_margin_deg', DEFAULT_JOINT_MARGIN_DEG, 0.0, 20.0)
-        self._kin = _PiperKinematics(tip_offset_z_m=self.tip_offset_z_m) if self.bounds else None
-        if self.bounds:
-            self._lo_rad, self._hi_rad = _soft_bounds_rad(self.bounds, self.joint_margin_deg)
-        else:
-            self._lo_rad = self._hi_rad = None
+        self._kin = _PiperKinematics(tip_offset_z_m=self.tip_offset_z_m)
         self.node = None
-        self.width = float(self.grip[0])
-        self.gripper_closed = True
         self._hw_state = 'disarmed'
         self._hw_reason = None
         self._hw_hold_submitted = False
@@ -330,131 +346,32 @@ class TeleopControl:
         self._hw_applied = 0
         self._hw_tracking_err_deg = 0.0
         self._hw_max_tracking_err_deg = 0.0
-        self._hw_target_twist = (0.0,) * 6
         self._input_fault = None
         self._release_epoch = 0
         self._events = deque(maxlen=RECENT_EVENTS_MAXLEN)
         self._trace = deque(maxlen=40)
-        self._hw_bounds = None
-        self._reset(reset_gripper=True)
+        self._reset()
 
     def _record_event(self, kind, detail=None):
         entry = {'ts_ms': int(time.time() * 1000), 'event': kind}
         if detail is not None:
-            entry['detail'] = str(detail)[:200]
+            entry['detail'] = _sanitize_log_text(detail, limit=200)
         self._events.append(entry)
+        if kind.startswith('input_'):
+            now = time.monotonic()
+            last = self._last_input_print.get(kind)
+            if last is not None and now - last < 1.0:
+                return
+            self._last_input_print[kind] = now
         suffix = f' {entry["detail"]}' if 'detail' in entry else ''
         print(f'[teleop_control] {kind}{suffix}', flush=True)
 
-    def _home_joints_deg(self):
-        return [min(hi, max(lo, home)) for (lo, hi), home in zip(self.bounds or (), DEFAULT_WORK_POSE_DEG)]
+    def _clear_feedback(self):
+        self.joints = self.pose = self._limits = None
+        self.width = self.gripper_closed = None
+        self._settled_stamp = None
 
-    def _pose_from_joints(self, joints_deg):
-        if self._kin is None or len(joints_deg) != 6:
-            return [0.0] * 6, 0.0, np.zeros(3), np.eye(3)
-        pos, rot, jac = self._kin.fk_and_jacobian(np.radians(joints_deg))
-        sigma_min = float(np.linalg.svd(jac, compute_uv=False)[-1])
-        pose = [round(float(v) * 1000.0, 2) for v in pos] + [round(v, 2) for v in _mat_to_rpy_deg(rot)]
-        return pose, sigma_min, pos.copy(), rot.copy()
-
-    def _sync_target(self):
-        self._preview_gen += 1
-        self._preview_queue.clear()
-        self.pose, self.manipulability, self._target_pos, self._target_rot = self._pose_from_joints(self.joints)
-        self._preview_path = None
-        self._preview_tip = self._target_pos.copy()
-
-    def _ensure_preview_worker(self):
-        if self._kin is None or (self._preview_thread is not None and self._preview_thread.is_alive()):
-            return
-        stop_event = threading.Event()
-        wake_event = threading.Event()
-        self._preview_stop = stop_event
-        self._preview_wake = wake_event
-        thread = threading.Thread(target=self._preview_loop, args=(stop_event, wake_event),
-                                  name='piper_teleop_preview', daemon=True)
-        self._preview_thread = thread
-        thread.start()
-
-    def _preview_loop(self, stop_event, wake_event):
-        while not stop_event.is_set():
-            wake_event.wait(0.1)
-            wake_event.clear()
-            if stop_event.is_set():
-                break
-            self._drain_preview()
-
-    def drain_preview(self):
-        self._drain_preview()
-
-    def _drain_preview(self):
-        # Must never be called while holding self.lock (_preview_lock -> lock ordering).
-        if self._kin is None:
-            return
-        with self._preview_lock:
-            while True:
-                with self.lock:
-                    if not self._preview_queue:
-                        return
-                    item = self._preview_queue.popleft()
-                    kind, gen = item[0], item[1]
-                    if gen != self._preview_gen or self._hw_state != 'disarmed':
-                        continue
-                    if kind == 'freeze':
-                        q_deg = list(self.joints)
-                    else:
-                        dt, target_twist = item[2], item[3]
-                        q_deg = list(self.joints)
-                        tgt_pos = self._target_pos.copy()
-                        tgt_rot = self._target_rot.copy()
-                        cur_twist = self.twist
-                        prev_tip = self._preview_tip.copy()
-                if kind == 'freeze':
-                    pose, sigma_min, pos, rot = self._pose_from_joints(q_deg)
-                    with self.lock:
-                        if gen != self._preview_gen or self._hw_state != 'disarmed':
-                            continue
-                        self.pose, self.manipulability = pose, sigma_min
-                        self._target_pos, self._target_rot = pos, rot
-                        self._preview_tip = pos.copy()
-                        self._preview_path = None
-                        self.twist = (0.0,) * 6
-                        self.guards = []
-                        self.limited_joints = []
-                else:
-                    slewed = _slew_twist(cur_twist, target_twist, dt, self.lin_accel, self.ang_accel)
-                    q_next, pos, rot, next_tgt_pos, next_tgt_rot, applied, guards, limited, sigma_min = (
-                        self._kin.step(
-                            np.radians(q_deg), tgt_pos, tgt_rot, slewed, dt,
-                            self._lo_rad, self._hi_rad,
-                            **self.workspace,
-                        )
-                    )
-                    preview_path = None
-                    if dt > 0 and any(slewed[:3]):
-                        preview_path = {
-                            'request_m_s': list(slewed[:3]),
-                            'velocity_m_s': ((pos - prev_tip) / dt).round(5).tolist(),
-                            'reference_mm': (next_tgt_pos * 1000).round(3).tolist(),
-                            'cross_track_mm': round(float(np.linalg.norm(pos - next_tgt_pos)) * 1000, 3),
-                        }
-                    joints_deg = [float(v) for v in np.degrees(q_next)]
-                    pose = [round(float(v) * 1000.0, 2) for v in pos] + [round(v, 2) for v in _mat_to_rpy_deg(rot)]
-                    with self.lock:
-                        # Never touch self.input_state here so info() remains read-only.
-                        if gen != self._preview_gen or self._hw_state != 'disarmed':
-                            continue
-                        self._preview_path = preview_path
-                        self._preview_tip = pos.copy()
-                        self._target_pos, self._target_rot = next_tgt_pos, next_tgt_rot
-                        self.twist = applied
-                        self.guards = guards
-                        self.limited_joints = limited
-                        self.manipulability = sigma_min
-                        self.joints = joints_deg
-                        self.pose = pose
-
-    def _reset(self, *, reset_gripper=False):
+    def _reset(self):
         self.topic = self.source = self.stamp = None
         self.seq = -1
         self.input_state = 'idle'
@@ -468,36 +385,35 @@ class TeleopControl:
         self.guards = []
         self.limited_joints = []
         self.prev_buttons = dict.fromkeys(BUTTONS, False)
-        self.joints = self._home_joints_deg()
-        self._sync_target()
+        self._clear_feedback()
         self.hardware_gripper_enabled = self._default_hw_gripper
         self._start_invert_x = self._default_invert_x
         self._start_invert_y = self._default_invert_y
         self.invert_x = self._default_invert_x
         self.invert_y = self._default_invert_y
-        if reset_gripper:
-            self.width = float(self.grip[0])
-            self.gripper_closed = True
+        self._last_input_print = {}
 
     def apply_viewpoint(self, invert_x, invert_y):
         with self.lock:
+            changed = (invert_x, invert_y) != (self.invert_x, self.invert_y)
             self._start_invert_x = invert_x
             self._start_invert_y = invert_y
             self.invert_x = invert_x
             self.invert_y = invert_y
+            if changed and self.input_state == 'active':
+                self._block('release_required', error='viewpoint_changed')
 
     def get_tool(self):
         schema = action_schema({
             'start': (['input_topic', 'invert_x', 'invert_y'],
-                      'Bind PR #937 gamepad (dry-run preview only; never opens CAN)'),
+                      'Bind PR #937 gamepad for input monitoring only (never opens CAN)'),
             'exit_teaching_and_hold': (['workspace_clear', 'take_control'],
-                'Exit stopped teaching and hold the measured pose (synchronous manual step, up to 5 s hold '
-                'deadline; omits x-completion due to x-manual-execution). Requires a stationary, enabled arm. '
-                'Does not arm teleop.'),
+                'Exit stopped teaching and hold the measured pose. Wait for the synchronous result. '
+                'Requires a stationary, enabled arm and fresh released input. Does not arm teleop.'),
             'arm': (['workspace_clear', 'take_control', 'enable_gripper', 'invert_x', 'invert_y'],
                     'Enable guarded real-arm CAN teleoperation on shared PiperRuntime'),
             'disarm': ([], 'Stop hardware teleoperation and submit measured-pose hold'),
-            'info': ([], 'Read joints, Cartesian pose, guards, hardware state, gripper, and input health'),
+            'info': ([], 'Read input health, requested twist, hardware state, and last real feedback'),
             'trace': ([], 'Read the last 40 hardware feedback samples and preceding targets'),
             'stop': ([], 'Disarm, unbind gamepad, and clear stop_unconfirmed after inspection'),
         }, {
@@ -521,7 +437,7 @@ class TeleopControl:
             'x-hooks': {h: {'action': 'disarm'} for h in ('on_interrupt_motion', 'on_interrupt_all')},
         })
         result = tool(NAME, 'actuator',
-                      'PR #937 Cartesian gamepad teleoperation (dry-run by default; explicit arm for guarded CAN control).',
+                      'PR #937 Cartesian gamepad teleoperation (input-only on start; explicit arm for guarded CAN control).',
                       schema, topic_in=[{'format': 'data/teleop-gamepad'}])
         result['title'] = 'Teleop Control'
         if self.deadman_side != 'any':
@@ -542,14 +458,14 @@ class TeleopControl:
             if self.topic == topic:
                 return
             raise RuntimeError('Stop before rebinding the gamepad.')
-        if not self.bounds or len(self.bounds) != 6 or not self.ros or self.ros.ctx_core is None:
-            raise RuntimeError('Preview requires 6-axis joint_limits_deg and Core ROS context.')
+        if not self.ros or self.ros.ctx_core is None:
+            raise RuntimeError('Core ROS context is required to bind gamepad input.')
         from rclpy.node import Node
         from rclpy.qos import qos_profile_sensor_data
         from std_msgs.msg import String
 
         suffix = '' if self.deadman_side == 'any' else '_' + self.deadman_side
-        node = Node('piper_gamepad_preview' + suffix, context=self.ros.ctx_core)
+        node = Node('piper_gamepad_teleop' + suffix, context=self.ros.ctx_core)
         try:
             node.create_subscription(String, topic, lambda msg: self._receive(node, msg.data),
                                      qos_profile_sensor_data)
@@ -558,7 +474,6 @@ class TeleopControl:
             node.destroy_node()
             raise
         self.node, self.topic, self.input_state, self.input_error = node, topic, 'waiting', None
-        self._ensure_preview_worker()
 
     def _check_hw_active(self):
         if self._hw_cancel.is_set() or (self.runtime is not None and self.runtime.cancel.is_set()):
@@ -575,7 +490,9 @@ class TeleopControl:
                 raise RuntimeError('Release both deadman buttons and wait for fresh input first.')
 
     def request_cancel(self):
-        self._hw_cancel.set()
+        with self.lock:
+            if self._hw_state not in ('disarmed', 'stop_unconfirmed'):
+                self._hw_cancel.set()
 
     def is_cancel_requested(self):
         return self._hw_cancel.is_set()
@@ -586,11 +503,10 @@ class TeleopControl:
 
     def is_settled(self):
         with self.lock:
-            return self.settled
-
-    def has_input_fault(self):
-        with self.lock:
-            return bool(self._input_fault)
+            return (self._hw_state == 'armed' and not self._hw_cancel.is_set() and not self._input_fault
+                    and self._settled_stamp is not None and fresh(self._settled_stamp)
+                    and self.runtime.active_card == NAME and self.runtime.motion_enabled
+                    and not self.runtime.cancel.is_set())
 
     def is_prior_unconfirmed(self):
         with self.lock:
@@ -604,15 +520,11 @@ class TeleopControl:
         with self.lock:
             self._block('invalid_input', error=exc)
 
-    def snapshot_info(self, *, drain=True):
-        return self._snapshot_info(drain=drain)
-
     def attach_shared_input(self, peer):
         with self.lock:
             if self.node is None:
                 self.node, self.topic = peer.node, peer.topic
                 self.input_state, self.input_error = 'waiting', None
-                self._ensure_preview_worker()
 
     def _exit_teaching(self, args):
         from agilex.piper.intent_teaching import exit_teaching_and_hold
@@ -626,9 +538,12 @@ class TeleopControl:
             self.require_released_input()
             self.runtime.require_motion_permission()
             self._hw_cancel.clear()
+            self._teaching_exit_done.clear()
+            self._teaching_exit_thread = threading.current_thread()
             self._hw_state = 'exiting_teaching'
 
         switching = False
+        failure = None
 
         def check_exit():
             self._check_hw_active()
@@ -645,18 +560,21 @@ class TeleopControl:
                 driver = self.runtime.connected(cancel_event=self.runtime.cancel)
                 result = exit_teaching_and_hold(driver, on_switch=on_switch, require_permission=check_exit)
                 check_exit()
-                with self.lock:
-                    self._hw_state = 'disarmed'
-                    self._hw_reason = None
-                return {**result, 'state': 'completed', 'hardware_state': 'disarmed'}
+            return {**result, 'state': 'completed', 'hardware_state': 'disarmed'}
         except BaseException as exc:
-            with self.lock:
-                self._hw_state = 'stop_unconfirmed' if switching else 'disarmed'
-                self._hw_reason = str(exc)
-                if switching:
-                    self._hw_hold_error = str(exc)
-                    self._hw_hold_submitted = False
+            failure = str(exc)
             raise
+        finally:
+            # Publish the terminal state and release the waiter atomically.
+            with self.lock:
+                self._hw_reason = failure
+                self._hw_state = 'stop_unconfirmed' if switching and failure is not None else 'disarmed'
+                if self._hw_state == 'stop_unconfirmed':
+                    self._hw_hold_error = failure
+                    self._hw_hold_submitted = False
+                self._hw_cancel.clear()
+                self._teaching_exit_thread = None
+                self._teaching_exit_done.set()
 
     def _arm(self, args):
         from agilex.piper.runtime import confirm
@@ -687,10 +605,10 @@ class TeleopControl:
                 self.invert_y = invert_y
                 self._input_fault = None
                 self._hw_cancel.clear()
-                self.settled = False
                 self._hw_state = 'arming'
+                self.boost_active = self.boost_toggled = False
                 self._trace.clear()
-                self._hw_bounds = None
+                self._clear_feedback()
                 self._hw_reason = None
                 self._hw_hold_submitted = False
                 self._hw_hold_error = None
@@ -707,28 +625,39 @@ class TeleopControl:
                 )
             thread = threading.Thread(target=self._hw_run, name='piper_teleop_hw', daemon=True)
             self._hw_thread = thread
-            thread.start()
-            return self._snapshot_info()
+            try:
+                thread.start()
+            except RuntimeError as exc:
+                self._finish_hw('disarmed', str(exc))
+                raise
+            return self.snapshot_info()
 
     def _request_disarm_and_join(self, timeout=2.0):
-        with self._hw_lifecycle:
-            self._hw_cancel.set()
+        deadline = time.monotonic() + timeout
+        with self._hw_lifecycle, self.lock:
+            self.request_cancel()
             thread = self._hw_thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=timeout)
-            return thread.is_alive()
-        return False
+            teaching_exit_thread = self._teaching_exit_thread
+            teaching_exit_done = self._teaching_exit_done
+        current = threading.current_thread()
+        if thread is not None and thread is not current:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                return True
+        if teaching_exit_thread is current:
+            return False
+        return not teaching_exit_done.wait(timeout=max(0.0, deadline - time.monotonic()))
 
     def disarm(self):
-        if self._request_disarm_and_join():
-            raise RuntimeError('Teleop worker is still stopping; disarm not confirmed.')
-        return self._snapshot_info()
+        with self._hw_lifecycle:
+            if self._request_disarm_and_join():
+                raise RuntimeError('Teleop worker is still stopping; disarm not confirmed.')
+            return self.snapshot_info()
 
     def _hw_run(self):
         from agilex.piper.intent_motion import checked_state
         from agilex.piper.user_motion import require_controller_idle, send_target
 
-        terminal = {'state': 'disarmed', 'reason': 'disarmed', 'hold_submitted': False, 'hold_error': None}
         try:
             with self.runtime.operation(NAME, 'stream'):
                 self._check_hw_active()
@@ -737,17 +666,21 @@ class TeleopControl:
                 require_controller_idle(driver)
                 terminal = self._hw_stream(driver, initial, checked_state, send_target)
         except Exception as exc:
-            terminal = {'state': 'disarmed', 'reason': str(exc), 'hold_submitted': False, 'hold_error': None}
+            terminal = {'state': 'disarmed', 'reason': str(exc)}
             with self.lock:
                 self._record_event('hw_fault', str(exc))
+        self._finish_hw(**terminal)
+
+    def _finish_hw(self, state, reason, hold_submitted=False, hold_error=None):
         with self.lock:
-            if (self.peer is not None
-                    and self.peer.hardware_state() in ('arming', 'armed', 'streaming', 'disarming', 'exiting_teaching')):
+            if self.peer is not None:
                 self.peer.request_cancel()
-            self._hw_state = terminal['state']
-            self._hw_reason = terminal['reason']
-            self._hw_hold_submitted = terminal['hold_submitted']
-            self._hw_hold_error = terminal['hold_error']
+            self._hw_state = state
+            self._hw_reason = reason
+            self._hw_hold_submitted = hold_submitted
+            self._hw_hold_error = hold_error
+            self._settled_stamp = None
+            self.boost_active = self.boost_toggled = False
             self.twist = (0.0,) * 6
             self._hw_target_twist = (0.0,) * 6
             self._hw_pending_gripper = None
@@ -756,43 +689,34 @@ class TeleopControl:
             self.invert_y = self._start_invert_y
             # Clear cancel bit once the session finishes so subsequent dual arms do not abort on tick 1.
             self._hw_cancel.clear()
-            if self._hw_thread is threading.current_thread():
-                self._hw_thread = None
+            self._hw_thread = None
+
+    def _read_gripper(self, driver):
+        grip = driver.get_gripper()
+        fresh_gripper(grip)
+        if grip.error_code or not grip.enabled:
+            raise RuntimeError('Gripper feedback reports a fault or disabled motor.')
+        low, high = driver.gripper_range()
+        return grip.width_mm, grip.width_mm <= (low + high) * 0.5
 
     def _hw_stream(self, driver, initial, checked_state, send_target):
         bounds = driver.joint_bounds_deg()
         lo_rad, hi_rad = _soft_bounds_rad(bounds, self.joint_margin_deg)
         period = 1.0 / self.hardware_rate_hz
 
-        initial_grip = None
-        if self.hardware_gripper_enabled:
-            try:
-                initial_grip = driver.get_gripper()
-            except Exception:
-                initial_grip = None
-
-        init_pose, init_sigma, init_pos, init_rot = self._pose_from_joints(initial.joints_deg)
+        lo_deg, hi_deg = np.degrees(lo_rad), np.degrees(hi_rad)
+        grip = self._read_gripper(driver) if self.hardware_gripper_enabled else None
         with self.lock:
-            self._hw_bounds = (np.degrees(lo_rad), np.degrees(hi_rad))
-            self.joints = list(initial.joints_deg)
-            if initial_grip is not None and not initial_grip.error_code and math.isfinite(initial_grip.width_mm):
-                low, high = float(self.grip[0]), float(self.grip[1])
-                self.width = min(high, max(low, float(initial_grip.width_mm)))
-                self.gripper_closed = self.width <= (low + high) * 0.5
-            self._preview_gen += 1
-            self._preview_queue.clear()
-            self.pose, self.manipulability = init_pose, init_sigma
-            self._target_pos, self._target_rot = init_pos, init_rot
-            self._preview_path = None
-            self._preview_tip = init_pos.copy()
+            if self._hw_cancel.is_set() or self._input_fault:
+                raise RuntimeError(self._input_fault or 'Teleop hardware session cancelled.')
+            if grip is not None:
+                self.width, self.gripper_closed = grip
             self.twist = (0.0,) * 6
-            # Require a fresh released deadman after arming completes; any press during
-            # arming must be released before hardware streaming can begin.
-            if self.input_state == 'preview' or self.prev_buttons['l1'] or self.prev_buttons['r1']:
-                self._block('release_required')
+            self._armed_at_ns = monotonic_ns()
             self._hw_state = 'armed'
             self._record_event('armed', f'joints={[round(v, 2) for v in initial.joints_deg]}')
 
+        feedback_q = None
         attempted = False
         needs_release_hold = False
         submitted_epoch = None
@@ -810,9 +734,9 @@ class TeleopControl:
             with self.lock:
                 if self._input_fault:
                     raise RuntimeError(self._input_fault)
-                if self.peer is not None and not self.peer.is_ready_for_peer_stream():
+                if self.peer is not None and not self.peer.is_settled():
                     raise RuntimeError('Other arm no longer ready; ending dual teleop.')
-                if self.input_state != 'preview' or self._release_epoch != epoch:
+                if self.input_state != 'active' or self._release_epoch != epoch:
                     raise RuntimeError('deadman_released_during_submission')
                 if self.stamp is None or not 0 <= monotonic_ns() - self.stamp <= MAX_AGE:
                     raise RuntimeError('stale')
@@ -827,22 +751,29 @@ class TeleopControl:
                 tick_start = time.monotonic()
                 self._check_hw_active()
                 measured = checked_state(driver, ready=True)
+                # Snapshot measured geometry once per changed sample. The solver target
+                # can lead the encoders; never present it as physical feedback.
+                if measured.joints_deg != feedback_q:
+                    feedback_q = tuple(measured.joints_deg)
+                    measured_pos, measured_rot, pose, limits = self._feedback_geometry(feedback_q, lo_deg, hi_deg)
+                if self.hardware_gripper_enabled:
+                    grip = self._read_gripper(driver)
 
                 with self.lock:
+                    self.joints, self.pose, self._limits = feedback_q, pose, limits
+                    if grip is not None:
+                        self.width, self.gripper_closed = grip
                     now_ns = monotonic_ns()
-                    if self.stamp is not None and (now_ns - self.stamp) > MAX_AGE:
+                    if self.stamp is None or not 0 <= now_ns - self.stamp <= MAX_AGE:
                         self._block('stale')
-                        self._input_fault = self._input_fault or 'stale'
-                    if self._input_fault:
-                        reason = self._input_fault
-                        break
-                    card_state = self.input_state
+                    # Retain the triggering sample even when the first hardware tick fails.
+                    card_state = self._input_fault or self.input_state
                     epoch = self._release_epoch
-                    if needs_release_hold and epoch != submitted_epoch:
+                    if not self._input_fault and needs_release_hold and epoch != submitted_epoch:
                         card_state = 'ready'  # even a short release between ticks requires a hold
                     target_twist = self._hw_target_twist
                     # Preserve the last movement through prolonged neutral input.
-                    if (self._trace and card_state != 'preview' and self._trace[-1]['input_state'] != 'preview'
+                    if (self._trace and card_state != 'active' and self._trace[-1]['input_state'] != 'active'
                             and self._trace[-1]['previous_target_deg'] is None):
                         self._trace.pop()
                     self._trace.append({
@@ -858,19 +789,12 @@ class TeleopControl:
                     reason = card_state
                     break
 
-                if card_state == 'preview':
+                if card_state == 'active':
                     resting = None
                     if last_target is None:
                         max_err = 0.0
-                        start_pose, start_sigma, start_pos, start_rot = self._pose_from_joints(measured.joints_deg)
                         with self.lock:
-                            self.joints = list(measured.joints_deg)
-                            self._preview_gen += 1
-                            self._preview_queue.clear()
-                            self.pose, self.manipulability = start_pose, start_sigma
-                            self._target_pos, self._target_rot = start_pos, start_rot
-                            self._preview_path = None
-                            self._preview_tip = start_pos.copy()
+                            self._target_pos, self._target_rot = measured_pos, measured_rot
                             self.twist = (0.0,) * 6
                             self._record_event('streaming_start', f'joints={[round(v, 2) for v in measured.joints_deg]}')
                         last_target = tuple(round(float(v), 3) for v in measured.joints_deg)
@@ -906,12 +830,11 @@ class TeleopControl:
                         # Transient overshoot between max_lead_deg and max_tracking_err_deg:
                         # hold last_target until feedback catches up (stall/divergence watchdogs stay active).
                         clamped = last_target
-                        tgt_pos = tgt_rot = sigma_min = new_pose = None
                         applied = (0.0,) * 6
                         guards, limited = ['lead_wait'], []
                     else:
                         slewed = _slew_twist(cur_twist, target_twist, period, self.lin_accel, self.ang_accel)
-                        q_next, pos, rot, tgt_pos, tgt_rot, applied, guards, limited, sigma_min = self._kin.step(
+                        q_next, _, _, tgt_pos, tgt_rot, applied, guards, limited, _ = self._kin.step(
                             np.radians(last_target), cur_tgt_pos, cur_tgt_rot, slewed, period,
                             lo_rad, hi_rad,
                             **self.workspace,
@@ -922,10 +845,16 @@ class TeleopControl:
                         )
                         # Rounding and per-axis lead/step clamps can change the Cartesian direction.
                         pos, rot, _ = self._kin.fk_and_jacobian(np.radians(clamped))
-                        before, before_rot, _ = self._kin.fk_and_jacobian(np.radians(last_target))
+                        if last_target == feedback_q:
+                            before, before_rot = measured_pos, measured_rot
+                        else:
+                            before, before_rot, _ = self._kin.fk_and_jacobian(np.radians(last_target))
                         violation = workspace_violation(workspace_margins(before, **self.workspace),
                                                         workspace_margins(pos, **self.workspace))
                         if not violation and not any(applied) and clamped != last_target:
+                            violation = 'path_guard'
+                        if (not violation and clamped != last_target and not any(applied[:3])
+                                and not follows_pivot(cur_tgt_pos, pos, before_rot, rot, applied[3:], period)):
                             violation = 'path_guard'
                         if not violation and clamped != last_target and any(applied[:3]):
                             eff_vel = np.asarray(applied[:3], dtype=float)
@@ -934,9 +863,7 @@ class TeleopControl:
                                 path_ref = before
                             else:
                                 eff_dir = eff_vel / float(np.linalg.norm(eff_vel))
-                                path_ref = cur_tgt_pos + eff_dir * ((before - cur_tgt_pos) @ eff_dir)
-                                if float(np.linalg.norm(before - path_ref)) > CROSS_TRACK_M:
-                                    path_ref = before
+                                path_ref = line_origin(before, cur_tgt_pos, eff_dir)
                             projected = path_reference(before, pos, path_ref, eff_vel, period)
                             if projected is None:
                                 violation = 'path_guard'
@@ -958,26 +885,16 @@ class TeleopControl:
                             # Ramp from the bounded request, not a velocity we could not submit.
                             applied = tuple(float(v * scale) for v in applied)
                             tgt_rot = rot.copy()
-                            if not any(slewed[:3]):
-                                tgt_pos = pos.copy()
-                        new_pose = [round(float(v) * 1000.0, 2) for v in pos] + [round(v, 2) for v in _mat_to_rpy_deg(rot)]
 
                     with self.lock:
-                        still_live = (not self._input_fault and self.input_state == 'preview'
+                        still_live = (not self._input_fault and self.input_state == 'active'
                                       and self._release_epoch == epoch)
                         if still_live:
-                            if max_err > self.max_lead_deg:
-                                self.twist = applied
-                                self.guards = guards
-                                self.limited_joints = limited
-                            else:
+                            if max_err <= self.max_lead_deg:
                                 self._target_pos, self._target_rot = tgt_pos, tgt_rot
-                                self.twist = applied
-                                self.guards = guards
-                                self.limited_joints = limited
-                                self.manipulability = sigma_min
-                                self.joints = list(clamped)
-                                self.pose = new_pose
+                            self.twist = applied
+                            self.guards = guards
+                            self.limited_joints = limited
                             guards_key = (tuple(guards), tuple(limited))
                             if guards_key != last_guards_logged:
                                 last_guards_logged = guards_key
@@ -997,7 +914,7 @@ class TeleopControl:
                                 self._record_event(
                                     'stream',
                                     f'frames={self._hw_applied} joints={[round(v, 1) for v in measured.joints_deg]} '
-                                    f'target_pose_mm={[round(v, 1) for v in self.pose[:3]]} '
+                                    f'target_pose_mm={[round(float(v) * 1000, 1) for v in pos]} '
                                     f'requested_twist={[round(v, 4) for v in target_twist]} '
                                     f'err={self._hw_tracking_err_deg:.2f}deg max_err={self._hw_max_tracking_err_deg:.2f}deg '
                                     f'guards={guards}',
@@ -1007,15 +924,12 @@ class TeleopControl:
                             self._hw_state = 'streaming'
 
                     if still_live and pending_grip is not None and self.hardware_gripper_enabled:
-                        grip_width, grip_closed = pending_grip
                         driver.command_gripper(
-                            grip_width, self.gripper_torque_nm,
+                            pending_grip, self.gripper_torque_nm,
                             require_enabled=True, require_permission=require_live_input,
                         )
                         with self.lock:
-                            self.width = grip_width
-                            self.gripper_closed = grip_closed
-                            self._record_event('gripper_cmd', f'width_mm={grip_width:.1f}')
+                            self._record_event('gripper_cmd', f'width_mm={pending_grip:.1f}')
                 else:
                     if needs_release_hold:
                         send_target(driver, measured.joints_deg, self.speed_percent, 'joints',
@@ -1037,37 +951,30 @@ class TeleopControl:
                             try:
                                 require_controller_idle(driver)
                                 controller_idle = True
-                            except RuntimeError:
-                                if rest_elapsed >= DUAL_SETTLE_TIMEOUT_S:
+                            except RuntimeError as exc:
+                                if (getattr(exc, 'failure_code', None) != 'controller_still_moving'
+                                        or rest_elapsed >= DUAL_SETTLE_TIMEOUT_S):
                                     raise
                         with self.lock:
-                            self.settled = stable and controller_idle and self.input_state != 'preview'
+                            self._settled_stamp = (measured.feedback_time
+                                                   if controller_idle and self.input_state != 'active' else None)
                     last_target = None
                     watches = [None] * 6
                     last_guards_logged = ()
-                    rest_pose, rest_sigma, rest_pos, rest_rot = self._pose_from_joints(measured.joints_deg)
                     with self.lock:
-                        self.joints = list(measured.joints_deg)
-                        self._preview_gen += 1
-                        self._preview_queue.clear()
-                        self.pose, self.manipulability = rest_pose, rest_sigma
-                        self._target_pos, self._target_rot = rest_pos, rest_rot
-                        self._preview_path = None
-                        self._preview_tip = rest_pos.copy()
                         self.twist = (0.0,) * 6
                         self.guards = []
                         self.limited_joints = []
                         self._hw_tracking_err_deg = 0.0
                         self._hw_state = 'armed'
 
-                # Wait unconditionally even on overruns so tick-gate test harnesses never miss a boundary.
+                # Check cancellation at the tick boundary even on overruns.
                 self._hw_cancel.wait(max(0.0, period - (time.monotonic() - tick_start)))
         except Exception as exc:
             reason = str(exc)
 
         with self.lock:
-            if (self.peer is not None
-                    and self.peer.hardware_state() in ('arming', 'armed', 'streaming', 'disarming', 'exiting_teaching')):
+            if self.peer is not None:
                 self.peer.request_cancel()
             self._hw_state = 'disarming'
             self._record_event(
@@ -1104,16 +1011,11 @@ class TeleopControl:
             if self._hw_thread is not None and self._hw_thread.is_alive():
                 raise RuntimeError('Teleop worker is still stopping; stop not confirmed.')
             node, self.node = self.node, None
-            self._reset(reset_gripper=False)
+            self._reset()
             self._hw_cancel.clear()
             if was_unconfirmed and self._hw_state == 'stop_unconfirmed':
                 self._hw_state = 'disarmed'
                 self._hw_hold_error = None
-            preview_thread, self._preview_thread = self._preview_thread, None
-            self._preview_stop.set()
-            self._preview_wake.set()
-        if preview_thread is not None and preview_thread is not threading.current_thread():
-            preview_thread.join(timeout=1.0)
         if node is not None and not (self.peer is not None and self.deadman_side == 'right'):
             try:
                 self.ros.executor_core.remove_node(node)
@@ -1125,7 +1027,7 @@ class TeleopControl:
         prev_error = self.input_error
         if self._hw_state == 'exiting_teaching':
             self._hw_cancel.set()
-        if prev_state == 'preview':
+        if prev_state == 'active':
             self._release_epoch += 1
         self._hw_pending_gripper = None
         # A following neutral frame must not erase a fault between worker ticks.
@@ -1133,21 +1035,14 @@ class TeleopControl:
                 reason in FATAL_INPUT_STATES or reason == 'stale'):
             self._input_fault = self._input_fault or reason
         self.input_state = reason
-        self.input_error = None if error is None else str(error)[:160]
+        self.input_error = None if error is None else _sanitize_log_text(error, limit=160)
         self.released = False
         self.boost_active = False
         self.twist = (0.0,) * 6
         self._hw_target_twist = (0.0,) * 6
         self.guards = []
         self.limited_joints = []
-        self._preview_path = None
-        if prev_state != reason:
-            if self._hw_state == 'disarmed':
-                self._preview_queue.append(('freeze', self._preview_gen))
-                self._preview_wake.set()
-            else:
-                self._sync_target()
-        if reason in FATAL_INPUT_STATES:
+        if reason in FATAL_INPUT_STATES or reason == 'stale':
             self.boost_toggled = False
         if ((prev_state != reason and (reason in FATAL_INPUT_STATES or reason == 'stale'))
                 or (reason == 'release_required' and self.input_error is not None
@@ -1167,7 +1062,7 @@ class TeleopControl:
             try:
                 if not isinstance(raw, str) or len(raw.encode('utf-8')) > contract.MAX_WIRE_BYTES:
                     raise ValueError('oversize')
-                frame = _validate(json.loads(raw), self.clock, now)
+                frame = _validate(json.loads(raw, parse_constant=_reject_json_constant), self.clock, now)
             except (ValueError, TypeError, OverflowError, RecursionError) as exc:
                 if self.peer is not None:
                     self.peer.deliver_input_error(exc)
@@ -1181,6 +1076,10 @@ class TeleopControl:
             # #937 emits disconnected heartbeats before the first device epoch.
             # Never bind these placeholders or change a live session's owner.
             curr_buttons = {k: b['pressed'] for k, b in frame['controls']['buttons'].items()}
+            if (frame['deadman_left'], frame['deadman_right']) != (curr_buttons['l1'], curr_buttons['r1']):
+                return self._block('invalid_input', error='Inconsistent gamepad deadman flags.')
+            if frame['active'] and not (curr_buttons['l1'] or curr_buttons['r1']):
+                return self._block('invalid_input', error='Active gamepad without deadman.')
             if self.source is None:
                 if not frame['connected']:
                     return self._block('disconnected')
@@ -1199,11 +1098,8 @@ class TeleopControl:
                     return self._block('disconnected')
             elif frame['sequence'] <= self.seq or (self.stamp is not None and stamp <= self.stamp):
                 return self._block('out_of_order')
-            if (frame['deadman_left'], frame['deadman_right']) != (curr_buttons['l1'], curr_buttons['r1']):
-                return self._block('invalid_input', error='Inconsistent gamepad deadman flags.')
             if self.stamp is not None and now - self.stamp > MAX_AGE:
                 self._block('stale')
-            previous = self.stamp
             self.source, self.seq, self.stamp = source, frame['sequence'], stamp
             self.input_error = None
             if not frame['connected']:
@@ -1212,6 +1108,11 @@ class TeleopControl:
             self.prev_buttons = curr_buttons
             if curr_buttons['ps']:
                 return self._block('ps_stop')
+            # Frames queued before CAN takeover cannot enable motion or toggle boost.
+            if self._hw_state in ('armed', 'streaming') and stamp <= self._armed_at_ns:
+                return self._block('release_required')
+            if self._hw_state == 'arming' and (frame['active'] or self.input_state == 'release_required'):
+                return self._block('release_required')
             held = self._deadman_held(frame)
             if self.deadman_side != 'any':
                 # Both consumers require a released frame between arm selections.
@@ -1221,20 +1122,13 @@ class TeleopControl:
             if self._hw_state == 'exiting_teaching' and (frame['active'] or held):
                 return self._block('release_required')
             if not held:
-                if self.input_state == 'preview':
+                if self.input_state == 'active':
                     self._release_epoch += 1
                 self._hw_pending_gripper = None
-                if not frame['active']:
-                    self.released = True
-                if not self.released:
-                    return self._block('release_required')
+                self.released = True
                 self.input_state = 'ready'
                 self.twist = self._hw_target_twist = (0.0,) * 6
                 self.guards, self.limited_joints, self.boost_active = [], [], False
-                self._preview_path = None
-                if self._hw_state not in ('arming', 'armed', 'streaming', 'disarming'):
-                    self._preview_queue.append(('freeze', self._preview_gen))
-                    self._preview_wake.set()
                 return
             if not self.released or not frame['active']:
                 return self._block('release_required')
@@ -1244,22 +1138,13 @@ class TeleopControl:
                     return self._block('release_required', error='waiting_for_both_arms_armed')
                 if not self.peer.is_settled():
                     return self._block('release_required', error='waiting_for_peer_settle')
-                if not self.settled and self.input_state != 'preview':
+                if not self.is_settled() and self.input_state != 'active':
                     return self._block('release_required', error='waiting_for_arm_settle')
-                self.settled = False
+                self._settled_stamp = None
 
             if curr_buttons['triangle'] and not prev_buttons.get('triangle', False):
                 self.boost_toggled = not self.boost_toggled
             self.boost_active = bool(frame['boost'] or self.boost_toggled)
-
-            gripper_request = None
-            if curr_buttons['circle'] and not prev_buttons.get('circle', False):
-                gripper_request = (float(self.grip[1]), False)
-            elif curr_buttons['square'] and not prev_buttons.get('square', False):
-                gripper_request = (float(self.grip[0]), True)
-            elif curr_buttons['cross'] and not prev_buttons.get('cross', False):
-                next_closed = not (self._hw_pending_gripper[1] if self._hw_pending_gripper is not None else self.gripper_closed)
-                gripper_request = (float(self.grip[0] if next_closed else self.grip[1]), next_closed)
 
             axes = {k: a['value'][0] for k, a in frame['controls']['axes'].items()}
             target_twist = compute_twist(
@@ -1274,40 +1159,35 @@ class TeleopControl:
             )
 
             if self._hw_state == 'disarming':
-                self._hw_target_twist = (0.0,) * 6
+                self.twist = self._hw_target_twist = (0.0,) * 6
                 return
-
-            if self._hw_state == 'arming':
-                return self._block('release_required')
 
             # Hardware mode: keep ROS callback strictly non-blocking; 20Hz worker performs IK & CAN writes.
             if self._hw_state in ('armed', 'streaming'):
                 self._hw_target_twist = target_twist
-                if gripper_request is not None:
-                    if self.hardware_gripper_enabled:
-                        self._hw_pending_gripper = gripper_request
-                    else:
-                        self.width, self.gripper_closed = gripper_request
-                self.input_state = 'preview'
+                if self.hardware_gripper_enabled:
+                    if curr_buttons['circle'] and not prev_buttons.get('circle', False):
+                        self._hw_pending_gripper = self.grip[1]
+                    elif curr_buttons['square'] and not prev_buttons.get('square', False):
+                        self._hw_pending_gripper = self.grip[0]
+                    elif curr_buttons['cross'] and not prev_buttons.get('cross', False):
+                        closed = (self.gripper_closed if self._hw_pending_gripper is None
+                                  else self._hw_pending_gripper == self.grip[0])
+                        self._hw_pending_gripper = self.grip[1] if closed else self.grip[0]
+                self.input_state = 'active'
                 return
 
-            if gripper_request is not None:
-                self.width, self.gripper_closed = gripper_request
+            # Disarmed input-only mode: expose live requested twist without IK/SVD or simulated motion.
+            self.twist = target_twist
+            self.input_state = 'active'
 
-            # Dry-run simulation mode: queue integration off executor_core (no IK/SVD under DDS callback).
-            dt = min((stamp - previous) / 1e9, MAX_AGE / 1e9) if self.input_state == 'preview' else 0.0
-            self.input_state = 'preview'
-            self._preview_queue.append(('step', self._preview_gen, dt, target_twist))
-            self._preview_wake.set()
-
-    def _compute_limit_info(self, q, lo, hi, source, age_ms):
-        if not self._kin:
-            return None
-        p, _, jac = self._kin.fk_and_jacobian(np.radians(q))
+    def _feedback_geometry(self, q, lo, hi):
+        p, rot, jac = self._kin.fk_and_jacobian(np.radians(q))
+        pose = [round(float(v) * 1000, 2) for v in p] + [round(v, 2) for v in _mat_to_rpy_deg(rot)]
         margins = np.minimum(hi - q, q - lo)
         clearance = workspace_margins(p, **self.workspace)
-        return {
-            'source': source, 'sample_age_ms': age_ms,
+        return p, rot, pose, {
+            'source': 'last_feedback',
             'soft_margin_deg': margins.round(3).tolist(),
             'nearest_joint': f'J{int(np.argmin(margins)) + 1}',
             'base_margin_mm': round(clearance['base_guard'] * 1000, 1),
@@ -1317,40 +1197,30 @@ class TeleopControl:
         }
 
     def _constraint_state(self, input_state):
-        if input_state != 'preview':
+        if self._hw_state != 'streaming' or input_state != 'active':
             return 'inactive'
         if any(g != 'singularity_slowdown' for g in self.guards):
             return 'limited' if any(self.twist) else 'blocked'
         return 'damped' if self.guards else 'clear'
 
-    def _snapshot_info(self, *, drain=True):
-        if drain:
-            self._drain_preview()
+    def snapshot_info(self):
         with self.lock:
             age = None if self.stamp is None else monotonic_ns() - self.stamp
             stale = age is not None and age > MAX_AGE and self.node is not None
             input_state = 'stale' if stale else self.input_state
-            hw_live = self._hw_state in ('exiting_teaching', 'arming', 'armed', 'streaming', 'disarming')
-            if self._kin:
-                if self._trace:
-                    sample = self._trace[-1]
-                    lim_args = (tuple(sample['measured_deg']), self._hw_bounds[0], self._hw_bounds[1],
-                                'last_feedback', round((time.monotonic() - sample['monotonic_s']) * 1000, 1))
-                else:
-                    lim_args = (tuple(self.joints), np.degrees(self._lo_rad), np.degrees(self._hi_rad),
-                                'preview', None)
-            else:
-                lim_args = None
+            limits = None
+            if self._limits is not None:
+                elapsed = time.monotonic() - self._trace[-1]['monotonic_s']
+                limits = {**self._limits, 'soft_margin_deg': self._limits['soft_margin_deg'].copy(),
+                          'sample_age_ms': round(elapsed * 1000, 1)}
             info = {
                 'state': 'ready' if self.node is not None else 'idle',
                 'input_state': input_state,
                 'constraint_state': self._constraint_state(input_state),
-                'preview_path': self._preview_path if input_state == 'preview' else None,
                 'input_error': self.input_error,
-                'dry_run': not hw_live,
                 'hardware_state': self._hw_state,
                 'hardware_reason': self._hw_reason,
-                'settled_for_selection': self.settled if self.peer is not None and self._hw_state == 'armed' else False,
+                'settled_for_selection': self.is_settled(),
                 'applied_frames': self._hw_applied,
                 'tracking_error_deg': round(self._hw_tracking_err_deg, 3),
                 'max_tracking_error_seen_deg': round(self._hw_max_tracking_err_deg, 3),
@@ -1361,7 +1231,7 @@ class TeleopControl:
                 'can_interface': self.can_interface if self.runtime is not None else None,
                 'input_topic': self.topic,
                 'age_ms': None if age is None else age / 1e6,
-                'boost_active': self.boost_active,
+                'boost_active': self.boost_active and not stale,
                 'hardware_gripper_enabled': self.hardware_gripper_enabled,
                 'invert_x': self.invert_x,
                 'invert_y': self.invert_y,
@@ -1369,21 +1239,20 @@ class TeleopControl:
                 'twist': [0.0] * 6 if stale else [round(v, 4) for v in self.twist],
                 'guards': [] if stale else list(self.guards),
                 'limited_joints': [] if stale else list(self.limited_joints),
-                'manipulability': round(self.manipulability, 4),
+                'limits': limits,
+                'manipulability': None if limits is None else round(limits['sigma_min'], 4),
                 'joint_margin_deg': self.joint_margin_deg,
                 'workspace': {'frame': 'base', 'configured_fields': self.workspace_overrides.copy(),
                               'z_min_mm': round(self.z_min_m * 1000, 1),
                               'r_min_mm': round(self.r_min_m * 1000, 1),
                               'base_top_mm': (round(self.workspace['base_top_m'] * 1000, 1)
                                               if 'base_top_m' in self.workspace else None),
-                              'r_max_mm': (round(self.r_max_m * 1000, 1)
-                                           if self.workspace['r_max_m'] is not None else None)},
-                'simulated_joints_deg': self.joints.copy(),
-                'simulated_pose_mm_deg': self.pose.copy(),
-                'simulated_gripper_mm': self.width,
-                'recent_events': list(self._events),
+                              'r_max_mm': round(self.r_max_m * 1000, 1)},
+                'joints_deg': None if self.joints is None else list(self.joints),
+                'pose_mm_deg': None if self.pose is None else self.pose.copy(),
+                'gripper_mm': None if self.width is None else round(self.width, 2),
+                'recent_events': [event.copy() for event in self._events],
             }
-        info['limits'] = self._compute_limit_info(*lim_args) if lim_args is not None else None
         return info
 
     def dispatch(self, action, args):
@@ -1405,11 +1274,11 @@ class TeleopControl:
         if action == 'trace':
             with self.lock:
                 return {'hardware_state': self._hw_state, 'hardware_reason': self._hw_reason,
-                        'samples': list(self._trace)}
+                        'samples': [sample.copy() for sample in self._trace]}
         if action == 'stop':
             self.stop()
             with self.lock:
-                return {'state': 'idle', 'input_state': 'idle', 'dry_run': True,
+                return {'state': 'idle', 'input_state': 'idle',
                         'hardware_state': self._hw_state, 'hold_error': self._hw_hold_error}
         if action == 'exit_teaching_and_hold':
             return self._exit_teaching(args)
@@ -1418,12 +1287,13 @@ class TeleopControl:
         if action == 'disarm':
             return self.disarm()
         if action == 'start':
-            with self.lock:
-                invert_x = _opt_bool(args, 'invert_x', self._default_invert_x)
-                invert_y = _opt_bool(args, 'invert_y', self._default_invert_y)
+            with self._hw_lifecycle, self.lock:
+                invert_x = _opt_bool(args, 'invert_x', self._start_invert_x)
+                invert_y = _opt_bool(args, 'invert_y', self._start_invert_y)
                 hw_busy = self._hw_state != 'disarmed' or (self.peer is not None and self.peer.hardware_state() != 'disarmed')
-                if hw_busy and (invert_x, invert_y) != (self.invert_x, self.invert_y):
+                if hw_busy and (invert_x, invert_y) != (self._start_invert_x, self._start_invert_y):
                     raise RuntimeError('Disarm before changing viewpoint orientation.')
                 self._bind(args.get('input_topic'))
-                self.apply_viewpoint(invert_x, invert_y)
-        return self._snapshot_info()
+                if not hw_busy:
+                    self.apply_viewpoint(invert_x, invert_y)
+        return self.snapshot_info()

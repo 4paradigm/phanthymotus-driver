@@ -3,12 +3,28 @@ import numpy as np
 import pytest
 
 from agilex.piper.teleop_kinematics import (
-    _guard_workspace, _PiperKinematics, _soft_bounds_rad, workspace_margins,
+    _guard_workspace, _PiperKinematics, _soft_bounds_rad, path_reference, workspace_margins,
 )
 
 
 SITE = dict(z_min_m=.05, r_min_m=.15, r_max_m=.54)
 DEMO = dict(z_min_m=.05, r_min_m=.15, base_top_m=.2, r_max_m=None)
+
+
+def test_jacobian_matches_finite_differences_for_each_joint():
+    kin = _PiperKinematics()
+    q = np.radians([18, 16.5, -45.8, -52.2, 26.1, 47.7])
+    p, rotation, jac = kin.fk_and_jacobian(q)
+    for i, dq in enumerate(np.eye(6) * 1e-6):
+        plus, rp, _ = kin.fk_and_jacobian(q + dq)
+        minus, rm, _ = kin.fk_and_jacobian(q - dq)
+        omega = (rp - rm) @ rotation.T / 2e-6
+        np.testing.assert_allclose(jac[:3, i], (plus - minus) / 2e-6, atol=1e-8)
+        np.testing.assert_allclose(jac[3:, i], omega[[2, 0, 1], [1, 2, 0]], atol=1e-8)
+    with pytest.raises(ValueError):
+        kin.fk_and_jacobian(q[:-1])
+    with np.errstate(all='raise'):
+        assert path_reference(p, p, p, np.zeros(3), .05) is None
 
 
 @pytest.mark.parametrize('start, direction, min_progress', [
@@ -42,16 +58,39 @@ def test_preview_keeps_original_line_or_stops(start, direction, min_progress):
         assert 'path_guard' in guards and not any(applied)
 
 
+@pytest.mark.parametrize('start', [
+    [7.65, 34.48, -55.95, 5.43, 64.4, 8.52],
+    [0, 65, -55, 0, 20, 0],
+])
+def test_pure_rotation_keeps_reference_through_retries_and_reversals(start):
+    from agilex.piper.teleop_kinematics import CROSS_TRACK_M, _log_so3
+
+    kin = _PiperKinematics()
+    lo, hi = _soft_bounds_rad([(-150, 150), (0, 180), (-170, 0), (-100, 100), (-70, 70), (-120, 120)], 2)
+    q = np.radians(start)
+    pivot, initial, _ = kin.fk_and_jacobian(q)
+    target, rotation = pivot.copy(), initial
+    for sign in (1, -1):
+        for _ in range(40):
+            q, tip, actual, target, rotation, *_ = kin.step(
+                q, target, rotation, (0, 0, 0, 0, 0, .15 * sign), .05, lo, hi, **SITE)
+            assert np.linalg.norm(tip - pivot) <= CROSS_TRACK_M
+            np.testing.assert_allclose(target, pivot, atol=1e-12)
+        if start[0] == 0 and sign == 1:
+            assert _log_so3(actual @ initial.T)[2] > .2
+
+
 def test_preview_cap_blocks_side_and_top_but_not_overhead():
-    for pos, velocity, blocked in [
-        ((.151, 0, .1), (-.05, 0, 0), True),
-        ((.1, 0, .201), (0, 0, -.05), True),
-        ((.1, 0, .2), (0, 0, .05), False),
-        ((.05, .01, .44), (0, -.05, 0), False),
+    for pos, velocity, blocked, expected in [
+        ((.151, 0, .1), (-.05, 0, 0), True, (0, 0, 0)),
+        ((.1, 0, .201), (0, 0, -.05), True, (0, 0, 0)),
+        ((.1, 0, .2), (-.05, 0, -.02), True, (-.05, 0, 0)),
+        ((.1, 0, .2), (0, 0, .05), False, (0, 0, .05)),
+        ((.05, .01, .44), (0, -.05, 0), False, (0, -.05, 0)),
     ]:
         result, guards = _guard_workspace(np.array(pos), (*velocity, 0, 0, 0), .05, **DEMO)
         assert ('base_guard' in guards) == blocked
-        assert result[:3] == ((0, 0, 0) if blocked else velocity)
+        assert result[:3] == expected
 
 
 @pytest.mark.parametrize('start, velocity', [
@@ -145,3 +184,75 @@ def test_diagonal_push_on_base_wall_slides_tangentially_without_path_guard():
         assert np.linalg.norm(applied[:3]) > 0.02
         assert workspace_margins(pos, **SITE)['base_guard'] >= min(0.0, old_margin) - 1e-9
     assert np.linalg.norm(pos - start) > 0.005
+
+
+def test_clik_vertical_precision_and_position_priority_limit_yield():
+    def slew(current, target, dt, lin_accel=0.60, ang_accel=2.00):
+        out = []
+        for i, (cur, tgt) in enumerate(zip(current, target)):
+            limit = (lin_accel if i < 3 else ang_accel) * dt
+            out.append(cur + max(-limit, min(limit, tgt - cur)))
+        return tuple(out)
+
+    kin = _PiperKinematics()
+    lo, hi = _soft_bounds_rad([(-150, 150), (0, 180), (-170, 0), (-100, 100), (-70, 70), (-120, 120)], 2)
+    q = np.radians([0.0, 80.0, -75.0, 0.0, 40.0, 0.0])
+    target, rot, _ = kin.fk_and_jacobian(q)
+    tip = target
+    applied = (0.0,) * 6
+    x0, y0 = tip[0] * 1000.0, tip[1] * 1000.0
+    dt = 0.02
+
+    # Rise past J5=+68 deg soft limit: active-set projection locks J5, yields wrist pitch,
+    # and keeps climbing straight along (x0, y0) until the 540 mm reach sphere instead of stalling early.
+    saw_j5_yield = False
+    for _ in range(180):
+        slewed = slew(applied, (0.0, 0.0, 0.08, 0.0, 0.0, 0.0), dt)
+        q, tip, rot, target, _, applied, guards, limited, _ = kin.step(q, target, rot, slewed, dt, lo, hi, **SITE)
+        if 'joint_limit_guard' in guards and 'J5' in limited:
+            saw_j5_yield = True
+        if 'reach_guard' in guards:
+            break
+    assert saw_j5_yield
+    assert tip[2] * 1000.0 > 450.0
+    assert abs(tip[0] * 1000.0 - x0) < 1.5
+    assert abs(tip[1] * 1000.0 - y0) < 1.5
+
+    # Drop straight down >400 mm to the 50 mm floor; J5 releases immediately with zero windup.
+    # Allow a brief slew reversal from the reach sphere tangent, then verify <0.5 mm straightness.
+    for _ in range(8):
+        slewed = slew(applied, (0.0, 0.0, -0.08, 0.0, 0.0, 0.0), dt)
+        q, tip, rot, target, _, applied, guards, limited, _ = kin.step(q, target, rot, slewed, dt, lo, hi, **SITE)
+    x_line, y_line = tip[0] * 1000.0, tip[1] * 1000.0
+    max_xy = 0.0
+    for _ in range(320):
+        slewed = slew(applied, (0.0, 0.0, -0.08, 0.0, 0.0, 0.0), dt)
+        q, tip, rot, target, _, applied, guards, limited, _ = kin.step(q, target, rot, slewed, dt, lo, hi, **SITE)
+        xy = ((tip[0] * 1000.0 - x_line) ** 2 + (tip[1] * 1000.0 - y_line) ** 2) ** 0.5
+        max_xy = max(max_xy, xy)
+        if 'floor_guard' in guards:
+            break
+    assert 'floor_guard' in guards
+    assert tip[2] * 1000.0 >= 50.0
+    assert not any(applied)
+    assert max_xy < 0.5
+    assert limited == []
+
+    # Lifting back up (+Z) must work immediately with zero rebound.
+    z_floor = tip[2] * 1000.0
+    for _ in range(15):
+        slewed = slew(applied, (0.0, 0.0, 0.08, 0.0, 0.0, 0.0), dt)
+        q, tip, rot, target, _, applied, guards, limited, _ = kin.step(q, target, rot, slewed, dt, lo, hi, **SITE)
+    assert tip[2] * 1000.0 > z_floor + 8.0
+    assert 'floor_guard' not in guards
+
+    # Push straight outward (+X) until hitting reach sphere; retracting must work.
+    for _ in range(160):
+        slewed = slew(applied, (0.08, 0.0, 0.0, 0.0, 0.0, 0.0), dt)
+        q, tip, rot, target, _, applied, guards, limited, _ = kin.step(q, target, rot, slewed, dt, lo, hi, **SITE)
+    assert 'reach_guard' in guards
+    x_wall = tip[0] * 1000.0
+    for _ in range(15):
+        slewed = slew(applied, (-0.08, 0.0, 0.0, 0.0, 0.0, 0.0), dt)
+        q, tip, rot, target, _, applied, guards, limited, _ = kin.step(q, target, rot, slewed, dt, lo, hi, **SITE)
+    assert tip[0] * 1000.0 < x_wall - 8.0

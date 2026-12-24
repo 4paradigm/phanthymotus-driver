@@ -59,18 +59,37 @@ def _mat_to_rpy_deg(rot):
     return [math.degrees(roll), math.degrees(pitch), math.degrees(yaw)]
 
 
+def line_origin(pos, target, direction):
+    """Keep the lateral reference, but drop residuals left by a direction change."""
+    reference = target + direction * ((pos - target) @ direction)
+    return pos.copy() if np.linalg.norm(pos - reference) > CROSS_TRACK_M else reference
+
+
+def _progress_direction(delta, velocity, dt):
+    """Allow only forward progress, bounded speed and small off-axis error."""
+    speed = np.linalg.norm(velocity)
+    if not math.isfinite(speed) or speed == 0 or dt <= 0:
+        return None
+    direction = np.asarray(velocity) / speed
+    travel = float(delta @ direction)
+    if 0 < travel <= speed * dt + 1e-5 and np.linalg.norm(delta - travel * direction) <= .25 * travel:
+        return direction
+    return None
+
+
 def path_reference(start, tip, reference, velocity, dt):
     """Project onto the requested line, never onto the previous off-line tip."""
-    speed = np.linalg.norm(velocity)
-    direction = np.asarray(velocity) / speed
-    delta = tip - start
-    travel = float(delta @ direction)
+    direction = _progress_direction(tip - start, velocity, dt)
+    if direction is None:
+        return None
     projected = reference + direction * ((tip - reference) @ direction)
-    if (0 < travel <= speed * dt + 1e-5
-            and np.linalg.norm(delta - travel * direction) <= .25 * travel
-            and np.linalg.norm(tip - projected) <= CROSS_TRACK_M):
-        return projected
-    return None
+    return projected if np.linalg.norm(tip - projected) <= CROSS_TRACK_M else None
+
+
+def follows_pivot(pivot, tip, before, after, angular, dt):
+    """Rotation in the base frame must not walk the tip away from the pivot."""
+    return (np.linalg.norm(tip - pivot) <= CROSS_TRACK_M
+            and _progress_direction(_log_so3(after @ before.T), angular, dt) is not None)
 
 
 def workspace_margins(pos, *, z_min_m, r_min_m, r_max_m, base_top_m=None):
@@ -126,7 +145,7 @@ def _guard_workspace(pos, twist, dt, *, z_min_m, r_min_m, r_max_m, base_top_m=No
             and r_xy <= r_min_m and v[2] < 0):
         v[2] = 0.
         guards.append('base_guard')
-    below_cap = base_top_m is None or min(pos[2], pos[2] + dt * v[2]) <= base_top_m
+    below_cap = base_top_m is None or min(pos[2], pos[2] + dt * v[2]) < base_top_m - 1e-6
     if below_cap and r_xy > 1e-6:
         radial = xy / r_xy
         inward = float(np.dot(v[:2], radial))
@@ -181,20 +200,18 @@ class _PiperKinematics:
 
     def fk_and_jacobian(self, q_rad):
         transform = np.eye(4)
-        origins, axes = [], []
-        for (tf, axis), angle in zip(self._chain, q_rad):
+        origins = np.empty((6, 3))
+        jac = np.empty((6, 6))
+        rot = np.eye(4)
+        for i, ((tf, axis), angle) in enumerate(zip(self._chain, q_rad, strict=True)):
             transform = transform @ tf
-            origins.append(transform[:3, 3].copy())
-            axes.append((transform[:3, :3] @ axis).copy())
-            rot = np.eye(4)
+            origins[i] = transform[:3, 3]
+            jac[3:, i] = transform[:3, :3] @ axis
             rot[:3, :3] = _rot_axis(axis, float(angle))
             transform = transform @ rot
         tip = transform @ self._tip
         pos = tip[:3, 3]
-        jac = np.empty((6, 6), dtype=float)
-        for i in range(6):
-            jac[:3, i] = np.cross(axes[i], pos - origins[i])
-            jac[3:, i] = axes[i]
+        jac[:3] = np.cross(jac[3:].T, pos - origins).T
         return pos, tip[:3, :3], jac
 
     def step(self, q_rad, target_pos, target_rot, twist, dt, lo_rad, hi_rad, *,
@@ -204,30 +221,31 @@ class _PiperKinematics:
         sigma_min = float(np.linalg.svd(jac, compute_uv=False)[-1])
         velocity = np.asarray(twist[:3], dtype=float)
         speed = np.linalg.norm(velocity)
-        if not speed or dt <= 0:
-            return self._step(q_rad, target_pos, target_rot, twist, dt, lo_rad, hi_rad,
-                              pos, rot, jac, sigma_min, workspace)
+        if dt <= 0 or not any(twist):
+            return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, [], [], sigma_min
 
-        # Preserve the lateral reference across retries and blocked
-        # ticks, but re-anchor when a direction change places pos off the old line.
-        direction = velocity / speed
-        reference = target_pos + direction * ((pos - target_pos) @ direction)
-        if float(np.linalg.norm(pos - reference)) > CROSS_TRACK_M:
-            reference = pos.copy()
+        # A rotation-only command keeps its original pivot, even on a rejected tick.
+        reference = line_origin(pos, target_pos, velocity / speed) if speed else target_pos
         for scale in (1., .5):
-            result = self._step(q_rad, reference, target_rot, twist, dt * scale, lo_rad, hi_rad,
+            # Retry rotation locally if returning to the exact pivot would deepen
+            # a boundary violation. Both candidates are checked against the original pivot.
+            origin = pos if not speed and scale < 1 else reference
+            result = self._step(q_rad, origin, target_rot if speed else rot, twist, dt * scale, lo_rad, hi_rad,
                                 pos, rot, jac, sigma_min, workspace)
             q, tip, rotation, _, goal_rot, applied, guards, limited, _ = result
-            eff_vel = np.asarray(applied[:3], dtype=float)
             ws_guarded = any(g in WORKSPACE_GUARDS for g in guards)
-            if float(np.linalg.norm(eff_vel)) > 0.0:
+            if any(applied[:3]):
                 path_ref = pos if ws_guarded else reference
-                projected = path_reference(pos, tip, path_ref, eff_vel, dt * scale)
-                if projected is not None:
-                    return (q, tip, rotation, projected, goal_rot, tuple(x * scale for x in applied),
-                            guards, limited, sigma_min)
-            elif ws_guarded:
+                projected = path_reference(pos, tip, path_ref, applied[:3], dt * scale)
+            elif not speed and follows_pivot(reference, tip, rot, rotation, applied[3:], dt * scale):
+                projected, goal_rot = reference, rotation
+            elif ws_guarded and speed:
                 return q_rad, pos, rot, reference, rot.copy(), (0.0,) * 6, guards, limited, sigma_min
+            else:
+                continue
+            if projected is not None:
+                return (q, tip, rotation, projected, goal_rot, tuple(x * scale for x in applied),
+                        guards, limited, sigma_min)
         guards.append('path_guard')
         return q_rad, pos, rot, reference, rot.copy(), (0.0,) * 6, guards, limited, sigma_min
 
@@ -249,8 +267,14 @@ class _PiperKinematics:
         next_tgt_pos = target_pos + np.asarray(guarded_twist[:3], dtype=float) * dt
         next_tgt_rot = _exp_so3(np.asarray(guarded_twist[3:], dtype=float) * dt) @ target_rot
 
-        pure_translation = any(guarded_twist[:3]) and not any(guarded_twist[3:])
-        q_cur, limited = self._solve(q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, pure_translation)
+        # Weight position in the mixed metre/radian residual. A pivot has
+        # zero requested translation; prioritize it over angular travel.
+        position_weight = 1
+        if not any(guarded_twist[:3]):
+            position_weight = 40
+        elif not any(guarded_twist[3:]):
+            position_weight = 10
+        q_cur, limited = self._solve(q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, position_weight)
         new_pos, new_rot, _ = self.fk_and_jacobian(q_cur)
         if limited:
             guards.append('joint_limit_guard')
@@ -259,7 +283,7 @@ class _PiperKinematics:
                 v = np.asarray(guarded_twist[:3]) * (dt / 2)
                 w = np.asarray(guarded_twist[3:]) * (dt / 2)
                 next_tgt_pos, next_tgt_rot = target_pos + v, _exp_so3(w) @ rot
-                q_cur, retry_limits = self._solve(q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, pure_translation)
+                q_cur, retry_limits = self._solve(q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, position_weight)
                 limited = sorted(set(limited).union(retry_limits))
                 new_pos, new_rot, _ = self.fk_and_jacobian(q_cur)
                 if (np.linalg.norm(next_tgt_pos - new_pos) > MAX_CONSTRAINED_POS_ERR_M
@@ -297,10 +321,8 @@ class _PiperKinematics:
             return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, guards, limited, sigma_min
         return q_cur, new_pos, new_rot, next_tgt_pos, next_tgt_rot, guarded_twist, guards, limited, sigma_min
 
-    def _solve(self, q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, pure_translation):
-        # Tighten position tracking for pure translation.
-        # Keep the existing damped solve and all joint bounds.
-        tolerance = 1e-8 if pure_translation else 1e-4
+    def _solve(self, q_rad, next_tgt_pos, next_tgt_rot, lo_rad, hi_rad, lam, position_weight):
+        tolerance = 1e-8 if position_weight > 1 else 1e-4
         q_cur = q_rad.copy()
         limited_set = set()
         for _ in range(3):
@@ -323,11 +345,11 @@ class _PiperKinematics:
                 else:
                     j_w = j_sub
                     e_w = err
-                if pure_translation:
+                if position_weight > 1:
                     j_w = j_w.copy()
                     e_w = e_w.copy()
-                    j_w[:3] *= 10
-                    e_w[:3] *= 10
+                    j_w[:3] *= position_weight
+                    e_w[:3] *= position_weight
                 dq_sub = j_w.T @ np.linalg.solve(j_w @ j_w.T + (lam * lam) * np.eye(6), e_w)
                 dq = np.zeros(6, dtype=float)
                 dq[idx] = dq_sub

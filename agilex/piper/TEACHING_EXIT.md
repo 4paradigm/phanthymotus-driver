@@ -1,12 +1,14 @@
 # Exit teaching and hold
 
-On the opt-in PiPER gamepad card, explicitly select
+On the PiPER gamepad card, start input monitoring first, then explicitly select
 `teleop_control.exit_teaching_and_hold` with `workspace_clear=true` and
 `take_control=true`. This synchronous operation shares the arm mutex and
 requires the existing deployment motion permission. It cannot grant permission.
 Keep the workspace clear: switching modes can restore stiffness. Release the
-gamepad before the request and keep it neutral if connected. No `arm_control`
-card is needed. Start, deadman and Arm never request this switch.
+gamepad before the request and keep it sending fresh released frames. In
+single-card dual mode both sessions must be disarmed; specify `side: left`
+or `side: right`. Only that arm is switched. No `arm_control` card is needed.
+Start, deadman and Arm never request this switch.
 
 The action requires fresh, finite, in-limit joint feedback, no fault, all six
 arm motors already enabled, and teaching recording/playback stopped. It queries

@@ -25,14 +25,6 @@ class _DualPeerLink:
     def is_settled(self):
         return self._peer().is_settled()
 
-    def has_input_fault(self):
-        return self._peer().has_input_fault()
-
-    def is_ready_for_peer_stream(self):
-        peer = self._peer()
-        return (peer.hardware_state() == 'armed' and peer.is_settled()
-                and not peer.is_cancel_requested() and not peer.has_input_fault())
-
     def request_cancel(self):
         self._peer().request_cancel()
 
@@ -56,6 +48,7 @@ class DualTeleopControl:
         self.arms = {}
         self.lock = threading.RLock()
         self.lifecycle = threading.RLock()
+        self._stopping = False
         for side in ('left', 'right'):
             params = arms[side]
             if not isinstance(params, dict) or set(params) - {'can_interface', 'workspace', 'tip_offset_z_m'}:
@@ -75,8 +68,13 @@ class DualTeleopControl:
                 local['data_dir'] = str(runtime.data_dir / 'teleop-right')
                 owner = PiperRuntime(local)
             peer_side = 'right' if side == 'left' else 'left'
-            arm = TeleopControl(ros, local, runtime=owner, lock=self.lock,
-                                peer=_DualPeerLink(self.arms, peer_side))
+            try:
+                arm = TeleopControl(ros, local, runtime=owner, lock=self.lock,
+                                    peer=_DualPeerLink(self.arms, peer_side))
+            except Exception:
+                if side == 'right':
+                    owner.stop()
+                raise
             self.arms[side] = arm
         self.left, self.right = self.arms['left'], self.arms['right']
 
@@ -100,14 +98,11 @@ class DualTeleopControl:
         pass
 
     def _info(self):
-        for arm in self.arms.values():
-            arm.drain_preview()
         with self.lock:
-            states = {side: arm.snapshot_info(drain=False) for side, arm in self.arms.items()}
-            return {'state': states['left']['state'], 'mode': 'dual', 'arms': states,
-                    'dry_run': all(s['dry_run'] for s in states.values()),
-                    'ready_to_select': all(s['settled_for_selection'] and s['input_state'] == 'ready'
-                                           for s in states.values())}
+            states = {side: arm.snapshot_info() for side, arm in self.arms.items()}
+            ready = all(s['settled_for_selection'] and s['input_state'] == 'ready' for s in states.values())
+            return {'state': 'stopping' if self._stopping else states['left']['state'],
+                    'mode': 'dual', 'arms': states, 'ready_to_select': ready and not self._stopping}
 
     def _cancel(self):
         # Signal both before waiting for either worker's measured hold.
@@ -115,26 +110,38 @@ class DualTeleopControl:
             arm.request_cancel()
 
     def stop(self):
-        with self.lifecycle:
-            with self.lock:
-                prior = {side: arm.is_prior_unconfirmed() for side, arm in self.arms.items()}
+        self._stop_sessions(unbind=True)
+
+    def _stop_sessions(self, *, unbind):
+        with self.lock:
+            if unbind:
+                self._stopping = True
+            prior = {side: arm.is_prior_unconfirmed() for side, arm in self.arms.items()}
+            self._cancel()
+        # A synchronous teaching exit may be waiting for the SDK. Signal first;
+        # never report success or close its handle if the operation is stuck.
+        if not self.lifecycle.acquire(timeout=2.0):
+            raise RuntimeError('Dual teleop is still stopping; stop not confirmed.')
+        try:
             self._cancel()
             errors = []
-            try:
-                self.left.stop(clear_unconfirmed=prior['left'])
-            except Exception as exc:
-                errors.append(exc)
-            try:
-                self.right.stop(clear_unconfirmed=prior['right'])
-            except Exception as exc:
-                errors.append(exc)
-            finally:
+            for side, arm in self.arms.items():
                 try:
-                    self.right.runtime.disconnect()
+                    if unbind:
+                        arm.stop(clear_unconfirmed=prior[side])
+                        if side == 'right':
+                            arm.runtime.disconnect()
+                    else:
+                        arm.disarm()
                 except Exception as exc:
                     errors.append(exc)
             if errors:
                 raise errors[0]
+            if unbind:
+                with self.lock:
+                    self._stopping = False
+        finally:
+            self.lifecycle.release()
 
     def dispatch(self, action, args):
         if action in ('info', 'trace', 'stop', 'disarm'):
@@ -146,28 +153,19 @@ class DualTeleopControl:
         if action == 'trace':
             with self.lock:
                 return {'arms': {side: arm.dispatch(action, args) for side, arm in self.arms.items()}}
-        if action == 'stop':
-            self.stop()
+        if action in ('stop', 'disarm'):
+            self._stop_sessions(unbind=action == 'stop')
             return self._info()
-        if action == 'disarm':
-            self._cancel()
-            with self.lifecycle:
-                self._cancel()
-                errors = []
-                for arm in self.arms.values():
-                    try:
-                        arm.disarm()
-                    except Exception as exc:
-                        errors.append(exc)
-                if errors:
-                    raise errors[0]
-                return self._info()
         with self.lifecycle:
+            with self.lock:
+                if self._stopping:
+                    raise RuntimeError('Retry stop before restarting dual teleop.')
             if action == 'start':
                 self.left.dispatch(action, args)
                 with self.lock:
                     self.right.attach_shared_input(self.left)
-                    self.right.apply_viewpoint(self.left.invert_x, self.left.invert_y)
+                    if self.left.hardware_state() == self.right.hardware_state() == 'disarmed':
+                        self.right.apply_viewpoint(self.left.invert_x, self.left.invert_y)
                 return self._info()
             if action not in ('arm', 'exit_teaching_and_hold'):
                 raise ValueError('Unsupported dual teleop action')

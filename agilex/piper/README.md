@@ -1,6 +1,6 @@
 # PiPER arm control and monitoring
 
-### Gamepad teleoperation (dry-run by default)
+### Gamepad teleoperation (input-only on start)
 
 `teleop_control` is registered by default (`teleop_control.enabled: true`; set
 `false` to omit the card) using the shipped joint limits. Connect one same-host
@@ -8,23 +8,28 @@
 provides the `sony/dualsense` producer and public `common/teleop_contract.py`
 gamepad validator; until #937 lands, a self-contained local validator handles
 the same wire contract without accessing `common` internals).
-`start` binds the topic in **dry-run preview** without opening CAN or sending
-motion commands (and accepts optional `invert_x` / `invert_y` booleans for
-front-facing operators). Release L1/R1 once, then hold the configured deadman
-(`deadman_side`: `any` default, or `left`/`right` for dual-arm routing) to drive
-Cartesian end-effector motion via pure-NumPy damped least-squares CLIK over
-`resource/upstream/piper_description.urdf` (`tip_offset_z_m: 0.1358` gripper tip
-default; set `0.0` for the Joint 6 flange):
+`start` binds the topic for **input monitoring only** without opening CAN,
+running virtual simulation, or sending motion commands (and accepts optional
+`invert_x` / `invert_y` booleans for front-facing operators). Release L1/R1
+once, then hold the configured deadman (`deadman_side`: `any` default, or
+`left`/`right` for dual-arm routing) to verify live `input_state` and requested
+`twist` (once armed, drives Cartesian end-effector motion via pure-NumPy damped
+least-squares CLIK over `resource/upstream/piper_description.urdf`,
+`tip_offset_z_m: 0.1358` gripper tip default; set `0.0` for the Joint 6 flange):
 - `LY` / `-LX`: base-frame X / Y translation; `R2` / `L2`: +Z / -Z translation
 - `D-Pad X` / `RY` / `RX`: Roll / Pitch / Yaw angular velocity
 - `Circle` / `Square` / `Cross`: open / close / toggle gripper; `Triangle`: toggle boost
 - `PS`: request a software stop (`ps_stop`); not a physical emergency stop.
 
 The first disconnected heartbeat does not select a device. After a disconnect,
-a disarmed preview accepts a newer connection epoch from the same device,
+a disarmed session accepts a newer connection epoch from the same device,
 instance and space only with buttons released. A source change during hardware
 control ends the session. Stop and start to bind another device; reconnecting
 does not restore motion permission or arm the session automatically.
+Arm requires a fresh released input. A press during initialization or a
+delayed press stamped before takeover requires another release. Boost toggled
+while monitoring does not carry into a hardware session. PS is a software
+stop request only; keep an independent physical stop available.
 
 **Single-card dual mode (opt-in, alternating only).** One driver registers
 one `teleop_control` consuming one gamepad stream. The primary runtime and
@@ -48,7 +53,7 @@ secondary runtime uses a separate lock under `data_dir/teleop-right`. These
 file locks do not exclude unrelated controllers using other data directories.
 Both interfaces must be exclusively assigned to this deployment.
 
-Start binds one subscription for both previews. With both sides disarmed,
+Start binds one subscription for both arms. With both sides disarmed,
 teaching exit accepts a required `side` (left or right) and the two existing
 confirmations. Arm each side separately with the same confirmations and
 released gamepad. Neither side accepts hardware movement until both sessions
@@ -58,7 +63,10 @@ deadman before both arms are armed and settled records `input_release_required`
 with `input_error` (for example `waiting_for_peer_settle`) without disarming. After
 release, selection requires stable feedback for at least 0.5 s and controller
 idle; this is not an independent safety-rated stop. A streaming failure requests
-peer cancellation. Disarm and Stop apply to both sides. Inspect `info.arms`
+peer cancellation. An expired peer sample or revoked peer permission blocks
+submission even if the other worker has not run yet. Disarm and Stop apply
+to both sides. If Stop times out, `state: "stopping"` blocks restart: check the
+arms and retry Stop; do not disconnect a bus during a pending hold. Inspect `info.arms`
 and `trace.arms` separately, particularly for unconfirmed stops. There is no
 inter-arm collision detection or synchronized motion. Use only isolated,
 non-overlapping workspaces; never use for common loads.
@@ -110,16 +118,18 @@ direction of movement; inspect `hardware_state` and `hardware_reason`.
 `info.limits` reports signed J1–J6 soft margins (degrees), modeled base,
 floor and reach margins (mm), and minimum Jacobian singular value. Negative
 means beyond that software boundary, not necessarily a physical collision.
-Check the source: preview or last loop feedback (age since local loop sample,
-not encoder time). `trace` retains up to 40 feedback samples with previous
+`limits` reports `source: "last_feedback"` (age since local loop sample, not
+encoder time), and is `null` before hardware feedback arrives. `trace` retains
+up to 40 feedback samples with previous
 targets, requested twists and guards until the next arm request. Repeated
 idle samples are coalesced; the trace is not a fixed-duration recording.
 `hardware_gripper_enabled` defaults to `false` so initial real-arm trials stay
-six-axis only. When enabled, arming syncs the initial open/closed toggle state
-from live gripper feedback and requires the gripper motor to be already enabled
-(disarm/stop never drops an active grasp). Pending gripper inputs are discarded
-on release. Input faults
-during control are latched across incoming frames. Joint and gripper submissions
+six-axis only. When requested, the gripper must already be enabled, healthy
+and reporting fresh feedback. Otherwise takeover fails before movement.
+A gripper feedback fault during control ends the session. Pending gripper
+commands are discarded on release; Disarm and Stop do not command the
+gripper to open. Input faults during control are latched across incoming
+frames. Joint and gripper submissions
 recheck the deadman, input age and permission after feedback reads. Releasing
 during a submission can end the session (`deadman_released_during_submission`).
 A target must meet both the step and feedback lead limits after SDK rounding;
@@ -132,15 +142,21 @@ submission is not confirmation of physical standstill. A failed hold enters
 `stop_unconfirmed` and blocks re-arming until inspected and cleared via `stop`.
 
 `start` returns lifecycle `state: "ready"` (`stop` returns `"idle"`); `info`
-reports `state`, `input_state`, `input_error`, joints, Cartesian pose (`mm`,
-`deg`), active workspace/singularity guards, `limited_joints`, `manipulability`,
+reports `state`, `input_state` (`idle`, `waiting`, `ready`, `active`, or fault
+states), `input_error`, and the last accepted feedback, not the submitted
+targets. `joints_deg` comes from the encoders. `pose_mm_deg`, `manipulability`
+and `limits` are modeled from the same sample, not independent TCP
+measurements. `gripper_mm` is measured width when enabled; `gripper_closed`
+is the lower-half-of-range heuristic, not grasp confirmation. These fields
+are null until sampled, retained for diagnosis after Disarm and cleared on
+Stop or a new Arm. Also inspect active guards, `limited_joints`,
 `hardware_state`, `tracking_error_deg`, `max_tracking_error_seen_deg`,
-`hold_submitted`, `recent_events`, gripper opening, slew-limited twist, and
-input age. Read `constraint_state` separately: `inactive` (no current preview),
-`clear`, `damped` (near singularity), `limited` (constrained request), or
-`blocked` (step suppressed). These describe solver output, not motion permission
-or physical progress. A hardware exit is reported by `hardware_state` and
-`hardware_reason`; it never auto-rearms.
+`hold_submitted`, `recent_events`, slew-limited or requested `twist`, and
+input age. Read `constraint_state` separately: `inactive` (unless hardware is
+streaming with active input), `clear`, `damped` (near singularity), `limited`
+(constrained request), or `blocked` (step suppressed). These describe solver
+output, not motion permission or physical progress. A hardware exit is reported
+by `hardware_state` and `hardware_reason`; it never auto-rearms.
 
 Body: `teleop_control.joint_margin_deg` defaults to 2 degrees inside the effective
 joint limits. The former `workspace.joint_margin_deg` is accepted instead, not
@@ -151,12 +167,16 @@ Defaults are compatibility guards, not measurements of a particular workstation.
 
 The solver projects predicted boundary crossings, retries a translation-error
 rejection once at half rate, and checks modeled tip margins after IK and after
-hardware command rounding. Preview and hardware share the direction and
-0.5 mm modeled cross-track checks regardless of the reach sphere. Hardware scales
+hardware command rounding. Both checks enforce direction and 0.5 mm modeled
+cross-track bounds regardless of the reach sphere. Hardware scales
 the entire step to the tightest joint step or feedback lead allowance before
 per-axis SDK rounding checks. The next slew starts from the scaled request.
-A rejected translation reports `path_guard`; this is not a guarantee of physical
-TCP accuracy. An already negative workspace margin may not get worse.
+During a continuous pure rotation, keep the modeled tip within 0.5 mm of
+the original pivot. Check angular progress and off-axis error before and
+after rounding. If full and reduced steps cannot preserve the request,
+stop that step (`path_guard` or a workspace guard) rather than re-anchor
+on a drifting tip. These checks do not guarantee physical TCP accuracy.
+An already negative workspace margin may not get worse.
 These are discrete target checks only: no swept-volume, other-arm, cable,
 person or full-tool collision detection. Verify installation, tool geometry,
 lag and stopping behavior under supervision before real use.
