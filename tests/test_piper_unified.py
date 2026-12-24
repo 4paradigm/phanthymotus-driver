@@ -103,7 +103,7 @@ class UnifiedTests(unittest.TestCase):
         definition = yaml.safe_load((Path(__file__).resolve().parents[1] / 'agilex/piper/driver.yaml').read_text())
         config = {**self.config, 'three_view': {'enabled': True, 'sources': THREE_VIEW_SOURCES},
                   'dual_arm': {
-                      'enabled': True, 'left_can_interface': 'canb', 'right_can_interface': 'cana',
+                      'enabled': True, 'left_can_interface': 'can_b', 'right_can_interface': 'can_a',
                       'left_xyz_rpy': [0, 0, 0, 0, 0, 0], 'right_xyz_rpy': [0, -.740, 0, 0, 0, 0]}}
         bundle = DriverBundle(build_plugins(config, 'piper_arm1', None))
         self.addCleanup(bundle.stop_all)

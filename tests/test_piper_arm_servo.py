@@ -50,7 +50,7 @@ class PairTests(unittest.TestCase):
         return json.dumps(data)
 
     def test_pair(self):
-        self.assertEqual([a.driver.can_name for a in self.servo.arms], ['canb', 'cana'])
+        self.assertEqual([a.driver.can_name for a in self.servo.arms], ['can_b', 'can_a'])
         self.assertEqual([j['name'] for j in self.frame()['joints']], NAMES)
         display = self.bundle.dispatch('model', {})['urdf']
         for name in NAMES:
@@ -131,7 +131,7 @@ class PairTests(unittest.TestCase):
         self.assertFalse(any(a.driver.arm.calls for a in self.servo.arms))
 
     def test_config_and_permission(self):
-        for change in [dict(right_can_interface='canb'), dict(right_xyz_rpy=None),
+        for change in [dict(right_can_interface='can_b'), dict(right_xyz_rpy=None),
                        dict(calibration_verified=False)]:
             with self.assertRaises(ValueError):
                 build_plugins(dict(self.config, dual_arm=dict(self.config['dual_arm'], **change)), 'pair', None)
