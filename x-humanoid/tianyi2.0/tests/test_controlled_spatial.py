@@ -630,7 +630,6 @@ def test_load_map_same_map_localized_keeps_chassis_untouched(tmp_path):
     [
         (cs._MIN_LOCALIZATION_QUALITY - 1, (_VALID_STCM, None), {"raw": False}),
         (60, (b"garbage", None), {"raw": False}),
-        (60, (_VALID_STCM, None), {"raw": True}),
     ],
 )
 def test_load_map_same_map_reloads_when_not_reusable(
@@ -650,6 +649,68 @@ def test_load_map_same_map_reloads_when_not_reusable(
     assert "clear_map" in calls
     assert "upload_map" in calls
     assert "set_pose_init" in calls
+
+
+@pytest.mark.parametrize(
+    "mapping_status",
+    [
+        {"raw": True},
+        {"error": "HTTP 500 mapping status"},
+        "not-a-dict",
+        None,
+    ],
+)
+def test_load_map_refuses_when_chassis_mapping_or_status_unreadable(tmp_path, mapping_status):
+    """A chassis still mapping (e.g. after a driver restart) must not be cleared and re-uploaded."""
+    slamtec = FakeSlamtecClient()
+    slamtec.mapping_status = mapping_status
+    slamtec.current_map = (_VALID_STCM, None)
+    slamtec.quality = {"raw": 60}
+
+    plugin = _make_plugin(tmp_path, slamtec)
+    _seed_map(plugin, tmp_path, "F5_new")
+    plugin._set_active_map("F5_new")
+
+    res = plugin.dispatch("load_map", {"map_name": "F5_new"})
+
+    assert "error" in res
+    forbidden = {
+        "clear_map",
+        "clear_lines",
+        "clear_rectangle_areas",
+        "clear_pois",
+        "upload_map",
+        "set_pose_init",
+        "recover_localization",
+    }
+    assert set(slamtec.call_names()).isdisjoint(forbidden)
+    assert plugin._active_map == "F5_new"
+
+
+def test_load_map_mismatch_never_raises_when_map_file_vanishes_or_open_fails(tmp_path, monkeypatch):
+    slamtec = FakeSlamtecClient()
+    slamtec.current_map = (_VALID_STCM, None)
+    slamtec.quality = {"raw": 60}
+    slamtec.action_status_responses = [{"state": {"status": 4, "result": 0, "reason": ""}}]
+
+    plugin = _make_plugin(tmp_path, slamtec)
+    map_path = _seed_map(plugin, tmp_path, "F5_new")
+
+    def fail_open(*_args, **_kwargs):
+        raise OSError("No such file or directory")
+
+    monkeypatch.setattr(cs, "open", fail_open, raising=False)
+    monkeypatch.setattr(cs.os.path, "isfile", lambda _p: True)
+
+    reason = plugin._chassis_map_mismatch("F5_new", {"pcd_path": str(map_path)})
+    assert reason is not None and "unreadable" in reason
+
+    def boom():
+        raise RuntimeError("rpc exploded")
+
+    slamtec.get_current_map = boom
+    reason = plugin._chassis_map_mismatch("F5_new", {"pcd_path": str(map_path)})
+    assert reason is not None and "unavailable" in reason
 
 
 def test_load_map_quality_at_threshold_keeps_map(tmp_path):
