@@ -505,7 +505,9 @@ class MicPlugin:
         self._thread = None
         self._running = False
         self._wanted = False
-        self._release_xos_chat = False
+        # True once the canvas explicitly started this card: from then on the
+        # card owns the audio route and every (re)start may release XOS chat.
+        # The passive boot start never sets it, so booting cannot end chat.
         self._explicit_owner = False
         self._audio_pause_depth = 0
         self._starting_gen = None
@@ -608,10 +610,7 @@ class MicPlugin:
         with self._lock:
             if self._audio_pause_depth > 0 or self._wanted:
                 self._audio_pause_depth += 1
-            preserve_release = self._release_xos_chat or self._explicit_owner
-            if preserve_release:
-                self._release_xos_chat = True
-        self._stop_internal(preserve_release=preserve_release, for_audio=True)
+        self._stop_internal(for_audio=True)
 
     def resume_after_audio(self) -> None:
         with self._lock:
@@ -646,7 +645,6 @@ class MicPlugin:
                 self._wanted = True
                 self._audio_pause_depth = 0
                 if release_xos_chat:
-                    self._release_xos_chat = True
                     self._explicit_owner = True
                 self._last_error = None
                 self._pending_message = "starting Q5 microphone"
@@ -684,7 +682,7 @@ class MicPlugin:
                 with self._lock:
                     if not self._is_active_attempt(start_gen):
                         return
-                    should_release = self._release_xos_chat
+                    should_release = self._explicit_owner
 
                 chat_on, chat_error = _q5_xos_chat_is_on(
                     self._xos_http_base,
@@ -785,7 +783,6 @@ class MicPlugin:
                         else:
                             self._running = True
                             self._active_device = device
-                            self._release_xos_chat = False
                             self._last_error = None
                             self._pending_message = "waiting for Q5 microphone ALSA capture"
                             self._logged_statuses.clear()
@@ -937,14 +934,12 @@ class MicPlugin:
             self._terminate_process(detached)
 
     def stop(self):
-        self._stop_internal(preserve_release=False, for_audio=False)
+        self._stop_internal(for_audio=False)
 
-    def _stop_internal(self, *, preserve_release: bool = False, for_audio: bool = False):
+    def _stop_internal(self, *, for_audio: bool = False):
         with self._lock:
             self._generation += 1
             self._wanted = False
-            if not preserve_release:
-                self._release_xos_chat = False
             if not for_audio:
                 self._explicit_owner = False
                 self._audio_pause_depth = 0

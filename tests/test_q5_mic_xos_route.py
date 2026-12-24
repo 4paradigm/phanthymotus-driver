@@ -848,3 +848,59 @@ def test_explicit_start_on_running_boot_mic_records_explicit_owner():
         assert _wait_running(mic)["state"] == "running"
         assert set_calls == ["/robot/chat/quit_chat?lang=zh"]
         assert m["Popen"].call_count == 2
+
+
+def _wait_state(mic, state: str, timeout: float = 2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        info = mic.dispatch("info", {})
+        if info["state"] == state:
+            return info
+        time.sleep(0.01)
+    return mic.dispatch("info", {})
+
+
+def _stream_ends_then_chat_rearms(explicit: bool):
+    """Run a mic until its stream ends, re-arm XOS chat, then fire one retry tick."""
+    mic = _make_mic()
+    chat_state = {"on": False}
+    set_calls = []
+    procs = []
+
+    def spawn(*_a, **_kw):
+        procs.append(_FakeProc(first_frame=True))
+        return procs[-1]
+
+    with _mic_env(
+        mic,
+        _q5_xos_chat_is_on={"side_effect": lambda *_a, **_kw: (chat_state["on"], None)},
+        _q5_xos_chat_set={"side_effect": lambda _b, p, **_kw: set_calls.append(p) or (True, None)},
+        Popen={"side_effect": spawn},
+    ), patch.object(mic, "_schedule_retry"):
+        if explicit:
+            mic.dispatch("start", {})
+        else:
+            mic.start()
+        assert _wait_running(mic)["state"] == "running"
+        procs[0].closed.set()  # remote capture exits on its own
+        assert _wait_state(mic, "error")["state"] == "error"
+        chat_state["on"] = True  # e.g. someone re-enabled XOS voice chat
+        mic.start(_from_retry=True)
+        return mic.dispatch("info", {}), set_calls, len(procs)
+
+
+def test_explicit_owner_reclaims_route_after_stream_ends():
+    # The canvas started this card, so it keeps owning the audio route: a
+    # retry after the stream died releases XOS chat again instead of waiting
+    # for it forever.
+    info, set_calls, spawned = _stream_ends_then_chat_rearms(explicit=True)
+    assert set_calls == ["/robot/chat/quit_chat?lang=zh"]
+    assert spawned == 2
+    assert info["state"] in ("loading", "running")
+
+
+def test_passive_boot_mic_never_releases_chat_after_stream_ends():
+    info, set_calls, spawned = _stream_ends_then_chat_rearms(explicit=False)
+    assert set_calls == []
+    assert spawned == 1
+    assert info["state"] == "loading"
