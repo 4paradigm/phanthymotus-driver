@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from dataclasses import replace
 import json
 import math
@@ -387,6 +388,7 @@ class InexSession:
         estop = self.messages[ESTOP][1].get("estop_active")
         # iNex encodes e-stop as an integer or JSON boolean.
         emergency = int(estop) if type(estop) is bool else _integer(estop, "emergency stop")
+        # A negative bitmask is invalid; its sign extension must not imply power.
         powered = powered_mask >= 0 and bool(powered_mask & (1 << self.power_bit))
         return _integer(system.get("state"), "system state"), powered, emergency
 
@@ -613,10 +615,10 @@ class InexSession:
 
 
 class InexJointController:
-    """Synchronous JointController API, with an event loop for the held lease.
+    """JointController API and shared owner for Helios iNex motion sessions.
 
-    The arm_control and waist cards share one instance. It holds at most one
-    iNex session and rejects a second acquire while a part owns it.
+    Arm, waist and head share one instance and one motion-session reservation.
+    The head runs its PTP session on the caller's event loop.
     """
 
     def __init__(self, url):
@@ -629,13 +631,25 @@ class InexJointController:
         """Host artefacts this backend is missing; empty when motion can run."""
         return [] if not self.native else missing_motion_artifacts()
 
-    def acquire(self, side, *, ready=True):
-        if side not in PARTS:
-            raise ValueError(f"unsupported waypoint part: {side}")
+    def _reserve(self, side):
         with self._owner:
             if self._side is not None:
                 raise RuntimeError(f"iNex session already in use by {self._side}")
             self._side = side
+
+    @contextmanager
+    def reserve_head(self):
+        self._reserve("head")
+        try:
+            yield self.url
+        finally:
+            with self._owner:
+                self._side = None
+
+    def acquire(self, side, *, ready=True):
+        if side not in PARTS:
+            raise ValueError(f"unsupported waypoint part: {side}")
+        self._reserve(side)
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, name="helios-inex", daemon=True)
         self._thread.start()
@@ -727,7 +741,7 @@ class InexJointController:
         self._call(side, "stop", timeout=30 if self.native else 15)
 
     def release(self, side):
-        if side != self._side:
+        if side not in PARTS or side != self._side:
             raise RuntimeError("cannot release a different iNex session")
         try:
             if self._session is not None:
@@ -737,4 +751,5 @@ class InexJointController:
             self._thread.join(timeout=3)
             if not self._thread.is_alive():
                 self._loop.close()
-            self._session = self._loop = self._thread = self._side = None
+            with self._owner:
+                self._session = self._loop = self._thread = self._side = None

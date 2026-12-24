@@ -31,9 +31,9 @@
 
 运动需要 `confirm_motion=true`。请先通过 iNex HMI 准备头部上电和关节位置模式。执行时以实时软限位与模型限位的交集校验目标，以 50% 位置控制速度执行。`move_pos` 和 `look_at` 受理后返回 `action_id`，Core 在收到 ACP 完成前保留 `head`、`arm`、`waist` 和 `leg` 资源。终态回执的 `target_deg` 和 `actual_deg` 分别为目标角度和到位停稳后的反馈角度。可在画布选择 `status` 查看最近一次终态，选择 `cancel` 取消当前动作。
 
-头部卡建立独立的 WebSocket 连接。它与 `arm_control` 和 `waist` 连接同一个 iNex 端点，申请同一台机器的非抢占式控制权。端点由 `HELIOS_STATE_URL` 或 `config.yaml` 的 `state_url` 指定。设为 `HELIOS_JOINT_MOVE_ENABLED=0` 时，头部卡报告 `unavailable`。
+头部卡与 `arm_control` 和 `waist` 共用同一个进程内控制器，一次只允许其中一张卡建立运动会话。头部获得该会话后，通过 WebSocket 向 iNex 申请非抢占式控制权。端点由 `HELIOS_STATE_URL` 或 `config.yaml` 的 `state_url` 指定。设为 `HELIOS_JOINT_MOVE_ENABLED=0` 时，头部卡报告 `unavailable`。
 
-运动等待上限为 20 秒，停稳采用手臂卡同样的 0.1°/s 阈值。动作提交后，停卡、取消、Core 中断或租约检查失败都会通过 `robot/halt` 对头部分区制动，并以新鲜规划器和关节反馈确认头部停稳。制动无需重新申请租约。释放租约应答最多等 12 秒。确认到位停稳后若释放应答超时，动作仍返回 `completed` 和实际角度，并附 `release_warning`。真机验证范围见 [VALIDATION.md](VALIDATION.md#头部位置控制真机验证)。
+运动等待上限为 20 秒，停稳采用手臂卡同样的 0.1°/s 阈值。动作提交后，停卡、取消、Core 中断或租约检查失败都会通过 `robot/halt` 对头部分区制动，并以新鲜规划器和关节反馈确认头部停稳。制动无需重新申请租约。释放租约应答最多等 12 秒。确认到位或取消后确认停稳时，释放应答超时会保留 `completed` 或 `cancelled` 终态，并附 `release_warning`。真机验证范围见 [VALIDATION.md](VALIDATION.md#头部位置控制真机验证)。
 
 ## 手臂控制 `arm_control`
 

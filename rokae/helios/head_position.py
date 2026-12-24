@@ -10,7 +10,7 @@ import time
 from common.logsafe import scrub
 from common.vendor_runtime import action_schema, tool
 from .arm_teach import AcceptedTeachAction, core_tls_context, notify_core
-from .feedback import GROUPS, validate_url
+from .feedback import GROUPS
 from .joint_controller import (FEEDBACK_TIMEOUT_S, IDLE_PLANNER_STATES, JOINT, LEASE_HEARTBEAT_S,
                                MOVING_PLANNER_STATES, PLAN, SYSTEM, TOPICS, InexRejected, InexSession,
                                global_activity, joint_values_deg, motion_state, planner_state, stationary)
@@ -36,6 +36,8 @@ COMPLETION_TIMEOUT = 90  # Covers admission, motion, the 12 s release, and ACP r
 
 class HeadCancelled(RuntimeError):
     """An accepted action received an operator or lifecycle cancellation."""
+
+    release_warning: str | None = None
 
 
 def error_text(error):
@@ -118,8 +120,6 @@ class HeadPositionSession(InexSession):
         for group in GROUPS:
             if group == self.group:
                 continue
-            if joints["vel"].get(group) is not None:
-                joint_values_deg(joints, "vel", group)
             positions["body" if group == "waist" else group] = list(joint_values_deg(joints, "pos", group))
         return positions, speeds
 
@@ -239,10 +239,9 @@ class HeadPositionSession(InexSession):
 class HeliosHeadPosition:
     PREFIX = "head"
 
-    def __init__(self, state_url, *, motion_gate, motion_enabled=True, completion=None):
-        self.url = validate_url(state_url) if motion_enabled else None
+    def __init__(self, controller, *, motion_gate, completion=None):
+        self.control = controller
         self.motion_gate = motion_gate
-        self.motion_enabled = motion_enabled
         self.completion = completion
         self.condition = threading.Condition()
         self.enabled = False
@@ -273,13 +272,13 @@ class HeliosHeadPosition:
         schema["x-hooks"] = {event: {"action": "cancel"}
                              for event in ("on_interrupt_motion", "on_interrupt_all")}
         description = "Helios-2.1 两轴头部位置控制"
-        if not self.motion_enabled:
+        if self.control is None:
             description += "（当前运动已禁用）"
         return tool(self.PREFIX, "actuator", description, schema)
 
     def start(self):
         with self.condition:
-            self.enabled = self.motion_enabled
+            self.enabled = self.control is not None
 
     def stop(self):
         with self.condition:
@@ -299,16 +298,17 @@ class HeliosHeadPosition:
         return {"state": "cancelling"}
 
     def dispatch(self, action, args):
+        if action in ("info", self.PREFIX):
+            return self.get_tool()
         if action == "start":
             self.start()
-            return self.dispatch("info", {})
         if action == "stop":
             return self.stop()
-        if action in ("info", "status", "cancel"):
+        if action in ("start", "status", "cancel"):
             with self.condition:
                 if action == "cancel":
                     return self._cancel_motion()
-                if not self.motion_enabled:
+                if self.control is None:
                     return {"state": "unavailable", "reason": "HELIOS_JOINT_MOVE_ENABLED=0"}
                 state = "moving" if self.cancel is not None else "ready" if self.enabled else "idle"
                 result = {"state": state}
@@ -316,8 +316,8 @@ class HeliosHeadPosition:
                     result["last_result"] = dict(self.last_result)
                 return result
         if action not in MOVE_ACTIONS:
-            return {"error": f"未知头部动作 {action}"}
-        if not self.motion_enabled:
+            return None
+        if self.control is None:
             return {"state": "unavailable", "error": "HELIOS_JOINT_MOVE_ENABLED=0"}
         if args.get("confirm_motion") is not True:
             raise ValueError("请传入 confirm_motion=true 确认本次头部运动")
@@ -361,8 +361,10 @@ class HeliosHeadPosition:
                 raise RuntimeError("MCP 动作受理回执未在规定时间内发出") from exc
             details = asyncio.run(self._execute(target, cancel))
             result.update(state="completed", **details)
-        except HeadCancelled:
+        except HeadCancelled as exc:
             result.update(state="cancelled")
+            if exc.release_warning:
+                result["release_warning"] = exc.release_warning
         except Exception as exc:
             result.update(state="error", error=error_text(exc))
         finally:
@@ -378,10 +380,14 @@ class HeliosHeadPosition:
 
     async def _execute(self, target, cancel):
         HeadPositionSession.check_cancel(cancel)
+        with self.control.reserve_head() as url:
+            return await self._move_head(url, target, cancel)
+
+    async def _move_head(self, url, target, cancel):
         session = HeadPositionSession()
         motion_error = None
         try:
-            await session.open(self.url, acquire=False)
+            await session.open(url, acquire=False)
             await session.acquire()
             session.check_cancel(cancel)
             actual = await session.move(target, cancel)
@@ -395,14 +401,18 @@ class HeliosHeadPosition:
                 if motion_error is None:
                     raise
                 raise RuntimeError(f"{error_text(motion_error)}；清理失败（{error_text(exc)}）") from motion_error
-            if motion_error is not None:
+            if warning:
+                print(f"[{self.PREFIX}] {warning}", flush=True)
+            if isinstance(motion_error, HeadCancelled):
+                motion_error.release_warning = warning
+            elif motion_error is not None and (session.submitted or warning):
+                message = error_text(motion_error)
+                if session.submitted:
+                    message += "；已确认头部停稳"
                 if warning:
-                    stopped = "；已确认头部停稳" if session.submitted else ""
-                    raise RuntimeError(f"{error_text(motion_error)}{stopped}；{warning}") from motion_error
-                if session.submitted and not isinstance(motion_error, HeadCancelled):
-                    raise RuntimeError(f"{error_text(motion_error)}；已确认头部停稳") from motion_error
+                    message += f"；{warning}"
+                raise RuntimeError(message) from motion_error
         details = {"actual_deg": dict(zip(ANGLES, actual))}
         if warning:
             details["release_warning"] = warning
-            print(f"[{self.PREFIX}] {warning}", flush=True)
         return details

@@ -47,7 +47,7 @@ def main():
     arm_control = None
     if motion_enabled:
         arm_control = InexJointController(state_url)
-    head = HeliosHeadPosition(state_url, motion_gate=motion_gate, motion_enabled=motion_enabled)
+    head = HeliosHeadPosition(arm_control, motion_gate=motion_gate)
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
@@ -56,7 +56,6 @@ def main():
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
                HeliosRelativeMove(config),
                HeliosJointMove(config, controller=arm_control),
-               # Waist and arm_control share the same iNex joint controller.
                HeliosWaist(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
                HeliosMic(config, namespace, ros2),
