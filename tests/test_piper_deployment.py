@@ -42,13 +42,14 @@ class PiperDeploymentTests(unittest.TestCase):
         self.assertEqual(self.environment["PIPER_MOTION_ENABLED"], "${PIPER_MOTION_ENABLED:-0}")
         self.assertEqual(self.environment["PIPER_CAMERA_ENABLED"], "0")
 
-    def test_can_service_exposes_no_host_devices_or_elevated_capabilities(self):
+    def test_can_service_uses_non_privileged_realsense_device_rules(self):
         self.assertFalse(self.service.get('privileged', False))
         self.assertEqual(self.service['cap_drop'], ['ALL'])
         self.assertFalse(self.service.get('cap_add'))
         self.assertFalse(self.service.get('devices'))
-        self.assertFalse(self.service.get('device_cgroup_rules'))
-        self.assertFalse(any(str(v).split(':', 1)[0] == '/dev' for v in self.service['volumes']))
+        self.assertEqual(self.service.get('device_cgroup_rules'), ['c 81:* rw', 'c 189:* rw'])
+        self.assertIn('/dev:/dev:ro', self.service['volumes'])
+        self.assertTrue(any(str(t).startswith('/dev/shm:') for t in self.service.get('tmpfs', [])))
         self.assertIn('no-new-privileges:true', self.service['security_opt'])
 
     def test_optional_camera_maps_only_an_explicit_color_device(self):
@@ -105,7 +106,7 @@ class PiperDiagnosticTests(unittest.TestCase):
                 self.runtime.config['can_interface'] = 'can1'
                 result = diagnose.diagnose('http://fake/mcp')
                 self.assertTrue(result['passed'], result['errors'])
-                self.assertEqual(set(result['cards']), {'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_camera_depth'})
+                self.assertEqual(set(result['cards']), {'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_camera_depth', 'ext_camera'})
                 calls = [p for method, p in self.requests if method == 'tools/call']
                 self.assertEqual(calls, [
                     {'name': 'arm_control', 'arguments': {'action': 'info'}},
