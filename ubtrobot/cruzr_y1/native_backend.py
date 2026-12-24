@@ -143,9 +143,9 @@ class NativeBackend:
             self._drive_active=False
             return {'accepted': True}
         if method == 'joints.start':
-            return self.factory.start()
+            return self.factory.start(owner=params.get('owner') or 'default')
         if method == 'joints.stop':
-            return self.factory.stop()
+            return self.factory.stop(owner=params.get('owner') or 'default')
         if method == 'joints.latest':
             return self.factory.read()
         if method.startswith('camera.'):

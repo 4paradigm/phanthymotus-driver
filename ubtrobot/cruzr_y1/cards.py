@@ -620,6 +620,7 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
         'simulation_preset_not_verified':'Simulation use unverified',
     }
     NAME = 'arm_gesture'
+    PRESET_TIMEOUT_MS = 280000
     DESCRIPTION = 'Y1 factory motion presets. Select a category, then a preset from its dropdown. Restricted presets show their reason and cannot execute.'
 
     def __init__(self, config, worker, gate):
@@ -672,7 +673,7 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
         preset = self.PRESETS[selected]
         if preset.get('blocked_reason'):
             raise ValueError('preset_not_available:' + self.BLOCKED_REASONS[preset['blocked_reason']])
-        return {'actionId': 'avatar/' + selected, 'args': {}, 'completionTimeoutMs': 280000}
+        return {'actionId': 'avatar/' + selected, 'args': {}, 'completionTimeoutMs': self.PRESET_TIMEOUT_MS}
 
     def _action_name(self):
         return 'execute'

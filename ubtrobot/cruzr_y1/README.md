@@ -43,6 +43,16 @@
 
 [完整预设用途目录](PRESET_CATALOG.md)。原industrial_action仍合并在本卡，长短边准备目标确实不同。home显示为“双臂平举”，底层avatar_home双臂零角目标不变，非标定。新增resource/motion_presets.json为约20KB文本，Docker仅复制该运行目录，无新增依赖；切勿只更新cards.py而漏掉该文件。
 
+### arm_control — 双臂关节角度控制（默认关闭）
+
+在 container 模式下复用 `BuiltinSkillPlugin` / `native_skills.py` 工作流执行器，经原厂 `Motion` 技能 `move_components_json`（`mode=1`，`goals` 弧度）控制左右各 7 关节，共用 `MotionGate` 与 `confirm_motion=true`；`start`/`stop` 通过 `FactorySensors` 按 owner 引用计数订阅和释放关节反馈。
+
+- **对称坐标**：画布输入（`move` / `move_separate`）、`info.current_deg` 与返回 `target_deg` 均为度且采用对称坐标——左臂等于 URDF 原始角度，右臂等于原始角度乘驱动加载的 URDF 推导的矢状面镜像符号 `(-1, 1, -1, 1, -1, 1, -1)`，同一数值在左右臂产生对称动作。动作、`side` 与 `l_*`/`r_*` 前缀沿用 Panther `arm_control`，但没有 `duration_s`，关节字段名也不同，且 Panther 的 `side=right` 与 `r_*` 是原始 URDF 角度、仅 `both` 镜像；Y1 对 `right`、`r_*`、`both` 都镜像，两者数值不能直接互用。URDF 缺失、或推导不出左右臂对称时，本卡全部动作拒绝执行。
+- **安全限制与启用方式**：`move` / `move_separate` 的目标是绝对关节角度，按驱动加载的 URDF 限位校验，不限制单次转动幅度。速度由原厂控制器决定，不可设置。
+- **自碰检查**：`mode=1` 由原厂直接走向目标，不检查自碰，因此由本卡在下发前检查（`arm_collision.py`）：按所有关节从当前角度同步直线走到目标的路线，逐段计算双臂之间、手臂与躯干、头部、立柱、底盘的距离（含当前升降高度），任一处小于 2 cm 就拒绝，不下发；起始就小于 2 cm 时，终点不得比起始更近（连续小步也不会越靠越近）；起始不足 2.5 cm 时，途中允许比起始再近最多 5 mm，以便贴着底盘的手能移开。外形取自运控板上原厂 `avatar_description/avatar_v1` 的 STL，用球和方块包住；头部屏幕不在 STL 里，按 URDF 轮廓取宽高，前后厚度为估计值。不检查周围的人和物、手上拿的东西，也不检查 `home`。直接一步到位会碰到时，可拆成几步，例如双臂下垂时往前弯肘：先 `shoulder_yaw=-90` 再 `elbow_roll=-90`（`shoulder_yaw=90` 是往后弯）；拒绝信息会说明目标姿势本身是否安全。不要改用 `mode=0`（实测不读取下发的目标，动作失败）或 `mode=2`（单个目标点会使运控板 `robot_app` 报致命错误退出）。
+- **回家与启用方式**：`home` 执行原厂预设，幅度由原厂决定（与 `arm_gesture` 同一预设一致）；关节新鲜度由 worker 按 1 s 判定。默认关闭；启用需在 `config.yaml` 设 `enabled: true`，并在 `driver.yaml` 的 `cards` 中紧跟 `arm_gesture` 之后添加 `{ name: arm_control, type: actuator }`（位置必须紧跟，测试按 `build_plugins` 的顺序比较）。
+- **实机状态**：2026-12-21 早期版本（`1eb12908`）验证 `mode=1`、7 关节命名与运动方式、`side=both` 镜像、`move_separate`；2026-12-22 用 PR 镜像 `01cfe82` 验证英文文案、左右臂 `wrist_pitch` 对称动作、`home` 预设（画布默认 `side=left`）；同日用 `73faccd` 与 `080a07e` 验证右臂改为对称坐标后的 `move_separate`（双腕 5°）与 `home`，用 `0ff422d` 验证 `move_separate` 只填一侧时另一侧不动、动作中 `stop` 后关节反馈保留到动作结束。**`cancel` 不能当急停用**：`080a07e` 实测 20° 动作转到 3.6° 时发出 `cancel`，原厂 `StopWorkflow` 约 0.9 s 后才返回，手腕仍走完 20°，终态为 `succeeded`；`stop` 走同一请求，紧急停止须按急停按钮。因此本卡不声明 `x-hooks` 打断钩子，系统打断时不会停止手臂；待有运控板确实执行的停止接口后再加。2026-12-23 用 `c7c1477`（升降高度 0.38 m）验证：会碰到另一只手臂或头部的 4 个动作均被拒绝且关节不动；双臂前平举、侧平举 90°、`shoulder_yaw` ±90° 后弯肘 90° 与 `home` 均成功；多关节同步走直线，偏差不超过 0.04°，关节峰值速度 72–86°/s。未在实机验证：其他升降高度，躯干、立柱、底盘的拒绝，头部屏幕的实际厚度，URDF 限位附近的动作。
+
 ### lifting — 与 Panther 参数一致
 
 `set_position(position_m,confirm_motion)`、`home(confirm_motion)`、start/info/stop；运动请求必须显式传布尔值 `confirm_motion=true`。position_m为原厂关节绝对坐标（米），不是离地高度。home使用配置 `home_position_m`（默认0），不是硬件归零标定。
