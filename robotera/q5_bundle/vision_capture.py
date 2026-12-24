@@ -31,7 +31,6 @@ class Plugin:
         # Recording lifecycle (cancel, encoder, ACP event) lives in the shared
         # slot the other vision_capture cards use; this card only encodes.
         self._recorder = sa.RecordingSlot(CARD, notify=self._notify_recording)
-        self._lifecycle = threading.Lock()
         self._recording = None
 
     def get_tool(self):
@@ -255,7 +254,7 @@ class Plugin:
             return {"ok": False, "code": "INVALID_DURATION", "message": f"duration_s must be between 1 and {self._max_duration_s}"}
         if not self._camera_ready():
             return {"ok": False, "code": "RECORD_FAILED", "message": "Q5 camera worker is unavailable"}
-        with self._lifecycle, self._recorder.lock:
+        with self._recorder.lock:
             reply = self._recorder.start(self._record, duration_s=requested)
             if not reply["ok"]:
                 # Only an admission may register an action_id with Agent Core.

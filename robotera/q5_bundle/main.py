@@ -128,11 +128,23 @@ class Q5Bundle:
         return None
 
     def action_response_sent(self, action_id):
-        """Return the action_id a reply carried, so a held completion may fire."""
-        for p in self._plugins:
-            hook = getattr(p, "response_sent", None)
-            if callable(hook):
+        """Return the action_id a reply carried, so a held completion may fire.
+
+        Mirrors DriverBundle.action_response_sent: a hook failure must not
+        escape, because the reply has already been written and the outer
+        handler would append a second JSON-RPC message to it.
+        """
+        if not action_id:
+            return
+        for plugin in self._plugins:
+            hook = getattr(plugin, "response_sent", None)
+            if not callable(hook):
+                continue
+            try:
                 hook(action_id)
+            except Exception as exc:
+                print(f"[bundle] {type(plugin).__name__} response hook failed: {exc}",
+                      flush=True)
 
 
 _bundle = None
