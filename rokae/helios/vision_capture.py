@@ -1,8 +1,10 @@
 """Save JPEG photos and MP4 video from the Helios native colour cameras."""
-import os
+from concurrent.futures import ThreadPoolExecutor
 import math
+import os
 from pathlib import Path, PurePosixPath
 import subprocess
+from tempfile import TemporaryDirectory
 from threading import Event, RLock, Thread, Timer
 import time
 from uuid import uuid4
@@ -49,38 +51,56 @@ class _MediaFiles:
             raise ValueError("Set PHANTHY_CHANNEL_OUTPUT_DIR for a media folder outside the persistent data mount") from exc
         return CORE_RESOURCE_DIR / relative.as_posix()
 
-    def video_path(self, stem):
+    def new_path(self, stem, suffix):
         if stem is None or stem == "":
-            stem = "VID_" + uuid4().hex
+            stem = ("IMG_" if suffix == ".jpg" else "VID_") + uuid4().hex
         stem, problem = archive.validate_filename(stem)
         if problem:
             raise ValueError(problem)
-        path = self.folder / (stem + ".mp4")
+        path = self.folder / (stem + suffix)
         if path.exists():
             raise FileExistsError(f"File already exists: {path.name}")
         self.folder.mkdir(parents=True, exist_ok=True)
         return path
 
-    def video_result(self, path):
-        return {**archive.ok("recorded"), "filename": path.name, "file_path": str(path), "path": str(path),
-                "channel_reply_path": str(self.channel_output_dir() / path.name),
-                "mime": "video/mp4"}
+    def paths(self, path):
+        return {"filename": path.name, "file_path": str(path), "path": str(path),
+                "channel_reply_path": str(self.channel_output_dir() / path.name)}
+
+    def save_photo(self, source, path):
+        # The shared archive always adds photos/. Stage on the same filesystem
+        # and publish exclusively to the existing flat Helios mount without copying.
+        with TemporaryDirectory(dir=self.folder, prefix=".capture-") as staging:
+            result = archive.save_photo(source, staging, path.stem)
+            if result["ok"]:
+                archive.publish_file(result["file_path"], path)
+                result.update(self.paths(path))
+            return result
 
     def manage(self, action, args):
         self.folder.mkdir(parents=True, exist_ok=True)
         if action == "list":
-            result = archive.list_all(self.folder, directory="")
             channel_dir = self.channel_output_dir()
-            result["files"] = [
-                {**entry, "channel_reply_path": str(channel_dir / Path(entry["path"]).name)}
-                for entry in result["files"] if not Path(entry["path"]).is_symlink()
-            ]
-            return result
+            files = []
+            for suffix, mime in ((".jpg", "image/jpeg"), (".mp4", "video/mp4")):
+                entries = archive.list_files(self.folder, directory="", suffix=suffix, mime=mime)
+                for entry in entries["files"]:
+                    path = Path(entry["path"])
+                    if path.is_symlink():
+                        continue
+                    try:
+                        modified = path.stat().st_mtime_ns
+                    except FileNotFoundError:
+                        continue
+                    entry["channel_reply_path"] = str(channel_dir / path.name)
+                    files.append((modified, entry))
+            files.sort(key=lambda pair: pair[0], reverse=True)
+            return archive.ok("listed", files=[entry for _, entry in files])
         name = args.get("name")
         suffix = Path(name).suffix if isinstance(name, str) else ""
         if suffix not in (".jpg", ".mp4"):
             raise ValueError("Enter the complete file name, including .jpg or .mp4")
-        result = archive.delete_by_ext(self.folder, name, directory="")
+        result = archive.delete_file(self.folder, name, directory="", suffix=suffix)
         if not result["ok"]:
             result["error"] = result["message"]
         return result
@@ -149,8 +169,7 @@ class _MediaSession:
         self.notify = notify
         self.recording = None
         self.pending_manual_result = None
-        self.slot = archive.RecordingSlot(VisionCapture.TOOL_NAME, notify=self._complete,
-                                          join_timeout_s=0.2, terminate_wait_s=0.2)
+        self.slot = archive.RecordingSlot(VisionCapture.TOOL_NAME, notify=self._complete, join_timeout_s=0.2)
         self.control = self.slot.lock
 
     def _complete(self, action_id, status, result):
@@ -194,8 +213,7 @@ class _MediaSession:
         result = {}
         try:
             self._encode(job, session, temp)
-            result = self.files.video_result(path)
-            result["camera"] = job["camera"]
+            result = archive.ok("recorded", camera=job["camera"], mime="video/mp4", **self.files.paths(path))
             if job.get("duration_limit_reached"):
                 result["duration_limit_reached"] = True
             with self.control:
@@ -255,9 +273,7 @@ class _MediaSession:
             session.set_process(None)
 
     def photo(self, args, camera):
-        name = args.get("image_name")
-        if name is not None and not isinstance(name, str):
-            return _error("INVALID_ARGUMENT", archive.NAME_RULE)
+        path = self.files.new_path(args.get("image_name"), ".jpg")
         cameras = self.cameras
         capture = None
 
@@ -274,20 +290,23 @@ class _MediaSession:
 
         result = {}
         try:
-            result = archive.save_photo(FrameSource(), self.files.folder, name, directory="",
-                                        channel_root=self.files.channel_output_dir())
+            result = self.files.save_photo(FrameSource(), path)
             if result["ok"]:
-                result["path"] = result["file_path"]
                 result["camera"] = camera
             else:
-                result["error"] = result["message"].replace("file already exists", "File already exists")
+                result["error"] = result["message"]
+        except FileExistsError:
+            result = _error("FILE_EXISTS", f"File already exists: {path.name}")
+        except OSError as exc:
+            result = _error("SAVE_FAILED", str(exc))
         finally:
             if capture is not None:
                 self._release(camera, result)
         return result
 
     def finish_recording(self):
-        with self.control:
+        # Release the operation lock before waiting so lifecycle stop can cancel this job.
+        with self.operation, self.control:
             job = self.recording
             if not job:
                 result = self.pending_manual_result
@@ -295,9 +314,10 @@ class _MediaSession:
                 return result or archive.ok("idle")
             job["finish"].set()
         if not job["done"].wait(12):
-            return archive.ok("recording", action_id=str(job["id"]))
+            return archive.ok("stopping", action_id=str(job["id"]))
         with self.control:
-            self.pending_manual_result = None
+            if self.pending_manual_result is job["result"]:
+                self.pending_manual_result = None
         return job["result"]
 
     def begin_recording(self, action, args, camera):
@@ -307,7 +327,7 @@ class _MediaSession:
         with self.control:
             if self.recording:
                 return _error("RECORD_IN_PROGRESS", "A recording is already in progress")
-        path = self.files.video_path(args.get("video_name"))
+        path = self.files.new_path(args.get("video_name"), ".mp4")
         requested = time.monotonic()
         released = False
         try:
@@ -405,31 +425,35 @@ class VisionCapture:
     def stop(self):
         with self._lock:
             self._instances.clear()
-            for session in self._sessions.values():
-                with session.operation:
-                    session.stop()
+            self._stop_sessions()
+
+    def _stop_sessions(self, instance=None, last_card=False):
+        def stop_matching(session):
+            with session.operation:
+                with session.control:
+                    job = session.recording
+                    if instance is not None:
+                        if not job:
+                            return
+                        owner = job.get("stopped_by", job["instance_id"])
+                        if owner != instance and not (last_card and not owner):
+                            return
+                        job["stopped_by"] = instance
+                return session.stop()
+
+        # Shared encoder shutdown may wait 2 s for TERM and 2 s for KILL.
+        # Stop independent cameras concurrently within Core's 5 s stop budget.
+        with ThreadPoolExecutor(max_workers=len(self._sessions)) as workers:
+            results = list(workers.map(stop_matching, self._sessions.values()))
+        return next((r for r in results if r and r["state"] == "stopping"), archive.ok("idle"))
 
     def _stop_instance(self, instance):
         with self._lock:
             was_started = instance in self._instances
             self._instances.discard(instance)
-            pending = None
-            # Existing Core omits the ID on manual action calls. Release those
-            # camera-scoped recordings when the last started card stops.
-            last_card = was_started and not self._instances
-            for session in self._sessions.values():
-                with session.operation:
-                    with session.control:
-                        job = session.recording
-                        matches = job and (job.get("stopped_by", job["instance_id"]) == instance or
-                                           (last_card and not job["instance_id"] and "stopped_by" not in job))
-                        if matches:
-                            job["stopped_by"] = instance
-                    if matches:
-                        result = session.stop()
-                        if result["state"] == "stopping":
-                            pending = result
-        return pending or archive.ok("idle")
+            # Core may omit the instance on manual calls. Release those recordings
+            # only when the last started card stops.
+            return self._stop_sessions(instance, last_card=was_started and not self._instances)
 
     def dispatch(self, action, args):
         if args.get("_tool_name", self.TOOL_NAME) != self.TOOL_NAME:
@@ -459,7 +483,7 @@ class VisionCapture:
                         result.update(camera=camera, recording=bool(session.recording),
                                       last_recording=session.slot.last["result"] if session.slot.last else None)
                         if session.recording:
-                            result["state"] = "stopping" if "stopped_by" in session.recording else "recording"
+                            result["state"] = "stopping" if session.recording["finish"].is_set() else "recording"
                 else:
                     for session in self._sessions.values():
                         with session.control:
@@ -474,11 +498,11 @@ class VisionCapture:
                 raise ValueError("Select a camera: " + ", ".join(SOURCES))
             camera = args["camera"]
             session = self._sessions[camera]
+            if action == "stop_recording":
+                return session.finish_recording()
             with session.operation:
                 if action == "capture_image":
                     return session.photo(args, camera)
-                if action == "stop_recording":
-                    return session.finish_recording()
                 return session.begin_recording(action, args, camera)
         except FileExistsError as exc:
             return _error("FILE_EXISTS", str(exc))

@@ -16,7 +16,7 @@ Contract for every card built on this module:
 * The photo name parameter is ``image_name``; ``photo_name`` is accepted as a
   transition alias for cards that used that name.
 
-Media archive and recording: agibot/A3, lejurobot/kuavo5-w, primebot/q1, and rokae/helios.
+Media archive and recording: agibot/A3, lejurobot/kuavo5-w, and primebot/q1.
 Completion helpers are also used by qarmbot/armcafe and unixai/panther.
 """
 
@@ -84,10 +84,9 @@ def validate_filename(name):
     return None, NAME_RULE
 
 
-def build_channel_path(path, output_dir, *, channel_root=None):
+def build_channel_path(path, output_dir):
     """Where the channel layer sees *path*. Re-reads the env var on every call."""
-    root = Path(channel_root if channel_root is not None else
-                os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR", DEFAULT_CHANNEL_ROOT))
+    root = Path(os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR", DEFAULT_CHANNEL_ROOT))
     try:
         return str(root / Path(path).relative_to(output_dir))
     except ValueError:
@@ -96,9 +95,8 @@ def build_channel_path(path, output_dir, *, channel_root=None):
 
 # -- photos ---------------------------------------------------------------------
 
-def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_prefix="IMG",
-               directory="photos", channel_root=None):
-    """Archive a JPEG under photos by default. An empty directory selects the output root.
+def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_prefix="IMG"):
+    """Archive one frame from *source* as ``<output_dir>/photos/<name>.jpg``.
 
     Checks run cheapest-first so a rejected request never touches the camera or
     the disk: name, then name collision, then the frame, then the JPEG bytes.
@@ -107,7 +105,7 @@ def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_pre
     if problem:
         return error("INVALID_ARGUMENT", problem)
     output_dir = Path(output_dir)
-    directory = output_dir / directory
+    directory = output_dir / "photos"
     if name:
         path = directory / f"{name}.jpg"
         # rename 会静默覆盖同名文件：先拒绝，不覆盖旧照片。
@@ -131,7 +129,7 @@ def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_pre
     except OSError as exc:
         return error("SAVE_FAILED", str(exc))
     result = ok("captured", media_type="photo", file_path=str(path), filename=path.name,
-                channel_reply_path=build_channel_path(path, output_dir, channel_root=channel_root),
+                channel_reply_path=build_channel_path(path, output_dir),
                 mime="image/jpeg", size=len(data),
                 captured_at=datetime.now().astimezone().isoformat(timespec="seconds"))
     if frame.age_s is not None:
@@ -167,12 +165,10 @@ def list_files(output_dir, directory="photos", suffix=".jpg", mime="image/jpeg")
     return ok("listed", files=[entry for _, entry in entries])
 
 
-def list_all(output_dir, directory=None):
-    """List photos and videos in a single call, optionally in one directory."""
-    folder = directory if directory is not None else "photos"
-    video_folder = directory if directory is not None else "videos"
-    photos = list_files(output_dir, folder, ".jpg", "image/jpeg")
-    videos = list_files(output_dir, video_folder, ".mp4", "video/mp4")
+def list_all(output_dir):
+    """List photos and videos in a single call (convenience for the card)."""
+    photos = list_files(output_dir, "photos", ".jpg", "image/jpeg")
+    videos = list_files(output_dir, "videos", ".mp4", "video/mp4")
     all_files = list(photos.get("files", [])) + list(videos.get("files", []))
     # Sort across both directories by mtime: filename prefixes differ
     # (photos vs videos, custom vs generated names), so name order is wrong.
@@ -202,15 +198,15 @@ def delete_file(output_dir, name, *, directory="photos", suffix=".jpg"):
     return ok("deleted", filename=name)
 
 
-def delete_by_ext(output_dir, name, *, directory=None):
-    """Delete by filename without knowing the directory."""
+def delete_by_ext(output_dir, name):
+    """Delete by filename without knowing the directory — tries .jpg then .mp4."""
     if not isinstance(name, str):
         return error("INVALID_ARGUMENT", "name must end with .jpg or .mp4")
     ext = Path(name).suffix.lower()
     if ext == ".jpg":
-        return delete_file(output_dir, name, directory=directory if directory is not None else "photos", suffix=".jpg")
+        return delete_file(output_dir, name, directory="photos", suffix=".jpg")
     if ext == ".mp4":
-        return delete_file(output_dir, name, directory=directory if directory is not None else "videos", suffix=".mp4")
+        return delete_file(output_dir, name, directory="videos", suffix=".mp4")
     return error("INVALID_ARGUMENT", "name must end with .jpg or .mp4")
 
 
@@ -340,8 +336,8 @@ def remove_partial(path):
     return None
 
 
-def terminate_process(process, *, wait_s=2):
-    """Close stdin, SIGTERM, then SIGKILL after a bounded wait."""
+def terminate_process(process):
+    """Close stdin, SIGTERM, wait 2 s, then SIGKILL. Safe on None or exited processes."""
     if process is None:
         return
     try:
@@ -352,12 +348,12 @@ def terminate_process(process, *, wait_s=2):
     try:
         if process.poll() is None:
             process.terminate()
-            process.wait(timeout=wait_s)
+            process.wait(timeout=2)
     except Exception:
         try:
             if process.poll() is None:
                 process.kill()
-                process.wait(timeout=wait_s)
+                process.wait(timeout=2)
         except Exception:
             pass
 
@@ -523,8 +519,7 @@ class RecordingSlot:
     """
 
     def __init__(self, tool, *, lock=None, failure_code="RECORD_FAILED", notify=None,
-                 notify_retries=2, response_timeout_s=10.0, join_timeout_s=6.0,
-                 terminate_wait_s=2.0):
+                 notify_retries=2, response_timeout_s=10.0, join_timeout_s=6.0):
         # RLock: _run holds the lock while it commits the terminal state and the
         # session methods it calls re-enter.
         self.lock = lock if lock is not None else threading.RLock()
@@ -536,7 +531,6 @@ class RecordingSlot:
         self._gate = CompletionGate()
         self._response_timeout_s = response_timeout_s
         self._join_timeout_s = join_timeout_s
-        self._terminate_wait_s = terminate_wait_s
         self._active = None
 
     @property
@@ -592,7 +586,7 @@ class RecordingSlot:
                 session.set_state("stopping")
                 session.cancel_event.set()
             process = session.process
-        terminate_process(process, wait_s=self._terminate_wait_s)
+        terminate_process(process)
         thread = session.thread
         if thread is not threading.current_thread():
             thread.join(timeout=self._join_timeout_s)

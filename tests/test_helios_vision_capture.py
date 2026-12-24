@@ -129,6 +129,7 @@ def test_photo_without_preview_for_each_camera(camera, camera_rig, tmp_path, mon
     result = card.dispatch("capture_image", args)
     assert result["state"] == "captured" and result["camera"] == camera
     assert result["channel_reply_path"] == "/work/media/sample.jpg" and result["mime"] == "image/jpeg"
+    assert list(tmp_path.iterdir()) == [tmp_path / "sample.jpg"]
     assert [source for source, _ in workers] == [camera]
     assert workers[0][1].snapshot()["state"] == "idle"
     assert result["file_path"] == result["path"]
@@ -279,7 +280,8 @@ def test_publish_collision_preserves_winner(camera_rig, record_once, monkeypatch
     publish = vision_capture.archive.publish_file
 
     def race(temp, path):
-        path.write_bytes(b"other camera")
+        if path.parent == tmp_path:
+            path.write_bytes(b"other camera")
         publish(temp, path)
 
     monkeypatch.setattr(vision_capture.archive, "publish_file", race)
@@ -336,6 +338,49 @@ def test_stop_preserves_pending_encoder_state(camera_rig, tmp_path, owner, monke
     stop_and_wait(card, "card")
     assert not list(tmp_path.iterdir())
     assert workers[0][1].snapshot()["state"] == "idle"
+
+
+def test_last_card_cancels_all_cameras_concurrently(tmp_path, monkeypatch):
+    card = VisionCapture(CameraSources({}), folder=tmp_path)
+    barrier = threading.Barrier(len(SOURCES), timeout=3)
+
+    def stop():
+        barrier.wait()
+        return {"state": "stopping"}
+
+    for session in card._sessions.values():
+        session.recording = {"instance_id": "", "finish": threading.Event()}
+        monkeypatch.setattr(session.slot, "stop", stop)
+    args = {"instance_id": "last"}
+    assert card.dispatch("start", args)["state"] == "ready"
+    assert card.dispatch("stop", args)["state"] == "stopping"
+    assert all(session.recording["finish"].is_set() for session in card._sessions.values())
+
+
+def test_lifecycle_stop_can_cancel_a_pending_manual_finish(camera_rig, tmp_path, monkeypatch):
+    pool, _ = camera_rig
+    card = VisionCapture(pool, folder=tmp_path)
+    session = card._sessions["head_rgb"]
+    finishing = threading.Event()
+
+    def encode(job, active, temp):
+        assert job["finish"].wait(3)
+        finishing.set()
+        assert active.cancel_event.wait(3)
+
+    monkeypatch.setattr(session, "_encode", encode)
+    args = {"instance_id": "one", "camera": "head_rgb"}
+    assert card.dispatch("start_recording", args)["state"] == "recording"
+    result = {}
+    worker = threading.Thread(target=lambda: result.update(card.dispatch("stop_recording", args)))
+    worker.start()
+    try:
+        assert finishing.wait(3)
+        stop_and_wait(card, "one")
+    finally:
+        worker.join(5)
+    assert result["code"] == "RECORD_CANCELLED"
+    assert not list(tmp_path.iterdir())
 
 
 def test_stalled_camera_does_not_encode_the_cached_frame_repeatedly(record_once, tmp_path):
@@ -400,7 +445,6 @@ def test_video_completion_and_overlapping_preview(camera_rig, tmp_path, monkeypa
     assert preview.snapshot()["state"] == "idle"
 
 
-@requires_video_encoder
 def stop_and_wait(card, instance):
     args = {"instance_id": instance}
     result = card.dispatch("stop", args)
@@ -411,6 +455,7 @@ def stop_and_wait(card, instance):
     assert result["state"] == "idle"
 
 
+@requires_video_encoder
 @requires_video_decoder
 def test_five_independent_recordings(camera_rig, tmp_path):
     pool, workers = camera_rig
