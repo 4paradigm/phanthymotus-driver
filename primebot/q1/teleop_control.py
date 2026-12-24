@@ -79,7 +79,7 @@ from teleop_kinematics import (
 MAX_JOINT_FEEDBACK_AGE_S = 0.2
 MAX_MOTION_STATE_AGE_S = 0.3
 MAX_TRAJECTORY_STEP_S = 0.05
-MAX_CONFIGURED_JOINT_SPEED_RAD_S = 2.0
+MAX_CONFIGURED_JOINT_SPEED_RAD_S = 10.0
 ALIGN_POS_TOL_M = 0.04
 ALIGN_ROT_TOL_RAD = 0.25
 DEFAULT_FASTDDS_PROFILE = "/opt/phanthy-motus/dds-local.xml"
@@ -350,7 +350,7 @@ class Q1TeleopControlCard:
                     "minimum": 0.1,
                     "maximum": MAX_CONFIGURED_JOINT_SPEED_RAD_S,
                     "default": self._max_joint_speed_rad_s,
-                    "description": "双臂单关节最大角速度限制 [0.1, 2.0] rad/s",
+                    "description": f"双臂单关节最大角速度限制 [0.1, {MAX_CONFIGURED_JOINT_SPEED_RAD_S}] rad/s",
                 },
             },
         )

@@ -718,24 +718,24 @@ class TestQ1TeleopControl(unittest.TestCase):
         self.assertTrue(replies[-1][2]["ok"])
         self.assertFalse(teleop.active)
 
-    def test_joint_speed_can_opt_in_to_two_rad_per_second(self):
+    def test_joint_speed_can_opt_in_to_ten_rad_per_second(self):
         card, _, _, _, _ = self._make_card()
         self.assertEqual(card.info()["max_joint_speed_rad_s"], 1.0)
-        result = card.dispatch("config", {"max_joint_speed_rad_s": 2.0})
-        self.assertEqual(result["max_joint_speed_rad_s"], 2.0)
-        self.assertAlmostEqual(card._sink.descriptor.max_velocity[0], 2.0)
-        configured, _, _, _, _ = self._make_card(max_joint_speed_rad_s=2.0)
-        self.assertEqual(configured.info()["max_joint_speed_rad_s"], 2.0)
+        result = card.dispatch("config", {"max_joint_speed_rad_s": 10.0})
+        self.assertEqual(result["max_joint_speed_rad_s"], 10.0)
+        self.assertAlmostEqual(card._sink.descriptor.max_velocity[0], 10.0)
+        configured, _, _, _, _ = self._make_card(max_joint_speed_rad_s=10.0)
+        self.assertEqual(configured.info()["max_joint_speed_rad_s"], 10.0)
 
     def test_canvas_start_applies_saved_mode_without_acquiring_authority(self):
         card, _, link, _, _ = self._make_card()
         result = card.dispatch("start", {
             "input_topic": COMMAND_TOPIC, "mode": "live",
-            "position_scale": 0.6, "max_joint_speed_rad_s": 2.0,
+            "position_scale": 0.6, "max_joint_speed_rad_s": 10.0,
         })
         self.assertEqual(result["mode"], "live")
         self.assertEqual(result["position_scale"], 0.6)
-        self.assertEqual(result["max_joint_speed_rad_s"], 2.0)
+        self.assertEqual(result["max_joint_speed_rad_s"], 10.0)
         self.assertFalse(result["calibrated"])
         self.assertFalse(result["live_authority"])
         self.assertEqual(link.acquires, 0)
@@ -758,7 +758,7 @@ class TestQ1TeleopControl(unittest.TestCase):
         for bad in (
             {"max_joint_speed_rad_s": 10 ** 400},
             {"max_joint_speed_rad_s": 0.09},
-            {"max_joint_speed_rad_s": 2.01},
+            {"max_joint_speed_rad_s": 10.01},
             {"position_scale": 0.09},
             {"position_scale": 1.5},
             {"mode": "turbo"},
