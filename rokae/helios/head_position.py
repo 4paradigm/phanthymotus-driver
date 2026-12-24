@@ -30,7 +30,7 @@ MOTION_POLL_TIMEOUT = 0.1
 # 180° yaw travel is nominally 14.4 s at this scale. Allow time to settle.
 MOVE_TIMEOUT = 20.0
 STOP_CONFIRM_TIMEOUT = 3.0  # Allow braking and a fresh feedback cycle after the halt reply.
-SHUTDOWN_TIMEOUT = 28.0  # Within the service's 30 s stop grace period.
+SHUTDOWN_TIMEOUT = 27.5  # Covers an in-flight lease check and cleanup within the 30 s service grace.
 COMPLETION_TIMEOUT = 90  # Covers admission, motion, the 12 s release, and ACP retries.
 
 
@@ -58,6 +58,9 @@ def target_angles(action, args):
 class HeadPositionSession(InexSession):
     """Head PTP over the shared iNex HMI session."""
 
+    rpc_send_timeout_s = 0.5
+    rpc_reply_timeout_s = 1.5
+
     def __init__(self):
         super().__init__("head")
         self.submitted = False
@@ -83,7 +86,7 @@ class HeadPositionSession(InexSession):
         if (type(active) is not int or active not in (0, 1)
                 or any(type(value) is not int or value not in (0, 1, 2, 3) for value in planner)):
             raise RuntimeError("iNex 规划器故障或状态未知")
-        # If the head planner is omitted, global activity alone cannot distinguish a head move.
+        # With no head planner, a zero-speed sample alone cannot rule out a queued head move.
         if head_only and planner:
             return planner[0] in (1, 2)
         return bool(active or any(value in (1, 2) for value in planner))
@@ -162,6 +165,7 @@ class HeadPositionSession(InexSession):
             self.check_cancel(cancel)
             if now >= next_heartbeat:
                 await self.renew_lease(hold=True)
+                self.check_cancel(cancel)
                 next_heartbeat = time.monotonic() + LEASE_HEARTBEAT_S
             moving = self.is_moving()
             if not moving and all(self.messages[topic][0] > submitted_at for topic in TOPICS):
@@ -264,22 +268,25 @@ class HeliosHeadPosition:
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {event: {"action": "cancel"}
                              for event in ("on_interrupt_motion", "on_interrupt_all")}
-        return tool(self.PREFIX, "actuator", "Helios-2.1 两轴头部位置控制", schema)
+        description = "Helios-2.1 两轴头部位置控制"
+        if not self.motion_enabled:
+            description += "（当前运动已禁用）"
+        return tool(self.PREFIX, "actuator", description, schema)
 
     def start(self):
         with self.condition:
             self.enabled = self.motion_enabled
 
-    def stop(self, *, wait_for_motion=True):
+    def stop(self):
         with self.condition:
             self.enabled = False
-            active = self.cancel
-            if active is not None:
-                active.set()
-                # Driver shutdown must allow the request thread to stop and release its lease.
-                if wait_for_motion:
-                    self.condition.wait_for(lambda: self.cancel is not active, SHUTDOWN_TIMEOUT)
+            if self.cancel is not None:
+                self.cancel.set()
             return {"state": "idle"}
+
+    def wait_for_shutdown(self, deadline):
+        with self.condition:
+            return self.condition.wait_for(lambda: self.cancel is None, max(0, deadline - time.monotonic()))
 
     def _cancel_motion(self):
         if self.cancel is None:
@@ -292,7 +299,7 @@ class HeliosHeadPosition:
             self.start()
             return self.dispatch("info", {})
         if action == "stop":
-            return self.stop(wait_for_motion=False)
+            return self.stop()
         if action in ("info", "status", "cancel"):
             with self.condition:
                 if action == "cancel":
@@ -380,14 +387,16 @@ class HeliosHeadPosition:
         finally:
             try:
                 warning = await session.release()
-                if warning and motion_error is not None:
-                    raise RuntimeError(warning)
             except Exception as exc:
                 if motion_error is None:
                     raise
                 raise RuntimeError(f"{error_text(motion_error)}；清理失败（{error_text(exc)}）") from motion_error
-            if motion_error is not None and session.submitted and not isinstance(motion_error, HeadCancelled):
-                raise RuntimeError(f"{error_text(motion_error)}；已确认头部停稳") from motion_error
+            if motion_error is not None:
+                if warning:
+                    stopped = "；已确认头部停稳" if session.submitted else ""
+                    raise RuntimeError(f"{error_text(motion_error)}{stopped}；{warning}") from motion_error
+                if session.submitted and not isinstance(motion_error, HeadCancelled):
+                    raise RuntimeError(f"{error_text(motion_error)}；已确认头部停稳") from motion_error
         details = {"actual_deg": dict(zip(ANGLES, actual))}
         if warning:
             details["release_warning"] = warning

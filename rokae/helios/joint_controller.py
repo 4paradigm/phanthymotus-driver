@@ -101,6 +101,9 @@ def missing_motion_artifacts():
 
 
 class InexSession:
+    rpc_send_timeout_s = RPC_SEND_TIMEOUT_S
+    rpc_reply_timeout_s = RPC_REPLY_TIMEOUT_S
+
     def __init__(self, side):
         self.side = side
         self.part = HEAD_PART if side == "head" else PARTS[side]
@@ -202,7 +205,7 @@ class InexSession:
         )
         await asyncio.wait_for(self.socket.send_json({
             "jsonrpc": "2.0", "method": "subscribe", "params": list(TOPICS),
-        }), RPC_SEND_TIMEOUT_S)
+        }), self.rpc_send_timeout_s)
         if not acquire:
             return
         await (self.ready_feedback(lease=False) if ready else self.sample())
@@ -304,8 +307,8 @@ class InexSession:
         self.serial += 1
         request_id = self.serial
         await asyncio.wait_for(self.socket.send_json({"jsonrpc": "2.0", "id": request_id,
-                                                      "method": method, "params": params}), RPC_SEND_TIMEOUT_S)
-        deadline = time.monotonic() + (RPC_REPLY_TIMEOUT_S if timeout is None else timeout)
+                                                      "method": method, "params": params}), self.rpc_send_timeout_s)
+        deadline = time.monotonic() + (self.rpc_reply_timeout_s if timeout is None else timeout)
         while True:
             try:
                 msg = await self.receive(deadline)

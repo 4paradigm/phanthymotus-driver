@@ -28,7 +28,7 @@
 
 本次现场验收范围为画布上的指定角度、预设方向和手动取消。Core 中断钩子使用模拟测试覆盖。
 
-PR #1030 初次构建使用提交 `491e753`（镜像 `release.261224.491e753`），其中 `head_position.py` 与真机复测 `cancel` 所用的 `5ac553d` 字节一致。本轮审查后的租约释放、运动资源和生命周期变更使用本地回归验证。既有真机记录对应上述实测镜像。[PR #1030 初次构建记录](https://github.com/4paradigm/phanthymotus-driver/pull/1030#issuecomment-8017984994)
+PR #1030 初次构建使用提交 `491e753`（镜像 `release.261224.491e753`），其中 `head_position.py` 与真机复测 `cancel` 所用的 `5ac553d` 字节一致。共享 iNex 会话、租约丢失后的制动和驱动关停时序已做本地回归。当前版仍待使用同一提交构建的镜像复测画布 `move_pos`、`look_at` 和 `cancel`。[PR #1030 初次构建记录](https://github.com/4paradigm/phanthymotus-driver/pull/1030#issuecomment-8017984994)
 
 ## 正式验收记录项
 

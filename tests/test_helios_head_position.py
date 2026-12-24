@@ -2,11 +2,14 @@ import asyncio
 from collections import deque
 from concurrent.futures import Future
 import math
+from pathlib import Path
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import yaml
 
 from common.vendor_runtime import DriverBundle
 from rokae.helios import head_position, joint_controller
@@ -337,7 +340,7 @@ def test_cancel_reports_failure_when_lease_release_is_unconfirmed(monkeypatch):
     socket = InexSocket(cancel=cancel, release_delay=13)
     use_socket(monkeypatch, socket)
     card = HeliosHeadPosition(STATE_URL, motion_gate=threading.Lock())
-    with pytest.raises(RuntimeError, match="动作已取消.*释放未确认.*session/release"):
+    with pytest.raises(RuntimeError, match="动作已取消；已确认头部停稳；头部租约释放未确认.*session/release"):
         asyncio.run(card._execute((15, 0), cancel))
 
 
@@ -459,6 +462,7 @@ def test_no_motion_if_mcp_admission_reply_is_not_written(monkeypatch):
 
 def test_disabled_motion_keeps_form_available_without_admitting_an_action(monkeypatch):
     card = HeliosHeadPosition(STATE_URL, motion_gate=threading.Lock(), motion_enabled=False)
+    assert "当前运动已禁用" in card.get_tool()["description"]
     tls_context = Mock(side_effect=AssertionError("disabled card must not prepare an ACP session"))
     monkeypatch.setattr(head_position, "core_tls_context", tls_context)
     for action in ("start", "status", "info"):
@@ -469,22 +473,59 @@ def test_disabled_motion_keeps_form_available_without_admitting_an_action(monkey
     tls_context.assert_not_called()
 
 
-def test_lifecycle_stop_returns_idle_while_motion_cleans_up(monkeypatch):
+def test_lifecycle_stop_returns_idle_and_respects_an_expired_shutdown_deadline():
     card = HeliosHeadPosition(STATE_URL, motion_gate=threading.Lock())
     card.start()
     card.cancel = threading.Event()
-    monkeypatch.setattr(head_position, "SHUTDOWN_TIMEOUT", 0.01)
     assert card.dispatch("stop", {}) == {"state": "idle"}
     assert card.cancel.is_set()
-    assert card.stop() == {"state": "idle"}
+    assert not card.wait_for_shutdown(time.monotonic())
 
 
-def test_completion_budget_includes_slow_release_and_acp_retries():
-    timeout = joint_controller.RPC_SEND_TIMEOUT_S + joint_controller.RPC_REPLY_TIMEOUT_S
-    preflight = (joint_controller.CONNECT_TIMEOUT_S + joint_controller.RPC_SEND_TIMEOUT_S
-                 + 2 * joint_controller.FEEDBACK_TIMEOUT_S + 5 * timeout)
-    motion = head_position.MOVE_TIMEOUT + 2 * timeout + head_position.MOTION_POLL_TIMEOUT
+def test_shutdown_signals_head_then_stops_other_cards_before_waiting_for_cleanup(monkeypatch):
+    entered = threading.Event()
+    sibling_stopped = threading.Event()
+    finished = Future()
+
+    async def completion(result):
+        finished.set_result(result)
+
+    card = HeliosHeadPosition(STATE_URL, motion_gate=threading.Lock(), completion=completion)
+
+    async def execute(target, cancel):
+        entered.set()
+        assert await asyncio.to_thread(cancel.wait, 2)
+        assert await asyncio.to_thread(sibling_stopped.wait, 2)
+        raise head_position.HeadCancelled("头部动作已取消")
+
+    def stop_sibling():
+        assert card.cancel.is_set()
+        sibling_stopped.set()
+
+    monkeypatch.setattr(card, "_execute", execute)
+    bundle = DriverBundle([SimpleNamespace(stop=stop_sibling), card])
+    card.start()
+    reply = card.dispatch("move_pos", {"yaw": 8, "confirm_motion": True})
+    card.response_sent(reply["action_id"])
+    assert entered.wait(2)
+    deadline = time.monotonic() + 2
+    bundle.stop_all()
+    assert card.wait_for_shutdown(deadline)
+    assert finished.result(timeout=2)["state"] == "cancelled"
+    assert not card.motion_gate.locked()
+
+
+def test_head_time_budgets_cover_delayed_release():
+    send = HeadPositionSession.rpc_send_timeout_s
+    timeout = send + HeadPositionSession.rpc_reply_timeout_s
+    preflight = (joint_controller.CONNECT_TIMEOUT_S + send + 2 * joint_controller.FEEDBACK_TIMEOUT_S
+                 + 5 * timeout)
+    observe_cancel = max(2 * timeout, head_position.MOTION_POLL_TIMEOUT)
     cleanup = (3 * timeout + head_position.STOP_CONFIRM_TIMEOUT + joint_controller.LEASE_RELEASE_TIMEOUT_S
-               + joint_controller.RPC_SEND_TIMEOUT_S + joint_controller.SOCKET_CLOSE_TIMEOUT_S)
+               + send + joint_controller.SOCKET_CLOSE_TIMEOUT_S)
     acp = 3 * 3 + 2 * 0.3  # notify_core uses three attempts of 3 s with 0.3 s between attempts.
-    assert head_position.COMPLETION_TIMEOUT > head_position.RESPONSE_WAIT_S + preflight + motion + cleanup + acp
+    total = head_position.RESPONSE_WAIT_S + preflight + head_position.MOVE_TIMEOUT + observe_cancel + cleanup + acp
+    assert head_position.COMPLETION_TIMEOUT > total
+    service_file = Path(head_position.__file__).parent / "deploy" / "service.yml"
+    grace = yaml.safe_load(service_file.read_text())["rokae-helios"]["stop_grace_period"]
+    assert observe_cancel + cleanup < head_position.SHUTDOWN_TIMEOUT < float(grace.removesuffix("s"))
