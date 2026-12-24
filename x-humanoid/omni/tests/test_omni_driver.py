@@ -1698,6 +1698,17 @@ def test_remote_event_prefers_sbus_and_does_not_flicker_against_body_status(tmp_
     hb = state.build_remote_payload()
     assert hb["source"] == "/sbus_data/event"
     assert hb["btn_a"] == -1
+    assert hb["stale"] is False
+
+    # Even when /sbus_data/event goes quiet >= 5.0 s while /body/status is fresh, NEVER fabricate
+    # an all-zero /body/status frame — keep /sbus_data/event source and mark stale=True honestly!
+    hub._sbus_mono = time.monotonic() - 8.0
+    hub.ingest_body_dict(body_dummy, now_mono=time.monotonic())
+    hb_stale = state.build_remote_payload()
+    assert hb_stale["source"] == "/sbus_data/event"
+    assert hb_stale["btn_a"] == -1
+    assert hb_stale["stale"] is True
+    assert hb_stale["age_s"] >= 5.0
 
     # Also verify _grant_fastdds_shm_group sets group-rw 0660 (never 0666) on BOTH fastrtps_* AND sem.fastrtps_* only
     import os

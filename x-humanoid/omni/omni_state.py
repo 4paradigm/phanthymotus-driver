@@ -1000,7 +1000,7 @@ class StatePlugin:
         f = round(float(val or 0.0), 4)
         return 0.0 if abs(f) < 1e-4 else f
 
-    def _flatten_remote(self, rc: dict, age: float | None = None) -> dict:
+    def _flatten_remote(self, rc: dict, age: float | None = None, *, stale: bool = False) -> dict:
         btns = rc.get("buttons") or {}
         sticks = rc.get("sticks") or {}
         key_new = int(rc.get("key_event_new", 0))
@@ -1023,6 +1023,7 @@ class StatePlugin:
             "stick_x2": self._clean_stick(sticks.get("x2", 0.0)),
             "stick_y2": self._clean_stick(sticks.get("y2", 0.0)),
             "age_s": round(age, 3) if age is not None else 0.0,
+            "stale": bool(stale),
         }
 
     def _on_remote_update(self, rc: dict) -> None:
@@ -1043,15 +1044,20 @@ class StatePlugin:
         if sig == self._last_remote_sig:
             return
         self._last_remote_sig = sig
-        self._publish_json("remote_event", self._flatten_remote(rc, age=0.0))
+        self._publish_json("remote_event", self._flatten_remote(rc, age=0.0, stale=False))
 
     def build_remote_payload(self) -> dict | None:
         sbus, sbus_age = self._hub.get_sbus()
-        if sbus is not None and (sbus_age is None or sbus_age < 5.0):
-            return self._flatten_remote(sbus, age=sbus_age)
+        if sbus is not None:
+            # Once /sbus_data/event has ever been seen, NEVER fall back to /body/status's
+            # unpopulated all-zero placeholder when /sbus_data/event goes quiet; keep the
+            # real source and report honest age_s + stale=True instead.
+            stale = sbus_age is not None and sbus_age >= 5.0
+            return self._flatten_remote(sbus, age=sbus_age, stale=stale)
         body, body_age = self._hub.get_body()
         if body is not None and body.get("remote_control"):
-            return self._flatten_remote(body["remote_control"], age=body_age)
+            stale = body_age is not None and body_age >= 5.0
+            return self._flatten_remote(body["remote_control"], age=body_age, stale=stale)
         return None
 
     def build_imu_payload(self) -> dict | None:
