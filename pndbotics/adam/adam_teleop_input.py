@@ -14,7 +14,9 @@ TRIGGER_DEADBAND = 0.05
 
 
 class Operator:
-    def __init__(self, clock_id, hands_enabled=False, *, hold_ns=0):
+    def __init__(self, clock_id, hands_enabled=False, *, hold_ns=0, grip_timeout_s=0):
+        self.grip_timeout_s = grip_timeout_s
+        self.hold_since_ns = None
         self.release_age_ns = MAX_AGE_NS + hold_ns
         self.hands_enabled = hands_enabled
         self.clock_id = clock_id
@@ -37,7 +39,12 @@ class Operator:
         self.chord = None
         self.reason = reason
         if forget:
-            self.align = None
+            self.align = self.hold_since_ns = None
+
+    def hold_remaining(self, now):
+        if self.hold_since_ns is None or not self.grip_timeout_s or self.expired:
+            return None
+        return max(0.0, self.grip_timeout_s - (now - self.hold_since_ns) / 1e9)
 
     def end_interval(self):
         # Intentional pauses and release ramps do not measure wireless silence.
@@ -80,7 +87,10 @@ class Operator:
                 self.stale_limit_ns = self.release_age_ns
                 self.reset("input_stale")
             return
-        if not 0 <= age <= MAX_AGE_NS:
+        if 0 <= age <= MAX_AGE_NS:
+            if holding and self.hold_remaining(now) == 0:
+                self.reset("hold_timeout")
+        else:
             self.stale_age_ns = age
             self.stale_limit_ns = self.release_age_ns if holding and age >= 0 else MAX_AGE_NS
             self.expired = True
@@ -177,9 +187,11 @@ class Operator:
         hands = [frame[k] for k in SIDES]
         opened = all(h["grip"] < 0.5 for h in hands)
         held = all(h["grip"] >= 0.5 for h in hands)
+        if self.engaged and (not held or buttons):
+            self.reset("operator_pause", forget=False)
+            if holding and not held:
+                self.hold_since_ns = now
         if buttons:
-            if self.engaged:
-                self.reset("operator_pause", forget=False)
             self.released = False
             key = "".join(buttons)
             if not opened or key not in ("xa", "yb"):
@@ -191,14 +203,14 @@ class Operator:
                 if key == "xa":
                     self.align = heading(frame)
                     self.epoch += 1
+                    if holding:
+                        self.hold_since_ns = now
                     self.reason = "release_buttons_then_regrip"
                 self.chord = (key, None)
             return
         self.chord = None
         if self.align is None:
             return
-        if self.engaged and not held:
-            self.reset("operator_pause", forget=False)
         if opened:
             self.released = True
             self.reason = "regrip_required"
@@ -208,5 +220,6 @@ class Operator:
                 self.reason = "release_triggers_and_regrip"
                 return
             self.generation += 1
+            self.hold_since_ns = None
             self.engaged = True
             self.reason = "engaged"

@@ -20,7 +20,7 @@ def summarize(samples):
         "min": round(values[0] / 1e6, 3),
         **{
             name: round(values[math.ceil(len(values) * p) - 1] / 1e6, 3)
-            for name, p in (("p50", 0.50), ("p95", 0.95), ("p99", 0.99), ("max", 1.0))
+            for name, p in (("p50", 0.50), ("p95", 0.95), ("p99", 0.99), ("p999", 0.999), ("max", 1.0))
         },
     }
 
@@ -166,17 +166,47 @@ def run(seconds, busy_ms, scenario):
     tick = arm._write_command
     started = cpu = previous = 0
 
+    # Observe the actual writer thread, including wake-up and rejected cycles.
+    wait = arm._stop_event.wait
+    sample = card.sample_locked
+    check = card.before_write_locked
+
+    def measured_wait(delay):
+        due = now() + round(delay * 1e9)
+        stopped = wait(delay)
+        if card.q is not None and not done.is_set():
+            stats["wake_late"].append(max(0, now() - due))
+        return stopped
+
+    def measured_sample(*args, **kwargs):
+        if card.q is not None and not done.is_set():
+            stats["to_sample"].append(now() - started)
+        return sample(*args, **kwargs)
+
+    def measured_check(lock_ns):
+        if not done.is_set():
+            stats["prewrite_lock"].append(lock_ns)
+        return check(lock_ns)
+
+    arm._stop_event.wait = measured_wait
+    card.sample_locked = measured_sample
+    card.before_write_locked = measured_check
+
     def measured_tick(dt):
         nonlocal started, cpu, previous, previous_target
         started, cpu = now(), time.thread_time_ns()
         before = len(stats["writes"])
         issued_at = tick(dt)
+        elapsed_cpu = time.thread_time_ns() - cpu
         if card.q is not None and not done.is_set():
+            stats["writer_cpu"].append(elapsed_cpu)
             if previous:
                 stats["writer_period"].append(started - previous)
             previous = started
             if len(stats["writes"]) == before:
                 record_cycle()  # Include a failed tick even without a DDS call.
+                if before:
+                    stats["unwritten_age"].append(now() - stats["writes"][-1])
             stats["writer"].append(now() - started)
             if card.writes > before:
                 receipt = card.latest_output
@@ -256,6 +286,8 @@ def run(seconds, busy_ms, scenario):
             if loaded and not site and n > 100 and n % 37 in (1, 2):
                 continue
             x = 0.036 * math.sin((n - 90) * 0.016)
+            if scenario == "steady" and (n - 90) % 4320 < 720:
+                x = 0.0  # Ten seconds still at the start of each minute.
             right_x = 0.03 * math.sin((n - 90) * 0.019) if scenario in ("field", "site") else x
             data = json.dumps(
                 dict(
@@ -305,7 +337,8 @@ def run(seconds, busy_ms, scenario):
             steps = list(steps)
         stop = card.dispatch("stop", {})
         recovered = None
-        if scenario in ("feedback-loss", "tracking-jump") and stop["release_uncertain"]:
+        if stop["release_uncertain"]:
+            # Recovery only in this offline fixture, with fresh stationary feedback.
             for m in motors:
                 m.dq = 0.0
             restored = True
@@ -317,6 +350,20 @@ def run(seconds, busy_ms, scenario):
     writes = stats.pop("writes", [])[: info["writes"]]
     if len(writes) > 1:
         stats["period"] = [b - a for a, b in zip(writes, writes[1:])]
+    gaps = list(stats.get("period", []))
+    # A release can itself stall after the input producer has already
+    # stopped. Count the rejected boundary once, even without a DDS call.
+    stall = next(
+        (
+            r["last_limit"]
+            for r in (info, stop)
+            if r.get("last_limit") and r["last_limit"]["reason"] == "write_loop_stalled"
+        ),
+        None,
+    )
+    if stall:
+        gaps.append(stall["gap_ms"] * 1e6)
+    stats["period_including_stall"] = gaps
     duration = (writes[-1] - writes[0]) / 1e9 if len(writes) > 1 else 0
     if len(changes) > 1:
         stats["motion_gap"] = [b[0] - a[0] for a, b in zip(changes, changes[1:])]
@@ -355,6 +402,7 @@ def run(seconds, busy_ms, scenario):
     else:
         passed = (
             info["phase"] == "active"
+            and not (scenario == "steady" and seconds > 12 and not changes)
             and len(writes) > 1
             and not stop["release_uncertain"]
             and (not info.get("ik_stats") or info["ik_stats"]["applied"] > 0)
@@ -398,6 +446,9 @@ def run(seconds, busy_ms, scenario):
                 release_events=(recovered or stop).get("release_events", []),
                 motion_span_s=round(motion_span, 3),
                 motion_updates=len(changes),
+                still_updates=sum(c[0] < start + 11_250_000_000 for c in changes)
+                if scenario == "steady"
+                else None,
                 max_step_rad=max(steps, default=0),
                 shoulder_pitch_min_rad=[min(col) for col in zip(*shoulder)],
                 motion_hz=hz(len(changes)),
@@ -408,6 +459,15 @@ def run(seconds, busy_ms, scenario):
                 )
                 if errors
                 else None,
+                # Older drivers round 60.0004 ms to 60.000 in the error payload.
+                gaps_over_ms={
+                    limit: sum(v > limit * 1e6 for v in stats.get("period", ())) + int(stall is not None)
+                    for limit in (40, 60)
+                },
+                normal_stop_ok=info["phase"] == "active"
+                and not stop["reserved"]
+                and stop["terminal_written"]
+                and not stop["release_uncertain"],
                 active_span_s=round(duration, 3),
                 send_hz=round((len(writes) - 1) / duration, 2) if duration else None,
                 over_budget={
@@ -423,9 +483,11 @@ def run(seconds, busy_ms, scenario):
                 stop_error=stop.get("error"),
                 restored_release=not recovered["reserved"] if recovered else None,
                 busy_ms=busy_ms,
-                faults=int(info["phase"] == "fault"),
-                deadline_faults=int(info["reason"] in ("control_deadline_exceeded", "write_loop_stalled")),
+                faults=int(info["phase"] == "fault" or stop["phase"] == "fault"),
+                stop_limit=stop.get("last_limit"),
+                deadline_faults=int(bool(stall) or info["reason"] == "control_deadline_exceeded"),
                 release_uncertain=stop["release_uncertain"],
+                first_fault=stop.get("first_fault"),
                 release_reason=info["last_release_reason"],
                 ik_stats=info.get("ik_stats"),
                 peaks=info["cycle_peaks_ms"],

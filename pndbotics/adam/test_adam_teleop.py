@@ -121,10 +121,10 @@ class LivePath(unittest.TestCase):
             tick=self.time // 1_000_000, motor_state=[NS(state=0, q=x, dq=dq) for x in self.q]
         )
 
-    def connect(self, cap=0):
+    def connect(self, cap=0, **cfg):
         c = self.card
         self.assertEqual(
-            c.dispatch("config", {"config": {"allow_full_body_hold": True, "max_grip_percent": cap}})[
+            c.dispatch("config", {"config": {"allow_full_body_hold": True, "max_grip_percent": cap, **cfg}})[
                 "state"
             ],
             "configured",
@@ -173,8 +173,8 @@ class LivePath(unittest.TestCase):
         for _ in range(52):
             self.send(keys)
 
-    def engage(self, cap=0):
-        self.connect(cap)
+    def engage(self, cap=0, **cfg):
+        self.connect(cap, **cfg)
         self.chord("xa")
         self.send()
         self.send(grip=1.0)
@@ -1727,6 +1727,185 @@ class LivePath(unittest.TestCase):
         self.node.stamp -= 54_500_000
         self.arm._write_command(0.02)
         self.assertEqual(self.card.writes, 1)
+
+    def test_canvas_exit_after_61001_us_stall_and_pause(self):
+        schema = self.card.get_tool()["inputSchema"]
+        action = schema["properties"]["action"]
+        self.assertEqual(
+            set(action["enum"]) - {"info", "start", "stop", "config"},
+            {"status", "pause", "resume", "end_teleop"},
+        )
+        self.assertEqual(set(action["enum"]), set(schema["x-action-params"]))
+        self.assertIn("结束遥操并交权", [entry["title"] for entry in action["oneOf"]])
+        self.engage(empty_hands_clear=True)
+        t0 = self.time
+        self.time = t0 + 22_570_431
+        f = self.frame(grip=1, received_monotonic_ns=t0 + 500_530)
+        self.card.receive(self.card.token, json.dumps(f))
+        self.time = t0 + 49_681_412
+        self.sample()
+        self.node.stamp = t0 + 44_123_670
+
+        def delay(n):
+            self.time = t0 + 61_001_000
+            return packet(n)
+
+        with patch.object(device, "pnd_adam_msg_dds__LowCmd_", delay):
+            self.arm._write_command(0.049)
+        for action in ("pause", "resume", "status"):
+            result = self.card.dispatch(action, {})
+            self.assertEqual(result["reason"], "write_loop_stalled")
+            self.assertTrue(result["reserved"] and result["release_uncertain"])
+            self.assertFalse(result["releasing"] or result["lowcmd_active"])
+            self.assertIn("结束遥操", result["message"])
+            self.assertEqual(result["last_limit"]["gap_ms"], 61.001)
+        row = self.card.fault_traces[-1]["cycles"][-1]
+        self.assertIn("pack_ns", row)
+        self.assertIn("prewrite_lock_ns", row)
+        self.assertIsNone(row["write_ns"])
+        self.time += 6_000_000_000
+        self.tick()
+        self.assertEqual(self.pub.Write.call_count, 1)
+        with patch.object(device.time, "sleep", side_effect=lambda _: self.tick()):
+            result = self.card.dispatch("end_teleop", {})
+        self.assertTrue(result["terminal_written"])
+        self.assertFalse(result["reserved"] or result["release_uncertain"])
+        self.assertEqual(result["first_fault"], "write_loop_stalled")
+        self.assertEqual(self.card.dispatch("stop", {})["state"], "idle")
+        self.assertEqual(self.pub.Write.call_count, 2)
+
+    def test_hold_timeout_ramp_rearm_and_second_round(self):
+        self.engage(empty_hands_clear=True)
+        for epoch in (1, 2):
+            if epoch == 2:
+                self.chord("xa")
+                self.send()
+                self.send(grip=1)
+            self.assertEqual(self.card.op.epoch, epoch)
+            f = self.frame(grip=1)
+            f["left"]["grip"] = 0
+            self.card.receive(self.card.token, json.dumps(f))
+            self.tick()
+            for _ in range(100):
+                self.send(right=0.01)
+            status = self.card.dispatch("status", {})
+            self.assertTrue(status["grip_hold"])
+            self.assertEqual(status["hold_remaining_s"], 3.0)
+            self.assertEqual(self.card.feedback(self.card.token)["execution"]["hold_remaining_s"], 3.0)
+            for _ in range(149):
+                self.send(right=-0.01)
+            self.assertEqual(self.card.info()["phase"], "hold")
+            self.send(grip=1)
+            self.assertEqual(self.card.last_release_reason, "hold_timeout")
+            self.assertTrue(self.card.info()["releasing"])
+            initial = self.pub.Write.call_args.args[0].motor_cmd
+            gains = [initial[27].kp]
+            for _ in range(75):
+                self.send(grip=1, right=0.07)
+                motors = self.pub.Write.call_args.args[0].motor_cmd
+                gains.append(motors[27].kp)
+                self.assertEqual(motors[27].q, initial[27].q)
+                self.assertEqual(motors[27].kd, 2)
+                self.assertEqual(motors[0].kp, initial[0].kp)
+            self.assertEqual(gains, sorted(gains, reverse=True))
+            self.assertEqual((gains[0], gains[-1]), (100, 0))
+            self.assertTrue(all(m.kp == 0 for m in motors[12:]))
+            self.assertTrue(self.card.terminal_written and self.card.reserved)
+            self.assertEqual(len(self.card.release_events[-1]["terminal_measured_q"]), 14)
+            self.assertEqual(self.card.release_events[-1]["peak_arm_speed_rad_s"], 0)
+            before = self.pub.Write.call_count
+            self.send(grip=1)
+            self.assertFalse(self.card.op.engaged or self.card.info()["mapped"])
+            self.assertEqual(self.pub.Write.call_count, before)
+        self.assertEqual(self.card.dispatch("end_teleop", {})["state"], "idle")
+
+    def test_hold_timeout_short_regrip_and_recalibration(self):
+        self.engage(empty_hands_clear=True, hold_timeout_s=1.5)
+        self.send()
+        for _ in range(73):
+            self.send()
+        before = self.q.copy()
+        self.send(grip=1, right=0.04)
+        np.testing.assert_array_equal(self.q, before)
+        self.assertIsNone(self.card.info()["hold_remaining_s"])
+        self.send()
+        self.chord("xa")
+        self.assertEqual(self.card.op.epoch, 2)
+        self.assertGreater(self.card.info()["hold_remaining_s"], 1.4)
+        self.chord("yb")
+        self.assertEqual(self.card.last_release_reason, "operator_finish")
+
+    def test_input_disconnect_during_grip_hold_wins(self):
+        self.engage(empty_hands_clear=True, hold_timeout_s=0.08)
+        self.send()
+        for _ in range(5):
+            self.time += 20_000_000
+            self.tick()
+        self.assertIsNone(self.card.release_ns)
+        self.time += 20_000_000
+        self.tick()
+        self.assertEqual(self.card.last_release_reason, "input_stale")
+
+    def test_hold_disabled_with_unknown_load(self):
+        self.engage(hold_timeout_s=0.04)
+        for _ in range(5):
+            self.send()
+        self.assertTrue(self.card.info()["grip_hold"])
+        self.assertIsNone(self.card.info()["hold_remaining_s"])
+        self.assertIsNone(self.card.release_ns)
+
+    def test_hold_disabled_with_hand_control(self):
+        self.engage(15, empty_hands_clear=True, hold_timeout_s=0.04)
+        for _ in range(5):
+            self.send()
+        self.assertFalse(self.card.info()["auto_release_enabled"])
+        self.assertIsNone(self.card.release_ns)
+
+    def test_power_failure_cannot_trigger_timeout_release(self):
+        self.engage(empty_hands_clear=True, hold_timeout_s=0.1)
+        self.send()
+        self.power.power_ready.return_value = False
+        self.send()
+        writes = self.card.writes
+        for _ in range(8):
+            self.send()
+        self.assertEqual(self.card.writes, writes)
+        self.assertEqual(self.card.fault, "power_or_control_unavailable")
+        self.assertIsNone(self.card.info()["hold_remaining_s"])
+
+    def test_input_expiry_with_both_grips_held_does_not_start_open_grip_timer(self):
+        self.engage(empty_hands_clear=True, hold_timeout_s=0.08)
+        for duration in (40_000_000, 30_000_000):
+            self.time += duration
+            self.tick()
+        for _ in range(10):
+            self.send(grip=1)
+        result = self.card.info()
+        self.assertEqual(result["phase"], "hold")
+        self.assertFalse(result["grip_hold"])
+        self.assertIsNone(result["hold_remaining_s"])
+
+    def test_disabled_timer_and_invalid_timeout(self):
+        for value in (-1, True, float("nan"), float("inf")):
+            self.assertIn("error", self.card.dispatch("config", {"hold_timeout_s": value}))
+        self.engage(empty_hands_clear=True, hold_timeout_s=0)
+        self.send()
+        self.assertFalse(self.card.info()["auto_release_enabled"])
+        self.assertIsNone(self.card.info()["hold_remaining_s"])
+
+    def test_timeout_ramp_stops_on_invalid_feedback(self):
+        self.engage(empty_hands_clear=True, hold_timeout_s=0.04)
+        for _ in range(3):
+            self.send()
+        self.assertTrue(self.card.info()["releasing"])
+        before = self.pub.Write.call_count
+        self.node.stamp -= 151_000_000
+        self.arm._write_command(0.02)
+        self.assertEqual(self.card.fault, "stale_lowstate")
+        self.assertFalse(self.card.dispatch("pause", {})["releasing"])
+        self.assertTrue(self.card.dispatch("end_teleop", {})["release_uncertain"])
+        self.assertIs(self.arm.target_provider, self.card)
+        self.assertEqual(self.pub.Write.call_count, before)
 
     def test_manifest(self):
         self.assertTrue(

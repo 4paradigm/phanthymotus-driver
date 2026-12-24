@@ -35,11 +35,13 @@ PICO 和 Adam 驱动同在运控板，使用相同 Linux 启动时钟、ROS 2 �
 
 ## 画布与操作
 
-仅连接 **PICO teleop_device → Adam teleop_control**。输入为 `/teleop/command`，状态回传到 `/teleop/state`。单实例支持 `config`、`start`、`info`、`pause`、`resume`、`stop`。启动前在齿轮保存配置，画布解析唯一的 input_topic 或单元素 input_topics。修改参数前先停卡。
+仅连接 **PICO teleop_device → Adam teleop_control**。输入为 `/teleop/command`，状态回传到 `/teleop/state`。单实例支持 `config`、`start`、`info`、`pause`、`resume`、`stop`。画布操作区用 **查看遥操状态**（status）查询，用 **结束遥操并交权**（end_teleop）执行显式 stop。启动前在齿轮保存配置，画布解析唯一的 input_topic 或单元素 input_topics。修改参数前先停卡。
 
 | 字段 | 默认 | 取值与用途 |
 | --- | --- | --- |
 | allow_full_body_hold | false | 满足现场前提后人工确认。stop 撤销授权 |
+| hold_timeout_s | 5.0 | 正常松握后的等待秒数，非负有限数。0 关闭 |
+| empty_hands_clear | false | 仅在本轮全程空手、无负载且下落路径净空时勾选。手指控制已启用或未勾选时不自动卸力 |
 | position_scale | 0.55 | 0.1–1.0，手柄相对位移倍率 |
 | wrist_scale | 0.4 | 0–0.6，手柄相对转角倍率。0 固定三个腕关节 |
 | max_grip_percent | 0 | 整数 0–30，0 禁用手指输出。百分比表示位置插值 |
@@ -47,9 +49,15 @@ PICO 和 Adam 驱动同在运控板，使用相同 Linux 启动时钟、ROS 2 �
 1. 首轮把腕倍率和握持上限设为 0。启动两卡，查看 info 中 source_sequence 持续增长、writes 为 0。若序号为空，核对连线、前台连接和 ROS 域。buttons_unavailable 表示缺少具名按键。
 2. 面向机器人期望的前方，双臂下垂。松开握把及扳机，同时长按左 X 和右 A 一秒。松键，保持两个握把都松开至少一帧。mapped 应为 true，此时尚未接管电机。
 3. 同时握住两侧握把。首次接通以当下全身反馈为起点，先分别小幅验证左右手前后、左右、上下和停住时的跟踪。确认映射方向、反馈与松握行为后再另开一轮测试手腕。
-4. 松任一握把进入 hold，继续发保持包，手指停止更新，机械臂仍可能追赶最后目标。松开两个握把及扳机，再双握，以当前手柄和保持目标重新取零。画布 pause 会卸力，等待结束再 resume 并重新 X+A。
+4. 松任一握把进入 hold，继续发保持包，手指停止更新，机械臂仍可能追赶最后目标。松开两个握把及扳机，再双握，以当前手柄和保持目标重新取零。正常运行时画布 pause 会启动卸力，等待结束再 resume 并重新 X+A。硬故障后 pause 和 resume 只返回状态。
 5. 单独空手验证扳机前，先确认两手已张开、反馈可靠、方向正确，再从小上限起步。首次接通允许的张开误差为一个常规手部步长。左右扳机独立，超过 5% 死区后按余下行程线性插值已有开合与拇指曲线，按原手部过渡时间限速。重新接通前放开扳机，未重新触发的一侧保持原目标。结束不会自动张手。
 6. 放下物体，把双臂带回自然下垂附近。松开两个握把，长按左 Y 和右 B 一秒。确认 last_release_reason 为 operator_finish，等待 releasing 结束、lowcmd_active 为 false。Y+B 结束本轮，仍占用软件资源。下一轮需重新标定。停止画布或 stop 后核对 reserved 和 release_uncertain 均为 false。
+
+### 松握超时与退出
+
+- 默认等待时间为 5 秒。驱动无法感知负载，禁用手指也不能证明空手。先在齿轮声明本轮空手及净空条件，再看 auto_release_enabled。更改负载或场地时停卡并清除声明。只在实际接管后松开任一握把时开始倒计时，移动手柄和重复松握帧都不会续期。有效重握取消倒计时并重新取零，有效 X+A 重置倒计时，Y+B 正常结束。启动前、纯输入超时或硬故障不会启动松握计时。
+- 查看 grip_hold、hold_remaining_s 和 releasing。进入 hold_timeout 后按 Y+B 相同方式在约 1.5 秒内衰减上半身 Kp，保留 Kd 和腿部增益。腕、肘、肩、腰、颈均可能在重力下移动或摆动。没有归零轨迹，未保证最终下垂姿态。卸力期间不接受重新双握。末帧成功后保留卡片预约，需重新 X+A、松键再双握。若要退出并让出资源，直接选 **结束遥操并交权**。
+- 遇到故障时先由现场人员按厂商安全流程处置。确认安全悬挂、下落路径净空、排除故障且全身静止后，用 **查看遥操状态** 核对原因。若为单纯写入断档，显式结束可尝试一次新鲜实测姿态的零上半身 Kp 末帧，可能立即失去上半身支撑。不会重新接管或补发故障前的轨迹。若报告未确认，先处理反馈、供电、DDS 匹配或其他报错，满足条件后再显式结束，禁止反复盲点。详细条件见下文。
 
 ## 输入间隔与断流验收
 
@@ -85,10 +93,10 @@ PICO 和 Adam 驱动同在运控板，使用相同 Linux 启动时钟、ROS 2 �
 
 ## 停止、故障与验收
 
-- 接管前的输入超时会清除按键计时和接通资格，保留已建立的水平朝向。需收到新鲜的双握把松开帧才能重新双握。接管后（含松握保持）见下方输入中断规则。正常结束、失跟踪、连接或空间切换、其他无效输入、手部链路失效均清除基准。已接管时按原驱动在约 1.5 秒内把腰、颈、双臂 Kp 降至 0，保留腿部增益及 Kd。末帧写入成功才结束发送。退出没有自动回原点动作。
+- 接管前的输入超时会清除按键计时和接通资格，保留已建立的水平朝向。需收到新鲜的双握把松开帧才能重新双握。接管后（含松握保持）见上方输入中断规则。正常结束、失跟踪、连接或空间切换、其他无效输入、手部链路失效均清除基准。已接管时按原驱动在约 1.5 秒内把腰、颈、双臂 Kp 降至 0，保留腿部增益及 Kd。末帧写入成功才结束发送。退出没有自动回原点动作。
 - 异步 IK 超过 20 ms 计入 over_budget。取解和写前均按该解的原始输入检查 60 ms 时限，新包不为旧解续期。求解未完成或单次结果过期时保持最近写成功的姿态，恢复有效解即可继续。不会补发中间目标。写线程自身的采样组包超预算仍拒发该次新运动包。
 - 从首个未获服务的请求开始，持续没有有效解时，按允许偏差除以速度上限设定跟随中断窗口，当前为 300 ms。单个任务一直未返回记作 ik_worker_timeout，持续无可用结果记作 ik_no_valid_result。两者都会卸力，完成后需重新 X+A。该窗口是驱动工程估计，不改变单帧输入或反馈的有效期。详见[时序复盘](TELEOP_TIMING.md)。
-- info.release_events 在卡片实例内保留最近 32 次卸力及停发记录。按 reason、limit 查看首次原因和判据，若卸力中再失败，查看 error 和 error_limit。input_age_ms 为记录时最新帧年龄，断流判据另见 limit.age_ms。last_ik_ns 是最近通过校验的求解完成时刻，last_written_ns 是触发前最近成功写入回执时刻。时间戳均用本机单调时钟。末帧写成功才回填 terminal_written 和 completed_ns。
+- info.release_events 在卡片实例内保留最近 32 次卸力及停发记录。按 reason、limit 查看首次原因和判据，若卸力中再失败，查看 error 和 error_limit。input_age_ms 为记录时最新帧年龄，断流判据另见 limit.age_ms。last_ik_ns 是最近通过校验的求解完成时刻，last_written_ns 是触发前最近成功写入回执时刻。时间戳均用本机单调时钟。末帧写成功才回填 terminal_written 和 completed_ns。peak_arm_speed_rad_s 是卸力写入期间观测到的手臂最大绝对角速度，terminal_measured_q 是末帧采样的 14 轴实测值，均无法代表末帧后的运动。
 - 反馈无效、急停或供电不确定、严重跟踪偏差、实际写入断档或 DDS 写失败时，停止输出并保留资源。**release_uncertain 为 true 时不得假设已经卸力。** 先按现场流程确保安全，排查 first_fault、reason 和 last_limit，重新确认悬挂静止、供电正常及独占。
 - **单纯 write_loop_stalled 且尚未开始卸力时，首次显式 stop 就可能发送一帧真实 LowCmd。** 其他故障首次 stop 关闭输入并报告未确认，满足恢复条件后再次显式 stop 才尝试末帧。要求 LowState tick 前进、反馈新鲜、全身静止且状态有效、写入器匹配，使用当下 31 轴实测姿态和上半身零 Kp，不续发旧轨迹。条件不满足或写失败时仍保留控制权占用。
 - 接管过的会话结束后，核对 terminal_written 为 true、lowcmd_active 和 release_uncertain 均为 false。Y+B 后 reserved 仍为 true，显式 stop 成功才归还软件资源。terminal_written 表示本地 SDK 接受了末帧，需另行确认硬件状态。重新 start 前保存 info，以免丢失诊断。
@@ -119,6 +127,7 @@ fault_traces 保留最近两次异常，每次最多 150 个采样周期（名�
 
 - cycles 中 previous_q 为上一成功目标，measured_q 和 measured_dq 为本次反馈，ik_q 为本代有效候选，written_q 仅在写成功后填充。数组按 17–30 排列，右肩俯仰在数组下标 7。axis 和 held_axis 用全身零基编号。
 - error_rad 比较 previous_q 对应的全身目标与当前反馈，held_error_rad 只看其余 17 轴。grips 为左右握把，engaged、paused、lead_hold、releasing 和 generation 用于区分保持原因。mode_pr、arm_modes 来自反馈，缺失时为空。
-- received_ns、callback_ns、decoded_ns、admitted_ns 分别对应本机收帧、进入回调、完成校验、持锁接收。source_ns 是设备时间，只比较同源差值。feedback_ns 是最近 tick 变化的本机观测时间。write_ns 取成功 Write 调用前的最终检查点，interval_ms 为相邻成功包的间隔，dds_duration_ns 为调用时长。不能从软件时间戳推断电机实际执行时刻。
+- received_ns、callback_ns、decoded_ns、admitted_ns 分别对应本机收帧、进入回调、完成校验、持锁接收。source_ns 是设备时间，只比较同源差值。feedback_ns 是最近 tick 变化的本机观测时间。write_ns 取成功 Write 调用前的最终检查点，interval_ms 为相邻成功包的写前检查间隔，dds_call_ns 记录进入本地 SDK 前的单调时刻，dds_duration_ns 为调用时长。不能从软件时间戳推断电机实际执行时刻。
 - feedback_hold 表示反馈 tick 重复时保持上次目标。packed_error_rad 比较组装后的 31 轴 q 与待发目标。elbow_kp 是右肘写入增益。takeover_packet 与 previous_terminal 分别保留本次接管首包和上次已确认卸力末包的 q、kp、kd 与模式，缺失时为空。软件回执不代表电机执行确认。
 - lowstate.attempts 保留故障前最多 128 次轮询。用 received_ns 减 start_ns 看读取耗时，end_ns 减 received_ns 看更新耗时，对照 lock_ns 与 cpu_ns。started_ns 非空表示冻结时有轮询尚未结束。error 区分空读、读取异常和缓存更新异常。elbow_q、elbow_dq、elbow_tau_est 对应右肘。publisher 是 DDS 发布端句柄。这里的 source_ns 对应 cycles.dds_source_ns，按同一发布端比较差分，不能与主机单调时钟直接相减。
+- wake_late_ns 为写线程相对计划唤醒时刻的迟到量。writer_lock_ns、pack_ns、prewrite_lock_ns 分别为首个写锁等待、组包、写前复核锁等待。cycle_ns 和 cycle_cpu_ns 是从持锁开始采样到写前复核的墙钟与线程 CPU，已包含其中的组包及复核锁等待。write_loop_stalled 若在采样前触发，最近一行可能仍是上一成功周期，以 last_limit 为准。

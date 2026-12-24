@@ -1754,6 +1754,12 @@ class ArmControlPlugin:
         self._namespace = namespace
         self._publisher = dds_lowcmd_pub
         self._lowstate_sub = dds_arm_lowstate_sub
+        # Immutable for a Pro instance. Avoid 31 prefix searches on every send.
+        self._motor_gains = tuple(
+            (*self._pd_for_joint(name), name.startswith(("waist", "neck", "shoulder", "elbow", "wrist")))
+            for name in ADAM_PRO_JOINTS
+        )
+        self.wake_late_ns = self.writer_lock_ns = self.pack_ns = 0
         self._rate_hz = float(plugin_config.get("control_rate_hz", self._RATE_HZ))
         self._rate_hz = max(10.0, min(100.0, self._rate_hz))
         self._lock = threading.RLock()
@@ -1765,7 +1771,6 @@ class ArmControlPlugin:
         self._target_q = {}
         self._active = False
         self._streaming = False
-        self._soft_arms = False
         # Lifecycle and RL requests may wait for I/O. Never hold the writer
         # lock across those waits. The writer only ever takes _lock.
         self.lifecycle_lock = threading.RLock()
@@ -1928,7 +1933,7 @@ class ArmControlPlugin:
     def _write_command(self, dt: float):
         waiting = time.perf_counter_ns()
         with self._lock:
-            lock_ns = time.perf_counter_ns() - waiting
+            self.writer_lock_ns = time.perf_counter_ns() - waiting
             if not self._state_ready.is_set() or self._hold_q is None:
                 return
             now = time.monotonic()
@@ -1947,7 +1952,6 @@ class ArmControlPlugin:
                         activating = not self._active
                         self._seed_hold_locked(seed)
                         self._active = True
-                        self._soft_arms = False
                     for index, target in updates.items():
                         self._seg_current[index] = self._target_q[index] = target
                         if releasing:
@@ -1958,11 +1962,7 @@ class ArmControlPlugin:
                     return
             active = self._active
             streaming = self._streaming
-            soft_arms = self._soft_arms
             release_started_at = self._release_started_at
-            targets = self._target_q.copy()
-            hold_q = self._hold_q.copy()
-
             release_ratio = 0.0
             finish_release = False
             if release_started_at is not None:
@@ -1975,38 +1975,31 @@ class ArmControlPlugin:
             elif not active and not streaming:
                 return
 
-            # Sample a minimum-jerk blend between the pose commanded at the
-            # start of the current segment and the newest target.  The span is
-            # the longer of the configured transition and the shortest duration
-            # whose easing peak stays inside the velocity limit, so a full
-            # gesture eases over several seconds — and retargeting mid-motion
-            # starts from the current output rather than jumping back to the
-            # old start.
-            span = max(1e-6, self._seg_span)
-            eased = self._ease((now - self._seg_started_at) / span)
-            current_q = list(self._seg_current)
-            for index, start in self._seg_start.items():
-                current_q[index] = start + (targets[index] - start) * eased
-            self._seg_current = list(current_q)
+            # Timed providers already supply rate-limited targets. Only
+            # manual moves have a minimum-jerk segment to interpolate.
+            if self._seg_start:
+                span = max(1e-6, self._seg_span)
+                eased = self._ease((now - self._seg_started_at) / span)
+                for index, start in self._seg_start.items():
+                    self._seg_current[index] = start + (self._target_q[index] - start) * eased
+            pose = self._hold_q.copy()
+            for index in self._target_q:
+                pose[index] = self._seg_current[index]
 
         try:
+            packing = time.perf_counter_ns()
             command = pnd_adam_msg_dds__LowCmd_(self._DOF)
             command.mode_pr = 0
-            for index, joint_name in enumerate(ADAM_PRO_JOINTS):
+            for index, (kp, kd, upper) in enumerate(self._motor_gains):
                 motor = command.motor_cmd[index]
                 motor.mode = 1
-                motor.q = current_q[index] if index in targets else hold_q[index]
+                motor.q = pose[index]
                 motor.dq = 0.0
                 motor.tau = 0.0
-                kp, kd = self._pd_for_joint(joint_name)
-                is_arm = joint_name.startswith((
-                    "waist", "neck", "shoulder", "elbow", "wrist"))
-                arm_scale = 1.0
-                if is_arm and (soft_arms or release_started_at is not None):
-                    arm_scale = 1.0 - release_ratio
-                motor.kp = kp * arm_scale
+                motor.kp = kp * (1.0 - release_ratio) if upper else kp
                 motor.kd = kd
                 motor.ki = 0.0
+            self.pack_ns = time.perf_counter_ns() - packing
             validate = getattr(provider, "before_write_locked", None)
             if validate is not None:
                 waiting = time.perf_counter_ns()
@@ -2041,11 +2034,10 @@ class ArmControlPlugin:
                     self._release_started_at = None
                     self._active = False
                     self._target_q.clear()
-                    self._soft_arms = True
                 # Publish a receipt before another owner can detach or rearm.
                 written = getattr(provider, "on_written", None)
                 if written is not None:
-                    final_pose = written(finish_release, command=command, lock_ns=lock_ns,
+                    final_pose = written(finish_release, command=command, issued_at=issued_at,
                                          write_ns=sent - sending, receipt_lock_ns=receipt_lock_ns)
                     if finish_release and final_pose is not None:
                         self._seed_hold_locked(final_pose)
@@ -2064,6 +2056,7 @@ class ArmControlPlugin:
         delay = interval
         while not self._stop_event.wait(delay):
             now = time.monotonic()
+            self.wake_late_ns = max(0, round((now - due) * 1e9))
             issued_at = self._write_command(min(0.1, now - previous))
             previous = now
             # Keep the servo phase across ordinary wake-up jitter. If work
@@ -2336,7 +2329,6 @@ class ArmControlPlugin:
             self._release_started_at = None
             self._active = True
             self._streaming = True
-            self._soft_arms = False
         # The worker may need one 20ms tick. This confirms the protocol write,
         # not physical movement, which DDS does not acknowledge.
         before = self._writes

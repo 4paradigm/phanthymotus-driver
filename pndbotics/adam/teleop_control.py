@@ -137,6 +137,7 @@ class TeleopControl:
         self.paused = self.closing = False
         self.writes = self.hand_writes = self.sequence = 0
         self.max_grip, self.scale, self.wrist_scale = 0, 0.55, 0.4
+        self.hold_timeout_s, self.empty_hands_clear = 5.0, False
         self.servo = self.latest_output = self.processed = None
         self.fingers = self.lowstate_tick = self.last_release_reason = None
         self.input_after_ns = 0
@@ -147,14 +148,24 @@ class TeleopControl:
             "config": [],
             "start": ["input_topic"],
             "stop": [],
+            "status": [],
             "pause": [],
             "resume": [],
+            "end_teleop": [],
         }
         fields = {
             "allow_full_body_hold": dict(
                 type="boolean",
                 default=False,
                 title="已悬挂静止、开发者模式且独占，允许接管 31 轴并保持腿、腰、颈",
+            ),
+            "hold_timeout_s": dict(
+                type="number", minimum=0, default=5.0, title="松握后自动卸力等待秒数，0 关闭"
+            ),
+            "empty_hands_clear": dict(
+                type="boolean",
+                default=False,
+                title="全程空手、无负载、下落路径净空，允许松握超时卸力（仅禁用手指时生效）",
             ),
             "position_scale": dict(
                 type="number", minimum=0.1, maximum=1.0, default=0.55, title="手柄位移倍率"
@@ -170,6 +181,12 @@ class TeleopControl:
                 title="扳机最大握持百分比，0 禁用，启用前双手须已张开",
             ),
         }
+        labels = {
+            "status": "查看遥操状态",
+            "pause": "暂停并卸力",
+            "resume": "恢复等待标定",
+            "end_teleop": "结束遥操并交权",
+        }
         for field in fields.values():
             field["scope"] = "instance"
         topic = {"port_id": "command", "format": wire.COMMAND_FORMAT}
@@ -181,13 +198,17 @@ class TeleopControl:
             "type": "actuator",
             "description": "Adam Pro 双臂遥操。仅限可靠悬挂、开发者模式、独占控制。"
             "双臂自然下垂，松开握把及扳机，X+A 一秒，松键后双握。松任一握把保持，"
-            "松双握把后长按 Y+B 一秒卸力。停用行走及其他动作，专人看守实体急停。无动态平衡、碰撞规划或力控。",
+            "松双握把后长按 Y+B 一秒卸力。退出选「结束遥操并交权」。停用行走及其他动作，专人看守实体急停。无动态平衡、碰撞规划或力控。",
             "configSchema": {"type": "object", "additionalProperties": False, "properties": fields},
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": {"type": "string", "enum": list(actions)},
+                    "action": {
+                        "type": "string",
+                        "enum": list(actions),
+                        "oneOf": [{"const": k, "title": labels.get(k, k)} for k in actions],
+                    },
                     "instance_id": {"type": "string"},
                     "include_trace": {"type": "boolean", "default": False},
                     "input_topic": {"type": "string"},
@@ -200,7 +221,10 @@ class TeleopControl:
                     "on_interrupt_motion": {"action": "pause"},
                     "on_interrupt_all": {"action": "pause"},
                 },
-                "x-action-params": {key: {"params": params} for key, params in actions.items()},
+                "x-action-params": {
+                    key: {"params": params, "description": labels.get(key, key)}
+                    for key, params in actions.items()
+                },
             },
             "topic_in": [topic],
             "topic_out": [{"port_id": "state", "format": wire.FEEDBACK_FORMAT, "topic": wire.STATE_TOPIC}],
@@ -232,7 +256,8 @@ class TeleopControl:
                     raise ValueError(key)
             elif (
                 type(v) not in (int, float)
-                or not spec["minimum"] <= v <= spec["maximum"]
+                or not math.isfinite(v)
+                or not spec["minimum"] <= v <= spec.get("maximum", math.inf)
                 or (spec["type"] == "integer" and int(v) != v)
             ):
                 raise ValueError(key)
@@ -240,6 +265,8 @@ class TeleopControl:
         self.scale = values["position_scale"]
         self.wrist_scale = values["wrist_scale"]
         self.max_grip = int(values["max_grip_percent"])
+        self.hold_timeout_s = values["hold_timeout_s"]
+        self.empty_hands_clear = values["empty_hands_clear"]
         self.authorized = instance if values["allow_full_body_hold"] else None
         return {"state": "configured", **values}
 
@@ -269,7 +296,12 @@ class TeleopControl:
         self.servo = Motion(self.scale, self.wrist_scale, self.arm.joint_names)
         # At 60 ms invalidate motion. Allow one more complete input delivery
         # window to retain the heading, never to extend a grip or IK job.
-        self.op = Operator(wire.host_clock_id(), bool(self.max_grip), hold_ns=MAX_AGE_NS)
+        self.op = Operator(
+            wire.host_clock_id(),
+            bool(self.max_grip),
+            hold_ns=MAX_AGE_NS,
+            grip_timeout_s=self.hold_timeout_s if self.empty_hands_clear and not self.max_grip else 0,
+        )
         self.server = uuid.uuid4().hex
         self.token = object()
         self.paused = self.closing = self.release_timeout = False
@@ -339,7 +371,9 @@ class TeleopControl:
                     result = self.info()
                 # No trace copying or JSON encoding on the writer lock.
                 return {**result, "fault_traces": deepcopy(traces)}
-            if action == "stop":
+            # Canvas hides lifecycle verbs. Both entry points use the same
+            # explicit stop, including the guarded terminal-only retry.
+            if action in ("stop", "end_teleop"):
                 return self.stop(explicit=True)
             if action == "config":
                 cfg = args.get("config", args)
@@ -348,20 +382,22 @@ class TeleopControl:
                 return self._configure(instance, cfg)
             if action == "start":
                 return self._connect(instance, args)
+            if action in ("info", "status"):
+                return self.info(include_timing=action == "info")
             with self.lock:
-                if action in ("pause", "resume") and self.reserved:
+                if action not in ("pause", "resume"):
+                    raise ValueError("unknown_action")
+                if self.reserved and not self.fault and not self.closing:
                     if action == "pause":
                         self.paused = True
                         self.op.end_interval()
                         self.op.reset("paused")
                         self._release()
-                    elif self.paused and self.release_ns is None and not self.fault:
+                    elif self.paused and self.release_ns is None:
                         self.input_after_ns = self.clock()
                         self.paused = False
                         self.op.reset("waiting_baseline_confirmation")
-                if action in ("info", "pause", "resume"):
-                    return self.info()
-                raise ValueError("unknown_action")
+            return self.info()
         except Exception as exc:
             return {"state": "error", "error": str(exc)}
 
@@ -460,7 +496,13 @@ class TeleopControl:
         if reason == "input_stale" and self.op.last_timeout and self.op.stale_limit_ns != MAX_AGE_NS:
             self.release_event["timeout"] = self.op.last_timeout.copy()
         self.release_events.append(self.release_event)
-        if reason not in ("operator_finish", "paused", "stopping", "release_buttons_then_regrip"):
+        if reason not in (
+            "hold_timeout",
+            "operator_finish",
+            "paused",
+            "stopping",
+            "release_buttons_then_regrip",
+        ):
             self._freeze_trace(reason)
 
     def _freeze_trace(self, reason):
@@ -494,6 +536,8 @@ class TeleopControl:
         self.tracking_error = float(error[axis])
         self.cycle_row = dict(
             monotonic_ns=now,
+            wake_late_ns=self.arm.wake_late_ns,
+            writer_lock_ns=self.arm.writer_lock_ns,
             feedback_ns=stamp,
             tick=int(self.lowstate_tick),
             dds_source_ns=getattr(getattr(msg, "sample_info", None), "source_timestamp", None),
@@ -775,6 +819,8 @@ class TeleopControl:
         self.op.expire(now, holding=self.q is not None)
         if self.q is None and not self.op.engaged and not self.terminal_only:
             return None
+        self._peak("wake_late", self.arm.wake_late_ns)
+        self._peak("writer_lock", self.arm.writer_lock_ns)
         if self.last_send_ns is not None:
             self._check_gap(now)
             dt = min(dt, (now - self.last_send_ns) / 1e9)
@@ -842,7 +888,11 @@ class TeleopControl:
         gap = now - self.last_send_ns
         if not 0 <= gap <= MAX_WRITE_GAP_NS:
             self.last_limit = dict(
-                reason="write_loop_stalled", gap_ms=round(gap / 1e6, 3), limit_ms=MAX_WRITE_GAP_NS / 1e6
+                reason="write_loop_stalled",
+                gap_ms=gap / 1e6,
+                limit_ms=MAX_WRITE_GAP_NS / 1e6,
+                wake_late_ms=self.arm.wake_late_ns / 1e6,
+                writer_lock_ms=self.arm.writer_lock_ns / 1e6,
             )
             raise RuntimeError("write_loop_stalled")
 
@@ -857,6 +907,9 @@ class TeleopControl:
         feedback_elapsed = finished - stamp
         work_elapsed = finished - now
         cpu_ns = time.thread_time_ns() - cpu
+        self.cycle_row.update(
+            pack_ns=self.arm.pack_ns, prewrite_lock_ns=lock_ns, cycle_ns=work_elapsed, cycle_cpu_ns=cpu_ns
+        )
         self._peak("cycle_cpu", cpu_ns)
         self._peak("feedback_age", feedback_elapsed)
         self._peak("sample", sampled_ns - now)
@@ -923,97 +976,102 @@ class TeleopControl:
     def _peak(self, name, ns):
         self.cycle_peaks[name] = max(ns, self.cycle_peaks.get(name, 0))
 
-    def on_written(self, terminal, *, command, lock_ns, write_ns, receipt_lock_ns):
+    def on_written(self, terminal, *, command, issued_at, write_ns, receipt_lock_ns):
         """The writer has accepted this sample. Never act on a superseded grip."""
-        with self.lock:
-            if self.last_send_ns is not None:
-                self._peak("period", self.sending_ns - self.last_send_ns)
-            self.written_tick = self.lowstate_tick
-            motors = command.motor_cmd
-            packed = tuple(m.q for m in motors)
-            self.cycle_row.update(
-                write_ns=self.sending_ns,
-                packed_error_rad=max(abs(a - b) for a, b in zip(packed, self.pending[0].tolist())),
-                elbow_kp=motors[27].kp,
-                dds_duration_ns=write_ns,
-                receipt_lock_ns=receipt_lock_ns,
-                interval_ms=None
-                if self.last_send_ns is None
-                else (self.sending_ns - self.last_send_ns) / 1e6,
-                written_q=packed[17:],
-                releasing=self.release_ns is not None,
-            )
-            if self.last_send_ns is None or terminal:
-                # Retain actual 31-axis boundaries independently of the
-                # short cycle history, including the previous unload.
-                boundary = dict(
-                    sent_ns=self.sending_ns,
-                    q=packed,
-                    kp=tuple(m.kp for m in motors),
-                    kd=tuple(m.kd for m in motors),
-                    mode=tuple(m.mode for m in motors),
-                    mode_pr=command.mode_pr,
-                )
-                if terminal:
-                    self.previous_terminal = boundary
-                else:
-                    self.takeover_packet = boundary
-            self.last_send_ns = self.sending_ns
-            self._peak("writer_lock", lock_ns)
-            self._peak("dds_write", write_ns)
-            self._peak("receipt_lock", receipt_lock_ns)
-            candidate, actual, stamp, frame, epoch, generation, ready, dt = self.pending
-            self.pending = None
-            if ready:
-                self.unserved_since = None
-                self.expired_results = 0
-                self._peak("ik_source_at_check", self.sending_ns - ready.frame["received_monotonic_ns"])
-                self.servo = ready.motion
-                self.ik_stats["applied"] += 1
-            self.q = candidate
-            sent = self.last_written_ns = self.clock()
-            self.op.expire(sent, site="after_write", holding=True)
-            if self.op.align is None:
-                self._release()
-            if (
-                self.op.engaged
-                and self.op.generation == generation
-                and ready
-                and self.max_grip
-                and self.op.last is frame
-                and 0 <= sent - frame["received_monotonic_ns"] <= MAX_AGE_NS
-                and 0 <= sent - stamp <= MAX_FEEDBACK_NS
-                and self.power.power_ready()
-            ):
-                try:
-                    self._fingers(frame, dt)
-                except RuntimeError as exc:
-                    self.op.reset(str(exc))
-                    self._release()
-            # Single diagnostic sample, also the future teaching capture boundary.
-            self.latest_output = dict(
-                monotonic_ns=sent,
-                feedback_ns=stamp,
-                sequence=(ready.frame if ready else frame)["sequence"],
-                mapping_epoch=epoch,
-                generation=generation,
-                target_q=tuple(candidate[17:].tolist()),
-                measured_q=tuple(actual[17:].tolist()),
-                hand_positions=None if self.fingers is None else tuple(self.fingers.tolist()),
-                paused=not self.op.engaged,
-                releasing=self.release_ns is not None,
+        # ArmControlPlugin holds target_lock through the receipt.
+        if self.last_send_ns is not None:
+            self._peak("period", self.sending_ns - self.last_send_ns)
+        self.written_tick = self.lowstate_tick
+        motors = command.motor_cmd
+        packed = tuple(m.q for m in motors)
+        self.cycle_row.update(
+            write_ns=self.sending_ns,
+            dds_call_ns=round(issued_at * 1e9),
+            packed_error_rad=max(abs(a - b) for a, b in zip(packed, self.pending[0].tolist())),
+            elbow_kp=motors[27].kp,
+            dds_duration_ns=write_ns,
+            receipt_lock_ns=receipt_lock_ns,
+            interval_ms=None if self.last_send_ns is None else (self.sending_ns - self.last_send_ns) / 1e6,
+            written_q=packed[17:],
+            releasing=self.release_ns is not None,
+        )
+        if self.last_send_ns is None or terminal:
+            # Retain actual 31-axis boundaries independently of the
+            # short cycle history, including the previous unload.
+            boundary = dict(
+                sent_ns=self.sending_ns,
+                q=packed,
+                kp=tuple(m.kp for m in motors),
+                kd=tuple(m.kd for m in motors),
+                mode=tuple(m.mode for m in motors),
+                mode_pr=command.mode_pr,
             )
             if terminal:
-                self.terminal_only = False
-                self.terminal_written = True
-                if self.release_event is not None:
-                    self.release_event.update(terminal_written=True, completed_ns=sent)
-                    self.release_event = None
-                self.q = self.anchor = self.last_send_ns = self.release_ns = None
-                self.op.reset("waiting_baseline_confirmation")
-                self.input_after_ns = sent
-                return actual.tolist()
-            self._submit_latest()
+                self.previous_terminal = boundary
+            else:
+                self.takeover_packet = boundary
+        self.last_send_ns = self.sending_ns
+        self._peak("dds_write", write_ns)
+        self._peak("receipt_lock", receipt_lock_ns)
+        candidate, actual, stamp, frame, epoch, generation, ready, dt = self.pending
+        self.pending = None
+        if ready:
+            self.unserved_since = None
+            self.expired_results = 0
+            self._peak("ik_source_at_check", self.sending_ns - ready.frame["received_monotonic_ns"])
+            self.servo = ready.motion
+            self.ik_stats["applied"] += 1
+        self.q = candidate
+        sent = self.last_written_ns = self.clock()
+        self.op.expire(sent, site="after_write", holding=True)
+        if self.op.align is None:
+            self._release()
+        if (
+            self.op.engaged
+            and self.op.generation == generation
+            and ready
+            and self.max_grip
+            and self.op.last is frame
+            and 0 <= sent - frame["received_monotonic_ns"] <= MAX_AGE_NS
+            and 0 <= sent - stamp <= MAX_FEEDBACK_NS
+            and self.power.power_ready()
+        ):
+            try:
+                self._fingers(frame, dt)
+            except RuntimeError as exc:
+                self.op.reset(str(exc))
+                self._release()
+        # Single diagnostic sample, also the future teaching capture boundary.
+        self.latest_output = dict(
+            monotonic_ns=sent,
+            feedback_ns=stamp,
+            sequence=(ready.frame if ready else frame)["sequence"],
+            mapping_epoch=epoch,
+            generation=generation,
+            target_q=self.cycle_row["written_q"],
+            measured_q=self.cycle_row["measured_q"],
+            hand_positions=None if self.fingers is None else tuple(self.fingers.tolist()),
+            paused=not self.op.engaged,
+            releasing=self.release_ns is not None,
+        )
+        if self.release_event is not None and self.release_ns is not None:
+            peak = max(map(abs, self.cycle_row["measured_dq"]))
+            self.release_event["peak_arm_speed_rad_s"] = max(
+                peak, self.release_event.get("peak_arm_speed_rad_s", 0)
+            )
+        if terminal:
+            self.terminal_only = False
+            self.terminal_written = True
+            if self.release_event is not None:
+                self.release_event.update(
+                    terminal_written=True, completed_ns=sent, terminal_measured_q=self.cycle_row["measured_q"]
+                )
+                self.release_event = None
+            self.q = self.anchor = self.last_send_ns = self.release_ns = None
+            self.op.reset("waiting_baseline_confirmation")
+            self.input_after_ns = sent
+            return actual.tolist()
+        self._submit_latest()
 
     def _phase(self):
         if self.fault:
@@ -1026,6 +1084,38 @@ class TeleopControl:
             return "ready"
         return "active" if self.op.engaged else "hold"
 
+    def _status(self):
+        now = self.clock()
+        remaining = self.op.hold_remaining(now)
+        holding = self.q is not None and self.op.hold_since_ns is not None and not self.fault
+        if self.fault:
+            cause = "写入断档" if self.fault == "write_loop_stalled" else self.fault
+            message = f"{cause}，已停发，卸力未确认。排除故障、确认路径净空且全身静止后选「结束遥操并交权」。"
+        elif self.release_timeout:
+            message = "等待卸力回执超时，控制权仍保留。检查反馈和写通道后重试结束。"
+        elif self.release_ns is not None:
+            message = "正在卸力，请等待末帧回执"
+        elif self.terminal_written and self.op.align is None:
+            message = "卸力末帧已写入，未验证物理姿态。" + (
+                "仍占用控制权" if self.reserved else "已交还软件控制权"
+            )
+        elif holding and remaining is not None:
+            message = f"松握保持，{remaining:.1f} 秒后卸力。松开双握把再双握可继续"
+        elif self.q is not None and not self.op.engaged:
+            message = "保持中，松开双握把再双握"
+        else:
+            message = self.op.reason
+        return dict(
+            reserved=self.reserved,
+            terminal_written=self.terminal_written,
+            release_uncertain=bool(self.fault or self.release_timeout or self.terminal_only),
+            last_release_reason=self.last_release_reason,
+            grip_hold=holding,
+            hold_remaining_s=round(remaining, 3) if holding and remaining is not None else None,
+            releasing=self.release_ns is not None and not self.fault,
+            message=message,
+        )
+
     def info(self, *, include_timing=True):
         with self.lock:
             frame = self.op.last
@@ -1034,22 +1124,23 @@ class TeleopControl:
             tool = self.get_tool()
             return {
                 "state": "error" if self.fault else "running" if self.reserved else "idle",
+                **self._status(),
+                "hold_timeout_s": self.hold_timeout_s,
+                "auto_release_enabled": bool(
+                    self.empty_hands_clear and not self.max_grip and self.hold_timeout_s
+                ),
                 "session_id": self.server if self.reserved else None,
                 "feedback_age_ms": None
                 if progress is None
                 else round(self.clock() / 1e6 - progress * 1e3, 1),
                 "mapping_epoch": self.op.epoch,
-                "last_release_reason": self.last_release_reason,
                 "last_output": self.latest_output.copy() if self.latest_output else None,
                 "position_scale": self.scale,
                 "wrist_scale": self.wrist_scale,
                 "phase": phase,
                 "reason": self.fault or self.op.reason,
-                "reserved": self.reserved,
                 "lowcmd_active": self.q is not None and not self.fault,
-                "release_uncertain": bool(self.fault or self.release_timeout or self.terminal_only),
                 "first_fault": self.first_fault,
-                "terminal_written": self.terminal_written,
                 "tracking_error_rad": self.tracking_error,
                 "last_limit": self.last_limit.copy() if self.last_limit else None,
                 "cycle_overruns": self.overruns,
@@ -1086,6 +1177,7 @@ class TeleopControl:
             if not self.reserved or token is not self.token or not f:
                 return None
             phase, reason = self._phase(), self.fault or self.op.reason
+            status = self._status()
             self.sequence += 1
             return dict(
                 schema=wire.FEEDBACK_SCHEMA,
@@ -1105,11 +1197,12 @@ class TeleopControl:
                 execution=dict(
                     mode="live",
                     output_active=self.q is not None and not self.fault,
-                    ownership_held=self.q is not None,
+                    ownership_held=self.reserved,
+                    **status,
                     physical_confirmed=False,
                 ),
                 receipts=[],
-                text=f"Adam {phase} {reason}",
+                text=f"Adam {phase} {status['message']}",
             )
 
     def stop(self, *, explicit=False):
@@ -1146,7 +1239,12 @@ class TeleopControl:
             self._detach()
         except RuntimeError as exc:
             self.release_timeout = True
-            return {**self.info(), "state": "error", "error": str(exc), "release_uncertain": True}
+            return {
+                **self.info(),
+                "state": "error",
+                "error": f"{exc}（画布选择「结束遥操并交权」）",
+                "release_uncertain": True,
+            }
         finally:
             if self.previous_switch_interval is not None:
                 if sys.getswitchinterval() == 0.001:
