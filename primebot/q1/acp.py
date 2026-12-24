@@ -1,4 +1,5 @@
 """Release Q1 completion reporting after the MCP request has been served."""
+import logging
 from threading import Thread
 
 from common.snapshot_archive import acp_notify
@@ -16,7 +17,10 @@ def _report_completion(receiver, action_id, tool_name, action, on_terminal=None)
         finally:
             # Release local resources before waiting for Core to acknowledge ACP.
             if on_terminal is not None:
-                on_terminal(action_id)
+                try:
+                    on_terminal(action_id)
+                except Exception:
+                    logging.getLogger(__name__).exception("Q1 terminal cleanup failed for %s", action_id)
     status = {"completed": "completed", "stopped": "cancelled", "failed": "error"}[result["state"]]
     acp_notify(action_id, status, result, tool_name, verify_ack=True)
 

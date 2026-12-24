@@ -83,8 +83,11 @@ class LiveQueue(queue.Queue):
                 self.recovering = False
             if not self.recovering or depth < min(self.maxsize, LIVE_BURST_BLOCKS):
                 return 0
-            candidates = ((_peak(pcm), i) for i, (pcm, _) in enumerate(self.queue)
-                          if pcm is not None and i < LIVE_OVERLAP_BLOCKS)
+            candidates = [(_peak(pcm), i) for i, (pcm, _) in enumerate(self.queue)
+                          if pcm is not None and i < LIVE_OVERLAP_BLOCKS]
+            if not candidates:
+                candidates = [(_peak(pcm), i) for i, (pcm, _) in enumerate(self.queue)
+                              if pcm is not None]
             _, index = min(candidates, default=(0, None))
             if index is None:
                 return 0
@@ -471,7 +474,12 @@ class SpeakerCard:
         deadline = time.monotonic() + min(self.timeout, 2.0)
         target, source_address = self._tcp_endpoint()
         if not self.auto_tcp:
-            return socket.create_connection(target, self.timeout, source_address=source_address)
+            try:
+                return socket.create_connection(target, self.timeout, source_address=source_address)
+            except OSError as exc:
+                if self.configured_host and self.port == 6001:
+                    raise OSError("Q1:6001 预配置监听不可用，请先在 Q1 板端配置 module-simple-protocol-tcp") from exc
+                raise
 
         def remaining():
             seconds = deadline - time.monotonic()
@@ -518,7 +526,8 @@ class SpeakerCard:
             self.starting = attempt = object()
         # Stop and native speech can cancel a pending board connection.
         try:
-            stream = Stream(lambda: self._open_output(live), live=live, connect_tcp=self.auto_tcp,
+            stream = Stream(lambda: self._open_output(live), live=live,
+                            connect_tcp=not bool(self.pulse_sink),
                             open_immediately=live and bool(self.pulse_sink))
         except Exception:
             with self.lock:
@@ -586,11 +595,15 @@ class SpeakerCard:
                     if action == "config":
                         if type(args.get("live")) is not bool:
                             return {"state": "error", "adapter_ok": False, "error": "live 必须是布尔值"}
-                        if not isinstance(instance_id, str) or not instance_id:
+                        if instance_id is None:
+                            instance_id = ""
+                        if not isinstance(instance_id, str):
                             return {"state": "error", "adapter_ok": False,
-                                    "error": "instance_id is required for live configuration"}
+                                    "error": "instance_id must be a string"}
                         self.live_by_instance[instance_id] = args["live"]
                         return {"state": "ready", "adapter_ok": True}
+                    if instance_id is None:
+                        instance_id = ""
                     live = args.get("live", self.live_by_instance.get(instance_id, False))
                 return self._attach(args.get("input_topic"), live)
             with self.lock:

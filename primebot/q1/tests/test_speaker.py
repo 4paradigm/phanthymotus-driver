@@ -15,7 +15,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
@@ -88,6 +88,31 @@ class SpeakerTest(unittest.TestCase):
         frames.get_nowait()
         self.assertFalse(frames.skip_pause(quiet, 1, 1.09))
         self.assertEqual((frames.skipped_quiet, frames.trimmed), (0, 512))
+
+    def test_live_queue_evicts_audio_when_eof_markers_fill_the_overlap(self):
+        frames = LiveQueue()
+        for _ in range(4):
+            frames.put((None, 0))
+        for _ in range(frames.maxsize - 4):
+            frames.put((bytes(1024), 0))
+        self.assertEqual(frames.make_room(), 512)
+        self.assertEqual(frames.qsize(), frames.maxsize - 1)
+
+    def test_completion_cleanup_failure_still_notifies_core(self):
+        import acp
+
+        receiver = MagicMock()
+        receiver.__enter__.return_value = receiver
+        receiver.__exit__.return_value = False
+        receiver.recv.return_value = {"state": "completed", "busy": False}
+
+        def fail_cleanup(_):
+            raise RuntimeError("cleanup failed")
+
+        with patch("acp.acp_notify") as notify:
+            acp._report_completion(receiver, "action", "speaker", "start", fail_cleanup)
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[1], "completed")
 
     def test_late_burst_does_not_move_the_next_packet_deadline(self):
         with patch("speaker.Thread"), patch("speaker.time") as clock:
@@ -327,15 +352,15 @@ class SpeakerTest(unittest.TestCase):
         args = {"input_topic": "/custom/audio", "instance_id": "a"}
         self.assertFalse(card.dispatch("start", args))
         self.assertTrue(card.dispatch("config", {"live": True, "instance_id": "a"})["adapter_ok"])
-        for invalid in ({"live": "false", "instance_id": "a"}, {"instance_id": []}, {},
-                        {"live": True}):
+        for invalid in ({"live": "false", "instance_id": "a"}, {"instance_id": []}, {}):
             self.assertFalse(card.dispatch("config", invalid)["adapter_ok"])
+        self.assertTrue(card.dispatch("config", {"live": True})["adapter_ok"])
         self.assertFalse(card.dispatch("start", {**args, "live": False}))
         self.assertTrue(card.dispatch("start", args))
         self.assertFalse(card.dispatch("start", {"input_topic": "/other/audio", "instance_id": "b"}))
         self.assertTrue(card.dispatch("start", {**args, "input_topic": "/remote_control/mic"}))
         self.assertFalse(card.dispatch("start", {"input_topic": "/other/audio", "instance_id": "b"}))
-        self.assertFalse(card.dispatch("start", {"input_topic": "/remote_control/mic"}))
+        self.assertTrue(card.dispatch("start", {"input_topic": "/remote_control/mic"}))
 
     def test_pulse_playback_and_volume_use_the_same_server(self):
         config = {"pulse_sink": "board", "pulse_server": "tcp:board"}
@@ -616,7 +641,7 @@ class SpeakerTest(unittest.TestCase):
     def test_canvas_start_connects_before_subscribing_and_reuses_the_socket(self):
         modules = {name: Mock() for name in ("audio_msgs.msg", "rclpy.node", "rclpy.qos",
                                             "rclpy.exceptions", "rclpy.validate_full_topic_name")}
-        with patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=True), \
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {"Q1_SPEAKER_HOST": "10.1.1.108"}, clear=True), \
                 patch("speaker.socket.create_connection") as connect, patch("speaker.enable_playback") as enable:
             card = SpeakerCard(Mock(), Mock(), {})
             self.addCleanup(card.stop)
@@ -692,7 +717,8 @@ class SpeakerTest(unittest.TestCase):
                 connect.side_effect = None
                 self.assertIs(card._open_output(True), connect.return_value)
                 connect.side_effect = failure
-                with self.assertRaises(type(failure)):
+                expected = OSError if config.get("host") else type(failure)
+                with self.assertRaises(expected):
                     card._open_output(True)
 
     def test_external_refused_endpoint_requires_preconfigured_listener(self):
