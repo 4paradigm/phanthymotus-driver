@@ -44,6 +44,11 @@ class CoreBridge:
         self._queue_depths = {}
         self._latest_only = {}
         self._lock = threading.Lock()
+        # In-process consumers of published messages (vision_capture records
+        # from them). Copy-on-write tuples: publish reads without locking.
+        self._taps = {}
+        self._taps_lock = threading.Lock()
+        self._tap_failures = {}
 
     def create_publisher(self, lane: str, topic: str, msg_type, *, queue_depth=1, latest_only=True):
         from rclpy.serialization import serialize_message
@@ -71,7 +76,38 @@ class CoreBridge:
             raise ValueError(f"bridge lane {lane!r} was created with different queue settings")
         return _BridgePublisher(self, lane, topic, msg_type, serialize_message)
 
+    def add_tap(self, lane, callback):
+        """Hand every message published on *lane* to *callback*, in-process.
+
+        The callback runs on the publishing thread before the message is queued
+        for DDS, so it sees every sample even when the latest-only DDS queue
+        drops one. It must return quickly; an exception is logged and ignored.
+        """
+        with self._taps_lock:
+            self._taps[lane] = self._taps.get(lane, ()) + (callback,)
+
+    def remove_tap(self, lane, callback):
+        with self._taps_lock:
+            remaining = tuple(tap for tap in self._taps.get(lane, ()) if tap != callback)
+            if remaining:
+                self._taps[lane] = remaining
+            else:
+                self._taps.pop(lane, None)
+
+    def _run_taps(self, lane, message):
+        for tap in self._taps.get(lane, ()):
+            try:
+                tap(message)
+            except Exception as exc:
+                with self._taps_lock:
+                    count = self._tap_failures.get(lane, 0) + 1
+                    self._tap_failures[lane] = count
+                if _should_log_failure(count):
+                    print(f"[dds-bridge] tap failed lane={lane} count={count}: {exc!r}", flush=True)
+
     def publish(self, lane, topic, msg_type, serialize_message, message):
+        if self._taps:
+            self._run_taps(lane, message)
         try:
             item = (topic, _TYPE_NAMES[msg_type.__name__], serialize_message(message))
             process = self._processes.get(lane)

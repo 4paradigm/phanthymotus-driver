@@ -81,6 +81,24 @@ audio:
   ssh_user: user
   capture_device: default
   playback_device: default
+vision_capture:
+  # Photos (JPEG) and fixed 10 s videos (H.264, AAC when the mic card is
+  # capturing) of the front camera, from the same rectified 640x360 stream the
+  # camera_front card publishes. Files go to photos/ and videos/ below.
+  # Off by default until the robot run measures the thresholds below (SSH mic
+  # stamp jitter against the 250 ms re-anchor, cold-start frame wait). Like the
+  # other default-off cards it is not listed in driver.yaml.
+  enabled: false
+  output_dir: /opt/phanthy-motus/data/vision_capture
+  # Refuse a cached frame older than this: an archive must not pass a stalled
+  # stream off as the current picture.
+  max_frame_age_s: 2.0
+  # How long a capture waits for the first frame when no preview is running
+  # (RTSP connect + first keyframe). Also the recorder's start timeout.
+  frame_wait_s: 5.0
+  # How long record_video listens for microphone PCM before deciding whether
+  # the take gets an audio track.
+  mic_window_s: 0.4
 controlled_spatial:
   # drmap lives on NOS, separate from AOS/basic_server. Auto uses local only
   # when this host is the NOS management host; otherwise it connects by SSH.

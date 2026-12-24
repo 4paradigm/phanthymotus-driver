@@ -17,6 +17,7 @@ charging and navigation.
 | Odom | `/MOTION_INFO` (`drdds/msg/MotionInfo`) | `state/odom` with measured body `vx`, `vy`, and `wz`; no fabricated pose |
 | `mic` | AOS ALSA capture device, local or SSH-forwarded | `/{namespace}/mic/audio`, `audio/pcm-16k` (`audio_msgs/msg/AudioChunk`), for the Perception ASR card |
 | `speaker` | connected `audio/pcm-16k` input topic | plays TTS PCM on the AOS ALSA playback device, locally or over SSH |
+| `vision_capture` (off by default) | The rectified `camera_front` stream and, when the `mic` card is capturing, the `mic_audio` stream | JPEG photos and fixed 10 s H.264 (+AAC) videos under `/opt/phanthy-motus/data/vision_capture/{photos,videos}` |
 
 The microphone captures mono S16LE at 16 kHz in 32 ms frames and publishes
 independently of ASR. It starts with the driver bundle and can also be
@@ -224,6 +225,38 @@ A one-frame low-latency pipeline reconnects after stream interruption. The
 previous ROS image-topic receive path has been removed because the vendor camera service
 does not publish camera images over DDS. The final image includes the `ffmpeg`
 runtime for RTSP demuxing.
+
+## Photo and video capture
+
+`vision_capture` archives the front camera. It reuses the rectified 640x360
+JPEG stream the `camera_front` card publishes and opens no second RTSP
+connection. Each capture holds the front lane under its own owner name, so a
+photo taken during a recording does not stop the recording's stream.
+
+- `capture_photo` (`image_name`, `photo_name` alias) saves one JPEG and returns
+  `file_path` and `channel_reply_path`. A frame older than `max_frame_age_s`
+  (2 s) is refused as `CAMERA_UNAVAILABLE` rather than archived.
+- `record_video` (`include_audio`, default true) records a fixed 10 s video and
+  reports completion through ACP. One recording runs at a time; `stop` cancels
+  it and leaves no file.
+- `list`, `delete` and `info` manage the archive.
+
+The card does not start the `mic` card. With `include_audio` it listens for
+`mic_window_s` (0.4 s) before the take: PCM flowing gives the video an AAC
+track; otherwise the take is silent and the result says why
+(`audio_state` is `mic_not_capturing`, `no_signal`, or `interrupted` when the
+microphone stops part-way). `include_audio` in the result says whether the file
+has an audio track; `audio_requested` says whether the caller asked for one. The microphone card stamps each 32 ms chunk with
+its arrival time minus one chunk, an estimate of the chunk's first sample; the
+recorder places chunks on a sample clock anchored to that stamp and pads any
+gap over 250 ms with silence.
+
+Files go to `output_dir` (`/opt/phanthy-motus/data/vision_capture` by default),
+which `deploy/service.yml` mounts from the host. The card is off by default
+(`vision_capture.enabled: false`) and not listed in `driver.yaml` until the
+thresholds below are measured on the robot; set `enabled: true` to register it. `frame_wait_s` (5 s) bounds how
+long a capture waits for the first frame when no preview is running; it is an
+estimate until measured on the robot.
 
 ## Front-camera completed depth
 
