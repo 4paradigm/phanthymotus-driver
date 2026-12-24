@@ -58,9 +58,18 @@ def live_grid(payload, count, pose):
     grid = np.full((size, size), 128, dtype=np.uint8)
     valid = pose is not None and all(math.isfinite(v) for v in pose)
     center = np.array(pose[:2] if valid else (0, 0))
+    marker = np.array([size / 2, size / 2])
     if len(xyz):
         floor = np.percentile(xyz[:, 2], 5)
-        pixels = np.rint((xyz[:, :2] - center) * [16, -16] + size / 2)
+        low, high = np.percentile(xyz[:, :2], (1, 99), axis=0)
+        if valid:
+            low = np.minimum(low, center)
+            high = np.maximum(high, center)
+        mid = (low + high) / 2
+        scale = size * 0.84 / max(5., float(max(high - low)))
+        factor = np.array([scale, -scale])
+        marker = (center - mid) * factor + size / 2
+        pixels = np.rint((xyz[:, :2] - mid) * factor + size / 2)
         mask = ((pixels >= 0) & (pixels < size)).all(axis=1)
         x, y = pixels[mask].astype(int).T
         heights = xyz[mask, 2] - floor
@@ -69,7 +78,7 @@ def live_grid(payload, count, pose):
     image = Image.fromarray(grid).convert("RGB")
     if valid:
         angle = pose[2]
-        vertices = [(size / 2 + r * math.cos(angle + a), size / 2 - r * math.sin(angle + a))
+        vertices = [(marker[0] + r * math.cos(angle + a), marker[1] - r * math.sin(angle + a))
                     for r, a in ((13, 0), (9, 2.45), (9, -2.45))]
         ImageDraw.Draw(image).polygon(vertices, fill="#22c55e", outline="#095632")
     out = io.BytesIO()
@@ -438,6 +447,9 @@ class S10SpatialMap:
             if not self._running or self._preview or now < self._next_frame:
                 return
             if source and self._primary_at and now - self._primary_at < 2:
+                return
+            frame = getattr(getattr(message, "header", None), "frame_id", "")
+            if source and frame.strip("/") == "base_link":
                 return
             self._next_frame = now + 0.35
             generation = self._generation
