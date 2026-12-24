@@ -1580,7 +1580,10 @@ class AudioPlugin:
                 resolved_uuid = returned_uuid or vendor_uuid
                 active["vendor_uuid"] = resolved_uuid
                 self._active_uuid_confirmed = True
-                early_completion = self._early_terminal_events.pop(resolved_uuid, None)
+                early_completion = (
+                    self._early_terminal_events.pop(resolved_uuid, None)
+                    or self._early_terminal_events.pop(vendor_uuid, None)
+                )
                 if early_completion is not None:
                     self._clear_active_locked()
                 else:
@@ -1590,8 +1593,10 @@ class AudioPlugin:
                     self._playback_timer.start()
         if early_completion is not None:
             status, state_name, data = early_completion
-            # Defer the ACP callback slightly so dispatch() returns the queued
-            # tool response before /api/acp/complete arrives at Agent Core.
+            # Best-effort unmeasured delay (0.05 s) so dispatch() returns the
+            # queued tool response before /api/acp/complete reaches Agent Core.
+            # Agent Core's /api/acp/complete does not report whether the id was
+            # already registered, so full ordering guarantees belong there.
             notify_timer = self._timer_factory(
                 EARLY_COMPLETION_NOTIFY_DELAY,
                 _acp_notify,
@@ -2143,7 +2148,7 @@ class SystemControlsPlugin:
             enabled = action == "enable"
             results = {item: self.nodes.set_system_enabled(self.SWITCHES[item][0], enabled)
                        for item in targets}
-            if "visual_behavior" in targets and hasattr(self.nodes, "clear_video_vision_restore"):
+            if "visual_behavior" in targets:
                 self.nodes.clear_video_vision_restore()
             return results if control == "all" else results[control]
         return None
