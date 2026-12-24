@@ -6,8 +6,10 @@ import os
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -63,7 +65,8 @@ class AudioTests(unittest.TestCase):
         self.bus = self.a.audio_bus
         self.bus.publisher, self.bus.subscribe = Mock(), Mock()
         self.call = self.a.call
-        self.cards = self.enter_patch('audio.Path').return_value.read_text
+        self.paths = self.enter_patch('audio.Path')
+        self.cards = self.paths.return_value.read_text
         self.cards.return_value = CARDS
         self.run = self.enter_patch('audio.subprocess.run')
         self.run.return_value = subprocess.CompletedProcess([], 0, LISTING, '')
@@ -94,6 +97,42 @@ class AudioTests(unittest.TestCase):
         self.cards.assert_not_called()
         self.run.assert_not_called()
         self.popen.assert_not_called()
+
+    def masked_asound(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        # Resolve all discovery paths inside the fixture; /proc/asound/cards is absent.
+        self.paths.side_effect = lambda path: root / path.lstrip('/')
+        self.run.return_value.stdout = (LISTING.replace('0: HDA', '1: HDA').replace('1: APE', '2: APE')
+                                       .replace('2: P10', '0: P10'))
+        return root
+
+    def test_masked_proc_usb_by_id(self):
+        by_id = self.masked_asound() / 'dev/snd/by-id'
+        by_id.mkdir(parents=True)
+        (by_id.parent / 'controlC0').touch()
+        (by_id / 'usb-Plantronics_Poly_Sync_10-00').symlink_to('../controlC0')
+        self.assertEqual(audio.resolve_device('', True),
+                         dict(index=0, card_id='P10', label='Poly Sync 10', device=DEVICE))
+
+    def test_masked_proc_sysfs_usb_bus_and_subsystem_exclude_onboard_cards(self):
+        root = self.masked_asound()
+        sound = root / 'sys/class/sound'
+        for index, path in enumerate(('3610000.usb/usb1/1-2/1-2:1.0', '3510000.hda', 'sound', 'other')):
+            card = sound / f'card{index}'
+            device = root / 'sys/devices/platform' / path
+            card.mkdir(parents=True)
+            device.mkdir(parents=True)
+            (card / 'device').symlink_to(device)
+        usb = root / 'sys/bus/usb'
+        usb.mkdir(parents=True)
+        (sound / 'card3/device/subsystem').symlink_to(usb)
+        self.assertEqual(audio.resolve_device('', False)['device'], DEVICE)
+        self.assertEqual(audio.resolve_device('plughw:Other,1', True)['index'], 3)
+        for card in ('HDA', 'APE'):
+            with self.assertRaisesRegex(ValueError, 'No USB'):
+                audio.resolve_device(card, False)
 
     def test_usb_direction_card_id_and_index_must_all_match(self):
         self.run.return_value.stdout = LISTING.replace('2: P10', '2: Replaced')

@@ -40,20 +40,37 @@ def _run(*args):
     return result.stdout
 
 
+def _usb_cards():
+    """Map USB indices to optional (card ID, label). Docker may mask /proc/asound."""
+    usb = {}
+    for link in Path('/dev/snd/by-id').glob('usb-*'):
+        with suppress(OSError):
+            m = re.fullmatch(r'controlC(\d+)', link.resolve(strict=True).name)
+            if m:
+                usb[int(m[1])] = (None, '')
+    for card in Path('/sys/class/sound').glob('card[0-9]*'):
+        index = card.name[4:]
+        device = card / 'device'
+        with suppress(OSError):
+            if index.isdigit() and (re.search(r'/usb\d+/', str(device.resolve()))
+                                    or (device / 'subsystem').resolve().name == 'usb'):
+                usb[int(index)] = (None, '')
+    # On bare metal retain the ID check against indices reused after hot-plug.
+    with suppress(OSError):
+        cards = Path('/proc/asound/cards').read_text(errors='replace')
+        for line in cards.splitlines():
+            m = re.match(rf'^\s*(\d+)\s+\[\s*({CARD_ID})\s*\]\s*:\s*USB-Audio\s*-\s*(.*)', line)
+            if m:
+                usb[int(m[1])] = (m[2], m[3].strip())
+    return usb
+
+
 def resolve_device(device, capture):
     """Intersect USB identities with the current direction-specific ALSA list on each start."""
     wanted, dev = device_selector(device)
     direction = 'capture' if capture else 'playback'
     missing = f'No USB audio {direction} device found' + (f' for {device}' if device else '')
-    try:
-        cards = Path('/proc/asound/cards').read_text(errors='replace')
-    except FileNotFoundError:
-        raise ValueError(missing) from None
-    usb = {}
-    for line in cards.splitlines():
-        m = re.match(rf'^\s*(\d+)\s+\[\s*({CARD_ID})\s*\]\s*:\s*USB-Audio\s*-\s*(.*)', line)
-        if m and not m[2].isdigit() and wanted in (None, m[2]):
-            usb[(int(m[1]), m[2])] = m[3].strip()
+    usb = _usb_cards()
     if not usb:
         raise ValueError(missing)
     try:
@@ -61,13 +78,17 @@ def resolve_device(device, capture):
     except RuntimeError as exc:
         raise ValueError(f'{missing}: {exc}') from exc
     for line in listing.splitlines():
-        m = re.match(rf'^card\s+(\d+):\s+({CARD_ID})\s+.*?,\s+device\s+(\d+):', line.strip())
+        m = re.match(rf'^card\s+(\d+):\s+({CARD_ID})\s+\[([^\]]*)\],\s+device\s+(\d+):', line.strip())
         if not m:
             continue
-        index, card, number = int(m[1]), m[2], int(m[3])
-        if (index, card) in usb and dev in (None, number):
-            return dict(card_id=card, label=usb[index, card], index=index,
-                        device=f'plughw:CARD={card},DEV={number}')
+        index, card, number = int(m[1]), m[2], int(m[4])
+        if index not in usb or card.isdigit() or wanted not in (None, card) or dev not in (None, number):
+            continue
+        proc_id, label = usb[index]
+        if proc_id is not None and proc_id != card:
+            continue
+        return dict(card_id=card, label=label or m[3].strip(), index=index,
+                    device=f'plughw:CARD={card},DEV={number}')
     raise ValueError(missing)
 
 
