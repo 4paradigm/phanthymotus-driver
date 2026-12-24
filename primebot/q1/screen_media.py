@@ -513,14 +513,13 @@ class ScreenMediaCard:
             if self._closing.is_set():
                 return
             self._closing.set()
-        deadline = time.monotonic() + SHUTDOWN_GRACE
         if self.transfer:
             self.transfer.stop()
         self.screen.stop()
         self.images.stop()
+        # Give outstanding submissions one shared grace period after device teardown.
         with self._state:
-            remaining = max(0, deadline - time.monotonic())
-            if not self._state.wait_for(lambda: not self._inflight, timeout=remaining):
+            if not self._state.wait_for(lambda: not self._inflight, timeout=SHUTDOWN_GRACE):
                 print(f"[screen_media] shutdown with {len(self._inflight)} unfinished submissions", flush=True)
 
     def _check_open(self):
@@ -628,7 +627,8 @@ class ScreenMediaCard:
         future.add_done_callback(notify)
 
     def _submit_media(self, action, args):
-        if not isinstance(args.get("_screen_poll", False), bool):
+        poll = args.get("_screen_poll", False)
+        if not isinstance(poll, bool):
             raise ValueError("_screen_poll 必须是布尔值")
         future = Future()
 
@@ -656,7 +656,6 @@ class ScreenMediaCard:
         except FutureTimeout:
             # Core registers a pending ACP action by the JSON key, even when its
             # value is a plain string. Only advertise action_id with a callback.
-            poll = "_tool_name" not in args or args.get("_screen_poll") is True
             field = "submission_id" if poll else "action_id"
             token = "q1_screen_" + uuid.uuid4().hex
             self._remember((field, token), action, future)

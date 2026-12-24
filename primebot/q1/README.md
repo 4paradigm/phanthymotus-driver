@@ -747,8 +747,12 @@ return `state: pending` with one of two identifiers.
   `info(submission_id=...)`. These replies omit `action_id` so Core cannot
   register an ACP wait for a request that only supports polling. The raw MCP
   schema declares this boolean with default `false`. It is hidden from the
-  canvas and model action parameters. Direct Python calls outside DriverBundle
-  use this same polling contract.
+  canvas and model action parameters.
+
+Direct Python callers of `dispatch()` must explicitly pass `_screen_poll=True`
+to poll. Otherwise a slow call uses ACP. The caller must pass the original
+`action_id` object to `card.response_sent()` after sending the initial reply.
+The MCP handler does this automatically.
 
 The driver keeps all pending submissions and the last 16 completed asynchronous
 submissions in memory. Restarting the driver clears these records.
@@ -869,11 +873,11 @@ The `x-stop` contract treats `unknown` and
 `rejected` as unsuccessful releases.
 
 Driver shutdown also tries to release the effect. It closes media submissions
-and stops scheduling further SFTP batches. Outstanding submissions and their
-ACP notifications share a three-second grace period during shutdown. An I/O
-operation can outlast this window. A missing receipt leaves the outcome
-unknown. Check the screen before resubmitting and use `reset` after
-reconnecting if a loop remains.
+and stops scheduling further SFTP batches. After the player and image server
+stop, outstanding submissions and ACP notifications share up to three more
+seconds to finish. Slow I/O or forced container termination can still interrupt
+delivery. A missing receipt leaves the outcome unknown. Check the screen
+before resubmitting and use `reset` after reconnecting if a loop remains.
 
 ### Drawing and text
 

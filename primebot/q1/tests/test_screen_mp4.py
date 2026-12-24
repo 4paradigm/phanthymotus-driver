@@ -400,6 +400,16 @@ class CardTests(Mp4Fixture):
         return reply
 
     @patch("common.snapshot_archive.acp_notify")
+    def test_acp_default_without_runtime_metadata(self, notify):
+        with self.blocked("screen_media.encode_mp4"):
+            reply = self.send("draw", DRAW)
+            self.assertNotIn("submission_id", reply)
+            self.card.response_sent(reply["action_id"])
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[:2], (reply["action_id"], "completed"))
+        self.assertFalse(self.card._inflight)
+
+    @patch("common.snapshot_archive.acp_notify")
     def test_failure_waits_for_mcp_reply_and_never_replays(self, notify):
         for outcome in ("error", "rejected", "unknown"):
             self.upload.reset_mock()
@@ -441,7 +451,8 @@ class CardTests(Mp4Fixture):
         image = base64.b64encode(media.render_drawing(DRAW, FONT)).decode()
         for args in ({}, dict(action="show_drawing", image_base64=image), None):
             with self.blocked("screen_media.encode_mp4"):
-                reply = self.send("draw", DRAW) if args is None else self.pending(_screen_poll=True, **args)
+                reply = (self.send("draw", dict(DRAW, _screen_poll=True)) if args is None
+                         else self.pending(_screen_poll=True, **args))
                 self.assertNotIn("action_id", reply)
                 tokens.append(reply["submission_id"])
                 query = {"submission_id": tokens[-1]}
@@ -481,9 +492,12 @@ class CardTests(Mp4Fixture):
             with self.blocked("screen_media.encode_mp4", join=False):
                 self.bundle.action_response_sent(self.pending()["action_id"])
             posting.result(timeout=1)
-            shutdown = self.use(ThreadPoolExecutor(1)).submit(self.card.stop)
-            self.assertTrue(self.screen.closed.wait(1))
-            self.assertRaises(TimeoutError, shutdown.result, timeout=.05)
+            # Simulate slow player teardown without delaying the ACP callback itself.
+            with patch.object(media, "time") as clock:
+                clock.monotonic.side_effect = lambda: 10 if self.screen.closed.is_set() else 0
+                shutdown = self.use(ThreadPoolExecutor(1)).submit(self.card.stop)
+                self.assertTrue(self.screen.closed.wait(1))
+                self.assertRaises(TimeoutError, shutdown.result, timeout=.05)
         shutdown.result(timeout=1)
         self.assertEqual(post.call_args.args[1], "completed")
         post.assert_called_once()
