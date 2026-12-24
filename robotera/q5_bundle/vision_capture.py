@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 import subprocess
-import threading
 import time
 from uuid import uuid4
 
