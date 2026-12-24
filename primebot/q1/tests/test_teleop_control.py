@@ -31,6 +31,44 @@ from teleop_kinematics import DUAL_ARM_INDICES, Q1ArmKinematics, RelativeMapping
 
 
 class TeleopLinkSessionTest(unittest.TestCase):
+    def test_busy_command_defers_mode_restore_until_cleanup(self):
+        from threading import Lock
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from teleop_robot import UpperBodyTeleopBackend
+
+        msg = SimpleNamespace(McInputAction=SimpleNamespace(INPUTACTION_DELETE=1003))
+        for busy in ("preset", "loco"):
+            for mode in ("BIPED_CUSTOM_UPPER", "BIPED_STAND_DEFAULT"):
+                with self.subTest(busy=busy, mode=mode), patch.dict(sys.modules, {"aimdk_msgs.msg": msg}):
+                    backend = UpperBodyTeleopBackend.__new__(UpperBodyTeleopBackend)
+                    backend._lock = Lock()
+                    backend._authority = backend._source_registered = True
+                    backend._restore_mode = ("BIPED_WALK_RUN", 1002)
+                    backend._mode_transition_pending = False
+                    backend._input_source = Mock()
+                    backend._current_mode_desc = Mock(return_value=mode)
+                    backend._switch_mode = Mock()
+                    send = Mock()
+                    motion = SimpleNamespace(state={"busy": busy == "loco"})
+                    session = TeleopLinkSession(Mock(), send, motion=motion, teleop=backend)
+                    if busy == "preset":
+                        session.tracker = Mock()
+                    deadline = time.monotonic() + 1
+                    session.handle("teleop", 1, ("command", {}), deadline)
+                    self.assertFalse(send.call_args.args[0][2]["ok"])
+                    backend._input_source.assert_called_once_with(1003)
+                    backend._switch_mode.assert_not_called()
+                    self.assertTrue(backend.cleanup_pending)
+
+                    session.handle("teleop", 2, ("release", {"restore_walk": True}), deadline)
+                    self.assertTrue(send.call_args.args[0][2]["ok"])
+                    if mode == "BIPED_CUSTOM_UPPER":
+                        backend._switch_mode.assert_called_once_with("BIPED_WALK_RUN", 1002, timeout_s=5.0)
+                    else:
+                        backend._switch_mode.assert_not_called()
+                    self.assertFalse(backend.active)
+
     def test_invalidated_teleop_command_never_enters_pipe(self):
         from contextlib import nullcontext
         link = TeleopVendorLink(93)
@@ -385,6 +423,49 @@ class TestQ1TeleopControl(unittest.TestCase):
                 sent = link.commands[-1]
                 np.testing.assert_allclose(np.array(sent["arm_position"]) - previous, 0.005)
                 np.testing.assert_allclose(sent["arm_velocity"], 0.005 / 0.020)
+
+    def test_input_expiring_at_sink_holds_until_regrip(self):
+        card, clock, link = self._engaged_session()
+        original_send = link.send_command
+        previous = link.commands[-1]["arm_position"]
+        count = len(link.commands)
+        clock.advance_ms(20)
+        card.receive(_make_frame(9, clock(), left_grip=1, right_grip=1))
+        clock.advance_ms(299)
+
+        def delayed_send(payload, guard):
+            clock.advance_ms(2)
+            return original_send(payload, guard)
+
+        link.send_command = delayed_send
+        card.step()
+        link.send_command = original_send
+        status = card.info()
+        self.assertEqual((status["session_state"], status["reason"]), ("hold", "input_stale"))
+        self.assertTrue(status["live_authority"])
+        self.assertFalse(status["engaged"])
+        self.assertIsNone(status["first_fault"])
+        self.assertFalse(link.releases)
+        self.assertEqual(len(link.commands), count + 1)
+        self.assertEqual(link.commands[-1]["arm_position"], previous)
+        self.assertEqual(link.commands[-1]["arm_velocity"], [0.0] * 8)
+        for seq, grip, engaged in ((10, 1, False), (11, 0, False), (12, 1, True)):
+            clock.advance_ms(20)
+            card.receive(_make_frame(seq, clock(), left_grip=grip, right_grip=grip))
+            card.step()
+            self.assertEqual(card.info()["engaged"], engaged)
+        self.assertEqual(link.acquires, 1)
+        self.assertFalse(link.releases)
+
+    def test_sdk_command_failure_still_releases_authority(self):
+        card, clock, link = self._engaged_session()
+        link.next_command_reply = {"ok": False, "error": "publish failed"}
+        clock.advance_ms(20)
+        card.receive(_make_frame(9, clock(), left_grip=1, right_grip=1))
+        card.step()
+        self.assertEqual(card.info()["reason"], "sdk_command_failed")
+        self.assertEqual(link.releases, [True])
+        self.assertFalse(card.info()["live_authority"])
 
     def test_control_sink_refuses_observation_expired_before_pipe_submission(self):
         card, clock, link = self._engaged_session()

@@ -63,7 +63,7 @@ from teleop_input import (
 )
 from common.vendor_runtime import action_schema
 from joints import JOINT_NAMES
-from common.control import ControlSink
+from common.control import ControlSink, Verdict
 from teleop_robot import ALLOWED_ENTRY_MODES
 
 from teleop_kinematics import (
@@ -1183,6 +1183,14 @@ class Q1TeleopControlCard:
         )
         if res.get("stale_generation"):
             return
+        if res.get("input_expired"):
+            with self._lock:
+                if self._closed.is_set() or generation != self._generation or self._input_pause is not None:
+                    return
+                self._ready_after_release = True
+                self._last_ik = None
+            self._enter_hold("input_stale", q_22=q_22, now_ns=self._clock())
+            return
         if not res.get("ok"):
             self._fault("sdk_command_failed", res.get("error") or "McCustomJointCommand failed")
             return
@@ -1271,7 +1279,10 @@ class Q1TeleopControlCard:
                         "ttl_ms": MAX_INPUT_AGE_NS / 1e6,
                         "obs_stamp_ms": self._joint_stamp_ns / 1e6 if self._joint_stamp_ns is not None else None,
                     })
-                    if not outcome.applied:
+                    if (intent_ns is not None and outcome.verdict == Verdict.DROPPED
+                            and outcome.reason.startswith("expired:")):
+                        yield {"ok": False, "input_expired": True}
+                    elif not outcome.applied:
                         yield {"ok": False, "error": f"ControlSink: {outcome.reason}"}
                     else:
                         count = len(WAIST_INDICES)

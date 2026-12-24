@@ -204,6 +204,8 @@ class UpperBodyTeleopBackend:
             except Exception as exc:
                 errors.append(str(exc))
         self._authority = False
+        # A competing motion can defer the switch. Keep the target until
+        # cleanup confirms the current mode or completes the restoration.
         if self._restore_mode is not None and restore_walk:
             try:
                 current_mode = self._current_mode_desc()
@@ -216,11 +218,8 @@ class UpperBodyTeleopBackend:
                 self._restore_mode = None
             except Exception as exc:
                 errors.append(str(exc))
-        elif not restore_walk and self._restore_mode is not None:
-            if self._mode_transition_pending:
-                errors.append("遥操模式切换结果尚未确认，保留回退目标")
-            else:
-                self._restore_mode = None
+        elif not restore_walk and self._mode_transition_pending:
+            errors.append("遥操模式切换结果尚未确认，保留回退目标")
         if errors:
             return {"ok": False, "error": "; ".join(errors)}
         return {"ok": True}
