@@ -315,8 +315,9 @@ class _MediaSession:
                     # RecordingSlot carries the authoritative busy/error code.
                     # Preserve it instead of remapping it to INVALID_ARGUMENT.
                     released = True
-                    self.cameras.release(camera)
-                    return {**reply, "error": reply.get("message", "Recording could not start")}
+                    result = {**reply, "error": reply.get("message", "Recording could not start")}
+                    self._release(camera, result)
+                    return result
                 action_id = reply["action_id"]
                 job["id"] = action_id
                 self.pending_manual_result = None
