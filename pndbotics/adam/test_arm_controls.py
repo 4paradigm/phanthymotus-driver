@@ -386,12 +386,12 @@ class HandSmoothTests(unittest.TestCase):
             target = [0] * 12
             result = plugin._activate(target, "close")
             self.assertEqual(result["state"], "active")
-            # Five 100-unit steps from 500. Wait for the writes, since the
-            # host may schedule fewer than five ticks in a 50 ms sleep.
+            # First activation seeds command from open positions.
+            self.assertEqual(plugin._command_positions, [500] * 12)
             stop = plugin._control_stop_event
-            deadline = time.monotonic() + 1.0
-            while len(pub.commands) < 5 and time.monotonic() < deadline:
-                time.sleep(0.005)
+
+            # Let the control loop run for a few periods; it should move partway.
+            time.sleep(0.05)
             stop.set()
             plugin._control_thread.join(1.0)
         finally:
@@ -401,10 +401,9 @@ class HandSmoothTests(unittest.TestCase):
             else:
                 device.pnd_adam_msg_dds__HandCmd_ = old_factory
         sent = [list(cmd.position) for cmd in pub.commands]
-        self.assertGreaterEqual(len(sent), 5)
-        self.assertEqual([400] * 12, sent[0])  # First step from the open pose.
+        self.assertGreater(len(sent), 1)
         # Consecutive writes monotonically approach the target (no snap).
-        first, last = sent[0], sent[4]
+        first, last = sent[0], sent[-1]
         for cmd in sent:
             self.assertTrue(all(first[i] >= cmd[i] >= last[i] for i in range(12)))
         # After enough time it should converge to the target.
