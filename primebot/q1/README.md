@@ -694,43 +694,24 @@ SSH keys or startup commands are needed on the Jetson once the Q1 has been
 commissioned. Pulling a Jetson image alone cannot install a service on a
 separate motion board.
 
-**Board commissioning** is a one-time deployment operation on the factory
-Q1 private Ethernet link. Raw PCM has no authentication. Use a dedicated
-cable or restrict access to the Jetson before enabling the listener. Any
-host able to reach the port can play audio.
+**Board commissioning** uses the Q1 vendor Pulse service on the private wired
+link. The shared Q1 deployment already enables `motus-q1-pulse-tcp.service`
+at user boot and exposes PulseAudio at `tcp:<Q1_ROBOT_IP>:4713`. Keep that
+service enabled so it returns after a board reboot. Raw PCM has no
+authentication, so keep the link private. No per-card settings, SSH keys or
+startup commands are required on the Jetson.
 
-On boards without a persistent vendor listener, run the packaged
-[board installer](deploy/install-speaker.sh) as the Q1 audio user from the
-trusted deployment environment. For example, with a verified SSH host alias
-for that account and the repository checked out on the deployment host:
+The driver first tries the legacy `<Q1_ROBOT_IP>:6001` PCM listener. If it is
+absent on the default direct Q1 link, it automatically uses the persistent
+Pulse endpoint at `tcp:<Q1_ROBOT_IP>:4713` and the built-in speaker sink.
+It retries startup for at most two seconds, before subscribing to the source.
+A longer outage returns an error so the canvas can roll back. During playback,
+the writer reconnects on fresh input after a disconnect. Audio sent during an
+outage can be lost. No SSH client or private key is required by the driver.
 
-```bash
-ssh -o BatchMode=yes -o StrictHostKeyChecking=yes q1-board 'bash -s' < primebot/q1/deploy/install-speaker.sh
-```
-
-The same script ships in the image at `/deploy/install-speaker.sh`. The installer
-checks the wired address and local Pulse session, refuses an unrelated listener
-and enables `motus-q1-speaker.service` in the user's systemd manager. If needed,
-it enables login-independent startup (linger) for that user, which also lets the
-user's other enabled services run without a login. This requires permission on
-the board. The service restores playback when the link and local audio server
-are ready, including after a Pulse restart. It binds only `10.1.1.100:6001`
-with playback enabled and recording disabled (48 kHz mono S16LE).
-It does not replace existing listeners or modify firewall rules.
-
-The driver opens the TCP connection before subscribing. It retries refused
-connections on the direct link within `speaker.timeout_s` (at most two seconds).
-A longer outage at startup reports an error so the canvas can roll back.
-During playback, the writer reconnects on fresh input after a disconnect.
-Audio sent during an outage can be lost. A canvas stop leaves the board
-service running. No SSH client or private key is required by the driver.
-
-For diagnosis on the board, check `systemctl --user status motus-q1-speaker`,
-`pactl list short modules` and `ss -ltn 'sport = :6001'`. To roll back, disable
-the monitor with `systemctl --user disable --now motus-q1-speaker`. When idle,
-unload only the module created for this installation with
-`pactl unload-module <ID>` after verifying the ID, address, port and flags.
-Restore the previous linger setting only if no other user service needs it.
+For diagnosis on the board, check `systemctl --user status motus-q1-pulse-tcp`,
+`pactl --server=tcp:<Q1_ROBOT_IP>:4713 info` and `ss -ltn 'sport = :4713'`.
+Explicit `speaker.host` or `speaker.port` overrides do not use this fallback.
 
 ### Board-local Pulse playback
 

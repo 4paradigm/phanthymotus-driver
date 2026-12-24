@@ -22,7 +22,6 @@ RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1
     fi
 WORKDIR /work
 COPY deploy/service.yml deploy/camera-relay.yml /deploy/
-COPY deploy/install-speaker.sh /deploy/
 COPY common/ common/
 COPY camera_rgb.py camera_isp.py camera_relay.py primebot/q1/
 COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py waist.py acp.py action_recording.py recording_robot.py \
