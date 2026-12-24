@@ -531,7 +531,8 @@ class MicPlugin:
             "description": (
                 "Q5 microphone, live PCM 16 kHz/16-bit/mono for ASR. "
                 "Starting this card (including via canvas project start) releases "
-                "Q5's built-in XOS voice chat so the canvas owns the microphone."
+                "Q5's built-in XOS voice chat so the canvas owns the microphone. "
+                "Stopping this card does not automatically restore XOS voice chat."
             ),
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
             "topic_out": [{"topic": self._topic, "format": "audio/pcm-16k"}],
