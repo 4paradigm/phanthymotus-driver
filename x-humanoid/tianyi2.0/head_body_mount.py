@@ -50,6 +50,15 @@ _MAX_BRACKET_GAP_NS = 200_000_000    # 200 ms between bracketing motor samples
 _MAX_HOLD_AGE_NS = 100_000_000       # 100 ms bounded hold at the stream head
 _MAX_IMU_PITCH_DIFF_RAD = math.radians(10.0)
 
+# Motor IDs shared by body-mount FK and torso-mount IMU gravity cross-check.
+_HIP_PITCH_ID = 51
+_KNEE_PITCH_ID = 52
+_WAIST_YAW_ID = 31
+_WAIST_PITCH_ID = 32
+_HEAD_ROLL_ID = 1
+_HEAD_PITCH_ID = 2
+_HEAD_YAW_ID = 3
+
 
 def _rot_x(a: float):
     c, s = math.cos(a), math.sin(a)
@@ -418,13 +427,13 @@ class HeadBodyMountSource:
 
         try:
             matrix = compute_body_from_camera(
-                hip_pitch=leg[51],
-                knee_pitch=leg[52],
-                waist_yaw=waist[31],
-                waist_pitch=waist[32],
-                head_roll=head[1],
-                head_pitch=head[2],
-                head_yaw=head[3],
+                hip_pitch=leg[_HIP_PITCH_ID],
+                knee_pitch=leg[_KNEE_PITCH_ID],
+                waist_yaw=waist[_WAIST_YAW_ID],
+                waist_pitch=waist[_WAIST_PITCH_ID],
+                head_roll=head[_HEAD_ROLL_ID],
+                head_pitch=head[_HEAD_PITCH_ID],
+                head_yaw=head[_HEAD_YAW_ID],
             )
             # Cross-check FK pitch against fresh IMU gravity if available.
             if imu_pitch is not None and abs(stamp_ns - imu_stamp) <= 500_000_000:
@@ -498,7 +507,7 @@ class HeadBodyMountSource:
                 # parallel-linkage leg model in `compute_body_from_camera` (line 104) where
                 # `knee_pitch` does not enter torso tilt (verified on Tianyi 2.0 `10.100.129.72`:
                 # 0.27 deg vs camera IMU).
-                torso_pitch = waist[32] + leg[51]
+                torso_pitch = waist[_WAIST_PITCH_ID] + leg[_HIP_PITCH_ID]
                 z_world_z = (
                     -math.sin(torso_pitch) * matrix[0][2]
                     + math.cos(torso_pitch) * matrix[2][2]

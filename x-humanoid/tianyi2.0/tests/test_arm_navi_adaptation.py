@@ -262,51 +262,7 @@ def test_head_body_mount_publishes_torso_mount_alongside_base_link(monkeypatch):
     assert "IMU" in bad_torso["reason"]
 
 
-# ── 2. Wrist camera optional fail-closed extrinsics tests ────────────────────
-
-
-def test_wrist_camera_extrinsics_optional_and_fail_closed():
-    wc_mod = _load_tianyi_module("tianyi_wc_armnavi_test", "wrist_cameras.py")
-
-    # Absent extrinsics -> None (never guesses)
-    assert wc_mod._validated_wrist_extrinsics(None, "left") is None
-    assert wc_mod._validated_wrist_extrinsics({}, "right") is None
-
-    # Valid calibrated eye-in-hand extrinsics
-    good = wc_mod._validated_wrist_extrinsics(
-        {
-            "translation": [0.02, 0.0, -0.04],
-            "quaternion": [0.0, 0.0, 0.0, 1.0],
-            "source": "measured",
-        },
-        "left",
-    )
-    assert good["schema"] == "motus.camera_extrinsics/1"
-    assert good["mount"] == "eye_in_hand"
-    assert good["parent_frame"] == "left_palm_link"
-
-    # Default source is 'manual' when omitted (never claims unmeasured numbers as 'measured')
-    manual = wc_mod._validated_wrist_extrinsics(
-        {"translation": [0.02, 0.0, -0.04], "quaternion": [0.0, 0.0, 0.0, 1.0]},
-        "right",
-    )
-    assert manual["source"] == "manual"
-
-    # Malformed non-unit quaternion -> fail closed in helper, and never crashes WristCameraPlugin.__init__
-    with pytest.raises(ValueError):
-        wc_mod._validated_wrist_extrinsics(
-            {"translation": [0.0, 0.0, 0.0], "quaternion": [1.0, 1.0, 1.0, 1.0]},
-            "right",
-        )
-    plugin_bad = wc_mod.WristCameraPlugin(
-        {"extrinsics": {"left": {"translation": [0.0, 0.0], "quaternion": [1.0, 1.0, 1.0, 1.0]}}},
-        "tianyi",
-    )
-    assert "left" in plugin_bad._extrinsics_errors
-    assert "extrinsics_errors" in plugin_bad.dispatch("info", {})
-
-
-# ── 3. Inspire eef_grasp planner & standalone TianyiEefGraspPlugin tests ────
+# ── 2. Inspire eef_grasp planner & standalone TianyiEefGraspPlugin tests ────
 
 
 def test_inspire_eef_profile_and_alignment_planner():

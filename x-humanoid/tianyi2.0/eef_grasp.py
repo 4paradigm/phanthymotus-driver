@@ -698,8 +698,9 @@ class TianyiEefGraspPlugin:
         self._start_error = ""
         self._in_flight_req_ids: set[str] = set()
         self._completed_acks: dict[str, dict] = {}
-        self._cmd_queue: queue.Queue[tuple[str, str, dict] | None] = queue.Queue(maxsize=16)
+        self._cmd_queue: queue.Queue[tuple[int, str, str, dict] | None] = queue.Queue(maxsize=16)
         self._cmd_worker: threading.Thread | None = None
+        self._worker_epoch: int = 0
 
     def get_tool(self) -> dict:
         return {
@@ -995,26 +996,28 @@ class TianyiEefGraspPlugin:
                 })
                 return
 
+        queue_full = False
         with self._state_lock:
+            if not self._started:
+                return
             if req_id in self._in_flight_req_ids:
                 return
             if req_id in self._completed_acks:
                 cached_ack = dict(self._completed_acks[req_id])
             else:
-                self._in_flight_req_ids.add(req_id)
+                # Atomically reserve `req_id`, ensure the single bounded worker is running,
+                # and enqueue under `_state_lock` so `stop()` can never interleave a sentinel
+                # before an enqueue and strand `req_id` in `_in_flight_req_ids`.
+                self._ensure_cmd_worker_locked()
+                try:
+                    self._cmd_queue.put_nowait((self._worker_epoch, req_id, op, payload))
+                    self._in_flight_req_ids.add(req_id)
+                except queue.Full:
+                    queue_full = True
         if cached_ack is not None:
             self._publish_grasp_state(cached_ack)
             return
-
-        # Enqueue onto a single bounded worker thread so ROS spin callback never blocks
-        # on stage_delay_s / feedback_wait_s and a flood of distinct req_ids cannot spawn
-        # unbounded threads piling up on `_cmd_exec_lock`.
-        self._ensure_cmd_worker()
-        try:
-            self._cmd_queue.put_nowait((req_id, op, payload))
-        except queue.Full:
-            with self._state_lock:
-                self._in_flight_req_ids.discard(req_id)
+        if queue_full:
             self._publish_grasp_state({
                 "schema": "motus.grasp/1",
                 "req_id": req_id,
@@ -1025,20 +1028,27 @@ class TianyiEefGraspPlugin:
                 "stamp_ms": int(time.time() * 1000),
             })
 
-    def _ensure_cmd_worker(self) -> None:
-        with self._state_lock:
-            if self._cmd_worker is not None and self._cmd_worker.is_alive():
-                return
-            t = threading.Thread(target=self._cmd_worker_loop, daemon=True, name="eef_grasp_worker")
-            self._cmd_worker = t
-            t.start()
+    def _ensure_cmd_worker_locked(self) -> None:
+        if self._cmd_worker is not None and self._cmd_worker.is_alive():
+            return
+        t = threading.Thread(target=self._cmd_worker_loop, daemon=True, name="eef_grasp_worker")
+        self._cmd_worker = t
+        t.start()
 
     def _cmd_worker_loop(self) -> None:
         while True:
             item = self._cmd_queue.get()
             if item is None:
-                return
-            req_id, op, payload = item
+                with self._state_lock:
+                    if not self._started and self._cmd_queue.empty():
+                        self._cmd_worker = None
+                        return
+                continue
+            epoch, req_id, op, payload = item
+            with self._state_lock:
+                if epoch != self._worker_epoch:
+                    self._in_flight_req_ids.discard(req_id)
+                    continue
             try:
                 self._handle_grasp_cmd(req_id, op, payload)
             except Exception:
@@ -1100,6 +1110,8 @@ class TianyiEefGraspPlugin:
             # closed around any held object until `release` is called, so bundle-level
             # arbitration must keep protecting the hand from `hand`/`servo`/`arm_gesture`.
             with self._state_lock:
+                self._started = False
+                self._worker_epoch += 1
                 self._in_flight_req_ids.clear()
                 self._completed_acks.clear()
                 while True:
@@ -1112,13 +1124,11 @@ class TianyiEefGraspPlugin:
                         self._cmd_queue.put_nowait(None)
                     except queue.Full:
                         pass
-                    self._cmd_worker = None
             self._teardown_core_node_locked()
             node = self._pub_node
             self._pub_node = None
             self._left_pub = None
             self._right_pub = None
-            self._started = False
             self._start_error = ""
             if node is not None:
                 try:

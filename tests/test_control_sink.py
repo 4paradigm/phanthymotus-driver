@@ -1517,3 +1517,32 @@ def test_default_non_burst_sink_keeps_velocity_check_after_rebase():
     assert outcome.verdict is Verdict.REJECTED
     assert "velocity" in outcome.reason.lower() or "limit" in outcome.reason.lower()
 
+
+def test_sink_allows_monotonic_recovery_when_rebased_outside_soft_limit():
+    """When measured pose starts outside a tightened soft bound (e.g. left_shoulder_roll at
+    -5.6 deg after `weigh`, vs -2.0 deg streaming bound), commands moving strictly inward
+    must walk smoothly back into `[lower, upper]` while commands moving further out reject."""
+    clock = FakeClock()
+    applied = []
+    raw = descriptor_dict()
+    raw["limits"]["lower"] = [-0.035, -1.0]
+    raw["limits"]["upper"] = [2.6, 1.0]
+    raw["limits"]["max_delta_per_step"] = [0.02, 0.05]
+    raw["limits"]["max_velocity"] = [0.6, 1.0]
+    sink = make_sink(clock, lambda v, m: applied.append(v), parse_descriptor(raw))
+
+    # Rebase onto -0.098 rad (-5.6 deg), outside lower=-0.035 rad (-2.0 deg)
+    sink.rebase([-0.098, 0.0])
+
+    # Moving FURTHER out of bounds -> MUST reject
+    bad = sink.submit(message(clock, [-0.11, 0.0], seq=1))
+    assert bad.verdict is Verdict.REJECTED
+
+    # Moving strictly INWARD toward +0.10 rad -> walks smoothly back into [-0.035, 2.6]
+    for seq in range(2, 10):
+        clock.advance(40)
+        out = sink.submit(message(clock, [0.10, 0.0], seq=seq))
+        assert out.verdict in (Verdict.APPLIED, Verdict.CLAMPED), (seq, out)
+    assert applied[-1][0] >= -0.035
+
+

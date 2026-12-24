@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -228,79 +227,12 @@ def _capture_worker(namespace, device, profiles, quality, routes, control, stop_
         control.close()
 
 
-def _validated_wrist_extrinsics(raw, side: str) -> dict | None:
-    """Validate optional calibrated eye-in-hand extrinsics (`motus.camera_extrinsics/1`).
-
-    Never fabricates unmeasured extrinsics: returns None when absent, and raises
-    ValueError if a configured block is malformed.
-    """
-    if raw is None or raw == {}:
-        return None
-    if not isinstance(raw, dict):
-        raise ValueError(f"wrist_camera extrinsics must be an object, got {type(raw).__name__}")
-    parent_frame = str(
-        raw.get("parent_frame")
-        or ("left_palm_link" if side == "left" else "right_palm_link")
-    ).strip()
-    out = {
-        "schema": "motus.camera_extrinsics/1",
-        "mount": str(raw.get("mount") or "eye_in_hand").strip().lower(),
-        "parent_frame": parent_frame,
-        "source": str(raw.get("source") or "manual").strip() or "manual",
-    }
-    if out["mount"] not in ("eye_in_hand", "eye_to_hand"):
-        raise ValueError(f"wrist_camera extrinsics.mount invalid: {out['mount']!r}")
-    if "matrix" in raw and raw["matrix"] is not None:
-        mat = raw["matrix"]
-        if (not isinstance(mat, (list, tuple)) or len(mat) != 4
-                or any(not isinstance(row, (list, tuple)) or len(row) != 4 for row in mat)
-                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
-                           for row in mat for v in row)):
-            raise ValueError("wrist_camera extrinsics.matrix must be a finite 4x4 matrix")
-        m = [[float(v) for v in row] for row in mat]
-        if any(abs(m[3][c] - (1.0 if c == 3 else 0.0)) > 1e-5 for c in range(4)):
-            raise ValueError("wrist_camera extrinsics.matrix bottom row must be [0, 0, 0, 1]")
-        # Verify upper-left 3x3 is a right-handed orthonormal rotation matrix (SO(3)).
-        for i in range(3):
-            for j in range(3):
-                dot = sum(m[k][i] * m[k][j] for k in range(3))
-                target = 1.0 if i == j else 0.0
-                if abs(dot - target) > 1e-4:
-                    raise ValueError("wrist_camera extrinsics.matrix rotation block must be orthonormal")
-        det = (
-            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
-        )
-        if abs(det - 1.0) > 1e-4:
-            raise ValueError(f"wrist_camera extrinsics.matrix rotation must have det=+1 (got {det:.4f})")
-        out["matrix"] = m
-    else:
-        tr = raw.get("translation")
-        qt = raw.get("quaternion")
-        if (not isinstance(tr, (list, tuple)) or len(tr) != 3
-                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in tr)):
-            raise ValueError("wrist_camera extrinsics.translation must be 3 finite numbers")
-        if (not isinstance(qt, (list, tuple)) or len(qt) != 4
-                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in qt)):
-            raise ValueError("wrist_camera extrinsics.quaternion must be 4 finite numbers")
-        norm = math.sqrt(sum(float(v) ** 2 for v in qt))
-        if abs(norm - 1.0) > 0.05:
-            raise ValueError(f"wrist_camera extrinsics.quaternion must be unit-norm (got {norm:.4f})")
-        out["translation"] = [float(v) for v in tr]
-        out["quaternion"] = [float(v) / norm for v in qt]
-    if raw.get("child_frame"):
-        out["child_frame"] = str(raw["child_frame"]).strip()
-    return out
-
-
 class WristCameraSession:
     """One physical device; every instance has its own topic pair and lifetime."""
 
-    def __init__(self, namespace, device, profiles, jpeg_quality=85, extrinsics_by_side=None):
+    def __init__(self, namespace, device, profiles, jpeg_quality=85):
         self.namespace, self.device, self.profiles = namespace, device, profiles
         self.jpeg_quality = jpeg_quality
-        self._extrinsics_by_side = dict(extrinsics_by_side or {})
         self.routes, self._requested_at, self._status = {}, {}, {}
         self._ctx = mp.get_context('spawn')
         self._lock = threading.RLock()
@@ -417,16 +349,12 @@ class WristCameraSession:
                     'last_frame_age_s': None if last is None else max(0., now - last),
                     'sdk_timestamp_ms': self._status.get('sdk_timestamp_ms', {}).get(channel)}
                 intr = self._status.get('intrinsics', {}).get(channel)
-                vendor = {'sdk_distortion': intr['sdk_distortion']} if intr else {}
-                side_extr = self._extrinsics_by_side.get(side)
-                if side_extr is not None:
-                    vendor['extrinsics'] = dict(side_extr)
                 calibration.append(build(topic=camera_topic(self.namespace, instance_id, channel, side),
                     id=f"{self.device['backend']}/{self.device['name']}/{channel}", format=FORMATS[channel],
                     width=p['width'], height=p['height'], K=intr['K'] if intr else None,
                     D=intr['D'] if intr else None, distortion_model='unknown',
                     source='vendor-spec' if intr else 'unknown', pipeline=[self.device['backend']],
-                    vendor=vendor))
+                    vendor={'sdk_distortion': intr['sdk_distortion']} if intr else {}))
             errors = [v['error'] for v in streams.values() if v.get('error')]
             state = 'error' if errors else 'loading' if any(v['state'] == 'loading' for v in streams.values()) else 'running'
             return {'state': state, 'error': '; '.join(errors) or None, 'side': side, 'streams': streams,
@@ -442,24 +370,6 @@ class WristCameraPlugin:
         self._namespace = namespace
         self._quality = max(1, min(100, int(plugin_cfg.get('jpeg_quality', 85))))
         self._state_file = str(plugin_cfg.get('state_file', '/opt/phanthy-motus/data/wrist-camera.json'))
-        self._extrinsics_by_side = {}
-        self._extrinsics_errors = {}
-        raw_extr = plugin_cfg.get('extrinsics')
-        if raw_extr is not None and not isinstance(raw_extr, dict):
-            msg = f"wrist_camera extrinsics must be a mapping of side->extrinsics, got {type(raw_extr).__name__}"
-            self._extrinsics_errors['left'] = msg
-            self._extrinsics_errors['right'] = msg
-            print(f"[wrist_camera] WARNING: {msg}")
-        elif isinstance(raw_extr, dict):
-            for side in ('left', 'right'):
-                try:
-                    validated = _validated_wrist_extrinsics(raw_extr.get(side), side)
-                except ValueError as exc:
-                    self._extrinsics_errors[side] = str(exc)
-                    print(f"[wrist_camera] WARNING: invalid {side} extrinsics ignored: {exc}")
-                    continue
-                if validated is not None:
-                    self._extrinsics_by_side[side] = validated
         self._configs, self._sessions, self._bindings, self._errors = {}, {}, {}, {}
         self._devices, self._discovery_errors = [], []
         self._lock, self._quit, self._thread = threading.RLock(), threading.Event(), None
@@ -624,10 +534,7 @@ class WristCameraPlugin:
         if self._bindings.get(instance_id) != device_id:
             self._release(instance_id)
         if existing is None:
-            existing = self._sessions[device_id] = WristCameraSession(
-                self._namespace, device, profiles, self._quality,
-                extrinsics_by_side=self._extrinsics_by_side,
-            )
+            existing = self._sessions[device_id] = WristCameraSession(self._namespace, device, profiles, self._quality)
         existing.add(instance_id, cfg['side'])
         self._bindings[instance_id] = device_id
         self._errors.pop(instance_id, None)
@@ -651,15 +558,6 @@ class WristCameraPlugin:
                       discovery_errors=self._discovery_errors, topic_in=[],
                       topic_out=[{'topic': camera_topic(self._namespace, instance_id, c, cfg['side'] if cfg else None),
                                   'format': FORMATS[c], 'desc': c.upper()} for c in CHANNELS] if instance_id else [])
-        if self._extrinsics_errors:
-            result['extrinsics_errors'] = dict(self._extrinsics_errors)
-            side = cfg['side'] if cfg else None
-            if (
-                result.get('state') != 'idle'
-                and side in self._extrinsics_errors
-                and not result.get('error')
-            ):
-                result['error'] = f"invalid {side} extrinsics: {self._extrinsics_errors[side]}"
         if not instance_id:
             # Core heartbeats discover topics without a canvas instance_id.
             result['topic_out'] = [port for key, saved in self._configs.items() if saved['enabled']

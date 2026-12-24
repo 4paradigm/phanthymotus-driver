@@ -1411,4 +1411,102 @@ def test_bundle_blocks_arm_gesture_salute_on_salute_side_when_holding(monkeypatc
     assert allowed["state"] == "ok"
 
 
+def test_arm_servo_recovers_from_weigh_shoulder_roll_outside_streaming_clamp(ros_stubs):
+    """If `weigh` leaves left_shoulder_roll at -5.6 deg (outside arm_servo's -2.0 deg clamp),
+    `arm_servo` must walk the joint smoothly back into [-2, 150] deg instead of rejecting forever."""
+    ros2 = _fake_ros2()
+    plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.5, "dry_run": True}, "tianyi", ros2)
+    # Seed measured left_shoulder_roll = -5.6 deg (motor 12)
+    measured = [0.0] * 14
+    measured[1] = math.radians(-5.6)
+    with plugin._fb_lock:
+        for idx, val in enumerate(measured[:7]):
+            plugin._arm_pos[11 + idx] = val
+        for idx, val in enumerate(measured[7:]):
+            plugin._arm_pos[21 + idx] = val
+        plugin._arm_status_mono = time.monotonic()
+
+    start_res = plugin.dispatch("start", {"input_topic": "/actucore/ik/cmd", "dry_run": True})
+    assert start_res["state"] == "running"
+
+    target = [0.0] * 14
+    target[1] = math.radians(5.0)  # in-range IK target
+    now_ms = int(time.time() * 1000)
+    for seq in range(1, 15):
+        msg_obj = SimpleNamespace(data=json.dumps({
+            "schema": "motus.control/1",
+            "seq": seq,
+            "mode": "joint_position",
+            "dof": 14,
+            "values": target,
+            "source": "actucore:ik",
+            "stamp_ms": now_ms + seq * 34,
+            "obs_stamp_ms": now_ms + seq * 34,
+            "ttl_ms": 200,
+            "priority": 50,
+        }))
+        plugin._on_message(msg_obj)
+        time.sleep(0.036)
+    assert plugin._last_values is not None
+    assert plugin._last_values[1] >= math.radians(-2.0)
+    assert len(plugin._rejects) == 0
+    plugin.stop()
+
+
+def test_publish_arms_failure_is_throttled_and_not_printed_per_frame(ros_stubs, capsys):
+    """A persistent `/arm/cmd_pos` publish failure must NOT spam container stdout at 30-50 Hz."""
+    ros2 = _fake_ros2()
+    plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.5, "dry_run": False}, "tianyi", ros2)
+
+    class _BrokenPub:
+        def publish(self, msg):
+            raise RuntimeError("dds handle closed")
+
+    plugin._arm_pub = _BrokenPub()
+    capsys.readouterr()
+    for _ in range(50):
+        assert plugin._publish_arms([0.0] * 7, [0.0] * 7, arm_speed=0.5) is False
+    out = capsys.readouterr().out
+    assert out.count("/arm/cmd_pos publish failed") == 1
+
+
+def test_eef_grasp_stop_does_not_strand_req_id_across_restart(ros_stubs):
+    """Stopping `eef_grasp` while a bridged `control/grasp` command is queued/active must
+    clear `_in_flight_req_ids` so retrying the same `req_id` after restart succeeds."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("tianyi_eef_stop_race", TIANYI_DIR / "eef_grasp.py")
+    eef_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(eef_mod)
+
+    ros2 = _fake_ros2()
+    plugin = eef_mod.TianyiEefGraspPlugin({"stage_delay_s": 0.0, "feedback_wait_s": 0.0}, "tianyi", ros2)
+    acks = []
+    plugin._publish_grasp_state = lambda ack: acks.append(ack)
+    plugin.start()
+    plugin.stop()
+
+    # Message arriving while stopped must NOT strand req_id in `_in_flight_req_ids`
+    now_ms = int(time.time() * 1000)
+    msg = SimpleNamespace(data=json.dumps({
+        "schema": "motus.grasp/1",
+        "req_id": "req-restart-1",
+        "op": "release",
+        "side": "left",
+        "stamp_ms": now_ms,
+    }))
+    plugin._on_grasp_cmd_msg(msg)
+    assert "req-restart-1" not in plugin._in_flight_req_ids
+
+    # Restart and retry the exact same req_id -> MUST execute and emit terminal ack!
+    plugin.start()
+    plugin._on_grasp_cmd_msg(msg)
+    deadline = time.monotonic() + 2.0
+    while not acks and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert len(acks) == 1 and acks[0]["req_id"] == "req-restart-1"
+    plugin.stop()
+
+
+
 

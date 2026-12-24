@@ -770,11 +770,23 @@ class ControlSink:
                 continue
             lo, hi = self.descriptor.lower[i], self.descriptor.upper[i]
             if value < lo or value > hi:
-                return Outcome(
-                    Verdict.REJECTED,
-                    f"{self.descriptor.joint_names[i]} at {value} outside "
-                    f"[{lo}, {hi}]",
-                )
+                # Allow monotonic inward recovery when the current baseline (e.g. from
+                # `rebase()` on a measured pose left slightly outside a soft streaming
+                # limit by another card such as `weigh`) is already outside `[lo, hi]`
+                # and this step moves strictly closer toward the valid range.
+                recovering = False
+                if self._last_values is not None:
+                    prev = self._last_values[i]
+                    if prev < lo and prev < value <= hi:
+                        recovering = True
+                    elif prev > hi and lo <= value < prev:
+                        recovering = True
+                if not recovering:
+                    return Outcome(
+                        Verdict.REJECTED,
+                        f"{self.descriptor.joint_names[i]} at {value} outside "
+                        f"[{lo}, {hi}]",
+                    )
 
         max_velocity = self.descriptor.max_velocity
         if (

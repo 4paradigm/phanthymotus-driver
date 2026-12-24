@@ -277,6 +277,7 @@ class TianyiArmServoPlugin:
         self._dry_run_applied = 0
         self._safety_blocked = 0
         self._hold_commands = 0
+        self._publish_fail_count = 0
         self._last_values: list[float] | None = None
         self._last_outcome: dict | None = None
         self._last_safety_error: str = ""
@@ -1072,7 +1073,14 @@ class TianyiArmServoPlugin:
             publisher.publish(message)
             return True
         except Exception as exc:
-            print(f"[arm_servo] WARNING: /arm/cmd_pos publish failed ({exc})", flush=True)
+            with self._lock:
+                self._publish_fail_count += 1
+                n_fail = self._publish_fail_count
+            if n_fail == 1 or n_fail % 100 == 0:
+                print(
+                    f"[arm_servo] WARNING: /arm/cmd_pos publish failed (#{n_fail}: {exc})",
+                    flush=True,
+                )
             return False
 
     def _hold(self):
@@ -1094,7 +1102,9 @@ class TianyiArmServoPlugin:
         with self._lock:
             if self._dry_run or self._arm_pub is None:
                 return
-        if self._safety_problem(require_fresh=False):
+        hold_problem = self._safety_problem(require_fresh=False)
+        if hold_problem:
+            self._record(Verdict.ABORTED.value, f"hold skipped: {hold_problem}")
             return
         measured = self._fresh_measured_arm_pose()
         if measured is None:
