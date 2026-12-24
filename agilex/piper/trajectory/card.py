@@ -1,57 +1,57 @@
-"""One upright figure eight from the measured CAN-B end pose."""
+"""Draw one upright eight using the measured PiPER joint posture."""
 import math
 import threading
 import time
-from dataclasses import replace
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
-from agilex.piper.intent_motion import checked_state, end_pose
+from agilex.piper.intent_motion import checked_state
 from agilex.piper.intent_teaching import exit_teaching_and_hold
-from agilex.piper.user_motion import (
-    _status, orientation_error, require_controller_idle, send_target,
-)
+from agilex.piper.user_motion import _status, require_controller_idle, send_target
+from .continuous import PERIOD, SAMPLES, max_delta, plan, tip_mm
 
 NAME = 'piper_trajectory'
-SEGMENTS = 80
-DURATION = 10.0
 SPEED_PERCENT = 10
+MAX_LEAD_DEG = 2.0
 
 
-def targets(origin):
-    x, y, z = origin.position_mm
-    for i in range(1, SEGMENTS + 1):
-        angle = math.tau * i / SEGMENTS
-        point = (x + 50 * math.sin(2 * angle), y, z + 75 * math.sin(angle))
-        yield origin if i in (SEGMENTS // 2, SEGMENTS) else replace(origin, position_mm=point)
-
-
-def hold_confirmed(driver, target, sent):
-    """Read only. Require advancing feedback for a full stable half second."""
-    deadline = time.monotonic() + 1.5
-    baseline = None
+def settled(driver, goal, sent, check, timeout):
+    """Only the endpoint and a measured hold require a stable half second."""
+    deadline = time.monotonic() + timeout
+    since = None
     previous = sent
     while time.monotonic() < deadline:
+        check()
         state = checked_state(driver, ready=True)
         status = _status(driver)
-        pose = end_pose(driver)
-        stamp = min(state.feedback_time, status.time_stamp, pose.feedback_time)
-        if (int(status.arm_status.motion_status) != 0
-                or math.dist(pose.position_mm, target.position_mm) > .5
-                or orientation_error(pose.orientation_deg, target.orientation_deg) > 1):
-            baseline = None
+        stamp = min(state.feedback_time, status.time_stamp)
+        q = state.joints_deg
+        if (int(status.arm_status.motion_status) != 0 or max_delta(q, goal) > .5
+                or math.dist(tip_mm(q), tip_mm(goal)) > 1):
+            since = None
         elif stamp > previous:
-            if baseline is None:
-                baseline = state.joints_deg
-                since = time.monotonic()
-                first_stamp = stamp
-            elif max(abs(a-b) for a, b in zip(state.joints_deg, baseline)) > .1:
-                baseline = None
+            if since is None or max_delta(q, baseline) > .1:
+                baseline, first_stamp, since = tuple(q), stamp, time.monotonic()
             elif stamp - first_stamp >= .5 and time.monotonic() - since >= .5:
                 return True
         previous = max(previous, stamp)
         time.sleep(.05)
     return False
+
+
+def check_progress(watches, target, measured, now):
+    # PR #1004: a moving axis must not hide another axis that has stalled.
+    for i, (goal, value) in enumerate(zip(target, measured, strict=True)):
+        error = goal - value
+        if abs(error) < 1:
+            watches[i] = None
+            continue
+        direction = 1 if error > 0 else -1
+        watch = watches[i]
+        if not watch or direction != watch[0] or (value - watch[1])*direction >= .15:
+            watches[i] = (direction, value, now)
+        elif now - watch[2] >= .45:
+            raise RuntimeError(f'joint_stalled J{i+1}')
 
 
 class Card:
@@ -70,7 +70,7 @@ class Card:
 
     def get_tool(self):
         actions = {
-            'draw_eight': (['take_control'], '从当前位置画一遍竖直 8 字，100 × 150 mm，约 10 秒。受理后查询 execution_status'),
+            'draw_eight': (['take_control'], '夹爪画一遍竖直 8 字，100 × 150 mm，约 10 秒。朝向会变化，结束回原姿态'),
             'exit_teaching_and_hold': (['take_control'], '仅退出静止示教并保持当前关节角，不画 8。需现场确认交接'),
             'get_status': ([], '只读查询运动许可、连接、控制模式和最近一次任务，不主动连接'),
             'execution_status': ([], '查询最近一次任务。running 仅表示已受理，completed 表示已完成'),
@@ -83,6 +83,11 @@ class Card:
             'take_control': dict(type='boolean', default=False, title='确认本次示教交接',
                                  description='仅当现场人员明确确认机械臂静止、已松手并离开运动范围，且允许本次切换到 CAN 时勾选'),
         })
+        schema.update({'additionalProperties': False, 'x-manual-execution': True,
+                       'x-resource': 'arm', 'x-is-dangerous': True,
+                       'x-hooks': {event: {'action': 'cancel_execution'}
+                                   for event in ('on_interrupt_motion', 'on_interrupt_all')},
+                       'x-completion': {'actions': ['draw_eight', 'exit_teaching_and_hold'], 'timeout': 45}})
         schema['properties']['action']['default'] = 'execution_status'
         return tool(NAME, 'actuator', 'PiPER 左臂画 8 字（CAN-B，基座 XZ 平面）', schema)
 
@@ -109,9 +114,13 @@ class Card:
                 if action == 'exit_teaching_and_hold' and not takeover:
                     return dict(state='blocked', reason='teaching_handoff_required', executed=False)
                 self.cancel.clear()
-                self.result = dict(state='running', task_id=uuid4().hex, action=action,
+                task_id = f'{NAME}_{uuid4().hex}'
+                self.runtime.completions.reserve(task_id, NAME, action)
+                self.result = dict(state='running', task_id=task_id, action_id=task_id, action=action,
                                    executed=False, points_sent=0)
                 threading.Thread(target=self._run, args=(action, takeover), daemon=True).start()
+            elif action == 'start' and self.result['state'] not in ('running', 'stopping'):
+                return dict(state='ready', executed=False)
             elif action not in ('start', 'info', 'execution_status'):
                 return dict(state='blocked', reason='unknown_action', executed=False)
             return self.result.copy()
@@ -150,8 +159,8 @@ class Card:
                 require_controller_idle(driver)
                 if action == 'draw_eight':
                     with self.lock:
-                        self.result['stage'] = 'drawing'
-                    self._draw(driver, end_pose(driver))
+                        self.result['stage'] = 'planning'
+                    self._draw(driver, tuple(ready.joints_deg))
                 self._check()
             outcome = dict(state='completed', executed=bool(self.result.get('motion_output')),
                            confirmed_mode=ready.control_mode)
@@ -166,8 +175,27 @@ class Card:
         with self.lock:
             self.result.pop('stage', None)
             self.result.update(outcome)
+            result = self.result.copy()
+        task_id = result['task_id']
+        status = result['state'] if result['state'] in ('completed', 'cancelled') else 'error'
+        completions = self.runtime.completions
+        completions.finish(task_id, status, result)
+        time.sleep(completions.RESPONSE_GRACE)
+        completions.deliver(task_id, status, result, NAME)
 
     def _draw(self, driver, origin):
+        commands = plan(origin, driver.joint_bounds_deg(), self._check)
+        state = checked_state(driver, ready=True)
+        require_controller_idle(driver)
+        if max_delta(state.joints_deg, origin) > .1:
+            raise RuntimeError('pose_changed_during_planning')
+        with self.lock:
+            self.result.update(stage='drawing', points_total=len(commands))
+        previous = origin
+        stamp = state.feedback_time
+        watches = [None] * 6
+        index = 0
+        started = tick = time.perf_counter()
         attempted = False
 
         def mark_target():
@@ -176,61 +204,56 @@ class Card:
             attempted = True
 
         try:
-            for i, target in enumerate(targets(origin), 1):
-                started = time.monotonic()
-                send_target(driver, target, SPEED_PERCENT, 'pose', self._check,
-                            on_target_submission=mark_target)
-                sent = time.time()
-                with self.lock:
-                    self.result['points_sent'] = i
-                last_errors = []
-                # A slow move extends the schedule. Never replay missed points in a burst.
-                while True:
+            while index < len(commands):
+                # Use the high-resolution sleep timer. A coarse Event.wait can
+                # round 50 ms to 62.5 ms on the Windows simulation host.
+                while (remaining := tick + PERIOD - time.perf_counter()) > 0:
                     self._check()
-                    state = checked_state(driver, ready=True)
-                    status = _status(driver)
-                    pose = end_pose(driver)
-                    elapsed = time.monotonic() - started
-                    position_error = math.dist(pose.position_mm, target.position_mm)
-                    angle_error = orientation_error(pose.orientation_deg, target.orientation_deg)
-                    motion = int(status.arm_status.motion_status)
-                    stamps = dict(joint=state.feedback_time, status=status.time_stamp, pose=pose.feedback_time)
-                    errors = [key + '_not_updated' for key, stamp in stamps.items() if stamp <= sent]
-                    if motion != 0:
-                        errors.append('controller_moving')
-                    if not position_error <= .5:
-                        errors.append('position_error')
-                    if not angle_error <= 1:
-                        errors.append('orientation_error')
-                    if elapsed > 1:
-                        with self.lock:
-                            self.result['tracking'] = dict(
-                                point=i, elapsed_ms=round(elapsed*1000), last_pending=last_errors,
-                                pending_at_timeout=errors, motion_status=motion,
-                                position_error_mm=round(position_error, 4),
-                                orientation_error_deg=round(angle_error, 4),
-                                target_mm=target.position_mm, actual_mm=pose.position_mm,
-                                target_deg=target.orientation_deg, actual_deg=pose.orientation_deg,
-                                joints_deg=state.joints_deg)
-                        raise RuntimeError('trajectory_tracking_timeout')
-                    if elapsed >= DURATION / SEGMENTS and not errors:
-                        break
-                    last_errors = errors
-                    self.cancel.wait(min(.01, max(.002, DURATION / SEGMENTS - elapsed)))
-            self._check()
-        except Exception:
-            if attempted:
-                submitted = False
-                confirmed = False
-                try:
-                    hold = end_pose(driver)
-                    send_target(driver, hold, SPEED_PERCENT, 'pose',
-                                self.runtime.require_motion_permission, hold=True)
-                    submitted = True
-                    confirmed = hold_confirmed(driver, hold, time.time())
-                except Exception as exc:
-                    with self.lock:
-                        self.result['hold_error'] = str(exc)
+                    time.sleep(min(.01, remaining))
+                self._check()
+                now = time.perf_counter()
+                if now - tick > 3 * PERIOD or now - started > 2 * SAMPLES * PERIOD:
+                    raise RuntimeError('trajectory_deadline_missed')
+                tick = now
+                state = checked_state(driver, ready=True)
+                if state.feedback_time <= stamp or not 0 <= time.time() - state.feedback_time < .1:
+                    raise RuntimeError('trajectory_feedback_stale')
+                stamp = state.feedback_time
+                measured = state.joints_deg
+                lag = max_delta(previous, measured)
+                if lag > MAX_LEAD_DEG:
+                    raise RuntimeError('trajectory_tracking_error')
+                check_progress(watches, previous, measured, now)
+                target = commands[index]
+                if max_delta(target, measured) > MAX_LEAD_DEG:
+                    continue  # Keep the same knot pending while feedback catches up.
+                send_target(driver, target, SPEED_PERCENT, 'joints', self._check,
+                            on_target_submission=mark_target)
+                tick = time.perf_counter()  # Never catch up a delayed send with a burst.
+                previous = target
+                index += 1
                 with self.lock:
-                    self.result.update(hold_submitted=submitted, hold_confirmed=confirmed)
+                    self.result.update(points_sent=index, tracking_error_deg=round(lag, 3))
+            with self.lock:
+                self.result['stage'] = 'settling'
+            if not settled(driver, previous, time.time(), self._check, 3.):
+                raise RuntimeError('trajectory_settle_timeout')
+        except Exception:
+            with self.lock:
+                self.result.update(last_target_deg=previous, actual_deg=tuple(state.joints_deg))
+            if attempted:
+                self._hold(driver)
             raise
+
+    def _hold(self, driver):
+        submitted = confirmed = False
+        try:
+            hold = checked_state(driver, ready=True).joints_deg
+            send_target(driver, hold, 1, 'joints', self.runtime.require_motion_permission, hold=True)
+            submitted = True
+            confirmed = settled(driver, hold, time.time(), lambda: None, 1.5)
+        except Exception as exc:
+            with self.lock:
+                self.result['hold_error'] = str(exc)
+        with self.lock:
+            self.result.update(hold_submitted=submitted, hold_confirmed=confirmed)
