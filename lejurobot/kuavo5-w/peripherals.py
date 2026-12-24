@@ -473,6 +473,19 @@ class Peripherals:
         with self._lock:
             return self._snapshot(card)
 
+    def rgb_frame(self, card):
+        """Running flag and latest valid (monotonic arrival, immutable JPEG).
+
+        Readers never consume the DDS publisher's wakeup or subscribe a second
+        callback on the shared rosbridge connection.
+        """
+        with self._lock:
+            if self._closed or card not in self._running or card not in CAMERAS or card == 'camera_depth':
+                return False, None
+            if card not in self._images or not self._snapshot(card)['valid']:
+                return True, None
+            return True, (self._seen[card], self._images[card][0])
+
     def _snapshot(self, card):
         connected = self._media[card].connection[0] if card in CAMERAS else self._session()
         age = time.monotonic() - self._seen.get(card, -1e9)

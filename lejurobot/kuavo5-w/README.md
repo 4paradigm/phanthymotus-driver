@@ -252,6 +252,79 @@ WebSocket 使用 CPython 严格 UTF-8 解码和 JSON 校验，避免纯 Python �
 或实测关节流时不伪造姿态。现场 `/robot_description` 是底盘模型，不能替代全身 URDF。
 必须取得匹配的全身模型、关节顺序及现场核验限位后才能验证关节控制。
 
+### `vision_capture` 拍照与录像
+
+将 `vision_capture` 拖到画布，开启智能控制。卡片直接读取已有 RGB 流，无需连线。
+默认配置会启动头部 `camera_head`、底盘左侧 `camera_left` 和右侧 `camera_right`。
+旧配置只要启用了其中一路，就会显示此卡。可在 `plugins` 下设置 `vision_capture: {enabled: false}` 关闭。
+`enabled` 只接受 YAML 布尔值 `true/false`，不接受带引号的字符串或数字。
+卡片不会自行打开相机、移动头部、采集麦克风或在启动时写入影像。
+
+| ACTION | 操作与验收 |
+|---|---|
+| `capture_photo` | 选择 `camera`，默认优先头部。`image_name` 留空自动命名，或填 `desk_01` 等不带后缀的名字。最多等 5 秒，收到请求后的新帧才保存，成功返回 `captured`、实际宽高和文件路径。同名照片不覆盖。 |
+| `record_video` | 选择机位和整数秒数 `duration_s`，默认 5 秒，范围 1–300 秒（最长 5 分钟）。`queued` 表示已受理。收到对应的 `completed` 后，核对 `info.last_recording.action_id`，从 `result` 获取 MP4 路径，也可查看 `list`。 |
+| `info` | 在 `cameras` 中确认目标机位 `running` 和 `valid` 都为 `true`。若已停用自动启动，先启动对应的 RGB 相机卡。查看 `active_recording`、`last_capture` 和 `last_recording`，完成后的文件路径在 `last_recording.result`。停止超时的原因在 `stop_error`，不影响本次状态查询成功返回。 |
+| `cancel` | 取消本次录像并清理未完成文件。正常取消不改变卡片启用状态；收尾超时则返回 `RECORD_STOP_TIMEOUT` 并停用卡片，需 `start` 确认收尾后恢复。 |
+| `list` / `delete` | 按时间倒序列出照片和录像。删除时将 `filename` 原样填入 `name`，例如 `desk_01.jpg`。停止拍摄后仍可管理已保存的文件。 |
+| `stop` / `start` | 停止或重新启用本卡。停止时取消未完成的拍摄，其他卡仍可继续使用相机。 |
+
+`record_video` 声明 `x-completion.background: true`。主代理可以继续调用其他卡、结束本轮对话，
+也可以在录像时拍照、查询进度或管理已保存文件。录像及其完成回调收尾期间，
+再次录像会返回 `RECORD_IN_PROGRESS`。此时请等待上一次回调结束后重试。
+完成结果已出现在 `last_recording`、但回调仍在收尾时，`active_recording` 保留本次录像，
+并以 `phase: notifying` 标明通知收尾，直到录制槽释放后才清空；看到空值后可再次开录。
+显式调用 `sync` 仍会等待。录像受理结果的 `expected_duration_s` 等于请求秒数，
+ACP 登记的超时预算另加 45 秒，覆盖首帧等待、编码封装和完成回调。
+
+普通语音打断、`on_interrupt_speak` 和 `on_interrupt_all` 都不会自动停止录像。
+需要取消时，明确调用 `cancel`，或用 `stop` 停用本卡。
+本卡将 `cancel` 绑定到自定义钩子 `on_interrupt_vision_capture`，使取消可绕过等待，
+并与关节录制的 `on_interrupt_recording` 分开。后台录像的终态由驱动通过 ACP 回报。
+`arm`、`leg`、`head`、`base_drive` 和 `controlled_spatial` 声明各自的运动资源，
+与 `vision_capture` 分离，取消录像时保留这些运动卡在 Agent Core 中的在途动作。
+验收时可让主代理开始长录像，期间查询 `info`，再明确要求取消录像。
+核对同一 `action_id` 收到 `cancelled`，`info.active_recording` 清空，`list` 没有新增半成品。
+
+`stop` 返回 `idle` 表示拍摄输出已停止，正在进行的同步拍照也已完成收尾。
+若录像输出已结束、仅剩 ACP 通知，`stop/cancel` 返回 `idle` 并附带
+`completion_pending: true`；`last_recording.status` 已为 `completed` 的视频保留，结果不会被改写为录制失败。
+此时 `active_recording.phase` 为 `notifying`，通知收尾前仍不接受新录像。
+只有编码或文件清理超出等待窗口时，才返回 `error` 与 `RECORD_STOP_TIMEOUT`，并保持卡片停止。
+该保护同样适用于显式 `cancel`，避免未完成的收尾与新的拍摄重叠。
+后续 `start` 会重新确认输出收尾，成功后恢复 `ready`；也可重试 `stop`。
+停用期间，`info` 仍返回 `ok: true`、`state: idle` 及已有诊断数据，
+停止错误单列为 `stop_error: {code, message}`。恢复成功后该字段清除。
+
+机器人上的文件默认保存在 `/opt/phanthy-motus/data/vision_capture/kuavo5w/` 下的
+`photos/` 和 `videos/`。拍摄结果的 `file_path` 是机器人路径，`channel_reply_path`
+是 Agent Core 可读取的路径，例如 `/work/resource/vision_capture/kuavo5w/photos/desk_01.jpg`。
+在同一台 Agent Core 上使用 `channel_reply` 发送媒体时选后者。
+编码期间的临时 MP4 使用 `0600` 权限，编码完成后在发布前设为 `0644`，供其他用户身份的渠道进程读取。
+保留 `kuavo5w` 子目录是为了继续读取此前部署已经保存的照片和录像，避免升级后旧文件从列表中消失。
+库瓦索适配器使用共用模块原有的 `build_channel_path(path, output_dir)`，
+以 `vision_capture/` 为挂载根映射文件，相对路径中保留 `kuavo5w/`。
+路径随 `PHANTHY_CHANNEL_OUTPUT_DIR` 设置更新，不为此机型新增共享路径参数。
+共享录制槽提供只读 `active_action_id`，供状态查询与开录使用同一占用判定；
+编码、取消、回调和槽释放的时机保持原有行为。
+
+拍照、列表和删除的状态变化会写入 MCP 日志，重复查询仍按 5 秒窗口汇总。
+异步录像完成通过 ACP 回调返回，同时单独记录包含 `action_id`、`status` 和 `state` 的终态日志。
+
+`dc6d178` 和 `c0ea613` 的真机记录涵盖三路拍照、20–30 秒录像及文件列表。
+5 分钟录像、后台执行、取消钩子和渠道挂载映射的验证使用模拟相机，仍需在目标部署验收。
+
+录像使用 FFmpeg 编码无声 H.264 MP4，按 10 帧/秒采样。单次只允许一路录像，开录前需至少
+64 MiB 的保留空间加本次视频预算。短视频预算至少 24 MiB，随时长增加，5 分钟预算最高 128 MiB，开录最多需要 192 MiB 可用空间。拍照前需至少 66 MiB。存档不会自动轮换，请定期用 `list` 和 `delete` 管理。断流超过 0.5 秒、分辨率变化或编码跟不上时，录像失败并清理临时文件。0.5 秒按 10 帧/秒下五个采样周期选取，用于容忍短时抖动并拒绝冻结画面，属于工程阈值，尚未测量相机延迟分布。
+检查失败时先看 `info` 中的 `cameras`、`encoder_available` 和 `last_recording.result`。
+
+在仓库根目录运行 `python3 -m unittest discover -s lejurobot/kuavo5-w/tests -p 'test_vision*.py' -v`
+可离线验证卡片。安装带 libx264 的 FFmpeg 后还会执行实际编码、解码和断流测试。
+
+离线长录像验证使用模拟的 1280×1024 RGB 画面，以 10 帧/秒连续采样 300 秒。
+本次 MP4 经 `+faststart` 封装后为 112,655,659 字节，完整解码得到 3000 帧，
+低于 134,217,728 字节的单片上限。此结果不代表机器人已完成 5 分钟真机验收。
+
 ### 手动安装与排查
 
 `/opt/ros/noetic` 的存在不代表已安装 rosbridge。未使用上面的安装器时，可手动准备包并排查：
@@ -315,6 +388,7 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | `arm` | `set`、`zero`、`stop_move` | `/kuavo_arm_traj` |
 | `leg` | `set`、`zero`、`move_joints`、`stop_move` | `/lb_leg_traj` |
 | `head` | `move_pos`、`zero`、`stop_move` | `/robot_head_motion_data`；停止残余速度用`/cmd_head_vel` |
+| `vision_capture` | `capture_photo`、`record_video`、`cancel`、`list`、`delete`、`info`、`start`、`stop` | 读取 `camera_head`、`camera_left`、`camera_right` 已接收的 JPEG |
 | `controlled_spatial` | 建图、保存、打点、载图、按坐标/语义点导航、`stop_nav` | 原生 Leju 导航服务 + JaTen 地图 API |
 | `speaker` | `start`、`stop`、`info`、`set_volume`、`get_volume` | ROS2 `AudioChunk` → 独立rosbridge → 自有底盘PCM播放服务 |
 | `joints` | 系统 `start`、`stop`、`info` | 两路：`sensor/skeleton` 骨架姿态 + `data/json` 原始 joint_state |
@@ -770,11 +844,44 @@ SDK 对 effort 单位同时允许 N·m 或 A，因此默认 tau=null、单位未
 仓库 `build.sh` 会将驱动目录内容作为构建上下文，并将 `driver.yaml` 的 `../../common` 复制为 `common/`。
 Dockerfile 已按此布局配置，并将部署片段放入镜像 `/deploy/service.yml`。
 基础镜像已提供 `python3-pip`；Dockerfile 仅在缺失时安装 ROS2 FastDDS RMW、`std_msgs` 和 `sensor_msgs`，
-并条件补充openssh-client/sshpass，分别用于DDS participant、遥测/图像及跨机自动部署。不安装本地 ROS2 `geometry_msgs`：
+并条件补充openssh-client/sshpass，分别用于DDS participant、遥测/图像及跨机自动部署。
+`vision_capture` 在容器内用 FFmpeg 编码 H.264。
+对照构建解析到的 ARM64 基础镜像为
+`bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f`。
+在同一 digest 的无编码器基线中，`command -v ffmpeg` 无结果，`dpkg-query` 未发现
+FFmpeg/libx264 包，Python 也没有 `imageio_ffmpeg`。该基线不能直接编码 H.264 MP4。
+构建从 `PYPI_MIRROR` 按 `common/requirements.media.lock` 安装锁定版本和 SHA-256 的
+Linux ARM64 独立编码器包，与 A3 使用同一锁文件，避免两款驱动的版本和编译选项分化。
+安装后用包内编码器执行一帧测试图检查 libx264。基础镜像标签可能更新，更换 digest 后需重新核实其依赖。
+两款驱动均通过 `common.ffmpeg.ffmpeg_executable()` 定位编码器，优先使用 wheel 的可执行文件。
+开发环境缺少可用 wheel 时，再查找 PATH；两者都缺失则报告 `ENCODER_UNAVAILABLE`。
+卡片直接执行解析后的路径，使用 wheel 时无需创建 `/usr/local/bin/ffmpeg` 链接。
+库瓦索卡片在初始化时定位一次并缓存编码器，状态查询和录制受理使用该缓存。
+安装或更换编码器后需重启驱动使其生效。
+容器内 `du -sk /usr/local/lib/python3.10/dist-packages/imageio_ffmpeg*` 测得包目录为
+127,944 KiB（约 124.95 MiB），其中编码器可执行文件为 130,865,896 字节。
+该值表示解包后的编码器目录占用，完整镜像的压缩层增量另行测量。
+以 `e3440851` 为对照，用相同 ARM64 基础镜像和构建参数构建原版及本卡的 `69957bbf` 版本，
+通过 `docker image save` 导出并逐一累加 `manifest.json` 所引用的 gzip 层大小，
+测得原版为 263,797,334 字节，本卡版本为 328,098,060 字节，增加 64,300,726 字节（约 61.32 MiB）。
+统计不包含镜像配置与签名，也不代表注册表请求的协议开销。
+FFmpeg 的版本和 ARM64 wheel 哈希统一保存在 `common/requirements.media.lock`。
+Kuavo 与 A3 从各自已有的 `common/` 构建上下文读取同一文件，原来两个驱动内的重复锁文件已删除。
+A3 只调整锁文件来源，保留安装参数和编码器检查，编码器版本与哈希均不变。
+这是本次涉及 A3 Dockerfile 的原因，不增加它原有的编码器依赖。
+
+编码器是 MP4 输出所需依赖。当前基础镜像缺少它，因此此版本会增加镜像体积；
+选择仓库已采用的独立 wheel，保留哈希校验并避免安装 Ubuntu 图形依赖。
+不安装本地 ROS2 `geometry_msgs`：
 厂商 ROS1 `Twist` 是 rosbridge JSON 消息，由机器人侧解析。
-Python 依赖仅为配置解析用 PyYAML 和连接 rosbridge 用 websocket-client，不安装完整厂商 SDK。
+常规 Python 运行依赖为配置解析用 PyYAML 和连接 rosbridge 用 websocket-client；
+视频编码器另由上述媒体锁文件安装，不安装完整厂商 SDK。
 遥操包和共用示教工作台属于新增运行源码；共用包位于 `common/skill_workbench`，随两款驱动已有的 `COPY common/` 入镜像。库瓦索不引用 G1 目录，也不重复复制工作台或 DDS profile。源码文件体积与压缩镜像层大小不同，最终镜像增量须构建后测量。
 这些是运行所需的依赖；实际基础镜像是否已提供及最终镜像增量仍需容器构建核实，不能用离线测试替代。
+Kuavo 与 A3 共用的媒体锁只固定了 Linux ARM64 wheel 的哈希，两款生产镜像的目标平台均为
+`linux/arm64`。在 x86_64 开发机上也应指定 `--platform linux/arm64`，并使用支持 ARM64 的
+构建节点或仿真环境；仓库 `build.sh` 已指定此平台。源码运行时查找 PATH 的兜底
+不代表此锁文件支持原生 x86_64 镜像构建。
 本地仅构建、不推送的示例（从仓库根目录运行）：
 
 ```sh

@@ -107,7 +107,7 @@ class RelativeMotion:
         return None
 
     def run(self, controller, action, args):
-        from motion import SOURCE, WALK, ZERO, McActionStatus
+        from motion import SOURCE, WALK, ZERO, McActionStatus, body_fault
 
         turning = action == "rotate"
         if turning:
@@ -138,10 +138,11 @@ class RelativeMotion:
             pose = self.current()
             _, stamp, x, y, yaw = pose
             native = controller.sample
-            if not native or now - native[0] > 0.5:
+            fault = body_fault(native)
+            if fault == "stale":
                 raise RuntimeError("运控状态过期")
             state = native[1]
-            if (state.is_fallen or state.lift_state.is_lifted or state.action_info.action_desc != WALK
+            if (fault == "down" or state.action_info.action_desc != WALK
                     or state.action_info.status.value != McActionStatus.RUNNING):
                 raise RuntimeError("行走模式或姿态已改变")
             if state.input_source.name == SOURCE:

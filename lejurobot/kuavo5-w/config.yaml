@@ -79,6 +79,8 @@ plugins:
       rate_hz: 30
       max_joint_speed_rad_s: 0.3
   kuavo5w_teaching: {enabled: true}
+  # Uses existing RGB streams. Only explicit capture requests write files.
+  vision_capture: {enabled: true}
   speaker: {enabled: true}
   ext_mic: {enabled: true}
   joints: {enabled: true}

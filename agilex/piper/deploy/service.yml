@@ -1,15 +1,23 @@
 agilex-piper:
   container_name: embodied-agilex-piper
   image: __IMAGE__
-  # Use host SocketCAN/loopback DDS. Host CAN setup is an operator task; the
-  # driver does not need device mounts, NET_ADMIN or privileged mode for it.
+  # Host SocketCAN and loopback DDS. CAN alone needs no device nodes.
   network_mode: host
+  # RealSense hotplug changes V4L2/USB node numbers. Keep cap_drop ALL.
+  device_cgroup_rules:
+    - "c 81:* rw"
+    - "c 189:* rw"
+  # Override the read-only /dev parent mount at /dev/shm so POSIX semaphores and
+  # DDS shared memory stay writable in a container-private tmpfs.
+  tmpfs:
+    - /dev/shm:rw,nosuid,nodev,noexec,size=128m,mode=1777
   cap_drop:
     - ALL
   security_opt:
     - no-new-privileges:true
   volumes:
     - /opt/phanthy-motus/data/piper:/opt/phanthy-motus/data/piper
+    - /dev:/dev:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
   environment:
     - ROS_DOMAIN_ID=42
