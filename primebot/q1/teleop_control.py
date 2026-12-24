@@ -1179,10 +1179,12 @@ class Q1TeleopControlCard:
             max_step = self._max_joint_speed_rad_s * dt
             delta = np.clip(smooth * (target_arms - previous), -max_step, max_step)
             next_arms = previous + delta
-            vel = delta / dt if dt > 0 else np.zeros_like(delta)
             waist = list(self._held_waist) if self._held_waist is not None else [float(q_22[i]) for i in WAIST_INDICES]
 
-        res = self._send_upper_body(waist, next_arms.tolist(), vel.tolist(), expected_generation=generation, intent_ns=intent_ns)
+        res = self._send_upper_body(
+            waist, next_arms.tolist(), previous_arms=previous, step_seconds=dt,
+            expected_generation=generation, intent_ns=intent_ns,
+        )
         if res.get("stale_generation"):
             return
         if not res.get("ok"):
@@ -1216,7 +1218,7 @@ class Q1TeleopControlCard:
                 else ([float(q_22[i]) for i in WAIST_INDICES] if q_22 is not None else None)
             )
         if live_active and mode == "live" and hold_arms is not None and hold_waist is not None:
-            res = self._send_upper_body(hold_waist, hold_arms, [0.0] * len(DUAL_ARM_JOINTS))
+            res = self._send_upper_body(hold_waist, hold_arms)
             if not (isinstance(res, dict) and res.get("ok")):
                 # P1-4: Never silently ignore a failed hold command; fault and release.
                 self._fault("hold_command_failed", (res or {}).get("error") or "hold command failed")
@@ -1235,15 +1237,16 @@ class Q1TeleopControlCard:
         self,
         waist_pos: Sequence[float],
         arm_pos: Sequence[float],
-        arm_vel: Sequence[float],
         *,
+        previous_arms: np.ndarray | None = None,
+        step_seconds: float = 0.0,
         expected_generation: int | None = None,
         intent_ns: int | None = None,
     ) -> dict:
         payload = {
             "waist_position": [float(v) for v in waist_pos],
             "arm_position": [float(v) for v in arm_pos],
-            "arm_velocity": [float(v) for v in arm_vel],
+            "arm_velocity": [0.0] * len(DUAL_ARM_JOINTS),
             "stiffness": list(self._stiffness),
             "damping": list(self._damping),
         }
@@ -1278,6 +1281,12 @@ class Q1TeleopControlCard:
                         count = len(WAIST_INDICES)
                         payload["waist_position"][:] = self._sink_position[:count]
                         payload["arm_position"][:] = self._sink_position[count:]
+                        if previous_arms is not None and step_seconds > 0:
+                            # Use the admitted position and the same trajectory interval.
+                            payload["arm_velocity"] = [
+                                (position - float(previous)) / step_seconds
+                                for position, previous in zip(payload["arm_position"], previous_arms)
+                            ]
                         self._last_cmd_pub_ns = self._clock()
                         yield None
 

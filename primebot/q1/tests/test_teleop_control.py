@@ -339,6 +339,39 @@ class TestQ1TeleopControl(unittest.TestCase):
         self.assertTrue(card.info()["engaged"])
         return card, clock, link
 
+    def test_live_velocity_matches_sink_clamp_with_and_without_ipc_delay(self):
+        from teleop_kinematics import DUAL_ARM_INDICES
+
+        for ipc_delay_ms in (0, 35):
+            with self.subTest(ipc_delay_ms=ipc_delay_ms):
+                card, clock, link = self._engaged_session()
+                descriptor = card._control_descriptor()
+                descriptor["limits"]["max_delta_per_step"] = [0.005] * 10
+                card._sink.reconfigure(descriptor)
+                original_send = link.send_command
+
+                def delayed_send(payload, guard):
+                    clock.advance_ms(ipc_delay_ms)
+                    return original_send(payload, guard)
+
+                link.send_command = delayed_send
+                previous = np.array(link.commands[-1]["arm_position"])
+                q_22 = [0.0] * len(JOINT_NAMES)
+                for index, value in zip(DUAL_ARM_INDICES, previous):
+                    q_22[index] = value
+                now = clock.advance_ms(20)
+                card._blend_start_ns = now - 1_000_000_000
+                card._joint_stamp_ns = now
+                count = len(link.commands)
+                card._emit_live_target(
+                    previous + 0.1, q_22, now, freshly_engaged=False,
+                    generation=card._generation, intent_ns=now,
+                )
+                self.assertEqual(len(link.commands), count + 1)
+                sent = link.commands[-1]
+                np.testing.assert_allclose(np.array(sent["arm_position"]) - previous, 0.005)
+                np.testing.assert_allclose(sent["arm_velocity"], 0.005 / 0.020)
+
     def test_control_sink_refuses_observation_expired_before_pipe_submission(self):
         card, clock, link = self._engaged_session()
         original_send = link.send_command
