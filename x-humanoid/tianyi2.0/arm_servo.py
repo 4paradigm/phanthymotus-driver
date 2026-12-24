@@ -116,31 +116,15 @@ _URDF_PATH = Path(__file__).resolve().parent / "resource" / "tianyi2_model.urdf"
 _STEP_JITTER_HEADROOM = 0.80
 
 
-# Streaming-only inward shoulder-roll clamp (deg):
-# `device.py` / `weigh.py` / URDF retain the full vendor mechanical range (-15..150 /
-# -150..15 deg) because `weigh.py`'s hanging-arm `pose_deg` reaches ±5.6 deg safely.
-# During forward-reaching streaming IK (`shoulder_pitch ≈ -60 deg`), motor 12 physically
-# stalled against the torso cover at -3.6 deg (err=5 on 10.100.129.72, 2026-12-23), so
-# `arm_servo` clamps its own streaming descriptor & ControlSink inward bound to ±2.0 deg.
-_LEFT_SHOULDER_ROLL_MIN_DEG = -2.0
-_RIGHT_SHOULDER_ROLL_MAX_DEG = 2.0
-
-
 def _arm_limits_rad() -> tuple[list[float], list[float]]:
-    """Streaming joint limits derived from `device.py`'s deg tables -> rad, with the
-    streaming-only ±2.0 deg inward shoulder-roll clamp applied."""
+    """Single source of truth for streaming joint limits: derived directly from
+    `device.py`'s vendor deg tables -> rad, matching `tianyi2_model.urdf` 1:1
+    (including the robot's natural resting shoulder-roll angles of ~±5.5 deg)."""
     lower, upper = [], []
-    for side_idx, table in enumerate((LEFT_ARM_POSE_LIMITS_DEG, RIGHT_ARM_POSE_LIMITS_DEG)):
-        for j_idx, (lo_deg, hi_deg) in enumerate(table):
-            lo = float(lo_deg)
-            hi = float(hi_deg)
-            if j_idx == 1:  # shoulder_roll
-                if side_idx == 0:
-                    lo = max(lo, _LEFT_SHOULDER_ROLL_MIN_DEG)
-                else:
-                    hi = min(hi, _RIGHT_SHOULDER_ROLL_MAX_DEG)
-            lower.append(round(math.radians(lo), 6))
-            upper.append(round(math.radians(hi), 6))
+    for table in (LEFT_ARM_POSE_LIMITS_DEG, RIGHT_ARM_POSE_LIMITS_DEG):
+        for lo_deg, hi_deg in table:
+            lower.append(round(math.radians(float(lo_deg)), 6))
+            upper.append(round(math.radians(float(hi_deg)), 6))
     return lower, upper
 
 
@@ -275,6 +259,7 @@ class TianyiArmServoPlugin:
         self._safety_sub_error: str = ""
 
         self._urdf_node = None
+        self._urdf_timer = None
         self._urdf_pub = LatchedUrdfPublisher(
             self._urdf_topic,
             urdf_path=self._urdf_path,
@@ -400,10 +385,18 @@ class TianyiArmServoPlugin:
         """Shutdown hook: stop streaming and tear down the latched URDF node."""
         self._stop_stream()
         urdf_node = None
+        urdf_timer = None
         with self._lock:
             urdf_node = self._urdf_node
+            urdf_timer = self._urdf_timer
             self._urdf_node = None
+            self._urdf_timer = None
             self._urdf_pub.reset()
+        if urdf_timer is not None and urdf_node is not None:
+            try:
+                urdf_node.destroy_timer(urdf_timer)
+            except Exception:
+                pass
         if urdf_node is not None:
             try:
                 if self._ros2 is not None and getattr(self._ros2, "executor_core", None) is not None:
@@ -415,6 +408,13 @@ class TianyiArmServoPlugin:
             except Exception:
                 pass
 
+    def _on_urdf_timer(self):
+        """Background 5 s refresh independent of streaming so `ik` never misses the URDF latch."""
+        try:
+            self._ensure_urdf_published()
+        except Exception:
+            pass
+
     def _ensure_urdf_published(self) -> bool:
         """Lazily create a persistent domain-42 node and publish (or refresh) latched URDF."""
         if self._ros2 is None or getattr(self._ros2, "ctx_core", None) is None:
@@ -425,9 +425,13 @@ class TianyiArmServoPlugin:
                     from rclpy.node import Node
 
                     node = Node("tianyi2_arm_servo_urdf", context=self._ros2.ctx_core)
+                    timer = None
+                    if hasattr(node, "create_timer"):
+                        timer = node.create_timer(5.0, self._on_urdf_timer)
                     if getattr(self._ros2, "executor_core", None) is not None:
                         self._ros2.executor_core.add_node(node)
                     self._urdf_node = node
+                    self._urdf_timer = timer
                 except Exception:
                     return False
             # Periodic refresh handles domain-bridge restarts (TRANSIENT_LOCAL latch
@@ -612,7 +616,6 @@ class TianyiArmServoPlugin:
                         require_observation=True,
                         burst_velocity_window=True,
                         burst_jitter_slack_ticks=self._burst_jitter_slack_ticks,
-                        allow_inward_recovery=True,
                     )
                     measured = self._fresh_measured_arm_pose()
                     if measured is not None:

@@ -266,18 +266,9 @@ def test_descriptor_matches_tianyi_urdf_links_joints_and_limits():
         assert lim is not None
         urdf_lo = float(lim.attrib["lower"])
         urdf_hi = float(lim.attrib["upper"])
-        # Streaming limits must always stay within or tighter than the CAD URDF limits
-        assert desc.lower[idx] >= urdf_lo - 2e-3
-        assert desc.upper[idx] <= urdf_hi + 2e-3
-        if jname == "left_shoulder_roll_joint":
-            assert math.isclose(desc.lower[idx], math.radians(-2.0), abs_tol=1e-5)
-            assert math.isclose(desc.upper[idx], urdf_hi, abs_tol=2e-3)
-        elif jname == "right_shoulder_roll_joint":
-            assert math.isclose(desc.lower[idx], urdf_lo, abs_tol=2e-3)
-            assert math.isclose(desc.upper[idx], math.radians(2.0), abs_tol=1e-5)
-        else:
-            assert math.isclose(desc.lower[idx], urdf_lo, abs_tol=2e-3)
-            assert math.isclose(desc.upper[idx], urdf_hi, abs_tol=2e-3)
+        # Single source of truth: arm_servo limits match device.py and tianyi2_model.urdf 1:1
+        assert math.isclose(desc.lower[idx], urdf_lo, abs_tol=2e-3)
+        assert math.isclose(desc.upper[idx], urdf_hi, abs_tol=2e-3)
 
 
 def test_tool_schema_claims_arms_only_and_never_locks_hands():
@@ -1411,14 +1402,16 @@ def test_bundle_blocks_arm_gesture_salute_on_salute_side_when_holding(monkeypatc
     assert allowed["state"] == "ok"
 
 
-def test_arm_servo_recovers_from_weigh_shoulder_roll_outside_streaming_clamp(ros_stubs):
-    """If `weigh` leaves left_shoulder_roll at -5.6 deg (outside arm_servo's -2.0 deg clamp),
-    `arm_servo` must walk the joint smoothly back into [-2, 150] deg instead of rejecting forever."""
+def test_arm_servo_accepts_single_arm_motion_while_idle_arm_rests_at_natural_roll(ros_stubs):
+    """Tianyi 2.0's natural resting pose has left_shoulder_roll ≈ -5.5 deg and
+    right_shoulder_roll ≈ +5.5 deg. Commanding one arm while the idle arm holds its
+    resting angle (plus encoder jitter) must apply cleanly with zero rejects."""
     ros2 = _fake_ros2()
     plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.5, "dry_run": True}, "tianyi", ros2)
-    # Seed measured left_shoulder_roll = -5.6 deg (motor 12)
+    # Seed measured resting pose on BOTH arms (motor 12 = -5.49 deg, motor 22 = +5.45 deg)
     measured = [0.0] * 14
-    measured[1] = math.radians(-5.6)
+    measured[1] = math.radians(-5.49)
+    measured[8] = math.radians(5.45)
     with plugin._fb_lock:
         for idx, val in enumerate(measured[:7]):
             plugin._arm_pos[11 + idx] = val
@@ -1428,11 +1421,14 @@ def test_arm_servo_recovers_from_weigh_shoulder_roll_outside_streaming_clamp(ros
 
     start_res = plugin.dispatch("start", {"input_topic": "/actucore/ik/cmd", "dry_run": True})
     assert start_res["state"] == "running"
+    assert plugin._urdf_timer is not None
 
-    target = [0.0] * 14
-    target[1] = math.radians(5.0)  # in-range IK target
+    # Move left arm while idle right arm holds +5.45 deg with tiny encoder jitter
     now_ms = int(time.time() * 1000)
     for seq in range(1, 15):
+        target = list(measured)
+        target[1] = math.radians(5.0)
+        target[8] = math.radians(5.45) + (0.00003 if seq % 2 else -0.00002)
         msg_obj = SimpleNamespace(data=json.dumps({
             "schema": "motus.control/1",
             "seq": seq,
@@ -1448,9 +1444,10 @@ def test_arm_servo_recovers_from_weigh_shoulder_roll_outside_streaming_clamp(ros
         plugin._on_message(msg_obj)
         time.sleep(0.036)
     assert plugin._last_values is not None
-    assert plugin._last_values[1] >= math.radians(-2.0)
+    assert plugin._last_values[1] > math.radians(-2.0)
     assert len(plugin._rejects) == 0
     plugin.stop()
+    assert plugin._urdf_timer is None
 
 
 def test_publish_arms_failure_is_throttled_and_not_printed_per_frame(ros_stubs, capsys):

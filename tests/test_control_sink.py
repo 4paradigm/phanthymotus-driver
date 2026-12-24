@@ -1518,11 +1518,10 @@ def test_default_non_burst_sink_keeps_velocity_check_after_rebase():
     assert "velocity" in outcome.reason.lower() or "limit" in outcome.reason.lower()
 
 
-def test_sink_allows_monotonic_recovery_when_rebased_outside_soft_limit():
-    """Inward recovery is strictly opt-in (`allow_inward_recovery=False` by default).
-    Default ControlSink rejects any value outside `[lower, upper]` even when moving inward;
-    when opted in (`allow_inward_recovery=True`), commands moving strictly inward walk
-    smoothly back into `[lower, upper]` while commands moving further out still reject."""
+def test_burst_sink_stats_surfaces_effective_velocity_ceiling_and_strict_hard_limits():
+    """`ControlSink.stats()` exposes `effective_velocity_ceiling_factor` when
+    `burst_velocity_window=True`, and hard-limit rejection remains strictly unchanged
+    for every value outside `[lower, upper]`."""
     clock = FakeClock()
     applied = []
     raw = descriptor_dict()
@@ -1531,42 +1530,16 @@ def test_sink_allows_monotonic_recovery_when_rebased_outside_soft_limit():
     raw["limits"]["max_delta_per_step"] = [0.02, 0.05]
     raw["limits"]["max_velocity"] = [0.6, 1.0]
 
-    # 1. Default (allow_inward_recovery=False): strictly rejects even inward steps
-    strict_sink = ControlSink(
-        parse_descriptor(raw),
-        lambda v, m: applied.append(v),
-        clock=clock,
-        wall_clock=clock,
-    )
-    strict_sink.rebase([-0.098, 0.0])
-    clock.advance(40)
-    assert strict_sink.submit(message(clock, [0.10, 0.0], seq=1)).verdict is Verdict.REJECTED
-    assert "allow_inward_recovery" not in strict_sink.stats()
-
-    # 2. Opt-in (allow_inward_recovery=True): rejects outward, permits monotonic inward recovery
     sink = ControlSink(
         parse_descriptor(raw),
         lambda v, m: applied.append(v),
         clock=clock,
         wall_clock=clock,
         burst_velocity_window=True,
-        allow_inward_recovery=True,
     )
-    assert sink.stats()["allow_inward_recovery"] is True
     assert sink.stats()["effective_velocity_ceiling_factor"] == pytest.approx(1.3)
-
-    # Rebase onto -0.098 rad (-5.6 deg), outside lower=-0.035 rad (-2.0 deg)
     sink.rebase([-0.098, 0.0])
-
-    # Moving FURTHER out of bounds -> MUST reject
-    bad = sink.submit(message(clock, [-0.11, 0.0], seq=1))
-    assert bad.verdict is Verdict.REJECTED
-
-    # Moving strictly INWARD toward +0.10 rad -> walks smoothly back into [-0.035, 2.6]
-    for seq in range(2, 10):
-        clock.advance(40)
-        out = sink.submit(message(clock, [0.10, 0.0], seq=seq))
-        assert out.verdict in (Verdict.APPLIED, Verdict.CLAMPED), (seq, out)
-    assert applied[-1][0] >= -0.035
+    clock.advance(40)
+    assert sink.submit(message(clock, [-0.08, 0.0], seq=1)).verdict is Verdict.REJECTED
 
 

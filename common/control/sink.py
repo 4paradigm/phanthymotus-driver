@@ -211,7 +211,6 @@ class ControlSink:
         require_live_lease: bool = False,
         burst_velocity_window: bool = False,
         burst_jitter_slack_ticks: float = _BURST_JITTER_SLACK_TICKS,
-        allow_inward_recovery: bool = False,
     ):
         self.descriptor: Descriptor = (
             descriptor if isinstance(descriptor, Descriptor) else parse_descriptor(descriptor)
@@ -258,7 +257,6 @@ class ControlSink:
         self._require_live_lease = require_live_lease
         self._burst_velocity_window = bool(burst_velocity_window)
         self._burst_jitter_slack_ticks = float(burst_jitter_slack_ticks)
-        self._allow_inward_recovery = bool(allow_inward_recovery)
 
         # Last command actually applied — the baseline for step clamping and
         # for the velocity check. `_apply_history` keeps recent `(now_ms, values)`
@@ -543,8 +541,6 @@ class ControlSink:
             out["effective_velocity_ceiling_factor"] = round(
                 1.0 + self._burst_jitter_slack_ticks / _BURST_WINDOW_TICKS, 3
             )
-        if self._allow_inward_recovery:
-            out["allow_inward_recovery"] = True
         return out
 
     # ── chain ────────────────────────────────────────────────────────────────
@@ -781,23 +777,11 @@ class ControlSink:
                 continue
             lo, hi = self.descriptor.lower[i], self.descriptor.upper[i]
             if value < lo or value > hi:
-                # Opt-in monotonic inward recovery (default False): when a driver
-                # intentionally tightens streaming soft limits relative to another
-                # card's resting pose (e.g. `weigh` leaving a joint outside a tighter
-                # streaming bound), allow steps that move strictly closer to `[lo, hi]`.
-                recovering = False
-                if self._allow_inward_recovery and self._last_values is not None:
-                    prev = self._last_values[i]
-                    if prev < lo and prev < value <= hi:
-                        recovering = True
-                    elif prev > hi and lo <= value < prev:
-                        recovering = True
-                if not recovering:
-                    return Outcome(
-                        Verdict.REJECTED,
-                        f"{self.descriptor.joint_names[i]} at {value} outside "
-                        f"[{lo}, {hi}]",
-                    )
+                return Outcome(
+                    Verdict.REJECTED,
+                    f"{self.descriptor.joint_names[i]} at {value} outside "
+                    f"[{lo}, {hi}]",
+                )
 
         max_velocity = self.descriptor.max_velocity
         if (
