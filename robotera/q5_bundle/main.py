@@ -18,10 +18,15 @@ from __future__ import annotations
 # writers cannot tear a Docker log record. Must run before anything prints.
 try:
     from common import logsafe
+    from common.vendor_runtime import marked_strings
     logsafe.install()
 except ImportError as _e:  # running outside the container image
     import sys as _sys
     _sys.stderr.write(f"[bundle] logsafe unavailable ({_e}); stdout unprotected\n")
+
+    def marked_strings(value):
+        """No common/ on the path: no card here can mark a reply."""
+        return []
 
 
 import importlib
@@ -122,6 +127,13 @@ class Q5Bundle:
                     return p.dispatch(action, call_args)
         return None
 
+    def action_response_sent(self, action_id):
+        """Return the action_id a reply carried, so a held completion may fire."""
+        for p in self._plugins:
+            hook = getattr(p, "response_sent", None)
+            if callable(hook):
+                hook(action_id)
+
 
 _bundle = None
 
@@ -215,7 +227,15 @@ def make_handler():
                     if result is None:
                         err(-32601, f"Unknown tool: {name}")
                     else:
-                        ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                        # A card may mark a string to say "tell me when this
+                        # reply is out": an admitted recording holds its ACP
+                        # completion until Agent Core has seen its action_id.
+                        marked = marked_strings(result)
+                        try:
+                            ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                        finally:
+                            for action_id in marked:
+                                _bundle.action_response_sent(action_id)
                 else:
                     err(-32601, f"Method not found: {method}")
             except Exception as e:

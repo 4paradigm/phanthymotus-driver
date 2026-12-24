@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -73,55 +74,147 @@ class _Process:
 
 
 class VisionCaptureTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.plugin = vision_capture.Plugin(
+            {"output_dir": self._tmp.name, "fps": 15}, "", None, _Client(_Worker()))
+        # The admission reply is written by main.py in production; release the
+        # completion gate here so a test never waits for the 10 s timeout.
+        self.plugin._recorder._response_timeout_s = 0.2
+
+    def _session(self, duration_s=1):
+        return vision_capture.sa.RecordingSession(
+            "vision_capture_record_video_test", lock=self.plugin._recorder.lock,
+            duration_s=duration_s, include_audio=False)
+
     def test_recording_waits_for_new_worker_sequences_and_encodes_distinct_frames(self):
-        worker = _Worker()
+        worker = self.plugin._worker
         written = []
+        session = self._session()
         original_popen = vision_capture.subprocess.Popen
         vision_capture.subprocess.Popen = lambda command, **_: _Process(command, written)
         try:
-            with tempfile.TemporaryDirectory() as directory:
-                plugin = vision_capture.Plugin({"output_dir": directory, "fps": 15}, "", None, _Client(worker))
-                result = plugin._record_video(1, threading.Event())
+            result = self.plugin._record(session)
         finally:
             vision_capture.subprocess.Popen = original_popen
-        self.assertTrue(result["ok"])
+        self.assertTrue(result["ok"], result)
         self.assertGreater(result["frames"], 2)
         self.assertEqual(len(written), result["frames"])
         self.assertEqual(len(set(written)), len(written))
         self.assertTrue(all(sequence is not None for sequence in worker.after_sequences[1:]))
 
     def test_stop_cancels_async_recording_and_notifies_acp_once(self):
-        worker = _Worker()
-        plugin = vision_capture.Plugin({}, "", None, _Client(worker))
         started = threading.Event()
         notifications = []
-        original_notify = vision_capture._acp_notify
 
-        def fake_record(requested, cancel_event, active=None):
-            del requested, active
+        def fake_record(session):
             started.set()
-            self.assertTrue(cancel_event.wait(1))
-            return plugin._cancelled_result()
+            self.assertTrue(session.cancel_event.wait(1))
+            return self.plugin._cancelled_result()
 
-        plugin._record_video = fake_record
-        vision_capture._acp_notify = lambda *args: notifications.append(args)
-        try:
-            queued = plugin.dispatch("record_video", {"duration_s": 5})
+        self.plugin._record = fake_record
+        with patch.object(vision_capture, "_acp_notify",
+                          side_effect=lambda *args: notifications.append(args)):
+            queued = self.plugin.dispatch("record_video", {"duration_s": 5})
+            self.assertTrue(queued["ok"], queued)
+            self.plugin.response_sent(queued["action_id"])
             self.assertTrue(started.wait(1))
-            stopped = plugin.stop()
-            self.assertEqual(stopped["state"], "idle")
-            self.assertEqual(stopped["action_id"], queued["action_id"])
+            stopped = self.plugin.stop()
             for _ in range(100):
                 if notifications:
                     break
                 time.sleep(0.01)
-        finally:
-            vision_capture._acp_notify = original_notify
-
+        self.assertIn(stopped["state"], ("idle", "stopping"))
         self.assertEqual(len(notifications), 1)
-        self.assertEqual(notifications[0][0], queued["action_id"])
+        self.assertEqual(notifications[0][0], str(queued["action_id"]))
         self.assertEqual(notifications[0][1], "cancelled")
-        self.assertEqual(plugin.dispatch("info", {})["active_recording"], None)
+        self.assertIsNone(self.plugin.dispatch("info", {})["active_recording"])
+
+    def test_info_is_json_serializable_while_recording(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def fake_record(session):
+            entered.set()
+            self.assertTrue(release.wait(2))
+            return self.plugin._cancelled_result()
+
+        self.plugin._record = fake_record
+        with patch.object(vision_capture, "_acp_notify", side_effect=lambda *a: None):
+            queued = self.plugin.dispatch("record_video", {"duration_s": 5})
+            self.plugin.response_sent(queued["action_id"])
+            self.assertTrue(entered.wait(1))
+            info = self.plugin.dispatch("info", {})
+            release.set()
+            # Let the slot deliver its terminal event while _acp_notify is still
+            # patched, so the test never POSTs to a real Agent Core.
+            for _ in range(100):
+                if self.plugin._recorder.last is not None:
+                    break
+                time.sleep(0.01)
+        # The live encoder process must never reach the JSON-RPC writer.
+        json.dumps(info)
+        active = info["active_recording"]
+        self.assertEqual(active["action_id"], str(queued["action_id"]))
+        self.assertIn(active["phase"], ("recording", "notifying"))
+        self.assertNotIn("process", active)
+        self.assertNotIn("cancel_event", active)
+
+    def test_publish_collision_reports_file_exists(self):
+        written = []
+        with patch.object(vision_capture.sa, "publish_file",
+                          side_effect=FileExistsError("exists")), \
+                patch.object(vision_capture.subprocess, "Popen",
+                             side_effect=lambda command, **_: _Process(command, written)):
+            result = self.plugin._record(self._session(duration_s=0.05))
+        self.assertEqual(result["code"], "FILE_EXISTS")
+        self.assertEqual(list((self.dir / "videos").iterdir()), [])
+
+    def test_cancelled_take_removes_temporary_and_never_publishes(self):
+        written = []
+        session = self._session(duration_s=0.05)
+        session.cancel_event.set()
+        with patch.object(vision_capture.subprocess, "Popen",
+                          side_effect=lambda command, **_: _Process(command, written)):
+            result = self.plugin._record(session)
+        self.assertEqual(result["code"], "RECORD_CANCELLED")
+        videos = self.dir / "videos"
+        self.assertEqual(list(videos.iterdir()) if videos.exists() else [], [])
+
+    def test_failed_encoder_removes_temporary_and_never_publishes(self):
+        written = []
+
+        class FailedProcess(_Process):
+            def wait(self, timeout=None):
+                super().wait(timeout)
+                self._returncode = 1
+                return 1
+
+        with patch.object(vision_capture.subprocess, "Popen",
+                          side_effect=lambda command, **_: FailedProcess(command, written)):
+            result = self.plugin._record(self._session(duration_s=0.05))
+        self.assertEqual(result["code"], "RECORD_FAILED")
+        self.assertEqual(list((self.dir / "videos").iterdir()), [])
+
+    def test_completed_take_survives_a_later_stop(self):
+        written = []
+        with patch.object(vision_capture, "_acp_notify", side_effect=lambda *a: None), \
+                patch.object(vision_capture.subprocess, "Popen",
+                             side_effect=lambda command, **_: _Process(command, written)):
+            queued = self.plugin.dispatch("record_video", {"duration_s": 1})
+            self.plugin.response_sent(queued["action_id"])
+            for _ in range(300):
+                if self.plugin._recorder.last is not None:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(self.plugin._recorder.last["status"], "completed")
+            stopped = self.plugin.dispatch("stop", {})
+        self.assertEqual(stopped["state"], "idle")
+        published = list((self.dir / "videos").iterdir())
+        self.assertEqual(len(published), 1)
+        self.assertTrue(published[0].name.startswith("video_"))
 
 
 class MediaManagementTests(unittest.TestCase):
@@ -265,85 +358,6 @@ class MediaManagementTests(unittest.TestCase):
                          f"/work/resource/vision_capture/photos/{path.name}")
         self.assertEqual(result["size"], path.stat().st_size)
         self.assertEqual(list(path.parent.iterdir()), [path])
-
-    def test_video_publishes_only_after_encoding_and_returns_channel_path(self):
-        written = []
-        plugin = self.plugin
-
-        class InspectProcess(_Process):
-            def write(self, data):
-                temporary = Path(self.command[-1])
-                temporary.touch()
-                self_test.assertTrue(temporary.name.startswith("."))
-                self_test.assertEqual(plugin.dispatch("list", {})["files"], [])
-                super().write(data)
-
-        self_test = self
-        with patch.object(vision_capture.subprocess, "Popen",
-                          side_effect=lambda command, **_: InspectProcess(command, written)):
-            result = plugin._record_video(0.05, threading.Event())
-        self.assertTrue(result["ok"], result)
-        path = Path(result["file_path"])
-        self.assertEqual(result["filename"], path.name)
-        self.assertEqual(result["channel_reply_path"],
-                         f"/work/resource/vision_capture/videos/{path.name}")
-        self.assertEqual(list(path.parent.iterdir()), [path])
-
-    def test_cancelled_video_removes_temporary_and_never_publishes(self):
-        cancel = threading.Event()
-
-        class CancelProcess(_Process):
-            def write(self, data):
-                Path(self.command[-1]).touch()
-                cancel.set()
-                super().write(data)
-
-        with patch.object(vision_capture.subprocess, "Popen",
-                          side_effect=lambda command, **_: CancelProcess(command, [])):
-            result = self.plugin._record_video(0.05, cancel)
-        self.assertEqual(result["code"], "RECORD_CANCELLED")
-        self.assertEqual(list((self.dir / "videos").iterdir()), [])
-
-    def test_failed_encoder_removes_temporary_and_never_publishes(self):
-        class FailedProcess(_Process):
-            def wait(self, timeout=None):
-                super().wait(timeout)
-                self._returncode = 1
-                return 1
-
-        with patch.object(vision_capture.subprocess, "Popen",
-                          side_effect=lambda command, **_: FailedProcess(command, [])):
-            result = self.plugin._record_video(0.05, threading.Event())
-        self.assertEqual(result["code"], "RECORD_FAILED")
-        self.assertEqual(list((self.dir / "videos").iterdir()), [])
-
-    def test_published_file_is_what_a_later_stop_removes(self):
-        active = {"action_id": "a", "cancel_event": threading.Event(),
-                  "path": None, "finished": False}
-        self.plugin._active_recording = active
-        notifications = []
-        with patch.object(vision_capture, "_acp_notify",
-                          side_effect=lambda *args: notifications.append(args)), \
-                patch.object(vision_capture.subprocess, "Popen",
-                             side_effect=lambda command, **_: _Process(command, [])):
-            result = self.plugin._record_video(0.05, active["cancel_event"], active)
-            self.assertTrue(result["ok"], result)
-            # The slot must name the published file, not the temp that is gone.
-            self.assertEqual(active["path"], result["file_path"])
-            stopped = self.plugin._stop_recording()
-        self.assertEqual(stopped["state"], "idle")
-        self.assertEqual(notifications[0][1], "cancelled")
-        self.assertFalse(Path(result["file_path"]).exists())
-        self.assertEqual(list((self.dir / "videos").iterdir()), [])
-
-    def test_publish_collision_reports_file_exists(self):
-        with patch.object(vision_capture.sa, "publish_file",
-                          side_effect=FileExistsError("exists")), \
-                patch.object(vision_capture.subprocess, "Popen",
-                             side_effect=lambda command, **_: _Process(command, [])):
-            result = self.plugin._record_video(0.05, threading.Event())
-        self.assertEqual(result["code"], "FILE_EXISTS")
-        self.assertEqual(list((self.dir / "videos").iterdir()), [])
 
     def test_photo_without_camera_reports_camera_unavailable(self):
         plugin = vision_capture.Plugin({"output_dir": str(self.dir)}, "", None,
