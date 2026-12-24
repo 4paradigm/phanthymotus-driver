@@ -3,7 +3,6 @@
 import asyncio
 from concurrent.futures import TimeoutError as ResponseTimeout
 from functools import partial
-import math
 import os
 import threading
 import time
@@ -11,10 +10,11 @@ import time
 from common.logsafe import scrub
 from common.vendor_runtime import action_schema, tool
 from .arm_teach import AcceptedTeachAction, core_tls_context, notify_core
-from .feedback import GROUPS, parse_state, validate_url
-from .joint_controller import (ESTOP, FEEDBACK_TIMEOUT_S, JOINT, LEASE_HEARTBEAT_S,
-                               PLAN, SYSTEM, TOPICS, InexRejected, InexSession)
-from .joint_move import LeaseReleaseUnconfirmed, RESPONSE_WAIT_S, STATIONARY_SPEED_DEG_S, finite
+from .feedback import GROUPS, validate_url
+from .joint_controller import (FEEDBACK_TIMEOUT_S, IDLE_PLANNER_STATES, JOINT, LEASE_HEARTBEAT_S,
+                               MOVING_PLANNER_STATES, PLAN, SYSTEM, TOPICS, InexRejected, InexSession,
+                               global_activity, joint_values_deg, motion_state, planner_state, stationary)
+from .joint_move import LeaseReleaseUnconfirmed, RESPONSE_WAIT_S, finite
 
 
 ANGLES = ("yaw", "pitch")
@@ -79,19 +79,19 @@ class HeadPositionSession(InexSession):
             raise RuntimeError("iNex 软限位与原厂模型没有有效交集")
         return bounds
 
-    def planner_moving(self, *, head_only=False):
+    def planner_feedback(self, groups):
         plan = self.messages[PLAN][1]
-        active = plan.get("global_active")
-        groups = ("head",) if head_only else ("body", "left_arm", "right_arm", "head")
-        planner = [plan[group].get("planner_state") if isinstance(plan[group], dict) else None
-                   for group in groups if group in plan]
-        if (type(active) is not int or active not in (0, 1)
-                or any(type(value) is not int or value not in (0, 1, 2, 3) for value in planner)):
+        # PTP feedback can omit idle partitions, unlike selected-part waypoint feedback.
+        try:
+            active = global_activity(plan)
+            states = tuple(planner_state(plan, group) for group in groups if group in plan)
+        except RuntimeError as exc:
+            raise RuntimeError("iNex 规划器故障或状态未知") from exc
+        if active not in (0, 1) or any(
+            state not in IDLE_PLANNER_STATES + MOVING_PLANNER_STATES for state in states
+        ):
             raise RuntimeError("iNex 规划器故障或状态未知")
-        # With no head planner, a zero-speed sample alone cannot rule out a queued head move.
-        if head_only and planner:
-            return planner[0] in (1, 2)
-        return bool(active or any(value in (1, 2) for value in planner))
+        return active, states
 
     def is_moving(self):
         self.require_lease()
@@ -99,27 +99,29 @@ class HeadPositionSession(InexSession):
         if any(topic not in self.messages or now - self.messages[topic][0] > FEEDBACK_TIMEOUT_S
                for topic in TOPICS):
             raise TimeoutError("iNex 头部反馈缺失或过期")
-        system, estop = (self.messages[topic][1] for topic in (SYSTEM, ESTOP))
-        emergency = estop.get("estop_active")
-        if emergency is not False and not (type(emergency) is int and emergency == 0):
+        system, powered, emergency = self.controller_status()
+        if emergency:
             raise RuntimeError("iNex 急停已触发或状态未知")
-        power, profile, state = (system.get(key) for key in ("powered_mask", "profile", "state"))
-        if (type(power) is not int or power < 0 or not power & (1 << self.power_bit)
-                or type(profile) is not int or profile != 1
-                or type(state) is not int or state not in (1, 2)):
+        active, states = self.planner_feedback(("body", "left_arm", "right_arm", "head"))
+        state = motion_state(system, powered, emergency, states, active)
+        # The HMI PTP command requires joint position profile (1).
+        profile = self.messages[SYSTEM][1].get("profile")
+        if state == "fault" or type(profile) is not int or profile != 1:
             raise RuntimeError("请在 iNex HMI 确认头部已上电、控制器就绪且处于关节位置模式")
-        return self.planner_moving() or state == 2
+        return state == "running"
 
     def positions(self):
-        joints = parse_state({"method": JOINT, "params": self.messages[JOINT][1]})
-        angles = {joint["name"]: math.degrees(joint["q"]) for joint in joints}
-        positions = {("body" if group == "waist" else group): [angles[name] for name in names]
-                     for group, names in GROUPS.items()}
-        speeds = [joint.get("dq") for joint in joints if joint["name"] in GROUPS["head"]]
-        if (not all(finite(angle) for values in positions.values() for angle in values)
-                or not all(map(finite, speeds))):
-            raise RuntimeError("iNex 头部位置或速度反馈无效")
-        return positions, max(abs(math.degrees(speed)) for speed in speeds)
+        joints = self.messages[JOINT][1]
+        angles, speeds = self.joint_feedback(joints)
+        positions = {self.group: list(angles)}
+        # PTP carries the other partitions' current positions along with the head target.
+        for group in GROUPS:
+            if group == self.group:
+                continue
+            if joints["vel"].get(group) is not None:
+                joint_values_deg(joints, "vel", group)
+            positions["body" if group == "waist" else group] = list(joint_values_deg(joints, "pos", group))
+        return positions, speeds
 
     @staticmethod
     def check_cancel(cancel):
@@ -134,8 +136,8 @@ class HeadPositionSession(InexSession):
         self.check_cancel(cancel)
         if self.is_moving():
             raise RuntimeError("iNex 规划器正在运行")
-        positions, speed = self.positions()
-        if speed > STATIONARY_SPEED_DEG_S:
+        positions, speeds = self.positions()
+        if not stationary(speeds):
             raise RuntimeError("请等待头部停稳")
         actual = positions["head"]
         if any(not low - ANGLE_TOLERANCE <= angle <= high + ANGLE_TOLERANCE
@@ -171,9 +173,9 @@ class HeadPositionSession(InexSession):
                 next_heartbeat = time.monotonic() + LEASE_HEARTBEAT_S
             moving = self.is_moving()
             if not moving and all(self.messages[topic][0] > submitted_at for topic in TOPICS):
-                latest, speed = self.positions()
+                latest, speeds = self.positions()
                 actual = latest["head"]
-                if speed <= STATIONARY_SPEED_DEG_S and all(
+                if stationary(speeds) and all(
                     abs(a - b) <= ANGLE_TOLERANCE for a, b in zip(actual, target)
                 ):
                     self.submitted = False
@@ -188,17 +190,18 @@ class HeadPositionSession(InexSession):
         deadline = time.monotonic() + STOP_CONFIRM_TIMEOUT
         while time.monotonic() < deadline:
             await self.wait_feedback(topics=(PLAN, JOINT), deadline=deadline)
-            if not self.planner_moving(head_only=True):
+            active, states = self.planner_feedback((self.plan_group,))
+            # Without a head planner, require global idle before confirming standstill.
+            idle = states[0] in IDLE_PLANNER_STATES if states else active == 0
+            if idle:
                 _, speeds = self.joint_feedback(self.messages[JOINT][1])
-                if max(map(abs, speeds)) <= STATIONARY_SPEED_DEG_S:
+                if stationary(speeds):
                     return
         raise TimeoutError("iNex 未确认头部已停稳")
 
     async def drop_hold(self):
-        reply = await self.rpc("session/heartbeat", {"hold": False})
-        if reply.get("mine") is False:
-            self.owned = False
-        if self.owned and reply.get("ok") is False:
+        accepted = await self.send_heartbeat(hold=False)
+        if self.owned and not accepted:
             raise RuntimeError("iNex 未确认停止保持心跳")
 
     async def release(self):
@@ -237,7 +240,7 @@ class HeliosHeadPosition:
     PREFIX = "head"
 
     def __init__(self, state_url, *, motion_gate, motion_enabled=True, completion=None):
-        self.url = validate_url(state_url)
+        self.url = validate_url(state_url) if motion_enabled else None
         self.motion_gate = motion_gate
         self.motion_enabled = motion_enabled
         self.completion = completion
@@ -317,9 +320,9 @@ class HeliosHeadPosition:
         if not self.motion_enabled:
             return {"state": "unavailable", "error": "HELIOS_JOINT_MOVE_ENABLED=0"}
         if args.get("confirm_motion") is not True:
-            return {"error": "请传入 confirm_motion=true 确认本次头部运动"}
+            raise ValueError("请传入 confirm_motion=true 确认本次头部运动")
+        target = target_angles(action, args)
         try:
-            target = target_angles(action, args)
             completion = self.completion
             if completion is None:
                 endpoint = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")

@@ -21,7 +21,7 @@ STATE_URL = "ws://127.0.0.1:8888/ws"
 
 
 class InexSocket:
-    def __init__(self, *, mine=True, limit=90, estop=0, powered_mask=8,
+    def __init__(self, *, mine=True, limit=90, estop=0, powered_mask=8, profile=1,
                  bad_joint=None, reject_start=False, cancel=None, head_speed_deg_s=0,
                  lose_lease=None, notify_takeover=True, reject_drop_hold=False, halt_reply=None,
                  halt_stops=True, release_delay=0, planner=None, after_halt_plan=None,
@@ -30,7 +30,7 @@ class InexSocket:
         self.commands = []
         self.positions = {name: [0.0] * len(joints) for name, joints in GROUPS.items()}
         self.mine, self.limit, self.estop = mine, limit, estop
-        self.powered_mask, self.bad_joint = powered_mask, bad_joint
+        self.powered_mask, self.profile, self.bad_joint = powered_mask, profile, bad_joint
         self.reject_start, self.cancel = reject_start, cancel
         self.head_speed_deg_s = head_speed_deg_s
         self.lose_lease = lose_lease
@@ -123,13 +123,16 @@ class InexSocket:
                 positions["left_arm"][0] = self.bad_joint
             velocities = {group: [0.0] * len(values) for group, values in positions.items()}
             velocities["head"][0] = math.radians(self.head_speed_deg_s)
+            system = {"powered_mask": self.powered_mask, "state": 1}
+            if self.profile is not None:
+                system["profile"] = self.profile
             self.frames.extend(
                 {"method": topic, "params": values}
                 for topic, values in (
-                    (head_position.SYSTEM, {"powered_mask": self.powered_mask, "profile": 1, "state": 1}),
-                    (head_position.PLAN, {"global_active": self.active, **self.planner}),
-                    (head_position.ESTOP, {"estop_active": self.estop}),
-                    (head_position.JOINT, {"pos": positions, "vel": velocities}),
+                    (joint_controller.SYSTEM, system),
+                    (joint_controller.PLAN, {"global_active": self.active, **self.planner}),
+                    (joint_controller.ESTOP, {"estop_active": self.estop}),
+                    (joint_controller.JOINT, {"pos": positions, "vel": velocities}),
                 )
             )
         frame = self.frames.popleft()
@@ -198,7 +201,10 @@ def test_head_ptp_uses_degrees_and_preserves_other_group_positions():
 
 @pytest.mark.parametrize(("options", "error"), [
     ({"mine": False}, "control is already owned"), ({"limit": 10}, "超出 iNex"),
-    ({"estop": 1}, "急停"), ({"powered_mask": 0}, "头部已上电"), ({"bad_joint": True}, "nonnumeric"),
+    ({"estop": 1}, "急停"), ({"estop": True}, "急停"), ({"powered_mask": 0}, "头部已上电"),
+    ({"powered_mask": -1}, "头部已上电"), ({"bad_joint": True}, "invalid iNex 7-axis data"),
+    ({"profile": None}, "关节位置模式"), ({"profile": 2}, "关节位置模式"),
+    ({"profile": True}, "关节位置模式"),
     ({"head_speed_deg_s": 0.2}, "等待头部停稳"),
     ({"planner": {"left_arm": {"planner_state": 2}}}, "规划器正在运行"),
     ({"planner": {"right_arm": None}}, "规划器故障或状态未知"),
@@ -216,9 +222,9 @@ def test_preflight_failures_never_submit_motion(options, error):
     assert ("session/release" in commands) == options.get("mine", True)
 
 
-@pytest.mark.parametrize("planner", [{}, {"head": {"planner_state": 0}}])
-def test_move_accepts_omitted_idle_planners(planner):
-    assert asyncio.run(run_session(InexSocket(planner=planner), (15, 0))) == pytest.approx((15, 0))
+@pytest.mark.parametrize(("planner", "estop"), [({}, 0), ({"head": {"planner_state": 0}}, False)])
+def test_move_accepts_omitted_idle_planners(planner, estop):
+    assert asyncio.run(run_session(InexSocket(planner=planner, estop=estop), (15, 0))) == pytest.approx((15, 0))
 
 
 def test_head_allows_the_same_feedback_age_as_the_arm(monkeypatch):
@@ -413,8 +419,12 @@ def test_card_dispatch_respects_confirmation_lifecycle_and_shared_gate(monkeypat
         assert f"{low}° 至 {high}°" in field["description"]
     assert set(schema["x-resource"]) == {"head", "arm", "waist", "leg"}
     bundle.start_all()
-    assert "error" in bundle.dispatch("head", {"action": "move_pos", "yaw": 8})
-    assert "error" in bundle.dispatch("head", {"action": "move_pos", "yaw": 8, "confirm_motion": False})
+    with pytest.raises(ValueError, match="confirm_motion=true"):
+        bundle.dispatch("head", {"action": "move_pos", "yaw": 8})
+    with pytest.raises(ValueError, match="confirm_motion=true"):
+        bundle.dispatch("head", {"action": "move_pos", "yaw": 8, "confirm_motion": False})
+    with pytest.raises(ValueError, match="pitch"):
+        bundle.dispatch("head", {"action": "move_pos", "pitch": 41, "confirm_motion": True})
     with gate:
         assert "error" in bundle.dispatch("head", {"action": "look_at", "confirm_motion": True})
     execute.assert_not_called()
@@ -477,7 +487,7 @@ def test_no_motion_if_mcp_admission_reply_is_not_written(monkeypatch):
 
 
 def test_disabled_motion_keeps_form_available_without_admitting_an_action(monkeypatch):
-    card = HeliosHeadPosition(STATE_URL, motion_gate=threading.Lock(), motion_enabled=False)
+    card = HeliosHeadPosition("", motion_gate=threading.Lock(), motion_enabled=False)
     assert "当前运动已禁用" in card.get_tool()["description"]
     tls_context = Mock(side_effect=AssertionError("disabled card must not prepare an ACP session"))
     monkeypatch.setattr(head_position, "core_tls_context", tls_context)

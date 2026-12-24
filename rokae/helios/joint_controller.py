@@ -50,6 +50,9 @@ INEX_SDK_DIR = Path("/opt/helios-inex-sdk")
 INEX_MACHINE_ID_FILE = Path("/opt/helios-inex-config/machine_id")
 SYSTEM, PLAN, ESTOP, JOINT = "robot/system_status", "plan/status", "safety/estop_status", "joint/state"
 TOPICS = (SYSTEM, PLAN, ESTOP, JOINT)
+IDLE_PLANNER_STATES = (0, 3)
+MOVING_PLANNER_STATES = (1, 2)
+FAULT_PLANNER_STATE = 4
 STATIONARY_SAMPLES = 3
 START_READY_TIMEOUT_S = 2.0
 LEASE_HEARTBEAT_S = 0.4
@@ -80,6 +83,40 @@ def _vector(values, axes=7):
     if not isinstance(values, list) or len(values) != axes or not all(map(finite, values)):
         raise RuntimeError(f"invalid iNex {axes}-axis data")
     return values
+
+
+def planner_state(plan, group):
+    selected = plan.get(group)
+    if not isinstance(selected, dict):
+        raise RuntimeError(f"missing {group} planner feedback")
+    return _integer(selected.get("planner_state"), "planner state")
+
+
+def global_activity(plan):
+    return _integer(plan.get("global_active"), "global activity")
+
+
+def motion_state(system, powered, emergency, planners, active):
+    if emergency or not powered or FAULT_PLANNER_STATE in planners or system not in (1, 2):
+        return "fault"
+    if active or system == 2 or any(state in MOVING_PLANNER_STATES for state in planners):
+        return "running"
+    if all(state in IDLE_PLANNER_STATES for state in planners):
+        return "idle"
+    raise RuntimeError("unknown iNex planner state")
+
+
+def joint_values_deg(joints, field, group):
+    data = joints.get(field)
+    values = data.get(group) if isinstance(data, dict) else None
+    angles = tuple(map(math.degrees, _vector(values, len(GROUPS[group]))))
+    if not all(map(finite, angles)):
+        raise RuntimeError(f"nonfinite iNex {field}.{group} feedback")
+    return angles
+
+
+def stationary(speeds_deg_s):
+    return max(map(abs, speeds_deg_s)) <= STATIONARY_SPEED_DEG_S
 
 
 def missing_motion_artifacts():
@@ -164,11 +201,15 @@ class InexSession:
             raise RuntimeError(message["error"])
         return message
 
-    async def renew_lease(self, **heartbeat_args):
+    async def send_heartbeat(self, **heartbeat_args):
         heartbeat = await self.rpc("session/heartbeat", heartbeat_args)
         if heartbeat.get("mine") is False:
             self.owned = False
-        if not self.owned or heartbeat.get("ok") is False:
+        return heartbeat.get("ok") is not False
+
+    async def renew_lease(self, **heartbeat_args):
+        accepted = await self.send_heartbeat(**heartbeat_args)
+        if not self.owned or not accepted:
             raise RuntimeError("cannot verify iNex control lease")
         await self._confirm_lease()
         self.lease_renewed_at = time.monotonic()
@@ -338,33 +379,31 @@ class InexSession:
             await self.receive(deadline)
 
     def joint_feedback(self, joints):
-        return tuple(tuple(map(math.degrees, _vector(joints.get(key, {}).get(self.group), self.axes)))
-                     for key in ("pos", "vel"))
+        return joint_values_deg(joints, "pos", self.group), joint_values_deg(joints, "vel", self.group)
+
+    def controller_status(self):
+        system = self.messages[SYSTEM][1]
+        powered_mask = _integer(system.get("powered_mask"), "powered mask")
+        estop = self.messages[ESTOP][1].get("estop_active")
+        # iNex encodes e-stop as an integer or JSON boolean.
+        emergency = int(estop) if type(estop) is bool else _integer(estop, "emergency stop")
+        powered = powered_mask >= 0 and bool(powered_mask & (1 << self.power_bit))
+        return _integer(system.get("state"), "system state"), powered, emergency
 
     async def sample(self, *, deadline=math.inf):
         await self.wait_feedback(deadline=deadline)
         stamp = min(self.messages[topic][0] for topic in TOPICS)
-        sys, plan, estop, joints = (self.messages[topic][1] for topic in TOPICS)
-        selected = plan.get(self.plan_group)
-        if not isinstance(selected, dict):
-            raise RuntimeError(f"missing {self.plan_group} planner feedback")
-        planner = _integer(selected.get("planner_state"), "planner state")
-        system = _integer(sys.get("state"), "system state")
-        active = _integer(plan.get("global_active"), "global activity")
-        powered = bool(_integer(sys.get("powered_mask"), "powered mask") & (1 << self.power_bit))
-        emergency = _integer(estop.get("estop_active"), "emergency stop")
+        sys, plan, joints = (self.messages[topic][1] for topic in (SYSTEM, PLAN, JOINT))
+        planner = planner_state(plan, self.plan_group)
+        active = global_activity(plan)
+        system, powered, emergency = self.controller_status()
         robot_mode = _integer(sys.get("robot_mode"), "robot mode") if self.side == "body" else None
         angles, speeds = self.joint_feedback(joints)
         self.snapshot = {"powered": powered, "system_state": system, "planner_state": planner,
                          "global_active": active, "estop": emergency, "robot_mode": robot_mode}
-        if emergency or not powered or planner == 4 or system not in (1, 2):
-            state = "fault"
-        elif planner in (1, 2) or active or system == 2:
-            state = "running"
-        elif planner in (0, 3):
-            state = "paused" if self.phase == "paused" else "idle"
-        else:
-            raise RuntimeError("unknown iNex planner state")
+        state = motion_state(system, powered, emergency, (planner,), active)
+        if state == "idle" and self.phase == "paused":
+            state = "paused"
         task = self.task if state != "idle" or self.observed_running else None
         reasons = []
         if emergency:
@@ -373,7 +412,7 @@ class InexSession:
             reasons.append(f"{self.group} is not powered (powered_mask={sys['powered_mask']})")
         if system != 1:
             reasons.append(f"system is not READY (state={system})")
-        if active or planner not in (0, 3):
+        if active or planner not in IDLE_PLANNER_STATES:
             reasons.append(f"planner is not idle (global_active={active}, {self.plan_group}.planner_state={planner})")
         if robot_mode is not None and robot_mode not in BODY_ROBOT_MODES:
             reasons.append(f"robot_mode={robot_mode} does not allow body motion; use WholeBody(3) or BodyOnly(4)")
@@ -432,12 +471,12 @@ class InexSession:
         plan = await self._native_command("query", ())
         planner = _integer(plan.get("planner_state"), "native planner state")
         active = _integer(plan.get("global_active"), "native global activity")
-        if planner == 4:
+        if planner == FAULT_PLANNER_STATE:
             raise RuntimeError(f"iNex native planner reported a fault for {self.group} ({plan['last_fault']})")
-        if planner in (1, 2) or active:
-            self.observed_running = self.observed_running or planner in (1, 2)
+        if planner in MOVING_PLANNER_STATES or active:
+            self.observed_running = self.observed_running or planner in MOVING_PLANNER_STATES
             return replace(sample, state="running", motion_id=self.task)
-        if planner not in (0, 3):
+        if planner not in IDLE_PLANNER_STATES:
             raise RuntimeError("unknown native iNex planner state")
 
         # Use joint feedback collected after the controller confirms idle.
@@ -555,7 +594,7 @@ class InexSession:
             deadline = time.monotonic() + 4
             while True:
                 sample = await self.sample()
-                if sample.state in ("idle", "fault") and max(map(abs, sample.velocities_deg_s)) <= STATIONARY_SPEED_DEG_S:
+                if sample.state in ("idle", "fault") and stationary(sample.velocities_deg_s):
                     break
                 if time.monotonic() >= deadline:
                     raise TimeoutError("iNex halt did not reach standstill before cancel")
