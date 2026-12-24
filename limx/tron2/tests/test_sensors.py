@@ -550,14 +550,15 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         arm = next(t for t in tools if t['name'] == 'arm_control')
         self.assertEqual(arm['type'], 'actuator')
         props = arm['inputSchema']['properties']
-        self.assertEqual(props['action']['enum'], ['move', 'reset'])
+        self.assertEqual(props['action']['enum'], ['move', 'raise_to_workbench', 'reset'])
         self.assertEqual(props['joint']['minItems'], 14)
         self.assertEqual(props['joint']['maxItems'], 14)
         self.assertEqual(props['joint']['type'], ['array', 'string'])
         self.assertEqual(props['joint']['maxLength'], 4096)
+        self.assertEqual(arm['inputSchema']['x-action-params']['raise_to_workbench']['params'], ['time'])
         self.assertEqual(arm['inputSchema']['x-action-params']['reset']['params'], [])
         self.assertNotIn('pose_name', props)
-        self.assertEqual(set(arm['inputSchema']['x-action-params']), {'move', 'reset'})
+        self.assertEqual(set(arm['inputSchema']['x-action-params']), {'move', 'raise_to_workbench', 'reset'})
 
     async def test_removed_cards_are_not_discovered_or_callable(self):
         self.adapter.enabled.append('arm_control')
@@ -713,8 +714,15 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.adapter.reset.path = path
         self.adapter.reader.info['sw_version'] = 'TEST_FW'
 
-    async def test_reset_missing_pose_does_not_block_start_but_execute_rejects(self):
+    async def test_reset_missing_pose_uses_dach_builtin_fallback_and_still_rejects_corrupt_or_non_dach(self):
+        # arm_control.reset now supports a built-in DACH natural-hanging fallback
+        # ONLY when home.json is absent on an identified DACH (upper_limb) robot;
+        # corrupt/invalid files and non-DACH robots still strictly reject.
+        from reset import DEFAULT_NATURAL_HOME_Q
         self.adapter.enabled.append('arm_control')
+        reader = self.adapter.reader
+        reader.ws = types.SimpleNamespace(closed=False)
+        reader.send_movej = AsyncMock(return_value={'status': 'accepted', 'motion_sent': True})
         with tempfile.TemporaryDirectory() as temp:
             self.adapter.reset.path = Path(temp)/'missing.json'
             error, result = await self.call('arm_control', action='start')
@@ -723,6 +731,22 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
             error, result = await self.call('arm_control', action='info')
             self.assertFalse(error)
             self.assertFalse(result['home']['configured'])
+            self.assertTrue(result['home']['fallback_available'])
+            self.assertEqual(result['home']['home_source'], 'builtin_dach_default')
+            error, result = await self.call('arm_control', action='reset')
+            self.assertFalse(error)
+            self.assertEqual(result['home_source'], 'builtin_dach_default')
+            self.assertNotIn('pose_sha256', result)
+            await self.adapter.motion.task
+            self.assertEqual(reader.send_movej.await_args.args[0], list(DEFAULT_NATURAL_HOME_Q))
+            # Corrupt home.json must never fall back.
+            corrupt = Path(temp)/'corrupt.json'
+            corrupt.write_text('{not-json')
+            self.adapter.reset.path = corrupt
+            error, result = await self.call('arm_control', action='info')
+            self.assertFalse(error)
+            self.assertFalse(result['home']['configured'])
+            self.assertFalse(result['home']['fallback_available'])
             error, result = await self.call('arm_control', action='reset')
             self.assertTrue(error)
             self.assertFalse(result['motion_sent'])
@@ -853,12 +877,13 @@ class PackagingTests(unittest.TestCase):
         from device import VERSION
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for name in ('main.py','device.py','vendor.py','arm_servo.py','stand.py','sit_down.py','walk.py','state.py','reset.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','ros2.py','config.yaml'):
+            for name in ('main.py','device.py','audio.py','vendor.py','arm_servo.py','stand.py','sit_down.py','walk.py','state.py','reset.py','workbench.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','vision_capture.py','depth_camera.py','ros2.py','config.yaml'):
                 shutil.copyfile(DRIVER/name, root/name)
             shutil.copytree(DRIVER/'resource', root/'resource')
             shutil.copytree(DRIVER/'head_follow', root/'head_follow')
+            shutil.copytree(DRIVER/'pick_place', root/'pick_place')
             shutil.copytree(DRIVER.parents[1]/'common', root/'common')
-            script = ('from pathlib import Path; import main, device, vendor, state, ros2, common, skeleton; '
+            script = ('from pathlib import Path; import main, device, audio, vendor, state, workbench, ros2, common, skeleton, vision_capture, PIL.Image, depth_camera, pick_place.press; '
                 'assert "<robot" in skeleton.model()["urdf"]; '
                 'assert device.VERSION == '+repr(VERSION)+'; assert Path(common.__file__).parent.resolve() == Path('+
                 repr(str(root/'common'))+').resolve()')
@@ -866,14 +891,19 @@ class PackagingTests(unittest.TestCase):
                 env={**os.environ,'PYTHONPATH':temp}, text=True, capture_output=True, timeout=8)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_wire_commands_are_limited_to_joint_head_and_gripper_protocols(self):
+    def test_wire_commands_are_limited_to_expected_vendor_protocols(self):
         source = ast.parse((DRIVER/'vendor.py').read_text())
         calls = [n for n in ast.walk(source) if isinstance(n,ast.Call)
                  and isinstance(n.func,ast.Attribute) and n.func.attr == 'send_json']
-        self.assertEqual(len(calls),6)
+        self.assertEqual(len(calls),8)
         payloads = [{k.value:v for k,v in zip(c.args[0].keys,c.args[0].values)} for c in calls]
         literal = [p for p in payloads if isinstance(p['title'], ast.Constant)]
-        self.assertEqual({p['title'].value for p in literal}, {'request_get_joint_state', 'request_movej', 'request_moveh', 'request_servoj'})
+        self.assertEqual({p['title'].value for p in literal}, {'request_enable_imu', 'request_get_joint_state', 'request_movej', 'request_moveh', 'request_servoj'})
+        self.assertEqual([p['title'].id for p in payloads if isinstance(p['title'], ast.Name)], ['title', 'title'])
+        move_pose = next(n for n in ast.walk(source) if isinstance(n, ast.AsyncFunctionDef) and n.name == '_move_pose_request')
+        self.assertEqual({n.value for n in ast.walk(move_pose) if isinstance(n, ast.Constant)
+                          and isinstance(n.value, str) and n.value.startswith('request_') and n.value != 'request_'},
+                         {'request_get_move_pose', 'request_movep'})
         query = next(p for p in literal if p['title'].value == 'request_get_joint_state')
         self.assertEqual(query['data'].keys, [])
         for filename in ('motion.py','control.py','record.py','teach.py'):
@@ -900,7 +930,7 @@ class PackagingTests(unittest.TestCase):
                 with patch.dict(os.environ,CONFIG_PATH=str(path)), self.assertRaisesRegex(ValueError, 'read-only sensor'): load()
                 path.write_text(yaml.safe_dump(config))
                 with patch.dict(os.environ,CONFIG_PATH=str(path)):
-                    self.assertEqual(set(load()['enabled_cards']),{'battery', 'joints', 'loco_leg', 'loco_servo_arm', 'arm_control', 'move_head', 'pose', 'gripper', 'camera', 'camera_left', 'camera_right', 'head_visual_follow'})
+                    self.assertEqual(set(load()['enabled_cards']),{'battery', 'joints', 'loco_leg', 'loco_servo_arm', 'arm_control', 'move_head', 'pose', 'gripper', 'camera', 'camera_left', 'camera_right', 'head_visual_follow', 'camera_left_depth', 'camera_right_depth', 'vision_capture', 'vision_pick_and_drop', 'press', 'ext_mic', 'speaker'})
 
     def test_camera_only_and_fixed_source_configuration(self):
         load = self.function('load_settings')
@@ -980,7 +1010,22 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('ROS_LOG_DIR=/tmp/ros-log', fragment['environment'])
         self.assertIn('ENV ROS_LOG_DIR=/tmp/ros-log', (DRIVER/'Dockerfile').read_text())
         self.assertNotIn('privileged',fragment)
-        self.assertFalse(any('/dev' in v or 'docker.sock' in v or 'runstate' in v for v in fragment['volumes']))
+        self.assertIs(fragment['read_only'], True)
+        self.assertEqual(fragment['cap_drop'], ['ALL'])
+        self.assertEqual(fragment['security_opt'], ['no-new-privileges:true'])
+        self.assertEqual(fragment['device_cgroup_rules'], ['c 116:* rw'])
+        self.assertEqual([v for v in fragment['volumes'] if '/dev' in v], ['/dev:/dev:ro'])
+        self.assertFalse(any('docker.sock' in v or 'runstate' in v or 'pulse' in v for v in fragment['volumes']))
+
+    def test_audio_message_overlay_and_runtime(self):
+        image = (DRIVER/'Dockerfile').read_text()
+        self.assertIn('colcon build --packages-select audio_msgs', image)
+        self.assertIn('COPY --from=audio-msgs /audio_ws/install /audio_ws/install', image)
+        self.assertIn('alsa-utils', image)
+        self.assertIn('from audio_msgs.msg import AudioChunk', image)
+        self.assertEqual(image.count('source /audio_ws/install/setup.bash'), 2)
+        self.assertEqual((DRIVER/'audio_msgs/msg/AudioChunk.msg').read_text().splitlines(),
+                         ['std_msgs/Header header', 'string format', 'uint8[] data'])
 
 
 if __name__ == '__main__':

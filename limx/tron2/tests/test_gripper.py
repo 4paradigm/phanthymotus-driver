@@ -601,7 +601,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         try:
             tools=adapter.tools();schema=next(t for t in tools if t['name']=='gripper')['inputSchema']
             self.assertFalse({'gripper_left','gripper_right'} & {t['name'] for t in tools})
-            self.assertEqual(set(schema['properties']),set(valid))
+            self.assertEqual(set(schema['properties']),set(valid) | {'instance_id','_trace_id'})
             self.assertEqual(set(schema['required']),set(valid))
             self.assertEqual(schema['x-completion'],{'timeout':40})
             bad=[{**valid,k:v} for k,values in {

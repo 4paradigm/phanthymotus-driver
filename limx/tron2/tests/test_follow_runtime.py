@@ -70,6 +70,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         t=next(t for t in self.adapter.tools() if t['name']=='head_visual_follow');s=t['inputSchema']
         self.assertEqual(t['topic_in'][0]['topic'],VOP_TOPIC)
         self.assertEqual(t['topic_in'][0]['format'],'data/json')
+        self.assertEqual(set(s['properties']),{'action','non_follow_action','speed','input_topic',
+                                               'instance_id','_trace_id'})
         self.assertEqual([v for v in s['properties']['action']['enum'] if v not in {'start','stop','info','config'}],['follow','not_follow'])
         self.assertEqual(s['properties']['non_follow_action']['enum'],['pause','reset'])
         self.assertEqual(s['x-action-params']['not_follow']['params'],['non_follow_action'])
@@ -80,7 +82,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([v['title'] for v in s['properties']['speed']['oneOf']],['1\u00d7','0.5\u00d7','2\u00d7','4\u00d7'])
         self.assertEqual(s['x-completion'],{'background':True,'timeout':0,'silent_completion':True})
     async def test_info_is_authoritative_without_subscribing_or_arming(self):
-        r=await self.runtime.call({'action':'info'})
+        r=await self.adapter.execute_tool('head_visual_follow',
+            {'action':'info','instance_id':'follow-card','_trace_id':'trace'})
         self.assertEqual(r['topic_in'],[{'topic':VOP_TOPIC,'format':'data/json'}])
         self.assertFalse(r['active']);self.assertFalse(r['input_connected']);self.assertEqual(self.sent,[])
         self.assertNotIn('action_id',r)
@@ -291,7 +294,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 class PackagingTests(unittest.TestCase):
     def test_scope_does_not_add_dependencies_or_a_service(self):
         root=Path(__file__).resolve().parents[1]
-        self.assertEqual((root/'requirements.txt').read_bytes(),b'aiohttp>=3.10.11,<4\nPyYAML>=6.0.2,<7\n')
+        self.assertEqual((root/'requirements.txt').read_bytes(),b'aiohttp>=3.10.11,<4\nPyYAML>=6.0.2,<7\nnumpy>=1.21,<2\nPillow>=10,<13\n')
         self.assertIn('head_follow/servo.py',(root/'Dockerfile').read_text())
         self.assertFalse((root/'head_follow/Dockerfile').exists())
         self.assertFalse((root/'yolo_detect').exists())

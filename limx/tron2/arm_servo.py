@@ -111,6 +111,7 @@ class ArmServoPlugin:
         self.last_outcome = self.error = None
         self.max_output_gap = 0.
         self._pending_deadline = 0.
+        self._lifecycle = asyncio.Lock()
         self._mailbox_lock = threading.Lock()
         self._mailbox = None
         self._scheduled = False
@@ -149,6 +150,12 @@ class ArmServoPlugin:
             'physical_stop_verified': False, 'motion_sent': False}
 
     def _conflict(self, token=None):
+        pick = getattr(self.adapter, 'pick_place', None)
+        if pick is not None and (pick.active is not None or pick.closed):
+            raise ValueError('视觉抓放占用控制权，禁止流式输出')
+        press = getattr(self.adapter, 'press', None)
+        if press is not None and (press.active is not None or press.closed):
+            raise ValueError('视觉按压占用控制权，禁止流式输出')
         for owner in getattr(self.adapter, 'grippers', {}).values():
             if owner.active or owner.recovering or owner.pose_step or owner.waiting:
                 raise ValueError('夹爪动作正在占用控制权')
@@ -334,11 +341,17 @@ class ArmServoPlugin:
         action = args.get('action', 'info')
         if action == 'info':
             return self.info()
+        # Do not resume or replace a writer while pause/stop is still joining it.
+        async with self._lifecycle:
+            return await self._transition(action, args)
+
+    async def _transition(self, action, args):
         if action == 'config':
             if type(args.get('dry_run')) is not bool:
                 raise ValueError('dry_run必须为布尔值')
             if args['dry_run'] != self.dry_run:
-                await self.preempt()
+                if self.running:
+                    await self._transition('pause', {})
                 self.dry_run = args['dry_run']
             return self.info()
         if action == 'start':
