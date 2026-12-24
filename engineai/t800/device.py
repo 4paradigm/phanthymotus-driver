@@ -251,11 +251,8 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
-def _max_reasonable_odometry_speed(config: dict) -> float:
+def _max_reasonable_odometry_speed(max_vx: float, max_vy: float) -> float:
     """Return a shared upper bound for T800 planar odometry validation."""
-    control = config.get("control", {})
-    max_vx = abs(float(control.get("max_vx", 3.0)))
-    max_vy = abs(float(control.get("max_vy", 1.0)))
     return max(1.0, math.hypot(max_vx, max_vy) * 1.5)
 
 
@@ -1610,7 +1607,10 @@ class OdometerPlugin:
         self._visual_extent = max(
             2.0, min(float(plugin_config.get("trajectory_view_extent_m", 5.0)), 50.0)
         )
-        self._max_speed = _max_reasonable_odometry_speed(config)
+        control = config.get("control", {})
+        self._max_speed = _max_reasonable_odometry_speed(
+            float(control.get("max_vx", 3.0)), float(control.get("max_vy", 1.0))
+        )
 
         self._node = Node("t800_odometer", context=ros2.ctx_robot)
         self._pub_node = Node("t800_odometer_pub", context=ros2.ctx_core)
@@ -2685,6 +2685,7 @@ class LocomotionPlugin:
         self._release_error: str | None = None
         self._acp_notify = _t800_acp_notify
         self._navigation_owner = None
+        self._last_zero_ts = 0.
         self._interrupt_group: MotionInterruptGroup | None = None
 
     def get_tool(self) -> dict:
@@ -2830,6 +2831,11 @@ class LocomotionPlugin:
     def speed_limits(self) -> tuple[float, float, float]:
         """Return configured (max_vx, max_vy, max_vyaw) velocity limits."""
         return self._limits
+
+    def can_tag_pose(self, received_at: float) -> bool:
+        """A sample received before the last zero command can still be in motion."""
+        with self._lifecycle_lock:
+            return not self.motion_active() and received_at > self._last_zero_ts
 
     def _ownership_error_locked(self, owner) -> dict | None:
         if owner is self._navigation_owner:
@@ -3180,6 +3186,7 @@ class LocomotionPlugin:
     def _publish_zero(self) -> None:
         if self._publisher is not None:
             self._publish_payload({"vx": 0.0, "vy": 0.0, "vyaw": 0.0})
+            self._last_zero_ts = time.monotonic()
 
 
 _MOTION_MODE_TRANSITION_TARGETS = (
@@ -6910,12 +6917,19 @@ class _MappingDB:
             pass  # column already exists
         self._conn.commit()
 
-    def add_map(self, name: str, pcd_path: str, point_count: int) -> None:
-        self._conn.execute(
-            "INSERT OR REPLACE INTO maps (name, pcd_path, point_count) VALUES (?, ?, ?)",
-            (name, pcd_path, point_count),
-        )
-        self._conn.commit()
+    def add_map(self, name: str, pcd_path: str, point_count: int, pois=None) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO maps (name, pcd_path, point_count) VALUES (?, ?, ?)",
+                (name, pcd_path, point_count),
+            )
+            if pois is not None:
+                # An overwritten map has a new coordinate frame. Commit only its own tags.
+                self._conn.execute("DELETE FROM poi WHERE map_name = ?", (name,))
+                self._conn.executemany(
+                    "INSERT INTO poi (name, description, x, y, z, yaw, map_name) "
+                    "VALUES (:name, :description, :x, :y, :z, :yaw, :map_name)", pois,
+                )
 
     def get_map(self, name: str) -> dict | None:
         row = self._conn.execute("SELECT * FROM maps WHERE name = ?", (name,)).fetchone()
@@ -7042,6 +7056,8 @@ class ControlledSpatialPlugin:
         self._locomotion = locomotion
 
         self._map_save_dir = plugin_config.get("map_save_dir", "/opt/phanthy-motus/data/maps")
+        vx, vy, _ = locomotion.speed_limits() if locomotion is not None else (3., 1., 2.)
+        self._max_odom_speed = _max_reasonable_odometry_speed(vx, vy)
         db_path = plugin_config.get("db_path", "/opt/phanthy-motus/data/mapping.db")
         self._voxel_size = float(plugin_config.get("voxel_size", 0.05))
         self._max_points = int(plugin_config.get("max_points", 5_000_000))
@@ -7085,6 +7101,10 @@ class ControlledSpatialPlugin:
         self._db = _MappingDB(db_path)
 
         self._is_mapping = False
+        self._mapping_error = None
+        self._mapping_anchor = None
+        self._last_cloud_stamp = None
+        self._pending_tags = {}
         self._current_map: str | None = None
         self._active_map: str | None = None  # 当前活动地图（建图中或已加载）
         # None means an existing map has no verified link to this odometry session.
@@ -7135,12 +7155,12 @@ class ControlledSpatialPlugin:
         schema = action_schema(
             {
                 "start_mapping": (["map_name", "overwrite"], "开始建图，用遥控器或 loco 控制机器人行走。若同名地图已存在需 overwrite=true 才允许覆盖"),
-                "stop_mapping": ([], "停止建图，体素下采样后保存 .pcd 地图"),
-                "cancel_mapping": ([], "取消建图，丢弃已累积点云，不保存"),
-                "mapping_status": ([], "查询当前建图状态、实时位姿和已累积点数"),
+                "stop_mapping": ([], "停止建图，体素下采样后保存 .pcd 地图和本次标记"),
+                "cancel_mapping": ([], "取消建图，丢弃本次点云和标记"),
+                "mapping_status": ([], "查询建图状态、有效位姿、点数、缓存是否已满及里程计异常原因"),
                 "list_maps": ([], "列出所有已保存地图"),
                 "delete_map": (["map_name"], "删除指定地图及 .pcd 文件"),
-                "tag_place": (["name", "description"], "在当前位置打语义标记，关联到活动地图"),
+                "tag_place": (["name", "description"], "停稳后按最新里程计位姿打点，建图中的标记随地图一起保存"),
                 "untag_place": (["name"], "删除指定名称的位置标记"),
                 "list_tags": ([], "列出当前活动地图的所有标记，含相对机器人的距离和方位"),
                 "load_map": (["map_name"], "加载已有地图，导航前须执行 relocalize"),
@@ -7300,8 +7320,14 @@ class ControlledSpatialPlugin:
             self._is_mapping = True
             self._current_map = map_name
             self._active_map = map_name
-            self._map_from_odom = (0., 0., 0.)
-            self._current_pose = None
+            # Require a consistent pair, with at least one sample after start_mapping.
+            self._map_from_odom = None
+            if not self._pose_fresh_locked():
+                self._current_pose = self._odom_stamp = None
+            self._mapping_anchor = None
+            self._mapping_error = None
+            self._last_cloud_stamp = None
+            self._pending_tags.clear()
             self._global_points = None
             self._start_time = time.monotonic()
             self._frame_count = 0
@@ -7323,17 +7349,22 @@ class ControlledSpatialPlugin:
         with self._lock:
             if not self._is_mapping:
                 return {"error": "no active mapping session"}
+            if self._mapping_error:
+                return self._mapping_failure_locked()
+            # Seal the snapshot before releasing the lock for potentially slow PCD I/O.
+            self._is_mapping = False
             map_name = self._current_map
             start_time = self._start_time
             points = self._global_points
+            tags = list(self._pending_tags.values())
 
         self._destroy_cloud_subscription()
         elapsed = time.monotonic() - start_time if start_time else 0.0
-        result = self._save_map(map_name, points)
+        result = self._save_map(map_name, points, tags)
 
         with self._lock:
-            self._is_mapping = False
             self._current_map = None
+            self._pending_tags.clear()
             self._global_points = None
             self._start_time = None
             self._frame_count = 0
@@ -7373,6 +7404,10 @@ class ControlledSpatialPlugin:
             self._start_time = None
             self._frame_count = 0
             self._active_map = None
+            self._odom_stamp = None
+            self._map_from_odom = (0., 0., 0.)
+            self._mapping_error = None
+            self._pending_tags.clear()
 
         try:
             self._db.set_state("map_status", "idle")
@@ -7393,12 +7428,14 @@ class ControlledSpatialPlugin:
                     "active_map": active_map,
                     "localized": bool(active_map and self._map_from_odom is not None and self._pose_fresh_locked()),
                 }
-            pose = dict(self._current_pose) if self._current_pose else None
+            pose = self._map_pose_locked() if self._pose_fresh_locked() else None
             point_count = int(len(self._global_points)) if self._global_points is not None else 0
             elapsed = time.monotonic() - self._start_time if self._start_time else 0.0
             return {
-                "state": "mapping",
+                "state": "mapping_error" if self._mapping_error else "mapping",
                 "is_mapping": True,
+                "mapping_error": self._mapping_error,
+                "buffer_full": point_count >= self._max_points,
                 "current_map": self._current_map,
                 "active_map": active_map,
                 "current_pose": pose,
@@ -7434,25 +7471,52 @@ class ControlledSpatialPlugin:
 
     # ── Tag / map-load handlers ──────────────────────────────────────
 
+    def mapping_preview(self, name: str, max_points: int):
+        """The viewer must never display clouds rejected by the current capture."""
+        with self._lock:
+            if not name or name != self._current_map:
+                return None
+            # vstack replaces the array. A local reference stays valid outside the lock.
+            points = self._global_points
+            tags = self._pending_tags_locked()
+            error = self._mapping_error
+        count = len(points) if points is not None else 0
+        step = max(1, math.ceil(count / max_points))
+        return {
+            "points": points[::step].astype(np.float32) if count else np.empty((0, 3), np.float32),
+            "tags": tags, "mapping_error": error, "buffer_full": count >= self._max_points,
+        }
+
+    def _pending_tags_locked(self):
+        return [dict(self._pending_tags[k]) for k in sorted(self._pending_tags)]
+
     def _tag_place(self, name: str, description: str = "") -> dict:
         name = str(name).strip()
         if not name:
             return {"error": "name is required"}
-        pose = self._fresh_pose()
-        if pose is None:
-            return {"error": "no fresh map pose; check odometry and relocalize"}
         active_map = self._active_map
         if not active_map:
             return {"error": "no active map; call start_mapping or load_map first"}
-        self._db.add_poi(
-            name=name,
-            x=pose["x"],
-            y=pose["y"],
-            z=pose.get("z", 0.0),
-            yaw=pose.get("yaw", 0.0),
-            map_name=active_map,
-            description=description,
-        )
+        with self._lock:
+            if self._mapping_error:
+                return self._mapping_failure_locked()
+            pose = self._map_pose_locked() if self._pose_fresh_locked() else None
+            received_at = self._pose_ts
+        if pose is None:
+            if self._is_mapping:
+                return {"error": "waiting for two fresh, consistent odometry samples"}
+            return {"error": "no fresh map pose; check odometry and relocalize"}
+        if self._locomotion is not None and not self._locomotion.can_tag_pose(received_at):
+            return {"error": "wait for loco to stop and a new odometry sample before tagging"}
+        poi = dict(name=name, x=pose["x"], y=pose["y"], z=pose["z"], yaw=pose["yaw"],
+                   map_name=active_map, description=description)
+        if self._is_mapping:
+            with self._lock:
+                if self._mapping_error:
+                    return self._mapping_failure_locked()
+                self._pending_tags[name] = poi
+        else:
+            self._db.add_poi(**poi)
         print(f"[controlled_spatial] tagged place '{name}' on map '{active_map}'", flush=True)
         return {"status": "tagged", "name": name, "pose": pose, "map": active_map}
 
@@ -7463,7 +7527,12 @@ class ControlledSpatialPlugin:
         active_map = self._active_map
         if not active_map:
             return {"error": "no active map; call start_mapping or load_map first"}
-        if self._db.delete_poi(name, active_map):
+        if self._is_mapping:
+            with self._lock:
+                deleted = self._pending_tags.pop(name, None) is not None
+        else:
+            deleted = self._db.delete_poi(name, active_map)
+        if deleted:
             print(f"[controlled_spatial] untagged place '{name}' from map '{active_map}'", flush=True)
             return {"status": "deleted", "name": name}
         return {"error": f"tag '{name}' not found in map '{active_map}'"}
@@ -7472,7 +7541,11 @@ class ControlledSpatialPlugin:
         active_map = self._active_map
         if not active_map:
             return {"error": "no active map; call start_mapping or load_map first"}
-        pois = self._db.list_pois(active_map)
+        if self._is_mapping:
+            with self._lock:
+                pois = self._pending_tags_locked()
+        else:
+            pois = self._db.list_pois(active_map)
         pose = self._fresh_pose()
         tags = []
         for poi in pois:
@@ -7520,8 +7593,17 @@ class ControlledSpatialPlugin:
             "note": "保持静止并调用 relocalize，成功后可按地图坐标导航",
         }
 
-    def _invalidate_alignment_locked(self):
-        if self._active_map and not self._is_mapping:
+    def _mapping_failure_locked(self):
+        return {"error": f"mapping interrupted ({self._mapping_error}); "
+                         "call cancel_mapping and restart with stable odometry"}
+
+    def _invalidate_alignment_locked(self, reason):
+        if self._is_mapping:
+            # Never join two odometry coordinate systems in a single point cloud.
+            self._mapping_error = self._mapping_error or reason
+            self._current_pose = None
+            self._pose_ts = 0.
+        if self._active_map:
             self._map_from_odom = None
             if self._reloc_cancel is not None:
                 self._reloc_cancel.set()
@@ -7869,6 +7951,10 @@ class ControlledSpatialPlugin:
 
     def _get_pose_action(self) -> dict:
         with self._lock:
+            if self._mapping_error:
+                return {**self._mapping_failure_locked(), "pose": None}
+            if self._is_mapping and self._map_from_odom is None:
+                return {"error": "waiting for two fresh, consistent odometry samples", "pose": None}
             if self._map_from_odom is None:
                 return {"error": "map not localized; call relocalize first", "pose": None}
             if not self._pose_fresh_locked():
@@ -7973,34 +8059,69 @@ class ControlledSpatialPlugin:
 
     # ── Callbacks ────────────────────────────────────────────────────
 
+    def _odometry_discontinuity_locked(self, position, yaw, stamp, frames, now):
+        prev = self._current_pose
+        if prev is None or not self._active_map:
+            return None
+        if frames != self._odom_frames:
+            return "frame_changed"
+        dt = stamp - self._odom_stamp
+        if dt > self._pose_fresh_s or now - self._pose_ts >= self._pose_fresh_s:
+            return "odometry_gap"
+        if abs(self._wrap_angle(yaw - prev["yaw"])) > .2 + 3 * dt:
+            return "heading_jump"
+        if not self._is_mapping:
+            if math.hypot(position.x - prev["x"], position.y - prev["y"]) > .25 + 4 * dt:
+                return "odometry_jump"
+            return None
+        # Check both adjacent samples and a longer baseline. A stream of small
+        # jumps must not get a fresh 25 cm jitter allowance on every callback.
+        if self._mapping_anchor is None or self._odom_stamp - self._mapping_anchor[0] >= .5:
+            self._mapping_anchor = (self._odom_stamp, prev)
+        for ts, pose in ((self._odom_stamp, prev), self._mapping_anchor):
+            moved = math.hypot(position.x - pose["x"], position.y - pose["y"], position.z - pose["z"])
+            if moved > .25 + self._max_odom_speed * (stamp - ts):
+                return "odometry_jump"
+        return None
+
     def _on_odometry(self, msg) -> None:
-        position = msg.pose.pose.position
-        orientation = msg.pose.pose.orientation
-        stamp = _ros_stamp_seconds(getattr(msg, "header", None))
+        now = time.monotonic()
         try:
+            position = msg.pose.pose.position
+            orientation = msg.pose.pose.orientation
+            stamp = _ros_stamp_seconds(msg.header)
+            frames = (msg.header.frame_id, msg.child_frame_id)
+            linear = msg.twist.twist.linear
+            angular = msg.twist.twist.angular
             yaw = _quaternion_yaw(orientation.x, orientation.y, orientation.z, orientation.w)
-            if not all(math.isfinite(v) for v in (position.x, position.y, position.z)):
-                raise ValueError("invalid position")
-        except (TypeError, ValueError, OverflowError):
+            values = (position.x, position.y, position.z, linear.x, linear.y, linear.z,
+                      angular.x, angular.y, angular.z)
+            if not all(math.isfinite(v) for v in values):
+                raise ValueError("non_finite_value")
+            if math.hypot(linear.x, linear.y) > self._max_odom_speed:
+                raise ValueError("implausible_linear_speed")
+            if stamp is None:
+                raise ValueError("invalid_timestamp")
+        except (AttributeError, TypeError, ValueError, OverflowError) as exc:
             with self._lock:
                 self._current_pose = None
                 self._pose_ts = 0.0
-                self._invalidate_alignment_locked()
+                self._invalidate_alignment_locked(str(exc) if isinstance(exc, ValueError) else "malformed_odometry")
             return
         with self._lock:
-            if stamp is not None and self._odom_stamp is not None and stamp <= self._odom_stamp:
+            if self._mapping_error:
                 return
-            frames = (msg.header.frame_id, msg.child_frame_id)
-            now = time.monotonic()
-            if self._active_map and not self._is_mapping and self._current_pose is not None:
-                prev = self._current_pose
-                dt = stamp - self._odom_stamp if stamp and self._odom_stamp else 0.
-                moved = math.hypot(position.x - prev["x"], position.y - prev["y"])
-                turned = abs(self._wrap_angle(yaw - prev["yaw"]))
-                # Reject resets and jumps above the default loco limits plus odometry jitter.
-                if (frames != self._odom_frames or not stamp or now - self._pose_ts >= self._pose_fresh_s
-                        or dt > self._pose_fresh_s or moved > .25 + 4 * dt or turned > .2 + 3 * dt):
-                    self._invalidate_alignment_locked()
+            if self._odom_stamp is not None and stamp <= self._odom_stamp:
+                if self._is_mapping and stamp < self._odom_stamp:
+                    self._invalidate_alignment_locked("timestamp_regressed")
+                return
+            reason = self._odometry_discontinuity_locked(position, yaw, stamp, frames, now)
+            if reason:
+                self._invalidate_alignment_locked(reason)
+                if self._is_mapping:
+                    return
+            elif self._is_mapping and self._current_pose is not None:
+                self._map_from_odom = (0., 0., 0.)
             origin = self._reloc_origin
             if origin is not None and (
                 math.hypot(position.x - origin["x"], position.y - origin["y"]) > .05
@@ -8008,8 +8129,7 @@ class ControlledSpatialPlugin:
             ):
                 self._reloc_cancel.set()
             self._odom_frames = frames
-            if stamp is not None:
-                self._odom_stamp = stamp
+            self._odom_stamp = stamp
             self._current_pose = {
                 "x": float(position.x),
                 "y": float(position.y),
@@ -8020,14 +8140,14 @@ class ControlledSpatialPlugin:
                 "qw": float(orientation.w),
                 "yaw": round(yaw, 4),
             }
-            # Unstamped poses can still serve manual mapping, never navigation.
-            self._pose_ts = time.monotonic() if stamp is not None else 0.0
+            self._pose_ts = now
 
     def _on_pointcloud(self, msg) -> None:
+        stamp = _ros_stamp_seconds(msg.header)
         with self._lock:
-            if not self._is_mapping:
-                return
-            if self._current_pose is None:
+            if (not self._is_mapping or self._map_from_odom is None or not self._pose_fresh_locked()
+                    or stamp is None or abs(stamp - self._odom_stamp) > .15
+                    or (self._last_cloud_stamp is not None and stamp <= self._last_cloud_stamp)):
                 return
             if self._global_points is not None and len(self._global_points) >= self._max_points:
                 return
@@ -8045,14 +8165,18 @@ class ControlledSpatialPlugin:
             return
 
         with self._lock:
-            if not self._is_mapping or self._start_time != session:
+            if (not self._is_mapping or self._start_time != session or self._mapping_error
+                    or (self._last_cloud_stamp is not None and stamp <= self._last_cloud_stamp)):
                 return
             used = len(self._global_points) if self._global_points is not None else 0
+            if used >= self._max_points:
+                return
             transformed = transformed[:self._max_points - used]
             if self._global_points is None:
                 self._global_points = transformed
             else:
                 self._global_points = np.vstack([self._global_points, transformed])
+            self._last_cloud_stamp = stamp
             self._frame_count += 1
 
     # ── Point cloud helpers ──────────────────────────────────────────
@@ -8111,11 +8235,10 @@ class ControlledSpatialPlugin:
 
     # ── Save map ─────────────────────────────────────────────────────
 
-    def _save_map(self, map_name: str, points: np.ndarray | None) -> dict:
+    def _save_map(self, map_name: str, points: np.ndarray | None, tags=None) -> dict:
         if points is None or len(points) == 0:
             return {"error": "no point cloud data to save"}
 
-        os.makedirs(self._map_save_dir, exist_ok=True)
         pcd_path = os.path.join(self._map_save_dir, f"{map_name}.pcd")
 
         try:
@@ -8126,17 +8249,19 @@ class ControlledSpatialPlugin:
         point_count = int(len(points))
 
         try:
+            os.makedirs(self._map_save_dir, exist_ok=True)
             if _HAS_OPEN3D:
                 pcd = o3d.geometry.PointCloud()
                 pcd.points = o3d.utility.Vector3dVector(points)
-                o3d.io.write_point_cloud(pcd_path, pcd)
+                if not o3d.io.write_point_cloud(pcd_path, pcd):
+                    return {"error": "failed to write PCD"}
             else:
                 self._write_pcd_ascii(pcd_path, points)
         except Exception as exc:
             return {"error": f"failed to write PCD: {exc}"}
 
         try:
-            self._db.add_map(map_name, pcd_path, point_count)
+            self._db.add_map(map_name, pcd_path, point_count, tags)
         except Exception as exc:
             return {"error": f"failed to update database: {exc}", "pcd_path": pcd_path, "point_count": point_count}
 

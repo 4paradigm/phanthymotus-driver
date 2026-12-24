@@ -331,6 +331,27 @@ XYZ 点云和标记。建图和重定位共用 Odin2 的 `cloud/slam` 和 `odome
 机体位姿转换一次。未知坐标系不参与匹配。旧版建图若对已在 odom 系的点云重复
 应用了位姿，保存的墙面可能重影或变形。重定位只读原文件，不能修复这类几何失真。
 
+#### 配合 loco 建图与打点
+
+1. 用新地图名调用 `start_mapping`。检查 `mapping_status` 的 `current_pose` 有效并且
+   `frame_count` 增加，停稳后用 `tag_place(name="A")` 打点。开始采集需要两帧连续有效的
+   里程计，其中至少一帧在开始建图后到达。点云时间戳须递增，且与里程计相差不超过 150 ms。
+   同时启用 `controlled_spatial_map` 时，预览会从本次已接收并变换好的点云中抽样显示。
+2. `loco.move_displacement` 按速度和时间开环执行。等待动作完成、确认机器人停稳，
+   并等到归零后收到新的里程计，再用 `tag_place(name="B")` 打点。归零指令本身不能证明
+   机身已停稳。用 `list_tags` 核对 A、B 坐标与现场距离，指令目标距离不会写入地图。
+3. `buffer_full=true` 表示点数已到上限，后续点云不会写入。确认采集范围后调用
+   `stop_mapping` 保存本次地图与标记。覆盖同名地图时旧标记也会被替换。
+   `cancel_mapping` 丢弃本次点云和标记，保留先前保存的地图与标记。
+
+建图时若检测到异常速度、位姿突跳、里程计时间倒退、断流后恢复或坐标系改变，
+`mapping_status` 返回 `state="mapping_error"` 和具体的 `mapping_error`。此时会冻结采集，
+拒绝打点和保存。排查 Odin2 数据源并确认里程计恢复稳定后，调用 `cancel_mapping` 再重新建图。
+建图状态不会自动控制或停止 `loco`。已有错误标记不会自动修正。
+
+离线回归可在仓库根目录运行 `python -m pytest engineai/t800/tests/test_mapping_loco.py`。
+测试使用模拟 ROS 发布器、合成里程计和点云，验证实际的 `loco` 速度流、归零和打点时序。
+
 #### 重新使用已保存的地图
 
 1. 调用 `load_map(map_name="hall")` 切换到已保存的地图。返回 `localized: false`。

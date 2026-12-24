@@ -105,21 +105,22 @@ class ControlledSpatialMapNode:
         self._cached_maps: list[dict] = []
         self._cloud_log_counter = 0
 
-        self._worker = threading.Thread(
-            target=self._cloud_processor_loop,
-            daemon=True,
-            name="t800_controlled_spatial_cloud",
-        )
-        self._worker.start()
-
-        # --- ROS2 subscriptions (robot domain) ---
+        # With the actuator enabled, preview its accepted, transformed cloud directly.
+        # Only a standalone viewer needs a second raw cloud subscription and worker.
+        self._worker = None
         if client is None:
             self._odom_sub = self._sub_node.create_subscription(
                 Odometry, odometry_topic, self._on_odometry, _BEST_EFFORT
             )
-        self._cloud_sub = self._sub_node.create_subscription(
-            PointCloud2, pointcloud_topic, self._on_pointcloud, _BEST_EFFORT
-        )
+            self._cloud_sub = self._sub_node.create_subscription(
+                PointCloud2, pointcloud_topic, self._on_pointcloud, _BEST_EFFORT
+            )
+            self._worker = threading.Thread(
+                target=self._cloud_processor_loop,
+                daemon=True,
+                name="t800_controlled_spatial_cloud",
+            )
+            self._worker.start()
 
         # --- fallback heartbeat timer (core domain) ---
         self._publish_timer = self._pub_node.create_timer(0.5, self._periodic_publish)
@@ -147,7 +148,8 @@ class ControlledSpatialMapNode:
         except Exception:
             pass
         try:
-            self._worker.join(timeout=2)
+            if self._worker is not None:
+                self._worker.join(timeout=2)
         except Exception:
             pass
         try:
@@ -437,9 +439,16 @@ class ControlledSpatialMapNode:
             map_status = self._map_status
             point_source = self._point_source
 
+        preview = None
         if self._client is not None:
             pose = self._client.pose_for_map(active_map)
-        map_pts = self._get_render_cloud_points()
+            preview = self._client.mapping_preview(active_map, self.MAX_SEND_POINTS)
+        if preview is not None:
+            map_pts = preview["points"]
+            point_source = "live" if len(map_pts) else "none"
+            map_status = "mapping_error" if preview["mapping_error"] else "mapping"
+        else:
+            map_pts = self._get_render_cloud_points()
         if len(map_pts) == 0 and not force:
             return
 
@@ -460,7 +469,7 @@ class ControlledSpatialMapNode:
         active_tags: list[dict] = []
         if active_map:
             try:
-                active_tags = self._db.list_pois(active_map)
+                active_tags = preview["tags"] if preview is not None else self._db.list_pois(active_map)
             except Exception:
                 active_tags = []
 
@@ -534,6 +543,9 @@ class ControlledSpatialMapNode:
                 "tag_overlay_points": overlay_point_count,
                 "view_guard_points": len(guard_pts),
             }
+            if preview is not None:
+                meta["mapping_error"] = preview["mapping_error"]
+                meta["buffer_full"] = preview["buffer_full"]
             meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
 
         # v3 binary: header (3xf32 + u8 flags + u32 count) + points + optional meta
@@ -572,7 +584,7 @@ class ControlledSpatialMapNode:
         """Ground cross + border skeleton so an empty map is still visible."""
         points: list[tuple] = []
         tags = active_tags or []
-        if not tags and active_map:
+        if active_tags is None and active_map:
             try:
                 tags = self._db.list_pois(active_map)
             except Exception:

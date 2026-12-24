@@ -56,6 +56,9 @@ class SimulatedLocomotion:
     def speed_limits(self):
         return self._limits
 
+    def can_tag_pose(self, received_at):
+        return received_at > 0
+
     def claim_navigation(self, cancel):
         self.owner = cancel
         return True
