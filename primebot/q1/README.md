@@ -768,8 +768,7 @@ automatically when their dependencies are absent.
 
 ```bash
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests \
-  --ignore=primebot/q1/tests/test_battery.py --ignore=primebot/q1/tests/test_loco.py \
-  --ignore=primebot/q1/tests/test_loco_state.py --ignore=primebot/q1/tests/test_relative_braking.py
+  --ignore=primebot/q1/tests/test_battery.py
 ```
 
 Four tests run inside the driver image, against local publishers on isolated domains and
@@ -782,7 +781,7 @@ missing joint state, no command subscriber and exclusion against `loco`), and
 `test_speaker.py` (MCP, `AudioChunk` playback and volume services on domains 87/88).
 
 ```bash
-docker run --rm --network none --platform linux/arm64 \
+docker run --rm --network none \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
   <driver image> bash -ec '/usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py &&
