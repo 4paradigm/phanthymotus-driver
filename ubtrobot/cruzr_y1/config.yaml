@@ -25,6 +25,15 @@ plugins:
     hz: 1
   arm_gesture:
     enabled: true
+  arm_control:
+    enabled: true
+    # To enable, also add { name: arm_control, type: actuator } to driver.yaml
+    # cards, right after arm_gesture.
+    # Estimated margin for stationary joints reading slightly past a URDF
+    # limit, not hardware-measured. The worker's 1 s joint-feedback age limit
+    # (factory_ros.py) is an estimate too.
+    hold_limit_tolerance_deg: 0.5
+    home_preset: avatar_downward
   joints:
     enabled: true
     hz: 30
@@ -40,6 +49,60 @@ plugins:
   loco_state:
     enabled: true
     hz: 10
+  carton_pick:
+    enabled: true
+    # Test branch: these dimensions are assumed, not measured on the robot.
+    # The card refuses to grasp until `measured` is set to true.
+    robot:
+      measured: false
+      grasp_distance_cm: 35
+      # Where the box is seen whole and the base is aligned with it. Closer
+      # than about 45 cm the bottom of the picture cuts the box off.
+      align_distance_cm: 55
+      forward_scale: 0.9
+      sideways_scale: 0.8
+      align_tolerance_cm: 4
+      grip_below_top_cm: 6
+      clamp_below_wrist_m: 0.15
+      shoulder_height_m: 0.875
+      front_offset_m: 0.275
+      hook_depth_m: 0.0
+      wrist_behind_tip_m: 0.10
+      min_spread_m: 0.15
+      max_spread_m: 0.55
+      lift_range_m: [-0.35, 0.4]
+      min_move_m: 0.01
+    # How the head camera is mounted, measured on 2026-12-23 from a board
+    # lying on the floor 62 cm from the robot's front edge. Height and tilt
+    # are from the pose of its 54 corners; the tilt was confirmed from the
+    # place of the board's centre in the picture, and the distance behind
+    # the front edge follows from the board's distance as measured with a
+    # rule. The camera's yaw is read from the same pose.
+    camera:
+      height_m: 1.581
+      pitch_down_deg: 40.8
+      yaw_deg: 0.4
+      front_offset_m: 0.19
+      # Boxes read 2.6 to 4.4 cm nearer than a rule puts them, because the
+      # bottom of the detector's rectangle falls a few rows below the edge
+      # where a box meets the floor. Measured the same day at 63, 76 and
+      # 94 cm, with a box 47 cm wide, 35 cm deep and 29 cm high; the mean
+      # of the three is added.
+      distance_correction_m: 0.035
+    camera_trusted: false
+    # The box the robot may pick: 47 cm wide, 35 cm deep and 29 cm high, as
+    # measured with a rule. A picture shows its width, and from the depth,
+    # which a picture does not show, its height is worked out. A box is taken
+    # to be this kind only if both the width and the height so read agree
+    # with these, within 4 cm and 5 cm. A box of another depth would be read
+    # too low, and be grasped at the wrong height, so it is left alone.
+    box_width_m: 0.47
+    box_depth_m: 0.35
+    box_height_m: 0.29
+    retry_distances_cm: [30, 40]
+    max_align_moves: 8
+    max_forward_m: 1.5
+    min_confidence: 0.6
   lifting:
     enabled: true
     direct_min_position_m: -0.35
