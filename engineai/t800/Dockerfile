@@ -71,6 +71,10 @@ RUN echo "[t800] checking ROS interface build dependencies" && \
     . /t800_ws/install/setup.sh && \
     python3 -c "from interface_protocol.msg import BodyVelCmd, Heartbeat, LinkInfo, MotionStateRequest; from nav_msgs.msg import Odometry; from sensor_msgs.msg import CompressedImage, Image, PointCloud2; print('T800 ROS imports ok')"
 
+# Keep the ROS interface build cache independent of relocalization dependencies.
+COPY requirements-relocalization.txt /tmp/t800-requirements-relocalization.txt
+RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/t800-requirements-relocalization.txt
+
 COPY common/ /work/common/
 COPY main.py device.py ext_mic.py control.py head_servo.py native_sdk.py virtual_gamepad.py teleop_kinematics.py teleop_control.py config.yaml driver.yaml controlled_spatial_map.py relocalization.py /work/
 # 与 unitree/g1 一致：开机音作为小型规范资源随 driver 构建上下文打包，
