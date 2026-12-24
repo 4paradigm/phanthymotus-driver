@@ -158,10 +158,15 @@ def _seed_hub(
         "vx": vx, "vy": vy, "vz": 0.0,
         "wx": 0.0, "wy": 0.0, "wz": wz,
     }, now_mono=now_mono)
-    # In live rl_control, /body/cmd_ctrl streams at 400 Hz while in FIXEDPOSE (WalkMode.ZERO)
+    # In live rl_control, /body/cmd_ctrl streams at 400 Hz in all modes:
+    # - WalkMode.ZERO (FIXEDPOSE): holds FixedPose target angles with kp=200
+    # - WalkMode.STOP (PASSIVE): zero stiffness (kp=0) or mirroring actual q
     if seed_cmd_ctrl is True or (seed_cmd_ctrl is None and walk_mode == WalkMode.ZERO):
         kp_active = {mid: 200.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
         hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_active, now_mono=now_mono)
+    elif seed_cmd_ctrl is None and walk_mode == WalkMode.STOP:
+        kp_zero = {mid: 0.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
+        hub.ingest_cmd_ctrl_dict(dict(FIXED_POSE_TARGET_BY_MOTOR_ID), kp_by_id=kp_zero, now_mono=now_mono)
 
 
 def _wait_for(pred, timeout: float = 3.0) -> bool:
@@ -639,6 +644,20 @@ def test_switch_mode_password_protection_and_config_update(monkeypatch):
     # Unknown action returns explicit error dict rather than None
     unk = loco_empty.dispatch("nonexistent_action", {"_tool_name": "switch_mode"})
     assert isinstance(unk, dict) and "error" in unk
+    # Non-ASCII (e.g. Chinese) operator passwords MUST work without TypeError from hmac.compare_digest
+    loco_zh = LocoPlugin({}, "omni_test", hub, FakeMotionBackend())
+    assert loco_zh.dispatch("config", {"password": "安全口令123", "_tool_name": "switch_mode"}) == {"status": "configured"}
+    # Idempotent replay and wrong non-ASCII password must both work cleanly
+    assert loco_zh.dispatch("config", {"password": "安全口令123", "_tool_name": "switch_mode"}) == {"status": "configured"}
+    r_zh_wrong = loco_zh.dispatch("switch_mode", {"mode": "enable_auto", "password": "错误口令"})
+    assert "error" in r_zh_wrong and r_zh_wrong.get("requires_password") is True
+    # Rotation with non-ASCII current_password and new password succeeds
+    assert loco_zh.dispatch(
+        "config", {"password": "新口令456", "current_password": "安全口令123", "_tool_name": "switch_mode"}
+    ) == {"status": "configured"}
+    r_zh_ok = loco_zh.dispatch("switch_mode", {"mode": "enable_auto", "password": "新口令456"})
+    assert r_zh_ok.get("requires_password") is not True
+
     # emergency_stop NEVER requires password even when password is unset
     assert "warning" in loco_empty.dispatch("switch_mode", {"mode": "emergency_stop"})
 
@@ -939,7 +958,7 @@ def test_unactuated_legs_hard_fails_fixed_pose_and_refuses_enter_loco_with_solut
     def _seed_limp_legs(
         *, walk_mode=WalkMode.STOP, is_console=False, volt=48.4, err=0, curr=0.04, tau=0.1,
     ):
-        _seed_hub(hub, walk_mode=walk_mode, is_console=is_console)
+        _seed_hub(hub, walk_mode=walk_mode, is_console=is_console, seed_cmd_ctrl=False)
         body, _ = hub.get_body()
         assert body is not None
         for mid in FIXED_POSE_TARGET_BY_MOTOR_ID:
@@ -1338,7 +1357,8 @@ def test_camera_rgb_ingest_and_camera_info():
     finally:
         cam.stop()
 
-    # Missing cv2 (default slim build without INSTALL_CAMERA_DEPS=1) MUST fail gracefully without crashing
+    # Missing cv2 (default slim build without INSTALL_CAMERA_DEPS=1) MUST surface error immediately
+    # on camera_rgb start (not pretend running) and fail gracefully on frame ingest without crashing
     import builtins
     real_import = builtins.__import__
     def _no_cv2(name, *a, **kw):
@@ -1347,6 +1367,11 @@ def test_camera_rgb_ingest_and_camera_info():
         return real_import(name, *a, **kw)
     builtins.__import__ = _no_cv2
     try:
+        start_no_cv2 = cam.dispatch("start", {"_tool_name": "camera_rgb"})
+        assert start_no_cv2["state"] == "error"
+        assert start_no_cv2["available"] is False
+        assert "INSTALL_CAMERA_DEPS=1" in start_no_cv2["error"]
+
         ok = cam._process_rgb_item({"raw": b"\x00" * 12, "width": 2, "height": 2, "encoding": "rgb8"})
         assert ok is False
         assert "INSTALL_CAMERA_DEPS=1" in (cam.dispatch("info", {"_tool_name": "camera_rgb"})["error"] or "")
@@ -2336,6 +2361,19 @@ def test_resolve_fsm_state_fails_closed_when_cmd_ctrl_missing_or_stale_in_tracke
     # 3) Missing /body/cmd_ctrl completely with tracked LOCOMODE -> MUST also fail closed!
     hub._cmd_ctrl = None
     assert hub.resolve_fsm_state(max_age_s=1.5) == (FSM_UNKNOWN, "cmd_ctrl_missing")
+
+    # 3b) Fresh untracked hub (tracked is None) with walk_mode==0 and missing/stale /body/cmd_ctrl
+    #     MUST ALSO fail closed to FSM_UNKNOWN (never fail open to PASSIVE and allow D pulse at a standing robot!)
+    fresh_hub = OmniTelemetryHub(ros2=None)
+    _seed_hub(fresh_hub, walk_mode=WalkMode.STOP, is_console=False, seed_cmd_ctrl=False)
+    assert fresh_hub.resolve_fsm_state(max_age_s=1.5) == (FSM_UNKNOWN, "cmd_ctrl_missing")
+    fresh_backend = FakeMotionBackend()
+    fresh_loco = LocoPlugin({"mode_switch_password": "op-secret"}, "omni_test", fresh_hub, fresh_backend)
+    r_d_blocked = fresh_loco.dispatch("enter_fixed_pose", {"password": "op-secret"})
+    assert "error" in r_d_blocked and fresh_backend.sbus_cmds == []
+    assert "cmd_ctrl" in fresh_loco.dispatch("get_current_mode", {})["recommended_next_action"]
+    # Emergency stop still works even when cmd_ctrl is missing
+    assert fresh_loco.dispatch("emergency_stop", {})["success"] is True
 
     # 4) In-flight timed loco.move MUST abort cleanly if /body/cmd_ctrl expires mid-walk!
     hub.ingest_cmd_ctrl_dict(loco_cmd, kp_by_id=kp_active)

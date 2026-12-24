@@ -675,6 +675,14 @@ class LocoPlugin:
             return "当前在高速 RUN_MODE（MANUAL），请先遥控器减速停稳切回 LOCOMODE 或先按 C 回 PASSIVE。"
         if fsm == FSM_TRANSITIONAL:
             return "当前正在模式切换过渡中，请等待过渡完成。"
+        if fsm == FSM_UNKNOWN and snap.get("fsm_state_source") in (
+            "cmd_ctrl_missing", "cmd_ctrl_stale", "cmd_ctrl_incomplete"
+        ):
+            return (
+                "无法确认当前处于 PASSIVE 还是平衡态（/body/cmd_ctrl 缺失或过期，Fail-Closed）。"
+                "请保持扶机/吊架安全，检查 body_control.service 与 rl_control.service（及 FastDDS SHM 权限），"
+                "或在护机下执行 return_passive / 遥控器 C 退回 PASSIVE。"
+            )
         return "先调用 switch_mode(mode='get_current_mode') 确认状态。"
 
     @staticmethod
@@ -690,6 +698,11 @@ class LocoPlugin:
         if detail.get("stale"):
             return f"无法确认急停状态：/power/status 已过期（{detail.get('age_s')}s，Fail-Closed）。请检查电源板与 body_control.service。"
         return None
+
+    @staticmethod
+    def _const_time_eq(a: str, b: str) -> bool:
+        """Constant-time UTF-8 comparison (hmac.compare_digest rejects non-ASCII str)."""
+        return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
     def _check_mode_password(self, args: dict, mode: str) -> str | None:
         if not self._mode_switch_password:
@@ -709,7 +722,7 @@ class LocoPlugin:
                 f"模式切换 '{mode}' 为受保护操作，需要操作员密码。{extra}"
                 "请向现场操作员确认安全并索取密码后，通过 password 参数传入。"
             )
-        if not hmac.compare_digest(pwd, self._mode_switch_password):
+        if not self._const_time_eq(pwd, self._mode_switch_password):
             return "密码错误（Incorrect password）。请向现场操作员确认正确密码后重试。"
         return None
 
@@ -1627,14 +1640,12 @@ class LocoPlugin:
                         "next_action": "按物理遥控器 C 键，或紧急时调用 emergency_stop",
                     }
                 # Poll for REAL telemetry confirmation — NEVER write tracked FSM_PASSIVE before observing it!
+                # resolve_fsm_state() only returns FSM_PASSIVE when corroborated by live /body/cmd_ctrl
+                # (or WalkMode.START), never from uncorroborated in-memory tracked state.
                 wait_end = time.monotonic() + 0.25
                 while time.monotonic() < wait_end:
                     s = self._snapshot()
-                    if (
-                        s["fsm_state"] == FSM_PASSIVE
-                        and s["authority"] == "MANUAL"
-                        and s["fsm_state_source"] != "tracked_event"
-                    ):
+                    if s["fsm_state"] == FSM_PASSIVE and s["authority"] == "MANUAL":
                         confirmed = True
                         break
                     # Standard firmware where walk_mode transitions from non-zero -> STOP (0) + MANUAL
@@ -1737,11 +1748,11 @@ class LocoPlugin:
                 }
             if not self._mode_switch_password:
                 self._mode_switch_password = new_pwd
-            elif hmac.compare_digest(new_pwd, self._mode_switch_password):
+            elif self._const_time_eq(new_pwd, self._mode_switch_password):
                 pass
             else:
                 cur = str(args.get("current_password") or "").strip()
-                if not cur or not hmac.compare_digest(cur, self._mode_switch_password):
+                if not cur or not self._const_time_eq(cur, self._mode_switch_password):
                     return {
                         "error": (
                             "安全密码已生效，修改已有密码需提供匹配的 current_password"

@@ -816,17 +816,15 @@ class OmniTelemetryHub:
                 if kp_vals:
                     return FSM_TRANSITIONAL, "cmd_ctrl_active_unknown"
 
-        # Fail closed when walk_mode==0 and /body/cmd_ctrl is missing, stale, or incomplete:
-        # NEVER fall back to an in-memory `tracked` active state (FIXEDPOSE/LOCOMODE/RUN_MODE)
-        # without fresh /body/cmd_ctrl corroboration, so rl_control crashes or SHM dropouts
-        # immediately drop `balanced` to False and abort in-flight / new motion commands.
-        if tracked in (FSM_FIXED_POSE, FSM_LOCO_MODE, FSM_RUN_MODE):
-            if cmd_ctrl is None or cmd_age is None:
-                return FSM_UNKNOWN, "cmd_ctrl_missing"
-            if cmd_age > max_age_s:
-                return FSM_UNKNOWN, "cmd_ctrl_stale"
-            return FSM_UNKNOWN, "cmd_ctrl_incomplete"
-        return FSM_PASSIVE, "motion_status"
+        # Fail closed whenever walk_mode==0 and /body/cmd_ctrl is missing, stale, or incomplete:
+        # On omni-87, libcommunication.so leaves walk_mode==0 across all 4 policies, so without
+        # fresh /body/cmd_ctrl corroboration we can neither trust an in-memory `tracked` active
+        # state nor assume PASSIVE (which could let enter_fixed_pose pulse D at a balancing robot).
+        if cmd_ctrl is None or cmd_age is None:
+            return FSM_UNKNOWN, "cmd_ctrl_missing"
+        if cmd_age > max_age_s:
+            return FSM_UNKNOWN, "cmd_ctrl_stale"
+        return FSM_UNKNOWN, "cmd_ctrl_incomplete"
 
     def get_posture(self, max_age_s: float = 2.0) -> dict:
         body, age = self.get_body()

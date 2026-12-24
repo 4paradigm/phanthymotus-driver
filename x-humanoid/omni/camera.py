@@ -729,6 +729,22 @@ class CameraPlugin:
         tool_name = str(args.get("_tool_name") or "camera_rgb")
 
         if action == "start":
+            if tool_name == "camera_rgb":
+                try:
+                    import cv2  # noqa: F401
+                except ImportError:
+                    err = (
+                        "opencv-python-headless (cv2) not installed; rebuild image with "
+                        "--build-arg INSTALL_CAMERA_DEPS=1 when enabling plugins.camera"
+                    )
+                    with self._lock:
+                        self._rgb_error = err
+                    return {
+                        "state": "error",
+                        "available": False,
+                        "error": err,
+                        "camera_info": self.camera_info_for(tool_name),
+                    }
             self.start(streams=(tool_name,))
             return {
                 "state": "running",

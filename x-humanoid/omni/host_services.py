@@ -409,8 +409,9 @@ def ensure_host_services(
         if ok and unit == "body_control.service":
             total_adjusted += _grant_shm()
 
-    # Single final pass so any newly created root SHM segments & semaphores are group-accessible
-    total_adjusted += _grant_shm()
+    # Final pass only when at least one unit was started in this bootstrap run
+    if any(r.get("action") == "started" for r in results.values()):
+        total_adjusted += _grant_shm()
     out: dict[str, Any] = {"enabled": True, "backend": client.backend, "results": results}
     body_res = results.get("body_control.service") or {}
     rl_res = results.get("rl_control.service") or {}
