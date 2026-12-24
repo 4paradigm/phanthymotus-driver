@@ -26,6 +26,7 @@ import threading
 import time
 import uuid
 import zlib
+from collections import deque
 from typing import Protocol
 from pathlib import Path
 
@@ -702,7 +703,7 @@ class _StatePublisherNode(Node):
         self._battery_receiver = None
         self._latest_state = None
         self._latest_state_at_ms = None
-        self._progress_at = None
+        self._progress_at = self._progress_tick = None
         self._active = False
         self._leg_odom_active = self._leg_odom_enabled
         self._lock = threading.Lock()
@@ -716,15 +717,20 @@ class _StatePublisherNode(Node):
             if self._leg_odom_enabled else None
         )
 
-    def update_state(self, state):
-        now_s = time.monotonic()
+    def update_state(self, state, *, received_ns=None):
+        # Stamp at Read return, before waiting for the cache lock. Keep the
+        # previous tick by value, independent of the message object's lifetime.
+        now_s = time.monotonic() if received_ns is None else received_ns / 1e9
         now_ms = int(time.time() * 1000)
+        waiting = time.monotonic_ns()
         with self._lock:
+            lock_ns = time.monotonic_ns() - waiting
             tick = getattr(state, "tick", None)
             if tick is None:
                 self._progress_at = None
-            elif tick != getattr(self._latest_state, "tick", None):
+            elif tick != getattr(self, "_progress_tick", None):
                 self._progress_at = now_s
+            self._progress_tick = tick
             self._latest_state = state
             self._latest_state_at_ms = now_ms
             leg_odom_active = self._active and self._leg_odom_active
@@ -739,6 +745,7 @@ class _StatePublisherNode(Node):
                     self._leg_odom.update(motor_q, quat, gyro, now_s, now_ms)
                 except Exception:
                     pass
+        return lock_ns
 
     def servo_feedback(self):
         with self._lock:
@@ -906,19 +913,55 @@ class StatePlugin:
 
         # DDS subscribers (pre-created in main.py before rclpy.init to avoid conflict)
         self._lowstate_sub = dds_lowstate_sub
+        # Single producer, bounded history including the interval BEFORE takeover.
+        self._reads = deque(maxlen=128)
+        self._reading_ns = None
+
+    def feedback_history(self):
+        """Immutable completed attempts plus any read/update still in progress."""
+        return dict(started_ns=self._reading_ns, attempts=list(self._reads))
 
     def _poll_dds(self, stop_event: threading.Event):
-        """Poll DDS subscribers in a background thread."""
+        """Read independently of the writer. No per-error console I/O."""
+        sub = self._lowstate_sub
+        read = sub.ReadChecked if hasattr(type(sub), "ReadChecked") else sub.Read
         while not stop_event.is_set():
+            start = self._reading_ns = time.monotonic_ns()
+            cpu = time.thread_time_ns()
+            row = dict(start_ns=start)
+            stage = "read"
             try:
-                msg = self._lowstate_sub.Read(timeout=0.2)
-                if msg:
-                    self._node.update_state(msg)
-                elif stop_event.wait(0.01):
+                msg = read(timeout=0.2)
+                received = time.monotonic_ns()
+                row["received_ns"] = received
+                if msg is None:
+                    row["error"] = "empty"
+                else:
+                    stage = "update"
+                    meta = getattr(msg, "sample_info", None)
+                    row.update(tick=getattr(msg, "tick", None),
+                               source_ns=getattr(meta, "source_timestamp", None),
+                               publisher=getattr(meta, "publication_handle", None))
+                    row["lock_ns"] = self._node.update_state(msg, received_ns=received)
+                    motors = getattr(msg, "motor_state", ())
+                    if len(motors) > 27:
+                        for field in ("q", "dq", "tau_est"):
+                            value = getattr(motors[27], field, None)
+                            if isinstance(value, (float, int)) and math.isfinite(value):
+                                row["elbow_" + field] = value
+            except Exception as exc:
+                row["error"] = f"{stage}:{type(exc).__name__}"
+            row["end_ns"] = time.monotonic_ns()
+            row["cpu_ns"] = time.thread_time_ns() - cpu
+            self._reads.append(row)
+            self._reading_ns = None
+            if "error" in row:
+                # Rate-limit immediate failures at the existing empty-read
+                # cadence. A blocking read already consumed its own wait.
+                delay = 0.01 - (row["end_ns"] - start) / 1e9
+                if delay > 0 and stop_event.wait(delay):
                     break
-            except Exception:
-                if stop_event.wait(0.1):
-                    break
+
     def get_tools(self) -> list:
         return [
             {
@@ -1651,7 +1694,7 @@ class LowCmdTargetProvider(Protocol):
     suppress the whole packet. The writer alone commits targets, counts
     successful writes and controls release. Exceptions suspend the provider.
     An optional before_write_locked callback can veto a packet after construction.
-    An optional on_written callback receives the terminal flag, lock waits
+    An optional on_written callback receives the terminal flag, assembled packet, lock waits
     and DDS duration after success. It may return a final hold seed.
     """
 
@@ -2002,7 +2045,7 @@ class ArmControlPlugin:
                 # Publish a receipt before another owner can detach or rearm.
                 written = getattr(provider, "on_written", None)
                 if written is not None:
-                    final_pose = written(finish_release, lock_ns=lock_ns,
+                    final_pose = written(finish_release, command=command, lock_ns=lock_ns,
                                          write_ns=sent - sending, receipt_lock_ns=receipt_lock_ns)
                     if finish_release and final_pose is not None:
                         self._seed_hold_locked(final_pose)

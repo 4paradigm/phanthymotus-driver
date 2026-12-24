@@ -116,14 +116,15 @@ class TeleopControl:
         self.release_timeout = False
         self.terminal_only = False
         self.link = self.instance = self.authorized = self.token = None
-        self.op = Operator(wire.host_clock_id())
+        self.op = Operator(wire.host_clock_id(), hold_ns=MAX_AGE_NS)
         self.q = self.release_ns = self.last_send_ns = self.anchor = None
         self.fault = ""
         self.pool = self.ik = self.pending = self.ik_since = None
         self.release_events = deque(maxlen=32)
         self.history = deque(maxlen=150)
         self.fault_traces = deque(maxlen=2)
-        self.cycle_row = None
+        self.cycle_row = self.written_tick = None
+        self.previous_terminal = self.takeover_packet = None
         self.release_event = None
         self.last_feedback_ns = self.last_ik_ns = self.last_written_ns = None
         self.ik_stats = {}
@@ -266,7 +267,9 @@ class TeleopControl:
         if self.max_grip and not self.hand:
             raise ValueError("hand_unavailable")
         self.servo = Motion(self.scale, self.wrist_scale, self.arm.joint_names)
-        self.op = Operator(wire.host_clock_id(), bool(self.max_grip), hold_ns=round(self.arm.period * 1e9))
+        # At 60 ms invalidate motion. Allow one more complete input delivery
+        # window to retain the heading, never to extend a grip or IK job.
+        self.op = Operator(wire.host_clock_id(), bool(self.max_grip), hold_ns=MAX_AGE_NS)
         self.server = uuid.uuid4().hex
         self.token = object()
         self.paused = self.closing = self.release_timeout = False
@@ -286,6 +289,7 @@ class TeleopControl:
             not_ready=0,
             lead_holds=0,
             lead_slows=0,
+            feedback_holds=0,
         )
         # One full lead at the arm speed limit bounds loss of following.
         # No extension to the validity of any individual pose.
@@ -386,9 +390,28 @@ class TeleopControl:
                 or self.fault
                 or self.paused
                 or self.closing
-                or self.release_ns is not None
                 or (type(stamp) is int and stamp < self.input_after_ns)
             ):
+                return
+            if self.release_ns is not None:
+                # Observe the first valid arrival after a writer-detected gap
+                # without admitting controls during the unloading ramp.
+                event = self.release_event
+                if event and event["reason"] == "input_stale" and not error:
+                    gap = event.get("timeout")
+                    keys = ("instance_id", "device_id", "connection_epoch", "space_epoch")
+                    if (
+                        gap
+                        and "next_sequence" not in gap
+                        and tuple(frame[k] for k in keys) == self.op.identity
+                        and stamp >= self.op.last["received_monotonic_ns"]
+                        and frame["sequence"] > gap["sequence"]
+                    ):
+                        gap.update(
+                            next_sequence=frame["sequence"],
+                            gap_ms=(stamp - self.op.last["received_monotonic_ns"]) / 1e6,
+                            delivery_ms=(self.clock() - stamp) / 1e6,
+                        )
                 return
             holding = self.q is not None
             if error == "input_stale":
@@ -416,6 +439,7 @@ class TeleopControl:
         detail = self.last_limit if self.last_limit and self.last_limit["reason"] == reason else None
         if reason == "input_stale":
             detail = dict(age_ms=round(self.op.stale_age_ns / 1e6, 3), limit_ms=self.op.stale_limit_ns / 1e6)
+        self.last_release_reason = reason
         self.release_event = dict(
             session_id=self.server,
             mapping_epoch=self.op.epoch,
@@ -433,6 +457,8 @@ class TeleopControl:
             terminal_written=False,
             completed_ns=None,
         )
+        if reason == "input_stale" and self.op.last_timeout and self.op.stale_limit_ns != MAX_AGE_NS:
+            self.release_event["timeout"] = self.op.last_timeout.copy()
         self.release_events.append(self.release_event)
         if reason not in ("operator_finish", "paused", "stopping", "release_buttons_then_regrip"):
             self._freeze_trace(reason)
@@ -447,8 +473,17 @@ class TeleopControl:
         rows = list(self.history)
         if rows:
             rows[-1] = rows[-1].copy()
+        history = getattr(self.state, "feedback_history", None)
         self.fault_traces.append(
-            dict(trace_ns=event["trace_ns"], session_id=self.server, reason=reason, cycles=rows)
+            dict(
+                trace_ns=event["trace_ns"],
+                session_id=self.server,
+                reason=reason,
+                cycles=rows,
+                lowstate=history() if history else None,
+                previous_terminal=self.previous_terminal,
+                takeover_packet=self.takeover_packet,
+            )
         )
 
     def _trace_sample(self, frame, actual, stamp, msg):
@@ -461,6 +496,7 @@ class TeleopControl:
             monotonic_ns=now,
             feedback_ns=stamp,
             tick=int(self.lowstate_tick),
+            dds_source_ns=getattr(getattr(msg, "sample_info", None), "source_timestamp", None),
             mode_pr=getattr(msg, "mode_pr", None),
             arm_modes=tuple(getattr(m, "mode", None) for m in msg.motor_state[17:]),
             received_ns=frame["received_monotonic_ns"],
@@ -482,6 +518,7 @@ class TeleopControl:
             axis=axis,
             error_rad=self.tracking_error,
             lead_hold=False,
+            feedback_hold=False,
             paused=not self.op.engaged,
             releasing=self.release_ns is not None,
             ik_q=None,
@@ -494,7 +531,6 @@ class TeleopControl:
     def _release(self):
         if self.q is not None and self.release_ns is None:
             self.op.end_interval()
-            self.last_release_reason = self.op.reason
             self._record_release(self.op.reason)
             self.release_ns = self.clock()
             self.arm.begin_release_locked(self, terminal_only=False)
@@ -578,6 +614,7 @@ class TeleopControl:
             if abs(self.fingers - self.hand.grip_shape(0)).max() > tolerance:
                 raise ValueError("open_both_hands_before_start")
         self.history.clear()
+        self.written_tick = self.takeover_packet = None
         self.q = q.copy()
         self.last_ik_ns = self.last_written_ns = self.release_event = None
         self.terminal_written = False
@@ -621,7 +658,7 @@ class TeleopControl:
         self.ik = self.pool.submit(job.solve, self.clock, self.arm.velocity_limit * self.arm.period)
         self.ik_stats["submitted"] += 1
 
-    def _take_ready(self, actual, dt):
+    def _take_ready(self, actual, dt, *, hold=False):
         # Called under target_lock after checking current LowState and power.
         # No waits, retries or catch-up steps on the sole LowCmd writer.
         if self.ik is None:
@@ -666,6 +703,11 @@ class TeleopControl:
             ik_received_ns=job.frame["received_monotonic_ns"],
         )
         self.last_ik_ns = job.submitted_ns + queue_ns + wall
+        if hold:
+            # Retire the superseded solution so on_written can schedule the
+            # latest pose without advancing the commanded seed.
+            self.ik_stats["discarded"] += 1
+            return None, self.q
         # Keep one write horizon in reserve. Slow only steps that would
         # increase the lead. A reversal can always reduce an existing lag.
         margin = self.arm.velocity_limit * MAX_WRITE_GAP_NS / 1e9
@@ -764,6 +806,13 @@ class TeleopControl:
             try:
                 if self.anchor != generation:
                     self._anchor(frame, self.q)
+                elif self.written_tick == self.lowstate_tick:
+                    # Keep sending the confirmed pose, but never integrate
+                    # another step against the same physical observation.
+                    self.cycle_row["feedback_hold"] = True
+                    self.ik_stats["feedback_holds"] += 1
+                    if frame is not self.processed:
+                        self._take_ready(actual, dt, hold=True)
                 elif not takeover:
                     ready, candidate = self._take_ready(actual, dt)
                     if ready is None and self.op.engaged:
@@ -874,21 +923,41 @@ class TeleopControl:
     def _peak(self, name, ns):
         self.cycle_peaks[name] = max(ns, self.cycle_peaks.get(name, 0))
 
-    def on_written(self, terminal, *, lock_ns, write_ns, receipt_lock_ns):
+    def on_written(self, terminal, *, command, lock_ns, write_ns, receipt_lock_ns):
         """The writer has accepted this sample. Never act on a superseded grip."""
         with self.lock:
             if self.last_send_ns is not None:
                 self._peak("period", self.sending_ns - self.last_send_ns)
+            self.written_tick = self.lowstate_tick
+            motors = command.motor_cmd
+            packed = tuple(m.q for m in motors)
             self.cycle_row.update(
                 write_ns=self.sending_ns,
+                packed_error_rad=max(abs(a - b) for a, b in zip(packed, self.pending[0].tolist())),
+                elbow_kp=motors[27].kp,
                 dds_duration_ns=write_ns,
                 receipt_lock_ns=receipt_lock_ns,
                 interval_ms=None
                 if self.last_send_ns is None
                 else (self.sending_ns - self.last_send_ns) / 1e6,
-                written_q=tuple(self.pending[0][17:].tolist()),
+                written_q=packed[17:],
                 releasing=self.release_ns is not None,
             )
+            if self.last_send_ns is None or terminal:
+                # Retain actual 31-axis boundaries independently of the
+                # short cycle history, including the previous unload.
+                boundary = dict(
+                    sent_ns=self.sending_ns,
+                    q=packed,
+                    kp=tuple(m.kp for m in motors),
+                    kd=tuple(m.kd for m in motors),
+                    mode=tuple(m.mode for m in motors),
+                    mode_pr=command.mode_pr,
+                )
+                if terminal:
+                    self.previous_terminal = boundary
+                else:
+                    self.takeover_packet = boundary
             self.last_send_ns = self.sending_ns
             self._peak("writer_lock", lock_ns)
             self._peak("dds_write", write_ns)

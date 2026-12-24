@@ -246,7 +246,7 @@ def run(seconds, busy_ms, scenario):
             stamp = start + round(n * 1e9 / 72)
             time.sleep(max(0, (stamp - now()) / 1e9))
             if scenario == "input-loss" and n == 126:
-                time.sleep(0.100)
+                time.sleep(0.160)
                 break
             if scenario == "input-jitter" and 130 <= n < 134:
                 continue  # 69.44 ms between producer timestamps.
@@ -330,9 +330,11 @@ def run(seconds, busy_ms, scenario):
         "expired-results": "ik_no_valid_result",
     }
     expected_fault = {"feedback-loss": "stale_lowstate", "tracking-jump": "tracking_error"}.get(scenario)
-    unexpected_release = info["last_release_reason"] not in (None, expected_release.get(scenario)) or (
-        info["phase"] == "fault" and info["reason"] != expected_fault
-    )
+    unexpected_release = info["last_release_reason"] not in (
+        None,
+        expected_release.get(scenario),
+        expected_fault,
+    ) or (info["phase"] == "fault" and info["reason"] != expected_fault)
     expected_loss = scenario in expected_release or expected_fault is not None
     unplanned_reset = not expected_loss and (not info["mapped"] or info["mapping_epoch"] != 1)
 
@@ -409,7 +411,7 @@ def run(seconds, busy_ms, scenario):
                 active_span_s=round(duration, 3),
                 send_hz=round((len(writes) - 1) / duration, 2) if duration else None,
                 over_budget={
-                    key: sum(v > 20_000_000 for v in stats[key])
+                    key: sum(v > 20_000_000 for v in stats.get(key, ()))
                     for key in ("cycle", "ik_wall", "writer", "period")
                 },
                 unexpected_holds=unexpected_holds,

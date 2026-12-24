@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import unittest
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -88,6 +89,7 @@ class LivePath(unittest.TestCase):
         self.arm.start = Mock()
         self.node = Mock()
         self.state = Mock()
+        self.state.feedback_history.return_value = None
         self.state.servo_feedback.side_effect = lambda: (self.node.state, self.node.stamp / 1e9)
         factory = patch.object(device, "pnd_adam_msg_dds__LowCmd_", packet, create=True)
         factory.start()
@@ -380,6 +382,8 @@ class LivePath(unittest.TestCase):
     def test_sustained_gap_while_holding_must_unload(self):
         self.engage()
         self.send()
+        self.time += 40_000_000
+        self.tick()
         self.time += 60_000_000
         # The output clock still ticks. Simulate silent input, not a writer stall.
         self.tick()
@@ -452,6 +456,7 @@ class LivePath(unittest.TestCase):
         self.tick()
         self.assertEqual(self.card.latest_output["sequence"], self.seq - 2)
         self.assertEqual(self.card.ik.result(timeout=1)[0].frame["sequence"], self.seq)
+        self.time += 20_000_000
         self.tick()
         self.assertEqual(self.card.latest_output["sequence"], self.seq)
         self.assertIsNone(self.card.ik)
@@ -553,23 +558,26 @@ class LivePath(unittest.TestCase):
         self.tick()
         self.time += 47_187_000
         self.tick()
-        self.time += 12_813_000
+        self.time += 52_813_000
+        f["received_monotonic_ns"] = self.time - 20_000_000
         self.card.receive(self.card.token, json.dumps(f))
         event = self.card.info()["release_events"][-1]
         self.assertEqual(event["reason"], "input_stale")
-        self.assertEqual(event["limit"]["age_ms"], 80)
+        self.assertEqual(event["limit"]["age_ms"], 120)
         self.assertFalse(self.card.info()["mapped"])
 
     def test_real_active_gap_rejects_new_gripped_pose(self):
         self.engage()
+        self.time += 40_000_000
+        self.tick()
         self.time += 60_000_000
         self.tick()
         self.send(grip=1.0, right=0.04)
         info = self.card.info()
         self.assertEqual(info["phase"], "releasing")
         self.assertEqual(info["last_release_reason"], "input_stale")
-        self.assertEqual(info["input_stats"]["last_timeout"]["gap_ms"], 80)
-        self.assertEqual(info["release_events"][-1]["limit"], {"age_ms": 80.0, "limit_ms": 80.0})
+        self.assertEqual(info["input_stats"]["last_timeout"]["gap_ms"], 120)
+        self.assertEqual(info["release_events"][-1]["limit"], {"age_ms": 120.0, "limit_ms": 120.0})
         self.assertEqual(info["release_events"][-1]["input_age_ms"], 0)
         self.assertFalse(info["mapped"])
 
@@ -1197,7 +1205,7 @@ class LivePath(unittest.TestCase):
         self.engage(30)
         self.send(grip=1.0, right=0.08, trigger=1.0)
         q = self.q.copy()
-        for _ in range(4):
+        for _ in range(6):
             self.time += 20_000_000
             self.tick()
             np.testing.assert_array_equal(self.q, q)
@@ -1519,6 +1527,134 @@ class LivePath(unittest.TestCase):
         power._refresh()
         self.assertTrue(power.power_ready())
 
+    def test_poll_distinguishes_empty_read_error_and_cache_error(self):
+        plugin = object.__new__(device.StatePlugin)
+        plugin._reads = deque(maxlen=128)
+        stop = threading.Event()
+        msg = NS(tick=518618, sample_info=NS(source_timestamp=123, publication_handle=42))
+
+        class Reader:
+            ReadChecked = Mock(side_effect=[RuntimeError(), None, msg, msg])
+
+        plugin._lowstate_sub = Reader()
+        plugin._node = Mock()
+        plugin._node.update_state.side_effect = [ValueError(), 12]
+        delays = []
+
+        def wait(delay):
+            delays.append(delay)
+            return False
+
+        stop.wait = wait
+        stop.is_set = lambda: len(plugin._reads) == 4
+        with patch.object(device.time, "monotonic_ns", return_value=1000):
+            plugin._poll_dds(stop)
+        rows = plugin.feedback_history()["attempts"]
+        self.assertEqual(
+            [r.get("error") for r in rows], ["read:RuntimeError", "empty", "update:ValueError", None]
+        )
+        self.assertEqual(delays, [0.01] * 3)
+        self.assertEqual((rows[-1]["source_ns"], rows[-1]["publisher"], rows[-1]["lock_ns"]), (123, 42, 12))
+
+    def test_repeated_feedback_holds_target_but_recovery_jump_still_faults(self):
+        self.q[27] = -0.5565480589866638
+        self.engage()
+        self.send(grip=1)
+        seed = self.q.copy()
+        self.node.state.tick = self.card.written_tick
+        for _ in range(4):
+            self.card.receive(self.card.token, json.dumps(self.frame(grip=1, right=0.05)))
+            self.card.ik.result(timeout=1)
+            self.arm._write_command(0.02)
+            np.testing.assert_array_equal(self.card.q, seed)
+        self.assertEqual(self.card.ik_stats["feedback_holds"], 4)
+        self.assertGreater(self.card.ik_stats["discarded"], 0)
+        self.time = self.node.stamp + 101_704_765
+        self.q[27] = -0.9012088775634766
+        self.sample()
+        self.node.state.tick = self.card.written_tick + 3
+        self.arm._write_command(0.02)
+        self.assertEqual(self.card.fault, "tracking_error")
+        self.assertEqual(self.card.last_release_reason, "tracking_error")
+        self.assertEqual(self.card.last_limit["axis"], 27)
+        self.assertAlmostEqual(self.card.last_limit["error_rad"], 0.344661, places=6)
+        self.assertEqual(self.pub.Write.call_count, 6)
+        self.assertIsNone(self.card.fault_traces[-1]["cycles"][-1]["written_q"])
+
+    def test_new_tick_resumes_with_fresh_pose_and_one_bounded_step(self):
+        self.engage()
+        before = self.q.copy()
+        for _ in range(5):
+            self.card.receive(self.card.token, json.dumps(self.frame(grip=1, right=0.05)))
+            self.card.ik.result(timeout=1)
+            self.arm._write_command(0.02)
+            np.testing.assert_array_equal(self.card.q, before)
+        last = self.seq
+        self.send(grip=1, right=0.06)
+        self.assertEqual(self.card.latest_output["sequence"], last)
+        self.assertGreater(abs(self.q - before).max(), 0)
+        self.assertLessEqual(abs(self.q - before).max(), 0.01000001)
+
+    def test_repeat_does_not_hide_stale_feedback(self):
+        self.engage()
+        for _ in range(8):
+            self.card.receive(self.card.token, json.dumps(self.frame(grip=1, right=0.05)))
+            self.arm._write_command(0.02)
+        self.assertEqual(self.card.fault, "stale_lowstate")
+        self.assertEqual(self.card.last_limit["age_ms"], 160)
+
+    def test_retakeover_uses_new_whole_body_seed_and_actual_packet(self):
+        self.engage()
+        self.send(grip=1, right=0.03)
+        self.chord("yb")
+        for _ in range(78):
+            self.send()
+        terminal = self.card.previous_terminal
+        self.assertEqual(terminal["kp"][27], 0)
+        self.q[27] -= 0.2
+        self.q[12] += 0.01
+        self.chord("xa")
+        self.send()
+        seed = self.q.copy()
+        self.send(grip=1)
+        packet = self.card.takeover_packet
+        self.assertEqual((packet["kp"][27], packet["kd"][27]), (100, 2))
+        self.assertEqual(packet["mode"], (1,) * 31)
+        self.assertEqual(packet["q"], tuple(m.q for m in self.pub.Write.call_args.args[0].motor_cmd))
+        np.testing.assert_array_equal(packet["q"], seed)
+        self.assertEqual(self.card.history[-1]["packed_error_rad"], 0)
+        self.assertIs(self.card.previous_terminal, terminal)
+
+    def test_observed_silence_ages_hold_pending_open_and_regrip(self):
+        self.engage()
+        for age in (98_205_000, 80_197_000, 81_050_000, 83_314_000):
+            before = self.q.copy()
+            for dt in (20_000_000,) * 3 + (age - 60_000_000,):
+                self.time += dt
+                self.tick()
+            self.send(grip=1, right=0.05)
+            self.assertEqual(self.card.info()["phase"], "hold")
+            self.send()
+            self.send(grip=1, right=0.04)
+            self.assertEqual(self.card.info()["phase"], "active")
+            np.testing.assert_array_equal(self.q, before)
+        self.assertEqual(self.card.op.epoch, 1)
+        self.assertFalse(self.card.release_events)
+
+    def test_late_input_is_diagnostic_only_during_unload(self):
+        self.engage()
+        for _ in range(6):
+            self.time += 20_000_000
+            self.tick()
+        event = self.card.release_events[-1]
+        self.assertEqual(event["limit"]["age_ms"], 120)
+        self.send(grip=1, space_epoch=2)
+        self.assertNotIn("gap_ms", event["timeout"])
+        self.send(grip=1)
+        self.assertEqual(event["timeout"]["gap_ms"], 160)
+        self.assertEqual(self.card.info()["phase"], "releasing")
+        self.assertFalse(self.card.op.engaged)
+
     def test_repeated_tick_does_not_refresh_state(self):
         node = object.__new__(device._StatePublisherNode)
         node._latest_state = None
@@ -1526,9 +1662,11 @@ class LivePath(unittest.TestCase):
         node._lock = threading.Lock()
         with patch.object(device.time, "monotonic", side_effect=[1, 2, 3]):
             node.update_state(NS(tick=11))
-            node.update_state(NS(tick=11))
+            msg = NS(tick=11)
+            node.update_state(msg)
             self.assertEqual(node.servo_feedback()[1], 1)
-            node.update_state(NS(tick=12))
+            msg.tick = 12
+            node.update_state(msg)
             self.assertEqual(node.servo_feedback()[1], 3)
 
     def test_release_write_rejected(self):

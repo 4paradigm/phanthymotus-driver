@@ -63,11 +63,11 @@ PICO 和 Adam 驱动同在运控板，使用相同 Linux 启动时钟、ROS 2 �
 | max_delivery_ms、stale_frames | 已接收帧从 PICO 驱动到 Adam 进锁校验时的最大本机延迟，以及时间戳超出有效范围而被拒绝的帧数 |
 | timeouts | 已有输入超过时限的事件数，连续静默只计一次。即使没有下一帧也能检测，触发卸力后不把卸力时间计入帧间隔 |
 
-接管后，输入年龄一旦超过 60 ms 即取消本次握持，不能继续推进旧目标。在反馈、供电及写通道正常时，仅允许保持上次成功目标至上次收帧后 80 ms 的判定点。
+接管后，输入年龄一旦超过 60 ms 即取消本次握持，不能继续推进旧目标。在反馈、供电及写通道正常时，仅允许保持上次成功目标至上次收帧后 120 ms 的判定点。
 
 - 短时恢复且仍为同一跟踪空间时，状态为 hold，原因可能为 input_gap_regrip。**双手松开握把和扳机再双握即可**，无需重新 X+A。一直握住不会自行恢复。保持包仍施加增益，实测关节可能继续接近上一成功目标。
-- 若输入仍未恢复，达到 80 ms 后首次检测即清除标定并卸力。已过期的到达帧、丢失跟踪、切换连接或空间等仍直接取消标定。卸力完成后须重新 X+A。60 ms 写入断档保护优先，不能用保持窗口延长。
-- info.input_stats.limit_ms 为运动截止年龄，release_ms 为持续静默的卸力判据。last_timeout 记录首次失效现场，release_events 中另记实际卸力判据。调度和采样可能使检测时刻晚于判据。
+- 若输入仍未恢复，达到 120 ms 后首次检测即清除标定并卸力。已过期的到达帧、丢失跟踪、切换连接或空间等仍直接取消标定。卸力完成后须重新 X+A。60 ms 写入断档保护优先，不能用保持窗口延长。
+- info.input_stats.limit_ms 为运动截止年龄，release_ms 为持续静默的卸力判据。last_timeout 记录首次失效现场，release_events 中另记实际卸力判据。静默卸力事件的 timeout 记录首次超时，若同源新帧在卸力过程中抵达，还会补充 next_sequence、收帧间隔 gap_ms 和本机延迟 delivery_ms，不接纳运动指令。调度和采样可能使检测时刻晚于判据。
 
 新诊断字段、基准结果及验收方法见 [遥操时序复盘](TELEOP_TIMING.md)。
 
@@ -79,7 +79,7 @@ PICO 和 Adam 驱动同在运控板，使用相同 Linux 启动时钟、ROS 2 �
 - 可视化 URDF 缺腕滚转。采用 pndbotics/pnd_mujoco 的 adam_pro.xml（84873eb3）躯干至腕滚转轴的七轴变换，关节边界取控制器 adam_sp_pro URDF 和 joints_info 的交集。按标定时头显水平朝向对齐前、左、上坐标，双握锁定手柄和腕中心。手柄相对旋转变换到躯干坐标后作用于起始腕姿态。
 - 复用 adam-studio 的阻尼思路，位置与转角联合求解，正则项 0.00005，以 0.105 m 掌长加权姿态。肩偏航与肘屈曲作为软约束，在伸直处引导屈肘。目标按可达半径投影，关节饱和时重解。跟踪点是腕中心，未标定掌心 TCP。commanded_ik_error_mm 仅反映指令正解与目标之差。
 - 沿用 adam_follow 的单次局部位移范围 0.18 m。腕中心不越过同侧肩安装平面（距中线 0.165094 m）。单次采样跳过一掌长或腕滚转单侧限位 0.907 rad、累计相对转角超过 90° 时要求重握。最大腕倍率 0.6 在 90° 时接近单轴活动范围，仍受逐轴限位约束。以上为工程约束，不能保证防碰撞。
-- [#1001 的实测记录](https://github.com/4paradigm/phanthymotus-driver/pull/1001#issuecomment-7982819369)给出 306 个静止样本峰值 0.11042 rad/s、500 个 LowState 样本最大年龄 54.5 ms。采用静止门限 0.15 rad/s、反馈上限 150 ms，重复 tick 不刷新。PAC 以 2 Hz 轮询，最多接受两个轮询周期内的完整样本。现场仍需核验负载下的抖动和延迟。
+- [#1001 的实测记录](https://github.com/4paradigm/phanthymotus-driver/pull/1001#issuecomment-7982819369)给出 306 个静止样本峰值 0.11042 rad/s、500 个 LowState 样本最大年龄 54.5 ms。采用静止门限 0.15 rad/s、反馈上限 150 ms，重复 tick 不刷新。已发过该 tick 时只维持上一成功姿态，记入 ik_stats.feedback_holds。新反馈通过偏差和时效检查后才可继续，不补步。PAC 以 2 Hz 轮询，最多接受两个轮询周期内的完整样本。现场仍需核验负载下的抖动和延迟。
 - 单一 LowCmd 线程按名义 50 Hz 运行，实际频率受调度和 DDS 影响。每关节上限 0.5 rad/s，每次最多积分 20 ms。沿用已发目标相对实测角的最大允许偏差 0.15 rad。已发目标越限立即停发。新目标预计进一步扩大偏差时，从 0.09 rad 起降低该次双臂步长上限，预计超过 0.12 rad 则保持上一成功目标。连续同轴阻挡达到 300 ms 记为 tracking_stalled，开始受控卸力。减小偏差的反向步可通过。PICO 输入及写循环另设更短的 60 ms 时限，约三个输出周期、四个 72 Hz 输入周期。每帧最多推进一次。
 - 2026-12-21 手部预接触测试在约 40% 和 43% 出现右手异常，故上限收至前一档 30%，默认禁用。5% 扳机死区和 30% 上限需现场空载复核，不能据此认定夹持力安全。
 
@@ -120,3 +120,5 @@ fault_traces 保留最近两次异常，每次最多 150 个采样周期（名�
 - cycles 中 previous_q 为上一成功目标，measured_q 和 measured_dq 为本次反馈，ik_q 为本代有效候选，written_q 仅在写成功后填充。数组按 17–30 排列，右肩俯仰在数组下标 7。axis 和 held_axis 用全身零基编号。
 - error_rad 比较 previous_q 对应的全身目标与当前反馈，held_error_rad 只看其余 17 轴。grips 为左右握把，engaged、paused、lead_hold、releasing 和 generation 用于区分保持原因。mode_pr、arm_modes 来自反馈，缺失时为空。
 - received_ns、callback_ns、decoded_ns、admitted_ns 分别对应本机收帧、进入回调、完成校验、持锁接收。source_ns 是设备时间，只比较同源差值。feedback_ns 是最近 tick 变化的本机观测时间。write_ns 取成功 Write 调用前的最终检查点，interval_ms 为相邻成功包的间隔，dds_duration_ns 为调用时长。不能从软件时间戳推断电机实际执行时刻。
+- feedback_hold 表示反馈 tick 重复时保持上次目标。packed_error_rad 比较组装后的 31 轴 q 与待发目标。elbow_kp 是右肘写入增益。takeover_packet 与 previous_terminal 分别保留本次接管首包和上次已确认卸力末包的 q、kp、kd 与模式，缺失时为空。软件回执不代表电机执行确认。
+- lowstate.attempts 保留故障前最多 128 次轮询。用 received_ns 减 start_ns 看读取耗时，end_ns 减 received_ns 看更新耗时，对照 lock_ns 与 cpu_ns。started_ns 非空表示冻结时有轮询尚未结束。error 区分空读、读取异常和缓存更新异常。elbow_q、elbow_dq、elbow_tau_est 对应右肘。publisher 是 DDS 发布端句柄。这里的 source_ns 对应 cycles.dds_source_ns，按同一发布端比较差分，不能与主机单调时钟直接相减。

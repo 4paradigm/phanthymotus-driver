@@ -93,8 +93,8 @@ class Operator:
                 mapped=self.align is not None,
                 engaged=self.engaged,
             )
-            # Cancel motion now. Allow at most one output slot for a fresh
-            # sample before unloading. Held buttons never re-enable motion.
+            # Cancel motion now. Allow one delivery window while holding.
+            # Neither stale motion nor a held grip can cross this boundary.
             if holding and MAX_AGE_NS < age < self.release_age_ns:
                 self.reset("input_gap_regrip", forget=False)
             else:
