@@ -1552,7 +1552,7 @@ Each hook entry maps a `hook_id` to an action + params that will be called direc
 | `on_kws_wakeup` | Wake word detected | LED solid / chime |
 | `on_thinking` | LLM turn starts | LED breathe animation |
 | `on_error` | LLM call fails after retries | LED red flash |
-| `on_speaking` | A speaker starts speaking (perception TTS; A3 `tts` card on `speak`). Perception engines (and the A3 `tts` card) attach `params: {"error": true}` when the utterance reports a failure (`speak` called with `error: true`) | LED / face talking |
+| `on_speaking` | A speaker starts speaking (perception TTS; A3 `tts` card on `speak`). Perception engines (and the A3 `tts` card) attach `params: {"error": true}` when the utterance reports a failure (`speak` called with `error: true`); on a normal utterance the `error` key is absent, so read it with a default (`args.get("error")`) | LED / face talking |
 | `on_idle` | LLM turn ends — every turn, including failed ones (fired alongside `on_error`, arrival order not guaranteed). Speakers also fire it when speech ends; the A3 `tts` card adds `{"after_speech": true}` | LED / face back to idle |
 | `on_interrupt_speak` | User barge-in (speech) | Stop TTS |
 | `on_interrupt_motion` | Emergency stop | Stop locomotion |
@@ -1567,7 +1567,8 @@ subscribe it to `on_interrupt_speak` or `on_interrupt_all`.
 
 `on_notify` fires with `extra_params={"text": "..."}` — the text is merged into whatever static
 `action`/`params` your binding declares (fire params override a binding's static params on the
-same key). A speech-capable tool typically just needs `{"action":
+same key, but not its `action`, which is assigned after the merge). A speech-capable tool
+typically just needs `{"action":
 "speak"}` (the merged `text` key lines up with its own `speak` action). A device with no speaker
 (e.g. a drone) can bind its LED tool instead, e.g. `{"action": "set_effect", "params": {"pattern":
 "notify_blink"}}` — the unused `text` key in the merged args is harmless (hook calls skip schema
@@ -1575,7 +1576,8 @@ validation) and the LED just blinks per its own fixed pattern.
 
 `on_notify` also carries `"error": true` when the narration reports a failure: the narrator marks
 such lines `[ERROR]`, agent-core strips the marker before the text is spoken, and `error` rides
-along so a face/LED card can show an error state first.
+along so a face/LED card can show an error state first. This field exists once phanthymotus#537
+lands; until then `on_notify` carries only `text`.
 
 `on_notify` is **not** a true interrupt, and unlike every other hook here it does not fully bypass
 the barrier: it narrates so the user isn't left in silence during a long tool-calling turn, so it
