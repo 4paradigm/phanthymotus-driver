@@ -37,6 +37,7 @@ plugins:
     enabled: true
     sample_rate_hz: 16000
     channels: 1
+    xos_http_base: "http://192.168.8.100:1888"
   speaker:
     enabled: true
     device: "hw:2,0"
