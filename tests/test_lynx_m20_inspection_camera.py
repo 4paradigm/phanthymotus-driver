@@ -14,10 +14,10 @@ from deep_robotics.lynx_m20.hikvision_config import camera_config
 class CardTest(unittest.TestCase):
     def test_no_boot_capture(self):
         card = Camera(None, "test", Camera.PREFIX, {})
-        card.client.request = Mock()
+        card.client.credentials = Mock()
         card.start()
         self.assertEqual("error", card.dispatch("start", {})["state"])
-        card.client.request.assert_not_called()
+        card.client.credentials.assert_not_called()
         self.assertEqual("idle", card.dispatch("stop", {})["state"])
 
     def test_env_file_switches_overlay_only_the_camera_section(self):
@@ -27,7 +27,7 @@ class CardTest(unittest.TestCase):
         defaults = image["inspection_camera"]
         self.assertIs(False, defaults["enabled"])
         self.assertIs(False, defaults["allow_insecure_rtsp"])
-        self.assertIsNone(defaults["tls_server_name"])
+        self.assertNotIn("snapshot_channel_id", defaults)
         for env, enabled, rtsp in [
             ({}, False, False),
             (
@@ -55,10 +55,6 @@ class CardTest(unittest.TestCase):
             )
         with patch.dict(os.environ, {"M20_INSPECTION_CAMERA_ENABLED": "false"}, clear=True):
             self.assertIs(False, camera_config({"inspection_camera": {"enabled": True}})["enabled"])
-        with patch.dict(
-            os.environ, {"M20_HIKVISION_TLS_SERVER_NAME": " device-cert-name "}, clear=True
-        ):
-            self.assertEqual("device-cert-name", camera_config(image)["tls_server_name"])
         self.assertEqual({}, camera_config({}))
         self.assertIs(False, image["inspection_camera"]["enabled"])
 

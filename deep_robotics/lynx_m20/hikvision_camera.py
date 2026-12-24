@@ -5,12 +5,12 @@ import time
 from array import array
 
 from common.vendor_runtime import action_schema, tool
-from deep_robotics.lynx_m20.hikvision_client import Client, positive_id, tls_settings
+from deep_robotics.lynx_m20.hikvision_client import Client
 from deep_robotics.lynx_m20.hikvision_video import (
-    CAMERA_INPUTS,
     MAX_FRAME,
     PREVIEW_SCHEMA,
     Video,
+    VideoError,
     video_settings,
 )
 
@@ -55,7 +55,6 @@ def jpeg_dimensions(raw: bytes) -> tuple[int, int]:
 
 class Camera:
     PREFIX = "inspection_camera"
-    MAX_RETRIES = 3
     STOP_TIMEOUT_S = 2.5
 
     def __init__(self, nodes, namespace, name, cfg, client=None):
@@ -78,6 +77,7 @@ class Camera:
         self.first_frame_s = None
         self.output_bytes = self.decoded = self.dropped = 0
         self.metrics_start = None
+        self.metrics_base = 0
         self.max_queue_age = 0.0
 
     def get_tool(self) -> dict:
@@ -120,21 +120,14 @@ class Camera:
         msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(time.time_ns(), 1_000_000_000)
         return msg
 
-    def _read(self) -> bytes:
-        channel = positive_id(self.cfg.get("snapshot_channel_id"))
-        if CAMERA_INPUTS.get(self.name) != channel // 100:
-            raise ValueError("snapshot channel does not belong to this physical camera")
-        return self.client.request(
-            f"/ISAPI/Streaming/channels/{channel}/picture", max_bytes=MAX_FRAME
-        )
-
     def info(self) -> dict:
         with self.lock:
             running = (
                 self.worker is not None and self.worker.is_alive() and not self.cancel.is_set()
             )
             age = time.monotonic() - self.last if self.last is not None else None
-            duration = self.last - self.metrics_start if self.last and self.metrics_start else 0
+            duration = self.last - self.metrics_start if age is not None else 0
+            channel = self.cfg.get("rtsp_channel_id")
             if running:
                 state = "running"
             elif self.error or self.video is not None or (self.worker and self.worker.is_alive()):
@@ -153,21 +146,16 @@ class Camera:
                 "retries": self.retries,
                 "preview_dimensions": self.dimensions,
                 "source": self.source,
-                "degraded": self.source == "jpeg_fallback",
-                "rtsp_channel_id": self._channel_for_info("rtsp_channel_id"),
+                "rtsp_channel_id": channel if type(channel) is int else None,
                 "first_frame_s": self.first_frame_s,
                 "output_bytes": self.output_bytes,
-                "output_fps": (self.count - 1) / duration if duration > 0 else None,
+                "output_fps": (self.count - self.metrics_base) / duration if duration > 0 else None,
                 "decoded_frames": self.decoded + (self.video.frames if self.video else 0),
                 "dropped_frames": self.dropped + (self.video.overwritten if self.video else 0),
                 "max_queue_age_s": self.max_queue_age,
                 "camera_info": [self._camera_info()],
                 "topic_out": self.topic_out,
             }
-
-    def _channel_for_info(self, key):
-        value = self.cfg.get(key)
-        return value if type(value) is int else None
 
     def _camera_info(self):
         from common.camera_info import build
@@ -184,7 +172,7 @@ class Camera:
             vendor={"note": "HIKMICRO visible-light preview"},
         )
 
-    def _publish(self, frame: bytes, captured: float, source: str) -> None:
+    def _publish(self, frame: bytes, captured: float) -> None:
         dimensions = jpeg_dimensions(frame)
         if self.cancel.is_set():
             return
@@ -193,16 +181,16 @@ class Camera:
         now = time.monotonic()
         with self.lock:
             self.count += 1
+            if self.last is None:
+                self.metrics_start = now
+                self.metrics_base = self.count
             self.last = now
             self.dimensions = list(dimensions)
-            self.source = source
-            self.error = (
-                "RTSP unavailable; low-rate JPEG fallback" if source == "jpeg_fallback" else None
-            )
+            self.source = "rtsp"
+            self.error = None
             self.output_bytes += len(frame)
             self.max_queue_age = max(self.max_queue_age, queue_age)
-            if self.metrics_start is None:
-                self.metrics_start = now
+            if self.first_frame_s is None:
                 self.first_frame_s = now - self.started_at
 
     def _loop(self, credentials=None) -> None:
@@ -231,15 +219,19 @@ class Camera:
                 while not self.cancel.is_set():
                     sample = video.next_frame()
                     if sample is not None:
-                        self._publish(*sample, "rtsp")
+                        self._publish(*sample)
                         failures = 0
-            except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError):
+            except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError) as exc:
                 if not self.cancel.is_set():
                     failures += 1
                     with self.lock:
                         self.retries += 1
                         self.last = None
-                        self.error = "RTSP source unavailable or invalid; reconnecting"
+                        # Decoder exceptions may contain credentials. Only expose fixed reasons.
+                        if isinstance(exc, VideoError):
+                            self.error = f"{exc}; reconnecting"
+                        else:
+                            self.error = "RTSP source unavailable or invalid; reconnecting"
             finally:
                 if video:
                     try:
@@ -255,21 +247,6 @@ class Camera:
                             self.video = None
             if self.cancel.is_set():
                 break
-            if failures >= self.MAX_RETRIES and self.cfg.get("jpeg_fallback") is True:
-                # A fallback is explicit and visibly degraded; retry RTSP after
-                # five low-rate samples instead of staying degraded forever.
-                for _ in range(5):
-                    if self.cancel.is_set():
-                        break
-                    try:
-                        frame = self._read()
-                        self._publish(frame, time.monotonic(), "jpeg_fallback")
-                    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
-                        with self.lock:
-                            self.last = None
-                            self.error = "RTSP and JPEG fallback unavailable"
-                    if self.cancel.wait(1):
-                        break
             if self.cancel.wait(min(2 ** min(failures - 1, 3), 8)):
                 break
 
@@ -280,19 +257,10 @@ class Camera:
             raise ValueError("preview publisher not registered")
         if cfg.get("allow_insecure_rtsp") is not True:
             raise ValueError("RTSP not authorized")
-        reason = "invalid preview settings"
         try:
             video_settings(cfg)
-            if cfg.get("jpeg_fallback") is True:
-                reason = "invalid fallback channel"
-                channel = positive_id(cfg.get("snapshot_channel_id"))
-                if CAMERA_INPUTS.get(self.name) != channel // 100:
-                    raise ValueError(reason)
-                if cfg.get("scheme", "https") == "https":
-                    reason = "invalid fallback TLS settings"
-                    tls_settings(cfg)
         except (ValueError, KeyError, TypeError) as exc:
-            raise ValueError(reason) from exc
+            raise ValueError("invalid preview settings") from exc
 
     def _launch(self, cfg: dict, credentials) -> dict:
         # Only replace an active stream after the candidate passed preflight.
@@ -404,7 +372,7 @@ class Camera:
             return result if args is None else configured
 
     def dispatch(self, action: str, args: dict) -> dict:
-        if action in ("info", self.name, self.PREFIX):
+        if action in ("info", self.name):
             return self.info()
         if action == "stop":
             return self.stop()

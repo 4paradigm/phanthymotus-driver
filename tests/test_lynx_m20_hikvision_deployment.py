@@ -37,7 +37,6 @@ def test_service_has_explicit_hikvision_secrets():
         in (
             "M20_INSPECTION_CAMERA_ENABLED",
             "M20_HIKVISION_ALLOW_INSECURE_RTSP",
-            "M20_HIKVISION_TLS_SERVER_NAME",
         )
         for key in service["environment"]
     )

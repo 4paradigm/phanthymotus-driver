@@ -13,6 +13,8 @@ from urllib.parse import quote
 from deep_robotics.lynx_m20.hikvision_client import positive_id
 
 MAX_FRAME = 8 * 1024 * 1024
+CLOSE_STEP_S = 0.5
+FRAME_TIMEOUT_S = 8
 # Physical input behind each card's channel family.
 CAMERA_INPUTS = {"inspection_camera": 1}
 
@@ -22,7 +24,6 @@ PREVIEW_SCHEMA = {
     "preview_width": {"type": "integer", "minimum": 2, "maximum": 2688, "default": 704},
     "preview_height": {"type": "integer", "minimum": 2, "maximum": 1520, "default": 576},
     "jpeg_quality": {"type": "integer", "minimum": 1, "maximum": 31, "default": 5},
-    "jpeg_fallback": {"type": "boolean", "default": False},
 }
 
 
@@ -32,10 +33,6 @@ def video_settings(cfg: dict, *, require_transport: bool = True) -> tuple[dict, 
     settings = {}
     for key, rule in PREVIEW_SCHEMA.items():
         value = cfg.get(key, rule["default"])
-        if rule["type"] == "boolean":
-            if type(value) is not bool:
-                raise ValueError("invalid JPEG fallback setting")
-            continue
         if type(value) is not int or not rule["minimum"] <= value <= rule["maximum"]:
             raise ValueError("invalid video setting")
         settings[key] = value
@@ -47,6 +44,10 @@ def video_settings(cfg: dict, *, require_transport: bool = True) -> tuple[dict, 
     if CAMERA_INPUTS.get(cfg.get("camera_name")) != channel // 100:
         raise ValueError("RTSP channel does not belong to this physical camera")
     return settings, host, port, channel
+
+
+class VideoError(RuntimeError):
+    """Fixed diagnostic safe to expose to the preview operator."""
 
 
 class Video:
@@ -133,10 +134,13 @@ class Video:
         try:
             return self.pending.get(timeout=timeout)
         except queue.Empty:
-            if self.process.poll() is not None or not self.reader.is_alive():
-                raise RuntimeError("RTSP decoder exited")
-            if time.monotonic() - (self.last or self.started) > 8:
-                raise RuntimeError("RTSP frame timeout")
+            if self.process.poll() is not None:
+                raise VideoError("RTSP decoder exited")
+            if not self.reader.is_alive():
+                raise VideoError("RTSP reader exited")
+            since = self.started if self.last is None else self.last
+            if time.monotonic() - since >= FRAME_TIMEOUT_S:
+                raise VideoError("RTSP frame timeout")
             return None
 
     def close(self):
@@ -152,19 +156,19 @@ class Video:
                 except ProcessLookupError:
                     pass
                 try:
-                    self.process.wait(timeout=0.75)
+                    self.process.wait(timeout=CLOSE_STEP_S)
                 except subprocess.TimeoutExpired:
                     try:
                         self.process.kill()
                     except ProcessLookupError:
                         pass
                     try:
-                        self.process.wait(timeout=0.75)
+                        self.process.wait(timeout=CLOSE_STEP_S)
                     except subprocess.TimeoutExpired:
                         raise RuntimeError("RTSP decoder did not stop") from None
             reader = getattr(self, "reader", None)
             if reader and reader.ident is not None:
-                reader.join(timeout=0.75)
+                reader.join(timeout=CLOSE_STEP_S)
                 if reader.is_alive():
                     raise RuntimeError("RTSP reader did not stop")
         finally:

@@ -28,7 +28,6 @@ def config():
         "host": "127.0.0.1",
         "camera_name": "inspection_camera",
         "rtsp_channel_id": 102,
-        "snapshot_channel_id": 101,
         "allow_insecure_rtsp": True,
     }
 
@@ -58,16 +57,14 @@ class VideoTests(unittest.TestCase):
             [{"topic": "/test/lynx_m20/inspection_camera", "format": "image/jpeg"}],
             definition["topic_out"],
         )
+        self.assertNotIn("jpeg_fallback", definition["configSchema"]["properties"])
         self.assertNotIn("snapshot", definition["inputSchema"]["properties"]["action"]["enum"])
-        card.client.request = Mock()
         with self.assertRaises(ValueError):
             card.dispatch("snapshot", {})
-        card.client.request.assert_not_called()
 
     def card(self):
         client = Mock()
         client.credentials.return_value = ("synthetic-user", "synthetic-password")
-        client.request.return_value = JPEG
         card = Camera(None, "test", "inspection_camera", config(), client)
         card.pub = Mock()
         card._message = lambda frame: frame
@@ -76,11 +73,6 @@ class VideoTests(unittest.TestCase):
     def test_physical_lanes_cannot_alias(self):
         with self.assertRaises(ValueError):
             video_settings({**config(), "rtsp_channel_id": 202})
-        card = self.card()
-        card.cfg["snapshot_channel_id"] = 201
-        with self.assertRaises(ValueError):
-            card._read()
-        card.client.request.assert_not_called()
 
     def test_invalid_configuration_rejected(self):
         for key, value in (
@@ -89,7 +81,6 @@ class VideoTests(unittest.TestCase):
             ("preview_width", 1),
             ("preview_height", 10000),
             ("rtsp_port", False),
-            ("jpeg_fallback", "yes"),
         ):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 video_settings({**config(), key: value})
@@ -129,14 +120,85 @@ class VideoTests(unittest.TestCase):
         self.assertIsNotNone(spawn.call_args.kwargs["stderr"])
         self.assertEqual(["-m", "deep_robotics.lynx_m20.hikvision_video"], command[-2:])
 
+    def test_stall_limit_and_decoder_exit_are_distinct(self):
+        process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO())
+        process.poll.return_value = None
+        with (
+            patch("deep_robotics.lynx_m20.hikvision_video.subprocess.Popen", return_value=process),
+            patch("deep_robotics.lynx_m20.hikvision_video.threading.Thread") as thread,
+            patch("deep_robotics.lynx_m20.hikvision_video.time.monotonic", return_value=10) as now,
+        ):
+            video = Video(config(), ("u", "p"))
+            try:
+                now.return_value = 17.99
+                self.assertIsNone(video.next_frame(timeout=0))
+                now.return_value = 18
+                with self.assertRaisesRegex(RuntimeError, "RTSP frame timeout"):
+                    video.next_frame(timeout=0)
+                video.last = 17
+                self.assertIsNone(video.next_frame(timeout=0))
+                thread.return_value.is_alive.return_value = False
+                with self.assertRaisesRegex(RuntimeError, "RTSP reader exited"):
+                    video.next_frame(timeout=0)
+                thread.return_value.is_alive.return_value = True
+                process.poll.return_value = 1
+                with self.assertRaisesRegex(RuntimeError, "RTSP decoder exited"):
+                    video.next_frame(timeout=0)
+            finally:
+                thread.return_value.is_alive.return_value = False
+                video.close()
+
+    def test_stop_has_slack_after_full_decoder_cleanup(self):
+        import subprocess
+
+        process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO())
+        process.poll.return_value = None
+        process.wait.side_effect = [subprocess.TimeoutExpired("decoder", 1), 0]
+        with (
+            patch("deep_robotics.lynx_m20.hikvision_video.subprocess.Popen", return_value=process),
+            patch("deep_robotics.lynx_m20.hikvision_video.threading.Thread") as thread,
+        ):
+            thread.return_value.is_alive.return_value = False
+            video = Video(config(), ("u", "p"))
+            video.close()
+        process.kill.assert_called_once()
+        waits = sum(call.kwargs["timeout"] for call in process.wait.call_args_list)
+        waits += thread.return_value.join.call_args.kwargs["timeout"]
+        self.assertGreaterEqual(Camera.STOP_TIMEOUT_S - waits - 0.2, 0.5)
+
+    def test_reconnect_resets_fps_but_keeps_total_frames(self):
+        card = self.card()
+        first, second = Mock(frames=2, overwritten=0), Mock(frames=2, overwritten=0)
+        first.next_frame.side_effect = [(JPEG, 1), (JPEG, 2), RuntimeError("private detail")]
+        second.next_frame.side_effect = [(JPEG, 100), (JPEG, 100.1)]
+        samples = []
+        card.started_at = 1
+        card.cancel.clear()
+
+        def publish(frame, captured):
+            with patch("deep_robotics.lynx_m20.hikvision_camera.time.monotonic", return_value=captured):
+                Camera._publish(card, frame, captured)
+                samples.append(card.info())
+            if len(samples) == 4:
+                card.cancel.set()
+
+        card._publish = publish
+        with (
+            patch("deep_robotics.lynx_m20.hikvision_camera.Video", side_effect=[first, second]),
+            patch.object(card.cancel, "wait", return_value=False),
+        ):
+            card._loop()
+        self.assertEqual(4, samples[-1]["frames"])
+        self.assertEqual(1, samples[-1]["retries"])
+        self.assertIsNone(samples[2]["output_fps"])
+        self.assertAlmostEqual(10, samples[3]["output_fps"])
+        first.close.assert_called_once()
+        second.close.assert_called_once()
+
     def test_start_diagnostics_are_bounded(self):
         for changes, reason in [
             ({"allow_insecure_rtsp": False}, "RTSP not authorized"),
             ({"rtsp_channel_id": 201}, "invalid preview settings"),
-            (
-                {"jpeg_fallback": True, "tls_server_name": "bad/name"},
-                "invalid fallback TLS settings",
-            ),
         ]:
             card = self.card()
             card.cfg.update(changes)
@@ -184,7 +246,7 @@ class VideoTests(unittest.TestCase):
         before = parse(card.dispatch(card.PREFIX, {})["camera_info"][0])
         self.assertIsNone(before.width)
         card.started_at = time.monotonic()
-        card._publish(JPEG, time.monotonic(), "rtsp")
+        card._publish(JPEG, time.monotonic())
         after = parse(card.info()["camera_info"][0])
         self.assertEqual((3, 2), (after.width, after.height))
         self.assertEqual(card.topic, after.topic)
@@ -350,41 +412,40 @@ class VideoTests(unittest.TestCase):
                 self.assertIsNot(worker, visible.worker)
             finally:
                 visible.stop()
-        visible.client.request.assert_not_called()
 
-    def test_reconnect_and_explicit_degraded_fallback(self):
+    def test_rtsp_retries_are_capped_and_errors_are_sanitized(self):
+        from deep_robotics.lynx_m20.hikvision_video import VideoError
+
         card = self.card()
-        card.cfg["jpeg_fallback"] = True
-        card.client.request.side_effect = [OSError("truncated"), JPEG]
-        published = []
+        waits = []
+        errors = []
 
-        def publish(frame, captured, source):
-            published.append(source)
-            card.cancel.set()
+        def wait(seconds):
+            waits.append(seconds)
+            errors.append(card.info()["error"])
+            return len(waits) == 5
 
-        card._publish = publish
         with (
             patch(
                 "deep_robotics.lynx_m20.hikvision_camera.Video",
-                side_effect=RuntimeError("synthetic failure"),
+                side_effect=[VideoError("RTSP frame timeout")] + [OSError("private detail")] * 4,
             ),
-            patch.object(card.cancel, "wait", side_effect=lambda _: card.cancel.is_set()),
+            patch.object(card.cancel, "wait", side_effect=wait),
         ):
             card._loop()
-        self.assertEqual(3, card.retries)
-        self.assertEqual(["jpeg_fallback"], published)
+        self.assertEqual([1, 2, 4, 8, 8], waits)
+        self.assertEqual("RTSP frame timeout; reconnecting", errors[0])
+        self.assertNotIn("private detail", str(errors))
         self.assertFalse(card.info()["ready"])
 
     def test_preview_dimensions_and_no_snapshot_configuration_required(self):
         self.assertEqual((3, 2), jpeg_dimensions(JPEG))
         card = self.card()
-        card.cfg.pop("snapshot_channel_id")
         with patch("deep_robotics.lynx_m20.hikvision_camera.Video", Stream):
             try:
                 self.assertEqual("running", card.dispatch("start", {})["state"])
             finally:
                 card.stop()
-        card.client.request.assert_not_called()
 
     def test_failed_live_config_preserves_previous_settings_and_stream(self):
         card = self.card()
@@ -507,7 +568,6 @@ class VideoTests(unittest.TestCase):
             self.assertEqual("error", card.dispatch("start", {})["state"])
             spawn.assert_not_called()
         card.client.credentials.assert_not_called()
-        card.client.request.assert_not_called()
 
     def test_camera_ports_register_before_bridge_only_when_enabled(self):
         import yaml

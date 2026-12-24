@@ -37,16 +37,8 @@ topics:
 inspection_camera:
   enabled: false
   host: 10.21.31.64
-  http_port: 80
-  https_port: 443
-  scheme: https
-  # Device certificate name; set per robot via M20_HIKVISION_TLS_SERVER_NAME.
-  tls_server_name: null
-  tls_ca_file: /run/secrets/hikvision/m20_hikvision_device_cert.pem
-  allow_plain_http: false
   credential_file: /run/secrets/hikvision/m20_hikvision.json
-  snapshot_channel_id: 101
   rtsp_channel_id: 102
   rtsp_port: 554
   allow_insecure_rtsp: false
-  # Preview and JPEG fallback defaults come from the card config schema.
+  # Preview defaults come from the card config schema.

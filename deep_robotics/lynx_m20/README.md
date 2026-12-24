@@ -110,15 +110,22 @@ visible-light RTSP channel 102 as one `image/jpeg` output on
 `config`; no snapshot action or output is exposed. `preview_width` /
 `preview_height` bound the output without cropping or upscaling, `target_fps`
 caps the rate using monotonic arrival time even when stream timestamps are missing.
-The ready flag requires a frame in the last 3 seconds (an operational threshold).
-Stop cancels any pending credential read and waits up to 2.5 seconds for the
-worker to release the decoder. If cleanup fails, inspect info and retry stop.
+A frame remains ready for 3 seconds. After 8 seconds without a frame the
+worker reconnects (4 seconds to open, 3 seconds to read, 1 second of margin).
+A decoder or reader exit also triggers reconnect. The retry delay doubles
+from 1 to 8 seconds and resets on a good frame. Only RTSP is used.
+`frames` counts the full session. After reconnect, `output_fps` uses only
+new frames and is unknown until the second frame.
+
+Stop cancels a pending start and waits up to 2.5 seconds for the worker.
+Polling takes up to 0.2 seconds. Terminate, kill and reader join each have
+0.5 seconds, leaving 0.8 seconds for scheduling and cleanup. If cleanup is
+unconfirmed, inspect `info` and retry stop before restarting.
 A live config change validates settings and reads credentials before stopping
 preview. A failed preflight keeps the stream. A failed worker restart restores
 the old settings and reports an error; explicitly start again after recovery. Defaults are 704 × 576 at up to 25 fps. Core can update these
 and `jpeg_quality` (MJPEG quantizer 1–31, default 5, lower is higher quality)
-through `config`. `jpeg_fallback` is off
-by default. When enabled it reports a degraded state. Camera metadata uses the
+through `config`. Camera metadata uses the
 last published JPEG dimensions, unknown until the first frame.
 
 The card is disabled in `config.yaml` and is not listed in `driver.yaml`'s
@@ -135,25 +142,19 @@ robot, add to `/opt/phanthy-motus/.env` (read through `env_file`):
 M20_MODEL_VARIANT=pro
 M20_INSPECTION_CAMERA_ENABLED=true
 M20_HIKVISION_ALLOW_INSECURE_RTSP=true
-M20_HIKVISION_TLS_SERVER_NAME=<CN of this robot's camera certificate>
 ```
 
 Provision the root-owned directory
 `/opt/phanthy-motus/drivers/deep-robotics-lynx-m20/hikvision` (mode 0700)
-once, containing `m20_hikvision.json` (`{"username": ..., "password": ...}`,
-mode 0600) and `m20_hikvision_device_cert.pem` (mode 0600).
-The directory is bound read-only to `/run/secrets/hikvision`. Existing installations can copy the two
-files here with the indicated permissions; host-path variables are no longer needed.
+with `m20_hikvision.json` (username and password, mode 0600).
+The directory is bound read-only to `/run/secrets/hikvision`.
 If unprovisioned, Compose creates an empty directory; other cards still start.
 Never put credentials in YAML, `.env` or Git.
 
 These variables overlay only the `inspection_camera` section of the image
 `config.yaml`; every other default still comes from the image, so no full
 driver YAML is mounted. The two flags accept only `true`; any other value
-fails closed. Without a TLS name the device IP is verified instead.
-
-`M20_HIKVISION_ALLOW_INSECURE_RTSP` is a separate approval from
-`allow_plain_http` (ISAPI only): the verified RTSP 102 feed is plaintext TCP,
+fails closed. The verified RTSP 102 feed uses plaintext TCP,
 so Digest credentials and video cross the robot LAN without transport
 encryption. Enable it only on the isolated robot network. No Canvas action can
 enable it. The decoder child reads credentials through its private stdin, never
@@ -167,7 +168,8 @@ Dashboard's job. The clock burned into the picture (OSD) is the camera's own
 time and time-zone setting and is not changed by this driver.
 
 PyAV 15.1.0 is pinned in `requirements.txt` because the RTSP decoder needs
-libav. The CPython 3.10 Linux ARM64 wheel is 35.83 MiB compressed and
+libav. The existing FFmpeg command passes the input URL in argv. PyAV builds
+the authenticated URL only inside the child after reading stdin. The CPython 3.10 Linux ARM64 wheel is 35.83 MiB compressed and
 104.46 MiB unpacked. These are wheel sizes, not the final image delta. Dependencies are installed
 before source copies with the pip cache disabled; no second decoder, model or
 archive is included.
