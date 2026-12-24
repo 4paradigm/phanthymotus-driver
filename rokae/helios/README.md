@@ -26,8 +26,8 @@
 
 | 动作 | 输入 |
 |---|---|
-| `move_pos` | `yaw` 和 `pitch`，省略的轴取 0°。原厂模型范围为 −90° 至 90° 和 −30° 至 40°。 |
-| `look_at` | `target`，可选 `forward`、`left`、`right`、`up` 或 `down`。依次对应 (0°, 0°)、(45°, 0°)、(−45°, 0°)、(0°, −20°)、(0°, 20°)。 |
+| `move_pos` | `yaw` 和 `pitch`，留空或省略的轴取 0°。原厂模型范围为 −90° 至 90° 和 −30° 至 40°。 |
+| `look_at` | `target`，可选 `forward`、`left`、`right`、`up` 或 `down`，留空或省略时取 `forward`。依次对应 (0°, 0°)、(45°, 0°)、(−45°, 0°)、(0°, −20°)、(0°, 20°)。 |
 
 运动需要 `confirm_motion=true`。请先通过 iNex HMI 准备头部上电和关节位置模式。执行时以实时软限位与模型限位的交集校验目标，以 50% 位置控制速度执行。`move_pos` 和 `look_at` 受理后返回 `action_id`，Core 在收到 ACP 完成前保留 `head`、`arm`、`waist` 和 `leg` 资源。终态回执的 `target_deg` 和 `actual_deg` 分别为目标角度和到位停稳后的反馈角度。可在画布选择 `status` 查看最近一次终态，选择 `cancel` 取消当前动作。
 

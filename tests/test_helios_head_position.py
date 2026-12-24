@@ -155,9 +155,22 @@ def test_helios_look_at_presets(target, angles):
     assert target_angles("look_at", {"target": target}) == angles
 
 
+@pytest.mark.parametrize(("action", "args", "angles"), [
+    ("move_pos", {"yaw": 60}, (60, 0)),
+    ("move_pos", {"yaw": 60, "pitch": None}, (60, 0)),
+    ("move_pos", {"yaw": None, "pitch": -15}, (0, -15)),
+    ("move_pos", {"yaw": None, "pitch": None}, (0, 0)),
+    ("look_at", {}, (0, 0)),
+    ("look_at", {"target": None}, (0, 0)),
+])
+def test_canvas_omitted_and_null_inputs_take_defaults(action, args, angles):
+    assert target_angles(action, args) == angles
+
+
 @pytest.mark.parametrize(("action", "args"), [
     ("move_pos", {"yaw": True}), ("move_pos", {"pitch": float("nan")}), ("move_pos", {"pitch": 41}),
-    ("look_at", {"target": []}), ("look_at", {"target": "person"}),
+    ("move_pos", {"pitch": False}), ("look_at", {"target": []}), ("look_at", {"target": "person"}),
+    ("look_at", {"target": ""}),
 ])
 def test_invalid_targets_are_rejected(action, args):
     with pytest.raises(ValueError):
@@ -390,6 +403,8 @@ def test_card_dispatch_respects_confirmation_lifecycle_and_shared_gate(monkeypat
     assert schema["x-action-params"]["cancel"]["params"] == []
     assert schema["required"] == ["action"]
     assert "allOf" not in schema
+    assert schema["properties"]["confirm_motion"]["type"] == "boolean"
+    assert "const" not in schema["properties"]["confirm_motion"]
     assert all(schema["x-action-params"][action]["required"] == ["confirm_motion"]
                for action in ("move_pos", "look_at"))
     for axis, low, high in (("yaw", -90, 90), ("pitch", -30, 40)):
@@ -399,10 +414,11 @@ def test_card_dispatch_respects_confirmation_lifecycle_and_shared_gate(monkeypat
     assert set(schema["x-resource"]) == {"head", "arm", "waist", "leg"}
     bundle.start_all()
     assert "error" in bundle.dispatch("head", {"action": "move_pos", "yaw": 8})
+    assert "error" in bundle.dispatch("head", {"action": "move_pos", "yaw": 8, "confirm_motion": False})
     with gate:
         assert "error" in bundle.dispatch("head", {"action": "look_at", "confirm_motion": True})
     execute.assert_not_called()
-    accepted = bundle.dispatch("head", {"action": "move_pos", "yaw": 8, "confirm_motion": True})
+    accepted = bundle.dispatch("head", {"action": "move_pos", "yaw": 8, "pitch": None, "confirm_motion": True})
     assert accepted["state"] == "running"
     assert accepted["action_id"].startswith("helios-head-")
     execute.assert_not_called()

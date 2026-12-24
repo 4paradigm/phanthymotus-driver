@@ -44,11 +44,13 @@ def error_text(error):
 
 def target_angles(action, args):
     if action == "look_at":
-        direction = args.get("target", "forward")
+        direction = args.get("target")
+        if direction is None:
+            direction = "forward"
         if not isinstance(direction, str) or direction not in PRESETS:
             raise ValueError("target 必须为 forward、left、right、up 或 down")
         return PRESETS[direction]
-    target = tuple(args.get(axis, 0) for axis in ANGLES)
+    target = tuple(0 if args.get(axis) is None else args[axis] for axis in ANGLES)
     for axis, value, (low, high) in zip(ANGLES, target, MODEL_LIMITS):
         if not finite(value) or not low <= value <= high:
             raise ValueError(f"{axis} 必须为 {low}° 至 {high}° 的有限数值")
@@ -256,8 +258,7 @@ class HeliosHeadPosition:
                for axis, (low, high), label in zip(ANGLES, MODEL_LIMITS, ("偏航角", "俯仰角"))},
             "target": {"type": "string", "enum": list(PRESETS), "default": "forward",
                        "description": "头部预设方向"},
-            "confirm_motion": {"type": "boolean", "const": True,
-                               "description": "确认执行本次头部运动"},
+            "confirm_motion": {"type": "boolean", "description": "确认执行本次头部运动"},
         })
         for action in MOVE_ACTIONS:
             schema["x-action-params"][action]["required"] = ["confirm_motion"]

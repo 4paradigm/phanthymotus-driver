@@ -28,7 +28,11 @@
 
 本次现场验收范围为画布上的指定角度、预设方向和手动取消。Core 中断钩子使用模拟测试覆盖。
 
-PR #1030 初次构建使用提交 `491e753`（镜像 `release.261224.491e753`），其中 `head_position.py` 与真机复测 `cancel` 所用的 `5ac553d` 字节一致。共享 iNex 会话、租约丢失后的制动和驱动关停时序已做本地回归。当前版仍待使用同一提交构建的镜像复测画布 `move_pos`、`look_at` 和 `cancel`。[PR #1030 初次构建记录](https://github.com/4paradigm/phanthymotus-driver/pull/1030#issuecomment-8017984994)
+2026-12-24，现场在 Helios 真机上使用镜像 `release.261224.9ef583e`（提交 `9ef583e`）复测画布。12:38:49，`move_pos` 的目标为 yaw 60°、pitch 0°，ACP 返回 `completed`。12:39:02，`look_at forward` 回到 yaw 0°、pitch 0°，返回 `completed`。再次向 yaw 60° 运动时，12:39:09 发出 `cancel`，回执为 `cancelling`，操作人员观察到头部停稳，同一动作在 12:39:12 返回 `cancelled`。[现场复测记录](https://github.com/4paradigm/phanthymotus-driver/pull/1030#issuecomment-8020830424) · [对应镜像构建](https://github.com/4paradigm/phanthymotus-driver/pull/1030#issuecomment-8020640924)
+
+画布空字段的默认值和驱动的运动确认校验由本地回归覆盖。iNex 运动、制动和停机代码与上述现场复测版本一致。
+
+`up` 使用 pitch −20°，`down` 使用 pitch +20°。最近一次现场记录确认了 `forward`，`up` 和 `down` 的俯仰方向尚待实测记录。20 秒到位超时根据 50% 默认速度下的标称 12.5°/s 估算，180° 行程约需 14.4 秒，余量留给加减速和停稳。这个估算尚无 −90° 到 +90° 全行程的实测数据。
 
 ## 正式验收记录项
 
