@@ -4,7 +4,7 @@ ros_namespace: ""
 can_interface: can0
 # Pair mode overrides the single-arm bus. Confirm the exact Linux interface names.
 dual_arm:
-  enabled: false
+  enabled: true
   left_can_interface: canb
   right_can_interface: cana
   # World = left base_link. Parallel, level bases, 740 mm to the right (-Y).
