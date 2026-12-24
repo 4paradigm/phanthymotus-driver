@@ -1904,6 +1904,17 @@ class A3Nodes:
             wrapper = self._make_wrapper(topic, payload)
         publisher.publish(wrapper)
 
+    # Joint publishers whose holds run on one cancellable writer each:
+    # pub_attr -> (node attribute, writer kind, takes the cross-process arm lease).
+    _REPEAT_CHANNELS = {"arm_command_pub": ("_arm_repeat_channel", "arm", True),
+                        "neck_command_pub": ("_neck_repeat_channel", "joint", False)}
+
+    def stop_joint_channel(self, pub_attr):
+        """End the hold on one joint publisher; raises if its writer will not stop."""
+        channel = getattr(self, self._REPEAT_CHANNELS[pub_attr][0], None)
+        if channel is not None:
+            channel.stop()
+
     def publish_joint_command(self, pub_attr, positions, duration_ms=None, frame_id=""):
         """Publish a JointState command frame, repeating at 100 Hz for duration_ms.
 
@@ -1930,13 +1941,16 @@ class A3Nodes:
             msg.effort = [0.0] * len(names)
             return msg
 
-        if pub_attr == "arm_command_pub":
+        if pub_attr in self._REPEAT_CHANNELS:
             from agibot.A3.teleop_output import JointRepeatChannel
+            attr, kind, arm_writer = self._REPEAT_CHANNELS[pub_attr]
             # Serialise channel creation without holding the node lock across publish/join.
             with self.lock:
-                if not hasattr(self, "_arm_repeat_channel"):
-                    self._arm_repeat_channel = JointRepeatChannel(self.arm_output_lock)
-                channel = self._arm_repeat_channel
+                channel = getattr(self, attr, None)
+                if channel is None:
+                    # Only arm writers take the cross-process arm lease.
+                    channel = JointRepeatChannel(self.arm_output_lock if arm_writer else None, kind)
+                    setattr(self, attr, channel)
             channel.send(lambda: publisher.publish(frame()), int(duration_ms or 0))
             return
         publisher.publish(frame())
@@ -4415,9 +4429,7 @@ class ArmControlPlugin:
         pass
 
     def stop(self):
-        channel = getattr(self.nodes, "_arm_repeat_channel", None)
-        if channel is not None:
-            channel.stop()
+        self.nodes.stop_joint_channel("arm_command_pub")
 
     def dispatch(self, action, args):
         if action == "start":
@@ -4586,12 +4598,16 @@ class HeadControlPlugin:
         pass
 
     def stop(self):
-        pass
+        self.nodes.stop_joint_channel("neck_command_pub")
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            try:
+                self.stop()
+            except RuntimeError as exc:
+                return {"state": "error", "error": str(exc)}
             return {"state": "idle"}
         if action == "info":
             return {"state": "ready"}
