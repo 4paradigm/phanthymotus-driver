@@ -16,7 +16,7 @@ Contract for every card built on this module:
 * The photo name parameter is ``image_name``; ``photo_name`` is accepted as a
   transition alias for cards that used that name.
 
-Media archive and recording: agibot/A3, lejurobot/kuavo5-w, and primebot/q1.
+Media archive and recording: agibot/A3, lejurobot/kuavo5-w, primebot/q1, and rokae/helios.
 Completion helpers are also used by qarmbot/armcafe and unixai/panther.
 """
 
@@ -98,7 +98,7 @@ def build_channel_path(path, output_dir, *, channel_root=None):
 
 def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_prefix="IMG",
                directory="photos", channel_root=None):
-    """Archive one frame from *source* as ``<output_dir>/photos/<name>.jpg``.
+    """Archive a JPEG under photos by default. An empty directory selects the output root.
 
     Checks run cheapest-first so a rejected request never touches the camera or
     the disk: name, then name collision, then the frame, then the JPEG bytes.
@@ -107,7 +107,7 @@ def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_pre
     if problem:
         return error("INVALID_ARGUMENT", problem)
     output_dir = Path(output_dir)
-    directory = output_dir / directory if directory else output_dir
+    directory = output_dir / directory
     if name:
         path = directory / f"{name}.jpg"
         # rename 会静默覆盖同名文件：先拒绝，不覆盖旧照片。
@@ -122,7 +122,7 @@ def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_pre
     except Exception as exc:
         return error("CAPTURE_FAILED", str(exc))
     data = bytes(frame.data or b"")
-    if not is_complete_jpeg(data):
+    if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
         return error("CAMERA_UNAVAILABLE", "frame is not a complete JPEG")
     try:
         _publish(path, data)
@@ -137,11 +137,6 @@ def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_pre
     if frame.age_s is not None:
         result["frame_age_s"] = round(max(frame.age_s, 0.0), 2)
     return result
-
-
-def is_complete_jpeg(data):
-    """Return whether *data* contains a complete JPEG frame."""
-    return data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")
 
 
 def list_files(output_dir, directory="photos", suffix=".jpg", mime="image/jpeg"):
@@ -617,7 +612,7 @@ class RecordingSlot:
                 # what the session registered, and the file the adapter reports
                 # in its result if it finished after the stop.
                 paths = [path for path in session.output if path is not None]
-                reported = (result.get("file_path") or result.get("path")) if result.get("ok") else None
+                reported = result.get("file_path") if result.get("ok") else None
                 if reported and reported not in {str(path) for path in paths}:
                     paths.append(Path(reported))
                 failures = [text for text in (remove_partial(path) for path in paths) if text]

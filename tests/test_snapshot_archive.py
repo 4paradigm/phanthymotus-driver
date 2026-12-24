@@ -39,6 +39,23 @@ class Source:
         return {}
 
 
+def test_flat_media_archive_and_channel_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/work/other")
+    photo = sa.save_photo(Source(), tmp_path, "sample", directory="", channel_root="/work/resource/images")
+    assert photo["file_path"] == str(tmp_path / "sample.jpg")
+    assert photo["channel_reply_path"] == "/work/resource/images/sample.jpg"
+    assert (tmp_path / "sample.jpg").read_bytes() == JPEG
+    (tmp_path / "clip.mp4").write_bytes(b"video")
+    nested = sa.save_photo(Source(), tmp_path, "sample")
+    assert nested["channel_reply_path"] == "/work/other/photos/sample.jpg"
+    files = sa.list_all(tmp_path, directory="")["files"]
+    assert {entry["filename"] for entry in files} == {"sample.jpg", "clip.mp4"}
+    for entry in files:
+        assert sa.delete_by_ext(tmp_path, entry["filename"], directory="")["ok"]
+    assert not sa.list_all(tmp_path, directory="")["files"]
+    assert [entry["path"] for entry in sa.list_all(tmp_path)["files"]] == [nested["file_path"]]
+
+
 def photos(root):
     folder = root / "photos"
     return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
@@ -687,9 +704,10 @@ def test_a_crashing_recorder_is_an_error_with_the_cards_code():
     assert result["code"] == "AV_RECORD_FAILED" and "encoder vanished" in result["message"]
 
 
-def test_stop_cancels_terminates_the_encoder_and_reports_cancelled():
+@pytest.mark.parametrize("options, expected_wait", [({}, 2), ({"terminate_wait_s": 0.2}, 0.2)])
+def test_stop_cancels_terminates_the_encoder_and_reports_cancelled(options, expected_wait):
     events, entered = Events(), threading.Event()
-    recorder = slot(events)
+    recorder = slot(events, **options)
 
     class Encoder:
         stdin, terminated, returncode = None, False, None
@@ -701,6 +719,7 @@ def test_stop_cancels_terminates_the_encoder_and_reports_cancelled():
             self.terminated, self.returncode = True, -15
 
         def wait(self, timeout=None):
+            self.timeout = timeout
             return self.returncode
 
     encoder = Encoder()
@@ -715,7 +734,7 @@ def test_stop_cancels_terminates_the_encoder_and_reports_cancelled():
     assert entered.wait(3)
     stopped = recorder.stop()
     assert stopped == {"ok": True, "state": "idle", "action_id": admitted["action_id"]}
-    assert encoder.terminated
+    assert encoder.terminated and encoder.timeout == expected_wait
     assert events.wait()[1] == "cancelled"
     assert recorder.stop() == {"ok": True, "state": "idle"}
 

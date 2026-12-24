@@ -49,22 +49,22 @@ class _MediaFiles:
             raise ValueError("Set PHANTHY_CHANNEL_OUTPUT_DIR for a media folder outside the persistent data mount") from exc
         return CORE_RESOURCE_DIR / relative.as_posix()
 
-    def path(self, stem, ext):
+    def video_path(self, stem):
         if stem is None or stem == "":
-            stem = ("IMG_" if ext == ".jpg" else "VID_") + uuid4().hex
+            stem = "VID_" + uuid4().hex
         stem, problem = archive.validate_filename(stem)
         if problem:
             raise ValueError(problem)
-        path = self.folder / (stem + ext)
+        path = self.folder / (stem + ".mp4")
         if path.exists():
             raise FileExistsError(f"File already exists: {path.name}")
         self.folder.mkdir(parents=True, exist_ok=True)
         return path
 
-    def result(self, path, state):
-        return {**archive.ok(state), "filename": path.name, "path": str(path),
+    def video_result(self, path):
+        return {**archive.ok("recorded"), "filename": path.name, "file_path": str(path), "path": str(path),
                 "channel_reply_path": str(self.channel_output_dir() / path.name),
-                "mime": "image/jpeg" if path.suffix == ".jpg" else "video/mp4"}
+                "mime": "video/mp4"}
 
     def manage(self, action, args):
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -73,7 +73,7 @@ class _MediaFiles:
             channel_dir = self.channel_output_dir()
             result["files"] = [
                 {**entry, "channel_reply_path": str(channel_dir / Path(entry["path"]).name)}
-                for entry in result["files"]
+                for entry in result["files"] if not Path(entry["path"]).is_symlink()
             ]
             return result
         name = args.get("name")
@@ -173,6 +173,7 @@ class _MediaSession:
         with self.control:
             self.pending_manual_result = None
             if self.recording:
+                self.recording.setdefault("stopped_by", self.recording["instance_id"])
                 self.recording["finish"].set()
         # Cancellation has already taken effect even when the encoder thread
         # needs longer than the short join window.  Report that state directly
@@ -193,12 +194,12 @@ class _MediaSession:
         result = {}
         try:
             self._encode(job, session, temp)
-            result = self.files.result(path, "recorded")
+            result = self.files.video_result(path)
             result["camera"] = job["camera"]
             if job.get("duration_limit_reached"):
                 result["duration_limit_reached"] = True
             with self.control:
-                if not session.cancelled:
+                if not session.cancelled and "stopped_by" not in job:
                     archive.publish_file(temp, path)
                     session.set_final_output(path)
                 else:
@@ -254,41 +255,35 @@ class _MediaSession:
             session.set_process(None)
 
     def photo(self, args, camera):
-        # Helios exposes a flat images mount, not save_photo's photos/ subdirectory.
-        try:
-            self.files.path(args.get("image_name"), ".jpg")
-        except FileExistsError as exc:
-            return _error("FILE_EXISTS", str(exc))
-        except ValueError as exc:
-            return _error("INVALID_ARGUMENT", str(exc))
-        try:
-            capture = self.cameras.acquire(camera)
-        except Exception as exc:
-            return _error("CAPTURE_FAILED", str(exc) or type(exc).__name__)
+        name = args.get("image_name")
+        if name is not None and not isinstance(name, str):
+            return _error("INVALID_ARGUMENT", archive.NAME_RULE)
+        cameras = self.cameras
+        capture = None
+
+        class FrameSource:
+            def take_frame(self):
+                nonlocal capture
+                requested = time.monotonic()
+                capture = cameras.acquire(camera)
+                frame, _ = capture.frame_after(requested)
+                return archive.Frame(frame, None)
+
+            def frame_info(self):
+                return {}
+
         result = {}
         try:
-            class FrameSource:
-                def take_frame(self):
-                    frame, _ = capture.frame_after(time.monotonic())
-                    return archive.Frame(frame, None)
-
-                def frame_info(self):
-                    return {}
-
-            result = archive.save_photo(
-                FrameSource(), self.files.folder, args.get("image_name"), directory="",
-                channel_root=self.files.channel_output_dir())
+            result = archive.save_photo(FrameSource(), self.files.folder, name, directory="",
+                                        channel_root=self.files.channel_output_dir())
             if result["ok"]:
-                result["path"] = result.pop("file_path")
+                result["path"] = result["file_path"]
                 result["camera"] = camera
             else:
                 result["error"] = result["message"].replace("file already exists", "File already exists")
-        except FileExistsError:
-            result = _error("FILE_EXISTS", "File already exists")
-        except Exception as exc:
-            result = _error("CAPTURE_FAILED", str(exc))
         finally:
-            self._release(camera, result)
+            if capture is not None:
+                self._release(camera, result)
         return result
 
     def finish_recording(self):
@@ -312,7 +307,7 @@ class _MediaSession:
         with self.control:
             if self.recording:
                 return _error("RECORD_IN_PROGRESS", "A recording is already in progress")
-        path = self.files.path(args.get("video_name"), ".mp4")
+        path = self.files.video_path(args.get("video_name"))
         requested = time.monotonic()
         released = False
         try:
@@ -393,7 +388,7 @@ class VisionCapture:
         definition = tool(self.TOOL_NAME, "actuator",
                           "Choose one of five Helios upper-body colour cameras in the Camera action field. "
                           "Save JPG photos or MP4 recordings from the selected camera. Completed files "
-                          "return path, channel_reply_path and mime.", schema)
+                          "return file_path, path, channel_reply_path and mime.", schema)
         definition["multiInstance"] = True
         return [definition]
 
@@ -426,16 +421,15 @@ class VisionCapture:
                 with session.operation:
                     with session.control:
                         job = session.recording
-                        matches = job and (job["instance_id"] == instance or
-                                           (last_card and not job["instance_id"]))
+                        matches = job and (job.get("stopped_by", job["instance_id"]) == instance or
+                                           (last_card and not job["instance_id"] and "stopped_by" not in job))
+                        if matches:
+                            job["stopped_by"] = instance
                     if matches:
                         result = session.stop()
                         if result["state"] == "stopping":
                             pending = result
-        if pending:
-            pending["completion_pending"] = True
-            return {**pending, **archive.ok("idle"), "completion_pending": True}
-        return archive.ok("idle")
+        return pending or archive.ok("idle")
 
     def dispatch(self, action, args):
         if args.get("_tool_name", self.TOOL_NAME) != self.TOOL_NAME:
@@ -465,7 +459,14 @@ class VisionCapture:
                         result.update(camera=camera, recording=bool(session.recording),
                                       last_recording=session.slot.last["result"] if session.slot.last else None)
                         if session.recording:
-                            result["state"] = "recording"
+                            result["state"] = "stopping" if "stopped_by" in session.recording else "recording"
+                else:
+                    for session in self._sessions.values():
+                        with session.control:
+                            job = session.recording
+                            if job and "stopped_by" in job and (not instance or job["stopped_by"] == instance):
+                                result["state"] = "stopping"
+                                break
                 return result
             if action not in CAMERA_ACTIONS:
                 raise ValueError("Unsupported vision_capture action")

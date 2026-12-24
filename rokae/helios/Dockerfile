@@ -63,15 +63,13 @@ RUN python3 -c "import urllib.request as u; u.urlretrieve('${SDK_PYTHON_URL}', '
     && rm /tmp/sdk-python.tar.gz /tmp/vmr-sdk.tar.gz \
     && PYTHONPATH=/opt/vmr-sdk/lib LD_LIBRARY_PATH=/opt/vmr-sdk/lib /opt/sdk-python/bin/python3.12 -BP \
        -c 'import exception, localization, nav, odometry, py_client_common'
-COPY common/__init__.py common/vendor_runtime.py common/logsafe.py common/camera_info.py common/odom.py /driver/common/
-COPY __init__.py main.py device.py model.py feedback.py battery.py camera.py camera_capture.py audio.py chassis_battery_pb2.py config.yaml driver.yaml /driver/rokae/helios/
+COPY common/__init__.py common/vendor_runtime.py common/logsafe.py common/camera_info.py common/odom.py common/snapshot_archive.py /driver/common/
+COPY __init__.py main.py device.py model.py feedback.py battery.py camera.py camera_capture.py vision_capture.py audio.py chassis_battery_pb2.py config.yaml driver.yaml /driver/rokae/helios/
 COPY odometry.py chassis_pose_pb2.py sdk_odometry.py sdk_odometry_worker.py relative_move.py relative_move_worker.py /driver/rokae/helios/
 COPY depth.py orbbec.py /driver/rokae/helios/
 COPY imu.py imu_orbbec.py imu_orientation.py joint_move.py joint_controller.py /driver/rokae/helios/
 COPY inex_sdk_rpc.py inex_sdk_worker.py waist.py /driver/rokae/helios/
 COPY arm_teach.py teach_inex.py teach_store.py trajectory_teach.py trajectory_data.py teach_servo.py teach_tracking.py /driver/rokae/helios/
-COPY common/snapshot_archive.py /driver/common/
-COPY vision_capture.py /driver/rokae/helios/
 COPY resource/ /driver/rokae/helios/resource/
 COPY deploy/ /deploy/
 ENV PYTHONPATH=/driver PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp

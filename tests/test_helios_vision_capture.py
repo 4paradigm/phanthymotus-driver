@@ -131,6 +131,7 @@ def test_photo_without_preview_for_each_camera(camera, camera_rig, tmp_path, mon
     assert result["channel_reply_path"] == "/work/media/sample.jpg" and result["mime"] == "image/jpeg"
     assert [source for source, _ in workers] == [camera]
     assert workers[0][1].snapshot()["state"] == "idle"
+    assert result["file_path"] == result["path"]
     prior_photo = Path(result["path"]).read_bytes()
     assert jpeg_dimensions(prior_photo) == (32, 32)
     assert prior_photo == CAMERA_FRAMES[camera]
@@ -144,12 +145,22 @@ def test_photo_without_preview_for_each_camera(camera, camera_rig, tmp_path, mon
     assert card.dispatch("delete", {"name": "sample.jpg"})["code"] == "NOT_FOUND"
 
 
+def test_photo_rejects_non_string_before_camera_access(camera_rig, tmp_path):
+    pool, workers = camera_rig
+    card = VisionCapture(pool, folder=tmp_path)
+    for name in (False, 0, []):
+        result = card.dispatch("capture_image", {"camera": "head_rgb", "image_name": name})
+        assert result["code"] == "INVALID_ARGUMENT"
+    assert not workers
+
+
 def test_list_orders_media_together_by_modification_time(tmp_path):
     card = VisionCapture(CameraSources({}), folder=tmp_path)
     for stamp, name in enumerate(["old.jpg", "middle.mp4", "new.jpg"], 1):
         path = tmp_path / name
         path.touch()
         os.utime(path, (stamp, stamp))
+    (tmp_path / "link.jpg").symlink_to(tmp_path / "old.jpg")
     assert [f["filename"] for f in card.dispatch("list", {})["files"]] == ["new.jpg", "middle.mp4", "old.jpg"]
 
 
@@ -258,6 +269,7 @@ def test_late_manual_stop_collects_only_the_finished_take(camera_rig, tmp_path, 
     assert card.dispatch("stop_recording", {"camera": "chest_rgb"})["state"] == "idle"
     result = card.dispatch("stop_recording", args)
     assert result["state"] == "recorded" and result["duration_limit_reached"]
+    assert result["file_path"] == result["path"]
     assert result["filename"] == "short.mp4" and Path(result["path"]).is_file()
     assert card.dispatch("stop_recording", args)["state"] == "idle"
 
@@ -296,20 +308,34 @@ def test_release_timeout_reports_cleanup_and_allows_reopen(camera_rig, record_on
         card.stop()
 
 
-def test_stop_preserves_pending_encoder_state(tmp_path):
-    card = VisionCapture(CameraSources({}), folder=tmp_path)
+@pytest.mark.parametrize("owner", ["card", ""])
+def test_stop_preserves_pending_encoder_state(camera_rig, tmp_path, owner, monkeypatch):
+    pool, workers = camera_rig
+    card = VisionCapture(pool, folder=tmp_path)
+    entered, release = threading.Event(), threading.Event()
 
-    class PendingSession:
-        operation = control = nullcontext()
-        recording = {"instance_id": "card"}
+    def slow_encoder(job, session, temp):
+        entered.set()
+        assert release.wait(5)
+        temp.write_bytes(b"late output")
 
-        def stop(self):
-            return vision_capture.archive.ok("stopping")
-
-    card._sessions["head_rgb"] = PendingSession()
-    card._instances.add("card")
-    result = card.dispatch("stop", {"instance_id": "card"})
-    assert result["state"] == "idle" and result["completion_pending"]
+    monkeypatch.setattr(card._sessions["head_rgb"], "_encode", slow_encoder)
+    args = {"instance_id": "card"}
+    assert card.dispatch("start", args)["state"] == "ready"
+    try:
+        request = {"instance_id": owner, "camera": "head_rgb"}
+        assert card.dispatch("start_recording", request)["state"] == "recording"
+        assert entered.wait(3)
+        for _ in range(2):
+            assert card.dispatch("stop", args)["state"] == "stopping"
+        assert card.dispatch("info", args)["state"] == "stopping"
+        assert card.dispatch("info", {"camera": "head_rgb"})["state"] == "stopping"
+        assert card.dispatch("info", {"instance_id": "other"})["state"] == "idle"
+    finally:
+        release.set()
+    stop_and_wait(card, "card")
+    assert not list(tmp_path.iterdir())
+    assert workers[0][1].snapshot()["state"] == "idle"
 
 
 def test_stalled_camera_does_not_encode_the_cached_frame_repeatedly(record_once, tmp_path):
@@ -375,6 +401,16 @@ def test_video_completion_and_overlapping_preview(camera_rig, tmp_path, monkeypa
 
 
 @requires_video_encoder
+def stop_and_wait(card, instance):
+    args = {"instance_id": instance}
+    result = card.dispatch("stop", args)
+    deadline = time.monotonic() + 5
+    while result["state"] == "stopping" and time.monotonic() < deadline:
+        time.sleep(0.02)
+        result = card.dispatch("info", args)
+    assert result["state"] == "idle"
+
+
 @requires_video_decoder
 def test_five_independent_recordings(camera_rig, tmp_path):
     pool, workers = camera_rig
@@ -385,7 +421,7 @@ def test_five_independent_recordings(camera_rig, tmp_path):
             assert card.dispatch("start", {"instance_id": f"card-{index}"})["state"] == "ready"
             assert card.dispatch("start_recording", {**args, "video_name": source})["state"] == "recording"
         assert len(workers) == 5
-        assert card.dispatch("stop", {"instance_id": "card-0"})["state"] == "idle"
+        stop_and_wait(card, "card-0")
         for index, source in enumerate(list(SOURCES)[1:], 1):
             args = {"camera": source}
             assert card.dispatch("info", args)["recording"]
@@ -411,7 +447,7 @@ def test_plain_core_recordings_release_on_last_card_stop(camera_rig, tmp_path):
         assert card.dispatch("stop", {"instance_id": "one"})["state"] == "idle"
         assert card.dispatch("info", {"camera": "head_rgb"})["recording"]
         assert card.dispatch("info", {"camera": "chest_rgb"})["recording"]
-        assert card.dispatch("stop", {"instance_id": "two"})["state"] == "idle"
+        stop_and_wait(card, "two")
         assert all(worker.snapshot()["state"] == "idle" for _, worker in workers)
     finally:
         card.stop()
