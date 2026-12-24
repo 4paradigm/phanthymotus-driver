@@ -20,7 +20,7 @@
 
 2026-12-23，测试人员在 Helios-2.1 上使用 ARM64 镜像 `release.261223.985a69d`（提交 `985a69d`）验证了 `head`。报告记录 `move_pos` 转到目标姿态并返回正常回执，`look_at` 转向符合预期，画布下方显示 yaw −90°～90°、pitch −30°～40°。报告未记录具体目标角度和测试方向。[真机测试记录](https://github.com/4paradigm/phanthymotus-driver/pull/1019#issuecomment-7981231117) · [Bot 构建记录](https://github.com/4paradigm/phanthymotus-driver/pull/1019#issuecomment-7981248184)
 
-**本地验证**：模拟 WebSocket 覆盖头部分区制动、新鲜停稳反馈、丢失租约后的恢复与其他会话接管，以及 ACP 动作受理、终态和错误回传。
+本地 WebSocket 模拟覆盖租约被收回、其他会话接管和租约查询超时。已提交的头部动作在这些情况下仍会发送头部分区制动，使用当前规划器和头部关节速度反馈确认停稳。测试也覆盖规划器省略空闲分组，以及 ACP 动作受理、终态和错误回传。
 
 2026-12-23，现场在画布下发目标 yaw 90°、pitch 0°，约 4 秒后执行 `cancel`。操作人员观察到头部停动。日志显示取消已受理，随后 ACP 因 iNex 制动回执缺少驱动预期的状态码而报告 `error`。镜像标签未随日志记录。
 

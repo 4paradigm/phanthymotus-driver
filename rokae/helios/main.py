@@ -54,7 +54,7 @@ def main():
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
                HeliosRelativeMove(config),
                HeliosJointMove(config, controller=arm_control),
-               # Shares arm_control's controller: one iNex lease holder per process.
+               # Waist and arm_control share the same iNex joint controller.
                HeliosWaist(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
                HeliosMic(config, namespace, ros2),

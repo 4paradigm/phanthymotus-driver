@@ -1,7 +1,6 @@
 import asyncio
 from collections import deque
 from concurrent.futures import Future
-from contextlib import asynccontextmanager
 import math
 import threading
 from types import SimpleNamespace
@@ -10,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from common.vendor_runtime import DriverBundle
-from rokae.helios import head_position
+from rokae.helios import head_position, joint_controller
 from rokae.helios.feedback import GROUPS
 from rokae.helios.head_position import HeadPositionSession, HeliosHeadPosition, target_angles
 
@@ -22,7 +21,8 @@ class InexSocket:
     def __init__(self, *, mine=True, limit=90, estop=0, powered_mask=8,
                  bad_joint=None, reject_start=False, cancel=None, head_speed_deg_s=0,
                  lose_lease=None, notify_takeover=True, reject_drop_hold=False, halt_reply=None,
-                 halt_stops=True, release_delay=0):
+                 halt_stops=True, release_delay=0, planner=None, after_halt_plan=None,
+                 start_reply=None, status_timeouts=0, reject_renewal=False, takeover_during_halt=False):
         self.frames = deque()
         self.commands = []
         self.positions = {name: [0.0] * len(joints) for name, joints in GROUPS.items()}
@@ -41,6 +41,14 @@ class InexSocket:
         self.release_delay = release_delay
         self.release_reply = None
         self.release_budget = None
+        self.planner = ({name: {"planner_state": 0} for name in ("body", "left_arm", "right_arm")}
+                        if planner is None else planner)
+        self.after_halt_plan = after_halt_plan
+        self.start_reply = start_reply
+        self.started = False
+        self.status_timeouts = status_timeouts
+        self.reject_renewal = reject_renewal
+        self.takeover_during_halt = takeover_during_halt
 
     async def close(self):
         pass
@@ -61,16 +69,22 @@ class InexSocket:
                 self.release_reply = {"id": request["id"], "result": {}}
                 return
         elif method == "session/heartbeat":
-            result = {"ok": not (self.reject_drop_hold and not params["hold"])}
+            rejected = self.started and self.reject_renewal if params["hold"] else self.reject_drop_hold
+            result = {"ok": not rejected}
         elif method == "session/status":
-            result = {"mine": self.owner == "self", "held": self.owner is not None}
+            if self.started and self.status_timeouts:
+                self.status_timeouts -= 1
+                self.frames.appendleft(asyncio.TimeoutError())
+                return
+            result = {"mine": self.owner == "self"}
         elif method == "robot/get_soft_limits":
             result = {"status": 0, "n": 2, "q_min_deg": [-self.limit, -30], "q_max_deg": [self.limit, 40]}
         elif method == "robot/start_movetojoint":
             if self.reject_start:
                 result = {"status": 1}
             else:
-                result = {"motion_active": 1}
+                result = {"motion_active": 1} if self.start_reply is None else self.start_reply
+                self.started = True
                 self.positions["head"] = list(map(math.radians, params["head"]))
                 if self.cancel is not None:
                     self.active = 1
@@ -82,8 +96,13 @@ class InexSocket:
         elif method == "robot/halt":
             if self.halt_stops:
                 self.active = 0
+            if self.after_halt_plan is not None:
+                self.planner = self.after_halt_plan
             result = self.halt_reply
         self.frames.appendleft({"id": request["id"], "result": result})
+        if method == "robot/halt" and self.takeover_during_halt:
+            self.owner = "other"
+            self.frames.appendleft({"method": "session/control", "params": {"mine": False}})
         if method == "session/heartbeat" and self.pending_takeover:
             self.frames.appendleft({"method": "session/control", "params": {"mine": False}})
             self.pending_takeover = False
@@ -101,21 +120,24 @@ class InexSocket:
                 positions["left_arm"][0] = self.bad_joint
             velocities = {group: [0.0] * len(values) for group, values in positions.items()}
             velocities["head"][0] = math.radians(self.head_speed_deg_s)
-            planner = {name: {"planner_state": 0} for name in ("body", "left_arm", "right_arm")}
             self.frames.extend(
                 {"method": topic, "params": values}
                 for topic, values in (
                     (head_position.SYSTEM, {"powered_mask": self.powered_mask, "profile": 1, "state": 1}),
-                    (head_position.PLAN, {"global_active": self.active, **planner}),
+                    (head_position.PLAN, {"global_active": self.active, **self.planner}),
                     (head_position.ESTOP, {"estop_active": self.estop}),
                     (head_position.JOINT, {"pos": positions, "vel": velocities}),
                 )
             )
-        return self.frames.popleft()
+        frame = self.frames.popleft()
+        if isinstance(frame, Exception):
+            raise frame
+        return frame
 
 
 async def run_session(socket, target, cancel=None):
-    session = HeadPositionSession(socket)
+    session = HeadPositionSession()
+    session.socket = socket
     try:
         await session.acquire()
         return await session.move(target, cancel or threading.Event())
@@ -154,14 +176,19 @@ def test_head_ptp_uses_degrees_and_preserves_other_group_positions():
     assert request["part"] == 3
     assert request["speed_scale"] == 0.5
     assert "robot/halt" not in calls
-    assert socket.commands[-4:] == [("session/heartbeat", {"hold": False}), ("session/status", {}),
+    assert socket.commands[-3:] == [("session/heartbeat", {"hold": False}),
                                     ("session/release", {}), ("session/status", {})]
 
 
 @pytest.mark.parametrize(("options", "error"), [
-    ({"mine": False}, "控制权已被占用"), ({"limit": 10}, "超出 iNex"),
+    ({"mine": False}, "control is already owned"), ({"limit": 10}, "超出 iNex"),
     ({"estop": 1}, "急停"), ({"powered_mask": 0}, "头部已上电"), ({"bad_joint": True}, "nonnumeric"),
     ({"head_speed_deg_s": 0.2}, "等待头部停稳"),
+    ({"planner": {"left_arm": {"planner_state": 2}}}, "规划器正在运行"),
+    ({"planner": {"right_arm": None}}, "规划器故障或状态未知"),
+    ({"planner": {"body": {"planner_state": 4}}}, "规划器故障或状态未知"),
+    ({"planner": {"global_active": None}}, "规划器故障或状态未知"),
+    ({"planner": {"head": {"planner_state": True}}}, "规划器故障或状态未知"),
 ])
 def test_preflight_failures_never_submit_motion(options, error):
     socket = InexSocket(**options)
@@ -173,10 +200,16 @@ def test_preflight_failures_never_submit_motion(options, error):
     assert ("session/release" in commands) == options.get("mine", True)
 
 
+@pytest.mark.parametrize("planner", [{}, {"head": {"planner_state": 0}}])
+def test_move_accepts_omitted_idle_planners(planner):
+    assert asyncio.run(run_session(InexSocket(planner=planner), (15, 0))) == pytest.approx((15, 0))
+
+
 def test_head_allows_the_same_feedback_age_as_the_arm(monkeypatch):
-    session = HeadPositionSession(InexSocket())
+    session = HeadPositionSession()
+    session.socket = InexSocket()
     asyncio.run(session.acquire())
-    session.feedback = {topic: (10, payload) for topic, (_, payload) in session.feedback.items()}
+    session.messages = {topic: (10, payload) for topic, (_, payload) in session.messages.items()}
     clock = SimpleNamespace(monotonic=lambda: 11.25)
     monkeypatch.setattr(head_position, "time", clock)
     assert not session.is_moving()
@@ -187,7 +220,7 @@ def test_head_allows_the_same_feedback_age_as_the_arm(monkeypatch):
 
 def test_rejected_start_does_not_stop_an_unrelated_move():
     socket = InexSocket(reject_start=True)
-    with pytest.raises(RuntimeError, match="拒绝 robot/start_movetojoint"):
+    with pytest.raises(RuntimeError, match="rejected robot/start_movetojoint"):
         asyncio.run(run_session(socket, (15, 0)))
     assert "robot/halt" not in dict(socket.commands)
     assert "session/release" in dict(socket.commands)
@@ -199,14 +232,14 @@ def test_cancellation_stops_submitted_move_before_releasing_control(halt_reply):
     socket = InexSocket(cancel=cancel, halt_reply=halt_reply)
     with pytest.raises(head_position.HeadCancelled, match="动作已取消"):
         asyncio.run(run_session(socket, (15, 0), cancel))
-    assert [method for method, _ in socket.commands][-5:] == [
-        "robot/halt", "session/heartbeat", "session/status", "session/release", "session/status",
+    assert [method for method, _ in socket.commands][-4:] == [
+        "robot/halt", "session/heartbeat", "session/release", "session/status",
     ]
     assert dict(socket.commands)["robot/halt"] == {"part": 3, "brake_level": 0}
 
 
 @pytest.mark.parametrize(("halt_options", "error"), [
-    ({"halt_reply": {"status": 1}}, "拒绝 robot/halt"),
+    ({"halt_reply": {"status": 1}}, "rejected robot/halt"),
     ({"halt_reply": {}, "halt_stops": False}, "头部停稳未确认"),
 ])
 def test_cancel_keeps_stop_failures_visible(monkeypatch, halt_options, error):
@@ -219,43 +252,61 @@ def test_cancel_keeps_stop_failures_visible(monkeypatch, halt_options, error):
 
 
 def use_socket(monkeypatch, socket):
-    @asynccontextmanager
-    async def connect(**_):
-        yield Mock(ws_connect=AsyncMock(return_value=socket))
-
-    monkeypatch.setattr(head_position.aiohttp, "ClientSession", connect)
+    client = Mock(ws_connect=AsyncMock(return_value=socket), close=AsyncMock())
+    monkeypatch.setattr(joint_controller.aiohttp, "ClientSession", Mock(return_value=client))
 
 
-@pytest.mark.parametrize(("lease", "error"), [
-    ("free", "已确认头部停稳并释放租约"), ("taken", "头部停稳未确认"),
+@pytest.mark.parametrize(("options", "error", "owner"), [
+    ({"lose_lease": "free"}, "lease was lost", None),
+    ({"lose_lease": "taken"}, "lease was lost", "other"),
+    ({"lose_lease": "taken", "notify_takeover": False}, "cannot verify iNex control lease", "other"),
+    ({"reject_renewal": True}, "cannot verify iNex control lease", None),
+    ({"status_timeouts": 1}, "waiting for iNex session/status reply", None),
+    ({"status_timeouts": 1, "takeover_during_halt": True}, "waiting for iNex session/status reply", "other"),
 ])
-def test_lost_lease_only_recovers_and_halts_when_unowned(lease, error, monkeypatch):
-    socket = InexSocket(lose_lease=lease)
+def test_submitted_head_move_brakes_without_reacquiring_lease(options, error, owner, monkeypatch):
+    socket = InexSocket(**options)
     use_socket(monkeypatch, socket)
     card = HeliosHeadPosition(STATE_URL, motion_gate=threading.Lock())
-    with pytest.raises(RuntimeError, match=error):
+    with pytest.raises(RuntimeError, match=f"{error}.*已确认头部停稳"):
         asyncio.run(card._execute((15, 0), threading.Event()))
-    calls = [params for method, params in socket.commands if method == "session/acquire"]
-    assert all(params["force"] is False for params in calls)
-    if lease == "free":
-        assert len(calls) == 2
-        assert dict(socket.commands)["robot/halt"] == {"part": 3, "brake_level": 0}
-        assert socket.owner is None
-    else:
-        assert len(calls) == 1
-        assert "robot/halt" not in dict(socket.commands)
-        assert "session/release" not in dict(socket.commands)
-        assert socket.owner == "other"
+    methods = [method for method, _ in socket.commands]
+    assert methods.count("session/acquire") == 1
+    assert dict(socket.commands)["robot/halt"] == {"part": 3, "brake_level": 0}
+    assert ("session/release" in methods) == (owner is None and "lose_lease" not in options)
+    assert socket.owner == owner
 
 
-def test_heartbeat_detects_takeover_without_a_control_notification(monkeypatch):
-    socket = InexSocket(lose_lease="taken", notify_takeover=False)
+def test_repeated_status_timeouts_do_not_prevent_head_braking(monkeypatch):
+    socket = InexSocket(status_timeouts=2)
     use_socket(monkeypatch, socket)
     card = HeliosHeadPosition(STATE_URL, motion_gate=threading.Lock())
-    with pytest.raises(RuntimeError, match="未确认头部控制心跳.*头部停稳未确认"):
+    with pytest.raises(RuntimeError, match="waiting for iNex session/status reply.*头部租约释放未确认"):
         asyncio.run(card._execute((15, 0), threading.Event()))
-    assert socket.owner == "other"
-    assert "robot/halt" not in dict(socket.commands)
+    assert dict(socket.commands)["robot/halt"] == {"part": 3, "brake_level": 0}
+    assert [method for method, _ in socket.commands].count("session/acquire") == 1
+
+
+@pytest.mark.parametrize(("planner", "error"), [
+    ({"left_arm": {"planner_state": 2}, "head": {"planner_state": 0}}, "已确认头部停稳"),
+    ({"left_arm": {"planner_state": 2}}, "头部停稳未确认"),
+    ({"head": {"planner_state": 2}}, "头部停稳未确认"),
+])
+def test_standstill_uses_head_planner_during_other_motion(planner, error, monkeypatch):
+    socket = InexSocket(lose_lease="taken", after_halt_plan={"global_active": 1, **planner})
+    use_socket(monkeypatch, socket)
+    monkeypatch.setattr(head_position, "STOP_CONFIRM_TIMEOUT", 0.05)
+    card = HeliosHeadPosition(STATE_URL, motion_gate=threading.Lock())
+    with pytest.raises(RuntimeError, match=f"lease was lost.*{error}"):
+        asyncio.run(card._execute((15, 0), threading.Event()))
+
+
+@pytest.mark.parametrize("reply", [{}, {"status": "0"}, {"motion_active": True}])
+def test_ambiguous_start_reply_brakes_submitted_head_move(reply):
+    socket = InexSocket(start_reply=reply)
+    with pytest.raises(RuntimeError):
+        asyncio.run(run_session(socket, (15, 0)))
+    assert dict(socket.commands)["robot/halt"] == {"part": 3, "brake_level": 0}
 
 
 @pytest.mark.parametrize("release_delay", [2.5, 13])
@@ -274,8 +325,8 @@ def test_completed_action_keeps_actual_angles_after_delayed_release(monkeypatch,
     result = finished.result(timeout=2)
     assert result["state"] == "completed"
     assert result["actual_deg"] == pytest.approx({"yaw": 15, "pitch": 0})
-    assert 11 < socket.release_budget <= head_position.LEASE_RELEASE_TIMEOUT_S
-    if release_delay > head_position.LEASE_RELEASE_TIMEOUT_S:
+    assert 11 < socket.release_budget <= joint_controller.LEASE_RELEASE_TIMEOUT_S
+    if release_delay > joint_controller.LEASE_RELEASE_TIMEOUT_S:
         assert "session/release" in result["release_warning"]
     else:
         assert "release_warning" not in result
@@ -286,7 +337,7 @@ def test_cancel_reports_failure_when_lease_release_is_unconfirmed(monkeypatch):
     socket = InexSocket(cancel=cancel, release_delay=13)
     use_socket(monkeypatch, socket)
     card = HeliosHeadPosition(STATE_URL, motion_gate=threading.Lock())
-    with pytest.raises(RuntimeError, match="动作已取消.*session/release.*释放未确认"):
+    with pytest.raises(RuntimeError, match="动作已取消.*释放未确认.*session/release"):
         asyncio.run(card._execute((15, 0), cancel))
 
 
@@ -294,14 +345,15 @@ def test_cleanup_failure_keeps_original_motion_error(monkeypatch):
     socket = InexSocket(reject_start=True, reject_drop_hold=True)
     use_socket(monkeypatch, socket)
     card = HeliosHeadPosition(STATE_URL, motion_gate=threading.Lock())
-    with pytest.raises(RuntimeError, match="拒绝 robot/start_movetojoint.*停止保持心跳失败"):
+    with pytest.raises(RuntimeError, match="rejected robot/start_movetojoint.*停止保持心跳失败"):
         asyncio.run(card._execute((15, 0), threading.Event()))
     assert socket.owner is None
 
 
 def test_cleanup_checks_standstill_even_if_drop_hold_fails(monkeypatch):
     socket = InexSocket(reject_drop_hold=True)
-    session = HeadPositionSession(socket)
+    session = HeadPositionSession()
+    session.socket = socket
     confirm = AsyncMock()
     monkeypatch.setattr(session, "confirm_standstill", confirm)
 
@@ -334,6 +386,9 @@ def test_card_dispatch_respects_confirmation_lifecycle_and_shared_gate(monkeypat
                for binding in schema["x-hooks"].values())
     assert schema["x-action-params"]["cancel"]["params"] == []
     assert schema["required"] == ["action"]
+    assert "allOf" not in schema
+    assert all(schema["x-action-params"][action]["required"] == ["confirm_motion"]
+               for action in ("move_pos", "look_at"))
     for axis, low, high in (("yaw", -90, 90), ("pitch", -30, 40)):
         field = schema["properties"][axis]
         assert (field["minimum"], field["maximum"]) == (low, high)
@@ -346,6 +401,7 @@ def test_card_dispatch_respects_confirmation_lifecycle_and_shared_gate(monkeypat
     execute.assert_not_called()
     accepted = bundle.dispatch("head", {"action": "move_pos", "yaw": 8, "confirm_motion": True})
     assert accepted["state"] == "running"
+    assert accepted["action_id"].startswith("helios-head-")
     execute.assert_not_called()
     bundle.action_response_sent(accepted["action_id"])
     result = finished.result(timeout=2)
@@ -424,11 +480,11 @@ def test_lifecycle_stop_returns_idle_while_motion_cleans_up(monkeypatch):
 
 
 def test_completion_budget_includes_slow_release_and_acp_retries():
-    timeout = head_position.RPC_TIMEOUT
-    preflight = (head_position.CONNECT_TIMEOUT + head_position.SEND_TIMEOUT
-                 + 2 * head_position.FEEDBACK_TIMEOUT + 5 * timeout)
+    timeout = joint_controller.RPC_SEND_TIMEOUT_S + joint_controller.RPC_REPLY_TIMEOUT_S
+    preflight = (joint_controller.CONNECT_TIMEOUT_S + joint_controller.RPC_SEND_TIMEOUT_S
+                 + 2 * joint_controller.FEEDBACK_TIMEOUT_S + 5 * timeout)
     motion = head_position.MOVE_TIMEOUT + 2 * timeout + head_position.MOTION_POLL_TIMEOUT
-    cleanup = (6 * timeout + head_position.STOP_CONFIRM_TIMEOUT + head_position.LEASE_RELEASE_TIMEOUT_S
-               + head_position.CLOSE_TIMEOUT)
+    cleanup = (3 * timeout + head_position.STOP_CONFIRM_TIMEOUT + joint_controller.LEASE_RELEASE_TIMEOUT_S
+               + joint_controller.RPC_SEND_TIMEOUT_S + joint_controller.SOCKET_CLOSE_TIMEOUT_S)
     acp = 3 * 3 + 2 * 0.3  # notify_core uses three attempts of 3 s with 0.3 s between attempts.
     assert head_position.COMPLETION_TIMEOUT > head_position.RESPONSE_WAIT_S + preflight + motion + cleanup + acp

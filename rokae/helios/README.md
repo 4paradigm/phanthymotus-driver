@@ -33,7 +33,7 @@
 
 头部卡建立独立的 WebSocket 连接。它与 `arm_control` 和 `waist` 连接同一个 iNex 端点，申请同一台机器的非抢占式控制权。端点由 `HELIOS_STATE_URL` 或 `config.yaml` 的 `state_url` 指定。设为 `HELIOS_JOINT_MOVE_ENABLED=0` 时，头部卡报告 `unavailable`。
 
-运动等待上限为 20 秒，停稳采用手臂卡同样的 0.1°/s 阈值。停卡、取消和 Core 中断通过 `robot/halt` 对头部执行分区制动，并等待新鲜反馈确认停稳。若动作中丢失租约，仅在 iNex 确认无人持有时重新申请，获准后只执行制动清理。如果已有新持有者，动作回执会报告停稳未确认。释放租约应答最多等 12 秒。确认到位停稳后若释放应答超时，动作仍返回 `completed` 和实际角度，并附 `release_warning`。真机验证范围见 [VALIDATION.md](VALIDATION.md#头部位置控制真机验证)。
+运动等待上限为 20 秒，停稳采用手臂卡同样的 0.1°/s 阈值。动作提交后，停卡、取消、Core 中断或租约检查失败都会通过 `robot/halt` 对头部分区制动，并以新鲜规划器和关节反馈确认头部停稳。制动无需重新申请租约。释放租约应答最多等 12 秒。确认到位停稳后若释放应答超时，动作仍返回 `completed` 和实际角度，并附 `release_warning`。真机验证范围见 [VALIDATION.md](VALIDATION.md#头部位置控制真机验证)。
 
 ## 手臂控制 `arm_control`
 
