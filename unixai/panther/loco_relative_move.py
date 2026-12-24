@@ -656,6 +656,17 @@ class LocoRelativeMovePlugin:
                 "stop_confirmed": True,
                 "obstacle_avoidance": False,
             }
+        if math.hypot(x, y) <= self._pos_tol_m and abs(yaw_deg) <= self._yaw_tol_deg:
+            return {
+                "state": "idle",
+                "noop": True,
+                "requested_below_tolerance": True,
+                "reason": "requested_below_tolerance",
+                "requested": {"x": x, "y": y, "yaw_deg": yaw_deg, "speed": speed},
+                "tolerances": {"pos_tol_m": self._pos_tol_m, "yaw_tol_deg": self._yaw_tol_deg},
+                "stop_confirmed": True,
+                "obstacle_avoidance": False,
+            }
 
         max_linear_mps, max_angular_deg_s = self._speed_presets[speed]
         max_angular_rad_s = math.radians(max_angular_deg_s)
@@ -670,13 +681,10 @@ class LocoRelativeMovePlugin:
                 if self._active is not None:
                     raise RuntimeError("loco_relative_move is already running; stop or cancel it first")
 
-            # Check non-servo chassis owners first so a refused move never
-            # unnecessarily pauses a running base_servo stream.
+            # Run all read-only preflight checks (non-servo owners, controller/topic
+            # readiness, and initial /odom) BEFORE pausing base_servo so a refused
+            # move never stops a live streaming policy.
             self.device.base_check_available(self.NAME, ignore_servo=True)
-            if getattr(self.device, "_base_servo", None) is not None:
-                self.device._base_servo.pause_for_explicit_command()
-            self.device.base_check_available(self.NAME)
-
             topic, cmd_topics = self.device.relative_move_prepare()
 
             tracker = self._make_tracker()
@@ -685,10 +693,15 @@ class LocoRelativeMovePlugin:
             except MotionAbort as exc:
                 raise RuntimeError(f"cannot start loco_relative_move: {exc.message}") from exc
 
+            if getattr(self.device, "_base_servo", None) is not None:
+                self.device._base_servo.pause_for_explicit_command()
+            self.device.base_check_available(self.NAME)
+
             action_id = f"panther_relmove_{uuid4().hex[:12]}"
             job = {
                 "action_id": action_id,
                 "cancel": threading.Event(),
+                "motion_stopped": threading.Event(),
                 "cancel_reason": "cancelled_by_request",
                 "thread": None,
                 "requested": {"x": x, "y": y, "yaw_deg": yaw_deg, "speed": speed},
@@ -746,8 +759,10 @@ class LocoRelativeMovePlugin:
 
             if active is not None:
                 wait_s = self._stop_match_timeout_s + self._stop_publish_duration_s + 2.0
+                # Wait only until the worker has confirmed zero-velocity stop and
+                # released chassis ownership, not on the background ACP response barrier.
                 if thread is not None and thread is not threading.current_thread():
-                    thread.join(timeout=wait_s)
+                    active["motion_stopped"].wait(timeout=wait_s)
                 with self._state_lock:
                     still_running = self._active is active
                     unconfirmed = self._stop_unconfirmed
@@ -846,8 +861,12 @@ class LocoRelativeMovePlugin:
                     )
             self._sleep(period)
 
-    def _settle(self, tracker: OdomTracker, cancel: threading.Event, deadline: float) -> Pose2D:
-        """Hold zero velocity until odom pose and twist remain still for settle_window_s."""
+    def _settle(self, tracker: OdomTracker, cancel: threading.Event, deadline: float) -> tuple[Pose2D, bool]:
+        """Hold zero velocity until odom pose and twist remain still for settle_window_s.
+
+        Returns ``(pose, settled)``; ``settled`` is False when ``settle_timeout_s``
+        expires before stillness is confirmed.
+        """
         period = 1.0 / self._publish_rate_hz
         settle_deadline = min(deadline, self._clock() + self._settle_timeout_s)
         ref_pose: Pose2D | None = None
@@ -884,13 +903,13 @@ class LocoRelativeMovePlugin:
                 if still_since is None:
                     still_since = now
                 if now - still_since >= self._settle_window_s:
-                    return pose
+                    return pose, True
             else:
                 ref_pose = pose
                 still_since = now if speed_ok else None
 
             if now >= settle_deadline:
-                return pose
+                return pose, False
             if self._wait_step(cancel, period):
                 raise MotionAbort("cancelled", "move cancelled")
 
@@ -1024,6 +1043,7 @@ class LocoRelativeMovePlugin:
         reason = "internal_error"
         error_message: str | None = None
         corrections = 0
+        settled = True
         final_pose = start_pose
 
         try:
@@ -1033,12 +1053,14 @@ class LocoRelativeMovePlugin:
 
             if need_translate:
                 self._translate_to(tracker, cancel, deadline, tx, ty, heading_ref, max_v, max_w)
-                final_pose = self._settle(tracker, cancel, deadline)
+                final_pose, phase_settled = self._settle(tracker, cancel, deadline)
+                settled = settled and phase_settled
 
             if need_rotate:
                 self._rotate_to(tracker, cancel, deadline, tyaw, max_w)
                 heading_ref = tyaw
-                final_pose = self._settle(tracker, cancel, deadline)
+                final_pose, phase_settled = self._settle(tracker, cancel, deadline)
+                settled = settled and phase_settled
 
             for attempt in range(self._max_corrections):
                 dist = math.hypot(tx - final_pose.x, ty - final_pose.y)
@@ -1048,11 +1070,13 @@ class LocoRelativeMovePlugin:
                 corrections = attempt + 1
                 if dist > self._pos_tol_m:
                     self._translate_to(tracker, cancel, deadline, tx, ty, heading_ref, max_v, max_w)
-                    final_pose = self._settle(tracker, cancel, deadline)
+                    final_pose, phase_settled = self._settle(tracker, cancel, deadline)
+                    settled = settled and phase_settled
                 elif yaw_err > self._yaw_tol_rad:
                     self._rotate_to(tracker, cancel, deadline, tyaw, max_w)
                     heading_ref = tyaw
-                    final_pose = self._settle(tracker, cancel, deadline)
+                    final_pose, phase_settled = self._settle(tracker, cancel, deadline)
+                    settled = settled and phase_settled
 
             final_dist = math.hypot(tx - final_pose.x, ty - final_pose.y)
             final_yaw_err = abs(tyaw - final_pose.yaw)
@@ -1113,6 +1137,7 @@ class LocoRelativeMovePlugin:
                     "yaw_deg": round(yaw_error_deg, 2),
                 },
                 "corrections": corrections,
+                "settled": settled,
                 "elapsed_s": round(max(0.0, self._clock() - started_at), 2),
                 "stop_confirmed": stop_confirmed,
                 "zero_commands_sent": zero_sent,
@@ -1127,6 +1152,7 @@ class LocoRelativeMovePlugin:
                 self._last_result = {"action_id": action_id, "status": status, **result}
                 if self._active is job:
                     self._active = None
+            job["motion_stopped"].set()
 
             if not self._completion_gate.wait(action_id, self._response_barrier_s):
                 print(

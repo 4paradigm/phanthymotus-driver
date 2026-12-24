@@ -328,6 +328,16 @@ class ValidationTest(unittest.TestCase):
         self.assertEqual(device.commands, [])
         self.assertEqual(completions, [])
 
+        # Non-zero sub-tolerance request returns an explicit noop instead of
+        # pretending motors moved to target.
+        sub_tol = plugin.dispatch("move", {"x": 0.02, "y": 0.0, "yaw_deg": 1.0})
+        self.assertEqual(sub_tol["state"], "idle")
+        self.assertTrue(sub_tol["noop"])
+        self.assertTrue(sub_tol["requested_below_tolerance"])
+        self.assertEqual(sub_tol["reason"], "requested_below_tolerance")
+        self.assertEqual(device.commands, [])
+        self.assertEqual(completions, [])
+
         with self.assertRaises(ValueError):
             plugin.dispatch("fly", {})
 
@@ -673,6 +683,23 @@ class ArbitrationCancelAndAcpTest(unittest.TestCase):
         self.assertEqual(device.servo_output, [])
         device._controlled_spatial = None
 
+        # Stale /odom or inactive controller refusal must ALSO leave base_servo unpaused.
+        device.controller_active = False
+        with self.assertRaisesRegex(RuntimeError, "inactive"):
+            plugin.dispatch("move", {"x": 0.5})
+        self.assertFalse(servo._paused)
+        self.assertTrue(servo._reserved)
+        self.assertEqual(device.servo_output, [])
+        device.controller_active = True
+
+        clock.advance(1.0)  # make /odom stale
+        with self.assertRaisesRegex(RuntimeError, "stale"):
+            plugin.dispatch("move", {"x": 0.5})
+        self.assertFalse(servo._paused)
+        self.assertTrue(servo._reserved)
+        self.assertEqual(device.servo_output, [])
+        device.last_odom_received = clock.monotonic()
+
         # Active base_servo is paused with confirmed zeros before loco_relative_move starts.
         with patch("base_servo.time.sleep", clock.advance):
             _, (_, status, _, _) = make_plugin(device)[3]({"x": 0.2})
@@ -746,6 +773,68 @@ class ArbitrationCancelAndAcpTest(unittest.TestCase):
         dev._on_odom(make_odom_msg(9, 0.6))
         snap3 = dev.odom_snapshot()
         self.assertNotEqual(snap3["segment"], seg1)
+
+    def test_real_panther_device_relative_move_prepare_and_publish(self):
+        class FakeTwist:
+            def __init__(self):
+                self.linear = NS(x=0.0, y=0.0, z=0.0)
+                self.angular = NS(x=0.0, y=0.0, z=0.0)
+
+        class FakePublisher:
+            def __init__(self):
+                self.matched_count = 1
+                self.sent = []
+
+            def get_subscription_count(self):
+                return self.matched_count
+
+            def publish(self, msg):
+                self.sent.append((msg.linear.x, msg.linear.y, msg.angular.z))
+
+        dev = object.__new__(PantherDevice)
+        dev._lock = threading.RLock()
+        dev._drive_lock = threading.Lock()
+        dev._cache = {}
+        dev._closed = False
+        dev._twist_type = FakeTwist
+        pub = FakePublisher()
+        dev._drive_pub = pub
+        dev._ensure_motion_ready = Mock()
+        dev._require_controller = Mock()
+        dev._select_drive_topic = Mock(return_value=("/cmd_vel", {"/cmd_vel": 1}))
+
+        # relative_move_prepare delegates to readiness, controller, and topic selection.
+        self.assertEqual(dev.relative_move_prepare(), ("/cmd_vel", {"/cmd_vel": 1}))
+        dev._ensure_motion_ready.assert_called_once()
+        dev._require_controller.assert_called_once_with("movebase3_drive_controller")
+
+        # Active fresh controller + matched publisher publishes Twist and returns True.
+        dev._put("controllers", {"movebase3_drive_controller": "active"})
+        self.assertTrue(dev.relative_move_publish(0.2, -0.1, 0.3))
+        self.assertEqual(pub.sent[-1], (0.2, -0.1, 0.3))
+
+        # Inactive controller blocks non-zero commands.
+        dev._put("controllers", {"movebase3_drive_controller": "inactive"})
+        with self.assertRaisesRegex(RuntimeError, "stale or inactive"):
+            dev.relative_move_publish(0.1, 0.0, 0.0)
+        # Zero velocity still publishes when controller is inactive so stops are never blocked.
+        self.assertTrue(dev.relative_move_publish(0.0, 0.0, 0.0))
+        self.assertEqual(pub.sent[-1], (0.0, 0.0, 0.0))
+
+        # Lost subscriber blocks non-zero velocity and returns False for zero velocity.
+        dev._put("controllers", {"movebase3_drive_controller": "active"})
+        pub.matched_count = 0
+        with self.assertRaisesRegex(RuntimeError, "disappeared or device is closing"):
+            dev.relative_move_publish(0.1, 0.0, 0.0)
+        self.assertFalse(dev.relative_move_publish(0.0, 0.0, 0.0))
+
+        # Closing device blocks non-zero velocity while still permitting zero-velocity stop.
+        pub.matched_count = 1
+        dev._closed = True
+        with self.assertRaisesRegex(RuntimeError, "disappeared or device is closing"):
+            dev.relative_move_publish(0.1, 0.0, 0.0)
+        self.assertTrue(dev.relative_move_publish(0.0, 0.0, 0.0))
+        self.assertEqual(pub.sent[-1], (0.0, 0.0, 0.0))
 
 
 if __name__ == "__main__":
