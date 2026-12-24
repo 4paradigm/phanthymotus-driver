@@ -622,6 +622,11 @@ converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback
   errors. Connection and write failures report `state: error` until a successful
   write. With Pulse it also reports the negotiated buffer duration.
 
+Core's `on_interrupt_all` calls `speaker.interrupt` to discard queued PCM
+without detaching the topic. Audio already sent to the board cannot be
+recalled. Fresh frames, including a continuous microphone feed, play again
+as they arrive. Use `speaker.stop` to disconnect the source until the next start.
+
 Native `tts.speak` takes priority over PCM. Before sending a sentence to the
 firmware, the driver interrupts TCP playback and discards queued audio. It
 waits up to 200 ms for the writer, allowing a slow connection or drain to
@@ -684,7 +689,7 @@ does not mount SSH credentials or provision a Pulse module from the playback
 request. On an external Jetson, configure `module-simple-protocol-tcp` on the
 board during deployment, bind it to the Q1 wired address, and verify it with
 `pactl list short modules` before starting the card. A refused connection
-returns `state: error` with a pre-provisioning message. The connection timeout
+returns `state: error` with the endpoint and socket error. The connection timeout
 is `speaker.timeout_s`, capped at 2 seconds. Subsequent writes use the
 configured timeout independently.
 - On the board, the driver needs access to the audio user's local Pulse

@@ -425,6 +425,7 @@ class SpeakerCard:
             "config": (["live"], "设置下次启动时的播放模式"),
             "start": (["input_topic", "live"], "订阅已连接的 PCM-16k 音频"),
             "stop": ([], "停止接收并清空播放队列"),
+            "interrupt": ([], "丢弃当前播放和排队音频，保留订阅以接收新音频"),
             "info": ([], "查看播放状态"),
             "get_volume": ([], "读取扬声器音量"),
             "set_volume": (["volume"], "设置扬声器音量"),
@@ -434,6 +435,7 @@ class SpeakerCard:
             "volume": {"type": "integer", "minimum": 0, "maximum": 100},
         })
         schema["x-resource"] = "mouth"
+        schema["x-hooks"] = {"on_interrupt_all": {"action": "interrupt"}}
         schema["x-action-params"]["set_volume"]["required"] = ["volume"]
         definition = tool(self.PREFIX, "actuator", "启元 Q1 扬声器：播放 PCM-16k 音频流并调节音量",
                           schema, topic_in=[AUDIO_INPUT])
@@ -485,7 +487,8 @@ class SpeakerCard:
         try:
             output = socket.create_connection(target, min(self.timeout, 2.0), source_address=source_address)
         except OSError as exc:
-            raise OSError("Q1:6001 预配置监听不可用，请先在 Q1 板端配置 module-simple-protocol-tcp") from exc
+            raise OSError(f"Q1 {target[0]}:{target[1]} 连接失败：{str(exc) or type(exc).__name__}。"
+                          "请检查网络和板端预配置的 module-simple-protocol-tcp 监听") from exc
         # The startup deadline must not shorten subsequent audio writes.
         output.settimeout(self.timeout)
         return output
@@ -597,6 +600,11 @@ class SpeakerCard:
             with self.lock:
                 if action == "stop":
                     self._detach()
+                elif action == "interrupt":
+                    # Barge-in flushes PCM. Only lifecycle stop detaches the subscriber.
+                    if self.stream is not None and not self.speech_traces:
+                        self.stream.pause()
+                        self.stream.resume()
                 elif action not in ("info", self.PREFIX):
                     return None
                 return self._info()

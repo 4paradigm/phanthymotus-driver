@@ -529,6 +529,38 @@ class SpeakerTest(unittest.TestCase):
         self.assertIsNone(stream.playback_buffer_ms)
         output.sendall.assert_not_called()
 
+    def test_global_interrupt_discards_buffered_pcm_without_detaching_or_overriding_native_speech(self):
+        card = SpeakerCard(Mock(), Mock(), {})
+        self.addCleanup(card.stop)
+        hook = card.get_tool()["inputSchema"]["x-hooks"]["on_interrupt_all"]["action"]
+        self.assertEqual(card.dispatch(hook, {})["state"], "idle")
+        card.topic = "/test/pcm"
+        output = Mock(target_buffer_ms=None)
+        sent = threading.Event()
+        output.sendall.side_effect = lambda data: sent.set()
+        stream = card.stream = Stream(lambda: output)
+        waiting = threading.Event()
+        wait = stream.stopping.wait
+
+        def hold_block(seconds):
+            waiting.set()
+            return wait(2)
+
+        with patch.object(stream.stopping, "wait", side_effect=hold_block):
+            stream.offer(_make_chunk(bytes(4096)))
+            self.assertTrue(waiting.wait(2))
+            result = card.dispatch(hook, {})
+        self.assertEqual(result["topic_in"][0]["topic"], card.topic)
+        self.assertEqual(result["dropped_input_samples"], 2048)
+        output.sendall.assert_not_called()
+        card.pause_for_speech("native")
+        self.assertEqual(card.dispatch(hook, {})["state"], "paused")
+        stream.offer(_make_chunk(bytes(1024)))
+        card.finish_speech("native")
+        stream.offer(_make_chunk(bytes(512)))
+        self.assertTrue(sent.wait(2))
+        output.sendall.assert_called_once_with(bytes(1536))
+
     def test_slow_connection_cannot_block_speech_or_replay_old_pcm(self):
         entered, release, sent = threading.Event(), threading.Event(), threading.Event()
         old, fresh = Mock(), Mock()
@@ -721,10 +753,11 @@ class SpeakerTest(unittest.TestCase):
                 self.assertEqual(attempt.kwargs["source_address"], ("10.1.1.99", 0))
             card.stop()
             output.close.assert_called_once()
-            connect.side_effect = [ConnectionRefusedError(), ConnectionRefusedError()]
+            connect.side_effect = OSError("Network is unreachable")
             failed = card.dispatch("start", topic)
             self.assertEqual(failed["state"], "error")
-            self.assertIn("6001", failed["error"])
+            self.assertIn("10.1.1.100:6001", failed["error"])
+            self.assertIn("Network is unreachable", failed["error"])
             self.assertIsNone(card.stream)
             self.assertEqual(card.ros.executor_core.add_node.call_count, 1)
 

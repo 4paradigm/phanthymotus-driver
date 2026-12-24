@@ -104,7 +104,7 @@ class PulsePlayback:
             attrs = _BufferAttr(128 * _BYTES_PER_MS, 80 * _BYTES_PER_MS, prebuffer_ms * _BYTES_PER_MS,
                                 8 * _BYTES_PER_MS, _UINT(-1).value)
             with self._locked():
-                self._stream = pa.pa_stream_new(self._context, b"Motus-Q1 live microphone", c.byref(spec), None)
+                self._stream = pa.pa_stream_new(self._context, b"Motus-Q1 speaker", c.byref(spec), None)
                 if not self._stream:
                     raise self._failure("Create PulseAudio stream")
                 pa.pa_stream_set_write_callback(self._stream, self._write_callback, None)
