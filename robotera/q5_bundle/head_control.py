@@ -196,6 +196,10 @@ class Plugin:
                 "joint_name": name, "command": dict(self._active),
                 "stops_by_holding_current_position": True}
 
+    def start(self):
+        """DriverBundle lifecycle: same reply as the ``start`` action."""
+        return self.dispatch("start", {})
+
     def stop(self):
         self._stop("driver_shutdown")
 

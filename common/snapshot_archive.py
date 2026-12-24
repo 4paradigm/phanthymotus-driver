@@ -16,7 +16,8 @@ Contract for every card built on this module:
 * The photo name parameter is ``image_name``; ``photo_name`` is accepted as a
   transition alias for cards that used that name.
 
-Media archive and recording: agibot/A3, lejurobot/kuavo5-w, and primebot/q1.
+Media archive and recording: agibot/A3, lejurobot/kuavo5-w, primebot/q1,
+and robotera/q5_bundle.
 Completion helpers are also used by qarmbot/armcafe and unixai/panther.
 """
 
@@ -38,6 +39,12 @@ from uuid import uuid4
 
 DEFAULT_CHANNEL_ROOT = "/work/resource/vision_capture"
 NAME_RULE = "文件名只能用 1-100 个字母、数字、'_' 或 '-'，不带扩展名"
+# Shared policy for how many entries a ``list`` action reports by default.  A
+# robot that has been capturing for weeks would otherwise put its whole archive
+# — path, channel_reply_path, size, mime per file — into one tool result and
+# then into the model's context.  Cards that cap their listing pass this; the
+# function itself stays unbounded so existing callers keep their contract.
+DEFAULT_LIST_LIMIT = 20
 _STEM = r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}"
 # Per-writer hidden temp prefix; guarantees unique temp names so two captures
 # of the same image_name never share a temp inode (the race the previous
@@ -165,14 +172,22 @@ def list_files(output_dir, directory="photos", suffix=".jpg", mime="image/jpeg")
     return ok("listed", files=[entry for _, entry in entries])
 
 
-def list_all(output_dir):
-    """List photos and videos in a single call (convenience for the card)."""
+def list_all(output_dir, limit=None):
+    """List photos and videos in a single call (convenience for the card).
+
+    *limit* caps the returned entries, newest first, after both directories are
+    merged.  ``None`` (the default) keeps the historical unbounded behaviour, so
+    every existing caller keeps its contract; a card that wants the shared
+    policy passes ``DEFAULT_LIST_LIMIT`` (or its own bounded value).
+    """
     photos = list_files(output_dir, "photos", ".jpg", "image/jpeg")
     videos = list_files(output_dir, "videos", ".mp4", "video/mp4")
     all_files = list(photos.get("files", [])) + list(videos.get("files", []))
     # Sort across both directories by mtime: filename prefixes differ
     # (photos vs videos, custom vs generated names), so name order is wrong.
     all_files.sort(key=_file_mtime, reverse=True)
+    if limit is not None:
+        all_files = all_files[:limit]
     return ok("listed", files=all_files)
 
 
