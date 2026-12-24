@@ -29,6 +29,7 @@ JOINT_NAMES = (*ARM_NAMES, "fr3_gripper")
 LOWER = tuple(q + JOINT_MARGIN for q in JOINT_LOWER)
 UPPER = tuple(q - JOINT_MARGIN for q in JOINT_UPPER)
 HZ, WATCHDOG_MS = 14.0, 500
+FUTURE_TOLERANCE_MS = 50
 ARM_SPEED, ARM_TOLERANCE = 1.45, math.radians(.1)
 SERVO_SETTINGS = {
     "mode": dict(type="string", enum=["continuous", "sync_chunk"], default="continuous", title="执行模式"),
@@ -442,7 +443,8 @@ class FrankaServoPlugin:
                                    on_watchdog=lambda: self._request_stop(run),
                                    clock=lambda: int(self._mono() * 1000), wall_clock=self._wall_ms,
                                    require_live_lease=True, require_observation=True, sync_buffered=sync,
-                                   clamp_joint_velocity=not sync, future_tolerance_ms=None if sync else 0)
+                                   clamp_joint_velocity=not sync,
+                                   future_tolerance_ms=None if sync else FUTURE_TOLERANCE_MS)
             if self._ros2 is not None:
                 self._open_ros(key, card, run)
             self._require_enabled(run)

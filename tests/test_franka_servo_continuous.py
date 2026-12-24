@@ -129,6 +129,13 @@ def test_invalid_settings_rejected_before_acquisition(hardware, key, value):
         manager.acquire.assert_not_called()
 
 
+@pytest.mark.parametrize("field", ["stamp_ms", "obs_stamp_ms"])
+@pytest.mark.parametrize("skew_ms, verdict", [(50, Verdict.APPLIED), (51, Verdict.REJECTED)])
+def test_continuous_future_tolerance(stream, field, skew_ms, verdict):
+    msg = command(stream, **{field: stream.clock.wall_ms + skew_ms})
+    assert stream.submit(msg).verdict is verdict
+
+
 def test_malformed_stale_or_sync_input_never_opens_continuous_stream(stream):
     msg = command(stream)
     now = stream.clock.wall_ms
