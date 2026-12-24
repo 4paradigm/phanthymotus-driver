@@ -269,17 +269,16 @@ class ScreenPlayer:
 
     def stop(self):
         with self._boot_lock:
-            # Either plugin can be stopped first. Release the automatic loop
-            # once while the worker can still handle a reset request.
             if self.stopping.is_set():
                 return
+            # Close admission first, keeping the worker alive for one final
+            # release of automatic content, whichever plugin stops first.
+            self.closed.set()
             if self.speech_effect is not None:
                 try:
-                    self.speech_effect.stop_canvas(blocking=False, close=True,
-                                                   reply_timeout=STOP_REPLY_TIMEOUT)
+                    self.speech_effect.stop_canvas(close=True, reply_timeout=STOP_REPLY_TIMEOUT)
                 except Exception as exc:
                     print(f"[screen_media] speech release during shutdown failed: {type(exc).__name__}", flush=True)
-            self.closed.set()
             self.stopping.set()
         if self.listener is not None:
             self.listener.join(timeout=STOP_REPLY_TIMEOUT + .3)
@@ -295,7 +294,7 @@ class ScreenPlayer:
 
     def _request(self, action, args, *, reply_timeout=None):
         """Send one worker request while the caller owns the shared screen lock."""
-        if self.closed.is_set() or not self.worker.is_alive():
+        if self.stopping.is_set() or not self.worker.is_alive():
             return {"state": "error", "request_sent": False, "accepted": False,
                     "playback_completed": None,
                     "message": "表情驱动未启动或已关闭"}
@@ -339,7 +338,7 @@ class ScreenPlayer:
         if action in ("start", "stop"):
             if self.speech_effect is not None:
                 if action == "stop":
-                    return self.speech_effect.stop_canvas(blocking=False, reply_timeout=STOP_REPLY_TIMEOUT)
+                    return self.speech_effect.stop_canvas(reply_timeout=STOP_REPLY_TIMEOUT)
                 return self.speech_effect.start_canvas()
             return {"state": "ready" if action == "start" else "idle", "request_sent": False}
         if action == "effect":
@@ -371,7 +370,11 @@ class ScreenPlayer:
             stop_info = self.speech_effect.stop_status()
             if stop_info is not None and stop_info["speech_stop_pending"]:
                 return {**stop_info, "busy": True, "request_sent": False, "last_request": self.last_request}
-        if not self.lock.acquire(blocking=False):
+        acquired = self.lock.acquire(blocking=False)
+        if acquired and self.speech_effect is not None and self.speech_effect.preparing:
+            self.lock.release()
+            acquired = False
+        if not acquired:
             if stop_query:
                 stop_info = self.speech_effect.stop_status()
                 if stop_info is not None:
@@ -381,7 +384,7 @@ class ScreenPlayer:
         try:
             if prepare is not None:
                 try:
-                    args = prepare()
+                    args = self.speech_effect.prepare_media(prepare) if self.speech_effect else prepare()
                     spec = playback_spec(action, args)
                 except (OSError, ValueError, RuntimeError) as exc:
                     # The caller owns the lock here. An info query must not show
@@ -390,6 +393,10 @@ class ScreenPlayer:
                                "request_sent": False, "playback_completed": None}
                     self.last_request = {"card": origin, "action": requested_action or action, **failure}
                     return failure
+            # A concurrent shutdown may already have restored the idle face.
+            if self.closed.is_set():
+                return {"state": "error", "request_sent": False, "accepted": False,
+                        "playback_completed": None, "message": "屏幕驱动已关闭，未发送播放请求"}
             stop_info = self.speech_effect.stop_status() if stop_query else None
             if stop_info is not None:
                 result = {**stop_info, "request_sent": False}

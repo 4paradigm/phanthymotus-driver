@@ -386,6 +386,11 @@ class DdsLinkTest(unittest.TestCase):
                     time.sleep(.4)
                     publish("c", END)
                     self.assertEqual(calls[10:], [calm], "unexpected playback after canvas stop")
+                    media.dispatch("start", {})
+                    self.assertTrue(media.dispatch("effect", {"hook_id": "on_thinking"})["accepted"])
+                    screen.stop()
+                    media.stop()
+                    self.assertEqual(calls[11:], [("emotion", [3025], [], 0, 0), calm])
                 finally:
                     media.stop()
                     screen.stop()

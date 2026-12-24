@@ -503,8 +503,9 @@ class CardTests(Mp4Fixture):
             pending = self.pending()
             self.assertTrue(worker.result(timeout=1).daemon)
             self.bundle.action_response_sent(pending["action_id"])
-            with ThreadPoolExecutor(1) as pool:
+            with ThreadPoolExecutor(1) as pool, patch("builtins.print") as log:
                 pool.submit(self.card.stop).result(timeout=1)
+            log.assert_called_once_with("[screen_media] shutdown with 1 unfinished submissions", flush=True)
             with patch("screen_media.threading.Thread.start") as start:
                 self.assertFalse(self.send("draw", DRAW)["request_sent"])
                 start.assert_not_called()

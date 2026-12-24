@@ -59,6 +59,8 @@ class SpeakingArbiter:
         self._deferred = deque()
         self._deferred_lock = threading.Lock()
         self._deferred_thread = None
+        self.preparing = False
+        self._available = threading.Condition(lock)
         self._stop_result = None
         self._active_since = active_since if active_since is not None else SimpleNamespace(value=0.0)
         self.speech_seq = 0
@@ -118,7 +120,8 @@ class SpeakingArbiter:
                 # Stop supersedes queued speech effects. It releases the active
                 # automatic loop itself once the shared lock becomes available.
                 self._deferred.clear()
-            if self._deferred_thread is not None or self._deferred or not self.lock.acquire(blocking=False):
+            if (self.preparing or self._deferred_thread is not None or self._deferred
+                    or not self.lock.acquire(blocking=False)):
                 self._deferred.append(callback)
                 if self._deferred_thread is None:
                     thread = threading.Thread(target=self._drain_deferred, name="q1-screen-hooks", daemon=True)
@@ -141,9 +144,24 @@ class SpeakingArbiter:
         finally:
             self.lock.release()
 
+    def prepare_media(self, prepare):
+        # Reserve the screen for this submission, but let shutdown release the
+        # current effect while encoding or SFTP is still in progress.
+        with self._deferred_lock:
+            self.preparing = True
+        self.lock.release()
+        try:
+            return prepare()
+        finally:
+            self.lock.acquire()
+            with self._deferred_lock:
+                self.preparing = False
+            self._available.notify_all()
+
     def _drain_deferred(self):
         while True:
-            with self.lock:
+            with self._available:
+                self._available.wait_for(lambda: not self.preparing or self.closed.is_set())
                 with self._deferred_lock:
                     if self.closed.is_set() or not self._deferred:
                         self._deferred.clear()
@@ -267,7 +285,7 @@ class SpeakingArbiter:
             self._release(reply_timeout=self.HOOK_REPLY_TIMEOUT_SEC)
 
     def _release(self, *, reply_timeout=None, clear_unknown=True):
-        if self.closed.is_set() or self.showing not in self.effects:
+        if self.showing not in self.effects:
             return {"state": "skipped", "request_sent": False}
         if reply_timeout is None:
             result = self.send(*self.idle_request, hook="on_idle")
@@ -277,25 +295,21 @@ class SpeakingArbiter:
             self._shown(None)
         return result
 
-    def stop_canvas(self, *, blocking=True, close=False, reply_timeout=None):
+    def stop_canvas(self, *, reply_timeout, close=False):
         if not close:
             return self._run_or_defer(lambda: self._finish_canvas_stop(reply_timeout), canvas_stop=True)
-        if not self.lock.acquire(blocking=blocking):
-            if close:
-                with self._deferred_lock:
-                    self.closed.set()
-                    self._deferred.clear()
-            return {"state": "busy", "busy": True, "request_sent": False, "accepted": False,
-                    "playback_completed": None, "message": "正在处理另一个屏幕请求"}
+        # The player has closed admission. Never wait for the screen lock
+        # while holding the queue lock, or the deferred worker could deadlock.
+        with self._deferred_lock:
+            self._active_since.value = 0.0
+            self._deferred.clear()
+        if not self.lock.acquire(timeout=reply_timeout):
+            print("[screen_media] shutdown release skipped: screen busy", flush=True)
+            return
         try:
-            with self._deferred_lock:
-                self._deferred.clear()
+            self._available.notify_all()
             return self._stop_effect(reply_timeout)
         finally:
-            if close:
-                with self._deferred_lock:
-                    self.closed.set()
-                    self._deferred.clear()
             self.lock.release()
 
     def _stop_effect(self, reply_timeout):

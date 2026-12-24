@@ -369,8 +369,14 @@ class SpeechFaceTest(ScreenCase):
         self.assertFalse(f.playbacks)
         f.start()
         f.idle()
-        f.media.stop()
+        with f.player.lock:
+            shutdown = threading.Thread(target=f.media.stop, daemon=True)
+            shutdown.start()
+            self.assertTrue(f.player.closed.wait(1))
+        shutdown.join(2)
+        self.assertFalse(shutdown.is_alive())
         f.player._request.assert_called_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
+        f.expression.stop()
         f.run_timers()
         result = f.action("start")
         self.assertEqual((result["state"], result["accepted"], result["request_sent"]), ("error", False, False))
@@ -387,6 +393,25 @@ class SpeechFaceTest(ScreenCase):
         self.assertEqual(f.start()["state"], "skipped")
         self.assertIsNone(f.player.speech_effect._deferred_thread)
         self.assert_playbacks(f, SPEAK)
+
+    def test_shutdown_during_preparation_releases_only_automatic_content(self):
+        for manual in (False, True):
+            f = self.fixture({}, preset="builtin")
+            f.start()
+            if manual:
+                f.action("play_video", path=VIDEO, loop_count=0)
+
+            def prepare():
+                self.assertEqual(f.expression.dispatch("reset", {})["state"], "busy")
+                self.assertEqual(f.hook("on_error")["state"], "scheduled")
+                self.nonblocking(f.expression.stop, timeout=2)
+                f.wait_deferred()
+                self.assert_playbacks(f, SPEAK, (VIDEO, 0) if manual else CALM)
+                return {"path": GUIDE}
+
+            result = f.player.submit("play_video", {}, "screen_media", prepare=prepare)
+            self.assertFalse(result["request_sent"])
+            self.assert_playbacks(f, SPEAK, (VIDEO, 0) if manual else CALM)
 
 
 class NativeSpeechTest(ScreenCase):

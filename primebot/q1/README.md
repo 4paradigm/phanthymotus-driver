@@ -696,8 +696,8 @@ Playing a video already on the Q1 and triggering built-in faces require no trans
 
 The two cards share one [screen worker](screen_player.py), DDS node and
 PlayEmotion client. The bundle warms the client at startup. Only an active,
-configured `screen_media` canvas can trigger automatic effects. A shared lock
-covers media preparation and playback requests. A concurrent manual request
+configured `screen_media` canvas can trigger automatic effects. The driver
+reserves the screen during preparation and playback submission. A concurrent manual request
 returns `state=busy`. All requests use priority 0.
 
 [expression.py](expression.py) defines the built-in catalog and validates
@@ -872,8 +872,13 @@ outcome for Core and checks current service readiness when the screen is free.
 The `x-stop` contract treats `unknown` and
 `rejected` as unsuccessful releases.
 
-Driver shutdown also tries to release the effect. It closes media submissions
-and stops scheduling further SFTP batches. After the player stops,
+Driver shutdown rejects new submissions and discards queued effects. While
+encoding or uploading, the driver can release an automatic effect without
+waiting for preparation to finish. A late result cannot start playback.
+If the player is busy, shutdown waits up to one second for the screen lock
+and up to one second for a release reply. Manual content, including an
+infinite video loop, stays in place. Use `reset` before stopping the driver
+to end a manual loop. After the player stops,
 outstanding submissions and ACP notifications share up to three more
 seconds to finish. Slow I/O or forced container termination can still interrupt
 delivery. A missing receipt leaves the outcome unknown. Check the screen

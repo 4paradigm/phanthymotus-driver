@@ -260,7 +260,7 @@ class ScreenAction(str):
 
 
 class ScreenMediaCard:
-    """Prepare the media under the same screen lock as manual and speaking effects."""
+    """Reserve the shared screen while preparing media and submitting playback."""
 
     PREFIX = "screen_media"
 
@@ -497,8 +497,7 @@ class ScreenMediaCard:
         future = Future()
 
         def submit():
-            # The existing nonblocking screen lock covers preparation and the
-            # single vendor request. A competing action returns busy, never queues.
+            # Competing manual actions return busy throughout preparation and playback submission.
             try:
                 result = self.screen.submit("play_video", {}, self.PREFIX,
                                             requested_action=action, prepare=lambda: self._prepare(action, args))
