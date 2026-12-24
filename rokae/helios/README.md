@@ -204,7 +204,7 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 从基础驱动拖入 `vision_capture`（Actuator）并启动项目。在动作表单的 **Camera** 下拉框中选择胸部 RGB、头部 RGB、头前鱼眼、头后左鱼眼或头后右鱼眼，再点击执行。可同时添加多张卡并分别选择机位。每次拍摄或录像都须明确指定机位，选择为空时返回错误。实时画面和帧率可在 `camera_rgb` 查看。
 
-拍摄完成后释放本次使用的机位，其他使用者仍在使用该机位时继续共享底层采集。拍照、录像、结束录像通过显式的 `camera` 寻址，每个物理机位允许一个录像任务。多个机位可以并行录像。画布和 Skill 可直接传 `camera`、动作及相应参数。生命周期 `start`、`stop` 要求 `instance_id`；无实例 `info` 用于 Core 发现，指定 `camera` 查询录像状态。若画布手动执行未携带实例 ID，使用同一机位的 `stop_recording` 结束对应录像。最后一张已启动卡片停止时，驱动释放未携带实例 ID 的录像。若录像清理仍在进行，`stop` 返回 `stopping`，可用相同的 `instance_id` 调用 `info` 等待 `idle`。所有实例共享媒体目录，JPG 和 MP4 通过动作结果返回 `filename`、`file_path`、`channel_reply_path` 和 `mime`，兼容字段 `path` 与 `file_path` 相同。
+拍摄完成后释放本次使用的机位，其他使用者仍在使用该机位时继续共享底层采集。拍照、录像、结束录像通过显式的 `camera` 寻址，每个物理机位允许一个录像任务。多个机位可以并行录像。画布和 Skill 可直接传 `camera`、动作及相应参数。生命周期 `start`、`stop` 要求 `instance_id`；无实例 `info` 用于 Core 发现，指定 `camera` 查询录像状态。若画布手动执行未携带实例 ID，使用同一机位的 `stop_recording` 结束对应录像。最后一张已启动卡片停止时，驱动会释放并取消未携带实例 ID 的录像，不会发布未完成的文件，之后调用 `stop_recording` 返回 `idle`。若录像清理仍在进行，`stop` 返回 `stopping`，可用相同的 `instance_id` 调用 `info` 等待 `idle`。所有实例共享媒体目录，JPG 和 MP4 通过动作结果返回 `filename`、`file_path`、`channel_reply_path` 和 `mime`，兼容字段 `path` 与 `file_path` 相同。
 
 | 操作 | 用法 |
 |---|---|
