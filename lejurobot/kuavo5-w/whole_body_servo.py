@@ -1,20 +1,33 @@
-"""ActuCore motus.control/1 18-DoF whole-body joint_position sink for Kuavo 5-W.
+"""ActuCore motus.control/1 20-DoF whole-body joint_position sink for Kuavo 5-W.
 
-Single ControlSink atomically dispatches one 18-DoF upper/lower-body command
+Single ControlSink atomically dispatches one 20-DoF upper/lower-body command
 per tick (preventing cross-card clock tearing):
-- indices ``0..3``  (``torso``): ``knee_joint``, ``leg_joint``,
+- indices ``0..3``   (``torso``): ``knee_joint``, ``leg_joint``,
   ``waist_pitch_joint``, ``waist_yaw_joint`` -> ROS 1 ``/lb_leg_traj`` (deg)
-- indices ``4..17`` (``left_arm``, ``right_arm``): ``zarm_l1_joint..l7``,
+- indices ``4..17``  (``left_arm``, ``right_arm``): ``zarm_l1_joint..l7``,
   ``zarm_r1_joint..r7`` -> ROS 1 ``/kuavo_arm_traj`` (deg)
+- indices ``18..19`` (``head``): ``zhead_1_joint``, ``zhead_2_joint``
+  -> ROS 1 ``/robot_head_motion_data`` (deg)
 
 Design guarantees:
 - No flying wires: ``start()`` requires an explicit absolute ``input_topic``.
-- Fail-closed limits: never publishes fabricated +/-pi limits when live
-  ``sensors.joint_bounds('leg')`` / ``sensors.joint_bounds('arm')`` are
-  unverified; ``info()`` omits ``control_interface`` until verified (unless
-  explicitly in ``dry_run`` mode).
-- Reuses ``ControlSink`` native freshness, watchdog, step clamping and TTL
-  enforcement without touching private sink attributes.
+- Fail-closed limits & baseline: never publishes fabricated +/-pi limits when
+  live ``sensors.joint_bounds('leg'/'arm')`` are unverified, and refuses live
+  ``start``/``resume`` until a fresh measured 20-DoF baseline exists so the
+  first command cannot bypass slew/velocity clamping.
+- Full driver motion gate & ownership protocol: checks
+  ``bundle.state.require_motion_enabled()`` on ``start``/``resume``, acquires
+  ``arms``/``lower_body``/``head`` leases via ``bundle.start_motion(...)``,
+  re-checks ``bundle.state.require_motion((CARD_CONTROL_MODE,))`` and
+  ``bundle.ros1.connection`` generation on every apply/tick, and pauses the
+  bundle on publish/disconnect errors instead of letting the worker die silently.
+- Thread-safe atomic dispatch: a dedicated publish lock serializes the 3 ROS 1
+  topic publishes between the 50 Hz worker and ``pause``/``stop``/``preempt``
+  holds so no tick can tear across channels.
+- Pause semantics: ``_pause()``, ``_stop()``, and ``preempt()`` publish a final
+  measured-pose hold frame and release leases; ``mark_paused()`` (called under
+  ``tracker.lock`` by ``bundle.pause()``) only sets the paused flag and clears
+  leases, relying on ``bundle.pause()``'s ``/enable_control=False``.
 - Publishes verified runtime URDF on a latched ROS 2 topic via
   ``common.control.LatchedUrdfPublisher`` so ActuCore ``spatial_action_sequence``
   needs no separate ``model`` card on the canvas.
@@ -45,7 +58,7 @@ ARM_DOF = len(ARM_JOINT_NAMES)      # 14
 HEAD_DOF = len(HEAD_JOINT_NAMES)    # 2
 DOF = len(WHOLE_BODY_JOINT_NAMES)   # 20
 
-# Kuavo 5-W v63 head soft bounds (2-3 deg braking margin inside hardware ±30° yaw / ±25° pitch)
+# Kuavo 5-W v63 head soft bounds (2-3 deg braking margin inside hardware +/-30 deg yaw / +/-25 deg pitch)
 HEAD_BOUNDS_RAD = (
     (math.radians(-28.0), math.radians(28.0)),
     (math.radians(-22.0), math.radians(22.0)),
@@ -55,16 +68,46 @@ DEFAULT_HEAD_MAX_SPEED_RAD_S = 0.45
 CARD_CONTROL_MODE = 3
 DEFAULT_EXPECTED_HZ = 50.0
 MAX_HZ = 100.0
-WATCHDOG_MS = 400
-MAX_OBS_AGE_MS = 1000
-MAX_COMMAND_TTL_MS = 400
+# Timing basis (measured on Kuavo 5-W #026 over local rosbridge):
+# - /sensors_data_raw publishes at >=100 Hz (<50 ms local bridge latency),
+#   unlike the 500 ms Orbbec D2C depth alignment in head_servo, so 500 ms max
+#   observation age gives >10x headroom while rejecting stale frames quickly.
+# - At 50 Hz (20 ms/tick), 300 ms watchdog & command TTL equals 15 missed ticks
+#   before holding current measured joint positions.
+WATCHDOG_MS = 300
+MAX_OBS_AGE_MS = 500
+MAX_COMMAND_TTL_MS = 300
+MAX_MSG_BYTES = 16384
 
 DEFAULT_TORSO_MAX_SPEED_RAD_S = 0.35
 DEFAULT_ARM_MAX_SPEED_RAD_S = 1.0
 BOUNDS_CACHE_TTL_S = 0.5
 
+_GROUPS = (
+    {"name": "torso", "offset": 0, "count": 4, "unit": "rad", "resource": "lower_body", "cost_tier": 1},
+    {"name": "left_arm", "offset": 4, "count": 7, "unit": "rad", "resource": "arm_l", "cost_tier": 0},
+    {"name": "right_arm", "offset": 11, "count": 7, "unit": "rad", "resource": "arm_r", "cost_tier": 0},
+    {"name": "head", "offset": 18, "count": 2, "unit": "rad", "resource": "head", "cost_tier": 0},
+)
+# Driver ActionTracker channels owned by this card (base stays independent).
+_TRACKER_CHANNELS = ("arms", "lower_body", "head")
+_PRIMARY_CHANNEL = "arms"
+
 _DRY_RUN_LOWER = tuple([-math.pi] * DOF)
 _DRY_RUN_UPPER = tuple([math.pi] * DOF)
+
+
+def _positive(value, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a positive finite number")
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be > 0")
+    return val
+
+
+def _safe_err(exc: Exception) -> str:
+    return str(exc).encode("unicode_escape").decode("ascii")[:400]
 
 
 def _qos_best_effort():
@@ -96,7 +139,12 @@ def build_descriptor(
     urdf_topic: str = "",
     dry_run: bool = False,
 ) -> dict:
-    """Build a motus.control/1 descriptor for Kuavo 5-W 20-DoF whole-body servo (torso + dual arms + head)."""
+    """Build a motus.control/1 descriptor for Kuavo 5-W 20-DoF whole-body servo."""
+    hz = _positive(expected_hz, "expected_hz")
+    torso_spd = _positive(torso_max_speed_rad_s, "torso_max_speed_rad_s")
+    arm_spd = _positive(arm_max_speed_rad_s, "arm_max_speed_rad_s")
+    head_spd = _positive(head_max_speed_rad_s, "head_max_speed_rad_s")
+
     if leg_bounds and len(leg_bounds) == TORSO_DOF and arm_bounds and len(arm_bounds) == ARM_DOF:
         combined = list(leg_bounds) + list(arm_bounds) + list(HEAD_BOUNDS_RAD)
         lower = [float(lo) for lo, _ in combined]
@@ -107,16 +155,13 @@ def build_descriptor(
     else:
         raise ValueError("verified leg_bounds (4) and arm_bounds (14) are required for live descriptor")
 
-    period = 1.0 / float(expected_hz)
-    torso_step = float(torso_max_speed_rad_s) * period
-    arm_step = float(arm_max_speed_rad_s) * period
-    head_step = float(head_max_speed_rad_s) * period
+    period = 1.0 / hz
+    torso_step = torso_spd * period
+    arm_step = arm_spd * period
+    head_step = head_spd * period
     max_delta = [torso_step] * TORSO_DOF + [arm_step] * ARM_DOF + [head_step] * HEAD_DOF
-    max_vel = (
-        [max(float(torso_max_speed_rad_s), torso_step * MAX_HZ)] * TORSO_DOF
-        + [max(float(arm_max_speed_rad_s), arm_step * MAX_HZ)] * ARM_DOF
-        + [max(float(head_max_speed_rad_s), head_step * MAX_HZ)] * HEAD_DOF
-    )
+    # Declared max_velocity matches the real configured speed cap enforced by step clamping at expected_hz.
+    max_vel = [torso_spd] * TORSO_DOF + [arm_spd] * ARM_DOF + [head_spd] * HEAD_DOF
     descriptor = {
         "control_interface": "motus.control/1",
         "mode": "joint_position",
@@ -130,14 +175,9 @@ def build_descriptor(
             "max_velocity": max_vel,
             "max_delta_per_step": max_delta,
         },
-        "groups": [
-            {"name": "torso", "offset": 0, "count": 4, "unit": "rad", "resource": "lower_body", "cost_tier": 1},
-            {"name": "left_arm", "offset": 4, "count": 7, "unit": "rad", "resource": "arm_l", "cost_tier": 0},
-            {"name": "right_arm", "offset": 11, "count": 7, "unit": "rad", "resource": "arm_r", "cost_tier": 0},
-            {"name": "head", "offset": 18, "count": 2, "unit": "rad", "resource": "head", "cost_tier": 0},
-        ],
+        "groups": [dict(g) for g in _GROUPS],
         "rate": {
-            "expected_hz": float(expected_hz),
+            "expected_hz": hz,
             "max_hz": MAX_HZ,
             "watchdog_ms": WATCHDOG_MS,
             "max_obs_age_ms": MAX_OBS_AGE_MS,
@@ -153,7 +193,7 @@ def build_descriptor(
 
 
 class WholeBodyServo:
-    """Single-ControlSink 18-DoF whole-body servo for Kuavo 5-W."""
+    """Single-ControlSink 20-DoF whole-body servo for Kuavo 5-W."""
 
     PREFIX = "whole_body_servo"
 
@@ -162,9 +202,20 @@ class WholeBodyServo:
         self.bundle = bundle
         self.node = node
         self._lock = threading.Lock()
-        self._expected_hz = float(cfg.get("expected_hz", DEFAULT_EXPECTED_HZ))
-        self._torso_max_speed = float(cfg.get("torso_max_speed_rad_s", DEFAULT_TORSO_MAX_SPEED_RAD_S))
-        self._arm_max_speed = float(cfg.get("arm_max_speed_rad_s", DEFAULT_ARM_MAX_SPEED_RAD_S))
+        self._pub_lock = threading.Lock()
+        self._expected_hz = _positive(cfg.get("expected_hz", DEFAULT_EXPECTED_HZ), "expected_hz")
+        self._torso_max_speed = _positive(
+            cfg.get("torso_max_speed_rad_s", DEFAULT_TORSO_MAX_SPEED_RAD_S),
+            "torso_max_speed_rad_s",
+        )
+        self._arm_max_speed = _positive(
+            cfg.get("arm_max_speed_rad_s", DEFAULT_ARM_MAX_SPEED_RAD_S),
+            "arm_max_speed_rad_s",
+        )
+        self._head_max_speed = _positive(
+            cfg.get("head_max_speed_rad_s", DEFAULT_HEAD_MAX_SPEED_RAD_S),
+            "head_max_speed_rad_s",
+        )
         self._dry_run = bool(cfg.get("dry_run", False))
 
         ns = (getattr(bundle, "namespace", "") or "kuavo5w").strip("/")
@@ -178,11 +229,19 @@ class WholeBodyServo:
         self._paused = False
         self._input_topic = ""
         self._sub = None
+        self._sub_generation = 0
         self._sink: ControlSink | None = None
         self._worker: threading.Thread | None = None
         self._stop_ev = threading.Event()
         self._pending_cmd: dict | None = None
         self._last_applied: list[float] | None = None
+        self._last_outcome: dict | None = None
+        self._applied_count = 0
+        self._error: str | None = None
+        self._session = 0
+        self._epoch = getattr(bundle, "_stop_epoch", 0)
+        self._leases: dict[str, int] = {}
+        self._generation: int | None = None
         self._bounds_cache: tuple[float, list | None, list | None] = (0.0, None, None)
 
     def _read_runtime_urdf(self) -> str:
@@ -215,7 +274,7 @@ class WholeBodyServo:
             pass
         return None, None
 
-    def _measured_q18(self) -> list[float] | None:
+    def _measured_q20(self) -> list[float] | None:
         sensors = getattr(self.bundle, "sensors", None)
         if sensors is None:
             return None
@@ -234,21 +293,129 @@ class WholeBodyServo:
             try:
                 q = getter()
                 if q is not None and len(q) >= DOF:
-                    return [float(v) for v in q[:DOF]]
+                    vals = [float(v) for v in q[:DOF]]
+                    if all(math.isfinite(v) for v in vals):
+                        return vals
             except Exception:
                 return None
         return None
 
+    def _tracker_busy_channels(self) -> list[str]:
+        tracker = getattr(self.bundle, "tracker", None)
+        if tracker is None:
+            return []
+        active = getattr(tracker, "_active", None) or {}
+        return [ch for ch in _TRACKER_CHANNELS if ch in active]
+
+    def _release_leases(self, reason: str = "paused") -> None:
+        with self._lock:
+            leases = dict(self._leases)
+            self._leases.clear()
+            self._generation = None
+        if not leases:
+            return
+        tracker = getattr(self.bundle, "tracker", None)
+        if tracker is None:
+            return
+        for ch, aid in leases.items():
+            try:
+                if hasattr(tracker, "finish"):
+                    tracker.finish(ch, aid, self.PREFIX, reason, {"state": reason})
+            except Exception:
+                pass
+
+    def _acquire_leases(self, initial_values: list[float]) -> None:
+        """Acquire arms/lower_body/head ownership via bundle.start_motion."""
+        if not hasattr(self.bundle, "start_motion"):
+            self.bundle.state.require_motion((CARD_CONTROL_MODE,))
+            self._publish_atomic(initial_values)
+            return
+
+        def _validate():
+            with self._lock:
+                if self._paused or not self._running or self._epoch != getattr(self.bundle, "_stop_epoch", 0):
+                    raise InterruptedError("whole_body_servo superseded by stop")
+            busy = self._tracker_busy_channels()
+            if busy:
+                raise RuntimeError(f"channels busy: {', '.join(busy)}; stop current action first")
+            if self._measured_q20() is None:
+                raise RuntimeError("measured 20-DoF joint baseline unavailable")
+
+        def _publish_initial():
+            self._publish_atomic(initial_values)
+
+        lease = self.bundle.start_motion(
+            _PRIMARY_CHANNEL,
+            self.PREFIX,
+            (CARD_CONTROL_MODE,),
+            _publish_initial,
+            _validate,
+            request_epoch=self._epoch,
+            notify=False,
+        )
+        primary_aid, _, generation, *_ = lease
+        leases = {_PRIMARY_CHANNEL: primary_aid}
+        tracker = getattr(self.bundle, "tracker", None)
+        if tracker is not None and hasattr(tracker, "begin"):
+            lock = getattr(tracker, "lock", None)
+            try:
+                if lock is not None:
+                    lock.acquire()
+                try:
+                    for ch in _TRACKER_CHANNELS:
+                        if ch == _PRIMARY_CHANNEL:
+                            continue
+                        if ch in getattr(tracker, "_active", {}):
+                            raise RuntimeError(f"{ch} became busy during whole_body_servo start")
+                        aid, _ = tracker.begin(ch, self.PREFIX, notify=False)
+                        leases[ch] = aid
+                finally:
+                    if lock is not None:
+                        lock.release()
+            except Exception:
+                for ch, aid in leases.items():
+                    try:
+                        tracker.finish(ch, aid, self.PREFIX, "cancelled", {"state": "cancelled"})
+                    except Exception:
+                        pass
+                raise
+
+        with self._lock:
+            self._leases = leases
+            self._generation = generation
+
+    def _check_live_ownership_locked(self) -> None:
+        if self._dry_run:
+            return
+        if self._epoch != getattr(self.bundle, "_stop_epoch", 0):
+            raise InterruptedError("whole_body_servo superseded by stop")
+        if not self._leases:
+            return
+        tracker = getattr(self.bundle, "tracker", None)
+        if tracker is not None and hasattr(tracker, "current"):
+            for ch, aid in self._leases.items():
+                if not tracker.current(ch, aid):
+                    raise InterruptedError(f"whole_body_servo ownership on {ch} was cancelled")
+        state = getattr(self.bundle, "state", None)
+        if state is not None and hasattr(state, "require_motion"):
+            state.require_motion((CARD_CONTROL_MODE,))
+        ros1 = getattr(self.bundle, "ros1", None)
+        if ros1 is not None and self._generation is not None:
+            conn = getattr(ros1, "connection", None)
+            if conn is not None and conn != (True, self._generation):
+                raise ConnectionError("ROS 1 connection changed during whole_body_servo")
+
     def tool(self) -> dict:
+        resources = [g["resource"] for g in _GROUPS]
         return {
             "name": self.PREFIX,
             "type": "actuator",
             "description": (
-                "Kuavo 5-W 18-DoF 上下身统一伺服（单 ControlSink 50 Hz 原子拆分："
-                "0..3 腿腰 → /lb_leg_traj，4..17 双臂 → /kuavo_arm_traj；"
+                "Kuavo 5-W 20-DoF 上下身及头部统一伺服（单 ControlSink 50 Hz 原子拆分："
+                "0..3 腿腰 → /lb_leg_traj，4..17 双臂 → /kuavo_arm_traj，18..19 头部 → /robot_head_motion_data；"
                 "隐式发布 latched URDF，无需 model 卡；需显式接入 control/joint 绝对话题）。"
             ),
-            "topic_in": [{"format": "control/joint", "desc": "接 spatial_action_sequence 等 18-DoF 关节位置流"}],
+            "topic_in": [{"format": "control/joint", "desc": "接 spatial_action_sequence 等 20-DoF 关节位置流"}],
             "topic_out": [],
             "inputSchema": {
                 "type": "object",
@@ -257,7 +424,12 @@ class WholeBodyServo:
                     "action": {"type": "string", "enum": ["start", "stop", "info", "pause", "resume"]},
                     "input_topic": {"type": "string", "description": "上游 control/joint 绝对话题"},
                 },
-                "x-resource": "whole_body",
+                "x-resource": resources,
+                "x-is-dangerous": True,
+                "x-hooks": {
+                    "on_interrupt_motion": {"action": "pause"},
+                    "on_interrupt_all": {"action": "pause"},
+                },
                 "x-action-params": {
                     "pause": {"params": []},
                     "resume": {"params": []},
@@ -283,16 +455,22 @@ class WholeBodyServo:
         self._urdf_pub.ensure_published(self.node)
         leg_b, arm_b = self._get_verified_bounds()
         limits_verified = bool(leg_b and arm_b)
-        out = {
-            "state": "paused" if self._paused else ("running" if self._running else "idle"),
-            "running": self._running,
-            "paused": self._paused,
-            "dry_run": self._dry_run,
-            "limits_verified": limits_verified,
-            "urdf_topic": self._urdf_topic,
-            "urdf_published": self._urdf_pub.published,
-            "input_topic": self._input_topic or None,
-        }
+        with self._lock:
+            out = {
+                "state": "paused" if self._paused else ("running" if self._running else "idle"),
+                "running": self._running and not self._paused,
+                "connected": self._running,
+                "paused": self._paused,
+                "dry_run": self._dry_run,
+                "limits_verified": limits_verified,
+                "urdf_topic": self._urdf_topic,
+                "urdf_published": self._urdf_pub.published,
+                "input_topic": self._input_topic or None,
+                "applied_count": self._applied_count,
+                "last_outcome": dict(self._last_outcome) if self._last_outcome else None,
+            }
+            if self._error:
+                out["error"] = self._error
         if limits_verified or self._dry_run:
             out["control_interface"] = build_descriptor(
                 leg_b,
@@ -300,6 +478,7 @@ class WholeBodyServo:
                 expected_hz=self._expected_hz,
                 torso_max_speed_rad_s=self._torso_max_speed,
                 arm_max_speed_rad_s=self._arm_max_speed,
+                head_max_speed_rad_s=self._head_max_speed,
                 urdf_topic=self._urdf_topic,
                 dry_run=self._dry_run,
             )
@@ -312,18 +491,46 @@ class WholeBodyServo:
                 "state": "error",
                 "error": "whole_body_servo requires an explicit absolute input_topic (no flying wires)",
             }
+        with self._lock:
+            if self._running:
+                if topic != self._input_topic:
+                    return {"state": "error", "error": "stop before changing input_topic"}
+                return {
+                    "state": "paused" if self._paused else "running",
+                    "input_topic": topic,
+                    "dof": DOF,
+                    "urdf_topic": self._urdf_topic,
+                }
+
+        if not self._dry_run:
+            state = getattr(self.bundle, "state", None)
+            if state is not None and hasattr(state, "require_motion_enabled"):
+                try:
+                    state.require_motion_enabled()
+                except Exception as exc:
+                    return {"state": "error", "error": _safe_err(exc)}
+
         leg_b, arm_b = self._get_verified_bounds()
         if not (leg_b and arm_b) and not self._dry_run:
             return {
                 "state": "error",
                 "error": "verified leg and arm joint bounds are unavailable (fail-closed)",
             }
+
+        q0 = self._measured_q20()
+        if q0 is None and not self._dry_run:
+            return {
+                "state": "error",
+                "error": "measured 20-DoF joint baseline unavailable (fail-closed)",
+            }
+
         desc = build_descriptor(
             leg_b,
             arm_b,
             expected_hz=self._expected_hz,
             torso_max_speed_rad_s=self._torso_max_speed,
             arm_max_speed_rad_s=self._arm_max_speed,
+            head_max_speed_rad_s=self._head_max_speed,
             urdf_topic=self._urdf_topic,
             dry_run=self._dry_run,
         )
@@ -335,39 +542,66 @@ class WholeBodyServo:
             max_ttl_ms=MAX_COMMAND_TTL_MS,
             require_observation=True,
         )
-        q0 = self._measured_q18()
         if q0 is not None:
             sink.rebase(q0)
         self._urdf_pub.ensure_published(self.node)
 
+        defer_control = bool(self._tracker_busy_channels())
         with self._lock:
             self._input_topic = topic
             self._sink = sink
             self._running = True
-            self._paused = False
+            self._paused = defer_control
             self._pending_cmd = None
+            self._error = None
+            self._last_outcome = None
+            self._session += 1
+            self._epoch = getattr(self.bundle, "_stop_epoch", 0)
             self._stop_ev.clear()
             if self.node is not None and hasattr(self.node, "create_subscription"):
                 from std_msgs.msg import String
-                self._sub = self.node.create_subscription(String, topic, self._on_ros_msg, _qos_best_effort())
+                self._sub_generation += 1
+                gen = self._sub_generation
+                self._sub = self.node.create_subscription(
+                    String,
+                    topic,
+                    lambda msg, g=gen: self._on_ros_msg(msg, g),
+                    _qos_best_effort(),
+                )
             if self._worker is None:
                 self._worker = threading.Thread(target=self._loop, name="kuavo-whole-body-servo", daemon=True)
                 self._worker.start()
-        return {"state": "running", "input_topic": topic, "dof": DOF, "urdf_topic": self._urdf_topic}
+
+        out = {
+            "state": "paused" if defer_control else "running",
+            "input_topic": topic,
+            "dof": DOF,
+            "urdf_topic": self._urdf_topic,
+        }
+        if defer_control:
+            out["message"] = "Input connected and paused; resume after the current motion finishes."
+        return out
 
     def _stop(self) -> dict:
         with self._lock:
+            was_live = self._running and not self._paused and bool(self._leases)
             self._running = False
             self._paused = False
+            self._session += 1
+            self._sub_generation += 1
             self._stop_ev.set()
             worker = self._worker
             self._worker = None
             sub = self._sub
             self._sub = None
+            self._input_topic = ""
             self._sink = None
             self._pending_cmd = None
         if worker is not None and worker.is_alive():
             worker.join(timeout=2.0)
+        if was_live:
+            self._hold()
+        self._release_leases("stopped")
         if sub is not None and self.node is not None and hasattr(self.node, "destroy_subscription"):
             try:
                 self.node.destroy_subscription(sub)
@@ -377,47 +611,92 @@ class WholeBodyServo:
 
     def _pause(self) -> dict:
         with self._lock:
+            was_live = self._running and not self._paused and bool(self._leases)
             self._paused = True
             self._pending_cmd = None
-        self._hold()
+            self._session += 1
+        if was_live:
+            self._hold()
+        self._release_leases("paused")
         return {"state": "paused"}
 
     def _resume(self) -> dict:
+        if not self._dry_run:
+            state = getattr(self.bundle, "state", None)
+            if state is not None:
+                try:
+                    if hasattr(state, "require_motion_enabled"):
+                        state.require_motion_enabled()
+                    if getattr(state, "motion_blocked", False):
+                        raise RuntimeError("control is paused/motion_blocked; resume bundle first")
+                except Exception as exc:
+                    return {"state": "error", "error": _safe_err(exc)}
+        busy = self._tracker_busy_channels()
+        if busy:
+            return {"state": "error", "error": f"channels busy: {', '.join(busy)}; stop current action first"}
+
+        q0 = self._measured_q20()
+        if q0 is None and not self._dry_run:
+            return {
+                "state": "error",
+                "error": "measured 20-DoF joint baseline unavailable (fail-closed)",
+            }
+
         with self._lock:
-            if not self._running:
+            if not self._running or self._sink is None:
                 return {"state": "error", "error": "whole_body_servo is not running"}
-            q0 = self._measured_q18()
-            if q0 is not None and self._sink is not None:
+            if q0 is not None:
                 self._sink.rebase(q0)
             self._paused = False
+            self._error = None
+            self._pending_cmd = None
+            self._session += 1
+            self._epoch = getattr(self.bundle, "_stop_epoch", 0)
         return {"state": "running"}
 
     def mark_paused(self) -> None:
+        """Called under tracker.lock by bundle.pause(); relies on /enable_control=False."""
         with self._lock:
             self._paused = True
             self._pending_cmd = None
+            self._session += 1
+            self._leases.clear()
+            self._generation = None
 
     def preempt(self) -> None:
-        """Called by explicit `arm` or `leg` card commands to pause streaming cleanly."""
+        """Called by explicit arm/leg/head commands to hold and release ownership cleanly."""
         with self._lock:
             if not self._running or self._paused:
                 return
+            was_live = bool(self._leases)
             self._paused = True
             self._pending_cmd = None
-        self._hold()
+            self._session += 1
+        if was_live:
+            self._hold()
+        self._release_leases("preempted")
 
     def close(self) -> None:
         self._stop()
 
     # ── Streaming & Hardware Apply ───────────────────────────────────────────
 
-    def _on_ros_msg(self, msg) -> None:
+    def _on_ros_msg(self, msg, generation: int | None = None) -> None:
+        raw = getattr(msg, "data", "")
+        if not isinstance(raw, str) or len(raw) > MAX_MSG_BYTES:
+            return
         try:
-            payload = json.loads(msg.data)
+            payload = json.loads(raw)
         except Exception:
             return
+        if not isinstance(payload, dict):
+            return
         with self._lock:
-            if self._running and not self._paused:
+            if (
+                self._running
+                and not self._paused
+                and (generation is None or generation == self._sub_generation)
+            ):
                 self._pending_cmd = payload
 
     def submit_command(self, payload: dict):
@@ -426,7 +705,10 @@ class WholeBodyServo:
             sink = self._sink
             if not self._running or self._paused or sink is None:
                 return None
-        return sink.submit(payload)
+        outcome = sink.submit(payload)
+        with self._lock:
+            self._last_outcome = {"verdict": outcome.verdict.value, "reason": outcome.reason}
+        return outcome
 
     def _loop(self) -> None:
         period = 1.0 / max(10.0, self._expected_hz)
@@ -434,13 +716,52 @@ class WholeBodyServo:
             with self._lock:
                 if not self._running or self._paused or self._sink is None:
                     continue
+                if self._epoch != getattr(self.bundle, "_stop_epoch", 0):
+                    self._paused = True
+                    self._pending_cmd = None
+                    self._leases.clear()
+                    self._generation = None
+                    continue
                 sink = self._sink
+                session = self._session
                 cmd = self._pending_cmd
                 self._pending_cmd = None
-            if cmd is not None:
-                sink.submit(cmd)
-            else:
-                sink.tick()
+            try:
+                if cmd is not None:
+                    outcome = sink.submit(cmd)
+                    with self._lock:
+                        if self._session == session:
+                            self._last_outcome = {
+                                "verdict": outcome.verdict.value,
+                                "reason": outcome.reason,
+                            }
+                with self._lock:
+                    should_tick = self._sink is sink and not self._paused and self._session == session
+                if should_tick:
+                    sink.tick()
+                with self._lock:
+                    if self._sink is sink and not self._paused and self._session == session and self._leases:
+                        self._check_live_ownership_locked()
+            except Exception as exc:
+                primary_aid = None
+                with self._lock:
+                    if self._session == session:
+                        self._error = _safe_err(exc)
+                        primary_aid = self._leases.get(_PRIMARY_CHANNEL)
+                        self._paused = True
+                        self._pending_cmd = None
+                        self._session += 1
+                self._release_leases("error")
+                aid = getattr(exc, "action_id", None) or primary_aid
+                if aid is not None and hasattr(self.bundle, "pause"):
+                    try:
+                        self.bundle.pause(
+                            "whole_body_servo_failure",
+                            status="error",
+                            expected=(_PRIMARY_CHANNEL, aid),
+                        )
+                    except Exception:
+                        pass
 
     def _publish_atomic(self, values_rad: list[float]) -> None:
         if len(values_rad) != DOF:
@@ -448,48 +769,67 @@ class WholeBodyServo:
         leg_deg = [math.degrees(float(v)) for v in values_rad[:TORSO_DOF]]
         arm_deg = [math.degrees(float(v)) for v in values_rad[TORSO_DOF : TORSO_DOF + ARM_DOF]]
         head_deg = [math.degrees(float(v)) for v in values_rad[TORSO_DOF + ARM_DOF :]]
-        self._last_applied = list(values_rad)
-        if self._dry_run:
-            return
-        ros1 = getattr(self.bundle, "ros1", None)
-        if ros1 is None:
-            raise RuntimeError("ROS 1 bridge unavailable")
-        # Atomic dispatch within one ControlSink tick
-        ros1.publish(
-            "/lb_leg_traj",
-            "sensor_msgs/JointState",
-            {
-                "header": {"seq": 0, "stamp": {"secs": 0, "nsecs": 0}, "frame_id": ""},
-                "name": [f"joint{i}" for i in range(1, TORSO_DOF + 1)],
-                "position": leg_deg,
-                "velocity": [],
-                "effort": [],
-            },
-        )
-        ros1.publish(
-            "/kuavo_arm_traj",
-            "sensor_msgs/JointState",
-            {
-                "header": {"seq": 0, "stamp": {"secs": 0, "nsecs": 0}, "frame_id": ""},
-                "name": [f"joint{i}" for i in range(1, ARM_DOF + 1)],
-                "position": arm_deg,
-                "velocity": [],
-                "effort": [],
-            },
-        )
-        ros1.publish(
-            "/robot_head_motion_data",
-            "kuavo_msgs/robotHeadMotionData",
-            {"joint_data": head_deg},
-        )
+        with self._pub_lock:
+            self._last_applied = list(values_rad)
+            if self._dry_run:
+                self._applied_count += 1
+                return
+            ros1 = getattr(self.bundle, "ros1", None)
+            if ros1 is None:
+                raise RuntimeError("ROS 1 bridge unavailable")
+            # Atomic dispatch within one ControlSink tick
+            ros1.publish(
+                "/lb_leg_traj",
+                "sensor_msgs/JointState",
+                {
+                    "header": {"seq": 0, "stamp": {"secs": 0, "nsecs": 0}, "frame_id": ""},
+                    "name": [f"joint{i}" for i in range(1, TORSO_DOF + 1)],
+                    "position": leg_deg,
+                    "velocity": [],
+                    "effort": [],
+                },
+            )
+            ros1.publish(
+                "/kuavo_arm_traj",
+                "sensor_msgs/JointState",
+                {
+                    "header": {"seq": 0, "stamp": {"secs": 0, "nsecs": 0}, "frame_id": ""},
+                    "name": [f"joint{i}" for i in range(1, ARM_DOF + 1)],
+                    "position": arm_deg,
+                    "velocity": [],
+                    "effort": [],
+                },
+            )
+            ros1.publish(
+                "/robot_head_motion_data",
+                "kuavo_msgs/robotHeadMotionData",
+                {"joint_data": head_deg},
+            )
+            self._applied_count += 1
 
     def _apply(self, values, gripper=None) -> None:
-        self._publish_atomic(list(values))
+        vals = list(values)
+        if self._dry_run:
+            self._publish_atomic(vals)
+            return
+        with self._lock:
+            need_lease = not self._leases
+        if need_lease:
+            self._acquire_leases(vals)
+            return
+        with self._lock:
+            self._check_live_ownership_locked()
+        self._publish_atomic(vals)
 
     def _hold(self) -> None:
-        q = self._measured_q18()
-        if q is not None:
-            try:
-                self._publish_atomic(q)
-            except Exception:
-                pass
+        q = self._measured_q20()
+        if q is None:
+            with self._lock:
+                if not self._dry_run:
+                    self._error = "hold skipped: measured 20-DoF joint feedback unavailable"
+            return
+        try:
+            self._publish_atomic(q)
+        except Exception as exc:
+            with self._lock:
+                self._error = f"hold publish failed: {_safe_err(exc)}"

@@ -385,6 +385,7 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | `base_drive` | `move`、`move_relative`、`stop_move` | `/cmd_vel`；相对位姿动作使用新鲜 `/odom` 闭环 |
 | `base_servo` | `pause`、`resume`、`config`（`speed_preset` / `dry_run`）；生命周期 `start/stop/info` | ActuCore navi 的 `control/velocity` → `/cmd_vel` |
 | `head_servo` | `pause`、`resume`；生命周期 `start/stop/info` | ActuCore navi 的 `control/head_velocity` → `/cmd_head_vel`（默认开启供 `navi` 头部跟随，未连线 `start` 前不订阅也不发控） |
+| `whole_body_servo` | `pause`、`resume`；生命周期 `start/stop/info` | ActuCore `spatial_action_sequence` 的 `control/joint`（20-DoF）→ 单 ControlSink 50 Hz 原子拆分至 `/lb_leg_traj`(4) + `/kuavo_arm_traj`(14) + `/robot_head_motion_data`(2)，隐式 latched 发布运行时 URDF |
 | `arm` | `set`、`zero`、`stop_move` | `/kuavo_arm_traj` |
 | `leg` | `set`、`zero`、`move_joints`、`stop_move` | `/lb_leg_traj` |
 | `head` | `move_pos`、`zero`、`stop_move` | `/robot_head_motion_data`；停止残余速度用`/cmd_head_vel` |
@@ -676,6 +677,7 @@ python3 -c "import hashlib,rospy; print(hashlib.sha256(rospy.get_param('/humanoi
 | `arm` | `/kuavo_arm_traj` → 厂商全身控制器 | BaseArm；不修改底盘速度开关 | 独占arms，与base/head/leg独立 |
 | `head` | `/robot_head_motion_data` → 厂商头部控制 | BaseArm；不修改底盘速度开关 | 独占head，与base/arms/leg独立 |
 | `leg` | 下肢关节轨迹/躯干位姿 → 厂商MPC/WBC | BaseArm；不修改底盘速度开关 | 独占lower_body，包含腰；与base/arms/head独立 |
+| `whole_body_servo` | ActuCore `spatial_action_sequence` 20-DoF 关节流 → 单 ControlSink → `/lb_leg_traj` + `/kuavo_arm_traj` + `/robot_head_motion_data` | BaseArm；不修改底盘速度开关 | 同时独占 `arms`、`lower_body`、`head`（与 `base` 独立）；显式 `arm`/`leg`/`head` 运动命令优先暂停并释放所有权，之后须显式 `resume` 才恢复接收；`pause`/`stop`/`preempt` 发送当前实测位姿保持帧（不等于断电安全态） |
 | `speaker` | PCM流 → 底盘播放服务 → 扬声器 | 不参与运动模式 | 可与执行/传感器卡并行 |
 | `joints/model/imu/loco_state/battery/laser_scan/camera_*` | ROS反馈、模型及独立图像/点云转发 | 不参与运动模式 | 不占运动通道，不改变控制权 |
 

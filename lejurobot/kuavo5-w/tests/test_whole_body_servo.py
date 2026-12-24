@@ -1,11 +1,14 @@
-"""Offline unit tests for Kuavo 5-W 18-DoF ``whole_body_servo``."""
+"""Offline unit tests for Kuavo 5-W 20-DoF ``whole_body_servo``."""
 
 from __future__ import annotations
 
 import math
 from pathlib import Path
 import sys
+import threading
 import time
+
+import pytest
 
 DRIVER_ROOT = Path(__file__).resolve().parents[3]
 KUAVO_DIR = Path(__file__).resolve().parents[1]
@@ -16,26 +19,73 @@ for p in (str(DRIVER_ROOT), str(KUAVO_DIR)):
 from common.control import parse_descriptor
 from whole_body_servo import (
     ARM_DOF,
+    DEFAULT_ARM_MAX_SPEED_RAD_S,
+    DEFAULT_HEAD_MAX_SPEED_RAD_S,
+    DEFAULT_TORSO_MAX_SPEED_RAD_S,
     DOF,
     HEAD_DOF,
     TORSO_DOF,
-    WHOLE_BODY_JOINT_NAMES,
     WholeBodyServo,
     build_descriptor,
 )
 
 
 class _FakeRos1:
-    def __init__(self):
+    def __init__(self, fail_on_publish=False):
         self.published = []
+        self.fail_on_publish = fail_on_publish
+        self.connection = (True, 1)
 
     def publish(self, topic, msg_type, payload):
+        if self.fail_on_publish:
+            raise ConnectionError("rosbridge is disconnected")
         self.published.append((topic, msg_type, payload))
 
 
+class _FakeState:
+    def __init__(self):
+        self.motion_enabled = True
+        self.motion_blocked = False
+        self.mode = 3
+
+    def require_motion_enabled(self):
+        if not self.motion_enabled:
+            raise RuntimeError("motion is disabled in config")
+
+    def require_motion(self, modes):
+        self.require_motion_enabled()
+        if self.motion_blocked:
+            raise RuntimeError("control is paused/motion_blocked")
+        if modes and self.mode not in modes:
+            raise RuntimeError(f"unexpected mode {self.mode}")
+
+
+class _FakeTracker:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self._active = {}
+        self._next_id = 0
+
+    def begin(self, channel, tool, notify=True):
+        self._next_id += 1
+        aid = self._next_id
+        self._active[channel] = (aid, tool)
+        return aid, threading.Event()
+
+    def current(self, channel, aid):
+        entry = self._active.get(channel)
+        return entry is not None and entry[0] == aid
+
+    def finish(self, channel, aid, tool, status, result):
+        entry = self._active.get(channel)
+        if entry is not None and entry[0] == aid:
+            del self._active[channel]
+
+
 class _FakeSensors:
-    def __init__(self, verified=True):
+    def __init__(self, verified=True, has_baseline=True):
         self.verified = verified
+        self.has_baseline = has_baseline
         self._q = [0.0] * DOF
 
     def joint_bounds(self, group):
@@ -47,21 +97,71 @@ class _FakeSensors:
             return [(-2.0, 2.0)] * ARM_DOF
         raise KeyError(group)
 
-    def measured_joints(self):
-        return list(self._q)
+    def joint_positions(self):
+        if not self.has_baseline:
+            raise RuntimeError("stale joint feedback")
+        return list(self._q), time.monotonic(), 0
 
-    def urdf_xml(self):
+    def runtime_urdf(self):
         return "<robot name='kuavo5w'><link name='base_link'/></robot>"
 
 
+class _FakeNode:
+    def __init__(self):
+        self.subs = []
+        self.destroyed = []
+
+    def create_subscription(self, msg_type, topic, cb, qos):
+        token = (topic, cb)
+        self.subs.append(token)
+        return token
+
+    def destroy_subscription(self, sub):
+        self.destroyed.append(sub)
+
+
 class _FakeBundle:
-    def __init__(self, verified=True):
+    def __init__(self, verified=True, has_baseline=True, fail_on_publish=False):
         self.namespace = "kuavo_test"
-        self.ros1 = _FakeRos1()
-        self.sensors = _FakeSensors(verified=verified)
+        self.ros1 = _FakeRos1(fail_on_publish=fail_on_publish)
+        self.sensors = _FakeSensors(verified=verified, has_baseline=has_baseline)
+        self.state = _FakeState()
+        self.tracker = _FakeTracker()
+        self._stop_epoch = 0
+        self.pause_calls = []
+
+    def start_motion(self, channel, tool, modes, publish, validate=None, request_epoch=None, notify=True):
+        self.state.require_motion(modes)
+        if validate is not None:
+            validate()
+        aid, cancelled = self.tracker.begin(channel, tool, notify=notify)
+        publish()
+        return aid, cancelled, self.ros1.connection[1], time.monotonic(), {}
+
+    def pause(self, reason, status="cancelled", expected=None):
+        self.pause_calls.append((reason, status, expected))
+        self.state.motion_blocked = True
+        self.tracker._active.clear()
+        return {"state": "paused"}
 
 
-def test_descriptor_parses_strictly_with_groups_and_base_axes():
+def _make_cmd(vals):
+    now_ms = int(time.time() * 1000)
+    return {
+        "schema": "motus.control/1",
+        "seq": 1,
+        "stamp_ms": now_ms,
+        "obs_stamp_ms": now_ms,
+        "ttl_ms": 200,
+        "source": "mcp__actucore__spatial_action_sequence",
+        "priority": 50,
+        "mode": "joint_position",
+        "dof": DOF,
+        "values": vals,
+    }
+
+
+def test_descriptor_parses_strictly_with_groups_base_axes_and_exact_velocity():
     leg_b = [(-0.5, 0.8)] * TORSO_DOF
     arm_b = [(-2.0, 2.0)] * ARM_DOF
     raw = build_descriptor(leg_b, arm_b, urdf_topic="/kuavo_test/robot_description")
@@ -72,6 +172,21 @@ def test_descriptor_parses_strictly_with_groups_and_base_axes():
     assert [g.name for g in desc.groups] == ["torso", "left_arm", "right_arm", "head"]
     assert raw["urdf_topic"] == "/kuavo_test/robot_description"
     assert raw["base_axes"] == {"forward": "+x", "left": "+y", "up": "+z"}
+    # Declared max_velocity must match configured speed cap (not 2x)
+    assert raw["limits"]["max_velocity"][0] == pytest.approx(DEFAULT_TORSO_MAX_SPEED_RAD_S)
+    assert raw["limits"]["max_velocity"][TORSO_DOF] == pytest.approx(DEFAULT_ARM_MAX_SPEED_RAD_S)
+    assert raw["limits"]["max_velocity"][TORSO_DOF + ARM_DOF] == pytest.approx(DEFAULT_HEAD_MAX_SPEED_RAD_S)
+    with pytest.raises(ValueError):
+        build_descriptor(leg_b, arm_b, expected_hz=0)
+
+
+def test_tool_schema_declares_group_resources_hooks_and_dangerous():
+    servo = WholeBodyServo(_FakeBundle(), node=None)
+    schema = servo.tool()["inputSchema"]
+    assert schema["x-resource"] == ["lower_body", "arm_l", "arm_r", "head"]
+    assert schema["x-is-dangerous"] is True
+    assert schema["x-hooks"]["on_interrupt_motion"] == {"action": "pause"}
+    assert schema["x-hooks"]["on_interrupt_all"] == {"action": "pause"}
 
 
 def test_info_omits_fabricated_limits_when_unverified():
@@ -80,39 +195,74 @@ def test_info_omits_fabricated_limits_when_unverified():
     info = servo.dispatch("info")
     assert info["limits_verified"] is False
     assert "control_interface" not in info
-    # start also fails closed
     res = servo.dispatch("start", {"input_topic": "/actucore/spatial_action_sequence/cmd"})
     assert res["state"] == "error"
 
 
-def test_start_rejects_flying_wires():
+def test_start_refuses_without_measured_baseline():
+    bundle = _FakeBundle(verified=True, has_baseline=False)
+    servo = WholeBodyServo(bundle, node=None)
+    res = servo.dispatch("start", {"input_topic": "/actucore/spatial_action_sequence/cmd"})
+    assert res["state"] == "error"
+    assert "baseline" in res["error"]
+
+
+def test_start_rejects_flying_wires_and_second_start_on_different_topic(monkeypatch):
+    if "std_msgs.msg" not in sys.modules:
+        import types
+        std_msgs = types.ModuleType("std_msgs")
+        std_msgs_msg = types.ModuleType("std_msgs.msg")
+
+        class _String:
+            pass
+
+        std_msgs_msg.String = _String
+        std_msgs.msg = std_msgs_msg
+        monkeypatch.setitem(sys.modules, "std_msgs", std_msgs)
+        monkeypatch.setitem(sys.modules, "std_msgs.msg", std_msgs_msg)
+    bundle = _FakeBundle(verified=True)
+    node = _FakeNode()
+    servo = WholeBodyServo(bundle, node=node)
+    try:
+        assert servo.dispatch("start", {})["state"] == "error"
+        assert servo.dispatch("start", {"input_topic": "relative/topic"})["state"] == "error"
+        st1 = servo.dispatch("start", {"input_topic": "/a/cmd"})
+        assert st1["state"] == "running"
+        st2 = servo.dispatch("start", {"input_topic": "/b/cmd"})
+        assert st2["state"] == "error"
+        assert "stop before changing" in st2["error"]
+        assert len(node.subs) == 1
+    finally:
+        servo.close()
+
+
+def test_resume_refuses_when_motion_blocked_or_disabled():
     bundle = _FakeBundle(verified=True)
     servo = WholeBodyServo(bundle, node=None)
-    assert servo.dispatch("start", {})["state"] == "error"
-    assert servo.dispatch("start", {"input_topic": "relative/topic"})["state"] == "error"
+    try:
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "running"
+        servo.mark_paused()
+        bundle.state.motion_blocked = True
+        res = servo.dispatch("resume")
+        assert res["state"] == "error"
+        bundle.state.motion_blocked = False
+        bundle.state.motion_enabled = False
+        res2 = servo.dispatch("resume")
+        assert res2["state"] == "error"
+    finally:
+        servo.close()
 
 
-def test_atomic_dispatch_splits_leg_and_arm_in_degrees():
+def test_atomic_dispatch_splits_leg_arm_head_and_acquires_tracker_leases():
     bundle = _FakeBundle(verified=True)
     servo = WholeBodyServo(bundle, node=None)
     try:
         st = servo.dispatch("start", {"input_topic": "/actucore/spatial_action_sequence/cmd"})
         assert st["state"] == "running"
-        now_ms = int(time.time() * 1000)
         vals = [0.005] * TORSO_DOF + [0.01] * ARM_DOF + [0.004] * HEAD_DOF
-        outcome = servo.submit_command({
-            "schema": "motus.control/1",
-            "seq": 1,
-            "stamp_ms": now_ms,
-            "obs_stamp_ms": now_ms,
-            "ttl_ms": 200,
-            "source": "mcp__actucore__spatial_action_sequence",
-            "priority": 50,
-            "mode": "joint_position",
-            "dof": DOF,
-            "values": vals,
-        })
+        outcome = servo.submit_command(_make_cmd(vals))
         assert outcome is not None and outcome.verdict.name == "APPLIED"
+        assert set(bundle.tracker._active.keys()) == {"arms", "lower_body", "head"}
         assert len(bundle.ros1.published) == 3
         t0, _, p0 = bundle.ros1.published[0]
         t1, _, p1 = bundle.ros1.published[1]
@@ -123,18 +273,46 @@ def test_atomic_dispatch_splits_leg_and_arm_in_degrees():
         assert abs(p0["position"][0] - math.degrees(0.005)) < 1e-4
         assert abs(p1["position"][0] - math.degrees(0.01)) < 1e-4
         assert abs(p2["joint_data"][0] - math.degrees(0.004)) < 1e-4
+        info = servo.dispatch("info")
+        assert info["applied_count"] == 1
+        assert info["last_outcome"]["verdict"] == "applied"
     finally:
         servo.close()
 
 
-def test_preempt_pauses_and_holds_measured_pose():
+def test_publish_error_pauses_card_and_reports_error_instead_of_running():
+    bundle = _FakeBundle(verified=True, fail_on_publish=True)
+    servo = WholeBodyServo(bundle, node=None)
+    try:
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "running"
+        # Feed a command via the background worker queue
+        with servo._lock:
+            servo._pending_cmd = _make_cmd([0.001] * DOF)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            info = servo.dispatch("info")
+            if info["paused"]:
+                break
+            time.sleep(0.02)
+        info = servo.dispatch("info")
+        assert info["paused"] is True
+        assert info["running"] is False
+        assert "disconnected" in info.get("error", "")
+    finally:
+        servo.close()
+
+
+def test_preempt_pauses_releases_leases_and_holds_measured_pose():
     bundle = _FakeBundle(verified=True)
     servo = WholeBodyServo(bundle, node=None)
     try:
         servo.dispatch("start", {"input_topic": "/actucore/spatial_action_sequence/cmd"})
+        servo.submit_command(_make_cmd([0.002] * DOF))
+        bundle.ros1.published.clear()
         servo.preempt()
-        assert servo.dispatch("info")["paused"] is True
-        # Hold published all three topics at measured pose
+        info = servo.dispatch("info")
+        assert info["paused"] is True
+        assert bundle.tracker._active == {}
         assert len(bundle.ros1.published) == 3
     finally:
         servo.close()
