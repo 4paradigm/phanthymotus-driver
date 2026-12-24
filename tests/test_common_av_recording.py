@@ -9,6 +9,8 @@ is stretched to the wall clock as well as aligned.
 
 from array import array
 from pathlib import Path
+import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -19,6 +21,7 @@ import pytest
 
 from common import av_recording as av
 from common import media_collect as mc
+from common.ffmpeg import ffmpeg_executable
 
 
 class StubSession(av.sa.RecordingSession):
@@ -45,6 +48,31 @@ def pcm(count, value=1000):
 
 def jpeg(seed=0):
     return b"\xff\xd8" + bytes([seed & 0xFF] * 100) + b"\xff\xd9"
+
+
+class _FixedClock:
+    """Stands in for the ``time`` module inside the input buffer.
+
+    The buffer compares each stamp with the wall clock it reads when the item
+    arrives. When both come from the real clock, a wall-clock step between the
+    two reads (an NTP correction in a test container) turns a valid stamp into
+    an invalid one and the test fails for a reason it does not test.
+    """
+
+    now_ns = 1_700_000_000_000_000_000
+
+    @classmethod
+    def time_ns(cls):
+        return cls.now_ns
+
+    monotonic = staticmethod(time.monotonic)
+
+
+@pytest.fixture
+def fixed_clock(monkeypatch):
+    _FixedClock.now_ns = 1_700_000_000_000_000_000
+    monkeypatch.setattr(av, "time", _FixedClock)
+    return _FixedClock
 
 
 def stub_encoder(monkeypatch, popen):
@@ -146,10 +174,10 @@ def test_backwards_stamp_rejected():
         raise AssertionError("expected RecordingError")
 
 
-def test_input_buffer_odd_audio_rejected():
+def test_input_buffer_odd_audio_rejected(fixed_clock):
     """奇数长度的 PCM 视为非法音频。"""
     b = av.InputBuffer()
-    b.put("audio", time.time_ns(), b"\0" * 101)
+    b.put("audio", fixed_clock.time_ns(), b"\0" * 101)
     try:
         b.get(0)
     except av.RecordingError as e:
@@ -158,10 +186,10 @@ def test_input_buffer_odd_audio_rejected():
         raise AssertionError("expected InvalidAudio")
 
 
-def test_input_buffer_overlong_audio_rejected():
+def test_input_buffer_overlong_audio_rejected(fixed_clock):
     """超过 3200 字节的音频块视为非法。"""
     b = av.InputBuffer()
-    b.put("audio", time.time_ns(), b"\0" * (av.RATE * 2 + 1))
+    b.put("audio", fixed_clock.time_ns(), b"\0" * (av.RATE * 2 + 1))
     try:
         b.get(0)
     except av.RecordingError as e:
@@ -182,10 +210,10 @@ def test_input_buffer_invalid_media_timestamp():
         raise AssertionError("expected InvalidMediaTimestamp")
 
 
-def test_input_buffer_overflow_by_item_count():
+def test_input_buffer_overflow_by_item_count(fixed_clock):
     """More queued items than the bound is an overflow, not silent loss."""
     b = av.InputBuffer()
-    now = time.time_ns()
+    now = fixed_clock.time_ns()
     for _ in range(av.MAX_QUEUE_ITEMS):
         b.put("video", now, jpeg())
     b.put("video", now + 1_000_000, jpeg())  # one over the bound
@@ -194,7 +222,7 @@ def test_input_buffer_overflow_by_item_count():
     assert raised.value.code == "RECORD_BUFFER_OVERFLOW"
 
 
-def test_input_buffer_overflow_with_large_audio():
+def test_input_buffer_overflow_with_large_audio(fixed_clock):
     """A reader that fell behind gets an overflow, whichever bound trips first.
 
     The buffer is bounded by item count and by bytes. The largest accepted PCM
@@ -204,7 +232,7 @@ def test_input_buffer_overflow_with_large_audio():
     RECORD_BUFFER_OVERFLOW instead of losing media silently.
     """
     b = av.InputBuffer()
-    now = time.time_ns()
+    now = fixed_clock.time_ns()
     for index in range(av.MAX_QUEUE_ITEMS + 1):
         b.put("audio", now - 100_000_000, pcm(16000))  # same stamp is fine: put does not order
     with pytest.raises(av.RecordingError) as raised:
@@ -213,15 +241,35 @@ def test_input_buffer_overflow_with_large_audio():
     assert b.bytes <= av.MAX_QUEUE_BYTES  # nothing was kept past the bound
 
 
-def test_input_buffer_drops_a_truncated_frame():
+def test_input_buffer_drops_a_truncated_frame(fixed_clock):
     """A frame without its EOI marker is skipped; a whole frame after it still arrives."""
     b = av.InputBuffer()
-    now = time.time_ns()
+    now = fixed_clock.time_ns()
     b.put("video", now, b"\xff\xd8" + b"\x00" * 40)  # no EOI
     b.put("video", now + 33_000_000, jpeg(seed=7))
     kind, _stamp, data, _received, _age = b.get(0)
     assert (kind, data) == ("video", jpeg(seed=7))
     assert b.error is None
+
+
+def test_a_broken_frame_with_no_stamp_is_dropped_not_fatal(fixed_clock):
+    """A broken frame is dropped even when its stamp is unusable.
+
+    S10 stamps a tapped message with 0 when it carries no header stamp. A
+    truncated frame that arrives that way is skipped, as A3 always skipped it
+    before the refactor; it must not end the take with a timestamp error.
+    """
+    b = av.InputBuffer()
+    b.put("video", 0, b"\xff\xd8" + b"\x00" * 40)  # no EOI, and stamp 0
+    assert b.error is None
+    b.put("video", fixed_clock.time_ns(), jpeg(seed=9))
+    kind, _stamp, data, _received, _age = b.get(0)
+    assert (kind, data) == ("video", jpeg(seed=9))
+    # A whole frame with an unusable stamp is still refused.
+    b.put("video", 0, jpeg(seed=10))
+    with pytest.raises(av.RecordingError) as raised:
+        b.get(0)
+    assert raised.value.code == "INVALID_MEDIA_TIMESTAMP"
 
 
 def test_encoder_command_matches_h264_aac():
@@ -421,3 +469,116 @@ def test_a_failed_stop_is_retried_during_cleanup(tmp_path, monkeypatch):
     result, calls = _take_with_counting_source(monkeypatch, first_stop_raises=True)
     assert result["ok"] is True
     assert calls == ["start", "stop", "stop"]
+
+
+# -- one real encode, through the encoder the recorder itself resolves --
+
+def _encoder_has_both_codecs(executable):
+    try:
+        listing = subprocess.run([executable, "-hide_banner", "-encoders"], capture_output=True,
+                                 text=True, timeout=30).stdout
+    except Exception:
+        return False
+    return " libx264 " in listing and " aac " in listing
+
+
+def _real_encoder():
+    """The recorder's own encoder when it can mux H.264 and AAC, else a skip."""
+    executable = ffmpeg_executable()
+    if not executable or not _encoder_has_both_codecs(executable):
+        pytest.skip("no ffmpeg with libx264 and aac for the recorder (imageio-ffmpeg or PATH)")
+    return executable
+
+
+def _decode_frame(executable, width=64, height=36, colour="0x5080c0"):
+    """A JPEG that ffmpeg produces, so libx264 has real pixels to encode."""
+    return subprocess.run(
+        [executable, "-loglevel", "error", "-f", "lavfi", "-i",
+         f"color=c={colour}:s={width}x{height}:d=0.04", "-frames:v", "1",
+         "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+        check=True, capture_output=True).stdout
+
+
+class TimedSource:
+    """An input source that hands the buffer a short take in real time.
+
+    Frames arrive 50 ms apart with slightly uneven gaps, which is what makes
+    the variable-frame-rate path matter: each frame keeps its real duration.
+    The buffer admits a stamp only when it is not from the future, so items
+    are handed over when their time comes, as a live subscription does.
+    """
+
+    def __init__(self, executable, frames, audio):
+        self._executable = executable
+        self._frames = frames
+        self._audio = audio
+        self.calls = []
+
+    def start(self, put):
+        self.calls.append("start")
+        # The frame is decoded before the clock is read, so the first item is
+        # handed over right after the clock is read.
+        first = _decode_frame(self._executable)
+        origin = time.time_ns()
+        for index in range(self._frames):
+            due = origin + index * 50_000_000
+            time.sleep(max(0.0, (due - time.time_ns()) / 1e9))
+            put("video", due + (3_000_000 if index % 3 == 1 else 0), first)
+            if self._audio:
+                put("audio", due, pcm(800, 1000 + index))
+
+    def stop(self):
+        self.calls.append("stop")
+
+
+def _probe(executable, path):
+    out = subprocess.run([executable, "-hide_banner", "-i", str(path)], capture_output=True,
+                         text=True).stderr
+    return out
+
+
+@pytest.mark.parametrize("with_audio", [True, False])
+def test_record_av_encodes_with_the_resolved_encoder(tmp_path, with_audio):
+    """The recorder's real encode path, on the encoder it resolves at runtime.
+
+    Every other encode test in this file stubs the encoder process. This one
+    runs the concat list and the encode command through the binary that
+    ``ffmpeg_executable()`` finds: the imageio-ffmpeg wheel in A3's image and
+    the apt ffmpeg in S10's. It is skipped where neither is installed.
+    """
+    executable = _real_encoder()
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(av, "ffmpeg_executable", lambda: executable)
+    try:
+        source = TimedSource(executable, frames=40, audio=with_audio)
+        host = av.RecordingHost(output_dir=tmp_path, source=source)
+        result = av.record_av(host, StubSession(duration_s=2), collect_audio=with_audio)
+    finally:
+        monkey.undo()
+    assert result["ok"] is True, result
+    path = Path(result["file_path"])
+    assert path.exists() and path.stat().st_size > 0
+    assert source.calls == ["start", "stop"]
+    assert result["include_audio"] is with_audio
+    report = _probe(executable, path)
+    assert "Video: h264" in report, report[-600:]
+    assert ("Audio: aac" in report) is with_audio
+    duration = float(re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", report).group(3)) \
+        + 60 * float(re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", report).group(2))
+    assert abs(duration - 2.0) < 0.2, report[-600:]
+
+
+def test_record_av_refuses_to_encode_when_no_frame_arrived(tmp_path):
+    """With no frame inside the window the take fails before ffmpeg runs."""
+    class Empty:
+        def start(self, put):
+            self.put = put
+
+        def stop(self):
+            pass
+
+    empty = Empty()
+    host = av.RecordingHost(output_dir=tmp_path, source=empty, start_timeout_s=0.2)
+    result = av.record_av(host, StubSession(duration_s=1), collect_audio=False)
+    assert result["ok"] is False and result["code"] == "VIDEO_UNAVAILABLE"
+

@@ -1,7 +1,7 @@
 """A3's recorder wiring: the rclpy input node and the device's audio tap.
 
 The recording loop, buffering and encoding are tested once in
-``tests/test_av_recording.py`` against the shared modules. This file covers
+``tests/test_common_av_recording.py`` against the shared modules. This file covers
 what is A3's own: the node is created on the core-domain context, the audio tap
 feeds the buffer, and the input source is started and stopped around a take.
 """

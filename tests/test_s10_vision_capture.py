@@ -199,6 +199,21 @@ def test_dispatch_rejects_unknown_actions_and_arguments(tmp_path):
     assert plugin.dispatch("list", {"_tool_name": "vision_capture", "instance_id": "a"})["ok"]
 
 
+def _foreign_domain_bridge():
+    """Another driver's ``domain_bridge`` that is already imported in this process, or None.
+
+    A3 ships a ``domain_bridge.py`` of its own. Its tests import it under that
+    name before the S10 tests run in the same process, and S10's driver entry
+    then gets A3's module and fails on a name it does not have.
+    """
+    loaded = sys.modules.get("domain_bridge")
+    if loaded is None or not getattr(loaded, "__file__", None):
+        return None
+    if Path(loaded.__file__).resolve().is_relative_to(DRIVER):
+        return None
+    return loaded.__file__
+
+
 def test_card_is_off_by_default_and_registers_when_enabled(monkeypatch):
     monkeypatch.syspath_prepend(str(DRIVER))
     import importlib.util
@@ -206,7 +221,17 @@ def test_card_is_off_by_default_and_registers_when_enabled(monkeypatch):
     monkeypatch.setenv("S10_CAMERA_UNDISTORT_CONFIG", str(Path(tempfile.mkdtemp()) / "u.json"))
     spec = importlib.util.spec_from_file_location("s10_device_for_vc_test", DRIVER / "device.py")
     device = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(device)
+    try:
+        spec.loader.exec_module(device)
+    except ImportError as exc:
+        # Each driver image runs the whole tests/ directory. A3 has its own
+        # domain_bridge.py, and A3's tests have already imported it under that
+        # name in the same process, so S10's driver entry cannot be loaded there.
+        # This test needs the S10 driver; the S10 image runs it.
+        foreign = _foreign_domain_bridge()
+        if foreign is not None:
+            pytest.skip(f"S10 driver entry does not load in this image: {exc} ({foreign} is imported as domain_bridge)")
+        raise
 
     class Native:
         def __init__(self, *_args, **_kwargs):
@@ -545,6 +570,7 @@ def test_record_video_reports_a_missing_encoder(tmp_path, monkeypatch):
     assert not list((tmp_path / "videos").glob("*.mp4"))
 
 
+@needs_ffmpeg
 def test_record_video_without_mic_capture_records_silent_video(tmp_path, monkeypatch):
     _short(monkeypatch)
     nodes = FakeNodes()
@@ -629,6 +655,7 @@ def test_stop_during_the_mic_probe_cancels_cleanly(tmp_path, monkeypatch):
     assert not nodes.owners and nodes.bridge._taps == {}
 
 
+@needs_ffmpeg
 def test_include_audio_false_skips_the_probe(tmp_path, monkeypatch):
     _short(monkeypatch)
     nodes = FakeNodes()

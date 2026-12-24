@@ -488,8 +488,8 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
                 deadline = origin_mono + duration_s
                 if collect_audio:
                     timeline = (assembler or AudioBurstAssembler)(AudioTimeline(
-                wav, origin, duration_s,
-                tolerate_interruptions=tolerate_audio_interruptions))
+                        wav, origin, duration_s,
+                        tolerate_interruptions=tolerate_audio_interruptions))
                     for stamp, pcm in pre_audio:
                         timeline.add(stamp, pcm)
                 pre_audio.clear()

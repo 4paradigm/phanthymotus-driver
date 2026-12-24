@@ -31,6 +31,7 @@ from __future__ import annotations
 import importlib
 import math
 import sys
+import threading
 import time
 from array import array
 from pathlib import Path
@@ -361,9 +362,15 @@ class S10VisionCapturePlugin:
         right after admission is not delayed by the probe.
         """
         chunks = []
+        chunks_lock = threading.Lock()
 
         def listen(message):
-            chunks.append(bytes(getattr(message, "data", b"") or b""))
+            data = bytes(getattr(message, "data", b"") or b"")
+            # listen() runs on the mic publisher's thread. It can still be
+            # mid-call just after remove_tap returns, so the list is only
+            # touched under the lock, on both sides.
+            with chunks_lock:
+                chunks.append(data)
 
         bridge.add_tap(AUDIO_LANE, listen)
         try:
@@ -374,7 +381,9 @@ class S10VisionCapturePlugin:
                 self._sleep(0.02)
         finally:
             bridge.remove_tap(AUDIO_LANE, listen)
-        stats = _analyze_pcm(b"".join(chunks))
+        with chunks_lock:
+            received = b"".join(chunks)
+        stats = _analyze_pcm(received)
         if stats["received"] == 0:
             state = "mic_not_capturing"
         elif not stats["has_signal"]:

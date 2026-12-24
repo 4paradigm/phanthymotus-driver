@@ -54,15 +54,17 @@ class InputBuffer:
         with self.condition:
             if self.closed or self.error:
                 return
+            if kind == "video" and not looks_like_jpeg(data):
+                # A truncated frame is skipped before its stamp is examined,
+                # as A3 always did: a broken frame must not end the take. The
+                # collector notices a stall if frames keep failing.
+                return
             if stamp_ns <= 0 or not -0.1 <= age <= 2.0:
                 self.error = RecordingError(
                     "INVALID_MEDIA_TIMESTAMP", "Media must use a fresh ROS wall clock stamp")
             elif kind == "audio" and (not data or len(data) % 2 or len(data) > RATE * 2):
                 self.error = RecordingError(
                     "INVALID_AUDIO", "Expected bounded mono 16 kHz s16le PCM")
-            elif kind == "video" and not looks_like_jpeg(data):
-                # A truncated frame is skipped; the collector notices a stall.
-                return
             elif len(self.items) >= MAX_QUEUE_ITEMS or self.bytes + len(data) > MAX_QUEUE_BYTES:
                 self.error = RecordingError(
                     "RECORD_BUFFER_OVERFLOW", "Recording input buffer exceeded its limit")
