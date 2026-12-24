@@ -215,17 +215,18 @@ def test_list_all_orders_photos_and_videos_by_mtime(tmp_path):
     assert names == ["video.mp4", "photo.jpg"]
 
 
-def test_list_all_defaults_to_the_shared_cap(tmp_path):
-    """Every card gets the same cap without passing it: newest N only."""
+def test_list_all_defaults_to_the_unbounded_historical_behaviour(tmp_path):
+    """Existing cards keep their contract: no cap unless the caller asks."""
     total = sa.DEFAULT_LIST_LIMIT + 5
     (tmp_path / "photos").mkdir()
     for index in range(total):
         path = tmp_path / "photos" / f"IMG_{index}.jpg"
         path.write_bytes(b"media")
         os.utime(path, (1000 + index, 1000 + index))
-    names = [f["filename"] for f in sa.list_all(tmp_path)["files"]]
-    assert names == [f"IMG_{index}.jpg" for index in range(total - 1,
-                                                           total - 1 - sa.DEFAULT_LIST_LIMIT, -1)]
+    assert len(sa.list_all(tmp_path)["files"]) == total
+    capped = sa.list_all(tmp_path, limit=sa.DEFAULT_LIST_LIMIT)["files"]
+    assert len(capped) == sa.DEFAULT_LIST_LIMIT
+    assert capped[0]["filename"] == f"IMG_{total - 1}.jpg"
 
 
 @pytest.mark.parametrize("limit, expected", [

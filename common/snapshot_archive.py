@@ -39,9 +39,11 @@ from uuid import uuid4
 
 DEFAULT_CHANNEL_ROOT = "/work/resource/vision_capture"
 NAME_RULE = "文件名只能用 1-100 个字母、数字、'_' 或 '-'，不带扩展名"
-# Default cap for list_all.  A robot that has been capturing for weeks would
-# otherwise put its whole archive — path, channel_reply_path, size, mime per
-# file — into one tool result and then into the model's context.
+# Shared policy for how many entries a ``list`` action reports by default.  A
+# robot that has been capturing for weeks would otherwise put its whole archive
+# — path, channel_reply_path, size, mime per file — into one tool result and
+# then into the model's context.  Cards that cap their listing pass this; the
+# function itself stays unbounded so existing callers keep their contract.
 DEFAULT_LIST_LIMIT = 20
 _STEM = r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}"
 # Per-writer hidden temp prefix; guarantees unique temp names so two captures
@@ -170,13 +172,13 @@ def list_files(output_dir, directory="photos", suffix=".jpg", mime="image/jpeg")
     return ok("listed", files=[entry for _, entry in entries])
 
 
-def list_all(output_dir, limit=DEFAULT_LIST_LIMIT):
+def list_all(output_dir, limit=None):
     """List photos and videos in a single call (convenience for the card).
 
-    *limit* caps the returned entries, newest first, after both directories
-    are merged.  It defaults to ``DEFAULT_LIST_LIMIT`` for every card built on
-    this module, so an old archive never floods the model's context; pass
-    ``None`` explicitly for the unbounded historical behaviour.
+    *limit* caps the returned entries, newest first, after both directories are
+    merged.  ``None`` (the default) keeps the historical unbounded behaviour, so
+    every existing caller keeps its contract; a card that wants the shared
+    policy passes ``DEFAULT_LIST_LIMIT`` (or its own bounded value).
     """
     photos = list_files(output_dir, "photos", ".jpg", "image/jpeg")
     videos = list_files(output_dir, "videos", ".mp4", "video/mp4")

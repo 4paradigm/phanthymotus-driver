@@ -210,6 +210,41 @@ class MediaManagementTests(unittest.TestCase):
         self.assertEqual([f["filename"] for f in result["files"]],
                          [f"IMG_{index}.jpg" for index in range(24, 4, -1)])
 
+    def test_list_honours_an_explicit_limit(self):
+        for index in range(25):
+            path = self._write("photos", f"IMG_{index}.jpg")
+            os.utime(path, (1_700_000_000 + index, 1_700_000_000 + index))
+        result = self.plugin.dispatch("list", {"limit": 24})
+        self.assertEqual([f["filename"] for f in result["files"]],
+                         [f"IMG_{index}.jpg" for index in range(24, 0, -1)])
+
+    def test_list_clamps_the_limit_to_the_shared_maximum(self):
+        seen = []
+        real = vision_capture.sa.list_all
+
+        def capture(output_dir, limit=None):
+            seen.append(limit)
+            return real(output_dir, limit=limit)
+
+        with patch.object(vision_capture.sa, "list_all", side_effect=capture):
+            self.plugin.dispatch("list", {"limit": 10_000})
+            self.plugin.dispatch("list", {"limit": -3})
+            self.plugin.dispatch("list", {})
+        self.assertEqual(seen, [vision_capture._MAX_LIST_LIMIT, 1,
+                                vision_capture.sa.DEFAULT_LIST_LIMIT])
+
+    def test_list_rejects_a_non_integer_limit(self):
+        result = self.plugin.dispatch("list", {"limit": "many"})
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "INVALID_ARGUMENT")
+
+    def test_list_description_quotes_the_shared_constant(self):
+        tool = self.plugin.get_tool()
+        self.assertIn(str(vision_capture.sa.DEFAULT_LIST_LIMIT),
+                      tool["inputSchema"]["x-action-params"]["list"]["description"])
+        self.assertEqual(tool["inputSchema"]["properties"]["limit"]["default"],
+                         vision_capture.sa.DEFAULT_LIST_LIMIT)
+
     def test_photo_is_hidden_until_publish_and_returns_channel_path(self):
         publish = vision_capture.sa.publish_file
 

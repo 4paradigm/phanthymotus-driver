@@ -15,6 +15,9 @@ from q5_acp import notify as _acp_notify
 
 CARD = "vision_capture"
 _FIRST_FRAME_TIMEOUT_S = 5.0
+# Upper bound for an explicit ``limit``; derived from the shared policy so the
+# number 20/200 lives in exactly one place.
+_MAX_LIST_LIMIT = sa.DEFAULT_LIST_LIMIT * 10
 
 
 class Plugin:
@@ -40,12 +43,17 @@ class Plugin:
                                "description": "默认值为5秒（可填写1–30秒）"},
                 "name": {"type": "string",
                          "description": "delete 时填完整文件名，如 IMG_20261221_101500_123456.jpg 或 video_20261221_101500_123456.mp4"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": _MAX_LIST_LIMIT,
+                          "default": sa.DEFAULT_LIST_LIMIT,
+                          "description": f"list 返回条数，默认 {sa.DEFAULT_LIST_LIMIT} 条，最多 {_MAX_LIST_LIMIT} 条"},
             }, "required": ["action"], "additionalProperties": False,
                 "x-action-params": {
                     "start": {"params": [], "description": "检查相机 worker 是否就绪。"},
                     "capture_photo": {"params": [], "description": "拍摄并保存一张当前 RGB 照片。"},
                     "record_video": {"params": ["duration_s"], "description": "录制并保存 1–30 秒 RGB 视频，默认 5 秒。"},
-                    "list": {"params": [], "description": "列出最新的最多 20 条照片和视频；每项带 path 与 channel_reply_path。"},
+                    "list": {"params": ["limit"],
+                             "description": (f"列出最新的照片和视频，默认 {sa.DEFAULT_LIST_LIMIT} 条，新的在前；"
+                                             "每项带 filename、path、channel_reply_path、size 与 mime。")},
                     "delete": {"params": ["name"], "description": "按完整文件名删除照片或视频。"},
                     "info": {"params": [], "description": "查看保存目录与相机状态。"},
                     "stop": {"params": [], "description": "停止卡片。"},
@@ -101,8 +109,11 @@ class Plugin:
         # other vision_capture cards: filename, path, channel_reply_path, size,
         # mime.  Only channel_reply_path is openable from Agent Core, which
         # mounts the data directory at /work/resource.
-        del args
-        return sa.list_all(self._output_dir)
+        try:
+            limit = int(args.get("limit", sa.DEFAULT_LIST_LIMIT))
+        except (TypeError, ValueError):
+            return sa.error("INVALID_ARGUMENT", "limit must be an integer")
+        return sa.list_all(self._output_dir, limit=max(1, min(limit, _MAX_LIST_LIMIT)))
 
     def _delete_media(self, args):
         return sa.delete_by_ext(self._output_dir, args.get("name"))
