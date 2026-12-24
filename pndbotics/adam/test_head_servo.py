@@ -1085,6 +1085,44 @@ class HeadTests(unittest.TestCase):
         self.assertIn("polling error", result["error"])
         self.assertFalse(self.estop.servo_active)
 
+    def test_stop_reports_release_when_poll_thread_does_not_join(self):
+        self.start()
+        self.send()
+        self.tick()
+        # Run the real stop path with a reader that outlives the join deadline.
+        reader = device.StatePlugin.__new__(device.StatePlugin)
+        reader._poll_lifecycle_lock = threading.Lock()
+        reader._running = False
+        reader._servo_active = True
+        reader._poll_stop_event = threading.Event()
+        reader._poll_thread = Mock()
+        reader._poll_thread.is_alive.return_value = True
+        self.state.set_servo_active.side_effect = reader.set_servo_active
+        with patch.object(time, "sleep", side_effect=lambda _: self.tick()):
+            result = self.servo.stop()
+        self.assertEqual("idle", result["state"], result)
+        self.assertFalse(result["reserved"])
+        self.assertFalse(result["lowcmd_active"])
+        self.assertIn("DDS polling thread did not stop", result["cleanup_warning"])
+        self.assertIsNone(self.arm.target_provider)
+        self.assertFalse(self.estop.servo_active)
+        self.assertFalse(reader._servo_active)
+        self.assertTrue(reader._poll_stop_event.is_set())
+        self.assertEqual(0., self.pub.Write.call_args.args[0].motor_cmd[16].kp)
+        self.assertIsNone(self.tick())
+        self.assertEqual("idle", self.servo.stop()["state"])
+        self.assertEqual(result["writes"], self.pub.Write.call_count)
+
+    def test_monitor_warning_preserves_subscription_error(self):
+        self.start()
+        self.node.destroy_subscription.return_value = False
+        self.state.set_servo_active.side_effect = RuntimeError("polling error")
+        result = self.servo.stop()
+        self.assertFalse(result["reserved"])
+        self.assertIn("subscription", result["error"])
+        self.assertIn("polling error", result["cleanup_warning"])
+        self.pub.Write.assert_not_called()
+
     def test_motion_already_running_blocks_start(self):
         loco = device.RlLocoPlugin({}, "", None, Mock())
         _, read = self.bind_rl(loco=loco)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import time
 
@@ -424,6 +425,7 @@ class HeadServoPlugin:
             "input_topic": self.topic, "actual_deg": degrees(actual),
             "feedback_age_ms": None if age is None else round(age * 1000, 1),
             "emergency_stop": estop,
+            # Current age from poll start. max_refresh_age_ms peaks just before refresh.
             "estop_age_ms": power.get("poll_age_ms"),
             "pac_pending": pending,
             "pac_limit_ms": MAX_PAC_AGE_MS,
@@ -514,7 +516,8 @@ class HeadServoPlugin:
                 self.fault = ""
                 self.target = None
             elif first_stop:
-                # Retrying a timed-out detach must not rebase a ramp in progress.
+                # The first release sample consumes brake. A timeout retry keeps
+                # it pending only if that sample has not run yet.
                 self.brake = (True, True)
             arm.begin_release_locked(self, terminal_only=terminal_only)
         cleanup_error = None
@@ -533,5 +536,10 @@ class HeadServoPlugin:
             self.target = self.instance = None
             self.fault = self.reason = ""
             result = self._info()
-        self._monitor(False)
+        try:
+            self._monitor(False)
+        except Exception as exc:
+            # The writer has already detached. Keep its confirmed release visible.
+            result["cleanup_warning"] = f"Failed to stop feedback monitoring: {exc}"
+            logging.getLogger(__name__).exception("head_servo feedback cleanup failed")
         return {**result, **error(cleanup_error)} if cleanup_error else result

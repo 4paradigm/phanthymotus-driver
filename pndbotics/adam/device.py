@@ -1130,7 +1130,8 @@ class LocoPlugin:
     """High-level locomotion via the Adam RL gRPC service."""
 
     PREFIX = "loco"
-    # Keep the legacy schema and the shared LowCmd reservation gate in sync.
+    # AdamDeviceBundle registers RlLocoPlugin. test_conflicting_motion_requests
+    # also constructs this legacy plugin to check the same LowCmd gate.
     RL_MOTION_ACTIONS = ("set_mode", "move", "stand_motion", "stand_action",
                          "stand_dynamic", "clear_error", "carry_box")
 
