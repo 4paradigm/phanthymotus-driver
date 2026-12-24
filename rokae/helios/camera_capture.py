@@ -209,7 +209,7 @@ class CameraCapture:
 
     def detach(self, listener):
         with self._lock:
-            self._listeners.remove(listener)
+            self._listeners.discard(listener)
 
     def frame_after(self, after, timeout=STARTUP_TIMEOUT_S):
         """Read a strictly newer JPEG and its monotonic timestamp atomically."""

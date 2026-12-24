@@ -205,7 +205,7 @@ class _MediaSession:
         if wait_for_completion and job and job.get("duration") is not None and result["state"] == "stopping":
             # Driver shutdown has a 30 s grace period. Keep the ACP callback alive
             # long enough to finish its bounded retries before the process exits.
-            self.completion_done.wait(5.0)
+            self.completion_done.wait(12.0)
         return result
 
     def _release(self, camera, result):
