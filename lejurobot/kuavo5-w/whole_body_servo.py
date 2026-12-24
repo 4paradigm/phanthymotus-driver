@@ -230,10 +230,10 @@ def build_descriptor(
         "units": {"angle": "rad", "time": "s"},
         "base_axes": {"forward": "+x", "left": "+y", "up": "+z"},
         # Vendor ground-projected base_link convention (see host/body_mount.py:
-        # base_link origin is projected onto the ground plane z=0; wheels at z=0.13035 m)
-        # and circular chassis support radius (0.37 m, matching base_servo footprint).
+        # base_link origin is projected onto the ground plane z=0; wheels at z=0.13035 m).
+        # support_radius_m is intentionally omitted unless derived from runtime footprint
+        # so downstream CoM guard stays explicitly off rather than asserting a guessed radius.
         "floor_z_m": 0.0,
-        "support_radius_m": 0.37,
         # Adjacent 2-hop structural links whose mechanical housing spacing is <20 mm by design
         "disabled_collision_pairs": [
             ["base_link", "leg_link"],
@@ -315,6 +315,7 @@ class WholeBodyServo:
         self._leases: dict[str, int] = {}
         self._generation: int | None = None
         self._bounds_cache: tuple[float, list | None, list | None, list | None] = (0.0, None, None, None)
+        self._active_head_bounds: list[tuple[float, float]] | None = None
 
     def _read_runtime_urdf(self) -> str:
         sensors = getattr(self.bundle, "sensors", None)
@@ -355,12 +356,11 @@ class WholeBodyServo:
         if callable(jp):
             try:
                 res = jp()
-                if not res or len(res[0]) < DOF:
+                if not res or len(res) < 2 or res[1] is None or len(res[0]) < DOF:
                     return None
-                if len(res) >= 2 and res[1] is not None:
-                    measured_at = float(res[1])
-                    if not math.isfinite(measured_at) or (time.monotonic() - measured_at) > (MAX_OBS_AGE_MS / 1000.0):
-                        return None
+                measured_at = float(res[1])
+                if not math.isfinite(measured_at) or (time.monotonic() - measured_at) > (MAX_OBS_AGE_MS / 1000.0):
+                    return None
                 vals = [float(v) for v in res[0][:DOF]]
                 if all(math.isfinite(v) for v in vals):
                     return vals
@@ -399,10 +399,6 @@ class WholeBodyServo:
 
     def _acquire_leases(self, initial_values: list[float], expected_session: int | None = None) -> None:
         """Acquire arms/lower_body/head ownership via bundle.start_motion."""
-        if not hasattr(self.bundle, "start_motion"):
-            self.bundle.state.require_motion((CARD_CONTROL_MODE,))
-            self._publish_atomic(initial_values, expected_session=expected_session)
-            return
 
         def _validate():
             with self._lock:
@@ -560,6 +556,7 @@ class WholeBodyServo:
         ros1 = getattr(self.bundle, "ros1", None)
         ros1_connected = bool(getattr(ros1, "connection", (True, 0))[0]) if ros1 is not None else False
         with self._lock:
+            active_head_b = list(self._active_head_bounds) if self._active_head_bounds else None
             out = {
                 "state": "paused" if self._paused else ("running" if self._running else "idle"),
                 "running": self._running and not self._paused,
@@ -579,7 +576,7 @@ class WholeBodyServo:
             out["control_interface"] = build_descriptor(
                 leg_b,
                 arm_b,
-                head_b,
+                active_head_b or head_b,
                 expected_hz=self._expected_hz,
                 torso_max_speed_rad_s=self._torso_max_speed,
                 arm_max_speed_rad_s=self._arm_max_speed,
@@ -672,6 +669,7 @@ class WholeBodyServo:
         with self._lock:
             self._input_topic = topic
             self._sink = sink
+            self._active_head_bounds = list(eff_head_b) if eff_head_b else None
             self._running = True
             self._paused = defer_control
             self._pending_cmd = None
@@ -833,6 +831,7 @@ class WholeBodyServo:
                 return {"state": "error", "error": "whole_body_servo is not running"}
             if new_sink is not None:
                 self._sink = new_sink
+                self._active_head_bounds = list(eff_head_b) if eff_head_b else None
             elif q0 is not None:
                 self._sink.rebase(q0)
             self._paused = False

@@ -1673,6 +1673,16 @@ absolute topic name here. Publishers MUST use latched QoS
 starts or responds to `info`, so downstream ActuCore planners (such as
 `spatial_action_sequence`) can consume the runtime URDF without polling MCP.
 
+Optional spatial/whole-body metadata fields (consumed by whole-body ActuCore
+planners when present; ignored by older consumers):
+- `floor_z_m` (`float`): explicit ground plane height in `base_link` (meters).
+- `support_radius_m` (`float`): measured/derived circular CoM support radius in
+  `base_link` XY (meters); omit when unknown so the CoM guard stays explicitly off.
+- `disabled_collision_pairs` (`list[[link_a, link_b]]`): adjacent structural
+  link pairs whose mechanical housing clearance is below safety margin by design.
+- `groups[].cost_tier` (`int`, optional): `0` for primary end-effectors/limbs,
+  `1` for shared torso/lift ancestors.
+
 #### `groups` — 混合向量，以及 `advisory`
 
 一条 19 维的标准 G1 动作是两个末端位姿、两个夹爪、三个腰关节角。顶层一个 `mode`

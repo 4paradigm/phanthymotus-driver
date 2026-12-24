@@ -454,3 +454,31 @@ def test_head_soft_bounds_preserve_margin_and_widen_for_resting_pose():
     assert abs(math.degrees(widened[1][0]) - (-22.0)) < 1e-6
     assert widened[1][1] >= math.radians(24.8)
     assert widened[1][1] <= HEAD_HARD_BOUNDS_RAD[1][1] + 1e-9
+
+
+def test_measured_q20_rejects_missing_timestamp_and_info_matches_widened_bounds():
+    bundle = _FakeBundle(verified=True)
+    # 1. Missing capture timestamp (None) must fail closed
+    bundle.sensors.joint_positions = lambda: ([0.0] * DOF, None, None)
+    servo = WholeBodyServo(bundle, node=None)
+    try:
+        assert servo._measured_q20() is None
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "error"
+    finally:
+        servo.close()
+
+    # 2. When head rests at +24.8 deg pitch, info() control_interface matches widened sink bounds
+    q_rest = [0.0] * DOF
+    q_rest[TORSO_DOF + ARM_DOF + 1] = math.radians(24.8)
+    bundle2 = _FakeBundle(verified=True)
+    bundle2.sensors.joint_positions = lambda: (q_rest, time.monotonic(), None)
+    servo2 = WholeBodyServo(bundle2, node=None)
+    try:
+        assert servo2.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
+        info = servo2.dispatch("info")
+        ci = info["control_interface"]
+        assert ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1] >= math.radians(24.8)
+        assert ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1] == pytest.approx(servo2._sink.descriptor.upper[TORSO_DOF + ARM_DOF + 1])
+        assert "support_radius_m" not in ci
+    finally:
+        servo2.close()
