@@ -83,9 +83,11 @@ class LinkSession:
             return
         if self.motion is not None and self.motion.state["busy"]:
             # A preset RPC must not occupy the link while stop_move is needed.
+            held = self.motion.state.get("held")
             self.send(("reply", rid, {"state": "busy", "accepted": False,
                                      "execution_confirmed": False,
-                                     "message": "移动指令仍在执行，请先停止移动"}))
+                                     "message": "腰部保持中，请先用 waist 的 center 回正" if held
+                                     else "移动指令仍在执行，请先停止移动"}))
             return
         t = self.transport
         t.deadline = deadline
@@ -227,7 +229,9 @@ def run_link(domain, conn, cancelled, *, loco_state_output=None, imu_output=None
             if speech is not None:
                 speech.close()
             if motion is not None:
-                motion.close()
+                # The MC state reaches the motion worker through this node: keep it spinning
+                # while a waist turn eases back, or the turn stops on a stale state.
+                motion.close(spin=lambda: rclpy.ok() and (rclpy.spin_once(node, timeout_sec=.02) or True))
             context.__exit__(None, None, None)
     except (EOFError, BrokenPipeError):
         pass

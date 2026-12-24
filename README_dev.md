@@ -1559,6 +1559,12 @@ Each hook entry maps a `hook_id` to an action + params that will be called direc
 | `on_interrupt_all` | Full interrupt | Stop all outputs |
 | `on_notify` | LLM produced a notify-worthy content string | Speak it (`{"action": "speak"}`), or flash/blink if no speaker |
 
+Drivers may define `on_interrupt_*` IDs. Agent Core exempts a bound interrupt action from
+the normal wait and uses the bindings' `x-resource` values to determine its scope.
+An explicit LLM interrupt can also notify other devices bound to the same ID.
+Use separate IDs for independent actions. Registering an ID does not schedule it or
+subscribe it to `on_interrupt_speak` or `on_interrupt_all`.
+
 `on_notify` fires with `extra_params={"text": "..."}` — the text is merged into whatever static
 `action`/`params` your binding declares. A speech-capable tool typically just needs `{"action":
 "speak"}` (the merged `text` key lines up with its own `speak` action). A device with no speaker
