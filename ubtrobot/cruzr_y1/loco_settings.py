@@ -62,8 +62,9 @@ def _fields(drive: dict) -> dict:
     fields.update({
         'footprint_half_width': {
             'title': '导航姿态半宽 (footprint_half_width)', 'type': 'number',
-            'minimum': 0., 'default': 0.,
-            'description': '单位 m。从底盘中心线到左右最外缘取较大值，含双臂和载荷。未知填 0。'},
+            'minimum': 0., 'default': 0.35,
+            'description': '单位 m。默认按 Navi 估算为 0.35，余量由 Navi 另加。'
+                           '实测取中心线到左右最外缘的较大值，含双臂和载荷。填 0 不声明。'},
         'turn_radius_m': {
             'title': '原地旋转包络半径 (turn_radius_m)', 'type': 'number',
             'minimum': 0., 'default': 0.,
@@ -107,6 +108,13 @@ def configure(current: dict, changes: dict, drive: dict) -> dict:
                      ('min_wz', settings['wz_limit']), ('min_wz_moving', settings['wz_limit'])):
         if settings[key] > cap:
             raise ValueError(f'{key} exceeds effective limit {cap:g}')
+    # 只有来源的旧配置沿用“不声明”。单独修改来源也不能把默认估值改标为实测。
+    if 'footprint_half_width' not in changes and settings['footprint_source'] != 'estimate':
+        if 'footprint_half_width' not in current:
+            settings['footprint_half_width'] = 0.
+        elif (current['footprint_half_width'] == fields['footprint_half_width']['default']
+              and current.get('footprint_source', 'estimate') == 'estimate'):
+            raise ValueError('supply footprint_half_width when changing the default estimate source')
     width, radius = settings['footprint_half_width'], settings['turn_radius_m']
     if radius and (not width or radius < width):
         raise ValueError('turn_radius_m requires footprint_half_width > 0 and must be >= half width')

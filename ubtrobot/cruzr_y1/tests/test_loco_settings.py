@@ -2,6 +2,9 @@
 import json
 import math
 import unittest
+from pathlib import Path
+
+import yaml
 
 from common.control import parse_descriptor
 from loco_settings import DEFAULT_TOPIC, configure, defaults, definition, descriptor
@@ -26,8 +29,37 @@ class LocoSettingsTests(unittest.TestCase):
         self.assertEqual(300, parsed.max_command_ttl_ms)
         self.assertEqual((10, 20, 300, 500), (parsed.expected_hz, parsed.max_hz,
                                               parsed.watchdog_ms, parsed.max_obs_age_ms))
-        self.assertNotIn('footprint', raw)
+        self.assertEqual({'half_width': .35, 'source': 'estimate'}, raw['footprint'])
         self.assertNotIn('min_magnitude', raw['limits'])
+
+    def test_deployed_footprint_matches_canvas_and_keeps_explicit_overrides(self):
+        config = yaml.safe_load((Path(__file__).resolve().parents[1] / 'config.yaml').read_text())['plugins']
+        drive = config['base_drive']
+        settings = defaults(config['loco_servo'], drive)
+        raw = descriptor(settings, drive, 10)
+        self.assertEqual({'half_width': .35, 'source': 'estimate'}, raw['footprint'])
+        self.assertTrue(raw['dry_run'])
+        fields = definition(settings, drive, raw)['configSchema']['properties']
+        self.assertEqual(.35, fields['footprint_half_width']['default'])
+        self.assertEqual('estimate', fields['footprint_source']['default'])
+        self.assertEqual(0, fields['turn_radius_m']['default'])
+        for saved, expected in [
+                ({'footprint_half_width': 0}, None),
+                ({'footprint_half_width': .42, 'footprint_source': 'measured'},
+                 {'half_width': .42, 'source': 'measured'})]:
+            with self.subTest(saved=saved):
+                restored = configure(settings, saved, drive)
+                tuned = configure(restored, {'speed_preset': 'slow'}, drive)
+                self.assertEqual(expected, descriptor(tuned, drive, 10).get('footprint'))
+
+    def test_source_without_width_cannot_relabel_an_implicit_estimate(self):
+        for source in ('measured', 'vendor-spec'):
+            cfg = defaults({'footprint_source': source}, self.drive)
+            self.assertNotIn('footprint', descriptor(cfg, self.drive, 10))
+            with self.assertRaisesRegex(ValueError, 'footprint_half_width'):
+                configure(self.settings, {'footprint_source': source}, self.drive)
+            confirmed = configure(self.settings, {'footprint_half_width': .35, 'footprint_source': source}, self.drive)
+            self.assertEqual(source, descriptor(confirmed, self.drive, 10)['footprint']['source'])
 
     def test_presets_are_capped_by_vehicle_and_not_by_inactive_custom_field(self):
         for cap in (0.12, 0.22, 0.8):

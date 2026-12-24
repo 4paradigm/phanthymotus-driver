@@ -680,7 +680,8 @@ class ServoTests(unittest.TestCase):
         self.send(1)
         self.card._tick()
         self.assertEqual('error', self.call('config', footprint_half_width=.41, turn_radius_m=.3)['state'])
-        self.assertNotIn('footprint', self.call('info')['control_interface'])
+        self.assertEqual({'half_width': .35, 'source': 'estimate'},
+                         self.call('info')['control_interface']['footprint'])
         still = self.call('config', footprint_half_width=.41, turn_radius_m=.56, max_vy=0)
         self.assertEqual('ready', still['state'])
         self.assertTrue(still['navi_restart_required'])

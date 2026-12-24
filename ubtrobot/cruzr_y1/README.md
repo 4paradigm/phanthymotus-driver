@@ -62,7 +62,7 @@
 | `linear_acceleration`、`angular_acceleration` | 标称值 0.3 m/s²、0.6 rad/s²。协商步长取加速度除以期望频率，再与本轴最小有效速度取大值。转向同时覆盖原地和行进两项。较快的新帧按实际接收间隔缩短加速度预算，平移预算按速度变化方向分配，仍保留各轴标定步长。由 `ControlSink` 统一限步，显式零轴直接归零。标定后实际步长可能超过标称加速度对应的增量。 |
 | `rotate_only` | 开启后强制清零前后和横移，只保留转向。与 `dry_run` 一起提供给 Navi。 |
 | `min_vx`、`min_vy`、`min_wz`、`min_wz_moving` | 依次为前后、横移、原地转向和行进转向的实测最小有效速度，单位 m/s 或 rad/s。未标定保持全 0。非零值供 Navi 规划及步长计算，执行端不会把小目标抬高到阈值。见[真机记录与离线标定](LOCO_CALIBRATION.md)。 |
-| `footprint_half_width` | 导航姿态下从底盘中心线到左右最外缘的较大值（m），包含双臂、附件及实际载荷。未知填 0，省略整个 footprint，使用 Navi 自身默认值。 |
+| `footprint_half_width` | 默认声明 0.35 m（`estimate`），与当前 Navi 默认半宽对齐。避障余量由 Navi 另加。实控前核对导航姿态下中心线到左右最外缘的较大值，包含双臂、附件及载荷。显式填 0 时省略整个 footprint，沿用 Navi 自身默认值。 |
 | `turn_radius_m` | 从原地旋转中心到最远外缘的距离（m）。填 0 不声明。非零时必须填写半宽，且半径不小于半宽。 |
 | `footprint_source` | 车身尺寸共用一个来源。默认 `estimate`，厂商规格选 `vendor-spec`，所有已填尺寸都经当前姿态实测才选 `measured`。更换姿态、附件或载荷后须重新核对。 |
 
