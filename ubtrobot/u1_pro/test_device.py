@@ -1219,6 +1219,7 @@ class U1CardContractTests(unittest.TestCase):
         nodes = object.__new__(device.U1Nodes)
         nodes._video_users = 0
         nodes._video_stream = {}
+        nodes._video_enabled_vision = False
         nodes._video_lock = threading.Lock()
         nodes.trigger_call = mock.Mock(side_effect=[
             {"ok": True, "data": {"enabled": True}},
@@ -1319,6 +1320,37 @@ class U1CardContractTests(unittest.TestCase):
             mock.call("vision_enabled", True),
             mock.call("vision_enabled", False),
         ])
+
+        nodes_set_err = object.__new__(device.U1Nodes)
+        nodes_set_err._video_users = 0
+        nodes_set_err._video_stream = {}
+        nodes_set_err._video_enabled_vision = False
+        nodes_set_err._video_lock = threading.Lock()
+        nodes_set_err.trigger_call = mock.Mock(return_value={"ok": True, "data": {"enabled": False}})
+        nodes_set_err.set_system_enabled = mock.Mock(side_effect=[
+            RuntimeError("U1 Pro vision_enabled state readback failed"),
+            {"ok": True},
+        ])
+        with self.assertRaisesRegex(RuntimeError, "state readback failed"):
+            nodes_set_err.open_video()
+        self.assertFalse(nodes_set_err._video_enabled_vision)
+        self.assertEqual(nodes_set_err.set_system_enabled.call_args_list, [
+            mock.call("vision_enabled", True),
+            mock.call("vision_enabled", False),
+        ])
+
+        nodes_close_err = object.__new__(device.U1Nodes)
+        nodes_close_err._video_users = 1
+        nodes_close_err._video_stream = {"path": "/tmp/robo/ipc/video.stream"}
+        nodes_close_err._video_enabled_vision = True
+        nodes_close_err._video_lock = threading.Lock()
+        nodes_close_err.trigger_call = mock.Mock(side_effect=RuntimeError("video close failed"))
+        nodes_close_err.set_system_enabled = mock.Mock(return_value={"ok": True})
+        with self.assertRaisesRegex(RuntimeError, "video close failed"):
+            nodes_close_err.close_video()
+        self.assertEqual(nodes_close_err._video_users, 0)
+        self.assertFalse(nodes_close_err._video_enabled_vision)
+        nodes_close_err.set_system_enabled.assert_called_once_with("vision_enabled", False)
 
     def test_lifecycle_start_does_not_repeat_robot_initialization(self):
         import device

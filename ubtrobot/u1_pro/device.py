@@ -949,19 +949,19 @@ class U1Nodes:
             return response
         return {"success": bool(getattr(response, "success", False)), "message": message}
 
-    def _ensure_vision_enabled_for_video(self) -> bool:
+    def _ensure_vision_enabled_for_video(self) -> None:
         # In Uworld SDK v1.0.0, set_vision_enabled(False) stops both physical
         # V4L2 camera streams and /robo/video/call/open_stream does not turn
         # them back on. Ensure vision is enabled before opening video and track
         # whether this driver turned it on so close_video can restore it.
         current = U1Nodes._system_enabled_value(self.get_system_enabled("vision_enabled_state"))
         if current is True:
-            return False
+            return
+        self._video_enabled_vision = True
         self.set_system_enabled("vision_enabled", True)
-        return True
 
     def _restore_vision_disabled_for_video(self) -> None:
-        if not getattr(self, "_video_enabled_vision", False):
+        if not self._video_enabled_vision:
             return
         self._video_enabled_vision = False
         try:
@@ -975,9 +975,9 @@ class U1Nodes:
                 self._video_users += 1
                 return {"state": {"state": "OPEN"}, "stream": dict(self._video_stream),
                         "users": self._video_users}
-            enabled_vision = self._ensure_vision_enabled_for_video()
             opened = None
             try:
+                self._ensure_vision_enabled_for_video()
                 opened = self.trigger_call("video_open")
                 if _vendor_request_failed(opened):
                     raise RuntimeError("U1 Pro video stream open was rejected")
@@ -995,12 +995,9 @@ class U1Nodes:
                         self.trigger_call("video_close")
                     except Exception:
                         pass
-                if enabled_vision:
-                    self._video_enabled_vision = True
-                    self._restore_vision_disabled_for_video()
+                self._restore_vision_disabled_for_video()
                 raise
             self._video_stream = stream
-            self._video_enabled_vision = enabled_vision
             self._video_users = 1
             return {"open": opened, "state": state, "stream": dict(stream), "users": 1}
 
