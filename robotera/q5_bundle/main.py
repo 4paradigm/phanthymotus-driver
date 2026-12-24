@@ -18,7 +18,7 @@ from __future__ import annotations
 # writers cannot tear a Docker log record. Must run before anything prints.
 try:
     from common import logsafe
-    from common.vendor_runtime import marked_strings
+    from common.vendor_runtime import DriverBundle, marked_strings
     logsafe.install()
 except ImportError as _e:  # running outside the container image
     import sys as _sys
@@ -27,6 +27,15 @@ except ImportError as _e:  # running outside the container image
     def marked_strings(value):
         """No common/ on the path: no card here can mark a reply."""
         return []
+
+    class DriverBundle:  # pragma: no cover - only without common/
+        """Minimal stand-in so the module still imports outside the image."""
+
+        def __init__(self, plugins):
+            self.plugins = list(plugins)
+
+        def action_response_sent(self, action_id):
+            return None
 
 
 import importlib
@@ -74,24 +83,31 @@ def _resolve_namespace(cfg: dict) -> str:
     return re.sub(r"[^a-zA-Z0-9_]", "_", socket.gethostname())
 
 
-class Q5Bundle:
-    """按 config 装配启用的卡片；对外提供 tools 列表与 dispatch。"""
+class Q5Bundle(DriverBundle):
+    """按 config 装配启用的卡片；对外提供 tools 列表与 dispatch。
+
+    Inherits the shared bundle protocol (including the response-mark hook that
+    releases an admitted recording's completion) and keeps only the Q5-specific
+    argument preparation in ``dispatch``.
+    """
 
     def __init__(self, cfg, namespace, executor, client):
-        self._plugins = []
+        plugins = []
         pc = cfg.get("plugins", {}) or {}
         for card, conf in pc.items():
             if not (isinstance(conf, dict) and conf.get("enabled")):
                 continue
             try:
                 mod = importlib.import_module(card)
-                self._plugins.append(mod.make_plugin(conf, namespace, executor, client))
+                plugins.append(mod.make_plugin(conf, namespace, executor, client))
             except Exception as e:
                 print(f"[bundle] 卡 '{card}' 加载失败，跳过: {e}", flush=True)
-        print(f"[bundle] {len(self._plugins)} plugins: {[type(p).__module__ for p in self._plugins]}", flush=True)
+        super().__init__(plugins)
+        print(f"[bundle] {len(self.plugins)} plugins: {[type(p).__module__ for p in self.plugins]}",
+              flush=True)
 
     def start_all(self):
-        for i, p in enumerate(self._plugins):
+        for i, p in enumerate(self.plugins):
             start = getattr(p, "start", None)
             if not callable(start):
                 continue
@@ -99,10 +115,10 @@ class Q5Bundle:
                 start()
             except Exception as e:
                 print(f"[bundle] Plugin {i} ({type(p).__module__}) start() FAILED: {e}", flush=True)
-        print(f"[bundle] All {len(self._plugins)} plugins started", flush=True)
+        print(f"[bundle] All {len(self.plugins)} plugins started", flush=True)
 
     def stop_all(self):
-        for p in self._plugins:
+        for p in self.plugins:
             stop = getattr(p, "stop", None)
             if not callable(stop):
                 continue
@@ -114,37 +130,18 @@ class Q5Bundle:
 
     def get_all_tools(self):
         tools = []
-        for p in self._plugins:
+        for p in self.plugins:
             tools.extend(p.get_tools() if hasattr(p, "get_tools") else [p.get_tool()])
         return tools
 
     def dispatch(self, tool_name, args):
-        for p in self._plugins:
+        for p in self.plugins:
             for tool_def in (p.get_tools() if hasattr(p, "get_tools") else [p.get_tool()]):
                 if tool_def["name"] == tool_name:
                     call_args = prepare_call_args(tool_def, args)
                     action = call_args.pop("action", tool_name)
                     return p.dispatch(action, call_args)
         return None
-
-    def action_response_sent(self, action_id):
-        """Return the action_id a reply carried, so a held completion may fire.
-
-        Mirrors DriverBundle.action_response_sent: a hook failure must not
-        escape, because the reply has already been written and the outer
-        handler would append a second JSON-RPC message to it.
-        """
-        if not action_id:
-            return
-        for plugin in self._plugins:
-            hook = getattr(plugin, "response_sent", None)
-            if not callable(hook):
-                continue
-            try:
-                hook(action_id)
-            except Exception as exc:
-                print(f"[bundle] {type(plugin).__name__} response hook failed: {exc}",
-                      flush=True)
 
 
 _bundle = None
