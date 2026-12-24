@@ -1,7 +1,6 @@
 import json
 import math
 import unittest
-from .test_card import card, feedback
 from agilex.piper.trajectory import servo_adapter as sa
 
 BOUNDS = [(-150,150),(0,180),(-170,0),(-100,100),(-70,70),(-120,120)]
@@ -31,14 +30,6 @@ class ServoTests(unittest.TestCase):
 
     def session(self):
         return sa.Session(self.path,self.info,self.report['proposed_ms'])
-
-    def test_card(self):
-        c = card.Card('fixture',feedback)
-        for action in ('arm','disarm','execute','bind'):
-            self.assertEqual(c.dispatch(action,{})['state'],'blocked')
-        result = c.dispatch('preview',{})
-        self.assertTrue(result['offline_servo_timing']['retimed'])
-        self.assertFalse(result['motion_output'])
 
     def test_contract(self):
         for change in (dict(joint_names=list(reversed(sa.NAMES))),dict(mode='joint_velocity'),
@@ -82,8 +73,10 @@ class ServoTests(unittest.TestCase):
     def test_full_sequence(self):
         from common.control import ControlSink, Verdict
         raw = descriptor()
-        q,_ = card.validate(feedback(),'fixture')
-        path,_ = card.preview(q,BOUNDS)
+        from agilex.piper.trajectory import arm
+        from agilex.piper.trajectory.path import plan
+        keys = arm.trajectory(plan())
+        path = [dict(ms=i*40, joints_deg=list(map(math.degrees, q))) for i, q in enumerate(keys)]
         frames,report = sa.schedule(path)
         print('release timing',report)
         s = sa.Session(path,self.info,report['proposed_ms'])

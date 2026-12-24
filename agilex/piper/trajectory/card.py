@@ -1,199 +1,143 @@
-"""Trajectory preview and supervised execution using the shared PiPER runtime."""
-import json
+"""One upright figure eight from the measured CAN-B end pose."""
 import math
+import threading
 import time
+from dataclasses import replace
 
 from common.vendor_runtime import action_schema, tool
-from . import arm, collision, servo_adapter
-from .path import plan, FIELDS
-from .executor import sampled_envelope
+from agilex.piper.intent_motion import checked_state, end_pose
+from agilex.piper.user_motion import (
+    _status, orientation_error, require_controller_idle, send_target,
+)
 
 NAME = 'piper_trajectory'
-CARD_DEFAULTS = {'width_mm': 100, 'height_mm': 150, 'duration_s': 10}
+SEGMENTS = 80
+DURATION = 10.0
+SPEED_PERCENT = 10
 
 
-def numeric(x):
-    return type(x) in (int, float) and math.isfinite(x)
-
-
-def validate(s, binding):
-    if s.get('connected') is not True:
-        raise ValueError('driver_disconnected')
-    if not binding or binding != s.get('can_interface'):
-        raise ValueError('target_interface_unverified')
-    stamp = s.get('feedback_time')
-    if s.get('fresh') is not True or not numeric(stamp) or abs(time.time()-stamp) > .5:
-        raise ValueError('stale_feedback')
-    if s.get('busy') is not False or s.get('active_action') or s.get('active_card'):
-        raise ValueError('driver_busy_or_unknown')
-    f = s.get('faults') or {}
-    if f.get('error_code') != 0 or f.get('motor_faults') != [] or not f.get('arm_status','').startswith('NORMAL'):
-        raise ValueError('fault_or_unknown')
-    q, limits = s.get('joints_deg'), s.get('joint_limits_deg')
-    if not isinstance(q,list) or len(q)!=6 or not all(map(numeric,q)):
-        raise ValueError('invalid_joints')
-    if not isinstance(limits,list) or len(limits)!=6 or not all(
-            isinstance(p,list) and len(p)==2 and all(map(numeric,p)) and p[0]<p[1] for p in limits):
-        raise ValueError('invalid_limits')
-    return tuple(map(math.radians,q)), limits
-
-
-def solve_pose(goal, attitude, q):
-    # Keep the measured orientation instead of the simulator's global home pose.
-    for _ in range(10):
-        frames = arm.fk(q)
-        pos = arm.tip(frames[-1])
-        rotation = frames[-1][1]
-        delta = arm.sub(goal,pos)
-        if math.dist(goal,pos)<.005 and max(map(math.dist,rotation,attitude))<1e-5:
-            return q
-        dr = [arm.cross(a,b) for a,b in zip(rotation,attitude)]
-        error = delta + tuple(sum(row)/2 for row in zip(*dr))
-        cols = [arm.cross(r[2],arm.sub(pos,p))+r[2] for p,r in frames[1:]]
-        dq = arm.solve([list(row) for row in zip(*cols,error)])
-        if max(map(abs,dq)) > .2:
-            raise ValueError('ik_discontinuity')
-        q = tuple(a+b for a,b in zip(q,dq))
-    raise ValueError('ik_no_convergence')
-
-
-def preview(q, bounds, **params):
-    offsets = plan(**params)
-    frame = arm.fk(q)[-1]
-    center = arm.tip(frame)
-    path = []
-    minimum = math.inf
-    previous = q
-    for ms in range(0,len(offsets),40):
-        goal = arm.add(center,offsets[ms])
-        q = solve_pose(goal,frame[1],previous)
-        angles = list(map(math.degrees,q))
-        for i,(lo,hi,speed) in enumerate(arm.LIMITS):
-            if not lo<=q[i]<=hi or not bounds[i][0]<=angles[i]<=bounds[i][1]:
-                raise ValueError('joint_limit')
-            if abs(q[i]-previous[i]) > .04*speed:
-                raise ValueError('joint_velocity')
-        bodies = collision.bodies(arm.fk(q),'arm')
-        gap = collision.nearest((bodies[i],bodies[j]) for i,j in collision.SELF)
-        if gap['blocked']:
-            raise ValueError('possible_self_collision')
-        minimum = min(minimum,gap['gap_mm'])
-        path.append(dict(ms=ms, joints_deg=angles, xyz_mm=goal))
-        previous = q
-    return path, minimum
+def targets(origin):
+    x, y, z = origin.position_mm
+    for i in range(1, SEGMENTS + 1):
+        angle = math.tau * i / SEGMENTS
+        point = (x + 50 * math.sin(2 * angle), y, z + 75 * math.sin(angle))
+        yield origin if i in (SEGMENTS // 2, SEGMENTS) else replace(origin, position_mm=point)
 
 
 class Card:
-    def __init__(self, binding, reader, executor=None, arm_side='right'):
-        self.binding = binding
-        self.reader = reader
-        self.executor = executor
-        self.arm_side = arm_side
+    def __init__(self, runtime):
+        self.runtime = runtime
+        self.lock = threading.Lock()
+        self.cancel = threading.Event()
+        self.result = dict(state='idle', executed=False)
 
     def start(self):
         pass
 
     def stop(self):
-        if self.executor:
-            self.executor.stop()
+        with self.lock:
+            self.cancel.set()
 
     def get_tool(self):
-        actions = {'get_status':([], '读取驱动反馈和预览阻塞原因'),
-                   'preview_current':([], '从当前姿态预览默认 8 字，返回简明结果'),
-                   'preview':(list(FIELDS),'按已配置机械臂当前姿态预览 XZ 平面 8 字，禁止宣称已运动'),
-                   'start':([], '初始化本卡，不启动驱动'), 'stop':([], '结束本卡调用，不控制机械臂'),
-                   'info':([], '查看能力')}
-        props = {k:dict(type='integer',default=CARD_DEFAULTS[k],minimum=l,maximum=h)
-                 for k,(_,l,h) in FIELDS.items()}
-        if self.executor:
-            actions.update(execute=(list(FIELDS)+['accepted_ms','confirm_motion'],
-                                    '执行经过现场确认的轨迹。先 preview，并核对建议时长。'),
-                           execution_readiness=([], '只读查询执行许可、工作空间、连接和控制器状态'),
-                           execution_status=([], '查询轨迹执行进度及反馈'),
-                           cancel_execution=([], '请求停止轨迹任务，查询状态确认'))
-            if (self.arm_side, self.binding) == ('left', 'can_b'):
-                actions['draw_eight'] = (list(FIELDS), '真机画8字：从 CAN-B 左臂当前姿态开始；宽、高和规划时长可选，实际执行使用建议时长')
-            props.update(accepted_ms={'type':'integer','minimum':1},
-                         confirm_motion={'type':'boolean','default':False})
-        schema = action_schema(actions,props)
-        schema['properties']['action']['default']='get_status'
-        return tool(NAME,'actuator',f'{self.arm_side} PiPER 8 字轨迹规划与控制。真机执行须由现场操作员授权并确认工作空间。',schema)
+        actions = {
+            'draw_eight': ([], '左臂从当前位置画一遍竖直 8 字，宽 100 mm、高 150 mm，约 10 秒'),
+            'execution_status': ([], '查询进度和完成结果'),
+            'cancel_execution': ([], '请求停止画 8'),
+            'start': ([], '启动卡片，不运动'),
+            'stop': ([], '停止卡片并取消动作'),
+            'info': ([], '查询卡片状态'),
+        }
+        schema = action_schema(actions, {})
+        schema['properties']['action']['default'] = 'execution_status'
+        return tool(NAME, 'actuator', 'PiPER 左臂画 8 字（CAN-B，基座 XZ 平面）', schema)
 
     def dispatch(self, action, args):
-        result = dict(arm=self.arm_side, executed=False, motion_output=False,
-                      collision_scope='sampled_self_only', tcp_calibrated=False)
-        args = {k:v for k,v in args.items() if k not in ('instance_id','_tool_name','_trace_id')}
+        if set(args) - {'action', 'instance_id', '_tool_name', '_trace_id'}:
+            return dict(state='blocked', reason='invalid_parameters', executed=False)
+        with self.lock:
+            if action in ('stop', 'cancel_execution'):
+                self.cancel.set()
+                if self.result['state'] == 'running':
+                    self.result['state'] = 'stopping'
+            elif action == 'draw_eight':
+                if self.result['state'] in ('running', 'stopping'):
+                    return dict(state='blocked', reason='trajectory_busy', executed=False)
+                self.cancel.clear()
+                self.result = dict(state='running', executed=False, points_sent=0)
+                threading.Thread(target=self._run, daemon=True).start()
+            elif action not in ('start', 'info', 'execution_status', 'get_status'):
+                return dict(state='blocked', reason='unknown_action', executed=False)
+            return self.result.copy()
+
+    def _check(self):
+        if self.cancel.is_set() or self.runtime.cancel.is_set():
+            raise RuntimeError('trajectory_cancelled')
+        self.runtime.require_motion_permission()
+
+    def _run(self):
         try:
-            if action in ('info','start','stop'):
-                if action=='stop':
-                    self.stop()
-                enabled = bool(self.executor and self.executor.config.get('execution_enabled') is True)
-                return dict(result,state='ready' if enabled else 'read_only', execution_enabled=enabled)
-            if self.executor and action in ('execution_status','cancel_execution') and not args:
-                state = self.executor.status() if action=='execution_status' else self.executor.stop()
-                return dict(result,**state)
-            if self.executor and action == 'draw_eight' and (self.arm_side, self.binding) == ('left', 'can_b'):
-                if any(k not in FIELDS or type(v) != int or not FIELDS[k][1] <= v <= FIELDS[k][2]
-                       for k, v in args.items()):
-                    raise ValueError('invalid_parameters')
-                return dict(result, **self.executor.launch_current(dict(CARD_DEFAULTS, **args)))
-            if self.executor and action=='execute':
-                accepted = args.pop('accepted_ms',None)
-                confirm = args.pop('confirm_motion',None)
-                if any(k not in FIELDS or type(v)!=int or not FIELDS[k][1]<=v<=FIELDS[k][2]
-                       for k,v in args.items()):
-                    raise ValueError('invalid_parameters')
-                return dict(result,**self.executor.launch(dict(CARD_DEFAULTS,**args),accepted,confirm))
-            if action not in ('get_status','preview','preview_current','execution_readiness') or (
-                    action=='execution_readiness' and (not self.executor or args) or action=='preview_current' and args):
-                raise ValueError('motion_or_unknown_action_denied')
-            if any(k not in FIELDS or type(v)!=int or not FIELDS[k][1]<=v<=FIELDS[k][2]
-                   for k,v in args.items()):
-                raise ValueError('invalid_parameters')
-            s = self.reader()
-            try:
-                json.dumps(s, allow_nan=False)
-            except ValueError:
-                raise ValueError('invalid_feedback') from None
-            result.update({k:s.get(k) for k in ('connected','fresh','can_interface','feedback_time',
-                                               'joints_deg','joint_limits_deg','busy','motion_enabled',
-                                               'control_mode','enabled','faults')})
-            if self.executor and action in ('get_status','preview','preview_current','execution_readiness'):
-                readiness = self.executor.readiness(s)
-                result.update(readiness)
-                if action=='execution_readiness':
-                    return dict(result,state='preflight_ready' if readiness['execution_ready'] else 'blocked')
-            q, limits = validate(s,self.binding)
-            if action == 'get_status':
-                return dict(result,state='feedback_available',
-                            modeled_xyz_mm=list(arm.tip(arm.fk(q)[-1])))
-            path, gap = preview(q,limits,**dict(CARD_DEFAULTS,**args))
-            frames, timing = servo_adapter.schedule(path)
-            result['sampled_model_envelope'] = sampled_envelope(frames)
-            if self.executor:
+            with self.runtime.operation(NAME, 'draw_eight'):
+                self._check()
+                config = self.runtime.config
+                if (config.get('trajectory') or {}).get('execution_enabled', True) is not True:
+                    raise RuntimeError('trajectory_execution_disabled')
+                if config.get('can_interface') != 'can_b':
+                    raise RuntimeError('expected_can_b')
+                driver = self.runtime.connected()
+                if driver.can_name != 'can_b':
+                    raise RuntimeError('expected_can_b')
+                checked_state(driver, ready=True)
+                require_controller_idle(driver)
+                self._draw(driver, end_pose(driver))
+            outcome = dict(state='completed', executed=True)
+        except Exception as exc:
+            outcome = dict(state='failed', reason=str(exc), executed=False)
+            if self.result.get('motion_output'):
+                outcome['state'] = 'stop_unconfirmed'
+            elif str(exc) == 'trajectory_cancelled':
+                outcome['state'] = 'cancelled'
+        with self.lock:
+            self.result.update(outcome)
+
+    def _draw(self, driver, origin):
+        def mark_output():
+            with self.lock:
+                self._check()
+                self.result['motion_output'] = True
+
+        try:
+            for i, target in enumerate(targets(origin), 1):
+                started = time.monotonic()
+                send_target(driver, target, SPEED_PERCENT, 'pose', self._check,
+                            on_target_submission=mark_output)
+                sent = time.time()
+                with self.lock:
+                    self.result['points_sent'] = i
+                # A slow move extends the schedule. Never replay missed points in a burst.
+                while True:
+                    self._check()
+                    state = checked_state(driver, ready=True)
+                    status = _status(driver)
+                    pose = end_pose(driver)
+                    elapsed = time.monotonic() - started
+                    if elapsed > 1:
+                        raise RuntimeError('trajectory_tracking_timeout')
+                    if (elapsed >= DURATION / SEGMENTS
+                            and min(state.feedback_time, status.time_stamp, pose.feedback_time) > sent
+                            and int(status.arm_status.motion_status) == 0
+                            and math.dist(pose.position_mm, target.position_mm) <= .5
+                            and orientation_error(pose.orientation_deg, target.orientation_deg) <= 1):
+                        break
+                    self.cancel.wait(min(.01, max(.002, DURATION / SEGMENTS - elapsed)))
+            self._check()
+        except Exception:
+            if self.result.get('motion_output'):
                 try:
-                    self.executor.check_path(frames)
-                    result['workcell_preview']='passed'
-                except ValueError as exc:
-                    result['workcell_preview']='blocked'
-                    blockers = result['execution_blockers']
-                    if str(exc) not in blockers:
-                        blockers.append(str(exc))
-                    result['execution_ready']=False
-            if action == 'preview_current':
-                return dict(state='preview_only', arm=self.arm_side, can_interface=self.binding,
-                            center_mm=[round(v, 1) for v in path[0]['xyz_mm']],
-                            proposed_ms=timing['proposed_ms'], motion_output=False,
-                            workcell_preview=result.get('workcell_preview', 'unchecked'),
-                            execution_blockers=result.get('execution_blockers'), **CARD_DEFAULTS)
-            return dict(result,state='preview_only',plane='base_XZ',samples=len(path),
-                        offline_servo_timing=timing,
-                        duration_ms=path[-1]['ms'], min_self_gap_mm=gap,
-                        keyframes=path[::max(1,len(path)//16)][:16]+[path[-1]])
-        except (OSError,RuntimeError):
-            reason = 'driver_unavailable'
-        except ValueError as e:
-            reason = str(e)
-        except (TypeError,AttributeError,KeyError,IndexError,OverflowError):
-            reason = 'invalid_feedback'
-        return dict(result,state='blocked',reason=reason)
+                    send_target(driver, end_pose(driver), SPEED_PERCENT, 'pose',
+                                self.runtime.require_motion_permission, hold=True)
+                    with self.lock:
+                        self.result['hold_submitted'] = True
+                except Exception:
+                    with self.lock:
+                        self.result['hold_submitted'] = False
+            raise
