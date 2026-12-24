@@ -198,6 +198,9 @@ plugins:
     # too low to open the gripper. Transfers are refused when it is empty. Card
     # configuration can also set both poses.
     ready_joints_deg: "-27.8, -1.6, -11.7, 15.4, -95.3, -11.7, 0, -1.9"
+    # Where pick holds the object while the base moves. Empty: the ready pose,
+    # which reaches out past the base outline; not measured yet.
+    carry_joints_deg: ""
     # Empty: observe does not move the arm.
     observation_joints_deg: ""
     # width_mm = offset + amplitude * cos(phase + rate * position), measured on

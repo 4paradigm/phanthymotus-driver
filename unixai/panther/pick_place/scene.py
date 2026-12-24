@@ -239,12 +239,14 @@ def behind_round(offsets, heights, eye, eye_height, centre, radius, top):
     return (passing < radius + 0.003) & (eye_height + share * (heights - eye_height) < top + 0.005)
 
 
-def reflections(points, grid, offsets, heights, taken, eye, centre, radius):
+def reflections(points, grid, offsets, heights, taken, eye, centre, radius, widest):
     """Points of glints that seem to float just in front of a shiny round object.
 
     A glint is a small patch on its own, clear of the table, close to the object
     and on lines of sight that end on it. A finger or a tool there is part of
-    something larger, and what stands on the table reaches down to it.
+    something larger, and what stands on the table reaches down to it. ``widest``
+    is the largest radius seen: a paper cup is wider at the rim than at the foot,
+    where ``radius`` is measured.
     """
     others = np.setdiff1d(np.flatnonzero(heights > 0.01), taken)
     found = [np.empty(0, dtype=int)]
@@ -254,7 +256,7 @@ def reflections(points, grid, offsets, heights, taken, eye, centre, radius):
         missing = np.linalg.norm(eye + reach[:, None] * rays - centre, axis=1)
         away = np.linalg.norm(offsets[patch] - centre, axis=1) - radius
         if (np.ptp(points[patch], axis=0).max() < GLINT_SIZE_M and heights[patch].min() > GLINT_FLOAT_M
-                and away.max() < GLINT_GAP_M and (missing < radius).all() and (reach > 1).all()):
+                and away.max() < GLINT_GAP_M and (missing < widest).all() and (reach > 1).all()):
             found.append(patch)
     return np.concatenate(found)
 
@@ -325,13 +327,15 @@ def _estimate_at(depth, k, camera, pixel_xy, points, grid, *, max_radius_m, max_
         through = behind_round(offsets, heights, eye, float((camera[:3, 3] - table) @ normal),
                                centre_2d, radius, height)
         own = np.union1d(inside, np.flatnonzero(through & (heights > 0.006)))
+        seen = np.linalg.norm(offsets[inside] - centre_2d, axis=1)
+        widest = max(radius, float(np.quantile(seen, 0.98)) + EDGE_LOSS_M)
         angles = np.radians(np.arange(0, 360, 5))
         outline = centre_2d + radius * np.column_stack((np.cos(angles), np.sin(angles)))
         return {
             "centre": target_on_table + basis @ centre_2d, "closing_axis": basis[:, 0],
             "width_m": 2 * radius, "length_m": 2 * radius, "height_m": height, "round": True,
             "table_point": table, "table_normal": normal, "point_count": int(inside.size),
-            "object_mask": np.union1d(own, reflections(points, grid, offsets, heights, own, eye, centre_2d, radius)),
+            "object_mask": np.union1d(own, reflections(points, grid, offsets, heights, own, eye, centre_2d, radius, widest)),
             "outline": target_on_table + outline @ basis.T, "points": points, "heights": heights,
         }
     footprint = offsets[selected]
@@ -357,6 +361,19 @@ def _estimate_at(depth, k, camera, pixel_xy, points, grid, *, max_radius_m, max_
         "object_mask": selected, "outline": target_on_table + footprint @ basis.T,
         "points": points, "heights": heights,
     }
+
+
+def table_scene(depth, k, camera, pixel_xy):
+    """The table around ``pixel_xy`` and everything on it, with no object selected.
+
+    The pixel may show the table itself or the top of something standing on it.
+    """
+    target = surface_point(depth, k, camera, pixel_xy)
+    points, _ = point_cloud(depth, k, camera)
+    # fit_table looks for a plane below its target; raise it so the table it lies on qualifies.
+    table, normal = fit_table(points, target + np.array([0.0, 0.0, 0.05]))
+    return {"centre": target, "outline": None, "round": False, "table_point": table, "table_normal": normal,
+            "object_mask": np.zeros(0, dtype=np.int64), "points": points, "heights": (points - table) @ normal}
 
 
 def finger_obstacles(scene, centre, closing_axis, opening_m, tip_height_m, finger_m, *,
@@ -431,6 +448,30 @@ def in_cylinders(points, cylinders, margin_m=0.0):
     return inside
 
 
+# Depth at the edge of a clear bottle in the hand lay 34 to 50 mm behind it, on lines
+# of sight up to 8 mm outside its outline (2026-12-24).
+GHOST_OUTLINE_M, GHOST_DEPTH_M = 0.010, 0.080
+
+
+def ghosts_behind(points, eye, cylinder):
+    """Which points lie close behind an object in the hand, as seen from ``eye`` through or just past it.
+
+    The camera reads a clear object partly from behind. What stands farther back is kept.
+    """
+    start, end, radius = cylinder
+    close = np.flatnonzero(in_cylinders(points, [cylinder], GHOST_DEPTH_M))
+    rays = points[close] - eye
+    square = np.maximum(np.sum(rays ** 2, axis=1), 1e-12)
+    nearest = np.full(len(close), np.inf)
+    for share in np.linspace(0, 1, 25):
+        middle = start + (end - start) * share - eye
+        reach = np.clip(rays @ middle / square, 0.0, 1.0)
+        nearest = np.minimum(nearest, np.linalg.norm(reach[:, None] * rays - middle, axis=1))
+    behind = np.zeros(len(points), dtype=bool)
+    behind[close[nearest < radius + GHOST_OUTLINE_M]] = True
+    return behind
+
+
 def surroundings(scene, own_arm, *, cell_m=0.008, reach_m=1.2, own_margin_m=0.03, min_points=3):
     """The table and everything on it, thinned to one point per small cube, for ``in_cylinders``.
 
@@ -441,15 +482,16 @@ def surroundings(scene, own_arm, *, cell_m=0.008, reach_m=1.2, own_margin_m=0.03
     basis = plane_basis(scene["table_normal"])
     offsets = scene["points"] - scene["centre"]
     keep = (scene["heights"] > -cell_m) & (np.sum(offsets ** 2, axis=1) < reach_m ** 2)
-    footprint = np.floor((scene["outline"] - scene["centre"]) @ basis / cell_m).astype(np.int64)
-    cells = np.floor(offsets @ basis / cell_m).astype(np.int64)
-    side = int(np.abs(footprint).max()) + 2
-    taken = np.zeros((2 * side + 1, 2 * side + 1), dtype=bool)
-    for i in (-1, 0, 1):
-        for j in (-1, 0, 1):
-            taken[footprint[:, 0] + i + side, footprint[:, 1] + j + side] = True
-    near = np.all(np.abs(cells) <= side, axis=1)
-    keep[near] &= ~taken[cells[near, 0] + side, cells[near, 1] + side]
+    if scene["outline"] is not None:
+        footprint = np.floor((scene["outline"] - scene["centre"]) @ basis / cell_m).astype(np.int64)
+        cells = np.floor(offsets @ basis / cell_m).astype(np.int64)
+        side = int(np.abs(footprint).max()) + 2
+        taken = np.zeros((2 * side + 1, 2 * side + 1), dtype=bool)
+        for i in (-1, 0, 1):
+            for j in (-1, 0, 1):
+                taken[footprint[:, 0] + i + side, footprint[:, 1] + j + side] = True
+        near = np.all(np.abs(cells) <= side, axis=1)
+        keep[near] &= ~taken[cells[near, 0] + side, cells[near, 1] + side]
     keep[scene["object_mask"]] = False
     points, heights = scene["points"][keep], scene["heights"][keep]
     _, first, count = np.unique(np.floor(points / cell_m).astype(np.int64), axis=0, return_index=True,
@@ -468,6 +510,49 @@ def table_point(k, camera, pixel_xy, table, normal):
         raise SceneError("The target pixel does not look down onto the table")
     distance = float((table - camera[:3, 3]) @ normal) / denominator
     return camera[:3, 3] + distance * direction
+
+
+def raised_surface(scene, depth, k, camera, pixel_xy, *, table_m=0.015):
+    """Height above the table of what the pixel shows, or 0 for the table or the object being moved."""
+    try:
+        seen = surface_point(depth, k, camera, pixel_xy)
+    except NoSurface:
+        return 0.0
+    if scene["outline"] is not None:
+        basis = plane_basis(scene["table_normal"])
+        own_radius = float(np.max(np.linalg.norm((scene["outline"] - scene["centre"]) @ basis, axis=1)))
+        if np.linalg.norm((seen - scene["centre"]) @ basis) < own_radius + 0.010:
+            return 0.0
+    height = float((seen - scene["table_point"]) @ scene["table_normal"])
+    return height if height > table_m else 0.0
+
+
+def check_raised_area(scene, depth, k, camera, centre, radius_m, *, flat_m=0.010, margin_m=0.015):
+    """Reject a placement on top of something unless its whole footprint is seen to rest on a level top.
+
+    ``centre`` is on that top and ``radius_m`` the footprint's own radius: every
+    5 mm of it must show depth within ``flat_m`` of the top's height, and nothing
+    may stand on the top within ``margin_m`` around it.
+    """
+    normal, table, basis = scene["table_normal"], scene["table_point"], plane_basis(scene["table_normal"])
+    top = float((centre - table) @ normal)
+    steps = np.arange(-radius_m, radius_m + 1e-9, 0.005)
+    offsets = np.array([(a, b) for a in steps for b in steps if math.hypot(a, b) <= radius_m])
+    local = (centre + offsets @ basis.T - camera[:3, 3]) @ camera[:3, :3]
+    uv = local @ k.T
+    columns, rows = np.round(uv[:, :2] / uv[:, 2:]).astype(int).T
+    if np.any((local[:, 2] <= 0) | (columns < 0) | (rows < 0) | (columns >= depth.shape[1]) | (rows >= depth.shape[0])):
+        raise SceneError("The placement point is outside the photograph; it cannot be checked")
+    values = depth[rows, columns].astype(float) / 1000
+    seen = deproject(k, columns, rows, values) @ camera[:3, :3].T + camera[:3, 3]
+    level = (values >= MIN_DEPTH_MM / 1000) & (np.abs((seen - table) @ normal - top) < flat_m)
+    if level.mean() < 0.95:
+        raise SceneError("The placement area is occupied by something without a level top large enough for the "
+                         f"object (only {level.mean() * 100:.0f} % of its base would be supported)")
+    near = np.linalg.norm((scene["points"] - centre) @ basis, axis=1) < radius_m + margin_m
+    near[scene["object_mask"]] = False
+    if near.sum() and (scene["heights"][near] > top + margin_m).mean() > 0.03:
+        raise SceneError("The placement area is occupied; something stands on that surface")
 
 
 def image_directions(camera, normal):

@@ -3,6 +3,7 @@
 Panther Driver 的 ACTUATOR 卡片，接口与 RealMan RM75 的同名卡片一致
 （`realman/rm75_6f_v/pick_place/README.md`）：`observe` 拍一张可用于抓放的 RGB-D 照片，
 `grab_to` 按照片中的目标点搬运，`grab_by` 按照片方向移动指定毫米，`cancel` 中止。
+另有 RM75 没有的 `pick`（只抓，夹着不放）和 `place`（只放），用于把物体带到另一张桌子，见“带到别处”。
 相机是头部 Orbbec Gemini 2，执行臂默认是右臂和右夹爪（`config.yaml` 的 `side`）。
 默认 `grasp_mode=side`：手指水平朝前，从物体靠机器人一侧在半高处平推进去夹取；平着伸手腕会碰到别的东西时换个方向，
 再不行就让手指斜向下（10°、20°、35°），把手腕抬高；
@@ -35,14 +36,14 @@ VOP 须订阅同一 RGB，物品列表主题为 `<RGB 主题>/objects`。卡片�
 
 与 RM75 相同：
 
-- `observe`、`grab_to`、`grab_by` 每次都必须显式传 `confirm_motion: true`，否则返回
+- `observe`、`grab_to`、`grab_by`、`pick`、`place` 每次都必须显式传 `confirm_motion: true`，否则返回
   `CONFIRMATION_REQUIRED`，不占用机械臂。
 - 通过检查后立即返回 `state: "running"` 和 `action_id`，后台执行，结束时通过
   `${AGENT_CORE_URL}/api/acp/complete` 上报 `completed`、`error` 或 `cancelled`。
   上报使用 Panther Driver 现有的完成通知（与 `arm_control`、`head` 相同）。
-- 输入 Schema 声明 `x-completion.actions` 为三个运动动作、`x-is-dangerous: true`、
+- 输入 Schema 声明 `x-completion.actions` 为五个运动动作、`x-is-dangerous: true`、
   `x-resource: ["arm_r", "hand_r"]`（左臂时为 `arm_l`、`hand_l`），中断钩子调用 `cancel`。
-- 每张照片只供一次搬运，首次下发设备命令即消费；搬运在规划阶段被拒绝时保留照片，
+- 每张照片只供一次 `grab_to`、`grab_by`、`pick` 或 `place`，首次下发设备命令即消费；在规划阶段被拒绝时保留照片，
   可以修正参数后重试。无照片时返回 `OBSERVATION_REQUIRED`。
 
 ## 与 RM75 的差异
@@ -57,6 +58,7 @@ VOP 须订阅同一 RGB，物品列表主题为 `<RGB 主题>/objects`。卡片�
 | 夹爪 | 力度寄存器 | 无力控：按测得宽度张开，合到“宽度 − `squeeze_mm`”，没碰到就小步继续合 |
 | 夹到判断 | 不判断（`grasp_checked=false`） | 按手指停住的位置和受力判断 |
 | 观察位 | 每次移到配置关节角 | 可选；为空时不动手臂 |
+| 分开抓和放 | 无 | `pick`、`place` |
 
 代码来源：`geometry.py` 的请求坐标函数和 `inputs.py` 的静止窗口快照逻辑抄自 RM75（FR3 另有一份），
 已经出现差异（`pixel` 单独拆出、深度用严格的 `decode_depth` 解码、`resolve_topics` 接受 Driver 自己发布的话题）。
@@ -121,6 +123,9 @@ X 向右、Y 向下为正，可以直接填 VOP 的 `position`。
      且物体近侧面离手指根部（`finger_length_mm`）至少 5 mm；放不进手指的方向跳过。
 4. 放置点：`grab_to` 取目标像素射线与桌面的交点，`grab_by` 由抓取中心加位移。放置区域必须在照片内、
    可见，且除被搬运物体本身外没有高出桌面 15 mm 的东西。
+   `grab_to` 的目标像素若落在高出桌面 15 mm 以上的物体上（如纸盒顶面），就按该处高度放在它上面：物体底面范围内
+   至少 95% 要看得到且与该处高度相差不到 10 mm，周围 15 mm 内没有更高的东西，顶面高度不超过
+   `approach_height_mm` − 20 mm；不满足就拒绝。照片看不出承托物稳不稳、能不能承重，由调用方判断。
 5. 手指路径（区域里除被搬运物体外有至少 10 个可见深度点挡路，就换下一个方向；所有方向都被挡时返回
    “The open fingers would hit something … mm high …”）。手指斜向下时，手指下缘按同样的坡度往后升高。被高物体挡住、相机看不到的地方无法检查。
    - top：检查两根手指经过的竖直区域（沿闭合方向从开口到开口外加手指厚度，横向为手指宽度，各放宽 4 mm）。
@@ -167,6 +172,31 @@ X 向右、Y 向下为正，可以直接填 VOP 的 `position`。
 正在被别的卡片使用，则本卡片不开始。若机身仍被驱动以外的来源移动（底盘超过 10 mm 或 1°、升降超过 3 mm），
 或里程计、升降读数不再新鲜，驱动取消当前轨迹、不再发后续段，结果 `code` 为 `BODY_MOVED_DURING_ARM_MOTION`。
 
+## 带到别处：pick 和 place
+
+`pick` 做搬运的前半段，`place` 做后半段，规划、避障、夹到判断和上面相同。卡片只管抓和放：
+两步之间移动底盘用导航或底盘卡片，先后顺序由调用方（skill）安排。
+
+- `pick`：抓起 → 预备姿态 → 携带姿态 `carry_joints_deg`（为空时就停在预备姿态），再确认一次仍夹着才算完成。
+  仅支持 `grasp_mode=side`。全程物体相对原来的倾斜不超过 40°，在桌面上方时最低处离桌面至少 10 mm，
+  做不到就换抓取方向，都不行就在运动前拒绝。没判断到夹住一律报 `GRASP_NOT_DETECTED`，不受 `abort_on_missed_grasp` 影响。
+- 完成后交还手臂控制器，底盘、升降可以动；夹爪保持最后的命令位置继续夹着。
+- `place`：必须在新位置重新 `observe`。目标点规则同 `grab_to`，但按 `pick` 时记下的“物体在手里的位置”计算，
+  所以底盘、升降变了，物体仍竖直、底面中心落在目标点上；手的俯角保持抓取时的角度。放下后水平退出、抬起、回预备姿态、合爪。
+  预备姿态下物体要越过的是新桌面，桌面比原来高很多时会被拒绝，可先用 `lifting` 调升降再 `observe`。
+- 拿着物体时：`observe` 不动手臂（忽略 `observation_joints_deg`）；`grab_to`、`grab_by`、`pick` 返回 `HOLDING_OBJECT`。
+  手指已松开（人工或夹爪卡片张开过）时自动清除记录，可以重新抓。
+- `place` 动手臂之前读夹爪反馈：手指比夹住时张得更开、或既没被挡住也没有反力，就返回 `OBJECT_LOST`，手臂不动；
+  读不到反馈则返回 `REJECTED`，仍按拿着处理。`pick` 收回途中掉落同样返回 `OBJECT_LOST`。
+- `pick` 夹住之后被取消或出错，仍记着手里的物体，`info` 的 `holding` 可查（尺寸、抓取时间、`still_held`）。
+
+限制：
+
+- 记录只在内存里，**驱动重启就没了**，之后再 `pick` 会先张爪，物体会掉。重启前先放下或取走。
+- 移动途中没有持续监测，掉落要到 `info` 或 `place` 时才发现。
+- 拿着期间不要用其他卡片动这只手臂。规划不检查手臂与机器人自身的碰撞，换携带姿态后先空手低速走一遍。
+- `carry_joints_deg` 还没有实测值；预备姿态下手伸在底盘前方，过门、转弯和贴近人时要留出这段距离。
+
 ## 夹爪
 
 OmniPicker 的命令只有 0（开）～1（合）的位置，没有速度和力；`close` 会以厂商固定的力一直夹紧，
@@ -207,6 +237,10 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
 `stage`、`last_completed_stage`、`holding_object_possible`、`release_completed`、`recovery_required`、
 `observation` 和 `observation_required`，含义与 RM75 相同。
 
+`pick` 的结果没有放置和搬运相关的字段，多 `pick_completed`；`place` 的结果有 `place_pixel`、`place_body_mm`、
+`place_surface_height_mm`（承托面比桌面高多少）、`place_completed`。两者都有 `holding`：动作结束后卡片是否认为手里还有物体。
+`pick` 成功时 `holding=true`、`recovery_required=false`：拿着物体是预期结果，不需要人工处理。
+
 `recovery_required=true` 表示夹爪里可能还有物体（已闭合、尚未在放置点张开），
 须人工确认并安全处理后再开始新任务，不要直接重新观察或从头重试。
 
@@ -226,6 +260,7 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
 | `linear_speed_mm_s` | 15 | 直线升降和水平搬运速度，5～100 mm/s |
 | `ready_joints_deg` | `config.yaml` 的值 | 预备姿态 8 个关节角（°）。为空时拒绝搬运（`CONFIG_REQUIRED`） |
 | `observation_joints_deg` | 空 | 观察姿态；为空时 `observe` 不动手臂 |
+| `carry_joints_deg` | 空 | 携带姿态；为空时 `pick` 抓住后停在预备姿态 |
 | `grasp_mode` | side | 抓法：`side` 手指水平侧抓，`top` 从正上方竖直抓 |
 | `approach_height_mm` | 100 | 抓取/放置点上方的接近和抬起高度 |
 | `grasp_depth_mm` | 25 | 仅 top：指尖在物体顶面以下的深度 |
@@ -234,13 +269,13 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
 | `place_release_height_mm` | 3 | 放置时物体底面离桌面的高度 |
 | `abort_on_missed_grasp` | true | 没夹到时返回而不继续搬运 |
 | `observe_timeout_s` | 20 | `observe` 等静止 RGB-D 和 VOP 结果的最长时间，5～60 s |
-| `observe_after_transfer` | false | 搬运后是否再拍一张照片（同 RM75） |
+| `observe_after_transfer` | false | `grab_to`、`grab_by` 之后是否再拍一张照片（同 RM75） |
 
 `config.yaml` 的 `vision_pick_and_drop` 段保存硬件相关的值：`side`、`base_link`、`tip_link`、
 `tool_offset_m`（夹爪连接件到两指尖中点）、`joint_zero_deg`（各关节读数到 URDF 角度的零位差）、`arm_mount_xyz_m` / `arm_mount_rpy_deg`（手臂实际安装位置相对 URDF 的偏差）、`gripper_curve`、`finger_thickness_mm` / `finger_width_mm`
 （手指沿闭合方向的厚度和横向宽度：12-17 实测厚 10 mm、宽 27 mm）、`finger_length_mm`
 （指尖到夹爪掌心，12-24 由深度图量得 98 mm，决定侧抓能伸多深、多深的物体放得进手指）、
-以及 `grasp_mode` 和两个姿态的默认值。
+以及 `grasp_mode` 和三个姿态的默认值。
 
 ## 画布里保存的配置
 
@@ -278,6 +313,10 @@ Agent Core 会在 Driver 重启后把画布上保存的配置写回卡片，盖�
 | 关节跟踪误差中止 | 1.5° | 估计：满臂展时指尖约 15 mm；第一次低速搬运时按实际跟踪误差收紧 |
 | 夹到判断：位置 | 指令与停住位置差 ≥ 0.012 | 按 12-04 曲线，中段约 1.5 mm 指尖行程：是稳定判据 0.003 的 4 倍，小于 `squeeze_mm` 下限 3 mm |
 | 夹到判断：受力 | ≥ 0.12，命令位置 ≤ 0.90 | 12-23 右夹爪实测：空手在 0～0.90 停稳后都 ≤ 0.05，合到底 0.3～0.5；夹半瓶水的软瓶子在 0.484、0.498、0.513 处为 0.06、0.11、0.135 |
+| 圆形物体前的反光 | 视线落在物体上才算反光，按看得到的最宽半径加 4 mm 判断 | 12-24 纸杯底半径 61 mm、杯口 72 mm，只按杯底算时杯口旁 14 个假点被当成障碍 |
+| 手持物体后方的假点 | 离物体侧面 80 mm 内、视线擦过轮廓 10 mm 内不算障碍 | 12-24 夹着透明瓶子拍照：瓶后 34～50 mm 处有 41 个假点，视线最多偏出轮廓 8 mm，曾使 `place` 每个位置都被拒。代价：紧贴在手持物体后方的真东西也会被忽略 |
+| 携带时倾斜、离桌 | ≤ 40°、≥ 10 mm | 估计，上限本身未实测。真机照片离线计算：从抓取点收到预备姿态，瓶子倾斜 7.4°；12-24 真机抓起后夹 60 s，手臂漂移 0.04°、未掉 |
+| 途中松开 | 手指比夹住时多张开 0.03 | 估计，按开口曲线中段约 4 mm |
 | 小步合拢 | 每步 2 mm，最多 20 mm | 透明瓶子测宽 55～68 mm，手指约 52 mm 才压到瓶腰 |
 
 ## 生命周期

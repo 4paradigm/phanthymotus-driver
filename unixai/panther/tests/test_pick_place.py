@@ -29,10 +29,10 @@ from pick_place.inputs import MIN_DEPTH_FRAMES, ObservationInputs, ObservationTi
 from pick_place.kinematics import (Chain, IKError, rpy_matrix, side_rotation, straight_path, timed,  # noqa: E402
                                    top_down_rotation)
 from pick_place.scene import (SceneError, check_place_area, estimate_object, finger_obstacles,  # noqa: E402
-                              image_directions, in_cylinders, surroundings, swept_obstacles, table_point)
+                              ghosts_behind, image_directions, in_cylinders, surroundings, swept_obstacles, table_point)
 from pick_place.transfer import (ARM_CLEARANCE_M, SIDE_GRASP_SEEDS_DEG,  # noqa: E402
                                  ArmBlocked, BodyStateUnavailable, TransferRejected, arm_cylinders,
-                                 check_arm_clear, check_clear_joint_move, check_unchanged, plan,
+                                 check_arm_clear, check_clear_joint_move, check_unchanged, plan, plan_place,
                                  require_body_state)
 
 URDF = (ROOT / "resource" / "panther.urdf").read_text()
@@ -89,7 +89,8 @@ def render(camera, boxes=(BOX,), table_z=TABLE_Z, *, edge_y=None, floor_z=-1.17)
             b = directions[..., :2] @ offset
             root = np.sqrt(np.maximum(b ** 2 - a * (offset @ offset - box["radius"] ** 2), 0))
             top = (table_z + box["height"] - origin[2]) / directions[..., 2]
-            enter, leave = np.maximum((-b - root) / a, top), (-b + root) / a
+            under = (table_z + box.get("bottom", 0.0) - origin[2]) / directions[..., 2]
+            enter, leave = np.maximum((-b - root) / a, top), np.minimum((-b + root) / a, under)
             hit = (root > 0) & (enter < leave) & (enter > 0)
             t = np.where(hit & (enter < t), enter, t)
             continue
@@ -468,6 +469,33 @@ class SweptObstacleTests(unittest.TestCase):
             self.assertIsNotNone(obstacle, other)
             self.assertAlmostEqual(obstacle, 0.128, delta=0.008)
 
+    def test_a_glint_at_the_rim_of_a_paper_cup_is_not_an_obstacle(self):
+        # Wider at the rim than at the foot; on 2026-12-24 the glint lay in line with the rim only.
+        at = BOTTLE["centre"]
+        cup = [{"centre": at, "radius": radius, "height": top, "bottom": top - 0.012}
+               for radius, top in zip(np.linspace(0.026, 0.036, 8), np.arange(1, 9) * 0.012)]
+        near = camera_pose()[:2, 3] - at
+        near /= np.linalg.norm(near)
+        side = np.array([-near[1], near[0]])
+
+        def patch(aside, bottom=0.092):
+            return {"centre": tuple(at + near * 0.045 + side * aside), "size": (0.006, 0.006, 0.108),
+                    "yaw": math.atan2(near[1], near[0]), "bottom": bottom}
+
+        def seen(*others):
+            camera = camera_pose()
+            depth = render(camera, (*cup, *others), SIDE_TABLE_Z)
+            x, y = normalized(camera, [*at, SIDE_TABLE_Z + 0.08])
+            scene = estimate_object(depth, K, camera, [round((x + 1) * WIDTH / 2), round((y + 1) * HEIGHT / 2)])
+            self.assertTrue(scene["round"])
+            tall = np.setdiff1d(np.flatnonzero(scene["heights"] > 0.02), scene["object_mask"])
+            return tall.size
+
+        self.assertEqual(seen(), 0)
+        self.assertEqual(seen(patch(0.031)), 0)
+        self.assertGreater(seen(patch(0.031, bottom=0.0)), 0)  # standing on the table
+        self.assertGreater(seen(patch(0.060)), 0)  # beside the cup
+
 
 class SidePlanTests(unittest.TestCase):
     # The robot's own fingers, as in config.yaml.
@@ -518,6 +546,27 @@ class SidePlanTests(unittest.TestCase):
         self.assertLess((place_lift[-1] - released) @ approach, -0.05)
         np.testing.assert_allclose(planned["place_mm"][:2] - (np.array(SIDE_PLACE) * 1000),
                                    (approach[:2] * (reach * 1000)), atol=6)
+
+    def place_on(self, size):
+        """Plan with the target on the top of a box of ``size`` standing at SIDE_PLACE."""
+        box = {"centre": SIDE_PLACE, "size": size, "yaw": 0.0}
+        self.observation = side_observation((BOTTLE, box))
+        self.place = normalized(self.camera, [*SIDE_PLACE, SIDE_TABLE_Z + size[2]])
+        return self.make(**self.HAND)
+
+    def test_target_on_a_level_box_top_places_on_it(self):
+        planned = self.place_on((0.10, 0.10, 0.058))
+        self.assertAlmostEqual(planned["scene"]["place_height_m"], 0.058, delta=0.004)
+        self.assertAlmostEqual(planned["place_mm"][2] - planned["pick_mm"][2],
+                               58 + CONFIG["place_release_height_mm"], delta=5)
+        released = chain().fk(planned["segments"]["place_descend"]["waypoints"][-1])[:3, 3]
+        np.testing.assert_allclose(released * 1000, planned["place_mm"], atol=1.0)
+
+    def test_box_top_too_small_or_too_high_is_rejected(self):
+        with self.assertRaisesRegex(TransferRejected, "without a level top large enough"):
+            self.place_on((0.045, 0.045, 0.058))
+        with self.assertRaisesRegex(TransferRejected, "approach_height_mm less 20 mm"):
+            self.place_on((0.10, 0.10, 0.095))
 
     def test_too_short_object_needs_a_top_grasp(self):
         self.observation = side_observation((dict(BOTTLE, size=(0.065, 0.065, 0.024)),))
@@ -598,7 +647,7 @@ class SidePlanTests(unittest.TestCase):
         turn = arm.fk(across[0])[:3, :3].T
         with self.assertRaises(ArmBlocked):
             check_arm_clear(arm, across, around, self.HAND["finger_length_m"],
-                            held=(turn @ [0, 0, -0.18], turn @ [0, 0, 0.05], 0.03))
+                            held={"bottom": turn @ [0, 0, -0.18], "top": turn @ [0, 0, 0.05], "radius": 0.03})
 
     def test_bottle_depth_split_into_patches_is_not_its_own_obstacle(self):
         # A clear bottle: no depth between the label and the base.
@@ -1015,8 +1064,8 @@ class PluginTests(unittest.TestCase):
         schema = definition["inputSchema"]
         self.assertEqual(definition["name"], "vision_pick_and_drop")
         self.assertEqual(definition["type"], "actuator")
-        self.assertEqual(schema["properties"]["action"]["enum"], ["observe", "grab_to", "grab_by", "cancel"])
-        self.assertEqual(schema["x-completion"], {"actions": ["observe", "grab_to", "grab_by"]})
+        self.assertEqual(schema["properties"]["action"]["enum"], ["observe", "grab_to", "grab_by", "pick", "place", "cancel"])
+        self.assertEqual(schema["x-completion"], {"actions": ["observe", "grab_to", "grab_by", "pick", "place"]})
         self.assertEqual(schema["x-resource"], ["arm_r", "hand_r"])
         self.assertTrue(schema["x-is-dangerous"])
         self.assertEqual(len(definition["topic_in"]), 3)
@@ -1506,6 +1555,268 @@ class SidePluginTests(unittest.TestCase):
         self.assertEqual(result["grasp_mode"], "side")
         self.assertTrue(result["grasp"]["detected"] and result["release_completed"])
         self.assertAlmostEqual(result["object_height_mm"], 150, delta=5)
+
+
+class CarryPlanTests(unittest.TestCase):
+    """pick and place planned apart, as for two tables."""
+    HAND = SidePlanTests.HAND
+
+    def pick(self, boxes=(BOTTLE,), **kwargs):
+        camera = camera_pose()
+        return plan(side_observation(boxes), dict(CONFIG, grasp_mode="side"), chain(), LIMITS, side_ready(),
+                    side_ready(), GripperCurve(), carry_q=side_ready(), **self.HAND,
+                    selected=[normalized(camera, [*BOTTLE["centre"], SIDE_TABLE_Z + 0.15])], **kwargs)
+
+    def place(self, held, target=SIDE_PLACE, boxes=(), height=0.0, table_z=SIDE_TABLE_Z, config=CONFIG):
+        camera = camera_pose()
+        return plan_place(observation(boxes=boxes, table_z=table_z), dict(config, grasp_mode="side"), chain(), LIMITS,
+                          side_ready(), side_ready(), GripperCurve(), held=held, **self.HAND,
+                          selected=[normalized(camera, [*target, table_z + height])])
+
+    def base(self, held, q):
+        """Bottom centre and lean (deg) of the held object with the arm at ``q``."""
+        pose = chain().fk(q)
+        bottom, top = (pose[:3, :3] @ held[end] + pose[:3, 3] for end in ("bottom", "top"))
+        axis = (top - bottom) / np.linalg.norm(top - bottom)
+        return bottom, math.degrees(math.acos(min(1.0, axis[2])))
+
+    def test_pick_ends_in_the_carry_pose_holding_the_object_upright(self):
+        planned = self.pick()
+        self.assertEqual(list(planned["segments"]), ["to_ready", "to_pick", "pick_descend", "pick_lift",
+                                                     "hold_ready", "carry"])
+        self.assertNotIn("place_mm", planned)
+        grasp = planned["segments"]["pick_descend"]["waypoints"][-1]
+        bottom, lean = self.base(planned["held"], grasp)
+        np.testing.assert_allclose(bottom, [*BOTTLE["centre"], SIDE_TABLE_Z], atol=0.006)
+        self.assertLess(lean, 1)
+        np.testing.assert_allclose(planned["segments"]["carry"]["waypoints"][-1], side_ready())
+        self.assertLess(self.base(planned["held"], side_ready())[1], 25)
+
+    def test_place_stands_the_object_on_the_target_of_the_new_photograph(self):
+        held = self.pick()["held"]
+        for name, target, boxes, height, table_z in (
+                ("table", SIDE_PLACE, (), 0.0, SIDE_TABLE_Z),
+                ("lower table", SIDE_PLACE, (), 0.0, SIDE_TABLE_Z - 0.03),
+                ("box top", SIDE_PLACE, ({"centre": SIDE_PLACE, "size": (0.12, 0.12, 0.058), "yaw": 0.0},), 0.058,
+                 SIDE_TABLE_Z)):
+            with self.subTest(name):
+                planned = self.place(held, target, boxes, height, table_z)
+                bottom, lean = self.base(held, planned["segments"]["place_descend"]["waypoints"][-1])
+                np.testing.assert_allclose(
+                    bottom, [*target, table_z + height + CONFIG["place_release_height_mm"] / 1000], atol=0.004)
+                self.assertLess(lean, 1)
+                # Out backwards at the same height first, then up.
+                points = [chain().fk(q)[:3, 3] for q in planned["segments"]["place_lift"]["waypoints"]]
+                self.assertAlmostEqual(points[1][2], points[0][2], delta=0.004)
+                self.assertGreater(points[-1][2], points[0][2] + 0.08)
+
+    def test_place_after_a_slanted_grasp_still_stands_upright(self):
+        # What a hand slanting 20 deg down holds: the object's axis leans in the tool frame.
+        held = self.pick()["held"]
+        lean = math.radians(20)
+        turn = np.array([[math.cos(lean), 0, -math.sin(lean)], [0, 1, 0], [math.sin(lean), 0, math.cos(lean)]])
+        if (turn @ (held["top"] - held["bottom"]))[2] < 0:
+            turn = turn.T
+        held = dict(held, bottom=turn @ held["bottom"], top=turn @ held["top"])
+        planned = self.place(held)
+        q = planned["segments"]["place_descend"]["waypoints"][-1]
+        bottom, left = self.base(held, q)
+        self.assertLess(left, 1)
+        self.assertAlmostEqual(math.degrees(math.asin(abs(chain().fk(q)[2, 2]))), 20, delta=1)
+        np.testing.assert_allclose(bottom[:2], SIDE_PLACE, atol=0.004)
+
+    def test_depth_read_through_the_held_object_is_no_obstacle(self):
+        # On 2026-12-24 a clear bottle in the hand returned a patch 34 to 50 mm away from its side,
+        # beyond the margin kept around the arm. The line of sight slopes, so that is farther along it.
+        held = self.pick()["held"]
+        camera, pose = camera_pose(), chain().fk(side_ready())
+        bottom, top = (pose[:3, :3] @ held[end] + pose[:3, 3] for end in ("bottom", "top"))
+        near = top + (bottom - top) * 0.2
+        away = (near - camera[:3, 3]) / np.linalg.norm(near - camera[:3, 3])
+
+        def photographed(behind):
+            seen = observation(boxes=(), table_z=SIDE_TABLE_Z)
+            depth = np.frombuffer(zlib.decompress(seen["depth_zlib"]), "<u2").reshape(HEIGHT, WIDTH).copy()
+            point = near + away * (held["radius"] + behind)
+            u, v = [round((value + 1) * size / 2) for value, size in zip(normalized(camera, point), (WIDTH, HEIGHT))]
+            depth[v - 6:v + 7, u - 6:u + 7] = round((camera[:3, :3].T @ (point - camera[:3, 3]))[2] * 1000)
+            return dict(seen, depth_zlib=zlib.compress(depth.tobytes())), point
+
+        seen, point = photographed(0.065)
+        with mock.patch("pick_place.transfer.check_arm_clear", wraps=check_arm_clear) as checked:
+            plan_place(seen, dict(CONFIG, grasp_mode="side"), chain(), LIMITS, side_ready(), side_ready(),
+                       GripperCurve(), held=held, **self.HAND,
+                       selected=[normalized(camera, [*SIDE_PLACE, SIDE_TABLE_Z])])
+        self.assertTrue(checked.called)
+        for call in checked.call_args_list:
+            avoided, _ = call.args[2]
+            self.assertGreater(np.linalg.norm(avoided - point, axis=1).min(), 0.03)
+        # Farther back, beside the line of sight, or in front of the object it is a real thing.
+        aside = np.cross(away, top - bottom) / np.linalg.norm(np.cross(away, top - bottom))
+        others = [near + away * (held["radius"] + 0.150), point + aside * 0.075, near - away * 0.120]
+        found = ghosts_behind(np.array([point, *others]), camera[:3, 3], (bottom, top, held["radius"]))
+        self.assertEqual(found.tolist(), [True, False, False, False])
+
+    def test_place_is_rejected_where_the_object_does_not_fit(self):
+        held = self.pick()["held"]
+        cup = {"centre": SIDE_PLACE, "size": (0.04, 0.04, 0.09), "yaw": 0.0}
+        with self.assertRaisesRegex(TransferRejected, "without a level top large enough"):
+            self.place(held, boxes=(cup,), height=0.09, config=dict(CONFIG, approach_height_mm=120.0))
+        with self.assertRaisesRegex(TransferRejected, "occupied"):
+            self.place(held, (SIDE_PLACE[0], SIDE_PLACE[1] - 0.045), boxes=(cup,))
+        with self.assertRaisesRegex(TransferRejected, "cannot put the held object down"):
+            self.place(held, (0.80, 0.10))
+
+    def test_top_grasp_cannot_be_carried(self):
+        with self.assertRaisesRegex(TransferRejected, "grasp_mode=side"):
+            plan(observation(), CONFIG, chain(), LIMITS, ready(), ready(), GripperCurve(), carry_q=ready(),
+                 selected=[normalized(camera_pose(), [*BOX["centre"], TABLE_Z + 0.06])])
+
+
+class CarryPluginTests(unittest.TestCase):
+    """The card between a pick and its place."""
+
+    def setUp(self):
+        self.device = FakeDevice(stop_width_mm=66.0, holding=(BOTTLE["centre"], SIDE_TABLE_Z + 0.15))
+        self.done, self.completions = threading.Event(), []
+
+        def notify(action_id, status, result, tool):
+            self.completions.append((status, result))
+            self.done.set()
+
+        self.inputs = FakeInputs(self.photo((BOTTLE,)))
+        self.plugin = as_runtime(PickPlacePlugin(self.device, {"side": "right"}, notify, inputs=self.inputs))
+        self.ready_text = ",".join(f"{math.degrees(v):.3f}" for v in side_ready())
+        self.assertTrue(self.plugin.dispatch("config", {"ready_joints_deg": self.ready_text})["ok"])
+        camera = camera_pose()
+        self.start = dict(zip(("start_point_x", "start_point_y"),
+                              normalized(camera, [*BOTTLE["centre"], SIDE_TABLE_Z + 0.15])))
+        self.target = dict(zip(("target_point_x", "target_point_y"), normalized(camera, [*SIDE_PLACE, SIDE_TABLE_Z])))
+
+    def photo(self, boxes):
+        depth = render(camera_pose(), boxes, SIDE_TABLE_Z)
+        return {"jpeg": b"\xff\xd8jpeg", "depth_zlib": zlib.compress(depth.tobytes()),
+                "captured_at": time.time(), "depth_captured_at": time.time(), "rgb_stamp_ns": 1,
+                "rgb_header_stamp_ns": 1, "depth_stamp_ns": 1, "frame_id": "camera_color_optical_frame",
+                "width": WIDTH, "height": HEIGHT,
+                "intrinsics": {"K": K.ravel().tolist(), "model": "pinhole", "D": [0.0] * 5},
+                "depth_scale_m": 0.001, "objects": [], "objects_timestamp": time.time(),
+                "synchronization": {"mode": "stationary_window"}, "input_identity": FakeInputs(None).identity()}
+
+    def act(self, action, **args):
+        reply = self.plugin.dispatch(action, dict(args, confirm_motion=True))
+        self.assertEqual(reply["state"], "running", reply)
+        self.assertTrue(self.done.wait(60), "no ACP completion")
+        self.done.clear()
+        return self.completions[-1]
+
+    def picked(self):
+        self.act("observe")
+        status, result = self.act("pick", **self.start)
+        self.assertEqual(status, "completed", result)
+        return result
+
+    def test_carry_to_another_table(self):
+        result = self.picked()
+        self.assertTrue(result["ok"] and result["holding"] and result["holding_object_possible"])
+        self.assertFalse(result["release_completed"] or result["recovery_required"])
+        self.assertNotIn("transfer_completed", result)
+        # The arm is handed back, so the base may move; the fingers keep their grip.
+        self.assertIsNone(self.device.claimed)
+        self.assertLess(self.device.gripper_position, CLOSED_POSITION - 0.1)
+        self.assertTrue(self.plugin.dispatch("info", {})["holding"]["still_held"])
+        self.assertEqual(self.plugin.dispatch("place", dict(self.target, confirm_motion=True))["code"],
+                         "OBSERVATION_REQUIRED")
+
+        self.device.odom = {"frame_id": "odom", "x": 3.0, "y": 1.0, "yaw": 1.5}
+        self.device.lift_position = 0.55
+        self.inputs.photo = self.photo(())
+        self.device.calls.clear()
+        self.plugin.dispatch("config", {"observation_joints_deg": self.ready_text})
+        self.act("observe")
+        self.assertNotIn("arm", [call[0] for call in self.device.calls], "observe moved the held object")
+        status, result = self.act("place", **self.target)
+        self.assertEqual(status, "completed", result)
+        self.assertTrue(result["place_completed"] and result["release_completed"])
+        self.assertFalse(result["holding"] or result["holding_object_possible"] or result["recovery_required"])
+        self.assertIsNone(self.plugin.dispatch("info", {})["holding"])
+        self.act("observe")
+        self.assertEqual(self.plugin.dispatch("place", dict(self.target, confirm_motion=True))["code"], "NOT_HOLDING")
+
+    def test_nothing_else_is_grasped_while_holding(self):
+        self.picked()
+        self.act("observe")
+        grips = [call for call in self.device.calls if call[0] == "gripper"]
+        for action, args in (("pick", self.start), ("grab_to", {**self.start, **self.target}),
+                             ("grab_by", {**self.start, "delta_x": 10, "delta_y": 0})):
+            reply = self.plugin.dispatch(action, dict(args, confirm_motion=True))
+            self.assertEqual(reply["code"], "HOLDING_OBJECT", action)
+        self.assertEqual(grips, [call for call in self.device.calls if call[0] == "gripper"])
+        # Opened by hand or by the gripper card: free to grasp again.
+        self.device.gripper_position = 0.0
+        self.assertEqual(self.act("pick", **self.start)[0], "completed")
+
+    def test_object_lost_on_the_way_stops_the_place_before_the_arm_moves(self):
+        self.picked()
+        self.device.gripper_position = self.plugin._held["grasp"]["commanded_position"]
+        self.assertFalse(self.plugin.dispatch("info", {})["holding"]["still_held"])
+        self.act("observe")
+        self.device.calls.clear()
+        status, result = self.act("place", **self.target)
+        self.assertEqual((status, result["code"]), ("error", "OBJECT_LOST"))
+        self.assertFalse(result["holding"])
+        self.assertNotIn(("claim", "right"), self.device.calls)
+
+    def test_missing_gripper_feedback_neither_places_nor_forgets_the_object(self):
+        self.picked()
+        self.act("observe")
+        self.device.feedback_lost_after = 0
+        status, result = self.act("place", **self.target)
+        self.assertEqual((status, result["code"]), ("error", "REJECTED"))
+        self.assertTrue(result["holding"])
+        self.assertEqual(self.plugin.dispatch("pick", dict(self.start, confirm_motion=True))["code"], "HOLDING_OBJECT")
+
+    def test_rejected_place_keeps_the_object_and_the_photograph(self):
+        self.picked()
+        self.inputs.photo = self.photo(({"centre": SIDE_PLACE, "size": (0.04, 0.04, 0.09), "yaw": 0.0},))
+        self.act("observe")
+        status, result = self.act("place", **self.target)
+        self.assertEqual((status, result["code"]), ("error", "REJECTED"))
+        self.assertTrue(result["holding"])
+        self.assertFalse(result["recovery_required"] or result["observation_required"])
+
+    def test_dropped_while_drawing_back_is_reported(self):
+        def drop(cancel, moves=[0]):
+            moves[0] += 1
+            if moves[0] == 5:  # drawing back to the ready pose
+                self.device.gripper_position = 0.9
+
+        self.device.trajectory_gate = drop
+        self.act("observe")
+        status, result = self.act("pick", **self.start)
+        self.assertEqual((status, result["code"]), ("error", "OBJECT_LOST"), result)
+        self.assertFalse(result["holding"] or result["recovery_required"])
+
+    def test_missed_pick_is_an_error_whatever_abort_on_missed_grasp_says(self):
+        self.device.stop_position = None
+        self.plugin.dispatch("config", {"abort_on_missed_grasp": False})
+        self.act("observe")
+        status, result = self.act("pick", **self.start)
+        self.assertEqual((status, result["code"]), ("error", "GRASP_NOT_DETECTED"))
+        self.assertFalse(result["holding"])
+
+    def test_cancel_while_drawing_back_keeps_the_object_on_record(self):
+        def gate(cancel, moves=[0]):
+            moves[0] += 1
+            if moves[0] == 5:
+                self.plugin.dispatch("cancel", {})
+
+        self.device.trajectory_gate = gate
+        self.act("observe")
+        status, result = self.act("pick", **self.start)
+        self.assertEqual(status, "cancelled")
+        self.assertTrue(result["holding"] and result["recovery_required"])
+        self.assertIsNone(self.device.claimed)
 
 
 def as_runtime(plugin):

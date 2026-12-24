@@ -3,7 +3,8 @@
 Same MCP/ACP contract as RealMan RM75's card of the same name
 (``realman/rm75_6f_v/pick_place``): ``observe`` saves one stationary RGB-D
 photograph with its VOP object list, ``grab_to`` / ``grab_by`` consume it for
-one transfer, ``cancel`` stops. Panther differences are in README.md.
+one transfer, ``cancel`` stops. ``pick`` and ``place`` are the two halves of a
+transfer, for carrying an object to another table. Panther differences are in README.md.
 """
 
 from __future__ import annotations
@@ -20,14 +21,14 @@ from .geometry import displacement, positions, rotation_degrees
 from .gripper import GripperCurve
 from .inputs import ObservationInputs, ObservationTimeout, new_diagnostics
 from .kinematics import Chain, timed
-from .planning import plan_apart as plan
-from .transfer import (GraspMissed, Transfer, TransferRejected, check_unchanged, joints_from_text,
-                       require_body_state)
+from .planning import plan_apart as plan, plan_place_apart as plan_place
+from .transfer import (GraspMissed, ObjectLost, Transfer, TransferRejected, check_unchanged, joints_from_text,
+                       require_body_state, still_held)
 
 
 STOP_WAIT_S = 15.0
 RESPONSE_WAIT_S = 2.0  # longest a completion waits for the MCP reply that carries its action_id
-MOTION_ACTIONS = ("observe", "grab_to", "grab_by")
+MOTION_ACTIONS = ("observe", "grab_to", "grab_by", "pick", "place")
 # How long observe waits for the head TF to reach the photograph's capture time.
 CAPTURE_TF_WAIT_S = 1.0
 STILL_JOINT_RAD = math.radians(0.2)
@@ -50,6 +51,11 @@ CONFIG_PROPERTIES = {
     "observation_joints_deg": {
         "type": "string", "default": "",
         "description": "观察姿态 8 个关节角（°）。为空时 observe 不移动机械臂，须保证手臂不挡住桌面。",
+    },
+    "carry_joints_deg": {
+        "type": "string", "default": "",
+        "description": "携带姿态 8 个关节角（°）：pick 抓住物体后停在这里，等 place 放下。应让手和物体收在底盘轮廓内。"
+                       "为空时停在预备姿态。",
     },
     "grasp_mode": {
         "type": "string", "enum": ["side", "top"], "default": "side",
@@ -79,7 +85,8 @@ CONFIG_PROPERTIES = {
     },
     "abort_on_missed_grasp": {
         "type": "boolean", "default": True,
-        "description": "按手指停住的位置和受力判断没夹到时，原地张爪后抬起，返回预备姿态并报错，不再搬运。软物体可能被误判，可关闭。",
+        "description": "按手指停住的位置和受力判断没夹到时，原地张爪后抬起，返回预备姿态并报错，不再搬运。软物体可能被误判，可关闭；"
+                       "pick 不受此项影响，没判断到夹住一律报错。",
     },
     "observe_timeout_s": {
         "type": "number", "minimum": 5, "maximum": 60, "default": 20,
@@ -137,7 +144,7 @@ class PickPlacePlugin:
             lambda: device.camera_info("rgb"),
             own_topics=(topics["camera_color"]["topic"], topics["camera_depth"]["topic"]))
         self._config_properties = copy.deepcopy(CONFIG_PROPERTIES)
-        for name in ("ready_joints_deg", "observation_joints_deg", "grasp_mode"):
+        for name in ("ready_joints_deg", "observation_joints_deg", "carry_joints_deg", "grasp_mode"):
             if driver_config.get(name):
                 self._config_properties[name]["default"] = str(driver_config[name])
         self._config = {name: prop["default"] for name, prop in self._config_properties.items()}
@@ -149,6 +156,7 @@ class PickPlacePlugin:
         self._last_result = None
         self._responses = {}  # action_id -> set once the MCP reply carrying it was written
         self._observation = None
+        self._held = None  # what a pick left in the gripper: its plan entry, grasp reading and size
         self._chain_cache = (None, None)
 
     # ── configuration ──────────────────────────────────────────────────────
@@ -213,15 +221,15 @@ class PickPlacePlugin:
                       for name, description in (
                           ("start_point_x", "抓取中心在最新观察照片中的归一化 X 坐标 [-1,1]：左边缘 -1、中心 0、右边缘 +1。可直接使用该照片的 VOP position[0]。"),
                           ("start_point_y", "抓取中心在最新观察照片中的归一化 Y 坐标 [-1,1]：上边缘 -1、中心 0、下边缘 +1。可直接使用该照片的 VOP position[1]。"),
-                          ("target_point_x", "grab_to 放置位置在最新观察照片中的归一化 X 坐标 [-1,1]，与 start_point_x 相同约定。"),
-                          ("target_point_y", "grab_to 放置位置在最新观察照片中的归一化 Y 坐标 [-1,1]，与 start_point_y 相同约定。"))}
+                          ("target_point_x", "grab_to、place 放置位置在最新观察照片中的归一化 X 坐标 [-1,1]，与 start_point_x 相同约定。"),
+                          ("target_point_y", "grab_to、place 放置位置在最新观察照片中的归一化 Y 坐标 [-1,1]，与 start_point_y 相同约定。"))}
         properties.update({
             "delta_x": {"type": "number", "description": "grab_by 沿桌面向照片右方平移的距离（mm），负值向左，0 不左右移动。不是像素。"},
             "delta_y": {"type": "number", "description": "grab_by 沿桌面向照片下方（靠近机器人）平移的距离（mm），负值向照片上方（远离机器人）。不是升降。"},
             "rotation_deg": {"type": "number", "minimum": -180, "maximum": 180, "default": 0,
                              "description": "可选：放置时夹爪绕竖直轴旋转（°），俯视正值顺时针。常规搬运省略。"},
             "confirm_motion": {"type": "boolean", "const": True,
-                               "description": "每次 observe、grab_to、grab_by 请求必须显式为 true，确认执行本次机械臂动作；取消无需此参数。"},
+                               "description": "每次 observe、grab_to、grab_by、pick、place 请求必须显式为 true，确认执行本次机械臂动作；取消无需此参数。"},
         })
         schema = action_schema({
             "observe": (["confirm_motion"], (
@@ -233,7 +241,7 @@ class PickPlacePlugin:
                 "前提：camera_color、camera_depth 已启动并连入本卡片，VOP 订阅同一 RGB 并把物品列表连入本卡片。"
                 "读不到新鲜的升降或底盘里程计时不拍照，返回 code=BODY_STATE_UNAVAILABLE。")),
             "grab_to": (["start_point_x", "start_point_y", "target_point_x", "target_point_y", "rotation_deg", "confirm_motion"], (
-                "指定目标点：把物体放到照片中的指定位置（须是可见的空桌面）。"
+                "指定目标点：把物体放到照片中的指定位置（可见的空桌面，或够大的平整物体顶面）。"
                 "(start_point_x,start_point_y) 为抓取物体中心，(target_point_x,target_point_y) 为放置点，"
                 "均为同一张最新照片的归一化坐标 [-1,1]。放在另一物体旁边时选择旁边空位，不能用参照物中心。"
                 + transfer_guidance)),
@@ -241,6 +249,17 @@ class PickPlacePlugin:
                 "指定距离（mm）：把物体沿照片方向在桌面上平移。delta_x 向右为正，delta_y 向照片下方（靠近机器人）为正；"
                 "两项都要填写，1 cm=10 mm；两项都为 0 时须给出非零 rotation_deg。"
                 + transfer_guidance)),
+            "pick": (["start_point_x", "start_point_y", "confirm_motion"], (
+                "只抓不放：抓起物体，收到携带姿态并一直夹着，用于带到另一张桌子。同一张桌子上移动用 grab_to 或 grab_by。"
+                "(start_point_x,start_point_y) 为物体中心，取自最近一次 observe 的照片，每张照片只用一次；仅支持 grasp_mode=side。"
+                "completed 且 holding=true 表示已夹住，此后可以移动底盘；到新位置后先 observe，再用 place 放下。"
+                "拿着期间不要用其他卡片动这只手臂或夹爪。code=GRASP_NOT_DETECTED 表示没夹到，已张爪返回；"
+                "code=OBJECT_LOST 表示收回途中掉落。")),
+            "place": (["target_point_x", "target_point_y", "confirm_motion"], (
+                "只放不抓：把 pick 拿着的物体放到最新照片中的目标点（桌面空处，或够大的平整物体顶面），再退出并回到预备姿态。"
+                "必须先在当前位置重新 observe；拿着物体时 observe 不移动手臂。"
+                "code=NOT_HOLDING 表示没有 pick 留下的物体；code=OBJECT_LOST 表示途中掉了，手臂不动；"
+                "code=REJECTED 表示目标点放不下或够不到，物体仍夹着，可换目标点或挪动底盘后重新 observe 再试。")),
             "cancel": ([], "中止当前动作，无需 confirm_motion。停止后不继续抓放或返回，不自动松爪；"
                            "等待 ACP 终态并检查 holding_object_possible、recovery_required，先安全处理再开始新任务。"),
         }, properties)
@@ -253,7 +272,7 @@ class PickPlacePlugin:
         schema["x-resource"] = ["arm_r", "hand_r"] if self._side == "right" else ["arm_l", "hand_l"]
         definition = tool(self.PREFIX, "actuator", (
             f"用头部 RGB-D 相机观察桌面，用{hand}臂抓取并搬运一个物体（默认手指水平从侧面抓，grasp_mode=top 时从正上方抓）。先 observe 获取物品列表；"
-            "放到照片中的位置用 grab_to，沿照片方向移动指定毫米用 grab_by。位置用中心归一化坐标 [-1,1]，"
+            "放到照片中的位置用 grab_to，沿照片方向移动指定毫米用 grab_by；要带到别处时用 pick 抓住、到位后重新 observe 再用 place 放下。位置用中心归一化坐标 [-1,1]，"
             "可直接使用返回的 VOP position。每次运动传 confirm_motion=true，收到 action_id 后等待 ACP 终态。"
             "物体大小和夹爪朝向由深度测得；够不到、放置处被占或底盘/升降移动过时在运动前拒绝。"
             "失败时检查 holding_object_possible、recovery_required，持物待处理时不要从头重复。"),
@@ -332,6 +351,9 @@ class PickPlacePlugin:
                                    "No usable photograph is available; each photograph permits only one transfer."}
             if self._active is not None:
                 return {"state": "error", "message": "Another vision_pick_and_drop action is active"}
+            refusal = self._holding_refusal(action)
+            if refusal is not None:
+                return refusal
             if action != "observe" and not self._config["ready_joints_deg"].strip():
                 return {"state": "error", "code": "CONFIG_REQUIRED",
                         "message": "Configure ready_joints_deg (a raised pose where the gripper can open clear of the base) first"}
@@ -340,8 +362,13 @@ class PickPlacePlugin:
                           "action_id": f"{self.PREFIX}_{action}_{uuid4().hex}", "action": action,
                           "tool": args.get("_tool_name", self.PREFIX), "motion_sent": False}
                 if action != "observe":
-                    active["rotation_deg"] = rotation_degrees(args)
-                    if action == "grab_by":
+                    if action in ("grab_to", "grab_by"):
+                        active["rotation_deg"] = rotation_degrees(args)
+                    if action == "pick":
+                        active["positions"] = positions(args, ("start_point_x", "start_point_y"))
+                    elif action == "place":
+                        active["positions"] = positions(args, ("target_point_x", "target_point_y"))
+                    elif action == "grab_by":
                         active["positions"] = positions(args, ("start_point_x", "start_point_y"))
                         active["displacement_mm"] = displacement(args, active["rotation_deg"])
                     else:
@@ -358,6 +385,30 @@ class PickPlacePlugin:
                 self._responses.pop(active["action_id"], None)
                 return {"state": "error", "message": str(exc)}
         return {"state": "running", "action_id": ActionId(active["action_id"])}
+
+    def _holding_refusal(self, action):
+        """Why ``action`` does not fit what the gripper holds, or None."""
+        if action == "place":
+            return None if self._held is not None else {
+                "state": "error", "code": "NOT_HOLDING",
+                "message": "Nothing is held from an earlier pick; use pick first, or grab_to for a transfer"}
+        if action == "observe" or self._held is None:
+            return None
+        # A gripper opened by hand or by another card no longer holds the object.
+        if still_held(self.device, self._side, self._held["grasp"]) is False:
+            self._held = None
+            return None
+        return {"state": "error", "code": "HOLDING_OBJECT", "holding": self._holding(),
+                "message": "The gripper still holds the object of an earlier pick (or its feedback is missing); "
+                           "place it first"}
+
+    def _holding(self):
+        """What is held, for replies: size, since when, and whether the fingers still feel it."""
+        held = self._held
+        if held is None:
+            return None
+        return {**held["object"], "picked_at": held["picked_at"],
+                "still_held": still_held(self.device, self._side, held["grasp"], samples=1)}
 
     def response_sent(self, action_id):
         """MCP response hook: the caller now knows action_id, so its completion may be posted."""
@@ -439,17 +490,27 @@ class PickPlacePlugin:
         config = active["config"]
         observation = active["observation"]
         claim = transfer = None
-        observe_after = config["observe_after_transfer"]
+        action = active["action"]
+        moving = action in ("grab_to", "grab_by")
+        observe_after = moving and config["observe_after_transfer"]
         try:
             active["stage"] = "checking"
             check_unchanged(observation, self._lift(), self.device.odom_pose())
             chain = self._chain()
             limits = self.device.arm_limits(self._side)
             ready = joints_from_text(config["ready_joints_deg"], self._joints)
-            planned = plan(observation, config, chain, limits, self._arm_vector(), ready, self._curve,
-                           selected=active["positions"], displacement_mm=active.get("displacement_mm"),
-                           rotation_deg=active["rotation_deg"], side=self._side, fingers_m=self._fingers_m,
-                           finger_length_m=self._finger_length_m)
+            held = self._held
+            hand = {"side": self._side, "fingers_m": self._fingers_m, "finger_length_m": self._finger_length_m}
+            arguments = (observation, config, chain, limits, self._arm_vector(), ready, self._curve)
+            if action == "place":
+                self._require_held(held)
+                planned = plan_place(*arguments, selected=active["positions"], held=held["plan"], **hand)
+            elif action == "pick":
+                carry = joints_from_text(config["carry_joints_deg"].strip() or config["ready_joints_deg"], self._joints)
+                planned = plan(*arguments, selected=active["positions"], carry_q=carry, **hand)
+            else:
+                planned = plan(*arguments, selected=active["positions"], rotation_deg=active["rotation_deg"],
+                               displacement_mm=active.get("displacement_mm"), **hand)
             claim = self.device.claim_arm(self._side, self.PREFIX)
             # Planning and the controller switch take time: the plan is in the photograph's body
             # frame, so check again that the base and lift have not moved since.
@@ -465,10 +526,12 @@ class PickPlacePlugin:
                 active["stage"] = name
 
             transfer = Transfer(self.device, claim, self._side, planned, active["cancel"], stage, config)
-            result = transfer.run()
-            result.update(observation_id=observation["result"]["observation_id"], return_completed=True,
-                          observe_after_transfer=observe_after, recovery_required=False,
-                          observation={"skipped": True, "reason": "disabled"})
+            result = (transfer.run() if moving else transfer.run_pick() if action == "pick"
+                      else transfer.run_place(held["grasp"]))
+            result.update(observation_id=observation["result"]["observation_id"], recovery_required=False)
+            if moving:
+                result.update(return_completed=True, observe_after_transfer=observe_after,
+                              observation={"skipped": True, "reason": "disabled"})
             if observe_after:
                 active["stage"] = "observing"
                 result["observation"] = self._observe(active, claim)
@@ -482,24 +545,54 @@ class PickPlacePlugin:
             result["stage"] = active.get("stage", "checking")
             if not active["motion_sent"]:
                 result["observation_unchanged"] = True
-            result.update(transfer_completed=bool(transfer and transfer.release_completed
-                                                  and transfer.current_stage in ("returning", "stow_close")),
-                          return_completed=bool(transfer and transfer.current_stage == "stow_close"),
-                          observe_after_transfer=observe_after,
-                          recovery_required=bool(progress.get("holding_object_possible")))
+            result["recovery_required"] = bool(progress.get("holding_object_possible"))
+            if moving:
+                result.update(transfer_completed=bool(transfer and transfer.release_completed
+                                                      and transfer.current_stage in ("returning", "stow_close")),
+                              return_completed=bool(transfer and transfer.current_stage == "stow_close"),
+                              observe_after_transfer=observe_after)
             if result["recovery_required"]:
                 result["recovery_message"] = ("动作已停止，夹爪中可能仍有物体。请人工确认并安全处理，"
                                               "勿直接重新观察或从头重复搬运。")
         finally:
             restore_error = self._release(claim)
+        if not moving:
+            self._note_held(action, transfer)
+            result["holding"] = self._held is not None
         if claim is not None:
             status = self._restored(status, result, restore_error)
         return self._finish(active, status, result)
 
+    def _require_held(self, held):
+        """Refuse a place, with the arm still, unless the fingers feel the object now."""
+        feels = still_held(self.device, self._side, held["grasp"])
+        if feels is None:
+            raise TransferRejected("No fresh gripper feedback; whether the object is still held is unknown")
+        if not feels:
+            with self._config_lock:
+                self._held = None
+            raise ObjectLost("The object picked earlier is no longer between the fingers; the arm did not move")
+
+    def _note_held(self, action, transfer):
+        """Remember what a pick left in the gripper, also one interrupted after the grasp was felt."""
+        if transfer is None:
+            return
+        with self._config_lock:
+            if action == "place":
+                if not transfer.holding_object_possible:
+                    self._held = None
+            elif transfer.holding_object_possible and transfer.grasp and transfer.grasp["detected"]:
+                measured = transfer.measured()
+                self._held = {"plan": transfer.plan["held"], "grasp": transfer.grasp, "picked_at": time.time(),
+                              "object": {name: measured[name] for name in (
+                                  "object_width_mm", "object_length_mm", "object_height_mm")}}
+
     def _run_observe(self, active):
         claim = None
+        # A held object is not carried off to another pose for a photograph.
+        active["pose"] = "" if self._held is not None else active["config"]["observation_joints_deg"].strip()
         try:
-            if active["config"]["observation_joints_deg"].strip():
+            if active["pose"]:
                 claim = self.device.claim_arm(self._side, self.PREFIX)
             result = self._observe(active, claim)
             status = "completed"
@@ -548,8 +641,9 @@ class PickPlacePlugin:
         cancel = active["cancel"]
         observation_id = f"{self.PREFIX}_observe_{uuid4().hex}"
         require_body_state(self._lift(), self.device.odom_pose())  # fail before moving the arm
-        if config["observation_joints_deg"].strip():
-            target = joints_from_text(config["observation_joints_deg"], self._joints)
+        pose = active.get("pose", config["observation_joints_deg"].strip())
+        if pose:
+            target = joints_from_text(pose, self._joints)
             times = timed([target], self._arm_vector(), max_joint_speed=math.radians(config["joint_speed_deg_s"]))
             with self._config_lock:
                 if cancel.is_set():
@@ -660,6 +754,7 @@ class PickPlacePlugin:
                         "topic_in": self._inputs.topics(), "inputs": self._inputs.info(),
                         "ready_pose_configured": bool(self._config["ready_joints_deg"].strip()),
                         "observation_required": self._observation is None,
+                        "holding": self._holding(),
                         "last_result": copy.deepcopy(self._last_result),
                         "observation": copy.deepcopy(self._observation["result"] if self._observation else None)}
         if action in MOTION_ACTIONS:
