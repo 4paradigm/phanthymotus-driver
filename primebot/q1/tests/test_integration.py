@@ -3,7 +3,6 @@ import ast
 from functools import partial
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 Q1 = Path(__file__).resolve().parents[1]
@@ -19,8 +18,11 @@ class IntegratedEntryContract(unittest.TestCase):
                  "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
         # Cards whose attributes are read need named objects instead of strings.
-        scope['MicCard'].from_ros = Mock(
-            return_value=type('MicCard', (), {'pulse_server': 'tcp:test-mic', 'source': None})())
+        mic = type("MicCard", (), {})()
+        mic.pulse_server = "tcp:test-mic"
+        mic.source = None
+        mic.topic_out = [{"topic": "/test_q1/mic/audio"}]
+        scope["MicCard"].from_ros = Mock(return_value=mic)
         scope['LocoStateCard'] = Mock(
             return_value=type('LocoStateCard', (), {'samples': 'samples'})())
         scope['ImuCard'] = Mock(
@@ -49,6 +51,7 @@ class IntegratedEntryContract(unittest.TestCase):
         constructors["NativeTtsCard"].assert_called_once_with(link, speaker=output, volume=output.volume)
         speaker = constructors["SpeakerCard"].call_args
         self.assertIs(speaker.args[1], link)
+        self.assertEqual(speaker.kwargs["mic_topic"], "/test_q1/mic/audio")
         self.assertIs(speaker.kwargs["mic_server"], constructors["MicCard"].from_ros.return_value.pulse_server)
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):

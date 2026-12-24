@@ -608,10 +608,12 @@ firmware and has no PCM output. The speaker receives ROS 2
 `audio_msgs/msg/AudioChunk` messages and
 converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback.
 
-- `start` subscribes to the canvas-provided `input_topic`. The driver automatically
-  uses low-latency live playback for `/remote_control/mic` and paced playback for
-  files or synthesized speech. `stop` unsubscribes, discards queued audio and
-  closes the playback connection.
+The card has no instance settings. Connect the source and run the canvas.
+The playback endpoint must be reachable at startup (see below).
+Only `get_volume` and `set_volume` are manual controls.
+
+- `start` subscribes to the canvas-provided `input_topic`. `stop` unsubscribes,
+  discards queued audio and closes the playback connection.
 - `get_volume` reads the output volume (the highest channel on Pulse).
   `set_volume` takes an integer from 0 to 100 and checks the readback.
   Pulse must report the requested percentage on every channel. As on `tts`,
@@ -620,10 +622,8 @@ converts 16 kHz mono S16LE PCM to the 48 kHz mono S16LE format used for playback
 - `info` reports the input topic, playback mode, sample counts, dropped samples,
   playback errors and the negotiated Pulse buffer duration.
 
-The card is pull-and-use. It has no instance configuration form and does not
-expose an `interrupt` action. Native `tts` playback still pauses PCM internally
-while a sentence owns the speaker, then resumes on fresh input after the
-sentence ends.
+The speaker has no `interrupt` action or barge-in hook. A barge-in event alone
+does not flush queued PCM.
 
 Native `tts.speak` takes priority over PCM. Before sending a sentence to the
 firmware, the driver interrupts TCP playback and discards queued audio. It
@@ -640,10 +640,13 @@ of 20 ms each (four seconds) plus an end marker. The DDS subscription accepts
 201 pending messages in this mode. Send PCM at playback speed. One message
 can contain multiple blocks, and BEST_EFFORT delivery can lose messages
 before the driver sees them. The sample counters cover received PCM only.
-Speaker plays all sources at their original pace by default, regardless of
-the topic name. Microphones work without configuration. `/remote_control/mic`
-uses live scheduling automatically. Files and synthesized speech use paced
-playback automatically, so no card setting is required.
+
+The onboard `mic` card's output and `/remote_control/mic` use low-latency
+live playback automatically. All other topics use paced playback, suitable for
+files and synthesized speech. For renamed external microphones, replace
+`speaker.live_topics` in `config.yaml` with the full topic names, for example
+`["/relay/mic"]`. An empty list keeps only the onboard microphone live.
+Matching is exact. Check `info.live` after starting the card.
 
 For live input, DDS and the playback queue each
 hold up to twelve 32 ms blocks so two browser bursts can briefly overlap.
@@ -659,7 +662,8 @@ The live writer can shorten a pause when speech is waiting. It keeps two
 blocks in reserve and estimates when the next browser packet is due to avoid
 creating a gap inside a word. It can also trim quiet blocks more than 64 ms
 behind schedule. Both policies only skip full blocks with a peak at or
-below 120 in signed 16-bit PCM.
+below 120 in signed 16-bit PCM (about -49 dBFS). This heuristic can also
+trim very quiet speech.
 
 After an overflow, the writer drains the four extra slots. While at least
 eight blocks remain, each new block replaces the quietest of the oldest

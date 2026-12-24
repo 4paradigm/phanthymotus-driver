@@ -92,5 +92,5 @@ class RobotVolume:
             if level is not None and (max(values) > 65536 or any(v != level for v in levels)):
                 raise SpeakerError(f"Q1 volume readback did not match the requested {level}. Channel values: {levels}")
             return min(100, max(levels))
-        except (KeyError, ValueError, StopIteration, TypeError) as exc:
+        except (ValueError, TypeError) as exc:
             raise SpeakerError(f"Q1 could not read the speaker volume from sink {self.pulse_sink}") from exc

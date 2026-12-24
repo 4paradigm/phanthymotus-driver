@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from acp import PipeAction
 from common.vendor_runtime import action_schema, tool
-from volume_rpc import VOLUME_REQUEST_TIMEOUT_S, failure, volume_payload
+from volume_rpc import failure, volume_payload
 
 SERVICES = {"speak": "PlayTts", "get_volume": "GetVolume", "set_volume": "SetVolume",
             "interrupt": "StopTtsTraceId"}

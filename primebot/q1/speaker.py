@@ -31,7 +31,7 @@ LIVE_RESERVE_BLOCKS = 2  # Keep 64 ms against jitter when shortening pauses.
 LIVE_QUIET_PEAK = 120  # Conservative pause threshold, about -49 dBFS in S16LE.
 MAX_STAMP_AGE_NS = 10_000_000_000
 AUDIO_INPUT = {"format": FORMAT, "message_type": "audio_msgs/msg/AudioChunk"}
-LIVE_MIC_TOPIC = "/remote_control/mic"
+DEFAULT_LIVE_TOPICS = ("/remote_control/mic",)
 
 
 class Resample:
@@ -394,8 +394,17 @@ class Stream:
 class SpeakerCard:
     PREFIX = "speaker"
 
-    def __init__(self, ros, link, config, *, mic_server=""):
+    def __init__(self, ros, link, config, *, mic_server="", mic_topic=None):
         self.ros = ros
+        topics = config.get("live_topics", DEFAULT_LIVE_TOPICS)
+        if isinstance(topics, str):
+            topics = [topics]
+        if not isinstance(topics, (list, tuple)) or not all(isinstance(t, str) and t.startswith("/") for t in topics):
+            logging.warning("Invalid speaker.live_topics. Using the default microphone topics.")
+            topics = DEFAULT_LIVE_TOPICS
+        self.live_topics = set(topics)
+        if mic_topic:
+            self.live_topics.add(mic_topic)
         self.configured_host = (os.environ.get("Q1_SPEAKER_HOST") or config.get("host") or "").strip()
         self.port = int(config.get("port", 6001))
         self.timeout = float(config.get("timeout_s", 2))
@@ -487,8 +496,8 @@ class SpeakerCard:
         try:
             output = socket.create_connection(target, min(self.timeout, 2.0), source_address=source_address)
         except OSError as exc:
-            raise OSError(f"Q1 {target[0]}:{target[1]} connection failed: {str(exc) or type(exc).__name__}."
-                          "Check the network and the preconfigured module-simple-protocol-tcp listener on the board") from exc
+            raise OSError(f"Q1 speaker connection to {target[0]}:{target[1]} failed: {str(exc) or type(exc).__name__}. "
+                          "Check the network and the board's module-simple-protocol-tcp listener.") from exc
         # The startup deadline must not shorten subsequent audio writes.
         output.settimeout(self.timeout)
         return output
@@ -506,7 +515,7 @@ class SpeakerCard:
             validate_full_topic_name(topic)
         except InvalidTopicNameException as exc:
             raise SpeakerError("Invalid PCM-16k input topic") from exc
-        live = topic == LIVE_MIC_TOPIC
+        live = topic in self.live_topics
         with self.lock:
             if self.speech_traces:
                 raise SpeakerError("Q1 is playing speech. Start the speaker after speech playback ends")
@@ -580,7 +589,14 @@ class SpeakerCard:
         if action in ("set_volume", "get_volume"):
             result = self.volume.call(action, args)
             if result["ret"]:
-                return {**result, "state": "error"}
+                # The shared firmware link can return localized diagnostics.
+                message = result.get("message")
+                if not isinstance(message, str) or not message or not message.isascii():
+                    code = result.get("error") or "volume_error"
+                    message = f"Q1 volume request failed ({code})."
+                    if result.get("execution_uncertain"):
+                        message += " Read the current volume before retrying."
+                return {**result, "state": "error", "message": message}
             return {**result, "state": "ready"}
         try:
             if action == "start":

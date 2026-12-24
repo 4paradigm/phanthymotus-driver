@@ -24,7 +24,7 @@ from common.vendor_runtime import DualDomainROS2
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pulse_playback import PulsePlayback
 from speaker import (BLOCK_BYTES, FILE_MAX_BLOCKS, INPUT_BYTES_PER_SECOND, LIVE_BLOCK_S, LIVE_MAX_BLOCKS,
-                     LIVE_PULSE_PREROLL_S, LIVE_MIC_TOPIC, LiveQueue, Resample, SpeakerCard, Stream)
+                     LIVE_PULSE_PREROLL_S, LiveQueue, Resample, SpeakerCard, Stream)
 
 try:
     from aimdk_msgs.msg import CommonState
@@ -365,11 +365,33 @@ class SpeakerTest(unittest.TestCase):
             schema = card.get_tool()["inputSchema"]
             self.assertEqual(schema["x-action-params"]["start"]["params"], ["input_topic"])
             self.assertNotIn("live", schema["properties"])
-            self.assertEqual(card.dispatch("start", {"input_topic": "/another/audio"})["live"], False)
+            self.assertFalse(card.dispatch("start", {"input_topic": "/another/audio", "live": True})["live"])
             qos.QoSProfile.assert_called_with(depth=FILE_MAX_BLOCKS + 1, reliability=qos.ReliabilityPolicy.BEST_EFFORT)
-            self.assertEqual(card.dispatch("start", {"input_topic": LIVE_MIC_TOPIC})["live"], True)
+            self.assertTrue(card.dispatch("start", {"input_topic": "/remote_control/mic", "live": False})["live"])
             qos.QoSProfile.assert_called_with(depth=LIVE_MAX_BLOCKS, reliability=qos.ReliabilityPolicy.BEST_EFFORT)
             self.assertIsInstance(card.stream.blocks, LiveQueue)
+            stream = card.stream
+            card.dispatch("start", {"input_topic": "/remote_control/mic"})
+            self.assertIs(card.stream, stream)
+            self.assertEqual(node.Node.call_count, 2)
+            self.assertIs(node.Node.return_value.create_subscription.call_args.args[3], qos.QoSProfile.return_value)
+            self.assertFalse(card.dispatch("start", {"input_topic": "/remote_control/audio"})["live"])
+
+    def test_live_topics_follow_onboard_mic_and_deployment_without_canvas_settings(self):
+        modules = {name: Mock() for name in ("audio_msgs.msg", "rclpy.node", "rclpy.qos",
+                                            "rclpy.exceptions", "rclpy.validate_full_topic_name")}
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=True), \
+                patch.object(SpeakerCard, "_open_output", return_value=Mock(target_buffer_ms=None)):
+            for topics in (["/relay/mic"], "/relay/mic", []):
+                with self.subTest(topics=topics):
+                    card = SpeakerCard(Mock(), Mock(), {"live_topics": topics}, mic_topic="/other/mic/audio")
+                    try:
+                        for topic, live in (("/other/mic/audio", True), ("/relay/mic", bool(topics)),
+                                            ("/relay", False), ("/remote_control/mic", False)):
+                            self.assertEqual(card.dispatch("start", {"input_topic": topic})["live"], live)
+                    finally:
+                        card.stop()
+
     def test_speaker_has_no_instance_config_or_interrupt_action(self):
         card = SpeakerCard(Mock(), Mock(), {})
         definition = card.get_tool()
@@ -379,6 +401,11 @@ class SpeakerTest(unittest.TestCase):
         self.assertNotIn("config", actions)
         self.assertNotIn("interrupt", actions)
         self.assertEqual(actions, {"start", "stop", "info", "get_volume", "set_volume"})
+        self.assertEqual(set(definition["inputSchema"]["x-action-params"]), actions)
+        self.assertTrue(json.dumps(definition, ensure_ascii=False).isascii())
+        self.assertIsNone(card.dispatch("interrupt", {}))
+        self.assertIsNone(card.dispatch("config", {"live": True}))
+
     def test_pulse_playback_and_volume_use_the_same_server(self):
         config = {"pulse_sink": "board", "pulse_server": "tcp:board"}
         for env, server, sink in (
@@ -442,7 +469,9 @@ class SpeakerTest(unittest.TestCase):
         response.response.status.value = 1
         link.request.return_value = TtsSession.result("set_volume", {"volume": 30}, response)
         result = card.dispatch("set_volume", {"volume": 30})
-        self.assertEqual(result, {**link.request.return_value, "state": "error"})
+        self.assertEqual(result, {**link.request.return_value, "state": "error",
+                                  "message": "Q1 volume request failed (volume_not_applied). "
+                                             "Read the current volume before retrying."})
         self.assertEqual(result["error"], "volume_not_applied")
         link.request.return_value = {"state": "unknown", "message": "timeout"}
         self.assertEqual(card.dispatch("set_volume", {"volume": 30}),
@@ -451,7 +480,7 @@ class SpeakerTest(unittest.TestCase):
         link.request.return_value = TtsSession.result("get_volume", {}, response)
         self.assertEqual(card.dispatch("get_volume", {}), {"ret": 0, "volume": 35, "state": "ready"})
         link.request.assert_called_with("tts", ("get_volume", {}), 2.5)
-        for reply in ({"message": "busy"}, {"ret": 0, "volume": True}, {"ret": 0, "volume": 101}):
+        for reply in ({"message": "busy"}, {"ret": 1}, {"ret": 0, "volume": True}, {"ret": 0, "volume": 101}):
             link.request.return_value = reply
             self.assertEqual(card.dispatch("get_volume", {})["state"], "error")
 
@@ -522,6 +551,9 @@ class SpeakerTest(unittest.TestCase):
         self.assertEqual(card.dispatch("info", {})["state"], "paused")
         card.finish_speech("native")
         self.assertEqual(card.dispatch("info", {})["state"], "running")
+        self.assertIs(card.stream, stream)
+        self.assertEqual(card.topic, "/test/pcm")
+
     def test_slow_connection_cannot_block_speech_or_replay_old_pcm(self):
         entered, release, sent = threading.Event(), threading.Event(), threading.Event()
         old, fresh = Mock(), Mock()
@@ -757,7 +789,7 @@ class SpeakerTest(unittest.TestCase):
             card = SpeakerCard(Mock(), Mock(), {"timeout_s": 8})
             card._tcp_endpoint = Mock(return_value=(("10.1.1.100", 6001), ("10.1.1.99", 0)))
             connect.side_effect = ConnectionRefusedError()
-            with self.assertRaisesRegex(OSError, "preconfigured"):
+            with self.assertRaisesRegex(OSError, r"10\.1\.1\.100:6001 failed: ConnectionRefusedError\. Check .*module-simple-protocol-tcp"):
                 card._open_output(True)
 
     @staticmethod

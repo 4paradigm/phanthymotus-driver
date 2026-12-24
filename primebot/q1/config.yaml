@@ -13,6 +13,7 @@ mic:
   pulse_server: ""
   source: alsa_input.platform-aw89403_sound.pro-input-0
 speaker:
+  live_topics: [/remote_control/mic]  # External live inputs. The onboard mic is included automatically.
   pulse_server: ""
   pulse_sink: ""
   host: ""
