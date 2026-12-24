@@ -907,7 +907,12 @@ class WholeBodyServo:
 
     def _loop(self, stop_ev: threading.Event) -> None:
         period = 1.0 / max(10.0, self._expected_hz)
-        while not stop_ev.wait(period):
+        next_t = time.monotonic() + period
+        while not stop_ev.wait(max(0.0, next_t - time.monotonic())):
+            now_t = time.monotonic()
+            next_t += period
+            if next_t < now_t:
+                next_t = now_t + period
             with self._lock:
                 if not self._running or self._paused or self._sink is None:
                     continue
