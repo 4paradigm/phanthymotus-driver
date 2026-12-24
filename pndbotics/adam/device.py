@@ -1130,6 +1130,7 @@ class LocoPlugin:
     """High-level locomotion via the Adam RL gRPC service."""
 
     PREFIX = "loco"
+    LOWCMD_COMPATIBLE_ACTIONS = (*_lifecycle.LIFECYCLE_ACTIONS, "get_state", "list_actions", "stop_move")
 
     def __init__(self, plugin_config: dict, namespace: str, executor,
                  grpc_client, **kwargs):
@@ -1228,7 +1229,7 @@ class LocoPlugin:
             return self._grpc.set_speed(
                 args.get("vx", 0.0), args.get("vy", 0.0), args.get("vyaw", 0.0)
             )
-        if action == "stop_move" or action == "stop":
+        if action == "stop_move":
             return self._grpc.set_speed(0.0, 0.0, 0.0)
         if action == "stand_motion":
             return self._grpc.set_stand_motion(args.get("motion_id", 0))
@@ -1263,6 +1264,7 @@ class RlLocoPlugin:
 
     PREFIX = "loco"
     RL_MOTION_ACTIONS = ("move", "set_height")
+    LOWCMD_COMPATIBLE_ACTIONS = _lifecycle.LIFECYCLE_ACTIONS  # stop sends zero velocity
 
     def __init__(self, plugin_config: dict, namespace: str, executor,
                  grpc_client, read_state=None, **kwargs):
@@ -1445,6 +1447,8 @@ def _ensure_rl_locomotion(grpc_client, read_state=None):
 class _RlActionPlugin:
     """Small, responsibility-focused cards over the RL gRPC contract."""
     PREFIX = ""
+    READ_ACTIONS = ("get_state", "info")
+    LOWCMD_COMPATIBLE_ACTIONS = READ_ACTIONS
 
     def __init__(self, plugin_config: dict, namespace: str, executor, grpc_client, read_state=None, **kwargs):
         self._grpc = grpc_client
@@ -1521,7 +1525,7 @@ class PosturePlugin(_RlActionPlugin):
                     "info": {"params": []}}}}
 
     def dispatch(self, action, args):
-        if action in ("get_state", "info"):
+        if action in self.READ_ACTIONS:
             return self._state()
         if action == "set_mode":
             target = args.get("target_state", "")
@@ -1553,6 +1557,9 @@ class PosturePlugin(_RlActionPlugin):
 
 
 class MotionPlugin(_RlActionPlugin):
+    # start acknowledges readiness, stop only calls SetMotion("STOP").
+    LOWCMD_COMPATIBLE_ACTIONS = (*_RlActionPlugin.READ_ACTIONS, "start", "stop")
+
     def get_tool(self):
         return {"name": "motion", "type": "actuator",
                 "description": "播放机器人端上半身动作文件；适用于挥手、招手等动作，不控制行走轨迹。",
@@ -1575,7 +1582,7 @@ class MotionPlugin(_RlActionPlugin):
         # and a strict project start then rolls the whole project back.
         if action == "start":
             return {"state": "ready"}
-        if action in ("get_state", "info"):
+        if action in self.READ_ACTIONS:
             return self._state()
         if action == "play":
             state = self._ensure_rl_state("MULTI_AGENT")
@@ -1606,7 +1613,7 @@ class TrackingMotionPlugin(_RlActionPlugin):
                     "get_state": {"params": []}, "info": {"params": []}}}}
 
     def dispatch(self, action, args):
-        if action in ("get_state", "info"):
+        if action in self.READ_ACTIONS:
             return self._state()
         if action == "play":
             state = self._ensure_rl_state("MOTION_TRACK")
@@ -1628,7 +1635,7 @@ class ControlModePlugin(_RlActionPlugin):
                     "get_state": {"params": []}, "info": {"params": []}}}}
 
     def dispatch(self, action, args):
-        if action in ("get_state", "info"):
+        if action in self.READ_ACTIONS:
             return self._grpc.get_control_state()
         if action == "set_rl":
             return self._grpc.set_control_mode(1)
@@ -4569,9 +4576,16 @@ class ZedCameraPlugin:
 
                 if rgb_enabled and now >= next_rgb and self._capture_active():
                     try:
-                        camera.retrieve_image(image, sl.VIEW.LEFT, sl.MEM.CPU)
-                        rgb_queue.put_latest(
-                            np.array(image.get_data(), copy=True))
+                        status = camera.retrieve_image(image, sl.VIEW.LEFT, sl.MEM.CPU)
+                        if status != sl.ERROR_CODE.SUCCESS:
+                            raise RuntimeError(f"retrieve_image failed: {status}")
+                        # IMAGE belongs to this grab. Queue it with the pixels
+                        # before the next grab can advance the SDK timestamp.
+                        try:
+                            stamp_ns = camera.get_timestamp(sl.TIME_REFERENCE.IMAGE).get_nanoseconds()
+                        except (AttributeError, RuntimeError):
+                            stamp_ns = 0  # Unstamped, never substitute publication time.
+                        rgb_queue.put_latest((np.array(image.get_data(), copy=True), stamp_ns))
                     except Exception as exc:
                         if self._capture_active():
                             self._set_error(f"RGB capture failed: {exc}")
@@ -4621,7 +4635,7 @@ class ZedCameraPlugin:
         frame_queue = self._frame_queues["rgb"]
         while self._capture_active():
             try:
-                image = frame_queue.get(timeout=0.1)
+                image, stamp_ns = frame_queue.get(timeout=0.1)
             except queue.Empty:
                 continue
             if not self._capture_active():
@@ -4640,6 +4654,8 @@ class ZedCameraPlugin:
                 if not publish_rgb:
                     continue
                 msg = self._CompressedImage()
+                if 0 < stamp_ns < (1 << 31) * 1_000_000_000:  # ROS Time.sec is signed int32.
+                    msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns, 1_000_000_000)
                 msg.format = "jpeg"
                 msg.data = jpeg
                 self._publish_capture_message(
@@ -5452,17 +5468,13 @@ class AdamDeviceBundle:
                 tools.append(plugin.get_tool())
         return tools
 
-    def _motion_conflict(self):
+    def _motion_conflict(self, estop):
         """Read once on reservation, never call gRPC in the LowCmd loop."""
         loco = self._tool_map.get("loco")
         move_pending = getattr(loco, "move_pending", None)
         if move_pending and move_pending():
             return "loco.move is still running"
-        # head_servo requires estop before reservation. Share its conflict
-        # history even if the developer-mode RL endpoint goes offline.
-        estop = self._tool_map.get("estop")
-        if estop is None:
-            return "缺少 estop，无法确认 RL 控制权，请启用 plugins.estop.enabled"
+        # Use the same monitor that head_servo validated before reservation.
         _, _, conflict = estop.read_rl_status()
         return conflict
 
@@ -5473,10 +5485,10 @@ class AdamDeviceBundle:
         action = args.pop("action", tool_name)
         args["_tool_name"] = tool_name
         arm = self._tool_map.get("arm_control")
-        # New RL verbs must take the same gate unless explicitly known to
-        # only query state, acknowledge startup or stop motion.
+        # Only the owning plugin knows which calls can coexist with LowCmd.
+        # New RL actions are gated by default, including undeclared aliases.
         if (arm is not None and isinstance(plugin, (RlLocoPlugin, LocoPlugin, _RlActionPlugin))
-                and action not in ("start", "info", "get_state", "list_actions", "stop", "stop_move")):
+                and action not in plugin.LOWCMD_COMPATIBLE_ACTIONS):
             # Check and attach are ordered by target_lock. The RL lock alone
             # stays held during the RPC, so a competing reservation fails fast.
             with arm.rl_request_lock:

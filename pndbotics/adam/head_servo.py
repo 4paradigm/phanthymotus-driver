@@ -96,6 +96,7 @@ class HeadServoPlugin:
             "description": "Adam Pro 头部跟随。接 Navi 的 head_cmd，首个非零速度接管 31 轴，"
                            "其余 29 轴保持接管姿态，无动态平衡。仅限可靠支撑、静止且现场人员"
                            "手持实体急停时使用，不能与行走或上肢动作并用。"
+                           "配置授权和启动须使用同一实例 ID，驱动无法核实授权来源。"
                            "普通非零跟随的 300 ms 从 Navi 收到检测结果起算，未验证相机采集时间。"
                            "仅限静止目标，画面中有人或目标移动时禁止使用。",
             "topic_in": [{"format": FORMAT, "desc": "wy 俯仰向下为正，wz 偏航向左为正，rad/s"}],
@@ -122,6 +123,7 @@ class HeadServoPlugin:
                 "allow_full_body_hold": {
                     "type": "boolean", "default": False, "scope": "instance",
                     "title": "允许静止状态下接管全身并保持其余 29 轴",
+                    "description": "启动前核对当前卡片和历史共享配置，旧授权可能被画布重放。",
                 },
             }},
         }
@@ -197,12 +199,13 @@ class HeadServoPlugin:
                 return error("请在卡片设置中授权接管 31 轴")
             if self.executor is None or not self.feedback or not self.power:
                 return error("需要 ROS 2、state 和 estop")
+            if self.power.startup_error:
+                return error(self.power.startup_error)
             # A full poll interval must leave time for the PAC read itself.
             hz = self.power.poll_rate_hz
             min_hz = 1000 / MAX_PAC_AGE_MS
-            if not math.isfinite(hz) or hz <= min_hz:
-                value = hz if math.isfinite(hz) else "无效值"
-                return error(f"estop.poll_rate_hz={value} 与 PAC 缓存上限 {MAX_PAC_AGE_MS} ms 不兼容，"
+            if hz <= min_hz:
+                return error(f"estop.poll_rate_hz={hz} 与 PAC 缓存上限 {MAX_PAC_AGE_MS} ms 不兼容，"
                              f"需为大于 {min_hz:g} Hz 的有限值，请恢复默认 2 Hz 后重启驱动")
             try:
                 arm.attach_target_provider(self)
@@ -214,7 +217,7 @@ class HeadServoPlugin:
         # Keep the reservation, but allow stop and revocation during gRPC.
         # A cancelled start must never activate or detach a newer session.
         try:
-            conflict = self.conflict() if self.conflict else ""
+            conflict = self.conflict(self.power) if self.conflict else ""
             failure = f"RESOURCE_BUSY: {conflict}" if conflict else ""
         except Exception as exc:
             failure = f"读取运动状态失败，{exc}"

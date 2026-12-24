@@ -103,6 +103,7 @@ class AdamStatePluginTests(unittest.TestCase):
 
 
 class AdamHeadServoTests(unittest.TestCase):
+    @unittest.skipUnless((DRIVER / "driver.yaml").is_file(), "marketplace manifest is only shipped in source")
     def test_marketplace_matches_default_bundle(self):
         import yaml
 

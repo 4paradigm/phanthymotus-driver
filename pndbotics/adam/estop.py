@@ -115,23 +115,34 @@ class EStopPlugin:
         self._node = None
         self._pub = None
 
+        self.startup_error = ""
+        raw_rate = plugin_config.get("poll_rate_hz", 2.0)
         try:
-            self.poll_rate_hz = float(plugin_config.get("poll_rate_hz", 2.0))
+            self.poll_rate_hz = float(raw_rate)
         except (ValueError, TypeError, OverflowError):
-            self.poll_rate_hz = math.nan
-        if HAS_ROS2 and executor is not None:
+            self.poll_rate_hz = None
+        if (isinstance(raw_rate, bool) or self.poll_rate_hz is None
+                or not math.isfinite(self.poll_rate_hz) or self.poll_rate_hz <= 0):
+            self.startup_error = (f"estop.poll_rate_hz={raw_rate!r} 必须是有限正数，"
+                                  "请恢复默认 2 Hz 后重启驱动")
+        elif HAS_ROS2 and executor is not None:
             try:
-                if not math.isfinite(self.poll_rate_hz):
-                    raise ValueError("estop.poll_rate_hz must be finite")
                 self._node = Node("adam_estop")
                 self._pub = self._node.create_publisher(String, self._topic, QOS)
                 rate = max(0.1, self.poll_rate_hz)
                 self._node.create_timer(1.0 / rate, self._tick)
-                executor.add_node(self._node)
+                if executor.add_node(self._node) is False:
+                    raise RuntimeError("executor rejected adam_estop")
             except Exception as exc:
-                print(f"[estop] ROS2 publisher unavailable: {exc}", flush=True)
-                self._node = None
-                self._pub = None
+                self.startup_error = f"estop ROS 2 初始化失败，{exc}"
+                if self._node is not None:
+                    try:
+                        self._node.destroy_node()
+                    except Exception as cleanup:
+                        self.startup_error += f"，节点清理失败，{cleanup}"
+                self._node = self._pub = None
+        if self.startup_error:
+            print(f"[estop] {self.startup_error}", flush=True)
 
     @property
     def servo_active(self):
@@ -318,6 +329,8 @@ class EStopPlugin:
         }
 
     def start(self):
+        if self.startup_error:
+            return {"state": "error", "error": self.startup_error}
         self._active = True
         return {"state": "running" if self._pub else "unavailable"}
 
@@ -342,6 +355,10 @@ class EStopPlugin:
         if action == "stop":
             return self.stop()
         if action in ("info", "read", "get", CARD):
+            if self.startup_error:
+                return {"state": "error", "error": self.startup_error,
+                        "data": build({"error": self.startup_error}, None),
+                        "topic_out": [{"topic": self._topic, "format": FORMAT}]}
             return {
                 "state": "running" if self._active and self._pub else "unavailable",
                 "data": self._data(refresh=True),

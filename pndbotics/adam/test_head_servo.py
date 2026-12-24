@@ -46,6 +46,7 @@ class HeadTests(unittest.TestCase):
         self.state.servo_feedback.side_effect = lambda: (self.sample, self.stamp)
         self.estop = Mock()
         self.estop.poll_rate_hz = 2.0
+        self.estop.startup_error = ""
         self.estop.cached_status.return_value = self.power
         self.servo = HeadServoPlugin(self.arm, Mock(), self.state, self.estop)
         self.seq = 0
@@ -118,33 +119,70 @@ class HeadTests(unittest.TestCase):
         self.assertEqual("idle", self.servo.dispatch("stop", {})["state"])
         self.assertIsNone(self.arm.target_provider)
 
-    def test_incompatible_pac_poll_rate_rejected_before_reservation(self):
+    def make_power(self, config, node_factory):
+        with patch.multiple("estop", HAS_ROS2=True, Node=node_factory,
+                            String=object, QOS=None, create=True):
+            self.servo.power = device.EStopPlugin(config, "adam", Mock(), None, status_reader=Mock())
+        return self.servo.power
+
+    def assert_power_rejected(self, reason):
         self.servo.dispatch("config", ALLOW)
         self.servo.conflict = Mock(return_value="")
-        for hz in (1, 0.5, 0, -2, float("nan"), float("inf"), -float("inf"), "bad", None):
-            with self.subTest(hz=hz):
-                self.servo.power = device.EStopPlugin({"poll_rate_hz": hz}, "adam", None, None)
-                result = self.servo.dispatch("start", START)
-                self.assertEqual("error", result["state"])
-                self.assertIn("estop.poll_rate_hz", result["error"])
-                self.assertIn("1000 ms", result["error"])
-                self.assertIn("2 Hz", result["error"])
-                self.assertIsNone(self.arm.target_provider)
-                self.assertFalse(self.servo.power.servo_active)
+        result = self.servo.dispatch("start", START)
+        self.assertEqual("error", result["state"])
+        self.assertIn(reason, result["error"])
+        self.assertIsNone(self.arm.target_provider)
+        self.assertFalse(self.servo.power.servo_active)
         self.servo.conflict.assert_not_called()
         self.pub.Write.assert_not_called()
         self.node.create_subscription.assert_not_called()
 
+    def test_incompatible_pac_poll_rate_rejected_before_reservation(self):
+        for hz in (0, -2, float("nan"), float("inf"), -float("inf"), "bad", None, True):
+            with self.subTest(hz=hz), patch("builtins.print") as log:
+                node = Mock()
+                power = self.make_power({"poll_rate_hz": hz}, node)
+                node.assert_not_called()
+                self.assertIn("estop.poll_rate_hz", log.call_args.args[0])
+                self.assertNotIn("ROS", log.call_args.args[0])
+                info = power.dispatch("info", {})
+                self.assertEqual(info["error"], power.start()["error"])
+                self.assertIsNone(info["data"]["emergency_stop"])
+                power._status_reader.assert_not_called()
+                self.assert_power_rejected("estop.poll_rate_hz")
+                self.assertEqual("idle", power.stop()["state"])
+
+    def test_estop_ros_initialization_failure_blocks_reservation(self):
+        for step in ("node", "timer"):
+            with self.subTest(step=step), patch("builtins.print"):
+                factory = Mock()
+                if step == "node":
+                    factory.side_effect = RuntimeError("node failed")
+                else:
+                    factory.return_value.create_timer.side_effect = RuntimeError("timer failed")
+                power = self.make_power({}, factory)
+                if step == "timer":
+                    factory.return_value.destroy_node.assert_called_once()
+                self.assertIsNone(power._pub)
+                self.assertIn("ROS 2", power.dispatch("info", {})["error"])
+                self.assertNotIn("poll_rate_hz", power.start()["error"])
+                self.assert_power_rejected(f"{step} failed")
+                power.close()
+
     def test_pac_poll_rate_uses_timer_config_and_keeps_age_limit(self):
-        for config, hz in (({}, 2.), ({"poll_rate_hz": 1.5}, 1.5)):
+        for config, hz in (({}, 2.), ({"poll_rate_hz": 1.5}, 1.5),
+                           ({"poll_rate_hz": 1}, 1.), ({"poll_rate_hz": .5}, .5)):
+            self.node.create_subscription.reset_mock()
             node = Mock()
-            with patch.multiple("estop", HAS_ROS2=True, Node=Mock(return_value=node),
-                                String=object, QOS=None, create=True):
-                power = device.EStopPlugin(config, "adam", Mock(), None)
+            power = self.make_power(config, Mock(return_value=node))
             node.create_timer.assert_called_once_with(1 / hz, power._tick)
-            self.servo.power = power
-            self.assertEqual(1000, self.start()["pac_limit_ms"])
-            self.assertEqual("idle", self.servo.stop()["state"])
+            self.assertEqual("running", power.start()["state"])
+            if hz <= 1:
+                self.assert_power_rejected("1000 ms")
+            else:
+                self.assertEqual(1000, self.start()["pac_limit_ms"])
+                self.assertEqual("idle", self.servo.stop()["state"])
+            power.close()
         self.pub.Write.assert_not_called()
 
     def test_shared_writer_keeps_all_29_other_joints(self):
@@ -593,6 +631,26 @@ class HeadTests(unittest.TestCase):
         bundle.dispatch("head_servo", dict(ALLOW, action="config"))
         self.assertEqual("error", bundle.dispatch("head_servo", dict(START, action="start"))["state"])
 
+    def test_single_instance_consent_checks_id_but_cannot_identify_replay(self):
+        tool = self.servo.get_tool()
+        self.assertFalse(tool["multiInstance"])
+        field = tool["configSchema"]["properties"]["allow_full_body_hold"]
+        self.assertEqual("instance", field["scope"])
+        self.assertFalse(field["default"])
+        self.start()
+        other = dict(ALLOW, instance_id="adam2")
+        self.assertEqual("error", self.servo.dispatch("config", other)["state"])
+        self.assertEqual("idle", self.servo.stop()["state"])
+        start = dict(START, instance_id="adam2")
+        self.assertEqual("error", self.servo.dispatch("start", start)["state"])
+        # An old shared true replayed with adam2's ID looks like a new config.
+        self.assertEqual("configured", self.servo.dispatch("config", other)["state"])
+        self.assertEqual("error", self.servo.dispatch("start", START)["state"])
+        with patch.dict(sys.modules, self.ros_modules):
+            self.assertEqual("ready", self.servo.dispatch("start", start)["state"])
+        self.assertEqual("idle", self.servo.stop()["state"])
+        self.pub.Write.assert_not_called()
+
     def test_config_scoped_and_revocable(self):
         self.servo.dispatch("config", ALLOW)
         self.assertEqual("error", self.servo.dispatch("start", dict(START, instance_id="other"))["state"])
@@ -710,7 +768,10 @@ class HeadTests(unittest.TestCase):
             plugin.dispatch = Mock(return_value={"success": True})
             verbs = set(tool["inputSchema"]["properties"]["action"]["enum"])
             allowed = {"get_state", "list_actions", "info", "stop", "start"}
-            for action in (verbs - allowed) | {"new_motion_verb"}:
+            if cls is device.LocoPlugin:
+                verbs.add("stop_move")  # Historical stop alias outside the schema.
+                allowed.add("stop_move")
+            for action in (verbs | {"new_motion_verb", "stop_move", "stop_and_play"}) - allowed:
                 self.assertEqual(bundle.dispatch(name, {"action": action})["code"], "RESOURCE_BUSY")
             plugin.dispatch.assert_not_called()
             for action in verbs & allowed:
@@ -727,6 +788,10 @@ class HeadTests(unittest.TestCase):
         grpc.set_velocity.assert_called_once_with(0., 0., 0.)
         grpc.set_motion.assert_called_once_with("STOP", "")
         grpc.set_control_mode.assert_not_called()
+        grpc.set_mode.assert_not_called()
+        bundle._tool_map["legacy"] = device.LocoPlugin({}, "", None, grpc)
+        bundle.dispatch("legacy", {"action": "stop_move"})
+        grpc.set_speed.assert_called_once_with(0., 0., 0.)
         self.assertIs(self.arm.target_provider, self.servo)
 
     def test_unknown_loco_verb_never_enters_walking_mode(self):
@@ -882,17 +947,13 @@ class HeadTests(unittest.TestCase):
         self.servo.power = power
         return bundle, grpc.get_robot_state
 
-    def test_missing_estop_in_preflight_rejects_start_and_drops_reservation(self):
-        bundle, read = self.bind_rl()
-        del bundle._tool_map["estop"]
+    def test_missing_estop_rejected_before_reservation(self):
+        self.servo.power = None
         self.servo.dispatch("config", ALLOW)
-        result = self.servo.dispatch("start", START)
+        with patch.object(self.arm, "attach_target_provider") as attach:
+            result = self.servo.dispatch("start", START)
         self.assertIn("estop", result["error"])
-        self.assertIn("RESOURCE_BUSY", result["error"])
-        self.assertFalse(result["reserved"])
-        self.assertIsNone(self.arm.target_provider)
-        read.assert_not_called()
-        self.node.create_subscription.assert_not_called()
+        attach.assert_not_called()
         self.pub.Write.assert_not_called()
 
     def test_preflight_and_poll_use_same_fsm_fallback(self):
@@ -900,21 +961,21 @@ class HeadTests(unittest.TestCase):
         bundle, read = self.bind_rl(loco=device.LocoPlugin({}, "", None, Mock()))
         power = self.servo.power
         read.return_value = {"fsm_state": None, "mode": "STAND_WALK"}
-        self.assertIn("STAND_WALK", bundle._motion_conflict())
+        self.assertIn("STAND_WALK", bundle._motion_conflict(power))
         read.return_value = {"mode": "STOP"}
-        self.assertIn("STAND_WALK", bundle._motion_conflict())
+        self.assertIn("STAND_WALK", bundle._motion_conflict(power))
         for mode in ("STAND_WALK", "MULTI_AGENT", "MOTION_TRACK", "ZERO", "JOG", "VISION_TERRAIN"):
             for fields in ({}, {"fsm_state": None}, {"fsm_state": ""}, {"fsm_state": "  "},
                            {"fsm_state": "STOP"}):
                 with self.subTest(mode=mode, fields=fields):
                     read.return_value = {"success": True, "mode": mode, **fields}
-                    self.assertIn(mode, bundle._motion_conflict())
+                    self.assertIn(mode, bundle._motion_conflict(power))
                     power._refresh()
                     self.assertEqual(mode, power.cached_status()["fsm_state"])
                     read.return_value = {"success": True, "fsm_state": "STOP"}
-                    self.assertEqual("", bundle._motion_conflict())
+                    self.assertEqual("", bundle._motion_conflict(power))
         read.return_value = {"success": True, "fsm_state": "MOTION_TRACK", "mode": "STOP"}
-        self.assertIn("MOTION_TRACK", bundle._motion_conflict())
+        self.assertIn("MOTION_TRACK", bundle._motion_conflict(power))
 
     def test_offline_fsm_does_not_imply_power_loss_or_revive_a_blocked_session(self):
         _, read = self.bind_rl()
@@ -964,7 +1025,7 @@ class HeadTests(unittest.TestCase):
                 grpc.get_robot_state.return_value = {"success": True, "fsm_state": mode}
                 self.assertTrue(bundle.dispatch(card, {"action": action, "height": 0.})["success"])
                 grpc.get_robot_state.return_value = {"success": False, "code": "UNAVAILABLE"}
-                self.assertIn(mode, bundle._motion_conflict())
+                self.assertIn(mode, bundle._motion_conflict(bundle._tool_map["estop"]))
         self.assertEqual(4, grpc.get_robot_state.call_count)
 
     def test_late_stop_response_cannot_erase_newer_rl_evidence(self):
@@ -978,7 +1039,7 @@ class HeadTests(unittest.TestCase):
             return {"success": True, "fsm_state": "STOP"}
 
         read.side_effect = delayed_stop
-        self.assertIn("playing", bundle._motion_conflict())
+        self.assertIn("playing", bundle._motion_conflict(bundle._tool_map["estop"]))
         self.assertIn("playing", power.cached_status()["rl_conflict"])
 
     def test_stop_cancels_slow_preflight_without_releasing_next_session(self):

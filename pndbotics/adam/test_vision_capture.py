@@ -9,12 +9,13 @@ import threading
 import time
 import types
 import unittest
+from unittest.mock import Mock, patch
 
 # The host-side unit-test environment need not carry the Jetson image's NumPy
-# dependency.  These tests exercise only the JPEG cache/card boundary.
+# dependency. The capture test substitutes its own pixel copy function.
 sys.modules.setdefault("numpy", types.ModuleType("numpy"))
 
-from device import VisionCapturePlugin, ZedCameraPlugin
+from device import VisionCapturePlugin, ZedCameraPlugin, _LatestFrameQueue
 
 
 class VisionCaptureTests(unittest.TestCase):
@@ -30,6 +31,50 @@ class VisionCaptureTests(unittest.TestCase):
         camera._running = True
         camera._state = {"state": "running", "available": True, "error": None}
         return camera
+
+    def test_zed_rgb_preserves_latest_frame_stamp_without_using_encode_time(self):
+        for stamp_ns in (1_798_096_426_123_456_789, 0, None):
+            with self.subTest(stamp_ns=stamp_ns), patch("device.Node"):
+                camera = ZedCameraPlugin({}, "adam", Mock())
+                camera._running = True
+                camera._card_enabled.update(camera_depth=False, camera_pointcloud=False)
+                camera._frame_queues = {key: _LatestFrameQueue() for key in ("rgb", "depth", "pointcloud")}
+                sl = Mock()
+                sdk = sl.Camera.return_value
+                sdk.open.return_value = sl.ERROR_CODE.SUCCESS
+                sdk.retrieve_image.side_effect = [sl.ERROR_CODE.SUCCESS, sl.ERROR_CODE.SUCCESS, sl.ERROR_CODE.FAILURE]
+                camera._load_zed_module = lambda: sl
+                camera._camera_metadata = Mock(return_value={})
+                sl.Mat.return_value.get_data.side_effect = [b"first", b"second"]
+                sdk.get_timestamp.return_value.get_nanoseconds.side_effect = [
+                    123, stamp_ns if stamp_ns is not None else AttributeError("unavailable")]
+
+                def grab(_):
+                    if sdk.grab.call_count > 3:
+                        camera._stop_event.set()
+                    return sl.ERROR_CODE.SUCCESS
+
+                sdk.grab.side_effect = grab
+                np = types.SimpleNamespace(array=lambda pixels, copy: pixels)
+                camera._advance_deadline = lambda *_: 0.  # Request RGB on each grab.
+                with patch.dict(sys.modules, {"numpy": np}):
+                    camera._capture_loop_body()
+                self.assertIn("retrieve_image failed", camera._state["error"])
+                self.assertFalse(camera._frame_queues["rgb"]._queue.empty())
+                sdk.get_timestamp.assert_called_with(sl.TIME_REFERENCE.IMAGE)
+                self.assertEqual(2, sdk.get_timestamp.call_count)
+                camera._stop_event.clear()
+                camera._CompressedImage = Mock()
+                stamp = types.SimpleNamespace(sec=0, nanosec=0)
+                camera._CompressedImage.return_value.header.stamp = stamp
+                camera._encode_jpeg = lambda pixels, *_: pixels
+                camera._rgb_pub = Mock()
+                camera._rgb_pub.publish.side_effect = lambda _: camera._stop_event.set()
+                camera._set_error = self.fail
+                with patch.dict(sys.modules, {"PIL": Mock()}):
+                    camera._rgb_worker()
+                self.assertEqual(b"second", camera._rgb_pub.publish.call_args.args[0].data)
+                self.assertEqual(divmod(stamp_ns or 0, 1_000_000_000), (stamp.sec, stamp.nanosec))
 
     def test_tool_matches_tianyi_action_contract(self):
         card = VisionCapturePlugin({}, self._camera())

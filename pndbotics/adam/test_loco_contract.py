@@ -81,6 +81,7 @@ class LocoContractTests(unittest.TestCase):
         self.assertEqual(-1.0, schema["properties"]["vx"]["minimum"])
         self.assertEqual(1.0, schema["properties"]["height"]["maximum"])
 
+        self.addCleanup(plugin.stop)  # Cancel the timer before it can notify Agent Core.
         result = plugin.dispatch("move", {
             "vx": 0.2, "vy": 0.0, "vyaw": -0.1, "duration_s": 1.0,
         })
