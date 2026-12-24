@@ -286,6 +286,8 @@ class ScreenPlayerContracts(unittest.TestCase):
                     {"on_error": {"emotion": "confused", "repeat": 1}},
                     {"on_error": {"e_path": "/opt/error.mp4", "repeat": 1}},
                     {"on_error": {"emotion": "confused", "repeat": False}},
+                    {"on_error": {"emotion": "confused", "duration_s": 2.4}},
+                    {"on_error": {"e_path": "/opt/error.mp4", "duration_s": 3}},
                     {"on_kws_wakeup": {"emotion": "cool", "duration_s": 3600, "repeat": 2147483647}}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 effect_requests({"effects": bad})
@@ -351,12 +353,15 @@ assert sys.path == paths"""
                 self.assertIsNone(result["playback_completed"])
                 self.assertNotIn("Q1_SCREEN_MODE", result["message"])
 
-    def worker(self, action, *, code=0, status=1, reason=0, message="", done=True):
+    def worker(self, action, *, code=0, status=1, reason=0, message="", done=True, disconnect=None):
         node, pipe, stopping = Mock(), Mock(), Mock()
         request = NS(header=NS(header=NS()))
         args = {"path": "/demo.mp4"}
         spec = None if action == "info" else playback_spec(action, args)
         pipe.recv.return_value = {"id": 123, "action": action, "spec": spec}
+        if disconnect:
+            method, error = disconnect
+            getattr(pipe, method).side_effect = error
         stopping.is_set.side_effect = [False, True]
         client = node.create_client.return_value
         future = client.call_async.return_value
@@ -368,6 +373,12 @@ assert sys.path == paths"""
             "aimdk_msgs.srv": NS(PlayEmotion=NS(Request=lambda: request)),
         }):
             screen_worker(93, pipe, stopping, None if action == "play_video" else Mock())
+        if disconnect:
+            stopping.is_set.assert_called_once()
+            pipe.close.assert_called_once()
+            pipe.send.assert_not_called()
+            client.call_async.assert_not_called()
+            return
         result = pipe.send.call_args.args[0]
         self.assertEqual(result["id"], 123)
         if action == "info":
@@ -376,6 +387,11 @@ assert sys.path == paths"""
             client.call_async.assert_called_once_with(request)
             self.assertIsNone(result["playback_completed"])
         return request, result, client
+
+    def test_worker_exits_on_parent_disconnect(self):
+        for failure in (("poll", OSError), ("recv", EOFError), ("recv", OSError)):
+            with self.subTest(failure=failure):
+                self.worker("play_video", disconnect=failure)
 
     def test_video_rejection(self):
         request, r, _ = self.worker("play_video", code=5, status=2, reason=38, message="文件无法读取")

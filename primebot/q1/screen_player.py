@@ -49,8 +49,13 @@ BUILTIN_EFFECTS = {
 }
 
 
-def effect_requests(config, *, repeat_errors=None):
-    """Validate strictly, or collect bad repeat settings and omit those visuals."""
+def effect_requests(config, *, timing_errors=None):
+    """Validate strictly, or omit visuals with invalid repeat or fixed-timer settings."""
+    def invalid_timing(message):
+        if timing_errors is None:
+            raise ValueError(message)
+        timing_errors.append(f"{message}，已禁用该状态的画面")
+
     config = {} if config is None else config
     if not isinstance(config, dict):
         raise ValueError("screen_media 配置必须为字典")
@@ -71,6 +76,9 @@ def effect_requests(config, *, repeat_errors=None):
         repeat = effect.get("repeat", default_repeat)
         if not isinstance(emotion, str) or not isinstance(path, str) or (emotion and path):
             raise ValueError(f"{hook} 的 emotion 和 e_path 须为字符串，且只能选择一种")
+        if hook == "on_error" and "duration_s" in effect:
+            invalid_timing("screen_media.effects.on_error.duration_s 不可设置，报错表情固定显示三秒")
+            continue
         if not emotion and not path:
             if not preset:
                 continue
@@ -81,10 +89,7 @@ def effect_requests(config, *, repeat_errors=None):
                 raise ValueError(f"必须为整数 0（循环播放至{end}）")
             repeat = loop_count(repeat)
         except ValueError as exc:
-            message = f"screen_media.effects.{hook}.repeat {exc}"
-            if repeat_errors is None:
-                raise ValueError(message) from exc
-            repeat_errors.append(f"{message}，已禁用该状态的画面")
+            invalid_timing(f"screen_media.effects.{hook}.repeat {exc}")
             continue
         binding = ("play_video", {"path": path, "loop_count": repeat}) if path else (
             "play_effect", {"emotion": emotion, "loop_count": repeat})
@@ -151,9 +156,12 @@ def screen_worker(domain, channel, stopping, events, active_since=None):
                 print(f"[screen_media] native TTS observer unavailable: {observer_error}", flush=True)
         while not stopping.is_set():
             rclpy.spin_once(node, timeout_sec=.1)
-            if not channel.poll():
-                continue
-            command = channel.recv()
+            try:
+                if not channel.poll():
+                    continue
+                command = channel.recv()
+            except (EOFError, OSError):
+                break
             action = command.get("action")
             sent = False
             try:
@@ -214,9 +222,9 @@ class ScreenPlayer:
         self.speech_error = None
         ctx = multiprocessing.get_context("spawn")
         active_since = None
-        repeat_errors = []
+        timing_errors = []
         try:
-            requests = effect_requests(config, repeat_errors=repeat_errors)
+            requests = effect_requests(config, timing_errors=timing_errors)
         except ValueError as exc:
             # URL parsing errors can contain user-supplied media addresses.
             print("[screen_media] 自动表情配置无效，已停用。请查看 info.speech_effect.config_error", flush=True)
@@ -226,8 +234,8 @@ class ScreenPlayer:
                 active_since = ctx.Value("d", 0.0)
                 self.speech_effect = SpeakingArbiter(self.lock, self.closed, self._hook_request, *requests,
                                                      active_since=active_since)
-        if repeat_errors:
-            warning = "；".join(repeat_errors)
+        if timing_errors:
+            warning = "；".join(timing_errors)
             print(f"[screen_media] {warning}", flush=True)
             self.speech_error = f"{warning}；{self.speech_error}" if self.speech_error else warning
 

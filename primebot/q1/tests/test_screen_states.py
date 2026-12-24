@@ -25,6 +25,12 @@ class ScreenStatesTest(speech.ScreenCase):
             self.assertFalse(f.hook(name)["request_sent"])
         self.assertTrue(f.hook("on_thinking")["accepted"])
 
+    def test_error_duration_disables_only_error_visual(self):
+        f = self.fixture(on_error={"duration_s": 2})
+        self.assertIn("on_error.duration_s", f.info()["config_error"])
+        self.assertFalse(f.hook("on_error")["request_sent"])
+        self.assertTrue(f.hook("on_thinking")["accepted"])
+
     def test_hook_contract_and_invalid_events(self):
         f = self.fixture()
         schema = f.media.get_tool()["inputSchema"]

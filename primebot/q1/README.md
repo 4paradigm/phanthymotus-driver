@@ -773,8 +773,9 @@ Use `info.speech_effect` to check `enabled`, `active` (canvas started), `hooks`
 (bound events), `speaking` and `native_speech`. The `showing` field tracks the
 current request, including accepted and unknown results. Verify the physical
 screen separately. Invalid settings produce a startup warning and appear in
-`config_error`. A bad `repeat` disables just that visual. Other configuration
-errors can disable all automatic effects. Manual media controls remain available.
+`config_error`. An invalid `repeat` or a `duration_s` on `on_error` disables
+only the affected visual. Other configuration errors can disable all automatic
+effects. Manual media controls remain available.
 
 | Core event | Typical source | Q1 builtin preset |
 | --- | --- | --- |
@@ -814,7 +815,8 @@ screen_media:
   selection overrides the preset for that event. The preset fills in empty
   entries, so leave `Q1_SCREEN_EFFECTS` unset to enable only selected events.
 - `repeat: 0` loops the animation. Both `on_speaking` and `on_error` default
-  to 0 and accept only that integer. The error animation has its own three-second timer. For a
+  to 0 and accept only that integer. The error animation has a fixed
+  three-second timer, so omit `duration_s` for `on_error`. For a
   finite effect, set `duration_s` to the measured seconds per play, greater
   than 0 and at most 3600. The card schedules a return to idle at the later of half the total
   duration and 0.3 s before its estimated end. For the example this is 2.1 s.

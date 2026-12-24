@@ -532,6 +532,7 @@ class CardTests(Mp4Fixture):
         post.assert_called_once()
         self.request.assert_called_once()
 
+    @patch("screen_media.SYNC_WAIT", 0)
     def test_image_origin_and_size_limits(self):
         picture, seen = media.render_drawing(DRAW, FONT), []
 
@@ -553,6 +554,8 @@ class CardTests(Mp4Fixture):
         for path in ("/no", "/redirect", "/large", "/ok?rev=1"):
             with patch.object(media, "MAX_IMAGE_BYTES", 50 if path == "/large" else len(picture)):
                 reply = self.send("show_image", {"path": origin + path})
+                if reply["state"] == "pending":
+                    reply = reply["action_id"].future.result(timeout=media.SUBMISSION_SECONDS)
                 self.assertEqual(reply["request_sent"], path.startswith("/ok"))
             os.environ["Q1_SCREEN_IMAGE_ORIGINS"] = origin
         self.assertEqual(seen, ["/redirect", "/large", "/ok?rev=1"])
