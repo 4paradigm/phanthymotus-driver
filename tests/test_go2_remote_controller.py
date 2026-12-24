@@ -169,9 +169,3 @@ def test_dispatch_info_and_read():
         "available": True, "active": True,
     }
     assert plugin.dispatch("read", {"_tool_name": "imu"}) is None
-
-
-def test_driver_yaml_cards_synced():
-    # Keep this dependency-free: the manifest uses one inline mapping per card.
-    manifest = (ROOT / "unitree/go2/driver.yaml").read_text()
-    assert "- { name: remote_controller, type: sensor }" in manifest

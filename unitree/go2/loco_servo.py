@@ -43,9 +43,10 @@ MAX_HZ = 20.0
 # with healthy RPCs. A lost Move reply can delay StopMove by MOVE_TIMEOUT_S,
 # at most about 1.0 s total or 0.6 m (derived, not measured). No stop arrives
 # while DDS is down.
-# Go2 stops measured on 2026-12-21 and 2026-12-23 from 0.07-0.44 m/s:
-# speed fell below 0.05 m/s within 0.22 s. From 0.44 m/s the dog travelled
-# 4 cm after StopMove. Stops from higher speeds were not measured.
+# Go2 stops were measured on 2026-12-21 and 2026-12-23 at body speeds of
+# 0.07-0.46 m/s, the last at the 0.60 m/s command ceiling. After StopMove,
+# speed fell below 0.05 m/s within 0.29 s and the dog travelled at most 6 cm.
+# Flat floor only.
 WATCHDOG_MS = 500
 MAX_COMMAND_TTL_MS = 500
 MAX_OBS_AGE_MS = 500
@@ -315,7 +316,7 @@ class LocoServoPlugin:
                     return {"state": "error", "message": "loco_servo 已在运行"}
                 has_node = self._node is not None
             if has_node:
-                # A deferred stop keeps its timer until the new one takes over.
+                # Retry a pending stop first. A deferred stop keeps its timer until handover.
                 stopped = self._stop(restarting=True)
                 if stopped["state"] == "error":
                     return stopped
@@ -357,18 +358,16 @@ class LocoServoPlugin:
 
     def _stop(self, *, restarting=False):
         with self._lock:
-            if (self._running or self._stop_pending) and not self._hold():
-                self._paused = True
-                if self._disarm_message:
-                    return {"state": "error", "message": f"{self._stop_error}，仍在重试停车。{self._disarm_message}"}
-                if not self._running:
-                    return self._status()
-                return {"state": "error", "message": "StopMove unconfirmed; stream remains paused"}
+            unconfirmed = (self._running or self._stop_pending) and not self._hold()
             self._running = self._paused = False
-            if not restarting:
-                self._disarm_message = None
             self._sink = None
             self._topic = ""
+            if unconfirmed:
+                if self._disarm_message:
+                    return {"state": "error", "message": f"{self._stop_error}，仍在重试停车。{self._disarm_message}"}
+                return self._status()
+            if not restarting:
+                self._disarm_message = None
             if self._stop_deferred:
                 return {"state": "idle", "message": STOP_DEFERRED_MESSAGE}
             node, ticker = self._node, self._ticker
@@ -394,7 +393,7 @@ class LocoServoPlugin:
 
     def pause_for_explicit_command(self, _reason=""):
         """Called by ``loco`` under ``chassis_lifecycle`` before it drives the
-        chassis. An error means the stream may still own the chassis."""
+        chassis. An unconfirmed stop blocks handover even after the stream ends."""
         with self._lock:
             if self._stop_pending or (self._running and not self._paused):
                 self._paused = True
@@ -558,7 +557,7 @@ class LocoServoPlugin:
 
     def _hold(self, *_args):
         if (self._paused or not self._running) and not self._stop_pending and self._other_chassis_owner():
-            # A paused or ended stream no longer owns the chassis; leave loco's move be.
+            # Leave loco's move alone unless a StopMove is still unconfirmed.
             return True
         stop_due = not self._dry_run or self._stop_pending or self._stop_deferred
         if stop_due and self._legs_locked():

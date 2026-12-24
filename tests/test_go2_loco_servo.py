@@ -341,8 +341,9 @@ def test_disarm_error_survives_stop_retries_until_an_explicit_stop():
     send(c, [0.02, 0, 0, 0, 0, 0])
     pair = c._node, c._ticker
     c._close = Mock()
+    disarmed = c.dispatch("info", {})["message"]
     stopped = c.dispatch("stop", {})
-    assert stopped["state"] == "error" and "StopMove returned 42" in stopped["message"]
+    assert stopped == {"state": "error", "message": f"StopMove returned 42，仍在重试停车。{disarmed}"}
     assert c.dispatch("start", {"input_topic": "/t"})["state"] == "error"
     info = c.dispatch("info", {})
     assert info["state"] == "error" and "Move returned 3104" in info["message"]
@@ -353,6 +354,7 @@ def test_disarm_error_survives_stop_retries_until_an_explicit_stop():
     proxy.stop_ret = 0
     _assert_tick_closes(c, c._tick)
     assert proxy.stop_timeouts == [0.5] * 5
+    assert proxy.stops == 5 and len(proxy.moves) == 1
     retried = c.dispatch("info", {})
     assert not retried["stop_pending"] and retried["stop_error"] is None
     assert retried["state"] == "error" and retried["message"] == info["message"]
@@ -455,28 +457,58 @@ def test_a_long_command_ttl_is_clamped_to_500_ms():
     assert proxy.stops == 1
 
 
-def test_each_stop_attempt_has_a_short_timeout_and_retries_on_the_next_tick():
+@pytest.mark.parametrize("trigger", ["pause", "watchdog"])
+def test_unconfirmed_hold_retries_with_a_short_timeout_and_stays_paused(trigger):
     proxy = FakeProxy(stop_ret=3104)
     c = started(proxy=proxy)
-    assert c.dispatch("pause", {})["state"] == "error"
+    stream = c._node, c._ticker, c._sink
+    now = c._barrier_ms + 1
+    c._sink._clock = c._sink._wall_clock = lambda: now
+    send(c, [0.02, 0, 0, 0, 0, 0], stamp_ms=now, ttl_ms=500)
+    if trigger == "pause":
+        reply = c.dispatch("pause", {})
+        assert reply["state"] == "error" and "stream remains paused" in reply["message"]
+    else:
+        now += loco_servo.WATCHDOG_MS
+        c._tick()
     assert proxy.stop_timeouts == [loco_servo.STOP_TIMEOUT_S]
+    assert c.dispatch("info", {})["state"] == "paused"
     proxy.stop_ret = 0
     c._tick()
+    info = c.dispatch("info", {})
+    assert info["state"] == "paused" and not info["stop_pending"]
+    assert (c._node, c._ticker, c._sink) == stream
+    send(c, [0.02, 0, 0, 0, 0, 0], seq=2, stamp_ms=now)
     assert proxy.stop_timeouts == [0.5, 0.5]
-    assert not c.dispatch("info", {})["stop_pending"]
+    assert proxy.stops == 2 and len(proxy.moves) == 1
+    assert c.dispatch("resume", {})["state"] == "running"
+    now = max(now, c._barrier_ms + 1)
+    send(c, [0.02, 0, 0, 0, 0, 0], seq=3, stamp_ms=now)
+    assert proxy.stops == 3 and len(proxy.moves) == 2
 
 
-def test_an_unconfirmed_stop_is_retried_until_confirmed(capsys):
+@pytest.mark.parametrize("action", ["pause", "stop"])
+def test_an_unconfirmed_stop_is_retried_until_confirmed(capsys, action):
     proxy = FakeProxy(stop_ret=3104)
     c = started(proxy=proxy)
-    assert c.dispatch("pause", {})["state"] == "error"
+    pair = c._node, c._ticker
+    c._close = Mock()
+    assert c.dispatch(action, {})["state"] == "error"
     for _ in range(5):
         c._tick()
     info = c.dispatch("info", {})
     assert info["stop_pending"] is True and "3104" in info["stop_error"]
     assert capsys.readouterr().out.count("retrying until confirmed") == 1
+    assert proxy.stops == 6 and proxy.moves == []
+    assert (c._node, c._ticker) == pair
+    c._close.assert_not_called()
     proxy.stop_ret = 0
-    c._tick()
+    if action == "stop":
+        _assert_tick_closes(c, c._tick)
+    else:
+        c._tick()
+        c._close.assert_not_called()
+    assert proxy.stops == 7 and proxy.moves == []
     assert c.dispatch("info", {})["stop_pending"] is False
 
 
@@ -490,11 +522,111 @@ def test_stop_stops_the_chassis_before_tearing_down():
     c._close.assert_called_once_with(*pair)
 
 
-def test_stop_keeps_the_stream_paused_when_the_stop_is_unconfirmed():
+def _unconfirmed_stop():
     proxy = FakeProxy(stop_ret=3104)
-    c = started(proxy=proxy)
-    assert c.dispatch("stop", {})["state"] == "error"
-    assert c.dispatch("info", {})["state"] == "paused"
+    c = started(proxy=proxy, loco=FakeLoco())
+    send(c, [0.02, 0, 0, 0, 0, 0])
+    pair = c._node, c._ticker
+    c._close = Mock()
+    error = {"state": "error", "message": "StopMove returned 3104，仍在重试停车"}
+    assert c.dispatch("stop", {}) == error
+    info = c.dispatch("info", {})
+    assert info["state"] == "error" and info["message"] == error["message"]
+    assert info["stop_pending"] and info["stop_error"] == "StopMove returned 3104"
+    assert not c._running and not c._paused and c._sink is None and info["input"] == ""
+    assert (c._node, c._ticker) == pair and all(pair)
+    c._close.assert_not_called()
+    assert proxy.stops == 1 and len(proxy.moves) == 1
+    return c, proxy, pair, error
+
+
+@pytest.mark.parametrize("retry", ["tick", "receive_fault", "unlock"])
+def test_unconfirmed_stop_ends_the_stream_and_closes_once_after_retry(retry):
+    c, proxy, pair, error = _unconfirmed_stop()
+    for action in ("resume", "pause"):
+        assert c.dispatch(action, {}) == error
+    send(c, [0.02, 0, 0, 0, 0, 0], seq=2)
+    if retry == "unlock":
+        c._state.code = STAND_LOCK
+        c._tick()
+        info = c.dispatch("info", {})
+        assert info["stop_deferred"] and not info["stop_pending"] and info["stop_error"] is None
+        assert c.dispatch("resume", {}) == {"state": "idle", "message": loco_servo.STOP_DEFERRED_MESSAGE}
+        c._tick()
+        c._state.code = AGILE
+    assert proxy.stops == 1 and len(proxy.moves) == 1
+    assert (c._node, c._ticker) == pair
+    c._close.assert_not_called()
+    proxy.stop_ret = 0
+    if retry == "receive_fault":
+        _assert_tick_closes(c, lambda: c.receive_fault("spin failed", broken=True))
+    else:
+        _assert_tick_closes(c, c._tick)
+    info = c.dispatch("info", {})
+    assert info["state"] == "idle" and "message" not in info
+    assert not info["stop_pending"] and not info["stop_deferred"] and info["stop_error"] is None
+    for action in ("resume", "pause"):
+        assert c.dispatch(action, {}) == {"state": "idle"}
+    send(c, [0.02, 0, 0, 0, 0, 0], seq=3)
+    c._tick()
+    assert proxy.stops == 2 and len(proxy.moves) == 1
+    assert c.dispatch("start", {"input_topic": "/new"})["state"] == "ready"
+    send(c, [0.02, 0, 0, 0, 0, 0])
+    assert proxy.stops == 2 and len(proxy.moves) == 2
+    c._close.assert_called_once_with(*pair)
+
+
+@pytest.mark.parametrize("action", ["stop", "start"])
+def test_stop_or_start_retries_immediately_and_closes_only_on_confirmation(action):
+    c, proxy, pair, error = _unconfirmed_stop()
+    args = {"input_topic": "/new"} if action == "start" else {}
+    assert c.dispatch(action, args) == error
+    assert proxy.stops == 2 and len(proxy.moves) == 1
+    assert (c._node, c._ticker) == pair
+    c._close.assert_not_called()
+    proxy.stop_ret = 0
+    reply = c.dispatch(action, args)
+    if action == "start":
+        assert reply["state"] == "ready" and reply["input"] == "/new"
+        assert c._node is not pair[0] and c._ticker is not pair[1]
+        send(c, [0.02, 0, 0, 0, 0, 0])
+        assert len(proxy.moves) == 2
+    else:
+        assert reply == {"state": "idle"} and c._node is c._ticker is None
+        assert len(proxy.moves) == 1
+    assert proxy.stops == 3 and not c.dispatch("info", {})["stop_pending"]
+    c._close.assert_called_once_with(*pair)
+
+
+def test_config_cannot_reopen_a_stopped_stream_during_retry():
+    c, proxy, pair, error = _unconfirmed_stop()
+    changes = {"speed_preset": "slow"}
+    assert not c.dispatch("config", changes)["ok"]
+    assert c.dispatch("info", {})["speed_preset"] == "normal"
+    assert c.dispatch("resume", {}) == error and c._sink is None
+    assert proxy.stops == 2 and len(proxy.moves) == 1
+    proxy.stop_ret = 0
+    assert c.dispatch("config", changes)["state"] == "idle"
+    assert proxy.stops == 3 and c.dispatch("info", {})["speed_preset"] == "slow"
+    assert c._sink is None and c.dispatch("resume", {}) == {"state": "idle"}
+    c._close.assert_not_called()
+    send(c, [0.02, 0, 0, 0, 0, 0], seq=2)
+    _assert_tick_closes(c, c._tick)
+    c._close.assert_called_once_with(*pair)
+    assert proxy.stops == 3 and len(proxy.moves) == 1
+
+
+def test_loco_cannot_take_over_a_stopped_stream_until_confirmation():
+    c, proxy, pair, _ = _unconfirmed_stop()
+    assert c.pause_for_explicit_command("loco.move")["code"] == "STOP_UNCONFIRMED"
+    assert proxy.stops == 2 and len(proxy.moves) == 1
+    proxy.stop_ret = 0
+    assert c.pause_for_explicit_command("loco.move") is None
+    assert proxy.stops == 3 and not c.dispatch("info", {})["stop_pending"]
+    c._close.assert_not_called()
+    _assert_tick_closes(c, c._tick)
+    c._close.assert_called_once_with(*pair)
+    assert proxy.stops == 3 and len(proxy.moves) == 1
 
 
 def test_start_without_a_topic_says_what_to_wire():

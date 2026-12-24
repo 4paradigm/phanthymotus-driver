@@ -2458,6 +2458,14 @@ may publish several ports and a consumer may have several inputs, so neither sid
 can join on list position — and joining on the upstream *card's name* would undo
 the reason cards dispatch inputs by what they carry.
 
+S10 Pro and Go2 depth ports use optional `vendor` fields to describe the depth
+grid (`registered_view` is `camera_front` on S10 Pro and `infrared_left` on Go2,
+both with `depth_aligned_to_rgb: false`), optical-axis depth (`depth_quantity: optical_z`,
+`depth_unit: mm`, `invalid_depth_value: 0`) and, on Go2 when factory intrinsics
+are available, the SDK's distortion model (`realsense_distortion_model`).
+Consumers must accept declarations without these fields, which navi ignores
+because it uses `registration_to_color` for registration.
+
 ### How it reaches a consumer
 
 Returned from the camera tool's `info()`. agent-core already calls `info()` on
@@ -2491,6 +2499,8 @@ is handed its *consumer's* action space). Two consequences worth knowing:
 Checklist before you call it done:
 
 - [ ] every camera tool's `info()` carries a `camera_info` entry for its topic
+      once a camera is selected. An instance without a configured camera returns
+      an empty list.
 - [ ] unmeasured lenses report `half_fov_rad: null` with `source: "unknown"`
 - [ ] `half_fov_rad` is the **half** angle (`build()` refuses a full one, but
       only when it exceeds 90 deg — below that nothing can catch the mistake)

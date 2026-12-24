@@ -38,7 +38,11 @@ def _execute_rpc(client, cmd, cmd_queue):
 
 def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.Queue,
                 network_iface: str, lane: str):
-    """Process one lane of RPC commands sequentially."""
+    """Process one lane of RPC commands sequentially.
+
+    Deadlines use the parent's time.monotonic() values, so the worker must run
+    on the same host.
+    """
     # Spawned child: fresh interpreter, does not inherit the parent's sys.stdout.
     from common import logsafe
     logsafe.install(check_fd=False)

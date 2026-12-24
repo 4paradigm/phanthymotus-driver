@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import ast
+from collections import Counter
 import sys
 import time
 import traceback
+from types import ModuleType
 from unittest.mock import Mock, call, patch
 
 import pytest
+import yaml
 
 from go2_loco_servo_fakes import (AGILE, BUNDLE, FakeProxy, card, loco_servo, send,
                                   started, walk_then_lock)
@@ -163,6 +166,46 @@ def test_spin_propagates_base_exceptions(error):
     executor.spin_once.side_effect = error
     with pytest.raises(error):
         spin_forever(executor, lambda: not executor.spin_once.called, InvalidHandle, Mock())
+
+
+def test_driver_yaml_cards_match_the_tools_actually_served():
+    config = yaml.safe_load((BUNDLE / "config.yaml").read_text(encoding="utf-8"))
+    cards = yaml.safe_load((BUNDLE / "driver.yaml").read_text(encoding="utf-8"))["cards"]
+    stubs = {name: Mock() for name in (
+        "rclpy", "rclpy.node", "rclpy.qos", "std_msgs.msg", "sensor_msgs.msg",
+        "audio_msgs.msg", "cv2", "numpy", "pointcloud_utils", "body_mount", "camera_specs")}
+    stubs["rclpy.node"].Node = object
+    stubs["body_mount"].parse_config.return_value = None
+    stubs["loco_servo"] = loco_servo
+
+    def init_spatial(self, *args):
+        self._pos_tag_topic = self._mapping_topic = self._slam_cloud_topic = self._grid_map_topic = ""
+
+    with patch.dict(sys.modules, stubs):
+        # Load fresh Go2 modules even if another bundle uses the same names.
+        for name in ("device", "lidar", "spatial", "ext_devices", "vision_capture"):
+            path = BUNDLE / f"{name}.py"
+            module = sys.modules[name] = ModuleType(name)
+            exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), vars(module))
+
+        import device
+        import ext_devices
+        import lidar
+        import spatial
+        import vision_capture
+
+        # Skip hardware, device discovery and SLAM startup. Keep the tool methods.
+        for name in ("_MicNode", "_SpeakerNode", "_LocoStateNode", "_CameraNode", "_LowStateNode", "_AsrNode"):
+            setattr(device, name, Mock())
+        lidar._LidarNode = vision_capture.Node = Mock()
+        ext_devices._enumerate_ext_mics = ext_devices._enumerate_ext_cameras = lambda: []
+        spatial.SpatialPlugin.__init__ = init_spatial
+        bundle = load_main()["Go2DeviceBundle"](config, "go2", Mock(), Mock())
+        tools = bundle.get_all_tools()
+
+    declared = Counter((c["name"], c["type"]) for c in cards)
+    served = Counter((t["name"], t["type"]) for t in tools)
+    assert declared == served
 
 
 def test_bundle_keeps_the_servo_and_wraps_it_for_dispatch():

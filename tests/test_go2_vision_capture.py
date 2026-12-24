@@ -258,12 +258,6 @@ class CaptureTest(CaptureHarness):
         self.assertIn("record_video", completion["actions"])
         self.assertEqual(completion["timeout"], self.plugin._max_duration_s + 15)
 
-    def test_driver_yaml_marketplace_lists_vision_capture(self):
-        # config.yaml enables the card, so driver.yaml's hand-synced
-        # marketplace list must expose it too.
-        text = (ROOT / "unitree" / "go2" / "driver.yaml").read_text()
-        self.assertIn("{ name: vision_capture, type: actuator }", text)
-
     def test_photo_bytes_and_persistence_across_plugin_restart(self):
         data = b"\xff\xd8photo\xff\xd9"
         self.publish(data)
