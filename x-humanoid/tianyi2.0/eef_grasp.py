@@ -230,22 +230,24 @@ def infer_object_width_m(
         if isinstance(geom, dict):
             ext3 = geom.get("extents_3d")
             if isinstance(ext3, (list, tuple)) and len(ext3) >= 2:
-                try:
-                    dx, dy = float(ext3[0]), float(ext3[1])
-                    if math.isfinite(dx) and math.isfinite(dy) and dx > 0.005 and dy > 0.005:
-                        if bool(geom.get("lying_flat")):
-                            return min(dx, dy)
-                        return 0.5 * (dx + dy)
-                except (TypeError, ValueError):
-                    pass
+                if not isinstance(ext3[0], bool) and not isinstance(ext3[1], bool):
+                    try:
+                        dx, dy = float(ext3[0]), float(ext3[1])
+                        if math.isfinite(dx) and math.isfinite(dy) and dx > 0.005 and dy > 0.005:
+                            if bool(geom.get("lying_flat")):
+                                return min(dx, dy)
+                            return 0.5 * (dx + dy)
+                    except (TypeError, ValueError):
+                        pass
         extent = handoff.get("target_extent_m")
         if isinstance(extent, (list, tuple)) and len(extent) >= 1:
-            try:
-                vals = [float(v) for v in extent[:2]]
-                if all(math.isfinite(v) and v > 0.0 for v in vals):
-                    return vals[0]
-            except (TypeError, ValueError):
-                pass
+            if not any(isinstance(v, bool) for v in extent[:2]):
+                try:
+                    vals = [float(v) for v in extent[:2]]
+                    if all(math.isfinite(v) and v > 0.0 for v in vals):
+                        return vals[0]
+                except (TypeError, ValueError):
+                    pass
     return None
 
 
@@ -260,7 +262,7 @@ def infer_object_height_m(*, handoff: dict | None = None) -> float | None:
             if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)) and float(raw) > 0.005:
                 return float(raw)
         ext3 = geom.get("extents_3d")
-        if isinstance(ext3, (list, tuple)) and len(ext3) >= 3:
+        if isinstance(ext3, (list, tuple)) and len(ext3) >= 3 and not isinstance(ext3[2], bool):
             try:
                 dz = float(ext3[2])
                 if math.isfinite(dz) and dz > 0.005:
@@ -268,7 +270,7 @@ def infer_object_height_m(*, handoff: dict | None = None) -> float | None:
             except (TypeError, ValueError):
                 pass
     extent = handoff.get("target_extent_m")
-    if isinstance(extent, (list, tuple)) and len(extent) >= 2:
+    if isinstance(extent, (list, tuple)) and len(extent) >= 2 and not isinstance(extent[1], bool):
         try:
             h = float(extent[1])
             if math.isfinite(h) and h > 0.005:
@@ -385,13 +387,15 @@ def plan_grasp_alignment(
     height_m = infer_object_height_m(handoff=handoff)
     approach_mode = str(handoff.get("approach_mode") or "").strip().lower() if isinstance(handoff, dict) else ""
     approach_tilt = 0.0
-    if isinstance(handoff, dict) and handoff.get("approach_tilt_rad") is not None:
-        try:
-            t_val = float(handoff["approach_tilt_rad"])
-            if math.isfinite(t_val):
-                approach_tilt = t_val
-        except (TypeError, ValueError):
-            pass
+    if isinstance(handoff, dict):
+        raw_tilt = handoff.get("approach_tilt_rad")
+        if raw_tilt is not None and not isinstance(raw_tilt, bool):
+            try:
+                t_val = float(raw_tilt)
+                if math.isfinite(t_val):
+                    approach_tilt = t_val
+            except (TypeError, ValueError):
+                pass
     lying_flat = bool(
         isinstance(handoff, dict)
         and isinstance(handoff.get("object_geometry"), dict)
@@ -409,13 +413,15 @@ def plan_grasp_alignment(
     grasp_angles = compute_grasp_angles(gtype, object_width_m=width_m, force_level=force_level)
 
     standoff_m = INSPIRE_DEFAULT_STANDOFF_M
-    if isinstance(handoff, dict) and handoff.get("standoff_m") is not None:
-        try:
-            s_val = float(handoff["standoff_m"])
-            if math.isfinite(s_val) and s_val >= 0.0:
-                standoff_m = s_val
-        except (TypeError, ValueError):
-            pass
+    if isinstance(handoff, dict):
+        raw_standoff = handoff.get("standoff_m")
+        if raw_standoff is not None and not isinstance(raw_standoff, bool):
+            try:
+                s_val = float(raw_standoff)
+                if math.isfinite(s_val) and s_val >= 0.0:
+                    standoff_m = min(0.5, s_val)
+            except (TypeError, ValueError):
+                pass
 
     # Axial C-mouth insertion along `+Z_tcp = -Z_palm`:
     # - Median front-surface depth sits ~0.15*W behind the frontmost tangent, so advancing
@@ -689,9 +695,8 @@ class TianyiEefGraspPlugin:
         self._right_pub = None
         self._started = False
         self._start_error = ""
-        self._last_req_id = ""
-        self._in_flight_req_id = ""
-        self._last_ack: dict | None = None
+        self._in_flight_req_ids: set[str] = set()
+        self._completed_acks: dict[str, dict] = {}
 
     def get_tool(self) -> dict:
         return {
@@ -853,14 +858,20 @@ class TianyiEefGraspPlugin:
                         pass
                 print(f"[TianyiEefGraspPlugin] WARNING: ROS init failed ({exc})")
 
-    def _ensure_core_bridge(self, input_topic: str = "") -> None:
-        """Open optional domain-42 `control/grasp` subscription & `state/grasp` publisher."""
+    def _ensure_core_bridge(self, input_topic: str = "") -> str:
+        """Open optional domain-42 `control/grasp` subscription & `state/grasp` publisher.
+
+        Returns an error string if an explicit `input_topic` could not be bound.
+        """
         ctx_core = getattr(self._ros2, "ctx_core", None) if self._ros2 is not None else None
         if ctx_core is None:
-            return
+            return ""
+        clean_topic = input_topic.strip() if isinstance(input_topic, str) else ""
+        if clean_topic and not clean_topic.startswith("/"):
+            return f"control/grasp input_topic 必须以 '/' 开头，收到 {input_topic!r}"
         with self._io_lock:
-            if self._core_node is not None and (not input_topic or input_topic == self._cmd_input_topic):
-                return
+            if self._core_node is not None and clean_topic == self._cmd_input_topic:
+                return ""
             self._teardown_core_node_locked()
             core_node = None
             added = False
@@ -876,9 +887,9 @@ class TianyiEefGraspPlugin:
                 )
                 core_node = Node("tianyi2_eef_grasp_core", context=ctx_core)
                 state_pub = core_node.create_publisher(String, self._state_topic, qos)
-                if input_topic and isinstance(input_topic, str) and input_topic.startswith("/"):
-                    core_node.create_subscription(String, input_topic, self._on_grasp_cmd_msg, qos)
-                    self._cmd_input_topic = input_topic
+                if clean_topic:
+                    core_node.create_subscription(String, clean_topic, self._on_grasp_cmd_msg, qos)
+                    self._cmd_input_topic = clean_topic
                 else:
                     self._cmd_input_topic = ""
                 if getattr(self._ros2, "executor_core", None) is not None:
@@ -886,6 +897,7 @@ class TianyiEefGraspPlugin:
                     added = True
                 self._core_node = core_node
                 self._state_pub = state_pub
+                return ""
             except Exception as exc:
                 if core_node is not None:
                     if added and getattr(self._ros2, "executor_core", None) is not None:
@@ -898,6 +910,7 @@ class TianyiEefGraspPlugin:
                     except Exception:
                         pass
                 print(f"[TianyiEefGraspPlugin] WARNING: core grasp bridge init failed ({exc})")
+                return str(exc) if clean_topic else ""
 
     def _teardown_core_node_locked(self) -> None:
         core_node = self._core_node
@@ -916,18 +929,19 @@ class TianyiEefGraspPlugin:
                 pass
 
     def _publish_grasp_state(self, payload: dict) -> None:
-        pub = self._state_pub
-        if pub is None:
-            return
-        try:
-            import json
-            from std_msgs.msg import String
+        with self._io_lock:
+            pub = self._state_pub
+            if pub is None:
+                return
+            try:
+                import json
+                from std_msgs.msg import String
 
-            msg = String()
-            msg.data = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-            pub.publish(msg)
-        except Exception as exc:
-            print(f"[TianyiEefGraspPlugin] WARNING: state/grasp publish failed ({exc})")
+                msg = String()
+                msg.data = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+                pub.publish(msg)
+            except Exception as exc:
+                print(f"[TianyiEefGraspPlugin] WARNING: state/grasp publish failed ({exc})")
 
     def _on_grasp_cmd_msg(self, message) -> None:
         import json
@@ -942,7 +956,20 @@ class TianyiEefGraspPlugin:
         op = str(payload.get("op") or "").strip()
         if not req_id or op not in ("prepare_grasp", "grasp", "hold", "release"):
             return
-        # Reject stale queued commands (> 5 s old when stamp_ms shares wall-clock epoch)
+        # Deduplicate in-flight and completed `req_id`s BEFORE the staleness check so
+        # idempotent retries of an already-completed (or still-executing) command replay
+        # the cached terminal ack instead of falsely aborting a live `armnavi.pick` loop.
+        cached_ack: dict | None = None
+        with self._state_lock:
+            if req_id in self._in_flight_req_ids:
+                return
+            if req_id in self._completed_acks:
+                cached_ack = dict(self._completed_acks[req_id])
+        if cached_ack is not None:
+            self._publish_grasp_state(cached_ack)
+            return
+
+        # Reject stale unseen commands (> 5 s old when stamp_ms shares wall-clock epoch)
         # so an old RELIABLE release/grasp cannot fire unexpectedly after reconnect.
         raw_stamp = payload.get("stamp_ms")
         if (
@@ -963,21 +990,16 @@ class TianyiEefGraspPlugin:
                     "stamp_ms": now_ms,
                 })
                 return
-        cached_ack: dict | None = None
+
         with self._state_lock:
-            if req_id == self._in_flight_req_id:
+            if req_id in self._in_flight_req_ids:
                 return
-            if req_id == self._last_req_id:
-                cached_ack = dict(self._last_ack) if isinstance(self._last_ack, dict) else None
-                already_done = True
+            if req_id in self._completed_acks:
+                cached_ack = dict(self._completed_acks[req_id])
             else:
-                already_done = False
-                self._in_flight_req_id = req_id
-                self._last_req_id = req_id
-                self._last_ack = None
-        if already_done:
-            if cached_ack is not None:
-                self._publish_grasp_state(cached_ack)
+                self._in_flight_req_ids.add(req_id)
+        if cached_ack is not None:
+            self._publish_grasp_state(cached_ack)
             return
 
         # Run in a daemon thread so ROS spin callback never blocks on stage_delay_s / feedback_wait_s
@@ -1026,17 +1048,14 @@ class TianyiEefGraspPlugin:
             }
         finally:
             with self._state_lock:
-                if self._in_flight_req_id == req_id:
-                    self._in_flight_req_id = ""
-                if self._last_req_id == req_id:
-                    if not is_err and ack is not None:
-                        # Cache only terminal success acks for idempotent replay; clear
-                        # `_last_req_id` on transient errors so retries with the same req_id
-                        # re-execute instead of wedging a pick loop.
-                        self._last_ack = dict(ack)
-                    else:
-                        self._last_req_id = ""
-                        self._last_ack = None
+                self._in_flight_req_ids.discard(req_id)
+                if not is_err and ack is not None:
+                    # Cache only terminal success acks (bounded to 16 recent req_ids) for
+                    # idempotent replay; transient errors are never cached so retries run.
+                    self._completed_acks[req_id] = dict(ack)
+                    while len(self._completed_acks) > 16:
+                        oldest_key = next(iter(self._completed_acks))
+                        self._completed_acks.pop(oldest_key, None)
         if ack is not None:
             self._publish_grasp_state(ack)
         return ack or {"schema": "motus.grasp/1", "req_id": req_id, "op": op, "status": "error"}
@@ -1047,9 +1066,8 @@ class TianyiEefGraspPlugin:
             # closed around any held object until `release` is called, so bundle-level
             # arbitration must keep protecting the hand from `hand`/`servo`/`arm_gesture`.
             with self._state_lock:
-                self._last_req_id = ""
-                self._in_flight_req_id = ""
-                self._last_ack = None
+                self._in_flight_req_ids.clear()
+                self._completed_acks.clear()
             self._teardown_core_node_locked()
             node = self._pub_node
             self._pub_node = None
@@ -1154,7 +1172,7 @@ class TianyiEefGraspPlugin:
                 return {"state": "error", "error": str(exc)}
 
     def dispatch(self, action: str, args: dict) -> dict:
-        if action in ("prepare_grasp", "grasp", "hold", "release"):
+        if action in ("prepare_grasp", "grasp", "hold", "release", "stop"):
             with self._cmd_exec_lock:
                 return self._dispatch_inner(action, args)
         return self._dispatch_inner(action, args)
@@ -1368,7 +1386,13 @@ class TianyiEefGraspPlugin:
                     if isinstance(t, str) and t.startswith("/"):
                         in_topic = t
                         break
-            self._ensure_core_bridge(in_topic)
+            bridge_err = self._ensure_core_bridge(in_topic)
+            if bridge_err:
+                return {
+                    "state": "error",
+                    "error": f"eef_grasp control/grasp 桥接失败：{bridge_err}",
+                    "eef_profile": self._eef_profile(),
+                }
             return {
                 "state": "ready",
                 "eef_profile": self._eef_profile(),

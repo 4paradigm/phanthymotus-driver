@@ -657,9 +657,9 @@ class TianyiDeviceBundle:
         }
         arm_motion_action = tool_name in ("arm", "arm_gesture") and bool(action) and action not in arm_non_motion
         arm_release_action = action in arm_releases.get(tool_name, set())
-        needs_hand_guard = self._eef_grasp is not None and (
-            (tool_name == "servo" and action in ("start", "resume"))
-            or (tool_name == "arm_gesture" and arm_motion_action)
+        needs_hand_guard = (
+            (tool_name == "servo" and action in ("start", "resume") and (self._eef_grasp is not None or self._hand is not None))
+            or (self._eef_grasp is not None and tool_name == "arm_gesture" and arm_motion_action)
         )
         needs_arm_guard = arm_servo is not None and (
             (tool_name == "arm_servo" and action != "info")
@@ -669,13 +669,18 @@ class TianyiDeviceBundle:
         )
         if needs_hand_guard or needs_arm_guard:
             # Lock order: `_hand_command_lock` (if needed) -> `_arm_command_lock` (if needed),
-            # preventing check-then-act races between `eef_grasp.grasp` and `servo.start`/`arm_gesture`.
+            # preventing check-then-act races between `eef_grasp.grasp`/`hand.*` and `servo.start`/`arm_gesture`.
             from contextlib import nullcontext
             hand_ctx = self._hand_command_lock if needs_hand_guard else nullcontext()
             arm_ctx = self._arm_command_lock if needs_arm_guard else nullcontext()
             with hand_ctx:
-                if needs_hand_guard:
-                    side = "both" if tool_name == "servo" else str(args.get("side") or "both")
+                if needs_hand_guard and self._eef_grasp is not None:
+                    if tool_name == "servo":
+                        side = "both"
+                    elif tool_name == "arm_gesture" and action == "salute":
+                        side = str(args.get("salute_side") or args.get("side") or "both")
+                    else:
+                        side = str(args.get("side") or "both")
                     hand_problem = self._hand_motion_problem(side)
                     if hand_problem:
                         return {
@@ -711,8 +716,8 @@ class TianyiDeviceBundle:
                             ok or code in ("arm_no_motion", "arm_feedback_timeout")
                         ):
                             self._arm_owner = "arm.move_ctrl"
-                        elif tool_name == "arm" and action in ("move_pos", "stop") and ok:
-                            # Returning motors to position control or stopping arm clears a prior force_position latch.
+                        elif tool_name == "arm" and action == "move_pos" and ok:
+                            # Only returning motors to position control (`arm.move_pos`) clears a prior force_position latch.
                             if self._arm_owner == "arm.move_ctrl":
                                 self._arm_owner = ""
                     return result
@@ -759,15 +764,18 @@ class TianyiDeviceBundle:
     def _hand_motion_problem(self, side: str = "both") -> str:
         if self._eef_grasp is not None and self._eef_grasp.is_holding(side):
             held = self._eef_grasp.held_sides()
+            if not held:
+                return ""
             uncertain = (
                 self._eef_grasp.holding_uncertain_sides()
                 if hasattr(self._eef_grasp, "holding_uncertain_sides")
                 else []
             )
             if uncertain and set(uncertain) >= set(held):
+                release_arg = "both" if len(held) > 1 else held[0]
                 return (
                     f"eef_grasp has no confirmed hand feedback on {held} (conservatively assumed held); "
-                    f"call eef_grasp.release(side={held[0]!r}) to open and clear the latch before "
+                    f"call eef_grasp.release(side={release_arg!r}) to open and clear the latch before "
                     "running conflicting hand/arm-gesture/servo actions"
                 )
             return (

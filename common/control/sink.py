@@ -760,10 +760,12 @@ class ControlSink:
         if max_velocity is None or self._last_values is None or self._last_apply_ms is None:
             return None
         wall_dt = (now - self._last_apply_ms) / 1000.0
-        if wall_dt <= 0:
+        if wall_dt < 0 or (wall_dt == 0 and not self._burst_velocity_window):
             return None
         expected_hz = self.descriptor.expected_hz
         nom_dt = (1.0 / expected_hz) if (self._burst_velocity_window and expected_hz and expected_hz > 0) else 0.0
+        if wall_dt == 0:
+            wall_dt = 1e-6
         if nom_dt > 0.0 and wall_dt < nom_dt:
             # Opt-in socket-bridge jitter handling: when a frame arrives earlier than
             # `1 / expected_hz` in wall time, derive the per-step interval from the
@@ -784,17 +786,16 @@ class ControlSink:
                 if stamp_dt > wall_dt:
                     step_dt = min(stamp_dt, nom_dt)
             checks: list[tuple[tuple[float, ...], float]] = [(self._last_values, step_dt)]
-            if step_dt > wall_dt and self._apply_history:
+            if step_dt > wall_dt and len(self._apply_history) > 1:
                 window_s = _BURST_WINDOW_TICKS * nom_dt
                 anchors: list[tuple[int, int | None, tuple[float, ...]]] = []
-                # Always include the oldest retained entry (catches 1 ms blasts on frame 3)
-                # plus the most recent entry spanning >= 2 nominal periods when present.
-                oldest = self._apply_history[0]
-                if oldest[0] < self._last_apply_ms:
-                    anchors.append(oldest)
-                for entry in reversed(self._apply_history):
-                    if entry[0] < self._last_apply_ms and (now - entry[0]) / 1000.0 >= window_s:
-                        if not anchors or entry is not anchors[0]:
+                # Select earlier frames by index (not strictly `ts < last_apply_ms`) so
+                # same-ms bursts still anchor against frame 1 on frame 3+.
+                prior = list(self._apply_history)[:-1]
+                anchors.append(prior[0])
+                for entry in reversed(prior):
+                    if (now - entry[0]) / 1000.0 >= window_s:
+                        if entry is not anchors[0]:
                             anchors.append(entry)
                         break
                 for ts_h, st_h, vals_h in anchors:

@@ -60,6 +60,7 @@ class LatchedUrdfPublisher:
         self._publisher = None
         self._published = False
         self._last_publish_mono = 0.0
+        self._last_warn_mono = 0.0
         self._cached_xml: str = ""
 
     @property
@@ -71,6 +72,7 @@ class LatchedUrdfPublisher:
         self._publisher = None
         self._published = False
         self._last_publish_mono = 0.0
+        self._last_warn_mono = 0.0
         self._cached_xml: str = ""
 
     def read_urdf(self) -> str:
@@ -92,8 +94,10 @@ class LatchedUrdfPublisher:
         if self._urdf_path is not None:
             try:
                 if self._urdf_path.is_file():
-                    self._cached_xml = self._urdf_path.read_text(encoding="utf-8")
-                    return self._cached_xml
+                    text = self._urdf_path.read_text(encoding="utf-8")
+                    if text.strip():
+                        self._cached_xml = text
+                        return self._cached_xml
             except OSError:
                 pass
         return ""
@@ -111,6 +115,7 @@ class LatchedUrdfPublisher:
         xml = self.read_urdf()
         if not xml:
             return False
+        now_mono = time.monotonic()
         try:
             from std_msgs.msg import String
             if self._publisher is None:
@@ -119,16 +124,22 @@ class LatchedUrdfPublisher:
             msg.data = xml
             result = self._publisher.publish(msg)
             if result is False:
-                log.warning(
-                    "LatchedUrdfPublisher publish returned False on %s; will retry",
-                    self.topic,
-                )
+                self._published = False
+                if (now_mono - self._last_warn_mono) >= 5.0:
+                    self._last_warn_mono = now_mono
+                    log.warning(
+                        "LatchedUrdfPublisher publish returned False on %s; will retry",
+                        self.topic,
+                    )
                 return False
             self._published = True
-            self._last_publish_mono = time.monotonic()
+            self._last_publish_mono = now_mono
             return True
         except Exception as exc:
-            log.warning("LatchedUrdfPublisher failed on %s: %s", self.topic, exc)
+            self._published = False
+            if (now_mono - self._last_warn_mono) >= 5.0:
+                self._last_warn_mono = now_mono
+                log.warning("LatchedUrdfPublisher failed on %s: %s", self.topic, exc)
             return False
 
     def republish_if_stale(self, node, *, interval_s: float = 5.0) -> bool:

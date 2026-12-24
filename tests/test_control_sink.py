@@ -793,6 +793,23 @@ def test_velocity_limit_tolerates_single_burst_jitter_when_opted_in_only():
     assert blast_out.verdict is Verdict.REJECTED
     assert "would move at" in blast_out.reason
 
+    # Same-millisecond (wall_dt == 0) blast MUST NOT bypass max_velocity either:
+    # frame 1 & frame 2 at t=0 ms -> frame 3 at t=0 ms with forged +33 ms stamps is rejected!
+    clock4, apply4 = FakeClock(), Recorder()
+    sink4 = ControlSink(
+        raw,
+        apply4,
+        clock=clock4,
+        wall_clock=clock4,
+        burst_velocity_window=True,
+    )
+    t4 = clock4()
+    assert sink4.submit(message(clock4, [0.0, 0.0], seq=1, stamp_ms=t4)).verdict is Verdict.APPLIED
+    assert sink4.submit(message(clock4, [0.0165, 0.0], seq=2, stamp_ms=t4 + 33)).verdict is Verdict.APPLIED
+    same_ms_blast = sink4.submit(message(clock4, [0.0330, 0.0], seq=3, stamp_ms=t4 + 66))
+    assert same_ms_blast.verdict is Verdict.REJECTED
+    assert "would move at" in same_ms_blast.reason
+
 
 # ── 7. force-torque abort ────────────────────────────────────────────────────
 

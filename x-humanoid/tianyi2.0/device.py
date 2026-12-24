@@ -1994,7 +1994,7 @@ class DepthCameraPlugin:
                 self._torso_cam_pitch_deg = None
         else:
             self._torso_cam_pitch_deg = None
-        self._torso_accuracy_validated = bool(plugin_config.get("torso_accuracy_validated", False))
+        self._torso_accuracy_validated = plugin_config.get("torso_accuracy_validated", False) is True
         self._body_mount = None
         self._last_published_at = 0.0
         self._last_received_at = None
@@ -3971,6 +3971,7 @@ class ArmPlugin:
                 "independent_bilateral_positions": True,
             }
         elif action == "stop":
+            self._sequence.cancel()
             return {"state": "idle"}
         return {"error": f"unknown action: {action}"}
 

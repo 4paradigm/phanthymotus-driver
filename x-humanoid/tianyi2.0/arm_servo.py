@@ -12,8 +12,9 @@ Why a dedicated `arm_servo` card alongside the existing 26-DoF `servo` card:
     the arms.
   * **Exact URDF joint names** (`left_shoulder_pitch_joint..right_wrist_roll_joint`),
     matching `resource/tianyi2_model.urdf` and `StatePlugin` (`joints` card).
-  * **`frame: "torso_link"`** and explicit per-arm `tip_link` (`left_palm_link`,
-    `right_palm_link`) so `ik` chains contain zero non-active leg/waist joints.
+  * **`frame: "torso_link"`** (with `ik` inferring per-arm `tip_link` directly
+    from the latched URDF chains: `left_palm_link`, `right_palm_link`) so `ik`
+    chains contain zero non-active leg/waist joints.
   * **Latched URDF topic** (`/{ns}/arm_servo/urdf`) published via
     `common.control.LatchedUrdfPublisher` (RELIABLE + TRANSIENT_LOCAL), so ActuCore
     `ik` fetches Tianyi's URDF over DDS with zero path configuration.
@@ -541,6 +542,7 @@ class TianyiArmServoPlugin:
 
         delegate_config = False
         delegate_info = False
+        prev_state = None
         with self._lock:
             if self._running:
                 if topic == self._input_topic:
@@ -551,6 +553,12 @@ class TianyiArmServoPlugin:
                 else:
                     return {"state": "error", "error": "arm_servo 正在运行，切换 input_topic 前请先 stop"}
             else:
+                prev_state = (
+                    self._dry_run,
+                    self._arm_speed,
+                    self._descriptor_raw,
+                    self._descriptor,
+                )
                 if arg_dry_run is not None:
                     self._dry_run = arg_dry_run
                 if arg_speed is not None:
@@ -586,6 +594,14 @@ class TianyiArmServoPlugin:
             self._open(topic)
         except Exception as exc:
             self._stop_stream()
+            if prev_state is not None:
+                with self._lock:
+                    (
+                        self._dry_run,
+                        self._arm_speed,
+                        self._descriptor_raw,
+                        self._descriptor,
+                    ) = prev_state
             return {"state": "error", "error": f"启动 arm_servo 失败：{exc}"}
 
         with self._lock:
@@ -624,10 +640,13 @@ class TianyiArmServoPlugin:
                     return {"state": "error", "error": "arm_servo 未启动，请先在画布启动后再 resume"}
                 sink = self._sink
             # Re-anchor slew baseline BEFORE clearing `_paused` so no command slips in
-            # against a stale pre-pause baseline.
+            # against a stale pre-pause baseline. In live mode without fresh feedback,
+            # reset the sink so `_on_message` refuses commands until `/arm/status` arrives.
             measured = self._fresh_measured_arm_pose()
             if measured is not None:
                 sink.rebase(measured[0] + measured[1])
+            elif not self._dry_run:
+                sink.reset()
             with self._lock:
                 self._paused = False
         return self._info()
@@ -639,7 +658,10 @@ class TianyiArmServoPlugin:
                 topic = self._input_topic
                 self._running = False
                 self._paused = False
-            self._hold()
+            try:
+                self._hold()
+            except Exception as exc:
+                print(f"[arm_servo] WARNING: hold during stop failed ({exc})", flush=True)
             with self._lock:
                 self._input_topic = ""
                 sink = self._sink
@@ -807,9 +829,10 @@ class TianyiArmServoPlugin:
         with self._sink_lock:
             with self._lock:
                 sink = self._sink
+                running = self._running
                 paused = self._paused
                 dry_run = self._dry_run
-            if sink is None or paused:
+            if sink is None or not running or paused:
                 return
             # Check safety gate BEFORE sink.submit() so blocked commands NEVER advance
             # ControlSink._last_values or overwrite _last_outcome to APPLIED.
@@ -855,8 +878,9 @@ class TianyiArmServoPlugin:
         with self._sink_lock:
             with self._lock:
                 sink = self._sink
+                running = self._running
                 paused = self._paused
-            if sink is None or paused:
+            if sink is None or not running or paused:
                 return
             outcome = sink.tick()
         if outcome is not None:
@@ -960,6 +984,7 @@ class TianyiArmServoPlugin:
         del gripper  # Arms-only card; hands are owned by HandPlugin.
         with self._lock:
             if self._paused or not self._running:
+                self._apply_aborted = True
                 return
             dry_run = self._dry_run
             arm_speed = self._arm_speed
@@ -977,6 +1002,7 @@ class TianyiArmServoPlugin:
             return
         if not self._publish_arms(values[LEFT_ARM], values[RIGHT_ARM], arm_speed=arm_speed):
             self._apply_aborted = True
+            self._record(Verdict.ABORTED.value, "双臂指令发布失败（/arm/cmd_pos publish error）")
             return
         with self._lock:
             self._last_values = [float(v) for v in values]
@@ -987,23 +1013,27 @@ class TianyiArmServoPlugin:
         publisher = self._arm_pub
         if publisher is None:
             return False
-        from bodyctrl_msgs.msg import CmdSetMotorPosition, SetMotorPosition
+        try:
+            from bodyctrl_msgs.msg import CmdSetMotorPosition, SetMotorPosition
 
-        spd = float(self._arm_speed if arm_speed is None else arm_speed)
-        message = CmdSetMotorPosition()
-        commands = []
-        for base_id, pose in ((ARM_MOTOR_BASE["left"], left), (ARM_MOTOR_BASE["right"], right)):
-            for i, radians in enumerate(pose):
-                cmd = SetMotorPosition()
-                motor_id = base_id + i
-                cmd.name = motor_id
-                cmd.pos = float(radians)
-                cmd.spd = spd
-                cmd.cur = _RATED_MOTOR_CURRENT_A[motor_id]
-                commands.append(cmd)
-        message.cmds = commands
-        publisher.publish(message)
-        return True
+            spd = float(self._arm_speed if arm_speed is None else arm_speed)
+            message = CmdSetMotorPosition()
+            commands = []
+            for base_id, pose in ((ARM_MOTOR_BASE["left"], left), (ARM_MOTOR_BASE["right"], right)):
+                for i, radians in enumerate(pose):
+                    cmd = SetMotorPosition()
+                    motor_id = base_id + i
+                    cmd.name = motor_id
+                    cmd.pos = float(radians)
+                    cmd.spd = spd
+                    cmd.cur = _RATED_MOTOR_CURRENT_A[motor_id]
+                    commands.append(cmd)
+            message.cmds = commands
+            publisher.publish(message)
+            return True
+        except Exception as exc:
+            print(f"[arm_servo] WARNING: /arm/cmd_pos publish failed ({exc})", flush=True)
+            return False
 
     def _hold(self):
         """Hold current pose on pause / watchdog expiry / stop.

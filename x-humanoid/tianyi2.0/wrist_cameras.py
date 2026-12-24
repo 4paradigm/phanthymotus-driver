@@ -234,8 +234,10 @@ def _validated_wrist_extrinsics(raw, side: str) -> dict | None:
     Never fabricates unmeasured extrinsics: returns None when absent, and raises
     ValueError if a configured block is malformed.
     """
-    if not isinstance(raw, dict) or not raw:
+    if raw is None or raw == {}:
         return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"wrist_camera extrinsics must be an object, got {type(raw).__name__}")
     parent_frame = str(
         raw.get("parent_frame")
         or ("left_palm_link" if side == "left" else "right_palm_link")
@@ -256,21 +258,21 @@ def _validated_wrist_extrinsics(raw, side: str) -> dict | None:
                            for row in mat for v in row)):
             raise ValueError("wrist_camera extrinsics.matrix must be a finite 4x4 matrix")
         m = [[float(v) for v in row] for row in mat]
-        if any(abs(m[3][c] - (1.0 if c == 3 else 0.0)) > 1e-4 for c in range(4)):
+        if any(abs(m[3][c] - (1.0 if c == 3 else 0.0)) > 1e-5 for c in range(4)):
             raise ValueError("wrist_camera extrinsics.matrix bottom row must be [0, 0, 0, 1]")
         # Verify upper-left 3x3 is a right-handed orthonormal rotation matrix (SO(3)).
         for i in range(3):
             for j in range(3):
                 dot = sum(m[k][i] * m[k][j] for k in range(3))
                 target = 1.0 if i == j else 0.0
-                if abs(dot - target) > 1e-2:
+                if abs(dot - target) > 1e-4:
                     raise ValueError("wrist_camera extrinsics.matrix rotation block must be orthonormal")
         det = (
             m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
             - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
             + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
         )
-        if abs(det - 1.0) > 1e-2:
+        if abs(det - 1.0) > 1e-4:
             raise ValueError(f"wrist_camera extrinsics.matrix rotation must have det=+1 (got {det:.4f})")
         out["matrix"] = m
     else:
@@ -443,7 +445,12 @@ class WristCameraPlugin:
         self._extrinsics_by_side = {}
         self._extrinsics_errors = {}
         raw_extr = plugin_cfg.get('extrinsics')
-        if isinstance(raw_extr, dict):
+        if raw_extr is not None and not isinstance(raw_extr, dict):
+            msg = f"wrist_camera extrinsics must be a mapping of side->extrinsics, got {type(raw_extr).__name__}"
+            self._extrinsics_errors['left'] = msg
+            self._extrinsics_errors['right'] = msg
+            print(f"[wrist_camera] WARNING: {msg}")
+        elif isinstance(raw_extr, dict):
             for side in ('left', 'right'):
                 try:
                     validated = _validated_wrist_extrinsics(raw_extr.get(side), side)

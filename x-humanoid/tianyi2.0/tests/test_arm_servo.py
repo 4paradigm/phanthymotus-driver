@@ -1122,8 +1122,14 @@ def test_arm_move_ctrl_owner_latched_and_released_by_arm_stop(monkeypatch, ros_s
     blocked = bundle.dispatch("arm_servo", {"action": "start", "input_topic": "/actucore/ik/cmd"})
     assert blocked["state"] == "error" and "arm.move_ctrl" in blocked["error"]
 
-    # arm.stop clears _arm_owner and allows arm_servo.start to succeed
+    # arm.stop does NOT switch motors out of force_position mode, so _arm_owner stays latched;
+    # arm.move_pos returns motors to position control and allows arm_servo.start to succeed.
     assert bundle.dispatch("arm", {"action": "stop"})["state"] == "ok"
+    assert bundle._arm_owner == "arm.move_ctrl"
+    still_blocked = bundle.dispatch("arm_servo", {"action": "start", "input_topic": "/actucore/ik/cmd"})
+    assert still_blocked["state"] == "error" and "arm.move_ctrl" in still_blocked["error"]
+
+    assert bundle.dispatch("arm", {"action": "move_pos"})["state"] == "ok"
     assert bundle._arm_owner == ""
     started = bundle.dispatch("arm_servo", {"action": "start", "input_topic": "/actucore/ik/cmd"})
     assert started["state"] == "running"
@@ -1220,15 +1226,37 @@ def test_eef_grasp_transient_error_not_cached_for_same_req_id():
     published = []
     card._publish_grasp_state = lambda ack: published.append(ack)
 
-    # First attempt fails transiently -> error published, NOT cached under _last_req_id
+    # First attempt fails transiently -> error published, NOT cached under _completed_acks
     ack1 = card._handle_grasp_cmd("req-retry-1", "grasp", {"side": "left"})
     assert ack1["status"] == "error"
-    assert card._last_req_id == ""
-    assert card._last_ack is None
+    assert "req-retry-1" not in card._completed_acks
+    assert "req-retry-1" not in card._in_flight_req_ids
 
     # Retrying with the exact same req_id re-executes and succeeds, then caches terminal done ack
     ack2 = card._handle_grasp_cmd("req-retry-1", "grasp", {"side": "left"})
     assert ack2["status"] == "done"
+    assert attempts["n"] == 2
+    assert "req-retry-1" in card._completed_acks
+
+    # Even if a retry arrives > 5 s later carrying the original stamp_ms, the cached done ack
+    # must replay (instead of falsely emitting a stale error and aborting armnavi.pick)!
+    import json as _json
+    import time as _time
+
+    published.clear()
+    old_stamp_ms = int(_time.time() * 1000) - 8000
+    card._on_grasp_cmd_msg(
+        types.SimpleNamespace(
+            data=_json.dumps({
+                "schema": "motus.grasp/1",
+                "req_id": "req-retry-1",
+                "op": "grasp",
+                "side": "left",
+                "stamp_ms": old_stamp_ms,
+            })
+        )
+    )
+    assert len(published) == 1 and published[0]["status"] == "done"
     assert attempts["n"] == 2
 
 
@@ -1288,6 +1316,97 @@ def test_bundle_and_bridged_grasp_cmd_no_abba_deadlock():
     assert not t1.is_alive() and not t2.is_alive(), "ABBA deadlock detected!"
     assert results["bridged"]["status"] == "done"
     assert results["mcp"]["released"] is True
+
+
+def test_arm_servo_failed_start_restores_dry_run_and_speed(monkeypatch, ros_stubs):
+    """If `_open()` fails during `start`, `dry_run` and `arm_speed` must roll back cleanly."""
+    ros2 = _fake_ros2()
+    card = arm_servo_mod.TianyiArmServoPlugin({"dry_run": True, "arm_speed": 0.5}, "tianyi", ros2)
+
+    def _boom(topic):
+        raise RuntimeError("simulated DDS failure")
+
+    monkeypatch.setattr(card, "_open", _boom)
+    res = card.dispatch("start", {"input_topic": "/actucore/ik/cmd", "dry_run": False, "arm_speed": 1.0})
+    assert res["state"] == "error"
+    assert card._dry_run is True
+    assert card._arm_speed == pytest.approx(0.5)
+    assert card._descriptor.max_velocity[0] == pytest.approx(0.5)
+
+
+def test_bundle_blocks_arm_gesture_salute_on_salute_side_when_holding(monkeypatch, ros_stubs):
+    """`arm_gesture.salute(salute_side='left', side='right')` moves the left arm/hand and
+    must be blocked when `eef_grasp` is holding an object in the left hand."""
+    import threading
+
+    if "cv2" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "cv2", types.ModuleType("cv2"))
+    # Stub heavy optional imports just like `test_arm_move_ctrl_owner_latched_and_released_by_arm_stop`
+    for mod_name in ("ext_devices", "bridge_integration", "slamtec_client", "fastapi", "uvicorn",
+                     "starlette", "starlette.applications", "starlette.routing", "starlette.responses"):
+        if mod_name not in sys.modules:
+            m = types.ModuleType(mod_name)
+            m.DEFAULT_SENDER_PATH = ""
+            m.DEFAULT_SENDER_PORT = 0
+            m.probe_remote_host = lambda *a, **kw: None
+            m.enable = lambda *a, **kw: None
+            m.SlamtecClient = object
+            m.FastAPI = object
+            m.Starlette = object
+            m.Route = object
+            m.JSONResponse = object
+            monkeypatch.setitem(sys.modules, mod_name, m)
+    if "mcp" not in sys.modules:
+        mcp_mod = types.ModuleType("mcp")
+        mcp_server = types.ModuleType("mcp.server")
+        mcp_fast = types.ModuleType("mcp.server.fastmcp")
+        mcp_fast.FastMCP = object
+        monkeypatch.setitem(sys.modules, "mcp", mcp_mod)
+        monkeypatch.setitem(sys.modules, "mcp.server", mcp_server)
+        monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", mcp_fast)
+    rclpy_ctx_mod = types.ModuleType("rclpy.context")
+    rclpy_ctx_mod.Context = object
+    monkeypatch.setitem(sys.modules, "rclpy.context", rclpy_ctx_mod)
+    sys.modules["rclpy"].Context = object
+    exec_mod = types.ModuleType("rclpy.executors")
+    exec_mod.MultiThreadedExecutor = object
+    monkeypatch.setitem(sys.modules, "rclpy.executors", exec_mod)
+
+    main_spec = importlib.util.spec_from_file_location("tianyi_main_salute_guard", TIANYI_DIR / "main.py")
+    main_mod = importlib.util.module_from_spec(main_spec)
+    main_spec.loader.exec_module(main_mod)
+    eef_spec = importlib.util.spec_from_file_location("tianyi_eef_salute_guard", TIANYI_DIR / "eef_grasp.py")
+    eef_mod = importlib.util.module_from_spec(eef_spec)
+    eef_spec.loader.exec_module(eef_mod)
+
+    class _FakeArmGesture:
+        PREFIX = "arm_gesture"
+        def get_tool(self):
+            return {"name": "arm_gesture", "type": "actuator"}
+        def is_active(self):
+            return False
+        def dispatch(self, action, args):
+            return {"state": "ok", "action": action}
+
+    bundle = object.__new__(main_mod.TianyiDeviceBundle)
+    bundle._arm = None
+    bundle._arm_gesture = _FakeArmGesture()
+    bundle._arm_owner = ""
+    bundle._arm_command_lock = threading.RLock()
+    bundle._arm_servo = None
+    bundle._servo = None
+    bundle._eef_grasp = eef_mod.TianyiEefGraspPlugin({}, "tianyi", ros2=None)
+    bundle._eef_grasp._holding_sides.add("left")
+    bundle._hand = None
+    bundle._hand_command_lock = threading.RLock()
+    bundle._loco_servo = None
+    bundle._plugins = [bundle._arm_gesture, bundle._eef_grasp]
+    bundle._started_plugins = set(bundle._plugins)
+
+    blocked = bundle.dispatch("arm_gesture", {"action": "salute", "salute_side": "left", "side": "right"})
+    assert blocked["state"] == "error" and blocked.get("owner") == "eef_grasp"
+    allowed = bundle.dispatch("arm_gesture", {"action": "salute", "salute_side": "right"})
+    assert allowed["state"] == "ok"
 
 
 
