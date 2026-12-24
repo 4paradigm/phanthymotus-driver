@@ -1,6 +1,8 @@
 """DACH_TRON2A kinematics in base_Link; SI units and native vendor order."""
 import json
 import math
+import os
+import stat
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from itertools import combinations
@@ -14,6 +16,7 @@ from state import ARM_LOWER, ARM_UPPER, HEAD_RAD_LIMITS
 # CAD matched against tron2_sim MuJoCo geoms; physical sh-tron2 site survey pending.
 CALIBRATION_VERIFIED = False
 DEFAULT_SCENE = Path(__file__).with_name("safety_scene.json")
+SCENE_ROOTS = (Path("/config/tron2"), Path("/work"))
 SIDES = (("L", "left"), ("R", "right"))
 # Historical TRON2 handeye.json and robot_model.py at d6e31601. D405
 # optical (+right, +down, +forward) -> TCP, no renderer axis flip.
@@ -81,6 +84,18 @@ class DachFK:
             for jaw in "ab":
                 self.frames.append((mount, f"finger_{s}_{jaw}_tip", None, np.eye(4)))
 
+        # Cache constant transforms only. Every result must own fresh matrices.
+        self._base = {"base_Link": np.eye(4)}
+        self._moving = []
+        for parent, child, i, fixed in self.frames:
+            if i is None and parent in self._base:
+                self._base[child] = self._base[parent] @ fixed
+            else:
+                # Identity jaw mounts only need a copy of the parent.
+                if i is None and np.array_equal(fixed, np.eye(4)):
+                    fixed = None
+                self._moving.append((parent, child, i, fixed))
+
     def __call__(self, q):
         q = np.asarray(q, dtype=float)
         if q.shape != (16,) or not ((q >= self.lower) & (q <= self.upper)).all():
@@ -88,9 +103,10 @@ class DachFK:
         angles = q[:, None, None]
         local = self.origin.copy()
         local[:, :3, :3] += np.sin(angles) * self.skew + (1 - np.cos(angles)) * self.square
-        world = {"base_Link": np.eye(4)}
-        for parent, child, i, fixed in self.frames:
-            world[child] = world[parent] @ (fixed if i is None else local[i])
+        world = {name: matrix.copy() for name, matrix in self._base.items()}
+        for parent, child, i, fixed in self._moving:
+            transform = fixed if i is None else local[i]
+            world[child] = world[parent].copy() if transform is None else world[parent] @ transform
         return world
 
 
@@ -164,16 +180,56 @@ def _counter(center_xy, radius_m, z_m, angle_step_rad, segments, wall_radius_m,
         yield StaticObstacle(f"front_wall_{i}", wall, wall_half_extents, rotation)
 
 
+def _configured_scene(value):
+    """Resolve inside the original trusted root, then pin each directory while opening."""
+    path = Path(value)
+    root = next((base for base in SCENE_ROOTS if base in path.parents), None)
+    if root is None or not path.is_absolute() or ".." in path.parts:
+        raise ValueError("TRON2_SAFETY_SCENE must be under /config/tron2 or /work")
+    try:
+        resolved = path.resolve(strict=True)
+        if root.resolve(strict=True) != root or root not in resolved.parents or not resolved.is_file():
+            raise ValueError("Invalid TRON2_SAFETY_SCENE file or root")
+        # Reopening the canonical path by name would permit a symlink swap.
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        directory = os.open(resolved.anchor, flags | os.O_DIRECTORY)
+        try:
+            for part in resolved.parts[1:-1]:
+                parent = directory
+                directory = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+                os.close(parent)
+            fd = os.open(resolved.name, flags | os.O_NONBLOCK, dir_fd=directory)
+        finally:
+            os.close(directory)
+        with os.fdopen(fd, encoding="utf-8") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("TRON2_SAFETY_SCENE must be a regular file")
+            return json.load(stream)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("Cannot open TRON2_SAFETY_SCENE") from exc
+
+
 def load_scene(scene_path=None):
-    """Read a trusted driver scene, not station state. Never silently fall back."""
-    path = DEFAULT_SCENE if scene_path is None else Path(scene_path)
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if data["frame"] != "base_Link" or not data["static_obstacles"]:
-        raise ValueError("Expected static obstacles in base_Link")
-    static = [StaticObstacle(**item) for item in data["static_obstacles"]]
-    if data.get("name") == "shanghai_frontdesk" or "counter" in data:
-        static.extend(_counter(**data["counter"]))
-    objects = [ContactableObject(**item) for item in data.get("contactable", [])]
+    """Explicit paths are trusted; re-evaluate the deployment override on every reload."""
+    override = os.getenv("TRON2_SAFETY_SCENE") if scene_path is None else None
+    if override:
+        data = _configured_scene(override)
+    else:
+        path = DEFAULT_SCENE if scene_path is None else Path(scene_path)
+        data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        if data["frame"] != "base_Link" or not data["static_obstacles"]:
+            raise ValueError("Expected static obstacles in base_Link")
+        if not isinstance(data.get("contactable", []), list):
+            raise ValueError("Expected a list of contactable objects")
+        static = [StaticObstacle(**item) for item in data["static_obstacles"]]
+        if data.get("name") == "shanghai_frontdesk" or "counter" in data:
+            static.extend(_counter(**data["counter"]))
+        objects = [ContactableObject(**item) for item in data.get("contactable", [])]
+    except (KeyError, TypeError, OverflowError) as exc:
+        raise ValueError("Invalid safety scene data") from exc
+    if override and any(box.margin_m < .015 for box in static):
+        raise ValueError("TRON2_SAFETY_SCENE requires static margins of at least 0.015 m")
     return static, objects
 
 

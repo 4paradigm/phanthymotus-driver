@@ -34,9 +34,15 @@ def segment_segment_distance(a, b, c, d):
     best = np.minimum(np.minimum(point_segment(w, u, uu), point_segment(w + v, u, uu)),
                       np.minimum(point_segment(-w, v, vv), point_segment(u - w, v, vv)))
     # Interior stationary point. Avoid cancellation in uu*vv - uv**2.
-    n = np.cross(u, v)
+    def cross(p, q):
+        # Last axis is always XYZ. Avoid three np.cross axis-dispatch passes.
+        x, y, z = p[..., 0], p[..., 1], p[..., 2]
+        a, b, c = q[..., 0], q[..., 1], q[..., 2]
+        return np.stack((y*c - z*b, z*a - x*c, x*b - y*a), axis=-1)
+
+    n = cross(u, v)
     nn = _dot(n, n)
-    s, t = _dot(np.cross(w, v), n), _dot(np.cross(w, u), n)
+    s, t = _dot(cross(w, v), n), _dot(cross(w, u), n)
     interior = (nn > 0) & (s >= 0) & (s <= nn) & (t >= 0) & (t <= nn)
     return np.sqrt(np.where(interior, np.minimum(best, _div(_dot(w, n)**2, nn)), best))
 
@@ -98,6 +104,54 @@ def _edge_normal(mid, direction, h, r):
     return normal[0] - dx * scale, normal[1] - dy * scale, normal[2] - dz * scale
 
 
+# Midpoints in box coordinates: one coordinate free, two fixed at ±1.
+_EDGE_MIDS = np.array([np.roll((0., a, b), i) for i in range(3)
+                       for a in (-1., 1.) for b in (-1., 1.)])
+
+
+def _box_edge_normals(center, edges, h, r):
+    """Closest residuals for all twelve segments in the cylinder frame."""
+    mid = center + _EDGE_MIDS @ edges
+    direction = np.repeat(edges, 4, axis=0)
+    x, y, z = mid.T
+    dx, dy, dz = direction.T
+
+    def residual(t):
+        u, v, w = x + t * dx, y + t * dy, z + t * dz
+        scale = 1. - r / np.maximum(r, np.hypot(u, v))
+        return np.stack((u * scale, v * scale, w - np.clip(w, -h, h)), axis=1)
+
+    start, end = residual(-1.), residual(1.)
+    left = _dot(start, direction) >= 0
+    right = _dot(end, direction) <= 0
+    interior = ~(left | right)
+    normals = np.where(left[:, None], start, end)
+    if interior.any():
+        # Only an edge minimum outside both the disk and the axial interval
+        # needs a rim solve. Otherwise the radial minimum already attains it.
+        t = -_div(x * dx + y * dy, dx * dx + dy * dy)
+        t = np.clip(t, -1., 1.)
+        rim = interior & (np.abs(z + t * dz) > h)
+        if rim.any():
+            # Bisect the monotone half-derivative for all rim cases together.
+            # Keep precision for nearly tangent edges before normalizing.
+            lo, hi = np.full_like(t, -1.), np.ones_like(t)
+            slope, intercept = dx * dx + dy * dy, x * dx + y * dy
+            for _ in range(44):
+                s = (lo + hi) * .5
+                rho = np.hypot(x + s * dx, y + s * dy)
+                w = z + s * dz
+                derivative = (slope * s + intercept) * (1. - r / np.maximum(r, rho))
+                derivative += dz * (w - np.clip(w, -h, h))
+                move = derivative < 0
+                lo, hi = np.where(move, s, lo), np.where(move, hi, s)
+            t = np.where(rim, (lo + hi) * .5, t)
+        n = residual(t)
+        n -= (_dot(n, direction) / _dot(direction, direction))[:, None] * direction
+        normals[interior] = n[interior]
+    return normals
+
+
 def _cylinder_distance(axis, h, r, offset, generators):
     """Distance to a centred segment (one half-vector) or OBB (three).
 
@@ -113,17 +167,26 @@ def _cylinder_distance(axis, h, r, offset, generators):
     frame = np.stack((u, np.cross(axis, u), axis), axis=1)
     center = offset @ frame
     edges = generators @ frame
-    normals = []
     if len(edges) == 1:
-        normals.append(_edge_normal(center.tolist(), edges[0].tolist(), h, r))
+        normals = np.array([_edge_normal(center.tolist(), edges[0].tolist(), h, r)])
     else:
-        normals.extend(edges)
-        for i, edge in enumerate(edges):
-            a, b = edges[i - 1], edges[i - 2]
-            for mid in (center + a, center - a):
-                normals.append(_edge_normal((mid + b).tolist(), edge.tolist(), h, r))
-                normals.append(_edge_normal((mid - b).tolist(), edge.tolist(), h, r))
-    normals = np.asarray(normals)
+        # Dual axes are face normals even for rounded rotations. A positive
+        # support gap attained inside the finite face is the exact distance.
+        inverse = np.linalg.inv(edges)
+        faces = inverse.T / np.linalg.norm(inverse.T, axis=1)[:, None]
+        for i, n in enumerate(faces):
+            d = n @ center
+            radial = math.hypot(n[0], n[1])
+            gap = abs(d) - sum(abs(edges @ n)) - h * abs(n[2]) - r * radial
+            if gap <= 0:
+                continue
+            n = n if d >= 0 else -n
+            scale = r / radial if radial else 0.
+            point = np.array([n[0] * scale, n[1] * scale, h * np.sign(n[2])]) + gap * n
+            coords = (point - center) @ inverse
+            if abs(coords[i - 1]) < 1. and abs(coords[i - 2]) < 1.:
+                return float(gap)
+        normals = np.vstack((faces, _box_edge_normals(center, edges, h, r)))
     lengths = np.sqrt(_dot(normals, normals))
     gaps = np.abs(normals @ center) - np.abs(normals @ edges.T).sum(axis=1)
     gaps -= h * np.abs(normals[:, 2]) + r * np.hypot(normals[:, 0], normals[:, 1])
@@ -365,6 +428,7 @@ class CollisionGuard:
         if holding is True and held is None:
             raise ValueError("missing held object specification")
         names, radius, local = self._names, self._radius, self._local
+        cylinder = False
         links = names
         left, right = self._pairs
         if held is not None:
@@ -373,9 +437,11 @@ class CollisionGuard:
             links += (self.tcp_links[held.arm],)
             names += ("held_object",)
             radius = np.append(radius, held.radius)
-            delta = held.half_axis(self.held_axis_in_tcp)
-            ends = [held.offset_in_tcp - delta, held.offset_in_tcp + delta]
-            local = np.concatenate((local, [ends]))
+            cylinder = held.shape == "cylinder"
+            if not cylinder:
+                delta = held.half_axis(self.held_axis_in_tcp)
+                ends = [held.offset_in_tcp - delta, held.offset_in_tcp + delta]
+                local = np.concatenate((local, [ends]))
             adjacent = self.held_ignore_links.get(held.arm, ())
             other = np.array([i for i, link in enumerate(self._names) if link not in adjacent], int)
             left = np.concatenate((left, np.full_like(other, len(self._names))))
@@ -387,9 +453,11 @@ class CollisionGuard:
         _rotation(rotation)
         if np.any(np.abs(transforms[:, 3] - (0, 0, 0, 1)) > 1e-8):
             raise ValueError("invalid FK transform")
-        world = local @ rotation.swapaxes(1, 2) + transforms[:, None, :3, 3]
+        world = np.empty((len(links), 2, 3))
+        count = len(local)
+        np.matmul(local, rotation[:count].swapaxes(1, 2), out=world[:count])
+        world[:count] += transforms[:count, None, :3, 3]
         a, b = world[:, 0], world[:, 1]
-        cylinder = held is not None and held.shape == "cylinder"
         if cylinder:
             axis = rotation[-1] @ (held.axis_in_tcp or self.held_axis_in_tcp)
             axis /= np.linalg.norm(axis)
@@ -422,8 +490,12 @@ class CollisionGuard:
             # World AABBs lower-bound distance. Cull only when a box cannot
             # improve the exact minimum or affect fingertip slowdown.
             span = np.abs(a - b) * 0.5
-            offset = np.abs(((a + b) * 0.5)[:, None] - centers)
-            lower = (offset - span[:, None] - outer).max(axis=-1)
+            mid = (a + b) * .5
+            # Axiswise 2-D arrays avoid materializing a links × boxes × 3 tensor.
+            def lower_axis(k):
+                return np.abs(mid[:, k, None] - centers[:, k]) - span[:, k, None] - outer[:, k]
+
+            lower = np.maximum(np.maximum(lower_axis(0), lower_axis(1)), lower_axis(2))
             lower -= radius[:, None] + margins
             n = len(self.static_obstacles)
             if objects:

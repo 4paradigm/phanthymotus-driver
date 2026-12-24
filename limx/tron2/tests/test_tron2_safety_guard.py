@@ -1,6 +1,9 @@
 """Offline DACH TRON2A geometry, real guards and captured vendor packets."""
 import asyncio
 import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -9,6 +12,7 @@ import numpy as np
 
 from common.control.collision_guard import ContactableObject, HeldObjectSpec
 import safety_guard
+import safety_model
 from safety_model import build_guard
 from test_loco_servo_arm import feed, message, real_transport_plugin
 from vendor import MoveError, safety_for
@@ -293,6 +297,64 @@ class GuardedTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.guard_call("check_safety", **query)["safe"])
         self.assertEqual(self.socket.packets, [])
 
+    def test_scene_override_reload(self):
+        key = "TRON2_SAFETY_SCENE"
+        self.assertEqual(safety_model.SCENE_ROOTS, (Path("/config/tron2"), Path("/work")))
+        with TemporaryDirectory() as tmp, patch.dict(os.environ):
+            os.environ.pop(key, None)
+            self.safety.reload_scene()
+            default = self.safety.status()["static_obstacles"]
+            self.assertIn("low_table", default)
+            self.safety.set_holding(HELD)
+            base = Path(tmp).resolve()
+            roots = (base / "config/tron2", base / "work")
+            scene = json.loads(safety_model.DEFAULT_SCENE.read_text())
+            with patch.object(safety_model, "SCENE_ROOTS", roots):
+                for root in roots:
+                    root.mkdir(parents=True)
+                    scene["static_obstacles"][0]["name"] = root.name
+                    path = root / "site.json"
+                    path.write_text(json.dumps(scene))
+                    os.environ[key] = str(path)
+                    self.safety.reload_scene()
+                    self.assertIn(root.name, self.safety.status()["static_obstacles"])
+                    self.assertIs(self.safety.guard.held_object, HELD)
+                    self.assertIs(self.safety.guard.dynamic_intrusion_provider, self.safety.intrusion)
+                os.environ[key] = ""
+                self.safety.reload_scene()
+                self.assertEqual(self.safety.status()["static_obstacles"], default)
+
+    def test_scene_override_rejects_escapes_without_replacing_guard(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ):
+            base = Path(tmp).resolve()
+            root, outside, alias = base / "work", base / "work-other", base / "config"
+            root.mkdir()
+            outside.mkdir()
+            alias.symlink_to(outside, target_is_directory=True)
+            valid = safety_model.DEFAULT_SCENE.read_text()
+            (outside / "scene.json").write_text(valid)
+            (root / "scene.json").write_text(valid)
+            (root / "bad.json").write_text("{")
+            (root / "empty.json").write_text("{}")
+            reduced = json.loads(valid)
+            reduced["static_obstacles"][0]["margin_m"] = .001
+            (root / "reduced.json").write_text(json.dumps(reduced))
+            (root / "link").symlink_to(outside, target_is_directory=True)
+            (root / "escape.json").symlink_to(outside / "scene.json")
+            original = self.safety.guard
+            with patch.object(safety_model, "SCENE_ROOTS", (root, alias)):
+                for path in ("scene.json", " ", outside / "scene.json", alias / "scene.json",
+                             root / "../work/scene.json", root / "link/scene.json", root / "escape.json",
+                             root / "missing.json", root, root / "bad.json",
+                             root / "empty.json", root / "reduced.json"):
+                    with self.subTest(path=path):
+                        os.environ["TRON2_SAFETY_SCENE"] = str(path)
+                        with self.assertRaises(ValueError):
+                            self.safety.reload_scene()
+                        self.assertIs(self.safety.guard, original)
+                # A trusted caller may still explicitly select a file outside these roots.
+                self.assertTrue(build_guard(outside / "scene.json").static_obstacles)
+
     def test_mcp_dry_run_and_scene(self):
         call = self.guard_call
 
@@ -317,7 +379,9 @@ class GuardedTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.socket.packets, [])
 
     async def test_stream_rejects_collision_before_servo_or_grippers(self):
-        self.socket.feedback.q = BELOW
+        # The first velocity-limited step must cross the lip, not start inside it.
+        self.socket.feedback.q = [a + .12 * (b - a) for a, b in zip(BELOW, ABOVE)]
+        self.assertTrue(self.safety.guard.check_pose(self.socket.feedback.q).safe)
         await self.card.call({"action": "start", "input_topic": "/test/safety"})
         self.addAsyncCleanup(self.card.close)
         msg = message()
@@ -478,7 +542,7 @@ class GuardedTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_stream_caps_grippers_before_reaching_contact(self):
         self.safety.set_contactable([bottle(.2)])
         start = APPROACH.copy()
-        start[0] += .1
+        start[0] += .006  # Just outside approach, within one velocity-limited step.
         self.socket.feedback.q = start
         self.assertFalse(self.safety.guard.check_pose(start).in_contactable_approach)
         await self.card.call({"action": "start", "input_topic": "/test/gripper_limits"})

@@ -116,20 +116,71 @@ def solve_tcp_ik(arm, target_pos_m, target_rot, q_seed, *, fk=None, collision_gu
     return IKResult(False, (), *residual, reason)
 
 
-def _support_surface(x, y, z, footprint):
-    """Known level tops only. The actual chord footprint is smaller than its OBBs."""
-    from common.control.collision_guard import StaticObstacle
-    from safety_model import _counter
+def _surfaces(guard):
+    """Return the actual table and the complete, numbered counter panels."""
+    tables = [o for o in guard.static_obstacles if o.name == "low_table"]
+    panels = [o for o in guard.static_obstacles if o.name.startswith("marble_overhang_")]
+    by_name = {o.name: o for o in panels}
+    if len(tables) != 1 or len(by_name) != len(panels):
+        raise ValueError("Missing or ambiguous bottle supports")
+    try:
+        return tables[0], tuple(by_name[f"marble_overhang_{i}"] for i in range(len(panels)))
+    except KeyError as exc:
+        raise ValueError("Incomplete marble support") from exc
 
-    if abs(z + .435) < 1e-9 and abs(x - .50) + footprint < .26 and abs(y) + footprint < .55:
-        return (StaticObstacle("low_table", (.50, 0, -.455), (.26, .55, .02)),)
-    radial = math.hypot(x + 1.57, y)
-    if (abs(z + .09) < 1e-9 and 2.08 + footprint < radial < 2.42 * math.cos(.024) - footprint
-            and abs(math.atan2(y, x + 1.57)) + math.asin(footprint / radial) < 12 * .048):
-        counter = _counter((-1.57, 0), (2.08, 2.42), (-.14, -.09), .048, 24,
-                           2.34, -.67, (.028, .0562, .53))
-        return tuple(o for o in counter if o.name.startswith("marble_overhang_"))
-    raise ValueError("bottle footprint outside calibrated support")
+
+def _top(box):
+    return float(box.center[2] + box.half_extents[2])
+
+
+def _level(rotation):
+    # Collision OBBs tolerate small calibration skew; support never assumes
+    # a transpose is an inverse for a distorted or tilted panel.
+    return (np.all(rotation[..., 2, :] == [0., 0., 1.])
+            and np.all(rotation[..., :, 2] == [0., 0., 1.])
+            and np.max(abs(rotation.swapaxes(-1, -2) @ rotation - np.eye(3))) < 1e-14)
+
+
+def _support_surface(guard, x, y, z, footprint):
+    """A whole footprint may cross internal seams, never an outer edge."""
+    table, panels = _surfaces(guard)
+    if abs(z - _top(table)) < 1e-9:
+        rotation = np.eye(3) if table.rotation_matrix is None else np.asarray(table.rotation_matrix)
+        local = rotation[:2, :2].T @ ([x, y] - np.asarray(table.center[:2]))
+        if (_level(rotation) and table.margin_m >= .015
+                and np.all(abs(local) + footprint < table.half_extents[:2])):
+            return (table,)
+        raise ValueError("Bottle footprint outside level low table")
+
+    # Invert safety_model._counter: OBB radial extent covers [inner*cos(step/2),
+    # outer], tangent half-width is outer*sin(step/2). Do not treat the extra
+    # corners of the enclosing boxes as available supporting material.
+    if len(panels) < 2:
+        raise ValueError("Missing marble support")
+    first = panels[0]
+    if any(p.rotation_matrix is None or p.half_extents != first.half_extents
+           or abs(_top(p) - z) > 1e-9 or p.margin_m < .015 for p in panels):
+        raise ValueError("Expected uniform calibrated marble panels")
+    rotations = np.asarray([p.rotation_matrix for p in panels])
+    angles = np.unwrap(np.arctan2(rotations[:, 1, 0], rotations[:, 0, 0]))
+    step = angles[1] - angles[0]
+    if (not 0 < step < math.pi or len(panels)*step > 2*math.pi
+            or np.max(abs(np.diff(angles) - step)) > 1e-10
+            or abs(angles[0] + angles[-1]) > 1e-10 or not _level(rotations)):
+        raise ValueError("Invalid marble panel alignment")
+    hx, hy, _ = first.half_extents
+    outer = hy / math.sin(step / 2)
+    inner = (outer - 2*hx) / math.cos(step / 2)
+    origins = np.asarray([p.center[:2] for p in panels]) - (outer - hx) * rotations[:, :2, 0]
+    if not 0 < inner < outer or np.max(abs(origins - origins[0])) > 1e-9:
+        raise ValueError("Inconsistent marble sectors")
+    dx, dy = [x, y] - origins[0]
+    radial = math.hypot(dx, dy)
+    angle = math.remainder(math.atan2(dy, dx) - (angles[0] + angles[-1])/2, 2*math.pi)
+    if (inner + footprint < radial < outer * math.cos(step / 2) - footprint
+            and abs(angle) + math.asin(footprint / radial) < len(panels)*step / 2):
+        return panels
+    raise ValueError("Bottle footprint outside marble support")
 
 
 def check_support_trajectory(guard, q_waypoints, holding, support_xyz_m):
@@ -150,9 +201,7 @@ def check_support_trajectory(guard, q_waypoints, holding, support_xyz_m):
             raise ValueError("conflicting held geometry")
         side = _side(holding.arm)
         radius, half = holding.radius, holding.half_length
-        surface = _support_surface(x, y, z, radius + .0005 + .002 * half)
-        if not all(guard.static_obstacles.count(o) == 1 for o in surface):
-            raise ValueError("missing calibrated support")
+        surface = _support_surface(guard, x, y, z, radius + .0005 + .002 * half)
         pair = ("held_object", "low_table" if len(surface) == 1 else "marble_overhang")
         if not 2 <= len(q_waypoints) <= 256:
             raise ValueError("expected a short support stroke")
@@ -253,27 +302,33 @@ class BottlePlan:
 
 def plan_bottle_pick_and_place(bottle_xyz_m, place_xyz_m, q_start, collision_guard, *,
                                arm="left", bottle_radius_m=.0335, bottle_height_m=.231,
-                               low_table_z_m=-.435):
+                               low_table_z_m=None, high_surface_z_m=None):
     """Transfer between physical centre poses on the low table and marble."""
     return _bottle_plan(bottle_xyz_m, place_xyz_m, q_start, collision_guard, arm,
-                        bottle_radius_m, bottle_height_m, low_table_z_m, returning=False)
+                        bottle_radius_m, bottle_height_m, low_table_z_m, high_surface_z_m, returning=False)
 
 
 def plan_bottle_return_to_low_table(high_bottle_xyz_m, low_target_xy_m, q_start, collision_guard, *,
                                     arm="left", bottle_radius_m=.0335, bottle_height_m=.231,
-                                    low_table_z_m=-.435):
+                                    low_table_z_m=None, high_surface_z_m=None):
     """Reverse transfer; low target z follows the supplied height and table top."""
     return _bottle_plan(low_target_xy_m, high_bottle_xyz_m, q_start, collision_guard, arm,
-                        bottle_radius_m, bottle_height_m, low_table_z_m, returning=True)
+                        bottle_radius_m, bottle_height_m, low_table_z_m, high_surface_z_m, returning=True)
 
 
-def _bottle_plan(low, high, start, guard, arm, radius, height, table_z, returning):
+def _bottle_plan(low, high, start, guard, arm, radius, height, table_z, high_z, returning):
     try:
         sign = _side(arm)
         start = tuple(_array(start, (16,)).tolist())
         if guard.held_object is not None:
             raise ValueError("Cannot pick up while already holding an object")
-        if any(type(n) not in (int, float) or not math.isfinite(n) for n in (radius, height, table_z)):
+        table, panels = _surfaces(guard)
+        if table_z is None:
+            table_z = _top(table)
+        marble_z = _top(panels[0]) if panels else -.09  # Legacy target only, never proof of support.
+        if high_z is None:
+            high_z = marble_z
+        if any(type(n) not in (int, float) or not math.isfinite(n) for n in (radius, height, table_z, high_z)):
             raise ValueError("Invalid bottle or table dimensions")
         if height <= 0:
             raise ValueError("Invalid bottle height")
@@ -283,10 +338,12 @@ def _bottle_plan(low, high, start, guard, arm, radius, height, table_z, returnin
         else:
             low = _array(low, (3,))
         high = _array(high, (3,))
-        if abs(high[2] - height / 2 + .09) > 1e-9:
+        if abs(high[2] - height / 2 - high_z) > 1e-9 or abs(high_z - marble_z) > 1e-9:
             raise ValueError("High bottle centre does not match marble height")
-        if abs(low[2] - height / 2 - table_z) > 1e-9:
+        if abs(low[2] - height / 2 - table_z) > 1e-9 or abs(table_z - _top(table)) > 1e-9:
             raise ValueError("Low bottle centre does not match table height")
+        if len(panels) < 2 or table_z >= high_z:
+            raise ValueError("Missing or invalid marble support")
         scene = copy(guard)
         objects = scene.contactable
         source, dest = (high, low) if returning else (low, high)
@@ -307,9 +364,18 @@ def _bottle_plan(low, high, start, guard, arm, radius, height, table_z, returnin
             q[i:i + 7] = row
             return tuple(q)
 
+        # Restrict only the solving arm. The measured start, idle arm, head,
+        # and all guard checks retain the original FK and limits.
+        solver = copy(scene.fk)
+        active = slice(0, 7) if sign > 0 else slice(7, 14)
+        solver.ik_lower = solver.ik_lower.copy()
+        solver.ik_upper = solver.ik_upper.copy()
+        solver.ik_lower[active] += .04
+        solver.ik_upper[active] -= .04
+
         def solve(q, p, rot):
             tcp = p - rot @ held.offset_in_tcp
-            ik = solve_tcp_ik(arm, tcp, rot, q, fk=scene.fk, pos_tol_m=1e-5, rot_tol_rad=4e-5)
+            ik = solve_tcp_ik(arm, tcp, rot, q, fk=solver, pos_tol_m=1e-5, rot_tol_rad=4e-5)
             if not ik.success:
                 raise ValueError(f"{ik.reason} at bottle centre {p}")
             return ik.q
@@ -335,7 +401,9 @@ def _bottle_plan(low, high, start, guard, arm, radius, height, table_z, returnin
         # Travel over the lip, descend inside its radius, turn to the radial
         # low grasp, then slide under the edge at full capsule clearance.
         above = high + [0., 0., .065]
-        inside = np.array([.40, .12 * sign, above[2]])
+        # .400 saturates wrist pitch over the default lip; .415 preserves
+        # the solver reserve while keeping fingertips inside the counter.
+        inside = np.array([.415, .12 * sign, above[2]])
         inward = np.array([min(low[0], .405), low[1], low[2] + .050])
         turn = np.array([inside[0], inside[1], low[2] + .080])
         bridge = []

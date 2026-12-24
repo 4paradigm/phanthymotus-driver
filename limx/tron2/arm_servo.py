@@ -228,7 +228,6 @@ class ArmServoPlugin:
             raise ValueError('夹爪须填写18维values的索引7和15，不接受单独gripper字段')
         if self.target is None:
             self._reset_limiter = True
-        self._stream_started = True
         self.target = [values[i] for i in ARM_INDICES]
         self.gripper_target = tuple(values[i] for i in GRIPPER_INDICES)
         self.applied += 1
@@ -272,17 +271,28 @@ class ArmServoPlugin:
                 raise ValueError('双夹爪须放在18维values的索引7和15，不接受单独gripper字段')
             values = message.get('values')
             if isinstance(values, list) and len(values) == 18:
+                # Reject invalid destinations before step clamping can mask them.
+                for i in ARM_INDICES:
+                    v = values[i]
+                    if type(v) not in (int, float) or not self.descriptor.lower[i] <= v <= self.descriptor.upper[i]:
+                        raise ValueError('关节目标超出伺服允许范围')
                 for i in GRIPPER_INDICES:
                     v = values[i]
                     if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not 0 <= v <= 1:
                         raise ValueError('夹爪目标必须为0～1归一化开口度')
-                if self.target is None and self._stream_started:
-                    # A hold invalidates the old desired joint/gripper baseline.
-                    # Grippers have no position sample: only use this new request.
-                    baseline = list(values)
-                    for i, actual in zip(ARM_INDICES, measured):
-                        baseline[i] = actual
-                    self.sink.rebase(baseline)
+                # Rebuild even after a rejected packet: its provisional baseline
+                # must never become the starting point for the next accepted step.
+                joints = self.target
+                if joints is None or sum(abs(a-b) for a, b in zip(joints, measured)) > .20:
+                    joints = measured  # first, restart, or excessive tracking lag (L1 radians)
+                baseline = list(values)
+                for i, actual in zip(ARM_INDICES, joints):
+                    baseline[i] = actual
+                # No claw feedback: keep active slew limits; first/restart uses request.
+                if self.gripper_target is not None:
+                    for i, opening in zip(GRIPPER_INDICES, self.gripper_target):
+                        baseline[i] = opening
+                self.sink.rebase(baseline)
             outcome = self.sink.submit(message)
             if outcome.expires_at_ms is not None:
                 # Sink lease includes observation age and watchdog, not only command TTL.
@@ -324,9 +334,9 @@ class ArmServoPlugin:
                         self._reset_limiter = False
                         last = now
                     dt = now - last
+                    self.max_output_gap = max(self.max_output_gap, dt)
                     if sent and dt > MAX_OUTPUT_GAP:
                         raise ValueError('ServoJ输出间隔超过50ms，不补发')
-                    self.max_output_gap = max(self.max_output_gap, dt)
                     if max(abs(a-b) for a,b in zip(q, limiter.q)) > TRACKING_LIMIT:
                         raise ValueError('实际关节与当前输出轨迹偏差超过8度')
                     target = limiter.step(self.target, max(1e-6, dt * self._speed_scale))
@@ -432,7 +442,6 @@ class ArmServoPlugin:
             self._conflict()
             self.loop = asyncio.get_running_loop()
             self._session_start_ms = int(time.time() * 1000)
-            self._stream_started = False
             self.sink = ControlSink(self.descriptor, self._apply, on_watchdog=self._clear,
                 future_tolerance_ms=20, require_live_lease=True,
                 on_abort=self._clear, collision_guard=self, on_collision_abort=self._collision_abort)

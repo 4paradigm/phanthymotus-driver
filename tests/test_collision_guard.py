@@ -133,6 +133,33 @@ def test_flat_bottom_plane_margin_and_default_capsule(bottom, margin):
     assert legacy.min_clearance_m == pytest.approx(bottom - margin - .032)
 
 
+@pytest.mark.parametrize("name, row, col, invalid", [
+    ("tool", 0, 0, -1.), ("tool", 1, 0, .1),
+    ("left_tcp", 0, 3, np.nan), ("left_tcp", 3, 1, .1),
+])
+def test_external_fk_revalidates_reused_frames(name, row, col, invalid):
+    frames = {"tool": np.eye(4), "left_tcp": np.eye(4)}
+    frames["left_tcp"][0, 3] = .3
+    hand = CollisionGuard([CapsuleSpec("tool", (0, 0, 0), (0, .01, 0), .01)], lambda q: frames)
+    hand.set_holding(HeldObjectSpec("left", (0, 0, 0), .11575, .032, shape="cylinder"))
+    assert hand.check_pose([0.]).safe
+    frames[name][row, col] = invalid
+    with pytest.raises(ValueError):
+        hand.check_pose([0.])
+
+
+def test_cylinder_rounded_box_finite_face_clearance():
+    # The reported rotation is rounded: the face normal is not its first column.
+    shear = 8e-7
+    rotation = [[1., shear, 0.], [0., 1., 0.], [0., 0., 1.]]
+    wall = StaticObstacle("wall", (.5470002, 0., 0.), (.5, .5, .2), rotation)
+    hand = guard(static_obstacles=[wall], held_ignore_links={"left": {"tool"}})
+    held = HeldObjectSpec("left", (0., 0., 0.), .11575, .032, shape="cylinder")
+    result = hand.check_pose([0., 0.], holding=held)
+    expected = .0470002 / np.hypot(1., shear) - .032 - .015
+    assert result.safe and result.min_clearance_m == pytest.approx(expected, abs=1e-9)
+
+
 def test_rounded_box_rotation_does_not_prune_cylinder_contact():
     # Wall overlaps the rim by 225 nm; a +20 nm link gap must not hide it.
     wall = StaticObstacle("wall", (.532, 0, 0), (.5, .2, .2), np.diag([1.00000045, 1, 1]), margin_m=0.)

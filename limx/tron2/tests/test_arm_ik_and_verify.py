@@ -1,5 +1,6 @@
 """Offline Sprint 1 checks: actual DACH FK, Shanghai scene, MCP and captured motor transport."""
 import asyncio
+from copy import copy
 from itertools import product
 import json
 import math
@@ -16,7 +17,7 @@ from arm_ik import (check_support_trajectory, compute_adaptive_side_grasp_rot, p
 from common.control.collision_guard import ContactableObject
 from device import Adapter
 from intrusion import DynamicIntrusionMonitor
-from safety_model import build_guard
+from safety_model import DEFAULT_SCENE, build_guard
 from test_loco_servo_arm import feed, message, real_transport_plugin
 from test_sensors import settings
 from tools import verify_safety_guard
@@ -271,7 +272,7 @@ class ShanghaiGridTests(unittest.TestCase):
         for a, b in zip(path, path[1:]):
             steps = max(1, math.ceil(np.max(np.abs(np.subtract(a, b))) / .01))
             for q in np.linspace(a, b, steps + 1):
-                tcp = guard.fk(q)["left_tcp"]
+                tcp = guard.fk(q)[held.arm + "_tcp"]
                 p = tcp[:3, 3] + tcp[:3, :3] @ held.offset_in_tcp
                 axis_z = tcp[2, 0]  # TRON2 grasped bottle axis = TCP +X
                 self.assertGreaterEqual(axis_z, math.cos(.002))
@@ -290,23 +291,30 @@ class ShanghaiGridTests(unittest.TestCase):
         self.assertEqual(raw.kind, "held_object_collision", raw)
         self.assertIn("low_table" if surface < -.2 else "marble_overhang", raw.closest_pair[1])
 
-    def replay(self, plan, start, source, dest):
+    def replay(self, plan, start, source, dest, *, guard=None, arm="left"):
         self.assertTrue(plan.success, plan.reason)
         self.assertFalse(plan.driver_authorized)
         self.assertEqual([stage.name for stage in plan.stages], [
             "pre_grasp", "grasp", "lift_clear_overhang", "over_high_counter", "place", "retreat"])
-        guard = build_guard()
+        guard = build_guard() if guard is None else copy(guard)
+        active = slice(0, 7) if arm == "left" else slice(7, 14)
+        fixed = np.r_[7:16] if arm == "left" else np.r_[0:7, 14:16]
         previous = start
         for stage in plan.stages:
             path = stage.q_waypoints
             np.testing.assert_array_equal(path[0], previous)
             self.assertEqual(len(path[0]), 16)
-            self.assertTrue(all(tuple(q[7:]) == tuple(start[7:]) for q in path))
+            qs = np.asarray(path)
+            self.assertTrue(np.all(qs[:, fixed] == np.asarray(start)[fixed]))
+            # The first row is the supplied seed or the preceding endpoint.
+            q = qs[1:, active]
+            slack = np.minimum(q - guard.fk.ik_lower[active], guard.fk.ik_upper[active] - q)
+            self.assertGreaterEqual(slack.min(), .04 - 1e-9, stage.name)
             previous = path[-1]
             guard.set_contactable(stage.contactable)
             held = stage.holding
             if stage.name in ("lift_clear_overhang", "over_high_counter", "place"):
-                self.assertEqual(held.arm, "left")
+                self.assertEqual(held.arm, arm)
                 self.assertEqual((held.radius, held.half_length), (RADIUS, HEIGHT / 2))
                 np.testing.assert_allclose(held.offset_in_tcp, OFFSET)
                 if held.axis_in_tcp is not None:
@@ -331,6 +339,50 @@ class ShanghaiGridTests(unittest.TestCase):
             result = guard.check_trajectory(transit, holding=held or False)
             self.assertTrue(result.safe, (stage.name, result))
         return previous
+
+    @staticmethod
+    def calibrated_guard():
+        # Keep every wall, skirt and margin. Rebuild all 24 marble OBBs via the scene loader.
+        scene = json.loads(DEFAULT_SCENE.read_text(encoding="utf-8"))
+        table = next(o for o in scene["static_obstacles"] if o["name"] == "low_table")
+        table["center"][2] = -.460
+        scene["counter"].update(z_m=[-.225, -.175], radius_m=[2.13, 2.47])
+        with patch.object(Path, "read_text", return_value=json.dumps(scene)):
+            return build_guard(DEFAULT_SCENE)
+
+    def test_mirrored_roundtrips_follow_scene_and_avoid_wrist_stops(self):
+        start = [0.] * 14 + [.1, .15]
+        default, site = build_guard(DEFAULT_SCENE), self.calibrated_guard()
+        # Each high placement straddles an internal seam between marble sectors.
+        for arm, sign in (("left", 1), ("right", -1)):
+            for guard, x, table, marble in ((default, .56, -.435, -.09),
+                                             (site, .60, -.440, -.175),
+                                             (site, .61, -.440, -.175)):
+                with self.subTest(arm=arm, x=x):
+                    low = (.409, sign * .161, table + HEIGHT / 2)
+                    high = (x, sign * .12, marble + HEIGHT / 2)
+                    # Check automatic heights and the explicit override API on actual geometry.
+                    kwargs = dict(low_table_z_m=table, high_surface_z_m=marble) if x == .61 else {}
+                    forward = plan_bottle_pick_and_place(low, high, start, guard, arm=arm, **kwargs)
+                    retreat = self.replay(forward, start, low, high, guard=guard, arm=arm)
+                    reverse = plan_bottle_return_to_low_table(high, low[:2], retreat, guard, arm=arm, **kwargs)
+                    self.replay(reverse, retreat, high, low, guard=guard, arm=arm)
+                    self.assertFalse(guard.contactable)
+                    self.assertIsNone(guard.held_object)
+
+    def test_stale_support_calibration_returns_no_stages(self):
+        guard = self.calibrated_guard()
+        start = [0.] * 16
+        low = (.409, .161, -.440 + HEIGHT / 2)
+        high = (.60, .12, -.175 + HEIGHT / 2)
+        # Explicit numbers agree with the input centre, but not the actual table/counter.
+        for plan in (plan_bottle_pick_and_place((*low[:2], LOW_Z), high, start, guard, low_table_z_m=-.435),
+                     plan_bottle_return_to_low_table((*high[:2], HIGH[2]), low[:2], start, guard,
+                                                     high_surface_z_m=-.09),
+                     plan_bottle_pick_and_place(low, (.58, .12, high[2]), start, guard)):
+            self.assertFalse(plan.success)
+            self.assertTrue(plan.reason)
+            self.assertEqual(plan.stages, ())
 
     def test_full_size_bottle_roundtrip_at_every_grid_point(self):
         guard = build_guard()

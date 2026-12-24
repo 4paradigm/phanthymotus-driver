@@ -177,6 +177,56 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.start()
         self.assertEqual(self.p.reader.sent, [])
 
+    async def test_first_target_clamps_before_guard_from_measured_arms_and_head(self):
+        await self.start()
+        p = self.p
+        p.reader.q[0], p.reader.q[7] = .04, -.03
+        msg = message(offset=.74)
+        msg['values'][8] = -.73
+        msg['values'][16:18] = [.25, -.4]
+        now = int(time.monotonic() * 1000)
+        p.sink._clock = lambda: now
+        p.check_pose = Mock(wraps=p.check_pose)
+        p.publisher.callback(json.dumps(msg))
+        p._drain()
+        self.assertEqual(p.last_outcome["verdict"], "clamped")
+        step = MAX_VELOCITY / 30
+        expected = list(p.reader.q)
+        for i, sign in ((0, 1), (7, -1), (14, 1), (15, -1)):
+            expected[i] += sign * step
+        p.check_pose.assert_called_once()
+        checked = p.check_pose.call_args.args[0]
+        self.assertEqual(list(checked), expected[:7] + [.2] + expected[7:14] + [.8] + expected[14:])
+        self.assertEqual(p.target, expected)
+        self.assertEqual(p.gripper_target, (.2, .8))
+
+        # A rejected high-lag message must not poison the next slew baseline.
+        now += 34
+        measured = p.reader.q
+        p.reader.q = [-.07] * 7 + measured[7:]
+        p.publisher.callback(json.dumps(dict(msg, seq=2, mode="twist")))
+        p._drain()
+        self.assertEqual(p.last_outcome["verdict"], "rejected")
+        self.assertEqual(p.target, expected)
+        p.reader.q = measured
+        now += 34
+        msg['seq'] = 3
+        p.publisher.callback(json.dumps(msg))
+        p._drain()
+        self.assertAlmostEqual(p.target[0], p.reader.q[0] + 2 * step)
+        self.assertEqual(p.target[1:7], measured[1:7])
+
+    async def test_raw_joint_out_of_range_is_not_hidden_by_clamping(self):
+        await self.start()
+        for seq, i in enumerate((0, 8, 16, 17), 1):
+            msg = message(seq)
+            msg['values'][i] = 99.
+            self.p.publisher.callback(json.dumps(msg))
+            self.p._drain()
+            self.assertEqual(self.p.last_outcome["verdict"], "rejected")
+        self.assertEqual(self.p.applied, 0)
+        self.assertIsNone(self.p.output_task)
+
     async def test_valid_stream_controls_head_and_cancels_on_pause(self):
         await self.start()
         m = message();m['values'][16] += .01;m['values'][17] -= .01
@@ -194,6 +244,37 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.p.call({'action': 'resume'})
         await feed(self.p, message(3))
         self.assertGreater(len(self.p.reader.sent), count)
+
+    async def test_30hz_jumps_bound_guard_sweep_under_feedback_lag(self):
+        await self.start()
+        p = self.p
+        # Keep feedback behind a 30 Hz stream without sleeping or running the writer.
+        now = int(time.monotonic() * 1000)
+        p.sink._clock = lambda: now + round(frame * 1000 / 30)
+        p.check_pose = Mock(wraps=p.check_pose)
+        for frame in range(12):
+            msg = message(frame + 1, offset=0.)
+            for i, joint in enumerate((*range(7), *range(8, 15), 16, 17)):
+                msg['values'][joint] += .7 if SERVO_UPPER[i] - q0()[i] >= .7 else -.7
+            if frame:
+                msg['values'][7] = 1.
+            before = p.applied
+            p.publisher.callback(json.dumps(msg))
+            p._drain()
+            if p.applied == before:
+                # A full .5/30 step in 33 ms would exceed the velocity limit.
+                self.assertEqual(p.last_outcome['verdict'], 'rejected')
+                self.assertIn('would move', p.last_outcome['reason'])
+                continue
+            self.assertEqual(p.last_outcome["verdict"], "clamped")
+            checked = p.check_pose.call_args.args[0]
+            q = checked[:7] + checked[8:15] + checked[16:]
+            sweep = sum(abs(want - actual) for want, actual in zip(q, p.reader.q))
+            self.assertLessEqual(sweep, .2 + 16 * MAX_VELOCITY / 30 + 1e-12)
+            if p.applied == 2:
+                self.assertAlmostEqual(p.gripper_target[0], .2 + 2 / 30)
+        self.assertGreaterEqual(p.applied, 6)
+        self.assertEqual(p.check_pose.call_count, p.applied)
 
     async def test_bad_contract_expiry_and_sequence_never_replay(self):
         await self.start()
