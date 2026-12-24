@@ -1527,8 +1527,8 @@ class AudioPlugin:
         print(f"[U1 playback] terminal event timed out for action_id={safe_id}", flush=True)
         try:
             self.nodes.trigger_call("interrupt")
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[U1 playback] timeout interrupt failed for action_id={safe_id}: {str(exc)[:160]}", flush=True)
         with self._lock:
             if self._active is not active:
                 return
@@ -1731,7 +1731,8 @@ class EyeCameraPlugin:
     def get_tool(self):
         return tool(
             self.PREFIX, "sensor",
-            f"U1 Pro {('左' if self.eye == 'left' else '右')}眼 RGB 摄像头：以 JPEG 图像流输出物理摄像头画面。",
+            f"U1 Pro {('左' if self.eye == 'left' else '右')}眼 RGB 摄像头：以 JPEG 图像流输出物理摄像头画面。"
+            "SDK v1.0.0 下若 visual_behavior（vision_enabled）当前关闭，启动期间会临时开启该固件视觉总开关并在所有相机流停止后恢复关闭。",
             _sensor_schema(),
             topic_out=[{"topic": self.topic, "format": "image/jpeg"}],
         )
