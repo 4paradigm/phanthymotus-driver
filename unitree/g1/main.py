@@ -130,11 +130,30 @@ class G1DeviceBundle:
                 self._plugins.append(state_plugin)
                 posture_source = state_plugin.node
                 print("[bundle] StatePlugin loaded (posture source for LocoPlugin)")
-            self._plugins.append(LocoPlugin(plugins_cfg["loco"], namespace, executor, loco_client,
-                                            slam_client=slam_client, smart_motion=smart_motion,
-                                            state_node=loco_state.node,
-                                            posture_node=posture_source))
+            loco_plugin = LocoPlugin(plugins_cfg["loco"], namespace, executor, loco_client,
+                                     slam_client=slam_client, smart_motion=smart_motion,
+                                     state_node=loco_state.node,
+                                     posture_node=posture_source)
+            self._plugins.append(loco_plugin)
             print("[bundle] LocoStatePlugin + LocoPlugin loaded")
+
+        if plugins_cfg.get("loco_servo", {}).get("enabled", False):
+            if not plugins_cfg.get("loco", {}).get("enabled", False):
+                raise ValueError("loco_servo requires the loco_state publisher (enable loco)")
+            from loco_servo import G1LocoServoPlugin, create_servo_client
+            from unitree_sdk2py.g1.loco.g1_loco_client import LocoClient
+            # Init() resets SDK timeout to 5s, so SetTimeout(0.05) must run after Init().
+            servo_client = create_servo_client(LocoClient, 0.05)
+            servo_plugin = G1LocoServoPlugin(
+                plugins_cfg["loco_servo"], namespace, executor,
+                servo_client, loco_state.node.get_fsm,
+                can_start=loco_plugin.is_base_available)
+            loco_plugin.set_loco_servo(servo_plugin)
+            # Kept on the bundle, not in a local: the point card is registered in
+            # a separate block that tests exec on its own.
+            self._loco_servo_plugin = servo_plugin
+            self._plugins.append(servo_plugin)
+            print("[bundle] G1LocoServoPlugin loaded (bounded SetVelocity, chassis-arbitrated)")
 
         if plugins_cfg.get("loco_relative_move", {}).get("enabled", False):
             if not plugins_cfg.get("loco", {}).get("enabled", False):
@@ -174,6 +193,13 @@ class G1DeviceBundle:
                 plugins_cfg.get("loco_relative_move", {}),
                 PointBackend(relative_client, feedback, close_relative_feedback), _loco_acp_notify,
                 can_start=relative_base_available, admission=relative_locomotion_admission)
+            # `relative_base_available` reports SmartMotion / explicit-loco
+            # ownership only; it cannot see loco_servo. Wire the two directly so
+            # a point move pauses a running velocity stream, the same way
+            # LocoPlugin does for `loco`'s own moves.
+            servo_card = getattr(self, "_loco_servo_plugin", None)
+            if servo_card is not None:
+                self._point_card.set_loco_servo(servo_card)
             self._plugins.append(self._point_card)
             print("[bundle] LocoRelativeMovePlugin loaded (direct SDK)")
 
@@ -209,6 +235,8 @@ class G1DeviceBundle:
             self._plugins.append(control)
             from teaching import teaching_plugin
             self._plugins.append(teaching_plugin(control))
+            from playback_speed import PlaybackSpeedCard
+            self._plugins.append(PlaybackSpeedCard(control))
 
         # servo 默认**关闭**，和 arm 不同。arm 放的是厂商预设手势，经过内置控制器；
         # servo 直接往 rt/arm_sdk 写关节指令，是这个驱动第一次驱动电机本身。
@@ -326,7 +354,8 @@ class G1DeviceBundle:
         other_plugins = [
             p for p in self._plugins if getattr(p, "PREFIX", "") != "vision_capture"]
         # Stop the direct closed-loop task before other base plugins.
-        point_plugins = [p for p in other_plugins if getattr(p, "PREFIX", "") == "loco_relative_move"]
+        point_plugins = [p for p in other_plugins
+                         if getattr(p, "PREFIX", "") in ("loco_relative_move", "loco_servo")]
         remaining_plugins = [p for p in other_plugins if p not in point_plugins]
         for p in capture_plugins + point_plugins + remaining_plugins:
             p.stop()
@@ -467,7 +496,7 @@ def make_handler():
                 elif method == "tools/call":
                     name   = params.get("name", "")
                     args   = params.get("arguments") or {}
-                    if name in ('motion_control', 'teleop_control', 'g1_teaching'):
+                    if name in ('motion_control', 'teleop_control', 'g1_teaching', 'motion_speed_control'):
                         import ipaddress
                         if self.headers.get('Origin') or not ipaddress.ip_address(self.client_address[0]).is_loopback:
                             err(-32600, 'teleop control requires loopback')

@@ -13,6 +13,9 @@ import protocol
 STATUS_TIMEOUT_S = 0.5
 COMMAND_HZ = 50.0
 
+# Bound the shortest signed delta between consecutive motor position frames.
+ODOMETRY_PULSE_JUMP_LIMIT = 100_000
+
 
 def find_gs_usb_interface(sys_class_net: str = "/sys/class/net") -> str:
     matches = []
@@ -32,13 +35,16 @@ def find_gs_usb_interface(sys_class_net: str = "/sys/class/net") -> str:
 
 
 class BunkerCAN:
-    def __init__(self, config: dict, interface: str, on_odom=None):
+    def __init__(self, config: dict, interface: str):
         self.config = config
         self.interface = interface
-        self._on_odom = on_odom
         self._bus = None
         self._lock = threading.RLock()
         self._send_lock = threading.Lock()
+        # Serializes "decide what to send" + "send it" in the TX loop with
+        # stop_motion(), so a stale velocity frame can never follow the zero.
+        # Lock order: _motion_tx_lock -> _lock / _send_lock.
+        self._motion_tx_lock = threading.Lock()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._system_state: dict | None = None
@@ -46,6 +52,32 @@ class BunkerCAN:
         self._motion_state: dict | None = None
         self._motion_state_at = 0.0
         self._wheel_odometry: dict | None = None
+        # Receive time + sample counter let consumers tell "stationary" (seq
+        # advances, counts unchanged) from "feed lost" (seq frozen, age grows).
+        self._wheel_odometry_at = 0.0
+        self._wheel_odometry_seq = 0
+        # Wheel travel can come from two places. The 0x311 track counters are
+        # the documented source, but some Mini 2.0 firmware builds never
+        # advance them (they stay at a constant value while the robot drives),
+        # so "pulse" derives left/right travel from the motor position pulses
+        # in 0x252/0x253 instead. Both paths fill the same dict, which is what
+        # the odom card and loco_relative_move consume.
+        self._odometry_source = str(config.get("odometry_source", "can311")).lower()
+        if self._odometry_source not in ("can311", "pulse"):
+            raise ValueError(
+                f"odometry_source must be 'can311' or 'pulse', got "
+                f"{self._odometry_source!r}")
+        self._pulses_per_meter = float(config.get("wheel_pulses_per_meter", 0.0) or 0.0)
+        # The motor whose pulses DECREASE while driving forward is the left
+        # one on this chassis (mirrored gearboxes); see README "Wheel odometry".
+        self._left_motor = int(config.get("left_wheel_motor", 3))
+        self._right_motor = int(config.get("right_wheel_motor", 2))
+        self._wheel_pulse_last: dict[int, int] = {}
+        self._wheel_pulse_travel: dict[int, int] = {self._left_motor: 0, self._right_motor: 0}
+        self._wheel_pulse_pending: dict[int, float] = {}
+        self._wheel_pulse_at: dict[int, float] = {}
+        self._wheel_pulse_rebases = 0
+        self._wheel_odometry_can311: dict | None = None
         self._motor_state = {2: {}, 3: {}}
         self._motor_state_at = {2: 0.0, 3: 0.0}
         self._battery_state: dict | None = None
@@ -67,6 +99,11 @@ class BunkerCAN:
         self._requested_mode = None
 
     def start(self) -> None:
+        if self._odometry_source == "pulse" and not (
+                math.isfinite(self._pulses_per_meter) and self._pulses_per_meter > 0):
+            raise RuntimeError(
+                "odometry_source is 'pulse' but wheel_pulses_per_meter is not "
+                "a positive finite number")
         import can
 
         self._bus = can.Bus(interface="socketcan", channel=self.interface,
@@ -118,13 +155,19 @@ class BunkerCAN:
                 elif frame.arbitration_id == protocol.ODOMETRY_ID:
                     value = protocol.decode_odometry(bytes(frame.data))
                     with self._lock:
-                        self._wheel_odometry = value
+                        self._wheel_odometry_can311 = value
+                        if self._odometry_source == "can311":
+                            self._wheel_odometry = value
+                            self._wheel_odometry_at = now
+                            self._wheel_odometry_seq += 1
                 elif frame.arbitration_id in protocol.MOTOR_HIGH_STATE_IDS:
                     motor = frame.arbitration_id - 0x250
+                    decoded = protocol.decode_motor_high_state(bytes(frame.data))
                     with self._lock:
-                        self._motor_state[motor].update(
-                            protocol.decode_motor_high_state(bytes(frame.data)))
+                        self._motor_state[motor].update(decoded)
                         self._motor_state_at[motor] = now
+                        if self._odometry_source == "pulse":
+                            self._update_pulse_odometry(motor, decoded, now)
                 elif frame.arbitration_id in protocol.MOTOR_LOW_STATE_IDS:
                     motor = frame.arbitration_id - 0x260
                     with self._lock:
@@ -154,42 +197,47 @@ class BunkerCAN:
     def _transmit_loop(self) -> None:
         period = 1.0 / COMMAND_HZ
         while not self._stop.wait(period):
-            now = time.monotonic()
-            with self._lock:
-                target = self._target
-                active = target is not None and now < self._target_deadline
-                system = self._system_state
-                status_fresh = now - self._system_state_at <= STATUS_TIMEOUT_S
-                no_critical_faults = system is not None and not (system.get("error_flags", 0) & 0xB5)
-                was_active = self._tx_active
-                if not active:
-                    if target is not None and now >= self._target_deadline:
-                        self._target_cancel_reason = "motion lease expired"
-                    self._target = None
-                    self._tx_active = False
-                elif status_fresh and system and no_critical_faults \
-                        and system["vehicle_state"] == protocol.VEHICLE_NORMAL \
-                        and system["control_mode"] == protocol.CONTROL_CAN:
-                    self._tx_active = True
-                else:
-                    if target is not None:
-                        if not status_fresh:
-                            self._target_cancel_reason = "chassis feedback became stale"
-                        elif system and system.get("error_flags", 0) & 0xB5:
-                            self._target_cancel_reason = "critical chassis fault appeared"
-                        elif system and system.get("vehicle_state") != protocol.VEHICLE_NORMAL:
-                            self._target_cancel_reason = "chassis entered abnormal or e-stop state"
-                        elif system and system.get("control_mode") != protocol.CONTROL_CAN:
-                            self._target_cancel_reason = "chassis left CAN control mode"
-                    self._target = None
-                    self._tx_active = False
-                    active = False
-            if active and target is not None:
-                self._send_motion(*target)
-            elif was_active:
-                # One explicit zero on stop/lease expiry; silence then lets the
-                # chassis' own 500 ms communication watchdog remain a backup.
-                self._send_motion(0.0, 0.0)
+            with self._motion_tx_lock:
+                self._transmit_tick()
+
+    def _transmit_tick(self) -> None:
+        """One TX decision + send. Caller holds _motion_tx_lock."""
+        now = time.monotonic()
+        with self._lock:
+            target = self._target
+            active = target is not None and now < self._target_deadline
+            system = self._system_state
+            status_fresh = now - self._system_state_at <= STATUS_TIMEOUT_S
+            no_critical_faults = system is not None and not (system.get("error_flags", 0) & 0xB5)
+            was_active = self._tx_active
+            if not active:
+                if target is not None and now >= self._target_deadline:
+                    self._target_cancel_reason = "motion lease expired"
+                self._target = None
+                self._tx_active = False
+            elif status_fresh and system and no_critical_faults \
+                    and system["vehicle_state"] == protocol.VEHICLE_NORMAL \
+                    and system["control_mode"] == protocol.CONTROL_CAN:
+                self._tx_active = True
+            else:
+                if target is not None:
+                    if not status_fresh:
+                        self._target_cancel_reason = "chassis feedback became stale"
+                    elif system and system.get("error_flags", 0) & 0xB5:
+                        self._target_cancel_reason = "critical chassis fault appeared"
+                    elif system and system.get("vehicle_state") != protocol.VEHICLE_NORMAL:
+                        self._target_cancel_reason = "chassis entered abnormal or e-stop state"
+                    elif system and system.get("control_mode") != protocol.CONTROL_CAN:
+                        self._target_cancel_reason = "chassis left CAN control mode"
+                self._target = None
+                self._tx_active = False
+                active = False
+        if active and target is not None:
+            self._send_motion(*target)
+        elif was_active:
+            # One explicit zero on stop/lease expiry; silence then lets the
+            # chassis' own 500 ms communication watchdog remain a backup.
+            self._send_motion(0.0, 0.0)
 
     def _send_frame(self, arbitration_id: int, data: bytes) -> None:
         import can
@@ -284,18 +332,21 @@ class BunkerCAN:
         return float(value)
 
     def stop_motion(self) -> dict:
-        with self._lock:
-            was_active = self._tx_active or self._target is not None
-            self._target = None
-            self._target_deadline = 0.0
-            self._target_cancel_reason = "motion stopped"
-            self._tx_active = False
-            state = dict(self._system_state or {})
-            fresh = time.monotonic() - self._system_state_at <= STATUS_TIMEOUT_S
-        sent = False
-        if was_active and fresh and state.get("control_mode") == protocol.CONTROL_CAN:
-            self._send_motion(0.0, 0.0)
-            sent = True
+        # Holding _motion_tx_lock waits out an in-flight TX tick, so the zero
+        # below is the last motion frame on the bus.
+        with self._motion_tx_lock:
+            with self._lock:
+                was_active = self._tx_active or self._target is not None
+                self._target = None
+                self._target_deadline = 0.0
+                self._target_cancel_reason = "motion stopped"
+                self._tx_active = False
+                state = dict(self._system_state or {})
+                fresh = time.monotonic() - self._system_state_at <= STATUS_TIMEOUT_S
+            sent = False
+            if was_active and fresh and state.get("control_mode") == protocol.CONTROL_CAN:
+                self._send_motion(0.0, 0.0)
+                sent = True
         return {"state": "stopped", "zero_command_sent": sent}
 
     def move_for(self, linear: float, angular: float, duration_s: float) -> dict:
@@ -316,6 +367,54 @@ class BunkerCAN:
                 raise RuntimeError("CAN motion target was cancelled by the safety watchdog")
             time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
         return self.stop_motion()
+
+    def _update_pulse_odometry(self, motor: int, decoded: dict, now: float) -> None:
+        """Integrate one motor frame, but publish only a new bilateral sample.
+
+        Called with self._lock held. Low-speed motor telemetry never updates
+        these timestamps. The pair is as old as its older constituent frame.
+        """
+        if motor not in self._wheel_pulse_travel:
+            return
+        position = decoded.get("position_pulses")
+        if not isinstance(position, int):
+            return
+        previous = self._wheel_pulse_last.get(motor)
+        self._wheel_pulse_last[motor] = position
+        self._wheel_pulse_at[motor] = now
+        if previous is not None:
+            # Adjacent samples across int32 wrap still have a small delta.
+            delta = (position - previous + (1 << 31)) % (1 << 32) - (1 << 31)
+            if abs(delta) > ODOMETRY_PULSE_JUMP_LIMIT:
+                self._wheel_pulse_rebases += 1
+                self._wheel_odometry = None
+                self._wheel_odometry_at = 0.0
+                self._wheel_pulse_pending.clear()
+                return
+            self._wheel_pulse_travel[motor] += delta
+        self._wheel_pulse_pending[motor] = now
+        if len(self._wheel_pulse_pending) == 2:
+            self._wheel_odometry = self._pulse_odometry()
+            self._wheel_odometry_at = min(self._wheel_pulse_pending.values())
+            self._wheel_odometry_seq += 1
+            self._wheel_pulse_pending.clear()
+
+    def _pulse_odometry(self) -> dict | None:
+        """Left/right wheel travel in mm, forward-positive, from pulses.
+
+        Both motors must have reported once so the baseline exists. Left is
+        the motor that counts down when driving forward, hence the negation.
+        """
+        if self._pulses_per_meter <= 0:
+            return None
+        if self._left_motor not in self._wheel_pulse_last \
+                or self._right_motor not in self._wheel_pulse_last:
+            return None
+        mm_per_pulse = 1000.0 / self._pulses_per_meter
+        left_mm = -self._wheel_pulse_travel[self._left_motor] * mm_per_pulse
+        right_mm = self._wheel_pulse_travel[self._right_motor] * mm_per_pulse
+        return {"left_wheel_mm": int(round(left_mm)),
+                "right_wheel_mm": int(round(right_mm))}
 
     def odometry_window(self, now: float | None = None) -> tuple[list, dict | None]:
         now = time.monotonic() if now is None else now
@@ -345,6 +444,17 @@ class BunkerCAN:
                 "motion_state": motion,
                 "motion_state_age_ms": None if motion_age is None else int(motion_age * 1000),
                 "wheel_odometry_raw": dict(self._wheel_odometry) if self._wheel_odometry else None,
+                "wheel_odometry_age_ms": None if self._wheel_odometry_at == 0 else int(
+                    (now - self._wheel_odometry_at) * 1000),
+                "wheel_odometry_seq": self._wheel_odometry_seq,
+                "odometry_source": self._odometry_source,
+                "wheel_odometry_can311": dict(self._wheel_odometry_can311) if self._wheel_odometry_can311 else None,
+                "wheel_pulse_rebases": self._wheel_pulse_rebases,
+                "wheel_pulse_age_ms": {
+                    side: int((now - self._wheel_pulse_at[motor]) * 1000)
+                    if motor in self._wheel_pulse_at else None
+                    for side, motor in (("left", self._left_motor), ("right", self._right_motor))
+                },
                 "motor_state": {motor: dict(value) for motor, value in self._motor_state.items()},
                 "motor_state_age_ms": {
                     motor: None if stamp == 0 else int((now - stamp) * 1000)

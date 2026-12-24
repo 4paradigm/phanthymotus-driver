@@ -12,6 +12,7 @@
 |------|------|------|------|
 | [`dobot/cra`](dobot/cra/README.md) | 越疆 Dobot CRA V4 | 15746 | 官方 SDK；30 Hz 六轴骨架、关节角度与绝对关节运动 |
 | `unitree/g1` | Unitree G1 人形机器人 | 15701 | 运动控制、机械臂、麦克风、扬声器、LED、状态监控 |
+| [`primebot/q1`](primebot/q1/README.md) | 启元 Q1 探索版 | 15748 | 电池遥测、原厂姿态、上肢动作录制与选取回放、机身麦克风、行走状态、原生基座里程计、移动控制、头部相机拍照录像和原生语音播报 |
 | `engineai/t800` | 众擎 T800 开发版 | 15708 | ROS2/Native SDK、全身状态、舞蹈/手势序列、虚拟手柄、运动与高低层控制 |
 | [`unixai/panther`](unixai/panther/README.md) | UniX AI Panther | 15792 | CycloneDDS/domain 0 真机链路、进程隔离的 Agent Core 桥接、状态感知与安全门控的移动操作能力 |
 | `deep_robotics/lynx_m20` | 云深处山猫 M20 | 15716 | 官方 ROS 2/Fast DDS 接口与 basic_server TCP/UDP 原生控制，隔离标准版和 Pro 能力 |
@@ -23,6 +24,7 @@
 | [`phanthy/office`](phanthy/office/README.md) | 办公室场景：前台 Windows 电脑 + 打印机 | 15750 | 经 SSH 查询当天访客并在访客系统网页上打印访客贴 |
 | [`linkerhand/l20`](linkerhand/l20/README.md) | 灵心巧手 L20-10 | 15734 | USB-CAN、16 主动关节控制、数字手势、自适应接触停止抓握与独立触觉感知，共四张卡片 |
 | `phanthy/remote_control` | 远程控制桥接 | 15710 | 远程控制中继 |
+| [`qarmbot/armcafe`](qarmbot/armcafe/README.md) | 千臂智能咖啡机（QarmBot ArmCafe） | 15752 | 云端 REST API（两张 actuator 卡片）：状态与菜单查询、单/多杯下单制作与艺术拉花上传、口令门控全量云端运维 |
 
 ## 快速开始
 

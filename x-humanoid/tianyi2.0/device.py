@@ -56,6 +56,7 @@ x-humanoid/tianyi2.0/device.py — 天轶2.0 Pro 设备插件。
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re as _re
@@ -308,6 +309,10 @@ class _ActionSequence:
             self._cancel_event = cancel_event
             self._thread = thread
         thread.start()
+
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
 
     def cancel(self) -> bool:
         with self._lock:
@@ -1950,12 +1955,24 @@ class DepthCameraPlugin:
     Cropping, compression, and the synchronous socket-bridge write all run on
     one dedicated worker, never on either ROS executor.
     """
+    _CALIBRATION_WAIT_S = 2.0
+    # Depth and colour CameraInfo arrive independently from the same vendor
+    # node, so whichever lands first used to decide registration for the whole
+    # stream. Wait this long for the colour pairing before deciding.
+    _REGISTRATION_WAIT_S = 1.0
+
     def __init__(self, plugin_config, namespace, ros2):
+        import os as _os
+
         self._running = False
+        self._namespace = namespace
         # Legacy Navi binds /visual_depth before consulting the ROS graph.
         # This is still hardware depth; the suffix is a wire-role convention.
         self._topic = f"/{namespace}/camera/head/depth/visual_depth"
         self._max_hz = max(1.0, min(float(plugin_config.get("hz", 15)), 30.0))
+        self._body_frame = _os.environ.get("CAMERA_BODY_FRAME", "base_link")
+        self._body_mount_topic = f"/{namespace}/camera/head/depth/body_mount"
+        self._body_mount = None
         self._last_published_at = 0.0
         self._last_received_at = None
         self._first_published_at = None
@@ -1963,6 +1980,14 @@ class DepthCameraPlugin:
         self._received_frames = self._invalid_frames = self._stale_frames = 0
         self._coalesced_frames = self._publish_errors = 0
         self._source_geometry = None
+        self._native_intrinsics = {}
+        self._camera_declaration = None
+        self._registration_map = None
+        self._registered_to_color = False
+        self._registration_latch = None
+        self._latched_cameras = None
+        self._registration_pending = False
+        self._camera_info_subscriptions = []
         self._latest_image = None
         self._latest_image_lock = threading.Lock()
         self._frame_ready = threading.Condition(self._latest_image_lock)
@@ -2001,7 +2026,7 @@ class DepthCameraPlugin:
                 raise
 
     def _start_stream(self):
-        from sensor_msgs.msg import Image
+        from sensor_msgs.msg import CameraInfo, Image
         import cv2
         import numpy as np
         self._cv2, self._np = cv2, np
@@ -2028,6 +2053,18 @@ class DepthCameraPlugin:
         from sensor_msgs.msg import CompressedImage as _CI
         if self._pub is None:
             self._pub = self._pub_node.create_publisher(_CI, self._topic, latest_qos)
+        if self._body_mount is None:
+            from head_body_mount import HeadBodyMountSource
+            self._body_mount = HeadBodyMountSource(
+                self._sub_node, self._pub_node, self._body_mount_topic,
+                body_frame=self._body_frame,
+            )
+        if not self._camera_info_subscriptions:
+            for stream in ("depth", "color"):
+                subscription = self._sub_node.create_subscription(
+                    CameraInfo, f"/ob_camera_head/{stream}/camera_info",
+                    lambda msg, kind=stream: self._on_camera_info(kind, msg), ingress_qos)
+                self._camera_info_subscriptions.append(subscription)
         if self._subscription is None:
             self._subscription = self._sub_node.create_subscription(
                 Image, "/ob_camera_head/depth/image_raw", self._on_image, ingress_qos)
@@ -2040,6 +2077,13 @@ class DepthCameraPlugin:
             self._invalid_frames = self._stale_frames = self._coalesced_frames = 0
             self._publish_errors = 0
             self._source_geometry = self._latest_image = None
+            self._native_intrinsics.clear()
+            self._registration_map = None
+            self._camera_declaration = None
+            self._registered_to_color = False
+            self._registration_latch = None
+            self._latched_cameras = None
+            self._registration_pending = False
             self._next_publish_due = 0.0
             self._last_transform_ms = self._max_transform_ms = 0.0
             self._last_compress_ms = self._max_compress_ms = 0.0
@@ -2076,6 +2120,14 @@ class DepthCameraPlugin:
                 self._latest_image = None
                 self._next_publish_due = 0.0
                 self._frame_ready.notify_all()
+
+    def _on_camera_info(self, stream, msg):
+        from head_depth_calibration import Intrinsics
+
+        calibration = Intrinsics.from_camera_info(msg)
+        with self._frame_ready:
+            self._native_intrinsics[stream] = calibration
+            self._frame_ready.notify_all()
 
     def _on_image(self, msg):
         with self._frame_ready:
@@ -2137,12 +2189,22 @@ class DepthCameraPlugin:
             self._record_stale(generation)
             return
         try:
-            dashboard = self._to_dashboard_depth(msg)
-            if dashboard is None:
+            converted = self._to_dashboard_depth(msg)
+            if converted is None:
                 with self._frame_ready:
                     if generation == self._generation:
                         self._invalid_frames += 1
                 return
+            dashboard, geometry, declaration, registered, cameras, paired = converted
+            with self._frame_ready:
+                if not self._running or generation != self._generation:
+                    return
+                # Core snapshots camera_info at start. Once calibrated geometry
+                # has been published, the stream must stay in that geometry.
+                if self._camera_declaration is not None and declaration != self._camera_declaration:
+                    self._invalid_frames += 1
+                    self._last_error = "depth calibration changed during streaming"
+                    return
             raw_depth = dashboard.astype("<u2", copy=False).tobytes()
             transformed_at = time.monotonic()
             transform_ms = (transformed_at - started) * 1000
@@ -2170,31 +2232,31 @@ class DepthCameraPlugin:
                 if not self._running or generation != self._generation:
                     return
                 publisher = self._pub
+                body_mount = self._body_mount
+            if body_mount is not None:
+                stamp = getattr(msg.header, "stamp", None)
+                if hasattr(stamp, "sec") and hasattr(stamp, "nanosec"):
+                    stamp_ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+                    body_mount.publish(stamp_ns, str(msg.header.frame_id))
             bridge_started = time.monotonic()
             accepted = publisher.publish(out)
             if accepted is False:
                 raise ConnectionError("socket bridge did not accept depth frame")
             finished = time.monotonic()
             bridge_ms = (finished - bridge_started) * 1000
-            width, height = int(msg.width), int(msg.height)
-            crop_width, crop_height = width, height
-            if width * 3 > height * 4:
-                crop_width = height * 4 // 3
-            elif width * 3 < height * 4:
-                crop_height = width * 3 // 4
-            geometry = {
-                "width": width, "height": height,
-                "frame_id": str(getattr(msg.header, "frame_id", "")),
-                "encoding": str(msg.encoding),
-                "crop_xywh": [(width - crop_width) // 2, (height - crop_height) // 2,
-                              crop_width, crop_height],
-                "output_size": [640, 480],
-            }
             with self._frame_ready:
                 if not self._running or generation != self._generation:
                     return
                 previous = self._last_published_at if self._forwarded_frames else None
                 self._source_geometry = geometry
+                self._camera_declaration = declaration
+                self._registered_to_color = registered
+                if declaration is not None and self._registration_latch is None:
+                    self._registration_latch = "registered" if registered else "native"
+                    self._latched_cameras = cameras
+                self._registration_pending = (paired and not registered)
+                if registered:
+                    self._frame_ready.notify_all()
                 self._last_published_at = finished
                 if self._first_published_at is None:
                     self._first_published_at = finished
@@ -2243,17 +2305,94 @@ class DepthCameraPlugin:
         if raw.size < needed:
             return None
         depth = raw[:needed].reshape(height, step)[:, :width * 2].view(self._np.uint16).reshape(height, width)
-        if width == 640 and height == 480:
-            return depth
-        if width * 3 > height * 4:
-            crop_width = height * 4 // 3
-            left = (width - crop_width) // 2
-            depth = depth[:, left:left + crop_width]
-        elif width * 3 < height * 4:
-            crop_height = width * 3 // 4
-            top = (height - crop_height) // 2
-            depth = depth[top:top + crop_height, :]
-        return self._cv2.resize(depth, (640, 480), interpolation=self._cv2.INTER_NEAREST)
+        from common.camera_info import build
+        from head_depth_calibration import center_crop, color_to_depth_map
+
+        frame_id = str(msg.header.frame_id)
+        crop = center_crop(width, height)
+        left, top, crop_width, crop_height = crop
+        if not crop_width or not crop_height:
+            return None
+        with self._frame_ready:
+            if self._registration_latch is None and "color" not in self._native_intrinsics:
+                # Deciding registration on whichever CameraInfo happened to
+                # arrive first locked the declaration to the unregistered
+                # geometry; the colour pairing one frame later then changed the
+                # declaration, and the mid-stream guard below rejected every
+                # remaining frame -- a card reporting `running` with a dead
+                # stream, and Navi refusing to start because the unregistered
+                # declaration claims a different camera id than camera_head.
+                # Wait for the pairing instead; the lock is released while
+                # waiting, so depth frames keep arriving and coalescing.
+                self._frame_ready.wait_for(
+                    lambda: (not self._running or self._registration_latch is not None
+                             or "color" in self._native_intrinsics),
+                    timeout=self._REGISTRATION_WAIT_S)
+            native = self._native_intrinsics.get("depth")
+            color = self._native_intrinsics.get("color")
+            latch, latched_cameras = self._registration_latch, self._latched_cameras
+        if native is not None and (frame_id, width, height) != (native.frame_id, native.width, native.height):
+            native = None
+        paired = native is not None and color is not None and frame_id == color.frame_id
+        # The registration mode is decided once per stream. A colour pairing
+        # that shows up later cannot flip it (that is the stall above); it is
+        # reported as `registration_pending_restart` so a restart can adopt it.
+        registered = paired if latch is None else latch == "registered"
+        if registered and not paired and latched_cameras is not None:
+            # Keep declaring the latched geometry while a volatile CameraInfo
+            # is momentarily absent; a changed one still trips the guard.
+            native, color = latched_cameras
+        if registered:
+            if native is None or color is None:
+                return None
+            output_camera = color.cropped((0, 0, color.width, color.height), 640, 480)
+            key = (native, output_camera)
+            if self._registration_map is None or self._registration_map[0] != key:
+                mapping = color_to_depth_map(native, output_camera, self._cv2, self._np)
+                self._registration_map = (key, mapping)
+            depth = self._cv2.remap(depth, self._registration_map[1], None, self._cv2.INTER_NEAREST)
+        else:
+            output_camera = native.cropped(crop, 640, 480) if native is not None else None
+            if (width, height) != (640, 480):
+                depth = depth[top:top + crop_height, left:left + crop_width]
+                interpolation = (self._cv2.INTER_NEAREST_EXACT if output_camera is not None
+                                 else self._cv2.INTER_NEAREST)
+                depth = self._cv2.resize(depth, (640, 480), interpolation=interpolation)
+
+        geometry = {
+            "width": width, "height": height, "frame_id": frame_id, "encoding": str(msg.encoding),
+            "crop_xywh": None if registered else list(crop), "output_size": [640, 480],
+        }
+        declaration = None
+        cameras = (native, color) if registered else None
+        if output_camera is not None:
+            target = "color" if registered else "depth"
+            mount = self._body_mount.declaration(frame_id) if self._body_mount is not None else None
+            vendor = {
+                "input_topic": "/ob_camera_head/depth/image_raw",
+                "frame_id": frame_id,
+                "body_mount_required": True,
+                "registration_to_color": "registered" if registered else "unknown",
+                "clock_id": "host_realtime",
+                "timestamp_semantics": "source_capture_mapped",
+                "clock_reference": {
+                    "domain_id": self._namespace,
+                    "clock_id": "host_realtime",
+                    "timestamp_basis": "host_realtime",
+                },
+            }
+            if mount is not None:
+                vendor["body_mount"] = mount
+            declaration = build(
+                topic=self._topic, id=f"x-humanoid/tianyi2.0/head/{target}",
+                format="image/depth-zlib", width=640, height=480, distortion_model="pinhole",
+                K=output_camera.k, D=output_camera.d, source="derived-from-K",
+                measured_on=f"/ob_camera_head/{target}/camera_info",
+                pipeline=["x-humanoid/tianyi2.0/camera_depth"],
+                vendor=vendor,
+            )
+        return depth, geometry, declaration, registered, cameras, paired
+
     def dispatch(self, action, args):
         # main.py only invokes start() for the first lazy start in a process.
         # Every later lifecycle transition is delivered here, so handle both
@@ -2262,19 +2401,33 @@ class DepthCameraPlugin:
         if action == "start":
             try:
                 self.start()
+                with self._frame_ready:
+                    generation = self._generation
+                    self._frame_ready.wait_for(
+                        lambda: (self._camera_declaration is not None or not self._running
+                                 or self._generation != generation),
+                        timeout=self._CALIBRATION_WAIT_S)
             except Exception as exc:
                 return {"state": "error", "error": str(exc)}
         elif action == "stop":
             self.stop()
         now = time.monotonic()
         duration = now - self._first_published_at if self._first_published_at is not None else 0
-        geometry = self._source_geometry
+        with self._frame_ready:
+            geometry = self._source_geometry
+            declaration = self._camera_declaration
+            registered = self._registered_to_color
+            pending = self._registration_pending
         return {"state": "running" if self._running else "idle",
                 "topic_out": [{"topic": self._topic, "format": "image/depth-zlib"}],
                 "input_topic": "/ob_camera_head/depth/image_raw", "target_hz": self._max_hz,
                 "source_geometry": dict(geometry) if geometry else None,
-                "registration_to_color": "unknown",
-                "registration_note": "输入为厂商原生 depth/image_raw；仅作居中裁剪及缩放，未验证已投影到 RGB 视角。",
+                **({"camera_info": [declaration]} if declaration is not None else {}),
+                **({"body_mount_status": self._body_mount.status()} if self._body_mount is not None else {}),
+                "registration_to_color": "registered" if registered else "unknown",
+                "registration_pending_restart": pending,
+                "registration_note": ("按同一光学坐标系的厂商深度和 RGB 内参重采样。"
+                                      if registered else "原生深度经居中裁剪及缩放，尚无同坐标系 RGB 配对内参。"),
                 "compression_backend": self._compression_backend,
                 "compression_level": 1,
                 "received_frames": self._received_frames, "published_frames": self._forwarded_frames,
@@ -3022,6 +3175,9 @@ class NavStatePlugin:
 class HeadPlugin:
     """头部3DOF位置控制 (roll/pitch/yaw)"""
 
+    # Actions that move the head; main.py blocks them while head_servo owns it.
+    HEAD_MOTION_ACTIONS = frozenset({"move_pos", "look_at"})
+
     def __init__(self, plugin_config: dict, namespace: str, ros2):
         self._ns = namespace
         self._ros2 = ros2
@@ -3120,6 +3276,9 @@ class HeadPlugin:
 class HeadGesturePlugin:
     """可取消的头部语义动作序列。"""
 
+    # Actions that move the head; main.py blocks them while head_servo owns it.
+    HEAD_MOTION_ACTIONS = frozenset({"nod", "shake", "scan", "tilt", "reset"})
+
     _STATUS_MAX_AGE = 2.0
     _FEEDBACK_TIMEOUT = 2.0
     _MOVE_THRESHOLD_RAD = _deg2rad(0.5)
@@ -3130,12 +3289,24 @@ class HeadGesturePlugin:
         ros2.executor_tianyi.add_node(self._pub_node)
         self._publisher = None
         self._sequence = _ActionSequence("HeadGesturePlugin")
+        # Set by the bundle when a continuous head owner (head_servo) exists;
+        # a running gesture stops at its next frame once that owner claims
+        # the head.
+        self._head_owner_busy = None
         self._feedback_condition = threading.Condition()
         self._head_status = {}
         self._head_status_seq = 0
         self._head_status_time = None
         self._power_status = {}
         self._power_status_time = None
+
+    def is_active(self) -> bool:
+        """Whether a gesture sequence is still driving the head."""
+        return self._sequence.is_active()
+
+    def set_head_owner(self, busy) -> None:
+        """Yield to a continuous head owner: `busy()` true stops the sequence."""
+        self._head_owner_busy = busy
 
     def get_tool(self) -> dict:
         return {
@@ -3293,7 +3464,8 @@ class HeadGesturePlugin:
 
         def _worker(cancel_event: threading.Event):
             for yaw, pitch, roll, delay in frames:
-                if cancel_event.is_set():
+                owner_busy = self._head_owner_busy
+                if cancel_event.is_set() or (owner_busy is not None and owner_busy()):
                     return
                 result = self._publish_pose(yaw, pitch, roll, speed)
                 if "error" in result or cancel_event.wait(max(0.15, delay)):
@@ -4132,6 +4304,7 @@ class ArmGesturePlugin:
         "raise": [0, 130, 0, -15, 0, 0, 0],
         "shake_hands": [-55, 15, 5, -35, 0, 0, 0],
         "high_five": [-40, 40, -20, -80, 0, 0, 50],
+        "clarify": [-40, 15, 0, -50, 0, 0, 0],
     }
     _PREPARE_POSES = {
         # Flex the elbow while establishing the lifting plane instead of first
@@ -4141,12 +4314,15 @@ class ArmGesturePlugin:
         "raise": [0, 75, 0, -30, 0, 0, 0],
         "shake_hands": [-30, 10, 0, -20, 0, 0, 0],
         "high_five": [-25, 25, -10, -45, 0, 0, 10],
+        "clarify": [-20, 10, 0, -30, 0, 0, 0],
     }
+    _CLARIFY_MAX_SPEED = 0.35
 
     def __init__(self, plugin_config: dict, namespace: str, ros2):
         self._pub_node = Node("tianyi2_arm_gesture_pub", context=ros2.ctx_tianyi)
         ros2.executor_tianyi.add_node(self._pub_node)
         self._publisher = None
+        self._hand_publishers = {}
         self._sequence = _ActionSequence("ArmGesturePlugin")
         self._feedback_condition = threading.Condition()
         self._arm_status = {}
@@ -4159,7 +4335,7 @@ class ArmGesturePlugin:
         return {
             "name": "arm_gesture",
             "type": "actuator",
-            "description": "天轶2.0 手臂语义动作 — 敬礼、欢迎、举手、握手、击掌和回正",
+            "description": "天轶2.0 手臂语义动作 — 敬礼、欢迎、举手、握手、击掌、讲解和回正；动作开始时张开所选侧手掌",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -4167,10 +4343,10 @@ class ArmGesturePlugin:
                         "type": "string",
                         "enum": [
                             "salute", "welcome", "raise", "shake_hands",
-                            "high_five", "reset", "cancel",
+                            "high_five", "reset", "cancel", "clarify",
                         ],
                         "default": "welcome",
-                        "description": "手臂动作，可选[salute, welcome, raise, shake_hands, high_five, reset, cancel]",
+                        "description": "手臂动作，可选[salute, welcome, clarify, raise, shake_hands, high_five, reset, cancel]",
                     },
                     "side": {
                         "type": "string", "enum": ["left", "right", "both"],
@@ -4185,7 +4361,7 @@ class ArmGesturePlugin:
                     "cycles": {
                         "type": "integer", "minimum": 1, "maximum": 5,
                         "default": 2,
-                        "description": "欢迎/握手摆动循环次数，范围[1, 5]，默认2",
+                        "description": "欢迎/握手/讲解摆动循环次数，范围[1, 5]，默认2",
                     },
                     "speed": {
                         "type": "number", "minimum": 0.2, "maximum": 1.5,
@@ -4195,20 +4371,22 @@ class ArmGesturePlugin:
                 },
                 "required": ["action"],
                 "x-completion": {
-                    "actions": ["salute", "welcome", "shake_hands"],
+                    "actions": list(self._GESTURES),
                     "timeout": 30,
                 },
                 # Both arms: the gestures are static per schema and some are
                 # two-handed, so claiming one side could let them overlap on shared
-                # joints. See README_dev.md § Physical Resources.
-                "x-resource": ["arm_l", "arm_r"],
+                # joints. Both hands too: every gesture opens the selected palm.
+                # See README_dev.md § Physical Resources.
+                "x-resource": ["arm_l", "arm_r", "hand_l", "hand_r"],
                 "x-action-params": {
                     "salute": {"params": ["salute_side", "speed"], "description": "抬起小臂、将手靠近额侧、停留后回正"},
                     "welcome": {"params": ["side", "cycles", "speed"], "description": "在身体侧上方抬起手掌并左右摆动后回正"},
                     "raise": {"params": ["side", "speed"], "description": "将手臂高举到头部上方后回正"},
                     "shake_hands": {"params": ["side", "cycles", "speed"], "description": "向前伸手并轻柔上下摆动，做出握手动作"},
                     "high_five": {"params": ["side", "speed"], "description": "将手掌伸到身体前方并保持在肩部附近，做出击掌等待姿势"},
-                    "reset": {"params": ["side", "speed"], "description": "取消序列并回到中性姿态"},
+                    "clarify": {"params": ["side", "cycles", "speed"], "description": "单臂向前伸出、小幅展开后收回，做出讲解动作；仅支持left或right，速度上限0.35rad/s"},
+                    "reset": {"params": ["side", "speed"], "description": "取消序列、张开所选侧手掌并回到中性姿态"},
                     "cancel": {"params": [], "description": "取消尚未发送的后续动作帧"},
                 },
             },
@@ -4230,6 +4408,37 @@ class ArmGesturePlugin:
         except ImportError as e:
             print(f"[ArmGesturePlugin] WARNING: msg import failed ({e})")
 
+        # Own hand publishers: the hand card may not have been started.
+        try:
+            from sensor_msgs.msg import JointState
+            if not self._hand_publishers:
+                self._hand_publishers = {
+                    side: self._pub_node.create_publisher(
+                        JointState, f"/inspire_hand/ctrl/{side}_hand", _RELIABLE_QOS)
+                    for side in ("left", "right")
+                }
+        except ImportError as e:
+            print(f"[ArmGesturePlugin] WARNING: hand msg import failed ({e})")
+
+    def _open_palms(self, side: str) -> dict:
+        """Open the selected hands. Best effort: the arm never waits on the hands."""
+        opened, missing = [], []
+        for selected in ("left", "right") if side == "both" else (side,):
+            pub = self._hand_publishers.get(selected)
+            if pub is None or pub.get_subscription_count() == 0:
+                missing.append(selected)
+                continue
+            try:
+                pub.publish(_inspire_hand_command(HandPlugin._GESTURE_PRESETS["open_palm"]))
+                opened.append(selected)
+            except Exception as e:
+                print(f"[ArmGesturePlugin] open palm {selected} failed: {e}")
+                missing.append(selected)
+        result = {"palm_opened": opened}
+        if missing:
+            result["palm_not_opened"] = missing
+        return result
+
     def stop(self):
         self._sequence.cancel()
 
@@ -4240,8 +4449,9 @@ class ArmGesturePlugin:
                 "feedback_supported": True,
                 "feedback_topic": "/arm/status",
             }
-        if action == "cancel":
-            return {"state": "cancelled", "cancelled": self._sequence.cancel()}
+        if action in ("cancel", "stop"):
+            return {"state": "idle" if action == "stop" else "cancelled",
+                    "cancelled": self._sequence.cancel()}
         if action == "salute":
             # The salute card exposes a dedicated left/right-only selector.
             # Keep accepting the old `side` argument for direct MCP callers.
@@ -4256,6 +4466,10 @@ class ArmGesturePlugin:
                 "error": "salute only supports one arm at a time to avoid head/arm interference",
                 "code": "unsafe_bilateral_salute",
             }
+        if action == "clarify" and side == "both":
+            return self._error_result(
+                "clarify_single_arm_only", "clarify supports one arm (left or right)",
+                gesture=action)
         speed = _clamp(args.get("speed", 0.5), 0.2, 1.5)
         if action == "reset":
             self._sequence.cancel()
@@ -4263,11 +4477,12 @@ class ArmGesturePlugin:
             if check is not None:
                 return check
             baseline_seq, baseline = self._feedback_snapshot(side)
+            palms = self._open_palms(side)
             result = self._publish_pose(side, self._NEUTRAL, speed)
             if "error" in result:
                 return result
-            return self._wait_for_arm_feedback(
-                side, self._NEUTRAL, baseline_seq, baseline)
+            return {**self._wait_for_arm_feedback(
+                side, self._NEUTRAL, baseline_seq, baseline), **palms}
         if action not in self._GESTURES:
             return {"error": f"unknown action: {action}"}
         if not self._publisher:
@@ -4292,27 +4507,35 @@ class ArmGesturePlugin:
                 (pose, 0.8, 0.90),
             ]
         if action == "shake_hands":
-            for i in range(cycles * 2):
-                handshake_pose = list(pose)
-                # A small elbow sweep produces the handshake motion while the
-                # wrist stays neutral and the arm remains extended forward.
-                if i % 2 == 0:
-                    handshake_pose[3] = -28
-                else:
-                    handshake_pose[3] = -42
-                frames.append((handshake_pose, 0.30, 0.85))
+            # A small elbow sweep produces the handshake motion while the
+            # wrist stays neutral and the arm remains extended forward.
+            frames += self._swing_frames(pose, 3, -28, -42, cycles, 0.30, 0.85)
         elif action == "welcome":
             # Keep shoulder yaw and the wrist fixed. In this URDF pose, changing
             # shoulder yaw moves the hand mostly forward/backward. A small elbow
             # pitch sweep instead produces about 10 cm of lateral hand travel
             # with little forward/backward or vertical displacement.
-            for i in range(cycles * 2):
-                welcome_pose = list(pose)
-                if i % 2 == 0:
-                    welcome_pose[3] = -110
-                else:
-                    welcome_pose[3] = -90
-                frames.append((welcome_pose, 0.35, 0.85))
+            frames += self._swing_frames(pose, 3, -110, -90, cycles, 0.35, 0.85)
+        elif action == "clarify":
+            # Reach forward, then open the forearm outward and back, slowly;
+            # finish by folding back to the prepare pose before the common
+            # return-to-neutral frame below lowers the arm the rest of the way.
+            # clarify holds each stage to completion (ratio 1.0), unlike the
+            # blended default start above, so it rebuilds its own frames.
+            speed = min(speed, self._CLARIFY_MAX_SPEED)
+            open_pose = list(pose)
+            open_pose[1] = 30
+            open_pose[3] = -40
+            frames = [
+                (self._PREPARE_POSES[action], 0.25, 1.0),
+                (pose, 0.50, 1.0),
+            ]
+            for _ in range(cycles):
+                frames += [(open_pose, 0.60, 1.0), (pose, 0.30, 1.0)]
+            frames.append((self._PREPARE_POSES[action], 0.20, 1.0))
+        # Every gesture ends the sequence here: the arm always lowers back to
+        # the neutral/reset pose, it never stays raised at the final gesture
+        # frame above.
         frames.append((self._NEUTRAL, 1.0, 1.0))
         for frame, _, _ in frames:
             violations = self._pose_violations(side, frame)
@@ -4324,12 +4547,17 @@ class ArmGesturePlugin:
                     violations=violations,
                 )
 
+        failure = {}
+
         def _worker(cancel_event: threading.Event):
             previous = self._NEUTRAL
             for frame, hold, transition_ratio in frames:
                 if cancel_event.is_set():
                     return
                 result = self._publish_pose(side, frame, speed)
+                if "error" in result:
+                    failure.update(result)
+                    return
                 max_delta_rad = max(
                     abs(_deg2rad(float(current) - float(old)))
                     for current, old in zip(frame, previous)
@@ -4337,38 +4565,34 @@ class ArmGesturePlugin:
                 transition = max_delta_rad / speed if speed > 0 else 0
                 previous = frame
                 delay = max(0.12, transition * transition_ratio) + hold
-                if "error" in result or cancel_event.wait(delay):
+                if cancel_event.wait(delay):
                     return
 
         baseline_seq, baseline = self._feedback_snapshot(side)
-        # ACP: for long gestures, return action_id and callback on done
-        action_id = None
-        on_done = None
-        if action in ("salute", "welcome", "shake_hands"):
-            from uuid import uuid4
-            action_id = f"arm_gesture_{action}_{uuid4().hex[:8]}"
+        action_id = f"arm_gesture_{action}_{uuid4().hex[:8]}"
 
-            def on_done(cancelled):
-                if cancelled:
-                    _acp_notify(action_id, "cancelled", {"gesture": action, "side": side}, "arm_gesture")
-                else:
-                    _acp_notify(action_id, "completed", {"gesture": action, "side": side}, "arm_gesture")
+        def on_done(cancelled):
+            info = {"gesture": action, "side": side}
+            if failure:
+                _acp_notify(action_id, "error", {**failure, **info}, "arm_gesture")
+            else:
+                _acp_notify(action_id, "cancelled" if cancelled else "completed", info, "arm_gesture")
 
+        palms = self._open_palms(side)
         self._sequence.start(_worker, on_done=on_done)
         feedback = self._wait_for_arm_feedback(
             side, frames[0][0], baseline_seq, baseline)
         if feedback.get("state") == "error":
             self._sequence.cancel()
             return feedback
-        result = {
+        return {
             "state": "running", "gesture": action, "side": side,
             "cycles": cycles, "speed": speed,
             "feedback_verified": True,
             "feedback": feedback,
+            **palms,
+            "action_id": action_id,
         }
-        if action_id:
-            result["action_id"] = action_id
-        return result
 
     def _on_arm_status(self, msg):
         now = time.monotonic()
@@ -4413,6 +4637,23 @@ class ArmGesturePlugin:
             left_pose[0], -left_pose[1], -left_pose[2],
             left_pose[3], -left_pose[4], left_pose[5], -left_pose[6],
         ]
+
+    @staticmethod
+    def _swing_frames(
+            pose: list[float], joint_index: int, even_value: float,
+            odd_value: float, cycles: int, hold: float,
+            transition_ratio: float) -> list[tuple]:
+        """Build `cycles * 2` frames alternating one joint between two values.
+
+        Used by gestures (`shake_hands`, `welcome`) that sweep a single joint
+        back and forth around the gesture's held pose.
+        """
+        frames = []
+        for i in range(cycles * 2):
+            swung = list(pose)
+            swung[joint_index] = even_value if i % 2 == 0 else odd_value
+            frames.append((swung, hold, transition_ratio))
+        return frames
 
     @classmethod
     def _pose_violations(
@@ -4823,6 +5064,18 @@ class WaistPlugin:
 # HandPlugin (actuator)
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _inspire_hand_command(angles: list):
+    """Inspire hand target from percentages (0=open, 100=closed) in HandPlugin._FINGER_NAMES order.
+
+    The hardware maps position 1.0 to open and 0.0 to closed, so invert.
+    """
+    from sensor_msgs.msg import JointState
+    msg = JointState()
+    msg.name = [str(i + 1) for i in range(6)]
+    msg.position = [(100 - a) / 100.0 for a in angles]
+    return msg
+
+
 class HandPlugin:
     """Inspire 灵巧手控制.
 
@@ -5004,11 +5257,6 @@ class HandPlugin:
         if not self._left_pub or not self._right_pub:
             return {"error": "publishers not initialized"}
         try:
-            from sensor_msgs.msg import JointState
-            # Angles are in percentage (0=open, 100=closed).
-            # Hardware maps position 1.0 → open, 0.0 → closed, so invert.
-            positions = [(100 - a) / 100.0 for a in angles]
-
             pubs = []
             if side in ("left", "both"):
                 pubs.append(self._left_pub)
@@ -5016,10 +5264,7 @@ class HandPlugin:
                 pubs.append(self._right_pub)
 
             for pub in pubs:
-                msg = JointState()
-                msg.name = [str(i + 1) for i in range(6)]
-                msg.position = positions
-                pub.publish(msg)
+                pub.publish(_inspire_hand_command(angles))
 
             return {"state": "moving", "side": side, "angles": angles}
         except Exception as e:
@@ -7842,125 +8087,176 @@ class HealthCheckPlugin:
 # ══════════════════════════════════════════════════════════════════════════════
 
 class LaserScanPlugin:
-    """激光雷达原始数据 — 轮询 Slamtec 底盘 laserscan 端点 (5Hz)"""
+    """激光雷达点云 — 轮询 Slamtec 底盘 laserscan 端点 (默认 8Hz)，输出 Motus `sensor/pointcloud`。"""
+
+    PREFIX = "laser_scan"
 
     def __init__(self, plugin_config: dict, namespace: str, ros2, slamtec_client):
+        self._cfg = dict(plugin_config or {})
         self._ns = namespace
         self._ros2 = ros2
         self._slamtec = slamtec_client
-        self._topic = f"/{namespace}/state/laser_scan"
-        self._topic_viz = f"/{namespace}/state/laser_scan_viz"
+        self._lock = threading.Lock()
+        self._points_topic = f"/{namespace}/state/laser_scan/points"
+        raw_hz = float(self._cfg.get("poll_hz", 8.0))
+        self._poll_hz = max(0.5, min(20.0, raw_hz))
+        # Fail closed when config.yaml does not declare mount provenance:
+        # consumers still avoid obstacles but will not relax safety checks.
+        # `_pack_pointcloud()` applies `self._mount` into `base_link`, so the
+        # published `scan_interface` reports `frame_id: "base_link"` with an
+        # identity residual `mount_to_base` (preserving `source`) to prevent
+        # consumers from applying a non-zero mount twice.
+        self._mount = dict(self._cfg.get("mount_to_base") or {
+            "x": 0.0, "y": 0.0, "yaw": 0.0, "source": "unverified",
+        })
+        self._scan_interface = {
+            "schema": "motus.scan/1",
+            "points_topic": self._points_topic,
+            "frame_id": "base_link",
+            "mount_to_base": {
+                "x": 0.0,
+                "y": 0.0,
+                "yaw": 0.0,
+                "source": self._mount.get("source", "unverified"),
+            },
+            "self_filter_box": dict(self._cfg.get("self_filter_box") or {
+                "front": 0.30, "rear": 0.30, "half_width": 0.28,
+            }),
+            "rate_hz": self._poll_hz,
+        }
         self._running = False
-        self._latest_raw = None
+        self._stop_event = None
+        self._thread = None
+        self._publish_errors = 0
+        self._last_error = ""
 
         self._pub_node = Node("tianyi2_laserscan_pub", context=ros2.ctx_core)
         ros2.executor_core.add_node(self._pub_node)
-        self._pub = self._pub_node.create_publisher(String, self._topic, _LOW_LAT_QOS)
-        # 可视化图片发布
         try:
-            from sensor_msgs.msg import CompressedImage
-            self._pub_viz = self._pub_node.create_publisher(
-                CompressedImage, self._topic_viz, _LOW_LAT_QOS)
+            from std_msgs.msg import UInt8MultiArray
+            self._points_pub = self._pub_node.create_publisher(
+                UInt8MultiArray, self._points_topic, _LOW_LAT_QOS)
         except ImportError:
-            self._pub_viz = None
+            self._points_pub = None
+
+    def _topic_out(self) -> list[dict]:
+        return [
+            {"topic": self._points_topic, "format": "sensor/pointcloud",
+             "desc": "原始 laser 平面点云，z=0m"},
+        ]
 
     def get_tool(self) -> dict:
         return {
             "name": "laser_scan",
             "type": "sensor",
-            "description": "天轶2.0 激光雷达 — 5Hz 原始点云 + 1Hz 俯视点云图, 后台自动运行",
+            "multiInstance": False,
+            "description": f"天轶2.0 二维激光雷达 — {self._poll_hz:g}Hz 平面点云（sensor/pointcloud，base_link z=0）",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
             },
-            "topic_out": [{"topic": self._topic, "format": "data/json"},
-                          {"topic": self._topic_viz, "format": "image/jpeg"}],
+            "topic_out": self._topic_out(),
         }
 
     def start(self):
-        self._running = True
-        self._thread = threading.Thread(target=self._poll_loop, daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._running:
+                return
+            self._running = True
+            stop_ev = threading.Event()
+            self._stop_event = stop_ev
+            self._thread = threading.Thread(
+                target=self._poll_loop, args=(stop_ev,), daemon=True)
+            self._thread.start()
         print("[LaserScanPlugin] polling started")
 
     def stop(self):
-        self._running = False
+        with self._lock:
+            self._running = False
+            stop_ev, self._stop_event = self._stop_event, None
+            poll_thread, self._thread = self._thread, None
+        if stop_ev is not None:
+            stop_ev.set()
+        if poll_thread is not None and poll_thread.is_alive() and poll_thread is not threading.current_thread():
+            poll_thread.join(timeout=1.0)
 
-    def _poll_loop(self):
-        tick = 0
-        while self._running:
+    def _pack_pointcloud(self, laser_points: list) -> bytes:
+        """Pack planar scan into Motus `sensor/pointcloud` layout: <u32 step=12><u32 N><f32 x,y,z × N>."""
+        mx = float(self._mount.get("x", 0.0) or 0.0)
+        my = float(self._mount.get("y", 0.0) or 0.0)
+        myaw = float(self._mount.get("yaw", 0.0) or 0.0)
+        chunks = []
+        for p in laser_points or ():
+            if not isinstance(p, dict) or not p.get("valid"):
+                continue
+            ang = p.get("angle")
+            dist = p.get("distance")
+            if (isinstance(ang, bool) or isinstance(dist, bool)
+                    or not isinstance(ang, (int, float))
+                    or not isinstance(dist, (int, float))):
+                continue
+            a, d = float(ang), float(dist)
+            if math.isfinite(a) and math.isfinite(d) and d > 0.0:
+                ab = a + myaw
+                chunks.append(struct.pack("<fff", mx + d * math.cos(ab), my + d * math.sin(ab), 0.0))
+        return struct.pack("<II", 12, len(chunks)) + b"".join(chunks)
+
+    def _poll_loop(self, stop_ev: threading.Event):
+        from array import array
+        try:
+            from std_msgs.msg import UInt8MultiArray
+        except ImportError:
+            UInt8MultiArray = None
+        period = 1.0 / self._poll_hz
+        while not stop_ev.is_set():
+            t0 = time.monotonic()
             try:
                 data = self._slamtec.get_laser_scan()
+                if stop_ev.is_set():
+                    break
                 if data and "error" not in data:
-                    # 始终发布完整原始数据到 topic
-                    msg = String()
-                    msg.data = json.dumps(data)
-                    self._pub.publish(msg)
-
-                    # 缓存点云供可视化
                     laser_points = data.get("laser_points", data.get("data", []))
-                    self._latest_raw = laser_points
-            except Exception:
-                pass
-            # 每 1 秒生成一张可视化图片发到 viz topic
-            if self._pub_viz and self._latest_raw and tick % 5 == 0:
-                self._publish_viz()
-            tick += 1
-            time.sleep(0.2)
+                    if self._points_pub is not None and UInt8MultiArray is not None:
+                        cloud = UInt8MultiArray()
+                        cloud.data = array("B", self._pack_pointcloud(laser_points))
+                        self._points_pub.publish(cloud)
+                        if self._last_error:
+                            print("[LaserScanPlugin] scan publish recovered", flush=True)
+                            self._last_error = ""
+                    else:
+                        err = "pointcloud publisher unavailable"
+                        self._publish_errors += 1
+                        if err != self._last_error:
+                            self._last_error = err
+                            print(f"[LaserScanPlugin] {err}", flush=True)
+                elif isinstance(data, dict) and "error" in data:
+                    err = str(data["error"])
+                    self._publish_errors += 1
+                    if err != self._last_error:
+                        self._last_error = err
+                        print(f"[LaserScanPlugin] scan fetch failed: {err}", flush=True)
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}"
+                self._publish_errors += 1
+                if err != self._last_error:
+                    self._last_error = err
+                    print(f"[LaserScanPlugin] poll error: {err}", flush=True)
+            remaining = period - (time.monotonic() - t0)
+            if remaining > 0.005:
+                stop_ev.wait(remaining)
 
-    def _publish_viz(self):
-        """生成俯视图 JPEG 发到 viz topic."""
-        try:
-            import cv2, numpy as np
-            from sensor_msgs.msg import CompressedImage
-        except ImportError:
-            return
-        pts = self._latest_raw
-        if not pts:
-            return
-        size = 400
-        scale = (size // 2) / 6.0
-        img = np.full((size, size, 3), (20, 20, 20), dtype=np.uint8)
-        for p in pts:
-            if not p.get("valid"):
-                continue
-            dist = p["distance"]
-            if dist > 6.0:
-                continue
-            angle = p["angle"]
-            px = int(size // 2 + dist * np.sin(angle) * scale)
-            py = int(size // 2 - dist * np.cos(angle) * scale)
-            if 0 <= px < size and 0 <= py < size:
-                ratio = min(dist / 3.0, 1.0)
-                r = int(255 * (1.0 - ratio))
-                b = int(255 * ratio)
-                cv2.circle(img, (px, py), 1, (b, 0, r), -1)
-        cv2.circle(img, (size // 2, size // 2), 6, (0, 255, 0), -1)
-        cv2.line(img, (size // 2, size // 2), (size // 2, 10), (0, 255, 0), 1)
-        for label, a_range, color in [
-            ("F", (-0.52, 0.52), (255, 255, 0)),
-            ("L", (1.04, 2.09), (0, 255, 255)),
-            ("R", (-2.09, -1.04), (255, 0, 255)),
-        ]:
-            mid = (a_range[0] + a_range[1]) / 2
-            lx = int(size // 2 + 3.5 * scale * np.sin(mid))
-            ly = int(size // 2 - 3.5 * scale * np.cos(mid))
-            cv2.putText(img, label, (lx - 8, ly + 5),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
-        for r in [2, 4, 6]:
-            cv2.circle(img, (size // 2, size // 2), int(r * scale), (50, 50, 50), 1)
-            cv2.putText(img, f"{r}m", (size // 2 + 5, size // 2 - int(r * scale) + 12),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (80, 80, 80), 1)
-        _, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        viz_msg = CompressedImage()
-        viz_msg.format = "jpeg"
-        viz_msg.data = buf.tobytes()
-        self._pub_viz.publish(viz_msg)
-
-    def dispatch(self, action: str, args: dict) -> dict:
+    def dispatch(self, action: str, args: dict) -> dict | None:
+        if action == "start":
+            self.start()
+        elif action == "stop":
+            self.stop()
+        elif action != "info":
+            return None
         return {"state": "running" if self._running else "idle",
-                "topic_out": [{"topic": self._topic, "format": "data/json"},
-                              {"topic": self._topic_viz, "format": "image/jpeg"}]}
+                "scan_interface": copy.deepcopy(self._scan_interface),
+                "topic_out": self._topic_out(),
+                "publish_errors": self._publish_errors,
+                "last_error": self._last_error}
 
 
 # ══════════════════════════════════════════════════════════════════════════════

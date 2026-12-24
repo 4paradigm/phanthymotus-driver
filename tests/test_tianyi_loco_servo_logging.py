@@ -15,7 +15,9 @@ def run_probe(body):
     # changing the worker or connecting to any robot.
     script = r'''
 import os, runpy, sys, threading, types
+from pathlib import Path as _P
 sys.path.insert(0, sys.argv[2])
+sys.path.insert(0, str(_P(sys.argv[1]).resolve().parent))
 core = types.ModuleType("loco_servo")
 core.TOGGLES = ()
 core.CONFIG_KEYS = ()
@@ -142,7 +144,10 @@ with tempfile.TemporaryDirectory() as directory:
     (work / "common").mkdir()
     shutil.copy(Path(sys.argv[2]) / "common/logsafe.py", work / "common/logsafe.py")
     shutil.copy(sys.argv[1], work / "loco_servo_process.py")
+    shutil.copy(Path(sys.argv[1]).resolve().parent / "servo_ipc.py", work / "servo_ipc.py")
     sys.path.remove(sys.argv[2])
+    sys.path.remove(str(Path(sys.argv[1]).resolve().parent))
+    sys.path.insert(0, str(work))
     runpy.run_path(str(work / "loco_servo_process.py"), run_name="__main__")
 ''')
     assert result.stdout == b"flat-image-common-ok\n"

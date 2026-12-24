@@ -43,6 +43,20 @@ depth. After redeploying, refresh the card's port metadata and reconnect the
 depth wire to the new `/depth/visual_depth` topic with `image/depth-zlib`.
 No `lidar_depth` or `visual_depth` processing card is needed in this path.
 
+Once camera intrinsics arrive, `camera_depth.info.camera_info` declares the
+calibrated output intrinsics and a dynamic `vendor.body_mount`
+(`motus.camera_mount/1`, `mode: "dynamic"`, `parent_frame: "base_link"`,
+`origin: "ground_projected"`, `source: "calibrated_joint_fk"`,
+`accuracy_validated: false`) computed from live `/leg/status`, `/waist/status`,
+and `/head/status` joint angles interpolated at each depth frame's capture
+timestamp and cross-checked against `/ob_camera_head/accel/sample`. Each
+capture-time mount packet is published on
+`/{namespace}/camera/head/depth/body_mount` before the matching depth frame;
+missing/stale joint feedback or an IMU pitch mismatch > 10° emits
+`status: "unavailable"` so Navi safely degrades to 2D. Overriding
+`CAMERA_BODY_FRAME` to another frame omits `origin` unless configured as
+`base_footprint`.
+
 `camera_head.info.camera_info` now declares the actual RGB dimensions after the
 first successfully published JPEG, preserving the source header. The camera
 start call waits up to 10 seconds for this frame before reporting success, so
@@ -54,8 +68,18 @@ crop; `registration_to_color` remains `unknown` until verified on hardware.
 Host camera setup now preserves existing vendor launch arguments while changing
 only the three point-cloud/IMU enable flags.
 
-This conversion does not register raw depth to RGB or change the existing
-centre-crop/nearest-neighbour resize to 640x480. RGB/depth correspondence,
+When `/ob_camera_head/depth/camera_info` and `/ob_camera_head/color/camera_info`
+share the same optical `frame_id`, `camera_depth` resamples depth onto the
+640x480 RGB pixel grid and declares `registration_to_color: "registered"`.
+Otherwise it falls back to centre-crop and nearest-neighbour resize to 640x480
+with `registration_to_color: "unknown"`. The two `CameraInfo` topics arrive
+independently, so the first depth frame waits up to one second for the colour
+pairing and the choice is then **latched for that stream**: a colour
+`CameraInfo` showing up afterwards is reported as
+`registration_pending_restart: true` (restart the card to adopt it) instead of
+changing the declared geometry, which the mid-stream guard would read as a
+calibration change and which would stop the stream while the card still
+reported `running`. RGB/depth correspondence,
 camera intrinsics, and the vendor's millimetre scale still require hardware
 verification. Keep the servo paused while checking reported target distance
 against lens-to-target tape measurements at 1, 1.5, and 2 metres, both centrally
@@ -164,8 +188,10 @@ can be used as a precision target. This follows the upstream
 ## Locomotion servo card
 
 `loco_servo` is a separate actuator for an incoming `control/velocity` stream.
-It defaults to `/actucore/navi/cmd` on agent-core's domain 42 and accepts JSON
-`std_msgs/String` messages using the shared `motus.control/1` twist contract:
+Its `start` action requires an explicit `input_topic` (or `input_topics`) wired
+from a `control/velocity` producer on agent-core's domain 42 (for example
+`/actucore/navi/cmd`), and accepts JSON `std_msgs/String` messages using the
+shared `motus.control/1` twist contract:
 
 ```json
 {
@@ -188,11 +214,10 @@ ratings. Non-finite values, unsupported axes and out-of-range commands are
 rejected. `ControlSink` checks the schema, TTL, observation age, sequence and
 source priority. Rejected/stale messages never feed the watchdog.
 
-The control descriptor declares a conservative navigation-posture footprint as
-`half_width: 0.39` m (`0.78` m overall envelope, source `estimate`), enlarged from the
-measured `0.55` m width. Navi owns the
+The control descriptor declares the measured navigation-posture footprint as
+`half_width: 0.275` m (`0.55` m overall width, source `measured`). Navi owns the
 separate dynamic clearance margin; with its default 0.15 m on each side the
-displayed avoidance corridor is therefore 1.08 m wide. The fallback used when
+displayed avoidance corridor is therefore 0.85 m wide. The fallback used when
 a chassis declares no footprint is 1.00 m wide.
 
 The domain-42 input uses the existing socket subscription bridge. Output now
@@ -544,6 +569,38 @@ Official references: [platform and heartbeat API](https://developer.slamtec.com/
 [velocity action](https://developer.slamtec.com/docs/slamware/cpp-sdk-en/2.8.2_rtm/VelocityControlMoveAction/),
 [SDK downloads](https://www.slamtec.com/en/support).
 
+## Head servo card
+
+`head_servo` is a continuous angular-velocity actuator for Tianyi 2.0's head
+(`head_link`, domain-42 `control/head_velocity` input -> domain-0 `/head/cmd_pos`
+position increments). It accepts `motus.control/1` `twist` messages using `wy`
+(pitch rad/s, down-positive) and `wz` (yaw rad/s, left-positive); `vx`, `vy`,
+`vz`, and `wx` are pinned to `[0, 0]`.
+
+- **Default dry-run**: new cards default to `dry_run: true`, validating and
+  counting incoming commands without publishing to `/head/cmd_pos`. No real
+  head motion occurs until `dry_run: false` is explicitly set in `start` or
+  `config`.
+- **Lifecycle & arbitration**: bundle startup is inert; only MCP/canvas `start`
+  with an explicit `input_topic` (wired from a `control/head_velocity` producer
+  such as `navi` port 2) subscribes to the stream—unwired `start` fails closed
+  without falling back to a hardcoded topic. `head_servo` and
+  `head` / `head_gesture` share atomic bidirectional arbitration: active head
+  gestures block `head_servo` start/resume, and a running `head_servo` blocks
+  discrete head/gesture motions until paused or stopped.
+- **Safety & limits**: hardware caps are `pitch [-25°, +25°]`,
+  `yaw [-90°, +90°]`, with conservative default soft limits
+  `pitch [-18°, +22°]`, `yaw [-85°, +85°]` (leaving margin before mechanical
+  stops), angular-velocity caps (`max_wy` default `0.6 rad/s`, `max_wz` default
+  `1.0 rad/s`), and position lead clamping (`max_lead_deg` default `8°`). Commands are blocked on stale
+  `/head/status`, motor faults, robot power-off, or `/power/board/key_status`
+  emergency stop. Explicit zero-velocity braking after motion, the 500 ms
+  watchdog, `pause`, and `stop` each publish a single feedback-anchored hold
+  command so the motor controller stops immediately without coasting to the
+  `max_lead_deg` lookahead, and live `config` updates call
+  `ControlSink.reconfigure()` in place so sequence arbitration and
+  `max_delta_per_step` baselines survive.
+
 ## Head camera snapshot card
 
 The `vision_capture` card subscribes to `/ob_camera_head/color/image_raw` and
@@ -802,15 +859,22 @@ result, and protocol-level `isError: true`.
 ## Arm gesture card
 
 `arm_gesture` provides semantic arm motions on top of the existing joint-level
-`arm` card.
+`arm` card. Every gesture, and `reset`, also opens the palm of the selected
+side (`hand.open_palm`, on `/inspire_hand/ctrl/{left,right}_hand`) together with
+the first arm frame, so the `hand` card does not need to be started. The palm is
+best effort: if the Inspire controller is not subscribed, the arm still moves and
+the result lists that side under `palm_not_opened`; `palm_opened` lists the
+others. Nothing confirms the fingers actually moved. The card holds `hand_l` and
+`hand_r` as well as both arms, so Agent Core does not run `hand` gestures
+alongside it.
 
 | Item | Value |
 |---|---|
 | Tool name | `arm_gesture` |
 | Tool type | `actuator` |
-| Robot-side output | `/arm/cmd_pos` |
-| Message type | `bodyctrl_msgs/msg/CmdSetMotorPosition` |
-| Actions | `salute`, `welcome`, `raise`, `shake_hands`, `high_five`, `reset`, `stop` |
+| Robot-side output | `/arm/cmd_pos`, `/inspire_hand/ctrl/{left,right}_hand` |
+| Message type | `bodyctrl_msgs/msg/CmdSetMotorPosition`, `sensor_msgs/msg/JointState` |
+| Actions | `salute`, `welcome`, `raise`, `shake_hands`, `high_five`, `clarify`, `reset`, `cancel` (lifecycle `stop` is also accepted) |
 
 The right-arm poses are mirrored from the left-arm definitions and remain
 inside the checked-in URDF limits. The preset poses still require low-speed,
@@ -888,8 +952,9 @@ light indicates Ready before running arm actions.
 | `raise` | right arm, speed 0.5rad/s | side left/right/both, speed 0.2–1.5rad/s |
 | `shake_hands` | right arm, cycles 2, speed 0.5rad/s | side left/right/both, cycles 1–5, speed 0.2–1.5rad/s |
 | `high_five` | right arm, speed 0.5rad/s | side left/right/both, speed 0.2–1.5rad/s |
+| `clarify` | right arm, cycles 2, speed 0.35rad/s | side left/right only, cycles 1–5, speed 0.2–0.35rad/s |
 | `reset` | right arm, speed 0.5rad/s | side left/right/both, speed 0.2–1.5rad/s |
-| `stop` | no parameters | no parameters |
+| `cancel` / lifecycle `stop` | no parameters | no new arm or finger target |
 
 ## External mic on PC1 (`ext_mic` network source)
 

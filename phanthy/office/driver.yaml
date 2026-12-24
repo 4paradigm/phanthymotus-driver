@@ -6,7 +6,7 @@ hardware_model: "office"
 image_name: phanthy-office
 port: 15750
 mcp_url: "http://localhost:15750/mcp"
-description: "办公室场景：前台访客贴打印（visitor_badge）与电脑大屏投屏（remote_screen，支持文字、图片、视频、实时视频/数据流和网页）"
+description: "办公室场景：前台访客查询与访客贴打印（visitor_badge，通过 SSH 操作前台 Windows 电脑，默认查未入场，支持按状态查询）与电脑大屏投屏（remote_screen，支持文字、图片、视频、实时视频/数据流和网页）"
 build_context_extras:
   - ../../common
 cards:
