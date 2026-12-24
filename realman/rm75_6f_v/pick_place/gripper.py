@@ -48,6 +48,7 @@ class Gripper:
         self.verify()
         self.send("rm_set_rm_plus_reg", 1220, 1, [value])
         matches = 0
+        matched_at = None
         while True:
             for length in (2, 1):
                 values = self.read("rm_get_rm_plus_reg", 1220, length)
@@ -58,15 +59,20 @@ class Gripper:
                     raise RuntimeError("Invalid gripper force readback")
                 if length == 2:
                     self.motion.cancel.wait(0.15)
-            matches = matches + 1 if actual == value else 0
-            if matches >= 3:
-                return
+            if actual == value:
+                if matches == 0:
+                    matched_at = time.monotonic()
+                matches += 1
+                if matches >= 3:
+                    return matched_at
+            else:
+                matches = 0
             self.motion.cancel.wait(0.15)
 
-    def move(self, position):
+    def move(self, position, *, close_wait_s=1.0):
         self.state()
         self.send("rm_set_hand_follow_pos", [position, 0, 0, 0, 0, 0], True)
-        closed_after = time.monotonic() + 1
+        closed_after = time.monotonic() + close_wait_s
         stable, previous = 0, None
         while True:
             state = self.state()

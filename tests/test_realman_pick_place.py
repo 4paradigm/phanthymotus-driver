@@ -448,7 +448,7 @@ class ObserveTests(unittest.TestCase):
                 elapsed[0] = 300
 
         self.client.command = command
-        with mock.patch("pick_place.time.monotonic", side_effect=lambda: clock() + elapsed[0]):
+        with mock.patch("pick_place.motion.time.monotonic", side_effect=lambda: clock() + elapsed[0]):
             result = self.observe()
         self.assertEqual(result["state"], "completed", result)
         self.assertEqual([name for name, _ in self.commands], ["rm_movej"])

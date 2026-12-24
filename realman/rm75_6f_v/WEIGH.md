@@ -1,0 +1,63 @@
+# RM75 视觉称重
+
+Motus 卡片名为 `weigh`，执行抓取称重的动作也叫 `weigh`。旧的单独去皮、静态称重和 `grab_and_weigh` 入口已移除。更新镜像后应刷新工具清单，清除旧画布、任务和提示词中的静态调用，避免重发历史请求。
+
+
+## 画布
+
+- 同一台相机的深度图接输入 1，RGB 接输入 2，并将这路 RGB 同时接入 VOP。VOP 物品列表接输入 3。
+- 将 `remote_message` 接到 `decision_core`，从决策核心的绿色执行端连接到 `weigh` 卡片。本流程无需再调用独立的 `observe` 或 `grab_to`。
+- 确认夹爪空载且本次运动获准，路径包括从当前姿态到观察位。无需提前到达观察位。决策模型不得自行代填确认或失败后自动重试。
+
+| 动作 | 参数与结果 |
+|---|---|
+| `read` | 传 `action_id` 核对本次结果，成功时把 `summary` 原样传给 `task_done`。校准状态保留在无参 `read()` 的 `calibrated` 和 `last_measurement.calibrated` 中 |
+| `prepare` | 可选。传 `confirm=true`，检查配置、视觉输入和六维力读数。成功返回 `state=ready`、`moved=false`，不运动、不保存零点 |
+| `weigh` | `target` 填 VOP 标签或物品键。每次运动须显式传 `confirm_motion=true`。可传 `wait_s` 等待目标出现，取值 0 至 30 秒，默认 0 仅取一组新帧 |
+| `reset` | `confirm=true` 清除历史。可接收天轶的 `palm_empty` 布尔声明，RM75 不据此松爪或解除故障锁定 |
+
+四个公开动作直接使用 RM75 单臂。停止卡片会中止正在运行的称重。可直接调用 `weigh`。它先移动到观察位，随后拍照并查找目标。即便没有目标，也会执行这段移动。等待时间从到达观察位开始计算，目标缺失、同名目标不唯一或等待超时均不下探。
+
+若 `vision.target_mode=vop_label`，可通过 `remote_message` 发送「用 weigh 称桌上的橘子，目标是 orange，放回后报告克数。」若为 `configured`，把 `orange` 换成 `vision.targets` 中对应的键。现场人员可以在同一条指令中明确授权本次运动。
+
+收到 `state=running` 后，将返回的 `next_call` 原样作为同一张卡下一次调用的参数。任务仍在运行时等待终态，不重发抓取。卡片仅保留当前或最近一次任务，编号不匹配、重启或重置后返回 `unknown_action`。回调通知由平台接收，不能当作工具名调用。
+
+称重任务在 Motus 中占用 `arm` 和 `mouth`，运行期间平台会跳过同一语音通道的 `on_notify` 提示，包括其他卡片的自动提示。完成通知只给出状态和下一步查询参数，不含克数。请等同一编号的 `read` 成功后再播报。独立于该通道的播报由平台管理。
+
+卡片自动到观察位拍照，定位目标后在上方张爪、去皮。下探到位后记录闭爪前的实际末端位姿，夹起并升回去皮位置称量，再回到记录的抓取位姿，到位后松爪。抓取卡确认夹爪张开后，机械臂上抬、采集补偿读数并回程。张开反馈只能确认夹爪位置，无法确认物品已经脱离，卡片不再通过腕力判断是否可以回程。只有称重有效且回程到位后才用抓取卡的夹持力收爪。确认闭合后，`read(action_id)` 返回 `gripper_closed=true`。取消、故障或无有效称重结果时不追加收爪动作。
+
+结果中的 `pick_z_mm` 和 `release_z_mm` 分别为闭爪和松爪前的基座坐标系末端高度。仅当 `status=completed` 且 `ok`、`valid`、`returned` 均为真时使用顶层 `mass_g` 宣告整轮成功。`returned` 表示机械臂已回程，`object_position_verified=false` 表示物品最终位置未通过视觉复核。
+
+回程后只发送一次收爪命令，连续 4 次反馈符合位置、速度和状态要求才确认闭合。若收爪失败，`read(action_id)` 返回错误，不提供播报克数。无参 `read` 仍在 `last_measurement` 保存此次测量供排查，`vision.last.result` 中保留最后一次可用的 `closed_position`、`closed_speed` 和 `closed_dof_state`。若 `recovery_required=true`，停止自动流程并由现场人员处理。
+
+## 参数来源
+
+与天轶 2.0 共用终态的 `state`、`valid`、`mass_g`、`mass_kg` 等结果字段。RM75 为单臂夹爪，`weigh` 是异步运动动作，零点限于本次任务。请用 `read` 的 `vision` 查看视觉与任务状态，`last_measurement` 查看最近的有效结果。
+
+每次任务读取同一驱动内 `vision_pick_and_drop` 的当前配置快照。观察关节角、运行速度、X/Y 补偿、夹持力和抓取下降距离在抓取卡设置。称重放回使用本次闭爪前记录的位姿，普通搬运继续使用 `place_descent_mm`。任务中途修改只影响下次称重。
+
+调速使用抓取卡齿轮中的「本卡片运行速度」。观察、水平、升降和回程共用一个速度。上限读取工位的 `safety.weigh_max_speed_percent`，未单独设置时沿用 `safety.max_speed_percent`。`read` 返回 `speed_percent` 和 `return_to_pick`，可在不运动的情况下检查配置。
+
+在 `config.yaml` 的 `weigh.vision` 中按实测值配置以下项目，默认关闭。不得用示例位置或臆测开度代替现场验证。
+
+- 默认使用当前绑定的相机和控制器，每次任务开始后固定两者。可用 `camera_serial`、`endpoint` 指定设备。识别置信度沿用 VOP 设置。
+- `targets: {}` 或省略 `targets` 时，直接用 VOP 返回的名称，如 `orange`。若配置了物品列表，则只接受列表中的键，例如 `targets: {橘子: {label: orange}}` 对应 `target=橘子`。列表外的目标返回 `unknown_target`。
+- 每个物品只需 `label`。启用 `enabled` 后沿用抓取卡的深度计算、夹爪反馈和末端位姿检查。
+- 本工位按夹爪向下、传感器 Z 轴竖直的安装条件计算。每组取 `force_data` 的 Z 分量中位数，以及七个关节角各自的中位数。空载组与持物组的最大关节角差不超过 1° 时可用作基线。两组都可用时按时间插值，一组可用时采用这一组，两组都不可用时照常放回和回程，返回 `baseline_pose_mismatch`。同一批读数也记录了 `zero_force_data` 的 Z 分量。补偿力较稳、净力方向一致且与原始估计的差异在实测波动范围内时，采用补偿结果。日志用 `force_source` 记录采用的来源。未校准时 `calibrated=false`，结果仅作估算。
+- `prepare` 的 `force_check` 提供两组静止读数，不保存零点。画布未启用时仍可读取，外层 `inputs_unavailable` 表示视觉尚未就绪。内层 `below_resolution` 表示力差未超过采样波动，`unstable` 表示空载窗口波动较大。
+
+## 静置与复采
+
+| 阶段 | 到位后额外等待 | 每组样本 | 两次仍不稳定时 |
+|---|---:|---:|---|
+| `tare` 张爪去皮 | 从抓取力连续读回的首次匹配开始计 0.5 秒 | 15 | 下探前退出 |
+| `loaded` 持物称量 | 0.5 秒 | 15 | 按原抓取位姿放回，不报告克数 |
+| `release` 松爪抬升 | 从抓取力连续读回的首次匹配开始计 1 秒 | 15 | 保持张爪回程，不报告克数 |
+
+抓取时，夹爪闭合指令返回后至少等待 0.5 秒再抬升。`read` 返回 `settle_s`、`samples_per_window` 和 `max_span_n`。首次抓前去皮的相邻读数之间等待 0.05 秒，去皮复采、持物和放回后采样等待 0.1 秒，设备通信耗时另计。`wait_s` 只影响等候视觉目标的时间。
+
+本工位历史空载数据按 15 次滑动窗口复算，三轴最大跨度约 0.275 N，采用 0.30 N 作为初始复采参考。张爪去皮看三轴跨度，持物和松爪后采样仅看 Z 轴极差。超出参考值就在原位复采一次，不重复抓放。
+
+持物读数分别减去前后两组基线，得到两个 Z 轴力差。采用两组基线时，检查力差方向一致，且较小的绝对力差超过采样波动和基线漂移。只采用一组时，检查对应力差超过采样波动。检查失败时返回 `below_resolution`。夹爪接近全开、全闭或仍在运动时返回 `grip_unconfirmed`。两种情况都保持张爪回程，不报告克数。
+
+无参 `read` 的 `vision.last.result` 保存已完成的 `tare`、`loaded`、`release` 采样摘要。若发生复采，第一次的读数与原因在 `resampled`。`baseline_joint_error_deg` 记录两组空载分别与持物时的最大关节角差，`baseline_source` 记录采用的基线。检查 `delta_before_n`、`delta_after_n` 和 `noise_n` 可比较前后负载差和当轮波动。收爪反馈次数和最长连续达标次数分别为 `close_checks` 和 `close_best_run`。取消后不返回有效测量值。
