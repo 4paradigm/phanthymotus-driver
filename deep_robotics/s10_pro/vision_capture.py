@@ -38,7 +38,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from common import snapshot_archive as sa
-from common.media_collect import jpeg_dimensions
+from deep_robotics.s10_pro.media_collect import jpeg_dimensions
 
 NAME = "vision_capture"
 LANE = "camera_front"
@@ -344,8 +344,7 @@ class S10VisionCapturePlugin:
         host = module.RecordingHost(
             output_dir=self._output_dir, source=source,
             timestamp_source="bridge_publish_header", camera=LANE,
-            start_timeout_s=self._frame_wait_s,
-            assembler=module.SampleClockAssembler)
+            start_timeout_s=self._frame_wait_s)
         result = module.record_av(host, session, collect_audio=collect_audio, audio_meta=audio_meta)
         if result.get("ok") and result.get("file_path"):
             path = Path(result["file_path"])

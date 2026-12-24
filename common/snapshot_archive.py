@@ -16,12 +16,8 @@ Contract for every card built on this module:
 * The photo name parameter is ``image_name``; ``photo_name`` is accepted as a
   transition alias for cards that used that name.
 
-Media archive and recording: agibot/A3, deep_robotics/s10_pro, lejurobot/kuavo5-w,
-and primebot/q1.
+Media archive and recording: agibot/A3, lejurobot/kuavo5-w, and primebot/q1.
 Completion helpers are also used by qarmbot/armcafe and unixai/panther.
-The S10 Pro card records with the loop in ``media_collect.py`` and
-``av_recording.py`` beside this module; A3, G1 and bumi carry their own
-copies of that loop, to be moved in #999.
 """
 
 from __future__ import annotations

@@ -1,13 +1,10 @@
-"""Offline A/V timing, failure isolation, and real FFmpeg muxing checks.
+"""Offline tests for the S10 Pro recorder: ``deep_robotics/s10_pro/av_recording.py``.
 
-These cover the recorder in ``common/av_recording.py`` and the collector in
-``common/media_collect.py`` with no ROS. Most encode tests stub the encoder
-process; one records a real take through the encoder the recorder resolves.
-The loop was lifted from the A3 driver's recorder and is used by the S10 Pro
-card, so its cases are written around those two robots' media. The burst
-assembler is covered with A3's mic in mind: its capture endpoint labels
-16 kHz but delivers 128 samples every 10 ms (12.8 kHz), so each burst is
-stretched to the wall clock as well as aligned.
+They cover the input buffer, the encode command and the start/stop sequencing
+of the input source, with no ROS. Most encode tests stub the encoder process;
+one records a real take through the encoder the recorder resolves, and is
+skipped where none is installed. The collection loop is covered by
+``test_s10_media_collect.py``.
 """
 
 from array import array
@@ -22,8 +19,11 @@ import types
 
 import pytest
 
-from common import av_recording as av
-from common import media_collect as mc
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from deep_robotics.s10_pro import av_recording as av
+from deep_robotics.s10_pro import media_collect as mc
 from common.ffmpeg import ffmpeg_executable
 
 
@@ -97,52 +97,44 @@ def test_fixed_duration_limits_samples():
     assert info["audio_samples"] == 10 * 16000
 
 
-def test_audio_gap_detection():
-    """500ms 间隔 > 250ms 阈值 → 报错。"""
+def _timeline():
+    """An AudioTimeline over an in-memory WAV, opened like collect() opens it."""
     import io
     import wave
-    raw = io.BytesIO()
-    wav = wave.open(raw, "wb")
-    t = mc.AudioTimeline(wav, 10_000_000_000, 10)
+    wav = wave.open(io.BytesIO(), "wb")
+    return mc.AudioTimeline(wav, 10_000_000_000, 10)
+
+
+def test_an_audio_gap_is_padded_and_reported_as_interrupted():
+    """A 500 ms hole in the PCM is filled with silence, and the result says so.
+
+    The card keeps the video and reports the state; it does not abort the take.
+    """
+    t = _timeline()
     t.add(10_000_000_000, pcm(1600))
-    try:
-        t.add(10_000_000_000 + int(0.5e9), pcm(1600))  # 500ms 间隔 > 250ms
-    except av.RecordingError as e:
-        assert "gap exceeded" in str(e)
-    else:
-        raise AssertionError("expected RecordingError")
+    t.add(10_000_000_000 + int(0.5e9), pcm(1600))  # 500 ms gap, over the 250 ms budget
+    info = t.finish()
+    assert info["audio_state"] == "interrupted"
+    assert info["audio_gap_s"] >= 0.5
+    assert info["audio_samples"] == 10 * mc.RATE  # the window is still fully covered
 
 
-def test_missing_audio_fails():
-    """完全没有 PCM → AUDIO_UNAVAILABLE。"""
-    import io
-    import wave
-    raw = io.BytesIO()
-    wav = wave.open(raw, "wb")
-    t = mc.AudioTimeline(wav, 10_000_000_000, 10)
-    try:
-        t.finish()
-    except av.RecordingError as e:
-        assert "No microphone" in str(e)
-    else:
-        raise AssertionError("expected RecordingError")
+def test_no_microphone_audio_is_reported_as_no_signal():
+    """No PCM at all: the track is silence and the result says no_signal."""
+    info = _timeline().finish()
+    assert info["audio_state"] == "no_signal"
+    assert info["audio_samples"] == 10 * mc.RATE
+    assert info["audio_gap_s"] == 10.0
 
 
-def test_all_zero_audio_fails():
-    """12s 全零 PCM → AUDIO_NO_SIGNAL（有样本但无声）。"""
-    import io
-    import wave
-    raw = io.BytesIO()
-    wav = wave.open(raw, "wb")
-    t = mc.AudioTimeline(wav, 10_000_000_000, 10)
+def test_all_zero_audio_is_reported_as_no_signal():
+    """Samples that are all zero (a muted or dead microphone) are no_signal."""
+    t = _timeline()
     for i in range(120):
         t.add(10_000_000_000 + i * 100_000_000, pcm(1600, 0))
-    try:
-        t.finish()
-    except av.RecordingError as e:
-        assert "Only zero PCM" in str(e)
-    else:
-        raise AssertionError("expected RecordingError")
+    info = t.finish()
+    assert info["audio_state"] == "no_signal"
+    assert info["audio_samples"] == 10 * mc.RATE
 
 
 def test_overlapping_packet_trimmed():
@@ -424,7 +416,8 @@ def _take_with_counting_source(monkeypatch, collect_raises=False, first_stop_rai
         if collect_raises:
             raise av.RecordingError("VIDEO_UNAVAILABLE", "no frame")
         (directory / "000000.jpg").write_bytes(jpeg())
-        return types.SimpleNamespace(frames=[(0.0, "000000.jpg")], audio_info={})
+        return types.SimpleNamespace(frames=[(0.0, "000000.jpg")], audio_info={},
+                               video_width=None, video_height=None)
 
     class Done:
         stdin, returncode = None, None

@@ -1,20 +1,23 @@
-"""Tests for the collection loop in ``common/media_collect.py``.
-
-The loop was lifted from the A3 driver's recorder and is used by the S10 Pro
-card, so its cases are written around those two robots' media.
+"""Tests for the S10 Pro collection loop: ``deep_robotics/s10_pro/media_collect.py``.
 
 Tests use StubBuffer to bypass InputBuffer's wall-clock stamp validation
 and focus on collect's own logic: deadlines, idle detection, clock drift,
-spool limits, and frame ordering.
+spool limits, and frame ordering. PCM is placed by ``SampleClockAssembler``,
+which is also exercised through the card in ``test_s10_vision_capture.py``.
 """
 
+import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
-from common import media_collect
-from common.media_collect import collect, CollectResult, RecordingError
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from deep_robotics.s10_pro import media_collect
+from deep_robotics.s10_pro.media_collect import collect, CollectResult, RecordingError
 
 
 JPEG = b"\xff\xd8payload\xff\xd9"
@@ -68,15 +71,19 @@ class TestDeadlineManagement:
 
 
 class TestAudioIdleDetection:
-    def test_audio_unavailable_no_mic(self, tmp_path):
+    """A microphone that delivers nothing, or stops, does not end the take.
+
+    The video is kept and the audio state in the result says what happened.
+    """
+
+    def test_no_microphone_audio_is_reported_as_no_signal(self, tmp_path):
         origin = time.monotonic()
         buf = StubBuffer([_frame("video", 0.1, origin)])
-        cancel = threading.Event()
-        with pytest.raises(RecordingError) as exc:
-            collect(buf, tmp_path, 3, cancel)
-        assert exc.value.code == "AUDIO_UNAVAILABLE"
+        result = collect(buf, tmp_path, 1, threading.Event())
+        assert result.frames, "the video frames are kept"
+        assert result.audio_info["audio_state"] == "no_signal"
 
-    def test_audio_interrupted_gap(self, tmp_path):
+    def test_an_audio_gap_is_reported_as_interrupted(self, tmp_path):
         origin = time.monotonic()
         items = [
             _frame("video", 0.1, origin),
@@ -84,11 +91,9 @@ class TestAudioIdleDetection:
             _frame("audio", 0.24, origin),
             _frame("audio", 0.51, origin),  # gap of 270 ms > MAX_GAP_S (0.25)
         ]
-        buf = StubBuffer(items)
-        cancel = threading.Event()
-        with pytest.raises(RecordingError) as exc:
-            collect(buf, tmp_path, 3, cancel)
-        assert exc.value.code == "AUDIO_INTERRUPTED"
+        result = collect(StubBuffer(items), tmp_path, 1, threading.Event())
+        assert result.frames, "the video frames are kept"
+        assert result.audio_info["audio_state"] == "interrupted"
 
 
 class TestVideoInterruption:
@@ -121,25 +126,6 @@ class TestClockDrift:
             collect(buf, tmp_path, 3, cancel)
         assert exc.value.code == "INVALID_MEDIA_TIMESTAMP"
         assert "500 ms" in str(exc.value)
-
-    def test_late_audio_burst_is_placed_by_capture_stamp(self, tmp_path):
-        """A3 HAL PCM can arrive ~0.7 s late in one burst (measured on the
-        robot, 2026-12-07).  Lateness is not a clock fault for audio: the burst
-        lands on the timeline by its capture stamp and the take completes."""
-        origin = time.monotonic()
-        items = [_frame("video", 0.0, origin)]
-        for i in range(1, 30):
-            items.append(_frame("video", i * 0.033, origin))
-        pcm10 = b"\x00\x01" * 160  # 10 ms at 16 kHz
-        # 70 x 10 ms chunks captured at 0.01-0.70 s, all delivered at 0.71 s.
-        for i in range(1, 71):
-            items.append(("audio", int(i * 0.010 * 1e9), pcm10, origin + 0.71, 0.71 - i * 0.010))
-        for i in range(71, 100):
-            items.append(("audio", int(i * 0.010 * 1e9), pcm10, origin + i * 0.010, 0.0))
-        items.sort(key=lambda it: it[3])
-        result = collect(StubBuffer(items), tmp_path, 1, threading.Event(),
-                         tolerate_audio_interruptions=True)
-        assert len(result.frames) > 0
 
     def test_late_video_still_fails(self, tmp_path):
         """Video keeps the two-sided 500 ms bound: a frame 0.7 s late means the
@@ -194,7 +180,7 @@ class TestFrameOrdering:
 class TestCompletion:
     def test_collect_uses_the_real_input_buffer(self, tmp_path):
         # Real InputBuffer pacing: wall-clock stamps, 32 ms audio chunks.
-        from common.av_recording import InputBuffer
+        from deep_robotics.s10_pro.av_recording import InputBuffer
         pcm32 = b"\x00\x01" * 512  # 32 ms at 16 kHz, like the A3 media node
         buf = InputBuffer()
         stop = threading.Event()
@@ -233,81 +219,39 @@ class TestCompletion:
         assert result.audio_info["audio_samples"] > 0
 
 
-class TestAudioRateMismatch:
-    """The A3 internal mic delivers 12.8 kHz in a stream labelled 16 kHz."""
-
-    def _run(self, tmp_path, samples_per_chunk, interval_s, duration_s):
-        import wave
-        from common.media_collect import AudioBurstAssembler, AudioTimeline
-        origin = 1_700_000_000_000_000_000
-        with wave.open(str(tmp_path / "a.wav"), "wb") as wav:
-            timeline = AudioTimeline(wav, origin, duration_s)
-            assembler = AudioBurstAssembler(timeline)
-            pcm = b"\x01\x00" * samples_per_chunk
-            count = int(duration_s / interval_s)
-            for i in range(count):
-                assembler.add(origin + int(i * interval_s * 1e9), pcm)
-            return assembler.finish()
-
-    def test_128_samples_per_10ms_is_stretched_to_the_clock(self, tmp_path):
-        info = self._run(tmp_path, 128, 0.010, 2.0)
-        assert info["audio_stretched_bursts"] > 0
-        assert 1.20 <= info["audio_stretch_ratio"] <= 1.30
-        assert info["audio_gap_s"] < 0.05
-
-    def test_16khz_stream_is_not_stretched(self, tmp_path):
-        info = self._run(tmp_path, 160, 0.010, 1.0)
-        assert info["audio_stretched_bursts"] == 0
-        assert info["audio_gap_s"] < 0.05
-
-    def test_jittery_short_bursts_still_stretch(self, tmp_path):
-        # Real host scheduling splits the stream into 1-2 chunk bursts: a
-        # per-burst estimate is noise there, the session estimate is not.
-        import wave
-        from common.media_collect import AudioBurstAssembler, AudioTimeline
-        origin = 1_700_000_000_000_000_000
-        with wave.open(str(tmp_path / "a.wav"), "wb") as wav:
-            timeline = AudioTimeline(wav, origin, 2.0)
-            assembler = AudioBurstAssembler(timeline)
-            pcm = b"\x01\x00" * 128
-            t = 0.0
-            for i in range(200):
-                assembler.add(origin + int(t * 1e9), pcm)
-                t += 0.002 if i % 2 else 0.018   # averages 10 ms, flushes often
-            info = assembler.finish()
-        assert info["audio_stretched_bursts"] > 0
-        assert info["audio_gap_s"] < 0.10
-
-
-# -- 需求二：线性重采样、可选音频、录像档位确认 --
-
 def jpeg_with_size(width, height):
     sof = b"\xff\xc0\x00\x11\x08" + height.to_bytes(2, "big") + width.to_bytes(2, "big")
     return b"\xff\xd8" + sof + b"\x03" + b"\xff\xd9"
 
 
-def test_stretch_uses_linear_interpolation():
-    """两点斜坡拉到三点：中间值必须是插值，不是复制端点。"""
-    from array import array
-    import sys
-    samples = array("h", [0, 100])
-    if sys.byteorder != "little":
-        samples.byteswap()
-    stretched = media_collect.AudioBurstAssembler._stretch(samples.tobytes(), 3)
-    values = array("h", stretched)
-    if sys.byteorder != "little":
-        values.byteswap()
-    assert list(values) == [0, 50, 100]
+def test_the_result_carries_the_size_of_the_first_frame(tmp_path):
+    """The recording reply reports the frame size, as the photo's does.
 
+    The size is read from the first frame whatever the stream's profile. A
+    frame whose header cannot be read still starts the take, without a size.
+    """
+    origin = time.monotonic()
 
+    def frames(first):
+        items = [("video", 0, first, origin, 0.0)]
+        for i in range(1, 30):
+            items.append(_frame("video", i * 0.033, origin))
+        return StubBuffer(items)
+
+    sized = collect(frames(jpeg_with_size(1280, 720)), tmp_path, 1, threading.Event(),
+                    collect_audio=False)
+    assert (sized.video_width, sized.video_height) == (1280, 720)
+
+    unreadable = collect(frames(JPEG), tmp_path, 1, threading.Event(), collect_audio=False)
+    assert unreadable.frames
+    assert (unreadable.video_width, unreadable.video_height) == (None, None)
 def test_tolerant_audio_reports_no_signal_instead_of_failing(tmp_path):
     origin = time.monotonic()
     items = [_frame("video", 0.1, origin)]
     for i in range(1, 60):
         items.append(_frame("video", 0.1 + i * 0.033, origin))
     buf = StubBuffer(items)
-    result = collect(buf, tmp_path, 1, threading.Event(),
-                     tolerate_audio_interruptions=True)
+    result = collect(buf, tmp_path, 1, threading.Event())
     assert result.audio_info["audio_state"] == "no_signal"
     assert result.audio_info["audio_gap_s"] > 0
 
@@ -322,8 +266,7 @@ def test_tolerant_audio_marks_a_mid_take_gap(tmp_path):
     for i in range(1, 60):
         items.append(_frame("video", i * 0.033, origin))
     buf = StubBuffer(items)
-    result = collect(buf, tmp_path, 1, threading.Event(),
-                     tolerate_audio_interruptions=True)
+    result = collect(buf, tmp_path, 1, threading.Event())
     assert result.audio_info["audio_state"] == "interrupted"
     assert result.audio_info["audio_interrupted_at_s"] is not None
 
@@ -338,35 +281,3 @@ def test_video_only_collect_skips_audio(tmp_path):
     assert result.audio_info is None
     assert result.frames
     assert not (tmp_path / "audio.wav").exists()
-
-
-def test_hq_profile_waits_for_a_wide_frame(tmp_path):
-    origin = time.monotonic()
-    narrow = jpeg_with_size(384, 216)
-    wide = jpeg_with_size(1280, 720)
-    items = [
-        ("video", 0, narrow, origin, 0.0),
-        ("video", int(0.05e9), narrow, origin + 0.05, 0.0),
-        ("video", int(0.10e9), wide, origin + 0.10, 0.0),
-    ]
-    for i in range(1, 40):
-        items.append(("video", int((0.10 + i * 0.033) * 1e9), wide, origin + 0.10 + i * 0.033, 0.0))
-    buf = StubBuffer(items)
-    result = collect(buf, tmp_path, 1, threading.Event(),
-                     video_min_width=1000, video_wait_s=1.0, collect_audio=False)
-    assert result.quality == "hq"
-    assert (result.video_width, result.video_height) == (1280, 720)
-    assert result.audio_info is None
-
-
-def test_hq_profile_falls_back_to_preview(tmp_path):
-    origin = time.monotonic()
-    narrow = jpeg_with_size(384, 216)
-    items = [("video", 0, narrow, origin, 0.0)]
-    for i in range(1, 40):
-        items.append(("video", int(i * 0.033e9), narrow, origin + i * 0.033, 0.0))
-    buf = StubBuffer(items)
-    result = collect(buf, tmp_path, 1, threading.Event(),
-                     video_min_width=1000, video_wait_s=0.0, collect_audio=False)
-    assert result.quality == "preview"
-    assert (result.video_width, result.video_height) == (384, 216)
