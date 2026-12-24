@@ -205,17 +205,17 @@ def test_head_ptp_uses_degrees_and_preserves_other_group_positions():
 
 
 @pytest.mark.parametrize(("options", "error"), [
-    ({"mine": False}, "control is already owned"), ({"limit": 10}, "超出 iNex"),
-    ({"estop": 1}, "急停"), ({"estop": True}, "急停"), ({"powered_mask": 0}, "头部已上电"),
-    ({"powered_mask": -1}, "头部已上电"), ({"bad_joint": True}, "invalid iNex 7-axis data"),
-    ({"profile": None}, "关节位置模式"), ({"profile": 2}, "关节位置模式"),
-    ({"profile": True}, "关节位置模式"),
-    ({"head_speed_deg_s": 0.2}, "等待头部停稳"), ({"omit_velocities": True}, "invalid iNex 2-axis data"),
-    ({"planner": {"left_arm": {"planner_state": 2}}}, "规划器正在运行"),
-    ({"planner": {"right_arm": None}}, "规划器故障或状态未知"),
-    ({"planner": {"body": {"planner_state": 4}}}, "规划器故障或状态未知"),
-    ({"planner": {"global_active": None}}, "规划器故障或状态未知"),
-    ({"planner": {"head": {"planner_state": True}}}, "规划器故障或状态未知"),
+    ({"mine": False}, "control is already owned"), ({"limit": 10}, "exceed the iNex"),
+    ({"estop": 1}, "emergency stop"), ({"estop": True}, "emergency stop"), ({"powered_mask": 0}, "head is powered on"),
+    ({"powered_mask": -1}, "head is powered on"), ({"bad_joint": True}, "invalid iNex 7-axis data"),
+    ({"profile": None}, "joint position mode"), ({"profile": 2}, "joint position mode"),
+    ({"profile": True}, "joint position mode"),
+    ({"head_speed_deg_s": 0.2}, "Wait for the head to come to a stop"), ({"omit_velocities": True}, "invalid iNex 2-axis data"),
+    ({"planner": {"left_arm": {"planner_state": 2}}}, "planner is active"),
+    ({"planner": {"right_arm": None}}, "planner fault or unknown state"),
+    ({"planner": {"body": {"planner_state": 4}}}, "planner fault or unknown state"),
+    ({"planner": {"global_active": None}}, "planner fault or unknown state"),
+    ({"planner": {"head": {"planner_state": True}}}, "planner fault or unknown state"),
 ])
 def test_preflight_failures_never_submit_motion(options, error):
     socket = InexSocket(**options)
@@ -241,7 +241,7 @@ def test_head_allows_the_same_feedback_age_as_the_arm(monkeypatch):
     monkeypatch.setattr(head_position, "time", clock)
     assert not session.is_moving()
     clock.monotonic = lambda: 11.51
-    with pytest.raises(TimeoutError, match="反馈缺失或过期"):
+    with pytest.raises(TimeoutError, match="feedback is missing or stale"):
         session.is_moving()
 
 
@@ -257,7 +257,7 @@ def test_rejected_start_does_not_stop_an_unrelated_move():
 def test_cancellation_stops_submitted_move_before_releasing_control(halt_reply):
     cancel = threading.Event()
     socket = InexSocket(cancel=cancel, halt_reply=halt_reply)
-    with pytest.raises(head_position.HeadCancelled, match="动作已取消"):
+    with pytest.raises(head_position.HeadCancelled, match="motion cancelled"):
         asyncio.run(run_session(socket, (15, 0), cancel))
     assert [method for method, _ in socket.commands][-4:] == [
         "robot/halt", "session/heartbeat", "session/release", "session/status",
@@ -267,8 +267,8 @@ def test_cancellation_stops_submitted_move_before_releasing_control(halt_reply):
 
 @pytest.mark.parametrize(("halt_options", "error"), [
     ({"halt_reply": {"status": 1}}, "rejected robot/halt"),
-    ({"halt_reply": {}, "halt_stops": False}, "头部停稳未确认"),
-    ({"halt_stops": False, "release_delay": 13}, "头部停稳未确认.*租约释放未确认"),
+    ({"halt_reply": {}, "halt_stops": False}, "Head standstill unconfirmed"),
+    ({"halt_stops": False, "release_delay": 13}, "Head standstill unconfirmed.*lease release unconfirmed"),
 ])
 def test_cancel_keeps_stop_failures_visible(monkeypatch, halt_options, error):
     monkeypatch.setattr(head_position, "STOP_CONFIRM_TIMEOUT", 0.05)
@@ -339,7 +339,7 @@ def test_submitted_head_move_brakes_without_reacquiring_lease(options, error, ow
     socket = InexSocket(**options)
     use_socket(monkeypatch, socket)
     card = HeliosHeadPosition(InexJointController(STATE_URL), motion_gate=threading.Lock())
-    with pytest.raises(RuntimeError, match=f"{error}.*已确认头部停稳"):
+    with pytest.raises(RuntimeError, match=f"{error}.*Head standstill confirmed"):
         asyncio.run(card._execute((15, 0), threading.Event()))
     methods = [method for method, _ in socket.commands]
     assert methods.count("session/acquire") == 1
@@ -352,16 +352,16 @@ def test_repeated_status_timeouts_do_not_prevent_head_braking(monkeypatch):
     socket = InexSocket(status_timeouts=2)
     use_socket(monkeypatch, socket)
     card = HeliosHeadPosition(InexJointController(STATE_URL), motion_gate=threading.Lock())
-    with pytest.raises(RuntimeError, match="waiting for iNex session/status reply.*头部租约释放未确认"):
+    with pytest.raises(RuntimeError, match="waiting for iNex session/status reply.*Head control lease release unconfirmed"):
         asyncio.run(card._execute((15, 0), threading.Event()))
     assert dict(socket.commands)["robot/halt"] == {"part": 3, "brake_level": 0}
     assert [method for method, _ in socket.commands].count("session/acquire") == 1
 
 
 @pytest.mark.parametrize(("planner", "error"), [
-    ({"left_arm": {"planner_state": 2}, "head": {"planner_state": 0}}, "已确认头部停稳"),
-    ({"left_arm": {"planner_state": 2}}, "头部停稳未确认"),
-    ({"head": {"planner_state": 2}}, "头部停稳未确认"),
+    ({"left_arm": {"planner_state": 2}, "head": {"planner_state": 0}}, "Head standstill confirmed"),
+    ({"left_arm": {"planner_state": 2}}, "Head standstill unconfirmed"),
+    ({"head": {"planner_state": 2}}, "Head standstill unconfirmed"),
 ])
 def test_standstill_uses_head_planner_during_other_motion(planner, error, monkeypatch):
     socket = InexSocket(lose_lease="taken", after_halt_plan={"global_active": 1, **planner})
@@ -428,7 +428,7 @@ def test_cleanup_failure_keeps_original_motion_error(monkeypatch):
     use_socket(monkeypatch, socket)
     controller = InexJointController(STATE_URL)
     card = HeliosHeadPosition(controller, motion_gate=threading.Lock())
-    with pytest.raises(RuntimeError, match="rejected robot/start_movetojoint.*停止保持心跳失败"):
+    with pytest.raises(RuntimeError, match="rejected robot/start_movetojoint.*Failed to clear the head motion hold"):
         asyncio.run(card._execute((15, 0), threading.Event()))
     assert socket.owner is None
     with controller.reserve_head() as url:
@@ -447,7 +447,7 @@ def test_cleanup_checks_standstill_even_if_drop_hold_fails(monkeypatch):
         session.submitted = True
         await session.release()
 
-    with pytest.raises(RuntimeError, match="停止保持心跳失败"):
+    with pytest.raises(RuntimeError, match="Failed to clear the head motion hold"):
         asyncio.run(release())
     confirm.assert_awaited_once()
     assert "session/release" in dict(socket.commands)
@@ -466,12 +466,14 @@ def test_card_dispatch_respects_confirmation_lifecycle_and_shared_gate(monkeypat
     monkeypatch.setattr(card, "_execute", execute)
     schema = bundle.get_all_tools()[0]["inputSchema"]
     assert card.dispatch("info", {}) == bundle.get_all_tools()[0]
+    assert card.get_tool()["description"] == "Helios-2.1 two-axis head position control"
     assert card.dispatch("unsupported", {}) is None
     assert schema["properties"]["action"]["enum"] == ["move_pos", "look_at", "cancel", "status"]
     assert schema["x-completion"]["actions"] == ["move_pos", "look_at"]
     assert all(binding["action"] in schema["properties"]["action"]["enum"]
                for binding in schema["x-hooks"].values())
     assert schema["x-action-params"]["cancel"]["params"] == []
+    assert schema["x-action-params"]["look_at"]["description"] == "Look in a preset direction"
     assert schema["required"] == ["action"]
     assert "allOf" not in schema
     assert schema["properties"]["confirm_motion"]["type"] == "boolean"
@@ -481,7 +483,7 @@ def test_card_dispatch_respects_confirmation_lifecycle_and_shared_gate(monkeypat
     for axis, low, high in (("yaw", -90, 90), ("pitch", -30, 40)):
         field = schema["properties"][axis]
         assert (field["minimum"], field["maximum"]) == (low, high)
-        assert f"{low}° 至 {high}°" in field["description"]
+        assert f"{low}° to {high}°" in field["description"]
     assert set(schema["x-resource"]) == {"head", "arm", "waist", "leg"}
     bundle.start_all()
     with pytest.raises(ValueError, match="confirm_motion=true"):
@@ -520,7 +522,7 @@ def test_stop_and_cancel_interrupt_an_admitted_action(monkeypatch, stop_action):
     async def execute(target, cancel):
         entered.set()
         assert await asyncio.to_thread(cancel.wait, 2)
-        raise head_position.HeadCancelled("头部动作已取消")
+        raise head_position.HeadCancelled("Head motion cancelled")
 
     monkeypatch.setattr(card, "_execute", execute)
     card.start()
@@ -553,7 +555,7 @@ def test_no_motion_if_mcp_admission_reply_is_not_written(monkeypatch):
 
 def test_disabled_motion_keeps_form_available_without_admitting_an_action(monkeypatch):
     card = HeliosHeadPosition(None, motion_gate=threading.Lock())
-    assert "当前运动已禁用" in card.get_tool()["description"]
+    assert "motion disabled" in card.get_tool()["description"]
     tls_context = Mock(side_effect=AssertionError("disabled card must not prepare an ACP session"))
     monkeypatch.setattr(head_position, "core_tls_context", tls_context)
     assert card.dispatch("info", {})["name"] == "head"
@@ -563,6 +565,16 @@ def test_disabled_motion_keeps_form_available_without_admitting_an_action(monkey
     assert card.dispatch("look_at", {"confirm_motion": True})["state"] == "unavailable"
     assert card.dispatch("stop", {}) == {"state": "idle"}
     tls_context.assert_not_called()
+
+
+def test_invalid_completion_endpoint_reports_an_english_error(monkeypatch):
+    monkeypatch.setenv("AGENT_CORE_URL", "http://localhost:15678")
+    card = HeliosHeadPosition(InexJointController(STATE_URL), motion_gate=threading.Lock())
+    card.start()
+    assert card.dispatch("look_at", {"confirm_motion": True}) == {
+        "error": "AGENT_CORE_URL must be a valid HTTPS URL",
+    }
+    assert card.cancel is None
 
 
 def test_lifecycle_stop_returns_idle_and_respects_an_expired_shutdown_deadline():
@@ -588,7 +600,7 @@ def test_shutdown_signals_head_then_stops_other_cards_before_waiting_for_cleanup
         entered.set()
         assert await asyncio.to_thread(cancel.wait, 2)
         assert await asyncio.to_thread(sibling_stopped.wait, 2)
-        raise head_position.HeadCancelled("头部动作已取消")
+        raise head_position.HeadCancelled("Head motion cancelled")
 
     def stop_sibling():
         assert card.cancel.is_set()

@@ -50,12 +50,12 @@ def target_angles(action, args):
         if direction is None:
             direction = "forward"
         if not isinstance(direction, str) or direction not in PRESETS:
-            raise ValueError("target 必须为 forward、left、right、up 或 down")
+            raise ValueError("target must be forward, left, right, up, or down")
         return PRESETS[direction]
     target = tuple(0 if args.get(axis) is None else args[axis] for axis in ANGLES)
     for axis, value, (low, high) in zip(ANGLES, target, MODEL_LIMITS):
         if not finite(value) or not low <= value <= high:
-            raise ValueError(f"{axis} 必须为 {low}° 至 {high}° 的有限数值")
+            raise ValueError(f"{axis} must be a finite value from {low}° to {high}°")
     return target
 
 
@@ -78,7 +78,7 @@ class HeadPositionSession(InexSession):
         bounds = tuple((max(low, model_low), min(high, model_high))
                        for (low, high), (model_low, model_high) in zip(await self.soft_limits(), MODEL_LIMITS))
         if any(low >= high for low, high in bounds):
-            raise RuntimeError("iNex 软限位与原厂模型没有有效交集")
+            raise RuntimeError("The iNex soft limits do not overlap the model limits")
         return bounds
 
     def planner_feedback(self, groups):
@@ -88,11 +88,11 @@ class HeadPositionSession(InexSession):
             active = global_activity(plan)
             states = tuple(planner_state(plan, group) for group in groups if group in plan)
         except RuntimeError as exc:
-            raise RuntimeError("iNex 规划器故障或状态未知") from exc
+            raise RuntimeError("iNex planner fault or unknown state") from exc
         if active not in (0, 1) or any(
             state not in IDLE_PLANNER_STATES + MOVING_PLANNER_STATES for state in states
         ):
-            raise RuntimeError("iNex 规划器故障或状态未知")
+            raise RuntimeError("iNex planner fault or unknown state")
         return active, states
 
     def is_moving(self):
@@ -100,16 +100,18 @@ class HeadPositionSession(InexSession):
         now = time.monotonic()
         if any(topic not in self.messages or now - self.messages[topic][0] > FEEDBACK_TIMEOUT_S
                for topic in TOPICS):
-            raise TimeoutError("iNex 头部反馈缺失或过期")
+            raise TimeoutError("iNex head feedback is missing or stale")
         system, powered, emergency = self.controller_status()
         if emergency:
-            raise RuntimeError("iNex 急停已触发或状态未知")
+            raise RuntimeError("The iNex emergency stop is active or its status is unknown")
         active, states = self.planner_feedback(("body", "left_arm", "right_arm", "head"))
         state = motion_state(system, powered, emergency, states, active)
         # The HMI PTP command requires joint position profile (1).
         profile = self.messages[SYSTEM][1].get("profile")
         if state == "fault" or type(profile) is not int or profile != 1:
-            raise RuntimeError("请在 iNex HMI 确认头部已上电、控制器就绪且处于关节位置模式")
+            raise RuntimeError(
+                "In the iNex HMI, check that the head is powered on and the controller is ready in joint position mode"
+            )
         return state == "running"
 
     def positions(self):
@@ -126,7 +128,7 @@ class HeadPositionSession(InexSession):
     @staticmethod
     def check_cancel(cancel):
         if cancel.is_set():
-            raise HeadCancelled("头部动作已取消")
+            raise HeadCancelled("Head motion cancelled")
 
     async def move(self, target, cancel):
         bounds = await self.limits()
@@ -135,16 +137,16 @@ class HeadPositionSession(InexSession):
         await self.renew_lease(hold=True)
         self.check_cancel(cancel)
         if self.is_moving():
-            raise RuntimeError("iNex 规划器正在运行")
+            raise RuntimeError("The iNex planner is active")
         positions, speeds = self.positions()
         if not stationary(speeds):
-            raise RuntimeError("请等待头部停稳")
+            raise RuntimeError("Wait for the head to come to a stop")
         actual = positions["head"]
         if any(not low - ANGLE_TOLERANCE <= angle <= high + ANGLE_TOLERANCE
                for angle, (low, high) in zip(actual, bounds)):
-            raise RuntimeError("当前头部姿态超出允许的起始范围")
+            raise RuntimeError("The current head position is outside the allowed starting range")
         if any(not low <= angle <= high for angle, (low, high) in zip(target, bounds)):
-            raise ValueError("目标角度超出 iNex 头部软限位")
+            raise ValueError("The target angles exceed the iNex head soft limits")
         if all(abs(a - b) <= ANGLE_TOLERANCE for a, b in zip(actual, target)):
             return actual
         positions["head"] = list(target)
@@ -161,7 +163,7 @@ class HeadPositionSession(InexSession):
         if type(active) is int and active == 0:
             self.submitted = False
         if type(active) is not int or active != 1:
-            raise RuntimeError("iNex 未确认头部动作已启动")
+            raise RuntimeError("iNex did not confirm that head motion started")
         submitted_at = time.monotonic()
         deadline = submitted_at + MOVE_TIMEOUT
         next_heartbeat = submitted_at
@@ -184,7 +186,7 @@ class HeadPositionSession(InexSession):
                 await self.receive(time.monotonic() + MOTION_POLL_TIMEOUT)
             except (TimeoutError, asyncio.TimeoutError):
                 pass
-        raise TimeoutError("头部未在规定时间内到位停稳")
+        raise TimeoutError("The head did not reach the target and settle in time")
 
     async def confirm_standstill(self):
         deadline = time.monotonic() + STOP_CONFIRM_TIMEOUT
@@ -197,12 +199,12 @@ class HeadPositionSession(InexSession):
                 _, speeds = self.joint_feedback(self.messages[JOINT][1])
                 if stationary(speeds):
                     return
-        raise TimeoutError("iNex 未确认头部已停稳")
+        raise TimeoutError("iNex did not confirm that the head stopped")
 
     async def drop_hold(self):
         accepted = await self.send_heartbeat(hold=False)
         if self.owned and not accepted:
-            raise RuntimeError("iNex 未确认停止保持心跳")
+            raise RuntimeError("iNex did not acknowledge clearing the head motion hold")
 
     async def release(self):
         failures = []
@@ -212,27 +214,27 @@ class HeadPositionSession(InexSession):
             try:
                 await operation()
             except Exception as exc:
-                failures.append(f"{description}（{error_text(exc)}）")
+                failures.append(f"{description} ({error_text(exc)})")
 
         # Like arm and waist stop, halt the submitted part even after lease loss.
         self.stopping = True
         if self.submitted:
-            await attempt(partial(self.halt, lease=False), "头部制动请求失败")
+            await attempt(partial(self.halt, lease=False), "Head braking request failed")
         if self.owned:
-            await attempt(self.drop_hold, "停止保持心跳失败")
+            await attempt(self.drop_hold, "Failed to clear the head motion hold")
         if self.submitted:
-            await attempt(self.confirm_standstill, "头部停稳未确认")
+            await attempt(self.confirm_standstill, "Head standstill unconfirmed")
         try:
             await self.release_lease()
         except LeaseReleaseUnconfirmed as exc:
-            warning = f"头部租约释放未确认（{error_text(exc)}）"
+            warning = f"Head control lease release unconfirmed ({error_text(exc)})"
         except Exception as exc:
-            failures.append(f"头部租约释放未确认（{error_text(exc)}）")
-        await attempt(self.close, "关闭 iNex 会话失败")
+            failures.append(f"Head control lease release unconfirmed ({error_text(exc)})")
+        await attempt(self.close, "Failed to close the iNex session")
         if failures:
             if warning:
                 failures.append(warning)
-            raise RuntimeError("；".join(failures))
+            raise RuntimeError(". ".join(failures))
         return warning
 
 
@@ -250,17 +252,17 @@ class HeliosHeadPosition:
 
     def get_tool(self):
         schema = action_schema({
-            "move_pos": (["yaw", "pitch", "confirm_motion"], "转到指定头部关节角度（度）"),
-            "look_at": (["target", "confirm_motion"], "看向预设方向"),
-            "cancel": ([], "取消本卡正在执行的头部动作"),
-            "status": ([], "查看本卡状态和最近一次动作的终态"),
+            "move_pos": (["yaw", "pitch", "confirm_motion"], "Move the head to the specified joint angles in degrees"),
+            "look_at": (["target", "confirm_motion"], "Look in a preset direction"),
+            "cancel": ([], "Cancel the current head motion"),
+            "status": ([], "Show the card status and the result of the last motion"),
         }, {
             **{axis: {"type": "number", "minimum": low, "maximum": high, "default": 0,
-                      "description": f"{label}，模型限位 {low}° 至 {high}°"}
-               for axis, (low, high), label in zip(ANGLES, MODEL_LIMITS, ("偏航角", "俯仰角"))},
+                      "description": f"{label} angle. Model limits are {low}° to {high}°."}
+               for axis, (low, high), label in zip(ANGLES, MODEL_LIMITS, ("Yaw", "Pitch"))},
             "target": {"type": "string", "enum": list(PRESETS), "default": "forward",
-                       "description": "头部预设方向"},
-            "confirm_motion": {"type": "boolean", "description": "确认执行本次头部运动"},
+                       "description": "Preset viewing direction"},
+            "confirm_motion": {"type": "boolean", "description": "Confirm this head motion"},
         })
         for action in MOVE_ACTIONS:
             schema["x-action-params"][action]["required"] = ["confirm_motion"]
@@ -271,9 +273,9 @@ class HeliosHeadPosition:
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {event: {"action": "cancel"}
                              for event in ("on_interrupt_motion", "on_interrupt_all")}
-        description = "Helios-2.1 两轴头部位置控制"
+        description = "Helios-2.1 two-axis head position control"
         if self.control is None:
-            description += "（当前运动已禁用）"
+            description += " (motion disabled)"
         return tool(self.PREFIX, "actuator", description, schema)
 
     def start(self):
@@ -320,7 +322,7 @@ class HeliosHeadPosition:
         if self.control is None:
             return {"state": "unavailable", "error": "HELIOS_JOINT_MOVE_ENABLED=0"}
         if args.get("confirm_motion") is not True:
-            raise ValueError("请传入 confirm_motion=true 确认本次头部运动")
+            raise ValueError("Set confirm_motion=true to confirm this head motion")
         target = target_angles(action, args)
         try:
             completion = self.completion
@@ -328,13 +330,15 @@ class HeliosHeadPosition:
                 endpoint = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
                 context = core_tls_context(endpoint)
                 completion = partial(notify_core, endpoint=endpoint, context=context, tool_name=self.PREFIX)
-        except (OSError, ValueError) as exc:
+        except ValueError:
+            return {"error": "AGENT_CORE_URL must be a valid HTTPS URL"}
+        except OSError as exc:
             return {"error": error_text(exc)}
         with self.condition:
             if not self.enabled:
-                return {"error": "head 卡片已停用"}
+                return {"error": "The head card is stopped"}
             if not self.motion_gate.acquire(blocking=False):
-                return {"error": "Helios Driver 正在执行其他运动"}
+                return {"error": "The Helios driver is running another motion"}
             admission = AcceptedTeachAction(self.PREFIX, prefix="helios-head")
             self.cancel = cancel = threading.Event()
             try:
@@ -358,7 +362,7 @@ class HeliosHeadPosition:
             try:
                 admission.written.result(timeout=RESPONSE_WAIT_S)
             except ResponseTimeout as exc:
-                raise RuntimeError("MCP 动作受理回执未在规定时间内发出") from exc
+                raise RuntimeError("The MCP motion acceptance response was not sent in time") from exc
             details = asyncio.run(self._execute(target, cancel))
             result.update(state="completed", **details)
         except HeadCancelled as exc:
@@ -400,7 +404,7 @@ class HeliosHeadPosition:
             except Exception as exc:
                 if motion_error is None:
                     raise
-                raise RuntimeError(f"{error_text(motion_error)}；清理失败（{error_text(exc)}）") from motion_error
+                raise RuntimeError(f"{error_text(motion_error)}. Cleanup failed ({error_text(exc)})") from motion_error
             if warning:
                 print(f"[{self.PREFIX}] {warning}", flush=True)
             if isinstance(motion_error, HeadCancelled):
@@ -408,9 +412,9 @@ class HeliosHeadPosition:
             elif motion_error is not None and (session.submitted or warning):
                 message = error_text(motion_error)
                 if session.submitted:
-                    message += "；已确认头部停稳"
+                    message += ". Head standstill confirmed"
                 if warning:
-                    message += f"；{warning}"
+                    message += f". {warning}"
                 raise RuntimeError(message) from motion_error
         details = {"actual_deg": dict(zip(ANGLES, actual))}
         if warning:
