@@ -254,7 +254,9 @@ class ControlledSpatialNavigationTests(unittest.TestCase):
         locomotion.publish_pose(1.5, 0.4, 0.5)
         tagged = spatial.dispatch("tag_place", {"name": "dock", "description": "charging dock"})
         self.assertEqual("tagged", tagged["status"])
-        locomotion.publish_pose(0.0, 0.0, 0.0)
+        # Return continuously, without simulating an odometry origin jump.
+        for i in range(9, -1, -1):
+            locomotion.publish_pose(.15*i, .04*i, .05*i)
         result = spatial.dispatch("navigate_to_tag", {"tag_name": "dock", "speed": 0.5})
         self.assertEqual("navigating", result["status"])
         self.assertEqual({"x": 1.5, "y": 0.4, "yaw": 0.5}, result["target"])

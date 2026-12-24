@@ -58,7 +58,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `native_node_control` | actuator | Native SDK 已注册 LogicNode 的动态 start/stop |
 | `virtual_gamepad` | actuator | Native SDK LCM 虚拟手柄：12 按键、6 模拟量和 7 种官方组合键 |
 | `safety` | actuator | 零速度、覆盖释放、关节阻尼及 passive/idle/stand 组合动作 |
-| `controlled_spatial` | actuator | 手动遥控建图（Odin2 里程计点云累积 → `.pcd`）、语义标记、地图管理与里程计闭环导航（`navigate_to_tag`/`navigate_to_pose`/`stop_nav`，无避障） |
+| `controlled_spatial` | actuator | 手动遥控建图（Odin2 里程计点云累积 → `.pcd`）、语义标记、全局重定位（`relocalize`）与里程计闭环导航（`navigate_to_tag`/`navigate_to_pose`/`stop_nav`，无避障） |
 | `native_sdk` | actuator | Native SDK status/start/stop/restart |
 
 所有动作差异通过 `x-action-params` 声明。`loco` 始终要求机器人处于
@@ -289,12 +289,42 @@ PulseAudio——这是官方「aplay 播放 + pactl 音量」模型成立的前�
 压低读前缓冲；部署侧设置 `PULSE_LATENCY_MSEC=40` 控制 PulseAudio
 tsched 延迟上限（见 `deploy/service.yml`）。
 
-### controlled_spatial：建图、语义标记与里程计导航
+### controlled_spatial 建图、全局重定位与导航
 
-人工遥控行走（遥控器/`virtual_gamepad`/`loco`）时按 Odin2 里程计位姿累积
-Odin2 SLAM 点云，生成并保存 `.pcd` 地图；支持语义标记（`tag_place`）、
-地图管理与 `load_map`（T800 无 SLAM 重定位，加载后需手动把机器人放回
-地图原点附近）。
+用 `start_mapping` 开始人工遥控建图，`tag_place` 记录地点，`stop_mapping` 保存
+XYZ 点云和标记。建图和重定位共用 Odin2 的 `cloud/slam` 和 `odometry`。
+点云的 `header.frame_id` 与里程计父坐标系一致时直接使用，与子坐标系一致时按
+机体位姿转换一次。未知坐标系不参与匹配。旧版建图若对已在 odom 系的点云重复
+应用了位姿，保存的墙面可能重影或变形。重定位只读原文件，不能修复这类几何失真。
+
+#### 重新使用已保存的地图
+
+1. 调用 `load_map(map_name="hall")` 切换到已保存的地图。返回 `localized: false`。
+   仅在 `controlled_spatial_map` 选择预览地图不会切换导航地图。
+2. 保持机器人静止，调用 `relocalize`，无需原点、标记或初始朝向。动作同步返回，
+   不发送速度，不自动启动导航。可用 `stop_nav` 取消。
+3. 仅在 `status="relocalized"` 时使用返回的 `map`、`frame="map"`、`pose`、
+   `score` 和 `overlap`。平面位置 x、y 单位为米，yaw 为弧度。z、俯仰和横滚沿用
+   里程计，不定位楼层。`get_pose`、`tag_place`、`list_tags`、地图预览和两种导航
+   持续使用同一个平面变换。无活动地图时 `get_pose` 的 `frame` 为 `odom`。
+4. 用 `mapping_status` 检查当前地图和 `localized`。先核对位姿与已知标记的方位，
+   再单独调用 `navigate_to_tag(tag_name="dock")` 或 `navigate_to_pose(x, y, yaw)`。
+   机器人被搬动、地图切换、驱动重启或里程计原点改变后需要重新定位。
+
+匹配使用两帧不同时间戳的实时点云。先在 0.20 m 栅格以 5° 步长全图搜索 360°，
+再以二维 ICP 精化候选，用第二帧复核。两帧中较低的 0.15 m 内点比例为 `overlap`，
+较低的平均 `max(0, 1 - 最近邻距离 / 0.20 m)` 为 `score`，两者均为 0–1 的几何指标。
+初始阈值为 0.70 和 0.55。若另一候选相差超过 0.30 m 或 0.15 rad 且分差小于
+0.06，则拒绝歧义结果。这些值需真机标定。当前支持 T800 保存的 ASCII / binary
+XYZ PCD，最多 500 万点，单轴平面跨度不超过 150 m。
+
+采集等待上限 3 s，点云和里程计时间戳差不超过 150 ms，整次定位按 10 s 预算
+检查超时。移动超过 5 cm 或转动超过 0.05 rad、数据中断、地图损坏或匹配不可靠时
+返回错误，不沿用旧变换。定位未完成时禁止按地图导航及写入标记。定位成功后靠
+里程计跟踪，不持续做点云校正。里程计断流、坐标系变化或检测到突跳会使变换失效，
+正在执行的导航会退出并请求归零。无特征或重复的走廊可换到结构更独特的位置重试。
+
+#### 里程计闭环导航
 
 导航（`navigate_to_tag` / `navigate_to_pose`）复用 unitree/g1 的工具契约
 与 ACP 到达回调模式：动作立即返回 `action_id` 并异步执行，到达后经 ACP
@@ -313,8 +343,7 @@ Odin2 里程计闭环航点跟踪：导航线程按位姿误差（先原地转�
 最终零速释放未报错才判定完成。导航与手动 `loco` 指令严格互斥（导航期间调用手动 `loco` 会提示先调用 `stop_nav`），卡片声明 `x-resource: "base"`。
 速度流采用连续原地更新（`RepeatingCommand.retarget`）：闭环以 `nav_loop_interval_s`（默认 0.05s / 20Hz）刷新速度矢量并续期看门狗租约，不叠加手动行走的准备时长，且步间不会插入零速度停顿；单次租约取 `nav_step_duration_s`（默认 0.5s，须大于 `nav_loop_interval_s`）、观测剩余有效期与任务剩余时间中的最小值，若控制线程挂起或失联则由看门狗到期自动归零。
 `stop_nav` 直接请求归零，释放失败通过错误回执报告，软件回执不能证明物理停车。
-里程计必须有递增的有效时间戳（Odin2 重启导致时间戳回退时需重启驱动以重置单调水位）；单次里程计断流超过 `nav_pose_fresh_s`（默认 1.0s）会直接以 `error` 终止本次导航并归零速度流（fail-closed，不保留目标自动续跑）。重启或里程计坐标系改变后，须先确认原点和方向仍与地图一致。
-`get_pose` 返回当前里程计位姿，可用于导航前的目标换算。
+里程计必须有递增的有效时间戳（Odin2 重启导致时间戳回退时需重启驱动以重置单调水位）；单次里程计断流超过 `nav_pose_fresh_s`（默认 1.0s）会直接以 `error` 终止本次导航并归零速度流（fail-closed，不保留目标自动续跑）。重新启动驱动后须重新执行 `relocalize`。
 平移与转向速度运行时始终按 `loco.speed_limits()`（即 `control.max_vx` / `control.max_vyaw`）夹紧。
 
 默认控制增益与安全阈值依据（**以下均为初始值，尚未在 T800 真机标定**）：

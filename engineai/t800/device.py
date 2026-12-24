@@ -66,6 +66,7 @@ from control import (
     validate_recording_frames,
 )
 from native_sdk import NativeSdkManager
+from relocalization import map_pose, read_pcd, register as register_clouds
 
 
 _BEST_EFFORT = QoSProfile(
@@ -784,7 +785,7 @@ class StatePlugin:
                     "motion_events", "mainboard",
                 ],
                 "limitations": [
-                    "odometry is display/statistics only; displacement/turn/arc control remains open-loop",
+                    "controlled_spatial uses odometry without obstacle avoidance; loco displacement/turn/arc remains open-loop",
                     "no public dexterous-hand interface in the referenced T800 protocol",
                 ],
                 "timestamp_ms": _now_ms(),
@@ -7086,7 +7087,11 @@ class ControlledSpatialPlugin:
         self._is_mapping = False
         self._current_map: str | None = None
         self._active_map: str | None = None  # 当前活动地图（建图中或已加载）
-        self._loaded_points: np.ndarray | None = None  # load_map 加载的点云（可选）
+        # None means an existing map has no verified link to this odometry session.
+        self._map_from_odom = (0., 0., 0.)
+        self._odom_frames = None
+        self._reloc_cancel = None
+        self._reloc_origin = None
         self._current_pose: dict | None = None
         self._global_points: np.ndarray | None = None
         self._start_time: float | None = None
@@ -7105,9 +7110,12 @@ class ControlledSpatialPlugin:
         self._pose_ts = 0.0  # monotonic stamp，导航用位姿新鲜度判定
 
         # 启动时从 DB 恢复上次的 active_map（持久化）
+        if self._db.get_state("map_status") == "mapping":
+            self._db.set_state("map_status", "idle")  # No capture survives a driver restart.
         saved_active = self._db.get_state("active_map")
         if saved_active and self._db.get_map(saved_active):
             self._active_map = saved_active
+            self._map_from_odom = None
             print(f"[controlled_spatial] restored active_map='{saved_active}' from DB", flush=True)
 
         self._node = Node("t800_mapping", context=ros2.ctx_robot)
@@ -7135,11 +7143,12 @@ class ControlledSpatialPlugin:
                 "tag_place": (["name", "description"], "在当前位置打语义标记，关联到活动地图"),
                 "untag_place": (["name"], "删除指定名称的位置标记"),
                 "list_tags": ([], "列出当前活动地图的所有标记，含相对机器人的距离和方位"),
-                "load_map": (["map_name"], "加载已保存地图为活动地图（不做重定位，需手动将机器人放置在地图原点附近）"),
+                "load_map": (["map_name"], "加载已有地图，导航前须执行 relocalize"),
+                "relocalize": ([], "保持静止，用 Odin2 实时点云在活动地图中全局重定位，无需初始位姿，返回地图位姿和匹配质量"),
                 "navigate_to_tag": (["tag_name", "speed"], "导航到指定语义标记，异步执行，到达后经 ACP 回调完成（里程计闭环，无避障）"),
-                "navigate_to_pose": (["x", "y", "yaw", "speed"], "导航到地图坐标（活动地图的里程计系），异步执行，到达后经 ACP 回调完成"),
-                "stop_nav": ([], "停止并取消当前导航"),
-                "get_pose": ([], "查询当前里程计位姿"),
+                "navigate_to_pose": (["x", "y", "yaw", "speed"], "导航到活动地图坐标，异步执行，到达后经 ACP 回调完成"),
+                "stop_nav": ([], "取消当前导航或重定位"),
+                "get_pose": ([], "查询活动地图位姿，无活动地图时返回里程计位姿"),
             },
             {
                 "map_name": {"type": "string", "description": "地图名称"},
@@ -7147,8 +7156,8 @@ class ControlledSpatialPlugin:
                 "name": {"type": "string", "description": "标记名称"},
                 "description": {"type": "string", "description": "标记描述（可选）"},
                 "tag_name": {"type": "string", "description": "导航目标标记名称（需与 tag_place 名称完全一致）"},
-                "x": {"type": "number", "description": "目标 X 坐标，米（活动地图里程计系）"},
-                "y": {"type": "number", "description": "目标 Y 坐标，米（活动地图里程计系）"},
+                "x": {"type": "number", "description": "目标 X 坐标，米（活动地图坐标系）"},
+                "y": {"type": "number", "description": "目标 Y 坐标，米（活动地图坐标系）"},
                 "yaw": {"type": "number", "description": "目标朝向，rad"},
                 "speed": {
                     "type": "number",
@@ -7173,7 +7182,7 @@ class ControlledSpatialPlugin:
             "description": (
                 "T800 人工控制建图、语义标记与里程计导航卡片（与 unitree/g1 controlled_spatial 对齐）。"
                 "人工遥控行走时按 Odin2 里程计位姿累积点云，生成并保存 .pcd 地图。"
-                "支持开始/停止/取消建图、状态查询、地图管理、语义标记（tag）管理、已保存地图加载，"
+                "支持开始/停止/取消建图、状态查询、地图管理、语义标记（tag）管理、已保存地图加载和全局重定位，"
                 "以及基于里程计闭环的 navigate_to_tag / navigate_to_pose 导航（无避障，需空旷场地）。"
             ),
             "inputSchema": schema,
@@ -7200,8 +7209,13 @@ class ControlledSpatialPlugin:
         self._db.close()
 
     def dispatch(self, action: str, args: dict) -> dict:
-        if action in ("start_mapping", "load_map", "delete_map", "navigate_to_tag", "navigate_to_pose"):
+        if action == "relocalize":
+            return self._relocalize()
+        if action in ("start_mapping", "stop_mapping", "cancel_mapping", "load_map", "delete_map",
+                      "navigate_to_tag", "navigate_to_pose", "tag_place", "list_tags", "untag_place"):
             with self._nav_lock:
+                if self._reloc_cancel is not None:
+                    return {"error": "relocalization in progress; call stop_nav to cancel"}
                 if action in ("start_mapping", "load_map", "delete_map") and self.nav_active():
                     return {"error": "stop navigation before changing the active map"}
                 return self._dispatch_spatial(action, args)
@@ -7286,6 +7300,7 @@ class ControlledSpatialPlugin:
             self._is_mapping = True
             self._current_map = map_name
             self._active_map = map_name
+            self._map_from_odom = (0., 0., 0.)
             self._current_pose = None
             self._global_points = None
             self._start_time = time.monotonic()
@@ -7320,10 +7335,10 @@ class ControlledSpatialPlugin:
             self._is_mapping = False
             self._current_map = None
             self._global_points = None
-            self._current_pose = None
             self._start_time = None
             self._frame_count = 0
-            # _active_map 保留为 map_name：地图仍处于活动状态，可继续 tag_place
+            if "error" in result:
+                self._map_from_odom = None
 
         try:
             self._db.set_state("map_status", "idle")
@@ -7372,7 +7387,12 @@ class ControlledSpatialPlugin:
         with self._lock:
             active_map = self._active_map
             if not self._is_mapping:
-                return {"state": "idle", "is_mapping": False, "active_map": active_map}
+                return {
+                    "state": "relocalizing" if self._reloc_cancel is not None else "idle",
+                    "is_mapping": False,
+                    "active_map": active_map,
+                    "localized": bool(active_map and self._map_from_odom is not None and self._pose_fresh_locked()),
+                }
             pose = dict(self._current_pose) if self._current_pose else None
             point_count = int(len(self._global_points)) if self._global_points is not None else 0
             elapsed = time.monotonic() - self._start_time if self._start_time else 0.0
@@ -7402,9 +7422,11 @@ class ControlledSpatialPlugin:
                 return {"error": f"cannot delete active map '{map_name}'. Stop or cancel mapping first."}
         try:
             if self._db.delete_map(map_name):
-                with self._lock:
-                    if self._active_map == map_name:
+                if self._active_map == map_name:
+                    with self._lock:
                         self._active_map = None
+                        self._map_from_odom = (0., 0., 0.)
+                    self._db.set_state("active_map", None)
                 return {"state": "deleted", "map_name": map_name}
             return {"error": f"map '{map_name}' not found"}
         except Exception as exc:
@@ -7416,9 +7438,9 @@ class ControlledSpatialPlugin:
         name = str(name).strip()
         if not name:
             return {"error": "name is required"}
-        pose = self._get_pose()
+        pose = self._fresh_pose()
         if pose is None:
-            return {"error": "no odometry pose available yet"}
+            return {"error": "no fresh map pose; check odometry and relocalize"}
         active_map = self._active_map
         if not active_map:
             return {"error": "no active map; call start_mapping or load_map first"}
@@ -7451,7 +7473,7 @@ class ControlledSpatialPlugin:
         if not active_map:
             return {"error": "no active map; call start_mapping or load_map first"}
         pois = self._db.list_pois(active_map)
-        pose = self._get_pose()
+        pose = self._fresh_pose()
         tags = []
         for poi in pois:
             entry = {
@@ -7485,16 +7507,104 @@ class ControlledSpatialPlugin:
         map_info = self._db.get_map(map_name)
         if not map_info:
             return {"error": f"map '{map_name}' not found"}
-        self._active_map = map_name
-        self._loaded_points = None  # 第一期不加载点云到内存，仅设置活动地图
         self._db.set_state("active_map", map_name)
+        with self._lock:
+            self._active_map = map_name
+            self._map_from_odom = None
         print(f"[controlled_spatial] loaded map '{map_name}' as active", flush=True)
         return {
             "status": "loaded",
             "map_name": map_name,
             "pcd_path": map_info["pcd_path"],
-            "note": "T800 无 SLAM 重定位服务，请手动将机器人放置在地图原点附近",
+            "localized": False,
+            "note": "保持静止并调用 relocalize，成功后可按地图坐标导航",
         }
+
+    def _invalidate_alignment_locked(self):
+        if self._active_map and not self._is_mapping:
+            self._map_from_odom = None
+            if self._reloc_cancel is not None:
+                self._reloc_cancel.set()
+
+    def _relocalize(self):
+        """One bounded, read-only scan pair. Never hold the motion lock during matching."""
+        with self._nav_lock:
+            if self._is_mapping or self.nav_active() or self._reloc_cancel is not None:
+                return {"error": "stop mapping, navigation or relocalization first"}
+            name = self._active_map
+            record = self._db.get_map(name) if name else None
+            if not record:
+                return {"error": "load a saved map before relocalization"}
+            cancel = threading.Event()
+            if self._locomotion is not None and not self._locomotion.claim_navigation(cancel):
+                return {"error": "locomotion is busy or needs a successful stop"}
+            with self._lock:
+                self._map_from_odom = None
+                self._reloc_cancel = cancel
+                self._reloc_origin = self._current_pose
+                first_stamp = self._odom_stamp if self._pose_fresh_locked() else None
+
+        deadline = time.monotonic() + 10.
+        try:
+            if first_stamp is None:
+                return {"error": "no fresh odometry pose"}
+            points = read_pcd(record["pcd_path"])
+            pair = self._capture_scans(cancel, first_stamp, deadline)
+            transform, score, overlap = register_clouds(points, *pair, cancel, deadline)
+            with self._nav_lock, self._lock:
+                if (cancel.is_set() or time.monotonic() >= deadline or not self._pose_fresh_locked()
+                        or self._odom_stamp <= first_stamp):
+                    return {"error": "relocalization interrupted or odometry stale"}
+                self._map_from_odom = transform
+                return {"status": "relocalized", "map": name, "frame": "map",
+                        "pose": self._map_pose_locked(), "score": score, "overlap": overlap}
+        except (OSError, ValueError, KeyError, IndexError, RuntimeError) as exc:
+            return {"error": f"relocalization failed: {exc}", "map": name}
+        finally:
+            with self._nav_lock:
+                with self._lock:
+                    self._reloc_origin = self._reloc_cancel = None
+                if self._locomotion is not None:
+                    self._locomotion.release_navigation(cancel)
+
+    def _capture_scans(self, cancel, first_stamp, deadline):
+        from sensor_msgs.msg import PointCloud2
+
+        frames = queue.Queue(maxsize=2)
+        last_stamp = first_stamp
+
+        def receive(msg):
+            nonlocal last_stamp
+            stamp = _ros_stamp_seconds(msg.header)
+            with self._lock:
+                if (not stamp or stamp <= last_stamp or not self._pose_fresh_locked() or
+                        not msg.header.frame_id or msg.header.frame_id not in self._odom_frames or
+                        abs(stamp - self._odom_stamp) > .15):
+                    return
+                if not frames.full():
+                    frames.put_nowait((msg, self._odom_frames, self._current_pose))
+                    last_stamp = stamp
+
+        sub = self._node.create_subscription(PointCloud2, self._pointcloud_topic, receive, _BEST_EFFORT)
+        try:
+            scans = []
+            until = min(deadline, time.monotonic() + 3.)
+            while len(scans) < 2:
+                if cancel.is_set():
+                    raise ValueError("cancelled or robot moved during relocalization")
+                if time.monotonic() >= until:
+                    raise ValueError("missing two fresh clouds in the odometry or body frame")
+                try:
+                    msg, odom_frames, pose = frames.get(timeout=.05)
+                except queue.Empty:
+                    continue
+                points = self._cloud_in_odom(msg, odom_frames, pose)
+                if points is None:
+                    raise ValueError("invalid XYZ point cloud")
+                scans.append(points)
+            return scans
+        finally:
+            self._node.destroy_subscription(sub)
 
     # ── Navigation（里程计闭环，g1 契约）─────────────────────────────
 
@@ -7544,6 +7654,9 @@ class ControlledSpatialPlugin:
             }
         if self._is_mapping:
             return {"error": "cannot navigate while mapping; call stop_mapping first"}
+        with self._lock:
+            if self._map_from_odom is None:
+                return {"error": "map not localized; call relocalize first"}
         speed = args.get("speed", 0.5)
         if type(speed) not in (float, int) or not self._NAV_SPEED_MIN_M_S <= speed <= self._NAV_SPEED_MAX_M_S:
             return {"error": "speed must be a number within [0.2, 0.8] m/s"}
@@ -7653,7 +7766,7 @@ class ControlledSpatialPlugin:
                     "error": f"navigation timed out after {self._nav_timeout_s:g}s",
                 }
             with self._lock:
-                pose = self._current_pose
+                pose = self._map_pose_locked()
                 stamp = self._pose_ts
                 odom_stamp = self._odom_stamp
             if (
@@ -7735,19 +7848,33 @@ class ControlledSpatialPlugin:
                 raise RuntimeError("unexpected locomotion step status")
             self._nav_cancel.wait(self._nav_loop_interval_s)
 
+    def _map_pose_locked(self):
+        if self._current_pose is None or self._map_from_odom is None:
+            return None
+        return map_pose(self._current_pose, self._map_from_odom)
+
+    def _pose_fresh_locked(self):
+        return (self._current_pose is not None and self._pose_ts > 0
+                and time.monotonic() - self._pose_ts < self._pose_fresh_s)
+
     def _fresh_pose(self) -> dict | None:
         with self._lock:
-            if not self._current_pose or not self._pose_ts:
+            return self._map_pose_locked() if self._pose_fresh_locked() else None
+
+    def pose_for_map(self, name):
+        with self._lock:
+            if name != self._active_map or not self._pose_fresh_locked():
                 return None
-            if time.monotonic() - self._pose_ts > self._pose_fresh_s:
-                return None
-            return dict(self._current_pose)
+            return self._map_pose_locked()
 
     def _get_pose_action(self) -> dict:
-        pose = self._fresh_pose()
-        if pose is None:
-            return {"error": "no fresh odometry pose", "pose": self._get_pose()}
-        return {"pose": pose}
+        with self._lock:
+            if self._map_from_odom is None:
+                return {"error": "map not localized; call relocalize first", "pose": None}
+            if not self._pose_fresh_locked():
+                return {"error": "no fresh odometry pose", "pose": None}
+            return {"pose": self._map_pose_locked(), "map": self._active_map,
+                    "frame": "map" if self._active_map else "odom"}
 
     def nav_active(self) -> bool:
         with self._nav_lock:
@@ -7772,6 +7899,9 @@ class ControlledSpatialPlugin:
 
     def stop_nav(self) -> dict:
         with self._nav_lock:
+            if self._reloc_cancel is not None:
+                self._reloc_cancel.set()
+                return {"state": "canceling"}
             if not self.nav_active():
                 return {"state": "idle"}
             self._nav_cancel.set()
@@ -7786,11 +7916,6 @@ class ControlledSpatialPlugin:
         return math.atan2(math.sin(angle), math.cos(angle))
 
     # ── Helpers ──────────────────────────────────────────────────────
-
-    def _get_pose(self) -> dict | None:
-        """Thread-safe deep copy of the current odometry pose."""
-        with self._lock:
-            return dict(self._current_pose) if self._current_pose else None
 
     @staticmethod
     def _bearing_label(dx: float, dy: float) -> str:
@@ -7860,10 +7985,29 @@ class ControlledSpatialPlugin:
             with self._lock:
                 self._current_pose = None
                 self._pose_ts = 0.0
+                self._invalidate_alignment_locked()
             return
         with self._lock:
             if stamp is not None and self._odom_stamp is not None and stamp <= self._odom_stamp:
                 return
+            frames = (msg.header.frame_id, msg.child_frame_id)
+            now = time.monotonic()
+            if self._active_map and not self._is_mapping and self._current_pose is not None:
+                prev = self._current_pose
+                dt = stamp - self._odom_stamp if stamp and self._odom_stamp else 0.
+                moved = math.hypot(position.x - prev["x"], position.y - prev["y"])
+                turned = abs(self._wrap_angle(yaw - prev["yaw"]))
+                # Reject resets and jumps above the default loco limits plus odometry jitter.
+                if (frames != self._odom_frames or not stamp or now - self._pose_ts >= self._pose_fresh_s
+                        or dt > self._pose_fresh_s or moved > .25 + 4 * dt or turned > .2 + 3 * dt):
+                    self._invalidate_alignment_locked()
+            origin = self._reloc_origin
+            if origin is not None and (
+                math.hypot(position.x - origin["x"], position.y - origin["y"]) > .05
+                or abs(self._wrap_angle(yaw - origin["yaw"])) > .05
+            ):
+                self._reloc_cancel.set()
+            self._odom_frames = frames
             if stamp is not None:
                 self._odom_stamp = stamp
             self._current_pose = {
@@ -7888,19 +8032,23 @@ class ControlledSpatialPlugin:
             if self._global_points is not None and len(self._global_points) >= self._max_points:
                 return
             pose = dict(self._current_pose)
+            frames = self._odom_frames
+            session = self._start_time
 
         try:
-            points = self._parse_pointcloud2(msg)
+            transformed = self._cloud_in_odom(msg, frames, pose)
         except Exception as exc:
             print(f"[controlled_spatial] pointcloud parse error: {exc}", flush=True)
             return
 
-        if points is None or len(points) == 0:
+        if transformed is None or len(transformed) == 0:
             return
 
-        transformed = self._transform_points(points, pose)
-
         with self._lock:
+            if not self._is_mapping or self._start_time != session:
+                return
+            used = len(self._global_points) if self._global_points is not None else 0
+            transformed = transformed[:self._max_points - used]
             if self._global_points is None:
                 self._global_points = transformed
             else:
@@ -7909,29 +8057,35 @@ class ControlledSpatialPlugin:
 
     # ── Point cloud helpers ──────────────────────────────────────────
 
+    def _cloud_in_odom(self, msg, frames, pose):
+        # Odin2 cloud/slam is already in odom. Only transform an explicit body frame.
+        frame = msg.header.frame_id
+        if not frame or frame not in frames:
+            return None
+        points = self._parse_pointcloud2(msg)
+        if points is None or frame == frames[0]:
+            return points
+        return self._transform_points(points, pose)
+
     @staticmethod
     def _parse_pointcloud2(msg) -> np.ndarray | None:
         fields = {f.name: f for f in msg.fields}
         if not all(name in fields for name in ("x", "y", "z")):
             return None
 
-        x_off = fields["x"].offset
-        y_off = fields["y"].offset
-        z_off = fields["z"].offset
-        point_step = msg.point_step
-        num_points = msg.width * msg.height
-
-        if num_points == 0 or point_step == 0:
+        step = msg.point_step
+        row = msg.row_step
+        offsets = [fields[k].offset for k in "xyz"]
+        if (not msg.width or not msg.height or row < msg.width * step or
+                len(msg.data) < row * msg.height or
+                any(offset < 0 or offset + 4 > step for offset in offsets) or
+                any(fields[k].datatype != 7 or fields[k].count != 1 for k in "xyz")):
             return None
-
-        raw = np.frombuffer(msg.data, dtype=np.uint8)
-        raw = raw[: num_points * point_step].reshape(num_points, point_step)
-
-        x = np.frombuffer(raw[:, x_off : x_off + 4].tobytes(), dtype=np.float32)
-        y = np.frombuffer(raw[:, y_off : y_off + 4].tobytes(), dtype=np.float32)
-        z = np.frombuffer(raw[:, z_off : z_off + 4].tobytes(), dtype=np.float32)
-
-        points = np.column_stack([x, y, z]).astype(np.float64)
+        # sensor_msgs/PointField.FLOAT32; respect row padding and byte order.
+        dtype = ">f4" if msg.is_bigendian else "<f4"
+        columns = [np.ndarray((msg.height, msg.width), dtype=dtype, buffer=msg.data,
+                              offset=offset, strides=(row, step)) for offset in offsets]
+        points = np.stack(columns, axis=-1).reshape(-1, 3).astype(np.float64)
         valid = np.isfinite(points).all(axis=1)
         return points[valid]
 
