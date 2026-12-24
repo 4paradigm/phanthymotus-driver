@@ -105,6 +105,15 @@ class SpatialTests(unittest.TestCase):
         if scan is None:
             scan = self.scan
         subscribe = self.s._node.create_subscription
+        done = threading.Event()
+
+        # Registration can outlast the 1 s pose lease on emulated ARM. A stationary
+        # Odin2 still publishes throughout matching. Keep the real timeout checks.
+        def stationary_odometry():
+            while not done.wait(.05):
+                self.odom(self.s._odom_stamp + .05)
+
+        stream = threading.Thread(target=stationary_odometry)
 
         def emit(*args):
             sub = subscribe(*args)
@@ -112,10 +121,16 @@ class SpatialTests(unittest.TestCase):
             for stamp, frame in [(9., "odom"), (10.03, "other"), (10.05, "odom"),
                                  (10.05, "odom"), (10.1, "odom")]:
                 sub.callback(cloud(scan if frame == "odom" and stamp > 10 else self.target, stamp, frame))
+            stream.start()
             return sub
 
-        with patch.object(self.s._node, "create_subscription", emit):
-            result = self.action("relocalize", {})
+        try:
+            with patch.object(self.s._node, "create_subscription", emit):
+                result = self.action("relocalize", {})
+        finally:
+            done.set()
+            if stream.is_alive():
+                stream.join()
         self.assertEqual(len(self.s._node.subscriptions), 1)
         return result
 
@@ -134,7 +149,7 @@ class SpatialTests(unittest.TestCase):
             self.assertAlmostEqual(pose[k], v, delta=.04)
         self.assertAlmostEqual(abs(pose["qz"]), math.sqrt(.5), delta=.01)
         self.action("tag_place", {"name": "dock"})
-        self.odom(10.2, 1.1)
+        self.odom(self.s._odom_stamp + .1, 1.1)
         self.assertAlmostEqual(self.action("get_pose", {})["pose"]["y"], 2.1, delta=.04)
         self.assertAlmostEqual(self.action("list_tags", {})["tags"][0]["distance"], .1, delta=.01)
         notify = NotifyRecorder()
@@ -142,10 +157,10 @@ class SpatialTests(unittest.TestCase):
             nav = self.action("navigate_to_tag", {"tag_name": "dock"})
             self.assertEqual(nav["status"], "navigating")
             self.assertIn("error", self.action("relocalize", {}))
-            for i in range(10):
+            for _ in range(10):
                 if notify.event.wait(.03):
                     break
-                self.odom(10.3 + i * .03)
+                self.odom(self.s._odom_stamp + .03)
             self.assertEqual(notify.statuses(), ["completed"])
             self.assertTrue(all(m["vx"] == m["vyaw"] == 0 for m in self.loco.moves))
         self.action("load_map", {"map_name": "hall"})
@@ -278,7 +293,7 @@ class SpatialTests(unittest.TestCase):
             self.assertTrue(sent.wait(1))
             self.assertGreater(self.loco.moves[0]["vx"], 0)
             self.assertAlmostEqual(self.loco.moves[0]["vyaw"], 0, delta=.02)
-            self.odom(10.2, x=10.)
+            self.odom(self.s._odom_stamp + .1, x=10.)
             self.assertTrue(notify.event.wait(1))
             self.assertEqual(notify.statuses(nav["action_id"]), ["error"])
             self.assertGreater(self.loco.halt_count, 0)
