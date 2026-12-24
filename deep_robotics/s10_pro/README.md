@@ -478,6 +478,16 @@ Use `info` to check the selected map or a load error. Stop and restart to change
 the selection. The card publishes at 1 Hz and checks the NOS map every 10 seconds.
 It does not require localization, change the active map, or display live SLAM.
 
+## Live 3D spatial map
+
+Add `spatial_map` to Monitor to render the active `/ACCUMULATED_POINTS_MAP`
+stream through the canvas `sensor/mapping` renderer. `list_maps` delegates to
+`controlled_spatial`; `select_map` selects only the currently active map because
+S10 does not expose saved 3D point-cloud files. The point coordinates retain the
+source PointCloud2 frame and are bounded to 80,000 points. S10 has no separate
+3D-recording, saved-cloud deletion, or trajectory-buffer endpoint, so those
+Tianyi actions return `UNSUPPORTED` rather than changing the robot's map.
+
 ## Image and deployment
 
 Build with the repository's normal driver build workflow. `driver.yaml` declares

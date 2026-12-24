@@ -25,6 +25,7 @@ from chassis_settings import GAITS, MODES, NAVIGATION, S10ChassisSettings
 from loco_servo import S10LocoServoPlugin
 from spatial import S10ControlledSpatialPlugin
 from map_view import SavedMapView
+from spatial_map import S10SpatialMap
 from common.odom import build_interface, build_sample
 from common.camera_info import build as build_camera_info
 from deep_robotics.s10_pro.front_depth import FrontDepthPlugin
@@ -262,6 +263,8 @@ class S10Nodes:
         self._media_topic_types = {}
         self._media_subscription_handles = {}
         self._media_subscriptions = []
+        self._lidar_map_listener_lock = threading.Lock()
+        self._lidar_map_listeners = set()
         self._scan_media_topics()
         for topic in self._lidar_topics:
             self._subscribe_lidar_candidate(topic, PointCloud2)
@@ -657,7 +660,22 @@ class S10Nodes:
 
     def _forward_lidar_map(self, msg):
         """Forward only the configured accumulated map; never mix it with raw lidar."""
+        with self._lidar_map_listener_lock:
+            listeners = tuple(self._lidar_map_listeners)
+        for listener in listeners:
+            try:
+                listener(msg)
+            except Exception as exc:
+                print(f"[ros2] lidar_map listener failed: {exc}", flush=True)
         self._forward_lidar_packet("lidar_map", msg)
+
+    def add_lidar_map_listener(self, listener):
+        with self._lidar_map_listener_lock:
+            self._lidar_map_listeners.add(listener)
+
+    def remove_lidar_map_listener(self, listener):
+        with self._lidar_map_listener_lock:
+            self._lidar_map_listeners.discard(listener)
 
     def _forward_lidar_packet(self, lane, msg):
         self._record_stream(lane, "received")
@@ -1824,6 +1842,7 @@ def build_plugins(config, namespace=None, ros2=None):
         from audio import S10MicPlugin, S10SpeakerPlugin
         spatial = S10ControlledSpatialPlugin(config, navigation)
         plugins.extend([spatial, SavedMapView(spatial, namespace or "", nodes),
+                        S10SpatialMap(spatial, namespace or "", nodes),
                         S10MicPlugin(config, namespace or "", nodes), S10SpeakerPlugin(config),
                         FrontDepthPlugin(config, namespace or "", nodes)])
     return plugins
