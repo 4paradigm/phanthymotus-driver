@@ -30,7 +30,7 @@ def camera_instance_tool(definition):
 
 def camera_instance_id(args, *, required=False):
     value = args.get("instance_id", "")
-    if not isinstance(value, str) or len(value) > 128 or value != value.strip() or (required and not value):
+    if not isinstance(value, str) or len(value) > 128 or (required and not value):
         raise ValueError("instance_id is required and must be at most 128 characters")
     return value
 

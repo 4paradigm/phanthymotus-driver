@@ -169,6 +169,7 @@ class _MediaSession:
         self.notify = notify
         self.recording = None
         self.pending_manual_result = None
+        self.completion_done = Event()
         self.slot = archive.RecordingSlot(VisionCapture.TOOL_NAME, notify=self._complete, join_timeout_s=0.2)
         self.control = self.slot.lock
 
@@ -187,17 +188,25 @@ class _MediaSession:
                     self.pending_manual_result = result
                 self.recording = None
                 job["done"].set()
+                self.completion_done.set()
 
     def stop(self):
+        job = None
         with self.control:
             self.pending_manual_result = None
             if self.recording:
+                job = self.recording
                 self.recording.setdefault("stopped_by", self.recording["instance_id"])
                 self.recording["finish"].set()
         # Cancellation has already taken effect even when the encoder thread
         # needs longer than the short join window.  Report that state directly
         # instead of turning a successful stop request into an error.
-        return self.slot.stop()
+        result = self.slot.stop()
+        if job and job.get("duration") is not None and result["state"] == "stopping":
+            # Driver shutdown has a 30 s grace period. Keep the ACP callback alive
+            # long enough to finish its bounded retries before the process exits.
+            self.completion_done.wait(5.0)
+        return result
 
     def _release(self, camera, result):
         try:
@@ -350,6 +359,7 @@ class _MediaSession:
                 action_id = reply["action_id"]
                 job["id"] = action_id
                 self.pending_manual_result = None
+                self.completion_done.clear()
                 self.recording = job
                 if duration is None:
                     # Manual recordings return their result via stop_recording, without ACP.
