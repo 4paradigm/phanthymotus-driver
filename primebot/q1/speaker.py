@@ -331,7 +331,7 @@ class Stream:
                     block, arrival = self.blocks.get(timeout=0.1)
                 except queue.Empty:
                     # Sources without an EOF marker finish after silence on the topic.
-                    if not self.live and time.monotonic() - idle >= 0.8:
+                    if not self.live and self.output is None and time.monotonic() - idle >= 0.8:
                         self._disconnect(finish=True)
                     continue
                 if block is None:
