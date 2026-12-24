@@ -33,13 +33,17 @@ DEFAULT_STOP_MATCH_TIMEOUT_S = 3.0        # Matches base_drive.stop_match_timeou
 DEFAULT_RESPONSE_BARRIER_S = 5.0          # Matches HEAD_GESTURE_RESPONSE_BARRIER_S
 
 # --- Hardware-validated tolerances (Beijing 3F Panther Pro 10.100.129.74, 2026-12-24;
-#     see VALIDATION.md: worst observed across 6 moves was 1.33 cm / 0.43 deg) ---
+#     see VALIDATION.md: worst observed was 1.33 cm / 0.43 deg on 65d5c5a and
+#     1.24 cm / 0.48 deg on d07025d across all tiers including fast 0.50 m/s) ---
 DEFAULT_POS_TOL_M = 0.025
 DEFAULT_POS_AIM_M = 0.015
 DEFAULT_YAW_TOL_DEG = 1.5
 DEFAULT_YAW_AIM_DEG = 0.8
 
-# --- Conservative engineering estimates (not individually swept on hardware) ---
+# --- Internal controller/guard constants (conservative engineering estimates) ---
+# Sustained-overspeed abort (cf. unitree/g1/relative_feedback.py) is intentionally
+# omitted on this wheeled chassis: movebase3_drive_controller enforces a verified
+# cmd_vel_timeout <= 0.5 s and /cmd_vel outputs are hard-clamped to base_drive caps.
 DEFAULT_COMPLETION_TIMEOUT_S = 120
 DEFAULT_MAX_MOTION_TIMEOUT_S = 100.0
 DEFAULT_KP_LINEAR = 1.2
@@ -314,6 +318,7 @@ class LocoRelativeMovePlugin:
         notify: Callable | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        wait: Callable[[threading.Event, float], bool] | None = None,
     ):
         self.device = device
         self._cfg = dict(config or {})
@@ -335,111 +340,47 @@ class LocoRelativeMovePlugin:
             "publish_rate_hz",
         )
         self._pos_tol_m = _positive_number(self._cfg.get("pos_tol_m", DEFAULT_POS_TOL_M), "pos_tol_m")
-        self._pos_aim_m = min(
-            self._pos_tol_m,
-            _positive_number(self._cfg.get("pos_aim_m", DEFAULT_POS_AIM_M), "pos_aim_m"),
-        )
+        self._pos_aim_m = min(self._pos_tol_m, DEFAULT_POS_AIM_M)
         self._yaw_tol_deg = _positive_number(self._cfg.get("yaw_tol_deg", DEFAULT_YAW_TOL_DEG), "yaw_tol_deg")
         self._yaw_tol_rad = math.radians(self._yaw_tol_deg)
-        self._yaw_aim_rad = min(
-            self._yaw_tol_rad,
-            math.radians(_positive_number(self._cfg.get("yaw_aim_deg", DEFAULT_YAW_AIM_DEG), "yaw_aim_deg")),
-        )
+        self._yaw_aim_rad = min(self._yaw_tol_rad, math.radians(DEFAULT_YAW_AIM_DEG))
 
-        self._kp_linear = _positive_number(self._cfg.get("kp_linear", DEFAULT_KP_LINEAR), "kp_linear")
-        self._kp_angular = _positive_number(self._cfg.get("kp_angular", DEFAULT_KP_ANGULAR), "kp_angular")
-        self._kp_heading_hold = _non_negative_number(
-            self._cfg.get("kp_heading_hold", DEFAULT_KP_HEADING_HOLD), "kp_heading_hold"
-        )
-        self._linear_accel = _positive_number(
-            self._cfg.get("linear_accel_mps2", DEFAULT_LINEAR_ACCEL_MPS2), "linear_accel_mps2"
-        )
-        self._linear_decel = _positive_number(
-            self._cfg.get("linear_decel_mps2", DEFAULT_LINEAR_DECEL_MPS2), "linear_decel_mps2"
-        )
-        self._angular_accel = math.radians(
-            _positive_number(self._cfg.get("angular_accel_deg_s2", DEFAULT_ANGULAR_ACCEL_DEG_S2), "angular_accel_deg_s2")
-        )
-        self._angular_decel = math.radians(
-            _positive_number(self._cfg.get("angular_decel_deg_s2", DEFAULT_ANGULAR_DECEL_DEG_S2), "angular_decel_deg_s2")
-        )
-        self._min_linear_mps = _positive_number(
-            self._cfg.get("min_linear_mps", DEFAULT_MIN_LINEAR_MPS), "min_linear_mps"
-        )
-        self._min_angular_rad_s = math.radians(
-            _positive_number(self._cfg.get("min_angular_deg_s", DEFAULT_MIN_ANGULAR_DEG_S), "min_angular_deg_s")
-        )
-        self._heading_hold_max_rad_s = math.radians(
-            _positive_number(
-                self._cfg.get("heading_hold_max_deg_s", DEFAULT_HEADING_HOLD_MAX_DEG_S), "heading_hold_max_deg_s"
-            )
-        )
-        self._heading_hold_deadband_rad = math.radians(
-            _non_negative_number(
-                self._cfg.get("heading_hold_deadband_deg", DEFAULT_HEADING_HOLD_DEADBAND_DEG),
-                "heading_hold_deadband_deg",
-            )
-        )
+        self._kp_linear = DEFAULT_KP_LINEAR
+        self._kp_angular = DEFAULT_KP_ANGULAR
+        self._kp_heading_hold = DEFAULT_KP_HEADING_HOLD
+        self._linear_accel = DEFAULT_LINEAR_ACCEL_MPS2
+        self._linear_decel = DEFAULT_LINEAR_DECEL_MPS2
+        self._angular_accel = math.radians(DEFAULT_ANGULAR_ACCEL_DEG_S2)
+        self._angular_decel = math.radians(DEFAULT_ANGULAR_DECEL_DEG_S2)
+        self._min_linear_mps = DEFAULT_MIN_LINEAR_MPS
+        self._min_angular_rad_s = math.radians(DEFAULT_MIN_ANGULAR_DEG_S)
+        self._heading_hold_max_rad_s = math.radians(DEFAULT_HEADING_HOLD_MAX_DEG_S)
+        self._heading_hold_deadband_rad = math.radians(DEFAULT_HEADING_HOLD_DEADBAND_DEG)
 
         self._max_odom_age_s = _positive_number(self._cfg.get("max_odom_age_s", DEFAULT_MAX_ODOM_AGE_S), "max_odom_age_s")
-        self._pos_jump_slack_m = _positive_number(
-            self._cfg.get("pos_jump_slack_m", DEFAULT_POS_JUMP_SLACK_M), "pos_jump_slack_m"
-        )
-        self._yaw_jump_slack_rad = math.radians(
-            _positive_number(self._cfg.get("yaw_jump_slack_deg", DEFAULT_YAW_JUMP_SLACK_DEG), "yaw_jump_slack_deg")
-        )
-        self._jump_speed_factor = _positive_number(
-            self._cfg.get("jump_speed_factor", DEFAULT_JUMP_SPEED_FACTOR), "jump_speed_factor"
-        )
+        self._pos_jump_slack_m = DEFAULT_POS_JUMP_SLACK_M
+        self._yaw_jump_slack_rad = math.radians(DEFAULT_YAW_JUMP_SLACK_DEG)
+        self._jump_speed_factor = DEFAULT_JUMP_SPEED_FACTOR
 
         self._stall_timeout_s = _positive_number(
             self._cfg.get("stall_timeout_s", DEFAULT_STALL_TIMEOUT_S), "stall_timeout_s"
         )
-        self._stall_min_timeout_s = min(
-            self._stall_timeout_s,
-            _positive_number(
-                self._cfg.get("stall_min_timeout_s", DEFAULT_STALL_MIN_TIMEOUT_S),
-                "stall_min_timeout_s",
-            ),
-        )
+        self._stall_min_timeout_s = min(self._stall_timeout_s, DEFAULT_STALL_MIN_TIMEOUT_S)
         self._max_stall_travel_m = _positive_number(
             self._cfg.get("max_stall_travel_m", DEFAULT_MAX_STALL_TRAVEL_M),
             "max_stall_travel_m",
         )
-        self._max_stall_yaw_rad = math.radians(
-            _positive_number(
-                self._cfg.get("max_stall_yaw_deg", DEFAULT_MAX_STALL_YAW_DEG),
-                "max_stall_yaw_deg",
-            )
-        )
-        self._stall_pos_eps_m = _positive_number(
-            self._cfg.get("stall_pos_eps_m", DEFAULT_STALL_POS_EPS_M), "stall_pos_eps_m"
-        )
-        self._stall_yaw_eps_rad = math.radians(
-            _positive_number(self._cfg.get("stall_yaw_eps_deg", DEFAULT_STALL_YAW_EPS_DEG), "stall_yaw_eps_deg")
-        )
+        self._max_stall_yaw_rad = math.radians(DEFAULT_MAX_STALL_YAW_DEG)
+        self._stall_pos_eps_m = DEFAULT_STALL_POS_EPS_M
+        self._stall_yaw_eps_rad = math.radians(DEFAULT_STALL_YAW_EPS_DEG)
 
-        self._settle_window_s = _positive_number(
-            self._cfg.get("settle_window_s", DEFAULT_SETTLE_WINDOW_S), "settle_window_s"
-        )
-        self._settle_timeout_s = _positive_number(
-            self._cfg.get("settle_timeout_s", DEFAULT_SETTLE_TIMEOUT_S), "settle_timeout_s"
-        )
-        self._settle_pos_m = _positive_number(self._cfg.get("settle_pos_m", DEFAULT_SETTLE_POS_M), "settle_pos_m")
-        self._settle_yaw_rad = math.radians(
-            _positive_number(self._cfg.get("settle_yaw_deg", DEFAULT_SETTLE_YAW_DEG), "settle_yaw_deg")
-        )
-        self._settle_linear_mps = _positive_number(
-            self._cfg.get("settle_linear_mps", DEFAULT_SETTLE_LINEAR_MPS), "settle_linear_mps"
-        )
-        self._settle_angular_rad_s = math.radians(
-            _positive_number(self._cfg.get("settle_angular_deg_s", DEFAULT_SETTLE_ANGULAR_DEG_S), "settle_angular_deg_s")
-        )
-
-        raw_corrections = self._cfg.get("max_corrections", DEFAULT_MAX_CORRECTIONS)
-        if isinstance(raw_corrections, bool) or not isinstance(raw_corrections, int) or raw_corrections < 0:
-            raise ValueError("max_corrections must be a non-negative integer")
-        self._max_corrections = raw_corrections
+        self._settle_window_s = DEFAULT_SETTLE_WINDOW_S
+        self._settle_timeout_s = DEFAULT_SETTLE_TIMEOUT_S
+        self._settle_pos_m = DEFAULT_SETTLE_POS_M
+        self._settle_yaw_rad = math.radians(DEFAULT_SETTLE_YAW_DEG)
+        self._settle_linear_mps = DEFAULT_SETTLE_LINEAR_MPS
+        self._settle_angular_rad_s = math.radians(DEFAULT_SETTLE_ANGULAR_DEG_S)
+        self._max_corrections = DEFAULT_MAX_CORRECTIONS
 
         raw_stop_reps = self._cfg.get("stop_repetitions", drive_cfg.get("stop_repetitions", DEFAULT_STOP_REPETITIONS))
         if isinstance(raw_stop_reps, bool) or not isinstance(raw_stop_reps, int) or raw_stop_reps < 1:
@@ -457,7 +398,7 @@ class LocoRelativeMovePlugin:
         )
         self._completion_timeout_s = max(
             int(math.ceil(self._max_motion_timeout_s + self._stop_match_timeout_s + self._stop_publish_duration_s + 15)),
-            int(self._cfg.get("completion_timeout_s", DEFAULT_COMPLETION_TIMEOUT_S)),
+            DEFAULT_COMPLETION_TIMEOUT_S,
         )
         self._response_barrier_s = _non_negative_number(
             self._cfg.get("response_barrier_s", DEFAULT_RESPONSE_BARRIER_S), "response_barrier_s"
@@ -470,6 +411,15 @@ class LocoRelativeMovePlugin:
         self._notify = notify
         self._clock = clock
         self._sleep = sleep
+        if wait is not None:
+            self._wait = wait
+        elif sleep is time.sleep:
+            self._wait = lambda cancel, seconds: cancel.wait(seconds)
+        else:
+            def _sleep_wait(cancel: threading.Event, seconds: float) -> bool:
+                sleep(seconds)
+                return cancel.is_set()
+            self._wait = _sleep_wait
 
         self._state_lock = threading.RLock()
         self._stop_lock = threading.Lock()
@@ -585,11 +535,16 @@ class LocoRelativeMovePlugin:
             raise ValueError(f"unsupported loco_relative_move action: {action}")
         return self._start_move(args)
 
-    def _make_tracker(self) -> OdomTracker:
+    def _make_tracker(
+        self,
+        *,
+        max_linear_mps: float | None = None,
+        max_angular_rad_s: float | None = None,
+    ) -> OdomTracker:
         return OdomTracker(
             max_age_s=self._max_odom_age_s,
-            max_linear_mps=self._hard_linear_mps,
-            max_angular_rad_s=self._hard_angular_rad_s,
+            max_linear_mps=self._hard_linear_mps if max_linear_mps is None else max_linear_mps,
+            max_angular_rad_s=self._hard_angular_rad_s if max_angular_rad_s is None else max_angular_rad_s,
             pos_jump_slack_m=self._pos_jump_slack_m,
             yaw_jump_slack_rad=self._yaw_jump_slack_rad,
             jump_speed_factor=self._jump_speed_factor,
@@ -712,7 +667,10 @@ class LocoRelativeMovePlugin:
             self.device.base_check_available(self.NAME, ignore_servo=True)
             topic, cmd_topics = self.device.relative_move_prepare()
 
-            tracker = self._make_tracker()
+            tracker = self._make_tracker(
+                max_linear_mps=max_linear_mps,
+                max_angular_rad_s=max_angular_rad_s,
+            )
             try:
                 initial_pose = tracker.read(self.device.odom_snapshot(), self._clock())
             except MotionAbort as exc:
@@ -802,12 +760,19 @@ class LocoRelativeMovePlugin:
                         "action_id": action_id,
                         "last_result": last,
                     }
+                # If the worker already reached its terminal state right as stop raced it,
+                # surface that actual terminal outcome so this reply matches ACP completion.
+                terminal_status = last.get("status") if last and last.get("action_id") == action_id else None
+                terminal_reason = (
+                    last.get("reason", reason) if last and last.get("action_id") == action_id else reason
+                )
                 return {
                     "state": "idle",
-                    "stopped": True,
+                    "stopped": terminal_status != "completed",
                     "stop_confirmed": True,
-                    "reason": reason,
+                    "reason": terminal_reason,
                     "action_id": action_id,
+                    **({"terminal_status": terminal_status} if terminal_status is not None else {}),
                 }
 
             if stop_unconfirmed:
@@ -836,12 +801,7 @@ class LocoRelativeMovePlugin:
             return True
         if seconds <= 0.0:
             return cancel.is_set()
-        # Production wakes immediately via Event.wait; unit tests inject a virtual-clock
-        # sleep callable so simulated time advances deterministically instead of sleeping real wall time.
-        if self._sleep is time.sleep:
-            return cancel.wait(seconds)
-        self._sleep(seconds)
-        return cancel.is_set()
+        return bool(self._wait(cancel, seconds))
 
     def _publish_bounded(self, vx: float, vy: float, wz: float) -> None:
         vx = max(-self._hard_linear_mps, min(self._hard_linear_mps, vx))
@@ -855,7 +815,13 @@ class LocoRelativeMovePlugin:
             raise MotionAbort("subscriber_lost", "base command subscriber disappeared during motion")
 
     def _confirm_zero_stop(self) -> tuple[bool, int, str | None]:
-        """Publish zero velocity until matched repetitions and hold duration succeed."""
+        """Synchronously confirm zero-velocity stop before releasing chassis ownership.
+
+        Intentionally separate from PantherDevice._drive_stop_worker (which runs an
+        async background retry thread for base_drive): loco_relative_move must hold
+        zero velocity for stop_publish_duration_s synchronously inside _run_worker's
+        finally block and latch _stop_unconfirmed if no matched subscriber receives it.
+        """
         period = 1.0 / self._publish_rate_hz
         match_deadline = self._clock() + self._stop_match_timeout_s
         consecutive = 0

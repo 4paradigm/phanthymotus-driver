@@ -1216,8 +1216,8 @@ class PantherDevice:
         self._verify_base_cmd_vel_timeout("loco_relative_move")
         return self._select_drive_topic()
 
-    def relative_move_publish(self, vx: float, vy: float, wz: float) -> bool:
-        """Publish one body-frame Twist on the existing matched Panther base command route."""
+    def _publish_base_twist(self, vx: float, vy: float, wz: float) -> bool:
+        """Shared robot-domain Twist guard & publish path for base_servo and loco_relative_move."""
         moving = any((vx, vy, wz))
         if moving:
             self._ensure_motion_ready()
@@ -1236,6 +1236,10 @@ class PantherDevice:
                 self._drive_pub.publish(msg)
             return matched
 
+    def relative_move_publish(self, vx: float, vy: float, wz: float) -> bool:
+        """Publish one body-frame Twist on the existing matched Panther base command route."""
+        return self._publish_base_twist(vx, vy, wz)
+
     def servo_prepare(self, dry_run=False):
         if not dry_run:
             self._ensure_motion_ready()
@@ -1245,21 +1249,7 @@ class PantherDevice:
 
     def servo_publish(self, values):
         """All stream output stays on the robot domain and uses the existing route."""
-        moving = any(values)
-        if moving:
-            self._ensure_motion_ready()
-            states, received = self._get("controllers")
-            if not fresh(received, 3.) or not states or states.get("movebase3_drive_controller") != "active":
-                raise RuntimeError("base controller state is stale or inactive")
-        with self._drive_lock:
-            matched = self._drive_publisher_matched(self._drive_pub)
-            if moving and (not matched or self._closed):
-                raise RuntimeError("base command subscriber disappeared or device is closing")
-            if self._drive_pub is not None:
-                msg = self._twist_type()
-                msg.linear.x, msg.linear.y, msg.angular.z = values[0], values[1], values[5]
-                self._drive_pub.publish(msg)
-            return matched
+        return self._publish_base_twist(values[0], values[1], values[5])
 
     def drive(self, args: dict) -> dict:
         if args.get("action", "move") == "move":

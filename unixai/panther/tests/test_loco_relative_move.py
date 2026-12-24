@@ -623,6 +623,22 @@ class SafetyAndOdomFaultTest(unittest.TestCase):
             tracker.read(snap_jump, 10.65)
         self.assertEqual(ctx.exception.reason, "odom_jump")
 
+        # Slow tier (0.15 m/s) uses a tighter jump bound than fast (0.50 m/s):
+        # at 10 Hz (dt=0.1 s), 10 cm exceeds slow's 0.0725 m limit.
+        slow_tracker = OdomTracker(max_age_s=1.0, max_linear_mps=0.15, pos_jump_slack_m=0.05)
+        slow_tracker.read(snap0, 10.0)
+        with self.assertRaises(MotionAbort) as ctx_slow:
+            slow_tracker.read(
+                {
+                    "received": 10.1,
+                    "segment": "s1",
+                    "stamp_ns": 1_100_000_000,
+                    "pose": {"position": [0.10, 0.0, 0.0], "quaternion": yaw_to_quat(0.0)},
+                },
+                10.1,
+            )
+        self.assertEqual(ctx_slow.exception.reason, "odom_jump")
+
 
 class ArbitrationCancelAndAcpTest(unittest.TestCase):
     def test_bidirectional_arbitration_blocks_peers_while_running_and_handles_cancel(self):
@@ -878,10 +894,13 @@ class ArbitrationCancelAndAcpTest(unittest.TestCase):
         dev._require_controller.assert_called_once_with("movebase3_drive_controller")
         dev._verify_base_cmd_vel_timeout.assert_called_once_with("loco_relative_move")
 
-        # Active fresh controller + matched publisher publishes Twist and returns True.
+        # Active fresh controller + matched publisher publishes Twist and returns True
+        # through the shared _publish_base_twist path for both relative_move and base_servo.
         dev._put("controllers", {"movebase3_drive_controller": "active"})
         self.assertTrue(dev.relative_move_publish(0.2, -0.1, 0.3))
         self.assertEqual(pub.sent[-1], (0.2, -0.1, 0.3))
+        self.assertTrue(dev.servo_publish((0.1, -0.2, 0.0, 0.0, 0.0, 0.4)))
+        self.assertEqual(pub.sent[-1], (0.1, -0.2, 0.4))
 
         # Inactive controller blocks non-zero commands.
         dev._put("controllers", {"movebase3_drive_controller": "inactive"})
