@@ -2,9 +2,10 @@
 import fcntl
 import os
 import re
+import struct
 import subprocess
+import termios
 import threading
-import time
 from contextlib import suppress
 from pathlib import Path
 
@@ -166,10 +167,8 @@ class PlaybackBuffer:
             self.data.extend(data)
             excess = len(self.data) - self.limit_ms * BYTES_PER_MS
             if excess > 0:
-                if self.live:
-                    del self.data[:excess]  # Stay close to the live edge.
-                else:
-                    del self.data[-excess:]  # Preserve the beginning of a TTS burst.
+                excess += excess % 2  # Drop the oldest complete S16_LE samples, never the tail.
+                del self.data[:excess]
                 self.dropped_bytes += excess
 
     def take(self):
@@ -183,6 +182,14 @@ class PlaybackBuffer:
                         self.skipped_quiet += 1
                         continue
                 return frame
+        return None
+
+
+def _pipe_bytes(pipe):
+    try:
+        data = fcntl.ioctl(pipe.fileno(), termios.FIONREAD, bytes(4))
+        return struct.unpack('i', data)[0]
+    except (AttributeError, OSError, TypeError, ValueError):
         return None
 
 
@@ -243,24 +250,28 @@ class Stream:
                 frame = b''
 
     def _play(self):
-        due = time.monotonic()
+        silence = bytes(FRAME_BYTES)
         while not self.stop.is_set():
             if self.proc.poll() is not None:
                 raise BrokenPipeError('aplay exited; check USB playback device')
             frame = self.buffer.take()
             if frame is None:
-                frame = bytes(FRAME_BYTES)  # Keep the 64 ms playback buffer primed between bursts.
+                unread = _pipe_bytes(self.proc.stdin)
+                if unread is None:
+                    self.stop.wait(0.032)  # No pipe telemetry: pace only the idle filler.
+                elif unread >= 2 * FRAME_BYTES:
+                    self.stop.wait(0.008)
+                    continue
+                frame = silence
             else:
                 self.frames += 1
+            # Let aplay and its 4 KiB pipe pace speech against the hardware clock.
             pos = 0
             while pos < len(frame) and not self.stop.is_set():
                 size = self.proc.stdin.write(frame[pos:])
                 if not size:
                     raise BrokenPipeError('aplay stopped accepting data')
                 pos += size
-            # Keep a monotonic clock but never dump a catch-up burst after a blocked write.
-            due = max(due + len(frame) / (BYTES_PER_MS * 1000), time.monotonic())
-            self.stop.wait(max(0., due - time.monotonic()))
 
     def _run(self):
         try:
@@ -359,6 +370,8 @@ class AudioCard:
                           overruns=s.xruns if s else 0)
         else:
             result.update(playing=running, input_topic=s.topic if s else None)
+            if running:
+                result['topic_in'] = [{'topic': s.topic, 'format': FORMAT}]
             if s:
                 q = s.buffer
                 result.update(live=q.live, queue_ms=len(q.data)/BYTES_PER_MS, queue_limit_ms=q.limit_ms,
@@ -392,6 +405,8 @@ class AudioCard:
             fields = ('device',)
         elif isinstance(action, str) and action in self.actions:
             fields = self.actions[action][0]
+            if action == 'start' and not self.capture:
+                fields = [*fields, 'input_topics', 'input_bindings']
         else:
             raise ValueError('Unexpected audio action')
         if set(args) - {'action', *fields}:
@@ -404,6 +419,8 @@ class AudioCard:
             self._stop()
         elif action == 'config':
             device = args.get('device', self.device)
+            if device is None:
+                device = ''
             device_selector(device)
             if self.stream and self.stream.worker.is_alive() and device != self.device:
                 raise ValueError('Stop audio before changing device')
@@ -412,6 +429,13 @@ class AudioCard:
                 self.device = device
         elif action == 'start':
             topic = args.get('input_topic')
+            if 'input_topics' in args:
+                topics = args['input_topics']
+                if not isinstance(topics, list) or len(topics) != 1:
+                    raise ValueError('Expected exactly one speaker input topic')
+                if topic is not None and topic != topics[0]:
+                    raise ValueError('input_topic and input_topics must agree')
+                topic = topics[0]
             if not self.capture and (not isinstance(topic, str) or len(topic) > 255 or
                     not re.fullmatch(r'/?[A-Za-z_][A-Za-z0-9_]*(/[A-Za-z_][A-Za-z0-9_]*)*', topic)):
                 raise ValueError('A valid input_topic is required')

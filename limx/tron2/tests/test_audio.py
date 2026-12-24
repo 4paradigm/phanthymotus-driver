@@ -3,6 +3,7 @@ import asyncio
 import io
 import json
 import os
+import struct
 import subprocess
 import sys
 import threading
@@ -128,12 +129,13 @@ class AudioTests(unittest.TestCase):
             self.assertEqual(result['config'], dict(device=DEVICE))
             self.assertNotIn('secret', str(result))
             for bad in ('2', 'plughw:2,0', 'default', 'pulse', 'plughw:default', 'P10;id', '--help', '../P10', 'P10\n',
-                        DEVICE + ',foo', 'plughw:P10,$(id)', None, 0, ['P10']):
+                        DEVICE + ',foo', 'plughw:P10,$(id)', False, 0, ['P10']):
                 self.assertEqual(self.call(name, dict(args, device=bad))['state'], 'error', bad)
             with self.assertRaisesRegex(ValueError, 'metadata'):
                 self.call(name, dict(args, _trace_id='invalid\n'))
             self.assertEqual(self.call(name, dict(action='info'))['config']['device'], DEVICE)
-            self.call(name, dict(action='config', device=''))
+            cleared = self.call(name, dict(action='config', device=None))
+            self.assertEqual(cleared['config'], {'device': ''})
         self.run.assert_not_called()
         self.popen.assert_not_called()
 
@@ -189,9 +191,9 @@ class AudioTests(unittest.TestCase):
         q.receive('pcm_16k_16bit_mono', data[574:])
         self.assertEqual(q.dropped_bytes, 0)
         self.assertEqual(b''.join(q.take() for _ in range(93)), data)
-        q.receive(audio.FORMAT, FRAME + bytes(100000))
-        self.assertEqual(len(q.data), 3000 * 32)
-        self.assertEqual(q.take(), FRAME)
+        burst = bytes(100000) + FRAME
+        q.receive(audio.FORMAT, burst)
+        self.assertEqual(q.data, burst[-3000 * 32:])
         self.assertEqual(q.dropped_bytes, 5024)
 
     def test_live_discards_backlog_and_skips_pauses_only_with_audio_waiting(self):
@@ -205,11 +207,25 @@ class AudioTests(unittest.TestCase):
         self.assertEqual(q.take(), bytes(1024))
         self.assertEqual(q.skipped_quiet, 8)
 
+    def test_real_frames_use_backpressure_and_only_idle_silence_polls(self):
+        stream = audio.Stream({}, TOPIC)
+        stream.proc = Process()
+        stream.proc.stdin.fileno = Mock(return_value=19)
+        stream.buffer.receive(audio.FORMAT, FRAME * 3)
+        stream.stop.wait = Mock(side_effect=lambda _: stream.stop.set())
+        # Only after all speech: room for one silence frame, then two frames pending.
+        pending = [struct.pack('i', n) for n in (2046, 2048)]
+        with patch('audio.fcntl.ioctl', side_effect=pending) as ioctl:
+            stream._play()
+        self.assertEqual(stream.proc.stdin.getvalue(), FRAME * 3 + bytes(1024))
+        self.assertEqual(ioctl.call_count, 2)
+        stream.stop.wait.assert_called_once_with(0.008)
+
     def test_speaker_playout_and_stop(self):
         p = self.popen.return_value = Process()
         sent = threading.Event()
         p.stdin = Mock()
-        p.stdin.fileno.return_value = 19
+        p.stdin.fileno.return_value = -1  # No FIONREAD: fall back to paced idle silence.
 
         def write(frame):
             if frame == FRAME:
@@ -217,13 +233,15 @@ class AudioTests(unittest.TestCase):
             return len(frame)
 
         p.stdin.write.side_effect = write
-        args = dict(action='start', input_topic=TOPIC)
+        args = dict(action='start', input_topics=[TOPIC], input_bindings=[{'port': 0}])
         with patch('audio.fcntl.fcntl', side_effect=OSError) as shrink:
             started = self.call('speaker', args)
             shrink.assert_called_once()
         self.assertEqual((started['state'], started['queue_limit_ms']), ('ready', 3000))
         self.assertEqual(self.popen.call_args.args[0], ['aplay', *RAW, '--buffer-time=64000'])
-        self.call('speaker', args)
+        self.assertEqual(self.call('speaker', dict(args, input_topic=TOPIC))['state'], 'ready')
+        info = self.call('speaker', dict(action='info'))
+        self.assertEqual(info['topic_in'], [{'topic': TOPIC, 'format': audio.FORMAT}])
         self.popen.assert_called_once()
         topic, callback = self.bus.subscribe.call_args.args
         self.assertEqual(topic, TOPIC)
@@ -234,6 +252,7 @@ class AudioTests(unittest.TestCase):
         callback('pcm_16k_16bit_mono', FRAME)
         self.assertTrue(sent.wait(2))
         self.assertEqual(self.call('speaker', dict(action='stop'))['state'], 'idle')
+        self.assertNotIn('topic_in', self.speaker.info())
         self.bus.subscribe.return_value.assert_called_once()
         p.stdin.close.assert_called_once()
         self.assertTrue(p.stderr.closed)
@@ -272,6 +291,9 @@ class AudioTests(unittest.TestCase):
     def test_bad_volume_or_missing_input_topic_opens_nothing(self):
         for value in (-1, 101, 10.5, True, None, "55"):
             self.assertEqual(self.call('speaker', dict(action='set_volume', volume=value))['state'], 'error')
+        for topics in ([], [TOPIC, TOPIC], [audio.LIVE_TOPIC], TOPIC):
+            args = dict(action='start', input_topic=TOPIC, input_topics=topics)
+            self.assertEqual(self.call('speaker', args)['state'], 'error', topics)
         for topic in (None, '', '/bad name', '/mic//invalid', 1):
             self.assertEqual(self.call('speaker', dict(action='start', input_topic=topic))['state'], 'error')
         self.popen.assert_not_called()

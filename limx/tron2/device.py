@@ -390,7 +390,7 @@ class Adapter:
     def call(self, name, args):
         allowed = {'action', 'instance_id', '_trace_id'}
         if name in ('ext_mic', 'speaker'):
-            allowed |= {'input_topic', 'volume', 'device'}
+            allowed |= {'input_topic', 'input_topics', 'input_bindings', 'volume', 'device'}
         if name == 'loco_servo_arm':
             allowed |= {'input_topic', 'input_topics', 'dry_run'}
         if name == 'head_visual_follow':
