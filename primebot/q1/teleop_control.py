@@ -57,7 +57,7 @@ from common.teleop_contract import (
     host_clock_id,
     validate_input,
 )
-from common.teleop_input import (
+from teleop_input import (
     admit_frame, check_loopback_profile, consume_operator_hold,
     operator_controls, positive_finite, track_operator_hold, unique_json_pairs,
 )
