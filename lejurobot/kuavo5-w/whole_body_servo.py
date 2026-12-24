@@ -169,6 +169,10 @@ def build_descriptor(
         "joint_names": list(WHOLE_BODY_JOINT_NAMES),
         "units": {"angle": "rad", "time": "s"},
         "base_axes": {"forward": "+x", "left": "+y", "up": "+z"},
+        # Vendor-spec Kuavo 5-W v63 ground plane (base_link at chassis bottom z=0)
+        # and circular chassis support radius (0.37 m, matching base_servo footprint).
+        "floor_z_m": 0.0,
+        "support_radius_m": 0.37,
         "limits": {
             "lower": lower,
             "upper": upper,
@@ -248,7 +252,7 @@ class WholeBodyServo:
         sensors = getattr(self.bundle, "sensors", None)
         if sensors is None:
             return ""
-        getter = getattr(sensors, "runtime_urdf", None) or getattr(sensors, "urdf_xml", None)
+        getter = getattr(sensors, "runtime_urdf", None)
         if callable(getter):
             try:
                 return str(getter() or "")
@@ -284,16 +288,6 @@ class WholeBodyServo:
                 res = jp()
                 if res and len(res[0]) >= DOF:
                     vals = [float(v) for v in res[0][:DOF]]
-                    if all(math.isfinite(v) for v in vals):
-                        return vals
-            except Exception:
-                return None
-        getter = getattr(sensors, "measured_joints", None)
-        if callable(getter):
-            try:
-                q = getter()
-                if q is not None and len(q) >= DOF:
-                    vals = [float(v) for v in q[:DOF]]
                     if all(math.isfinite(v) for v in vals):
                         return vals
             except Exception:
@@ -342,6 +336,10 @@ class WholeBodyServo:
                 raise RuntimeError("measured 20-DoF joint baseline unavailable")
 
         def _publish_initial():
+            # Cancel residual /cmd_head_vel integration before absolute /robot_head_motion_data
+            zero_head = getattr(self.bundle, "zero_head", None)
+            if callable(zero_head):
+                zero_head()
             self._publish_atomic(initial_values)
 
         lease = self.bundle.start_motion(

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 from typing import Callable
 
 log = logging.getLogger(__name__)
@@ -48,6 +49,7 @@ class LatchedUrdfPublisher:
     ):
         self.topic = str(topic or "")
         self._urdf_getter = urdf_getter
+        self._lock = threading.Lock()
         self._publisher = None
         self._published = False
         self._published_hash: str | None = None
@@ -77,20 +79,21 @@ class LatchedUrdfPublisher:
         if not xml:
             return False
         digest = hashlib.sha256(xml.encode("utf-8")).hexdigest()
-        if self._published and self._published_hash == digest:
-            return True
-        try:
-            from std_msgs.msg import String
-            if self._publisher is None:
-                self._publisher = node.create_publisher(String, self.topic, qos_latched())
-            msg = String()
-            msg.data = xml
-            self._publisher.publish(msg)
-            self._published = True
-            self._published_hash = digest
-            self._last_error = None
-            return True
-        except Exception as exc:
-            self._last_error = f"{type(exc).__name__}: {exc}"
-            log.warning("Failed to publish latched URDF on %s: %s", self.topic, self._last_error)
-            return False
+        with self._lock:
+            if self._published and self._published_hash == digest:
+                return True
+            try:
+                from std_msgs.msg import String
+                if self._publisher is None:
+                    self._publisher = node.create_publisher(String, self.topic, qos_latched())
+                msg = String()
+                msg.data = xml
+                self._publisher.publish(msg)
+                self._published = True
+                self._published_hash = digest
+                self._last_error = None
+                return True
+            except Exception as exc:
+                self._last_error = f"{type(exc).__name__}: {exc}"
+                log.warning("Failed to publish latched URDF on %s: %s", self.topic, self._last_error)
+                return False
