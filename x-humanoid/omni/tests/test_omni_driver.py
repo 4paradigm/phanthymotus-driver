@@ -34,6 +34,7 @@ from joints_spec import (
     FSM_LOCO_MODE,
     FSM_PASSIVE,
     FSM_RUN_MODE,
+    FSM_TRANSITIONAL,
     FSM_UNKNOWN,
     OMNI_JOINTS,
     SbusKeyEvent,
@@ -2438,10 +2439,59 @@ def test_cancelled_timed_move_emits_single_acp_notification():
     loco.dispatch("stop_move", {})
     assert len(notified) == 1 and notified[0][0] == aid3 and notified[0][1] == "cancelled"
 
-    # 3) emergency_stop cancels an active timed move -> exactly ONE cancelled callback
+    # 3) emergency_stop cancels an active timed move -> issues SetMotionMode(STOP) BEFORE
+    #    post-stop zero burst / worker join, and emits exactly ONE cancelled callback
     notified.clear()
+    events_order: list[str] = []
+    orig_send_zero = loco._send_zero_burst
+    def _track_zero(*a, **kw):
+        events_order.append("zero_burst")
+        return orig_send_zero(*a, **kw)
+    loco._send_zero_burst = _track_zero  # type: ignore[method-assign]
+    backend.on_set_mode = lambda m, _s: (events_order.append(f"set_mode_{m}"), {"success": True, "error_code": 0})[1]
     r4 = loco.dispatch("move", {"vx": 0.2, "duration": 2.0})
     aid4 = r4["action_id"]
     assert _wait_for(lambda: loco.dispatch("info", {})["moving"] is True, timeout=1.0)
     loco.dispatch("emergency_stop", {})
     assert len(notified) == 1 and notified[0][0] == aid4 and notified[0][1] == "cancelled"
+    assert events_order and events_order[0] == f"set_mode_{SetModeRequest.STOP}"
+
+
+def test_untracked_restart_passive_margin_start_mode_and_posture_staleness():
+    """Verify: (1) untracked restart near LOCOMODE err_actual=0.019 rad stays FSM_TRANSITIONAL
+    (never PASSIVE), (2) WalkMode.START is FSM_TRANSITIONAL, (3) enter_loco uses status_stale_s (0.5 s)
+    for posture staleness rather than a 2 s default."""
+    hub = OmniTelemetryHub(ros2=None)
+    kp_active = {mid: 200.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
+
+    # 1) Restart (tracked is None) with walk_mode=0 and err_actual=0.019 rad (right below LOCOMODE min 0.0203)
+    #    MUST classify FSM_TRANSITIONAL and block enter_fixed_pose!
+    _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=False, seed_cmd_ctrl=False)
+    body, _ = hub.get_body()
+    assert body is not None
+    cmd_near_loco = {mid: val + 0.05 for mid, val in FIXED_POSE_TARGET_BY_MOTOR_ID.items()}
+    for mid, cval in cmd_near_loco.items():
+        body["motors_by_id"][mid]["q"] = cval - 0.019
+    hub.ingest_cmd_ctrl_dict(cmd_near_loco, kp_by_id=kp_active)
+    fsm, src = hub.resolve_fsm_state(max_age_s=0.5)
+    assert fsm == FSM_TRANSITIONAL and src == "cmd_ctrl_active_unknown"
+    backend = FakeMotionBackend()
+    loco = LocoPlugin({"mode_switch_password": "pwd", "status_stale_s": 0.5}, "omni_test", hub, backend)
+    assert "error" in loco.dispatch("enter_fixed_pose", {"password": "pwd"})
+    assert backend.sbus_cmds == []
+
+    # 2) WalkMode.START (6, initializing) maps to FSM_TRANSITIONAL, refusing enter_fixed_pose
+    _seed_hub(hub, walk_mode=WalkMode.START, is_console=False)
+    assert hub.resolve_fsm_state(max_age_s=0.5)[0] == FSM_TRANSITIONAL
+    assert "error" in loco.dispatch("enter_fixed_pose", {"password": "pwd"})
+
+    # 3) enter_loco rejects 0.8 s stale posture (status_stale_s=0.5, NOT 2.0 s)
+    hub2 = OmniTelemetryHub(ros2=None)
+    _seed_hub(hub2, walk_mode=WalkMode.ZERO, is_console=True)
+    # Age /body/status to 0.8 s while keeping /hric/motion/status and /power/status fresh
+    hub2._body_mono = time.monotonic() - 0.8
+    loco2 = LocoPlugin({"status_stale_s": 0.5, "leg_telemetry_stale_s": 1.5}, "omni_test", hub2, FakeMotionBackend())
+    snap2 = loco2.dispatch("get_current_mode", {})
+    assert snap2["tilt_deg"] is None and snap2["posture"] == "unknown"
+    r_stale_imu = loco2.dispatch("enter_loco", {})
+    assert "error" in r_stale_imu and "Fail-Closed" in r_stale_imu["error"]

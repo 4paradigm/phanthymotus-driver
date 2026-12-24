@@ -758,10 +758,8 @@ class OmniTelemetryHub:
             return FSM_LOCO_MODE, "motion_status"
         if wm == WalkMode.RUN:
             return FSM_RUN_MODE, "motion_status"
-        if wm in TRANSITIONAL_MODES or wm in (WalkMode.STC, WalkMode.CTS):
+        if wm in TRANSITIONAL_MODES or wm in (WalkMode.START, WalkMode.STC, WalkMode.CTS):
             return FSM_TRANSITIONAL, "motion_status"
-        if wm == WalkMode.START:
-            return FSM_PASSIVE, "motion_status"
         if wm not in PASSIVE_MODES:
             return f"vendor_mode_{wm}", "motion_status"
 
@@ -808,9 +806,9 @@ class OmniTelemetryHub:
                 #    suspended legs happen to sit at the FixedPose angles.
                 if err_default <= 0.005 and cmd_delta <= 0.005 and has_leg_stiffness:
                     return FSM_FIXED_POSE, "cmd_ctrl_fixed_pose"
-                # 5) Fallback passive mirror check with wider tolerance when untracked/passive.
-                if err_actual is not None and err_actual <= 0.02 and tracked in (None, FSM_PASSIVE):
-                    return FSM_PASSIVE, "cmd_ctrl_passive"
+                # 5) Keep tracked LOCO_MODE / RUN_MODE while cmd_ctrl stays active; untracked
+                #    restarts fall through to FSM_TRANSITIONAL (fail-closed) rather than loosening
+                #    PASSIVE tolerance into the measured LOCOMODE band ([0.0203, 0.0947] rad).
                 if tracked in (FSM_LOCO_MODE, FSM_RUN_MODE):
                     return tracked, "tracked+cmd_ctrl"
                 if kp_vals:

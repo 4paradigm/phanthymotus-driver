@@ -566,7 +566,7 @@ class LocoPlugin:
         motion, motion_age = self._hub.get_motion()
         fresh = motion is not None and motion_age is not None and motion_age <= self._status_stale_s
         estop_active, estop_detail = self._hub.is_estop_active(max_age_s=self._status_stale_s)
-        posture = self._hub.get_posture()
+        posture = self._hub.get_posture(max_age_s=self._status_stale_s)
         walk_mode = int(motion["walk_mode"]) if motion is not None else None
         # Verified in libcommunication.so (CommunicationNav::publishMotionStatus @ 0x13a520):
         #   is_console_control == True  -> NAV_CTRL (AUTO / host console)
@@ -1639,8 +1639,8 @@ class LocoPlugin:
                         "next_action": "按物理遥控器 C 键，或紧急时调用 emergency_stop",
                     }
                 # Poll for REAL telemetry confirmation — NEVER write tracked FSM_PASSIVE before observing it!
-                # resolve_fsm_state() only returns FSM_PASSIVE when corroborated by live /body/cmd_ctrl
-                # (or WalkMode.START), never from uncorroborated in-memory tracked state.
+                # resolve_fsm_state() only returns FSM_PASSIVE when corroborated by live /body/cmd_ctrl,
+                # never from uncorroborated in-memory tracked state.
                 wait_end = time.monotonic() + 0.25
                 while time.monotonic() < wait_end:
                     s = self._snapshot()
@@ -1849,7 +1849,11 @@ class LocoPlugin:
 
         if mode == "emergency_stop":
             # NEVER requires password; unconditional & synchronous.
-            self._cancel_active_move(send_zero=True)
+            # Signal move cancellation non-blocking FIRST, then issue SetMotionMode(STOP)
+            # immediately with ZERO thread-join or zero-burst delay; join & send zero afterwards.
+            with self._move_lock:
+                if self._move_cancel is not None:
+                    self._move_cancel.set()
             resp = self._backend.call_set_motion_mode(SetModeRequest.STOP, swing_arm=False)
             succeeded = bool(isinstance(resp, dict) and resp.get("success") is True)
             if succeeded:
@@ -1857,6 +1861,8 @@ class LocoPlugin:
                     self._hub.set_env_stopped_latched(True)
                 if hasattr(self._hub, "set_tracked_fsm_state"):
                     self._hub.set_tracked_fsm_state(FSM_PASSIVE)
+            self._cancel_active_move(send_zero=True)
+            if succeeded:
                 return {
                     "success": True,
                     "status": "completed",
@@ -1875,7 +1881,7 @@ class LocoPlugin:
             return {
                 "error": (
                     f"emergency_stop 调用失败（/hric/motion/set_motion_mode(STOP) 未成功：{err_detail}），"
-                    "机器人可能仍处于平衡态！驱动已先行发送零速停步，但未能确认进入阻尼急停。"
+                    "机器人可能仍处于平衡态！驱动已取消在途移动并发送零速停步，但未能确认进入阻尼急停。"
                 ),
                 "next_action": "立即按下物理急停按钮或使用遥控器按 C 键，并保持扶机/吊架保护！",
                 "success": False,

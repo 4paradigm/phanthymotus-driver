@@ -139,7 +139,7 @@ LOCO_BALANCED_MODES: frozenset[int] = frozenset({WalkMode.STAND, WalkMode.WALK})
 TRANSITIONAL_MODES: frozenset[int] = frozenset({WalkMode.Z2S, WalkMode.S2W})
 
 # Unbalanced / passive states
-PASSIVE_MODES: frozenset[int] = frozenset({WalkMode.STOP, WalkMode.START})
+PASSIVE_MODES: frozenset[int] = frozenset({WalkMode.STOP})
 
 
 # ── hric_msgs/SetMotionMode.srv walk_mode_request values ─────────────────────
