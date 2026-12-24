@@ -19,7 +19,7 @@ def rigid(r, p):
     return result
 
 
-def grasp_targets(observation, scene, profile, *, extra_retreat_mm=0, only_yaw=None):
+def grasp_targets(observation, scene, profile, *, extra_retreat_mm=0, only_yaw=None, clearance_at=None):
     diameter_mm = scene['diameter_mm']
     if type(diameter_mm) not in (int, float) or not 0 < diameter_mm < 79.4:
         raise ValueError('Object diameter must be between 0 and 79.4 mm')
@@ -57,6 +57,7 @@ def grasp_targets(observation, scene, profile, *, extra_retreat_mm=0, only_yaw=N
         closing = np.cross(down, initial_r[:,0])
     closing /= np.linalg.norm(closing)
     yaw_candidates = (0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180)
+    short_axis = None
     if scene.get('footprint_base_mm'):
         # Fit a rectangle to the outline in the table plane. Close across
         # its short side first, then try the other pair of parallel faces.
@@ -71,8 +72,14 @@ def grasp_targets(observation, scene, profile, *, extra_retreat_mm=0, only_yaw=N
             lengths = np.ptp(footprint @ perpendicular.T,axis=0)
             best = int(np.argmin(widths*lengths))
             short = axes[best] if widths[best] <= lengths[best] else perpendicular[best]
+            # Width differences within opening feedback tolerance are indistinguishable.
+            if abs(widths[best] - lengths[best]) > 1.:
+                short_axis = short
             yaw = math.degrees(math.atan2(down @ np.cross(closing,short), closing @ short))
             yaw_candidates = (yaw, yaw+180, yaw+90, yaw-90)
+            if short_axis is not None:
+                yaw_candidates += tuple(yaw + turn + offset for turn in (0, 180)
+                                        for offset in (-5, 5, -10, 10))
     failures, candidates = [], []
     for yaw in yaw_candidates if only_yaw is None else (only_yaw,):
         goal_r = rotation(down, math.radians(yaw)) @ np.column_stack((np.cross(closing, down), closing, down))
@@ -94,7 +101,11 @@ def grasp_targets(observation, scene, profile, *, extra_retreat_mm=0, only_yaw=N
                 section = local[pad & (abs(z-.00025) <= .00925),1]
                 if not blocked and len(section) >= 2 and section.min() < 0 < section.max():
                     width = float(np.ptp(section)*1000)
-                    if 0 < width <= 79:
+                    pose_ok = True
+                    if clearance_at is not None:
+                        point = centre + shift + horizontal + vertical - goal_r[:,2]*(pad_offset + retreat/1000)
+                        pose_ok = clearance_at(rigid(goal_r, point)) >= 0
+                    if pose_ok and 0 < width <= 79:
                         if not extra_retreat_mm or retreat_adjusted:
                             section_width = width
                             break
@@ -110,17 +121,23 @@ def grasp_targets(observation, scene, profile, *, extra_retreat_mm=0, only_yaw=N
         if extra_retreat_mm and section_width is None:
             continue
         grasp = centre - goal_r[:,2]*retreat/1000
-        grasp_width = diameter_mm
+        required_opening = diameter_mm
+        short_side_rank = 0
         if scene.get('footprint_base_mm'):
-            grasp_axis = goal_r[:,1]
-            tangent = grasp_axis-normal*(grasp_axis @ normal)
-            length = np.linalg.norm(tangent)
-            if length < .5:
-                continue
-            footprint = np.asarray(scene['footprint_base_mm'])
-            grasp_width = float(np.ptp(footprint @ (tangent/length))/length)
-        if section_width is not None:
-            grasp_width = section_width
+            jaw_axis = goal_r[:, 1]
+            # Both fingers must pass the full outline on descent. A narrow
+            # pad section is useful for closure, but cannot certify entry.
+            offsets = (np.asarray(scene['footprint_base_mm']) - centre * 1000) @ jaw_axis
+            outline_width = float(np.ptp(offsets))
+            required_opening = 2 * float(np.max(np.abs(offsets)))
+            if short_axis is not None:
+                short_side_rank = int(abs(jaw_axis @ short_axis) < 2 ** -.5)
+        else:
+            outline_width = diameter_mm
+        if not 0 < required_opening <= 79:
+            failures.append(f'{yaw:.1f}°: required entry opening {required_opening:.1f} mm exceeds limit')
+            continue
+        grasp_width = section_width if section_width is not None else outline_width
         if not 0 < grasp_width <= 79:
             continue
         sdk_grasp = grasp + shift - pad_offset*goal_r[:,2]
@@ -130,7 +147,10 @@ def grasp_targets(observation, scene, profile, *, extra_retreat_mm=0, only_yaw=N
         candidates.append(dict(
             yaw_deg=yaw, observation_id=metadata['observation_id'],
             poses=[rigid(goal_r, point).tolist() for point in ends],
-            grasp_width_mm=grasp_width,
+            grasp_width_mm=grasp_width, required_opening_mm=required_opening,
+            short_side_rank=short_side_rank,
+            short_side_deviation_deg=0. if short_axis is None else math.degrees(
+                math.acos(float(np.clip(abs(goal_r[:,1] @ short_axis), 0., 1.)))),
             placement_reference=(sdk_grasp + vertical).tolist(),
             sdk_to_pad_offset_mm=pad_offset*1000,
         ))

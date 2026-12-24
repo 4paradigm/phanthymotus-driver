@@ -114,8 +114,8 @@ Command parse(const std::string& line) {
     if (result.action == "GRASP") {
       if (!(input >> result.force >> result.inner >> result.outer))
         throw std::invalid_argument("GRASP requires force and inner/outer tolerances");
-      if (!std::isfinite(result.force) || result.force < 30 || result.force > 70)
-        throw std::invalid_argument("Force must be 30 to 70 newtons");
+      if (!std::isfinite(result.force) || result.force < 10 || result.force > 70)
+        throw std::invalid_argument("Force must be 10 to 70 newtons");
       if (!std::isfinite(result.inner) || !std::isfinite(result.outer) ||
           result.inner < 0 || result.outer < 0 || result.inner > 0.08 || result.outer > 0.08)
         throw std::invalid_argument("Grasp tolerances must be 0 to 0.08 metres");
