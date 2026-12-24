@@ -1,0 +1,96 @@
+"""Latched ROS 2 URDF topic publisher for motus.control/1 servo drivers.
+
+Provides a standard, ROS-optional helper so any ``joint_position`` servo driver
+can advertise its verified runtime URDF over a ``TRANSIENT_LOCAL`` ROS 2
+``std_msgs/String`` topic and declare ``urdf_topic`` inside its
+``motus.control/1`` descriptor. Upstream generic processors such as ActuCore
+``spatial_action_sequence`` then fetch the robot model over DDS with zero
+per-robot path configuration.
+
+``rclpy`` and ``std_msgs`` are imported lazily so ``common.control`` remains
+testable on machines without a ROS 2 installation and stays stdlib-only at
+import time.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from typing import Callable
+
+log = logging.getLogger(__name__)
+
+
+def qos_latched():
+    """Standard ROS 2 latched QoS profile for URDF (/robot_description convention)."""
+    from rclpy.qos import (
+        DurabilityPolicy,
+        HistoryPolicy,
+        QoSProfile,
+        ReliabilityPolicy,
+    )
+    return QoSProfile(
+        reliability=ReliabilityPolicy.RELIABLE,
+        history=HistoryPolicy.KEEP_LAST,
+        depth=1,
+        durability=DurabilityPolicy.TRANSIENT_LOCAL,
+    )
+
+
+class LatchedUrdfPublisher:
+    """Publishes a robot's verified runtime URDF XML on a latched ROS 2 ``std_msgs/String`` topic."""
+
+    def __init__(
+        self,
+        topic: str,
+        *,
+        urdf_getter: Callable[[], str | None],
+    ):
+        self.topic = str(topic or "")
+        self._urdf_getter = urdf_getter
+        self._publisher = None
+        self._published = False
+        self._published_hash: str | None = None
+        self._last_error: str | None = None
+
+    @property
+    def published(self) -> bool:
+        return self._published
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    def read_urdf(self) -> str:
+        if self._urdf_getter is None:
+            return ""
+        try:
+            xml = self._urdf_getter()
+        except Exception:
+            return ""
+        return xml if isinstance(xml, str) and xml.strip() else ""
+
+    def ensure_published(self, node) -> bool:
+        if not self.topic or node is None or not hasattr(node, "create_publisher"):
+            return False
+        xml = self.read_urdf()
+        if not xml:
+            return False
+        digest = hashlib.sha256(xml.encode("utf-8")).hexdigest()
+        if self._published and self._published_hash == digest:
+            return True
+        try:
+            from std_msgs.msg import String
+            if self._publisher is None:
+                self._publisher = node.create_publisher(String, self.topic, qos_latched())
+            msg = String()
+            msg.data = xml
+            self._publisher.publish(msg)
+            self._published = True
+            self._published_hash = digest
+            self._last_error = None
+            return True
+        except Exception as exc:
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            log.warning("Failed to publish latched URDF on %s: %s", self.topic, self._last_error)
+            return False

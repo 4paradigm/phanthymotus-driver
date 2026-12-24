@@ -27,6 +27,7 @@ from controlled_spatial import ControlledSpatialPlugin
 from spatial_map import SpatialMap
 from base_servo import BaseServo
 from head_servo import HeadServo
+from whole_body_servo import WholeBodyServo
 from boot_remote import BootRemote
 from chassis_coordinator import ChassisCoordinator
 from upper_velocity_bridge import UpperVelocityBridge
@@ -1273,6 +1274,7 @@ class KuavoBundle:
                                       self.spatial.store, self.spatial.preview_pose_updates)
         self.base_servo = BaseServo(self, ros2_node, (config.get('plugins') or {}).get('base_servo'))
         self.head_servo = HeadServo(self, ros2_node, (config.get('plugins') or {}).get('head_servo'))
+        self.whole_body_servo = WholeBodyServo(self, ros2_node, (config.get('plugins') or {}).get('whole_body_servo'))
         self.boot_remote = BootRemote(self, config.get('host_runtime', {}).get('remote_ready_on_first_boot', False))
         self.upper_bridge = UpperVelocityBridge(self)
         self.chassis = ChassisCoordinator(self)
@@ -1293,9 +1295,12 @@ class KuavoBundle:
             if ('head' in plugin_config
                     and (plugin_config['head'] or {}).get('enabled', True)):
                 plugin_config.setdefault('head_servo', {'enabled': True})
+            if ('arm' in plugin_config
+                    and (plugin_config['arm'] or {}).get('enabled', True)):
+                plugin_config.setdefault('whole_body_servo', {'enabled': True})
             self._enabled = {name for name, cfg in plugin_config.items() if cfg.get('enabled', True)}
         else:
-            self._enabled = {"base_drive", "base_servo", "head_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "speaker", "ext_mic",
+            self._enabled = {"base_drive", "base_servo", "head_servo", "whole_body_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "speaker", "ext_mic",
                              *SENSOR_CARDS, *PERIPHERAL_CARDS}
         aliases = {'loco': 'base_drive', 'camera_rgb': 'camera_left', 'camera_rgb_right': 'camera_right'}
         if self._teleop_loaded:
@@ -1824,6 +1829,7 @@ class KuavoBundle:
             self.boot_remote.cancel('software_pause_requested')
             self.base_servo.mark_paused()
             self.head_servo.mark_paused()
+            self.whole_body_servo.mark_paused()
             self._stop_epoch += 1
             interrupted = self._transition is not None
             unresolved = self._resume_unresolved()
@@ -1919,7 +1925,8 @@ class KuavoBundle:
                 + ([self.speaker.tool()] if 'speaker' in self._enabled else [])
                 + [t for t in self.microphones.tools() if t['name'] in self._enabled]
                 + ([self.base_servo.tool()] if 'base_servo' in self._enabled else [])
-                + ([self.head_servo.tool()] if 'head_servo' in self._enabled else []))
+                + ([self.head_servo.tool()] if 'head_servo' in self._enabled else [])
+                + ([self.whole_body_servo.tool()] if 'whole_body_servo' in self._enabled else []))
 
     def start_background(self):
         self.startup_checks.start()
@@ -1942,7 +1949,7 @@ class KuavoBundle:
             return None
         if self._closing:
             return {"state": "error", "error": "driver is shutting down"}
-        if name in ('base_drive', 'base_servo', 'controlled_spatial', 'arm', 'leg', 'head', 'head_servo') and action not in (
+        if name in ('base_drive', 'base_servo', 'controlled_spatial', 'arm', 'leg', 'head', 'head_servo', 'whole_body_servo') and action not in (
                 'start', 'info', 'get_pose', 'get_height', 'list_maps', 'list_tags', 'tag_place', 'untag_place'):
             # Cancellation is an Event/flag only; lifecycle-only head/arm/leg
             # attachment must not wait behind a motor-control transition lock.
@@ -1957,10 +1964,17 @@ class KuavoBundle:
                 self.head_servo.preempt()
             except Exception as exc:
                 return {'state': 'error', 'error': _safe_log(str(exc))}
+        if name in ('arm', 'leg') and action in ('set', 'zero', 'set_height', 'move_joints', 'preset'):
+            try:
+                self.whole_body_servo.preempt()
+            except Exception as exc:
+                return {'state': 'error', 'error': _safe_log(str(exc))}
         if name == 'base_servo':
             return self.base_servo.dispatch(action, args)
         if name == 'head_servo':
             return self.head_servo.dispatch(action, args)
+        if name == 'whole_body_servo':
+            return self.whole_body_servo.dispatch(action, args)
         if name in ('mic', 'ext_mic'):
             return self.microphones.dispatch(name, action, args)
         if name == 'speaker':
@@ -2023,6 +2037,7 @@ class KuavoBundle:
                 print(f"[shutdown] {_safe_log(result.get('error'))}", flush=True)
         self.base_servo.close()
         self.head_servo.close()
+        self.whole_body_servo.close()
         self.boot_remote.close()
         # Every card's `stop` is its lifecycle marker: a no-op for the plain
         # actuators, real teardown for the ones that own a stream or a thread.

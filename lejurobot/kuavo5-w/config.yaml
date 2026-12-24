@@ -72,6 +72,7 @@ plugins:
   # canvas wiring itself is the opt-in: head_servo never subscribes or
   # publishes until an MCP start supplies a control/head_velocity input_topic.
   head_servo: {enabled: true}
+  whole_body_servo: {enabled: true}
   # New installations expose preview only; live motion requires operator opt-in.
   teleop_control:
     enabled: true
