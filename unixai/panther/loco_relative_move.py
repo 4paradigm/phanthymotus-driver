@@ -57,8 +57,8 @@ DEFAULT_HEADING_HOLD_DEADBAND_DEG = 0.5
 # Jump guard scales by sample interval dt (speed_limit * factor * dt + slack)
 # rather than a fixed per-poll constant, tolerating loop jitter while catching
 # discontinuous /odom resets (cf. unitree/g1/relative_feedback.py).
-DEFAULT_POS_JUMP_SLACK_M = 0.15
-DEFAULT_YAW_JUMP_SLACK_DEG = 12.0
+DEFAULT_POS_JUMP_SLACK_M = 0.05
+DEFAULT_YAW_JUMP_SLACK_DEG = 5.0
 DEFAULT_JUMP_SPEED_FACTOR = 1.5
 
 # Tighter stall window (2.0 s, estimated) to limit blind pushing since this card
@@ -810,6 +810,8 @@ class LocoRelativeMovePlugin:
             return True
         if seconds <= 0.0:
             return cancel.is_set()
+        # Production wakes immediately via Event.wait; unit tests inject a virtual-clock
+        # sleep callable so simulated time advances deterministically instead of sleeping real wall time.
         if self._sleep is time.sleep:
             return cancel.wait(seconds)
         self._sleep(seconds)

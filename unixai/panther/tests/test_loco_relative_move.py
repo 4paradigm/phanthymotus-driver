@@ -577,10 +577,10 @@ class SafetyAndOdomFaultTest(unittest.TestCase):
             quat_to_yaw([0.0, 0.0, 0.0, 0.0])
 
     def test_odom_jump_guard_scales_with_sample_dt(self):
-        # At 0.5 m/s cap (factor 1.5, slack 0.15 m), a 0.30 m displacement over
-        # 0.60 s of loop jitter is physically plausible (limit = 0.60 m), whereas
-        # the same 0.30 m jump over 0.05 s exceeds the 0.1875 m bound.
-        tracker = OdomTracker(max_age_s=1.0, max_linear_mps=0.50, pos_jump_slack_m=0.15)
+        # At 0.5 m/s cap (factor 1.5, default slack 0.05 m), a 0.30 m displacement over
+        # 0.60 s of loop jitter is physically plausible (limit = 0.50 m), whereas
+        # a 0.20 m reset over 0.05 s exceeds the 0.0875 m bound.
+        tracker = OdomTracker(max_age_s=1.0, max_linear_mps=0.50, pos_jump_slack_m=0.05)
         snap0 = {
             "received": 10.0,
             "segment": "s1",
@@ -602,7 +602,7 @@ class SafetyAndOdomFaultTest(unittest.TestCase):
             "received": 10.65,
             "segment": "s1",
             "stamp_ns": 1_650_000_000,
-            "pose": {"position": [0.60, 0.0, 0.0], "quaternion": yaw_to_quat(0.0)},
+            "pose": {"position": [0.50, 0.0, 0.0], "quaternion": yaw_to_quat(0.0)},
         }
         with self.assertRaises(MotionAbort) as ctx:
             tracker.read(snap_jump, 10.65)
@@ -774,6 +774,57 @@ class ArbitrationCancelAndAcpTest(unittest.TestCase):
         snap3 = dev.odom_snapshot()
         self.assertNotEqual(snap3["segment"], seg1)
 
+    def test_close_cancels_midflight_move_and_blocks_new_moves(self):
+        clock = FakeClock()
+        device = SimulatedPantherBase(clock)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def pause_mid_move(count, _cmd):
+            if count == 2:
+                entered.set()
+                release.wait(2.0)
+
+        device.on_command_hook = pause_mid_move
+        plugin, completions, done, _ = make_plugin(device)
+
+        reply = plugin.dispatch("move", {"x": 2.0})
+        plugin.response_sent(reply["action_id"])
+        self.assertTrue(entered.wait(2.0))
+
+        release.set()
+        plugin.close()
+        self.assertTrue(done.wait(2.0))
+        _, status, result, _ = completions[-1]
+        self.assertEqual(status, "cancelled")
+        self.assertEqual(result["reason"], "driver_shutdown")
+        self.assertTrue(result["stop_confirmed"])
+        self.assertFalse(plugin.is_active())
+
+        with self.assertRaisesRegex(RuntimeError, "shutting down"):
+            plugin.dispatch("move", {"x": 0.5})
+
+    def test_unconfirmed_servo_pause_refuses_move_without_starting_worker(self):
+        clock = FakeClock()
+        device = SimulatedPantherBase(clock)
+        plugin, completions, _, _ = make_plugin(device)
+        servo = BaseServoPlugin(device, {})
+        device._base_servo = servo
+        servo._running = True
+        servo._reserved = True
+        servo._stop_confirmed = False
+        device.matched = True  # prepare passes, then servo zero-publish fails to match
+        servo.pause_for_explicit_command = Mock(
+            side_effect=RuntimeError("base_servo stop is unconfirmed; explicit motion refused")
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            plugin.dispatch("move", {"x": 0.5})
+        self.assertIsNone(plugin._active)
+        self.assertFalse(plugin.is_active())
+        self.assertEqual(device.commands, [])
+        self.assertEqual(completions, [])
+
     def test_real_panther_device_relative_move_prepare_and_publish(self):
         class FakeTwist:
             def __init__(self):
@@ -801,12 +852,14 @@ class ArbitrationCancelAndAcpTest(unittest.TestCase):
         dev._drive_pub = pub
         dev._ensure_motion_ready = Mock()
         dev._require_controller = Mock()
+        dev._verify_base_cmd_vel_timeout = Mock()
         dev._select_drive_topic = Mock(return_value=("/cmd_vel", {"/cmd_vel": 1}))
 
-        # relative_move_prepare delegates to readiness, controller, and topic selection.
+        # relative_move_prepare delegates to readiness, controller, cmd_vel_timeout, and topic selection.
         self.assertEqual(dev.relative_move_prepare(), ("/cmd_vel", {"/cmd_vel": 1}))
         dev._ensure_motion_ready.assert_called_once()
         dev._require_controller.assert_called_once_with("movebase3_drive_controller")
+        dev._verify_base_cmd_vel_timeout.assert_called_once_with("loco_relative_move")
 
         # Active fresh controller + matched publisher publishes Twist and returns True.
         dev._put("controllers", {"movebase3_drive_controller": "active"})

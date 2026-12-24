@@ -172,6 +172,7 @@ class PantherDevice:
     _teleop_active = False
     _teleop_grippers_owned = False
     _loco_relative_move = None
+    _odom_latest: dict | None = None
 
     def __init__(self, config: dict, namespace: str, executor):
         import rclpy
@@ -1169,8 +1170,7 @@ class PantherDevice:
     def odom_snapshot(self) -> dict | None:
         """Return the latest domain-0 /odom pose, segment, and twist snapshot."""
         with self._lock:
-            latest = getattr(self, "_odom_latest", None)
-            return dict(latest) if latest is not None else None
+            return dict(self._odom_latest) if self._odom_latest is not None else None
 
     def base_check_available(self, owner, *, ignore_servo: bool = False):
         """Called under _base_gate: a resource label alone is not a motor lock."""
@@ -1183,6 +1183,7 @@ class PantherDevice:
             and self._base_servo._reserved
         ):
             raise RuntimeError("base_servo owns the chassis; confirm its stop first")
+        # getattr keeps unbound-method test doubles (test_base_servo.Device) compatible.
         rel = getattr(self, "_loco_relative_move", None)
         if owner != "loco_relative_move" and rel is not None and rel.is_active():
             raise RuntimeError("loco_relative_move owns the chassis; stop it and confirm zero velocity first")
@@ -1191,10 +1192,28 @@ class PantherDevice:
         if self._drive_stop_request is not None or (owner != "base_drive" and self._drive_action_id is not None):
             raise RuntimeError("base_drive motion or its zero-output stop is still active")
 
+    def _verify_base_cmd_vel_timeout(self, card: str) -> None:
+        """Verify movebase3_drive_controller cmd_vel_timeout is in (0, 0.5] s."""
+        from rcl_interfaces.srv import GetParameters
+        client = self._node.create_client(GetParameters, "/movebase3_drive_controller/get_parameters")
+        try:
+            if not client.wait_for_service(timeout_sec=2):
+                raise RuntimeError("cannot verify the base controller command timeout")
+            request = GetParameters.Request()
+            request.names = ["cmd_vel_timeout"]
+            result = self._wait_future(client.call_async(request), 3.)
+            value = result.values[0]
+            timeout = value.double_value if value.type == 3 else value.integer_value if value.type == 2 else None
+            if timeout is None or not math.isfinite(timeout) or not 0 < timeout <= .5:
+                raise RuntimeError(f"{card} requires controller cmd_vel_timeout in (0, 0.5] seconds")
+        finally:
+            self._node.destroy_client(client)
+
     def relative_move_prepare(self) -> tuple[str, dict[str, int]]:
-        """Verify base motion readiness, active drive controller, and matched /cmd_vel topic."""
+        """Verify base motion readiness, active controller, cmd_vel_timeout, and matched /cmd_vel topic."""
         self._ensure_motion_ready()
         self._require_controller("movebase3_drive_controller")
+        self._verify_base_cmd_vel_timeout("loco_relative_move")
         return self._select_drive_topic()
 
     def relative_move_publish(self, vx: float, vy: float, wz: float) -> bool:
@@ -1221,20 +1240,7 @@ class PantherDevice:
         if not dry_run:
             self._ensure_motion_ready()
             self._require_controller("movebase3_drive_controller")
-            from rcl_interfaces.srv import GetParameters
-            client = self._node.create_client(GetParameters, "/movebase3_drive_controller/get_parameters")
-            try:
-                if not client.wait_for_service(timeout_sec=2):
-                    raise RuntimeError("cannot verify the base controller command timeout")
-                request = GetParameters.Request()
-                request.names = ["cmd_vel_timeout"]
-                result = self._wait_future(client.call_async(request), 3.)
-                value = result.values[0]
-                timeout = value.double_value if value.type == 3 else value.integer_value if value.type == 2 else None
-                if timeout is None or not math.isfinite(timeout) or not 0 < timeout <= .5:
-                    raise RuntimeError("base_servo requires controller cmd_vel_timeout in (0, 0.5] seconds")
-            finally:
-                self._node.destroy_client(client)
+            self._verify_base_cmd_vel_timeout("base_servo")
             self._select_drive_topic()
 
     def servo_publish(self, values):
