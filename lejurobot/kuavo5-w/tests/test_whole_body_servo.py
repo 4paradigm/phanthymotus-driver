@@ -46,6 +46,7 @@ class _FakeState:
     def __init__(self):
         self.motion_enabled = True
         self.motion_blocked = False
+        self.motion_send_uncertain = False
         self.mode = 3
 
     def require_motion_enabled(self):
@@ -83,9 +84,10 @@ class _FakeTracker:
 
 
 class _FakeSensors:
-    def __init__(self, verified=True, has_baseline=True):
+    def __init__(self, verified=True, has_baseline=True, stale_age_s=0.0):
         self.verified = verified
         self.has_baseline = has_baseline
+        self.stale_age_s = stale_age_s
         self._q = [0.0] * DOF
 
     def joint_bounds(self, group):
@@ -100,10 +102,15 @@ class _FakeSensors:
     def joint_positions(self):
         if not self.has_baseline:
             raise RuntimeError("stale joint feedback")
-        return list(self._q), time.monotonic(), 0
+        return list(self._q), time.monotonic() - self.stale_age_s, 0
 
     def runtime_urdf(self):
-        return "<robot name='kuavo5w'><link name='base_link'/></robot>"
+        return (
+            "<robot name='kuavo5w'><link name='base_link'/>"
+            "<joint name='zhead_1_joint' type='revolute'><limit lower='-1.57' upper='1.57'/></joint>"
+            "<joint name='zhead_2_joint' type='revolute'><limit lower='-0.526' upper='0.526'/></joint>"
+            "</robot>"
+        )
 
 
 class _FakeNode:
@@ -121,10 +128,10 @@ class _FakeNode:
 
 
 class _FakeBundle:
-    def __init__(self, verified=True, has_baseline=True, fail_on_publish=False):
+    def __init__(self, verified=True, has_baseline=True, fail_on_publish=False, stale_age_s=0.0):
         self.namespace = "kuavo_test"
         self.ros1 = _FakeRos1(fail_on_publish=fail_on_publish)
-        self.sensors = _FakeSensors(verified=verified, has_baseline=has_baseline)
+        self.sensors = _FakeSensors(verified=verified, has_baseline=has_baseline, stale_age_s=stale_age_s)
         self.state = _FakeState()
         self.tracker = _FakeTracker()
         self._stop_epoch = 0
@@ -139,17 +146,37 @@ class _FakeBundle:
         return aid, cancelled, self.ros1.connection[1], time.monotonic(), {}
 
     def pause(self, reason, status="cancelled", expected=None):
+        # Mirror device.py:1827 guard: pause is a no-op if lease was already released.
+        if expected is not None and not self.tracker.current(*expected):
+            return {"state": "idle"}
         self.pause_calls.append((reason, status, expected))
         self.state.motion_blocked = True
         self.tracker._active.clear()
         return {"state": "paused"}
 
 
-def _make_cmd(vals):
+class _FakeMsg:
+    def __init__(self, payload: dict):
+        import json
+        self.data = json.dumps(payload)
+
+
+def _feed_and_wait(servo: WholeBodyServo, payload: dict, *, want_applied: int = 1, timeout_s: float = 1.0):
+    servo._on_ros_msg(_FakeMsg(payload))
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        info = servo.dispatch("info")
+        if info["applied_count"] >= want_applied or info["paused"]:
+            return info
+        time.sleep(0.01)
+    return servo.dispatch("info")
+
+
+def _make_cmd(vals, seq=1):
     now_ms = int(time.time() * 1000)
     return {
         "schema": "motus.control/1",
-        "seq": 1,
+        "seq": seq,
         "stamp_ms": now_ms,
         "obs_stamp_ms": now_ms,
         "ttl_ms": 200,
@@ -199,12 +226,18 @@ def test_info_omits_fabricated_limits_when_unverified():
     assert res["state"] == "error"
 
 
-def test_start_refuses_without_measured_baseline():
+def test_start_refuses_without_fresh_measured_baseline():
     bundle = _FakeBundle(verified=True, has_baseline=False)
     servo = WholeBodyServo(bundle, node=None)
     res = servo.dispatch("start", {"input_topic": "/actucore/spatial_action_sequence/cmd"})
     assert res["state"] == "error"
     assert "baseline" in res["error"]
+
+    stale_bundle = _FakeBundle(verified=True, has_baseline=True, stale_age_s=2.0)
+    stale_servo = WholeBodyServo(stale_bundle, node=None)
+    res2 = stale_servo.dispatch("start", {"input_topic": "/actucore/spatial_action_sequence/cmd"})
+    assert res2["state"] == "error"
+    assert "baseline" in res2["error"]
 
 
 def test_start_rejects_flying_wires_and_second_start_on_different_topic(monkeypatch):
@@ -260,10 +293,11 @@ def test_atomic_dispatch_splits_leg_arm_head_and_acquires_tracker_leases():
         st = servo.dispatch("start", {"input_topic": "/actucore/spatial_action_sequence/cmd"})
         assert st["state"] == "running"
         vals = [0.005] * TORSO_DOF + [0.01] * ARM_DOF + [0.004] * HEAD_DOF
-        outcome = servo.submit_command(_make_cmd(vals))
-        assert outcome is not None and outcome.verdict.name == "APPLIED"
+        info = _feed_and_wait(servo, _make_cmd(vals), want_applied=1)
+        assert info["applied_count"] >= 1
+        assert info["last_outcome"]["verdict"] == "applied"
         assert set(bundle.tracker._active.keys()) == {"arms", "lower_body", "head"}
-        assert len(bundle.ros1.published) == 3
+        assert len(bundle.ros1.published) >= 3
         t0, _, p0 = bundle.ros1.published[0]
         t1, _, p1 = bundle.ros1.published[1]
         t2, _, p2 = bundle.ros1.published[2]
@@ -273,21 +307,22 @@ def test_atomic_dispatch_splits_leg_arm_head_and_acquires_tracker_leases():
         assert abs(p0["position"][0] - math.degrees(0.005)) < 1e-4
         assert abs(p1["position"][0] - math.degrees(0.01)) < 1e-4
         assert abs(p2["joint_data"][0] - math.degrees(0.004)) < 1e-4
-        info = servo.dispatch("info")
-        assert info["applied_count"] == 1
-        assert info["last_outcome"]["verdict"] == "applied"
     finally:
         servo.close()
 
 
-def test_publish_error_pauses_card_and_reports_error_instead_of_running():
-    bundle = _FakeBundle(verified=True, fail_on_publish=True)
+def test_publish_error_pauses_bundle_while_lease_is_current():
+    bundle = _FakeBundle(verified=True)
     servo = WholeBodyServo(bundle, node=None)
     try:
         assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "running"
-        # Feed a command via the background worker queue
-        with servo._lock:
-            servo._pending_cmd = _make_cmd([0.001] * DOF)
+        # First command succeeds and acquires leases
+        info = _feed_and_wait(servo, _make_cmd([0.001] * DOF, seq=1), want_applied=1)
+        assert info["applied_count"] >= 1
+        assert "arms" in bundle.tracker._active
+        # Now disconnect rosbridge on next command: bundle.pause(expected=...) must fire BEFORE release
+        bundle.ros1.fail_on_publish = True
+        servo._on_ros_msg(_FakeMsg(_make_cmd([0.002] * DOF, seq=2)))
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline:
             info = servo.dispatch("info")
@@ -298,21 +333,35 @@ def test_publish_error_pauses_card_and_reports_error_instead_of_running():
         assert info["paused"] is True
         assert info["running"] is False
         assert "disconnected" in info.get("error", "")
+        assert bundle.state.motion_blocked is True
+        assert len(bundle.pause_calls) == 1
+        assert bundle.pause_calls[0][0] == "whole_body_servo_failure"
+        assert bundle.tracker._active == {}
     finally:
         servo.close()
 
 
-def test_preempt_pauses_releases_leases_and_holds_measured_pose():
+def test_preempt_and_pause_hold_measured_pose_and_surface_hold_failure():
     bundle = _FakeBundle(verified=True)
     servo = WholeBodyServo(bundle, node=None)
     try:
         servo.dispatch("start", {"input_topic": "/actucore/spatial_action_sequence/cmd"})
-        servo.submit_command(_make_cmd([0.002] * DOF))
+        _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1)
         bundle.ros1.published.clear()
         servo.preempt()
         info = servo.dispatch("info")
         assert info["paused"] is True
         assert bundle.tracker._active == {}
         assert len(bundle.ros1.published) == 3
+
+        # Resume, acquire leases, then fail hold during stop -> must mark motion_send_uncertain & return error
+        assert servo.dispatch("resume")["state"] == "running"
+        _feed_and_wait(servo, _make_cmd([0.003] * DOF, seq=2), want_applied=3)
+        bundle.ros1.fail_on_publish = True
+        res = servo.dispatch("stop")
+        assert res["state"] == "error"
+        assert res["motion_send_uncertain"] is True
+        assert bundle.state.motion_send_uncertain is True
+        assert bundle.state.motion_blocked is True
     finally:
         servo.close()

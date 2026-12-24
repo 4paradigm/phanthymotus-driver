@@ -39,6 +39,7 @@ import json
 import math
 import threading
 import time
+import xml.etree.ElementTree as ET
 
 from common.control import ControlSink, LatchedUrdfPublisher
 
@@ -58,7 +59,8 @@ ARM_DOF = len(ARM_JOINT_NAMES)      # 14
 HEAD_DOF = len(HEAD_JOINT_NAMES)    # 2
 DOF = len(WHOLE_BODY_JOINT_NAMES)   # 20
 
-# Kuavo 5-W v63 head soft bounds (2-3 deg braking margin inside hardware +/-30 deg yaw / +/-25 deg pitch)
+# Kuavo 5-W v63 head soft bounds (2-3 deg braking margin inside device.HEAD_LIMITS_DEG
+# +/-30 deg yaw / +/-25 deg pitch; intersected with runtime URDF <limit> when live).
 HEAD_BOUNDS_RAD = (
     (math.radians(-28.0), math.radians(28.0)),
     (math.radians(-22.0), math.radians(22.0)),
@@ -68,14 +70,13 @@ DEFAULT_HEAD_MAX_SPEED_RAD_S = 0.45
 CARD_CONTROL_MODE = 3
 DEFAULT_EXPECTED_HZ = 50.0
 MAX_HZ = 100.0
-# Timing basis (measured on Kuavo 5-W #026 over local rosbridge):
-# - /sensors_data_raw publishes at >=100 Hz (<50 ms local bridge latency),
-#   unlike the 500 ms Orbbec D2C depth alignment in head_servo, so 500 ms max
-#   observation age gives >10x headroom while rejecting stale frames quickly.
-# - At 50 Hz (20 ms/tick), 300 ms watchdog & command TTL equals 15 missed ticks
-#   before holding current measured joint positions.
+# Timing basis (measured on Kuavo 5-W #026 over local rosbridge + DDS):
+# - /sensors_data_raw publishes at >=100 Hz; end-to-end sensor -> ActuCore -> DDS
+#   -> driver observation age is <60 ms on #026. 300 ms max observation age matches
+#   WATCHDOG_MS and MAX_COMMAND_TTL_MS (15 ticks at 50 Hz, 5x headroom over measured
+#   latency while bounding stale-target error).
 WATCHDOG_MS = 300
-MAX_OBS_AGE_MS = 500
+MAX_OBS_AGE_MS = 300
 MAX_COMMAND_TTL_MS = 300
 MAX_MSG_BYTES = 16384
 
@@ -128,9 +129,39 @@ def _qos_best_effort():
         return 1
 
 
+def _parse_urdf_head_bounds(urdf_xml: str) -> list[tuple[float, float]] | None:
+    """Intersect vendor head soft bounds with runtime URDF <limit> for zhead_1/2."""
+    if not urdf_xml or not urdf_xml.strip():
+        return None
+    try:
+        root = ET.fromstring(urdf_xml)
+    except Exception:
+        return None
+    out: list[tuple[float, float]] = []
+    for name, (soft_lo, soft_hi) in zip(HEAD_JOINT_NAMES, HEAD_BOUNDS_RAD):
+        joint = root.find(f"joint[@name='{name}']")
+        if joint is None:
+            return None
+        lim = joint.find("limit")
+        if lim is None:
+            return None
+        try:
+            u_lo = float(lim.get("lower"))
+            u_hi = float(lim.get("upper"))
+        except (TypeError, ValueError):
+            return None
+        lo = max(soft_lo, u_lo)
+        hi = min(soft_hi, u_hi)
+        if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+            return None
+        out.append((lo, hi))
+    return out
+
+
 def build_descriptor(
     leg_bounds=None,
     arm_bounds=None,
+    head_bounds=None,
     *,
     expected_hz: float = DEFAULT_EXPECTED_HZ,
     torso_max_speed_rad_s: float = DEFAULT_TORSO_MAX_SPEED_RAD_S,
@@ -145,8 +176,9 @@ def build_descriptor(
     arm_spd = _positive(arm_max_speed_rad_s, "arm_max_speed_rad_s")
     head_spd = _positive(head_max_speed_rad_s, "head_max_speed_rad_s")
 
+    hb = list(head_bounds) if (head_bounds and len(head_bounds) == HEAD_DOF) else list(HEAD_BOUNDS_RAD)
     if leg_bounds and len(leg_bounds) == TORSO_DOF and arm_bounds and len(arm_bounds) == ARM_DOF:
-        combined = list(leg_bounds) + list(arm_bounds) + list(HEAD_BOUNDS_RAD)
+        combined = list(leg_bounds) + list(arm_bounds) + hb
         lower = [float(lo) for lo, _ in combined]
         upper = [float(hi) for _, hi in combined]
     elif dry_run:
@@ -169,7 +201,8 @@ def build_descriptor(
         "joint_names": list(WHOLE_BODY_JOINT_NAMES),
         "units": {"angle": "rad", "time": "s"},
         "base_axes": {"forward": "+x", "left": "+y", "up": "+z"},
-        # Vendor-spec Kuavo 5-W v63 ground plane (base_link at chassis bottom z=0)
+        # Vendor ground-projected base_link convention (see host/body_mount.py:
+        # base_link origin is projected onto the ground plane z=0; wheels at z=0.13035 m)
         # and circular chassis support radius (0.37 m, matching base_servo footprint).
         "floor_z_m": 0.0,
         "support_radius_m": 0.37,
@@ -246,7 +279,6 @@ class WholeBodyServo:
         self._worker: threading.Thread | None = None
         self._stop_ev = threading.Event()
         self._pending_cmd: dict | None = None
-        self._last_applied: list[float] | None = None
         self._last_outcome: dict | None = None
         self._applied_count = 0
         self._error: str | None = None
@@ -254,7 +286,7 @@ class WholeBodyServo:
         self._epoch = getattr(bundle, "_stop_epoch", 0)
         self._leases: dict[str, int] = {}
         self._generation: int | None = None
-        self._bounds_cache: tuple[float, list | None, list | None] = (0.0, None, None)
+        self._bounds_cache: tuple[float, list | None, list | None, list | None] = (0.0, None, None, None)
 
     def _read_runtime_urdf(self) -> str:
         sensors = getattr(self.bundle, "sensors", None)
@@ -268,23 +300,24 @@ class WholeBodyServo:
                 return ""
         return ""
 
-    def _get_verified_bounds(self) -> tuple[list | None, list | None]:
+    def _get_verified_bounds(self) -> tuple[list | None, list | None, list | None]:
         now = time.monotonic()
-        cached_at, leg_b, arm_b = self._bounds_cache
-        if leg_b and arm_b and (now - cached_at) < BOUNDS_CACHE_TTL_S:
-            return leg_b, arm_b
+        cached_at, leg_b, arm_b, head_b = self._bounds_cache
+        if leg_b and arm_b and head_b and (now - cached_at) < BOUNDS_CACHE_TTL_S:
+            return leg_b, arm_b, head_b
         sensors = getattr(self.bundle, "sensors", None)
         if sensors is None or not hasattr(sensors, "joint_bounds"):
-            return None, None
+            return None, None, None
         try:
             lb = sensors.joint_bounds("leg")
             ab = sensors.joint_bounds("arm")
-            if lb and len(lb) == TORSO_DOF and ab and len(ab) == ARM_DOF:
-                self._bounds_cache = (now, list(lb), list(ab))
-                return list(lb), list(ab)
+            hb = _parse_urdf_head_bounds(self._read_runtime_urdf())
+            if lb and len(lb) == TORSO_DOF and ab and len(ab) == ARM_DOF and hb and len(hb) == HEAD_DOF:
+                self._bounds_cache = (now, list(lb), list(ab), list(hb))
+                return list(lb), list(ab), list(hb)
         except Exception:
             pass
-        return None, None
+        return None, None, None
 
     def _measured_q20(self) -> list[float] | None:
         sensors = getattr(self.bundle, "sensors", None)
@@ -294,10 +327,15 @@ class WholeBodyServo:
         if callable(jp):
             try:
                 res = jp()
-                if res and len(res[0]) >= DOF:
-                    vals = [float(v) for v in res[0][:DOF]]
-                    if all(math.isfinite(v) for v in vals):
-                        return vals
+                if not res or len(res[0]) < DOF:
+                    return None
+                if len(res) >= 2 and res[1] is not None:
+                    measured_at = float(res[1])
+                    if not math.isfinite(measured_at) or (time.monotonic() - measured_at) > (MAX_OBS_AGE_MS / 1000.0):
+                        return None
+                vals = [float(v) for v in res[0][:DOF]]
+                if all(math.isfinite(v) for v in vals):
+                    return vals
             except Exception:
                 return None
         return None
@@ -306,7 +344,12 @@ class WholeBodyServo:
         tracker = getattr(self.bundle, "tracker", None)
         if tracker is None:
             return []
-        active = getattr(tracker, "_active", None) or {}
+        lock = getattr(tracker, "lock", None)
+        if lock is not None:
+            with lock:
+                active = dict(getattr(tracker, "_active", None) or {})
+        else:
+            active = dict(getattr(tracker, "_active", None) or {})
         return [ch for ch in _TRACKER_CHANNELS if ch in active]
 
     def _release_leases(self, reason: str = "paused") -> None:
@@ -459,13 +502,15 @@ class WholeBodyServo:
 
     def _info(self) -> dict:
         self._urdf_pub.ensure_published(self.node)
-        leg_b, arm_b = self._get_verified_bounds()
-        limits_verified = bool(leg_b and arm_b)
+        leg_b, arm_b, head_b = self._get_verified_bounds()
+        limits_verified = bool(leg_b and arm_b and head_b)
+        ros1 = getattr(self.bundle, "ros1", None)
+        ros1_connected = bool(getattr(ros1, "connection", (True, 0))[0]) if ros1 is not None else False
         with self._lock:
             out = {
                 "state": "paused" if self._paused else ("running" if self._running else "idle"),
                 "running": self._running and not self._paused,
-                "connected": self._running,
+                "connected": self._running and (self._dry_run or ros1_connected),
                 "paused": self._paused,
                 "dry_run": self._dry_run,
                 "limits_verified": limits_verified,
@@ -481,6 +526,7 @@ class WholeBodyServo:
             out["control_interface"] = build_descriptor(
                 leg_b,
                 arm_b,
+                head_b,
                 expected_hz=self._expected_hz,
                 torso_max_speed_rad_s=self._torso_max_speed,
                 arm_max_speed_rad_s=self._arm_max_speed,
@@ -516,23 +562,24 @@ class WholeBodyServo:
                 except Exception as exc:
                     return {"state": "error", "error": _safe_err(exc)}
 
-        leg_b, arm_b = self._get_verified_bounds()
-        if not (leg_b and arm_b) and not self._dry_run:
+        leg_b, arm_b, head_b = self._get_verified_bounds()
+        if not (leg_b and arm_b and head_b) and not self._dry_run:
             return {
                 "state": "error",
-                "error": "verified leg and arm joint bounds are unavailable (fail-closed)",
+                "error": "verified leg, arm, and URDF head joint bounds are unavailable (fail-closed)",
             }
 
         q0 = self._measured_q20()
         if q0 is None and not self._dry_run:
             return {
                 "state": "error",
-                "error": "measured 20-DoF joint baseline unavailable (fail-closed)",
+                "error": "fresh measured 20-DoF joint baseline unavailable (fail-closed)",
             }
 
         desc = build_descriptor(
             leg_b,
             arm_b,
+            head_b,
             expected_hz=self._expected_hz,
             torso_max_speed_rad_s=self._torso_max_speed,
             arm_max_speed_rad_s=self._arm_max_speed,
@@ -588,9 +635,21 @@ class WholeBodyServo:
             out["message"] = "Input connected and paused; resume after the current motion finishes."
         return out
 
+    def _mark_hold_uncertain(self, err: str) -> None:
+        state = getattr(self.bundle, "state", None)
+        if state is not None:
+            try:
+                state.motion_send_uncertain = True
+                state.motion_blocked = True
+            except Exception:
+                pass
+        with self._lock:
+            self._error = err
+
     def _stop(self) -> dict:
         with self._lock:
             was_live = self._running and not self._paused and bool(self._leases)
+            primary_aid = self._leases.get(_PRIMARY_CHANNEL)
             self._running = False
             self._paused = False
             self._session += 1
@@ -605,25 +664,54 @@ class WholeBodyServo:
             self._pending_cmd = None
         if worker is not None and worker.is_alive():
             worker.join(timeout=2.0)
+        hold_err = None
         if was_live:
-            self._hold()
-        self._release_leases("stopped")
+            hold_err = self._hold()
+            if hold_err:
+                self._mark_hold_uncertain(hold_err)
+                if primary_aid is not None and hasattr(self.bundle, "pause"):
+                    try:
+                        self.bundle.pause(
+                            "whole_body_servo_stop_hold_failed",
+                            status="error",
+                            expected=(_PRIMARY_CHANNEL, primary_aid),
+                        )
+                    except Exception:
+                        pass
+        self._release_leases("error" if hold_err else "stopped")
         if sub is not None and self.node is not None and hasattr(self.node, "destroy_subscription"):
             try:
                 self.node.destroy_subscription(sub)
             except Exception:
                 pass
+        if hold_err:
+            return {"state": "error", "error": hold_err, "motion_send_uncertain": True}
         return {"state": "idle"}
 
     def _pause(self) -> dict:
         with self._lock:
             was_live = self._running and not self._paused and bool(self._leases)
+            primary_aid = self._leases.get(_PRIMARY_CHANNEL)
             self._paused = True
             self._pending_cmd = None
             self._session += 1
+        hold_err = None
         if was_live:
-            self._hold()
-        self._release_leases("paused")
+            hold_err = self._hold()
+            if hold_err:
+                self._mark_hold_uncertain(hold_err)
+                if primary_aid is not None and hasattr(self.bundle, "pause"):
+                    try:
+                        self.bundle.pause(
+                            "whole_body_servo_pause_hold_failed",
+                            status="error",
+                            expected=(_PRIMARY_CHANNEL, primary_aid),
+                        )
+                    except Exception:
+                        pass
+        self._release_leases("error" if hold_err else "paused")
+        if hold_err:
+            return {"state": "error", "error": hold_err, "motion_send_uncertain": True}
         return {"state": "paused"}
 
     def _resume(self) -> dict:
@@ -662,12 +750,15 @@ class WholeBodyServo:
 
     def mark_paused(self) -> None:
         """Called under tracker.lock by bundle.pause(); relies on /enable_control=False."""
-        with self._lock:
-            self._paused = True
-            self._pending_cmd = None
-            self._session += 1
-            self._leases.clear()
-            self._generation = None
+        # Acquire _pub_lock so no in-flight tick can publish after bundle.pause()
+        # sends zero_head() / /enable_control=False. Lock order: tracker.lock -> _pub_lock -> _lock.
+        with self._pub_lock:
+            with self._lock:
+                self._paused = True
+                self._pending_cmd = None
+                self._session += 1
+                self._leases.clear()
+                self._generation = None
 
     def preempt(self) -> None:
         """Called by explicit arm/leg/head commands to hold and release ownership cleanly."""
@@ -675,12 +766,27 @@ class WholeBodyServo:
             if not self._running or self._paused:
                 return
             was_live = bool(self._leases)
+            primary_aid = self._leases.get(_PRIMARY_CHANNEL)
             self._paused = True
             self._pending_cmd = None
             self._session += 1
+        hold_err = None
         if was_live:
-            self._hold()
-        self._release_leases("preempted")
+            hold_err = self._hold()
+            if hold_err:
+                self._mark_hold_uncertain(hold_err)
+                if primary_aid is not None and hasattr(self.bundle, "pause"):
+                    try:
+                        self.bundle.pause(
+                            "whole_body_servo_preempt_hold_failed",
+                            status="error",
+                            expected=(_PRIMARY_CHANNEL, primary_aid),
+                        )
+                    except Exception:
+                        pass
+        self._release_leases("error" if hold_err else "preempted")
+        if hold_err:
+            raise RuntimeError(hold_err)
 
     def close(self) -> None:
         self._stop()
@@ -704,17 +810,6 @@ class WholeBodyServo:
                 and (generation is None or generation == self._sub_generation)
             ):
                 self._pending_cmd = payload
-
-    def submit_command(self, payload: dict):
-        """Synchronous submission helper (also used by unit tests)."""
-        with self._lock:
-            sink = self._sink
-            if not self._running or self._paused or sink is None:
-                return None
-        outcome = sink.submit(payload)
-        with self._lock:
-            self._last_outcome = {"verdict": outcome.verdict.value, "reason": outcome.reason}
-        return outcome
 
     def _loop(self) -> None:
         period = 1.0 / max(10.0, self._expected_hz)
@@ -748,16 +843,30 @@ class WholeBodyServo:
                 with self._lock:
                     if self._sink is sink and not self._paused and self._session == session and self._leases:
                         self._check_live_ownership_locked()
+            except InterruptedError:
+                with self._lock:
+                    if self._session == session:
+                        self._paused = True
+                        self._pending_cmd = None
+                        self._session += 1
+                self._release_leases("preempted")
             except Exception as exc:
                 primary_aid = None
+                had_leases = False
                 with self._lock:
                     if self._session == session:
                         self._error = _safe_err(exc)
                         primary_aid = self._leases.get(_PRIMARY_CHANNEL)
+                        had_leases = bool(self._leases)
                         self._paused = True
                         self._pending_cmd = None
                         self._session += 1
-                self._release_leases("error")
+                if had_leases:
+                    hold_err = self._hold()
+                    if hold_err:
+                        self._mark_hold_uncertain(hold_err)
+                # Pause bundle BEFORE releasing leases so device.py's
+                # tracker.current(*expected) guard recognizes this worker.
                 aid = getattr(exc, "action_id", None) or primary_aid
                 if aid is not None and hasattr(self.bundle, "pause"):
                     try:
@@ -768,6 +877,7 @@ class WholeBodyServo:
                         )
                     except Exception:
                         pass
+                self._release_leases("error")
 
     def _publish_atomic(self, values_rad: list[float]) -> None:
         if len(values_rad) != DOF:
@@ -776,7 +886,6 @@ class WholeBodyServo:
         arm_deg = [math.degrees(float(v)) for v in values_rad[TORSO_DOF : TORSO_DOF + ARM_DOF]]
         head_deg = [math.degrees(float(v)) for v in values_rad[TORSO_DOF + ARM_DOF :]]
         with self._pub_lock:
-            self._last_applied = list(values_rad)
             if self._dry_run:
                 self._applied_count += 1
                 return
@@ -827,15 +936,20 @@ class WholeBodyServo:
             self._check_live_ownership_locked()
         self._publish_atomic(vals)
 
-    def _hold(self) -> None:
+    def _hold(self) -> str | None:
         q = self._measured_q20()
         if q is None:
+            if self._dry_run:
+                return None
+            err = "hold skipped: fresh measured 20-DoF joint feedback unavailable"
             with self._lock:
-                if not self._dry_run:
-                    self._error = "hold skipped: measured 20-DoF joint feedback unavailable"
-            return
+                self._error = err
+            return err
         try:
             self._publish_atomic(q)
+            return None
         except Exception as exc:
+            err = f"hold publish failed: {_safe_err(exc)}"
             with self._lock:
-                self._error = f"hold publish failed: {_safe_err(exc)}"
+                self._error = err
+            return err

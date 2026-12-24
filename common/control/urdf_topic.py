@@ -57,11 +57,13 @@ class LatchedUrdfPublisher:
 
     @property
     def published(self) -> bool:
-        return self._published
+        with self._lock:
+            return self._published
 
     @property
     def last_error(self) -> str | None:
-        return self._last_error
+        with self._lock:
+            return self._last_error
 
     def read_urdf(self) -> str:
         if self._urdf_getter is None:
