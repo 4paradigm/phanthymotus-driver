@@ -1258,7 +1258,7 @@ class U1CardContractTests(unittest.TestCase):
         def fake_trigger(name):
             order.append(("trigger", name))
             if name == "vision_enabled_state":
-                return {"ok": True, "data": {"enabled": False}}
+                return {"success": False, "code": "OK", "data": {"enabled": False}}
             if name == "video_open":
                 return {"ok": True, "data": {"path": "/tmp/robo/ipc/video.stream",
                                              "frame_payload_size": 8388608, "max_frames": 8}}
@@ -1390,6 +1390,21 @@ class U1CardContractTests(unittest.TestCase):
         self.assertEqual(nodes_shutdown._video_users, 0)
         self.assertFalse(nodes_shutdown._video_enabled_vision)
         nodes_shutdown.set_system_enabled.assert_called_once_with("vision_enabled", False)
+
+        # Explicit operator write via system_controls overrides auto-restore.
+        nodes_override = object.__new__(device.U1Nodes)
+        nodes_override._video_users = 1
+        nodes_override._video_stream = {"path": "/tmp/robo/ipc/video.stream"}
+        nodes_override._video_enabled_vision = True
+        nodes_override._video_lock = threading.Lock()
+        nodes_override.trigger_call = mock.Mock(return_value={"ok": True})
+        nodes_override.set_system_enabled = mock.Mock(return_value={"ok": True, "enabled": True})
+        controls = device.SystemControlsPlugin(nodes_override)
+        controls.dispatch("enable", {"control": "visual_behavior"})
+        self.assertFalse(nodes_override._video_enabled_vision)
+        nodes_override.set_system_enabled.reset_mock()
+        nodes_override.close_video()
+        nodes_override.set_system_enabled.assert_not_called()
 
     def test_lifecycle_start_does_not_repeat_robot_initialization(self):
         import device
@@ -1607,7 +1622,7 @@ class U1CardContractTests(unittest.TestCase):
     def test_sdk_v1_playback_only_completes_on_matching_terminal_state(self):
         import device
 
-        plugin = device.AudioPlugin(FakeNodes())
+        plugin = device.AudioPlugin(FakeNodes(), timer_factory=lambda *a, **kw: mock.Mock())
         for terminal, status in (
             ("SUCCEEDED", "completed"), ("FAILED", "error"), ("TIMEOUT", "error"),
             ("CANCELLED", "cancelled"), ("PREEMPTED", "cancelled"),
@@ -1773,7 +1788,7 @@ class U1CardContractTests(unittest.TestCase):
     def test_sdk_v1_state_takes_precedence_over_legacy_phase(self):
         import device
 
-        plugin = device.AudioPlugin(FakeNodes())
+        plugin = device.AudioPlugin(FakeNodes(), timer_factory=lambda *a, **kw: mock.Mock())
         for phase in (None, "result"):
             with self.subTest(phase=phase), mock.patch.object(device, "_acp_notify") as notify:
                 plugin.dispatch("speak", {"text": "hello"})

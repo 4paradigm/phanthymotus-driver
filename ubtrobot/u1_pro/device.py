@@ -956,13 +956,19 @@ class U1Nodes:
         # them back on. Ensure vision is enabled before opening video and track
         # whether this driver turned it on so close_video can restore it.
         state = self.get_system_enabled("vision_enabled_state")
+        # Match set_system_enabled: prefer the authoritative business enabled
+        # field even when a ROS Trigger transport flag is False.
         current = U1Nodes._system_enabled_value(state)
-        if _vendor_request_failed(state) or current is None:
+        if current is None:
             raise RuntimeError("U1 Pro vision_enabled state readback failed")
         if current is True:
             return
         self._video_enabled_vision = True
         self.set_system_enabled("vision_enabled", True)
+
+    def clear_video_vision_restore(self) -> None:
+        with self._video_lock:
+            self._video_enabled_vision = False
 
     def _restore_vision_disabled_for_video(self) -> None:
         if not self._video_enabled_vision:
@@ -2137,6 +2143,8 @@ class SystemControlsPlugin:
             enabled = action == "enable"
             results = {item: self.nodes.set_system_enabled(self.SWITCHES[item][0], enabled)
                        for item in targets}
+            if "visual_behavior" in targets and hasattr(self.nodes, "clear_video_vision_restore"):
+                self.nodes.clear_video_vision_restore()
             return results if control == "all" else results[control]
         return None
 
