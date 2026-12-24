@@ -15,8 +15,6 @@ from q5_acp import notify as _acp_notify
 
 CARD = "vision_capture"
 _FIRST_FRAME_TIMEOUT_S = 5.0
-# At roughly 330 bytes per entry, 20 entries target a ~7 KB tool result.
-_LIST_LIMIT = 20
 
 
 class Plugin:
@@ -87,6 +85,11 @@ class Plugin:
         if active:
             active.pop("cancel_event", None)
             active.pop("thread", None)
+            # ``path`` carries the hidden temp file while recording; report the
+            # published name the caller will actually find instead.
+            final_path = active.pop("final_path", None)
+            if final_path:
+                active["path"] = final_path
         return {"ok": self._camera_ready(), "output_dir": str(self._output_dir),
                 "photos_dir": str(self._output_dir / "photos"),
                 "videos_dir": str(self._output_dir / "videos"), "fps": self._fps,
@@ -99,7 +102,7 @@ class Plugin:
         # mime.  Only channel_reply_path is openable from Agent Core, which
         # mounts the data directory at /work/resource.
         del args
-        return sa.list_all(self._output_dir, limit=_LIST_LIMIT)
+        return sa.list_all(self._output_dir)
 
     def _delete_media(self, args):
         return sa.delete_by_ext(self._output_dir, args.get("name"))
@@ -121,7 +124,14 @@ class Plugin:
         return sa.save_photo(self, self._output_dir)
 
     def take_frame(self):
-        frame, _ = self._frame()
+        # sa.save_photo maps FrameUnavailable to the retryable
+        # CAMERA_UNAVAILABLE code every other card reports; a bare RuntimeError
+        # would surface as CAPTURE_FAILED and hide a missing camera behind a
+        # broken-JPEG story.
+        try:
+            frame, _ = self._frame()
+        except (RuntimeError, TimeoutError) as exc:
+            raise sa.FrameUnavailable(str(exc)) from exc
         timestamp_ms = frame.get("timestamp_ms", 0)
         age = max(0.0, time.time() - timestamp_ms / 1000) if timestamp_ms else None
         return sa.Frame(frame["data"], age)
@@ -185,6 +195,7 @@ class Plugin:
             path = directory / f"video_{stamp}.mp4"
             temporary = directory / f".{path.stem}.{uuid4().hex}.tmp.mp4"
             self._set_recording_value(active, "path", str(temporary))
+            self._set_recording_value(active, "final_path", str(path))
             process = subprocess.Popen([
                 "ffmpeg", "-y", "-loglevel", "error", "-f", "mjpeg", "-r", str(self._fps), "-i", "-",
                 "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(temporary),
@@ -215,12 +226,21 @@ class Plugin:
                 if cancel_event.is_set():
                     return self._cancelled_result()
                 sa.publish_file(temporary, path)
+                # Point the slot at the published file so a stop that takes the
+                # lock after this point removes it too: otherwise the terminal
+                # event says "cancelled" while a complete MP4 stays in videos/.
+                if active is not None and self._active_recording is active:
+                    active["path"] = str(path)
             return {"ok": True, "media_type": "video", "file_path": str(path),
                     "filename": path.name,
                     "channel_reply_path": sa.build_channel_path(path, self._output_dir),
                     "mime": "video/mp4", "size": size,
                     "recorded_duration_s": requested, "frames": frames,
                     "captured_at": datetime.now().isoformat(timespec="seconds")}
+        except FileExistsError as exc:
+            # sa.publish_file refuses to overwrite; give the model the same
+            # actionable code the other cards report instead of RECORD_FAILED.
+            return {"ok": False, "code": "FILE_EXISTS", "message": str(exc)}
         except Exception as exc:
             if cancel_event.is_set():
                 return self._cancelled_result()

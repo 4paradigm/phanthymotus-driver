@@ -39,6 +39,10 @@ from uuid import uuid4
 
 DEFAULT_CHANNEL_ROOT = "/work/resource/vision_capture"
 NAME_RULE = "文件名只能用 1-100 个字母、数字、'_' 或 '-'，不带扩展名"
+# Default cap for list_all.  A robot that has been capturing for weeks would
+# otherwise put its whole archive — path, channel_reply_path, size, mime per
+# file — into one tool result and then into the model's context.
+DEFAULT_LIST_LIMIT = 20
 _STEM = r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}"
 # Per-writer hidden temp prefix; guarantees unique temp names so two captures
 # of the same image_name never share a temp inode (the race the previous
@@ -166,14 +170,13 @@ def list_files(output_dir, directory="photos", suffix=".jpg", mime="image/jpeg")
     return ok("listed", files=[entry for _, entry in entries])
 
 
-def list_all(output_dir, limit=None):
+def list_all(output_dir, limit=DEFAULT_LIST_LIMIT):
     """List photos and videos in a single call (convenience for the card).
 
     *limit* caps the returned entries, newest first, after both directories
-    are merged.  A robot that has been capturing for weeks otherwise puts its
-    whole archive — path, channel_reply_path, size, mime per file — into one
-    tool result and then into the model's context.  ``None`` keeps the
-    historical unbounded behaviour for callers that need it.
+    are merged.  It defaults to ``DEFAULT_LIST_LIMIT`` for every card built on
+    this module, so an old archive never floods the model's context; pass
+    ``None`` explicitly for the unbounded historical behaviour.
     """
     photos = list_files(output_dir, "photos", ".jpg", "image/jpeg")
     videos = list_files(output_dir, "videos", ".mp4", "video/mp4")

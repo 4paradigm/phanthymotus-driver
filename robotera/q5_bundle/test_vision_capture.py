@@ -282,6 +282,41 @@ class MediaManagementTests(unittest.TestCase):
         self.assertEqual(result["code"], "RECORD_FAILED")
         self.assertEqual(list((self.dir / "videos").iterdir()), [])
 
+    def test_published_file_is_what_a_later_stop_removes(self):
+        active = {"action_id": "a", "cancel_event": threading.Event(),
+                  "path": None, "finished": False}
+        self.plugin._active_recording = active
+        notifications = []
+        with patch.object(vision_capture, "_acp_notify",
+                          side_effect=lambda *args: notifications.append(args)), \
+                patch.object(vision_capture.subprocess, "Popen",
+                             side_effect=lambda command, **_: _Process(command, [])):
+            result = self.plugin._record_video(0.05, active["cancel_event"], active)
+            self.assertTrue(result["ok"], result)
+            # The slot must name the published file, not the temp that is gone.
+            self.assertEqual(active["path"], result["file_path"])
+            stopped = self.plugin._stop_recording()
+        self.assertEqual(stopped["state"], "idle")
+        self.assertEqual(notifications[0][1], "cancelled")
+        self.assertFalse(Path(result["file_path"]).exists())
+        self.assertEqual(list((self.dir / "videos").iterdir()), [])
+
+    def test_publish_collision_reports_file_exists(self):
+        with patch.object(vision_capture.sa, "publish_file",
+                          side_effect=FileExistsError("exists")), \
+                patch.object(vision_capture.subprocess, "Popen",
+                             side_effect=lambda command, **_: _Process(command, [])):
+            result = self.plugin._record_video(0.05, threading.Event())
+        self.assertEqual(result["code"], "FILE_EXISTS")
+        self.assertEqual(list((self.dir / "videos").iterdir()), [])
+
+    def test_photo_without_camera_reports_camera_unavailable(self):
+        plugin = vision_capture.Plugin({"output_dir": str(self.dir)}, "", None,
+                                       _Client(None))
+        result = plugin.dispatch("capture_photo", {})
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "CAMERA_UNAVAILABLE")
+
 
 if __name__ == "__main__":
     unittest.main()
