@@ -61,9 +61,13 @@ DEFAULT_POS_JUMP_SLACK_M = 0.05
 DEFAULT_YAW_JUMP_SLACK_DEG = 5.0
 DEFAULT_JUMP_SPEED_FACTOR = 1.5
 
-# Tighter stall window (2.0 s, estimated) to limit blind pushing since this card
-# performs pure-odometry control with no obstacle avoidance or contact sensing.
+# Tighter stall guard (estimated): base cap 2.0 s, further scaled by tier speed
+# via max_stall_travel_m / max_stall_yaw_deg (with a 0.8 s wake-up floor) so
+# blind pushing stays <= ~0.40 m across slow (0.15), normal (0.30), and fast (0.50 m/s).
 DEFAULT_STALL_TIMEOUT_S = 2.0
+DEFAULT_STALL_MIN_TIMEOUT_S = 0.8
+DEFAULT_MAX_STALL_TRAVEL_M = 0.40
+DEFAULT_MAX_STALL_YAW_DEG = 30.0
 DEFAULT_STALL_POS_EPS_M = 0.01
 DEFAULT_STALL_YAW_EPS_DEG = 1.0
 
@@ -391,6 +395,23 @@ class LocoRelativeMovePlugin:
         self._stall_timeout_s = _positive_number(
             self._cfg.get("stall_timeout_s", DEFAULT_STALL_TIMEOUT_S), "stall_timeout_s"
         )
+        self._stall_min_timeout_s = min(
+            self._stall_timeout_s,
+            _positive_number(
+                self._cfg.get("stall_min_timeout_s", DEFAULT_STALL_MIN_TIMEOUT_S),
+                "stall_min_timeout_s",
+            ),
+        )
+        self._max_stall_travel_m = _positive_number(
+            self._cfg.get("max_stall_travel_m", DEFAULT_MAX_STALL_TRAVEL_M),
+            "max_stall_travel_m",
+        )
+        self._max_stall_yaw_rad = math.radians(
+            _positive_number(
+                self._cfg.get("max_stall_yaw_deg", DEFAULT_MAX_STALL_YAW_DEG),
+                "max_stall_yaw_deg",
+            )
+        )
         self._stall_pos_eps_m = _positive_number(
             self._cfg.get("stall_pos_eps_m", DEFAULT_STALL_POS_EPS_M), "stall_pos_eps_m"
         )
@@ -474,8 +495,10 @@ class LocoRelativeMovePlugin:
             "description": (
                 "Closed-loop omnidirectional relative base displacement and yaw control "
                 "using /odom only (no LiDAR obstacle avoidance). Translates in the starting "
-                "body frame (hypot(x, y) <= 5 m), settles, and aligns yaw ([-180, 180] deg) "
-                "within <= 3 cm and <= 2 deg with confirmed zero-velocity stop."
+                f"body frame (hypot(x, y) <= {self._max_distance_m:g} m), settles, and aligns yaw "
+                f"([-{self._max_yaw_deg:g}, {self._max_yaw_deg:g}] deg) within <= "
+                f"{self._pos_tol_m * 100.0:g} cm and <= {self._yaw_tol_deg:g} deg "
+                "with confirmed zero-velocity stop."
             ),
             "inputSchema": {
                 "type": "object",
@@ -591,6 +614,8 @@ class LocoRelativeMovePlugin:
         if check_ready:
             topic, cmd_topics = self.device.relative_move_prepare()
             controllers = self.device.controller_states()
+            if not odom_ok:
+                raise RuntimeError(f"/odom is not ready: {odom_error}")
         else:
             try:
                 controllers = self.device.controller_states()
@@ -604,7 +629,7 @@ class LocoRelativeMovePlugin:
         elif odom_ok:
             state = "ready"
         else:
-            state = "waiting_for_odom" if check_ready else "idle"
+            state = "idle"
 
         payload = {
             "state": state,
@@ -712,22 +737,23 @@ class LocoRelativeMovePlugin:
                 "tracker": tracker,
                 "initial_pose": initial_pose,
             }
+            worker = threading.Thread(
+                target=self._run_worker,
+                args=(job,),
+                daemon=True,
+                name="panther_loco_relative_move",
+            )
+            job["thread"] = worker
             self._completion_gate.open(action_id)
             with self._state_lock:
                 self._active = job
             try:
-                worker = threading.Thread(
-                    target=self._run_worker,
-                    args=(job,),
-                    daemon=True,
-                    name="panther_loco_relative_move",
-                )
-                job["thread"] = worker
                 worker.start()
             except Exception:
                 with self._state_lock:
                     if self._active is job:
                         self._active = None
+                job["motion_stopped"].set()
                 self._completion_gate.close(action_id)
                 raise
 
@@ -761,7 +787,7 @@ class LocoRelativeMovePlugin:
                 wait_s = self._stop_match_timeout_s + self._stop_publish_duration_s + 2.0
                 # Wait only until the worker has confirmed zero-velocity stop and
                 # released chassis ownership, not on the background ACP response barrier.
-                if thread is not None and thread is not threading.current_thread():
+                if thread is not threading.current_thread():
                     active["motion_stopped"].wait(timeout=wait_s)
                 with self._state_lock:
                     still_running = self._active is active
@@ -915,6 +941,14 @@ class LocoRelativeMovePlugin:
             if self._wait_step(cancel, period):
                 raise MotionAbort("cancelled", "move cancelled")
 
+    def _linear_stall_timeout_s(self, max_v: float) -> float:
+        budget_s = self._max_stall_travel_m / max_v if max_v > 0.0 else self._stall_timeout_s
+        return min(self._stall_timeout_s, max(self._stall_min_timeout_s, budget_s))
+
+    def _angular_stall_timeout_s(self, max_w: float) -> float:
+        budget_s = self._max_stall_yaw_rad / max_w if max_w > 0.0 else self._stall_timeout_s
+        return min(self._stall_timeout_s, max(self._stall_min_timeout_s, budget_s))
+
     def _translate_to(
         self,
         tracker: OdomTracker,
@@ -930,6 +964,7 @@ class LocoRelativeMovePlugin:
         pose = tracker.read(self.device.odom_snapshot(), self._clock())
         best_dist = math.hypot(tx - pose.x, ty - pose.y)
         last_progress_at = self._clock()
+        stall_timeout_s = self._linear_stall_timeout_s(max_v)
         prev_v = 0.0
         hold_cap = min(max_w, self._heading_hold_max_rad_s, self._hard_angular_rad_s)
 
@@ -950,7 +985,7 @@ class LocoRelativeMovePlugin:
             if dist <= best_dist - self._stall_pos_eps_m:
                 best_dist = dist
                 last_progress_at = now
-            elif now - last_progress_at >= self._stall_timeout_s:
+            elif now - last_progress_at >= stall_timeout_s:
                 raise MotionAbort(
                     "stalled",
                     f"translation stalled for {now - last_progress_at:.1f}s (remaining={dist:.3f}m)",
@@ -989,6 +1024,7 @@ class LocoRelativeMovePlugin:
         pose = tracker.read(self.device.odom_snapshot(), self._clock())
         best_err = abs(target_yaw - pose.yaw)
         last_progress_at = self._clock()
+        stall_timeout_s = self._angular_stall_timeout_s(max_w)
         prev_w = 0.0
 
         while True:
@@ -1007,7 +1043,7 @@ class LocoRelativeMovePlugin:
             if abs_err <= best_err - self._stall_yaw_eps_rad:
                 best_err = abs_err
                 last_progress_at = now
-            elif now - last_progress_at >= self._stall_timeout_s:
+            elif now - last_progress_at >= stall_timeout_s:
                 raise MotionAbort(
                     "stalled",
                     f"rotation stalled for {now - last_progress_at:.1f}s (remaining={math.degrees(abs_err):.1f}deg)",

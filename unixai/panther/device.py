@@ -1274,7 +1274,7 @@ class PantherDevice:
                         return self._controlled_spatial.stop_nav()
                     rel = getattr(self, "_loco_relative_move", None)
                     if rel is not None and rel.is_active():
-                        return rel.dispatch("stop", {})
+                        return rel.cancel_move("cancelled_by_base_drive")
                 if action == "move":
                     self.base_check_available("base_drive")
             return self._drive_impl(args)

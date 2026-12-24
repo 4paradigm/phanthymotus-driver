@@ -514,6 +514,21 @@ class SafetyAndOdomFaultTest(unittest.TestCase):
         self.assertEqual(result["reason"], "stalled")
         self.assertTrue(result["stop_confirmed"])
 
+    def test_stall_timeout_scales_by_speed_tier_to_bound_blind_push(self):
+        clock = FakeClock()
+        device = SimulatedPantherBase(clock)
+        plugin, _, _, _ = make_plugin(device, {"stall_timeout_s": 2.0, "max_stall_travel_m": 0.40})
+        slow_s = plugin._linear_stall_timeout_s(0.15)
+        normal_s = plugin._linear_stall_timeout_s(0.30)
+        fast_s = plugin._linear_stall_timeout_s(0.50)
+        self.assertAlmostEqual(slow_s, 2.0)
+        self.assertAlmostEqual(normal_s, 0.40 / 0.30, places=3)
+        self.assertAlmostEqual(fast_s, 0.80, places=3)
+        # Worst-case commanded travel across every tier stays <= 0.40 m.
+        self.assertLessEqual(0.15 * slow_s, 0.40 + 1e-6)
+        self.assertLessEqual(0.30 * normal_s, 0.40 + 1e-6)
+        self.assertLessEqual(0.50 * fast_s, 0.40 + 1e-6)
+
     def test_total_timeout_watchdog_aborts(self):
         clock = FakeClock()
         # Move extremely slowly so stall resets occasionally, triggering total timeout instead.
@@ -638,14 +653,16 @@ class ArbitrationCancelAndAcpTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "already running"):
             plugin.dispatch("move", {"x": 0.5})
 
-        # Mid-motion stop via base_drive.stop also cancels cleanly and confirms zero stop.
+        # Mid-motion stop via base_drive.stop cancels cleanly and attributes reason to base_drive.
         release.set()
         stop_reply = device.drive({"action": "stop"})
         self.assertEqual(stop_reply["state"], "idle")
         self.assertTrue(stop_reply["stop_confirmed"])
+        self.assertEqual(stop_reply["reason"], "cancelled_by_base_drive")
         self.assertTrue(done.wait(2.0))
         _, status, result, _ = completions[-1]
         self.assertEqual(status, "cancelled")
+        self.assertEqual(result["reason"], "cancelled_by_base_drive")
         self.assertTrue(result["stop_confirmed"])
         self.assertFalse(plugin.is_active())
 
