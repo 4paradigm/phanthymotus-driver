@@ -577,7 +577,7 @@ class SpeakerCard:
         try:
             stream = Stream(lambda: self._open_output(live), live=live,
                             connect_tcp=not bool(self.pulse_sink),
-                            open_immediately=live and bool(self.pulse_sink))
+                            open_immediately=bool(self.pulse_sink))
         except Exception:
             with self.lock:
                 if self.starting is attempt:

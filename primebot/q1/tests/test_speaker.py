@@ -758,6 +758,20 @@ class SpeakerTest(unittest.TestCase):
             self.assertIsNone(card.stream)
             self.assertEqual(card.ros.executor_core.add_node.call_count, 1)
 
+    def test_paced_pulse_start_connects_before_subscribing(self):
+        modules = {name: Mock() for name in ("audio_msgs.msg", "rclpy.node", "rclpy.qos",
+                                            "rclpy.exceptions", "rclpy.validate_full_topic_name")}
+        with patch.dict(sys.modules, modules):
+            card = SpeakerCard(Mock(), Mock(), {"pulse_sink": "board", "pulse_server": "tcp:board"})
+            self.addCleanup(card.stop)
+            output = Mock(target_buffer_ms=None)
+            with patch.object(card, "_open_output", return_value=output) as open_output:
+                reply = card.dispatch("start", {"input_topic": "/files/audio"})
+            self.assertEqual(reply["state"], "ready")
+            self.assertFalse(reply["live"])
+            self.assertTrue(reply["output_open"])
+            open_output.assert_called_once_with(False)
+
     def test_stop_cancels_pending_start(self):
         modules = {name: Mock() for name in ("audio_msgs.msg", "rclpy.node", "rclpy.qos",
                                             "rclpy.exceptions", "rclpy.validate_full_topic_name")}
