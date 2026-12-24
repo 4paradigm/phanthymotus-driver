@@ -119,6 +119,8 @@ class AdamHeadServoTests(unittest.TestCase):
              mock.patch.object(device, "_HandStatePublisherNode"), \
              mock.patch.object(device, "HAS_ROS2", True):
             bundle = device.AdamDeviceBundle(config, "adam", mock.Mock(), None)
+        # The manifest lists tools discoverable by default. head_servo is
+        # opt-in only. The pointcloud flag controls auto-start, not discovery.
         self.assertCountEqual([card["name"] for card in manifest["cards"]], bundle._tool_map.keys())
         self.assertNotIn("head_servo", bundle._tool_map)
         self.assertIsInstance(bundle._tool_map["loco"], device.RlLocoPlugin)

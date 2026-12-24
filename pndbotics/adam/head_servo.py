@@ -453,6 +453,19 @@ class HeadServoPlugin:
         }
 
     def dispatch(self, action, args):
+        reply = self._dispatch(action, args)
+        # All lifecycle replies use the same snapshot. Sort only after the
+        # writer and PAC locks have been released, without a second poll.
+        stats = (reply or {}).get("pac_stats")
+        if stats is not None and "durations_ms" in stats:
+            durations = stats.pop("durations_ms")
+            stats["last_ms"] = durations[-1] if durations else None
+            ordered = sorted(durations)
+            for p in (95, 99):
+                stats[f"p{p}_ms"] = ordered[math.ceil(len(ordered) * p / 100) - 1] if ordered else None
+        return reply
+
+    def _dispatch(self, action, args):
         if self.arm is None:
             if action == "stop":
                 return {"state": "idle", "reserved": False, "lowcmd_active": False}

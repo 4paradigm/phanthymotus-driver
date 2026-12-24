@@ -981,6 +981,29 @@ class HeadTests(unittest.TestCase):
                 self.assertFalse(self.servo.stop()["reserved"])
         self.pub.Write.assert_not_called()
 
+    def test_pac_percentiles_do_not_hold_writer_or_power_lock(self):
+        reader = Mock(return_value={"actuator_status": True, "rcu_power_enabled": True})
+        self.servo.power = power = device.EStopPlugin({}, "adam", None, None, status_reader=reader)
+        self.start()
+        power.dispatch("info", {})
+        reader.assert_called_once()
+
+        def check_sort(samples):
+            self.assertFalse(self.arm.target_lock.locked())
+            self.assertFalse(power._lock.locked())
+            return sorted(samples)
+
+        check = Mock(side_effect=check_sort)
+        with patch("estop.sorted", check, create=True), patch("head_servo.sorted", check, create=True):
+            for action in ("info", "pause", "resume", "stop"):
+                stats = self.servo.dispatch(action, {})["pac_stats"]
+                self.assertEqual(1, stats["count"])
+                self.assertEqual(0., stats["p95_ms"])
+                self.assertEqual(0., stats["p99_ms"])
+                self.assertNotIn("durations_ms", stats)
+        check.assert_called()
+        reader.assert_called_once()
+
     def test_pac_stats_separate_reader_duration_from_age_at_refresh(self):
         def read():
             self.now += .01

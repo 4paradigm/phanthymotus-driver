@@ -101,7 +101,7 @@ docker buildx build --platform linux/arm64 --load \
 
 ### PAC 轮询实测
 
-直接读取 `head_servo.info`，查询本身不会发起网络轮询。保存启动、持续跟随和停止后的 `pac_stats`。停止后保留本轮统计，下次启动清零。
+直接读取 `head_servo.info`，查询本身不会发起网络轮询。急停卡的 `estop.info` 则会主动轮询。监测期间被采纳的主动查询也会计入 `pac_stats.count`，完整读数会刷新供电缓存。因此不能用计数推断定时器的实际频率。保存启动、持续跟随和停止后的 `pac_stats`。停止后保留本轮统计，下次启动清零。
 
 - `count` 是本轮采纳的轮询结果数，`incomplete` 统计缺少任一供电信号的结果。`last_ms`、`max_ms` 是最近一次和本轮最大耗时，包括两次 HTTP、FSM 查询及缓存更新前的等待。`p95_ms`、`p99_ms` 使用最近 `window` 次结果（最多 256 次，含失败）。
 - `max_refresh_age_ms` 是上一份完整结果从开始读取到被下一份结果替换的最大时长，包括定时器等待。没有这样的刷新时返回空值。另看 `estop_age_ms` 判断当前缓存年龄，尚未返回的慢轮询不会出现在耗时分位数中。

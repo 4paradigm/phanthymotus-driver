@@ -307,11 +307,9 @@ class EStopPlugin:
         data["poll_age_ms"] = (None if started is None or received is None
                                else int((time.monotonic() - started) * 1000))
         if include_stats:
-            # Only info requests need quantiles. Never sort on the writer path.
-            ordered = sorted(durations)
-            stats["last_ms"] = durations[-1] if durations else None
-            for p in (95, 99):
-                stats[f"p{p}_ms"] = ordered[math.ceil(len(ordered) * p / 100) - 1] if ordered else None
+            # Snapshot the same poll as the power fields. The head card may
+            # still hold the writer lock here, so defer sorting to dispatch.
+            stats["durations_ms"] = durations
             data["poll_stats"] = stats
         return data
 
