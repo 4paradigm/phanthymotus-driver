@@ -87,8 +87,7 @@ def test_card_contract(camera_rig, tmp_path):
     options = schema["properties"]["camera"]
     assert options["default"] == "" and options["enum"] == ["", *SOURCES]
     assert [item["title"] for item in options["oneOf"]] == [
-        "Select Camera", "Chest", "Head", "Head Front Fisheye",
-        "Head Rear Left Fisheye", "Head Rear Right Fisheye"]
+        "Select Camera", *[source["label"] for source in SOURCES.values()]]
     assert schema["x-completion"]["actions"] == ["record_video"]
     for action in ("capture_image", "record_video", "start_recording", "stop_recording"):
         assert schema["x-action-params"][action]["required"] == ["camera"]

@@ -146,11 +146,11 @@ class HeliosCamera:
         # convention as the G1/Go2 external cameras (card_mwvl5yh15sat). Any other id is
         # hashed under a separate "id/" level, so the two forms can never collide.
         if not instance:
-            return f"/{self._namespace}/{self.PREFIX}/preview/rgb"
+            return f"/{self._namespace}/camera/preview/rgb"
         if READABLE_INSTANCE.fullmatch(instance):
-            return f"/{self._namespace}/{self.PREFIX}/{instance.replace('-', '_')}/rgb"
+            return f"/{self._namespace}/camera/{instance.replace('-', '_')}/rgb"
         digest = hashlib.sha256(instance.encode()).hexdigest()[:24]
-        return f"/{self._namespace}/{self.PREFIX}/id/h{digest}/rgb"
+        return f"/{self._namespace}/camera/id/h{digest}/rgb"
 
     def _release(self, instance):
         previous = self._active.pop(instance, None)

@@ -13,7 +13,6 @@ import struct
 import subprocess
 import threading
 import time
-
 from pathlib import Path
 
 MAX_JPEG_BYTES = 2 * 1024 * 1024
@@ -22,15 +21,15 @@ MAX_JPEG_BYTES = 2 * 1024 * 1024
 # device-tree channel, so it is stable across reboots even when videoN changes;
 # deploy/service.yml allows exactly these numbers in the container cgroup.
 SOURCES = {
-    "chest_rgb": {"label": "Chest", "device_name": "vi-output, G300 color 9-006f", "dev": "81:26",
+    "chest_rgb": {"label": "胸部 RGB（G300）", "device_name": "vi-output, G300 color 9-006f", "dev": "81:26",
                 "format": "YUY2", "width": 1280, "height": 800, "fps": 30},
-    "head_rgb": {"label": "Head", "device_name": "vi-output, G300 color 9-0067", "dev": "81:38",
+    "head_rgb": {"label": "头部 RGB（G300）", "device_name": "vi-output, G300 color 9-0067", "dev": "81:38",
                 "format": "YUY2", "width": 1280, "height": 800, "fps": 30},
-    "head_front_fisheye": {"label": "Head Front Fisheye", "device_name": "vi-output, shw3h 10-0020", "dev": "81:44",
+    "head_front_fisheye": {"label": "头前鱼眼（SHW3H）", "device_name": "vi-output, shw3h 10-0020", "dev": "81:44",
                 "format": "UYVY", "width": 1920, "height": 1536, "fps": 60},
-    "head_rear_left_fisheye": {"label": "Head Rear Left Fisheye", "device_name": "vi-output, shw3h 10-0021", "dev": "81:46",
+    "head_rear_left_fisheye": {"label": "头后左鱼眼（SHW3H）", "device_name": "vi-output, shw3h 10-0021", "dev": "81:46",
                 "format": "UYVY", "width": 1920, "height": 1536, "fps": 60},
-    "head_rear_right_fisheye": {"label": "Head Rear Right Fisheye", "device_name": "vi-output, shw3h 10-0022", "dev": "81:48",
+    "head_rear_right_fisheye": {"label": "头后右鱼眼（SHW3H）", "device_name": "vi-output, shw3h 10-0022", "dev": "81:48",
                 "format": "UYVY", "width": 1920, "height": 1536, "fps": 60},
 }
 

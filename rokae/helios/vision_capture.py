@@ -1,5 +1,6 @@
 """Save JPEG photos and MP4 video from the Helios native colour cameras."""
 import os
+import math
 from pathlib import Path, PurePosixPath
 import subprocess
 from threading import Event, RLock, Thread, Timer
@@ -17,6 +18,10 @@ CORE_RESOURCE_DIR = PurePosixPath("/work/resource")
 ENCODER_ERROR_BYTES = 1024
 DEFAULT_DURATION_S = 5
 MAX_DURATION_S = 60
+ENCODER_WAIT_S = 8
+ACP_COMPLETION_GRACE_S = 12
+COMPLETION_TIMEOUT_S = (MAX_DURATION_S + math.ceil(STARTUP_TIMEOUT_S) +
+                        ENCODER_WAIT_S + ACP_COMPLETION_GRACE_S)
 LIFECYCLE_ACTIONS = ("start", "stop")
 CAMERA_ACTIONS = ("capture_image", "record_video", "start_recording", "stop_recording")
 
@@ -238,7 +243,7 @@ class _MediaSession:
             watchdog.start()
             _write_frames(job, process.stdin, fps)
             process.stdin.close()
-            if process.wait(timeout=8):
+            if process.wait(timeout=ENCODER_WAIT_S):
                 raise ValueError("Video encoding failed")
         except Exception as exc:
             archive.terminate_process(process)
@@ -376,7 +381,7 @@ class VisionCapture:
         for action in CAMERA_ACTIONS:
             schema["x-action-params"][action]["required"] = ["camera"]
         schema["x-action-params"]["delete"]["required"] = ["name"]
-        schema["x-completion"] = {"actions": ["record_video"], "timeout": 80}
+        schema["x-completion"] = {"actions": ["record_video"], "timeout": COMPLETION_TIMEOUT_S}
         definition = tool(self.TOOL_NAME, "actuator",
                           "Choose one of five Helios upper-body colour cameras in the Camera action field. "
                           "Save JPG photos or MP4 recordings from the selected camera. Completed files "
