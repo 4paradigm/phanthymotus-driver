@@ -245,7 +245,8 @@ The card does not start the `mic` card. With `include_audio` it listens for
 `mic_window_s` (0.4 s) before the take: PCM flowing gives the video an AAC
 track; otherwise the take is silent and the result says why
 (`audio_state` is `mic_not_capturing`, `no_signal`, or `interrupted` when the
-microphone stops part-way). The microphone card stamps each 32 ms chunk with
+microphone stops part-way). `include_audio` in the result says whether the file
+has an audio track; `audio_requested` says whether the caller asked for one. The microphone card stamps each 32 ms chunk with
 its arrival time minus one chunk, an estimate of the chunk's first sample; the
 recorder places chunks on a sample clock anchored to that stamp and pads any
 gap over 250 ms with silence.

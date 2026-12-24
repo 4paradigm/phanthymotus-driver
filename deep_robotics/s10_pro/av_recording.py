@@ -397,16 +397,29 @@ class BridgeInput:
         self.started = True
 
     def stop(self):
-        taps, self._taps = self._taps, []
-        for lane, callback in taps:
+        """Remove the taps and release the camera.
+
+        Raises when a tap or the camera could not be released, and keeps what
+        is still held, so the recorder's cleanup can call ``stop()`` again and
+        retry instead of leaving the front lane held by a finished take.
+        """
+        kept = []
+        for lane, callback in self._taps:
             try:
                 self._bridge.remove_tap(lane, callback)
             except Exception:
-                pass
+                kept.append((lane, callback))
+        self._taps = kept
+        failure = None
         if self._camera_held and self._release_camera is not None:
-            self._camera_held = False
             try:
                 self._release_camera()
+                self._camera_held = False
             except Exception as exc:
                 print(f"[vision_capture] release_camera failed: {exc}", flush=True)
+                failure = exc
         self.started = False
+        if failure is not None:
+            raise failure
+        if kept:
+            raise RuntimeError(f"could not remove {len(kept)} bridge tap(s)")

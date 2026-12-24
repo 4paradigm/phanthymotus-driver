@@ -299,6 +299,46 @@ def test_bridge_tap_sees_messages_before_the_dds_queue_and_survives_errors():
     assert bridge._taps == {}
 
 
+def test_a_failed_camera_release_is_retried_by_the_next_stop():
+    """A release that raises keeps the hold, so the recorder's cleanup retries it."""
+    bridge = CoreBridge.__new__(CoreBridge)
+    bridge._taps = {}
+    bridge._taps_lock = threading.Lock()
+    bridge._tap_failures = {}
+    calls = []
+
+    def release():
+        calls.append("release")
+        if len(calls) == 1:
+            raise RuntimeError("busy")
+
+    source = recording.BridgeInput(bridge, "camera_front", "mic_audio",
+                                   acquire_camera=lambda: True, release_camera=release)
+    source.start(lambda *item: None)
+    with pytest.raises(RuntimeError):
+        source.stop()
+    assert bridge._taps == {}
+    source.stop()                       # the retry releases the camera
+    source.stop()                       # and nothing is released twice
+    assert calls == ["release", "release"]
+
+
+def test_the_result_says_audio_was_requested_when_the_mic_is_off(tmp_path, monkeypatch):
+    """include_audio is the track; audio_requested is what the caller asked for."""
+    _short(monkeypatch)
+    nodes = FakeNodes()
+    plugin, notified = _plugin(tmp_path, nodes)
+    monkeypatch.setattr(recording, "record_av", lambda host, session, collect_audio, audio_meta: {
+        "ok": True, "include_audio": collect_audio, **audio_meta})
+    admitted = plugin.dispatch("record_video", {"include_audio": True})
+    plugin.response_sent(admitted["action_id"])
+    assert _wait(lambda: notified)
+    _, status, result = notified[0]
+    assert status == "completed", result
+    assert result["include_audio"] is False and result["audio_requested"] is True
+    assert result["audio_state"] == "mic_not_capturing"
+
+
 def test_the_input_source_ignores_mic_messages_of_another_format():
     """The recorder muxes mono 16 kHz PCM, so that is the only mic format it takes.
 

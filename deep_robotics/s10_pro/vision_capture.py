@@ -325,13 +325,18 @@ class S10VisionCapturePlugin:
             collect_audio = probe["audio_state"] == "ok"
             # Level readings travel with the result: on the robot they tell a
             # silent microphone from a quiet one when a take comes out no_signal.
-            audio_meta = {"audio_source": "mic" if collect_audio else "none",
+            # include_audio says whether the file has an audio track (as on
+            # A3); audio_requested keeps what the caller asked for, so a skill
+            # can tell "audio off" from "audio asked for, mic not capturing".
+            audio_meta = {"audio_requested": True,
+                          "audio_source": "mic" if collect_audio else "none",
                           "audio_rms_db": probe["audio_rms_db"],
                           "audio_peak_db": probe["audio_peak_db"]}
             if not collect_audio:
                 audio_meta["audio_state"] = probe["audio_state"]
         else:
-            audio_meta = {"audio_source": "none", "audio_state": "disabled"}
+            audio_meta = {"audio_requested": False, "audio_source": "none",
+                          "audio_state": "disabled"}
         nodes = self._nodes
         owner = _owner_token()
         source = module.BridgeInput(
