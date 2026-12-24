@@ -69,9 +69,12 @@ FORCE_LEVELS = ("gentle", "medium", "firm")
 #       thumb CMC base (`*_thumb_1`) = -6.64 cm, thumb distal (`*_thumb_4`) = -11.83 cm,
 #       4-finger MCP knuckles (`*_index_1..little_1`) = -13.45..-13.71 cm,
 #       fingertips = ~-20.0 cm;
-#   - Midpoint of the ~9.5 cm open C-mouth (`x_palm = 0` fingers .. `x_palm ≈ +9.5 cm`
-#     open thumb tip) sits at `x_palm = +4.5 cm, y_palm = 0, z_palm = -12.5 cm`.
-INSPIRE_GRASP_POCKET_XYZ = (0.045, 0.0, -0.125)
+#   - Inner palm/finger pad sits at `x_palm ≈ +2.0 cm`; placing the functional C-mouth
+#     pocket at `x_palm = +5.8 cm, y_palm = 0, z_palm = -12.5 cm` gives ~3.8 cm clearance
+#     from the four straight fingers to a 6.5 cm bottle center (verified on 10.100.129.72:
+#     +4.5 cm left only 2.5 cm from finger inner face, causing straight fingertips to clip
+#     the outer edge of a 6.5 cm bottle during forward insertion).
+INSPIRE_GRASP_POCKET_XYZ = (0.058, 0.0, -0.125)
 LEFT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 0.0, 1.0, 0.0, 0.0)
 RIGHT_PALM_TCP_OFFSET = (*INSPIRE_GRASP_POCKET_XYZ, 1.0, 0.0, 0.0, 0.0)
 

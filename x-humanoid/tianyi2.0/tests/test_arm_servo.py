@@ -1130,14 +1130,14 @@ def test_arm_move_ctrl_owner_latched_and_released_by_arm_move_pos(monkeypatch, r
 
 
 def test_eef_grasp_palm_pocket_calibration_and_height_aware_selection():
-    """Verify official CAD C-mouth forward TCP `(0.045, 0, -0.125)`, `side` approach with
+    """Verify official CAD C-mouth forward TCP `(0.058, 0, -0.125)`, `side` approach with
     10 deg tilt, 3D-extent width inference, and height/angled-aware grasp selection."""
     eef_spec = importlib.util.spec_from_file_location("tianyi_eef_geom_test", TIANYI_DIR / "eef_grasp.py")
     eef_mod = importlib.util.module_from_spec(eef_spec)
     eef_spec.loader.exec_module(eef_mod)
 
     prof = eef_mod.build_inspire_eef_profile()
-    assert prof["tcp_offset"][:3] == pytest.approx([0.045, 0.0, -0.125])
+    assert prof["tcp_offset"][:3] == pytest.approx([0.058, 0.0, -0.125])
     assert prof["finger_length_m"] == pytest.approx(0.075)
     assert prof["standoff_m"] == pytest.approx(0.12)
     assert prof["approach_mode"] == "side"

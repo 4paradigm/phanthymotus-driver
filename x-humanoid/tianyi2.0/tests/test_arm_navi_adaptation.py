@@ -300,7 +300,7 @@ def test_inspire_eef_profile_and_alignment_planner():
     assert plan_r["align_and_insert"]["insert_depth_m"] == pytest.approx(0.1422, abs=1e-3)
     assert plan_r["align_and_insert"]["offset_tcp"] == [0.0, 0.0, 0.0]
     assert plan_l["align_and_insert"]["offset_tcp"] == [0.0, 0.0, 0.0]
-    assert prof["arms"]["arm_l"]["tcp_offset"][:3] == pytest.approx([0.045, 0.0, -0.125], abs=1e-4)
+    assert prof["arms"]["arm_l"]["tcp_offset"][:3] == pytest.approx([0.058, 0.0, -0.125], abs=1e-4)
     # Wider mugs back off from palm web so the web seats gently without shoving the mug
     std_plan = eef_grasp_mod.plan_grasp_alignment("left", object_width_m=0.065)
     mug_plan = eef_grasp_mod.plan_grasp_alignment("left", object_width_m=0.095)
