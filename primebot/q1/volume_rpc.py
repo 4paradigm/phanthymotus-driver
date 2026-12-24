@@ -26,6 +26,9 @@ class SpeakerError(Exception):
     pass
 
 
+VOLUME_REQUEST_TIMEOUT_S = 13
+
+
 class RobotVolume:
     def __init__(self, link, timeout, *, pulse_sink="", pulse_server=""):
         self.link, self.timeout = link, timeout

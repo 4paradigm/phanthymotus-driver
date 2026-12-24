@@ -412,7 +412,7 @@ class SpeakerTest(unittest.TestCase):
             card = SpeakerCard(Mock(), link, {})
         link.request.return_value = {"ret": 0, "volume": 0}
         self.assertEqual(card.dispatch("set_volume", {"volume": 0}), {"ret": 0, "volume": 0})
-        link.request.assert_called_once_with("tts", ("set_volume", {"volume": 0}), 2)
+        link.request.assert_called_once_with("tts", ("set_volume", {"volume": 0}), 13)
         for level in (True, None, -1, 101, "30"):
             with self.subTest(level=level), self.assertRaisesRegex(ValueError, "volume"):
                 card.dispatch("set_volume", {"volume": level})
@@ -431,7 +431,7 @@ class SpeakerTest(unittest.TestCase):
                           "execution_uncertain": True, "state": "error"})
         link.request.return_value = TtsSession.result("get_volume", {}, response)
         self.assertEqual(card.dispatch("get_volume", {}), {"ret": 0, "volume": 35})
-        link.request.assert_called_with("tts", ("get_volume", {}), 2)
+        link.request.assert_called_with("tts", ("get_volume", {}), 13)
         for reply in ({"message": "busy"}, {"ret": 0, "volume": True}, {"ret": 0, "volume": 101}):
             link.request.return_value = reply
             self.assertEqual(card.dispatch("get_volume", {})["state"], "error")
@@ -642,7 +642,7 @@ class SpeakerTest(unittest.TestCase):
         modules = {name: Mock() for name in ("audio_msgs.msg", "rclpy.node", "rclpy.qos",
                                             "rclpy.exceptions", "rclpy.validate_full_topic_name")}
         with patch.dict(sys.modules, modules), patch.dict(os.environ, {"Q1_SPEAKER_HOST": "10.1.1.108"}, clear=True), \
-                patch("speaker.socket.create_connection") as connect, patch("speaker.enable_playback") as enable:
+                patch("speaker.socket.create_connection") as connect:
             card = SpeakerCard(Mock(), Mock(), {})
             self.addCleanup(card.stop)
             card._tcp_endpoint = Mock(return_value=(("10.1.1.100", 6001), ("10.1.1.99", 0)))
@@ -708,8 +708,7 @@ class SpeakerTest(unittest.TestCase):
             card.ros.executor_core.add_node.assert_not_called()
 
     def test_only_refused_default_endpoint_can_load_a_module(self):
-        with patch.dict(os.environ, {}, clear=True), patch("speaker.socket.create_connection") as connect, \
-                patch("speaker.enable_playback") as enable:
+        with patch.dict(os.environ, {}, clear=True), patch("speaker.socket.create_connection") as connect:
             for config, failure in (({}, TimeoutError()), ({"host": "other"}, ConnectionRefusedError()),
                                     ({"port": 6002}, ConnectionRefusedError())):
                 card = SpeakerCard(Mock(), Mock(), config)
@@ -721,21 +720,12 @@ class SpeakerTest(unittest.TestCase):
                     card._open_output(True)
 
     def test_external_refused_endpoint_requires_preconfigured_listener(self):
-        with patch.dict(os.environ, {}, clear=True), patch("speaker.socket.create_connection") as connect, \
-                patch("speaker.enable_playback") as enable:
+        with patch.dict(os.environ, {}, clear=True), patch("speaker.socket.create_connection") as connect:
             card = SpeakerCard(Mock(), Mock(), {"timeout_s": 8})
             card._tcp_endpoint = Mock(return_value=(("10.1.1.100", 6001), ("10.1.1.99", 0)))
             connect.side_effect = ConnectionRefusedError()
-            enable.side_effect = OSError("请先预配置监听")
             with self.assertRaisesRegex(OSError, "预配置"):
                 card._open_output(True)
-
-    def test_playback_requires_preconfigured_external_listener(self):
-        from tcp_playback import enable_playback
-
-        for args in (("10.1.1.100", ("10.1.1.99", 0), 2), ("127.0.0.1", None, 2)):
-            with self.assertRaisesRegex(OSError, "预配置"):
-                enable_playback(*args, server="")
 
     @staticmethod
     def _mock_pulse():
@@ -817,7 +807,9 @@ class SpeakerTest(unittest.TestCase):
 
         class Sink(socketserver.StreamRequestHandler):
             def handle(self):
-                streams.put(self.rfile.read())
+                data = self.rfile.read()
+                if data:
+                    streams.put(data)
 
         def respond(request, response):
             nonlocal volume
@@ -910,7 +902,11 @@ class SpeakerTest(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertTrue(audio.get_subscription_count(), "driver did not subscribe to AudioChunk")
 
-                receiver = threading.Thread(target=sink.handle_request)
+                def receive_audio():
+                    while streams.empty():
+                        sink.handle_request()
+
+                receiver = threading.Thread(target=receive_audio)
                 receiver.start()
                 try:
                     pcm_chunks = (struct.pack("<2h", 0, 300), struct.pack("<2h", 600, -300),
@@ -948,4 +944,3 @@ class SpeakerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

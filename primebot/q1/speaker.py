@@ -10,8 +10,7 @@ import time
 from threading import Event, Lock, Thread
 
 from common.vendor_runtime import action_schema, tool
-from tcp_playback import enable_playback
-from volume_rpc import RobotVolume, SpeakerError
+from volume_rpc import RobotVolume, SpeakerError, VOLUME_REQUEST_TIMEOUT_S
 
 FORMAT = "audio/pcm-16k"
 PCM_FORMATS = {FORMAT, "pcm_16k_16bit_mono"}
@@ -389,7 +388,8 @@ class SpeakerCard:
         self.pulse_sink = (os.environ.get("Q1_PULSE_PLAYBACK_SINK") or config.get("pulse_sink") or "").strip()
         self.pulse_server = (os.environ.get("Q1_SPEAKER_PULSE_SERVER") or config.get("pulse_server")
                              or os.environ.get("PULSE_SERVER") or mic_server or "").strip()
-        self.volume = RobotVolume(link, self.timeout, pulse_sink=self.pulse_sink, pulse_server=self.pulse_server)
+        self.volume = RobotVolume(link, VOLUME_REQUEST_TIMEOUT_S,
+                                  pulse_sink=self.pulse_sink, pulse_server=self.pulse_server)
         self.starting = None
         self.lock = Lock()
         self.node = self.stream = self.topic = None

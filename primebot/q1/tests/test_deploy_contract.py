@@ -43,7 +43,6 @@ class DeployContract(unittest.TestCase):
         service = yaml.safe_load((HERE / "deploy/service.yml").read_text())["primebot-q1"]
         self.assertFalse(any("Q1_SPEAKER_SSH_DIR" in volume for volume in service["volumes"]))
         dockerfile = (HERE / "Dockerfile").read_text()
-        self.assertIn("tcp_playback.py", dockerfile)
         self.assertNotIn("openssh-client", dockerfile)
 
     def test_reader_and_deployment_are_ros2_only(self):
