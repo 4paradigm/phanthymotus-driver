@@ -105,16 +105,16 @@ class HeadTests(unittest.TestCase):
         self.servo.executor.remove_node.assert_called_once_with(self.node)
         self.node.destroy_node.assert_called_once()
 
-    def test_stop_exposed_but_start_and_consent_stay_on_canvas(self):
+    def test_model_can_pause_but_canvas_owns_start_stop_and_consent(self):
         tool = self.servo.get_tool()
         self.assertIn("300 ms 从 Navi 收到检测结果", tool["description"])
         self.assertIn("未验证相机采集时间", tool["description"])
         self.assertIn("画面中有人或目标移动", tool["description"])
         schema = tool["inputSchema"]
         actions = schema["x-action-params"]
-        self.assertEqual(set(actions), {"pause", "resume", "info", "stop"})
-        self.assertEqual([], actions["stop"]["params"])
-        self.assertTrue({"config", "start"} <= set(schema["properties"]["action"]["enum"]))
+        self.assertEqual(set(actions), {"pause", "resume", "info"})
+        self.assertEqual(set(schema["properties"]["action"]["enum"]),
+                         {"config", "start", "stop", *actions})
         self.start()
         self.assertEqual("idle", self.servo.dispatch("stop", {})["state"])
         self.assertIsNone(self.arm.target_provider)
@@ -830,7 +830,7 @@ class HeadTests(unittest.TestCase):
         bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
         # Include the optional FSM cards without enabling them on Adam.
         bundle._tool_map = {"arm_control": self.arm}
-        for cls in (device.LocoPlugin, device.RlLocoPlugin, device.MotionPlugin,
+        for cls in (device.RlLocoPlugin, device.MotionPlugin,
                     device.TrackingMotionPlugin, device.PosturePlugin, device.ControlModePlugin):
             plugin = cls({}, "", None, Mock())
             tool = plugin.get_tool()
@@ -839,9 +839,6 @@ class HeadTests(unittest.TestCase):
             plugin.dispatch = Mock(return_value={"success": True})
             verbs = set(tool["inputSchema"]["properties"]["action"]["enum"])
             allowed = {"get_state", "list_actions", "info", "stop", "start"}
-            if cls is device.LocoPlugin:
-                verbs.add("stop_move")  # Historical stop alias outside the schema.
-                allowed.add("stop_move")
             for action in (verbs | {"new_motion_verb", "stop_move", "stop_and_play"}) - allowed:
                 self.assertEqual(bundle.dispatch(name, {"action": action})["code"], "RESOURCE_BUSY")
             plugin.dispatch.assert_not_called()
@@ -897,15 +894,6 @@ class HeadTests(unittest.TestCase):
         grpc.set_motion.assert_called_once_with("STOP", "")
         grpc.set_control_mode.assert_not_called()
         grpc.set_mode.assert_not_called()
-        bundle._tool_map["legacy"] = device.LocoPlugin({}, "", None, grpc)
-        grpc.set_speed.return_value = {"success": True}
-        for action in ("stop", "stop_move"):
-            grpc.set_speed.reset_mock()
-            self.assertTrue(bundle.dispatch("legacy", {"action": action})["success"])
-            grpc.set_speed.assert_called_once_with(0., 0., 0.)
-        grpc.set_speed.return_value = {"success": False, "message": "refused"}
-        self.assertEqual("error", bundle.dispatch("legacy", {"action": "stop"})["state"])
-        self.assertEqual("RESOURCE_BUSY", bundle.dispatch("legacy", {"action": "move"})["code"])
         self.assertIs(self.arm.target_provider, self.servo)
 
     def test_unknown_loco_verb_never_enters_walking_mode(self):
@@ -1073,8 +1061,8 @@ class HeadTests(unittest.TestCase):
         self.pub.Write.assert_not_called()
 
     def test_preflight_and_poll_use_same_fsm_fallback(self):
-        # Legacy loco has no move_pending() and must still run the preflight.
-        bundle, read = self.bind_rl(loco=device.LocoPlugin({}, "", None, Mock()))
+        # Preflight still checks the FSM when the optional loco card is disabled.
+        bundle, read = self.bind_rl()
         power = self.servo.power
         read.return_value = {"fsm_state": None, "mode": "STAND_WALK"}
         self.assertIn("STAND_WALK", bundle._motion_conflict(power))

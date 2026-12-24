@@ -1130,7 +1130,6 @@ class LocoPlugin:
     """High-level locomotion via the Adam RL gRPC service."""
 
     PREFIX = "loco"
-    LOWCMD_COMPATIBLE_ACTIONS = (*_lifecycle.LIFECYCLE_ACTIONS, "get_state", "list_actions", "stop_move")
 
     def __init__(self, plugin_config: dict, namespace: str, executor,
                  grpc_client, **kwargs):
@@ -1147,8 +1146,11 @@ class LocoPlugin:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["set_mode", "move", "stand_motion", "stand_action",
-                                 "stand_dynamic", "clear_error", "carry_box", "stop", "get_state", "list_actions"],
+                        "enum": [
+                            "set_mode", "move", "stop", "stand_motion",
+                            "stand_action", "stand_dynamic", "get_state",
+                            "list_actions", "clear_error", "carry_box",
+                        ],
                     },
                     "mode": {
                         "type": "string",
@@ -1178,7 +1180,7 @@ class LocoPlugin:
                     },
                     "stop": {
                         "params": [],
-                        "description": "Request zero locomotion velocity",
+                        "description": "Stop all movement",
                     },
                     "stand_motion": {
                         "params": ["motion_id"],
@@ -1221,18 +1223,16 @@ class LocoPlugin:
     def dispatch(self, action: str, args: dict) -> dict:
         if action == "start":
             return {"state": "ready"}
-        if action in ("stop", "stop_move"):
-            result = self._grpc.set_speed(0.0, 0.0, 0.0)
-            # Canvas stop checks state/error, even when the RPC only returns success and message.
-            if action == "stop" and result.get("success") is False:
-                return {**result, "state": "error"}
-            return result
+        if action == "stop":
+            return {"state": "idle"}
         if action == "set_mode":
             return self._grpc.set_mode(args.get("mode", ""))
         if action == "move":
             return self._grpc.set_speed(
                 args.get("vx", 0.0), args.get("vy", 0.0), args.get("vyaw", 0.0)
             )
+        if action == "stop_move" or action == "stop":
+            return self._grpc.set_speed(0.0, 0.0, 0.0)
         if action == "stand_motion":
             return self._grpc.set_stand_motion(args.get("motion_id", 0))
         if action == "stand_action":

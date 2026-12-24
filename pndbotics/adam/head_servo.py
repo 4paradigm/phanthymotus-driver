@@ -110,13 +110,11 @@ class HeadServoPlugin:
                 "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                             "on_interrupt_all": {"action": "pause"}},
                 "x-action-params": {
-                    # Agent Core exposes each listed actuator action to the
-                    # model. Keep instance consent and topic binding on canvas.
+                    # Canvas owns stop: it disconnects the input and releases
+                    # the whole-body hold. Model interruptions use pause.
                     "pause": {"params": [], "description": "停止转头，保持控制"},
                     "resume": {"params": [], "description": "恢复接收新指令"},
                     "info": {"params": [], "description": "查看实测角、目标角和速度流状态"},
-                    "stop": {"params": [], "description": "结束跟随并请求释放全身控制权。"
-                             "请检查 reserved 和 fault 确认结果。"},
                 },
             },
             "configSchema": {"type": "object", "properties": {

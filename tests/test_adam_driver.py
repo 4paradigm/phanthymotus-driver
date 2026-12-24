@@ -121,6 +121,7 @@ class AdamHeadServoTests(unittest.TestCase):
             bundle = device.AdamDeviceBundle(config, "adam", mock.Mock(), None)
         self.assertCountEqual([card["name"] for card in manifest["cards"]], bundle._tool_map.keys())
         self.assertNotIn("head_servo", bundle._tool_map)
+        self.assertIsInstance(bundle._tool_map["loco"], device.RlLocoPlugin)
 
     def test_opt_in_registration_still_requires_explicit_consent(self):
         import yaml
