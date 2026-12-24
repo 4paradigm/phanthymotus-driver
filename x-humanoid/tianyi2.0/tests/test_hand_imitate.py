@@ -1,0 +1,305 @@
+"""Exercise the real Inspire encoder and ControlSink without ROS or hardware."""
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+DRIVER = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def rig(monkeypatch):
+    # Only patch the exact module names we own. pytest restores even pre-existing
+    # device/ROS modules on teardown, including when a module import fails.
+    def stub(name, **attrs):
+        module = ModuleType(name)
+        vars(module).update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+        return module
+
+    def load(name, filename):
+        spec = importlib.util.spec_from_file_location(name, DRIVER / filename)
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, name, module)
+        spec.loader.exec_module(module)
+        return module
+
+    nodes, active, sent = [], [], {}
+
+    class Node:
+        def __init__(self, name, context):
+            self.context = context
+            self.destroyed = False
+            nodes.append(self)
+
+        def create_subscription(self, cls, topic, callback, qos):
+            self.topic, self.callback, self.qos = topic, callback, qos
+            self.message_type = cls
+
+        def create_timer(self, interval, callback):
+            self.tick = callback
+
+        def create_publisher(self, cls, topic, qos):
+            assert self.context is ros.ctx_tianyi
+            assert cls is sensor.msg.JointState
+            sent[topic] = []
+            return SimpleNamespace(publish=sent[topic].append)
+
+        def destroy_node(self):
+            assert self not in active and not self.destroyed
+            self.destroyed = True
+
+    policy = SimpleNamespace(BEST_EFFORT=1, RELIABLE=2, KEEP_LAST=3, VOLATILE=4)
+    stub("rclpy", node=stub("rclpy.node", Node=Node),
+         qos=stub("rclpy.qos", QoSProfile=SimpleNamespace, ReliabilityPolicy=policy,
+                  HistoryPolicy=policy, DurabilityPolicy=policy))
+    std = stub("std_msgs", msg=stub("std_msgs.msg", String=SimpleNamespace,
+                                   Bool=object, UInt32MultiArray=object))
+    sensor = stub("sensor_msgs", msg=stub("sensor_msgs.msg", JointState=SimpleNamespace))
+    device = load("_tianyi_imitate_device", "device.py")
+    monkeypatch.setitem(sys.modules, "device", device)
+    mod = load("_tianyi_imitate", "hand_imitate.py")
+    ros = SimpleNamespace(ctx_core=object(), ctx_tianyi=object(),
+                          executor_core=SimpleNamespace(add_node=active.append, remove_node=active.remove))
+    clock = SimpleNamespace(now=1_700_000_000.0)
+    monkeypatch.setattr(mod.time, "time", lambda: clock.now)
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock.now - 1_699_999_000)
+    plugin = mod.TianyiHandImitatePlugin({}, "test", ros)
+
+    def call(action, **args):
+        return plugin.dispatch(action, args)
+
+    def frame(*persons, dt=0.1, age=0):
+        clock.now += dt
+        return {"timestamp": clock.now - age, "persons": list(persons)}
+
+    def send(*persons, **kwargs):
+        return plugin.accept(frame(*persons, **kwargs))
+
+    def messages(side="right"):
+        return sent[f"/inspire_hand/ctrl/{side}_hand"]
+
+    def run(**args):
+        args.setdefault("input_topic", "/camera/pose")
+        assert call("start", **args)["state"] == "armed"
+        assert not send(person())
+        assert call("execute", confirm_motion=True)["state"] == "running"
+
+    yield SimpleNamespace(**locals())
+    plugin.stop()
+    assert not active and all(node.destroyed for node in nodes)
+
+
+def hand(closed=False, bent=None):
+    # Full opposition reaches the ring MCP, one palm length from the pinky MCP.
+    thumb = [(1, 0), (2, 0), (0, 1), (-1, 1)] if closed else [(i, 0) for i in range(1, 5)]
+    points = [(0, 0)] + thumb
+    for i, x in enumerate((1, 0, -1, -2)):
+        points.extend([(x, 1), (x, 2), (x, 1.5), (x, 1.1)]
+                      if closed or i == bent else [(x, y) for y in range(1, 5)])
+    return [[x, y, 1] for x, y in points]
+
+
+def person(left=False, right=False, pid=1, score=1):
+    return {"id": pid, "score": score, "keypoints": [[0, 0, 0]] * 17 + hand(left) + hand(right)}
+
+
+def test_geometry(rig):
+    target, cfg = rig.mod.hand_target, rig.mod.Settings()
+    assert target(hand(), cfg) == pytest.approx([0] * 6)
+    assert target(hand(True), cfg) == pytest.approx([1] * 4 + [0.95, 0.60])
+    for finger in range(4):
+        expected = [0] * 6
+        expected[3 - finger] = 1
+        assert target(hand(bent=finger), cfg) == pytest.approx(expected)
+    for pct, wire in ((0, 1.0), (100, 0.0)):
+        assert rig.device._inspire_hand_command([pct] * 6).position == [wire] * 6
+
+
+@pytest.mark.parametrize("side,mirror,closed", [
+    ("right", True, {"right"}), ("both", True, {"right"}),
+    ("both", False, {"left"}), ("left", True, set()), ("right", False, set()),
+])
+def test_mapping_and_polarity(rig, side, mirror, closed):
+    rig.run(bound_side=side, mirror=mirror)
+    assert rig.send(person(left=True))
+    for robot in (("left", "right") if side == "both" else (side,)):
+        msg, = rig.messages(robot)
+        assert msg.name == list("123456")
+        assert msg.position == pytest.approx([0] * 4 + [0.05, 0.4] if robot in closed else [1] * 6)
+
+
+def test_domains_lifecycle_and_hooks(rig):
+    rig.plugin.start()
+    assert not rig.nodes
+    tool = rig.plugin.get_tool()
+    schema = tool["inputSchema"]
+    assert tool["name"] == "hand_imitate" and tool["type"] == "actuator"
+    assert schema["x-is-dangerous"] and schema["x-resource"] == ["hand_l", "hand_r"]
+    for hook in ("on_interrupt_motion", "on_interrupt_all"):
+        assert schema["x-hooks"][hook]["action"] == "pause"
+    rig.call("start", input_topic="/camera/pose")
+    sub, pub = rig.nodes
+    assert rig.active == [sub] and sub.context is rig.ros.ctx_core
+    assert pub.context is rig.ros.ctx_tianyi
+    assert sub.topic == "/camera/pose" and sub.message_type is rig.std.msg.String
+    assert sub.qos.depth == 1 and sub.qos.reliability == rig.policy.BEST_EFFORT
+    sub.callback(SimpleNamespace(data=json.dumps(rig.frame(person()))))
+    assert not rig.messages()
+    assert rig.call("info")["input_ready"]
+    sub.callback(SimpleNamespace(data="{"))
+    assert not rig.call("info")["input_ready"]
+    rig.call("stop")
+    assert not rig.active and sub.destroyed and pub.destroyed
+    rig.run()
+    sub.callback(SimpleNamespace(data=json.dumps(rig.frame(person()))))
+    assert not rig.messages()
+    rig.active[0].callback(SimpleNamespace(data=json.dumps(rig.frame(person()))))
+    assert len(rig.messages()) == 1
+
+
+def test_gate_and_pause(rig):
+    assert "error" in rig.call("start")
+    rig.call("start", input_topic="/camera/pose")
+    assert "error" in rig.call("execute", confirm_motion=True)
+    assert not rig.send(person())
+    for bad in (None, False, 1, "true"):
+        assert "error" in rig.call("execute", confirm_motion=bad)
+    rig.clock.now += 1
+    assert "error" in rig.call("execute", confirm_motion=True)
+    assert not rig.send(person())
+    assert rig.call("execute", confirm_motion=True)["state"] == "running"
+    assert not rig.messages()
+    assert rig.send(person())
+    rig.call("pause")
+    assert not rig.send(person(True))
+    assert "error" in rig.call("resume")
+    assert rig.call("resume", confirm_motion=True)["state"] == "running"
+    assert len(rig.messages()) == 1
+    assert rig.send(person(True))
+    assert rig.messages()[-1].position[0] == pytest.approx(0.45)
+
+
+@pytest.mark.parametrize("bad", ["future", "old", "body", "invisible", "nan", "missing", "zero"])
+def test_invalid_observation_cannot_arm_or_drive(rig, bad):
+    rig.call("start", input_topic="/camera/pose")
+    p = person(True)
+    frame = rig.frame(p, age={"future": -1, "old": 2}.get(bad, 0))
+    if bad == "body":
+        p["keypoints"] = p["keypoints"][:17]
+    if bad == "invisible":
+        for point in p["keypoints"][17:38]:
+            point[2] = 0
+    if bad == "nan":
+        p["keypoints"][20][0] = float("nan")
+    if bad == "missing":
+        del frame["timestamp"]
+    if bad == "zero":
+        frame["timestamp"] = 0
+    assert not rig.plugin.accept(frame)
+    assert "error" in rig.call("execute", confirm_motion=True)
+    assert rig.call("info")["rejects"]
+    assert not rig.messages()
+    assert not rig.send(person())
+    assert rig.call("execute", confirm_motion=True)["state"] == "running"
+    if bad not in ("future", "old", "missing", "zero"):
+        rig.clock.now += 0.1
+        frame["timestamp"] = rig.clock.now
+    assert not rig.plugin.accept(frame)
+    assert not rig.messages()
+
+
+def test_person_lock_rate_filter_and_watchdog(rig):
+    rig.run()
+    a, b = person(), person(True, pid=2, score=10)
+    assert rig.send(a)
+    assert not rig.send(b, a)
+    assert rig.call("info")["person_id"] == 1
+    assert not rig.send(b)
+    assert rig.send(b, dt=0.51)
+    assert not rig.send(b, dt=0.01)
+    info = rig.call("info")
+    assert info["person_id"] == 2 and info["commands"] == 2
+    assert info["last_target"]["right"][0] == 55
+    assert "throttled" in info["rejects"][-1]
+    assert not rig.send()
+    rig.clock.now += 1
+    rig.active[0].tick()
+    info = rig.call("info")
+    assert info["control_stream"]["right"]["holding"]
+    assert info["commands"] == len(rig.messages()) == 2
+    assert not info["input_ready"] and info["obs_age_ms"]["samples"] > 0
+    assert rig.call("info") == info
+
+
+def test_ema_step_and_deadband(rig):
+    rig.run()
+    assert rig.send(person())
+    assert rig.send(person(True))
+    assert rig.send(person(True))
+    assert rig.send(person(True))
+    assert not rig.send(person(True))
+    assert [m.position[0] for m in rig.messages()] == pytest.approx([1, .45, .35**2, .35**3])
+    assert "deadband" in rig.call("info")["rejects"][-1]
+
+
+def test_instances_and_missing_hand(rig):
+    rig.call("config", instance_id="a", bound_side="left")
+    rig.call("start", instance_id="a", input_topic="/camera/pose")
+    assert rig.call("info")["instance_id"] == "a"
+    assert "error" in rig.call("start", instance_id="c", bound_side="both", input_topic="/camera/pose")
+    rig.call("start", instance_id="b", input_topic="/camera/pose")
+    assert "error" in rig.call("execute", confirm_motion=True)
+    assert not rig.send(person())
+    for iid in ("a", "b"):
+        assert not rig.plugin.accept(rig.frame(person()), iid)
+        assert rig.call("execute", instance_id=iid, confirm_motion=True)["state"] == "running"
+        assert rig.plugin.accept(rig.frame(person()), iid)
+    rig.call("pause")
+    assert all(rig.call("info", instance_id=i)["paused"] for i in ("a", "b"))
+    rig.call("stop", instance_id="a")
+    assert rig.call("info")["instance_id"] == "b"
+    rig.plugin.stop()
+    rig.run(bound_side="both")
+    p = person(True, True)
+    p["keypoints"][38:] = [[0, 0, 0]] * 21
+    assert rig.send(p)
+    assert rig.messages() and not rig.messages("left")
+
+
+def test_config_and_start_fail_closed(rig, monkeypatch):
+    for cfg in ({"max_step": 0}, {"open_ref": 0.8}, {"thumb_rotation_max": 0.8},
+                {"mirror": "false"}, {"ema_alpha": float("nan")}):
+        with pytest.raises(ValueError):
+            rig.mod.TianyiHandImitatePlugin(cfg, "test", rig.ros)
+    assert "error" in rig.call("config", bound_side="invalid")
+    assert not rig.nodes
+
+    def fail(*args):
+        raise RuntimeError("publisher unavailable")
+
+    monkeypatch.setattr(rig.Node, "create_publisher", fail)
+    result = rig.call("start", input_topic="/camera/pose")
+    assert result["state"] == "error"
+    assert not rig.active and all(node.destroyed for node in rig.nodes)
+    assert rig.call("info")["state"] == "idle"
+
+
+def test_replay_and_deadband_do_not_move_or_starve(rig):
+    rig.run()
+    first = rig.frame(person())
+    assert rig.plugin.accept(first)
+    assert not rig.plugin.accept(dict(first, persons=[person(True)]))
+    for _ in range(10):
+        assert not rig.send(person())
+        rig.active[0].tick()
+    info = rig.call("info")
+    assert info["commands"] == 1
+    assert not info["control_stream"]["right"]["holding"]
+    assert "error" in rig.call("config", mirror=False)
+    assert "error" in rig.call("start", input_topic="/camera/pose")
+    assert len(rig.active) == 1

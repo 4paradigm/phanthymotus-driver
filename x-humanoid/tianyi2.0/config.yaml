@@ -109,6 +109,22 @@ plugins:
     enabled: true
   hand:
     enabled: true
+  hand_imitate:
+    # 仅注册卡片。start 只订阅，收到新鲜带时间戳的手部骨架后，
+    # execute / resume 还需显式 confirm_motion: true。丢手、超时均保持姿态。
+    enabled: true
+    bound_side: right     # 机器人侧 left / right / both
+    mirror: true          # 面对摄像头，人左手驱动机器人右手
+    max_hz: 20.0          # 每只手下发频率上限，订阅只保留最新帧
+    ema_alpha: 0.65       # 新帧权重，越大响应越快
+    deadband: 0.04        # 忽略小幅抖动
+    max_step: 0.55        # 相邻指令最大闭合度变化
+    open_ref: 0.12        # 五指弯曲度标定下限
+    fist_ref: 0.65        # 五指弯曲度标定上限
+    thumb_bend_max: 0.95
+    thumb_rotation_max: 0.60
+    watchdog_ms: 600
+    max_obs_age_ms: 500   # 按采集时间拒绝过期帧
   servo:
     # 执行模型（VLA 等）的连续控制入口：26 维 = 14 臂(rad) + 12 指(0 张开..1 握紧)。
     #

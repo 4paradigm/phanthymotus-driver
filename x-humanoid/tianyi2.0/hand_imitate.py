@@ -1,0 +1,509 @@
+"""天轶 Inspire 双手视觉跟随。采集时间用 Unix 秒，节流与遮挡宽限用单调时钟。"""
+from __future__ import annotations
+
+import json
+import math
+import threading
+import time
+from collections import deque
+from copy import deepcopy
+from dataclasses import dataclass, fields
+from uuid import uuid4
+
+from common.control import ControlSink
+from device import HandPlugin, _inspire_hand_command, _RELIABLE_QOS
+
+POSE_INPUT_CONTRACT = {
+    "id": "motus.pose2d.timestamped/1",
+    "format": "sensor/pose2d",
+    "required": ["persons", "timestamp"],
+    "timestamp": "finite positive Unix capture seconds; same host clock",
+    "hands": "59 keypoints: body17, left21, right21",
+    "visibility": "invisible hands hold their last position independently",
+    "validation": "recent visible hand required; no receive-time fallback",
+}
+OFFSETS = {"left": 17, "right": 38}
+OPPOSITE = {"left": "right", "right": "left"}
+
+
+def _finite(x):
+    return type(x) in (float, int) and abs(x) < math.inf
+
+
+@dataclass(frozen=True)
+class Settings:
+    max_hz: float = 20.0
+    ema_alpha: float = 0.65
+    deadband: float = 0.04
+    max_step: float = 0.55
+    open_ref: float = 0.12
+    fist_ref: float = 0.65
+    thumb_bend_max: float = 0.95
+    thumb_rotation_max: float = 0.60
+    watchdog_ms: int = 600
+    max_obs_age_ms: int = 500
+    future_tolerance_ms: int = 50
+    min_hand_visibility: float = 0.5
+
+    def __post_init__(self):
+        if not all(_finite(v) for v in vars(self).values()):
+            raise ValueError("hand_imitate requires finite numeric settings")
+        if not (self.max_hz > 0 and self.watchdog_ms >= 1 and self.max_obs_age_ms >= 1
+                and 0 <= self.future_tolerance_ms <= 500
+                and 0 < self.ema_alpha <= 1 and 0 < self.max_step <= 1
+                and 0 <= self.deadband < self.max_step and 0 <= self.open_ref < self.fist_ref <= 1
+                and 0 <= self.thumb_bend_max <= 0.95 and 0 <= self.thumb_rotation_max <= 0.60
+                and 0 <= self.min_hand_visibility <= 1):
+            raise ValueError("invalid hand_imitate rate, filter or calibration")
+
+    def descriptor(self):
+        return {
+            "control_interface": "motus.control/1", "mode": "joint_position",
+            "dof": 6, "joint_names": list(HandPlugin._FINGER_NAMES),
+            "units": {"angle": "normalized"},
+            "limits": {"lower": [0.0] * 6,
+                       "upper": [1.0] * 4 + [self.thumb_bend_max, self.thumb_rotation_max],
+                       "max_delta_per_step": [self.max_step] * 6},
+            "rate": {"max_hz": self.max_hz, "expected_hz": min(10, self.max_hz),
+                     "watchdog_ms": self.watchdog_ms, "max_obs_age_ms": self.max_obs_age_ms},
+            "force_torque": None,
+        }
+
+
+def _unit(x):
+    if not math.isfinite(x):
+        raise ValueError("invalid geometry")
+    return min(1.0, max(0.0, x))
+
+
+def hand_target(hand, cfg):
+    """21 个 (x,y[,visibility]) → HandPlugin 顺序的六维闭合度。"""
+    if len(hand) != 21 or any(
+        not isinstance(p, (list, tuple)) or len(p) < 2 or not all(map(_finite, p[:3]))
+        for p in hand
+    ):
+        raise ValueError("invalid hand landmarks")
+    if sum(p[2] if len(p) > 2 else 1 for p in hand) < 21 * cfg.min_hand_visibility:
+        raise ValueError("low visibility")
+    pts = [p[:2] for p in hand]
+    scale = math.dist(pts[0], pts[9])
+    width = math.dist(pts[5], pts[17])
+    if min(scale, width) < 1e-6:
+        raise ValueError("degenerate palm")
+
+    def calibrated(curl):
+        return _unit((curl - cfg.open_ref) / (cfg.fist_ref - cfg.open_ref))
+
+    # 与 pose2d_flexions 相同，结合近端关节角和指尖伸展比。
+    result = []
+    for i in (17, 13, 9, 5, 1):
+        a, b, c, d = pts[i:i + 4]
+        ab, bc = math.dist(a, b), math.dist(b, c)
+        if min(ab, bc, math.dist(c, d)) < 1e-6:
+            raise ValueError("degenerate finger")
+        ratio = math.dist(a, d) / ab
+        if i == 1:
+            reach = math.dist(d, pts[17]) / scale
+            curl = 0.7 * _unit((2.2 - reach) / 1.2) + 0.3 * _unit((1.8 - ratio) / 1.05)
+            result.append(cfg.thumb_bend_max * calibrated(curl))
+        else:
+            dot = sum((x - y) * (z - y) for x, y, z in zip(a, b, c))
+            cosine = dot / (ab * bc)
+            if not math.isfinite(cosine):
+                raise ValueError("invalid bend")
+            bend = 1 - math.acos(max(-1, min(1, cosine))) / math.pi
+            result.append(calibrated(0.6 * bend + 0.4 * _unit((2.2 - ratio) / 1.7)))
+
+    # 拇指对掌：到掌心、掌指连线的距离，另考虑与任一指尖捏合。
+    tip = pts[4]
+    center = [sum(pts[i][j] for i in (0, 5, 9, 13, 17)) / 5 for j in (0, 1)]
+    x, y = pts[5]
+    u, v = pts[17]
+    mouth = abs((u - x) * (tip[1] - y) - (v - y) * (tip[0] - x)) / width / scale
+    nearest = min(math.dist(tip, pts[i]) for i in (8, 12, 16, 20)) / scale
+    base = 0.6 * _unit((2 - math.dist(tip, center) / scale) / 1.4) + 0.4 * _unit((0.8 - mouth) / 0.7)
+    result.append(cfg.thumb_rotation_max * max(base, _unit(1.3 - nearest)))
+    return result
+
+
+class _Hand:
+    """每侧独立准入，静止手的有效观测也喂看门狗，死区内不写硬件。"""
+
+    def __init__(self, publisher, cfg):
+        self.publisher = publisher
+        self.cfg = cfg
+        self.sink = ControlSink(cfg.descriptor(), self._apply, on_watchdog=self._hold,
+                                require_observation=True,
+                                future_tolerance_ms=int(cfg.future_tolerance_ms))
+        self.last = None
+        self.ema = None
+        self.commands = self.seq = 0
+        self.last_sample = -math.inf
+        self.last_command_ms = None
+        self.reason = ""
+
+    def _hold(self):
+        self.reason = "watchdog"
+        self.ema = None
+
+    def _apply(self, values, gripper):
+        if self.last == values:
+            return
+        self.publisher.publish(_inspire_hand_command([100 * x for x in values]))
+        self.last = values
+        self.commands += 1
+        self.last_command_ms = int(time.time() * 1000)
+
+    def submit(self, target, stamp, now):
+        if now - self.last_sample < 1 / self.cfg.max_hz:
+            self.reason = "throttled"
+            return
+        alpha = self.cfg.ema_alpha
+        ema = target if self.ema is None else [
+            a + alpha * (b - a) for a, b in zip(self.ema, target)
+        ]
+        values = ema if self.last is None else [
+            old if abs(new - old) < self.cfg.deadband else new
+            for old, new in zip(self.last, ema)
+        ]
+        self.seq += 1
+        before = self.commands
+        outcome = self.sink.submit({
+            "schema": "motus.control/1", "mode": "joint_position", "dof": 6,
+            "values": values, "source": "tianyi_hand_imitate", "priority": 50,
+            "seq": self.seq, "stamp_ms": stamp, "obs_stamp_ms": stamp,
+            "ttl_ms": int(self.cfg.max_obs_age_ms),
+        })
+        if outcome.applied:
+            self.ema, self.last_sample = ema, now
+            self.reason = "deadband" if before == self.commands else ""
+        else:
+            self.reason = outcome.reason
+
+
+class _Stream:
+    def __init__(self, topic, side, mirror, cfg):
+        self.topic, self.side, self.mirror, self.cfg = topic, side, mirror, cfg
+        self.sides = tuple(OFFSETS) if side == "both" else (side,)
+        self.state = "armed"
+        self.sub = self.pub = None
+        self.attached = False
+        self.hands = {}
+        self.person_id = None
+        self.seen = 0
+        self.stamp = None
+        self.input_error = "waiting for pose2d"
+        self.ages = deque(maxlen=256)
+        self.rejects = deque(maxlen=10)
+
+    def open(self, ros, callback, tick):
+        from rclpy.node import Node
+        from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+        from sensor_msgs.msg import JointState
+        from std_msgs.msg import String
+
+        if ros.ctx_core is None or ros.ctx_tianyi is None:
+            raise RuntimeError("missing ROS domain context")
+        suffix = uuid4().hex[:12]
+        self.sub = Node("tianyi_hand_sub_" + suffix, context=ros.ctx_core)
+        self.pub = Node("tianyi_hand_pub_" + suffix, context=ros.ctx_tianyi)
+        for side in self.sides:
+            publisher = self.pub.create_publisher(
+                JointState, f"/inspire_hand/ctrl/{side}_hand", _RELIABLE_QOS)
+            self.hands[side] = _Hand(publisher, self.cfg)
+        qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, depth=1,
+                         history=HistoryPolicy.KEEP_LAST, durability=DurabilityPolicy.VOLATILE)
+        self.sub.create_subscription(String, self.topic, callback, qos)
+        self.sub.create_timer(self.cfg.watchdog_ms / 2000, tick)
+        ros.executor_core.add_node(self.sub)
+        self.attached = True
+
+    def close(self, ros):
+        self.state = "idle"
+        try:
+            if self.sub is not None:
+                try:
+                    if self.attached:
+                        ros.executor_core.remove_node(self.sub)
+                finally:
+                    self.sub.destroy_node()
+        finally:
+            if self.pub is not None:
+                self.pub.destroy_node()
+
+    def ready(self):
+        if self.input_error or self.stamp is None:
+            return False
+        age = (time.time() - self.stamp) * 1000
+        return -self.cfg.future_tolerance_ms <= age <= self.cfg.max_obs_age_ms
+
+    def select(self, persons, now):
+        candidates = []
+        for person in persons:
+            if not isinstance(person, dict) or not isinstance(person.get("keypoints"), list):
+                continue
+            points = person["keypoints"]
+            targets = {}
+            for side in self.sides:
+                offset = OFFSETS[OPPOSITE[side] if self.mirror else side]
+                try:
+                    targets[side] = hand_target(points[offset:offset + 21], self.cfg)
+                except (ValueError, OverflowError):
+                    continue
+            if not targets:
+                continue
+            pid = person.get("id")
+            if pid is not None and type(pid) not in (str, int):
+                continue
+            if self.person_id is not None and pid != self.person_id and now - self.seen < 0.5:
+                continue
+            score = person.get("score")
+            candidates.append((pid, score if _finite(score) else 0, targets))
+        if not candidates:
+            raise ValueError("no visible bound hand (need 21 valid keypoints) or person occluded")
+        if len(candidates) > 1 and all(p[0] is None for p in candidates):
+            raise ValueError("ambiguous persons without id")
+        pid, _, targets = max(candidates, key=lambda p: (
+            p[0] is not None and p[0] == self.person_id, p[0] is not None, p[1]))
+        if pid != self.person_id:
+            for hand in self.hands.values():
+                hand.ema = None
+        self.person_id, self.seen = pid, now
+        return targets
+
+    def reject(self, reason):
+        self.input_error = reason
+        self.rejects.append(reason)
+        return False
+
+    def accept(self, payload):
+        stamp = payload.get("timestamp") if isinstance(payload, dict) else None
+        if not _finite(stamp) or stamp <= 0:
+            return self.reject("invalid capture timestamp")
+        wall = time.time()
+        age = (wall - stamp) * 1000
+        if age < -self.cfg.future_tolerance_ms:
+            return self.reject("future timestamp")
+        if age > self.cfg.max_obs_age_ms:
+            return self.reject("stale observation")
+        if self.stamp is not None and stamp <= self.stamp:
+            return self.reject("duplicate or out-of-order observation")
+        persons = payload.get("persons")
+        if not isinstance(persons, list) or not persons:
+            return self.reject("missing persons")
+        now = time.monotonic()
+        try:
+            targets = self.select(persons, now)
+        except ValueError as exc:
+            return self.reject(str(exc))
+        self.stamp, self.input_error = stamp, ""
+        self.ages.append(round(age, 2))
+        if self.state != "running":
+            return False
+        wrote = False
+        for side, hand in self.hands.items():
+            before = hand.commands
+            if side in targets:
+                try:
+                    hand.submit(targets[side], int(stamp * 1000), now)
+                except Exception as exc:
+                    self.state = "paused"
+                    return self.reject(f"{side} command failed: {exc}")
+            else:
+                hand.reason = "hand missing"
+            if hand.reason:
+                self.rejects.append(f"{side}: {hand.reason}")
+            wrote |= hand.commands > before
+        return wrote
+
+    def info(self):
+        ages = sorted(self.ages)
+        return {
+            "state": self.state, "paused": self.state != "running", "armed": self.state == "armed",
+            "topic": self.topic, "topic_in": [{"topic": self.topic, "format": "sensor/pose2d"}],
+            "input_ready": self.ready(), "input_error": self.input_error,
+            "person_id": self.person_id, "input_timestamp": self.stamp,
+            "obs_age_ms": {"samples": len(ages), "last": self.ages[-1] if ages else None,
+                           "max": ages[-1] if ages else None,
+                           "p99": ages[int(len(ages) * 0.99)] if ages else None},
+            "commands": sum(h.commands for h in self.hands.values()),
+            "last_command_ms": max((h.last_command_ms or 0 for h in self.hands.values()), default=0),
+            "last_target": {s: [round(100 * x, 3) for x in h.last] if h.last else None
+                            for s, h in self.hands.items()},
+            "control_stream": {s: deepcopy(h.sink.stats()) for s, h in self.hands.items()},
+            "rejects": list(self.rejects),
+        }
+
+
+class TianyiHandImitatePlugin:
+    PREFIX = "hand_imitate"
+
+    def __init__(self, plugin_config, namespace, ros2):
+        config = plugin_config or {}
+        self._cfg = Settings(**{f.name: config[f.name] for f in fields(Settings) if f.name in config})
+        self._default = self._binding(config, ("right", True))
+        self._ros = ros2
+        self._lock = threading.RLock()
+        self._bindings = {}
+        self._streams = {}
+
+    @staticmethod
+    def _binding(args, default):
+        side = args.get("bound_side", default[0])
+        mirror = args.get("mirror", default[1])
+        if side not in ("left", "right", "both") or type(mirror) is not bool:
+            raise ValueError("expected bound_side left/right/both and boolean mirror")
+        return side, mirror
+
+    def get_tool(self):
+        binding = {
+            "bound_side": {"type": "string", "enum": ["left", "right", "both"],
+                           "title": "机器人侧", "default": self._default[0]},
+            "mirror": {"type": "boolean", "title": "镜像跟随", "default": self._default[1]},
+        }
+        return {
+            "name": self.PREFIX, "type": "actuator", "multiInstance": True,
+            "title": "天轶视觉跟手",
+            "description": "订阅带采集时间的 pose2d（开启 hands）。启动只订阅，确认后连续跟手，丢手保持姿态。",
+            "topic_in": [{"format": "sensor/pose2d", "desc": "body17 + 左右手各21点",
+                          "contract": deepcopy(POSE_INPUT_CONTRACT)}],
+            "configSchema": {"type": "object", "properties": {
+                k: dict(v, scope="instance") for k, v in binding.items()}},
+            "inputSchema": {
+                "type": "object", "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": [
+                        "config", "start", "execute", "pause", "resume", "stop", "info"]},
+                    "instance_id": {"type": "string"}, "input_topic": {"type": "string"},
+                    "confirm_motion": {"type": "boolean", "title": "确认运动"}, **binding,
+                },
+                "x-action-params": {
+                    "execute": {"params": ["confirm_motion"], "description": "确认后开始跟手"},
+                    "resume": {"params": ["confirm_motion"], "description": "确认后恢复跟手"},
+                    "pause": {"params": [], "description": "立即暂停并保持姿态"},
+                    "info": {"params": [], "description": "查看输入、目标和拒绝原因"},
+                },
+                "x-hooks": {"on_interrupt_motion": {"action": "pause"},
+                            "on_interrupt_all": {"action": "pause"}},
+                "x-is-dangerous": True, "x-resource": ["hand_l", "hand_r"],
+            },
+        }
+
+    def start(self):
+        pass
+
+    def stop(self):
+        self.dispatch("stop", {})
+
+    def _resolve(self, iid):
+        if iid:
+            return iid
+        if len(self._streams) == 1:
+            return next(iter(self._streams))
+        if len(self._streams) > 1:
+            raise ValueError("multiple streams require instance_id")
+        return ""
+
+    def dispatch(self, action, args):
+        args = args or {}
+        with self._lock:
+            iid = str(args.get("instance_id") or "")
+            if action in ("pause", "stop"):
+                # 中断钩子可能没有实例 ID，此时必须停止所有输出。
+                errors = []
+                for key, stream in list(self._streams.items()):
+                    if iid and iid != key:
+                        continue
+                    if action == "pause":
+                        stream.state = "paused"
+                        for hand in stream.hands.values():
+                            hand.ema = None
+                    else:
+                        del self._streams[key]
+                        try:
+                            stream.close(self._ros)
+                        except Exception as exc:
+                            errors.append(f"{key}: {exc}")
+                if errors:
+                    return {"state": "error", "error": ", ".join(errors)}
+                return {"state": "paused" if action == "pause" else "idle"}
+            try:
+                iid = self._resolve(iid)
+                stream = self._streams.get(iid)
+                binding = self._bindings.get(iid, self._default)
+                if action in ("config", "start"):
+                    binding = self._binding(args, binding)
+                    if stream and binding != (stream.side, stream.mirror):
+                        raise ValueError("stop before rebinding")
+                    if action == "config":
+                        self._bindings[iid] = binding
+                        return {"state": "configured", "instance_id": iid,
+                                "bound_side": binding[0], "mirror": binding[1]}
+                    if stream and stream.state == "running":
+                        raise ValueError("already running")
+                    if not stream:
+                        topic = args.get("input_topic")
+                        if not topic:
+                            topics = args.get("input_topics")
+                            if topics is not None:
+                                if not isinstance(topics, list):
+                                    raise ValueError("invalid input_topics")
+                                topic = topics[0] if topics else ""
+                        if not isinstance(topic, str) or not topic.strip():
+                            raise ValueError("input_topic is required; wire a sensor/pose2d source")
+                        stream = _Stream(topic.strip(), *binding, self._cfg)
+                        if any(set(stream.sides).intersection(s.sides) for s in self._streams.values()):
+                            raise ValueError("hand already bound to a live stream")
+                        try:
+                            stream.open(self._ros, lambda msg: self._message(iid, stream, msg),
+                                        lambda: self._tick(iid, stream))
+                        except Exception as exc:
+                            stream.close(self._ros)
+                            raise ValueError(f"subscribe failed: {exc}") from exc
+                        self._streams[iid] = stream
+                        self._bindings[iid] = binding
+                elif action in ("execute", "resume"):
+                    if not stream:
+                        raise ValueError("start first")
+                    if args.get("confirm_motion") is not True:
+                        raise ValueError("confirm_motion: true required")
+                    if not stream.ready():
+                        raise ValueError(stream.input_error or "stale observation")
+                    stream.state = "running"
+                elif action != "info":
+                    return None
+                return {
+                    "instance_id": iid, "bound_side": binding[0], "mirror": binding[1],
+                    "input_contract": deepcopy(POSE_INPUT_CONTRACT),
+                    "control_interface": self._cfg.descriptor(), "settings": vars(self._cfg).copy(),
+                    **(stream.info() if stream else {"state": "idle", "input_ready": False}),
+                }
+            except ValueError as exc:
+                return {"state": "error", "error": str(exc)}
+
+    def accept(self, payload, instance_id=None):
+        with self._lock:
+            try:
+                stream = self._streams.get(self._resolve(instance_id))
+            except ValueError:
+                return False
+            return stream.accept(payload) if stream else False
+
+    def _message(self, iid, stream, msg):
+        with self._lock:
+            if self._streams.get(iid) is not stream:
+                return
+            try:
+                payload = json.loads(msg.data)
+            except (ValueError, TypeError, RecursionError):
+                stream.reject("invalid JSON")
+                return
+            stream.accept(payload)
+
+    def _tick(self, iid, stream):
+        with self._lock:
+            if self._streams.get(iid) is stream and stream.state == "running":
+                for side, hand in stream.hands.items():
+                    outcome = hand.sink.tick()
+                    if outcome:
+                        stream.rejects.append(f"{side}: {outcome.reason}")
