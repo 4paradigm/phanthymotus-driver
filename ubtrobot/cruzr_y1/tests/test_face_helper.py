@@ -273,13 +273,84 @@ class HelperTests(HelperCase):
         self.assertEqual(['adb', '-s', 'abc123', 'shell', 'ls'], seen[0])
 
     def test_an_adb_call_that_hangs_or_dies_is_answered_instead_of_raised(self):
-        board = load_helper()
+        # The serial is given, so that the call goes straight to adb: what is
+        # tried here is adb hanging, not which devices are connected.
+        with patch.dict(os.environ, {'FACE_HELPER_SCREEN': 'abc123'}):
+            board = load_helper()
         with patch.object(board.subprocess, 'run', side_effect=subprocess.TimeoutExpired('adb', 10)):
             result = board.adb('shell', 'ls')
         self.assertEqual(board.TIMEOUT_RC, result.returncode)
         with patch.object(board.subprocess, 'run', side_effect=OSError('adb missing')):
             result = board.adb('shell', 'ls')
         self.assertEqual(125, result.returncode)
+
+    def board_with_devices(self, reply):
+        """The helper with no serial given, and adb devices answering with `reply`."""
+        with patch.dict(os.environ, {'FACE_HELPER_SCREEN': ''}):
+            board = load_helper()
+        seen = []
+
+        def run(cmd, **kwargs):
+            seen.append(cmd)
+            if cmd == ['adb', 'devices']:
+                return subprocess.CompletedProcess(cmd, 0, reply, b'')
+            return subprocess.CompletedProcess(cmd, 0, b'ok', b'')
+        patcher = patch.object(board.subprocess, 'run', side_effect=run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return board, seen
+
+    def test_with_no_serial_given_the_one_device_on_the_board_is_used(self):
+        board, seen = self.board_with_devices(b'List of devices attached\nf353c153b92a4e98\tdevice\n')
+        board.adb('shell', 'ls')
+        self.assertEqual([['adb', 'devices'], ['adb', '-s', 'f353c153b92a4e98', 'shell', 'ls']], seen)
+
+    def test_the_devices_are_asked_for_once_and_then_remembered_for_a_while(self):
+        board, seen = self.board_with_devices(b'List of devices attached\nf353c153b92a4e98\tdevice\n')
+        for _ in range(3):
+            board.adb('shell', 'ls')
+            board.adb('push', 'a', 'b')
+        self.assertEqual(1, sum(1 for cmd in seen if cmd == ['adb', 'devices']))
+        self.assertEqual(6, len(seen) - 1)
+        board._devices_seen['at'] -= board.DEVICES_CACHE_S + 1
+        board.adb('shell', 'ls')
+        self.assertEqual(2, sum(1 for cmd in seen if cmd == ['adb', 'devices']))
+
+    def test_with_no_device_connected_nothing_is_sent_and_the_reason_is_given(self):
+        board, seen = self.board_with_devices(b'List of devices attached\n')
+        result = board.adb('shell', 'ls')
+        self.assertEqual(125, result.returncode)
+        self.assertEqual(b'screen_not_found:set_FACE_HELPER_SCREEN', result.stderr)
+        self.assertEqual([['adb', 'devices']], seen)
+
+    def test_with_more_than_one_device_none_is_chosen_and_the_serial_is_asked_for(self):
+        board, seen = self.board_with_devices(b'List of devices attached\nscreen123\tdevice\nphone456\tdevice\n')
+        result = board.adb('shell', 'ls')
+        self.assertEqual(125, result.returncode)
+        self.assertEqual(b'screen_not_found:set_FACE_HELPER_SCREEN', result.stderr)
+        self.assertEqual([['adb', 'devices']], seen)
+
+    def test_a_device_that_is_offline_or_unauthorised_does_not_count_as_connected(self):
+        board, seen = self.board_with_devices(b'List of devices attached\nscreen123\toffline\nphone456\tunauthorized\n')
+        result = board.adb('shell', 'ls')
+        self.assertEqual(125, result.returncode)
+        self.assertEqual([['adb', 'devices']], seen)
+
+    def test_when_asking_for_the_devices_hangs_nothing_is_sent_and_the_next_call_tries_again(self):
+        with patch.dict(os.environ, {'FACE_HELPER_SCREEN': ''}):
+            board = load_helper()
+        seen = []
+
+        def run(cmd, **kwargs):
+            seen.append(cmd)
+            if len(seen) == 1:
+                raise subprocess.TimeoutExpired('adb', 10)
+            return subprocess.CompletedProcess(cmd, 0, b'List of devices attached\nscreen123\tdevice\n', b'')
+        with patch.object(board.subprocess, 'run', side_effect=run):
+            self.assertEqual(125, board.adb('shell', 'ls').returncode)
+            self.assertEqual([['adb', 'devices']], seen)
+            board.adb('shell', 'ls')
+        self.assertEqual(['adb', '-s', 'screen123', 'shell', 'ls'], seen[2])
 
     def test_a_hung_screen_produces_a_timeout_reply_not_a_dropped_connection(self):
         def hang(*args, **kwargs):

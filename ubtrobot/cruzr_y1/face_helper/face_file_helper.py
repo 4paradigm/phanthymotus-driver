@@ -17,8 +17,10 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# The screen's adb serial: this board's value, overridable per robot.
-SCREEN = os.environ.get('FACE_HELPER_SCREEN', 'f353c153b92a4e98')
+# The screen's adb serial. Set FACE_HELPER_SCREEN to it on a robot whose head
+# screen is not the only adb device on the board. When it is not set, and
+# exactly one device is connected, that one is used.
+SCREEN = os.environ.get('FACE_HELPER_SCREEN', '')
 RESOURCE = '/oem/resource'
 BUILTIN = {'abnormal', 'black', 'blue', 'boot', 'charging', 'color', 'default', 'e_stop', 'fault',
            'full_battery', 'gray', 'green', 'low_battery', 'red', 'task_normal', 'task_paused', 'white'}
@@ -34,12 +36,53 @@ LOCK = threading.Lock()
 ADB_TIMEOUT = 10
 REQUEST_BUDGET_S = 25
 TIMEOUT_RC = 124
+# Asking adb which devices are connected is quick, and is not to be done for
+# every call: the answer is kept this long.
+DEVICES_CACHE_S = 5.0
+_devices_seen = {'at': None, 'serial': None}
+DEVICES_LOCK = threading.Lock()
+
+
+def one_device(timeout=ADB_TIMEOUT):
+    """The serial of the one adb device on the board; None when there is not exactly one.
+
+    Told apart by the caller: no device, and more than one, both leave no
+    serial to send to.
+    """
+    with DEVICES_LOCK:
+        now = time.monotonic()
+        if _devices_seen['at'] is not None and now - _devices_seen['at'] < DEVICES_CACHE_S:
+            return _devices_seen['serial']
+        try:
+            result = subprocess.run(['adb', 'devices'], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        serials = []
+        for line in result.stdout.decode('utf-8', 'replace').splitlines()[1:]:
+            words = line.split()
+            if len(words) >= 2 and words[1] == 'device':
+                serials.append(words[0])
+        serial = serials[0] if len(serials) == 1 else None
+        _devices_seen.update(at=now, serial=serial)
+        return serial
+
+
+def screen_serial():
+    """Which adb device the screen is, or None with the reason it is not known."""
+    if SCREEN:
+        return SCREEN, None
+    if one_device() is not None:
+        return _devices_seen['serial'], None
+    return None, 'screen_not_found:set_FACE_HELPER_SCREEN'
 
 
 def adb(*args, timeout=ADB_TIMEOUT):
     """Run adb, answering a failure instead of raising when adb hangs or dies."""
+    serial, error = screen_serial()
+    if serial is None:
+        return subprocess.CompletedProcess((), 125, b'', error.encode())
     try:
-        return subprocess.run(['adb', '-s', SCREEN, *args], stdin=subprocess.DEVNULL, capture_output=True,
+        return subprocess.run(['adb', '-s', serial, *args], stdin=subprocess.DEVNULL, capture_output=True,
                               timeout=timeout)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess((), TIMEOUT_RC, b'', b'adb timeout')

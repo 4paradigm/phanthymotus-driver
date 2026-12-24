@@ -63,6 +63,8 @@ Dockerfile只增加该卡片源文件，协议增加约1.2KB的Servo/BinarySenso
 
 `list`、`show(expression)`、`upload(file,name)`、`delete(target)`，以及 start/info/stop。按名称让头部表情屏显示一段循环播放的动画，直到被替换。该卡片不产生机械运动，不需要confirm_motion。
 
+**每台 Y1 都要先做一次手工部署，上传和删除才能用。** 需要在运控板上安装 `face-file-helper` 服务，再把它的口令文件复制到外挂主机，步骤见本节末尾的“安装 face-file-helper”。没有部署时，`show` 和 `list` 正常，`upload` 和 `delete` 返回 `face_helper_token_missing`。
+
 - **表情的范围**：原厂的 17 个表情都使用英文原名：default（待机）、task_normal（任务进行中）、task_paused（任务暂停）、abnormal（异常提醒）、boot（开机）、charging、full_battery、low_battery（充电和电量），以及 black、white、red、green、blue、gray（纯色画面）和 color（彩条），这 15 个可以显示；e_stop（急停）和 fault（故障）不能手动显示。此外还有配置项 `plugins.face.custom` 里的名称，以及通过本卡上传的自定义表情。原厂表情都不能被覆盖或删除，自定义表情也不能使用这些名称。
 - **查询名称**：`list` 返回全部可以显示的表情，每项包含名称、英文含义和来源（vendor、config、uploaded）；`info` 除表情屏状态外，返回相同格式的列表。上传或删除之后重新运行一次 `list` 就能看到变化。
 - **显示**：`show` 的 `expression` 是输入框，填入表情名称，例如 `task_normal`。只接受 `list` 列出的名称，其他名称返回 `expression_not_allowed`。e_stop 和 fault 由原厂在急停或故障时自动切换，手动显示它们会返回 `expression_not_showable`，这样头部屏幕上的急停画面只会来自真实的急停。任一安全来源报告急停或故障时拒绝更换表情，所有安全来源都无法读取时也拒绝，以免覆盖原厂的急停和故障画面。
