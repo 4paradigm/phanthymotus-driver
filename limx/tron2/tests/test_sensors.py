@@ -63,10 +63,10 @@ class StateTests(unittest.TestCase):
         self.assertEqual([j['name'] for j in packet['joints']], skeleton.JOINT_NAMES)
         self.assertEqual(packet['joints'][14]['q'], .14)
         self.assertEqual(packet['joints'][15]['q'], .15)
-        self.assertEqual(packet['joints'][3]['label'], '肘')
-        self.assertEqual(packet['joints'][3]['group'], '左臂')
-        self.assertEqual(packet['joints'][10]['group'], '右臂')
-        self.assertEqual(packet['joints'][14]['group'], '头部')
+        self.assertEqual(packet['joints'][3]['label'], 'Elbow')
+        self.assertEqual(packet['joints'][3]['group'], 'Left arm')
+        self.assertEqual(packet['joints'][10]['group'], 'Right arm')
+        self.assertEqual(packet['joints'][14]['group'], 'Head')
         self.assertAlmostEqual(packet['joints'][3]['q_deg'], math.degrees(.03))
         self.assertNotIn('imu_quat', packet)
         sample['data'] = state.joint_state(joints(names=list(reversed(skeleton.JOINT_NAMES))))
@@ -170,13 +170,16 @@ class CacheTests(unittest.TestCase):
             self.reader.accept_info(bad)
         self.assertFalse(self.reader.connected)
 
-    def test_auto_identity_is_bound_once_per_process(self):
+    def test_auto_identity_is_bound_once_per_connection(self):
         reader = RobotReader(settings(serial=''))
         reader.accept_info(info())
         self.assertEqual(reader.serial, 'DACH_TRON2A_TEST')
-        reader.disconnect('Disconnected')
         with self.assertRaises(ValueError):
             reader.accept_info(info('OTHER'))
+        reader.disconnect('Disconnected')
+        self.assertIsNone(reader.serial)
+        reader.accept_info(info('WF_TRON2A_TEST'))
+        self.assertEqual(reader.serial, 'WF_TRON2A_TEST')
 
 
 class JointPublicationTests(unittest.IsolatedAsyncioTestCase):
@@ -853,12 +856,12 @@ class PackagingTests(unittest.TestCase):
         from device import VERSION
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for name in ('main.py','device.py','vendor.py','arm_servo.py','stand.py','sit_down.py','walk.py','state.py','reset.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','ros2.py','config.yaml'):
+            for name in ('main.py','device.py','vendor.py','eef.py','vision_capture.py','wrist_ruler.py','bridge_client.py','depth_camera.py','action_states.py','arm_servo.py','stand.py','sit_down.py','walk.py','state.py','reset.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','ros2.py','config.yaml'):
                 shutil.copyfile(DRIVER/name, root/name)
             shutil.copytree(DRIVER/'resource', root/'resource')
             shutil.copytree(DRIVER/'head_follow', root/'head_follow')
             shutil.copytree(DRIVER.parents[1]/'common', root/'common')
-            script = ('from pathlib import Path; import main, device, vendor, state, ros2, common, skeleton; '
+            script = ('from pathlib import Path; import main, device, vendor, eef, vision_capture, wrist_ruler, bridge_client, depth_camera, action_states, state, ros2, common, skeleton; '
                 'assert "<robot" in skeleton.model()["urdf"]; '
                 'assert device.VERSION == '+repr(VERSION)+'; assert Path(common.__file__).parent.resolve() == Path('+
                 repr(str(root/'common'))+').resolve()')
@@ -870,10 +873,40 @@ class PackagingTests(unittest.TestCase):
         source = ast.parse((DRIVER/'vendor.py').read_text())
         calls = [n for n in ast.walk(source) if isinstance(n,ast.Call)
                  and isinstance(n.func,ast.Attribute) and n.func.attr == 'send_json']
-        self.assertEqual(len(calls),6)
+        self.assertEqual(len(calls),8)
         payloads = [{k.value:v for k,v in zip(c.args[0].keys,c.args[0].values)} for c in calls]
         literal = [p for p in payloads if isinstance(p['title'], ast.Constant)]
-        self.assertEqual({p['title'].value for p in literal}, {'request_get_joint_state', 'request_movej', 'request_moveh', 'request_servoj'})
+        self.assertEqual({p['title'].value for p in literal}, {
+            'request_enable_imu', 'request_get_joint_state', 'request_movej', 'request_moveh', 'request_servoj',
+        })
+        dynamic = [p for p in payloads if not isinstance(p['title'], ast.Constant)]
+        self.assertEqual(len(dynamic), 2)
+        # Bind each dynamic send_json call site to its enclosing method and exact allowed titles.
+        dynamic_sites = {}
+        for fn in (n for n in ast.walk(source) if isinstance(n, ast.AsyncFunctionDef)):
+            for call in (c for c in ast.walk(fn) if isinstance(c, ast.Call)
+                         and isinstance(c.func, ast.Attribute) and c.func.attr == 'send_json'):
+                kv = {k.value: v for k, v in zip(call.args[0].keys, call.args[0].values)}
+                if not isinstance(kv['title'], ast.Constant):
+                    self.assertIsInstance(kv['title'], ast.Name)
+                    self.assertEqual(kv['title'].id, 'title')
+                    dynamic_sites[fn.name] = {
+                        n.value for n in ast.walk(fn)
+                        if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                        and n.value.startswith('request_') and len(n.value) > len('request_')
+                    }
+        self.assertEqual(set(dynamic_sites), {'_move_pose_request', '_gripper_request'})
+        self.assertEqual(dynamic_sites['_move_pose_request'], {'request_get_move_pose', 'request_movep'})
+        self.assertEqual(dynamic_sites['_gripper_request'], {'request_get_limx_2fclaw_state', 'request_set_limx_2fclaw_cmd'})
+        # Verify EVERY caller of _gripper_request in vendor.py passes only whitelisted literal titles.
+        gripper_call_titles = set()
+        for fn in (n for n in ast.walk(source) if isinstance(n, ast.AsyncFunctionDef)):
+            for call in (c for c in ast.walk(fn) if isinstance(c, ast.Call)
+                         and isinstance(c.func, ast.Attribute) and c.func.attr == '_gripper_request'):
+                self.assertGreaterEqual(len(call.args), 1)
+                self.assertIsInstance(call.args[0], ast.Constant)
+                gripper_call_titles.add(call.args[0].value)
+        self.assertEqual(gripper_call_titles, {'request_get_limx_2fclaw_state', 'request_set_limx_2fclaw_cmd'})
         query = next(p for p in literal if p['title'].value == 'request_get_joint_state')
         self.assertEqual(query['data'].keys, [])
         for filename in ('motion.py','control.py','record.py','teach.py'):
@@ -900,7 +933,7 @@ class PackagingTests(unittest.TestCase):
                 with patch.dict(os.environ,CONFIG_PATH=str(path)), self.assertRaisesRegex(ValueError, 'read-only sensor'): load()
                 path.write_text(yaml.safe_dump(config))
                 with patch.dict(os.environ,CONFIG_PATH=str(path)):
-                    self.assertEqual(set(load()['enabled_cards']),{'battery', 'joints', 'loco_leg', 'loco_servo_arm', 'arm_control', 'move_head', 'pose', 'gripper', 'camera', 'camera_left', 'camera_right', 'head_visual_follow'})
+                    self.assertEqual(set(load()['enabled_cards']),{'action_states', 'eef', 'vision_capture', 'battery', 'joints', 'loco_leg', 'loco_servo_arm', 'arm_control', 'move_head', 'pose', 'gripper', 'camera', 'camera_left', 'camera_right', 'camera_depth', 'camera_left_depth', 'camera_right_depth', 'head_visual_follow'})
 
     def test_camera_only_and_fixed_source_configuration(self):
         load = self.function('load_settings')
