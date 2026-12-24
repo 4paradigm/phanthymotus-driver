@@ -638,8 +638,10 @@ class StatePlugin:
     def stop(self) -> None:
         self._running = False
 
-    def current_motion(self) -> tuple[str, list[str]]:
+    def current_motion(self, *, require_fresh: bool = False) -> tuple[str, list[str]]:
         with self._lock:
+            if require_fresh and self._snapshot("motion_state")["stale"]:
+                return "", []
             return self._current_motion, list(self._available_motions)
 
     def motion_snapshot(self) -> tuple[str, list[str], int]:
@@ -3384,17 +3386,31 @@ class SafeMotionModePlugin:
         self._last_confirmed_mode = mode
         return self._completed(mode, origin, path, final.get("current", current), changed=True)
 
-    def request_target(self, target: str, args: dict, *, expected_actions=None) -> dict:
-        """Internal raw-state request used by the separate dance facade."""
+    def request_target(
+        self, target: str, args: dict, *, expected_actions=None,
+        exact_from: str | None = None, reassert: bool = False,
+    ) -> dict:
+        """Request a firmware state internally for dance or gait."""
         args = dict(args or {})
         force = bool(args.get("force", False))
         wait = bool(args.get("wait", True))
         timeout = float(args.get("timeout_sec", self._config["control"]["mode_transition_timeout_sec"]))
-        current, available = self._state.current_motion()
         target = str(target or "")
+        if exact_from is not None:
+            # Gait transitions must match the actual firmware names. The
+            # posture aliases group walk, rl_basic and lower_body_balance.
+            current, available = self._state.current_motion(require_fresh=True)
+            if not current:
+                return {"state": "rejected", "error": "motion state is stale", "current": current}
+            allowed = (current == exact_from and target in available) or (
+                reassert and current == target
+            )
+        else:
+            current, available = self._state.current_motion()
+            allowed = force or _motion_mode_matches_any(target, available)
         if not target:
             return {"state": "rejected", "error": "target motion is required", "current": current}
-        if (not available or not _motion_mode_matches_any(target, available)) and not force:
+        if not allowed:
             return {
                 "state": "rejected",
                 "error": f"no available transition for {target} from {current}",
@@ -8332,7 +8348,7 @@ class GaitPlugin:
     PREFIX = "gait"
     _RESTORE_TIMEOUT_SEC = 2.0
 
-    def __init__(self, config: dict, motion_mode: "MotionModePlugin", state: StatePlugin):
+    def __init__(self, config: dict, motion_mode: SafeMotionModePlugin, state: StatePlugin):
         self._motion_mode = motion_mode
         self._state = state
         plugin_config = config.get("plugins", {}).get("gait", {})
@@ -8464,7 +8480,7 @@ class GaitPlugin:
 
     def _status(self) -> dict:
         settling = self._refresh_selection_settling()
-        current, available = self._state.current_motion()
+        current, available = self._state.current_motion(require_fresh=True)
         profile = self._profile_for_motion(current)
         with self._selection_lock:
             selecting = self._selection_action_id is not None
@@ -8489,7 +8505,7 @@ class GaitPlugin:
         }
 
     def _list_profiles(self) -> dict:
-        current, available = self._state.current_motion()
+        current, available = self._state.current_motion(require_fresh=True)
         profiles = []
         for name, definition in self._profiles.items():
             resolved = self._resolve(name, current, available)
@@ -8509,6 +8525,27 @@ class GaitPlugin:
             "profiles": profiles,
         }
 
+    def _request_transition(self, *, restore: bool = False) -> dict:
+        # Called under _selection_lock. Reasserting the origin supersedes a
+        # pending request even when feedback still shows the original state.
+        origin, target = self._selection_origin, self._selection_target
+        return self._motion_mode.request_target(
+            origin if restore else target,
+            {"force": False, "wait": False},
+            exact_from=target if restore else origin,
+            reassert=restore,
+        )
+
+    def _restore_origin_locked(self) -> dict:
+        _, _, generation = self._motion_feedback_snapshot()
+        try:
+            result = self._request_transition(restore=True)
+        except Exception as exc:
+            result = {"error": str(exc)}
+        self._selection_restore_requested = result.get("state") == "requested"
+        self._selection_restore_generation = generation
+        return result
+
     def _select(self, args: dict) -> dict:
         requested_profile = str(args.get("gait", ""))
         profile = GAIT_PROFILE_ALIASES.get(
@@ -8516,7 +8553,9 @@ class GaitPlugin:
         )
         if profile not in self._profiles:
             return {"error": f"unknown gait: {profile}", "gaits": list(self._profiles)}
-        current, available = self._state.current_motion()
+        current, available = self._state.current_motion(require_fresh=True)
+        if not current:
+            return {"state": "rejected", "error": "motion state is missing or stale"}
         target = self._resolve(profile, current, available)
         if target is None:
             return {
@@ -8542,11 +8581,7 @@ class GaitPlugin:
                     if cancel_event.is_set():
                         result = {"state": "cancelled"}
                     else:
-                        result = self._motion_mode.dispatch("switch", {
-                            "target": target,
-                            "force": False,
-                            "wait": False,
-                        })
+                        result = self._request_transition()
                 if "error" in result:
                     completion = "error"
                 else:
@@ -8561,7 +8596,7 @@ class GaitPlugin:
                             result = {"state": "cancelled"}
                             break
                         current_motion, available_motion = (
-                            self._state.current_motion()
+                            self._state.current_motion(require_fresh=True)
                         )
                         if current_motion == target:
                             result = {
@@ -8586,28 +8621,7 @@ class GaitPlugin:
                         with self._selection_lock:
                             if self._selection_action_id == action_id:
                                 cancel_event.set()
-                                _, _, restore_generation = (
-                                    self._motion_feedback_snapshot()
-                                )
-                                try:
-                                    restore_result = (
-                                        self._motion_mode.dispatch("switch", {
-                                            "target": self._selection_origin,
-                                            "force": True,
-                                            "wait": False,
-                                        })
-                                        if self._selection_origin
-                                        else {"state": "not_requested"}
-                                    )
-                                except Exception as exc:
-                                    restore_result = {"error": str(exc)}
-                                self._selection_restore_requested = (
-                                    bool(self._selection_origin)
-                                    and "error" not in restore_result
-                                )
-                                self._selection_restore_generation = (
-                                    restore_generation
-                                )
+                                self._restore_origin_locked()
                     if result.get("state") == "cancelled":
                         completion = "cancelled"
                     elif result.get("state") in (
@@ -8739,19 +8753,6 @@ class GaitPlugin:
                 if not self._selection_settling:
                     return {"state": "idle"}
                 origin = self._selection_settle_origin
-                _, _, restore_generation = self._motion_feedback_snapshot()
-                try:
-                    restore_result = self._motion_mode.dispatch("switch", {
-                        "target": origin,
-                        "force": True,
-                        "wait": False,
-                    })
-                except Exception as exc:
-                    restore_result = {"error": str(exc)}
-                self._selection_restore_requested = (
-                    "error" not in restore_result
-                )
-                self._selection_restore_generation = restore_generation
                 retrying_settle = True
             else:
                 retrying_settle = False
@@ -8759,23 +8760,7 @@ class GaitPlugin:
                 origin = self._selection_origin
                 target = self._selection_target
                 cancel_event.set()
-                _, _, restore_generation = self._motion_feedback_snapshot()
-                try:
-                    restore_result = (
-                        self._motion_mode.dispatch("switch", {
-                            "target": origin,
-                            "force": True,
-                            "wait": False,
-                        })
-                        if origin
-                        else {"state": "not_requested"}
-                    )
-                except Exception as exc:
-                    restore_result = {"error": str(exc)}
-                self._selection_restore_requested = (
-                    bool(origin) and "error" not in restore_result
-                )
-                self._selection_restore_generation = restore_generation
+            restore_result = self._restore_origin_locked()
         if retrying_settle:
             settling = self._refresh_selection_settling()
             return {
