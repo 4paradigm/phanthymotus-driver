@@ -339,21 +339,19 @@ class TestQ1TeleopControl(unittest.TestCase):
         self.assertTrue(card.info()["engaged"])
         return card, clock, link
 
-    def test_overrun_does_not_wait_for_another_scheduler_slot(self):
+    def test_overrun_waits_for_the_next_scheduled_slot(self):
         from unittest.mock import patch
 
         card, _, _, _, _ = self._make_card()
         closed = Mock()
-        closed.is_set.side_effect = [False, False, True]
+        closed.is_set.side_effect = [False, True]
         with patch.object(card, "step") as step, patch(
-            "teleop_control.time.perf_counter", side_effect=[0.0, 0.025, 0.025, 0.030]
+            "teleop_control.time.perf_counter", side_effect=[0.0, 0.025]
         ):
             card._loop(closed)
 
-        waits = [call.args[0] for call in closed.wait.call_args_list]
-        self.assertEqual(step.call_count, 2)
-        self.assertEqual(waits[0], 0.0)
-        self.assertAlmostEqual(waits[1], 0.015)
+        step.assert_called_once_with(closed)
+        self.assertAlmostEqual(closed.wait.call_args.args[0], 0.015)
 
     def test_live_velocity_matches_sink_clamp_with_and_without_ipc_delay(self):
         from teleop_kinematics import DUAL_ARM_INDICES

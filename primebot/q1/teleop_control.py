@@ -829,12 +829,14 @@ class Q1TeleopControlCard:
 
     def _loop(self, closed: threading.Event) -> None:
         period_s = 1.0 / self._rate_hz
+        deadline = time.perf_counter()
         while not closed.is_set():
-            tick_started = time.perf_counter()
             self.step(closed)
-            # A long tick has already used its period. Start the next one
-            # without waiting for another slot or replaying missed ticks.
-            closed.wait(max(0.0, period_s - (time.perf_counter() - tick_started)))
+            deadline += period_s
+            now = time.perf_counter()
+            if deadline < now:
+                deadline += (1 + int((now - deadline) / period_s)) * period_s
+            closed.wait(max(0.0, deadline - now))
 
     def step(self, closed: threading.Event | None = None) -> dict | None:
         with self._tick_lock:
