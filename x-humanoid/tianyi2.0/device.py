@@ -56,6 +56,7 @@ x-humanoid/tianyi2.0/device.py — 天轶2.0 Pro 设备插件。
 
 from __future__ import annotations
 
+from collections import deque
 import copy
 import json
 import math
@@ -85,6 +86,61 @@ _RELIABLE_QOS = QoSProfile(
     depth=10,
     durability=DurabilityPolicy.VOLATILE,
 )
+
+_RELIABLE_LATEST_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+    durability=DurabilityPolicy.VOLATILE,
+)
+
+
+def _subscribe_throttled_raw(node, msg_type, topic: str, callback, qos, min_interval_s: float):
+    """Subscribe with raw=True and skip excess messages before CDR deserialization.
+
+    High-rate bodyctrl topics (/arm, /waist, /leg at ~497 Hz; /head at ~400 Hz;
+    /arm_6dof_* at ~100 Hz) otherwise burn 31-57% CPU deserializing thousands of
+    nested ROS messages/s under the Python GIL. Keeping raw CDR bytes and
+    deserializing at most once per `min_interval_s` matches the pattern proven
+    in weigh.py while staying compatible with offline test mocks that do not
+    accept `raw=True` or pass pre-built message objects directly.
+    """
+    last = [None]
+
+    def _make_raw_cb(deserialize_fn):
+        def _on_raw(data):
+            now = time.monotonic()
+            if min_interval_s > 0.0 and last[0] is not None and (now - last[0]) < min_interval_s:
+                return
+            msg = (
+                deserialize_fn(bytes(data), msg_type)
+                if isinstance(data, (bytes, bytearray, memoryview))
+                else data
+            )
+            last[0] = now
+            callback(msg)
+        return _on_raw
+
+    try:
+        from rclpy.serialization import deserialize_message
+    except ImportError:
+        deserialize_message = None
+
+    if deserialize_message is not None:
+        try:
+            return node.create_subscription(
+                msg_type, topic, _make_raw_cb(deserialize_message), qos, raw=True)
+        except TypeError:
+            pass
+
+    def _on_msg(msg):
+        now = time.monotonic()
+        if min_interval_s > 0.0 and last[0] is not None and (now - last[0]) < min_interval_s:
+            return
+        last[0] = now
+        callback(msg)
+
+    return node.create_subscription(msg_type, topic, _on_msg, qos)
 
 # ── Motor ID → Joint Name 映射 ───────────────────────────────────────────────
 
@@ -553,6 +609,27 @@ class _JointCommandFeedback:
 class StatePlugin:
     """关节状态 + 电池 + 急停 + 力传感器 + URDF 模型"""
 
+    # Timestamped motor history shared with HeadBodyMountSource so TF-absent
+    # FK fallback does not open duplicate /leg, /waist, /head subscriptions.
+    _MOTOR_HISTORY_REQUIRED = {
+        "leg": (51, 52),
+        "waist": (31, 32),
+        "head": (1, 2, 3),
+    }
+    _MOTOR_HISTORY_MAX_BRACKET_GAP_NS = 200_000_000  # 200 ms
+    _MOTOR_HISTORY_MAX_HOLD_AGE_NS = 100_000_000     # 100 ms
+    # Raw-CDR decode intervals for high-rate bodyctrl topics:
+    # 50 Hz (20 ms) for leg/waist/head keeps FK bracket gap 10x tighter than the
+    # 200 ms tolerance and serves 30 Hz skeleton output; 40 Hz (25 ms) for arm
+    # (14 motors/msg) feeds 30 Hz skeleton; 5 Hz (200 ms) matches force publish.
+    _MOTOR_SUB_INTERVALS_S = {
+        "head": ("/head/status", 0.02),
+        "waist": ("/waist/status", 0.02),
+        "leg": ("/leg/status", 0.02),
+        "arm": ("/arm/status", 0.025),
+    }
+    _FORCE_SUB_INTERVAL_S = 0.2
+
     def __init__(self, plugin_config: dict, namespace: str, ros2):
         self._ns = namespace
         self._ros2 = ros2
@@ -566,6 +643,11 @@ class StatePlugin:
         self._force_left = {}
         self._force_right = {}
         self._lock = threading.Lock()
+        self._motor_history_lock = threading.Lock()
+        self._motor_history = {
+            group: deque(maxlen=128) for group in self._MOTOR_HISTORY_REQUIRED
+        }
+        self._host_clock_fn = time.time_ns
         self._joints_only = bool(plugin_config.get("joints_only", False))
         self._publish_joints_enabled = bool(plugin_config.get("publish_joints", True))
         self._last_joints_publish_at = 0.0
@@ -650,10 +732,17 @@ class StatePlugin:
             from bodyctrl_msgs.msg import MotorStatusMsg, PowerBatteryStatus, PowerBoardKeyStatus
             from geometry_msgs.msg import WrenchStamped
 
-            # Subscribe to motor status topics
-            for topic in ["/head/status", "/arm/status", "/waist/status", "/leg/status"]:
-                self._sub_node.create_subscription(
-                    MotorStatusMsg, topic, self._on_motor_status, _RELIABLE_QOS)
+            # Subscribe to high-rate motor status topics with raw=True throttling
+            # so excess ~400-497 Hz frames are dropped before CDR deserialization.
+            for group, (topic, min_interval_s) in self._MOTOR_SUB_INTERVALS_S.items():
+                _subscribe_throttled_raw(
+                    self._sub_node,
+                    MotorStatusMsg,
+                    topic,
+                    lambda msg, g=group: self._on_motor_status(msg, group=g),
+                    _RELIABLE_LATEST_QOS,
+                    min_interval_s,
+                )
 
             if not self._joints_only:
                 # Battery
@@ -664,11 +753,13 @@ class StatePlugin:
                 self._sub_node.create_subscription(
                     PowerBoardKeyStatus, "/power/board/key_status", self._on_estop, _RELIABLE_QOS)
 
-                # Force sensors (100Hz, throttle to 5Hz in callback)
-                self._sub_node.create_subscription(
-                    WrenchStamped, "/arm_6dof_left", self._on_force_left, _RELIABLE_QOS)
-                self._sub_node.create_subscription(
-                    WrenchStamped, "/arm_6dof_right", self._on_force_right, _RELIABLE_QOS)
+                # Force sensors (100Hz raw, deserialize at 5Hz before CDR decode)
+                _subscribe_throttled_raw(
+                    self._sub_node, WrenchStamped, "/arm_6dof_left",
+                    self._on_force_left, _RELIABLE_LATEST_QOS, self._FORCE_SUB_INTERVAL_S)
+                _subscribe_throttled_raw(
+                    self._sub_node, WrenchStamped, "/arm_6dof_right",
+                    self._on_force_right, _RELIABLE_LATEST_QOS, self._FORCE_SUB_INTERVAL_S)
 
             print("[StatePlugin] subscriptions created")
         except ImportError as e:
@@ -693,17 +784,85 @@ class StatePlugin:
     def stop(self):
         self._running = False
 
-    def _on_motor_status(self, msg):
+    def _record_motor_history(
+        self, group: str, positions: dict[int, float], *, stamp_ns: int | None = None
+    ) -> None:
+        required = self._MOTOR_HISTORY_REQUIRED.get(group)
+        if required is None:
+            return
+        if stamp_ns is None:
+            stamp_ns = int(self._host_clock_fn())
+        if type(stamp_ns) is not int or stamp_ns <= 0:
+            return
+        if not all(mid in positions and math.isfinite(positions[mid]) for mid in required):
+            return
+        entry = {mid: float(positions[mid]) for mid in required}
+        with self._motor_history_lock:
+            buf = self._motor_history[group]
+            if buf and stamp_ns <= buf[-1][0]:
+                if stamp_ns == buf[-1][0]:
+                    buf[-1] = (stamp_ns, entry)
+                return
+            buf.append((stamp_ns, entry))
+
+    def sample_motor_positions(self, group: str, stamp_ns: int) -> dict[int, float] | None:
+        """Interpolate cached Orin host_realtime-stamped motor positions at `stamp_ns`."""
+        required = self._MOTOR_HISTORY_REQUIRED.get(group)
+        if required is None or type(stamp_ns) is not int or stamp_ns <= 0:
+            return None
+        with self._motor_history_lock:
+            buf = self._motor_history[group]
+            n = len(buf)
+            if n == 0:
+                return None
+            last_t, last_p = buf[-1]
+            if stamp_ns >= last_t:
+                if stamp_ns - last_t <= self._MOTOR_HISTORY_MAX_HOLD_AGE_NS:
+                    return dict(last_p)
+                return None
+            if n >= 2 and stamp_ns >= buf[0][0]:
+                for idx in range(n - 2, -1, -1):
+                    ta, pa = buf[idx]
+                    tb, pb = buf[idx + 1]
+                    if ta <= stamp_ns <= tb:
+                        if tb - ta > self._MOTOR_HISTORY_MAX_BRACKET_GAP_NS or tb == ta:
+                            return None
+                        alpha = (stamp_ns - ta) / float(tb - ta)
+                        return {mid: pa[mid] + alpha * (pb[mid] - pa[mid]) for mid in required}
+            if abs(stamp_ns - last_t) <= self._MOTOR_HISTORY_MAX_HOLD_AGE_NS:
+                return dict(last_p)
+            return None
+
+    def _on_motor_status(self, msg, *, group: str | None = None, stamp_ns: int | None = None):
+        # Stamp on Orin host_realtime receipt so motor history shares the exact
+        # clock domain as Orbbec depth headers (body controller clock can differ).
+        host_stamp_ns = int(self._host_clock_fn()) if stamp_ns is None else stamp_ns
+        updates = {}
+        positions = {}
+        for s in msg.status:
+            pos = float(s.pos)
+            try:
+                positions[int(s.name)] = pos
+            except (TypeError, ValueError):
+                pass
+            updates[s.name] = {
+                "pos": pos,
+                "speed": s.speed,
+                "current": s.current,
+                "temp": s.temperature,
+                "error": s.error,
+            }
+        if group is not None:
+            self._record_motor_history(group, positions, stamp_ns=host_stamp_ns)
+        else:
+            for inferred_group, required in self._MOTOR_HISTORY_REQUIRED.items():
+                if all(mid in positions for mid in required):
+                    self._record_motor_history(inferred_group, positions, stamp_ns=host_stamp_ns)
         with self._lock:
-            for s in msg.status:
-                self._joint_data[s.name] = {
-                    "pos": s.pos,
-                    "speed": s.speed,
-                    "current": s.current,
-                    "temp": s.temperature,
-                    "error": s.error,
-                }
-            self._publish_joints_locked()
+            self._joint_data.update(updates)
+            out_msg = self._take_joints_message_locked()
+        if out_msg is not None:
+            self._pub_joints.publish(out_msg)
 
     def _on_hand_state(self, side: str, msg) -> None:
         values = {finger: None for finger in _SKELETON_HAND_ORDER}
@@ -738,7 +897,9 @@ class StatePlugin:
                 "received_timestamp_ms": int(time.time() * 1000),
                 "message_timestamp_ms": message_timestamp_ms,
             }
-            self._publish_joints_locked()
+            out_msg = self._take_joints_message_locked()
+        if out_msg is not None:
+            self._pub_joints.publish(out_msg)
 
     def _on_battery(self, msg):
         with self._lock:
@@ -762,12 +923,11 @@ class StatePlugin:
                 "is_power_on": msg.is_power_on.data,
             }
 
-    _force_last_pub = 0
+    _force_last_left = 0.0
+    _force_last_right = 0.0
 
     def _on_force_left(self, msg):
-        now = time.time()
-        if now - self._force_last_pub < 0.2:  # 5Hz throttle
-            return
+        self._force_last_left = time.monotonic()
         with self._lock:
             self._force_left = {
                 "fx": msg.wrench.force.x,
@@ -779,6 +939,7 @@ class StatePlugin:
             }
 
     def _on_force_right(self, msg):
+        self._force_last_right = time.monotonic()
         with self._lock:
             self._force_right = {
                 "fx": msg.wrench.force.x,
@@ -861,17 +1022,23 @@ class StatePlugin:
 
         return {"joints": joints, "timestamp_ms": now_ms, "hands": hands}
 
-    def _publish_joints_locked(self, force: bool = False) -> None:
-        """Publish a fresh skeleton as soon as feedback arrives, capped at 30 Hz."""
+    def _take_joints_message_locked(self, force: bool = False):
+        """Build a skeleton String message when due (capped at 30 Hz); publish outside lock."""
         if not self._publish_joints_enabled or self._pub_joints is None or not self._joint_data:
-            return
+            return None
         now = time.monotonic()
         if not force and now - self._last_joints_publish_at < self._joints_publish_interval:
-            return
+            return None
         msg = String()
         msg.data = json.dumps(self._build_joints_payload_locked())
-        self._pub_joints.publish(msg)
         self._last_joints_publish_at = now
+        return msg
+
+    def _publish_joints_locked(self, force: bool = False) -> None:
+        """Publish a fresh skeleton as soon as feedback arrives, capped at 30 Hz."""
+        msg = self._take_joints_message_locked(force=force)
+        if msg is not None:
+            self._pub_joints.publish(msg)
 
     def _publish_loop(self):
         """Publish aggregated state at 10Hz for joints, 1Hz for battery/estop."""
@@ -880,29 +1047,37 @@ class StatePlugin:
             time.sleep(0.1)  # 10Hz
             joint_counter += 1
 
-            # Publish joints
+            # Publish joints (socket I/O outside self._lock)
             with self._lock:
-                self._publish_joints_locked(force=True)
+                joints_msg = self._take_joints_message_locked(force=True)
+            if joints_msg is not None:
+                self._pub_joints.publish(joints_msg)
 
-            # 1Hz for battery/estop/force
+            # 1Hz for battery/estop
             if joint_counter % 10 == 0:
                 with self._lock:
-                    if self._battery:
-                        msg = String()
-                        msg.data = json.dumps(self._battery)
-                        self._pub_battery.publish(msg)
-                    if self._estop:
-                        msg = String()
-                        msg.data = json.dumps(self._estop)
-                        self._pub_estop.publish(msg)
+                    battery_data = json.dumps(self._battery) if self._battery else None
+                    estop_data = json.dumps(self._estop) if self._estop else None
+                if battery_data is not None and self._pub_battery is not None:
+                    msg = String()
+                    msg.data = battery_data
+                    self._pub_battery.publish(msg)
+                if estop_data is not None and self._pub_estop is not None:
+                    msg = String()
+                    msg.data = estop_data
+                    self._pub_estop.publish(msg)
 
             # 5Hz for force
             if joint_counter % 2 == 0:
                 with self._lock:
-                    if self._force_left or self._force_right:
-                        msg = String()
-                        msg.data = json.dumps({"left": self._force_left, "right": self._force_right})
-                        self._pub_force.publish(msg)
+                    force_data = (
+                        json.dumps({"left": self._force_left, "right": self._force_right})
+                        if (self._force_left or self._force_right) else None
+                    )
+                if force_data is not None and self._pub_force is not None:
+                    msg = String()
+                    msg.data = force_data
+                    self._pub_force.publish(msg)
 
     def dispatch(self, action_or_tool: str, args: dict) -> dict:
         # Resource tool: model
@@ -951,8 +1126,11 @@ class StatePlugin:
 class CameraPlugin:
     """Orbbec 头部 RGB 相机 — 独立编码线程避免阻塞executor"""
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2):
+    def __init__(self, plugin_config: dict, namespace: str, ros2, *, shared_source=None):
         self._ns = namespace
+        self._monitor_only = shared_source is not None
+        if shared_source is not None:
+            shared_source.color_monitor = self._on_image_grab
         self._ros2 = ros2
         self._topic = f"/{namespace}/camera/head"
         self._running = False
@@ -981,11 +1159,11 @@ class CameraPlugin:
         self._watchdog_restarts = 0      # 本次 arm 周期内看门狗重启过几次
         self._watchdog_gave_up = False   # 已经报过「放弃」，别刷屏
 
-        self._sub_node = Node("tianyi2_camera_sub", context=ros2.ctx_tianyi)
-        ros2.executor_tianyi.add_node(self._sub_node)
-
-        self._pub_node = Node("tianyi2_camera_pub", context=ros2.ctx_core)
-        ros2.executor_core.add_node(self._pub_node)
+        if not self._monitor_only:
+            self._sub_node = Node("tianyi2_camera_sub", context=ros2.ctx_tianyi)
+            ros2.executor_tianyi.add_node(self._sub_node)
+            self._pub_node = Node("tianyi2_camera_pub", context=ros2.ctx_core)
+            ros2.executor_core.add_node(self._pub_node)
 
     def get_tool(self) -> dict:
         return {
@@ -1053,11 +1231,11 @@ class CameraPlugin:
                 self._last_encode_error = ""
 
             # Publish JPEG as CompressedImage
-            if self._pub is None:
+            if not self._monitor_only and self._pub is None:
                 self._pub = self._pub_node.create_publisher(CompressedImage, self._topic, _LOW_LAT_QOS)
 
             # Subscribe - callback just grabs the frame, doesn't encode
-            if self._subscription is None:
+            if not self._monitor_only and self._subscription is None:
                 self._subscription = self._sub_node.create_subscription(
                     Image, "/ob_camera_head/color/image_raw", self._on_image_grab, _RELIABLE_QOS)
 
@@ -1068,7 +1246,9 @@ class CameraPlugin:
             self._watchdog_gave_up = False
 
             # Separate encoding thread - avoids blocking executor
-            if previous is not None and previous.is_alive():
+            if self._monitor_only:
+                pass  # The shared calibrated producer owns JPEG publication.
+            elif previous is not None and previous.is_alive():
                 # Refused to exit within the grace period. It observes the flag
                 # we just re-armed and resumes, so don't stack a second one.
                 print("[CameraPlugin] WARNING: previous encode thread still running, reusing it")
@@ -1083,7 +1263,8 @@ class CameraPlugin:
                     name="tianyi2-camera-watchdog")
                 self._watchdog_thread.start()
 
-            print("[CameraPlugin] subscription + encode thread created", flush=True)
+            print("[CameraPlugin] camera monitor armed" if self._monitor_only else
+                  "[CameraPlugin] subscription + encode thread created", flush=True)
 
     @staticmethod
     def _ensure_orbbec_service():
@@ -1229,6 +1410,8 @@ else:
             return
         # 看门狗的唯一存活信号。放在锁外、只写一个 float —— 这是 30fps 的路径。
         self._last_frame_at = time.time()
+        if self._monitor_only:
+            return
         with self._frame_lock:
             if self._running:
                 self._latest_frame = (msg, getattr(self, "_frame_generation", 0))
@@ -1321,17 +1504,41 @@ else:
     _NSENTER = ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--"]
 
     @classmethod
-    def _restart_orbbec_service(cls) -> str | None:
-        """无条件重启主机上的 orbbec_head。成功返回 None，失败返回原因。
+    def _orbbec_host_clock_step_ns(cls) -> int | None:
+        import subprocess
+        from capture_clock import sample_host_clocks
+
+        try:
+            result = subprocess.run(
+                cls._NSENTER + [
+                    "busctl", "--json=short", "call", "org.freedesktop.systemd1",
+                    "/org/freedesktop/systemd1/unit/orbbec_5fhead_2eservice",
+                    "org.freedesktop.DBus.Properties", "GetAll", "s",
+                    "org.freedesktop.systemd1.Service",
+                ], check=True, capture_output=True, text=True, timeout=2)
+            properties, = json.loads(result.stdout)["data"]
+            start_wall = properties["ExecMainStartTimestamp"]["data"]
+            start_mono = properties["ExecMainStartTimestampMonotonic"]["data"]
+            wall, mono = sample_host_clocks(time)
+            if start_wall > 0 and 0 < start_mono * 1000 <= mono:
+                return (wall - mono) - (start_wall - start_mono) * 1000
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            print(f"[CameraPlugin] cannot check Orbbec host clock: {error}", flush=True)
+        return None
+
+    @classmethod
+    def _restart_orbbec_service(cls, *, startup_recovery=False) -> str | None:
+        """重启主机上的 orbbec_head。成功返回 None，失败返回原因。
 
         和 `_ensure_orbbec_service` 区别开：那个是「必要时才动」（active 且配置没变
         就不碰正在跑的流），看门狗要的恰恰是「它看着是 active 但其实死了，给我重启」。
         """
         import subprocess
         try:
+            action = "try-restart" if startup_recovery else "restart"
             subprocess.run(
-                cls._NSENTER + ["systemctl", "restart", "orbbec_head.service"],
-                check=True, capture_output=True, text=True, timeout=30)
+                cls._NSENTER + ["systemctl", action, "orbbec_head.service"],
+                check=True, capture_output=True, text=True, timeout=4 if startup_recovery else 30)
             return None
         except Exception as e:
             return str(e)
@@ -1609,6 +1816,15 @@ class CameraSnapshotPlugin:
         with self._frame_lock:
             self._latest_frame = msg
 
+    def _wait_for_frame(self, timeout: float = 2.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._frame_lock:
+                frame = self._latest_frame
+            if frame is not None or time.monotonic() >= deadline or not self._running:
+                return frame
+            time.sleep(0.02)
+
     def dispatch(self, action: str, args: dict) -> dict:
         if action == "start":
             try:
@@ -1650,11 +1866,15 @@ class CameraSnapshotPlugin:
                 stem = self._file_stem(args, "video_name") or self._default_stem("VID")
             except ValueError as e:
                 return {"error": str(e)}
+            if not self._running:
+                try:
+                    self.start()
+                except Exception as e:
+                    return {"error": f"camera snapshot initialization failed: {e}"}
             with self._recording_lock:
                 if self._recording_thread and self._recording_thread.is_alive():
                     return {"error": f"recording already active: {Path(self._recording_path).name}"}
-                with self._frame_lock:
-                    first = self._latest_frame
+                first = self._wait_for_frame()
                 if first is None:
                     return {"error": "no camera frame received yet"}
                 path = self._native_dir / f"{stem}.mp4"
@@ -1693,8 +1913,7 @@ class CameraSnapshotPlugin:
                     self.start()
                 except Exception as e:
                     return {"error": f"camera snapshot initialization failed: {e}"}
-            with self._frame_lock:
-                first = self._latest_frame
+            first = self._wait_for_frame()
             if first is None:
                 return {"error": "no camera frame received yet"}
             writer = None
@@ -1735,8 +1954,7 @@ class CameraSnapshotPlugin:
             except Exception as e:
                 return {"error": f"camera snapshot initialization failed: {e}"}
 
-        with self._frame_lock:
-            msg = self._latest_frame
+        msg = self._wait_for_frame()
         if msg is None:
             return {
                 "error": "no camera frame received yet",
@@ -1828,7 +2046,7 @@ class _JsonSensor:
 
 class ImuPlugin(_JsonSensor):
     """Bridge the head Orbbec camera's accelerometer and gyroscope to Agent Core."""
-    def __init__(self, plugin_config, namespace, ros2):
+    def __init__(self, plugin_config, namespace, ros2, *, shared_source=None):
         self._running = False
         self._topic = f"/{namespace}/state/imu"
         self._last_pub = 0.0
@@ -1839,13 +2057,21 @@ class ImuPlugin(_JsonSensor):
             "reason": "waiting_for_upstream_imu",
         }
         self._subscriptions = []  # Keep rclpy subscriptions alive for the plugin lifetime.
+        self._sample_ready = threading.Condition()
+        self._pending_samples = {}
+        self._pub_thread = None
+        self._publish_lock = threading.RLock()
         self._camera_acceleration = None
         self._camera_acceleration_timestamp_ms = None
         self._camera_angular_velocity = None
         self._camera_angular_velocity_timestamp_ms = None
-        self._sub_node = Node("tianyi2_imu_sub", context=ros2.ctx_tianyi)
+        self._sub_node = None
+        if shared_source is None:
+            self._sub_node = Node("tianyi2_imu_sub", context=ros2.ctx_tianyi)
+            ros2.executor_tianyi.add_node(self._sub_node)
+        else:
+            shared_source.imu_observer = self._receive_shared_imu
         self._pub_node = Node("tianyi2_imu_pub", context=ros2.ctx_core)
-        ros2.executor_tianyi.add_node(self._sub_node)
         ros2.executor_core.add_node(self._pub_node)
         self._pub = self._pub_node.create_publisher(String, self._topic, _LOW_LAT_QOS)
 
@@ -1865,13 +2091,20 @@ class ImuPlugin(_JsonSensor):
         are emitted.
         """
         from sensor_msgs.msg import Imu as RosImu
+        if self._running:
+            return
+        if self._pub_thread is not None:
+            self._pub_thread.join(timeout=1)
+            if self._pub_thread.is_alive():
+                raise RuntimeError('IMU display worker did not stop')
         self._running = True
-        self._subscriptions = [
-            self._sub_node.create_subscription(
-                RosImu, "/ob_camera_head/accel/sample", self._on_camera_accel, _LOW_LAT_QOS),
-            self._sub_node.create_subscription(
-                RosImu, "/ob_camera_head/gyro/sample", self._on_camera_gyro, _LOW_LAT_QOS),
-        ]
+        if self._sub_node is not None and not self._subscriptions:
+            self._subscriptions = [
+                self._sub_node.create_subscription(
+                    RosImu, "/ob_camera_head/accel/sample", self._on_camera_accel, _LOW_LAT_QOS),
+                self._sub_node.create_subscription(
+                    RosImu, "/ob_camera_head/gyro/sample", self._on_camera_gyro, _LOW_LAT_QOS),
+            ]
         # Match StatePlugin/force_sensor behaviour: publish a snapshot even
         # while the vendor IMU stream is unavailable, so Agent Core renders a
         # useful card state instead of an empty panel.
@@ -1880,43 +2113,89 @@ class ImuPlugin(_JsonSensor):
         print("[ImuPlugin] subscribed: /ob_camera_head/accel/sample, /ob_camera_head/gyro/sample")
 
     def stop(self):
-        self._running = False
+        with self._publish_lock:
+            self._running = False
+        with self._sample_ready:
+            self._pending_samples.clear()
+            self._sample_ready.notify()
+        if self._pub_thread is not None:
+            self._pub_thread.join(timeout=1)
+
+    def _receive_shared_imu(self, kind, msg):
+        # Keep dashboard socket writes off the camera-motion executor.
+        with self._sample_ready:
+            if self._running:
+                was_empty = not self._pending_samples
+                self._pending_samples[kind] = msg
+                if was_empty:
+                    self._sample_ready.notify()
 
     def _publish_camera_imu(self):
         """Publish only the samples actually received from the camera."""
-        if not self._running:
-            return
-        timestamps = [ts for ts in (
-            self._camera_acceleration_timestamp_ms,
-            self._camera_angular_velocity_timestamp_ms,
-        ) if ts is not None]
-        if not timestamps:
-            return
-        payload = {"available": True, "timestamp_ms": max(timestamps)}
-        if self._camera_acceleration is not None:
-            payload["linear_acceleration"] = self._camera_acceleration
-        if self._camera_angular_velocity is not None:
-            payload["angular_velocity"] = self._camera_angular_velocity
-        self._latest = payload
+        with self._publish_lock:
+            if not self._running:
+                return
+            timestamps = [ts for ts in (
+                self._camera_acceleration_timestamp_ms,
+                self._camera_angular_velocity_timestamp_ms,
+            ) if ts is not None]
+            if not timestamps:
+                return
+            payload = {"available": True, "timestamp_ms": max(timestamps)}
+            if self._camera_acceleration is not None:
+                payload["linear_acceleration"] = self._camera_acceleration
+            if self._camera_angular_velocity is not None:
+                payload["angular_velocity"] = self._camera_angular_velocity
+            self._latest = payload
 
-        # The dashboard only needs the latest state.  Bound transport to 30 Hz
-        # so a high-rate IMU cannot congest the domain-42 bridge.
-        now = time.monotonic()
-        if now - self._last_pub < 1.0 / 30.0:
-            return
-        self._last_pub = now
-        out = String()
-        out.data = json.dumps(self._latest)
-        self._pub.publish(out)
+            # The dashboard only needs the latest state.  Bound transport to 30 Hz
+            # so a high-rate IMU cannot congest the domain-42 bridge.
+            now = time.monotonic()
+            if now - self._last_pub < 1.0 / 30.0:
+                return
+            self._last_pub = now
+            out = String()
+            out.data = json.dumps(self._latest)
+            self._pub.publish(out)
 
     def _publish_snapshot_loop(self):
+        next_snapshot = time.monotonic()
+        min_interval = 1.0 / 30.0
         while self._running:
-            snapshot = dict(self._latest)
-            snapshot["timestamp_ms"] = int(time.time() * 1000)
-            out = String()
-            out.data = json.dumps(snapshot)
-            self._pub.publish(out)
-            time.sleep(0.5)
+            with self._sample_ready:
+                if not self._pending_samples:
+                    self._sample_ready.wait_for(
+                        lambda: self._pending_samples or not self._running,
+                        timeout=max(0.0, next_snapshot - time.monotonic()),
+                    )
+                if not self._running:
+                    break
+                if self._pending_samples and self._last_pub > 0.0:
+                    now = time.monotonic()
+                    wait_pub = (self._last_pub + min_interval) - now
+                    if wait_pub > 0.0:
+                        self._sample_ready.wait_for(
+                            lambda: not self._running,
+                            timeout=min(wait_pub, max(0.0, next_snapshot - now)),
+                        )
+                        if not self._running:
+                            break
+                samples, self._pending_samples = self._pending_samples, {}
+            for kind, msg in samples.items():
+                if kind == 'accel':
+                    self._on_camera_accel(msg)
+                else:
+                    self._on_camera_gyro(msg)
+            if time.monotonic() >= next_snapshot:
+                with self._publish_lock:
+                    if not self._running:
+                        break
+                    snapshot = dict(self._latest)
+                    snapshot["timestamp_ms"] = int(time.time() * 1000)
+                    out = String()
+                    out.data = json.dumps(snapshot)
+                    self._pub.publish(out)
+                next_snapshot = time.monotonic() + 0.5
 
     def _on_camera_accel(self, msg):
         self._camera_acceleration = {
@@ -1949,540 +2228,94 @@ class ImuPlugin(_JsonSensor):
         return {"state": "running" if self._running else "idle"}
 
 
-class DepthCameraPlugin:
-    """Bridge only the newest Orbbec Z16 frame to Agent Core.
-
-    Cropping, compression, and the synchronous socket-bridge write all run on
-    one dedicated worker, never on either ROS executor.
-    """
-    _CALIBRATION_WAIT_S = 2.0
-    # Depth and colour CameraInfo arrive independently from the same vendor
-    # node, so whichever lands first used to decide registration for the whole
-    # stream. Wait this long for the colour pairing before deciding.
-    _REGISTRATION_WAIT_S = 1.0
-
-    def __init__(self, plugin_config, namespace, ros2):
-        import os as _os
-
-        self._running = False
-        self._namespace = namespace
-        # Legacy Navi binds /visual_depth before consulting the ROS graph.
-        # This is still hardware depth; the suffix is a wire-role convention.
-        self._topic = f"/{namespace}/camera/head/depth/visual_depth"
-        self._max_hz = max(1.0, min(float(plugin_config.get("hz", 15)), 30.0))
-        self._body_frame = _os.environ.get("CAMERA_BODY_FRAME", "base_link")
-        self._body_mount_topic = f"/{namespace}/camera/head/depth/body_mount"
-        self._body_mount = None
-        self._last_published_at = 0.0
-        self._last_received_at = None
-        self._first_published_at = None
-        self._forwarded_frames = 0
-        self._received_frames = self._invalid_frames = self._stale_frames = 0
-        self._coalesced_frames = self._publish_errors = 0
-        self._source_geometry = None
-        self._native_intrinsics = {}
-        self._camera_declaration = None
-        self._registration_map = None
-        self._registered_to_color = False
-        self._registration_latch = None
-        self._latched_cameras = None
-        self._registration_pending = False
-        self._camera_info_subscriptions = []
-        self._latest_image = None
-        self._latest_image_lock = threading.Lock()
-        self._frame_ready = threading.Condition(self._latest_image_lock)
-        self._publish_lock = threading.RLock()
-        self._generation = 0
-        self._worker = None
-        self._worker_shutdown = False
-        self._next_publish_due = 0.0
-        self._compress_depth = None
-        self._compression_backend = "uninitialized"
-        self._last_transform_ms = self._max_transform_ms = 0.0
-        self._last_compress_ms = self._max_compress_ms = 0.0
-        self._last_message_pack_ms = self._max_message_pack_ms = 0.0
-        self._last_encode_ms = self._max_encode_ms = 0.0
-        self._last_bridge_publish_ms = self._max_bridge_publish_ms = 0.0
-        self._last_processing_ms = self._max_processing_ms = 0.0
-        self._last_publish_interval_ms = self._max_publish_interval_ms = None
-        self._last_payload_bytes = 0
-        self._last_error = ""
-        self._subscription = None
-        self._pub = None
-        self._sub_node = Node("tianyi2_depth_sub", context=ros2.ctx_tianyi)
-        self._pub_node = Node("tianyi2_depth_pub", context=ros2.ctx_core)
-        ros2.executor_tianyi.add_node(self._sub_node); ros2.executor_core.add_node(self._pub_node)
-    def get_tool(self):
-        return {"name": "camera_depth", "type": "sensor", "description": "天轶2.0 Orbbec 硬件深度：默认15Hz，米制深度图，可直接连接 navi；不使用单目估算。",
-                "inputSchema": {"type": "object", "properties": {}}, "topic_out": [{"topic": self._topic, "format": "image/depth-zlib"}]}
-    def start(self):
-        with self._publish_lock:
-            if self._running:
-                return
-            try:
-                self._start_stream()
-            except Exception:
-                self.stop()
-                raise
-
-    def _start_stream(self):
-        from sensor_msgs.msg import CameraInfo, Image
-        import cv2
-        import numpy as np
-        self._cv2, self._np = cv2, np
-        try:
-            # libdeflate produces an ordinary RFC1950 zlib stream, so existing
-            # Navi and browser decoders need no change. Its ARM implementation
-            # avoids the 200-480 ms/frame seen with CPython's stock zlib on the
-            # noisy Orbbec Z16 image.
-            from deflate import zlib_compress
-            self._compression_backend = "libdeflate"
-        except ImportError:
-            # Source checkouts and recovery images may not yet contain the
-            # optional accelerator. Keep the card functional and report the
-            # slower backend explicitly in info rather than failing startup.
-            from zlib import compress as zlib_compress
-            self._compression_backend = "stdlib-zlib-fallback"
-        self._compress_depth = zlib_compress
-        latest_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
-                                history=HistoryPolicy.KEEP_LAST, depth=1,
-                                durability=DurabilityPolicy.VOLATILE)
-        ingress_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
-                                 history=HistoryPolicy.KEEP_LAST, depth=1,
-                                 durability=DurabilityPolicy.VOLATILE)
-        from sensor_msgs.msg import CompressedImage as _CI
-        if self._pub is None:
-            self._pub = self._pub_node.create_publisher(_CI, self._topic, latest_qos)
-        if self._body_mount is None:
-            from head_body_mount import HeadBodyMountSource
-            self._body_mount = HeadBodyMountSource(
-                self._sub_node, self._pub_node, self._body_mount_topic,
-                body_frame=self._body_frame,
-            )
-        if not self._camera_info_subscriptions:
-            for stream in ("depth", "color"):
-                subscription = self._sub_node.create_subscription(
-                    CameraInfo, f"/ob_camera_head/{stream}/camera_info",
-                    lambda msg, kind=stream: self._on_camera_info(kind, msg), ingress_qos)
-                self._camera_info_subscriptions.append(subscription)
-        if self._subscription is None:
-            self._subscription = self._sub_node.create_subscription(
-                Image, "/ob_camera_head/depth/image_raw", self._on_image, ingress_qos)
-        with self._frame_ready:
-            self._generation += 1
-            self._running = True
-            self._first_published_at = self._last_received_at = None
-            self._last_published_at = 0.0
-            self._forwarded_frames = self._received_frames = 0
-            self._invalid_frames = self._stale_frames = self._coalesced_frames = 0
-            self._publish_errors = 0
-            self._source_geometry = self._latest_image = None
-            self._native_intrinsics.clear()
-            self._registration_map = None
-            self._camera_declaration = None
-            self._registered_to_color = False
-            self._registration_latch = None
-            self._latched_cameras = None
-            self._registration_pending = False
-            self._next_publish_due = 0.0
-            self._last_transform_ms = self._max_transform_ms = 0.0
-            self._last_compress_ms = self._max_compress_ms = 0.0
-            self._last_message_pack_ms = self._max_message_pack_ms = 0.0
-            self._last_encode_ms = self._max_encode_ms = 0.0
-            self._last_bridge_publish_ms = self._max_bridge_publish_ms = 0.0
-            self._last_processing_ms = self._max_processing_ms = 0.0
-            self._last_publish_interval_ms = self._max_publish_interval_ms = None
-            self._last_payload_bytes = 0
-            self._last_error = ""
-            self._frame_ready.notify_all()
-        self._start_worker()
-        print(
-            f"[DepthCameraPlugin] forwarding newest Z16 frame on worker at "
-            f"<= {self._max_hz:g} Hz ({self._compression_backend})", flush=True)
-
-    def _start_worker(self):
-        worker = self._worker
-        if worker is not None and worker.is_alive():
-            return
-        self._worker_shutdown = False
-        self._worker = threading.Thread(
-            target=self._publish_loop, daemon=True, name="tianyi2-depth-publisher")
-        self._worker.start()
-
-    def stop(self):
-        with self._publish_lock:
-            # Keep both endpoints for the process lifetime. Recreating the
-            # BridgedPublisher duplicates its Unix-socket connection, and a
-            # rapidly recreated domain-0 subscription may not resume delivery.
-            with self._frame_ready:
-                self._running = False
-                self._generation += 1
-                self._latest_image = None
-                self._next_publish_due = 0.0
-                self._frame_ready.notify_all()
-
-    def _on_camera_info(self, stream, msg):
-        from head_depth_calibration import Intrinsics
-
-        calibration = Intrinsics.from_camera_info(msg)
-        with self._frame_ready:
-            self._native_intrinsics[stream] = calibration
-            self._frame_ready.notify_all()
-
-    def _on_image(self, msg):
-        with self._frame_ready:
-            if not self._running:
-                return
-            self._received_frames += 1
-            if msg.encoding not in ("16UC1", "mono16"):
-                self._invalid_frames += 1
-                return
-            self._last_received_at = time.monotonic()
-            if self._latest_image is not None:
-                self._coalesced_frames += 1
-            self._latest_image = (msg, self._last_received_at, self._generation)
-            self._frame_ready.notify()
-
-    def _take_latest(self):
-        with self._frame_ready:
-            latest, self._latest_image = self._latest_image, None
-            return latest
-
-    def _publish_latest(self):
-        """Synchronously process one pending frame (kept for focused tests)."""
-        latest = self._take_latest()
-        if latest is not None:
-            self._publish_frame(latest)
-
-    def _publish_loop(self):
-        period = 1.0 / self._max_hz
-        while True:
-            with self._frame_ready:
-                while (not self._worker_shutdown and
-                       (not self._running or self._latest_image is None)):
-                    self._frame_ready.wait()
-                if self._worker_shutdown:
-                    return
-                now = time.monotonic()
-                if now < self._next_publish_due:
-                    # New callbacks replace the pending slot while this wait
-                    # is in progress. Only the newest one is taken afterward.
-                    self._frame_ready.wait(timeout=self._next_publish_due - now)
-                    continue
-                latest, self._latest_image = self._latest_image, None
-            started = time.monotonic()
-            self._publish_frame(latest)
-            completed = time.monotonic()
-            with self._frame_ready:
-                if latest[2] == self._generation:
-                    # Never catch up in a burst. If processing exceeds the
-                    # period, immediately take the newest frame instead.
-                    self._next_publish_due = max(started + period, completed)
-
-    def _publish_frame(self, latest):
-        msg, received_at, generation = latest
-        with self._frame_ready:
-            if not self._running or generation != self._generation:
-                return
-        started = time.monotonic()
-        if started - received_at >= 0.5:
-            self._record_stale(generation)
-            return
-        try:
-            converted = self._to_dashboard_depth(msg)
-            if converted is None:
-                with self._frame_ready:
-                    if generation == self._generation:
-                        self._invalid_frames += 1
-                return
-            dashboard, geometry, declaration, registered, cameras, paired = converted
-            with self._frame_ready:
-                if not self._running or generation != self._generation:
-                    return
-                # Core snapshots camera_info at start. Once calibrated geometry
-                # has been published, the stream must stay in that geometry.
-                if self._camera_declaration is not None and declaration != self._camera_declaration:
-                    self._invalid_frames += 1
-                    self._last_error = "depth calibration changed during streaming"
-                    return
-            raw_depth = dashboard.astype("<u2", copy=False).tobytes()
-            transformed_at = time.monotonic()
-            transform_ms = (transformed_at - started) * 1000
-            # Keep the exact 640x480 little-endian uint16 zlib wire contract.
-            # libdeflate reduces encoder CPU without changing a depth sample.
-            compressed = self._compress_depth(raw_depth, 1)
-            compressed_at = time.monotonic()
-            compress_ms = (compressed_at - transformed_at) * 1000
-            from array import array
-            from sensor_msgs.msg import CompressedImage
-            out = CompressedImage()
-            out.header = msg.header
-            out.format = "16UC1; compressedDepth zlib"
-            # Humble's generated uint8[] setter accepts array('B') directly.
-            # Assigning bytes instead performs two Python per-byte validation
-            # passes before making the same array, holding the GIL throughout.
-            out.data = array("B", compressed)
-            encoded_at = time.monotonic()
-            message_pack_ms = (encoded_at - compressed_at) * 1000
-            encode_ms = (encoded_at - started) * 1000
-            if encoded_at - received_at >= 0.5:
-                self._record_stale(generation)
-                return
-            with self._frame_ready:
-                if not self._running or generation != self._generation:
-                    return
-                publisher = self._pub
-                body_mount = self._body_mount
-            if body_mount is not None:
-                stamp = getattr(msg.header, "stamp", None)
-                if hasattr(stamp, "sec") and hasattr(stamp, "nanosec"):
-                    stamp_ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
-                    body_mount.publish(stamp_ns, str(msg.header.frame_id))
-            bridge_started = time.monotonic()
-            accepted = publisher.publish(out)
-            if accepted is False:
-                raise ConnectionError("socket bridge did not accept depth frame")
-            finished = time.monotonic()
-            bridge_ms = (finished - bridge_started) * 1000
-            with self._frame_ready:
-                if not self._running or generation != self._generation:
-                    return
-                previous = self._last_published_at if self._forwarded_frames else None
-                self._source_geometry = geometry
-                self._camera_declaration = declaration
-                self._registered_to_color = registered
-                if declaration is not None and self._registration_latch is None:
-                    self._registration_latch = "registered" if registered else "native"
-                    self._latched_cameras = cameras
-                self._registration_pending = (paired and not registered)
-                if registered:
-                    self._frame_ready.notify_all()
-                self._last_published_at = finished
-                if self._first_published_at is None:
-                    self._first_published_at = finished
-                self._forwarded_frames += 1
-                self._last_transform_ms = transform_ms
-                self._max_transform_ms = max(self._max_transform_ms, transform_ms)
-                self._last_compress_ms = compress_ms
-                self._max_compress_ms = max(self._max_compress_ms, compress_ms)
-                self._last_message_pack_ms = message_pack_ms
-                self._max_message_pack_ms = max(
-                    self._max_message_pack_ms, message_pack_ms)
-                self._last_encode_ms = encode_ms
-                self._max_encode_ms = max(self._max_encode_ms, encode_ms)
-                self._last_bridge_publish_ms = bridge_ms
-                self._max_bridge_publish_ms = max(self._max_bridge_publish_ms, bridge_ms)
-                processing_ms = (finished - started) * 1000
-                self._last_processing_ms = processing_ms
-                self._max_processing_ms = max(self._max_processing_ms, processing_ms)
-                self._last_payload_bytes = len(out.data)
-                self._last_error = ""
-                if previous is not None:
-                    interval_ms = (finished - previous) * 1000
-                    self._last_publish_interval_ms = interval_ms
-                    self._max_publish_interval_ms = max(
-                        self._max_publish_interval_ms or 0.0, interval_ms)
-        except Exception as exc:
-            with self._frame_ready:
-                if generation == self._generation:
-                    self._publish_errors += 1
-                    self._last_error = str(exc)
-            print(f"[DepthCameraPlugin] publish error: {exc}", flush=True)
-
-    def _record_stale(self, generation):
-        with self._frame_ready:
-            if generation == self._generation:
-                self._stale_frames += 1
-
-    def _to_dashboard_depth(self, msg):
-        if msg.encoding not in ("16UC1", "mono16") or msg.is_bigendian:
-            return None
-        width, height, step = int(msg.width), int(msg.height), int(msg.step)
-        if width <= 0 or height <= 0 or step < width * 2:
-            return None
-        raw = self._np.frombuffer(msg.data, dtype=self._np.uint8)
-        needed = height * step
-        if raw.size < needed:
-            return None
-        depth = raw[:needed].reshape(height, step)[:, :width * 2].view(self._np.uint16).reshape(height, width)
-        from common.camera_info import build
-        from head_depth_calibration import center_crop, color_to_depth_map
-
-        frame_id = str(msg.header.frame_id)
-        crop = center_crop(width, height)
-        left, top, crop_width, crop_height = crop
-        if not crop_width or not crop_height:
-            return None
-        with self._frame_ready:
-            if self._registration_latch is None and "color" not in self._native_intrinsics:
-                # Deciding registration on whichever CameraInfo happened to
-                # arrive first locked the declaration to the unregistered
-                # geometry; the colour pairing one frame later then changed the
-                # declaration, and the mid-stream guard below rejected every
-                # remaining frame -- a card reporting `running` with a dead
-                # stream, and Navi refusing to start because the unregistered
-                # declaration claims a different camera id than camera_head.
-                # Wait for the pairing instead; the lock is released while
-                # waiting, so depth frames keep arriving and coalescing.
-                self._frame_ready.wait_for(
-                    lambda: (not self._running or self._registration_latch is not None
-                             or "color" in self._native_intrinsics),
-                    timeout=self._REGISTRATION_WAIT_S)
-            native = self._native_intrinsics.get("depth")
-            color = self._native_intrinsics.get("color")
-            latch, latched_cameras = self._registration_latch, self._latched_cameras
-        if native is not None and (frame_id, width, height) != (native.frame_id, native.width, native.height):
-            native = None
-        paired = native is not None and color is not None and frame_id == color.frame_id
-        # The registration mode is decided once per stream. A colour pairing
-        # that shows up later cannot flip it (that is the stall above); it is
-        # reported as `registration_pending_restart` so a restart can adopt it.
-        registered = paired if latch is None else latch == "registered"
-        if registered and not paired and latched_cameras is not None:
-            # Keep declaring the latched geometry while a volatile CameraInfo
-            # is momentarily absent; a changed one still trips the guard.
-            native, color = latched_cameras
-        if registered:
-            if native is None or color is None:
-                return None
-            output_camera = color.cropped((0, 0, color.width, color.height), 640, 480)
-            key = (native, output_camera)
-            if self._registration_map is None or self._registration_map[0] != key:
-                mapping = color_to_depth_map(native, output_camera, self._cv2, self._np)
-                self._registration_map = (key, mapping)
-            depth = self._cv2.remap(depth, self._registration_map[1], None, self._cv2.INTER_NEAREST)
-        else:
-            output_camera = native.cropped(crop, 640, 480) if native is not None else None
-            if (width, height) != (640, 480):
-                depth = depth[top:top + crop_height, left:left + crop_width]
-                interpolation = (self._cv2.INTER_NEAREST_EXACT if output_camera is not None
-                                 else self._cv2.INTER_NEAREST)
-                depth = self._cv2.resize(depth, (640, 480), interpolation=interpolation)
-
-        geometry = {
-            "width": width, "height": height, "frame_id": frame_id, "encoding": str(msg.encoding),
-            "crop_xywh": None if registered else list(crop), "output_size": [640, 480],
-        }
-        declaration = None
-        cameras = (native, color) if registered else None
-        if output_camera is not None:
-            target = "color" if registered else "depth"
-            mount = self._body_mount.declaration(frame_id) if self._body_mount is not None else None
-            vendor = {
-                "input_topic": "/ob_camera_head/depth/image_raw",
-                "frame_id": frame_id,
-                "body_mount_required": True,
-                "registration_to_color": "registered" if registered else "unknown",
-                "clock_id": "host_realtime",
-                "timestamp_semantics": "source_capture_mapped",
-                "clock_reference": {
-                    "domain_id": self._namespace,
-                    "clock_id": "host_realtime",
-                    "timestamp_basis": "host_realtime",
-                },
-            }
-            if mount is not None:
-                vendor["body_mount"] = mount
-            declaration = build(
-                topic=self._topic, id=f"x-humanoid/tianyi2.0/head/{target}",
-                format="image/depth-zlib", width=640, height=480, distortion_model="pinhole",
-                K=output_camera.k, D=output_camera.d, source="derived-from-K",
-                measured_on=f"/ob_camera_head/{target}/camera_info",
-                pipeline=["x-humanoid/tianyi2.0/camera_depth"],
-                vendor=vendor,
-            )
-        return depth, geometry, declaration, registered, cameras, paired
-
-    def dispatch(self, action, args):
-        # main.py only invokes start() for the first lazy start in a process.
-        # Every later lifecycle transition is delivered here, so handle both
-        # verbs explicitly.  Without this, stop merely returned the current
-        # ``running`` state and Agent Core timed out waiting for an idle ack.
-        if action == "start":
-            try:
-                self.start()
-                with self._frame_ready:
-                    generation = self._generation
-                    self._frame_ready.wait_for(
-                        lambda: (self._camera_declaration is not None or not self._running
-                                 or self._generation != generation),
-                        timeout=self._CALIBRATION_WAIT_S)
-            except Exception as exc:
-                return {"state": "error", "error": str(exc)}
-        elif action == "stop":
-            self.stop()
-        now = time.monotonic()
-        duration = now - self._first_published_at if self._first_published_at is not None else 0
-        with self._frame_ready:
-            geometry = self._source_geometry
-            declaration = self._camera_declaration
-            registered = self._registered_to_color
-            pending = self._registration_pending
-        return {"state": "running" if self._running else "idle",
-                "topic_out": [{"topic": self._topic, "format": "image/depth-zlib"}],
-                "input_topic": "/ob_camera_head/depth/image_raw", "target_hz": self._max_hz,
-                "source_geometry": dict(geometry) if geometry else None,
-                **({"camera_info": [declaration]} if declaration is not None else {}),
-                **({"body_mount_status": self._body_mount.status()} if self._body_mount is not None else {}),
-                "registration_to_color": "registered" if registered else "unknown",
-                "registration_pending_restart": pending,
-                "registration_note": ("按同一光学坐标系的厂商深度和 RGB 内参重采样。"
-                                      if registered else "原生深度经居中裁剪及缩放，尚无同坐标系 RGB 配对内参。"),
-                "compression_backend": self._compression_backend,
-                "compression_level": 1,
-                "received_frames": self._received_frames, "published_frames": self._forwarded_frames,
-                "invalid_frames": self._invalid_frames, "stale_frames": self._stale_frames,
-                "coalesced_frames": self._coalesced_frames,
-                "average_hz": round(max(0, self._forwarded_frames - 1) / duration, 2) if duration > 0 else 0,
-                "last_receive_age_ms": round((now - self._last_received_at) * 1000, 1)
-                    if self._last_received_at is not None else None,
-                "last_publish_age_ms": round((now - self._last_published_at) * 1000, 1)
-                    if self._forwarded_frames else None,
-                "worker_alive": bool(self._worker and self._worker.is_alive()),
-                "pending_frame": self._latest_image is not None,
-                "last_transform_ms": round(self._last_transform_ms, 1),
-                "max_transform_ms": round(self._max_transform_ms, 1),
-                "last_compress_ms": round(self._last_compress_ms, 1),
-                "max_compress_ms": round(self._max_compress_ms, 1),
-                "last_message_pack_ms": round(self._last_message_pack_ms, 1),
-                "max_message_pack_ms": round(self._max_message_pack_ms, 1),
-                "last_encode_ms": round(self._last_encode_ms, 1),
-                "max_encode_ms": round(self._max_encode_ms, 1),
-                "last_bridge_publish_ms": round(self._last_bridge_publish_ms, 1),
-                "max_bridge_publish_ms": round(self._max_bridge_publish_ms, 1),
-                "last_processing_ms": round(self._last_processing_ms, 1),
-                "max_processing_ms": round(self._max_processing_ms, 1),
-                "last_publish_interval_ms": round(self._last_publish_interval_ms, 1)
-                    if self._last_publish_interval_ms is not None else None,
-                "max_publish_interval_ms": round(self._max_publish_interval_ms, 1)
-                    if self._max_publish_interval_ms is not None else None,
-                "last_payload_bytes": self._last_payload_bytes,
-                "publish_errors": self._publish_errors,
-                "last_error": self._last_error}
-
-
 class PointCloudPlugin:
     """Pack gravity-levelled, floor-referenced Orbbec points for Agent Core."""
     _format = "sensor/pointcloud"
     def __init__(self, plugin_config, namespace, ros2):
         self._running = False; self._topic = f"/{namespace}/camera/head/points"; self._last = 0.0; self._intrinsics = None
+        # A separate native topic keeps the original Orbbec frame and bytes.
+        # The display output continues to use gravity leveling and floor shift.
+        self._native_topic = f"/{namespace}/camera/head/points_native"
+        self._native_metadata_topic = self._native_topic + "/metadata"
+        self._native_lock = threading.Lock()
+        self._native_lifecycle = threading.Lock()
+        self._native_pool = self._native_write = None
+        self._native_last = None
+        self._native_hz = max(0.2, min(float(plugin_config.get("native_hz", 2.0)), 5.0))
+        self._native_max_bytes = max(1024, min(int(plugin_config.get("native_max_bytes", 12_000_000)), 20_000_000))
+        self._native_generation = uuid4().hex
+        self._native_evidence = None
+        self._native_error = None
+        self._native_forwarded = 0
+        self._native_pub = self._native_metadata_pub = None
+        self._subscriptions_registered = False
         self._floor_offset_m = max(-3.0, min(float(plugin_config.get("floor_offset_m", 1.50)), 3.0))
         self._gravity_world = None; self._gravity_lock = threading.Lock()
         self._sub_node = Node("tianyi2_points_sub", context=ros2.ctx_tianyi); self._pub_node = Node("tianyi2_points_pub", context=ros2.ctx_core)
         ros2.executor_tianyi.add_node(self._sub_node); ros2.executor_core.add_node(self._pub_node)
+    def _outputs(self):
+        return [{"topic": self._topic, "format": self._format},
+                {"topic": self._native_topic, "format": "sensor/pointcloud2"}]
+
+    def _native_info(self):
+        from slam_pointcloud import input_declaration
+        with self._native_lock:
+            return {
+                "topic_out": self._outputs(),
+                "input_metadata": [input_declaration(
+                    self._native_topic, self._native_metadata_topic, self._native_evidence)],
+                "native_status": {
+                    "frames_forwarded": self._native_forwarded,
+                    "source_header": self._native_evidence,
+                    "error": self._native_error,
+                    "clock_verified": False,
+                    "extrinsic_verified": False,
+                    "note": "Orbbec header clock semantics and dynamic head mount are unverified",
+                },
+            }
+
     def get_tool(self):
-        return {"name": "camera_pointcloud", "type": "sensor", "description": "天轶2.0 Orbbec 头部彩色点云（限频、限点）", "inputSchema": {"type": "object", "properties": {}}, "topic_out": [{"topic": self._topic, "format": self._format}]}
+        return {"name": "camera_pointcloud", "type": "sensor",
+                "description": "天轶2.0 Orbbec display cloud and bounded raw PointCloud2 (unverified for SLAM)",
+                "inputSchema": {"type": "object", "properties": {}}, **self._native_info()}
+
     def start(self):
-        from sensor_msgs.msg import PointCloud2, Image, CameraInfo, Imu
-        from std_msgs.msg import UInt8MultiArray
-        self._running = True; self._pub = self._pub_node.create_publisher(UInt8MultiArray, self._topic, _LOW_LAT_QOS)
-        self._sub_node.create_subscription(PointCloud2, "/ob_camera_head/depth/points", self._on_cloud, _LOW_LAT_QOS)
-        # Gemini 336 currently has its depth image enabled even when the vendor
-        # point-cloud stream is disabled.  This fallback keeps the card live.
-        self._sub_node.create_subscription(CameraInfo, "/ob_camera_head/depth/camera_info", self._on_info, _RELIABLE_QOS)
-        self._sub_node.create_subscription(Image, "/ob_camera_head/depth/image_raw", self._on_depth, _LOW_LAT_QOS)
-        self._sub_node.create_subscription(Imu, "/ob_camera_head/accel/sample", self._on_accel, _LOW_LAT_QOS)
-    def stop(self): self._running = False
+        from concurrent.futures import ThreadPoolExecutor
+        with self._native_lifecycle, self._native_lock:
+            if self._running:
+                return
+            if not self._subscriptions_registered:
+                from sensor_msgs.msg import PointCloud2, Image, CameraInfo, Imu
+                from std_msgs.msg import UInt8MultiArray
+                latest = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
+                                    history=HistoryPolicy.KEEP_LAST, depth=1,
+                                    durability=DurabilityPolicy.VOLATILE)
+                self._pub = self._pub_node.create_publisher(UInt8MultiArray, self._topic, _LOW_LAT_QOS)
+                self._native_pub = self._pub_node.create_publisher(PointCloud2, self._native_topic, latest)
+                self._native_metadata_pub = self._pub_node.create_publisher(String, self._native_metadata_topic, latest)
+                self._sub_node.create_subscription(PointCloud2, "/ob_camera_head/depth/points", self._on_cloud, _LOW_LAT_QOS)
+                # Gemini 336 currently has its depth image enabled even when the vendor
+                # point-cloud stream is disabled. The display fallback remains unchanged;
+                # it is NOT silently promoted to the native PointCloud2 output.
+                self._sub_node.create_subscription(CameraInfo, "/ob_camera_head/depth/camera_info", self._on_info, _RELIABLE_QOS)
+                self._sub_node.create_subscription(Image, "/ob_camera_head/depth/image_raw", self._on_depth, _LOW_LAT_QOS)
+                self._sub_node.create_subscription(Imu, "/ob_camera_head/accel/sample", self._on_accel, _LOW_LAT_QOS)
+                self._subscriptions_registered = True
+            self._native_last = None
+            self._native_generation = uuid4().hex
+            self._native_evidence = self._native_error = None
+            self._native_forwarded = 0
+            self._native_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tianyi-native-cloud")
+            self._running = True
+
+    def stop(self):
+        with self._native_lifecycle:
+            with self._native_lock:
+                self._running = False
+                pool, self._native_pool = self._native_pool, None
+                self._native_write = None
+            if pool is not None:
+                pool.shutdown(wait=True)
     def _on_accel(self, msg):
         """Estimate display-frame up from the camera's stationary IMU vector."""
         # Optical raw coordinates are (right, down, forward); the renderer's
@@ -2530,41 +2363,131 @@ class PointCloudPlugin:
         wy += floor_offset_m
         # Invert the renderer map above to pack the leveled world point.
         return -wz, wx, -wy
+    def _forward_native(self, msg):
+        """Cross Domain 0 -> 42 while preserving the original PointCloud2.
+
+        Both topics use bounded BEST_EFFORT queues with no cross-topic ordering
+        guarantee. Consumers read the numeric cloud independently; this sidecar
+        supplies optional diagnostics, not an admission prerequisite.
+        """
+        with self._native_lock:
+            now = time.monotonic()
+            if (not self._running or self._native_write is not None and not self._native_write.done()
+                    or self._native_last is not None and now - self._native_last < 1.0 / self._native_hz):
+                return
+            self._native_last = now
+            self._native_write = self._native_pool.submit(self._write_native, msg)
+
+    def _write_native(self, msg):
+        from slam_pointcloud import native_cloud_evidence, frame_declaration
+        try:
+            evidence = native_cloud_evidence(msg, max_bytes=self._native_max_bytes)
+            if self._native_pub.publish(msg) is False:
+                raise RuntimeError("native point cloud bridge write failed")
+            with self._native_lock:
+                self._native_forwarded += 1
+                self._native_evidence = evidence
+            sidecar = String(data=json.dumps(
+                frame_declaration(evidence, self._native_generation), allow_nan=False))
+            if self._native_metadata_pub.publish(sidecar) is False:
+                raise RuntimeError("native point cloud metadata bridge write failed")
+            error = None
+        except (ValueError, TypeError, AttributeError, OverflowError, RuntimeError, OSError) as exc:
+            error = str(exc)
+        with self._native_lock:
+            self._native_error = error
+
+    @staticmethod
+    def _to_renderer_frame_batch(x, y, z, gravity=None, floor_offset_m=0.0):
+        """Vectorized equivalent of _to_renderer_frame for 1D float32 arrays."""
+        import numpy as np
+        wx = np.asarray(x, dtype=np.float32)
+        wy = -np.asarray(y, dtype=np.float32)
+        wz = -np.asarray(z, dtype=np.float32)
+        if gravity is not None:
+            gx, gy, gz = (float(gravity[0]), float(gravity[1]), float(gravity[2]))
+            vx, vy, vz = -gz, 0.0, gx
+            sine_sq = vx * vx + vy * vy + vz * vz
+            if sine_sq > 1e-8:
+                factor = np.float32((1.0 - gy) / sine_sq)
+                vx, vz = np.float32(vx), np.float32(vz)
+                cx = -vz * wy
+                cy = vz * wx - vx * wz
+                cz = vx * wy
+                c2x = -vz * cy
+                c2y = vz * cx - vx * cz
+                c2z = vx * cy
+                wx = wx + cx + factor * c2x
+                wy = wy + cy + factor * c2y
+                wz = wz + cz + factor * c2z
+        wy = wy + np.float32(floor_offset_m)
+        return np.column_stack((-wz, wx, -wy)).astype('<f4', copy=False)
+
     def _on_cloud(self, msg):
-        if not self._running or time.monotonic() - self._last < 0.5: return
+        if not self._running: return
+        self._forward_native(msg)
+        if time.monotonic() - self._last < 0.5: return
         fields = {f.name: f.offset for f in msg.fields}
         if not all(k in fields for k in ("x", "y", "z")): return
-        self._last = time.monotonic(); raw = bytes(msg.data); count = min(msg.width * msg.height, 10000); gravity = self._gravity_snapshot()
-        packed = bytearray(struct.pack("<II", 12, count))
-        for i in range(count):
-            base = i * msg.point_step
-            x = struct.unpack_from("<f", raw, base + fields["x"])[0]
-            y = struct.unpack_from("<f", raw, base + fields["y"])[0]
-            z = struct.unpack_from("<f", raw, base + fields["z"])[0]
-            packed.extend(struct.pack("<fff", *self._to_renderer_frame(
-                x, y, z, gravity, self._floor_offset_m)))
+        import numpy as np
+        from array import array
+        self._last = time.monotonic()
+        total = msg.width * msg.height
+        count = min(total, 10000)
+        if count <= 0: return
+        buf = np.frombuffer(msg.data, dtype=np.uint8)
+        step = msg.point_step
+        usable = min(count, len(buf) // step)
+        if usable <= 0: return
+        rows = buf[:usable * step].reshape(usable, step)
+        ox, oy, oz = fields["x"], fields["y"], fields["z"]
+        x = rows[:, ox:ox + 4].copy().view('<f4').ravel()
+        y = rows[:, oy:oy + 4].copy().view('<f4').ravel()
+        z = rows[:, oz:oz + 4].copy().view('<f4').ravel()
+        pts = self._to_renderer_frame_batch(x, y, z, self._gravity_snapshot(), self._floor_offset_m)
+        payload = struct.pack("<II", 12, len(pts)) + pts.tobytes()
         from std_msgs.msg import UInt8MultiArray
-        out = UInt8MultiArray(); out.data = list(packed); self._pub.publish(out)
+        out = UInt8MultiArray(); out.data = array("B", payload); self._pub.publish(out)
     def _on_info(self, msg): self._intrinsics = (msg.k[0], msg.k[4], msg.k[2], msg.k[5])
     def _on_depth(self, msg):
         if not self._running or self._intrinsics is None or time.monotonic() - self._last < 0.5: return
         if msg.encoding not in ("16UC1", "mono16"): return
         fx, fy, cx, cy = self._intrinsics
         if fx <= 0 or fy <= 0: return
-        self._last = time.monotonic(); raw = bytes(msg.data); step = max(1, int(math.sqrt((msg.width * msg.height) / 10000))); gravity = self._gravity_snapshot()
-        packed = bytearray(); count = 0
-        for v in range(0, msg.height, step):
-            for u in range(0, msg.width, step):
-                d = struct.unpack_from("<H", raw, v * msg.step + u * 2)[0]
-                if d == 0: continue
-                z = d / 1000.0
-                x, y = (u - cx) * z / fx, (v - cy) * z / fy
-                packed.extend(struct.pack("<fff", *self._to_renderer_frame(
-                    x, y, z, gravity, self._floor_offset_m))); count += 1
-        if not count: return
+        import numpy as np
+        from array import array
+        self._last = time.monotonic()
+        step = max(1, int(math.sqrt((msg.width * msg.height) / 10000)))
+        buf = np.frombuffer(msg.data, dtype=np.uint8)
+        if len(buf) < msg.height * msg.step: return
+        depth_2d = buf[:msg.height * msg.step].reshape(msg.height, msg.step)[:, :msg.width * 2].copy().view('<u2')
+        sub = depth_2d[::step, ::step]
+        vs, us = np.nonzero(sub)
+        if not len(vs): return
+        z = sub[vs, us].astype(np.float32) * np.float32(0.001)
+        u_px = (us * step).astype(np.float32)
+        v_px = (vs * step).astype(np.float32)
+        x = (u_px - np.float32(cx)) * z / np.float32(fx)
+        y = (v_px - np.float32(cy)) * z / np.float32(fy)
+        pts = self._to_renderer_frame_batch(x, y, z, self._gravity_snapshot(), self._floor_offset_m)
+        payload = struct.pack("<II", 12, len(pts)) + pts.tobytes()
         from std_msgs.msg import UInt8MultiArray
-        out = UInt8MultiArray(); out.data = list(struct.pack("<II", 12, count) + packed); self._pub.publish(out)
-    def dispatch(self, action, args): return {"state": "running" if self._running else "idle", "topic_out": [{"topic": self._topic, "format": self._format}]}
+        out = UInt8MultiArray(); out.data = array("B", payload); self._pub.publish(out)
+    def dispatch(self, action, args):
+        if action == 'start':
+            # Bundle dispatcher only calls start() on first activation.
+            # A previously stopped sensor must re-arm on later start actions.
+            if not self._running:
+                self.start()
+        elif action == 'stop':
+            self.stop()
+        elif action == 'info':
+            return {'state': 'running' if self._running else 'idle',
+                    **self._native_info()}
+        else:
+            return None
+        return {'state': 'running' if self._running else 'idle',
+                'topic_out': self._outputs()}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -4304,7 +4227,6 @@ class ArmGesturePlugin:
         "raise": [0, 130, 0, -15, 0, 0, 0],
         "shake_hands": [-55, 15, 5, -35, 0, 0, 0],
         "high_five": [-40, 40, -20, -80, 0, 0, 50],
-        "clarify": [-40, 15, 0, -50, 0, 0, 0],
     }
     _PREPARE_POSES = {
         # Flex the elbow while establishing the lifting plane instead of first
@@ -4314,15 +4236,12 @@ class ArmGesturePlugin:
         "raise": [0, 75, 0, -30, 0, 0, 0],
         "shake_hands": [-30, 10, 0, -20, 0, 0, 0],
         "high_five": [-25, 25, -10, -45, 0, 0, 10],
-        "clarify": [-20, 10, 0, -30, 0, 0, 0],
     }
-    _CLARIFY_MAX_SPEED = 0.35
 
     def __init__(self, plugin_config: dict, namespace: str, ros2):
         self._pub_node = Node("tianyi2_arm_gesture_pub", context=ros2.ctx_tianyi)
         ros2.executor_tianyi.add_node(self._pub_node)
         self._publisher = None
-        self._hand_publishers = {}
         self._sequence = _ActionSequence("ArmGesturePlugin")
         self._feedback_condition = threading.Condition()
         self._arm_status = {}
@@ -4335,7 +4254,7 @@ class ArmGesturePlugin:
         return {
             "name": "arm_gesture",
             "type": "actuator",
-            "description": "天轶2.0 手臂语义动作 — 敬礼、欢迎、举手、握手、击掌、讲解和回正；动作开始时张开所选侧手掌",
+            "description": "天轶2.0 手臂语义动作 — 敬礼、欢迎、举手、握手、击掌和回正",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -4343,10 +4262,10 @@ class ArmGesturePlugin:
                         "type": "string",
                         "enum": [
                             "salute", "welcome", "raise", "shake_hands",
-                            "high_five", "reset", "cancel", "clarify",
+                            "high_five", "reset", "cancel",
                         ],
                         "default": "welcome",
-                        "description": "手臂动作，可选[salute, welcome, clarify, raise, shake_hands, high_five, reset, cancel]",
+                        "description": "手臂动作，可选[salute, welcome, raise, shake_hands, high_five, reset, cancel]",
                     },
                     "side": {
                         "type": "string", "enum": ["left", "right", "both"],
@@ -4361,7 +4280,7 @@ class ArmGesturePlugin:
                     "cycles": {
                         "type": "integer", "minimum": 1, "maximum": 5,
                         "default": 2,
-                        "description": "欢迎/握手/讲解摆动循环次数，范围[1, 5]，默认2",
+                        "description": "欢迎/握手摆动循环次数，范围[1, 5]，默认2",
                     },
                     "speed": {
                         "type": "number", "minimum": 0.2, "maximum": 1.5,
@@ -4371,22 +4290,20 @@ class ArmGesturePlugin:
                 },
                 "required": ["action"],
                 "x-completion": {
-                    "actions": list(self._GESTURES),
+                    "actions": ["salute", "welcome", "shake_hands"],
                     "timeout": 30,
                 },
                 # Both arms: the gestures are static per schema and some are
                 # two-handed, so claiming one side could let them overlap on shared
-                # joints. Both hands too: every gesture opens the selected palm.
-                # See README_dev.md § Physical Resources.
-                "x-resource": ["arm_l", "arm_r", "hand_l", "hand_r"],
+                # joints. See README_dev.md § Physical Resources.
+                "x-resource": ["arm_l", "arm_r"],
                 "x-action-params": {
                     "salute": {"params": ["salute_side", "speed"], "description": "抬起小臂、将手靠近额侧、停留后回正"},
                     "welcome": {"params": ["side", "cycles", "speed"], "description": "在身体侧上方抬起手掌并左右摆动后回正"},
                     "raise": {"params": ["side", "speed"], "description": "将手臂高举到头部上方后回正"},
                     "shake_hands": {"params": ["side", "cycles", "speed"], "description": "向前伸手并轻柔上下摆动，做出握手动作"},
                     "high_five": {"params": ["side", "speed"], "description": "将手掌伸到身体前方并保持在肩部附近，做出击掌等待姿势"},
-                    "clarify": {"params": ["side", "cycles", "speed"], "description": "单臂向前伸出、小幅展开后收回，做出讲解动作；仅支持left或right，速度上限0.35rad/s"},
-                    "reset": {"params": ["side", "speed"], "description": "取消序列、张开所选侧手掌并回到中性姿态"},
+                    "reset": {"params": ["side", "speed"], "description": "取消序列并回到中性姿态"},
                     "cancel": {"params": [], "description": "取消尚未发送的后续动作帧"},
                 },
             },
@@ -4408,37 +4325,6 @@ class ArmGesturePlugin:
         except ImportError as e:
             print(f"[ArmGesturePlugin] WARNING: msg import failed ({e})")
 
-        # Own hand publishers: the hand card may not have been started.
-        try:
-            from sensor_msgs.msg import JointState
-            if not self._hand_publishers:
-                self._hand_publishers = {
-                    side: self._pub_node.create_publisher(
-                        JointState, f"/inspire_hand/ctrl/{side}_hand", _RELIABLE_QOS)
-                    for side in ("left", "right")
-                }
-        except ImportError as e:
-            print(f"[ArmGesturePlugin] WARNING: hand msg import failed ({e})")
-
-    def _open_palms(self, side: str) -> dict:
-        """Open the selected hands. Best effort: the arm never waits on the hands."""
-        opened, missing = [], []
-        for selected in ("left", "right") if side == "both" else (side,):
-            pub = self._hand_publishers.get(selected)
-            if pub is None or pub.get_subscription_count() == 0:
-                missing.append(selected)
-                continue
-            try:
-                pub.publish(_inspire_hand_command(HandPlugin._GESTURE_PRESETS["open_palm"]))
-                opened.append(selected)
-            except Exception as e:
-                print(f"[ArmGesturePlugin] open palm {selected} failed: {e}")
-                missing.append(selected)
-        result = {"palm_opened": opened}
-        if missing:
-            result["palm_not_opened"] = missing
-        return result
-
     def stop(self):
         self._sequence.cancel()
 
@@ -4449,9 +4335,8 @@ class ArmGesturePlugin:
                 "feedback_supported": True,
                 "feedback_topic": "/arm/status",
             }
-        if action in ("cancel", "stop"):
-            return {"state": "idle" if action == "stop" else "cancelled",
-                    "cancelled": self._sequence.cancel()}
+        if action == "cancel":
+            return {"state": "cancelled", "cancelled": self._sequence.cancel()}
         if action == "salute":
             # The salute card exposes a dedicated left/right-only selector.
             # Keep accepting the old `side` argument for direct MCP callers.
@@ -4466,10 +4351,6 @@ class ArmGesturePlugin:
                 "error": "salute only supports one arm at a time to avoid head/arm interference",
                 "code": "unsafe_bilateral_salute",
             }
-        if action == "clarify" and side == "both":
-            return self._error_result(
-                "clarify_single_arm_only", "clarify supports one arm (left or right)",
-                gesture=action)
         speed = _clamp(args.get("speed", 0.5), 0.2, 1.5)
         if action == "reset":
             self._sequence.cancel()
@@ -4477,12 +4358,11 @@ class ArmGesturePlugin:
             if check is not None:
                 return check
             baseline_seq, baseline = self._feedback_snapshot(side)
-            palms = self._open_palms(side)
             result = self._publish_pose(side, self._NEUTRAL, speed)
             if "error" in result:
                 return result
-            return {**self._wait_for_arm_feedback(
-                side, self._NEUTRAL, baseline_seq, baseline), **palms}
+            return self._wait_for_arm_feedback(
+                side, self._NEUTRAL, baseline_seq, baseline)
         if action not in self._GESTURES:
             return {"error": f"unknown action: {action}"}
         if not self._publisher:
@@ -4507,35 +4387,27 @@ class ArmGesturePlugin:
                 (pose, 0.8, 0.90),
             ]
         if action == "shake_hands":
-            # A small elbow sweep produces the handshake motion while the
-            # wrist stays neutral and the arm remains extended forward.
-            frames += self._swing_frames(pose, 3, -28, -42, cycles, 0.30, 0.85)
+            for i in range(cycles * 2):
+                handshake_pose = list(pose)
+                # A small elbow sweep produces the handshake motion while the
+                # wrist stays neutral and the arm remains extended forward.
+                if i % 2 == 0:
+                    handshake_pose[3] = -28
+                else:
+                    handshake_pose[3] = -42
+                frames.append((handshake_pose, 0.30, 0.85))
         elif action == "welcome":
             # Keep shoulder yaw and the wrist fixed. In this URDF pose, changing
             # shoulder yaw moves the hand mostly forward/backward. A small elbow
             # pitch sweep instead produces about 10 cm of lateral hand travel
             # with little forward/backward or vertical displacement.
-            frames += self._swing_frames(pose, 3, -110, -90, cycles, 0.35, 0.85)
-        elif action == "clarify":
-            # Reach forward, then open the forearm outward and back, slowly;
-            # finish by folding back to the prepare pose before the common
-            # return-to-neutral frame below lowers the arm the rest of the way.
-            # clarify holds each stage to completion (ratio 1.0), unlike the
-            # blended default start above, so it rebuilds its own frames.
-            speed = min(speed, self._CLARIFY_MAX_SPEED)
-            open_pose = list(pose)
-            open_pose[1] = 30
-            open_pose[3] = -40
-            frames = [
-                (self._PREPARE_POSES[action], 0.25, 1.0),
-                (pose, 0.50, 1.0),
-            ]
-            for _ in range(cycles):
-                frames += [(open_pose, 0.60, 1.0), (pose, 0.30, 1.0)]
-            frames.append((self._PREPARE_POSES[action], 0.20, 1.0))
-        # Every gesture ends the sequence here: the arm always lowers back to
-        # the neutral/reset pose, it never stays raised at the final gesture
-        # frame above.
+            for i in range(cycles * 2):
+                welcome_pose = list(pose)
+                if i % 2 == 0:
+                    welcome_pose[3] = -110
+                else:
+                    welcome_pose[3] = -90
+                frames.append((welcome_pose, 0.35, 0.85))
         frames.append((self._NEUTRAL, 1.0, 1.0))
         for frame, _, _ in frames:
             violations = self._pose_violations(side, frame)
@@ -4547,17 +4419,12 @@ class ArmGesturePlugin:
                     violations=violations,
                 )
 
-        failure = {}
-
         def _worker(cancel_event: threading.Event):
             previous = self._NEUTRAL
             for frame, hold, transition_ratio in frames:
                 if cancel_event.is_set():
                     return
                 result = self._publish_pose(side, frame, speed)
-                if "error" in result:
-                    failure.update(result)
-                    return
                 max_delta_rad = max(
                     abs(_deg2rad(float(current) - float(old)))
                     for current, old in zip(frame, previous)
@@ -4565,34 +4432,38 @@ class ArmGesturePlugin:
                 transition = max_delta_rad / speed if speed > 0 else 0
                 previous = frame
                 delay = max(0.12, transition * transition_ratio) + hold
-                if cancel_event.wait(delay):
+                if "error" in result or cancel_event.wait(delay):
                     return
 
         baseline_seq, baseline = self._feedback_snapshot(side)
-        action_id = f"arm_gesture_{action}_{uuid4().hex[:8]}"
+        # ACP: for long gestures, return action_id and callback on done
+        action_id = None
+        on_done = None
+        if action in ("salute", "welcome", "shake_hands"):
+            from uuid import uuid4
+            action_id = f"arm_gesture_{action}_{uuid4().hex[:8]}"
 
-        def on_done(cancelled):
-            info = {"gesture": action, "side": side}
-            if failure:
-                _acp_notify(action_id, "error", {**failure, **info}, "arm_gesture")
-            else:
-                _acp_notify(action_id, "cancelled" if cancelled else "completed", info, "arm_gesture")
+            def on_done(cancelled):
+                if cancelled:
+                    _acp_notify(action_id, "cancelled", {"gesture": action, "side": side}, "arm_gesture")
+                else:
+                    _acp_notify(action_id, "completed", {"gesture": action, "side": side}, "arm_gesture")
 
-        palms = self._open_palms(side)
         self._sequence.start(_worker, on_done=on_done)
         feedback = self._wait_for_arm_feedback(
             side, frames[0][0], baseline_seq, baseline)
         if feedback.get("state") == "error":
             self._sequence.cancel()
             return feedback
-        return {
+        result = {
             "state": "running", "gesture": action, "side": side,
             "cycles": cycles, "speed": speed,
             "feedback_verified": True,
             "feedback": feedback,
-            **palms,
-            "action_id": action_id,
         }
+        if action_id:
+            result["action_id"] = action_id
+        return result
 
     def _on_arm_status(self, msg):
         now = time.monotonic()
@@ -4637,23 +4508,6 @@ class ArmGesturePlugin:
             left_pose[0], -left_pose[1], -left_pose[2],
             left_pose[3], -left_pose[4], left_pose[5], -left_pose[6],
         ]
-
-    @staticmethod
-    def _swing_frames(
-            pose: list[float], joint_index: int, even_value: float,
-            odd_value: float, cycles: int, hold: float,
-            transition_ratio: float) -> list[tuple]:
-        """Build `cycles * 2` frames alternating one joint between two values.
-
-        Used by gestures (`shake_hands`, `welcome`) that sweep a single joint
-        back and forth around the gesture's held pose.
-        """
-        frames = []
-        for i in range(cycles * 2):
-            swung = list(pose)
-            swung[joint_index] = even_value if i % 2 == 0 else odd_value
-            frames.append((swung, hold, transition_ratio))
-        return frames
 
     @classmethod
     def _pose_violations(
@@ -5064,18 +4918,6 @@ class WaistPlugin:
 # HandPlugin (actuator)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _inspire_hand_command(angles: list):
-    """Inspire hand target from percentages (0=open, 100=closed) in HandPlugin._FINGER_NAMES order.
-
-    The hardware maps position 1.0 to open and 0.0 to closed, so invert.
-    """
-    from sensor_msgs.msg import JointState
-    msg = JointState()
-    msg.name = [str(i + 1) for i in range(6)]
-    msg.position = [(100 - a) / 100.0 for a in angles]
-    return msg
-
-
 class HandPlugin:
     """Inspire 灵巧手控制.
 
@@ -5257,6 +5099,11 @@ class HandPlugin:
         if not self._left_pub or not self._right_pub:
             return {"error": "publishers not initialized"}
         try:
+            from sensor_msgs.msg import JointState
+            # Angles are in percentage (0=open, 100=closed).
+            # Hardware maps position 1.0 → open, 0.0 → closed, so invert.
+            positions = [(100 - a) / 100.0 for a in angles]
+
             pubs = []
             if side in ("left", "both"):
                 pubs.append(self._left_pub)
@@ -5264,7 +5111,10 @@ class HandPlugin:
                 pubs.append(self._right_pub)
 
             for pub in pubs:
-                pub.publish(_inspire_hand_command(angles))
+                msg = JointState()
+                msg.name = [str(i + 1) for i in range(6)]
+                msg.position = positions
+                pub.publish(msg)
 
             return {"state": "moving", "side": side, "angles": angles}
         except Exception as e:
@@ -6987,9 +6837,14 @@ class MotorStatePlugin:
                 "leg": "/leg/status",
             }
             for key, topic in topics.items():
-                self._sub_node.create_subscription(
-                    MotorStatusMsg, topic,
-                    lambda m, k=key: self._on_motor(k, m), _RELIABLE_QOS)
+                _subscribe_throttled_raw(
+                    self._sub_node,
+                    MotorStatusMsg,
+                    topic,
+                    lambda m, k=key: self._on_motor(k, m),
+                    _RELIABLE_LATEST_QOS,
+                    0.25,  # 2 Hz card; decode at most 4 Hz instead of ~497 Hz
+                )
             print("[MotorStatePlugin] subscriptions created")
         except ImportError as e:
             print(f"[MotorStatePlugin] WARNING: import failed ({e}), stub mode")
@@ -8107,7 +7962,7 @@ class LaserScanPlugin:
         # identity residual `mount_to_base` (preserving `source`) to prevent
         # consumers from applying a non-zero mount twice.
         self._mount = dict(self._cfg.get("mount_to_base") or {
-            "x": 0.0, "y": 0.0, "yaw": 0.0, "source": "unverified",
+            "x": 0.0, "y": 0.0, "yaw": 0.0, "source": "chassis_sdk",
         })
         self._scan_interface = {
             "schema": "motus.scan/1",

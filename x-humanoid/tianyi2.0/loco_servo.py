@@ -17,7 +17,7 @@ from slamtec_velocity import (ChassisBusy, CommandLeaseExpired,
                               SlamtecVelocityBackend, StaleVelocityCommand)
 
 WATCHDOG_MS = 500
-MAX_OBS_AGE_MS = 600
+MAX_OBS_AGE_MS = 1000
 CANCEL_AFTER_MS = 1000
 FOLLOW_KEYS = ("wz_limit",)
 SPEED_PRESETS = {"slow": 0.15, "normal": 0.30, "fast": 0.50}
@@ -160,6 +160,16 @@ def _validated_wz_limit(value, max_wz):
     if not valid:
         raise ValueError(message)
     return float(value)
+
+
+def _start_input_topic(args):
+    topic = args.get("input_topic")
+    if not topic:
+        topics = args.get("input_topics")
+        topic = topics[0] if isinstance(topics, list) and topics else INPUT_TOPIC
+    if not isinstance(topic, str) or not topic.strip().startswith("/"):
+        raise ValueError("input_topic must be an absolute ROS topic")
+    return topic.strip()
 
 
 def _validated_speed_preset(value, max_vx):
@@ -462,16 +472,10 @@ class LocoServoPlugin:
     def _start(self, args):
         if self._closing:
             return {"state": "error", "error": "previous control worker is stopping; retry stop before restart"}
-        raw_topic = args.get("input_topic")
-        topic = raw_topic.strip() if isinstance(raw_topic, str) else ""
-        if not topic:
-            topics = args.get("input_topics")
-            if isinstance(topics, list) and topics and isinstance(topics[0], str):
-                topic = topics[0].strip()
-        if not topic:
-            return {"state": "error", "error": "input_topic is required; connect a control/velocity source"}
-        if not topic.startswith("/"):
-            return {"state": "error", "error": "input_topic must be an absolute ROS topic"}
+        try:
+            topic = _start_input_topic(args)
+        except ValueError as exc:
+            return {"state": "error", "error": str(exc)}
         if self._running:
             if self._input_topic != topic:
                 return {"state": "error", "error": "stop before changing input_topic"}
