@@ -15,8 +15,8 @@ CHECK = """
 (async () => {
   function check(ok, detail) { if (!ok) throw Error(detail); }
   const expected = EXPECT_MP4, trace = [], channel = new MessageChannel();
-  const pendingReply = {state:'pending', action_id:'screen-22'};
-  const accepted = {state:'accepted', accepted:true, request_id:88, response_code:0, action_id:'screen-22'};
+  const pendingReply = {state:'pending', submission_id:'screen-22'};
+  const accepted = {...pendingReply, state:'accepted', accepted:true, request_id:88, response_code:0};
   // An empty reply queue acknowledges the initial info call. A null reply models a lost response.
   const replies = [];
   channel.port1.onmessage = ({data}) => {
@@ -39,7 +39,7 @@ CHECK = """
     $('send').click();  // A double click must not submit twice.
     const text = await result;
     check(trace.length===3 && trace[0].action===action &&
-      trace.slice(1).every((v,i) => v.action==='info' && v.action_id==='screen-22' &&
+      trace.slice(1).every((v,i) => v.action==='info' && v.submission_id==='screen-22' && !('action_id' in v) &&
                                     v.time-trace[i].time>=395), 'poll sequence');
     return text;
   }
@@ -98,20 +98,22 @@ CHECK = """
     }
     $('duration').value = 7;
   }
-  const failure = await poll('draw', {state:'rejected',message:'Fixture rejected',response_code:5});
+  const failure = await poll('draw', {...pendingReply,state:'rejected',message:'Fixture rejected',response_code:5});
   check(failure.includes('Fixture rejected') && failure.includes('code=5'), 'terminal error');
   const draw = trace[0];
   check(draw._screen_poll===true && draw.drawing===draft, 'drawing changed');
   check(draw.duration_sec===(expected?7:undefined) && draw.animate===(expected?true:undefined), 'draw args');
-  const mismatch = await finish('send', pendingReply, {...accepted, action_id:'other'});
+  const mismatch = await finish('send', pendingReply, {...accepted, submission_id:'other'});
   check(mismatch.includes('编号不匹配'), 'unrelated receipt');
+  check((await finish('info', {state:'error', message:'已过期'})).includes('已过期'), 'expired receipt');
+  check((await finish('send', {state:'pending', action_id:'acp'})).includes('缺少请求编号'), 'unexpected ACP');
   trace.length = 0;
   const timeout = await finish('send', pendingReply, null);
   check(timeout.includes('结果未知') && timeout.includes('未自动重发'), 'unknown outcome');
   const elapsed = performance.now()-trace[0].time;
   check(elapsed>=29900 && elapsed<=30100 && trace.length===2, 'bounded poll deadline');
   check((await finish('info', accepted)).includes('#88') && trace[2].action==='info' &&
-        trace[2].action_id==='screen-22', 'manual lookup after timeout');
+        trace[2].submission_id==='screen-22', 'manual lookup after timeout');
   const last_request = {card:'screen_media',action:'draw',state:'rejected',
     request_id:66,response_code:5,response_status:2,response_reason:38,message:'Fixture rejection'};
   const speech_effect = {enabled:true, active:true, showing:'on_thinking',

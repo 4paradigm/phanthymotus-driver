@@ -173,7 +173,7 @@ class ScreenMediaTests(unittest.TestCase):
         self.assertEqual(page["protocol"], spec["protocol"])
         self.assertEqual(set(spec["actions"]), {"info", "stop", "draw", "show_drawing", "reset"})
         self.assertTrue({"start", "stop"}.isdisjoint(schema["x-action-params"]))
-        self.assertIn("action_id", schema["x-action-params"]["info"]["params"])
+        self.assertEqual(set(schema["x-action-params"]["info"]["params"]), {"action_id", "submission_id"})
         self.assertNotIn("duration_sec", schema["properties"])
         self.assertIn("原生图片模式支持任意目录", schema["properties"]["path"]["description"])
         self.assertIn("'image' === 'mp4'", page["html"])

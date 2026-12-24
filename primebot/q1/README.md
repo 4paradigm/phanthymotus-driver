@@ -710,7 +710,7 @@ failure. The optional native speech subscriber uses the same DDS node.
 | `draw` | `drawing`, `background` | Render a JSON array string of graphical primitives |
 | `show_drawing` | `image_base64`, `background` | Decode a PNG/JPEG/WEBP/BMP image and fit it onto the display |
 | `reset` | — | Request calm, replacing the previous media |
-| `info` | optional `action_id` | Query a specific submission or, without an ID, service readiness, effects and the last request |
+| `info` | optional `action_id` or `submission_id` | Query a specific submission using the ID field returned, or omit both for service readiness, effects and the last request |
 | `ui` | — | Open the built-in Motus drawing workbench |
 
 The [official Q1 SDK service definition](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/aimdk_msgs/interaction/srv/PlayEmotion.srv)
@@ -736,17 +736,21 @@ manual requests and automatic transitions. The original `expression` card
 retains its own status and input validation.
 
 For `show_text`, `draw`, `show_drawing` and `show_image`, the driver returns
-the service reply directly if it arrives within one second. Otherwise it
-returns `state: pending` with an `action_id`. Agent Core waits up to 30 seconds
-for an ACP event. `completed` means PlayEmotion accepted the request.
-Preparation failure, rejection or an unknown outcome reports `error` with the
-original result. No timeout replays the request.
+the service reply directly if it arrives within one second. Slower submissions
+return `state: pending` with one of two identifiers.
 
-The drawing workbench polls `info` with that ID instead of using ACP. Other
-clients can do the same. The driver keeps the last 16 asynchronous submissions
-in memory so a later expression cannot overwrite their results. These IDs
-expire on driver restart. They are separate from the numeric `request_id`
-assigned when sending a request to the screen worker.
+- A normal MCP tool call returns `action_id`. Agent Core waits up to 30 seconds
+  for an ACP event. `completed` means PlayEmotion accepted the request.
+  Preparation failure, rejection or an unknown outcome reports `error` with
+  the original result. Use `info(action_id=...)` to query the same submission.
+- The drawing workbench sets `_screen_poll: true` and polls
+  `info(submission_id=...)`. These replies omit `action_id` so Core cannot
+  register an ACP wait for a request that only supports polling. Direct
+  Python calls outside DriverBundle use this same polling contract.
+
+The last 16 asynchronous submissions are kept in memory until driver restart.
+Their IDs are separate from the numeric `request_id` assigned by the screen
+worker. No timeout replays the request.
 
 ### Conversation effects (opt-in)
 

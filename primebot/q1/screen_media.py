@@ -374,8 +374,8 @@ class ScreenAction(str):
 
     response_mark = "q1_screen_submission"
 
-    def __new__(cls, future):
-        token = super().__new__(cls, "q1_screen_" + uuid.uuid4().hex)
+    def __new__(cls, value, future):
+        token = super().__new__(cls, value)
         token.future = future
         return token
 
@@ -407,7 +407,7 @@ class ScreenMediaCard:
         from common.vendor_runtime import action_schema, tool
 
         actions = {
-            "info": (["action_id"], "查询屏幕和联动状态，或按 action_id 查询一次提交"),
+            "info": (["action_id", "submission_id"], "查询屏幕和联动状态，或按返回的编号查询一次提交"),
             "show_image": (["path"], "显示 Q1 本机图片或允许来源的 HTTP(S) 图片"),
             "play_video": (["path", "loop_count"], "播放 Q1 本机 MP4"),
             "show_text": (["text", "font_size", "color", "background"], "渲染并显示文字"),
@@ -425,7 +425,8 @@ class ScreenMediaCard:
                           if self.transfer else "原生图片模式支持任意目录下固件可读的 JPG、PNG、WEBP、BMP 绝对路径")
             image_path += "，也可使用允许来源的 HTTP(S) 图片 URL"
         schema = action_schema(actions, {
-            "action_id": {"type": "string", "description": "可选，慢请求返回的提交编号"},
+            "action_id": {"type": "string", "description": "ACP 动作编号，与 submission_id 二选一"},
+            "submission_id": {"type": "string", "description": "画板轮询编号，与 action_id 二选一"},
             "path": {"type": "string", "description": f"视频使用 Q1 本机任意目录下可读的 MP4 绝对路径。{image_path}。"},
             "loop_count": {"type": "integer", "minimum": 0, "maximum": 2147483647, "default": 1,
                            "description": "循环次数，0 为无限循环"},
@@ -567,21 +568,21 @@ class ScreenMediaCard:
         return {"path": remote, "loop_count": 1}
 
     @staticmethod
-    def _pending(token, action):
-        return {"state": "pending", "action_id": token, "requested_action": action, "busy": True,
+    def _pending(field, token, action):
+        return {"state": "pending", field: token, "requested_action": action, "busy": True,
                 "expected_duration_s": SUBMISSION_SECONDS,
                 "accepted": None, "request_sent": None, "playback_completed": None,
-                "message": "正在处理屏幕请求，请用 action_id 查询结果，勿重复提交"}
+                "message": f"正在处理屏幕请求，请用 {field} 查询结果，勿重复提交"}
 
-    def _status(self, token):
+    def _status(self, field, token):
         with self._state:
-            entry = self._history.get(token) if isinstance(token, str) else None
+            entry = self._history.get((field, token)) if isinstance(token, str) else None
         if entry is None:
             raise ValueError("提交编号不存在或已过期")
         action, future = entry
         if not future.done():
-            return self._pending(str(token), action)
-        return {**future.result(), "action_id": str(token)}
+            return self._pending(field, str(token), action)
+        return {**future.result(), field: str(token)}
 
     def response_sent(self, token):
         """Register the ACP callback only after the runtime writes the initial reply."""
@@ -631,17 +632,20 @@ class ScreenMediaCard:
         try:
             result = future.result(timeout=SYNC_WAIT)
         except FutureTimeout:
-            token = ScreenAction(future)
+            # Core registers a pending ACP action by the JSON key, even when its
+            # value is a plain string. Only advertise action_id with a callback.
+            poll = "_tool_name" not in args or args.get("_screen_poll") is True
+            field = "submission_id" if poll else "action_id"
+            token = "q1_screen_" + uuid.uuid4().hex
             with self._state:
-                self._history[str(token)] = (action, future)
+                self._history[field, token] = (action, future)
                 if len(self._history) > HISTORY_SIZE:
                     self._history.popitem(last=False)
-            # DriverBundle supplies _tool_name and acknowledges the MCP reply.
-            # Direct calls and the workbench only poll the returned ID.
-            if "_tool_name" not in args or args.get("_screen_poll") is True:
+            if poll:
                 future.add_done_callback(self._finished)
-                token = str(token)
-            return self._pending(token, action)
+            else:
+                token = ScreenAction(token, future)
+            return self._pending(field, token, action)
         self._finished(future)
         return result
 
@@ -658,8 +662,11 @@ class ScreenMediaCard:
                 html = Path(__file__).with_name("screen_media.html").read_text(encoding="utf-8")
                 return {"protocol": PROTOCOL, "html": html.replace("__Q1_SCREEN_MODE__", self.mode)}
             if action == "info":
-                if args.get("action_id") not in (None, ""):
-                    return self._status(args["action_id"])
+                ids = [key for key in ("action_id", "submission_id") if args.get(key) not in (None, "")]
+                if len(ids) > 1:
+                    raise ValueError("请只提供一个查询编号")
+                if ids:
+                    return self._status(ids[0], args[ids[0]])
                 result = self.screen.submit(action, args, self.PREFIX)
                 result = {**result, "mode": self.mode, "mode_config_error": self.mode_error}
                 if self.transfer:

@@ -425,20 +425,24 @@ class CardTests(Mp4Fixture):
     @patch("screen_media.HISTORY_SIZE", 1)
     def test_polling_history_without_acp(self):
         tokens = []
-        for bundle in (True, False):
+        image = base64.b64encode(media.render_drawing(DRAW, FONT)).decode()
+        for args in ({}, dict(action="show_drawing", image_base64=image), None):
             with self.blocked("screen_media.encode_mp4"):
-                reply = self.pending(_screen_poll=True) if bundle else self.send("draw", {"drawing": "[]"})
-                tokens.append(reply["action_id"])
-                self.assertFalse(marked_strings(reply))
-                self.assertEqual(self.send("info", reply)["state"], "pending")
-            result = self.send("info", reply)
+                reply = self.send("draw", DRAW) if args is None else self.pending(_screen_poll=True, **args)
+                self.assertNotIn("action_id", reply)
+                tokens.append(reply["submission_id"])
+                query = {"submission_id": tokens[-1]}
+                self.assertEqual(self.send("info", query), reply)
+            result = self.send("info", query)
             self.assertTrue(result["accepted"])
-            self.assertFalse(marked_strings(result))
+            self.assertEqual(result["submission_id"], tokens[-1])
+            self.assertNotIn("action_id", result)
+            self.assertFalse(marked_strings([reply, result]))
         self.assertFalse(self.card._inflight)
-        self.assertNotEqual(*tokens)
-        for token in (tokens[0], "missing", []):
-            self.assertEqual(self.send("info", {"action_id": token})["state"], "error")
-        self.assertEqual(self.request.call_count, 2)
+        for invalid in (dict(submission_id=tokens[0]), dict(submission_id=[]), dict(action_id=tokens[-1]),
+                        dict(query, action_id="other")):
+            self.assertEqual(self.send("info", invalid)["state"], "error")
+        self.assertEqual(self.request.call_count, 3)
 
     @patch("screen_media.SHUTDOWN_GRACE", .05)
     @patch("common.snapshot_archive.acp_notify")

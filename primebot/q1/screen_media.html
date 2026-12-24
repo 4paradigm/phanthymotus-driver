@@ -272,21 +272,22 @@
     if (action !== 'info') unresolvedId = null;
     const drawing = action === 'draw' || action === 'show_drawing';
     if (drawing) args = {...args, _screen_poll:true};
-    if (unresolvedId) args = {action_id:unresolvedId};
+    if (unresolvedId) args = {submission_id:unresolvedId};
     const deadline = performance.now() + 30000;
     let result = await call(action, args);
     if (drawing && result.state === 'pending') {
-      if (!result.action_id) throw new Error('缺少请求编号，结果未知。未自动重发。');
-      unresolvedId = result.action_id;
+      if (!result.submission_id) throw new Error('缺少请求编号，结果未知。未自动重发。');
+      unresolvedId = result.submission_id;
     }
     while (unresolvedId) {
-      if (result.action_id && result.action_id !== unresolvedId)
+      if (!result.submission_id && result.state === 'error') throw new Error(result.message || '查询请求失败');
+      if (result.submission_id !== unresolvedId)
         throw new Error('请求编号不匹配，结果未知。未自动重发。');
       if (result.state !== 'pending') { unresolvedId = null; break; }
       await new Promise(resolve => setTimeout(resolve, Math.min(400, deadline - performance.now())));
       const remaining = deadline - performance.now();
       if (remaining <= 0) throw new Error(timeoutMessage);
-      result = await call('info', {action_id:unresolvedId}, remaining);
+      result = await call('info', {submission_id:unresolvedId}, remaining);
     }
     return result;
   }
