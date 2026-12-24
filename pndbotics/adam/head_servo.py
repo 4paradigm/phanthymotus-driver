@@ -7,7 +7,7 @@ import time
 
 from common.control import ControlSink, parse_descriptor
 from device import (
-    ADAM_PRO_JOINTS, HEAD_JOINT_CONTROLS, UPPER_BODY_MAX_VELOCITY_RAD_S,
+    ADAM_PRO_JOINTS, HEAD_JOINT_CONTROLS, HEAD_SERVO_ARM_REQUIRED, UPPER_BODY_MAX_VELOCITY_RAD_S,
 )
 from estop import RL_OWNED_STATES
 
@@ -73,7 +73,7 @@ class HeadServoPlugin:
         self.feedback = feedback
         self.power = power
         self.indices = tuple(ADAM_PRO_JOINTS.index(HEAD_JOINT_CONTROLS[a][1]) for a in AXES)
-        self.lifecycle = arm.lifecycle_lock
+        self.lifecycle = arm.lifecycle_lock if arm is not None else None
         self.conflict = conflict
         self.authorized_instance = None
         self.instance = None
@@ -94,7 +94,9 @@ class HeadServoPlugin:
             "name": self.name, "type": "actuator", "multiInstance": False,
             "description": "Adam Pro 头部跟随。接 Navi 的 head_cmd，首个非零速度接管 31 轴，"
                            "其余 29 轴保持接管姿态，无动态平衡。仅限可靠支撑、静止且现场人员"
-                           "手持实体急停时使用，不能与行走或上肢动作并用。",
+                           "手持实体急停时使用，不能与行走或上肢动作并用。"
+                           "普通非零跟随的 300 ms 从 Navi 收到检测结果起算，未验证相机采集时间。"
+                           "仅限静止目标，画面中有人或目标移动时禁止使用。",
             "topic_in": [{"format": FORMAT, "desc": "wy 俯仰向下为正，wz 偏航向左为正，rad/s"}],
             "inputSchema": {
                 "type": "object", "required": ["action"],
@@ -106,9 +108,13 @@ class HeadServoPlugin:
                 "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                             "on_interrupt_all": {"action": "pause"}},
                 "x-action-params": {
+                    # Agent Core exposes each listed actuator action to the
+                    # model. Keep instance consent and topic binding on canvas.
                     "pause": {"params": [], "description": "停止转头，保持控制"},
                     "resume": {"params": [], "description": "恢复接收新指令"},
                     "info": {"params": [], "description": "查看实测角、目标角和速度流状态"},
+                    "stop": {"params": [], "description": "结束跟随并请求释放全身控制权。"
+                             "请检查 reserved 和 fault 确认结果。"},
                 },
             },
             "configSchema": {"type": "object", "properties": {
@@ -190,6 +196,13 @@ class HeadServoPlugin:
                 return error("请在卡片设置中授权接管 31 轴")
             if self.executor is None or not self.feedback or not self.power:
                 return error("需要 ROS 2、state 和 estop")
+            # A full poll interval must leave time for the PAC read itself.
+            hz = self.power.poll_rate_hz
+            min_hz = 1000 / MAX_PAC_AGE_MS
+            if not math.isfinite(hz) or hz <= min_hz:
+                value = hz if math.isfinite(hz) else "无效值"
+                return error(f"estop.poll_rate_hz={value} 与 PAC 缓存上限 {MAX_PAC_AGE_MS} ms 不兼容，"
+                             f"需为大于 {min_hz:g} Hz 的有限值，请恢复默认 2 Hz 后重启驱动")
             try:
                 arm.attach_target_provider(self)
             except RuntimeError as exc:
@@ -425,6 +438,10 @@ class HeadServoPlugin:
         }
 
     def dispatch(self, action, args):
+        if self.arm is None:
+            if action == "stop":
+                return {"state": "idle", "reserved": False, "lowcmd_active": False}
+            return error(HEAD_SERVO_ARM_REQUIRED)
         if action == "start":
             reply = self._connect(args)
             # Actuator startup acknowledges readiness. A repeated start must
@@ -476,8 +493,7 @@ class HeadServoPlugin:
                 return self._info()
 
     def stop(self):
-        with self.lifecycle:
-            return self._disconnect()
+        return self.dispatch("stop", {})
 
     def _disconnect(self):
         arm = self.arm

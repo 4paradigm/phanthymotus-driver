@@ -115,11 +115,17 @@ class EStopPlugin:
         self._node = None
         self._pub = None
 
+        try:
+            self.poll_rate_hz = float(plugin_config.get("poll_rate_hz", 2.0))
+        except (ValueError, TypeError, OverflowError):
+            self.poll_rate_hz = math.nan
         if HAS_ROS2 and executor is not None:
             try:
+                if not math.isfinite(self.poll_rate_hz):
+                    raise ValueError("estop.poll_rate_hz must be finite")
                 self._node = Node("adam_estop")
                 self._pub = self._node.create_publisher(String, self._topic, QOS)
-                rate = max(0.1, float(plugin_config.get("poll_rate_hz", 2.0)))
+                rate = max(0.1, self.poll_rate_hz)
                 self._node.create_timer(1.0 / rate, self._tick)
                 executor.add_node(self._node)
             except Exception as exc:

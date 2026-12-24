@@ -541,6 +541,8 @@ HEAD_JOINT_CONTROLS = {
 
 WAIST_ACTIONS = {f"set_{control}": control for control in WAIST_JOINT_CONTROLS}
 HEAD_ACTIONS = {f"set_{control}": control for control in HEAD_JOINT_CONTROLS}
+HEAD_SERVO_ARM_REQUIRED = ("head_servo 缺少共享 LowCmd 写入器，请启用 plugins.arm.enabled "
+                           "或关闭 plugins.head_servo.enabled")
 
 
 def _arm_target_radians(control: str, angle_deg: object) -> tuple[str, float]:
@@ -1915,9 +1917,8 @@ class ArmControlPlugin:
             if release_started_at is not None:
                 release_ratio = min(1.0, (now - release_started_at) / self._RELEASE_SECONDS)
                 if release_ratio >= 1.0:
-                    # Publish one final complete command with zero arm gains;
-                    # stopping before this write would leave the prior PD
-                    # gains latched in the robot controller.
+                    # Finish only after the writer accepts the zero upper-body
+                    # Kp frame. DDS acceptance cannot confirm physical release.
                     finish_release = True
             elif not active and not streaming:
                 return
@@ -2148,6 +2149,7 @@ class ArmControlPlugin:
                 # shared writer, which can still be running for this owner.
                 owner = self._target_provider.name
                 return {"success": True, "state": "idle", "lowcmd_owner": owner,
+                        "lowcmd_reserved": True,
                         "message": f"arm_control is idle. Stop {owner} to release LowCmd"}
             if not (self._active or self._streaming):
                 return {"success": True, "state": "idle"}
@@ -2318,7 +2320,7 @@ class ArmControlPlugin:
         tracking = len(targets)
         return {
             "state": "active" if active else "idle",
-            **({"lowcmd_owner": owner} if owner is not None else {}),
+            **({"lowcmd_owner": owner, "lowcmd_reserved": True} if owner is not None else {}),
             "tracking_joint_count": tracking,
             "settled": bool(tracking) and max_error < math.radians(0.5),
             "segment": {"span_s": round(span, 3),
@@ -5373,23 +5375,27 @@ class AdamDeviceBundle:
 
         # Direct upper-body control is DDS-only and intentionally remains
         # available when ROS2 is absent or isolated on the Jetson.
+        arm = None
         if plugins_cfg.get("arm", {}).get("enabled", True):
-            p = ArmControlPlugin(
+            arm = ArmControlPlugin(
                 plugins_cfg.get("arm", {}), namespace, executor,
                 grpc_client=grpc_client,
                 dds_lowcmd_pub=dds_lowcmd_pub,
                 dds_arm_lowstate_sub=dds_arm_lowstate_sub,
                 variant=variant,
             )
-            self._plugins.append(p)
+            self._plugins.append(arm)
             if plugins_cfg.get("waist", {}).get("enabled", True):
-                self._plugins.append(WaistControlPlugin(p))
+                self._plugins.append(WaistControlPlugin(arm))
             if plugins_cfg.get("head", {}).get("enabled", True):
-                self._plugins.append(HeadControlPlugin(p))
-            if plugins_cfg.get("head_servo", {}).get("enabled", False) and self._ros2_enabled:
+                self._plugins.append(HeadControlPlugin(arm))
+        if plugins_cfg.get("head_servo", {}).get("enabled", False):
+            if arm is None:
+                print(f"[adam] WARNING: {HEAD_SERVO_ARM_REQUIRED}", flush=True)
+            if self._ros2_enabled:
                 from head_servo import HeadServoPlugin
                 self._plugins.append(HeadServoPlugin(
-                    p, executor, servo_feedback, servo_power, self._motion_conflict))
+                    arm, executor, servo_feedback, servo_power, self._motion_conflict))
         if hand_state_enabled and self._hand_state_cache is not None and self._ros2_enabled:
             p = HandStatePlugin(
                 plugins_cfg.get("hand_state", {}), namespace, executor,

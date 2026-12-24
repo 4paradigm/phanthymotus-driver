@@ -45,6 +45,7 @@ class HeadTests(unittest.TestCase):
         self.state = Mock()
         self.state.servo_feedback.side_effect = lambda: (self.sample, self.stamp)
         self.estop = Mock()
+        self.estop.poll_rate_hz = 2.0
         self.estop.cached_status.return_value = self.power
         self.servo = HeadServoPlugin(self.arm, Mock(), self.state, self.estop)
         self.seq = 0
@@ -102,6 +103,49 @@ class HeadTests(unittest.TestCase):
         self.servo.close()
         self.servo.executor.remove_node.assert_called_once_with(self.node)
         self.node.destroy_node.assert_called_once()
+
+    def test_stop_exposed_but_start_and_consent_stay_on_canvas(self):
+        tool = self.servo.get_tool()
+        self.assertIn("300 ms 从 Navi 收到检测结果", tool["description"])
+        self.assertIn("未验证相机采集时间", tool["description"])
+        self.assertIn("画面中有人或目标移动", tool["description"])
+        schema = tool["inputSchema"]
+        actions = schema["x-action-params"]
+        self.assertEqual(set(actions), {"pause", "resume", "info", "stop"})
+        self.assertEqual([], actions["stop"]["params"])
+        self.assertTrue({"config", "start"} <= set(schema["properties"]["action"]["enum"]))
+        self.start()
+        self.assertEqual("idle", self.servo.dispatch("stop", {})["state"])
+        self.assertIsNone(self.arm.target_provider)
+
+    def test_incompatible_pac_poll_rate_rejected_before_reservation(self):
+        self.servo.dispatch("config", ALLOW)
+        self.servo.conflict = Mock(return_value="")
+        for hz in (1, 0.5, 0, -2, float("nan"), float("inf"), -float("inf"), "bad", None):
+            with self.subTest(hz=hz):
+                self.servo.power = device.EStopPlugin({"poll_rate_hz": hz}, "adam", None, None)
+                result = self.servo.dispatch("start", START)
+                self.assertEqual("error", result["state"])
+                self.assertIn("estop.poll_rate_hz", result["error"])
+                self.assertIn("1000 ms", result["error"])
+                self.assertIn("2 Hz", result["error"])
+                self.assertIsNone(self.arm.target_provider)
+                self.assertFalse(self.servo.power.servo_active)
+        self.servo.conflict.assert_not_called()
+        self.pub.Write.assert_not_called()
+        self.node.create_subscription.assert_not_called()
+
+    def test_pac_poll_rate_uses_timer_config_and_keeps_age_limit(self):
+        for config, hz in (({}, 2.), ({"poll_rate_hz": 1.5}, 1.5)):
+            node = Mock()
+            with patch.multiple("estop", HAS_ROS2=True, Node=Mock(return_value=node),
+                                String=object, QOS=None, create=True):
+                power = device.EStopPlugin(config, "adam", Mock(), None)
+            node.create_timer.assert_called_once_with(1 / hz, power._tick)
+            self.servo.power = power
+            self.assertEqual(1000, self.start()["pac_limit_ms"])
+            self.assertEqual("idle", self.servo.stop()["state"])
+        self.pub.Write.assert_not_called()
 
     def test_shared_writer_keeps_all_29_other_joints(self):
         self.start()
@@ -193,6 +237,7 @@ class HeadTests(unittest.TestCase):
         self.assertTrue(reply["success"])
         self.assertEqual("idle", reply["state"])
         self.assertEqual("head_servo", reply["lowcmd_owner"])
+        self.assertTrue(reply["lowcmd_reserved"])
         self.assertIs(self.arm.target_provider, self.servo)
         head = device.HeadControlPlugin(self.arm)
         self.assertEqual("RESOURCE_BUSY", head.dispatch("set_angles", {"yaw_deg": 2})["code"])
@@ -212,6 +257,7 @@ class HeadTests(unittest.TestCase):
         state = self.arm.dispatch("get_state", {})
         self.assertEqual("idle", state["state"])
         self.assertEqual("head_servo", state["lowcmd_owner"])
+        self.assertTrue(state["lowcmd_reserved"])
         self.assertEqual(0, state["tracking_joint_count"])
         self.assertIsNone(self.arm._release_started_at)
         self.assertFalse(self.arm._stop_event.is_set())
@@ -437,6 +483,23 @@ class HeadTests(unittest.TestCase):
                 with patch.object(time, "sleep", side_effect=lambda _: self.tick()):
                     self.assertEqual("idle", self.servo.stop()["state"])
 
+    def test_missing_arm_writer_only_disables_servo(self):
+        plugins = {name: {"enabled": False} for name in
+                   ("arm", "state", "estop", "hand", "hand_state", "model")}
+        plugins["head_servo"] = {"enabled": True}
+        with patch.object(device, "HAS_ROS2", True), patch("builtins.print") as log:
+            bundle = device.AdamDeviceBundle({"plugins": plugins, "variant": "pro"}, "adam", Mock(), None)
+        log.assert_any_call(f"[adam] WARNING: {device.HEAD_SERVO_ARM_REQUIRED}", flush=True)
+        self.assertNotIn("arm_control", bundle._tool_map)
+        self.assertIn("head_servo", {tool["name"] for tool in bundle.get_all_tools()})
+        for action in ("info", "config", "start"):
+            result = bundle.dispatch("head_servo", {"action": action})
+            self.assertEqual("error", result["state"])
+            self.assertIn("plugins.arm.enabled", result["error"])
+        self.assertFalse(bundle.dispatch("head_servo", {"action": "stop"})["reserved"])
+        self.assertNotIn("error", bundle.dispatch("loco", {"action": "info"}))
+        bundle.close_all()
+
     def test_topic_registration(self):
         plugins = {name: {"enabled": False} for name in
                    ("state", "estop", "loco", "hand", "hand_state", "model")}
@@ -483,6 +546,35 @@ class HeadTests(unittest.TestCase):
         self.send()
         self.assertEqual(self.motors[0].q, self.tick()[0])
         self.assertEqual(2, self.pub.Write.call_count)
+
+    def test_fault_stays_silent_until_still_then_stop_uses_one_fresh_frame(self):
+        self.start()
+        self.send()
+        self.tick()
+        before = self.pub.Write.call_args.args[0].motor_cmd
+        self.assertIsNone(self.tick(.16, fresh=False))
+        self.assertIn("lowstate age", self.servo.fault)
+        self.motors[0].dq = .16
+        self.send()
+        self.assertIsNone(self.tick())
+        self.assertIn("motor 0", self.servo.dispatch("resume", {})["error"])
+        with patch.object(time, "sleep", side_effect=lambda _: self.tick()):
+            failed = self.servo.stop()
+            self.assertTrue(failed["reserved"])
+            self.assertIn("motor 0", failed["fault"])
+            self.assertEqual(1, self.pub.Write.call_count)
+            self.motors[0].dq = 0.
+            for motor in self.motors:
+                motor.q += .01
+            self.assertIsNone(self.tick())
+            self.assertFalse(self.servo.stop()["reserved"])
+        self.assertIsNone(self.tick())
+        self.assertEqual(2, self.pub.Write.call_count)
+        last = self.pub.Write.call_args.args[0].motor_cmd
+        self.assertEqual([m.q for m in self.motors], [m.q for m in last])
+        self.assertEqual([m.kp for m in before[:12]] + [0.] * 19, [m.kp for m in last])
+        self.assertEqual([m.kd for m in before], [m.kd for m in last])
+        self.assertIsNone(self.arm.target_provider)
 
     def test_stop_can_retry_when_dds_rejects_release(self):
         self.start()
