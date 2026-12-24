@@ -4,9 +4,11 @@ from __future__ import annotations
 import math
 import time
 from collections import Counter
+from dataclasses import replace
 
 from base_servo import ZERO
 from common.control import ControlSink
+from loco_settings import step_limits
 
 
 def monotonic_ms():
@@ -31,6 +33,21 @@ def _scale(x, y, limit):
     return x, y
 
 
+def _fit_translation(values, previous, limit):
+    """不同轴的标定步长可能让换向中间点越过合速边界，只收回增长的那一轴。"""
+    x, y = values[:2]
+    if math.hypot(x, y) <= limit:
+        return values
+    if abs(x) <= abs(previous[0]):
+        y = math.copysign(math.sqrt(max(0., limit ** 2 - x ** 2)), y)
+    elif abs(y) <= abs(previous[1]):
+        x = math.copysign(math.sqrt(max(0., limit ** 2 - y ** 2)), x)
+    else:
+        # 两轴都增长时，目标已按方向缩放，仅可能有浮点舍入误差。
+        x, y = _scale(x, y, limit)
+    return (x, y) + values[2:]
+
+
 class VelocityStream:
     """每次启动或恢复都创建新实例，不让上次会话的回调污染新队列。"""
 
@@ -52,7 +69,7 @@ class VelocityStream:
         self.last_step = self.next_send = -math.inf
         self.sink = ControlSink(
             raw, lambda values, gripper: None, hold_on_command_expiry=True,
-            clock=monotonic_ms, wall_clock=wall_ms, max_ttl_ms=500,
+            clock=monotonic_ms, wall_clock=wall_ms, max_ttl_ms=self.rate['max_command_ttl_ms'],
             require_observation=True, future_tolerance_ms=50,
             require_live_lease=True, min_stamp_ms=wall_ms(),
         )
@@ -96,10 +113,20 @@ class VelocityStream:
             sent = command.get('stamp_ms')
             if received < changed_at or not finite(sent) or sent <= changed_wall:
                 return self.reject('before_loco_servo_config')
-        entry = (command, received, stamp)
+        # Sink 先限步后检查硬上限。提前拒绝越界原值，避免被小步长掩盖或覆盖合法待发帧。
+        x, y, _, _, _, yaw = values
+        if self.settings['rotate_only']:
+            x = y = 0.
+        elif not self.limits[1]:
+            y = 0.
+        for axis, value, cap in (('vx', x, self.limits[0]), ('vy', y, self.limits[1]),
+                                 ('wz', yaw, self.limits[5])):
+            if abs(value) > cap:
+                return self.reject(f'{axis}_outside_limits')
+        x, y = _scale(x, y, self.limits[0])
+        entry = (command, received, stamp, [x, y, 0., 0., 0., yaw])
         # 零速在接收时即校验并锁存刹车。无效零帧不能清空已经通过的指令。
-        translate = not self.settings['rotate_only'] and (values[0] or (values[1] and self.limits[1]))
-        if not translate and not values[5]:
+        if not (x or y or yaw):
             if self._submit(*entry):
                 self.pending = None
             return
@@ -112,30 +139,19 @@ class VelocityStream:
             self.counts['coalesced'] += 1
         self.pending = entry
 
-    def _shape(self, values, received):
-        x, y, _, _, _, yaw = values
-        linear, lateral, _, _, _, angular = self.limits
-        if not lateral:
-            y = 0.
-        x, y = _scale(x, y, linear)
-        if abs(y) > lateral:
-            x, y = x * (lateral / abs(y)), math.copysign(lateral, y)
-        if self.settings['rotate_only']:
-            x = y = 0.
-        yaw = max(-angular, min(angular, yaw))
-        # 按两帧的单调接收间隔限制速度增量，刷新和排队不改变采样周期。
-        dt = min(self.period, max(0., received - self.last_step)) / 1000
-        px = self.output[0] if x else 0.
-        py = self.output[1] if y else 0.
-        dx, dy = _scale(x - px, y - py, self.settings['linear_acceleration'] * dt)
-        if yaw:
-            step = self.settings['angular_acceleration'] * dt
-            yaw = max(self.output[5] - step, min(self.output[5] + step, yaw))
-        return [px + dx, py + dy, 0., 0., 0., yaw]
-
-    def _submit(self, command, received, stamp):
+    def _submit(self, command, received, stamp, target):
         now, wall = monotonic_ms(), wall_ms()
-        target = self._shape(command['values'], received)
+        # 只调整 sink 的步长预算，不在卡内另做爬坡。显式零轴不占用另一轴的增量。
+        if any(target):
+            dt = min(self.period, received - self.last_step)
+            if dt <= 0:
+                return self.reject('non_increasing_receive_time')
+            dx = target[0] - self.output[0] if target[0] else 0.
+            dy = target[1] - self.output[1] if target[1] else 0.
+            steps = step_limits(self.settings, 1000 / dt, dx, dy)
+            current = self.sink.descriptor
+            if steps != current.max_delta_per_step:
+                self.sink.reconfigure(replace(current, max_delta_per_step=steps))
         try:
             result = self.sink.submit(dict(command, values=target))
         except (ValueError, OverflowError, TypeError):
@@ -159,7 +175,13 @@ class VelocityStream:
                 self.counts['expired'] += 1
             return False
         self.counts['validated'] += 1
-        self.output = result.values
+        self.output = _fit_translation(result.values, self.output, self.limits[0])
+        if self.output != result.values:
+            self.sink.rebase(self.output)
+        self.last['step_clamped'] = result.verdict.value == 'clamped'
+        self.last['vector_scaled'] = self.output != result.values or (
+            not self.settings['rotate_only'] and self.limits[1] > 0
+            and target[:2] != command['values'][:2])
         self.last['limited'] = list(self.output)
         self.last['verdict'] = 'validated'
         if self.settings['dry_run']:
@@ -187,7 +209,6 @@ class VelocityStream:
         else:
             self.last_step = received
             self.command_seq = command['seq']
-            self.sink.rebase(self.output)
         return True
 
     def remaining(self):

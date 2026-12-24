@@ -91,7 +91,8 @@ class LocoBackendTests(unittest.TestCase):
             self.admit(self.first)
             with self.assertRaisesRegex(ValueError, 'expiry'):
                 self.drive(self.first, 1, expires_wall_ms=None)
-            self.drive(self.first, 2, expires_wall_ms=1050)
+            receipt = self.drive(self.first, 2, expires_wall_ms=1050)
+            self.assertEqual(50, receipt['watchdog_ms'])
             self.backend.spatial.idle.assert_called_once_with()
             self.assertEqual(50_000_000, self.rpc.call_args.args[3]['watchdog_timeout'])
             self.assertEqual(.05, self.rpc.call_args.kwargs['timeout'])

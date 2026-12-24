@@ -208,6 +208,8 @@ class NativeBackend:
         self._drive_active = True  # 超时也可能已经下发，须等 Stop 成功后再交权。
         self.rpc.call('navigation', CHASSIS, 'Drive', {'velocity': dict(zip(
             ('linear_x', 'linear_y', 'angular_z'), values)), 'watchdog_timeout': watchdog * 1_000_000}, **options)
+        if session:
+            return {'accepted': True, 'watchdog_ms': watchdog}
         return {'accepted': True}
 
     def _chest_panel(self, method, params=None):

@@ -35,7 +35,7 @@
 
 ### loco_servo — Navi 连续速度控制
 
-这是独立的单实例执行卡。原有 `base_servo` 的名称、参数和连线保留。每个画布只接一张底盘速度执行卡。`base_drive` 继续负责定时、定距和定角度动作，感知、路径决策和避障由上游提供。
+这是独立的单实例执行卡。为兼容已有画布，保留 `base_servo` 的注册、参数和连线。两张卡默认空跑，**每个画布只接一张底盘速度执行卡**。两卡复用底盘描述和控制锁。新卡要求按会话核对回执并支持显式交权，旧卡保留原有启停流程。`base_drive` 继续负责定时、定距和定角度动作，感知、路径决策和避障由上游提供。
 
 #### 接线与启动
 
@@ -58,16 +58,27 @@
 | 配置 | 行为 |
 |---|---|
 | `speed_preset` | `slow`、`normal`、`fast` 分别为 0.15、0.30、0.50 m/s。默认 normal。选择 `custom` 时使用 `max_linear_speed_mps`。所有档位都受本机 `base_drive` 平移上限约束。 |
-| `max_vy`、`wz_limit` | 分别限制横移（m/s）和转向（rad/s）。默认本机上限。`max_vy=0` 可禁用横移，Navi 在下次协商时读取该约束。对 X、Y 等比例限幅，保留斜向目标方向，平移合速不能突破当前档位。 |
-| `linear_acceleration`、`angular_acceleration` | 默认 0.3 m/s²、0.6 rad/s²。按照新帧的单调接收间隔限制平移速度矢量和角速度增量，单次最多增加一个期望周期的步长。明确给零的轴直接归零。 |
+| `max_vy`、`wz_limit` | 分别限制横移（m/s）和转向（rad/s）。默认本机上限。`max_vy=0` 屏蔽横移。启用轴的原始请求越界时拒绝整帧。各轴均合法但斜向合速超档时，按比例缩小平移目标。切换方向时，中间输出也受合速上限约束。 |
+| `linear_acceleration`、`angular_acceleration` | 标称值 0.3 m/s²、0.6 rad/s²。协商步长取加速度除以期望频率，再与本轴最小有效速度取大值。转向同时覆盖原地和行进两项。较快的新帧按实际接收间隔缩短加速度预算，平移预算按速度变化方向分配，仍保留各轴标定步长。由 `ControlSink` 统一限步，显式零轴直接归零。标定后实际步长可能超过标称加速度对应的增量。 |
 | `rotate_only` | 开启后强制清零前后和横移，只保留转向。与 `dry_run` 一起提供给 Navi。 |
-| `min_vx`、`min_vy`、`min_wz`、`min_wz_moving` | 依次为前后、横移、原地转向和移动中转向的实测最小有效速度，单位 m/s 或 rad/s。未标定时保持全 0。非零阈值仅供 Navi 规划使用，执行端不抬高小指令。见[最小有效速度离线标定](LOCO_CALIBRATION.md)。 |
-| `footprint_half_width` | 导航姿态下从底盘中心线到左右最外缘的较大值（m），包含双臂、附件及实际载荷。填实测值后通过 `control_interface.footprint.half_width` 提供给 Navi。未测填 0，省略整个 footprint，使用 Navi 自身默认值。 |
-| `turn_radius_m` | 从原地旋转中心到最远外缘的实测距离（m）。填 0 不声明。非零时必须填写半宽，且半径不小于半宽。 |
+| `min_vx`、`min_vy`、`min_wz`、`min_wz_moving` | 依次为前后、横移、原地转向和行进转向的实测最小有效速度，单位 m/s 或 rad/s。未标定保持全 0。非零值供 Navi 规划及步长计算，执行端不会把小目标抬高到阈值。见[真机记录与离线标定](LOCO_CALIBRATION.md)。 |
+| `footprint_half_width` | 导航姿态下从底盘中心线到左右最外缘的较大值（m），包含双臂、附件及实际载荷。未知填 0，省略整个 footprint，使用 Navi 自身默认值。 |
+| `turn_radius_m` | 从原地旋转中心到最远外缘的距离（m）。填 0 不声明。非零时必须填写半宽，且半径不小于半宽。 |
+| `footprint_source` | 车身尺寸共用一个来源。默认 `estimate`，厂商规格选 `vendor-spec`，所有已填尺寸都经当前姿态实测才选 `measured`。更换姿态、附件或载荷后须重新核对。 |
 
 输入为 Core 域 42 的 `std_msgs/String`，默认话题 `/actucore/navi/cmd`，画布接线提供的 `input_topic` 优先。协议为 `motus.control/1`，`mode=twist`，机身坐标系 `base_link`。六轴顺序为 `[vx, vy, vz, wx, wy, wz]`，只接受前后、横移和转向。转向使用 rad/s，区别于 `base_drive.move` 的度每秒。
 
-`ControlSink` 校验消息、时效、来源和序号。默认期望 10 Hz，速度下发上限 20 Hz。非零指令取最新帧，合法零速立即锁存停车，后续运动不能覆盖。TTL 上限 500 ms，观测有效期 500 ms，未来时间容差 50 ms，接收看门狗 300 ms，硬件看门狗默认 100 ms。刷新只沿用原速度与截止时间。剩余不足 20 ms 不发 Drive。硬件看门狗超时也终止旧帧刷新。控制器、里程计、厂商接口的时钟需分别核对。
+`ControlSink` 校验消息、时效、来源和序号。默认期望 10 Hz，速度下发上限 20 Hz。非零指令取最新帧，合法零速立即锁存停车，后续运动不能覆盖。刷新沿用原速度和截止时间。硬件看门狗超时也终止旧帧刷新。
+
+#### 时限来源与待验边界
+
+以下是协议和配置依据，尚未在本机型实测链路延迟或停车距离。实际有效期取指令、观测和接收看门狗剩余时间的最小值。按[真机记录表](LOCO_CALIBRATION.md)核对各时钟、延迟分布和停稳结果后再评估这些值。
+
+| 时限 | 依据与检查方法 |
+|---|---|
+| 指令 TTL | [Navi 协商逻辑](https://github.com/4paradigm/phanthymotus/blob/ba1497597b15798c7829aa697de1c65f077b42da/actucore/plugins/control_stream/negotiate.py#L236-L255)取两个控制周期，至少 50 ms，最多到接收看门狗。离线回环 10 Hz 协商出 200 ms，降到 5 Hz 时为 300 ms。新卡通过 `rate.max_command_ttl_ms` 声明 300 ms 上限，超过上限的输入整帧拒绝。 |
+| 观测与接收 | 沿用 [Y1 原卡描述](base_servo.py)的观测上限 500 ms 和接收看门狗 300 ms。前者与 Navi 默认观测窗口一致，后者在默认频率下相当于 3 个周期。时间戳最多允许超前 50 ms。 |
+| 底盘 Drive | [base_drive 配置](config.yaml)默认 100 ms。最高写入频率 20 Hz，每 50 ms 最多刷新一次。新卡把本次配置值记在 `hardware_watchdog_ms`，worker 按实际剩余时长进一步缩短，少于 20 ms 不下发。成功回执的 `last_drive.watchdog_ms` 是发给厂商的时长，实际停稳时间需独立测量。 |
 
 #### 用 info 定位速度问题
 
@@ -75,7 +86,7 @@
 
 - `counts.received / validated / dry_run_frames` 分别统计本次会话接收、校验通过和空跑校验通过的帧数。`coalesced` 统计被更新运动帧替换的数量。
 - `drive_calls` 统计发往 worker 的速度请求，包含刷新。`accepted` 只计成功回执，`applied` 只计成功的新运动帧。`rejected / expired / refused / rpc_errors` 分别跟踪输入拒绝、时效问题、后端拒绝和调用异常。时效拒绝也可能计入输入拒绝。`stop_calls` 是停车请求次数。
-- `last_command` 包含序号、观测及指令时间、接收时间、处理时间、排队耗时和限幅前后速度。`last_drive` 显示最近一次请求、是否刷新、回执和往返时间。两者按 `seq` 关联。`stop_reason` 记录最近一次归零原因。若 10 Hz 时观测已过 420 ms，只剩 80 ms，下一帧到来前仍应停车。此时先排查上游延迟和时钟偏差。
+- `last_command` 包含序号、观测及指令时间、接收时间、处理时间、排队耗时和限幅前后速度。`step_clamped` 表示共享限步生效，`vector_scaled` 表示合速约束生效。`last_drive` 显示最近一次请求、是否刷新、回执和往返时间。两者按 `seq` 关联。`stop_reason` 记录最近一次归零原因。若 10 Hz 时观测已过 420 ms，只剩 80 ms，下一帧到来前仍应停车。此时先排查上游延迟和时钟偏差。
 - `measured` 是最近一条有效的 `motus.odom/1` 机身速度，未知轴为 null。缺少有效反馈或样本超过 500 ms 时整项为 null。按时间戳对齐时检查 `clock_verified`。空跑拟输出、厂商接受和实车运动是三项独立证据。
 
 新卡与原卡、定距移动和原厂导航共用 Y1 的 MotionGate。实控需确认原厂导航空闲、底盘静止且处于正常自主模式。worker 用会话和递增序号拒绝迟到的写入。主进程和 worker 需要使用同一版镜像。此机制仅约束本驱动链路，其他控制终端仍需现场协调。

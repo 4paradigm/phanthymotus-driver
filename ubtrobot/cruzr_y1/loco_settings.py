@@ -46,9 +46,9 @@ def _fields(drive: dict) -> dict:
         'wz_limit': {'title': '转向角速度上限 (wz_limit)', 'type': 'number', 'default': angular, 'exclusiveMinimum': 0, 'maximum': angular,
                      'description': f'转向上限（rad/s），大于 0 且不超过 {angular:g}。'},
         'linear_acceleration': {'title': '平移加速度 (linear_acceleration)', 'type': 'number', 'default': 0.3, 'exclusiveMinimum': 0,
-                                'description': '平移加速度上限（m/s²），填写正数。'},
+                                'description': '标称平移加速度（m/s²）。每轴步长至少容纳该轴实测最小速度。'},
         'angular_acceleration': {'title': '转向角加速度 (angular_acceleration)', 'type': 'number', 'default': 0.6, 'exclusiveMinimum': 0,
-                                 'description': '转向角加速度上限（rad/s²），填写正数。'},
+                                 'description': '标称角加速度（rad/s²）。步长至少容纳两种转向的实测最小转速。'},
     }
     for key, title, unit, cap in (
         ('min_vx', '最小前后速度', 'm/s', linear),
@@ -61,13 +61,17 @@ def _fields(drive: dict) -> dict:
                        'description': f'实测值（{unit}），供 Navi 规划使用。未测保持 0。'}
     fields.update({
         'footprint_half_width': {
-            'title': '导航姿态实测半宽 (footprint_half_width)', 'type': 'number',
+            'title': '导航姿态半宽 (footprint_half_width)', 'type': 'number',
             'minimum': 0., 'default': 0.,
-            'description': '单位 m。从底盘中心线到左右最外缘取较大值，含双臂和载荷。未测填 0。'},
+            'description': '单位 m。从底盘中心线到左右最外缘取较大值，含双臂和载荷。未知填 0。'},
         'turn_radius_m': {
-            'title': '原地旋转实测包络半径 (turn_radius_m)', 'type': 'number',
+            'title': '原地旋转包络半径 (turn_radius_m)', 'type': 'number',
             'minimum': 0., 'default': 0.,
-            'description': '单位 m。旋转中心至最远外缘，不能小于半宽。未测填 0。'},
+            'description': '单位 m。旋转中心至最远外缘，不能小于半宽。未知填 0。'},
+        'footprint_source': {
+            'title': '车身尺寸来源 (footprint_source)', 'type': 'string',
+            'enum': ['estimate', 'vendor-spec', 'measured'], 'default': 'estimate',
+            'description': '估计用 estimate，厂商规格用 vendor-spec。所有已填尺寸均实测才选 measured。'},
     })
     return fields
 
@@ -115,6 +119,18 @@ def defaults(config: dict, drive: dict) -> dict:
     return configure({}, params, drive)
 
 
+def step_limits(settings, hz, dx=0., dy=0.):
+    """声明用整周期。运行时把同一平移预算投影到两轴，实际限步由 ControlSink 完成。"""
+    linear = _positive('linear_step', settings['linear_acceleration'] / hz)
+    turn = _positive('angular_step', settings['angular_acceleration'] / hz)
+    sx = sy = linear
+    if dx and dy:
+        length = math.hypot(dx, dy)
+        sx, sy = linear * (abs(dx) / length), linear * (abs(dy) / length)
+    return (max(sx, settings['min_vx']), max(sy, settings['min_vy']),
+            1e-6, 1e-6, 1e-6, max(turn, settings['min_wz'], settings['min_wz_moving']))
+
+
 def descriptor(settings: dict, drive: dict, hz: float) -> dict:
     hz = _positive('expected_hz', hz, 20)
     settings = configure({}, settings, drive)
@@ -130,12 +146,15 @@ def descriptor(settings: dict, drive: dict, hz: float) -> dict:
         limits['min_magnitude'] = floors
         limits['min_magnitude_moving'] = [*floors[:5], settings['min_wz_moving']]
     if settings['footprint_half_width']:
-        raw['footprint'] = {'half_width': settings['footprint_half_width'], 'source': 'measured'}
+        raw['footprint'] = {'half_width': settings['footprint_half_width'],
+                            'source': settings['footprint_source']}
         if settings['turn_radius_m']:
             raw['footprint']['turn_radius_m'] = settings['turn_radius_m']
-    step = _positive('linear_step', settings['linear_acceleration'] / hz)
-    turn = _positive('angular_step', settings['angular_acceleration'] / hz)
-    limits['max_delta_per_step'] = [step, step, 1e-6, 1e-6, 1e-6, turn]
+    limits['max_delta_per_step'] = list(step_limits(settings, hz))
+    # Navi 以两帧为有效期，低频时也不超过接收看门狗。
+    raw['rate']['max_command_ttl_ms'] = raw['rate']['watchdog_ms']
+    raw['description'] = ('启用轴超限拒绝整帧。平移合速度上限等于 vx 上限，'
+                          '轴内斜向目标超出合速度时按比例缩放。')
     # 只转模式仍是底盘。Navi 会按物理轴限区分底盘与云台。
     raw.update(dry_run=settings['dry_run'], rotate_only=settings['rotate_only'])
     parse_descriptor(raw)
@@ -147,9 +166,10 @@ def definition(settings: dict, drive: dict, raw: dict) -> dict:
     # 动作参数不继承配置表单默认值，以免覆盖已保存的设置。
     props = {k: {p: v for p, v in field.items() if p != 'default'} for k, field in fields.items()}
     # 画布执行会连隐藏下拉框的首项一起发出，档位下拉仅放在配置表单。
-    preset = props['speed_preset']
-    preset['oneOf'] = [{'const': key} for key in preset.pop('enum')]
-    preset['description'] = '可选填 slow、normal、fast 或 custom。留空沿用已配置档位。'
+    for key in ('speed_preset', 'footprint_source'):
+        field = props[key]
+        field['oneOf'] = [{'const': item} for item in field.pop('enum')]
+    props['speed_preset']['description'] = '可选填 slow、normal、fast 或 custom。留空沿用已配置档位。'
     props['rotate_only']['description'] = '仅转向填 true，恢复平移填 false。留空沿用配置。'
     props['input_topic'] = {'type': 'string', 'description': f'绝对 ROS 话题，默认 {DEFAULT_TOPIC}。'}
     props['confirm_motion'] = {

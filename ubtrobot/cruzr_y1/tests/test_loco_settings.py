@@ -23,6 +23,7 @@ class LocoSettingsTests(unittest.TestCase):
         self.assertEqual((0.3, 0.3, 0, 0, 0, 1.), parsed.upper)
         self.assertEqual((0.03, 0.03, 1e-6, 1e-6, 1e-6, 0.06), parsed.max_delta_per_step)
         self.assertTrue(parsed.zero_immediate)
+        self.assertEqual(300, parsed.max_command_ttl_ms)
         self.assertEqual((10, 20, 300, 500), (parsed.expected_hz, parsed.max_hz,
                                               parsed.watchdog_ms, parsed.max_obs_age_ms))
         self.assertNotIn('footprint', raw)
@@ -108,6 +109,8 @@ class LocoSettingsTests(unittest.TestCase):
         self.assertEqual(['slow', 'normal', 'fast', 'custom'], fields['speed_preset']['enum'])
         self.assertEqual({'speed_preset': 'custom'}, fields['max_linear_speed_mps']['x-show-when'])
         self.assertNotIn('enum', schema['properties']['speed_preset'])
+        self.assertNotIn('enum', schema['properties']['footprint_source'])
+        self.assertEqual(['estimate', 'vendor-spec', 'measured'], fields['footprint_source']['enum'])
         self.assertEqual(set(self.settings), set(fields))
         self.assertEqual(set(fields), set(actions['config']['params']))
         for key, field in fields.items():
@@ -127,14 +130,27 @@ class LocoSettingsTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 configure(cfg, {key: value}, self.drive)
 
-    def test_footprint_uses_only_configured_measurements(self):
+    def test_each_step_covers_both_stationary_and_moving_floors(self):
+        for spin, moving in ((.15, .08), (.07, .2), (0, .17)):
+            cfg = configure(self.settings, dict(min_vx=.06, min_vy=.04,
+                                                min_wz=spin, min_wz_moving=moving), self.drive)
+            limits = descriptor(cfg, self.drive, 10)['limits']
+            step = limits['max_delta_per_step']
+            self.assertEqual((.06, .04, max(spin, moving)), (step[0], step[1], step[5]))
+            for name in ('min_magnitude', 'min_magnitude_moving'):
+                for budget, floor in zip(step, limits[name]):
+                    self.assertGreaterEqual(budget, floor)
+
+    def test_footprint_requires_explicit_measurement_source(self):
         cfg = configure(self.settings, {'footprint_half_width': .41}, self.drive)
-        self.assertEqual({'half_width': .41, 'source': 'measured'},
+        self.assertEqual({'half_width': .41, 'source': 'estimate'},
                          descriptor(cfg, self.drive, 10)['footprint'])
-        cfg = configure(cfg, {'turn_radius_m': .54}, self.drive)
+        spec = configure(cfg, {'footprint_source': 'vendor-spec'}, self.drive)
+        self.assertEqual('vendor-spec', descriptor(spec, self.drive, 10)['footprint']['source'])
+        cfg = configure(cfg, {'turn_radius_m': .54, 'footprint_source': 'measured'}, self.drive)
         self.assertEqual({'half_width': .41, 'source': 'measured', 'turn_radius_m': .54},
                          descriptor(cfg, self.drive, 10)['footprint'])
-        for change in ({'turn_radius_m': .4}, {'footprint_half_width': 0},
+        for change in ({'turn_radius_m': .4}, {'footprint_half_width': 0}, {'footprint_source': 'guessed'},
                        {'turn_radius_m': True}, {'footprint_half_width': -1},
                        {'turn_radius_m': math.inf}, {'footprint_half_width': math.nan}):
             with self.subTest(change=change), self.assertRaises(ValueError):

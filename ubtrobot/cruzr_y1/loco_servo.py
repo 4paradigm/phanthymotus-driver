@@ -104,6 +104,7 @@ class LocoServoPlugin:
                           else 'paused' if self.paused else 'ready'),
                 'description': summary, 'input': self.topic, **self.settings,
                 'vx_limit': limits[0], 'vy_limit': limits[1],
+                'hardware_watchdog_ms': self.watchdog,
                 'chassis_reserved': self.session is not None,
                 'last': last,
                 'lease_remaining_ms': max(0., stream.remaining()) if stream and stream.deadline else 0.,
@@ -261,6 +262,7 @@ class LocoServoPlugin:
         with self.lock:
             record['accepted'] = result.get('accepted') is True
             if record['accepted']:
+                record['watchdog_ms'] = result.get('watchdog_ms')
                 stream.counts['accepted'] += 1
                 stream.counts['applied'] += int(fresh)
                 stream.expire()
