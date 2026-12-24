@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <locale>
 #include <sstream>
 #include <stdexcept>
@@ -19,6 +22,9 @@ constexpr Joints kUpper{2.9007, 1.8361, 2.9007, -0.1169, 2.8763, 4.6216, 3.0508}
 constexpr double kLimitMargin = 0.01;
 constexpr double kMinSpeed = 0.0017453292519943296;  // 0.1 degree/s
 constexpr double kMaxSpeed = 0.17453292519943295;    // 10 degrees/s
+constexpr double kMaxServoSpeed = 1.45;               // rad/s, continuous SERVO_START only
+constexpr double kMinServoWatchdog = 0.05;           // seconds
+constexpr double kMaxServoWatchdog = 5.0;            // seconds
 
 struct TimedSegment {
   double end{};
@@ -31,6 +37,7 @@ struct Command {
   double speed = 0.0;
   double tolerance = 0.0;
   double timeout = 0.0;
+  double watchdog = 0.25;
   Joints target{};
   std::vector<Joints> path;
   std::vector<TimedSegment> timed;
@@ -106,6 +113,22 @@ inline Command parse_command(const std::string& line) {
       throw std::invalid_argument("Tolerance must be positive and at most one degree (in radians)");
     if (!std::isfinite(command.timeout) || command.timeout < 1 || command.timeout > 600)
       throw std::invalid_argument("Timeout must be 1 to 600 seconds");
+    validate_joints(command.target);
+  } else if (command.action == "SERVO_START") {
+    if (!(input >> command.speed >> command.watchdog)) {
+      throw std::invalid_argument("SERVO_START requires max_speed and watchdog_s");
+    }
+    if (!std::isfinite(command.speed) || command.speed < kMinSpeed || command.speed > kMaxServoSpeed) {
+      throw std::invalid_argument("SERVO_START speed must be at least 0.1 deg/s and at most 1.45 rad/s");
+    }
+    if (!std::isfinite(command.watchdog) || command.watchdog < kMinServoWatchdog ||
+        command.watchdog > kMaxServoWatchdog) {
+      throw std::invalid_argument("SERVO_START watchdog_s must be in [0.05, 5.0]");
+    }
+  } else if (command.action == "SERVO_TARGET") {
+    for (auto& q : command.target) {
+      if (!(input >> q)) throw std::invalid_argument("SERVO_TARGET requires seven joint angles in radians");
+    }
     validate_joints(command.target);
   } else if (command.action != "STOP" && command.action != "QUIT") {
     throw std::invalid_argument("Unknown command");
@@ -321,6 +344,129 @@ class PathTrajectory {
   std::unique_ptr<Trajectory> single_path_;
   std::vector<Joints> points_;
   double interval_ = 0, duration_ = 0;
+};
+
+// Drive an acceleration-limited reference, then average its last 100 ms.
+// The average preserves joint, velocity and acceleration bounds. Its jerk is
+// (a_now - a_100ms_ago) / 0.1s, even when the target changes or expires.
+class ServoTracker {
+  static constexpr double kTick = 0.001;
+  static constexpr std::size_t kWindow = 100;
+
+ public:
+  ServoTracker(const Joints& initial, double max_speed,
+               double max_acc = 3.0, double max_jerk = 60.0)
+      : q_(initial), reference_(initial), max_speed_(max_speed),
+        max_acc_(std::min(max_acc, max_jerk * kTick * kWindow / 2)) {
+    validate_joints(initial);
+    if (!std::isfinite(max_speed) || max_speed < kMinSpeed || max_speed > kMaxServoSpeed ||
+        !std::isfinite(max_acc) || max_acc <= 0.0 || !std::isfinite(max_jerk) || max_jerk <= 0.0)
+      throw std::invalid_argument("Invalid ServoTracker motion limits");
+    history_.fill(initial);
+  }
+
+  Joints step(const Joints& target, double dt) noexcept { return advance(&target, dt); }
+  Joints hold(double dt) noexcept { return advance(nullptr, dt); }
+  bool is_stationary() const noexcept { return still_ticks_ == kWindow; }
+  const Joints& position() const noexcept { return q_; }
+
+ private:
+  Joints advance(const Joints* target, double dt) noexcept {
+    // libfranka periods are integer milliseconds (zero on startup).
+    const auto ticks = std::lround(std::clamp(dt, 0.0, 0.010) / kTick);
+    const double dv = max_acc_ * kTick;
+    for (long tick = 0; tick < ticks; ++tick) {
+      bool moving = false;
+      for (std::size_t i = 0; i < q_.size(); ++i) {
+        const double lo = kLower[i] + kLimitMargin;
+        const double hi = kUpper[i] - kLimitMargin;
+        double desired = 0.0;  // Hold brakes the reference, never snaps position.
+        if (target) {
+          const double distance = std::clamp((*target)[i], lo, hi) - reference_[i];
+          // Reserve braking room after this tick: |v|*dt + v²/(2a) <= distance.
+          const double safe = std::sqrt(dv*dv + 2*max_acc_*std::abs(distance)) - dv;
+          desired = std::copysign(std::min(max_speed_, safe), distance);
+        }
+        v_[i] = std::clamp(desired, v_[i] - dv, v_[i] + dv);
+        moving |= v_[i] != 0.0;
+        reference_[i] = std::clamp(reference_[i] + v_[i]*kTick, lo, hi);
+      }
+      history_[next_] = reference_;
+      next_ = (next_ + 1) % kWindow;
+      still_ticks_ = moving ? 0 : std::min(still_ticks_ + 1, kWindow);
+    }
+    // Average offsets, not absolute angles, to preserve a constant pose exactly.
+    Joints offset{};
+    for (const auto& point : history_)
+      for (std::size_t i = 0; i < q_.size(); ++i) offset[i] += point[i] - reference_[i];
+    for (std::size_t i = 0; i < q_.size(); ++i) q_[i] = reference_[i] + offset[i] / kWindow;
+    return q_;
+  }
+
+  Joints q_, reference_, v_{};
+  double max_speed_, max_acc_;
+  std::array<Joints, kWindow> history_;
+  std::size_t next_ = 0, still_ticks_ = kWindow;
+};
+
+// Wait-free single-producer (input thread), single-consumer (1 kHz RT thread)
+// triple buffer for servo target handoff.
+// At every instant {write_idx_, read_idx_, shared_ >> 1} is a permutation of
+// {0, 1, 2}: store() and load() never access the same Slot concurrently, so
+// payload accesses are 100% data-race-free under the C++ memory model without locks.
+class ServoSlot {
+  static_assert(std::atomic<std::uint8_t>::is_always_lock_free &&
+                std::atomic<std::uint64_t>::is_always_lock_free,
+                "Servo target handoff requires lock-free atomics");
+
+ public:
+  using Clock = std::chrono::steady_clock;
+
+  void store(const Joints& target, Clock::time_point updated) noexcept {
+    const std::uint64_t next_seq = latest_seq_.load(std::memory_order_relaxed) + 1;
+    Slot& slot = slots_[write_idx_];
+    slot.target = target;
+    slot.updated = updated;
+    slot.seq = next_seq;
+    // Publish write_idx_ with has_new=1 (bit 0) and acquire the previous spare slot.
+    const std::uint8_t prev = shared_.exchange(
+        static_cast<std::uint8_t>((write_idx_ << 1) | 1U),
+        std::memory_order_acq_rel);
+    write_idx_ = static_cast<std::uint8_t>(prev >> 1);
+    latest_seq_.store(next_seq, std::memory_order_release);
+  }
+
+  std::uint64_t sequence() const noexcept {
+    return latest_seq_.load(std::memory_order_acquire);
+  }
+
+  bool load(Joints& target, Clock::time_point& updated, std::uint64_t& seq) noexcept {
+    if (shared_.load(std::memory_order_acquire) & 1U) {
+      const std::uint8_t prev = shared_.exchange(
+          static_cast<std::uint8_t>((read_idx_ << 1) | 0U),
+          std::memory_order_acq_rel);
+      read_idx_ = static_cast<std::uint8_t>(prev >> 1);
+    }
+    const Slot& slot = slots_[read_idx_];
+    if (slot.seq == 0) return false;
+    target = slot.target;
+    updated = slot.updated;
+    seq = slot.seq;
+    return true;
+  }
+
+ private:
+  struct Slot {
+    Joints target{};
+    Clock::time_point updated{};
+    std::uint64_t seq{0};
+  };
+
+  std::array<Slot, 3> slots_{};
+  std::uint8_t write_idx_{0};
+  std::uint8_t read_idx_{1};
+  std::atomic<std::uint8_t> shared_{static_cast<std::uint8_t>((2U << 1) | 0U)};
+  std::atomic<std::uint64_t> latest_seq_{0};
 };
 
 inline double max_error(const Joints& actual, const Joints& target) {

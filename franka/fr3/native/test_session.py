@@ -71,6 +71,7 @@ class Robot {
     std::this_thread::sleep_for(std::chrono::milliseconds(1)); return state_;
   }
   void stop() {
+    if(std::getenv("FR3_FAKE_FORBID_STOP")) std::_Exit(71);
     if(std::getenv("FR3_FAKE_STOP_FAIL")) throw std::runtime_error("Simulated stop failure");
     stopped_=true;
   }
@@ -215,6 +216,53 @@ class NativeSessionTest(NativeProcessCase):
         result = self.terminal(item)
         self.assertEqual(result["status"], "failed")
         self.assertIn("tolerance", result["error"])
+        self.assertTrue(any(r.get("type") == "state" and r["q_d"][0] > .01 and r["q"][0] == 0
+                            for r in item[2]))
+
+    def test_servo_watchdog_holds_before_explicit_stop(self):
+        item = self.start()
+        self.send(item, "SERVO_START servo 0.17453292519943295 0.2")
+        self.wait_for(item, lambda r: r.get("command_id") == "servo" and
+                      r.get("status") == "running")
+        self.send(item, "SERVO_TARGET servo 0.5 -0.5 0 -1.5 0 1.5 0")
+        moving = self.wait_for(item, lambda r: r.get("type") == "state" and r["q_d"][0] > .001)
+        held = self.wait_for(item, lambda r: r.get("type") == "state" and
+                             r["captured_ns"] >= moving["captured_ns"] + 1_000_000_000)
+        later = self.wait_for(item, lambda r: r.get("type") == "state" and
+                              r["captured_ns"] >= held["captured_ns"] + 100_000_000)
+        self.assertEqual(held["q_d"], later["q_d"])
+        self.assertLess(held["q_d"][0], .4)
+        self.send(item, "STOP servo")
+        self.assertEqual(self.terminal(item)["status"], "cancelled")
+        stopped = self.wait_for(item, lambda r: r.get("event") == "stop")
+        self.assertEqual((stopped["command_id"], stopped["status"]), ("servo", "stopped"))
+
+    def test_servo_target_rejection_is_not_a_terminal_receipt(self):
+        item = self.start(FR3_FAKE_FORBID_STOP="1", FR3_FAKE_NO_TRACKING="1")
+        self.send(item, "SERVO_START servo 1.45 5\nSERVO_TARGET servo 2 -0.5 0 -1.5 0 1.5 0")
+        for status in ("accepted", "running"):
+            event = self.wait_for(item, lambda r: r.get("status") == status)
+            self.assertNotIn("target", event)
+        state = self.wait_for(item, lambda r: r.get("type") == "state" and r["q_d"][0] > .01)
+        self.assertIn("joint_servo", state["capabilities"])
+        self.assertEqual(state["q"][0], 0)  # measured q differs from desired q_d
+        self.send(item, "SERVO_TARGET servo 9 -0.5 0 -1.5 0 1.5 0")
+        rejected = self.wait_for(item, lambda r: r.get("status") == "rejected")
+        self.assertEqual((rejected["event"], rejected["command_id"]), ("servo", "servo"))
+        self.send(item, "STOP servo")
+        terminal = self.terminal(item)
+        self.assertEqual(terminal["status"], "cancelled")
+        self.assertNotIn("max_error", terminal)
+        self.assertNotIn("target", terminal)
+        self.wait_for(item, lambda r: r.get("event") == "stop" and r["status"] == "stopped")
+
+    def test_servo_input_failure_brakes_without_concurrent_stopmove(self):
+        item = self.start(FR3_FAKE_FORBID_STOP="1")
+        self.send(item, "SERVO_START servo .6 5\nSERVO_TARGET servo 2 -0.5 0 -1.5 0 1.5 0")
+        self.wait_for(item, lambda r: r.get("type") == "state" and r["q_d"][0] > .01)
+        self.send(item, "X" * (512 * 1024 + 1))
+        self.assertEqual(self.terminal(item)["status"], "failed")
+        self.assertEqual(item[0].wait(timeout=4), 0)
 
     def test_stop_busy_and_no_automatic_resume(self):
         item = self.start()

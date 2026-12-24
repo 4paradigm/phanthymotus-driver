@@ -545,6 +545,7 @@ def test_active_expiry_uses_reported_lease_without_extending_future_stamps(obser
     assert sink.tick().verdict is Verdict.DROPPED
     assert sink.tick() is None
     assert holds == [outcome.expires_at_ms]
+    assert sink.counters["dropped"] == 1
     assert sink.stats()["watchdog_strikes"] == 0
 
 
@@ -644,6 +645,73 @@ def test_step_within_limit_is_untouched():
 
     assert outcome.verdict is Verdict.APPLIED
     assert apply.last == (0.05, 0.05)
+
+
+def test_clamp_joint_velocity_uses_elapsed_time_and_step_cap_only_when_enabled():
+    clock, apply = FakeClock(), Recorder()
+    raw = descriptor_dict()
+    raw["limits"].update(max_velocity=[1., 20.], max_delta_per_step=[.05, 1.])
+    strict = make_sink(clock, Recorder(), raw)
+    sink = make_sink(clock, apply, raw, clamp_joint_velocity=True)
+    for target in (strict, sink):
+        assert target.submit(message(clock, [0., 0.])).applied
+    clock.advance(10)
+    cmd = message(clock, [.2, 0.], seq=2)
+    assert strict.submit(cmd).verdict is Verdict.REJECTED
+    assert sink.submit(cmd).verdict is Verdict.CLAMPED
+    assert apply.last == pytest.approx((.01, 0.))
+    clock.advance(100)
+    assert sink.submit(message(clock, [.5, 1.], seq=3)).verdict is Verdict.CLAMPED
+    assert apply.last == pytest.approx((.06, 1.))
+    clock.advance(50)
+    assert sink.submit(message(clock, [.06, 0.], seq=4)).applied
+    assert apply.last[1] == 0.  # exactly at 20/s, not slightly above zero
+
+
+@pytest.mark.parametrize("start, elapsed, target, expected", [
+    (.9, 1, 1., .90005),
+    (.001, 25, -1., -.00025),  # crossing zero must not trip the strict speed check
+])
+def test_clamp_joint_velocity_works_without_step_cap(start, elapsed, target, expected):
+    clock, apply = FakeClock(), Recorder()
+    raw = descriptor_dict()
+    del raw["limits"]["max_delta_per_step"]
+    raw["limits"]["max_velocity"] = [.05, 1.]
+    sink = make_sink(clock, apply, raw, clamp_joint_velocity=True)
+    assert sink.submit(message(clock, [start, -.9])).applied
+    clock.advance(elapsed)
+    assert sink.submit(message(clock, [target, -1.], seq=2)).verdict is Verdict.CLAMPED
+    assert apply.last == pytest.approx((expected, -.9 - elapsed / 1000))
+
+
+def test_clamp_joint_velocity_preserves_raw_bounds_and_step_cap_without_velocity():
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, clamp_joint_velocity=True)
+    sink.rebase([0., 0.])
+    assert sink.submit(message(clock, [.5, 0.])).verdict is Verdict.CLAMPED
+    assert apply.last == (.1, 0.)
+    clock.advance(10)
+    outcome = sink.submit(message(clock, [10., 0.], seq=2))
+    assert outcome.verdict is Verdict.REJECTED and "outside" in outcome.reason
+    assert len(apply.calls) == 1
+
+
+@pytest.mark.parametrize("elapsed", [0, -1])
+def test_clamp_joint_velocity_drops_nonadvancing_clock_without_taking_lease(elapsed):
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, clamp_joint_velocity=True)
+    assert sink.submit(message(clock, [0., 0.])).applied
+    clock.advance(elapsed)
+    outcome = sink.submit(message(clock, [.2, 0.], source="other", priority=99))
+    assert outcome.verdict is Verdict.DROPPED and outcome.expires_at_ms is None
+    assert len(apply.calls) == 1
+    clock.advance(10)
+    assert sink.submit(message(clock, [.01, 0.], seq=2)).applied
+
+
+def test_clamp_joint_velocity_requires_joint_position_mode():
+    with pytest.raises(ValueError, match="joint_position"):
+        make_sink(FakeClock(), Recorder(), _twist_descriptor(), clamp_joint_velocity=True)
 
 
 # ── 5. hard limits ───────────────────────────────────────────────────────────
@@ -1337,3 +1405,65 @@ def test_a_non_boolean_advisory_is_refused():
     raw["groups"][1]["advisory"] = "false"
     with pytest.raises(DescriptorError, match="advisory"):
         parse_descriptor(raw)
+
+
+def sync_descriptor(**overrides):
+    raw = descriptor_dict(sync_chunk=dict(schema="motus.sync_chunk/1", ready_topic="/arm/ready",
+        receipt_topic="/arm/receipt", max_infer_wait_ms=500, max_state_drift=[0.03, 0.04],
+        max_exec_steps=3, chunk_deadline_ms=400))
+    raw["limits"]["max_velocity"] = [10.0, 10.0]
+    raw["rate"]["max_obs_age_ms"] = 300
+    raw["sync_chunk"].update(overrides)
+    return raw
+
+
+def test_continuous_velocity_clamp_does_not_relax_buffered_sync():
+    clock, apply = FakeClock(), Recorder()
+    raw = sync_descriptor()
+    raw["limits"]["max_velocity"] = [1., 1.]
+    sink = make_sink(clock, apply, raw, on_abort=lambda: None, sync_buffered=True,
+                     clamp_joint_velocity=True)
+    assert sink.sync_feedback(dict(schema="motus.sync_chunk/1", kind="state", stamp_ms=clock.now,
+                                   values=[0., 0.], ready=True, stationary=True, holder=None))
+    cmd = message(clock, [.02, 0.], execution_mode="sync_chunk", session_id="test",
+                  generation=1, chunk_id=1, chunk_deadline_ms=clock.now + 100,
+                  chunk=dict(index=0, size=1), obs_state=[0., 0.])
+    outcome = sink.submit(cmd)
+    assert outcome.verdict is Verdict.REJECTED and "would move" in outcome.reason
+    assert not apply.calls and outcome.sync_token is None
+
+
+def test_sync_descriptor_is_an_explicit_joint_only_opt_in():
+    assert parse_descriptor(descriptor_dict()).sync_chunk is None
+    d = parse_descriptor(sync_descriptor())
+    assert d.sync_chunk.max_state_drift == (0.03, 0.04)
+    assert d.sync_chunk.chunk_deadline_ms < d.sync_chunk.max_infer_wait_ms  # independent budgets
+    assert d.max_obs_age_ms == 300
+
+
+@pytest.mark.parametrize("patch", [
+    {"schema": "motus.sync_chunk/2"}, {"max_infer_wait_ms": True}, {"max_exec_steps": 0},
+    {"chunk_deadline_ms": 2.5}, {"max_state_drift": [True, 0]}, {"max_state_drift": [0, float("nan")]},
+    {"max_state_drift": [0, -0.1]}, {"max_state_drift": [0]}, {"extra": 1},
+    {"ready_topic": "arm/ready"}, {"ready_topic": "/arm//ready"}, {"ready_topic": "/arm/1ready"},
+    {"ready_topic": "/arm/ready/"}, {"ready_topic": "/arm/receipt"}, {"ready_topic": "/arm/{ns}"},
+])
+def test_sync_descriptor_rejects_invalid_wire_options(patch):
+    with pytest.raises(DescriptorError, match="sync_chunk"):
+        parse_descriptor(sync_descriptor(**patch))
+
+
+def test_sync_descriptor_rejects_motion_without_physical_guards():
+    for change in ({"mode": "joint_velocity"}, {"joint_names": ["x", "x"]},
+                   {"groups": [dict(name="all", offset=0, count=2, advisory=True)]},
+                   {"groups": [dict(name="all", offset=0, count=2, mode="joint_torque")]},
+                   {"rate": {"watchdog_ms": 0.9}}):
+        with pytest.raises(DescriptorError, match="sync_chunk"):
+            parse_descriptor(sync_descriptor() | change)
+    for required in ("max_velocity", "max_delta_per_step"):
+        raw = sync_descriptor()
+        del raw["limits"][required]
+        with pytest.raises(DescriptorError, match="sync_chunk"):
+            parse_descriptor(raw)
+    with pytest.raises(ValueError, match="hold callback"):
+        ControlSink(sync_descriptor(), Recorder())

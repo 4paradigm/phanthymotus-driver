@@ -154,6 +154,29 @@ class FrankaExtCameraTests(unittest.TestCase):
         self.assertEqual(self.call(instance_id="camera-a")["device_path"],
                          "realsense://5678")
 
+    def test_rgb_identity_uses_selected_serial_across_driver_restart(self):
+        selection = {"top_rgb": "1234", "wrist_rgb": "5678"}
+        ids = {}
+        for cold_start in range(2):
+            if cold_start:
+                self.plugin.stop()
+                self.devices.reverse()
+                self.plugin = ExtCameraPlugin({}, "franka", None)
+                self.addCleanup(self.plugin.stop)
+                self.bundle = DriverBundle([self.plugin])
+            for instance, serial in selection.items():
+                configured = self.call("config", instance, device_path=f"realsense://{serial}", channel="rgb")
+                started = self.call("start", instance)
+                self.assertEqual(started["state"], "running")
+                camera_id = parse(configured["camera_info"][0]).id
+                self.assertEqual(camera_id, f"intel/realsense/{serial}/rgb")
+                self.assertEqual(parse(started["camera_info"][0]).id, camera_id)
+                if cold_start:
+                    self.assertEqual(camera_id, ids[instance])
+                else:
+                    ids[instance] = camera_id
+            self.assertNotEqual(ids["top_rgb"], ids["wrist_rgb"])
+
     def test_stopping_one_card_leaves_other_routes_and_cameras_running(self):
         self.start("rgb-a")
         self.start("depth-a", channel="depth")
@@ -189,12 +212,20 @@ class FrankaExtCameraTests(unittest.TestCase):
         self.assertEqual(self.session().routes, {"other": "rgb"})
         self.assertEqual(self.session("5678").routes, {"camera-a": "infrared"})
 
+    def test_unconfigured_camera_keeps_generic_id(self):
+        result = self.call()
+        self.assertEqual(result["device_path"], "")
+        self.assertEqual(parse(result["camera_info"][0]).id, "intel/realsense/rgb")
+        self.assertFalse(FakeSession.instances)
+
     def test_disconnected_selection_does_not_fall_back_to_another_camera(self):
-        self.call("config", device_path="realsense://1234")
+        configured = self.call("config", device_path="realsense://1234")
+        selected_id = parse(configured["camera_info"][0]).id
         self.devices[:] = [camera_device("5678")]
         FakeSession.offline.add("1234")
         result = self.call("start")
         self.assertEqual(result["serial_number"], "1234")
+        self.assertEqual(parse(result["camera_info"][0]).id, selected_id)
         self.assertFalse(result["fresh"])
         self.assertEqual([session.serial_number for session in FakeSession.instances], ["1234"])
 

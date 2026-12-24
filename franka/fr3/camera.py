@@ -115,13 +115,14 @@ class ExtCameraPlugin:
             "available_devices": self._available_devices,
             "active_instances": list(self._nodes),
         }
-        path = result["device_path"]
-        result.update(stream_semantics(self._namespace, path.removeprefix("realsense://"), result["channel"]))
+        serial = result["device_path"].removeprefix("realsense://")
+        result.update(stream_semantics(self._namespace, serial, channel))
         output = result["topic_out"][0]
+        camera_id = f"intel/realsense/{serial}/{channel}" if serial else f"intel/realsense/{channel}"
         # The reused backend reports frame dimensions but no calibration. Unknown
         # optics stay unknown; do not infer a FOV from the camera's product name.
         result["camera_info"] = [camera_info(
-            topic=output["topic"], id=f"intel/realsense/{result['channel']}",
+            topic=output["topic"], id=camera_id,
             format=output["format"],
             width=result.get("width") if result.get("fps") else None,
             height=result.get("height") if result.get("fps") else None,

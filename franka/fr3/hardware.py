@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import ipaddress
 import json
+import logging
 import math
 import os
 import selectors
@@ -19,6 +20,11 @@ JOINT_LOWER = (-2.9007, -1.8361, -2.9007, -3.077, -2.8763, 0.4398, -3.0508)
 JOINT_UPPER = (2.9007, 1.8361, 2.9007, -0.1169, 2.8763, 4.6216, 3.0508)
 JOINT_MARGIN = 0.01
 TERMINAL_STATUSES = frozenset(("succeeded", "cancelled", "failed", "rejected"))
+log = logging.getLogger(__name__)
+
+
+class NativeCommandChannelError(RuntimeError):
+    """The native reader could not receive a command; delivery is uncertain."""
 
 
 def _joints(values, name):
@@ -27,6 +33,14 @@ def _joints(values, name):
                    or not math.isfinite(v) for v in values)):
         raise ValueError(f"{name} must contain seven finite numbers")
     return list(values)
+
+
+def _joint_target(values):
+    target = _joints(values, "target_rad")
+    for index, (value, low, high) in enumerate(zip(target, JOINT_LOWER, JOINT_UPPER), 1):
+        if not low + JOINT_MARGIN <= value <= high - JOINT_MARGIN:
+            raise ValueError(f"J{index} target is outside the permitted FR3 range")
+    return target
 
 
 def canonical_ip(value):
@@ -41,7 +55,7 @@ def canonical_ip(value):
 
 
 class RobotSession:
-    """Supervise a single SDK owner and arbitrate one finite motion at a time."""
+    """Supervise a single SDK owner and arbitrate one motion at a time."""
 
     def __init__(self, address, *, reader_path=None, process_factory=subprocess.Popen,
                  connect_timeout=5.0, stale_after=2.0, retry_delay=1.0,
@@ -152,10 +166,7 @@ class RobotSession:
             command_id = self._active
             if command_id is None or self._motions[command_id]["owner"] != owner:
                 return
-            try:
-                self._stop_motion_locked(command_id)
-            except RuntimeError:
-                pass  # The supervisor will close the broken connection.
+            self._stop_motion_locked(command_id)
         try:
             result = self.wait(command_id, self._motion_stop_timeout)
         except TimeoutError:
@@ -168,10 +179,7 @@ class RobotSession:
     def move(self, owner, target_rad, speed_rad_s=math.radians(5),
              tolerance_rad=math.radians(0.5), timeout_s=120.0):
         """Submit one target in radians; never queue or replay a robot command."""
-        target = _joints(target_rad, "target_rad")
-        for index, (value, low, high) in enumerate(zip(target, JOINT_LOWER, JOINT_UPPER), 1):
-            if not low + JOINT_MARGIN <= value <= high - JOINT_MARGIN:
-                raise ValueError(f"J{index} target is outside the permitted FR3 range")
+        target = _joint_target(target_rad)
         for name, value, low, high in (
                 ("speed_rad_s", speed_rad_s, math.radians(0.1), math.radians(10)),
                 ("tolerance_rad", tolerance_rad, 0.0, math.radians(1)),
@@ -210,25 +218,57 @@ class RobotSession:
                     (end, *(q for point in controls for q in point))))
         return self._submit_motion(owner, segments[-1][1][-1], "TIMED", fields, timeout_s)
 
+    def start_servo(self, owner, *, max_speed_rad_s=0.6, watchdog_s=0.5):
+        """Start an owned native 1 kHz stream; targets are never replayed on this channel."""
+        for name, value, low, high in (
+                ("max_speed_rad_s", max_speed_rad_s, 0.05, 1.45),
+                ("watchdog_s", watchdog_s, 0.1, 5.0)):
+            if type(value) not in (int, float) or not low <= value <= high:
+                raise ValueError(f"{name} is outside its permitted range")
+        # The initial deadline covers startup only; the native watchdog guards running streams.
+        return self._submit_motion(owner, None, "SERVO_START", (max_speed_rad_s, watchdog_s), 0)
+
+    def send_servo_target(self, owner, command_id, target_rad):
+        """Send the newest target only to an active stream; reject terminal/stale IDs."""
+        target = _joint_target(target_rad)
+        with self._changed:
+            self._check_control_locked(owner, "SERVO_TARGET")
+            record = self._motions.get(self._active)
+            if (record is None or self._active != command_id or record["owner"] != owner
+                    or record["_verb"] != "SERVO_START"):
+                raise RuntimeError("No active servo session matches command_id")
+            if record["status"] not in ("submitted", "accepted", "running"):
+                raise RuntimeError(record["error"] or "Servo session is no longer active")
+            self._send_locked("SERVO_TARGET " + command_id + " "
+                              + " ".join(format(value, ".17g") for value in target))
+            record["target"] = target
+
+    def _check_control_locked(self, owner, verb):
+        if owner not in self._owners:
+            raise RuntimeError("Control card does not own this session")
+        if self._closing or self._stop.is_set():
+            raise RuntimeError("Franka session is stopping")
+        if verb == "STOP":
+            return
+        if (self._state != "connected" or self._connection_broken or self._received is None
+                or time.monotonic() - self._received > self._stale_after):
+            raise RuntimeError("Fresh robot state is required before motion")
+        if not self._sample.get("control_ready", False):
+            raise RuntimeError(self._sample.get("control_error")
+                               or "Native backend does not support joint control")
+        if (verb in ("SERVO_START", "SERVO_TARGET")
+                and "joint_servo" not in self._sample.get("capabilities", ())):
+            raise RuntimeError("Native backend does not support joint_servo")
+
     def _submit_motion(self, owner, target, verb, fields, timeout_s, *, validate=None, stop=False):
         """Atomically validate ownership/state and submit one non-replayed command."""
         with self._changed:
-            if owner not in self._owners:
-                raise RuntimeError("Control card does not own this session")
-            if self._closing or self._stop.is_set():
-                raise RuntimeError("Franka session is stopping")
+            self._check_control_locked(owner, verb)
             if stop and self._active is not None:
                 command_id = self._active
                 self._motions[command_id]["_stop_ack_required"] = True
                 self._stop_motion_locked(command_id)
                 return command_id
-            if not stop and (self._state != "connected" or self._connection_broken
-                    or self._received is None
-                    or time.monotonic() - self._received > self._stale_after):
-                raise RuntimeError("Fresh robot state is required before motion")
-            if not stop and not self._sample.get("control_ready", False):
-                raise RuntimeError(self._sample.get("control_error")
-                                   or "Native backend does not support joint control")
             if self._active is not None:
                 raise RuntimeError("This robot already has an active motion; stop it before another move")
             if validate is not None:
@@ -245,7 +285,7 @@ class RobotSession:
             command_id = uuid.uuid4().hex
             self._motions[command_id] = {
                 "command_id": command_id, "status": "submitted", "target": target,
-                "owner": owner, "error": None, "consumed": False,
+                "owner": owner, "error": None, "consumed": False, "_verb": verb,
                 "_deadline": time.monotonic() + timeout_s + self._motion_stop_timeout,
             }
             self._active = self._latest_motion = command_id
@@ -302,6 +342,8 @@ class RobotSession:
         if record["status"] == "stopping" or record["status"] in TERMINAL_STATUSES:
             return
         record["status"] = "stopping"
+        if record["_verb"] == "SERVO_START":
+            record.pop("_deadline", None)  # STOP can preempt startup.
         record["_stop_deadline"] = time.monotonic() + self._motion_stop_timeout
         self._send_locked("STOP " + command_id)
 
@@ -328,7 +370,7 @@ class RobotSession:
                     remaining = remaining[written:]
         except (OSError, ValueError) as exc:
             self._break_locked(f"Native command channel failed: {exc}")
-            raise RuntimeError(self._error) from exc
+            raise NativeCommandChannelError(self._error) from exc
 
     def _finish_locked(self, status, error=None):
         if self._active is not None:
@@ -377,6 +419,11 @@ class RobotSession:
         if control_error is not None and not isinstance(control_error, str):
             raise ValueError("Reader control_error must be text or null")
         sample.update(control_ready=ready, control_error=control_error)
+        if "capabilities" in record:
+            capabilities = record["capabilities"]
+            if not isinstance(capabilities, list) or not all(isinstance(item, str) for item in capabilities):
+                raise ValueError("Reader capabilities must be a list of strings")
+            sample["capabilities"] = capabilities
         for name in ("rt_kernel", "sched_fifo"):
             if name in record:
                 if not isinstance(record[name], bool):
@@ -414,7 +461,8 @@ class RobotSession:
     def _accept_event(self, event):
         kind, status, command_id = (event.get(key) for key in ("event", "status", "command_id"))
         valid = {"motion": {"accepted", "running", *TERMINAL_STATUSES},
-                 "stop": {"stopped", "idle", "failed"}}
+                 "stop": {"stopped", "idle", "failed"},
+                 "servo": {"rejected"}}
         if (not isinstance(kind, str) or kind not in valid
                 or not isinstance(status, str) or status not in valid[kind]
                 or not isinstance(command_id, str)):
@@ -431,6 +479,12 @@ class RobotSession:
             if command_id != self._active:
                 return  # Delayed/duplicate events can never complete a new move.
             record = self._motions[command_id]
+            if kind == "servo":
+                # A rejected target does not end the native control loop.
+                if record["_verb"] == "SERVO_START":
+                    record["error"] = error or "Native backend rejected servo target"
+                    self._stop_motion_locked(command_id)
+                return
             if maximum is not None:
                 record["max_error"] = maximum
             if kind == "stop":
@@ -439,9 +493,13 @@ class RobotSession:
                 else:
                     record["stop_status"] = status
             elif status in TERMINAL_STATUSES:
+                if record["_verb"] == "SERVO_START" and record["error"] and status != "failed":
+                    status, error = "rejected", record["error"]
                 self._finish_locked(status, error)
             elif record["status"] != "stopping":
                 record["status"] = status
+                if record["_verb"] == "SERVO_START" and status == "running":
+                    record.pop("_deadline", None)
             self._changed.notify_all()
 
     def _stream(self, process):
@@ -485,7 +543,7 @@ class RobotSession:
                         motion = self._motions[self._active]
                         if now > motion.get("_stop_deadline", math.inf):
                             raise TimeoutError("Motion stop was not acknowledged before its deadline")
-                        if now > motion["_deadline"]:
+                        if now > motion.get("_deadline", math.inf):
                             raise TimeoutError("Motion completion was not acknowledged before its deadline")
                 if last_valid is None and now - started > self._connect_timeout:
                     raise TimeoutError("Timed out waiting for the first robot state; check IP, FCI and SDK compatibility")
@@ -529,7 +587,7 @@ class RobotSession:
                     self._had_motion = False
                     self._process = process
                 self._stream(process)
-            except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+            except (OSError, ValueError, TypeError, OverflowError, RecursionError, NativeCommandChannelError) as exc:
                 with self._changed:
                     self._break_locked(str(exc))
             finally:
@@ -575,7 +633,7 @@ class SessionManager:
             entry = self._sessions.get(address)
         return entry[0].snapshot() if entry else {}
 
-    def acquire(self, address, owner, *, exclusive=False):
+    def acquire(self, address, owner, *, exclusive=False, reason=None):
         address = canonical_ip(address)
         hash(owner)
         while True:
@@ -583,12 +641,12 @@ class SessionManager:
                 if self._closed:
                     raise RuntimeError("Franka session manager is closed")
                 reserved = self._exclusive.get(address)
-                if reserved is not None and reserved != owner:
-                    raise RuntimeError(f"Franka connection {address} is reserved for visual motion")
+                if reserved is not None and reserved[0] != owner:
+                    raise RuntimeError(f"Franka connection {address} is reserved for {reserved[1]}")
                 retired = self._retiring.get(address)
                 if retired is None:
                     existing = self._sessions.get(address)
-                    if existing is not None and existing[0].stopping:
+                    if existing is not None and (existing[0].stopping or not existing[1]):
                         if not existing[0].stopped:
                             raise RuntimeError(f"Previous reader for {address} is still stopping; retry shortly")
                         del self._sessions[address]
@@ -610,7 +668,7 @@ class SessionManager:
                     session.register_owner(owner)
                     owners.add(owner)
                     if exclusive:
-                        self._exclusive[address] = owner
+                        self._exclusive[address] = (owner, "visual motion" if reason is None else reason)
                     return session
             # Wait only for this address; stopping another robot cannot block us.
             if not retired[1].wait(timeout=retired[0].close_deadline):
@@ -620,12 +678,13 @@ class SessionManager:
         address = canonical_ip(address)
         with self._lock:
             entry = self._sessions.get(address)
-            if entry is None:
+            if entry is None or owner not in entry[1]:
                 return
             session, owners = entry
-            owners.discard(owner)
-            if self._exclusive.get(address) == owner:
-                self._exclusive.pop(address, None)
+            owners.remove(owner)
+            reservation = self._exclusive.get(address)
+            if reservation is not None and reservation[0] == owner:
+                self._exclusive.pop(address)
             last_owner = not owners
             if last_owner:
                 del self._sessions[address]
@@ -637,13 +696,20 @@ class SessionManager:
         try:
             try:
                 session.release_owner(owner)
-            finally:
+            except Exception:
+                try:
+                    session.close()
+                except Exception:
+                    log.exception("Reader cleanup after owner release failed for %s", address)
+                raise
+            else:
                 session.close()
             if self._joint_streams:
                 self._joint_streams.resume(address)
-        except RuntimeError:
+        except Exception:
             with self._lock:
                 if not self._closed:
+                    # Keep a failed close quarantined until the old reader is known gone.
                     self._sessions[address] = (session, set())
             raise
         finally:
