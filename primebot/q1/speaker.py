@@ -170,7 +170,7 @@ class Stream:
 
     def pause(self):
         self.close()
-        # The DDS subscription stays attached. No old PCM may cross a TTS handoff.
+        # The DDS subscription stays attached. Queued PCM is discarded before handoff.
         while True:
             try:
                 block, _ = self.blocks.get_nowait()
