@@ -116,7 +116,7 @@ class S10SpatialMap:
     def get_tool(self):
         schema = action_schema({
             "list_maps": ([], "List saved S10 maps."),
-            "show_robot": (["view_mode"], "Track the robot on the live map."),
+            "show_robot": ([], "Show robot on the selected map when localized."),
             "select_map": (["map_name", "view_mode"], "Show a saved 2D grid or the active 3D cloud."),
         }, {"map_name": {"type": "string"},
             "view_mode": {"type": "string", "enum": ["2D", "3D"],
@@ -155,16 +155,31 @@ class S10SpatialMap:
 
     def dispatch(self, action, args):
         if action == "show_robot":
-            mode = args.get("view_mode") or self._mode
-            if mode not in ("2D", "3D"):
-                return {"ok": False, "code": "INVALID_ARGUMENT"}
-            if getattr(self.spatial, "_mapping_before", None) is not None:
-                name = self._selected_map
-            else:
-                name = self.spatial.dispatch("list_maps", {}).get("active_map")
-                if not name:
-                    return {"ok": False, "code": "MAP_UNAVAILABLE"}
-            self.live(name, mode)
+            with self._lock:
+                selected = self._selected_map
+                mode = "2D" if self._preview else self._mode
+                generation = self._generation
+            mapping = getattr(self.spatial, "_mapping_before", None) is not None
+            if not mapping:
+                active = self.spatial.dispatch("list_maps", {}).get("active_map")
+                if not active or (selected and selected != active):
+                    return {**self._info(), "ok": False, "code": "MAP_NOT_ACTIVE",
+                            "active_map": active, "pose_available": False,
+                            "error": "Load the selected map with controlled_spatial.load_map to locate the robot."}
+                if not selected:
+                    self.live(active, mode)
+                else:
+                    pose = self.spatial.dispatch("get_pose", {})
+                    if not pose.get("ok"):
+                        return {**self._info(), "ok": False, "pose_available": False,
+                                "code": pose.get("code", "POSE_UNAVAILABLE"),
+                                "error": pose.get("error", "Waiting for localization")}
+                    with self._lock:
+                        if self._generation != generation:
+                            return {"ok": False, "code": "SELECTION_CHANGED"}
+                        if self._preview:
+                            self._reset_display()
+                            self._mode = mode
             return self._info()
         if action in (self.PREFIX, "start", "refresh"):
             self.start()

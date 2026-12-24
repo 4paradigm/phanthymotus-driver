@@ -41,7 +41,7 @@ def test_map_switch_discards_inflight_cloud():
     from unittest.mock import Mock, patch
     from deep_robotics.s10_pro import spatial_map
 
-    spatial = Mock()
+    spatial = Mock(_mapping_before=None)
     spatial.dispatch.return_value = {"active_map": "B", "maps": [{"name": "B"}]}
     card = spatial_map.S10SpatialMap(spatial, "test", Mock())
     with patch.dict("sys.modules", {"std_msgs.msg": Mock(), "sensor_msgs.msg": Mock()}):
@@ -69,7 +69,7 @@ def test_inactive_grid_preview_is_read_only():
     from unittest.mock import Mock, patch
     from deep_robotics.s10_pro.spatial_map import S10SpatialMap
 
-    spatial = Mock()
+    spatial = Mock(_mapping_before=None)
     spatial.dispatch.return_value = {"active_map": "A", "maps": [{"name": "B"}]}
     spatial.saved_grid.return_value = ("B", b"P5\n2 2\n255\n\x00\xff\xff\x00")
     card = S10SpatialMap(spatial, "test", Mock())
@@ -77,8 +77,12 @@ def test_inactive_grid_preview_is_read_only():
         try:
             result = card.dispatch("select_map", {"map_name": "B"})
             assert result["ok"] and result["topic_out"][0]["format"] == "image/jpeg"
+            shown = card.dispatch("show_robot", {"view_mode": "3D"})
+            assert shown["map_name"] == "B" and shown["view_mode"] == "2D"
+            assert shown["code"] == "MAP_NOT_ACTIVE" and not shown["pose_available"]
+            assert shown["topic_out"] == result["topic_out"]
             card._on_pointcloud({})
             assert card.dispatch("info", {})["frame_id"] == "preview"
-            spatial.dispatch.assert_called_once_with("list_maps", {})
+            assert all(c.args == ("list_maps", {}) for c in spatial.dispatch.call_args_list)
         finally:
             card.stop()
