@@ -577,7 +577,15 @@ class CameraPlugin:
         self._publish_compressed(self._depth_pub, self._on_depth_publish, DEPTH_ZLIB_FORMAT, zlib_bytes)
 
     def _process_rgb_item(self, item: dict[str, Any]) -> bool:
-        import cv2
+        try:
+            import cv2
+        except ImportError:
+            with self._lock:
+                self._rgb_error = (
+                    "opencv-python-headless (cv2) not installed; rebuild image with "
+                    "--build-arg INSTALL_CAMERA_DEPS=1 when enabling plugins.camera"
+                )
+            return False
         bgr = _decode_color_to_bgr(
             item["raw"], item["width"], item["height"], item["encoding"], step=item.get("step", 0)
         )

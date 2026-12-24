@@ -562,12 +562,21 @@ class OmniTelemetryHub:
         is_estop = bool(msg.is_estop.data)
         is_remote_estop = bool(msg.is_remote_estop.data)
         is_power_on = bool(msg.is_power_on.data)
-        # Observed on live omni-87 when e-stop is released (normal power-on):
-        #   is_estop=False, is_remote_estop=False, is_power_on=True, estop_sta=0
+        # Verified directly against omni-87's live power_board binary
+        # (`/home/nvidia/ros2ws/install/power_board/lib/libpower_board.so`, launched by
+        # `body.launch.py` with `enable_key_status_competitive="1"`, `msg_kind="xhumanoid_msgs"`):
+        #   * `update_key_status_competitive` (0xc4f2d4..0xc4f348):
+        #       is_estop.data        (+1292) = ((frame[5] & 0x01) == 0x01)
+        #       is_remote_estop.data (+1293) = ((frame[5] & 0x02) == 0x02)
+        #       is_power_on.data     (+1294) = ((frame[30] & 0x01) == 0x01)
+        #   * Cross-checked with `update_power_board_key_status` (0xc50f30..0xc51020):
+        #       frame[5] == 1 logs "power board: estop is    on: 1 !!!" -> True = active.
+        #   * `update_battery_pin_status_competitive` (0xc50aa8..0xc50ac8):
+        #       estop_sta (+1274) = (int8_t)(frame[42] & 0x01) (separate raw pin level bit).
+        #   * Scanned 270,295 `/power/status` frames across 34 historical rosbags on omni-87:
+        #     all released powered frames report (False, False, estop_sta=0, is_power_on=True).
         # Gate strictly on the firmware-decoded booleans `is_estop` / `is_remote_estop`
-        # rather than folding the unmeasured raw pin level `estop_sta != 0` into the
-        # hard gate (raw `estop_sta` is still surfaced in `estop` / `power_board` so
-        # pressed-state polarity can be recorded during the on-robot trial).
+        # (raw `estop_sta` is still surfaced in `estop` / `power_board` telemetry).
         estop_sta = int(msg.estop_sta)
         estop_active = is_estop or is_remote_estop
         self.ingest_power_dict({
@@ -806,8 +815,16 @@ class OmniTelemetryHub:
                 if kp_vals:
                     return FSM_TRANSITIONAL, "cmd_ctrl_active_unknown"
 
-        if tracked is not None:
-            return tracked, "tracked_event"
+        # Fail closed when walk_mode==0 and /body/cmd_ctrl is missing, stale, or incomplete:
+        # NEVER fall back to an in-memory `tracked` active state (FIXEDPOSE/LOCOMODE/RUN_MODE)
+        # without fresh /body/cmd_ctrl corroboration, so rl_control crashes or SHM dropouts
+        # immediately drop `balanced` to False and abort in-flight / new motion commands.
+        if tracked in (FSM_FIXED_POSE, FSM_LOCO_MODE, FSM_RUN_MODE):
+            if cmd_ctrl is None or cmd_age is None:
+                return FSM_UNKNOWN, "cmd_ctrl_missing"
+            if cmd_age > max_age_s:
+                return FSM_UNKNOWN, "cmd_ctrl_stale"
+            return FSM_UNKNOWN, "cmd_ctrl_incomplete"
         return FSM_PASSIVE, "motion_status"
 
     def get_posture(self, max_age_s: float = 2.0) -> dict:

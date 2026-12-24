@@ -13,7 +13,9 @@ core_domain_id: 42
 host_services:
   auto_start: true
   startup_wait_s: 1.5
-  # Jetson `nvidia` group GID for group-scoped 0660 /dev/shm/fastrtps_* access
+  # Jetson Thor L4T `nvidia` group GID (`getent group nvidia` == 1000 on omni-87)
+  # for opt-in group-scoped 0660 /dev/shm/fastrtps_* access. Update to match
+  # `getent group nvidia` on target host, or omit/comment out to skip SHM chmod.
   shm_group_gid: 1000
   units:
     - unit: "body_control.service"

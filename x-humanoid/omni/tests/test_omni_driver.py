@@ -1500,6 +1500,21 @@ def test_camera_rgb_ingest_and_camera_info():
     finally:
         cam.stop()
 
+    # Missing cv2 (default slim build without INSTALL_CAMERA_DEPS=1) MUST fail gracefully without crashing
+    import builtins
+    real_import = builtins.__import__
+    def _no_cv2(name, *a, **kw):
+        if name == "cv2":
+            raise ImportError("No module named 'cv2'")
+        return real_import(name, *a, **kw)
+    builtins.__import__ = _no_cv2
+    try:
+        ok = cam._process_rgb_item({"raw": b"\x00" * 12, "width": 2, "height": 2, "encoding": "rgb8"})
+        assert ok is False
+        assert "INSTALL_CAMERA_DEPS=1" in (cam.dispatch("info", {"_tool_name": "camera_rgb"})["error"] or "")
+    finally:
+        builtins.__import__ = real_import
+
 
 # ── 6b. One-Click Host Service Bootstrap (`host_services.py`) ───────────────
 
@@ -2389,3 +2404,62 @@ def test_mcp_http_server_blocks_cross_origin_and_omits_wildcard_cors(monkeypatch
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_resolve_fsm_state_fails_closed_when_cmd_ctrl_missing_or_stale_in_tracked_loco_mode():
+    """Tracked LOCOMODE MUST NOT stay balanced=True once /body/cmd_ctrl goes missing or stale."""
+    now_ms = 1_750_000_000_000
+    hub = OmniTelemetryHub(ros2=None)
+    kp_active = {mid: 200.0 for mid in FIXED_POSE_TARGET_BY_MOTOR_ID}
+    loco_cmd = {mid: val + 0.12 for mid, val in FIXED_POSE_TARGET_BY_MOTOR_ID.items()}
+
+    # 1) Fresh /body/cmd_ctrl + tracked LOCOMODE (walk_mode==0) -> balanced=True
+    _seed_hub(hub, walk_mode=WalkMode.STOP, is_console=True, seed_cmd_ctrl=False)
+    hub.set_tracked_fsm_state(FSM_LOCO_MODE)
+    hub.ingest_cmd_ctrl_dict(loco_cmd, kp_by_id=kp_active)
+    assert hub.resolve_fsm_state(max_age_s=1.5) == (FSM_LOCO_MODE, "tracked+cmd_ctrl")
+
+    backend = FakeMotionBackend()
+    notified = []
+    loco = LocoPlugin(
+        {"status_stale_s": 1.5, "cmd_publish_hz": 50.0, "move_ramp_s": 0.0},
+        "omni_test", hub, backend,
+        acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
+    )
+    servo = OmniLocoServoPlugin(
+        {"dry_run": False, "expected_hz": 10.0, "status_stale_s": 1.5},
+        "omni_test", None, hub, backend,
+        clock=lambda: now_ms, wall_clock=lambda: now_ms,
+    )
+    assert loco.dispatch("get_current_mode", {})["balanced"] is True
+    assert servo.dispatch("start", {"input_topic": "/test/cmd"})["state"] == "running"
+
+    # 2) Expire /body/cmd_ctrl while /hric/motion/status remains fresh + AUTO -> MUST fail closed!
+    hub._cmd_ctrl_mono = time.monotonic() - 3.0
+    fsm_stale, src_stale = hub.resolve_fsm_state(max_age_s=1.5)
+    assert fsm_stale == FSM_UNKNOWN and src_stale == "cmd_ctrl_stale"
+    snap_stale = loco.dispatch("get_current_mode", {})
+    assert snap_stale["balanced"] is False and snap_stale["fsm_state"] == FSM_UNKNOWN
+    assert "error" in loco.dispatch("move", {"vx": 0.2, "duration": 1.0})
+    cmd = {
+        "schema": "motus.control/1", "seq": 1, "stamp_ms": now_ms, "obs_stamp_ms": now_ms,
+        "ttl_ms": 200, "source": "navi", "priority": 50,
+        "mode": "twist", "dof": 6, "values": [0.1, 0.0, 0.0, 0.0, 0.0, 0.0],
+    }
+    res_servo = servo.submit_command(cmd)
+    assert res_servo["verdict"] == "BLOCKED" and "not_in_loco_mode" in res_servo["reason"]
+    servo.stop()
+
+    # 3) Missing /body/cmd_ctrl completely with tracked LOCOMODE -> MUST also fail closed!
+    hub._cmd_ctrl = None
+    assert hub.resolve_fsm_state(max_age_s=1.5) == (FSM_UNKNOWN, "cmd_ctrl_missing")
+
+    # 4) In-flight timed loco.move MUST abort cleanly if /body/cmd_ctrl expires mid-walk!
+    hub.ingest_cmd_ctrl_dict(loco_cmd, kp_by_id=kp_active)
+    mv = loco.dispatch("move", {"vx": 0.2, "duration": 2.0})
+    assert mv["state"] == "moving"
+    assert _wait_for(lambda: any(v[0] > 0.1 for v in backend.velocities), timeout=1.0)
+    hub._cmd_ctrl_mono = time.monotonic() - 3.0
+    assert _wait_for(lambda: len(notified) == 1, timeout=1.5)
+    assert notified[0][1] == "error"
+    assert backend.velocities[-1] == (0.0, 0.0, 0.0)
