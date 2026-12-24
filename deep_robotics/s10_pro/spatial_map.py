@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import struct
 import threading
+import time
 
 from common.vendor_runtime import action_schema, tool
 from deep_robotics.s10_pro.pointcloud import convert_pointcloud
@@ -38,6 +39,13 @@ class S10SpatialMap:
         self._running = False
         self._selected_map = None
         self._publisher = None
+        self._generation = 0
+        self._reset_display()
+
+    def _reset_display(self):
+        self._generation += 1
+        self._next_frame = 0.0
+        self._published_at = None
         self._last_frame = None
         self._last_points = 0
         self._last_error = None
@@ -70,6 +78,7 @@ class S10SpatialMap:
         with self._lock:
             was_running = self._running
             self._running = False
+            self._reset_display()
         if was_running and self.nodes is not None:
             self.nodes.remove_lidar_map_listener(self._on_pointcloud)
 
@@ -95,7 +104,10 @@ class S10SpatialMap:
                 return {"ok": False, "code": "MAP_NOT_ACTIVE",
                         "error": "Only the active S10 accumulated cloud is available; activate it with controlled_spatial first."}
             with self._lock:
-                self._selected_map = name
+                if self._selected_map != name:
+                    self._reset_display()
+                    self._selected_map = name
+            self.start()
             return {"ok": True, "selected_map": name, **self._info()}
         unsupported = {
             "set_3d_recording": "S10 exposes a live accumulated cloud but no separate 3D recording control. Use start_mapping/stop_mapping.",
@@ -108,26 +120,35 @@ class S10SpatialMap:
 
     def _info(self):
         with self._lock:
-            return {"state": "running" if self._running else "stopped",
+            age = None if self._published_at is None else time.monotonic() - self._published_at
+            return {"frame_age_s": age, "waiting_for_cloud": self._running and age is None,
+                    "state": "running" if self._running else "stopped",
                     "map_name": self._selected_map, "point_count": self._last_points,
                     "frame_id": self._last_frame, "error": self._last_error,
                     "topic_out": self.outputs}
 
     def _on_pointcloud(self, message):
         with self._lock:
-            if not self._running:
+            now = time.monotonic()
+            if not self._running or now < self._next_frame:
                 return
+            self._next_frame = now + 0.35
+            generation = self._generation
             map_name = self._selected_map
         try:
             payload, metadata = encode_mapping(message, map_name, self.MAX_POINTS)
             from std_msgs.msg import UInt8MultiArray
             output = UInt8MultiArray()
             output.data = list(payload)
-            self._publisher.publish(output)
             with self._lock:
+                if generation != self._generation:
+                    return
+                self._publisher.publish(output)
+                self._published_at = time.monotonic()
                 self._last_points = metadata["point_count"]
                 self._last_frame = metadata["frame_id"]
                 self._last_error = None
         except Exception as exc:
             with self._lock:
-                self._last_error = str(exc)
+                if generation == self._generation:
+                    self._last_error = str(exc)

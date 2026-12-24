@@ -35,3 +35,31 @@ def test_s10_accumulated_cloud_uses_canvas_mapping_wire_format():
     assert decoded["frame_id"] == "map"
     assert metadata["point_count"] == 2
     assert metadata_offset + 4 + metadata_size == len(payload)
+
+
+def test_map_switch_discards_inflight_cloud():
+    from unittest.mock import Mock, patch
+    from deep_robotics.s10_pro import spatial_map
+
+    spatial = Mock()
+    spatial.dispatch.return_value = {"active_map": "B", "maps": [{"name": "B"}]}
+    card = spatial_map.S10SpatialMap(spatial, "test", Mock())
+    with patch.dict("sys.modules", {"std_msgs.msg": Mock()}):
+        card.start()
+        with patch.object(spatial_map, "encode_mapping") as encode:
+            def switch_map(*args):
+                card.dispatch("select_map", {"map_name": "B"})
+                return b"old", {"point_count": 3, "frame_id": "A"}
+
+            encode.side_effect = switch_map
+            card._on_pointcloud({})
+            card._publisher.publish.assert_not_called()
+            assert card.dispatch("info", {})["waiting_for_cloud"]
+            encode.side_effect = None
+            encode.return_value = b"new", {"point_count": 6, "frame_id": "B"}
+            card._on_pointcloud({})
+            card._on_pointcloud({})
+            card._publisher.publish.assert_called_once()
+            assert card.dispatch("info", {})["point_count"] == 6
+            card.stop()
+            assert card.dispatch("info", {})["frame_age_s"] is None
