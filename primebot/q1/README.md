@@ -875,8 +875,8 @@ The `x-stop` contract treats `unknown` and
 Driver shutdown rejects new submissions and discards queued effects. While
 encoding or uploading, the driver can release an automatic effect without
 waiting for preparation to finish. A late result cannot start playback.
-If the player is busy, shutdown waits up to one second for the screen lock
-and up to one second for a release reply. Manual content, including an
+Shutdown allows up to one second each for an in-progress pipe write, the
+screen lock and the release reply. Manual content, including an
 infinite video loop, stays in place. Use `reset` before stopping the driver
 to end a manual loop. After the player stops,
 outstanding submissions and ACP notifications share up to three more

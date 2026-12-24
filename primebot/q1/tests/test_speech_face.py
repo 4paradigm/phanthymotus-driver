@@ -14,7 +14,7 @@ for path in (Path(__file__).resolve().parents[1], Path(__file__).resolve().paren
         sys.path.insert(0, str(path))
 
 from expression import EMOTIONS, ExpressionCard
-from screen_player import STOP_REPLY_TIMEOUT, playback_spec
+from screen_player import STOP_REPLY_TIMEOUT, ScreenPlayer, playback_spec
 from screen_media import ScreenMediaCard
 from screen_speech import NativeSpeech
 from tts import DOMAIN, MAX_PLAYING, PLAYBACK_TIMEOUT_S
@@ -52,7 +52,7 @@ class ScreenFixture:
         self.player.speech_effect = self.player._request.side_effect = None
         self.timers.clear()
 
-    def transport(self, action, args, *, reply_timeout=None):
+    def transport(self, action, args, *, reply_timeout=None, release=False):
         if action == "info":
             return {"state": "ready", "request_sent": False}
         self.playbacks.append(playback_spec(action, args))
@@ -375,7 +375,7 @@ class SpeechFaceTest(ScreenCase):
             self.assertTrue(f.player.closed.wait(1))
         shutdown.join(2)
         self.assertFalse(shutdown.is_alive())
-        f.player._request.assert_called_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
+        f.player._request.assert_called_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT, release=True)
         f.expression.stop()
         f.run_timers()
         result = f.action("start")
@@ -412,6 +412,27 @@ class SpeechFaceTest(ScreenCase):
             result = f.player.submit("play_video", {}, "screen_media", prepare=prepare)
             self.assertFalse(result["request_sent"])
             self.assert_playbacks(f, SPEAK, (VIDEO, 0) if manual else CALM)
+
+    def test_shutdown_before_send_only_allows_the_final_release(self):
+        f = self.fixture()
+        f.start()
+        player = f.player
+        shutdown = threading.Thread(target=player.stop, daemon=True)
+
+        def pause(action, args, **kwargs):
+            if action == "play_video":
+                shutdown.start()
+                self.assertTrue(player.closed.wait(1))
+            return ScreenPlayer._request(player, action, args, **kwargs)
+
+        player._request.side_effect = pause
+        with patch.object(player.worker, "is_alive", return_value=True), patch.object(player, "channel") as wire:
+            wire.recv.side_effect = lambda: dict(ACCEPTED, id=player.counter)
+            result = f.action("play_video", path=VIDEO, loop_count=0)
+            shutdown.join(2)
+            self.assertFalse(shutdown.is_alive())
+            self.assertFalse(result["request_sent"])
+            self.assertEqual([c.args[0]["action"] for c in wire.send.call_args_list], ["reset"])
 
 
 class NativeSpeechTest(ScreenCase):
@@ -526,6 +547,15 @@ class NativeSpeechTest(ScreenCase):
         self.clock.return_value = 12
         self.listener.tick()
         self.assertEqual(self.drain(), [(11, END, B)])
+
+    def test_closed_queue_discards_pending_event(self):
+        for error in (BrokenPipeError, OSError, ValueError):
+            with patch.object(self.events, "put_nowait", side_effect=error) as put:
+                self.listener.pending = (10, BEGIN, A)
+                self.listener._flush()
+                self.listener._flush()
+                put.assert_called_once()
+                self.assertIsNone(self.listener.announced)
 
     def test_lost_status_does_not_fill_up_tracking_forever(self):
         for i in range(100):

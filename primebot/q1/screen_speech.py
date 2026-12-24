@@ -100,5 +100,9 @@ class NativeSpeech:
             # Coalesce to one pending transition, retaining its original time
             # for the parent's canvas start/stop boundary.
             return
+        except (OSError, ValueError):
+            # A closed queue cannot deliver this transition on a later tick.
+            self.pending = None
+            return
         self.announced = self.pending[2] if self.pending[1] == "on_speaking" else None
         self.pending = None

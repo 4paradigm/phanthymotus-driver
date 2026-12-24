@@ -277,7 +277,7 @@ class ScreenPlayerContracts(unittest.TestCase):
                 self.assertTrue(player.closed.is_set() and player.channel.closed and player.child.closed)
                 if media in cards:
                     self.assertEqual([c.args[0] for c in player._request.call_args_list], ["play_effect", "reset"])
-                    player._request.assert_called_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT)
+                    player._request.assert_called_with("reset", {}, reply_timeout=STOP_REPLY_TIMEOUT, release=True)
                 else:
                     player._request.assert_not_called()
 

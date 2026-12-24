@@ -237,6 +237,7 @@ class ScreenPlayer:
         self.events = ctx.Queue(maxsize=64) if observe_speech else None
         self.listener = None
         self._boot_lock = threading.Lock()
+        self._send_lock = threading.Lock()
         self.worker = ctx.Process(target=screen_worker,
                                   args=(robot_domain, self.child, self.stopping, self.events, active_since))
 
@@ -271,9 +272,12 @@ class ScreenPlayer:
         with self._boot_lock:
             if self.stopping.is_set():
                 return
-            # Close admission first, keeping the worker alive for one final
-            # release of automatic content, whichever plugin stops first.
+            # Serialize closing admission with pipe writes, never reply waits.
+            # Leave the worker alive for the final automatic handback.
+            acquired = self._send_lock.acquire(timeout=STOP_REPLY_TIMEOUT)
             self.closed.set()
+            if acquired:
+                self._send_lock.release()
             if self.speech_effect is not None:
                 try:
                     self.speech_effect.stop_canvas(close=True, reply_timeout=STOP_REPLY_TIMEOUT)
@@ -282,17 +286,17 @@ class ScreenPlayer:
             self.stopping.set()
         if self.listener is not None:
             self.listener.join(timeout=STOP_REPLY_TIMEOUT + .3)
-        if self.events is not None:
-            self.events.close()
         if self.worker.pid:
             self.worker.join(timeout=3)
             if self.worker.is_alive():
                 self.worker.terminate()
                 self.worker.join(timeout=1)
+        if self.events is not None:
+            self.events.close()
         self.channel.close()
         self.child.close()
 
-    def _request(self, action, args, *, reply_timeout=None):
+    def _request(self, action, args, *, reply_timeout=None, release=False):
         """Send one worker request while the caller owns the shared screen lock."""
         if self.stopping.is_set() or not self.worker.is_alive():
             return {"state": "error", "request_sent": False, "accepted": False,
@@ -305,7 +309,10 @@ class ScreenPlayer:
             # Only send the validated SDK fields. Core can supply other hidden canvas
             # fields (including a previous image_base64 value) alongside this action.
             spec = playback_spec(action, args) if action != "info" else None
-            self.channel.send({"id": request_id, "action": action, "spec": spec})
+            with self._send_lock:
+                if self.closed.is_set() and not release:
+                    return self._closed_result()
+                self.channel.send({"id": request_id, "action": action, "spec": spec})
         except (BrokenPipeError, OSError) as exc:
             return {"state": "error", "request_sent": False, "accepted": False,
                     "request_id": request_id, "playback_completed": None,
@@ -349,12 +356,19 @@ class ScreenPlayer:
 
     def _hook_request(self, action, args, *, hook, reply_timeout=None):
         # SpeakingArbiter holds the same lock as both manual screen cards.
-        if reply_timeout is None:
+        if hook == "on_idle" and self.closed.is_set():
+            result = self._request(action, args, reply_timeout=reply_timeout, release=True)
+        elif reply_timeout is None:
             result = self._request(action, args)
         else:
             result = self._request(action, args, reply_timeout=reply_timeout)
         self.last_request = {"card": "screen_media", "action": hook, **result}
         return result
+
+    @staticmethod
+    def _closed_result():
+        return {"state": "error", "request_sent": False, "accepted": False,
+                "playback_completed": None, "message": "屏幕驱动已关闭，未发送播放请求"}
 
     def submit(self, action, args, origin, requested_action=None, prepare=None):
         """Serialize against expression, tracking only screen_media requests."""
@@ -362,8 +376,7 @@ class ScreenPlayer:
         if action != "info" and prepare is None:
             spec = playback_spec(action, args)
         if self.closed.is_set():
-            return {"state": "error", "request_sent": False, "accepted": False,
-                    "playback_completed": None, "message": "表情驱动已关闭"}
+            return self._closed_result()
         media = origin == "screen_media"
         stop_query = media and action == "info" and self.speech_effect is not None
         if stop_query:
@@ -395,8 +408,7 @@ class ScreenPlayer:
                     return failure
             # A concurrent shutdown may already have restored the idle face.
             if self.closed.is_set():
-                return {"state": "error", "request_sent": False, "accepted": False,
-                        "playback_completed": None, "message": "屏幕驱动已关闭，未发送播放请求"}
+                return self._closed_result()
             stop_info = self.speech_effect.stop_status() if stop_query else None
             if stop_info is not None:
                 result = {**stop_info, "request_sent": False}
