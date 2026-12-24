@@ -17,7 +17,6 @@ tracked in #999. The tap seam is also S10's own — ``CoreBridge.add_tap`` /
 ``register_audio_tap`` for audio only.
 """
 
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -30,6 +29,7 @@ from typing import Callable, Optional
 from uuid import uuid4
 
 from common import snapshot_archive as sa
+from common.ffmpeg import ffmpeg_executable
 
 try:  # package import in the image; flat import in the offline tests
     from .media_collect import RATE, RecordingError, collect, looks_like_jpeg
@@ -41,11 +41,6 @@ except ImportError:  # pragma: no cover - flat import for offline tests
 ENCODE_TIMEOUT_S = 30
 MAX_QUEUE_ITEMS = 1024
 MAX_QUEUE_BYTES = 16 * 1024 * 1024
-
-
-def ffmpeg_executable():
-    """The image installs Ubuntu's ffmpeg; development boxes use PATH too."""
-    return shutil.which("ffmpeg") or "ffmpeg"
 
 
 class InputBuffer:
@@ -201,9 +196,12 @@ def _encode(session, spool_dir, frames, output_dir, audio_path=None):
         session.set_temp_output(temp)
         if session.cancelled:
             raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
+        executable = ffmpeg_executable()
+        if not executable:
+            raise RecordingError("ENCODER_UNAVAILABLE", "Recording requires ffmpeg")
         process = subprocess.Popen(
             encoder_command(listing, audio_path, temp, session.duration_s,
-                            executable=ffmpeg_executable()),
+                            executable=executable),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
         session.set_process(process)
         encode_deadline = time.monotonic() + ENCODE_TIMEOUT_S

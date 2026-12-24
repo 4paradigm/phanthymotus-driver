@@ -529,6 +529,21 @@ def test_photo_during_recording_keeps_the_recording_pull(tmp_path, monkeypatch):
 
 
 @needs_ffmpeg
+def test_record_video_reports_a_missing_encoder(tmp_path, monkeypatch):
+    """No ffmpeg on the box is ENCODER_UNAVAILABLE, not a TypeError."""
+    _short(monkeypatch)
+    nodes = FakeNodes()
+    plugin, notified = _plugin(tmp_path, nodes)
+    monkeypatch.setattr(av_recording, "ffmpeg_executable", lambda: None)
+    with _Feeder(nodes, audio=False, frames=[_real_jpeg(1)]):
+        admitted = plugin.dispatch("record_video", {"include_audio": False})
+        plugin.response_sent(admitted["action_id"])
+        assert _wait(lambda: notified)
+    _, status, result = notified[0]
+    assert status == "error" and result["code"] == "ENCODER_UNAVAILABLE"
+    assert not list((tmp_path / "videos").glob("*.mp4"))
+
+
 def test_record_video_without_mic_capture_records_silent_video(tmp_path, monkeypatch):
     _short(monkeypatch)
     nodes = FakeNodes()
