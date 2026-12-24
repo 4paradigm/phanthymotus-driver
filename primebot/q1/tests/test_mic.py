@@ -13,6 +13,64 @@ from mic import CAPTURE_BYTES, CHUNK_SAMPLES, PCM_FORMAT, PULSE_SOURCE, MicCard,
 
 
 class MicTest(unittest.TestCase):
+    def test_read_one_block_publishes_pcm_and_reference_once(self):
+        from io import BytesIO
+        from mic import Capture
+
+        # 300 and -400 give RMS sqrt(125000), distinct from the speech mix.
+        raw = struct.pack("<8h", 300, -400, 0, 0, 100, 200, 0, 0) * CHUNK_SAMPLES
+        capture = Capture(Mock(stdout=BytesIO(raw)))
+        self.card.capture = capture
+        self.card.publish_reference = Mock()
+        self.card._read(capture)
+        self.assertEqual(capture.chunks, 1)
+        self.publish.assert_called_once_with(struct.pack("<h", 1500) * CHUNK_SAMPLES)
+        self.card.publish_reference.assert_called_once_with(125000 ** .5, self.publish.return_value)
+
+    def test_reference_opt_in(self):
+        import json
+        from types import SimpleNamespace
+        node = Mock()
+        modules = {"rclpy.node": SimpleNamespace(Node=Mock(return_value=node)),
+                   "rclpy.qos": Mock(), "audio_msgs.msg": Mock(),
+                   "std_msgs.msg": SimpleNamespace(String=SimpleNamespace)}
+        with patch.dict(sys.modules, modules):
+            for enabled in (False, True):
+                card = MicCard.from_ros("q1", Mock(), {"publish_playback_level": enabled})
+                ports = card.get_tool()["topic_out"]
+                self.assertEqual(ports[0]["format"], PCM_FORMAT)
+                self.assertEqual(len(ports), 1 + enabled)
+                if enabled:
+                    self.assertEqual(ports[1]["topic"], "/q1/mic/playback_level")
+                    self.assertEqual(ports[1]["schema"], "motus.playback_level/1")
+                    # schema is the machine-readable contract id; a duplicate
+                    # "desc" would shadow the human-readable label convention.
+                    self.assertNotIn("desc", ports[1])
+                    clock = node.get_clock.return_value.now
+                    clock.return_value.to_msg.return_value = SimpleNamespace(sec=123, nanosec=500000000)
+                    stamp = card.publish(bytes(1024))
+                    self.assertIs(stamp, clock.return_value.to_msg.return_value)
+                    pcm = node.create_publisher.return_value.publish.call_args.args[0]
+                    self.assertIs(pcm.header.stamp, clock.return_value.to_msg.return_value)
+                    card.publish_reference(23, stamp)
+                    clock.assert_called_once()
+                    msg = node.create_publisher.return_value.publish.call_args.args[0]
+                    payload = json.loads(msg.data)
+                    self.assertEqual(payload["schema"], "motus.playback_level/1")
+                    self.assertEqual(payload["timestamp"], 123.5)
+                    self.assertEqual(payload["unit"], "s16")
+                    self.assertEqual(payload["rms_s16"], 23)
+                    with self.assertRaises(ValueError):
+                        card.publish_reference(23, None)
+
+    def test_playback_level_uses_only_loopback_channels(self):
+        from mic import playback_rms
+        for a, b, expected in [(0, 0, 0), (400, -400, 400), (-32768, -32768, 32768)]:
+            raw = struct.pack("<8h", a, b, 0, 0, 1000, 2000, 0, 0) * CHUNK_SAMPLES
+            self.assertEqual(playback_rms(raw), expected)
+        with self.assertRaises(ValueError):
+            playback_rms(raw[:-1])
+
     def setUp(self):
         self.publish = Mock()
         self.card = MicCard("primebot_q1", self.publish, "tcp:q1.test:4713", PULSE_SOURCE)

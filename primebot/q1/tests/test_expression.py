@@ -38,6 +38,7 @@ class ExpressionContracts(unittest.TestCase):
 
     def card(self):
         card = ExpressionCard.__new__(ExpressionCard)
+        card.lifecycle_hooks = False
         card.lock = threading.Lock()
         card.io_lock = threading.Lock()
         card.closed = threading.Event()
@@ -104,6 +105,37 @@ class ExpressionContracts(unittest.TestCase):
             result = interpret_response(code, status, "拒绝", spec)
             self.assertFalse(result["accepted"])
             self.assertIsNone(result["playback_completed"])
+
+    def test_lifecycle_hooks_map_to_valid_screen_emotions_only(self):
+        card = self.card()
+        self.assertNotIn("x-hooks", card.get_tool()["inputSchema"])
+        # The description only advertises hooks on the path where x-hooks exists.
+        self.assertNotIn("hook", card.get_tool()["description"])
+        card.lifecycle_hooks = True
+        schema = card.get_tool()["inputSchema"]
+        self.assertIn("hook", card.get_tool()["description"])
+        hooks = schema["x-hooks"]
+        self.assertEqual(hooks, {
+            "on_kws_wakeup": {"action": "play", "params": {"emotion": "listening"}},
+            "on_hearing": {"action": "play", "params": {"emotion": "listening"}},
+            "on_thinking": {"action": "play", "params": {"emotion": "thinking"}},
+            "on_speaking": {"action": "play", "params": {"emotion": "speaking"}},
+            "on_idle": {"action": "reset", "params": {}},
+            "on_error": {"action": "play", "params": {"emotion": "confused"}},
+        })
+        for binding in hooks.values():
+            spec = playback_spec(binding["action"], binding["params"])
+            self.assertIn(spec["emotion"], EMOTIONS)
+
+    def test_settings_opt_in_is_strict_boolean(self):
+        # The constructor parses the settings dict directly (no from_config);
+        # only a literal YAML true may enable the hooks.
+        for value, expected in ((True, True), (False, False), ("true", False),
+                                (1, False), (None, False), ({}, False)):
+            with self.subTest(value=value):
+                card = ExpressionCard(17, {"lifecycle_hooks": value})
+                self.assertIs(card.lifecycle_hooks, expected)
+                card.stop()
 
 
 if __name__ == "__main__":
