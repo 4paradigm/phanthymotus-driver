@@ -1571,8 +1571,11 @@ class PluginTest(unittest.TestCase):
         collaborators = ("KuavoSensors", "StartupChecks", "Peripherals", "Speaker", "Microphones",
                          "RobotState", "ActionTracker", "BaseDrivePlugin", "ArmPlugin",
                          "LowerBodyPlugin", "HeadPlugin", "ControlledSpatialPlugin", "SpatialMap", "BaseServo",
-                         "HeadServo", "BootRemote", "ChassisCoordinator")
+                         "HeadServo", "WholeBodyServo", "BootRemote", "ChassisCoordinator")
         namespace = {name: Inert for name in collaborators}
+        namespace['WholeBodyServo'] = type('InertWholeBodyServo', (Inert,), {
+            'tool': lambda self: {'name': 'whole_body_servo'},
+        })
         namespace['UpperVelocityBridge'] = type('InertVelocityBridge', (Inert,), {
             'request_return': lambda self, *args: None,
         })

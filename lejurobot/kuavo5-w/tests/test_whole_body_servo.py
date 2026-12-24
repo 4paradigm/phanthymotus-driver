@@ -17,6 +17,7 @@ from common.control import parse_descriptor
 from whole_body_servo import (
     ARM_DOF,
     DOF,
+    HEAD_DOF,
     TORSO_DOF,
     WHOLE_BODY_JOINT_NAMES,
     WholeBodyServo,
@@ -65,10 +66,10 @@ def test_descriptor_parses_strictly_with_groups_and_base_axes():
     arm_b = [(-2.0, 2.0)] * ARM_DOF
     raw = build_descriptor(leg_b, arm_b, urdf_topic="/kuavo_test/robot_description")
     desc = parse_descriptor(raw)
-    assert desc.dof == 18
+    assert desc.dof == 20
     assert desc.mode == "joint_position"
-    assert len(desc.groups) == 3
-    assert [g.name for g in desc.groups] == ["torso", "left_arm", "right_arm"]
+    assert len(desc.groups) == 4
+    assert [g.name for g in desc.groups] == ["torso", "left_arm", "right_arm", "head"]
     assert raw["urdf_topic"] == "/kuavo_test/robot_description"
     assert raw["base_axes"] == {"forward": "+x", "left": "+y", "up": "+z"}
 
@@ -98,7 +99,7 @@ def test_atomic_dispatch_splits_leg_and_arm_in_degrees():
         st = servo.dispatch("start", {"input_topic": "/actucore/spatial_action_sequence/cmd"})
         assert st["state"] == "running"
         now_ms = int(time.time() * 1000)
-        vals = [0.005] * TORSO_DOF + [0.01] * ARM_DOF
+        vals = [0.005] * TORSO_DOF + [0.01] * ARM_DOF + [0.004] * HEAD_DOF
         outcome = servo.submit_command({
             "schema": "motus.control/1",
             "seq": 1,
@@ -112,13 +113,16 @@ def test_atomic_dispatch_splits_leg_and_arm_in_degrees():
             "values": vals,
         })
         assert outcome is not None and outcome.verdict.name == "APPLIED"
-        assert len(bundle.ros1.published) == 2
+        assert len(bundle.ros1.published) == 3
         t0, _, p0 = bundle.ros1.published[0]
         t1, _, p1 = bundle.ros1.published[1]
+        t2, _, p2 = bundle.ros1.published[2]
         assert t0 == "/lb_leg_traj" and len(p0["position"]) == TORSO_DOF
         assert t1 == "/kuavo_arm_traj" and len(p1["position"]) == ARM_DOF
+        assert t2 == "/robot_head_motion_data" and len(p2["joint_data"]) == HEAD_DOF
         assert abs(p0["position"][0] - math.degrees(0.005)) < 1e-4
         assert abs(p1["position"][0] - math.degrees(0.01)) < 1e-4
+        assert abs(p2["joint_data"][0] - math.degrees(0.004)) < 1e-4
     finally:
         servo.close()
 
@@ -130,7 +134,7 @@ def test_preempt_pauses_and_holds_measured_pose():
         servo.dispatch("start", {"input_topic": "/actucore/spatial_action_sequence/cmd"})
         servo.preempt()
         assert servo.dispatch("info")["paused"] is True
-        # Hold published both topics at measured pose
-        assert len(bundle.ros1.published) == 2
+        # Hold published all three topics at measured pose
+        assert len(bundle.ros1.published) == 3
     finally:
         servo.close()

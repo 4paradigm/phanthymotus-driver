@@ -38,10 +38,19 @@ TORSO_JOINT_NAMES = (
 ARM_JOINT_NAMES = tuple(
     f"zarm_{side}{i}_joint" for side in ("l", "r") for i in range(1, 8)
 )
-WHOLE_BODY_JOINT_NAMES = TORSO_JOINT_NAMES + ARM_JOINT_NAMES
+HEAD_JOINT_NAMES = ("zhead_1_joint", "zhead_2_joint")
+WHOLE_BODY_JOINT_NAMES = TORSO_JOINT_NAMES + ARM_JOINT_NAMES + HEAD_JOINT_NAMES
 TORSO_DOF = len(TORSO_JOINT_NAMES)  # 4
 ARM_DOF = len(ARM_JOINT_NAMES)      # 14
-DOF = len(WHOLE_BODY_JOINT_NAMES)   # 18
+HEAD_DOF = len(HEAD_JOINT_NAMES)    # 2
+DOF = len(WHOLE_BODY_JOINT_NAMES)   # 20
+
+# Kuavo 5-W v63 head soft bounds (2-3 deg braking margin inside hardware ±30° yaw / ±25° pitch)
+HEAD_BOUNDS_RAD = (
+    (math.radians(-28.0), math.radians(28.0)),
+    (math.radians(-22.0), math.radians(22.0)),
+)
+DEFAULT_HEAD_MAX_SPEED_RAD_S = 0.45
 
 CARD_CONTROL_MODE = 3
 DEFAULT_EXPECTED_HZ = 50.0
@@ -83,12 +92,13 @@ def build_descriptor(
     expected_hz: float = DEFAULT_EXPECTED_HZ,
     torso_max_speed_rad_s: float = DEFAULT_TORSO_MAX_SPEED_RAD_S,
     arm_max_speed_rad_s: float = DEFAULT_ARM_MAX_SPEED_RAD_S,
+    head_max_speed_rad_s: float = DEFAULT_HEAD_MAX_SPEED_RAD_S,
     urdf_topic: str = "",
     dry_run: bool = False,
 ) -> dict:
-    """Build a motus.control/1 descriptor for Kuavo 5-W 18-DoF whole-body servo."""
+    """Build a motus.control/1 descriptor for Kuavo 5-W 20-DoF whole-body servo (torso + dual arms + head)."""
     if leg_bounds and len(leg_bounds) == TORSO_DOF and arm_bounds and len(arm_bounds) == ARM_DOF:
-        combined = list(leg_bounds) + list(arm_bounds)
+        combined = list(leg_bounds) + list(arm_bounds) + list(HEAD_BOUNDS_RAD)
         lower = [float(lo) for lo, _ in combined]
         upper = [float(hi) for _, hi in combined]
     elif dry_run:
@@ -100,10 +110,12 @@ def build_descriptor(
     period = 1.0 / float(expected_hz)
     torso_step = float(torso_max_speed_rad_s) * period
     arm_step = float(arm_max_speed_rad_s) * period
-    max_delta = [torso_step] * TORSO_DOF + [arm_step] * ARM_DOF
+    head_step = float(head_max_speed_rad_s) * period
+    max_delta = [torso_step] * TORSO_DOF + [arm_step] * ARM_DOF + [head_step] * HEAD_DOF
     max_vel = (
         [max(float(torso_max_speed_rad_s), torso_step * MAX_HZ)] * TORSO_DOF
         + [max(float(arm_max_speed_rad_s), arm_step * MAX_HZ)] * ARM_DOF
+        + [max(float(head_max_speed_rad_s), head_step * MAX_HZ)] * HEAD_DOF
     )
     descriptor = {
         "control_interface": "motus.control/1",
@@ -122,6 +134,7 @@ def build_descriptor(
             {"name": "torso", "offset": 0, "count": 4, "unit": "rad", "resource": "lower_body", "cost_tier": 1},
             {"name": "left_arm", "offset": 4, "count": 7, "unit": "rad", "resource": "arm_l", "cost_tier": 0},
             {"name": "right_arm", "offset": 11, "count": 7, "unit": "rad", "resource": "arm_r", "cost_tier": 0},
+            {"name": "head", "offset": 18, "count": 2, "unit": "rad", "resource": "head", "cost_tier": 0},
         ],
         "rate": {
             "expected_hz": float(expected_hz),
@@ -433,14 +446,15 @@ class WholeBodyServo:
         if len(values_rad) != DOF:
             raise ValueError(f"expected {DOF} joint values, got {len(values_rad)}")
         leg_deg = [math.degrees(float(v)) for v in values_rad[:TORSO_DOF]]
-        arm_deg = [math.degrees(float(v)) for v in values_rad[TORSO_DOF:]]
+        arm_deg = [math.degrees(float(v)) for v in values_rad[TORSO_DOF : TORSO_DOF + ARM_DOF]]
+        head_deg = [math.degrees(float(v)) for v in values_rad[TORSO_DOF + ARM_DOF :]]
         self._last_applied = list(values_rad)
         if self._dry_run:
             return
         ros1 = getattr(self.bundle, "ros1", None)
         if ros1 is None:
             raise RuntimeError("ROS 1 bridge unavailable")
-        # Atomic pair dispatch within one ControlSink tick
+        # Atomic dispatch within one ControlSink tick
         ros1.publish(
             "/lb_leg_traj",
             "sensor_msgs/JointState",
@@ -462,6 +476,11 @@ class WholeBodyServo:
                 "velocity": [],
                 "effort": [],
             },
+        )
+        ros1.publish(
+            "/robot_head_motion_data",
+            "kuavo_msgs/robotHeadMotionData",
+            {"joint_data": head_deg},
         )
 
     def _apply(self, values, gripper=None) -> None:

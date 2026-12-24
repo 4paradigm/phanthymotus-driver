@@ -1962,6 +1962,7 @@ class KuavoBundle:
         if name == 'head' and action in ('move_pos', 'zero'):
             try:
                 self.head_servo.preempt()
+                self.whole_body_servo.preempt()
             except Exception as exc:
                 return {'state': 'error', 'error': _safe_log(str(exc))}
         if name in ('arm', 'leg') and action in ('set', 'zero', 'set_height', 'move_joints', 'preset'):
