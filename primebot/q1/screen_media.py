@@ -1,6 +1,6 @@
 """Render Q1 screen media for native image playback or a short local video."""
 import base64
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -398,7 +398,8 @@ class ScreenMediaCard:
         self.mode = mode if mode in ("image", "mp4") else None
         self.mode_error = None if self.mode else "Q1_SCREEN_MODE 或 screen_media.mode 须为 image 或 mp4（小写，无空格）"
         self.transfer = ScreenTransfer() if self.mode == "mp4" else None
-        self._history = OrderedDict()
+        self._history = {}
+        self._completed = deque()
         self._state = threading.Condition()
         self._closing = threading.Event()
         self._inflight = set()
@@ -427,6 +428,8 @@ class ScreenMediaCard:
         schema = action_schema(actions, {
             "action_id": {"type": "string", "description": "ACP 动作编号，与 submission_id 二选一"},
             "submission_id": {"type": "string", "description": "画板轮询编号，与 action_id 二选一"},
+            "_screen_poll": {"type": "boolean", "default": False,
+                             "description": "工作台轮询专用。设为 true 时慢请求返回 submission_id，不发送 ACP 完成通知。"},
             "path": {"type": "string", "description": f"视频使用 Q1 本机任意目录下可读的 MP4 绝对路径。{image_path}。"},
             "loop_count": {"type": "integer", "minimum": 0, "maximum": 2147483647, "default": 1,
                            "description": "循环次数，0 为无限循环"},
@@ -494,6 +497,11 @@ class ScreenMediaCard:
 
     def start(self):
         # The shared player can still play expressions and robot-local videos.
+        if self.mode == "image":
+            print("[screen_media] mode=image，Q1 探索版 v1.0.0.4 实测拒绝原生图片请求，"
+                  "请设置 Q1_SCREEN_MODE=mp4 并配置 SFTP", flush=True)
+        elif self.mode == "mp4":
+            print("[screen_media] mode=mp4", flush=True)
         error = self._sftp_config_error() if self.transfer else self.mode_error
         if error:
             print(f"[screen_media] {error}", flush=True)
@@ -574,6 +582,18 @@ class ScreenMediaCard:
                 "accepted": None, "request_sent": None, "playback_completed": None,
                 "message": f"正在处理屏幕请求，请用 {field} 查询结果，勿重复提交"}
 
+    def _remember(self, key, action, future):
+        # Only completed receipts count toward the limit, in completion order.
+        def completed(_):
+            with self._state:
+                self._completed.append(key)
+                if len(self._completed) > HISTORY_SIZE:
+                    del self._history[self._completed.popleft()]
+
+        with self._state:
+            self._history[key] = (action, future)
+        future.add_done_callback(completed)
+
     def _status(self, field, token):
         with self._state:
             entry = self._history.get((field, token)) if isinstance(token, str) else None
@@ -608,6 +628,8 @@ class ScreenMediaCard:
         future.add_done_callback(notify)
 
     def _submit_media(self, action, args):
+        if not isinstance(args.get("_screen_poll", False), bool):
+            raise ValueError("_screen_poll 必须是布尔值")
         future = Future()
 
         def submit():
@@ -637,10 +659,7 @@ class ScreenMediaCard:
             poll = "_tool_name" not in args or args.get("_screen_poll") is True
             field = "submission_id" if poll else "action_id"
             token = "q1_screen_" + uuid.uuid4().hex
-            with self._state:
-                self._history[field, token] = (action, future)
-                if len(self._history) > HISTORY_SIZE:
-                    self._history.popitem(last=False)
+            self._remember((field, token), action, future)
             if poll:
                 future.add_done_callback(self._finished)
             else:

@@ -745,10 +745,13 @@ return `state: pending` with one of two identifiers.
   the original result. Use `info(action_id=...)` to query the same submission.
 - The drawing workbench sets `_screen_poll: true` and polls
   `info(submission_id=...)`. These replies omit `action_id` so Core cannot
-  register an ACP wait for a request that only supports polling. Direct
-  Python calls outside DriverBundle use this same polling contract.
+  register an ACP wait for a request that only supports polling. The raw MCP
+  schema declares this boolean with default `false`. It is hidden from the
+  canvas and model action parameters. Direct Python calls outside DriverBundle
+  use this same polling contract.
 
-The last 16 asynchronous submissions are kept in memory until driver restart.
+The driver keeps all pending submissions and the last 16 completed asynchronous
+submissions in memory. Restarting the driver clears these records.
 Their IDs are separate from the numeric `request_id` assigned by the screen
 worker. No timeout replays the request.
 
@@ -968,6 +971,8 @@ loop count directly to the player. It never uploads or removes that file.
 Persist `Q1_SCREEN_MODE=mp4` in the Compose project's `.env` or set
 `screen_media.mode` to `mp4` in the driver configuration. A nonempty environment
 value takes precedence. Use exactly `image` or `mp4` in lower case, without spaces.
+The startup log shows the selected mode. In `image` mode it also explains how
+to enable MP4 on Explorer firmware v1.0.0.4, which rejected native images on 028.
 An invalid value logs a startup warning and disables the workbench and image
 preparation. Expressions, reset and existing MP4 playback remain available.
 Use `info` without an action ID to check `mode` and `mode_config_error`.

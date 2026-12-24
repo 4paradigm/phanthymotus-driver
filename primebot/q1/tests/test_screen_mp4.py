@@ -271,6 +271,7 @@ class ScreenTransferTests(Mp4Fixture):
         with patch.object(self.screen, "start") as start, patch("builtins.print") as log:
             self.card.start()
         start.assert_called_once()
+        self.assertIn("mode=mp4", str(log.call_args_list))
         self.assertIn("Q1_SCREEN_AUTH_DIR", str(log.call_args_list))
         error = self.send("info", {})["sftp_config_error"]
         self.assertIn("Q1_SCREEN_AUTH_DIR", error)
@@ -376,14 +377,14 @@ class CardTests(Mp4Fixture):
         self.assertIsNone(self.card.images.server)
 
     @contextmanager
-    def blocked(self, target, *, join=True):
+    def blocked(self, target, *, join=True, result=CLIP):
         worker, release = Future(), threading.Event()
 
         def wait(*args, **kw):
             worker.set_result(threading.current_thread())
             if not release.wait(4):
                 raise RuntimeError("上传失败")
-            return CLIP
+            return result
 
         with patch("screen_media.SYNC_WAIT", .03), patch(target, side_effect=wait) as call:
             try:
@@ -421,6 +422,18 @@ class CardTests(Mp4Fixture):
             notify.assert_called_once_with(str(token), "error", result, "screen_media", verify_ack=True)
             self.upload.assert_called_once()
             self.assertEqual(self.request.call_count, 0 if outcome == "error" else 1)
+
+    @patch("screen_media.HISTORY_SIZE", 1)
+    def test_history_expires_in_completion_order(self):
+        with self.blocked("screen_media.encode_mp4") as (_, worker):
+            first = self.pending(_screen_poll=True)
+            worker.result(timeout=1)
+            with self.blocked("screen_player.ScreenPlayer.submit", result={"state": "busy"}):
+                second = self.pending(_screen_poll=True)
+            self.assertEqual(self.send("info", second)["state"], "busy")
+            self.assertEqual(self.send("info", first), first)
+        self.assertTrue(self.send("info", first)["accepted"])
+        self.assertEqual(self.send("info", second)["state"], "error")
 
     @patch("screen_media.HISTORY_SIZE", 1)
     def test_polling_history_without_acp(self):

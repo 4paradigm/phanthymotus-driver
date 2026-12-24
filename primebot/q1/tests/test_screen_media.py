@@ -78,7 +78,7 @@ class ScreenMediaTests(unittest.TestCase):
                 "https://media.example.test:8443/a.png", "http://media.example.test/a.png", "//host/a.png")],
             "play_video": [{"path": "https://example.test/demo.mp4"}] + [
                 {"path": "/demo.mp4", "loop_count": n} for n in (-1, True, 2147483648)],
-            "show_text": [{"text": "Q1", "font_size": 0}],
+            "show_text": [{"text": "Q1", "font_size": 0}, {"text": "Q1", "_screen_poll": 1}],
             "show_drawing": [{"image_base64": "invalid"}],
             "draw": [{"drawing": s} for s in ('{}', '[{"type":"unknown"}]',
                                              '[{"type":"line","points":[[0,0],[800,0]]}]')],
@@ -167,7 +167,15 @@ class ScreenMediaTests(unittest.TestCase):
         return f"http://127.0.0.1:{server.server_port}"
 
     def test_native_workbench(self):
+        with patch.object(self.screen, "start"), patch("builtins.print") as log:
+            self.media.start()
+        self.assertRegex(str(log.call_args_list), "mode=image.*Q1_SCREEN_MODE=mp4")
         schema = self.media.get_tool()["inputSchema"]
+        poll = schema["properties"]["_screen_poll"]
+        self.assertEqual(poll["type"], "boolean")
+        self.assertIs(poll["default"], False)
+        for spec in schema["x-action-params"].values():
+            self.assertNotIn("_screen_poll", spec["params"])
         spec = schema["x-workbench"]
         page = self.media.dispatch(spec["entry"], {})
         self.assertEqual(page["protocol"], spec["protocol"])
