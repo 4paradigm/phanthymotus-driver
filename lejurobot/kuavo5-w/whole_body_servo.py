@@ -59,11 +59,12 @@ ARM_DOF = len(ARM_JOINT_NAMES)      # 14
 HEAD_DOF = len(HEAD_JOINT_NAMES)    # 2
 DOF = len(WHOLE_BODY_JOINT_NAMES)   # 20
 
-# Kuavo 5-W v63 head soft bounds (2-3 deg braking margin inside device.HEAD_LIMITS_DEG
-# +/-30 deg yaw / +/-25 deg pitch; intersected with runtime URDF <limit> when live).
+# Kuavo 5-W v63 head hardware limits matching device.HEAD_LIMITS_DEG (+/-30 deg yaw / +/-25 deg pitch;
+# intersected with runtime URDF <limit> when live). Must not be tighter than physical resting range
+# (the head can rest up to +24.8 deg pitch, which would deadlock ControlSink if clipped to +/-22 deg).
 HEAD_BOUNDS_RAD = (
-    (math.radians(-28.0), math.radians(28.0)),
-    (math.radians(-22.0), math.radians(22.0)),
+    (math.radians(-30.0), math.radians(30.0)),
+    (math.radians(-25.0), math.radians(25.0)),
 )
 DEFAULT_HEAD_MAX_SPEED_RAD_S = 0.45
 
