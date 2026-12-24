@@ -29,8 +29,14 @@ import sqlite3
 import uuid
 from typing import Optional
 
+from common.stcm import decode_stcm
+
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
+
+_MIN_LOCALIZATION_QUALITY = 30
+_RELOCALIZE_TIMEOUT_S = 10.0
+_ACTION_RESULTS = {0: "succeeded", -1: "failed", -2: "aborted"}
 
 def _bearing_label(dx: float, dy: float) -> str:
     """Convert delta (x=forward, y=left) to bearing label."""
@@ -82,6 +88,10 @@ class _ControlledSpatialDB:
                 created_at REAL DEFAULT (strftime('%s','now')),
                 UNIQUE(name, map_name)
             );
+            CREATE TABLE IF NOT EXISTS state (
+                key TEXT PRIMARY KEY, value TEXT,
+                updated_at REAL DEFAULT (strftime('%s','now'))
+            );
         """)
         self._conn.commit()
 
@@ -99,6 +109,20 @@ class _ControlledSpatialDB:
     def list_maps(self) -> list[dict]:
         rows = self._conn.execute("SELECT name, pcd_path, created_at FROM maps ORDER BY created_at DESC").fetchall()
         return [dict(r) for r in rows]
+
+    def set_state(self, key: str, value: str | None):
+        if value is None:
+            self._conn.execute("DELETE FROM state WHERE key = ?", (key,))
+        else:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO state (key, value, updated_at) VALUES (?, ?, strftime('%s','now'))",
+                (key, value),
+            )
+        self._conn.commit()
+
+    def get_state(self, key: str) -> str | None:
+        row = self._conn.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
 
     def delete_map(self, name: str) -> bool:
         map_info = self.get_map(name)
@@ -186,6 +210,7 @@ class ControlledSpatialPlugin:
         self._is_mapping: bool = False
         self._current_pose: dict | None = None
         self._map_status: str = "idle"  # idle | mapping | localized | localizing
+        self._map_epoch = 0  # bumped on every _set_active_map; startup restore yields to it
         self._nav_arrived = threading.Event()
         self._nav_error: str | None = None
         self._nav_active: bool = False  # True when navigation is in progress
@@ -358,7 +383,7 @@ class ControlledSpatialPlugin:
                     "list_tags": {"params": [], "description": "List all tags in current map with relative positions"},
                     "list_maps": {"params": [], "description": "List all saved maps"},
                     "delete_map": {"params": ["map_name", "password"], "description": "🔒 向操作者索取密码后传入 password 字段。Delete a map and its associated data."},
-                    "load_map": {"params": ["map_name"], "description": "Load a map (robot must be at map origin)"},
+                    "load_map": {"params": ["map_name"], "description": "Load a saved map at the map origin and run in-place relocalization (synchronous, up to ~10 s). If the chassis already holds this map and quality >= 30, map and pose are left unchanged and status is 'already_loaded'; unload_map followed by load_map forces a full reload. Otherwise returns status: 'loaded' (relocalization succeeded and quality >= 30), 'loaded_poor' (quality < 30), or 'localizing' (relocalization did not finish with success), along with quality, pose, and relocalization outcome."},
                     "unload_map": {"params": [], "description": "Unload current map from chassis, clear map and all artifacts. Sets active map to idle."},
                     "navigate_to_tag": {"params": ["tag_name", "speed", "mode", "fail_retry_count", "acceptable_precision", "strategy", "ignore_dynamic_obstacles", "precise"], "description": "Navigate to a tagged place. System waits for arrival and notifies upon completion."},
                     "navigate_to_pose": {"params": ["x", "y", "yaw", "speed", "mode", "fail_retry_count", "acceptable_precision", "strategy", "ignore_dynamic_obstacles", "precise"], "description": "Navigate to coordinates. System waits for arrival and notifies upon completion."},
@@ -397,6 +422,15 @@ class ControlledSpatialPlugin:
         self._poll_running = True
         self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True)
         self._poll_thread.start()
+        name = self._db.get_state("active_map")
+        info = self._db.get_map(name) if name else None
+        epoch = self._map_epoch
+        threading.Thread(
+            target=self._restore_active_map,
+            args=(name, info, epoch),
+            daemon=True,
+            name="controlled_spatial_restore",
+        ).start()
         print("[ControlledSpatial] poll thread started")
 
     def stop(self) -> None:
@@ -429,7 +463,7 @@ class ControlledSpatialPlugin:
                 # API ActionState.result: 0=Success, -1=Failed, -2=Aborted
                 # action_state=-1 means no active action on chassis (not an error)
                 nav_status = self._slamtec.get_nav_status()
-                if isinstance(nav_status, dict) and not nav_status.get("error"):
+                if self._nav_active and isinstance(nav_status, dict) and not nav_status.get("error"):
                     action_state = nav_status.get("action_state")
                     result_code = nav_status.get("result")
                     if action_state is not None:
@@ -438,10 +472,9 @@ class ControlledSpatialPlugin:
                         result_code = int(result_code)
 
                     # Debug: log action state when nav is active
-                    if self._nav_active:
-                        print(f"[ControlledSpatial] poll: action_state={action_state}, result={result_code}, "
-                              f"stage={nav_status.get('stage')}, action_id={nav_status.get('action_id')}, "
-                              f"action_name={nav_status.get('action_name')}, lost_count={self._nav_lost_count}")
+                    print(f"[ControlledSpatial] poll: action_state={action_state}, result={result_code}, "
+                          f"stage={nav_status.get('stage')}, action_id={nav_status.get('action_id')}, "
+                          f"action_name={nav_status.get('action_name')}, lost_count={self._nav_lost_count}")
 
                     if action_state == 4 and result_code == 0:
                         # Done + Success → arrived
@@ -528,21 +561,10 @@ class ControlledSpatialPlugin:
                         # between polls. Query the specific action by ID to get
                         # the final result (API keeps last 20 actions for query).
                         if self._nav_active and self._nav_action_id is not None:
-                            final_status = self._slamtec.get_action_status(str(self._nav_action_id))
-                            print(f"[ControlledSpatial] action_state=-1, querying action_id={self._nav_action_id}: {final_status}")
-                            if isinstance(final_status, dict) and not final_status.get("error"):
-                                # Unwrap nested state like get_nav_status does
-                                fs = final_status.pop("state", None) if isinstance(final_status.get("state"), dict) else None
-                                if isinstance(fs, dict):
-                                    final_action_state = fs.get("status")
-                                    final_result = fs.get("result")
-                                else:
-                                    final_action_state = final_status.get("action_state")
-                                    final_result = final_status.get("result")
-                                if final_action_state is not None:
-                                    final_action_state = int(final_action_state)
-                                if final_result is not None:
-                                    final_result = int(final_result)
+                            final = self._action_outcome(self._nav_action_id)
+                            print(f"[ControlledSpatial] action_state=-1, querying action_id={self._nav_action_id}: {final}")
+                            if final is not None:
+                                final_action_state, final_result, final_reason = final
 
                                 if final_action_state == 4 and final_result == 0:
                                     # Done + Success → arrived
@@ -562,7 +584,7 @@ class ControlledSpatialPlugin:
                                 elif final_action_state == 4 and final_result in (-1, -2):
                                     # Done + Failed/Aborted
                                     label = "failed" if final_result == -1 else "aborted"
-                                    reason = fs.get("reason", "") if isinstance(fs, dict) else ""
+                                    reason = final_reason
                                     self._nav_error = f"action {label}: result={final_result}" + (f", reason={reason}" if reason else "")
                                     self._nav_arrived.set()
                                     self._nav_active = False
@@ -621,41 +643,145 @@ class ControlledSpatialPlugin:
         with self._lock:
             return dict(self._current_pose) if self._current_pose else None
 
-    def _get_localization_quality(self) -> int:
-        """Get current localization quality from chassis (0-100)."""
+    def _get_localization_quality(self) -> int | None:
+        """Get current localization quality from chassis (0-100), or None if it cannot be read."""
         quality = self._slamtec.get_localization_quality()
         # API returns raw integer (IntegerResponse), but _get() wraps non-dict as {"raw": value}
         if isinstance(quality, dict):
             if "error" in quality:
-                return 0
+                return None
             q = quality.get("raw", quality)
         else:
             q = quality
         try:
             q = int(q)
         except (TypeError, ValueError):
-            q = 0
+            return None
         return q
 
-    def _wait_for_localization(self, timeout: float = 10.0) -> bool:
-        """Wait until SLAM reports localization with sufficient quality (>= 30).
+    def _set_active_map(self, name: str | None) -> None:
+        """Record which map the chassis holds, in memory and in the shared state table."""
+        with self._lock:
+            self._active_map = name
+            self._map_epoch += 1
+        self._db.set_state("active_map", name)
 
-        Returns True if quality >= 30, False if timeout.
-        Quality < 30 means the robot likely isn't at the expected position on the map.
+    def _action_outcome(self, action_id) -> tuple | None:
+        """(status, result, reason) of a chassis action, or None if the query fails.
+
+        status: 0=NewBorn 1=Working 3=Paused 4=Done; result: 0=Success -1=Failed -2=Aborted.
         """
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self._map_status == "localized":
-                q = self._get_localization_quality()
-                if q >= 30:
-                    print(f"[ControlledSpatial] localization quality={q} ✓")
-                    return True
-                print(f"[ControlledSpatial] localization quality={q}, waiting...")
-            time.sleep(1.0)
-        # Final check
-        q = self._get_localization_quality()
-        print(f"[ControlledSpatial] localization quality final={q}")
-        return q >= 30
+        info = self._slamtec.get_action_status(str(action_id))
+        if not isinstance(info, dict) or info.get("error"):
+            return None
+        state = info.get("state")
+        if isinstance(state, dict):
+            status, result, reason = state.get("status"), state.get("result"), state.get("reason", "")
+        else:
+            status, result, reason = info.get("action_state"), info.get("result"), ""
+        return (
+            int(status) if status is not None else None,
+            int(result) if result is not None else None,
+            reason,
+        )
+
+    def _relocalize(self) -> dict:
+        """Run RecoverLocalizationAction (NoMove) until done or timeout.
+
+        Cancels the action only if it is still the chassis current action on timeout.
+        """
+        start = time.monotonic()
+        res = self._slamtec.recover_localization()
+        if res.get("error"):
+            return {"outcome": "error", "elapsed_s": round(time.monotonic() - start, 1), "reason": res.get("error")}
+        action_id = res.get("action_id") or res.get("id")
+        if action_id is None:
+            return {"outcome": "error", "elapsed_s": round(time.monotonic() - start, 1), "reason": "no action_id"}
+        final = None
+        while time.monotonic() - start < _RELOCALIZE_TIMEOUT_S:
+            final = self._action_outcome(action_id)
+            if final is not None and final[0] == 4:
+                break
+            time.sleep(0.5)
+        else:
+            final = self._action_outcome(action_id)
+        elapsed_s = round(time.monotonic() - start, 1)
+        if final is not None and final[0] == 4:
+            out = {"outcome": _ACTION_RESULTS.get(final[1], f"result={final[1]}"), "elapsed_s": elapsed_s}
+            if final[2]:
+                out["reason"] = final[2]
+            return out
+        current = self._slamtec.get_nav_status()
+        if isinstance(current, dict) and str(current.get("action_id")) == str(action_id):
+            self._slamtec.cancel_current_action()
+        return {"outcome": "timeout", "elapsed_s": elapsed_s}
+
+    def _restore_active_map(self, name: str | None, info: dict | None, epoch: int) -> None:
+        """Restore persisted active_map in memory after restart if chassis holds the same grid."""
+        try:
+            reason = self._chassis_map_mismatch(name, info)
+        except Exception as exc:  # noqa: BLE001 — restore is best-effort; the reason is logged
+            reason = f"check failed: {exc}"
+        if reason is None:
+            with self._lock:
+                if self._map_epoch == epoch:
+                    self._active_map = name
+                else:
+                    reason = "a map operation ran during the check"
+        print(f"[ControlledSpatial] restore active_map={name!r}: {reason or 'restored'}")
+
+    def _chassis_mapping_block(self) -> str | None:
+        """Reason load_map must not touch the chassis, or None when no mapping session is active.
+
+        A chassis that is still mapping (e.g. after a driver restart, where _is_mapping is False)
+        or whose mapping status cannot be read must not be cleared and re-uploaded.
+        """
+        try:
+            mapping = self._slamtec.get_mapping_status()
+        except Exception as exc:  # noqa: BLE001 — report the failure instead of raising into dispatch
+            return f"chassis mapping status check failed: {exc}"
+        if not isinstance(mapping, dict):
+            return f"chassis mapping status unreadable: {mapping!r}"
+        if mapping.get("error"):
+            return f"chassis mapping status unavailable: {mapping}"
+        if mapping.get("raw") is not False:
+            return f"chassis mapping status: {mapping}"
+        return None
+
+    def _chassis_map_mismatch(self, name: str | None, info: dict | None) -> str | None:
+        """Why the chassis does not hold map `name`, or None when it does.
+
+        Never raises: every failure is returned as a reason string so callers can report it.
+        """
+        if not name:
+            return "no persisted active map"
+        path = info.get("pcd_path") if isinstance(info, dict) else None
+        if not path:
+            return "map file missing"
+        try:
+            if not os.path.isfile(path):
+                return "map file missing"
+        except OSError as exc:
+            return f"map file unreadable: {exc}"
+        block = self._chassis_mapping_block()
+        if block is not None:
+            return block
+        try:
+            data, err = self._slamtec.get_current_map()
+        except Exception as exc:  # noqa: BLE001
+            return f"chassis map unavailable: {exc}"
+        if err or not data:
+            return f"chassis map unavailable: {err}"
+        try:
+            with open(path, "rb") as f:
+                saved = f.read()
+        except OSError as exc:
+            return f"map file unreadable: {exc}"
+        try:
+            same = decode_stcm(data) == decode_stcm(saved)
+        except ValueError as exc:
+            return f"undecodable map: {exc}"
+        return None if same else "chassis map differs from the saved file"
 
     def _clear_chassis_artifacts(self):
         """Clear all artifact data (walls, tracks, areas, POIs) from chassis.
@@ -766,7 +892,7 @@ class ControlledSpatialPlugin:
                 return {"error": f"Start mapping failed: {result.get('error')}", "api_result": result}
 
             map_path = f"{self._pcd_dir}/controlled_{map_name}.stcm"
-            self._active_map = map_name
+            self._set_active_map(map_name)
             self._is_mapping = True
             self._map_status = "mapping"
             self._db.add_map(map_name, map_path)
@@ -787,7 +913,7 @@ class ControlledSpatialPlugin:
             map_data, dl_error = self._slamtec.get_current_map()
             if dl_error or not map_data:
                 self._is_mapping = False
-                self._active_map = None
+                self._set_active_map(None)
                 self._map_status = "idle"
                 return {
                     "status": "stopped_no_save",
@@ -800,7 +926,7 @@ class ControlledSpatialPlugin:
                     f.write(map_data)
             except OSError as e:
                 self._is_mapping = False
-                self._active_map = None
+                self._set_active_map(None)
                 self._map_status = "idle"
                 return {
                     "status": "stopped_no_save",
@@ -812,7 +938,7 @@ class ControlledSpatialPlugin:
             self._db.add_map(map_name, map_path)
 
             self._is_mapping = False
-            self._active_map = None
+            self._set_active_map(None)
             self._map_status = "idle"
             return {"status": "stopped", "map_name": map_name, "map_path": map_path, "size_bytes": len(map_data)}
 
@@ -881,9 +1007,18 @@ class ControlledSpatialPlugin:
             map_name = args.get("map_name", "")
             if not map_name:
                 return {"error": "map_name is required"}
-            if self._active_map == map_name:
-                return {"error": f"Cannot delete active map '{map_name}'. Unload it first with unload_map."}
+            if not self._db.get_map(map_name):
+                return {"error": f"Map '{map_name}' not found"}
+            persisted = self._db.get_state("active_map")
+            with self._lock:
+                if self._active_map == map_name:
+                    return {"error": f"Cannot delete active map '{map_name}'. Unload it first with unload_map."}
+                if persisted == map_name:
+                    # Bump epoch under the lock so an in-flight restore yields instead of restoring a deleted map.
+                    self._map_epoch += 1
             if self._db.delete_map(map_name):
+                if persisted == map_name:
+                    self._db.set_state("active_map", None)
                 return {"status": "deleted", "map_name": map_name}
             return {"error": f"Map '{map_name}' not found"}
 
@@ -893,16 +1028,51 @@ class ControlledSpatialPlugin:
                 return {"error": "map_name is required"}
             if self._is_mapping:
                 return {"error": "Cannot load map while mapping is active. Stop mapping first."}
+            map_info = self._db.get_map(map_name)
+            if not map_info:
+                return {"error": f"Map '{map_name}' not found"}
+            map_path = map_info["pcd_path"]
+
+            # Read the local file before touching the chassis.
+            if not os.path.isfile(map_path):
+                return {"error": f"Map file not found: {map_path}. The map data was not saved locally."}
+            try:
+                with open(map_path, "rb") as f:
+                    map_data = f.read()
+            except OSError as e:
+                return {"error": f"Failed to read map file: {e}"}
+
+            # Never clear a chassis that is still mapping: the mapping session would be lost.
+            block = self._chassis_mapping_block()
+            if block is not None:
+                return {"error": f"Cannot load map: {block}"}
+
+            # Re-uploading a map the chassis already holds would reset its pose to the origin.
+            q = self._get_localization_quality()
+            if q is None:
+                return {"error": "Localization quality unavailable; map not loaded"}
+            if q < _MIN_LOCALIZATION_QUALITY:
+                reason = f"quality {q} < {_MIN_LOCALIZATION_QUALITY}"
+            else:
+                reason = self._chassis_map_mismatch(map_name, map_info)
+            if reason is None:
+                self._set_active_map(map_name)
+                return {
+                    "status": "already_loaded",
+                    "map_name": map_name,
+                    "map_path": map_path,
+                    "quality": q,
+                    "pose": self._get_pose(),
+                    "relocalization": "skipped",
+                }
+            print(f"[ControlledSpatial] load_map {map_name!r}: full reload ({reason})")
+
             # Cancel any running navigation before loading a new map
             if self._nav_active:
                 self._slamtec.cancel_current_action()
                 self._nav_active = False
                 self._nav_action_id = None
                 self._nav_arrived.clear()
-            map_info = self._db.get_map(map_name)
-            if not map_info:
-                return {"error": f"Map '{map_name}' not found"}
-            map_path = map_info["pcd_path"]
 
             # 1. Clear existing map on chassis (required before upload to avoid 403 Forbidden)
             clear_result = self._slamtec.clear_map()
@@ -912,57 +1082,38 @@ class ControlledSpatialPlugin:
 
             # 1.5 Clear all artifact data from previous map to avoid cross-map contamination
             self._clear_chassis_artifacts()
+            self._set_active_map(None)
 
             # 2. Upload saved map file to chassis
-            if not os.path.isfile(map_path):
-                return {"error": f"Map file not found: {map_path}. The map data was not saved locally."}
-
-            try:
-                with open(map_path, "rb") as f:
-                    map_data = f.read()
-            except OSError as e:
-                return {"error": f"Failed to read map file: {e}"}
-
             upload_result = self._slamtec.upload_map(map_data)
             if upload_result.get("error"):
                 return {"error": f"Map upload failed: {upload_result.get('error')}", "api_result": upload_result}
+            self._set_active_map(map_name)
 
             # 3. Set initial pose at origin
             result = self._slamtec.set_pose_init(0, 0, 0)
             if result.get("error"):
                 return {"error": f"InitPose failed: {result.get('error')}", "api_result": result}
 
-            # 4. Recover localization
-            result = self._slamtec.recover_localization()
-            if result.get("error"):
-                # Non-fatal: some chassis don't require this
-                print(f"[ControlledSpatial] recover_localization warning: {result.get('error')}")
-            else:
-                # Cancel the RecoverLocalizationAction after a short delay — we only need
-                # it to trigger relocalization, not to wait for it to complete.
-                # If left running, it will be the "current action" and block
-                # subsequent navigation actions.
-                time.sleep(1.0)
-                self._slamtec.cancel_current_action()
-
-            self._active_map = map_name
+            # 4. Run relocalization until done or timeout
             self._map_status = "localizing"
-
-            # Wait for localization to converge (up to 10s)
-            if not self._wait_for_localization(timeout=10.0):
-                q = self._get_localization_quality()
-                if q >= 30:
-                    self._map_status = "localized"
-                    return {"status": "loaded", "map_name": map_name, "map_path": map_path}
-                if q < 30:
-                    return {
-                        "status": "loaded_poor",
-                        "map_name": map_name,
-                        "map_path": map_path,
-                        "error": f"Localization quality too low ({q}/100). Robot may not be at the map origin, or the map may be outdated. Try: 1) move robot to map origin and reload, 2) rebuild the map.",
-                    }
-            self._map_status = "localized"
-            return {"status": "loaded", "map_name": map_name, "map_path": map_path}
+            relocalization = self._relocalize()
+            q = self._get_localization_quality()
+            if q is None or q < _MIN_LOCALIZATION_QUALITY:
+                status = "loaded_poor"
+            elif relocalization.get("outcome") == "succeeded":
+                status = "loaded"
+                self._map_status = "localized"
+            else:
+                status = "localizing"
+            return {
+                "status": status,
+                "map_name": map_name,
+                "map_path": map_path,
+                "quality": q,
+                "pose": self._get_pose(),
+                "relocalization": relocalization.get("outcome"),
+            }
 
         # ── Navigation ─────────────────────────────────────────────────────
 
@@ -972,7 +1123,7 @@ class ControlledSpatialPlugin:
                 return {"error": "tag_name is required"}
             active_map = self._active_map
             if not active_map:
-                return {"error": "No active map. Load a map first."}
+                return {"error": "No active map"}
             poi = self._db.find_poi(tag_name, active_map)
             if not poi:
                 available = [p["name"] for p in self._db.list_pois(active_map)]
@@ -980,8 +1131,9 @@ class ControlledSpatialPlugin:
 
             # Check localization quality before navigating
             q = self._get_localization_quality()
-            if q < 30:
-                return {"error": f"Localization quality too low ({q}/100). Cannot navigate reliably. Try load_map again or rebuild the map."}
+            if q is None or q < _MIN_LOCALIZATION_QUALITY:
+                return {"error": "Localization quality below navigation threshold",
+                        "quality": q, "threshold": _MIN_LOCALIZATION_QUALITY}
             if q < 50:
                 print(f"[ControlledSpatial] WARNING: localization quality={q} is marginal, navigation may fail")
             yaw = poi.get("yaw", 0)
@@ -1032,23 +1184,18 @@ class ControlledSpatialPlugin:
 
             # If the action already disappeared from :current, query by ID to get the final result
             if isinstance(verify, dict) and verify.get("action_state") == -1:
-                final = self._slamtec.get_action_status(str(self._nav_action_id))
+                final = self._action_outcome(self._nav_action_id)
                 print(f"[ControlledSpatial] action {self._nav_action_id} already ended, query result: {final}")
-                if isinstance(final, dict) and not final.get("error"):
-                    fs = final.get("state") if isinstance(final.get("state"), dict) else None
-                    if isinstance(fs, dict):
-                        final_status = int(fs.get("status", -1))
-                        final_result = int(fs.get("result", 0))
-                        reason = fs.get("reason", "")
-                        if final_status == 4:
-                            if final_result == 0:
-                                self._nav_arrived.set()
-                                self._nav_active = False
-                                return {"status": "arrived", "pose": self._get_pose()}
-                            else:
-                                label = "failed" if final_result == -1 else "aborted"
-                                self._nav_active = False
-                                return {"status": "error", "error": f"Action {label}: result={final_result}, reason={reason}"}
+                if final is not None and final[0] == 4:
+                    final_result = final[1] if final[1] is not None else 0
+                    reason = final[2]
+                    if final_result == 0:
+                        self._nav_arrived.set()
+                        self._nav_active = False
+                        return {"status": "arrived", "pose": self._get_pose()}
+                    label = "failed" if final_result == -1 else "aborted"
+                    self._nav_active = False
+                    return {"status": "error", "error": f"Action {label}: result={final_result}, reason={reason}"}
 
             return {
                 "status": "navigating",
@@ -1064,8 +1211,9 @@ class ControlledSpatialPlugin:
 
             # Check localization quality before navigating
             q = self._get_localization_quality()
-            if q < 30:
-                return {"error": f"Localization quality too low ({q}/100). Cannot navigate reliably. Try load_map again or rebuild the map."}
+            if q is None or q < _MIN_LOCALIZATION_QUALITY:
+                return {"error": "Localization quality below navigation threshold",
+                        "quality": q, "threshold": _MIN_LOCALIZATION_QUALITY}
             if q < 50:
                 print(f"[ControlledSpatial] WARNING: localization quality={q} is marginal, navigation may fail")
             speed = max(0.1, min(1.0, float(args.get("speed", 0.5))))
@@ -1111,23 +1259,18 @@ class ControlledSpatialPlugin:
 
             # If the action already disappeared from :current, query by ID to get the final result
             if isinstance(verify, dict) and verify.get("action_state") == -1:
-                final = self._slamtec.get_action_status(str(self._nav_action_id))
+                final = self._action_outcome(self._nav_action_id)
                 print(f"[ControlledSpatial] action {self._nav_action_id} already ended, query result: {final}")
-                if isinstance(final, dict) and not final.get("error"):
-                    fs = final.get("state") if isinstance(final.get("state"), dict) else None
-                    if isinstance(fs, dict):
-                        final_status = int(fs.get("status", -1))
-                        final_result = int(fs.get("result", 0))
-                        reason = fs.get("reason", "")
-                        if final_status == 4:
-                            if final_result == 0:
-                                self._nav_arrived.set()
-                                self._nav_active = False
-                                return {"status": "arrived", "pose": self._get_pose()}
-                            else:
-                                label = "failed" if final_result == -1 else "aborted"
-                                self._nav_active = False
-                                return {"status": "error", "error": f"Action {label}: result={final_result}, reason={reason}"}
+                if final is not None and final[0] == 4:
+                    final_result = final[1] if final[1] is not None else 0
+                    reason = final[2]
+                    if final_result == 0:
+                        self._nav_arrived.set()
+                        self._nav_active = False
+                        return {"status": "arrived", "pose": self._get_pose()}
+                    label = "failed" if final_result == -1 else "aborted"
+                    self._nav_active = False
+                    return {"status": "error", "error": f"Action {label}: result={final_result}, reason={reason}"}
 
             return {
                 "status": "navigating",
@@ -1150,7 +1293,7 @@ class ControlledSpatialPlugin:
             self._slamtec.clear_map()
             self._clear_chassis_artifacts()
             unloaded = self._active_map
-            self._active_map = None
+            self._set_active_map(None)
             self._map_status = "idle"
             return {"status": "unloaded", "map_name": unloaded}
 
