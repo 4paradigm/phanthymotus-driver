@@ -28,7 +28,6 @@ from common import camera_info as common_camera_info
 from common.control import parse_descriptor
 from common.odom import axis as odom_axis, parse_interface
 from camera import CameraPlugin, DEPTH_TARGET_H, DEPTH_TARGET_W, encode_depth_to_zlib_640x480
-import ext_devices
 import host_services
 from joints_spec import (
     FIXED_POSE_TARGET_BY_MOTOR_ID,
@@ -1541,159 +1540,7 @@ def test_camera_rgb_ingest_and_camera_info():
         cam.stop()
 
 
-# ── 6b. External Peripherals (`ext_camera` & `ext_mic` Config + Detect) ──────
-
-def test_ext_camera_config_mode_detect_and_start_merge(monkeypatch):
-    fake_cams_initial = []
-    fake_cams_hotplug = [
-        {
-            "path": "/dev/video8",
-            "name": "Logitech Brio",
-            "formats": ["MJPG", "YUYV"],
-            "resolutions": ["640x480", "1280x720", "1920x1080"],
-            "is_gmsl": False,
-        }
-    ]
-    state = {"cams": fake_cams_initial}
-    monkeypatch.setattr(
-        ext_devices,
-        "enumerate_ext_cameras",
-        lambda include_gmsl=False: list(state["cams"]) + (
-            [{"path": "/dev/video0", "name": "vi-output [GMSL/VI]", "formats": [], "resolutions": [], "is_gmsl": True}]
-            if include_gmsl else []
-        ),
-    )
-
-    plugin = ext_devices.ExtCameraPlugin({}, "omni_test", ros2=None)
-    tool = plugin.get_tool()
-    # Pure sensor card: inputSchema must NOT list detect/actions (otherwise Canvas shows Execute)
-    assert tool["inputSchema"] == {"type": "object", "properties": {}}
-    props = tool["configSchema"]["properties"]
-    assert props["device_path"]["x-options-action"] == "detect"
-    assert {"device_path", "device_name", "resolution", "pixel_format", "fps", "include_gmsl"} <= set(props)
-
-    # Hot-plug USB camera and click detect
-    state["cams"] = fake_cams_hotplug
-    det = plugin.dispatch("detect", {"instance_id": "cam-1"})
-    assert det["options"]["device_path"] == [{"const": "/dev/video8", "title": "Logitech Brio (/dev/video8)"}]
-    assert {"const": "1920x1080", "title": "1920x1080"} in det["options"]["resolution"]
-    assert {"const": "MJPG", "title": "MJPG"} in det["options"]["pixel_format"]
-    assert "device_path" in det["help"]
-
-    # Save instance config -> start merges it cleanly (stub _capture_loop to simulate successful open)
-    started_inst: list[dict] = []
-    def _ok_cam_loop(inst):
-        inst["opened"] = True
-        inst["ready"].set()
-        started_inst.append(dict(inst))
-    monkeypatch.setattr(plugin, "_capture_loop", _ok_cam_loop)
-    cfg_r = plugin.dispatch("config", {
-        "instance_id": "cam-1",
-        "device_path": "/dev/video8",
-        "resolution": "1920x1080",
-        "pixel_format": "MJPG",
-        "fps": 20,
-    })
-    assert cfg_r["ok"] is True and cfg_r["adapter_ok"] is True
-
-    start_r = plugin.dispatch("start", {"instance_id": "cam-1"})
-    assert start_r["state"] == "running"
-    assert start_r["device_path"] == "/dev/video8"
-    assert start_r["resolution"] == "1920x1080"
-    assert start_r["pixel_format"] == "MJPG"
-    assert start_r["fps"] == 20.0
-    assert _wait_for(lambda: len(started_inst) == 1, timeout=1.0)
-    assert started_inst[0]["width"] == 1920 and started_inst[0]["height"] == 1080
-    plugin.dispatch("stop", {"instance_id": "cam-1"})
-
-    # Failed device open MUST return idle + error and leave no ghost running instance
-    def _fail_cam_loop(inst):
-        inst["error"] = "Failed to open /dev/video8"
-        inst["ready"].set()
-    monkeypatch.setattr(plugin, "_capture_loop", _fail_cam_loop)
-    fail_r = plugin.dispatch("start", {"instance_id": "cam-bad", "device_path": "/dev/video8"})
-    assert fail_r["state"] == "idle" and "Failed to open" in fail_r["error"]
-    assert plugin.dispatch("info", {"instance_id": "cam-bad"})["state"] == "idle"
-
-    # Enabling include_gmsl in config exposes GMSL nodes during detect
-    plugin.dispatch("config", {"instance_id": "cam-1", "include_gmsl": True})
-    det_gmsl = plugin.dispatch("detect", {"instance_id": "cam-1"})
-    assert any(opt["const"] == "/dev/video0" for opt in det_gmsl["options"]["device_path"])
-
-
-def test_ext_mic_config_mode_detect_and_hub_warning(monkeypatch):
-    hub_only = [{
-        "index": 0, "device_num": 0, "alsa_id": "plughw:0,0",
-        "name": "USB2 Controller Hub", "warning": "hub_digital_interface",
-    }]
-    with_real_mic = hub_only + [{
-        "index": 1, "device_num": 0, "alsa_id": "plughw:1,0",
-        "name": "AIUI-USB-MC",
-    }]
-    state = {"mics": hub_only}
-    monkeypatch.setattr(ext_devices, "enumerate_ext_mics", lambda: list(state["mics"]))
-
-    plugin = ext_devices.ExtMicPlugin({}, "omni_test", ros2=None)
-    tool = plugin.get_tool()
-    # Pure sensor card: inputSchema must NOT list detect/actions (otherwise Canvas shows Execute)
-    assert tool["inputSchema"] == {"type": "object", "properties": {}}
-    assert tool["configSchema"]["properties"]["device"]["x-options-action"] == "detect"
-
-    det_hub = plugin.dispatch("detect", {"instance_id": "mic-1"})
-    assert "Hub" in det_hub["help"]["device"]
-    assert "静音" in det_hub["options"]["device"][0]["title"]
-
-    # Plug in real USB mic -> detect refreshes and auto-select prefers non-warning mic
-    state["mics"] = with_real_mic
-    det_real = plugin.dispatch("detect", {"instance_id": "mic-1"})
-    assert len(det_real["options"]["device"]) == 2
-
-    captured: list[dict] = []
-    def _ok_mic_loop(inst):
-        inst["opened"] = True
-        inst["ready"].set()
-        captured.append(dict(inst))
-    monkeypatch.setattr(plugin, "_capture_loop", _ok_mic_loop)
-    start_auto = plugin.dispatch("start", {"instance_id": "mic-auto"})
-    assert start_auto["state"] == "running"
-    assert start_auto["device"] == "plughw:1,0"
-    plugin.dispatch("stop", {"instance_id": "mic-auto"})
-
-    # Explicit config selection overrides auto-pick
-    plugin.dispatch("config", {"instance_id": "mic-1", "device": "plughw:0,0", "device_name": "HubAudio"})
-    start_cfg = plugin.dispatch("start", {"instance_id": "mic-1"})
-    assert start_cfg["device"] == "plughw:0,0"
-    assert start_cfg["device_name"] == "HubAudio"
-    plugin.dispatch("stop", {"instance_id": "mic-1"})
-
-    # Failed audio open MUST return idle + error and leave no ghost running instance
-    def _fail_mic_loop(inst):
-        inst["error"] = "arecord: no such device"
-        inst["ready"].set()
-    monkeypatch.setattr(plugin, "_capture_loop", _fail_mic_loop)
-    fail_mic = plugin.dispatch("start", {"instance_id": "mic-bad", "device": "plughw:9,0"})
-    assert fail_mic["state"] == "idle" and "no such device" in fail_mic["error"]
-    assert plugin.dispatch("info", {"instance_id": "mic-bad"})["state"] == "idle"
-
-    # Mid-stream unplug (thread exits with error after opening) -> info MUST report error, NEVER running
-    unplug_ev = threading.Event()
-    def _unplug_mic_loop(inst):
-        inst["opened"] = True
-        inst["ready"].set()
-        unplug_ev.wait(timeout=1.0)
-        inst["error"] = "Audio stream ended unexpectedly on plughw:1,0"
-    monkeypatch.setattr(plugin, "_capture_loop", _unplug_mic_loop)
-    ok_r = plugin.dispatch("start", {"instance_id": "mic-drop", "device": "plughw:1,0"})
-    assert ok_r["state"] == "running"
-    unplug_ev.set()
-    assert _wait_for(lambda: plugin.dispatch("info", {"instance_id": "mic-drop"})["state"] == "error", timeout=1.0)
-    drop_info = plugin.dispatch("info", {"instance_id": "mic-drop"})
-    assert "mic-drop" not in drop_info["active_instances"]
-    assert "ended unexpectedly" in drop_info["error"]
-    plugin.dispatch("stop", {"instance_id": "mic-drop"})
-
-
-# ── 6d. One-Click Host Service Bootstrap (`host_services.py`) ───────────────
+# ── 6b. One-Click Host Service Bootstrap (`host_services.py`) ───────────────
 
 def test_host_services_bootstrap_is_idempotent_and_respects_live_telemetry(tmp_path, monkeypatch):
     fake_sock = tmp_path / "system_bus_socket"
@@ -2063,8 +1910,8 @@ def test_driver_yaml_cards_match_bundle_tools_and_lifecycle():
     tool_map = {t["name"]: t["type"] for t in tools}
     yaml_map = {c["name"]: c["type"] for c in driver_meta["cards"]}
     assert tool_map == yaml_map
-    assert len(tool_map) == 15
-    assert {"light", "speaker", "smart_motion", "camera_rgb", "camera_depth"}.isdisjoint(tool_map)
+    assert len(tool_map) == 13
+    assert {"light", "speaker", "smart_motion", "camera_rgb", "camera_depth", "ext_mic", "ext_camera"}.isdisjoint(tool_map)
 
     # Every sensor card must keep inputSchema.properties empty so Canvas never renders an Execute action
     for t in tools:
@@ -2097,7 +1944,7 @@ def test_driver_yaml_cards_match_bundle_tools_and_lifecycle():
     cfg_opt["plugins"]["speaker"]["enabled"] = True
     bundle_opt = omni_main.OmniDeviceBundle(cfg_opt, "omni_test", ros2=None, hub=hub, motion_backend=backend)
     opt_tools = {t["name"]: t for t in bundle_opt.get_all_tools()}
-    assert len(opt_tools) == 18
+    assert len(opt_tools) == 16
     assert {"camera_rgb", "camera_depth", "speaker"} <= set(opt_tools)
     assert opt_tools["camera_rgb"]["inputSchema"]["properties"] == {}
     assert opt_tools["camera_depth"]["inputSchema"]["properties"] == {}
@@ -2133,8 +1980,8 @@ def test_mcp_http_server_initialize_list_call_and_upload(tmp_path, monkeypatch):
 
         listed = rpc("tools/list")
         names = {tool["name"] for tool in listed["result"]["tools"]}
-        assert {"model", "joints", "loco", "switch_mode", "loco_servo", "ext_mic", "ext_camera"} <= names
-        assert {"light", "speaker", "smart_motion", "camera_rgb", "camera_depth"}.isdisjoint(names)
+        assert {"model", "joints", "loco", "switch_mode", "loco_servo", "lidar_cloud"} <= names
+        assert {"light", "speaker", "smart_motion", "camera_rgb", "camera_depth", "ext_mic", "ext_camera"}.isdisjoint(names)
 
         call = rpc("tools/call", {"name": "switch_mode", "arguments": {"mode": "get_current_mode"}})
         payload = json.loads(call["result"]["content"][0]["text"])

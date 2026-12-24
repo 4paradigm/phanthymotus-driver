@@ -37,15 +37,15 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 WORKDIR /work
 
-# Runtime-only OS utilities (aplay/arecord, v4l2-ctl, dbus-send, OpenCV glib dep).
+# Runtime-only OS utilities (aplay for optional speaker, dbus-send, OpenCV glib dep for optional camera).
 # pip3, pyyaml, and numpy are already provided by ros-base.
 RUN (apt-get -o Acquire::AllowInsecureRepositories=true update && \
      apt-get install -y --no-install-recommends --allow-unauthenticated \
-         alsa-utils v4l-utils dbus libglib2.0-0) || \
+         alsa-utils dbus libglib2.0-0) || \
     (sed -i 's|mirrors\.tencentyun\.com|mirrors.cloud.tencent.com|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null || true; \
      apt-get -o Acquire::AllowInsecureRepositories=true update && \
      apt-get install -y --no-install-recommends --allow-unauthenticated \
-         alsa-utils v4l-utils dbus libglib2.0-0) && \
+         alsa-utils dbus libglib2.0-0) && \
     rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /work/requirements.txt

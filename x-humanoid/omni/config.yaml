@@ -158,10 +158,3 @@ plugins:
     depth_hz: 15.0
     jpeg_quality: 80
     stale_timeout_s: 3.0
-
-  ext_mic:
-    enabled: true
-
-  ext_camera:
-    enabled: true
-    jpeg_quality: 80

@@ -8,8 +8,8 @@ x-humanoid-omni:
   # - apparmor:unconfined is required on Ubuntu 24.04 (Jetson Thor) so dbus-send
   #   can talk to the mounted host /run/dbus/system_bus_socket (docker-default
   #   AppArmor blocks system D-Bus registration otherwise).
-  # - device_cgroup_rules + read-only /dev bind allow ONLY hot-pluggable V4L2
-  #   cameras (major 81) and ALSA audio devices (major 116), same as rokae/helios.
+  # - device_cgroup_rules + read-only /dev bind allow ONLY ALSA audio devices
+  #   (major 116) for the optional USB speaker module.
   cap_drop:
     - ALL
   cap_add:
@@ -19,7 +19,6 @@ x-humanoid-omni:
     - no-new-privileges:true
     - apparmor:unconfined
   device_cgroup_rules:
-    - "c 81:* rw"
     - "c 116:* rw"
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro

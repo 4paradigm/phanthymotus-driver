@@ -183,16 +183,6 @@ class OmniDeviceBundle:
             self._plugins.append(CameraPlugin(plugins_cfg["camera"], namespace, ros2))
             print("[bundle] CameraPlugin (camera_rgb + camera_depth) loaded", flush=True)
 
-        if plugins_cfg.get("ext_mic", {}).get("enabled", True):
-            from ext_devices import ExtMicPlugin
-            self._plugins.append(ExtMicPlugin(plugins_cfg["ext_mic"], namespace, ros2))
-            print("[bundle] ExtMicPlugin loaded (multiInstance)", flush=True)
-
-        if plugins_cfg.get("ext_camera", {}).get("enabled", True):
-            from ext_devices import ExtCameraPlugin
-            self._plugins.append(ExtCameraPlugin(plugins_cfg["ext_camera"], namespace, ros2))
-            print("[bundle] ExtCameraPlugin loaded (multiInstance)", flush=True)
-
         # Static tool-name -> (plugin, tool_type) index so dispatch() is O(1)
         # without rebuilding tool schema dicts on every call.
         self._tool_index: dict[str, tuple[Any, str]] = {}
