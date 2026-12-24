@@ -23,7 +23,8 @@ from common.vendor_runtime import DualDomainROS2
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pulse_playback import PulsePlayback
-from speaker import LIVE_BLOCK_S, LIVE_PULSE_PREROLL_S, LiveQueue, Resample, SpeakerCard, Stream
+from speaker import (BLOCK_BYTES, INPUT_BYTES_PER_SECOND, LIVE_BLOCK_S,
+                     LIVE_PULSE_PREROLL_S, LiveQueue, Resample, SpeakerCard, Stream)
 
 try:
     from aimdk_msgs.msg import CommonState
@@ -293,6 +294,21 @@ class SpeakerTest(unittest.TestCase):
         stream.offer(_make_chunk(bytes(640)))
         self.assertIsNone(stream.blocks.get_nowait()[0])
         self.assertEqual(stream.blocks.get_nowait()[0], bytes(640))
+
+    def test_oversized_audio_chunk_is_split_instead_of_discarded(self):
+        with patch("speaker.Thread"):
+            stream = Stream(Mock())
+        stream.offer(_make_chunk(bytes(INPUT_BYTES_PER_SECOND + 640)))
+        self.assertEqual(stream.invalid, 0)
+        self.assertEqual(stream.received, (INPUT_BYTES_PER_SECOND + 640) // 2)
+        blocks = []
+        while True:
+            try:
+                block, _ = stream.blocks.get_nowait()
+            except queue.Empty:
+                break
+            blocks.append(block)
+        self.assertEqual([len(block) for block in blocks], [BLOCK_BYTES] * 51)
 
     def test_live_stream_ignores_mismatched_clock_domain_stamps(self):
         played = threading.Event()

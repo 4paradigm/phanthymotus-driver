@@ -232,7 +232,7 @@ class Stream:
         if len(msg.data) == 0:
             return
         size = len(msg.data)
-        if msg.format not in PCM_FORMATS or size % 2 or size > INPUT_BYTES_PER_SECOND:
+        if msg.format not in PCM_FORMATS or size % 2:
             self.invalid += 1
             return
         pcm = bytes(msg.data)
