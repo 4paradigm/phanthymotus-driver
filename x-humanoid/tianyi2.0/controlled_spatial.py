@@ -82,6 +82,10 @@ class _ControlledSpatialDB:
                 created_at REAL DEFAULT (strftime('%s','now')),
                 UNIQUE(name, map_name)
             );
+            CREATE TABLE IF NOT EXISTS map_docks (
+                map_name TEXT PRIMARY KEY,
+                data TEXT NOT NULL
+            );
         """)
         self._conn.commit()
 
@@ -110,9 +114,25 @@ class _ControlledSpatialDB:
         except OSError:
             pass
         self._conn.execute("DELETE FROM poi WHERE map_name = ?", (name,))
+        self._conn.execute("DELETE FROM map_docks WHERE map_name = ?", (name,))
         self._conn.execute("DELETE FROM maps WHERE name = ?", (name,))
         self._conn.commit()
         return True
+
+    def set_docks(self, map_name: str, data: dict):
+        self._conn.execute(
+            "INSERT OR REPLACE INTO map_docks (map_name, data) VALUES (?, ?)",
+            (map_name, json.dumps(data))
+        )
+        self._conn.commit()
+
+    def get_docks(self, map_name: str) -> dict | None:
+        row = self._conn.execute("SELECT data FROM map_docks WHERE map_name = ?", (map_name,)).fetchone()
+        return json.loads(row["data"]) if row else None
+
+    def delete_docks(self, map_name: str):
+        self._conn.execute("DELETE FROM map_docks WHERE map_name = ?", (map_name,))
+        self._conn.commit()
 
     def add_poi(self, name: str, x: float, y: float, yaw: float, map_name: str, description: str = ""):
         self._conn.execute(
@@ -358,7 +378,7 @@ class ControlledSpatialPlugin:
                     "list_tags": {"params": [], "description": "List all tags in current map with relative positions"},
                     "list_maps": {"params": [], "description": "List all saved maps"},
                     "delete_map": {"params": ["map_name", "password"], "description": "🔒 向操作者索取密码后传入 password 字段。Delete a map and its associated data."},
-                    "load_map": {"params": ["map_name"], "description": "Load a map (robot must be at map origin)"},
+                    "load_map": {"params": ["map_name"], "description": "Load a map (robot must be at map origin). Docks saved with the map are restored; see docks in the result."},
                     "unload_map": {"params": [], "description": "Unload current map from chassis, clear map and all artifacts. Sets active map to idle."},
                     "navigate_to_tag": {"params": ["tag_name", "speed", "mode", "fail_retry_count", "acceptable_precision", "strategy", "ignore_dynamic_obstacles", "precise"], "description": "Navigate to a tagged place. System waits for arrival and notifies upon completion."},
                     "navigate_to_pose": {"params": ["x", "y", "yaw", "speed", "mode", "fail_retry_count", "acceptable_precision", "strategy", "ignore_dynamic_obstacles", "precise"], "description": "Navigate to coordinates. System waits for arrival and notifies upon completion."},
@@ -657,6 +677,46 @@ class ControlledSpatialPlugin:
         print(f"[ControlledSpatial] localization quality final={q}")
         return q >= 30
 
+    def save_docks(self) -> dict:
+        """Save the chassis docks and the selected one with the active map.
+
+        The chassis keeps them only in memory, next to the map: they are gone
+        after a power cycle or a map reload.
+        """
+        map_name = self._active_map
+        if not map_name:
+            return {"saved": False, "reason": "no active map"}
+        docks = self._slamtec.get_home_docks()
+        entries = docks.get("raw")
+        if not isinstance(entries, list):
+            return {"saved": False, "reason": f"docks unreadable: {docks.get('error')}"}
+        selected = self._slamtec.get_home_pose()
+        error = str(selected.get("error") or "")
+        if error and "404" not in error:  # 404: no dock is selected
+            return {"saved": False, "reason": f"selected dock unreadable: {error}"}
+        self._db.set_docks(map_name, {"docks": entries, "selected": None if error else selected})
+        return {"saved": True, "map_name": map_name, "count": len(entries)}
+
+    def _restore_docks(self, map_name: str) -> dict:
+        """Write the docks saved with `map_name` back to the chassis."""
+        saved = self._db.get_docks(map_name)
+        if not saved or not (saved["docks"] or saved["selected"]):
+            return {"status": "none_saved"}
+        if saved["docks"]:
+            result = self._slamtec.set_home_docks(saved["docks"])
+            if result.get("error"):
+                return {"status": "error", "error": f"set docks: {result['error']}"}
+            entries = self._slamtec.get_home_docks().get("raw")
+            present = {str(d.get("id")) for d in entries} if isinstance(entries, list) else set()
+            missing = [d["id"] for d in saved["docks"] if str(d["id"]) not in present]
+            if missing:
+                return {"status": "error", "error": f"docks missing after restore: {missing}"}
+        if saved["selected"]:
+            result = self._slamtec.set_home_pose(saved["selected"])
+            if result.get("error") or result.get("raw") is False:
+                return {"status": "error", "error": f"select dock: {result.get('error') or 'rejected'}"}
+        return {"status": "restored", "count": len(saved["docks"])}
+
     def _clear_chassis_artifacts(self):
         """Clear all artifact data (walls, tracks, areas, POIs) from chassis.
         Best-effort: errors are logged but not propagated."""
@@ -770,6 +830,7 @@ class ControlledSpatialPlugin:
             self._is_mapping = True
             self._map_status = "mapping"
             self._db.add_map(map_name, map_path)
+            self._db.delete_docks(map_name)  # poses belong to the previous map's frame
             return {"status": "mapping", "map_name": map_name, "map_path": map_path}
 
         elif action == "stop_mapping":
@@ -947,22 +1008,25 @@ class ControlledSpatialPlugin:
 
             self._active_map = map_name
             self._map_status = "localizing"
+            docks = self._restore_docks(map_name)
+            print(f"[ControlledSpatial] load_map {map_name!r}: docks {docks}")
 
             # Wait for localization to converge (up to 10s)
             if not self._wait_for_localization(timeout=10.0):
                 q = self._get_localization_quality()
                 if q >= 30:
                     self._map_status = "localized"
-                    return {"status": "loaded", "map_name": map_name, "map_path": map_path}
+                    return {"status": "loaded", "map_name": map_name, "map_path": map_path, "docks": docks}
                 if q < 30:
                     return {
                         "status": "loaded_poor",
                         "map_name": map_name,
                         "map_path": map_path,
+                        "docks": docks,
                         "error": f"Localization quality too low ({q}/100). Robot may not be at the map origin, or the map may be outdated. Try: 1) move robot to map origin and reload, 2) rebuild the map.",
                     }
             self._map_status = "localized"
-            return {"status": "loaded", "map_name": map_name, "map_path": map_path}
+            return {"status": "loaded", "map_name": map_name, "map_path": map_path, "docks": docks}
 
         # ── Navigation ─────────────────────────────────────────────────────
 
