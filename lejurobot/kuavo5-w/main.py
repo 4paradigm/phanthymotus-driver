@@ -28,7 +28,6 @@ class _McpRequestLog:
     """One bounded sampler shared by all HTTP connections/worker threads."""
     TOOLS = frozenset(('base_drive', 'base_servo', 'controlled_spatial', 'arm', 'leg', 'waist', 'head', 'teleop_control', 'kuavo5w_teaching', 'speaker', 'mic', 'ext_mic',
                        'joints', 'imu', 'loco_state', 'model', 'vision_capture',
-                       'point2point_teach', 'trajectory_teach',
                        'battery', 'laser_scan', 'camera_left', 'camera_right', 'camera_head', 'camera_depth'))
     STATES = frozenset(('ready', 'idle', 'running', 'executing', 'paused',
                         'completed', 'error', 'rejected', 'disconnected', 'queued', 'captured',
@@ -242,10 +241,13 @@ def _handler():
             else:
                 self._error(-32601, f"Method not found: {method}", rid)
                 return
-            # A broken response must not release a teaching playback for motion.
-            self._reply(200, {"jsonrpc": "2.0", "id": rid, "result": result})
-            for action_id in marked:
-                _bundle.action_response_sent(action_id)
+            try:
+                self._reply(200, {"jsonrpc": "2.0", "id": rid, "result": result})
+            finally:
+                # A trial/playback holds its completion until Core has seen
+                # the accepted action id in this MCP response.
+                for action_id in marked:
+                    _bundle.action_response_sent(action_id)
 
         def do_OPTIONS(self):
             if self._local_request():

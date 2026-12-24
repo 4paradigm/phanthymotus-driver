@@ -484,10 +484,6 @@ class DriverContractTests(unittest.TestCase):
         for tool in self.bundle.get_all_tools():
             if tool['name'] in ('mic', 'ext_mic'):
                 self.assertEqual(set(tool['configSchema']['properties']), {'device_index'})
-            elif tool['name'] in ('point2point_teach', 'trajectory_teach'):
-                self.assertEqual(set(tool['configSchema']['properties']), {'dry_run'})
-                self.assertEqual(tool['inputSchema']['x-action-params']['config']['params'],
-                                 ['dry_run', 'confirm'])
             else:
                 self.assertNotIn('configSchema', tool)
                 self.assertNotIn('config', tool['inputSchema'].get('properties', {}).get('action', {}).get('enum', []))

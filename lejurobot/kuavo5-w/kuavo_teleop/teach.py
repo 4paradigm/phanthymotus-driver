@@ -338,20 +338,6 @@ def checked_playback_frames(sensors, frames):
     return checked, adjusted
 
 
-def publish_arm_target(bundle, arms):
-    """Send one validated raw joint vector while the caller holds the motion lock."""
-    bundle.sensors.validate_joint_target('arm', arms)
-    try:
-        bundle.ros1.publish(ARM_TOPIC, 'sensor_msgs/JointState', {
-            'header': {'seq': 0, 'stamp': {'secs': 0, 'nsecs': 0}, 'frame_id': ''},
-            'name': [f'joint{i}' for i in range(1, 15)],
-            'position': [math.degrees(v) for v in arms], 'velocity': [], 'effort': []})
-    except Exception:
-        bundle.state.motion_blocked = True
-        bundle.state.motion_send_uncertain = True
-        raise
-
-
 class Player:
     """Replays a recording on the robot topics under the teleop leases."""
 
@@ -457,6 +443,18 @@ class Player:
             self._leases.clear()
             raise
 
+    def _publish(self, frame):
+        self.bundle.sensors.validate_joint_target('arm', frame['arms'])
+        try:
+            self.bundle.ros1.publish(ARM_TOPIC, 'sensor_msgs/JointState', {
+                'header': {'seq': 0, 'stamp': {'secs': 0, 'nsecs': 0}, 'frame_id': ''},
+                'name': [f'joint{i}' for i in range(1, 15)],
+                'position': [math.degrees(v) for v in frame['arms']], 'velocity': [], 'effort': []})
+        except Exception:
+            self.bundle.state.motion_blocked = True
+            self.bundle.state.motion_send_uncertain = True
+            raise
+
     def _send_checked(self, arms):
         with self.bundle.tracker.lock:
             if self._stop.is_set() or not all(self.bundle.tracker.current(c, aid)
@@ -469,7 +467,7 @@ class Player:
             self._tracking = max(abs(a-b) for a,b in zip(q[4:18], arms))
             if self._tracking > MAX_TRACKING_RAD:
                 raise RuntimeError(f'playback_tracking_error:err={self._tracking:.2f}rad')
-            publish_arm_target(self.bundle, arms)
+            self._publish({'arms': arms})
             self._published += 1
 
     def _approach(self, first):

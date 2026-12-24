@@ -1179,11 +1179,6 @@ class KuavoBundle:
         capture_enabled = capture_config.get('enabled', True) if isinstance(capture_config, dict) else None
         if type(capture_enabled) is not bool:
             raise ValueError('plugins.vision_capture.enabled must be a YAML boolean')
-        teach_cards = ('point2point_teach', 'trajectory_teach')
-        for name in teach_cards:
-            settings = plugins_cfg.get(name, {})
-            if not isinstance(settings, dict) or type(settings.get('enabled', True)) is not bool:
-                raise ValueError(f'plugins.{name}.enabled must be a YAML boolean')
         self.ros1, self.namespace = ros1, namespace
         for topic, message_type in (
             ("/cmd_vel", "geometry_msgs/Twist"),
@@ -1286,16 +1281,6 @@ class KuavoBundle:
             self._enabled.add('vision_capture')
         else:
             self._enabled.discard('vision_capture')
-
-        # The feedback cache is sufficient for passive recording and rehearsal.
-        # A deployment with the arm card disabled cannot opt into playback.
-        for name in teach_cards:
-            settings = plugins_cfg.get(name, {'enabled': 'joints' in self._enabled})
-            if settings.get('enabled', True):
-                from arm_teach import ArmTeachPlugin
-                self.plugins.append(ArmTeachPlugin(name, self.sensors, settings,
-                                                   bundle=self if 'arm' in self._enabled else None))
-                self._enabled.add(name)
 
     def twist(self, topic, x=0.0, y=0.0, z=0.0, pitch=0.0, yaw=0.0):
         self.ros1.publish(topic, "geometry_msgs/Twist", {
