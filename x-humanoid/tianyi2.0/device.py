@@ -3916,12 +3916,12 @@ class ArmPlugin:
             validated = self._validate_command(poses, speed=speed)
             if isinstance(validated, dict):
                 return validated
-            self._sequence.cancel()
             poses, speed = validated
             motor_ids = self._motor_ids()
             check = self._feedback.preflight(self._pos_publisher, motor_ids)
             if check is not None:
                 return check
+            self._sequence.cancel()
             baseline_seq, baseline = self._feedback.snapshot(motor_ids)
             result = self._send_pos(poses, speed)
             if "error" in result:
@@ -3944,12 +3944,12 @@ class ArmPlugin:
                 poses, kp=kp, kd=kd)
             if isinstance(validated, dict):
                 return validated
-            self._sequence.cancel()
             poses, kp, kd = validated
             motor_ids = self._motor_ids()
             check = self._feedback.preflight(self._ctrl_publisher, motor_ids)
             if check is not None:
                 return check
+            self._sequence.cancel()
             baseline_seq, baseline = self._feedback.snapshot(motor_ids)
             result = self._send_ctrl(poses, kp, kd)
             if "error" in result:

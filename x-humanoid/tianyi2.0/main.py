@@ -657,6 +657,9 @@ class TianyiDeviceBundle:
         }
         arm_motion_action = tool_name in ("arm", "arm_gesture") and bool(action) and action not in arm_non_motion
         arm_release_action = action in arm_releases.get(tool_name, set())
+        # Acquire `_hand_command_lock` for `servo.start`/`resume` whenever either `_eef_grasp`
+        # or `_hand` exists so 26-DoF servo activation is serialized with concurrent `hand.*`
+        # commands (which also hold `_hand_command_lock` while checking `_servo_active()`).
         needs_hand_guard = (
             (tool_name == "servo" and action in ("start", "resume") and (self._eef_grasp is not None or self._hand is not None))
             or (self._eef_grasp is not None and tool_name == "arm_gesture" and arm_motion_action)

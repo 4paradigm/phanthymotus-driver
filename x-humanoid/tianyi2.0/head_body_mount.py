@@ -489,12 +489,8 @@ class HeadBodyMountSource:
             )
             # Cross-check against fresh camera IMU gravity vector when torso pitch
             # relative to gravity is known from leg/waist encoders (same guard as PR #780).
-            if (
-                imu_pitch is not None
-                and abs(stamp_ns - imu_stamp) <= 500_000_000
-                and leg is not None
-                and waist is not None
-            ):
+            imu_fresh = imu_pitch is not None and abs(stamp_ns - imu_stamp) <= 500_000_000
+            if imu_fresh and leg is not None and waist is not None:
                 # Rotate camera optical +Z (column 2 of T_torso_cam) into gravity-aligned world
                 # frame via R_y(torso_pitch) so combined torso pitch + head yaw projects accurately
                 # onto camera roll vs pitch instead of adding torso_pitch as a scalar.
@@ -517,9 +513,14 @@ class HeadBodyMountSource:
                     with self._lock:
                         self._last_torso_status, self._last_torso_reason = "unavailable", reason
                     return packet
-            packet.update(matrix=matrix, status="available", reason=None)
+                avail_reason = None
+            elif imu_fresh:
+                avail_reason = "imu cross-check skipped (missing leg/waist telemetry)"
+            else:
+                avail_reason = None
+            packet.update(matrix=matrix, status="available", reason=avail_reason)
             with self._lock:
-                self._last_torso_status, self._last_torso_reason = "available", None
+                self._last_torso_status, self._last_torso_reason = "available", avail_reason
         except Exception as exc:
             reason = str(exc)
             packet.update(status="unavailable", reason=reason)

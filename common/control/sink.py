@@ -98,11 +98,13 @@ class Verdict(str, Enum):
 # Verdicts that mean the command never reached `apply`.
 _NOT_APPLIED = (Verdict.DROPPED, Verdict.REJECTED, Verdict.ABORTED)
 
-# Opt-in socket-bridge burst-velocity window constants (for 30 Hz domain-bridge
-# transport whose arrival jitter is bounded below 1 nominal period `1 / expected_hz`
-# — observed ~14–20 ms bursts on Tianyi 2.0 `10.100.129.72`, 2026-12-23):
+# Default opt-in socket-bridge burst-velocity window constants.
+# Callers enabling `burst_velocity_window=True` may override
+# `burst_jitter_slack_ticks` per driver to match their measured transport jitter
+# (default 0.6 nominal periods ≈ 20 ms @ 30 Hz, matching 14–20 ms socket-bridge
+# bursts measured on Tianyi 2.0 `10.100.129.72`, 2026-12-23):
 _BURST_WINDOW_TICKS = 2.0       # sustained wall-clock check horizon in nominal periods
-_BURST_JITTER_SLACK_TICKS = 0.6 # max cumulative transport-jitter slack (<= 0.6 nominal period, ~20 ms @ 30 Hz)
+_BURST_JITTER_SLACK_TICKS = 0.6 # default max cumulative transport-jitter slack (per-driver configurable)
 _HISTORY_SPAN_TICKS = 4.0       # retain ~4 nominal periods of applied history
 _HISTORY_MIN_MS = 200           # minimum history retention floor (ms)
 _HISTORY_MAX_ENTRIES = 16       # hard cap on retained history entries
@@ -208,12 +210,21 @@ class ControlSink:
         min_stamp_ms: float | None = None,
         require_live_lease: bool = False,
         burst_velocity_window: bool = False,
+        burst_jitter_slack_ticks: float = _BURST_JITTER_SLACK_TICKS,
     ):
         self.descriptor: Descriptor = (
             descriptor if isinstance(descriptor, Descriptor) else parse_descriptor(descriptor)
         )
         if escalate_after < 1:
             raise ValueError("escalate_after must be at least 1")
+        if (
+            isinstance(burst_jitter_slack_ticks, bool)
+            or not isinstance(burst_jitter_slack_ticks, (int, float))
+            or not math.isfinite(float(burst_jitter_slack_ticks))
+            or float(burst_jitter_slack_ticks) < 0.0
+            or float(burst_jitter_slack_ticks) > 1.0
+        ):
+            raise ValueError("burst_jitter_slack_ticks must be a finite number in [0.0, 1.0]")
 
         # Where the orientations live. Derived once: the descriptor is frozen
         # precisely so cached values like this cannot go stale under a running
@@ -245,6 +256,7 @@ class ControlSink:
         self._min_stamp_ms = min_stamp_ms
         self._require_live_lease = require_live_lease
         self._burst_velocity_window = bool(burst_velocity_window)
+        self._burst_jitter_slack_ticks = float(burst_jitter_slack_ticks)
 
         # Last command actually applied — the baseline for step clamping and
         # for the velocity check. `_apply_history` keeps recent `(now_ms, values)`
@@ -253,6 +265,7 @@ class ControlSink:
         self._last_values: tuple[float, ...] | None = None
         self._last_apply_ms: int | None = None
         self._last_msg_stamp_ms: int | None = None
+        self._rebased_since_apply: bool = False
         self._apply_history: list[tuple[int, int | None, tuple[float, ...]]] = []
         self._command_expires_ms: float | None = None
         # Highest-priority source seen recently, and the last seq per source.
@@ -314,6 +327,7 @@ class ControlSink:
 
         self._last_values = values
         self._last_apply_ms = now
+        self._rebased_since_apply = False
         raw_stamp = message.get("stamp_ms")
         self._last_msg_stamp_ms = (
             int(raw_stamp)
@@ -441,6 +455,11 @@ class ControlSink:
         if not all(_finite_number(value) for value in actual_values):
             raise ValueError("baseline values must be finite numbers")
         self._last_values = tuple(float(value) for value in actual_values)
+        # Keep `_last_apply_ms` intact so the accepted-command watchdog is never reset,
+        # while marking `_rebased_since_apply` so the first post-rebase command is
+        # step-clamped against the measured pose and starts a fresh velocity window.
+        self._last_msg_stamp_ms = None
+        self._rebased_since_apply = True
         self._apply_history.clear()
 
     def reconfigure(self, descriptor) -> None:
@@ -470,6 +489,7 @@ class ControlSink:
         self._last_values = None
         self._last_apply_ms = None
         self._last_msg_stamp_ms = None
+        self._rebased_since_apply = False
         self._apply_history.clear()
         self._command_expires_ms = None
         self._holder = None
@@ -757,7 +777,12 @@ class ControlSink:
                 )
 
         max_velocity = self.descriptor.max_velocity
-        if max_velocity is None or self._last_values is None or self._last_apply_ms is None:
+        if (
+            max_velocity is None
+            or self._last_values is None
+            or self._last_apply_ms is None
+            or self._rebased_since_apply
+        ):
             return None
         wall_dt = (now - self._last_apply_ms) / 1000.0
         if wall_dt < 0 or (wall_dt == 0 and not self._burst_velocity_window):
@@ -804,7 +829,7 @@ class ControlSink:
                     if has_stamp and st_h is not None:
                         stamp_span = (float(msg_stamp_ms) - float(st_h)) / 1000.0
                         if stamp_span > wall_span:
-                            eff_span = min(stamp_span, wall_span + _BURST_JITTER_SLACK_TICKS * nom_dt)
+                            eff_span = min(stamp_span, wall_span + self._burst_jitter_slack_ticks * nom_dt)
                     checks.append((vals_h, eff_span))
         else:
             checks = [(self._last_values, wall_dt)]

@@ -74,14 +74,28 @@ POWER_STATUS_TOPIC = "/power/board/key_status"
 STATUS_MAX_AGE_S = 1.0
 ALL_ARM_MOTOR_IDS = tuple(range(11, 18)) + tuple(range(21, 28))
 
-# Thresholds inherited from servo.py (estimated, pending real-machine arm-stream characterization).
-# Vendor allowed arm speed range on /arm/cmd_pos (rad/s), shared with ArmPlugin & servo.py.
+# Control timing & speed bounds (basis):
+# - ARM_SPEED_RANGE (0.2..1.5 rad/s): vendor /arm/cmd_pos motor speed envelope
+#   shared with ArmPlugin & servo.py.
+# - DEFAULT_ARM_SPEED (0.5 rad/s): conservative real-hardware streaming limit
+#   verified on Tianyi 2.0 (10.100.129.72, 2026-12-23, 0 motor faults).
+# - DEFAULT_EXPECTED_HZ (30.0 Hz) / MAX_HZ (50.0 Hz): matches ActuCore `ik`
+#   streaming cadence (measured 27–33 ms timer ticks on Jetson).
+# - WATCHDOG_MS (200 ms, ~6 ticks @ 30 Hz): chosen above measured 14–20 ms
+#   cross-domain socket-bridge bursts and 150 ms IK command TTL cap (66 ms TTL
+#   dropped 21.5% frames and caused 5 false watchdog holds on 10.100.129.72).
+# - MAX_OBS_AGE_MS (300 ms, ~9 ticks @ 30 Hz): enforced fail-closed via
+#   `ControlSink(..., require_observation=True)` so stale `/arm/status` + IK
+#   frames (> 300 ms old) are dropped before reaching motors.
+# - _BURST_JITTER_SLACK_TICKS (0.6 nominal periods ≈ 20 ms @ 30 Hz): measured
+#   14–20 ms socket-bridge arrival jitter on 10.100.129.72.
 ARM_SPEED_RANGE = (0.2, 1.5)
 DEFAULT_ARM_SPEED = 0.5
 DEFAULT_EXPECTED_HZ = 30.0
 MAX_HZ = 50.0
 WATCHDOG_MS = 200
 MAX_OBS_AGE_MS = 300
+_BURST_JITTER_SLACK_TICKS = 0.6
 
 FRAME = "torso_link"
 LEFT_TIP_LINK = "left_palm_link"
@@ -278,6 +292,7 @@ class TianyiArmServoPlugin:
                 "天轶2.0 双臂 14-DoF 连续位置伺服（motus.control/1 joint_position）："
                 "仅控制双臂关节，不占用灵巧手通道，可直接连接 ActuCore ik 与 armnavi 卡片；"
                 "自带 URDF 话题广播（urdf_topic）与 ControlSink 限位/看门狗安全门禁。"
+                "默认 dry_run=true（演练模式），仅可通过 start 或 config 显式设置 dry_run=false 后向真机电机下发指令。"
             ),
             "topic_in": [
                 {
@@ -574,7 +589,9 @@ class TianyiArmServoPlugin:
                     self._descriptor,
                     self._apply,
                     on_watchdog=self._hold,
+                    require_observation=True,
                     burst_velocity_window=True,
+                    burst_jitter_slack_ticks=_BURST_JITTER_SLACK_TICKS,
                 )
                 measured = self._fresh_measured_arm_pose()
                 if measured is not None:

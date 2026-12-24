@@ -753,6 +753,7 @@ class TianyiEefGraspPlugin:
                     },
                 },
                 "required": ["action"],
+                "x-declares-eef-profile": True,
                 "x-is-dangerous": True,
                 "x-resource": ["hand_l", "hand_r"],
                 "x-action-params": {
