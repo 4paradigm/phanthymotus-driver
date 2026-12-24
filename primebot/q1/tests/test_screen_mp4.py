@@ -200,12 +200,14 @@ class ScreenTransferTests(Mp4Fixture):
         current = [f"motus-{now}-{i:032x}.mp4" for i in range(transfer.MAX_CLIPS)]
         names = [old + ".mp4", old + ".part", "user.mp4", old + ".mp4.bak", "../" + old + ".part",
                  old + ".mp4 extra", "motus-0-deadbeef.part", *current]
+        run.return_value.stderr = b""
         run.return_value.stdout = "".join(f"-rw-r--r-- ? 0 0 1 Dec 22 10:00 {n}\n" for n in names).encode()
         self.service.timer = timer = Mock()
         with patch("screen_transfer.threading.current_thread", return_value=timer):
             self.service._on_idle()
         self.assertIsNone(self.service.timer)
-        self.assertEqual(run.call_args.kwargs["input"].decode(), f"@cd /incoming\n@rm {old}.mp4\n@rm {old}.part\n")
+        self.assertEqual(run.call_args_list[1].kwargs["input"].decode(),
+                         f"@cd /incoming\n-@rm {old}.mp4\n-@rm {old}.part\n")
         run.reset_mock()
         self.service._on_idle()
         run.assert_not_called()
@@ -244,6 +246,7 @@ class ScreenTransferTests(Mp4Fixture):
         for name in ("../x.png", "x.png\nrm a.png", "-x.png", "x.png/a.png", "x.*", "x.mp4"):
             self.assertRaises(ValueError, self.service.read_picture, f"{base}/{name}", 100, self.deadline)
         run.assert_not_called()
+        run.return_value.stderr = b""
         for mode, size in (("l", 4), ("d", 8), ("-", 0), ("-", 101)):
             run.reset_mock()
             run.return_value.stdout = f"{mode}rw-r--r-- ? 0 0 {size} Dec 22 10:00 a.png\n".encode()
@@ -290,14 +293,14 @@ class ScreenTransferTests(Mp4Fixture):
         self.assertIn("SFTP", self.send("info", {})["sftp_config_error"])
         run.assert_not_called()
 
-    def local_sftp(self):
+    def local_sftp(self, options=""):
         if not (SERVER and shutil.which("sftp") and shutil.which("prlimit")):
             self.skipTest("set Q1_TEST_SFTP_SERVER and install OpenSSH and prlimit")
         real_run = subprocess.run
 
         def local_run(cmd, **kwargs):
             if "sftp" in cmd:
-                cmd = cmd[:cmd.index("sftp")] + ["sftp", "-D", SERVER, "-q", "-b", "-"]
+                cmd = cmd[:cmd.index("sftp")] + ["sftp", "-D", SERVER + options, "-q", "-b", "-"]
             else:
                 self.assertIn(cmd[0], ("ffmpeg", "ffprobe"))
             return real_run(cmd, **kwargs)
@@ -307,6 +310,21 @@ class ScreenTransferTests(Mp4Fixture):
         self.use(patch.object(subprocess, "run", local_run))
         return remote
 
+    @patch.object(transfer, "MAX_CLIPS", 2)
+    def test_failed_removal_still_counts_toward_capacity(self):
+        remote = self.local_sftp(" -P remove")
+        stale = remote / ("motus-1000000000-" + "a" * 32 + ".part")
+        stale.touch()
+        self.assertEqual((remote / Path(self.publish()).name).read_bytes(), CLIP)
+        self.assertTrue(stale.exists())
+        self.assertRaisesRegex(RuntimeError, "上限", self.publish)
+
+    def test_unreadable_directory_is_not_free_space(self):
+        remote = self.local_sftp(" -P readdir")
+        self.assertRaisesRegex(RuntimeError, "SFTP", self.publish)
+        self.assertFalse(list(remote.iterdir()))
+
+    @patch.object(transfer, "MAX_CLIPS", 1)
     def test_real_openssh_subsystem_via_stdio(self):
         remote = self.local_sftp()
         (remote / ("motus-1000000000-" + "b" * 32 + ".part")).touch()

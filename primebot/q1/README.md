@@ -1016,10 +1016,12 @@ then renames it to `.mp4`. Failed preparation leaves `request_sent=false`.
 A lost reply after submission remains `unknown` and never triggers a retry.
 Query `info.last_request` and check the display before sending another request.
 Reserve filenames matching `motus-<10-digit timestamp>-<32 lowercase hex digits>.part`
-or `.mp4` for the driver. It keeps at most 16 such files, removing regular
-files at least 120 seconds old before uploads and after 135 seconds of idle
-time. Shutdown cancels the idle timer. The next upload cleans up old files
-after a restart. User media should use other filenames.
+or `.mp4` for the driver. Before each upload and after 135 seconds of idle
+time it tries to remove regular files at least 120 seconds old. Files that
+could not be removed still count toward the 16-file limit. If the directory
+was full, the driver checks for a free slot again before uploading.
+Shutdown cancels the idle timer. The next upload retries cleanup after a
+restart. User media should use other filenames.
 
 ### Offline and hardware verification
 

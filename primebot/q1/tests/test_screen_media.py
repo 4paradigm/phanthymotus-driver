@@ -82,8 +82,7 @@ class ScreenMediaTests(unittest.TestCase):
                 {"path": "/demo.mp4", "loop_count": n} for n in (-1, True, 2147483648)],
             "show_text": [{"text": "Q1", "font_size": 0}, {"text": "Q1", "_screen_poll": 1}],
             "show_drawing": [{"image_base64": "invalid"}],
-            "draw": [{"drawing": s} for s in ('{}', '[{"type":"unknown"}]',
-                                             '[{"type":"line","points":[[0,0],[800,0]]}]')],
+            "draw": [{"drawing": s} for s in ('{}', '[{"type":"line","points":[[0,0],[800,0]]}]')],
         }
         for action, requests in cases.items():
             for args in requests:
@@ -141,15 +140,18 @@ class ScreenMediaTests(unittest.TestCase):
         self.assertEqual((info["mode"], info["mode_config_error"], info["last_request"]["action"]),
                          ("mp4", None, "show_text"))
 
-    def test_text_shape_overflow_rejected_before_encoding_or_animation(self):
-        for position, text in (([790, 20], "Q1"), ([20, 390], "Q1\nQ1"), ([10, 20], "A" * 100)):
-            with self.subTest(position=position):
-                shape = dict(type="text", position=position, text=text, font_size=60)
-                args = {"drawing": json.dumps([shape])}
+    def test_invalid_shapes_rejected_before_encoding_or_animation(self):
+        cases = [([dict(type="text", position=p, text=t, font_size=60)], "文字超出屏幕")
+                 for p, t in (([790, 20], "Q1"), ([20, 390], "Q1\nQ1"), ([10, 20], "A" * 100))]
+        circle = {"type": "circle", "center": [50, 50], "radius": 20}
+        cases.append(([circle, {"type": "triangle"}], "第 2 个图元类型 'triangle'"))
+        for shapes, message in cases:
+            with self.subTest(shapes=shapes):
+                args = {"drawing": json.dumps(shapes)}
                 result = self.media.dispatch("draw", args)
-                self.assertEqual((result["state"], result["request_sent"]), ("error", False))
-                self.assertIn("文字超出屏幕", result["message"])
-                with self.assertRaisesRegex(ValueError, "文字超出屏幕"):
+                self.assertEqual((result["state"], result["accepted"], result["request_sent"]), ("error", False, False))
+                self.assertIn(message, result["message"])
+                with self.assertRaisesRegex(ValueError, message):
                     next(drawing_frames(args, FONT, 1))
         self.encode.assert_not_called()
         self.media.transfer.publish.assert_not_called()

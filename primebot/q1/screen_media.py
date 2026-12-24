@@ -119,7 +119,7 @@ def drawing_shapes(args):
 
 def paint_shapes(image, shapes, font_path):
     draw = ImageDraw.Draw(image)
-    for shape in shapes:
+    for index, shape in enumerate(shapes, 1):
         if not isinstance(shape, dict):
             raise ValueError("每个图元须为 JSON 对象")
         kind = shape.get("type")
@@ -169,7 +169,8 @@ def paint_shapes(image, shapes, font_path):
                 raise ValueError("文字超出屏幕，请移动图元、缩小字号或减少字数")
             draw.multiline_text(position, text, font=face, fill=ink)
         else:
-            raise ValueError("图元类型须为 line、polyline、arrow、rectangle、circle 或 text")
+            label = repr(kind)[:64]
+            raise ValueError(f"第 {index} 个图元类型 {label} 无效，须为 line、polyline、arrow、rectangle、circle 或 text")
 
 
 def render_drawing(args, font_path):

@@ -20,6 +20,7 @@ PLAYER_DIR = "/home/user/motus_screen"
 RETENTION = 120  # Clips play once for at most 10 seconds. Admission is not completion.
 MAX_CLIPS = 16
 MANAGED = re.compile(r"motus-([0-9]{10})-[a-f0-9]{32}\.(?:part|mp4)")
+LIST_FILES = "@ls -ln\n"
 
 
 class ScreenTransfer:
@@ -78,16 +79,20 @@ class ScreenTransfer:
         try:
             result = subprocess.run(cmd, input=("@cd " + remote + "\n" + commands).encode("ascii"),
                                     cwd=cwd, check=True, timeout=min(5, remaining),
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         except subprocess.TimeoutExpired:
             raise RuntimeError("屏幕视频传输超时，未发送播放请求") from None
         except (OSError, subprocess.CalledProcessError):
             raise RuntimeError("SFTP 操作失败，请检查主机公钥、专用身份和媒体目录权限") from None
+        # OpenSSH can exit successfully even when readdir fails. Never count
+        # an incomplete listing as free space or expose remote diagnostics.
+        if commands == LIST_FILES and result.stderr:
+            raise RuntimeError("无法确认媒体目录内容，请检查 SFTP 读取权限")
         return result.stdout.decode("ascii", "replace")
 
     def _regular_files(self, deadline):
         # Listing one path would follow symlinks. Inspect directory entries instead.
-        for line in self._batch("@ls -ln\n", deadline).splitlines():
+        for line in self._batch(LIST_FILES, deadline).splitlines():
             fields = line.split(None, 8)
             if len(fields) == 9 and fields[0].startswith("-") and fields[4].isdigit():
                 yield fields[8], int(fields[4])
@@ -104,8 +109,12 @@ class ScreenTransfer:
             if now - int(match[1]) >= RETENTION and len(stale) < MAX_CLIPS:
                 stale.append(name)
         if stale:
-            self._batch("".join(f"@rm {name}\n" for name in stale), deadline)
-        return count - len(stale)
+            # Only unlink is best-effort. Count before cleanup is a safe upper
+            # bound unless we need to confirm that a slot was actually freed.
+            self._batch("".join(f"-@rm {name}\n" for name in stale), deadline)
+            if count >= MAX_CLIPS:
+                return sum(1 for name, _ in self._regular_files(deadline) if MANAGED.fullmatch(name))
+        return count
 
     def read_picture(self, path, limit, deadline):
         """Only pre-positioned, regular image files directly inside the media area."""
