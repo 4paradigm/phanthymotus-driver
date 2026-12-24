@@ -1297,6 +1297,7 @@ class U1Nodes:
                 pass
             self._video_users = 0
             self._video_stream = {}
+        self._restore_vision_disabled_for_video()
         self._audio_executor.remove_node(self.audio_device)
         self._audio_executor.shutdown()
         self.audio_device.destroy_node()

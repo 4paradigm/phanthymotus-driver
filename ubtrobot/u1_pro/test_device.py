@@ -1352,6 +1352,32 @@ class U1CardContractTests(unittest.TestCase):
         self.assertFalse(nodes_close_err._video_enabled_vision)
         nodes_close_err.set_system_enabled.assert_called_once_with("vision_enabled", False)
 
+        nodes_shutdown = object.__new__(device.U1Nodes)
+        nodes_shutdown._closed = False
+        nodes_shutdown.set_mic_enabled = mock.Mock()
+        nodes_shutdown.stop_mic_reader = mock.Mock()
+        nodes_shutdown._event_forwarding = {}
+        nodes_shutdown.close_speaker_subscription = mock.Mock()
+        nodes_shutdown._mic_subscription = None
+        nodes_shutdown._video_users = 1
+        nodes_shutdown._video_stream = {"path": "/tmp/robo/ipc/video.stream"}
+        nodes_shutdown._video_enabled_vision = True
+        nodes_shutdown.trigger_call = mock.Mock(return_value={"ok": True})
+        nodes_shutdown.set_system_enabled = mock.Mock(return_value={"ok": True})
+        nodes_shutdown._audio_executor = mock.Mock()
+        nodes_shutdown.audio_device = mock.Mock()
+        nodes_shutdown._rclpy = mock.Mock(ok=mock.Mock(return_value=False))
+        nodes_shutdown._audio_context = object()
+        nodes_shutdown._audio_thread = mock.Mock()
+        nodes_shutdown._executor_robot = mock.Mock()
+        nodes_shutdown._executor_core = mock.Mock()
+        nodes_shutdown.robot = mock.Mock()
+        nodes_shutdown.core = mock.Mock()
+        nodes_shutdown.close()
+        self.assertEqual(nodes_shutdown._video_users, 0)
+        self.assertFalse(nodes_shutdown._video_enabled_vision)
+        nodes_shutdown.set_system_enabled.assert_called_once_with("vision_enabled", False)
+
     def test_lifecycle_start_does_not_repeat_robot_initialization(self):
         import device
 
