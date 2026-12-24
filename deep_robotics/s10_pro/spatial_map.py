@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import struct
 import threading
 import time
@@ -99,6 +100,9 @@ class S10SpatialMap:
         self.outputs.append(self._image_output)
         self._image_publisher = None
         self._publisher = None
+        self._slam_pose = None
+        self._slam_subs = {}
+        self._slam_timer = None
         self._generation = 0
         self._reset_display()
 
@@ -108,6 +112,10 @@ class S10SpatialMap:
             self._preview.set()
         self._preview = None
         self._next_frame = 0.0
+        self._slam_pose = None
+        self._pose_valid = False
+        self._primary_at = None
+        self._source = None
         self._published_at = None
         self._last_frame = None
         self._last_points = 0
@@ -146,12 +154,55 @@ class S10SpatialMap:
         if was_running and self.nodes is not None:
             self.nodes.remove_lidar_map_listener(self._on_pointcloud)
 
+    def _discover_mapping(self):
+        if not self._running or getattr(self.spatial, "_mapping_before", None) is None:
+            return
+        from nav_msgs.msg import Odometry
+        from sensor_msgs.msg import PointCloud2
+        from rclpy.qos import qos_profile_sensor_data
+        for topic, types in self.nodes.robot.get_topic_names_and_types():
+            if topic in self._slam_subs:
+                continue
+            key = topic.lower().split("/")[-1]
+            if key in ("odometry", "lio_odom", "lio_odometry", "mapping_odom", "laser_odom_to_init", "slam_odom") and "nav_msgs/msg/Odometry" in types:
+                kind, cb = Odometry, self._cache_odom
+            elif key in ("cloud_registered", "laser_cloud_map", "cloud_map", "map_cloud", "lasercloudmap") and "sensor_msgs/msg/PointCloud2" in types:
+                kind = PointCloud2
+                def cb(msg, source=topic):
+                    if getattr(self.spatial, "_mapping_before", None) is not None:
+                        self._on_pointcloud(msg, source)
+            else:
+                continue
+            self._slam_subs[topic] = self.nodes.robot.create_subscription(
+                kind, topic, cb, qos_profile_sensor_data)
+
+    def _cache_odom(self, msg):
+        if getattr(self.spatial, "_mapping_before", None) is None:
+            return
+        p = msg.pose.pose
+        q = p.orientation
+        norm = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w
+        if not 0.98 <= norm <= 1.02:
+            return
+        yaw = math.atan2(2*(q.w*q.z + q.x*q.y), 1-2*(q.y*q.y + q.z*q.z))
+        pose = (p.position.x, p.position.y, yaw)
+        if all(math.isfinite(v) for v in pose):
+            self._slam_pose = (time.monotonic(), msg.header.frame_id.lstrip("/"), pose)
+
+    def _mapping_pose(self, frame):
+        sample = self._slam_pose
+        if sample and frame and sample[1] == frame.lstrip("/") and time.monotonic() - sample[0] <= 1:
+            return sample[2]
+        return None
+
     def live(self, name, mode):
         self.start()
         with self._lock:
             self._reset_display()
             self._mode = mode
             self._selected_map = name
+        if getattr(self.spatial, "_mapping_before", None) is not None and self._slam_timer is None:
+            self._slam_timer = self.nodes.robot.create_timer(2.0, self._discover_mapping)
 
     def dispatch(self, action, args):
         if action == "show_robot":
@@ -240,7 +291,9 @@ class S10SpatialMap:
     def _info(self):
         with self._lock:
             age = None if self._published_at is None else time.monotonic() - self._published_at
-            return {"view_mode": "2D" if self._preview else self._mode, "frame_age_s": age, "waiting_for_cloud": self._running and age is None,
+            return {"source": self._source, "pose_available": self._pose_valid and age is not None and age < 2,
+                    "mapping_topics": list(self._slam_subs),
+                    "view_mode": "2D" if self._preview else self._mode, "frame_age_s": age, "waiting_for_cloud": self._running and age is None,
                     "state": "running" if self._running else "stopped",
                     "map_name": self._selected_map, "point_count": self._last_points,
                     "frame_id": self._last_frame, "error": self._last_error,
@@ -263,10 +316,12 @@ class S10SpatialMap:
                     self._last_error = str(exc)
             cancel.wait(1)
 
-    def _on_pointcloud(self, message):
+    def _on_pointcloud(self, message, source=None):
         with self._lock:
             now = time.monotonic()
             if not self._running or self._preview or now < self._next_frame:
+                return
+            if source and self._primary_at and now - self._primary_at < 2:
                 return
             self._next_frame = now + 0.35
             generation = self._generation
@@ -274,15 +329,21 @@ class S10SpatialMap:
             map_name = self._selected_map
         try:
             payload, metadata = encode_mapping(message, map_name, self.MAX_POINTS)
+            pose = None
             if len(payload) >= 21:
                 pose = None
-                try:
-                    raw = self.spatial.dispatch("get_pose", {})
-                    candidate = raw.get("pose", raw)
-                    if raw.get("ok", True) and isinstance(candidate, dict):
-                        pose = tuple(float(candidate[k]) for k in ("x", "y", "yaw"))
-                except Exception:
-                    pose = None
+                if source:
+                    metadata["source"] = source
+                if getattr(self.spatial, "_mapping_before", None) is not None:
+                    pose = self._mapping_pose(metadata["frame_id"])
+                else:
+                    try:
+                        raw = self.spatial.dispatch("get_pose", {})
+                        candidate = raw.get("pose", raw)
+                        if raw.get("ok", True) and isinstance(candidate, dict):
+                            pose = tuple(float(candidate[k]) for k in ("x", "y", "yaw"))
+                    except Exception:
+                        pose = None
                 if mode == "2D":
                     jpeg = live_grid(payload, metadata["point_count"], pose)
                 else:
@@ -304,6 +365,10 @@ class S10SpatialMap:
                 else:
                     self._publisher.publish(output)
                 self._published_at = time.monotonic()
+                self._pose_valid = pose is not None
+                self._source = source or "/ACCUMULATED_POINTS_MAP"
+                if not source:
+                    self._primary_at = self._published_at
                 self._last_points = metadata["point_count"]
                 self._last_frame = metadata["frame_id"]
                 self._last_error = None

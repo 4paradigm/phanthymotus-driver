@@ -86,3 +86,20 @@ def test_inactive_grid_preview_is_read_only():
             assert all(c.args == ("list_maps", {}) for c in spatial.dispatch.call_args_list)
         finally:
             card.stop()
+
+
+def test_mapping_pose_rejects_stale_or_unrelated_frames():
+    from unittest.mock import Mock
+    from deep_robotics.s10_pro.spatial_map import S10SpatialMap
+    card = S10SpatialMap(Mock(), "test", Mock())
+    msg = Mock()
+    msg.header.frame_id = "/map"
+    p = msg.pose.pose
+    p.position.x, p.position.y = 2., 3.
+    p.orientation.x, p.orientation.y = 0., 0.
+    p.orientation.z, p.orientation.w = 0., 1.
+    card._cache_odom(msg)
+    assert card._mapping_pose("map") == (2., 3., 0.)
+    assert card._mapping_pose("base_link") is None
+    card._slam_pose = (0., "map", (2., 3., 0.))
+    assert card._mapping_pose("map") is None
