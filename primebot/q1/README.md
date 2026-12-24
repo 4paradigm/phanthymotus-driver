@@ -677,34 +677,62 @@ bypasses both policies.
 
 Onboard, the default backend sends PCM to the vendor TCP endpoint at `127.0.0.1:6001`
 and shares the native TTS volume services on the vendor link.
-On an external Jetson Orin, playback targets `<Q1_ROBOT_IP>:6001` over
-the wired interface. A missing direct route produces a playback error.
-Set `Q1_SPEAKER_HOST` in the Compose environment or `speaker.host` in
-`config.yaml` to override the playback address explicitly.
+On an external Jetson Orin, playback first tries `<Q1_ROBOT_IP>:6001` over
+the direct wired interface. If that legacy TCP listener is absent, the default
+Q1 path falls back to the board's persistent PulseAudio endpoint at
+`tcp:<Q1_ROBOT_IP>:4713`, using the built-in speaker sink. This keeps the card
+pull-and-use when the board's vendor Pulse service is enabled at boot.
+A missing direct route or both unavailable audio endpoints produces a playback
+error. Set `Q1_SPEAKER_HOST` or `speaker.host` to use an explicit TCP target.
+Explicit host or port overrides never redirect to the board's Pulse fallback.
 [PrimeBot SDK audio interfaces](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/docs/zh/接口说明.md)
 
-With the default TCP settings, connect the microphone to Speaker and run the
-canvas. The driver connects to port 6001 before subscribing and keeps that
-socket for playback. The Q1 board must already expose the listener. The driver
-does not mount SSH credentials or provision a Pulse module from the playback
-request. On an external Jetson, configure `module-simple-protocol-tcp` on the
-board during deployment, bind it to the Q1 wired address, and verify it with
-`pactl list short modules` before starting the card. A refused connection
-returns `state: error` with the endpoint and socket error. The connection timeout
-is `speaker.timeout_s`, capped at 2 seconds. Subsequent writes use the
-configured timeout independently.
-- On the board, the driver needs access to the audio user's local Pulse
-  socket. For a container, mount its directory and set
-  `Q1_SPEAKER_PULSE_SERVER` to the corresponding `unix:/...` path. Playback
-  and volume control use the same server selection.
+### External Jetson and Q1 cold starts
 
-Raw TCP playback has no authentication. Any host that can reach port 6001
-on the wired Q1 address can send audio, including other hosts on the same
-Ethernet subnet. Keep the robot link private and restrict the listener at
-deployment time. `stop` closes the stream and leaves the shared listener
-available. To remove a listener manually when idle, identify its ID and
-matching address and port with `pactl list short modules` on the board, then
-run `pactl unload-module <ID>` as the audio user.
+Connect the microphone to Speaker and run the canvas. No per-card settings,
+SSH keys or startup commands are needed on the Jetson once the Q1 has been
+commissioned. Pulling a Jetson image alone cannot install a service on a
+separate motion board.
+
+**Board commissioning** is a one-time deployment operation on the factory
+Q1 private Ethernet link. Raw PCM has no authentication. Use a dedicated
+cable or restrict access to the Jetson before enabling the listener. Any
+host able to reach the port can play audio.
+
+On boards without a persistent vendor listener, run the packaged
+[board installer](deploy/install-speaker.sh) as the Q1 audio user from the
+trusted deployment environment. For example, with a verified SSH host alias
+for that account and the repository checked out on the deployment host:
+
+```bash
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes q1-board 'bash -s' < primebot/q1/deploy/install-speaker.sh
+```
+
+The same script ships in the image at `/deploy/install-speaker.sh`. The installer
+checks the wired address and local Pulse session, refuses an unrelated listener
+and enables `motus-q1-speaker.service` in the user's systemd manager. If needed,
+it enables login-independent startup (linger) for that user, which also lets the
+user's other enabled services run without a login. This requires permission on
+the board. The service restores playback when the link and local audio server
+are ready, including after a Pulse restart. It binds only `10.1.1.100:6001`
+with playback enabled and recording disabled (48 kHz mono S16LE).
+It does not replace existing listeners or modify firewall rules.
+
+The driver opens the TCP connection before subscribing. It retries refused
+connections on the direct link within `speaker.timeout_s` (at most two seconds).
+A longer outage at startup reports an error so the canvas can roll back.
+During playback, the writer reconnects on fresh input after a disconnect.
+Audio sent during an outage can be lost. A canvas stop leaves the board
+service running. No SSH client or private key is required by the driver.
+
+For diagnosis on the board, check `systemctl --user status motus-q1-speaker`,
+`pactl list short modules` and `ss -ltn 'sport = :6001'`. To roll back, disable
+the monitor with `systemctl --user disable --now motus-q1-speaker`. When idle,
+unload only the module created for this installation with
+`pactl unload-module <ID>` after verifying the ID, address, port and flags.
+Restore the previous linger setting only if no other user service needs it.
+
+### Board-local Pulse playback
 
 For board-local Pulse/PipeWire playback, run `pactl list short sinks` as the
 board's audio user to identify the speaker. Apply the optional

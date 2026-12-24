@@ -4,6 +4,7 @@ from array import array
 import logging
 import os
 import queue
+import select
 import socket
 import sys
 import time
@@ -32,6 +33,7 @@ LIVE_QUIET_PEAK = 120  # Conservative pause threshold, about -49 dBFS in S16LE.
 MAX_STAMP_AGE_NS = 10_000_000_000
 AUDIO_INPUT = {"format": FORMAT, "message_type": "audio_msgs/msg/AudioChunk"}
 DEFAULT_LIVE_TOPICS = ("/remote_control/mic",)
+Q1_BUILTIN_SINK = "alsa_output.platform-ad82128b-sound.stereo-fallback"
 
 
 class Resample:
@@ -283,6 +285,12 @@ class Stream:
             if not self.stopping.is_set():
                 self.output = output
                 self.playback_buffer_ms = getattr(output, "target_buffer_ms", None)
+                if self.live and self.playback_buffer_ms is not None:
+                    self.live_pulse = True
+                    self.queue_limit = LIVE_PULSE_QUEUE_LIMIT_S
+                elif isinstance(output, socket.socket):
+                    self.live_pulse = False
+                    self.queue_limit = LIVE_MAX_QUEUE_AGE_S
                 return
         output.close()
 
@@ -306,6 +314,13 @@ class Stream:
             self.resample = Resample()
 
     def _write(self, block, arrival, now):
+        # A reboot can close an idle, preconnected stream. A TCP write after
+        # FIN may still succeed locally, losing the beginning of the next clip.
+        if isinstance(self.output, socket.socket) and hasattr(select, "POLLRDHUP"):
+            poller = select.poll()
+            poller.register(self.output, select.POLLRDHUP)
+            if poller.poll(0):  # Also reports POLLERR and POLLHUP.
+                self._disconnect()
         if self.output is None:
             self._connect()
         if self.stopping.is_set():
@@ -493,14 +508,46 @@ class SpeakerCard:
 
             return PulsePlayback(self.pulse_sink, self.timeout, server=self.pulse_server, live=live)
         target, source_address = self._tcp_endpoint()
+        # Only the default direct link may use the Q1 native audio service.
+        # Explicit host/port overrides must not silently route to another device.
+        native = source_address and self.port == 6001 and not self.configured_host
+        remaining = min(self.timeout, 2.0)
+        deadline = time.monotonic() + remaining
         try:
-            output = socket.create_connection(target, min(self.timeout, 2.0), source_address=source_address)
+            while True:
+                try:
+                    output = socket.create_connection(target, remaining, source_address=source_address)
+                    break
+                except ConnectionRefusedError:
+                    if not native:
+                        raise
+                    from pulse_playback import PulsePlayback
+
+                    server = f"tcp:{target[0]}:4713"
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    try:
+                        return PulsePlayback(Q1_BUILTIN_SINK, remaining, server=server, live=live)
+                    except OSError as exc:
+                        if deadline - time.monotonic() <= 0.15:
+                            raise OSError(f"TCP refused and PulseAudio at {server} failed: {exc}") from exc
+                    time.sleep(0.15)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
         except OSError as exc:
             raise OSError(f"Q1 speaker connection to {target[0]}:{target[1]} failed: {str(exc) or type(exc).__name__}. "
-                          "Check the network and the board's module-simple-protocol-tcp listener.") from exc
-        # The startup deadline must not shorten subsequent audio writes.
-        output.settimeout(self.timeout)
-        return output
+                          "Check the wired link and the Q1 audio service.") from exc
+        try:
+            # Bound stale connections when the board loses power without a FIN.
+            if source_address and hasattr(socket, "TCP_USER_TIMEOUT"):
+                output.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 2000)
+            output.settimeout(self.timeout)
+            return output
+        except OSError:
+            output.close()
+            raise
 
     def _attach(self, topic):
         from audio_msgs.msg import AudioChunk

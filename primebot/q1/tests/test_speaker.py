@@ -5,6 +5,7 @@ import json
 import multiprocessing
 import os
 import queue
+import socket
 import socketserver
 import struct
 import subprocess
@@ -784,13 +785,73 @@ class SpeakerTest(unittest.TestCase):
             output.close.assert_called_once()
             card.ros.executor_core.add_node.assert_not_called()
 
-    def test_external_refused_endpoint_requires_preconfigured_listener(self):
+    def test_wired_start_waits_for_board_audio_and_restores_socket_timeout(self):
+        with patch.dict(os.environ, {}, clear=True):
+            card = SpeakerCard(Mock(), Mock(), {"timeout_s": 3})
+        card._tcp_endpoint = Mock(return_value=(("10.1.1.100", 6001), ("10.1.1.99", 0)))
+        output = Mock()
+        with patch("speaker.socket.create_connection", side_effect=[ConnectionRefusedError(), output]) as connect, \
+                patch("pulse_playback.PulsePlayback", side_effect=OSError("not ready")):
+            self.assertIs(card._open_output(True), output)
+        self.assertEqual(connect.call_count, 2)
+        self.assertLess(connect.call_args.args[1], 2.0)
+        self.assertEqual(connect.call_args.kwargs["source_address"], ("10.1.1.99", 0))
+        output.settimeout.assert_called_once_with(3)
+        if hasattr(socket, "TCP_USER_TIMEOUT"):
+            output.setsockopt.assert_called_once_with(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 2000)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux Q1 socket hangup detection")
+    def test_idle_board_restart_reconnects_before_sending_first_block(self):
+        old, board = socket.socketpair()
+        fresh, restarted = socket.socketpair()
+        for sock in (old, board, fresh, restarted):
+            self.addCleanup(sock.close)
+            sock.settimeout(1)
+        connect = Mock(side_effect=[old, fresh])
+        stream = Stream(connect, connect_tcp=True)
+        self.addCleanup(stream.close)
+        board.close()
+        stream.offer(_make_chunk(bytes(BLOCK_BYTES)))
+        self.assertEqual(restarted.recv(3 * BLOCK_BYTES, socket.MSG_WAITALL), bytes(3 * BLOCK_BYTES))
+        self.assertEqual(connect.call_count, 2)
+        self.assertEqual(stream.dropped, 0)
+
+    def test_wired_refusal_still_fails_when_start_budget_expires(self):
         with patch.dict(os.environ, {}, clear=True), patch("speaker.socket.create_connection") as connect:
-            card = SpeakerCard(Mock(), Mock(), {"timeout_s": 8})
+            card = SpeakerCard(Mock(), Mock(), {"timeout_s": 0.15})
             card._tcp_endpoint = Mock(return_value=(("10.1.1.100", 6001), ("10.1.1.99", 0)))
             connect.side_effect = ConnectionRefusedError()
-            with self.assertRaisesRegex(OSError, r"10\.1\.1\.100:6001 failed: ConnectionRefusedError\. Check .*module-simple-protocol-tcp"):
+            with patch("pulse_playback.PulsePlayback", side_effect=OSError("not ready")), \
+                    self.assertRaisesRegex(OSError, r"10\.1\.1\.100:6001 failed: .*4713.*not ready"):
                 card._open_output(True)
+
+    def test_default_wired_link_uses_the_same_boards_native_playback_when_6001_is_closed(self):
+        with patch.dict(os.environ, {}, clear=True), \
+                patch("speaker.socket.create_connection", side_effect=ConnectionRefusedError()), \
+                patch("pulse_playback.PulsePlayback") as pulse:
+            card = SpeakerCard(Mock(), Mock(), {})
+            card._tcp_endpoint = Mock(return_value=(("10.1.1.100", 6001), ("10.1.1.99", 0)))
+            pulse.return_value.target_buffer_ms = 48
+            stream = Stream(lambda: card._open_output(True), live=True, connect_tcp=True)
+            self.addCleanup(stream.close)
+            self.assertTrue(stream.live_pulse)
+            self.assertIs(stream.output, pulse.return_value)
+            self.assertEqual(pulse.call_args.args[0], "alsa_output.platform-ad82128b-sound.stereo-fallback")
+            self.assertEqual(pulse.call_args.kwargs, {"server": "tcp:10.1.1.100:4713", "live": True})
+            self.assertFalse(card.volume.pulse_sink)  # Native Q1 volume stays on the vendor link.
+
+    def test_refused_custom_endpoints_never_redirect_to_pulse(self):
+        with patch.dict(os.environ, {}, clear=True), \
+                patch("speaker.socket.create_connection", side_effect=ConnectionRefusedError()), \
+                patch("pulse_playback.PulsePlayback") as pulse:
+            for config in ({"host": "10.1.1.108"}, {"port": 7000}, {}):
+                card = SpeakerCard(Mock(), Mock(), config)
+                if not card.configured_host:
+                    source = ("10.1.1.99", 0) if config else None
+                    card._tcp_endpoint = Mock(return_value=(("10.1.1.100", card.port), source))
+                with self.assertRaises(OSError):
+                    card._open_output(False)
+            pulse.assert_not_called()
 
     @staticmethod
     def _mock_pulse():
