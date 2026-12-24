@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import struct
 import threading
@@ -26,6 +27,29 @@ def encode_mapping(message, map_name=None, max_points=80000):
     return payload, metadata
 
 
+def saved_preview(data, name, limit):
+    import numpy as np
+    from PIL import Image
+
+    with Image.open(io.BytesIO(data), formats=["PPM"]) as grid:
+        if grid.mode != "L" or grid.width * grid.height > 16777216:
+            raise ValueError("INVALID_GRID")
+        rows, cols = np.nonzero(np.asarray(grid) < 64)
+        if not len(rows):
+            raise ValueError("EMPTY_GRID")
+        step = (len(rows) + limit - 1) // limit
+        xyz = np.zeros((len(rows[::step]), 3), dtype="<f4")
+        xyz[:, 0] = cols[::step] - grid.width / 2
+        xyz[:, 1] = grid.height / 2 - rows[::step]
+        xyz *= 10 / max(grid.size)
+    count = len(xyz)
+    meta = json.dumps(dict(version=3, source="SAVED_GRID", frame_id="preview",
+                           pose_available=False, map_name=name, point_count=count,
+                           units="normalized")).encode()
+    return (struct.pack("<fffBI", 0, 0, 0, 7, count) + xyz.tobytes()
+            + struct.pack("<I", len(meta)) + meta), count
+
+
 class S10SpatialMap:
     PREFIX = "spatial_map"
     MAX_POINTS = 80000
@@ -44,6 +68,9 @@ class S10SpatialMap:
 
     def _reset_display(self):
         self._generation += 1
+        if getattr(self, "_preview", None):
+            self._preview.set()
+        self._preview = None
         self._next_frame = 0.0
         self._published_at = None
         self._last_frame = None
@@ -53,7 +80,7 @@ class S10SpatialMap:
     def get_tool(self):
         schema = action_schema({
             "list_maps": ([], "List saved S10 maps."),
-            "select_map": (["map_name"], "Select the active S10 map for display."),
+            "select_map": (["map_name"], "Preview saved maps in 2D or show the active live cloud."),
             "set_3d_recording": (["enabled"], "S10 does not expose separate 3D recording."),
             "clear_3d_cloud": (["map_name"], "S10 does not expose a safe cloud-clear endpoint."),
             "clear_trajectory": ([], "S10 spatial_map does not own a trajectory buffer."),
@@ -78,6 +105,7 @@ class S10SpatialMap:
         with self._lock:
             was_running = self._running
             self._running = False
+            self._selected_map = None
             self._reset_display()
         if was_running and self.nodes is not None:
             self.nodes.remove_lidar_map_listener(self._on_pointcloud)
@@ -100,14 +128,28 @@ class S10SpatialMap:
             if not isinstance(name, str) or not any(
                     isinstance(item, dict) and item.get("name") == name for item in maps):
                 return {"ok": False, "code": "NOT_FOUND", "error": "unknown map_name"}
+            preview = None
             if result.get("active_map") != name:
-                return {"ok": False, "code": "MAP_NOT_ACTIVE",
-                        "error": "Only the active S10 accumulated cloud is available; activate it with controlled_spatial first."}
+                try:
+                    actual, data = self.spatial.saved_grid(name)
+                    if actual != name:
+                        raise ValueError("MAP_MISMATCH")
+                    preview, count = saved_preview(data, name, self.MAX_POINTS)
+                except (ValueError, OSError, SyntaxError) as exc:
+                    return {"ok": False, "code": "GRID_UNAVAILABLE", "error": str(exc)}
+            if self.nodes is None:
+                return {"ok": False, "code": "ROS_UNAVAILABLE"}
+            self.start()
             with self._lock:
-                if self._selected_map != name:
+                if self._selected_map != name or self._preview or preview:
                     self._reset_display()
                     self._selected_map = name
-            self.start()
+                if preview:
+                    self._preview = threading.Event()
+                    self._last_points = count
+                    self._last_frame = "preview"
+                    threading.Thread(target=self._repeat_preview,
+                                     args=(self._preview, preview), daemon=True).start()
             return {"ok": True, "selected_map": name, **self._info()}
         unsupported = {
             "set_3d_recording": "S10 exposes a live accumulated cloud but no separate 3D recording control. Use start_mapping/stop_mapping.",
@@ -127,10 +169,26 @@ class S10SpatialMap:
                     "frame_id": self._last_frame, "error": self._last_error,
                     "topic_out": self.outputs}
 
+    def _repeat_preview(self, cancel, payload):
+        from std_msgs.msg import UInt8MultiArray
+        msg = UInt8MultiArray()
+        msg.data = list(payload)
+        while not cancel.is_set():
+            with self._lock:
+                if cancel is not self._preview or not self._running:
+                    return
+                try:
+                    self._publisher.publish(msg)
+                    self._published_at = time.monotonic()
+                    self._last_error = None
+                except Exception as exc:
+                    self._last_error = str(exc)
+            cancel.wait(1)
+
     def _on_pointcloud(self, message):
         with self._lock:
             now = time.monotonic()
-            if not self._running or now < self._next_frame:
+            if not self._running or self._preview or now < self._next_frame:
                 return
             self._next_frame = now + 0.35
             generation = self._generation

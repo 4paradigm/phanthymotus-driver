@@ -63,3 +63,22 @@ def test_map_switch_discards_inflight_cloud():
             assert card.dispatch("info", {})["point_count"] == 6
             card.stop()
             assert card.dispatch("info", {})["frame_age_s"] is None
+
+
+def test_inactive_grid_preview_is_read_only():
+    from unittest.mock import Mock, patch
+    from deep_robotics.s10_pro.spatial_map import S10SpatialMap
+
+    spatial = Mock()
+    spatial.dispatch.return_value = {"active_map": "A", "maps": [{"name": "B"}]}
+    spatial.saved_grid.return_value = ("B", b"P5\n2 2\n255\n\x00\xff\xff\x00")
+    card = S10SpatialMap(spatial, "test", Mock())
+    with patch.dict("sys.modules", {"std_msgs.msg": Mock()}):
+        try:
+            result = card.dispatch("select_map", {"map_name": "B"})
+            assert result["ok"] and result["point_count"] == 2
+            card._on_pointcloud({})
+            assert card.dispatch("info", {})["frame_id"] == "preview"
+            spatial.dispatch.assert_called_once_with("list_maps", {})
+        finally:
+            card.stop()
