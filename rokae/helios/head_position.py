@@ -14,8 +14,8 @@ from common.logsafe import scrub
 from common.vendor_runtime import action_schema, tool
 from .arm_teach import AcceptedTeachAction, core_tls_context, notify_core
 from .feedback import GROUPS, parse_state, validate_url
-from .joint_controller import ESTOP, JOINT, LEASE_HEARTBEAT_S, PLAN, SYSTEM, TOPICS
-from .joint_move import RESPONSE_WAIT_S, STATIONARY_SPEED_DEG_S, finite
+from .joint_controller import ESTOP, JOINT, LEASE_HEARTBEAT_S, LEASE_RELEASE_TIMEOUT_S, PLAN, SYSTEM, TOPICS
+from .joint_move import LeaseReleaseUnconfirmed, RESPONSE_WAIT_S, STATIONARY_SPEED_DEG_S, finite
 
 
 # iNex SDK 1.0.3 robot_config.h and robot_manager_msgs.h define motion
@@ -32,11 +32,16 @@ PRESETS = {"forward": (0, 0), "left": (45, 0), "right": (-45, 0),
 SPEED_SCALE = 0.5
 ANGLE_TOLERANCE = 0.5  # Same position tolerance as iNex waypoint teaching.
 FEEDBACK_TIMEOUT = 1.5  # Same four-topic feedback budget as InexSession.sample.
+RPC_TIMEOUT = 1.5  # Whole request, including transmission.
+SEND_TIMEOUT = 0.5
+CONNECT_TIMEOUT = 3.0
+CLOSE_TIMEOUT = 1.0
+MOTION_POLL_TIMEOUT = 0.1
 # 180° yaw travel is nominally 14.4 s at this scale. Allow time to settle.
 MOVE_TIMEOUT = 20.0
 STOP_CONFIRM_TIMEOUT = 3.0  # Allow braking and a fresh feedback cycle after the halt reply.
-SHUTDOWN_TIMEOUT = 15.0  # Allow bounded halt, feedback, and control lease cleanup.
-COMPLETION_TIMEOUT = 60  # Admission, preflight, motion, cleanup, and up to three ACP attempts.
+SHUTDOWN_TIMEOUT = 28.0  # Within the service's 30 s stop grace period.
+COMPLETION_TIMEOUT = 90  # Covers admission, motion, the 12 s release, and ACP retries.
 
 
 class InexRejected(RuntimeError):
@@ -87,13 +92,13 @@ class HeadPositionSession:
             self.feedback[method] = (time.monotonic(), data)
         return frame
 
-    async def rpc(self, method, params):
+    async def rpc(self, method, params, *, timeout=RPC_TIMEOUT):
         self.serial += 1
         request_id = self.serial
-        deadline = time.monotonic() + 1.5
+        deadline = time.monotonic() + timeout
         await asyncio.wait_for(self.socket.send_json({
             "jsonrpc": "2.0", "id": request_id, "method": method, "params": params,
-        }), 0.5)
+        }), SEND_TIMEOUT)
         while (remaining := deadline - time.monotonic()) > 0:
             frame = await self.receive(remaining)
             if type(frame.get("id")) is not int or frame["id"] != request_id:
@@ -123,7 +128,7 @@ class HeadPositionSession:
         started = time.monotonic()
         await asyncio.wait_for(self.socket.send_json({
             "jsonrpc": "2.0", "method": "subscribe", "params": list(TOPICS),
-        }), 0.5)
+        }), SEND_TIMEOUT)
         await self.wait_feedback(started)
         await self.acquire_lease()
 
@@ -142,6 +147,14 @@ class HeadPositionSession:
         reply = await self.rpc("session/heartbeat", {"hold": hold})
         if reply.get("mine") is False:
             self.owned = False
+        if self.owned:
+            try:
+                status = await self.rpc("session/status", {})
+            except Exception:
+                self.owned = False
+                raise
+            # A takeover notification can arrive while waiting for the status reply.
+            self.owned = self.owned and status.get("mine") is True
         if not self.owned or reply.get("ok") is False:
             raise RuntimeError("iNex 未确认头部控制心跳")
 
@@ -254,7 +267,7 @@ class HeadPositionSession:
                     self.submitted = False
                     return actual
             try:
-                await self.receive(0.1)
+                await self.receive(MOTION_POLL_TIMEOUT)
             except asyncio.TimeoutError:
                 pass
         raise TimeoutError("头部未在规定时间内到位停稳")
@@ -284,14 +297,20 @@ class HeadPositionSession:
         raise TimeoutError("iNex 未确认头部已停稳")
 
     async def release_lease(self):
-        await self.rpc("session/release", {})
-        status = await self.rpc("session/status", {})
+        try:
+            await self.rpc("session/release", {}, timeout=LEASE_RELEASE_TIMEOUT_S)
+            status = await self.rpc("session/status", {})
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            raise LeaseReleaseUnconfirmed(
+                f"iNex session/release 租约释放未确认（已等待最多 {LEASE_RELEASE_TIMEOUT_S:g} 秒）"
+            ) from exc
         if status.get("mine") is not False:
             raise RuntimeError("iNex 未确认释放头部控制权")
         self.owned = False
 
     async def release(self):
         failures = []
+        warning = None
 
         async def attempt(operation, description):
             try:
@@ -310,17 +329,26 @@ class HeadPositionSession:
             if self.submitted:
                 await attempt(self.confirm_standstill, "头部停稳未确认")
             if self.owned:
-                await attempt(self.release_lease, "头部租约释放未确认")
+                try:
+                    await self.release_lease()
+                except LeaseReleaseUnconfirmed as exc:
+                    warning = error_text(exc)
+                except Exception as exc:
+                    failures.append(f"头部租约释放未确认（{error_text(exc)}）")
         if failures:
+            if warning:
+                failures.append(warning)
             raise RuntimeError("；".join(failures))
+        return warning
 
 
 class HeliosHeadPosition:
     PREFIX = "head"
 
-    def __init__(self, state_url, *, motion_gate, completion=None):
+    def __init__(self, state_url, *, motion_gate, motion_enabled=True, completion=None):
         self.url = validate_url(state_url)
         self.motion_gate = motion_gate
+        self.motion_enabled = motion_enabled
         self.completion = completion
         self.condition = threading.Condition()
         self.enabled = False
@@ -350,7 +378,8 @@ class HeliosHeadPosition:
             schema["x-action-params"][action]["required"] = ["confirm_motion"]
         schema["x-action-params"]["status"]["readOnly"] = True
         schema["x-completion"] = {"actions": list(MOVE_ACTIONS), "timeout": COMPLETION_TIMEOUT}
-        schema["x-resource"] = self.PREFIX
+        # Head, arm and body motions contend for the same robot-wide iNex lease.
+        schema["x-resource"] = [self.PREFIX, "arm", "waist", "leg"]
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {event: {"action": "cancel"}
                              for event in ("on_interrupt_motion", "on_interrupt_all")}
@@ -358,17 +387,17 @@ class HeliosHeadPosition:
 
     def start(self):
         with self.condition:
-            self.enabled = True
+            self.enabled = self.motion_enabled
 
-    def stop(self):
+    def stop(self, *, wait_for_motion=True):
         with self.condition:
             self.enabled = False
             active = self.cancel
             if active is not None:
                 active.set()
                 # Driver shutdown must allow the request thread to stop and release its lease.
-                if not self.condition.wait_for(lambda: self.cancel is not active, SHUTDOWN_TIMEOUT):
-                    return {"state": "cancelling"}
+                if wait_for_motion:
+                    self.condition.wait_for(lambda: self.cancel is not active, SHUTDOWN_TIMEOUT)
             return {"state": "idle"}
 
     def _cancel_motion(self):
@@ -382,11 +411,13 @@ class HeliosHeadPosition:
             self.start()
             return self.dispatch("info", {})
         if action == "stop":
-            return self.stop()
+            return self.stop(wait_for_motion=False)
         if action in ("info", "status", "cancel"):
             with self.condition:
                 if action == "cancel":
                     return self._cancel_motion()
+                if not self.motion_enabled:
+                    return {"state": "unavailable", "reason": "HELIOS_JOINT_MOVE_ENABLED=0"}
                 state = "moving" if self.cancel is not None else "ready" if self.enabled else "idle"
                 result = {"state": state}
                 if action == "status" and self.last_result is not None:
@@ -394,6 +425,8 @@ class HeliosHeadPosition:
                 return result
         if action not in MOVE_ACTIONS:
             return {"error": f"未知头部动作 {action}"}
+        if not self.motion_enabled:
+            return {"state": "unavailable", "error": "HELIOS_JOINT_MOVE_ENABLED=0"}
         if args.get("confirm_motion") is not True:
             return {"error": "请传入 confirm_motion=true 确认本次头部运动"}
         try:
@@ -434,8 +467,8 @@ class HeliosHeadPosition:
                 admission.written.result(timeout=RESPONSE_WAIT_S)
             except ResponseTimeout as exc:
                 raise RuntimeError("MCP 动作受理回执未在规定时间内发出") from exc
-            actual = asyncio.run(self._execute(target, cancel))
-            result.update(state="completed", actual_deg=dict(zip(ANGLES, actual)))
+            details = asyncio.run(self._execute(target, cancel))
+            result.update(state="completed", **details)
         except HeadCancelled:
             result.update(state="cancelled")
         except Exception as exc:
@@ -454,23 +487,37 @@ class HeliosHeadPosition:
     async def _execute(self, target, cancel):
         HeadPositionSession.check_cancel(cancel)
         async with aiohttp.ClientSession() as client:
-            socket = await asyncio.wait_for(client.ws_connect(self.url, max_msg_size=256 * 1024), 3)
-            async with socket:
+            socket = await asyncio.wait_for(
+                client.ws_connect(self.url, max_msg_size=256 * 1024), CONNECT_TIMEOUT
+            )
+            try:
                 session = HeadPositionSession(socket)
                 motion_error = None
                 try:
                     await session.acquire()
                     session.check_cancel(cancel)
-                    return await session.move(target, cancel)
+                    actual = await session.move(target, cancel)
                 except Exception as exc:
                     motion_error = exc
                     raise
                 finally:
                     try:
-                        await session.release()
+                        warning = await session.release()
+                        if warning and motion_error is not None:
+                            raise RuntimeError(warning)
                     except Exception as exc:
                         if motion_error is None:
                             raise
                         raise RuntimeError(f"{error_text(motion_error)}；清理失败（{error_text(exc)}）") from motion_error
                     if motion_error is not None and session.submitted and not isinstance(motion_error, HeadCancelled):
                         raise RuntimeError(f"{error_text(motion_error)}；已确认头部停稳并释放租约") from motion_error
+                details = {"actual_deg": dict(zip(ANGLES, actual))}
+                if warning:
+                    details["release_warning"] = warning
+                    print(f"[{self.PREFIX}] {warning}", flush=True)
+                return details
+            finally:
+                try:
+                    await asyncio.wait_for(socket.close(), CLOSE_TIMEOUT)
+                except (TimeoutError, asyncio.TimeoutError):
+                    pass

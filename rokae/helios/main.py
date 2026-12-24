@@ -42,8 +42,9 @@ def main():
     depth_card = create_depth_card(config, ros2, namespace)
     chassis = chassis_feedback(config)
     state_url = os.environ.get("HELIOS_STATE_URL", config["state_url"])
+    motion_enabled = os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1"
     arm_control = None
-    if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
+    if motion_enabled:
         arm_control = InexJointController(state_url)
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
@@ -58,7 +59,7 @@ def main():
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
                HeliosMic(config, namespace, ros2),
                HeliosSpeaker(config, ros2),
-               HeliosHeadPosition(state_url, motion_gate=motion_gate)]
+               HeliosHeadPosition(state_url, motion_gate=motion_gate, motion_enabled=motion_enabled)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
