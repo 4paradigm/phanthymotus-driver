@@ -6,13 +6,15 @@ hardware_model: tron2
 image_name: limx-tron2
 port: 15791
 mcp_url: "http://localhost:15791/mcp"
-description: "TRON2 configuration detection, battery telemetry, skeleton, wheel-foot locomotion, arm and head servo, RGB and depth cameras, on-demand multi-view RGB photos with single-view cropping (vision_capture), presets, grippers, and person following. Pick-and-drop and closed-jaw vertical pressing or tapping use the selected left or right arm and its calibrated wrist camera."
+description: "TRON2 configuration detection, battery telemetry, skeleton, wheel-foot locomotion, arm and head servo, USB microphone and speaker, RGB and depth cameras, on-demand multi-view RGB photos with single-view cropping (vision_capture), presets, grippers, and person following. Pick-and-drop and closed-jaw vertical pressing or tapping use the selected left or right arm and its calibrated wrist camera."
 build_context_extras:
   - ../../common
 cards:
   - {name: loco_servo_arm, type: actuator}
   - {name: loco_leg, type: actuator}
   - {name: battery, type: sensor}
+  - {name: ext_mic, type: sensor}
+  - {name: speaker, type: actuator}
   - {name: joints, type: sensor}
   - {name: camera, type: sensor}
   - {name: camera_left, type: sensor}

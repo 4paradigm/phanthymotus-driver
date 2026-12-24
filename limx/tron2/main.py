@@ -66,7 +66,7 @@ def load_settings():
     plugins = config.get('plugins', {})
     allowed = ACTUATORS | READ_ONLY_CARDS
     if not isinstance(plugins, dict) or set(plugins) - allowed:
-        raise ValueError('Only TRON2 sensor, arm_control and gripper plugins may be configured')
+        raise ValueError('Only TRON2 sensor and actuator plugins may be configured')
     enabled = []
     for name, value in plugins.items():
         if not isinstance(value, dict) or type(value.get('enabled')) is not bool:
@@ -160,6 +160,8 @@ async def run():
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
     finally:
+        if adapter is not None:
+            await asyncio.to_thread(adapter.close_audio)
         if adapter is not None and adapter.follow_runtime is not None:
             await adapter.follow_runtime.close()
         if adapter is not None:

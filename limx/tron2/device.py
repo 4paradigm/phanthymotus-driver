@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 import aiohttp
 from aiohttp import web
 import vision_capture
+from audio import AudioCard, RosAudio
 from vendor import MoveError, RobotReader, validate_movej, reject_constant, motion_readiness
 from walk import Walk, form_number
 from sit_down import SitDown
@@ -37,7 +38,7 @@ LOG = logging.getLogger('tron2')
 VERSION = '0.26.0'
 IMAGE_SOURCES = {**CAMERA_SOURCES, **DEPTH_SOURCES}
 ACTUATORS = {'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose',
-             'head_visual_follow', 'vision_pick_and_drop', 'press', *GRIPPER_SIDES}
+             'head_visual_follow', 'vision_pick_and_drop', 'press', 'speaker', *GRIPPER_SIDES}
 PORT = 15791
 SERVER_NAME = 'LimX TRON2 Sensors and Arm Control'
 TOPICS = {name: '/limx_tron2/' + name for name in
@@ -45,7 +46,7 @@ TOPICS = {name: '/limx_tron2/' + name for name in
 # Existing skeleton topics remain public; all JSON sensors use this map.
 SENSOR_TOPICS = {'joints':'/limx_tron2/state/joints','battery':'/limx_tron2/state/battery',**TOPICS}
 # vision_capture is callable as an MCP actuator but never owns a motor.
-READ_ONLY_CARDS = set(SENSOR_TOPICS) | set(IMAGE_SOURCES) | {'vision_capture'}
+READ_ONLY_CARDS = set(SENSOR_TOPICS) | set(IMAGE_SOURCES) | {'vision_capture', 'ext_mic'}
 DESCRIPTIONS = {
     'battery':'TRON2 battery telemetry (read-only, 1 Hz). soc is remaining charge (0–100%), current is signed current in mA, and cycle is the nonnegative charge-cycle count. BMS voltage, current validity and update time, temperatures, and any additional bms_ fields retain their vendor representation. Null means no valid reading.',
     'joints':'TRON2 skeleton selected by vendor ACCID. DACH reports 16 joints, WF/SF report 10. Publishes vendor joint names, q/dq/tau, and a separate model resource. Lower-body imu_quat is reported in w,x,y,z order when available.',
@@ -74,6 +75,8 @@ class Adapter:
         self._admissions = 0
         self.settings = settings
         self.enabled = settings['enabled_cards']
+        self.audio_bus = RosAudio()
+        self.audio = {name: AudioCard(name, self.audio_bus) for name in ('ext_mic', 'speaker') if name in self.enabled}
         if set(self.enabled) - (READ_ONLY_CARDS | ACTUATORS):
             raise ValueError('Unknown TRON2 card in configuration')
         if 'head_visual_follow' in self.enabled and (not {'camera','move_head'} <= set(self.enabled) or not {'joint_state','joints'} & set(self.enabled)):
@@ -130,6 +133,14 @@ class Adapter:
         ctx = self.core_ssl
         return (isinstance(ctx, ssl.SSLContext) and ctx.check_hostname
                 and ctx.verify_mode == ssl.CERT_REQUIRED)
+
+    def close_audio(self):
+        for card in self.audio.values():
+            try:
+                card.close()
+            except Exception:
+                LOG.exception('Failed to close %s', card.name)
+        self.audio_bus.close()
 
     def pick_busy_reason(self, owner=None):
         # Called before admission and again from within the current motion.
@@ -310,6 +321,8 @@ class Adapter:
         if 'press' in self.enabled:
             tools.append(self.press.tool())
         for name in self.enabled:
+            if name in ('ext_mic', 'speaker'):
+                tools.append(self.audio[name].tool(metadata_properties()))
             if name not in SENSOR_TOPICS:
                 continue
             tools.append({'name': name, 'type': 'sensor', 'multiInstance': False,
@@ -376,6 +389,8 @@ class Adapter:
 
     def call(self, name, args):
         allowed = {'action', 'instance_id', '_trace_id'}
+        if name in ('ext_mic', 'speaker'):
+            allowed |= {'input_topic', 'volume', 'device'}
         if name == 'loco_servo_arm':
             allowed |= {'input_topic', 'input_topics', 'dry_run'}
         if name == 'head_visual_follow':
@@ -402,6 +417,10 @@ class Adapter:
             if not isinstance(value, str) or len(value) > 128 or any(
                     ord(c) < 32 or ord(c) == 127 for c in value):
                 raise ValueError('Invalid Core metadata: ' + key)
+        if name in ('ext_mic', 'speaker'):
+            if name not in self.audio:
+                raise ValueError('Unknown tool')
+            return self.audio[name].dispatch({k: v for k, v in args.items() if k not in ('instance_id', '_trace_id')})
         if name == 'vision_capture':
             if name not in self.enabled:
                 raise ValueError('Unknown tool')
@@ -630,6 +649,9 @@ class Adapter:
         return await asyncio.shield(self._lower_stop_task)
 
     async def execute_tool(self, name, args, *, follow_guard=None):
+        if name in ('ext_mic', 'speaker'):
+            # ALSA discovery, mixer calls and process teardown must not stall motion.
+            return await asyncio.to_thread(self.call, name, args)
         if name == 'model':
             deadline = time.monotonic() + self.settings['response_timeout_seconds']
             while time.monotonic() < deadline:
@@ -763,6 +785,8 @@ class Adapter:
                 try:
                     data = await self.execute_tool(params.get('name'), params.get('arguments', {}))
                     error = params.get('name') in self.vision_motions and data.get('state') == 'error'
+                    if params.get('name') in self.audio and params.get('arguments', {}).get('action', 'info') != 'info':
+                        error = data.get('state') == 'error'
                 except (ValueError, TypeError) as exc:
                     data, error = {'error': str(exc)[:240],
                         'read_only': params.get('name') not in self.enabled or params.get('name') not in ACTUATORS or

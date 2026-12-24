@@ -81,6 +81,28 @@ def check_camera_bus(topics):
         rclpy.shutdown()
 
 
+def check_audio(tool):
+    name, schema = tool['name'], tool['inputSchema']
+    props, params = schema['properties'], schema['x-action-params']
+    if (set(props['action']['enum']) != set(params) or not {'instance_id', '_trace_id'} <= set(props)
+            or tool['configSchema']['properties']['device']['type'] != 'string'):
+        raise ValueError('Invalid audio actions, metadata or USB device selector')
+    if name == 'ext_mic':
+        if (set(params) != {'start', 'stop', 'info'} or tool['topic_out'] != [
+                {'topic': '/limx_tron2/ext_mic/audio', 'format': 'audio/pcm-16k'}]):
+            raise ValueError('Unexpected external microphone contract')
+    elif (set(params) != {'start', 'stop', 'info', 'set_volume', 'get_volume'}
+          or schema.get('x-resource') != 'mouth' or tool['topic_in'] != [{'format': 'audio/pcm-16k'}]
+          or params['start']['params'] != ['input_topic'] or params['set_volume']['params'] != ['volume']
+          or props['volume'] != {'type': 'integer', 'minimum': 0, 'maximum': 100}):
+        raise ValueError('Unexpected speaker contract')
+    reply = rpc('tools/call', {'name': name, 'arguments': {'action': 'info'}})
+    status = json.loads(reply['content'][0]['text'])
+    if (reply.get('isError') or status.get('read_only') is not True or status.get('motion_sent') is not False
+            or status.get('format') != 'audio/pcm-16k' or 'state' not in status):
+        raise ValueError('Audio info request failed: ' + name)
+
+
 def run_check(timeout=20, camera=False):
     deadline = time.monotonic() + timeout
     reason = 'Service is not ready'
@@ -108,9 +130,12 @@ def run_check(timeout=20, camera=False):
                 schema.get('x-resource')!=['arm_l','arm_r','head']:
             raise ValueError('Pose schema or shared physical resources differ')
     names = {tool['name'] for tool in tools}
-    expected = {**dict.fromkeys(CARDS | {'battery'} | set(CAMERA_SOURCES) | set(DEPTH_SOURCES), 'sensor'), 'vision_capture':'actuator', 'vision_pick_and_drop':'actuator', 'press':'actuator', 'loco_servo_arm':'actuator', 'loco_leg':'actuator', 'arm_control': 'actuator', 'pose': 'actuator', 'move_head': 'actuator', 'gripper': 'actuator', 'model': 'resource', 'head_visual_follow':'actuator'}
+    expected = {**dict.fromkeys(CARDS | {'battery'} | set(CAMERA_SOURCES) | set(DEPTH_SOURCES), 'sensor'), 'ext_mic': 'sensor', 'speaker': 'actuator', 'vision_capture':'actuator', 'vision_pick_and_drop':'actuator', 'press':'actuator', 'loco_servo_arm':'actuator', 'loco_leg':'actuator', 'arm_control': 'actuator', 'pose': 'actuator', 'move_head': 'actuator', 'gripper': 'actuator', 'model': 'resource', 'head_visual_follow':'actuator'}
     if not CARDS <= names or names - set(expected) or any(tool['type'] != expected[tool['name']] for tool in tools):
         raise ValueError('Expected skeleton sensor, optional camera/arm_control and model resource')
+    for tool in tools:
+        if tool['name'] in ('ext_mic', 'speaker'):
+            check_audio(tool)
     capture = next((tool for tool in tools if tool['name'] == 'vision_capture'), None)
     if capture:
         schema = capture['inputSchema']

@@ -6,6 +6,8 @@
 | --- | --- | --- | --- |
 | `joints` | sensor | 按ACCID选择DACH上肢16轴、WF轮足或SF足式10轴；独立model提供URDF | `/limx_tron2/state/joints`（sensor/skeleton） |
 | `battery` | sensor | 1Hz发布soc、current、cycle；无效值为null | `/limx_tron2/state/battery`（data/json） |
+| `ext_mic` | sensor | 外接 USB 麦克风，显式启动后每 32 ms 发布 512 个样本 | `/limx_tron2/ext_mic/audio`（audio/pcm-16k） |
+| `speaker` | actuator | USB 扬声器播放或调节音量，仅占用 `mouth` | 输入 audio/pcm-16k |
 | `loco_leg` | actuator | stand_up、sit_down、move、stop_move；轮足速度与时间控制 | 无 |
 | `loco_servo_arm` | actuator | 双臂14轴、双夹爪2维与头部2轴；关节rad、夹爪0～1 | 输入control/joint |
 | `pose` | actuator | salute/wave/welcome预设轨迹；挥手含右夹爪一次开合；整套ACP完成 | 无；详情显示共享双臂任务 |
@@ -108,9 +110,17 @@ VOP发布时间、可选处理耗时、本地接收时间只用于新鲜度/重�
 - 厂家关节时间戳的时钟及单位尚未验证，因此 `robot_timestamp` 仅作为原始值保留，`measurement_time_verified` 为 `false`。接收年龄不能证明测量数据的真实年龄。
 - 默认超过5秒没有对应数据则`available: false`、`sample_status: stale`、缓存`data: null`。骨架发布空joints与不可用状态。断连时立即清空。
 
-关节传感器start/stop兼容单实例生命周期，不启动/停止机器人，也不停止后台采样。info读取缓存，不额外请求机器人。camera的start/stop实际开启/释放只读视频连接。公开传感器及 arm_control/pose/move_head/gripper/head_visual_follow/loco_leg/loco_servo_arm/vision_capture/vision_pick_and_drop/press 动作卡片和 model resource；不提供独立robot_status/reset_pose卡片或助手卡片。
+关节传感器start/stop兼容单实例生命周期，不启动/停止机器人，也不停止后台采样。info读取缓存，不额外请求机器人。camera的start/stop实际开启/释放只读视频连接。公开传感器及 arm_control/pose/move_head/gripper/head_visual_follow/loco_leg/loco_servo_arm/vision_capture/vision_pick_and_drop/press/speaker 动作卡片和 model resource；不提供独立robot_status/reset_pose卡片或助手卡片。
 
 兼容Agent Core自动注入的instance_id和_trace_id：最长128字符、无控制字符，不参与机器人请求或回显。关节传感器通过内部info查看当前原始缓存。
+
+## USB 音频（可选）
+
+两张卡默认启用，但驱动启动、卡片发现和 `info` 都不访问 ALSA。`config` 的 `device` 留空时，按方向选择第一张同时出现在 `/proc/asound/cards`（`USB-Audio`）和 `arecord -l` 或 `aplay -l` 中的设备，排除板载 HDA / APE。多设备时可分别指定 `P10` 或 `plughw:CARD=P10,DEV=0`，不要填写声卡序号。先 `stop` 再切换设备；拔出后通过 `info.last_error` 查看原因，重新插入后再次 `start`，无需重建容器。
+
+- `ext_mic.start` 发布 `audio_msgs/msg/AudioChunk`，格式为 16 kHz 单声道 S16_LE，每帧 1024 字节，QoS 为 BEST_EFFORT、KEEP_LAST 10、VOLATILE。未接 USB 麦克风时返回 `state: error`，不影响其他卡片。
+- 将 TTS 或远程麦克风的话题接到 `speaker`，`start` 需要 `input_topic`，`stop` 释放订阅和播放进程。兼容 `pcm_16k_16bit_mono`，每条消息上限 256 KiB。TTS / 文件流最多缓存 3000 ms；`/remote_control/mic` 最多缓存 288 ms，积压时跳过静音帧。音频使用独立 ROS 节点和执行线程，可与运动并行。
+- `speaker.get_volume` 读当前播放音量；`set_volume` 接受整数 `volume`（0～100），非零时解除支持开关的控件静音。Poly Sync 10 通过 `PCM,0` 调音，`plughw` 将 16 kHz 单声道转换为设备原生 48 kHz 双声道。
 
 ## 配置
 
@@ -144,7 +154,7 @@ PR 构建完成后，使用机器人评论给出的新镜像 / Try it 链接部�
 3. Core 信任证书是实际文件。HTTPS 保持证书及主机名验证；`TRON2_AGENT_CORE_URL` 的主机名必须与证书 SAN 匹配。需要时使用证书包含的主机名，并相应调整 Compose 的 `extra_hosts`；不要关闭 TLS 验证。
 4. MCP 端口 15791 未被其他本地原型占用。
 
-通过 WebSocket 采样和显式 MoveJ 调用，仅将本机保存的home目录只读挂载到`/config/tron2`；不挂载 `/dev`、Docker socket或可写控制目录，也不需要 privileged 或 GPU runtime。容器使用只读根文件系统和临时 `/tmp`；ROS2 日志显式写入 `/tmp/ros-log`；`restart: always`。
+本机保存的 home 目录只读挂载到 `/config/tron2`。为支持 USB 热插拔，按 Helios 方案只读挂载 `/dev:/dev:ro`，设备 cgroup 仅额外允许 ALSA 字符设备 `c 116:* rw`，并保留容器私有 `/dev/shm`。不挂载 PulseAudio 或 Docker socket，不使用 privileged 或 GPU runtime。容器保留只读根文件系统、`cap_drop: [ALL]`、`no-new-privileges` 和临时 `/tmp`；ROS2 日志写入 `/tmp/ros-log`；`restart: always`。
 
 如果同机部署过早期复位原型，先备份其文件，再停止旧服务以释放 15791，并在 Motus 设置中移除旧复位服务注册及画布卡片。本驱动注册名称为 **LimX TRON2 Sensors and Arm Control**；不会自动删除旧容器、旧注册或已保存的姿态文件。
 
@@ -157,7 +167,7 @@ sudo docker exec embodied-limx-tron2 python3 /work/check.py
 # 或：python3 limx/tron2/check.py
 ```
 
-脚本等待就绪，检查Core注册、joint_state骨架sensor、可选camera/arm_control、`vision_capture` 只读声明及model类型、骨架格式和URDF名称，验证生命周期及关节接收时间更新。它不调用move/raise_to_workbench/reset，也不验证真实运动。
+脚本等待就绪，检查Core注册、joint_state骨架sensor、可选camera/arm_control、`vision_capture` 只读声明、音频卡的契约及缓存 `info`（不录音、不播放、不调音）和model类型、骨架格式和URDF名称，验证生命周期及关节接收时间更新。它不调用move/raise_to_workbench/reset，也不验证真实运动。
 
 升级后刷新Motus，移除画布上的旧robot_status、reset_pose、joint_angles、battery_state实例，重新添加joints以更新缓存的渲染格式。相机、骨架与运动卡片按需添加；视觉跟随卡片单独放置，只需camera与VOP连线；model由骨架组件自动读取，不需要手动执行或连接。开启后从监控查看joints的当前构型骨架。监控和查看数据流均加载同一model资源；升级后应重新加载组件以更新缓存。断连/过期发布空joints列表和不可用诊断，原始info缓存data为null。恢复并收到新关节回复后更新骨架。已保存画布不会随tools/list改变而自动删除旧实例；部署工具不得在未确认时覆写整张画布。
 
@@ -221,7 +231,7 @@ reset自动复位检查与动作完成跟踪为同一个过程，无需另调ver
 - 只有验证成功且回调送达才释放本地所有权。反馈验证失败或回调无法送达会保留blocked_requires_operator_check，阻止新的运动。失败通知和Core超时不会物理停止机械臂；现场确认停止、处理原因后再重启驱动。内部start/stop不会清除该状态，stop仍不是急停。
 - 进程正常关闭时终止验证任务并报告error，说明运动可能继续；不发送停机、复位或第二条运动命令。进程强制退出无法保证回调，Core保留arm_control的200秒超时兜底。
 
-Dockerfile按dpkg实际安装状态检查python3-pip和ca-certificates，仅缺少时执行apt更新/安装；基础镜像已提供的包不重复安装。动作完成机制沿用既有依赖，不新增设备权限或资源资产。
+Dockerfile 在独立阶段用 colcon 构建 `audio_msgs`，运行镜像按 dpkg 状态补齐 python3-pip、ca-certificates 和 alsa-utils。镜像导入检查和启动入口均加载 `/audio_ws/install/setup.bash`。
 
 `requirements.txt` 中的 `aiohttp` 和 `PyYAML` 是既有的 HTTP/WebSocket 和配置解析依赖。`pick_place/geometry.py` 使用 `numpy>=1.21,<2` 进行标定和 RGB-D 投影。ROS Humble 基础镜像 `release.261214.4490f01` 预装了 NumPy 1.21.5，pip 可直接复用，无需再安装约 59 MB 的 NumPy 1.26.4 wheel。
 

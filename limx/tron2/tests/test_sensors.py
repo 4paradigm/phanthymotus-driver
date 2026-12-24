@@ -877,13 +877,13 @@ class PackagingTests(unittest.TestCase):
         from device import VERSION
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for name in ('main.py','device.py','vendor.py','arm_servo.py','stand.py','sit_down.py','walk.py','state.py','reset.py','workbench.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','vision_capture.py','depth_camera.py','ros2.py','config.yaml'):
+            for name in ('main.py','device.py','audio.py','vendor.py','arm_servo.py','stand.py','sit_down.py','walk.py','state.py','reset.py','workbench.py','skeleton.py','completion.py','trajectory.py','pose.py','head.py','gripper.py','camera.py','vision_capture.py','depth_camera.py','ros2.py','config.yaml'):
                 shutil.copyfile(DRIVER/name, root/name)
             shutil.copytree(DRIVER/'resource', root/'resource')
             shutil.copytree(DRIVER/'head_follow', root/'head_follow')
             shutil.copytree(DRIVER/'pick_place', root/'pick_place')
             shutil.copytree(DRIVER.parents[1]/'common', root/'common')
-            script = ('from pathlib import Path; import main, device, vendor, state, workbench, ros2, common, skeleton, vision_capture, PIL.Image, depth_camera, pick_place.press; '
+            script = ('from pathlib import Path; import main, device, audio, vendor, state, workbench, ros2, common, skeleton, vision_capture, PIL.Image, depth_camera, pick_place.press; '
                 'assert "<robot" in skeleton.model()["urdf"]; '
                 'assert device.VERSION == '+repr(VERSION)+'; assert Path(common.__file__).parent.resolve() == Path('+
                 repr(str(root/'common'))+').resolve()')
@@ -930,7 +930,7 @@ class PackagingTests(unittest.TestCase):
                 with patch.dict(os.environ,CONFIG_PATH=str(path)), self.assertRaisesRegex(ValueError, 'read-only sensor'): load()
                 path.write_text(yaml.safe_dump(config))
                 with patch.dict(os.environ,CONFIG_PATH=str(path)):
-                    self.assertEqual(set(load()['enabled_cards']),{'battery', 'joints', 'loco_leg', 'loco_servo_arm', 'arm_control', 'move_head', 'pose', 'gripper', 'camera', 'camera_left', 'camera_right', 'head_visual_follow', 'camera_left_depth', 'camera_right_depth', 'vision_capture', 'vision_pick_and_drop', 'press'})
+                    self.assertEqual(set(load()['enabled_cards']),{'battery', 'joints', 'loco_leg', 'loco_servo_arm', 'arm_control', 'move_head', 'pose', 'gripper', 'camera', 'camera_left', 'camera_right', 'head_visual_follow', 'camera_left_depth', 'camera_right_depth', 'vision_capture', 'vision_pick_and_drop', 'press', 'ext_mic', 'speaker'})
 
     def test_camera_only_and_fixed_source_configuration(self):
         load = self.function('load_settings')
@@ -1010,7 +1010,22 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('ROS_LOG_DIR=/tmp/ros-log', fragment['environment'])
         self.assertIn('ENV ROS_LOG_DIR=/tmp/ros-log', (DRIVER/'Dockerfile').read_text())
         self.assertNotIn('privileged',fragment)
-        self.assertFalse(any('/dev' in v or 'docker.sock' in v or 'runstate' in v for v in fragment['volumes']))
+        self.assertIs(fragment['read_only'], True)
+        self.assertEqual(fragment['cap_drop'], ['ALL'])
+        self.assertEqual(fragment['security_opt'], ['no-new-privileges:true'])
+        self.assertEqual(fragment['device_cgroup_rules'], ['c 116:* rw'])
+        self.assertEqual([v for v in fragment['volumes'] if '/dev' in v], ['/dev:/dev:ro'])
+        self.assertFalse(any('docker.sock' in v or 'runstate' in v or 'pulse' in v for v in fragment['volumes']))
+
+    def test_audio_message_overlay_and_runtime(self):
+        image = (DRIVER/'Dockerfile').read_text()
+        self.assertIn('colcon build --packages-select audio_msgs', image)
+        self.assertIn('COPY --from=audio-msgs /audio_ws/install /audio_ws/install', image)
+        self.assertIn('alsa-utils', image)
+        self.assertIn('from audio_msgs.msg import AudioChunk', image)
+        self.assertEqual(image.count('source /audio_ws/install/setup.bash'), 2)
+        self.assertEqual((DRIVER/'audio_msgs/msg/AudioChunk.msg').read_text().splitlines(),
+                         ['std_msgs/Header header', 'string format', 'uint8[] data'])
 
 
 if __name__ == '__main__':

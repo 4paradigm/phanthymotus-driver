@@ -5,11 +5,15 @@ limx-tron2:
   read_only: true
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
+  # Allow ALSA hot-plug without pinning the current device numbers.
+  device_cgroup_rules: ["c 116:* rw"]
   tmpfs:
     - /tmp:rw,nosuid,nodev,noexec,size=16m
+    - /dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777
   extra_hosts:
     - "phanthy-motus:127.0.0.1"
   volumes:
+    - /dev:/dev:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - ${TRON2_CA_CERT:-/opt/phanthy-motus/data/certs/cert.pem}:/certs/core.pem:ro
     - /opt/phanthy-motus/data/tron2:/config/tron2:ro
