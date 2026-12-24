@@ -456,8 +456,9 @@ class HeliosHead:
             with self.lock:
                 if self.completion_failed:
                     error = f"{self.last_error}。{COMPLETION_ERROR}" if self.last_error else COMPLETION_ERROR
-                    return {"state": "error", "motion_enabled": self.motion_enabled,
-                            "completion_failed": True, "error": error}
+                    return {"state": "ready" if action == "start" else "error",
+                            "motion_enabled": self.motion_enabled, "completion_failed": True,
+                            "error": error}
                 info = {"state": "ready", "motion_enabled": self.motion_enabled}
                 if action == "start":
                     return info

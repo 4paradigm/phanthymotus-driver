@@ -1100,7 +1100,8 @@ def test_unconfirmed_completion_blocks_next_motion(monkeypatch, capsys, reply_wr
         driver.dispatch("config", {"head_control": mode})
         for action in ("start", "info"):
             reply = driver.dispatch(action, {})
-            assert reply["state"] == "error" and reply["completion_failed"]
+            assert reply["state"] == ("ready" if action == "start" else "error")
+            assert reply["completion_failed"]
             assert "重启驱动" in reply["error"]
     assert "回执未获 Core 确认" in driver.dispatch("reset", {"confirm_motion": True})["error"]
     assert enabled_driver().dispatch("info", {})["completion_failed"] is False
@@ -1117,7 +1118,8 @@ def test_callback_exception_keeps_motion_blocked(monkeypatch, capsys, failure):
 
     assert type(failure).__name__ in capsys.readouterr().out
     assert driver.dispatch("info", {})["completion_failed"] is True
-    assert driver.dispatch("start", {})["state"] == "error"
+    assert driver.dispatch("start", {})["state"] == "ready"
+    assert driver.dispatch("start", {})["completion_failed"] is True
     assert "回执未获 Core 确认" in driver.dispatch("nod", {"confirm_motion": True})["error"]
 
 
@@ -1127,6 +1129,7 @@ def test_lost_completion_does_not_hide_unconfirmed_stop():
     driver.last_error = "未确认头部停止"
     for action in ("start", "info"):
         reply = driver.dispatch(action, {})
+        assert reply["state"] == ("ready" if action == "start" else "error")
         assert driver.last_error in reply["error"] and "重启驱动" in reply["error"]
 
 
