@@ -340,6 +340,14 @@ class ValidationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             plugin.dispatch("fly", {})
 
+        # Non-finite or string numeric arguments fail in dispatch without starting a worker.
+        for bad in ({"x": "0.5"}, {"yaw_deg": float("nan")}, {"x": True}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    plugin.dispatch("move", bad)
+                self.assertIsNone(plugin._active)
+                self.assertEqual(device.commands, [])
+
 
 class ClosedLoopConvergenceTest(unittest.TestCase):
     def test_forward_backward_and_omnidirectional_lateral_moves(self):

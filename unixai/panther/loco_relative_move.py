@@ -46,9 +46,10 @@ DEFAULT_YAW_TOL_DEG = 1.5
 DEFAULT_YAW_AIM_DEG = 0.8
 
 # --- Internal controller/guard constants (conservative engineering estimates) ---
-# Sustained-overspeed abort (cf. unitree/g1/relative_feedback.py) is intentionally
-# omitted on this wheeled chassis: movebase3_drive_controller enforces a verified
-# cmd_vel_timeout <= 0.5 s and /cmd_vel outputs are hard-clamped to base_drive caps.
+# The loop enforces the selected tier speed (slow/normal/fast); _publish_bounded
+# hard-clamps to Panther's base_drive ceiling as a last-resort guard.
+# Note: this card does not enforce a sustained-overspeed latch on measured /odom
+# twist (see README.md residual-risk note for external /cmd_vel authorities).
 DEFAULT_COMPLETION_TIMEOUT_S = 120
 DEFAULT_MAX_MOTION_TIMEOUT_S = 100.0
 DEFAULT_KP_LINEAR = 1.2
@@ -88,7 +89,7 @@ DEFAULT_SETTLE_LINEAR_MPS = 0.02
 DEFAULT_SETTLE_ANGULAR_DEG_S = 2.0
 
 DEFAULT_MAX_CORRECTIONS = 2
-DEFAULT_STOP_PUBLISH_DURATION_S = 0.5
+DEFAULT_STOP_PUBLISH_DURATION_S = 1.0     # Matches base_drive.stop_publish_duration_s
 
 SPEED_TIERS = ("slow", "normal", "fast")
 DEFAULT_SPEED_PRESETS = {
@@ -246,7 +247,11 @@ class LocoRelativeMovePlugin:
             raise ValueError("stop_repetitions must be a positive integer")
         self._stop_repetitions = raw_stop_reps
         self._stop_publish_duration_s = _positive_number(
-            self._cfg.get("stop_publish_duration_s", DEFAULT_STOP_PUBLISH_DURATION_S), "stop_publish_duration_s"
+            self._cfg.get(
+                "stop_publish_duration_s",
+                drive_cfg.get("stop_publish_duration_s", DEFAULT_STOP_PUBLISH_DURATION_S),
+            ),
+            "stop_publish_duration_s",
         )
         self._stop_match_timeout_s = _positive_number(
             self._cfg.get("stop_match_timeout_s", drive_cfg.get("stop_match_timeout_s", DEFAULT_STOP_MATCH_TIMEOUT_S)),
@@ -482,6 +487,7 @@ class LocoRelativeMovePlugin:
         max_angular_rad_s = math.radians(max_angular_deg_s)
         timeout_s = self._compute_timeout_s(x, y, yaw_deg, max_linear_mps, max_angular_deg_s)
 
+        # Fast non-blocking state & non-servo ownership check before any ROS wait.
         with self.device._base_gate:
             with self._state_lock:
                 if self._closed:
@@ -512,12 +518,21 @@ class LocoRelativeMovePlugin:
                     "stop_confirmed": True,
                     "obstacle_avoidance": False,
                 }
-
-            # Run all read-only preflight checks (non-servo owners, controller/topic
-            # readiness, and initial /odom) BEFORE pausing base_servo so a refused
-            # move never stops a live streaming policy.
             self.device.base_check_non_servo_available(self.NAME)
-            topic, cmd_topics = self.device.relative_move_prepare()
+
+        # Run read-only ROS preflight (controller/cmd_vel_timeout/topic match) OUTSIDE
+        # _base_gate so slow ROS service waits never block base_servo's 10 ms watchdog.
+        topic, cmd_topics = self.device.relative_move_prepare()
+
+        with self.device._base_gate:
+            with self._state_lock:
+                if self._closed:
+                    raise RuntimeError("loco_relative_move is shutting down")
+                if self._stop_unconfirmed:
+                    raise RuntimeError("previous loco_relative_move stop is unconfirmed; call stop first")
+                if self._active is not None:
+                    raise RuntimeError("loco_relative_move is already running; stop or cancel it first")
+            self.device.base_check_non_servo_available(self.NAME)
 
             tracker = self._make_tracker()
             try:

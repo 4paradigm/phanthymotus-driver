@@ -216,8 +216,12 @@ It reuses Panther's domain-0 `/odom` stream with unwrapped yaw, freshness checks
 `_odom_segment` continuity, and pose-jump guards, running a 20 Hz proportional
 deceleration loop on `/cmd_vel` with settle verification, stall/timeout
 watchdogs, confirmed zero-velocity stop, interrupt hooks, and ACP completion
-callbacks. **Scope boundary:** pure odometry local closed-loop control only;
-it does not perform LiDAR obstacle avoidance.
+callbacks. **Scope boundary & residual risks:** pure odometry local closed-loop
+control only; it does not perform LiDAR obstacle avoidance and does not enforce
+a sustained-overspeed latch on measured `/odom` twist (if an external vendor or
+remote-control authority drives the base simultaneously on `/cmd_vel`, the card
+relies on its jump/stall/timeout guards and operator stop rather than an
+overspeed abort).
 
 ## Controlled mapping and navigation
 
