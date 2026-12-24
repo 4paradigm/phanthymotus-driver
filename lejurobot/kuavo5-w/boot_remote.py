@@ -68,6 +68,8 @@ class BootRemote:
             self.bundle.sensors.require_profile()
         except RuntimeError:
             return 'waiting_for_robot_identity'
+        if boot.get('g12_source_configured') is False:
+            return 'waiting_for_g12_source_unconfigured'
         if (not isinstance(boot.get('g12_owner'), str) or not boot['g12_owner'].startswith('/')
                 or type(boot.get('g12_age_s')) not in (int, float)
                 or not 0 <= boot['g12_age_s'] <= .3 or boot.get('g12_neutral') is not True):
@@ -140,15 +142,15 @@ class BootRemote:
                     self.status = {'state': 'waiting', 'stage': 'waiting_for_transition',
                                    'motion_target_sent': False}
                     return False
-            if not b.spatial.store.claim_boot_remote(identity):
-                self.status = {'state': 'skipped', 'reason': 'boot_permit_already_consumed'}
-                return True
             if (self.cancelled or self.closed.is_set() or not within_window or boot['age_s'] > 1.
                     or blocked or b._transition is not None):
                 self.status = {'state': 'skipped', 'reason': 'boot_window_expired_or_control_already_used'}
                 return True
             if b.state.confirmed_enable() is not False:
                 self.status = {'state': 'skipped', 'reason': 'boot_remote_requires_confirmed_initial_pause'}
+                return True
+            if not b.spatial.store.claim_boot_remote(identity):
+                self.status = {'state': 'skipped', 'reason': 'boot_permit_already_consumed'}
                 return True
             self.status = {'state': 'preparing', 'message': 'Preparing G12 remote control; no motion target is sent.'}
         try:

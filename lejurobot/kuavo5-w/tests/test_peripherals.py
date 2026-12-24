@@ -318,20 +318,22 @@ class PeripheryTests(unittest.TestCase):
         self.periphery._on_laser_mount({'data': json.dumps(bad_tf)})
         iface = self.periphery.dispatch('laser_scan', 'info')['scan_interface']
         self.assertEqual(iface['mount_to_base']['source'], 'unverified')
-        # Explicit verified config mount works without live TF.
+        # Explicit config mount works without live TF, but config may only
+        # claim provenance an operator can supply (vendor-spec/urdf).
         configured = peripherals_module.Peripherals(
             self.ros, FakeNode(), 'test',
-            laser_mount={'x': 0.2, 'y': -0.01, 'yaw': 0.05, 'source': 'measured'},
+            laser_mount={'x': 0.2, 'y': -0.01, 'yaw': 0.05, 'source': 'vendor-spec'},
         )
         self.assertEqual(
             configured.dispatch('laser_scan', 'info')['scan_interface']['mount_to_base'],
-            {'x': 0.2, 'y': -0.01, 'yaw': 0.05, 'source': 'measured'},
+            {'x': 0.2, 'y': -0.01, 'yaw': 0.05, 'source': 'vendor-spec'},
         )
-        with self.assertRaises(ValueError):
-            peripherals_module.Peripherals(
-                self.ros, FakeNode(), 'test',
-                laser_mount={'x': 0.2, 'y': 0.0, 'yaw': 0.0, 'source': 'custom_vendor'},
-            )
+        for bad_source in ('measured', 'chassis_sdk', 'custom_vendor'):
+            with self.assertRaises(ValueError):
+                peripherals_module.Peripherals(
+                    self.ros, FakeNode(), 'test',
+                    laser_mount={'x': 0.2, 'y': 0.0, 'yaw': 0.0, 'source': bad_source},
+                )
 
     def test_depth_alias_preserves_bytes_capture_header_and_lifecycle(self):
         self.periphery.dispatch('camera_depth', 'start')

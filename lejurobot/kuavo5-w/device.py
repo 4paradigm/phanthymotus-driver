@@ -166,7 +166,7 @@ class RobotState:
                     in ('external', 'service') else None,
                 'error': _safe_log(value['error'], 100) if isinstance(value.get('error'), str) else None,
                 'meaning': 'boot_result_not_current_control_state'}
-            for key in ('boot_id', 'ready_age_s', 'g12_owner', 'g12_age_s', 'g12_neutral'):
+            for key in ('boot_id', 'ready_age_s', 'g12_owner', 'g12_age_s', 'g12_neutral', 'g12_source_configured'):
                 self._controller_boot[key] = value.get(key)
             self._controller_boot_at = time.monotonic()
 

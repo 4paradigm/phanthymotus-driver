@@ -283,6 +283,8 @@ def run(version, adopt_existing=False):
         with lock:
             owner = measured.get('g12_owner')
         update(g12_neutral=g12_neutral(msg, owner), g12_at=time.monotonic())
+    workspace = os.environ.get('KUAVO_ROS_CONTROL_WS_PATH', '').strip()
+    update(g12_source_configured=bool(workspace))
     def monitor_g12_owner():
         # This optional XMLRPC/process probe must never stall the 5Hz boot
         # heartbeat or turn a joystick-node timeout into a controller fault.
@@ -290,8 +292,7 @@ def run(version, adopt_existing=False):
             try:
                 with xmlrpc.client.ServerProxy(os.environ['ROS_MASTER_URI'], transport=TimeoutTransport()) as master:
                     code, _, system_state = master.getSystemState('/kuavo5w_g12_readonly')
-                    owner = g12_owner(system_state, master,
-                        os.environ.get('KUAVO_ROS_CONTROL_WS_PATH', '')) if code == 1 else None
+                    owner = g12_owner(system_state, master, workspace) if code == 1 else None
             except Exception:
                 owner = None
             with lock:
@@ -357,6 +358,7 @@ def run(version, adopt_existing=False):
             with lock:
                 age = max(0., now-measured['g12_at']) if 'g12_at' in measured else None
                 status.update(g12_owner=measured.get('g12_owner'), g12_age_s=age,
+                    g12_source_configured=measured.get('g12_source_configured'),
                     g12_neutral=bool(measured.get('g12_owner')) and measured.get('g12_neutral') is True
                         and age is not None and age <= .3
                         and 0 <= now-measured.get('g12_owner_at', 0) <= 3.)

@@ -23,14 +23,17 @@ CAMERAS = {'camera_left': ('/camera_1/color/image_raw/compressed', '/camera_left
 DEPTH_FORMAT = 'image/depth-zlib'
 DEPTH_BYTES = 640 * 480 * 2
 VERIFIED_SCAN_MOUNT_SOURCES = ('measured', 'chassis_sdk', 'vendor-spec', 'urdf')
+# Operator config may only claim provenance it can actually supply; measured
+# and chassis_sdk are reserved for the calibration/relay paths.
+CONFIG_SCAN_MOUNT_SOURCES = ('vendor-spec', 'urdf')
 
 
-def validate_scan_mount(mount):
+def validate_scan_mount(mount, sources=VERIFIED_SCAN_MOUNT_SOURCES):
     if not isinstance(mount, dict):
         raise ValueError('laser_mount must be a mapping')
     source = mount.get('source')
-    if source not in VERIFIED_SCAN_MOUNT_SOURCES:
-        raise ValueError(f'laser_mount.source must be one of {VERIFIED_SCAN_MOUNT_SOURCES}')
+    if source not in sources:
+        raise ValueError(f'laser_mount.source must be one of {sources}')
     values = {}
     for key in ('x', 'y', 'yaw'):
         val = mount.get(key)
@@ -111,7 +114,7 @@ class Peripherals:
         self._lock = threading.RLock()
         self._closed = False
         self._camera_ensure = camera_ensure
-        self._configured_laser_mount = validate_scan_mount(laser_mount) if laser_mount is not None else None
+        self._configured_laser_mount = (validate_scan_mount(laser_mount, CONFIG_SCAN_MOUNT_SOURCES) if laser_mount is not None else None)
         self._laser_mount_status, self._laser_mount_at = {}, 0.
         self._generation = None
         self._running, self._data, self._seen = set(), {}, {}

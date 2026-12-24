@@ -138,6 +138,21 @@ class BootRemoteTests(unittest.TestCase):
         bundle.chassis.enable_remote_for_boot.assert_called_once_with()
         self.assertEqual(observe.call_count, 2)
 
+    def test_transient_block_does_not_consume_boot_permit(self):
+        bundle, boot = _make_bundle(self.store, enabled=False)
+        boot['g12_source_configured'] = False
+        br = BootRemote(bundle, enabled=True)
+        self.assertFalse(br.attempt())
+        self.assertEqual(br.info()['stage'], 'waiting_for_g12_source_unconfigured')
+        boot['g12_source_configured'] = True
+        bundle._transition = {'action': 'prepare_chassis'}
+        self.assertFalse(br.attempt())
+        self.assertEqual(br.info()['stage'], 'waiting_for_transition')
+        bundle._transition = None
+        self.assertTrue(br.attempt())
+        self.assertEqual(br.info()['state'], 'ready')
+        bundle.chassis.enable_remote_for_boot.assert_called_once_with()
+
     def test_waits_through_transient_transition_and_slow_chassis_boot(self):
         bundle, boot = _make_bundle(self.store, enabled=False)
         boot['ready_age_s'] = 90.0
