@@ -23,7 +23,7 @@ def teach_tool(name: str) -> dict:
         "start": (["dry_run", "confirm"], f"启动{title}卡片。{mode}"),
         "stop": ([], f"停用卡片。{stop}"),
         "config": (["dry_run", "confirm"], mode),
-        "info": ([], f"返回{title}能力与状态"),
+        "info": ([], f"查看{title}能力、手拖可用性和只读重力负载估计。live_ready 仅表示回放条件"),
         "status": ([], "查看当前进度和最近一次结果"),
     }
     # Canvas can send hidden selects with the first option selected.
@@ -40,9 +40,9 @@ def teach_tool(name: str) -> dict:
     if points:
         actions.update({
             "list": (["side"], "列出点位和序列"),
-            "begin_drag": (["side", "confirm"], "当前版本不支持重力补偿拖动，请使用 record_point 记录实测角度"),
-            "end_drag": ([], "当前版本不支持重力补偿拖动"),
-            "record_point": (["side", "name"], "记录所选手臂的实测关节位置"),
+            "begin_drag": (["side", "confirm"], "手拖需要控制器支持。当前不可用，请勿扳动机械臂"),
+            "end_drag": ([], "当前没有可退出的手拖模式"),
+            "record_point": (["side", "name"], "只读取当前关节角度，不会释放机械臂"),
             "save_sequence": (["side", "name", "point_names"], "按给定点名顺序保存序列"),
             "preview": (["side", "kind", "name"], "查看目标点与当前关节角度的差值及限位余量"),
             "play": (["side", "kind", "name", "speed_pct", "blend_deg", "confirm"],
@@ -64,7 +64,7 @@ def teach_tool(name: str) -> dict:
     else:
         actions.update({
             "list": (["side"], "列出已保存的轨迹"),
-            "start_recording": (["side", "name", "confirm"], "被动录制已有的关节运动，每次需 confirm=true"),
+            "start_recording": (["side", "name", "confirm"], "仅采集关节反馈，不会释放机械臂。每次需 confirm=true"),
             "stop_recording": ([], "结束录制并保存轨迹"),
             "preview": (["side", "name"], "查看时长、起终点、限位余量及真机可用倍率 allowed_rates"),
             "play": (["side", "name", "timing", "rate", "speed_pct", "confirm"],

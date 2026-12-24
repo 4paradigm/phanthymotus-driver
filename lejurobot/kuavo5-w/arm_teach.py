@@ -11,10 +11,14 @@ from pathlib import Path
 from uuid import uuid4
 
 from common.snapshot_archive import AdmittedAction, CompletionGate, acp_notify
+from arm_teach_gravity import holding_torques
 from arm_teach_live import ARM_SLICE, PERIOD, ArmStream, arm_snapshot, require_ready
 from arm_teach_plan import live_rates, peak_speed, plan_motion, sample, trim_frames
 from arm_teach_schema import RATES, SIDES, teach_tool
 from arm_teach_store import MAX_FRAMES, MAX_SECONDS, RECORD_HZ, TeachStore, validate_name
+
+
+DRAG_UNAVAILABLE = '当前控制器未提供已验证的双臂独立重力补偿与控制权交还接口，未进入手拖模式。请勿扳动机械臂。'
 
 
 def _degrees(q):
@@ -286,7 +290,8 @@ class ArmTeachPlugin:
 
     def _status(self):
         result = {'state': 'ready' if self._ready else 'idle', 'last_result': self._last,
-                  'recording': False, 'actuation_enabled': self._ready and not self._dry_run}
+                  'recording': False, 'drag_enabled': False,
+                  'actuation_enabled': self._ready and not self._dry_run}
         if self._take:
             take = self._take
             result.update(state='running', recording=True, side=take.side, name=take.name,
@@ -354,12 +359,20 @@ class ArmTeachPlugin:
         if action in ('info', 'status'):
             result = self._status()
             if action == 'info':
-                result.update(sides=list(SIDES), gravity_compensation=False, live_ready=False)
+                result.update(sides=list(SIDES), gravity_compensation=False, live_ready=False,
+                              drag_available=False, drag_error=DRAG_UNAVAILABLE)
                 if not self._points:
                     result.update(rates=list(RATES), record_hz=RECORD_HZ)
                 try:
-                    self._snapshot('arms')
+                    snap, _ = arm_snapshot(self._sensors)
                     result['feedback_ready'] = True
+                    # An inertial model can be inspected without owning the motors.
+                    # A successful estimate never grants permission to guide by hand.
+                    try:
+                        result['static_hold_estimate_nm'] = [
+                            round(x, 4) for x in holding_torques(snap)]
+                    except (ValueError, OverflowError) as exc:
+                        result['gravity_model_error'] = str(exc)
                     try:
                         require_ready(self._bundle)
                         result['live_ready'] = True
@@ -379,7 +392,7 @@ class ArmTeachPlugin:
         if 'confirm' in self._actions[action]['required'] and args.get('confirm') is not True:
             raise ValueError('请显式确认本次操作（confirm=true）')
         if action in ('begin_drag', 'end_drag'):
-            raise ValueError('尚未确认 Kuavo 5-W 的重力补偿拖动接口，未接管手臂。可用 PICO 遥操配合采集')
+            raise ValueError(DRAG_UNAVAILABLE)
         if action in ('pause', 'resume', 'set_rate'):
             return self._adjust(action, args)
         side = args.get('side')

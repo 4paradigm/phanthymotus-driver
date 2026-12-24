@@ -74,6 +74,25 @@ class ArmTeachTests(unittest.TestCase):
             self.assertEqual(result['state'], 'error')
         self.assertFalse(self.call(TRAJECTORY, 'status')['recording'])
 
+    def test_hand_guiding_stays_off_even_when_the_model_can_estimate_gravity(self):
+        for card in (POINTS, TRAJECTORY):
+            info = self.call(card, 'info')
+            self.assertTrue(info['feedback_ready'])
+            self.assertIn('gravity_model_error', info)
+            self.assertNotIn('static_hold_estimate_nm', info)
+            with patch('arm_teach.holding_torques', return_value=[.3] * 14):
+                info = self.call(card, 'info')
+            self.assertEqual(info['static_hold_estimate_nm'], [.3] * 14)
+            self.assertFalse(info['drag_available'])
+            self.assertFalse(info['gravity_compensation'])
+            self.assertFalse(self.call(card, 'status')['drag_enabled'])
+            self.assertNotIn('PICO', info['drag_error'])
+        self.assertEqual(self.call(POINTS, 'begin_drag', side='arms', confirm=True)['error'],
+                         info['drag_error'])
+        self.assertFalse(self.call(TRAJECTORY, 'start_recording', name='A', side='arms',
+                                   confirm=True)['drag_enabled'])
+        self.call(TRAJECTORY, 'stop_motion')
+
     def test_capture_slices_and_sequence_keep_measured_joint_order(self):
         left, right = [.1 * i for i in range(1, 8)], [-.1 * i for i in range(1, 8)]
         self.ros.raw([4.] * 4 + left + right + [8., 9.])

@@ -34,12 +34,23 @@ plugins:
 `side` 可选 `arms`（默认，左 7 轴后接右 7 轴）、`left`、`right`。两卡独立于 PICO，读取
 `joints` 使用的实测反馈。旧配置启用 `joints` 时默认显示两张卡，可分别用 `plugins.<卡名>.enabled: false` 关闭。
 
-**默认 `dry_run=true`，只做软件预演。真机回放会移动手臂。** 录制只观察已有运动，可配合已调试的遥操使用。
+**回放默认 `dry_run=true`，只做软件预演。真机回放会移动手臂。** 录制只读取已有的关节反馈。
 两卡均不切换控制器模式，不启用电机，不接管头、腰、下肢或底盘。
-本版没有接入重力补偿自由拖动。`begin_drag`、`end_drag` 会返回错误，请勿用手扳动处于位置控制的手臂。
+
+### 手拖能力检查
+
+**目前不支持真机手拖，请勿扳动位置控制中的机械臂。** 两张卡的 `info.drag_available` 和
+`status.drag_enabled` 均为 `false`。`live_ready` 只用于回放检查。`begin_drag`、`end_drag`
+会返回错误，采点和录制也不会释放手臂。
+
+有新鲜反馈时，`info.static_hold_estimate_nm` 给出左 7 轴、右 7 轴的静态重力补偿估计值（N·m）。
+根据运行时 URDF 的连杆质量、质心、固定附件和实测躯干、手臂角度计算，假设基座水平且无模型以外的负载。
+缺失质量等模型数据时查看 `gravity_model_error`。估计值仅用于核对模型，不会写入电机。
+
 [乐聚 5-W ROS 1 接口](https://beta.www.lejurobot.com/docs/kuavo-5w-ros1/ros1-sdk/interface-guide/)的
 `/kuavo_arm_traj` 使用 14 个角度值，单臂回放时也会占用双臂，未选侧保持接管时的实测位置。
-该接口的力矩字段不生效。
+该接口的力矩字段不生效。真机手拖仍需下位机提供双臂独立的柔顺控制、失联保护和退出时的原位接管。
+在已检查的 v63 控制器中，`/lb_joint_cmd` 只处理下身四轴，不能用于手臂示教。
 
 ### 录制与预演
 
