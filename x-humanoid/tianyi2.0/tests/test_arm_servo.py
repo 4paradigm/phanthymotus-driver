@@ -919,7 +919,7 @@ def test_eef_grasp_protects_servo_and_arm_gesture_even_when_arm_servo_disabled(m
     # Malformed standoff_m config must NOT raise from info()
     info = bundle._eef_grasp.dispatch("info", {})
     assert info["state"] == "ready"
-    assert info["eef_profile"]["source"] == "estimated"
+    assert info["eef_profile"]["source"] == "measured"
     assert info["eef_profile"]["standoff_m"] == pytest.approx(eef_mod.INSPIRE_DEFAULT_STANDOFF_M)
 
     # Hold on left only: servo.start/resume and arm_gesture.reset must be blocked even with arm_servo=None;

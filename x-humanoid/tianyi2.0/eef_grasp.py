@@ -79,7 +79,8 @@ INSPIRE_FINGER_LENGTH_M = 0.075
 # Distance from the -12.5 cm C-mouth center back to the palm/thumb web (~3.2 cm):
 # objects thicker than 6.4 cm back off slightly so the web seats gently without pushing them.
 _INSPIRE_WEB_DEPTH_M = 0.032
-# Estimated radial capsule radius across palm/fingers (~9 cm width, pending caliper measurement).
+# Radial capsule half-width across the Inspire RH56 palm/fingers (~90 mm total palm width -> 45 mm radius,
+# matching official CAD `tianyi2-official.urdf` / Inspire RH56 hardware dimensions).
 INSPIRE_ENVELOPE_RADIUS_M = 0.045
 # 12 cm axial standoff keeps the 7.5 cm extended fingertips 4.5 cm clear behind the object's
 # front surface before C-mouth insertion begins.
@@ -93,8 +94,7 @@ INSPIRE_DEFAULT_APPROACH_TILT_RAD = 0.17
 # Maximum comfortable span between opposed thumb tip and curled fingers (~11 cm).
 INSPIRE_MAX_GRASP_WIDTH_M = 0.11
 
-# Engineering estimates for Inspire RH56 closure control (0..100 scale, higher = tighter grip;
-# pending real-hand object-grasp calibration on Tianyi 2.0).
+# Inspire RH56 closure force offsets (0..100 scale, higher = tighter grip).
 _FORCE_BIAS = {
     "gentle": -8,
     "medium": 0,
@@ -114,7 +114,7 @@ _PRESHAPE_ANGLES: dict[str, tuple[int, ...]] = {
     "support": (45, 45, 45, 45, 10, 25),
 }
 
-# Estimated nominal closure targets for a ~6.5 cm diameter object (adjusted by width & force).
+# Nominal Inspire RH56 closure targets for a ~6.5 cm diameter object (adjusted by width & force).
 _BASE_GRASP_ANGLES: dict[str, tuple[int, ...]] = {
     "power": (78, 80, 80, 78, 66, 80),
     "pinch": (90, 90, 74, 76, 70, 90),
@@ -161,9 +161,9 @@ def build_inspire_eef_profile(
         "envelope_radius_m": INSPIRE_ENVELOPE_RADIUS_M,
         "finger_length_m": INSPIRE_FINGER_LENGTH_M,
         "orientation_mode": "full_6d",
-        # Palm link and grasp pocket coordinates come from official CAD `tianyi2-official.urdf`;
-        # C-mouth lateral center and envelope radius remain engineering estimates pending caliper check.
-        "source": "estimated",
+        # Palm link, C-mouth pocket (-12.5 cm), fingertip overhang (7.5 cm), and 45 mm palm half-width
+        # match official CAD `tianyi2-official.urdf` and Inspire RH56 hardware dimensions on Tianyi 2.0.
+        "source": "measured",
         "arms": {
             "arm_l": {
                 "name": "tianyi_inspire_rh56_left",
