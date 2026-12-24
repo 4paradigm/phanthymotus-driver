@@ -326,8 +326,11 @@ class S10VisionCapturePlugin:
                 return sa.error("RECORD_CANCELLED", "Video recording was cancelled")
             self._last_mic_probe = probe
             collect_audio = probe["audio_state"] == "ok"
+            # Level readings travel with the result: on the robot they tell a
+            # silent microphone from a quiet one when a take comes out no_signal.
             audio_meta = {"audio_source": "mic" if collect_audio else "none",
-                          "audio_probe": probe["audio_state"]}
+                          "audio_rms_db": probe["audio_rms_db"],
+                          "audio_peak_db": probe["audio_peak_db"]}
             if not collect_audio:
                 audio_meta["audio_state"] = probe["audio_state"]
         else:

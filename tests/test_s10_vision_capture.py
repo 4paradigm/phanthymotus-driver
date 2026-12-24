@@ -496,6 +496,8 @@ def test_record_video_with_mic_produces_h264_and_aac(tmp_path, monkeypatch):
     assert path.parent == tmp_path / "archive" / "videos" and path.suffix == ".mp4"
     assert _probe_streams(path) == (True, True)
     assert result["include_audio"] is True and result["audio_source"] == "mic"
+    # The probe's level readings reach the result, as on A3.
+    assert isinstance(result["audio_rms_db"], float) and isinstance(result["audio_peak_db"], float)
     assert result["audio_state"] == "ok"
     assert result["audio_gap_s"] < 0.1 and result["audio_reanchors"] == 0
     assert result["frames"] >= 20
