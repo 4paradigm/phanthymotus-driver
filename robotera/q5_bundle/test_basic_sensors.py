@@ -458,14 +458,6 @@ class Q5BasicSensorTests(unittest.TestCase):
         base_schema = base_drive.Plugin({}, "test", None, _Client()).get_tool()["inputSchema"]
         self.assertIn("duration_s", base_schema["properties"])
 
-    def test_bundle_preserves_direct_control_arguments(self):
-        unchanged = control_contract.prepare_call_args(
-            {"inputSchema": {"x-is-dangerous": True}}, {"action": "move"},
-        )
-        normal = control_contract.prepare_call_args({"inputSchema": {}}, {"action": "info"})
-        self.assertEqual(unchanged, {"action": "move"})
-        self.assertEqual(normal, {"action": "info"})
-
     def test_vision_capture_records_video_asynchronously_with_acp_completion(self):
         class CameraWorker:
             _running = True

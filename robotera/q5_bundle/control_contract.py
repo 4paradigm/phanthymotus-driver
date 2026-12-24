@@ -1,4 +1,4 @@
-"""Q5 card call argument normalization and shared READY->ACTIVE contract."""
+"""Shared Q5 READY->ACTIVE contract for physical commands."""
 
 from __future__ import annotations
 
@@ -9,12 +9,6 @@ try:
     from std_srvs.srv import Trigger
 except Exception:
     Trigger = None
-
-
-def prepare_call_args(tool_def: dict, args: dict) -> dict:
-    """Return the user-provided parameters without adding hidden approvals."""
-    del tool_def
-    return dict(args)
 
 
 def q5_active_status(client) -> dict:

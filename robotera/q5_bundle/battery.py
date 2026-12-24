@@ -116,6 +116,14 @@ class Plugin:
             "topic_out": topic_out(self._topic, FMT),
         }
 
+    def start(self):
+        """DriverBundle lifecycle: same reply as the ``start`` action."""
+        return self.dispatch("start", {})
+
+    def stop(self):
+        """DriverBundle lifecycle: same reply as the ``stop`` action."""
+        return self.dispatch("stop", {})
+
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "running" if self._pub else "unavailable"}
