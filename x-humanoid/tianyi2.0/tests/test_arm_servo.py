@@ -917,7 +917,7 @@ def test_eef_grasp_protects_servo_and_arm_gesture_even_when_arm_servo_disabled(m
 
     # Malformed standoff_m config must NOT raise from info()
     info = bundle._eef_grasp.dispatch("info", {})
-    assert info["state"] == "ready"
+    assert info["state"] == "idle"
     assert info["eef_profile"]["source"] == "cad"
     assert info["eef_profile"]["standoff_m"] == pytest.approx(eef_mod.INSPIRE_DEFAULT_STANDOFF_M)
 
@@ -1506,6 +1506,95 @@ def test_eef_grasp_stop_does_not_strand_req_id_across_restart(ros_stubs):
         time.sleep(0.02)
     assert len(acks) == 1 and acks[0]["req_id"] == "req-restart-1"
     plugin.stop()
+
+
+def test_eef_grasp_release_and_stop_preempt_blocking_grasp_wait(ros_stubs, monkeypatch):
+    """`release` and `stop` (direct and through `TianyiDeviceBundle.dispatch`) must preempt
+    a blocking `grasp(wait_s=2.0)` in < 0.35 s rather than queueing behind the full sleep."""
+    import importlib.util
+    import threading
+
+    for mod_name in ("cv2", "ext_devices", "bridge_integration", "slamtec_client", "fastapi", "uvicorn", "starlette", "starlette.applications", "starlette.routing", "starlette.responses"):
+        if mod_name not in sys.modules:
+            m = types.ModuleType(mod_name)
+            m.DEFAULT_SENDER_PATH = ""
+            m.DEFAULT_SENDER_PORT = 0
+            m.probe_remote_host = lambda *a, **kw: None
+            m.enable = lambda *a, **kw: None
+            m.SlamtecClient = object
+            m.FastAPI = m.Starlette = m.Route = m.JSONResponse = object
+            monkeypatch.setitem(sys.modules, mod_name, m)
+    if "mcp" not in sys.modules:
+        mcp_mod = types.ModuleType("mcp")
+        mcp_server = types.ModuleType("mcp.server")
+        mcp_fast = types.ModuleType("mcp.server.fastmcp")
+        mcp_fast.FastMCP = object
+        monkeypatch.setitem(sys.modules, "mcp", mcp_mod)
+        monkeypatch.setitem(sys.modules, "mcp.server", mcp_server)
+        monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", mcp_fast)
+    rclpy_ctx_mod = types.ModuleType("rclpy.context")
+    rclpy_ctx_mod.Context = object
+    monkeypatch.setitem(sys.modules, "rclpy.context", rclpy_ctx_mod)
+    sys.modules["rclpy"].Context = object
+    exec_mod = types.ModuleType("rclpy.executors")
+    exec_mod.MultiThreadedExecutor = object
+    monkeypatch.setitem(sys.modules, "rclpy.executors", exec_mod)
+
+    spec = importlib.util.spec_from_file_location("tianyi_eef_preempt", TIANYI_DIR / "eef_grasp.py")
+    eef_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(eef_mod)
+    main_spec = importlib.util.spec_from_file_location("tianyi_main_preempt", TIANYI_DIR / "main.py")
+    main_mod = importlib.util.module_from_spec(main_spec)
+    main_spec.loader.exec_module(main_mod)
+
+    ros2 = _fake_ros2()
+    plugin = eef_mod.TianyiEefGraspPlugin(
+        {"stage_delay_s": 0.0, "feedback_wait_s": 2.0}, "tianyi", ros2
+    )
+    plugin.start()
+    assert plugin.dispatch("info", {})["state"] == "ready"
+
+    bundle = main_mod.TianyiDeviceBundle.__new__(main_mod.TianyiDeviceBundle)
+    bundle._hand_command_lock = threading.RLock()
+    bundle._arm_command_lock = threading.RLock()
+    bundle._base_command_lock = threading.RLock()
+    bundle._head_command_lock = threading.RLock()
+    bundle._eef_grasp = plugin
+    bundle._hand = None
+    bundle._servo = None
+    bundle._arm_servo = None
+    bundle._arm = None
+    bundle._arm_gesture = None
+    bundle._loco_servo = None
+    bundle._head_servo = None
+    bundle._plugins = [plugin]
+    bundle._dispatch = lambda name, args: plugin.dispatch(args.get("action"), args)
+
+    grasp_res: dict = {}
+    t_grasp = threading.Thread(
+        target=lambda: grasp_res.update(
+            bundle.dispatch("eef_grasp", {"action": "grasp", "side": "left", "wait_s": 2.0})
+        )
+    )
+    t_grasp.start()
+    time.sleep(0.06)
+
+    t0 = time.monotonic()
+    rel_res = bundle.dispatch("eef_grasp", {"action": "release", "side": "left"})
+    elapsed = time.monotonic() - t0
+    t_grasp.join(timeout=1.0)
+    assert not t_grasp.is_alive()
+    assert elapsed < 0.35, f"release blocked for {elapsed:.2f}s behind grasp sleep"
+    assert grasp_res.get("interrupted") is True
+    assert rel_res.get("mode") == "release"
+
+    # Also verify `arm_servo.info()` exposes `effective_max_arm_speed` reflecting burst headroom
+    arm_plugin = arm_servo_mod.TianyiArmServoPlugin({"arm_speed": 0.5, "burst_jitter_slack_ticks": 0.6}, "tianyi", ros2)
+    info = arm_plugin.dispatch("info", {})
+    assert info["arm_speed"] == pytest.approx(0.5)
+    assert info["effective_max_arm_speed"] == pytest.approx(0.65)
+    plugin.stop()
+
 
 
 

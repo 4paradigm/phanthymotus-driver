@@ -183,7 +183,7 @@ def test_tool_schema_and_profile_contract():
     assert "info" in schema["x-action-params"]
 
     info = plugin.dispatch("info", {})
-    assert info["state"] == "ready"
+    assert info["state"] == "idle"
     assert info["eef_profile"]["schema"] == "motus.eef_profile/1"
     assert info["held_sides"] == []
 

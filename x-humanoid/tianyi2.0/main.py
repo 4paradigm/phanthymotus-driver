@@ -775,7 +775,18 @@ class TianyiDeviceBundle:
                             if self._arm_owner == "arm.move_ctrl":
                                 self._arm_owner = ""
                     return result
+        if tool_name == "eef_grasp" and action == "stop" and eef_grasp is not None:
+            if hasattr(eef_grasp, "request_interrupt"):
+                eef_grasp.request_interrupt()
+            return self._dispatch(tool_name, args)
         if tool_name in ("hand", "eef_grasp") and action not in ("info", "start", "stop"):
+            # Preempt any in-flight blocking grasp wait BEFORE acquiring `_hand_command_lock`
+            # so `eef_grasp.release` (or a hand command) never stalls ~2.8 s behind a sleep.
+            if eef_grasp is not None and (
+                (tool_name == "eef_grasp" and action == "release") or tool_name == "hand"
+            ):
+                if hasattr(eef_grasp, "request_interrupt"):
+                    eef_grasp.request_interrupt()
             with self._hand_command_lock:
                 # 26-DoF `servo` continuously writes `/inspire_hand/ctrl/*` at ~30 Hz, so
                 # even `eef_grasp.release` would be overwritten on the next tick. Require
@@ -868,8 +879,8 @@ class TianyiDeviceBundle:
             )
         if self._arm_owner:
             return (
-                f"{self._arm_owner} owns the arms; call arm.move_pos "
-                "before starting/resuming arm_servo"
+                f"{self._arm_owner} owns the arms (arm.stop does not exit force-position/velocity mode); "
+                "call arm.move_pos before starting/resuming arm_servo"
             )
         return ""
 

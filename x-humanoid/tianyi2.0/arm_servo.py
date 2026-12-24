@@ -241,10 +241,17 @@ class TianyiArmServoPlugin:
         dry_run = cfg.get("dry_run", True)
         if type(dry_run) is not bool:
             raise ValueError("arm_servo.dry_run must be boolean")
+        raw_slack = cfg.get("burst_jitter_slack_ticks", 0.6)
+        if type(raw_slack) is bool or not isinstance(raw_slack, (int, float)):
+            raise ValueError("arm_servo.burst_jitter_slack_ticks must be a finite number in [0.0, 1.0]")
+        burst_slack = float(raw_slack)
+        if not math.isfinite(burst_slack) or not (0.0 <= burst_slack <= 1.0):
+            raise ValueError("arm_servo.burst_jitter_slack_ticks must be a finite number in [0.0, 1.0]")
 
         self._expected_hz = expected_hz
         self._arm_speed = arm_speed
         self._dry_run = dry_run
+        self._burst_jitter_slack_ticks = burst_slack
         self._urdf_topic = f"/{self._ns}/arm_servo/urdf"
         self._urdf_path = Path(urdf_path) if urdf_path is not None else _URDF_PATH
 
@@ -604,6 +611,8 @@ class TianyiArmServoPlugin:
                         on_watchdog=self._hold,
                         require_observation=True,
                         burst_velocity_window=True,
+                        burst_jitter_slack_ticks=self._burst_jitter_slack_ticks,
+                        allow_inward_recovery=True,
                     )
                     measured = self._fresh_measured_arm_pose()
                     if measured is not None:
@@ -759,6 +768,9 @@ class TianyiArmServoPlugin:
             "urdf_published": self._urdf_pub.published,
             "dry_run": self._dry_run,
             "arm_speed": self._arm_speed,
+            "effective_max_arm_speed": round(
+                self._arm_speed * (1.0 + self._burst_jitter_slack_ticks / 2.0), 3
+            ),
             "control_interface": self._descriptor_raw,
             "committed_window_ms": int(1000.0 / self._expected_hz),
             "applied": applied,

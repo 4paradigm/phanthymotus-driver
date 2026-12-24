@@ -211,6 +211,7 @@ class ControlSink:
         require_live_lease: bool = False,
         burst_velocity_window: bool = False,
         burst_jitter_slack_ticks: float = _BURST_JITTER_SLACK_TICKS,
+        allow_inward_recovery: bool = False,
     ):
         self.descriptor: Descriptor = (
             descriptor if isinstance(descriptor, Descriptor) else parse_descriptor(descriptor)
@@ -257,6 +258,7 @@ class ControlSink:
         self._require_live_lease = require_live_lease
         self._burst_velocity_window = bool(burst_velocity_window)
         self._burst_jitter_slack_ticks = float(burst_jitter_slack_ticks)
+        self._allow_inward_recovery = bool(allow_inward_recovery)
 
         # Last command actually applied — the baseline for step clamping and
         # for the velocity check. `_apply_history` keeps recent `(now_ms, values)`
@@ -522,7 +524,7 @@ class ControlSink:
         return self._last_values is not None
 
     def stats(self) -> dict:
-        return {
+        out = {
             "active": self._active,
             "holding": self._holding,
             # Two fields, because they call for different actions: `aborted`
@@ -535,6 +537,15 @@ class ControlSink:
             "watchdog_strikes": self._watchdog_strikes,
             "counters": dict(self.counters),
         }
+        if self._burst_velocity_window:
+            out["burst_velocity_window"] = True
+            out["burst_jitter_slack_ticks"] = self._burst_jitter_slack_ticks
+            out["effective_velocity_ceiling_factor"] = round(
+                1.0 + self._burst_jitter_slack_ticks / _BURST_WINDOW_TICKS, 3
+            )
+        if self._allow_inward_recovery:
+            out["allow_inward_recovery"] = True
+        return out
 
     # ── chain ────────────────────────────────────────────────────────────────
 
@@ -770,12 +781,12 @@ class ControlSink:
                 continue
             lo, hi = self.descriptor.lower[i], self.descriptor.upper[i]
             if value < lo or value > hi:
-                # Allow monotonic inward recovery when the current baseline (e.g. from
-                # `rebase()` on a measured pose left slightly outside a soft streaming
-                # limit by another card such as `weigh`) is already outside `[lo, hi]`
-                # and this step moves strictly closer toward the valid range.
+                # Opt-in monotonic inward recovery (default False): when a driver
+                # intentionally tightens streaming soft limits relative to another
+                # card's resting pose (e.g. `weigh` leaving a joint outside a tighter
+                # streaming bound), allow steps that move strictly closer to `[lo, hi]`.
                 recovering = False
-                if self._last_values is not None:
+                if self._allow_inward_recovery and self._last_values is not None:
                     prev = self._last_values[i]
                     if prev < lo and prev < value <= hi:
                         recovering = True
@@ -826,9 +837,12 @@ class ControlSink:
             if step_dt > wall_dt and len(self._apply_history) > 1:
                 window_s = _BURST_WINDOW_TICKS * nom_dt
                 anchors: list[tuple[int, int | None, tuple[float, ...]]] = []
-                # Select earlier frames by index (not strictly `ts < last_apply_ms`) so
-                # same-ms bursts still anchor against frame 1 on frame 3+.
-                prior = list(self._apply_history)[:-1]
+                # `_apply_history` holds only prior accepted frames (the candidate
+                # `values` is appended only after `_check_hard_limits` passes).
+                # Anchor against both the oldest retained frame and the most recent
+                # prior frame at least `window_s` old so sustained or same-ms bursts
+                # cannot bypass `max_velocity`.
+                prior = list(self._apply_history)
                 anchors.append(prior[0])
                 for entry in reversed(prior):
                     if (now - entry[0]) / 1000.0 >= window_s:

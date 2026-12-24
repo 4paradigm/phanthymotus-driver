@@ -1519,9 +1519,10 @@ def test_default_non_burst_sink_keeps_velocity_check_after_rebase():
 
 
 def test_sink_allows_monotonic_recovery_when_rebased_outside_soft_limit():
-    """When measured pose starts outside a tightened soft bound (e.g. left_shoulder_roll at
-    -5.6 deg after `weigh`, vs -2.0 deg streaming bound), commands moving strictly inward
-    must walk smoothly back into `[lower, upper]` while commands moving further out reject."""
+    """Inward recovery is strictly opt-in (`allow_inward_recovery=False` by default).
+    Default ControlSink rejects any value outside `[lower, upper]` even when moving inward;
+    when opted in (`allow_inward_recovery=True`), commands moving strictly inward walk
+    smoothly back into `[lower, upper]` while commands moving further out still reject."""
     clock = FakeClock()
     applied = []
     raw = descriptor_dict()
@@ -1529,7 +1530,30 @@ def test_sink_allows_monotonic_recovery_when_rebased_outside_soft_limit():
     raw["limits"]["upper"] = [2.6, 1.0]
     raw["limits"]["max_delta_per_step"] = [0.02, 0.05]
     raw["limits"]["max_velocity"] = [0.6, 1.0]
-    sink = make_sink(clock, lambda v, m: applied.append(v), parse_descriptor(raw))
+
+    # 1. Default (allow_inward_recovery=False): strictly rejects even inward steps
+    strict_sink = ControlSink(
+        parse_descriptor(raw),
+        lambda v, m: applied.append(v),
+        clock=clock,
+        wall_clock=clock,
+    )
+    strict_sink.rebase([-0.098, 0.0])
+    clock.advance(40)
+    assert strict_sink.submit(message(clock, [0.10, 0.0], seq=1)).verdict is Verdict.REJECTED
+    assert "allow_inward_recovery" not in strict_sink.stats()
+
+    # 2. Opt-in (allow_inward_recovery=True): rejects outward, permits monotonic inward recovery
+    sink = ControlSink(
+        parse_descriptor(raw),
+        lambda v, m: applied.append(v),
+        clock=clock,
+        wall_clock=clock,
+        burst_velocity_window=True,
+        allow_inward_recovery=True,
+    )
+    assert sink.stats()["allow_inward_recovery"] is True
+    assert sink.stats()["effective_velocity_ceiling_factor"] == pytest.approx(1.3)
 
     # Rebase onto -0.098 rad (-5.6 deg), outside lower=-0.035 rad (-2.0 deg)
     sink.rebase([-0.098, 0.0])

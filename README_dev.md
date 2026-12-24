@@ -1801,7 +1801,16 @@ horizon and the oldest retained anchor (`max(200 ms, 4.0 / expected_hz)`, i.e.
 (~20 ms at 30 Hz, based on 14–20 ms bursts measured on Tianyi 2.0 `10.100.129.72`)
 of cumulative transport-jitter slack (enforcing `<= 1.30 × max_velocity` at the
 2-tick horizon and `<= 1.15 × max_velocity` over the ≥ 4-tick retention window
-even if a sender forges `stamp_ms`).
+even if a sender forges `stamp_ms`; `ControlSink.stats()` surfaces
+`burst_jitter_slack_ticks` and `effective_velocity_ceiling_factor` when enabled).
+
+Similarly, `ControlSink(..., allow_inward_recovery=True)` is an opt-in (default
+`False`) for drivers whose streaming soft limits are tighter than another card's
+resting pose (e.g. Tianyi 2.0 `arm_servo` ±2° shoulder-roll streaming bound vs.
+`weigh`'s −5.6° pose): when enabled and the rebased baseline is already outside
+`[lower, upper]`, commands moving strictly inward toward `[lower, upper]` are
+accepted while steps moving further out are still rejected. Drivers that do not
+opt in retain strict rejection of any value outside `[lower, upper]`.
 
 ### `response` — optional, driver-owned closed-loop response
 

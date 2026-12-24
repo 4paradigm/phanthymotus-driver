@@ -685,6 +685,7 @@ class TianyiEefGraspPlugin:
         self._io_lock = threading.RLock()
         self._state_lock = threading.Lock()
         self._cmd_exec_lock = threading.RLock()
+        self._cancel_event = threading.Event()
         self._hand_feedback: dict[str, dict] = {}
         self._last_grasp_plan: dict[str, dict] = {}
         self._holding_sides: set[str] = set()
@@ -1226,7 +1227,13 @@ class TianyiEefGraspPlugin:
             except Exception as exc:
                 return {"state": "error", "error": str(exc)}
 
+    def request_interrupt(self):
+        """Wake any in-flight blocking grasp wait so `stop`/`release` never queues behind sleep."""
+        self._cancel_event.set()
+
     def dispatch(self, action: str, args: dict) -> dict:
+        if action in ("stop", "release"):
+            self._cancel_event.set()
         if action in ("prepare_grasp", "grasp", "hold", "release", "stop"):
             with self._cmd_exec_lock:
                 return self._dispatch_inner(action, args)
@@ -1310,6 +1317,7 @@ class TianyiEefGraspPlugin:
             side = plan["side"]
             target_angles = plan["grasp_angles"]
             sides = ["left", "right"] if side == "both" else [side]
+            self._cancel_event.clear()
 
             staged = False
             baseline_efforts_by_side: dict[str, list[float] | None] = {}
@@ -1329,7 +1337,13 @@ class TianyiEefGraspPlugin:
                         return stage_res
                     staged = True
             if staged and self._stage_delay_s > 0.0:
-                time.sleep(self._stage_delay_s)
+                if self._cancel_event.wait(timeout=self._stage_delay_s):
+                    return {
+                        "state": "interrupted",
+                        "mode": action,
+                        "side": side,
+                        "interrupted": True,
+                    }
 
             result = self._send_angles(side, target_angles)
             if "error" in result:
@@ -1339,7 +1353,13 @@ class TianyiEefGraspPlugin:
             max_wait_s = max(0.0, 2.5 - (self._stage_delay_s if staged else 0.0))
             wait_s = max(0.0, min(max_wait_s, wait_s))
             if wait_s > 0.0:
-                time.sleep(wait_s)
+                if self._cancel_event.wait(timeout=wait_s):
+                    return {
+                        "state": "interrupted",
+                        "mode": action,
+                        "side": side,
+                        "interrupted": True,
+                    }
 
             feedback_by_side = {}
             for s in sides:
@@ -1458,7 +1478,7 @@ class TianyiEefGraspPlugin:
 
         if action == "info":
             return {
-                "state": "ready",
+                "state": "ready" if self._started else "idle",
                 "eef_profile": self._eef_profile(),
                 "held_sides": self.held_sides(),
                 "topic_out": [{"topic": self._state_topic, "format": "state/grasp"}],
