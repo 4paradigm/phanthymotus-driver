@@ -95,13 +95,16 @@ def rig(monkeypatch):
 
 
 def hand(closed=False, bent=None):
-    # Full opposition reaches the ring MCP, one palm length from the pinky MCP.
-    thumb = [(1, 0), (2, 0), (0, 1), (-1, 1)] if closed else [(i, 0) for i in range(1, 5)]
-    points = [(0, 0)] + thumb
-    for i, x in enumerate((1, 0, -1, -2)):
-        points.extend([(x, 1), (x, 2), (x, 1.5), (x, 1.1)]
-                      if closed or i == bent else [(x, y) for y in range(1, 5)])
-    return [[x, y, 1] for x, y in points]
+    # Realistic human-hand proportions (scale = dist(wrist=0, middle_mcp=9) = 1.0):
+    # open thumb extends outward (~1.35*scale from pinky MCP), closed thumb bends across palm.
+    thumb = [(0.35, 0.2), (0.55, 0.55), (0.15, 0.85), (-0.25, 0.80)] if closed else [
+        (0.35, 0.15), (0.70, 0.35), (1.05, 0.55), (1.40, 0.75)
+    ]
+    points = [(0.0, 0.0)] + thumb
+    for i, x in enumerate((0.35, 0.0, -0.32, -0.62)):
+        points.extend([(x, 1.0), (x, 1.45), (x, 1.20), (x, 0.95)]
+                      if closed or i == bent else [(x, 1.0 + 0.42 * k) for k in range(4)])
+    return [[x, y, 1.0] for x, y in points]
 
 
 def person(left=False, right=False, pid=1, score=1):
@@ -110,12 +113,17 @@ def person(left=False, right=False, pid=1, score=1):
 
 def test_geometry(rig):
     target, cfg = rig.mod.hand_target, rig.mod.Settings()
-    assert target(hand(), cfg) == pytest.approx([0] * 6)
-    assert target(hand(True), cfg) == pytest.approx([1] * 4 + [0.95, 0.60])
+    open_v = target(hand(), cfg)
+    fist_v = target(hand(True), cfg)
+    assert open_v == pytest.approx([0] * 6, abs=0.05)
+    assert fist_v[:4] == pytest.approx([1] * 4)
+    assert fist_v[4] >= 0.85 and fist_v[5] >= 0.65
+    # Verify realistic human open palm does NOT saturate thumb (regression for real-robot finding)
+    assert open_v[4] <= 0.05 and open_v[5] <= 0.05
     for finger in range(4):
         expected = [0] * 6
         expected[3 - finger] = 1
-        assert target(hand(bent=finger), cfg) == pytest.approx(expected)
+        assert target(hand(bent=finger), cfg) == pytest.approx(expected, abs=0.05)
     for pct, wire in ((0, 1.0), (100, 0.0)):
         assert rig.device._inspire_hand_command([pct] * 6).position == [wire] * 6
 
@@ -130,7 +138,11 @@ def test_mapping_and_polarity(rig, side, mirror, closed):
     for robot in (("left", "right") if side == "both" else (side,)):
         msg, = rig.messages(robot)
         assert msg.name == list("123456")
-        assert msg.position == pytest.approx([0] * 4 + [0.05, 0.4] if robot in closed else [1] * 6)
+        if robot in closed:
+            assert msg.position[:4] == pytest.approx([0] * 4)
+            assert msg.position[4] <= 0.15 and msg.position[5] <= 0.35
+        else:
+            assert msg.position == pytest.approx([1] * 6, abs=0.05)
 
 
 def test_domains_lifecycle_and_hooks(rig):
@@ -328,7 +340,7 @@ def test_instances_and_missing_hand(rig):
 
 
 def test_config_and_start_fail_closed(rig, monkeypatch):
-    for cfg in ({"max_step": 0}, {"open_ref": 0.8}, {"thumb_rotation_max": 0.8},
+    for cfg in ({"max_step": 0}, {"open_ref": 0.8}, {"thumb_rotation_max": 0.9},
                 {"mirror": "false"}, {"ema_alpha": float("nan")}):
         with pytest.raises(ValueError):
             rig.mod.TianyiHandImitatePlugin(cfg, "test", rig.ros)

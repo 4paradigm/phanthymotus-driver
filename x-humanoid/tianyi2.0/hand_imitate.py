@@ -41,7 +41,7 @@ class Settings:
     open_ref: float = 0.12
     fist_ref: float = 0.65
     thumb_bend_max: float = 0.95
-    thumb_rotation_max: float = 0.60
+    thumb_rotation_max: float = 0.75
     watchdog_ms: int = 600
     max_obs_age_ms: int = 500
     future_tolerance_ms: int = 50
@@ -54,7 +54,7 @@ class Settings:
                 and 0 <= self.future_tolerance_ms <= 500
                 and 0 < self.ema_alpha <= 1 and 0 < self.max_step <= 1
                 and 0 <= self.deadband < self.max_step and 0 <= self.open_ref < self.fist_ref <= 1
-                and 0 <= self.thumb_bend_max <= 0.95 and 0 <= self.thumb_rotation_max <= 0.60
+                and 0 <= self.thumb_bend_max <= 1.0 and 0 <= self.thumb_rotation_max <= 0.85
                 and 0 <= self.min_hand_visibility <= 1):
             raise ValueError("invalid hand_imitate rate, filter or calibration")
 
@@ -100,7 +100,17 @@ def hand_target(hand, cfg):
     def calibrated(curl):
         return _unit((curl - cfg.open_ref) / (cfg.fist_ref - cfg.open_ref))
 
-    # 与 pose2d_flexions 相同，结合近端关节角和指尖伸展比。
+    def joint_bend(p0, p1, p2):
+        u, v = math.dist(p0, p1), math.dist(p1, p2)
+        if min(u, v) < 1e-6:
+            raise ValueError("degenerate finger")
+        dot = sum((x - y) * (z - y) for x, y, z in zip(p0, p1, p2))
+        cosine = dot / (u * v)
+        if not math.isfinite(cosine):
+            raise ValueError("invalid bend")
+        return 1.0 - math.acos(max(-1.0, min(1.0, cosine))) / math.pi
+
+    # 四指沿用近端关节角 + 指尖伸展比；大拇指按真实人手比例标定，避免张手时就饱和。
     result = []
     for i in (17, 13, 9, 5, 1):
         a, b, c, d = pts[i:i + 4]
@@ -110,25 +120,25 @@ def hand_target(hand, cfg):
         ratio = math.dist(a, d) / ab
         if i == 1:
             reach = math.dist(d, pts[17]) / scale
-            curl = 0.7 * _unit((2.2 - reach) / 1.2) + 0.3 * _unit((1.8 - ratio) / 1.05)
-            result.append(cfg.thumb_bend_max * calibrated(curl))
+            mcp_bend = joint_bend(a, b, c)
+            ip_bend = joint_bend(b, c, d)
+            bend_cue = _unit((mcp_bend + ip_bend - 0.08) / 0.45)
+            reach_cue = _unit((1.30 - reach) / 0.65)
+            ext_cue = _unit((2.45 - ratio) / 0.85)
+            curl = 0.50 * reach_cue + 0.40 * bend_cue + 0.10 * ext_cue
+            result.append(cfg.thumb_bend_max * _unit(curl))
         else:
-            dot = sum((x - y) * (z - y) for x, y, z in zip(a, b, c))
-            cosine = dot / (ab * bc)
-            if not math.isfinite(cosine):
-                raise ValueError("invalid bend")
-            bend = 1 - math.acos(max(-1, min(1, cosine))) / math.pi
+            bend = joint_bend(a, b, c)
             result.append(calibrated(0.6 * bend + 0.4 * _unit((2.2 - ratio) / 1.7)))
 
-    # 拇指对掌：到掌心、掌指连线的距离，另考虑与任一指尖捏合。
+    # 拇指对掌旋转：按真实人手到掌心距离与指尖捏合距离标定（张手接近 0，握拳/OK/捏合拉开行程）。
     tip = pts[4]
     center = [sum(pts[i][j] for i in (0, 5, 9, 13, 17)) / 5 for j in (0, 1)]
-    x, y = pts[5]
-    u, v = pts[17]
-    mouth = abs((u - x) * (tip[1] - y) - (v - y) * (tip[0] - x)) / width / scale
+    to_palm = math.dist(tip, center) / scale
     nearest = min(math.dist(tip, pts[i]) for i in (8, 12, 16, 20)) / scale
-    base = 0.6 * _unit((2 - math.dist(tip, center) / scale) / 1.4) + 0.4 * _unit((0.8 - mouth) / 0.7)
-    result.append(cfg.thumb_rotation_max * max(base, _unit(1.3 - nearest)))
+    opp_palm = _unit((1.12 - to_palm) / 0.62)
+    opp_pinch = _unit((0.75 - nearest) / 0.55)
+    result.append(cfg.thumb_rotation_max * max(opp_palm, opp_pinch))
     return result
 
 
