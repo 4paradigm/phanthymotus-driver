@@ -112,6 +112,87 @@ def test_l1_budget_counts_initial_and_repeated_samples_before_fk():
     assert not seen
 
 
+@pytest.mark.parametrize("shape", [None, True, False, [], "", "Cylinder", "box", "capsule "])
+def test_held_shape_is_strict(shape):
+    with pytest.raises(ValueError):
+        HeldObjectSpec("left", (0, 0, 0), .11575, .032, shape=shape)
+
+
+@pytest.mark.parametrize("bottom,margin", [(.016, .015), (.014, .015), (0., 0.)])
+def test_flat_bottom_plane_margin_and_default_capsule(bottom, margin):
+    plane = StaticObstacle("table", (0, 0, -.01), (.5, .5, .01), margin_m=margin)
+    far = CapsuleSpec("torso", (1, 0, 0), (1, 0, 1), .02)
+    hand = CollisionGuard([far], fk, static_obstacles=[plane])
+    args = ("left", (0, 0, 0), .11575, .032)
+    q = (0, .11575 + bottom)
+    cylinder = hand.check_pose(q, holding=HeldObjectSpec(*args, shape="cylinder"))
+    assert cylinder.kind == ("safe" if bottom > margin else "held_object_collision")
+    assert cylinder.min_clearance_m == pytest.approx(bottom - margin, abs=1e-7)
+    legacy = hand.check_pose(q, holding=HeldObjectSpec(*args))
+    assert legacy == hand.check_pose(q, holding=HeldObjectSpec(*args, shape="capsule"))
+    assert legacy.min_clearance_m == pytest.approx(bottom - margin - .032)
+
+
+def test_rounded_box_rotation_does_not_prune_cylinder_contact():
+    # Wall overlaps the rim by 225 nm; a +20 nm link gap must not hide it.
+    wall = StaticObstacle("wall", (.532, 0, 0), (.5, .2, .2), np.diag([1.00000045, 1, 1]), margin_m=0.)
+    torso = CapsuleSpec("torso", (-.04200002, 0, 0), (-.04200002, 0, .01), .01)
+    hand = CollisionGuard([torso], fk, static_obstacles=[wall])
+    held = HeldObjectSpec("left", (0, 0, 0), .11575, .032, shape="cylinder")
+    hit = hand.check_pose((0, 0), holding=held)
+    assert hit.kind == "held_object_collision" and hit.closest_pair == ("held_object", "wall")
+
+
+def test_cylinder_contactable_margin_and_ignored_links():
+    # A fingertip exemption does not make the object in its grasp a fingertip.
+    tip = CapsuleSpec("tool", (0, 0, 0), (0, 0, .01), .01, is_finger_tip=True)
+    box = ContactableObject("other", (0, 0, 0), (.01, .01, .01))
+    hand = CollisionGuard([tip], fk, contactable=[box], held_ignore_links={"left": ["tool"]})
+    held = HeldObjectSpec("left", (0, 0, 0), .11575, .032, shape="cylinder")
+    hit = hand.check_pose((.051, 0), holding=held)
+    assert hit.kind == "held_object_collision" and hit.closest_pair == ("held_object", "other")
+    assert hit.min_clearance_m == pytest.approx(-.001, abs=1e-7)
+    assert hand.check_pose((.053, 0), holding=held).safe
+    assert CollisionGuard([tip], fk).check_pose((.053, 0), holding=held).kind == "held_object_collision"
+
+
+@pytest.mark.parametrize("target", ["obb", "link"])
+@pytest.mark.parametrize("gap", [-.0001, 0., .0001])
+def test_tilted_cylinder_rim_against_corner_or_segment(target, gap):
+    # Rotate the TCP, then use a non-default local axis and an offset centre.
+    tcp = np.array([[.8, 0, .6, .3], [0, 1, 0, -.2], [-.6, 0, .8, .1], [0, 0, 0, 1.]])
+    held = HeldObjectSpec("left", (.04, .01, -.02), .11575, .032, (.6, .8, 0), "cylinder")
+    axis, u, v = np.array([.48, .8, -.36]), np.array([-.64, .6, .48]), np.array([.6, 0, .8])
+    cap = np.array([.32, -.19, .06]) + .11575 * axis
+    radial = np.cos(.37) * u + np.sin(.37) * v
+    rim = cap + .032 * radial
+    # Both solids have supporting planes normal to this direction. Their
+    # separation is attained at the rim and corner (or segment interior).
+    normal = .6 * axis + .8 * radial
+    nearest = rim + (.015 + gap) * normal
+    angles = np.arange(8192)[:, None] * (2 * np.pi / 8192)
+    samples = cap + .032 * (np.cos(angles) * u + np.sin(angles) * v)
+    if target == "obb":
+        rot = np.array([[.6, -.8, 0], [.8, .6, 0], [0, 0, 1.]])
+        half = np.array([.01, .02, .03])
+        center = nearest + rot @ (np.sign(rot.T @ normal) * half)
+        boxes = [StaticObstacle("corner", center, half, rot)]
+        link = CapsuleSpec("torso", (1, 0, 0), (1, 0, .1), .02)
+        distances = np.linalg.norm(np.maximum(abs((samples - center) @ rot) - half, 0), axis=1)
+    else:
+        tangent = np.cross(axis, radial)
+        link = CapsuleSpec("torso", nearest - .03 * tangent, nearest + .03 * tangent, .015)
+        boxes = []
+        relative = samples - nearest
+        distances = np.linalg.norm(relative - np.outer(relative @ tangent, tangent), axis=1)
+    frames = {"left_tcp": tcp, "torso": np.eye(4)}
+    hand = CollisionGuard([link], lambda q: frames, static_obstacles=boxes)
+    result = hand.check_pose([0], holding=held)
+    assert result.kind == ("safe" if gap > 0 else "held_object_collision")
+    assert result.min_clearance_m == pytest.approx(gap, abs=1e-6)
+    assert result.min_clearance_m <= distances.min() - .015 + 1e-9
+
+
 def test_held_capsule_can_hit_torso_when_links_are_clear():
     torso = CapsuleSpec("torso", (0, 0, 0), (0, 0, .1), .04)
     hand = CollisionGuard([torso], fk)

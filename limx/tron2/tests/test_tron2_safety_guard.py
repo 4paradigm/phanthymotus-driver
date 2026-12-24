@@ -163,10 +163,138 @@ class GuardedTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.safety.status()["last_abort"]["kind"], "external_collision")
         self.assertEqual(self.socket.packets, [])
 
+    def guard_call(self, action, **args):
+        result = safety_guard.call(self.safety, dict(action=action, **args))
+        return json.loads(json.dumps(result, allow_nan=False))
+
+    def report(self, intruded):
+        return self.guard_call("report_intrusion", source="front", intruded=intruded,
+                               min_distance_m=.04, ttl_s=1.)
+
+    def assert_hard_latch(self):
+        state = self.safety.status()
+        self.assertEqual(state["recovery"], "hard_latch", state)
+        self.assertTrue(state["busy"])
+        self.assertTrue(state["reason"])
+        self.assertTrue(state["manual_unload_required"])
+        self.assertEqual(state["last_abort"]["kind"], "dynamic_intrusion")
+        self.assertEqual(self.safety.protected_arm, "left")
+
+    @patch.dict("os.environ", SAFETY_OPERATOR_TOKEN="fixture-key")
+    async def test_loaded_report_stops_stream_until_clear_heartbeat_and_operator(self):
+        self.card.adapter.arm_servo = self.card
+        self.safety.adapter = self.card.adapter
+        self.socket.feedback.q = BELOW
+        self.safety.set_holding(HELD)
+        await self.card.call({"action": "start", "input_topic": "/test/loaded"})
+        self.addAsyncCleanup(self.card.close)
+        self.card.target, self.card.gripper_target = BELOW, (.4, .5)
+        clear = dict(confirm_scene_safe=True, operator_token="fixture-key")
+        clock = self.safety.intrusion._clock = Mock(return_value=1.)
+        self.report(True)
+        self.assert_hard_latch()
+        self.assertTrue(self.card.paused)
+        self.assertIsNone(self.card.target)
+        self.assertIsNone(self.card.gripper_target)
+        self.assertIsNone(self.safety._task)  # No automatic retraction.
+        await self.card.call({"action": "stop"})
+        with self.assertRaises(ValueError):
+            self.guard_call("clear_latch", **clear)
+        self.report(True)
+        clock.return_value += 1.1
+        self.assertTrue(self.safety.intrusion()["intruded"])  # Expired, not a fresh clear.
+        self.assertFalse(self.report(False)["intrusion"]["intruded"])
+        self.assert_hard_latch()
+        for action, args in (("set_holding", {"holding": None}), ("reload_scene", {}),
+                             ("set_contactable", {"objects": []}),
+                             ("clear_latch", {"confirm_scene_safe": True}),
+                             ("clear_latch", {"confirm_scene_safe": True, "verify_only": True})):
+            with self.assertRaises(ValueError):
+                self.guard_call(action, **args)
+        with self.assertRaises(MoveError):
+            await self.send(BELOW)
+        self.assert_hard_latch()
+        self.assertEqual(self.socket.packets, [])
+        self.guard_call("clear_latch", **clear)
+        self.assertFalse(self.safety.busy)
+        self.assertIsNone(self.safety.guard.held_object)
+        await self.send(BELOW)
+        self.assertEqual([p["title"] for p in self.socket.packets], ["request_servoj"])
+
+    async def test_stale_loaded_preview_is_read_only_but_live_preflight_latches(self):
+        self.socket.feedback.q = BELOW
+        self.safety.set_holding(HELD)
+        with patch.object(self.safety.intrusion, "_clock", return_value=1.) as clock:
+            self.report(False)
+            clock.return_value += 1.1
+            preview = self.guard_call("check_safety", q_waypoints=[BELOW])
+            self.assertEqual(preview["kind"], "dynamic_intrusion")
+            self.assertFalse(self.safety.busy)
+            self.assertIsNone(self.safety.status()["last_abort"])
+            with self.assertRaises(MoveError) as error:
+                await self.send(BELOW)
+            self.assertEqual(error.exception.code, "dynamic_intrusion")
+        self.assert_hard_latch()
+        self.assertEqual(self.socket.packets, [])
+
+    async def test_loaded_stale_stream_pauses_before_any_output(self):
+        self.card.adapter.arm_servo = self.card
+        self.safety.adapter = self.card.adapter
+        self.safety.set_holding(HELD)
+        await self.card.call({"action": "start", "input_topic": "/test/stale"})
+        self.addAsyncCleanup(self.card.close)
+        with patch.object(self.safety.intrusion, "_clock", return_value=1.) as clock:
+            self.report(False)
+            clock.return_value += 1.1
+            await feed(self.card, message())
+        self.assert_hard_latch()
+        self.assertTrue(self.card.paused)
+        self.assertEqual(self.socket.packets, [])
+
+    def test_empty_or_verification_report_does_not_latch(self):
+        with patch.object(self.safety.intrusion, "_clock", return_value=1.) as clock:
+            self.assertTrue(self.report(True)["intrusion"]["intruded"])
+            self.assertFalse(self.safety.busy)
+            clock.return_value += 1.1
+            self.report(False)
+            self.safety.set_holding(HELD)
+            # Exercise the runtime exclusion independently of MCP ownership checks.
+            self.safety.report_intrusion(True, "verify_safety_guard:" + "1" * 32, .04)
+            self.assertTrue(self.safety.intrusion()["intruded"])
+            self.assertFalse(self.safety.busy)
+            self.assertIsNone(self.safety.status()["last_abort"])
+            self.assertEqual(self.socket.packets, [])
+
+    def test_mcp_flat_bottle_preserves_table_margin_and_capsule_default(self):
+        payload = dict(arm="left", offset_in_tcp=[.01675, 0., -.03], half_length=.11575, radius=.032)
+        cylinder = dict(payload, shape="cylinder")
+        query = dict(q_waypoints=[PICK])
+        capsule = self.guard_call("check_safety", holding=payload, **query)
+        self.assertEqual(capsule["kind"], "held_object_collision")
+        self.assertEqual(capsule, self.guard_call("check_safety", holding=dict(payload, shape="capsule"), **query))
+        # At PICK the TCP +X axis points up. The base clears the table by
+        # 16 or 14 mm (within 5 microns due to rounded q), before its 15 mm margin.
+        for x, safe in ((.01675, True), (.01475, False)):
+            spec = dict(cylinder, offset_in_tcp=[x, 0., -.03])
+            result = self.guard_call("check_safety", holding=spec, **query)
+            self.assertEqual(result["closest_pair"], ["held_object", "low_table"])
+            self.assertEqual(result["kind"], "safe" if safe else "held_object_collision")
+            self.assertIs(result["safe"], safe)
+            self.assertAlmostEqual(result["min_clearance_m"], .001 if safe else -.001, delta=5e-6)
+        for invalid in (None, True, 0, "Cylinder", "box", [], {}):
+            bad = dict(cylinder, shape=invalid)
+            with self.assertRaises(ValueError):
+                self.guard_call("set_holding", holding=bad)
+            with self.assertRaises(ValueError):
+                self.guard_call("check_safety", holding=bad, **query)
+        self.assertIsNone(self.safety.guard.held_object)
+        state = self.guard_call("set_holding", holding=cylinder)
+        self.assertEqual(state["holding"]["shape"], "cylinder")
+        self.assertTrue(self.guard_call("check_safety", **query)["safe"])
+        self.assertEqual(self.socket.packets, [])
+
     def test_mcp_dry_run_and_scene(self):
-        def call(action, **args):
-            result = safety_guard.call(self.safety, dict(action=action, **args))
-            return json.loads(json.dumps(result, allow_nan=False))
+        call = self.guard_call
 
         self.assertIsNone(call("status")["last_abort"])
         obj = {"name": "water", "center": [.4, .2, -.32],
@@ -486,7 +614,8 @@ class GuardedTransportTests(unittest.IsolatedAsyncioTestCase):
 
         async def advance(seconds):
             # Pause in initial standstill, or stop immediately after first write.
-            if interrupt == "pause" or (interrupt == "stop" and self.socket.packets):
+            if interrupt in ("pause", "alarm_before") or (
+                    interrupt in ("stop", "alarm_after") and self.socket.packets):
                 checkpoint.set()
                 await asyncio.Event().wait()  # must be cancelled by the lifecycle hook
             clock.monotonic.return_value += seconds
@@ -504,12 +633,29 @@ class GuardedTransportTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(MoveError):
                     await self.reader.send_gripper({"left_opening": 94, "left_speed": 70, "left_force": 30})
                 self.assertEqual(len(self.socket.packets), before)
-                await asyncio.wait_for(self.card.call({"action": interrupt}), timeout=1.)
+                if interrupt in ("alarm_before", "alarm_after"):
+                    self.report(True)
+                    self.assert_hard_latch()
+                    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=1.)
+                else:
+                    await asyncio.wait_for(self.card.call({"action": interrupt}), timeout=1.)
                 self.assertTrue(task.done(), "returned while recovery still owned transport")
                 self.assertIsNone(self.reader._pose_servo)
             else:
                 await asyncio.wait_for(task, timeout=5.)
         return home
+
+    async def test_loaded_alarm_cancels_recovery_before_first_packet(self):
+        await self.retract_holding(interrupt="alarm_before")
+        self.assert_hard_latch()
+        self.assertEqual(self.socket.packets, [])
+
+    async def test_loaded_alarm_cancels_recovery_without_losing_latch_on_cleanup(self):
+        await self.retract_holding(interrupt="alarm_after")
+        await self.safety.cancel_and_wait()
+        self.safety.cancel()
+        self.assert_hard_latch()
+        self.assertEqual([p["title"] for p in self.socket.packets], ["request_servoj"])
 
     async def test_motion_interrupt_drains_recovery_before_first_write(self):
         hooks = self.card.get_tool()["inputSchema"]["x-hooks"]

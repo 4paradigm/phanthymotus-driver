@@ -5,6 +5,7 @@ from dataclasses import asdict
 import math
 import time
 
+from common.control.collision_guard import SafetyCheckResult
 from common.control.retractor import SafeBreadcrumbRetractor
 from intrusion import DynamicIntrusionMonitor
 import safety_model
@@ -36,7 +37,7 @@ class Tron2Safety:
 
     @property
     def busy(self):
-        return self._state == 'unconfirmed' or (self._task is not None and not self._task.done())
+        return self._state in ('hard_latch', 'unconfirmed') or (self._task is not None and not self._task.done())
 
     @property
     def protected_arm(self):
@@ -51,6 +52,8 @@ class Tron2Safety:
             self._serial = serial
         elif serial and self._serial != serial:
             raise MoveError('Robot identity changed; reinitialize safety', False, 'safety_identity')
+        if self._state == 'hard_latch':
+            raise MoveError('Loaded intrusion: operator clearance required', False, 'hard_latch')
         if self.busy:
             try:
                 owner = asyncio.current_task()
@@ -81,6 +84,8 @@ class Tron2Safety:
         if self._serial and serial and self._serial != serial:
             raise ValueError('Robot identity changed; reinitialize safety')
         self._require_idle(clearing=True)
+        if self.intrusion()['intruded']:
+            raise ValueError('Active or stale intrusion; cannot clear latch')
         if verify_only:
             return
         guard = copy(self.guard)
@@ -171,6 +176,42 @@ class Tron2Safety:
     def check_trajectory(self, q_waypoints):
         return self.guard.check_trajectory(q_waypoints)
 
+    def report_intrusion(self, intruded, source, min_distance_m, ttl_s=1.5):
+        try:
+            self.intrusion.update(intruded, source, min_distance_m, ttl_s)
+        except ValueError:
+            # Source overflow rejects registration but still raises a real hold.
+            hold = self.intrusion()
+            if (intruded is True and isinstance(source, str) and not source.startswith('verify_safety_guard:')
+                    and hold['intruded'] and hold['source'] == 'source capacity exceeded'):
+                self._alarm(hold['source'], hold['min_distance_m'])
+            raise
+        if intruded:
+            self._alarm(source, float(min_distance_m))
+
+    def _alarm(self, source, distance):
+        self.on_intrusion(SafetyCheckResult(False, 'dynamic_intrusion', distance, ('robot', source),
+                                            reason=source, recommended_speed_scale=0.))
+
+    def on_intrusion(self, result):
+        """Live alarms only. Stop the writer before allowing any recovery movement."""
+        held = self.guard.held_object
+        arm = self._manual_arm or (held.arm if held is not None else None)
+        if arm is None or result.reason.startswith('verify_safety_guard:'):
+            return
+        self._manual_arm, self._manual = arm, True
+        self._state, self._reason = 'hard_latch', result.reason
+        self._last_abort = result.to_dict()
+        if self.adapter is not None:
+            servo = self.adapter.arm_servo
+            if servo.running:
+                servo.paused = True
+                servo._clear()
+        # _require_check already raises inside recovery. Only cancel a different
+        # task (e.g. an RPC interrupting a recovery suspended in a vendor write).
+        if self._task is not None and not self._task.done() and self._task is not asyncio.current_task():
+            self._task.cancel()
+
     def require_trajectory(self, q_waypoints):
         return self._require_check(self.check_trajectory, q_waypoints)
 
@@ -181,7 +222,9 @@ class Tron2Safety:
         except Exception as exc:
             raise MoveError(f'Collision check unavailable: {exc}', False, 'safety_check_failed') from exc
         if not result.safe:
-            if result.kind != 'dynamic_intrusion' and not self.busy:
+            if result.kind == 'dynamic_intrusion':
+                self.on_intrusion(result)
+            elif not self.busy:
                 self.on_collision_abort(result)
             error = MoveError(f'{result.kind}: {result.closest_pair}, clearance={result.min_clearance_m} m; '
                               f'{result.reason}', False, result.kind)
@@ -229,6 +272,8 @@ class Tron2Safety:
             self._task.cancel()
 
     def _stop(self, reason):
+        if self._state == 'hard_latch':
+            return
         self._state = 'unconfirmed' if self._submitted else 'refused'
         self._reason = reason
 
@@ -300,6 +345,12 @@ class Tron2Safety:
                 home = list(home) + start[14:]
                 plan = self.retractor.plan_retract(start, self._manual, self.guard, home)
                 if not plan.steps:
+                    # The planner converts intrusion holds to empty plans. Only a
+                    # live loaded intrusion supersedes its original refusal reason.
+                    if self.guard.held_object is not None:
+                        result = self.guard.check_pose(start)
+                        if result.kind == 'dynamic_intrusion':
+                            self.on_intrusion(result)
                     raise ValueError(plan.reason or 'No verified path to saved home')
                 # No certified support callback: never issue a gripper command.
                 # Hold head fixed, re-check the resulting full path before any motion.
@@ -313,9 +364,12 @@ class Tron2Safety:
                 check = self.require_trajectory(path)
                 self._state = 'retracting'
                 await self._follow(servo, token, path, stamp, check.recommended_speed_scale)
-            self.retractor.clear()
-            self._state, self._reason = 'completed', plan.reason
+            if self._state != 'hard_latch':
+                self.retractor.clear()
+                self._state, self._reason = 'completed', plan.reason
         except MoveError as exc:
+            if self._state == 'hard_latch':
+                return
             if exc.code == 'dynamic_intrusion' and not getattr(self.reader, 'motion_uncertain', False):
                 self._state, self._reason = 'paused', str(exc)
             else:

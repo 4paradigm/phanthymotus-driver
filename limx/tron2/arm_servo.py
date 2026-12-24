@@ -202,6 +202,8 @@ class ArmServoPlugin:
         safety.ensure_available()
         target = [values[i] for i in ARM_INDICES]
         result = safety.check_trajectory([safety.current_q(), target])
+        if result.kind == 'dynamic_intrusion' and not self.dry_run:
+            safety.on_intrusion(result)
         self._speed_scale = result.recommended_speed_scale
         if result.safe:
             self._gripper_limits = (max(1, int(100 * self._speed_scale)),

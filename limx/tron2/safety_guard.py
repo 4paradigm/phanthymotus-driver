@@ -40,7 +40,10 @@ def tool(metadata):
                 "objects": {"type": "array", "maxItems": 64, "items": {"type": "object"},
                             "description": "可接触物：name, center, half_extents_or_radius_height，单位m。预检仅临时追加。"},
                 "holding": {"type": ["object", "null"],
-                            "properties": {"axis_in_tcp": {"type": ["array", "null"], "minItems": 3,
+                            "properties": {"shape": {"type": "string", "enum": ["capsule", "cylinder"],
+                                                     "default": "capsule",
+                                                     "description": "half_length 为胶囊直段半长或平底圆柱半高。"},
+                                           "axis_in_tcp": {"type": ["array", "null"], "minItems": 3,
                                                            "maxItems": 3, "items": {"type": "number"}}},
                             "description": "arm, offset_in_tcp, half_length, radius，单位m；可选单位向量axis_in_tcp，默认+X。卸载后传null。"},
                 "intruded": {"type": "boolean", "description": "当前来源是否检测到入侵。"},
@@ -127,7 +130,7 @@ def call(safety, args):
                     if not (servo and servo.running and servo.dry_run and servo.verify_only
                             and servo.input_topic == "/verify_safety_guard/v" + token[1]):
                         raise ValueError("Verification stream not owned")
-            safety.intrusion.update(args["intruded"], source, args["min_distance_m"], args.get("ttl_s", 1.5))
+            safety.report_intrusion(args["intruded"], source, args["min_distance_m"], args.get("ttl_s", 1.5))
         elif action == "set_contactable":
             safety.set_contactable(contactables(args["objects"]))
         elif action == "set_holding":

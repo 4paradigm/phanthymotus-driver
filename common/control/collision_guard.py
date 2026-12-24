@@ -63,6 +63,76 @@ def segment_box_distance(a, b, center, half_extents, rotation_matrix=None):
     return np.sqrt(np.min(_dot(r, r), axis=-1))
 
 
+def _edge_normal(mid, direction, h, r):
+    """Closest-point residual for a segment in a Z-aligned cylinder frame."""
+    x, y, z = mid
+    dx, dy, dz = direction
+
+    def residual(t):
+        u, v, w = x + t * dx, y + t * dy, z + t * dz
+        rho = math.hypot(u, v)
+        scale = (rho - r) / rho if rho > r else 0.0
+        return u * scale, v * scale, w - min(h, max(-h, w))
+
+    def derivative(normal):
+        return dx * normal[0] + dy * normal[1] + dz * normal[2]
+
+    # Squared distance is convex; its half derivative is the residual
+    # dotted with the segment direction, including at cap/rim transitions.
+    lo, hi = -1., 1.
+    start, end = residual(lo), residual(hi)
+    if derivative(start) >= 0:
+        return start
+    if derivative(end) <= 0:
+        return end
+    for _ in range(55):
+        t = (lo + hi) * .5
+        if derivative(residual(t)) < 0:
+            lo = t
+        else:
+            hi = t
+    normal = residual((lo + hi) * .5)
+    # An interior closest normal is perpendicular to the edge. Restore
+    # that constraint before normalizing a potentially tiny residual.
+    scale = derivative(normal) / (dx * dx + dy * dy + dz * dz)
+    return normal[0] - dx * scale, normal[1] - dy * scale, normal[2] - dz * scale
+
+
+def _cylinder_distance(axis, h, r, offset, generators):
+    """Distance to a centred segment (one half-vector) or OBB (three).
+
+    If disjoint, the closest box point is on a face interior, or belongs
+    to an edge (including endpoints). Thus a separating normal attaining
+    the distance is a face normal or a closest cylinder-edge residual.
+    Evaluate *support gaps*, not primal distances: even an inaccurate
+    candidate can only underestimate clearance, never certify a collision
+    as clear. For overlapping solids every support gap is nonpositive.
+    """
+    u = np.array([-axis[1], axis[0], 0.]) if abs(axis[2]) < .9 else np.array([0., -axis[2], axis[1]])
+    u /= np.linalg.norm(u)
+    frame = np.stack((u, np.cross(axis, u), axis), axis=1)
+    center = offset @ frame
+    edges = generators @ frame
+    normals = []
+    if len(edges) == 1:
+        normals.append(_edge_normal(center.tolist(), edges[0].tolist(), h, r))
+    else:
+        normals.extend(edges)
+        for i, edge in enumerate(edges):
+            a, b = edges[i - 1], edges[i - 2]
+            for mid in (center + a, center - a):
+                normals.append(_edge_normal((mid + b).tolist(), edge.tolist(), h, r))
+                normals.append(_edge_normal((mid - b).tolist(), edge.tolist(), h, r))
+    normals = np.asarray(normals)
+    lengths = np.sqrt(_dot(normals, normals))
+    gaps = np.abs(normals @ center) - np.abs(normals @ edges.T).sum(axis=1)
+    gaps -= h * np.abs(normals[:, 2]) + r * np.hypot(normals[:, 0], normals[:, 1])
+    distance = float(np.max(_div(gaps, lengths)))
+    if not math.isfinite(distance):
+        raise ValueError("invalid cylinder distance")
+    return max(0., distance)
+
+
 def _name(value):
     if not isinstance(value, str) or not value.strip():
         raise ValueError("expected a nonempty name")
@@ -158,15 +228,18 @@ def _unit_axis(value):
 
 @dataclass(frozen=True)
 class HeldObjectSpec:
-    """Capsule centred at offset_in_tcp; omitted axis uses the guard’s TCP axis."""
+    """TCP-centred offset and axial half-length; cylinder ends are flat."""
     arm: str
     offset_in_tcp: tuple
     half_length: float
     radius: float
     axis_in_tcp: tuple | None = None
+    shape: str = "capsule"
 
     def __post_init__(self):
         _name(self.arm)
+        if type(self.shape) is not str or self.shape not in ("capsule", "cylinder"):
+            raise ValueError("held shape must be capsule or cylinder")
         _number(self.half_length, zero=True)
         _number(self.radius)
         object.__setattr__(self, "offset_in_tcp", tuple(_array(self.offset_in_tcp, (3,))))
@@ -316,13 +389,29 @@ class CollisionGuard:
             raise ValueError("invalid FK transform")
         world = local @ rotation.swapaxes(1, 2) + transforms[:, None, :3, 3]
         a, b = world[:, 0], world[:, 1]
+        cylinder = held is not None and held.shape == "cylinder"
+        if cylinder:
+            axis = rotation[-1] @ (held.axis_in_tcp or self.held_axis_in_tcp)
+            axis /= np.linalg.norm(axis)
+            center = rotation[-1] @ held.offset_in_tcp + transforms[-1, :3, 3]
+            a[-1], b[-1] = center - axis * held.half_length, center + axis * held.half_length
         best, pair, kind = math.inf, ("", ""), "safe"
         if left.size:
             gap = segment_segment_distance(a[left], b[left], a[right], b[right])
             gap -= radius[left] + radius[right]
-            k = np.argmin(gap)
             if not np.isfinite(gap).all():
                 raise ValueError("invalid link distance")
+            if cylinder:
+                # The enclosing capsule gives a lower bound, not a verdict.
+                # Only compare it with fully resolved (robot-only) pairs.
+                cutoff = np.min(gap[:self._pairs.shape[1]], initial=math.inf)
+                for k in np.flatnonzero((left == len(self._names)) & (gap <= cutoff + 1e-10)):
+                    j = right[k]
+                    offset = (a[j] + b[j]) * .5 - center
+                    edge = (b[j] - a[j]) * .5
+                    gap[k] = _cylinder_distance(axis, held.half_length, held.radius,
+                                                offset, edge[None]) - radius[j]
+            k = np.argmin(gap)
             best, i, j = float(gap[k]), left[k], right[k]
             pair = (names[i], names[j])
             kind = "held_object_collision" if i == len(self._names) else "self_collision"
@@ -340,7 +429,7 @@ class CollisionGuard:
             if objects:
                 lower[:, n:] -= _CONTACT_MARGIN_M
             candidates = lower <= max(best, 0.05 if objects else 0.0) + 1e-10
-            if held is not None:
+            if held is not None and not cylinder:
                 candidates[-1, n:] = False
             i, j = np.nonzero(candidates)
             if len(i):
@@ -349,7 +438,7 @@ class CollisionGuard:
                 if not np.isfinite(gap).all():
                     raise ValueError("invalid obstacle distance")
                 for k in np.flatnonzero(j >= n):
-                    if self._tips[i[k]]:
+                    if i[k] < len(self._names) and self._tips[i[k]]:
                         if gap[k] <= 0.05:
                             obj = objects[j[k] - n]
                             speed = min(speed, float(obj.approach_speed_scale))
@@ -357,6 +446,20 @@ class CollisionGuard:
                         gap[k] = math.inf
                     else:
                         gap[k] -= _CONTACT_MARGIN_M
+                if cylinder:
+                    cutoff = np.min(gap[i < len(self._names)], initial=best)
+                    # R.T is only approximately inverse for rounded OBBs.
+                    # ||R.T R-I|| <= 3e-6 by _rotation, so an actual distance
+                    # d maps to at most (1+3e-6)d + 3e-6*||half|| in box space.
+                    for k in np.flatnonzero(i == len(self._names)):
+                        box = j[k]
+                        margin = margins[box] if box < n else _CONTACT_MARGIN_M
+                        slack = 3e-6 * (max(cutoff, 0.) + held.radius + margin + sum(half[box]))
+                        if gap[k] > cutoff + slack + 1e-10:
+                            continue
+                        edges = rotations[box].T * half[box, :, None]
+                        gap[k] = _cylinder_distance(axis, held.half_length, held.radius,
+                                                    centers[box] - center, edges) - margin
                 k = np.argmin(gap)
                 if gap[k] < best:
                     best, pair = float(gap[k]), (names[i[k]], labels[j[k]])
