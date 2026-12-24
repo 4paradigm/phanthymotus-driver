@@ -142,7 +142,7 @@
     <origin xyz="0 0.068 0" rpy="0 0 0"/>
     <parent link="left_shoulder_pitch_link"/><child link="left_shoulder_roll_link"/>
     <axis xyz="1 0 0"/>
-    <limit lower="-0.0349" upper="2.618" effort="60" velocity="12.6"/>
+    <limit lower="-0.262" upper="2.618" effort="60" velocity="12.6"/>
   </joint>
 
   <link name="left_shoulder_yaw_link"><inertial><mass value="0.6"/></inertial></link>
@@ -199,7 +199,7 @@
     <origin xyz="0 -0.068 0" rpy="0 0 0"/>
     <parent link="right_shoulder_pitch_link"/><child link="right_shoulder_roll_link"/>
     <axis xyz="1 0 0"/>
-    <limit lower="-2.618" upper="0.0349" effort="60" velocity="12.6"/>
+    <limit lower="-2.618" upper="0.262" effort="60" velocity="12.6"/>
   </joint>
 
   <link name="right_shoulder_yaw_link"><inertial><mass value="0.6"/></inertial></link>

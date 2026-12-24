@@ -84,12 +84,18 @@ ALL_ARM_MOTOR_IDS = tuple(range(11, 18)) + tuple(range(21, 28))
 # - WATCHDOG_MS (200 ms, ~6 ticks @ 30 Hz): chosen above measured 14–20 ms
 #   cross-domain socket-bridge bursts and 150 ms IK command TTL cap (66 ms TTL
 #   dropped 21.5% frames and caused 5 false watchdog holds on 10.100.129.72).
-# - MAX_OBS_AGE_MS (300 ms, ~9 ticks @ 30 Hz): enforced fail-closed via
-#   `ControlSink(..., require_observation=True)` so stale `/arm/status` + IK
-#   frames (> 300 ms old) are dropped before reaching motors.
+# - MAX_OBS_AGE_MS (300 ms, estimated — inherited from servo.py): enforced
+#   fail-closed via `ControlSink(..., require_observation=True)` so stale
+#   `/arm/status` + IK commands whose `obs_stamp_ms` is > 300 ms old are
+#   rejected before reaching the motors (upstream `armnavi` also adopts this
+#   budget for `max_eef_age_ms`).
 # - `burst_velocity_window=True`: uses ControlSink's 0.6-tick (~20 ms @ 30 Hz)
 #   default jitter slack, matching 14–20 ms socket-bridge bursts measured on
-#   Tianyi 2.0 (`10.100.129.72`, 2026-12-23).
+#   Tianyi 2.0 (`10.100.129.72`, 2026-12-23). Trade-off: over the 2-tick anchor
+#   horizon short-term burst rate may reach `<= 1.30 × max_velocity` (~0.65 rad/s
+#   at default `arm_speed=0.5`, bounded to `<= 1.15 ×` over the 4-tick retention
+#   window), while `max_delta_per_step` reserves `_STEP_JITTER_HEADROOM=0.80` so
+#   nominal-cadence streams remain `<= 0.80 × arm_speed`.
 ARM_SPEED_RANGE = (0.2, 1.5)
 DEFAULT_ARM_SPEED = 0.5
 DEFAULT_EXPECTED_HZ = 30.0
@@ -110,13 +116,31 @@ _URDF_PATH = Path(__file__).resolve().parent / "resource" / "tianyi2_model.urdf"
 _STEP_JITTER_HEADROOM = 0.80
 
 
+# Streaming-only inward shoulder-roll clamp (deg):
+# `device.py` / `weigh.py` / URDF retain the full vendor mechanical range (-15..150 /
+# -150..15 deg) because `weigh.py`'s hanging-arm `pose_deg` reaches ±5.6 deg safely.
+# During forward-reaching streaming IK (`shoulder_pitch ≈ -60 deg`), motor 12 physically
+# stalled against the torso cover at -3.6 deg (err=5 on 10.100.129.72, 2026-12-23), so
+# `arm_servo` clamps its own streaming descriptor & ControlSink inward bound to ±2.0 deg.
+_LEFT_SHOULDER_ROLL_MIN_DEG = -2.0
+_RIGHT_SHOULDER_ROLL_MAX_DEG = 2.0
+
+
 def _arm_limits_rad() -> tuple[list[float], list[float]]:
-    """Streaming joint limits derived directly from `device.py`'s single-source deg tables -> rad."""
+    """Streaming joint limits derived from `device.py`'s deg tables -> rad, with the
+    streaming-only ±2.0 deg inward shoulder-roll clamp applied."""
     lower, upper = [], []
-    for table in (LEFT_ARM_POSE_LIMITS_DEG, RIGHT_ARM_POSE_LIMITS_DEG):
-        for lo_deg, hi_deg in table:
-            lower.append(round(math.radians(float(lo_deg)), 6))
-            upper.append(round(math.radians(float(hi_deg)), 6))
+    for side_idx, table in enumerate((LEFT_ARM_POSE_LIMITS_DEG, RIGHT_ARM_POSE_LIMITS_DEG)):
+        for j_idx, (lo_deg, hi_deg) in enumerate(table):
+            lo = float(lo_deg)
+            hi = float(hi_deg)
+            if j_idx == 1:  # shoulder_roll
+                if side_idx == 0:
+                    lo = max(lo, _LEFT_SHOULDER_ROLL_MIN_DEG)
+                else:
+                    hi = min(hi, _RIGHT_SHOULDER_ROLL_MAX_DEG)
+            lower.append(round(math.radians(lo), 6))
+            upper.append(round(math.radians(hi), 6))
     return lower, upper
 
 

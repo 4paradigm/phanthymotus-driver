@@ -918,7 +918,7 @@ def test_eef_grasp_protects_servo_and_arm_gesture_even_when_arm_servo_disabled(m
     # Malformed standoff_m config must NOT raise from info()
     info = bundle._eef_grasp.dispatch("info", {})
     assert info["state"] == "ready"
-    assert info["eef_profile"]["source"] == "measured"
+    assert info["eef_profile"]["source"] == "cad"
     assert info["eef_profile"]["standoff_m"] == pytest.approx(eef_mod.INSPIRE_DEFAULT_STANDOFF_M)
 
     # Hold on left only: servo.start/resume and arm_gesture.reset must be blocked even with arm_servo=None;
@@ -962,12 +962,14 @@ def test_eef_grasp_protects_servo_and_arm_gesture_even_when_arm_servo_disabled(m
     bundle._eef_grasp.stop()
 
 
-def test_latched_urdf_publisher_republishes_when_stale(ros_stubs):
+def test_latched_urdf_publisher_republishes_when_stale(ros_stubs, tmp_path):
     """LatchedUrdfPublisher.republish_if_stale refreshes the latch after interval_s."""
     from common.control.urdf_topic import LatchedUrdfPublisher
 
+    urdf_file = tmp_path / "t.urdf"
+    urdf_file.write_text("<robot name='t'/>", encoding="utf-8")
     node = _FakeNode("urdf_refresh_test")
-    pub = LatchedUrdfPublisher("/tianyi/arm_servo/urdf", urdf_getter=lambda: "<robot name='t'/>")
+    pub = LatchedUrdfPublisher("/tianyi/arm_servo/urdf", urdf_path=urdf_file)
     assert pub.republish_if_stale(node, interval_s=5.0) is True
     assert len(node.publishers[0].sent) == 1
     # Within interval -> no redundant publish

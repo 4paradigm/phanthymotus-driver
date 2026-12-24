@@ -162,8 +162,8 @@ def build_inspire_eef_profile(
         "finger_length_m": INSPIRE_FINGER_LENGTH_M,
         "orientation_mode": "full_6d",
         # Palm link, C-mouth pocket (-12.5 cm), fingertip overhang (7.5 cm), and 45 mm palm half-width
-        # match official CAD `tianyi2-official.urdf` and Inspire RH56 hardware dimensions on Tianyi 2.0.
-        "source": "measured",
+        # are aligned to official CAD `tianyi2-official.urdf` and Inspire RH56 datasheet dimensions.
+        "source": "cad",
         "arms": {
             "arm_l": {
                 "name": "tianyi_inspire_rh56_left",

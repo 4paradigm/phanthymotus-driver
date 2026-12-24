@@ -1739,7 +1739,10 @@ have a protection it does not have.
     "arm": "arm_r",                      # optional target arm group on multi-arm robots
     "scene": {                           # optional live environment obstacle snapshot in `frame`
         "frame": "torso_link",
-        "table": {"z_m": -0.35, "x_min_m": 0.25, "x_max_m": 0.90, "y_min_m": -0.5, "y_max_m": 0.5},
+        "table": {
+            "z_m": -0.35, "front_x_m": 0.25, "back_x_m": 0.90,
+            "min_y_m": -0.5, "max_y_m": 0.5, "inliers": 200, "confidence": 0.95,
+        },
         "obstacles": [{"center": [0.42, 0.12, -0.22], "radius_m": 0.05}],
     },
 }

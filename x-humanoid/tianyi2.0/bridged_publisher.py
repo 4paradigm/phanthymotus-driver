@@ -418,7 +418,7 @@ def should_use_bridge(topic: str) -> bool:
     bridge_patterns = [
         "/state/",
         "/servo/",
-        "/arm_servo/",
+        "/arm_servo/",  # also routes LatchedUrdfPublisher `/arm_servo/urdf` via socket_bridge (TRANSIENT_LOCAL)
         "/eef_grasp/",
         "/camera/",
         "/asr/",

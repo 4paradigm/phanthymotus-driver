@@ -65,23 +65,19 @@ def _install_fake_ros(monkeypatch):
     monkeypatch.setitem(sys.modules, "rclpy.qos", rclpy_qos)
 
 
-def test_latched_urdf_publisher_prefers_getter_and_publishes_once(monkeypatch, tmp_path):
+def test_latched_urdf_publisher_publishes_once_and_resets(monkeypatch, tmp_path):
     _install_fake_ros(monkeypatch)
-    urdf_file = tmp_path / "fallback.urdf"
-    urdf_file.write_text("<robot name='fallback'/>", encoding="utf-8")
+    urdf_file = tmp_path / "robot.urdf"
+    urdf_file.write_text("<robot name='file_model'/>", encoding="utf-8")
 
     node = _FakeNode()
-    pub = LatchedUrdfPublisher(
-        "/demo/arm_servo/urdf",
-        urdf_path=urdf_file,
-        urdf_getter=lambda: "<robot name='runtime'/>",
-    )
+    pub = LatchedUrdfPublisher("/demo/arm_servo/urdf", urdf_path=urdf_file)
     assert pub.ensure_published(node) is True
     assert pub.published is True
     assert len(node.publishers) == 1
     assert node.publishers[0].topic == "/demo/arm_servo/urdf"
     assert node.publishers[0].qos.durability == _FakePolicy.TRANSIENT_LOCAL
-    assert node.publishers[0].messages == ["<robot name='runtime'/>"]
+    assert node.publishers[0].messages == ["<robot name='file_model'/>"]
 
     # Calling again is idempotent (no duplicate publish)
     assert pub.ensure_published(node) is True
@@ -95,25 +91,10 @@ def test_latched_urdf_publisher_prefers_getter_and_publishes_once(monkeypatch, t
     assert len(node2.publishers) == 1
 
 
-def test_latched_urdf_publisher_falls_back_to_file(monkeypatch, tmp_path):
-    _install_fake_ros(monkeypatch)
-    urdf_file = tmp_path / "robot.urdf"
-    urdf_file.write_text("<robot name='file_model'/>", encoding="utf-8")
-
-    node = _FakeNode()
-    pub = LatchedUrdfPublisher(
-        "/demo/servo/urdf",
-        urdf_path=urdf_file,
-        urdf_getter=lambda: "",
-    )
-    assert pub.ensure_published(node) is True
-    assert node.publishers[0].messages == ["<robot name='file_model'/>"]
-
-
 def test_latched_urdf_publisher_fails_closed_without_latched_qos(monkeypatch, tmp_path):
     urdf_file = tmp_path / "robot.urdf"
     urdf_file.write_text("<robot name='file_model'/>", encoding="utf-8")
-    pub = LatchedUrdfPublisher("/demo/servo/urdf", urdf_getter=lambda: "")
+    pub = LatchedUrdfPublisher("/demo/servo/urdf", urdf_path=tmp_path / "missing.urdf")
     assert pub.ensure_published(None) is False
     assert pub.ensure_published(_FakeNode()) is False
     assert pub.published is False
