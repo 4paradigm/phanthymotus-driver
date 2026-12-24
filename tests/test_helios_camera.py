@@ -113,6 +113,24 @@ def test_capture_real_subprocess_continuous_frames_and_restart():
         worker.stop()
 
 
+def test_listener_failure_does_not_restart_shared_capture():
+    frame = header_jpeg()
+    command = [sys.executable, "-u", "-c",
+               f"import sys,time\nwhile True:\n sys.stdout.buffer.write(bytes.fromhex('{frame.hex()}')); "
+               "sys.stdout.buffer.flush(); time.sleep(.03)"]
+    def failing_listener(*_):
+        raise RuntimeError("destroyed ROS publisher")
+    worker = CameraCapture(SOURCES["chest_rgb"], failing_listener, 15,
+                           device_resolver=lambda _: "/dev/fake", command_builder=lambda *_: command)
+    try:
+        worker.start(timeout=2)
+        wait_for(lambda: worker.snapshot()["frame_count"] >= 3)
+        assert worker.snapshot()["state"] == "online"
+        assert worker._process.poll() is None
+    finally:
+        worker.stop()
+
+
 def test_no_frame_timeout_reaps_process_and_fails_start():
     command = [sys.executable, "-u", "-c", "import time; time.sleep(30)"]
     worker = CameraCapture(SOURCES["chest_rgb"], lambda *_: pytest.fail("unexpected frame"), 15,

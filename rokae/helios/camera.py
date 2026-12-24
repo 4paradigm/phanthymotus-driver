@@ -71,9 +71,15 @@ class RosCameraStream:
         msg.header.frame_id = self._frame_id
         msg.format = "jpeg"
         msg.data = jpeg
+        failed = []
         with self._lock:
-            for publisher in self._publishers.values():
-                publisher.publish(msg)
+            for instance, publisher in self._publishers.items():
+                try:
+                    publisher.publish(msg)
+                except Exception:
+                    failed.append(instance)
+            for instance in failed:
+                self._publishers.pop(instance, None)
 
     def attach(self, instance, topic):
         with self._lock:

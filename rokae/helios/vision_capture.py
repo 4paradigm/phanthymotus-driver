@@ -190,7 +190,7 @@ class _MediaSession:
                 job["done"].set()
                 self.completion_done.set()
 
-    def stop(self):
+    def stop(self, *, wait_for_completion=False):
         job = None
         with self.control:
             self.pending_manual_result = None
@@ -202,7 +202,7 @@ class _MediaSession:
         # needs longer than the short join window.  Report that state directly
         # instead of turning a successful stop request into an error.
         result = self.slot.stop()
-        if job and job.get("duration") is not None and result["state"] == "stopping":
+        if wait_for_completion and job and job.get("duration") is not None and result["state"] == "stopping":
             # Driver shutdown has a 30 s grace period. Keep the ACP callback alive
             # long enough to finish its bounded retries before the process exits.
             self.completion_done.wait(5.0)
@@ -435,9 +435,9 @@ class VisionCapture:
     def stop(self):
         with self._lock:
             self._instances.clear()
-            self._stop_sessions()
+            self._stop_sessions(wait_for_completion=True)
 
-    def _stop_sessions(self, instance=None, last_card=False):
+    def _stop_sessions(self, instance=None, last_card=False, *, wait_for_completion=False):
         def stop_matching(session):
             with session.operation:
                 with session.control:
@@ -449,7 +449,7 @@ class VisionCapture:
                         if owner != instance and not (last_card and not owner):
                             return
                         job["stopped_by"] = instance
-                return session.stop()
+                return session.stop(wait_for_completion=wait_for_completion)
 
         # Shared encoder shutdown may wait 2 s for TERM and 2 s for KILL.
         # Stop independent cameras concurrently within Core's 5 s stop budget.

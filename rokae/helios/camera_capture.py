@@ -6,6 +6,7 @@ The five colour devices are identified by their kernel names, not video indices.
 
 from __future__ import annotations
 
+import logging
 import os
 import selectors
 import shutil
@@ -299,7 +300,14 @@ class CameraCapture:
                             self._frames.notify_all()
                             listeners = tuple(self._listeners)
                         for listener in listeners:
-                            listener(frame, received_ns)
+                            try:
+                                listener(frame, received_ns)
+                            except Exception:
+                                # A detached ROS node may race this snapshot. Remove only
+                                # the failed listener and keep the shared producer alive.
+                                logging.warning("Helios camera listener dropped", exc_info=True)
+                                with self._lock:
+                                    self._listeners.discard(listener)
                         self._ready.set()
                 if process.poll() is not None or time.monotonic() - last_frame > self._stall_timeout:
                     detail = errors.decode("utf-8", errors="replace").strip()[-500:]
