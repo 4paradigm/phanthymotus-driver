@@ -26,6 +26,43 @@ def mount_offset_matrix(config):
     return matrix
 
 
+def _single_axis_angle(rotation, axis):
+    """Signed angle of a rotation about one coordinate axis; reject any other rotation."""
+    i, j = {"x": (1, 2), "y": (2, 0), "z": (0, 1)}[axis]
+    angle = math.atan2(rotation[j, i] - rotation[i, j], rotation[i, i] + rotation[j, j])
+    if not np.allclose(rotation, _axis_rotation(axis, angle), atol=1e-3):
+        raise ValueError(f"head TF is not a rotation about {axis}; check head_chain against the vendor model")
+    return angle
+
+
+def _axis_rotation(axis, angle):
+    i, j = {"x": (1, 2), "y": (2, 0), "z": (0, 1)}[axis]
+    matrix = np.eye(3)
+    matrix[i, i] = matrix[j, j] = math.cos(angle)
+    matrix[j, i], matrix[i, j] = math.sin(angle), -math.sin(angle)
+    return matrix
+
+
+def corrected_head_matrix(body_from_pitch, pitch_from_yaw, config):
+    """``body_from_yaw_link`` with the two head feedback channels put back in place.
+
+    The vendor neck tilts first (Y) and pans on top of that (Z), but the robot
+    reports the pan angle as the tilt joint and the other way round, so TF turns
+    a head that looks down into one that looks left. The link origins are right;
+    only the two angles are exchanged. The zero offsets are what is left between
+    the reported angles and the real ones.
+    """
+    zeros = [float(config.get(name, 0.0)) for name in ("pitch_zero_deg", "yaw_zero_deg")]
+    if not np.isfinite(zeros).all():
+        raise ValueError("head_chain zero offsets must be finite degrees")
+    yaw = _single_axis_angle(body_from_pitch[:3, :3], "y") + math.radians(zeros[1])
+    pitch = _single_axis_angle(pitch_from_yaw[:3, :3], "z") + math.radians(zeros[0])
+    tilt, pan = body_from_pitch.copy(), pitch_from_yaw.copy()
+    tilt[:3, :3] = _axis_rotation("y", pitch)
+    pan[:3, :3] = _axis_rotation("z", yaw)
+    return tilt @ pan
+
+
 def stamp_ns(message):
     return int(message.header.stamp.sec) * 1_000_000_000 + int(message.header.stamp.nanosec)
 
@@ -159,6 +196,31 @@ def imu_packet(message, matrix, camera_frame, epoch):
                 rotation_source="tf", translation_source="tf", calibration_id="source_tf",
                 units={"angular_velocity": "rad/s", "linear_acceleration": "m/s^2"},
                 angular_velocity=vectors[:3], linear_acceleration=vectors[3:])
+
+
+# How far the base and lift may move before arm motion planned in body_link is
+# void: from the photograph to the last arm segment, and while any segment runs.
+# Estimates, not measured: a 1 deg turn moves a point 0.6 m away (the far end of
+# Panther's reach) by 10 mm, matching the 10 mm base shift; a 3 mm lift change
+# stays well inside the 8 mm finger-to-table clearance of a side grasp.
+BODY_SHIFT_M = 0.01
+BODY_TURN_RAD = math.radians(1.0)
+LIFT_SHIFT_M = 0.003
+
+
+def body_drift(before_lift, before_odom, lift, odom):
+    """"lift" or "base" if that part moved beyond the limits above, else None.
+
+    Poses are ``{"frame_id", "x", "y", "yaw"}``; a changed odometry frame counts
+    as base motion.
+    """
+    if abs(lift - before_lift) > LIFT_SHIFT_M:
+        return "lift"
+    turn = abs((odom["yaw"] - before_odom["yaw"] + math.pi) % (2 * math.pi) - math.pi)
+    if (odom["frame_id"] != before_odom["frame_id"] or turn > BODY_TURN_RAD
+            or math.hypot(odom["x"] - before_odom["x"], odom["y"] - before_odom["y"]) > BODY_SHIFT_M):
+        return "base"
+    return None
 
 
 def odom_pose(message, segment):

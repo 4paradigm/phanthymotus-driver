@@ -1,4 +1,5 @@
 """Numeric geometry/time regressions for Panther's PR519-compatible inputs."""
+import math
 import sys
 import threading
 import unittest
@@ -188,6 +189,51 @@ class RuntimeContractTest(unittest.TestCase):
         self.assertEqual(packets[-1]['source'], 'tf')
         np.testing.assert_array_equal(packets[-1]['matrix'], np.eye(4))
 
+    def head_chain_runtime(self, pan_deg, tilt_deg, **zeros):
+        """TF as the vendor publishes it: the pan angle on the tilt joint and vice versa."""
+        from camera import PantherCameraRuntime
+        runtime = object.__new__(PantherCameraRuntime)
+        runtime._config = {'estimated_body_mount': {
+            'enabled': True, 'model_frame': 'link_rgbd', 'source_frame': 'camera_link',
+            'head_chain': dict(body_frame='body_link', pitch_link='link_head0', yaw_link='link_head1', **zeros)}}
+        def pose(axis, degrees, xyz):
+            matrix = np.eye(4); matrix[:3, 3] = xyz
+            c, s = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+            matrix[:3, :3] = [[c, 0, s], [0, 1, 0], [-s, 0, c]] if axis == 'y' else [[c, -s, 0], [s, c, 0], [0, 0, 1]]
+            return matrix
+        optical = np.eye(4); optical[:3, :3] = [[0, 0, 1], [-1, 0, 0], [0, -1, 0]]
+        frames = {('base_link', 'body_link'): pose('z', 0, [.19, 0, 1.36]),
+                  ('body_link', 'link_head0'): pose('y', pan_deg, [.02, 0, .11]),
+                  ('link_head0', 'link_head1'): pose('z', tilt_deg, [0, 0, .07]),
+                  ('link_head1', 'link_rgbd'): pose('z', 0, [.08, 0, .10]),
+                  ('camera_link', 'optical'): optical, ('body_link', 'optical'): np.eye(4)}
+        runtime._lookup_matrix = lambda target, source, message: frames[target, source].copy()
+        return runtime, frames
+
+    def test_head_chain_exchanges_the_pan_and_tilt_feedback(self):
+        runtime, _ = self.head_chain_runtime(pan_deg=0, tilt_deg=30)
+        matrix, estimated = runtime._mount_matrix('body_link', NS(header=header()))
+        self.assertTrue(estimated)  # the direct body-camera TF is not used
+        # Looking down 30 deg: the optical axis drops and stays in the middle plane.
+        np.testing.assert_allclose(matrix[:3, 2], [math.cos(math.radians(30)), 0, -.5], atol=1e-9)
+        c, s = math.cos(math.radians(30)), .5
+        np.testing.assert_allclose(matrix[:3, 3], [.02 + .08*c + .17*s, 0, .11 + .17*c - .08*s], atol=1e-9)
+        # The pan rides on the tilt: at 90 deg the camera looks level to the left.
+        runtime, _ = self.head_chain_runtime(pan_deg=90, tilt_deg=30)
+        matrix, _ = runtime._mount_matrix('base_link', NS(header=header()))
+        np.testing.assert_allclose(matrix[:3, 2], [0, 1, 0], atol=1e-9)
+        np.testing.assert_allclose(matrix[:3, 3] - [.19, 0, 1.36], [.02 + .17*s, .08, .11 + .17*c], atol=1e-9)
+
+    def test_head_chain_adds_zero_offsets_and_rejects_another_axis(self):
+        runtime, frames = self.head_chain_runtime(pan_deg=-4, tilt_deg=25, pitch_zero_deg=5, yaw_zero_deg=4)
+        matrix, _ = runtime._mount_matrix('body_link', NS(header=header()))
+        np.testing.assert_allclose(matrix[:3, 2], [math.cos(math.radians(30)), 0, -.5], atol=1e-9)
+        # A vendor model with the channels fixed must not be exchanged a second time.
+        swapped = dict(frames)
+        frames['body_link', 'link_head0'] = swapped['link_head0', 'link_head1']
+        with self.assertRaisesRegex(ValueError, 'head TF is not a rotation about y'):
+            runtime._mount_matrix('body_link', NS(header=header()))
+
     def test_missing_optional_imu_does_not_restart_camera_service(self):
         import threading
         from unittest.mock import Mock, patch
@@ -207,6 +253,40 @@ class RuntimeContractTest(unittest.TestCase):
         with patch('camera.time.sleep', side_effect=finish_loop):
             runtime._watchdog_loop()
         runtime._run_host.assert_not_called()
+
+    def test_capture_transform_waits_for_tf_to_reach_the_capture_time(self):
+        from camera import PantherCameraRuntime
+
+        class ExtrapolationException(Exception):
+            pass
+
+        runtime = object.__new__(PantherCameraRuntime)
+        attempts = []
+
+        def lookup(parent, message):
+            attempts.append(message.header.stamp)
+            if len(attempts) < 3:
+                raise ExtrapolationException('Lookup would require extrapolation into the future')
+            return np.eye(4), False
+        runtime._mount_matrix = lookup
+        msg_module = NS(Time=lambda sec, nanosec: (sec, nanosec))
+        with patch.dict(sys.modules, {'builtin_interfaces': NS(msg=msg_module), 'builtin_interfaces.msg': msg_module}):
+            matrix, source = runtime.capture_transform('body_link', 'optical', 5_000_000_007, wait_s=1.0)
+            self.assertEqual((source, len(attempts)), ('tf', 3))
+            self.assertEqual(attempts[-1], (5, 7))  # always the capture time, never the latest TF
+            attempts.clear()
+            with self.assertRaises(ExtrapolationException):
+                runtime.capture_transform('body_link', 'optical', 5_000_000_007)  # no wait by default
+            self.assertEqual(len(attempts), 1)
+
+            def disconnected(parent, message):
+                attempts.append(1)
+                raise LookupError('disconnected TF trees')
+            runtime._mount_matrix = disconnected
+            attempts.clear()
+            with self.assertRaises(LookupError):
+                runtime.capture_transform('body_link', 'optical', 5_000_000_007, wait_s=1.0)
+            self.assertEqual(len(attempts), 1)  # only future extrapolation is worth waiting for
 
     def test_failed_tf_clears_previous_mount_matrix_without_blocking_images(self):
         from camera import PantherCameraRuntime

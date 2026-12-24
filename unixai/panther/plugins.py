@@ -450,7 +450,7 @@ def build_plugins(config, namespace, device):
                for i in range(8)},
         }
         schema = _action_schema(
-            ["start", "info", "move", "move_separate", "home", "stop"],
+            ["start", "info", "move", "move_separate", "home", "stop", "recover"],
             {
                 "side": {"type": "string", "enum": ["left", "right", "both"], "default": "left",
                          "description": "left, right, or mirrored both arms"},
@@ -475,6 +475,9 @@ def build_plugins(config, namespace, device):
                                "description": "Move both arms with 16 independent joint targets"},
              "home": {"params": ["side"], "description": "Move selected arms to the candidate home pose"},
              "stop": {"params": [], "description": "Cancel the active arm motion"},
+             "recover": {"params": [], "description": (
+                 "After a failed controller restore blocked arm motion: restore and verify the "
+                 "controller modes, then allow arm motion again")},
              "start": {"params": [], "description": "Check controller and feedback readiness"},
              "info": {"params": [], "description": "Read controller and feedback readiness"}},
             ["arm_l", "arm_r"],
@@ -650,5 +653,9 @@ def build_plugins(config, namespace, device):
             schema,
             device.head_gesture,
         ))
+    if on("vision_pick_and_drop"):
+        from device import _notify_completion
+        from pick_place import PickPlacePlugin
+        plugins.append(PickPlacePlugin(device, enabled["vision_pick_and_drop"], _notify_completion))
     return plugins
 

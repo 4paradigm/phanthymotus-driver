@@ -14,8 +14,10 @@ import time
 import zlib
 from uuid import uuid4
 
+import numpy as np
+
 from common.camera_info import build as build_camera_info
-from spatial_inputs import CLOCK_ID, make_geometry, metric_depth, transform_matrix, imu_packet, stamp_ns, mount_offset_matrix
+from spatial_inputs import CLOCK_ID, make_geometry, metric_depth, transform_matrix, imu_packet, stamp_ns, mount_offset_matrix, corrected_head_matrix
 
 
 class PantherCameraRuntime:
@@ -359,7 +361,8 @@ class PantherCameraRuntime:
                     length_unit="m", transform_direction="body_from_camera",
                     accuracy_validated=False,
                     provenance={"estimated_mount_config": self._config.get("estimated_body_mount", {}),
-                                "native_tf_preferred": True},
+                                "native_tf_preferred": not self._config.get(
+                                    "estimated_body_mount", {}).get("head_chain")},
                     status="unavailable" if self._mount_error else "available", reason=self._mount_error)
 
     def _lookup_matrix(self, target, source, message):
@@ -371,27 +374,66 @@ class PantherCameraRuntime:
             raise ValueError("TF frames differ from request")
         return transform_matrix(result)
 
+    def _mount_matrix(self, parent_frame, message):
+        """``parent_from_optical`` at the message's capture time; True if CAD-estimated."""
+        estimate = self._config.get("estimated_body_mount", {})
+        chain = estimate.get("head_chain") if estimate.get("enabled", False) else None
+        if not chain:
+            # With a head_chain every TF through the head carries the exchanged
+            # angles, so a direct body-camera TF would be wrong as well.
+            try:
+                return self._lookup_matrix(parent_frame, message.header.frame_id, message), False
+            except Exception:
+                if not estimate.get("enabled", False):
+                    raise
+        # Compose only in this driver. No competing TF authority or
+        # changes to the host's robot_description/static TF tree.
+        body_from_model = (self._head_model_matrix(parent_frame, estimate["model_frame"], chain, message)
+                           if chain else self._lookup_matrix(parent_frame, estimate["model_frame"], message))
+        source_from_optical = self._lookup_matrix(
+            estimate["source_frame"], message.header.frame_id, message)
+        return body_from_model @ mount_offset_matrix(estimate) @ source_from_optical, True
+
+    def _head_model_matrix(self, parent_frame, model_frame, chain, message):
+        body, pitch_link, yaw_link = chain["body_frame"], chain["pitch_link"], chain["yaw_link"]
+        head = corrected_head_matrix(self._lookup_matrix(body, pitch_link, message),
+                                     self._lookup_matrix(pitch_link, yaw_link, message), chain)
+        parent = np.eye(4) if parent_frame == body else self._lookup_matrix(parent_frame, body, message)
+        return parent @ head @ self._lookup_matrix(yaw_link, model_frame, message)
+
+    def capture_transform(self, parent_frame, frame_id, capture_ns, wait_s=0.0):
+        """Same rule as body_mount for one frame already published, e.g. a saved photo.
+
+        The head TF can arrive after the image it belongs to (about 0.2 s on
+        the robot). ``wait_s`` waits that long for TF to reach the capture
+        time instead of failing on future extrapolation; it never falls back
+        to the latest transform.
+        """
+        from builtin_interfaces.msg import Time
+        from types import SimpleNamespace
+
+        stamp = Time(sec=int(capture_ns // 1_000_000_000), nanosec=int(capture_ns % 1_000_000_000))
+        message = SimpleNamespace(header=SimpleNamespace(frame_id=frame_id, stamp=stamp))
+        deadline = time.monotonic() + max(0.0, float(wait_s))
+        while True:
+            try:
+                matrix, estimated = self._mount_matrix(parent_frame, message)
+                break
+            except Exception as exc:
+                # tf2 raises ExtrapolationException while the capture time is
+                # still ahead of the newest TF; anything else is final.
+                if type(exc).__name__ != "ExtrapolationException" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        return matrix, "configured_cad_estimate" if estimated else "tf"
+
     def _publish_mount(self, message):
         packet = self.mount_declaration()
         packet.pop("topic")
         packet.update(stamp_ns=stamp_ns(message), stamp_source="measurement", clock_id=CLOCK_ID,
                       child_frame=message.header.frame_id)
         try:
-            try:
-                matrix = self._lookup_matrix(packet["parent_frame"], message.header.frame_id, message)
-                self._mount_estimated = False
-            except Exception:
-                estimate = self._config.get("estimated_body_mount", {})
-                if not estimate.get("enabled", False):
-                    raise
-                # Compose only in this driver. No competing TF authority or
-                # changes to the host's robot_description/static TF tree.
-                body_from_model = self._lookup_matrix(
-                    packet["parent_frame"], estimate["model_frame"], message)
-                source_from_optical = self._lookup_matrix(
-                    estimate["source_frame"], message.header.frame_id, message)
-                matrix = body_from_model @ mount_offset_matrix(estimate) @ source_from_optical
-                self._mount_estimated = True
+            matrix, self._mount_estimated = self._mount_matrix(packet["parent_frame"], message)
             packet["matrix"] = matrix.tolist()
             packet["source"] = "configured_cad_estimate" if self._mount_estimated else "tf"
             self._mount_error = ""

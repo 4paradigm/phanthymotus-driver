@@ -1644,7 +1644,7 @@ class TestPantherTeleopControl(unittest.TestCase):
         from device import PantherDevice
 
         dev = PantherDevice.__new__(PantherDevice)
-        dev._arm_lock = threading.Lock()
+        dev._arm_lock = threading.RLock()
         dev._arm_active = None
         dev._teleop_active = False
         dev._joint_limits = {}
@@ -1730,7 +1730,7 @@ class TestPantherTeleopControl(unittest.TestCase):
         from device import PantherDevice
 
         dev = PantherDevice.__new__(PantherDevice)
-        dev._arm_lock = threading.Lock()
+        dev._arm_lock = threading.RLock()
         dev._arm_active = None
         dev._teleop_active = False
         dev._joint_limits = _default_live_limits()

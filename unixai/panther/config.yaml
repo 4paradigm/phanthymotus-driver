@@ -42,10 +42,19 @@ plugins:
       enabled: true
       model_frame: "link_rgbd"
       source_frame: "camera_link"
-      # Assembly estimate: CAD RGB-D origin coincides with vendor camera origin.
-      # Not a measured optical/installation calibration; adjust after calibration.
-      translation_m: [0.0, 0.0, 0.0]
-      rpy_rad: [0.0, 0.0, 0.0]
+      # Fitted on 2026-12-23 together with head_chain and the right arm's
+      # joint_zero_deg, from photographs of the hand and the desk plane.
+      translation_m: [-0.001, 0.019, -0.014]
+      rpy_rad: [0.0122, 0.0, 0.0]
+      # The robot reports pan on joint_head0 and tilt on joint_head1, while the
+      # vendor URDF tilts link_head0 and pans link_head1, so the vendor TF shows
+      # a nod as a turn. Rebuild the neck from the two TF angles, exchanged.
+      head_chain:
+        body_frame: "body_link"
+        pitch_link: "link_head0"
+        yaw_link: "link_head1"
+        pitch_zero_deg: 5.9
+        yaw_zero_deg: 1.6
   camera_color: {enabled: true}
   camera_depth: {enabled: true}
   camera_left: {enabled: true}
@@ -145,7 +154,8 @@ plugins:
     yaw_min_deg: -90.0
     yaw_max_deg: 90.0
     pitch_min_deg: -86.0
-    pitch_max_deg: 20.0
+    # 50 deg down shows the desk in front of the robot (reached on 2026-12-23).
+    pitch_max_deg: 50.0
     high_speed_deg_s: 20.0
     low_speed_deg_s: 10.0
     publish_rate_hz: 20.0
@@ -155,6 +165,59 @@ plugins:
   # VALIDATION.md); shake/scan bounds derive from bundled + live URDF limits.
   head_gesture:
     enabled: true
+
+  vision_pick_and_drop:
+    # Measured and run at low speed on one robot with a water bottle on
+    # 2026-12-23. The poses, offsets and zeros below belong to that robot:
+    # measure them again on another one (pick_place/README.md, "换机器人").
+    enabled: true
+    # Only the right arm and gripper were measured (2026-12-04); the left arm
+    # is under repair.
+    side: right
+    # Kinematics run from the live /robot_description in body_link, where the
+    # head camera and both arms are mounted.
+    base_link: body_link
+    tip_link: right_connector
+    # Fingertips (midpoint between the two, about 45 mm apart) in right_connector.
+    # The vendor URDF stops at the lower finger pivot (about -0.089 m) and leaves
+    # out the pads. Every table clearance check depends on it
+    # (pick_place/README.md, "阈值依据"). Fitted on 2026-12-24 together with
+    # joint_zero_deg and arm_mount from depth images of the hand in 18 poses over
+    # the desk and the palm logo in 64 frames of two transfers: 2 mm (at most 3)
+    # over the desk, against 6 mm (at most 10) with the 2026-12-23 values.
+    tool_offset_m: [-0.004, -0.007, -0.188]
+    # Added to the joint_ra0..ra7 readings before the URDF geometry.
+    joint_zero_deg: [5.65, 1.06, 1.14, 0.6, -7.91, -0.63, -0.12, 4.31]
+    # Where the arm really sits in body_link relative to the URDF, as the head
+    # camera sees it.
+    arm_mount_xyz_m: [-0.0138, -0.0068, 0.0018]
+    arm_mount_rpy_deg: [0.38, 0.99, -0.02]
+    # Pose where the open gripper clears the base and the desk edge and stays
+    # out of the camera's view of the desk, joint_ra0..ra7 in degrees (lift
+    # 0.62 m, 2026-12-23). The vendor rest pose is outside the URDF limits and
+    # too low to open the gripper. Transfers are refused when it is empty. Card
+    # configuration can also set both poses.
+    ready_joints_deg: "-27.8, -1.6, -11.7, 15.4, -95.3, -11.7, 0, -1.9"
+    # Where pick holds the object while the base moves. Empty: the ready pose,
+    # which reaches out past the base outline; not measured yet.
+    carry_joints_deg: ""
+    # Empty: observe does not move the arm.
+    observation_joints_deg: ""
+    # width_mm = offset + amplitude * cos(phase + rate * position), measured on
+    # the right gripper on 2026-12-04 (97 mm open, 0.927 empty closed).
+    gripper_curve: {offset_mm: 44.5, amplitude_mm: 53.8, phase_rad: 0.22, rate_rad: 2.51}
+    # Finger cross-section for the check that the open fingers clear
+    # neighbouring objects: thickness along the closing direction including the
+    # linkage outside the 10 mm pad (depth images, 2026-12-24), width across it.
+    finger_thickness_mm: 28
+    finger_width_mm: 27
+    # Fingertip to the gripper palm, the deepest a side grasp can push in
+    # (depth images, 2026-12-24).
+    finger_length_mm: 98
+    # side: fingers level, pushed in at half the object height (most of the
+    # desk is reachable this way); top: vertical grasp from above (Panther's
+    # shoulders are too close to the desk for most positions).
+    grasp_mode: side
 
   # Continuous 50 Hz arm servo remains disabled until watchdog/hold behavior
   # has been measured on Panther hardware.

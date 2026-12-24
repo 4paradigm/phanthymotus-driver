@@ -21,6 +21,11 @@ required for discovery.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
 - Media: `vision_capture` takes JPEG photos, records silent MP4 clips, and lists or deletes saved files.
+- Manipulation: `vision_pick_and_drop` observes a table with the head RGB-D
+  camera and VOP, then picks and places one object with the right arm and
+  gripper: level fingers from the side by default, or top-down. Same MCP/ACP contract as RealMan RM75's card; see
+  [pick_place/README.md](pick_place/README.md). Its poses and calibration were
+  measured on one robot; measure them again before using it on another.
 
 The audio cards run in separate domain-42 processes and use the host PulseAudio
 server; they never open ALSA devices directly. `PANTHER_PULSE_SERVER=auto`
@@ -130,9 +135,14 @@ actual image timestamp, never latest TF. The development robot's camera and
 `base_link` TF trees are disconnected. `estimated_body_mount` now explicitly
 connects them numerically inside this driver: capture-time `base_link <-
 link_rgbd`, a configured installation offset, then vendor `camera_link <-
-optical`. The default offset assumes CAD `link_rgbd` and vendor `camera_link`
-origins coincide. This is an **installation estimate**, not measured calibration:
-packets report `source: configured_cad_estimate` and `accuracy_validated: false`.
+optical`. The offset was fitted on one robot from photographs of its right hand and
+the desk plane (2026-12-23); packets still report `source: configured_cad_estimate`
+and `accuracy_validated: false`, because another robot needs its own fit.
+`head_chain` rebuilds the neck: the robot reports pan on `joint_head0` and tilt on
+`joint_head1`, while the vendor URDF tilts `link_head0` and pans `link_head1`, so the
+vendor TF turns a nod into a turn. The driver takes the two angles from that TF,
+exchanges them and adds the fitted zero offsets; without `head_chain` the vendor TF
+is used as it is.
 Head joints still participate through the live capture-time TF chain. No
 competing static transform is broadcast into the host graph. A real native
 body-camera TF always takes precedence; disable `estimated_body_mount.enabled`
@@ -477,6 +487,13 @@ Every move is also held to `max_speed_deg_s` (30°/s by default) on its fastest
 joint: a shorter `duration_s` is lengthened, and the result carries
 `requested_duration_s`. A move that would need more than `max_duration_s` at
 that speed is rejected; split it.
+If an arm action (an `arm_control` move or a card holding the arm, such as
+`vision_pick_and_drop`) cannot switch the controllers back afterwards, the
+driver latches an arm fault: every later arm move or arm claim is rejected with
+`ARM_CONTROLLER_FAULT`, and `info` reports `state: fault` with the error. After
+checking the robot, run `arm_control recover`: it switches the controllers to
+the modes the failed restore owed, reads them back from controller_manager, and
+clears the fault only if they match.
 The canvas uses short English semantic fields (`shoulder_rot`, `shoulder_abd`,
 `shoulder_raise`, `elbow_rot`, `elbow_flex`, and `wrist_1` through `wrist_3`).
 Independent-arm fields add an `l_` or `r_` prefix. Their compact descriptions
@@ -602,6 +619,8 @@ Session counters reset at the next successful input session start.
 ## Deliberately deferred
 
 - Continuous 50 Hz dual-arm servo: watchdog/hold behavior needs a hardware test.
+- `vision_pick_and_drop` from above (`grasp_mode: top`) and with the left arm: only
+  the right arm's side grasp has run on the robot.
 - Emergency-stop card: no trustworthy ROS emergency-stop state or command was
   identified. Driver `stop` actions are not represented as hardware e-stop.
 
@@ -611,6 +630,7 @@ Session counters reset at the next successful input session start.
 python3 scripts/check_service_yml.py unixai/panther
 python3 tests/test_panther_driver.py -v
 python3 -m pytest unixai/panther/test_panther_vision_capture.py
+python3 -m pytest unixai/panther/tests/test_pick_place.py
 ```
 
 Deployment uses the image's `/deploy/service.yml` fragment. The repository
