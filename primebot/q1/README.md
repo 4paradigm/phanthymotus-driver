@@ -687,9 +687,8 @@ is `speaker.timeout_s`, capped at 2 seconds. Subsequent writes use the
 configured timeout independently.
 - On the board, the driver needs access to the audio user's local Pulse
   socket. For a container, mount its directory and set
-  `Q1_SPEAKER_PULSE_SERVER` to the corresponding `unix:/...` path. Setup uses
-  the same server selection as playback and volume control. It refuses to
-  load modules on a remote Pulse server.
+  `Q1_SPEAKER_PULSE_SERVER` to the corresponding `unix:/...` path. Playback
+  and volume control use the same server selection.
 
 Raw TCP playback has no authentication. Any host that can reach port 6001
 on the wired Q1 address can send audio, including other hosts on the same

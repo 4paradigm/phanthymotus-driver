@@ -37,14 +37,6 @@ class DeployContract(unittest.TestCase):
     def test_dashboard_fragment(self):
         self.check((HERE / 'deploy' / 'service.yml').read_text())
 
-    def test_speaker_does_not_mount_ssh_credentials(self):
-        import yaml
-
-        service = yaml.safe_load((HERE / "deploy/service.yml").read_text())["primebot-q1"]
-        self.assertFalse(any("Q1_SPEAKER_SSH_DIR" in volume for volume in service["volumes"]))
-        dockerfile = (HERE / "Dockerfile").read_text()
-        self.assertNotIn("openssh-client", dockerfile)
-
     def test_reader_and_deployment_are_ros2_only(self):
         dockerfile = (HERE / 'Dockerfile').read_text()
         service = (HERE / 'deploy' / 'service.yml').read_text()

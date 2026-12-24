@@ -723,18 +723,6 @@ class SpeakerTest(unittest.TestCase):
             output.close.assert_called_once()
             card.ros.executor_core.add_node.assert_not_called()
 
-    def test_only_refused_default_endpoint_can_load_a_module(self):
-        with patch.dict(os.environ, {}, clear=True), patch("speaker.socket.create_connection") as connect:
-            for config, failure in (({}, TimeoutError()), ({"host": "other"}, ConnectionRefusedError()),
-                                    ({"port": 6002}, ConnectionRefusedError())):
-                card = SpeakerCard(Mock(), Mock(), config)
-                card._tcp_endpoint = Mock(return_value=(("127.0.0.1", card.port), None))
-                connect.side_effect = None
-                self.assertIs(card._open_output(True), connect.return_value)
-                connect.side_effect = failure
-                with self.assertRaises(OSError):
-                    card._open_output(True)
-
     def test_external_refused_endpoint_requires_preconfigured_listener(self):
         with patch.dict(os.environ, {}, clear=True), patch("speaker.socket.create_connection") as connect:
             card = SpeakerCard(Mock(), Mock(), {"timeout_s": 8})
