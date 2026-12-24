@@ -727,12 +727,34 @@ class TestQ1TeleopControl(unittest.TestCase):
         configured, _, _, _, _ = self._make_card(max_joint_speed_rad_s=2.0)
         self.assertEqual(configured.info()["max_joint_speed_rad_s"], 2.0)
 
-    def test_pr882_mode_rejection_and_overflow_config(self):
-        card, _, _, _, _ = self._make_card()
-        res = card.dispatch("start", {"input_topic": COMMAND_TOPIC, "mode": "live"})
-        self.assertEqual(res["state"], "error")
-        self.assertEqual(res["code"], "use_config_for_mode")
+    def test_canvas_start_applies_saved_mode_without_acquiring_authority(self):
+        card, _, link, _, _ = self._make_card()
+        result = card.dispatch("start", {
+            "input_topic": COMMAND_TOPIC, "mode": "live",
+            "position_scale": 0.6, "max_joint_speed_rad_s": 2.0,
+        })
+        self.assertEqual(result["mode"], "live")
+        self.assertEqual(result["position_scale"], 0.6)
+        self.assertEqual(result["max_joint_speed_rad_s"], 2.0)
+        self.assertFalse(result["calibrated"])
+        self.assertFalse(result["live_authority"])
+        self.assertEqual(link.acquires, 0)
+        self.assertFalse(link.commands)
+        self.assertEqual(card.dispatch("start", {"input_topic": COMMAND_TOPIC, "mode": "shadow"})["mode"], "live")
+        card.dispatch("stop", {})
+        self.assertEqual(card.dispatch("start", {"input_topic": COMMAND_TOPIC, "mode": "shadow"})["mode"], "shadow")
 
+    def test_canvas_live_start_rejects_unavailable_robot_before_applying_configuration(self):
+        card, _, link, _, _ = self._make_card()
+        link.available = False
+        result = card.dispatch("start", {"input_topic": COMMAND_TOPIC, "mode": "live"})
+        self.assertEqual(result["code"], "live_admission_refused")
+        self.assertEqual(result["mode"], "shadow")
+        self.assertEqual(link.acquires, 0)
+        self.assertFalse(link.commands)
+
+    def test_pr882_invalid_and_overflow_config(self):
+        card, _, _, _, _ = self._make_card()
         for bad in (
             {"max_joint_speed_rad_s": 10 ** 400},
             {"max_joint_speed_rad_s": 0.09},

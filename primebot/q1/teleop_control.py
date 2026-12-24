@@ -316,7 +316,10 @@ class Q1TeleopControlCard:
             {
                 "info": ([], "查询启元 Q1 双臂遥操状态与配置"),
                 "status": ([], "查询启元 Q1 双臂遥操实时状态"),
-                "start": (["input_topic", "instance_id"], "启动启元 Q1 双臂遥操会话（需连接 teleop_device）"),
+                "start": (
+                    ["input_topic", "instance_id", "mode", "position_scale", "max_joint_speed_rad_s"],
+                    "按画布实例配置启动启元 Q1 双臂遥操会话（需连接 teleop_device）",
+                ),
                 "stop": ([], "停止遥操并立即释放上肢控制权"),
                 "config": (
                     ["mode", "position_scale", "max_joint_speed_rad_s"],
@@ -539,19 +542,10 @@ class Q1TeleopControlCard:
                 return {**self.info(), "state": "error", "code": "release_failed"}
             if self._started:
                 return self.info()
-            if "mode" in args and args["mode"] != self._mode:
-                return {"state": "error", "code": "use_config_for_mode", "error": "请使用 config 切换模式"}
-        if self._mode == "live":
-            problem = self._check_live_admission()
-            if problem is not None:
-                with self._lock:
-                    self._last_error = problem
-                return {
-                    **self.info(),
-                    "state": "error",
-                    "code": "live_admission_refused",
-                    "error": problem,
-                }
+        # Canvas applies saved instance settings when invoking the lifecycle start.
+        configured = self._configure(args, starting=True)
+        if configured.get("state") == "error":
+            return configured
         with self._lock:
             self._binding = {"command_topic": input_topic, "feedback_topic": STATE_TOPIC}
             self._instance_id = str(args.get("instance_id") or self.PREFIX)
@@ -619,7 +613,7 @@ class Q1TeleopControlCard:
                 thread.join(timeout=1.5)
             return self.info()
 
-    def _configure(self, args: dict) -> dict:
+    def _configure(self, args: dict, *, starting: bool = False) -> dict:
         with self._lock:
             if self._release_failed:
                 return {**self.info(), "state": "error", "code": "release_failed"}
@@ -643,7 +637,7 @@ class Q1TeleopControlCard:
             except ValueError as exc:
                 return {"state": "error", "code": str(exc), "error": f"无效配置参数：{exc}"}
 
-        if new_mode == "live" and self._mode != "live" and self._started:
+        if new_mode == "live" and (starting or (self._mode != "live" and self._started)):
             problem = self._check_live_admission()
             if problem is not None:
                 with self._lock:
