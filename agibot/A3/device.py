@@ -24,17 +24,19 @@ like on X2.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import math
 import os
 import re
+import socket
 import sqlite3
 import struct
 import threading
 import time
 import queue
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import zlib
 import atexit
@@ -46,6 +48,7 @@ from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
+from agibot.A3.teleop_motion_player import DEFAULT_MDU_HOST, MOTION_PLAYER_PORT, validate_mdu_host
 from common.vendor_runtime import action_schema, jsonable, tool
 try:
     from .domain_bridge import BridgePublisher, CoreBridge
@@ -506,6 +509,61 @@ class EmptyRpcResponse(RpcTransportError):
     """The HTTP request received a 2xx status with no response body."""
 
 
+class _ResetSocket(socket.socket):
+    """Apply one monotonic deadline to the whole HTTP exchange, including slow headers."""
+
+    def __init__(self, deadline, timeout):
+        super().__init__(socket.AF_INET, socket.SOCK_STREAM)
+        self.deadline, self.io_timeout = deadline, timeout
+
+    def _budget(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("motion_reset_timeout")
+        self.settimeout(min(self.io_timeout, remaining))
+
+    def connect(self, address):
+        # A hostname could trigger DNS outside the socket timeout.
+        socket.inet_pton(socket.AF_INET, address[0])
+        self._budget()
+        return super().connect(address)
+
+    def sendall(self, data, flags=0):
+        self._budget()
+        return super().sendall(data, flags)
+
+    def recv_into(self, *args, **kwargs):
+        # HTTPResponse reads headers, chunks and body through socket.makefile().
+        self._budget()
+        return super().recv_into(*args, **kwargs)
+
+
+def _post_reset(host, path, body, timeout, deadline):
+    # One direct request to the configured MDU, without proxies, retries or redirects.
+    try:
+        with closing(http.client.HTTPConnection(host)) as conn:
+            conn.sock = _ResetSocket(deadline, timeout)
+            conn.sock.connect((conn.host, conn.port))
+            conn.request("POST", path, json.dumps(body).encode(),
+                         {"Content-Type": "application/json", "Connection": "close"})
+            with conn.getresponse() as reply:
+                if not 200 <= reply.status < 300:
+                    raise RpcTransportError(f"motion_reset HTTP {reply.status}")
+                # A reset returns a small JSON acknowledgement. Never accept a
+                # truncated prefix even when it happens to parse as valid JSON.
+                limit = 64 * 1024
+                data = reply.read(limit + 1)
+                if len(data) > limit or reply.length:
+                    raise RpcTransportError("invalid_motion_reset_length")
+                if not data.strip():
+                    raise EmptyRpcResponse("motion_reset empty response")
+                return json.loads(data)
+    except TimeoutError as exc:
+        raise RpcTransportError("motion_reset_timeout") from exc
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise RpcTransportError(f"motion_reset: {exc}") from exc
+
+
 class RpcClient:
     """Thin POST-only JSON RPC client aimed at one compute unit.
 
@@ -518,7 +576,7 @@ class RpcClient:
         self.timeout = timeout
         self._transport = transport  # callable(url, payload, timeout) -> response dict
 
-    def call(self, service: str, method: str, payload: dict | None = None) -> dict:
+    def call(self, service: str, method: str, payload: dict | None = None, *, reset_deadline=None) -> dict:
         """POST one RPC and return its JSON object, raising `RpcError` otherwise.
 
         Every unusable-answer shape is classified here, for every service on
@@ -529,10 +587,13 @@ class RpcClient:
         first: the other thirty RPCs in this driver post to the same vendor
         HTTP layer and fail the same way.
         """
-        url = f"http://{self.host}/rpc/aimdk.protocol.{service}/{method}"
+        path = f"/rpc/aimdk.protocol.{service}/{method}"
+        url = f"http://{self.host}{path}"
         body = payload if payload is not None else {"header": create_header()}
         if self._transport is not None:
             response = self._transport(url, body, self.timeout)
+        elif reset_deadline is not None:
+            response = _post_reset(self.host, path, body, self.timeout, reset_deadline)
         else:
             import requests
             try:
@@ -708,7 +769,12 @@ class A3Nodes:
         except ImportError:
             AudioCapture = AudioPlayback = AudioChunk = None
 
+        from agibot.A3.teleop_output import arm_output_lock_path
         self.config = config
+        teleop_config = config.get("plugins", {}).get("teleop_control", {})
+        # Resolve once for both the legacy writer and the teleop process tree.
+        self.arm_output_lock = arm_output_lock_path(
+            config.get("arm_output_lock") or teleop_config.get("arm_output_lock"))
         self.namespace = namespace
         self.rpc = rpc
         self.robot = Node("agibot_a3_driver_robot", context=ros2.ctx_robot)
@@ -791,7 +857,6 @@ class A3Nodes:
         self.values = {}
         self._skill_status_received_at = 0.0
         self._skill_state_subscriber = None
-        self._json_stream_pubs = {}
 
         self._String = String
         self._JointState = JointState
@@ -929,8 +994,7 @@ class A3Nodes:
                 except ImportError as exc:
                     print(f"[spatial_map] map cloud projection unavailable: {exc}", flush=True)
 
-        def mirror(key, msg_type, robot_topic, fmt, qos=None, json_filter=None,
-                   re_encode=None):
+        def mirror(key, msg_type, robot_topic, fmt, qos=None, re_encode=None):
             core_topic = _core_topic(namespace, key)
             as_json = fmt == "data/json"
             if key == "lidar_cloud":
@@ -942,8 +1006,6 @@ class A3Nodes:
             else:
                 core_msg_type = msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, 5)
-            if as_json:
-                self._json_stream_pubs[key] = pub
 
             def callback(msg):
                 if (re_encode is not None or key in ("lidar_cloud", "mic", "ext_mic")
@@ -964,11 +1026,6 @@ class A3Nodes:
                     # IMU data changes, otherwise the model stays at the
                     # orientation captured when the last joint packet arrived.
                     self._publish_joint_streams()
-                elif key in ("battery", "estop"):
-                    count = self._media_received.get(key, 0) + 1
-                    self._media_received[key] = count
-                    if count == 1 or count % 100 == 0:
-                        print(f"[state] received={count} key={key} topic={robot_topic}", flush=True)
                 if (self._map_projector and self.map_cloud_active
                         and key in ("lidar_cloud", "camera_chest_front_d457_depth")):
                     self._map_projector.observe("lidar" if key == "lidar_cloud" else "depth", msg)
@@ -1015,7 +1072,7 @@ class A3Nodes:
                     return
                 if as_json:
                     try:
-                        value = json_filter(msg) if json_filter else jsonable(msg)
+                        value = jsonable(msg)
                     except Exception as exc:
                         count = self._stream_errors.get(key, 0) + 1
                         self._stream_errors[key] = count
@@ -1147,13 +1204,59 @@ class A3Nodes:
         if self._pb is not None and wrapper_type is not None:
             bms_topic = "/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel"
             estop_topic = "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel"
+
+            def subscribe_slow_state(key, robot_topic, decoder, publish_on_change=False):
+                core_topic = _core_topic(namespace, key)
+                pub = self.core.create_publisher(String, core_topic, 5)
+                received = 0
+                last_handled_at = None
+                last_state = None
+
+                def on_state(msg):
+                    nonlocal received, last_handled_at, last_state
+                    received += 1
+                    if received == 1 or received % 6000 == 0:
+                        print(f"[state] received={received} key={key} topic={robot_topic}", flush=True)
+                    now = time.monotonic()
+                    due = last_handled_at is None or now - last_handled_at >= 1.0
+                    if not due and not publish_on_change:
+                        return
+                    try:
+                        value = decoder(msg)
+                    except Exception as exc:
+                        if not publish_on_change:
+                            last_handled_at = now
+                        count = self._stream_errors.get(key, 0) + 1
+                        self._stream_errors[key] = count
+                        if count == 1 or count % 100 == 0:
+                            print(f"[state] decode failed key={key} topic={robot_topic} "
+                                  f"count={count} error={exc}", flush=True)
+                        return
+                    if publish_on_change:
+                        # Publish estop transitions immediately instead of waiting for the 1 Hz
+                        # cadence; exclude header_* timestamps so steady state stays at 1 Hz.
+                        state = {k: v for k, v in value.items() if not k.startswith("header_")}
+                        if not due and state == last_state:
+                            return
+                    output = self._String()
+                    output.data = json.dumps(value, ensure_ascii=False)
+                    pub.publish(output)
+                    last_handled_at = now
+                    if publish_on_change:
+                        last_state = state
+
+                # Separate mutually exclusive groups stop high-rate odom/IMU on the
+                # default group from starving BMS/estop and keep the two isolated.
+                group = MutuallyExclusiveCallbackGroup()
+                self.robot.create_subscription(
+                    wrapper_type, robot_topic, on_state, sensor_qos, callback_group=group)
+                self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": "data/json"}
+
             # BMS/emergency writers on the robot use the sensor-data
             # (BEST_EFFORT) profile.  Do not force RELIABLE here: DDS treats
             # that as incompatible and the state stream then stays empty.
-            mirror("battery", wrapper_type, bms_topic, "data/json",
-                   json_filter=self._decode_bms)
-            mirror("estop", wrapper_type, estop_topic, "data/json",
-                   json_filter=self._decode_emergency)
+            subscribe_slow_state("battery", bms_topic, self._decode_bms)
+            subscribe_slow_state("estop", estop_topic, self._decode_emergency, publish_on_change=True)
             print(f"[state] subscribed battery={bms_topic} estop={estop_topic}", flush=True)
         else:
             missing = "a3_aimdk protobuf" if self._pb is None else "ros2_plugin_proto RosMsgWrapper"
@@ -1162,12 +1265,6 @@ class A3Nodes:
         plugins_cfg = config.get("plugins", {})
         if plugins_cfg.get("auto_charging", {}).get("enabled"):
             self._start_skill_state(namespace)
-
-        # BMS and emergency channels are event/state reports, not high-rate
-        # sensors.  Republish the latest decoded value once per second so the
-        # dashboard stays fresh even when the robot only emits on change.
-        if hasattr(self.robot, "create_timer"):
-            self._slow_state_timer = self.robot.create_timer(1.0, self._republish_slow_states)
 
         self.audio_topics = {}
         self._audio_publishers = {}
@@ -1280,17 +1377,6 @@ class A3Nodes:
                     raise ValueError(f"未收到实时地图定位数据 ({issue})，请先检查定位与 DDS 配置")
                 self._localization_ready.wait(
                     min(0.05, remaining) if self._localization_relay is not None else remaining)
-
-    def _republish_slow_states(self):
-        with self.lock:
-            values = {key: self.values.get(key) for key in ("battery", "estop")}
-        for key, value in values.items():
-            pub = self._json_stream_pubs.get(key)
-            if pub is None or not value:
-                continue
-            output = self._String()
-            output.data = json.dumps(value, ensure_ascii=False)
-            pub.publish(output)
 
     def _audio_chunk(self, msg):
         out = self._AudioChunk()
@@ -1838,6 +1924,17 @@ class A3Nodes:
             wrapper = self._make_wrapper(topic, payload)
         publisher.publish(wrapper)
 
+    # Joint publishers whose holds run on one cancellable writer each:
+    # pub_attr -> (node attribute, writer kind, takes the cross-process arm lease).
+    _REPEAT_CHANNELS = {"arm_command_pub": ("_arm_repeat_channel", "arm", True),
+                        "neck_command_pub": ("_neck_repeat_channel", "joint", False)}
+
+    def stop_joint_channel(self, pub_attr):
+        """End the hold on one joint publisher; raises if its writer will not stop."""
+        channel = getattr(self, self._REPEAT_CHANNELS[pub_attr][0], None)
+        if channel is not None:
+            channel.stop()
+
     def publish_joint_command(self, pub_attr, positions, duration_ms=None, frame_id=""):
         """Publish a JointState command frame, repeating at 100 Hz for duration_ms.
 
@@ -1864,6 +1961,18 @@ class A3Nodes:
             msg.effort = [0.0] * len(names)
             return msg
 
+        if pub_attr in self._REPEAT_CHANNELS:
+            from agibot.A3.teleop_output import JointRepeatChannel
+            attr, kind, arm_writer = self._REPEAT_CHANNELS[pub_attr]
+            # Serialise channel creation without holding the node lock across publish/join.
+            with self.lock:
+                channel = getattr(self, attr, None)
+                if channel is None:
+                    # Only arm writers take the cross-process arm lease.
+                    channel = JointRepeatChannel(self.arm_output_lock if arm_writer else None, kind)
+                    setattr(self, attr, channel)
+            channel.send(lambda: publisher.publish(frame()), int(duration_ms or 0))
+            return
         publisher.publish(frame())
         if duration_ms:
             total = max(int(duration_ms), 0)
@@ -1898,33 +2007,32 @@ class A3Nodes:
         return bytes(data)
 
     def _decode_bms(self, msg):
-        if self._pb is None:
-            return self._wrapper_json(msg)
         channel = self._pb["bms"]()
-        try:
-            channel.ParseFromString(self._wrapper_bytes(msg))
-        except Exception:
-            self._log_pb_decode_failure("battery", msg)
-            return self._wrapper_json(msg)
-        return self._protobuf_flat_json(channel)
+        channel.ParseFromString(self._wrapper_bytes(msg))
+        raw = self._protobuf_json(channel)
+        timestamp = (raw.get("header") or {}).get("timestamp") or {}
+        packs = raw.get("bms_datas") or []
+        sample_time_s = int(timestamp.get("seconds") or 0)
+        out = {
+            "charger_connected": any(pack.get("charger_state") == "ChargerConnected" for pack in packs),
+            "charging": any(pack.get("power_supply_status") == "PowerSupplyStatus_CHARGING" for pack in packs),
+        }
+        if sample_time_s:
+            out["sample_time_s"] = sample_time_s
+        for index, pack in enumerate(packs):
+            out[f"pack{index}_soc_percent"] = pack.get("charge") or 0
+            out[f"pack{index}_voltage_v"] = (pack.get("voltage") or 0) / 1000
+            out[f"pack{index}_current_a"] = (pack.get("current") or 0) / 1000
+            out[f"pack{index}_temperature_c"] = (pack.get("temperature") or 0) / 10
+            abnormal = pack.get("abnormal_state")
+            if abnormal and abnormal != "PowerAbnormalStatus_NORMAL":
+                out[f"pack{index}_fault"] = abnormal
+        return out
 
     def _decode_emergency(self, msg):
-        if self._pb is None:
-            return self._wrapper_json(msg)
         channel = self._pb["estop"]()
-        try:
-            channel.ParseFromString(self._wrapper_bytes(msg))
-        except Exception:
-            self._log_pb_decode_failure("estop", msg)
-            return self._wrapper_json(msg)
+        channel.ParseFromString(self._wrapper_bytes(msg))
         return self._protobuf_flat_json(channel)
-
-    def _log_pb_decode_failure(self, key, msg):
-        count = self._stream_errors.get(key, 0) + 1
-        self._stream_errors[key] = count
-        if count == 1 or count % 100 == 0:
-            print(f"[state] protobuf decode failed key={key} count={count} "
-                  f"bytes={len(self._wrapper_bytes(msg))}", flush=True)
 
     @staticmethod
     def _protobuf_json(message):
@@ -1942,14 +2050,6 @@ class A3Nodes:
         flat = {}
         _flatten_json(nested, "", flat)
         return flat
-
-    @classmethod
-    def _wrapper_json(cls, msg):
-        return {
-            "serialization_type": str(getattr(msg, "serialization_type", "")),
-            "context": [str(item) for item in getattr(msg, "context", [])],
-            "data_size": len(cls._wrapper_bytes(msg)),
-        }
 
     def _start_skill_state(self, namespace):
         status_type = (self._pb or {}).get("skill")
@@ -1995,13 +2095,17 @@ class A3Nodes:
         with self.lock:
             return self.values.get(key, {})
 
-    def auto_charging_sample(self):
+    def skill_status_sample(self):
         with self.lock:
             # SkillPilot normally publishes every second. An old Idle cannot arm START.
             if time.monotonic() - self._skill_status_received_at > 5.0:
                 return self._skill_status_received_at, None
-            value = self.values.get("skill_status", {}).get("auto_charging")
-            return self._skill_status_received_at, value
+            status = self.values.get("skill_status")
+            return self._skill_status_received_at, (dict(status) if status else None)
+
+    def auto_charging_sample(self):
+        received_at, status = self.skill_status_sample()
+        return received_at, (status.get("auto_charging") if status else None)
 
     def _publish_joint_streams(self):
         with self._joint_cache_lock:
@@ -2298,7 +2402,7 @@ class A3Rpc:
         rpc_cfg = config.get("rpc", {})
         hdu = rpc_cfg.get("hdu", "10.42.10.10")
         adu = rpc_cfg.get("adu", "10.42.10.11")
-        mdu = rpc_cfg.get("mdu", "10.42.10.12")
+        mdu = rpc_cfg.get("mdu", DEFAULT_MDU_HOST)
         timeout = float(rpc_cfg.get("timeout", 5.0))
         mk = lambda host: RpcClient(host, timeout, transport)
         self.hdu = mk(hdu)            # port-less client unused directly
@@ -2362,11 +2466,12 @@ class A3Rpc:
     # -- MDU :56444 MotionCommandService ----------------------------------------------
 
     def send_motion_command(self, motion_id: str, duration_ms: int = 0, cmd_end=True, cmd_pause=False,
-                            cmd_reset=False, cmd_repeat=False) -> dict:
+                            cmd_reset=False, cmd_repeat=False, *, reset_deadline=None) -> dict:
         payload = {"motion_id": str(motion_id), "duration_ms": int(duration_ms or 0),
                    "cmd_end": bool(cmd_end), "cmd_pause": bool(cmd_pause),
                    "cmd_reset": bool(cmd_reset), "cmd_repeat": bool(cmd_repeat)}
-        response = self._unit(self.mdu_port, 56444).call("MotionCommandService", "SendMotionCommand", payload)
+        response = self._unit(self.mdu_port, MOTION_PLAYER_PORT).call(
+            "MotionCommandService", "SendMotionCommand", payload, reset_deadline=reset_deadline)
         data = response.get("data")
         state = response.get("state")
         if state is None and isinstance(data, dict):
@@ -3259,8 +3364,9 @@ class LidarCloudPlugin:
 
 
 class BatteryPlugin:
-    """RosMsgWrapper protobuf stream. With the a3_aimdk wheel the payload is decoded
-    (bms_datas[1]=in-use pack, [0]=absent); without it the raw wrapper fields pass through."""
+    """RosMsgWrapper protobuf stream for A3's dual battery packs (bms_datas[0] and bms_datas[1],
+    which alternate during charging). Decoded at 1 Hz from the latest received message;
+    nothing is published while the topic is silent."""
 
     def __init__(self, nodes):
         self.nodes = nodes
@@ -3268,8 +3374,18 @@ class BatteryPlugin:
 
     def get_tool(self):
         if self.has_stream:
-            return _stream_tool("battery", self.nodes.streams["battery"], "电池状态流（电压/电流/电量/充电状态，双电池包）")
-        return tool("battery", "sensor", "电池状态（a3_aimdk protobuf 未加载）",
+            return _stream_tool(
+                "battery",
+                self.nodes.streams["battery"],
+                "Dual-pack battery state stream published at 1 Hz only when fresh BMS messages arrive "
+                "(silent when no messages are received). Fields: optional sample_time_s (int epoch seconds, "
+                "omitted when the message carries no timestamp), "
+                "charger_connected (bool), charging (bool), and per pack i: pack{i}_soc_percent (%), "
+                "pack{i}_voltage_v (V), pack{i}_current_a (A; positive=charging, negative=discharging), "
+                "pack{i}_temperature_c (C), and optional pack{i}_fault (present only on abnormal status). "
+                "The two packs take turns charging, so one pack may be idle or slightly discharging while the other charges.",
+            )
+        return tool("battery", "sensor", "Battery state stream (unavailable: a3_aimdk protobuf not loaded)",
                     topic_out=[{"topic": _core_topic(self.nodes.namespace, "battery"),
                                 "format": "data/json"}])
 
@@ -3302,9 +3418,14 @@ class EstopPlugin:
 
     def get_tool(self):
         if self.has_stream:
-            return _stream_tool("estop", self.nodes.streams["estop"],
-                                "急停状态流（有线/无线/软件急停 + 各类传感器报警）")
-        return tool("estop", "sensor", "急停状态（a3_aimdk protobuf 未加载）",
+            return _stream_tool(
+                "estop",
+                self.nodes.streams["estop"],
+                "Emergency-stop state stream (wired/wireless/software e-stop and sensor alarms), "
+                "published at 1 Hz during steady state, immediately when state changes, and silent "
+                "when no messages are received.",
+            )
+        return tool("estop", "sensor", "Emergency-stop state stream (unavailable: a3_aimdk protobuf not loaded)",
                     topic_out=[{"topic": _core_topic(self.nodes.namespace, "estop"),
                                 "format": "data/json"}])
 
@@ -3479,11 +3600,12 @@ class McModePlugin:
     RESOURCES = ["base", "leg", "arm_l", "arm_r", "hand_l", "hand_r", "waist", "head"]
 
     ACTIONS = {
-        "get_state": ([], "查询当前姿态、切换状态，以及 stand/lie_down 此刻是否可执行"),
-        "stand": ([], "起立到可控站立态 MOTION（经 skillpilot，与遥控器同链路："
-                      "[PD_STAND →] GET_UP → MOTION）；完成后 ACP 回报，已在 MOTION 时直接返回 done"),
-        "lie_down": ([], "从站立态躺下（经 skillpilot：LIE_DOWN → PASSIVE 零力矩），完成后 ACP 回报；"
-                         "已躺下时直接返回 done"),
+        "get_state": ([], "Query current posture, transition state, and whether stand/lie_down are currently available."),
+        "stand": ([], "Stand up to controllable MOTION posture via SkillPilot (same path as the remote: "
+                      "[PD_STAND ->] GET_UP -> MOTION); reports completion via ACP, or returns done immediately if already in MOTION."),
+        "lie_down": ([], "Lie down from standing via SkillPilot (LIE_DOWN -> PASSIVE zero-torque state); "
+                         "reports completion via ACP, or returns done immediately if already lying down. "
+                         "In PASSIVE state, auto_charging.charge_start is rejected because it requires MOTION."),
     }
 
     def __init__(self, nodes, loco=None):
@@ -3499,8 +3621,9 @@ class McModePlugin:
         schema["x-completion"] = {"actions": ["stand", "lie_down"],
                                   "timeout": self.COMPLETION_TIMEOUT_S}
         return tool("mc_mode", "actuator",
-                    "整机姿态：stand 起立到可控站立态 MOTION（其他运动卡的前提），lie_down 躺下，"
-                    "两者与遥控器同走 skillpilot；get_state 查看当前姿态与可执行动作",
+                    "Whole-body posture control: stand transitions to controllable MOTION posture (prerequisite for other motion cards), "
+                    "lie_down transitions to lying down, both via SkillPilot on the same path as the remote; "
+                    "get_state queries current posture and available actions.",
                     schema)
 
     def start(self):
@@ -4339,12 +4462,16 @@ class ArmControlPlugin:
         pass
 
     def stop(self):
-        pass
+        self.nodes.stop_joint_channel("arm_command_pub")
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            try:
+                self.stop()
+            except RuntimeError as exc:
+                return {"state": "error", "error": str(exc)}
             return {"state": "idle"}
         if action == "info":
             return {"state": "ready"}
@@ -4504,12 +4631,16 @@ class HeadControlPlugin:
         pass
 
     def stop(self):
-        pass
+        self.nodes.stop_joint_channel("neck_command_pub")
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            try:
+                self.stop()
+            except RuntimeError as exc:
+                return {"state": "error", "error": str(exc)}
             return {"state": "idle"}
         if action == "info":
             return {"state": "ready"}
@@ -4608,15 +4739,33 @@ class MotionPlayPlugin:
         "reset": ([], "立即中止当前动作并恢复初始姿态（cmd_reset）"),
     }
 
+    # One budget for the reservation, transport and reply, including slow responses.
+    _RESET_TIMEOUT_S = 5.0
+
     def __init__(self, nodes):
         self.nodes = nodes
         self._play_action_id = None
         # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set
         # on _play_action_id must be atomic.
         self._play_lock = threading.Lock()
+        # Reserve the player until a reset is confirmed, even after a timeout.
+        self._reset_worker = None
+        self._reset_failed = False
         # Last catalog read, used for the canvas dropdown. get_tool() runs on
         # every dispatch, so it never queries the robot itself.
         self._motions = []
+
+    @contextmanager
+    def reserve_player(self):
+        """Don't switch the service under an existing motion_play action."""
+        if not self._play_lock.acquire(blocking=False):
+            raise RuntimeError("motion_play_busy")
+        try:
+            if self._play_action_id is not None or self._reset_worker is not None:
+                raise RuntimeError("motion_play_busy")
+            yield
+        finally:
+            self._play_lock.release()
 
     def get_tool(self):
         skill = {"type": "string", "description": "动作资源 ID（list 返回的 id）"}
@@ -4664,24 +4813,55 @@ class MotionPlayPlugin:
         self._motions = motions
         return motions
 
-    def _settle_active(self, status, detail):
-        """结算挂起的 ACP 等待线程（若有）：清 id 后立刻回报终态。
-
-        只清 id 会让 Agent Core 的 barrier 挂到 600 s 超时 —— 取消也必须显式
-        POST cancelled（LocoPlugin._settle_active 同款语义）。调用方须持有 _play_lock。
-        """
-        action_id, self._play_action_id = self._play_action_id, None
-        if action_id is not None:
-            _acp_notify(action_id, status, detail, "motion_play")
-
     def _reset(self, reason, only_if_active=False):
-        """Settle the ACP action as cancelled, then abort playback on the robot."""
-        with self._play_lock:
-            if only_if_active and self._play_action_id is None:
+        """Wait for the reset outside the lock, retaining exclusive ownership."""
+        reply = queue.SimpleQueue()
+
+        def send_reset():
+            # A late reply belongs only to this attempt. The worker must never
+            # clear the reservation or settle an action on its own.
+            try:
+                reply.put(self.nodes.rpc.send_motion_command(
+                    motion_id="", cmd_end=False, cmd_reset=True, reset_deadline=deadline))
+            except Exception as exc:
+                reply.put(exc)
+
+        deadline = time.monotonic() + self._RESET_TIMEOUT_S
+        if not self._play_lock.acquire(timeout=self._RESET_TIMEOUT_S):
+            raise RpcError("motion_play_busy")
+        try:
+            if self._reset_worker is not None:
+                if not self._reset_failed or self._reset_worker.is_alive():
+                    raise RpcError("motion_reset_in_progress")
+            elif only_if_active and self._play_action_id is None:
                 return None
-            self._settle_active("cancelled", {"reason": reason})
-        return jsonable(self.nodes.rpc.send_motion_command(
-            motion_id="", cmd_end=False, cmd_reset=True))
+            worker = threading.Thread(target=send_reset, daemon=True, name="motion-reset")
+            self._reset_worker = worker
+            self._reset_failed = False
+        finally:
+            self._play_lock.release()
+
+        try:
+            worker.start()
+            worker.join(timeout=max(0., deadline - time.monotonic()))
+            if worker.is_alive() or time.monotonic() >= deadline:
+                raise RpcTransportError("motion_reset_timeout")
+            response = reply.get_nowait()
+            if isinstance(response, Exception):
+                raise response
+        except Exception:
+            # A failed reset leaves both the player and its ACP action pending.
+            # A retry is safe only once the original RPC has finished.
+            with self._play_lock:
+                self._reset_failed = True
+            raise
+
+        with self._play_lock:
+            self._reset_worker = None
+            action_id, self._play_action_id = self._play_action_id, None
+        if action_id is not None:
+            _notify_async(action_id, "cancelled", {"reason": reason}, "motion_play")
+        return jsonable(response)
 
     def stop(self):
         # 插件生命周期卸载：有动作在跑就先物理停掉并结算，
@@ -4698,10 +4878,10 @@ class MotionPlayPlugin:
         deadline = time.monotonic() + result["duration_ms"] / 1000.0
         while time.monotonic() < deadline:
             time.sleep(self._PLAY_WORKER_TICK_S)
-            if self._play_action_id != action_id:
+            if self._play_action_id != action_id or self._reset_worker is not None:
                 return
         with self._play_lock:
-            if self._play_action_id != action_id:
+            if self._play_action_id != action_id or self._reset_worker is not None:
                 return
             self._play_action_id = None
         _acp_notify(action_id, "completed", result, "motion_play")
@@ -4726,6 +4906,9 @@ class MotionPlayPlugin:
             # The lock spans check → robot command → arm, so two concurrent
             # executes can never both send a motion.
             with self._play_lock:
+                if self._reset_worker is not None:
+                    return {"state": "rejected", "reason": "motion_busy",
+                            "message": "动作复位尚未确认，请等待请求结束后重试 reset"}
                 if self._play_action_id is not None:
                     return {"state": "rejected", "reason": "motion_busy",
                             "message": "当前已有动作，请等待完成或 reset 后再执行"}
@@ -6334,7 +6517,7 @@ class AutoChargingPlugin:
     对应 SkillPilotService/AutoCharging。command 取
     AutoChargingCommand_START/STOP/RESET；trigger 为触发来源
     （AGENT=1 智能体发起 / AIMMASTER=2 App 手动 / LOW_POWER=3 / IDLE_TIMEOUT=4）。
-    失败后先 STOP 再 RESET 复位。
+    RESET 清除 Failed 状态并恢复 Idle。
 
     两把锁，职责分开，都不跨越对方持有：
 
@@ -6349,10 +6532,10 @@ class AutoChargingPlugin:
     """
 
     ACTIONS = {
-        "charge_start": ([], "启动自主充电流程（导航至充电桩并插枪）"),
-        "charge_stop": ([], "停止自主充电（导航中停止导航；充电中拔枪结束）"),
-        "reset": ([], "失败复位（在 charge_stop 之后调用，恢复 Idle 状态）"),
-        "state": ([], "读取原厂 MQTT 回充状态，未收到有效状态时返回 unknown"),
+        "charge_start": ([], "Start autonomous charging (navigate to the dock and plug in; requires MOTION posture and fresh Idle or Finished SkillPilotState)."),
+        "charge_stop": (["confirm"], "Stop autonomous charging (cancels navigation while docking; unplugs and ends charging when docked). Requires boolean confirm=true unless fresh SkillPilotState reports not charging."),
+        "reset": ([], "Clear Failed state and return to Idle."),
+        "state": ([], "Read SkillPilot MQTT auto-charging state; returns unknown when feedback is missing or older than 5 s."),
     }
 
     TRIGGERS = {"charge_start": "AutoChargingCommand_START",
@@ -6375,7 +6558,13 @@ class AutoChargingPlugin:
         self._stop_requested = False
 
     def get_tool(self):
-        schema = action_schema(self.ACTIONS, {})
+        schema = action_schema(self.ACTIONS, {
+            "confirm": {
+                "type": "boolean",
+                "description": "True when the user has confirmed this charge_stop; required unless fresh SkillPilotState reports not charging.",
+            },
+        })
+        schema["x-is-dangerous"] = True
         # 自主充电会驱动底盘导航到充电桩 —— 与 loco/controlled_spatial 同通道。
         schema["x-resource"] = "base"
         schema["x-completion"] = {"actions": ["charge_start", "charge_stop"],
@@ -6383,10 +6572,16 @@ class AutoChargingPlugin:
         # Keep the hook separate from the public action: Agent Core clears pending
         # actions immediately after an LLM call to an interrupt-bound action.
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "interrupt_charge"}}
-        return tool("auto_charging", "actuator", "自主充电控制（MDU SkillPilotService AutoCharging HTTP RPC；"
-                                                "启动依赖 SkillPilotState 状态反馈；失败后先 charge_stop 再 reset 复位）。"
-                                                "调用 stop 停止本卡片会下发 charge_stop，中断进行中的回充",
-                    schema)
+        return tool(
+            "auto_charging",
+            "actuator",
+            "Autonomous charging control via MDU SkillPilotService/AutoCharging HTTP RPC and SkillPilotState "
+            "MQTT feedback. charge_start requires MOTION posture and fresh Idle or Finished state; "
+            "charge_stop requires boolean confirm=true unless fresh SkillPilotState reports not charging "
+            "(card stop and motion interrupt do not require confirm); reset clears Failed state back to Idle; "
+            "lifecycle stop cancels an active charge_start.",
+            schema,
+        )
 
     def start(self):
         pass
@@ -6476,7 +6671,21 @@ class AutoChargingPlugin:
                 pending.stopping = True
                 pending.stop_in_flight = False
 
-    def _stop_charge(self, *, active_only=False):
+    @classmethod
+    def _is_known_not_charging(cls, status) -> bool:
+        if not status or status.get("auto_charging") == cls._CHARGING_STATE:
+            return False
+        battery = status.get("battery")
+        return isinstance(battery, str) and "NotCharging" in battery
+
+    def _stop_charge(self, *, active_only=False, confirm=None):
+        if not active_only and confirm is not True:
+            _, status = self.nodes.skill_status_sample()
+            if not self._is_known_not_charging(status):
+                return _rejected(
+                    "user_confirmation_required",
+                    "charge_stop is not confirmed, and the robot is charging or no fresh SkillPilotState shows that it is not charging",
+                )
         with self._lock:
             pending = self._pending
             starting = self._starting
@@ -6497,7 +6706,7 @@ class AutoChargingPlugin:
                             "reason": "charge start is in flight; stop will follow it"}
             # The start finished while this was deciding: fall through and stop
             # whatever it armed.
-            return self._stop_charge(active_only=active_only)
+            return self._stop_charge(active_only=active_only, confirm=confirm)
         if active_only:
             return {"state": "idle"}
         after = time.monotonic()
@@ -6583,7 +6792,7 @@ class AutoChargingPlugin:
         if action == "charge_start":
             return self._start_charge()
         if action == "charge_stop":
-            return self._stop_charge()
+            return self._stop_charge(confirm=(args or {}).get("confirm"))
         if action == "reset":
             with self._lock:
                 if self._pending is not None or self._starting:
@@ -7195,13 +7404,16 @@ def build_plugins(config, namespace, ros2):
     (dev-kit prebuilt) to publish their RosMsgWrapper commands and are withheld
     entirely when it is not importable; face_play uses SkillPilot RPC and does not.
     """
-    rpc = A3Rpc(config)
-    nodes = A3Nodes(config, namespace, ros2, rpc)
     plugins_cfg = config.get("plugins", {})
 
     def enabled(name):
         return bool(plugins_cfg.get(name, {}).get("enabled", False))
 
+    rpc = A3Rpc(config)
+    if enabled("teleop_control"):
+        # Validate the privileged handoff target before creating ROS/MQTT endpoints.
+        validate_mdu_host(rpc.mdu_port)
+    nodes = A3Nodes(config, namespace, ros2, rpc)
     plugins = {}
     if enabled("joints"):
         plugins["joints"] = JointsPlugin(nodes)
@@ -7247,6 +7459,19 @@ def build_plugins(config, namespace, ros2):
         plugins["mc_mode"] = McModePlugin(nodes, loco=plugins.get("loco"))
     if enabled("arm_control"):
         plugins["arm_control"] = ArmControlPlugin(nodes)
+    if enabled("teleop_control"):
+        from agibot.A3.teaching import teaching_plugin
+        from agibot.A3.teleop_process import TeleopProcessCard
+
+        # Resolve the deployment mode once for both the handoff and the child.
+        # An empty or unrecognized override must never enable live output.
+        teleop_config = dict(plugins_cfg["teleop_control"])
+        mode = os.environ.get("A3_TELEOP_MODE", teleop_config.get("default_mode"))
+        teleop_config["default_mode"] = "live" if mode == "live" else "preview"
+        control = TeleopProcessCard(teleop_config, namespace, ros2.executor_core,
+                                    lock_path=nodes.arm_output_lock, mdu_host=rpc.mdu_port)
+        plugins["teleop_control"] = control
+        plugins["a3_teaching"] = teaching_plugin(control)
     if enabled("hand_control"):
         plugins["hand_control"] = HandControlPlugin(nodes)
     if enabled("head_control"):
@@ -7255,6 +7480,8 @@ def build_plugins(config, namespace, ros2):
         plugins["waist_control"] = WaistControlPlugin(nodes)
     if enabled("motion_play"):
         plugins["motion_play"] = MotionPlayPlugin(nodes)
+        if "teleop_control" in plugins:
+            plugins["teleop_control"].player_guard = plugins["motion_play"].reserve_player
     if enabled("tts"):
         plugins["tts"] = TtsPlugin(nodes)
     if enabled("mic"):

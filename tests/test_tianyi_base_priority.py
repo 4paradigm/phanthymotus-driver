@@ -55,7 +55,7 @@ def test_listening_servo_reserves_every_ordinary_motion_without_touching_sdk(
     bundle, calls = make_bundle(setup.bundle_module, setup.ros, monkeypatch, dry_run=dry_run)
     servo = bundle._loco_servo
     try:
-        assert bundle.dispatch("loco_servo", {"action": "start"})["state"] == "running"
+        assert bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/actucore/navi/cmd"})["state"] == "running"
         assert servo.reserves_chassis()
         assert servo.dispatch("info", {})["chassis_reserved"] is True
         assert servo._counts["received"] == 0
@@ -76,7 +76,7 @@ def test_priority_survives_watchdog_zero_and_queries_but_stop_releases_it(setup,
     bundle, calls = make_bundle(setup.bundle_module, setup.ros, monkeypatch)
     servo = bundle._loco_servo
     try:
-        bundle.dispatch("loco_servo", {"action": "start"})
+        bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/actucore/navi/cmd"})
         setup.clock.advance()
         send(servo, command(setup))
         setup.clock.advance(0.31)
@@ -96,9 +96,9 @@ def test_priority_survives_watchdog_zero_and_queries_but_stop_releases_it(setup,
         assert not servo.reserves_chassis()
         assert bundle.dispatch("home", {"action": "go_home"})["state"] == "ready"
         assert bundle._base_owner == "home"
-        assert bundle.dispatch("loco_servo", {"action": "start"})["state"] == "error"
+        assert bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/actucore/navi/cmd"})["state"] == "error"
         assert bundle.dispatch("home", {"action": "cancel"})["state"] == "stopped"
-        assert bundle.dispatch("loco_servo", {"action": "start"})["state"] == "running"
+        assert bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/actucore/navi/cmd"})["state"] == "running"
         assert servo.reserves_chassis()
     finally:
         servo.stop()
@@ -109,7 +109,7 @@ def test_cancel_and_brake_pass_priority_and_require_explicit_resume(setup, monke
     bundle, calls = make_bundle(setup.bundle_module, setup.ros, monkeypatch)
     servo = bundle._loco_servo
     try:
-        bundle.dispatch("loco_servo", {"action": "start"})
+        bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/actucore/navi/cmd"})
         setup.clock.advance()
         send(servo, command(setup))
         assert bundle.dispatch(tool, {"action": action})["state"] == "stopped"
@@ -130,7 +130,7 @@ def test_failed_start_has_no_reservation_and_stop_commands_keep_confirmation_gua
         assert bundle.dispatch("loco_servo", {"action": "start", "input_topic": "bad"})["state"] == "error"
         assert not servo.reserves_chassis()
         assert servo.dispatch("info", {})["chassis_reserved"] is False
-        bundle.dispatch("loco_servo", {"action": "start"})
+        bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/actucore/navi/cmd"})
         setup.clock.advance()
         send(servo, command(setup))
         servo._backend.fail = True
@@ -149,7 +149,7 @@ def test_real_process_facade_reserves_bundle_without_extra_rpc_and_releases_on_p
                                 sdk_binary=str(native_worker), sdk_host="ok")
     servo = bundle._loco_servo
     try:
-        info = bundle.dispatch("loco_servo", {"action": "start"})
+        info = bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/actucore/navi/cmd"})
         assert info["state"] == "running" and info["chassis_reserved"] is True
         assert info["dispatch"]["mode"] == "process_worker"
         # Querying the local reservation must not wait on the controller RPC;

@@ -57,6 +57,7 @@ x-humanoid/tianyi2.0/device.py — 天轶2.0 Pro 设备插件。
 from __future__ import annotations
 
 from collections import deque
+import copy
 import json
 import math
 import re as _re
@@ -3097,6 +3098,9 @@ class NavStatePlugin:
 class HeadPlugin:
     """头部3DOF位置控制 (roll/pitch/yaw)"""
 
+    # Actions that move the head; main.py blocks them while head_servo owns it.
+    HEAD_MOTION_ACTIONS = frozenset({"move_pos", "look_at"})
+
     def __init__(self, plugin_config: dict, namespace: str, ros2):
         self._ns = namespace
         self._ros2 = ros2
@@ -3195,6 +3199,9 @@ class HeadPlugin:
 class HeadGesturePlugin:
     """可取消的头部语义动作序列。"""
 
+    # Actions that move the head; main.py blocks them while head_servo owns it.
+    HEAD_MOTION_ACTIONS = frozenset({"nod", "shake", "scan", "tilt", "reset"})
+
     _STATUS_MAX_AGE = 2.0
     _FEEDBACK_TIMEOUT = 2.0
     _MOVE_THRESHOLD_RAD = _deg2rad(0.5)
@@ -3205,12 +3212,24 @@ class HeadGesturePlugin:
         ros2.executor_tianyi.add_node(self._pub_node)
         self._publisher = None
         self._sequence = _ActionSequence("HeadGesturePlugin")
+        # Set by the bundle when a continuous head owner (head_servo) exists;
+        # a running gesture stops at its next frame once that owner claims
+        # the head.
+        self._head_owner_busy = None
         self._feedback_condition = threading.Condition()
         self._head_status = {}
         self._head_status_seq = 0
         self._head_status_time = None
         self._power_status = {}
         self._power_status_time = None
+
+    def is_active(self) -> bool:
+        """Whether a gesture sequence is still driving the head."""
+        return self._sequence.is_active()
+
+    def set_head_owner(self, busy) -> None:
+        """Yield to a continuous head owner: `busy()` true stops the sequence."""
+        self._head_owner_busy = busy
 
     def get_tool(self) -> dict:
         return {
@@ -3368,7 +3387,7 @@ class HeadGesturePlugin:
 
         def _worker(cancel_event: threading.Event):
             for yaw, pitch, roll, delay in frames:
-                owner_busy = getattr(self, "_head_owner_busy", None)
+                owner_busy = self._head_owner_busy
                 if cancel_event.is_set() or (owner_busy is not None and owner_busy()):
                     return
                 result = self._publish_pose(yaw, pitch, roll, speed)
@@ -7923,7 +7942,7 @@ class HealthCheckPlugin:
 # ══════════════════════════════════════════════════════════════════════════════
 
 class LaserScanPlugin:
-    """激光雷达原始数据 — 轮询 Slamtec 底盘 laserscan 端点 (默认 8Hz)，输出 sensor/pointcloud + data/json"""
+    """激光雷达点云 — 轮询 Slamtec 底盘 laserscan 端点 (默认 8Hz)，输出 Motus `sensor/pointcloud`。"""
 
     PREFIX = "laser_scan"
 
@@ -7933,31 +7952,41 @@ class LaserScanPlugin:
         self._ros2 = ros2
         self._slamtec = slamtec_client
         self._lock = threading.Lock()
-        self._topic = f"/{namespace}/state/laser_scan"
         self._points_topic = f"/{namespace}/state/laser_scan/points"
         raw_hz = float(self._cfg.get("poll_hz", 8.0))
         self._poll_hz = max(0.5, min(20.0, raw_hz))
+        # Fail closed when config.yaml does not declare mount provenance:
+        # consumers still avoid obstacles but will not relax safety checks.
+        # `_pack_pointcloud()` applies `self._mount` into `base_link`, so the
+        # published `scan_interface` reports `frame_id: "base_link"` with an
+        # identity residual `mount_to_base` (preserving `source`) to prevent
+        # consumers from applying a non-zero mount twice.
         self._mount = dict(self._cfg.get("mount_to_base") or {
             "x": 0.0, "y": 0.0, "yaw": 0.0, "source": "chassis_sdk",
         })
         self._scan_interface = {
             "schema": "motus.scan/1",
-            "topic": self._topic,
             "points_topic": self._points_topic,
             "frame_id": "base_link",
-            "mount_to_base": dict(self._mount),
+            "mount_to_base": {
+                "x": 0.0,
+                "y": 0.0,
+                "yaw": 0.0,
+                "source": self._mount.get("source", "unverified"),
+            },
             "self_filter_box": dict(self._cfg.get("self_filter_box") or {
                 "front": 0.30, "rear": 0.30, "half_width": 0.28,
             }),
             "rate_hz": self._poll_hz,
-            "stamp_source": "received",
         }
         self._running = False
+        self._stop_event = None
         self._thread = None
+        self._publish_errors = 0
+        self._last_error = ""
 
         self._pub_node = Node("tianyi2_laserscan_pub", context=ros2.ctx_core)
         ros2.executor_core.add_node(self._pub_node)
-        self._pub = self._pub_node.create_publisher(String, self._topic, _LOW_LAT_QOS)
         try:
             from std_msgs.msg import UInt8MultiArray
             self._points_pub = self._pub_node.create_publisher(
@@ -7969,7 +7998,6 @@ class LaserScanPlugin:
         return [
             {"topic": self._points_topic, "format": "sensor/pointcloud",
              "desc": "原始 laser 平面点云，z=0m"},
-            {"topic": self._topic, "format": "data/json"},
         ]
 
     def get_tool(self) -> dict:
@@ -7977,7 +8005,7 @@ class LaserScanPlugin:
             "name": "laser_scan",
             "type": "sensor",
             "multiInstance": False,
-            "description": f"天轶2.0 二维激光雷达 — {self._poll_hz:g}Hz 原生平面点云（sensor/pointcloud，base_link z=0）+ 原始测距 JSON（含 motus.scan/1 元数据）",
+            "description": f"天轶2.0 二维激光雷达 — {self._poll_hz:g}Hz 平面点云（sensor/pointcloud，base_link z=0）",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -7990,33 +8018,31 @@ class LaserScanPlugin:
             if self._running:
                 return
             self._running = True
-            self._thread = threading.Thread(target=self._poll_loop, daemon=True)
+            stop_ev = threading.Event()
+            self._stop_event = stop_ev
+            self._thread = threading.Thread(
+                target=self._poll_loop, args=(stop_ev,), daemon=True)
             self._thread.start()
         print("[LaserScanPlugin] polling started")
 
     def stop(self):
         with self._lock:
             self._running = False
+            stop_ev, self._stop_event = self._stop_event, None
             poll_thread, self._thread = self._thread, None
+        if stop_ev is not None:
+            stop_ev.set()
         if poll_thread is not None and poll_thread.is_alive() and poll_thread is not threading.current_thread():
             poll_thread.join(timeout=1.0)
 
-    def _enrich_scan(self, data: dict) -> dict:
-        payload = dict(data)
-        payload["stamp_ms"] = int(time.time() * 1000)
-        payload.setdefault("frame_id", "base_link")
-        payload["scan_interface"] = self._scan_interface
-        return payload
-
     def _pack_pointcloud(self, laser_points: list) -> bytes:
         """Pack planar scan into Motus `sensor/pointcloud` layout: <u32 step=12><u32 N><f32 x,y,z × N>."""
-        import struct
         mx = float(self._mount.get("x", 0.0) or 0.0)
         my = float(self._mount.get("y", 0.0) or 0.0)
         myaw = float(self._mount.get("yaw", 0.0) or 0.0)
         chunks = []
         for p in laser_points or ():
-            if not isinstance(p, dict) or p.get("valid") is False:
+            if not isinstance(p, dict) or not p.get("valid"):
                 continue
             ang = p.get("angle")
             dist = p.get("distance")
@@ -8030,32 +8056,49 @@ class LaserScanPlugin:
                 chunks.append(struct.pack("<fff", mx + d * math.cos(ab), my + d * math.sin(ab), 0.0))
         return struct.pack("<II", 12, len(chunks)) + b"".join(chunks)
 
-    def _poll_loop(self):
+    def _poll_loop(self, stop_ev: threading.Event):
         from array import array
         try:
             from std_msgs.msg import UInt8MultiArray
         except ImportError:
             UInt8MultiArray = None
         period = 1.0 / self._poll_hz
-        while self._running:
+        while not stop_ev.is_set():
             t0 = time.monotonic()
             try:
                 data = self._slamtec.get_laser_scan()
+                if stop_ev.is_set():
+                    break
                 if data and "error" not in data:
-                    msg = String()
-                    msg.data = json.dumps(self._enrich_scan(data))
-                    self._pub.publish(msg)
-
+                    laser_points = data.get("laser_points", data.get("data", []))
                     if self._points_pub is not None and UInt8MultiArray is not None:
-                        laser_points = data.get("laser_points", data.get("data", []))
                         cloud = UInt8MultiArray()
                         cloud.data = array("B", self._pack_pointcloud(laser_points))
                         self._points_pub.publish(cloud)
-            except Exception:
-                pass
+                        if self._last_error:
+                            print("[LaserScanPlugin] scan publish recovered", flush=True)
+                            self._last_error = ""
+                    else:
+                        err = "pointcloud publisher unavailable"
+                        self._publish_errors += 1
+                        if err != self._last_error:
+                            self._last_error = err
+                            print(f"[LaserScanPlugin] {err}", flush=True)
+                elif isinstance(data, dict) and "error" in data:
+                    err = str(data["error"])
+                    self._publish_errors += 1
+                    if err != self._last_error:
+                        self._last_error = err
+                        print(f"[LaserScanPlugin] scan fetch failed: {err}", flush=True)
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}"
+                self._publish_errors += 1
+                if err != self._last_error:
+                    self._last_error = err
+                    print(f"[LaserScanPlugin] poll error: {err}", flush=True)
             remaining = period - (time.monotonic() - t0)
             if remaining > 0.005:
-                time.sleep(remaining)
+                stop_ev.wait(remaining)
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
@@ -8065,8 +8108,10 @@ class LaserScanPlugin:
         elif action != "info":
             return None
         return {"state": "running" if self._running else "idle",
-                "scan_interface": dict(self._scan_interface),
-                "topic_out": self._topic_out()}
+                "scan_interface": copy.deepcopy(self._scan_interface),
+                "topic_out": self._topic_out(),
+                "publish_errors": self._publish_errors,
+                "last_error": self._last_error}
 
 
 # ══════════════════════════════════════════════════════════════════════════════

@@ -101,6 +101,13 @@ plugins:
       right: {pitch_rad: 0.0, yaw_rad: -0.6}
       up: {pitch_rad: -0.3, yaw_rad: 0.0}
       down: {pitch_rad: 0.3, yaw_rad: 0.0}
+  head_servo:
+    enabled: true
+    # Live output needs dry_run=false plus confirm=true on start/resume.
+    # Rates, limits and gains default from head_servo.py's constants; set
+    # expected_hz, control_rate_hz, angular_acceleration, max_wy/max_wz,
+    # pitch/yaw_min/max_deg, max_lead_deg, stiffness or damping here to override.
+    dry_run: true
   joint_override:
     enabled: true
   joint_bridge:
@@ -142,6 +149,8 @@ plugins:
     stop_timeout: 10
   mic:
     enabled: true
+  ext_mic:
+    enabled: true  # Expose the card. Only a canvas instance can start recording.
   speaker:
     enabled: true
   vision:

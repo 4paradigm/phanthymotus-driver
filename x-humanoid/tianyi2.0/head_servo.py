@@ -23,36 +23,50 @@ import threading
 import time
 
 from common.control import ControlSink, parse_descriptor
+from device import _RATED_MOTOR_CURRENT_A
 
-INPUT_TOPIC = "/actucore/navi/cmd"
 HEAD_CMD_TOPIC = "/head/cmd_pos"
 HEAD_STATUS_TOPIC = "/head/status"
 POWER_STATUS_TOPIC = "/power/board/key_status"
 
+# Safety & timing thresholds (explicit provenance):
+# - WATCHDOG_MS / MAX_OBS_AGE_MS: estimated for head (carried over from Tianyi
+#   loco_servo.py, 500 ms / 600 ms); MAX_OBS_AGE_MS > WATCHDOG_MS allows one
+#   camera+VOP pipeline latency (~150-300 ms) on a fresh command while watchdog
+#   still stops the head if commands cease for 500 ms.
+# - STATUS_MAX_AGE_S: conservative 1.0 s freshness gate for /head/status and
+#   /power/board/key_status (both publish >=10 Hz on Tianyi domain 0).
 WATCHDOG_MS = 500
 MAX_OBS_AGE_MS = 600
-STATUS_MAX_AGE_S = 2.0
+STATUS_MAX_AGE_S = 1.0
 MAX_HZ = 30.0
 DEFAULT_HZ = 15.0
 
-# Tianyi 2.0 head motor IDs & hardware limits (matching device.py HeadPlugin).
+# Tianyi 2.0 head motor IDs & rated currents (imported from device._RATED_MOTOR_CURRENT_A).
 MOTOR_ROLL = 1
 MOTOR_PITCH = 2
 MOTOR_YAW = 3
-RATED_HEAD_CURRENT_A = {MOTOR_ROLL: 5.0, MOTOR_PITCH: 5.0, MOTOR_YAW: 5.0}
+RATED_HEAD_CURRENT_A = {
+    mid: _RATED_MOTOR_CURRENT_A[mid]
+    for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW)
+}
 
+# Mechanical hard stops from Tianyi 2.0 head specification.
 HARD_PITCH_MIN_DEG = -25.0
 HARD_PITCH_MAX_DEG = 25.0
 HARD_YAW_MIN_DEG = -90.0
 HARD_YAW_MAX_DEG = 90.0
 
-# Conservative default soft limits leave margin before mechanical hard stops
-# (especially upward pitch, where pushing against -25 deg triggers motor 2 over_current).
+# Conservative default soft limits (estimated margin before mechanical hard stops;
+# empirically measured on Tianyi 2.0 that pushing against -25 deg upward pitch
+# triggers motor 2 over_current).
 DEFAULT_PITCH_MIN_DEG = -18.0
 DEFAULT_PITCH_MAX_DEG = 22.0
 DEFAULT_YAW_MIN_DEG = -85.0
 DEFAULT_YAW_MAX_DEG = 85.0
 
+# Default velocity/acceleration/lead bounds validated on Tianyi 2.0 (15 Hz head
+# following without overshoot or motor over-current).
 DEFAULT_MAX_WY = 0.6
 DEFAULT_MAX_WZ = 1.0
 MAX_WY_CEILING = 1.5
@@ -60,17 +74,6 @@ MAX_WZ_CEILING = 2.0
 DEFAULT_ANGULAR_ACCEL = 3.0
 DEFAULT_MAX_LEAD_DEG = 8.0
 MIN_MOTOR_SPD = 0.25
-
-CONFIG_KEYS = (
-    "dry_run",
-    "max_wy",
-    "max_wz",
-    "pitch_min_deg",
-    "pitch_max_deg",
-    "yaw_min_deg",
-    "yaw_max_deg",
-    "max_lead_deg",
-)
 
 
 def _positive(value, name: str, ceiling: float | None = None) -> float:
@@ -141,13 +144,11 @@ class HeadServoPlugin:
 
     PREFIX = "head_servo"
 
-    def __init__(self, config: dict, namespace: str, ros2, conflict=None,
-                 on_activity=None):
+    def __init__(self, config: dict, namespace: str, ros2, conflict=None):
         self._cfg = dict(config or {})
         self._ns = namespace
         self._ros2 = ros2
         self._conflict = conflict or (lambda: "")
-        self._on_activity = on_activity
         self._lock = threading.RLock()
 
         self._hz = _positive(self._cfg.get("expected_hz", DEFAULT_HZ),
@@ -182,6 +183,7 @@ class HeadServoPlugin:
         self._running = False
         self._paused = False
         self._holding_state = ""
+        self._watchdog_hold_published = False
         self._events: list[dict] = []
         self._input_topic = ""
         self._sink = None
@@ -199,7 +201,6 @@ class HeadServoPlugin:
 
         self._target_rad: dict[int, float] | None = None
         self._moving_cmd = False
-        self._command_expires_ms: float | None = None
         self._last_apply_at: float | None = None
         self._last_command: list[float] = [0.0] * 6
         self._last: dict | None = None
@@ -212,6 +213,7 @@ class HeadServoPlugin:
             "rejected": 0,
             "dropped": 0,
             "holds": 0,
+            "blocked": 0,
             "publish_errors": 0,
         }
 
@@ -235,7 +237,7 @@ class HeadServoPlugin:
                         "type": "string",
                         "enum": ["start", "stop", "pause", "resume", "info", "config"],
                     },
-                    "input_topic": {"type": "string", "default": INPUT_TOPIC},
+                    "input_topic": {"type": "string"},
                 },
                 "x-resource": ["head"],
                 "x-is-dangerous": True,
@@ -243,19 +245,15 @@ class HeadServoPlugin:
                     "on_interrupt_motion": {"action": "pause"},
                     "on_interrupt_all": {"action": "pause"},
                 },
+                # `start`/`stop`/`config` are absent on purpose: agent-core expands
+                # each entry into an LLM-callable function. `start` needs a canvas-
+                # wired `input_topic`, and `config` can flip `dry_run` to false —
+                # only the operator via the canvas gear form should arm physical
+                # head motion.
                 "x-action-params": {
-                    "start": {
-                        "params": ["input_topic", *CONFIG_KEYS],
-                        "description": "应用配置并订阅速度话题，准备接收头部角速度指令",
-                    },
-                    "stop": {"params": [], "description": "停止头部伺服并释放速度订阅"},
                     "pause": {"params": [], "description": "暂停头部伺服并保持当前姿态"},
                     "resume": {"params": [], "description": "恢复头部伺服"},
                     "info": {"params": [], "description": "查看头部伺服状态、限位与计数"},
-                    "config": {
-                        "params": list(CONFIG_KEYS),
-                        "description": "更新头部伺服参数（dry_run、角速度上限与软限位）",
-                    },
                 },
             },
             "topic_in": [{
@@ -283,6 +281,12 @@ class HeadServoPlugin:
                         "exclusiveMinimum": 0,
                         "maximum": MAX_WZ_CEILING,
                         "description": "头部偏航最大角速度（rad/s），默认 1.0。",
+                    },
+                    "angular_acceleration": {
+                        "type": "number",
+                        "default": self._angular_accel,
+                        "exclusiveMinimum": 0,
+                        "description": "头部角加速度上限（rad/s²），默认 3.0；决定每步增量上限。",
                     },
                     "pitch_min_deg": {
                         "type": "number",
@@ -322,6 +326,9 @@ class HeadServoPlugin:
                 },
             },
         }
+        # configSchema alone does not advertise a dispatchable config action.
+        # Copy the constraints/descriptions into the action schema, but never the
+        # form defaults: the canvas gear form saves and sends them as `config`.
         action_settings = copy.deepcopy(tool["configSchema"]["properties"])
         for field in action_settings.values():
             field.pop("default", None)
@@ -353,10 +360,10 @@ class HeadServoPlugin:
             return self._config(args)
         return None
 
-    def _apply_config(self, args: dict) -> str | None:
+    def _validate_config(self, args: dict):
         dry_run = args.get("dry_run", self._dry_run)
         if not isinstance(dry_run, bool):
-            return "head_servo.dry_run must be boolean"
+            return None, "head_servo.dry_run must be boolean"
         try:
             max_wy = _positive(args.get("max_wy", self._max_wy), "max_wy", MAX_WY_CEILING)
             max_wz = _positive(args.get("max_wz", self._max_wz), "max_wz", MAX_WZ_CEILING)
@@ -370,76 +377,116 @@ class HeadServoPlugin:
                 HARD_YAW_MIN_DEG, HARD_YAW_MAX_DEG, "yaw")
             max_lead = _positive(args.get("max_lead_deg", self._max_lead_deg),
                                  "max_lead_deg", 30.0)
-            descriptor = build_descriptor(self._hz, max_wy, max_wz, self._angular_accel)
+            angular_accel = _positive(
+                args.get("angular_acceleration", self._angular_accel),
+                "angular_acceleration")
+            descriptor = build_descriptor(self._hz, max_wy, max_wz, angular_accel)
             parsed = parse_descriptor(descriptor)
         except ValueError as exc:
-            return str(exc)
+            return None, str(exc)
+        return (dry_run, max_wy, max_wz, pitch_min, pitch_max,
+                yaw_min, yaw_max, max_lead, angular_accel, descriptor, parsed), None
 
+    def _commit_config(self, validated):
+        (dry_run, max_wy, max_wz, pitch_min, pitch_max,
+         yaw_min, yaw_max, max_lead, angular_accel, descriptor, parsed) = validated
         self._dry_run = dry_run
         self._max_wy = max_wy
         self._max_wz = max_wz
         self._pitch_min_deg, self._pitch_max_deg = pitch_min, pitch_max
         self._yaw_min_deg, self._yaw_max_deg = yaw_min, yaw_max
         self._max_lead_deg = max_lead
+        self._angular_accel = angular_accel
         self._descriptor = descriptor
         self._parsed_descriptor = parsed
-        return None
 
     def _config(self, args: dict) -> dict:
         with self._lock:
             was_dry_run = self._dry_run
-            err = self._apply_config(args)
+            validated, err = self._validate_config(args)
             if err:
                 return {"state": "error", "error": err}
+            new_dry_run = validated[0]
+            parsed = validated[-1]
             if self._sink is not None:
                 try:
-                    self._sink.reconfigure(self._parsed_descriptor)
+                    self._sink.reconfigure(parsed)
                 except ValueError as exc:
                     return {"state": "error", "error": str(exc)}
+            # Switching live -> dry_run while actively owning the head must brake
+            # before silencing /head/cmd_pos so firmware does not coast to
+            # max_lead_deg. Never publish when paused (another card may own the head).
+            if self._running and not self._paused and not was_dry_run and new_dry_run:
+                self._hold(source="config")
+            self._commit_config(validated)
             if was_dry_run and not self._dry_run:
                 self._target_rad = None
                 self._last_apply_at = None
                 self._moving_cmd = False
-                self._command_expires_ms = None
+                self._watchdog_hold_published = False
                 if self._sink is not None:
-                    self._sink.rebase([0.0] * 6)
+                    self._sink = self._new_sink()
         return self._info()
 
+    def _new_sink(self) -> ControlSink:
+        sink = ControlSink(
+            self._parsed_descriptor,
+            self._apply,
+            on_watchdog=self._hold,
+            on_abort=self._hold,
+            hold_on_command_expiry=True,
+            require_observation=True,
+            max_ttl_ms=WATCHDOG_MS,
+            future_tolerance_ms=50,
+            min_stamp_ms=int(time.time() * 1000),
+        )
+        sink.rebase([0.0] * 6)
+        return sink
+
     def _start(self, args: dict) -> dict:
-        topic = (args.get("input_topic") or "").strip()
+        raw_topic = args.get("input_topic")
+        topic = raw_topic.strip() if isinstance(raw_topic, str) else ""
         if not topic:
             topics = args.get("input_topics")
-            if isinstance(topics, list) and topics:
-                topic = str(topics[0]).strip()
+            if isinstance(topics, list) and topics and isinstance(topics[0], str):
+                topic = topics[0].strip()
         if not topic:
-            topic = INPUT_TOPIC
+            return {
+                "state": "error",
+                "error": "input_topic is required; connect a control/head_velocity source",
+            }
+        if not topic.startswith("/"):
+            return {
+                "state": "error",
+                "error": "input_topic must be an absolute ROS topic",
+            }
 
         with self._lock:
             if self._running:
-                return {"state": "error", "error": "head_servo is already running"}
+                if self._input_topic != topic:
+                    return {"state": "error", "error": "stop before changing input_topic"}
+                return self._config(args)
             conflict = self._conflict()
             if conflict:
                 return {"state": "error", "error": conflict}
-            err = self._apply_config(args)
+            validated, err = self._validate_config(args)
             if err:
                 return {"state": "error", "error": err}
             try:
                 self._open_ros(topic)
             except Exception as exc:
-                self._close_ros()
+                cmd_sub, self._cmd_sub = self._cmd_sub, None
+                self._destroy_subscription(cmd_sub)
                 return {"state": "error", "error": f"head_servo ROS init failed: {exc}"}
-            self._sink = ControlSink(
-                self._parsed_descriptor, self._apply,
-                on_watchdog=self._hold, on_abort=self._hold,
-                require_observation=True)
-            self._sink.rebase([0.0] * 6)
+            self._commit_config(validated)
+            self._sink = self._new_sink()
             self._input_topic = topic
             self._running = True
             self._paused = False
             self._holding_state = ""
+            self._watchdog_hold_published = False
             self._target_rad = None
             self._moving_cmd = False
-            self._command_expires_ms = None
             self._last_apply_at = None
             self._last_command = [0.0] * 6
             self._last = None
@@ -452,10 +499,19 @@ class HeadServoPlugin:
         with self._lock:
             if not self._running:
                 return {"state": "idle"}
+            was_paused = self._paused
             self._running = False
             self._paused = False
             self._holding_state = ""
-            self._hold(source="stop")
+            self._watchdog_hold_published = False
+            # Only publish a stop hold if head_servo still owns the head; when
+            # paused, ownership was already released to head / head_gesture.
+            if not was_paused:
+                self._hold(source="stop")
+            self._moving_cmd = False
+            self._last_command = [0.0] * 6
+            self._last_apply_at = None
+            self._target_rad = None
             self._sink = None
             topic = self._input_topic
             self._input_topic = ""
@@ -483,12 +539,6 @@ class HeadServoPlugin:
             del self._events[:-32]
         msg = f"[head_servo] {event}" + (f": {reason}" if reason else "")
         print(msg, flush=True)
-        cb = self._on_activity
-        if cb is not None:
-            try:
-                cb(dict(entry))
-            except Exception:
-                pass
         return entry
 
     def _pause(self) -> dict:
@@ -498,8 +548,9 @@ class HeadServoPlugin:
             was_paused = self._paused
             self._paused = True
             self._holding_state = "paused"
-            self._hold(source="pause")
+            self._watchdog_hold_published = False
             if not was_paused:
+                self._hold(source="pause")
                 self._announce("paused", "explicit pause")
         return self._info()
 
@@ -513,12 +564,12 @@ class HeadServoPlugin:
             was_paused = self._paused
             self._paused = False
             self._holding_state = ""
+            self._watchdog_hold_published = False
             self._target_rad = None
             self._moving_cmd = False
-            self._command_expires_ms = None
             self._last_apply_at = None
-            if self._sink is not None:
-                self._sink.rebase([0.0] * 6)
+            if was_paused and self._sink is not None:
+                self._sink = self._new_sink()
             if was_paused:
                 self._announce("resumed_from_pause", "explicit resume")
         return self._info()
@@ -554,8 +605,11 @@ class HeadServoPlugin:
             return {
                 "state": state,
                 "input_topic": self._input_topic,
-                "topic_in": [{"topic": self._input_topic or INPUT_TOPIC,
-                              "format": "control/head_velocity"}],
+                "topic_in": (
+                    [{"topic": self._input_topic, "format": "control/head_velocity"}]
+                    if self._input_topic
+                    else [{"format": "control/head_velocity"}]
+                ),
                 "dry_run": self._dry_run,
                 "control_interface": descriptor,
                 "limits_deg": {
@@ -611,13 +665,21 @@ class HeadServoPlugin:
         # executor_tianyi is never disturbed and /head/status stays warm.
         if self._pub_node is None:
             pub_node = Node("tianyi2_head_servo_pub", context=self._ros2.ctx_tianyi)
-            cmd_pub = pub_node.create_publisher(
-                CmdSetMotorPosition, HEAD_CMD_TOPIC, reliable_qos)
-            pub_node.create_subscription(
-                MotorStatusMsg, HEAD_STATUS_TOPIC, self._on_head_status, reliable_qos)
-            pub_node.create_subscription(
-                PowerBoardKeyStatus, POWER_STATUS_TOPIC, self._on_power_status, reliable_qos)
-            self._ros2.executor_tianyi.add_node(pub_node)
+            try:
+                cmd_pub = pub_node.create_publisher(
+                    CmdSetMotorPosition, HEAD_CMD_TOPIC, reliable_qos)
+                pub_node.create_subscription(
+                    MotorStatusMsg, HEAD_STATUS_TOPIC, self._on_head_status, reliable_qos)
+                pub_node.create_subscription(
+                    PowerBoardKeyStatus, POWER_STATUS_TOPIC, self._on_power_status, reliable_qos)
+                self._ros2.executor_tianyi.add_node(pub_node)
+            except Exception:
+                if hasattr(pub_node, "destroy_node"):
+                    try:
+                        pub_node.destroy_node()
+                    except Exception:
+                        pass
+                raise
             self._pub_node = pub_node
             self._cmd_pub = cmd_pub
 
@@ -632,30 +694,37 @@ class HeadServoPlugin:
         self._cmd_sub = self._sub_node.create_subscription(
             String, topic, self._on_message, cmd_qos)
 
-    def _close_ros(self):
-        cmd_sub, self._cmd_sub = self._cmd_sub, None
-        self._destroy_subscription(cmd_sub)
-
     def _destroy_subscription(self, sub):
         if sub is None:
             return
-        if hasattr(sub, "destroy"):
+        destroyed = False
+        # Prefer node.destroy_subscription() first so real rclpy subscriptions
+        # are unregistered from Node._subscriptions before destroying the handle;
+        # BridgedSubscription returns False here and falls through to sub.destroy().
+        if self._sub_node is not None and hasattr(self._sub_node, "destroy_subscription"):
+            try:
+                destroyed = bool(self._sub_node.destroy_subscription(sub))
+            except Exception:
+                destroyed = False
+        if not destroyed and hasattr(sub, "destroy"):
             try:
                 sub.destroy()
             except Exception:
                 pass
-        elif self._sub_node is not None:
-            try:
-                self._sub_node.destroy_subscription(sub)
-            except Exception:
-                pass
+        if self._sub_node is not None:
+            bridged = self._sub_node.__dict__.get("_bridged_subscriptions")
+            if isinstance(bridged, list):
+                try:
+                    bridged.remove(sub)
+                except ValueError:
+                    pass
 
     def _start_watchdog(self):
         self._watchdog_stop = threading.Event()
         stop_ev = self._watchdog_stop
 
         def _loop():
-            interval = WATCHDOG_MS / 2000.0
+            interval = min(0.05, 1.0 / self._hz)
             while not stop_ev.wait(interval):
                 self._tick()
 
@@ -668,16 +737,24 @@ class HeadServoPlugin:
     def _on_head_status(self, msg):
         now = time.monotonic()
         with self._lock:
+            valid = False
             for motor in msg.status:
                 mid = int(motor.name)
                 if mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW):
+                    pos = float(motor.pos)
+                    if not math.isfinite(pos):
+                        self._head_status.pop(mid, None)
+                        continue
                     self._head_status[mid] = {
-                        "pos": float(motor.pos),
+                        "pos": pos,
                         "speed": float(motor.speed),
                         "current": float(motor.current),
                         "error": int(motor.error),
+                        "at": now,
                     }
-            self._head_status_at = now
+                    valid = True
+            if valid:
+                self._head_status_at = now
 
     def _on_power_status(self, msg):
         now = time.monotonic()
@@ -688,6 +765,17 @@ class HeadServoPlugin:
                 "is_power_on": bool(msg.is_power_on.data),
             }
             self._power_status_at = now
+
+    def _handle_safety_block(self, err: str, sink=None) -> None:
+        self._last_command = [0.0] * 6
+        self._target_rad = None
+        self._last_apply_at = None
+        self._last_error = err
+        self._last = {"verdict": "BLOCKED", "reason": err}
+        if not self._dry_run:
+            self._counts["blocked"] += 1
+        if sink is not None:
+            sink.rebase([0.0] * 6)
 
     def _on_message(self, message):
         with self._lock:
@@ -701,10 +789,21 @@ class HeadServoPlugin:
                 self._counts["rejected"] += 1
                 self._last_error = f"invalid JSON: {exc}"
                 return
+            # Preflight hardware/power safety BEFORE submitting to ControlSink so
+            # blocked commands never advance the slew baseline or mark sink active.
+            err = self._safety_check(time.monotonic())
+            if err:
+                self._handle_safety_block(err, sink=sink)
+                return
             outcome = sink.submit(payload)
             if outcome.applied:
-                self._counts["accepted"] += 1
-                self._command_expires_ms = outcome.expires_at_ms if self._moving_cmd else None
+                if self._last is not None and self._last.get("verdict") in ("BLOCKED", "ERROR"):
+                    self._last_command = [0.0] * 6
+                    self._target_rad = None
+                    self._last_apply_at = None
+                    sink.rebase([0.0] * 6)
+                else:
+                    self._counts["accepted"] += 1
             elif outcome.verdict.value == "dropped":
                 self._counts["dropped"] += 1
                 self._last = {"verdict": "DROPPED", "reason": outcome.reason or ""}
@@ -719,26 +818,30 @@ class HeadServoPlugin:
             sink = self._sink
             if sink is None or not self._running or self._paused:
                 return
-            if (self._command_expires_ms is not None
-                    and sink._clock() >= self._command_expires_ms):
-                self._command_expires_ms = None
-                self._hold(source="ttl_expiry")
-                sink.rebase([0.0] * 6)
             sink.tick()
 
-    def _safety_check(self, now: float) -> str | None:
-        if self._power_status_at is None or (now - self._power_status_at) > STATUS_MAX_AGE_S:
+    def _safety_check(self, now: float, *, require_fresh: bool = True) -> str | None:
+        """Return a block reason, or None when a command may be published.
+
+        `require_fresh=False` is for the brake hold: a hold anchors to the last
+        known feedback and is exactly the brake that must still fire when
+        `/head/status` goes stale. An explicit e-stop, power-off or motor fault
+        still blocks it.
+        """
+        if require_fresh and (self._power_status_at is None or (now - self._power_status_at) > STATUS_MAX_AGE_S):
             return f"head_servo waiting for fresh {POWER_STATUS_TOPIC}"
         if self._power_status.get("is_estop") or self._power_status.get("is_remote_estop"):
             return "head_servo blocked: emergency stop is active"
         if self._power_status.get("is_power_on") is not True:
             return "head_servo blocked: robot power is off"
-        if self._head_status_at is None or (now - self._head_status_at) > STATUS_MAX_AGE_S:
+        if require_fresh and (self._head_status_at is None or (now - self._head_status_at) > STATUS_MAX_AGE_S):
             return "head_servo waiting for fresh /head/status"
         for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW):
             st = self._head_status.get(mid)
             if st is None:
                 return f"head_servo missing motor {mid} in /head/status"
+            if require_fresh and (now - st.get("at", 0.0)) > STATUS_MAX_AGE_S:
+                return f"head_servo waiting for fresh motor {mid} in /head/status"
             if st["error"] != 0:
                 return f"head_servo motor {mid} fault (error={st['error']})"
         return None
@@ -748,33 +851,15 @@ class HeadServoPlugin:
         now = time.monotonic()
         wy = float(values[4])
         wz = float(values[5])
-        self._last_command = [0.0, 0.0, 0.0, 0.0, wy, wz]
 
         err = self._safety_check(now)
         if err:
-            self._last_error = err
-            self._last = {"verdict": "BLOCKED", "reason": err}
-            if not self._dry_run:
-                self._counts["publish_errors"] += 1
+            self._handle_safety_block(err)
             return
 
-        if self._dry_run:
-            if self._holding_state == "watchdog_hold":
-                self._holding_state = ""
-                self._announce(
-                    "resumed_from_watchdog",
-                    "fresh command received after watchdog hold",
-                )
-            self._integrate_target(wy, wz, now, require_status=True)
-            self._counts["dry_run_commands"] += 1
-            self._last_error = ""
-            self._last = {"verdict": "DRY_RUN", "reason": ""}
-            return
-
-        target = self._integrate_target(wy, wz, now, require_status=True)
-        if target is None:
-            return
-
+        self._last_command = [0.0, 0.0, 0.0, 0.0, wy, wz]
+        target = self._integrate_target(wy, wz, now)
+        self._watchdog_hold_published = False
         if self._holding_state == "watchdog_hold":
             self._holding_state = ""
             self._announce(
@@ -782,13 +867,19 @@ class HeadServoPlugin:
                 "fresh command received after watchdog hold",
             )
 
+        if self._dry_run:
+            self._counts["dry_run_commands"] += 1
+            self._last_error = ""
+            self._last = {"verdict": "DRY_RUN", "reason": ""}
+            return
+
         # Zero velocity anchors target to actual angle; publish one feedback-anchored
         # brake hold right after active motion so firmware does not finish the 8-deg
-        # lead target, then stay silent on repeated zero keepalives.
+        # lead target, then stay silent on repeated zero keepalives. Keep _moving_cmd
+        # set if publishing fails so the next zero command or watchdog retries braking.
         if abs(wy) < 1e-6 and abs(wz) < 1e-6:
             if self._moving_cmd:
-                self._moving_cmd = False
-                self._publish_head_pos(
+                if self._publish_head_pos(
                     roll_rad=target[MOTOR_ROLL],
                     pitch_rad=target[MOTOR_PITCH],
                     yaw_rad=target[MOTOR_YAW],
@@ -796,7 +887,8 @@ class HeadServoPlugin:
                     yaw_spd=MIN_MOTOR_SPD,
                     verdict="HOLD",
                     reason="zero velocity",
-                )
+                ):
+                    self._moving_cmd = False
             else:
                 self._last_error = ""
                 self._last = {"verdict": "HOLD", "reason": "zero velocity"}
@@ -811,24 +903,23 @@ class HeadServoPlugin:
         ):
             self._moving_cmd = True
 
-    def _integrate_target(self, wy: float, wz: float, now: float, *,
-                          require_status: bool) -> dict[int, float] | None:
-        has_status = all(mid in self._head_status for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW))
-        if require_status and not has_status:
+    def _integrate_target(self, wy: float, wz: float, now: float) -> dict[int, float] | None:
+        if not all(mid in self._head_status for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW)):
             return None
 
         actual = {
-            mid: (self._head_status[mid]["pos"] if has_status else 0.0)
+            mid: self._head_status[mid]["pos"]
             for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW)
         }
         if self._target_rad is None:
             self._target_rad = dict(actual)
+        else:
+            self._target_rad[MOTOR_ROLL] = actual[MOTOR_ROLL]
 
         if abs(wy) < 1e-6 and abs(wz) < 1e-6:
             # Explicit zero: anchor target to actual feedback (anti-windup).
-            if has_status:
-                self._target_rad[MOTOR_PITCH] = actual[MOTOR_PITCH]
-                self._target_rad[MOTOR_YAW] = actual[MOTOR_YAW]
+            self._target_rad[MOTOR_PITCH] = actual[MOTOR_PITCH]
+            self._target_rad[MOTOR_YAW] = actual[MOTOR_YAW]
             self._last_apply_at = now
             return self._target_rad
 
@@ -844,16 +935,21 @@ class HeadServoPlugin:
         yaw_max = math.radians(self._yaw_max_deg)
         max_lead = math.radians(self._max_lead_deg)
 
-        next_pitch = _clamp(self._target_rad[MOTOR_PITCH] + wy * dt, pitch_min, pitch_max)
-        next_yaw = _clamp(self._target_rad[MOTOR_YAW] + wz * dt, yaw_min, yaw_max)
+        # If actual feedback starts outside soft limits (e.g. after head.look_at
+        # or tightened config), never push further outward and never snap an
+        # uncommanded axis or violate max_lead_deg when recovering inward.
+        eff_pitch_min = min(pitch_min, actual[MOTOR_PITCH])
+        eff_pitch_max = max(pitch_max, actual[MOTOR_PITCH])
+        eff_yaw_min = min(yaw_min, actual[MOTOR_YAW])
+        eff_yaw_max = max(yaw_max, actual[MOTOR_YAW])
 
-        if has_status:
-            next_pitch = _clamp(next_pitch, actual[MOTOR_PITCH] - max_lead,
-                                actual[MOTOR_PITCH] + max_lead)
-            next_yaw = _clamp(next_yaw, actual[MOTOR_YAW] - max_lead,
-                              actual[MOTOR_YAW] + max_lead)
-            next_pitch = _clamp(next_pitch, pitch_min, pitch_max)
-            next_yaw = _clamp(next_yaw, yaw_min, yaw_max)
+        next_pitch = _clamp(self._target_rad[MOTOR_PITCH] + wy * dt, eff_pitch_min, eff_pitch_max)
+        next_yaw = _clamp(self._target_rad[MOTOR_YAW] + wz * dt, eff_yaw_min, eff_yaw_max)
+
+        next_pitch = _clamp(next_pitch, actual[MOTOR_PITCH] - max_lead,
+                            actual[MOTOR_PITCH] + max_lead)
+        next_yaw = _clamp(next_yaw, actual[MOTOR_YAW] - max_lead,
+                          actual[MOTOR_YAW] + max_lead)
 
         self._target_rad[MOTOR_PITCH] = next_pitch
         self._target_rad[MOTOR_YAW] = next_yaw
@@ -894,10 +990,10 @@ class HeadServoPlugin:
     def _hold(self, source: str = "watchdog"):
         """Watchdog / pause / stop hold: anchor target to current feedback and publish hold."""
         self._counts["holds"] += 1
-        self._moving_cmd = False
-        self._command_expires_ms = None
         self._last_command = [0.0] * 6
         self._last_apply_at = None
+        if self._sink is not None:
+            self._sink.rebase([0.0] * 6)
         has_status = all(mid in self._head_status for mid in (MOTOR_ROLL, MOTOR_PITCH, MOTOR_YAW))
         if has_status:
             self._target_rad = {
@@ -907,27 +1003,35 @@ class HeadServoPlugin:
         else:
             self._target_rad = None
 
-        already_held = (source == "watchdog" and self._holding_state == "watchdog_hold")
+        already_held = (source == "watchdog" and self._watchdog_hold_published)
         if source == "watchdog" and self._running and not self._paused:
             if self._holding_state != "watchdog_hold":
                 self._holding_state = "watchdog_hold"
                 self._announce("watchdog_hold", "command stream timeout or abort")
 
-        if self._dry_run or self._cmd_pub is None or already_held:
+        if self._dry_run:
+            self._moving_cmd = False
+            if source == "watchdog":
+                self._watchdog_hold_published = True
+            return
+        if self._cmd_pub is None or already_held:
             return
 
         now = time.monotonic()
-        err = self._safety_check(now)
+        # Freshness of /head/status must not suppress the brake: the hold is
+        # anchored to the last known feedback and fires precisely when feedback
+        # stops arriving. E-stop, power-off and motor faults still block it.
+        err = self._safety_check(now, require_fresh=False)
         if err:
-            if self._counts["published"] > 0:
-                self._counts["publish_errors"] += 1
+            if self._counts["published"] > 0 or self._moving_cmd:
+                self._counts["blocked"] += 1
                 self._last_error = f"{source} hold blocked: {err}"
                 self._last = {"verdict": "BLOCKED", "reason": self._last_error}
             return
 
         if self._target_rad is None:
             return
-        self._publish_head_pos(
+        if self._publish_head_pos(
             roll_rad=self._target_rad[MOTOR_ROLL],
             pitch_rad=self._target_rad[MOTOR_PITCH],
             yaw_rad=self._target_rad[MOTOR_YAW],
@@ -935,4 +1039,7 @@ class HeadServoPlugin:
             yaw_spd=MIN_MOTOR_SPD,
             verdict="HOLD",
             reason=f"{source} hold",
-        )
+        ):
+            self._moving_cmd = False
+            if source == "watchdog":
+                self._watchdog_hold_published = True

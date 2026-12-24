@@ -583,14 +583,28 @@ class TianyiDeviceBundle:
         self._head_command_lock = _threading.RLock()
         self._head_servo = None
         if plugins_cfg.get("head_servo", {}).get("enabled", False):
-            from head_servo import HeadServoPlugin
+            from head_servo_process import HeadServoPlugin
             self._head_servo = HeadServoPlugin(
                 plugins_cfg["head_servo"], namespace, ros2,
                 conflict=self._head_motion_problem)
             if self._head_gesture is not None:
-                self._head_gesture._head_owner_busy = self._head_servo.reserves_head
+                self._head_gesture.set_head_owner(self._head_servo.reserves_head)
             self._plugins.append(self._head_servo)
             print("[bundle] HeadServoPlugin loaded")
+
+        self._head_motions_for = self._plugins
+        self._head_motions = self._build_head_motions()
+
+    def _build_head_motions(self) -> dict[str, set[str]]:
+        # Derived from the plugins' own HEAD_MOTION_ACTIONS so a new head-moving
+        # action cannot silently bypass head_servo arbitration.
+        return {
+            tool["name"]: set(plugin.HEAD_MOTION_ACTIONS)
+            for plugin in self._plugins
+            if getattr(plugin, "HEAD_MOTION_ACTIONS", None)
+            for tool in (plugin.get_tools() if hasattr(plugin, "get_tools")
+                         else [plugin.get_tool()])
+        }
 
     # 核心插件始终自动启动，其余等 MCP action:start 触发（懒启动）
     _ALWAYS_START = {
@@ -673,15 +687,15 @@ class TianyiDeviceBundle:
                         self._base_owner = ""
                 return result
         head_servo = self._head_servo
-        head_motions = {
-            "head": {"move_pos", "look_at"},
-            "head_gesture": {"nod", "shake", "scan", "tilt", "reset"},
-        }
+        if getattr(self, "_head_motions_for", None) is not self._plugins:
+            self._head_motions = self._build_head_motions()
+            self._head_motions_for = self._plugins
+        head_motion_action = action in self._head_motions.get(tool_name, set())
         if head_servo is not None and (
                 (tool_name == "head_servo" and action != "info")
-                or tool_name in head_motions):
+                or head_motion_action):
             with self._head_command_lock:
-                if action in head_motions.get(tool_name, set()) and head_servo.reserves_head():
+                if head_motion_action and head_servo.reserves_head():
                     return {
                         "state": "error",
                         "owner": "head_servo",
@@ -695,7 +709,7 @@ class TianyiDeviceBundle:
 
     def _head_motion_problem(self) -> str:
         gesture = self._head_gesture
-        if gesture is not None and gesture._sequence.is_active():
+        if gesture is not None and gesture.is_active():
             return (
                 "head_gesture sequence is active; call head_gesture.cancel "
                 "before starting/resuming head_servo"

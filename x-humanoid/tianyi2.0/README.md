@@ -197,8 +197,10 @@ can be used as a precision target. This follows the upstream
 ## Locomotion servo card
 
 `loco_servo` is a separate actuator for an incoming `control/velocity` stream.
-It defaults to `/actucore/navi/cmd` on agent-core's domain 42 and accepts JSON
-`std_msgs/String` messages using the shared `motus.control/1` twist contract:
+Its `start` action requires an explicit `input_topic` (or `input_topics`) wired
+from a `control/velocity` producer on agent-core's domain 42 (for example
+`/actucore/navi/cmd`), and accepts JSON `std_msgs/String` messages using the
+shared `motus.control/1` twist contract:
 
 ```json
 {
@@ -606,8 +608,9 @@ position increments). It accepts `motus.control/1` `twist` messages using `wy`
   head motion occurs until `dry_run: false` is explicitly set in `start` or
   `config`.
 - **Lifecycle & arbitration**: bundle startup is inert; only MCP/canvas `start`
-  subscribes to the input topic (default `/actucore/navi/cmd`, or
-  `/actucore/navi/head_cmd` when wired to `navi` port 2). `head_servo` and
+  with an explicit `input_topic` (wired from a `control/head_velocity` producer
+  such as `navi` port 2) subscribes to the stream—unwired `start` fails closed
+  without falling back to a hardcoded topic. `head_servo` and
   `head` / `head_gesture` share atomic bidirectional arbitration: active head
   gestures block `head_servo` start/resume, and a running `head_servo` blocks
   discrete head/gesture motions until paused or stopped.

@@ -1,11 +1,16 @@
-"""Motus actions for the Q1 walking controller."""
+"""Motus actions for the Q1 walking controller and waist.
+
+WaistCard lives here because the vendor subprocess imports waist.py, which must
+stay free of ROS and driver runtime dependencies.
+"""
 import math
 import multiprocessing
 import os
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
-from acp import LocoAction
+from acp import LocoAction, WaistAction
+import waist
 
 MIN_YAW_DEG_S = math.degrees(0.2)
 MAX_YAW_DEG_S = math.degrees(1.0)
@@ -28,7 +33,7 @@ CONTROLS = {
     "status": ([], "查看移动状态"),
     "info": ([], "查看移动指令状态"),
     "start": ([], "启用移动卡"),
-    "stop": ([], "停用移动卡并取消当前任务"),
+    "stop": ([], "停用移动卡；若当前任务属于本卡则取消"),
 }
 
 
@@ -81,11 +86,55 @@ def move_parameters(args):
     return values
 
 
-class LocoCard:
-    PREFIX = "loco"
+class MotionCard:
+    """What the cards on the one motion worker share: the link request and the lifecycle."""
+
+    ACTION_CLASS: type
+    DISABLED_MESSAGE: str
 
     def __init__(self, link):
         self.link = link
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def request(self, action, values):
+        result = self.link.request("locomotion", (action, values), 2)
+        if result.get("disabled"):
+            result = {key: value for key, value in result.items() if key != "disabled"}
+            result["error"] = self.DISABLED_MESSAGE
+            return result
+        if "message" in result and "error" not in result and result.get("state") in {"initializing", "unknown"}:
+            return {**result, "error": result["message"]}
+        return result
+
+    def response_sent(self, action_id):
+        if isinstance(action_id, self.ACTION_CLASS):
+            action_id.notify_completion()
+
+    def accept(self, action, values, tool_name, label):
+        """Hand *action* to the worker with a completion pipe; an accepted one gets an ACP id."""
+        receiver, sender = multiprocessing.Pipe(duplex=False)
+        try:
+            with sender:
+                reply = self.request(action, {**values, "_tool_name": tool_name, "_completion": sender})
+            if reply.get("accepted"):
+                action_id = self.ACTION_CLASS(f"q1_{tool_name}_{uuid4().hex}", receiver, tool_name, label)
+                return {**reply, "action_id": action_id}
+        except BaseException:
+            receiver.close()
+            raise
+        receiver.close()
+        return reply
+
+
+class LocoCard(MotionCard):
+    PREFIX = "loco"
+    ACTION_CLASS = LocoAction
+    DISABLED_MESSAGE = "移动卡已停用"
 
     def get_tools(self):
         timed = action_schema({**TIMED, **CONTROLS}, {
@@ -105,16 +154,6 @@ class LocoCard:
             schema["x-completion"] = {"actions": list(actions), "timeout": 90}
         return [tool("loco", "actuator", "Q1 速度与时间开环移动，收步后上报完成。", timed),
                 tool(RELATIVE_TOOL, "actuator", "Q1 里程计闭环平移与原地转向。", relative)]
-
-    def start(self):
-        pass
-
-    def stop(self):
-        pass
-
-    def response_sent(self, action_id):
-        if isinstance(action_id, LocoAction):
-            action_id.notify_completion()
 
     def dispatch(self, action, args):
         tool_name = args["_tool_name"]
@@ -141,21 +180,62 @@ class LocoCard:
         else:
             return None
 
-        receiver, sender = multiprocessing.Pipe(duplex=False)
-        try:
-            with sender:
-                reply = self.request(action, {**values, "_tool_name": tool_name, "_completion": sender})
-            if reply.get("accepted"):
-                action_id = f"q1_{tool_name}_{uuid4().hex}"
-                return {**reply, "action_id": LocoAction(action_id, receiver, tool_name, action)}
-        except BaseException:
-            receiver.close()
-            raise
-        receiver.close()
-        return reply
+        return self.accept(action, values, tool_name, action)
 
-    def request(self, action, values):
-        result = self.link.request("locomotion", (action, values), 2)
-        if "message" in result and "error" not in result and result.get("state") in {"initializing", "unknown"}:
-            return {**result, "error": result["message"]}
-        return result
+
+class WaistCard(MotionCard):
+    """Waist turns share the base's motion worker, so they exclude loco and presets."""
+
+    PREFIX = waist.TOOL
+    ACTION_CLASS = WaistAction
+    CONTROLS = {
+        "stop_move": ([], "停止腰部转动并回正"),
+        "status": ([], "查看腰部转动状态"),
+        "info": ([], "查看腰部指令状态"),
+        "start": ([], "启用腰部卡"),
+        "stop": ([], "停用腰部卡；若当前任务属于本卡则取消"),
+    }
+    DISABLED_MESSAGE = "腰部卡已停用"
+
+    def get_tools(self):
+        properties = {key: {"type": "number", "description": label, "minimum": low, "maximum": high,
+                            "default": 0}
+                      for key, (_, label, low, high, _sign) in waist.WAIST.items()}
+        properties["hold_s"] = {"type": "number", "description": "到位后保持时长（秒）；为 0 时回报的实测角度是转动途中的值",
+                                "minimum": 0, "maximum": waist.MAX_HOLD_S, "default": waist.DEFAULT_HOLD_S}
+        properties["duration_s"] = {
+            "type": "number", "minimum": 0.5, "maximum": waist.MAX_DURATION_S,
+            "default": waist.DEFAULT_DURATION_S,
+            "description": "单程过渡时长（秒），只能放慢；角度大时按限速自动延长"}
+        properties["keep"] = {"type": "boolean", "default": False,
+                              "description": "到位后一直保持不回正；保持中再发 turn 按相对角度转动，用 center 回正"}
+        properties["confirm"] = {"type": "boolean", "description": "确认现场条件后必须显式传 true；腰部和双臂会动"}
+        schema = action_schema({**waist.TURN, **waist.CENTER, **self.CONTROLS}, properties)
+        schema["allOf"] = [{
+            "if": {"properties": {"action": {"enum": list(waist.TURN)}}, "required": ["action"]},
+            "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
+        }]
+        # BIPED_CUSTOM_UPPER takes both arms as well, and the base must stand still.
+        schema["x-is-dangerous"] = True
+        schema["x-resource"] = ["base", "waist", "arm_l", "arm_r"]
+        schema["x-completion"] = {"actions": list(waist.TURN) + list(waist.CENTER), "timeout": 120}
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_move"},
+                             "on_interrupt_all": {"action": "stop_move"}}
+        return [tool(waist.TOOL, "actuator",
+                     "Q1 腰部转动：切到官方二开上肢模式，手臂保持原位，腰部平滑转到目标；keep 为 false 时"
+                     "保持后回正并恢复走跑模式，keep 为 true 时到位后一直保持，期间可按相对角度继续转动，center 回正。",
+                     schema)]
+
+    def dispatch(self, action, args):
+        if action in (waist.TOOL, "status"):
+            action = "info"
+        if action in self.CONTROLS:
+            return self.request(action, {"_tool_name": waist.TOOL})
+        if action in waist.CENTER:
+            return self.accept(action, {}, waist.TOOL, action)
+        if action != "turn":
+            return None
+        if args.get("confirm") is not True:
+            return {"state": "idle", "accepted": False,
+                    "error": "腰部转动需要显式传入布尔值 confirm=true；请先确认机器人周围无障碍，未发送任何指令"}
+        return self.accept(waist.ACTION, waist.turn_parameters(args), waist.TOOL, waist.ACTION)

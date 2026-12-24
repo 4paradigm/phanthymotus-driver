@@ -356,12 +356,18 @@ class BridgedSubscription:
                       flush=True)
 
     def _close_socket(self):
-        if self._socket is not None:
+        sock, self._socket = self._socket, None
+        if sock is not None:
+            # On Linux, close() alone from another thread does not unblock a
+            # reader stuck in recv(); shutdown(SHUT_RDWR) wakes it immediately.
             try:
-                self._socket.close()
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
             except Exception:       # noqa: BLE001
                 pass
-            self._socket = None
 
     # ── rclpy.Subscription-shaped surface ────────────────────────────────────
 
