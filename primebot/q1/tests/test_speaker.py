@@ -24,7 +24,7 @@ from common.vendor_runtime import DualDomainROS2
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pulse_playback import PulsePlayback
 from speaker import (BLOCK_BYTES, FILE_MAX_BLOCKS, INPUT_BYTES_PER_SECOND, LIVE_BLOCK_S, LIVE_MAX_BLOCKS,
-                     LIVE_PULSE_PREROLL_S, LiveQueue, Resample, SpeakerCard, Stream)
+                     LIVE_PULSE_PREROLL_S, LIVE_MIC_TOPIC, LiveQueue, Resample, SpeakerCard, Stream)
 
 try:
     from aimdk_msgs.msg import CommonState
@@ -705,7 +705,7 @@ class SpeakerTest(unittest.TestCase):
             reply = card.dispatch("start", topic)
             self.assertEqual(reply["state"], "ready")
             self.assertTrue(reply["output_open"])
-            self.assertFalse(reply["live"])
+            self.assertTrue(reply["live"])
             self.assertFalse(card.stream.live_pulse)
             self.assertEqual(card.dispatch("start", topic)["state"], "ready")
             card.stream.offer(_make_chunk(bytes(1024)))
