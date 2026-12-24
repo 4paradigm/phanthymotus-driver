@@ -81,6 +81,24 @@ def test_websocket_acknowledgement_is_consistent(method, result, accepted):
                 asyncio.run(request)
 
 
+def test_teaching_accepts_legacy_profile_ack_without_motion_status():
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(
+        return_value={"id": 1, "result": {}}))
+    client = TeachSession(socket, "left")
+    client.owned = True
+    assert asyncio.run(client.rpc("robot/set_motion_profile", {"part": 1, "profile": 1})) == {}
+
+
+def test_head_rejects_profile_ack_without_motion_status():
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(
+        return_value={"id": 1, "result": {}}))
+    client = InexHeadSession(socket, threading.Event())
+    client.owned = True
+    client.next_beat = float("inf")
+    with pytest.raises(InexRpcError, match="robot/set_motion_profile"):
+        asyncio.run(client.rpc("robot/set_motion_profile", {"part": 3, "profile": 1}))
+
+
 @pytest.mark.parametrize("ack", [{}, {"status": 0}, {"error_code": 0}])
 def test_plan_limits_accepts_data_with_or_without_ack(ack):
     result = {"max_waypoints": 20, **ack}

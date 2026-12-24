@@ -14,7 +14,7 @@ RPC_REPLY_TIMEOUT_S = 2.0
 LEASE_RELEASE_TIMEOUT_S = 12.0
 
 
-def checked_result(method, response):
+def checked_result(method, response, *, require_motion_ack=True):
     error = response.get("error")
     if error is not None:
         code = error.get("code") if isinstance(error, dict) else None
@@ -38,7 +38,8 @@ def checked_result(method, response):
         limit = result.get("max_waypoints")
         if type(limit) is not int or limit < 1:
             raise InexRpcError("Invalid iNex robot/plan_limits max_waypoints")
-    elif method.startswith(("robot/", "plan/")) and not ({"status", "error_code"} & result.keys()):
+    elif (require_motion_ack and method.startswith(("robot/", "plan/"))
+          and not ({"status", "error_code"} & result.keys())):
         fields = ", ".join(sorted(result)[:12]) or "none"
         raise InexRpcError(f"iNex {method} did not acknowledge success (result fields: {fields})")
     if method != "session/heartbeat" and result.get("ok", True) is not True:
@@ -51,6 +52,7 @@ class InexSocketSession:
 
     rpc_timeout = 3.0
     halt_timeout = None  # Teaching retains its normal RPC deadline.
+    legacy_ack_methods = frozenset()
 
     def __init__(self, socket, part):
         self.socket = socket
@@ -134,7 +136,8 @@ class InexSocketSession:
                 await receive(remaining)
                 if check_feedback is not None:
                     check_feedback()
-            return checked_result(method, self.pending[request_id])
+            return checked_result(method, self.pending[request_id],
+                                  require_motion_ack=method not in self.legacy_ack_methods)
         finally:
             del self.pending[request_id]
 

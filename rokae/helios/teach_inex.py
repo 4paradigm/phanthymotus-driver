@@ -27,6 +27,10 @@ async def connection(url, side):
 
 
 class TeachSession(InexSocketSession):
+    # Preserve the deployed teaching client's lenient acknowledgement for
+    # methods such as robot/set_motion_profile that may return an empty result.
+    legacy_ack_methods = frozenset({"robot/set_motion_profile"})
+
     def __init__(self, socket, side):
         super().__init__(socket, PART[side])
         self.side = side
