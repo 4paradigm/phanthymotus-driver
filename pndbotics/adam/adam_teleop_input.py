@@ -25,7 +25,7 @@ class Operator:
         self.timeout_sites = {}
         self.max_before_callback_ns = self.max_decode_ns = self.max_lock_ns = 0
         self.late_previous = 0
-        self.last_timeout = None
+        self.last_timeout = self.stale_age_ns = None
         self.end_interval()
         self.reset("waiting_baseline_confirmation")
 
@@ -71,6 +71,7 @@ class Operator:
         if self.previous_stamp is None or self.expired:
             return
         if not 0 <= now - self.previous_stamp <= MAX_AGE_NS:
+            self.stale_age_ns = now - self.previous_stamp
             self.expired = True
             self.timeouts += 1
             self.timeout_sites[site] = self.timeout_sites.get(site, 0) + 1
@@ -86,7 +87,8 @@ class Operator:
             # A held robot (even grips open) must instead unload.
             self.reset("input_stale", forget=holding or self.engaged)
 
-    def reject_stale(self, *, holding):
+    def reject_stale(self, *, holding, age_ns):
+        self.stale_age_ns = age_ns
         self.stale_frames += 1
         self.reset("input_stale", forget=holding or self.engaged)
 
@@ -97,7 +99,7 @@ class Operator:
         self.max_decode_ns = max(self.max_decode_ns, decoded_ns - entered_ns)
         self.max_before_callback_ns = max(self.max_before_callback_ns, entered_ns - stamp)
         if not 0 <= now - stamp <= MAX_AGE_NS:
-            self.reject_stale(holding=holding)
+            self.reject_stale(holding=holding, age_ns=now - stamp)
             return
         identity = tuple(frame[k] for k in ("instance_id", "device_id", "connection_epoch", "space_epoch"))
         if self.identity:

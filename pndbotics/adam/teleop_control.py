@@ -7,8 +7,9 @@ import math
 import sys
 import time
 import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 
 import numpy as np
@@ -24,6 +25,8 @@ STILL_RAD_S = 0.15
 MAX_FEEDBACK_NS = 150_000_000
 # Existing three-period continuity guard. Independent of PICO freshness.
 MAX_WRITE_GAP_NS = 60_000_000
+# Preserve the existing joint lead guard independently of wire defaults.
+MAX_LEAD_RAD = 0.15
 
 
 def unique_fields(pairs):
@@ -117,6 +120,9 @@ class TeleopControl:
         self.q = self.release_ns = self.last_send_ns = self.anchor = None
         self.fault = ""
         self.pool = self.ik = self.pending = self.ik_since = None
+        self.release_events = deque(maxlen=32)
+        self.release_event = None
+        self.last_feedback_ns = self.last_ik_ns = self.last_written_ns = None
         self.ik_stats = {}
         self.first_fault = None
         self.last_deadline = self.last_limit = None
@@ -260,7 +266,12 @@ class TeleopControl:
         self.terminal_written = False
         self.cycle_peaks = {}
         self.last_release_reason = self.latest_output = self.processed = self.fingers = None
-        self.ik_stats = dict(submitted=0, applied=0, discarded=0, over_budget=0, not_ready=0, lead_holds=0)
+        self.ik_stats = dict(
+            submitted=0, applied=0, discarded=0, expired=0, over_budget=0, not_ready=0, lead_holds=0
+        )
+        # One full lead at the arm speed limit bounds loss of following.
+        # No extension to the validity of any individual pose.
+        self.ik_progress_limit_ns = round(MAX_LEAD_RAD / self.arm.velocity_limit * 1e9)
         self.first_fault = self.pending = self.ik = self.ik_since = None
         self.arm.attach_target_provider(self)
         try:
@@ -357,7 +368,7 @@ class TeleopControl:
                 return
             holding = self.q is not None
             if error == "input_stale":
-                self.op.reject_stale(holding=holding)
+                self.op.reject_stale(holding=holding, age_ns=self.clock() - stamp)
             elif error:
                 self.op.reset("invalid_input")
             else:
@@ -372,10 +383,39 @@ class TeleopControl:
             else:
                 self._submit_latest()
 
+    def _record_release(self, reason):
+        """One snapshot per release, including failures before a terminal retry."""
+        if self.release_event is not None:
+            return
+        now = self.clock()
+        frame = self.op.last
+        detail = self.last_limit if self.last_limit and self.last_limit["reason"] == reason else None
+        if reason == "input_stale":
+            detail = dict(age_ms=round(self.op.stale_age_ns / 1e6, 3), limit_ms=MAX_AGE_NS / 1e6)
+        self.release_event = dict(
+            session_id=self.server,
+            mapping_epoch=self.op.epoch,
+            reason=reason,
+            monotonic_ns=now,
+            limit=detail,
+            sequence=frame["sequence"] if frame else None,
+            input_age_ms=round((now - frame["received_monotonic_ns"]) / 1e6, 3) if frame else None,
+            feedback_age_ms=None
+            if self.last_feedback_ns is None
+            else round((now - self.last_feedback_ns) / 1e6, 3),
+            last_ik_ns=self.last_ik_ns,
+            last_written_ns=self.last_written_ns,
+            taken_over=self.last_written_ns is not None,
+            terminal_written=False,
+            completed_ns=None,
+        )
+        self.release_events.append(self.release_event)
+
     def _release(self):
         if self.q is not None and self.release_ns is None:
             self.op.end_interval()
             self.last_release_reason = self.op.reason
+            self._record_release(self.op.reason)
             self.release_ns = self.clock()
             self.arm.begin_release_locked(self, terminal_only=False)
             self.op.reset("releasing")
@@ -385,6 +425,7 @@ class TeleopControl:
         msg, progress = self.state.servo_feedback()
         self._peak("feedback_read", self.clock() - reading)
         stamp = None if progress is None else round(progress * 1e9)
+        self.last_feedback_ns = stamp
         age = None if stamp is None else self.clock() - stamp
         if msg is None or age is None or not 0 <= age <= MAX_FEEDBACK_NS:
             self.last_limit = dict(
@@ -438,8 +479,9 @@ class TeleopControl:
         self.servo.rebase(frame, q)
         self.anchor = self.op.generation
         self.processed = frame
-        self.failed_ik_ns = 0
         self.ik_since = self.clock() if self.ik is not None else None
+        self.unserved_since = self.ik_since
+        self.expired_results = 0
         self.triggered = [False, False]
 
     def _takeover(self, q):
@@ -451,6 +493,7 @@ class TeleopControl:
             if abs(self.fingers - self.hand.grip_shape(0)).max() > tolerance:
                 raise ValueError("open_both_hands_before_start")
         self.q = q.copy()
+        self.last_ik_ns = self.last_written_ns = self.release_event = None
         self.terminal_written = False
 
     def fault_locked(self, reason):
@@ -459,6 +502,10 @@ class TeleopControl:
         if self.arm.lowcmd_active or self.terminal_only:
             self.fault = self.op.reason
             self.first_fault = self.first_fault or self.fault
+            self._record_release(self.fault)
+            self.release_event["error"] = self.fault
+            if self.last_limit and self.last_limit["reason"] == self.fault:
+                self.release_event["error_limit"] = self.last_limit
         else:
             self.q = self.anchor = self.last_send_ns = self.release_ns = None
 
@@ -482,6 +529,8 @@ class TeleopControl:
         job = IKStep(self.token, op.identity, op.epoch, op.generation, op.last, self.q, op.align, motion, now)
         self.processed = op.last
         self.ik_since = now
+        if self.unserved_since is None:
+            self.unserved_since = now
         self.ik = self.pool.submit(job.solve, self.clock, self.arm.velocity_limit * self.arm.period)
         self.ik_stats["submitted"] += 1
 
@@ -492,7 +541,6 @@ class TeleopControl:
             return None, self.q
         if not self.ik.done():
             self.ik_stats["not_ready"] += 1
-            self._check_ik_wait(self.clock() - self.ik_since)
             return None, self.q
         future, self.ik = self.ik, None
         job, target, queue_ns, wall, cpu = future.result()
@@ -514,17 +562,11 @@ class TeleopControl:
         ):
             self.ik_stats["discarded"] += 1
             return None, self.q
-        # Charge only consecutive failed solves, never time waiting for the
-        # next PICO frame, DDS completion or the writer to poll a ready job.
-        if late or not 0 <= self.clock() - job.frame["received_monotonic_ns"] <= MAX_AGE_NS:
-            self.ik_stats["discarded"] += 1
-            # A completed late job is evidence the worker is alive. Give
-            # fresh input a chance before declaring a *series* of failures.
-            if self.failed_ik_ns:
-                self._check_ik_wait(self.failed_ik_ns + queue_ns + wall)
-            self.failed_ik_ns += queue_ns + wall
+        # The writer period measures throughput. Only the original pose
+        # timestamp determines freshness, even if newer inputs have arrived.
+        if not 0 <= self.clock() - job.frame["received_monotonic_ns"] <= MAX_AGE_NS:
+            self._discard_expired()
             return None, self.q
-        self.failed_ik_ns = 0
         if isinstance(target, (ValueError, np.linalg.LinAlgError)):
             raise target
         if isinstance(target, Exception):
@@ -532,17 +574,37 @@ class TeleopControl:
             self.first_fault = self.first_fault or str(target)[:180] or type(target).__name__
             return None, self.q
         target = job.motion.limit_elapsed(target, self.q, job.align, self.arm.velocity_limit * dt)
+        self.last_ik_ns = job.submitted_ns + queue_ns + wall
         if abs(target - actual).max() > lead:
+            self.unserved_since = None
+            self.expired_results = 0
             # The last accepted command is still within bounds. Hold until
             # feedback catches up instead of requiring an operator regrip.
             self.ik_stats["lead_holds"] += 1
             return None, self.q
         return job, target
 
-    def _check_ik_wait(self, ns):
-        if ns > MAX_AGE_NS:
-            self.last_limit = dict(reason="ik_stalled", wait_ms=round(ns / 1e6, 3), limit_ms=MAX_AGE_NS / 1e6)
-            self.op.reset("ik_stalled")
+    def _discard_expired(self):
+        self.ik_stats["discarded"] += 1
+        self.ik_stats["expired"] += 1
+        self.expired_results += 1
+
+    def _check_ik_progress(self, now):
+        # A new request never restarts this clock. Successful output,
+        # an intentional lead hold or a new grip starts a new interval.
+        if self.unserved_since is None or now - self.unserved_since < self.ik_progress_limit_ns:
+            return
+        pending = self.ik is not None and not self.ik.done()
+        blocked = pending and now - self.ik_since >= self.ik_progress_limit_ns
+        reason = "ik_worker_timeout" if blocked else "ik_no_valid_result"
+        self.last_limit = dict(
+            reason=reason,
+            wait_ms=round((now - self.unserved_since) / 1e6, 3),
+            limit_ms=self.ik_progress_limit_ns / 1e6,
+            expired_results=self.expired_results,
+            pending_ms=round((now - self.ik_since) / 1e6, 3) if pending else None,
+        )
+        self.op.reset(reason)
 
     def sample_locked(self, dt, *, releasing):
         """LowCmdTargetProvider: no DDS write or network query during sampling."""
@@ -567,8 +629,7 @@ class TeleopControl:
             self.q = actual
         elif takeover:
             self._takeover(actual)
-        # One common input horizon at SDK speed, also A3 Replay's .15 rad guard.
-        lead = self.arm.velocity_limit * wire.MAX_INPUT_AGE_NS / 1e9
+        lead = MAX_LEAD_RAD
         self.tracking_error = float(abs(self.q - actual).max())
         if self.release_ns is None and self.tracking_error > lead:
             self.last_limit = dict(
@@ -588,6 +649,8 @@ class TeleopControl:
                     self._anchor(frame, self.q)
                 elif not takeover:
                     ready, candidate = self._take_ready(actual, lead, dt)
+                    if ready is None and self.op.engaged:
+                        self._check_ik_progress(now)
             except (ValueError, np.linalg.LinAlgError) as exc:
                 self.op.reset(str(exc), forget=False)
 
@@ -653,6 +716,9 @@ class TeleopControl:
                 releasing=releasing,
                 terminal_only=self.terminal_only,
             )
+        # Account for preemption during diagnostic bookkeeping as well.
+        finished = self.clock()
+        feedback_elapsed = finished - stamp
         if feedback_elapsed > MAX_FEEDBACK_NS:
             self.last_limit = dict(
                 reason="stale_lowstate",
@@ -664,17 +730,21 @@ class TeleopControl:
             self._check_gap(finished)
         if ready or (takeover and not self.terminal_only):
             source = ready.frame if ready else frame
+            age = finished - source["received_monotonic_ns"]
             self.op.expire(finished, site="prewrite", holding=True)
             if (
-                late
+                finished - now > self.arm.period * 1e9
                 or not self.op.engaged
                 or self.op.epoch != epoch
                 or self.op.generation != generation
-                or not 0 <= finished - source["received_monotonic_ns"] <= MAX_AGE_NS
+                or not 0 <= age <= MAX_AGE_NS
             ):
                 self.pending = None
                 if ready:
-                    self.ik_stats["discarded"] += 1
+                    if age > MAX_AGE_NS:
+                        self._discard_expired()
+                    else:
+                        self.ik_stats["discarded"] += 1
                 if takeover:
                     self.q = self.anchor = self.last_send_ns = self.release_ns = None
                 elif self.op.align is None:
@@ -699,10 +769,13 @@ class TeleopControl:
             candidate, actual, stamp, frame, epoch, generation, ready, dt = self.pending
             self.pending = None
             if ready:
+                self.unserved_since = None
+                self.expired_results = 0
+                self._peak("ik_source_at_check", self.sending_ns - ready.frame["received_monotonic_ns"])
                 self.servo = ready.motion
                 self.ik_stats["applied"] += 1
             self.q = candidate
-            sent = self.clock()
+            sent = self.last_written_ns = self.clock()
             self.op.expire(sent, site="after_write", holding=True)
             if self.op.align is None:
                 self._release()
@@ -737,6 +810,9 @@ class TeleopControl:
             if terminal:
                 self.terminal_only = False
                 self.terminal_written = True
+                if self.release_event is not None:
+                    self.release_event.update(terminal_written=True, completed_ns=sent)
+                    self.release_event = None
                 self.q = self.anchor = self.last_send_ns = self.release_ns = None
                 self.op.reset("waiting_baseline_confirmation")
                 self.input_after_ns = sent
@@ -791,6 +867,7 @@ class TeleopControl:
                     dict(
                         input_stats=self.op.timing(),
                         ik_stats=self.ik_stats.copy(),
+                        release_events=deepcopy(list(self.release_events)),
                         cycle_peaks_ms={k: round(v / 1e6, 3) for k, v in self.cycle_peaks.items()},
                         last_deadline=dict(self.last_deadline) if self.last_deadline else None,
                     )

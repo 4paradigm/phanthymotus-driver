@@ -457,29 +457,25 @@ class LivePath(unittest.TestCase):
         self.assertIsNone(self.card.ik)
         self.assertEqual(self.card.ik_stats["applied"], 2)
 
-    def test_late_ik_holds_without_replaying_then_recovers(self):
-        self.engage(30)
-        initial = self.q.copy()
+    def test_two_fresh_slow_solves_no_longer_unload_at_60_458_ms(self):
+        self.engage()
         step = Motion.step
 
         def delayed(*args):
-            self.time += 20_177_000
+            self.time += 30_229_000
             return step(*args)
 
         with patch.object(Motion, "step", delayed):
-            self.send(grip=1.0, right=0.02, trigger=1.0)
-        self.assertEqual(self.card.ik_stats["over_budget"], 1)
-        self.assertEqual(self.card.hand_writes, 0)
-        # Two late jobs separated by waiting for input span over 60 ms
-        # but consume only 40.354 ms of failed solver work.
-        with patch.object(Motion, "step", delayed):
-            self.send(grip=1.0, right=0.02, trigger=1.0)
-        self.assertEqual(self.card.info()["phase"], "active")
-        np.testing.assert_array_equal(self.q, initial)
-        self.send(grip=1.0, right=0.02, trigger=1.0)
-        self.assertEqual(self.card.ik_stats["applied"], 1)
-        self.assertEqual(self.card.hand_writes, 1)
-        self.assertEqual(self.card.info()["phase"], "active")
+            for x in (0.02, 0.04):
+                before = self.q.copy()
+                self.send(grip=1.0, right=x)
+                self.assertGreater(abs(self.q - before).max(), 0)
+                self.assertLessEqual(abs(self.q - before).max(), 0.010001)
+        info = self.card.info()
+        self.assertEqual(info["ik_stats"]["over_budget"], 2)
+        self.assertEqual(info["ik_stats"]["applied"], 2)
+        self.assertEqual(info["phase"], "active")
+        self.assertEqual(info["release_events"], [])
 
     def test_switch_interval_restored_after_stop(self):
         sys.setswitchinterval(0.005)
@@ -520,6 +516,8 @@ class LivePath(unittest.TestCase):
         self.assertEqual(info["phase"], "releasing")
         self.assertEqual(info["last_release_reason"], "input_stale")
         self.assertEqual(info["input_stats"]["last_timeout"]["gap_ms"], 61)
+        self.assertEqual(info["release_events"][-1]["limit"], {"age_ms": 61.0, "limit_ms": 60.0})
+        self.assertEqual(info["release_events"][-1]["input_age_ms"], 0)
         self.assertFalse(info["mapped"])
 
     def test_feedback_delay_snapshot_survives_fault_release(self):
@@ -651,6 +649,10 @@ class LivePath(unittest.TestCase):
             self.assertTrue(result["release_uncertain"])
             self.assertEqual(result["first_fault"], "write_loop_stalled")
             self.assertIn("DDS rejected", result["reason"])
+            event = result["release_events"][-1]
+            self.assertEqual(event["reason"], "write_loop_stalled")
+            self.assertFalse(event["terminal_written"])
+            self.assertIn("DDS rejected", event["error"])
             self.assertIs(self.arm.target_provider, self.card)
             self.assertEqual(result["writes"], 1)
             self.pub.Write.return_value = True
@@ -658,6 +660,8 @@ class LivePath(unittest.TestCase):
             result = self.card.dispatch("stop", {})
         self.assertFalse(result["reserved"])
         self.assertEqual(result["writes"], 2)
+        self.assertEqual(len(result["release_events"]), 1)
+        self.assertTrue(result["release_events"][-1]["terminal_written"])
 
     def test_deadline_stop_requires_new_tick_and_stationary_feedback(self):
         self._inject_writer_delay(41, 1)
@@ -732,17 +736,80 @@ class LivePath(unittest.TestCase):
 
         with patch.object(Motion, "step", blocked):
             try:
-                for _ in range(5):
+                for i in range(16):
                     self.card.receive(self.card.token, json.dumps(self.frame(grip=1.0, right=0.05)))
                     self.sample()
                     self.arm._write_command(0.02)
-                self.assertEqual(self.card.last_release_reason, "ik_stalled")
+                    if i < 15:
+                        self.assertTrue(self.card.op.engaged)
+                self.assertEqual(self.card.last_release_reason, "ik_worker_timeout")
+                event = self.card.info()["release_events"][-1]
+                self.assertEqual(event["limit"]["pending_ms"], 300)
+                self.assertEqual(event["limit"]["expired_results"], 0)
                 self.assertEqual(self.card.ik_stats["submitted"], 1)
             finally:
                 waiting.set()
                 self.card.ik.result(timeout=1)
         self.tick()
         np.testing.assert_array_equal(self.card.q, initial)
+
+    def test_expired_results_do_not_inherit_new_input_age_or_extend_progress(self):
+        self.engage()
+        self.send(grip=1.0, right=0.01)
+        last_ik = self.card.last_ik_ns
+        self.time += 30_000_000
+        self.tick()
+        # Delivery takes 45 ms. By the next tick the previous solve is
+        # 65 ms old, even though fresher packets arrive continuously.
+        for i in range(15):
+            f = self.frame(grip=1.0, right=0.03)
+            f["received_monotonic_ns"] -= 45_000_000
+            self.card.receive(self.card.token, json.dumps(f))
+            if i:
+                self.tick()
+                self.assertTrue(self.card.op.engaged)
+        before = self.card.last_written_ns
+        f = self.frame(grip=1.0)
+        f["received_monotonic_ns"] -= 45_000_000
+        self.card.receive(self.card.token, json.dumps(f))
+        self.tick()
+        info = self.card.info()
+        self.assertEqual(info["ik_stats"]["applied"], 1)
+        self.assertEqual(info["input_stats"]["timeouts"], 0)
+        event = info["release_events"][-1]
+        self.assertEqual(event["reason"], "ik_no_valid_result")
+        self.assertEqual(event["input_age_ms"], 45)
+        self.assertEqual(event["feedback_age_ms"], 0)
+        self.assertEqual(event["last_ik_ns"], last_ik)
+        self.assertEqual(event["last_written_ns"], before)
+        self.assertTrue(event["taken_over"])
+        self.assertFalse(event["terminal_written"])
+        self.assertEqual(event["limit"]["wait_ms"], 300)
+        self.assertEqual(event["limit"]["expired_results"], 15)
+        for _ in range(77):
+            self.send(grip=1.0)
+        info = self.card.info()
+        self.assertEqual(info["phase"], "ready")
+        self.assertFalse(info["mapped"])
+        self.assertEqual(len(info["release_events"]), 1)
+        self.assertTrue(info["release_events"][0]["terminal_written"])
+        self.assertFalse(event["terminal_written"])
+        self.assertNotIn("release_events", self.card.info(include_timing=False))
+
+    def test_recent_release_history_is_bounded_across_recalibrations(self):
+        self.connect()
+        # Compress only the simulated unloading ramp.
+        with patch.object(self.arm, "_RELEASE_SECONDS", 0.02):
+            for _ in range(33):
+                self.chord("xa")
+                self.send()
+                self.send(grip=1.0)
+                self.send(head_reference={"tracked": False})
+                self.send(grip=1.0)
+                self.assertFalse(self.card.op.engaged)
+        events = self.card.info()["release_events"]
+        self.assertEqual([e["mapping_epoch"] for e in events], list(range(2, 34)))
+        self.assertTrue(all(e["reason"] == "tracking_lost" and e["terminal_written"] for e in events))
 
     def test_stop_does_not_wait_for_ik_or_reuse_across_sessions(self):
         self.engage()

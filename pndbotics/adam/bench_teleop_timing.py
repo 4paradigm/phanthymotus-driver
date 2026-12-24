@@ -25,9 +25,13 @@ def summarize(samples):
     }
 
 
-def controller(keys, seq, x, demo):
+def controller(keys, seq, x, scenario):
+    demo = scenario == "demo"
     finish = demo and seq >= 290
     held = seq >= 90 and not (demo and (160 <= seq < 190 or seq >= 280))
+    # Open both grips briefly every 15 seconds, without a second X+A.
+    if scenario == "field" and seq >= 90 + 15 * 72 and (seq - 90) % (15 * 72) < 18:
+        held = False
     return dict(
         position=[x, 0.0, 0.0],
         orientation_xyzw=[0.0, 0.0, 0.0, 1.0],
@@ -58,6 +62,11 @@ def run(seconds, busy_ms, scenario):
     if demo and seconds < 4:
         raise ValueError("demo needs at least 4 seconds")
     events = []
+    # Six slow jobs in each 25, including a consecutive pair. The device
+    # supplied aggregate counters, not a sequence of individual durations.
+    slow_ms = {4: 31, 5: 34, 9: 21, 13: 26, 18: 40, 23: 23}
+    changes = []
+    errors = []
     gc_start = 0
 
     def collection(phase, info):
@@ -69,6 +78,7 @@ def run(seconds, busy_ms, scenario):
 
     gc.callbacks.append(collection)
     q = [0.0] * 17 + [-0.05, 0.0, 0.0, -0.36, 0.0, 0.0, 0.0] * 2
+    previous_target = tuple(q[17:])
     motors = [NS(state=0, q=x, dq=0.0) for x in q]
 
     # Model the feedback producer on its own clock. Freeze the tick and
@@ -98,8 +108,8 @@ def run(seconds, busy_ms, scenario):
         stats["cycle"].append(now() - started)
 
     def write(cmd):
-        record_cycle()
         t = now()
+        record_cycle()
         stats["writes"].append(t)
         for m, target in zip(motors, cmd.motor_cmd):
             m.q += 0.35 * (target.q - m.q)  # First-order lag, never snap to target.
@@ -130,7 +140,7 @@ def run(seconds, busy_ms, scenario):
     started = cpu = previous = 0
 
     def measured_tick(dt):
-        nonlocal started, cpu, previous
+        nonlocal started, cpu, previous, previous_target
         started, cpu = now(), time.thread_time_ns()
         before = len(stats["writes"])
         issued_at = tick(dt)
@@ -141,6 +151,20 @@ def run(seconds, busy_ms, scenario):
             if len(stats["writes"]) == before:
                 record_cycle()  # Include a failed tick even without a DDS call.
             stats["writer"].append(now() - started)
+            if card.writes > before:
+                receipt = card.latest_output
+                target = receipt["target_q"]
+                measured = receipt["measured_q"]
+                errors.append(max(abs(a - b) for a, b in zip(measured, previous_target)))
+                left = target[:7] != previous_target[:7]
+                right = target[7:] != previous_target[7:]
+                if (left or right) and not receipt["releasing"]:
+                    issued = stats["writes"][-1]
+                    changes.append((issued, left, right, receipt["generation"]))
+                    source = start + round(receipt["sequence"] * 1e9 / 72)
+                    stats["source_to_write"].append(issued - source)
+                    stats["source_to_receipt"].append(receipt["monotonic_ns"] - source)
+                previous_target = target
         return issued_at
 
     done = threading.Event()
@@ -157,6 +181,12 @@ def run(seconds, busy_ms, scenario):
         count = len(stats["ik_wall"])
         if (scenario == "ik-stall" and count % 50 == 20) or (scenario == "continuous" and count >= 20):
             time.sleep(0.020177)
+        if scenario == "field" and count % 25 in slow_ms:
+            time.sleep(slow_ms[count % 25] / 1000)
+        if scenario == "worker-hang" and count == 20:
+            done.wait()  # No completion until the test observes the release.
+        if scenario == "expired-results" and count >= 20:
+            time.sleep(0.065)
         out = solve(*args)
         stats["ik_cpu"].append(time.thread_time_ns() - c)
         stats["ik_wall"].append(now() - t)
@@ -191,6 +221,7 @@ def run(seconds, busy_ms, scenario):
             if loaded and n > 100 and n % 37 in (1, 2):
                 continue
             x = 0.036 * math.sin((n - 90) * 0.016)
+            right_x = 0.03 * math.sin((n - 90) * 0.019) if scenario == "field" else x
             data = json.dumps(
                 dict(
                     schema=wire.COMMAND_SCHEMA,
@@ -207,15 +238,15 @@ def run(seconds, busy_ms, scenario):
                     head_reference=dict(
                         tracked=True, position=[0.0, 0.0, 0.0], orientation_xyzw=[0.0, 0.0, 0.0, 1.0]
                     ),
-                    left=controller("xy", n, x, demo),
-                    right=controller("ab", n, x, demo),
+                    left=controller("xy", n, x, scenario),
+                    right=controller("ab", n, right_x, scenario),
                 )
             )
             t = now()
             stats["schedule"].append(t - stamp)
             card.receive(card.token, data)
             stats["callback"].append(now() - t)
-            if demo:
+            if demo or scenario == "field":
                 with card.lock:
                     phase = card._phase()
                 if not events or events[-1] != phase:
@@ -230,6 +261,8 @@ def run(seconds, busy_ms, scenario):
         with card.lock:
             info = card.info()
             measured = {k: list(v) for k, v in stats.copy().items()}
+            changes = list(changes)
+            errors = list(errors)
         stop = card.dispatch("stop", {})
         recovered = None
         if scenario == "feedback-loss" and stop["release_uncertain"]:
@@ -243,7 +276,25 @@ def run(seconds, busy_ms, scenario):
     if len(writes) > 1:
         stats["period"] = [b - a for a, b in zip(writes, writes[1:])]
     duration = (writes[-1] - writes[0]) / 1e9 if len(writes) > 1 else 0
-    expected_release = {"input-loss": "input_stale", "demo": "operator_finish", "continuous": "ik_stalled"}
+    if len(changes) > 1:
+        stats["motion_gap"] = [b[0] - a[0] for a, b in zip(changes, changes[1:])]
+        stats["engaged_motion_gap"] = [b[0] - a[0] for a, b in zip(changes, changes[1:]) if a[3] == b[3]]
+    motion_span = (changes[-1][0] - changes[0][0]) / 1e9 if len(changes) > 1 else 0
+    expected_release = {
+        "input-loss": "input_stale",
+        "demo": "operator_finish",
+        "worker-hang": "ik_worker_timeout",
+        "expired-results": "ik_no_valid_result",
+    }
+    unexpected_release = info["last_release_reason"] not in (None, expected_release.get(scenario)) or (
+        info["phase"] == "fault" and scenario != "feedback-loss"
+    )
+    expected_loss = scenario in expected_release or scenario == "feedback-loss"
+    unplanned_reset = not expected_loss and (not info["mapped"] or info["mapping_epoch"] != 1)
+
+    def hz(n):
+        return round(n / duration, 2) if duration else None
+
     if scenario == "feedback-loss":
         passed = (
             info["reason"] == "stale_lowstate" and stop["release_uncertain"] and not recovered["reserved"]
@@ -259,21 +310,48 @@ def run(seconds, busy_ms, scenario):
             and not stop["release_uncertain"]
             and (not info.get("ik_stats") or info["ik_stats"]["applied"] > 0)
         )
+    if scenario == "field":
+        # A changed target in each engaged segment, not just keepalive writes.
+        segments = {c[3] for c in changes}
+        expected_regrips = sum(1 for i in range(15, int(seconds) + 1, 15) if i + 0.5 < seconds)
+        passed = (
+            passed
+            and not unplanned_reset
+            and not unexpected_release
+            and events.count("hold") == expected_regrips
+            and events.count("active") == expected_regrips + 1
+            and len(segments) == expected_regrips + 1
+            and all({c[3] for c in changes if c[side]} == segments for side in (1, 2))
+            and motion_span >= min(60, seconds - 0.5)
+        )
     print(
         json.dumps(
             dict(
                 scenario=scenario,
                 passed=passed,
                 events=events,
+                mapping_epoch=info["mapping_epoch"],
+                unexpected_releases=int(unexpected_release),
+                unexpected_mapping_losses=int(unplanned_reset),
+                busy_threads=2 if busy_ms else 0,
+                release_events=(recovered or stop).get("release_events", []),
+                motion_span_s=round(motion_span, 3),
+                motion_updates=len(changes),
+                motion_hz=hz(len(changes)),
+                left_hz=hz(sum(c[1] for c in changes)),
+                right_hz=hz(sum(c[2] for c in changes)),
+                tracking_error_rad=dict(
+                    max=round(max(errors), 6), p99=round(sorted(errors)[math.ceil(len(errors) * 0.99) - 1], 6)
+                )
+                if errors
+                else None,
                 active_span_s=round(duration, 3),
                 send_hz=round((len(writes) - 1) / duration, 2) if duration else None,
                 over_budget={
                     key: sum(v > 20_000_000 for v in stats[key])
                     for key in ("cycle", "ik_wall", "writer", "period")
                 },
-                unexpected_interruptions=int(
-                    info["phase"] != "active" and scenario not in (*expected_release, "feedback-loss")
-                ),
+                unexpected_interruptions=int(info["phase"] != "active" and not expected_loss),
                 terminal_written=stop.get("terminal_written"),
                 last_limit=info.get("last_limit"),
                 stop_reason=stop["reason"],
@@ -308,6 +386,9 @@ if __name__ == "__main__":
         choices=[
             "steady",
             "loaded",
+            "field",
+            "worker-hang",
+            "expired-results",
             "ik-stall",
             "continuous",
             "demo",
