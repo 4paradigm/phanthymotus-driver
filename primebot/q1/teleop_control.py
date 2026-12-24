@@ -23,7 +23,7 @@ Safety contract (aligned with merged G1 #330 and T800 PR #882 reviews):
   * Standard PICO operator gestures:
       - `X+A` held 1.0 s (grips released): capture relative wrist anchor.
       - Both `Grip >= 0.5`: engage smooth following (0.4 s quintic entry blend,
-        max joint speed <= 1.0 rad/s).
+        default max joint speed 1.0 rad/s).
       - Release either `Grip` / combo while gripped / tracking loss / >300 ms
         stall / unreachable target: hold immediately and require regrip.
       - `Y+B` held 1.0 s (grips released): release `BIPED_CUSTOM_UPPER` and
@@ -78,6 +78,7 @@ from teleop_kinematics import (
 MAX_JOINT_FEEDBACK_AGE_S = 0.2
 MAX_MOTION_STATE_AGE_S = 0.3
 MAX_TRAJECTORY_STEP_S = 0.05
+MAX_CONFIGURED_JOINT_SPEED_RAD_S = 2.0
 ALIGN_POS_TOL_M = 0.04
 ALIGN_ROT_TOL_RAD = 0.25
 DEFAULT_FASTDDS_PROFILE = "/opt/phanthy-motus/dds-local.xml"
@@ -218,7 +219,7 @@ class Q1TeleopControlCard:
             cfg.get("position_scale", 0.5), "position_scale", lower=0.1, upper=1.0, inclusive_lower=True
         )
         self._max_joint_speed_rad_s = positive_finite(
-            cfg.get("max_joint_speed_rad_s", 1.0), "max_joint_speed_rad_s", lower=0.1, upper=1.0, inclusive_lower=True
+            cfg.get("max_joint_speed_rad_s", 1.0), "max_joint_speed_rad_s", lower=0.1, upper=MAX_CONFIGURED_JOINT_SPEED_RAD_S, inclusive_lower=True
         )
         self._entry_blend_sec = positive_finite(
             cfg.get("entry_blend_sec", 0.4), "entry_blend_sec", lower=0.05, upper=3.0, inclusive_lower=True
@@ -343,9 +344,9 @@ class Q1TeleopControlCard:
                 "max_joint_speed_rad_s": {
                     "type": "number",
                     "minimum": 0.1,
-                    "maximum": 1.0,
+                    "maximum": MAX_CONFIGURED_JOINT_SPEED_RAD_S,
                     "default": self._max_joint_speed_rad_s,
-                    "description": "双臂单关节最大角速度限制 [0.1, 1.0] rad/s",
+                    "description": "双臂单关节最大角速度限制 [0.1, 2.0] rad/s",
                 },
             },
         )
@@ -388,7 +389,7 @@ class Q1TeleopControlCard:
                     "max_joint_speed_rad_s": {
                         "type": "number",
                         "minimum": 0.1,
-                        "maximum": 1.0,
+                        "maximum": MAX_CONFIGURED_JOINT_SPEED_RAD_S,
                         "default": self._max_joint_speed_rad_s,
                         "scope": "instance",
                         "title": "最大关节角速度（rad/s）",
@@ -636,7 +637,7 @@ class Q1TeleopControlCard:
                     )
                 if "max_joint_speed_rad_s" in args and args["max_joint_speed_rad_s"] is not None:
                     new_speed = positive_finite(
-                        args["max_joint_speed_rad_s"], "max_joint_speed_rad_s", lower=0.1, upper=1.0, inclusive_lower=True
+                        args["max_joint_speed_rad_s"], "max_joint_speed_rad_s", lower=0.1, upper=MAX_CONFIGURED_JOINT_SPEED_RAD_S, inclusive_lower=True
                     )
             except ValueError as exc:
                 return {"state": "error", "code": str(exc), "error": f"无效配置参数：{exc}"}
@@ -833,14 +834,12 @@ class Q1TeleopControlCard:
 
     def _loop(self, closed: threading.Event) -> None:
         period_s = 1.0 / self._rate_hz
-        deadline = time.perf_counter()
         while not closed.is_set():
+            tick_started = time.perf_counter()
             self.step(closed)
-            deadline += period_s
-            now = time.perf_counter()
-            if deadline < now:
-                deadline += (1 + int((now - deadline) / period_s)) * period_s
-            closed.wait(max(0.0, deadline - now))
+            # A long tick has already used its period. Start the next one
+            # without waiting for another slot or replaying missed ticks.
+            closed.wait(max(0.0, period_s - (time.perf_counter() - tick_started)))
 
     def step(self, closed: threading.Event | None = None) -> dict | None:
         with self._tick_lock:
