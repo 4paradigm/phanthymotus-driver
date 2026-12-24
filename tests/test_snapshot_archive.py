@@ -656,6 +656,7 @@ def test_release_after_timeout_is_a_no_op():
 def test_only_one_recording_at_a_time_and_the_slot_frees_after_acp():
     events, release, entered = Events(), threading.Event(), threading.Event()
     recorder = slot(events)
+    assert recorder.slot.active_action_id is None
 
     def run(active):
         entered.set()
@@ -664,6 +665,7 @@ def test_only_one_recording_at_a_time_and_the_slot_frees_after_acp():
 
     first = recorder.start(run)
     assert entered.wait(3)
+    assert recorder.slot.active_action_id == first["action_id"]
     busy = recorder.start(run)
     assert busy["code"] == "RECORD_IN_PROGRESS" and busy["action_id"] == first["action_id"]
     release.set()
@@ -676,6 +678,8 @@ def test_only_one_recording_at_a_time_and_the_slot_frees_after_acp():
         threading.Event().wait(0.01)
     assert second["ok"] is True
     assert events.wait(2)[0] == second["action_id"]
+    assert recorder.stop()["state"] == "idle"
+    assert recorder.slot.active_action_id is None
 
 
 @pytest.mark.parametrize("outcome, status, code", [
