@@ -41,7 +41,7 @@ def display_frame(payload, metadata, mode, pose):
     data = dict(metadata, active_map=metadata.get("map_name"), robot=robot,
                 pose_available=valid, view_mode=mode)
     raw = json.dumps(data).encode()
-    return (struct.pack("<fffBI", x, y, yaw, 7, count) + points
+    return (struct.pack("<fffBI", x, y, -yaw, 7, count) + points
             + struct.pack("<I", len(raw)) + raw)
 
 
@@ -144,6 +144,9 @@ class S10SpatialMap:
         self._selected_map = None
         self._image_output = {"topic": topic + "/grid", "format": "image/jpeg"}
         self.outputs.append(self._image_output)
+        self.mapping_output = {"topic": topic.rsplit("/", 1)[0] + "/controlled_spatial/live",
+                               "format": "image/jpeg"}
+        self._monitor_pub = None
         self._image_publisher = None
         self._publisher = None
         self._slam_pose = None
@@ -359,7 +362,27 @@ class S10SpatialMap:
         from sensor_msgs.msg import CompressedImage
         from std_msgs.msg import UInt8MultiArray
         config = None
+        # show_robot verifies the active map before enabling tracking.
+        # Refresh it outside the frame loop so SSH cannot stall the 3D stream.
+        def verify_active():
+            while not cancel.wait(2):
+                if not self._track:
+                    continue
+                try:
+                    active = self.spatial._active_map(self.spatial._map_inventory())
+                except Exception:
+                    active = None
+                if active != name:
+                    with self._lock:
+                        if self._preview is cancel:
+                            self._track = False
+                            self._pose_valid = False
+                    continue
+
+        if mode == "3D":
+            threading.Thread(target=verify_active, daemon=True).start()
         while not cancel.is_set():
+            started = time.monotonic()
             pose = None
             error = None
             jpeg = payload[0]
@@ -367,7 +390,7 @@ class S10SpatialMap:
                 try:
                     if mode == "2D" and config is None:
                         config = yaml.safe_load(self.spatial.saved_grid(name, "occ_grid.yaml")[1])
-                    if self.spatial._active_map(self.spatial._map_inventory()) != name:
+                    if mode == "2D" and self.spatial._active_map(self.spatial._map_inventory()) != name:
                         raise ValueError("MAP_NOT_ACTIVE")
                     raw = self.spatial.dispatch("get_pose", {})
                     if not raw.get("ok"):
@@ -397,7 +420,17 @@ class S10SpatialMap:
                     self._last_error = error
                 except Exception as exc:
                     self._last_error = str(exc)
-            cancel.wait(1)
+            period = 0.25 if mode == "3D" and self._track else 1.0
+            cancel.wait(max(0.02, period - (time.monotonic() - started)))
+
+    def _publish_monitor(self, jpeg):
+        from sensor_msgs.msg import CompressedImage
+        if self._monitor_pub is None:
+            self._monitor_pub = self.nodes.bridge.create_publisher(
+                "controlled_spatial", self.mapping_output["topic"], CompressedImage)
+        frame = CompressedImage()
+        frame.format, frame.data = "jpeg", jpeg
+        self._monitor_pub.publish(frame)
 
     def _on_pointcloud(self, message, source=None):
         with self._lock:
@@ -449,6 +482,9 @@ class S10SpatialMap:
                     self._image_publisher.publish(frame)
                 else:
                     self._publisher.publish(output)
+                if getattr(self.spatial, "_mapping_before", None) is not None:
+                    self._publish_monitor(jpeg if mode == "2D" else
+                                          live_grid(payload, metadata["point_count"], pose))
                 self._published_at = time.monotonic()
                 self._pose_valid = pose is not None
                 self._source = source or "/ACCUMULATED_POINTS_MAP"

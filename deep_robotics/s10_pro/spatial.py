@@ -170,7 +170,7 @@ class S10ControlledSpatialPlugin:
             }
         monitor = getattr(self, "_map_monitor", None)
         if monitor is not None:
-            result["topic_out"] = monitor.outputs
+            result["topic_out"] = [monitor.mapping_output]
         return result
 
     def start(self):
@@ -451,7 +451,7 @@ class S10ControlledSpatialPlugin:
                     mode = (args.get("view_mode") or "3D") if action == "start_mapping" else "3D"
                     try:
                         monitor.live(name, mode)
-                        result.update(view_mode=mode, topic_out=[monitor.outputs[1 if mode == "2D" else 0]])
+                        result.update(view_mode=mode, topic_out=[monitor.mapping_output] if action == "start_mapping" else [monitor.outputs[0]])
                     except Exception as exc:
                         result["monitor_error"] = str(exc)
             return result

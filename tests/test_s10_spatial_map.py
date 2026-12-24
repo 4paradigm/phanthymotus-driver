@@ -103,3 +103,14 @@ def test_mapping_pose_rejects_stale_or_unrelated_frames():
     assert card._mapping_pose("base_link") is None
     card._frame_poses["map"] = (0., "map", (2., 3., 0.))
     assert card._mapping_pose("map") is None
+
+
+def test_3d_heading_matches_canvas_and_keeps_map_yaw():
+    from deep_robotics.s10_pro.spatial_map import display_frame
+
+    for yaw in (0.0, 1.57, -1.57, 3.14, -3.14):
+        frame = display_frame(bytes(17), {"point_count": 0}, "3D", (2, 3, yaw))
+        x, y, heading = struct.unpack_from("<fff", frame)
+        assert (x, y) == (2, 3)
+        assert abs(heading + yaw) < 1e-6
+        assert json.loads(frame[21:])["robot"]["yaw"] == yaw
