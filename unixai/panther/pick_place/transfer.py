@@ -11,8 +11,10 @@ Sequence (all poses in ``body_link``):
 2. Open to the object width plus a margin.
 3. ``grasp_mode=side`` (default): move above a stand-off point in front of the
    object with the fingers level and pointing away from the robot (joint
-   space), go straight down to half the object height, then straight forward
-   until the fingertips are just past the object's centre.
+   space), go straight down, then straight forward until the fingertips are
+   just past the object's centre at half its height. When every level approach
+   would put the wrist or forearm into something, the hand points down at a
+   slant instead, which raises the wrist.
    ``grasp_mode=top``: move above the object (joint space), descend straight.
 4. Close to a command a few millimetres narrower than the object, and check
    where the fingers stopped.
@@ -36,7 +38,7 @@ from .geometry import decode_depth, intrinsics_matrix, pixel, transform
 from .gripper import CLOSED_POSITION, GripperCurve, feedback_effort, feedback_position, touching
 from .kinematics import IKError, axis_rotation, side_rotation, straight_path, timed, top_down_rotation
 from .scene import (SceneError, check_place_area, estimate_object, finger_obstacles, image_directions,
-                    swept_obstacles, table_point)
+                    in_cylinders, surroundings, swept_obstacles, table_point)
 
 # Right-arm postures that reach top grasps in front of Panther (from the
 # bundled URDF). The left arm uses their mirror image.
@@ -61,16 +63,40 @@ GRASP_MODES = ("side", "top")
 # centre, stand-off before pushing in, palm length behind the fingers, finger edge above the
 # table, finger edge below the object's top, clearance ahead of the fingertips (metres).
 SIDE_TURNS_DEG = (0, -20, 20, -40, 40)
-SIDE_PAST_CENTRE_M = 0.015
+# Level first; the fingers slant down only when no level approach is clear and reachable (deg).
+SIDE_PITCHES_DEG = (0, 10, 20, 35)
+SIDE_PAST_CENTRE_M = 0.030
 SIDE_STANDOFF_M = 0.03
 SIDE_PALM_M = 0.03
 SIDE_TABLE_CLEARANCE_M = 0.008
 SIDE_TOP_MARGIN_M = 0.005
 SIDE_CLEARANCE_M = 0.004
+# Round envelopes between consecutive joint origins, elbow to wrist, and of the hand between the
+# wrist and the finger roots, covering 97 to 99 % of the depth points seen on the right arm on 2026-12-24
+# (the vendor's meshes are up to 15 mm slimmer); half the hand's height with the fingers level (metres).
+ARM_LINKS_M = ((3, 4, 0.060), (4, 5, 0.060), (5, 6, 0.048))
+HAND_RADIUS_M = 0.044
+PALM_HALF_M = 0.035
+# Kept between these envelopes and everything seen in the photograph.
+ARM_CLEARANCE_M = 0.010
 
 
 class TransferRejected(ValueError):
     """Rejected during planning; nothing has moved."""
+
+
+class ArmBlocked(ValueError):
+    """The arm would hit something standing ``height_m`` above the table."""
+    def __init__(self, height_m):
+        super().__init__(height_m)
+        self.height_m = height_m
+
+
+def blocked_message(blocked):
+    """What the tallest of the ``(height, what, where)`` obstacles is and how to get past it."""
+    height, what, where = max(blocked)
+    thing = f"something {height * 1000:.0f} mm high" if height > 0.012 else "the table"
+    return f"{what} would hit {thing}{where}; move it away or choose another spot"
 
 
 def joints_from_text(text, names):
@@ -125,13 +151,45 @@ def check_clear_joint_move(chain, start, end, scene, *, min_height_m=0.03, sampl
     The controller interpolates joint angles, so the tool can dip between two
     raised poses; this samples the interpolation and rejects a dip.
     """
-    start, end = np.asarray(start, dtype=float), np.asarray(end, dtype=float)
-    for fraction in np.linspace(0.0, 1.0, samples + 1)[1:-1]:
-        tip = chain.fk(start + fraction * (end - start))[:3, 3]
+    for q in joint_samples(start, end, samples)[:-1]:
+        tip = chain.fk(q)[:3, 3]
         height = float((tip - scene["table_point"]) @ scene["table_normal"])
         if height < min_height_m:
             raise IKError(f"the joint move from the ready pose would bring the fingertips "
                           f"{height * 1000:.0f} mm from the table")
+
+
+def arm_cylinders(chain, q, finger_length_m, finger_radius_m=None):
+    """Forearm, wrist and hand at ``q`` as ``(start, end, radius)``; the fingers too when given a radius."""
+    tip, _, origins = chain.frames(q)
+    root = tip[:3, 3] + tip[:3, 2] * finger_length_m
+    cylinders = [(origins[a], origins[b], radius) for a, b, radius in ARM_LINKS_M]
+    cylinders.append((root, origins[ARM_LINKS_M[-1][1]], HAND_RADIUS_M))
+    if finger_radius_m is not None:
+        cylinders.append((tip[:3, 3], root, finger_radius_m))
+    return cylinders
+
+
+def check_arm_clear(chain, path, around, finger_length_m, *, finger_radius_m=None, held=None):
+    """Raise ``ArmBlocked`` if the arm would touch the ``surroundings`` anywhere along ``path``.
+
+    ``held`` is the grasped object as ``(bottom, top, radius)`` in the tool frame.
+    """
+    points, heights = around
+    for q in path:
+        cylinders = arm_cylinders(chain, q, finger_length_m, finger_radius_m)
+        if held is not None:
+            pose = chain.fk(q)
+            cylinders.append((*(pose[:3, :3] @ end + pose[:3, 3] for end in held[:2]), held[2]))
+        hit = in_cylinders(points, cylinders, ARM_CLEARANCE_M)
+        if hit.sum() > 1:
+            raise ArmBlocked(float(heights[hit].max()))
+
+
+def joint_samples(start, end, samples=20):
+    """The poses the controller passes through between two joint vectors."""
+    start, end = np.asarray(start, dtype=float), np.asarray(end, dtype=float)
+    return [start + fraction * (end - start) for fraction in np.linspace(0.0, 1.0, samples + 1)[1:]]
 
 
 def measure(observation, selected, displacement_mm):
@@ -159,7 +217,7 @@ def measure(observation, selected, displacement_mm):
         place_centre = scene["centre"] + (right * displacement_mm[0] + down * displacement_mm[1]) / 1000
     radius = max(scene["width_m"], scene["length_m"]) / 2 + 0.015
     try:
-        check_place_area(scene, k, camera, (width_px, height_px), place_centre, radius)
+        check_place_area(scene, depth, k, camera, place_centre, radius)
     except SceneError as exc:
         raise TransferRejected(str(exc)) from None
     return scene, pick_pixel, place_pixel, place_centre
@@ -208,24 +266,24 @@ def solve_first(chain, pose, limits, seeds, ready_q):
 
 def plan(observation, config, chain, limits, current_q, ready_q, curve: GripperCurve, *,
          selected, displacement_mm=None, rotation_deg=0.0, side="right", fingers_m=DEFAULT_FINGER_M,
-         finger_length_m=DEFAULT_FINGER_LENGTH_M, grip_shift=0.0):
-    """``grip_shift``: how far the middle between the fingers moves along tool y per metre of opening."""
+         finger_length_m=DEFAULT_FINGER_LENGTH_M):
     mode = config["grasp_mode"]
     if mode not in GRASP_MODES:
         raise TransferRejected(f"grasp_mode must be one of {', '.join(GRASP_MODES)}")
     scene, pick_pixel, place_pixel, place_centre = measure(observation, selected, displacement_mm)
     turn = -math.radians(rotation_deg)  # Positive request = clockwise from above.
     planner = plan_side if mode == "side" else plan_top
+    widest_hand = curve.max_width / 2000 + fingers_m[0]
+    around = surroundings(scene, arm_cylinders(chain, current_q, finger_length_m, widest_hand))
     planned = planner(scene, place_centre, config, chain, limits, current_q, ready_q, curve,
-                      turn=turn, side=side, fingers_m=fingers_m, finger_length_m=finger_length_m,
-                      grip_shift=grip_shift)
+                      turn=turn, side=side, fingers_m=fingers_m, finger_length_m=finger_length_m, around=around)
     planned.update({"grasp_mode": mode, "scene": scene, "pick_pixel": pick_pixel, "place_pixel": place_pixel,
                     "object_length_mm": scene["length_m"] * 1000, "object_height_mm": scene["height_m"] * 1000})
     return planned
 
 
 def plan_top(scene, place_centre, config, chain, limits, current_q, ready_q, curve, *,
-             turn, side, fingers_m, finger_length_m, grip_shift):
+             turn, side, fingers_m, finger_length_m, around):
     width_mm = scene["width_m"] * 1000
     height_m = scene["height_m"]
     open_width, close_width = widths(config, curve, width_mm)
@@ -245,11 +303,8 @@ def plan_top(scene, place_centre, config, chain, limits, current_q, ready_q, cur
             rotated = turned(scene["closing_axis"], np.array([0.0, 0.0, 1.0]), math.radians(degrees))
             axes += [rotated, -rotated]
     # Fingers descend open at the pick; at the placement they arrive closed and open there.
-    # The object sits where the fingers meet it; while open, their middle is off to one side.
-    chain = chain.shifted(grip_shift * close_width / 1000)
-    widest = (open_width + 2 * abs(grip_shift) * (open_width - close_width)) / 1000
-    pick_opening = (open_width / 1000, widest)
-    place_opening = (close_width / 1000, widest)
+    pick_opening = (open_width / 1000, open_width / 1000)
+    place_opening = (close_width / 1000, open_width / 1000)
     place_tip = grasp_above + config["place_release_height_mm"] / 1000
     segment = segment_builder(config)
     failures, blocked = [], []
@@ -261,7 +316,7 @@ def plan_top(scene, place_centre, config, chain, limits, current_q, ready_q, cur
                 ("at the placement", place_centre, place_axis, place_opening, place_tip)):
             _, height = finger_obstacles(scene, centre, closing, opening, tip, fingers_m)
             if height is not None:
-                obstacle = (height, where)
+                obstacle = (height, "The open fingers", " " + where)
                 break
         if obstacle is not None:
             blocked.append(obstacle)
@@ -282,8 +337,13 @@ def plan_top(scene, place_centre, config, chain, limits, current_q, ready_q, cur
             place_above = transit[-1]
             place_descend = straight_path(chain, place_above, poses["place_above"], poses["place"], limits)
             check_clear_joint_move(chain, place_above, ready_q, scene)
+            check_arm_clear(chain, joint_samples(ready_q, above) + descend + transit + place_descend
+                            + joint_samples(place_above, ready_q), around, finger_length_m)
         except IKError as exc:
             failures.append(str(exc))
+            continue
+        except ArmBlocked as exc:
+            blocked.append((exc.height_m, "The wrist or forearm", ""))
             continue
         lift = list(reversed(descend[:-1])) + [above]
         place_lift = list(reversed(place_descend[:-1])) + [place_above]
@@ -307,9 +367,7 @@ def plan_top(scene, place_centre, config, chain, limits, current_q, ready_q, cur
             "closing_axis": axis.tolist(), "place_closing_axis": place_axis.tolist(),
         }
     if not failures:
-        height, where = max(blocked)
-        raise TransferRejected(f"The open fingers would hit something {height * 1000:.0f} mm high {where}; "
-                               "move it away or choose another spot")
+        raise TransferRejected(blocked_message(blocked))
     reason = "The arm cannot reach the object or placement with a vertical grasp: " + failures[0]
     if blocked:
         reason += " (other gripper directions would hit a neighbouring object)"
@@ -336,13 +394,14 @@ def side_directions(scene, shoulder):
 
 
 def plan_side(scene, place_centre, config, chain, limits, current_q, ready_q, curve, *,
-              turn, side, fingers_m, finger_length_m, grip_shift):
-    """Fingers level and pointing away from the robot, closing horizontally at half the object height.
+              turn, side, fingers_m, finger_length_m, around):
+    """Fingers pointing away from the robot, closing horizontally at half the object height.
 
     Sequence: above the stand-off point in front of the object (joint space),
-    straight down to grasp height, straight forward until the fingertips are
-    just past the object's centre, close, straight up; across at the approach
+    straight down, straight forward along the fingers until the tips are just
+    past the object's centre, close, straight up; across at the approach
     height, straight down onto the placement, open, straight back out, up.
+    The fingers are level if any such approach is clear and within reach.
     """
     normal = scene["table_normal"]
     thickness, finger_width = fingers_m
@@ -371,9 +430,12 @@ def plan_side(scene, place_centre, config, chain, limits, current_q, ready_q, cu
     segment = segment_builder(config)
     failures, blocked, unfit = [], [], []
     best = None
-    for grip, _, direction, closing, along, across in candidates:
-        if best is not None and grip != best[0]:
+    object_radius = float(np.max(np.linalg.norm(footprint, axis=1)))
+    options = [(math.radians(pitch), *candidate) for pitch in SIDE_PITCHES_DEG for candidate in candidates]
+    for pitch, grip, _, direction, closing, along, across in options:
+        if best is not None and (pitch, grip) != best[0]:
             break
+        level, slope = math.cos(pitch), math.tan(pitch)
         width_mm = float(np.ptp(across)) * 1000
         try:
             open_width, close_width = widths(config, curve, width_mm)
@@ -382,36 +444,36 @@ def plan_side(scene, place_centre, config, chain, limits, current_q, ready_q, cu
             continue
         half_depth = float(np.ptp(along)) / 2
         # Fingertips just past the centre line, short of the far face, and the near face short of the palm.
-        insert = min(SIDE_PAST_CENTRE_M, half_depth - 0.005, finger_length_m - half_depth - 0.005)
+        insert = min(SIDE_PAST_CENTRE_M, half_depth - 0.005,
+                     finger_length_m * level - PALM_HALF_M * math.sin(pitch) - half_depth - 0.005)
         if insert < 0:
             unfit.append(f"the object is {half_depth * 2000:.0f} mm deep along the fingers, which are "
                          f"{finger_length_m * 1000:.0f} mm long")
             continue
         middle = (scene["centre"] + direction * (along.min() + along.max()) / 2
                   + closing * (across.min() + across.max()) / 2)
-        standoff = insert + half_depth + SIDE_STANDOFF_M
+        standoff = (insert + half_depth + SIDE_STANDOFF_M) / level
         place_direction = turned(direction, normal, turn)
         place_closing = np.cross(normal, place_direction)
         pick = middle + normal * grasp_height + direction * insert
         place = place_centre + normal * (grasp_height + release) + place_direction * insert
         half_span = open_width / 2000 + thickness
-        # The object sits where the fingers meet it; while open, their middle is this far to one side.
-        aside = grip_shift * (open_width - close_width) / 1000
-        arm = chain.shifted(grip_shift * close_width / 1000)
-        sweep = (-(standoff + finger_length_m + SIDE_PALM_M), SIDE_CLEARANCE_M)
-        positions = {"front_above": pick - direction * standoff + up, "front": pick - direction * standoff,
-                     "pick": pick, "pick_above": pick + up, "place_above": place + up, "place": place,
-                     "place_back": place - place_direction * standoff,
-                     "place_back_above": place - place_direction * standoff + up}
+        sweep = (-(standoff + finger_length_m + SIDE_PALM_M) * level, SIDE_CLEARANCE_M)
+        forward = direction * level - normal * math.sin(pitch)
+        place_forward = place_direction * level - normal * math.sin(pitch)
+        front, place_back = pick - forward * standoff, place - place_forward * standoff
+        positions = {"front_above": front + up, "front": front, "pick": pick, "pick_above": pick + up,
+                     "place_above": place + up, "place": place, "place_back": place_back,
+                     "place_back_above": place_back + up}
         for roll in (closing, -closing):
             obstacle = None
-            for where, tip, forward, floor in (
-                    ("in front of the object", pick + roll * aside, direction, grasp_height),
-                    ("at the placement", place + turned(roll, normal, turn) * aside, place_direction,
-                     grasp_height + release)):
-                _, height = swept_obstacles(scene, tip, forward, sweep, half_span, floor - finger_width / 2)
+            for where, tip, heading, floor in (
+                    ("in front of the object", pick, direction, grasp_height),
+                    ("at the placement", place, place_direction, grasp_height + release)):
+                _, height = swept_obstacles(scene, tip, heading, sweep, half_span,
+                                            floor - finger_width / 2 / level, rise=slope)
                 if height is not None:
-                    obstacle = (height, where)
+                    obstacle = (height, "The open fingers", " " + where)
                     break
             if obstacle is not None:
                 blocked.append(obstacle)
@@ -420,25 +482,35 @@ def plan_side(scene, place_centre, config, chain, limits, current_q, ready_q, cu
             for name, position in positions.items():
                 pose = np.eye(4)
                 at_place = name.startswith("place")
-                pose[:3, :3] = side_rotation(place_direction if at_place else direction,
+                pose[:3, :3] = side_rotation(place_forward if at_place else forward,
                                              turned(roll, normal, turn) if at_place else roll)
                 pose[:3, 3] = position
                 poses[name] = pose
             try:
-                above = solve_first(arm, poses["front_above"], limits,
+                above = solve_first(chain, poses["front_above"], limits,
                                     grasp_seeds(side, ready_q, SIDE_GRASP_SEEDS_DEG), ready_q)
-                check_clear_joint_move(arm, ready_q, above, scene)
-                down = straight_path(arm, above, poses["front_above"], poses["front"], limits)
-                push = straight_path(arm, down[-1], poses["front"], poses["pick"], limits)
-                lift = straight_path(arm, push[-1], poses["pick"], poses["pick_above"], limits)
-                transit = straight_path(arm, lift[-1], poses["pick_above"], poses["place_above"], limits,
+                check_clear_joint_move(chain, ready_q, above, scene)
+                down = straight_path(chain, above, poses["front_above"], poses["front"], limits)
+                push = straight_path(chain, down[-1], poses["front"], poses["pick"], limits)
+                lift = straight_path(chain, push[-1], poses["pick"], poses["pick_above"], limits)
+                transit = straight_path(chain, lift[-1], poses["pick_above"], poses["place_above"], limits,
                                         step_m=0.02)
-                place_down = straight_path(arm, transit[-1], poses["place_above"], poses["place"], limits)
-                back = straight_path(arm, place_down[-1], poses["place"], poses["place_back"], limits)
-                back_up = straight_path(arm, back[-1], poses["place_back"], poses["place_back_above"], limits)
-                check_clear_joint_move(arm, back_up[-1], ready_q, scene)
+                place_down = straight_path(chain, transit[-1], poses["place_above"], poses["place"], limits)
+                back = straight_path(chain, place_down[-1], poses["place"], poses["place_back"], limits)
+                back_up = straight_path(chain, back[-1], poses["place_back"], poses["place_back_above"], limits)
+                check_clear_joint_move(chain, back_up[-1], ready_q, scene)
+                bottom = scene["centre"] - normal * float((scene["centre"] - scene["table_point"]) @ normal)
+                inverse = poses["pick"][:3, :3].T
+                held = (inverse @ (bottom - pick), inverse @ (bottom + normal * height_m - pick), object_radius)
+                check_arm_clear(chain, down + push + lift + place_down + back + back_up, around, finger_length_m)
+                check_arm_clear(chain, transit, around, finger_length_m, held=held)
+                check_arm_clear(chain, joint_samples(ready_q, above) + joint_samples(back_up[-1], ready_q), around,
+                                finger_length_m, finger_radius_m=half_span)
             except IKError as exc:
                 failures.append(str(exc))
+                continue
+            except ArmBlocked as exc:
+                blocked.append((exc.height_m, "The wrist or forearm", ""))
                 continue
             segments = {
                 "to_ready": segment(current_q, [ready_q]),
@@ -454,26 +526,25 @@ def plan_side(scene, place_centre, config, chain, limits, current_q, ready_q, cu
             duration = sum(item["times"][-1] for item in segments.values())
             if best is not None and duration >= best[1]:
                 continue
-            best = grip, duration, {
+            best = (pitch, grip), duration, {
                 "segments": segments, "pick_mm": (pick * 1000).tolist(), "place_mm": (place * 1000).tolist(),
                 "object_width_mm": width_mm,
                 "open_position": curve.position(open_width), "close_position": curve.position(close_width),
                 "search_positions": search_positions(curve, close_width),
                 "open_width_mm": open_width, "close_width_mm": close_width,
                 "closing_axis": closing.tolist(), "place_closing_axis": place_closing.tolist(),
-                "approach_axis": direction.tolist(), "grasp_height_mm": grasp_height * 1000,
+                "approach_axis": forward.tolist(), "approach_pitch_deg": math.degrees(pitch),
+                "grasp_height_mm": grasp_height * 1000,
             }
     if best is not None:
         return best[2]
     if not failures and not blocked:
         raise TransferRejected("No side grasp fits the selected object: " + unfit[0])
     if not failures:
-        height, where = max(blocked)
-        raise TransferRejected(f"The open fingers would hit something {height * 1000:.0f} mm high {where}; "
-                               "move it away or choose another spot")
-    reason = "The arm cannot reach the object or placement with a level side grasp: " + failures[0]
+        raise TransferRejected(blocked_message(blocked))
+    reason = "The arm cannot reach the object or placement with a side grasp: " + failures[0]
     if blocked:
-        reason += " (other approach directions would hit a neighbouring object)"
+        reason += f" (in other directions: {blocked_message(blocked)})"
     raise TransferRejected(reason)
 
 

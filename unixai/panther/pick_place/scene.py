@@ -226,6 +226,9 @@ ROUND_MISFIT_RATIO = 2.4
 # A glint on a clear bottle on 2026-12-23: 15 mm across, 115 mm above the table and
 # 8 to 16 mm in front of the bottle.
 GLINT_SIZE_M, GLINT_FLOAT_M, GLINT_GAP_M = 0.035, 0.050, 0.030
+# A line of sight that ends this far below the table passed where there is no table:
+# beyond an edge, or in a hole. Table points themselves stay within a centimetre.
+NO_TABLE_M = 0.030
 
 
 def behind_round(offsets, heights, eye, eye_height, centre, radius, top):
@@ -386,15 +389,16 @@ def finger_obstacles(scene, centre, closing_axis, opening_m, tip_height_m, finge
     return int(path.sum()), float(np.quantile(scene["heights"][tall], 0.9))
 
 
-def swept_obstacles(scene, tip, forward, along_m, half_width_m, floor_m, *, clearance_m=0.004, min_points=10):
-    """Visible points, other than the object, inside the box a level hand sweeps.
+def swept_obstacles(scene, tip, forward, along_m, half_width_m, floor_m, *, rise=0.0, clearance_m=0.004,
+                    min_points=10):
+    """Visible points, other than the object, inside the box a side grasp's hand sweeps.
 
     Measured from the fingertip point ``tip`` on the table plane: along the
     horizontal ``forward`` from ``along_m[0]`` to ``along_m[1]`` (the stand-off
     plus finger and palm length behind the tip), within ``half_width_m`` of the
     centre line across it, grown by ``clearance_m``. Anything there standing
-    higher than ``floor_m`` above the table (the fingers' lower edge) is in the
-    way. Returns (visible points in the box, obstacle height in metres or
+    higher than ``floor_m`` above the table (the fingers' lower edge, climbing
+    ``rise`` per metre behind the tip when the hand points down) is in the way. Returns (visible points in the box, obstacle height in metres or
     ``None`` when clear).
     """
     normal = scene["table_normal"]
@@ -407,10 +411,53 @@ def swept_obstacles(scene, tip, forward, along_m, half_width_m, floor_m, *, clea
     inside = ((along > along_m[0] - clearance_m) & (along < along_m[1] + clearance_m)
               & (across < half_width_m + clearance_m))
     inside[scene["object_mask"]] = False
-    tall = inside & (scene["heights"] > floor_m - clearance_m)
+    tall = inside & (scene["heights"] > floor_m + rise * np.maximum(0.0, -along) - clearance_m)
     if tall.sum() < min_points:
         return int(inside.sum()), None
     return int(inside.sum()), float(np.quantile(scene["heights"][tall], 0.9))
+
+
+def in_cylinders(points, cylinders, margin_m=0.0):
+    """Which points lie inside any of the flat-ended cylinders ``(start, end, radius)``, grown by ``margin_m``."""
+    inside = np.zeros(len(points), dtype=bool)
+    for start, end, radius in cylinders:
+        axis = end - start
+        length = float(np.linalg.norm(axis))
+        offsets = points - start
+        along = offsets @ (axis / length)
+        near = (along > -margin_m) & (along < length + margin_m)
+        near[near] = (np.sum(offsets[near] ** 2, axis=1) - along[near] ** 2) < (radius + margin_m) ** 2
+        inside |= near
+    return inside
+
+
+def surroundings(scene, own_arm, *, cell_m=0.008, reach_m=1.2, own_margin_m=0.03, min_points=3):
+    """The table and everything on it, thinned to one point per small cube, for ``in_cylinders``.
+
+    Leaves out the selected object with its whole footprint (its foot is not
+    always part of the selection), the arm as it stood in the photograph
+    (``own_arm`` cylinders) and stray depth points alone in their cube.
+    """
+    basis = plane_basis(scene["table_normal"])
+    offsets = scene["points"] - scene["centre"]
+    keep = (scene["heights"] > -cell_m) & (np.sum(offsets ** 2, axis=1) < reach_m ** 2)
+    footprint = np.floor((scene["outline"] - scene["centre"]) @ basis / cell_m).astype(np.int64)
+    cells = np.floor(offsets @ basis / cell_m).astype(np.int64)
+    side = int(np.abs(footprint).max()) + 2
+    taken = np.zeros((2 * side + 1, 2 * side + 1), dtype=bool)
+    for i in (-1, 0, 1):
+        for j in (-1, 0, 1):
+            taken[footprint[:, 0] + i + side, footprint[:, 1] + j + side] = True
+    near = np.all(np.abs(cells) <= side, axis=1)
+    keep[near] &= ~taken[cells[near, 0] + side, cells[near, 1] + side]
+    keep[scene["object_mask"]] = False
+    points, heights = scene["points"][keep], scene["heights"][keep]
+    _, first, count = np.unique(np.floor(points / cell_m).astype(np.int64), axis=0, return_index=True,
+                                return_counts=True)
+    first = first[count >= min_points]
+    points, heights = points[first], heights[first]
+    away = ~in_cylinders(points, own_arm, own_margin_m)
+    return points[away], heights[away]
 
 
 def table_point(k, camera, pixel_xy, table, normal):
@@ -436,9 +483,40 @@ def image_directions(camera, normal):
     return right, down / np.linalg.norm(down)
 
 
-def check_place_area(scene, k, camera, image_size, centre, radius_m, *, clearance_m=0.015):
-    """Reject a placement whose footprint is outside the photo or not clear table."""
-    width, height = image_size
+def missing_table(scene, depth, k, camera, centre, radius_m):
+    """Shares of the footprint around ``centre`` where the photo shows no table, and shows nothing.
+
+    Taken per pixel whose line of sight meets the table plane inside the footprint.
+    Pixels on a round object being moved are left out: a clear bottle shows the
+    floor or nothing where the table behind it is.
+    """
+    rows, columns = (axis.ravel() for axis in np.mgrid[0:depth.shape[0]:SAMPLE_STEP, 0:depth.shape[1]:SAMPLE_STEP])
+    normal, eye = scene["table_normal"], camera[:3, 3]
+    directions = deproject(k, columns, rows, np.ones(len(rows))) @ camera[:3, :3].T
+    slope = directions @ normal
+    eye_height = float((eye - scene["table_point"]) @ normal)
+    down = slope < -1e-6
+    reach = np.full(len(rows), np.inf)
+    reach[down] = -eye_height / slope[down]
+    basis = plane_basis(normal)
+    footprint = down.copy()
+    meets = (eye + reach[down, None] * directions[down] - centre) @ basis
+    footprint[down] = np.linalg.norm(meets, axis=1) < radius_m
+    if scene["round"]:
+        plane = eye + np.where(down, reach, 0.0)[:, None] * directions - scene["centre"]
+        footprint &= ~behind_round(plane @ basis, np.zeros(len(rows)), (eye - scene["centre"]) @ basis, eye_height,
+                                   np.zeros(2), scene["width_m"] / 2, scene["height_m"])
+    if not footprint.any():
+        return 0.0, 0.0
+    values = depth[rows[footprint], columns[footprint]].astype(float) / 1000
+    read = values >= MIN_DEPTH_MM / 1000
+    below = read & (eye_height + values * slope[footprint] < -NO_TABLE_M)
+    return float(below.mean()), float(1 - read.mean())
+
+
+def check_place_area(scene, depth, k, camera, centre, radius_m, *, clearance_m=0.015):
+    """Reject a placement whose footprint is outside the photo, off the table or not clear."""
+    height, width = depth.shape
     projected = project(k, camera, centre)
     if projected is None or not (0 <= projected[0] < width and 0 <= projected[1] < height):
         raise SceneError("The placement point is outside the photograph; it cannot be checked")
@@ -452,3 +530,8 @@ def check_place_area(scene, k, camera, image_size, centre, radius_m, *, clearanc
     blocked = heights[inside] > clearance_m
     if blocked.mean() > 0.03:
         raise SceneError("The placement area is occupied; choose an empty spot on the table")
+    no_table, unread = missing_table(scene, depth, k, camera, centre, radius_m)
+    if no_table > 0.03:
+        raise SceneError("The placement is too close to the edge of the table; choose a spot further in")
+    if unread > 0.25:
+        raise SceneError("Too little visible depth at the placement point to confirm it is clear")

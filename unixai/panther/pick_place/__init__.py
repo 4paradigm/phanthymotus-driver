@@ -120,13 +120,16 @@ class PickPlacePlugin:
         self._joint_zero = [math.radians(float(v)) for v in driver_config.get("joint_zero_deg", [0.0] * 8)]
         if len(self._joint_zero) != 8 or not all(abs(value) <= math.radians(10) for value in self._joint_zero):
             raise ValueError("vision_pick_and_drop joint_zero_deg needs 8 angles within 10 degrees")
+        self._arm_mount = ([float(v) for v in driver_config.get("arm_mount_xyz_m", [0.0] * 3)],
+                           [math.radians(float(v)) for v in driver_config.get("arm_mount_rpy_deg", [0.0] * 3)])
+        if ([len(part) for part in self._arm_mount] != [3, 3]
+                or not all(abs(v) <= 0.05 for v in self._arm_mount[0])
+                or not all(abs(v) <= math.radians(5) for v in self._arm_mount[1])):
+            raise ValueError("vision_pick_and_drop arm_mount needs 3 offsets within 50 mm and 3 angles within 5 degrees")
         self._curve = GripperCurve(driver_config.get("gripper_curve"))
         self._fingers_m = (float(driver_config.get("finger_thickness_mm", 15)) / 1000,
                            float(driver_config.get("finger_width_mm", 30)) / 1000)
         self._finger_length_m = float(driver_config.get("finger_length_mm", 40)) / 1000
-        self._grip_shift = float(driver_config.get("grip_shift_ratio", 0.0))
-        if not abs(self._grip_shift) <= 0.5:
-            raise ValueError("vision_pick_and_drop.grip_shift_ratio must be within -0.5 to 0.5")
         if not all(0 < value <= 0.1 for value in (*self._fingers_m, self._finger_length_m)):
             raise ValueError("vision_pick_and_drop finger size must be between 0 and 100 mm")
         topics = device.topics
@@ -417,7 +420,7 @@ class PickPlacePlugin:
         cached_digest, chain = self._chain_cache
         if cached_digest != digest:
             chain = Chain(urdf, self._base_link, self._tip_link, self._joints, self._tool_offset,
-                          self._joint_zero)
+                          self._joint_zero, self._arm_mount)
             self._chain_cache = (digest, chain)
         return chain
 
@@ -446,7 +449,7 @@ class PickPlacePlugin:
             planned = plan(observation, config, chain, limits, self._arm_vector(), ready, self._curve,
                            selected=active["positions"], displacement_mm=active.get("displacement_mm"),
                            rotation_deg=active["rotation_deg"], side=self._side, fingers_m=self._fingers_m,
-                           finger_length_m=self._finger_length_m, grip_shift=self._grip_shift)
+                           finger_length_m=self._finger_length_m)
             claim = self.device.claim_arm(self._side, self.PREFIX)
             # Planning and the controller switch take time: the plan is in the photograph's body
             # frame, so check again that the base and lift have not moved since.

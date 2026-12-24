@@ -26,12 +26,14 @@ from pick_place import PickPlacePlugin  # noqa: E402
 from pick_place.gripper import CLOSED_POSITION, GripperCurve, feedback_position, touching  # noqa: E402
 from pick_place.geometry import decode_depth  # noqa: E402
 from pick_place.inputs import MIN_DEPTH_FRAMES, ObservationInputs, ObservationTimeout, _forward, fuse_depth, resolve_topics  # noqa: E402
-from pick_place.kinematics import (Chain, IKError, side_rotation, straight_path, timed,  # noqa: E402
+from pick_place.kinematics import (Chain, IKError, rpy_matrix, side_rotation, straight_path, timed,  # noqa: E402
                                    top_down_rotation)
 from pick_place.scene import (SceneError, check_place_area, estimate_object, finger_obstacles,  # noqa: E402
-                              image_directions, swept_obstacles, table_point)
-from pick_place.transfer import (SIDE_GRASP_SEEDS_DEG, BodyStateUnavailable, TransferRejected,  # noqa: E402
-                                 check_clear_joint_move, check_unchanged, plan, require_body_state)
+                              image_directions, in_cylinders, surroundings, swept_obstacles, table_point)
+from pick_place.transfer import (ARM_CLEARANCE_M, SIDE_GRASP_SEEDS_DEG,  # noqa: E402
+                                 ArmBlocked, BodyStateUnavailable, TransferRejected, arm_cylinders,
+                                 check_arm_clear, check_clear_joint_move, check_unchanged, plan,
+                                 require_body_state)
 
 URDF = (ROOT / "resource" / "panther.urdf").read_text()
 LIMITS = parse_joint_limits(URDF)
@@ -68,14 +70,17 @@ def camera_pose(position=(0.10, -0.03, 0.25), pitch_deg=62.0):
     return pose
 
 
-def render(camera, boxes=(BOX,), table_z=TABLE_Z):
-    """Axial depth (mm) of a level table with standing boxes."""
+def render(camera, boxes=(BOX,), table_z=TABLE_Z, *, edge_y=None, floor_z=-1.17):
+    """Axial depth (mm) of a level table with standing boxes; it ends at ``edge_y`` on the right."""
     u, v = np.meshgrid(np.arange(WIDTH), np.arange(HEIGHT))
     rays = np.stack(((u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones_like(u, float)), -1)
     directions = rays @ camera[:3, :3].T
     origin = camera[:3, 3]
     t = (table_z - origin[2]) / directions[..., 2]
     t[t <= 0] = np.inf
+    if edge_y is not None:
+        beside = origin[1] + t * directions[..., 1] < edge_y
+        t = np.where(beside, (floor_z - origin[2]) / directions[..., 2], t)
     for box in boxes:
         cx, cy = box["centre"]
         if "radius" in box:  # an upright cylinder
@@ -312,6 +317,17 @@ class JointZeroTests(unittest.TestCase):
         solved = corrected.solve(target, q, LIMITS)
         np.testing.assert_allclose(corrected.fk(solved)[:3, 3], target[:3, 3], atol=0.001)
 
+    def test_mounted_arm_moves_and_solves_as_a_whole(self):
+        mount = ([-0.014, -0.007, 0.002], np.radians([0.4, 1.0, 0.0]))
+        mounted = Chain(URDF, "body_link", "right_connector", RIGHT_ARM_JOINTS, TOOL, mount=mount)
+        q = np.asarray(side_ready(), dtype=float)
+        moved = np.eye(4)
+        moved[:3, :3], moved[:3, 3] = rpy_matrix(*mount[1]), mount[0]
+        np.testing.assert_allclose(mounted.fk(q), moved @ chain().fk(q), atol=1e-12)
+        target = mounted.fk(q)
+        target[0, 3] += 0.02
+        np.testing.assert_allclose(mounted.fk(mounted.solve(target, q, LIMITS))[:3, 3], target[:3, 3], atol=0.001)
+
     def test_malformed_correction_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "joint_zero"):
             Chain(URDF, "body_link", "right_connector", RIGHT_ARM_JOINTS, TOOL, [0.0] * 7)
@@ -359,16 +375,35 @@ class SceneTests(unittest.TestCase):
         right, down = image_directions(self.camera, normal)
         np.testing.assert_allclose(right, [0, -1, 0], atol=0.02)
         np.testing.assert_allclose(down, [-1, 0, 0], atol=0.02)
-        check_place_area(scene, K, self.camera, (WIDTH, HEIGHT), np.array(target), 0.05)
+        check_place_area(scene, self.depth, K, self.camera, np.array(target), 0.05)
         # Moving 30 mm overlaps the box's own footprint; that is allowed.
-        check_place_area(scene, K, self.camera, (WIDTH, HEIGHT), scene["centre"] + right * 0.03, 0.05)
+        check_place_area(scene, self.depth, K, self.camera, scene["centre"] + right * 0.03, 0.05)
         other = {"centre": (0.40, -0.05), "size": (0.05, 0.05, 0.04), "yaw": 0.0}
-        busy = estimate_object(render(self.camera, (BOX, other)), K, self.camera, self.pixel)
+        depth = render(self.camera, (BOX, other))
+        busy = estimate_object(depth, K, self.camera, self.pixel)
         with self.assertRaises(SceneError):
-            check_place_area(busy, K, self.camera, (WIDTH, HEIGHT), np.array(target), 0.05)
+            check_place_area(busy, depth, K, self.camera, np.array(target), 0.05)
         with self.assertRaises(SceneError):
-            check_place_area(scene, K, self.camera, (WIDTH, HEIGHT), np.array([2.5, -0.2, TABLE_Z]), 0.05)
+            check_place_area(scene, self.depth, K, self.camera, np.array([2.5, -0.2, TABLE_Z]), 0.05)
 
+    def test_placement_over_the_table_edge_is_rejected(self):
+        # The desk ends at y = -0.30; past it the camera sees the floor.
+        depth = render(self.camera, edge_y=-0.30)
+        scene = estimate_object(depth, K, self.camera, self.pixel)
+        def place(y, image=depth):
+            check_place_area(scene, image, K, self.camera, np.array([0.55, y, TABLE_Z]), 0.05)
+        place(-0.24)
+        for y in (-0.27, -0.30, -0.33):  # a corner, half and most of it over the edge
+            with self.subTest(y=y), self.assertRaisesRegex(SceneError, "edge of the table"):
+                place(y)
+        # A floor that returns no depth, or lies past the depth limit, is no table either.
+        dark, deep = depth.copy(), depth.copy()
+        floor = depth > render(self.camera) + 50
+        dark[floor], deep[floor] = 0, 4000
+        with self.assertRaisesRegex(SceneError, "Too little visible depth"):
+            place(-0.30, dark)
+        with self.assertRaisesRegex(SceneError, "edge of the table"):
+            place(-0.30, deep)
 
     def test_finger_paths_find_a_neighbour_beside_the_object(self):
         # 40 mm box, fingers open to 55 mm: each finger sweeps 27.5..42.5 mm from the centre.
@@ -435,6 +470,9 @@ class SweptObstacleTests(unittest.TestCase):
 
 
 class SidePlanTests(unittest.TestCase):
+    # The robot's own fingers, as in config.yaml.
+    HAND = {"fingers_m": (0.028, 0.027), "finger_length_m": 0.098}
+
     def setUp(self):
         self.camera = camera_pose()
         self.observation = side_observation()
@@ -495,6 +533,72 @@ class SidePlanTests(unittest.TestCase):
         behind = dict(cup, centre=(0.70, -0.22))
         self.observation = side_observation((BOTTLE, behind))
         self.assertEqual(self.make()["grasp_mode"], "side")
+
+    def scene(self):
+        return estimate_object(decode_side_depth(self.observation), K, self.camera,
+                               [round((self.pick[0] + 1) * WIDTH / 2), round((self.pick[1] + 1) * HEIGHT / 2)])
+
+    def wrist_clearance(self, planned, box):
+        """Smallest gap between the arm at the grasp and a box's top, from the box geometry itself."""
+        x, y = np.meshgrid(np.linspace(-.5, .5, 41) * box["size"][0], np.linspace(-.5, .5, 41) * box["size"][1])
+        top = np.column_stack((x.ravel() + box["centre"][0], y.ravel() + box["centre"][1],
+                               np.full(x.size, SIDE_TABLE_Z + box["size"][2])))
+        arm = chain()
+        cylinders = arm_cylinders(arm, planned["segments"]["pick_descend"]["waypoints"][-1], self.HAND["finger_length_m"])
+        return next(gap / 1000 for gap in range(0, 200) if in_cylinders(top, cylinders, gap / 1000).any())
+
+    def test_box_under_the_wrist_changes_the_approach_and_not_just_the_fingers(self):
+        # Low enough to pass under level fingers, where the wrist hangs on the way in.
+        before = self.make(**self.HAND)
+        arm = chain()
+        wrist = arm.frames(before["segments"]["pick_descend"]["waypoints"][-1])[2][6]
+        box = {"centre": tuple(wrist[:2]), "size": (0.05, 0.05, 0.055), "yaw": 0.0}
+        self.assertLess(self.wrist_clearance(before, box), ARM_CLEARANCE_M)
+        self.observation = side_observation((BOTTLE, box))
+        planned = self.make(**self.HAND)
+        self.assertGreaterEqual(self.wrist_clearance(planned, box), ARM_CLEARANCE_M - 0.003)
+
+    def test_fingers_slant_down_when_no_level_approach_is_clear(self):
+        wall = {"centre": (0.44, -0.20), "size": (0.05, 0.50, 0.055), "yaw": 0.0}
+        self.observation = side_observation((BOTTLE, wall))
+        planned = self.make(**self.HAND)
+        self.assertGreater(planned["approach_pitch_deg"], 0)
+        approach = np.array(planned["approach_axis"])
+        self.assertAlmostEqual(math.degrees(math.asin(-approach[2])), planned["approach_pitch_deg"], delta=1.0)
+        grasp = chain().fk(planned["segments"]["pick_descend"]["waypoints"][-1])
+        np.testing.assert_allclose(grasp[:3, 2], -approach, atol=0.01)
+        np.testing.assert_allclose(grasp[:3, 3] * 1000, planned["pick_mm"], atol=1.0)
+        self.assertGreaterEqual(self.wrist_clearance(planned, wall), ARM_CLEARANCE_M - 0.003)
+
+    def test_arm_check_reports_the_obstacle_and_ignores_the_arm_in_the_photograph(self):
+        arm = chain()
+        q = self.make(**self.HAND)["segments"]["pick_descend"]["waypoints"][-1]
+        scene = self.scene()
+        around = surroundings(scene, [])
+        check_arm_clear(arm, [q], around, self.HAND["finger_length_m"])
+        wrist = arm.frames(q)[2][6]
+        blob = wrist + np.random.default_rng(0).uniform(-0.02, 0.02, (400, 3))
+        seen = dict(scene, points=np.vstack((scene["points"], blob)),
+                    heights=np.concatenate((scene["heights"], blob[:, 2] - SIDE_TABLE_Z)),
+                    object_mask=np.concatenate((scene["object_mask"], np.zeros(400, dtype=bool)))
+                    if scene["object_mask"].dtype == bool else scene["object_mask"])
+        with self.assertRaises(ArmBlocked) as raised:
+            check_arm_clear(arm, [q], surroundings(seen, []), self.HAND["finger_length_m"])
+        self.assertAlmostEqual(raised.exception.height_m, blob[:, 2].max() - SIDE_TABLE_Z, delta=0.01)
+        own = arm_cylinders(arm, q, self.HAND["finger_length_m"])
+        check_arm_clear(arm, [q], surroundings(seen, own), self.HAND["finger_length_m"])
+
+    def test_held_object_must_clear_what_it_is_carried_over(self):
+        arm, scene = chain(), self.scene()
+        planned = self.make(**self.HAND)
+        across = planned["segments"]["move_to_place"]["waypoints"]
+        around = surroundings(scene, [])
+        # A bottle hanging 0.16 m below the tool: its foot would sweep through the table.
+        check_arm_clear(arm, across, around, self.HAND["finger_length_m"])
+        turn = arm.fk(across[0])[:3, :3].T
+        with self.assertRaises(ArmBlocked):
+            check_arm_clear(arm, across, around, self.HAND["finger_length_m"],
+                            held=(turn @ [0, 0, -0.18], turn @ [0, 0, 0.05], 0.03))
 
     def test_bottle_depth_split_into_patches_is_not_its_own_obstacle(self):
         # A clear bottle: no depth between the label and the base.
@@ -559,15 +663,6 @@ class SidePlanTests(unittest.TestCase):
                                             [round((x + 1) * WIDTH / 2), round((y + 1) * HEIGHT / 2)])
                     self.assertFalse(scene["round"])
 
-    def test_uneven_fingers_meet_at_the_object(self):
-        # The tool point stays short of the object by as much as the fingers' middle is off at the grip.
-        tips = []
-        for shift in (0.0, 0.35):
-            planned = self.make(grip_shift=shift)
-            tips.append(chain().fk(planned["segments"]["pick_lift"]["waypoints"][-1]))
-        offset = tips[1][:3, :3].T @ (tips[1][:3, 3] - tips[0][:3, 3])
-        self.assertAlmostEqual(offset[1] * 1000, -0.35 * planned["close_width_mm"], delta=2)
-
     def test_quicker_way_up_wins_whichever_is_tried_first(self):
         # The fingers are alike, so either way up grips the same; one of them would turn the wrist half round.
         import pick_place.transfer as transfer
@@ -610,9 +705,9 @@ class SidePlanTests(unittest.TestCase):
     def test_long_box_is_gripped_across_its_narrow_side(self):
         # 70 x 40 mm box turned -5 deg, 50 mm fingers: several approaches fit; straight from the shoulder
         # would close across about 50 mm, so the hand turns to approach along its length instead.
-        box = {"centre": BOTTLE["centre"], "size": (0.070, 0.040, 0.120), "yaw": math.radians(-5)}
+        box = {"centre": BOTTLE["centre"], "size": (0.070, 0.040, 0.150), "yaw": math.radians(-5)}
         self.observation = side_observation((box,))
-        self.pick = normalized(self.camera, [*BOTTLE["centre"], SIDE_TABLE_Z + 0.12])
+        self.pick = normalized(self.camera, [*BOTTLE["centre"], SIDE_TABLE_Z + 0.15])
         self.place = normalized(self.camera, [0.62, -0.36, SIDE_TABLE_Z])
         planned = self.make(finger_length_m=0.05)
         self.assertAlmostEqual(planned["object_width_mm"], 40, delta=5)

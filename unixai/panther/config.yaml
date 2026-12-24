@@ -178,15 +178,20 @@ plugins:
     # head camera and both arms are mounted.
     base_link: body_link
     tip_link: right_connector
-    # Fingertips (midpoint between the two) in right_connector, fitted with
-    # joint_zero_deg from photographs of the hand on 2026-12-23. The vendor URDF
-    # stops at the lower finger pivot (about -0.089 m) and leaves out the pads.
-    # Every table clearance check depends on it (pick_place/README.md, "阈值依据").
-    tool_offset_m: [0.012, 0.0, -0.157]
-    # Added to the joint_ra0..ra7 readings before the URDF geometry. Fitted on
-    # 2026-12-23 from 14 photographs of the hand: without it the table comes out
-    # tilted by 2-4 degrees and the hand 9 mm off, with it 0.2 degrees and 5 mm.
-    joint_zero_deg: [5.5, 2.9, 1.4, 1.1, -3.9, -1.0, -0.1, -0.1]
+    # Fingertips (midpoint between the two, about 45 mm apart) in right_connector.
+    # The vendor URDF stops at the lower finger pivot (about -0.089 m) and leaves
+    # out the pads. Every table clearance check depends on it
+    # (pick_place/README.md, "阈值依据"). Fitted on 2026-12-24 together with
+    # joint_zero_deg and arm_mount from depth images of the hand in 18 poses over
+    # the desk and the palm logo in 64 frames of two transfers: 2 mm (at most 3)
+    # over the desk, against 6 mm (at most 10) with the 2026-12-23 values.
+    tool_offset_m: [-0.004, -0.007, -0.188]
+    # Added to the joint_ra0..ra7 readings before the URDF geometry.
+    joint_zero_deg: [5.65, 1.06, 1.14, 0.6, -7.91, -0.63, -0.12, 4.31]
+    # Where the arm really sits in body_link relative to the URDF, as the head
+    # camera sees it.
+    arm_mount_xyz_m: [-0.0138, -0.0068, 0.0018]
+    arm_mount_rpy_deg: [0.38, 0.99, -0.02]
     # Pose where the open gripper clears the base and the desk edge and stays
     # out of the camera's view of the desk, joint_ra0..ra7 in degrees (lift
     # 0.62 m, 2026-12-23). The vendor rest pose is outside the URDF limits and
@@ -199,18 +204,13 @@ plugins:
     # the right gripper on 2026-12-04 (97 mm open, 0.927 empty closed).
     gripper_curve: {offset_mm: 44.5, amplitude_mm: 53.8, phase_rad: 0.22, rate_rad: 2.51}
     # Finger cross-section for the check that the open fingers clear
-    # neighbouring objects: thickness along the closing direction, width
-    # across it. Measured on the robot (2026-12-17): 10 mm thick, 27 mm wide.
-    finger_thickness_mm: 10
+    # neighbouring objects: thickness along the closing direction including the
+    # linkage outside the 10 mm pad (depth images, 2026-12-24), width across it.
+    finger_thickness_mm: 28
     finger_width_mm: 27
-    # Fingertip to the gripper palm, the deepest a side grasp can push in.
-    # Measured a little over 70 mm on the robot (2026-12-17).
-    finger_length_mm: 70
-    # The fingers do not close evenly: with W mm between them their middle is
-    # W * this ratio along tool y (left when the arm reaches forward) from
-    # tool_offset_m. 17-28 mm on 58 mm bottles on 2026-12-23, only that width
-    # was measured; without it the right finger shoves the object aside.
-    grip_shift_ratio: 0.35
+    # Fingertip to the gripper palm, the deepest a side grasp can push in
+    # (depth images, 2026-12-24).
+    finger_length_mm: 98
     # side: fingers level, pushed in at half the object height (most of the
     # desk is reachable this way); top: vertical grasp from above (Panther's
     # shoulders are too close to the desk for most positions).

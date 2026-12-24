@@ -8,7 +8,6 @@ link both the head camera and the arms are mounted on.
 
 from __future__ import annotations
 
-import copy
 import math
 import xml.etree.ElementTree as ET
 
@@ -87,17 +86,15 @@ def top_down_rotation(closing_axis):
 
 
 def side_rotation(approach, closing_axis):
-    """Tool orientation for a level side grasp.
+    """Tool orientation for a side grasp.
 
-    Fingertips (tool -Z) point along the horizontal ``approach`` and the
-    fingers close (tool Y) along the horizontal ``closing_axis``.
+    Fingertips (tool -Z) point along ``approach``, level or slanting down, and
+    the fingers close (tool Y) along the horizontal ``closing_axis``.
     """
     z_axis = -np.asarray(approach, dtype=float)
-    z_axis = z_axis - np.array([0.0, 0.0, z_axis[2]])
-    length = np.linalg.norm(z_axis)
-    if length < 1e-9:
+    if np.linalg.norm(z_axis[:2]) < 1e-9:
         raise ValueError("approach must have a horizontal component")
-    z_axis /= length
+    z_axis /= np.linalg.norm(z_axis)
     y_axis = np.asarray(closing_axis, dtype=float)
     y_axis = y_axis - np.array([0.0, 0.0, y_axis[2]])
     y_axis = y_axis - z_axis * (y_axis @ z_axis)
@@ -113,9 +110,11 @@ class Chain:
 
     ``joint_zero`` (radians) is added to every joint reading before the URDF
     geometry is applied. Joint vectors and limits stay in robot readings.
+    ``mount`` (xyz in metres, rpy in radians) moves the whole chain in ``base``.
     """
 
-    def __init__(self, urdf: str, base: str, tip: str, joints, tool_offset=(0.0, 0.0, 0.0), joint_zero=None):
+    def __init__(self, urdf: str, base: str, tip: str, joints, tool_offset=(0.0, 0.0, 0.0), joint_zero=None,
+                 mount=None):
         root = ET.fromstring(urdf)
         by_child = {}
         for joint in root.findall("joint"):
@@ -133,6 +132,10 @@ class Chain:
         elements.reverse()
         self.base, self.tip = base, tip
         self.segments = []
+        if mount is not None:
+            moved = np.eye(4)
+            moved[:3, :3], moved[:3, 3] = rpy_matrix(*mount[1]), mount[0]
+            self.segments.append((moved, None, None))
         movable = []
         for joint in elements:
             kind = joint.get("type")
@@ -164,13 +167,6 @@ class Chain:
         self.joint_zero = np.zeros(len(self.joints)) if joint_zero is None else np.asarray(joint_zero, dtype=float)
         if self.joint_zero.shape != (len(self.joints),) or not np.isfinite(self.joint_zero).all():
             raise ValueError(f"joint_zero needs {len(self.joints)} finite values")
-
-    def shifted(self, across_m):
-        """The same chain with the tool point moved along the closing axis (tool y)."""
-        moved = copy.copy(self)
-        moved.tool = self.tool.copy()
-        moved.tool[1, 3] += across_m
-        return moved
 
     def frames(self, q):
         """Base-frame tip pose plus each movable joint's axis and origin."""
