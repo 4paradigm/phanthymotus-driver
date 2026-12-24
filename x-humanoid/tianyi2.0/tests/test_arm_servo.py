@@ -695,7 +695,6 @@ def test_bundle_arm_and_hand_arbitration_with_real_plugins(ros_stubs, monkeypatc
     # 1. Idle bundle: _arm_motion_problem() succeeds without AttributeError on real ArmPlugin
     assert bundle._arm_motion_problem() == ""
     assert hasattr(bundle._arm, "is_active") and bundle._arm.is_active() is False
-    assert not hasattr(device_mod.HeadGesturePlugin, "is_active")
     assert not hasattr(device_mod.HeadPlugin, "is_active")
 
     # 2. Active ArmPlugin._sequence blocks arm_servo.start

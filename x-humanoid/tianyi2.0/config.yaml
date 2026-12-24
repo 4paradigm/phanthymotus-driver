@@ -101,6 +101,18 @@ plugins:
     enabled: true
   head_gesture:
     enabled: true
+  head_servo:
+    enabled: true
+    expected_hz: 15
+    max_wy: 0.6
+    max_wz: 1.0
+    angular_acceleration: 3.0
+    pitch_min_deg: -18.0
+    pitch_max_deg: 22.0
+    yaw_min_deg: -85.0
+    yaw_max_deg: 85.0
+    max_lead_deg: 8.0
+    dry_run: true  # First deployment inspects commands before enabling real head motion.
   arm:
     enabled: true
   arm_gesture:
@@ -193,6 +205,18 @@ plugins:
       left: [[0.1308, 1.1695], [0.2291, 1.0758], [0.3381, 1.0242], [0.4310, 1.0]]
   laser_scan:
     enabled: true
+    # Slamtec /api/core/system/v1/laserscan returns points already expressed in the
+    # Slamtec chassis frame (base_link). Keep the declaration in config.yaml rather
+    # than hardcoding a verified source in LaserScanPlugin.
+    mount_to_base:
+      x: 0.0
+      y: 0.0
+      yaw: 0.0
+      source: chassis_sdk
+    self_filter_box:
+      front: 0.30
+      rear: 0.30
+      half_width: 0.28
   chassis_raw:
     enabled: true
   ext_mic:

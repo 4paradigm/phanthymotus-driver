@@ -92,6 +92,23 @@ class OutputTests(unittest.TestCase):
         first_new = events.index("new")
         self.assertNotIn("old", events[first_new:])
 
+    def test_unleased_channel_takes_no_arm_lock_and_names_its_stop_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            lock = Path(root)/"arm.lock"
+            for lock_path, kind in ((None, "joint"), (str(lock), "arm")):
+                channel = JointRepeatChannel(lock_path, kind)
+                channel.send(lambda: None, 0)
+                self.assertEqual(lock.exists(), lock_path is not None)
+                self.assertEqual(channel.thread_name, f"a3-{kind}-repeat")
+                # A writer that outlives the join timeout is reported, not hidden.
+                channel.thread = Mock(**{"is_alive.return_value": True})
+                with self.assertRaisesRegex(RuntimeError, f"^{kind}_write_thread_stop_unconfirmed$"):
+                    channel.stop()
+                channel.thread = None
+                channel.stop()
+                with self.assertRaisesRegex(ValueError, f"^invalid_{kind}_repeat_request$"):
+                    channel.send(lambda: None, -1)
+
 
 if __name__ == "__main__":
     unittest.main()

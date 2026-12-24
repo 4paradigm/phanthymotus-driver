@@ -212,3 +212,30 @@ This follow-up adds no Docker packages, mounts or card declarations.
 - Python sources parse, YAML parses, `git diff --check` passes.
 - Production image has not been rebuilt or deployed; Dockerfile includes the
   added message services and Nav2/TF runtime dependencies for the next build.
+
+## Head gestures and shared head arbitration — 2026-12-21
+
+- **Machine**: Beijing 3F UniX AI Panther Pro (`10.100.129.74`).
+- **Tested image**: `bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/unixai/panther:release.261218.49b9173` (commit `ef0c68f`), with `/work/config.yaml` temporarily set to `head_gesture.enabled: true` in the container. Demo video attached in PR #914: https://github.com/user-attachments/assets/0b9f5b27-c1fa-4171-b7e9-09e5b85bb35a
+- **Controller & URDF findings**:
+  - `ros2 param get /head_forward_position_controller joints` returned `['joint_head0', 'joint_head1']`.
+  - Physical `head look` verification confirmed `+yaw_deg` (`joint_head0`) turns left and `+pitch_deg` (`joint_head1`) nods downward, matching the driver's channel mapping.
+  - Live `/robot_description` reported `joint_head0` limits `[-19.94, 85.94] deg` (matching bundled `resource/panther.urdf` `[-0.349, 1.482] rad` = `[-20.0, 84.9] deg`), so symmetric yaw amplitudes `>= 20 deg` were correctly rejected by the URDF safety check (`joint_head0 target -20.00 deg is outside URDF limit [-19.94, 85.94] deg`).
+- **Observed on canvas**:
+  - `nod` (default `12 deg`): smooth nod without jitter; completion callback delivered.
+  - `shake` (`15 deg`): smooth left/right shake within limits; completed cleanly.
+  - `scan` (`15 deg`, `scan_hold_s=1.0 s`): `head_forward_position_controller` held its last setpoint steadily across each `1.0 s` pause with no drop/drift/rebound; returned to home and completed.
+  - `reset`: completed from both deflected poses and when already at `(0, 0) deg`.
+  - Mid-`scan` interruption via `head` `stop` (shared `_stop_head` path) stopped motion cleanly.
+  - Mid-`scan` preemption via `head look` cancelled the gesture and smoothly transitioned without competing publishers.
+  - Existing `head` card regression (`look`, `home`, `stop`) completed normally (`queued` -> completion) with no spurious `"previous head motion is still stopping"` errors.
+- **Final-revision hardware verification — 2026-12-22**:
+  - **Machine**: Beijing 3F UniX AI Panther Pro (`10.100.129.74`).
+  - **Tested image**: `bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/unixai/panther:release.261222.7fad4d0` (commit `f920c13`), running with shipped defaults (`plugins.head_gesture.enabled: true`, no container config patching).
+  - **Observed on canvas**:
+    - All three speed tiers (`low=0.3x/6 deg/s`, `medium=0.6x/12 deg/s`, `high=1.0x/20 deg/s`) executed smoothly and completed cleanly.
+    - `reset` smoothly returned to home at `low` (`6 deg/s`).
+    - Mid-gesture `cancel` from the `head_gesture` card dropdown stopped motion immediately.
+    - Existing `head` card regression (`look`, `home`, `stop`, with `yaw_deg` schema bounds `[-19.9, 84.9] deg`) completed normally.
+  - **Scope note**: post-`f920c13` edits are limited to gating `head_gesture` registration on `plugins.head.enabled`, removing the unread `"tool"` key in `active`, comments, tests, and this doc update — zero change to any motion, timing, limit, or controller-publishing code verified on `f920c13`. Runtime freshness/controller abort paths (`2.0 s` `/joint_states`, `3.5 s` controller cache — deliberate 2-missed-poll trade-off leaving the controller holding its last setpoint with `status="error"`), `CompletionGate` ordering, and registration-time fallbacks are covered by offline unit tests in `unixai/panther/tests/test_head_gesture.py`.
+  - `plugins.head_gesture.enabled` is shipped `true` matching every other Panther motion card except continuous 50 Hz `servo`.

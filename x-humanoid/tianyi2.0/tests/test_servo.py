@@ -322,8 +322,18 @@ def test_start_starts_when_input_topic_is_provided():
     assert result["input"] == "/x"
 
 
+def test_start_refuses_duplicate_start_while_running():
+    plugin = make_plugin()
+    started = plugin.dispatch("start", {"input_topic": "/x"})
+    assert started["state"] == "running"
+    duplicate = plugin.dispatch("start", {"input_topic": "/x"})
+    assert duplicate["state"] == "error"
+    assert "运行" in duplicate["message"]
+    assert plugin.dispatch("stop", {})["state"] == "idle"
+
+
 def test_start_refuses_without_an_input_topic():
-    result = make_plugin().dispatch("start", {"confirm_motion": True})
+    result = make_plugin().dispatch("start", {})
     assert result["state"] == "error"
     assert "input_topic" in result["message"]
 
