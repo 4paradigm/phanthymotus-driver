@@ -16,10 +16,20 @@ from __future__ import annotations
 import math
 import threading
 import time
-from dataclasses import dataclass
 from typing import Callable
 from uuid import uuid4
 
+from common.motion.odom_tracker import (
+    DEFAULT_JUMP_SPEED_FACTOR,
+    DEFAULT_MAX_ODOM_AGE_S,
+    DEFAULT_POS_JUMP_SLACK_M,
+    DEFAULT_YAW_JUMP_SLACK_DEG,
+    MotionAbort,
+    OdomTracker,
+    Pose2D,
+    quat_to_yaw,
+    rotate_2d,
+)
 from common.snapshot_archive import AdmittedAction, CompletionGate
 from contracts import finite_number
 
@@ -27,7 +37,6 @@ from contracts import finite_number
 MAX_DISTANCE_M = 5.0
 MAX_YAW_DEG = 180.0
 DEFAULT_PUBLISH_RATE_HZ = 20.0            # Matches base_drive.publish_rate_hz
-DEFAULT_MAX_ODOM_AGE_S = 0.5              # Matches base_servo.MAX_OBS_AGE_MS = 500
 DEFAULT_STOP_REPETITIONS = 5              # Matches base_drive.stop_repetitions
 DEFAULT_STOP_MATCH_TIMEOUT_S = 3.0        # Matches base_drive.stop_match_timeout_s
 DEFAULT_RESPONSE_BARRIER_S = 5.0          # Matches HEAD_GESTURE_RESPONSE_BARRIER_S
@@ -58,13 +67,6 @@ DEFAULT_MIN_ANGULAR_DEG_S = 4.0
 DEFAULT_HEADING_HOLD_MAX_DEG_S = 15.0
 DEFAULT_HEADING_HOLD_DEADBAND_DEG = 0.5
 
-# Jump guard scales by sample interval dt (speed_limit * factor * dt + slack)
-# rather than a fixed per-poll constant, tolerating loop jitter while catching
-# discontinuous /odom resets (cf. unitree/g1/relative_feedback.py).
-DEFAULT_POS_JUMP_SLACK_M = 0.05
-DEFAULT_YAW_JUMP_SLACK_DEG = 5.0
-DEFAULT_JUMP_SPEED_FACTOR = 1.5
-
 # Tighter stall guard (estimated): base cap 2.0 s, further scaled by tier speed
 # via max_stall_travel_m / max_stall_yaw_deg (with a 0.8 s wake-up floor) so
 # blind pushing stays <= ~0.40 m across slow (0.15), normal (0.30), and fast (0.50 m/s).
@@ -93,25 +95,6 @@ DEFAULT_SPEED_PRESETS = {
 }
 
 
-class MotionAbort(Exception):
-    """Structured abort reason surfaced in the terminal move result."""
-
-    def __init__(self, reason: str, message: str):
-        super().__init__(message)
-        self.reason = reason
-        self.message = message
-
-
-@dataclass(frozen=True)
-class Pose2D:
-    x: float
-    y: float
-    yaw: float
-    vx: float | None
-    vy: float | None
-    wz: float | None
-
-
 def _positive_number(value, field: str) -> float:
     number = finite_number(value, field)
     if number <= 0.0:
@@ -124,132 +107,6 @@ def _non_negative_number(value, field: str) -> float:
     if number < 0.0:
         raise ValueError(f"{field} must not be negative")
     return number
-
-
-def quat_to_yaw(quaternion) -> float:
-    """Extract planar yaw (rad) from a finite, non-zero [x, y, z, w] quaternion."""
-    if not isinstance(quaternion, (list, tuple)) or len(quaternion) != 4:
-        raise ValueError("quaternion must contain 4 numbers")
-    qx, qy, qz, qw = (finite_number(v, f"quaternion[{i}]") for i, v in enumerate(quaternion))
-    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-    if not math.isfinite(norm) or norm < 1e-6:
-        raise ValueError("quaternion norm is zero")
-    qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
-    siny_cosp = 2.0 * (qw * qz + qx * qy)
-    cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz)
-    return math.atan2(siny_cosp, cosy_cosp)
-
-
-def rotate_2d(x: float, y: float, angle: float) -> tuple[float, float]:
-    c, s = math.cos(angle), math.sin(angle)
-    return c * x - s * y, s * x + c * y
-
-
-class OdomTracker:
-    """Validate /odom freshness, _odom_segment continuity, time-scaled jumps, and unwrap yaw."""
-
-    def __init__(
-        self,
-        *,
-        max_age_s: float = DEFAULT_MAX_ODOM_AGE_S,
-        max_linear_mps: float = 0.50,
-        max_angular_rad_s: float = math.radians(45.0),
-        pos_jump_slack_m: float = DEFAULT_POS_JUMP_SLACK_M,
-        yaw_jump_slack_rad: float = math.radians(DEFAULT_YAW_JUMP_SLACK_DEG),
-        jump_speed_factor: float = DEFAULT_JUMP_SPEED_FACTOR,
-    ):
-        self.max_age_s = max_age_s
-        self.max_linear_mps = max_linear_mps
-        self.max_angular_rad_s = max_angular_rad_s
-        self.pos_jump_slack_m = pos_jump_slack_m
-        self.yaw_jump_slack_rad = yaw_jump_slack_rad
-        self.jump_speed_factor = jump_speed_factor
-        self.segment: str | None = None
-        self.last_stamp_ns: int | None = None
-        self.last_x: float | None = None
-        self.last_y: float | None = None
-        self.last_raw_yaw: float | None = None
-        self.unwrapped_yaw: float | None = None
-        self.latest: Pose2D | None = None
-
-    def read(self, snapshot: dict | None, now: float) -> Pose2D:
-        if not isinstance(snapshot, dict):
-            raise MotionAbort("odom_unavailable", "no /odom feedback available")
-        received = snapshot.get("received")
-        if isinstance(received, bool) or not isinstance(received, (int, float)) or not math.isfinite(received):
-            raise MotionAbort("odom_invalid", "/odom receive timestamp is invalid")
-        age = now - float(received)
-        if age > self.max_age_s:
-            raise MotionAbort("odom_stale", f"/odom feedback is stale ({age:.2f}s > {self.max_age_s:.2f}s)")
-
-        segment = snapshot.get("segment")
-        if not isinstance(segment, str) or not segment:
-            raise MotionAbort("odom_invalid", "/odom segment identifier is missing")
-        if self.segment is None:
-            self.segment = segment
-        elif segment != self.segment:
-            raise MotionAbort("odom_segment_changed", "/odom segment changed during motion")
-
-        stamp_ns = snapshot.get("stamp_ns")
-        if isinstance(stamp_ns, bool) or not isinstance(stamp_ns, int) or stamp_ns <= 0:
-            raise MotionAbort("odom_invalid", "/odom measurement timestamp is invalid")
-        if self.last_stamp_ns is not None and stamp_ns < self.last_stamp_ns:
-            raise MotionAbort("odom_stamp_regressed", "/odom timestamp regressed during motion")
-
-        pose = snapshot.get("pose")
-        if not isinstance(pose, dict):
-            raise MotionAbort("odom_invalid", "/odom pose is unavailable or invalid")
-        pos = pose.get("position")
-        quat = pose.get("quaternion")
-        if not isinstance(pos, (list, tuple)) or len(pos) < 2:
-            raise MotionAbort("odom_invalid", "/odom position is invalid")
-        try:
-            px = finite_number(pos[0], "odom.position[0]")
-            py = finite_number(pos[1], "odom.position[1]")
-            raw_yaw = quat_to_yaw(quat)
-        except ValueError as exc:
-            raise MotionAbort("odom_invalid", f"/odom pose validation failed: {exc}") from exc
-
-        if self.last_raw_yaw is None:
-            unwrapped = raw_yaw
-        else:
-            dt = max(0.0, (stamp_ns - self.last_stamp_ns) / 1_000_000_000.0)
-            dyaw = math.remainder(raw_yaw - self.last_raw_yaw, math.tau)
-            dpos = math.hypot(px - self.last_x, py - self.last_y)
-            pos_limit = self.jump_speed_factor * self.max_linear_mps * dt + self.pos_jump_slack_m
-            yaw_limit = self.jump_speed_factor * self.max_angular_rad_s * dt + self.yaw_jump_slack_rad
-            if dpos > pos_limit or abs(dyaw) > yaw_limit:
-                raise MotionAbort(
-                    "odom_jump",
-                    f"/odom pose jumped over dt={dt:.3f}s (pos={dpos:.3f}m>{pos_limit:.3f}m, "
-                    f"yaw={math.degrees(abs(dyaw)):.1f}deg>{math.degrees(yaw_limit):.1f}deg)",
-                )
-            unwrapped = self.unwrapped_yaw + dyaw
-
-        self.last_stamp_ns = stamp_ns
-        self.last_x = px
-        self.last_y = py
-        self.last_raw_yaw = raw_yaw
-        self.unwrapped_yaw = unwrapped
-
-        def _opt_float(key: str) -> float | None:
-            val = snapshot.get(key)
-            if val is None or isinstance(val, bool):
-                return None
-            if isinstance(val, (int, float)) and math.isfinite(val):
-                return float(val)
-            return None
-
-        reading = Pose2D(
-            x=px,
-            y=py,
-            yaw=unwrapped,
-            vx=_opt_float("vx"),
-            vy=_opt_float("vy"),
-            wz=_opt_float("wz"),
-        )
-        self.latest = reading
-        return reading
 
 
 def build_speed_presets(config: dict, drive_config: dict) -> tuple[float, float, dict[str, tuple[float, float]]]:
@@ -618,28 +475,6 @@ class LocoRelativeMovePlugin:
             max_distance_m=self._max_distance_m,
             max_yaw_deg=self._max_yaw_deg,
         )
-        if x == 0.0 and y == 0.0 and yaw_deg == 0.0:
-            return {
-                "state": "idle",
-                "noop": True,
-                "requested": {"x": 0.0, "y": 0.0, "yaw_deg": 0.0, "speed": speed},
-                "position_error_m": 0.0,
-                "yaw_error_deg": 0.0,
-                "stop_confirmed": True,
-                "obstacle_avoidance": False,
-            }
-        if math.hypot(x, y) <= self._pos_tol_m and abs(yaw_deg) <= self._yaw_tol_deg:
-            return {
-                "state": "idle",
-                "noop": True,
-                "requested_below_tolerance": True,
-                "reason": "requested_below_tolerance",
-                "requested": {"x": x, "y": y, "yaw_deg": yaw_deg, "speed": speed},
-                "tolerances": {"pos_tol_m": self._pos_tol_m, "yaw_tol_deg": self._yaw_tol_deg},
-                "stop_confirmed": True,
-                "obstacle_avoidance": False,
-            }
-
         max_linear_mps, max_angular_deg_s = self._speed_presets[speed]
         max_angular_rad_s = math.radians(max_angular_deg_s)
         timeout_s = self._compute_timeout_s(x, y, yaw_deg, max_linear_mps, max_angular_deg_s)
@@ -653,10 +488,32 @@ class LocoRelativeMovePlugin:
                 if self._active is not None:
                     raise RuntimeError("loco_relative_move is already running; stop or cancel it first")
 
+            if x == 0.0 and y == 0.0 and yaw_deg == 0.0:
+                return {
+                    "state": "idle",
+                    "noop": True,
+                    "requested": {"x": 0.0, "y": 0.0, "yaw_deg": 0.0, "speed": speed},
+                    "position_error_m": 0.0,
+                    "yaw_error_deg": 0.0,
+                    "stop_confirmed": True,
+                    "obstacle_avoidance": False,
+                }
+            if math.hypot(x, y) <= self._pos_tol_m and abs(yaw_deg) <= self._yaw_tol_deg:
+                return {
+                    "state": "idle",
+                    "noop": True,
+                    "requested_below_tolerance": True,
+                    "reason": "requested_below_tolerance",
+                    "requested": {"x": x, "y": y, "yaw_deg": yaw_deg, "speed": speed},
+                    "tolerances": {"pos_tol_m": self._pos_tol_m, "yaw_tol_deg": self._yaw_tol_deg},
+                    "stop_confirmed": True,
+                    "obstacle_avoidance": False,
+                }
+
             # Run all read-only preflight checks (non-servo owners, controller/topic
             # readiness, and initial /odom) BEFORE pausing base_servo so a refused
             # move never stops a live streaming policy.
-            self.device.base_check_available(self.NAME, ignore_servo=True)
+            self.device.base_check_non_servo_available(self.NAME)
             topic, cmd_topics = self.device.relative_move_prepare()
 
             tracker = self._make_tracker()

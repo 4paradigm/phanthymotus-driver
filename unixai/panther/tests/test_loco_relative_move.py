@@ -49,6 +49,7 @@ class FakeClock:
 class SimulatedPantherBase:
     """ROS-free Panther device double with 20 Hz omnidirectional odom kinematics."""
 
+    base_check_non_servo_available = PantherDevice.base_check_non_servo_available
     base_check_available = PantherDevice.base_check_available
     drive = PantherDevice.drive
 
@@ -558,11 +559,16 @@ class SafetyAndOdomFaultTest(unittest.TestCase):
         self.assertFalse(result["stop_confirmed"])
         self.assertTrue(plugin.is_active())
 
-        # Peer cards and new moves are blocked until zero stop is confirmed.
+        # Peer cards and new moves (including zero / sub-tolerance no-op calls) are
+        # blocked until zero stop is confirmed.
         with self.assertRaisesRegex(RuntimeError, "loco_relative_move owns the chassis"):
             device.base_check_available("base_drive")
         with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
             plugin.dispatch("move", {"x": 0.2})
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            plugin.dispatch("move", {"x": 0.02})
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            plugin.dispatch("move", {"x": 0.0, "y": 0.0, "yaw_deg": 0.0})
 
         # Subscriber returns -> calling stop confirms zero velocity and releases lock.
         device.matched = True
@@ -571,6 +577,25 @@ class SafetyAndOdomFaultTest(unittest.TestCase):
         self.assertTrue(stop_reply["stop_confirmed"])
         self.assertFalse(plugin.is_active())
         device.base_check_available("base_drive")  # now allowed
+
+    def test_finally_exception_still_releases_active_and_latches_stop_unconfirmed(self):
+        clock = FakeClock()
+        device = SimulatedPantherBase(clock)
+        plugin, completions, done, _ = make_plugin(device)
+        plugin._confirm_zero_stop = Mock(side_effect=RuntimeError("stop clock boom"))
+
+        reply = plugin.dispatch("move", {"x": 0.2})
+        plugin.response_sent(reply["action_id"])
+        self.assertTrue(done.wait(2.0))
+        _, status, result, _ = completions[-1]
+        self.assertEqual(status, "error")
+        self.assertEqual(result["reason"], "stop_unconfirmed")
+        self.assertIn("stop clock boom", result["error_message"])
+        self.assertFalse(result["stop_confirmed"])
+        # Worker must release _active and latch _stop_unconfirmed so stop() can recover.
+        self.assertIsNone(plugin._active)
+        self.assertTrue(plugin._stop_unconfirmed)
+        self.assertTrue(plugin.is_active())
 
     def test_odom_tracker_checks_stamp_regression_and_quaternion_validity(self):
         tracker = OdomTracker(max_age_s=0.5)
@@ -668,6 +693,10 @@ class ArbitrationCancelAndAcpTest(unittest.TestCase):
             device.base_check_available("controlled_spatial")
         with self.assertRaisesRegex(RuntimeError, "already running"):
             plugin.dispatch("move", {"x": 0.5})
+        with self.assertRaisesRegex(RuntimeError, "already running"):
+            plugin.dispatch("move", {"x": 0.02})
+        with self.assertRaisesRegex(RuntimeError, "already running"):
+            plugin.dispatch("move", {"x": 0.0, "y": 0.0, "yaw_deg": 0.0})
 
         # Mid-motion stop via base_drive.stop cancels cleanly and attributes reason to base_drive.
         release.set()

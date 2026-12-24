@@ -1172,23 +1172,22 @@ class PantherDevice:
         with self._lock:
             return dict(self._odom_latest) if self._odom_latest is not None else None
 
-    def base_check_available(self, owner, *, ignore_servo: bool = False):
-        """Called under _base_gate: a resource label alone is not a motor lock."""
+    def base_check_non_servo_available(self, owner):
+        """Check non-servo chassis owners under _base_gate before pausing base_servo."""
         if self._closed:
             raise RuntimeError("Panther device is closing")
-        if (
-            not ignore_servo
-            and owner != "base_servo"
-            and self._base_servo is not None
-            and self._base_servo._reserved
-        ):
-            raise RuntimeError("base_servo owns the chassis; confirm its stop first")
         if owner != "loco_relative_move" and self._loco_relative_move is not None and self._loco_relative_move.is_active():
             raise RuntimeError("loco_relative_move owns the chassis; stop it and confirm zero velocity first")
         if owner != "controlled_spatial" and self._controlled_spatial is not None and self._controlled_spatial.nav:
             raise RuntimeError("Nav2 owns the chassis; stop navigation and await its terminal result")
         if self._drive_stop_request is not None or (owner != "base_drive" and self._drive_action_id is not None):
             raise RuntimeError("base_drive motion or its zero-output stop is still active")
+
+    def base_check_available(self, owner):
+        """Called under _base_gate: a resource label alone is not a motor lock."""
+        self.base_check_non_servo_available(owner)
+        if owner != "base_servo" and self._base_servo is not None and self._base_servo._reserved:
+            raise RuntimeError("base_servo owns the chassis; confirm its stop first")
 
     def _verify_base_cmd_vel_timeout(self, card: str) -> None:
         """Verify movebase3_drive_controller cmd_vel_timeout is in (0, 0.5] s."""

@@ -15,6 +15,7 @@ from device import PantherDevice
 
 
 class Device:
+    base_check_non_servo_available = PantherDevice.base_check_non_servo_available
     base_check_available = PantherDevice.base_check_available
     drive = PantherDevice.drive
 
