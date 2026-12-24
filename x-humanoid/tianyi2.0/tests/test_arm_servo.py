@@ -1037,8 +1037,9 @@ def test_live_resume_and_config_dry_run_false_require_fresh_safety_telemetry(ros
     plugin.stop()
 
 
-def test_arm_move_ctrl_owner_latched_and_released_by_arm_stop(monkeypatch, ros_stubs):
-    """Bundle arbitration sets `_arm_owner` on `arm.move_ctrl` and clears it on `arm.stop`."""
+def test_arm_move_ctrl_owner_latched_and_released_by_arm_move_pos(monkeypatch, ros_stubs):
+    """Bundle arbitration sets `_arm_owner` on `arm.move_ctrl`, keeps it across `arm.stop`,
+    and clears it only on `arm.move_pos`."""
     import threading
 
     if "cv2" not in sys.modules:

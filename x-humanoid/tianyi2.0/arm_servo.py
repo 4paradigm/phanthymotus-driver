@@ -87,32 +87,21 @@ ALL_ARM_MOTOR_IDS = tuple(range(11, 18)) + tuple(range(21, 28))
 # - MAX_OBS_AGE_MS (300 ms, ~9 ticks @ 30 Hz): enforced fail-closed via
 #   `ControlSink(..., require_observation=True)` so stale `/arm/status` + IK
 #   frames (> 300 ms old) are dropped before reaching motors.
-# - _BURST_JITTER_SLACK_TICKS (0.6 nominal periods ≈ 20 ms @ 30 Hz): measured
-#   14–20 ms socket-bridge arrival jitter on 10.100.129.72.
+# - `burst_velocity_window=True`: uses ControlSink's 0.6-tick (~20 ms @ 30 Hz)
+#   default jitter slack, matching 14–20 ms socket-bridge bursts measured on
+#   Tianyi 2.0 (`10.100.129.72`, 2026-12-23).
 ARM_SPEED_RANGE = (0.2, 1.5)
 DEFAULT_ARM_SPEED = 0.5
 DEFAULT_EXPECTED_HZ = 30.0
 MAX_HZ = 50.0
 WATCHDOG_MS = 200
 MAX_OBS_AGE_MS = 300
-_BURST_JITTER_SLACK_TICKS = 0.6
 
 FRAME = "torso_link"
 LEFT_TIP_LINK = "left_palm_link"
 RIGHT_TIP_LINK = "right_palm_link"
 
 _URDF_PATH = Path(__file__).resolve().parent / "resource" / "tianyi2_model.urdf"
-
-
-# Streaming safety envelopes tightened from Tianyi 2.0 real-hardware measurements
-# (`10.100.129.72`, 2026-12-23):
-# - shoulder_roll inward adduction: CAD URDF allows ±15 deg, but motor 12 physically
-#   stalls at -0.063 rad (-3.6 deg, err=5). Clamping to ±2.0 deg keeps encoder rest
-#   readings inside the envelope while preventing torso/stop interference.
-# - wrist_pitch keeps the full URDF/device.py [-45 deg, +60 deg] range (live encoder on
-#   10.100.129.72 confirmed motor 16 reaches -45.7 deg cleanly with err=0).
-_LEFT_SHOULDER_ROLL_MIN_DEG = -2.0
-_RIGHT_SHOULDER_ROLL_MAX_DEG = 2.0
 
 # Reserve 20% per-step velocity headroom below `arm_speed` so normal Jetson 30 Hz
 # timer jitter (27–33 ms between consecutive `stamp_ms` frames, observed on
@@ -122,16 +111,12 @@ _STEP_JITTER_HEADROOM = 0.80
 
 
 def _arm_limits_rad() -> tuple[list[float], list[float]]:
-    """Streaming joint limits derived from `device.py` deg tables -> rad, tightened for physical safety."""
+    """Streaming joint limits derived directly from `device.py`'s single-source deg tables -> rad."""
     lower, upper = [], []
-    for side_idx, table in enumerate((LEFT_ARM_POSE_LIMITS_DEG, RIGHT_ARM_POSE_LIMITS_DEG)):
-        for j_idx, (lo_deg, hi_deg) in enumerate(table):
-            if side_idx == 0 and j_idx == 1:
-                lo_deg = max(float(lo_deg), _LEFT_SHOULDER_ROLL_MIN_DEG)
-            elif side_idx == 1 and j_idx == 1:
-                hi_deg = min(float(hi_deg), _RIGHT_SHOULDER_ROLL_MAX_DEG)
-            lower.append(round(math.radians(lo_deg), 6))
-            upper.append(round(math.radians(hi_deg), 6))
+    for table in (LEFT_ARM_POSE_LIMITS_DEG, RIGHT_ARM_POSE_LIMITS_DEG):
+        for lo_deg, hi_deg in table:
+            lower.append(round(math.radians(float(lo_deg)), 6))
+            upper.append(round(math.radians(float(hi_deg)), 6))
     return lower, upper
 
 
@@ -591,7 +576,6 @@ class TianyiArmServoPlugin:
                     on_watchdog=self._hold,
                     require_observation=True,
                     burst_velocity_window=True,
-                    burst_jitter_slack_ticks=_BURST_JITTER_SLACK_TICKS,
                 )
                 measured = self._fresh_measured_arm_pose()
                 if measured is not None:

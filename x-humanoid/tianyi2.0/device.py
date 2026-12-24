@@ -3774,12 +3774,15 @@ class ArmPlugin:
         "shoulder_pitch", "shoulder_roll", "shoulder_yaw",
         "elbow_pitch", "wrist_yaw", "wrist_pitch", "wrist_roll",
     ]
+    # Shoulder roll inward limit tightened to ±2 deg from Tianyi 2.0 hardware
+    # measurement (10.100.129.72, 2026-12-23: motor 12 physically stalls at -3.6 deg
+    # with err=5); single source of truth shared by arm, arm_gesture, servo & arm_servo.
     _LEFT_POSE_LIMITS = [
-        (-170, 170), (-15, 150), (-170, 170), (-150, 15),
+        (-170, 170), (-2, 150), (-170, 170), (-150, 15),
         (-170, 170), (-45, 60), (-95, 75),
     ]
     _RIGHT_POSE_LIMITS = [
-        (-170, 170), (-150, 15), (-170, 170), (-150, 15),
+        (-170, 170), (-150, 2), (-170, 170), (-150, 15),
         (-170, 170), (-45, 60), (-75, 95),
     ]
 
@@ -4338,12 +4341,15 @@ class ArmGesturePlugin:
     ]
     # Limits in degrees, copied from resource/tianyi2_model.urdf. Keeping the
     # limits here makes a bad semantic pose fail before a motor command is sent.
+    # Shoulder roll inward limit tightened to ±2 deg from Tianyi 2.0 hardware
+    # measurement (10.100.129.72, 2026-12-23: motor 12 physically stalls at -3.6 deg
+    # with err=5); single source of truth shared by arm, arm_gesture, servo & arm_servo.
     _LEFT_POSE_LIMITS = [
-        (-170, 170), (-15, 150), (-170, 170), (-150, 15),
+        (-170, 170), (-2, 150), (-170, 170), (-150, 15),
         (-170, 170), (-45, 60), (-95, 75),
     ]
     _RIGHT_POSE_LIMITS = [
-        (-170, 170), (-150, 15), (-170, 170), (-150, 15),
+        (-170, 170), (-150, 2), (-170, 170), (-150, 15),
         (-170, 170), (-45, 60), (-75, 95),
     ]
     # 角度顺序：肩 pitch、肩 roll、肩 yaw、肘 pitch、腕 yaw、腕 pitch、腕 roll。

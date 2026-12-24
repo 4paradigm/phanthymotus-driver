@@ -825,6 +825,9 @@ class TianyiDeviceBundle:
             return True
 
     def _hand_motion_problem(self, side: str = "both") -> str:
+        # Blocks conflicting `hand.*`, `arm_gesture.*`, and 26-DoF `servo` while holding;
+        # `arm.move_pos`/`move_traj`/`move_ctrl` are intentionally allowed so the arm can
+        # lift or carry a held object without opening the fingers.
         if self._eef_grasp is not None and self._eef_grasp.is_holding(side):
             held = self._eef_grasp.held_sides()
             if not held:

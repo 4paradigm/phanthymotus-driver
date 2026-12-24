@@ -810,6 +810,35 @@ def test_velocity_limit_tolerates_single_burst_jitter_when_opted_in_only():
     assert same_ms_blast.verdict is Verdict.REJECTED
     assert "would move at" in same_ms_blast.reason
 
+    # Sustained forged-stamp boundary check (pins the exact 200 ms retention-window bound):
+    # At 0.5 rad/s limit (0.0165 rad per 33 ms tick, 200 ms history floor, 0.6-tick = 20 ms slack):
+    # - 31 ms wall spacing (~1.07x) stays within `wall_span + 20 ms` across the 200 ms window -> APPLIED.
+    # - 30 ms wall spacing (~1.10x) reaches 7*0.0165/(210+20 ms) = 0.502 > 0.500 by frame 8 -> REJECTED.
+    # - 26 ms wall spacing (~1.28x) is rejected even earlier -> REJECTED.
+    clock5, apply5 = FakeClock(), Recorder()
+    sink5 = ControlSink(raw, apply5, clock=clock5, wall_clock=clock5, burst_velocity_window=True)
+    t5 = clock5()
+    assert sink5.submit(message(clock5, [0.0, 0.0], seq=1, stamp_ms=t5)).verdict is Verdict.APPLIED
+    for seq_n in range(2, 10):
+        clock5.advance(31)
+        out = sink5.submit(message(clock5, [0.0165 * (seq_n - 1), 0.0], seq=seq_n, stamp_ms=t5 + 33 * (seq_n - 1)))
+        assert out.verdict is Verdict.APPLIED, (seq_n, out)
+
+    for fast_wall_ms in (30, 26):
+        clock6, apply6 = FakeClock(), Recorder()
+        sink6 = ControlSink(raw, apply6, clock=clock6, wall_clock=clock6, burst_velocity_window=True)
+        t6 = clock6()
+        assert sink6.submit(message(clock6, [0.0, 0.0], seq=1, stamp_ms=t6)).verdict is Verdict.APPLIED
+        rejected_sustained = False
+        for seq_n in range(2, 12):
+            clock6.advance(fast_wall_ms)
+            out = sink6.submit(message(clock6, [0.0165 * (seq_n - 1), 0.0], seq=seq_n, stamp_ms=t6 + 33 * (seq_n - 1)))
+            if out.verdict is Verdict.REJECTED:
+                assert "would move at" in out.reason
+                rejected_sustained = True
+                break
+        assert rejected_sustained is True, f"expected sustained {fast_wall_ms} ms spacing to be rejected"
+
 
 # ── 7. force-torque abort ────────────────────────────────────────────────────
 
