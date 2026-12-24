@@ -29,6 +29,7 @@ from common.vendor_runtime import action_schema, jsonable, tool
 SERVICE_TIMEOUT = 10.0
 PLAYBACK_TIMEOUT = 120
 PLAYBACK_EARLY_EVENTS_MAX = 16
+EARLY_COMPLETION_NOTIFY_DELAY = 0.05
 PLAYBACK_TERMINAL_STATUS = {
     "SUCCEEDED": "completed",
     "FAILED": "error",
@@ -954,7 +955,10 @@ class U1Nodes:
         # V4L2 camera streams and /robo/video/call/open_stream does not turn
         # them back on. Ensure vision is enabled before opening video and track
         # whether this driver turned it on so close_video can restore it.
-        current = U1Nodes._system_enabled_value(self.get_system_enabled("vision_enabled_state"))
+        state = self.get_system_enabled("vision_enabled_state")
+        current = U1Nodes._system_enabled_value(state)
+        if _vendor_request_failed(state) or current is None:
+            raise RuntimeError("U1 Pro vision_enabled state readback failed")
         if current is True:
             return
         self._video_enabled_vision = True
@@ -1580,11 +1584,26 @@ class AudioPlugin:
                     self._playback_timer.start()
         if early_completion is not None:
             status, state_name, data = early_completion
-            _acp_notify(active["action_id"], status, {"state": state_name.lower() or status, "action_id": active["action_id"], "playback": _bounded_playback(data)}, active["tool_name"])
+            # Defer the ACP callback slightly so dispatch() returns the queued
+            # tool response before /api/acp/complete arrives at Agent Core.
+            notify_timer = self._timer_factory(
+                EARLY_COMPLETION_NOTIFY_DELAY,
+                _acp_notify,
+                args=(
+                    active["action_id"],
+                    status,
+                    {"state": state_name.lower() or status, "action_id": active["action_id"], "playback": _bounded_playback(data)},
+                    active["tool_name"],
+                ),
+            )
+            notify_timer.daemon = True
+            notify_timer.start()
         return {"state": "queued", "action_id": action_id, "request": result}
 
     def _on_playback_state(self, event: dict) -> None:
         data = _event_data(event)
+        if data.get("phase") not in (None, "result"):
+            return
         state_name = str(data.get("state") or "").upper()
         status = PLAYBACK_TERMINAL_STATUS.get(state_name)
         if status is None:
@@ -1610,11 +1629,12 @@ class AudioPlugin:
             active = self._active
             if not active or self._active_timing_out:
                 return
+            if not self._active_uuid_confirmed:
+                self._early_terminal_events[event_uuid] = (status, state_name, data)
+                while len(self._early_terminal_events) > PLAYBACK_EARLY_EVENTS_MAX:
+                    self._early_terminal_events.pop(next(iter(self._early_terminal_events)))
+                return
             if event_uuid != active["vendor_uuid"]:
-                if not self._active_uuid_confirmed:
-                    self._early_terminal_events[event_uuid] = (status, state_name, data)
-                    while len(self._early_terminal_events) > PLAYBACK_EARLY_EVENTS_MAX:
-                        self._early_terminal_events.pop(next(iter(self._early_terminal_events)))
                 return
             self._clear_active_locked()
         _acp_notify(active["action_id"], status, {"state": state_name.lower() or status, "action_id": active["action_id"], "playback": _bounded_playback(data)}, active["tool_name"])

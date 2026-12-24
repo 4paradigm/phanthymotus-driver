@@ -1302,6 +1302,19 @@ class U1CardContractTests(unittest.TestCase):
             nodes_read_err.open_video()
         nodes_read_err.set_system_enabled.assert_not_called()
 
+        for bad_state in ({"ok": False, "code": "DEVICE_BUSY"}, {"ok": True, "data": {}}):
+            nodes_bad_state = object.__new__(device.U1Nodes)
+            nodes_bad_state._video_users = 0
+            nodes_bad_state._video_stream = {}
+            nodes_bad_state._video_enabled_vision = False
+            nodes_bad_state._video_lock = threading.Lock()
+            nodes_bad_state.trigger_call = mock.Mock(return_value=bad_state)
+            nodes_bad_state.set_system_enabled = mock.Mock()
+            with self.assertRaisesRegex(RuntimeError, "vision_enabled state readback failed"):
+                nodes_bad_state.open_video()
+            self.assertFalse(nodes_bad_state._video_enabled_vision)
+            nodes_bad_state.set_system_enabled.assert_not_called()
+
         nodes_rollback = object.__new__(device.U1Nodes)
         nodes_rollback._video_users = 0
         nodes_rollback._video_stream = {}
@@ -1720,10 +1733,15 @@ class U1CardContractTests(unittest.TestCase):
 
         class FakeTimer:
             def __init__(self, interval, callback, args=()):
-                timers.append((interval, callback, args))
+                self.interval = interval
+                self.callback = callback
+                self.args = args
+                self.daemon = False
+                self.started = False
+                timers.append(self)
 
             def start(self):
-                pass
+                self.started = True
 
             def cancel(self):
                 pass
@@ -1742,7 +1760,12 @@ class U1CardContractTests(unittest.TestCase):
             result = plugin.dispatch("speak", {"text": "hi", "action_id": "fast-1"})
             self.assertEqual(result["state"], "queued")
             self.assertIsNone(plugin._active)
-            self.assertEqual(timers, [])
+            # Must not notify before dispatch() returns to Agent Core.
+            notify.assert_not_called()
+            self.assertEqual(len(timers), 1)
+            self.assertEqual(timers[0].interval, device.EARLY_COMPLETION_NOTIFY_DELAY)
+            self.assertTrue(timers[0].started)
+            timers[0].callback(*timers[0].args)
             notify.assert_called_once()
             self.assertEqual(notify.call_args.args[0], "fast-1")
             self.assertEqual(notify.call_args.args[1], "completed")
@@ -1757,6 +1780,7 @@ class U1CardContractTests(unittest.TestCase):
                 vendor_uuid = plugin._active["vendor_uuid"]
                 plugin._on_playback_state({"uuid": vendor_uuid, "state": "RUNNING", "phase": "result"})
                 plugin._on_playback_state({"uuid": vendor_uuid, "state": "PAUSED", "phase": "result"})
+                plugin._on_playback_state({"uuid": vendor_uuid, "state": "FAILED", "phase": "feedback"})
                 notify.assert_not_called()
                 self.assertIsNotNone(plugin._active)
                 plugin._on_playback_state({
