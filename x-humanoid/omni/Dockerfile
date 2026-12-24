@@ -1,5 +1,4 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
-ARG PYPI_MIRROR=https://pypi.org/simple/
 
 # ── Stage 1: Build X-humanoid Omni ROS 2 interface packages ──────────────────
 # Keeps build-essential, cmake, colcon and msg sources out of the runtime image.
@@ -32,7 +31,7 @@ RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /omni_ws/install/
 
 # ── Stage 2: Minimal runtime image ───────────────────────────────────────────
 FROM ${ROS_BASE_IMAGE}
-ARG PYPI_MIRROR
+ARG PYPI_MIRROR=https://pypi.org/simple/
 ARG INSTALL_CAMERA_DEPS=0
 ARG DEBIAN_FRONTEND=noninteractive
 

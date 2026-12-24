@@ -2346,3 +2346,45 @@ def test_resolve_fsm_state_fails_closed_when_cmd_ctrl_missing_or_stale_in_tracke
     assert _wait_for(lambda: len(notified) == 1, timeout=1.5)
     assert notified[0][1] == "error"
     assert backend.velocities[-1] == (0.0, 0.0, 0.0)
+
+
+def test_cancelled_timed_move_emits_single_acp_notification():
+    """Cancelling an active timed move (via new move, stop_move, stop(), or emergency_stop)
+    MUST emit exactly ONE ACP completion callback for the cancelled action_id, never duplicates."""
+    hub = OmniTelemetryHub(ros2=None)
+    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
+    backend = FakeMotionBackend()
+    notified: list[tuple[str, str, dict, str]] = []
+    loco = LocoPlugin(
+        {"cmd_publish_hz": 50.0, "move_ramp_s": 0.0},
+        "omni_test", hub, backend,
+        acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
+    )
+
+    # 1) Re-issuing loco.move preempts the first timed move -> exactly ONE cancelled callback for aid1
+    r1 = loco.dispatch("move", {"vx": 0.2, "duration": 2.0})
+    aid1 = r1["action_id"]
+    assert _wait_for(lambda: len(backend.velocities) >= 1, timeout=1.0)
+    r2 = loco.dispatch("move", {"vx": 0.1, "duration": 0.08})
+    aid2 = r2["action_id"]
+    assert _wait_for(lambda: any(a == aid2 for a, *_ in notified), timeout=2.0)
+    aid1_events = [e for e in notified if e[0] == aid1]
+    aid2_events = [e for e in notified if e[0] == aid2]
+    assert len(aid1_events) == 1 and aid1_events[0][1] == "cancelled"
+    assert len(aid2_events) == 1 and aid2_events[0][1] == "completed"
+
+    # 2) stop_move cancels an active timed move -> exactly ONE cancelled callback
+    notified.clear()
+    r3 = loco.dispatch("move", {"vx": 0.2, "duration": 2.0})
+    aid3 = r3["action_id"]
+    assert _wait_for(lambda: loco.dispatch("info", {})["moving"] is True, timeout=1.0)
+    loco.dispatch("stop_move", {})
+    assert len(notified) == 1 and notified[0][0] == aid3 and notified[0][1] == "cancelled"
+
+    # 3) emergency_stop cancels an active timed move -> exactly ONE cancelled callback
+    notified.clear()
+    r4 = loco.dispatch("move", {"vx": 0.2, "duration": 2.0})
+    aid4 = r4["action_id"]
+    assert _wait_for(lambda: loco.dispatch("info", {})["moving"] is True, timeout=1.0)
+    loco.dispatch("emergency_stop", {})
+    assert len(notified) == 1 and notified[0][0] == aid4 and notified[0][1] == "cancelled"

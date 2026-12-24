@@ -48,6 +48,7 @@ from joints_spec import (
     FSM_TRANSITIONAL,
     FSM_UNKNOWN,
     LOCO_BALANCED_MODES,
+    PRIMARY_LEG_MOTOR_IDS,
     SbusKeyEvent,
     SetModeRequest,
     WalkMode,
@@ -557,7 +558,7 @@ class LocoPlugin:
         self._backend.start()
 
     def stop(self) -> None:
-        self._cancel_active_move(send_zero=True, notify_cancelled=True)
+        self._cancel_active_move(send_zero=True)
         self._backend.stop()
 
     # ── Shared state & safety snapshot ───────────────────────────────────────
@@ -867,12 +868,11 @@ class LocoPlugin:
             if i + 1 < count:
                 time.sleep(gap_s)
 
-    def _cancel_active_move(self, *, send_zero: bool = True, notify_cancelled: bool = False) -> bool:
+    def _cancel_active_move(self, *, send_zero: bool = True) -> bool:
         with self._move_lock:
             cancel = self._move_cancel
             thread = self._move_thread
             was_active = self._move_active
-            action_id = self._move_action_id
             self._move_cancel = None
             self._move_thread = None
             self._move_active = False
@@ -884,8 +884,6 @@ class LocoPlugin:
             thread.join(timeout=1.0)
         if send_zero:
             self._send_zero_burst()
-        if notify_cancelled and was_active and action_id is not None:
-            self._acp_notify(action_id, "cancelled", {"reason": "cancelled"}, tool="loco")
         return was_active
 
     def _run_move_loop(
@@ -980,7 +978,7 @@ class LocoPlugin:
         try:
             if not target_auto:
                 # Yield velocity cleanly before handing authority back to MANUAL
-                self._cancel_active_move(send_zero=True, notify_cancelled=True)
+                self._cancel_active_move(send_zero=True)
 
             deadline = time.monotonic() + self._sbus_pulse_timeout_s
             attempts = 0
@@ -1296,7 +1294,7 @@ class LocoPlugin:
             })
 
         motors_by_id = body.get("motors_by_id") or {}
-        leg_ids = (51, 54, 61, 64)
+        leg_ids = PRIMARY_LEG_MOTOR_IDS
         present = [mid for mid in leg_ids if mid in cmd_ctrl and mid in motors_by_id]
         if len(present) < len(leg_ids):
             missing_ids = [mid for mid in leg_ids if mid not in present]
@@ -1497,7 +1495,7 @@ class LocoPlugin:
         cmd_ctrl, age = self._hub.get_cmd_ctrl()
         if cmd_ctrl is None or age is None or age > self._leg_telemetry_stale_s:
             return False
-        key_ids = (51, 54, 61, 64)
+        key_ids = PRIMARY_LEG_MOTOR_IDS
         present = [mid for mid in key_ids if mid in cmd_ctrl and mid in FIXED_POSE_TARGET_BY_MOTOR_ID]
         if not present:
             return False
@@ -1611,7 +1609,7 @@ class LocoPlugin:
         try:
             start_snap = self._snapshot()
             start_wm = start_snap.get("walk_mode")
-            self._cancel_active_move(send_zero=True, notify_cancelled=True)
+            self._cancel_active_move(send_zero=True)
 
             confirmed = False
             attempts = 0
@@ -1699,7 +1697,7 @@ class LocoPlugin:
 
     def stop_walking(self) -> dict:
         """Safe balanced stop (zero velocity, never triggers damping latch)."""
-        had_move = self._cancel_active_move(send_zero=True, notify_cancelled=False)
+        had_move = self._cancel_active_move(send_zero=True)
         return {
             "state": "idle",
             "stopped": True,
@@ -1755,7 +1753,7 @@ class LocoPlugin:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
-            self._cancel_active_move(send_zero=True, notify_cancelled=False)
+            self._cancel_active_move(send_zero=True)
             return {"state": "idle"}
         if action == "info":
             return self.get_info_snapshot()
@@ -1792,7 +1790,7 @@ class LocoPlugin:
             vyaw_deg = max(-self._max_vyaw_deg, min(self._max_vyaw_deg, vyaw_deg))
             vyaw_rad = math.radians(vyaw_deg)
 
-            self._cancel_active_move(send_zero=False, notify_cancelled=True)
+            self._cancel_active_move(send_zero=False)
 
             cancel = threading.Event()
             # Matches unitree/g1/device.py: continuous moves (duration <= 0) enter an
@@ -1841,7 +1839,7 @@ class LocoPlugin:
 
         if mode == "emergency_stop":
             # NEVER requires password; unconditional & synchronous.
-            self._cancel_active_move(send_zero=True, notify_cancelled=True)
+            self._cancel_active_move(send_zero=True)
             resp = self._backend.call_set_motion_mode(SetModeRequest.STOP, swing_arm=False)
             succeeded = bool(isinstance(resp, dict) and resp.get("success") is True)
             if succeeded:
@@ -2041,5 +2039,5 @@ class LocoPlugin:
                 ),
                 next_action="扶正机器人保持直立（倾角 <= 20°）后重试 switch_mode(mode='enter_loco')",
             )
-        self._cancel_active_move(send_zero=True, notify_cancelled=True)
+        self._cancel_active_move(send_zero=True)
         return self._launch_enter_loco(fsm, int(snap["walk_mode"]))

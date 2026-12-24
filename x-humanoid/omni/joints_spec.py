@@ -59,6 +59,12 @@ MOTOR_ID_TO_SPEC: dict[int, JointSpec] = {j.motor_id: j for j in OMNI_JOINTS}
 # Authoritative FixedPose default joint targets by motor_id (from FixedPose.yaml / env-omni-ultra.yaml)
 FIXED_POSE_TARGET_BY_MOTOR_ID: dict[int, float] = {j.motor_id: j.zero_pos for j in OMNI_JOINTS}
 
+# Primary weight-bearing leg actuators (left/right hip pitch & knee pitch):
+# single source of truth shared by FSM cmd_ctrl classification and leg-actuation gates.
+PRIMARY_LEG_MOTOR_IDS: tuple[int, ...] = (51, 54, 61, 64)
+# Key joints with non-zero FixedPose targets (primary legs + bent elbows 14/24).
+FIXED_POSE_KEY_MOTOR_IDS: tuple[int, ...] = PRIMARY_LEG_MOTOR_IDS + (14, 24)
+
 # bodyctrl_msgs/msg/SbusData key_event constants (verified via ros2 interface show on omni-87)
 class SbusKeyEvent:
     KEY_NONE = 0

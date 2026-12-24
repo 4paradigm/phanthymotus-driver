@@ -32,6 +32,7 @@ from typing import Any
 
 from common.odom import build_interface, build_sample, mean_twist, resolve_stamp_ms
 from joints_spec import (
+    FIXED_POSE_KEY_MOTOR_IDS,
     FIXED_POSE_TARGET_BY_MOTOR_ID,
     FSM_FIXED_POSE,
     FSM_LOCO_MODE,
@@ -43,6 +44,7 @@ from joints_spec import (
     MOTOR_ID_TO_SPEC,
     OMNI_JOINTS,
     PASSIVE_MODES,
+    PRIMARY_LEG_MOTOR_IDS,
     SbusKeyEvent,
     TRANSITIONAL_MODES,
     WalkMode,
@@ -766,7 +768,7 @@ class OmniTelemetryHub:
         # wm == WalkMode.STOP (0): on omni-87, libcommunication.so reports 0 for all 4 policies.
         # Classify from live /body/cmd_ctrl (kp + target pos) when available, else tracked state / passive.
         if cmd_ctrl is not None and cmd_age is not None and cmd_age <= max_age_s:
-            key_ids = (51, 54, 61, 64, 14, 24)
+            key_ids = FIXED_POSE_KEY_MOTOR_IDS
             present = [mid for mid in key_ids if mid in cmd_ctrl and mid in FIXED_POSE_TARGET_BY_MOTOR_ID]
             if present:
                 err_default = max(abs(cmd_ctrl[mid] - FIXED_POSE_TARGET_BY_MOTOR_ID[mid]) for mid in present)
@@ -775,7 +777,7 @@ class OmniTelemetryHub:
                     if cmd_prev else 0.0
                 )
                 kp_vals = [cmd_kp[mid] for mid in present if cmd_kp and mid in cmd_kp]
-                leg_ids = (51, 54, 61, 64)
+                leg_ids = PRIMARY_LEG_MOTOR_IDS
                 leg_kp_vals = [cmd_kp[mid] for mid in leg_ids if cmd_kp and mid in cmd_kp]
                 has_leg_stiffness = len(leg_kp_vals) == len(leg_ids) and min(leg_kp_vals) > 1e-3
                 motors_by_id = (body or {}).get("motors_by_id") or {}
