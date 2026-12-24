@@ -154,8 +154,8 @@ class WholeBodyServo:
         self._arm_max_speed = float(cfg.get("arm_max_speed_rad_s", DEFAULT_ARM_MAX_SPEED_RAD_S))
         self._dry_run = bool(cfg.get("dry_run", False))
 
-        ns = getattr(bundle, "namespace", "") or "kuavo5w"
-        self._urdf_topic = str(cfg.get("urdf_topic") or f"/{ns}/robot_description")
+        ns = (getattr(bundle, "namespace", "") or "kuavo5w").strip("/")
+        self._urdf_topic = str(cfg.get("urdf_topic") or f"/{ns}/whole_body_servo/urdf")
         self._urdf_pub = LatchedUrdfPublisher(
             self._urdf_topic,
             urdf_getter=self._read_runtime_urdf,
@@ -176,7 +176,7 @@ class WholeBodyServo:
         sensors = getattr(self.bundle, "sensors", None)
         if sensors is None:
             return ""
-        getter = getattr(sensors, "urdf_xml", None) or getattr(sensors, "model_xml", None)
+        getter = getattr(sensors, "runtime_urdf", None) or getattr(sensors, "urdf_xml", None)
         if callable(getter):
             try:
                 return str(getter() or "")
@@ -206,6 +206,16 @@ class WholeBodyServo:
         sensors = getattr(self.bundle, "sensors", None)
         if sensors is None:
             return None
+        jp = getattr(sensors, "joint_positions", None)
+        if callable(jp):
+            try:
+                res = jp()
+                if res and len(res[0]) >= DOF:
+                    vals = [float(v) for v in res[0][:DOF]]
+                    if all(math.isfinite(v) for v in vals):
+                        return vals
+            except Exception:
+                return None
         getter = getattr(sensors, "measured_joints", None)
         if callable(getter):
             try:
@@ -447,7 +457,7 @@ class WholeBodyServo:
             "sensor_msgs/JointState",
             {
                 "header": {"seq": 0, "stamp": {"secs": 0, "nsecs": 0}, "frame_id": ""},
-                "name": [f"arm_joint_{i}" for i in range(1, ARM_DOF + 1)],
+                "name": [f"joint{i}" for i in range(1, ARM_DOF + 1)],
                 "position": arm_deg,
                 "velocity": [],
                 "effort": [],
