@@ -19,11 +19,13 @@ POSE_INPUT_CONTRACT = {
     "required": ["persons", "timestamp"],
     "timestamp": "finite positive Unix capture seconds; same host clock",
     "hands": "59 keypoints: body17, left21, right21",
-    "visibility": "invisible hands hold their last position independently",
-    "validation": "recent visible hand required; no receive-time fallback",
+    "visibility": "invisible or edge-on hands hold their last position independently",
+    "validation": "fresh timestamped pose2d stream required; visible bound hand gates motion",
 }
 OFFSETS = {"left": 17, "right": 38}
 OPPOSITE = {"left": "right", "right": "left"}
+PERSON_LOCK_GRACE_S = 1.2
+MIN_PALM_WIDTH_RATIO = 0.22
 
 
 def _finite(x):
@@ -85,11 +87,15 @@ def hand_target(hand, cfg):
         raise ValueError("invalid hand landmarks")
     if sum(p[2] if len(p) > 2 else 1 for p in hand) < 21 * cfg.min_hand_visibility:
         raise ValueError("low visibility")
+    if (len(hand[0]) > 2 and hand[0][2] < 0.3) or (len(hand[9]) > 2 and hand[9][2] < 0.3):
+        raise ValueError("low palm visibility")
     pts = [p[:2] for p in hand]
     scale = math.dist(pts[0], pts[9])
     width = math.dist(pts[5], pts[17])
     if min(scale, width) < 1e-6:
         raise ValueError("degenerate palm")
+    if width < MIN_PALM_WIDTH_RATIO * scale:
+        raise ValueError("edge-on palm")
 
     def calibrated(curl):
         return _unit((curl - cfg.open_ref) / (cfg.fist_ref - cfg.open_ref))
@@ -192,7 +198,9 @@ class _Stream:
         self.person_id = None
         self.seen = 0
         self.stamp = None
+        self.stream_stamp = None
         self.input_error = "waiting for pose2d"
+        self.hand_error = ""
         self.ages = deque(maxlen=256)
         self.rejects = deque(maxlen=10)
 
@@ -232,22 +240,29 @@ class _Stream:
                 self.pub.destroy_node()
 
     def ready(self):
-        if self.input_error or self.stamp is None:
+        if self.input_error or self.stream_stamp is None:
             return False
-        age = (time.time() - self.stamp) * 1000
+        age = (time.time() - self.stream_stamp) * 1000
         return -self.cfg.future_tolerance_ms <= age <= self.cfg.max_obs_age_ms
 
     def select(self, persons, now):
         candidates = []
+        body_only = False
         for person in persons:
             if not isinstance(person, dict) or not isinstance(person.get("keypoints"), list):
                 continue
             points = person["keypoints"]
+            if len(points) < 59:
+                body_only = True
+                continue
             targets = {}
+            hand_scale = 0.0
             for side in self.sides:
                 offset = OFFSETS[OPPOSITE[side] if self.mirror else side]
                 try:
-                    targets[side] = hand_target(points[offset:offset + 21], self.cfg)
+                    slice_pts = points[offset:offset + 21]
+                    targets[side] = hand_target(slice_pts, self.cfg)
+                    hand_scale = max(hand_scale, math.dist(slice_pts[0][:2], slice_pts[9][:2]))
                 except (ValueError, OverflowError):
                     continue
             if not targets:
@@ -255,16 +270,18 @@ class _Stream:
             pid = person.get("id")
             if pid is not None and type(pid) not in (str, int):
                 continue
-            if self.person_id is not None and pid != self.person_id and now - self.seen < 0.5:
+            if self.person_id is not None and pid != self.person_id and now - self.seen < PERSON_LOCK_GRACE_S:
                 continue
             score = person.get("score")
-            candidates.append((pid, score if _finite(score) else 0, targets))
+            candidates.append((pid, hand_scale, score if _finite(score) else 0, targets))
         if not candidates:
+            if body_only:
+                raise ValueError("pose hands not enabled (expected 59 keypoints)")
             raise ValueError("no visible bound hand (need 21 valid keypoints) or person occluded")
         if len(candidates) > 1 and all(p[0] is None for p in candidates):
             raise ValueError("ambiguous persons without id")
-        pid, _, targets = max(candidates, key=lambda p: (
-            p[0] is not None and p[0] == self.person_id, p[0] is not None, p[1]))
+        pid, _, _, targets = max(candidates, key=lambda p: (
+            p[0] is not None and p[0] == self.person_id, p[0] is not None, p[1], p[2]))
         if pid != self.person_id:
             for hand in self.hands.values():
                 hand.ema = None
@@ -286,17 +303,32 @@ class _Stream:
             return self.reject("future timestamp")
         if age > self.cfg.max_obs_age_ms:
             return self.reject("stale observation")
-        if self.stamp is not None and stamp <= self.stamp:
+        if self.stream_stamp is not None and stamp <= self.stream_stamp:
             return self.reject("duplicate or out-of-order observation")
         persons = payload.get("persons")
-        if not isinstance(persons, list) or not persons:
+        if not isinstance(persons, list):
             return self.reject("missing persons")
         now = time.monotonic()
+        if not persons:
+            self.stream_stamp, self.input_error = stamp, ""
+            self.hand_error = "waiting for person"
+            self.ages.append(round(age, 2))
+            return False
         try:
             targets = self.select(persons, now)
         except ValueError as exc:
-            return self.reject(str(exc))
-        self.stamp, self.input_error = stamp, ""
+            reason = str(exc)
+            if reason.startswith("pose hands not enabled"):
+                return self.reject(reason)
+            # Valid timestamped pose2d frame arrived, but hand is temporarily occluded/edge-on:
+            # keep stream ready so execute() works before walking into frame and occlusion holds cleanly.
+            self.stream_stamp, self.input_error = stamp, ""
+            self.hand_error = reason
+            self.rejects.append(reason)
+            self.ages.append(round(age, 2))
+            return False
+        self.stream_stamp = self.stamp = stamp
+        self.input_error = self.hand_error = ""
         self.ages.append(round(age, 2))
         if self.state != "running":
             return False
@@ -322,7 +354,8 @@ class _Stream:
             "state": self.state, "paused": self.state != "running", "armed": self.state == "armed",
             "topic": self.topic, "topic_in": [{"topic": self.topic, "format": "sensor/pose2d"}],
             "input_ready": self.ready(), "input_error": self.input_error,
-            "person_id": self.person_id, "input_timestamp": self.stamp,
+            "hand_error": self.hand_error,
+            "person_id": self.person_id, "input_timestamp": self.stream_stamp,
             "obs_age_ms": {"samples": len(ages), "last": self.ages[-1] if ages else None,
                            "max": ages[-1] if ages else None,
                            "p99": ages[int(len(ages) * 0.99)] if ages else None},

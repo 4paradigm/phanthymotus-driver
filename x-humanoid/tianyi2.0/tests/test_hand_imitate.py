@@ -184,18 +184,13 @@ def test_gate_and_pause(rig):
     assert rig.messages()[-1].position[0] == pytest.approx(0.45)
 
 
-@pytest.mark.parametrize("bad", ["future", "old", "body", "invisible", "nan", "missing", "zero"])
+@pytest.mark.parametrize("bad", ["future", "old", "body", "missing", "zero"])
 def test_invalid_observation_cannot_arm_or_drive(rig, bad):
     rig.call("start", input_topic="/camera/pose")
     p = person(True)
     frame = rig.frame(p, age={"future": -1, "old": 2}.get(bad, 0))
     if bad == "body":
         p["keypoints"] = p["keypoints"][:17]
-    if bad == "invisible":
-        for point in p["keypoints"][17:38]:
-            point[2] = 0
-    if bad == "nan":
-        p["keypoints"][20][0] = float("nan")
     if bad == "missing":
         del frame["timestamp"]
     if bad == "zero":
@@ -213,14 +208,43 @@ def test_invalid_observation_cannot_arm_or_drive(rig, bad):
     assert not rig.messages()
 
 
+@pytest.mark.parametrize("occluded", ["empty", "invisible", "nan", "edge_on"])
+def test_occluded_or_edge_on_hand_arms_cleanly_and_holds(rig, occluded):
+    rig.call("start", input_topic="/camera/pose")
+    p = person(True)
+    if occluded == "invisible":
+        for point in p["keypoints"][17:38]:
+            point[2] = 0
+    elif occluded == "nan":
+        p["keypoints"][20][0] = float("nan")
+    elif occluded == "edge_on":
+        # Collapse palm width (x -> 0.05*x) to simulate 90-degree sideways hand flip
+        for point in p["keypoints"][17:38]:
+            point[0] = point[0] * 0.05
+    frame = rig.frame() if occluded == "empty" else rig.frame(p)
+    assert not rig.plugin.accept(frame)
+    # Stream is fresh so operator can click execute before walking into frame!
+    assert rig.call("execute", confirm_motion=True)["state"] == "running"
+    assert not rig.messages()
+    # Once hand appears, tracking starts immediately.
+    assert rig.send(person(True))
+    assert len(rig.messages()) == 1
+    # Re-entering occlusion/edge-on holds last pose without sending junk.
+    frame2 = rig.frame() if occluded == "empty" else rig.frame(p)
+    assert not rig.plugin.accept(frame2)
+    assert len(rig.messages()) == 1
+
+
 def test_person_lock_rate_filter_and_watchdog(rig):
     rig.run()
     a, b = person(), person(True, pid=2, score=10)
     assert rig.send(a)
     assert not rig.send(b, a)
     assert rig.call("info")["person_id"] == 1
-    assert not rig.send(b)
-    assert rig.send(b, dt=0.51)
+    # Bystander within 1.2s grace period cannot hijack control
+    assert not rig.send(b, dt=0.5)
+    assert rig.call("info")["person_id"] == 1
+    assert rig.send(b, dt=1.25)
     assert not rig.send(b, dt=0.01)
     info = rig.call("info")
     assert info["person_id"] == 2 and info["commands"] == 2
@@ -234,6 +258,38 @@ def test_person_lock_rate_filter_and_watchdog(rig):
     assert info["commands"] == len(rig.messages()) == 2
     assert not info["input_ready"] and info["obs_age_ms"]["samples"] > 0
     assert rig.call("info") == info
+    # Hand reappears after watchdog hold: automatically resumes tracking!
+    assert rig.send(person(False, pid=2))
+    assert len(rig.messages()) == 3
+    assert not rig.call("info")["control_stream"]["right"]["holding"]
+
+
+def test_yuqiang_stress_flip_shake_and_multi_hand(rig):
+    import math
+    target, cfg = rig.mod.hand_target, rig.mod.Settings()
+    for closed in (False, True):
+        base = hand(closed)
+        ref = target(base, cfg)
+        # 1. Palm <-> back-of-hand flip (horizontal mirror x -> -x)
+        flipped = [[-x, y, v] for x, y, v in base]
+        assert target(flipped, cfg) == pytest.approx(ref, abs=1e-6)
+        # 2. Shake / translate / scale (0.5x..2.5x) / rotate (±40 deg)
+        for scale, deg, dx, dy in ((0.6, 35, 240, -120), (2.2, -40, -180, 310)):
+            rad = math.radians(deg)
+            c, s = math.cos(rad), math.sin(rad)
+            transformed = [[(x * c - y * s) * scale + dx, (x * s + y * c) * scale + dy, v]
+                           for x, y, v in base]
+            assert target(transformed, cfg) == pytest.approx(ref, abs=1e-6)
+    # 3. Multi-hand: operator puts BOTH hands in frame + bystander puts hands in frame
+    rig.run(bound_side="right", mirror=True)
+    # Operator left=open, right=closed -> robot right tracks operator left (open)
+    assert rig.send(person(left=False, right=True, pid=1))
+    assert rig.messages()[-1].position == pytest.approx([1.0] * 6)
+    # Bystander (pid=2) enters with bigger/higher-score closed hand -> ignored while pid=1 visible
+    bystander = person(left=True, right=True, pid=2, score=99)
+    assert not rig.send(person(left=False, right=True, pid=1), bystander)
+    assert rig.call("info")["person_id"] == 1
+    assert len(rig.messages()) == 1
 
 
 def test_ema_step_and_deadband(rig):
