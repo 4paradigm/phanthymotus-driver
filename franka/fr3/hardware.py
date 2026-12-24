@@ -35,6 +35,14 @@ def _joints(values, name):
     return list(values)
 
 
+def _joint_target(values):
+    target = _joints(values, "target_rad")
+    for index, (value, low, high) in enumerate(zip(target, JOINT_LOWER, JOINT_UPPER), 1):
+        if not low + JOINT_MARGIN <= value <= high - JOINT_MARGIN:
+            raise ValueError(f"J{index} target is outside the permitted FR3 range")
+    return target
+
+
 def canonical_ip(value):
     """Validate an IP literal; equivalent addresses share one hardware session."""
     if not isinstance(value, str) or not value.strip() or "%" in value:
@@ -47,7 +55,7 @@ def canonical_ip(value):
 
 
 class RobotSession:
-    """Supervise a single SDK owner and arbitrate one finite motion at a time."""
+    """Supervise a single SDK owner and arbitrate one motion at a time."""
 
     def __init__(self, address, *, reader_path=None, process_factory=subprocess.Popen,
                  connect_timeout=5.0, stale_after=2.0, retry_delay=1.0,
@@ -171,10 +179,7 @@ class RobotSession:
     def move(self, owner, target_rad, speed_rad_s=math.radians(5),
              tolerance_rad=math.radians(0.5), timeout_s=120.0):
         """Submit one target in radians; never queue or replay a robot command."""
-        target = _joints(target_rad, "target_rad")
-        for index, (value, low, high) in enumerate(zip(target, JOINT_LOWER, JOINT_UPPER), 1):
-            if not low + JOINT_MARGIN <= value <= high - JOINT_MARGIN:
-                raise ValueError(f"J{index} target is outside the permitted FR3 range")
+        target = _joint_target(target_rad)
         for name, value, low, high in (
                 ("speed_rad_s", speed_rad_s, math.radians(0.1), math.radians(10)),
                 ("tolerance_rad", tolerance_rad, 0.0, math.radians(1)),
@@ -213,25 +218,57 @@ class RobotSession:
                     (end, *(q for point in controls for q in point))))
         return self._submit_motion(owner, segments[-1][1][-1], "TIMED", fields, timeout_s)
 
+    def start_servo(self, owner, *, max_speed_rad_s=0.6, watchdog_s=0.5):
+        """Start an owned native 1 kHz stream; targets are never replayed on this channel."""
+        for name, value, low, high in (
+                ("max_speed_rad_s", max_speed_rad_s, 0.05, 1.45),
+                ("watchdog_s", watchdog_s, 0.1, 5.0)):
+            if type(value) not in (int, float) or not low <= value <= high:
+                raise ValueError(f"{name} is outside its permitted range")
+        # The initial deadline covers startup only; the native watchdog guards running streams.
+        return self._submit_motion(owner, None, "SERVO_START", (max_speed_rad_s, watchdog_s), 0)
+
+    def send_servo_target(self, owner, command_id, target_rad):
+        """Send the newest target only to an active stream; reject terminal/stale IDs."""
+        target = _joint_target(target_rad)
+        with self._changed:
+            self._check_control_locked(owner, "SERVO_TARGET")
+            record = self._motions.get(self._active)
+            if (record is None or self._active != command_id or record["owner"] != owner
+                    or record["_verb"] != "SERVO_START"):
+                raise RuntimeError("No active servo session matches command_id")
+            if record["status"] not in ("submitted", "accepted", "running"):
+                raise RuntimeError(record["error"] or "Servo session is no longer active")
+            self._send_locked("SERVO_TARGET " + command_id + " "
+                              + " ".join(format(value, ".17g") for value in target))
+            record["target"] = target
+
+    def _check_control_locked(self, owner, verb):
+        if owner not in self._owners:
+            raise RuntimeError("Control card does not own this session")
+        if self._closing or self._stop.is_set():
+            raise RuntimeError("Franka session is stopping")
+        if verb == "STOP":
+            return
+        if (self._state != "connected" or self._connection_broken or self._received is None
+                or time.monotonic() - self._received > self._stale_after):
+            raise RuntimeError("Fresh robot state is required before motion")
+        if not self._sample.get("control_ready", False):
+            raise RuntimeError(self._sample.get("control_error")
+                               or "Native backend does not support joint control")
+        if (verb in ("SERVO_START", "SERVO_TARGET")
+                and "joint_servo" not in self._sample.get("capabilities", ())):
+            raise RuntimeError("Native backend does not support joint_servo")
+
     def _submit_motion(self, owner, target, verb, fields, timeout_s, *, validate=None, stop=False):
         """Atomically validate ownership/state and submit one non-replayed command."""
         with self._changed:
-            if owner not in self._owners:
-                raise RuntimeError("Control card does not own this session")
-            if self._closing or self._stop.is_set():
-                raise RuntimeError("Franka session is stopping")
+            self._check_control_locked(owner, verb)
             if stop and self._active is not None:
                 command_id = self._active
                 self._motions[command_id]["_stop_ack_required"] = True
                 self._stop_motion_locked(command_id)
                 return command_id
-            if not stop and (self._state != "connected" or self._connection_broken
-                    or self._received is None
-                    or time.monotonic() - self._received > self._stale_after):
-                raise RuntimeError("Fresh robot state is required before motion")
-            if not stop and not self._sample.get("control_ready", False):
-                raise RuntimeError(self._sample.get("control_error")
-                                   or "Native backend does not support joint control")
             if self._active is not None:
                 raise RuntimeError("This robot already has an active motion; stop it before another move")
             if validate is not None:
@@ -248,7 +285,7 @@ class RobotSession:
             command_id = uuid.uuid4().hex
             self._motions[command_id] = {
                 "command_id": command_id, "status": "submitted", "target": target,
-                "owner": owner, "error": None, "consumed": False,
+                "owner": owner, "error": None, "consumed": False, "_verb": verb,
                 "_deadline": time.monotonic() + timeout_s + self._motion_stop_timeout,
             }
             self._active = self._latest_motion = command_id
@@ -305,6 +342,8 @@ class RobotSession:
         if record["status"] == "stopping" or record["status"] in TERMINAL_STATUSES:
             return
         record["status"] = "stopping"
+        if record["_verb"] == "SERVO_START":
+            record.pop("_deadline", None)  # STOP can preempt startup.
         record["_stop_deadline"] = time.monotonic() + self._motion_stop_timeout
         self._send_locked("STOP " + command_id)
 
@@ -380,6 +419,11 @@ class RobotSession:
         if control_error is not None and not isinstance(control_error, str):
             raise ValueError("Reader control_error must be text or null")
         sample.update(control_ready=ready, control_error=control_error)
+        if "capabilities" in record:
+            capabilities = record["capabilities"]
+            if not isinstance(capabilities, list) or not all(isinstance(item, str) for item in capabilities):
+                raise ValueError("Reader capabilities must be a list of strings")
+            sample["capabilities"] = capabilities
         for name in ("rt_kernel", "sched_fifo"):
             if name in record:
                 if not isinstance(record[name], bool):
@@ -417,7 +461,8 @@ class RobotSession:
     def _accept_event(self, event):
         kind, status, command_id = (event.get(key) for key in ("event", "status", "command_id"))
         valid = {"motion": {"accepted", "running", *TERMINAL_STATUSES},
-                 "stop": {"stopped", "idle", "failed"}}
+                 "stop": {"stopped", "idle", "failed"},
+                 "servo": {"rejected"}}
         if (not isinstance(kind, str) or kind not in valid
                 or not isinstance(status, str) or status not in valid[kind]
                 or not isinstance(command_id, str)):
@@ -434,6 +479,12 @@ class RobotSession:
             if command_id != self._active:
                 return  # Delayed/duplicate events can never complete a new move.
             record = self._motions[command_id]
+            if kind == "servo":
+                # A rejected target does not end the native control loop.
+                if record["_verb"] == "SERVO_START":
+                    record["error"] = error or "Native backend rejected servo target"
+                    self._stop_motion_locked(command_id)
+                return
             if maximum is not None:
                 record["max_error"] = maximum
             if kind == "stop":
@@ -442,9 +493,13 @@ class RobotSession:
                 else:
                     record["stop_status"] = status
             elif status in TERMINAL_STATUSES:
+                if record["_verb"] == "SERVO_START" and record["error"] and status != "failed":
+                    status, error = "rejected", record["error"]
                 self._finish_locked(status, error)
             elif record["status"] != "stopping":
                 record["status"] = status
+                if record["_verb"] == "SERVO_START" and status == "running":
+                    record.pop("_deadline", None)
             self._changed.notify_all()
 
     def _stream(self, process):
@@ -488,7 +543,7 @@ class RobotSession:
                         motion = self._motions[self._active]
                         if now > motion.get("_stop_deadline", math.inf):
                             raise TimeoutError("Motion stop was not acknowledged before its deadline")
-                        if now > motion["_deadline"]:
+                        if now > motion.get("_deadline", math.inf):
                             raise TimeoutError("Motion completion was not acknowledged before its deadline")
                 if last_valid is None and now - started > self._connect_timeout:
                     raise TimeoutError("Timed out waiting for the first robot state; check IP, FCI and SDK compatibility")
@@ -532,7 +587,7 @@ class RobotSession:
                     self._had_motion = False
                     self._process = process
                 self._stream(process)
-            except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+            except (OSError, ValueError, TypeError, OverflowError, RecursionError, NativeCommandChannelError) as exc:
                 with self._changed:
                     self._break_locked(str(exc))
             finally:

@@ -1,4 +1,4 @@
-"""FR3 synchronous chunks: real servo and ControlSink, no ROS or native process."""
+"""Shared offline FR3 harness and synchronous chunks: real Servo and ControlSink."""
 
 import copy
 import importlib
@@ -94,7 +94,8 @@ class Backend:
         self.clock = clock
         self.gripper = gripper
         self.sample = (dict(width=.08, max_width=.08, is_grasped=False, temperature=32) if gripper
-                       else dict(q=Q, q_d=Q, dq=STILL, tau_J=STILL, robot_mode=1))
+                       else dict(q=Q, q_d=Q, dq=STILL, tau_J=STILL, robot_mode=1,
+                                 capabilities=["joint_position", "joint_servo"]))
         self.calls = []
         self.records = {}
         self.latest = None
@@ -120,6 +121,15 @@ class Backend:
 
     def move_timed(self, owner, segments, speed_rad_s, tolerance_rad, timeout_s):
         return self.record("TIMED", owner, segments, speed_rad_s, tolerance_rad, timeout_s)
+
+    def start_servo(self, owner, *, max_speed_rad_s, watchdog_s):
+        self.servo_owner = owner
+        return self.record("SERVO", owner, max_speed_rad_s, watchdog_s)
+
+    def send_servo_target(self, owner, command_id, target_rad):
+        assert owner is self.servo_owner and command_id == self.latest
+        assert self.motion()["status"] not in TERMINAL | {"stopping"}
+        self.calls.append(("TARGET", (owner, command_id, tuple(target_rad)), {}))
 
     def command(self, owner, action, **parameters):
         assert action in {"set_position", "grasp"}, "Servo must not home the gripper"
@@ -266,15 +276,15 @@ def hardware(ros, monkeypatch, request):
 
 @pytest.fixture
 def servo(hardware):
-    hardware.call("start", input_topic=INPUT, confirm_motion=True)
+    hardware.call("start", input_topic=INPUT, confirm_motion=True, mode="sync_chunk")
     hardware.tick(10, arm={}, hand={})
     assert hardware.ready[-1]["ready"]
     return hardware
 
 
-def open_owned(harness, instance=CARD, ip=IP):
+def open_owned(harness, instance=CARD, ip=IP, *, mode="sync_chunk"):
     reply = harness.plugin.call_tool("servo", dict(action="start", instance_id=instance, robot_ip=ip,
-                                                   input_topic=f"{INPUT}_{instance}", confirm_motion=True))
+                                                   input_topic=f"{INPUT}_{instance}", confirm_motion=True, mode=mode))
     assert reply["state"] == "running"
     return tuple(manager._sessions[ip][0] for manager in harness.managers)
 
@@ -392,7 +402,7 @@ def test_without_motion_confirmation_no_command_subscription_or_motion(hardware)
 def test_conflicting_normalized_topics_do_not_start_second_instance(hardware):
     plugin = hardware.plugin
     first = plugin.call_tool("servo", dict(action="start", instance_id="a-b", robot_ip=IP,
-                                         input_topic=INPUT, confirm_motion=True))
+                                         input_topic=INPUT, confirm_motion=True, mode="sync_chunk"))
     assert first["state"] == "running"
     assert first["control_interface"]["sync_chunk"]["ready_topic"] == "/franka/a_b/sync/ready"
     conflict = plugin.call_tool("servo", dict(action="start", instance_id="a_b", robot_ip="192.0.2.4",
@@ -524,6 +534,7 @@ def test_locked_control_contract(servo):
     from franka.fr3.hardware import JOINT_LOWER, JOINT_UPPER
 
     raw = DriverBundle([servo.plugin]).dispatch("servo", {"action": "info", "instance_id": CARD})["control_interface"]
+    assert servo.call("info")["mode"] == "sync_chunk"
     d = parse_descriptor(raw)
     assert d.mode == "joint_position" and d.dof == 8
     assert raw["units"] == {"angle": "rad", "gripper": "normalized", "time": "s"}

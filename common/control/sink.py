@@ -13,7 +13,7 @@ for.
   1. contract        schema / mode / dof / unit quaternions      → REJECTED
   2. freshness       ttl expiry, stale observation, seq regress  → DROPPED
   3. arbitration     priority, then latest seq                   → DROPPED
-  4. step clamp      max_delta_per_step                          → CLAMPED
+  4. step clamp      max_delta_per_step, optional velocity cap   → CLAMPED
   5. hard limits     position bounds, max_velocity               → REJECTED
   6. collision       *not implemented* — see below
   7. force-torque    per-axis absolute threshold                 → ABORTED
@@ -78,6 +78,7 @@ fake clock on a laptop. See tests/test_control_sink.py.
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -173,6 +174,9 @@ class ControlSink:
         sync_buffered: validate buffered sync steps at the nominal control period,
             not the interval between their arrivals. Use only when apply buffers
             the chunk and the backend schedules its own bounded execution.
+        clamp_joint_velocity: for continuous joint positions, reject raw out-of-bounds
+            targets and cap each step by max_velocity times elapsed monotonic time.
+            Sync steps retain their strict velocity check.
     """
 
     def __init__(
@@ -192,12 +196,15 @@ class ControlSink:
         min_stamp_ms: float | None = None,
         require_live_lease: bool = False,
         sync_buffered: bool = False,
+        clamp_joint_velocity: bool = False,
     ):
         self.descriptor: Descriptor = (
             descriptor if isinstance(descriptor, Descriptor) else parse_descriptor(descriptor)
         )
         if escalate_after < 1:
             raise ValueError("escalate_after must be at least 1")
+        if clamp_joint_velocity and self.descriptor.mode != "joint_position":
+            raise ValueError("clamp_joint_velocity requires joint_position")
 
         # Where the orientations live. Derived once: the descriptor is frozen
         # precisely so cached values like this cannot go stale under a running
@@ -231,6 +238,7 @@ class ControlSink:
         self._min_stamp_ms = min_stamp_ms
         self._require_live_lease = require_live_lease
         self._sync_buffered = sync_buffered
+        self._clamp_joint_velocity = clamp_joint_velocity
 
         # Last command actually applied — the baseline for step clamping and
         # for the velocity check.
@@ -316,10 +324,17 @@ class ControlSink:
         if prior is not None and not same:
             return self._count(self._sync_contender(message, step, int(priority), wall))
 
+        dt = None
         if step is not None:
             outcome = self._check_sync_step(message, step, now, wall)
             if outcome is not None:
                 return self._count(self._sync_reject(outcome, wall))
+        elif self._clamp_joint_velocity and self._last_apply_ms is not None:
+            if now <= self._last_apply_ms:
+                return self._count(Outcome(
+                    Verdict.DROPPED, "command arrived without advancing clock since previous apply"
+                ))
+            dt = (now - self._last_apply_ms) / 1000.0
         outcome = self._check_arbitration(message, now, record=step is None)
         if outcome is not None:
             return self._count(self._sync_reject(outcome, wall))
@@ -327,11 +342,12 @@ class ControlSink:
         values = tuple(float(v) for v in message["values"])
         warnings: list[str] = []
 
-        previous, dt = self._last_values, None
-        if step is not None:
+        previous = self._last_values
+        if step is not None or self._clamp_joint_velocity:
             outcome = self._check_positions(values)
             if outcome is not None:
                 return self._count(self._sync_reject(outcome, wall))
+        if step is not None:
             if prior is None:
                 previous = self._measured.values
             elif self._sync_buffered and now < self._last_apply_ms:
@@ -344,6 +360,8 @@ class ControlSink:
             else:
                 dt = (now - self._last_apply_ms) / 1000.0
             values, clamped = self._clamp_step(values, previous)
+        elif dt is not None:
+            values, clamped = self._clamp_step(values, velocity_dt=dt)
         else:
             values, clamped = self._clamp_step(values)
         if clamped:
@@ -351,8 +369,7 @@ class ControlSink:
                 f"step clamped on {len(clamped)} joint(s): {', '.join(clamped)}"
             )
 
-        outcome = (self._check_hard_limits(values, now) if step is None
-                   else self._check_hard_limits(values, now, previous, dt=dt))
+        outcome = self._check_hard_limits(values, now, previous, dt=dt)
         if outcome is not None:
             return self._count(self._sync_reject(outcome, wall))
 
@@ -444,7 +461,7 @@ class ControlSink:
                     self._last_watchdog_ms = now
                 if self._on_watchdog is not None:
                     self._on_watchdog()
-                return self._count(Outcome(Verdict.DROPPED, "applied command or observation expired; holding"))
+                return Outcome(Verdict.DROPPED, "applied command or observation expired; holding")
         if since < self.descriptor.watchdog_ms:
             return None
         self._command_expires_ms = None
@@ -917,7 +934,7 @@ class ControlSink:
         self._holder_priority = int(message.get("priority", 0))
         self._holder_seen_ms = now
 
-    def _clamp_step(self, values: tuple[float, ...], previous_values=None):
+    def _clamp_step(self, values: tuple[float, ...], previous_values=None, *, velocity_dt=None):
         """4. Limit how far one step may move. Clamp, do not reject.
 
         A clamped point is still going where the policy meant to go, just more
@@ -926,6 +943,10 @@ class ControlSink:
         """
         previous_values = self._last_values if previous_values is None else previous_values
         limits = self.descriptor.max_delta_per_step
+        velocities = self.descriptor.max_velocity if velocity_dt is not None else None
+        if velocities is not None:
+            travel = tuple(speed * velocity_dt for speed in velocities)
+            limits = travel if limits is None else tuple(map(min, limits, travel))
         if limits is None or previous_values is None:
             return values, []
 
@@ -943,9 +964,14 @@ class ControlSink:
             delta = want - previous
             if delta > limit:
                 out[i] = previous + limit
-                clamped.append(self.descriptor.joint_names[i])
             elif delta < -limit:
                 out[i] = previous - limit
+            # Round both travel and target inward on a speed overshoot: near zero
+            # one target ULP alone can disappear when subtracting the baseline.
+            if velocities is not None and abs(out[i] - previous) / velocity_dt > velocities[i]:
+                step = math.copysign(math.nextafter(limit, 0.), delta)
+                out[i] = math.nextafter(previous + step, previous)
+            if out[i] != want:
                 clamped.append(self.descriptor.joint_names[i])
 
         # An orientation is clamped as an angle, not component by component.

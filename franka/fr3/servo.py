@@ -1,4 +1,4 @@
-"""FR3 synchronized arm and Hand control. Each lease owns both native sessions."""
+"""FR3 continuous and synchronized control. Each lease owns both native sessions."""
 
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ from common.vendor_runtime import action_schema, tool
 from franka.fr3.arm_ips import mapping
 from franka.fr3.device import FrankaPlugin, JOINT_NAMES as ARM_NAMES
 from franka.fr3.gripper_hardware import GripperSession
+from franka.fr3.servo_hand import ContinuousHand, GRASP_OFF, GRASP_ON, HAND_OPEN, HAND_SPEED, HAND_TOLERANCE
+from franka.fr3.servo_reset import RESET_PROPERTIES, reset_to_work
 from hardware import JOINT_LOWER, JOINT_MARGIN, JOINT_UPPER, SessionManager, TERMINAL_STATUSES
 
 
@@ -28,8 +30,13 @@ LOWER = tuple(q + JOINT_MARGIN for q in JOINT_LOWER)
 UPPER = tuple(q - JOINT_MARGIN for q in JOINT_UPPER)
 HZ, WATCHDOG_MS = 14.0, 500
 ARM_SPEED, ARM_TOLERANCE = 1.45, math.radians(.1)
-HAND_OPEN, HAND_SPEED, HAND_TOLERANCE = .08, .1, .001
-GRASP_ON, GRASP_OFF = .35, .15
+SERVO_SETTINGS = {
+    "mode": dict(type="string", enum=["continuous", "sync_chunk"], default="continuous", title="执行模式"),
+    "expected_hz": dict(type="number", minimum=5, maximum=100, default=15, title="连续控制频率 (Hz)"),
+    "max_speed_rad_s": dict(type="number", minimum=.05, maximum=ARM_SPEED, default=.6, title="连续关节限速 (rad/s)"),
+    "max_obs_age_ms": dict(type="integer", minimum=200, maximum=15000, default=5000, title="连续观测有效期 (ms)"),
+    "watchdog_ms": dict(type="integer", minimum=100, maximum=5000, default=WATCHDOG_MS, title="连续看门狗 (ms)"),
+}
 # The native TIMED backend adds a one-second stationary lead and requires
 # another two seconds of timeout margin for physical settling.
 TIMED_LEAD, SETTLE_MARGIN = 1., 2.
@@ -39,9 +46,27 @@ READY_FORMAT, RECEIPT_FORMAT = "sync/ready", "sync/receipt"
 TOPIC = re.compile(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+")
 
 
-def build_descriptor(namespace="franka", instance_id="servo"):
-    prefix = f"/{namespace.strip('/') or 'franka'}/{instance_id.replace('-', '_')}"
-    return {
+def _settings(selection):
+    values = {k: selection.get(k, spec["default"]) for k, spec in SERVO_SETTINGS.items()}
+    if values["mode"] not in SERVO_SETTINGS["mode"]["enum"]:
+        raise ValueError("mode must be continuous or sync_chunk")
+    for key, spec in SERVO_SETTINGS.items():
+        if key == "mode":
+            continue
+        value = values[key]
+        types = (int,) if spec["type"] == "integer" else (int, float)
+        if type(value) not in types or not spec["minimum"] <= value <= spec["maximum"]:
+            raise ValueError(f"{key} must be a {spec['type']} in [{spec['minimum']}, {spec['maximum']}]")
+    return values
+
+
+def build_descriptor(namespace="franka", instance_id="servo", **settings):
+    cfg = _settings(settings)
+    sync = cfg["mode"] == "sync_chunk"
+    rate = (dict(max_hz=HZ, expected_hz=HZ, watchdog_ms=WATCHDOG_MS, max_obs_age_ms=500) if sync else
+            dict(max_hz=100, expected_hz=cfg["expected_hz"], watchdog_ms=cfg["watchdog_ms"],
+                 max_obs_age_ms=cfg["max_obs_age_ms"]))
+    descriptor = {
         "control_interface": "motus.control/1", "mode": "joint_position", "dof": 8,
         "joint_names": list(JOINT_NAMES),
         "units": {"angle": "rad", "gripper": "normalized", "time": "s"},
@@ -50,15 +75,19 @@ def build_descriptor(namespace="franka", instance_id="servo"):
                     "unit": "rad" if name == "arm" else "normalized"}
                    for name, offset, count in (("arm", 0, 7), ("gripper", 7, 1))],
         "limits": {"lower": [*LOWER, 0.], "upper": [*UPPER, 1.],
-                   "max_velocity": [ARM_SPEED] * 7 + [20.],
-                   "max_delta_per_step": [.1] * 7 + [1.]},
-        "rate": {"max_hz": HZ, "expected_hz": HZ, "watchdog_ms": WATCHDOG_MS, "max_obs_age_ms": 500},
+                   "max_velocity": [ARM_SPEED if sync else cfg["max_speed_rad_s"]] * 7 + [20.],
+                   "max_delta_per_step": [.1 if sync else .25] * 7 + [1.]},
+        "rate": rate,
         "force_torque": None, "urdf_ref": "model",
-        "sync_chunk": {"schema": SYNC_SCHEMA, "ready_topic": prefix + "/sync/ready",
-                       "receipt_topic": prefix + "/sync/receipt", "max_infer_wait_ms": 5000,
-                       "max_state_drift": [.03] * 7 + [.05], "max_exec_steps": 50,
-                       "chunk_deadline_ms": 45_000},
     }
+    if sync:
+        prefix = f"/{namespace.strip('/') or 'franka'}/{instance_id.replace('-', '_')}"
+        descriptor["sync_chunk"] = {
+            "schema": SYNC_SCHEMA, "ready_topic": prefix + "/sync/ready",
+            "receipt_topic": prefix + "/sync/receipt", "max_infer_wait_ms": 5000,
+            "max_state_drift": [.03] * 7 + [.05], "max_exec_steps": 50, "chunk_deadline_ms": 45_000,
+        }
+    return descriptor
 
 
 def _in_bounds(q):
@@ -148,6 +177,9 @@ class _Run:
     blocked: threading.Event = field(default_factory=threading.Event)
     arm: object = None
     hand: object = None
+    continuous_hand: ContinuousHand | None = None
+    servo_id: str | None = None
+    last_warn_at: float = -math.inf
     sink: ControlSink | None = None
     node: object = None
     publishers: dict = field(default_factory=dict)
@@ -198,15 +230,18 @@ class FrankaServoPlugin:
         self._cards = {}
         self._closed = False
         self._fields = ("arm",) if self._controller is not None else ("robot_ip", "manual_robot_ip")
-        self._defaults = {key: config[key] for key in self._fields if key in config}
+        self._defaults = {key: config[key] for key in self._fields if key in config} | _settings(config)
+        self._fields += tuple(SERVO_SETTINGS)
 
     def _wall_ms(self):
         return int(self._wall() * 1000)
 
     def get_tools(self):
         schema = action_schema({"pause": ([], "Stop the FR3 arm and Hand."),
-                                "resume": ([], "Resume accepting fresh synchronous chunks.")},
-                               {"confirm_motion": {"type": "boolean", "const": True},
+                                "resume": ([], "Resume accepting fresh commands."),
+                                "reset_to_work": (["confirm_motion", *RESET_PROPERTIES],
+                                                  "Move to the work pose while idle or paused.")},
+                               {**RESET_PROPERTIES, "confirm_motion": {"type": "boolean", "const": True},
                                 "input_topic": {"type": "string"},
                                 "input_topics": {"type": "array", "items": {"type": "string"}, "minItems": 1}})
         schema.update({"x-is-dangerous": True, "x-resource": ["arm", "gripper"],
@@ -230,7 +265,8 @@ class FrankaServoPlugin:
                                               "advanced": True, "title": "手动 IP"}}
         properties["confirm_motion"] = {"type": "boolean", "scope": "instance", "default": False,
                                         "title": "确认允许 Servo 运动"}
-        definition = tool(self.PREFIX, "actuator", "FR3 七轴与夹爪同步块控制。", schema,
+        properties.update({key: dict(copy.deepcopy(spec), scope="instance") for key, spec in SERVO_SETTINGS.items()})
+        definition = tool(self.PREFIX, "actuator", "FR3 七轴与夹爪连续伺服或同步块控制。", schema,
                           topic_in=[{"format": INPUT_FORMAT}], topic_out=[{"format": STATE_FORMAT}])
         definition.update(multiInstance=True, configSchema={"type": "object", "properties": properties,
                                                               "required": [self._fields[0]]})
@@ -242,22 +278,27 @@ class FrankaServoPlugin:
 
     def _describe(self, key, card):
         run = card.run
-        descriptor = copy.deepcopy(run.descriptor) if run else build_descriptor(self._namespace, key)
+        descriptor = (copy.deepcopy(run.descriptor) if run else
+                      build_descriptor(self._namespace, key, **{**self._defaults, **card.selection}))
         topics = self._topics(key, descriptor)
         if run is None:
             state = "error" if card.stop_error else "idle"
         else:
             state = ("error" if run.stop_fault else "stopping" if run.close_deadline is not None or run.stop_after
                      else "paused" if run.blocked.is_set() else "running")
-        return {"state": state, "input": run.input_topic if run else "",
+        return {"state": state, "paused": bool(run and run.blocked.is_set()),
+                "mode": "sync_chunk" if "sync_chunk" in descriptor else "continuous",
+                "input": run.input_topic if run else "",
+                "topic_in": [{"format": INPUT_FORMAT, "topic": run.input_topic}] if run else [{"format": INPUT_FORMAT}],
                 "topic_out": [{"topic": topics[STATE_FORMAT], "format": STATE_FORMAT}],
                 "control_interface": descriptor, "control_descriptor": descriptor,
                 "error": run.error if run else card.stop_error}
 
     def _topics(self, key, descriptor):
-        sync = descriptor["sync_chunk"]
-        return {STATE_FORMAT: f"/{self._namespace}/{key.replace('-', '_')}/state/joint",
-                READY_FORMAT: sync["ready_topic"], RECEIPT_FORMAT: sync["receipt_topic"]}
+        topics = {STATE_FORMAT: f"/{self._namespace}/{key.replace('-', '_')}/state/joint"}
+        if sync := descriptor.get("sync_chunk"):
+            topics.update({READY_FORMAT: sync["ready_topic"], RECEIPT_FORMAT: sync["receipt_topic"]})
+        return topics
 
     def _selected(self, selection, *, connect=False):
         if self._controller is not None:
@@ -276,7 +317,7 @@ class FrankaServoPlugin:
     def dispatch(self, action, args):
         if args.get("_tool_name", self.PREFIX) != self.PREFIX:
             return None
-        if action not in ("start", "config", "info", "pause", "resume", "stop"):
+        if action not in ("start", "config", "info", "pause", "resume", "stop", "reset_to_work"):
             return None
         key = args.get("instance_id")
         concrete_instance = key is not None and key != ""
@@ -288,6 +329,7 @@ class FrankaServoPlugin:
                     raise ValueError("confirm_motion must be a boolean")
                 with self._lock:
                     selection = {**self._defaults, **supplied}
+                    _settings(selection)
                     self._selected(selection)
                     self._defaults = selection
             except (RuntimeError, ValueError) as exc:
@@ -316,14 +358,24 @@ class FrankaServoPlugin:
         if action in ("pause", "stop"):
             return self._halt(key, card, action)
         with card.lock:
-            if action in ("config", "start"):
+            if action in ("config", "start", "reset_to_work"):
                 selection = {**defaults, **card.selection, **supplied}
                 try:
                     if invalid_confirm:
                         raise ValueError("confirm_motion must be a boolean")
+                    _settings(selection)
                     if card.run is not None and selection != card.selection:
-                        raise ValueError("Stop Servo before changing its controller")
+                        raise ValueError("Stop Servo before changing its configuration")
                     self._selected(selection)
+                    if action == "reset_to_work":
+                        if args.get("confirm_motion") is not True:
+                            raise ValueError("reset_to_work requires confirm_motion=true")
+                        run = card.run
+                        if card.stop_error or (run and (not run.blocked.is_set() or run.stop_after is not None
+                                                       or run.stop_fault or run.close_deadline is not None)):
+                            raise RuntimeError("reset_to_work requires idle or a confirmed paused Servo")
+                        result = reset_to_work(self, card, selection, args, epoch)
+                        return {**self._describe(key, card), **result}
                     if action == "start":
                         self._open(key, card, selection, args, epoch, concrete_instance)
                     elif args.get("confirm_motion") is True:
@@ -332,7 +384,7 @@ class FrankaServoPlugin:
                           (card.confirmed_endpoint is not None and
                            self._selected(selection, connect=True) != card.confirmed_endpoint)):
                         card.confirmed_endpoint = None
-                except (RuntimeError, ValueError) as exc:
+                except (RuntimeError, ValueError, OSError) as exc:
                     if action == "config":
                         card.confirmed_endpoint = None
                     return {"state": "error", "adapter_ok": False, "message": str(exc)}
@@ -344,6 +396,7 @@ class FrankaServoPlugin:
                             run.close_deadline is not None or run.stop_fault or run.stop_after):
                         return {"state": "error", "message": "Wait for confirmed stop before resume"}
                     run.enabled_after = self._wall_ms()
+                    run.error = None
                     run.blocked.clear()
             return self._describe(key, card)
 
@@ -364,7 +417,7 @@ class FrankaServoPlugin:
             raise ValueError("An absolute control/joint input_topic is required")
         if card.run is not None:
             raise RuntimeError("Stop the existing Servo before starting again")
-        descriptor = build_descriptor(self._namespace, key)
+        descriptor = build_descriptor(self._namespace, key, **selection)
         if topic in self._topics(key, descriptor).values():
             raise ValueError("Servo input and feedback topics must be different")
         ip, side = self._selected(selection, connect=True)
@@ -382,10 +435,14 @@ class FrankaServoPlugin:
             self._require_enabled(run)
             run.hand = self._hand_manager.acquire(ip, run.owner, exclusive=True, reason="servo control")
             self._require_enabled(run)
+            sync = "sync_chunk" in descriptor
+            if not sync:
+                run.continuous_hand = ContinuousHand(run.hand, run.owner, self._mono)
             run.sink = ControlSink(run.descriptor, lambda values, _: run.points.append(values),
-                                   on_abort=lambda: self._request_stop(run),
+                                   on_watchdog=lambda: self._request_stop(run),
                                    clock=lambda: int(self._mono() * 1000), wall_clock=self._wall_ms,
-                                   require_live_lease=True, require_observation=True, sync_buffered=True)
+                                   require_live_lease=True, require_observation=True, sync_buffered=sync,
+                                   clamp_joint_velocity=not sync, future_tolerance_ms=None if sync else 0)
             if self._ros2 is not None:
                 self._open_ros(key, card, run)
             self._require_enabled(run)
@@ -432,12 +489,15 @@ class FrankaServoPlugin:
             self._submit(card, run, payload)
 
         node.create_subscription(String, run.input_topic, receive, best_effort)
-        node.create_timer(1 / HZ, lambda: self._tick(card, run))
+        rate = run.descriptor["rate"]
+        period = min(1 / rate["expected_hz"], rate["watchdog_ms"] / 1000)
+        node.create_timer(period, lambda: self._tick(card, run))
         self._ros2.executor_core.add_node(node)
 
     def _sample(self, run):
-        arm, hand = run.arm.snapshot(), run.hand.snapshot()
+        arm, hand = run.arm.snapshot(), (run.continuous_hand or run.hand).snapshot()
         mono_ns, wall = int(self._mono() * 1e9), self._wall_ms()
+        freshness_ms = min(WATCHDOG_MS, run.descriptor["rate"]["watchdog_ms"])
         stamps, captures = [], []
         for state, key in ((arm, "captured_ns"), (hand, "sdk_received_ns")):
             capture, received = state.get(key), state.get("timestamp_ms")
@@ -446,7 +506,7 @@ class FrankaServoPlugin:
                 return None
             # Stamp the older physical measurement, not a later pipe receipt or timer tick.
             stamp = min(received, wall - (mono_ns - capture) // 1_000_000)
-            if not 0 <= wall - stamp < WATCHDOG_MS:
+            if not 0 <= wall - stamp < freshness_ms:
                 return None
             stamps.append(stamp)
             captures.append(capture)
@@ -456,7 +516,7 @@ class FrankaServoPlugin:
             return None
         closure = min(1., max(0., 1. - width / HAND_OPEN))
         read_ms = hand.get("sdk_read_ms", 0)
-        if type(read_ms) not in (int, float) or not math.isfinite(read_ms) or not 0 <= read_ms < WATCHDOG_MS:
+        if type(read_ms) not in (int, float) or not math.isfinite(read_ms) or not 0 <= read_ms < freshness_ms:
             return None
         return _Sample(arm, hand, tuple(stamps), tuple(captures), captures[1] - int(read_ms * 1e6),
                        [*arm["q"], closure])
@@ -469,23 +529,27 @@ class FrankaServoPlugin:
     def submit(self, instance_id, payload):
         with self._lock:
             card = self._cards.get(instance_id)
-        if card is None or card.run is None:
+            run = card.run if card else None
+        if run is None:
             return Outcome(Verdict.DROPPED, "Servo is not running")
-        return self._submit(card, card.run, payload)
+        return self._submit(card, run, payload)
 
     def _submit(self, card, run, payload):
         with card.lock:
             if (card.run is not run or run.blocked.is_set() or run.pending_aborts
                     or run.stop_after is not None or self._closed):
                 return Outcome(Verdict.DROPPED, "Servo is not enabled")
-            if not isinstance(payload, dict) or payload.get("execution_mode") != "sync_chunk":
-                return Outcome(Verdict.REJECTED, "FR3 Servo requires execution_mode=sync_chunk")
+            mode = "continuous" if run.continuous_hand else "sync_chunk"
+            if not isinstance(payload, dict) or payload.get("execution_mode", "continuous") != mode:
+                return Outcome(Verdict.REJECTED, f"FR3 Servo requires execution_mode={mode}")
             stamp = payload.get("stamp_ms")
             if type(stamp) is not int or stamp <= run.enabled_after:
                 return Outcome(Verdict.DROPPED, "Command predates start/resume")
             try:
                 self._require_enabled(run)
-            except (ValueError, RuntimeError) as exc:
+                if run.continuous_hand:
+                    return self._submit_continuous(run, payload)
+            except Exception as exc:
                 self._cancel(run, str(exc))
                 return Outcome(Verdict.ABORTED, str(exc))
             first = run.identity is None
@@ -501,6 +565,61 @@ class FrankaServoPlugin:
                     self._cancel(run, str(exc))
                     return Outcome(Verdict.ABORTED, str(exc))
             return outcome
+
+    def _submit_continuous(self, run, payload):
+        # Check the raw input before slew limiting can hide an unsafe target.
+        raw = payload.get("values")
+        if not isinstance(raw, (list, tuple)) or len(raw) != len(JOINT_NAMES):
+            return Outcome(Verdict.REJECTED, "Expected eight joint values")
+        if payload.get("gripper") is not None:
+            return Outcome(Verdict.REJECTED, "Specify FR3 Hand closure only in values[7]")
+        limits = run.descriptor["limits"]
+        bounded = []
+        for i, (value, lo, hi) in enumerate(zip(raw, limits["lower"], limits["upper"])):
+            tolerance = .15 if i == 7 else .12
+            if type(value) not in (int, float) or not lo - tolerance <= value <= hi + tolerance:
+                return Outcome(Verdict.REJECTED, f"{JOINT_NAMES[i]} outside the FR3 soft limit")
+            bounded.append(min(hi, max(lo, value)))
+
+        sample = self._sample(run)
+        run.sink.tick()
+        if run.stop_after is not None:
+            return Outcome(Verdict.DROPPED, "Wait for confirmed watchdog stop")
+        if sample is None or not self._hardware_ready(sample):
+            if run.servo_id is None:
+                return Outcome(Verdict.DROPPED, "Waiting for fresh FR3 arm and Hand feedback")
+            raise RuntimeError("FR3 arm or Hand lost control readiness")
+        if run.servo_id is None:
+            run.sink.rebase(sample.values)
+        outcome = run.sink.submit({**payload, "values": bounded})
+        if not outcome.applied:
+            return outcome
+        values = run.points.pop()
+        if bounded != list(raw):
+            warning = "FR3 Servo target clamped to joint limits"
+            outcome.verdict = Verdict.CLAMPED
+            outcome.warnings.append(warning)
+            now = self._mono()
+            if now - run.last_warn_at >= 1.:
+                log.warning("%s (%s)", warning, run.ip)
+                run.last_warn_at = now
+
+        def check_lease():
+            # Order admission against pause/stop; never hold the gate across native I/O.
+            with self._lock:
+                self._require_enabled(run)
+                if int(self._mono() * 1000) >= outcome.expires_at_ms:
+                    raise TimeoutError("Continuous target expired before native submit")
+
+        if run.servo_id is None:
+            check_lease()
+            run.servo_id = run.arm.start_servo(run.owner, max_speed_rad_s=limits["max_velocity"][0],
+                                               watchdog_s=run.descriptor["rate"]["watchdog_ms"] / 1000)
+        check_lease()
+        run.arm.send_servo_target(run.owner, run.servo_id, values[:7])
+        check_lease()
+        run.continuous_hand.submit(values[7], sample.hand, outcome.expires_at_ms)
+        return outcome
 
     def _dispatch_chunk(self, run, payload, token):
         sample = self._sample(run)
@@ -622,12 +741,15 @@ class FrankaServoPlugin:
             return
         run.points.clear()
         motion = run.execution
-        arm_id = motion.arm_id if motion else None
+        arm_id = motion.arm_id if motion else run.servo_id
+        if run.continuous_hand:
+            run.continuous_hand.reset()
         errors = []
         # The independent native pipes must not wait for one another's STOP write.
         with ThreadPoolExecutor(max_workers=2) as pool:
             arm_stop = pool.submit(run.arm.stop_motion, run.owner, arm_id)
-            hand_stop = pool.submit(run.hand.stop_gripper, run.owner)
+            hand_stop = (pool.submit(run.continuous_hand.stop_gripper) if run.continuous_hand else
+                         pool.submit(run.hand.stop_gripper, run.owner))
             try:
                 result = arm_stop.result()
                 run.stop_arm_id = arm_id or (result.get("command_id") if isinstance(result, dict) else None)
@@ -643,8 +765,10 @@ class FrankaServoPlugin:
         run.stop_after = self._wall_ms(), int(self._mono() * 1e9)
         run.stop_sample = None
 
-    def _cancel(self, run, reason):
-        if not run.stop_fault:
+    def _cancel(self, run, reason, *, fault=True):
+        if run.continuous_hand:
+            run.blocked.set()
+        if fault and not run.stop_fault:
             run.error = reason
         if run.identity is not None and not run.sink.sync_abort_token:
             run.sink.invalidate_sync(*run.identity, reason=reason)
@@ -686,7 +810,7 @@ class FrankaServoPlugin:
                     if action == "stop":
                         run.close_deadline = self._mono() + SHUTDOWN_GRACE_S
                     try:
-                        self._cancel(run, f"Servo {action}")
+                        self._cancel(run, f"Servo {action}", fault=False)
                     except Exception as exc:
                         run.stop_fault = True
                         run.error = f"Servo {action} failed: {exc}"
@@ -727,7 +851,8 @@ class FrankaServoPlugin:
     def tick(self, instance_id):
         with self._lock:
             card = self._cards.get(instance_id)
-        return self._tick(card, card.run) if card and card.run else {}
+            run = card.run if card else None
+        return self._tick(card, run) if run else {}
 
     def _tick(self, card, run):
         with card.lock:
@@ -769,6 +894,22 @@ class FrankaServoPlugin:
                 if token is None or self._publish_feedback(run, sample, result, token=token, aborted=True):
                     run.stop_after = None
                     run.execution = run.identity = None
+                    if run.continuous_hand:
+                        run.servo_id = None
+                        run.enabled_after = self._wall_ms()
+                        sink.reset()
+        elif run.servo_id is not None and not run.blocked.is_set():
+            arm = self._result(run.arm, run.servo_id)
+            if arm["status"] not in ("submitted", "accepted", "running"):
+                raise RuntimeError(arm.get("error") or "Native FR3 Servo ended unexpectedly")
+            if sample is None or not self._hardware_ready(sample):
+                raise RuntimeError("FR3 arm or Hand lost control readiness")
+            # A slow snapshot must not let a deferred Hand action outlive the watchdog.
+            sink.tick()
+            if run.stop_after is None and not run.blocked.is_set():
+                with self._lock:
+                    self._require_enabled(run)
+                run.continuous_hand.tick()
         elif run.identity is not None and sample is not None and not self._hardware_ready(sample):
             self._cancel(run, "FR3 arm or Hand lost control readiness")
         elif run.execution is not None and not run.blocked.is_set() and not run.pending_aborts:
@@ -787,6 +928,8 @@ class FrankaServoPlugin:
                     run.execution = run.identity = None
         if fresh and not result:
             self._publish_feedback(run, sample, result)
+        if run.continuous_hand:
+            return result
         receipts = sink.drain_receipts()
         if receipts:
             result[RECEIPT_FORMAT] = receipts
@@ -803,12 +946,19 @@ class FrankaServoPlugin:
         return result
 
     def _publish_feedback(self, run, sample, result, **flags):
+        stamp = min(sample.stamps)
+        state = dict(schema="motus.control/1", kind="joint_state", dof=8, joint_names=list(JOINT_NAMES),
+                     stamp_ms=stamp, values=sample.values)
+        if run.continuous_hand:
+            run.last_stamp, run.last_captures = stamp, sample.captures
+            result[STATE_FORMAT] = state
+            self._publish(run, STATE_FORMAT, state)
+            return True
         progress = flags.get("progress", False)
         stationary = _stationary(sample.arm) and run.execution is None and run.stop_after is None
         stationary = not progress and (stationary or flags.get("completed", False) or flags.get("aborted", False))
         ready = (not run.blocked.is_set() and not run.pending_aborts and not run.stop_fault
                  and stationary and self._hardware_ready(sample))
-        stamp = min(sample.stamps)
         feedback = run.sink.sync_feedback(dict(schema=SYNC_SCHEMA, kind="state", stamp_ms=stamp,
                                                values=sample.values, ready=ready,
                                                stationary=stationary, holder=None), **flags)
@@ -817,8 +967,7 @@ class FrankaServoPlugin:
         run.last_stamp, run.last_captures = stamp, sample.captures
         if run.blocked.is_set() or run.pending_aborts or self._closed:
             feedback["ready"] = False
-        state = dict(schema="motus.control/1", kind="joint_state", dof=8, joint_names=list(JOINT_NAMES),
-                     stamp_ms=stamp, values=feedback["values"])
+        state["values"] = feedback["values"]
         result.update({STATE_FORMAT: state, READY_FORMAT: feedback})
         self._publish(run, STATE_FORMAT, state)
         self._publish(run, READY_FORMAT, feedback)
@@ -839,7 +988,7 @@ class FrankaServoPlugin:
             detail = "Arm/Hand stop was not confirmed before Servo teardown"
             card.stop_error = f"{detail}: {run.error}" if run.error else detail
             log.error("FR3 Servo %s: %s", run.ip, card.stop_error)
-        elif not force and run.receipts is not None:
+        elif not force and run.receipts is not None and self._mono() < run.close_deadline:
             return False  # Keep the normal, measured receipt available for its short DDS replay.
         self._release(card, run)
         return True
@@ -870,9 +1019,9 @@ class FrankaServoPlugin:
             cards = list(self._cards.items())
             for _, card in cards:
                 self._gate_halt(card)
+        deadline = time.monotonic() + SHUTDOWN_GRACE_S
         try:
             self._halt_all(cards, "stop")
-            deadline = time.monotonic() + SHUTDOWN_GRACE_S
             while self._ros2 is not None and time.monotonic() < deadline and any(card.run for _, card in cards):
                 for _, card in cards:
                     run = card.run
