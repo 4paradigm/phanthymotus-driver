@@ -349,15 +349,19 @@ class _LiftOff:
     start: float = 0.
     sign: float = 0.
     origin: np.ndarray | None = None
+    axis0: np.ndarray | None = None
+    horizontal: bool = False
 
     def observe(self, center, axis):
         self.bottom = (center[2] - self.held.half_length * abs(axis[2])
                        - self.held.radius * math.hypot(*axis[:2]))
         if not self.supports:
             self.origin = center
+            self.axis0 = axis.copy()
+            self.horizontal = abs(axis[2]) <= math.sin(math.radians(3))
             self.sign = math.copysign(1., axis[2])
             self.start = self.bottom
-        elif (self.sign * axis[2] < math.cos(math.radians(3))
+        elif (not self._aligned(axis)
               or np.linalg.norm(center[:2] - self.origin[:2]) > .006
               or self.bottom < max(self.start, self.previous) - .001
               or self.bottom - self.top <= 1e-10):
@@ -365,13 +369,20 @@ class _LiftOff:
         self.previous = self.bottom
         return True
 
+    def _aligned(self, axis):
+        if self.horizontal:
+            return (abs(axis[2]) <= math.sin(math.radians(3))
+                    and abs(float(axis @ self.axis0)) >= math.cos(math.radians(3)))
+        return self.sign * axis[2] >= math.cos(math.radians(3))
+
     def identify(self, axis, scene, rows, boxes, gap, static_count):
-        """Anchor the lower cap centre on a top. Allow adjacent coplanar seams
-        only within the inscribed circle of the projected lower cap."""
-        if abs(axis[2]) < math.cos(math.radians(3)):
+        """Anchor the lower cap or level cylinder centre on a top. Adjacent
+        coplanar panels must overlap the cap or projected barrel footprint."""
+        if not self._aligned(axis):
             return
         _, names, centers, half, rotations, outer, margins = scene
-        cap = self.origin - self.sign * self.held.half_length * axis
+        delta = self.held.half_length * axis
+        center = self.origin if self.horizontal else self.origin - self.sign * delta
         candidates = []
         anchor = None
         for k in rows:
@@ -387,10 +398,16 @@ class _LiftOff:
                     or not 1e-10 < self.bottom - top <= margins[j] + 1e-10):
                 continue
             # Invert the projection of the top face, not the box AABB.
-            offset = cap[:2] - centers[j, :2] - R[:2, 2] * h[2]
+            offset = center[:2] - centers[j, :2] - R[:2, 2] * h[2]
             xy = np.linalg.solve(R[:2, :2], offset)
-            nearest = R[:2, :2] @ np.clip(xy, -h[:2], h[:2])
-            if np.linalg.norm(offset - nearest) < self.held.radius * abs(axis[2]):
+            if self.horizontal:
+                # The closest point to a seam may be interior to the axis segment.
+                d = np.linalg.solve(R[:2, :2], delta[:2])
+                overlaps = segment_box_distance(xy - d, xy + d, 0., h[:2]) < self.held.radius
+            else:
+                nearest = R[:2, :2] @ np.clip(xy, -h[:2], h[:2])
+                overlaps = np.linalg.norm(offset - nearest) < self.held.radius * abs(axis[2])
+            if overlaps:
                 candidates.append((k, top))
                 if np.all(np.abs(xy) <= h[:2] + 1e-12):
                     anchor = top

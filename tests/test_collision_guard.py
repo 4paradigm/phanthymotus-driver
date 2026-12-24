@@ -148,6 +148,61 @@ def test_external_fk_revalidates_reused_frames(name, row, col, invalid):
         hand.check_pose([0.])
 
 
+def _fallen_bottle(*extra):
+    def frames(q):
+        x, gap, yaw, tilt = q
+        c, s = np.cos(yaw), np.sin(yaw)
+        a, b = np.cos(tilt), np.sin(tilt)
+        tcp = np.eye(4)
+        tcp[:3, :3] = [[c * a, -s, -c * b], [s * a, c, -s * b], [b, 0, a]]
+        tcp[:3, 3] = (x, 0, .032 + gap)
+        return {"torso": np.eye(4), "left_tcp": tcp}
+
+    torso = CapsuleSpec("torso", (1, 0, 0), (1, 0, 1), .02)
+    table = StaticObstacle("table", (-.16, 0, -.01), (.2, .3, .01))
+    hand = CollisionGuard([torso], frames, static_obstacles=[table, *extra])
+    hand.set_holding(HeldObjectSpec("left", (0, 0, 0), .11575, .032, (1, 0, 0), "cylinder"))
+    return hand
+
+
+def test_horizontal_lift_only_waives_the_supporting_trajectory():
+    hand = _fallen_bottle()
+    start, end = (0, .0005, 0, 0), (0, .045, 0, 0)
+    assert not hand.check_pose(start).safe
+    assert not hand.check_trajectory([start]).safe
+    assert hand.check_trajectory([start, end]).safe
+    assert not hand.check_trajectory([end, start]).safe
+    assert not hand.check_pose(start).safe
+
+
+@pytest.mark.parametrize("path", [
+    [(0, 0, 0, 0), (0, .045, 0, 0)],
+    [(0, -.0001, 0, 0), (0, .045, 0, 0)],
+    [(0, .010, 0, .07), (0, .045, 0, .07)],  # Fixed off-horizontal tilt.
+    [(0, .005, 0, .035), (0, .012, 0, .07), (0, .045, 0, .07)],  # Small turn, excessive tilt.
+    [(0, .0005, 0, 0), (0, .010, .054, 0), (0, .045, 0, 0)],
+    [(0, .0005, 0, 0), (.0061, .010, 0, 0), (0, .045, 0, 0)],
+    [(0, .0005, 0, 0), (0, .010, 0, 0), (0, .0089, 0, 0), (0, .045, 0, 0)],
+    [(0, .0005, 0, 0), (0, .015, 0, 0)],
+])
+def test_horizontal_lift_rejects_unsafe_paths(path):
+    assert not _fallen_bottle().check_trajectory(path).safe
+
+
+@pytest.mark.parametrize("name, offset, safe", [
+    ("panel", .020, True), ("panel", .033, False),
+    ("table_wing_left", .020, False), ("front_wall", .020, False),
+])
+def test_horizontal_seam_requires_segment_overlap(name, offset, safe):
+    # The tile spans x=.04 to .08, clear of both endpoints and the centre.
+    tile = StaticObstacle(name, (.06, offset + .05, -.01), (.02, .05, .01))
+    hand = _fallen_bottle(tile)
+    # Even 33 mm off the axis, the tile lies inside the 15 mm safety margin.
+    assert np.hypot(offset, .0325) - .032 < tile.margin_m
+    result = hand.check_trajectory([(0, .0005, 0, 0), (0, .045, 0, 0)])
+    assert result.safe == safe
+
+
 def test_cylinder_rounded_box_finite_face_clearance():
     # The reported rotation is rounded: the face normal is not its first column.
     shear = 8e-7
