@@ -37,11 +37,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from common import snapshot_archive as sa
-
-try:  # package import in the image; flat import in the offline tests
-    from .media_collect import jpeg_dimensions
-except ImportError:  # pragma: no cover - flat import for offline tests
-    from media_collect import jpeg_dimensions
+from common.media_collect import jpeg_dimensions
 
 NAME = "vision_capture"
 LANE = "camera_front"
@@ -337,14 +333,18 @@ class S10VisionCapturePlugin:
             audio_meta = {"audio_source": "none", "audio_state": "disabled"}
         nodes = self._nodes
         owner = _owner_token()
-        host = module.RecordingHost(
-            output_dir=self._output_dir,
-            add_tap=bridge.add_tap, remove_tap=bridge.remove_tap,
+        source = module.BridgeInput(
+            bridge, LANE, AUDIO_LANE, collect_audio=collect_audio,
             acquire_camera=(lambda: nodes.acquire_camera(LANE, owner))
             if hasattr(nodes, "acquire_camera") else None,
             release_camera=(lambda: nodes.release_camera(LANE, owner))
             if hasattr(nodes, "release_camera") else None,
-            start_timeout_s=self._frame_wait_s)
+            unconfigured_message=unconfigured_lane_message("录像"))
+        host = module.RecordingHost(
+            output_dir=self._output_dir, source=source,
+            timestamp_source="bridge_publish_header", camera=LANE,
+            start_timeout_s=self._frame_wait_s,
+            assembler=module.SampleClockAssembler)
         result = module.record_av(host, session, collect_audio=collect_audio, audio_meta=audio_meta)
         if result.get("ok") and result.get("file_path"):
             path = Path(result["file_path"])

@@ -51,7 +51,7 @@ RUN python3 -m deep_robotics.s10_pro.monocular_depth --source-model /tmp/source-
 FROM runtime-dependencies
 COPY --from=model-builder /work/deep_robotics/s10_pro/resource/models/ /work/deep_robotics/s10_pro/resource/models/
 COPY common/ /work/common/
-COPY main.py device.py basic_server.py chassis_settings.py domain_bridge.py ros_runtime.py loco_servo.py spatial.py media_workers.py undistortion.py cloud_relay.py front_depth.py depth_projection.py depth_fusion.py monocular_depth.py cpu_kernels.py audio.py vision_capture.py av_recording.py media_collect.py config.yaml driver.yaml /work/deep_robotics/s10_pro/
+COPY main.py device.py basic_server.py chassis_settings.py domain_bridge.py ros_runtime.py loco_servo.py spatial.py media_workers.py undistortion.py cloud_relay.py front_depth.py depth_projection.py depth_fusion.py monocular_depth.py cpu_kernels.py audio.py vision_capture.py av_recording.py config.yaml driver.yaml /work/deep_robotics/s10_pro/
 COPY --from=drdds-builder /tmp/_depth_kernels.so /work/deep_robotics/s10_pro/_depth_kernels.so
 RUN python3 -c 'from deep_robotics.s10_pro.cpu_kernels import AVAILABLE; assert AVAILABLE, "native depth kernels failed to load"'
 # vision_capture encodes H.264/AAC with the apt ffmpeg installed above.

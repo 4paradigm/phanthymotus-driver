@@ -1,0 +1,318 @@
+"""Bounded, timestamped JPEG/PCM recording for ``vision_capture`` cards.
+
+This is the transport-independent half of a recording: the input buffer, the
+ffmpeg concat list and encode command, the hidden-temp-file encode with cancel
+and timeout, and :func:`record_av`, which collects, encodes and publishes one
+take.
+
+The card supplies a :class:`RecordingHost` whose ``source`` is an input source
+with two methods: ``start(put)`` begins delivering video and audio and calls
+``put(kind, stamp_ns, data)`` for each item, and ``stop()`` ends delivery.
+How the items are obtained (an rclpy subscription, a bridge tap) is the
+driver's business; nothing here imports rclpy.
+
+``media_collect`` owns the collection loop and audio placement; this module
+imports it one-way.
+"""
+
+
+import subprocess
+import tempfile
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Optional
+from uuid import uuid4
+
+from common import snapshot_archive as sa
+from common.ffmpeg import ffmpeg_executable
+from common.media_collect import (
+    DEFAULT_START_TIMEOUT_S, RATE, RecordingError, collect, looks_like_jpeg)
+
+ENCODE_TIMEOUT_S = 30
+MAX_QUEUE_ITEMS = 512
+MAX_QUEUE_BYTES = 16 * 1024 * 1024
+
+
+class InputBuffer:
+    """Keeps media in memory until we decide to keep it (ffmpeg spooling phase)."""
+
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.items = deque()
+        self.bytes = 0
+        self.error = None
+        self.closed = False
+
+    def put(self, kind, stamp_ns, data):
+        received = time.monotonic()
+        age = (time.time_ns() - stamp_ns) / 1e9
+        with self.condition:
+            if self.closed or self.error:
+                return
+            if stamp_ns <= 0 or not -0.1 <= age <= 2.0:
+                self.error = RecordingError(
+                    "INVALID_MEDIA_TIMESTAMP", "Media must use a fresh ROS wall clock stamp")
+            elif kind == "audio" and (not data or len(data) % 2 or len(data) > RATE * 2):
+                self.error = RecordingError(
+                    "INVALID_AUDIO", "Expected bounded mono 16 kHz s16le PCM")
+            elif kind == "video" and not looks_like_jpeg(data):
+                # A truncated frame is skipped; the collector notices a stall.
+                return
+            elif len(self.items) >= MAX_QUEUE_ITEMS or self.bytes + len(data) > MAX_QUEUE_BYTES:
+                self.error = RecordingError(
+                    "RECORD_BUFFER_OVERFLOW", "Recording input buffer exceeded its limit")
+            else:
+                self.items.append((kind, stamp_ns, data, received, age))
+                self.bytes += len(data)
+            self.condition.notify_all()
+
+    def get(self, timeout):
+        with self.condition:
+            if not self.items and not self.error and not self.closed:
+                self.condition.wait(max(0, timeout))
+            if self.error:
+                raise self.error
+            if not self.items:
+                return None
+            item = self.items.popleft()
+            self.bytes -= len(item[2])
+            return item
+
+    def close(self):
+        with self.condition:
+            self.closed = True
+            self.items.clear()
+            self.bytes = 0
+            self.condition.notify_all()
+
+
+def prepare_frames(directory, frames, duration_s):
+    """Write an ffmpeg concat list that carries each frame's real duration.
+
+    Frame *i* lasts until frame *i+1* starts; the last one lasts until the end
+    of the window. Two frames that round to the same millisecond keep the first;
+    dropping one frame beats aborting a finished take. The concat demuxer
+    ignores the final ``duration`` unless the last file is listed once more,
+    hence the repeat.
+    """
+    end_tick = round(duration_s * 1000)
+    kept = []
+    for t, name in frames:
+        tick = round(t * 1000)
+        if tick >= end_tick:
+            break
+        if kept and tick <= kept[-1][0]:
+            continue
+        kept.append((tick, name))
+    if not kept:
+        raise RecordingError("VIDEO_UNAVAILABLE", "No video frame fell inside the recording window")
+    lines = ["ffconcat version 1.0"]
+    for index, (tick, name) in enumerate(kept):
+        following = kept[index + 1][0] if index + 1 < len(kept) else end_tick
+        lines.append(f"file '{name}'")
+        lines.append(f"duration {(following - tick) / 1000:.3f}")
+    lines.append(f"file '{kept[-1][1]}'")
+    listing = directory / "frames.ffconcat"
+    listing.write_text("\n".join(lines) + "\n", encoding="ascii")
+    return listing, len(kept)
+
+
+_FPS_MODE_MIN = (5, 1)  # ffmpeg 5.1 replaced -vsync with -fps_mode; 9 dropped -vsync.
+_fps_mode = None
+
+
+def _supports_fps_mode(executable):
+    """True when *executable* is ffmpeg 5.1 or newer. Asked once per executable."""
+    global _fps_mode
+    if _fps_mode is None:
+        try:
+            first = subprocess.run([executable, "-version"], stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=10).stdout.splitlines()[0]
+            numbers = __import__("re").findall(r"(\d+)", first.split("ffmpeg version", 1)[1])
+            version = tuple(int(n) for n in numbers[:2])
+            _fps_mode = version >= _FPS_MODE_MIN
+        except Exception:
+            _fps_mode = False  # the old spelling is accepted by every older build
+    return _fps_mode
+
+
+def encoder_command(listing, audio, output, duration_s, crf=18, executable="ffmpeg",
+                    fps_mode=None):
+    """Build the ffmpeg mux command; *audio* is None for a video-only take.
+
+    *fps_mode* selects the variable-frame-rate flag by spelling: True is
+    ``-fps_mode vfr`` (ffmpeg 5.1 and newer), False is the older ``-vsync vfr``.
+    Left as None it is read from the executable's version.
+    """
+    if fps_mode is None:
+        fps_mode = _supports_fps_mode(executable)
+    command = [executable, "-nostdin", "-y", "-loglevel", "error",
+               "-f", "concat", "-safe", "0", "-i", str(listing)]
+    if audio is not None:
+        command += ["-i", str(audio), "-map", "0:v:0", "-map", "1:a:0"]
+    else:
+        command += ["-map", "0:v:0"]
+    command += ["-fps_mode", "vfr"] if fps_mode else ["-vsync", "vfr"]
+    command += ["-enc_time_base:v", "1:1000",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
+                "-threads", "2",
+                "-x264-params", "fps=30/1:force-cfr=0",
+                "-pix_fmt", "yuv420p", "-video_track_timescale", "1000000"]
+    if audio is not None:
+        command += ["-c:a", "aac", "-b:a", "64k"]
+    command += ["-t", str(duration_s), "-movflags", "+faststart", str(output)]
+    return command
+
+
+@dataclass(frozen=True)
+class RecordingHost:
+    """What the recorder needs from the card; the card supplies an adapter.
+
+    ``source`` is the input source: ``start(put)`` begins delivering items and
+    calls ``put(kind, stamp_ns, data)`` for each (``kind`` is ``"video"`` or
+    ``"audio"``), ``stop()`` ends delivery and is always called, including when
+    the take fails. ``timestamp_source`` and ``camera`` describe the stamps for
+    the result.
+    """
+
+    output_dir: Path
+    source: object
+    timestamp_source: str = "ros_publish_header"
+    camera: Optional[str] = None
+    # Collection knobs; the defaults are the plain case (first frame opens the
+    # window, PCM placed by paced bursts).
+    start_timeout_s: float = DEFAULT_START_TIMEOUT_S
+    origin_delay_s: float = 0.0
+    assembler: Callable = None
+
+
+def _encode(session, spool_dir, frames, output_dir, audio_path=None):
+    """Encode the spooled frames into a hidden temp MP4.
+
+    Returns ``(final_path, temp_path, frames_encoded)``. Both names are
+    registered on the session, which owns them from here on, so
+    :meth:`RecordingSlot.stop` can terminate the encoder and a cancelled take
+    can remove what it wrote. *audio_path* is None for a video-only take.
+    """
+    if session.cancelled:
+        raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
+    executable = ffmpeg_executable()
+    if not executable:
+        raise RecordingError("ENCODER_UNAVAILABLE", "Recording requires ffmpeg")
+    session.set_state("encoding")
+    listing, kept = prepare_frames(spool_dir, frames, session.duration_s)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    path = output_dir / ("video_%s.mp4" % stamp)
+    # Encode into a hidden temp file: a half-written MP4 must never be visible
+    # to list/delete, and only a finished file gets published. The name keeps
+    # the .mp4 suffix so ffmpeg can pick its muxer; the leading dot keeps
+    # list/delete from touching it. Do not pre-create it: let ffmpeg create the
+    # destination itself so its overwrite policy never rejects an empty file.
+    temp = path.with_name(f".{path.stem}.{uuid4().hex}.mp4")
+    with tempfile.TemporaryFile() as errors:
+        session.set_temp_output(temp)
+        if session.cancelled:
+            raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
+        process = subprocess.Popen(
+            encoder_command(listing, audio_path, temp, session.duration_s,
+                            executable=executable),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
+        session.set_process(process)
+        encode_deadline = time.monotonic() + ENCODE_TIMEOUT_S
+        while True:
+            if session.cancel_event.wait(0.05):
+                raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
+            if time.monotonic() >= encode_deadline:
+                raise RecordingError("ENCODE_TIMEOUT", "FFmpeg exceeded the 30-second encode budget")
+            if process.poll() is not None:
+                if process.returncode != 0 or not temp.exists() or not temp.stat().st_size:
+                    errors.seek(0)
+                    raise RecordingError("AV_ENCODE_FAILED", errors.read(4096).decode("utf-8", "replace"))
+                return path, temp, kept
+
+
+def record_av(host, session, *, collect_audio=True, video_min_width=None,
+              video_wait_s=0.0, audio_meta=None):
+    """Collect JPEG/PCM, then mux H.264+AAC through ffmpeg.
+
+    ``collect_audio=False`` records video only. ``video_min_width`` asks the
+    collector to hold the window open for a wider stream (A3's relay HQ
+    profile) until ``video_wait_s``. ``audio_meta`` carries the card's
+    microphone-probe facts into the result.
+    """
+    buffer = InputBuffer()
+    complete = False
+    try:
+        directory = host.output_dir / "videos"
+        directory.mkdir(parents=True, exist_ok=True)
+        host.source.start(buffer.put)
+        with tempfile.TemporaryDirectory(prefix=".av-", dir=str(directory)) as tmp:
+            result = collect(buffer, Path(tmp), session.duration_s, session.cancel_event,
+                             collect_audio=collect_audio,
+                             start_timeout_s=host.start_timeout_s,
+                             origin_delay_s=host.origin_delay_s,
+                             assembler=host.assembler,
+                             tolerate_audio_interruptions=True,
+                             video_min_width=video_min_width,
+                             video_wait_s=video_wait_s)
+            # Stop feeding the buffer before the CPU-heavy encode.
+            host.source.stop()
+            audio_path = (Path(tmp) / "audio.wav") if collect_audio else None
+            path, temp, frames_encoded = _encode(session, Path(tmp), result.frames,
+                                                 directory, audio_path)
+            try:
+                sa.publish_file(temp, path)
+            except FileExistsError:
+                raise RecordingError("FILE_EXISTS", "A recording with this timestamp already exists")
+            temp.unlink(missing_ok=True)
+            # Only now does the final name belong to this take.
+            session.set_final_output(path)
+            complete = True
+        payload = {"ok": True, "media_type": "video", "file_path": str(path),
+                   "include_audio": bool(collect_audio), "video_timing": "vfr",
+                   "timestamp_source": host.timestamp_source,
+                   "recorded_duration_s": session.duration_s,
+                   "frames": frames_encoded,
+                   "captured_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                   "quality": getattr(result, "quality", None),
+                   "video_width": getattr(result, "video_width", None),
+                   "video_height": getattr(result, "video_height", None)}
+        if host.camera is not None:
+            payload["camera"] = host.camera
+        if collect_audio:
+            payload["audio_codec"] = "aac"
+            if result.audio_info:
+                payload.update(result.audio_info)
+        # The probe describes the microphone before the window opened; what the
+        # take actually received (interrupted, no_signal, where it stopped) is
+        # the fact the caller needs, so it wins over the probe's state.
+        collected_state = payload.pop("audio_state", None)
+        payload.update(audio_meta or {})
+        if collected_state is not None:
+            payload["audio_state"] = collected_state
+        elif "audio_state" not in payload:
+            # No audio was collected and the card gave no reason: it was not
+            # requested.
+            payload["audio_state"] = "disabled"
+        return payload
+    except Exception as exc:
+        return {"ok": False, "code": getattr(exc, "code", "AV_RECORD_FAILED"), "message": str(exc)}
+    finally:
+        # Always stop the source, also when the take failed before collection
+        # ended, so no callback keeps writing into a closed buffer.
+        try:
+            host.source.stop()
+        except Exception:
+            pass
+        buffer.close()
+        sa.terminate_process(session.process)
+        session.set_process(None)
+        if not complete:
+            # The session removes only what it registered: the hidden temp,
+            # plus the final name if this take published it. A refused publish
+            # registers nothing final, so an earlier recording's file survives.
+            session.discard_output()

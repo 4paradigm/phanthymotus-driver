@@ -1,16 +1,27 @@
-"""Bounded A/V collection: spool JPEGs + PCM, own the audio timeline.
+"""Bounded A/V collection for recording cards: spool JPEGs + PCM, own the audio timeline.
 
-This module owns the collection loop — deadline management (5 s start timeout,
-duration_s window), audio idle detection with dynamic budget, video interruption
-detection (3 s), media clock drift validation (500 ms), spool byte limits
-(256 MB), frame ordering — and the primitives it validates against: the sample
-rate, gap budget, spool limit, ``RecordingError``, ``AudioTimeline`` and
-``AudioBurstAssembler``.
+This is the camera- and transport-independent half of a ``vision_capture``
+recording, shared by the drivers' cards. It owns the collection loop (start
+timeout, ``duration_s`` window, video interruption, media clock validation,
+spool limits, frame ordering) and the primitives it validates against: the
+sample rate, gap budget, spool limit, ``RecordingError``, ``AudioTimeline`` and
+the audio assemblers.
+
+How PCM is placed on the video clock depends on how the microphone stamps its
+chunks, so the caller picks an assembler:
+
+* :class:`AudioBurstAssembler` groups paced PCM publications into bursts and
+  stretches each burst to its wall-clock length (A3: its capture endpoint
+  delivers ~12.8 kHz on a 16 kHz label).
+* :class:`SampleClockAssembler` lays chunks back to back on a sample clock and
+  re-anchors only when samples were really lost (S10: its mic stamps are SSH
+  arrival times, which jitter).
 
 ``av_recording`` imports this module one-way; nothing here imports
-``av_recording``.  The loop is unit-testable with the real ``InputBuffer`` or a
+``av_recording``. The loop is unit-testable with the real ``InputBuffer`` or a
 fixture buffer.
 """
+
 
 from __future__ import annotations
 
@@ -23,14 +34,64 @@ from collections import deque
 from pathlib import Path
 from typing import Protocol
 
-try:  # package import in the image; flat import in the offline tests
-    from .latest_frames import jpeg_dimensions
-except ImportError:  # pragma: no cover - flat import for offline tests
-    from latest_frames import jpeg_dimensions
+JPEG_SOI = b"\xff\xd8"
+JPEG_EOI = b"\xff\xd9"
+
+
+def looks_like_jpeg(data):
+    return data.startswith(JPEG_SOI) and data.endswith(JPEG_EOI)
+
+
+# SOF markers that carry the frame dimensions: baseline, extended, progressive
+# and the lossless/arithmetic variants.  C4 (DHT), C8 (JPG) and CC (DAC) are
+# deliberately absent — they are not frame headers.
+_SOF_MARKERS = frozenset(
+    (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+     0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF))
+
+
+def jpeg_dimensions(data):
+    """Return ``(width, height)`` from a JPEG header, or None if unparsable.
+
+    Only the header is walked, so a truncated payload returns None instead of a
+    guessed size.
+    """
+    data = bytes(data or b"")
+    size = len(data)
+    if size < 4 or not data.startswith(JPEG_SOI):
+        return None
+    index = 2
+    while index + 1 < size:
+        if data[index] != 0xFF:
+            index += 1
+            continue
+        marker = data[index + 1]
+        # Fill bytes (FF FF ...) precede a marker; skip the extra FF.
+        if marker == 0xFF:
+            index += 1
+            continue
+        if marker == 0x00 or 0xD0 <= marker <= 0xD9:
+            index += 2
+            continue
+        if index + 3 >= size:
+            return None
+        length = (data[index + 2] << 8) | (data[index + 3])
+        if length < 2:
+            return None
+        if marker in _SOF_MARKERS:
+            if index + 8 >= size:
+                return None
+            height = (data[index + 5] << 8) | data[index + 6]
+            width = (data[index + 7] << 8) | (data[index + 8])
+            return (width, height) if width and height else None
+        index += 2 + length
+    return None
+
 
 RATE = 16000
 MAX_GAP_S = 0.25
 MAX_SPOOL_BYTES = 256 * 1024 * 1024
+DEFAULT_START_TIMEOUT_S = 5.0
 
 
 class RecordingError(RuntimeError):
@@ -274,10 +335,59 @@ class AudioBurstAssembler:
                 "audio_stretch_ratio": self.stretch_ratio}
 
 
+class SampleClockAssembler:
+    """Lay arecord chunks back to back; re-anchor only on a real gap.
+
+    The chunk stamps come from arrival times, so their spacing jitters with SSH
+    and scheduling while the samples themselves are continuous. Stamps mark the
+    first sample; the timeline wants the last, so each is shifted by the chunk
+    duration. The first chunk anchors the clock; each later chunk is placed
+    right after the previous one. When a chunk arrives more than ``MAX_GAP_S``
+    after the sample clock says it should have ended, samples were lost
+    upstream: the clock jumps to the arrival time and the timeline pads the
+    hole with silence.
+    """
+
+    def __init__(self, timeline):
+        self.timeline = timeline
+        self.clock_end_ns = None
+        self.reanchors = 0
+
+    @property
+    def pending_duration_s(self):
+        """Nothing is held back: every chunk is placed as it arrives."""
+        return 0.0
+
+    def mark_interrupted(self):
+        self.timeline.mark_interrupted()
+
+    def add(self, stamp_ns, pcm):
+        """*stamp_ns* is the chunk's first-sample time, as audio.py publishes it."""
+        if not pcm or len(pcm) % 2 or len(pcm) > RATE * 2:
+            raise RecordingError("INVALID_AUDIO", "Expected bounded mono 16 kHz s16le PCM")
+        duration_ns = round(len(pcm) // 2 * 1e9 / RATE)
+        stamped_end = stamp_ns + duration_ns
+        if self.clock_end_ns is None:
+            placed = stamped_end
+        else:
+            placed = self.clock_end_ns + duration_ns
+            if stamped_end - placed > MAX_GAP_S * 1e9:
+                placed = stamped_end
+                self.reanchors += 1
+        self.clock_end_ns = placed
+        self.timeline.add(placed, pcm)
+
+    def finish(self):
+        return {**self.timeline.finish(),
+                "audio_timestamp_mode": "arrival_anchored_sample_clock",
+                "audio_reanchors": self.reanchors}
+
+
 def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
             origin_delay_s: float = 0.0, *, collect_audio=True,
             tolerate_audio_interruptions=False, video_min_width=None,
-            video_wait_s=0.0) -> CollectResult:
+            video_wait_s=0.0, start_timeout_s=DEFAULT_START_TIMEOUT_S,
+            assembler=None) -> CollectResult:
     """Spool JPEGs and PCM, validate all timing constraints.
 
     *origin_delay_s* opens the window only after that many seconds of reading,
@@ -287,7 +397,9 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
     arrives (the relay's recording profile), falling back to the first frame
     after *video_wait_s*. *collect_audio=False* records video only; with
     *tolerate_audio_interruptions* a dead microphone is reported instead of
-    aborting the take.
+    aborting the take. *start_timeout_s* bounds the wait for the first video
+    frame. *assembler* is the class that places PCM on the timeline
+    (:class:`AudioBurstAssembler`, the default, or :class:`SampleClockAssembler`).
 
     Returns a :class:`CollectResult`.  Raises :class:`RecordingError` on any
     violation: cancelled, unavailable, clock jump, spool limit.
@@ -298,7 +410,7 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
     last_audio_received = None
     last_video_mono = time.monotonic()
     origin_after = last_video_mono + origin_delay_s
-    deadline = last_video_mono + 5.0  # 5 s start timeout
+    deadline = last_video_mono + float(start_timeout_s)
     total_bytes = 0
     video_min_width = int(video_min_width) if video_min_width else None
     hq_deadline = None
@@ -375,9 +487,9 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
                 origin_mono = received - age
                 deadline = origin_mono + duration_s
                 if collect_audio:
-                    timeline = AudioBurstAssembler(AudioTimeline(
-                        wav, origin, duration_s,
-                        tolerate_interruptions=tolerate_audio_interruptions))
+                    timeline = (assembler or AudioBurstAssembler)(AudioTimeline(
+                wav, origin, duration_s,
+                tolerate_interruptions=tolerate_audio_interruptions))
                     for stamp, pcm in pre_audio:
                         timeline.add(stamp, pcm)
                 pre_audio.clear()
@@ -422,7 +534,7 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
         if not frames:
             raise RecordingError(
                 "VIDEO_UNAVAILABLE",
-                "No timestamped RGB frame arrived within 5 seconds",
+                "No timestamped RGB frame arrived within %g seconds" % float(start_timeout_s),
             )
         if time.monotonic() - last_video_mono > 3.0:
             raise RecordingError(

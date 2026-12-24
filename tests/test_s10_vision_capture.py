@@ -10,14 +10,12 @@ Run: python3 -m pytest tests/test_s10_vision_capture.py -q
 """
 from __future__ import annotations
 
-import io
 import shutil
 import struct
 import subprocess
 import sys
 import threading
 import time
-import wave
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,7 +27,9 @@ DRIVER = ROOT / "deep_robotics" / "s10_pro"
 sys.path.insert(0, str(ROOT))
 
 from common import snapshot_archive as sa  # noqa: E402
-from deep_robotics.s10_pro import av_recording, media_collect  # noqa: E402
+from deep_robotics.s10_pro import av_recording  # noqa: E402
+from common import av_recording as shared_recording  # noqa: E402
+from common import media_collect  # noqa: E402
 from deep_robotics.s10_pro.domain_bridge import CoreBridge  # noqa: E402
 from deep_robotics.s10_pro.vision_capture import (  # noqa: E402
     ACTIONS, PROPERTIES, LANE, OWNER, S10VisionCapturePlugin)
@@ -387,7 +387,7 @@ class _Wav:
 def test_sample_clock_keeps_bunched_arrivals_and_pads_real_gaps():
     wav = _Wav()
     origin = 1_000_000_000_000
-    timeline = media_collect.AudioTimeline(wav, origin, 2)
+    timeline = media_collect.AudioTimeline(wav, origin, 2, tolerate_interruptions=True)
     assembler = media_collect.SampleClockAssembler(timeline)
     chunk = struct.pack("<512h", *([1000] * 512))  # 32 ms
     # audio.py stamps the first sample. Ten chunks arrive in two bunches of
@@ -536,7 +536,7 @@ def test_record_video_reports_a_missing_encoder(tmp_path, monkeypatch):
     _short(monkeypatch)
     nodes = FakeNodes()
     plugin, notified = _plugin(tmp_path, nodes)
-    monkeypatch.setattr(av_recording, "ffmpeg_executable", lambda: None)
+    monkeypatch.setattr(shared_recording, "ffmpeg_executable", lambda: None)
     with _Feeder(nodes, audio=False, frames=[_real_jpeg(1)]):
         admitted = plugin.dispatch("record_video", {"include_audio": False})
         plugin.response_sent(admitted["action_id"])
@@ -596,7 +596,6 @@ def test_mic_dying_mid_take_is_reported_as_interrupted(tmp_path, monkeypatch):
 def test_plugin_exposes_the_tool_name_as_prefix(tmp_path):
     plugin, _ = _plugin(tmp_path, FakeNodes())
     assert S10VisionCapturePlugin.PREFIX == "vision_capture" == plugin.get_tool()["name"]
-    assert av_recording.VIDEO_LANE == LANE and av_recording.AUDIO_LANE == "mic_audio"
 
 
 def test_stop_during_the_mic_probe_cancels_cleanly(tmp_path, monkeypatch):
@@ -711,7 +710,7 @@ def test_first_sample_stamp_at_origin_is_not_clipped():
     """A chunk whose first sample is at the origin must start the WAV at 0."""
     wav = _Wav()
     origin = 5_000_000_000
-    timeline = media_collect.AudioTimeline(wav, origin, 1)
+    timeline = media_collect.AudioTimeline(wav, origin, 1, tolerate_interruptions=True)
     assembler = media_collect.SampleClockAssembler(timeline)
     assembler.add(origin, struct.pack("<512h", *([1234] * 512)))
     assert timeline.position == 512 and timeline.padded == 0 and timeline.trimmed == 0
@@ -742,10 +741,14 @@ def test_input_buffer_rejects_stale_stamps():
     assert raised.value.code == "INVALID_MEDIA_TIMESTAMP"
 
 
-def test_encoder_command_uses_ffmpeg_4_spelling():
+def test_encoder_command_spells_vfr_by_ffmpeg_version():
+    def flag(**options):
+        command = av_recording.encoder_command(Path("frames.ffconcat"), None, Path("o.mp4"), 10, **options)
+        return "-fps_mode" if "-fps_mode" in command else "-vsync"
+    # The image's apt ffmpeg is 4.4 (no -fps_mode); A3's pinned wheel is ffmpeg 9
+    # (no -vsync). Each gets the spelling it accepts.
+    assert flag(fps_mode=False) == "-vsync" and flag(fps_mode=True) == "-fps_mode"
     command = av_recording.encoder_command(Path("frames.ffconcat"), None, Path("o.mp4"), 10)
-    assert "-vsync" in command and "-fps_mode" not in command
-    # Same encoder settings as agibot/A3/av_recording.py.
     assert command[command.index("-crf") + 1] == "18"
     assert command[command.index("-enc_time_base:v") + 1] == "1:1000"
     assert command[command.index("-x264-params") + 1] == "fps=30/1:force-cfr=0"
@@ -774,7 +777,7 @@ def test_pcm_overlap_beyond_250ms_is_a_clock_fault():
     """Same rule as the A3 copy: a stamp 300 ms behind the timeline is rejected."""
     wav = _Wav()
     origin = 1_000_000_000
-    timeline = media_collect.AudioTimeline(wav, origin, 2)
+    timeline = media_collect.AudioTimeline(wav, origin, 2, tolerate_interruptions=True)
     half_second = struct.pack("<8000h", *([5] * 8000))
     timeline.add(origin + 500_000_000, half_second)
     with pytest.raises(media_collect.RecordingError) as raised:

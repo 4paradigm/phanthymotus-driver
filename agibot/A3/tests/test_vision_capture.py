@@ -314,6 +314,15 @@ class FakeAV:
         def __init__(self, **kwargs):
             self.kwargs = kwargs
 
+    # The card builds these before the host; the stand-in only keeps their
+    # arguments so a test can check what the card wired up.
+    @staticmethod
+    def RosNodeInput(**kwargs):
+        return SimpleNamespace(kwargs=kwargs)
+
+    AudioBurstAssembler = object
+    RECORD_START_DELAY_S = 1.2
+
     def __init__(self, outcome=None):
         self.entered = threading.Event()
         self.release = threading.Event()
@@ -382,8 +391,9 @@ def test_card_taps_the_device_audio_stream(snapshot, latest_frames, tmp_path, mo
     card = snapshot.VisionCapturePlugin(nodes, {"output_dir": str(tmp_path / "cap")})
     admit(card)
     assert av.entered.wait(3)
-    assert callable(av.host.kwargs["audio_tap_register"])
-    assert callable(av.host.kwargs["audio_tap_unregister"])
+    source = av.host.kwargs["source"].kwargs
+    assert callable(source["audio_tap_register"])
+    assert callable(source["audio_tap_unregister"])
     av.release.set()
     acp.get(timeout=3)
 
@@ -481,10 +491,11 @@ def test_the_recorder_receives_what_the_card_wires(snapshot, latest_frames, tmp_
     admit(card)
     assert av.entered.wait(3)
     host = av.host.kwargs  # FakeAV's RecordingHost keeps what the card passed
-    assert host["camera_topic"] == "/agibot_a3/camera_chest_front_d457_rgb"
-    assert host["audio_topic"] == "/agibot_a3/mic/audio"
+    source = host["source"].kwargs  # and the input source keeps the topics
+    assert source["camera_topic"] == "/agibot_a3/camera_chest_front_d457_rgb"
+    assert source["audio_topic"] == "/agibot_a3/mic/audio"
     assert host["output_dir"] == out
-    assert host["audio_tap_register"] is register
+    assert source["audio_tap_register"] is register
     # Cleanup and encoder termination belong to the session and the slot now;
     # the card no longer forwards them.
     assert "remove_partial" not in host and "terminate_encoder" not in host
