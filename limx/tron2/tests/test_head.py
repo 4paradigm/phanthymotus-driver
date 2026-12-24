@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import aiohttp
+import vendor
 from aiohttp import web
 from test_sensors import settings, info, joints
 from head import HeadCompletion, arguments, tool, card_degrees, COORDINATE_CONVENTION
@@ -120,6 +121,46 @@ class HeadCompletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.owner.last['head_target_verified'])
         self.assertEqual(self.owner.last['joint_count'],2)
         self.assertTrue(self.owner.last['callback_delivered']);self.assertIsNone(self.owner.active)
+
+    async def test_moveh_firmware_order_is_wire_only_and_ack_is_not_arrival(self):
+        del self.reader.send_moveh  # Exercise the real encoder with no network.
+        async def reply(packet):
+            msg = {**packet, "title": "response_moveh", "data": {"result": result}}
+            self.reader.ws.receive = AsyncMock(return_value=types.SimpleNamespace(
+                type=aiohttp.WSMsgType.TEXT, data=json.dumps(msg)))
+            await self.reader.receive(self.reader.ws, time.monotonic() + 1)
+
+        self.reader.ws.send_json = AsyncMock(side_effect=reply)
+        target = [.1, -1.2]  # Valid yaw, invalid pitch if swapped before validation.
+        result = "success"
+        for version in (None, "2.7.15", "bad", 2716, "2.10.0"):
+            with self.subTest(version=version):
+                body = info()
+                if version is not None:
+                    body["data"]["sw_version"] = version
+                self.reader.accept_info(body)
+                await self.reader.send_moveh(target, .1)
+                packet = self.reader.ws.send_json.await_args.args[0]
+                self.assertEqual(packet["data"]["joint"], target[::-1] if version == "2.10.0" else target)
+
+        self.reader.info["sw_version"] = "robot-tron2-r-2.7.16.20261030202447"
+        result = "accepted"
+        safety = vendor.safety_for(self.reader)
+        with patch.object(safety, "require", wraps=safety.require) as guard:
+            accepted = await self.owner.dispatch("move", target, .1, {})
+        self.assertEqual(guard.call_args.args[0][14:], target)
+        packet = self.reader.ws.send_json.await_args.args[0]
+        self.assertEqual(packet["title"], "request_moveh")
+        self.assertEqual(packet["data"], {"joint": target[::-1], "time": .1})
+        self.assertFalse(accepted["arrival_verified"])
+        self.report.assert_not_called()
+        self.pump([0] * 14 + target)
+        await self.owner.task
+        self.assertTrue(self.owner.last["head_target_verified"])
+        self.assertIsNone(self.owner.active)
+        with self.assertRaises(MoveError) as exc:
+            vendor._require_ack({"result": "accepted"}, "not MoveH")
+        self.assertEqual(exc.exception.code, "malformed_ack")
 
     async def test_invalid_target_never_owns_head_and_valid_next_request_is_admitted(self):
         for target,duration in (([0,math.pi/2],10),([-math.pi/4-.01,0],10),([0,0],float('nan')),([0,0],0)):

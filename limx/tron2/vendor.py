@@ -25,8 +25,20 @@ HEAD_DEG_LIMITS = ((-45, 60), (-90, 90))
 HEAD_YAW_COMMAND_LIMIT_DEG = 88
 
 
+def _moveh_uses_yaw_first(sw_version):
+    if not isinstance(sw_version, str):
+        return False
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", sw_version)
+    if not m:
+        return False
+    try:
+        return tuple(map(int, m.groups())) >= (2, 7, 16)
+    except ValueError:  # Excessively long numeric component.
+        return False
+
+
 def validate_moveh(joint, duration):
-    # Protocol order is pitch,yaw (NOT URDF traversal order). Never clamp.
+    # Internal commands and feedback are pitch,yaw. Never clamp.
     limits = HEAD_RAD_LIMITS
     if not isinstance(joint, list) or len(joint) != 2:
         raise ValueError('MoveH requires exactly pitch,yaw in radians')
@@ -76,9 +88,9 @@ class MoveError(ValueError):
         self.code = code
 
 
-def _require_ack(reply, rejection, motion=True):
+def _require_ack(reply, rejection, motion=True, *, accepted_ok=False):
     result = reply.get('result') if isinstance(reply, dict) else None
-    if result == 'success':
+    if result == 'success' or (accepted_ok and result == 'accepted'):
         return
     if result in ('fail', 'failed', 'rejected') or (
             isinstance(result, str) and re.fullmatch(r'fail_[a-zA-Z0-9_]+', result)):
@@ -469,16 +481,17 @@ class RobotReader:
         sent = False
         try:
             try:
+                wire_q = [q[1], q[0]] if _moveh_uses_yaw_first(status['data'].get('sw_version')) else list(q)
                 await asyncio.wait_for(ws.send_json({'title':'request_moveh','accid':serial,
                     'guid':guid,'timestamp':int(time.time()*1000),
-                    'data':{'joint':q,'time':move_time}}), 5)
+                    'data':{'joint':wire_q,'time':move_time}}), 5)
                 sent = True
                 reply = await asyncio.wait_for(future, self.settings['response_timeout_seconds'])
             except (OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 raise MoveError('Head send/ACK unconfirmed; no automatic retry', True if sent else None) from exc
             if self.ws is not ws or self.serial != serial or not self.connected:
                 raise MoveError('Head connection changed; result unknown', True)
-            _require_ack(reply, 'Vendor rejected MoveH; no arrival confirmed')
+            _require_ack(reply, 'Vendor rejected MoveH; no arrival confirmed', accepted_ok=True)
             return {'status':'accepted','motion_sent':True,'arrival_verified':False,'head_control':control}
         except (Exception, asyncio.CancelledError) as exc:
             if _uncertain_send(exc, sent):
