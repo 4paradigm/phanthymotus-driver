@@ -338,6 +338,69 @@ class SafetyCheckResult:
         return data
 
 
+@dataclass
+class _LiftOff:
+    """Conditional trajectory admission. Never shared with another check."""
+    held: HeldObjectSpec
+    supports: tuple = ()
+    top: float = 0.
+    previous: float = 0.
+    bottom: float = 0.
+    start: float = 0.
+    sign: float = 0.
+    origin: np.ndarray | None = None
+
+    def observe(self, center, axis):
+        self.bottom = (center[2] - self.held.half_length * abs(axis[2])
+                       - self.held.radius * math.hypot(*axis[:2]))
+        if not self.supports:
+            self.origin = center
+            self.sign = math.copysign(1., axis[2])
+            self.start = self.bottom
+        elif (self.sign * axis[2] < math.cos(math.radians(3))
+              or np.linalg.norm(center[:2] - self.origin[:2]) > .006
+              or self.bottom < max(self.start, self.previous) - .001
+              or self.bottom - self.top <= 1e-10):
+            return False
+        self.previous = self.bottom
+        return True
+
+    def identify(self, axis, scene, rows, boxes, gap, static_count):
+        """Anchor the lower cap centre on a top. Allow adjacent coplanar seams
+        only within the inscribed circle of the projected lower cap."""
+        if abs(axis[2]) < math.cos(math.radians(3)):
+            return
+        _, names, centers, half, rotations, outer, margins = scene
+        cap = self.origin - self.sign * self.held.half_length * axis
+        candidates = []
+        anchor = None
+        for k in rows:
+            j = boxes[k]
+            if j >= static_count or gap[k] > 1e-10 or gap[k] + margins[j] <= 1e-10:
+                continue
+            # Structural wings can be geometrically identical to tabletops.
+            if any(tag in names[j].lower() for tag in ("wing", "wall", "skirt", "ceiling")):
+                continue
+            R, h = rotations[j], half[j]
+            top = centers[j, 2] + outer[j, 2]
+            if (abs(R[2, 2] - 1.) >= 1e-6 or min(h[:2]) < min(h[2], self.held.radius)
+                    or not 1e-10 < self.bottom - top <= margins[j] + 1e-10):
+                continue
+            # Invert the projection of the top face, not the box AABB.
+            offset = cap[:2] - centers[j, :2] - R[:2, 2] * h[2]
+            xy = np.linalg.solve(R[:2, :2], offset)
+            nearest = R[:2, :2] @ np.clip(xy, -h[:2], h[:2])
+            if np.linalg.norm(offset - nearest) < self.held.radius * abs(axis[2]):
+                candidates.append((k, top))
+                if np.all(np.abs(xy) <= h[:2] + 1e-12):
+                    anchor = top
+        if anchor is not None:
+            rows = [k for k, top in candidates if abs(top - anchor) <= 1e-10]
+            self.supports = tuple(boxes[rows])
+            self.top = max(centers[j, 2] + outer[j, 2] for j in self.supports)
+            gap[rows] += margins[boxes[rows]]
+
+
 class CollisionGuard:
     """fk(q) maps each link (and active TCP) to a homogeneous world transform.
 
@@ -415,6 +478,9 @@ class CollisionGuard:
                                  reason=source, recommended_speed_scale=0.0)
 
     def check_pose(self, q, *, holding=None):
+        return self._check_pose(q, holding)
+
+    def _check_pose(self, q, holding, lift=None, final=False):
         if self.dynamic_intrusion_provider is not None:
             pause = self._intrusion()
             if pause is not None:
@@ -463,6 +529,10 @@ class CollisionGuard:
             axis /= np.linalg.norm(axis)
             center = rotation[-1] @ held.offset_in_tcp + transforms[-1, :3, 3]
             a[-1], b[-1] = center - axis * held.half_length, center + axis * held.half_length
+            if lift is not None and not lift.observe(center, axis):
+                pair = ("held_object", self.static_obstacles[lift.supports[0]].name)
+                return SafetyCheckResult(False, "held_object_collision", 0., pair,
+                                         reason="lift-off must remain upright, vertical and rising")
         best, pair, kind = math.inf, ("", ""), "safe"
         if left.size:
             gap = segment_segment_distance(a[left], b[left], a[right], b[right])
@@ -485,7 +555,8 @@ class CollisionGuard:
             kind = "held_object_collision" if i == len(self._names) else "self_collision"
 
         speed, force = 1.0, None
-        objects, labels, centers, half, rotations, outer, margins = self._scene
+        scene = self._scene
+        objects, labels, centers, half, rotations, outer, margins = scene
         if labels:
             # World AABBs lower-bound distance. Cull only when a box cannot
             # improve the exact minimum or affect fingertip slowdown.
@@ -523,15 +594,20 @@ class CollisionGuard:
                     # R.T is only approximately inverse for rounded OBBs.
                     # ||R.T R-I|| <= 3e-6 by _rotation, so an actual distance
                     # d maps to at most (1+3e-6)d + 3e-6*||half|| in box space.
-                    for k in np.flatnonzero(i == len(self._names)):
+                    rows = np.flatnonzero(i == len(self._names))
+                    for k in rows:
                         box = j[k]
                         margin = margins[box] if box < n else _CONTACT_MARGIN_M
                         slack = 3e-6 * (max(cutoff, 0.) + held.radius + margin + sum(half[box]))
                         if gap[k] > cutoff + slack + 1e-10:
                             continue
+                        if lift is not None and not final and box in lift.supports:
+                            margin = 0.
                         edges = rotations[box].T * half[box, :, None]
                         gap[k] = _cylinder_distance(axis, held.half_length, held.radius,
                                                     centers[box] - center, edges) - margin
+                    if lift is not None and not lift.supports and cutoff > 1e-10:
+                        lift.identify(axis, scene, rows, j, gap, n)
                 k = np.argmin(gap)
                 if gap[k] < best:
                     best, pair = float(gap[k]), (names[i[k]], labels[j[k]])
@@ -563,11 +639,20 @@ class CollisionGuard:
             raise ValueError("trajectory sampling budget exceeded")
         best = None
         count, speed, force = 0, 1.0, None
+        held = self.held_object if holding is None or holding is True else holding
+        lift = None
+        if len(path) > 1 and isinstance(held, HeldObjectSpec) and held.shape == "cylinder":
+            lift = _LiftOff(held)
         start = path[0]
         for end, steps in zip(path, counts.astype(int).tolist()):
             for k in range(1, steps + 1):
                 q = end if k == steps else start + (end - start) * (k / steps)
-                result = self.check_pose(q, holding=holding)
+                if lift is None:
+                    result = self.check_pose(q, holding=holding)
+                else:
+                    result = self._check_pose(q, held, lift, count + 1 == budget)
+                    if not lift.supports:
+                        lift = None  # No new support exemptions after sample zero.
                 if not result.safe:
                     return replace(result, violating_step=count)
                 count += 1

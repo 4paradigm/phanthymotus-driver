@@ -297,6 +297,63 @@ class GuardedTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.guard_call("check_safety", **query)["safe"])
         self.assertEqual(self.socket.packets, [])
 
+    async def test_main_accepts_64_waypoint_guard_request_but_limits_body_size(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from device import Adapter
+        from main import make_app
+        from test_sensors import settings
+
+        adapter = Adapter(None, settings(enabled_cards=["safety_guard"]), reader=self.reader)
+        path = [list(np.asarray(PICK) + step) for step in np.linspace(.001, .005, 64)]
+        args = {"action": "check_safety", "q_waypoints": path}
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "safety_guard", "arguments": args}}
+        body = json.dumps(request, separators=(",", ":")).encode()
+        self.assertGreater(len(body), 16 * 1024)
+        async with TestClient(TestServer(make_app(adapter))) as client:
+            response = await client.post("/mcp", data=body)
+            self.assertEqual(response.status, 200)
+            result = (await response.json())["result"]
+            self.assertFalse(result["isError"], result)
+            self.assertTrue(json.loads(result["content"][0]["text"])["safe"])
+            # Padding with whitespace leaves the same valid JSON request.
+            oversized = await client.post("/mcp", data=body.ljust(64 * 1024 + 1))
+            self.assertEqual(oversized.status, 413)
+        self.assertEqual(self.socket.packets, [])
+
+    def test_flat_bottle_lifts_from_table_and_marble_only_on_a_clearing_path(self):
+        # Fixed DACH IK: lift 35 mm from a 0.35 mm gap, TCP +X up. No planner search.
+        holding = dict(arm="left", shape="cylinder", offset_in_tcp=[0., 0., -.041],
+                       half_length=.11575, radius=.032)
+
+        def check(*path):
+            return self.guard_call("check_safety", holding=holding, q_waypoints=list(path))
+
+        for support, q0, q1 in (
+                ("low_table",
+                 [0.19553281, 0.29998413, -0.40711265, -1.73061451, 0.19113633, -0.13939674, 0.43962551],
+                 [0.19808085, 0.31716924, -0.39597362, -1.87776107, 0.20652556, -0.00258336, 0.46065863]),
+                ("marble_overhang",
+                 [-1.1350129, 0.57539001, -0.53133136, -1.14718891, 0.7772725, 0.48216331, -1.11964874],
+                 [-1.21058746, 0.57023558, -0.53449882, -1.14925107, 0.78548174, 0.55720087, -1.11502475]),
+        ):
+            with self.subTest(support=support):
+                start, end = q0 + [0.] * 9, q1 + [0.] * 9
+                before = check(start)
+                self.assertEqual(before["kind"], "held_object_collision")
+                self.assertIn(support, before["closest_pair"][1])
+                self.assertAlmostEqual(before["min_clearance_m"], -.01465, delta=.00005)
+                self.assertTrue(check(end)["safe"])
+                lift = check(start, end)
+                self.assertTrue(lift["safe"], lift)
+                self.assertGreater(lift["min_clearance_m"], 0.)
+                self.assertFalse(check(start, start)["safe"])
+                self.assertFalse(check(end, start)["safe"])
+                self.assertFalse(check(start, end, start, end)["safe"])
+                self.assertEqual(check(start), before)
+                self.assertIsNone(self.safety.guard.held_object)
+        self.assertEqual(self.socket.packets, [])
+
     def test_scene_override_reload(self):
         key = "TRON2_SAFETY_SCENE"
         self.assertEqual(safety_model.SCENE_ROOTS, (Path("/config/tron2"), Path("/work")))

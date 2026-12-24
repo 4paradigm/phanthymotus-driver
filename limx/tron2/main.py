@@ -101,6 +101,13 @@ async def identify_configuration(reader):
         reader.configuration['mode'], reader.configuration['state'])
 
 
+def make_app(adapter):
+    app = web.Application(client_max_size=64 * 1024)
+    app.router.add_post('/mcp', adapter.rpc)
+    app.router.add_get('/health', adapter.health)
+    return app
+
+
 async def run():
     from device import Adapter, SENSOR_TOPICS, PORT, LOG
     from ros2 import JsonPublisher
@@ -127,9 +134,7 @@ async def run():
             ca = os.environ.get('AGENT_CORE_CA_CERT')
             if ca:
                 adapter.core_ssl = ssl.create_default_context(cafile=ca)
-            app = web.Application(client_max_size=16 * 1024)
-            app.router.add_post('/mcp', adapter.rpc)
-            app.router.add_get('/health', adapter.health)
+            app = make_app(adapter)
             runner = web.AppRunner(app, access_log=None)
             await runner.setup()
             await web.TCPSite(runner, '127.0.0.1', PORT).start()
