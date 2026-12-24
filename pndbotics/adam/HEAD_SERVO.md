@@ -22,7 +22,7 @@ docker buildx build --platform linux/arm64 --load \
 
 注册卡片不会订阅速度或接管。每个画布实例的 `allow_full_body_hold` 默认为 `false`，授权和启动须带相同的非空 `instance_id`，由画布随请求传入。未授权的 `start` 不预留资源。
 
-单实例限制控制卡片数量。Agent Core 仍按字段作用域拆分配置，且可能把历史共享行的 `allow_full_body_hold=true` 绑定到新实例。驱动只核对布尔值与 ID，无法证明是本次人工授权。启用前应核对历史共享行及当前实例行，显式撤销旧授权，避免仅依赖齿轮显示的默认值。上游需对该字段禁用共享行回填。
+单实例限制控制卡片数量。Agent Core 仍按字段作用域拆分配置，且可能把历史共享行的 `allow_full_body_hold=true` 绑定到新实例。驱动只核对布尔值与 ID，无法证明是本次人工授权。启用前应核对历史共享行及当前实例行，显式撤销旧授权，避免仅依赖齿轮显示的默认值。上游需对该字段禁用共享行回填。可用同一个新实例 ID 分别验证两种配置。仅有历史共享授权时应拒绝启动，当前实例显式授权后才应允许启动。现有 [Agent Core 配置合并](https://github.com/4paradigm/phanthymotus/blob/50bb473c9a6b9987c287bfdde71358a3b268d696/agent-core/src/tool_config.py#L92-L110) 会让这两种配置生成完全相同的驱动入参。
 
 驱动和 ActuCore 需同步时钟。`stamp_ms` 或 `obs_stamp_ms` 领先驱动当前时间超过 50 ms 时，驱动拒收该帧。反方向的时差会消耗指令 TTL 和观测时限，早于本次启动或恢复时间的指令也会被拒收。若新指令持续被拒且 `info.reason` 显示 `command predates the current start/resume`，请检查 Navi 和驱动的主机时钟是否同步。
 
@@ -74,7 +74,7 @@ docker buildx build --platform linux/arm64 --load \
 - 500 ms 是区分短时丢帧和持续断流的工程选择，约五个实测周期，比 300 ms 的观测预算多两个周期。沿用 T800 同类卡片的看门狗和 TTL 上限。看门狗只为持续断流提供兜底保护。如需延长 500 ms 时限，须先重新实测 Navi 发布间隔并据此推导新值。它不代表实测延迟或允许继续转头的时长。TTL 超过 500 ms 整帧拒绝，拒绝帧不续期。
 - `ControlSink` 在接收时检查时间戳，非零速度最多使用剩余指令 TTL、剩余观测时间和 500 ms 中的最小值，时钟偏差不能延长原预算。任一剩余时间为零即过期。例如观测已过 260 ms，即使 TTL 尚余 200 ms，也至多再用 40 ms。到期后在下一次检查保持，过期本身不计看门狗次数。
 - 从最后一次有效输入算起，持续静默满 500 ms 后按看门狗周期计次。若迟到的一拍同时跨过两个期限，先处理过期，避免重复计次。连续五次后 `stats.stood_down=true`。两级回调都清零速度、重置限速基准，已接管时继续保持全身，不卸力、不自动释放。新的合规帧可恢复断流保持，不能解除人工暂停或反馈故障。
-- **跨仓库限制仍开放。** `info.navi_nonzero_obs_stamp_basis=navi_detection_received` 和 `info.capture_time_verified=false` 说明当前 Navi 的时间戳语义。普通非零跟随的 `obs_stamp_ms` 来自 Navi 收到 VOP 检测结果的时刻，零速使用当前时间。300 ms 不覆盖相机曝光、采集、VOP 推理和到达 Navi 前的传输。当前 `head_cmd` 无法恢复原始采集时间，过时图像仍可能产生合法指令。描述符 `rate.max_obs_age_ms` 限制消息所报的观测年龄，协议没有规定来源证明。历史真机记录无法给出该段 P99。静止目标和画面无人由现场保证。
+- **跨仓库限制仍开放。** `info.navi_nonzero_obs_stamp_basis=navi_detection_received` 和 `info.capture_time_verified=false` 同时出现在协商描述符的 `rate` 中，供调用方识别计时起点。按端口协商时，[Navi 端口 2](https://github.com/4paradigm/phanthymotus/blob/50bb473c9a6b9987c287bfdde71358a3b268d696/actucore/plugins/navi/plugin.py#L525-L532) 的描述符传给 [`adopt_head_limits`](https://github.com/4paradigm/phanthymotus/blob/50bb473c9a6b9987c287bfdde71358a3b268d696/actucore/plugins/navi/policy.py#L849-L885)，它只读取角速度上下限和最小幅值。主端口的 `adopt_limits` 才会收紧全局观测时限。头部的 300 ms 仍由驱动独立执行。普通非零跟随的 `obs_stamp_ms` 来自 Navi 收到 VOP 检测结果的时刻，零速使用当前时间。300 ms 不覆盖相机曝光、采集、VOP 推理和到达 Navi 前的传输。当前 `head_cmd` 无法恢复原始采集时间，过时图像仍可能产生合法指令。描述符 `rate.max_obs_age_ms` 限制消息所报的观测年龄，协议没有规定来源证明。历史真机记录无法给出该段 P99。静止目标和画面无人由现场保证。
 
 ### 图像时间链路
 
@@ -266,7 +266,7 @@ docker buildx build --platform linux/arm64 --load \
 按[评审意见](https://github.com/4paradigm/phanthymotus-driver/pull/1001#issuecomment-8026535064)，合并前需补充以下异常路径的实机证据，或由维护者明确可接受的验证范围及剩余风险。正常跟随与暂停恢复不能覆盖这些情形。
 
 - 首次 PAC 等待中丢弃早到非零指令、RL/FSM 冲突时拒绝接管、故障后 `resume` 重新采样以及故障后末帧交权，目前仅有离线测试。
-- [厂商手臂例程](https://wiki.pndbotics.com/robot/arm_control/) 中手臂 Kp 约 1.5 秒降至零后仍持续发帧。该例程未说明断流后的控制器行为，也未保证单帧就能使颈部卸力。需确认停发前后的控制器状态、颈部实测角和速度，以及故障恢复与末帧交权时的实际响应。
+- 需确认停发前后的控制器状态、颈部实测角和速度，以及故障恢复与末帧交权时的实际响应。
 - 实体急停响应时延尚未测量。优先复核已有异常记录或采用隔离测试台，避免在整机上人为制造控制争抢、机械阻挡、断电或拔线。
 
 隔离台架应由厂商或获授权的现场人员按批准的方案执行。先确认支撑、防旋转、唯一控制者、独立急停及可接受的角位移、速度和时延上限。同步记录版本、写入序号、控制器端收包和控制状态、31 轴反馈、PAC、急停信号与卡片状态。复用自然故障记录或厂商允许的台架信号，分别观察停发后显式停止、停发后恢复两条互斥路径。验收要求见下节，并以控制器侧状态和实测运动满足预先约定的上限为准。急停单独测量实体信号至执行器响应和至软件停发的时间。缺少独立观测或验收限值时，留待维护者明确决定。
@@ -276,6 +276,12 @@ docker buildx build --platform linux/arm64 --load \
 首次接管前停止不会发送卸力帧。接管后遇到故障，驱动暂停并停发，保留写入器预留。恢复反馈不会自动续发。显式 `resume` 通过检查后仍需新的非零指令，才能重新采样接管。
 
 若改为显式 `stop`，驱动不会用旧目标重放正常停止的 1.5 秒衰减。它会重新检查供电、控制权冲突、DDS 匹配、反馈和 31 轴静止条件（每轴 |dq| ≤ 0.15 rad/s），以最新实测位置发送一帧上身 Kp 为零的指令，保留腿部 Kp 和全部 Kd。检查或写入失败会保留预留，排除问题后重试 `stop`。离线故障注入已覆盖停发、非静止时拒绝恢复与交权、静止后重试和末帧内容。写入成功仅能确认本地发送链路接受该帧。
+
+### 如何解读故障停发和末帧
+
+- **停发后的动作取决于控制器。** [Adam Pro SDK 例程](https://github.com/pndbotics/pnd_sdk_python/blob/364ad036b56bd76c7e2529ccfb95d09746911cac/example/low_level/adam_pro/adam_pro_low_level_example.py#L93-L178) 周期写入 LowCmd。[官方手臂例程](https://wiki.pndbotics.com/robot/arm_control/) 为防指令过期，在手臂 Kp 约 1.5 秒降至零后仍持续发帧，颈部保持启动姿态。两者都未规定 Adam Pro 收不到 LowCmd 后的保持时长或超时动作。[遥控器切换阻尼模式](https://wiki.pndbotics.com/robot/remote_control/) 是显式操作，不能据此推断断流会自动切换模式。500 ms 看门狗监测的是 Navi 输入。
+- **单帧只表达控制请求。** 按[厂商增益说明](https://wiki.pndbotics.com/robot/kp_kd/)，若控制器应用末帧，上身 Kp 为零会消除位置误差项，保留的 Kd 仍产生速度阻尼。不能由此推断零力矩、自动回到初始姿态或阻尼持续时间。
+- **写入与执行分开验收。** [官方 SDK](https://github.com/pndbotics/pnd_sdk_python/blob/364ad036b56bd76c7e2529ccfb95d09746911cac/pndbotics_sdk_py/core/channel.py#L129-L151) 和[镜像内 SDK](pnd_sdk_python/pndbotics_sdk_py/core/channel.py#L133-L158) 的写入超时参数用于等待 DDS 匹配。写入返回成功只表示本地写调用成功。[LowState](https://github.com/pndbotics/pnd_sdk_python/blob/364ad036b56bd76c7e2529ccfb95d09746911cac/pndbotics_sdk_py/idl/pnd_adam/msg/dds_/_LowState_.py#L24-L31) 没有逐帧 LowCmd 执行回执。需另看控制器状态与关节反馈。
 
 ## 离线回归
 

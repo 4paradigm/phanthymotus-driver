@@ -1,17 +1,7 @@
 """Local DDS test doubles for the Adam upper-body cards."""
-import sys
-from importlib.util import find_spec
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
-# These tests do not exercise vision or require NumPy.
-if "numpy" not in sys.modules and find_spec("numpy") is None:
-    sys.modules["numpy"] = ModuleType("numpy")
-    try:
-        from device import ArmControlPlugin
-    finally:
-        del sys.modules["numpy"]
-else:
-    from device import ArmControlPlugin
+from device import ArmControlPlugin
 
 
 class FakePublisher:

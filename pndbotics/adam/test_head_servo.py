@@ -76,6 +76,17 @@ class HeadTests(unittest.TestCase):
         if self.pub.Write.call_count > count:
             return [m.q for m in self.pub.Write.call_args.args[0].motor_cmd]
 
+    def test_negotiation_reports_the_same_time_basis_as_info(self):
+        with patch("head_servo.build_descriptor", side_effect=AssertionError("descriptor rebuilt")):
+            info = self.servo.dispatch("info", {})
+        rate = info["control_interface"]["rate"]
+        self.assertEqual(rate["max_obs_age_ms"], 300)
+        self.assertEqual(rate["navi_nonzero_obs_stamp_basis"], info["navi_nonzero_obs_stamp_basis"])
+        self.assertIs(rate["capture_time_verified"], False)
+        # The caller owns the response. Mutating it must not alter later negotiations.
+        rate["max_obs_age_ms"] = 900
+        self.assertEqual(self.servo.dispatch("info", {})["control_interface"]["rate"]["max_obs_age_ms"], 300)
+
     def test_canvas_negotiation_and_lifecycle(self):
         self.servo.start()
         self.assertIsNone(self.arm.target_provider)

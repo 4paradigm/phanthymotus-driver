@@ -29,8 +29,6 @@ import zlib
 from pathlib import Path
 from typing import Protocol
 
-import numpy as np
-
 from estop import EStopPlugin
 from leg_odometry import AdamLegOdometry, odom_interface as leg_odom_interface
 from battery_status import BatteryStatusReceiver
