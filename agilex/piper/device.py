@@ -241,6 +241,13 @@ def build_plugins(config, namespace, ros2):
         from agilex.piper.three_view_card import ThreeViewLive
 
         plugins.append(ThreeViewLive(namespace, ros2, three_view))
+    from agilex.piper.ext_camera import PiperExtCameraPlugin
+
+    # Match common.vendor_runtime.run_driver in the spawned ROS process.
+    ros = config.get('ros') or {}
+    configured = ros.get('core_domain_id', 42)
+    core_domain = None if configured is None else int(configured)
+    plugins.append(PiperExtCameraPlugin(namespace=namespace, domain_id=core_domain))
     if (config.get('teleop_control') or {}).get('enabled') is True:
         from agilex.piper.teleop_control import TeleopControl
 

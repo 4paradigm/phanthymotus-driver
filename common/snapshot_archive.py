@@ -16,8 +16,8 @@ Contract for every card built on this module:
 * The photo name parameter is ``image_name``; ``photo_name`` is accepted as a
   transition alias for cards that used that name.
 
-Users today: agibot/A3 only. With a single adapter the seam is still hypothetical;
-it becomes real when a second driver's card adopts it.
+Media archive and recording: agibot/A3, lejurobot/kuavo5-w, and primebot/q1.
+Completion helpers are also used by qarmbot/armcafe and unixai/panther.
 """
 
 from __future__ import annotations
@@ -259,21 +259,50 @@ def _publish(path, data):
 # -- ACP terminal event ---------------------------------------------------------
 
 def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
-               hostname_whitelist=("localhost", "127.0.0.1")):
+               hostname_whitelist=("localhost", "127.0.0.1"),
+               require_ca_cert=False):
     """POST one terminal event to Agent Core's ``/api/acp/complete``.
 
     Never raises: a lost callback is logged and reported as False. TLS checks are
     skipped only for https URLs whose host is exactly in *hostname_whitelist*
-    (the local self-signed Core), never by substring.
+    (the local self-signed Core), never by substring. When *require_ca_cert* is
+    True, ``AGENT_CORE_URL`` must use ``https://`` and provide a valid CA file
+    from ``AGENT_CORE_CA_CERT`` with ``CERT_REQUIRED`` and ``check_hostname = False``
+    (Agent Core's self-signed cert has no SAN).
     """
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
     payload = json.dumps({"action_id": action_id, "status": status, "result": result,
                           "tool": tool, "ts": time.time()}, default=str).encode()
-    context = ssl.create_default_context()
     parts = urlsplit(url)
-    if parts.scheme == "https" and parts.hostname in set(hostname_whitelist):
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
+    if require_ca_cert:
+        if parts.scheme != "https":
+            print(
+                f"[{tool}] ACP callback failed for action {action_id}: "
+                f"require_ca_cert requires an https AGENT_CORE_URL (got scheme={parts.scheme!r})",
+                flush=True,
+            )
+            return False
+        cert_path = os.environ.get("AGENT_CORE_CA_CERT", "").strip()
+        if not cert_path or not os.path.isfile(cert_path):
+            print(
+                f"[{tool}] ACP callback failed for action {action_id}: "
+                f"AGENT_CORE_CA_CERT missing or not found ({cert_path!r})",
+                flush=True,
+            )
+            return False
+        try:
+            context = ssl.create_default_context(cafile=cert_path)
+            # The mounted Core certificate lacks a SAN. Keep certificate verification.
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_REQUIRED
+        except Exception as exc:
+            print(f"[{tool}] ACP callback TLS context failed for action {action_id}: {exc}", flush=True)
+            return False
+    else:
+        context = ssl.create_default_context()
+        if parts.scheme == "https" and parts.hostname in set(hostname_whitelist):
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
     failure = None
     for attempt in range(retries + 1):
         if attempt:
@@ -503,6 +532,12 @@ class RecordingSlot:
         self._response_timeout_s = response_timeout_s
         self._join_timeout_s = join_timeout_s
         self._active = None
+
+    @property
+    def active_action_id(self):
+        """Return the action holding the slot through ACP delivery, or None."""
+        with self.lock:
+            return self._active.action_id if self._active is not None else None
 
     def start(self, run, **fields):
         """Admit one recording; the adapter's ``run`` receives a session."""
