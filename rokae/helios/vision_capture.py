@@ -405,6 +405,7 @@ class VisionCapture:
         with self._lock:
             was_started = instance in self._instances
             self._instances.discard(instance)
+            pending = None
             # Existing Core omits the ID on manual action calls. Release those
             # camera-scoped recordings when the last started card stops.
             last_card = was_started and not self._instances
@@ -420,7 +421,9 @@ class VisionCapture:
                             if was_started:
                                 self._instances.add(instance)
                             return result
-        return archive.ok("idle")
+                        if result["state"] == "stopping":
+                            pending = result
+        return pending or archive.ok("idle")
 
     def dispatch(self, action, args):
         if args.get("_tool_name", self.TOOL_NAME) != self.TOOL_NAME:

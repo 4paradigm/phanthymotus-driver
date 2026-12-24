@@ -286,6 +286,22 @@ def test_release_timeout_reports_cleanup_and_allows_reopen(camera_rig, record_on
         card.stop()
 
 
+def test_stop_preserves_pending_encoder_state(tmp_path):
+    card = VisionCapture(CameraSources({}), folder=tmp_path)
+
+    class PendingSession:
+        operation = control = nullcontext()
+        recording = {"instance_id": "card"}
+
+        def stop(self):
+            return vision_capture.archive.ok("stopping")
+
+    card._sessions["head_rgb"] = PendingSession()
+    card._instances.add("card")
+    result = card.dispatch("stop", {"instance_id": "card"})
+    assert result["state"] == "stopping"
+
+
 def test_stalled_camera_does_not_encode_the_cached_frame_repeatedly(record_once, tmp_path):
     def factory(source, callback, fps):
         program = (f"import sys, time; sys.stdout.buffer.write({CAMERA_FRAMES['head_rgb']!r}); "
