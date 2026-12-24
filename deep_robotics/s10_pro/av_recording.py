@@ -378,6 +378,11 @@ class BridgeInput:
             put("video", message_stamp_ns(message), bytes(getattr(message, "data", b"") or b""))
 
         def on_audio(message):
+            # The recorder muxes mono 16 kHz s16le PCM. audio.py is the only
+            # publisher on the mic lane today; anything else is ignored here
+            # instead of reaching the buffer, where it would end the take.
+            if getattr(message, "format", None) != "audio/pcm-16k":
+                return
             put("audio", message_stamp_ns(message), bytes(getattr(message, "data", b"") or b""))
 
         try:

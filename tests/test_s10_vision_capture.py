@@ -113,12 +113,15 @@ class FakeNodes:
     def camera_active(self, lane):
         return any(item[0] == lane for item in self.owners)
 
-    def publish(self, lane, data, stamp_ns=None):
+    def publish(self, lane, data, stamp_ns=None, fmt=None):
         stamp_ns = time.time_ns() if stamp_ns is None else stamp_ns
         message = SimpleNamespace(
             header=SimpleNamespace(stamp=SimpleNamespace(
                 sec=stamp_ns // 1_000_000_000, nanosec=stamp_ns % 1_000_000_000)),
             data=data)
+        if fmt is not None:
+            # audio.py sets ``format`` on the mic messages it publishes.
+            message.format = fmt
         self.bridge._run_taps(lane, message)
 
 
@@ -293,6 +296,36 @@ def test_bridge_tap_sees_messages_before_the_dds_queue_and_survives_errors():
     assert seen == ["frame-1"]
     bridge.remove_tap("camera_front", broken)
     bridge.remove_tap("camera_front", seen.append)
+    assert bridge._taps == {}
+
+
+def test_the_input_source_ignores_mic_messages_of_another_format():
+    """The recorder muxes mono 16 kHz PCM, so that is the only mic format it takes.
+
+    audio.py is the only publisher on the mic lane and always sets the format.
+    A message of another format, or without one, is dropped at the input source;
+    in the buffer it would end the take as invalid audio.
+    """
+    bridge = CoreBridge.__new__(CoreBridge)
+    bridge._taps = {}
+    bridge._taps_lock = threading.Lock()
+    bridge._tap_failures = {}
+    got = []
+    source = recording.BridgeInput(bridge, "camera_front", "mic_audio")
+    source.start(lambda kind, stamp, data: got.append((kind, data)))
+
+    def mic(fmt):
+        message = SimpleNamespace(
+            header=SimpleNamespace(stamp=SimpleNamespace(sec=5, nanosec=0)), data=b"\x01\x00" * 16)
+        if fmt is not None:
+            message.format = fmt
+        bridge._run_taps("mic_audio", message)
+
+    mic("audio/pcm-16k")
+    mic("audio/opus")
+    mic(None)
+    source.stop()
+    assert got == [("audio", b"\x01\x00" * 16)]
     assert bridge._taps == {}
 
 
@@ -489,7 +522,8 @@ class _Feeder:
             if delay > 0 and self.stop.wait(delay):
                 return
             # Stamp like audio.py: arrival minus one frame (first-sample time).
-            self.nodes.publish("mic_audio", tone, stamp_ns=time.time_ns() - 32_000_000)
+            self.nodes.publish("mic_audio", tone, stamp_ns=time.time_ns() - 32_000_000,
+                              fmt="audio/pcm-16k")
             sent += 1
 
 
