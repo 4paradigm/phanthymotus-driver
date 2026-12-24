@@ -25,6 +25,11 @@ plugins:
     hz: 1
   arm_gesture:
     enabled: true
+  teach:
+    # Off: the lead-through tasks it runs have not been tried on the robot.
+    # To enable, also add { name: teach, type: actuator } to driver.yaml cards,
+    # right after arm_gesture.
+    enabled: false
   joints:
     enabled: true
     hz: 30
