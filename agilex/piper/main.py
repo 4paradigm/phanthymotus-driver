@@ -9,7 +9,7 @@ def main():
     config = load_config(__file__)
     teleop = config.get("teleop_control") or {}
     suffix = ""
-    if teleop.get("enabled") is True:
+    if teleop.get("enabled", True) is True:
         from agilex.piper.teleop_control import teleop_side
         side = teleop_side(teleop)
         if side != "any":

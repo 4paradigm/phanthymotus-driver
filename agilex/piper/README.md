@@ -1,11 +1,16 @@
 # PiPER arm control and monitoring
 
-### Gamepad teleoperation (opt-in, dry-run by default)
+### Gamepad teleoperation (dry-run by default)
 
-Enable `teleop_control.enabled: true` with the shipped joint limits. Connect one
-same-host #937 `data/teleop-gamepad` source to **Teleop Control**.
+`teleop_control` is registered by default (`teleop_control.enabled: true`; set
+`false` to omit the card) using the shipped joint limits. Connect one same-host
+#937 `data/teleop-gamepad` source to **Teleop Control** (merge order: #937
+provides the `sony/dualsense` producer and public `common/teleop_contract.py`
+gamepad validator; until #937 lands, a self-contained local validator handles
+the same wire contract without accessing `common` internals).
 `start` binds the topic in **dry-run preview** without opening CAN or sending
-motion commands. Release L1/R1 once, then hold the configured deadman
+motion commands (and accepts optional `invert_x` / `invert_y` booleans for
+front-facing operators). Release L1/R1 once, then hold the configured deadman
 (`deadman_side`: `any` default, or `left`/`right` for dual-arm routing) to drive
 Cartesian end-effector motion via pure-NumPy damped least-squares CLIK over
 `resource/upstream/piper_description.urdf` (`tip_offset_z_m: 0.1358` gripper tip
@@ -48,7 +53,9 @@ teaching exit accepts a required `side` (left or right) and the two existing
 confirmations. Arm each side separately with the same confirmations and
 released gamepad. Neither side accepts hardware movement until both sessions
 are armed and stable. L1 selects left, R1 right. Release both and wait for
-`info.ready_to_select` before switching. Pressing both inhibits both. After
+`info.ready_to_select` before switching. Pressing both inhibits both. Pressing a
+deadman before both arms are armed and settled records `input_release_required`
+with `input_error` (for example `waiting_for_peer_settle`) without disarming. After
 release, selection requires stable feedback for at least 0.5 s and controller
 idle; this is not an independent safety-rated stop. A streaming failure requests
 peer cancellation. Disarm and Stop apply to both sides. Inspect `info.arms`
@@ -82,11 +89,15 @@ Explicit `arm(workspace_clear=true, take_control=true)` engages guarded 20 Hz
 CAN joint streaming on the shared `PiperRuntime` (same CAN handle, `operation`
 mutex, `motion_enabled` permission gate, `checked_state(ready=True)`, and
 `send_target` with `speed_percent: 20` [1..30], `max_hardware_step_deg: 1.5`,
-bounded lead `max_lead_deg: 2.0`, and `max_tracking_error_deg: 4.5` plus a
+bounded lead `max_lead_deg: 4.0`, and `max_tracking_error_deg: 6.0` plus a
 0.45 s per-joint stall watchdog; unchanged joint targets are not re-sent).
-Optional `invert_x` / `invert_y` booleans flip base-frame X/Y stick signs for
-front-facing operators, and optional `workspace.base_top_m` caps the base guard
-cylinder height.
+The `4.0` / `6.0` deg tracking defaults were exercised on unloaded PiPER #018
+(`speed_percent: 28`, 2,770 frames, peak `4.12` deg safely pausing via
+`lead_wait` and recovering); verify on each site and payload.
+`arm` also accepts optional per-session `enable_gripper`, `invert_x`, and
+`invert_y` booleans (defaulting to the YAML config / `start` viewpoint;
+reverted on `disarm`/`stop`), and optional `workspace.base_top_m` caps the base
+guard cylinder height.
 Each axis must make progress toward its own outstanding target. Another
 axis moving cannot mask a stall. A stall ends the session, not just one
 direction of movement; inspect `hardware_state` and `hardware_reason`.

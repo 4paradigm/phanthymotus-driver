@@ -55,6 +55,9 @@ class DualTeleopControl:
             schema['x-action-params'][action]['description'] = 'Both arms: ' + schema['x-action-params'][action]['description']
         return tool
 
+    def get_tools(self):
+        return [self.get_tool()]
+
     def start(self):
         # Canvas start binds the topic; bundle startup must not open CAN.
         pass
@@ -118,6 +121,7 @@ class DualTeleopControl:
                 with self.lock:
                     self.left.dispatch(action, args)
                     self.right.attach_shared_input(self.left)
+                    self.right.apply_viewpoint(self.left.invert_x, self.left.invert_y)
                 return self._info()
             if action not in ('arm', 'exit_teaching_and_hold'):
                 raise ValueError('Unsupported dual teleop action')

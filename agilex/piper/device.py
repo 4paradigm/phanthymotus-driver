@@ -248,14 +248,18 @@ def build_plugins(config, namespace, ros2):
     configured = ros.get('core_domain_id', 42)
     core_domain = None if configured is None else int(configured)
     plugins.append(PiperExtCameraPlugin(namespace=namespace, domain_id=core_domain))
-    if (config.get('teleop_control') or {}).get('enabled') is True:
+    teleop_cfg = config.get('teleop_control') or {}
+    teleop_enabled = teleop_cfg.get('enabled', True)
+    if type(teleop_enabled) is not bool:
+        raise ValueError('teleop_control.enabled must be a boolean')
+    if teleop_enabled:
         from agilex.piper.teleop_control import TeleopControl
 
-        mode = config['teleop_control'].get('mode', 'single')
+        mode = teleop_cfg.get('mode', 'single')
         if mode == 'dual':
             from agilex.piper.teleop_dual import DualTeleopControl
             plugins.append(DualTeleopControl(ros2, config, runtime))
-        elif mode == 'single' and 'arms' not in config['teleop_control']:
+        elif mode == 'single' and 'arms' not in teleop_cfg:
             plugins.append(TeleopControl(ros2, config, runtime=runtime))
         else:
             raise ValueError('Invalid teleop mode or arms configuration')

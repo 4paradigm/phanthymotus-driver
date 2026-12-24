@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -19,7 +20,7 @@ from test_piper_intent import IntentDriver
 
 def _make_preview(monkeypatch, extra_teleop=None):
     config = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
-    assert config['teleop_control']['enabled'] is False
+    assert config['teleop_control']['enabled'] is True
     if extra_teleop:
         config = {**config, 'teleop_control': {**config['teleop_control'], **extra_teleop}}
     node = Mock()
@@ -369,21 +370,75 @@ def test_timeout_without_polling_and_with_info(preview):
     assert feed()['simulated_gripper_mm'] == 0.0
 
 
-def _wait_until(predicate, timeout=2.0, step=0.01):
+def _wait_until(predicate, timeout=2.0, step=0.01, detail=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         value = predicate()
         if value:
             return value
         time.sleep(step)
-    raise AssertionError('Timed out waiting for hardware teleop state transition')
+    extra = f': {detail()}' if detail else ''
+    raise AssertionError(f'Timed out waiting for hardware teleop state transition{extra}')
 
 
 def _wait_info(env, predicate, timeout=2.0):
+    last = {}
+
     def check():
+        nonlocal last
         info = env.bundle.dispatch(pad.NAME, {'action': 'info'})
+        last = info
         return info if predicate(info) else None
-    return _wait_until(check, timeout=timeout)
+
+    def describe():
+        if 'arms' in last:
+            return {k: (v.get('hardware_state'), v.get('hardware_reason'), v.get('input_state'))
+                    for k, v in last['arms'].items()}
+        return (last.get('hardware_state'), last.get('hardware_reason'), last.get('input_state'))
+
+    return _wait_until(check, timeout=timeout, detail=describe)
+
+
+class _StepGate:
+    """Pause a TeleopControl worker cleanly at each tick boundary (no wall-clock races)."""
+
+    def __init__(self, monkeypatch, arm):
+        self.arm = arm
+        self._at_boundary = threading.Event()
+        self._proceed = threading.Event()
+        self._orig_set = arm._hw_cancel.set
+
+        def wait(_timeout=None):
+            if arm._hw_cancel.is_set():
+                return True
+            self._at_boundary.set()
+            while not self._proceed.wait(0.05):
+                if arm._hw_cancel.is_set():
+                    return True
+            self._proceed.clear()
+            return arm._hw_cancel.is_set()
+
+        def wake_on_set():
+            self._orig_set()
+            self._proceed.set()
+
+        monkeypatch.setattr(arm._hw_cancel, 'wait', wait)
+        monkeypatch.setattr(arm._hw_cancel, 'set', wake_on_set)
+
+    def wait_boundary(self, timeout=2.0):
+        assert self._at_boundary.wait(timeout), (
+            f'Worker did not reach tick boundary '
+            f'(state={self.arm._hw_state}, reason={self.arm._hw_reason})'
+        )
+        self._at_boundary.clear()
+
+    def step(self, count=1):
+        for _ in range(count):
+            self._proceed.set()
+            self.wait_boundary()
+
+    def release(self):
+        self._proceed.set()
 
 
 def _make_hw_env(monkeypatch, extra_teleop=None, motion_enabled=True):
@@ -490,29 +545,60 @@ def test_dual_one_card_one_subscription_and_separate_teaching_exit(monkeypatch):
 
 
 def test_dual_alternates_after_confirmed_rest_and_cancels_peer_on_fault(monkeypatch):
+    wall = [time.time()]
+    monkeypatch.setattr(time, 'time', lambda: wall[0])
     env = _make_hw_env(monkeypatch, DUAL)
     try:
+        left_gate = _StepGate(monkeypatch, env.card.left)
+        right_gate = _StepGate(monkeypatch, env.card.right)
         env.feed(False)
         right = env.card.right.runtime.connected().arm
         right.raw = env.sdk.raw
-        for side in ('left', 'right'):
+        for side, gate in (('left', left_gate), ('right', right_gate)):
             env.bundle.dispatch(pad.NAME, dict(action='arm', side=side, workspace_clear=True, take_control=True))
-            _wait_info(env, lambda s: s['arms'][side]['hardware_state'] == 'armed')
-        _wait_info(env, lambda s: s['ready_to_select'])
+            gate.wait_boundary()
+            assert env.card.arms[side].hardware_state() == 'armed'
+
+        # Advance virtual feedback time >= 0.5 s cleanly with both sides resting.
+        for _ in range(3):
+            wall[0] += 0.2
+            left_gate.step()
+            right_gate.step()
+        assert env.bundle.dispatch(pad.NAME, {'action': 'info'})['ready_to_select'] is True
+
         env.feed(True, {'ly': .5})
-        _wait_info(env, lambda s: s['arms']['left']['applied_frames'] >= 2)
+        left_gate.step(2)
+        assert env.card.left.snapshot_info()['applied_frames'] >= 2
         assert not right.calls
+
+        # Pressing both inhibits both; pressing R1 before left settles reports waiting_for_peer_settle.
         env.feed(True, {'ly': .5}, {'r1': True})
         env.feed(False)
-        assert env.feed(True, {'ly': .5}, {'l1': False, 'r1': True})['arms']['right']['input_state'] != 'preview'
+        left_gate.step()
+        assert env.card.left.hardware_state() == 'armed'
+        inhibited = env.feed(True, {'ly': .5}, {'l1': False, 'r1': True})
+        assert inhibited['arms']['right']['input_state'] == 'release_required'
+        assert inhibited['arms']['right']['input_error'] == 'waiting_for_peer_settle'
+        assert any(e['event'] == 'input_release_required' and e.get('detail') == 'waiting_for_peer_settle'
+                   for e in inhibited['arms']['right']['recent_events'])
+
         env.feed(False)
-        _wait_info(env, lambda s: s['ready_to_select'])
+        for _ in range(3):
+            wall[0] += 0.2
+            left_gate.step()
+            right_gate.step()
+        assert env.bundle.dispatch(pad.NAME, {'action': 'info'})['ready_to_select'] is True
         assert not right.calls
+
         before = env.sdk.raw
         env.feed(True, {'ly': .5}, {'l1': False, 'r1': True})
-        _wait_info(env, lambda s: s['arms']['right']['applied_frames'] >= 2)
+        right_gate.step(2)
+        assert env.card.right.snapshot_info()['applied_frames'] >= 2
         assert env.sdk.raw == before
+
         env.sdk.frozen = True
+        left_gate.release()
+        right_gate.release()
         end = _wait_info(env, lambda s: all(a['hardware_state'] in ('disarmed', 'stop_unconfirmed')
                                             for a in s['arms'].values()))
         assert end['arms']['right']['hold_submitted']
@@ -662,14 +748,19 @@ def test_xy_step_scaling_preserves_line_after_sdk_rounding(monkeypatch, sign):
     env = _make_hw_env(monkeypatch, dict(hardware_rate_hz=20, max_hardware_step_deg=.6,
                                         linear_speed_m_s=.05))
     try:
+        gate = _StepGate(monkeypatch, env.card)
         start = env.sdk.raw = (10300, 31400, -74100, -4500, 62800, 10100)
         env.feed(False)
         env.bundle.dispatch(pad.NAME, dict(action='arm', workspace_clear=True, take_control=True))
-        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        gate.wait_boundary()
+        assert env.card.hardware_state() == 'armed'
         env.feed(True, {'lx': sign})
-        _wait_info(env, lambda s: s['applied_frames'] >= 12)
+        gate.step(12)
+        assert env.card.snapshot_info()['applied_frames'] >= 12
         env.feed(False)
-        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        gate.step()
+        info = env.card.snapshot_info()
+        assert info['hardware_state'] == 'armed', info['hardware_reason']
         targets = [start] + [c[1] for c in env.sdk.calls if c[0] == 'joints']
         assert np.max(np.abs(np.diff(targets, axis=0))) <= 600
         tip = np.array([env.card._kin.fk_and_jacobian(np.radians(np.array(q) / 1000))[0] for q in targets])
@@ -747,24 +838,31 @@ def test_hardware_streams_bounded_cartesian_joints_and_holds_on_disarm(monkeypat
 def test_hardware_deadman_release_holds_and_resumes_cleanly(monkeypatch):
     env = _make_hw_env(monkeypatch)
     try:
+        gate = _StepGate(monkeypatch, env.card)
         env.feed(False)
         env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
-        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        gate.wait_boundary()
+        assert env.card.hardware_state() == 'armed'
 
         env.feed(True, {'ly': 1.0})
-        _wait_info(env, lambda s: s['applied_frames'] >= 2)
+        gate.step(2)
+        assert env.card.snapshot_info()['applied_frames'] >= 2
         calls_before_release = len([c for c in env.sdk.calls if c[0] == 'joints'])
 
         env.feed(False)
-        _wait_info(env, lambda s: s['hardware_state'] == 'armed')
+        gate.step()
+        after_release = env.card.snapshot_info()
+        assert after_release['hardware_state'] == 'armed', after_release['hardware_reason']
         calls_after_release = [c for c in env.sdk.calls if c[0] == 'joints']
         assert len(calls_after_release) >= calls_before_release + 1
         assert calls_after_release[-1][1] == env.sdk.raw
 
-        frames_before_resume = env.bundle.dispatch(pad.NAME, {'action': 'info'})['applied_frames']
+        frames_before_resume = after_release['applied_frames']
         env.feed(True, {'r2': 1.0})
-        resumed = _wait_info(env, lambda s: s['hardware_state'] == 'streaming' and s['applied_frames'] >= frames_before_resume + 2)
-        assert resumed['hardware_state'] == 'streaming'
+        gate.step(2)
+        resumed = env.card.snapshot_info()
+        assert resumed['hardware_state'] == 'streaming', resumed['hardware_reason']
+        assert resumed['applied_frames'] >= frames_before_resume + 2
     finally:
         env.cleanup()
 
@@ -1279,32 +1377,47 @@ def test_transient_lead_overshoot_pauses_instead_of_disarming(monkeypatch):
 
 
 def test_dual_settle_waits_for_controller_idle_before_allowing_switch(monkeypatch):
+    wall = [time.time()]
+    monkeypatch.setattr(time, 'time', lambda: wall[0])
     env = _make_hw_env(monkeypatch, DUAL)
     try:
+        left_gate = _StepGate(monkeypatch, env.card.left)
+        right_gate = _StepGate(monkeypatch, env.card.right)
         env.feed(False)
         right = env.card.right.runtime.connected().arm
         right.raw = env.sdk.raw
-        for side in ('left', 'right'):
+        for side, gate in (('left', left_gate), ('right', right_gate)):
             env.bundle.dispatch(pad.NAME, dict(action='arm', side=side, workspace_clear=True, take_control=True))
-            _wait_info(env, lambda s: s['arms'][side]['hardware_state'] == 'armed')
-        _wait_info(env, lambda s: s['ready_to_select'])
+            gate.wait_boundary()
+            assert env.card.arms[side].hardware_state() == 'armed'
+
+        for _ in range(3):
+            wall[0] += 0.2
+            left_gate.step()
+            right_gate.step()
+        assert env.bundle.dispatch(pad.NAME, {'action': 'info'})['ready_to_select'] is True
 
         # Move left briefly, then simulate controller taking >0.5s to flip reached=True after hold.
         env.feed(True, {'ly': .5})
-        _wait_info(env, lambda s: s['arms']['left']['applied_frames'] >= 2)
+        left_gate.step(2)
+        assert env.card.left.snapshot_info()['applied_frames'] >= 2
         env.sdk.reached = False
         env.feed(False)
-        time.sleep(0.65)
-        env.feed(False)
+        for _ in range(4):
+            wall[0] += 0.2
+            left_gate.step()
+            right_gate.step()
         still_waiting = env.bundle.dispatch(pad.NAME, {'action': 'info'})
-        assert still_waiting['arms']['left']['hardware_state'] == 'armed'
-        assert still_waiting['arms']['right']['hardware_state'] == 'armed'
+        assert still_waiting['arms']['left']['hardware_state'] == 'armed', still_waiting['arms']['left']['hardware_reason']
+        assert still_waiting['arms']['right']['hardware_state'] == 'armed', still_waiting['arms']['right']['hardware_reason']
         assert still_waiting['ready_to_select'] is False
 
         # Once firmware reports reached=True, ready_to_select opens cleanly without disarming.
         env.sdk.reached = True
-        env.feed(False)
-        _wait_info(env, lambda s: s['ready_to_select'])
+        wall[0] += 0.2
+        left_gate.step()
+        right_gate.step()
+        assert env.bundle.dispatch(pad.NAME, {'action': 'info'})['ready_to_select'] is True
     finally:
         env.cleanup()
 
@@ -1414,5 +1527,116 @@ def test_hardware_stall_watchdog_aborts_frozen_arm_under_bounded_lead(monkeypatc
         assert 'diverged' in aborted['hardware_reason'].lower()
         assert aborted['hold_submitted'] is True
         assert any(e['event'] == 'diverged' for e in aborted['recent_events'])
+    finally:
+        env.cleanup()
+
+
+def test_card_toggles_enable_gripper_and_invert_axes_without_yaml(monkeypatch):
+    # Card-level toggles allow enabling gripper and inverting viewpoint without editing YAML.
+    env = _make_hw_env(monkeypatch)
+    try:
+        gate = _StepGate(monkeypatch, env.card)
+        env.sdk.gripper_enabled = True
+        env.sdk.width = 0.0
+
+        # Non-bool values are rejected strictly.
+        with pytest.raises(ValueError, match='invert_y'):
+            env.bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad', 'invert_y': 'yes'})
+        started = env.bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad', 'invert_y': True})
+        assert started['invert_y'] is True and started['invert_x'] is False
+        assert started['hardware_gripper_enabled'] is False
+
+        # Dry-run preview honors invert_y=True immediately (+lx -> +Y instead of -Y).
+        env.feed(False)
+        env.feed(True, {'lx': 1.0})
+        out = env.feed(True, {'lx': 1.0})
+        assert out['twist'][1] > 0.0
+        env.feed(False)
+
+        with pytest.raises(ValueError, match='enable_gripper'):
+            env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True,
+                                           'take_control': True, 'enable_gripper': 1})
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True,
+                                       'take_control': True, 'enable_gripper': True})
+        gate.wait_boundary()
+        armed = env.card.snapshot_info()
+        assert armed['hardware_state'] == 'armed'
+        assert armed['hardware_gripper_enabled'] is True
+        assert armed['invert_y'] is True
+
+        # Cannot flip viewpoint via start while armed.
+        with pytest.raises(RuntimeError, match='Disarm'):
+            env.bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad', 'invert_y': False})
+
+        # Circle opens the real gripper because enable_gripper=True was set on arm.
+        env.feed(True, buttons_override={'circle': True})
+        gate.step()
+        grip_calls = [c for c in env.sdk.calls if c[0] == 'gripper']
+        assert len(grip_calls) == 1 and grip_calls[0][1] == 70000
+
+        # Disarm restores per-session gripper override to YAML default (False) while keeping start's invert_y;
+        # stop resets viewpoint back to YAML defaults.
+        disarmed = env.bundle.dispatch(pad.NAME, {'action': 'disarm'})
+        assert disarmed['hardware_gripper_enabled'] is False
+        assert disarmed['invert_y'] is True
+        env.bundle.dispatch(pad.NAME, {'action': 'stop'})
+        assert env.bundle.dispatch(pad.NAME, {'action': 'info'})['invert_y'] is False
+    finally:
+        env.cleanup()
+
+
+def test_all_actions_return_plain_dicts_and_opt_out_and_public_contract_only(monkeypatch):
+    # Verify every teleop_control action returns a plain dict (no {"content": ...} double-encoding).
+    env = _make_hw_env(monkeypatch)
+    try:
+        gate = _StepGate(monkeypatch, env.card)
+        env.feed(False)
+        env.sdk.mode, env.sdk.teach = 'TEACHING_MODE(0x2)', 'STOP_RECORDING(0x2)'
+        exited = env.bundle.dispatch(pad.NAME, {'action': 'exit_teaching_and_hold',
+                                                'workspace_clear': True, 'take_control': True})
+        assert type(exited) is dict and 'content' not in exited
+        env.feed(False)
+
+        env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+        gate.wait_boundary()
+        for act in ('info', 'trace', 'disarm', 'stop'):
+            res = env.bundle.dispatch(pad.NAME, {'action': act})
+            assert type(res) is dict and 'content' not in res
+
+        # Explicit enabled=False omits teleop_control; non-bool enabled raises ValueError.
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            disabled = build_plugins({'data_dir': tmp.name, 'teleop_control': {'enabled': False}}, 'agilex', None)
+            try:
+                names = {t['name'] for p in disabled for t in (p.get_tools() if hasattr(p, 'get_tools') else [p.get_tool()])}
+                assert pad.NAME not in names
+            finally:
+                for p in disabled:
+                    p.stop()
+            with pytest.raises(ValueError, match='enabled'):
+                build_plugins({'data_dir': tmp.name, 'teleop_control': {'enabled': 'true'}}, 'agilex', None)
+        finally:
+            tmp.cleanup()
+
+        # Fallback validator uses only public common.teleop_contract APIs (no contract._* calls).
+        stub = SimpleNamespace(
+            COMMAND_SCHEMA=pad.contract.COMMAND_SCHEMA,
+            MAX_WIRE_BYTES=pad.contract.MAX_WIRE_BYTES,
+            validate_controls=pad.contract.validate_controls,
+            host_clock_id=pad.contract.host_clock_id,
+        )
+        monkeypatch.setattr(pad, 'contract', stub)
+        now = 1_000_000_000
+        frame = {
+            'schema': stub.COMMAND_SCHEMA, 'kind': 'gamepad', 'instance_id': 'dev', 'device_id': 'ds',
+            'clock_id': 'clk', 'sequence': 1, 'connection_epoch': 1, 'space_epoch': 1,
+            'received_monotonic_ns': now, 'last_event_monotonic_ns': now,
+            'active': False, 'connected': True, 'deadman_left': False, 'deadman_right': False, 'boost': False,
+            'controls': {
+                'axes': {k: {'available': True, 'value': [0.0]} for k in (*pad.AXES, 'l2', 'r2')},
+                'buttons': {k: {'available': True, 'pressed': False} for k in pad.BUTTONS},
+            },
+        }
+        assert pad._validate(frame, 'clk', now) is frame
     finally:
         env.cleanup()
