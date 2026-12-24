@@ -60,6 +60,7 @@ class LatchedUrdfPublisher:
         self._publisher = None
         self._published = False
         self._last_publish_mono = 0.0
+        self._cached_xml: str = ""
 
     @property
     def published(self) -> bool:
@@ -70,20 +71,29 @@ class LatchedUrdfPublisher:
         self._publisher = None
         self._published = False
         self._last_publish_mono = 0.0
+        self._cached_xml: str = ""
 
     def read_urdf(self) -> str:
-        """Read URDF XML from the runtime getter first, falling back to `urdf_path`."""
+        """Read URDF XML from the runtime getter first, falling back to `urdf_path`.
+
+        Caches file-backed XML after the first successful read so periodic
+        `republish_if_stale` refreshes avoid repeated disk I/O.
+        """
         if self._urdf_getter is not None:
             try:
                 xml = self._urdf_getter()
             except Exception:
                 xml = None
             if isinstance(xml, str) and xml.strip():
+                self._cached_xml = xml
                 return xml
+        if self._cached_xml:
+            return self._cached_xml
         if self._urdf_path is not None:
             try:
                 if self._urdf_path.is_file():
-                    return self._urdf_path.read_text(encoding="utf-8")
+                    self._cached_xml = self._urdf_path.read_text(encoding="utf-8")
+                    return self._cached_xml
             except OSError:
                 pass
         return ""

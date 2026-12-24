@@ -325,7 +325,9 @@ class TianyiArmServoPlugin:
                     "on_interrupt_motion": {"action": "pause"},
                 },
                 # Omit start/stop/config from x-action-params (matching PR #790 head_servo &
-                # loco_servo) so an LLM agent cannot remotely disable dry_run.
+                # loco_servo) so decision_core omits lifecycle/config actions from LLM tool
+                # exposure; canvas/MCP operators can still toggle `dry_run` via start/config,
+                # and config.yaml ships `dry_run: true` by default (fail-closed).
                 "x-action-params": {
                     "pause": {"params": [], "description": "暂停消费指令流并发送当前实测位置保持指令"},
                     "resume": {"params": [], "description": "恢复消费指令流"},

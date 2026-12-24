@@ -681,6 +681,7 @@ class TianyiEefGraspPlugin:
         self._hand_feedback: dict[str, dict] = {}
         self._last_grasp_plan: dict[str, dict] = {}
         self._holding_sides: set[str] = set()
+        self._holding_uncertain: set[str] = set()
         self._pub_node = None
         self._core_node = None
         self._state_pub = None
@@ -1104,6 +1105,10 @@ class TianyiEefGraspPlugin:
         with self._state_lock:
             return sorted(self._holding_sides)
 
+    def holding_uncertain_sides(self) -> list[str]:
+        with self._state_lock:
+            return sorted(self._holding_uncertain & self._holding_sides)
+
     def _send_angles(self, side: str, angles: Sequence[int]) -> dict:
         with self._io_lock:
             if not self._left_pub or not self._right_pub:
@@ -1258,9 +1263,14 @@ class TianyiEefGraspPlugin:
                 for s in sides:
                     if feedback_by_side[s]["held"] is False:
                         self._holding_sides.discard(s)
-                    else:
-                        # Conservative latch: lock hand when held=True or feedback unavailable/uncertain (None).
+                        self._holding_uncertain.discard(s)
+                    elif feedback_by_side[s]["held"] is True:
                         self._holding_sides.add(s)
+                        self._holding_uncertain.discard(s)
+                    else:
+                        # Conservative latch: lock hand when feedback is unavailable/uncertain (None).
+                        self._holding_sides.add(s)
+                        self._holding_uncertain.add(s)
                 hand_locked = any(s in self._holding_sides for s in sides)
                 held_sides = sorted(self._holding_sides)
             return {
@@ -1306,6 +1316,7 @@ class TianyiEefGraspPlugin:
             with self._state_lock:
                 for s in sides:
                     self._holding_sides.discard(s)
+                    self._holding_uncertain.discard(s)
             return {**final_res, "mode": "release", "released": True}
 
         if action == "start":

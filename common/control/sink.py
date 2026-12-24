@@ -320,18 +320,19 @@ class ControlSink:
             if isinstance(raw_stamp, (int, float)) and not isinstance(raw_stamp, bool)
             else None
         )
-        self._apply_history.append((now, self._last_msg_stamp_ms, values))
-        expected_hz = self.descriptor.expected_hz
-        keep_ms = (
-            max(_HISTORY_MIN_MS, int(_HISTORY_SPAN_TICKS * 1000.0 / expected_hz))
-            if expected_hz > 0
-            else _HISTORY_MIN_MS
-        )
-        cutoff = now - keep_ms
-        while len(self._apply_history) > _HISTORY_MAX_ENTRIES or (
-            len(self._apply_history) > 2 and self._apply_history[0][0] < cutoff
-        ):
-            self._apply_history.pop(0)
+        if self._burst_velocity_window:
+            self._apply_history.append((now, self._last_msg_stamp_ms, values))
+            expected_hz = self.descriptor.expected_hz
+            keep_ms = (
+                max(_HISTORY_MIN_MS, int(_HISTORY_SPAN_TICKS * 1000.0 / expected_hz))
+                if expected_hz > 0
+                else _HISTORY_MIN_MS
+            )
+            cutoff = now - keep_ms
+            while len(self._apply_history) > _HISTORY_MAX_ENTRIES or (
+                len(self._apply_history) > 2 and self._apply_history[0][0] < cutoff
+            ):
+                self._apply_history.pop(0)
         self._command_expires_ms = expires_at_ms if hold_on_expiry else None
         self._active = True
         self._holding = False

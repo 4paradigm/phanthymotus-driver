@@ -758,8 +758,20 @@ class TianyiDeviceBundle:
 
     def _hand_motion_problem(self, side: str = "both") -> str:
         if self._eef_grasp is not None and self._eef_grasp.is_holding(side):
+            held = self._eef_grasp.held_sides()
+            uncertain = (
+                self._eef_grasp.holding_uncertain_sides()
+                if hasattr(self._eef_grasp, "holding_uncertain_sides")
+                else []
+            )
+            if uncertain and set(uncertain) >= set(held):
+                return (
+                    f"eef_grasp has no confirmed hand feedback on {held} (conservatively assumed held); "
+                    f"call eef_grasp.release(side={held[0]!r}) to open and clear the latch before "
+                    "running conflicting hand/arm-gesture/servo actions"
+                )
             return (
-                f"eef_grasp is currently holding an object on {self._eef_grasp.held_sides()}; "
+                f"eef_grasp is currently holding an object on {held}; "
                 "call eef_grasp.release before running conflicting hand/arm-gesture/servo actions"
             )
         return ""
