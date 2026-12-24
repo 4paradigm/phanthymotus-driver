@@ -15,14 +15,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT.parents[1])]
 
 from base_servo import BaseServoPlugin, ZERO
+from common.motion.odom_tracker import MotionAbort, OdomTracker, quat_to_yaw
 from common.snapshot_archive import AdmittedAction
 from device import PantherDevice
 from loco_relative_move import (
     LocoRelativeMovePlugin,
-    MotionAbort,
-    OdomTracker,
     build_speed_presets,
-    quat_to_yaw,
     validate_relative_move,
 )
 from plugins import build_plugins
@@ -598,7 +596,14 @@ class SafetyAndOdomFaultTest(unittest.TestCase):
         self.assertTrue(plugin.is_active())
 
     def test_odom_tracker_checks_stamp_regression_and_quaternion_validity(self):
-        tracker = OdomTracker(max_age_s=0.5)
+        tracker = OdomTracker(
+            max_age_s=0.5,
+            max_linear_mps=0.50,
+            max_angular_rad_s=math.radians(45.0),
+            pos_jump_slack_m=0.05,
+            yaw_jump_slack_rad=math.radians(5.0),
+            jump_speed_factor=1.5,
+        )
         snap = {
             "received": 10.0,
             "segment": "s1",
@@ -620,7 +625,14 @@ class SafetyAndOdomFaultTest(unittest.TestCase):
         # At 0.5 m/s cap (factor 1.5, default slack 0.05 m), a 0.30 m displacement over
         # 0.60 s of loop jitter is physically plausible (limit = 0.50 m), whereas
         # a 0.20 m reset over 0.05 s exceeds the 0.0875 m bound.
-        tracker = OdomTracker(max_age_s=1.0, max_linear_mps=0.50, pos_jump_slack_m=0.05)
+        tracker = OdomTracker(
+            max_age_s=1.0,
+            max_linear_mps=0.50,
+            max_angular_rad_s=math.radians(45.0),
+            pos_jump_slack_m=0.05,
+            yaw_jump_slack_rad=math.radians(5.0),
+            jump_speed_factor=1.5,
+        )
         snap0 = {
             "received": 10.0,
             "segment": "s1",
@@ -650,7 +662,14 @@ class SafetyAndOdomFaultTest(unittest.TestCase):
 
         # Slow tier (0.15 m/s) uses a tighter jump bound than fast (0.50 m/s):
         # at 10 Hz (dt=0.1 s), 10 cm exceeds slow's 0.0725 m limit.
-        slow_tracker = OdomTracker(max_age_s=1.0, max_linear_mps=0.15, pos_jump_slack_m=0.05)
+        slow_tracker = OdomTracker(
+            max_age_s=1.0,
+            max_linear_mps=0.15,
+            max_angular_rad_s=math.radians(15.0),
+            pos_jump_slack_m=0.05,
+            yaw_jump_slack_rad=math.radians(5.0),
+            jump_speed_factor=1.5,
+        )
         slow_tracker.read(snap0, 10.0)
         with self.assertRaises(MotionAbort) as ctx_slow:
             slow_tracker.read(

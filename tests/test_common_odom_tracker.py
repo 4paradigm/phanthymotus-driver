@@ -39,13 +39,27 @@ class CommonOdomTrackerTest(unittest.TestCase):
             quat_to_yaw([0.0, 0.0, 0.0, 0.0])
 
     def test_unwraps_yaw_across_pi_boundary(self):
-        tracker = OdomTracker(max_age_s=0.5, max_angular_rad_s=math.radians(90.0))
+        tracker = OdomTracker(
+            max_age_s=0.5,
+            max_linear_mps=0.50,
+            max_angular_rad_s=math.radians(90.0),
+            pos_jump_slack_m=0.05,
+            yaw_jump_slack_rad=math.radians(5.0),
+            jump_speed_factor=1.5,
+        )
         p1 = tracker.read(self._snap(received=10.0, stamp_ns=1_000_000_000, yaw=math.radians(175.0)), 10.0)
         p2 = tracker.read(self._snap(received=10.1, stamp_ns=1_100_000_000, yaw=math.radians(-175.0)), 10.1)
         self.assertAlmostEqual(math.degrees(p2.yaw - p1.yaw), 10.0, places=5)
 
     def test_rejects_stale_segment_change_regression_and_jump(self):
-        tracker = OdomTracker(max_age_s=0.5, max_linear_mps=0.50, pos_jump_slack_m=0.05)
+        tracker = OdomTracker(
+            max_age_s=0.5,
+            max_linear_mps=0.50,
+            max_angular_rad_s=math.radians(45.0),
+            pos_jump_slack_m=0.05,
+            yaw_jump_slack_rad=math.radians(5.0),
+            jump_speed_factor=1.5,
+        )
         tracker.read(self._snap(received=10.0, stamp_ns=1_000_000_000), 10.0)
 
         with self.assertRaises(MotionAbort) as stale:

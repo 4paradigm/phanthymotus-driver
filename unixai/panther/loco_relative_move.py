@@ -20,14 +20,9 @@ from typing import Callable
 from uuid import uuid4
 
 from common.motion.odom_tracker import (
-    DEFAULT_JUMP_SPEED_FACTOR,
-    DEFAULT_MAX_ODOM_AGE_S,
-    DEFAULT_POS_JUMP_SLACK_M,
-    DEFAULT_YAW_JUMP_SLACK_DEG,
     MotionAbort,
     OdomTracker,
     Pose2D,
-    quat_to_yaw,
     rotate_2d,
 )
 from common.snapshot_archive import AdmittedAction, CompletionGate
@@ -37,6 +32,7 @@ from contracts import finite_number
 MAX_DISTANCE_M = 5.0
 MAX_YAW_DEG = 180.0
 DEFAULT_PUBLISH_RATE_HZ = 20.0            # Matches base_drive.publish_rate_hz
+DEFAULT_MAX_ODOM_AGE_S = 0.5              # Matches base_servo.MAX_OBS_AGE_MS = 500
 DEFAULT_STOP_REPETITIONS = 5              # Matches base_drive.stop_repetitions
 DEFAULT_STOP_MATCH_TIMEOUT_S = 3.0        # Matches base_drive.stop_match_timeout_s
 DEFAULT_RESPONSE_BARRIER_S = 5.0          # Matches HEAD_GESTURE_RESPONSE_BARRIER_S
@@ -66,6 +62,13 @@ DEFAULT_MIN_LINEAR_MPS = 0.035
 DEFAULT_MIN_ANGULAR_DEG_S = 4.0
 DEFAULT_HEADING_HOLD_MAX_DEG_S = 15.0
 DEFAULT_HEADING_HOLD_DEADBAND_DEG = 0.5
+
+# Jump guard scales by sample interval dt (speed_limit * factor * dt + slack)
+# rather than a fixed per-poll constant, tolerating loop jitter while catching
+# discontinuous /odom resets (cf. unitree/g1/relative_feedback.py).
+DEFAULT_POS_JUMP_SLACK_M = 0.05
+DEFAULT_YAW_JUMP_SLACK_DEG = 5.0
+DEFAULT_JUMP_SPEED_FACTOR = 1.5
 
 # Tighter stall guard (estimated): base cap 2.0 s, further scaled by tier speed
 # via max_stall_travel_m / max_stall_yaw_deg (with a 0.8 s wake-up floor) so

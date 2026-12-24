@@ -10,11 +10,6 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-DEFAULT_MAX_ODOM_AGE_S = 0.5
-DEFAULT_POS_JUMP_SLACK_M = 0.05
-DEFAULT_YAW_JUMP_SLACK_DEG = 5.0
-DEFAULT_JUMP_SPEED_FACTOR = 1.5
-
 
 class MotionAbort(Exception):
     """Structured abort reason surfaced in terminal motion results."""
@@ -64,17 +59,24 @@ def rotate_2d(x: float, y: float, angle: float) -> tuple[float, float]:
 
 
 class OdomTracker:
-    """Validate /odom freshness, segment continuity, dt-scaled jumps, and unwrap yaw."""
+    """Validate /odom freshness, segment continuity, dt-scaled jumps, and unwrap yaw.
+
+    All bounds are caller-supplied (keyword-only) so no robot's chassis caps are
+    baked into common/. ``odom_stamp_regressed`` guards callers that reuse a
+    single segment identifier across timestamp resets; drivers that rotate
+    ``segment`` on regression (like PantherDevice._on_odom) trip
+    ``odom_segment_changed`` first.
+    """
 
     def __init__(
         self,
         *,
-        max_age_s: float = DEFAULT_MAX_ODOM_AGE_S,
-        max_linear_mps: float = 0.50,
-        max_angular_rad_s: float = math.radians(45.0),
-        pos_jump_slack_m: float = DEFAULT_POS_JUMP_SLACK_M,
-        yaw_jump_slack_rad: float = math.radians(DEFAULT_YAW_JUMP_SLACK_DEG),
-        jump_speed_factor: float = DEFAULT_JUMP_SPEED_FACTOR,
+        max_age_s: float,
+        max_linear_mps: float,
+        max_angular_rad_s: float,
+        pos_jump_slack_m: float,
+        yaw_jump_slack_rad: float,
+        jump_speed_factor: float,
     ):
         self.max_age_s = max_age_s
         self.max_linear_mps = max_linear_mps
