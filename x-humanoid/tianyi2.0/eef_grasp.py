@@ -661,12 +661,15 @@ class TianyiEefGraspPlugin:
         except (TypeError, ValueError):
             stage_s = 0.25
         self._stage_delay_s = max(0.0, min(2.0, stage_s)) if math.isfinite(stage_s) else 0.25
-        raw_wait = self._cfg.get("feedback_wait_s", 0.35)
+        # Inspire RH56 takes ~0.8–0.9 s for full 0->100 finger closure travel; waiting
+        # 0.95 s before evaluating position-lag `held` prevents empty-air closure from
+        # falsely reporting `held=true` while fingers are still mid-travel.
+        raw_wait = self._cfg.get("feedback_wait_s", 0.95)
         try:
-            wait_s = float(raw_wait) if type(raw_wait) is not bool else 0.35
+            wait_s = float(raw_wait) if type(raw_wait) is not bool else 0.95
         except (TypeError, ValueError):
-            wait_s = 0.35
-        self._feedback_wait_s = max(0.0, min(2.5, wait_s)) if math.isfinite(wait_s) else 0.35
+            wait_s = 0.95
+        self._feedback_wait_s = max(0.0, min(2.5, wait_s)) if math.isfinite(wait_s) else 0.95
 
         def _cfg_float(key: str, default: float, lo: float, hi: float) -> float:
             raw = self._cfg.get(key, default)
