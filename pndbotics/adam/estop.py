@@ -129,6 +129,9 @@ class EStopPlugin:
         try:
             self.poll_rate_hz = _positive_setting(plugin_config, "poll_rate_hz", 2.0)
             self._stale_after_ms = int(_positive_setting(plugin_config, "state_timeout_sec", 5.0, scale=1000))
+            if self._stale_after_ms == 0:
+                raise ValueError(f"estop.state_timeout_sec={plugin_config['state_timeout_sec']!r} "
+                                 "低于最小可表示时间 1 ms，请设为至少 0.001 秒后重启驱动")
             self._http_timeout = max(0.1, _positive_setting(plugin_config, "http_timeout_sec", 2.0))
         except ValueError as exc:
             self.startup_error = str(exc)

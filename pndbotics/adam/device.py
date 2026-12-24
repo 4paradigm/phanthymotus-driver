@@ -1178,7 +1178,7 @@ class LocoPlugin:
                     },
                     "stop": {
                         "params": [],
-                        "description": "Stop all movement",
+                        "description": "Request zero locomotion velocity",
                     },
                     "stand_motion": {
                         "params": ["motion_id"],
@@ -1221,16 +1221,18 @@ class LocoPlugin:
     def dispatch(self, action: str, args: dict) -> dict:
         if action == "start":
             return {"state": "ready"}
-        if action == "stop":
-            return {"state": "idle"}
+        if action in ("stop", "stop_move"):
+            result = self._grpc.set_speed(0.0, 0.0, 0.0)
+            # Canvas stop checks state/error, even when the RPC only returns success and message.
+            if action == "stop" and result.get("success") is False:
+                return {**result, "state": "error"}
+            return result
         if action == "set_mode":
             return self._grpc.set_mode(args.get("mode", ""))
         if action == "move":
             return self._grpc.set_speed(
                 args.get("vx", 0.0), args.get("vy", 0.0), args.get("vyaw", 0.0)
             )
-        if action == "stop_move":
-            return self._grpc.set_speed(0.0, 0.0, 0.0)
         if action == "stand_motion":
             return self._grpc.set_stand_motion(args.get("motion_id", 0))
         if action == "stand_action":

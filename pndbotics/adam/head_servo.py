@@ -48,7 +48,7 @@ def build_descriptor():
         "groups": [{"name": "head", "offset": 0, "count": 6,
                     "unit": "rad/s", "resource": "head"}],
         "rate": {"max_hz": 30., "expected_hz": 15., "watchdog_ms": WATCHDOG_MS,
-                 "max_obs_age_ms": MAX_OBS_AGE_MS},
+                 "max_command_ttl_ms": WATCHDOG_MS, "max_obs_age_ms": MAX_OBS_AGE_MS},
         "force_torque": None,
     }
 

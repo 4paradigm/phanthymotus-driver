@@ -161,16 +161,31 @@ class HeadTests(unittest.TestCase):
 
     def test_invalid_estop_timeout_keeps_other_cards_available(self):
         plugins = {name: {"enabled": False} for name in ("hand", "hand_state", "arm", "model")}
-        for field in ("state_timeout_sec", "http_timeout_sec"):
-            with self.subTest(field=field), patch("builtins.print"):
-                plugins["estop"] = {field: "bad"}
+        for field, value in (("state_timeout_sec", "bad"), ("http_timeout_sec", "bad"),
+                             ("state_timeout_sec", 0.0004)):
+            with self.subTest(field=field, value=value), patch("builtins.print"), patch.object(
+                    device.EStopPlugin, "_get_json") as read_pac:
+                plugins["estop"] = {field: value}
                 bundle = device.AdamDeviceBundle({"plugins": plugins}, "adam", None, Mock())
                 self.assertIn(field, bundle.dispatch("estop", {"action": "info"})["error"])
                 self.assertEqual("ready", bundle.dispatch("loco", {"action": "info"})["state"])
+                read_pac.assert_not_called()
+
+    def test_submillisecond_estop_timeout_rejected_before_reservation(self):
+        for value in (0.0004, "0.0004"):
+            with self.subTest(value=value), patch("builtins.print"):
+                node = Mock()
+                power = self.make_power({"state_timeout_sec": value}, node)
+                node.assert_not_called()
+                self.assertIn("1 ms", power.startup_error)
+                self.assert_power_rejected(f"estop.state_timeout_sec={value!r}")
 
     def test_estop_timeout_defaults_and_numeric_strings(self):
         for config, stale_ms, http_s in (
                 ({}, 5000, 2.0),
+                ({"state_timeout_sec": 0.001}, 1, 2.0),
+                ({"state_timeout_sec": "0.001"}, 1, 2.0),
+                ({"state_timeout_sec": 1.2349}, 1234, 2.0),
                 ({"state_timeout_sec": "1.25", "http_timeout_sec": "0.05"}, 1250, 0.1)):
             with self.subTest(config=config):
                 power = self.make_power(config, Mock())
@@ -225,6 +240,16 @@ class HeadTests(unittest.TestCase):
         self.motors[17].q -= .02
         self.assertEqual(self.tick()[:15], expected[:15])
         self.assertEqual(self.tick()[17:], expected[17:])
+
+    def test_descriptor_ttl_ceiling_matches_sink_rejection(self):
+        self.start()
+        self.assertEqual(500, self.servo.interface.max_command_ttl_ms)
+        self.send(ttl_ms=500)
+        self.assertGreater(self.tick()[16], self.motors[16].q)
+        self.send(ttl_ms=501)
+        self.assertIn("ttl_ms exceeds 500 ms", self.servo.reason)
+        # Rejection cannot renew the first command's 300 ms observation budget.
+        self.assertEqual(self.tick(.29), [m.q for m in self.motors])
 
     def test_invalid_messages_do_not_arm(self):
         self.start()
@@ -836,8 +861,14 @@ class HeadTests(unittest.TestCase):
         grpc.set_control_mode.assert_not_called()
         grpc.set_mode.assert_not_called()
         bundle._tool_map["legacy"] = device.LocoPlugin({}, "", None, grpc)
-        bundle.dispatch("legacy", {"action": "stop_move"})
-        grpc.set_speed.assert_called_once_with(0., 0., 0.)
+        grpc.set_speed.return_value = {"success": True}
+        for action in ("stop", "stop_move"):
+            grpc.set_speed.reset_mock()
+            self.assertTrue(bundle.dispatch("legacy", {"action": action})["success"])
+            grpc.set_speed.assert_called_once_with(0., 0., 0.)
+        grpc.set_speed.return_value = {"success": False, "message": "refused"}
+        self.assertEqual("error", bundle.dispatch("legacy", {"action": "stop"})["state"])
+        self.assertEqual("RESOURCE_BUSY", bundle.dispatch("legacy", {"action": "move"})["code"])
         self.assertIs(self.arm.target_provider, self.servo)
 
     def test_unknown_loco_verb_never_enters_walking_mode(self):

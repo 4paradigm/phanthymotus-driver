@@ -7,6 +7,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, call
 
 sys.modules.setdefault("numpy", types.ModuleType("numpy"))
 sys.path.insert(0, str(Path(__file__).parent))
@@ -68,6 +69,24 @@ class _Grpc:
 
 
 class LocoContractTests(unittest.TestCase):
+    def test_legacy_loco_stop_and_alias_report_zero_speed_rpc(self):
+        grpc = Mock()
+        plugin = device.LocoPlugin({}, "adam", None, grpc)
+        self.assertEqual({"state": "ready"}, plugin.dispatch("start", {}))
+        self.assertEqual({"state": "ready"}, plugin.dispatch("info", {}))
+        self.assertFalse(grpc.mock_calls)
+        for action in ("stop", "stop_move"):
+            for success in (True, False):
+                with self.subTest(action=action, success=success):
+                    grpc.reset_mock()
+                    reply = {"success": success, "message": "accepted" if success else "refused"}
+                    grpc.set_speed.return_value = dict(reply)
+                    result = plugin.dispatch(action, {})
+                    self.assertEqual([call.set_speed(0., 0., 0.)], grpc.mock_calls)
+                    if action == "stop" and not success:
+                        reply["state"] = "error"
+                    self.assertEqual(reply, result)
+
     def test_loco_hides_mode_and_automatically_enters_walking_state(self):
         grpc = _Grpc()
         plugin = RlLocoPlugin({}, "adam", None, grpc)
