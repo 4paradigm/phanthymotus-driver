@@ -301,7 +301,7 @@ class Adapter:
         if name == 'move_head':
             allowed |= {'pitch_deg', 'yaw_deg', 'time'}
         if name == 'gripper':
-            allowed |= {'side','opening_mm','speed','force'}
+            allowed |= {'side','opening_mm','speed','force','hold_band_mm'}
         if name in GRIPPER_SIDES:
             allowed |= {'opening_mm', 'opening', 'speed', 'force'}
         if not isinstance(args, dict) or set(args) - allowed:

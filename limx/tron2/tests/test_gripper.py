@@ -141,12 +141,81 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
     async def dispatch(self):
         return await self.controller.dispatch('open', {'opening_mm':mm(94), 'speed':30, 'force':20})
 
+    async def test_combined_hold_band_rejects_malformed_ranges_before_io(self):
+        adapter = Adapter(None, settings(enabled_cards=["gripper"]), reader=self.reader)
+        args = dict(side="left", opening_mm=10, speed=30, force=20)
+        for band in (None, True, "20,30", (20, 30), [], [20], [20, 30, 40], [True, 30],
+                     [20, None], ["20", 30], [float("nan"), 30], [20, float("inf")],
+                     [0, 30], [-1, 30], [20, 20], [30, 20], [20, 86], [5, 10], [5, 9]):
+            with self.subTest(band=band), self.assertRaises(ValueError):
+                await adapter.execute_tool("gripper", dict(args, hold_band_mm=band))
+        for band in (None, [True, 30], [5, 10]):
+            with self.subTest(direct=band), self.assertRaises(ValueError):
+                await self.controller.dispatch("open", dict(opening_mm=10, speed=30, force=20, hold_band_mm=band))
+        self.reader.read_gripper.assert_not_awaited()
+        self.reader.send_gripper.assert_not_awaited()
+        self.assertIsNone(adapter.grippers["gripper_left"].task)
+
+    async def hold_result(self, feedback):
+        adapter = Adapter(None, settings(enabled_cards=["gripper"]), reader=self.reader)
+        adapter._report_completion = AsyncMock(return_value=True)
+        owner = adapter.grippers["gripper_left"]
+        self.addAsyncCleanup(owner.close)
+        self.reader.send_gripper.reset_mock()
+        self.reader.read_gripper.reset_mock()
+        # Each correlated read advances test time, independently of vendor timestamps.
+        self.reader.read_gripper.side_effect = [sample(80, timestamp=1)] + feedback
+        with patch("gripper.time", wraps=time) as clock, patch.multiple(
+                gripper, POLL_SECONDS=0, TIMEOUT=10, STABILITY_SECONDS=3):
+            clock.monotonic.side_effect = lambda: self.reader.read_gripper.await_count
+            admitted = await adapter.execute_tool("gripper", dict(side="left", opening_mm=0,
+                speed=30, force=20, hold_band_mm=[gripper.mm_estimate(30), gripper.mm_estimate(40)]))
+            await owner.task
+        self.reader.send_gripper.assert_awaited_once_with({"left_opening": 0, "left_speed": 30, "left_force": 20})
+        adapter._report_completion.assert_awaited_once()
+        tool, action_id, status, result = adapter._report_completion.await_args.args
+        self.assertEqual((tool, action_id), ("gripper", admitted["action_id"]))
+        self.assertFalse(admitted["grasp_verified"])
+        return owner, status, result
+
+    async def test_hold_band_stall_needs_fresh_stable_samples_at_inclusive_bounds(self):
+        for raw in (30, 40):
+            # Two in-band reads, cached timestamp, motion, then a >1 raw jump.
+            rows = [(32, 2, 0), (32, 3, 0), (32, 3, 0), (32, 4, 1), (35, 5, 0)]
+            rows.extend((raw, stamp, 0) for stamp in range(6, 11))
+            owner, status, result = await self.hold_result([
+                sample(value, timestamp=stamp, left_speed=speed) for value, stamp, speed in rows])
+            self.assertEqual(status, "completed", result)
+            self.assertGreaterEqual(self.reader.read_gripper.await_count, 10)
+            self.assertEqual(result["verified_samples"], 4)
+            self.assertIsNone(owner.active)
+            for key in ("target_opening_verified", "grasp_verified", "hold_stall_verified"):
+                self.assertIs(result[key], True)
+            self.assertEqual(result["reported_opening_mm_estimate"], gripper.mm_estimate(raw))
+
+    async def test_hold_band_miss_obstruction_motion_and_cached_feedback_keep_lock(self):
+        for reason, raw in (("miss", 0), ("blocked", 60), ("moving", 35), ("cached", 35), ("drift", 35)):
+            with self.subTest(reason=reason):
+                rows = [sample(raw + (3 if reason == "drift" and i % 2 else 0),
+                               timestamp=2 if reason == "cached" else i,
+                               left_speed=1 if reason == "moving" else 0) for i in range(2, 12)]
+                owner, status, result = await self.hold_result(rows)
+                self.assertEqual(status, "error")
+                self.assertEqual(result["error_code"], "target_not_reached")
+                self.assertFalse(result["target_opening_verified"])
+                self.assertFalse(result["grasp_verified"])
+                self.assertFalse(result.get("hold_stall_verified"))
+                self.assertEqual(owner.active["state"], "blocked_requires_operator_check")
+                if reason == "miss":  # Empty close precisely at raw target is not a grasp.
+                    self.assertEqual(result["reported_opening"], 0)
+
     async def test_ack_does_not_complete_until_post_ack_fresh_queries(self):
         received = await self.dispatch()
         self.assertFalse(received['target_opening_verified'])
         await self.controller.task
         result = self.report.call_args.args[2]
         self.assertTrue(result['target_opening_verified']);self.assertFalse(result['grasp_verified'])
+        self.assertNotIn('hold_stall_verified', result)
         self.assertGreaterEqual(self.reader.read_gripper.await_count, 4)
         self.assertEqual(self.reader.send_gripper.await_count, 1)
         self.assertIsNone(self.controller.active)
@@ -601,7 +670,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         try:
             tools=adapter.tools();schema=next(t for t in tools if t['name']=='gripper')['inputSchema']
             self.assertFalse({'gripper_left','gripper_right'} & {t['name'] for t in tools})
-            self.assertEqual(set(schema['properties']),set(valid))
+            self.assertEqual(set(schema['properties']), set(valid) | {'hold_band_mm'})
             self.assertEqual(set(schema['required']),set(valid))
             self.assertEqual(schema['x-completion'],{'timeout':40})
             bad=[{**valid,k:v} for k,values in {

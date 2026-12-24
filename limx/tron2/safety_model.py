@@ -209,7 +209,7 @@ def _configured_scene(value):
         raise ValueError("Cannot open TRON2_SAFETY_SCENE") from exc
 
 
-def load_scene(scene_path=None):
+def _load_scene(scene_path):
     """Explicit paths are trusted; re-evaluate the deployment override on every reload."""
     override = os.getenv("TRON2_SAFETY_SCENE") if scene_path is None else None
     if override:
@@ -230,13 +230,22 @@ def load_scene(scene_path=None):
         raise ValueError("Invalid safety scene data") from exc
     if override and any(box.margin_m < .015 for box in static):
         raise ValueError("TRON2_SAFETY_SCENE requires static margins of at least 0.015 m")
+    verified = bool(override) and data.get("calibration_verified") is True
+    return static, objects, verified
+
+
+def load_scene(scene_path=None):
+    """Return the scene geometry without its deployment attestation."""
+    static, objects, _ = _load_scene(scene_path)
     return static, objects
 
 
 def build_guard(scene_path=None):
     fk = DachFK()
     capsules, ignore, held_ignore = _geometry(fk)
-    static, objects = load_scene(scene_path)
+    static, objects, verified = _load_scene(scene_path)
     # A side-grasped bottle points along TCP +X, not tool approach (-Z).
-    return CollisionGuard(capsules, fk, ignore, static, objects,
-                          held_ignore_links=held_ignore, held_axis_in_tcp=(1, 0, 0))
+    guard = CollisionGuard(capsules, fk, ignore, static, objects,
+                           held_ignore_links=held_ignore, held_axis_in_tcp=(1, 0, 0))
+    guard.calibration_verified = verified
+    return guard

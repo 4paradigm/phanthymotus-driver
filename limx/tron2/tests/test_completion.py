@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -14,7 +15,8 @@ import aiohttp
 from aiohttp import web
 from test_sensors import settings, info, joints
 from device import Adapter
-from vendor import RobotReader, MoveError
+from vendor import RobotReader, MoveError, safety_for
+from common.control.collision_guard import HeldObjectSpec
 from state import joint_state
 from skeleton import JOINT_NAMES
 from completion import ArmCompletion, arm_feedback
@@ -64,6 +66,41 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
         second=await self.dispatch()
         self.assertNotEqual(second['action_id'],accepted['action_id'])
         await self.motion.task
+
+    async def test_loaded_move_tolerance_requires_stationary_fresh_samples(self):
+        guard = safety_for(self.reader).guard
+        payload = HeldObjectSpec('left', (0., 0., -.041), .1155, .0335)
+        job = dict(ws=self.reader.ws, serial=self.reader.serial, target=TARGET, duration=.1, action='move')
+
+        async def verify(error, held, velocity=0., unload=False):
+            guard.set_holding(held)
+            clock = types.SimpleNamespace(now=0.)
+            clock.monotonic = lambda: clock.now
+            samples = 0
+
+            async def advance(dt):
+                nonlocal samples
+                clock.now += dt
+                samples += 1
+                if unload and samples == 4:
+                    guard.set_holding(None)
+                delta = .95 if unload and samples >= 4 else error
+                q = TARGET + [0., 0.]
+                q[0] += math.radians(delta)
+                self.feedback(q, [velocity] * 16)
+
+            with patch('completion.time', clock), patch('completion.asyncio.sleep', advance):
+                return await self.motion.wait_for_arrival(job), samples
+
+        result, _ = await verify(1.02, payload)
+        self.assertEqual(result['tolerance_deg'], 2.0)
+        self.assertAlmostEqual(result['max_error_deg'], 1.02)
+        for args in ((1.02, None), (2.01, payload), (1.02, payload, .1)):
+            with self.assertRaisesRegex(ValueError, 'timed out'):
+                await verify(*args)
+        result, samples = await verify(1.02, payload, unload=True)
+        self.assertEqual(result['tolerance_deg'], 1)
+        self.assertGreaterEqual(samples, 6)  # three fresh unloaded samples
 
     async def test_cached_target_or_off_target_cannot_complete_and_latches_owner(self):
         self.feedback(TARGET+[0,0])

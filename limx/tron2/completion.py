@@ -15,6 +15,7 @@ POSE_GUARD_BUDGET = 5
 POSE_ADMISSION_AND_REPORT_BUDGET = 32
 ARRIVAL_GRACE = 10
 TOLERANCE_DEG = 1
+LOADED_TOLERANCE_DEG = 2.0
 STABILITY_DEG = .2
 STABILITY_SECONDS = .5
 POSE_PREPARATION_TIMEOUT = 3
@@ -411,6 +412,7 @@ class ArmCompletion:
         last_at = self.reader.joints_at
         last_vendor = (self.reader.sample('joint_state').get('data') or {}).get('robot_timestamp')
         window = []
+        tolerance = TOLERANCE_DEG
         while time.monotonic() < deadline:
             if not self.reader.connected or self.reader.ws is not job['ws'] \
                     or self.reader.serial != job['serial']:
@@ -430,7 +432,16 @@ class ArmCompletion:
                 error = max(abs(math.degrees(a-b)) for a, b in zip(q, job['target']))
                 slow = (len(dq)==14 and all(v is not None and abs(v)<=VELOCITY_RAW_TOLERANCE for v in dq)) if job.get('sequence') is not None else all(v is None or abs(v) <= VELOCITY_RAW_TOLERANCE for v in dq)
                 sequence = job.get('sequence') is not None
-                if (now < not_before and not sequence) or error > TOLERANCE_DEG or not slow:
+                # Read the live declaration on each sample; never carry a stability
+                # window across a load change or create safety state during verification.
+                safety = safety_for(self.reader) if getattr(self.reader, 'safety', None) is not None else None
+                loaded = getattr(getattr(safety, 'guard', None), 'held_object', None) is not None
+                home = job.get('action') == 'reset' or job.get('stage_kind') == 'home'
+                limit = LOADED_TOLERANCE_DEG if loaded and not home else TOLERANCE_DEG
+                if limit != tolerance:
+                    window = []
+                    tolerance = limit
+                if (now < not_before and not sequence) or error > tolerance or not slow:
                     window = []
                 else:
                     if window and max(abs(math.degrees(a-b)) for a,b in zip(q, window[0][1])) > STABILITY_DEG:
@@ -438,7 +449,7 @@ class ArmCompletion:
                     window.append((now, q))
                     if now >= not_before and len(window) >= 3 and now-window[0][0] >= STABILITY_SECONDS:
                         return {'arrival_verified': True, 'max_error_deg': error,
-                                'tolerance_deg': TOLERANCE_DEG, 'verified_samples': len(window),
+                                'tolerance_deg': tolerance, 'verified_samples': len(window),
                                 'verification': 'duration_elapsed_and_post_ack_stable_feedback' if sequence else 'post_duration_stable_feedback'}
             await asyncio.sleep(.05)
         raise ValueError('Arrival verification timed out; motion may still be active')

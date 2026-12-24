@@ -28,7 +28,7 @@ class PoseTests(unittest.IsolatedAsyncioTestCase):
         # Legacy gestures were designed for open space, not the Shanghai desk.
         from common.control.collision_guard import StaticObstacle
         wall = StaticObstacle("far_wall", (3, 0, 0), (.01, 1, 1))
-        self.open_space = patch("safety_model.load_scene", return_value=([wall], []))
+        self.open_space = patch("safety_model._load_scene", return_value=([wall], [], False))
         self.open_space.start()
         self.addCleanup(self.open_space.stop)
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)

@@ -303,6 +303,7 @@ class GuardedTransportTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as tmp, patch.dict(os.environ):
             os.environ.pop(key, None)
             self.safety.reload_scene()
+            self.assertIs(self.safety.status()["calibration_verified"], False)
             default = self.safety.status()["static_obstacles"]
             self.assertIn("low_table", default)
             self.safety.set_holding(HELD)
@@ -318,11 +319,38 @@ class GuardedTransportTests(unittest.IsolatedAsyncioTestCase):
                     os.environ[key] = str(path)
                     self.safety.reload_scene()
                     self.assertIn(root.name, self.safety.status()["static_obstacles"])
+                    self.assertIs(self.safety.status()["calibration_verified"], False)
                     self.assertIs(self.safety.guard.held_object, HELD)
                     self.assertIs(self.safety.guard.dynamic_intrusion_provider, self.safety.intrusion)
                 os.environ[key] = ""
                 self.safety.reload_scene()
                 self.assertEqual(self.safety.status()["static_obstacles"], default)
+                self.assertIs(self.safety.status()["calibration_verified"], False)
+
+    def test_calibration_follows_only_validated_scene_override(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ):
+            root = Path(tmp).resolve()
+            path = root / "site.json"
+            os.environ["TRON2_SAFETY_SCENE"] = str(path)
+            scene = json.loads(safety_model.DEFAULT_SCENE.read_text())
+            with patch.object(safety_model, "SCENE_ROOTS", (root,)):
+                for flag in (False, None, 1, "true", [True], {"verified": True}, True):
+                    with self.subTest(flag=flag):
+                        scene["calibration_verified"] = flag
+                        path.write_text(json.dumps(scene))
+                        self.safety.reload_scene()
+                        self.assertIs(self.safety.status()["calibration_verified"], flag is True)
+                self.assertIs(build_guard(path).calibration_verified, False)
+                verified = self.safety.guard
+                path.write_text("{")
+                with self.assertRaises(ValueError):
+                    self.safety.reload_scene()
+                self.assertIs(self.safety.guard, verified)
+                self.assertIs(self.safety.status()["calibration_verified"], True)
+                del scene["calibration_verified"]
+                path.write_text(json.dumps(scene))
+                self.safety.reload_scene()
+                self.assertIs(self.safety.status()["calibration_verified"], False)
 
     def test_scene_override_rejects_escapes_without_replacing_guard(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ):
