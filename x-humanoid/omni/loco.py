@@ -357,8 +357,6 @@ class LocoPlugin:
         )
         self._sbus_pulse_timeout_s = max(0.2, float(self._cfg.get("sbus_pulse_timeout_s", 2.0)))
 
-        self._loco_servo = None
-
         # Active move worker state
         self._move_lock = threading.Lock()
         self._move_cancel: threading.Event | None = None
@@ -370,29 +368,6 @@ class LocoPlugin:
         # Single-flight mode transition guard (matches R1's _fsm_busy)
         self._fsm_busy = threading.Lock()
         self._fsm_active: str | None = None
-
-    def set_loco_servo(self, servo_plugin: Any) -> None:
-        self._loco_servo = servo_plugin
-
-    def is_base_available(self) -> dict:
-        """Queried by loco_servo before starting velocity streaming."""
-        with self._move_lock:
-            moving = self._move_active
-        busy_fsm = self._fsm_busy.locked()
-        if moving:
-            return {"available": False, "reason": "loco move in flight"}
-        if busy_fsm:
-            return {"available": False, "reason": f"mode transition in flight ({self._fsm_active})"}
-        return {"available": True}
-
-    def _pause_loco_servo(self, reason: str) -> bool:
-        if self._loco_servo is None:
-            return False
-        try:
-            res = self._loco_servo.pause_for_handover(reason)
-            return bool(res)
-        except Exception:
-            return False
 
     def get_tools(self) -> list[dict]:
         return [self._loco_tool(), self._switch_mode_tool()]
@@ -1005,7 +980,6 @@ class LocoPlugin:
         try:
             if not target_auto:
                 # Yield velocity cleanly before handing authority back to MANUAL
-                self._pause_loco_servo("switch_mode.disable_auto")
                 self._cancel_active_move(send_zero=True, notify_cancelled=True)
 
             deadline = time.monotonic() + self._sbus_pulse_timeout_s
@@ -1637,7 +1611,6 @@ class LocoPlugin:
         try:
             start_snap = self._snapshot()
             start_wm = start_snap.get("walk_mode")
-            self._pause_loco_servo("switch_mode.return_passive")
             self._cancel_active_move(send_zero=True, notify_cancelled=True)
 
             confirmed = False
@@ -1726,17 +1699,13 @@ class LocoPlugin:
 
     def stop_walking(self) -> dict:
         """Safe balanced stop (zero velocity, never triggers damping latch)."""
-        preempted = self._pause_loco_servo("loco.stop_move")
         had_move = self._cancel_active_move(send_zero=True, notify_cancelled=False)
-        out: dict[str, Any] = {
+        return {
             "state": "idle",
             "stopped": True,
             "had_active_move": had_move,
             "mode_note": "Zero velocity sent; robot remains balanced in LOCOMODE",
         }
-        if preempted:
-            out["preempted_loco_servo"] = True
-        return out
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "config":
@@ -1823,8 +1792,6 @@ class LocoPlugin:
             vyaw_deg = max(-self._max_vyaw_deg, min(self._max_vyaw_deg, vyaw_deg))
             vyaw_rad = math.radians(vyaw_deg)
 
-            # Explicit call-shaped command always preempts streaming loco_servo first
-            preempted = self._pause_loco_servo(f"loco.move({vx}, {vy}, {vyaw_deg}deg/s)")
             self._cancel_active_move(send_zero=False, notify_cancelled=True)
 
             cancel = threading.Event()
@@ -1858,8 +1825,6 @@ class LocoPlugin:
             }
             if action_id is not None:
                 out["action_id"] = action_id
-            if preempted:
-                out["preempted_loco_servo"] = True
             return out
 
         # ── switch_mode (x-action-params split or legacy mode= arg) ──────────
@@ -1876,7 +1841,6 @@ class LocoPlugin:
 
         if mode == "emergency_stop":
             # NEVER requires password; unconditional & synchronous.
-            self._pause_loco_servo("switch_mode.emergency_stop")
             self._cancel_active_move(send_zero=True, notify_cancelled=True)
             resp = self._backend.call_set_motion_mode(SetModeRequest.STOP, swing_arm=False)
             succeeded = bool(isinstance(resp, dict) and resp.get("success") is True)
@@ -2077,6 +2041,5 @@ class LocoPlugin:
                 ),
                 next_action="扶正机器人保持直立（倾角 <= 20°）后重试 switch_mode(mode='enter_loco')",
             )
-        self._pause_loco_servo("switch_mode.enter_loco")
         self._cancel_active_move(send_zero=True, notify_cancelled=True)
         return self._launch_enter_loco(fsm, int(snap["walk_mode"]))

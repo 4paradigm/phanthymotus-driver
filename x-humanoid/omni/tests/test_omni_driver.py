@@ -25,7 +25,6 @@ for p in (str(OMNI_DIR), str(REPO_ROOT)):
         sys.path.insert(0, p)
 
 from common import camera_info as common_camera_info
-from common.control import parse_descriptor
 from common.odom import axis as odom_axis, parse_interface
 from camera import CameraPlugin, DEPTH_TARGET_H, DEPTH_TARGET_W, encode_depth_to_zlib_640x480
 import host_services
@@ -44,7 +43,6 @@ from joints_spec import (
     walk_mode_description,
 )
 from loco import LocoPlugin
-from loco_servo import OmniLocoServoPlugin, build_descriptor
 import main as omni_main
 from omni_state import LocoStatePlugin, OmniTelemetryHub, StatePlugin, classify_posture, estimate_13s_soc_pct
 
@@ -429,7 +427,7 @@ def test_switch_mode_enter_loco_async_acp_and_single_flight():
 
 
 def test_estop_gate_fails_closed_when_power_status_missing_or_stale():
-    """Both loco and loco_servo MUST refuse motion when /power/status is missing or stale."""
+    """loco and switch_mode MUST refuse motion when /power/status is missing, malformed, or stale."""
     now_ms = 1_750_000_000_000
     hub = OmniTelemetryHub(ros2=None)
     # Seed ONLY /hric/motion/status (AUTO: is_console_control=True + STAND), with NO /power/status at all
@@ -441,21 +439,8 @@ def test_estop_gate_fails_closed_when_power_status_missing_or_stale():
     })
     backend = FakeMotionBackend()
     loco = LocoPlugin({}, "omni_test", hub, backend)
-    servo = OmniLocoServoPlugin(
-        {"dry_run": False, "expected_hz": 10.0}, "omni_test", None, hub, backend,
-        clock=lambda: now_ms, wall_clock=lambda: now_ms,
-    )
-    # 1a) Missing /power/status -> loco_servo refuses BOTH start AND config(dry_run=False) while running
-    start_missing = servo.dispatch("start", {"input_topic": "/test/cmd"})
-    assert "error" in start_missing and "estop_status_unavailable" in start_missing["error"]
 
-    assert servo.dispatch("start", {"input_topic": "/test/cmd", "dry_run": True})["state"] == "running"
-    flip_blocked = servo.dispatch("config", {"dry_run": False})
-    assert "error" in flip_blocked and "estop_status_unavailable" in flip_blocked["error"]
-    assert flip_blocked["dry_run"] is True
-    backend.velocities.clear()
-
-    # 1b) Missing /power/status -> loco.move & switch_mode(enter_loco) refuse
+    # 1) Missing /power/status -> loco.move & switch_mode(enter_loco) refuse
     r_move = loco.dispatch("move", {"vx": 0.2, "duration": 1.0})
     assert "error" in r_move and "power/status" in r_move["error"]
     assert backend.velocities == []
@@ -470,8 +455,7 @@ def test_estop_gate_fails_closed_when_power_status_missing_or_stale():
     assert "error" in r_enter and "power/status" in r_enter["error"]
     assert backend.mode_calls == []
 
-    # Now seed fresh power so loco_servo enters live mode, then expire /power/status to test
-    # per-command fail-closed gating when power telemetry disappears or goes stale mid-run!
+    # 2) Stale /power/status (2.0s old > 1.5s status_stale_s) -> loco STILL refuses
     hub.ingest_motion_dict({
         "vendor_stamp_ms": now_ms, "received_ms": now_ms,
         "walk_mode": WalkMode.STAND, "is_console_control": True,
@@ -480,36 +464,11 @@ def test_estop_gate_fails_closed_when_power_status_missing_or_stale():
     })
     hub.ingest_power_dict(
         {"estop": {"active": False, "is_estop": False, "is_remote_estop": False, "estop_sta": 0}, "is_power_on": True},
-        now_mono=time.monotonic(),
-    )
-    flip_ok = servo.dispatch("config", {"dry_run": False})
-    assert "error" not in flip_ok and flip_ok["dry_run"] is False
-    backend.velocities.clear()
-
-    cmd = {
-        "schema": "motus.control/1", "seq": 1, "stamp_ms": now_ms, "obs_stamp_ms": now_ms,
-        "ttl_ms": 200, "source": "navi", "priority": 50,
-        "mode": "twist", "dof": 6, "values": [0.2, 0.0, 0.0, 0.0, 0.0, 0.0],
-    }
-    # Drop /power/status to missing -> submit_command MUST block fail-closed
-    hub._power = None
-    r_servo_missing = servo.submit_command(cmd)
-    assert r_servo_missing["verdict"] == "BLOCKED"
-    assert r_servo_missing["reason"] == "estop_status_unavailable"
-    # Blocking in live mode may publish zero-stop, NEVER non-zero velocity
-    assert all(v == (0.0, 0.0, 0.0) for v in backend.velocities)
-
-    # 2) Stale /power/status (2.0s old > 1.5s status_stale_s) -> BOTH loco and loco_servo STILL refuse
-    hub.ingest_power_dict(
-        {"estop": {"active": False, "is_estop": False, "is_remote_estop": False, "estop_sta": 0}, "is_power_on": True},
         now_mono=time.monotonic() - 2.0,
     )
     r_move_stale = loco.dispatch("move", {"vx": 0.2, "duration": 1.0})
     assert "error" in r_move_stale and ("过期" in r_move_stale["error"] or "stale" in r_move_stale["error"].lower())
-    r_servo_stale = servo.submit_command(dict(cmd, seq=2))
-    assert r_servo_stale["verdict"] == "BLOCKED"
-    assert r_servo_stale["reason"] == "estop_status_stale"
-    assert all(v == (0.0, 0.0, 0.0) for v in backend.velocities)
+    assert backend.velocities == []
 
     # 3) Fresh /power/status WITHOUT estop field (or estop.active missing/None) -> MUST fail closed
     for malformed_power in (
@@ -525,10 +484,7 @@ def test_estop_gate_fails_closed_when_power_status_missing_or_stale():
 
         r_move_missing_field = loco.dispatch("move", {"vx": 0.2, "duration": 1.0})
         assert "error" in r_move_missing_field and "estop" in r_move_missing_field["error"]
-        r_servo_missing_field = servo.submit_command(dict(cmd, seq=3))
-        assert r_servo_missing_field["verdict"] == "BLOCKED"
-        assert r_servo_missing_field["reason"] == "estop_status_unavailable"
-        assert all(v == (0.0, 0.0, 0.0) for v in backend.velocities)
+        assert backend.velocities == []
 
         hub.ingest_motion_dict({
             "vendor_stamp_ms": now_ms, "received_ms": now_ms,
@@ -817,7 +773,6 @@ def test_switch_mode_complete_state_machine_guards_and_guidance():
         "omni_test", hub, backend,
         acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
     )
-    servo = OmniLocoServoPlugin({"dry_run": False, "expected_hz": 10.0}, "omni_test", None, hub, backend)
     _apply_state()
 
     # ── Illegal transitions & exact next_action guidance ──
@@ -905,7 +860,6 @@ def test_switch_mode_complete_state_machine_guards_and_guidance():
     ):
         res_b = loco.dispatch(blocked_call[0], blocked_call[1])
         assert "error" in res_b and "rl_control" in res_b["error"]
-    assert "emergency_stop_latched" in servo.dispatch("start", {"input_topic": "/test/cmd"})["error"]
 
 
 def test_fsm_state_resolution_when_walk_mode_stuck_at_zero():
@@ -968,22 +922,10 @@ def test_fsm_state_resolution_when_walk_mode_stuck_at_zero():
     assert notified[0][2]["fsm_state"] == FSM_LOCO_MODE
     assert hub.resolve_fsm_state()[0] == FSM_LOCO_MODE
 
-    # Both loco.move and live loco_servo must now admit motion despite walk_mode==0!
+    # loco.move must now admit motion despite walk_mode==0!
     mv = loco.dispatch("move", {"vx": 0.25, "duration": 0.06})
     assert mv["state"] == "moving"
     loco.dispatch("stop_move", {})
-
-    servo = OmniLocoServoPlugin(
-        {"dry_run": False, "expected_hz": 10.0}, "omni_test", None, hub, backend,
-        clock=lambda: now_ms, wall_clock=lambda: now_ms,
-    )
-    assert servo.dispatch("start", {"input_topic": "/test/cmd"})["state"] == "running"
-    cmd = {
-        "schema": "motus.control/1", "seq": 1, "stamp_ms": now_ms, "obs_stamp_ms": now_ms,
-        "ttl_ms": 200, "source": "navi", "priority": 50,
-        "mode": "twist", "dof": 6, "values": [0.05, 0.0, 0.0, 0.0, 0.0, 0.0],
-    }
-    assert servo.submit_command(cmd)["verdict"] in ("applied", "clamped")
 
 
 def test_unactuated_legs_hard_fails_fixed_pose_and_refuses_enter_loco_with_solution():
@@ -1226,9 +1168,9 @@ def test_continuous_move_omits_action_id_and_stops_cleanly_without_acp_hang():
     assert notified == []
 
 
-# ── 4. loco Timed Move, Arbitration & Interrupt Hooks ────────────────────────
+# ── 4. loco Timed Move & Interrupt Hooks ─────────────────────────────────────
 
-def test_loco_move_clamps_preempts_servo_and_notifies_acp():
+def test_loco_move_clamps_and_notifies_acp():
     hub = OmniTelemetryHub(ros2=None)
     _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
     backend = FakeMotionBackend()
@@ -1238,11 +1180,6 @@ def test_loco_move_clamps_preempts_servo_and_notifies_acp():
         "omni_test", hub, backend,
         acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
     )
-    servo = OmniLocoServoPlugin({"dry_run": True}, "omni_test", None, hub, backend, can_start=loco.is_base_available)
-    loco.set_loco_servo(servo)
-
-    # Start loco_servo first
-    assert servo.dispatch("start", {"input_topic": "/test/cmd"})["state"] == "running"
 
     # Tool & move descriptions must clearly state velocity bounds and deg/s unit
     loco_tool = loco.get_tools()[0]
@@ -1266,27 +1203,18 @@ def test_loco_move_clamps_preempts_servo_and_notifies_acp():
     notified.clear()
     backend.velocities.clear()
 
-    # loco.move must preempt loco_servo, clamp vx to 0.5 & vyaw to 45 deg/s, convert vyaw to rad/s for backend, and fire ACP
+    # loco.move must clamp vx to 0.5 & vyaw to 45 deg/s, convert vyaw to rad/s for backend, and fire ACP
     res = loco.dispatch("move", {"vx": 1.2, "vy": 0.0, "vyaw": 90.0, "duration": 0.12})
     assert res["state"] == "moving"
     assert res["vx"] == 0.5
     assert res["vyaw"] == 45.0
     assert res["vyaw_unit"] == "deg/s"
     assert res["vyaw_rad_s"] == pytest.approx(math.radians(45.0), abs=1e-3)
-    assert res["preempted_loco_servo"] is True
-    assert servo.dispatch("info", {})["state"] == "paused"
     assert "action_id" in res
-
-    # While loco.move is actively running, loco_servo.resume MUST be refused (no dual writers on cmd_vel!)
-    resume_busy = servo.dispatch("resume", {})
-    assert "error" in resume_busy and "busy" in resume_busy["error"].lower()
-    assert servo.dispatch("info", {})["state"] == "paused"
 
     assert _wait_for(lambda: len(notified) == 1, timeout=2.0)
     assert notified[0][0] == res["action_id"]
     assert notified[0][1] == "completed"
-    # Once loco.move finishes, loco_servo.resume is allowed again
-    assert servo.dispatch("resume", {})["state"] == "running"
     # Active published velocities must ramp softly at start and reach full clamped target (0.5, pi/4)
     non_zero_vxs = [vx for vx, _vy, _wz in backend.velocities if vx > 0.0]
     assert len(non_zero_vxs) >= 2
@@ -1301,13 +1229,11 @@ def test_loco_move_clamps_preempts_servo_and_notifies_acp():
     assert backend.mode_calls == []
 
 
-def test_loco_stop_move_interrupt_hooks_pause_servo_without_emergency_latch():
+def test_loco_stop_move_interrupt_hooks_without_emergency_latch():
     hub = OmniTelemetryHub(ros2=None)
     _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
     backend = FakeMotionBackend()
     loco = LocoPlugin({}, "omni_test", hub, backend)
-    servo = OmniLocoServoPlugin({"dry_run": True}, "omni_test", None, hub, backend)
-    loco.set_loco_servo(servo)
 
     loco_tool = next(t for t in loco.get_tools() if t["name"] == "loco")
     assert loco_tool["inputSchema"]["x-hooks"] == {
@@ -1315,101 +1241,13 @@ def test_loco_stop_move_interrupt_hooks_pause_servo_without_emergency_latch():
         "on_interrupt_all": {"action": "stop_move"},
     }
 
-    servo.dispatch("start", {"input_topic": "/test/cmd"})
     out = loco.dispatch("stop_move", {})
-    assert out["preempted_loco_servo"] is True
     assert out["stopped"] is True
     assert backend.velocities[-1] == (0.0, 0.0, 0.0)
     assert backend.mode_calls == []
 
 
-# ── 5. loco_servo ControlSink & Descriptor ───────────────────────────────────
-
-def test_loco_servo_descriptor_dry_run_and_live_gates():
-    desc = build_descriptor(10.0, watchdog_ms=250, max_obs_age_ms=400)
-    parsed = parse_descriptor(desc)
-    assert parsed.mode == "twist"
-    assert parsed.dof == 6
-    assert parsed.force_torque is None
-    assert desc["rate"]["watchdog_ms"] == 250
-    assert desc["rate"]["max_obs_age_ms"] == 400
-
-    now_ms_box = [1_750_000_000_000]
-    hub = OmniTelemetryHub(ros2=None)
-    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
-    backend = FakeMotionBackend()
-    servo = OmniLocoServoPlugin(
-        {"dry_run": True, "expected_hz": 10.0},
-        "omni_test", None, hub, backend,
-        clock=lambda: now_ms_box[0],
-        wall_clock=lambda: now_ms_box[0],
-    )
-    # Starting without input_topic MUST refuse (never fall back to a hard-coded foreign topic)
-    missing_topic_r = servo.dispatch("start", {})
-    assert missing_topic_r["state"] == "error"
-    assert "input_topic" in missing_topic_r["error"]
-
-    assert servo.dispatch("start", {"input_topic": "/test/navi/cmd"})["dry_run"] is True
-
-    now_ms = now_ms_box[0]
-    cmd = {
-        "schema": "motus.control/1",
-        "seq": 1,
-        "stamp_ms": now_ms,
-        "obs_stamp_ms": now_ms,
-        "ttl_ms": 200,
-        "source": "navi",
-        "priority": 50,
-        "mode": "twist",
-        "dof": 6,
-        "values": [0.2, 0.0, 0.0, 0.0, 0.0, 0.1],
-    }
-    res = servo.submit_command(cmd)
-    assert res["verdict"] in ("applied", "clamped")
-    assert res["dry_run"] is True
-    assert backend.velocities == []  # dry_run never writes to backend
-
-    # Attempting to flip dry_run=False while running in MANUAL MUST fail immediately at config time!
-    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)
-    cfg_blocked = servo.dispatch("config", {"dry_run": False})
-    assert "error" in cfg_blocked and "manual_mode_only" in cfg_blocked["error"]
-    assert cfg_blocked["dry_run"] is True
-
-    # Switch to AUTO (is_console=True) + STAND -> config(dry_run=False) now succeeds!
-    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
-    cfg_live = servo.dispatch("config", {"dry_run": False})
-    assert "error" not in cfg_live and cfg_live["dry_run"] is False
-
-    # If robot drops back to MANUAL mid-run, submit_command MUST block immediately!
-    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)
-    now_ms_box[0] += 100
-    cmd2 = dict(cmd, seq=2, stamp_ms=now_ms_box[0], obs_stamp_ms=now_ms_box[0])
-    res2 = servo.submit_command(cmd2)
-    assert res2["verdict"] == "BLOCKED"
-    assert res2["reason"] == "manual_mode_only"
-
-    # Back to AUTO + STAND -> live velocity reaches backend, and ControlSink clamps step to max_delta_per_step (0.08)
-    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
-    # Attempting to disable AUTO/LOCOMODE via config must NOT be exposed or honored
-    servo_tool = servo.get_tool()
-    assert "require_auto_mode" not in servo_tool["configSchema"]["properties"]
-    assert "require_loco_mode" not in servo_tool["configSchema"]["properties"]
-    servo.dispatch("config", {"require_auto_mode": False, "require_loco_mode": False})
-
-    now_ms_box[0] += 100
-    cmd3 = dict(cmd, seq=3, stamp_ms=now_ms_box[0], obs_stamp_ms=now_ms_box[0], values=[0.5, 0.0, 0.0, 0.0, 0.0, 0.0])
-    res3 = servo.submit_command(cmd3)
-    assert res3["verdict"] == "clamped"
-    assert backend.velocities[-1][0] == pytest.approx(0.08, abs=1e-4)
-
-    # Watchdog expiry (> 300ms without fresh command) must publish explicit zero velocity
-    now_ms_box[0] += 350
-    servo._sink.tick()
-    assert servo.dispatch("info", {})["counts"]["watchdog_stops"] >= 1
-    assert backend.velocities[-1] == (0.0, 0.0, 0.0)
-
-
-# ── 6. Optional Built-in Camera (`camera_rgb`, `camera_depth`) ───────────────
+# ── 5. Optional Built-in Camera (`camera_rgb`, `camera_depth`) ───────────────
 
 def test_camera_depth_zlib_resize_and_camera_info_contract():
     import zlib
@@ -1771,11 +1609,11 @@ def test_lidar_pack_pointcloud_xyz_compacts_26b_and_filters_zero_nan():
     assert lidar.dispatch("info", {})["state"] == "idle"
     fake_msg = types.SimpleNamespace(point_step=26, width=4, height=1, data=raw)
     lidar._on_cloud(fake_msg, "/livox/lidar")
-    assert lidar._queue.empty()  # paused -> does not enqueue
+    assert lidar._pending_item is None  # paused -> does not enqueue
     assert lidar.dispatch("start", {})["state"] == "running"
     lidar._last_pub_mono = 0.0
     lidar._on_cloud(fake_msg, "/livox/lidar")
-    assert not lidar._queue.empty()
+    assert lidar._pending_item is not None
     assert "error" in lidar.dispatch("bogus_action", {})
 
 
@@ -1897,8 +1735,11 @@ def test_driver_yaml_cards_match_bundle_tools_and_lifecycle():
     tool_map = {t["name"]: t["type"] for t in tools}
     yaml_map = {c["name"]: c["type"] for c in driver_meta["cards"]}
     assert tool_map == yaml_map
-    assert len(tool_map) == 13
-    assert {"light", "speaker", "smart_motion", "camera_rgb", "camera_depth", "ext_mic", "ext_camera"}.isdisjoint(tool_map)
+    assert len(tool_map) == 12
+    assert {
+        "light", "speaker", "smart_motion", "loco_servo",
+        "camera_rgb", "camera_depth", "ext_mic", "ext_camera",
+    }.isdisjoint(tool_map)
 
     # Every sensor card must keep inputSchema.properties empty so Canvas never renders an Execute action
     for t in tools:
@@ -1930,7 +1771,7 @@ def test_driver_yaml_cards_match_bundle_tools_and_lifecycle():
     cfg_opt["plugins"]["camera"]["enabled"] = True
     bundle_opt = omni_main.OmniDeviceBundle(cfg_opt, "omni_test", ros2=None, hub=hub, motion_backend=backend)
     opt_tools = {t["name"]: t for t in bundle_opt.get_all_tools()}
-    assert len(opt_tools) == 15
+    assert len(opt_tools) == 14
     assert {"camera_rgb", "camera_depth"} <= set(opt_tools)
     assert opt_tools["camera_rgb"]["inputSchema"]["properties"] == {}
     assert opt_tools["camera_depth"]["inputSchema"]["properties"] == {}
@@ -1965,8 +1806,11 @@ def test_mcp_http_server_initialize_list_call_and_upload(tmp_path, monkeypatch):
 
         listed = rpc("tools/list")
         names = {tool["name"] for tool in listed["result"]["tools"]}
-        assert {"model", "joints", "loco", "switch_mode", "loco_servo", "lidar_cloud"} <= names
-        assert {"light", "speaker", "smart_motion", "camera_rgb", "camera_depth", "ext_mic", "ext_camera"}.isdisjoint(names)
+        assert {"model", "joints", "loco", "switch_mode", "lidar_cloud"} <= names
+        assert {
+            "light", "speaker", "smart_motion", "loco_servo",
+            "camera_rgb", "camera_depth", "ext_mic", "ext_camera",
+        }.isdisjoint(names)
 
         call = rpc("tools/call", {"name": "switch_mode", "arguments": {"mode": "get_current_mode"}})
         payload = json.loads(call["result"]["content"][0]["text"])
@@ -2118,46 +1962,6 @@ def test_resolve_fsm_state_standing_and_moving_loco_mode_omni87_samples():
     assert src2 == "tracked+cmd_ctrl"
 
 
-def test_loco_servo_resume_refuses_when_hardware_admission_fails_after_handover():
-    """After pause_for_handover(), resume MUST fail closed if authority or estop is no longer valid."""
-    now_ms = 1_750_000_000_000
-    hub = OmniTelemetryHub(ros2=None)
-    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True)
-    backend = FakeMotionBackend()
-    loco = LocoPlugin({}, "omni_test", hub, backend)
-    servo = OmniLocoServoPlugin(
-        {"dry_run": False, "expected_hz": 10.0},
-        "omni_test",
-        None,
-        hub,
-        backend,
-        can_start=loco.is_base_available,
-        clock=lambda: now_ms,
-        wall_clock=lambda: now_ms,
-    )
-    assert servo.dispatch("start", {"input_topic": "/nav/cmd_vel", "dry_run": False})["state"] == "running"
-    assert servo.pause_for_handover("loco.move") is True
-    assert servo.dispatch("info", {})["state"] == "paused"
-
-    # Authority drops back to MANUAL while paused -> resume MUST refuse and stay paused
-    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=False)
-    r_man = servo.dispatch("resume", {})
-    assert "error" in r_man and "manual_mode_only" in r_man["error"]
-    assert servo.dispatch("info", {})["state"] == "paused"
-
-    # Authority restored to AUTO, but e-stop active -> resume MUST still refuse
-    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True, estop=True)
-    r_est = servo.dispatch("resume", {})
-    assert "error" in r_est and "estop_active" in r_est["error"]
-    assert servo.dispatch("info", {})["state"] == "paused"
-
-    # Safe state restored -> resume succeeds
-    _seed_hub(hub, walk_mode=WalkMode.STAND, is_console=True, estop=False)
-    r_ok = servo.dispatch("resume", {})
-    assert r_ok["state"] == "running"
-    servo.stop()
-
-
 def test_grant_fastdds_shm_group_skips_symlinks_and_non_root_owners(tmp_path, monkeypatch):
     """Security boundary: _grant_fastdds_shm_group MUST reject symlinks (O_NOFOLLOW) and skip non-root files."""
     import host_services as hs
@@ -2248,7 +2052,7 @@ def test_lidar_pointcloud_validates_fields_endianness_and_custom_offsets():
         point_step=20, width=2, height=1, data=raw_custom, fields=custom_fields, is_bigendian=True
     )
     lidar._on_cloud(bad_msg, "/lidar_points")
-    assert lidar._queue.empty()
+    assert lidar._pending_item is None
     assert lidar._drop_count == 1
 
     good_msg = types.SimpleNamespace(
@@ -2256,7 +2060,89 @@ def test_lidar_pointcloud_validates_fields_endianness_and_custom_offsets():
     )
     lidar._last_pub_mono = 0.0
     lidar._on_cloud(good_msg, "/lidar_points")
-    assert not lidar._queue.empty()
+    assert lidar._pending_item is not None
+
+
+def test_lidar_orientation_normalization_subsampling_and_latest_only_latch():
+    """LidarPlugin must align Omni Mid-360s upright/level for pointcloud.js, uniformly cap points,
+    tolerate 10 Hz jitter (~90 ms), and overwrite unread frames in its single-slot latch."""
+    import struct
+    import types
+    import numpy as np
+    from omni_state import (
+        LidarPlugin,
+        _OMNI_LIDAR_TO_BASE_R,
+        _OMNI_LIDAR_TO_RENDERER_WIRE_T,
+        _pack_pointcloud_xyz,
+    )
+
+    R = np.asarray(_OMNI_LIDAR_TO_BASE_R, dtype=np.float64)
+    T = np.asarray(_OMNI_LIDAR_TO_RENDERER_WIRE_T, dtype=np.float64)
+    # Both extrinsic and combined wire transform must be proper right-handed rotations (det=+1)
+    assert np.allclose(R.T @ R, np.eye(3), atol=1e-5)
+    assert math.isclose(float(np.linalg.det(R)), 1.0, abs_tol=1e-5)
+    assert np.allclose(T.T @ T, np.eye(3), atol=1e-5)
+    assert math.isclose(float(np.linalg.det(T)), 1.0, abs_tol=1e-5)
+
+    # Convert canonical base_link points (+X front, +Y left, +Z up) into livox_frame (p_livox = R^T @ p_base),
+    # pack with _OMNI_LIDAR_TO_RENDERER_WIRE_T, then apply pointcloud.js default axis map:
+    # Three.js (X_right=+wy, Y_up=-wz, Z_back=-wx).
+    base_pts = [
+        (2.0, 0.0, 0.0),    # front  -> Three.js (0, 0, -2)
+        (0.0, 1.5, 0.0),    # left   -> Three.js (-1.5, 0, 0)
+        (0.0, 0.0, 1.8),    # up     -> Three.js (0, +1.8, 0)
+        (2.0, 0.0, -1.2),   # floor  -> Three.js (0, -1.2, -2)
+    ]
+    expected_three = [
+        (0.0, 0.0, -2.0),
+        (-1.5, 0.0, 0.0),
+        (0.0, 1.8, 0.0),
+        (0.0, -1.2, -2.0),
+    ]
+    raw_livox = b"".join(
+        struct.pack("<fff", *(R.T @ np.array(p))) + b"\x00" * 14 for p in base_pts
+    )
+    step, count, payload = _pack_pointcloud_xyz(
+        26, len(base_pts), raw_livox, max_points=3000, transform_T=_OMNI_LIDAR_TO_RENDERER_WIRE_T
+    )
+    assert step == 12 and count == 4 and len(payload) == 48
+    wire_pts = np.frombuffer(payload, dtype="<f4").reshape(4, 3)
+    for (wx, wy, wz), exp in zip(wire_pts, expected_three):
+        three_xyz = (float(wy), float(-wz), float(-wx))
+        assert three_xyz == pytest.approx(exp, abs=1e-3)
+
+    # Uniform subsampling caps output at max_points while spanning the full scan [first .. last]
+    raw_500 = b"".join(struct.pack("<fff", float(i + 1), 0.5, -0.5) for i in range(500))
+    step_s, count_s, payload_s = _pack_pointcloud_xyz(12, 500, raw_500, max_points=100, transform_T=None)
+    assert step_s == 12 and count_s == 100 and len(payload_s) == 1200
+    sub_pts = np.frombuffer(payload_s, dtype="<f4").reshape(100, 3)
+    assert float(sub_pts[0, 0]) == pytest.approx(1.0)
+    assert float(sub_pts[-1, 0]) == pytest.approx(500.0)
+
+    # Single-slot latest-only latch & jitter-tolerant 10 Hz cadence (90 ms accepted, 20 ms throttled)
+    lidar = LidarPlugin({"hz": 10.0, "max_points": 3000, "normalize_orientation": True}, "omni_test", ros2=None)
+    info = lidar.dispatch("info", {})
+    assert info["hz"] == 10.0 and info["max_points"] == 3000 and info["normalize_orientation"] is True
+
+    m1 = types.SimpleNamespace(point_step=12, width=1, height=1, data=struct.pack("<fff", 1.0, 0.0, 0.0))
+    m2 = types.SimpleNamespace(point_step=12, width=1, height=1, data=struct.pack("<fff", 2.0, 0.0, 0.0))
+    m3 = types.SimpleNamespace(point_step=12, width=1, height=1, data=struct.pack("<fff", 3.0, 0.0, 0.0))
+
+    lidar._last_pub_mono = 0.0
+    lidar._on_cloud(m1, "/livox/lidar")
+    assert lidar._pending_item is not None and lidar._pending_item[2] == m1.data
+    assert lidar._drop_count == 0
+
+    # Immediate duplicate within 20 ms is rate-throttled without touching pending slot
+    lidar._on_cloud(m2, "/livox/lidar")
+    assert lidar._pending_item[2] == m1.data
+    assert lidar._drop_count == 0
+
+    # Frame arriving 90 ms later (within 10 Hz hardware jitter) overwrites unread slot -> 0-1 frame max lag
+    lidar._last_pub_mono = time.monotonic() - 0.090
+    lidar._on_cloud(m3, "/livox/lidar")
+    assert lidar._pending_item[2] == m3.data
+    assert lidar._drop_count == 1
 
 
 def test_mcp_host_enforces_loopback_and_driver_id_matches_manifest():
@@ -2437,13 +2323,7 @@ def test_resolve_fsm_state_fails_closed_when_cmd_ctrl_missing_or_stale_in_tracke
         "omni_test", hub, backend,
         acp_notify=lambda aid, st, res, tool="loco": notified.append((aid, st, res, tool)),
     )
-    servo = OmniLocoServoPlugin(
-        {"dry_run": False, "expected_hz": 10.0, "status_stale_s": 1.5},
-        "omni_test", None, hub, backend,
-        clock=lambda: now_ms, wall_clock=lambda: now_ms,
-    )
     assert loco.dispatch("get_current_mode", {})["balanced"] is True
-    assert servo.dispatch("start", {"input_topic": "/test/cmd"})["state"] == "running"
 
     # 2) Expire /body/cmd_ctrl while /hric/motion/status remains fresh + AUTO -> MUST fail closed!
     hub._cmd_ctrl_mono = time.monotonic() - 3.0
@@ -2452,14 +2332,6 @@ def test_resolve_fsm_state_fails_closed_when_cmd_ctrl_missing_or_stale_in_tracke
     snap_stale = loco.dispatch("get_current_mode", {})
     assert snap_stale["balanced"] is False and snap_stale["fsm_state"] == FSM_UNKNOWN
     assert "error" in loco.dispatch("move", {"vx": 0.2, "duration": 1.0})
-    cmd = {
-        "schema": "motus.control/1", "seq": 1, "stamp_ms": now_ms, "obs_stamp_ms": now_ms,
-        "ttl_ms": 200, "source": "navi", "priority": 50,
-        "mode": "twist", "dof": 6, "values": [0.1, 0.0, 0.0, 0.0, 0.0, 0.0],
-    }
-    res_servo = servo.submit_command(cmd)
-    assert res_servo["verdict"] == "BLOCKED" and "not_in_loco_mode" in res_servo["reason"]
-    servo.stop()
 
     # 3) Missing /body/cmd_ctrl completely with tracked LOCOMODE -> MUST also fail closed!
     hub._cmd_ctrl = None

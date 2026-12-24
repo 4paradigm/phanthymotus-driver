@@ -145,28 +145,10 @@ class OmniDeviceBundle:
             self._plugins.append(LocoStatePlugin(loco_state_cfg, namespace, ros2, self._hub))
             print("[bundle] LocoStatePlugin loaded", flush=True)
 
-        loco_plugin = None
         if loco_cfg.get("enabled", True):
             from loco import LocoPlugin
-            loco_plugin = LocoPlugin(loco_cfg, namespace, self._hub, self._motion_backend)
-            self._plugins.append(loco_plugin)
+            self._plugins.append(LocoPlugin(loco_cfg, namespace, self._hub, self._motion_backend))
             print("[bundle] LocoPlugin (loco + switch_mode) loaded", flush=True)
-
-        loco_servo_plugin = None
-        if plugins_cfg.get("loco_servo", {}).get("enabled", True):
-            from loco_servo import OmniLocoServoPlugin
-            loco_servo_plugin = OmniLocoServoPlugin(
-                plugins_cfg["loco_servo"],
-                namespace,
-                ros2,
-                self._hub,
-                self._motion_backend,
-                can_start=loco_plugin.is_base_available if loco_plugin else None,
-            )
-            if loco_plugin is not None:
-                loco_plugin.set_loco_servo(loco_servo_plugin)
-            self._plugins.append(loco_servo_plugin)
-            print("[bundle] OmniLocoServoPlugin loaded (dry_run default)", flush=True)
 
         if plugins_cfg.get("lidar", {}).get("enabled", True):
             from omni_state import LidarPlugin

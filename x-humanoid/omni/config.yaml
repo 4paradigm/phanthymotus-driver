@@ -99,45 +99,21 @@ plugins:
     max_fixed_pose_tracking_error_rad: 0.25
     service_call_timeout_s: 3.0
 
-  loco_servo:
-    enabled: true
-    # Always default to dry_run=true until velocity sign/magnitude is verified on hardware.
-    # AUTO authority, balanced LOCOMODE, and fresh non-estop /power/status are hard-enforced.
-    dry_run: true
-    rotate_only: false
-    expected_hz: 10.0
-    # Vendor config basis verified on omni-87 (ros2ws/install/omni_rl_sdk/python):
-    # - watchdog_ms=300: matches LocoMode.yaml deployment_safety.watchdog_persist_time=0.30s
-    #   and stays below FSM/config/ros_service.yaml cmd_vel_timeout=0.5s (500ms)
-    # - max_obs_age_ms=500: matches ros_service.yaml cmd_vel_timeout=0.5s (500ms)
-    watchdog_ms: 300
-    max_obs_age_ms: 500
-    max_vx_forward: 0.6
-    max_vx_backward: 0.4
-    max_vy: 0.3
-    max_wz: 0.8
-    vx_accel: 0.8
-    vy_accel: 0.5
-    wz_accel: 1.5
-    # Initial deadband estimate lifted from active LocoMode.yaml (cmd_deadzone: 0.05,
-    # gait.stand_cmd_threshold: 0.05); measure physical per-axis launch floor during walk trial.
-    min_vx: 0.05
-    min_vy: 0.05
-    min_wz: 0.05
-    # Static torso/shoulder envelope estimated from omni_ultra.xml
-    footprint_half_width: 0.24
-    footprint_front: 0.14
-    footprint_rear: 0.14
-    footprint_height: 1.40
-    footprint_source: "estimate"
-
   lidar:
     enabled: true
     # Livox Mid-360s ROS2 topic when livox_mid360s.service is running
     input_topics:
       - "/lidar_points"
       - "/livox/lidar"
+    # Sensor native cadence is ~10 Hz (89-101 ms on omni-87); LidarPlugin applies a 0.85x
+    # jitter margin so slightly early frames are never dropped while keeping depth=1 + single-slot latch.
     hz: 10.0
+    # Uniformly cap output points so each frame is <= 36 KB (single loopback UDP datagram < 64 KB,
+    # eliminating IP fragmentation and WebSocket queue lag while preserving 360-deg coverage).
+    max_points: 3000
+    # Apply official slam_omini_mid360/humanoid_slam.yaml extrinsic (yaw=180 deg, pitch=+22.5 deg)
+    # + sensor/pointcloud renderer wire alignment so the rendered cloud is upright and level.
+    normalize_orientation: true
 
   # Optional built-in RealSense D455 bridge (disabled by default: host ships
   # realsense_camera.service for optional chest D455 units, but omni-87 has no

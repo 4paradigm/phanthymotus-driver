@@ -12,9 +12,9 @@ All cards are defined in [driver.yaml](driver.yaml) and controlled via [config.y
 
 | Category | Cards | Notes |
 |---|---|---|
-| Motion & Mode | `loco`, `switch_mode`, `loco_servo` | Agent-ready bipedal velocity control (`vyaw` in deg/s, fail-closed e-stop/AUTO/LOCOMODE gates, `x-hooks` `on_interrupt_motion`/`on_interrupt_all` → `stop_move`), safe mode switch, `motus.control/1` twist servo (`dry_run: true` default) |
+| Motion & Mode | `loco`, `switch_mode` | Agent-ready bipedal velocity control (`vyaw` in deg/s, fail-closed e-stop/AUTO/LOCOMODE gates, `x-hooks` `on_interrupt_motion`/`on_interrupt_all` → `stop_move`), password-gated safe mode switch |
 | Robot State | `model`, `joints`, `imu`, `posture`, `battery`, `motors`, `power_board`, `remote_event`, `loco_state` | 21-DOF URDF + `sensor/skeleton`, IMU/posture, battery (BMS SOC + 13S empirical voltage SOC fallback for non-BMS racing packs)/estop/power board, motor temperatures/faults, RC events, `motus.odom/1` (`state/odom`) |
-| LiDAR | `lidar_cloud` | Livox Mid-360s point cloud passthrough (`[u32 point_step=12][u32 N][f32 xyz×N]`, matching `agent-core/web/js/renderers/pointcloud.js:5,163-167`) |
+| LiDAR | `lidar_cloud` | Livox Mid-360s point cloud (`[u32 point_step=12][u32 N][f32 xyz×N]`, matching `agent-core/web/js/renderers/pointcloud.js:5,163-167`): normalized upright/level using official `slam_omini_mid360/humanoid_slam.yaml` extrinsic (`yaw=180°, pitch=+22.5°`) + `pointcloud.js` wire preimage, `depth=1` BEST_EFFORT, single-slot latest-only latch, jitter-tolerant 10 Hz cadence, uniformly capped at `max_points=3000` (`<= 36 KB` single UDP datagram) |
 | Optional Built-in Camera (`enabled: false` by default) | `camera_rgb`, `camera_depth` | Shipped disabled in `config.yaml` (hidden on Canvas) because racing-edition `omni-87` has no physical chest RealSense D455; on D455-equipped units rebuild with `--build-arg INSTALL_CAMERA_DEPS=1` (adds `opencv-python-headless` for raw RGB JPEG encoding; depth zlib resize is pure NumPy) and set `plugins.camera.enabled: true` to bridge host `realsense_camera.service` to `image/jpeg`, 640×480 `image/depth-zlib`, and `motus.camera/1` `camera_info` |
 
 ## Mode Switching & Safety Boundaries
@@ -31,7 +31,7 @@ Verified against Omni's onboard `rl_control` (`deploy_omni_sim_real/main.py` + `
    - Every invalid transition is refused fail-closed with an explicit `error` and `next_action` guiding the caller to the exact prerequisite step.
    - Because `omni-87`'s `libcommunication.so` leaves `MotionStatus.walk_mode == 0` for all four policies, `OmniTelemetryHub.resolve_fsm_state()` combines live `/body/cmd_ctrl` target signatures with observed SBUS/service state transitions whenever `walk_mode == 0`, and **fails closed (`FSM_UNKNOWN`) whenever `/body/cmd_ctrl` goes missing or stale** (never falling back to an uncorroborated in-memory tracked state). Note that these `/body/cmd_ctrl` thresholds (`0.002` / `0.005` / `0.015 rad`, `kp > 1e-3`) are an **empirical calibration** measured on `omni-87` (1,956 `LOCOMODE` samples) rather than a formal vendor firmware contract; re-verify if upgrading `omni_rl_sdk` or joint zero offsets. If the driver container restarts while the robot is already balancing in `LOCOMODE`, `resolve_fsm_state()` conservatively reports `transitional` (fail-closed) until the operator confirms state or re-issues `switch_mode(mode="enter_loco")` / returns safely to `PASSIVE`.
 3. **Safe Stopping vs. Recoverable `return_passive` vs. Irreversible `emergency_stop`**:
-   - **`loco.stop_move`**: zero `TwistStamped(0, 0, 0)` and pauses `loco_servo`, staying balanced in `LOCOMODE` (registered in `x-hooks: on_interrupt_motion` / `on_interrupt_all`, so it bypasses Agent Core's ACP barrier immediately).
+   - **`loco.stop_move`**: zero `TwistStamped(0, 0, 0)`, staying balanced in `LOCOMODE` (registered in `x-hooks: on_interrupt_motion` / `on_interrupt_all`, so it bypasses Agent Core's ACP barrier immediately).
    - **`switch_mode(mode="return_passive", password=...)`** (RC `C`): recoverable return to `PASSIVE` damping protection and `MANUAL` authority (drops balance — requires human/gantry support; does NOT latch `env_stopped=True`).
    - **`switch_mode(mode="emergency_stop")`** (`SetMotionMode(1)`): **driver-side password-free, unconditional** one-way damping latch (`env_stopped=True`); drops balance immediately and requires restarting `rl_control.service` to recover. NEVER called by routine stop/interrupt hooks. Note that because `switch_mode` deliberately omits `x-resource` (matching `unitree/g1` & `unitree/r1`) so whole-body FSM transitions stay exclusive against other actuators, an LLM-originated `switch_mode(mode="emergency_stop")` passes through Agent Core's ACP barrier (waits behind pending timed `loco.move`); to stop an in-flight motion immediately, call `loco(action="stop_move")` first or use physical RC `C` / the physical e-stop button.
    - `RUN_MODE` (8–10.5 m/s) is intentionally not exposed to the Agent.
@@ -45,7 +45,7 @@ Verified against Omni's onboard `rl_control` (`deploy_omni_sim_real/main.py` + `
 - **Physical RC Transmitter Reference** (from Omni operation card):
   - `D` (toggles E/F/G/H centered): `PASSIVE → FIXEDPOSE` (support robot ~2 s)
   - `A` (E centered): `FIXEDPOSE → LOCOMODE` (or settle `RUN_MODE → LOCOMODE`)
-  - `E+F+A`: grant **AUTO** authority (required for Agent `loco` / `loco_servo` / `enter_loco`)
+  - `E+F+A`: grant **AUTO** authority (required for Agent `loco` / `enter_loco`)
   - `C`: emergency damping stop → `PASSIVE` (first reaction on any anomaly)
   - `G right + C`: force-exit host control program (emergency only)
   - `E down + A`: `RUN_MODE` (manual operator only; never exposed to Agent)
@@ -72,4 +72,4 @@ Recorded on `omni-87` (Jetson Thor AGX, image `x-humanoid/omni:release.261222.69
   - `20:13:33.86 → 20:13:35.96` (`omni_move_ff3f58ed`): `vyaw=-45 deg/s, duration=2.0 s` → yaw `+13.3° → -56.8°` (**-70.1° CW**, peak `-46.2°/s`, `37.6 A / 58.2 Nm`).
   - `20:13:49.22 → 20:13:51.32` (`omni_move_03ae7473`): `vx=+0.1 m/s, duration=2.0 s` → forward stepping (`26.6 A / 41.2 Nm`) followed by clean zero-velocity balanced stand.
 - **`return_passive` (`C` pulse, `20:17:16.946`)**: immediately dropped balance back to `PASSIVE` (`|cmd-q|=0.0004 rad`, `Imax=0.4 A`).
-- **Remaining gated items**: live physical/remote e-stop button press capture (firmware bit polarity `is_estop=True` on `frame[5] & 0x01 == 1` is verified by `libpower_board.so` disassembly and 270,295 released rosbag frames; physical press capture during powered operation remains an optional site check) and `loco_servo` live streaming (kept behind `dry_run: true` until per-axis launch deadband is measured).
+- **Remaining optional verification**: live physical/remote e-stop button press capture during powered operation (firmware bit polarity `is_estop=True` on `frame[5] & 0x01 == 1` is already verified by `libpower_board.so` disassembly and 270,295 released rosbag frames).

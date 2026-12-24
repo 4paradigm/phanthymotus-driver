@@ -24,7 +24,6 @@ from __future__ import annotations
 import array as _array
 import json
 import math
-import queue
 import struct
 import threading
 import time
@@ -196,7 +195,7 @@ def classify_posture(
 # ── Shared Telemetry Hub (domain 0) ──────────────────────────────────────────
 
 class OmniTelemetryHub:
-    """Single domain-0 subscriber cache shared by state, loco, switch_mode, and loco_servo."""
+    """Single domain-0 subscriber cache shared by state, loco, and switch_mode."""
 
     def __init__(
         self,
@@ -1575,6 +1574,31 @@ class LocoStatePlugin:
 
 _POINTFIELD_FLOAT32 = 7  # sensor_msgs/msg/PointField.FLOAT32
 
+# Official Omni Mid-360s mounting extrinsic from omni-87:
+#   /home/nvidia/ros2ws/install/humanoid_lidar_slam/share/humanoid_lidar_slam/
+#     config/slam_omini_mid360/humanoid_slam.yaml:21-28
+# Yaw=180 deg, pitch=+22.5 deg (cos=0.923880, sin=0.382683), upright +Z dome;
+# cross-verified against live /livox/imu vs /body/status IMU on omni-87.
+# Maps livox_frame -> base_link (REP-103: +x forward, +y left, +z up), det=+1.
+_OMNI_LIDAR_TO_BASE_R = (
+    (-0.923880, 0.0, -0.382683),
+    (0.0, -1.0, 0.0),
+    (-0.382683, 0.0, 0.923880),
+)
+
+# Agent Core's sensor/pointcloud renderer (`agent-core/web/js/renderers/pointcloud.js:122-126`)
+# maps wire (wx, wy, wz) -> Three.js (X_right=+wy, Y_up=-wz, Z_back=-wx) by default
+# (legacy inverted G1 Mid-360). Pre-applying diag(1, -1, -1) to base_link yields
+# wire = (+x_base, -y_base, -z_base) -> Three.js (-y_base, +z_base, -x_base):
+# upright (+Y up), level (0 deg pitch), forward into scene (-Z), left on screen left (-X),
+# right-handed (det=+1, zero left-right mirroring).
+# Stored as row-vector transpose T = (diag(1, -1, -1) @ _OMNI_LIDAR_TO_BASE_R)^T for `xyz @ T`.
+_OMNI_LIDAR_TO_RENDERER_WIRE_T = (
+    (-0.923880, 0.0, 0.382683),
+    (0.0, 1.0, 0.0),
+    (-0.382683, 0.0, -0.923880),
+)
+
 
 def _resolve_xyz_offsets(
     fields: Any,
@@ -1621,24 +1645,25 @@ def _resolve_xyz_offsets(
 def _pack_pointcloud_xyz(
     point_step: int,
     total_points: int,
-    raw: bytes,
-    max_points: int = 40000,
+    raw: Any,
+    max_points: int = 3000,
     *,
     fields: Any = None,
     is_bigendian: bool = False,
+    transform_T: Any = None,
 ) -> tuple[int, int, bytes]:
     """Repack little-endian PointCloud2 float32 x/y/z records into compact 12-byte xyz
-    records, dropping (0,0,0) padding and non-finite points.
+    records, dropping (0,0,0) padding and non-finite points, uniformly subsampling to
+    `max_points`, and optionally applying a 3x3 row-vector rotation `transform_T`.
 
     Validates `is_bigendian` and `fields` (`x`/`y`/`z` FLOAT32 offsets) rather than blindly
     assuming offsets 0/4/8. Unsupported layouts drop cleanly as `(12, 0, b"")`.
 
-    Livox Mid-360s emits ~20k points x 26B = ~519 KB/frame (~64% zero padding),
-    which exceeds the 128 KB loopback UDP rmem_default under dds-local.xml and
-    causes heavy BEST_EFFORT frame drops. Compact 12B xyz shrinks frames ~6x to
-    ~85 KB while matching Agent Core's `sensor/pointcloud` wire contract in
-    `phanthymotus/agent-core/web/js/renderers/pointcloud.js:5,163-167`
-    (`[uint32 point_step < 256][uint32 total_points][raw bytes]`).
+    Livox Mid-360s emits ~20k points x 26B = ~519 KB/frame (~7.6k non-zero points,
+    ~91 KB as 12B xyz, exceeding a single 64 KB UDP datagram). Uniform subsampling to
+    `max_points=3000` keeps every frame <= 36 KB (single loopback UDP datagram, zero IP
+    fragmentation, zero WebSocket backlog) while preserving full 360-deg scan coverage and
+    matching `phanthymotus/agent-core/web/js/renderers/pointcloud.js:5,163-167`.
     """
     xyz_offsets, err = _resolve_xyz_offsets(fields, point_step, is_bigendian=is_bigendian)
     if xyz_offsets is None or err is not None:
@@ -1664,8 +1689,14 @@ def _pack_pointcloud_xyz(
             & ((xyz[:, 0] != 0.0) | (xyz[:, 1] != 0.0) | (xyz[:, 2] != 0.0))
         )
         valid = xyz[mask]
-        if valid.shape[0] > max_points:
-            valid = valid[:max_points]
+        if max_points > 0 and valid.shape[0] > max_points:
+            idx = np.linspace(0, valid.shape[0] - 1, max_points, dtype=np.intp)
+            valid = valid[idx]
+        if transform_T is not None and valid.shape[0] > 0:
+            t_mat = np.asarray(transform_T, dtype=np.float32)
+            valid = np.ascontiguousarray(valid @ t_mat, dtype="<f4")
+        else:
+            valid = np.ascontiguousarray(valid, dtype="<f4")
         return 12, int(valid.shape[0]), valid.tobytes()
     except Exception:
         # Drop malformed frame rather than emitting a non-12B layout that violates sensor/pointcloud.
@@ -1680,14 +1711,23 @@ class LidarPlugin:
         self._namespace = namespace
         self._ros2 = ros2
         self._input_topics = list(self._cfg.get("input_topics") or ["/lidar_points", "/livox/lidar"])
-        self._interval = 1.0 / max(1.0, min(20.0, float(self._cfg.get("hz", 10.0))))
+        self._hz = max(1.0, min(20.0, float(self._cfg.get("hz", 10.0))))
+        # Livox Mid-360s emits at ~10 Hz (observed 89-101 ms inter-frame jitter on omni-87);
+        # apply a 0.85x jitter margin so slightly early frames (~90-99.9 ms) are never
+        # dropped while still capping frame rate when hz is configured below sensor rate.
+        self._min_interval = (0.85 / self._hz) if self._hz < 20.0 else 0.0
+        self._max_points = max(256, min(40000, int(self._cfg.get("max_points", 3000))))
+        self._normalize_orientation = bool(self._cfg.get("normalize_orientation", True))
+        self._transform_T = _OMNI_LIDAR_TO_RENDERER_WIRE_T if self._normalize_orientation else None
         self._cloud_topic = f"/{namespace}/lidar/cloud"
 
         self._sub_node = None
         self._pub_node = None
         self._pub = None
         self._subs: list[Any] = []
-        self._queue: queue.Queue = queue.Queue(maxsize=2)
+        # Single-slot latest-only latch (0-1 frame max backlog; newer cloud overwrites unread one)
+        self._slot_cond = threading.Condition()
+        self._pending_item: tuple | None = None
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
 
@@ -1706,8 +1746,10 @@ class LidarPlugin:
             "type": "sensor",
             "multiInstance": False,
             "description": (
-                "Livox Mid-360s 3D point cloud at 10Hz "
-                "(compact binary [uint32 point_step=12][uint32 total_points][float32 x,y,z x N]) "
+                f"Livox Mid-360s 3D point cloud at up to {self._hz:g}Hz "
+                "(upright/level base-aligned for sensor/pointcloud renderer, "
+                f"uniformly capped at {self._max_points} pts, compact "
+                "[uint32 point_step=12][uint32 total_points][float32 x,y,z x N]) "
                 f"on {self._cloud_topic}"
             ),
             "inputSchema": {"type": "object", "properties": {}},
@@ -1722,9 +1764,10 @@ class LidarPlugin:
         from sensor_msgs.msg import PointCloud2
         from std_msgs.msg import UInt8MultiArray
 
+        # depth=1 BEST_EFFORT on both sides prevents stale DDS backlog (matches unitree/as2w/lidar.py)
         self._pub_node = Node("omni_lidar_pub", context=self._ros2.ctx_core)
         self._ros2.executor_core.add_node(self._pub_node)
-        self._pub = self._pub_node.create_publisher(UInt8MultiArray, self._cloud_topic, _qos_best_effort(5))
+        self._pub = self._pub_node.create_publisher(UInt8MultiArray, self._cloud_topic, _qos_best_effort(1))
 
         self._sub_node = Node("omni_lidar_sub", context=self._ros2.ctx_robot)
         self._ros2.executor_robot.add_node(self._sub_node)
@@ -1734,7 +1777,7 @@ class LidarPlugin:
                     PointCloud2,
                     topic,
                     lambda msg, t=topic: self._on_cloud(msg, t),
-                    _qos_best_effort(5),
+                    _qos_best_effort(1),
                 )
             )
         self._stop_event.clear()
@@ -1744,10 +1787,9 @@ class LidarPlugin:
     def stop(self) -> None:
         self._active = False
         self._stop_event.set()
-        try:
-            self._queue.put_nowait(None)
-        except queue.Full:
-            pass
+        with self._slot_cond:
+            self._pending_item = None
+            self._slot_cond.notify_all()
         if self._worker is not None:
             self._worker.join(timeout=2.0)
             self._worker = None
@@ -1775,7 +1817,7 @@ class LidarPlugin:
         self._active_source = source_topic
         if not self._active:
             return
-        if now - self._last_pub_mono < self._interval:
+        if self._min_interval > 0.0 and (now - self._last_pub_mono) < self._min_interval:
             return
         self._last_pub_mono = now
         point_step = int(msg.point_step)
@@ -1809,45 +1851,44 @@ class LidarPlugin:
         if self._last_layout_warn is not None:
             print(f"[lidar] PointCloud2 layout recovered on {source_topic}", flush=True)
             self._last_layout_warn = None
-        raw = bytes(msg.data)
+        # Pass rclpy's array('B') / bytes buffer directly to avoid a 520 KB copy on the DDS callback thread.
+        data = msg.data
+        raw = data if isinstance(data, (bytes, bytearray, memoryview, _array.array)) else bytes(data)
         item = (point_step, total_points, raw, fields_spec, is_bigendian)
-        try:
-            self._queue.put_nowait(item)
-        except queue.Full:
-            # Drop stale frame in favor of latest point cloud
-            try:
-                self._queue.get_nowait()
+        with self._slot_cond:
+            if self._pending_item is not None:
                 self._drop_count += 1
-            except queue.Empty:
-                pass
-            try:
-                self._queue.put_nowait(item)
-            except queue.Full:
-                self._drop_count += 1
+            self._pending_item = item
+            self._slot_cond.notify()
 
     def _worker_loop(self) -> None:
         from std_msgs.msg import UInt8MultiArray
         last_err: str | None = None
         while not self._stop_event.is_set():
-            try:
-                item = self._queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            if item is None:
-                break
-            if not self._active:
+            with self._slot_cond:
+                while self._pending_item is None and not self._stop_event.is_set():
+                    self._slot_cond.wait(timeout=0.5)
+                if self._stop_event.is_set():
+                    break
+                item = self._pending_item
+                self._pending_item = None
+            if item is None or not self._active:
                 continue
             try:
                 point_step, total_points, raw, fields_spec, is_bigendian = item
                 out_step, out_points, payload = _pack_pointcloud_xyz(
-                    point_step, total_points, raw, fields=fields_spec, is_bigendian=is_bigendian
+                    point_step,
+                    total_points,
+                    raw,
+                    max_points=self._max_points,
+                    fields=fields_spec,
+                    is_bigendian=is_bigendian,
+                    transform_T=self._transform_T,
                 )
-                header = struct.pack("<II", out_step, out_points)
-                buf = bytearray(8 + len(payload))
-                buf[:8] = header
-                buf[8:] = payload
+                arr = _array.array("B", struct.pack("<II", out_step, out_points))
+                arr.frombytes(payload)
                 ros_msg = UInt8MultiArray()
-                ros_msg.data = _array.array("B", buf)
+                ros_msg.data = arr
                 pub = self._pub
                 if pub is not None:
                     pub.publish(ros_msg)
@@ -1868,11 +1909,8 @@ class LidarPlugin:
             return {"state": "running"}
         if action == "stop":
             self._active = False
-            while True:
-                try:
-                    self._queue.get_nowait()
-                except queue.Empty:
-                    break
+            with self._slot_cond:
+                self._pending_item = None
             return {"state": "idle"}
         if action == "info":
             now = time.monotonic()
@@ -1882,6 +1920,9 @@ class LidarPlugin:
                 "topic_out": [{"topic": self._cloud_topic, "format": "sensor/pointcloud"}],
                 "input_topics": self._input_topics,
                 "active_source": self._active_source,
+                "hz": self._hz,
+                "max_points": self._max_points,
+                "normalize_orientation": self._normalize_orientation,
                 "received": self._rx_count,
                 "published": self._pub_count,
                 "dropped": self._drop_count,
