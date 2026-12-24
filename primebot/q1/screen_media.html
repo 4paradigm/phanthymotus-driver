@@ -36,7 +36,7 @@
       <button id="draw-tab" aria-pressed="true">手绘画板</button>
       <button id="image-tab" aria-pressed="false">本地图片</button>
     </div>
-    <span class="muted">Q1 &nbsp;·&nbsp; 800 × 480 &nbsp;·&nbsp; <span id="video-label"></span></span>
+    <span class="muted">Q1 &nbsp;·&nbsp; 800 × 480 &nbsp;·&nbsp; <span id="video-label">MP4</span></span>
   </header>
   <div id="draw-tools" class="tools">
     <label>工具 <select id="mode"><option value="polyline">自由笔</option><option value="line">直线</option><option value="rectangle">矩形</option><option value="circle">圆形</option><option value="arrow">箭头</option></select></label>
@@ -56,8 +56,8 @@
   </div>
   <div class="actions">
     <button id="send" disabled>显示到 Q1</button>
-    <label id="timing" hidden>显示 <input id="duration" type="number" min="1" max="10" step="1" value="5" required> 秒</label>
-    <label id="animation" hidden><input id="animate" type="checkbox">逐笔绘制</label>
+    <label id="timing">显示 <input id="duration" type="number" min="1" max="10" step="1" value="5" required> 秒</label>
+    <label id="animation"><input id="animate" type="checkbox">逐笔绘制</label>
     <button id="reset" disabled>恢复平静表情</button>
     <button id="info" disabled>查询请求</button>
   </div>
@@ -66,9 +66,6 @@
 <script>
   const $ = id => document.getElementById(id);
   const board = $('board'), ctx = board.getContext('2d');
-  const video = '__Q1_SCREEN_MODE__' === 'mp4';
-  $('video-label').textContent = video ? 'MP4 兼容模式' : '原生图片模式';
-  $('timing').hidden = $('animation').hidden = !video;
   let imageMode = false, imageData = '';
   const shapes = [];
   let draft = null, port = null, serial = 0, busy = false;
@@ -181,7 +178,7 @@
     $('draw-tab').setAttribute('aria-pressed', String(!enabled));
     $('image-tools').hidden = $('preview').hidden = !enabled;
     $('draw-tools').hidden = board.hidden = enabled;
-    $('animation').hidden = !video || enabled;
+    $('animation').hidden = enabled;
     $('send').textContent = enabled ? '发送图片到 Q1' : '显示到 Q1';
     updateButtons();
   }
@@ -333,23 +330,18 @@
   }
 
   $('send').onclick = () => {
-    if (pointer !== null) return;
-    const timing = {};
-    if (video) {
-      if (!$('duration').reportValidity()) return;
-      timing.duration_sec = $('duration').valueAsNumber;
-    }
+    if (pointer !== null || !$('duration').reportValidity()) return;
+    const duration_sec = $('duration').valueAsNumber;
     if (imageMode) {
-      if (imageData) run('show_drawing',{image_base64:imageData, background:'#000000', ...timing});
+      if (imageData) run('show_drawing',{image_base64:imageData, background:'#000000', duration_sec});
       return;
     }
-    if (video) timing.animate = $('animate').checked;
     const drawing = JSON.stringify(shapes);
     // Leave room for JSON escaping and arguments within Core's 40000-character workbench limit.
     if (new TextEncoder().encode(drawing).length > 33000 || JSON.stringify(drawing).length > 39000) {
       $('status').textContent = '画板内容过多，请撤销一些笔画。'; return;
     }
-    run('draw',{drawing,background:$('background').value,...timing});
+    run('draw',{drawing, background:$('background').value, duration_sec, animate:$('animate').checked});
   };
   $('reset').onclick = () => run('reset');
   $('info').onclick = () => run('info');

@@ -14,7 +14,7 @@ CHECK = """
 <script>
 (async () => {
   function check(ok, detail) { if (!ok) throw Error(detail); }
-  const expected = EXPECT_MP4, trace = [], channel = new MessageChannel();
+  const trace = [], channel = new MessageChannel();
   const pendingReply = {state:'pending', submission_id:'screen-22'};
   const accepted = {...pendingReply, state:'accepted', accepted:true, request_id:88, response_code:0};
   // An empty reply queue acknowledges the initial info call. A null reply models a lost response.
@@ -67,14 +67,14 @@ CHECK = """
   }
   await finish();
   check(trace[0].action==='info', 'connection');
-  check($('video-label').textContent === (expected ? 'MP4 兼容模式' : '原生图片模式'), 'mode label');
-  check($('timing').hidden===!expected && $('animation').hidden===!expected, 'mode controls');
+  check($('video-label').textContent === 'MP4', 'mode label');
+  check(!$('timing').hidden && !$('animation').hidden, 'drawing controls');
   $('duration').value = 7;
   $('animate').checked = true;
   shapes.push({type:'line',points:[[2,2],[90,90]],color:'#aaaaaa',width:8});
   const draft = JSON.stringify(shapes);
   $('image-tab').click();
-  check($('animation').hidden && $('send').disabled, 'empty image selection');
+  check(!$('timing').hidden && $('animation').hidden && $('send').disabled, 'empty image selection');
   await select(sample(40,30));
   check($('picture').src.startsWith('data:image/png;base64,'), 'small PNG preview');
   await select(sample(800,480,true));
@@ -84,25 +84,24 @@ CHECK = """
   check(receipt.includes('#88') && receipt.includes('code=0') && receipt.includes('请目视确认'), 'receipt');
   const image = trace[0];
   check(image._screen_poll===true && image.image_base64===$('picture').src.split(',')[1], 'preview');
-  check(image.duration_sec===(expected?7:undefined) && !('animate' in image), 'image args');
+  check(image.duration_sec===7 && !('animate' in image), 'image args');
   for (const bad of ['not an image',new Uint8Array(2097153),sample(2001,2000)]) {
     await select(bad);
     check($('send').disabled && $('picture').hidden, 'invalid image retained');
   }
   $('draw-tab').click();
-  if (expected) {
-    for (const seconds of [0,1.5,11]) {
-      $('duration').value = seconds;
-      $('send').click();
-      check(!$('info').disabled && trace.length===3, 'invalid duration sent');
-    }
-    $('duration').value = 7;
+  check(!$('animation').hidden, 'animation control restored');
+  for (const seconds of [0,1.5,11]) {
+    $('duration').value = seconds;
+    $('send').click();
+    check(!$('info').disabled && trace.length===3, 'invalid duration sent');
   }
+  $('duration').value = 7;
   const failure = await poll('draw', {...pendingReply,state:'rejected',message:'Fixture rejected',response_code:5});
   check(failure.includes('Fixture rejected') && failure.includes('code=5'), 'terminal error');
   const draw = trace[0];
   check(draw._screen_poll===true && draw.drawing===draft, 'drawing changed');
-  check(draw.duration_sec===(expected?7:undefined) && draw.animate===(expected?true:undefined), 'draw args');
+  check(draw.duration_sec===7 && draw.animate===true, 'draw args');
   const mismatch = await finish('send', pendingReply, {...accepted, submission_id:'other'});
   check(mismatch.includes('编号不匹配'), 'unrelated receipt');
   check((await finish('info', {state:'error', message:'已过期'})).includes('已过期'), 'expired receipt');
@@ -131,18 +130,15 @@ CHECK = """
 @unittest.skipUnless(CHROME, "set CHROME_BINARY for an offline browser test")
 class ScreenWorkbenchTest(unittest.TestCase):
     def test_workbench(self):
-        for mode in ("image", "mp4"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
-                page = PAGE.read_text(encoding="utf-8").replace("__Q1_SCREEN_MODE__", mode)
-                checks = CHECK.replace("EXPECT_MP4", str(mode == "mp4").lower())
-                fixture = Path(tmp) / "host.html"
-                fixture.write_text(POLICY + page + checks, encoding="utf-8")
-                run = subprocess.run([CHROME, "--headless", "--disable-background-networking",
-                                      "--no-first-run", "--no-default-browser-check",
-                                      f"--user-data-dir={tmp}/profile", "--virtual-time-budget=180000",
-                                      "--dump-dom", fixture.as_uri()],
-                                     capture_output=True, timeout=30, check=True)
-                self.assertIn(b"<title>PASS</title>", run.stdout[:500])
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp) / "host.html"
+            fixture.write_text(POLICY + PAGE.read_text(encoding="utf-8") + CHECK, encoding="utf-8")
+            run = subprocess.run([CHROME, "--headless", "--disable-background-networking",
+                                  "--no-first-run", "--no-default-browser-check",
+                                  f"--user-data-dir={tmp}/profile", "--virtual-time-budget=180000",
+                                  "--dump-dom", fixture.as_uri()],
+                                 capture_output=True, timeout=30, check=True)
+            self.assertIn(b"<title>PASS</title>", run.stdout[:500])
 
 
 if __name__ == "__main__":

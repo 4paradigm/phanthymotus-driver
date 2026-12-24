@@ -12,10 +12,7 @@ services:
       CONFIG_PATH: /cfg/jetson.yaml
       AGENT_CORE_URL: ${AGENT_CORE_URL:-https://127.0.0.1:15678}
       Q1_ROBOT_IP: ${Q1_ROBOT_IP:-10.1.1.100}
-      # The generated-PNG listener uses the host network, default port 15849.
       # Empty optional overrides fall back to the mounted card configuration.
-      Q1_SCREEN_IMAGE_HOST: "${Q1_SCREEN_IMAGE_HOST:-}"
-      Q1_SCREEN_IMAGE_PORT: "${Q1_SCREEN_IMAGE_PORT:-}"
       Q1_SCREEN_MODE: "${Q1_SCREEN_MODE:-}"
       Q1_SCREEN_SFTP_USER: "${Q1_SCREEN_SFTP_USER:-}"
       Q1_SCREEN_SFTP_DIR: "${Q1_SCREEN_SFTP_DIR:-}"

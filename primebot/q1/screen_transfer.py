@@ -112,7 +112,7 @@ class ScreenTransfer:
         name = path.removeprefix(PLAYER_DIR + "/")
         if name == path or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,119}\.(?:jpe?g|png|webp|bmp)",
                                              name, re.IGNORECASE | re.ASCII):
-            raise ValueError(f"兼容模式仅接受 {PLAYER_DIR}/ 下的英文、数字、点、横线及下划线图片文件名")
+            raise ValueError(f"本体图片仅接受 {PLAYER_DIR}/ 下的英文、数字、点、横线及下划线图片文件名")
         sizes = [size for filename, size in self._regular_files(deadline) if filename == name]
         if len(sizes) != 1 or not 0 < sizes[0] <= limit:
             raise ValueError("须为媒体目录下不超过 2 MiB 的普通图片文件")

@@ -49,9 +49,10 @@ class DeployContract(unittest.TestCase):
             with self.subTest(fragment=fragment):
                 doc = yaml.safe_load((HERE / "deploy" / fragment).read_text())
                 service = doc.get("services", doc)["primebot-q1"]
-                for key in ("IMAGE_HOST", "IMAGE_PORT", "MODE", "SFTP_USER", "SFTP_DIR", "IMAGE_ORIGINS", "EFFECTS"):
+                for key in ("MODE", "SFTP_USER", "SFTP_DIR", "IMAGE_ORIGINS", "EFFECTS"):
                     name = "Q1_SCREEN_" + key
                     self.assertEqual(service["environment"][name], "${" + name + ":-}")
+                self.assertTrue({"Q1_SCREEN_IMAGE_HOST", "Q1_SCREEN_IMAGE_PORT"}.isdisjoint(service["environment"]))
                 mounts = [m for m in service["volumes"] if "/run/q1-screen" in m]
                 self.assertEqual(mounts, ["${Q1_SCREEN_AUTH_DIR:-/etc/phanthy-motus/q1-screen}:/run/q1-screen:ro"])
                 self.assertNotIn("Q1_SCREEN_AUTH_DIR", service["environment"])

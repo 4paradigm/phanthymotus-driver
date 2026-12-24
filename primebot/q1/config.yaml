@@ -21,8 +21,6 @@ camera_rgb:
   max_width: 640
   autostart: true
 screen_media:
-  # The image server defaults to the SDK's wired IPv4 and port 15849.
-  # Deployment overrides: Q1_SCREEN_IMAGE_HOST and Q1_SCREEN_IMAGE_PORT.
   # Effects are off by default. Configure individual events or use
   # Q1_SCREEN_EFFECTS=builtin, then start screen_media on the canvas.
   # For a finite clip with known length, set duration_s to seconds per play.

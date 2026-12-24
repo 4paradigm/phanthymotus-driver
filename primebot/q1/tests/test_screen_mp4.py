@@ -260,7 +260,7 @@ class ScreenTransferTests(Mp4Fixture):
             self.assertIn("duration_sec", actions[name]["params"])
         self.assertIn("animate", actions["draw"]["params"])
         self.assertIn(transfer.PLAYER_DIR, schema["properties"]["path"]["description"])
-        self.assertIn("'mp4' === 'mp4'", self.send("ui", {})["html"])
+        self.assertIn('id="video-label">MP4', self.send("ui", {})["html"])
 
     @patch("screen_media.encode_mp4", return_value=CLIP)
     @patch("subprocess.run")
@@ -350,7 +350,8 @@ class CardTests(Mp4Fixture):
         self.encode = self.use(patch.object(media, "encode_mp4", return_value=CLIP))
         self.upload = self.service.publish = Mock(return_value="/tmp/a.mp4")
 
-    def test_inputs_share_one_playback_path_without_http(self):
+    @patch("socket.socket.bind")
+    def test_inputs_share_one_playback_path_without_http(self, bind):
         for args in (dict(DRAW, duration_sec=0), dict(DRAW, duration_sec=True), dict(DRAW, animate="yes")):
             self.assertFalse(self.send("draw", args)["request_sent"])
         self.encode.assert_not_called()
@@ -374,7 +375,7 @@ class CardTests(Mp4Fixture):
                 self.assertTrue(encoded.args[0].startswith(b"\x89PNG"))
         self.assertEqual(self.upload.call_count, 4)
         read.assert_called_once()
-        self.assertIsNone(self.card.images.server)
+        bind.assert_not_called()
 
     @contextmanager
     def blocked(self, target, *, join=True, result=CLIP):
@@ -398,6 +399,15 @@ class CardTests(Mp4Fixture):
         reply = self.bundle.dispatch("screen_media", {"action": "draw", "drawing": "[]", **args})
         self.assertEqual(reply["state"], "pending")
         return reply
+
+    @patch("common.snapshot_archive.acp_notify")
+    def test_missing_response_sent_does_not_retain_finished_work(self, notify):
+        with self.blocked("screen_media.encode_mp4"):
+            reply = self.send("draw", DRAW)
+        result = self.send("info", {"action_id": reply["action_id"]})
+        self.assertTrue(result["accepted"])
+        self.assertFalse(self.card._inflight)
+        notify.assert_not_called()
 
     @patch("common.snapshot_archive.acp_notify")
     def test_acp_default_without_runtime_metadata(self, notify):

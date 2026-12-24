@@ -29,7 +29,11 @@ Q1_MODEL_DIR=/Jetson实际路径/official-q1-model
 
 默认端口 15748、命名空间 primebot_q1，机器人域 0、Core 域 42，按现场情况调整 config.jetson.yaml。可覆盖 Q1_JOINT_TOPIC、Q1_IMU_TOPIC、Q1_EXPRESSION_SERVICE，消息类型须保持兼容。
 
-screen_media 的临时 PNG 服务默认使用 SDK 直连 Q1 的本机 IPv4 和端口 15849。可在 config.jetson.yaml 的 screen_media 段设置 image_host、image_port、font_path。Jetson 与 Q1 必须可以通过直连接口互访该端口，本机 MP4 路径必须对 Q1 固件可见。详见 [Q1 screen media](README.md#q1-screen-media)。
+`screen_media` 在 Jetson 上用 Pillow 渲染图片、文字和图元，用 FFmpeg 编成短 MP4，经 SFTP 上传到 Q1 本体后调用 `PlayEmotion(type="file")`。播放本体已有的 MP4 只需提供固件可读的绝对路径，无需上传。详见 [Q1 screen media](README.md#q1-screen-media)。
+
+`show_image` 可读取本体 `/home/user/motus_screen/` 下的普通图片文件，不接受子目录或符号链接。网络图片默认禁用，可在 `.env` 的 `Q1_SCREEN_IMAGE_ORIGINS` 中用逗号分隔允许的 HTTP(S) 来源。电脑上的图片可在工作台选择，或用 `show_drawing` 提交 Base64 数据。
+
+可用 `screen_media.font_path` 指定字体。绘图中的文字越界会导致整次绘图被拒绝，请调整位置、字号或字数。
 
 ### 对话状态联动
 
@@ -67,11 +71,13 @@ screen_media:
 
 ### 启动服务
 
-可通过 `Q1_SCREEN_IMAGE_HOST` 和 `Q1_SCREEN_IMAGE_PORT` 覆盖图片服务地址与端口。
+新部署无需设置模式。升级时请检查 `Q1_SCREEN_MODE` 和 `screen_media.mode`，可省略或设为 `mp4`。非空环境变量优先于 YAML。请移除 `image` 等不支持的旧值，否则驱动会拒绝生成视频。
 
-默认图片模式和 MP4 兼容模式使用相同的启动命令。使用 MP4 兼容模式时，在项目 `.env` 中保存 `Q1_SCREEN_MODE=mp4`，将 `id_ed25519` 和已核对的 `known_hosts` 放在 Jetson 专用目录 `/etc/phanthy-motus/q1-screen`。可用 `Q1_SCREEN_AUTH_DIR` 指定其他绝对路径，目录应位于 AgentCore 共享工作目录 `/opt/phanthy-motus` 之外。
+将获授权的 `id_ed25519` 和已核对的 `known_hosts` 放在 Jetson 专用目录 `/etc/phanthy-motus/q1-screen`。可用 `Q1_SCREEN_AUTH_DIR` 指定其他绝对路径，目录应位于 AgentCore 共享工作目录 `/opt/phanthy-motus` 之外。
 
-独立部署和 Dashboard 重新部署都会将该目录只读挂载到 `/run/q1-screen`。目录不存在时 Compose 会创建空目录，驱动仍可启动。MP4 模式启动时会检查本体 IP、SFTP 账号与目录格式，以及两个凭证文件是否存在。用不带 `action_id` 的 `info` 可以重新检查，`sftp_config_error` 为空仅表示本地配置检查通过。缺少凭证时，需要 SFTP 传输的操作会返回 `request_sent=false`。详见 [MP4 兼容模式](README.md#mp4-compatibility-mode)。
+在项目 `.env` 中配置 `Q1_SCREEN_SFTP_USER`（默认 `motus_screen`）和 `Q1_SCREEN_SFTP_DIR`（默认 `/home/user/motus_screen`）。SFTP 目录须已存在并对应本体播放器的 `/home/user/motus_screen`。
+
+独立部署和 Dashboard 重新部署都会将 Jetson 凭证目录只读挂载到 `/run/q1-screen`。目录不存在时 Compose 会创建空目录，驱动仍可启动。启动时会检查本体 IP、SFTP 账号与目录格式，以及两个凭证文件是否存在。执行不带编号的 `info` 可查看 `mode_config_error` 和 `sftp_config_error`。两者为空仅表示本地配置检查通过。缺少凭证时，需要 SFTP 传输的操作会返回 `request_sent=false`。详见 [MP4 传输配置](README.md#mp4-delivery)。
 
 ```bash
 docker compose --env-file .env -f compose.jetson.yaml config
@@ -86,12 +92,7 @@ SDK profile 由 `Q1_ROBOT_IP` 自动生成，并验证路由走直连有线接�
 
 `screen_media` 和 `expression` 共用一个进程、一个 DDS 节点和一个 PlayEmotion 客户端。驱动启动时预热连接，只有画布启用了配置好钩子的 `screen_media` 才会自动切换表情。请在真机上检查图片、视频、动态文字、绘图和两张卡的切换与恢复。
 
-| 本体 PlayEmotion 能力 | 工作台模式 | 验收重点 |
-| --- | --- | --- |
-| 现场 v1.0.0.4 仅列出 emotion 和 file | MP4 兼容模式 | 核对专用身份挂载、临时文件传输、逐笔显示和清理。原生 image 请求在此设备上被拒绝。 |
-| 本体已支持 image | 原生图片模式 | 核对本体可以获取生成的 PNG 并正确显示。 |
-
-按本体接口和实际显示结果确认能力。仅更新驱动容器内的 SDK 不会升级本体固件。
+现场 Q1 探索版 v1.0.0.4 的 `PlayEmotion.srv` 仅列出 `emotion` 和 `file`。验收时请核对凭证挂载、临时 MP4 文件传输、逐笔显示和过期清理。仅更新驱动容器内的 SDK 不会升级本体固件。
 
 先确认未启动 `screen_media` 时事件不会改变屏幕。启动该卡后，分别测试 Core 的唤醒、聆听、思考、说话、空闲事件和原生语音的连续播报、打断与恢复。同一事件在 0.5 秒内应去重，聆听不能打断思考、说话或报错。语音结束后有 0.3 秒等待期，新一句播报可取消上一次恢复。
 

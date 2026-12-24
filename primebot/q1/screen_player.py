@@ -6,7 +6,6 @@ import threading
 import time
 from contextlib import closing
 from pathlib import PurePosixPath
-from urllib.parse import urlsplit
 
 if __package__:
     from . import expression
@@ -26,24 +25,13 @@ def loop_count(value):
 
 
 def playback_spec(action, args):
-    if action in ("show_image", "play_video"):
+    if action == "play_video":
         path = args.get("path")
-        if not isinstance(path, str) or not path or len(path) > 4096 or any(ord(c) < 32 for c in path):
-            raise ValueError("请输入有效的媒体路径或图片 URL")
-        url = urlsplit(path)
-        image = action == "show_image"
-        if image and url.scheme in ("http", "https") and url.hostname and url.username is None:
-            if any(c.isspace() for c in path) or (url.port is not None and url.port == 0):
-                raise ValueError("请输入有效 HTTP(S) 图片 URL")
-        elif not url.scheme and PurePosixPath(path).is_absolute():
-            extensions = {".jpg", ".png", ".webp", ".bmp"} if image else {".mp4"}
-            if PurePosixPath(path).suffix.lower() not in extensions:
-                raise ValueError("图片支持 JPG/PNG/WEBP/BMP，视频支持 MP4")
-        else:
-            raise ValueError("请使用 Q1 本机绝对路径，图片也支持 HTTP(S) URL")
-        loops = 1 if image else loop_count(args.get("loop_count", 1))
-        return {"type": "image" if image else "file", "emotion_ids": [], "file_paths": [path],
-                "priority": 0, "loop_count": loops}
+        if (not isinstance(path, str) or len(path) > 4096 or any(ord(c) < 32 for c in path)
+                or not path.startswith("/") or path.startswith("//") or PurePosixPath(path).suffix.lower() != ".mp4"):
+            raise ValueError("请使用 Q1 本机 MP4 视频绝对路径")
+        return {"type": "file", "emotion_ids": [], "file_paths": [path],
+                "priority": 0, "loop_count": loop_count(args.get("loop_count", 1))}
     if action == "play_effect":
         spec = expression.playback_spec("play", args)
         spec["loop_count"] = loop_count(args.get("loop_count", 0))
@@ -130,9 +118,6 @@ def interpret_response(code, status, message, spec, *, reason=None):
               "response_code": code, "response_status": status,
               "response_reason": reason,
               "message": message or ("服务已接受播放请求；未确认屏幕播放完成" if accepted else "屏幕请求被拒绝")}
-    if not accepted and spec["type"] == "image":
-        result["message"] += ("\n若固件不支持原生图片，可设置 Q1_SCREEN_MODE=mp4，"
-                              "并配置 Q1_ROBOT_IP 和 SFTP 上传权限。")
     result.update(media_type=spec["type"], loop_count=spec["loop_count"])
     return result
 
@@ -413,7 +398,7 @@ class ScreenPlayer:
                     for field in ("service", "native_speech_error"):
                         if field in live:
                             result[field] = live[field]
-            elif prepare is not None and action == "play_video":
+            elif prepare is not None:
                 # Bound the vendor reply separately from the 10 s MP4 preparation budget.
                 result = self._request(action, args, reply_timeout=CALL_TIMEOUT + 2)
             else:

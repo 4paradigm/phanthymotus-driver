@@ -168,10 +168,10 @@ class ScreenStatesTest(speech.ScreenCase):
         self.assert_playbacks(f, ("confused", 0), ("confused", 0), ("calm", 1), ("speaking", 0))
 
     def test_manual_or_stop_invalidates_error_timer(self):
-        for action, expected in (("show_image", "manual"), ("stop", None)):
+        for action, expected in (("play_video", "manual"), ("stop", None)):
             f = self.fixture()
             f.hook("on_error")
-            f.action(action, path="/opt/guide.png")
+            f.action(action, path="/opt/guide.mp4")
             f.run_timers(3)
             self.assertEqual(f.info()["showing"], expected)
             self.assertEqual(len(f.playbacks), 2)

@@ -1,10 +1,8 @@
-"""Render Q1 screen media for native image playback or a short local video."""
+"""Render Q1 screen content as short MP4 clips for PlayEmotion(file)."""
 import base64
-from collections import OrderedDict, deque
+from collections import deque
 from concurrent.futures import Future, TimeoutError as FutureTimeout
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
-from ipaddress import IPv4Address
 import json
 import math
 import os
@@ -163,8 +161,13 @@ def paint_shapes(image, shapes, font_path):
                 draw.ellipse((x - radius, y - radius, x + radius, y + radius),
                              fill=fill, outline=ink, width=width)
         elif kind == "text":
-            draw.text(point(shape.get("position")), text_value(shape.get("text")),
-                      font=font(shape.get("font_size", 32), font_path), fill=ink)
+            position = point(shape.get("position"))
+            text = text_value(shape.get("text"))
+            face = font(shape.get("font_size", 32), font_path)
+            left, top, right, bottom = draw.multiline_textbbox(position, text, font=face)
+            if left < 0 or top < 0 or right > WIDTH or bottom > HEIGHT:
+                raise ValueError("文字超出屏幕，请移动图元、缩小字号或减少字数")
+            draw.multiline_text(position, text, font=face, fill=ink)
         else:
             raise ValueError("图元类型须为 line、polyline、arrow、rectangle、circle 或 text")
 
@@ -244,131 +247,6 @@ def render_image_bytes(data, args):
     return png(background)
 
 
-def _wired_endpoint(robot):
-    # The SDK network module uses Linux-only interfaces. Keep it lazy so
-    # local drawing tools can still import the renderer on other platforms.
-    if __package__:
-        from .sdk_network import wired_endpoint
-    else:
-        from sdk_network import wired_endpoint
-    return wired_endpoint(robot)
-
-
-class TemporaryImages:
-    """Serve only generated PNGs, under unguessable URLs, with bounded memory."""
-
-    def __init__(self, config):
-        self.host = config.get("image_host")
-        self.port = config.get("image_port", 15849)
-        self.images = OrderedDict()
-        self.lock = threading.Lock()
-        self.server = None
-        self.thread = None
-        self.closed = False
-
-    def publish(self, data):
-        with self.lock:
-            if self.closed:
-                raise RuntimeError("临时图片服务已关闭")
-            if self.server is None:
-                self._start()
-            key = f"/{uuid.uuid4().hex}.png"
-            self.images[key] = data
-            while len(self.images) > 16:
-                self.images.popitem(last=False)
-            return f"http://{self.server.server_address[0]}:{self.server.server_port}{key}"
-
-    def _start(self):
-        port_env = os.environ.get("Q1_SCREEN_IMAGE_PORT")
-        if port_env:
-            if not port_env.isascii() or not port_env.isdecimal():
-                raise ValueError("Q1_SCREEN_IMAGE_PORT 必须是 0 至 65535 的整数")
-            port = integer(int(port_env), 0, 65535, "Q1_SCREEN_IMAGE_PORT")
-        else:
-            port = integer(self.port, 0, 65535, "image_port")
-        host_env = os.environ.get("Q1_SCREEN_IMAGE_HOST")
-        host = host_env or self.host
-        host_label = "Q1_SCREEN_IMAGE_HOST" if host_env else "image_host"
-        auto_host = host is None or host == ""
-        robot = os.environ.get("Q1_ROBOT_IP")
-        endpoint = None
-        if auto_host:
-            if not robot:
-                raise RuntimeError("请配置 Q1_ROBOT_IP、Q1_SCREEN_IMAGE_HOST 或 screen_media.image_host 以发布临时图片")
-            try:
-                endpoint = _wired_endpoint(robot)
-            except (OSError, ValueError, RuntimeError) as exc:
-                raise RuntimeError("无法自动确定图片地址，请配置 Q1_SCREEN_IMAGE_HOST 或 screen_media.image_host 为 Q1 可访问的本机 IPv4 地址") from exc
-            host = endpoint[1] if endpoint else robot
-        if not isinstance(host, str):
-            raise ValueError(f"{host_label} 须为 Q1 可访问的本机 IPv4 地址")
-        try:
-            address = IPv4Address(host)
-        except ValueError as exc:
-            raise ValueError(f"{host_label} 须为 Q1 可访问的本机 IPv4 地址") from exc
-        if address.is_unspecified:
-            raise ValueError(f"{host_label} 须为 Q1 可访问的本机 IPv4 地址")
-        if address.is_loopback and robot:
-            # A loopback URL only works for firmware on this host. The SDK
-            # reports an external endpoint when the driver runs beside the Q1.
-            if not auto_host:
-                try:
-                    endpoint = _wired_endpoint(robot)
-                except (OSError, ValueError, RuntimeError) as exc:
-                    raise RuntimeError(f"无法确认 Q1 是否与驱动同机，请将 {host_label} 设为 Q1 可访问的本机 IPv4 地址") from exc
-            if endpoint is not None:
-                raise ValueError(f"外接 Q1 无法访问回环地址，请使用 Q1 可访问的本机 IPv4 地址作为 {host_label}")
-        images = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def setup(self):
-                self.request.settimeout(5)
-                super().setup()
-
-            def do_GET(self):
-                self.send_image(True)
-
-            def do_HEAD(self):
-                self.send_image(False)
-
-            def send_image(self, body):
-                with images.lock:
-                    data = images.images.get(self.path)
-                if data is None:
-                    self.send_error(404)
-                    return
-                self.send_response(200)
-                self.send_header("Content-Type", "image/png")
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                if body:
-                    self.wfile.write(data)
-
-            def log_message(self, *_):
-                pass
-
-        server = ThreadingHTTPServer((str(address), port), Handler)
-        try:
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-        except Exception:
-            server.server_close()
-            raise
-        self.server, self.thread = server, thread
-
-    def stop(self):
-        with self.lock:
-            self.closed = True
-            self.images.clear()
-            server, thread = self.server, self.thread
-            self.server = self.thread = None
-        if server is not None:
-            server.shutdown()
-            server.server_close()
-            thread.join()
-
-
 class ScreenAction(str):
     """Only the first MCP reply carries this mark. Status queries use plain strings."""
 
@@ -392,12 +270,13 @@ class ScreenMediaCard:
     def __init__(self, screen, config):
         config = {} if config is None else config
         self.screen = screen
-        self.images = TemporaryImages(config)
         self.font_path = config.get("font_path", FONT_PATH)
-        mode = os.environ.get("Q1_SCREEN_MODE") or config.get("mode", "image")
-        self.mode = mode if mode in ("image", "mp4") else None
-        self.mode_error = None if self.mode else "Q1_SCREEN_MODE 或 screen_media.mode 须为 image 或 mp4（小写，无空格）"
-        self.transfer = ScreenTransfer() if self.mode == "mp4" else None
+        # Do not silently start uploading from a deployment configured for native images.
+        mode = os.environ.get("Q1_SCREEN_MODE") or config.get("mode", "")
+        self.mode = "mp4" if mode in ("", "mp4") else None
+        self.mode_error = None if self.mode else (
+            "仅支持 mp4，请移除旧的 Q1_SCREEN_MODE 或 screen_media.mode 配置并配置 SFTP")
+        self.transfer = ScreenTransfer()
         self._history = {}
         self._completed = deque()
         self._state = threading.Condition()
@@ -409,22 +288,18 @@ class ScreenMediaCard:
 
         actions = {
             "info": (["action_id", "submission_id"], "查询屏幕和联动状态，或按返回的编号查询一次提交"),
-            "show_image": (["path"], "显示 Q1 本机图片或允许来源的 HTTP(S) 图片"),
+            "show_image": (["path", "duration_sec"], "显示 Q1 本机图片或允许来源的 HTTP(S) 图片"),
             "play_video": (["path", "loop_count"], "播放 Q1 本机 MP4"),
-            "show_text": (["text", "font_size", "color", "background"], "渲染并显示文字"),
-            "draw": (["drawing", "background"], "渲染并显示 JSON 图元"),
-            "show_drawing": (["image_base64", "background"], "接收已绘制的 PNG/JPEG/WEBP/BMP 图片 Base64"),
+            "show_text": (["text", "font_size", "color", "background", "duration_sec"], "渲染并显示文字"),
+            "draw": (["drawing", "background", "duration_sec", "animate"], "渲染并显示 JSON 图元"),
+            "show_drawing": (["image_base64", "background", "duration_sec"], "接收已绘制的 PNG/JPEG/WEBP/BMP 图片 Base64"),
             "reset": ([], "请求恢复平静表情"),
             "ui": ([], "打开临时手绘工作台"),
             "start": ([], "画布启动时启用已配置的状态联动"),
             "stop": ([], "画布停止时关闭状态联动，保留手动显示内容"),
         }
-        if self.mode_error:
-            image_path = self.mode_error
-        else:
-            image_path = (f"MP4 模式仅支持 {PLAYER_DIR}/ 下的普通图片，不含子目录"
-                          if self.transfer else "原生图片模式支持任意目录下固件可读的 JPG、PNG、WEBP、BMP 绝对路径")
-            image_path += "，也可使用允许来源的 HTTP(S) 图片 URL"
+        image_path = self.mode_error or (
+            f"图片使用 {PLAYER_DIR}/ 下的普通文件（不含子目录），也可使用允许来源的 HTTP(S) 图片 URL")
         schema = action_schema(actions, {
             "action_id": {"type": "string", "description": "ACP 动作编号，与 submission_id 二选一"},
             "submission_id": {"type": "string", "description": "画板轮询编号，与 action_id 二选一"},
@@ -433,6 +308,9 @@ class ScreenMediaCard:
             "path": {"type": "string", "description": f"视频使用 Q1 本机任意目录下可读的 MP4 绝对路径。{image_path}。"},
             "loop_count": {"type": "integer", "minimum": 0, "maximum": 2147483647, "default": 1,
                            "description": "循环次数，0 为无限循环"},
+            "duration_sec": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5,
+                             "description": "生成的视频时长（秒），只播放一次"},
+            "animate": {"type": "boolean", "default": False, "description": "按绘制顺序逐笔播放图元"},
             "text": {"type": "string", "description": "1 至 500 字符的待显示文字，支持换行"},
             "font_size": {"type": "integer", "minimum": 8, "maximum": 160, "default": 48,
                           "description": "文字像素字号"},
@@ -442,7 +320,7 @@ class ScreenMediaCard:
                 'JSON 图元数组字符串，800×480 像素，左上角 [0,0]，最大 [799,479]。'
                 'line / arrow 使用 points:[[x1,y1],[x2,y2]]；polyline 使用 2 至 1000 个坐标；'
                 'rectangle 使用 start:[x1,y1],end:[x2,y2]；circle 使用 center:[x,y],radius:半径；'
-                'text 使用 position:[x,y],text:文字,font_size:字号。每项含 type，'
+                'text 使用 position:[x,y],text:文字,font_size:字号，文字须完整位于画布内。每项含 type，'
                 '可选 color（颜色名或 #RRGGBB）、width（1 至 40），矩形和圆还可选 fill。'
                 '例如 [{"type":"arrow","points":[[80,240],[650,240]],"color":"#ffcc00","width":8}]。'
                 '最多 200 个图元，[] 表示清空为背景色。')},
@@ -451,15 +329,6 @@ class ScreenMediaCard:
         # ACP finishes when PlayEmotion answers, never on an assumed playback timer.
         schema["x-completion"] = {"actions": list(PREPARED_ACTIONS), "timeout": SUBMISSION_SECONDS + ACP_GRACE,
                                   "grace": ACP_GRACE}
-        if self.transfer:
-            schema["properties"]["duration_sec"] = {
-                "type": "integer", "minimum": 1, "maximum": 10, "default": 5,
-                "description": "生成的视频时长（秒），只播放一次"}
-            schema["properties"]["animate"] = {
-                "type": "boolean", "default": False, "description": "按绘制顺序逐笔播放图元"}
-            for name in PREPARED_ACTIONS:
-                schema["x-action-params"][name]["params"].append("duration_sec")
-            schema["x-action-params"]["draw"]["params"].append("animate")
         # Core requires info and stop in the page's allowlist. Only the project
         # starts effects. Keep lifecycle calls out of the actuator's LLM tools
         # (x-action-params). The canvas also filters system actions from its menu.
@@ -472,7 +341,7 @@ class ScreenMediaCard:
                             ("draw", "drawing"), ("show_drawing", "image_base64")):
             schema["x-action-params"][action]["required"] = [key]
         schema["x-action-params"]["info"]["readOnly"] = True
-        description = "Q1 屏幕图片、视频、文字、绘图及恢复表情。回执仅确认请求受理。"
+        description = "Q1 屏幕显示和表情恢复。图片、文字和绘图经 SFTP 上传为短 MP4，也可播放本体视频。回执仅确认请求受理。"
         if self.screen.speech_effect is not None:
             # Core calls hooks on the raw MCP tool. Keep effect out of the
             # x-action-params menu and the workbench's callable actions.
@@ -497,12 +366,9 @@ class ScreenMediaCard:
 
     def start(self):
         # The shared player can still play expressions and robot-local videos.
-        if self.mode == "image":
-            print("[screen_media] mode=image，Q1 探索版 v1.0.0.4 实测拒绝原生图片请求，"
-                  "请设置 Q1_SCREEN_MODE=mp4 并配置 SFTP", flush=True)
-        elif self.mode == "mp4":
+        if self.mode:
             print("[screen_media] mode=mp4", flush=True)
-        error = self._sftp_config_error() if self.transfer else self.mode_error
+        error = self.mode_error or self._sftp_config_error()
         if error:
             print(f"[screen_media] {error}", flush=True)
         self.screen.start()
@@ -513,10 +379,8 @@ class ScreenMediaCard:
             if self._closing.is_set():
                 return
             self._closing.set()
-        if self.transfer:
-            self.transfer.stop()
+        self.transfer.stop()
         self.screen.stop()
-        self.images.stop()
         # Give outstanding submissions one shared grace period after device teardown.
         with self._state:
             if not self._state.wait_for(lambda: not self._inflight, timeout=SHUTDOWN_GRACE):
@@ -526,9 +390,9 @@ class ScreenMediaCard:
         if self._closing.is_set() or self.screen.closed.is_set():
             raise RuntimeError("屏幕驱动已关闭，未发送播放请求")
 
-    def _finished(self, future):
+    def _finished(self, work):
         with self._state:
-            self._inflight.discard(future)
+            self._inflight.discard(work)
             if not self._inflight:
                 self._state.notify_all()
 
@@ -537,15 +401,15 @@ class ScreenMediaCard:
         deadline = time.monotonic() + 10
         if self.mode_error:
             raise ValueError(self.mode_error)
-        seconds = integer(args.get("duration_sec", 5), 1, 10, "duration_sec") if self.transfer else None
+        seconds = integer(args.get("duration_sec", 5), 1, 10, "duration_sec")
         frames = None
         if action == "show_text":
             data = render_text(args, self.font_path)
         elif action == "draw":
-            animate = args.get("animate", False) if self.transfer else False
+            animate = args.get("animate", False)
             if not isinstance(animate, bool):
                 raise ValueError("animate 必须是布尔值")
-            if animate and self.transfer:
+            if animate:
                 frames = drawing_frames(args, self.font_path, seconds)
                 data = None
             else:
@@ -555,18 +419,13 @@ class ScreenMediaCard:
             if not isinstance(path, str) or not 1 <= len(path) <= 4096:
                 raise ValueError("请输入有效的图片路径")
             if path.startswith("/") and not path.startswith("//"):
-                if not self.transfer:
-                    return args  # The native player can read a Q1-local file directly.
                 raw = self.transfer.read_picture(path, MAX_IMAGE_BYTES, deadline)
             else:
-                # Keep redirects and origin checks under driver control in both modes.
                 raw = fetch_picture(path, MAX_IMAGE_BYTES, deadline)
             data = render_image_bytes(raw, args)
         else:
             data = render_image(args)
         self._check_open()
-        if not self.transfer:
-            return {"path": self.images.publish(data)}
         clip = encode_mp4(data, seconds, frames=frames, deadline=deadline)
         self._check_open()
         remote = self.transfer.publish(clip, deadline)
@@ -609,8 +468,12 @@ class ScreenMediaCard:
             return
         with self._state:
             future, token.future = token.future, None
-        if future is None:
-            return
+            if future is None:
+                return
+            # Hand off the shutdown wait to the actual notification. The
+            # submission can finish before or after this reply is written.
+            self._inflight.discard(future)
+            self._inflight.add(token)
 
         # done() becomes true before callbacks run. Drain through the ACP
         # notification even if it runs on the thread writing the MCP reply.
@@ -622,7 +485,7 @@ class ScreenMediaCard:
                 status = "completed" if result.get("accepted") is True else "error"
                 acp_notify(str(token), status, result, self.PREFIX, verify_ack=True)
             finally:
-                self._finished(done)
+                self._finished(token)
 
         future.add_done_callback(notify)
 
@@ -636,7 +499,7 @@ class ScreenMediaCard:
             # The existing nonblocking screen lock covers preparation and the
             # single vendor request. A competing action returns busy, never queues.
             try:
-                result = self.screen.submit("play_video" if self.transfer else "show_image", {}, self.PREFIX,
+                result = self.screen.submit("play_video", {}, self.PREFIX,
                                             requested_action=action, prepare=lambda: self._prepare(action, args))
             except Image.DecompressionBombError as exc:
                 result = {"state": "error", "accepted": False, "request_sent": False,
@@ -659,9 +522,9 @@ class ScreenMediaCard:
             field = "submission_id" if poll else "action_id"
             token = "q1_screen_" + uuid.uuid4().hex
             self._remember((field, token), action, future)
-            if poll:
-                future.add_done_callback(self._finished)
-            else:
+            # A direct caller may never hand an ACP token back to response_sent.
+            future.add_done_callback(self._finished)
+            if not poll:
                 token = ScreenAction(token, future)
             return self._pending(field, token, action)
         self._finished(future)
@@ -678,7 +541,7 @@ class ScreenMediaCard:
                     return {"protocol": PROTOCOL, "html": f'<p role="alert">{self.mode_error}</p>',
                             "state": "error", "message": self.mode_error, "request_sent": False}
                 html = Path(__file__).with_name("screen_media.html").read_text(encoding="utf-8")
-                return {"protocol": PROTOCOL, "html": html.replace("__Q1_SCREEN_MODE__", self.mode)}
+                return {"protocol": PROTOCOL, "html": html}
             if action == "info":
                 ids = [key for key in ("action_id", "submission_id") if args.get(key) not in (None, "")]
                 if len(ids) > 1:
@@ -686,10 +549,8 @@ class ScreenMediaCard:
                 if ids:
                     return self._status(ids[0], args[ids[0]])
                 result = self.screen.submit(action, args, self.PREFIX)
-                result = {**result, "mode": self.mode, "mode_config_error": self.mode_error}
-                if self.transfer:
-                    result["sftp_config_error"] = self._sftp_config_error()
-                return result
+                return {**result, "mode": self.mode, "mode_config_error": self.mode_error,
+                        "sftp_config_error": self._sftp_config_error()}
             if action in ("play_video", "reset"):
                 return self.screen.submit(action, args, self.PREFIX)
             if action in PREPARED_ACTIONS:

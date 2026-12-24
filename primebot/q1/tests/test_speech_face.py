@@ -24,7 +24,7 @@ ACCEPTED = dict(state="accepted", accepted=True, request_sent=True, playback_com
 REJECTED = dict(ACCEPTED, state="rejected", accepted=False)
 UNKNOWN = dict(ACCEPTED, state="unknown", accepted=None, request_sent=None)
 SPEAK, CALM = ("speaking", 0), ("calm", 1)
-VIDEO, IMAGE = "/opt/demo.mp4", "/opt/demo.png"
+VIDEO, GUIDE = "/opt/demo.mp4", "/opt/guide.mp4"
 A, B, C = ("q1-tts-" + c * 32 for c in "abc")
 BEGIN, END = "on_speaking", "on_idle"
 
@@ -108,9 +108,8 @@ class ScreenCase(unittest.TestCase):
             if source in EMOTIONS:
                 self.assert_emotion(spec, source, repeat)
             else:
-                kind = "file" if source.endswith(".mp4") else "image"
                 self.assertEqual((spec["type"], spec["file_paths"], spec["loop_count"]),
-                                 (kind, [source], repeat))
+                                 ("file", [source], repeat))
 
     def assert_hook_schema(self, schema, hooks):
         self.assertCountEqual(schema["properties"]["hook_id"]["enum"], hooks)
@@ -158,7 +157,7 @@ class SpeechFaceTest(ScreenCase):
     def test_absent_or_invalid_bindings_only_disable_automatic_actions(self):
         bad = [{"emotion": "unknown"}, {"emotion": "speaking", "e_path": VIDEO},
                *({"emotion": "speaking", "repeat": v} for v in ("0", -1, 1, True, 2147483648)),
-               *({"e_path": p} for p in ("http://fixture.invalid/t.mp4", "t.mp4", IMAGE))]
+               *({"e_path": p} for p in ("http://fixture.invalid/t.mp4", "t.mp4", "/opt/demo.png"))]
         invalid = [{"effects": {"on_speaking": spec}} for spec in bad]
         invalid.extend({**BUILTIN, **idle} for idle in (
             {"idle_hold": True}, {"idle_hold": 1}, {"idle_e_path": "idle.mp4"},
@@ -178,8 +177,8 @@ class SpeechFaceTest(ScreenCase):
                 info = f.info()
                 self.assertFalse(info["enabled"] or info["active"])
                 self.assertEqual(bool(info.get("config_error")), config in invalid)
-                self.assertTrue(f.action("show_image", path=IMAGE)["accepted"])
-                self.assert_playbacks(f, (IMAGE, 1))
+                self.assertTrue(f.action("play_video", path=GUIDE)["accepted"])
+                self.assert_playbacks(f, (GUIDE, 1))
 
     def test_native_terminal_cache_is_bounded_and_ignores_nonterminals(self):
         f = self.fixture()
@@ -252,17 +251,18 @@ class SpeechFaceTest(ScreenCase):
         f = self.fixture()
         f.start()
         f.idle()
-        url = "http://fixture.invalid/draw.png"
+
         def publish(*args):
             self.assertEqual(self.nonblocking(f.start, timeout=.5), {"state": "scheduled", "request_sent": False})
-            return url
-        with patch.object(f.media.images, "publish", publish):
+            return GUIDE
+
+        with patch("screen_media.encode_mp4", return_value=b"clip"), patch.object(f.media.transfer, "publish", publish):
             self.assertTrue(f.action("draw", drawing="[]")["accepted"])
         f.wait_deferred()
         f.run_timers()
         self.assertEqual(f.action("info")["last_request"]["action"], "draw")
         self.assertEqual(f.info()["showing"], "manual")
-        self.assert_playbacks(f, SPEAK, (url, 1))
+        self.assert_playbacks(f, SPEAK, (GUIDE, 1))
 
     def test_finite_replacement_expires_without_interrupting_the_clip(self):
         for repeat, hold, loop in ((3, 30, False), (2147483647, 120, True)):
@@ -284,7 +284,7 @@ class SpeechFaceTest(ScreenCase):
         f = self.fixture()
         f.action("play_video", path=VIDEO, loop_count=0)
         f.responses.append(REJECTED)
-        f.action("show_image", path=IMAGE)
+        f.action("play_video", path=GUIDE)
         with f.player.lock:
             self.assertEqual(self.nonblocking(f.action, "stop")["state"], "stopping")
         f.wait_deferred()
@@ -294,7 +294,7 @@ class SpeechFaceTest(ScreenCase):
         self.assertEqual(f.start()["state"], "skipped")
         f.action("reset")
         f.start()
-        self.assert_playbacks(f, (VIDEO, 0), (IMAGE, 1), CALM, SPEAK)
+        self.assert_playbacks(f, (VIDEO, 0), (GUIDE, 1), CALM, SPEAK)
 
     def test_rejection_preserves_ownership_but_timeout_may_replace_it(self):
         for response, replaced in ((UNKNOWN, True), (REJECTED, False)):
@@ -308,10 +308,10 @@ class SpeechFaceTest(ScreenCase):
             f.start()
             f.idle()
             f.responses.append(response)
-            f.action("show_image", path=IMAGE)
+            f.action("play_video", path=GUIDE)
             f.run_timers()
             self.assertEqual(f.info()["showing"], "manual" if replaced else None)
-            expected = (SPEAK, CALM, SPEAK, (IMAGE, 1)) if replaced else (SPEAK, SPEAK, (IMAGE, 1), CALM)
+            expected = (SPEAK, CALM, SPEAK, (GUIDE, 1)) if replaced else (SPEAK, SPEAK, (GUIDE, 1), CALM)
             self.assert_playbacks(f, *expected)
 
     def test_busy_stop_preserves_state_until_polled_and_reports_release_failures(self):

@@ -12,7 +12,6 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
-from urllib.error import HTTPError
 from urllib.request import urlopen
 
 from PIL import Image
@@ -24,31 +23,33 @@ for path in (Q1, Q1.parents[1]):
         sys.path.insert(0, str(path))
 
 from expression import REPLY_TIMEOUT, ExpressionCard
-from screen_media import FONT_PATH, ScreenMediaCard, TemporaryImages, render_drawing
+from screen_media import FONT_PATH, ScreenMediaCard, drawing_frames, render_drawing
 from screen_player import (STOP_REPLY_TIMEOUT, ScreenPlayer, effect_requests,
                            interpret_response, playback_spec, screen_worker)
 
 FONT = next((str(p) for p in (Path(FONT_PATH), Path("C:/Windows/Fonts/msyh.ttc")) if p.exists()),
             "DejaVuSans.ttf")
-LOCAL = {"image_host": "127.0.0.1", "image_port": 0}
 
 
 class ScreenMediaTests(unittest.TestCase):
     def setUp(self):
-        env = patch.dict(os.environ, Q1_SCREEN_MODE="", Q1_SCREEN_EFFECTS="", Q1_ROBOT_IP="",
-                         Q1_SCREEN_IMAGE_HOST="", Q1_SCREEN_IMAGE_PORT="", Q1_SCREEN_IMAGE_ORIGINS="")
+        env = patch.dict(os.environ, Q1_SCREEN_MODE="", Q1_SCREEN_EFFECTS="", Q1_ROBOT_IP="", Q1_SCREEN_IMAGE_ORIGINS="")
         env.start()
         self.addCleanup(env.stop)
-        self.media = ScreenMediaCard.from_config(93, dict(LOCAL, font_path=FONT))
+        self.media = ScreenMediaCard.from_config(93, {"font_path": FONT})
         self.addCleanup(self.media.stop)
+        encode = patch("screen_media.encode_mp4", return_value=b"clip")
+        self.encode = encode.start()
+        self.addCleanup(encode.stop)
+        self.media.transfer.publish = Mock(return_value="/draw.mp4")
         self.screen = self.media.screen
         self.expression = ExpressionCard(self.screen)
         self.request = self.screen._request = Mock(return_value={
             "state": "accepted", "accepted": True, "request_sent": True, "playback_completed": None})
 
     def test_bad_mode_disables_preparation_only(self):
-        for env, mode in (("MP4", "mp4"), ("mp4 ", "image"), ("", "video")):
-            with self.subTest(env=env), patch.dict(os.environ, Q1_SCREEN_MODE=env):
+        for env, mode in (("MP4", "mp4"), ("mp4 ", "mp4"), ("image", "mp4"), ("", "image"), ("", "video")):
+            with self.subTest(env=env, mode=mode), patch.dict(os.environ, Q1_SCREEN_MODE=env):
                 card = ScreenMediaCard(self.screen, {"mode": mode})
                 self.addCleanup(card.stop)
                 with patch.object(self.screen, "start") as start, patch("builtins.print") as log:
@@ -58,6 +59,7 @@ class ScreenMediaTests(unittest.TestCase):
                 self.assertIsNone(info["mode"])
                 error = info["mode_config_error"]
                 self.assertIn("Q1_SCREEN_MODE", error)
+                self.assertIn("mp4", error)
                 self.assertIn(error, str(log.call_args_list))
                 self.assertIn(error, card.dispatch("ui", {})["html"])
                 self.assertIn(error, card.get_tool()["inputSchema"]["properties"]["path"]["description"])
@@ -90,34 +92,28 @@ class ScreenMediaTests(unittest.TestCase):
                     self.assertEqual((r["state"], r["accepted"], r["request_sent"]), ("error", False, False))
         download.assert_not_called()
         self.request.assert_not_called()
-        self.assertIsNone(self.media.images.server)
+        self.encode.assert_not_called()
         self.assertEqual(self.media.dispatch("info", {})["last_request"]["state"], "error")
         self.media.font_path = None
         self.assertEqual(self.media.dispatch("show_text", {"text": "Q1"})["state"], "error")
         self.assertTrue(self.media.dispatch("reset", {})["accepted"])
 
-    def published(self, action, **args):
+    def rendered(self, action, **args):
         reply = self.media.dispatch(action, args)
         self.assertTrue(reply["accepted"], reply)
         self.assertEqual(reply["requested_action"], action)
-        method, params = self.request.call_args.args
-        self.assertEqual(method, "show_image")
-        url = params["path"]
-        with urlopen(url, timeout=2) as response:
-            self.assertEqual(response.headers["Content-Type"], "image/png")
-            self.assertEqual(response.headers["Cache-Control"], "no-store")
-            image = Image.open(BytesIO(response.read()))
+        self.assertEqual(self.request.call_args.args, ("play_video", {"path": "/draw.mp4", "loop_count": 1}))
+        image = Image.open(BytesIO(self.encode.call_args.args[0]))
         self.assertEqual((image.format, image.size), ("PNG", (800, 480)))
-        return url, image
+        return image
 
     def test_remote_and_uploaded_images_are_rerendered(self):
         data = BytesIO()
         Image.new("RGBA", (100, 100), (255, 0, 0, 128)).save(data, format="PNG")
-        url = self.media.images.publish(data.getvalue())
-        os.environ["Q1_SCREEN_IMAGE_ORIGINS"] = url.rsplit("/", 1)[0]
-        loaded, image = self.published("show_image", path=url)
-        uploaded, drawing = self.published("show_drawing", image_base64=base64.b64encode(data.getvalue()).decode())
-        self.assertEqual(len({url, loaded, uploaded}), 3)
+        with patch("screen_media.fetch_picture", return_value=data.getvalue()) as fetch:
+            image = self.rendered("show_image", path="https://media.example.test/example.png")
+        fetch.assert_called_once()
+        drawing = self.rendered("show_drawing", image_base64=base64.b64encode(data.getvalue()).decode())
         for frame in (image, drawing):
             self.assertEqual(frame.getpixel((400, 240)), (128, 0, 0))
             self.assertEqual(frame.getpixel((0, 0)), (0, 0, 0))
@@ -131,21 +127,33 @@ class ScreenMediaTests(unittest.TestCase):
             {"type":"arrow","points":[[400,80],[550,80]],"color":"yellow"},
             {"type":"text","position":[10,200],"text":"启元 Q1","font_size":48},
         ]
-        url, image = self.published("draw", drawing=json.dumps(items))
+        image = self.rendered("draw", drawing=json.dumps(items))
         for p, expected in (((50,10),(255,0,0)), ((100,90),(255,255,255)),
                             ((200,50),(0,255,0)), ((350,60),(0,0,255)),
                             ((500,80),(255,255,0))):
             self.assertEqual(image.getpixel(p), expected)
         self.assertIsNotNone(image.crop((0,200,350,300)).getbbox())
-        second, text = self.published("show_text", text="欢迎参观\nWelcome", font_size=60)
+        text = self.rendered("show_text", text="欢迎参观\nWelcome", font_size=60)
         self.assertIsNotNone(text.getbbox())
-        self.assertNotEqual(url, second)
-        with urlopen(url, timeout=2) as response:
-            self.assertEqual(Image.open(BytesIO(response.read())).tobytes(), image.tobytes())
+        self.assertNotEqual(image.getbbox(), text.getbbox())
         self.assertTrue(self.expression.dispatch("play", {"emotion": "happy"})["accepted"])
         info = self.media.dispatch("info", {})
         self.assertEqual((info["mode"], info["mode_config_error"], info["last_request"]["action"]),
-                         ("image", None, "show_text"))
+                         ("mp4", None, "show_text"))
+
+    def test_text_shape_overflow_rejected_before_encoding_or_animation(self):
+        for position, text in (([790, 20], "Q1"), ([20, 390], "Q1\nQ1"), ([10, 20], "A" * 100)):
+            with self.subTest(position=position):
+                shape = dict(type="text", position=position, text=text, font_size=60)
+                args = {"drawing": json.dumps([shape])}
+                result = self.media.dispatch("draw", args)
+                self.assertEqual((result["state"], result["request_sent"]), ("error", False))
+                self.assertIn("文字超出屏幕", result["message"])
+                with self.assertRaisesRegex(ValueError, "文字超出屏幕"):
+                    next(drawing_frames(args, FONT, 1))
+        self.encode.assert_not_called()
+        self.media.transfer.publish.assert_not_called()
+        self.request.assert_not_called()
 
     def test_blank_canvas_tap_and_round_line_caps(self):
         def bounds(*items):
@@ -166,10 +174,7 @@ class ScreenMediaTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_port}"
 
-    def test_native_workbench(self):
-        with patch.object(self.screen, "start"), patch("builtins.print") as log:
-            self.media.start()
-        self.assertRegex(str(log.call_args_list), "mode=image.*Q1_SCREEN_MODE=mp4")
+    def test_workbench(self):
         schema = self.media.get_tool()["inputSchema"]
         poll = schema["properties"]["_screen_poll"]
         self.assertEqual(poll["type"], "boolean")
@@ -182,9 +187,6 @@ class ScreenMediaTests(unittest.TestCase):
         self.assertEqual(set(spec["actions"]), {"info", "stop", "draw", "show_drawing", "reset"})
         self.assertTrue({"start", "stop"}.isdisjoint(schema["x-action-params"]))
         self.assertEqual(set(schema["x-action-params"]["info"]["params"]), {"action_id", "submission_id"})
-        self.assertNotIn("duration_sec", schema["properties"])
-        self.assertIn("原生图片模式支持任意目录", schema["properties"]["path"]["description"])
-        self.assertIn("'image' === 'mp4'", page["html"])
         self.assertEqual(self.media.dispatch("stop", {})["state"], "idle")
         self.request.assert_not_called()
         cards = yaml.safe_load((Q1 / "driver.yaml").read_text(encoding="utf-8"))["cards"]
@@ -214,10 +216,10 @@ class ScreenMediaTests(unittest.TestCase):
                 return json.loads(json.load(response)["result"]["content"][0]["text"])
 
         reply = dict(self.request.return_value, request_id=18)
-        self.request.side_effect = lambda *_: reply if release.wait(5) else {}
+        self.request.side_effect = lambda *_, **kw: reply if release.wait(5) else {}
         try:
             with patch("screen_media.SYNC_WAIT", .05):
-                pending = call("show_image", path="/opt/demo.png")
+                pending = call("draw", drawing="[]")
             token = pending["action_id"]
             self.assertEqual(pending["state"], "pending")
             self.assertIsNone(pending["accepted"])
@@ -232,84 +234,13 @@ class ScreenMediaTests(unittest.TestCase):
         self.assertTrue(posted.wait(4))
         self.screen.last_request = {"action": "on_idle"}
         self.assertEqual(call("info", action_id=token),
-                         dict(reply, action_id=token, requested_action="show_image"))
+                         dict(reply, action_id=token, requested_action="draw"))
         (path, event), = posts
         self.assertEqual(path, "/api/acp/complete")
         self.assertEqual((event["tool"], event["action_id"], event["status"]),
                          ("screen_media", token, "completed"))
-        self.assertEqual(event["result"], dict(reply, requested_action="show_image"))
+        self.assertEqual(event["result"], dict(reply, requested_action="draw"))
         self.request.assert_called_once()
-
-    def test_image_server_start_failure_eviction_and_shutdown(self):
-        images = self.media.images
-        with patch("screen_media.threading.Thread.start", side_effect=RuntimeError), self.assertRaises(RuntimeError):
-            images.publish(b"png")
-        self.assertIsNone(images.server)
-        first = images.publish(b"png")
-        for _ in range(16):
-            latest = images.publish(b"png")
-        with urlopen(latest, timeout=2) as response:
-            self.assertEqual(response.read(), b"png")
-        self.assertEqual(len(images.images), 16)
-        for url in (first, first.rsplit("/", 1)[0] + "/private.txt"):
-            with self.assertRaises(HTTPError) as error:
-                urlopen(url, timeout=2)
-            self.assertEqual(error.exception.code, 404)
-            error.exception.close()
-        images.stop()
-        self.assertRaises(RuntimeError, images.publish, b"png")
-
-    def test_sdk_endpoint_and_local_overrides(self):
-        os.environ["Q1_ROBOT_IP"] = "192.0.2.1"
-        wired = Mock(return_value=("eth0", "192.0.2.2"))
-        with patch.dict(sys.modules, sdk_network=NS(wired_endpoint=wired)):
-            images = TemporaryImages({"image_port": 0})
-            self.addCleanup(images.stop)
-            with patch("screen_media.ThreadingHTTPServer") as listen:
-                listen.return_value.server_address = ("192.0.2.2", 15849)
-                listen.return_value.server_port = 15849
-                self.assertTrue(images.publish(b"png").startswith("http://192.0.2.2:15849/"))
-                self.assertEqual(listen.call_args.args[0], ("192.0.2.2", 0))
-                wired.assert_called_once_with("192.0.2.1")
-            wired.return_value = None  # Driver and player on the same host.
-            for config, host, port in ((dict(LOCAL, image_host="bad"), "127.0.0.1", ""),
-                                       (dict(LOCAL, image_port="bad"), "", "0"), (LOCAL, "", "")):
-                images = TemporaryImages(config)
-                self.addCleanup(images.stop)
-                with patch.dict(os.environ, Q1_SCREEN_IMAGE_HOST=host, Q1_SCREEN_IMAGE_PORT=port):
-                    with urlopen(images.publish(b"png"), timeout=2) as response:
-                        self.assertEqual(response.read(), b"png")
-
-    def check_unreachable(self, config, reason, **env):
-        with self.subTest(config=config, env=env), patch.dict(os.environ, env), \
-                patch("screen_media.ThreadingHTTPServer") as listen:
-            card = ScreenMediaCard(self.screen, config)
-            self.addCleanup(card.stop)
-            self.assertTrue(card.dispatch("reset", {})["accepted"])
-            self.request.reset_mock()
-            reply = card.dispatch("draw", {"drawing": "[]"})
-            self.assertEqual((reply["state"], reply["request_sent"]), ("error", False))
-            self.assertIn(reason, reply["message"])
-            listen.assert_not_called()
-            self.request.assert_not_called()
-
-    def test_external_robot_requires_reachable_endpoint(self):
-        os.environ["Q1_ROBOT_IP"] = "192.0.2.1"
-        wired = Mock()
-        with patch.dict(sys.modules, sdk_network=NS(wired_endpoint=wired)):
-            for reason, endpoint in (("Q1 可访问", RuntimeError()), ("回环地址", ("eth0", "127.0.0.1"))):
-                wired.side_effect = [endpoint] * 3
-                self.check_unreachable({}, reason)
-                self.check_unreachable(LOCAL, reason)
-                self.check_unreachable({}, reason, Q1_SCREEN_IMAGE_HOST="127.0.0.2")
-
-    def test_invalid_host_and_port_at_publish_time(self):
-        for key, values in (("image_port", (-1, 65536, " 80", "1.5", "1_000", "１２３", "bad")),
-                            ("image_host", ("0", "0.0.0.0", "localhost", "127.0.0.1 "))):
-            name = "Q1_SCREEN_" + key.upper()
-            for value in values:
-                self.check_unreachable({**LOCAL, key: value}, key)
-                self.check_unreachable(LOCAL, name, **{name: str(value)})
 
 
 @patch.dict(os.environ, Q1_SCREEN_MODE="", Q1_SCREEN_EFFECTS="")
@@ -376,11 +307,11 @@ assert sys.path == paths"""
         player = ScreenPlayer(93)
         self.addCleanup(player.stop)
         with patch.object(player.worker, "is_alive", return_value=True), patch.object(player, "channel") as wire:
-            args = {"path": "/test.PNG", "image_base64": "x" * 100000}
+            args = {"path": "/test.MP4", "image_base64": "x" * 100000}
             wire.recv.side_effect = [{"id": 0, "state": "rejected"}, {"id": 1, "state": "accepted"}]
-            self.assertEqual(player.submit("show_image", args, "screen_media")["state"], "accepted")
-            wire.send.assert_called_once_with({"id": 1, "action": "show_image",
-                                               "spec": playback_spec("show_image", args)})
+            self.assertEqual(player.submit("play_video", args, "screen_media")["state"], "accepted")
+            wire.send.assert_called_once_with({"id": 1, "action": "play_video",
+                                               "spec": playback_spec("play_video", args)})
         for budget, expected in ((None, .3 + REPLY_TIMEOUT), (STOP_REPLY_TIMEOUT, STOP_REPLY_TIMEOUT)):
             now = 0
 
@@ -408,6 +339,7 @@ assert sys.path == paths"""
         self.assertTrue(player.closed.is_set())
 
     def test_video_loops_and_admission(self):
+        self.assertRaises(ValueError, playback_spec, "show_image", {"path": "/demo.png"})
         for n in (0, 1, 3, 2147483647):
             spec = playback_spec("play_video", {"path": "/demo.mp4", "loop_count": n})
             self.assertEqual(spec["loop_count"], n)
@@ -420,7 +352,7 @@ assert sys.path == paths"""
     def worker(self, action, *, code=0, status=1, reason=0, message="", done=True):
         node, pipe, stopping = Mock(), Mock(), Mock()
         request = NS(header=NS(header=NS()))
-        args = {"path": "https://host.test/file.png?rev=2"}
+        args = {"path": "/demo.mp4"}
         spec = None if action == "info" else playback_spec(action, args)
         pipe.recv.return_value = {"id": 123, "action": action, "spec": spec}
         stopping.is_set.side_effect = [False, True]
@@ -433,7 +365,7 @@ assert sys.path == paths"""
             "rclpy": Mock(), "sdk_network": NS(vendor_node=lambda *a: nullcontext(node)),
             "aimdk_msgs.srv": NS(PlayEmotion=NS(Request=lambda: request)),
         }):
-            screen_worker(93, pipe, stopping, None if action == "show_image" else Mock())
+            screen_worker(93, pipe, stopping, None if action == "play_video" else Mock())
         result = pipe.send.call_args.args[0]
         self.assertEqual(result["id"], 123)
         if action == "info":
@@ -443,17 +375,16 @@ assert sys.path == paths"""
             self.assertIsNone(result["playback_completed"])
         return request, result, client
 
-    def test_native_image_rejection(self):
-        request, r, _ = self.worker("show_image", code=5, status=2, reason=38, message="文件无法读取")
-        self.assertEqual((request.type, r["state"], r["accepted"]), ("image", "rejected", False))
-        self.assertEqual(request.file_paths, ["https://host.test/file.png?rev=2"])
+    def test_video_rejection(self):
+        request, r, _ = self.worker("play_video", code=5, status=2, reason=38, message="文件无法读取")
+        self.assertEqual((request.type, r["state"], r["accepted"]), ("file", "rejected", False))
+        self.assertEqual(request.file_paths, ["/demo.mp4"])
         self.assertEqual((r["response_code"], r["response_status"], r["response_reason"]), (5, 2, 38))
-        for text in ("文件无法读取", "Q1_SCREEN_MODE=mp4", "SFTP"):
-            self.assertIn(text, r["message"])
+        self.assertEqual(r["message"], "文件无法读取")
 
     def test_worker_timeout_cancels_without_retry(self):
         with patch("screen_player.CALL_TIMEOUT", 0):
-            _, result, client = self.worker("show_image", done=False)
+            _, result, client = self.worker("play_video", done=False)
         self.assertEqual((result["state"], result["request_sent"], result["accepted"]), ("unknown", True, None))
         future = client.call_async.return_value
         future.cancel.assert_called_once()

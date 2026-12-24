@@ -11,11 +11,9 @@ import tempfile
 import threading
 import time
 import unittest
-from io import BytesIO
 from multiprocessing import Pipe
 from pathlib import Path
 from unittest.mock import patch
-from urllib.request import urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -292,25 +290,21 @@ class DdsLinkTest(unittest.TestCase):
             node.destroy_node()
             rclpy.shutdown()
 
-    def test_screen_media_uses_shared_playemotion_and_fetchable_png(self):
+    def test_screen_media_uses_shared_playemotion_and_generated_mp4(self):
         from ament_index_python.packages import get_package_share_directory
         from aimdk_msgs.msg import TtsStatus
         from aimdk_msgs.srv import PlayEmotion
         from rclpy.executors import SingleThreadedExecutor
         from rclpy.qos import qos_profile_sensor_data
         from tts import DOMAIN, BEGIN, PLAYING, END
-        from PIL import Image
         from expression import ExpressionCard, SERVICE
         from screen_media import ScreenMediaCard
         from sdk_network import vendor_node, write_wired_profile
 
-        calls, fetched = [], []
+        calls = []
 
         def play(req, response):
             calls.append((req.type, list(req.emotion_ids), list(req.file_paths), req.priority, req.loop_count))
-            if req.type == "image" and req.file_paths[0].startswith("http://127.0.0.1:"):
-                with urlopen(req.file_paths[0], timeout=2) as png:
-                    fetched.append(Image.open(BytesIO(png.read())).size)
             response.header.header.code = 0
             response.header.status.value = 1
             return response
@@ -332,14 +326,14 @@ class DdsLinkTest(unittest.TestCase):
             base = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
             write_wired_profile(base, "127.0.0.1", profile)
             os.environ.pop("Q1_ROBOT_IP", None)
-            os.environ.update(Q1_SCREEN_MODE="image", Q1_SCREEN_EFFECTS="builtin", Q1_FASTDDS_PROFILE=str(profile),
+            os.environ.update(Q1_SCREEN_MODE="", Q1_SCREEN_EFFECTS="builtin", Q1_FASTDDS_PROFILE=str(profile),
                               ROS_LOCALHOST_ONLY="1", ROS_AUTOMATIC_DISCOVERY_RANGE="LOCALHOST")
             with vendor_node("q1_fake_screen", 93) as node:
                 node.create_service(PlayEmotion, SERVICE, play)
                 publisher = node.create_publisher(TtsStatus, "/interaction/tts_status", qos_profile_sensor_data)
                 executor = SingleThreadedExecutor()
                 executor.add_node(node)
-                media = ScreenMediaCard.from_config(93, {"image_host": "127.0.0.1", "image_port": 0})
+                media = ScreenMediaCard.from_config(93, {})
                 screen = ExpressionCard(media.screen)
                 spinner = threading.Thread(target=executor.spin)
                 spinner.start()
@@ -358,10 +352,13 @@ class DdsLinkTest(unittest.TestCase):
                     happy = screen.dispatch("play", {"emotion": "happy"})
                     video = media.dispatch("play_video", {"path": "/fixture.mp4", "loop_count": 3})
                     self.assertEqual(video["request_id"], happy["request_id"] + 1)
-                    self.assertTrue(media.dispatch("draw", {"drawing": "[]"})["accepted"])
+                    with patch("screen_media.encode_mp4", return_value=b"clip") as encode, \
+                            patch.object(media.transfer, "publish", return_value="/draw.mp4") as upload:
+                        self.assertTrue(media.dispatch("draw", {"drawing": "[]"})["accepted"])
+                    upload.assert_called_once_with(b"clip", encode.call_args.kwargs["deadline"])
                     self.assertTrue(media.dispatch("reset", {})["accepted"])
                     self.assertEqual(calls[:2], [("emotion", [3003], [], 0, 1), ("file", [], ["/fixture.mp4"], 0, 3)])
-                    self.assertEqual(fetched, [(800, 480)])
+                    self.assertEqual(calls[2], ("file", [], ["/draw.mp4"], 0, 1))
                     calm = ("emotion", [3001], [], 0, 1)
                     self.assertEqual(calls[3:], [calm])
 

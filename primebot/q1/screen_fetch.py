@@ -1,4 +1,4 @@
-"""Bounded HTTP(S) image downloads for both Q1 screen modes."""
+"""Bounded HTTP(S) downloads of images for Q1 screen rendering."""
 import http.client
 import json
 import os
