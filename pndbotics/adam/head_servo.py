@@ -372,8 +372,9 @@ class HeadServoPlugin:
         targets = []
         for axis, measured, target, rate, limit, brake in zip(
                 AXES, actual, self.target, self.rate, LIMITS, self.brake):
-            # Normal lag is handled by the lead clamp, not an arrival test.
-            if abs(measured - target) > 2 * LEAD:
+            # On the first release tick the validated measurement replaces
+            # the old target. Later ticks must still check the held pose.
+            if not (releasing and brake) and abs(measured - target) > 2 * LEAD:
                 raise ValueError(f"{axis} tracking error {math.degrees(target-measured):.2f}° "
                                  f"exceeds ±{math.degrees(2*LEAD):g}°")
             if brake:
@@ -504,6 +505,7 @@ class HeadServoPlugin:
             self._hold()
             self.paused = True
             subscription, self.subscription = self.subscription, None
+            first_stop = self.session is not None
             self.session = None
             self.topic = ""
             terminal_only = bool(self.fault) or self.target is None
@@ -511,7 +513,8 @@ class HeadServoPlugin:
                 # Seed the terminal packet from fresh feedback after a fault.
                 self.fault = ""
                 self.target = None
-            else:
+            elif first_stop:
+                # Retrying a timed-out detach must not rebase a ramp in progress.
                 self.brake = (True, True)
             arm.begin_release_locked(self, terminal_only=terminal_only)
         cleanup_error = None

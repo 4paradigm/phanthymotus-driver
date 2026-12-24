@@ -999,7 +999,8 @@ class StatePlugin:
     def set_servo_active(self, active):
         # Canvas cards stop concurrently. A sensor stop may disable its ROS
         # output, but the shared DDS reader must outlive the release ramp.
-        self._servo_active = active
+        with self._poll_lifecycle_lock:
+            self._servo_active = active
         if active:
             self._start_dds_polling()
         else:
@@ -1055,7 +1056,8 @@ class StatePlugin:
             self._poll_stop_event = None
 
     def close(self):
-        self._servo_active = False
+        with self._poll_lifecycle_lock:
+            self._servo_active = False
         resources = [("stop", self.stop)]
         if self._node is not None:
             if self._executor is not None:
@@ -5468,7 +5470,10 @@ class AdamDeviceBundle:
             return "loco.move is still running"
         # head_servo requires estop before reservation. Share its conflict
         # history even if the developer-mode RL endpoint goes offline.
-        _, _, conflict = self._tool_map["estop"].read_rl_status()
+        estop = self._tool_map.get("estop")
+        if estop is None:
+            return "缺少 estop，无法确认 RL 控制权，请启用 plugins.estop.enabled"
+        _, _, conflict = estop.read_rl_status()
         return conflict
 
     def dispatch(self, tool_name: str, args: dict) -> dict:

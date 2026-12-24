@@ -226,6 +226,88 @@ class HeadTests(unittest.TestCase):
             self.assertEqual(packets[-1][i].q, self.motors[i].q)
         self.assertIsNone(self.tick())
 
+    def test_stop_rebases_both_neck_targets_before_ramping(self):
+        self.start()
+        self.send()
+        initial = self.tick()
+        pitch, yaw = self.servo.indices
+        measured = initial.copy()
+        measured[pitch] += math.radians(12.)
+        measured[yaw] -= math.radians(13.)
+
+        def release_tick(_):
+            if self.pub.Write.call_count == 1:
+                # The feedback changes after stop, before the first release write.
+                self.motors[pitch].q, self.motors[yaw].q = measured[pitch], measured[yaw]
+                self.motors[0].q += .01  # Do not re-seed the other 29 targets.
+            self.tick()
+
+        started = self.now
+        with patch.object(time, "sleep", side_effect=release_tick):
+            result = self.servo.stop()
+        self.assertEqual("idle", result["state"], result)
+        self.assertFalse(result["reserved"])
+        self.assertAlmostEqual(self.now - started, 1.5, delta=.021)
+        packets = [call.args[0].motor_cmd for call in self.pub.Write.call_args_list]
+        for packet in packets[1:]:
+            self.assertEqual(measured, [m.q for m in packet])
+        gains = [packet[pitch].kp for packet in packets]
+        self.assertGreater(gains[0], gains[len(gains) // 2])
+        self.assertGreater(gains[len(gains) // 2], 0.)
+        self.assertEqual(sorted(gains, reverse=True), gains)
+        self.assertEqual(0., gains[-1])
+        self.assertIsNone(self.tick())
+
+    def test_release_still_checks_tracking_and_feedback_after_first_frame(self):
+        for reason in ("tracking error", "lowstate age"):
+            with self.subTest(reason=reason):
+                self.pub.Write.reset_mock()
+                self.start()
+                self.send()
+                self.tick()
+                pitch = self.servo.indices[0]
+
+                def release_tick(_):
+                    if self.pub.Write.call_count == 1:
+                        self.tick()
+                    elif reason == "tracking error":
+                        self.motors[pitch].q += math.radians(12.)
+                        self.tick()
+                    else:
+                        self.tick(.16, fresh=False)
+
+                with patch.object(time, "sleep", side_effect=release_tick):
+                    failed = self.servo.stop()
+                self.assertIn(reason, failed["fault"])
+                self.assertTrue(failed["reserved"])
+                self.assertEqual(2, self.pub.Write.call_count)
+                self.assertIsNone(self.tick())
+                with patch.object(time, "sleep", side_effect=lambda _: self.tick()):
+                    self.assertEqual("idle", self.servo.stop()["state"])
+                self.assertEqual(3, self.pub.Write.call_count)
+                last = self.pub.Write.call_args.args[0].motor_cmd
+                self.assertEqual(self.motors[pitch].q, last[pitch].q)
+                self.assertEqual(0., last[pitch].kp)
+
+    def test_stop_retry_after_timeout_does_not_rebase_an_existing_ramp(self):
+        self.start()
+        self.send()
+        self.tick()
+
+        def stall_after_first_write(_):
+            self.tick()
+            self.now += 2.1
+
+        with patch.object(time, "sleep", side_effect=stall_after_first_write):
+            self.assertIn("timeout", self.servo.stop()["error"])
+        self.motors[self.servo.indices[0]].q += math.radians(12.)
+        with patch.object(time, "sleep", side_effect=lambda _: self.tick()):
+            retry = self.servo.stop()
+            self.assertIn("tracking error", retry["fault"])
+            self.assertTrue(retry["reserved"])
+            self.assertEqual(2, self.pub.Write.call_count)
+            self.assertEqual("idle", self.servo.stop()["state"])
+
     def test_busy_both_ways(self):
         self.arm._active = True
         self.servo.dispatch("config", ALLOW)
@@ -787,6 +869,19 @@ class HeadTests(unittest.TestCase):
         self.servo.conflict = bundle._motion_conflict
         self.servo.power = power
         return bundle, grpc.get_robot_state
+
+    def test_missing_estop_in_preflight_rejects_start_and_drops_reservation(self):
+        bundle, read = self.bind_rl()
+        del bundle._tool_map["estop"]
+        self.servo.dispatch("config", ALLOW)
+        result = self.servo.dispatch("start", START)
+        self.assertIn("estop", result["error"])
+        self.assertIn("RESOURCE_BUSY", result["error"])
+        self.assertFalse(result["reserved"])
+        self.assertIsNone(self.arm.target_provider)
+        read.assert_not_called()
+        self.node.create_subscription.assert_not_called()
+        self.pub.Write.assert_not_called()
 
     def test_preflight_and_poll_use_same_fsm_fallback(self):
         # Legacy loco has no move_pending() and must still run the preflight.
