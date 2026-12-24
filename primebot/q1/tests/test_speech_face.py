@@ -460,10 +460,11 @@ class NativeSpeechTest(ScreenCase):
         self.send(B, 4)
         last = self.drain()
         self.assertEqual(last, [(10, END, C)])
-        # Include queued events from the previous canvas, before t=9.
-        queued = [(7, BEGIN, "old"), (8, END, "old"), *events, *last, EOFError()]
-        with patch.object(f.player.events, "get", side_effect=queued):
+        # Ignore the previous canvas (before t=9) and survive a bad hook before idle.
+        queued = [(7, BEGIN, "old"), (8, END, "old"), *events, (10, "private-hook", C), *last, EOFError()]
+        with patch.object(f.player.events, "get", side_effect=queued), patch("builtins.print") as log:
             f.player._listen()
+        log.assert_called_once_with("[screen_media] native speech hook failed: ValueError", flush=True)
         self.assertEqual(f.info()["speech_seq"], 3)
         self.assert_playbacks(f, SPEAK)
         f.run_timers(.3)

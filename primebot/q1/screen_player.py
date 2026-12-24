@@ -261,8 +261,11 @@ class ScreenPlayer:
                 continue
             except (EOFError, OSError, ValueError):
                 return
-            self.speech_effect.on_hook(hook, {"q1_native_trace": trace, "after_speech": hook == "on_idle"},
-                                       received_at=stamp)
+            try:
+                self.speech_effect.on_hook(hook, {"q1_native_trace": trace, "after_speech": hook == "on_idle"},
+                                           received_at=stamp)
+            except Exception as exc:
+                print(f"[screen_media] native speech hook failed: {type(exc).__name__}", flush=True)
 
     def stop(self):
         with self._boot_lock:
