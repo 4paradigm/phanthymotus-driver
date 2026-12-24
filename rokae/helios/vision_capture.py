@@ -306,11 +306,12 @@ class _MediaSession:
         duration = args.get("duration", DEFAULT_DURATION_S) if action == "record_video" else None
         if action == "record_video" and (type(duration) not in (int, float) or not 1 <= duration <= MAX_DURATION_S):
             raise ValueError(f"Recording duration must be between 1 and {MAX_DURATION_S} seconds")
-        path = self.files.path(args.get("video_name"), ".mp4")
         with self.control:
             if self.recording:
                 return _error("RECORD_IN_PROGRESS", "A recording is already in progress")
+        path = self.files.path(args.get("video_name"), ".mp4")
         requested = time.monotonic()
+        released = False
         try:
             capture = self.cameras.acquire(camera)
         except Exception as exc:
@@ -324,6 +325,7 @@ class _MediaSession:
                 if not reply["ok"]:
                     # RecordingSlot carries the authoritative busy/error code.
                     # Preserve it instead of remapping it to INVALID_ARGUMENT.
+                    released = True
                     self.cameras.release(camera)
                     return {**reply, "error": reply.get("message", "Recording could not start")}
                 action_id = reply["action_id"]
@@ -335,7 +337,9 @@ class _MediaSession:
                     self.slot.response_sent(action_id)
                     action_id = str(action_id)
         except Exception as exc:
-            self.cameras.release(camera)
+            if not released:
+                released = True
+                self.cameras.release(camera)
             return _error("CAPTURE_FAILED", str(exc) or type(exc).__name__)
         return archive.ok("recording", action_id=action_id, camera=camera)
 
@@ -422,10 +426,6 @@ class VisionCapture:
                                            (last_card and not job["instance_id"]))
                     if matches:
                         result = session.stop()
-                        if result["state"] == "error":
-                            if was_started:
-                                self._instances.add(instance)
-                            return result
                         if result["state"] == "stopping":
                             pending = result
         return pending or archive.ok("idle")
@@ -436,7 +436,7 @@ class VisionCapture:
         try:
             instance = camera_instance_id(args, required=action in LIFECYCLE_ACTIONS)
             # A bad media mapping must not prevent the rest of the driver from starting.
-            if action in ("start", "capture_image", "start_recording", "record_video", "list"):
+            if action in ("start", "capture_image", "start_recording", "record_video", "list", "info"):
                 self._files.channel_output_dir()
             if action in ("list", "delete"):
                 return self._files.manage(action, args)

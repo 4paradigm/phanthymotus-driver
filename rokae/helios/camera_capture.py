@@ -345,7 +345,7 @@ class CameraSources:
             capture, users = self._sources[camera]
             if listener is not None:
                 capture.detach(listener)
-            if users == 1:
+            if users <= 1:
                 self._sources[camera] = (capture, 0)
                 capture.stop()
                 del self._sources[camera]

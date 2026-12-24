@@ -12,6 +12,8 @@ Both `camera_rgb` and `vision_capture` use the five native V4L2 colour channels.
 | `head_rear_left_fisheye` | head, rear left, fisheye | `vi-output, shw3h 10-0021` | UYVY, 1920×1536, 60 fps | 640×512, 15 fps |
 | `head_rear_right_fisheye` | head, rear right, fisheye | `vi-output, shw3h 10-0022` | UYVY, 1920×1536, 60 fps | 640×512, 15 fps |
 
+G300 MJPEG capture did not produce a frame in the probe, while raw YUY2 capture did. Native input rates are negotiated camera formats, not claims about measured delivery rate. Positions were confirmed on site by the operator on 2026-11-22. Intrinsics, distortion, FOV and extrinsics are unknown. Receive timestamps are driver timestamps, not manufacturer hardware sample times or synchronized timestamps across cameras.
+
 The driver selects the device by kernel name and device number via sysfs. The chassis S10 depth cameras are outside this selector. Calibrated intrinsics and extrinsics are unavailable. The preview reports unknown optics and driver receive timestamps.
 
 ## On-robot verification evidence
@@ -35,3 +37,4 @@ A completed photo or recording returns `filename`, `camera`, the driver-side `pa
 - Frame rate is limited by the configured target and available CPU when multiple cameras run.
 - One-buffer leaky input queue; frame dropping precedes scaling/conversion; 2 MiB maximum encoded frame, bounded stderr and bounded process termination. The preview uses the existing ROS transport.
 - Compose binds `/dev` and `/run/udev` read-only. The cgroup permits the five colour V4L2 nodes (81:26/38/44/46/48), the Tegra VI capture channels (`c 504:* rw`, the kernel selects a free channel at stream start), and six Gemini nodes shared by the [depth card](DEPTH_INTERFACE.md) and the [IMU card](README.md#相机-imu) (head 81:41/42/43, chest 81:29/30/31). Tegra VI derives these minors from the device-tree channel, so they survive /dev/videoN renumbering. The directory bind allows the driver to start before camera nodes appear. RGB capture requires the sysfs name and device number to match. Never widen this to the whole 81 major or to privileged mode. No privileged mode, GPU or new capabilities are requested.
+
