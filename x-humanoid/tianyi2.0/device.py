@@ -7938,7 +7938,7 @@ class LaserScanPlugin:
         raw_hz = float(self._cfg.get("poll_hz", 8.0))
         self._poll_hz = max(0.5, min(20.0, raw_hz))
         self._mount = dict(self._cfg.get("mount_to_base") or {
-            "x": 0.0, "y": 0.0, "yaw": 0.0, "source": "slamtec_chassis",
+            "x": 0.0, "y": 0.0, "yaw": 0.0, "source": "chassis_sdk",
         })
         self._scan_interface = {
             "schema": "motus.scan/1",
