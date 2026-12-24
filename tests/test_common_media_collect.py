@@ -1,4 +1,7 @@
-"""Tests for media_collect — the bounded collection loop.
+"""Tests for the collection loop in ``common/media_collect.py``.
+
+The loop was lifted from the A3 driver's recorder and is used by the S10 Pro
+card, so its cases are written around those two robots' media.
 
 Tests use StubBuffer to bypass InputBuffer's wall-clock stamp validation
 and focus on collect's own logic: deadlines, idle detection, clock drift,

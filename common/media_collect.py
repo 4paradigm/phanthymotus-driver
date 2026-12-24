@@ -20,6 +20,10 @@ chunks, so the caller picks an assembler:
 ``av_recording`` imports this module one-way; nothing here imports
 ``av_recording``. The loop is unit-testable with the real ``InputBuffer`` or a
 fixture buffer.
+
+The loop was lifted from the A3 driver's recorder and is used by the S10 Pro
+card. A3, G1 and bumi still run their own copies; moving them onto this module
+is tracked in #999.
 """
 
 

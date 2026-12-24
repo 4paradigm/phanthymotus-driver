@@ -1,10 +1,13 @@
 """Offline A/V timing, failure isolation, and real FFmpeg muxing checks.
 
-These cover the shared recorder (``common/av_recording.py``) and collector
-(``common/media_collect.py``) with no ROS and, for the encode, no real ffmpeg.
-The burst assembler is covered with A3's case in mind: its capture endpoint
-labels 16 kHz but delivers 128 samples every 10 ms (12.8 kHz), so each burst
-is stretched to the wall clock as well as aligned.
+These cover the recorder in ``common/av_recording.py`` and the collector in
+``common/media_collect.py`` with no ROS. Most encode tests stub the encoder
+process; one records a real take through the encoder the recorder resolves.
+The loop was lifted from the A3 driver's recorder and is used by the S10 Pro
+card, so its cases are written around those two robots' media. The burst
+assembler is covered with A3's mic in mind: its capture endpoint labels
+16 kHz but delivers 128 samples every 10 ms (12.8 kHz), so each burst is
+stretched to the wall clock as well as aligned.
 """
 
 from array import array
@@ -256,8 +259,8 @@ def test_a_broken_frame_with_no_stamp_is_dropped_not_fatal(fixed_clock):
     """A broken frame is dropped even when its stamp is unusable.
 
     S10 stamps a tapped message with 0 when it carries no header stamp. A
-    truncated frame that arrives that way is skipped, as A3 always skipped it
-    before the refactor; it must not end the take with a timestamp error.
+    truncated frame that arrives that way is skipped; it must not end the
+    take with a timestamp error.
     """
     b = av.InputBuffer()
     b.put("video", 0, b"\xff\xd8" + b"\x00" * 40)  # no EOI, and stamp 0
@@ -543,8 +546,8 @@ def test_record_av_encodes_with_the_resolved_encoder(tmp_path, with_audio):
 
     Every other encode test in this file stubs the encoder process. This one
     runs the concat list and the encode command through the binary that
-    ``ffmpeg_executable()`` finds: the imageio-ffmpeg wheel in A3's image and
-    the apt ffmpeg in S10's. It is skipped where neither is installed.
+    ``ffmpeg_executable()`` finds: the apt ffmpeg in the S10 image, or one on
+    PATH elsewhere. It is skipped where none is installed.
     """
     executable = _real_encoder()
     monkey = pytest.MonkeyPatch()

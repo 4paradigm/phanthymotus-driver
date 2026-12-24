@@ -5,6 +5,10 @@ ffmpeg concat list and encode command, the hidden-temp-file encode with cancel
 and timeout, and :func:`record_av`, which collects, encodes and publishes one
 take.
 
+The loop was lifted from the A3 driver's recorder and is used by the S10 Pro
+card. A3, G1 and bumi still run their own copies; moving them onto this module
+is tracked in #999.
+
 The card supplies a :class:`RecordingHost` whose ``source`` is an input source
 with two methods: ``start(put)`` begins delivering video and audio and calls
 ``put(kind, stamp_ns, data)`` for each item, and ``stop()`` ends delivery.
@@ -55,9 +59,10 @@ class InputBuffer:
             if self.closed or self.error:
                 return
             if kind == "video" and not looks_like_jpeg(data):
-                # A truncated frame is skipped before its stamp is examined,
-                # as A3 always did: a broken frame must not end the take. The
-                # collector notices a stall if frames keep failing.
+                # A truncated frame is skipped before its stamp is examined:
+                # a broken frame must not end the take, whichever stamp it
+                # came with. The collector notices a stall if frames keep
+                # failing.
                 return
             if stamp_ns <= 0 or not -0.1 <= age <= 2.0:
                 self.error = RecordingError(

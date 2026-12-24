@@ -1,9 +1,9 @@
-"""A3's recorder wiring: the rclpy input node and the device's audio tap.
+"""Offline A/V timing, failure isolation, and real FFmpeg muxing checks.
 
-The recording loop, buffering and encoding are tested once in
-``tests/test_common_av_recording.py`` against the shared modules. This file covers
-what is A3's own: the node is created on the core-domain context, the audio tap
-feeds the buffer, and the input source is started and stopped around a take.
+A3 的 av_recording 与 G1 同源（`unitree/g1/av_recording.py` 为原始实现）。
+A3 的 capture 端点标称 16 kHz，实际每 10 ms 只给 128 个采样（12.8 kHz），
+burst 合并因此除了对齐时钟还要把采样补齐到墙钟（见 media_collect 的
+AudioBurstAssembler）。本文件只测离线时间线 + 编码命令，不接 ROS。
 """
 
 from array import array
@@ -14,9 +14,9 @@ import threading
 import time
 import types
 
-from common import av_recording as av
-from common import media_collect as mc
-from agibot.A3 import av_recording as a3
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import av_recording as av
+import media_collect as mc
 
 
 class StubSession(av.sa.RecordingSession):
@@ -51,6 +51,194 @@ def stub_encoder(monkeypatch, popen):
     monkeypatch.setattr(av, "subprocess", subprocess_stub)
 
 
+def test_fixed_duration_limits_samples():
+    """超过 duration 的 PCM 被截到 limit。"""
+    import io
+    import wave
+    raw = io.BytesIO()
+    wav = wave.open(raw, "wb")
+    t = mc.AudioTimeline(wav, 10_000_000_000, 10)
+    for i in range(120):
+        t.add(10_000_000_000 + i * 100_000_000, pcm(1600))
+    info = t.finish()
+    assert info["audio_samples"] == 10 * 16000
+
+
+def test_audio_gap_detection():
+    """500ms 间隔 > 250ms 阈值 → 报错。"""
+    import io
+    import wave
+    raw = io.BytesIO()
+    wav = wave.open(raw, "wb")
+    t = mc.AudioTimeline(wav, 10_000_000_000, 10)
+    t.add(10_000_000_000, pcm(1600))
+    try:
+        t.add(10_000_000_000 + int(0.5e9), pcm(1600))  # 500ms 间隔 > 250ms
+    except av.RecordingError as e:
+        assert "gap exceeded" in str(e)
+    else:
+        raise AssertionError("expected RecordingError")
+
+
+def test_missing_audio_fails():
+    """完全没有 PCM → AUDIO_UNAVAILABLE。"""
+    import io
+    import wave
+    raw = io.BytesIO()
+    wav = wave.open(raw, "wb")
+    t = mc.AudioTimeline(wav, 10_000_000_000, 10)
+    try:
+        t.finish()
+    except av.RecordingError as e:
+        assert "No microphone" in str(e)
+    else:
+        raise AssertionError("expected RecordingError")
+
+
+def test_all_zero_audio_fails():
+    """12s 全零 PCM → AUDIO_NO_SIGNAL（有样本但无声）。"""
+    import io
+    import wave
+    raw = io.BytesIO()
+    wav = wave.open(raw, "wb")
+    t = mc.AudioTimeline(wav, 10_000_000_000, 10)
+    for i in range(120):
+        t.add(10_000_000_000 + i * 100_000_000, pcm(1600, 0))
+    try:
+        t.finish()
+    except av.RecordingError as e:
+        assert "Only zero PCM" in str(e)
+    else:
+        raise AssertionError("expected RecordingError")
+
+
+def test_overlapping_packet_trimmed():
+    """32ms 块铺满 1s：position 截到 limit，无 gap、无重叠标记。"""
+    import io
+    import wave
+    raw = io.BytesIO()
+    wav = wave.open(raw, "wb")
+    t = mc.AudioTimeline(wav, 10_000_000_000, 1)
+    for i in range(32):
+        t.add(10_000_000_000 + i * 32_000_000, pcm(512))  # 0–1.024s 连续 32ms 块
+    info = t.finish()
+    assert info["audio_samples"] == 16000
+    # finish 把 position 补齐到 limit = 16000，pad 的 0.008s 是「补齐」不是 gap。
+    assert info["audio_gap_s"] <= 0.01
+    assert info["audio_overlap_trim_s"] == 0.0
+
+
+def test_backwards_stamp_rejected():
+    """时间戳倒退 → 报错。"""
+    import io
+    import wave
+    raw = io.BytesIO()
+    wav = wave.open(raw, "wb")
+    t = mc.AudioTimeline(wav, 10_000_000_000, 1)
+    t.add(10_032_000_000, pcm(512))
+    try:
+        t.add(10_000_000_000, pcm(512))  # 倒退 32ms
+    except av.RecordingError as e:
+        assert e.code == "INVALID_MEDIA_TIMESTAMP"
+    else:
+        raise AssertionError("expected RecordingError")
+
+
+def test_input_buffer_odd_audio_rejected():
+    """奇数长度的 PCM 视为非法音频。"""
+    b = av.InputBuffer()
+    b.put("audio", time.time_ns(), b"\0" * 101)
+    try:
+        b.get(0)
+    except av.RecordingError as e:
+        assert "INVALID_AUDIO" == e.code
+    else:
+        raise AssertionError("expected InvalidAudio")
+
+
+def test_input_buffer_overlong_audio_rejected():
+    """超过 3200 字节的音频块视为非法。"""
+    b = av.InputBuffer()
+    b.put("audio", time.time_ns(), b"\0" * (av.RATE * 2 + 1))
+    try:
+        b.get(0)
+    except av.RecordingError as e:
+        assert "INVALID_AUDIO" == e.code
+    else:
+        raise AssertionError("expected InvalidAudio")
+
+
+def test_input_buffer_invalid_media_timestamp():
+    """stamp <= 0 的样本不通过。"""
+    b = av.InputBuffer()
+    b.put("video", 0, jpeg())
+    try:
+        b.get(0)
+    except av.RecordingError as e:
+        assert "INVALID_MEDIA_TIMESTAMP" == e.code
+    else:
+        raise AssertionError("expected InvalidMediaTimestamp")
+
+
+def test_encoder_command_matches_h264_aac():
+    """编码命令与 G1 一致：H.264 + AAC + faststart。"""
+    cmd = av.encoder_command(
+        Path("/tmp/a.jpg"), Path("/tmp/a.wav"), Path("/tmp/out.mp4"), 10.0)
+    assert "libx264" in cmd
+    assert "aac" in cmd
+    assert cmd[-1] == "/tmp/out.mp4"
+    assert cmd[0] == "ffmpeg"
+
+
+def test_encoder_command_uses_fps_mode_not_vsync():
+    """The pinned ffmpeg 9 wheel rejects -vsync ("Unrecognized option") and the
+    whole encode fails before writing a frame; -fps_mode is its replacement."""
+    for audio in (Path("/tmp/a.wav"), None):
+        cmd = av.encoder_command(Path("/tmp/a.jpg"), audio, Path("/tmp/out.mp4"), 10.0)
+        assert "-fps_mode" in cmd
+        assert cmd[cmd.index("-fps_mode") + 1] == "vfr"
+        assert "-vsync" not in cmd
+
+
+def test_encoder_command_runs_the_given_executable():
+    cmd = av.encoder_command(Path("/tmp/a.jpg"), None, Path("/tmp/out.mp4"), 10.0,
+                             executable="/opt/ffmpeg/bin/ffmpeg")
+    assert cmd[0] == "/opt/ffmpeg/bin/ffmpeg"
+
+
+def test_the_encode_runs_the_resolved_executable(tmp_path, monkeypatch):
+    seen = {}
+
+    class Done:
+        stdin, returncode = None, None
+
+        def __init__(self, cmd):
+            self.cmd = cmd
+            seen["cmd"] = cmd
+
+        def poll(self):
+            if self.returncode is None:
+                Path(self.cmd[-1]).write_bytes(b"mp4")
+                self.returncode = 0
+            return self.returncode
+
+    monkeypatch.setattr(av, "ffmpeg_executable", lambda: "/pinned/ffmpeg")
+    stub_encoder(monkeypatch, lambda cmd, **kwargs: Done(cmd))
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    (spool / "000000.jpg").write_bytes(jpeg())
+    av._encode(StubSession(), spool, [(0.0, "000000.jpg")], tmp_path, None)
+    assert seen["cmd"][0] == "/pinned/ffmpeg"
+
+
+def test_missing_encoder_reports_unavailable_before_spawning(tmp_path, monkeypatch):
+    import pytest
+    monkeypatch.setattr(av, 'ffmpeg_executable', lambda: None)
+    monkeypatch.setattr(av.subprocess, 'Popen', lambda *a, **kw: pytest.fail('encoder was not available'))
+    with pytest.raises(av.RecordingError) as failure:
+        av._encode(StubSession(), tmp_path, [], tmp_path)
+    assert failure.value.code == 'ENCODER_UNAVAILABLE'
+
 def test_input_node_uses_the_given_context(monkeypatch):
     """A3 initialises only its named contexts; the default one is never rclpy.init'd."""
     import types
@@ -82,7 +270,7 @@ def test_input_node_uses_the_given_context(monkeypatch):
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
     context = object()
-    a3.make_input_node("/cam", "/mic", lambda kind, stamp, data: None, context=context)
+    av.make_input_node("/cam", "/mic", av.InputBuffer(), context=context)
     assert created == [("a3_av_capture", context)]
 
 
@@ -101,11 +289,11 @@ def test_mp4_is_published_only_after_a_successful_encode(tmp_path, monkeypatch):
     released = threading.Event()
     started = {}
 
-    def fake_node(video_topic, audio_topic, put, context=None, subscribe_audio=True):
+    def fake_node(video_topic, audio_topic, buffer, context=None, subscribe_audio=True):
         started["subscribe_audio"] = subscribe_audio
         return types.SimpleNamespace(destroy_node=lambda: None)
 
-    monkeypatch.setattr(a3, "make_input_node", fake_node)
+    monkeypatch.setattr(av, "make_input_node", fake_node)
 
     class FakeProcess:
         """Stands in for Popen, so it answers the questions the real cleanup
@@ -135,15 +323,12 @@ def test_mp4_is_published_only_after_a_successful_encode(tmp_path, monkeypatch):
     stub_encoder(monkeypatch, fake_popen)
     tap = queue.Queue()
     host = av.RecordingHost(
-        output_dir=tmp_path,
-        source=a3.RosNodeInput(
-            camera_topic="/cam", audio_topic="/mic",
-            executor=types.SimpleNamespace(context=object(),
-                                           add_node=lambda node: None,
-                                           remove_node=lambda node: None),
-            audio_tap_register=lambda: tap,
-            audio_tap_unregister=lambda q: started.setdefault("tap_unregistered", True)),
-        origin_delay_s=a3.RECORD_START_DELAY_S, assembler=a3.AudioBurstAssembler)
+        output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
+        executor=types.SimpleNamespace(context=object(),
+                                       add_node=lambda node: None,
+                                       remove_node=lambda node: None),
+        audio_tap_register=lambda: tap,
+        audio_tap_unregister=lambda q: started.setdefault("tap_unregistered", True))
     session = StubSession()
     result = {}
     worker = threading.Thread(
@@ -182,19 +367,21 @@ def test_publish_failure_keeps_the_existing_recording(tmp_path, monkeypatch):
 
     def fake_encode(session, spool_dir, frames, output_dir, audio_path=None):
         session.set_temp_output(temp)
-        return existing, temp, len(frames)  # (final, temp, frames encoded)
+        return existing, temp
 
     def fail_publish(temporary, destination):
         raise FileExistsError
 
-    # One spooled frame: the recorder refuses to encode a take with no frames.
     monkeypatch.setattr(av, "collect", lambda *a, **k: types.SimpleNamespace(
-        frames=[(0.0, "000000.jpg")], audio_info={}))
-    monkeypatch.setattr(a3, "make_input_node", lambda *a, **k: types.SimpleNamespace(
+        frames=[], audio_info={}))
+    monkeypatch.setattr(av, "make_input_node", lambda *a, **k: types.SimpleNamespace(
         destroy_node=lambda: None))
     monkeypatch.setattr(av, "_encode", fake_encode)
     monkeypatch.setattr(av.sa, "publish_file", fail_publish)
-    host = host_for(tmp_path)
+    host = av.RecordingHost(
+        output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
+        executor=types.SimpleNamespace(context=None, add_node=lambda node: None,
+                                       remove_node=lambda node: None))
     result = av.record_av(host, StubSession())
     assert result["ok"] is False and result["code"] == "FILE_EXISTS"
     assert existing.read_bytes() == b"earlier recording"
@@ -224,11 +411,9 @@ class FailedEncoder:
 
 def host_for(tmp_path):
     return av.RecordingHost(
-        output_dir=tmp_path,
-        source=a3.RosNodeInput(camera_topic="/cam", audio_topic="/mic",
-                               executor=types.SimpleNamespace(context=None, add_node=lambda node: None,
-                                                              remove_node=lambda node: None)),
-        origin_delay_s=a3.RECORD_START_DELAY_S, assembler=a3.AudioBurstAssembler)
+        output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
+        executor=types.SimpleNamespace(context=None, add_node=lambda node: None,
+                                       remove_node=lambda node: None))
 
 
 def test_a_failed_encode_removes_the_temp_and_reports_ffmpegs_error(tmp_path, monkeypatch):
@@ -237,7 +422,7 @@ def test_a_failed_encode_removes_the_temp_and_reports_ffmpegs_error(tmp_path, mo
         return types.SimpleNamespace(frames=[(0.0, "000000.jpg")], audio_info={})
 
     monkeypatch.setattr(av, "collect", fake_collect)
-    monkeypatch.setattr(a3, "make_input_node", lambda *a, **k: types.SimpleNamespace(
+    monkeypatch.setattr(av, "make_input_node", lambda *a, **k: types.SimpleNamespace(
         destroy_node=lambda: None))
     seen = {}
 
@@ -258,7 +443,7 @@ def test_cancelling_during_the_encode_removes_the_temp(tmp_path, monkeypatch):
         return types.SimpleNamespace(frames=[(0.0, "000000.jpg")], audio_info={})
 
     monkeypatch.setattr(av, "collect", fake_collect)
-    monkeypatch.setattr(a3, "make_input_node", lambda *a, **k: types.SimpleNamespace(
+    monkeypatch.setattr(av, "make_input_node", lambda *a, **k: types.SimpleNamespace(
         destroy_node=lambda: None))
     started, stopped = threading.Event(), threading.Event()
     seen = {}
@@ -308,7 +493,7 @@ def test_audio_tap_feeds_the_input_buffer():
     stamp_ns = time.time_ns()
     tap.put((stamp_ns, pcm(512)))  # 32 ms at 16 kHz
     stop = threading.Event()
-    thread = threading.Thread(target=a3._pump_audio_tap, args=(tap, buffer.put, stop))
+    thread = threading.Thread(target=av._pump_audio_tap, args=(tap, buffer, stop))
     thread.start()
     try:
         item = buffer.get(1.0)
@@ -327,20 +512,29 @@ def test_record_av_subscribes_in_the_core_domain(tmp_path, monkeypatch):
     import types
     seen = {}
 
-    def fake_make_input_node(video_topic, audio_topic, put, context=None, **kwargs):
+    def fake_make_input_node(video_topic, audio_topic, buffer, context=None, **kwargs):
         seen["context"] = context
         raise RuntimeError("abort before collecting")
 
-    monkeypatch.setattr(a3, "make_input_node", fake_make_input_node)
+    monkeypatch.setattr(av, "make_input_node", fake_make_input_node)
     host = av.RecordingHost(
-        output_dir=tmp_path,
-        source=a3.RosNodeInput(camera_topic="/cam", audio_topic="/mic",
-                               executor=types.SimpleNamespace(context="core-domain-context")))
+        output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
+        executor=types.SimpleNamespace(context="core-domain-context"))
     session = StubSession()
     result = av.record_av(host, session)
     assert seen["context"] == "core-domain-context"
     assert result["ok"] is False
     assert "abort before collecting" in result["message"]
+
+
+# -- 需求一/二：无声录像、编码档位 --
+
+def test_encoder_command_video_only_has_no_audio_stream():
+    cmd = av.encoder_command(Path("/tmp/a.jpg"), None, Path("/tmp/out.mp4"), 10.0)
+    assert "aac" not in cmd
+    assert cmd.count("-i") == 1
+    assert "-map" in cmd and "1:a:0" not in cmd
+    assert "-crf" in cmd
 
 
 def test_video_only_recording_never_opens_the_audio_path(tmp_path, monkeypatch):
@@ -356,11 +550,11 @@ def test_video_only_recording_never_opens_the_audio_path(tmp_path, monkeypatch):
 
     monkeypatch.setattr(av, "collect", fake_collect)
 
-    def fake_node(video_topic, audio_topic, put, context=None, subscribe_audio=True):
+    def fake_node(video_topic, audio_topic, buffer, context=None, subscribe_audio=True):
         started["subscribe_audio"] = subscribe_audio
         return types.SimpleNamespace(destroy_node=lambda: None)
 
-    monkeypatch.setattr(a3, "make_input_node", fake_node)
+    monkeypatch.setattr(av, "make_input_node", fake_node)
 
     class FakeProcess:
         """Stands in for Popen, so it answers the questions the real cleanup
@@ -389,16 +583,12 @@ def test_video_only_recording_never_opens_the_audio_path(tmp_path, monkeypatch):
 
     stub_encoder(monkeypatch, fake_popen)
     host = av.RecordingHost(
-        output_dir=tmp_path,
-        source=a3.RosNodeInput(
-            camera_topic="/cam", audio_topic="/mic",
-            executor=types.SimpleNamespace(context=object(),
-                                           add_node=lambda node: None,
-                                           remove_node=lambda node: None),
-            audio_tap_register=lambda: started.setdefault("tap_registered", True),
-            audio_tap_unregister=lambda tap: None,
-            collect_audio=False),
-        origin_delay_s=a3.RECORD_START_DELAY_S, assembler=a3.AudioBurstAssembler)
+        output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
+        executor=types.SimpleNamespace(context=object(),
+                                       add_node=lambda node: None,
+                                       remove_node=lambda node: None),
+        audio_tap_register=lambda: started.setdefault("tap_registered", True),
+        audio_tap_unregister=lambda tap: None)
     result = {}
     worker = threading.Thread(
         target=lambda: result.update(av.record_av(
@@ -431,14 +621,13 @@ def test_mid_take_interruption_wins_over_the_probe_state(tmp_path, monkeypatch):
     spool.mkdir(parents=True)
     temp = spool / "a.mp4"
     temp.write_bytes(b"mp4")
-    monkeypatch.setattr(av, "_encode",
-                        lambda *args, **kwargs: (tmp_path / "videos" / "a.mp4", temp, len(args[2])))
-    monkeypatch.setattr(a3.RosNodeInput, "start", lambda self, put: None)
-    monkeypatch.setattr(a3.RosNodeInput, "stop", lambda self: None)
-    host = av.RecordingHost(
-        output_dir=tmp_path,
-        source=a3.RosNodeInput(camera_topic="/cam", audio_topic="/mic", executor=None),
-        origin_delay_s=a3.RECORD_START_DELAY_S, assembler=a3.AudioBurstAssembler)
+    monkeypatch.setattr(av, "_encode", lambda *args, **kwargs: (tmp_path / "videos" / "a.mp4", temp))
+    monkeypatch.setattr(av, "_open_node", lambda *args, **kwargs: None)
+    monkeypatch.setattr(av, "_close_node", lambda *args, **kwargs: None)
+    host = types.SimpleNamespace(
+        output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
+        executor=None, context=None, audio_tap_register=None,
+        audio_tap_unregister=None)
     result = av.record_av(
         host, StubSession(),
         audio_meta={"audio_source": "external", "audio_state": "ok",
