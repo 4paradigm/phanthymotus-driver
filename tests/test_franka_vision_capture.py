@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import shutil
 import ssl
@@ -117,6 +118,7 @@ def test_selects_existing_rgb_and_saves_a_real_jpeg(capture, jpeg, monkeypatch):
     camera.rgb_sources.return_value = {"wrist": route("wrist"), "overhead": route("overhead")}
     tool, = card.get_tools()
     assert tool["inputSchema"]["x-completion"]["actions"] == ["record_video"]
+    assert tool["inputSchema"]["x-completion"]["timeout"] == 90
     assert "configSchema" not in tool
     instance = tool["inputSchema"]["properties"]["external_instance_id"]
     assert "default" not in instance
@@ -618,6 +620,43 @@ def test_encoder_reports_stderr_when_closing_broken_pipe():
     process.stdin.close.side_effect = BrokenPipeError()
     with pytest.raises(RuntimeError, match="invalid JPEG marker"):
         capture_encoder._finish_encoder(process, BytesIO(b"invalid JPEG marker"), threading.Event())
+
+
+def test_encoder_pipe_closes_between_poll_and_write():
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb", buffering=0) as pipe:
+        process = Mock(stdin=pipe)
+        process.poll.return_value = None
+        assert not capture_encoder._write_encoder_frame(process, b"frame", threading.Event())
+
+
+@pytest.mark.parametrize("extra_frame", [False, True])
+def test_early_encoder_success_still_validates_output(tmp_path, monkeypatch, extra_frame):
+    path = tmp_path / "clip.mp4"
+    session = SimpleNamespace(duration_s=1, cancel_event=threading.Event(), set_process=Mock())
+    # The encoder finishes just before either a regular write or the final boundary.
+    script = ("import pathlib, sys; assert sys.stdin.buffer.read(2) == b'ab'; "
+              "pathlib.Path(sys.argv[1]).write_bytes(b'encoded')")
+    monkeypatch.setattr(capture_encoder, "_mjpeg_h264_command",
+                        lambda *args: [sys.executable, "-c", script, str(path)])
+    probe = Mock(return_value=1.0)
+    monkeypatch.setattr(capture_encoder, "_probe_silent_h264", probe)
+    check_source = Mock()
+
+    def frames():
+        yield b"a"
+        yield b"b"
+        process = session.set_process.call_args.args[0]
+        assert process.wait(timeout=3) == 0
+        if extra_frame:
+            yield b"c"
+        check_source()
+
+    assert capture_encoder.encode_mjpeg_h264(session, path, 15, frames()) == (1.0, 2)
+    check_source.assert_called_once_with()
+    probe.assert_called_once_with(path, 1, 15)
+    assert path.read_bytes() == b"encoded"
 
 
 def test_early_encoder_exit_preserves_reason_and_cleans_output(capture, jpeg, monkeypatch, tmp_path):

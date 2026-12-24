@@ -28,7 +28,7 @@ def _mjpeg_h264_command(path, duration, fps):
 
 
 def _write_encoder_frame(process, data, cancel):
-    """Write one frame to a nonblocking encoder pipe with a bounded wait."""
+    """Return False if the encoder closed its pipe before the full frame was written."""
     pending = memoryview(data)
     deadline = time.monotonic() + 3
     while pending:
@@ -37,12 +37,15 @@ def _write_encoder_frame(process, data, cancel):
         if time.monotonic() >= deadline:
             raise RuntimeError("ffmpeg frame write timed out")
         if process.poll() is not None:
-            raise BrokenPipeError("ffmpeg stopped accepting RGB frames")
+            return False
         if select.select([], [process.stdin], [], 0.1)[1]:
             try:
                 pending = pending[os.write(process.stdin.fileno(), pending):]
             except BlockingIOError:
                 continue
+            except BrokenPipeError:
+                return False
+    return True
 
 
 def _probe_silent_h264(file, requested, fps):
@@ -101,18 +104,24 @@ def encode_mjpeg_h264(session, path, fps, frames):
         try:
             os.set_blocking(process.stdin.fileno(), False)
             count = 0
+            finished = False
             for data in frames:
-                _write_encoder_frame(process, data, session.cancel_event)
-                count += 1
+                if finished:
+                    # Keep checking source freshness and cancellation until the deadline.
+                    continue
+                if _write_encoder_frame(process, data, session.cancel_event):
+                    count += 1
+                else:
+                    # -frames:v can be satisfied before the input ends. Check the
+                    # exit status now and still require the complete MP4 probe below.
+                    _finish_encoder(process, errors, session.cancel_event)
+                    finished = True
             if not count or (count == 1 and fps * session.duration_s > 1):
                 raise RuntimeError("Not enough fresh RGB frames to record video")
-            # Give the MJPEG demuxer a boundary to flush the last packet.
-            _write_encoder_frame(process, data, session.cancel_event)
-        except BrokenPipeError:
-            _finish_encoder(process, errors, session.cancel_event)
-            raise RuntimeError("ffmpeg stopped accepting RGB frames") from None
-        else:
-            _finish_encoder(process, errors, session.cancel_event)
+            if not finished:
+                # An extra MJPEG boundary only flushes a still-open encoder.
+                _write_encoder_frame(process, data, session.cancel_event)
+                _finish_encoder(process, errors, session.cancel_event)
         finally:
             terminate_process(process)
             session.set_process(None)

@@ -171,7 +171,8 @@ class VisionCapturePlugin:
                            "default": self._default_duration},
         })
         schema["additionalProperties"] = False
-        schema["x-completion"] = {"actions": ["record_video"], "timeout": self._max_duration + 40}
+        # Allow for admission, first frame, encoder shutdown, probing and ACP retries.
+        schema["x-completion"] = {"actions": ["record_video"], "timeout": self._max_duration + 60}
         return [tool(self.PREFIX, "actuator",
                      "Save a fresh FR3 RGB JPEG or a silent H.264 MP4 from an active ext_camera.",
                      schema)]
