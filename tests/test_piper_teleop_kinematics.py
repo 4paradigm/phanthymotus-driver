@@ -272,3 +272,41 @@ def test_kinematics_reuses_user_motion_rotation_and_euler():
     kin = _PiperKinematics()
     _, rot, _ = kin.fk_and_jacobian(np.radians([0.0, 80.0, -75.0, 0.0, 40.0, 0.0]))
     assert np.allclose(rot, np.asarray(rotation(euler(rot)), dtype=float), atol=1e-9)
+
+
+def test_blocked_pure_rotation_reports_actual_guard_without_path_guard(monkeypatch):
+    kin = _PiperKinematics()
+    lo, hi = _soft_bounds_rad([(-150, 150), (0, 180), (-170, 0), (-100, 100), (-70, 70), (-120, 120)], 2)
+
+    # (a) Real pose where pure pitch is suppressed by floor_guard in _step.
+    q_ws = np.radians([1.8, 140.18, -119.03, 52.68, 3.49, -82.82])
+    pos_ws, rot_ws, _ = kin.fk_and_jacobian(q_ws)
+    ws = dict(z_min_m=0.154528, r_min_m=0.15, r_max_m=0.65)
+    *_, applied, guards, _, _ = kin.step(q_ws, pos_ws, rot_ws, (0.0, 0.0, 0.0, 0.0, 0.35, 0.0), 0.05, lo, hi, **ws)
+    assert not any(applied)
+    assert 'floor_guard' in guards and 'path_guard' not in guards
+
+    # (b) Real pose with J4/J5/J6 at upper soft limits: pure roll reports joint_limit_guard without path_guard.
+    q_jl = np.radians([0.0, 80.0, -75.0, 98.0, 68.0, 118.0])
+    pos_jl, rot_jl, _ = kin.fk_and_jacobian(q_jl)
+    *_, applied, guards, limited, _ = kin.step(q_jl, pos_jl, rot_jl, (0.0, 0.0, 0.0, 0.35, 0.0, 0.0), 0.05, lo, hi, **SITE)
+    assert not any(applied)
+    assert 'joint_limit_guard' in guards and 'path_guard' not in guards
+    assert limited
+
+    # (c) When _step suppresses pure rotation due to ik_residual, keep that guard.
+    def fake_step(q_rad, tgt_pos, tgt_rot, twist, dt, lo_r, hi_r, pos, rot, jac, smin, workspace):
+        return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, ['ik_residual'], [], smin
+
+    monkeypatch.setattr(kin, '_step', fake_step)
+    *_, applied, guards, _, _ = kin.step(q_ws, pos_ws, rot_ws, (0.0, 0.0, 0.0, 0.0, 0.0, 0.15), 0.05, lo, hi, **SITE)
+    assert not any(applied)
+    assert 'ik_residual' in guards and 'path_guard' not in guards
+    monkeypatch.undo()
+
+    # (d) Real pose where _step returns a nonzero rotation candidate rejected by follows_pivot -> still path_guard.
+    q_pivot = np.radians([7.65, 34.48, -55.95, 5.43, 64.4, 8.52])
+    pos_p, rot_p, _ = kin.fk_and_jacobian(q_pivot)
+    *_, applied, guards, _, _ = kin.step(q_pivot, pos_p, rot_p, (0.0, 0.0, 0.0, 0.0, 0.0, 0.15), 0.05, lo, hi, **SITE)
+    assert not any(applied)
+    assert 'path_guard' in guards

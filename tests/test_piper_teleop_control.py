@@ -2337,6 +2337,8 @@ def test_dual_primary_block_motion_guards_right_arm_when_left_disarmed(monkeypat
 
         res = env.runtime.motion_permission('block_motion')
         assert res['motion_enabled'] is False
+        assert res['operation_stopping'] is True
+        assert env.card.right.runtime.cancel.is_set()
         assert env.card.right.runtime.motion_enabled is True
         right_gate.release()
         _wait_info(env, lambda s: s['arms']['right']['hardware_state'] == 'disarmed')
@@ -2349,3 +2351,147 @@ def test_dual_primary_block_motion_guards_right_arm_when_left_disarmed(monkeypat
                                                workspace_clear=True, take_control=True))
     finally:
         env.cleanup()
+
+
+def test_dual_primary_stop_paths_cancel_right_arm(monkeypatch):
+    from agilex.piper.arm_control import ArmControlPlugin
+    from agilex.piper.device import PiperPlugin
+
+    triggers = (
+        ('ten_halt', lambda env: PiperPlugin.halt(env.runtime, 'arm')),
+        ('arm_halt', lambda env: ArmControlPlugin.halt(env.runtime, 'arm')),
+        ('unified_stop_motion', lambda env: env.bundle.dispatch('arm_control', {'action': 'stop_motion'})),
+        ('request_stop', lambda env: env.runtime.request_stop()),
+    )
+
+    for action_name, trigger in triggers:
+        # (a) Right arm streaming while both arms are armed.
+        wall = [time.time()]
+        monkeypatch.setattr(time, 'time', lambda: wall[0])
+        env = _make_hw_env(monkeypatch, DUAL)
+        try:
+            left_gate, right_gate = _arm_settled_pair(monkeypatch, env, wall)
+            env.feed(True, {'ly': 1.0}, {'l1': False, 'r1': True})
+            right_gate.step(2)
+            assert env.card.right.snapshot_info()['applied_frames'] >= 2
+
+            res = trigger(env)
+            assert res['operation_stopping'] is True
+            if action_name in ('ten_halt', 'arm_halt'):
+                assert res['state'] == 'stopping'
+                assert res['active_card'] == pad.NAME
+            elif action_name == 'unified_stop_motion':
+                assert res['state'] == 'stopping'
+                assert env.runtime.task['state'] == 'idle'
+            assert env.card.right.runtime.cancel.is_set()
+
+            right_gate.release()
+            left_gate.release()
+            done = _wait_info(env, lambda s: all(a['hardware_state'] == 'disarmed' for a in s['arms'].values()))
+            assert done['arms']['right']['hold_submitted'] is True
+        finally:
+            env.cleanup()
+
+        # (b) Left arm disarmed while right arm is armed.
+        env = _make_hw_env(monkeypatch, DUAL)
+        try:
+            right_gate = _StepGate(monkeypatch, env.card.right)
+            env.feed(False)
+            env.bundle.dispatch(pad.NAME, dict(action='arm', side='right', workspace_clear=True, take_control=True))
+            right_gate.wait_boundary()
+            assert env.card.left.hardware_state() == 'disarmed'
+            assert env.card.right.hardware_state() == 'armed'
+
+            photo_stop = env.runtime.request_stop('piper_photo')
+            assert photo_stop['operation_stopping'] is False
+            assert not env.card.right.runtime.cancel.is_set()
+
+            res = trigger(env)
+            assert res['operation_stopping'] is True
+            if action_name in ('ten_halt', 'arm_halt'):
+                assert res['state'] == 'stopping'
+                assert res['active_card'] == pad.NAME
+            elif action_name == 'unified_stop_motion':
+                assert res['state'] == 'stopping'
+                assert env.runtime.task['state'] == 'idle'
+            assert env.card.right.runtime.cancel.is_set()
+
+            right_gate.release()
+            _wait_info(env, lambda s: s['arms']['right']['hardware_state'] == 'disarmed')
+        finally:
+            env.cleanup()
+
+
+def test_fallback_validator_and_consume_allow_optional_extra_controls(monkeypatch):
+    stub = SimpleNamespace(
+        COMMAND_SCHEMA=pad.contract.COMMAND_SCHEMA,
+        MAX_WIRE_BYTES=pad.contract.MAX_WIRE_BYTES,
+        validate_controls=pad.contract.validate_controls,
+        host_clock_id=pad.contract.host_clock_id,
+    )
+    monkeypatch.setattr(pad, 'contract', stub)
+    now = 1_000_000_000
+    base_axes = {k: {'available': True, 'value': [0.0]} for k in (*pad.AXES, 'l2', 'r2')}
+    base_buttons = {k: {'available': True, 'pressed': False} for k in pad.BUTTONS}
+    frame = {
+        'schema': stub.COMMAND_SCHEMA, 'kind': 'gamepad', 'instance_id': 'dev', 'device_id': 'ds',
+        'clock_id': 'clk', 'sequence': 1, 'connection_epoch': 1, 'space_epoch': 1,
+        'received_monotonic_ns': now, 'last_event_monotonic_ns': now,
+        'active': False, 'connected': True, 'deadman_left': False, 'deadman_right': False, 'boost': False,
+        'controls': {
+            'axes': {
+                **base_axes,
+                'touchpad': {'available': True, 'value': [0.2, -0.3]},
+                'opt_unavail': {'available': False},
+            },
+            'buttons': {
+                **base_buttons,
+                'mute': {'available': True, 'value': 0.5},
+                'opt_btn': {'available': False},
+            },
+        },
+    }
+    assert pad._validate(frame, 'clk', now) is frame
+
+    card = pad.TeleopControl(None, {'teleop_control': {'enabled': True}})
+    card._consume(frame, now)
+    assert card.snapshot_info()['input_state'] == 'ready'
+
+    t2 = now + 20_000_000
+    active_frame = {
+        **frame,
+        'sequence': 2,
+        'received_monotonic_ns': t2,
+        'last_event_monotonic_ns': t2,
+        'active': True,
+        'deadman_left': True,
+        'controls': {
+            'axes': {**frame['controls']['axes'], 'ly': {'available': True, 'value': [1.0]}},
+            'buttons': {**frame['controls']['buttons'], 'l1': {'available': True, 'pressed': True}},
+        },
+    }
+    assert pad._validate(active_frame, 'clk', t2) is active_frame
+    card._consume(active_frame, t2)
+    active_info = card.snapshot_info()
+    assert active_info['input_state'] == 'active'
+    assert active_info['twist'][0] > 0.0
+
+    missing_axis = {
+        **frame,
+        'controls': {
+            'axes': {k: v for k, v in base_axes.items() if k != 'lx'},
+            'buttons': base_buttons,
+        },
+    }
+    with pytest.raises(ValueError, match='invalid_gamepad_axes'):
+        pad._validate(missing_axis, 'clk', now)
+
+    missing_button = {
+        **frame,
+        'controls': {
+            'axes': base_axes,
+            'buttons': {k: v for k, v in base_buttons.items() if k != 'ps'},
+        },
+    }
+    with pytest.raises(ValueError, match='invalid_gamepad_buttons'):
+        pad._validate(missing_button, 'clk', now)

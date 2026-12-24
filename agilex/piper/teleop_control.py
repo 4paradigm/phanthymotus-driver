@@ -147,14 +147,15 @@ def _validate(frame, clock, now):
             raise ValueError('invalid_gamepad_flag')
     controls = contract.validate_controls(frame.get('controls'))
     axes, buttons = controls.get('axes', {}), controls.get('buttons', {})
-    if set(axes) != {*AXES, 'l2', 'r2'} or any(
-            not a['available'] or len(a['value']) != 1 for a in axes.values()):
+    req_axes = (*AXES, 'l2', 'r2')
+    if not set(req_axes).issubset(axes) or any(
+            not axes[k]['available'] or len(axes[k]['value']) != 1 for k in req_axes):
         raise ValueError('invalid_gamepad_axes')
     if any(axes[k]['value'][0] < 0 for k in ('l2', 'r2')) or any(
             axes[k]['value'][0] not in (-1, 0, 1) for k in ('dpad_x', 'dpad_y')):
         raise ValueError('invalid_gamepad_range')
-    if set(buttons) != set(BUTTONS) or any(
-            not b['available'] or type(b.get('pressed')) is not bool for b in buttons.values()):
+    if not set(BUTTONS).issubset(buttons) or any(
+            not buttons[k]['available'] or type(buttons[k].get('pressed')) is not bool for k in BUTTONS):
         raise ValueError('invalid_gamepad_buttons')
     return frame
 
@@ -501,6 +502,10 @@ class TeleopControl:
         with self.lock:
             if self._hw_state not in ('disarmed', 'stop_unconfirmed'):
                 self._hw_cancel.set()
+
+    def signal_hw_cancel(self):
+        """Lock-free wake for a stop hook holding runtime.lifecycle while gate is locked."""
+        self._hw_cancel.set()
 
     def is_cancel_requested(self):
         return self._hw_cancel.is_set()
@@ -1088,7 +1093,7 @@ class TeleopControl:
         with self.lock:
             # #937 emits disconnected heartbeats before the first device epoch.
             # Never bind these placeholders or change a live session's owner.
-            curr_buttons = {k: b['pressed'] for k, b in frame['controls']['buttons'].items()}
+            curr_buttons = {k: frame['controls']['buttons'][k]['pressed'] for k in BUTTONS}
             if (frame['deadman_left'], frame['deadman_right']) != (curr_buttons['l1'], curr_buttons['r1']):
                 return self._block('invalid_input', error='Inconsistent gamepad deadman flags.')
             if frame['active'] and not (curr_buttons['l1'] or curr_buttons['r1']):
@@ -1159,7 +1164,7 @@ class TeleopControl:
                 self.boost_toggled = not self.boost_toggled
             self.boost_active = bool(frame['boost'] or self.boost_toggled)
 
-            axes = {k: a['value'][0] for k, a in frame['controls']['axes'].items()}
+            axes = {k: frame['controls']['axes'][k]['value'][0] for k in (*AXES, 'l2', 'r2')}
             target_twist = compute_twist(
                 axes,
                 boost_active=self.boost_active,

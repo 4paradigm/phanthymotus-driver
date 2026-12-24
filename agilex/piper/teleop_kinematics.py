@@ -226,7 +226,8 @@ class _PiperKinematics:
             if projected is not None:
                 return (q, tip, rotation, projected, goal_rot, tuple(x * scale for x in applied),
                         guards, limited, sigma_min)
-        guards.append('path_guard')
+        if any(applied) or not any(g != 'singularity_slowdown' for g in guards):
+            guards.append('path_guard')
         return q_rad, pos, rot, reference, rot.copy(), (0.0,) * 6, guards, limited, sigma_min
 
     def _step(self, q_rad, target_pos, target_rot, twist, dt, lo_rad, hi_rad,
@@ -272,6 +273,10 @@ class _PiperKinematics:
                     return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, guards, limited, sigma_min
                 guarded_twist = tuple(x * .5 for x in guarded_twist)
                 next_tgt_pos = new_pos.copy()
+            elif (not any(guarded_twist[:3])
+                  and np.dot(_log_so3(new_rot @ rot.T), guarded_twist[3:])
+                  <= 1e-9 * np.linalg.norm(guarded_twist[3:])):
+                return q_rad, pos, rot, pos.copy(), rot.copy(), (0.0,) * 6, guards, limited, sigma_min
             # Do not integrate wrist error while yielding at a joint limit.
             next_tgt_rot = new_rot.copy()
 

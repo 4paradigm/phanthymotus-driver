@@ -221,6 +221,9 @@ class PiperPlugin(PiperRuntime):
                 self.cancel.set()
                 if self.driver is not None and active != 'piper_photo':
                     self.driver.cancel_motion()
+            if 'teleop_control' in affected_cards and self._cancel_teleop_hooks():
+                affected = True
+                active = active or 'teleop_control'
         return {'state': 'stopping' if affected else 'idle', 'operation_stopping': affected,
                 'active_card': active, 'motor_torque_released': False,
                 'message': '已请求取消并尽力保持；请读取反馈和完成结果' if affected else '本驱动当前没有所选范围内的动作',

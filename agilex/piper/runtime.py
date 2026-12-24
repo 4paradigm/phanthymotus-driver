@@ -81,6 +81,7 @@ class PiperRuntime:
         self.cancel = threading.Event()
         self.closed = False
         self.stopped_cards = set()
+        self._teleop_cancel_hooks = []
         self.active_card = None
         self.active_object = None
         self.previews = Previews()
@@ -194,6 +195,18 @@ class PiperRuntime:
             else:
                 self.stopped_cards.discard(name)
 
+    def register_teleop_cancel_hook(self, hook):
+        with self.lifecycle:
+            self._teleop_cancel_hooks.append(hook)
+
+    def _cancel_teleop_hooks(self):
+        # Caller holds self.lifecycle.
+        affected = False
+        for hook in self._teleop_cancel_hooks:
+            if hook():
+                affected = True
+        return affected
+
     def request_stop(self, name=None):
         with self.lifecycle:
             if name is None:
@@ -210,6 +223,8 @@ class PiperRuntime:
                 self.previews.invalidate()
                 if self.driver is not None and self.active_card != "piper_photo":
                     self.driver.cancel_motion()
+            if name is None or name == "teleop_control":
+                affected = self._cancel_teleop_hooks() or affected
         return {"state": "idle", "operation_stopping": affected,
                 "motor_torque_released": False,
                 "note": "Best-effort hold only; not an emergency stop. CAN loss can prevent holding."}
@@ -412,6 +427,7 @@ class PiperRuntime:
                     self.cancel.set()
                     if self.driver is not None:
                         self.driver.cancel_motion()
+                affected = self._cancel_teleop_hooks() or affected
             return {"motion_enabled": False, "operation_stopping": affected,
                     "motor_torque_released": False, "executed": False,
                     "reminder": "运动许可已关闭；不会失能。失能仍需现场支撑确认。"}

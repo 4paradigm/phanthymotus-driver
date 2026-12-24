@@ -282,6 +282,9 @@ class ArmControlPlugin(PiperPlugin):
                 self.cancel.set()
                 if self.driver is not None and active != "piper_photo":
                     self.driver.cancel_motion()
+            if target in {"arm", "gripper", "all"} and self._cancel_teleop_hooks():
+                affected = True
+                active = active or "teleop_control"
         return {"state": "stopping" if affected else "idle", "operation_stopping": affected,
                 "active_card": active, "active_object": self.active_object,
                 "motor_torque_released": False,

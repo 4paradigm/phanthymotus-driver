@@ -78,6 +78,24 @@ class DualTeleopControl:
                 raise
             self.arms[side] = arm
         self.left, self.right = self.arms['left'], self.arms['right']
+        if hasattr(runtime, 'register_teleop_cancel_hook'):
+            runtime.register_teleop_cancel_hook(self._cancel_right_runtime)
+
+    def _cancel_right_runtime(self):
+        right_rt = self.right.runtime
+        with right_rt.lifecycle:
+            active = right_rt.gate.locked() and right_rt.active_card == 'teleop_control'
+            if active:
+                right_rt.cancel.set()
+                if right_rt.driver is not None:
+                    right_rt.driver.cancel_motion()
+                self.right.signal_hw_cancel()
+        if not active:
+            with self.lock:
+                if self.right.hardware_state() in ('arming', 'exiting_teaching'):
+                    self.right.request_cancel()
+                    return True
+        return active
 
     def get_tool(self):
         tool = self.left.get_tool()

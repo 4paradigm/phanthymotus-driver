@@ -381,6 +381,8 @@ class IntentControlPlugin(PiperPlugin):
                     self.driver.cancel_motion()
                 if own_task:
                     self._phase('stopping')
+            if self._cancel_teleop_hooks():
+                affected = True
         return {'state': 'stopping' if affected else 'stopped', 'operation_stopping': affected,
                 'motor_torque_released': False}
 
