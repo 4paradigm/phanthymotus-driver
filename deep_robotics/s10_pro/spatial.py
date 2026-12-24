@@ -612,6 +612,19 @@ class S10ControlledSpatialPlugin:
                     "pose": self._public_pose(pose), "map": active, "tag": {"name": name, **updated[name]}}
         return self._send_navigation(action, args, epoch, tags.get(name), active)
 
+    def _stable_tag_start(self):
+        # Reject motion or a localization jump before handing off to native navigation.
+        first, _ = self._localization()
+        if not first:
+            return False
+        time.sleep(0.25)
+        second, _ = self._localization()
+        if not second or self.navigation.is_moving():
+            return False
+        distance = math.hypot(second["x"] - first["x"], second["y"] - first["y"])
+        turn = math.remainder(second["yaw_degrees"] - first["yaw_degrees"], 360)
+        return distance <= 0.10 and abs(turn) <= 8
+
     def _send_navigation(self, action, args, epoch, tag, active):
         public_goal = action in {"navigate_to_tag", "navigate_to_pose"}
         if public_goal:
@@ -660,6 +673,9 @@ class S10ControlledSpatialPlugin:
             if type(speed) not in (int, float) or speed not in (0, 1, 2):
                 return {"ok": False, "code": "INVALID_ARGUMENT", "error": "native speed must be 0, 1 or 2"}
             command = args
+        if action == "navigate_to_tag" and not self._stable_tag_start():
+            return {"ok": False, "code": "UNSTABLE_START",
+                    "error": "Check localization and wait for the robot to stand still before retrying."}
         # A stop during map lookup or pose polling must invalidate the pending goal.
         with self._dispatch_lock:
             if self._cancel_epoch != epoch:
