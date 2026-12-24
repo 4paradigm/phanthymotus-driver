@@ -401,3 +401,23 @@ def test_failed_side_save_is_visible_until_a_successful_config(plugin, monkeypat
     assert configure(plugin, side='right')['state'] == 'running'
     assert session.routes == {'card-a': 'right'}
     assert len(Session.created) == 1
+
+
+@pytest.mark.parametrize(
+    'bad_spec',
+    [
+        'not-a-dict',
+        {'mount': 'ceiling', 'parent_frame': 'left_palm_link', 'translation': [0, 0, 0], 'quaternion': [0, 0, 0, 1]},
+        {'mount': 'eye_in_hand', 'parent_frame': 'left_palm_link', 'translation': [0, 0], 'quaternion': [0, 0, 0, 1]},
+        # Non-unit quaternion
+        {'mount': 'eye_in_hand', 'parent_frame': 'left_palm_link', 'translation': [0, 0, 0], 'quaternion': [0, 0, 0, 2.0]},
+        # Non-orthonormal rotation matrix
+        {'mount': 'eye_in_hand', 'parent_frame': 'left_palm_link', 'matrix': [[2, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]},
+        # Reflection matrix (det = -1, not SO(3))
+        {'mount': 'eye_in_hand', 'parent_frame': 'left_palm_link', 'matrix': [[-1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]},
+    ],
+)
+def test_wrist_extrinsics_rejects_malformed_se3_and_surfaces_error(bad_spec):
+    with pytest.raises(ValueError):
+        wrist._validated_wrist_extrinsics(bad_spec, side='left')
+

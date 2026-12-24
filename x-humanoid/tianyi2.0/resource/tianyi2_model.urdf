@@ -142,6 +142,9 @@
     <origin xyz="0 0.068 0" rpy="0 0 0"/>
     <parent link="left_shoulder_pitch_link"/><child link="left_shoulder_roll_link"/>
     <axis xyz="1 0 0"/>
+    <!-- Mechanical vendor limit (-15..150 deg, needed by weigh.py ±5.6 deg);
+         arm_servo clamps streaming forward-reach inward bound to -2 deg via
+         arm_servo._LEFT_SHOULDER_ROLL_MIN_DEG (motor 12 stalled at -3.6 deg). -->
     <limit lower="-0.262" upper="2.618" effort="60" velocity="12.6"/>
   </joint>
 
@@ -199,6 +202,9 @@
     <origin xyz="0 -0.068 0" rpy="0 0 0"/>
     <parent link="right_shoulder_pitch_link"/><child link="right_shoulder_roll_link"/>
     <axis xyz="1 0 0"/>
+    <!-- Mechanical vendor limit (-150..15 deg, needed by weigh.py ±5.6 deg);
+         arm_servo clamps streaming forward-reach inward bound to +2 deg via
+         arm_servo._RIGHT_SHOULDER_ROLL_MAX_DEG. -->
     <limit lower="-2.618" upper="0.262" effort="60" velocity="12.6"/>
   </joint>
 

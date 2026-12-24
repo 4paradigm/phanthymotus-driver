@@ -259,6 +259,7 @@ class TianyiArmServoPlugin:
         self._sink_lock = threading.RLock()
         self._running = False
         self._paused = False
+        self._stream_gen = 0
         self._input_topic = ""
         self._sink: ControlSink | None = None
         self._sub_node = None
@@ -567,49 +568,53 @@ class TianyiArmServoPlugin:
         delegate_config = False
         delegate_info = False
         prev_state = None
-        with self._lock:
-            if self._running:
-                if topic == self._input_topic:
-                    if arg_dry_run is not None or arg_speed is not None:
-                        delegate_config = True
+        my_gen = 0
+        with self._sink_lock:
+            with self._lock:
+                if self._running:
+                    if topic == self._input_topic:
+                        if arg_dry_run is not None or arg_speed is not None:
+                            delegate_config = True
+                        else:
+                            delegate_info = True
                     else:
-                        delegate_info = True
+                        return {"state": "error", "error": "arm_servo 正在运行，切换 input_topic 前请先 stop"}
                 else:
-                    return {"state": "error", "error": "arm_servo 正在运行，切换 input_topic 前请先 stop"}
-            else:
-                prev_state = (
-                    self._dry_run,
-                    self._arm_speed,
-                    self._descriptor_raw,
-                    self._descriptor,
-                )
-                if arg_dry_run is not None:
-                    self._dry_run = arg_dry_run
-                if arg_speed is not None:
-                    self._arm_speed = arg_speed
-                    self._descriptor_raw = build_descriptor(
-                        expected_hz=self._expected_hz,
-                        arm_speed=self._arm_speed,
-                        urdf_topic=self._urdf_topic,
+                    prev_state = (
+                        self._dry_run,
+                        self._arm_speed,
+                        self._descriptor_raw,
+                        self._descriptor,
                     )
-                    self._descriptor = parse_descriptor(self._descriptor_raw)
+                    if arg_dry_run is not None:
+                        self._dry_run = arg_dry_run
+                    if arg_speed is not None:
+                        self._arm_speed = arg_speed
+                        self._descriptor_raw = build_descriptor(
+                            expected_hz=self._expected_hz,
+                            arm_speed=self._arm_speed,
+                            urdf_topic=self._urdf_topic,
+                        )
+                        self._descriptor = parse_descriptor(self._descriptor_raw)
 
-                self._sink = ControlSink(
-                    self._descriptor,
-                    self._apply,
-                    on_watchdog=self._hold,
-                    require_observation=True,
-                    burst_velocity_window=True,
-                )
-                measured = self._fresh_measured_arm_pose()
-                if measured is not None:
-                    self._sink.rebase(measured[0] + measured[1])
-                self._input_topic = topic
-                self._last_outcome = None
-                self._rejects.clear()
-                self._paused = False
+                    self._sink = ControlSink(
+                        self._descriptor,
+                        self._apply,
+                        on_watchdog=self._hold,
+                        require_observation=True,
+                        burst_velocity_window=True,
+                    )
+                    measured = self._fresh_measured_arm_pose()
+                    if measured is not None:
+                        self._sink.rebase(measured[0] + measured[1])
+                    self._stream_gen += 1
+                    my_gen = self._stream_gen
+                    self._input_topic = topic
+                    self._last_outcome = None
+                    self._rejects.clear()
+                    self._paused = False
 
-        # Delegate outside `self._lock` so lock order `_sink_lock -> _lock` is never inverted.
+        # Delegate outside `_sink_lock` / `_lock` so lock order is never inverted.
         if delegate_config:
             return self._config(args)
         if delegate_info:
@@ -620,17 +625,26 @@ class TianyiArmServoPlugin:
         except Exception as exc:
             self._stop_stream()
             if prev_state is not None:
-                with self._lock:
-                    (
-                        self._dry_run,
-                        self._arm_speed,
-                        self._descriptor_raw,
-                        self._descriptor,
-                    ) = prev_state
+                with self._sink_lock:
+                    with self._lock:
+                        (
+                            self._dry_run,
+                            self._arm_speed,
+                            self._descriptor_raw,
+                            self._descriptor,
+                        ) = prev_state
             return {"state": "error", "error": f"启动 arm_servo 失败：{exc}"}
 
-        with self._lock:
-            self._running = True
+        aborted_by_stop = False
+        with self._sink_lock:
+            with self._lock:
+                if self._stream_gen != my_gen or self._sink is None:
+                    aborted_by_stop = True
+                else:
+                    self._running = True
+        if aborted_by_stop:
+            self._stop_stream()
+            return self._info()
 
         print(
             f"[arm_servo] streaming {topic} -> /arm/cmd_pos "
@@ -681,6 +695,7 @@ class TianyiArmServoPlugin:
             with self._lock:
                 was_running = self._running
                 topic = self._input_topic
+                self._stream_gen += 1
                 self._running = False
                 self._paused = False
             try:
@@ -1088,3 +1103,11 @@ class TianyiArmServoPlugin:
         if self._publish_arms(left, right, arm_speed=ARM_SPEED_RANGE[0]):
             with self._lock:
                 self._hold_commands += 1
+                sink = self._sink
+            # Re-anchor sink baseline to the measured pose the arm was just pinned to
+            # (caller already holds `_sink_lock` via `tick()` / `_pause()` / `_stop_stream()`).
+            if sink is not None:
+                try:
+                    sink.rebase(left + right)
+                except ValueError:
+                    pass

@@ -781,7 +781,7 @@ class ControlSink:
             max_velocity is None
             or self._last_values is None
             or self._last_apply_ms is None
-            or self._rebased_since_apply
+            or (self._rebased_since_apply and self._burst_velocity_window)
         ):
             return None
         wall_dt = (now - self._last_apply_ms) / 1000.0

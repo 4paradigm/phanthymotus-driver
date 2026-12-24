@@ -22,6 +22,7 @@ Implements the end-effector half of the `armnavi` + `ik` + driver architecture:
 from __future__ import annotations
 
 import math
+import queue
 import threading
 import time
 from typing import Any, Sequence
@@ -697,6 +698,8 @@ class TianyiEefGraspPlugin:
         self._start_error = ""
         self._in_flight_req_ids: set[str] = set()
         self._completed_acks: dict[str, dict] = {}
+        self._cmd_queue: queue.Queue[tuple[str, str, dict] | None] = queue.Queue(maxsize=16)
+        self._cmd_worker: threading.Thread | None = None
 
     def get_tool(self) -> dict:
         return {
@@ -1003,13 +1006,43 @@ class TianyiEefGraspPlugin:
             self._publish_grasp_state(cached_ack)
             return
 
-        # Run in a daemon thread so ROS spin callback never blocks on stage_delay_s / feedback_wait_s
-        threading.Thread(
-            target=self._handle_grasp_cmd,
-            args=(req_id, op, payload),
-            daemon=True,
-            name="eef_grasp_cmd",
-        ).start()
+        # Enqueue onto a single bounded worker thread so ROS spin callback never blocks
+        # on stage_delay_s / feedback_wait_s and a flood of distinct req_ids cannot spawn
+        # unbounded threads piling up on `_cmd_exec_lock`.
+        self._ensure_cmd_worker()
+        try:
+            self._cmd_queue.put_nowait((req_id, op, payload))
+        except queue.Full:
+            with self._state_lock:
+                self._in_flight_req_ids.discard(req_id)
+            self._publish_grasp_state({
+                "schema": "motus.grasp/1",
+                "req_id": req_id,
+                "op": op,
+                "status": "error",
+                "side": str(payload.get("side") or "auto"),
+                "error": "eef_grasp command queue full",
+                "stamp_ms": int(time.time() * 1000),
+            })
+
+    def _ensure_cmd_worker(self) -> None:
+        with self._state_lock:
+            if self._cmd_worker is not None and self._cmd_worker.is_alive():
+                return
+            t = threading.Thread(target=self._cmd_worker_loop, daemon=True, name="eef_grasp_worker")
+            self._cmd_worker = t
+            t.start()
+
+    def _cmd_worker_loop(self) -> None:
+        while True:
+            item = self._cmd_queue.get()
+            if item is None:
+                return
+            req_id, op, payload = item
+            try:
+                self._handle_grasp_cmd(req_id, op, payload)
+            except Exception:
+                pass
 
     def _handle_grasp_cmd(self, req_id: str, op: str, payload: dict) -> dict:
         cmd_args = {
@@ -1069,6 +1102,17 @@ class TianyiEefGraspPlugin:
             with self._state_lock:
                 self._in_flight_req_ids.clear()
                 self._completed_acks.clear()
+                while True:
+                    try:
+                        self._cmd_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                if self._cmd_worker is not None and self._cmd_worker.is_alive():
+                    try:
+                        self._cmd_queue.put_nowait(None)
+                    except queue.Full:
+                        pass
+                    self._cmd_worker = None
             self._teardown_core_node_locked()
             node = self._pub_node
             self._pub_node = None

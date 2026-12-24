@@ -1499,3 +1499,21 @@ def test_a_non_boolean_advisory_is_refused():
     raw["groups"][1]["advisory"] = "false"
     with pytest.raises(DescriptorError, match="advisory"):
         parse_descriptor(raw)
+
+
+def test_default_non_burst_sink_keeps_velocity_check_after_rebase():
+    """On the default (`burst_velocity_window=False`) path, `rebase()` must NOT bypass
+    `max_velocity` on the first post-rebase command."""
+    clock = FakeClock()
+    applied = []
+    raw = descriptor_dict()
+    raw["limits"]["max_velocity"] = [1.0, 1.0]
+    raw["limits"]["max_delta_per_step"] = [100.0, 100.0]
+    sink = make_sink(clock, lambda v, m: applied.append(v), parse_descriptor(raw))
+    assert sink.submit(message(clock, [0.0, 0.0], seq=1)).verdict is Verdict.APPLIED
+    sink.rebase([0.0, 0.0])
+    clock.advance(50)  # 0.2 rad / 0.05 s = 4.0 rad/s > 1.0 rad/s -> MUST reject
+    outcome = sink.submit(message(clock, [0.2, 0.0], seq=2))
+    assert outcome.verdict is Verdict.REJECTED
+    assert "velocity" in outcome.reason.lower() or "limit" in outcome.reason.lower()
+
