@@ -3,9 +3,11 @@ import math
 import threading
 import time
 from dataclasses import replace
+from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.intent_motion import checked_state, end_pose
+from agilex.piper.intent_teaching import exit_teaching_and_hold
 from agilex.piper.user_motion import (
     _status, orientation_error, require_controller_idle, send_target,
 )
@@ -40,32 +42,49 @@ class Card:
 
     def get_tool(self):
         actions = {
-            'draw_eight': ([], '左臂从当前位置画一遍竖直 8 字，宽 100 mm、高 150 mm，约 10 秒'),
-            'execution_status': ([], '查询进度和完成结果'),
+            'draw_eight': (['take_control'], '从当前位置画一遍竖直 8 字，100 × 150 mm，约 10 秒。受理后查询 execution_status'),
+            'exit_teaching_and_hold': (['take_control'], '仅退出静止示教并保持当前关节角，不画 8。需现场确认交接'),
+            'get_status': ([], '只读查询运动许可、连接、控制模式和最近一次任务，不主动连接'),
+            'execution_status': ([], '查询最近一次任务。running 仅表示已受理，completed 表示已完成'),
             'cancel_execution': ([], '请求停止画 8'),
             'start': ([], '启动卡片，不运动'),
             'stop': ([], '停止卡片并取消动作'),
             'info': ([], '查询卡片状态'),
         }
-        schema = action_schema(actions, {})
+        schema = action_schema(actions, {
+            'take_control': dict(type='boolean', default=False, title='确认本次示教交接',
+                                 description='仅当现场人员明确确认机械臂静止、已松手并离开运动范围，且允许本次切换到 CAN 时勾选'),
+        })
         schema['properties']['action']['default'] = 'execution_status'
         return tool(NAME, 'actuator', 'PiPER 左臂画 8 字（CAN-B，基座 XZ 平面）', schema)
 
     def dispatch(self, action, args):
-        if set(args) - {'action', 'instance_id', '_tool_name', '_trace_id'}:
+        if action == 'get_status':
+            snapshot = self.runtime.read_monitor_snapshot()
+            with self.lock:
+                return dict(self.result, **{k: snapshot.get(k) for k in (
+                    'motion_enabled', 'connected', 'can_interface', 'fresh', 'control_mode',
+                    'enabled', 'faults', 'busy', 'reasons')})
+        if set(args) - {'action', 'instance_id', '_tool_name', '_trace_id', 'take_control'}:
             return dict(state='blocked', reason='invalid_parameters', executed=False)
         with self.lock:
             if action in ('stop', 'cancel_execution'):
                 self.cancel.set()
                 if self.result['state'] == 'running':
                     self.result['state'] = 'stopping'
-            elif action == 'draw_eight':
+            elif action in ('draw_eight', 'exit_teaching_and_hold'):
                 if self.result['state'] in ('running', 'stopping'):
                     return dict(state='blocked', reason='trajectory_busy', executed=False)
+                takeover = args.get('take_control', False)
+                if type(takeover) is not bool:
+                    return dict(state='blocked', reason='invalid_parameters', executed=False)
+                if action == 'exit_teaching_and_hold' and not takeover:
+                    return dict(state='blocked', reason='teaching_handoff_required', executed=False)
                 self.cancel.clear()
-                self.result = dict(state='running', executed=False, points_sent=0)
-                threading.Thread(target=self._run, daemon=True).start()
-            elif action not in ('start', 'info', 'execution_status', 'get_status'):
+                self.result = dict(state='running', task_id=uuid4().hex, action=action,
+                                   executed=False, points_sent=0)
+                threading.Thread(target=self._run, args=(action, takeover), daemon=True).start()
+            elif action not in ('start', 'info', 'execution_status'):
                 return dict(state='blocked', reason='unknown_action', executed=False)
             return self.result.copy()
 
@@ -74,9 +93,14 @@ class Card:
             raise RuntimeError('trajectory_cancelled')
         self.runtime.require_motion_permission()
 
-    def _run(self):
+    def _mark_output(self):
+        with self.lock:
+            self._check()
+            self.result['motion_output'] = True
+
+    def _run(self, action, takeover):
         try:
-            with self.runtime.operation(NAME, 'draw_eight'):
+            with self.runtime.operation(NAME, action):
                 self._check()
                 config = self.runtime.config
                 if (config.get('trajectory') or {}).get('execution_enabled', True) is not True:
@@ -86,10 +110,23 @@ class Card:
                 driver = self.runtime.connected()
                 if driver.can_name != 'can_b':
                     raise RuntimeError('expected_can_b')
-                checked_state(driver, ready=True)
+                state = checked_state(driver, allow_teaching=True)
+                if state.control_mode.startswith('TEACHING_MODE'):
+                    if not takeover:
+                        raise RuntimeError('teaching_handoff_required')
+                    with self.lock:
+                        self.result['stage'] = 'exiting_teaching'
+                    exit_teaching_and_hold(driver, on_switch=self._mark_output, require_permission=self._check)
+                self._check()
+                ready = checked_state(driver, ready=True)
                 require_controller_idle(driver)
-                self._draw(driver, end_pose(driver))
-            outcome = dict(state='completed', executed=True)
+                if action == 'draw_eight':
+                    with self.lock:
+                        self.result['stage'] = 'drawing'
+                    self._draw(driver, end_pose(driver))
+                self._check()
+            outcome = dict(state='completed', executed=bool(self.result.get('motion_output')),
+                           confirmed_mode=ready.control_mode)
         except Exception as exc:
             outcome = dict(state='failed', reason=str(exc), executed=False)
             if self.result.get('motion_output'):
@@ -97,19 +134,22 @@ class Card:
             elif str(exc) == 'trajectory_cancelled':
                 outcome['state'] = 'cancelled'
         with self.lock:
+            self.result.pop('stage', None)
             self.result.update(outcome)
 
     def _draw(self, driver, origin):
-        def mark_output():
-            with self.lock:
-                self._check()
-                self.result['motion_output'] = True
+        attempted = False
+
+        def mark_target():
+            nonlocal attempted
+            self._mark_output()
+            attempted = True
 
         try:
             for i, target in enumerate(targets(origin), 1):
                 started = time.monotonic()
                 send_target(driver, target, SPEED_PERCENT, 'pose', self._check,
-                            on_target_submission=mark_output)
+                            on_target_submission=mark_target)
                 sent = time.time()
                 with self.lock:
                     self.result['points_sent'] = i
@@ -131,7 +171,7 @@ class Card:
                     self.cancel.wait(min(.01, max(.002, DURATION / SEGMENTS - elapsed)))
             self._check()
         except Exception:
-            if self.result.get('motion_output'):
+            if attempted:
                 try:
                     send_target(driver, end_pose(driver), SPEED_PERCENT, 'pose',
                                 self.runtime.require_motion_permission, hold=True)
