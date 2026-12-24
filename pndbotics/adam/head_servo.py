@@ -7,14 +7,17 @@ import time
 
 from common.control import ControlSink, parse_descriptor
 from device import (
-    ADAM_PRO_JOINTS, HEAD_JOINT_CONTROLS, RL_OWNED_STATES, UPPER_BODY_MAX_VELOCITY_RAD_S,
+    ADAM_PRO_JOINTS, HEAD_JOINT_CONTROLS, UPPER_BODY_MAX_VELOCITY_RAD_S,
 )
+from estop import RL_OWNED_STATES
 
 FORMAT = "control/head_velocity"
 AXES = ("pitch", "yaw")  # wy positive down, wz positive left
 # Three observed 10 Hz periods after Navi receives the VOP detections.
 # Camera acquisition and upstream VOP latency are outside this budget.
 MAX_OBS_AGE_MS = 300
+# Five observed 10 Hz periods for stream silence and the TTL ceiling.
+# Navi's 200 ms TTL or the 300 ms observation deadline brakes motion first.
 WATCHDOG_MS = 500
 MAX_SPEED = UPPER_BODY_MAX_VELOCITY_RAD_S
 PINNED_STEP = 1e-6  # Descriptor steps must be positive. Hard limits pin vx..wx.
@@ -170,7 +173,7 @@ class HeadServoPlugin:
             return error("请连接 Navi 的 head_cmd（control/head_velocity）")
         instance = args.get("instance_id")
         if not isinstance(instance, str) or not instance.strip():
-            return error("请提供画布 instance_id 并确认允许静止时保持全身 31 轴")
+            return error("授权接管 31 轴需要画布 instance_id")
         arm = self.arm
         token = object()
         with self.lifecycle:
@@ -184,7 +187,7 @@ class HeadServoPlugin:
                 with arm.target_lock:
                     return self._info()
             if self.authorized_instance != instance:
-                return error("请在 head_servo 齿轮中确认允许静止时保持全身 31 轴")
+                return error("请在卡片设置中授权接管 31 轴")
             if self.executor is None or not self.feedback or not self.power:
                 return error("需要 ROS 2、state 和 estop")
             try:
@@ -301,6 +304,8 @@ class HeadServoPlugin:
             raise ValueError(f"PAC age {pac_age} ms outside 0..{MAX_PAC_AGE_MS} ms")
         # Reuse the PAC monitor's cached FSM snapshot. The controller may
         # take ownership between reservation and the first nonzero frame.
+        if power.get("rl_conflict"):
+            raise ValueError(power["rl_conflict"])
         mode = power.get("fsm_state")
         if mode in RL_OWNED_STATES:
             raise ValueError(f"RL controller is in {mode}")
@@ -408,6 +413,8 @@ class HeadServoPlugin:
             "pac_limit_ms": MAX_PAC_AGE_MS,
             "pac_stats": power.get("poll_stats"),
             "fsm_state": power.get("fsm_state"),
+            "fsm_status": power.get("fsm_status"),
+            "rl_conflict": power.get("rl_conflict"),
             "target_deg": degrees(self.target), "rate_rad_s": dict(zip(AXES, self.rate)),
             "limits_deg": degrees(LIMITS), "reason": self.reason,
             "lowcmd_active": reserved and self.arm.lowcmd_active and not self.fault and self.target is not None,
@@ -431,7 +438,7 @@ class HeadServoPlugin:
                 instance = args.get("instance_id")
                 allow = args.get("allow_full_body_hold")
                 if allow is True and (not isinstance(instance, str) or not instance.strip()):
-                    return error("授权接管 31 轴需要非空的画布 instance_id")
+                    return error("授权接管 31 轴需要画布 instance_id")
                 if not isinstance(allow, bool):
                     return error("需要布尔值 allow_full_body_hold")
                 self.authorized_instance = instance if allow else None

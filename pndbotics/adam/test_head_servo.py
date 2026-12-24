@@ -191,6 +191,37 @@ class HeadTests(unittest.TestCase):
         self.assertEqual("RESOURCE_BUSY", head.dispatch("set_angles", {"yaw_deg": 2})["code"])
         self.pub.Write.assert_not_called()
 
+    def test_busy_while_arm_release_is_pending(self):
+        self.servo.dispatch("config", ALLOW)
+        self.arm._release_started_at = self.now
+        reply = self.servo.dispatch("start", START)
+        self.assertIn("RESOURCE_BUSY", reply["error"])
+        self.assertIsNone(self.arm.target_provider)
+        self.assertEqual(self.now, self.arm._release_started_at)
+        self.pub.Write.assert_not_called()
+        self.arm._release_started_at = None
+        self.start()
+
+    def test_navi_lease_precedes_watchdog_and_silence_does_not_release(self):
+        self.start()
+        self.assertEqual(500, build_descriptor()["rate"]["watchdog_ms"])
+        self.send(ttl_ms=200)
+        self.assertGreater(self.tick(.19)[16], self.motors[16].q)
+        hold = [m.q for m in self.motors]
+        self.assertEqual(hold, self.tick(.011))
+        self.assertIn("expired", self.servo.reason)
+        self.assertEqual(0, self.servo.sink.stats()["watchdog_strikes"])
+        self.assertEqual(hold, self.tick(.30))
+        self.assertEqual(1, self.servo.sink.stats()["watchdog_strikes"])
+        for _ in range(4):
+            self.assertEqual(hold, self.tick(.501))
+        self.assertTrue(self.servo.sink.stats()["stood_down"])
+        self.assertIs(self.arm.target_provider, self.servo)
+        self.assertFalse(self.servo.fault)
+        self.send(ttl_ms=200)
+        self.assertGreater(self.tick()[16], hold[16])
+        self.assertFalse(self.servo.sink.stats()["stood_down"])
+
     def test_zero_and_expiry_brake_to_feedback(self):
         self.start()
         self.send()
@@ -211,6 +242,8 @@ class HeadTests(unittest.TestCase):
         self.send()
         self.tick()
         self.servo.dispatch("resume", {})
+        self.send(stamp_ms=int(self.now * 1000) - 1)
+        self.assertIn("predates", self.servo.reason)
         self.assertEqual(self.tick(), [m.q for m in self.motors])
         self.send()
         self.assertNotEqual(self.tick(), [m.q for m in self.motors])
@@ -616,11 +649,104 @@ class HeadTests(unittest.TestCase):
         power._refresh()
         self.assertTrue(power.cached_status()["emergency_stop"])
 
-    def test_stop_cancels_slow_preflight_without_releasing_next_session(self):
+    def bind_rl(self, **plugins):
         bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
-        bundle._tool_map = {"arm_control": self.arm, "posture": device.PosturePlugin({}, "", None, Mock())}
-        bundle._grpc = Mock()
+        grpc = Mock()
+        power = device.EStopPlugin({}, "adam", None, grpc)
+        power._get_json = Mock(return_value={"data": {
+            "actuator_status": True, "enable_states": {"power": True}}})
+        bundle._tool_map = {"arm_control": self.arm, "estop": power, **plugins}
         self.servo.conflict = bundle._motion_conflict
+        self.servo.power = power
+        return bundle, grpc.get_robot_state
+
+    def test_preflight_and_poll_use_same_fsm_fallback(self):
+        bundle, read = self.bind_rl(loco=device.LocoPlugin({}, "", None, Mock()))
+        power = self.servo.power
+        read.return_value = {"fsm_state": None, "mode": "STAND_WALK"}
+        self.assertIn("STAND_WALK", bundle._motion_conflict())
+        read.return_value = {"mode": "STOP"}
+        self.assertIn("STAND_WALK", bundle._motion_conflict())
+        for mode in ("STAND_WALK", "MULTI_AGENT", "MOTION_TRACK", "ZERO", "JOG", "VISION_TERRAIN"):
+            for fields in ({}, {"fsm_state": None}, {"fsm_state": ""}, {"fsm_state": "  "},
+                           {"fsm_state": "STOP"}):
+                with self.subTest(mode=mode, fields=fields):
+                    read.return_value = {"success": True, "mode": mode, **fields}
+                    self.assertIn(mode, bundle._motion_conflict())
+                    power._refresh()
+                    self.assertEqual(mode, power.cached_status()["fsm_state"])
+                    read.return_value = {"success": True, "fsm_state": "STOP"}
+                    self.assertEqual("", bundle._motion_conflict())
+        read.return_value = {"success": True, "fsm_state": "MOTION_TRACK", "mode": "STOP"}
+        self.assertIn("MOTION_TRACK", bundle._motion_conflict())
+
+    def test_offline_fsm_does_not_imply_power_loss_or_revive_a_blocked_session(self):
+        _, read = self.bind_rl()
+        power = self.servo.power
+        read.return_value = {"success": False, "code": "UNAVAILABLE"}
+        self.start()
+        power._refresh()
+        info = self.servo.dispatch("info", {})
+        self.assertIsNone(info["fsm_state"])
+        self.assertEqual("UNAVAILABLE", info["fsm_status"])
+        self.assertEqual(0, info["pac_stats"]["incomplete"])
+        self.send()
+        self.assertIsNotNone(self.tick())
+        read.return_value = {"success": True, "fsm_state": None, "mode": "STAND_WALK"}
+        power._refresh()
+        read.side_effect = TimeoutError()
+        power._refresh()
+        self.assertEqual("TimeoutError", power.cached_status()["fsm_status"])
+        self.assertIsNone(self.tick())
+        self.assertIn("STAND_WALK", self.servo.fault)
+        self.assertEqual("error", self.servo.dispatch("resume", {})["state"])
+        self.assertEqual(4, read.call_count)  # No synchronous reads from writer or resume.
+        with patch.object(time, "sleep", side_effect=lambda _: self.tick()):
+            self.assertEqual("error", self.servo.stop()["state"])
+            self.assertIs(self.arm.target_provider, self.servo)
+            self.assertEqual(1, self.pub.Write.call_count)
+            read.side_effect = None
+            read.return_value = {"success": True, "fsm_state": "STOP"}
+            power._refresh()
+            self.motors[0].q += .02
+            self.assertEqual("idle", self.servo.stop()["state"])
+        self.assertEqual(2, self.pub.Write.call_count)
+        last = self.pub.Write.call_args.args[0].motor_cmd
+        self.assertEqual(self.motors[0].q, last[0].q)
+        self.assertEqual(0., last[16].kp)
+        self.assertIsNone(self.arm.target_provider)
+
+    def test_local_rl_observations_survive_an_offline_preflight(self):
+        grpc = Mock()
+        grpc.set_control_mode.return_value = grpc.set_height.return_value = {"success": True}
+        plugins = {name: {"enabled": False} for name in ("hand", "hand_state", "arm", "model")}
+        plugins["motion"] = {"enabled": True}
+        bundle = device.AdamDeviceBundle({"plugins": plugins}, "adam", None, grpc)
+        for card, action, mode in (("loco", "set_height", "STAND_WALK"),
+                                   ("motion", "info", "MULTI_AGENT")):
+            with self.subTest(card=card):
+                grpc.get_robot_state.return_value = {"success": True, "fsm_state": mode}
+                self.assertTrue(bundle.dispatch(card, {"action": action, "height": 0.})["success"])
+                grpc.get_robot_state.return_value = {"success": False, "code": "UNAVAILABLE"}
+                self.assertIn(mode, bundle._motion_conflict())
+        self.assertEqual(4, grpc.get_robot_state.call_count)
+
+    def test_late_stop_response_cannot_erase_newer_rl_evidence(self):
+        bundle, read = self.bind_rl()
+        power = self.servo.power
+
+        def delayed_stop():
+            read.return_value = {"success": True, "tracking_playing": True}
+            read.side_effect = None
+            power._refresh()
+            return {"success": True, "fsm_state": "STOP"}
+
+        read.side_effect = delayed_stop
+        self.assertIn("playing", bundle._motion_conflict())
+        self.assertIn("playing", power.cached_status()["rl_conflict"])
+
+    def test_stop_cancels_slow_preflight_without_releasing_next_session(self):
+        bundle, read = self.bind_rl(posture=device.PosturePlugin({}, "", None, Mock()))
         entered, finish = threading.Event(), threading.Event()
 
         def blocked_state():
@@ -628,7 +754,7 @@ class HeadTests(unittest.TestCase):
             finish.wait(5)
             return {"success": True, "fsm_state": "STAND_WALK"}
 
-        bundle._grpc.get_robot_state.side_effect = blocked_state
+        read.side_effect = blocked_state
         self.servo.dispatch("config", ALLOW)
         with ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(self.servo.dispatch, "start", START)
@@ -638,17 +764,19 @@ class HeadTests(unittest.TestCase):
                 self.assertEqual("RESOURCE_BUSY", bundle.dispatch("posture", {"action": "set_mode"})["code"])
                 self.assertEqual("idle", pool.submit(self.servo.stop).result(timeout=2)["state"])
                 self.node.create_subscription.assert_not_called()
-                bundle._grpc.get_robot_state.side_effect = None
-                bundle._grpc.get_robot_state.return_value = {"success": True, "fsm_state": "STOP"}
+                read.side_effect = None
+                read.return_value = {"success": True, "fsm_state": "STOP"}
                 self.start()
             finally:
                 finish.set()
             self.assertIn("取消", first.result(timeout=2)["error"])
         self.node.create_subscription.assert_called_once()
         self.assertIs(self.arm.target_provider, self.servo)
+        self.assertEqual(2, read.call_count)
+        read.return_value = {"success": False}
+        self.servo.power._refresh()
         self.send()
         self.assertIsNotNone(self.tick())
-        self.assertEqual(2, bundle._grpc.get_robot_state.call_count)
 
     def test_inflight_rl_transition_excludes_servo_without_blocking_stop(self):
         bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
@@ -734,26 +862,29 @@ class HeadTests(unittest.TestCase):
         self.assertFalse(self.estop.servo_active)
 
     def test_motion_already_running_blocks_start(self):
-        bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
         loco = device.RlLocoPlugin({}, "", None, Mock())
-        bundle._tool_map = {"loco": loco}
-        bundle._grpc = Mock()
-        self.servo.conflict = bundle._motion_conflict
+        _, read = self.bind_rl(loco=loco)
         self.servo.dispatch("config", ALLOW)
         for flag in ("motion_playing", "tracking_playing"):
-            bundle._grpc.get_robot_state.return_value = {"success": True, flag: True}
+            read.return_value = {"success": True, flag: True}
             self.assertIn("RESOURCE_BUSY", self.servo.dispatch("start", START)["error"])
         for mode in ("STAND_WALK", "MULTI_AGENT", "MOTION_TRACK"):
-            bundle._grpc.get_robot_state.return_value = {
+            read.return_value = {
                 "success": True, "fsm_state": mode, "motion_playing": False, "tracking_playing": False}
             self.assertIn(mode, self.servo.dispatch("start", START)["error"])
         self.assertIsNone(self.arm.target_provider)
         self.pub.Write.assert_not_called()
-        bundle._grpc.get_robot_state.return_value = {"success": False}
+        read.return_value = {"success": False}
         loco._pending_action_id = "walking"
         self.assertIn("loco.move", self.servo.dispatch("start", START)["error"])
         self.assertIsNone(self.arm.target_provider)
         loco._pending_action_id = None
+        for response in ({"success": False, "mode": "STOP"}, {"success": True, "fsm_state": ""},
+                         {"success": True, "fsm_state": "UNKNOWN"}):
+            read.return_value = response
+            self.assertIn("MOTION_TRACK", self.servo.dispatch("start", START)["error"])
+            self.assertIsNone(self.arm.target_provider)
+        read.return_value = {"success": True, "mode": "STOP"}
         self.start()
 
     def test_zero_and_resume_between_writer_ticks_cancel_lead(self):

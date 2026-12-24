@@ -1122,10 +1122,6 @@ class StatePlugin:
 # LocoPlugin — gRPC locomotion control
 # ===========================================================================
 
-# These controllers can retain the body even after playback ends.
-RL_OWNED_STATES = ("STAND_WALK", "MULTI_AGENT", "MOTION_TRACK")
-
-
 class LocoPlugin:
     """High-level locomotion via the Adam RL gRPC service."""
 
@@ -1270,8 +1266,9 @@ class RlLocoPlugin:
     RL_MOTION_ACTIONS = ("move", "set_height")
 
     def __init__(self, plugin_config: dict, namespace: str, executor,
-                 grpc_client, **kwargs):
+                 grpc_client, read_state=None, **kwargs):
         self._grpc = grpc_client
+        self._read_state = read_state
         self._namespace = namespace
         self._move_lock = threading.Lock()
         self._move_generation = 0
@@ -1387,7 +1384,7 @@ class RlLocoPlugin:
         # Never enter the walking FSM for an unknown or lifecycle verb.
         if action not in self.RL_MOTION_ACTIONS:
             return None
-        state = _ensure_rl_locomotion(self._grpc)
+        state = _ensure_rl_locomotion(self._grpc, self._read_state)
         if not state.get("success", False):
             return state
         if action == "move":
@@ -1414,13 +1411,14 @@ class RlLocoPlugin:
         return None
 
 
-def _ensure_rl_locomotion(grpc_client):
+def _ensure_rl_locomotion(grpc_client, read_state=None):
     """Select RL and enter its walking state without exposing FSM controls."""
     control = grpc_client.set_control_mode(1)
     if not control.get("success", False):
         return {"success": False, "code": "RL_CONTROL_UNAVAILABLE",
                 "message": "unable to select RL control domain", "details": control}
-    state = grpc_client.get_robot_state()
+    read_state = read_state or grpc_client.get_robot_state
+    state = read_state()
     if not state.get("success", False):
         return state
     if state.get("fsm_state") == "STAND_WALK":
@@ -1437,7 +1435,7 @@ def _ensure_rl_locomotion(grpc_client):
         return result
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        state = grpc_client.get_robot_state()
+        state = read_state()
         if state.get("success", False) and state.get("fsm_state") == "STAND_WALK":
             return state
         time.sleep(0.2)
@@ -1449,8 +1447,9 @@ class _RlActionPlugin:
     """Small, responsibility-focused cards over the RL gRPC contract."""
     PREFIX = ""
 
-    def __init__(self, plugin_config: dict, namespace: str, executor, grpc_client, **kwargs):
+    def __init__(self, plugin_config: dict, namespace: str, executor, grpc_client, read_state=None, **kwargs):
         self._grpc = grpc_client
+        self._read_state = read_state
 
     def start(self):
         return None
@@ -1459,7 +1458,7 @@ class _RlActionPlugin:
         return None
 
     def _state(self):
-        return self._grpc.get_robot_state()
+        return self._read_state() if self._read_state else self._grpc.get_robot_state()
 
     def _ensure_rl_state(self, target_state=None):
         """Acquire RL control and enter the state required by an action card."""
@@ -5282,7 +5281,6 @@ class AdamDeviceBundle:
                  dds_arm_lowstate_sub=None, ros2_enabled: bool | None = None):
         self._plugins = []
         self._tool_map = {}  # tool_name → plugin
-        self._grpc = grpc_client
 
         variant = config.get("variant", "sp")
         plugins_cfg = config.get("plugins", {})
@@ -5323,13 +5321,14 @@ class AdamDeviceBundle:
             servo_power = p
             self._plugins.append(p)
 
-        # The default LocoPlugin preserves the historic dashboard contract;
-        # the RL variant exposes the full pnd.robot gRPC API.
+        # An RL action can observe ownership before the next PAC poll, even
+        # if gRPC subsequently goes offline before head_servo starts.
+        read_state = servo_power.read_robot_state if servo_power else None
         loco_cfg = plugins_cfg.get("loco", {})
         if loco_cfg.get("enabled", True):
             p = RlLocoPlugin(
                 loco_cfg, namespace, executor,
-                grpc_client=grpc_client,
+                grpc_client=grpc_client, read_state=read_state,
             )
             self._plugins.append(p)
 
@@ -5343,7 +5342,7 @@ class AdamDeviceBundle:
             card_cfg = plugins_cfg.get(card_name, {})
             if card_cfg.get("enabled", False):
                 self._plugins.append(card_class(
-                    card_cfg, namespace, executor, grpc_client=grpc_client,
+                    card_cfg, namespace, executor, grpc_client=grpc_client, read_state=read_state,
                 ))
 
         # CameraPlugin
@@ -5455,19 +5454,13 @@ class AdamDeviceBundle:
     def _motion_conflict(self):
         """Read once on reservation, never call gRPC in the LowCmd loop."""
         loco = self._tool_map.get("loco")
-        if loco is not None and loco.move_pending():
+        move_pending = getattr(loco, "move_pending", None)
+        if move_pending and move_pending():
             return "loco.move is still running"
-        # RL gRPC may be offline in developer mode. The stationary LowState
-        # check and the local reservation do not depend on this service.
-        if self._grpc is not None:
-            state = self._grpc.get_robot_state()
-            if state.get("success"):
-                mode = state.get("fsm_state", state.get("mode"))
-                if mode in RL_OWNED_STATES:
-                    return f"RL controller is in {mode}"
-                if state.get("motion_playing") or state.get("tracking_playing"):
-                    return "RL motion is still playing"
-        return ""
+        # head_servo requires estop before reservation. Share its conflict
+        # history even if the developer-mode RL endpoint goes offline.
+        _, _, conflict = self._tool_map["estop"].read_rl_status()
+        return conflict
 
     def dispatch(self, tool_name: str, args: dict) -> dict:
         plugin = self._tool_map.get(tool_name)

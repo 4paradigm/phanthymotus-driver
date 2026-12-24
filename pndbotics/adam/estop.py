@@ -29,6 +29,8 @@ except Exception:
 CARD = "estop"
 TOPIC = "/{namespace}/state/estop"
 FORMAT = "data/json"
+# PNDbotics RL FSM states that can drive the body, including zeroing.
+RL_OWNED_STATES = ("ZERO", "STAND_WALK", "MULTI_AGENT", "MOTION_TRACK", "JOG", "VISION_TERRAIN")
 
 
 def build(state: dict | None, received_at_ms: int | None, *, stale_after_ms: int = 5000) -> dict:
@@ -102,6 +104,8 @@ class EStopPlugin:
         self._state = None
         self._received_at_ms = None
         self._poll_started = None
+        self._rl_started = None
+        self._rl_conflict = ""
         self._servo_since = None
         self._poll_durations = deque(maxlen=256)
         self._poll_count = self._incomplete = 0
@@ -145,6 +149,42 @@ class EStopPlugin:
         with urllib.request.urlopen(request, timeout=self._http_timeout) as response:
             return json.loads(response.read().decode("utf-8"))
 
+    def read_rl_status(self):
+        """Return the unmodified RPC reply, reported mode and last definite conflict."""
+        started = time.monotonic_ns()
+        state = self._grpc.get_robot_state()
+        if state.get("success") is False:
+            with self._lock:
+                return state, None, self._rl_conflict
+
+        # An explicit owner in either field takes precedence over a
+        # contradictory STOP from a legacy adapter.
+        modes = [m.strip() for m in (state.get("fsm_state"), state.get("mode"))
+                 if isinstance(m, str) and m.strip()]
+        owner = next((m for m in modes if m in RL_OWNED_STATES), None)
+        mode = owner or (modes[0] if modes else None)
+        conflict = ""
+        if owner:
+            conflict = f"RL last reported {owner}"
+        elif state.get("motion_playing") or state.get("tracking_playing"):
+            conflict = "RL last reported motion playing"
+        # Legacy replies without a success flag can block but cannot clear.
+        stopped = state.get("success") is True and set(modes) == {"STOP"}
+
+        with self._lock:
+            # Order definite observations by request start. Missing fields
+            # and unknown modes cannot revoke a previously seen owner.
+            if conflict or stopped:
+                if self._rl_started is None or started >= self._rl_started:
+                    self._rl_started = started
+                    self._rl_conflict = conflict
+            return state, mode, self._rl_conflict
+
+    def read_robot_state(self):
+        """Include existing loco/motion queries without changing their contract."""
+        state, _, _ = self.read_rl_status()
+        return state
+
     def _read_pac_status(self) -> dict:
         state = {}
         errors = []
@@ -169,10 +209,12 @@ class EStopPlugin:
             errors.append(f"rcu_power: {exc}")
 
         try:
-            grpc_state = self._grpc.get_robot_state()
-            state["fsm_state"] = grpc_state.get("fsm_state", grpc_state.get("mode"))
-        except Exception:
-            pass
+            reply, mode, _ = self.read_rl_status()
+            state["fsm_state"] = mode
+            known = mode == "STOP" or mode in RL_OWNED_STATES
+            state["fsm_status"] = "ok" if known else reply.get("code") or "unknown"
+        except Exception as exc:
+            state["fsm_status"] = type(exc).__name__
 
         if errors:
             state["error"] = "; ".join(errors)
@@ -221,6 +263,7 @@ class EStopPlugin:
         """For the writer, include blocking PAC and FSM reads in sample age."""
         with self._lock:
             state, received, started = self._state, self._received_at_ms, self._poll_started
+            rl_conflict = self._rl_conflict
             pending = self._servo_since is not None and self._poll_count == 0
             if include_stats:
                 durations = tuple(self._poll_durations)
@@ -228,6 +271,8 @@ class EStopPlugin:
                          "window": len(durations), "max_ms": self._max_duration_ms,
                          "max_refresh_age_ms": self._max_refresh_age_ms}
         data = build(state, received, stale_after_ms=self._stale_after_ms)
+        data["fsm_status"] = (state or {}).get("fsm_status", "unknown")
+        data["rl_conflict"] = rl_conflict
         data["first_poll_pending"] = pending
         data["poll_age_ms"] = (None if started is None or received is None
                                else int((time.monotonic() - started) * 1000))
