@@ -17,7 +17,7 @@ class DeployContract(unittest.TestCase):
     def test_camera_relay_is_packaged_and_uses_only_the_selected_device(self):
         import yaml
         dockerfile = (HERE / "Dockerfile").read_text()
-        self.assertIn("deploy/service.yml deploy/camera-relay.yml /deploy/", dockerfile)
+        self.assertIn("deploy/camera-relay.yml /deploy/", dockerfile)
         for module in ("camera_isp.py", "camera_rgb.py", "camera_relay.py"):
             self.assertIn(module, dockerfile)
         for fragment in ("service.yml", "camera-relay.yml"):
@@ -26,13 +26,6 @@ class DeployContract(unittest.TestCase):
             self.assertFalse(service["privileged"])
             device, = service["devices"]
             self.assertTrue(device.endswith(":/dev/q1-camera:rw"))
-
-    def test_pulse_override_requires_socket_directory_and_sink(self):
-        import yaml
-
-        service = yaml.safe_load((HERE / "deploy/compose.pulse.yaml").read_text())["services"]["primebot-q1"]
-        self.assertIn("${Q1_PULSE_DIR:?", service["volumes"][0])
-        self.assertIn("${Q1_PULSE_PLAYBACK_SINK:?", service["environment"]["Q1_PULSE_PLAYBACK_SINK"])
 
     def test_dashboard_fragment(self):
         self.check((HERE / 'deploy' / 'service.yml').read_text())

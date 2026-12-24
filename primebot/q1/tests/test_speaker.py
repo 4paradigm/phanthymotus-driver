@@ -413,7 +413,7 @@ class SpeakerTest(unittest.TestCase):
                 card = SpeakerCard(Mock(), Mock(), config, mic_server="tcp:mic")
                 card._open_output(live=True)
                 playback.assert_called_once_with(sink, 2, server=server, live=True)
-                run.return_value.stdout = json.dumps([{"name": sink, "volume": {"mono": {"value": 0}}}])
+                run.return_value.stdout = "Volume: mono: 0 / 0% / -inf dB\n"
                 self.assertEqual(card.dispatch("set_volume", {"volume": 0}),
                                  {"ret": 0, "volume": 0, "state": "ready"})
                 self.assertEqual([c.kwargs["env"]["PULSE_SERVER"] for c in run.call_args_list], [server, server])
@@ -481,12 +481,12 @@ class SpeakerTest(unittest.TestCase):
         with patch.dict(os.environ, {"Q1_PULSE_PLAYBACK_SINK": "local"}):
             card = SpeakerCard(Mock(), link, {})
         with patch("volume_rpc.run") as run:
-            run.return_value.stdout = json.dumps([{"name": "local", "volume": {"mono": {"value": 32768}}}])
+            run.return_value.stdout = "Volume: mono: 32768 / 50% / -18.06 dB\n"
             self.assertEqual(card.dispatch("set_volume", {"volume": 50}),
                              {"ret": 0, "volume": 50, "state": "ready"})
             self.assertEqual([call.args[0] for call in run.call_args_list],
                              [["pactl", "set-sink-volume", "local", "50%"],
-                              ["pactl", "--format=json", "list", "sinks"]])
+                              ["pactl", "get-sink-volume", "local"]])
         link.request.assert_not_called()
 
     def test_pulse_checks_each_channel_against_requested_volume(self):
@@ -495,9 +495,9 @@ class SpeakerTest(unittest.TestCase):
         with patch("volume_rpc.run") as run:
             for left, right in ((35, 35), (30, 25), (101, 101)):
                 with self.subTest(left=left, right=right):
-                    channels = {k: {"value": round(v * 65536 / 100)}
-                                for k, v in (("left", left), ("right", right))}
-                    run.return_value.stdout = json.dumps([{"name": "local", "volume": channels}])
+                    run.return_value.stdout = (
+                        f"Volume: left: {round(left * 65536 / 100)} / {left}% / -18 dB, "
+                        f"right: {round(right * 65536 / 100)} / {right}% / -18 dB\\n")
                     result = card.dispatch("set_volume", {"volume": 30})
                     self.assertEqual((result["ret"], result["state"]), (1, "error"))
                     self.assertTrue(result["error"] and result["message"])
@@ -527,8 +527,9 @@ class SpeakerTest(unittest.TestCase):
             stream.offer(_make_chunk(bytes(4096)))
             self.assertTrue(waiting.wait(2))
             stream.pause()
+            stream.offer(_make_chunk(bytes(2048)))  # Audio arriving during TTS is dropped and counted.
         self.assertTrue(stream.blocks.empty())
-        self.assertEqual((stream.received, stream.dropped), (2048, 2048))
+        self.assertEqual((stream.received, stream.dropped), (2048, 3072))
         self.assertIsNone(stream.playback_buffer_ms)
         output.sendall.assert_not_called()
 

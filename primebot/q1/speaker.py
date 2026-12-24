@@ -225,8 +225,10 @@ class Stream:
 
     def offer(self, msg):
         with self.input_lock:
-            if not self.stopping.is_set():
-                self._offer(msg)
+            if self.stopping.is_set():
+                self.dropped += len(getattr(msg, "data", b"")) // 2
+                return
+            self._offer(msg)
 
     def _offer(self, msg):
         if len(msg.data) == 0:

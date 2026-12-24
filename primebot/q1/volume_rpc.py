@@ -1,6 +1,6 @@
 """Q1 volume control for vendor DDS and board-local Pulse output."""
 
-import json
+import re
 import os
 import time
 from subprocess import CalledProcessError, TimeoutExpired, run
@@ -78,13 +78,14 @@ class RobotVolume:
         if level is not None:
             pactl("set-sink-volume", self.pulse_sink, f"{level}%")
         try:
-            sinks = json.loads(pactl("--format=json", "list", "sinks"))
-            sink = next(item for item in sinks if item["name"] == self.pulse_sink)
-            # pactl sets every channel. A matching maximum alone can hide a quieter channel.
-            values = [channel["value"] for channel in sink["volume"].values()]
-            if not values or any(type(v) is not int or not 0 <= v <= 0x7fffffff for v in values):
-                raise SpeakerError("Q1 本机音量超出 0 到 100 的范围")
-            levels = [round(100 * v / 65536) for v in values]  # PulseAudio PA_VOLUME_NORM.
+            # Ubuntu 22.04 ships pactl 15.x, before --format=json. Parse the
+            # stable get-sink-volume text format instead of depending on JSON.
+            output = pactl("get-sink-volume", self.pulse_sink)
+            values = [int(raw) for raw, _ in re.findall(r":\s*(\d+)\s*/\s*(\d+)%", output)]
+            levels = [int(percent) for _, percent in re.findall(
+                r":\s*(\d+)\s*/\s*(\d+)%", output)]
+            if not values or len(values) != len(levels) or any(v < 0 for v in values):
+                raise SpeakerError(f"Q1 无法读取扬声器音量：{self.pulse_sink}")
             if level is not None and (max(values) > 65536 or any(v != level for v in levels)):
                 raise SpeakerError(f"Q1 本机音量回读不符，设置 {level}，各声道返回 {levels}")
             return min(100, max(levels))
