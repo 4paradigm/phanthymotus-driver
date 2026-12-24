@@ -1,4 +1,4 @@
-from franka.fr3.camera_contract import optical_frame_id, stream_semantics
+from common.camera_contract import optical_frame_id, stream_semantics
 
 
 def test_physical_camera_identity_is_stable_and_distinct():

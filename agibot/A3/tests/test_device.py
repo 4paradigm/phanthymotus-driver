@@ -692,11 +692,10 @@ class ToolInventoryTests(unittest.TestCase):
                             if line.startswith("COPY ") and line.endswith("/work/agibot/A3/")))
 
     def test_ffmpeg_is_installed_from_the_hashed_lock_not_unsigned_apt(self):
-        # ffmpeg comes from the imageio-ffmpeg wheel pinned in
-        # requirements.media.lock; the ros-base apt sources are unsigned.
+        # The shared media lock keeps both drivers on the same encoder.
         dockerfile = (DEVICE_DIR / "Dockerfile").read_text(encoding="utf-8")
-        lock = (DEVICE_DIR / "requirements.media.lock").read_text(encoding="utf-8")
-        self.assertIn("COPY requirements.media.lock ", dockerfile)
+        lock = (REPO_ROOT / "common" / "requirements.media.lock").read_text(encoding="utf-8")
+        self.assertIn("COPY common/requirements.media.lock ", dockerfile)
         self.assertIn("--require-hashes", dockerfile)
         self.assertNotIn("--allow-unauthenticated", dockerfile)
         self.assertNotIn("AllowInsecureRepositories", dockerfile)
@@ -3167,6 +3166,54 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(msg.name, ["head_yaw_joint"])
         with self.assertRaises(ValueError):
             head.dispatch("send", {"yaw": 1.2})
+
+    def test_head_control_stop_ends_hold_and_replacement_takes_over(self):
+        head = find_plugin(self.plugins, "head_control")
+        self.addCleanup(head.stop)
+        publisher = self.nodes.neck_command_pub
+        repeat = threading.Event()
+        publish = publisher.publish
+
+        def observe(frame):
+            publish(frame)
+            if len(publisher.published) >= 2:
+                repeat.set()
+
+        with patch.object(publisher, "publish", side_effect=observe):
+            head.dispatch("look_left", {"duration_ms": 120_000})
+            self.assertTrue(repeat.wait(1.))
+            thread = self.nodes._neck_repeat_channel.thread
+            self.assertEqual(head.dispatch("stop", {})["state"], "idle")
+            self.assertFalse(thread.is_alive())
+            count = len(publisher.published)
+            time.sleep(0.05)
+            self.assertEqual(len(publisher.published), count)
+            head.dispatch("look_right", {"duration_ms": 120_000})
+            replaced = self.nodes._neck_repeat_channel.thread
+            head.dispatch("center", {"duration_ms": 0})
+            self.assertFalse(replaced.is_alive())
+            count = len(publisher.published)
+            time.sleep(0.05)
+            self.assertEqual(len(publisher.published), count)
+        msg = publisher.published[-1]
+        self.assertEqual(dict(zip(msg.name, msg.position)),
+                         {"head_yaw_joint": 0.0, "head_pitch_joint": 0.0})
+
+    def test_head_control_hold_does_not_take_the_arm_lease(self):
+        head = find_plugin(self.plugins, "head_control")
+        arm = find_plugin(self.plugins, "arm_control")
+        self.addCleanup(head.stop)
+        self.addCleanup(arm.stop)
+        head.dispatch("look_up", {"duration_ms": 120_000})
+        self.assertEqual(arm.dispatch("send", {"left": [0.] * 7, "duration_ms": 0})["state"], "published")
+
+    def test_head_stop_reports_unconfirmed_writer_and_allows_retry(self):
+        head = find_plugin(self.plugins, "head_control")
+        with patch.object(self.nodes, "_neck_repeat_channel", create=True) as channel:
+            channel.stop.side_effect = [RuntimeError("joint_write_thread_stop_unconfirmed"), None]
+            self.assertEqual(head.dispatch("stop", {}), {
+                "state": "error", "error": "joint_write_thread_stop_unconfirmed"})
+            self.assertEqual(head.dispatch("stop", {}), {"state": "idle"})
 
     def test_head_control_presets_ignore_retained_position_fields(self):
         head = find_plugin(self.plugins, "head_control")

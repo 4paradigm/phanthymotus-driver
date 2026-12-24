@@ -17,6 +17,8 @@ x-humanoid/tianyi2.0/main.py — 天轶2.0 Pro 设备 bundle 统一入口。
     SLAMTEC_URL — Slamtec底盘API地址（默认 http://192.168.11.1:1448）
 """
 
+from __future__ import annotations
+
 # Make every log line one atomic, control-character-free write, so concurrent
 # writers cannot tear a Docker log record. Must run before anything prints.
 try:
@@ -395,10 +397,12 @@ class TianyiDeviceBundle:
             self._plugins.append(HeadPlugin(plugins_cfg["head"], namespace, ros2))
             print("[bundle] HeadPlugin loaded")
 
+        self._head_gesture = None
         if plugins_cfg.get("head_gesture", {}).get("enabled", False):
             from device import HeadGesturePlugin
-            self._plugins.append(HeadGesturePlugin(
-                plugins_cfg["head_gesture"], namespace, ros2))
+            self._head_gesture = HeadGesturePlugin(
+                plugins_cfg["head_gesture"], namespace, ros2)
+            self._plugins.append(self._head_gesture)
             print("[bundle] HeadGesturePlugin loaded")
 
         if plugins_cfg.get("arm", {}).get("enabled", False):
@@ -523,6 +527,32 @@ class TianyiDeviceBundle:
             self._plugins.append(self._loco_servo)
             print("[bundle] LocoServoPlugin loaded")
 
+        self._head_command_lock = _threading.RLock()
+        self._head_servo = None
+        if plugins_cfg.get("head_servo", {}).get("enabled", False):
+            from head_servo_process import HeadServoPlugin
+            self._head_servo = HeadServoPlugin(
+                plugins_cfg["head_servo"], namespace, ros2,
+                conflict=self._head_motion_problem)
+            if self._head_gesture is not None:
+                self._head_gesture.set_head_owner(self._head_servo.reserves_head)
+            self._plugins.append(self._head_servo)
+            print("[bundle] HeadServoPlugin loaded")
+
+        self._head_motions_for = self._plugins
+        self._head_motions = self._build_head_motions()
+
+    def _build_head_motions(self) -> dict[str, set[str]]:
+        # Derived from the plugins' own HEAD_MOTION_ACTIONS so a new head-moving
+        # action cannot silently bypass head_servo arbitration.
+        return {
+            tool["name"]: set(plugin.HEAD_MOTION_ACTIONS)
+            for plugin in self._plugins
+            if getattr(plugin, "HEAD_MOTION_ACTIONS", None)
+            for tool in (plugin.get_tools() if hasattr(plugin, "get_tools")
+                         else [plugin.get_tool()])
+        }
+
     # 核心插件始终自动启动，其余等 MCP action:start 触发（懒启动）
     _ALWAYS_START = {
         'StatePlugin', 'AsrPlugin', 'RemoteStatePlugin', 'TtsPlugin',
@@ -604,7 +634,35 @@ class TianyiDeviceBundle:
                             and isinstance(api, dict) and not api.get("error")):
                         self._base_owner = ""
                 return result
+        head_servo = self._head_servo
+        if getattr(self, "_head_motions_for", None) is not self._plugins:
+            self._head_motions = self._build_head_motions()
+            self._head_motions_for = self._plugins
+        head_motion_action = action in self._head_motions.get(tool_name, set())
+        if head_servo is not None and (
+                (tool_name == "head_servo" and action != "info")
+                or head_motion_action):
+            with self._head_command_lock:
+                if head_motion_action and head_servo.reserves_head():
+                    return {
+                        "state": "error",
+                        "owner": "head_servo",
+                        "error": (
+                            "head_servo reserves the head for velocity following; "
+                            f"pause/stop head_servo before {tool_name}.{action}"
+                        ),
+                    }
+                return self._dispatch(tool_name, args)
         return self._dispatch(tool_name, args)
+
+    def _head_motion_problem(self) -> str:
+        gesture = self._head_gesture
+        if gesture is not None and gesture.is_active():
+            return (
+                "head_gesture sequence is active; call head_gesture.cancel "
+                "before starting/resuming head_servo"
+            )
+        return ""
 
     def _base_motion_problem(self) -> str:
         if self._base_owner:
