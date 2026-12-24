@@ -74,7 +74,7 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 已在静止的 M20 Pro 实机上只读订阅 `/JOINTS_DATA` 和 `/IMU`。采集到的关节数据已在开发机回放，验证每帧能转换为完整的 16 关节骨架数据。另用官方 [SDK 编码公式](https://github.com/DeepRoboticsLab/sdk_deploy/blob/aebe93a7db39ecfec01af40ba269b8456b733d94/src/M20_sdk_deploy/interface/robot/simulation/mujoco_simulation_ros2.py) 和 [URDF](https://github.com/DeepRoboticsLab/deep_robotics_model/blob/d87167d022441480821c5b952781b51ff7521b4c/M20/urdf/M20.urdf) 离线核对了关节顺序、轴方向和零点偏移。
 
-当前合并版本尚待真机回归，骨架与实机动态同步、Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+除休眠卡流程外，骨架与实机动态同步、Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需分别真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
 
 ## Battery
 
@@ -138,6 +138,8 @@ the standalone `lights` card with `"off"`/`"on"` switch values. See
 
 进入休眠和唤醒均要求 `confirm: true`，确认下拉框默认选择 `Do not execute (false)`。驱动使用 `1101/7` 自动回读，重试时间默认 5 秒，回读与目标一致时返回 `confirmed`。
 
-休眠或唤醒结果不明确时，驱动限制新的底盘运动和导航目标，仍可停止运动、软急停或取消导航。可以重新执行 `wake`，回读确认唤醒后恢复运动。后续手动休眠会读取新的模式反馈。原 `device` 卡的 `sleep` 和 `wake` 分别迁移为 `hibernation` 的 `hibernate` 和 `wake`。协议字段见[云深处 M20 模式接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)。
+休眠或唤醒结果不明确时，驱动限制新的底盘运动和导航目标，仍可停止运动、软急停或取消导航。唤醒请求在机器人原本已唤醒且回读失败时不会新增互锁。休眠请求回读不明确时，重新执行 `wake`，回读确认唤醒后恢复运动。后续手动休眠会读取新的模式反馈。原 `device` 卡的 `sleep` 和 `wake` 分别迁移为 `hibernation` 的 `hibernate` 和 `wake`。原设备卡的模式切换、自动休眠和独立休眠查询按产品范围移除，旧画布流程需要改用当前休眠卡和现有运动或导航卡。协议字段见[云深处 M20 模式接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)。
 
-休眠和唤醒的实际效果尚待真机验证。
+`0.05 m/s` 是用于判断静止的保守工程阈值，`5 秒` 是同步回读的固定重试窗口，两者都不是供应商硬件测量值。
+
+M20 Pro 真机测试由作者报告已通过休眠卡流程。后续共享运动互锁的代码变更仍应在 M20 Pro 上复测运动、导航与休眠之间的切换。仓库中的离线回归和协议回读测试也已通过。

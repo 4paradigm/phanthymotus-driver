@@ -370,6 +370,13 @@ class LynxM20ContractTests(unittest.TestCase):
         with patch.object(protocol.time, "monotonic", return_value=11):
             self.assertIsNone(client.read_report("1002:6", since=0, max_age=3))
 
+    def test_tcp_closed_connection_fails_immediately(self):
+        client = protocol.BasicServerClient({})
+        client._tcp = Mock()
+        client._tcp.recv.return_value = b""
+        with self.assertRaises(ConnectionError):
+            client.request(100, 100)
+
     def test_light_commands_use_documented_native_protocol(self):
         nodes = FakeNodes()
         lights = m20.M20LightsPlugin(nodes).dispatch("lights", {"front": "on", "rear": "off"})
@@ -378,7 +385,6 @@ class LynxM20ContractTests(unittest.TestCase):
     def test_all_card_lifecycle_dispatch_is_separate_from_business_commands(self):
         from unittest.mock import Mock
         from common.vendor_runtime import DriverBundle
-
         nodes = Mock()
         nodes.state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
         nodes.streams = {"imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
@@ -423,6 +429,15 @@ class LynxM20ContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plugin.dispatch("unknown", {})
         nodes.native.request.assert_not_called()
+
+    def test_base_driving_cards_declare_shared_resources(self):
+        nodes = Mock()
+        motion = m20.M20MotionPlugin(nodes).get_tool()
+        navigation = m20.M20ProNavigationPlugin(nodes).get_tool()
+        hibernation = m20.M20HibernatePlugin(nodes).get_tool()
+        self.assertEqual("base", motion["inputSchema"]["x-resource"])
+        self.assertEqual(["base", "map"], navigation["inputSchema"]["x-resource"])
+        self.assertEqual("base", hibernation["inputSchema"]["x-resource"])
 
     def test_unknown_hibernation_and_navigation_actions_fail_without_commands(self):
         from unittest.mock import Mock

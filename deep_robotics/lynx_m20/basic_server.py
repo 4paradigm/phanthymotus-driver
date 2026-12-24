@@ -128,8 +128,11 @@ class BasicServerClient:
             self._tcp.sendall(encode_frame(message_id, message_type, command, items))
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
+                data = self._tcp.recv(65536)
+                if not data:
+                    raise ConnectionError("basic_server TCP connection closed")
                 reply = None
-                for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
+                for received_id, payload in self._decoder.feed(data):
                     self._remember(payload)
                     body = payload.get("PatrolDevice", {})
                     if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):

@@ -257,7 +257,15 @@ class HibernateCardTests(unittest.TestCase):
         self.assertEqual(5.0, clock[0] - started)
         self.assertTrue(result["confirmation_timed_out"])
         self.assertFalse(result["physical_state_confirmed"])
-        self.assertEqual("sleep_not_cleared", self.nodes.run_motion(Mock())["reason"])
+        self.assertEqual("moved", self.nodes.run_motion(lambda: "moved"))
+
+    def test_wake_on_awake_robot_does_not_latch_interlock(self):
+        self.plugin.CONFIRM_WAIT_S = 0
+        self.native.request.side_effect = [reply({"ErrorCode": 0}), TimeoutError()]
+        result = self.call("wake", confirm=True)
+        self.assertFalse(result["physical_state_confirmed"])
+        self.assertFalse(self.nodes.sleep_interlock)
+        self.assertEqual("moved", self.nodes.run_motion(lambda: "moved"))
 
     def test_ros_stand_transition_starts_after_releasing_the_interlock(self):
         self.nodes.motion_summary.return_value = {"state": 1}

@@ -639,7 +639,7 @@ class M20MotionPlugin:
     def __init__(self, nodes):
         self.nodes = nodes
     def get_tool(self):
-        return tool("motion", "actuator", "山猫 M20 官方运动状态、步态和速度控制", action_schema(self.ACTIONS, {
+        schema = action_schema(self.ACTIONS, {
             "transport": {"type": "string", "enum": ["native", "ros2"], "default": "native", "description": "控制通道；推荐 native，axis 仅支持 native"},
             "gait": {"type": "string", "enum": list(GAITS), "description": "basic=基础，standard_stairs=标准楼梯，agile_flat=敏捷平地，agile_stairs=敏捷楼梯"},
             "x": {
@@ -658,7 +658,9 @@ class M20MotionPlugin:
                 "description": "Use +/-0.4; +/-1 ~= 45deg; blank=0. Normalized yaw axis [-1, 1], based on hardware testing.",
             },
             "duration": {"type": "number", "minimum": 0, "maximum": 60, "default": 1, "description": "持续秒数；留空默认 1 秒，1-60 秒后自动停止，明确输入 0 表示持续到显式 stopmotion"},
-    }))
+        })
+        schema["x-resource"] = "base"
+        return tool("motion", "actuator", "山猫 M20 官方运动状态、步态和速度控制", schema)
     def start(self): pass
     def stop(self): self.nodes.stop_velocity()
     def dispatch(self, action, args):
@@ -856,7 +858,7 @@ class M20LightsPlugin:
         return _send_lights(self.nodes.native, LIGHT_SWITCHES[front], LIGHT_SWITCHES[rear])
 
 
-STATIONARY_SPEED_LIMIT = 0.05
+STATIONARY_SPEED_LIMIT = 0.05  # Conservative engineering threshold in m/s, not a hardware measurement.
 MODE_NAMES = {0: "normal", 1: "navigation", 2: "assist"}
 HIBERNATION_ACTIONS = {
     "check": ([], "Check sleep readiness"),
@@ -886,7 +888,7 @@ def _reported_mode(report: dict | None) -> str | None:
 
 
 class M20HibernatePlugin:
-    CONFIRM_WAIT_S = 5.0
+    CONFIRM_WAIT_S = 5.0  # Bounded retry window chosen for the synchronous MCP action.
     POLL_INTERVAL_S = 0.25
 
     def __init__(self, nodes):
@@ -998,7 +1000,7 @@ class M20HibernatePlugin:
 
         sleep = action == "hibernate"
         was_blocked = self.nodes.sleep_interlock
-        self.nodes.sleep_interlock = True
+        self.nodes.sleep_interlock = was_blocked or sleep
         reply = _send_native_command(self.nodes.native, 1101, 6, {"Sleep": sleep})
         if reply["state"] in ("disabled", "rejected"):
             self.nodes.sleep_interlock = was_blocked
@@ -1015,8 +1017,6 @@ class M20HibernatePlugin:
             if matched or remaining <= 0:
                 break
             time.sleep(min(self.POLL_INTERVAL_S, remaining))
-            if time.monotonic() >= deadline:
-                break
 
         if matched and not sleep:
             self._woke_at = time.monotonic()
@@ -1064,10 +1064,12 @@ class M20HibernatePlugin:
 class M20ProNavigationPlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tool(self):
-        return tool("navigation", "actuator", "仅 M20 Pro：原生单点导航、取消、状态与定位初始化", action_schema(
+        schema = action_schema(
             {"goal": (["x", "y", "yaw"], "下发单点导航"), "cancel": ([], "取消任务"), "status": ([], "查询任务状态"), "localize": (["x", "y", "yaw"], "初始化定位")},
             {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "yaw": {"type": "number"}, "point_type": {"type": "integer"}, "gait": {"type": "string", "enum": ["agile_flat", "agile_stairs"]}, "speed": {"type": "integer", "minimum": 0, "maximum": 2}, "reverse": {"type": "boolean"}, "avoid_obstacles": {"type": "boolean"}, "autonomous": {"type": "boolean"}},
-        ))
+        )
+        schema["x-resource"] = ["base", "map"]
+        return tool("navigation", "actuator", "仅 M20 Pro：原生单点导航、取消、状态与定位初始化", schema)
     def start(self): pass
     def stop(self): pass
     def dispatch(self, action, args):
