@@ -24,3 +24,4 @@ cards:
   - {name: waist, type: actuator}
   - {name: point2point_teach, type: actuator}
   - {name: trajectory_teach, type: actuator}
+  - {name: head, type: actuator}

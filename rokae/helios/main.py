@@ -24,6 +24,7 @@ from .joint_controller import InexJointController
 from .relative_move import HeliosRelativeMove
 from .waist import HeliosWaist
 from .audio import HeliosMic, HeliosSpeaker
+from .head_position import HeliosHeadPosition
 
 
 def main():
@@ -40,9 +41,10 @@ def main():
     namespace = resolve_namespace(config)
     depth_card = create_depth_card(config, ros2, namespace)
     chassis = chassis_feedback(config)
+    state_url = os.environ.get("HELIOS_STATE_URL", config["state_url"])
     arm_control = None
     if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
-        arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
+        arm_control = InexJointController(state_url)
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
@@ -55,7 +57,8 @@ def main():
                HeliosWaist(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
                HeliosMic(config, namespace, ros2),
-               HeliosSpeaker(config, ros2)]
+               HeliosSpeaker(config, ros2),
+               HeliosHeadPosition(state_url, motion_gate=motion_gate)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
