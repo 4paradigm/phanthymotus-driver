@@ -255,29 +255,36 @@ class _MediaSession:
 
     def photo(self, args, camera):
         # Helios exposes a flat images mount, not save_photo's photos/ subdirectory.
-        path = self.files.path(args.get("image_name"), ".jpg")
-        result = self.files.result(path, "captured")
-        result["camera"] = camera
-        requested = time.monotonic()
+        try:
+            self.files.path(args.get("image_name"), ".jpg")
+        except FileExistsError as exc:
+            return _error("FILE_EXISTS", str(exc))
+        except ValueError as exc:
+            return _error("INVALID_ARGUMENT", str(exc))
         try:
             capture = self.cameras.acquire(camera)
         except Exception as exc:
             return _error("CAPTURE_FAILED", str(exc) or type(exc).__name__)
+        result = {}
         try:
-            frame, _ = capture.frame_after(requested)
-            if not archive.is_complete_jpeg(frame):
-                raise ValueError("frame is not a complete JPEG")
-            temp = self.files.folder / ("." + uuid4().hex + ".jpg")
-            try:
-                with temp.open("wb") as output:
-                    output.write(frame)
-                    output.flush()
-                    os.fsync(output.fileno())
-                archive.publish_file(temp, path)
-            finally:
-                archive.remove_partial(temp)
+            class FrameSource:
+                def take_frame(self):
+                    frame, _ = capture.frame_after(time.monotonic())
+                    return archive.Frame(frame, None)
+
+                def frame_info(self):
+                    return {}
+
+            result = archive.save_photo(
+                FrameSource(), self.files.folder, args.get("image_name"), directory="",
+                channel_root=self.files.channel_output_dir())
+            if result["ok"]:
+                result["path"] = result.pop("file_path")
+                result["camera"] = camera
+            else:
+                result["error"] = result["message"].replace("file already exists", "File already exists")
         except FileExistsError:
-            result = _error("FILE_EXISTS", f"File already exists: {path.name}")
+            result = _error("FILE_EXISTS", "File already exists")
         except Exception as exc:
             result = _error("CAPTURE_FAILED", str(exc))
         finally:

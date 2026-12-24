@@ -84,9 +84,10 @@ def validate_filename(name):
     return None, NAME_RULE
 
 
-def build_channel_path(path, output_dir):
+def build_channel_path(path, output_dir, *, channel_root=None):
     """Where the channel layer sees *path*. Re-reads the env var on every call."""
-    root = Path(os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR", DEFAULT_CHANNEL_ROOT))
+    root = Path(channel_root if channel_root is not None else
+                os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR", DEFAULT_CHANNEL_ROOT))
     try:
         return str(root / Path(path).relative_to(output_dir))
     except ValueError:
@@ -95,7 +96,8 @@ def build_channel_path(path, output_dir):
 
 # -- photos ---------------------------------------------------------------------
 
-def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_prefix="IMG"):
+def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_prefix="IMG",
+               directory="photos", channel_root=None):
     """Archive one frame from *source* as ``<output_dir>/photos/<name>.jpg``.
 
     Checks run cheapest-first so a rejected request never touches the camera or
@@ -105,7 +107,7 @@ def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_pre
     if problem:
         return error("INVALID_ARGUMENT", problem)
     output_dir = Path(output_dir)
-    directory = output_dir / "photos"
+    directory = output_dir / directory if directory else output_dir
     if name:
         path = directory / f"{name}.jpg"
         # rename 会静默覆盖同名文件：先拒绝，不覆盖旧照片。
@@ -129,7 +131,7 @@ def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_pre
     except OSError as exc:
         return error("SAVE_FAILED", str(exc))
     result = ok("captured", media_type="photo", file_path=str(path), filename=path.name,
-                channel_reply_path=build_channel_path(path, output_dir),
+                channel_reply_path=build_channel_path(path, output_dir, channel_root=channel_root),
                 mime="image/jpeg", size=len(data),
                 captured_at=datetime.now().astimezone().isoformat(timespec="seconds"))
     if frame.age_s is not None:
