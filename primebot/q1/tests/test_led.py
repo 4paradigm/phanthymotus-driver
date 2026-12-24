@@ -31,6 +31,7 @@ from vendor_link import LinkSession, VendorLink
 class CardTest(unittest.TestCase):
     def setUp(self):
         self.link = Mock()
+        self.link.replay_names = ()
         self.link.state.return_value = "ready"
         self.link.busy.return_value = False
         # A healthy, fresh BMS sample: half charge, only the discharging bit set.
@@ -163,6 +164,7 @@ class CardTest(unittest.TestCase):
             ctx = Mock()
             ctx.Pipe.side_effect = lambda *a, **k: (Mock(), Mock())
             with patch("battery.Node"), patch("multiprocessing.get_context", return_value=ctx), \
+                    patch("camera_rgb.routed_isp_relay", return_value=(None, None)), \
                     patch.object(entry, "VendorLink", return_value=self.link):
                 bundle = DriverBundle(entry.build_plugins({"ros": {"robot_domain_id": 93}}, "test", Mock()))
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
