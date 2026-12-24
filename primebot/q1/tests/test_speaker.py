@@ -452,7 +452,7 @@ class SpeakerTest(unittest.TestCase):
         link.request.return_value = {"ret": 0, "volume": 0}
         self.assertEqual(card.dispatch("set_volume", {"volume": 0}),
                          {"ret": 0, "volume": 0, "state": "ready"})
-        link.request.assert_called_once_with("tts", ("set_volume", {"volume": 0}), 13)
+        link.request.assert_called_once_with("tts", ("set_volume", {"volume": 0}), 2.5)
         for level in (True, None, -1, 101, "30"):
             with self.subTest(level=level), self.assertRaisesRegex(ValueError, "volume"):
                 card.dispatch("set_volume", {"volume": level})
@@ -471,7 +471,7 @@ class SpeakerTest(unittest.TestCase):
                           "execution_uncertain": True, "state": "error"})
         link.request.return_value = TtsSession.result("get_volume", {}, response)
         self.assertEqual(card.dispatch("get_volume", {}), {"ret": 0, "volume": 35, "state": "ready"})
-        link.request.assert_called_with("tts", ("get_volume", {}), 13)
+        link.request.assert_called_with("tts", ("get_volume", {}), 2.5)
         for reply in ({"message": "busy"}, {"ret": 0, "volume": True}, {"ret": 0, "volume": 101}):
             link.request.return_value = reply
             self.assertEqual(card.dispatch("get_volume", {})["state"], "error")

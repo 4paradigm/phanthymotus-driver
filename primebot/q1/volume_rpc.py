@@ -27,7 +27,9 @@ class SpeakerError(Exception):
     pass
 
 
-VOLUME_REQUEST_TIMEOUT_S = 13
+# Volume actions are synchronous. Keep both vendor and pactl calls under Core's
+# short synchronous action budget rather than requiring x-completion.
+VOLUME_REQUEST_TIMEOUT_S = 2.5
 
 
 class RobotVolume:
@@ -81,10 +83,11 @@ class RobotVolume:
             # Ubuntu 22.04 ships pactl 15.x, before --format=json. Parse the
             # stable get-sink-volume text format instead of depending on JSON.
             output = pactl("get-sink-volume", self.pulse_sink)
-            values = [int(raw) for raw, _ in re.findall(r":\s*(\d+)\s*/\s*(\d+)%", output)]
-            levels = [int(percent) for _, percent in re.findall(
-                r":\s*(\d+)\s*/\s*(\d+)%", output)]
-            if not values or len(values) != len(levels) or any(v < 0 for v in values):
+            matches = [(int(raw), int(percent)) for raw, percent in
+                       re.findall(r":\s*(\d+)\s*/\s*(\d+)%", output)]
+            values = [raw for raw, _ in matches]
+            levels = [percent for _, percent in matches]
+            if not matches:
                 raise SpeakerError(f"Q1 无法读取扬声器音量：{self.pulse_sink}")
             if level is not None and (max(values) > 65536 or any(v != level for v in levels)):
                 raise SpeakerError(f"Q1 本机音量回读不符，设置 {level}，各声道返回 {levels}")

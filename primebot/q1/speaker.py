@@ -58,6 +58,8 @@ class Resample:
 
 
 def _peak(block):
+    if not block:
+        return 0
     samples = array("h", block)
     if sys.byteorder != "little":
         samples.byteswap()
@@ -603,7 +605,14 @@ class SpeakerCard:
                             return {"state": "error", "adapter_ok": False, "error": "live 必须是布尔值"}
                         self.live_by_instance[instance_id] = args["live"]
                         return {"state": "ready", "adapter_ok": True}
-                    live = args.get("live", self.live_by_instance.get(instance_id, False))
+                    if "live" in args:
+                        live = args["live"]
+                    elif instance_id in self.live_by_instance:
+                        live = self.live_by_instance[instance_id]
+                    elif "" in self.live_by_instance and len(self.live_by_instance) == 1:
+                        live = self.live_by_instance[""]
+                    else:
+                        live = False
                 return self._attach(args.get("input_topic"), live)
             with self.lock:
                 if action == "stop":
