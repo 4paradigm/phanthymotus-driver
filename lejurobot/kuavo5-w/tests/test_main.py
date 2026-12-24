@@ -14,11 +14,12 @@ from email.message import Message
 from unittest.mock import patch
 
 import yaml
+from common import logsafe
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("kuavo_main", ROOT / "main.py")
 main = importlib.util.module_from_spec(spec)
-with patch.dict(sys.modules, {"common": types.SimpleNamespace(logsafe=types.SimpleNamespace(install=lambda: None))}):
+with patch.object(logsafe, 'install'):
     spec.loader.exec_module(main)
 
 
@@ -125,6 +126,16 @@ class McpTests(unittest.TestCase):
         self.assertEqual(log.call_count, 1)
         self.assertEqual(logger._buckets['ok']['suppressed'], 799)
         self.assertEqual(len(logger._buckets), 1)
+
+    def test_archive_state_changes_are_not_hidden_by_request_sampling(self):
+        logger = main._McpRequestLog()
+        states = ['queued', 'captured', 'listed', 'listed', 'deleted']
+        with patch.object(main, 'time', types.SimpleNamespace(monotonic=lambda: 0.)), patch('builtins.print') as log:
+            for state in states:
+                logger.emit('media request', event=('vision_capture', state))
+        self.assertEqual(log.call_count, 4)
+        for call, state in zip(log.call_args_list, ('queued', 'captured', 'listed', 'deleted')):
+            self.assertIn(f'tool=vision_capture state={state}', call.args[0])
 
     def test_sampled_request_logs_still_escape_and_cap_untrusted_lines(self):
         handler_type = main._handler()
@@ -243,6 +254,8 @@ class DeploymentTests(unittest.TestCase):
         config = yaml.safe_load((ROOT / "config.yaml").read_text())
         self.assertIs(config['motion_enabled'], True)
         self.assertIsNone(config['sensors']['joint_limits'])
+        self.assertEqual(config['plugins']['teleop_control']['mode'], 'preview')
+        self.assertIs(config['plugins']['teleop_control']['live']['require_chord'], True)
         compose = next(iter(yaml.safe_load((ROOT / "deploy/service.yml").read_text()).values()))
         self.assertEqual(meta["port"], config["mcp_port"])
         self.assertEqual(meta["mcp_url"], f"http://localhost:{config['mcp_port']}/mcp")
@@ -258,10 +271,13 @@ class DeploymentTests(unittest.TestCase):
         self.assertTrue(config['host_runtime']['controller_boot_required'])
         self.assertIn("ROS_DOMAIN_ID=42", compose["environment"])
         # build.sh flattens driver contents and copies extras under basename.
+        extras = {(ROOT / value).resolve().name: (ROOT / value).resolve()
+                  for value in meta.get('build_context_extras', [])}
         for line in (ROOT / "Dockerfile").read_text().splitlines():
             if line.startswith("COPY "):
                 for source in shlex.split(line)[1:-1]:
-                    candidate = ROOT.parents[1] / "common" if source == "common/" else ROOT / source
+                    parts = Path(source).parts
+                    candidate = extras.get(parts[0], ROOT / parts[0]).joinpath(*parts[1:])
                     self.assertTrue(candidate.exists(), f"COPY source missing: {source}")
         self.assertIn("COPY deploy/ /deploy/", (ROOT / "Dockerfile").read_text())
         self.assertIn("COPY resource/ /work/resource/", (ROOT / "Dockerfile").read_text())
@@ -333,6 +349,27 @@ class DeploymentTests(unittest.TestCase):
 
     def test_namespace_valid_first_character(self):
         self.assertEqual(main._namespace({"ros_namespace": "123robot-a"}), "robot_123robot_a")
+
+    def test_copied_teleop_modules_are_import_closed(self):
+        # The Dockerfile lists kuavo_teleop modules one by one so the offline
+        # demo and the standalone preview CLI stay out of the driver image.
+        # A new runtime module must therefore be added there too, or it goes
+        # missing only on the robot; this closes that gap at test time.
+        import ast
+        copied = set()
+        for line in (ROOT / "Dockerfile").read_text().splitlines():
+            if line.startswith("COPY "):
+                for source in shlex.split(line)[1:-1]:
+                    if source.startswith("kuavo_teleop/"):
+                        copied.add(Path(source).stem)
+        self.assertIn("__init__", copied, "the Dockerfile no longer copies kuavo_teleop")
+        for name in sorted(copied):
+            tree = ast.parse((ROOT / "kuavo_teleop" / f"{name}.py").read_text())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level and node.module:
+                    self.assertIn(node.module.split(".")[0], copied,
+                                  f"kuavo_teleop/{name}.py imports .{node.module}, "
+                                  "which the Dockerfile does not copy")
 
 
 if __name__ == "__main__":
