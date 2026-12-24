@@ -568,7 +568,7 @@ class SpeakerCard:
             result = self.volume.call(action, args)
             if result["ret"]:
                 return {**result, "state": "error"}
-            return result
+            return {**result, "state": "ready"}
         try:
             if action in ("config", "start"):
                 with self.lock:
@@ -595,3 +595,7 @@ class SpeakerCard:
                 return self._info()
         except (SpeakerError, ValueError, RuntimeError, ImportError, OSError) as error:
             return {"state": "error", "error": str(error)}
+
+    def volume_action(self, action, args):
+        """Use the card's configured volume backend for another mouth card."""
+        return self.volume.call(action, args)

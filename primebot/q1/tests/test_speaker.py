@@ -392,7 +392,8 @@ class SpeakerTest(unittest.TestCase):
                 card._open_output(live=True)
                 playback.assert_called_once_with(sink, 2, server=server, live=True)
                 run.return_value.stdout = json.dumps([{"name": sink, "volume": {"mono": {"value": 0}}}])
-                self.assertEqual(card.dispatch("set_volume", {"volume": 0}), {"ret": 0, "volume": 0})
+                self.assertEqual(card.dispatch("set_volume", {"volume": 0}),
+                                 {"ret": 0, "volume": 0, "state": "ready"})
                 self.assertEqual([c.kwargs["env"]["PULSE_SERVER"] for c in run.call_args_list], [server, server])
                 self.assertEqual(dict(os.environ), env)
 
@@ -427,7 +428,8 @@ class SpeakerTest(unittest.TestCase):
         with patch.dict(os.environ, {"Q1_PULSE_PLAYBACK_SINK": ""}):
             card = SpeakerCard(Mock(), link, {})
         link.request.return_value = {"ret": 0, "volume": 0}
-        self.assertEqual(card.dispatch("set_volume", {"volume": 0}), {"ret": 0, "volume": 0})
+        self.assertEqual(card.dispatch("set_volume", {"volume": 0}),
+                         {"ret": 0, "volume": 0, "state": "ready"})
         link.request.assert_called_once_with("tts", ("set_volume", {"volume": 0}), 13)
         for level in (True, None, -1, 101, "30"):
             with self.subTest(level=level), self.assertRaisesRegex(ValueError, "volume"):
@@ -446,7 +448,7 @@ class SpeakerTest(unittest.TestCase):
                          {"ret": 1, "error": "unknown", "message": "timeout",
                           "execution_uncertain": True, "state": "error"})
         link.request.return_value = TtsSession.result("get_volume", {}, response)
-        self.assertEqual(card.dispatch("get_volume", {}), {"ret": 0, "volume": 35})
+        self.assertEqual(card.dispatch("get_volume", {}), {"ret": 0, "volume": 35, "state": "ready"})
         link.request.assert_called_with("tts", ("get_volume", {}), 13)
         for reply in ({"message": "busy"}, {"ret": 0, "volume": True}, {"ret": 0, "volume": 101}):
             link.request.return_value = reply
@@ -458,7 +460,8 @@ class SpeakerTest(unittest.TestCase):
             card = SpeakerCard(Mock(), link, {})
         with patch("volume_rpc.run") as run:
             run.return_value.stdout = json.dumps([{"name": "local", "volume": {"mono": {"value": 32768}}}])
-            self.assertEqual(card.dispatch("set_volume", {"volume": 50}), {"ret": 0, "volume": 50})
+            self.assertEqual(card.dispatch("set_volume", {"volume": 50}),
+                             {"ret": 0, "volume": 50, "state": "ready"})
             self.assertEqual([call.args[0] for call in run.call_args_list],
                              [["pactl", "set-sink-volume", "local", "50%"],
                               ["pactl", "--format=json", "list", "sinks"]])

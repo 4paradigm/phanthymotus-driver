@@ -706,6 +706,9 @@ project. Set `Q1_PULSE_DIR` to the directory containing the audio user's
 Compose rejects the override if either value is empty or missing.
 The override mounts the socket directory and defaults `Q1_SPEAKER_PULSE_SERVER`
 to `unix:/run/q1-pulse/native`. The container needs permission to connect to that socket.
+Agent Core regenerates the service from `deploy/service.yml` on each Driver
+deployment. Re-apply this override after a redeploy, or carry the same mount
+and environment values in the host deployment configuration.
 
 A sink selects Pulse playback. Set it through `Q1_PULSE_PLAYBACK_SINK` or
 `speaker.pulse_sink` in `config.yaml`. With neither set, playback stays on TCP.
