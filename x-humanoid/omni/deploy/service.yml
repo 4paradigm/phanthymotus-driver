@@ -8,8 +8,8 @@ x-humanoid-omni:
   # - apparmor:unconfined is required on Ubuntu 24.04 (Jetson Thor) so dbus-send
   #   can talk to the mounted host /run/dbus/system_bus_socket (docker-default
   #   AppArmor blocks system D-Bus registration otherwise).
-  # - device_cgroup_rules + read-only /dev bind allow ONLY ALSA audio devices
-  #   (major 116) for the optional USB speaker module.
+  # - No /dev mount or device_cgroup_rules needed: all sensors/actuators (including
+  #   optional chest RealSense D455) communicate strictly over loopback ROS 2 DDS.
   cap_drop:
     - ALL
   cap_add:
@@ -18,11 +18,8 @@ x-humanoid-omni:
   security_opt:
     - no-new-privileges:true
     - apparmor:unconfined
-  device_cgroup_rules:
-    - "c 116:* rw"
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
-    - /dev:/dev:ro
     # Host /dev/shm rw mount is needed solely so host_services.py (with CHOWN/FOWNER)
     # can grant group-rw (0660 root:nvidia) on root-owned Omni FastDDS SHM/sem files
     # (`fastrtps_*`, `sem.fastrtps_*`). Single-occupant host assumption: without

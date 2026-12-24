@@ -621,45 +621,6 @@ def test_motion_backend_publishes_twist_stamped_matching_libcommunication():
             sys.modules["geometry_msgs.msg"] = orig_geom_msg
 
 
-def test_speaker_auto_discovers_usb_speaker_skipping_hub_and_has_no_config_schema():
-    from audio_devices import SpeakerPlugin, _select_playback_device_from_output
-
-    omni_aplay_l_no_ext = (
-        "**** List of PLAYBACK Hardware Devices ****\n"
-        "card 0: Hub [USB2 Controller Hub], device 0: USB Audio [USB Audio]\n"
-        "card 1: HDA [NVIDIA Jetson Thor AGX HDA], device 3: HDMI 0 [HDMI 0]\n"
-        "card 2: APE [NVIDIA Jetson Thor AGX APE], device 0: fe.admaif@9610000.ADMAIF1 (*) []\n"
-    )
-    omni_aplay_l_with_ext = (
-        omni_aplay_l_no_ext
-        + "card 3: UACDemoV10 [UACDemoV1.0], device 0: USB Audio [USB Audio]\n"
-    )
-    aplay_cap_l = "null\n    Discard\ndefault\n    Tegra APE Soundcard\npipewire\n    PipeWire\n"
-
-    # When a real USB speaker is plugged in, MUST skip Hub/HDA/APE and pick plughw:3,0
-    dev, src = _select_playback_device_from_output(omni_aplay_l_with_ext, aplay_cap_l)
-    assert dev == "plughw:3,0"
-    assert src == "external_usb"
-
-    # When only Hub + Tegra HDA/APE exist, falls back to software route rather than hub stub
-    dev2, src2 = _select_playback_device_from_output(omni_aplay_l_no_ext, aplay_cap_l)
-    assert dev2 == "pipewire"
-    assert src2 == "alsa_pipewire"
-
-    # Speaker card must NOT expose manual configSchema
-    sp = SpeakerPlugin({}, "omni_test", ros2=None, discover_fn=lambda: ("plughw:3,0", "external_usb"))
-    tool = sp.get_tool()
-    assert "configSchema" not in tool
-    assert tool["inputSchema"]["x-resource"] == "mouth"
-    assert tool["inputSchema"]["x-hooks"] == {
-        "on_interrupt_speak": {"action": "clear"},
-        "on_interrupt_all": {"action": "clear"},
-    }
-    info = sp.dispatch("info", {})
-    assert info["alsa_device"] == "plughw:3,0"
-    assert info["device_source"] == "external_usb"
-
-
 def test_emergency_stop_is_unconditional_and_sync_while_stop_move_never_calls_stop_mode():
     hub = OmniTelemetryHub(ros2=None)
     # Even with NO telemetry and MANUAL mode, emergency_stop MUST execute immediately
@@ -1937,18 +1898,16 @@ def test_driver_yaml_cards_match_bundle_tools_and_lifecycle():
         stop_r = bundle.dispatch(name, {"action": "stop"})
         assert isinstance(stop_r, dict) and stop_r.get("state") == "idle"
 
-    # Opting in optional peripherals (`camera` + `speaker`) in config.yaml cleanly loads them
+    # Opting in optional built-in camera (`camera_rgb` + `camera_depth`) in config.yaml cleanly loads it
     import copy
     cfg_opt = copy.deepcopy(cfg)
     cfg_opt["plugins"]["camera"]["enabled"] = True
-    cfg_opt["plugins"]["speaker"]["enabled"] = True
     bundle_opt = omni_main.OmniDeviceBundle(cfg_opt, "omni_test", ros2=None, hub=hub, motion_backend=backend)
     opt_tools = {t["name"]: t for t in bundle_opt.get_all_tools()}
-    assert len(opt_tools) == 16
-    assert {"camera_rgb", "camera_depth", "speaker"} <= set(opt_tools)
+    assert len(opt_tools) == 15
+    assert {"camera_rgb", "camera_depth"} <= set(opt_tools)
     assert opt_tools["camera_rgb"]["inputSchema"]["properties"] == {}
     assert opt_tools["camera_depth"]["inputSchema"]["properties"] == {}
-    assert opt_tools["speaker"]["inputSchema"]["x-resource"] == "mouth"
 
 
 def test_mcp_http_server_initialize_list_call_and_upload(tmp_path, monkeypatch):

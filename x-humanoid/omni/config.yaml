@@ -129,13 +129,6 @@ plugins:
     footprint_height: 1.40
     footprint_source: "estimate"
 
-  # Optional external USB speaker (disabled by default: Omni-Ultra racing edition
-  # has no built-in physical speaker; flip to true when an external USB speaker is attached).
-  speaker:
-    enabled: false
-    sample_rate: 16000
-    channels: 1
-
   lidar:
     enabled: true
     # Livox Mid-360s ROS2 topic when livox_mid360s.service is running

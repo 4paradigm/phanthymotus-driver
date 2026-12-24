@@ -168,11 +168,6 @@ class OmniDeviceBundle:
             self._plugins.append(loco_servo_plugin)
             print("[bundle] OmniLocoServoPlugin loaded (dry_run default)", flush=True)
 
-        if plugins_cfg.get("speaker", {}).get("enabled", False):
-            from audio_devices import SpeakerPlugin
-            self._plugins.append(SpeakerPlugin(plugins_cfg["speaker"], namespace, ros2))
-            print("[bundle] SpeakerPlugin loaded", flush=True)
-
         if plugins_cfg.get("lidar", {}).get("enabled", True):
             from omni_state import LidarPlugin
             self._plugins.append(LidarPlugin(plugins_cfg["lidar"], namespace, ros2))
