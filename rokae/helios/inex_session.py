@@ -32,7 +32,7 @@ def checked_result(method, response, *, require_motion_ack=True):
         code = result.get("code")
         if type(code) is not int or code != 0:
             detail = f" (iNex code {code})" if type(code) is int else ""
-            raise InexRpcError(f"iNex 头部上电失败{detail}")
+            raise InexRpcError(f"iNex 上电失败{detail}")
     elif method == "robot/plan_limits":
         # This read-only query can return its capacity without a motion acknowledgement.
         limit = result.get("max_waypoints")

@@ -81,6 +81,12 @@ def test_websocket_acknowledgement_is_consistent(method, result, accepted):
                 asyncio.run(request)
 
 
+def test_power_error_message_is_transport_neutral():
+    with pytest.raises(InexRpcError, match="iNex 上电失败") as exc:
+        checked_result("robot/power_on", {"result": {"code": 7}})
+    assert "头部" not in str(exc.value)
+
+
 def test_teaching_accepts_legacy_profile_ack_without_motion_status():
     socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(
         return_value={"id": 1, "result": {}}))
