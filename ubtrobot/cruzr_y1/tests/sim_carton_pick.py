@@ -190,15 +190,19 @@ class SimArm:
         self.moves = 0
         self.cancelled = 0
         self.on_move = None    # called after a move is applied, for tests
+        self.latest = None     # the outcome of the last move, as the real card keeps it
         self._apply()
 
     def dispatch(self, action, args):
         if action == 'start':
+            # Starting the card again forgets the outcome of the last move,
+            # as it does on the robot; from then the card is idle.
+            self.latest = None
             return {'state': 'ready'}
         if action == 'info':
             current = {}
-            for side, prefix in (('left', 'l_'), ('right', 'r_')):
-                current.update({prefix + f: v for f, v in self.current[side].items()})
+            for side, prefix in (('left', 'l'), ('right', 'r')):
+                current.update({prefix + '_' + f: v for f, v in self.current[side].items()})
             return {'state': 'ready', 'current_deg': current}
         if action == 'move_separate':
             self.moves += 1
@@ -207,14 +211,23 @@ class SimArm:
                     if args.get(prefix + field) is not None:
                         self.current[side][field] = args[prefix + field]
             self._apply()
+            ident = 'arm-%d' % self.moves
+            self.latest = {'state': 'succeeded', 'action_id': ident}
             if self.on_move:
                 self.on_move()
-            return {'state': 'running', 'action_id': 'arm-%d' % self.moves}
+            return {'state': 'running', 'action_id': ident}
         if action == 'action_status':
-            return {'state': 'succeeded'} if self.moves else {'state': 'idle'}
+            # As the real arm card tells it. A move in the simulation is made
+            # at once, so what is left is what the real card answers after a
+            # move has ended: the outcome of that move, until the card is
+            # started again, from when it is idle, with no action.
+            if self.latest is not None:
+                return self.latest
+            return {'state': 'idle', 'action_id': None, 'active': None}
         if action == 'cancel':
             self.cancelled += 1
-            return {'state': 'idle'}
+            self.latest = {'state': 'stopped'}
+            return {'state': 'idle', 'action_id': None, 'active': None}
         if action == 'home':
             # The factory home pose, which has the arms hanging close to the body.
             tucked = LEFT.inverse((0.30, 0.22, 0.55), 0.0)

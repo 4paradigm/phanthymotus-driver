@@ -270,16 +270,17 @@ class CartonPickPlugin:
             'status': ([], '查询当前动作的进度和最近结果。'),
             'snapshot': ([], '读取双臂当前的关节角度，用于测量。'),
             'align': ([], '识别前方的纸箱，只移动底盘对准它，停在离它约 55 厘米处。机身和双臂不动。'),
+            'raise': ([], '只把双臂抬到搬箱准备的姿势并停住。底盘和机身不动，不识别纸箱。'),
             'approach': ([], '【尚未在真机上验证安全，暂勿使用】对准纸箱后走到夹取位置，降下机身，把双臂伸到纸箱上方停住，不夹取。会移动底盘、机身和双臂。'),
             'pick': ([], '【尚未在真机上验证安全，暂勿使用】识别前方的纸箱，根据它的位置和大小决定动作：对准、降下机身、双臂夹住并抬起。会移动底盘、机身和双臂。'),
-            'retract': ([], '在 approach 之后，把双臂收回、机身升回原来的高度。会移动机身和双臂。'),
+            'retract': ([], '在 raise 或 approach 之后，把双臂收回、机身升回原来的高度。会移动机身和双臂。'),
             'place': ([], '把夹着的纸箱放到地面，手臂收回。会移动机身和双臂。'),
             'cancel': ([], '取消当前动作，机器人保持安全姿势。'),
             'stop': ([], '关闭卡片；不改变机器人姿势。')},
             {})
-        _motion_schema(schema, ('align', 'approach', 'pick', 'retract', 'place'))
+        _motion_schema(schema, ('align', 'raise', 'approach', 'pick', 'retract', 'place'))
         schema.update({'x-resource': ['base', 'torso', 'arm_l', 'arm_r'], 'x-is-dangerous': True,
-                       'x-completion': {'actions': ['align', 'approach', 'pick', 'retract', 'place'], 'timeout': 660},
+                       'x-completion': {'actions': ['align', 'raise', 'approach', 'pick', 'retract', 'place'], 'timeout': 660},
                        'x-hooks': {'on_interrupt_motion': {'action': 'cancel'}, 'on_interrupt_all': {'action': 'cancel'}}})
         return tool('carton_pick', 'actuator', 'Y1 视觉抓取纸箱：自动识别、对准、夹起并确认夹稳，可放下或取消。', schema)
 
@@ -442,6 +443,18 @@ class CartonPickPlugin:
             position = position.get('position')
         self._check(isinstance(position, (int, float)) and not isinstance(position, bool), 'lift_position_unavailable')
         return float(position)
+
+    def _require_arms_idle(self):
+        """Stop before anything moves if the arm card still has an action of its own.
+
+        The arm card tells the id of its action, or of the last one it ran,
+        even when it is idle, only then as None. It is the state that says
+        whether an action is running: looking for the id alone found one on
+        the robot after the first move had run, and stopped the card there.
+        """
+        status = self.arm.dispatch('action_status', {})
+        self._check(status.get('state') != 'error', str(status.get('error')))
+        self._check(status.get('state') == 'idle' and not status.get('action_id'), 'arm_action_active')
 
     def _wrists_now(self):
         """Where both wrists are, from the joints the arms report now."""
@@ -680,7 +693,7 @@ class CartonPickPlugin:
         self.initial_lift = self._lift_now()
         started = self.arm.dispatch('start', {})
         self._check(started.get('state') == 'ready', str(started.get('error')))
-        self._check(not self.arm.dispatch('action_status', {}).get('action_id'), 'arm_action_active')
+        self._require_arms_idle()
         left_now, right_now = self._current_deg()
         self.home_left = symmetric_deg_to_left_raw([left_now[field] for field in ARM_JOINT_FIELDS])
         self.home_right = symmetric_deg_to_right_raw([right_now[field] for field in ARM_JOINT_FIELDS], self.signs)
@@ -723,6 +736,28 @@ class CartonPickPlugin:
         self._move_joints(above[0], above[1], above[2])
         return geometry
 
+    def _raise_only(self):
+        """Raise the arms to the pose they are raised to before the torso goes down, and stop there.
+
+        For trying that pose on the robot on its own: neither the base nor
+        the torso moves, and nothing is looked for in the picture. Where the
+        arms were is kept, and `retract` puts them back.
+        """
+        self._check(self.robot.get('measured') is True and all(k in self.robot for k in ROBOT_DIMENSIONS),
+                    'robot_dimensions_not_measured')
+        self._check(self.camera_trusted, 'camera_pose_not_checked')
+        self.deadline = time.monotonic() + self.max_run_s
+        self.initial_lift = self._lift_now()
+        started = self.arm.dispatch('start', {})
+        self._check(started.get('state') == 'ready', str(started.get('error')))
+        self._require_arms_idle()
+        left_now, right_now = self._current_deg()
+        self.home_left = symmetric_deg_to_left_raw([left_now[field] for field in ARM_JOINT_FIELDS])
+        self.home_right = symmetric_deg_to_right_raw([right_now[field] for field in ARM_JOINT_FIELDS], self.signs)
+        self._raise_arms()
+        self._log('raised', left=[round(v, 1) for v in left_now.values()], right=[round(v, 1) for v in right_now.values()])
+        return {'result': 'raised', 'arms_deg': dict(zip(ARM_JOINT_FIELDS, ARMS_UP_DEG))}
+
     def _approach_only(self):
         """Go up to the box and put the arms out above it, and stop there.
 
@@ -737,19 +772,25 @@ class CartonPickPlugin:
         return {'result': 'over_the_box', 'box': geometry, 'torso_m': self.lift_position}
 
     def _retract_only(self):
-        """Put the arms back where they were, and the torso where it was, after an approach.
+        """Put the arms back where they were, and the torso where it was, after a raise or an approach.
 
-        The arms go back to where they were and are raised, and only then
-        does the torso go back up, so that it does not carry arms that hang.
+        If the torso is lower than it was, as it is after an approach, the
+        arms are raised first, if they are not already: the torso then goes
+        back up without carrying arms that hang or reach out. Only when the
+        torso is back are the arms put back where they were, so that they do
+        not hang while the torso is low. After a raise the torso has not
+        moved, and the arms are simply put back.
         """
         self._check(self.initial_lift is not None, 'nothing_to_put_back')
         self.deadline = time.monotonic() + self.max_run_s
         self._area_clear()
+        torso_is_low = self._lift_now() < self.initial_lift - 0.005
+        if torso_is_low:
+            self._raise_arms()
+            self._lift(self.initial_lift)
         self._retract()
-        self._raise_arms()
-        self._lift(self.initial_lift)
         self.grasp_lift = None
-        return {'result': 'retracted'}
+        return {'result': 'retracted', 'torso_was_low': torso_is_low}
 
     def _pick(self):
         self._begin_pick()
@@ -860,11 +901,11 @@ class CartonPickPlugin:
             self.cancelled.set()
             self._safe_stop()
             return {'state': 'cancelling', 'action_id': active}
-        if action in ('align', 'approach', 'pick', 'retract', 'place'):
+        if action in ('align', 'raise', 'approach', 'pick', 'retract', 'place'):
             try:
                 _require_confirmation(args if isinstance(args, dict) else {})
             except ValueError as exc:
                 return {'state': 'error', 'error': str(exc)}
-            return self._begin({'align': self._align_only, 'approach': self._approach_only, 'pick': self._pick,
-                                'retract': self._retract_only, 'place': self._place}[action])
+            return self._begin({'align': self._align_only, 'raise': self._raise_only, 'approach': self._approach_only,
+                                'pick': self._pick, 'retract': self._retract_only, 'place': self._place}[action])
         return {'state': 'error', 'error': 'unknown_action:' + action}
