@@ -460,7 +460,7 @@ class TestQ1TeleopControl(unittest.TestCase):
         from teleop_robot import CUSTOM_UPPER_MODE
 
         modules = {name: Mock() for name in (
-            "rclpy", "rclpy.executors", "aimdk_msgs.msg", "aimdk_msgs.srv"
+            "rclpy", "rclpy.executors", "rclpy.qos", "aimdk_msgs.msg", "aimdk_msgs.srv"
         )}
         with patch.dict(sys.modules, modules):
             sys.modules.pop("motion", None)
@@ -491,7 +491,7 @@ class TestQ1TeleopControl(unittest.TestCase):
         from teleop_robot import CUSTOM_UPPER_MODE
 
         modules = {name: Mock() for name in (
-            "rclpy", "rclpy.executors", "aimdk_msgs.msg", "aimdk_msgs.srv"
+            "rclpy", "rclpy.executors", "rclpy.qos", "aimdk_msgs.msg", "aimdk_msgs.srv"
         )}
         with patch.dict(sys.modules, modules):
             sys.modules.pop("motion", None)
@@ -612,6 +612,37 @@ class TestQ1TeleopControl(unittest.TestCase):
         card.step()
         self.assertEqual(card.info()["session_state"], "hold")
         self.assertEqual(card.info()["reason"], "tracking_lost")
+
+    def test_waist_and_teleop_are_mutually_exclusive_on_shared_link(self):
+        from waist import ACTION, TOOL
+
+        deadline = time.monotonic() + 5
+        replies = Mock()
+        motion = Mock(state={"state": "held", "busy": True, "action": ACTION})
+        backend = Mock(active=False, cleanup_pending=False)
+        session = TeleopLinkSession(Mock(), replies, motion=motion, teleop=backend)
+
+        session.handle("teleop", "probe", ("availability", {}), deadline)
+        self.assertFalse(replies.call_args.args[0][2]["available"])
+        session.handle("teleop", "acquire", ("acquire", {}), deadline)
+        self.assertFalse(replies.call_args.args[0][2]["ok"])
+        backend.acquire.assert_not_called()
+
+        motion.state = {"state": "idle", "busy": False}
+        backend.acquire.return_value = {"ok": True}
+        session.handle("teleop", "acquire", ("acquire", {}), deadline)
+        self.assertTrue(replies.call_args.args[0][2]["ok"])
+        backend.active = True
+
+        for action in (ACTION, "center"):
+            with self.subTest(action=action):
+                completion = Mock()
+                session.handle("locomotion", action, (action, {
+                    "_tool_name": TOOL, "_completion": completion,
+                }), deadline)
+                self.assertIn("遥操", replies.call_args.args[0][2]["error"])
+                completion.close.assert_called_once_with()
+        motion.handle.assert_not_called()
 
     def test_vendor_link_teleop_routing_and_arbitration(self):
 

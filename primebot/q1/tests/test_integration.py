@@ -46,6 +46,9 @@ class IntegratedEntryContract(unittest.TestCase):
                           "ActionRecordingCard", "NativeTtsCard", "MicCard", "LocoCard", "WaistCard", "JointsCard", "Q1TeleopControlCard", "ExpressionCard",
                           "CameraRgbCard", "VisionCaptureCard"])
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=constructors["TeleopVendorLink"].return_value)
+        constructors["WaistCard"].assert_called_once_with(constructors["TeleopVendorLink"].return_value)
+        self.assertIs(constructors["Q1TeleopLinkClient"].call_args.args[0],
+                      constructors["TeleopVendorLink"].return_value)
         constructors["NativeTtsCard"].assert_called_once_with(constructors["TeleopVendorLink"].return_value)
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):
