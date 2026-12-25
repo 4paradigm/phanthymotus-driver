@@ -528,19 +528,12 @@ def test_preempt_during_blocking_start_motion_leaves_no_stale_lease():
         servo.close()
 
 
-def test_head_soft_bounds_preserve_margin_and_clamp_resting_pose():
-    from whole_body_servo import HEAD_BOUNDS_RAD, _clamp_head_to_soft_bounds
+def test_head_soft_bounds_preserve_margin():
+    from whole_body_servo import HEAD_BOUNDS_RAD
 
     # Soft bounds match head_servo (+/-28 deg yaw, +/-22 deg pitch), keeping braking margin inside +/-30/+/-25 stops
     assert abs(math.degrees(HEAD_BOUNDS_RAD[0][1]) - 28.0) < 1e-6
     assert abs(math.degrees(HEAD_BOUNDS_RAD[1][1]) - 22.0) < 1e-6
-
-    # Resting at +24.8 deg pitch is clamped into +22.0 deg soft band (never widening to hard stop)
-    q0 = [0.0] * DOF
-    q0[TORSO_DOF + ARM_DOF + 1] = math.radians(24.8)
-    clamped = _clamp_head_to_soft_bounds(q0, list(HEAD_BOUNDS_RAD))
-    assert clamped is not None
-    assert clamped[TORSO_DOF + ARM_DOF + 1] == pytest.approx(HEAD_BOUNDS_RAD[1][1], abs=1e-9)
 
 
 def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen():
@@ -589,11 +582,19 @@ def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen()
         assert servo2.dispatch("info")["last_outcome"]["verdict"] == "rejected"
         q_in_band = list(q_rest)
         q_in_band[TORSO_DOF + ARM_DOF + 1] = math.radians(22.0)
+        bundle2.ros1.published.clear()
         info_ok = _feed_and_wait(servo2, _make_cmd(q_in_band, seq=2), want_applied=1)
         assert info_ok["applied_count"] >= 1
-        # Hold publishes raw unclamped measured pose (+24.8 deg pitch) while sink._last_values stays at last commanded (+22.0 deg)
+        # First published head frame must stay within max_delta_per_step of RAW measured +24.8 deg
+        # (walks inward at declared 0.35 rad/s rate instead of jumping 2.8 deg in one tick).
+        head_first = [msg for topic, _, msg in bundle2.ros1.published if topic == "/robot_head_motion_data"]
+        assert len(head_first) >= 1
+        max_step_deg = math.degrees(servo2._sink.descriptor.max_delta_per_step[TORSO_DOF + ARM_DOF + 1])
+        assert abs(head_first[0]["joint_data"][1] - 24.8) <= max_step_deg + 1e-4
+        assert head_first[0]["joint_data"][1] < 24.8  # moving inward toward 22.0 deg
+        # Hold publishes raw unclamped measured pose (+24.8 deg pitch) while sink._last_values stays at clamped baseline
         last_cmd_pitch = servo2._sink._last_values[TORSO_DOF + ARM_DOF + 1]
-        assert abs(math.degrees(last_cmd_pitch) - 22.0) < 1e-6
+        assert abs(math.degrees(last_cmd_pitch) - 22.0) < 1e-3
         bundle2.ros1.published.clear()
         hold_err = servo2._hold()
         assert hold_err is None

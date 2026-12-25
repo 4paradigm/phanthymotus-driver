@@ -194,7 +194,10 @@ def _clamp_head_to_soft_bounds(
     q: list[float] | None,
     head_bounds: list[tuple[float, float]] | None,
 ) -> list[float] | None:
-    """Clamp head elements of a 20-DoF pose into verified soft bounds (matching head_servo.py)."""
+    """Clamp head elements into soft bounds for ControlSink rebase so a head resting in the
+    soft-to-hard margin (e.g. 24.8 deg vs 22 deg soft bound) is never deadlocked by
+    ControlSink's step gate; actual published frames are still slew-limited against raw
+    measured pose by _last_published_q."""
     if q is None or len(q) != DOF:
         return q
     bounds = head_bounds if (head_bounds and len(head_bounds) == HEAD_DOF) else list(HEAD_BOUNDS_RAD)
@@ -351,6 +354,7 @@ class WholeBodyServo:
         self._pending_cmd: dict | None = None
         self._active_cmd: dict | None = None
         self._pending_rebase: list[float] | None = None
+        self._last_published_q: list[float] | None = None
         self._last_outcome: dict | None = None
         self._applied_count = 0
         self._hold_count = 0
@@ -516,17 +520,17 @@ class WholeBodyServo:
                 )
                 if not _cmd_is_fresh(active_cmd):
                     # Command aged out while waiting for leases/mode: hold current measured pose
-                    # and defer sink.rebase() until after submit() returns (ControlSink.submit
-                    # overwrites _last_values right after apply() returns).
+                    # and defer sink.rebase() until after submit() returns.
                     self._publish_atomic(q_now, expected_session=expected_session, count_as_applied=False)
                     with self._lock:
                         self._pending_rebase = _clamp_head_to_soft_bounds(q_now, head_bounds)
+                        self._last_published_q = list(q_now)
                     published_initial = True
                     return
-                # Step-clamp against live measured pose if another card moved any joint between
-                # start()/resume() and this first publish, then align the sink slew baseline
-                # after submit() finishes.
-                base_now = _clamp_head_to_soft_bounds(q_now, head_bounds)
+                # Step-clamp against RAW live measured pose (never clamped to soft bounds) so a
+                # head resting between soft bound and mechanical stop walks inward at the declared
+                # max_delta_per_step instead of jumping in one tick.
+                base_now = list(q_now)
                 pub_vals = list(initial_values)
                 clamped_drift = False
                 if sink is not None and sink.descriptor.max_delta_per_step is not None:
@@ -538,9 +542,10 @@ class WholeBodyServo:
                             pub_vals[idx] = base_now[idx] + math.copysign(lim, diff)
                             clamped_drift = True
                 self._publish_atomic(pub_vals, expected_session=expected_session)
-                if clamped_drift:
-                    with self._lock:
-                        self._pending_rebase = list(pub_vals)
+                with self._lock:
+                    self._last_published_q = list(pub_vals)
+                    if clamped_drift:
+                        self._pending_rebase = _clamp_head_to_soft_bounds(pub_vals, head_bounds)
                 published_initial = True
             except InterruptedError:
                 return
@@ -608,7 +613,8 @@ class WholeBodyServo:
         # so preempt()/pause()/mark_paused() cannot slip between check and commit.
         with self._lock:
             superseded = (
-                self._paused
+                not published_initial
+                or self._paused
                 or not self._running
                 or self._epoch != getattr(self.bundle, "_stop_epoch", 0)
                 or (expected_session is not None and self._session != expected_session)
@@ -1276,7 +1282,18 @@ class WholeBodyServo:
             return
         with self._lock:
             self._check_live_ownership_locked()
+            last_pub = self._last_published_q
+            sink = self._sink
+        if last_pub is not None and sink is not None and sink.descriptor.max_delta_per_step is not None:
+            deltas = sink.descriptor.max_delta_per_step
+            for idx in range(DOF):
+                diff = vals[idx] - last_pub[idx]
+                lim = float(deltas[idx])
+                if abs(diff) > lim + 1e-9:
+                    vals[idx] = last_pub[idx] + math.copysign(lim, diff)
         self._publish_atomic(vals, expected_session=session)
+        with self._lock:
+            self._last_published_q = list(vals)
 
     def _on_watchdog_hold(self) -> None:
         """ControlSink watchdog/expiry hook: fenced by worker session; escalate failed holds."""
