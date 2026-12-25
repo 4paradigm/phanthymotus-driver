@@ -163,6 +163,12 @@ has no environment model and does not plan a detour around obstacles.
 both Gen-3 (e.g. RM75-6FB `V1.7.5`) and Gen-4 RealMan controllers without
 relying on Gen-4-only controller trajectory file APIs:
 
+- **Off by default**: set `RM75_TEACH_ENABLED=1` in the deployment environment to
+  register the card. For a PR image:
+  `curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo RM75_TEACH_ENABLED=1 bash -s -- <image>`.
+- **Approach speed**: moves to and from the start pose use `rm_movej` at 5/8/10%
+  (`slow`/`normal`/`fast`) and never exceed `safety.max_speed_percent`. Playback
+  itself follows the recorded speed and is bounded by the joint limits below.
 - **Controller limits fail closed**: before entering drag or starting playback,
   `teach` reads `rm_get_joint_drive_min_pos` and `rm_get_joint_drive_max_pos`
   and intersects them with `JOINT_LIMITS_DEG`. Any read error or conflicting
@@ -181,7 +187,8 @@ relying on Gen-4-only controller trajectory file APIs:
   rounds a corner by at most 1/8 of its second difference (about `0.2°` at
   `600°/s²`); the start and end poses are exact. These are command limits: the
   acceleration of the physical arm is not measured. Playback stops if the arm
-  deviates more than `teach.tracking_tolerance_deg` (default `5°`).
+  deviates more than `teach.tracking_tolerance_deg` (default `5°`, an estimate
+  that still has to be confirmed on a robot) from every frame of the last 0.8 s.
 - **Recording that ends by itself**: at `teach.max_recording_s` the take is saved
   and reported; a later `stop_trajectory` returns that result.
 - **Two-stage start-pose protection**: if any joint deviates from the recorded

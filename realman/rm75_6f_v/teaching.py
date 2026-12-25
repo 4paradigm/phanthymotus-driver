@@ -52,7 +52,6 @@ SAMPLE_MS = _trajectory.SAMPLE_MS
 TrajectoryRecorder = _trajectory.TrajectoryRecorder
 TrajectoryStore = _trajectory.TrajectoryStore
 PlaybackPath = _trajectory.PlaybackPath
-analyze_recording = _trajectory.analyze_recording
 check_joints = _trajectory.check_joints
 plan_pause = _trajectory.plan_pause
 plan_playback = _trajectory.plan_playback
@@ -65,7 +64,7 @@ MIN_LOW_FOLLOW_HZ = 10.0
 MAX_LOW_FOLLOW_HZ = 50.0
 DEFAULT_MAX_PLAYBACK_SPEED_PERCENT = 100.0
 DEFAULT_MAX_PLAYBACK_ACCEL_PERCENT = 100.0
-DEFAULT_MAX_APPROACH_SPEED_PERCENT = 30
+DEFAULT_MAX_APPROACH_SPEED_PERCENT = 10
 DEFAULT_MAX_AUTO_APPROACH_DEG = 10.0
 DEFAULT_MAX_GAP_MS = 150.0
 SERVO_RAMP_S = 0.5
@@ -75,8 +74,8 @@ SERVO_TRACKING_WINDOW_S = 0.8
 SERVO_SETTLE_S = 10.0
 
 SPEED_TIERS = {"0.25x": 0.25, "0.5x": 0.5, "1x": 1.0, "1.5x": 1.5, "2x": 2.0}
-# Fraction of teach.max_approach_speed_percent (default 30% -> slow=10%, normal=20%, fast=30%).
-APPROACH_RATIOS = {"slow": 1.0 / 3.0, "normal": 2.0 / 3.0, "fast": 1.0}
+# Fraction of the effective approach cap (default 10% -> slow=5%, normal=8%, fast=10%).
+APPROACH_RATIOS = {"slow": 0.5, "normal": 0.75, "fast": 1.0}
 
 
 class AcceptedTeachAction(str):
@@ -228,7 +227,7 @@ class TeachPlugin:
         self._on_pose_changed = on_pose_changed
 
         safety = config.get("safety", {}) or {}
-        self.max_speed_percent = min(max(1, int(safety.get("max_speed_percent", 10))), 100)
+        max_speed_percent = min(max(1, int(safety.get("max_speed_percent", 10))), 100)
         self.tolerance = _positive_float(safety.get("target_tolerance_deg", 0.5), "safety.target_tolerance_deg")
         self.poll_interval = _positive_float(safety.get("poll_interval_seconds", 0.05), "safety.poll_interval_seconds")
         self.start_grace_s = _positive_float(safety.get("start_grace_seconds", 2.0), "safety.start_grace_seconds")
@@ -272,7 +271,7 @@ class TeachPlugin:
         )
         self.max_approach_speed_percent = min(
             max(1, int(settings.get("max_approach_speed_percent", DEFAULT_MAX_APPROACH_SPEED_PERCENT))),
-            100,
+            max_speed_percent,
         )
         self.max_auto_approach_deg = _positive_float(
             settings.get("max_auto_approach_deg", DEFAULT_MAX_AUTO_APPROACH_DEG),
@@ -280,11 +279,7 @@ class TeachPlugin:
             maximum=360.0,
         )
 
-        cfg_dir = settings.get("data_dir")
-        if cfg_dir and str(cfg_dir) != DEFAULT_DATA_DIR:
-            data_dir = cfg_dir
-        else:
-            data_dir = os.environ.get("RM75_TEACH_DATA_DIR") or cfg_dir or DEFAULT_DATA_DIR
+        data_dir = os.environ.get("RM75_TEACH_DATA_DIR") or settings.get("data_dir") or DEFAULT_DATA_DIR
         self.store = store if store is not None else TrajectoryStore(data_dir)
         self._notify = notify
 
@@ -370,7 +365,9 @@ class TeachPlugin:
                     "type": "string",
                     "enum": list(APPROACH_RATIOS),
                     "default": "slow",
-                    "description": "前往起点/返回起点的 rm_movej 速度档位：slow（默认 10%）、normal（20%）、fast（30%）",
+                    "description": "前往起点/返回起点的 rm_movej 速度档位："
+                    + "、".join(f"{tier} {self._approach_speed_percent(tier)}%" for tier in APPROACH_RATIOS)
+                    + "；默认 slow",
                 },
                 "pause_at_start": {
                     "type": "string",
@@ -473,7 +470,7 @@ class TeachPlugin:
 
     def _approach_speed_percent(self, tier: str) -> int:
         ratio = APPROACH_RATIOS[tier]
-        return min(self.max_approach_speed_percent, max(1, int(round(self.max_approach_speed_percent * ratio))))
+        return min(self.max_approach_speed_percent, max(1, math.ceil(self.max_approach_speed_percent * ratio)))
 
     def _endpoint(self) -> str:
         status = self.client.status() if hasattr(self.client, "status") else {}
@@ -549,7 +546,6 @@ class TeachPlugin:
             "max_recording_s": self.max_recording_s,
             "stream_hz": self.stream_hz,
             "tracking_tolerance_deg": self.tracking_tolerance_deg,
-            "max_speed_percent": self.max_speed_percent,
             "max_approach_speed_percent": self.max_approach_speed_percent,
             "max_playback_speed_percent": self.max_playback_speed_percent,
             "max_playback_accel_percent": self.max_playback_accel_percent,
@@ -644,6 +640,7 @@ class TeachPlugin:
                 return None
             if val > raw_rpm_threshold:
                 # RealMan raw protocol stores 0.001 RPM (or 0.001 RPM/s); 1 RPM = 6 deg/s.
+                print(f"[rm75 teach] {method}: {val:g} read as 0.001 RPM units", flush=True)
                 val *= 0.006
             parsed.append(val)
         return parsed
@@ -673,7 +670,10 @@ class TeachPlugin:
             "controller_max_accel_deg_s2": [round(a, 2) for a in ctrl_accel] if ctrl_accel else None,
         }
         with self._lock:
+            first_read = self._cached_kinematic_meta is None
             self._cached_kinematic_meta = meta
+        if first_read:
+            print(f"[rm75 teach] joint limits: {json.dumps(meta)}", flush=True)
         return eff_speed, eff_accel, meta
 
     def _read_joints(self, limits=None) -> list[float]:
@@ -1316,11 +1316,10 @@ class TeachPlugin:
         hw_max_speed, hw_max_accel, _ = self._effective_kinematic_limits()
         actual = self._read_joints(limits=limits)
 
-        record, data = self.store.playback(args["name"], self._endpoint())
-        points = [check_joints(p["joints_deg"], limits=limits) for p in data["points"]]
+        # Loading also rejects joints outside the controller limits and jumps beyond the rated speed.
+        record, data = self.store.playback(args["name"], self._endpoint(), limits=limits)
+        points = [p["joints_deg"] for p in data["points"]]
         speed_mult = SPEED_TIERS[args["speed"]]
-        # A joint jump beyond the rated speed is corrupt data; reject it instead of slowing down.
-        analyze_recording(points, limits=limits)
         plan = {
             "max_speed_deg_s": [v * self.max_playback_speed_percent / 100.0 for v in hw_max_speed],
             "max_accel_deg_s2": [a * self.max_playback_accel_percent / 100.0 for a in hw_max_accel],

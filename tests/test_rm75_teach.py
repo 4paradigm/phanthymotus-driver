@@ -44,15 +44,42 @@ def _random_hand_drag(rng: random.Random) -> list[list[float]]:
     ]
 
 
-def _sample_profile(playback, profile, hz, frames, until_s=math.inf):
-    """Append frames the way the stream loop does and leave `playback` at the last one."""
-    tick = 0
-    playback.last_rate = 0.0
-    while tick / hz < min(profile.duration_s, until_s):
-        tick += 1
-        position_s, playback.last_rate = profile.at(tick / hz)
-        playback.position_ms = position_s * 1000.0
-        frames.append(playback.at(playback.position_ms))
+class _VirtualStream:
+    """Drives the real `TeachPlugin._stream_canfd` on a virtual clock and records every frame."""
+
+    def __init__(self, hz: float, start: list[float]):
+        self.now = 0.0
+        self.frames = [list(start)]
+        self.stops: list[str] = []
+        self.pause = threading.Event()
+        self.pause_at = math.inf
+        client = mock.Mock()
+        client.command.side_effect = self._command
+        with tempfile.TemporaryDirectory() as tmp:
+            self.plugin = TeachPlugin(client, {"teach": {"stream_hz": hz, "data_dir": tmp}})
+        self.plugin._preflight = lambda **_: {}
+        self.plugin._read_joints = lambda limits=None: list(self.frames[-1])
+
+    def _command(self, method, *args):
+        if method != "rm_movej_canfd":
+            self.stops.append(method)
+            return
+        self.frames.append(list(args[0]))
+        if len(self.frames) >= self.pause_at:
+            self.pause.set()
+
+    def _wait(self, delay):
+        self.now += delay
+        return False
+
+    def run(self, playback, pause_after: float = math.inf) -> str:
+        self.pause.clear()
+        self.pause_at = len(self.frames) + pause_after
+        cancel = mock.Mock(is_set=lambda: False, wait=self._wait)
+        with mock.patch("teaching.time.monotonic", side_effect=lambda: self.now):
+            outcome = self.plugin._stream_canfd({"cancel": cancel, "pause": self.pause}, playback)
+        self.frames.append(self.frames[-1])  # at rest
+        return outcome
 
 
 def _peak_frame_ratios(frames, hz, playback) -> tuple[float, float]:
@@ -76,11 +103,10 @@ class RM75TeachManifestContractTests(unittest.TestCase):
         self.assertIn("{ name: teach,            type: actuator }", manifest)
 
         config = (DRIVER / "config.yaml").read_text(encoding="utf-8")
-        self.assertIn("teach:\n  enabled: true", config)
         self.assertIn("data_dir: /opt/phanthy-motus/data/teach/realman", config)
         self.assertIn("stream_hz: 30", config)
         self.assertIn("tracking_tolerance_deg: 5.0", config)
-        self.assertIn("max_approach_speed_percent: 30", config)
+        self.assertIn("max_approach_speed_percent: 10", config)
         self.assertIn("max_playback_speed_percent: 100", config)
         self.assertIn("max_playback_accel_percent: 100", config)
         self.assertIn("max_auto_approach_deg: 10.0", config)
@@ -93,7 +119,7 @@ class RM75TeachManifestContractTests(unittest.TestCase):
             "${RM75_TEACH_DATA_DIR:-/opt/phanthy-motus/data/teach/realman}:/opt/phanthy-motus/data/teach/realman",
             service,
         )
-        self.assertIn("RM75_TEACH_DATA_DIR=/opt/phanthy-motus/data/teach/realman", service)
+        self.assertIn("RM75_TEACH_ENABLED=${RM75_TEACH_ENABLED:-0}", service)
 
     def test_build_plugins_registers_teach_when_enabled(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,6 +133,31 @@ class RM75TeachManifestContractTests(unittest.TestCase):
             self.assertIn("teach", names)
             teach_plugin = next(p for p in plugins if isinstance(p, TeachPlugin))
             self.assertIs(teach_plugin.client._client, plugins[0])
+
+    def test_teach_is_off_unless_the_deployment_opts_in(self):
+        def has_teach(enabled, env):
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.dict("os.environ", env):
+                plugins = device.build_plugins({"teach": {"enabled": enabled, "data_dir": tmp}}, "rm75", None)
+                return any(isinstance(p, TeachPlugin) for p in plugins)
+
+        self.assertIn("teach:\n  # Off by default", (DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        self.assertFalse(has_teach(False, {}))
+        self.assertTrue(has_teach(False, {"RM75_TEACH_ENABLED": "1"}))
+        self.assertFalse(has_teach(True, {"RM75_TEACH_ENABLED": "0"}))
+        with self.assertRaisesRegex(ValueError, "RM75_TEACH_ENABLED"):
+            has_teach(True, {"RM75_TEACH_ENABLED": "yes"})
+
+    def test_approach_speed_never_exceeds_the_driver_safety_cap(self):
+        def percents(safety, teach):
+            with tempfile.TemporaryDirectory() as tmp:
+                plugin = TeachPlugin(
+                    mock.Mock(),
+                    {"safety": {"max_speed_percent": safety}, "teach": {"max_approach_speed_percent": teach, "data_dir": tmp}},
+                )
+                return [plugin._approach_speed_percent(tier) for tier in ("slow", "normal", "fast")]
+
+        self.assertEqual([5, 8, 10], percents(10, 30))
+        self.assertEqual([2, 3, 4], percents(10, 4))
 
     def test_sdk_client_invalidates_dead_handle_on_minus_one_and_reconnects(self):
         client = RM75SDKClient({"arm_ip": "192.168.1.18", "tcp_port": 8080})
@@ -179,18 +230,18 @@ class RM75TrajectoryStoreTests(unittest.TestCase):
             points = _random_hand_drag(rng)
             speed, hz = rng.choice((0.25, 0.5, 1.0, 1.5, 2.0)), rng.choice((10.0, 30.0, 50.0))
             playback = ServoPlayback("take", points, speed)
-            frames = [playback.at(0.0)]
-            pause_at = rng.uniform(0.0, playback.profile.duration_s)
-            _sample_profile(playback, playback.profile, hz, frames, until_s=pause_at)
-            _sample_profile(playback, playback.plan_pause(playback.last_rate), hz, frames)
-            frames.append(frames[-1])
-            _sample_profile(playback, playback.plan_from_here(), hz, frames)
-            frames.append(frames[-1])
-
+            ticks = int(playback.profile.duration_s * hz)
             with self.subTest(case=case, speed=speed, hz=hz):
-                for got, want in zip(frames[-1], points[-1]):
+                stream = _VirtualStream(hz, points[0])
+                paused = stream.run(playback, pause_after=rng.randrange(1, max(2, ticks - int(hz))))
+                self.assertEqual("paused", paused)
+                playback.profile = playback.plan_from_here()
+                self.assertEqual("finished", stream.run(playback))
+
+                self.assertEqual([], stream.stops)
+                for got, want in zip(stream.frames[-1], points[-1]):
                     self.assertAlmostEqual(want, got, places=6)
-                speed_ratio, accel_ratio = _peak_frame_ratios(frames, hz, playback)
+                speed_ratio, accel_ratio = _peak_frame_ratios(stream.frames, hz, playback)
                 self.assertLessEqual(speed_ratio, 1.0 + 1e-6)
                 self.assertLessEqual(accel_ratio, 1.0 + 1e-6)
 

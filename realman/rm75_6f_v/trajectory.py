@@ -416,7 +416,7 @@ class TrajectoryStore:
         with self._lock:
             atomic_json(self._directory(record["name"]) / "manifest.json", record)
 
-    def samples(self, name: str) -> dict:
+    def samples(self, name: str, limits=None) -> dict:
         record = self.load(name)
         if record.get("state") != "recorded":
             raise RuntimeError(f"trajectory is not complete: {record.get('reason', record.get('state'))}")
@@ -432,11 +432,10 @@ class TrajectoryStore:
         for index, point in enumerate(points):
             if point.get("time_ms") != index * SAMPLE_MS:
                 raise ValueError("trajectory sampling times are not uniformly spaced")
-            check_joints(point.get("joints_deg"))
-        analyze_recording(points)
+        analyze_recording(points, limits=limits)
         return data
 
-    def playback(self, name: str, endpoint: str | None = None) -> tuple[dict, dict]:
+    def playback(self, name: str, endpoint: str | None = None, limits=None) -> tuple[dict, dict]:
         record = self.load(name)
         recorded_endpoint = record.get("controller_endpoint") or ""
         current_endpoint = endpoint or ""
@@ -445,7 +444,7 @@ class TrajectoryStore:
                 f"trajectory '{record['name']}' was recorded on {recorded_endpoint}, "
                 f"not current controller {current_endpoint}"
             )
-        data = self.samples(name)
+        data = self.samples(name, limits=limits)
         return record, data
 
     def list_trajectories(self) -> list[dict]:

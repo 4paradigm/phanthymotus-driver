@@ -1,4 +1,4 @@
-"""Loopback UI for the simulated RM75 only. Shares the Motus teach plugin."""
+"""Development UI for the simulated RM75. Binds 127.0.0.1 only and is never part of a deployed image."""
 import json
 import threading
 import xml.etree.ElementTree as ET

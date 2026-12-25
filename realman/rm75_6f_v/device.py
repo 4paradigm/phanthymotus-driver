@@ -1415,6 +1415,10 @@ class CartesianPlugin:
             self._confirmed_pose_mm_deg = list(pose)
             self._confirmed_pose_revision += 1
 
+    def invalidate_confirmed_pose(self):
+        """Forget the confirmed pose after another card has moved the arm."""
+        self._invalidate_confirmed_pose()
+
     def _invalidate_confirmed_pose(self):
         with self._confirmed_pose_lock:
             self._confirmed_pose_mm_deg = None
@@ -1939,7 +1943,10 @@ def build_plugins(config, namespace, ros2):
         PickPlacePlugin(client.exclusive_client(), config, namespace, ros2),
     ]
     teach_config = config.get("teach", {})
-    if teach_config.get("enabled", False):
+    teach_enabled = os.environ.get("RM75_TEACH_ENABLED")
+    if teach_enabled not in (None, "0", "1"):
+        raise ValueError("RM75_TEACH_ENABLED must be 0 or 1")
+    if teach_enabled == "1" or (teach_enabled is None and teach_config.get("enabled", False) is True):
         from teaching import TeachPlugin
 
         plugins.append(
@@ -1948,7 +1955,7 @@ def build_plugins(config, namespace, ros2):
                 config,
                 namespace=namespace,
                 ros2=ros2,
-                on_pose_changed=cartesian._invalidate_confirmed_pose,
+                on_pose_changed=cartesian.invalidate_confirmed_pose,
             )
         )
     camera_config = config.get("ext_camera", {})

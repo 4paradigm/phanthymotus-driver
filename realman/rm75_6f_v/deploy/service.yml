@@ -17,6 +17,7 @@ realman-rm75-6f-v:
     - "${RM75_AGENT_CORE_HOSTNAME:-phanthy-motus}:${RM75_AGENT_CORE_ADDRESS:-127.0.0.1}"
   volumes:
     - /opt/phanthy-motus/data/vision_capture/realman:/opt/phanthy-motus/data/vision_capture/realman
+    # RM75_TEACH_DATA_DIR selects the host directory only; the container path is fixed.
     - ${RM75_TEACH_DATA_DIR:-/opt/phanthy-motus/data/teach/realman}:/opt/phanthy-motus/data/teach/realman
     - /dev:/dev:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
@@ -40,7 +41,8 @@ realman-rm75-6f-v:
     - RM_CARTESIAN_ENABLED=${RM75_CARTESIAN_ENABLED:-1}
     - RM_ARM_IP=${RM75_ARM_IP:-192.168.1.18}
     - RM_TCP_PORT=8080
-    - RM75_TEACH_DATA_DIR=/opt/phanthy-motus/data/teach/realman
+    # Drag teaching and playback stay off unless the deployment opts in with 1.
+    - RM75_TEACH_ENABLED=${RM75_TEACH_ENABLED:-0}
   logging:
     driver: local
     options:
