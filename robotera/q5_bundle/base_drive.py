@@ -244,6 +244,71 @@ def _subproc_main(cmd_q: mp.Queue, ready: mp.Event, publish_rate: float, stop_re
     rclpy.shutdown()
 
 
+class BaseCommandRouter:
+    """Single CycloneDDS `/wr1_base_drive_controller/cmd_vel` publisher + owner lease.
+
+    Shared between `base_drive` and `loco_relative_move` (matching `body_command.py`)
+    so two cards never spawn competing TwistStamped publishers or fight over the base.
+    """
+
+    def __init__(self, publish_rate: float, stop_repetitions: int, frame_id: str, enabled: bool):
+        self.driver = _SubprocDriver(
+            publish_rate, stop_repetitions, frame_id, enabled=enabled,
+        )
+        self._lock = threading.Lock()
+        self._owner: str | None = None
+        self._cancel_callbacks: dict[str, object] = {}
+
+    def register_cancel(self, owner: str, callback) -> None:
+        with self._lock:
+            self._cancel_callbacks[owner] = callback
+
+    def active_owner(self) -> str | None:
+        with self._lock:
+            return self._owner
+
+    def acquire(self, owner: str) -> tuple[bool, str | None]:
+        with self._lock:
+            if self._owner not in (None, owner):
+                return False, self._owner
+            self._owner = owner
+            return True, None
+
+    def release(self, owner: str) -> None:
+        with self._lock:
+            if self._owner == owner:
+                self._owner = None
+
+    def cancel_other(self, caller: str) -> str | None:
+        with self._lock:
+            other = self._owner if self._owner not in (None, caller) else None
+            cb = self._cancel_callbacks.get(other) if other else None
+        if callable(cb):
+            cb()
+        return other
+
+
+def get_base_router(
+    client,
+    executor,
+    *,
+    publish_rate: float = 10.0,
+    stop_repetitions: int = 3,
+    frame_id: str = "",
+) -> BaseCommandRouter:
+    router = getattr(client, "_q5_base_command_router", None)
+    if router is None:
+        router = BaseCommandRouter(
+            publish_rate=publish_rate,
+            stop_repetitions=stop_repetitions,
+            frame_id=frame_id,
+            enabled=executor is not None,
+        )
+        if client is not None:
+            setattr(client, "_q5_base_command_router", router)
+    return router
+
+
 # ── Plugin ───────────────────────────────────────────────────────────────────
 
 class Plugin:
@@ -256,9 +321,15 @@ class Plugin:
         self._publish_rate = float(plugin_config.get("publish_rate_hz", 10.0))
         self._stop_repetitions = int(plugin_config.get("stop_repetitions", 3))
         self._frame_id = str(plugin_config.get("frame_id", ""))
-        self._driver = _SubprocDriver(
-            self._publish_rate, self._stop_repetitions, self._frame_id, enabled=executor is not None,
+        self._router = get_base_router(
+            client,
+            executor,
+            publish_rate=self._publish_rate,
+            stop_repetitions=self._stop_repetitions,
+            frame_id=self._frame_id,
         )
+        self._router.register_cancel(CARD, self._external_cancel)
+        self._driver = self._router.driver
         self._action_lock = threading.Lock()
         self._active_action = None
 
@@ -414,9 +485,14 @@ class Plugin:
                             status=self._control_status())
         return {"state": "ready", "safety": self._control_status()}
 
+    def _external_cancel(self):
+        self._driver.stop()
+        self._finish_active("cancelled", {"reason": "cancelled_by_peer_base_card"})
+
     def stop(self):
         self._driver.stop()
         self._finish_active("cancelled", {"reason": "plugin_stopped"})
+        self._router.release(CARD)
         return {"state": "idle"}
 
     def _finish_active(self, status: str, result: dict, action_id: str | None = None):
@@ -426,6 +502,7 @@ class Plugin:
                 return None
             self._active_action = None
             active["stop_event"].set()
+        self._router.release(CARD)
         _acp_notify(active["action_id"], status, {**active["command"], **result}, CARD)
         return active
 
@@ -447,8 +524,20 @@ class Plugin:
 
     def _start_async_action(self, action: str, linear_x: float, angular_z: float,
                             angular_z_degps: float, duration_s: float, supplied_action_id=None):
+        ok, owner = self._router.acquire(CARD)
+        if not ok:
+            return _failure(
+                "BASE_BUSY",
+                f"Q5 base is currently owned by '{owner}'; stop it before running {CARD}",
+                active_owner=owner,
+                status=self._control_status(),
+            )
         self._cancel_for_replacement()
+        ok, owner = self._router.acquire(CARD)
+        if not ok:
+            return _failure("BASE_BUSY", f"Q5 base is currently owned by '{owner}'", active_owner=owner)
         if not self._driver.move(linear_x, angular_z, duration_s):
+            self._router.release(CARD)
             return _failure("ROS_UNAVAILABLE",
             "Q5 base-drive CycloneDDS publisher is unavailable; no velocity command was sent",
                             status=self._control_status())
@@ -483,10 +572,13 @@ class Plugin:
                     "active_command": active["command"] if active else None,
                     "safety": self._control_status()}
         if action in ("cancel", "stop"):
+            cancelled_peer = self._router.cancel_other(CARD)
             self._driver.stop()
             active = self._finish_active("cancelled", {"reason": "cancelled_by_request"})
+            self._router.release(CARD)
             return {"ok": True, "state": "idle", "reason": "command",
-                    "action_id": active["action_id"] if active else None}
+                    "action_id": active["action_id"] if active else None,
+                    "cancelled_peer": cancelled_peer}
 
         if action not in ("forward", "backward", "turn_left", "turn_right", "move"):
             return None
