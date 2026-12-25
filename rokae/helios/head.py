@@ -4,9 +4,12 @@ import asyncio
 import logging
 import math
 import os
+import struct
+import sys
 import threading
 import time
 from functools import partial
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import aiohttp
@@ -18,6 +21,7 @@ from .arm_teach import core_tls_context
 from .feedback import GROUPS, validate_url
 from .inex_session import (ESTOP, JOINT, LEASE_RELEASE_TIMEOUT_S, PLAN, RPC_REPLY_TIMEOUT_S,
                            SYSTEM, TOPICS, InexRpcError, InexSocketSession)
+from .joint_controller import INEX_MACHINE_ID_FILE, INEX_SDK_DIR
 
 
 FEEDBACK_AXES = {group: len(names) for group, names in GROUPS.items()}
@@ -174,6 +178,70 @@ async def notify_completion(action_id, status, result, *, core_url, context):
                 await asyncio.sleep(ACP_BACKOFF_S)
 
 
+def _head_plan(client):
+    # SDK plan_msgs.h: aligned header, then body, head, left and right.
+    # The WebSocket plan/status omits the head slot on HMI 1.0.9.
+    client.spin_once()
+    rc, raw = client.call_rpc("plan/query_status", struct.pack("<I", HEAD_MOTION_PART), 400)
+    if rc != 0 or len(raw) != 176:
+        raise InexRpcError("Invalid native plan/query_status response")
+    seq, active = struct.unpack_from("<QI", raw)
+    part, mode, state, fault, index, total = struct.unpack_from("<6I", raw, 16 + 40)
+    if part != HEAD_MOTION_PART or active or state or fault or index:
+        raise InexRpcError("Head planner not confirmed idle")
+    return seq, mode, total
+
+
+def _clear_head_queue(client, authorize):
+    before, mode, total = _head_plan(client)
+    # Loading preserves the prior mode (idle or joint waypoints). An idle
+    # planner can still hold a waypoint, including after an earlier cancel.
+    if mode not in (0, 3) or total != 1:
+        raise InexRpcError("Expected one unstarted head waypoint")
+    # Ask the WebSocket owner only after the native read has finished.
+    if not authorize():
+        raise InexRpcError("Head cancellation not authorized")
+    rc, raw = client.call_rpc("plan/cancel", struct.pack("<I", HEAD_MOTION_PART), 600)
+    # plan_rpc.h PlanMotionRep. Never retry a lost write acknowledgement.
+    if rc != 0 or len(raw) != 24 or any(struct.unpack("<5Ii", raw)):
+        raise InexRpcError("Native head cancellation not acknowledged")
+    deadline = time.monotonic() + 0.5
+    while True:
+        seq, mode, total = _head_plan(client)
+        if seq > before and mode == total == 0:
+            return
+        if time.monotonic() >= deadline:
+            raise InexRpcError("Head queue not confirmed empty")
+        time.sleep(0.02)
+
+
+def _queue_worker(host):
+    # Keep the SDK's native libraries and logging out of the Driver process.
+    import ctypes
+
+    peer = INEX_MACHINE_ID_FILE.read_text().strip()
+    if not peer or "," in peer or len(peer.split()) != 1:
+        raise InexRpcError("Expected a single iNex peer")
+    os.environ.update(INEX_CONNECT=f"tcp/{host}:7447", INEX_PEER_WHITELIST=peer, RUST_LOG="off")
+    from inex import Client
+
+    ctypes.CDLL("libinex_client.so").iox_set_loglevel(0)
+    client = Client()
+    if client.connect(timeout_ms=1200) != 0:
+        raise InexRpcError("Head SDK connection failed")
+
+    def authorize():
+        print("ready", flush=True)
+        return sys.stdin.readline() == "cancel\n"
+
+    try:
+        _clear_head_queue(client, authorize)
+    finally:
+        client.disconnect()
+    print("cleared", flush=True)
+    return 0
+
+
 class InexHeadSession(InexSocketSession):
     rpc_timeout = RPC_TIMEOUT_S
     halt_timeout = RPC_REPLY_TIMEOUT_S
@@ -186,6 +254,7 @@ class InexHeadSession(InexSocketSession):
         self.acquire_unconfirmed = False
         self.load_state = None
         self.motion_requested = False
+        self.queue_host = None
 
     async def rpc(self, method, params, timeout=None, *, check_feedback=None):
         reply = await super().rpc(method, params, timeout, check_feedback=check_feedback)
@@ -447,14 +516,40 @@ class InexHeadSession(InexSocketSession):
         # a cached lease after an interruption or another operator's takeover.
         if self.load_state != "loaded":
             raise InexRpcError("Cannot identify head waypoint after an unconfirmed load")
-        status = await self.rpc("session/status", {})
-        if not self.owned or status.get("mine") is not True or status.get("held") is not True:
-            self.control_transferred()
-        reply = await self.rpc("plan/cancel", {"part": HEAD_MOTION_PART},
-                               timeout=RPC_REPLY_TIMEOUT_S)
-        if "code" in reply and (type(reply["code"]) is not int or reply["code"] != 0):
-            raise InexRpcError("iNex rejected head waypoint cancellation")
+        # This path and post-start braking are mutually exclusive. Use the
+        # same bounded cleanup window, including SDK startup and readback.
+        await asyncio.wait_for(self._native_cancel(), RPC_REPLY_TIMEOUT_S + HALT_CONFIRM_S)
         self.load_state = None
+
+    async def _native_cancel(self):
+        if not self.queue_host:
+            raise InexRpcError("Missing head SDK endpoint")
+        proc = await asyncio.create_subprocess_exec(
+            "/bin/bash", "-c", 'source "$1/env.sh" >/dev/null && exec "$2" -Bu -m rokae.helios.head "$3"',
+            "helios-head-sdk", str(INEX_SDK_DIR), sys.executable, self.queue_host,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        )
+        try:
+            while True:
+                try:
+                    line = await asyncio.wait_for(proc.stdout.readline(), LEASE_INTERVAL_S)
+                    break
+                except asyncio.TimeoutError:
+                    await self.renew_lease()
+            if line != b"ready\n":
+                raise InexRpcError("Head SDK worker not ready")
+            status = await self.rpc("session/status", {})
+            if not self.owned or status.get("mine") is not True or status.get("held") is not True:
+                self.control_transferred()
+            proc.stdin.write(b"cancel\n")
+            await proc.stdin.drain()
+            if await proc.stdout.readline() != b"cleared\n" or await proc.wait() != 0:
+                raise InexRpcError("Native head cancellation or readback failed")
+        finally:
+            proc.stdin.close()
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
 
     async def close(self, on_motion_end=None):
         if self.acquire_unconfirmed:
@@ -780,6 +875,10 @@ class HeliosHead:
                         current = target
                     if not needs_motion:
                         return
+                    if not (INEX_SDK_DIR / "env.sh").is_file() or not INEX_MACHINE_ID_FILE.is_file():
+                        raise RuntimeError("Head queue cleanup requires the iNex SDK and machine ID")
+                    host = urlsplit(self.url).hostname
+                    session.queue_host = f"[{host}]" if ":" in host else host
                     # Reserve all travel and dwell windows and one full renewal
                     # overrun. Later renewals can use time saved by earlier
                     # waypoints, never a future travel window or cleanup time.
@@ -830,3 +929,7 @@ class HeliosHead:
                         if failure:
                             raise RuntimeError(message) from exc
                         raise
+
+
+if __name__ == "__main__":
+    os._exit(_queue_worker(sys.argv[1]))

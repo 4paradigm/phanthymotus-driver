@@ -4,6 +4,7 @@ import json
 import math
 from pathlib import Path
 import ssl
+import struct
 import subprocess
 import threading
 import time
@@ -104,7 +105,20 @@ def test_head_gesture_defaults(monkeypatch, configured_core, action, waypoints):
 
 
 @pytest.fixture
-def mock_head_socket(monkeypatch):
+def native_head(monkeypatch, tmp_path):
+    (tmp_path / "env.sh").touch()
+    monkeypatch.setattr(head, "INEX_SDK_DIR", tmp_path)
+    monkeypatch.setattr(head, "INEX_MACHINE_ID_FILE", tmp_path / "machine_id")
+    head.INEX_MACHINE_ID_FILE.write_text("test-peer")
+    proc = Mock(returncode=0, wait=AsyncMock(return_value=0))
+    proc.stdout.readline = AsyncMock(side_effect=[b"ready\n", b"cleared\n"])
+    proc.stdin.drain = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    return proc
+
+
+@pytest.fixture
+def mock_head_socket(monkeypatch, native_head):
     client = MagicMock()
     client.__aenter__.return_value = client
     socket = MagicMock(send_json=AsyncMock())
@@ -792,7 +806,7 @@ def test_scan_dwell_renews_lease_until_operator_takes_over(monkeypatch):
     ("busy", "planner became busy"), ("stale", "stale"), ("invalid_joint", "Invalid iNex joint"),
     ("rejected", "rejected"), ("missing_status", "waypoint load"), ("timeout", "timeout"),
 ])
-def test_head_never_starts_an_unconfirmed_or_interrupted_load(condition, match):
+def test_head_never_starts_an_unconfirmed_or_interrupted_load(condition, match, native_head):
     session = InexHeadSession(Mock(), threading.Event())
     session.owned = True
     session.state = {k: (time.monotonic(), v) for k, v in feedback().items()}
@@ -833,7 +847,8 @@ def test_head_never_starts_an_unconfirmed_or_interrupted_load(condition, match):
         asyncio.run(session.close())
         assert session.socket.send_json.await_count == 2
         return
-    cleanup = [] if unconfirmed else [{"held": True, "mine": True}, {"status": 0}]
+    session.queue_host = "inex.test"
+    cleanup = [] if unconfirmed else [{"held": True, "mine": True}]
     cleanup.extend([{}, {"mine": False}])
     session.socket.receive_json.side_effect = [
         {"id": i, "result": reply} for i, reply in enumerate(cleanup, 3)
@@ -844,38 +859,109 @@ def test_head_never_starts_an_unconfirmed_or_interrupted_load(condition, match):
     else:
         asyncio.run(session.close())
         assert session.load_state is None
-    expected = [] if unconfirmed else [("session/status", {}), ("plan/cancel", {"part": 3})]
+    if unconfirmed:
+        native_head.stdin.write.assert_not_called()
+    else:
+        native_head.stdin.write.assert_called_once_with(b"cancel\n")
+    expected = [] if unconfirmed else [("session/status", {})]
     expected.extend([("session/release", {}), ("session/status", {})])
     assert [(c.args[0]["method"], c.args[0]["params"])
             for c in session.socket.send_json.await_args_list[2:]] == expected
 
 
-@pytest.mark.parametrize("ack", [
-    {}, {"ok": True}, {"status": False}, {"status": 1}, {"error_code": 9},
-    {"status": 0, "code": 1}, {"status": 0, "ok": False}, {"status": 0, "reject_reason": 4},
-    None,
+def _plan(seq=4, active=0, part=3, mode=3, state=0, fault=0, index=0, count=1):
+    data = bytearray(176)
+    struct.pack_into("<QI", data, 0, seq, active)
+    struct.pack_into("<6I", data, 56, part, mode, state, fault, index, count)
+    return 0, data
+
+
+@pytest.mark.parametrize("mode", [0, 3])
+def test_native_head_cleanup_checks_fresh_readback_without_repeating_cancel(mode):
+    client = Mock()
+    client.call_rpc.side_effect = [
+        _plan(mode=mode), (0, bytes(24)), _plan(mode=0, count=0), _plan(seq=5, mode=0, count=0)]
+    authorize = Mock(return_value=True)
+    head._clear_head_queue(client, authorize)
+    authorize.assert_called_once_with()
+    assert [c.args[:2] for c in client.call_rpc.call_args_list] == [
+        (name, struct.pack("<I", 3))
+        for name in ("plan/query_status", "plan/cancel", "plan/query_status", "plan/query_status")]
+
+
+@pytest.mark.parametrize("plan", [
+    _plan(part=2), _plan(active=1), _plan(state=1), _plan(mode=7), _plan(count=2),
+    _plan(index=1), _plan(fault=1), (0, bytes(175)), (2, bytes(176)),
 ])
-def test_head_queue_cleanup_requires_positive_ack_and_releases(ack, monkeypatch):
-    monkeypatch.setattr(head, "RPC_REPLY_TIMEOUT_S", 0.05)
-    replies = {1: {"mine": True, "held": True}, 2: ack, 3: {}, 4: {"mine": False}}
+def test_native_head_cleanup_rejects_unidentified_queue(plan):
+    client = Mock()
+    client.call_rpc.return_value = plan
+    authorize = Mock()
+    with pytest.raises(head.InexRpcError):
+        head._clear_head_queue(client, authorize)
+    authorize.assert_not_called()
+    assert client.call_rpc.call_count == 1
+
+
+@pytest.mark.parametrize("ack", [
+    (2, bytes(24)), (0, bytes(23)), (0, bytes(25)),
+    *((0, bytes(4 * i) + b"\x01" + bytes(23 - 4 * i)) for i in range(6)),
+])
+def test_native_cancel_rejection_or_lost_reply_never_retried(ack):
+    client = Mock()
+    client.call_rpc.side_effect = [_plan(), ack]
+    with pytest.raises(head.InexRpcError):
+        head._clear_head_queue(client, lambda: True)
+    assert client.call_rpc.call_count == 2
+
+
+@pytest.mark.parametrize("after", [_plan(mode=0, count=0), _plan(seq=5), _plan(seq=5, count=0)])
+def test_native_head_queue_requires_new_idle_empty_snapshot(monkeypatch, after):
+    client = Mock()
+    client.call_rpc.side_effect = [_plan(), (0, bytes(24)), after]
+    clock = Mock()
+    clock.monotonic.side_effect = [1, 2]
+    monkeypatch.setattr(head, "time", clock)
+    with pytest.raises(head.InexRpcError, match="empty"):
+        head._clear_head_queue(client, lambda: True)
+    assert client.call_rpc.call_count == 3
+
+
+def test_missing_native_sdk_blocks_power_and_load(timed_session, native_head):
+    head.INEX_MACHINE_ID_FILE.unlink()
+    with pytest.raises(RuntimeError, match="iNex SDK"):
+        asyncio.run(enabled_driver().execute([((0, 12), 0)], 10, threading.Event()))
+    timed_session.ensure_head_power.assert_not_awaited()
+    timed_session.move.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failed", ["startup", "cancel", "lost_ack"])
+def test_head_queue_cleanup_requires_positive_ack_and_releases(failed, native_head):
+    if failed == "startup":
+        native_head.stdout.readline.side_effect = [b""]
+    elif failed == "lost_ack":
+        native_head.stdout.readline.side_effect = [b"ready\n", b""]
+    else:
+        native_head.wait.return_value = 1
+    replies = [{"mine": True, "held": True}] if failed != "startup" else []
+    replies.extend([{}, {"mine": False}])
 
     async def receive(timeout):
         request_id = socket.send_json.await_args.args[0]["id"]
-        if replies[request_id] is None:
-            await asyncio.sleep(timeout)
-            raise asyncio.TimeoutError
-        return {"id": request_id, "result": replies[request_id]}
+        return {"id": request_id, "result": replies.pop(0)}
 
     socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(side_effect=receive))
     session = InexHeadSession(socket, threading.Event())
     session.owned = True
     session.next_beat = math.inf
     session.load_state = "loaded"
+    session.queue_host = "inex.test"
     with pytest.raises(RuntimeError, match="未确认头部路点已清除"):
         asyncio.run(session.close())
-    assert [c.args[0]["method"] for c in socket.send_json.await_args_list] == [
-        "session/status", "plan/cancel", "session/release", "session/status",
-    ]
+    expected = ["session/status"] if failed != "startup" else []
+    assert [c.args[0]["method"] for c in socket.send_json.await_args_list] == expected + [
+        "session/release", "session/status"]
+    assert native_head.stdin.write.call_count == int(failed != "startup")
     assert not session.owned and not session.pending
 
 
@@ -883,14 +969,16 @@ def test_head_queue_cleanup_requires_positive_ack_and_releases(ack, monkeypatch)
     {"mine": False, "held": True}, {}, {"mine": 1, "held": True},
     {"mine": True, "held": False}, {"mine": True},
 ])
-def test_head_queue_cleanup_cannot_cancel_after_lease_loss(status):
+def test_head_queue_cleanup_cannot_cancel_after_lease_loss(status, native_head):
     socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(return_value={"id": 1, "result": status}))
     session = InexHeadSession(socket, threading.Event())
     session.owned = True
     session.load_state = "loaded"
+    session.queue_host = "inex.test"
     with pytest.raises(RuntimeError, match="未确认头部路点已清除"):
         asyncio.run(session.close())
     assert not session.owned
+    native_head.stdin.write.assert_not_called()
     assert [c.args[0]["method"] for c in socket.send_json.await_args_list] == ["session/status"]
 
 
@@ -1226,7 +1314,7 @@ def test_stop_confirmation_does_not_wait_for_lease_or_acp(
 ])
 @pytest.mark.parametrize("release_error", [None, "timeout", "rpc_error", "still_held", "missing_mine"])
 def test_head_socket_execution_reports_terminal_state_and_releases(
-    monkeypatch, caplog, configured_core, interrupt, power_case, release_error,
+    monkeypatch, caplog, configured_core, interrupt, power_case, release_error, native_head,
 ):
     monkeypatch.delenv("HELIOS_STATE_URL", raising=False)
     driver = enabled_driver()
@@ -1234,6 +1322,14 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
     motions = []
     stops = []
     sent = []
+
+    def native_write(command):
+        assert command == b"cancel\n"
+        assert not motions and driver.dispatch("info", {})["state"] == "stopping"
+        sent.append("plan/cancel")
+
+    native_head.stdin.write.side_effect = native_write
+    native_head.wait.return_value = int(interrupt == "cancel_rejected")
     readings = feedback()
     if power_case != "already_powered":
         # A different servo group is already on. Automatic power must target the head only.
@@ -1330,11 +1426,6 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
                 result = {"status": 0}
                 if interrupt in ("stop_after_load", "cancel_rejected"):
                     stops.append(driver.dispatch("stop", {}))
-            elif method == "plan/cancel":
-                assert params == {"part": 3}
-                assert self.loaded == [0, 12] and not motions
-                assert driver.dispatch("info", {})["state"] == "stopping"
-                result = {"error_code": 1 if interrupt == "cancel_rejected" else 0}
             elif method == "robot/start_joint_waypoint_path":
                 assert params == {"part": 3, "loop": 0}
                 motions.append(self.loaded)
