@@ -1,7 +1,7 @@
 """Archive JPEG and silent H.264 MP4 from an existing FR3 RGB route."""
 
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 import logging
@@ -299,12 +299,15 @@ class VisionCapturePlugin:
     def _save_photo(self, frames, source):
         photo = _PhotoFrames(frames)
 
-        def check_before_publish():
-            # A stop or rebind while writing must prevent publication.
-            with self._lock:
+        # Acquire only after fsync so stop can still interrupt a slow write.
+        # Keep both locks through the archive's link, including on error paths.
+        with ExitStack() as publication:
+            def check_before_publish():
+                publication.enter_context(self._lock)
+                publication.enter_context(self._camera.hold_rgb_routes())
                 frames.check()
 
-        result = save_photo(photo, self._output, before_publish=check_before_publish)
+            result = save_photo(photo, self._output, before_publish=check_before_publish)
         if not result.get("ok"):
             return result
         # The shared helper maps channel paths relative to output_dir; FR3
@@ -356,7 +359,7 @@ class VisionCapturePlugin:
         session.set_temp_output(temporary)
         try:
             result = self._encode(session, source, temporary)
-            with self._lock:
+            with self._lock, self._camera.hold_rgb_routes():
                 if session.cancelled:
                     raise RuntimeError("Video recording was cancelled")
                 self._check_source(source)

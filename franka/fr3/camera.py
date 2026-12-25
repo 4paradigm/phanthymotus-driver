@@ -1,7 +1,8 @@
 """Franka camera cards, reusing the existing RealSense capture backend."""
 
-import threading
+from contextlib import contextmanager
 import re
+import threading
 
 from common.camera_info import build as camera_info
 from common.camera_contract import stream_semantics
@@ -128,6 +129,12 @@ class ExtCameraPlugin:
             source="unknown", pipeline=("franka/fr3/ext_camera",),
         )]
         return result
+
+    @contextmanager
+    def hold_rgb_routes(self):
+        """Keep routes stable across a final source check and file publication."""
+        with self._lock:
+            yield
 
     def rgb_sources(self):
         """Read the existing RGB routes without starting or reconfiguring a camera."""

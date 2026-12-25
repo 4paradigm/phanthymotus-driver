@@ -1,5 +1,6 @@
 """FR3 media behavior without opening any robot or USB camera connection."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
@@ -17,8 +18,9 @@ import pytest
 import yaml
 
 from common import snapshot_archive as sa
-from franka.fr3 import capture_encoder
+from franka.fr3 import camera_backend, capture_encoder
 from franka.fr3 import vision_capture as media
+from franka.fr3.camera import ExtCameraPlugin
 
 
 FRAME_STAMP_NS = 1_700_000_000_123_999_999
@@ -32,7 +34,9 @@ def route(instance):
 
 @pytest.fixture
 def capture(tmp_path, monkeypatch):
-    camera = SimpleNamespace(rgb_sources=Mock(return_value={"wrist": route("wrist")}))
+    monkeypatch.setattr(camera_backend, "_enumerate_ext_cameras", lambda: [])
+    camera = ExtCameraPlugin({})
+    monkeypatch.setattr(camera, "rgb_sources", Mock(return_value={"wrist": route("wrist")}))
     notify = Mock()
     monkeypatch.setattr(media.VisionCapturePlugin, "_notify_core", notify)
     card = media.VisionCapturePlugin({"output_dir": str(tmp_path)}, None, camera)
@@ -228,6 +232,54 @@ def test_stop_during_photo_write_cleans_hidden_file(capture, jpeg, monkeypatch, 
     if with_video:
         assert wait_terminal(card, notify, take, acknowledged=True)[0] == "cancelled"
     assert result["code"] == "CAPTURE_FAILED"
+    assert not list((tmp_path / "photos").iterdir())
+
+
+@pytest.mark.parametrize("publish_error", [False, True])
+def test_photo_publish_serializes_stop_and_rebind(capture, jpeg, monkeypatch, tmp_path, publish_error):
+    card, camera, _ = capture
+    install_frames(card, jpeg, monkeypatch)
+    publish = sa.publish_file
+    observed = []
+
+    def available(lock):
+        if not lock.acquire(blocking=False):
+            return False
+        lock.release()
+        return True
+
+    def probe():
+        # Probe from another thread because the publisher owns reentrant locks.
+        return available(card._lock), available(camera._lock)
+
+    def at_link(temporary, destination):
+        observed.append(worker.submit(probe).result(timeout=3))
+        if publish_error:
+            raise OSError("cannot publish")
+        publish(temporary, destination)
+
+    monkeypatch.setattr(sa, "publish_file", at_link)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        result = card.dispatch("capture_photo", {})
+        assert observed == [(False, False)]
+        assert worker.submit(probe).result(timeout=3) == (True, True)
+    if publish_error:
+        assert result["code"] == "SAVE_FAILED"
+        assert not list((tmp_path / "photos").iterdir())
+    else:
+        assert result["state"] == "captured"
+        assert Path(result["file_path"]).read_bytes() == jpeg
+
+
+def test_rebind_during_photo_write_prevents_publish(capture, jpeg, monkeypatch, tmp_path):
+    card, camera, _ = capture
+    install_frames(card, jpeg, monkeypatch)
+
+    def rebind(fd):
+        camera.rgb_sources.return_value = {"wrist": route("wrist")}
+
+    monkeypatch.setattr(os, "fsync", rebind)
+    assert card.dispatch("capture_photo", {})["code"] == "CAPTURE_FAILED"
     assert not list((tmp_path / "photos").iterdir())
 
 
