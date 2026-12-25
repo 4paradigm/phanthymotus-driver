@@ -14,8 +14,7 @@ vision_capture:
   fps: 15
   max_duration_s: 30
 teach:
-  # Off by default: the card streams joint motion. Deployments opt in with RM75_TEACH_ENABLED=1.
-  enabled: false
+  # Off by default: the card streams joint motion. RM75_TEACH_ENABLED=1 is the only switch.
   data_dir: /opt/phanthy-motus/data/teach/realman
   max_recording_s: 300
   drag_start_timeout_s: 5

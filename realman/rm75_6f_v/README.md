@@ -190,7 +190,8 @@ relying on Gen-4-only controller trajectory file APIs:
   deviates more than `teach.tracking_tolerance_deg` (default `5°`, an estimate
   that still has to be confirmed on a robot) from every frame of the last 0.8 s.
 - **Recording that ends by itself**: at `teach.max_recording_s` the take is saved
-  and reported; a later `stop_trajectory` returns that result.
+  and shown as `last_recording` in `info`; a later `stop_trajectory` returns it.
+  No completion is sent, because no action is pending.
 - **Two-stage start-pose protection**: if any joint deviates from the recorded
   start pose by more than `teach.max_auto_approach_deg` (default `10°`),
   one-shot automatic playback is rejected. Operators must clear the workspace

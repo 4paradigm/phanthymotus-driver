@@ -17,13 +17,12 @@ from collections import deque
 import json
 import math
 import os
-import ssl
 import sys
 import threading
 import time
-import urllib.request
 from uuid import uuid4
 
+from common.snapshot_archive import acp_notify
 from common.vendor_runtime import action_schema, jsonable, tool
 
 try:
@@ -160,48 +159,18 @@ def _positive_float(value, label: str, *, maximum: float | None = None) -> float
 
 
 def _post_acp_completion(action_id: str, status: str, result: dict, tool_name: str = "teach") -> tuple[str, str | None]:
-    """Deliver ACP completion to Agent Core over CA-verified TLS."""
-    agent_core_url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
-    ca_cert = os.environ.get("AGENT_CORE_CA_CERT")
-    if not ca_cert:
-        error = "AGENT_CORE_CA_CERT is required"
-        print(f"[rm75 teach ACP] {action_id} {status}: callback failed: {error}", flush=True)
-        return "failed", error
-
+    """Report one terminal event through the shared CA-pinned ACP poster."""
     summary = dict(result or {})
     if status == "completed" and "reason" not in summary:
         summary["reason"] = "target_reached"
     elif "reason" in summary:
         summary["reason"] = str(summary["reason"])[:240]
-
-    body = {
-        "action_id": str(action_id),
-        "status": status,
-        "result": jsonable(summary),
-        "tool": tool_name,
-        "ts": time.time(),
-    }
-    try:
-        ctx = ssl.create_default_context(cafile=ca_cert)
-        # Local Agent Core certs may not match `localhost` / container hostname CN,
-        # or may match `phanthy-motus`. Keep CERT_REQUIRED against the mounted CA.
-        if os.environ.get("RM75_ACP_SKIP_HOSTNAME", "0") == "1":
-            ctx.check_hostname = False
-        req = urllib.request.Request(
-            f"{agent_core_url.rstrip('/')}/api/acp/complete",
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=5, context=ctx) as response:
-            ack = json.loads(response.read())
-        if not isinstance(ack, dict) or ack.get("ok") is not True or ack.get("action_id") != str(action_id):
-            raise RuntimeError("Agent Core did not acknowledge this action_id")
-        print(f"[rm75 teach ACP] {action_id} {status}: accepted", flush=True)
+    if acp_notify(
+        str(action_id), status, jsonable(summary), tool_name,
+        retries=2, verify_ack=True, require_ca_cert=True,
+    ):
         return "accepted", None
-    except Exception as exc:
-        print(f"[rm75 teach ACP] {action_id} {status}: callback failed: {exc}", flush=True)
-        return "failed", str(exc)
+    return "failed", "Agent Core did not accept the completion; see the driver log"
 
 
 class TeachPlugin:
@@ -485,6 +454,7 @@ class TeachPlugin:
         with self._lock:
             recording = self.recorder is not None and not self.recorder.finished.is_set()
             rec_name = self.recorder.record["name"] if recording and self.recorder is not None else None
+            finished_record = self.recorder.record if self.recorder is not None and not recording else None
             active = self._active
             resume = self._resume_context
             owns = self._owns_arm
@@ -553,6 +523,8 @@ class TeachPlugin:
             "target_tolerance_deg": self.tolerance,
             "kinematic_limits": jsonable(self._cached_kinematic_meta),
             "last_completion": jsonable(last),
+            # A take that ended by itself has no action of its own to complete; it shows up here.
+            "last_recording": self.store.summary(finished_record) if finished_record is not None else None,
         }
 
     def _acquire_arm(self) -> None:
@@ -889,23 +861,6 @@ class TeachPlugin:
                 self._drag_cleanup_failed = True
             return str(exc)
 
-    def _claim_report(self, recorder: TrajectoryRecorder) -> bool:
-        with self._lock:
-            if getattr(recorder, "reported", False):
-                return False
-            recorder.reported = True
-            return True
-
-    def _watch_recording_auto_end(self, recorder: TrajectoryRecorder) -> None:
-        recorder.finished.wait()
-        if not self._claim_report(recorder):
-            return
-        record = recorder.record
-        result = self.store.summary(record)
-        status = "completed" if record.get("state") == "recorded" else "error"
-        auto_id = f"rm75_teach_recording_{record.get('end_reason', 'interrupted')}_{uuid4().hex[:10]}"
-        self._deliver_completion(auto_id, status, result, dispatched_event=None)
-
     def _begin_record(self, active: dict, args: dict) -> dict:
         self._preflight(require_enabled=True)
         limits = self._effective_limits()
@@ -954,6 +909,7 @@ class TeachPlugin:
             )
             with self._lock:
                 if active["cancel"].is_set():
+                    recorder = None  # never started: leave drag directly below
                     raise RuntimeError("teaching interrupted")
                 self.recorder = recorder
                 recorder.start()
@@ -968,16 +924,9 @@ class TeachPlugin:
                     raise TimeoutError(f"arm did not produce drag samples within {self.drag_start_timeout_s:g} s")
                 recorder.first_sample.wait(0.02)
 
-            threading.Thread(
-                target=self._watch_recording_auto_end,
-                args=(recorder,),
-                daemon=True,
-                name="rm75-teach-auto-end",
-            ).start()
             return {**self.store.summary(record), "drag": "entered"}
         except Exception as exc:
             if recorder is not None and not recorder.finished.is_set():
-                self._claim_report(recorder)
                 recorder.stop(str(exc))
                 if not recorder.finished.wait(self.drag_exit_timeout_s + 5.0):
                     with self._lock:
@@ -985,14 +934,14 @@ class TeachPlugin:
             elif self._drag_state != "none":
                 cleanup_err = self._leave_drag(release_if_idle=False)
                 if cleanup_err:
-                    if recorder is None or not recorder._points:
+                    if recorder is None or (recorder.finished.is_set() and not recorder.first_sample.is_set()):
                         try:
                             self.store.discard(name)
                         except Exception:
                             record.update(state="incomplete", reason=str(exc))
                             self.store.save(record)
                     raise RuntimeError(f"{exc}; {cleanup_err}") from exc
-            if recorder is None or not recorder._points:
+            if recorder is None or (recorder.finished.is_set() and not recorder.first_sample.is_set()):
                 try:
                     self.store.discard(name)
                 except Exception:
@@ -1013,7 +962,6 @@ class TeachPlugin:
             raise RuntimeError("no recording has been started")
 
         if not recorder.finished.is_set():
-            self._claim_report(recorder)
             recorder.stop("recording cancelled" if aborted else None)
             if not recorder.finished.wait(self.drag_exit_timeout_s + 5.0):
                 with self._lock:
@@ -1670,7 +1618,6 @@ class TeachPlugin:
                     job["cancel"].set()
                 recorder = self.recorder
             if recorder is not None and not recorder.finished.is_set():
-                self._claim_report(recorder)
                 recorder.stop("driver stopped during recording")
                 recorder.finished.wait(self.drag_exit_timeout_s + 5.0)
             for job in jobs:

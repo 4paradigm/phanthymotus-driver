@@ -404,7 +404,7 @@ def serve_local_motus(port: int | None = None, data_dir: str | None = None) -> N
     os.environ.setdefault("RM_DRIVER_ENABLED", "1")
     os.environ.setdefault("RM_MOTION_ENABLED", "1")
     os.environ.setdefault("RM_ARM_IP", "127.0.0.1")
-    os.environ.setdefault("RM75_ACP_SKIP_HOSTNAME", "1")
+    os.environ["RM75_TEACH_ENABLED"] = "1"
     if data_dir:
         os.environ["RM75_TEACH_DATA_DIR"] = data_dir
 
@@ -414,7 +414,6 @@ def serve_local_motus(port: int | None = None, data_dir: str | None = None) -> N
     # Disable USB RealSense cards in pure virtual VM environment without physical camera
     cfg.setdefault("ext_camera", {})["enabled"] = False
     cfg.setdefault("vision_capture", {})["enabled"] = False
-    cfg.setdefault("teach", {})["enabled"] = True
 
     sim_robot = SimulatedRM75Robot(speed_scale=2.5, auto_drag_motion=False)
     def build_with_panel(config, namespace, ros2):

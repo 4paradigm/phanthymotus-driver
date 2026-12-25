@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import sys
@@ -24,7 +25,7 @@ from common.vendor_runtime import DriverBundle  # noqa: E402
 import device  # noqa: E402
 from hardware import RM75SDKClient, RealManSDKError  # noqa: E402
 from rm75_teach_simulator import SimulatedRM75Robot  # noqa: E402
-from teaching import ServoPlayback, TeachPlugin  # noqa: E402
+from teaching import ServoPlayback, TeachPlugin, _post_acp_completion  # noqa: E402
 from trajectory import (  # noqa: E402
     SAMPLE_MS,
     TrajectoryStore,
@@ -122,9 +123,9 @@ class RM75TeachManifestContractTests(unittest.TestCase):
         self.assertIn("RM75_TEACH_ENABLED=${RM75_TEACH_ENABLED:-0}", service)
 
     def test_build_plugins_registers_teach_when_enabled(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict("os.environ", {"RM75_TEACH_ENABLED": "1"}):
             plugins = device.build_plugins(
-                {"teach": {"enabled": True, "data_dir": tmp}},
+                {"teach": {"data_dir": tmp}},
                 "rm75",
                 None,
             )
@@ -135,17 +136,19 @@ class RM75TeachManifestContractTests(unittest.TestCase):
             self.assertIs(teach_plugin.client._client, plugins[0])
 
     def test_teach_is_off_unless_the_deployment_opts_in(self):
-        def has_teach(enabled, env):
+        def has_teach(env):
             with tempfile.TemporaryDirectory() as tmp, mock.patch.dict("os.environ", env):
-                plugins = device.build_plugins({"teach": {"enabled": enabled, "data_dir": tmp}}, "rm75", None)
+                if not env:
+                    os.environ.pop("RM75_TEACH_ENABLED", None)
+                plugins = device.build_plugins({"teach": {"data_dir": tmp}}, "rm75", None)
                 return any(isinstance(p, TeachPlugin) for p in plugins)
 
         self.assertIn("teach:\n  # Off by default", (DRIVER / "config.yaml").read_text(encoding="utf-8"))
-        self.assertFalse(has_teach(False, {}))
-        self.assertTrue(has_teach(False, {"RM75_TEACH_ENABLED": "1"}))
-        self.assertFalse(has_teach(True, {"RM75_TEACH_ENABLED": "0"}))
+        self.assertFalse(has_teach({}))
+        self.assertTrue(has_teach({"RM75_TEACH_ENABLED": "1"}))
+        self.assertFalse(has_teach({"RM75_TEACH_ENABLED": "0"}))
         with self.assertRaisesRegex(ValueError, "RM75_TEACH_ENABLED"):
-            has_teach(True, {"RM75_TEACH_ENABLED": "yes"})
+            has_teach({"RM75_TEACH_ENABLED": "yes"})
 
     def test_approach_speed_never_exceeds_the_driver_safety_cap(self):
         def percents(safety, teach):
@@ -338,7 +341,6 @@ class RM75TeachPluginIntegrationTests(unittest.TestCase):
                 "stall_timeout_seconds": 1.0,
             },
             "teach": {
-                "enabled": True,
                 "data_dir": self.tmpdir.name,
                 "max_recording_s": 5.0,
                 "drag_start_timeout_s": 1.0,
@@ -468,6 +470,10 @@ class RM75TeachPluginIntegrationTests(unittest.TestCase):
         started = self.teach.dispatch("start_trajectory", {"name": "auto_end", "confirm_motion": True})
         self.assertEqual("completed", self._wait_action(started["action_id"])[0])
         self.assertTrue(self.teach.recorder.finished.wait(3.0))
+        self.assertEqual("limit_reached", self.teach.dispatch("info", {})["last_recording"]["end_reason"])
+        time.sleep(0.1)
+        # Only the action Agent Core issued is completed; no id is invented for the automatic end.
+        self.assertEqual([started["action_id"]], [aid for aid, _, _ in self.completions])
 
         stopped = self.teach.dispatch("stop_trajectory", {"confirm_motion": True})
         status, result = self._wait_action(stopped["action_id"])
@@ -475,6 +481,34 @@ class RM75TeachPluginIntegrationTests(unittest.TestCase):
         self.assertEqual("recorded", result["state"])
         self.assertEqual("limit_reached", result["end_reason"])
         self.assertFalse(self.teach.dispatch("info", {})["arm_reserved"])
+
+    def test_completion_uses_the_shared_ca_pinned_poster(self):
+        for accepted, outcome in ((True, "accepted"), (False, "failed")):
+            with mock.patch("teaching.acp_notify", return_value=accepted) as post:
+                self.assertEqual(outcome, _post_acp_completion("a1", "completed", {})[0])
+            post.assert_called_once_with(
+                "a1", "completed", {"reason": "target_reached"}, "teach",
+                retries=2, verify_ack=True, require_ca_cert=True,
+            )
+
+    def test_cancel_before_the_recorder_starts_leaves_drag_cleanly(self):
+        cancel = threading.Event()
+        original = self.sdk.command
+
+        def command(method, *args, **kwargs):
+            result = original(method, *args, **kwargs)
+            if method == "rm_start_drag_teach":
+                cancel.set()
+            return result
+
+        self.teach._acquire_arm()
+        with mock.patch.object(self.sdk, "command", side_effect=command):
+            with self.assertRaisesRegex(RuntimeError, "teaching interrupted"):
+                self.teach._begin_record({"cancel": cancel}, {"name": "cancelled"})
+        self.assertFalse(self.sim.in_drag)
+        self.assertEqual("none", self.teach._drag_state)
+        self.assertEqual([], self.teach.dispatch("list_trajectories", {})["trajectories"])
+        self.teach._release_arm()
 
     def test_playback_uses_the_tightest_known_joint_limits(self):
         with mock.patch.object(self.teach, "_query_optional_joint_floats", return_value=None):
@@ -699,19 +733,8 @@ class RM75TeachPluginIntegrationTests(unittest.TestCase):
         # Inject an unphysical 45 deg encoder teleport during recording
         with self.sim.lock:
             self.sim.joints[0] += 45.0
-        # Wait for auto-end completion triggered by discontinuity guard
-        deadline = time.monotonic() + 3.0
-        auto_err = None
-        with self.cond:
-            while time.monotonic() < deadline:
-                for aid, st, res in self.completions:
-                    if aid.startswith("rm75_teach_recording_") and st == "error":
-                        auto_err = res
-                        break
-                if auto_err is not None:
-                    break
-                self.cond.wait(0.02)
-        self.assertIsNotNone(auto_err, self.completions)
+        self.assertTrue(self.teach.recorder.finished.wait(3.0))
+        auto_err = self.teach.dispatch("info", {})["last_recording"]
         self.assertEqual("incomplete", auto_err["state"])
         self.assertIn("discontinuous joint1 feedback jump", auto_err["reason"])
         self.assertFalse(self.sim.in_drag)

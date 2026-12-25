@@ -13,7 +13,7 @@ def start_panel(robot, teach, driver_dir):
     model = ET.parse(driver_dir / "resource/rm75_6f_v.urdf")
     lengths = [float(j.find("origin").get("xyz").split()[2]) for j in model.findall("joint")]
     page = Path(__file__).with_name("rm75_panel.html")
-    address = "127.0.0.1:15719"
+    address = "127.0.0.1:18719"
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -80,5 +80,5 @@ def start_panel(robot, teach, driver_dir):
             except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
                 self.reply({"error": str(exc)}, 400)
 
-    server = ThreadingHTTPServer(("127.0.0.1", 15719), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", 18719), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()

@@ -1942,11 +1942,11 @@ def build_plugins(config, namespace, ros2):
         cartesian,
         PickPlacePlugin(client.exclusive_client(), config, namespace, ros2),
     ]
-    teach_config = config.get("teach", {})
-    teach_enabled = os.environ.get("RM75_TEACH_ENABLED")
-    if teach_enabled not in (None, "0", "1"):
+    # The deployment is the only switch: service.yml always sets this variable.
+    teach_enabled = os.environ.get("RM75_TEACH_ENABLED", "0")
+    if teach_enabled not in ("0", "1"):
         raise ValueError("RM75_TEACH_ENABLED must be 0 or 1")
-    if teach_enabled == "1" or (teach_enabled is None and teach_config.get("enabled", False) is True):
+    if teach_enabled == "1":
         from teaching import TeachPlugin
 
         plugins.append(

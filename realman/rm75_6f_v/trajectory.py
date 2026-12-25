@@ -512,7 +512,6 @@ class TrajectoryRecorder:
         health_interval_s: float = 0.5,
         max_gap_ms: float = 150.0,
         max_duration_s: float = 300.0,
-        max_record_speed_percent: float = 100.0,
         clock=time.monotonic,
     ):
         self.store = store
@@ -525,7 +524,6 @@ class TrajectoryRecorder:
         self.health_interval_s = max(0.05, float(health_interval_s))
         self.max_gap_ms = max(float(SAMPLE_MS), float(max_gap_ms))
         self.max_duration_s = float(max_duration_s)
-        self.max_record_speed_percent = float(max_record_speed_percent)
         self._clock = clock
 
         self.stop_event = threading.Event()
@@ -582,10 +580,9 @@ class TrajectoryRecorder:
 
         prev_joints = self._previous["joints_deg"]
         dt_s = gap_ms / 1000.0
-        raw_speed_scale = max(1.0, self.max_record_speed_percent / 100.0) * 1.25
         for j, (a, b, max_spd) in enumerate(zip(prev_joints, joints, JOINT_MAX_SPEED_DEG_S), 1):
             delta = abs(b - a)
-            max_jump = max(MIN_RAW_JUMP_GUARD_DEG, max_spd * raw_speed_scale * dt_s)
+            max_jump = max(MIN_RAW_JUMP_GUARD_DEG, max_spd * 1.25 * dt_s)
             if delta > max_jump:
                 raise RuntimeError(
                     f"discontinuous joint{j} feedback jump {delta:.2f} deg in {gap_ms:.1f} ms "
@@ -660,9 +657,7 @@ class TrajectoryRecorder:
                 reason = reason or f"recording too short: need at least {SAMPLE_MS} ms (2 samples)"
             elif reason is None:
                 try:
-                    dynamics_summary = analyze_recording(
-                        self._points, max_speed_percent=self.max_record_speed_percent, limits=self._limits,
-                    )
+                    dynamics_summary = analyze_recording(self._points, limits=self._limits)
                 except ValueError as exc:
                     reason = str(exc)
 
