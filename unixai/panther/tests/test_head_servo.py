@@ -41,7 +41,6 @@ class FakeHeadDevice:
 
     def __init__(self):
         self._head_arb_lock = threading.RLock()
-        self._head_gate = self._head_arb_lock
         self._head_lock = threading.RLock()
         self._head_active = None
         self._head_servo = None
@@ -515,7 +514,6 @@ class HeadServoStreamTest(unittest.TestCase):
         dev._lock = threading.RLock()
         dev._head_lock = threading.RLock()
         dev._head_arb_lock = threading.RLock()
-        dev._head_gate = dev._head_arb_lock
         dev._head_gesture_gate = CompletionGate()
         dev._head_active = None
         dev._closed = False
@@ -797,7 +795,7 @@ class PantherDeviceHeadServoBridgeTest(unittest.TestCase):
         dev = object.__new__(device_module.PantherDevice)
         dev._lock = threading.RLock()
         dev._head_lock = threading.RLock()
-        dev._head_gate = threading.RLock()
+        dev._head_arb_lock = threading.RLock()
         dev._head_active = None
         dev._head_servo = None
         dev._closed = False

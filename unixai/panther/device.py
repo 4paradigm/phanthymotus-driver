@@ -242,7 +242,6 @@ class PantherDevice:
         self._teleop_grippers_owned = False
         self._head_lock = threading.RLock()
         self._head_arb_lock = threading.RLock()
-        self._head_gate = self._head_arb_lock
         self._head_gesture_gate = CompletionGate()
         self._head_active = None
         self._closed = False
@@ -1788,7 +1787,7 @@ class PantherDevice:
                 "joint_name": joint_name}
 
     def head_check_available(self, owner: str) -> None:
-        """Called under _head_arb_lock (_head_gate): prevent head cards from fighting."""
+        """Called under _head_arb_lock: prevent head cards from fighting."""
         if getattr(self, "_closed", False):
             raise RuntimeError("Panther device is closing")
         head_servo = getattr(self, "_head_servo", None)

@@ -108,7 +108,6 @@ def descriptor(config: dict, head_config: dict) -> dict:
 
 
 class HeadServoPlugin(ControlStreamPlugin):
-    name = "head_servo"
     card_name = "head_servo"
     input_topic_default = INPUT_TOPIC
     receiver_node_name = "panther_head_servo_input"
@@ -125,7 +124,7 @@ class HeadServoPlugin(ControlStreamPlugin):
     def __init__(self, device, config: dict):
         head_cfg = device._cfg.get("plugins", {}).get("head", {})
         raw = descriptor(config, head_cfg)
-        super().__init__(device, device._head_gate, raw)
+        super().__init__(device, device._head_arb_lock, raw)
         self._expected_hz = self._raw["rate"]["expected_hz"]
         self._dry_run = config.get("dry_run", True)
         if type(self._dry_run) is not bool:
@@ -220,6 +219,7 @@ class HeadServoPlugin(ControlStreamPlugin):
                 # clear the unconfirmed-stop latch so resume/pause/stop recover
                 # without stop+start while preserving measured_stale and error.
                 self._reserved = False
+                # Synthesized (not hardware-observed) because dry-run never publishes.
                 self._stop_confirmed = True
                 self._confirm_count = STOP_CONFIRM_REPETITIONS
                 self._stopped.set()

@@ -241,7 +241,7 @@ maintains restoring torque rather than drifting with measured motion (and if
 `/joint_states` is stale on entry, publishes the last verified safe measured
 pose from the current session to pull the controller off any forward lead target
 while surfacing `stop_unconfirmed` and the feedback error). `head`,
-`head_gesture`, and `head_servo` share `_head_arb_lock` (`_head_gate`):
+`head_gesture`, and `head_servo` share `_head_arb_lock`:
 explicit `head` (`look`/`home`) and `head_gesture` motions pause `head_servo`
 and refuse handover if hold confirmation fails, while explicit `head` /
 `head_gesture` `stop`/`cancel` always stop active motion and report
