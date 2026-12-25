@@ -434,12 +434,30 @@ class WholeBodyServo:
             if self._measured_q20() is None:
                 raise RuntimeError("measured 20-DoF joint baseline unavailable")
 
+        published_initial = False
+
         def _publish_initial():
-            # Cancel residual /cmd_head_vel integration before absolute /robot_head_motion_data
-            zero_head = getattr(self.bundle, "zero_head", None)
-            if callable(zero_head):
-                zero_head()
-            self._publish_atomic(initial_values, expected_session=expected_session)
+            nonlocal published_initial
+            # Never raise InterruptedError through bundle.start_motion() — device.py wraps any
+            # publish() exception as _UncertainMotionSend (permanent lockout). If preempted
+            # before publishing, skip cleanly so lines below release the primary lease.
+            try:
+                with self._lock:
+                    if (
+                        self._paused
+                        or not self._running
+                        or self._epoch != getattr(self.bundle, "_stop_epoch", 0)
+                        or (expected_session is not None and self._session != expected_session)
+                    ):
+                        return
+                # Cancel residual /cmd_head_vel integration before absolute /robot_head_motion_data
+                zero_head = getattr(self.bundle, "zero_head", None)
+                if callable(zero_head):
+                    zero_head()
+                self._publish_atomic(initial_values, expected_session=expected_session)
+                published_initial = True
+            except InterruptedError:
+                return
 
         lease = self.bundle.start_motion(
             _PRIMARY_CHANNEL,
@@ -464,7 +482,8 @@ class WholeBodyServo:
                 self._leases = {_PRIMARY_CHANNEL: primary_aid}
                 self._generation = generation
         if superseded:
-            self._hold()
+            if published_initial:
+                self._hold()
             tracker = getattr(self.bundle, "tracker", None)
             if tracker is not None and hasattr(tracker, "finish"):
                 try:
@@ -799,7 +818,6 @@ class WholeBodyServo:
         if was_live:
             hold_err = self._hold()
             if hold_err:
-                self._mark_hold_uncertain(hold_err)
                 if primary_aid is not None and hasattr(self.bundle, "pause"):
                     try:
                         self.bundle.pause(
@@ -816,7 +834,12 @@ class WholeBodyServo:
             except Exception:
                 pass
         if hold_err:
-            return {"state": "error", "error": hold_err, "motion_send_uncertain": True}
+            state = getattr(self.bundle, "state", None)
+            return {
+                "state": "error",
+                "error": hold_err,
+                "motion_send_uncertain": bool(getattr(state, "motion_send_uncertain", False)),
+            }
         return {"state": "idle"}
 
     def _pause(self) -> dict:
@@ -830,7 +853,6 @@ class WholeBodyServo:
         if was_live:
             hold_err = self._hold()
             if hold_err:
-                self._mark_hold_uncertain(hold_err)
                 if primary_aid is not None and hasattr(self.bundle, "pause"):
                     try:
                         self.bundle.pause(
@@ -842,7 +864,12 @@ class WholeBodyServo:
                         pass
         self._release_leases("error" if hold_err else "paused")
         if hold_err:
-            return {"state": "error", "error": hold_err, "motion_send_uncertain": True}
+            state = getattr(self.bundle, "state", None)
+            return {
+                "state": "error",
+                "error": hold_err,
+                "motion_send_uncertain": bool(getattr(state, "motion_send_uncertain", False)),
+            }
         return {"state": "paused"}
 
     def _resume(self) -> dict:
@@ -932,7 +959,6 @@ class WholeBodyServo:
         if was_live:
             hold_err = self._hold()
             if hold_err:
-                self._mark_hold_uncertain(hold_err)
                 if primary_aid is not None and hasattr(self.bundle, "pause"):
                     try:
                         self.bundle.pause(
@@ -992,6 +1018,7 @@ class WholeBodyServo:
                 self._pending_cmd = None
             try:
                 if cmd is not None:
+                    was_holding = bool(sink.stats().get("holding", False))
                     outcome = sink.submit(cmd)
                     with self._lock:
                         if self._session == session:
@@ -999,6 +1026,8 @@ class WholeBodyServo:
                                 "verdict": outcome.verdict.value,
                                 "reason": outcome.reason,
                             }
+                    if was_holding and outcome.applied:
+                        log.info("whole_body_servo resumed from watchdog hold")
                 with self._lock:
                     should_tick = self._sink is sink and not self._paused and self._session == session
                 if should_tick:
@@ -1045,9 +1074,7 @@ class WholeBodyServo:
                         self._pending_cmd = None
                         self._session += 1
                 if had_leases and not getattr(exc, "_hold_attempted", False):
-                    hold_err = self._hold()
-                    if hold_err:
-                        self._mark_hold_uncertain(hold_err)
+                    self._hold()
                 # Pause bundle BEFORE releasing leases so device.py's
                 # tracker.current(*expected) guard recognizes this worker.
                 aid = getattr(exc, "action_id", None) or primary_aid
@@ -1144,13 +1171,16 @@ class WholeBodyServo:
         """ControlSink watchdog/expiry hook: fenced by worker session; escalate failed holds."""
         err = self._hold(expected_session=self._tick_session)
         if err:
-            self._mark_hold_uncertain(err)
             exc = RuntimeError(err)
             exc._hold_attempted = True
             raise exc
 
     def _hold(self, *, expected_session: int | None = None) -> str | None:
-        """Publish one unclamped measured-pose hold frame (holds in place without moving)."""
+        """Publish one unclamped measured-pose hold frame (holds in place without moving).
+
+        Only marks ``motion_send_uncertain`` when an actual ROS 1 publish raises; a transient
+        missing-feedback gap fails closed via error/pause without latching delivery uncertainty.
+        """
         q = self._measured_q20()
         if q is None:
             if self._dry_run:
@@ -1168,4 +1198,5 @@ class WholeBodyServo:
             err = f"hold publish failed: {_safe_err(exc)}"
             with self._lock:
                 self._error = err
+            self._mark_hold_uncertain(err)
             return err

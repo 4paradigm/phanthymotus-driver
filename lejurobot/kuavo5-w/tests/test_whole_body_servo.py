@@ -157,7 +157,13 @@ class _FakeBundle:
         if validate is not None:
             validate()
         aid, cancelled = self.tracker.begin(channel, tool, notify=notify)
-        publish()
+        # Mirror device.py:1405-1410: any exception from publish() latches motion_send_uncertain
+        try:
+            publish()
+        except Exception:
+            self.state.motion_send_uncertain = True
+            self.state.motion_blocked = True
+            raise
         return aid, cancelled, self.ros1.connection[1], time.monotonic(), {}
 
     def pause(self, reason, status="cancelled", expected=None):
@@ -598,6 +604,45 @@ def test_tick_outcome_recorded_and_hold_count_separated_from_applied_count():
         assert info2["last_outcome"]["reason"]
     finally:
         servo.close()
+
+
+def test_preempt_between_validate_and_publish_does_not_latch_uncertain_and_stale_hold_does_not_latch():
+    # 1. Preempt landing between validate() and publish() inside start_motion must NOT latch motion_send_uncertain
+    bundle = _FakeBundle(verified=True)
+    orig_start = bundle.start_motion
+    servo_ref: list[WholeBodyServo] = []
+
+    def _start_with_mid_preempt(channel, tool, modes, publish, validate=None, request_epoch=None, notify=True):
+        def _wrapped_publish():
+            if channel == "arms" and servo_ref:
+                servo_ref[0].preempt()
+            return publish()
+        return orig_start(channel, tool, modes, _wrapped_publish, validate=validate, request_epoch=request_epoch, notify=notify)
+
+    bundle.start_motion = _start_with_mid_preempt
+    servo = WholeBodyServo(bundle, node=_FakeNode())
+    servo_ref.append(servo)
+    try:
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
+        info = _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1, timeout_s=1.0)
+        assert info["paused"] is True
+        assert bundle.ros1.published == []
+        assert bundle.state.motion_send_uncertain is False
+    finally:
+        servo.close()
+
+    # 2. Watchdog hold with missing feedback pauses/errors cleanly WITHOUT latching motion_send_uncertain
+    bundle2 = _FakeBundle(verified=True)
+    servo2 = WholeBodyServo(bundle2, node=_FakeNode())
+    try:
+        assert servo2.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
+        _feed_and_wait(servo2, _make_cmd([0.002] * DOF, seq=1), want_applied=1, timeout_s=1.0)
+        bundle2.sensors.has_baseline = False
+        time.sleep(0.35)
+        assert servo2.dispatch("info")["paused"] is True
+        assert bundle2.state.motion_send_uncertain is False
+    finally:
+        servo2.close()
 
 
 def test_resume_fails_closed_when_bounds_unverified():
