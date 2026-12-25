@@ -827,6 +827,8 @@ class TransferTests(unittest.TestCase):
             if pending:
                 ready, target, count = pending[0]
                 self.assertEqual(len(self.commands), count)
+                # Simulate long travel without polling at hardware frequency in CI.
+                self.now += 1.0
                 if self.now >= ready:
                     self.pose = target
                     pending.clear()
