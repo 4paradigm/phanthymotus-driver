@@ -37,7 +37,7 @@ class Quiet(BaseHTTPRequestHandler):
         pass
 
 
-HTTPServer(('0.0.0.0', %d), Quiet).serve_forever()
+HTTPServer((os.environ.get('FACE_HELPER_BIND', '0.0.0.0'), %d), Quiet).serve_forever()
 """
 
 
@@ -332,10 +332,33 @@ class HowTheDriverLogsIn(BoardCase):
                 run.return_value = subprocess.CompletedProcess((), 0, printed, b'')
                 self.assertEqual('board_answer_invalid', self.reason())
 
-    def test_nothing_more_than_the_step_and_the_port_is_sent_to_the_board(self):
+    def test_nothing_more_than_the_step_the_port_and_the_board_s_address_is_sent_to_the_board(self):
         run = self.through_ssh(0, b'', self.found_on_board(digest=hashlib.sha256(PROGRAM).hexdigest(), token=TOKEN, port='in_use'))
         self.assertEqual(TOKEN, setup.ensure_helper(self.program))
-        self.assertEqual('python3 - check 18760', run.call_args.args[0][-1])
+        self.assertEqual('python3 - check 18760 192.168.1.112', run.call_args.args[0][-1])
+
+    def test_every_step_names_the_board_s_own_address_where_the_helper_listens(self):
+        run = self.through_ssh(0, b'', self.found_on_board())
+        with self.assertRaises(setup.HelperSetupError):
+            setup.ensure_helper(self.program)
+        self.assertEqual(['python3 - check 18760 192.168.1.112', 'mkdir -p -m 700 driver-face-helper && cat > driver-face-helper/face_file_helper.py',
+                          'python3 - start 18760 192.168.1.112'], [call.args[0][-1] for call in run.call_args_list])
+
+    def test_the_board_logged_in_on_is_the_board_the_helper_s_address_names(self):
+        try:
+            for address, board in (('http://192.168.1.77:18760', '192.168.1.77'), ('http://motion-board:18760', 'motion-board')):
+                with patch.dict(os.environ, {'CRUZR_Y1_FACE_HELPER_URL': address}):
+                    importlib.reload(setup)
+                    self.assertEqual(board, setup.BOARD)
+            # An address a login cannot be sent to is refused before anything is tried.
+            with patch.dict(os.environ, {'CRUZR_Y1_FACE_HELPER_URL': 'http://not a board:18760'}):
+                importlib.reload(setup)
+                with self.assertRaises(setup.HelperSetupError) as failed:
+                    setup.resolve()
+                self.assertEqual('board_address_invalid', failed.exception.reason)
+        finally:
+            importlib.reload(setup)
+        self.assertEqual('192.168.1.112', setup.BOARD)
 @unittest.skipUnless(os.path.isdir('/proc'), 'the agent finds processes through /proc')
 class WhatTheAgentDoes(unittest.TestCase):
     """The agent for real, on this machine, with a pretend helper in a temporary home."""
@@ -377,6 +400,28 @@ class WhatTheAgentDoes(unittest.TestCase):
         after = self.agent.stop(self.port, self.home)
         self.assertEqual(('', 'free'), (after['pid'], after['port']))
         self.assertFalse(self.agent.listening(self.port))
+
+    def test_the_helper_is_started_with_the_board_s_own_address_to_listen_on(self):
+        started = patch.object(self.agent.subprocess, 'Popen')
+        popen = started.start()
+        self.addCleanup(started.stop)
+        popen.return_value.pid = os.getpid()
+        with patch.object(self.agent, 'listening', return_value=False), patch.object(self.agent, 'LISTEN_WAIT_S', 0):
+            self.agent.start(self.port, self.home)
+            self.assertIsNone(popen.call_args_list[0].kwargs['env'])
+            os.remove(self.agent.path(self.agent.NOTE, self.home))
+            self.agent.start(self.port, self.home, address='192.168.1.112')
+        environment = popen.call_args_list[1].kwargs['env']
+        self.assertEqual('192.168.1.112', environment['FACE_HELPER_BIND'])
+        self.assertEqual(dict(os.environ, FACE_HELPER_BIND='192.168.1.112'), environment)
+
+    def test_the_port_is_looked_at_where_the_helper_was_told_to_listen(self):
+        # A helper on one address leaves the same port free on other addresses.
+        found = self.agent.start(self.port, self.home, address='127.0.0.1')
+        self.assertEqual(('in_use', True), (found['port'], bool(found['pid'])))
+        self.assertTrue(self.agent.listening(self.port, '127.0.0.1'))
+        after = self.agent.stop(self.port, self.home, address='127.0.0.1')
+        self.assertEqual(('', 'free'), (after['pid'], after['port']))
 
     def test_stop_leaves_processes_that_are_not_the_helper_alone(self):
         look_alike = self.agent.path(self.agent.PROGRAM, self.home) + '.old'

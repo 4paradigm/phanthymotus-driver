@@ -26,7 +26,7 @@ ENV RCUTILS_COLORIZED_OUTPUT=0
 
 COPY dds-local.xml /opt/phanthy-motus/dds-local.xml
 # The face card's file helper and the agent that puts it on the motion board.
-COPY face_helper/face_file_helper.py face_helper/face_file_agent.py /work/face_helper/
+COPY face_helper/*.py /work/face_helper/
 COPY deploy/ /deploy/
 COPY protocol/ /work/protocol/
 COPY resource/cruzr_y1.urdf /work/resource/cruzr_y1.urdf

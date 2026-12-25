@@ -9,6 +9,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from face_helper_setup import ensure_helper as setup_helper, HelperSetupError, key_source, store_key
@@ -35,6 +36,9 @@ NAME_RULE = '名称只能由小写字母、数字和下划线组成，长度 1 �
 MAX_BYTES = 2 * 1024 * 1024
 # The directory the upload endpoint writes into, taken from the module that owns it.
 UPLOAD_DIR = file_intake.DEFAULT_BASE_DIR
+# The expressions uploaded through this card, as this host knows them. The
+# helper on the motion board keeps its own record of what it installed: that
+# one decides what may be deleted there, this one what the card lists.
 REGISTRY_FILE = os.environ.get('CRUZR_Y1_FACE_REGISTRY', '/opt/phanthy-motus/data/cruzr_y1/face-custom.json')
 TOKEN_FILE = os.environ.get('CRUZR_Y1_FACE_HELPER_TOKEN_FILE',
                             '/opt/phanthy-motus/data/cruzr_y1/face-helper.token')
@@ -52,6 +56,11 @@ _setting_up = threading.Lock()
 _token_from_driver = None
 _state_lock = threading.Lock()
 _helper_state = 'not_set_up'
+# After a set-up failed, the next one is started no sooner than this, so that
+# calls made again and again do not set the driver logging in on the board
+# again and again.
+RETRY_AFTER_S = 10.0
+_failed_at = None
 
 
 def inspect_mp4(data):
@@ -165,27 +174,33 @@ def _set_up_helper():
     Whatever goes wrong, the card is left knowing that the helper is not set
     up, so that the next start of the card tries again.
     """
-    global _helper_state
+    global _helper_state, _failed_at
     try:
         from_driver_token()
     except HelperSetupError as exc:
         with _state_lock:
             _helper_state = 'not_set_up:' + exc.reason
+        _failed_at = time.monotonic()
     except Exception as exc:
         # A failure the driver has no reason of its own for: name what raised.
         with _state_lock:
             _helper_state = 'not_set_up:setup_failed:' + type(exc).__name__
+        _failed_at = time.monotonic()
     else:
         with _state_lock:
             _helper_state = 'ready'
+        _failed_at = None
 
 
-def see_to_helper(again):
+def see_to_helper(again, at_once=False):
     """Set the helper up from the driver in the background, unless that is being done already.
 
     A set-up that failed is tried again only when again is True: when the card
-    starts, never because info was asked, so that info keeps telling why it
-    failed. Returns True when a set-up is going on.
+    starts or a call needs the helper, never because info was asked, so that
+    info keeps telling why it failed. And it is not tried again at once: for
+    RETRY_AFTER_S after a failure no new set-up is started, unless at_once is
+    True, as it is when another key was saved. Returns True when a set-up is
+    going on.
     """
     global _helper_state
     if os.path.isfile(TOKEN_FILE) or driver_token() is not None:
@@ -194,6 +209,9 @@ def see_to_helper(again):
         if _helper_state == 'setting_up':
             return True
         if not again and _helper_state.startswith('not_set_up:'):
+            return False
+        if not at_once and _failed_at is not None and time.monotonic() - _failed_at < RETRY_AFTER_S:
+            # The last set-up failed a moment ago: another now would only repeat it.
             return False
         _helper_state = 'setting_up'
     try:
@@ -204,6 +222,21 @@ def see_to_helper(again):
             _helper_state = 'not_set_up'
         raise
     return True
+
+
+def not_set_up():
+    """The error a call is refused with when the helper is not set up.
+
+    Setting the helper up means logins on the motion board, which can take
+    longer than a call may last: it is left to the background, and the call is
+    refused, to be made again. What is told is how the helper stood before a
+    set-up was asked for: that one was going on already, or why the last one
+    failed. A set-up that is started here may be done by the time this is read.
+    """
+    stand = helper_stand()
+    reason = stand.partition(':')[2] or ('setting_up' if stand == 'not_set_up' else stand)
+    see_to_helper(again=True)
+    return RuntimeError('face_helper_not_set_up:' + reason)
 
 
 def helper_token():
@@ -226,14 +259,7 @@ def helper_token():
     token = driver_token()
     if token is not None:
         return token
-    # Setting the helper up means logins on the motion board, which can take
-    # longer than a call may last: it is left to the background, and this call
-    # is refused. What is told is how the helper stood: that a set-up is going
-    # on, or why the last one failed.
-    stand = helper_stand()
-    reason = stand.partition(':')[2] or ('setting_up' if stand == 'not_set_up' else stand)
-    see_to_helper(again=True)
-    raise RuntimeError('face_helper_not_set_up:' + reason) from None
+    raise not_set_up() from None
 
 
 def helper_gone():
@@ -261,6 +287,13 @@ def helper(method, name, body=None):
         with urllib.request.urlopen(request, timeout=HELPER_TIMEOUT) as response:
             raw = response.read(64 * 1024)
     except urllib.error.HTTPError as exc:
+        if exc.code == 401 and helper_gone():
+            # The helper is there, but it no longer goes by the token the driver
+            # brought back: its token was made anew, or it is another helper now.
+            # It refused before doing anything, so the token is dropped, the
+            # set-up is started again in the background, which brings back the
+            # token it goes by, and this call is refused, to be made again.
+            raise not_set_up() from None
         try:
             code = json.loads(exc.read(64 * 1024) or b'{}').get('error')
         except (ValueError, AttributeError):
@@ -273,8 +306,7 @@ def helper(method, name, body=None):
             # token. Nothing was sent, so nothing can be repeated: the set-up
             # is started again in the background, and this call is refused,
             # to be made again.
-            see_to_helper(again=True)
-            raise RuntimeError('face_helper_not_set_up:setting_up') from None
+            raise not_set_up() from None
         raise RuntimeError('face_helper_unreachable:' + type(exc).__name__) from None
     except OSError as exc:
         raise RuntimeError('face_helper_unreachable:' + type(exc).__name__) from None
@@ -311,7 +343,7 @@ class FacePlugin:
             # What was set up with the key there was before, if anything, is not kept.
             helper_gone()
         # Whether the board accepts the key is found out now, in the background.
-        see_to_helper(again=True)
+        see_to_helper(again=True, at_once=True)
         return {'state': 'completed', 'helper': helper_stand()}
 
     def registered(self):

@@ -39,10 +39,10 @@ What it will not do:
   the name stays recorded so the request can be repeated.
 
 It runs as the unprivileged maintenance user, listens on port 18760, and only
-acts when called. It does not change any vendor program or configuration. By
-default it listens on every interface; a robot can narrow that with the
-environment variable `FACE_HELPER_BIND` (for example `192.168.1.112`) without
-editing the service. Which adb device is the head screen is found out here,
+acts when called. It does not change any vendor program or configuration. Started
+by the driver, it listens on the board's own address only. Installed by hand,
+it listens on every interface unless the service narrows that with the
+environment variable `FACE_HELPER_BIND` (for example `192.168.1.112`). Which adb device is the head screen is found out here,
 with nothing to be set on any robot: the screen's adb serial differs from one
 robot to the next, but every screen of this model is of USB type `2207:0011`,
 and on this model of robot it hangs off USB port 1-4 of the motion board. So

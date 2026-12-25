@@ -109,7 +109,7 @@ class FaceCase(unittest.TestCase):
         # driver is refused, with a stable reason, unless a test says otherwise.
         self.patches = [patch.object(face, 'REGISTRY_FILE', self.registry), patch.object(face, 'TOKEN_FILE', self.token),
                         patch.object(face, 'UPLOAD_DIR', UPLOAD_DIR), patch.object(face, '_token_from_driver', None),
-                        patch.object(face, '_helper_state', 'not_set_up'),
+                        patch.object(face, '_helper_state', 'not_set_up'), patch.object(face, '_failed_at', None),
                         patch.object(face, 'setup_helper', side_effect=face.HelperSetupError('not_set_up_in_tests')),
                         patch.object(face, 'store_key', side_effect=face.HelperSetupError('not_kept_in_tests')),
                         patch.object(face, 'key_source', return_value='none'),
@@ -367,6 +367,8 @@ class FaceCardTests(FaceCase):
             self.assertTrue(self.settled(card))
             # From then on, what became of the set-up is told.
             self.assertEqual('face_helper_not_set_up:driver_key_not_authorized', card.dispatch('delete', {'target': 'zz_x'})['error'])
+        # A moment has passed since the set-up failed, so another may be started now.
+        face._failed_at = None
         FakeHelper.replies = {}
         with patch.object(face, 'setup_helper', return_value=TOKEN) as set_up:
             self.assertEqual('face_helper_not_set_up:driver_key_not_authorized', card.dispatch('delete', {'target': 'zz_x'})['error'])
@@ -427,7 +429,8 @@ class HelperSetUpTests(FaceCase):
             self.assertTrue(self.settled(card))
             # info tells why, and does not try again by itself.
             self.assertEqual(('not_set_up:board_unreachable', 1), (card.dispatch('info', {})['helper'], set_up.call_count))
-            # The start of the card does.
+            # A moment has passed since the set-up failed, so the start of the card may try again.
+            face._failed_at = None
             card.dispatch('start', {})
             self.assertTrue(self.settled(card))
             self.assertEqual(('ready', 2), (card.dispatch('info', {})['helper'], set_up.call_count))
@@ -446,13 +449,70 @@ class HelperSetUpTests(FaceCase):
                              card.dispatch('delete', {'target': 'zz_x'})['error'])
             self.assertEqual(['zz_x'], card.registered())
             self.assertTrue(self.settled(card))
-        # Once when the card started, and once more because the delete needed the helper.
-        self.assertEqual(2, broken.call_count)
+        # Once, when the card started: the delete that needed the helper did not start another at once.
+        self.assertEqual(1, broken.call_count)
+        face._failed_at = None
         with patch.object(face, 'setup_helper', return_value=TOKEN) as set_up:
             card.dispatch('start', {})
             self.assertTrue(self.settled(card))
             self.assertEqual('ready', card.dispatch('info', {})['helper'])
         self.assertEqual(1, set_up.call_count)
+
+    def test_when_the_helper_no_longer_goes_by_the_token_the_driver_brings_back_the_one_it_goes_by_now(self):
+        # The helper's token was made anew on the board, or it is another helper now: it is there, and it refuses the token.
+        os.remove(self.token)
+        path = self.uploaded(mp4())
+        card = self.card()
+        with patch.object(face, '_token_from_driver', '0' * 64), patch.object(face, 'setup_helper', return_value=TOKEN) as set_up:
+            first = card.dispatch('upload', {'file': path, 'name': 'zz_new'})
+            # Refused as not set up, to be made again: the old token is dropped and the helper set up again, which brings back its token.
+            self.assertEqual(('error', 'face_helper_not_set_up:setting_up'), (first['state'], first['error']))
+            self.assertEqual([], card.registered())
+            self.assertTrue(self.settled(card))
+            self.assertEqual(1, set_up.call_count)
+            self.assertEqual('completed', card.dispatch('upload', {'file': path, 'name': 'zz_new'})['state'])
+        self.assertEqual(('Bearer ' + TOKEN, ['zz_new']), (FakeHelper.seen[-1][2], card.registered()))
+
+    def test_a_token_file_on_the_host_is_not_dropped_when_the_helper_refuses_it(self):
+        with open(self.registry, 'w') as handle:
+            json.dump(['zz_x'], handle)
+        with open(self.token, 'w') as handle:
+            handle.write('f' * 64)
+        card = self.card()
+        with patch.object(face, 'setup_helper') as set_up:
+            self.assertEqual('face_helper_rejected:unauthorized', card.dispatch('delete', {'target': 'zz_x'})['error'])
+        self.assertEqual([], set_up.call_args_list)
+        self.assertEqual(['zz_x'], card.registered())
+
+    def test_a_set_up_that_failed_is_not_started_again_at_once_by_every_call(self):
+        # Calls made again and again must not set the driver logging in on the board again and again.
+        os.remove(self.token)
+        with open(self.registry, 'w') as handle:
+            json.dump(['zz_x'], handle)
+        card = self.card()
+        with patch.object(face, 'setup_helper', side_effect=face.HelperSetupError('board_unreachable')) as set_up:
+            card.dispatch('start', {})
+            self.assertTrue(self.settled(card))
+            for _ in range(3):
+                self.assertEqual('face_helper_not_set_up:board_unreachable', card.dispatch('delete', {'target': 'zz_x'})['error'])
+            self.assertEqual((1, ['zz_x']), (set_up.call_count, card.registered()))
+            # Once the moment has passed, the next call sets it up again.
+            face._failed_at = None
+            card.dispatch('delete', {'target': 'zz_x'})
+            self.assertTrue(self.settled(card))
+            self.assertEqual(2, set_up.call_count)
+
+    def test_another_key_saved_in_the_settings_is_tried_at_once_though_a_set_up_just_failed(self):
+        os.remove(self.token)
+        card = self.card()
+        with patch.object(face, 'setup_helper', side_effect=[face.HelperSetupError('driver_key_not_authorized'), TOKEN]) as set_up, \
+                patch.object(face, 'store_key', return_value=True):
+            card.dispatch('start', {})
+            self.assertTrue(self.settled(card))
+            self.assertEqual('not_set_up:driver_key_not_authorized', card.dispatch('info', {})['helper'])
+            saved = card.dispatch('config', {'board_key': PASTED_KEY})
+            self.assertTrue(self.settled(card))
+            self.assertEqual(('completed', 'ready', 2), (saved['state'], card.dispatch('info', {})['helper'], set_up.call_count))
 
     def test_a_failed_set_up_is_reported_by_upload_and_delete_without_a_stack_trace(self):
         os.remove(self.token)

@@ -4,7 +4,8 @@
 The helper has to run on the motion board, where the head screen's USB is, and
 the driver runs on the external host. So each time the driver wants something
 done on the board, it logs in as the maintenance account and runs this program
-there: `python3 - <step> <port>`, with this file on its standard input. Nothing
+there: `python3 - <step> <port> <address>`, with this file on its standard
+input; the address is the board's own, where the helper listens. Nothing
 of it stays on the board.
 
 It changes only two things. One is the helper's program, kept at
@@ -21,7 +22,7 @@ Every step ends by printing one line of JSON with what it found on the board:
 
   digest  SHA-256 of the program there, or "none" when there is none
   pid     number of the helper the agent started, or "" when it does not run
-  port    "in_use" when something on the board listens on the helper's port
+  port    "in_use" when something listens on the helper's port at that address
   token   the helper's token, or "" when the board has none
 
 The steps are: check, which reports; stop, which ends the helper the agent
@@ -44,8 +45,9 @@ PROGRAM = 'driver-face-helper/face_file_helper.py'
 NOTE = 'driver-face-helper/started.txt'
 # Where the helper keeps its token, however the helper was started.
 TOKEN = 'face-helper/token'
-# How long to wait for a started helper to listen on its port.
-LISTEN_WAIT_S = 5.0
+# How long to wait for a started helper to listen on its port. Python takes
+# some five seconds to come up on the board, so this is well above that.
+LISTEN_WAIT_S = 15.0
 # How long a helper that was asked to end may take before it is forced.
 STOP_WAIT_S = 3.0
 
@@ -93,14 +95,19 @@ def note_down(pid, home=None):
         handle.write('%d %s\n' % (pid, found[0] if found else '-'))
 
 
-def listening(port):
-    """Whether something on the board listens on this port, as the helper binds it."""
+def listening(port, address='0.0.0.0'):
+    """Whether something on the board listens on this port at this address, as the helper binds it.
+
+    The address is the one the helper was told to listen on: a helper that
+    listens on the board's own address does not keep others from binding the
+    same port on other addresses.
+    """
     probe = socket.socket()
     # As the helper does, so that a port with only closed connections left on
     # it counts as free.
     probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
-        probe.bind(('0.0.0.0', port))
+        probe.bind((address, port))
     except OSError:
         probe.close()
         return True
@@ -116,8 +123,8 @@ def digest_of(program):
         return 'none'
 
 
-def state(port, home=None):
-    """What is on the board."""
+def state(port, home=None, address='0.0.0.0'):
+    """What is on the board; the port is looked at at the address the helper listens on."""
     running = helper_pids(home)
     try:
         with open(path(TOKEN, home)) as handle:
@@ -125,10 +132,10 @@ def state(port, home=None):
     except (OSError, UnicodeDecodeError):
         token = ''
     return {'digest': digest_of(path(PROGRAM, home)), 'pid': running[0] if running else '',
-            'port': 'in_use' if listening(port) else 'free', 'token': token}
+            'port': 'in_use' if listening(port, address) else 'free', 'token': token}
 
 
-def stop(port, home=None):
+def stop(port, home=None, address='0.0.0.0'):
     """End the helper the agent started, and wait until it is gone and its port is free."""
     ending = helper_pids(home)
     for way in (signal.SIGTERM, signal.SIGKILL):
@@ -143,24 +150,30 @@ def stop(port, home=None):
     if ending:
         # The system lets go of the port a moment after the helper is gone.
         deadline = time.monotonic() + LISTEN_WAIT_S
-        while listening(port) and time.monotonic() < deadline:
+        while listening(port, address) and time.monotonic() < deadline:
             time.sleep(0.05)
-    return state(port, home)
+    return state(port, home, address)
 
 
-def start(port, home=None):
-    """Start the helper when the agent's helper does not run and its port is free; wait until it listens."""
-    if not helper_pids(home) and not listening(port):
+def start(port, home=None, address='0.0.0.0'):
+    """Start the helper when the agent's helper does not run and its port is free; wait until it listens.
+
+    address is the board's own address, for the helper to listen on that
+    address only; 0.0.0.0 lets it listen on every interface.
+    """
+    bind = '' if address == '0.0.0.0' else address
+    if not helper_pids(home) and not listening(port, address):
         # In a session of its own and tied to nothing of the login that
         # started it, so that it goes on when the login ends.
         process = subprocess.Popen([sys.executable, path(PROGRAM, home)], stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   start_new_session=True, close_fds=True)
+                                   start_new_session=True, close_fds=True,
+                                   env=dict(os.environ, FACE_HELPER_BIND=bind) if bind else None)
         note_down(process.pid, home)
         deadline = time.monotonic() + LISTEN_WAIT_S
-        while not listening(port) and time.monotonic() < deadline:
+        while not listening(port, address) and time.monotonic() < deadline:
             time.sleep(0.1)
-    return state(port, home)
+    return state(port, home, address)
 
 
 STEPS = {'check': state, 'stop': stop, 'start': start}
@@ -168,7 +181,8 @@ STEPS = {'check': state, 'stop': stop, 'start': start}
 
 def main():
     step, port = sys.argv[1], int(sys.argv[2])
-    found = STEPS[step](port)
+    address = sys.argv[3] if len(sys.argv) > 3 else '0.0.0.0'
+    found = STEPS[step](port, address=address)
     print(json.dumps(found))
     return 0
 

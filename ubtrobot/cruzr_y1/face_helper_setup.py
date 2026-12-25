@@ -35,10 +35,14 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import urllib.parse
 
-BOARD = '192.168.1.112'
 ACCOUNT = '3rbadm'
 PORT = 18760
+# The board the driver logs in on is the board the helper is asked for: both
+# are named by the helper's address, so that they cannot point at two boards.
+BOARD = urllib.parse.urlsplit(
+    os.environ.get('CRUZR_Y1_FACE_HELPER_URL', 'http://192.168.1.112:%d' % PORT)).hostname or '192.168.1.112'
 # What the deployment may mount for the driver: its key for the board (ssh_key)
 # and the board's identity record (known_hosts), put on the host once per robot.
 MOUNTED = '/run/cruzr-driver'
@@ -168,6 +172,9 @@ def resolve():
     The key entered in the face card's settings comes first; without one, the
     key the deployment mounts.
     """
+    if not re.fullmatch(r'[A-Za-z0-9.-]+', BOARD):
+        # Not an address a login can be sent to, as the helper's address names it.
+        raise HelperSetupError('board_address_invalid')
     for path, source in ((STORED_KEY, 'card_settings'), (KEY_FILE, 'deployment')):
         if os.path.isfile(path):
             if stat.S_IMODE(os.stat(path).st_mode) & 0o077:
@@ -210,7 +217,10 @@ def _read(path):
 def _board(step, agent_path, key, identity):
     """Run one step of the agent (face_file_agent.py) on the board; return what it found."""
     try:
-        found = json.loads(_ssh('python3 - %s %d' % (step, PORT), key, identity, _read(agent_path)))
+        # The board's own address goes along: the helper listens on it, and the
+        # port is looked at there.
+        command = 'python3 - %s %d %s' % (step, PORT, BOARD)
+        found = json.loads(_ssh(command, key, identity, _read(agent_path)))
     except ValueError:
         raise HelperSetupError('board_answer_invalid') from None
     if (not isinstance(found, dict) or not isinstance(found.get('digest'), str)
