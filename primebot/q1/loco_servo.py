@@ -16,6 +16,7 @@ WATCHDOG_POLL_S = .05
 PINNED_AXIS_STEP = 1e-6
 MAX_PAYLOAD = 4096
 ZERO = (0., 0., 0.)
+CONTROL_MESSAGE_TYPE = "std_msgs/msg/String"
 DESCRIPTOR = {
     "control_interface": "motus.control/1", "mode": "twist", "dof": 6,
     "joint_names": ["vx", "vy", "vz", "wx", "wy", "wz"], "frame": "base_link",
@@ -185,6 +186,26 @@ class LocoServoCard:
         node = self.ros.rclpy.create_node("primebot_q1_loco_servo", context=self.context,
                                          start_parameter_services=False)
         try:
+            # A bad canvas binding can otherwise subscribe a String consumer to
+            # the camera's CompressedImage topic. ROS 2 treats that as a DDS
+            # topic-type collision; on some RMW implementations it can make
+            # the camera publisher appear to stop even though its capture
+            # thread is still alive. Reject the binding before creating the
+            # subscription and keep the camera topic isolated from control.
+            if topic.rstrip("/").endswith("/camera_rgb"):
+                raise ValueError("loco_servo input_topic must be a control/velocity topic, not camera_rgb")
+            try:
+                topic_types = dict(node.get_topic_names_and_types())
+            except (AttributeError, TypeError, RuntimeError):
+                # Some RMW versions may not expose the graph yet. The explicit
+                # camera path guard above still protects the known collision;
+                # an undiscovered control topic can be checked by ROS itself.
+                topic_types = {}
+            existing_types = set(topic_types.get(topic, ()))
+            incompatible = existing_types - {CONTROL_MESSAGE_TYPE}
+            if incompatible:
+                names = ", ".join(sorted(incompatible))
+                raise ValueError(f"input topic {topic} has incompatible ROS type(s): {names}")
             node.create_subscription(String, topic, lambda msg: self._receive(stream, msg.data),
                                      QoSProfile(depth=1, reliability=QoSReliabilityPolicy.BEST_EFFORT))
             node.create_timer(WATCHDOG_POLL_S, lambda: self._watchdog(stream),

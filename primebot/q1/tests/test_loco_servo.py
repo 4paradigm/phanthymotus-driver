@@ -271,6 +271,33 @@ class CardTest(unittest.TestCase):
         self.assertIsNone(card.stream)
         node.destroy_node.assert_called_once()
 
+    def test_rejects_camera_topic_before_creating_string_subscription(self):
+        ros = Mock()
+        card = LocoServoCard(ros, Mock())
+        fake_modules = {name: Mock() for name in ("rclpy.clock", "rclpy.qos", "std_msgs.msg")}
+        node = ros.rclpy.create_node.return_value
+        with patch.dict(sys.modules, fake_modules):
+            result = card.dispatch("start", {"input_topic": "/primebot_q1/camera_rgb"})
+        self.assertEqual(result["state"], "error")
+        self.assertIn("not camera_rgb", result["message"])
+        node.create_subscription.assert_not_called()
+        node.destroy_node.assert_called_once()
+
+    def test_rejects_existing_non_string_ros_topic(self):
+        ros = Mock()
+        card = LocoServoCard(ros, Mock())
+        fake_modules = {name: Mock() for name in ("rclpy.clock", "rclpy.qos", "std_msgs.msg")}
+        node = ros.rclpy.create_node.return_value
+        node.get_topic_names_and_types.return_value = [
+            ("/control/velocity", ["sensor_msgs/msg/CompressedImage"]),
+        ]
+        with patch.dict(sys.modules, fake_modules):
+            result = card.dispatch("start", {"input_topic": "/control/velocity"})
+        self.assertEqual(result["state"], "error")
+        self.assertIn("incompatible ROS type", result["message"])
+        node.create_subscription.assert_not_called()
+        node.destroy_node.assert_called_once()
+
     def test_watchdog_timer_expires_silent_stream_without_info(self):
         ros = Mock()
         node = ros.rclpy.create_node.return_value
