@@ -1,6 +1,8 @@
 #!/bin/bash
-# Install the face-file helper on the Cruzr Y1 motion board.
+# Install the face-file helper on the Cruzr Y1 motion board as a system service.
 # Run on the motion board as the maintenance user: sudo bash install.sh
+# The driver can put the helper on the board by itself, without root and
+# without this script; see README.md.
 set -euo pipefail
 SERVICE=/etc/systemd/system/face-file-helper.service
 ACCOUNT="$(getent passwd 3rbadm | cut -d: -f6 || true)"

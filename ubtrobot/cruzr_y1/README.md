@@ -5,7 +5,7 @@
 ## 部署
 
 - Jetson `eno1` 使用未占用的 `192.168.1.x/24`，不在该口设置默认网关；现场使用 `.77`。互联网走另一接口。
-- 导航板 `.4`、运控板 `.112`、Android 交互板 `.111`；正常驱动无需 SSH 私钥。SSH 仅供操作员维护，私钥留在 Jetson 用户 `~/.ssh/`，权限0600，不放镜像。
+- 导航板 `.4`、运控板 `.112`、Android 交互板 `.111`；驱动只在表情卡片为运控板安装传送服务时登录运控板，用的是一把 SSH 私钥。私钥由用户在 face 卡片的设置窗口里填写，或者由部署挂载进容器（`/run/cruzr-driver/`，见“face”一节），不放进镜像。操作员维护用的私钥仍留在 Jetson 用户 `~/.ssh/`，权限0600，驱动不使用它。
 - 使用 `deploy/service.yml`；MCP `http://localhost:15751/mcp`，**只监听127.0.0.1:15751**，不在eno1/Wi-Fi等LAN地址上接受直接MCP连接；同机host-network Core继续走localhost注册。父进程只加入 loopback DDS domain42；独立 reader 从 eno1/domain23 接收 `/odom`、`/imu`、`/scan`、可选 `/slam/pose`。
 - reader RPC `127.0.0.1:18748` 只允许本机；原生 gRPC 动态端口从 Registry 发现，rosbridge 位于 `.112:9090`。不向外网转发这些端口。
 - `CRUZR_Y1_ROBOT_INTERFACE/IP/DOMAIN`、`CRUZR_Y1_WORKER_URL` 可覆盖部署设置；源模型用 `plugins.model.urdf_path` 或 `CRUZR_Y1_URDF_PATH`，主进程与 reader 使用同一模型路径。
@@ -61,12 +61,14 @@ Dockerfile只增加该卡片源文件，协议增加约1.2KB的Servo/BinarySenso
 
 ### face — 头部表情屏
 
-`list`、`show(expression)`、`upload(file,name)`、`delete(target)`，以及 start/info/stop。按名称让头部表情屏显示一段循环播放的动画，直到被替换。该卡片不产生机械运动，不需要confirm_motion。
+`list`、`show(expression)`、`upload(file,name)`、`delete(target)`，以及 start/info/stop；另有 `config`，由平台在保存卡片设置时和每次启动卡片时调用，把设置窗口里填写的内容交给卡片，不需要手动调用。按名称让头部表情屏显示一段循环播放的动画，直到被替换。该卡片不产生机械运动，不需要confirm_motion。
 
-**每台 Y1 都要先做一次手工部署，上传和删除才能用。** 需要在运控板上安装 `face-file-helper` 服务，再把它的口令文件复制到外挂主机，步骤见本节末尾的“安装 face-file-helper”。没有部署时，`show` 和 `list` 正常，`upload` 和 `delete` 返回 `face_helper_token_missing`。
+**上传和删除所用的传送服务由驱动自己安装到运控板，不需要手工部署。** 卡片启动时，驱动登录运控板，把 `face-file-helper` 的程序放到维护账号的目录下并启动它，再取回它的口令。这一步在后台进行，不耽误 `start` 返回。
+
+驱动登录运控板需要一把私钥。它有两个来源，按这个顺序使用：用户在卡片设置窗口里填写的，然后是部署时提供给驱动的。两者都没有时，`upload` 和 `delete` 返回 `face_helper_not_set_up:driver_key_missing`，`info` 的 `helper` 字段给出同一个原因。其他安装失败的情况也以 `face_helper_not_set_up:` 加原因的形式返回。`show` 和 `list` 不依赖传送服务，任何情况下都可用。两种来源的做法见本节末尾的“登录运控板的密钥从哪里来”。
 
 - **表情的范围**：原厂的 17 个表情都使用英文原名：default（待机）、task_normal（任务进行中）、task_paused（任务暂停）、abnormal（异常提醒）、boot（开机）、charging、full_battery、low_battery（充电和电量），以及 black、white、red、green、blue、gray（纯色画面）和 color（彩条），这 15 个可以显示；e_stop（急停）和 fault（故障）不能手动显示。此外还有配置项 `plugins.face.custom` 里的名称，以及通过本卡上传的自定义表情。原厂表情都不能被覆盖或删除，自定义表情也不能使用这些名称。
-- **查询名称**：`list` 返回全部可以显示的表情，每项包含名称、英文含义和来源（vendor、config、uploaded）；`info` 除表情屏状态外，返回相同格式的列表。上传或删除之后重新运行一次 `list` 就能看到变化。
+- **查询名称**：`list` 返回全部可以显示的表情，每项包含名称、英文含义和来源（vendor、config、uploaded）；`info` 除表情屏状态外，返回相同格式的列表，以及传送服务是否就绪（`helper` 字段：`ready` 表示可以上传和删除，`setting_up` 表示驱动正在安装，`not_set_up:` 加原因表示安装失败），以及登录运控板所用的私钥来自哪里（`helper_key` 字段：`card_settings` 表示卡片设置里填写的，`deployment` 表示部署提供的，`none` 表示没有）。上传或删除之后重新运行一次 `list` 就能看到变化。
 - **显示**：`show` 的 `expression` 是输入框，填入表情名称，例如 `task_normal`。只接受 `list` 列出的名称，其他名称返回 `expression_not_allowed`。e_stop 和 fault 由原厂在急停或故障时自动切换，手动显示它们会返回 `expression_not_showable`，这样头部屏幕上的急停画面只会来自真实的急停。任一安全来源报告急停或故障时拒绝更换表情，所有安全来源都无法读取时也拒绝，以免覆盖原厂的急停和故障画面。
 - **上传**：`file` 是画布上传的 mp4 文件，`name` 是上传后的表情名称（小写字母、数字、下划线，1 到 32 个字符，不能与已有表情重名）；留空时按文件名生成。驱动在容器内检查文件：不超过 2 MB，只含一条 H.264 视频轨道（可以附带一条非视频轨道，例如音轨），画面为正方形且边长不超过 848 像素，时长不超过 10 秒；检查通过后才发给运控板。文件必须位于驱动容器的上传目录内，其他路径一律拒绝。mp4 的时长信息必须写在文件头中：分段存储的 mp4（例如用 frag_keyframe 选项生成）或时长为 0 的文件会被拒绝并返回 `face_file_duration_invalid`，需要重新导出为普通 mp4。上传成功后立即在表情屏上显示这个表情，急停或故障期间除外。文件已经写入表情屏之后，即使没有更换表情（包括急停期间，或切换显示失败），上传仍返回 completed、shown 为 false，并在 `warning` 字段里给出原因，调用方不需要重新上传。如果驱动保存表情列表失败，会把刚写入的文件从表情屏上撤回，并返回 `face_registry_write_failed`。上传的表情记录在外挂主机的 `/opt/phanthy-motus/data/cruzr_y1/face-custom.json`。
 - **删除**：`delete` 的 `target` 是输入框，填入通过本卡上传的表情名称。原厂表情和配置里的名称不能删除。删除后卡片会让屏幕回到 default：卡片无法得知屏幕当前显示的是哪个表情，所以每次删除后都会切换，即使被删除的不是当前显示的那个表情；急停或故障期间不切换。文件已经删除之后，即使没有回到 default，删除仍返回 completed，并在 `warning` 字段里给出原因。如果传送服务已经不记得这个名称，而表情屏上也没有这个文件，卡片会直接把它从列表中去掉，并在 `note` 字段中说明。
@@ -75,23 +77,50 @@ Dockerfile只增加该卡片源文件，协议增加约1.2KB的Servo/BinarySenso
 实现方式：
 
 - **显示**：运控板硬件服务上的原厂接口 `rosanext.expression.grpc.Expresser`（Express、GetStatus、SubscribeStatus），设备ID为 `expresser_face`，地址固定为运控板 `192.168.1.112:3000`。运控板通过USB让表情屏播放 `/oem/resource/<名称>.mp4`。接口定义来自运控板硬件程序内嵌的 `rosanext/expression/grpc/expression.proto`，已加入协议文件。
-- **上传和删除**：表情屏接在运控板的 USB 上，原厂没有提供向它传文件的接口，所以由运控板上的一个小服务 `face-file-helper` 转送，源码和安装脚本在 `face_helper/`。它以普通用户身份运行，监听 18760 端口，只接受带有口令的请求，只能向表情屏的素材目录添加或删除文件，并且只删除自己添加过的文件。驱动用保存在 `/opt/phanthy-motus/data/cruzr_y1/face-helper.token` 的口令访问它，口令由安装脚本在运控板上生成，不进入镜像。显示和列出表情不需要口令，只有上传和删除需要；口令文件缺失或无法读取时，这两步分别返回 `face_helper_token_missing` 和 `face_helper_token_unreadable`，其他操作不受影响。传送服务的地址和口令文件的路径由 `deploy/service.yml` 中的 `CRUZR_Y1_FACE_HELPER_URL` 和 `CRUZR_Y1_FACE_HELPER_TOKEN_FILE` 指定；口令以明文经机器人内部网络传给运控板，与该网络上其他原厂服务的保护程度相同。驱动等待传送服务的时间上限是 30 秒，短于一次工具调用的 60 秒时限，所以传输过慢时报为失败，不会在调用超时后才完成。2026-12-22 实测（72000 字节左右的文件）：上传约 0.1 秒，删除约 0.12 秒，因此这两步保持同步调用，没有使用 x-completion。传送服务删除文件时，只有读到表情屏的文件列表并确认文件已不在其中，才报告成功；读不到表情屏时报告失败并保留记录，以便重新删除。传送服务是给运控板用的，所以源码放在驱动目录下的 `face_helper/`，不放在 `deploy/` 里；驱动镜像只复制 `deploy/`，传送服务不会进入镜像。
+- **上传和删除**：表情屏接在运控板的 USB 上，原厂没有提供向它传文件的接口，所以由运控板上的一个小服务 `face-file-helper` 转送，源码在 `face_helper/`。它以维护账号 `3rbadm` 的身份运行，监听 18760 端口，只接受带有口令的请求，只能向表情屏的素材目录添加或删除文件，并且只删除自己添加过的文件。显示和列出表情不需要它，只有上传和删除需要。
+  - **传送服务的安装**（`face_helper_setup.py`，以及发送到运控板上执行的 `face_helper/face_file_agent.py`）：卡片启动时，以及查询状态发现还没有安装时，驱动检查运控板上的情况，每一步只在上一步发现没做好时才做。运控板上的程序不是本驱动带来的版本时，先结束由驱动启动的旧进程，再写入新的程序；没有驱动启动的进程在运行、并且 18760 端口空闲时，启动它，等它开始监听。传送服务的程序放在运控板维护账号的 `~/driver-face-helper/` 下，以该账号的普通后台进程运行，不建立系统服务，不改动原厂的任何程序和配置。运控板重启之后传送服务不会自己运行，下一次卡片启动、上传或删除时驱动会重新启动它。
+  - **口令**：传送服务把口令保存在运控板维护账号的 `~/face-helper/token`，与它记录自己安装过哪些表情的文件放在一起。驱动取回口令后只保存在内存里，不写到外挂主机上。如果外挂主机上放有口令文件（默认 `/opt/phanthy-motus/data/cruzr_y1/face-helper.token`，路径由 `deploy/service.yml` 中的 `CRUZR_Y1_FACE_HELPER_TOKEN_FILE` 指定），驱动直接使用它，不再安装传送服务；这是早先手工安装方式留下的做法。口令文件无法读取或内容不正确时，上传和删除返回 `face_helper_token_unreadable` 或 `face_helper_token_invalid`，其他操作不受影响。
+  - **已经用安装脚本装过的运控板**：18760 端口上已经有传送服务在运行时（例如早先用 `install.sh` 装成了系统服务），驱动不再启动自己的进程，直接使用那个服务。两种方式下传送服务使用同一个口令和同一份安装记录，所以之前上传的表情之后仍然可以删除。要改由驱动管理，执行一次 `sudo bash uninstall.sh` 卸载系统服务即可，之后不需要其他操作。
+  - **登录运控板的密钥**：驱动登录运控板使用一把 SSH 私钥，按顺序取自两处。先是卡片设置里填写的，它保存在驱动的数据目录 `/opt/phanthy-motus/data/cruzr_y1/driver/ssh_key`，权限 0600，只有驱动能读。没有时，用部署时挂载进容器的那把（容器内 `/run/cruzr-driver/ssh_key`）。密钥文件的权限必须是 0600，否则 ssh 不使用它，驱动报 `driver_key_not_private`。每次登录都核对运控板的身份：先用部署时挂载的身份记录（容器内 `/run/cruzr-driver/known_hosts`），其次是驱动之前保存在数据目录里的；两者都没有时，驱动在第一次连接时记下所连上的运控板的身份并保存，之后的每次连接都与它核对。也就是说，第一次连接信任所连上的运控板。传送服务的地址由 `deploy/service.yml` 中的 `CRUZR_Y1_FACE_HELPER_URL` 指定。运控板上接有多台 adb 设备时，用 `CRUZR_Y1_FACE_HELPER_SCREEN` 指定头部表情屏的序列号，驱动在启动传送服务时带给它。口令以明文经机器人内部网络传给运控板，与该网络上其他原厂服务的保护程度相同。驱动等待传送服务的时间上限是 30 秒，短于一次工具调用的 60 秒时限，所以传输过慢时报为失败，不会在调用超时后才完成。2026-12-22 实测（72000 字节左右的文件）：上传约 0.1 秒，删除约 0.12 秒，因此这两步保持同步调用，没有使用 x-completion。传送服务删除文件时，只有读到表情屏的文件列表并确认文件已不在其中，才报告成功；读不到表情屏时报告失败并保留记录，以便重新删除。传送服务的程序和发送到运控板执行的程序随驱动镜像发布（在镜像的 `/work/face_helper/` 下），为此镜像增加了 `openssh-client`；安装脚本不进入镜像。
 - **文件上传接口**：驱动接收画布上传文件的接口（`POST /file/upload`）由共享运行库 `common/vendor_runtime.py` 提供，默认关闭。本驱动在 `main.py` 里用 `run_driver(..., upload_max_bytes=...)` 打开它，上限是 4 MB，是表情卡片自身上限的两倍，这样过大的文件会由卡片给出明确的错误。其他使用该运行库的驱动不设置这个参数，仍然不接受文件上传，它们的行为与修改前相同。
 - 原厂接口不检查名称：任何字符串都会被接受，并加上 `.mp4` 发给表情屏（2026-12-22 实测：不存在的名称、带扩展名的名称、空名称都返回成功）。因此卡片在调用前先核对列表，名单外的名称在驱动内拒绝。
 - 原厂的 GetStatus 在显示表情后仍报告 `idle`（实测），不能用来确认显示结果；info 如实返回该值，卡片以 Express 是否返回成功作为依据。
 
-安装 face-file-helper（一次性操作，由维护人员在运控板上执行）：
+登录运控板的密钥从哪里来：
+
+**方式一：在卡片的设置窗口里填写。** 用户在 face 卡片的小齿轮（设置）窗口里填写私钥，不需要登录外挂主机。
+
+1. 找到能登录这台机器人运控板的私钥文件，也就是公钥已经登记在运控板维护账号上的那一把。
+2. 用文本编辑器打开这个文件，复制全部内容。
+3. 粘贴到设置窗口的“登录运控板的私钥”一栏，保存。粘贴时丢了换行没有关系，驱动会把它整理成规范的密钥文件。
+
+保存后，平台把填写的内容交给卡片。驱动先用 ssh 检查它是不是一把可用的私钥：它不是私钥、内容损坏或设有口令时，返回 `face_board_key_rejected:` 加原因（`board_key_not_a_private_key` 或 `board_key_unusable`），并且不保存。可用的私钥保存在驱动的数据目录里，替换之前的那把。随后驱动在后台登录运控板并安装传送服务，结果用 `info` 查看：`helper` 为 `ready` 表示成功，原因为 `driver_key_not_authorized` 表示运控板不认识这把密钥。这一栏以掩码显示，打包分享方案时会自动留空，收到方案的人需要填写自己机器人的密钥。平台在每次启动卡片时会把保存的内容再发送一次，内容没有变化时驱动不会重新安装传送服务。要换一把密钥，在设置窗口里重新填写并保存。
+
+**方式二：由部署提供。** 机器人接入平台时由平台准备好密钥，用户不需要做任何事。每台 Y1 一次，在 Jetson 上执行：
 
 ```bash
-sudo bash install.sh        # 安装并启动服务，口令生成在 ~3rbadm/face-helper/token
-# 把口令文件复制到外挂主机的 /opt/phanthy-motus/data/cruzr_y1/face-helper.token，权限 0600
-sudo bash uninstall.sh      # 需要时卸载，不会删除表情屏上的文件
+# 一把驱动专用的密钥，不设口令：驱动无人值守地使用它
+ssh-keygen -t ed25519 -N "" -C cruzr-y1-driver -f ./driver/ssh_key
+# 把公钥登记到运控板的维护账号
+ssh-copy-id -i ./driver/ssh_key.pub 3rbadm@192.168.1.112
+# 记下运控板的身份，驱动登录时只认这一台。也可以改用操作员已经信任的记录：
+#   ssh-keygen -F 192.168.1.112 -f ~/.ssh/known_hosts > ./driver/known_hosts
+ssh-keyscan -H 192.168.1.112 > ./driver/known_hosts
+# 放到部署挂载的位置。默认路径需要管理员权限；也可以用环境变量 CRUZR_Y1_DRIVER_CREDENTIALS 指向另一个目录
+sudo mkdir -p /opt/phanthy-motus/data/cruzr_y1/driver
+sudo cp ./driver/ssh_key ./driver/known_hosts /opt/phanthy-motus/data/cruzr_y1/driver/
+sudo chmod 600 /opt/phanthy-motus/data/cruzr_y1/driver/ssh_key
 ```
+
+驱动容器以 root 运行，可以读取这样放置的密钥；若容器改用其他用户运行，密钥需属于该用户。
+
+传送服务仍然可以用 `face_helper/install.sh` 手工安装成系统服务（`sudo bash install.sh`，需要管理员权限），再把口令文件复制到外挂主机；有了上面的做法之后，这一步不是必需的。卸载手工安装的服务用 `sudo bash uninstall.sh`，不会删除表情屏上的文件。
 
 注意事项：
 
 - 自定义表情占用表情屏素材分区的空间，该分区剩余约 10 MB。运控板系统升级不会影响它，但表情屏自身的升级会重写素材分区，自定义文件需要重新添加；添加前应备份 `/oem`。
 - 实机状态（2026-12-22，container 模式）：显示内置表情、上传自定义表情、上传后立即显示、删除自定义表情都已在真机上通过画布验证，传送服务拒绝覆盖或删除内置表情；尚未验证的是 rosa 模式下的可用性、重启后自定义文件是否保留、急停时原厂的自动切换。
+- 传送服务由驱动自动安装（2026-12-24 的改动）：各步骤的判断和运控板上的启动、停止过程有单元测试覆盖，在卡片设置里填写密钥的做法同样只有单元测试覆盖。在真机上由驱动启动传送服务、并由卡片上传和删除，尚未验证。
 
 ### controlled_spatial — 与天轶对齐共有参数
 

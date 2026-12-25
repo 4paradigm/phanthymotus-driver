@@ -11,6 +11,7 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
+from face_helper_setup import ensure_helper as setup_helper, HelperSetupError, key_source, store_key
 from common import file_intake
 from common.vendor_runtime import tool, action_schema
 
@@ -41,6 +42,13 @@ HELPER_URL = os.environ.get('CRUZR_Y1_FACE_HELPER_URL', 'http://192.168.1.112:18
 # Below the 60 s an actuator tool call may take, so a slow transfer is reported
 # as a failure instead of completing after Agent Core has given up on the call.
 HELPER_TIMEOUT = 30
+# The helper's program, as it ships with the driver, to be put on the motion board.
+HELPER_PROGRAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'face_helper', 'face_file_helper.py')
+# The token brought back from the motion board once the helper was set up from
+# the driver, with one set-up at a time. A token file on this host is used
+# instead, and then none of this is touched.
+_setting_up = threading.Lock()
+_token_from_driver = None
 
 
 def inspect_mp4(data):
@@ -117,30 +125,80 @@ def inside_upload_dir(path):
         return False
 
 
-def helper(method, name, body=None):
-    if not os.path.isfile(TOKEN_FILE):
-        raise RuntimeError('face_helper_token_missing')
-    try:
-        with open(TOKEN_FILE) as handle:
-            token = handle.read().strip()
-    except OSError:
-        raise RuntimeError('face_helper_token_unreadable') from None
-    if not re.fullmatch(r'[0-9a-f]{64}', token):
-        raise RuntimeError('face_helper_token_invalid')
-    request = urllib.request.Request(HELPER_URL + '/face/files' + ('/' + name if name else ''), data=body,
-                                      method=method, headers={'Authorization': 'Bearer ' + token,
-                                                              'Content-Type': 'application/octet-stream'})
-    try:
-        with urllib.request.urlopen(request, timeout=HELPER_TIMEOUT) as response:
-            raw = response.read(64 * 1024)
-    except urllib.error.HTTPError as exc:
+def driver_token():
+    """The token brought back from the motion board, or None when the helper was not set up from the driver.
+
+    It is read without waiting for a set-up that is still going on: start and
+    info report the helper as they find it, whatever the motion board is doing.
+    """
+    return _token_from_driver
+
+
+def from_driver_token():
+    """The helper's token, setting the helper up from the driver once; it is kept from then on."""
+    with _setting_up:
+        global _token_from_driver
+        if _token_from_driver is None:
+            _token_from_driver = setup_helper(HELPER_PROGRAM)
+        return _token_from_driver
+
+
+def helper_token():
+    """The helper's token, with the helper set up from the driver when no token was put here by hand.
+
+    A token file on this host is used as it is. Without one, the helper is
+    put on the motion board by the driver, and the token it keeps there is
+    brought back and held in memory.
+    """
+    if os.path.isfile(TOKEN_FILE):
         try:
-            code = json.loads(exc.read(64 * 1024) or b'{}').get('error')
-        except (ValueError, AttributeError):
-            code = None
-        raise RuntimeError('face_helper_rejected:' + str(code or 'http_' + str(exc.code))) from None
-    except (urllib.error.URLError, OSError) as exc:
-        raise RuntimeError('face_helper_unreachable:' + type(exc).__name__) from None
+            with open(TOKEN_FILE) as handle:
+                token = handle.read().strip()
+        except OSError:
+            raise RuntimeError('face_helper_token_unreadable') from None
+        if not re.fullmatch(r'[0-9a-f]{64}', token):
+            raise RuntimeError('face_helper_token_invalid')
+        return token
+    try:
+        return from_driver_token()
+    except HelperSetupError as exc:
+        raise RuntimeError('face_helper_not_set_up:' + exc.reason) from None
+
+
+def helper_gone():
+    """Forget the token from the motion board, as the helper there is gone. True when there was one."""
+    global _token_from_driver
+    with _setting_up:
+        known = _token_from_driver is not None
+        _token_from_driver = None
+        return known
+
+
+def helper(method, name, body=None):
+    for attempt in (1, 2):
+        token = helper_token()
+        request = urllib.request.Request(HELPER_URL + '/face/files' + ('/' + name if name else ''), data=body,
+                                         method=method, headers={'Authorization': 'Bearer ' + token,
+                                                                 'Content-Type': 'application/octet-stream'})
+        try:
+            with urllib.request.urlopen(request, timeout=HELPER_TIMEOUT) as response:
+                raw = response.read(64 * 1024)
+        except urllib.error.HTTPError as exc:
+            try:
+                code = json.loads(exc.read(64 * 1024) or b'{}').get('error')
+            except (ValueError, AttributeError):
+                code = None
+            raise RuntimeError('face_helper_rejected:' + str(code or 'http_' + str(exc.code))) from None
+        except urllib.error.URLError as exc:
+            # Nothing listens on the helper's port: with a reboot of the
+            # motion board the helper is gone. It is set up again, once, and
+            # only when nothing was sent, so that a transfer is never repeated.
+            if attempt == 1 and isinstance(exc.reason, ConnectionRefusedError) and helper_gone():
+                continue
+            raise RuntimeError('face_helper_unreachable:' + type(exc).__name__) from None
+        except OSError as exc:
+            raise RuntimeError('face_helper_unreachable:' + type(exc).__name__) from None
+        break
     try:
         reply = json.loads(raw or b'{}')
     except ValueError:
@@ -159,6 +217,66 @@ class FacePlugin:
         if any(name in BUILTIN for name in custom) or len(set(custom)) != len(custom):
             raise ValueError('face_custom_names_invalid')
         self.configured = tuple(custom)
+        # What became of setting the helper up from the driver, for a host
+        # with no token file: 'setting_up', 'ready', 'not_set_up' before any
+        # try, or 'not_set_up:' with the reason after one that failed.
+        self._helper = 'not_set_up'
+        self._set_up_running = False
+
+    def _set_up_helper(self):
+        try:
+            from_driver_token()
+        except HelperSetupError as exc:
+            self._helper = 'not_set_up:' + exc.reason
+        else:
+            self._helper = 'ready'
+        finally:
+            self._set_up_running = False
+
+    def _see_to_helper(self, again):
+        """Set the helper up from the driver in the background: a motion board that
+        cannot be reached must not hold up the start of the card, or its info.
+
+        A set-up that failed is tried again when the card starts, never because
+        info was asked: info keeps telling why it failed.
+        """
+        if self._set_up_running or driver_token() is not None or os.path.isfile(TOKEN_FILE):
+            return
+        if not again and self._helper.startswith('not_set_up:'):
+            return
+        self._set_up_running = True
+        self._helper = 'setting_up'
+        thread = threading.Thread(target=self._set_up_helper, daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            self._set_up_running = False
+            raise
+        return thread
+
+    def _helper_state(self):
+        """How the helper stands, as far as this card knows."""
+        if driver_token() is not None or os.path.isfile(TOKEN_FILE):
+            return 'ready'
+        return self._helper
+
+    def _take_settings(self, args):
+        """Take what was saved in the card's settings. It is sent when it is saved, and again at every start."""
+        given = args.get('board_key')
+        if not isinstance(given, str) or not given.strip():
+            return {'state': 'idle', 'helper': self._helper_state()}
+        try:
+            changed = store_key(given)
+        except HelperSetupError as exc:
+            # The reason is a code; nothing of the key is repeated.
+            return {'state': 'error', 'error': 'face_board_key_rejected:' + exc.reason}
+        if changed:
+            # What was set up with the key there was before, if anything, is not kept.
+            helper_gone()
+            self._helper = 'not_set_up'
+        # Whether the board accepts the key is found out now, in the background.
+        self._see_to_helper(True)
+        return {'state': 'completed', 'helper': self._helper_state()}
 
     def registered(self):
         try:
@@ -204,12 +322,13 @@ class FacePlugin:
     def get_tool(self):
         schema = action_schema({
             'start': ([], '检查表情屏服务是否可用；不改变表情。'),
-            'info': ([], '读取表情屏报告的状态，以及可以显示的表情名称。'),
+            'info': ([], '读取表情屏报告的状态、传送服务是否就绪（helper 字段：ready 表示可以上传和删除），以及可以显示的表情名称。'),
             'list': ([], '列出全部表情的名称、含义和来源。上传或删除之后重新运行一次即可看到变化。'),
             'show': (['expression'], '输入一个表情名称，在头部表情屏上显示，直到被替换。名称用 list 查询。'),
             'upload': (['file', 'name'], '上传一个自定义表情动画，添加到表情屏并立即显示。文件必须是 H.264 编码的正方形 mp4，不超过 2 MB、10 秒。名称可以留空，留空时按文件名生成；名称只含小写字母、数字和下划线。'),
             'delete': (['target'], '输入一个已上传的自定义表情的名称并删除。原厂表情不能删除。'),
-            'stop': ([], '关闭卡片；不改变表情。')},
+            'stop': ([], '关闭卡片；不改变表情。'),
+            'config': (['board_key'], '保存在这张卡片的设置窗口里填写的内容。')},
             {'expression': {'type': 'string', 'pattern': '^[a-z0-9_]{1,32}$',
                             'description': '要显示的表情名称。原厂表情：' + ', '.join(SHOWABLE)
                             + '。其他名称用 list 查询。'},
@@ -217,10 +336,18 @@ class FacePlugin:
                         'description': '要删除的自定义表情名称，只能是本卡上传的表情。名称用 list 查询。'},
              'file': {'type': 'string', 'format': 'file', 'accept': '.mp4', 'uploadTo': 'mcp',
                       'description': '要上传的动画文件，mp4 格式。'},
-             'name': {'type': 'string', 'pattern': '^[a-z0-9_]{0,32}$',
-                      'description': '上传后的表情名称，只含小写字母、数字和下划线，不能与已有表情重名。留空时按文件名生成。'}})
+              'name': {'type': 'string', 'pattern': '^[a-z0-9_]{0,32}$',
+                       'description': '上传后的表情名称，只含小写字母、数字和下划线，不能与已有表情重名。留空时按文件名生成。'},
+              'board_key': {'type': 'string', 'format': 'password',
+                            'description': '登录运控板的私钥，在卡片的设置窗口里填写。'}})
         schema.update({'x-resource': 'face', 'x-is-dangerous': False})
-        return tool('face', 'actuator', 'Y1 头部表情屏：按名称显示或删除表情，上传自定义表情动画，用 list 查询名称。急停或故障期间不更换表情。', schema)
+        definition = tool('face', 'actuator', 'Y1 头部表情屏：按名称显示或删除表情，上传自定义表情动画，用 list 查询名称。急停或故障期间不更换表情。', schema)
+        # The card's settings, under its gear button. The private key is a
+        # secret: the field is masked, and never packed into a shared solution.
+        definition['configSchema'] = {'type': 'object', 'properties': {
+            'board_key': {'type': 'string', 'format': 'password', 'scope': 'instance',
+                          'description': '登录运控板的私钥。打开私钥文件，复制全部内容粘贴到这里，保存后卡片用它登录运控板、安装传送服务。'}}}
+        return definition
 
     def start(self):
         return self.dispatch('start', {})
@@ -258,6 +385,7 @@ class FacePlugin:
         if action == 'list':
             return {'state': 'idle', 'expressions': self.catalog()}
         if action in ('start', 'info'):
+            self._see_to_helper(action == 'start')
             try:
                 status = self.worker.call('face.status')
                 if not isinstance(status, dict):
@@ -266,9 +394,12 @@ class FacePlugin:
             except Exception as exc:
                 return {'state': 'error', 'error': str(exc)}
             if action == 'start':
-                return {'state': 'ready', 'expressing': expressing}
-            return {'state': 'idle', 'expressing': expressing, 'expressions': self.catalog()}
+                return {'state': 'ready', 'expressing': expressing, 'helper': self._helper_state()}
+            return {'state': 'idle', 'expressing': expressing, 'helper': self._helper_state(),
+                    'helper_key': key_source(), 'expressions': self.catalog()}
         try:
+            if action == 'config':
+                return self._take_settings(args)
             if action == 'show':
                 expression = args.get('expression')
                 if isinstance(expression, str) and expression in NOT_SHOWABLE:

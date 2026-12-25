@@ -5,6 +5,10 @@ ubtrobot-cruzr-y1:
   volumes:
     - /opt/phanthy-motus/data:/opt/phanthy-motus/data
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    # What the face card needs to put its file helper on the motion board: the
+    # driver's own key for the board (ssh_key) and the board's identity record
+    # (known_hosts). Put on the host once per robot; never part of the image.
+    - ${CRUZR_Y1_DRIVER_CREDENTIALS:-/opt/phanthy-motus/data/cruzr_y1/driver}:/run/cruzr-driver:ro
   environment:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp

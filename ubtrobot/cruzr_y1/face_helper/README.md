@@ -47,9 +47,23 @@ less with each call made. A whole request is capped at 25 s, below the
 driver's 30 s wait; a screen that hangs is answered as `screen_timeout`
 (504) or a 502 error instead of the connection being dropped.
 
-Install (once, on the motion board): `sudo bash install.sh`, then copy
-`~3rbadm/face-helper/token` to the external host as
-`/opt/phanthy-motus/data/cruzr_y1/face-helper.token` with mode 0600.
+The driver puts the helper on the board itself. When the face card starts,
+the driver logs in on the motion board with a key of its own, writes this
+program to `~/driver-face-helper/face_file_helper.py` under the maintenance
+account, starts it as a plain background process of that account, and reads
+the token from `~/face-helper/token`. `face_file_agent.py`, next to this
+program in the driver, is what the driver runs on the board to do so. The
+driver's deployment provides that key and the board's identity record once per
+robot; the driver's README says how, in its section on the face card. For a
+board with more than one adb device, the driver passes the head screen's serial
+from its own setting `CRUZR_Y1_FACE_HELPER_SCREEN`.
 
-Uninstall: `sudo bash uninstall.sh`. Files already on the screen are left in
-place.
+Install by hand instead (once, on the motion board): `sudo bash install.sh`,
+then copy `~3rbadm/face-helper/token` to the external host as
+`/opt/phanthy-motus/data/cruzr_y1/face-helper.token` with mode 0600. The
+driver then uses that service and that token as they are.
+
+Uninstall the by-hand service: `sudo bash uninstall.sh`. Files already on the
+screen are left in place. Either way, the helper keeps one token and one record
+of what it installed per account, so a file uploaded under one can be deleted
+under the other.
