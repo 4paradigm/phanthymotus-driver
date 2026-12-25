@@ -283,6 +283,23 @@ class CardTest(unittest.TestCase):
         node.create_subscription.assert_not_called()
         node.destroy_node.assert_called_once()
 
+    def test_rejects_camera_derived_topic_before_creating_string_subscription(self):
+        ros = Mock()
+        card = LocoServoCard(ros, Mock())
+        fake_modules = {name: Mock() for name in ("rclpy.clock", "rclpy.qos", "std_msgs.msg")}
+        node = ros.rclpy.create_node.return_value
+        # VOP publishes String on this path, so a ROS type check alone would
+        # not catch the accidental perception-to-servo binding.
+        node.get_topic_names_and_types.return_value = [
+            ("/primebot_q1/camera_rgb/objects", ["std_msgs/msg/String"]),
+        ]
+        with patch.dict(sys.modules, fake_modules):
+            result = card.dispatch("start", {"input_topic": "/primebot_q1/camera_rgb/objects"})
+        self.assertEqual(result["state"], "error")
+        self.assertIn("camera-derived topic", result["message"])
+        node.create_subscription.assert_not_called()
+        node.destroy_node.assert_called_once()
+
     def test_rejects_existing_non_string_ros_topic(self):
         ros = Mock()
         card = LocoServoCard(ros, Mock())

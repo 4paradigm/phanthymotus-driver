@@ -129,6 +129,18 @@ class VelocityStream:
 class LocoServoCard:
     PREFIX = "loco_servo"
 
+    @staticmethod
+    def _is_camera_topic(topic):
+        """Return whether *topic* belongs to the Q1 camera stream family.
+
+        The camera publishes ``CompressedImage`` on ``.../camera_rgb`` while
+        VOP and depth cards publish derived streams below that path.  The
+        derived streams are not all the same ROS type, so checking only the
+        graph type is not sufficient to prevent a bad canvas binding from
+        feeding perception data into the velocity servo.
+        """
+        return "camera_rgb" in topic.rstrip("/").split("/")
+
     def __init__(self, ros, link):
         self.ros = ros
         self.link = link
@@ -192,8 +204,8 @@ class LocoServoCard:
             # the camera publisher appear to stop even though its capture
             # thread is still alive. Reject the binding before creating the
             # subscription and keep the camera topic isolated from control.
-            if topic.rstrip("/").endswith("/camera_rgb"):
-                raise ValueError("loco_servo input_topic must be a control/velocity topic, not camera_rgb")
+            if self._is_camera_topic(topic):
+                raise ValueError("loco_servo input_topic must be a control/velocity topic, not camera_rgb or a camera-derived topic")
             try:
                 topic_types = dict(node.get_topic_names_and_types())
             except (AttributeError, TypeError, RuntimeError):
