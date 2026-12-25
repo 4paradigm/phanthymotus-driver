@@ -608,6 +608,9 @@ class LocoServoPlugin:
                            on_watchdog=self._hold, on_abort=self._hold)
         # Register before starting, so a concurrent stop can find and cancel it.
         with self._lock:
+            conflict = self._chassis_conflict()
+            if conflict:
+                return {"state": "error", "message": conflict}
             if self._running:
                 return {"state": "error",
                         "message": f"已经在运行（{self._input_topic}）"}
@@ -709,6 +712,10 @@ class LocoServoPlugin:
         # be started again.  ``stopped`` is not a lifecycle state understood by
         # the canvas/framework and leaves the card looking non-restartable.
         return {"state": "idle"}
+
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._running and not self._paused
 
     def _info(self):
         with self._lock:

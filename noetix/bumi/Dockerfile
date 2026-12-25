@@ -5,7 +5,7 @@ COPY audio_msgs/ /bumi_ros_ws/src/audio_msgs/
 RUN /bin/bash -c 'source /opt/ros/humble/setup.bash && cd /bumi_ros_ws && colcon build --packages-select audio_msgs --cmake-args -DCMAKE_BUILD_TYPE=Release && source install/setup.bash && python3 -c "from audio_msgs.msg import AudioChunk, SoundDirection"'
 
 
-FROM ${ROS_BASE_IMAGE}
+FROM ${ROS_BASE_IMAGE} AS bumi_sdk
 ARG PYPI_MIRROR
 ARG UBUNTU_MIRROR=https://ports.ubuntu.com/ubuntu-ports
 # The shared ROS base image ships /opt/ros/humble but no ROS 2 apt source, so
@@ -134,6 +134,15 @@ RUN cd /work/noetix_sdk_bumi && \
 RUN ls /work/noetix_sdk_bumi/build/highcontrol_py*.so && \
     ls /work/noetix_sdk_bumi/build/mediacontrol_py*.so
 
+# HighController's joint cache lacks the DDS writer identity and source
+# timestamp needed to reject mixed or repeated samples. Build the short-lived
+# read-only subscriber with the existing SDK toolchain. Its sources and
+# generated types stay in this stage. No extra compiler or DDS installation.
+FROM bumi_sdk AS waist_reader_builder
+COPY waist_status.cpp waist_status_build.py /work/
+RUN python3 waist_status_build.py /work/noetix_sdk_bumi /work/waist_status && test -x /work/waist_status
+
+FROM bumi_sdk
 # ROS2 domain isolation
 ENV ROS_DOMAIN_ID=42
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp
@@ -142,6 +151,10 @@ COPY resource/ /work/resource/
 COPY common/ /work/common/
 COPY main.py   /work/main.py
 COPY device.py bumi_av_recording.py /work/
+COPY waist_control.py /work/
+COPY waist_playback.py /work/
+COPY waist_check.py /work/
+COPY --from=waist_reader_builder /work/waist_status /work/waist_status
 # Navi support modules are independent from device.py for ROS-free tests.
 COPY loco_servo.py /work/loco_servo.py
 COPY imu_distance_control.py /work/imu_distance_control.py

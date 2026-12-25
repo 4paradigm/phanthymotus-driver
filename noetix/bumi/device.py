@@ -413,6 +413,7 @@ class LocoPlugin:
         self._rotate_stop_event = threading.Event()
         self._rotate_state: dict = {"state": "idle", "last_result": None}
         self._body_action: str | None = None
+        self._waist_slots = frozenset()
         # ACP async completion for rotate: worker thread + the single active
         # action whose terminal callback fires exactly once.
         self._rotate_worker: threading.Thread | None = None
@@ -469,6 +470,43 @@ class LocoPlugin:
         SDK has no way to tell us that happened.
         """
         self._publish_cmd(x, y, z, _get_default_cmd(), 0)
+
+    def bind_waist_slots(self, slots):
+        with self._rotate_lock:
+            if slots and self._body_action == "action_recording.finish_and_save_recording":
+                raise ValueError("正在保存示教，完成并核对后再绑定")
+            self._waist_slots = frozenset(slots)
+
+    def reserve_waist(self):
+        """Reserve the same chassis slot as loco and action_recording, without preemption."""
+        with self._rotate_lock:
+            if self.is_moving():
+                raise ValueError("底盘、示教或身体动作正在执行")
+            with self._lock:
+                self._body_action = "waist_control"
+        try:
+            if self._servo is not None and self._servo.is_active():
+                raise ValueError("请先停止底盘速度流")
+        except Exception:
+            self.release_waist()
+            raise
+
+    def release_waist(self):
+        with self._rotate_lock:
+            if self._body_action == "waist_control":
+                self._body_action = None
+
+    def waist_event(self, event, index, guard):
+        """One high-level teaching edge. Never prepare, enable or send a yaw velocity."""
+        if event not in ("PLAYTEACH", "WALK"):
+            raise ValueError("不支持该腰部动作")
+        cmd, neutral = _get_control_cmd(event), _get_default_cmd()
+        with self._lock:
+            if self._body_action != "waist_control":
+                raise ValueError("本卡没有底盘控制权")
+            self._publish_locked(0, 0, 0, cmd, index, guard=guard)
+            time.sleep(.01)
+            self._publish_locked(0, 0, 0, neutral, 0)
 
     def _preempt_servo(self, reason: str) -> bool:
         """An explicit action outranks a streaming policy.
@@ -801,16 +839,21 @@ class LocoPlugin:
                      *, cancel_event: threading.Event | None = None):
         """Send command with rate limiting (≥2ms between calls). action_cmd is ControlCmd enum."""
         with self._lock:
-            now = time.monotonic()
-            elapsed = now - self._last_cmd_time
-            if elapsed < 0.002:
-                time.sleep(0.002 - elapsed)
-            # Recheck after taking the brake's publish lock, including any
-            # rate-limit wait: a cancelled rotation must not restart motion.
-            if cancel_event is not None and cancel_event.is_set():
-                return
-            self._high_ctrl.publish_cmd(x, y, z, action_cmd, index)
-            self._last_cmd_time = time.monotonic()
+            self._publish_locked(x, y, z, action_cmd, index, cancel_event=cancel_event)
+
+    def _publish_locked(self, x, y, z, action_cmd, index, *, cancel_event=None, guard=None):
+        # Block stale velocity writers, never a final brake on pause/stop.
+        if self._body_action == "waist_control" and (x or y or z):
+            return
+        elapsed = time.monotonic() - self._last_cmd_time
+        if elapsed < .002:
+            time.sleep(.002 - elapsed)
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        if guard is not None:
+            guard()
+        self._high_ctrl.publish_cmd(x, y, z, action_cmd, index)
+        self._last_cmd_time = time.monotonic()
 
     def _do_move(self, args: dict) -> dict:
         # Reserve move startup until its worker exists, so rotate cannot
@@ -1483,6 +1526,9 @@ class LocoPlugin:
                         "error": "recording_id must be in the range 0 to 65535", "safety_requirements": safety}
 
         if action == "finish_and_save_recording":
+            if recording_id in self._waist_slots:
+                return {"state": "error", "command_sent": False,
+                        "error": "编号已绑定转腰卡，请先在转腰卡中解除绑定"}
             mode = int(self._high_ctrl.get_mode())
             if mode == 26:
                 return self._protection_error(action, [], mode, safety)
