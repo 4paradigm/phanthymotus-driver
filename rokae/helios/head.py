@@ -15,12 +15,12 @@ from common.logsafe import scrub
 from common.snapshot_archive import AdmittedAction, CompletionGate
 from common.vendor_runtime import action_schema, tool
 from .arm_teach import core_tls_context
-from .feedback import validate_url
+from .feedback import GROUPS, validate_url
 from .inex_session import (ESTOP, JOINT, LEASE_RELEASE_TIMEOUT_S, PLAN, RPC_REPLY_TIMEOUT_S,
                            SYSTEM, TOPICS, InexRpcError, InexSocketSession)
 
 
-FEEDBACK_AXES = {"waist": 4, "head": 2, "left_arm": 7, "right_arm": 7}
+FEEDBACK_AXES = {group: len(names) for group, names in GROUPS.items()}
 # Estimated software deadband for settled feedback, also the exclusive lower
 # bound for gesture amplitude. This is not a measured head accuracy rating.
 HEAD_TARGET_TOLERANCE_DEG = 0.5
