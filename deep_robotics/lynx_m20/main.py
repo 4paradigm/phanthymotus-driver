@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 from common.vendor_runtime import load_config, run_driver
-from device import build_plugins, resolve_model_variant
+from deep_robotics.lynx_m20.device import build_plugins, resolve_model_variant
 
 ROBOT_NETWORKS = (ipaddress.IPv4Network("10.21.31.0/24"),
                   ipaddress.IPv4Network("10.21.33.0/24"))

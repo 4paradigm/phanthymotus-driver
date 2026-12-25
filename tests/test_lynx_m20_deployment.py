@@ -27,8 +27,7 @@ def load(name, path):
 
 
 device = load("lynx_m20_foundation_device", DRIVER / "device.py")
-with patch.dict(sys.modules, {"device": device}):
-    entry = load("lynx_m20_foundation_entry", DRIVER / "main.py")
+entry = load("lynx_m20_foundation_entry", DRIVER / "main.py")
 bridge = load("lynx_m20_foundation_bridge", DRIVER / "domain_bridge.py")
 
 class DeploymentTests(unittest.TestCase):
@@ -47,8 +46,10 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual("local", svc["logging"]["driver"])
         dockerfile = (DRIVER / "Dockerfile").read_text()
         self.assertIn("domain_bridge.py", dockerfile)
-        self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("battery_plugin.py", dockerfile)
+        self.assertIn("m20_model.py", dockerfile)
+        self.assertNotIn("*.py", dockerfile)
+        self.assertIn("fastdds-robot.xml.in", dockerfile)
         self.assertIn("COPY deploy/ /deploy/", dockerfile)
         # Logging must remain safe even when started outside Compose.
         image_env = " ".join(line[4:] for line in dockerfile.splitlines() if line.startswith("ENV "))
@@ -138,7 +139,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
             with self.subTest(variant=variant):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
-                                          "domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
+                                          "deep_robotics.lynx_m20.domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
                 with patch.dict(sys.modules, modules), patch.dict(os.environ, {"M20_CORE_FASTDDS_PROFILE": "/test/dds.xml", "M20_MODEL_VARIANT": variant}, clear=True), patch.object(device, "BasicServerClient", return_value=native):
                     plugins = device.build_plugins(config, "lynx_m20", ros2)
