@@ -885,6 +885,11 @@ def build_plugins(config, namespace, ros2):
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        from deep_robotics.lynx_m20.ptz_preset import build as build_presets
+        presets = build_presets(nodes.is_pro, os.environ)
+        if presets is not None:
+            presets.attach(nodes.core, namespace)
+            plugins.append(presets)
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 
