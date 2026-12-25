@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from common.vendor_runtime import action_schema, jsonable, tool
+from vision_capture import VisionCapturePlugin
 
 
 SERVICE_TIMEOUT = 10.0
@@ -1567,6 +1568,7 @@ class EyeCameraPlugin:
         self._frame_ready = threading.Event()
         self._frame_condition = threading.Condition()
         self._latest_jpeg = None
+        self._latest_frame_monotonic = None
         self._frame_sequence = 0
         self._frames = 0
         self._last_error = ""
@@ -1647,7 +1649,8 @@ class EyeCameraPlugin:
                 raise RuntimeError(reader_error or self._last_error or
                                    f"no valid JPEG frames received from {self.source_topic} "
                                    "or an eye-identified U1 video stream")
-            self.running = True
+            with self._frame_condition:
+                self.running = True
             self._last_error = ""
         except Exception as exc:
             self._last_error = str(exc)[:256]
@@ -1682,8 +1685,17 @@ class EyeCameraPlugin:
                 self._last_error = str(exc)[:256]
             else:
                 self._video_open = False
-        self.running = False
+        with self._frame_condition:
+            self.running = False
+            self._latest_jpeg = None
+            self._latest_frame_monotonic = None
         return self._state()
+
+    def latest_frame(self) -> tuple[bool, tuple[float, bytes] | None]:
+        with self._frame_condition:
+            if not self.running or self._latest_frame_monotonic is None:
+                return self.running, None
+            return True, (self._latest_frame_monotonic, self._latest_jpeg)
 
     def _on_shared_frame(self, payload: bytes, metadata: dict, timestamp_ns: int):
         if not isinstance(metadata, dict):
@@ -1748,6 +1760,9 @@ class EyeCameraPlugin:
             self._metadata = dict(metadata)
             self._last_error = ""
             with self._frame_condition:
+                if self._frame_worker_stop.is_set():
+                    return
+                self._latest_frame_monotonic = time.monotonic()
                 self._latest_jpeg = jpeg
                 self._frame_sequence += 1
                 self._frames += 1
@@ -2122,5 +2137,6 @@ def build_plugins(config: dict, namespace: str, ros) -> list:
                ExpressionPlugin(audio, motion_catalog, catalog_available),
                HeadPlugin(audio, motion_catalog, catalog_available),
                SystemControlsPlugin(nodes),
-               camera_left, camera_right]
+               camera_left, camera_right,
+               VisionCapturePlugin({"camera_left": camera_left, "camera_right": camera_right})]
     return plugins

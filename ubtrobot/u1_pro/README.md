@@ -12,6 +12,7 @@
 - `expression`、`head`：通过 SDK `play_action` 播放声明的动作名称。动作提交后以 ACP 关联播放结果；`interrupt`/`stop` 会调用 SDK 中断服务。两张卡共享同一个动作执行队列。
 - `system_controls`：统一控制 `wakeup`、`wakeup_followup` 和 `visual_behavior` 三个固件行为开关。
 - `camera_left`、`camera_right`：打开 SDK video stream，并分别订阅 domain `2` 的 `/sensor/camera/left_eye/color/raw`、`/sensor/camera/right_eye/color/raw`，转换后输出 JPEG。SDK 共享内存视频流没有选择左右眼的参数；只有元数据明确标记了对应眼睛时，才会将环形缓冲帧作为该眼的备用输入，避免把一幅画面伪装成左右两路。
+- `vision_capture` 复用已启动的相机流，默认左眼 `camera_left`，可选右眼 `camera_right`。`capture_photo` 等待新帧并保存 JPEG，可用 `image_name` 指定不带扩展名的文件名。`record_video` 后台录制无声 H.264 MP4（10 fps，`duration_s` 为 1–300 秒，默认 5 秒）。收到 `queued` 后等待 ACP `completed`，按 `action_id` 核对 `info.last_recording`。同一时间只能录一段。`cancel` 取消录像，`stop` 停用拍摄卡，`start` 重新启用，均不改变相机开关。`list` 按时间倒序列出存档，`delete` 使用完整文件名 `name`。默认存档目录为 `/opt/phanthy-motus/data/vision_capture/u1_pro`，`U1_PRO_DATA_DIR` 可覆盖数据根目录，`PHANTHY_CHANNEL_OUTPUT_DIR` 可覆盖回传路径根目录。
 
 ## 启动与行为控制
 

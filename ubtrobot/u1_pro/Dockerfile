@@ -30,11 +30,17 @@ RUN test -s /usr/share/keyrings/ros2-archive-keyring.gpg || \
     python3-pip python3-pil pulseaudio-utils ros-humble-rmw-cyclonedds-cpp && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /tmp/u1-requirements.txt
 RUN pip3 install --no-cache-dir -i "${PYPI_MIRROR}" -r /tmp/u1-requirements.txt && rm /tmp/u1-requirements.txt
+COPY common/requirements.media.lock /tmp/u1-requirements.media.lock
+RUN set -eu; \
+    pip3 install --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
+        -i ${PYPI_MIRROR} -r /tmp/u1-requirements.media.lock; \
+    rm /tmp/u1-requirements.media.lock; \
+    python3 -c "import imageio_ffmpeg, subprocess; subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=size=16x16', '-frames:v', '1', '-c:v', 'libx264', '-f', 'null', '-'], check=True)"
 
 WORKDIR /work
 COPY --from=interface-builder /u1_ws/install /u1_ws/install
 COPY common/ /work/common/
-COPY main.py device.py config.yaml driver.yaml /work/
+COPY main.py device.py vision_capture.py config.yaml driver.yaml /work/
 COPY deploy/ /deploy/
 
 ENV ROS_DOMAIN_ID=42
