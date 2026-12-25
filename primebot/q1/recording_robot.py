@@ -95,7 +95,10 @@ def _check_name_available(rows, name):
 
 def _guard(info, common, posture):
     """The preset card's standing guard, plus an idle motion player."""
-    PresetController._standing_guard(info, posture, modes=RECORDING_MODES)
+    PresetController._standing_guard(
+        info, posture, modes=RECORDING_MODES,
+        mode_error='当前模式不支持上肢示教录制；请先通过 switch_replay_mode(replay_mode="walk_run", confirm=true) 切回 BIPED_WALK_RUN 等站立模式',
+    )
     # The legs can be stationary while an upper-body preset still plays.
     if common[1]["player"] != 0:
         raise ValueError("A factory motion is still playing. No command was sent.")
@@ -227,7 +230,7 @@ class _Vendor:
             return self.playback_info(deadline)
         if action in ("rename_saved", "rename", "delete"):
             return self._edit(action, target, deadline, channel)
-        if action not in ("record", "save", "play", "stop"):
+        if action not in ("record", "save", "abort_capture", "play", "stop"):
             raise ValueError("Unknown recording action.")
         baseline = None
         if action == "record":
@@ -244,12 +247,15 @@ class _Vendor:
         elif action == "save":
             # Keep the snapshot local to verification, out of the write handshake.
             baseline, target = target, None
-        name = "RecordMotion" if action in ("record", "save") else "PlayCustomMotion"
+        name = "RecordMotion" if action in ("record", "save", "abort_capture") else "PlayCustomMotion"
         req = self._request(name, deadline)
         req.token.source = SOURCE
         if name == "RecordMotion":
             req.record_area = req.RECORD_AREA_UPPER
-            req.operation_type = req.RECORD_OP_START if action == "record" else req.RECORD_OP_STOP
+            if action == "abort_capture":
+                req.operation_type = req.RECORD_OP_ABORT
+            else:
+                req.operation_type = req.RECORD_OP_START if action == "record" else req.RECORD_OP_STOP
         else:
             if action == "play":
                 if not any(m["resource_key"] == target for m in self.catalog(deadline)):
@@ -448,7 +454,7 @@ class RecordingRobot:
     def _call(self, action, target=None):
         # A stop or catalog read may wait through one GetTaskInfo poll and IPC
         # grace period. Count that wait against the original catalog deadline.
-        wait = PLAYBACK_QUERY_S + 0.4 if action in ("stop", "list") else 0
+        wait = PLAYBACK_QUERY_S + 0.4 if action in ("stop", "list", "abort_capture") else 0
         deadline = None
         if action == "list":
             budget = min(self.timeout, CATALOG_QUERY_S)
@@ -526,6 +532,10 @@ class RecordingRobot:
 
     def start_recording(self, name=""):
         return self._call("record", name)
+
+    def abort_capture(self):
+        # End only our temporary upper teaching session, without saving to the library.
+        return self._call("abort_capture", None)
 
     def finish_recording(self, baseline):
         return self._call("save", baseline)

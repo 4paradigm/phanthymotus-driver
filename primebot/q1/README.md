@@ -678,3 +678,233 @@ The Dockerfile reuses the same generated vendor message workspace for all cards 
 Building this branch does not update any running robot container.
 
 The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base image or ROS 2 package dependency for joints.
+
+### Variable-speed replay on `action_recording` and `motion_speed_control` (experimental)
+
+The standard Q1 bundle extends the existing `action_recording` teaching card
+with local variable-speed capture/replay actions and pairs it with
+`motion_speed_control` (no standalone `upper_replay` card).
+The Q1 driver uses the replay clock in `primebot/q1/replay_tempo.py` with the
+same eight presets as G1. The speed card declares its own `q1_replay_tempo` resource:
+it changes only the clock of the active newly captured local replay
+(`action_recording.play_replay`), does not acquire either arm or the waist, and
+cannot retime the firmware's PlayCustomMotion (`play_recording`), gestures,
+walking, or a live teleoperation stream. The `action_recording` card holds the
+`BODY` resource while a library session or local replay is active. No mode
+transition, file import or robot-side save is performed.
+
+1. `action_recording.capture_replay` requires `confirm=true` (and
+   `output_enabled=true`) because it locks `BODY`, starts Q1 factory upper-body
+   teaching via `RecordMotion(RECORD_AREA_UPPER, RECORD_OP_START=1)` from steady
+   standing (`BIPED_WALK_RUN` etc. — **not** `BIPED_CUSTOM_UPPER`; keeping the
+   legs steady while the arms can be guided freely), and
+   samples measured feedback locally for up to 30 s. Replay requires
+   `/upper_body_joint_states` (ROS 2 `sensor_msgs/msg/JointState`) with both
+   waist and all eight arm joints identified by name, equal name/position
+   lengths and advancing timestamps. On Shanghai Q1 028 this stream delivered
+   about 49 Hz. The dashboard joints card keeps its existing `Q1_JOINT_TOPIC`
+   source. Verify the upper stream on each robot before commissioning. There is
+   no HAL fallback.
+   **Required mode order:** `BIPED_WALK_RUN` (`walk_run`) →
+   `capture_replay(confirm=true)` → `finish_replay_capture` →
+   `switch_replay_mode(replay_mode="custom_upper", confirm=true)` →
+   `play_replay(confirm=true)`. `BIPED_CUSTOM_UPPER` is required only during
+   `play_replay`; switch back to `walk_run` before capturing again.
+   `action_recording.finish_replay_capture` validates and saves named clips
+   under `replay_storage_dir` (default `/opt/phanthy-motus/data/q1_replays`,
+   mounted in `deploy/service.yml`) so they survive restarts, and keeps an
+   unnamed clip in memory. Finishing, auto-finishing at 30 s, calling
+   `stop_replay` / `stop` / `stop_playback`, or shutting down the card exits
+   factory teaching via `RecordMotion(RECORD_AREA_UPPER, RECORD_OP_ABORT=3)`
+   without creating an `unnamed` entry in the firmware library. If teaching exit
+   cannot be confirmed (`code != 0` or `status != 1`), the card stays in
+   `unknown` state with `BODY` reserved until an operator verifies the robot on
+   site and calls `confirm_session_ended`. Use `list_replays` to view saved clip
+   names and `delete_replay` to remove one. This is measured feedback, not the
+   original command trajectory. Check `info.replay.output_enabled` before
+   recording. With output disabled, `capture_replay` refuses to send factory
+   teaching commands to the robot.
+2. Hardware output defaults off (`upper_replay_enabled: false`). Commission
+   the [Q1 custom upper interface](https://github.com/PrimebotTech/primebot-q1-sdk/blob/bd4899a5851ec0614db4daca36850bc8d792313e/docs/zh/接口说明.md)
+   and verify clock behaviour (local feedback age 0–200 ms, capture gaps at most 200 ms),
+   exclusive command ownership, mode, stop behavior and
+   the robot-specific motion envelope before enabling. An operator must keep
+   the robot in stable `BIPED_CUSTOM_UPPER` during `play_replay` (and switch
+   back to `BIPED_WALK_RUN` for `capture_replay`) with no other controller publishing.
+   The experimental bounds below are software limits, not safety ratings.
+   **Persistent output setting on the Orin.** The standard service mounts
+   `/opt/phanthy-motus/data/q1_settings` read-only at `/etc/phanthy-motus/q1`.
+   On driver startup, a regular file named `upper_replay_enabled` there
+   overrides the YAML flag. If absent, the YAML flag applies (default off).
+   Invalid or unreadable files disable output. Existing edits made only
+   inside an old container are not migrated. A host setting survives image
+   replacement on this Orin, so recheck commissioning before each upgrade.
+
+   After commissioning, with no motion active, set the flag on the host.
+   Use `false` instead of `true` to disable. Restart the driver to apply.
+
+   ```sh
+   sudo mkdir -p /opt/phanthy-motus/data/q1_settings
+   printf '%s\n' true | sudo tee /opt/phanthy-motus/data/q1_settings/upper_replay_enabled
+   sudo docker restart embodied-primebot-q1
+   ```
+
+   Verify `output_enabled` with `action_recording.status`. This flag does
+   not change the MC mode, start a replay or bypass per-play confirmation.
+   To switch between `BIPED_WALK_RUN` and `BIPED_CUSTOM_UPPER` directly from
+   the canvas without a terminal, use `action_recording.switch_replay_mode`
+   with `replay_mode="custom_upper"` or `"walk_run"` and `confirm=true`.
+   `confirm` and `confirm_delete` expose `enum: [false, true]` without a
+   default value so callers must explicitly confirm hazardous actions.
+3. `action_recording.play_replay` requires `confirm=true`, defaults to 1x and accepts
+   `speed_scale` from 0.5 to 2 and an optional `clip_name` to select a saved
+   clip (or omit `clip_name` to replay the latest clip). Captures persist all
+   ten upper-body joints (`version=2`). For 10-joint clips, playback defaults to
+   locking both waist joints (`waist_roll_joint`, `waist_yaw_joint`) at the
+   clip's frame-0 neutral standing pose (`frames[0][:2]`, recorded at `t=0` in
+   steady `BIPED_WALK_RUN`): the approach phase smoothly aligns the waist back
+   to `frames[0][:2]` at `0.40 rad/s`, and the trajectory phase drives only the
+   eight arm joints (waist velocity feedforward stays `0.0`), preventing gravity
+   sag from ratcheting across consecutive replays. Legacy v1 eight-joint JSON
+   clips have no waist columns and remain readable holding the live standing
+   waist pose measured at play start (`initial[:2]`, clamped to SDK limits).
+   Clips must last 1–30 s, stay within the SDK joint limits across all stored
+   joints, and pass feedback validation. At 30 s of sample time, capture
+   automatically validates the last in-range frame and the preceding trajectory,
+   and the card watcher exits factory teaching via `RECORD_OP_ABORT`. Named clips
+   are saved (check persisted), unnamed clips stay in memory. A late finish
+   returns the result and can supply a missing name. During capture, info reports
+   captured_s, remaining_s and captured_frames for this take only.
+   Clip `max_speed_scale` and per-segment playback caps are computed over the
+   eight driven arm joints at 1.5 rad/s (both waist joints are held at frame-0
+   neutral during trajectory playback and only align at up to 0.40 rad/s during
+   approach).
+   A fast interval can play below 0.5x without slowing the whole clip.
+   The driver emits recorded direction reversals before advancing further.
+   It checks the sum of the limited intervals at the slowest preset plus
+   alignment against 300 s before starting. Actual elapsed time is also
+   limited to 300 s, including feedback slowdown. An overrun returns
+   replay_duration_exceeded. The clip stays available.
+   Alignment to the first frame is limited to 0.40 rad/s. Speed requests
+   during alignment take effect on the trajectory. Recorded, loaded and
+   commanded positions must satisfy the nominal SDK joint limits; live sensor
+   feedback during playback allows a 0.05 rad dynamic overshoot/calibration
+   margin before aborting with `joint_limit:<joint>`.
+   Tracking error above 0.14 rad progressively slows the path clock to
+   25% at 0.175 rad. Before advancing, the driver compares feedback with
+   the last published target. Each `waist_yaw` and arm segment is clipped in
+   time at the first joint reaching its tracking window (`0.18 rad`). It preserves
+   the path and discards unused time. At 0.18 rad the driver freezes path time
+   and repeats the validated target. It resumes gradually after two distinct
+   feedback samples at or below 0.12 rad on every paced joint. Speed requests
+   during the hold affect subsequent playback only. A hold reaching 1000 ms
+   aborts with tracking_hold_timeout. Above 0.25 rad on `waist_yaw`/arm joints
+   or above 0.30 rad on gravity-loaded `waist_roll_joint`, the driver aborts
+   immediately (`waist_roll_joint` static standing sag does not trigger global
+   slowdown or hold).
+   Command timer ticks must stay within 100 ms.
+   Stop, feedback, mode, timing and total duration checks remain active.
+   These settings are experimental and require hardware validation.
+4. While playing, use `motion_speed_control` with
+   `{"action":"preset","preset":"0.5x"}` or
+   `{"action":"set_speed","speed_scale":1.5}`. Use `info` or the UI-visible
+   `status` alias to report requested, target and instantaneous clock rates,
+   bounds and position, not measured motor speeds. During playback
+   segment_max_speed_scale is the local limit, tracking_scale is the additional
+   feedback factor, and max_speed_scale is the user request ceiling. Stored
+   clips report the fastest uniform rate that fits every interval.
+   Speed queries return `state=ready`, `active`, `replay_state` and, while
+   active, the replay's `action_id`. A transport failure returns `state=error`
+   and a machine-readable `code`. Never infer a new speed from a timeout.
+5. Select `status` on `action_recording` in the canvas or read the
+   `replay` field of `action_recording.info`. On tracking_error check
+   tracking_joint, target_rad, measured_rad, feedback_age_ms, phase and
+   position_s. tracking_hold, hold_ms and hold_count describe catch-up.
+   For tracking_error and tracking_hold_timeout, tracking_history contains
+   up to 100 control ticks for the final worst joint, including the rejected
+   tick. Targets are computed values, not confirmation of publication. The speed card also returns
+   these details after a fault. No Decision Core connection is needed for
+   a direct card query.
+   Use `action_recording.stop_replay` (UI-visible), `stop`, or `stop_playback`
+   to stop an active local capture or replay. `commands_sent` only means the
+   last command was published. Stop, interruption, loss of valid feedback or
+   mode, excessive tracking error and timer stalls stop further publication.
+   This does not confirm physical standstill or switch modes. Use the hardware
+   stop procedure if necessary. Never rely on software stop for emergency braking.
+
+   Library recording/playback sessions (`start_recording`, `play_recording`,
+   including unconfirmed sessions) and local variable-speed replay
+   (`capture_replay`, `finish_replay_capture`, `play_replay`, including
+   unconfirmed stops/plays) are strictly mutually exclusive on the same card.
+
+   A successful lifecycle `stop` returns `idle` with the child state in
+   `replay_state`. An unconfirmed stop returns `unknown`. The completion
+   watcher retries only read-only polls. If no terminal result arrives within
+   302 s (`REPLAY_TIMEOUT_S - 13`, leaving margin past the 300 s preflight
+   budget) it requests stop before Core's 345 s card timeout. An unanswered play
+   request also prompts a stop, never a second play. If that stop cannot be
+   confirmed, capture and replay remain blocked until an explicit stop succeeds.
+   During playback, the preset posture `status` query returns `busy` instead
+   of waiting for vendor feedback. Cached info and interrupts remain available.
+
+   The command publisher uses the Q1 SDK interface's Best Effort, Volatile,
+   depth-10 QoS for the 100 Hz custom-joint topic. Feedback is ordered and
+   timed by its source stamps, while freshness and the feedback watchdog use
+   local receipt time so a clock offset between the Orin and robot cannot make
+   every sample look stale. Obviously future, corrupt and out-of-order source
+   samples cannot advance the source watermark. Read-only capture can skip
+   one isolated invalid or unordered sample. A second consecutive reject,
+   a stale local sample or a source gap over 200 ms still aborts capture.
+   Invalid poses and non-increasing source stamps abort active playback.
+
+The replay guards are provisional commissioning constraints. Captured, loaded
+and commanded positions across all ten upper-body joints must stay within the
+Q1 SDK joint table (`LIMITS`), while live sensor feedback during playback
+allows a `0.05 rad` overshoot/calibration margin. Joint-limit checks are not
+collision clearance. The trial arm velocity cap is 1.5 rad/s on the eight driven arm joints (below
+the SDK arm maximum of 22 rad/s). Both waist joints are held at frame-0 neutral
+during trajectory playback rather than driven as trajectory axes, moving only
+during initial approach at up to 0.40 rad/s.
+With the Q1 SDK default pure-position PD gains (`stiffness=20.0`,
+`damping=3.0`, `velocity=0`), steady damping lag at joint speed `v` is at
+least `(kd/kp) * v = 0.15 * v` rad before feedback delay or gravity sag.
+To reduce this lag without raising `kp`, the publisher now sends smoothed,
+clamped velocity feedforward (`VELOCITY_FEEDFORWARD_GAIN = 0.8`,
+first-order low-pass `alpha = 0.35`, clamped to `JOINT_VELOCITIES`, and
+immediately zeroed on hold, stop, abort and the final frame), which
+theoretically lowers steady damping lag from `0.15 * v` to roughly
+`0.03 * v` (hardware verification of MC `joint.velocity` response and
+corner smoothness is required).
+At the `1.5 rad/s` arm cap, pure-position lag would be `0.225 rad` — only
+`0.025 rad` below the `0.25 rad` hard abort — so fast segments without
+feedforward effect are naturally converged down to roughly `~1.0–1.2 rad/s`
+by the `0.14–0.175 rad` slow-down band; watch `tracking_rad` on fast
+shoulder/elbow swings during commissioning.
+Accordingly, slow-down spans `0.14–0.175 rad`, path-time hold engages at
+`0.18 rad` (clipped directly at `HOLD_ENTER` so a true stall still trips
+`tracking_hold_timeout` after `1000 ms`) and releases after two samples at
+or below `0.12 rad`. The `0.25 rad` hard tracking limit corresponds to at
+most `5.0 N·m` of static PD torque (`kp * err`), well below the `22.0 N·m`
+rated arm limit. On Shanghai Q1 028 (`kp=20`), unlocked-waist replay measured
+static gravity sag on `waist_roll_joint` up to `0.1587–0.1602 rad` (the basis
+for exempting `waist_roll_joint` from global slowdown/hold); with waist-locked
+replay (`f2a8dfd`), measured `waist_roll_error_rad` dropped to `0.0027 rad`.
+Because `waist_roll_joint` has SDK limits of `±0.2618 rad` (`±0.3118 rad` with
+the `0.05 rad` live feedback margin), `WAIST_ROLL_TRACKING_LIMIT = 0.30 rad`
+serves as an independent cross-zero tracking abort for non-zero locked or
+offset targets, while `check_limits` continues to enforce the nominal joint
+limit boundary. The `100 ms` tick watchdog and `200 ms` feedback freshness
+gate absorb occasional single-thread container jitter and dropped packets
+while still halting promptly on loss of control or feedback. Validate
+tracking, stop and mode loss under supervision before considering merge.
+
+For commissioning, record `action_recording.info.replay.diagnostics` separately after
+capture and after play. Each operation resets these counters. The five
+`feedback_gap_bins_ms` counts are local receipt intervals ≤10, (10,20],
+(20,40], (40,100] and >100 ms. Record `max_feedback_gap_ms`, `max_tick_ms`,
+`max_tracking_rad` and `rejected_capture_samples` alongside the device, image,
+action and observed physical outcome. These software observations alone do
+not verify the robot's stopping behaviour.
+
+Offline from primebot/q1/tests with tests/requirements.txt installed:
+`python -B -m unittest test_action_recording test_upper_replay test_replay_bridge test_integration test_vendor_link test_preset_postures`.

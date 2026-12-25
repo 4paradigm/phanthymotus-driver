@@ -6,9 +6,12 @@ from dataclasses import dataclass, replace
 from threading import Event, Lock, Thread
 from uuid import uuid4
 
+from replay_tempo import ReplayTempo
+from upper_replay import CAPTURE_SECONDS, valid_clip_name
 from common.snapshot_archive import acp_notify
 from common.vendor_runtime import action_schema, tool
-from preset_postures import BODY
+from playback_speed import UpperReplayAction
+from preset_postures import BODY, MODE_BY_NAME
 from recording_robot import DEFAULT_KEY, RecordingRobot
 
 
@@ -18,7 +21,12 @@ PLAYBACK_POLL = 0.3
 STOPPED_END = 2
 FAILED_END = 3
 NATURAL_END = 4  # Q1 task engine's MC playback-ended result
-SESSION_START_ACTIONS = ("start_recording", "play_recording")
+SESSION_START_ACTIONS = ("start_recording", "play_recording", "play_replay")
+CONFIRM_ACTIONS = (*SESSION_START_ACTIONS, "capture_replay", "switch_replay_mode")
+REPLAY_MODES = {"custom_upper": MODE_BY_NAME["BIPED_CUSTOM_UPPER"],
+                "walk_run": MODE_BY_NAME["BIPED_WALK_RUN"]}
+REPLAY_ACTIONS = ("capture_replay", "finish_replay_capture", "play_replay", "delete_replay")
+REPLAY_BUSY_STATES = ("capturing", "playing", "unknown")
 
 
 def _valid_key(key):
@@ -68,12 +76,17 @@ class ActionRecordingCard:
     PREFIX = "action_recording"
     _notify = staticmethod(acp_notify)
 
-    def __init__(self, domain, *, motion_link, robot=None):
+    def __init__(self, domain, *, motion_link, robot=None, replay=None):
         self.robot = RecordingRobot(domain) if robot is None else robot
         self._motion_link = motion_link
+        self._replay = replay
+        if self._replay is not None:
+            self._replay.set_notifier(lambda *args, **kwargs: self._notify(*args, **kwargs))
         self._lock = Lock()
         self._operation = Lock()
         self._shutdown = Event()
+        self._capture_poll = 0.2
+        self._capture_ended = None
         self._watching = None
         self._last_playback = None
         self._session = None
@@ -83,16 +96,31 @@ class ActionRecordingCard:
     def get_tool(self):
         actions = {
             "start": ([], "Enable this card."),
-            "stop": ([], "Request a playback stop. Finish and save an active recording separately."),
+            "stop": ([], "Request a playback stop (library or local replay). Finish and save an active recording separately."),
             "config": (["resource_key"], "Save a default recording name for playback."),
-            "info": ([], "Check the recording or playback status for this card."),
+            "info": ([], "Check the recording, library playback, or local variable-speed replay status."),
+            "status": ([], "Read local replay progress, tracking diagnostics and last error."),
             "list_recordings": ([], "List recordings on the Q1. Use resource_key as the recording name."),
             "start_recording": (["recording_name", "confirm"],
                                 "Record an upper-body motion. This reserves body control. Finish and save on this card."),
             "finish_and_save_recording": ([], "End this recording and ask the Q1 to save it."),
             "play_recording": (["resource_key", "confirm"],
                                "Play a recording by name. Body control stays reserved until the Q1 confirms the end."),
-            "stop_playback": ([], "Ask the Q1 to stop this driver's current playback. Wait for the end result."),
+            "stop_playback": ([], "Ask the Q1 to stop this driver's current playback or local variable-speed replay."),
+            "capture_replay": (["clip_name", "confirm"],
+                               "Start Q1 upper-body teaching from steady standing and sample arms locally for up to 30 s. "
+                               "Finish exits teaching via abort without saving a library entry."),
+            "finish_replay_capture": (["clip_name"],
+                                      "Validate and save the newly captured local clip for variable-speed replay."),
+            "list_replays": ([], "List saved local variable-speed replay clips."),
+            "play_replay": (["clip_name", "confirm", "speed_scale"],
+                            "Play a saved or newly captured local clip at 100 Hz with live motion_speed_control. Does not affect library recordings."),
+            "delete_replay": (["clip_name", "confirm_delete"],
+                              "Delete one saved local variable-speed replay clip by name."),
+            "stop_replay": ([], "Stop the local variable-speed capture or replay (does not act as hardware emergency stop)."),
+            "switch_replay_mode": (["replay_mode", "confirm"],
+                                   "Switch between BIPED_CUSTOM_UPPER (custom_upper) for variable-speed replay "
+                                   "and BIPED_WALK_RUN (walk_run) for normal standing/walking. Requires confirm=true."),
             "rename_recording": (["target_recording", "recording_name"], "Enter the current and new recording names."),
             "delete_recording": (["target_recording", "confirm_delete"],
                                  "Permanently delete one recording by name from the Q1."),
@@ -107,12 +135,23 @@ class ActionRecordingCard:
                                "description": "Use 1 to 32 letters, Chinese characters, digits or hyphens. "
                                               "You can leave this blank when starting a recording."},
             "confirm": {"type": "boolean", "title": "Confirm recording or playback",
+                        "enum": [False, True],
                         "description": "Confirm that the Q1 is standing steadily, its arms can move freely "
                                        "and you can reach the emergency stop."},
+            "replay_mode": {"type": "string", "title": "Target motion mode",
+                            "enum": ["custom_upper", "walk_run"], "default": "custom_upper",
+                            "description": "Choose custom_upper (BIPED_CUSTOM_UPPER) before play_replay, "
+                                           "or walk_run (BIPED_WALK_RUN) to return to normal standing/walking."},
+            "clip_name": {"type": "string", "title": "Replay clip name", "maxLength": 32,
+                          "description": "Optional name (1 to 32 letters, digits, underscores or hyphens) to save or play a local variable-speed clip. Leave blank to use the latest clip."},
+            "speed_scale": {"type": "number", "title": "Replay speed scale",
+                            "minimum": ReplayTempo.MIN_SCALE, "maximum": ReplayTempo.MAX_SCALE, "default": 1.0,
+                            "description": "Request 0.5x to 2.0x for play_replay. The joint speed cap can reduce actual playback below 0.5x."},
             "target_recording": {"type": "string", "title": "Current recording name",
                                  "description": "Enter the exact resource_key from list_recordings, e.g. Wave. "
                                                 "Omit the timestamp and .csv suffix."},
             "confirm_delete": {"type": "boolean", "title": "Confirm permanent deletion",
+                               "enum": [False, True],
                                "description": "Delete the named recording from the Q1. This cannot be undone."},
         })
         schema["x-is-dangerous"] = True
@@ -125,22 +164,31 @@ class ActionRecordingCard:
         # must not count as a successful project stop.
         schema["x-stop"] = {"failed_states": ["rejected", "unknown"],
                             "pending_flags": {"body_control_reserved": True}}
-        for action in SESSION_START_ACTIONS:
+        for action in (*SESSION_START_ACTIONS, "capture_replay"):
             schema["x-action-params"][action]["required"] = ["confirm"]
-        for action in ("delete_recording", "rename_recording"):
+        schema["x-action-params"]["switch_replay_mode"]["required"] = ["replay_mode", "confirm"]
+        for action in ("delete_recording", "rename_recording", "delete_replay"):
             schema["x-action-params"][action]["required"] = actions[action][0]
         schema["allOf"] = [
-            {"if": {"properties": {"action": {"enum": list(SESSION_START_ACTIONS)}}, "required": ["action"]},
+            {"if": {"properties": {"action": {"enum": list(CONFIRM_ACTIONS)}}, "required": ["action"]},
              "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}}},
+            {"if": {"properties": {"action": {"const": "switch_replay_mode"}}, "required": ["action"]},
+             "then": {"required": ["replay_mode", "confirm"],
+                      "properties": {"replay_mode": {"enum": ["custom_upper", "walk_run"]},
+                                     "confirm": {"const": True}}}},
             {"if": {"properties": {"action": {"const": "delete_recording"}}},
              "then": {"required": ["target_recording", "confirm_delete"],
                       "properties": {"confirm_delete": {"const": True}, "target_recording": {"minLength": 1}}}},
+            {"if": {"properties": {"action": {"const": "delete_replay"}}},
+             "then": {"required": ["clip_name", "confirm_delete"],
+                      "properties": {"confirm_delete": {"const": True}, "clip_name": {"minLength": 1}}}},
             {"if": {"properties": {"action": {"const": "rename_recording"}}},
              "then": {"required": ["target_recording", "recording_name"],
                       "properties": {"recording_name": {"minLength": 1}, "target_recording": {"minLength": 1}}}},
         ]
         definition = tool(self.PREFIX, "actuator",
-                          "Record and play back upper-body motions on the Q1. List, rename or delete recordings.", schema)
+                          "Record and play back upper-body motions on the Q1, including local variable-speed replay "
+                          "paired with motion_speed_control. List, rename or delete library recordings.", schema)
         definition["configSchema"] = {"type": "object", "properties": {"resource_key": {
             "type": "string", "title": "Default recording name", "scope": "shared",
             "description": "Enter a recording name for playback, e.g. Wave. Leave blank to clear the default.",
@@ -153,7 +201,166 @@ class ActionRecordingCard:
 
     def stop(self):
         self._shutdown.set()
+        with self._operation:
+            with self._lock:
+                session = self._session
+            if session and session.kind == "capture" and not session.uncertain:
+                self._signal_capture_exit(session)
+                self._exit_capture(session, self._stop_replay())
+        if self._replay is not None:
+            self._replay.stop()
         self.robot.close()
+
+    def _replay_info(self):
+        if self._replay is None:
+            return None
+        try:
+            info = self._replay.dispatch("info", {})
+        except Exception:
+            return {"state": "unknown", "error": "replay_link_unavailable", "execution_confirmed": False}
+        if not isinstance(info, dict):
+            return {"state": "unknown", "error": "replay_invalid_response", "execution_confirmed": False}
+        return info
+
+    def _replay_busy(self):
+        if self._replay is None:
+            return False
+        if self._replay.is_pending():
+            return True
+        info = self._replay_info()
+        return info.get("state") in REPLAY_BUSY_STATES
+
+    def _stop_replay(self):
+        if self._replay is None:
+            return {"state": "error", "error": "replay_unavailable", "accepted": False,
+                    "execution_confirmed": False}
+        try:
+            result = self._replay.stop()
+            return {**result, "scope": "replay"}
+        except Exception:
+            return {"state": "unknown", "error": "stop_unconfirmed", "scope": "replay",
+                    "execution_confirmed": False}
+
+    def _sample(self, op, args):
+        try:
+            reply = self._replay.dispatch(op, args)
+            if isinstance(reply, dict):
+                return reply
+        except Exception:
+            pass
+        return {"state": "unknown", "error": "capture_link_unavailable", "accepted": False}
+
+    def _start_capture(self, owner, args):
+        name = args.get("clip_name")
+        if name not in (None, "") and (not isinstance(name, str) or not valid_clip_name(name.strip())):
+            return {"error": "invalid_clip_name", "accepted": False}
+        if self._shutdown.is_set() or self._replay.is_pending():
+            return self._reject("The replay worker is stopping or busy.")
+        info = self._replay_info()
+        if info.get("output_enabled") is False:
+            return self._reject("Hardware upper-body replay output is disabled. "
+                                "Enable upper_replay_enabled before starting teaching capture.")
+        if info.get("state") not in ("idle", "ready", "stopped", "commands_sent", "error"):
+            return self._reject("Local capture or replay is active or unavailable.")
+        session = Session("capture", owner, action_id=f"q1_capture_{uuid4().hex}")
+        if not self._motion_link.reserve_teaching(session.action_id):
+            return self._reject("Body control is busy or unavailable.")
+        ended = Event()
+        with self._lock:
+            self._session = session
+            self._capture_ended = ended
+        try:
+            start = self.robot.start_recording()
+        except Exception as exc:
+            start = {"accepted": None, "message": str(exc)}
+        start.pop("_baseline", None)
+        if start.get("accepted") is False:
+            with self._lock:
+                self._clear_session_locked(session)
+            return {**start, "state": "rejected"}
+        if start.get("accepted") is not True or ("status" in start and start.get("status") not in (1, 200, 300, 400)):
+            return self._capture_unknown(session, start)
+        result = self._sample("capture", args)
+        if result.get("state") != "capturing":
+            return self._exit_capture(session, result)
+        try:
+            Thread(target=self._watch_capture, args=(session, ended), daemon=True, name="q1-capture").start()
+        except RuntimeError:
+            return self._exit_capture(session, {"state": "error", "error": "capture_monitor_unavailable"})
+        return {**result, "teaching": "vendor_upper"}
+
+    def _signal_capture_exit(self, session):
+        with self._lock:
+            if self._session is session and self._capture_ended is not None:
+                self._capture_ended.set()
+
+    def _watch_capture(self, session, ended):
+        # Sample time can stall. Bound the vendor session independently of ROS time.
+        deadline = time.monotonic() + CAPTURE_SECONDS + 1
+        while not self._shutdown.is_set() and not ended.wait(self._capture_poll):
+            with self._lock:
+                if self._session is not session:
+                    return
+            # A read-only poll must not reject a concurrent manual finish.
+            info = self._replay_info()
+            if self._shutdown.is_set() or ended.is_set():
+                return
+            if info.get("state") == "capturing" and time.monotonic() < deadline:
+                continue
+            # Never queue behind a foreground finish/stop/play operation; if one
+            # already holds _operation, re-check after it finishes.
+            if not self._operation.acquire(blocking=False):
+                continue
+            try:
+                with self._lock:
+                    if self._session is not session or ended.is_set():
+                        return
+                self._exit_capture(session, info)
+                return
+            finally:
+                self._operation.release()
+
+    def _cancel_capture(self, session, owner, *, allow_project_stop=False):
+        if session.uncertain or (owner and owner != session.owner and not (allow_project_stop and not session.owner)):
+            return self._reject("Verify teaching status on the original card.")
+        with self._operation:
+            with self._lock:
+                if self._session is not session or self._session.uncertain:
+                    return self._reject("Verify teaching status on the original card.")
+            self._signal_capture_exit(session)
+            return self._exit_capture(session, self._stop_replay())
+
+    def _capture_unknown(self, session, reply):
+        with self._lock:
+            if self._capture_ended is not None:
+                self._capture_ended.set()
+                self._capture_ended = None
+            self._session = replace(session, uncertain=True)
+        return {"state": "unknown", "accepted": None, "execution_confirmed": False,
+                "error": "upper_teaching_unconfirmed", "vendor": reply,
+                "message": "Check Q1 teaching on site. Only after it ends, use confirm_session_ended."}
+
+    def _exit_capture(self, session, result):
+        # Serialized with start/finish/interrupt. Never retry an ambiguous vendor write.
+        local_unknown = False
+        if result.get("state") not in ("ready", "idle", "stopped"):
+            stopped = result if result.get("scope") == "replay" else self._stop_replay()
+            local_unknown = stopped.get("state") != "idle"
+        try:
+            exit_reply = self.robot.abort_capture()
+        except Exception as exc:
+            exit_reply = {"accepted": None, "message": str(exc)}
+        if exit_reply.get("accepted") is not True or exit_reply.get("code") != 0 or exit_reply.get("status") != 1:
+            return {**self._capture_unknown(session, exit_reply), "local_capture": result}
+        if local_unknown:
+            return self._capture_unknown(session, exit_reply)
+        with self._lock:
+            self._clear_session_locked(session)
+        outcome = {**result, "teaching": "ended", "body_control_reserved": False}
+        if outcome.get("state") in (None, "unknown", "capturing"):
+            outcome["state"] = "error"
+            outcome.setdefault("execution_confirmed", False)
+        return outcome
 
     def _list(self):
         try:
@@ -188,6 +395,8 @@ class ActionRecordingCard:
             if self._session:
                 return self._reject("End the current recording or playback session before editing the library.")
             expected = self._recordings.get(target)
+        if self._replay_busy():
+            return self._reject("Local variable-speed capture or replay is active or unconfirmed. Call stop_replay first.")
         try:
             result = (self.robot.delete_recording(target, expected=expected) if action == "delete_recording"
                       else self.robot.rename_recording(target, name, expected=expected))
@@ -205,6 +414,10 @@ class ActionRecordingCard:
 
     def response_sent(self, action_id):
         """Deliver terminal results only after Core receives the original action ID."""
+        if isinstance(action_id, UpperReplayAction):
+            if self._replay is not None:
+                self._replay.response_sent(action_id)
+            return
         if isinstance(action_id, TeachingAction):
             with self._lock:
                 if action_id.watching:
@@ -247,6 +460,9 @@ class ActionRecordingCard:
     def _clear_session_locked(self, session):
         # Serialize the release with the session transition. Only its own token
         # can release the reservation on the shared motion link.
+        if session.kind == "capture" and self._capture_ended is not None:
+            self._capture_ended.set()
+            self._capture_ended = None
         self._motion_link.release_teaching(str(session.action_id))
         self._session = None
 
@@ -315,11 +531,16 @@ class ActionRecordingCard:
         with self._lock:
             session = self._session
         if not session:
+            if self._replay is not None:
+                if self._replay.is_pending() or self._replay_info().get("state") in REPLAY_BUSY_STATES:
+                    return self._stop_replay()
             if self._operation.locked():
                 return self._reject("A recording card operation is still in progress.")
             if action == "stop":
                 return {"state": "idle"}
             return self._reject("No playback is active on this driver.")
+        if session.kind == "capture":
+            return self._cancel_capture(session, owner, allow_project_stop=(action == "stop"))
         if session.kind == "recording":
             if session.uncertain:
                 return self._reject("Recording status is unknown. Verify on site before clearing the session.")
@@ -351,6 +572,8 @@ class ActionRecordingCard:
         if action == "confirm_session_ended":
             if session and session.owner != owner:
                 return self._reject("Confirm the end of the session on the card that started it.")
+            if session and session.kind == "capture" and not session.uncertain:
+                return self._reject("Capture is still active. Use finish_replay_capture or stop_replay.")
             if session and session.kind == "recording" and not session.uncertain:
                 return self._reject("Recording is still active. Use finish_and_save_recording to save it.")
             if session and (not session.uncertain or self._watching):
@@ -365,6 +588,9 @@ class ActionRecordingCard:
         starting = action in SESSION_START_ACTIONS
         kind = "recording" if action in ("start_recording", "finish_and_save_recording") else "playback"
         if starting:
+            if self._replay_busy():
+                return self._reject("Local variable-speed capture or replay is active or unconfirmed. "
+                                    "Call stop_replay first.")
             if session:
                 if session.uncertain and not self._watching:
                     return self._reject("The previous outcome is unknown. Verify on site that the operation has "
@@ -372,6 +598,8 @@ class ActionRecordingCard:
                 if session.kind == "playback":
                     return self._reject("The session will close when the Q1 confirms playback has ended. "
                                         "Use stop_playback to interrupt it.")
+                if session.kind == "capture":
+                    return self._reject("Capture is in progress. Use finish_replay_capture or stop_replay first.")
                 return self._reject("Recording is in progress. Finish and save it first.")
             if kind == "playback" and not key:
                 return self._reject("Enter a recording name in resource_key or set a default in the card settings.")
@@ -475,9 +703,9 @@ class ActionRecordingCard:
         return {**result, "state": state, "execution_confirmed": False}
 
     def dispatch(self, action, args):
-        if action in SESSION_START_ACTIONS and (not isinstance(args, dict) or args.get("confirm") is not True):
+        if action in CONFIRM_ACTIONS and (not isinstance(args, dict) or args.get("confirm") is not True):
             return {**self._reject("Check that the area is safe, then pass confirm=true as a boolean "
-                                   "to start recording or playback."),
+                                   "to start recording, playback or mode switching."),
                     "code": "CONFIRM_REQUIRED", "action": action, "execution_confirmed": False}
         if not isinstance(args, dict):
             return self._reject("Card arguments must be a JSON object.")
@@ -486,6 +714,12 @@ class ActionRecordingCard:
             return self._reject("Invalid card instance ID.")
         if action == "start":
             return {"state": "ready"}
+        if action == "stop_replay":
+            with self._lock:
+                session = self._session
+            if session and session.kind == "capture":
+                return self._cancel_capture(session, owner)
+            return self._stop_replay()
         if action in ("stop", "stop_playback"):
             return self._request_stop(action, owner)
         if action == "config":
@@ -498,30 +732,105 @@ class ActionRecordingCard:
                 else:
                     self._selected.pop(owner, None)
             return {"state": "ready", "adapter_ok": True}
+        if action == "status":
+            with self._lock:
+                if self._session and self._session.kind == "capture" and self._session.uncertain:
+                    return {"state": "unknown", "error": "upper_teaching_unconfirmed",
+                            "body_control_reserved": True, "execution_confirmed": False,
+                            "message": "Check Q1 teaching on site. Only after it ends, use confirm_session_ended."}
+            return self._replay_info() or {"state": "error", "error": "replay_unavailable"}
         if action in ("info", self.PREFIX):
+            replay_info = self._replay_info()
+            replay_pending = self._replay.is_pending() if self._replay is not None else False
+            replay_unconfirmed = self._replay.is_unconfirmed() if self._replay is not None else False
             with self._lock:
                 session = self._session
                 running = self._watching
                 if session and session.kind == "recording" and not session.action_id.finished.is_set():
                     running = str(session.action_id)
-                state = "unknown" if session and session.uncertain else "ready"
+                replay_unknown = replay_unconfirmed or (replay_info is not None and replay_info.get("state") == "unknown")
+                replay_active = replay_unknown or replay_pending or (replay_info is not None and replay_info.get("state") in ("capturing", "playing"))
+                if session is None and replay_unknown:
+                    state = "unknown"
+                else:
+                    state = "unknown" if session and session.uncertain else "ready"
                 if session and session.stop_pending(self._watching):
                     state = "stopping"
-                info = {"state": state, "result_unknown": bool(session and session.uncertain),
-                        "body_control_reserved": session is not None}
-                if state == "unknown":
+                if running is None and replay_info and replay_info.get("action_id"):
+                    running = replay_info["action_id"]
+                info = {"state": state, "result_unknown": bool((session and session.uncertain) or replay_unknown),
+                        "body_control_reserved": session is not None or replay_active}
+                if state == "unknown" and session and session.uncertain:
                     info["message"] = ("Body control is still reserved. Verify on site that the operation has "
                                        "stopped, then use confirm_session_ended on the original card.")
+                elif state == "unknown" and replay_unknown:
+                    info["message"] = ("Local variable-speed replay status is unconfirmed. Verify on site "
+                                       "that the robot is stopped, then call stop_replay.")
                 elif state == "stopping" and session.uncertain:
                     info["message"] = ("Stop reply missing. Waiting for the Q1 to confirm playback has ended. "
                                        "Body control is still reserved.")
-                return {**info, "selected_resource_key": self._selected.get(owner, self._selected.get("")),
-                        "session": session.kind if session else None,
-                        "recording_name": session.recording_name if session else None,
-                        "session_resource_key": session.key if session and session.key else None,
-                        "stop_requested": bool(session and session.stop_requested),
-                        "running_action_id": running,
-                        "last_playback": self._last_playback}
+                payload = {**info, "selected_resource_key": self._selected.get(owner, self._selected.get("")),
+                           "session": session.kind if session else None,
+                           "recording_name": session.recording_name if session else None,
+                           "session_resource_key": session.key if session and session.key else None,
+                           "stop_requested": bool(session and session.stop_requested),
+                           "running_action_id": running,
+                           "last_playback": self._last_playback}
+                if replay_info is not None:
+                    payload["replay"] = replay_info
+                return payload
+        if action == "list_replays":
+            if self._replay is None:
+                return {"state": "error", "error": "replay_unavailable", "accepted": False,
+                        "execution_confirmed": False}
+            return self._replay.dispatch("list_clips", {})
+        if action in REPLAY_ACTIONS:
+            if self._replay is None:
+                return {"state": "error", "error": "replay_unavailable", "accepted": False,
+                        "execution_confirmed": False}
+            if action == "delete_replay" and args.get("confirm_delete") is not True:
+                return self._reject("Set confirm_delete=true to delete this local replay clip.")
+            if not self._operation.acquire(blocking=False):
+                return self._reject("The previous operation is still in progress.")
+            try:
+                with self._lock:
+                    session = self._session
+                if session and session.kind == "capture" and action == "finish_replay_capture":
+                    if session.owner != owner or session.uncertain:
+                        return self._reject("Check the teaching session on the original card.")
+                    raw_name = args.get("clip_name")
+                    if raw_name not in (None, "") and (not isinstance(raw_name, str) or not valid_clip_name(raw_name.strip())):
+                        return {"error": "invalid_clip_name", "accepted": False}
+                    self._signal_capture_exit(session)
+                    return self._exit_capture(session, self._sample("finish", args))
+                if session is not None:
+                    return self._reject("A library recording or playback session is active or unconfirmed. "
+                                        "End it before using variable-speed replay.")
+                if action == "capture_replay":
+                    return self._start_capture(owner, args)
+                mapped = {"finish_replay_capture": "finish",
+                          "play_replay": "play",
+                          "delete_replay": "delete_clip"}[action]
+                return self._replay.dispatch(mapped, args)
+            finally:
+                self._operation.release()
+        if action == "switch_replay_mode":
+            mode_key = args.get("replay_mode")
+            if not isinstance(mode_key, str) or mode_key not in REPLAY_MODES:
+                return self._reject("Select replay_mode as custom_upper or walk_run.")
+            if not self._operation.acquire(blocking=False):
+                return self._reject("The previous operation is still in progress.")
+            try:
+                with self._lock:
+                    if self._session is not None:
+                        return self._reject("A library recording or playback session is active or unconfirmed. "
+                                            "End it before switching motion modes.")
+                if self._replay_busy():
+                    return self._reject("Local variable-speed capture or replay is active or unconfirmed. "
+                                        "Call stop_replay before switching motion modes.")
+                return self._motion_link.request("replay_mode", REPLAY_MODES[mode_key], 18.0)
+            finally:
+                self._operation.release()
         if action not in ("list_recordings", "start_recording", "finish_and_save_recording", "play_recording",
                           "confirm_session_ended", "rename_recording", "delete_recording"):
             return None
