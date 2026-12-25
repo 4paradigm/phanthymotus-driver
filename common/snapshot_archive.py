@@ -16,7 +16,7 @@ Contract for every card built on this module:
 * The photo name parameter is ``image_name``; ``photo_name`` is accepted as a
   transition alias for cards that used that name.
 
-Media archive and recording: agibot/A3, lejurobot/kuavo5-w, and primebot/q1.
+Media archive and recording: agibot/A3, lejurobot/kuavo5-w, primebot/q1, and ubtrobot/u1_pro.
 Completion helpers are also used by qarmbot/armcafe and unixai/panther.
 """
 
@@ -79,7 +79,11 @@ class FrameSource(Protocol):
 # -- names and paths ------------------------------------------------------------
 
 def jpeg_dimensions(data):
-    """Read JPEG SOF dimensions without decoding pixels or requiring trailing EOI."""
+    """Read JPEG SOF dimensions without decoding pixels or requiring trailing EOI.
+
+    Shared by lejurobot/kuavo5-w and ubtrobot/u1_pro (agibot/A3 still keeps
+    driver-local variants in latest_frames.py and cameras.py for follow-up).
+    """
     if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < 4 or bytes(data[:2]) != b"\xff\xd8":
         return None
     i = 2

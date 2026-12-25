@@ -86,6 +86,8 @@ class CaptureTests(unittest.TestCase):
         self.output = Path(root.name) / 'vision_capture' / 'u1_pro'
         self.videos = self.output / 'videos'
         self.use(patch.dict(os.environ, U1_PRO_DATA_DIR=root.name, PHANTHY_CHANNEL_OUTPUT_DIR='/channel'))
+        if not hasattr(os, 'fchmod'):
+            self.use(patch.object(vision.os, 'fchmod', lambda *_: None, create=True))
         self.notify = self.use(patch.object(vision.archive, 'acp_notify'))
         self.left, self.right = Mock(), Mock()
         self.data = jpeg()
@@ -306,8 +308,13 @@ class CaptureTests(unittest.TestCase):
             self.assertFalse(list(self.videos.iterdir()))
         size, count = 8, 1
         self.assertEqual(self.finish(self.admit(), 'completed')['size'], 8)
-        # Trailing bytes after EOI must not falsely trip resolution-change checks.
-        self.data = jpeg() + b'\x00\x00'
+        # Trailing bytes after EOI are trimmed at _jpeg_from_frame so both
+        # capture_photo and record_video accept the same cached frame.
+        trimmed = device._jpeg_from_frame(jpeg() + b'\x00\x00', {})
+        self.assertTrue(trimmed.endswith(b'\xff\xd9'))
+        self.data = trimmed
+        photo = self.call('capture_photo', image_name='trimmed_eoi')
+        self.assertEqual(photo['state'], 'captured', photo)
         self.assertEqual(self.finish(self.admit(), 'completed')['size'], 8)
         # Falling behind real-time pacing aborts cleanly with RECORD_FAILED and no temp file.
         with patch.object(vision, 'MAX_GAP_S', -1.0):

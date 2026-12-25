@@ -327,7 +327,8 @@ class VideoSharedMemoryReader:
 def _jpeg_from_frame(payload: bytes, metadata: dict) -> bytes:
     """Convert one SDK raw frame to JPEG using only documented metadata."""
     if payload.startswith(b"\xff\xd8\xff"):
-        return payload
+        eoi = payload.rfind(b"\xff\xd9")
+        return payload[:eoi + 2] if eoi >= 2 else payload
     from PIL import Image
 
     width = int(metadata.get("width", 0))
@@ -1764,6 +1765,8 @@ class EyeCameraPlugin:
             with self._frame_condition:
                 if self._frame_worker_stop.is_set():
                     return
+                # Monotonic stamp of when the driver finished converting and
+                # caching the JPEG (vendor timestamp_ns is wall-clock).
                 self._latest_frame_monotonic = time.monotonic()
                 self._latest_jpeg = jpeg
                 self._frames += 1
