@@ -885,6 +885,10 @@ def build_plugins(config, namespace, ros2):
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        if nodes.is_pro and os.environ.get("M20_THERMAL_CONFIG") == "1":
+            from deep_robotics.lynx_m20.thermal_config import build_thermal
+
+            plugins.append(build_thermal(nodes, namespace, "/run/secrets/m20-thermal.json"))
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 
