@@ -49,11 +49,13 @@ DEVICES_CACHE_S = 5.0
 # the USB port it is on.
 _devices_seen = {'at': None, 'devices': None}
 DEVICES_LOCK = threading.Lock()
-# Why the screen could not be told out at the last asking, for the error of a
-# request that then could not reach it. A lock of its own, held only to note
-# or read that: DEVICES_LOCK is held while adb is asked, which takes longer.
-_problem_lock = threading.Lock()
-_problem = None
+# What the last telling out of the screen found: why it could not be told
+# out, for the error of a request that then could not reach it; and how it
+# was told out when it was, for the listing to tell. A lock of its own, held
+# only to note or read that: DEVICES_LOCK is held while adb is asked, which
+# takes longer.
+_notes_lock = threading.Lock()
+_notes = {'problem': None, 'screen': None}
 
 
 def connected_devices(timeout=ADB_TIMEOUT):
@@ -108,36 +110,42 @@ def screen_serial():
     if not devices:
         return _no_screen('screen_not_found:no_device_connected')
     several = False
-    for matching in ([serial for serial, port in devices if usb_type(port) == SCREEN_USB_TYPE],
-                     [serial for serial, port in devices if port == SCREEN_USB_PORT]):
+    for rule, matching in (('usb_type', [pair for pair in devices if usb_type(pair[1]) == SCREEN_USB_TYPE]),
+                           ('usb_port', [pair for pair in devices if pair[1] == SCREEN_USB_PORT])):
         if len(matching) == 1:
-            _note_problem(None)
-            return matching[0], None
+            _note(None, {'by': rule, 'usb_port': matching[0][1]})
+            return matching[0][0], None
         several = several or len(matching) > 1
     if len(devices) == 1 and not several:
         # Nothing told the screen out, and nothing else is connected that could be mistaken for it.
-        _note_problem(None)
+        _note(None, {'by': 'only_device', 'usb_port': devices[0][1]})
         return devices[0][0], None
     return _no_screen('screen_not_found:' + ('several_devices_look_like_the_screen' if several
                                               else 'none_of_the_devices_is_the_screen'))
 
 
-def _note_problem(reason):
-    global _problem
-    with _problem_lock:
-        _problem = reason
+def _note(problem, screen=None):
+    global _notes
+    with _notes_lock:
+        _notes = {'problem': problem, 'screen': screen}
 
 
 def _no_screen(reason):
-    _note_problem(reason)
+    _note(reason)
     return None, reason
 
 
 def screen_error(fallback):
     """The error to answer a request by: why the screen is not known, when that is what failed."""
-    with _problem_lock:
-        problem = _problem
+    with _notes_lock:
+        problem = _notes['problem']
     return problem or fallback
+
+
+def screen_found():
+    """How the screen was told out the last time: by which rule, and the USB port it is on; None when it was not."""
+    with _notes_lock:
+        return _notes['screen']
 
 
 def adb(*args, timeout=ADB_TIMEOUT):
@@ -259,7 +267,7 @@ class Handler(BaseHTTPRequestHandler):
         files = screen_files(timeout=REQUEST_BUDGET_S)
         if files is None:
             return self.reply(503, {'ok': False, 'error': screen_error('screen_unavailable')})
-        return self.reply(200, {'ok': True, 'files': files, 'installed': installed()})
+        return self.reply(200, {'ok': True, 'files': files, 'installed': installed(), 'screen': screen_found()})
 
     def do_PUT(self):
         name = self.path.removeprefix('/face/files/')

@@ -129,6 +129,8 @@ class HelperTests(HelperCase):
         self.assertEqual(200, status)
         self.assertEqual(sorted(self.helper.BUILTIN) + ['zz_demo'], payload['files'])
         self.assertEqual(['zz_demo'], payload['installed'])
+        # How the screen was told out is told too, as far as it is known.
+        self.assertIn('screen', payload)
 
     def test_requests_without_the_token_are_refused_before_anything_is_touched(self):
         for method, name in (('PUT', 'zz_demo'), ('DELETE', 'default'), ('GET', '')):
@@ -297,12 +299,15 @@ class HelperTests(HelperCase):
         board, seen = self.board_with_devices([self.SCREEN, self.PHONE])
         board.adb('shell', 'ls')
         self.assertEqual([['adb', 'devices', '-l'], ['adb', '-s', self.SCREEN[0], 'shell', 'ls']], seen)
+        # And the listing can tell which rule told the screen out.
+        self.assertEqual({'by': 'usb_type', 'usb_port': '1-4'}, board.screen_found())
 
     def test_when_no_device_is_of_the_screen_s_usb_type_the_usb_port_tells_it_out(self):
         # A screen of another batch: another USB type, on the port this model of robot has it on.
         board, seen = self.board_with_devices([('screen456', '1-4', '2207:000c'), self.PHONE])
         board.adb('shell', 'ls')
         self.assertEqual(['adb', '-s', 'screen456', 'shell', 'ls'], seen[1])
+        self.assertEqual('usb_port', board.screen_found()['by'])
 
     def test_when_more_than_one_device_is_of_the_screen_s_usb_type_the_usb_port_still_tells_it_out(self):
         board, seen = self.board_with_devices([self.SCREEN, ('screen789', '3-1', '2207:0011'), self.PHONE])
@@ -313,6 +318,7 @@ class HelperTests(HelperCase):
         board, seen = self.board_with_devices([('screen456', '3-1', '2207:000c')])
         board.adb('shell', 'ls')
         self.assertEqual(['adb', '-s', 'screen456', 'shell', 'ls'], seen[1])
+        self.assertEqual({'by': 'only_device', 'usb_port': '3-1'}, board.screen_found())
 
     def test_the_devices_are_asked_for_once_and_then_remembered_for_a_while(self):
         board, seen = self.board_with_devices([self.SCREEN, self.PHONE])
@@ -332,6 +338,7 @@ class HelperTests(HelperCase):
         self.assertEqual([['adb', 'devices', '-l']], seen)
         # And that is what a request is answered by, not a bare "unavailable".
         self.assertEqual('screen_not_found:no_device_connected', board.screen_error('screen_unavailable'))
+        self.assertIsNone(board.screen_found())
 
     def test_with_more_than_one_device_none_of_which_is_the_screen_none_is_chosen_and_the_reason_says_so(self):
         board, seen = self.board_with_devices([self.PHONE, ('PHONE2', '3-1', '18d1:4ee7')])

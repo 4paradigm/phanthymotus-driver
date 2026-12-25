@@ -21,7 +21,9 @@ What it does:
   `/oem/resource/<name>.mp4`, verify its SHA-256 on the screen, and record the
   name in `~/face-helper/installed.json`.
 - `DELETE /face/files/<name>`: remove a file that this service installed.
-- `GET /face/files`: list the files on the screen and the installed names.
+- `GET /face/files`: list the files on the screen, the installed names, and
+  how the screen was told out (`screen`: the rule that told it out, and the
+  USB port it is on).
   The driver relies on this during `delete`: when it asks for a name this
   service no longer has on record, it reads this listing and only forgets
   the name when the file is not on the screen either. The `files` key must

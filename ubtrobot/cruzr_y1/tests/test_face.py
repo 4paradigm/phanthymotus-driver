@@ -22,11 +22,18 @@ TOKEN = 'a1' * 32
 # What a user pastes into the settings; nothing of it may come back out of the card.
 PASTED_KEY = '-----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNz -----END OPENSSH PRIVATE KEY-----'
 UPLOAD_DIR = tempfile.mkdtemp()
-# What estop.latest returns on this robot: the arm sources never report, so
-# the aggregate flags are None while the system source can be read.
+# What estop.latest returns on this robot when all is well, as read on
+# 2026-12-25: the arms never report, so the aggregate flags are None while
+# four sources can be read. The system source tells of e-stops only: it has
+# no fault to tell.
 CLEAR = {'estop': None, 'fault': None, 'available': False, 'any_source_available': True,
-         'sources': {'system': {'available': True, 'estop': False, 'fault': False},
-                     'left_arm': {'available': False, 'estop': None, 'fault': None}}}
+         'sources': {'system': {'available': True, 'estop': False, 'fault': None},
+                     'chassis': {'available': True, 'estop': False, 'fault': False},
+                     'joint:joint-torso-lift': {'available': True, 'estop': False, 'fault': False},
+                     'left_arm': {'available': False, 'estop': None, 'fault': None,
+                                  'reason': 'no_verified_arm_safety_source'},
+                     'right_arm': {'available': False, 'estop': None, 'fault': None,
+                                   'reason': 'no_verified_arm_safety_source'}}}
 
 
 def source(**flags):
@@ -248,6 +255,39 @@ class FaceCardTests(FaceCase):
         self.assertEqual('error', card.dispatch('show', {'expression': 'default'})['state'])
         self.assertEqual(['estop.latest'], [method for method, _ in remote.calls])
         self.assertEqual('completed', self.card().dispatch('show', {'expression': 'default'})['state'])
+
+    def test_show_refuses_when_a_source_that_can_usually_be_read_cannot_be_read_now(self):
+        # The chassis stops answering while the system source still answers: whether the chassis is in e-stop or in
+        # fault is not known, so the screen is left alone. Only a source for which this robot has nothing to read,
+        # the arms, may be missing.
+        path = self.uploaded(mp4())
+        for number, name in enumerate(('system', 'chassis', 'joint:joint-torso-lift')):
+            with self.subTest(source=name):
+                stale = json.loads(json.dumps(CLEAR))
+                stale['sources'][name] = {'available': False, 'estop': None, 'fault': None,
+                                          'reason': 'feedback_unavailable_or_stale'}
+                card = self.card(safety=stale)
+                result = card.dispatch('show', {'expression': 'task_normal'})
+                self.assertEqual(('error', 'face_safety_status_unknown'), (result['state'], result['error']))
+                # An upload still puts the file on the screen; only the switching is left out.
+                result = card.dispatch('upload', {'file': path, 'name': 'zz_stale_%d' % number})
+                self.assertEqual(('completed', False, 'face_not_shown:face_safety_status_unknown'),
+                                 (result['state'], result['shown'], result['warning']))
+                self.assertEqual([], [method for method, _ in card.worker.calls if method == 'face.express'])
+
+    def test_a_source_that_can_be_read_but_does_not_say_whether_there_is_an_estop_leaves_it_unknown(self):
+        unknown = source()
+        unknown['sources']['system']['estop'] = None
+        result = FacePlugin({'registry_file': self.registry}, worker(unknown)).dispatch('show', {'expression': 'task_normal'})
+        self.assertEqual(('error', 'face_safety_status_unknown'), (result['state'], result['error']))
+
+    def test_the_screen_is_changed_while_every_source_this_robot_has_can_be_read_and_says_clear(self):
+        # The state of this robot when all is well: the system source has no fault to tell, and the arms have no
+        # source at all.
+        for action, arguments in (('show', {'expression': 'task_normal'}), ('upload', {'file': self.uploaded(mp4()),
+                                                                                     'name': 'zz_clear'})):
+            with self.subTest(action=action):
+                self.assertEqual('completed', self.card().dispatch(action, arguments)['state'])
 
     def test_upload_checks_the_file_then_sends_it_to_the_helper_and_registers_it(self):
         path = self.uploaded(mp4())
@@ -926,10 +966,6 @@ class UploadEndpointTests(unittest.TestCase):
         self.assertEqual(['MAX_UPLOAD_BYTES'], calls)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class SettingsOfTheCardTests(FaceCase):
     """What the user fills in under the card's gear button: the key for the motion board."""
 
@@ -1005,3 +1041,7 @@ class SettingsOfTheCardTests(FaceCase):
         for source in ('card_settings', 'deployment', 'none'):
             with self.subTest(source=source), patch.object(face, 'key_source', return_value=source):
                 self.assertEqual(source, self.card().dispatch('info', {})['helper_key'])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -31,6 +31,10 @@ MEANING = {'default': 'standby', 'task_normal': 'task in progress', 'task_paused
 # head screen has to mean that the robot really is in e-stop.
 NOT_SHOWABLE = ('e_stop', 'fault')
 SHOWABLE = tuple(name for name in BUILTIN if name not in NOT_SHOWABLE)
+# What the backend says of a safety source for which this robot has nothing
+# to read, now or ever: the arms. Every other safety source that cannot be
+# read leaves it unknown whether the robot is in e-stop or fault.
+NEVER_REPORTS = 'no_verified_arm_safety_source'
 NAME = re.compile(r'[a-z0-9_]{1,32}')
 NAME_RULE = '名称只能由小写字母、数字和下划线组成，长度 1 到 32，且不能与已有表情重名'
 MAX_BYTES = 2 * 1024 * 1024
@@ -198,16 +202,16 @@ def _set_up_helper():
     except HelperSetupError as exc:
         with _state_lock:
             _helper_state = 'not_set_up:' + exc.reason
-        _failed_at = time.monotonic()
+            _failed_at = time.monotonic()
     except Exception as exc:
         # A failure the driver has no reason of its own for: name what raised.
         with _state_lock:
             _helper_state = 'not_set_up:setup_failed:' + type(exc).__name__
-        _failed_at = time.monotonic()
+            _failed_at = time.monotonic()
     else:
         with _state_lock:
             _helper_state = 'ready'
-        _failed_at = None
+            _failed_at = None
 
 
 def see_to_helper(again, at_once=False):
@@ -449,9 +453,13 @@ class FacePlugin:
 
     def _safety_clear(self):
         # The vendor shows e-stop and fault screens itself; never cover them.
-        # The arm sources of this robot never report, so the aggregate flags
-        # stay None: read every source, and refuse when none of them can be
-        # read.
+        # Every source that can be read must say that there is no e-stop; its
+        # fault counts when it tells of one, as the system source does not.
+        # A source that cannot be read is stood for only by there being
+        # nothing to read for it, as for the arms of this robot. Any other
+        # source that cannot be read, as one that went stale, leaves it
+        # unknown whether the robot is in e-stop or fault: the screen is left
+        # alone.
         safety = self.worker.call('estop.latest')
         safety = safety if isinstance(safety, dict) else {}
         sources = safety.get('sources')
@@ -459,6 +467,14 @@ class FacePlugin:
         active = any(source.get('estop') is True or source.get('fault') is True for source in sources)
         if active or safety.get('estop') is True or safety.get('fault') is True:
             raise RuntimeError('face_safety_expression_active')
+        for source in sources:
+            if source.get('available'):
+                # The backend lets a source be readable only with its e-stop a
+                # fact; were it not one, it would not be known.
+                if source.get('estop') is not False:
+                    raise RuntimeError('face_safety_status_unknown')
+            elif source.get('reason') != NEVER_REPORTS:
+                raise RuntimeError('face_safety_status_unknown')
         if not any(source.get('available') for source in sources):
             raise RuntimeError('face_safety_status_unknown')
 

@@ -6,7 +6,7 @@ RUN . /opt/ros/humble/setup.sh && colcon build --merge-install --install-base /o
 
 FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR=https://pypi.org/simple/
-# ssh and scp, for the face card to put its file helper on the motion board;
+# ssh, ssh-keygen and ssh-keyscan, for the face card to put its file helper on the motion board;
 # installed only when the base image does not have them yet.
 RUN set -eu; \
     if [ "$(dpkg-query -W -f='${Status}' openssh-client 2>/dev/null || true)" != "install ok installed" ]; then \
