@@ -294,6 +294,8 @@ class WholeBodyServo:
         self._lock = threading.Lock()
         self._pub_lock = threading.Lock()
         self._expected_hz = _positive(cfg.get("expected_hz", DEFAULT_EXPECTED_HZ), "expected_hz")
+        if self._expected_hz > MAX_HZ:
+            raise ValueError(f"expected_hz must be <= {MAX_HZ}")
         self._torso_max_speed = _positive(
             cfg.get("torso_max_speed_rad_s", DEFAULT_TORSO_MAX_SPEED_RAD_S),
             "torso_max_speed_rad_s",
@@ -465,7 +467,12 @@ class WholeBodyServo:
                 except Exception:
                     pass
             raise InterruptedError("whole_body_servo superseded during start_motion")
-        leases = {_PRIMARY_CHANNEL: primary_aid}
+        # Commit primary lease immediately after start_motion() published the initial frame
+        # so any subsequent secondary-lease failure still triggers _hold() + bundle.pause() in _loop.
+        with self._lock:
+            self._leases = {_PRIMARY_CHANNEL: primary_aid}
+            self._generation = generation
+        secondary_leases: dict[str, int] = {}
         tracker = getattr(self.bundle, "tracker", None)
         if tracker is not None and hasattr(tracker, "begin"):
             lock = getattr(tracker, "lock", None)
@@ -479,12 +486,12 @@ class WholeBodyServo:
                         if ch in getattr(tracker, "_active", {}):
                             raise RuntimeError(f"{ch} became busy during whole_body_servo start")
                         aid, _ = tracker.begin(ch, self.PREFIX, notify=False)
-                        leases[ch] = aid
+                        secondary_leases[ch] = aid
                 finally:
                     if lock is not None:
                         lock.release()
             except Exception:
-                for ch, aid in leases.items():
+                for ch, aid in secondary_leases.items():
                     try:
                         tracker.finish(ch, aid, self.PREFIX, "cancelled", {"state": "cancelled"})
                     except Exception:
@@ -492,8 +499,7 @@ class WholeBodyServo:
                 raise
 
         with self._lock:
-            self._leases = leases
-            self._generation = generation
+            self._leases.update(secondary_leases)
 
     def _check_live_ownership_locked(self) -> None:
         if self._dry_run:
@@ -976,9 +982,10 @@ class WholeBodyServo:
                 with self._lock:
                     if self._sink is sink and not self._paused and self._session == session and self._leases:
                         self._check_live_ownership_locked()
-            except InterruptedError:
+            except InterruptedError as exc:
                 with self._lock:
                     if self._session == session:
+                        self._error = _safe_err(exc)
                         self._paused = True
                         self._pending_cmd = None
                         self._session += 1

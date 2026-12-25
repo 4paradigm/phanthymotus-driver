@@ -510,8 +510,45 @@ def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen()
         assert abs(math.degrees(ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1]) - 22.0) < 1e-6
         assert ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1] == pytest.approx(servo2._sink.descriptor.upper[TORSO_DOF + ARM_DOF + 1])
         assert "support_radius_m" not in ci
+        # Feeding a command at +24.8 deg pitch is REJECTED (soft margin enforced);
+        # feeding a command clamped to +22.0 deg from +24.8 deg resting pose is APPLIED.
+        cmd_over = _make_cmd(q_rest, seq=1)
+        servo2._on_ros_msg(_FakeMsg(cmd_over))
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            lo_out = servo2.dispatch("info").get("last_outcome")
+            if lo_out is not None:
+                break
+            time.sleep(0.01)
+        assert servo2.dispatch("info")["last_outcome"]["verdict"] == "rejected"
+        q_in_band = list(q_rest)
+        q_in_band[TORSO_DOF + ARM_DOF + 1] = math.radians(22.0)
+        info_ok = _feed_and_wait(servo2, _make_cmd(q_in_band, seq=2), want_applied=1)
+        assert info_ok["applied_count"] >= 1
     finally:
         servo2.close()
+
+
+def test_partial_lease_failure_holds_and_pauses_bundle():
+    bundle = _FakeBundle(verified=True)
+    orig_start = bundle.start_motion
+
+    def _race_head_busy(channel, tool, modes, publish, validate=None, request_epoch=None, notify=True):
+        res = orig_start(channel, tool, modes, publish, validate=validate, request_epoch=request_epoch, notify=notify)
+        # Simulate another card grabbing 'head' right after primary 'arms' lease published
+        bundle.tracker._active["head"] = (999, "head")
+        return res
+
+    bundle.start_motion = _race_head_busy
+    servo = WholeBodyServo(bundle, node=_FakeNode())
+    try:
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
+        info = _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1, timeout_s=1.0)
+        assert info["paused"] is True
+        assert any(r == "whole_body_servo_failure" for r, _, _ in bundle.pause_calls)
+        assert "arms" not in bundle.tracker._active
+    finally:
+        servo.close()
 
 
 def test_resume_fails_closed_when_bounds_unverified():
