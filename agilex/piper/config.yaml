@@ -10,8 +10,8 @@ dual_arm:
   # World = left base_link. Parallel, level bases, 740 mm to the right (-Y).
   left_xyz_rpy: [0, 0, 0, 0, 0, 0]
   right_xyz_rpy: [0, -0.740, 0, 0, 0, 0]
-  calibration_verified: false
-  dry_run: true
+  calibration_verified: true
+  dry_run: false
 data_dir: /opt/phanthy-motus/data/piper
 async_actions: true
 # Deployment may narrow these limits; SDK limits always apply as well.
