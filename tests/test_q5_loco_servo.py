@@ -1,0 +1,493 @@
+"""Offline contract & safety tests for RobotEra Q5 ``loco_servo``.
+
+Covers the Q5 differential wheeled twist descriptor, ControlSink safety chain,
+zero-priority bounded inbox, Q5 readiness gating, live config safety rules,
+Domain 42 bridge contract, and bidirectional arbitration with ``base_drive``.
+
+Run:
+    PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_q5_loco_servo.py -q
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+Q5_DIR = ROOT / "robotera" / "q5_bundle"
+for p in (str(ROOT), str(Q5_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import base_drive  # noqa: E402
+import base_transport  # noqa: E402
+import loco_servo  # noqa: E402
+import q5_media_bridge  # noqa: E402
+from common.control import parse_descriptor  # noqa: E402
+from common.odom import AXES as ODOM_AXES  # noqa: E402
+
+
+class FakeSubprocDriver:
+    """In-memory replacement for BaseTransport's CycloneDDS subprocess."""
+
+    def __init__(self, *, ready: bool = True, stop_ok: bool = True, move_ok: bool = True):
+        self.ready = ready
+        self.stop_ok = stop_ok
+        self.move_ok = move_ok
+        self.starts = 0
+        self.moves: list[tuple[float, float, float]] = []
+        self.stops = 0
+
+    def start(self) -> bool:
+        self.starts += 1
+        return self.ready
+
+    def move(self, linear_x: float, angular_z: float, duration_s: float) -> bool:
+        if not self.ready or not self.move_ok:
+            return False
+        self.moves.append((linear_x, angular_z, duration_s))
+        return True
+
+    def stop(self) -> bool:
+        if not self.ready or not self.stop_ok:
+            return False
+        self.stops += 1
+        return True
+
+    def get_status(self) -> dict:
+        return {
+            "subproc_alive": self.ready,
+            "subproc_pid": 12345 if self.ready else None,
+            "publisher_ready": self.ready,
+        }
+
+
+class FakeQ5Client:
+    """In-memory Q5SdkClient + Domain 42 velocity bridge facade."""
+
+    def __init__(
+        self,
+        *,
+        lifecycle: str = "active",
+        fsm_state: int = 4,
+        fsm_fresh: bool = True,
+        joint_fresh: bool = True,
+        with_bridge: bool = True,
+    ):
+        self.lifecycle = lifecycle
+        self.fsm_state = fsm_state
+        self.fsm_fresh = fsm_fresh
+        self.joint_fresh = joint_fresh
+        self._lock = threading.Lock()
+        self._vel_queue: list[tuple[int, str, float]] = []
+        self.subscribed: list[tuple[str, int]] = []
+        self.cleared = 0
+        if with_bridge:
+            self.configure_velocity_input = self._configure_velocity_input
+            self.clear_velocity_input = self._clear_velocity_input
+            self.pop_velocity_commands = self._pop_velocity_commands
+
+    def get_lifecycle_state(self) -> str:
+        return self.lifecycle
+
+    def sensor_snapshot(self, name: str) -> dict:
+        if name != "robot_status":
+            return {}
+        return {
+            "available": True,
+            "fresh": self.fsm_fresh,
+            "state": self.fsm_state,
+        }
+
+    def snapshot(self) -> dict:
+        return {"fresh": self.joint_fresh}
+
+    def _configure_velocity_input(self, topic: str, generation: int = 0) -> None:
+        with self._lock:
+            self._vel_queue.clear()
+            self.subscribed.append((topic, generation))
+
+    def _clear_velocity_input(self) -> None:
+        with self._lock:
+            self._vel_queue.clear()
+            self.cleared += 1
+
+    def _pop_velocity_commands(self) -> list:
+        with self._lock:
+            items = list(self._vel_queue)
+            self._vel_queue.clear()
+            return items
+
+    def push_velocity(self, payload: dict | str, generation: int | None = None) -> None:
+        raw = payload if isinstance(payload, str) else json.dumps(payload)
+        with self._lock:
+            gen = generation if generation is not None else (self.subscribed[-1][1] if self.subscribed else 0)
+            self._vel_queue.append((gen, raw, time.monotonic()))
+
+
+def _twist_msg(
+    values,
+    *,
+    seq: int = 1,
+    stamp_ms: int = 1_700_000_000_000,
+    obs_stamp_ms: int | None = None,
+    ttl_ms: int = 200,
+    source: str = "actucore/navi",
+    priority: int = 50,
+) -> dict:
+    return {
+        "schema": "motus.control/1",
+        "seq": seq,
+        "stamp_ms": stamp_ms,
+        "obs_stamp_ms": stamp_ms if obs_stamp_ms is None else obs_stamp_ms,
+        "ttl_ms": ttl_ms,
+        "source": source,
+        "priority": priority,
+        "mode": "twist",
+        "dof": 6,
+        "values": list(values),
+    }
+
+
+def _wait_until(predicate, timeout_s: float = 1.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def _make_card(
+    *,
+    client: FakeQ5Client | None = None,
+    driver: FakeSubprocDriver | None = None,
+    mono_ms: list[int] | None = None,
+    wall_ms: list[int] | None = None,
+    **cfg,
+):
+    client = client or FakeQ5Client()
+    driver = driver or FakeSubprocDriver()
+    transport = base_transport.BaseTransport(driver=driver)
+    setattr(client, "_q5_base_transport", transport)
+    mono = mono_ms if mono_ms is not None else [10_000]
+    wall = wall_ms if wall_ms is not None else [1_700_000_000_000]
+    card = loco_servo.Plugin(
+        cfg,
+        "q5",
+        executor=None,
+        client=client,
+        transport=transport,
+        clock=lambda: mono[0],
+        wall_clock=lambda: wall[0],
+    )
+    return card, client, driver, transport, mono, wall
+
+
+# ── Descriptor & schema contracts ────────────────────────────────────────────
+
+def test_descriptor_matches_q5_differential_wheeled_contract():
+    raw = loco_servo.build_descriptor()
+    parsed = parse_descriptor(raw)
+    assert parsed.mode == "twist"
+    assert parsed.dof == 6
+    assert parsed.joint_names == ODOM_AXES
+    assert parsed.zero_immediate is True
+    assert parsed.force_torque is None
+    assert "max_velocity" not in raw["limits"]
+    # Differential base: vy, vz, wx, wy are strictly pinned to [0, 0].
+    for idx in (1, 2, 3, 4):
+        assert raw["limits"]["lower"][idx] == 0.0
+        assert raw["limits"]["upper"][idx] == 0.0
+    assert raw["limits"]["upper"][0] == pytest.approx(0.30)
+    assert raw["limits"]["upper"][5] == pytest.approx(math.radians(45.0))
+    assert raw["footprint"]["source"] == "estimate"
+    assert raw["footprint"]["half_width"] > 0
+
+
+def test_tool_schema_follows_r1_llm_and_hook_contract():
+    card, *_ = _make_card()
+    tool = card.get_tool()
+    assert tool["name"] == "loco_servo"
+    assert tool["type"] == "actuator"
+    assert tool["multiInstance"] is False
+    schema = tool["inputSchema"]
+    # LLM only sees pause/resume; start/stop stay canvas-driven.
+    assert set(schema["x-action-params"]) == {"pause", "resume"}
+    assert "config" not in schema["properties"]["action"]["enum"]
+    assert schema["x-resource"] == ["base"]
+    assert schema["x-is-dangerous"] is True
+    assert schema["x-hooks"] == {
+        "on_interrupt_motion": {"action": "pause"},
+        "on_interrupt_all": {"action": "pause"},
+    }
+    assert tool["topic_in"][0]["format"] == "control/velocity"
+    assert set(tool["configSchema"]["properties"]) == {
+        "dry_run", "rotate_only", "speed_preset", "require_fsm_ready"
+    }
+    assert tool["configSchema"]["properties"]["dry_run"]["default"] is True
+
+
+def test_bundle_start_is_strictly_inert():
+    card, client, driver, *_ = _make_card(dry_run=False)
+    card.start()
+    info = card.dispatch("info", {})
+    assert info["state"] == "idle"
+    assert client.subscribed == []
+    assert driver.starts == 0
+    assert driver.moves == []
+
+
+# ── Inbox zero-priority & generation isolation ───────────────────────────────
+
+def test_inbox_prioritizes_zero_and_drops_stale_generations():
+    inbox = loco_servo._LatestControlInbox()
+    inbox.activate(generation=2, active=True)
+    assert inbox.put(json.dumps(_twist_msg([0.1, 0, 0, 0, 0, 0])), generation=1) is False
+    assert inbox.put(json.dumps(_twist_msg([0.1, 0, 0, 0, 0, 0], seq=1)), generation=2) is True
+    assert inbox.put(json.dumps(_twist_msg([0.2, 0, 0, 0, 0, 0], seq=2)), generation=2) is True
+    assert inbox.put(json.dumps(_twist_msg([0.0, 0, 0, 0, 0, 0], seq=3)), generation=2) is True
+    raw, _ = inbox.take()
+    assert json.loads(raw)["values"] == [0.0, 0, 0, 0, 0, 0]
+    assert inbox.take() is None
+    assert inbox.info()["coalesced"] == 2
+
+
+# ── ControlSink safety chain, dry_run, rotate_only, watchdog ─────────────────
+
+def test_dry_run_default_validates_without_touching_hardware():
+    card, client, driver, _, mono, wall = _make_card(dry_run=True)
+    try:
+        res = card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        assert res["state"] == "running"
+        assert res["control_interface"]["dry_run"] is True
+
+        client.push_velocity(_twist_msg([0.02, 0, 0, 0, 0, 0.1], seq=1, stamp_ms=wall[0]))
+        assert _wait_until(lambda: card.dispatch("info", {})["applied"] == 1)
+        assert driver.moves == []
+        assert driver.stops == 0
+    finally:
+        card.dispatch("stop", {})
+
+
+def test_live_motion_rejects_lateral_vy_and_sends_bounded_lease():
+    card, client, driver, _, mono, wall = _make_card(dry_run=False)
+    try:
+        res = card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        assert res["state"] == "running"
+
+        # Non-zero vy must be loudly rejected on Q5's differential base.
+        client.push_velocity(_twist_msg([0.02, 0.05, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
+        assert _wait_until(lambda: (card.dispatch("info", {})["last"] or {}).get("verdict") == "rejected")
+        assert driver.moves == []
+
+        # Valid differential command reaches transport with bounded lease_s.
+        client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, -0.12], seq=2, stamp_ms=wall[0]))
+        assert _wait_until(lambda: len(driver.moves) == 1)
+        vx, wz, lease = driver.moves[0]
+        assert vx == pytest.approx(0.03)
+        assert wz == pytest.approx(-0.12)
+        assert lease == pytest.approx(loco_servo.DEFAULT_COMMAND_LEASE_S)
+        assert lease != -1.0
+
+        # Explicit zero bypasses acceleration ramp and issues stop burst immediately.
+        mono[0] += 100
+        wall[0] += 100
+        client.push_velocity(_twist_msg([0, 0, 0, 0, 0, 0], seq=3, stamp_ms=wall[0]))
+        assert _wait_until(lambda: driver.stops >= 1)
+    finally:
+        card.dispatch("stop", {})
+
+
+def test_rotate_only_zeros_vx_and_preserves_wz():
+    card, client, driver, _, mono, wall = _make_card(dry_run=False, rotate_only=True)
+    try:
+        res = card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        assert res["control_interface"]["rotate_only"] is True
+        client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0.14], seq=1, stamp_ms=wall[0]))
+        assert _wait_until(lambda: len(driver.moves) == 1)
+        assert driver.moves[0][0] == 0.0
+        assert driver.moves[0][1] == pytest.approx(0.14)
+        assert card.dispatch("info", {})["suppressed_translations"] == 1
+    finally:
+        card.dispatch("stop", {})
+
+
+def test_watchdog_stops_chassis_and_stale_frames_are_dropped():
+    card, client, driver, _, mono, wall = _make_card(dry_run=False)
+    try:
+        card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+
+        # Stale observation (> MAX_OBS_AGE_MS) must be dropped.
+        client.push_velocity(
+            _twist_msg([0.02, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0], obs_stamp_ms=wall[0] - 800)
+        )
+        assert _wait_until(lambda: (card.dispatch("info", {})["last"] or {}).get("verdict") == "dropped")
+        assert driver.moves == []
+
+        # Valid command starts motion; advancing monotonic clock triggers watchdog hold.
+        client.push_velocity(_twist_msg([0.02, 0, 0, 0, 0, 0], seq=2, stamp_ms=wall[0]))
+        assert _wait_until(lambda: len(driver.moves) == 1)
+        stops_before = driver.stops
+        mono[0] += loco_servo.WATCHDOG_MS + 50
+        wall[0] += loco_servo.WATCHDOG_MS + 50
+        assert _wait_until(lambda: driver.stops > stops_before)
+    finally:
+        card.dispatch("stop", {})
+
+
+# ── Q5 readiness gate ────────────────────────────────────────────────────────
+
+def test_readiness_gate_checked_per_command_not_at_start():
+    client = FakeQ5Client(fsm_state=2)  # IDLE (not READY/ACTIVE)
+    card, _, driver, _, mono, wall = _make_card(client=client, dry_run=False)
+    try:
+        # Canvas start succeeds even while Q5 is still in IDLE.
+        res = card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        assert res["state"] == "running"
+
+        client.push_velocity(_twist_msg([0.02, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
+        assert _wait_until(lambda: card.dispatch("info", {})["refused"] >= 1)
+        assert driver.moves == []
+        assert "READY/ACTIVE" in card.dispatch("info", {})["readiness_problem"]
+
+        # Once Q5 enters ACTIVE(4), commands flow immediately.
+        client.fsm_state = 4
+        mono[0] += 100
+        wall[0] += 100
+        client.push_velocity(_twist_msg([0.02, 0, 0, 0, 0, 0], seq=2, stamp_ms=wall[0]))
+        assert _wait_until(lambda: len(driver.moves) == 1)
+
+        # If /xbot_state drops to E_STOP(7) mid-stream, wheels brake immediately.
+        stops_before = driver.stops
+        client.fsm_state = 7
+        mono[0] += 100
+        wall[0] += 100
+        client.push_velocity(_twist_msg([0.02, 0, 0, 0, 0, 0], seq=3, stamp_ms=wall[0]))
+        assert _wait_until(lambda: driver.stops > stops_before)
+    finally:
+        card.dispatch("stop", {})
+
+
+# ── Hot config safety rules ──────────────────────────────────────────────────
+
+def test_config_disabling_dry_run_pauses_instead_of_moving_silently():
+    card, client, driver, _, mono, wall = _make_card(dry_run=True)
+    try:
+        card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        cfg_res = card.dispatch("config", {"dry_run": False})
+        assert cfg_res["ok"] is True
+        assert cfg_res["state"] == "paused"
+        assert cfg_res["dry_run"] is False
+
+        # Frames arriving while paused do not move the robot.
+        client.push_velocity(_twist_msg([0.02, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
+        time.sleep(0.06)
+        assert driver.moves == []
+
+        # Explicit resume allows only frames stamped at/after resume time.
+        wall[0] += 500
+        mono[0] += 500
+        assert card.dispatch("resume", {})["state"] == "running"
+        client.push_velocity(_twist_msg([0.02, 0, 0, 0, 0, 0], seq=2, stamp_ms=wall[0] - 100))
+        assert _wait_until(lambda: (card.dispatch("info", {})["last"] or {}).get("verdict") == "rejected")
+        assert "predates" in card.dispatch("info", {})["last"]["reason"]
+        assert driver.moves == []
+
+        client.push_velocity(_twist_msg([0.02, 0, 0, 0, 0, 0], seq=3, stamp_ms=wall[0]))
+        assert _wait_until(lambda: len(driver.moves) == 1)
+
+        # Flipping dry_run back to True brakes immediately.
+        stops_before = driver.stops
+        assert card.dispatch("config", {"dry_run": True})["ok"] is True
+        assert driver.stops > stops_before
+    finally:
+        card.dispatch("stop", {})
+
+
+def test_speed_preset_updates_descriptor_and_caps_velocity():
+    card, *_ = _make_card(speed_preset="slow")
+    assert card.dispatch("info", {})["vx_limit"] == pytest.approx(0.15)
+    res = card.dispatch("config", {"speed_preset": "fast"})
+    assert res["ok"] is True
+    assert res["control_interface"]["limits"]["upper"][0] == pytest.approx(0.50)
+    bad = card.dispatch("config", {"speed_preset": "turbo"})
+    assert bad["ok"] is False
+
+
+# ── Arbitration with base_drive ──────────────────────────────────────────────
+
+def test_base_drive_preempts_loco_servo_and_blocks_restart_while_moving():
+    card, client, driver, transport, mono, wall = _make_card(dry_run=False)
+    drive = base_drive.Plugin({}, "q5", executor=None, client=client)
+    assert drive._driver is transport
+    try:
+        card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        client.push_velocity(_twist_msg([0.03, 0, 0, 0, 0, 0], seq=1, stamp_ms=wall[0]))
+        assert _wait_until(lambda: len(driver.moves) == 1)
+
+        # Explicit base_drive move preempts and pauses loco_servo first.
+        res = drive.dispatch("forward", {"speed_mps": 0.2, "duration_s": 2.0})
+        assert res["ok"] is True
+        assert card.dispatch("info", {})["state"] == "paused"
+        assert driver.stops >= 1
+
+        # loco_servo refuses to resume while base_drive is moving.
+        denied = card.dispatch("resume", {})
+        assert denied["state"] == "error"
+
+        # Canceling base_drive frees the chassis for loco_servo again.
+        drive.dispatch("cancel", {})
+        assert drive.is_moving() is False
+        assert card.dispatch("resume", {})["state"] == "running"
+    finally:
+        drive.dispatch("cancel", {})
+        card.dispatch("stop", {})
+
+
+def test_stop_returns_clean_idle_without_historical_error():
+    card, client, *_ = _make_card(dry_run=True)
+    card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+    card._last_error = "previous transient issue"
+    stopped = card.dispatch("stop", {})
+    assert stopped == {"state": "idle"}
+    assert client.cleared >= 1
+
+
+# ── Packaging & Domain 42 bridge integration checks ──────────────────────────
+
+def test_media_bridge_declares_bounded_velocity_queue_and_best_effort_sub():
+    src = Path(q5_media_bridge.__file__).read_text(encoding="utf-8")
+    assert "self._velocity_q = self._ctx.Queue(maxsize=4)" in src
+    assert 'cmd.get("kind") == "velocity_config"' in src
+    assert 'cmd.get("kind") == "velocity_clear"' in src
+    assert "String, str(cmd[\"topic\"]), _on_velocity, QOS_SENSOR" in src
+
+
+def test_q5_bundle_packaging_includes_loco_servo_and_base_transport():
+    config = yaml.safe_load((Q5_DIR / "config.yaml").read_text(encoding="utf-8"))
+    driver_yaml = yaml.safe_load((Q5_DIR / "driver.yaml").read_text(encoding="utf-8"))
+    dockerfile = (Q5_DIR / "Dockerfile").read_text(encoding="utf-8")
+
+    assert config["plugins"]["loco_servo"]["enabled"] is True
+    assert config["plugins"]["loco_servo"]["dry_run"] is True
+    assert {"name": "loco_servo", "type": "actuator"} in driver_yaml["cards"]
+    assert "COPY base_transport.py /work/base_transport.py" in dockerfile
+    assert "COPY loco_servo.py /work/loco_servo.py" in dockerfile
+
+    # Mirror Q5's strict Dockerfile runtime-module set-equality check.
+    import re
+    copied_modules = set(
+        re.findall(r"^COPY ([A-Za-z0-9_]+\.py) /work/", dockerfile, flags=re.MULTILINE)
+    )
+    runtime_modules = {
+        path.name for path in Q5_DIR.glob("*.py") if not path.name.startswith("test_")
+    }
+    assert copied_modules == runtime_modules

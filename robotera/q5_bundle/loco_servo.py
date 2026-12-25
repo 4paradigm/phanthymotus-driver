@@ -1,0 +1,1079 @@
+#!/usr/bin/env python3
+"""Continuous chassis velocity control (`motus.control/1` twist) for RobotEra Q5.
+
+Follows the Unitree R1 `loco_servo` card contract (stream-shaped peer to
+`base_drive`, inert bundle `start()`, LLM-facing `pause`/`resume` only, live
+canvas toggles, command-level readiness gate, explicit-command preemption)
+adapted to Q5's differential wheeled base and dual-DDS architecture:
+
+  * **Differential wheeled limits**: `vy`, `vz`, `wx`, `wy` are pinned
+    `lower == upper == 0` so lateral/vertical requests are loudly rejected and
+    `actucore/navi` disables lateral motion automatically; `zero_immediate`
+    lets an explicit stop bypass acceleration slew clamping.
+  * **Dual-DDS bridge**: Domain 42 / FastDDS `control/velocity` messages are
+    received in `q5_media_bridge.BridgeWorker` without altering producer
+    timestamps, drained through a zero-priority bounded inbox into
+    `common.control.ControlSink`, and dispatched over the shared Domain 211 /
+    CycloneDDS `BaseTransport` (`TwistStamped`, empty `frame_id`, zero stamp).
+  * **Arbitration with `base_drive`**: both cards share one `BaseTransport`.
+    Explicit `base_drive` actions preempt and pause `loco_servo` first;
+    `loco_servo` refuses to start or resume while `base_drive` is moving.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import re
+import threading
+import time
+
+from base_transport import get_transport
+from common.control import ControlSink, parse_descriptor
+from control_contract import q5_is_control_ready
+
+CARD = "loco_servo"
+TYPE = "actuator"
+AXIS_NAMES = ["vx", "vy", "vz", "wx", "wy", "wz"]
+DOF = 6
+ZERO = (0.0,) * DOF
+
+DEFAULT_INPUT_TOPIC = "/actucore/navi/cmd"
+_TOPIC_RE = re.compile(r"^/[A-Za-z_][A-Za-z0-9_/]*$")
+
+# Deployment guardrails matching Q5 base_drive (0.50 m/s, 45 deg/s).
+VX_CEILING = 0.50
+WZ_CEILING = math.radians(45.0)
+SPEED_PRESETS = {"slow": 0.15, "normal": 0.30, "fast": 0.50}
+DEFAULT_SPEED_PRESET = "normal"
+
+DEFAULT_EXPECTED_HZ = 10.0
+MAX_HZ = 20.0
+WATCHDOG_MS = 400
+MAX_OBS_AGE_MS = 500
+MAX_TTL_MS = 500
+FUTURE_TOLERANCE_MS = 50
+DEFAULT_COMMAND_LEASE_S = 0.5
+
+DEFAULT_LINEAR_ACCEL = 0.30   # m/s^2 -> 0.03 m/s per frame @ 10 Hz
+DEFAULT_ANGULAR_ACCEL = 1.50  # rad/s^2 -> 0.15 rad/s per frame @ 10 Hz
+PINNED_ACCEL = 1e-6
+
+DEFAULT_MIN_VX = 0.0
+DEFAULT_MIN_WZ = 0.0
+DEFAULT_MIN_WZ_MOVING = 0.0
+
+# Estimated chassis half-width (URDF drive wheels at +/-0.217 m plus chassis
+# shroud and resting arms). Replace with a tape measurement and switch
+# footprint_source to "measured" during hardware bring-up.
+DEFAULT_FOOTPRINT_HALF_WIDTH_M = 0.30
+DEFAULT_FOOTPRINT_SOURCE = "estimate"
+VALID_FOOTPRINT_SOURCES = ("estimate", "vendor-spec", "measured")
+
+_WORKER_PERIOD_S = 0.02
+_CONFIG_KEYS = ("dry_run", "rotate_only", "speed_preset", "require_fsm_ready")
+
+
+def _positive_finite(value, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"loco_servo.{name} must be a positive finite number")
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"loco_servo.{name} must be a positive finite number")
+    return val
+
+
+def _nonneg_finite(value, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"loco_servo.{name} must be a nonnegative finite number")
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"loco_servo.{name} must be a nonnegative finite number")
+    return val
+
+
+def _step_limit(accel_per_s2: float, expected_hz: float, floor: float) -> float:
+    return max(float(accel_per_s2) / float(expected_hz), float(floor))
+
+
+def _is_zero_twist_json(raw: str) -> bool:
+    try:
+        payload = json.loads(raw)
+        values = payload.get("values") if isinstance(payload, dict) else None
+        return (
+            isinstance(values, list)
+            and len(values) == DOF
+            and all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0
+                for v in values
+            )
+        )
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+class _LatestControlInbox:
+    """Bounded receiver mailbox: one priority zero slot plus one latest motion slot."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._active = False
+        self._generation = 0
+        self._motion = None
+        self._zero = None
+        self._received = 0
+        self._coalesced = 0
+        self._cleared = 0
+        self._processed = 0
+
+    def activate(self, generation: int, active: bool) -> None:
+        with self._lock:
+            self._cleared += int(self._motion is not None) + int(self._zero is not None)
+            self._motion = None
+            self._zero = None
+            self._generation = int(generation)
+            self._active = bool(active)
+
+    def put(self, raw_json: str, generation: int | None = None, received_at: float | None = None) -> bool:
+        if not isinstance(raw_json, str) or len(raw_json) > 65536:
+            return False
+        zero = _is_zero_twist_json(raw_json)
+        entry = (raw_json, received_at if received_at is not None else time.monotonic())
+        with self._lock:
+            if not self._active:
+                return False
+            if generation is not None and generation != self._generation:
+                return False
+            self._received += 1
+            if zero:
+                self._coalesced += int(self._motion is not None) + int(self._zero is not None)
+                self._motion = None
+                self._zero = entry
+            else:
+                self._coalesced += int(self._motion is not None)
+                self._motion = entry
+            return True
+
+    def take(self):
+        with self._lock:
+            if not self._active:
+                return None
+            if self._zero is not None:
+                entry, self._zero = self._zero, None
+            elif self._motion is not None:
+                entry, self._motion = self._motion, None
+            else:
+                return None
+            self._processed += 1
+            return entry
+
+    def info(self) -> dict:
+        with self._lock:
+            return {
+                "active": self._active,
+                "received": self._received,
+                "processed": self._processed,
+                "coalesced": self._coalesced,
+                "cleared": self._cleared,
+                "pending": int(self._motion is not None) + int(self._zero is not None),
+            }
+
+
+def build_descriptor(
+    expected_hz: float = DEFAULT_EXPECTED_HZ,
+    *,
+    max_vx: float = SPEED_PRESETS[DEFAULT_SPEED_PRESET],
+    max_wz: float = WZ_CEILING,
+    linear_acceleration: float = DEFAULT_LINEAR_ACCEL,
+    angular_acceleration: float = DEFAULT_ANGULAR_ACCEL,
+    min_vx: float = DEFAULT_MIN_VX,
+    min_wz: float = DEFAULT_MIN_WZ,
+    min_wz_moving: float = DEFAULT_MIN_WZ_MOVING,
+    footprint_half_width: float = DEFAULT_FOOTPRINT_HALF_WIDTH_M,
+    footprint_source: str = DEFAULT_FOOTPRINT_SOURCE,
+) -> dict:
+    """Authoritative motus.control/1 twist descriptor for Q5 differential base."""
+    expected_hz = _positive_finite(expected_hz, "expected_hz")
+    if expected_hz > MAX_HZ:
+        raise ValueError(f"loco_servo.expected_hz must be <= {MAX_HZ}")
+    max_vx = _positive_finite(max_vx, "max_vx")
+    max_wz = _positive_finite(max_wz, "max_wz")
+    if max_vx > VX_CEILING:
+        raise ValueError(f"loco_servo.max_vx must be <= {VX_CEILING}")
+    if max_wz > WZ_CEILING + 1e-6:
+        raise ValueError(f"loco_servo.max_wz must be <= {WZ_CEILING:.6f}")
+    linear_acceleration = _positive_finite(linear_acceleration, "linear_acceleration")
+    angular_acceleration = _positive_finite(angular_acceleration, "angular_acceleration")
+    min_vx = _nonneg_finite(min_vx, "min_vx")
+    min_wz = _nonneg_finite(min_wz, "min_wz")
+    min_wz_moving = _nonneg_finite(min_wz_moving, "min_wz_moving")
+    if min_vx > max_vx:
+        raise ValueError("loco_servo.min_vx must not exceed max_vx")
+    if min_wz > max_wz or min_wz_moving > max_wz:
+        raise ValueError("loco_servo.min_wz must not exceed max_wz")
+    footprint_half_width = _positive_finite(footprint_half_width, "footprint_half_width")
+    if footprint_source not in VALID_FOOTPRINT_SOURCES:
+        raise ValueError(f"loco_servo.footprint_source must be one of {VALID_FOOTPRINT_SOURCES}")
+
+    descriptor = {
+        "control_interface": "motus.control/1",
+        "mode": "twist",
+        "dof": DOF,
+        "joint_names": list(AXIS_NAMES),
+        "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
+        "limits": {
+            "lower": [-max_vx, 0.0, 0.0, 0.0, 0.0, -max_wz],
+            "upper": [max_vx, 0.0, 0.0, 0.0, 0.0, max_wz],
+            # Acceleration per frame at expected_hz (no max_velocity — that
+            # would be jerk in a velocity space).
+            "max_delta_per_step": [
+                _step_limit(linear_acceleration, expected_hz, min_vx),
+                PINNED_ACCEL,
+                PINNED_ACCEL,
+                PINNED_ACCEL,
+                PINNED_ACCEL,
+                _step_limit(angular_acceleration, expected_hz, min_wz),
+            ],
+            "min_magnitude": [min_vx, 0.0, 0.0, 0.0, 0.0, min_wz],
+            "min_magnitude_moving": [min_vx, 0.0, 0.0, 0.0, 0.0, min_wz_moving],
+            # Explicit zero bypasses acceleration slew clamping for instant braking.
+            "zero_immediate": True,
+        },
+        "groups": [
+            {"name": "base", "offset": 0, "count": DOF, "unit": "m/s", "resource": "base"},
+        ],
+        "frame": "base_link",
+        "rate": {
+            "max_hz": MAX_HZ,
+            "expected_hz": expected_hz,
+            "watchdog_ms": WATCHDOG_MS,
+            "max_obs_age_ms": MAX_OBS_AGE_MS,
+        },
+        "force_torque": None,
+        "footprint": {
+            "shape": "box",
+            "half_width": footprint_half_width,
+            "source": footprint_source,
+            "arms": "at-rest",
+        },
+    }
+    parse_descriptor(descriptor)
+    return descriptor
+
+
+def _validate_topic(topic) -> str:
+    if not isinstance(topic, str):
+        raise ValueError("input_topic 必须是字符串")
+    topic = topic.strip()
+    if not topic or not _TOPIC_RE.fullmatch(topic) or "//" in topic or topic.endswith("/"):
+        raise ValueError("input_topic 必须是合法的绝对 ROS 话题（如 /actucore/navi/cmd）")
+    return topic
+
+
+class Plugin:
+    """Q5 continuous chassis velocity servo card (`loco_servo`)."""
+
+    PREFIX = CARD
+
+    def __init__(
+        self,
+        plugin_config: dict | None,
+        namespace: str,
+        executor,
+        client,
+        *,
+        transport=None,
+        clock=None,
+        wall_clock=None,
+    ):
+        cfg = dict(plugin_config or {})
+        self._ns = namespace
+        self._executor = executor
+        self._client = client
+        self._clock = clock or (lambda: int(time.monotonic() * 1000))
+        self._wall_clock = wall_clock or (lambda: int(time.time() * 1000))
+
+        self._expected_hz = _positive_finite(cfg.get("expected_hz", DEFAULT_EXPECTED_HZ), "expected_hz")
+        if self._expected_hz > MAX_HZ:
+            raise ValueError(f"loco_servo.expected_hz must be <= {MAX_HZ}")
+        self._max_vx_ceiling = _positive_finite(cfg.get("max_vx", VX_CEILING), "max_vx")
+        if self._max_vx_ceiling > VX_CEILING:
+            raise ValueError(f"loco_servo.max_vx must be <= {VX_CEILING}")
+        self._max_wz = _positive_finite(cfg.get("max_wz", WZ_CEILING), "max_wz")
+        if self._max_wz > WZ_CEILING + 1e-6:
+            raise ValueError(f"loco_servo.max_wz must be <= {WZ_CEILING:.6f}")
+
+        self._linear_accel = _positive_finite(
+            cfg.get("linear_acceleration", DEFAULT_LINEAR_ACCEL), "linear_acceleration"
+        )
+        self._angular_accel = _positive_finite(
+            cfg.get("angular_acceleration", DEFAULT_ANGULAR_ACCEL), "angular_acceleration"
+        )
+        self._min_vx = _nonneg_finite(cfg.get("min_vx", DEFAULT_MIN_VX), "min_vx")
+        self._min_wz = _nonneg_finite(cfg.get("min_wz", DEFAULT_MIN_WZ), "min_wz")
+        self._min_wz_moving = _nonneg_finite(
+            cfg.get("min_wz_moving", min(DEFAULT_MIN_WZ_MOVING, self._min_wz)), "min_wz_moving"
+        )
+        self._footprint_half_width = _positive_finite(
+            cfg.get("footprint_half_width", DEFAULT_FOOTPRINT_HALF_WIDTH_M), "footprint_half_width"
+        )
+        self._footprint_source = str(cfg.get("footprint_source", DEFAULT_FOOTPRINT_SOURCE))
+        self._command_lease_s = _positive_finite(
+            cfg.get("command_lease_s", DEFAULT_COMMAND_LEASE_S), "command_lease_s"
+        )
+        if not (0.2 <= self._command_lease_s <= 2.0):
+            raise ValueError("loco_servo.command_lease_s must be in [0.2, 2.0]")
+
+        speed_preset = cfg.get("speed_preset", DEFAULT_SPEED_PRESET)
+        if not isinstance(speed_preset, str) or speed_preset not in SPEED_PRESETS:
+            raise ValueError(f"loco_servo.speed_preset must be one of {tuple(SPEED_PRESETS)}")
+        self._speed_preset = speed_preset
+
+        for key, default in (("dry_run", True), ("rotate_only", False), ("require_fsm_ready", True)):
+            val = cfg.get(key, default)
+            if type(val) is not bool:
+                raise ValueError(f"loco_servo.{key} must be a boolean")
+            setattr(self, f"_{key}", val)
+
+        self._descriptor_raw = self._build_current_descriptor()
+        self._descriptor = parse_descriptor(self._descriptor_raw)
+
+        self._transport = transport if transport is not None else get_transport(
+            client, enabled=executor is not None
+        )
+        self._transport.register_servo(self)
+
+        self._lock = threading.RLock()
+        self._lifecycle_lock = threading.RLock()
+        self._sink_lock = threading.Lock()
+        self._inbox = _LatestControlInbox()
+        self._worker_stop = threading.Event()
+        self._worker_thread: threading.Thread | None = None
+
+        self._sink: ControlSink | None = None
+        self._generation = 0
+        self._running = False
+        self._paused = False
+        self._input_topic = ""
+        self._hardware_moving = False
+
+        self._applied = 0
+        self._holds = 0
+        self._refused = 0
+        self._publish_errors = 0
+        self._stop_failures = 0
+        self._suppressed_translations = 0
+        self._readiness_problem_msg = ""
+        self._last_command: dict | None = None
+        self._last_error = ""
+
+    def _effective_vx_limit(self) -> float:
+        return min(SPEED_PRESETS[self._speed_preset], self._max_vx_ceiling)
+
+    def _build_current_descriptor(self) -> dict:
+        vx_limit = self._effective_vx_limit()
+        return build_descriptor(
+            self._expected_hz,
+            max_vx=vx_limit,
+            max_wz=self._max_wz,
+            linear_acceleration=self._linear_accel,
+            angular_acceleration=self._angular_accel,
+            min_vx=min(self._min_vx, vx_limit),
+            min_wz=self._min_wz,
+            min_wz_moving=self._min_wz_moving,
+            footprint_half_width=self._footprint_half_width,
+            footprint_source=self._footprint_source,
+        )
+
+    def _new_sink(self) -> ControlSink:
+        sink = ControlSink(
+            self._descriptor,
+            self._apply,
+            on_watchdog=lambda: self._hold("watchdog"),
+            on_abort=lambda: self._hold("abort"),
+            clock=self._clock,
+            wall_clock=self._wall_clock,
+            hold_on_command_expiry=True,
+            max_ttl_ms=MAX_TTL_MS,
+            future_tolerance_ms=FUTURE_TOLERANCE_MS,
+            require_observation=True,
+            min_stamp_ms=self._wall_clock(),
+            require_live_lease=True,
+        )
+        sink.rebase(ZERO)
+        return sink
+
+    # ── bundle lifecycle (deliberately inert on container boot) ──────────────
+
+    def start(self):
+        """Do not subscribe or drive wheels on container boot."""
+
+    def stop(self):
+        self._stop()
+
+    # ── MCP tool schema & dispatch ───────────────────────────────────────────
+
+    def get_tool(self) -> dict:
+        return {
+            "name": CARD,
+            "type": TYPE,
+            "multiInstance": False,
+            "description": (
+                "Q5 差速底盘连续速度控制（control/velocity）：订阅一路 motus.control/1 twist "
+                f"指令流（6 维，仅接受 vx/wz，≤{self._expected_hz:g} Hz），经 ControlSink 校验与 "
+                f"{WATCHDOG_MS}ms 看门狗保护后驱动底盘。普通定长走动请用 base_drive，本卡专供 "
+                "actucore/navi 等策略使用；默认开启 dry_run 空跑。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        # `config` is handled by dispatch() from configSchema;
+                        # omitted here so the LLM cannot toggle safety switches.
+                        "enum": ["start", "stop", "pause", "resume", "info"],
+                    },
+                    "input_topic": {
+                        "type": "string",
+                        "description": "control/velocity 指令流话题（如 /actucore/navi/cmd）",
+                    },
+                },
+                "required": ["action"],
+                # Only expose pause/resume to the LLM (matching R1): the model
+                # does not know the canvas input_topic to restart a stopped card.
+                "x-action-params": {
+                    "pause": {
+                        "params": [],
+                        "description": "立即发送零速停止底盘并保持订阅；resume 可恢复",
+                    },
+                    "resume": {
+                        "params": [],
+                        "description": "恢复接收新的速度指令流",
+                    },
+                },
+                "x-hooks": {
+                    "on_interrupt_motion": {"action": "pause"},
+                    "on_interrupt_all": {"action": "pause"},
+                },
+                "x-is-dangerous": True,
+                "x-resource": ["base"],
+            },
+            "topic_in": [
+                {
+                    "format": "control/velocity",
+                    "default_topic": DEFAULT_INPUT_TOPIC,
+                    "desc": "motus.control/1 twist，6 维 [vx,vy,vz,wx,wy,wz]（仅 vx/wz）",
+                }
+            ],
+            "configSchema": {
+                "type": "object",
+                "properties": {
+                    "dry_run": {
+                        "type": "boolean",
+                        "default": self._dry_run,
+                        "description": (
+                            "空跑保护：照常接收、校验与计数，但不向底盘发送物理速度。"
+                            "首次在真机联调 navi 时保持开启，确认方向与数值无误后再关闭"
+                        ),
+                    },
+                    "rotate_only": {
+                        "type": "boolean",
+                        "default": self._rotate_only,
+                        "description": "只转不走：发送前清零 vx，仅执行 wz 原地转向测试",
+                    },
+                    "speed_preset": {
+                        "type": "string",
+                        "enum": list(SPEED_PRESETS),
+                        "default": self._speed_preset,
+                        "description": (
+                            "前进速度上限档位：slow=0.15 / normal=0.30 / fast=0.50 m/s"
+                            "（不超过部署上限，修改后重启 navi 以读取新上限）"
+                        ),
+                    },
+                    "require_fsm_ready": {
+                        "type": "boolean",
+                        "default": self._require_fsm_ready,
+                        "description": (
+                            "要求 Q5 motion_manager 为 active、/xbot_state 为 READY/ACTIVE "
+                            "且 /joint_states 新鲜才允许物理输出（仅无真机台架调试时关闭）"
+                        ),
+                    },
+                },
+            },
+            "control_interface": copy.deepcopy(self._interface()),
+        }
+
+    def dispatch(self, action: str, args: dict):
+        args = dict(args or {})
+        if action == "info":
+            return self._info()
+        with self._lifecycle_lock:
+            if action == "config":
+                return self._config(args)
+            if action == "start":
+                return self._start(args)
+            if action == "stop":
+                return self._stop()
+            if action == "pause":
+                return self._halt(True)
+            if action == "resume":
+                return self._halt(False)
+        return None
+
+    # ── actions ──────────────────────────────────────────────────────────────
+
+    def _config(self, args: dict) -> dict:
+        nested = args.get("config")
+        if nested is not None and not isinstance(nested, dict):
+            return {"ok": False, "state": "error", "message": "config must be an object"}
+        updates = {}
+        if isinstance(nested, dict):
+            updates.update(nested)
+        for key in _CONFIG_KEYS:
+            if key in args:
+                updates[key] = args[key]
+
+        changed = {}
+        need_hold = False
+        pause_after_live_switch = False
+
+        with self._lock:
+            new_dry_run = self._dry_run
+            new_rotate_only = self._rotate_only
+            new_preset = self._speed_preset
+            new_require_fsm = self._require_fsm_ready
+
+            if "dry_run" in updates:
+                if type(updates["dry_run"]) is not bool:
+                    return {"ok": False, "state": "error", "message": "dry_run must be a boolean"}
+                new_dry_run = updates["dry_run"]
+            if "rotate_only" in updates:
+                if type(updates["rotate_only"]) is not bool:
+                    return {"ok": False, "state": "error", "message": "rotate_only must be a boolean"}
+                new_rotate_only = updates["rotate_only"]
+            if "require_fsm_ready" in updates:
+                if type(updates["require_fsm_ready"]) is not bool:
+                    return {"ok": False, "state": "error", "message": "require_fsm_ready must be a boolean"}
+                new_require_fsm = updates["require_fsm_ready"]
+            if "speed_preset" in updates:
+                preset = updates["speed_preset"]
+                if not isinstance(preset, str) or preset not in SPEED_PRESETS:
+                    return {
+                        "ok": False,
+                        "state": "error",
+                        "message": f"speed_preset must be one of {tuple(SPEED_PRESETS)}",
+                    }
+                new_preset = preset
+
+            was_dry_run = self._dry_run
+            preset_changed = new_preset != self._speed_preset
+
+            if new_dry_run != self._dry_run:
+                changed["dry_run"] = new_dry_run
+            if new_rotate_only != self._rotate_only:
+                changed["rotate_only"] = new_rotate_only
+            if new_require_fsm != self._require_fsm_ready:
+                changed["require_fsm_ready"] = new_require_fsm
+            if preset_changed:
+                changed["speed_preset"] = new_preset
+
+            # If disabling dry_run while already streaming, pause first so
+            # saving a form never launches live motion without explicit resume.
+            if self._running and was_dry_run and not new_dry_run:
+                pause_after_live_switch = True
+            # If enabling dry_run or changing speed preset while moving, brake first.
+            if self._running and ((not was_dry_run and new_dry_run) or preset_changed):
+                need_hold = True
+
+            self._dry_run = new_dry_run
+            self._rotate_only = new_rotate_only
+            self._require_fsm_ready = new_require_fsm
+            self._speed_preset = new_preset
+
+            if preset_changed:
+                self._descriptor_raw = self._build_current_descriptor()
+                self._descriptor = parse_descriptor(self._descriptor_raw)
+
+            if pause_after_live_switch:
+                self._paused = True
+                self._generation += 1
+                self._inbox.activate(self._generation, False)
+
+            if self._running and self._sink is not None and preset_changed:
+                with self._sink_lock:
+                    self._sink.reconfigure(self._descriptor)
+                    self._sink.rebase(ZERO)
+
+        if need_hold:
+            # Always send physical zeros if we were previously live.
+            self._hold("config_changed", force_physical=not was_dry_run)
+
+        if changed:
+            print(
+                "[loco_servo] config updated: "
+                + ", ".join(f"{k}={v}" for k, v in changed.items()),
+                flush=True,
+            )
+
+        with self._lock:
+            state = self._state_name()
+            return {
+                "ok": True,
+                "state": state,
+                "dry_run": self._dry_run,
+                "rotate_only": self._rotate_only,
+                "speed_preset": self._speed_preset,
+                "require_fsm_ready": self._require_fsm_ready,
+                "control_interface": self._interface(),
+            }
+
+    def _start(self, args: dict) -> dict:
+        raw_topic = args.get("input_topic")
+        if not raw_topic:
+            topics = args.get("input_topics")
+            if isinstance(topics, (list, tuple)) and topics:
+                raw_topic = topics[0]
+        try:
+            topic = _validate_topic(raw_topic)
+        except ValueError as exc:
+            return {"state": "error", "message": str(exc)}
+
+        if self._transport.base_drive_active():
+            return {
+                "state": "error",
+                "message": "base_drive 正在驱动底盘，请先调用 base_drive 的 cancel 停止后再启动 loco_servo",
+            }
+
+        cfg_sub = getattr(self._client, "configure_velocity_input", None)
+        pop_vel = getattr(self._client, "pop_velocity_commands", None)
+        if not callable(cfg_sub) or not callable(pop_vel):
+            return {
+                "state": "error",
+                "message": "Domain 42 速度桥接（q5_media_bridge）不可用，无法订阅 control/velocity",
+            }
+
+        with self._lock:
+            if self._running:
+                if topic == self._input_topic:
+                    return {
+                        "state": "paused" if self._paused else "running",
+                        "input": self._input_topic,
+                        "dry_run": self._dry_run,
+                        "rotate_only": self._rotate_only,
+                        "speed_preset": self._speed_preset,
+                        "control_interface": self._interface(),
+                    }
+                return {
+                    "state": "error",
+                    "message": f"已在运行（{self._input_topic}），更换话题前请先 stop",
+                }
+            dry_run = self._dry_run
+
+        if not dry_run and not self._transport.start():
+            return {
+                "state": "error",
+                "message": "Q5 底盘 CycloneDDS Domain 211 发布子进程未就绪",
+            }
+
+        with self._lock:
+            self._generation += 1
+            generation = self._generation
+            self._sink = self._new_sink()
+            self._input_topic = topic
+            self._running = True
+            self._paused = False
+            self._hardware_moving = False
+            self._applied = 0
+            self._holds = 0
+            self._refused = 0
+            self._publish_errors = 0
+            self._stop_failures = 0
+            self._suppressed_translations = 0
+            self._readiness_problem_msg = ""
+            self._last_command = None
+            self._last_error = ""
+            self._inbox.activate(generation, True)
+            self._worker_stop.clear()
+
+        try:
+            cfg_sub(topic, generation)
+            worker = threading.Thread(
+                target=self._worker_loop,
+                args=(generation,),
+                daemon=True,
+                name="q5_loco_servo",
+            )
+            with self._lock:
+                self._worker_thread = worker
+            worker.start()
+        except Exception as exc:
+            with self._lock:
+                self._running = False
+                self._sink = None
+                self._inbox.activate(self._generation, False)
+                self._last_error = str(exc)
+            return {"state": "error", "message": f"启动失败: {exc}"}
+
+        print(
+            f"[loco_servo] streaming from {topic} "
+            f"(dry_run={self._dry_run}, speed_preset={self._speed_preset})",
+            flush=True,
+        )
+        return {
+            "state": "running",
+            "input": topic,
+            "dry_run": self._dry_run,
+            "rotate_only": self._rotate_only,
+            "speed_preset": self._speed_preset,
+            "control_interface": self._interface(),
+        }
+
+    def _halt(self, halted: bool) -> dict:
+        with self._lock:
+            if not self._running:
+                return {"state": "idle", "message": "卡片未在运行"}
+            if not halted:
+                if self._transport.base_drive_active():
+                    return {
+                        "state": "error",
+                        "message": "base_drive 正在驱动底盘，请先停止 base_drive 后再恢复",
+                    }
+                dry_run = self._dry_run
+            else:
+                dry_run = True
+
+        if not halted and not dry_run and not self._transport.start():
+            return {
+                "state": "error",
+                "message": "Q5 底盘 CycloneDDS Domain 211 发布子进程未就绪",
+            }
+
+        if halted:
+            with self._lock:
+                self._paused = True
+                self._generation += 1
+                self._inbox.activate(self._generation, False)
+            self._hold("pause")
+            with self._lock:
+                sink = self._sink
+            if sink is not None:
+                with self._sink_lock:
+                    sink.rebase(ZERO)
+            return {"state": "paused", "input": self._input_topic}
+
+        # Resuming: create a fresh sink with updated min_stamp_ms so commands
+        # emitted before pause/stop can never move the robot upon resume.
+        with self._lock:
+            self._generation += 1
+            generation = self._generation
+            self._sink = self._new_sink()
+            self._paused = False
+            self._last_error = ""
+            self._inbox.activate(generation, True)
+            topic = self._input_topic
+
+        cfg_sub = getattr(self._client, "configure_velocity_input", None)
+        if callable(cfg_sub):
+            cfg_sub(topic, generation)
+        return {"state": "running", "input": topic}
+
+    def _stop(self) -> dict:
+        with self._lock:
+            was_running = self._running
+            self._running = False
+            self._paused = False
+            self._generation += 1
+            self._inbox.activate(self._generation, False)
+            self._worker_stop.set()
+            worker = self._worker_thread
+            self._worker_thread = None
+
+        # Always brake before tearing down the subscription so wheels never coast.
+        if was_running or self._hardware_moving:
+            self._hold("stop")
+
+        clear_sub = getattr(self._client, "clear_velocity_input", None)
+        if callable(clear_sub):
+            try:
+                clear_sub()
+            except Exception:
+                pass
+
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=1.0)
+
+        with self._lock:
+            self._sink = None
+            self._input_topic = ""
+        # Return a clean lifecycle dict (diagnostics remain available via info).
+        return {"state": "idle"}
+
+    # ── arbitration with base_drive ──────────────────────────────────────────
+
+    def pause_for_explicit_command(self, reason: str = "") -> bool:
+        """Called by BaseTransport before an explicit base_drive command runs."""
+        with self._lock:
+            if not self._running or self._paused:
+                return False
+            self._paused = True
+            self._generation += 1
+            self._inbox.activate(self._generation, False)
+            was_moving = self._hardware_moving
+            dry_run = self._dry_run
+        if was_moving and not dry_run:
+            self._hold(f"preempted:{reason}" if reason else "preempted")
+        with self._lock:
+            sink = self._sink
+        if sink is not None:
+            with self._sink_lock:
+                sink.rebase(ZERO)
+        print(
+            "[loco_servo] paused by explicit base_drive command"
+            + (f": {reason}" if reason else ""),
+            flush=True,
+        )
+        return True
+
+    # ── worker & command processing ──────────────────────────────────────────
+
+    def _worker_loop(self, _initial_generation: int) -> None:
+        while not self._worker_stop.wait(_WORKER_PERIOD_S):
+            try:
+                self.poll_once()
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = str(exc).encode("unicode_escape").decode("ascii")[:300]
+                    self._paused = True
+                    self._generation += 1
+                    self._inbox.activate(self._generation, False)
+                self._hold("worker_error")
+
+    def poll_once(self) -> None:
+        """Drain bridged Domain 42 frames, submit one latest command, and tick watchdog.
+
+        Exposed as a public step method so offline tests can drive the exact
+        receive -> inbox -> ControlSink -> watchdog loop deterministically.
+        """
+        pop_vel = getattr(self._client, "pop_velocity_commands", None)
+        if callable(pop_vel):
+            for item in pop_vel():
+                if isinstance(item, tuple) and len(item) >= 2:
+                    gen, raw = item[0], item[1]
+                    rec = item[2] if len(item) >= 3 else None
+                    self._inbox.put(raw, generation=gen, received_at=rec)
+                elif isinstance(item, str):
+                    self._inbox.put(item)
+
+        with self._lock:
+            if not self._running or self._paused or self._sink is None:
+                return
+            sink = self._sink
+
+        entry = self._inbox.take()
+        if entry is not None:
+            raw_json, _rec = entry
+            self._submit_raw(raw_json, sink)
+
+        with self._lock:
+            tick_sink = sink if (self._running and not self._paused and self._sink is sink) else None
+        if tick_sink is not None:
+            with self._sink_lock:
+                outcome = tick_sink.tick()
+                if outcome is not None and not outcome.applied:
+                    tick_sink.rebase(ZERO)
+            if outcome is not None and not outcome.applied:
+                with self._lock:
+                    self._last_command = {
+                        "verdict": outcome.verdict.value,
+                        "reason": outcome.reason,
+                        "at": time.time(),
+                    }
+
+    def _submit_raw(self, raw_json: str, sink: ControlSink) -> None:
+        try:
+            command = json.loads(raw_json)
+        except (ValueError, TypeError):
+            with self._lock:
+                self._last_command = {
+                    "verdict": "rejected",
+                    "reason": "malformed json",
+                    "at": time.time(),
+                }
+            return
+        with self._sink_lock:
+            outcome = sink.submit(command)
+            if outcome is not None and outcome.applied and outcome.values is not None and not any(outcome.values):
+                sink.rebase(ZERO)
+        if outcome is not None:
+            with self._lock:
+                self._last_command = {
+                    "verdict": outcome.verdict.value,
+                    "reason": outcome.reason,
+                    "at": time.time(),
+                }
+
+    # ── Q5 readiness gate & motor boundary ───────────────────────────────────
+
+    def _readiness_problem(self) -> str:
+        if not self._require_fsm_ready:
+            return ""
+        lifecycle = getattr(self._client, "get_lifecycle_state", None)
+        state = lifecycle() if callable(lifecycle) else "unknown"
+        if state != "active":
+            return f"Q5 motion_manager lifecycle={state}（需要 active）"
+        ready, fsm = q5_is_control_ready(self._client)
+        if not ready:
+            return (
+                f"Q5 /xbot_state 未就绪（state={fsm.get('state_label')}, "
+                f"fresh={fsm.get('fresh')}，需要新鲜的 READY/ACTIVE）"
+            )
+        snap = getattr(self._client, "snapshot", None)
+        joint_fresh = bool((snap() if callable(snap) else {}).get("fresh", False))
+        if not joint_fresh:
+            return "Q5 /joint_states 反馈不新鲜，拒绝执行底盘速度指令"
+        return ""
+
+    def _apply(self, values, _gripper=None) -> None:
+        vx, wz = float(values[0]), float(values[5])
+
+        with self._lock:
+            if self._paused or not self._running:
+                return
+            rotate_only = self._rotate_only
+            dry_run = self._dry_run
+
+        if self._transport.base_drive_active():
+            self.pause_for_explicit_command("base_drive_active")
+            return
+
+        if rotate_only and vx != 0.0:
+            with self._lock:
+                if self._suppressed_translations == 0:
+                    print(
+                        f"[loco_servo] rotate_only: 抑制平移 vx={vx:+.3f}，仅执行 wz={wz:+.3f}",
+                        flush=True,
+                    )
+                self._suppressed_translations += 1
+            vx = 0.0
+
+        problem = self._readiness_problem()
+        if problem:
+            with self._lock:
+                self._refused += 1
+                self._readiness_problem_msg = problem
+                count = self._refused
+                was_moving = self._hardware_moving
+            if count == 1 or count % 100 == 0:
+                print(f"[loco_servo] 拒绝执行（第 {count} 条）：{problem}", flush=True)
+            if was_moving:
+                self._hold("readiness_lost")
+            return
+
+        with self._lock:
+            self._readiness_problem_msg = ""
+            self._applied += 1
+            applied = self._applied
+
+        if dry_run:
+            if applied == 1 or applied % 50 == 0:
+                print(
+                    f"[loco_servo] DRY RUN Twist(vx={vx:+.3f}, wz={wz:+.3f}) "
+                    f"[#{applied}]",
+                    flush=True,
+                )
+            return
+
+        if vx == 0.0 and wz == 0.0:
+            self._hold("zero_command")
+            return
+
+        ok = self._transport.stream_velocity(vx, wz, self._command_lease_s)
+        with self._lock:
+            if ok:
+                self._hardware_moving = True
+            else:
+                self._publish_errors += 1
+                errs = self._publish_errors
+                if errs == 1 or errs % 100 == 0:
+                    print(
+                        f"[loco_servo] 底盘发布失败（第 {errs} 次）："
+                        f"vx={vx:+.3f}, wz={wz:+.3f}",
+                        flush=True,
+                    )
+
+    def _hold(self, reason: str = "", *, force_physical: bool = False) -> bool:
+        with self._lock:
+            self._holds += 1
+            dry_run = self._dry_run and not force_physical
+            sink = self._sink
+
+        if dry_run:
+            with self._lock:
+                self._hardware_moving = False
+            return True
+
+        ok = self._transport.stop()
+        with self._lock:
+            if ok:
+                self._hardware_moving = False
+            else:
+                self._stop_failures += 1
+                fails = self._stop_failures
+                if fails == 1 or fails % 50 == 0:
+                    print(
+                        f"[loco_servo] 零速停车未被确认（第 {fails} 次, reason={reason}）",
+                        flush=True,
+                    )
+        return ok
+
+    # ── info / telemetry ─────────────────────────────────────────────────────
+
+    def _state_name(self) -> str:
+        if self._running and not self._paused:
+            return "running"
+        if self._running:
+            return "paused"
+        return "idle"
+
+    def _interface(self) -> dict:
+        out = copy.deepcopy(self._descriptor_raw)
+        if self._dry_run:
+            out["dry_run"] = True
+        if self._rotate_only:
+            out["rotate_only"] = True
+        return out
+
+    def _info(self) -> dict:
+        with self._lock:
+            return {
+                "state": self._state_name(),
+                "input": self._input_topic,
+                "dry_run": self._dry_run,
+                "rotate_only": self._rotate_only,
+                "speed_preset": self._speed_preset,
+                "vx_limit": self._effective_vx_limit(),
+                "wz_limit": self._max_wz,
+                "require_fsm_ready": self._require_fsm_ready,
+                "command_lease_s": self._command_lease_s,
+                "suppressed_translations": self._suppressed_translations,
+                "applied": self._applied,
+                "holds": self._holds,
+                "refused": self._refused,
+                "publish_errors": self._publish_errors,
+                "stop_failures": self._stop_failures,
+                "readiness_problem": self._readiness_problem_msg,
+                "last_error": self._last_error,
+                "last": copy.deepcopy(self._last_command),
+                "inbox": self._inbox.info(),
+                "sink": self._sink.stats() if self._sink is not None else {},
+                "transport": self._transport.get_status(),
+                "control_interface": self._interface(),
+            }
+
+
+LocoServoPlugin = Plugin
+
+
+def make_plugin(plugin_config, namespace, executor, client):
+    return Plugin(plugin_config, namespace, executor, client)

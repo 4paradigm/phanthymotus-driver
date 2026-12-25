@@ -13,25 +13,21 @@ or media callbacks.
 from __future__ import annotations
 
 import math
-import multiprocessing as mp
-import os
-import queue
 import threading
 import time
 
+from base_transport import (
+    NODE,
+    TOPIC,
+    _CommandScheduler,
+    _SubprocDriver,
+    get_transport,
+)
 from control_contract import q5_active_status, q5_is_control_ready
 from q5_acp import notify as _acp_notify
 
-try:
-    import rclpy as _rclpy  # Verify availability before spawning the publisher process.
-    _HAS_RCLPY = True
-except Exception:
-    _HAS_RCLPY = False
-
 CARD = "base_drive"
 TYPE = "actuator"
-TOPIC = "/wr1_base_drive_controller/cmd_vel"
-NODE = "q5_base_drive"
 DESC = "Q5 底盘速度控制：前进、后退、左转、右转与高级速度组合；每次动作自动停车"
 
 
@@ -53,197 +49,6 @@ def _number(value, field: str):
     return value
 
 
-class _CommandScheduler:
-    """Apply ordered drive commands without losing a stop behind a move."""
-
-    def __init__(self, publish_rate: float, stop_repetitions: int):
-        self._period_s = 1.0 / publish_rate
-        self._stop_repetitions = stop_repetitions
-        self._active = None
-        self._stop_remaining = 0
-        self._next_publish_at = 0.0
-
-    def accept(self, command: dict, now: float):
-        kind = command.get("kind") if isinstance(command, dict) else None
-        if kind == "stop":
-            self._active = None
-            self._stop_remaining = self._stop_repetitions
-            self._next_publish_at = now
-        elif kind == "move":
-            duration_s = float(command.get("duration_s", 1.0))
-            self._active = {
-                "linear_x": float(command.get("linear_x", 0.0)),
-                "angular_z": float(command.get("angular_z", 0.0)),
-                "deadline": None if duration_s == -1.0 else now + duration_s,
-            }
-            self._stop_remaining = 0
-            self._next_publish_at = now
-
-    def next_output(self, now: float):
-        if now < self._next_publish_at:
-            return None
-        if self._active is not None:
-            if self._active["deadline"] is None or now < self._active["deadline"]:
-                self._next_publish_at = now + self._period_s
-                return self._active["linear_x"], self._active["angular_z"]
-            self._active = None
-            self._stop_remaining = self._stop_repetitions
-        if self._stop_remaining:
-            self._stop_remaining -= 1
-            self._next_publish_at = now + self._period_s
-            return 0.0, 0.0
-        return None
-
-
-# ── Subprocess launcher (CycloneDDS only — publishes TwistStamped) ───────────
-
-class _SubprocDriver:
-    """Spawn a CycloneDDS subprocess and send it commands via a Queue."""
-
-    def __init__(self, publish_rate: float, stop_repetitions: int, frame_id: str, enabled: bool = True):
-        self._ctx = mp.get_context("spawn")
-        self._cmd_q = self._ctx.Queue()
-        self._ready = self._ctx.Event()
-        self._publish_rate = publish_rate
-        self._stop_repetitions = stop_repetitions
-        self._frame_id = frame_id
-        self._enabled = enabled
-        self._proc = None
-        self._lock = threading.Lock()
-
-    def start(self):
-        """Spawn the publisher and wait until its ROS endpoint exists."""
-        if not self._enabled or not _HAS_RCLPY:
-            return False
-        with self._lock:
-            if self._proc is not None and self._proc.is_alive():
-                return self._ready.is_set()
-            self._ready.clear()
-            self._proc = self._ctx.Process(
-                target=_subproc_main,
-                args=(self._cmd_q, self._ready, self._publish_rate, self._stop_repetitions, self._frame_id),
-                name="q5_base_drive_subproc", daemon=True,
-            )
-            self._proc.start()
-            print(f"[base_drive] subproc started → pid={self._proc.pid}", flush=True)
-        if self._ready.wait(timeout=5.0):
-            return True
-        with self._lock:
-            if self._proc is not None and self._proc.is_alive():
-                self._proc.terminate()
-                self._proc.join(timeout=1.0)
-        return False
-
-    def move(self, linear_x: float, angular_z: float, duration_s: float):
-        if not self.start():
-            return False
-        self._cmd_q.put_nowait({
-            "kind": "move",
-            "linear_x": linear_x,
-            "angular_z": angular_z,
-            "duration_s": duration_s,
-        })
-        return True
-
-    def stop(self):
-        if not self.start():
-            return False
-        try:
-            self._cmd_q.put_nowait({"kind": "stop"})
-        except Exception:
-            return False
-        return True
-
-    def get_status(self) -> dict:
-        return {
-            "subproc_alive": self._proc.is_alive() if self._proc else False,
-            "subproc_pid": self._proc.pid if self._proc else None,
-            "publisher_ready": self._ready.is_set(),
-        }
-
-
-def _subproc_main(cmd_q: mp.Queue, ready: mp.Event, publish_rate: float, stop_repetitions: int,
-                  frame_id: str):
-    """Subprocess entry — CycloneDDS + Domain 211, publishes TwistStamped."""
-    os.environ["ROS_DOMAIN_ID"] = "211"
-    os.environ["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"
-    os.environ.pop("FASTDDS_BUILTIN_TRANSPORTS", None)
-    os.environ.setdefault("PYTHONUNBUFFERED", "1")
-
-    import signal
-
-    import rclpy
-    import rclpy.executors
-    from rclpy.node import Node
-    from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
-    from geometry_msgs.msg import TwistStamped
-
-    rclpy.init()
-    node = Node("q5_base_drive_subproc")
-    pub = node.create_publisher(
-        TwistStamped, "/wr1_base_drive_controller/cmd_vel",
-        QoSProfile(
-            reliability=ReliabilityPolicy.RELIABLE,
-            history=HistoryPolicy.KEEP_LAST,
-            depth=10,
-        ),
-    )
-    ready.set()
-
-    executor = rclpy.executors.SingleThreadedExecutor()
-    executor.add_node(node)
-
-    running = True
-
-    def _handle_sig(signum, frame):
-        nonlocal running
-        running = False
-
-    signal.signal(signal.SIGTERM, _handle_sig)
-    signal.signal(signal.SIGINT, _handle_sig)
-
-    last_log = time.time()
-
-    def _publish(linear_x: float, angular_z: float):
-        msg = TwistStamped()
-        # This Q5 controller rejects host-clock-stamped direct commands; its
-        # vendor CLI accepts the ROS zero timestamp and applies receipt time.
-        msg.header.frame_id = frame_id
-        msg.twist.linear.x = linear_x
-        msg.twist.angular.z = angular_z
-        pub.publish(msg)
-
-    scheduler = _CommandScheduler(publish_rate, stop_repetitions)
-
-    while running:
-        now = time.monotonic()
-        # Apply every queued command in arrival order before publishing. This
-        # makes move(-1) followed by stop resolve to zero velocity immediately.
-        try:
-            while True:
-                scheduler.accept(cmd_q.get_nowait(), now)
-        except queue.Empty:
-            pass
-        output = scheduler.next_output(now)
-        if output is not None:
-            _publish(*output)
-
-        # Health log every 10s
-        now = time.time()
-        if now - last_log >= 10.0:
-            last_log = now
-            node.get_logger().info("base_drive_subproc health OK")
-
-        executor.spin_once(timeout_sec=0.005)
-
-    for _ in range(stop_repetitions):
-        _publish(0.0, 0.0)
-        time.sleep(1.0 / publish_rate)
-
-    node.destroy_node()
-    rclpy.shutdown()
-
-
 # ── Plugin ───────────────────────────────────────────────────────────────────
 
 class Plugin:
@@ -256,9 +61,14 @@ class Plugin:
         self._publish_rate = float(plugin_config.get("publish_rate_hz", 10.0))
         self._stop_repetitions = int(plugin_config.get("stop_repetitions", 3))
         self._frame_id = str(plugin_config.get("frame_id", ""))
-        self._driver = _SubprocDriver(
-            self._publish_rate, self._stop_repetitions, self._frame_id, enabled=executor is not None,
+        self._driver = get_transport(
+            client,
+            publish_rate=self._publish_rate,
+            stop_repetitions=self._stop_repetitions,
+            frame_id=self._frame_id,
+            enabled=executor is not None,
         )
+        self._driver.register_base_drive(self)
         self._action_lock = threading.Lock()
         self._active_action = None
 
@@ -414,7 +224,12 @@ class Plugin:
                             status=self._control_status())
         return {"state": "ready", "safety": self._control_status()}
 
+    def is_moving(self) -> bool:
+        with self._action_lock:
+            return self._active_action is not None
+
     def stop(self):
+        self._driver.pause_servo_for_explicit("base_drive.stop")
         self._driver.stop()
         self._finish_active("cancelled", {"reason": "plugin_stopped"})
         return {"state": "idle"}
@@ -447,6 +262,7 @@ class Plugin:
 
     def _start_async_action(self, action: str, linear_x: float, angular_z: float,
                             angular_z_degps: float, duration_s: float, supplied_action_id=None):
+        self._driver.pause_servo_for_explicit(f"base_drive.{action}")
         self._cancel_for_replacement()
         if not self._driver.move(linear_x, angular_z, duration_s):
             return _failure("ROS_UNAVAILABLE",
@@ -483,6 +299,7 @@ class Plugin:
                     "active_command": active["command"] if active else None,
                     "safety": self._control_status()}
         if action in ("cancel", "stop"):
+            self._driver.pause_servo_for_explicit(f"base_drive.{action}")
             self._driver.stop()
             active = self._finish_active("cancelled", {"reason": "cancelled_by_request"})
             return {"ok": True, "state": "idle", "reason": "command",

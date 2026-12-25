@@ -51,6 +51,7 @@ class BridgeWorker:
         self._media_lock = threading.Lock()
         self._audio_q = self._ctx.Queue(maxsize=100)
         self._speaker_q = self._ctx.Queue(maxsize=64)
+        self._velocity_q = self._ctx.Queue(maxsize=4)
         self._proc = None
         self._debug = debug
         self._namespace = namespace
@@ -60,7 +61,7 @@ class BridgeWorker:
         self._proc = self._ctx.Process(
             target=_run_bridge_subprocess,
             args=(self._cmd_q, self._sensor_q, self._media_qs, self._audio_q, self._speaker_q,
-                  self._debug, self._namespace),
+                  self._velocity_q, self._debug, self._namespace),
             name="q5_bridge_worker", daemon=True,
         )
         self._proc.start()
@@ -116,6 +117,43 @@ class BridgeWorker:
         except Exception:
             return None
 
+    def configure_velocity_input(self, topic: str, generation: int = 0):
+        """Subscribe to a Domain 42 control/velocity topic (motus.control/1)."""
+        self._drain_velocity_queue()
+        try:
+            self._cmd_q.put_nowait({
+                "kind": "velocity_config",
+                "topic": str(topic),
+                "generation": int(generation),
+            })
+        except Exception:
+            pass
+
+    def clear_velocity_input(self):
+        """Unsubscribe from the Domain 42 control/velocity topic and flush queued frames."""
+        try:
+            self._cmd_q.put_nowait({"kind": "velocity_clear"})
+        except Exception:
+            pass
+        self._drain_velocity_queue()
+
+    def _drain_velocity_queue(self):
+        while True:
+            try:
+                self._velocity_q.get_nowait()
+            except Exception:
+                break
+
+    def pop_velocity_commands(self) -> list:
+        """Drain queued (generation, raw_json, received_monotonic) velocity frames."""
+        items = []
+        while True:
+            try:
+                items.append(self._velocity_q.get_nowait())
+            except Exception:
+                break
+        return items
+
     def shutdown(self):
         """Gracefully stop the bridge subprocess."""
         try:
@@ -130,7 +168,8 @@ class BridgeWorker:
 
 
 def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[str, mp.Queue],
-                           audio_q: mp.Queue, speaker_q: mp.Queue, debug: bool, namespace: str):
+                           audio_q: mp.Queue, speaker_q: mp.Queue, velocity_q: mp.Queue,
+                           debug: bool, namespace: str):
     """Subprocess entry point — runs in separate process with own DDS domain."""
     try:
         from common import logsafe
@@ -210,6 +249,9 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
     # a reliability negotiation mismatch or unnecessary retransmission delay.
     pub_mic = node.create_publisher(AudioChunk, f"{prefix}/mic/audio", QOS_AUDIO)
     speaker_sub = None
+    velocity_sub = None
+    velocity_generation = 0
+    velocity_frames_received = 0
     mic_frames_published = 0
     speaker_frames_received = 0
     speaker_duplicate_frames_dropped = 0
@@ -252,6 +294,28 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
                     f"speaker dropped {speaker_duplicate_frames_dropped} duplicate PCM frames")
         except Exception:
             pass
+
+    def _on_velocity(msg):
+        nonlocal velocity_frames_received
+        raw = getattr(msg, "data", "")
+        if not isinstance(raw, str) or len(raw) > 65536:
+            return
+        # Forward raw JSON verbatim — never rewrite producer stamp_ms / obs_stamp_ms.
+        entry = (velocity_generation, raw, time.monotonic())
+        try:
+            velocity_q.put_nowait(entry)
+        except queue.Full:
+            try:
+                velocity_q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                velocity_q.put_nowait(entry)
+            except queue.Full:
+                return
+        velocity_frames_received += 1
+        if velocity_frames_received == 1:
+            node.get_logger().info("velocity input received first control frame")
 
     node.get_logger().info(f"bridge publishers ready for namespace={namespace}")
     executor.add_node(node)
@@ -392,6 +456,31 @@ def _run_bridge_subprocess(cmd_q: mp.Queue, sensor_q: mp.Queue, media_qs: dict[s
                     AudioChunk, str(cmd["topic"]), _on_speaker, QOS_AUDIO)
                 node.get_logger().info(
                     f"speaker subscribed to {cmd['topic']} (BEST_EFFORT)")
+            elif isinstance(cmd, dict) and cmd.get("kind") == "velocity_config":
+                if velocity_sub is not None:
+                    node.destroy_subscription(velocity_sub)
+                    velocity_sub = None
+                while True:
+                    try:
+                        velocity_q.get_nowait()
+                    except Exception:
+                        break
+                velocity_generation = int(cmd.get("generation", 0))
+                velocity_frames_received = 0
+                velocity_sub = node.create_subscription(
+                    String, str(cmd["topic"]), _on_velocity, QOS_SENSOR)
+                node.get_logger().info(
+                    f"velocity subscribed to {cmd['topic']} (BEST_EFFORT, gen={velocity_generation})")
+            elif isinstance(cmd, dict) and cmd.get("kind") == "velocity_clear":
+                if velocity_sub is not None:
+                    node.destroy_subscription(velocity_sub)
+                    velocity_sub = None
+                while True:
+                    try:
+                        velocity_q.get_nowait()
+                    except Exception:
+                        break
+                node.get_logger().info("velocity subscription cleared")
             elif debug:
                 node.get_logger().debug(f"bridge cmd: {cmd}")
         except Exception:
