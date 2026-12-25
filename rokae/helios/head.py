@@ -178,6 +178,7 @@ class InexHeadSession(InexSocketSession):
         super().__init__(socket, HEAD_MOTION_PART)
         self.cancelled = cancelled
         self.next_beat = 0.0
+        self.load_state = None
         self.motion_requested = False
 
     async def rpc(self, method, params, timeout=None, *, check_feedback=None):
@@ -197,6 +198,8 @@ class InexHeadSession(InexSocketSession):
         self.owned = False
         if self.motion_requested:
             raise RuntimeError("iNex 控制权已转移，未确认头部停止，请立即在 HMI 核对头部状态")
+        if self.load_state:
+            raise RuntimeError("iNex 控制权已转移，未确认头部路点已清除，请在 HMI 核对，勿续跑")
         raise RuntimeError("iNex 控制权已转移，请在 HMI 核对头部状态")
 
     async def receive(self, timeout):
@@ -344,18 +347,24 @@ class InexHeadSession(InexSocketSession):
             self.control_transferred()
         # iNex reserves start_movetojoint for hold-to-run. Use the HMI's
         # non-looping joint trajectory protocol, one head target at a time.
+        # An unanswered load may have reached the controller. Until it has
+        # acknowledged our waypoint we cannot identify the queue as ours.
+        self.load_state = "unconfirmed"
         loaded = await self.rpc("robot/load_joint_waypoints", {
             "part": HEAD_MOTION_PART, "waypoints": [{"joints": target, "blend_deg": 0}],
             "speed_scale": speed_deg_s / HEAD_PTP_MAX_SPEED_DEG_S,
         })
         if type(loaded.get("status")) is not int or loaded["status"] != 0:
             raise InexRpcError("iNex did not acknowledge head waypoint load")
+        self.load_state = "loaded"
         if not self.owned:
             self.control_transferred()
         if self.check():
             raise RuntimeError("iNex planner became busy during head waypoint load")
         self.head_angles_deg()
         started = time.monotonic()
+        # From the first start attempt, even a lost reply requires braking.
+        self.load_state = None
         self.motion_requested = True
         reply = await self.rpc("robot/start_joint_waypoint_path", {
             "part": HEAD_MOTION_PART, "loop": 0,
@@ -415,6 +424,20 @@ class InexHeadSession(InexSocketSession):
             self.state.pop(JOINT)
         raise TimeoutError("未确认头部规划器停止")
 
+    async def _cancel_loaded_waypoint(self):
+        # Only remove our acknowledged, unstarted head waypoint. Do not use
+        # a cached lease after an interruption or another operator's takeover.
+        if self.load_state != "loaded":
+            raise InexRpcError("Cannot identify head waypoint after an unconfirmed load")
+        status = await self.rpc("session/status", {})
+        if not self.owned or status.get("mine") is not True or status.get("held") is not True:
+            self.control_transferred()
+        reply = await self.rpc("plan/cancel", {"part": HEAD_MOTION_PART},
+                               timeout=RPC_REPLY_TIMEOUT_S)
+        if "code" in reply and (type(reply["code"]) is not int or reply["code"] != 0):
+            raise InexRpcError("iNex rejected head waypoint cancellation")
+        self.load_state = None
+
     async def close(self):
         if not self.owned:
             # A takeover ends our authority, not necessarily the motion.
@@ -423,9 +446,15 @@ class InexHeadSession(InexSocketSession):
         try:
             if self.motion_requested:
                 await self.halt()
+            elif self.load_state:
+                await self._cancel_loaded_waypoint()
         except Exception as exc:
-            logger.error("Head robot/halt failed: %s", scrub(str(exc)) or type(exc).__name__)
-            failures.append("未确认头部停止，请立即在 HMI 核对头部状态")
+            if self.motion_requested:
+                logger.error("Head robot/halt failed: %s", scrub(str(exc)) or type(exc).__name__)
+                failures.append("未确认头部停止，请立即在 HMI 核对头部状态")
+            else:
+                logger.error("Head plan/cancel failed: %s", scrub(str(exc)) or type(exc).__name__)
+                failures.append("未确认头部路点已清除，请在 HMI 核对，勿续跑")
         finally:
             try:
                 await self.release_lease()

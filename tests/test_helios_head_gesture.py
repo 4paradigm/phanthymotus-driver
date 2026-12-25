@@ -716,6 +716,72 @@ def test_head_never_starts_an_unconfirmed_or_interrupted_load(condition, match):
     ]
     assert not session.motion_requested and not session.pending
 
+    unconfirmed = condition in {"rejected", "missing_status", "timeout"}
+    if condition == "takeover":
+        assert not session.owned
+        asyncio.run(session.close())
+        assert session.socket.send_json.await_count == 2
+        return
+    cleanup = [] if unconfirmed else [{"held": True, "mine": True}, {"status": 0}]
+    cleanup.extend([{}, {"mine": False}])
+    session.socket.receive_json.side_effect = [
+        {"id": i, "result": reply} for i, reply in enumerate(cleanup, 3)
+    ]
+    if unconfirmed:
+        with pytest.raises(RuntimeError, match="未确认头部路点已清除"):
+            asyncio.run(session.close())
+    else:
+        asyncio.run(session.close())
+        assert session.load_state is None
+    expected = [] if unconfirmed else [("session/status", {}), ("plan/cancel", {"part": 3})]
+    expected.extend([("session/release", {}), ("session/status", {})])
+    assert [(c.args[0]["method"], c.args[0]["params"])
+            for c in session.socket.send_json.await_args_list[2:]] == expected
+
+
+@pytest.mark.parametrize("ack", [
+    {}, {"ok": True}, {"status": False}, {"status": 1}, {"error_code": 9},
+    {"status": 0, "code": 1}, {"status": 0, "ok": False}, {"status": 0, "reject_reason": 4},
+    None,
+])
+def test_head_queue_cleanup_requires_positive_ack_and_releases(ack, monkeypatch):
+    monkeypatch.setattr(head, "RPC_REPLY_TIMEOUT_S", 0.05)
+    replies = {1: {"mine": True, "held": True}, 2: ack, 3: {}, 4: {"mine": False}}
+
+    async def receive(timeout):
+        request_id = socket.send_json.await_args.args[0]["id"]
+        if replies[request_id] is None:
+            await asyncio.sleep(timeout)
+            raise asyncio.TimeoutError
+        return {"id": request_id, "result": replies[request_id]}
+
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(side_effect=receive))
+    session = InexHeadSession(socket, threading.Event())
+    session.owned = True
+    session.next_beat = math.inf
+    session.load_state = "loaded"
+    with pytest.raises(RuntimeError, match="未确认头部路点已清除"):
+        asyncio.run(session.close())
+    assert [c.args[0]["method"] for c in socket.send_json.await_args_list] == [
+        "session/status", "plan/cancel", "session/release", "session/status",
+    ]
+    assert not session.owned and not session.pending
+
+
+@pytest.mark.parametrize("status", [
+    {"mine": False, "held": True}, {}, {"mine": 1, "held": True},
+    {"mine": True, "held": False}, {"mine": True},
+])
+def test_head_queue_cleanup_cannot_cancel_after_lease_loss(status):
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(return_value={"id": 1, "result": status}))
+    session = InexHeadSession(socket, threading.Event())
+    session.owned = True
+    session.load_state = "loaded"
+    with pytest.raises(RuntimeError, match="未确认头部路点已清除"):
+        asyncio.run(session.close())
+    assert not session.owned
+    assert [c.args[0]["method"] for c in socket.send_json.await_args_list] == ["session/status"]
+
 
 @pytest.mark.parametrize("reply", [
     {"status": 0, "motion_active": 0}, {"status": 0, "motion_active": True},
@@ -937,6 +1003,8 @@ def test_slow_power_reply_is_not_lost_during_heartbeat():
 @pytest.mark.parametrize(("interrupt", "power_case"), [
     (None, "already_powered"),
     ("stop", "already_powered"),
+    ("stop_after_load", "already_powered"),
+    ("cancel_rejected", "already_powered"),
     ("halt_rejected", "already_powered"),
     ("halt_timeout", "already_powered"),
     ("halt_bad_status", "already_powered"),
@@ -988,6 +1056,8 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
             result = {}
             if method == "session/status":
                 result = {"held": False, "mine": False}
+                if "robot/load_joint_waypoints" in sent and "session/release" not in sent:
+                    result = {"held": True, "mine": True}
                 if "session/release" in sent:
                     if release_error == "still_held":
                         result = {"held": True, "mine": True}
@@ -1046,6 +1116,12 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
                 assert waypoint["blend_deg"] == 0
                 self.loaded = waypoint["joints"]
                 result = {"status": 0}
+                if interrupt in ("stop_after_load", "cancel_rejected"):
+                    stops.append(driver.dispatch("stop", {}))
+            elif method == "plan/cancel":
+                assert params == {"part": 3}
+                assert self.loaded == [0, 12] and not motions
+                result = {"error_code": 1 if interrupt == "cancel_rejected" else 0}
             elif method == "robot/start_joint_waypoint_path":
                 assert params == {"part": 3, "loop": 0}
                 motions.append(self.loaded)
@@ -1119,27 +1195,36 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
         assert type(stops[0]["action_id"]) is str
         halt_failed = interrupt.startswith("halt_")
         final = driver.dispatch("stop", {})
-        if halt_failed or release_error:
+        if halt_failed or release_error or interrupt == "cancel_rejected":
             assert final == {"state": "error", "error": receipt["error"]}
         else:
             assert final == {"state": "idle"}
         if halt_failed:
             assert "未确认头部停止" in receipt["error"]
             assert "robot/halt failed" in caplog.text
+        if interrupt == "cancel_rejected":
+            assert "未确认头部路点已清除" in receipt["error"]
+            assert "plan/cancel failed" in caplog.text
     if release_error:
         assert "控制权已释放" in receipt["error"]
         assert "release failed" in caplog.text
     expected = "cancelled" if interrupt else "completed"
-    if release_error or failure or (interrupt and interrupt.startswith("halt_")):
+    if release_error or failure or interrupt == "cancel_rejected" or (interrupt and interrupt.startswith("halt_")):
         expected = "error"
     assert status == receipt["state"] == expected
+    queue_only = interrupt in ("stop_after_load", "cancel_rejected")
+    assert sent.count("plan/cancel") == int(queue_only)
     if failure:
         assert failure in receipt["error"]
         assert not motions
+    elif queue_only:
+        assert not motions
+        i = sent.index("robot/load_joint_waypoints")
+        assert sent[i:i + 4] == ["robot/load_joint_waypoints", "session/status", "plan/cancel", "session/release"]
     else:
         assert motions == ([[0, 12]] if interrupt else [[0, 12], [0, 0]])
     assert sent.count("robot/power_on") == (power_case in {"unpowered", "rejected", "estop_on_power"})
-    assert ("robot/halt" in sent) is bool(interrupt)
+    assert ("robot/halt" in sent) is bool(interrupt and not queue_only)
     if release_error in ("timeout", "rpc_error"):
         assert sent[-1] == "session/release"
     else:
