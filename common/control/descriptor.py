@@ -109,6 +109,14 @@ class Group:
 
 
 @dataclass(frozen=True)
+class RadialLimit:
+    """A shared norm bound across a set of descriptor axes."""
+
+    indices: tuple[int, ...]
+    max_norm: float
+
+
+@dataclass(frozen=True)
 class Descriptor:
     """A validated action space declaration.
 
@@ -148,6 +156,7 @@ class Descriptor:
     response: dict = field(default_factory=dict)
     raw: dict = field(default_factory=dict, repr=False)
     max_command_ttl_ms: float | None = None
+    radial_limits: tuple[RadialLimit, ...] = ()
 
     @property
     def has_force_torque(self) -> bool:
@@ -347,6 +356,10 @@ def parse_descriptor(raw: dict) -> Descriptor:
         if any(d <= 0 for d in max_delta):
             raise DescriptorError("descriptor.limits.max_delta_per_step must be positive")
 
+    radial_limits = _parse_radial_limits(
+        limits.get("radial"), joint_names=tuple(joint_names)
+    )
+
     zero_immediate = limits.get("zero_immediate", False)
     if not isinstance(zero_immediate, bool):
         raise DescriptorError("descriptor.limits.zero_immediate must be boolean")
@@ -444,7 +457,39 @@ def parse_descriptor(raw: dict) -> Descriptor:
         response=response,
         raw=dict(raw),
         max_command_ttl_ms=max_command_ttl,
+        radial_limits=radial_limits,
     )
+
+
+def _parse_radial_limits(raw, *, joint_names: tuple[str, ...]) -> tuple[RadialLimit, ...]:
+    """Parse shared norm envelopes declared by a driver descriptor."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise DescriptorError("descriptor.limits.radial must be a non-empty list or absent")
+    name_to_index = {name: index for index, name in enumerate(joint_names)}
+    parsed = []
+    for item_index, item in enumerate(raw):
+        where = f"descriptor.limits.radial[{item_index}]"
+        if not isinstance(item, dict):
+            raise DescriptorError(f"{where} must be an object")
+        axes = item.get("axes")
+        if not isinstance(axes, (list, tuple)) or len(axes) < 2:
+            raise DescriptorError(f"{where}.axes must contain at least two joint names")
+        if any(not isinstance(axis, str) or not axis for axis in axes):
+            raise DescriptorError(f"{where}.axes must contain non-empty strings")
+        if len(set(axes)) != len(axes):
+            raise DescriptorError(f"{where}.axes must not contain duplicates")
+        try:
+            indices = tuple(name_to_index[axis] for axis in axes)
+        except KeyError as exc:
+            raise DescriptorError(f"{where}.axes contains unknown joint {exc.args[0]!r}") from None
+        max_norm = item.get("max_norm")
+        if (isinstance(max_norm, bool) or not isinstance(max_norm, (int, float))
+                or not math.isfinite(float(max_norm)) or max_norm <= 0):
+            raise DescriptorError(f"{where}.max_norm must be a finite positive number")
+        parsed.append(RadialLimit(indices=indices, max_norm=float(max_norm)))
+    return tuple(parsed)
 
 
 def _parse_groups(raw, *, dof: int, default_mode: str = "") -> tuple:

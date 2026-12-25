@@ -12,6 +12,8 @@ import time
 from collections import deque
 from uuid import uuid4
 
+from servo_protocol import MAX_AGE_MS
+
 BMS_TOPIC = "/aima/hal/bms/state"
 RESTART_DELAY_S = 5
 DISCOVERY_S = 20
@@ -48,11 +50,24 @@ class LinkSession:
             self.outcome = self.tracker.update(common, time.monotonic())
 
     def handle(self, kind, rid, payload, deadline):
+        if kind == "velocity":
+            try:
+                if time.monotonic() >= deadline:
+                    result = {"accepted": False, "reason": "速度帧在厂家进程中已过期"}
+                else:
+                    if self.motion is None:
+                        result = {"accepted": False, "reason": "Q1 motion controller is unavailable"}
+                    else:
+                        result = self.motion.set_servo_velocity(payload)
+            except Exception as exc:  # malformed frames must not kill the vendor link
+                result = {"accepted": False, "reason": str(exc)}
+            self.send(("velocity_ack", rid, result))
+            return
         if kind == "reserve_teaching":
             # Covers locomotion workers and a preset whose reply missed its
             # caller's deadline (and therefore never entered _tracked).
             idle = (self.tracker is None and self.motion is not None
-                    and self.motion.state.get("busy") is False)
+                    and not self.motion.servo_active and self.motion.state.get("busy") is False)
             self.send(("reply", rid, {"body_idle": idle}))
             return
         if kind == "light":
@@ -89,10 +104,29 @@ class LinkSession:
                                      "message": "腰部保持中，请先用 waist 的 center 回正" if held
                                      else "移动指令仍在执行，请先停止移动"}))
             return
+        servo_guard = False
+        if self.motion is not None and kind in ("motion", "stop_motion"):
+            # A running preset already owns the guard. Reject a second preset
+            # before touching it, and let stop_motion keep ownership until
+            # tick() observes the original tracker finish.
+            if kind == "motion" and self.tracker is not None:
+                self.send(("reply", rid, {"state": "busy", "accepted": False,
+                                          "execution_confirmed": False,
+                                          "message": "上一个动作还在执行，本次未发送"}))
+                return
+            if not (kind == "stop_motion" and self.tracker is not None):
+                guard = self.motion.begin_external_motion()
+                if not guard.get("accepted"):
+                    self.send(("reply", rid, {"state": "busy", "accepted": False,
+                                              "execution_confirmed": False,
+                                              "message": guard.get("reason", "Q1 base is busy")}))
+                    return
+                servo_guard = True
         t = self.transport
-        t.deadline = deadline
-        controller = self._controller(t, lambda data: self.send(("progress", rid, data)))
+        controller = None
         try:
+            t.deadline = deadline
+            controller = self._controller(t, lambda data: self.send(("progress", rid, data)))
             if kind == "status":
                 result = controller.execute("info")
             elif kind == "stop_motion":
@@ -104,6 +138,9 @@ class LinkSession:
                 result = controller.execute("stop_motion")
                 if tracker is not None and result.get("state") != "accepted" and self.outcome is None:
                     tracker.interrupted = False
+                if servo_guard and tracker is None:
+                    self.motion.end_external_motion()
+                    servo_guard = False
             else:
                 action, action_id = payload
                 if self.tracker is not None:
@@ -115,12 +152,17 @@ class LinkSession:
                         original = (result.get("previous_action") or {}).get("value")
                         self.tracker = self._tracker_type(action, result, original, time.monotonic())
                         self.tracker_id, self.outcome = action_id, None
+                        servo_guard = False  # held until tick() reports completion
                         result = {**result, "tracking": action_id}
         finally:
             t.deadline = float("inf")
+            if servo_guard:
+                self.motion.end_external_motion()
         self.send(("reply", rid, result))
 
     def tick(self):
+        if self.motion is not None:
+            self.motion.servo_tick()
         if self.light is not None:
             self.light.tick()
         if self.tracker is None:
@@ -129,6 +171,8 @@ class LinkSession:
             self.outcome = self.tracker.update(None, time.monotonic())
         if self.outcome is not None:
             status, result = self.outcome
+            if self.motion is not None:
+                self.motion.end_external_motion()
             self.send(("done", self.tracker_id, status, result))
             self.tracker = self.tracker_id = self.outcome = None
 
@@ -264,6 +308,13 @@ class VendorLink:
         self._teaching_id = None  # Owned here, survives vendor-link child restarts.
         self._battery = None
         self._unreachable = None
+        self._velocity_latest = None
+        self._velocity_seq = 0
+        self._velocity_inflight = None
+        self._velocity_ack = None
+        self._velocity_rejections = 0
+        self._velocity_dropped = 0
+        self._velocity_drop_reasons = {}
         self.on_done = lambda action_id, status, result: None
 
     # -- lifecycle -------------------------------------------------------------
@@ -306,6 +357,30 @@ class VendorLink:
     def battery(self):
         return self._battery
 
+    def velocity_status(self):
+        with self._lock:
+            return {"last_ack": dict(self._velocity_ack) if self._velocity_ack else None,
+                    "rejected_count": self._velocity_rejections,
+                    "dropped_count": self._velocity_dropped,
+                    "dropped_reasons": dict(self._velocity_drop_reasons)}
+
+    def offer_velocity(self, command):
+        """Keep the newest frame and report whether the link accepted it."""
+        with self._lock:
+            if self._closing.is_set():
+                reason = "closing"
+            elif not self._ready:
+                reason = "not_ready"
+            elif self._teaching_id is not None:
+                reason = "teaching_reserved"
+            else:
+                self._velocity_seq += 1
+                self._velocity_latest = (self._velocity_seq, dict(command))
+                return True
+            self._velocity_dropped += 1
+            self._velocity_drop_reasons[reason] = self._velocity_drop_reasons.get(reason, 0) + 1
+            return False
+
     def cancel(self):
         """Stop a request in progress from sending any further SDK command."""
         self._cancel.set()
@@ -323,6 +398,7 @@ class VendorLink:
             # Reserve before probing the child so a manual movement cannot
             # queue behind the probe. Roll back on any failed or lost probe.
             self._teaching_id = action_id
+            self._velocity_latest = None
             conn = self._conn
         finally:
             self._lock.release()
@@ -447,17 +523,56 @@ class VendorLink:
                 self._conn, self._process = conn, process
             try:
                 while True:
-                    if conn.poll(.2):
+                    if conn.poll(.02):
                         self._route(conn.recv())
                     elif not process.is_alive():
                         break
+                    self._send_latest_velocity(conn)
             except (EOFError, OSError):
                 pass
             self._lost(process, conn)
             self._closing.wait(RESTART_DELAY_S)
 
+    def _send_latest_velocity(self, conn):
+        with self._lock:
+            if self._closing.is_set() or self._velocity_inflight is not None or self._velocity_latest is None:
+                return
+            seq, command = self._velocity_latest
+            self._velocity_latest = None
+            self._velocity_inflight = (seq, command["seq"])
+            deadline = time.monotonic() + MAX_AGE_MS / 1000
+        # Keep the shared lock out of the potentially blocking pipe write. The
+        # inflight marker prevents a newer frame from overtaking this one.
+        try:
+            conn.send(("velocity", seq, command, deadline))
+        except (BrokenPipeError, OSError):
+            with self._lock:
+                if self._velocity_inflight is not None and self._velocity_inflight[0] == seq:
+                    self._velocity_inflight = None
+                    if self._velocity_latest is None and not self._closing.is_set():
+                        self._velocity_latest = (seq, command)
+            raise
+
     def _route(self, event):
         kind = event[0]
+        if kind == "velocity_ack":
+            _, rid, result = event
+            with self._lock:
+                if self._velocity_inflight is None or self._velocity_inflight[0] != rid:
+                    return  # Late acknowledgements cannot change the current status.
+                _, frame_seq = self._velocity_inflight
+                self._velocity_inflight = None
+                previous = self._velocity_ack
+                accepted = result["accepted"]
+                reason = result.get("reason")
+                self._velocity_ack = {"seq": frame_seq, "accepted": accepted, "reason": reason}
+                if not accepted:
+                    self._velocity_rejections += 1
+                count = self._velocity_rejections
+            if not accepted and (previous is None or previous["accepted"]
+                                 or previous["reason"] != reason or count % 100 == 0):
+                print(f"[loco_servo] vendor rejected velocity frame (total {count}): {reason}", flush=True)
+            return
         if kind == "battery":
             self._battery = event[1]
         elif kind == "unreachable":
@@ -496,6 +611,9 @@ class VendorLink:
         with self._lock:
             self._ready = False
             self._conn = self._process = None
+            self._velocity_inflight = None
+            self._velocity_latest = None
+            self._velocity_ack = None
             pending, self._pending = self._pending, {}
             tracked, self._tracked = self._tracked, set()
         if not self._closing.is_set() and self._unreachable is None:

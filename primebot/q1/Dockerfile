@@ -23,30 +23,32 @@ RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1
 WORKDIR /work
 COPY deploy/service.yml deploy/camera-relay.yml /deploy/
 COPY common/ common/
-COPY camera_rgb.py camera_isp.py camera_relay.py primebot/q1/
-COPY main.py battery.py led.py led_robot.py loco_state.py loco.py motion.py relative_motion.py waist.py acp.py action_recording.py recording_robot.py \
-     vendor_link.py sdk_network.py imu.py imu_source.py preset_postures.py preset_robot.py mic.py tts.py \
-     joints.py joints_reader.py skeleton_model.py expression.py vision_capture.py config.yaml primebot/q1/
+# Copy all Q1 Python modules, including camera_isp.py, camera_rgb.py,
+# camera_relay.py and loco_servo.py. A wildcard keeps the image in sync when a
+# new card is added.
+COPY *.py primebot/q1/
+COPY config.yaml primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py
 RUN /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && python3 -c "from aimdk_msgs.srv import PlayTts, GetVolume, SetVolume, StopTtsTraceId; from aimdk_msgs.msg import TtsStatus; from rclpy.type_support import check_for_type_support; [check_for_type_support(t) for t in (PlayTts, GetVolume, SetVolume, StopTtsTraceId, TtsStatus)]"'
-ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-# The review runner starts Python directly with its own PYTHONPATH and does
-# not source the ROS setup scripts. Expose the overlays through env vars for
-# ament/DDS and through a .pth file so imports survive a PYTHONPATH override.
+# Keep inherited ROS/CUDA paths and expose each installed overlay even when the
+# review runner invokes Python directly with its own PYTHONPATH.
 ENV AMENT_PREFIX_PATH=/q1_ws/install/aimdk_msgs:/ros_ws/install/audio_msgs:/ros_ws/install:/opt/ros/humble:$AMENT_PREFIX_PATH \
     LD_LIBRARY_PATH=/q1_ws/install/aimdk_msgs/lib:/ros_ws/install/audio_msgs/lib:/ros_ws/install/lib:/opt/ros/humble/lib:$LD_LIBRARY_PATH \
-    ROS_DISTRO=humble
-RUN printf '%s\n' \
-      /work \
-      /q1_ws/install/aimdk_msgs/local/lib/python3.10/dist-packages \
-      /q1_ws/install/aimdk_msgs/lib/python3.10/site-packages \
-      /ros_ws/install/audio_msgs/local/lib/python3.10/dist-packages \
-      /ros_ws/install/audio_msgs/lib/python3.10/site-packages \
-      /ros_ws/install/local/lib/python3.10/dist-packages \
-      /ros_ws/install/lib/python3.10/site-packages \
-      /opt/ros/humble/local/lib/python3.10/dist-packages \
-      /opt/ros/humble/lib/python3.10/site-packages \
-      > /usr/local/lib/python3.10/dist-packages/q1_ros_overlays.pth
+    PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DISTRO=humble
+RUN for site in /usr/local/lib/python3.10/dist-packages /usr/lib/python3/dist-packages; do \
+      mkdir -p "$site" && \
+      printf '%s\n' \
+        /work \
+        /q1_ws/install/aimdk_msgs/local/lib/python3.10/dist-packages \
+        /q1_ws/install/aimdk_msgs/lib/python3.10/site-packages \
+        /ros_ws/install/audio_msgs/local/lib/python3.10/dist-packages \
+        /ros_ws/install/audio_msgs/lib/python3.10/site-packages \
+        /ros_ws/install/local/lib/python3.10/dist-packages \
+        /ros_ws/install/lib/python3.10/site-packages \
+        /opt/ros/humble/local/lib/python3.10/dist-packages \
+        /opt/ros/humble/lib/python3.10/site-packages \
+        > "$site/q1_ros_overlays.pth"; \
+    done
 RUN PYTHONPATH=/work /usr/bin/python3 - <<'PY'
 from pathlib import Path
 from ament_index_python.packages import get_package_share_directory
@@ -54,7 +56,7 @@ from aimdk_msgs.msg import Bms
 from rclpy.type_support import check_for_type_support
 
 check_for_type_support(Bms)
-if Path("/ros_ws/install").is_dir():
+if Path("/ros_ws/install/audio_msgs").is_dir():
     from audio_msgs.msg import AudioChunk
     check_for_type_support(AudioChunk)
 profile = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
@@ -62,7 +64,8 @@ if not profile.is_file():
     raise FileNotFoundError(profile)
 PY
 ENV HOME=/tmp ROS_LOG_DIR=/tmp/q1-ros-log
-RUN command -v parec >/dev/null && /bin/bash -ec 'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
+RUN command -v parec >/dev/null && /bin/bash -ec \
+    'source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && /usr/bin/python3 -c "from audio_msgs.msg import AudioChunk"'
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null && gst-inspect-1.0 videoscale >/dev/null \
     && /usr/bin/python3 -c "from primebot.q1 import camera_rgb, camera_relay"

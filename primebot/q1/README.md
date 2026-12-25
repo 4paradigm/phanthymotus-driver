@@ -104,6 +104,69 @@ The display stream is `/primebot_q1/loco/state` (`data/json`). The standard
 freshness and the card publishes at up to 10 Hz. Replace any saved `odom` card
 with `loco_state` and reconnect its display stream.
 
+## Continuous velocity card
+
+Add **Actuator → `loco_servo`** from the PrimeBot Q1 Explorer Bundle on port
+`15748`. Connect a `control/velocity` producer such as `navi`, or supply an
+absolute `input_topic` on the Core DDS domain. The card expects `motus.control/1`
+`twist` frames. It validates source priority, sequence, observation freshness,
+command TTL, and slew. After arbitration, the shared `ControlSink` step-clamps admitted values,
+then applies the radial norm check to the clamped vector. A command is rejected only
+when that applied vector still exceeds the declared `0.30 m/s` envelope. The source
+keeps ownership and sequence state when a frame is rejected because arbitration is
+committed only after the apply callback succeeds. Yaw changes
+are clamped per step and values above the `0.30 rad/s` envelope are rejected once
+step clamping cannot bring them within the limit. Nonzero `vz`, `wx`, or `wy` are
+rejected.
+The descriptor leaves `min_magnitude` at zero because Q1 deadband has not been
+measured; gait deadband handling remains with the controller. The `0.20` step
+value is an estimated `MAX_ACCEL_STEP`, not a measured deadband.
+
+`start` defaults to live vendor output. Set `Q1_ENABLE_LIVE_SERVO=0` for dry-run.
+Only use live mode during attended commissioning with a clear movement area and
+an operator at the emergency stop.
+Agent Core starts connected cards with their input topic and does not forward
+additional start switches. In dry-run mode `info` reports simulated output and
+command status. Accepted live frames pass through the Q1 Driver's
+existing vendor process pipe. The shared sink owns frame freshness and speed policy;
+the vendor controller checks the motion state, fresh upright biped telemetry, and
+chassis ownership before sending a command. If Q1 is safely standing in a switch-ready
+biped mode such as `BIPED_CUSTOM_UPPER`, the first nonzero servo frame starts one
+asynchronous transition to `BIPED_WALK_RUN`; no velocity is sent until both native
+and RPC state confirm WALK. The link remains responsive during this handoff, and a
+fresh zero frame cancels it. `loco`, `loco_relative_move`, and `preset_postures` share this chassis
+with `loco_servo`. All three base motion tools expose the same interrupt path;
+a motion interrupt calls `stop_move` on the timed and relative cards and pauses
+the velocity stream, while full interrupt uses the same stop actions. A platform
+interrupt pauses the subscription and sends zero;
+`resume` keeps the same subscription. A fresh zero frame is still required to
+re-arm after another motion card takes ownership of the chassis.
+
+`stop` sends zero in live mode and destroys the subscription. The shared `ControlSink` watchdog enters a
+recoverable hold on expiry. The vendor process has an independent command lease.
+The current values are commissioning starting points and have not been measured
+on a Q1 or confirmed against a Q1 vendor safety specification.
+
+| Limit | Current value | Basis |
+| --- | --- | --- |
+| Minimum command magnitude | `0` | Q1 deadband has not been measured; controller owns gait deadband |
+| Linear and yaw caps | `0.30 m/s` and `0.30 rad/s` | Initial software envelope, not Q1-validated |
+| Command lease | `300 ms` | Starting value copied from the R1 watchdog, not Q1-validated |
+| Observation age | `500 ms` | Matches Q1 Navi object-detection cadence; independent from the command watchdog |
+
+At the linear cap, the 300 ms command lease permits 9 cm of constant-speed travel before braking. Observation age is intentionally 500 ms because Q1 object detections arrive at about 4 Hz; the shorter lease still zeros the output when commands stop.
+The software envelope and deadband remain unvalidated on Q1. `info` reports
+`envelope_validated_on_q1=false` and `deadband_validated_on_q1=false` until an
+attended commissioning run records live start and motion, stream-loss/watchdog
+stop, explicit stop, handoff to `loco` and preset motion, command/observation
+timing, and measured stopping distance. Only use live mode with an operator at
+the emergency stop and a clear movement area.
+`info.output` reports the velocity accepted by the sink; gait deadband remains
+controller-owned and unvalidated on Q1. A newly started stream reports `idle` until its first command.
+While the watchdog holds or stands down, `info.state` reports
+`holding` or `stood_down` instead of `running`.
+
+
 ## Factory motions with `preset_postures`
 
 In Core, add **Actuator → preset_postures** and select an action from the dropdown.
@@ -617,20 +680,26 @@ default true) and are video-only otherwise.
 
 ## Tests
 
-The unit tests, including the microphone capture and lifecycle tests, need no ROS and run
-anywhere, from the repository root:
+The ROS-free admission and shared-sink checks run on a laptop:
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests --ignore=primebot/q1/tests/test_battery.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_control_sink.py -q
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests/test_loco_servo.py primebot/q1/tests/test_motion_servo.py primebot/q1/tests/test_vendor_link.py -q
 ```
 
-Three tests run inside the driver image, against local publishers on isolated domains and
-never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
-process), `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
-`McCommonState` playback states: a gesture completing, a routine interrupted by
-`stop_motion`, a basic posture settling) and `test_waist_robot.py` (a simulated MC on domains
-91/92 for `waist`: a full turn, a stop during the transition and during the hold, a lift, the mode being taken away,
-missing joint state, no command subscriber and exclusion against `loco`):
+The battery, full locomotion, waist, DDS and vendor-message integration tests require ROS 2
+Humble and the compiled overlays. The suite runs against local publishers on isolated domains
+and never a real robot. Run it in a pre-provisioned test runner image with the test-only
+requirements (`pytest` and `jsonschema`) installed. The driver-image integration tests cover
+`test_battery.py` (a BMS publisher on domains 87/88), `test_dds_link.py` (a fake Q1 controller
+on domain 93) and `test_waist_robot.py` (a simulated MC on domains 91/92, including transition,
+hold, safety and exclusion cases):
+
+```bash
+docker run --rm \
+  -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
+  <pre-provisioned test runner image> bash -ec '/usr/bin/python3 -m pytest -q /work/primebot/q1/tests'
+```
 
 ```bash
 docker run --rm --network none \
@@ -640,11 +709,17 @@ docker run --rm --network none \
     Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_waist_robot.py'
 ```
 
-The image registers its ROS and overlay paths both through environment variables and a
-`.pth` file, so plain `python3` finds `rclpy`, `aimdk_msgs` and `audio_msgs` without
-sourcing `setup.bash` — including when a runner replaces `PYTHONPATH`, as the review
-runner does.
+The optional fake-controller DDS integration test runs separately with `Q1_RUN_DDS_TESTS=1`:
 
+```bash
+docker run --rm --network none -e Q1_RUN_DDS_TESTS=1 \
+  -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
+  <driver image> /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py
+```
+
+The image registers ROS 2 and both installed overlays through environment variables,
+`.pth` files. Direct `/usr/bin/python3` calls can import `rclpy`, `aimdk_msgs` and
+`audio_msgs` even when a runner replaces `PYTHONPATH`.
 ## joints card
 
 Read-only 22-joint skeleton stream. The `model` resource serves only kinematics from an operator-installed local URDF; visual meshes are stripped. No vendor model is distributed in Git or the image.

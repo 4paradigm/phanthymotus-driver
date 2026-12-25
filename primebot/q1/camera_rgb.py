@@ -11,7 +11,15 @@ from threading import Event, Lock, Thread
 
 from common.camera_info import build as camera_info
 from common.vendor_runtime import action_schema, tool
-from primebot.q1.camera_isp import check_isp_device, isp_command, isp_settings, isp_tcp_address, stop_capture
+from primebot.q1.camera_isp import (
+    ISP_HEIGHT,
+    ISP_WIDTH,
+    check_isp_device,
+    isp_command,
+    isp_settings,
+    isp_tcp_address,
+    stop_capture,
+)
 
 
 FRAME_ID = "primebot_q1_head_camera_optical"
@@ -168,6 +176,12 @@ class CameraRgbCard:
         self.dimensions = (None, None)
         self.error = None
 
+    def _declared_dimensions(self):
+        """Return the dimensions fixed by the ISP pipeline before first frame."""
+        width = min(self.max_width, ISP_WIDTH)
+        height = ISP_HEIGHT * width // (2 * ISP_WIDTH) * 2
+        return width, height
+
     def get_tool(self):
         return tool(
             self.PREFIX, "sensor",
@@ -275,6 +289,9 @@ class CameraRgbCard:
             if self.thread is not None:
                 state = "running" if available else "reconnecting" if self.error or age is not None else "starting"
             width, height = self.dimensions if available else (None, None)
+            declared_width, declared_height = self.dimensions
+            if not declared_width or not declared_height:
+                declared_width, declared_height = self._declared_dimensions()
             return {
                 "state": state, "available": available, "autostart": self.autostart,
                 "frame_count": self.frame_count, "width": width, "height": height,
@@ -284,7 +301,7 @@ class CameraRgbCard:
                 "error": self.error if self.has_source else DEVICE_REQUIRED,
                 "topic_out": self.outputs,
                 "camera_info": [camera_info(topic=self.topic, id="primebot/q1/camera_rgb-isp", format=JPEG,
-                                            width=width, height=height, source="unknown",
+                                            width=declared_width, height=declared_height, source="unknown",
                                             pipeline=["v4l2", "videorate", "scale", "jpeg"])],
             }
 

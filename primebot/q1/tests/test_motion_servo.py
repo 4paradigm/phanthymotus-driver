@@ -1,0 +1,322 @@
+"""Q1 servo ownership guards without ROS nodes or robot hardware."""
+import importlib.util
+from pathlib import Path
+import sys
+import threading
+from types import ModuleType
+import unittest
+from unittest.mock import Mock, patch
+
+Q1 = Path(__file__).resolve().parents[1]
+ROOT = Q1.parents[1]
+sys.path.insert(0, str(Q1))
+sys.path.insert(0, str(ROOT))
+
+
+def stub_module(name, **attributes):
+    module = ModuleType(name)
+    for key, value in attributes.items():
+        setattr(module, key, value)
+    module.__path__ = []
+    return module
+
+
+def load_motion_module():
+    class Stub:
+        pass
+
+    msg = stub_module("aimdk_msgs.msg", **{
+        name: type(name, (), {}) for name in (
+            "CommonState", "JointCommand", "JointStateArray", "McActionStatus", "McCustomJointCommand",
+            "McFormState", "McInputAction", "McLocomotionVelocity")
+    })
+    msg.McInputAction.INPUTACTION_ADD = 1
+    msg.McInputAction.INPUTACTION_DELETE = 2
+    srv = stub_module("aimdk_msgs.srv", **{
+        name: type(name, (), {}) for name in ("GetMcAction", "SetMcAction", "SetMcInputSource")
+    })
+    qos = stub_module("rclpy.qos", QoSProfile=Stub, ReliabilityPolicy=Stub,
+                       qos_profile_sensor_data=Stub())
+    rclpy = stub_module("rclpy", create_node=lambda *_args, **_kwargs: None, qos=qos)
+    executors = stub_module("rclpy.executors", SingleThreadedExecutor=Stub)
+    aimdk = stub_module("aimdk_msgs", msg=msg, srv=srv)
+    spec = importlib.util.spec_from_file_location("_q1_motion_servo_test", Q1 / "motion.py")
+    module = importlib.util.module_from_spec(spec)
+    replacements = {
+        "rclpy": rclpy,
+        "rclpy.executors": executors,
+        "rclpy.qos": qos,
+        "aimdk_msgs": aimdk,
+        "aimdk_msgs.msg": msg,
+        "aimdk_msgs.srv": srv,
+    }
+    with patch.dict(sys.modules, replacements):
+        spec.loader.exec_module(module)
+    return module
+
+
+class MotionServoOwnershipTest(unittest.TestCase):
+    def controller(self, motion_module):
+        controller = motion_module.MotionController.__new__(motion_module.MotionController)
+        controller.lock = threading.Lock()
+        controller.state = {"state": "idle", "busy": False}
+        controller.held = None
+        controller.pending = None
+        controller.servo_enabled = True
+        controller.servo_last_seq = 10
+        controller.servo_external_motion = True
+        controller.servo_transitioning = False
+        controller.servo_transition_cancel = threading.Event()
+        controller.servo_transition_generation = 0
+        controller.servo_transition_thread = None
+        controller.servo_transition_error = None
+        controller.servo_active = False
+        controller.servo_rearm_required = False
+        controller.servo_velocity = (0.2, 0.0, 0.0)
+        controller.servo_deadline = 0.0
+        controller.servo_last_publish = 0.0
+        return controller
+
+    def test_posture_guard_rejects_velocity_and_consumes_sequence(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        frame = {"seq": 11, "values": [0.2, 0.0, 0.0]}
+        with patch.object(motion_module, "validate_frame", return_value=None):
+            rejected = controller.set_servo_velocity(frame)
+            replayed = controller.set_servo_velocity(frame)
+
+        self.assertFalse(rejected["accepted"])
+        self.assertIn("姿态动作", rejected["reason"])
+        self.assertEqual(controller.servo_last_seq, 11)
+        self.assertFalse(replayed["accepted"])
+        self.assertIn("序号回退或重复", replayed["reason"])
+
+    def test_stop_move_keeps_interrupt_rpc_alive_when_zero_publish_fails(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.servo_external_motion = False
+        controller.servo_active = True
+        controller.cancel = Mock()
+
+        with patch.object(controller, "_stop_servo_locked", side_effect=RuntimeError("publisher gone")):
+            result = controller.handle("stop_move", {"_tool_name": "loco"})
+
+        self.assertEqual(result["state"], "idle")
+        self.assertTrue(controller.servo_rearm_required)
+        controller.cancel.set.assert_not_called()
+
+    def test_failed_loco_precondition_does_not_require_servo_rearm(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.disabled_tools = set()
+        controller.cancel = Mock()
+        controller.servo_external_motion = False
+        controller.servo_active = True
+
+        def stop_servo():
+            controller.servo_active = False
+
+        with patch.object(controller, "_stop_servo_locked", side_effect=stop_servo) as stop_servo_mock, \
+             patch.object(controller, "standing_mode", side_effect=ValueError("not standing")), \
+             patch.object(motion_module, "Thread") as worker:
+            result = controller.handle("move", {"_tool_name": "loco", "duration": 1.0, "publish_duration": 1.0})
+        self.assertEqual(result["state"], "failed")
+        self.assertFalse(controller.servo_active)
+        self.assertFalse(controller.servo_rearm_required)
+        stop_servo_mock.assert_called_once()
+        worker.assert_not_called()
+
+    def test_loco_handoff_stop_failure_returns_normal_motion_error(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.disabled_tools = set()
+        controller.cancel = Mock()
+        controller.servo_external_motion = False
+        controller.servo_active = True
+
+        with patch.object(controller, "_stop_servo_locked", side_effect=RuntimeError("publisher gone")) as stop, \
+             patch.object(controller, "standing_mode", side_effect=ValueError("not standing")), \
+             patch.object(motion_module, "Thread") as worker:
+            result = controller.handle("move", {"_tool_name": "loco", "duration": 1.0, "publish_duration": 1.0})
+
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["error"], "not standing")
+        stop.assert_called_once()
+        worker.assert_not_called()
+
+    def test_accepted_loco_action_requires_servo_rearm(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.disabled_tools = set()
+        controller.cancel = Mock()
+        controller.servo_external_motion = False
+        with patch.object(controller, "standing_mode"), patch.object(motion_module, "Thread") as worker:
+            result = controller.handle("move", {"_tool_name": "loco", "duration": 1.0, "publish_duration": 1.0})
+        self.assertTrue(result["accepted"])
+        self.assertTrue(controller.servo_rearm_required)
+        worker.return_value.start.assert_called_once()
+
+    def test_loco_worker_sets_rearm_before_start_and_releases_after_success(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.disabled_tools = set()
+        controller.cancel = threading.Event()
+        controller.servo_external_motion = False
+        worker = Mock()
+        worker.start.side_effect = lambda: self.assertTrue(controller.servo_rearm_required)
+        with patch.object(controller, "standing_mode"), patch.object(motion_module, "Thread", return_value=worker):
+            result = controller.handle("move", {"_tool_name": "loco", "duration": 1.0, "publish_duration": 1.0})
+        self.assertTrue(result["accepted"])
+        self.assertTrue(controller.servo_rearm_required)
+
+        completion = Mock()
+        completion.__enter__ = Mock(return_value=completion)
+        completion.__exit__ = Mock(return_value=False)
+        controller.pending = completion
+        with patch.object(controller, "move", return_value={}):
+            controller.run("move", {})
+
+        self.assertFalse(controller.servo_rearm_required)
+        self.assertEqual(controller.state["state"], "completed")
+        completion.send.assert_called_once()
+
+    def test_failed_loco_worker_keeps_servo_rearm_guard(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.state = {"state": "publishing", "busy": True}
+        controller.active_tool = "loco"
+        controller.servo_rearm_required = True
+        controller.cancel = threading.Event()
+        completion = Mock()
+        completion.__enter__ = Mock(return_value=completion)
+        completion.__exit__ = Mock(return_value=False)
+        controller.pending = completion
+        with patch.object(controller, "move", side_effect=RuntimeError("cleanup failed")):
+            controller.run("move", {})
+
+        self.assertTrue(controller.servo_rearm_required)
+        self.assertEqual(controller.state["state"], "failed")
+
+    def test_guard_has_single_owner_until_explicit_release(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.servo_external_motion = False
+
+        self.assertTrue(controller.begin_external_motion()["accepted"])
+        self.assertTrue(controller.servo_external_motion)
+        second = controller.begin_external_motion()
+        self.assertFalse(second["accepted"])
+        controller.end_external_motion()
+        self.assertFalse(controller.servo_external_motion)
+
+    def test_lease_expiry_publishes_zero_before_releasing_input_source(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.servo_external_motion = False
+        controller.servo_active = True
+        controller.servo_deadline = 9.0
+        events = []
+        controller.publish = lambda velocity: events.append(("publish", velocity))
+        controller.input_source = lambda action, **kwargs: events.append(("source", action))
+
+        with patch.object(motion_module.time, "monotonic", return_value=10.0):
+            controller.servo_tick()
+
+        self.assertEqual(events, [("publish", motion_module.ZERO),
+                                  ("source", motion_module.McInputAction.INPUTACTION_DELETE)])
+        self.assertFalse(controller.servo_active)
+        self.assertEqual(controller.servo_velocity, motion_module.ZERO)
+
+    def test_servo_tick_contains_stop_failures_on_expiry_and_guard_errors(self):
+        motion_module = load_motion_module()
+        for expired in (True, False):
+            with self.subTest(expired=expired):
+                controller = self.controller(motion_module)
+                controller.servo_external_motion = False
+                controller.servo_active = True
+                controller.servo_deadline = 9.0 if expired else 20.0
+                with patch.object(motion_module.time, "monotonic", return_value=10.0), \
+                     patch.object(controller, "_servo_ready", side_effect=RuntimeError("guard failed")), \
+                     patch.object(controller, "_stop_servo_locked", side_effect=RuntimeError("stop failed")), \
+                     patch("builtins.print") as log:
+                    controller.servo_tick()
+                self.assertTrue(log.called)
+
+
+    def test_non_walk_velocity_starts_one_async_walk_transition(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.servo_external_motion = False
+        info = type("Info", (), {"action_desc": "BIPED_CUSTOM_UPPER"})()
+        frame = {"seq": 11, "values": [0.2, 0.0, 0.0]}
+        with patch.object(controller, "_servo_ready", side_effect=ValueError("not WALK")), \
+             patch.object(controller, "standing_mode", return_value=info), \
+             patch.object(controller, "_start_servo_transition_locked") as start, \
+             patch.object(motion_module, "validate_frame", return_value=None):
+            result = controller.set_servo_velocity(frame)
+
+        self.assertFalse(result["accepted"])
+        self.assertIn("切换到已就绪的 WALK", result["reason"])
+        start.assert_called_once_with()
+
+    def test_zero_velocity_cancels_pending_walk_transition(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.servo_external_motion = False
+        controller.servo_transitioning = True
+        controller.servo_transition_cancel = threading.Event()
+        frame = {"seq": 11, "values": [0.0, 0.0, 0.0]}
+        with patch.object(controller, "_cancel_servo_transition_locked") as cancel, \
+             patch.object(motion_module, "validate_frame", return_value=None):
+            result = controller.set_servo_velocity(frame)
+
+        self.assertTrue(result["accepted"])
+        self.assertTrue(result["stopped"])
+        cancel.assert_called_once_with()
+
+    def test_transition_worker_releases_gate_after_success(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.servo_external_motion = False
+        controller.servo_transitioning = True
+        controller.servo_transition_generation = 4
+        controller.servo_transition_thread = object()
+        cancel = threading.Event()
+        with patch.object(controller, "prepare_walking") as prepare:
+            controller._run_servo_transition(4, cancel)
+
+        prepare.assert_called_once_with(cancel_event=cancel)
+        self.assertFalse(controller.servo_transitioning)
+        self.assertIsNone(controller.servo_transition_thread)
+        self.assertIsNone(controller.servo_transition_error)
+
+    def test_servo_source_lease_uses_an_int32_timeout(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.servo_external_motion = False
+        frame = {"seq": 11, "values": [0.2, 0.0, 0.2]}
+        with patch.object(controller, "_servo_ready"), \
+             patch.object(controller, "input_source") as input_source, \
+             patch.object(controller, "_publish_servo_locked"), \
+             patch.object(motion_module, "validate_frame", return_value=None):
+            result = controller.set_servo_velocity(frame)
+
+        self.assertTrue(result["accepted"])
+        input_source.assert_called_once_with(
+            motion_module.McInputAction.INPUTACTION_ADD, timeout_ms=300,
+            call_timeout_sec=motion_module.SERVO_SOURCE_RPC_TIMEOUT_S)
+        self.assertIs(type(input_source.call_args.kwargs["timeout_ms"]), int)
+
+    def test_servo_source_cleanup_uses_a_short_rpc_timeout(self):
+        motion_module = load_motion_module()
+        controller = self.controller(motion_module)
+        controller.servo_active = True
+        controller.publish = lambda _velocity: None
+        with patch.object(controller, "input_source") as input_source:
+            controller._stop_servo_locked()
+        input_source.assert_called_once_with(motion_module.McInputAction.INPUTACTION_DELETE,
+                                             missing_ok=True, call_timeout_sec=0.1)
+
+
+if __name__ == "__main__":
+    unittest.main()
