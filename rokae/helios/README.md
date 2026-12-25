@@ -7,6 +7,7 @@
 | `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
 | `battery` | sensor | 两块电池状态，默认 1 Hz |
 | `camera_rgb` | sensor，支持多实例 | 选择一路彩色相机，标准 JPEG / FPS 视图，默认 15 fps |
+| `vision_capture` | actuator，支持多实例 | 每张卡选一台相机，拍照保存 JPG，录像保存 MP4，返回文件与附件路径 |
 | `camera_depth` | sensor，支持多实例 | 每个实例选择头部或胸部，发布原生毫米深度，见 [深度部署与接口](DEPTH_INTERFACE.md) |
 | `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，各自以约 10 Hz 发布 JSON |
@@ -198,6 +199,23 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 底盘前后两台 S10 相机不在选择器中：底盘配置当前 `read_rgb=0`，没有已验证的 RGB 数据源。此 Driver 不启用底盘 RGB、不重载避障感知、不把深度/红外画面当作 RGB。详细来源、采集约束及未完成事项见 [CAMERA_INTERFACE.md](CAMERA_INTERFACE.md)。
 
 部署片段以只读方式绑定 `/dev` 和 `/run/udev`，容器 cgroup 放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）、Tegra VI 采集通道（`capture-vi-channel`）及深度和 IMU 共用的六个节点（见下节）。开机时相机节点可能比 Docker 晚出现，通过目录挂载让关节及电池在此期间也能启动。不能放开为整个 81 主设备号或使用 privileged。Tegra VI 的次设备号由设备树通道决定，RGB 采集前同时核对 sysfs 设备名称和设备号。若硬件或设备树改变导致 RGB 设备号变化，更新部署规则与 `SOURCES` 后复测。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15），先丢帧再缩放编码，避免堆积历史帧。
+
+## 拍照与录像
+
+从基础驱动拖入 `vision_capture`（Actuator）并启动项目。在动作表单的 **Camera** 下拉框中选择胸部 RGB、头部 RGB、头前鱼眼、头后左鱼眼或头后右鱼眼，再点击执行。可同时添加多张卡并分别选择机位。每次拍摄或录像都须明确指定机位，选择为空时返回错误。实时画面和帧率可在 `camera_rgb` 查看。
+
+拍摄完成后释放本次使用的机位，其他使用者仍在使用该机位时继续共享底层采集。拍照、录像、结束录像通过显式的 `camera` 寻址，每个物理机位允许一个录像任务。多个机位可以并行录像。画布和 Skill 可直接传 `camera`、动作及相应参数。生命周期 `start`、`stop` 要求 `instance_id`；无实例 `info` 用于 Core 发现，指定 `camera` 查询录像状态。若画布手动执行未携带实例 ID，使用同一机位的 `stop_recording` 结束对应录像。最后一张已启动卡片停止时，驱动会释放并取消未携带实例 ID 的录像，不会发布未完成的文件，之后调用 `stop_recording` 返回 `idle`。若录像清理仍在进行，`stop` 返回 `stopping`，可用相同的 `instance_id` 调用 `info` 等待 `idle`。所有实例共享媒体目录，JPG 和 MP4 通过动作结果返回 `filename`、`file_path`、`channel_reply_path` 和 `mime`，兼容字段 `path` 与 `file_path` 相同。
+
+| 操作 | 用法 |
+|---|---|
+| `capture_image` | 等待新一帧并保存 JPG。可用 `image_name` 指定不带扩展名的文件名 |
+| `record_video` | 录制 1–60 秒的无声 MP4，默认 5 秒。可用 `video_name` 指定不带扩展名的文件名。开始时返回 `recording` 和 `action_id`，文件写完后通过 ACP 返回 `recorded` 和路径，也可用 `list` 查看 |
+| `start_recording` / `stop_recording` | 手动录像达到 60 秒时自动保存。在同一机位开始下一次录像前，首次调用 `stop_recording` 仍会返回文件路径和 `duration_limit_reached=true`，再次调用返回 `idle` |
+| `list` / `delete` | 按修改时间从新到旧混排列出照片和视频。删除时用 `name` 指定带扩展名的文件名，文件不存在时返回 `NOT_FOUND` |
+
+`camera_rgb` 与 `vision_capture` 沿用现有的中文机位显示名称，机位 ID 不变。保存时遇到重名返回 `FILE_EXISTS`，保留原文件。若媒体目录映射无效，拍摄卡会在请求时报告配置错误，其他卡片仍能启动。
+
+录像复用镜像中的 GStreamer JPEG 解码和 MP4 封装能力，通过 Ubuntu 的 `gstreamer1.0-plugins-ugly` 提供 `x264enc`。应用通过标准 Compose 挂载把媒体保存到宿主机 `/opt/phanthy-motus/data/images`，Core 默认在 `/work/resource/images` 读取。使用其他映射时，将同一宿主机目录挂到 Core 允许发送的目录，再在部署环境中将 `PHANTHY_CHANNEL_OUTPUT_DIR` 设为 Core 容器内该目录的绝对路径。例如使用 `/work/attachments/helios`，返回的附件路径就是 `/work/attachments/helios/<文件名>`。
 
 ## 相机 IMU
 

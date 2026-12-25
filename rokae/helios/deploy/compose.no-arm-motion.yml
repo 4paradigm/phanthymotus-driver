@@ -6,6 +6,7 @@ services:
     # Replace the volume list so Compose does not create the arm-specific binds.
     volumes: !override
       - /opt/phanthy-motus/data/helios-arm-teach:/var/lib/helios-teach
+      - /opt/phanthy-motus/data/images:/opt/phanthy-motus/data/images:rw
       - /dev:/dev:ro
       - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
       - /run/udev:/run/udev:ro

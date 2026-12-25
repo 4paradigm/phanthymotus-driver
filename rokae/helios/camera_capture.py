@@ -6,6 +6,7 @@ The five colour devices are identified by their kernel names, not video indices.
 
 from __future__ import annotations
 
+import logging
 import os
 import selectors
 import shutil
@@ -144,15 +145,17 @@ class JpegFramer:
 class CameraCapture:
     """One camera owner, reconnecting capture, bounded first-frame wait and stop."""
 
-    def __init__(self, source, callback, fps=15, *, device_resolver=resolve_device,
+    def __init__(self, source, callback, fps, *, device_resolver=resolve_device,
                  command_builder=capture_command, stall_timeout_s=4):
         self.source = source
-        self.callback = callback
+        self._listeners = {callback} if callback is not None else set()
         self.fps = fps
         self._resolve = device_resolver
         self._command = command_builder
         self._stall_timeout = stall_timeout_s
         self._lock = threading.RLock()
+        self._frames = threading.Condition(self._lock)
+        self._jpeg = None
         self._stopping = threading.Event()
         self._ready = threading.Event()
         self._thread = None
@@ -197,6 +200,25 @@ class CameraCapture:
             self._thread = None
             self._state = "idle"
             self._received = self._received_wall = None
+            self._jpeg = None
+            self._frames.notify_all()
+
+    def attach(self, listener):
+        with self._lock:
+            self._listeners.add(listener)
+
+    def detach(self, listener):
+        with self._lock:
+            self._listeners.discard(listener)
+
+    def frame_after(self, after, timeout=STARTUP_TIMEOUT_S):
+        """Read a strictly newer JPEG and its monotonic timestamp atomically."""
+        with self._frames:
+            self._frames.wait_for(lambda: (self._received is not None and self._received > after)
+                                  or self._stopping.is_set(), timeout)
+            if self._jpeg is None or self._received <= after or self._stopping.is_set():
+                raise ValueError(f"No fresh JPEG frame from {self.source['label']}")
+            return self._jpeg, self._received
 
     @staticmethod
     def _terminate(process):
@@ -265,16 +287,75 @@ class CameraCapture:
                         if self._stopping.is_set():
                             return
                         dimensions = jpeg_dimensions(frame)
-                        self.callback(frame, int(time.time_ns()))
                         last_frame = time.monotonic()
-                        with self._lock:
+                        received_ns = time.time_ns()
+                        with self._frames:
                             self._state = "online"
                             self._error = None
                             self._received = last_frame
-                            self._received_wall = time.time_ns() // 1_000_000
+                            self._received_wall = received_ns // 1_000_000
                             self._dimensions = dimensions
                             self._sequence += 1
+                            self._jpeg = frame
+                            self._frames.notify_all()
+                            listeners = tuple(self._listeners)
+                        for listener in listeners:
+                            try:
+                                listener(frame, received_ns)
+                            except Exception:
+                                # A detached ROS node may race this snapshot. Remove only
+                                # the failed listener and keep the shared producer alive.
+                                logging.warning("Helios camera listener dropped", exc_info=True)
+                                with self._lock:
+                                    self._listeners.discard(listener)
                         self._ready.set()
                 if process.poll() is not None or time.monotonic() - last_frame > self._stall_timeout:
                     detail = errors.decode("utf-8", errors="replace").strip()[-500:]
                     raise ValueError(detail or "Colour stream ended or stopped producing frames")
+
+
+class CameraSources:
+    """Own one native producer per physical camera while preview or capture uses it."""
+
+    def __init__(self, config, *, factory=CameraCapture):
+        self.fps = config.get("camera_publish_fps", 15)
+        if type(self.fps) is not int or not 1 <= self.fps <= 15:
+            raise ValueError("camera_publish_fps must be an integer from 1 to 15")
+        self._factory = factory
+        self._locks = {camera: threading.Lock() for camera in SOURCES}
+        self._sources = {}
+
+    def acquire(self, camera, listener=None):
+        if not isinstance(camera, str) or camera not in SOURCES:
+            raise ValueError(f"Unknown Helios camera: {camera!r}")
+        with self._locks[camera]:
+            if camera in self._sources:
+                capture, users = self._sources[camera]
+                if users == 0:
+                    # A previous stop failed. Reap that worker before reopening the device.
+                    capture.stop()
+                    del self._sources[camera]
+            if camera not in self._sources:
+                capture = self._factory(SOURCES[camera], None, self.fps)
+                try:
+                    capture.start()
+                except Exception:
+                    capture.stop()
+                    raise
+                users = 0
+            if listener is not None:
+                capture.attach(listener)
+            self._sources[camera] = (capture, users + 1)
+            return capture
+
+    def release(self, camera, listener=None):
+        with self._locks[camera]:
+            capture, users = self._sources[camera]
+            if listener is not None:
+                capture.detach(listener)
+            if users <= 1:
+                self._sources[camera] = (capture, 0)
+                capture.stop()
+                del self._sources[camera]
+            else:
+                self._sources[camera] = (capture, users - 1)
