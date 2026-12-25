@@ -13,8 +13,7 @@ import aiohttp
 import pytest
 
 from common.vendor_runtime import DriverBundle, make_handler, marked_strings
-from rokae.helios.acp import core_tls_context
-from rokae.helios.arm_teach import ArmTeach, notify_core
+from rokae.helios.arm_teach import ArmTeach, core_tls_context, notify_core
 from rokae.helios.teach_inex import ESTOP, JOINT, PLAN, SYSTEM, TeachSession
 
 
@@ -44,7 +43,6 @@ class Robot:
 class Wire:
     def __init__(self, robot):
         self.robot = robot
-        self.owned = False
         self.pending = []
 
     async def send_json(self, message):
@@ -53,14 +51,11 @@ class Wire:
         robot.calls.append((method, params))
         result = {"status": 0}
         if method == "session/acquire":
-            self.owned = robot.owner
-            result = {"mine": self.owned}
-        elif method == "session/status":
-            result = {"mine": self.owned}
+            result = {"mine": robot.owner}
         elif method == "robot/get_soft_limits":
             result.update(n=7, q_min_deg=[-robot.limits] * 7, q_max_deg=[robot.limits] * 7)
         elif method == "robot/plan_limits":
-            result = {"max_waypoints": 20}  # Query data without a motion acknowledgement.
+            result["max_waypoints"] = 20
         elif method == "robot/set_motion_profile":
             robot.drag = params["profile"] == 5
         elif method == "robot/load_joint_waypoints":
@@ -74,7 +69,6 @@ class Wire:
         elif method == "robot/halt":
             robot.running = False
         elif method == "session/release":
-            self.owned = False
             robot.released.set()
         self.pending.append({"id": message["id"], "result": result})
 

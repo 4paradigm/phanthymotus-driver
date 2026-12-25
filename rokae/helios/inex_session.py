@@ -1,4 +1,7 @@
-"""Shared single-reader iNex WebSocket transport for Helios motion cards."""
+"""Head WebSocket transport and reply checks shared with the joint controller.
+
+Teaching keeps its original RPC and heartbeat handling in teach_inex.py.
+"""
 
 import asyncio
 import time
@@ -55,10 +58,8 @@ class InexSocketSession:
     """Subclasses own socket lifetime, renewal cadence and motion-specific checks."""
 
     rpc_timeout = 3.0
-    halt_timeout = None  # Teaching retains its normal RPC deadline.
+    halt_timeout = None
     legacy_ack_methods = frozenset()
-    require_motion_ack = True
-    require_boolean_ok = True
 
     def __init__(self, socket, part):
         self.socket = socket
@@ -71,9 +72,6 @@ class InexSocketSession:
     def control_transferred(self):
         self.owned = False
         raise RuntimeError("cannot verify iNex control lease: lease was lost")
-
-    def observe(self, method, data, stamp):
-        """Process card-specific notifications on the same socket reader."""
 
     def topic_data(self, topic):
         return self.state[topic][1]
@@ -101,11 +99,8 @@ class InexSocketSession:
             if method == PLAN and any(key in data and not isinstance(data[key], dict)
                                       for key in ("body", "head", "left_arm", "right_arm")):
                 raise RuntimeError("invalid iNex plan/status partition")
-            if isinstance(data, dict):
-                stamp = time.monotonic()
-                if method in TOPICS:
-                    self.state[method] = (stamp, data)
-                self.observe(method, data, stamp)
+            if method in TOPICS:
+                self.state[method] = (time.monotonic(), data)
         # A slow command can reply during an inline heartbeat. Preserve
         # the outer reply without starting a competing socket reader.
         request_id = message.get("id")
@@ -144,9 +139,7 @@ class InexSocketSession:
                     check_feedback()
             return checked_result(
                 method, self.pending[request_id],
-                require_motion_ack=(self.require_motion_ack
-                                     and method not in self.legacy_ack_methods),
-                require_boolean_ok=self.require_boolean_ok,
+                require_motion_ack=method not in self.legacy_ack_methods,
             )
         finally:
             del self.pending[request_id]

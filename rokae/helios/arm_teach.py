@@ -1,17 +1,19 @@
 """Motus single-arm drag teaching and named waypoint playback."""
 
 import asyncio
+from concurrent.futures import Future
 import json
 import math
 import os
+import ssl
 import threading
 import time
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import aiohttp
 
 from common.vendor_runtime import action_schema, tool
-from .acp import AdmittedAction, core_tls_context, response_sent
 from .feedback import validate_url
 from .teach_inex import PART, PLAY_TIMEOUT, connection, preview
 from .teach_store import TeachStore, label
@@ -37,6 +39,18 @@ def number(value, minimum, maximum, key):
     return float(value)
 
 
+def core_tls_context(endpoint):
+    core = urlsplit(endpoint)
+    if core.scheme != "https" or not core.hostname:
+        raise ValueError("AGENT_CORE_URL 必须是 HTTPS 地址")
+    cert = os.environ.get("AGENT_CORE_CA_CERT", "/run/helios-core-ca/cert.pem")
+    context = ssl.create_default_context(cafile=cert)
+    # Core uses its mounted self-signed certificate across deployment aliases.
+    # Keep CERT_REQUIRED with that trust file; its CN does not identify the URL host.
+    context.check_hostname = False
+    return context
+
+
 async def notify_core(result, endpoint, context, tool_name="point2point_teach"):
     payload = {"tool": tool_name, "action_id": result["action_id"], "status": result["state"],
                "result": result, "ts": time.time()}
@@ -53,6 +67,18 @@ async def notify_core(result, endpoint, context, tool_name="point2point_teach"):
                 if attempt == 2:
                     raise
                 await asyncio.sleep(0.3)
+
+
+class AcceptedTeachAction(str):
+    """Only the admission reply carries this marker; status and ACP use a plain ID."""
+
+    response_mark = "helios_teach_admitted"
+
+    def __new__(cls, tool_name):
+        action = super().__new__(cls, "helios-teach-" + uuid4().hex)
+        action.tool_name = tool_name
+        action.written = Future()
+        return action
 
 
 class TeachingCard:
@@ -108,7 +134,9 @@ class TeachingCard:
             return dict(operation_result)
 
     def response_sent(self, action_id):
-        response_sent(self.PREFIX, action_id)
+        if isinstance(action_id, AcceptedTeachAction) and action_id.tool_name == self.PREFIX:
+            if not action_id.written.done():
+                action_id.written.set_result(None)
 
     def launch(self, operation, side, perform, *, resume_id=None):
         callback = self.completion
@@ -131,7 +159,7 @@ class TeachingCard:
             accepted = dict(operation_result)
             admission = None
             if operation in ("play", "resume"):
-                admission = AdmittedAction(self.PREFIX, "helios-teach-" + uuid4().hex)
+                admission = AcceptedTeachAction(self.PREFIX)
                 operation_result["action_id"] = str(admission)
                 accepted["action_id"] = admission
             self.thread = threading.Thread(target=self.run, args=(side, perform, ready, callback, admission),
@@ -191,7 +219,8 @@ class TeachingCard:
                     return {"state": "cancelled"}
                 return await perform(session, report)
             finally:
-                await session.release_lease()
+                if session.owned:
+                    await session.rpc("session/release", {})
 
     @staticmethod
     def schema(actions, properties, optional=(), timeout=PLAY_TIMEOUT + 30):

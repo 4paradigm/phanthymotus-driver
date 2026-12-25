@@ -1,4 +1,4 @@
-"""Shared wire contract for the Helios head and teaching WebSocket clients."""
+"""Head and joint reply checks and isolation from the deployed teaching protocol."""
 
 import asyncio
 import threading
@@ -17,14 +17,11 @@ def test_joint_and_socket_clients_share_protocol_definitions():
     assert InexRpcError is inex_sdk_rpc.InexRpcError
 
 
-@pytest.fixture(params=["head", "teach"])
-def session(request):
+@pytest.fixture
+def session():
     socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock())
-    if request.param == "head":
-        client = InexHeadSession(socket, threading.Event())
-        client.next_beat = float("inf")
-    else:
-        client = TeachSession(socket, "right")
+    client = InexHeadSession(socket, threading.Event())
+    client.next_beat = float("inf")
     client.owned = True
     return client
 
@@ -42,12 +39,8 @@ def test_malformed_feedback_never_replaces_state(session, message):
                                     {"status": 0, "reject_reason": 2}, {"status": 0, "ok": False}])
 def test_motion_requires_explicit_success(session, result):
     session.socket.receive_json.return_value = {"id": 1, "result": result}
-    lenient = isinstance(session, TeachSession) and result in ({}, {"status": 0, "ok": False})
-    if lenient:
+    with pytest.raises(InexRpcError, match="robot/halt"):
         asyncio.run(session.request_halt())
-    else:
-        with pytest.raises(InexRpcError, match="robot/halt"):
-            asyncio.run(session.request_halt())
     assert not session.pending
 
 
@@ -98,15 +91,29 @@ def test_power_error_message_is_transport_neutral():
     assert "头部" not in str(exc.value)
 
 
-def test_teaching_accepts_legacy_profile_ack_without_motion_status():
-    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(
-        return_value={"id": 1, "result": {}}))
+@pytest.mark.parametrize("method", ["robot/set_motion_profile", "robot/halt"])
+@pytest.mark.parametrize("result", [
+    {}, {"status": False}, {"error_code": 0.0}, {"reject_reason": False}, {"ok": False},
+])
+def test_teaching_keeps_legacy_replies_without_relaxing_head_checks(session, method, result):
+    reply = {"id": 1, "result": result}
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(return_value=reply))
     client = TeachSession(socket, "left")
     client.owned = True
-    assert asyncio.run(client.rpc("robot/set_motion_profile", {"part": 1, "profile": 1})) == {}
+    assert asyncio.run(client.rpc(method, {"part": 1})) == result
+    session.socket.receive_json.return_value = reply
+    with pytest.raises(InexRpcError):
+        asyncio.run(session.rpc(method, {"part": 3}))
 
 
-def test_data_only_soft_limits_reply_is_accepted_by_shared_validator():
+@pytest.mark.parametrize("result", [{"status": 1}, {"error_code": -1}, {"reject_reason": 2}])
+def test_teaching_still_rejects_failure_codes(result):
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(return_value={"id": 1, "result": result}))
+    with pytest.raises(RuntimeError, match="robot/set_motion_profile"):
+        asyncio.run(TeachSession(socket, "left").profile(1))
+
+
+def test_teaching_preserves_data_only_soft_limits_reply():
     result = {"n": 7, "q_min_deg": [-1.0] * 7, "q_max_deg": [1.0] * 7}
     socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(
         return_value={"id": 1, "result": result}))
@@ -192,8 +199,7 @@ def test_release_and_status_use_the_shared_deadlines(monkeypatch, session):
         request = socket.send_json.await_args.args[0]
         method = request["method"]
         received.append((method, timeout))
-        # Release may take longer than a normal teaching RPC. Its reply
-        # must still be read even though a normal head RPC would expire.
+        # Release may take longer than a normal head RPC.
         if len(received) in (1, 3):
             clock.monotonic.return_value += 4 if method == "session/release" else 1
             return {"method": JOINT, "params": {}}
@@ -209,15 +215,13 @@ def test_release_and_status_use_the_shared_deadlines(monkeypatch, session):
     assert not client.owned and not client.pending
 
 
-@pytest.mark.parametrize("ownership", [{"mine": True}, {"mine": False}, {}, {"mine": 1}])
-def test_teach_status_only_heartbeat_requires_confirmed_ownership(ownership):
-    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(side_effect=[
-        {"id": 1, "result": {"status": 0}}, {"id": 2, "result": ownership},
-    ]))
+@pytest.mark.parametrize("result", [{}, {"status": 0}, {"mine": True}, {"mine": False}])
+def test_teaching_heartbeat_preserves_explicit_loss_rule(result):
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(return_value={"id": 1, "result": result}))
     client = TeachSession(socket, "left")
     client.owned = True
     client.wait_for = AsyncMock()
-    if ownership.get("mine") is True:
+    if result.get("mine") is not False:
         asyncio.run(client.refresh())
         client.wait_for.assert_awaited_once()
         assert client.owned
@@ -226,9 +230,14 @@ def test_teach_status_only_heartbeat_requires_confirmed_ownership(ownership):
             asyncio.run(client.refresh())
         client.wait_for.assert_not_awaited()
         assert not client.owned
-    assert [call.args[0]["method"] for call in socket.send_json.await_args_list] == [
-        "session/heartbeat", "session/status",
-    ]
+    socket.send_json.assert_awaited_once()
+    assert socket.send_json.await_args.args[0]["method"] == "session/heartbeat"
+
+
+def test_empty_heartbeat_is_still_rejected_by_head(session):
+    session.socket.receive_json.return_value = {"id": 1, "result": {}}
+    with pytest.raises(RuntimeError, match="无法确认 iNex 控制权"):
+        asyncio.run(session.renew_lease())
 
 
 def test_halt_does_not_queue_a_heartbeat_before_its_reply():

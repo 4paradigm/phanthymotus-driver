@@ -14,6 +14,7 @@ import yaml
 
 from common.vendor_runtime import DriverBundle, load_config, make_handler
 from rokae.helios import head
+from rokae.helios.arm_teach import AcceptedTeachAction
 from rokae.helios.head import HeliosHead, InexHeadSession
 
 
@@ -1056,7 +1057,7 @@ def test_head_start_and_halt_use_controller_deadlines_without_slowing_heartbeat(
 
 def test_head_cannot_release_a_teaching_admission_or_a_plain_id():
     driver = enabled_driver()
-    teach = head.AdmittedAction("point2point_teach", "teach-id")
+    teach = AcceptedTeachAction("point2point_teach")
     motion = head.AdmittedAction(driver.PREFIX, "head-id")
     driver.response_sent(teach)
     driver.response_sent(str(motion))
