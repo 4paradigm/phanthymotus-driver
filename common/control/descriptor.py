@@ -12,7 +12,7 @@ wrong place. `parse_descriptor` therefore rejects rather than defaults.
 
 Optional spatial metadata fields (`urdf_topic`, `floor_z_m`, `support_radius_m`,
 `disabled_collision_pairs`, `groups[].cost_tier`) are strictly validated when
-present and preserved on `Descriptor.raw` / `Group.raw` for upstream consumers.
+present and preserved on `Descriptor.raw` for upstream consumers.
 """
 
 from __future__ import annotations

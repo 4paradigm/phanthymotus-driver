@@ -97,9 +97,11 @@ MAX_OBS_AGE_MS = 300
 MAX_COMMAND_TTL_MS = 300
 MAX_MSG_BYTES = 16384
 
-# Speed caps (conservative defaults well below Kuavo URDF motor velocity limits;
-# backed by Kuavo 5-W #026 free-space lag measurements at speed=0.8: arm 0.116 rad, torso 0.075 rad)
-# limits; head yaw/pitch 0.45/0.35 rad/s match head_servo.DEFAULT_MAX_WZ/DEFAULT_MAX_WY).
+# Speed caps (estimated conservative defaults well below Kuavo 5-W runtime URDF motor
+# velocity limits: torso joints 25.33 rad/s, arm joints 13.0-17.5 rad/s, head joints 2.198 rad/s;
+# head yaw/pitch 0.45/0.35 rad/s match head_servo.DEFAULT_MAX_WZ/DEFAULT_MAX_WY).
+# Kuavo 5-W #026 measured free-space tracking lag at 80% of these defaults:
+#   torso @ 0.28 rad/s (0.8 * 0.35): 0.0747 rad; arm @ 0.80 rad/s (0.8 * 1.0): 0.1160 rad.
 # Hard ceilings prevent config typos from commanding unsafe per-tick step jumps into
 # mechanical stops; head ceilings import head_servo.HARD_MAX_YAW/PITCH_DEG_S (50/40 deg/s).
 DEFAULT_TORSO_MAX_SPEED_RAD_S = 0.35
@@ -263,8 +265,9 @@ def build_descriptor(
         "joint_names": list(WHOLE_BODY_JOINT_NAMES),
         "units": {"angle": "rad", "time": "s"},
         "base_axes": {"forward": "+x", "left": "+y", "up": "+z"},
-        # Vendor ground-projected base_link convention (see host/body_mount.py:
-        # base_link origin is projected onto the ground plane z=0; wheels at z=0.13035 m).
+        # Kuavo 5-W URDF base_link origin lies on the ground-contact plane (wheel hubs at
+        # z = +0.13035 m with wheel radius 0.13035 m -> wheel bottom at z = 0.0 m; corroborated on
+        # Kuavo 5-W #026 where standing torso link measures z = 0.9730 m above floor).
         # support_radius_m is intentionally omitted unless derived from runtime footprint
         # so downstream CoM guard stays explicitly off rather than asserting a guessed radius.
         "floor_z_m": 0.0,
@@ -353,8 +356,6 @@ class WholeBodyServo:
         self._worker: threading.Thread | None = None
         self._stop_ev = threading.Event()
         self._pending_cmd: dict | None = None
-        self._active_cmd: dict | None = None
-        self._pending_rebase: list[float] | None = None
         self._last_published_q: list[float] | None = None
         self._last_outcome: dict | None = None
         self._applied_count = 0
@@ -449,8 +450,13 @@ class WholeBodyServo:
             except Exception:
                 pass
 
-    def _acquire_leases(self, initial_values: list[float], expected_session: int | None = None) -> None:
-        """Acquire arms/lower_body/head ownership via bundle.start_motion."""
+    def _acquire_leases(self, *, expected_session: int | None = None) -> None:
+        """Acquire arms/lower_body/head ownership via bundle.start_motion.
+
+        Publishes one fresh unclamped measured-pose hold frame inside start_motion() (matching
+        head_servo's zero_head handoff) and rebases ControlSink to that live pose, so ControlSink's
+        own submit() freshness check decides whether the queued command is still valid afterward.
+        """
 
         def _validate():
             with self._lock:
@@ -469,25 +475,6 @@ class WholeBodyServo:
 
         published_initial = False
 
-        def _cmd_is_fresh(cmd: dict | None) -> bool:
-            if not isinstance(cmd, dict):
-                return False
-            now_ms = time.time() * 1000.0
-            stamp_ms = cmd.get("stamp_ms")
-            obs_ms = cmd.get("obs_stamp_ms")
-            ttl_ms = cmd.get("ttl_ms", MAX_COMMAND_TTL_MS)
-            try:
-                s_val = float(stamp_ms)
-                o_val = float(obs_ms)
-                t_val = min(float(ttl_ms), float(MAX_COMMAND_TTL_MS))
-            except (TypeError, ValueError):
-                return False
-            if not (math.isfinite(s_val) and math.isfinite(o_val) and math.isfinite(t_val) and t_val > 0.0):
-                return False
-            if now_ms - s_val > t_val or now_ms - o_val > float(MAX_OBS_AGE_MS):
-                return False
-            return True
-
         def _publish_initial():
             nonlocal published_initial
             # Never raise InterruptedError through bundle.start_motion() — device.py wraps any
@@ -503,9 +490,9 @@ class WholeBodyServo:
                     ):
                         return
                     sink = self._sink
-                    active_cmd = self._active_cmd
-                # Re-check freshness & live measured pose after start_motion() (which may
-                # block across ROS 1 enable/mode/chassis transitions for several seconds).
+                # Read live measured pose after start_motion() (which may block across ROS 1
+                # enable/mode/chassis transitions for several seconds) and publish a stationary
+                # measured-pose hold frame before ControlSink admits any queued command.
                 q_now = self._measured_q20()
                 if q_now is None:
                     return
@@ -513,6 +500,7 @@ class WholeBodyServo:
                 zero_head = getattr(self.bundle, "zero_head", None)
                 if callable(zero_head):
                     zero_head()
+                self._publish_atomic(q_now, expected_session=expected_session, count_as_applied=False)
                 head_bounds = (
                     [
                         (float(sink.descriptor.lower[TORSO_DOF + ARM_DOF]), float(sink.descriptor.upper[TORSO_DOF + ARM_DOF])),
@@ -521,34 +509,10 @@ class WholeBodyServo:
                     if sink is not None
                     else HEAD_BOUNDS_RAD
                 )
-                if not _cmd_is_fresh(active_cmd):
-                    # Command aged out while waiting for leases/mode: hold current measured pose
-                    # and defer sink.rebase() until after submit() returns.
-                    self._publish_atomic(q_now, expected_session=expected_session, count_as_applied=False)
-                    with self._lock:
-                        self._pending_rebase = _clamp_head_to_soft_bounds(q_now, head_bounds)
-                        self._last_published_q = list(q_now)
-                    published_initial = True
-                    return
-                # Step-clamp against RAW live measured pose (never clamped to soft bounds) so a
-                # head resting between soft bound and mechanical stop walks inward at the declared
-                # max_delta_per_step instead of jumping in one tick.
-                base_now = list(q_now)
-                pub_vals = list(initial_values)
-                clamped_drift = False
-                if sink is not None and sink.descriptor.max_delta_per_step is not None:
-                    deltas = sink.descriptor.max_delta_per_step
-                    for idx in range(DOF):
-                        diff = pub_vals[idx] - base_now[idx]
-                        lim = float(deltas[idx])
-                        if abs(diff) > lim + 1e-9:
-                            pub_vals[idx] = base_now[idx] + math.copysign(lim, diff)
-                            clamped_drift = True
-                self._publish_atomic(pub_vals, expected_session=expected_session)
+                if sink is not None:
+                    sink.rebase(_clamp_head_to_soft_bounds(q_now, head_bounds))
                 with self._lock:
-                    self._last_published_q = list(pub_vals)
-                    if clamped_drift:
-                        self._pending_rebase = _clamp_head_to_soft_bounds(pub_vals, head_bounds)
+                    self._last_published_q = list(q_now)
                 published_initial = True
             except InterruptedError:
                 return
@@ -731,7 +695,7 @@ class WholeBodyServo:
         leg_b, arm_b, head_b = self._get_verified_bounds()
         limits_verified = bool(leg_b and arm_b and head_b)
         ros1 = getattr(self.bundle, "ros1", None)
-        ros1_connected = bool(getattr(ros1, "connection", (True, 0))[0]) if ros1 is not None else False
+        ros1_connected = bool(getattr(ros1, "connection", (False, 0))[0]) if ros1 is not None else False
         with self._lock:
             out = {
                 "state": "paused" if self._paused else ("running" if self._running else "idle"),
@@ -1136,20 +1100,18 @@ class WholeBodyServo:
                 if cmd is not None:
                     was_holding = bool(sink.stats().get("holding", False))
                     with self._lock:
-                        self._active_cmd = cmd
-                        self._pending_rebase = None
-                    try:
-                        outcome = sink.submit(cmd)
-                    finally:
-                        with self._lock:
-                            self._active_cmd = None
-                            rebase_vals = self._pending_rebase
-                            self._pending_rebase = None
-                            still_current = self._session == session and self._sink is sink
-                    if rebase_vals is not None and still_current:
-                        # Apply deferred rebase OUTSIDE submit() so ControlSink._last_values
-                        # matches the frame actually published rather than the stale/unclamped target.
-                        sink.rebase(rebase_vals)
+                        need_lease = (
+                            not self._dry_run
+                            and not self._leases
+                            and self._session == session
+                        )
+                    if (
+                        need_lease
+                        and cmd.get("schema") == "motus.control/1"
+                        and cmd.get("mode") == "joint_position"
+                    ):
+                        self._acquire_leases(expected_session=session)
+                    outcome = sink.submit(cmd)
                     with self._lock:
                         if self._session == session:
                             self._last_outcome = {
@@ -1296,15 +1258,18 @@ class WholeBodyServo:
             self._publish_atomic(vals, expected_session=session)
             return
         if need_lease:
-            self._acquire_leases(vals, expected_session=session)
-            return
+            self._acquire_leases(expected_session=session)
         with self._lock:
             check_snap = (dict(self._leases), self._epoch, self._generation)
             last_pub = self._last_published_q
             sink = self._sink
         self._check_live_ownership(*check_snap)
-        # Hardware-side slew clamp against raw _last_published_q bridges any gap between an
-        # out-of-band measured head start and ControlSink's soft-clamped rebase baseline.
+        # Hardware-side slew clamp against raw _last_published_q: ControlSink.submit() runs
+        # _clamp_step() BEFORE _check_hard_limits() (common/control/sink.py:286-296, 708-714),
+        # so rebasing ControlSink to a raw out-of-band head pose (e.g. +24.8 deg vs +22 deg soft
+        # bound) would reject every inward-clamped step (+24.4 deg > +22 deg) and permanently
+        # deadlock the sink. Keeping ControlSink rebased to soft bounds while slewing against raw
+        # _last_published_q here walks the head smoothly inward without a single-tick jump.
         if last_pub is not None and sink is not None and sink.descriptor.max_delta_per_step is not None:
             deltas = sink.descriptor.max_delta_per_step
             for idx in range(DOF):

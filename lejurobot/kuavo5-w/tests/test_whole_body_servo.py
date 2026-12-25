@@ -388,10 +388,11 @@ def test_atomic_dispatch_splits_leg_arm_head_and_acquires_tracker_leases():
         assert info["applied_count"] >= 1
         assert info["last_outcome"]["verdict"] == "applied"
         assert set(bundle.tracker._active.keys()) == {"arms", "lower_body", "head"}
-        assert len(bundle.ros1.published) >= 3
-        t0, _, p0 = bundle.ros1.published[0]
-        t1, _, p1 = bundle.ros1.published[1]
-        t2, _, p2 = bundle.ros1.published[2]
+        assert len(bundle.ros1.published) >= 6
+        # Last 3 frames are the applied command (preceded by the lease-acquisition hold frame)
+        t0, _, p0 = bundle.ros1.published[-3]
+        t1, _, p1 = bundle.ros1.published[-2]
+        t2, _, p2 = bundle.ros1.published[-1]
         assert t0 == "/lb_leg_traj" and len(p0["position"]) == TORSO_DOF
         assert t1 == "/kuavo_arm_traj" and len(p1["position"]) == ARM_DOF
         assert t2 == "/robot_head_motion_data" and len(p2["joint_data"]) == HEAD_DOF
@@ -663,12 +664,13 @@ def test_tick_outcome_recorded_and_hold_count_separated_from_applied_count():
         assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         info1 = _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1, timeout_s=1.0)
         assert info1["applied_count"] == 1
-        assert info1["hold_count"] == 0
+        initial_holds = info1["hold_count"]
+        assert initial_holds == 1  # measured-pose hold frame published on lease acquisition
         # Wait past WATCHDOG_MS (200 ms) so sink.tick() fires watchdog hold
         time.sleep(0.35)
         info2 = servo.dispatch("info")
         assert info2["applied_count"] == 1
-        assert info2["hold_count"] >= 1
+        assert info2["hold_count"] > initial_holds
         assert info2["holding"] is True
         assert info2["paused"] is False
         assert info2.get("error") is None

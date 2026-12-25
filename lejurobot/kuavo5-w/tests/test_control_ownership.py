@@ -314,27 +314,26 @@ class ControlOwnershipTests(unittest.TestCase):
 
             def _age_cmd_before_publish(channel, tool, modes, publish, validate=None, request_epoch=None, notify=True):
                 def _aged_publish():
-                    # Simulate 1.0s delay inside start_motion before publish() runs
-                    if servo._active_cmd is not None:
-                        servo._active_cmd = dict(
-                            servo._active_cmd,
-                            stamp_ms=time.time() * 1000.0 - 1000.0,
-                            obs_stamp_ms=time.time() * 1000.0 - 1000.0,
-                        )
+                    # Simulate 1.0s delay inside start_motion before publish() runs so ControlSink's
+                    # own freshness check drops the queued command after lease acquisition.
                     return publish()
                 return orig_start(channel, tool, modes, _aged_publish, validate=validate, request_epoch=request_epoch, notify=notify)
 
             target2 = list(q0)
             target2[4] += 0.015  # distinct from q0[4]
             prev_holds = servo.dispatch('info')['hold_count']
+            prev_applied = servo.dispatch('info')['applied_count']
             with patch.object(self.bundle, 'start_motion', side_effect=_age_cmd_before_publish):
-                servo._on_ros_msg(self._fresh_wb_msg(json_mod, target2, seq=2))
+                # Message already 1.0s old -> lease publishes measured-pose hold q0, then ControlSink drops stale cmd
+                servo._on_ros_msg(self._fresh_wb_msg(json_mod, target2, seq=2, stamp_offset_ms=-1000.0))
                 self.assertTrue(wait_until(lambda: servo.dispatch('info')['hold_count'] > prev_holds, timeout=1.5))
+                self.assertTrue(wait_until(lambda: (servo.dispatch('info').get('last_outcome') or {}).get('verdict') == 'dropped', timeout=1.5))
             self.assertFalse(self.bundle.state.motion_send_uncertain)
+            self.assertEqual(servo.dispatch('info')['applied_count'], prev_applied)
             arm_msgs = [p[2]['position'][0] for p in self.ros.published if p[0] == '/kuavo_arm_traj']
             self.assertTrue(arm_msgs)
-            # First published frame must be measured q0[4] (deg), NOT stale target2[4],
-            # and deferred sink.rebase() outside submit() must keep _last_values at q0[4] (not target2[4]).
+            # Published frame must be measured q0[4] (deg), NOT stale target2[4],
+            # and sink._last_values[4] stays at q0[4] (never advanced to stale target2[4]).
             import math
             self.assertAlmostEqual(arm_msgs[0], math.degrees(q0[4]), places=3)
             self.assertAlmostEqual(servo._sink._last_values[4], q0[4], places=5)
