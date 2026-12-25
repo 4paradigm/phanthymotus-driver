@@ -2344,7 +2344,7 @@ def test_dual_primary_block_motion_guards_right_arm_when_left_disarmed(monkeypat
         assert res['motion_enabled'] is False
         assert res['operation_stopping'] is True
         assert env.card.right.runtime.cancel.is_set()
-        assert env.card.right.runtime.motion_enabled is True
+        assert env.card.right.runtime.motion_enabled is False
         right_gate.release()
         _wait_info(env, lambda s: s['arms']['right']['hardware_state'] == 'disarmed')
 
@@ -2544,5 +2544,46 @@ def test_canvas_hidden_default_fields_accepted_on_single_and_dual_actions(monkey
         assert env.bundle.dispatch(pad.NAME, {'action': 'stop', **hidden})['state'] == 'idle'
         with pytest.raises(ValueError, match='Unexpected dual teleop parameters'):
             env.bundle.dispatch(pad.NAME, {'action': 'info', **hidden, 'typo': 1})
+    finally:
+        env.cleanup()
+
+
+def test_dual_right_arm_mirrors_primary_allow_motion_when_env_disabled(monkeypatch):
+    env = _make_hw_env(monkeypatch, DUAL, motion_enabled=False)
+    try:
+        env.card.right.runtime.connected().arm.raw = env.sdk.raw
+        monkeypatch.setattr(env.driver, 'stationary', lambda: True)
+        assert env.runtime.motion_enabled is False
+        assert env.card.right.runtime.motion_enabled is False
+
+        env.feed(False)
+        with pytest.raises(RuntimeError):
+            env.bundle.dispatch(pad.NAME, dict(action='arm', side='right', workspace_clear=True, take_control=True))
+
+        res = env.runtime.motion_permission('allow_motion')
+        assert res['motion_enabled'] is True
+        assert env.runtime.motion_enabled is True
+        assert env.card.right.runtime.motion_enabled is True
+
+        left_gate = _StepGate(monkeypatch, env.card.left)
+        right_gate = _StepGate(monkeypatch, env.card.right)
+        for side, gate in (('left', left_gate), ('right', right_gate)):
+            env.bundle.dispatch(pad.NAME, dict(action='arm', side=side, workspace_clear=True, take_control=True))
+            gate.wait_boundary()
+            assert env.card.arms[side].hardware_state() == 'armed'
+
+        blocked = env.runtime.motion_permission('block_motion')
+        assert blocked['motion_enabled'] is False
+        assert env.runtime.motion_enabled is False
+        assert env.card.right.runtime.motion_enabled is False
+        left_gate.release()
+        right_gate.release()
+        _wait_info(env, lambda s: all(a['hardware_state'] == 'disarmed' for a in s['arms'].values()))
+
+        assert env.runtime.motion_permission('allow_motion')['motion_enabled'] is True
+        assert env.card.right.runtime.manual_motion_permission is False
+        env.card.right.runtime.disconnect()
+        assert env.runtime.motion_enabled is True
+        assert env.card.right.runtime.motion_enabled is True
     finally:
         env.cleanup()

@@ -67,8 +67,12 @@ class DualTeleopControl:
             local = {**config, 'teleop_control': settings, 'can_interface': interface}
             owner = runtime
             if side == 'right':
+                if runtime is None:
+                    raise ValueError('Dual teleop requires a primary PiperRuntime.')
                 local['data_dir'] = str(runtime.data_dir / 'teleop-right')
                 owner = PiperRuntime(local)
+                if hasattr(owner, 'bind_permission_owner'):
+                    owner.bind_permission_owner(runtime)
             try:
                 arm = TeleopControl(ros, local, runtime=owner, lock=self.lock,
                                     peer=_DualPeerLink(self.arms, side))

@@ -47,6 +47,13 @@ latches `stop_unconfirmed`; inspect the physical arm before clearing via Stop.
 Wait for the action result and verify CAN feedback. Teleoperation remains
 disarmed and requires a separate explicit Arm request.
 
+`teleop_control.exit_teaching_and_hold` (~5.5 s bound) and dual `disarm`
+(up to 2 s per arm) are intentionally synchronous manual-only actions without
+`x-completion`, so operators wait for a confirmed hold before arming.
+`x-manual-execution` is a driver-side metadata convention not yet enforced by
+`agent-core`; callers wanting an asynchronous `x-completion` job should use
+`arm_control.exit_teaching_and_hold`.
+
 ## Evidence and limits
 
 Official ROS driver reference, pinned for review:

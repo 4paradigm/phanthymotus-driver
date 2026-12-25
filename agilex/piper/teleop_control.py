@@ -491,8 +491,8 @@ class TeleopControl:
         self.runtime.require_motion_permission()
         if self.peer is not None:
             self.peer.require_motion_permission()
-        if self.runtime.driver is not None:
-            self.runtime.driver._check_cancelled()
+        if self.runtime.driver is not None and self.runtime.driver.cancelled.is_set():
+            raise RuntimeError('Operation cancelled')
 
     def require_released_input(self):
         with self.lock:

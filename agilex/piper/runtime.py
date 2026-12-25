@@ -92,7 +92,8 @@ class PiperRuntime:
         self.node = None
         self.publisher = None
         self.last_image = None
-        self.motion_enabled = os.environ.get("PIPER_MOTION_ENABLED", "0") == "1"
+        self._motion_enabled = os.environ.get("PIPER_MOTION_ENABLED", "0") == "1"
+        self._permission_owner = None
         self.manual_motion_permission = False
         self.camera_enabled = os.environ.get("PIPER_CAMERA_ENABLED", "0") == "1"
 
@@ -403,7 +404,25 @@ class PiperRuntime:
         self.require_motion_permission()
         confirm(args, "workspace_clear")
 
+    def bind_permission_owner(self, owner):
+        self._permission_owner = owner
+
+    @property
+    def motion_enabled(self):
+        if self._permission_owner is not None:
+            return self._permission_owner.motion_enabled
+        return self._motion_enabled
+
+    @motion_enabled.setter
+    def motion_enabled(self, value):
+        if self._permission_owner is not None:
+            self._permission_owner.motion_enabled = value
+        else:
+            self._motion_enabled = value
+
     def require_motion_permission(self):
+        if self._permission_owner is not None:
+            return self._permission_owner.require_motion_permission()
         if not self.motion_enabled:
             raise RuntimeError("运动许可关闭：请到「操作许可」开启本次控制；Mac USB-CAN 仍需主机授权")
 

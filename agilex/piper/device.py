@@ -5,7 +5,7 @@ import time
 
 from agilex.piper.cards import TITLES, build_tools
 from agilex.piper.control import healthy, mode_name, ready_to_move, teaching_stopped
-from agilex.piper.runtime import PiperRuntime, confirm, number
+from agilex.piper.runtime import PERMISSION_CARDS, PiperRuntime, confirm, number
 
 
 class PiperPlugin(PiperRuntime):
@@ -205,7 +205,7 @@ class PiperPlugin(PiperRuntime):
                     'message': '已确认失能；相应电机保持力已释放'}
 
     def halt(self, target):
-        affected_cards = {'piper_joint', 'piper_enable', 'piper_disable', 'piper_standby', 'piper_can', 'teleop_control'}
+        affected_cards = set(PERMISSION_CARDS) - {'arm_control', 'piper_arm', 'piper_gripper', 'piper_mode'}
         if target == 'gripper':
             affected_cards = {'piper_gripper', 'teleop_control'}
         elif target == 'all':
