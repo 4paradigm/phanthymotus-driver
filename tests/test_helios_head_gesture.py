@@ -729,6 +729,8 @@ def test_head_uncertain_start_requires_halt_before_release(reply):
         {"id": 3, "result": reply}, {"id": 4, "result": {"motion_mode": 0, "motion_active": 0}},
         {"method": head.PLAN, "params": readings[head.PLAN]},
         {"method": head.JOINT, "params": readings[head.JOINT]},
+        {"method": head.PLAN, "params": readings[head.PLAN]},
+        {"method": head.JOINT, "params": readings[head.JOINT]},
         {"id": 5, "result": {}}, {"id": 6, "result": {"mine": False}},
     ]
     socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(side_effect=frames))
@@ -788,13 +790,22 @@ def test_five_shakes_run_as_eleven_separate_non_looping_head_paths():
     assert loaded == reached == expected
 
 
-def test_head_hmi_idle_reply_still_requires_new_plan_and_joint_feedback():
+@pytest.mark.parametrize("mode,active", [(0, 0), (0, 1), (1, 1)])
+def test_head_halt_waits_for_post_brake_feedback(mode, active):
     idle = feedback()
+    settling = feedback()
+    settling[head.JOINT]["pos"]["head"][0] = math.radians(2)
     frames = [
-        {"id": 1, "result": {"motion_mode": 0, "motion_active": 0}},
+        {"id": 1, "result": {"motion_mode": mode, "motion_active": active}},
         {"method": head.JOINT, "params": idle[head.JOINT]},
         {"method": head.PLAN, "params": {"global_active": 1, "head": {"planner_state": 2}}},
+        {"method": head.JOINT, "params": settling[head.JOINT]},
         {"method": head.PLAN, "params": idle[head.PLAN]},
+        {"method": head.JOINT, "params": settling[head.JOINT]},
+        {"method": head.PLAN, "params": idle[head.PLAN]},
+        {"method": head.JOINT, "params": idle[head.JOINT]},
+        {"method": head.PLAN, "params": idle[head.PLAN]},
+        {"method": head.JOINT, "params": idle[head.JOINT]},
     ]
     socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(side_effect=frames))
     session = InexHeadSession(socket, threading.Event())
@@ -808,7 +819,9 @@ def test_head_hmi_idle_reply_still_requires_new_plan_and_joint_feedback():
 
 @pytest.mark.parametrize("fields", [
     {"motion_mode": 0}, {"motion_active": 0}, {"motion_mode": False, "motion_active": 0},
-    {"motion_mode": 0, "motion_active": False}, {"motion_mode": 0, "motion_active": 1},
+    {"motion_mode": 0, "motion_active": False}, {"motion_mode": 0, "motion_active": 2},
+    {"motion_mode": 2, "motion_active": 1}, {"motion_mode": 1, "motion_active": True},
+    {"motion_mode": 1, "motion_active": 1, "status": 1},
     {"motion_mode": 1, "motion_active": 0}, {"motion_mode": 0, "motion_active": 0, "reject_reason": 9},
     {"motion_mode": 0, "motion_active": 0, "status": 1},
     {"motion_mode": 0, "motion_active": 0, "code": 42},
@@ -825,7 +838,7 @@ def test_head_halt_rechecks_joint_freshness_after_braking():
     session = InexHeadSession(None, threading.Event())
     session.owned = True
     session.rpc = AsyncMock(return_value={"motion_mode": 0, "motion_active": 0})
-    samples = iter([head.FEEDBACK_MAX_AGE_S + 1, 0])
+    samples = iter([head.FEEDBACK_MAX_AGE_S + 1, 0, 0])
 
     async def receive(_):
         now = time.monotonic()
@@ -834,18 +847,25 @@ def test_head_halt_rechecks_joint_freshness_after_braking():
 
     session.receive = AsyncMock(side_effect=receive)
     asyncio.run(session.halt())
-    assert session.receive.await_count == 2
+    assert session.receive.await_count == 3
 
 
-def test_halt_cannot_use_cached_idle_feedback(monkeypatch, caplog):
+@pytest.mark.parametrize("active_plan", [False, True])
+def test_halt_cannot_use_cached_idle_feedback(monkeypatch, caplog, active_plan):
     clock = Mock()
-    clock.monotonic.side_effect = [0, 0.1, 2.1, 4.1]
+    clock.monotonic.side_effect = [0, 0.1, 0.2, 2.1, 2.2, 4.1] if active_plan else [0, 0.1, 2.1, 4.1]
     monkeypatch.setattr(head, "time", clock)
     session = InexHeadSession(None, threading.Event())
     session.owned = session.motion_requested = True
     session.state = {key: (0, value) for key, value in feedback().items()}
-    session.rpc = AsyncMock(side_effect=[{"status": 0}, {}, {"mine": False}])
-    session.receive = AsyncMock()
+    session.rpc = AsyncMock(side_effect=[{"motion_mode": 1, "motion_active": 1}, {}, {"mine": False}])
+
+    async def receive(_):
+        if active_plan:
+            session.state[head.PLAN] = (0.1, {"global_active": 1})
+            session.state[head.JOINT] = (0.1, feedback()[head.JOINT])
+
+    session.receive = AsyncMock(side_effect=receive)
     with pytest.raises(RuntimeError, match="未确认头部停止"):
         asyncio.run(session.close())
     assert session.receive.await_count == 2
@@ -1005,7 +1025,7 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
                     return
                 status = 1 if interrupt == "halt_bad_status" else 0
                 self.pending.append({"id": message["id"], "result": {"status": status}})
-                for topic in ("plan/status", "joint/state"):
+                for topic in ("plan/status", "joint/state") * 2:
                     self.pending.append({"method": topic, "params": readings[topic]})
                 return
             elif method == "session/release":

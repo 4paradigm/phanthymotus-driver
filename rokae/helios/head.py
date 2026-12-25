@@ -184,10 +184,12 @@ class InexHeadSession(InexSocketSession):
         reply = await super().rpc(method, params, timeout, check_feedback=check_feedback)
         if method in self.legacy_ack_methods and "status" not in reply and "error_code" not in reply:
             # Some iNex HMIs expose only MotionRep's mode and activity.
-            # Require IDLE/inactive for halt or MOVE_TO_TARGET/active for start.
-            expected = 0 if method == "robot/halt" else 1
+            # MotionRep stays active during BRAKING. For halt this is only
+            # a provisional reply: halt() still needs post-brake feedback.
+            allowed = {(0, 0), (0, 1), (1, 1)} if method == "robot/halt" else {(1, 1)}
             if (reply.keys() != {"motion_mode", "motion_active"}
-                    or any(type(value) is not int or value != expected for value in reply.values())):
+                    or any(type(value) is not int for value in reply.values())
+                    or (reply["motion_mode"], reply["motion_active"]) not in allowed):
                 raise InexRpcError(f"Unexpected iNex {method} motion acknowledgement")
         return reply
 
@@ -383,17 +385,34 @@ class InexHeadSession(InexSocketSession):
         # Ignore idle feedback cached before the stop acknowledgement.
         self.state.pop(PLAN, None)
         self.state.pop(JOINT, None)
+        previous = None
         deadline = time.monotonic() + HALT_CONFIRM_S
         while (remaining := deadline - time.monotonic()) > 0:
             await self.receive(remaining)
-            if (PLAN in self.state and JOINT in self.state
-                    and self.fresh((PLAN, JOINT), time.monotonic() - FEEDBACK_MAX_AGE_S)):
-                plan = self.topic_data(PLAN)
-                active = plan.get("global_active")
-                planner = plan["head"].get("planner_state") if "head" in plan else 0
-                if type(active) is int and active == 0 and type(planner) is int and planner in (0, 3):
-                    self.head_angles_deg()
+            if PLAN not in self.state:
+                continue
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            plan = self.topic_data(PLAN)
+            active = plan.get("global_active")
+            planner = plan["head"].get("planner_state") if "head" in plan else 0
+            if (type(active) is not int or active != 0 or type(planner) is not int
+                    or planner not in (0, 3) or not self.fresh((PLAN,), now - FEEDBACK_MAX_AGE_S)):
+                previous = None
+                continue
+            # Never pair an idle plan with a joint sample from braking.
+            if not self.fresh((JOINT,), self.state[PLAN][0]):
+                continue
+            angles = self.head_angles_deg()
+            if previous is not None:
+                stamp, last = previous
+                if (now - stamp <= FEEDBACK_MAX_AGE_S
+                        and all(abs(a - b) <= HEAD_TARGET_TOLERANCE_DEG for a, b in zip(angles, last))):
                     return
+            previous = self.state[JOINT][0], angles
+            self.state.pop(PLAN)
+            self.state.pop(JOINT)
         raise TimeoutError("未确认头部规划器停止")
 
     async def close(self):
