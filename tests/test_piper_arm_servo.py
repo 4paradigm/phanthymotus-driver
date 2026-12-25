@@ -36,6 +36,64 @@ class PairTests(unittest.TestCase):
     def begin(self):
         return self.bundle.dispatch('arm_servo', dict(action='start', input_topic='/ik/cmd'))
 
+    def takeover(self, clear=True):
+        return self.bundle.dispatch('arm_servo', dict(action='exit_teaching_and_hold', workspace_clear=clear))
+
+    def teaching(self):
+        for arm in self.servo.arms:
+            arm.driver.arm.mode = 'TEACHING_MODE(0x2)'
+
+    def test_pair_handoff_holds_each_measured_target(self):
+        self.teaching()
+        initial = [arm.driver.arm.raw for arm in self.servo.arms]
+        self.assertEqual(self.takeover()['state'], 'completed')
+        self.assertIsNone(self.servo.session)
+        for arm, target in zip(self.servo.arms, initial):
+            calls = arm.driver.arm.calls
+            self.assertIn(('mode', 1, 1, 1, 0), calls)
+            self.assertIn(('joints', target), calls)
+            self.assertTrue(all(c[1] == target for c in calls if c[0] == 'joints'))
+            calls.clear()
+        self.assertFalse(self.takeover()['arms']['left']['executed'])
+        self.assertFalse(any(a.driver.arm.calls for a in self.servo.arms))
+
+    def test_pair_handoff_guards(self):
+        self.teaching()
+        with self.assertRaises(RuntimeError):
+            self.takeover(False)
+        self.servo.dry_run = True
+        with self.assertRaises(RuntimeError):
+            self.takeover()
+        self.servo.dry_run = False
+        self.right.motion_enabled = False
+        with self.assertRaises(RuntimeError):
+            self.takeover()
+        self.right.motion_enabled = True
+        self.right.driver.firmware = Mock(return_value='unknown')
+        with self.assertRaisesRegex(RuntimeError, 'right'):
+            self.takeover()
+        for arm in self.servo.arms:
+            self.assertFalse(arm.gate.locked())
+            self.assertFalse([c for c in arm.driver.arm.calls if c[0] != 'firmware_query'])
+
+    def test_partial_handoff_locks_stream(self):
+        self.teaching()
+        self.right.driver.arm.MotionCtrl_2 = Mock(side_effect=RuntimeError('lost CAN'))
+        with self.assertRaisesRegex(RuntimeError, 'lost CAN'):
+            self.takeover()
+        self.assertTrue(self.servo.blocked)
+        self.assertEqual(list(self.servo.takeover_result), ['left'])
+        with self.assertRaises(RuntimeError):
+            self.begin()
+
+    def test_cancel_handoff_before_switch(self):
+        self.teaching()
+        self.right.driver.firmware = Mock(side_effect=lambda **kw: (self.servo.cancel_takeover.set(), 'S-V1.9-0')[1])
+        with self.assertRaisesRegex(RuntimeError, 'cancelled'):
+            self.takeover()
+        self.assertFalse(self.servo.blocked)
+        self.assertFalse(any(c[0]=='mode' for a in self.servo.arms for c in a.driver.arm.calls))
+
     def frame(self):
         return self.joints.monitor.read()['skeleton']
 

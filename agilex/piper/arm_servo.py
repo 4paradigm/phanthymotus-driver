@@ -8,6 +8,7 @@ import time
 from common.control import ControlSink
 from agilex.piper.dual_joints import MAX_AGE_MS, NAMES, SIDES, paired_stamp
 from agilex.piper.intent_motion import checked_state
+from agilex.piper.intent_teaching import exit_teaching_and_hold, supports_seamless_exit
 from agilex.piper.user_motion import require_controller_idle, send_target
 
 HZ = 20
@@ -25,6 +26,8 @@ class ArmServo:
         if not self.dry_run and config.get('calibration_verified') is not True:
             raise ValueError('Verify both CAN identities and base transforms before live servo')
         self.lock = threading.RLock()
+        self.cancel_takeover = threading.Event()
+        self.takeover_result = {}
         self.node = self.subscription = self.session = self.sink = None
         self.topic = self.error = ''
         self.blocked = self.sent = False
@@ -37,10 +40,17 @@ class ArmServo:
             'topic_in': [{'format': 'control/joint', 'desc': '12 joint angles in radians'}],
             'inputSchema': {
                 'type': 'object', 'required': ['action'],
-                'properties': {'action': {'type': 'string', 'enum': ['info', 'start', 'pause', 'resume', 'stop']},
+                'properties': {'action': {'type': 'string', 'enum': ['info', 'start', 'pause', 'resume', 'stop',
+                                                                    'exit_teaching_and_hold']},
+                               'workspace_clear': {'type': 'boolean', 'default': False},
                                'input_topic': {'type': 'string'}},
                 'x-resource': ['arm_l', 'arm_r'], 'x-is-dangerous': True,
-                'x-action-params': {a: {'params': [], 'description': a + ' both arms'} for a in ('pause', 'resume')},
+                'x-action-params': {
+                    'pause': {'params': [], 'description': 'Pause both arms'},
+                    'resume': {'params': [], 'description': 'Resume both arms'},
+                    'exit_teaching_and_hold': {'params': ['workspace_clear'],
+                        'description': 'Explicitly switch both arms to CAN at measured joints. Stop streaming first.'},
+                },
                 'x-hooks': {h: {'action': 'pause'} for h in ('on_interrupt_motion', 'on_interrupt_all')},
             },
         }]
@@ -94,7 +104,8 @@ class ArmServo:
         with self.lock:
             result = dict(state='error' if self.blocked else 'running' if self.session else
                           'paused' if self.topic else 'idle', input=self.topic, dry_run=self.dry_run,
-                          accepted_frames=self.accepted, last_error=self.error, motion_blocked=self.blocked)
+                          accepted_frames=self.accepted, last_error=self.error, motion_blocked=self.blocked,
+                          takeover=dict(self.takeover_result))
             try:
                 result['control_interface'] = self._descriptor()
             except Exception as exc:
@@ -146,8 +157,80 @@ class ArmServo:
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         return self.node.create_subscription(String, topic, lambda msg: self.receive(msg.data, generation), qos)
 
+    def _takeover(self, args):
+        if self.session or self.blocked or self.dry_run or args.get('workspace_clear') is not True:
+            raise RuntimeError('Requires idle or paused live servo, no lockout and workspace_clear=true')
+        self.cancel_takeover.clear()
+        self.takeover_result = {}
+        attempted = False
+
+        def permission():
+            if self.cancel_takeover.is_set():
+                raise RuntimeError('Pair takeover cancelled')
+            self._permission()
+
+        def mark_switch():
+            nonlocal attempted
+            permission()
+            attempted = True
+
+        def sample():
+            permission()
+            states = []
+            for arm in self.arms:
+                state = checked_state(arm.driver, allow_teaching=True)
+                if (len(state.enabled) != 6 or not all(state.enabled) or
+                        not state.control_mode.startswith(('CAN_CTRL', 'TEACHING_MODE'))):
+                    raise RuntimeError('Both arms must be enabled and in teaching or CAN mode')
+                require_controller_idle(arm.driver)
+                states.append(state)
+            paired_stamp([s.feedback_time * 1000 for s in states])
+            return states
+
+        with ExitStack() as leases:
+            for arm in self.arms:
+                leases.enter_context(arm.operation('arm_servo', 'exit_teaching_and_hold'))
+            self._descriptor()
+            baseline = sample()
+            # Check both firmwares before changing either mode. The single-arm
+            # primitive rechecks firmware and stability immediately before each switch.
+            for side, arm, state in zip(SIDES, self.arms, baseline):
+                permission()
+                if state.control_mode.startswith('TEACHING_MODE'):
+                    if not supports_seamless_exit(arm.driver.firmware(query=True)):
+                        raise RuntimeError(f'{side}: unsupported teaching exit firmware')
+
+            def verify_pair():
+                for side, initial, current in zip(SIDES, baseline, sample()):
+                    expected = 'CAN_CTRL' if side in self.takeover_result else initial.control_mode
+                    if not current.control_mode.startswith(expected):
+                        raise RuntimeError(f'{side}: unexpected mode change')
+                    if max(abs(a-b) for a,b in zip(initial.joints_deg, current.joints_deg)) > .2:
+                        raise RuntimeError(f'{side}: pair moved during takeover')
+
+            try:
+                deadline = time.monotonic() + .3
+                while time.monotonic() < deadline:
+                    verify_pair()
+                    time.sleep(.02)
+                for side, arm in zip(SIDES, self.arms):
+                    verify_pair()
+                    self.takeover_result[side] = exit_teaching_and_hold(
+                        arm.driver, on_switch=mark_switch, require_permission=permission)
+                verify_pair()
+            except Exception as exc:
+                self.blocked = attempted
+                self.error = f'Pair takeover incomplete: {exc}'
+                raise RuntimeError(self.error) from exc
+            self.error = ''
+            return dict(state='completed', arms=dict(self.takeover_result), streaming=False)
+
     def dispatch(self, action, args):
+        if action in ('pause', 'stop'):
+            self.cancel_takeover.set()
         with self.lock:
+            if action == 'exit_teaching_and_hold':
+                return self._takeover(args)
             if action in ('stop', 'pause'):
                 self._close()
                 if action == 'stop':
@@ -260,6 +343,7 @@ class ArmServo:
                 self.session = self.subscription = self.sink = None
 
     def stop(self):
+        self.cancel_takeover.set()
         with self.lock:
             self._close()
             self.topic = ''

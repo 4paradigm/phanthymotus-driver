@@ -29,13 +29,22 @@ measured angles. Gripper opening is outside this stream. The original manual
    `/<namespace>/piper/arm_servo/urdf`.
 4. Live operation requires verified calibration, explicit motion permission on
    both runtimes and both arms already stationary, enabled and in CAN control.
-   The servo never prepares, enables or exits teaching. `calibration_verified`
+   Streaming never prepares, enables or exits teaching. `calibration_verified`
    and `dry_run` are deployment settings. Default limits (20 Hz, 0.25° per
    step, 250 ms watchdog) have only been tested offline. Both targets are
    checked before sequential SDK writes. CAN writes cannot be atomic.
    Pause or stop before manual operations. A stream timeout requests a measured
    hold, and a failed hold blocks servo restart until driver restart and
    inspection. Software hold cannot replace hardware emergency stop.
+
+With streaming stopped, the explicit `arm_servo.exit_teaching_and_hold`
+action requires current operator confirmation (`workspace_clear: true`),
+live configuration, motion permission and both arms already enabled.
+It checks both controllers and firmware compatibility for teaching arms,
+then performs the existing measured-pose handoff left first, right second.
+An arm already in CAN mode receives no mode command. A partial switch
+cannot be rolled back automatically. Inspect both arms if takeover fails.
+Success leaves streaming off. Start a new stream separately after verification.
 
 Run `python -m pytest tests/test_piper_arm_servo.py` from the driver repository.
 Add the #544 checkout's `actucore` directory to PYTHONPATH for the optional
