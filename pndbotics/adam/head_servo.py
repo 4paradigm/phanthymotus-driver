@@ -25,6 +25,9 @@ MAX_SPEED = UPPER_BODY_MAX_VELOCITY_RAD_S
 PINNED_STEP = 1e-6  # Descriptor steps must be positive. Hard limits pin vx..wx.
 MAX_AGE = 0.15
 MAX_PAC_AGE_MS = 1000  # Two nominal 2 Hz polls, including time spent reading PAC.
+# Measured read peak 86.801 ms and pre-refresh age 588.539 ms at 2 Hz.
+# Admission margin only. _sample still checks the actual age on each write.
+PAC_REFRESH_MARGIN_MS = 100
 STILL_RAD_S = 0.15
 LEAD = math.radians(5)  # limit stored motion to ~175 ms at the rate ceiling
 HARD_LIMITS = tuple(math.radians(HEAD_JOINT_CONTROLS[a][3]) for a in AXES)
@@ -200,14 +203,15 @@ class HeadServoPlugin:
                 return error("请在卡片设置中授权接管 31 轴")
             if self.executor is None or not self.feedback or not self.power:
                 return error("需要 ROS 2、state 和 estop")
-            if self.power.startup_error:
-                return error(self.power.startup_error)
-            # A full poll interval must leave time for the PAC read itself.
+            if self.power.startup_error or self.power.config_warning:
+                return error(self.power.startup_error or self.power.config_warning)
+            # Both the sensor freshness check and the writer age check must pass.
             hz = self.power.poll_rate_hz
-            min_hz = 1000 / MAX_PAC_AGE_MS
-            if hz <= min_hz:
-                return error(f"estop.poll_rate_hz={hz} 与 PAC 缓存上限 {MAX_PAC_AGE_MS} ms 不兼容，"
-                             f"需为大于 {min_hz:g} Hz 的有限值，请恢复默认 2 Hz 后重启驱动")
+            budget_ms = min(MAX_PAC_AGE_MS, self.power.stale_after_ms)
+            if 1000 / hz + PAC_REFRESH_MARGIN_MS >= budget_ms:
+                return error(f"estop.poll_rate_hz={hz} Hz 的周期加 {PAC_REFRESH_MARGIN_MS} ms 余量"
+                             f"必须小于供电有效期 {budget_ms} ms，"
+                             "请恢复默认 2 Hz 和 estop.state_timeout_sec=5 后重启驱动")
             try:
                 arm.attach_target_provider(self)
             except RuntimeError as exc:

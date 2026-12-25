@@ -47,6 +47,8 @@ class HeadTests(unittest.TestCase):
         self.estop = Mock()
         self.estop.poll_rate_hz = 2.0
         self.estop.startup_error = ""
+        self.estop.config_warning = ""
+        self.estop.stale_after_ms = 5000
         self.estop.cached_status.return_value = self.power
         self.servo = HeadServoPlugin(self.arm, Mock(), self.state, self.estop)
         self.seq = 0
@@ -148,48 +150,76 @@ class HeadTests(unittest.TestCase):
         self.pub.Write.assert_not_called()
         self.node.create_subscription.assert_not_called()
 
-    def test_invalid_estop_settings_rejected_before_reservation(self):
-        invalid = (0, -2, float("nan"), float("inf"), -float("inf"), "bad", None, True)
+    def test_invalid_estop_settings_keep_monitor_but_block_servo(self):
+        invalid = (0, -2, float("nan"), float("inf"), -float("inf"), "bad", None, True, 1e308)
         for field in ("poll_rate_hz", "state_timeout_sec", "http_timeout_sec"):
-            values = invalid + (1e308,) if field == "state_timeout_sec" else invalid
-            for value in values:
+            for value in invalid:
                 with self.subTest(field=field, value=value), patch("builtins.print") as log:
                     node = Mock()
-                    power = self.make_power({field: value}, node)
-                    node.assert_not_called()
+                    power = self.make_power({field: value}, Mock(return_value=node))
+                    node.create_timer.assert_called_once_with(.5, power._tick)
+                    self.assertEqual(5000, power.stale_after_ms)
+                    self.assertEqual(2., power._http_timeout)
                     reason = f"estop.{field}={value!r}"
                     self.assertIn(reason, log.call_args.args[0])
-                    self.assertNotIn("ROS", log.call_args.args[0])
-                    info = power.dispatch("info", {})
-                    self.assertIn(reason, info["error"])
-                    self.assertIn("重启驱动", info["error"])
-                    self.assertEqual(info["error"], power.start()["error"])
-                    self.assertIsNone(info["data"]["emergency_stop"])
-                    power._status_reader.assert_not_called()
+                    self.assertFalse(power.startup_error)
+                    start = power.start()
+                    self.assertEqual("running", start["state"])
+                    self.assertIn(reason, start["config_warning"])
+                    self.assertIn("重启驱动", start["config_warning"])
                     self.assert_power_rejected(reason)
-                    self.assertIsNone(self.servo.dispatch("info", {})["emergency_stop"])
+                    power._status_reader.assert_not_called()
+                    power._status_reader.return_value = {"actuator_status": False, "rcu_power_enabled": False}
+                    data = power.dispatch("info", {})["data"]
+                    self.assertEqual(start["config_warning"], data["config_warning"])
+                    self.assertTrue(data["emergency_stop"])
                     self.assertEqual("idle", power.stop()["state"])
+                    power.close()
+
+    def test_fallback_publishes_live_status_without_masking_missing_power(self):
+        config = {"poll_rate_hz": 0, "state_timeout_sec": -1, "http_timeout_sec": .3}
+        with patch("builtins.print"):
+            power = self.make_power(config, Mock())
+        self.assertEqual(.3, power._http_timeout)
+        self.assertIn("state_timeout_sec", power.config_warning)
+        self.assertIn("poll_rate_hz", power.config_warning)
+        power.start()
+        with patch("estop.String", SimpleNamespace, create=True):
+            for sample, expected in (
+                    ({"actuator_status": True, "rcu_power_enabled": True}, False),
+                    ({"actuator_status": False, "rcu_power_enabled": False}, True),
+                    ({"actuator_status": True}, None)):
+                power._status_reader.return_value = sample
+                power._tick()
+                payload = json.loads(power._pub.publish.call_args.args[0].data)
+                self.assertIs(expected, payload["emergency_stop"])
+                self.assertEqual(power.config_warning, payload["config_warning"])
+                if expected is not False:
+                    self.assertTrue(payload["message"])
+        self.assertEqual(3, power._pub.publish.call_count)
+        power.close()
 
     def test_invalid_estop_timeout_keeps_other_cards_available(self):
         plugins = {name: {"enabled": False} for name in ("hand", "hand_state", "arm", "model")}
         for field, value in (("state_timeout_sec", "bad"), ("http_timeout_sec", "bad"),
                              ("state_timeout_sec", 0.0004)):
             with self.subTest(field=field, value=value), patch("builtins.print"), patch.object(
-                    device.EStopPlugin, "_get_json") as read_pac:
+                    device.EStopPlugin, "_read_pac_status", return_value={}):
                 plugins["estop"] = {field: value}
                 bundle = device.AdamDeviceBundle({"plugins": plugins}, "adam", None, Mock())
-                self.assertIn(field, bundle.dispatch("estop", {"action": "info"})["error"])
+                data = bundle.dispatch("estop", {"action": "info"})["data"]
+                self.assertIn(field, data["config_warning"])
+                self.assertIsNone(data["emergency_stop"])
                 self.assertEqual("ready", bundle.dispatch("loco", {"action": "info"})["state"])
-                read_pac.assert_not_called()
 
     def test_submillisecond_estop_timeout_rejected_before_reservation(self):
         for value in (0.0004, "0.0004"):
             with self.subTest(value=value), patch("builtins.print"):
-                node = Mock()
-                power = self.make_power({"state_timeout_sec": value}, node)
-                node.assert_not_called()
-                self.assertIn("1 ms", power.startup_error)
+                power = self.make_power({"state_timeout_sec": value}, Mock())
+                self.assertEqual(5000, power.stale_after_ms)
+                self.assertIn("1 ms", power.config_warning)
                 self.assert_power_rejected(f"estop.state_timeout_sec={value!r}")
+                power.close()
 
     def test_estop_timeout_defaults_and_numeric_strings(self):
         for config, stale_ms, http_s in (
@@ -201,7 +231,8 @@ class HeadTests(unittest.TestCase):
             with self.subTest(config=config):
                 power = self.make_power(config, Mock())
                 self.assertEqual("", power.startup_error)
-                self.assertEqual(stale_ms, power._stale_after_ms)
+                self.assertEqual(stale_ms, power.stale_after_ms)
+                self.assertFalse(power.config_warning)
                 self.assertEqual(http_s, power._http_timeout)
                 power.close()
 
@@ -223,19 +254,25 @@ class HeadTests(unittest.TestCase):
                 power.close()
 
     def test_pac_poll_rate_uses_timer_config_and_keeps_age_limit(self):
-        for config, hz in (({}, 2.), ({"poll_rate_hz": 1.5}, 1.5),
-                           ({"poll_rate_hz": 1}, 1.), ({"poll_rate_hz": .5}, .5)):
-            self.node.create_subscription.reset_mock()
-            node = Mock()
-            power = self.make_power(config, Mock(return_value=node))
-            node.create_timer.assert_called_once_with(1 / hz, power._tick)
-            self.assertEqual("running", power.start()["state"])
-            if hz <= 1:
-                self.assert_power_rejected("1000 ms")
-            else:
-                self.assertEqual(1000, self.start()["pac_limit_ms"])
-                self.assertEqual("idle", self.servo.stop()["state"])
-            power.close()
+        for config, hz, accepted in (
+                ({}, 2., True), ({"poll_rate_hz": "1.5"}, 1.5, True),
+                ({"poll_rate_hz": .5}, .5, False), ({"poll_rate_hz": 1}, 1., False),
+                ({"poll_rate_hz": 1.05}, 1.05, False),
+                ({"poll_rate_hz": 1000 / 900}, 1000 / 900, False),
+                ({"poll_rate_hz": 1.12}, 1.12, True),
+                ({"state_timeout_sec": .6}, 2., False), ({"state_timeout_sec": .601}, 2., True)):
+            with self.subTest(config=config):
+                self.node.create_subscription.reset_mock()
+                node = Mock()
+                power = self.make_power(config, Mock(return_value=node))
+                node.create_timer.assert_called_once_with(1 / hz, power._tick)
+                self.assertEqual({"state": "running"}, power.start())
+                if accepted:
+                    self.assertEqual(1000, self.start()["pac_limit_ms"])
+                    self.assertEqual("idle", self.servo.stop()["state"])
+                else:
+                    self.assert_power_rejected("100 ms")
+                power.close()
         self.pub.Write.assert_not_called()
 
     def test_shared_writer_keeps_all_29_other_joints(self):

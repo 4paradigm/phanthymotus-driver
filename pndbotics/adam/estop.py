@@ -83,16 +83,25 @@ def build(state: dict | None, received_at_ms: int | None, *, stale_after_ms: int
     }
 
 
-def _positive_setting(config, key, default, *, scale=1):
+def _monitor_setting(config, key, default, warnings, *, scale=1):
+    """Keep the read-only sensor alive. Any fallback vetoes servo startup."""
     raw = config.get(key, default)
     try:
         value = float(raw) * scale
     except (TypeError, ValueError, OverflowError):
         value = None
     if isinstance(raw, bool) or value is None or not math.isfinite(value) or value <= 0:
-        raise ValueError(f"estop.{key}={raw!r} 必须是可表示的有限正数，"
-                         f"请恢复默认值 {default:g} 后重启驱动")
-    return value
+        reason = "必须是有限正数"
+    elif key == "state_timeout_sec" and value < 1:
+        reason = "低于最小可表示时间 1 ms"
+    elif key == "poll_rate_hz" and value > 1e9:
+        reason = "定时器周期小于 1 ns"
+    elif key == "http_timeout_sec" and value > threading.TIMEOUT_MAX:
+        reason = "超出系统超时范围"
+    else:
+        return value
+    warnings.append(f"estop.{key}={raw!r} {reason}，只读监测回退到 {default:g}")
+    return default * scale
 
 
 class EStopPlugin:
@@ -127,20 +136,18 @@ class EStopPlugin:
         self._node = None
         self._pub = None
 
-        self.startup_error = ""
-        try:
-            self.poll_rate_hz = _positive_setting(plugin_config, "poll_rate_hz", 2.0)
-            self._stale_after_ms = int(_positive_setting(plugin_config, "state_timeout_sec", 5.0, scale=1000))
-            if self._stale_after_ms == 0:
-                raise ValueError(f"estop.state_timeout_sec={plugin_config['state_timeout_sec']!r} "
-                                 "低于最小可表示时间 1 ms，请设为至少 0.001 秒后重启驱动")
-            self._http_timeout = max(0.1, _positive_setting(plugin_config, "http_timeout_sec", 2.0))
-        except ValueError as exc:
-            self.startup_error = str(exc)
-            self.poll_rate_hz = self._http_timeout = None
-            self._stale_after_ms = 0
+        warnings = []
+        self.poll_rate_hz = _monitor_setting(plugin_config, "poll_rate_hz", 2.0, warnings)
+        self.stale_after_ms = int(_monitor_setting(
+            plugin_config, "state_timeout_sec", 5.0, warnings, scale=1000))
+        self._http_timeout = max(0.1, _monitor_setting(plugin_config, "http_timeout_sec", 2.0, warnings))
+        self.config_warning = ""
+        if warnings:
+            self.config_warning = "。".join(warnings) + "。头部跟随不可用，请修正配置后重启驱动"
+            print(f"[estop] WARNING: {self.config_warning}", flush=True)
 
-        if not self.startup_error and HAS_ROS2 and executor is not None:
+        self.startup_error = ""
+        if HAS_ROS2 and executor is not None:
             try:
                 self._node = Node("adam_estop")
                 self._pub = self._node.create_publisher(String, self._topic, QOS)
@@ -302,7 +309,9 @@ class EStopPlugin:
                 stats = {"count": self._poll_count, "incomplete": self._incomplete,
                          "window": len(durations), "max_ms": self._max_duration_ms,
                          "max_refresh_age_ms": self._max_refresh_age_ms}
-        data = build(state, received, stale_after_ms=self._stale_after_ms)
+        data = build(state, received, stale_after_ms=self.stale_after_ms)
+        if self.config_warning:
+            data["config_warning"] = self.config_warning
         data["fsm_status"] = (state or {}).get("fsm_status", "unknown")
         data["rl_conflict"] = rl_conflict
         data["first_poll_pending"] = pending
@@ -345,7 +354,10 @@ class EStopPlugin:
         if self.startup_error:
             return {"state": "error", "error": self.startup_error}
         self._active = True
-        return {"state": "running" if self._pub else "unavailable"}
+        reply = {"state": "running" if self._pub else "unavailable"}
+        if self.config_warning:
+            reply["config_warning"] = self.config_warning
+        return reply
 
     def stop(self):
         self._active = False
