@@ -76,13 +76,13 @@ class HeadTests(unittest.TestCase):
         if self.pub.Write.call_count > count:
             return [m.q for m in self.pub.Write.call_args.args[0].motor_cmd]
 
-    def test_negotiation_reports_the_same_time_basis_as_info(self):
+    def test_time_basis_is_diagnostic_only_and_descriptor_is_isolated(self):
         with patch("head_servo.build_descriptor", side_effect=AssertionError("descriptor rebuilt")):
             info = self.servo.dispatch("info", {})
         rate = info["control_interface"]["rate"]
         self.assertEqual(rate["max_obs_age_ms"], 300)
-        self.assertEqual(rate["navi_nonzero_obs_stamp_basis"], info["navi_nonzero_obs_stamp_basis"])
-        self.assertIs(rate["capture_time_verified"], False)
+        self.assertNotIn("navi_nonzero_obs_stamp_basis", rate)
+        self.assertNotIn("capture_time_verified", rate)
         # The caller owns the response. Mutating it must not alter later negotiations.
         rate["max_obs_age_ms"] = 900
         self.assertEqual(self.servo.dispatch("info", {})["control_interface"]["rate"]["max_obs_age_ms"], 300)
@@ -836,9 +836,29 @@ class HeadTests(unittest.TestCase):
         self.send(0., -.5)
         self.assertLess(self.tick()[yaw], self.motors[yaw].q)
 
+    def make_bundle(self):
+        bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
+        bundle._arm = self.arm
+        bundle._loco = None
+        return bundle
+
+    def test_arbitration_survives_tool_renames(self):
+        plugins = {name: {"enabled": False} for name in
+                   ("state", "estop", "hand", "hand_state", "model", "waist", "head")}
+        bundle = device.AdamDeviceBundle({"plugins": plugins, "variant": "pro"}, "adam", None, Mock())
+        self.addCleanup(bundle.close_all)
+        arm = bundle._tool_map.pop("arm_control")
+        loco = bundle._tool_map.pop("loco")
+        bundle._tool_map.update({"arm_alias": arm, "walk_alias": loco})
+        with patch.object(loco, "move_pending", return_value=True):
+            self.assertIn("loco.move", bundle._motion_conflict(None))
+        with patch.object(arm, "_target_provider", self.servo), patch.object(loco, "dispatch") as call:
+            self.assertEqual("RESOURCE_BUSY", bundle.dispatch("walk_alias", {"action": "move"})["code"])
+            call.assert_not_called()
+
     def test_conflicting_motion_requests(self):
         self.start()
-        bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
+        bundle = self.make_bundle()
         # Include the optional FSM cards without enabling them on Adam.
         bundle._tool_map = {"arm_control": self.arm}
         for cls in (device.RlLocoPlugin, device.MotionPlugin,
@@ -858,7 +878,7 @@ class HeadTests(unittest.TestCase):
 
     def test_lowcmd_gate_follows_plugin_declaration(self):
         self.start()
-        bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
+        bundle = self.make_bundle()
         dispatch = Mock(return_value={"success": True})
         plugin = SimpleNamespace(LOWCMD_COMPATIBLE_ACTIONS=("stop",), dispatch=dispatch)
         other = SimpleNamespace(dispatch=Mock(return_value={"success": True}))
@@ -876,7 +896,7 @@ class HeadTests(unittest.TestCase):
 
     def test_rl_lifecycle_during_head_reservation(self):
         self.start()
-        bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
+        bundle = self.make_bundle()
         for cls in (device.TrackingMotionPlugin, device.PosturePlugin, device.ControlModePlugin):
             with self.subTest(plugin=cls.__name__):
                 grpc = Mock()
@@ -896,7 +916,7 @@ class HeadTests(unittest.TestCase):
     def test_rl_stops_do_not_change_lowcmd_ownership(self):
         self.start()
         grpc = Mock()
-        bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
+        bundle = self.make_bundle()
         bundle._tool_map = {"arm_control": self.arm, "loco": device.RlLocoPlugin({}, "", None, grpc),
                             "motion": device.MotionPlugin({}, "", None, grpc)}
         bundle.dispatch("loco", {"action": "stop"})
@@ -1075,11 +1095,12 @@ class HeadTests(unittest.TestCase):
         self.assertTrue(power.cached_status()["emergency_stop"])
 
     def bind_rl(self, **plugins):
-        bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
+        bundle = self.make_bundle()
         grpc = Mock()
         power = device.EStopPlugin({}, "adam", None, grpc)
         power._get_json = Mock(return_value={"data": {
             "actuator_status": True, "enable_states": {"power": True}}})
+        bundle._loco = plugins.get("loco")
         bundle._tool_map = {"arm_control": self.arm, "estop": power, **plugins}
         self.servo.conflict = bundle._motion_conflict
         self.servo.power = power
@@ -1214,7 +1235,7 @@ class HeadTests(unittest.TestCase):
         self.assertIsNotNone(self.tick())
 
     def test_inflight_rl_transition_excludes_servo_without_blocking_stop(self):
-        bundle = device.AdamDeviceBundle.__new__(device.AdamDeviceBundle)
+        bundle = self.make_bundle()
         entered, finish = threading.Event(), threading.Event()
 
         def switch(_action, _args):

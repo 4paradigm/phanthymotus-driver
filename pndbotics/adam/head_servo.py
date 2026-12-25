@@ -51,9 +51,6 @@ def build_descriptor():
         "rate": {
             "max_hz": 30., "expected_hz": 15., "watchdog_ms": WATCHDOG_MS,
             "max_command_ttl_ms": WATCHDOG_MS, "max_obs_age_ms": MAX_OBS_AGE_MS,
-            # Qualify the negotiated limit where producers read it.
-            "navi_nonzero_obs_stamp_basis": "navi_detection_received",
-            "capture_time_verified": False,
         },
         "force_torque": None,
     }
@@ -427,12 +424,11 @@ class HeadServoPlugin:
         if reason == "command predates the current start/resume":
             reason += ". If this persists, check for clock skew between Navi and the driver."
         descriptor = deepcopy(self.interface.raw)
-        rate = descriptor["rate"]
         return {
             "state": state,
             "control_interface": descriptor,
-            "navi_nonzero_obs_stamp_basis": rate["navi_nonzero_obs_stamp_basis"],
-            "capture_time_verified": rate["capture_time_verified"],
+            "navi_nonzero_obs_stamp_basis": "navi_detection_received",
+            "capture_time_verified": False,
             "topic_in": [{"format": FORMAT, **({"topic": self.topic} if self.topic else {})}],
             "input_topic": self.topic, "actual_deg": degrees(actual),
             "feedback_age_ms": None if age is None else round(age * 1000, 1),

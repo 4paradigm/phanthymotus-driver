@@ -74,21 +74,20 @@ docker buildx build --platform linux/arm64 --load \
 - 500 ms 是区分短时丢帧和持续断流的工程选择，约五个实测周期，比 300 ms 的观测预算多两个周期。沿用 T800 同类卡片的看门狗和 TTL 上限。看门狗只为持续断流提供兜底保护。如需延长 500 ms 时限，须先重新实测 Navi 发布间隔并据此推导新值。它不代表实测延迟或允许继续转头的时长。TTL 超过 500 ms 整帧拒绝，拒绝帧不续期。
 - `ControlSink` 在接收时检查时间戳，非零速度最多使用剩余指令 TTL、剩余观测时间和 500 ms 中的最小值，时钟偏差不能延长原预算。任一剩余时间为零即过期。例如观测已过 260 ms，即使 TTL 尚余 200 ms，也至多再用 40 ms。到期后在下一次检查保持，过期本身不计看门狗次数。
 - 从最后一次有效输入算起，持续静默满 500 ms 后按看门狗周期计次。若迟到的一拍同时跨过两个期限，先处理过期，避免重复计次。连续五次后 `stats.stood_down=true`。两级回调都清零速度、重置限速基准，已接管时继续保持全身，不卸力、不自动释放。新的合规帧可恢复断流保持，不能解除人工暂停或反馈故障。
-- **跨仓库限制仍开放。** `info.navi_nonzero_obs_stamp_basis=navi_detection_received` 和 `info.capture_time_verified=false` 同时出现在协商描述符的 `rate` 中，供调用方识别计时起点。按端口协商时，[Navi 端口 2](https://github.com/4paradigm/phanthymotus/blob/50bb473c9a6b9987c287bfdde71358a3b268d696/actucore/plugins/navi/plugin.py#L525-L532) 的描述符传给 [`adopt_head_limits`](https://github.com/4paradigm/phanthymotus/blob/50bb473c9a6b9987c287bfdde71358a3b268d696/actucore/plugins/navi/policy.py#L849-L885)，它只读取角速度上下限和最小幅值。主端口的 `adopt_limits` 才会收紧全局观测时限。头部的 300 ms 仍由驱动独立执行。普通非零跟随的 `obs_stamp_ms` 来自 Navi 收到 VOP 检测结果的时刻，零速使用当前时间。300 ms 不覆盖相机曝光、采集、VOP 推理和到达 Navi 前的传输。当前 `head_cmd` 无法恢复原始采集时间，过时图像仍可能产生合法指令。描述符 `rate.max_obs_age_ms` 限制消息所报的观测年龄，协议没有规定来源证明。历史真机记录无法给出该段 P99。静止目标和画面无人由现场保证。
+- **跨仓库限制仍开放。** `info.navi_nonzero_obs_stamp_basis=navi_detection_received` 和 `info.capture_time_verified=false` 仅作为诊断字段，未扩展协商描述符。按端口协商时，[Navi 端口 2](https://github.com/4paradigm/phanthymotus/blob/50bb473c9a6b9987c287bfdde71358a3b268d696/actucore/plugins/navi/plugin.py#L525-L532) 的描述符传给 [`adopt_head_limits`](https://github.com/4paradigm/phanthymotus/blob/50bb473c9a6b9987c287bfdde71358a3b268d696/actucore/plugins/navi/policy.py#L849-L885)，它只读取角速度上下限和最小幅值。主端口的 `adopt_limits` 才会收紧全局观测时限。头部的 300 ms 仍由驱动独立执行。普通非零跟随的 `obs_stamp_ms` 来自 Navi 收到 VOP 检测结果的时刻，零速使用当前时间。300 ms 不覆盖相机曝光、采集、VOP 推理和到达 Navi 前的传输。当前 `head_cmd` 无法恢复原始采集时间，过时图像仍可能产生合法指令。描述符 `rate.max_obs_age_ms` 限制消息所报的观测年龄，协议没有规定来源证明。历史真机记录无法给出该段 P99。静止目标和画面无人由现场保证。
 
 ### 图像时间链路
 
 | 阶段 | 输入与输出 | 保留情况 |
 | --- | --- | --- |
-| Adam `device.py` 采集线程 | ZED 成功抓取并取左图后，在下一次抓取前读取 `TIME_REFERENCE.IMAGE` 的整型纳秒，与像素一起入队 | 旧版未填 ROS 时间。现按帧覆盖队列，取图失败不重用上一帧 |
-| RGB 工作线程 | JPEG → `sensor_msgs/CompressedImage.header.stamp`，整数拆为秒和纳秒 | 无可用时间时保持零。拍照缓存的 `timestamp_ms` 仍是编码后时间，不用于视觉指令 |
+| Adam RGB 工作线程 | JPEG → `sensor_msgs/CompressedImage` | 现有发布路径未填写采集时间。拍照缓存时间不能替代采集时间 |
 | VOP `_image_cb` → `_inference_worker` | 同帧 header → 可选 `image_stamp`（浮点秒），零时省略 | 已核对上游 `eb95e806`。另一个 `timestamp` 表示结果发布 |
 | Navi `_on_string` → `_step_head` | 检测对象保留图像时间，但普通非零跟随选用 `_objects_ms`（接收毫秒） | 进入 `head_cmd` 时丢失图像时间，`stamp_ms` 为命令生成时间 |
 | `ControlSink` | 比较 Unix 毫秒 `obs_stamp_ms` 与接收端时钟 | 无法恢复上游延迟。离线输入模拟 800 ms 前的图像刚送达 Navi，现有指令仍可通过 |
 
 [Stereolabs 时间说明](https://docs.stereolabs.com/docs/development/zed-sdk/modules/sensors/time-synchronization)描述了默认主机纪元时钟和图像时间。[pyzed 接口](https://github.com/stereolabs/zed-python-api/blob/master/src/pyzed/sl.pyx#L14204-L14223)对图像可用时刻的描述与曝光起点有别。未在本机型和部署 SDK 上核实物理起点。不得使用跨机不可比的单调时钟或把发布时间冒充采集时间。
 
-上游需从本次决策的同一检测快照提取 `image_stamp` 转为毫秒，验证缺失、陈旧、未来时间及零速。先校验相机主机、Navi 和驱动的 epoch 与时钟同步，再联调并记录各段时延。扫描和基于姿态的回中另有观测来源。
+相机端需先为同帧像素提供可核验的采集时间，再由上游从本次决策的同一检测快照提取 `image_stamp` 转为毫秒，验证缺失、陈旧、未来时间及零速。先校验相机主机、Navi 和驱动的 epoch 与时钟同步，再联调并记录各段时延。扫描和基于姿态的回中另有观测来源。
 
 
 ### RL 占用与恢复边界
@@ -108,6 +107,12 @@ docker buildx build --platform linux/arm64 --load \
 - 结合完整性、刷新间隔和现场故障记录评估 `pac_limit_ms`。默认 1000 ms 不按耗时分位数自动放宽。软件轮询耗时不能代表实体急停的响应时间。
 
 ## 阈值依据与验证范围
+
+下表列出正常运行期间的测量值。下列阈值都是工程选择，样本不能证明故障时的安全边界。
+
+- 实测参考。静止门限 0.15 rad/s、反馈时限 150 ms 和超前量 5° 分别参考下表的 0.11042 rad/s、54.5 ms 和 3.705°。偏差中止点 10° 取两倍超前量，未做极限试验。
+- 几何余量。Pitch / Yaw 主动范围 ±45° / ±55° 取文中仿真与手册较小值再内收 5°，未测机械极限。
+- 时序估计。300 ms 观测时限和 500 ms 看门狗分别取下述实测约 10 Hz 的三个和五个周期。PAC 1000 ms 取默认 2 Hz 的两个周期。三者均不能推导出相机延迟或实体急停时延。
 
 [Adam Pro 现场记录](https://github.com/4paradigm/phanthymotus-driver/pull/1001#issuecomment-7942062802) 中的镜像为 `release.261222.f890307`。现场已观察到单次对准、连续跟随和低速间歇运动。下面的统计取自历史采集，仅描述采样窗口。快照间的峰值可能遗漏。下文单独对照低速时的目标和原始反馈。
 
@@ -257,7 +262,7 @@ docker buildx build --platform linux/arm64 --load \
 | 故障停发、显式停止与重试 | 同上 | 无专项记录 | 写失败保留预留，重采全身后只发一帧 | 停发及末帧后的控制域、颈部及全身响应 |
 | 故障恢复与新帧接管 | 同上 | 无专项记录 | 恢复前校验，收到新非零输入后重采 | 真实恢复瞬态 |
 | 实体急停 | 同上 | 无时延测量 | 仅模拟 PAC 信号及其失效 | 实体响应与软件观测时延 |
-| 图像时基 | 本次修订 | 未部署 | 模拟 SDK、队列覆盖、ROS 消息及缺失时间 | Jetson 时基、上游透传和端到端年龄 |
+| 图像时基 | 现有链路 | 无端到端记录 | 仅检查指令所报的观测时间 | 相机赋时、上游透传和端到端年龄 |
 
 本次将 `037c1d12` 与修订代码按三场出站时间分别回放，模拟 PAC 正常、RL 不可用，按快照和降幅估计启停边界。12,334 帧模拟指令及生命周期边界逐帧一致。回放与真机出站目标的 Yaw/Pitch 平均绝对差依次为 0.154°/0.040°、0.145°/0.070°、0.055°/0.050°。通信调度及部分字段不能从旁听记录恢复。新版未上机。
 

@@ -29,7 +29,9 @@ except Exception:
 CARD = "estop"
 TOPIC = "/{namespace}/state/estop"
 FORMAT = "data/json"
-# PNDbotics RL FSM states that can drive the body, including zeroing.
+# PNDbotics "FSM 状态说明" lists these non-STOP states, including zeroing:
+# https://wiki.pndbotics.com/robot/grpc_interface_rl/
+# The bundled proto/robot_control_pb2_grpc.py stub omits JOG and VISION_TERRAIN.
 RL_OWNED_STATES = ("ZERO", "STAND_WALK", "MULTI_AGENT", "MOTION_TRACK", "JOG", "VISION_TERRAIN")
 
 

@@ -89,7 +89,7 @@ Each property can declare a `"scope"` field:
 | `"shared"` (default) | Global config shared across all instances. Configured via the sidebar config button. |
 | `"instance"` | Per-instance config. Each canvas card instance can have its own value. Configured via the card's gear button. |
 
-`multiInstance` controls how many copies of a tool the canvas allows. Agent Core applies field `scope` even for single-instance tools. With an `instance_id`, it can also replay an instance-scoped value from a legacy shared row under that ID. A matching ID alone does not prove separate user consent.
+`multiInstance` controls how many copies of a tool the canvas allows. Agent Core applies field `scope` even for single-instance tools.
 
 ```python
 "configSchema": {
