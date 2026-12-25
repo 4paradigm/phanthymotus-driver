@@ -127,3 +127,47 @@ A canvas or Solution that switched lamps through `device` fails with
 `Unsupported device action: lights` after upgrading; replace that step with the
 standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
+
+## Motion Primitives
+
+The standalone `motion_primitives` actuator card adds closed-loop relative
+motion on top of the existing `motion` card. It does not duplicate the native
+posture actions (`stand`, `lie`, `soft_estop`, `gait`), which remain in
+`motion`; the vendor interface provides no body-height, joint-position or
+attitude-trim command for this model, so none is invented here.
+
+- `move_distance`: `distance_m` (±10 m, non-zero) along the current heading,
+  closed on `/ODOM`; positive is forward, negative is backward. Requires the
+  Pro variant because the Standard variant has no odometry stream.
+- `turn_angle`: `angle_deg` (±180°, non-zero) in place, closed on the IMU yaw
+  (falls back to `/ODOM` yaw on Pro when the IMU orientation is invalid).
+- Shared optional parameters: `speed`/`rate` normalized axis strength
+  [0.05, 0.5] (not m/s or rad/s), `tolerance_m`/`tolerance_deg`,
+  `timeout_s` (1–60 s, default 20 s), `status` and `stop`.
+
+Safety and lifecycle:
+
+- The primitive needs a fresh standing motion state (`motion_state` 1 or 17),
+  a fresh pose sample and an inactive hard emergency stop before it starts.
+- It owns the native axis stream (`Cmd=21`) exclusively: it refuses to start
+  when another motion stream is active, updates the stream in place, never
+  sends nonzero frames after stop, and treats a replaced or expired stream as
+  cancelled.
+- The control loop runs at 20 Hz. It slows down near the target, waits
+  0.25 s within tolerance before reporting completion, and stops on timeout,
+  hard emergency stop, stale pose feedback or 5 s without measurable progress.
+- `move_distance` is open-loop with respect to lateral drift: it projects the
+  odometry delta onto the initial heading and does not correct `Y` or `yaw`.
+  Do not run it concurrently with native navigation or a remote-controller
+  motion session; stop those first or use the `motion` card.
+- The two long actions declare `x-completion` and return `state: accepted`
+  with an `action_id`, then POST the terminal result to
+  `/api/acp/complete`; poll `status` only for diagnostics. Terminal states are
+  `completed`, `cancelled` or `error` (codes `TIMEOUT`, `HARD_ESTOP`,
+  `SENSOR_STALE`, `NO_PROGRESS`, `STREAM_PREEMPTED`, `INTERNAL_ERROR`).
+
+**Verification status:** controller math and stream ownership are covered by
+offline unit tests only. The `/ODOM` frame conventions, IMU sign, actual axis
+direction, speed scale, and completion tolerance have not been measured on the
+M20 Pro yet; verify them with a short distance and small angle on the robot
+before relying on the card. No image has been built for this change yet.
