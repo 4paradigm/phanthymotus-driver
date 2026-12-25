@@ -139,6 +139,11 @@ def _push_latest(status_queue: Any, payload: dict[str, Any]) -> None:
 
 def _enumerate_realsense_in_child(result_queue: Any) -> None:
     try:
+        from common import logsafe
+        logsafe.install(check_fd=False)
+    except Exception:
+        pass
+    try:
         import pyrealsense2 as rs
     except (ImportError, OSError) as exc:
         result_queue.put({"devices": [], "error": f"pyrealsense2 unavailable: {exc}"})
@@ -755,7 +760,7 @@ class SharedRealSenseSession:
         vendor_meta.update(intr.get("vendor") or {})
         cam_info = build_camera_info(
             topic=topic,
-            id=f"nvidia/jetson_orin/ext_camera/{channel}",
+            id=f"nvidia/jetson_orin/ext_camera/{self.serial_number}/{channel}",
             format=TOPIC_FORMATS[channel],
             width=intr.get("width") or prof.get("width"),
             height=intr.get("height") or prof.get("height"),
@@ -1034,9 +1039,10 @@ class _UvcCameraHandle:
             state = "starting"
 
         topic = f"/{self.namespace}/ext_camera/{self.instance_id.replace('-', '_')}/rgb"
+        dev_ident = re.sub(r"[^A-Za-z0-9_.-]", "_", str(self.device.get("usb_port") or self.device["path"]))
         cam_info = build_camera_info(
             topic=topic,
-            id="nvidia/jetson_orin/ext_camera/rgb",
+            id=f"nvidia/jetson_orin/ext_camera/{dev_ident}/rgb",
             format="image/jpeg",
             width=int(snap.get("width") or self.width),
             height=int(snap.get("height") or self.height),
@@ -1422,7 +1428,8 @@ class ExtCameraPlugin:
         with self._lock:
             saved = dict(self._instance_cfg.get(instance_id, {}))
         selected = str(args.get("device_path", saved.get("device_path", "")) or "").strip()
-        devices = self._refresh_devices(force=True)
+        # Serve from the background-refreshed cache when warm so MCP detect stays fast.
+        devices = self._refresh_devices(force=False)
         with self._lock:
             help_text = self._help_text
         return {

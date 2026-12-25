@@ -36,8 +36,6 @@ fi
 
 echo "[2/4] 配置 bluetooth.service 覆盖项以启用 audio/a2dp/avrcp 插件 ..."
 mkdir -p /etc/systemd/system/bluetooth.service.d
-# Remove legacy drop-in name that sorted before NVIDIA's nv-bluetooth-service.conf ('9' < 'n').
-rm -f /etc/systemd/system/bluetooth.service.d/99-enable-audio.conf
 # Same filename as /usr/lib/systemd/system/bluetooth.service.d/nv-bluetooth-service.conf
 # completely shadows NVIDIA's --noplugin=audio,a2dp,avrcp override in systemd.
 cat > /etc/systemd/system/bluetooth.service.d/nv-bluetooth-service.conf <<'EOF'
@@ -51,18 +49,32 @@ systemctl daemon-reload
 if ! systemctl is-active --quiet bluetooth.service; then
     echo "  bluetooth.service 未运行，正在启动 ..."
     systemctl start bluetooth.service
-elif ! bluetoothctl show 2>/dev/null | grep -qiE "0000110a|0000110b"; then
-    # Restart bluetoothd only when A2DP UUIDs are still absent AND no Bluetooth
-    # device is currently connected, so an active gamepad/peripheral is never dropped.
-    connected_bt="$(bluetoothctl devices Connected 2>/dev/null | grep -E '^Device ' || true)"
-    if [ -z "${connected_bt}" ]; then
-        echo "  bluetooth.service 尚未暴露 A2DP 音频 UUID 且当前无已连蓝牙设备，重启使其生效 ..."
-        systemctl restart bluetooth.service
+elif command -v bluetoothctl >/dev/null 2>&1; then
+    bt_show=""
+    if bt_show="$(bluetoothctl show 2>/dev/null)"; then
+        if ! printf '%s\n' "${bt_show}" | grep -qiE "0000110a|0000110b"; then
+            # Fail closed: only restart bluetoothd when `bluetoothctl devices Connected`
+            # succeeds AND reports zero connected Bluetooth devices.
+            bt_conn=""
+            if bt_conn="$(bluetoothctl devices Connected 2>/dev/null)"; then
+                connected_bt="$(printf '%s\n' "${bt_conn}" | grep -E '^Device ' || true)"
+                if [ -z "${connected_bt}" ]; then
+                    echo "  bluetooth.service 尚未暴露 A2DP 音频 UUID 且当前无已连蓝牙设备，重启使其生效 ..."
+                    systemctl restart bluetooth.service
+                else
+                    echo "  警告：检测到当前有已连接的蓝牙设备，跳过强制重启 bluetooth.service 以免断连；配置将在下次重启或手动重启蓝牙服务后生效。"
+                fi
+            else
+                echo "  警告：无法确认当前蓝牙连接状态，跳过重启 bluetooth.service 以免中断现有连接。"
+            fi
+        else
+            echo "  bluetooth.service 已暴露 A2DP 音频插件，无需重启。"
+        fi
     else
-        echo "  警告：检测到当前有已连接的蓝牙设备，跳过强制重启 bluetooth.service 以免断连；配置将在下次重启或手动重启蓝牙服务后生效。"
+        echo "  警告：bluetoothctl show 查询失败，跳过重启 bluetooth.service。"
     fi
 else
-    echo "  bluetooth.service 已暴露 A2DP 音频插件，无需重启。"
+    echo "  警告：未找到 bluetoothctl，已写入配置但不强制重启 bluetooth.service。"
 fi
 
 echo "[3/4] 刷新用户 ${PULSE_USER} (uid=${PULSE_UID}) 的 PulseAudio 蓝牙模块 ..."

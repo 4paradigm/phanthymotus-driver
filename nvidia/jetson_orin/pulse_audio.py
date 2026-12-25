@@ -323,13 +323,22 @@ class PulseAudioBackend:
                 candidates.append(uri)
         return candidates
 
+    def _clean_env(self, server: str) -> dict[str, str]:
+        env = {**os.environ, "LC_ALL": "C", "PULSE_SERVER": server}
+        # Drop PULSE_COOKIE if it points to a missing/non-file path so PulseAudio
+        # uses Unix socket peer-credential auth cleanly under PULSE_UID/PULSE_GID.
+        cookie = env.get("PULSE_COOKIE", "")
+        if cookie and not os.path.isfile(cookie):
+            env.pop("PULSE_COOKIE", None)
+        return env
+
     def resolve_server(self, *, force: bool = False) -> str:
         with self._lock:
             if self._resolved_server and not force:
                 return self._resolved_server
         failures: list[str] = []
         for candidate in self._candidate_servers():
-            env = {**os.environ, "LC_ALL": "C", "PULSE_SERVER": candidate}
+            env = self._clean_env(candidate)
             try:
                 proc = subprocess.run(
                     ["pactl", "info"],
@@ -350,14 +359,13 @@ class PulseAudioBackend:
         raise RuntimeError("无法连接宿主机 PulseAudio 服务: " + "; ".join(failures))
 
     def subprocess_env(self) -> dict[str, str]:
-        server = self.resolve_server()
-        return {**os.environ, "LC_ALL": "C", "PULSE_SERVER": server}
+        return self._clean_env(self.resolve_server())
 
     def pactl(self, *args: str, timeout: float = _PACTL_TIMEOUT_S) -> str:
         last_exc: Exception | None = None
         for attempt in range(2):
             server = self.resolve_server(force=(attempt > 0))
-            env = {**os.environ, "LC_ALL": "C", "PULSE_SERVER": server}
+            env = self._clean_env(server)
             try:
                 proc = subprocess.run(
                     ["pactl", *args],

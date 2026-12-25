@@ -579,7 +579,7 @@ class DbusBluezBackend:
         self._scan_interrupt.set()
 
         async def _impl():
-            from dbus_next import Variant
+            from dbus_next import DBusError, Variant
             from dbus_next.service import ServiceInterface, method
 
             def _dbus_sig(method_dec, annotations: dict[str, str]):
@@ -590,8 +590,15 @@ class DbusBluezBackend:
                 return _wrap
 
             class _AutoPairAgent(ServiceInterface):
-                def __init__(self):
+                """Scoped Just-Works agent that authorizes only the requested target device."""
+
+                def __init__(self, allowed_device_path: str):
                     super().__init__("org.bluez.Agent1")
+                    self._allowed = allowed_device_path
+
+                def _check_target(self, device: str) -> None:
+                    if device != self._allowed:
+                        raise DBusError("org.bluez.Error.Rejected", "Unauthorized Bluetooth device")
 
                 @_dbus_sig(method, {})
                 def Release(self):
@@ -599,30 +606,37 @@ class DbusBluezBackend:
 
                 @_dbus_sig(method, {"device": "o", "return": "s"})
                 def RequestPinCode(self, device):
+                    self._check_target(device)
                     return "0000"
 
                 @_dbus_sig(method, {"device": "o", "pincode": "s"})
                 def DisplayPinCode(self, device, pincode):
+                    self._check_target(device)
                     return None
 
                 @_dbus_sig(method, {"device": "o", "return": "u"})
                 def RequestPasskey(self, device):
+                    self._check_target(device)
                     return 0
 
                 @_dbus_sig(method, {"device": "o", "passkey": "u", "entered": "q"})
                 def DisplayPasskey(self, device, passkey, entered):
+                    self._check_target(device)
                     return None
 
                 @_dbus_sig(method, {"device": "o", "passkey": "u"})
                 def RequestConfirmation(self, device, passkey):
+                    self._check_target(device)
                     return None
 
                 @_dbus_sig(method, {"device": "o"})
                 def RequestAuthorization(self, device):
+                    self._check_target(device)
                     return None
 
                 @_dbus_sig(method, {"device": "o", "uuid": "s"})
                 def AuthorizeService(self, device, uuid):
+                    self._check_target(device)
                     return None
 
                 @_dbus_sig(method, {})
@@ -675,8 +689,9 @@ class DbusBluezBackend:
                 if dev_path is None or dev_props is None:
                     raise RuntimeError(f"未找到蓝牙设备 {target}，请确认设备已开机且处于可发现/可连接状态后重新检测")
 
-                # Register a Just-Works Agent1 for pairing/authorization.
-                agent = _AutoPairAgent()
+                # Register a target-scoped Just-Works Agent1 for our own Pair() call only.
+                # Do NOT call RequestDefaultAgent so the host desktop's agent is never displaced.
+                agent = _AutoPairAgent(dev_path)
                 bus.export(_AGENT_PATH, agent)
                 bluez_intro = await bus.introspect("org.bluez", "/org/bluez")
                 bluez_obj = bus.get_proxy_object("org.bluez", "/org/bluez", bluez_intro)
@@ -684,10 +699,6 @@ class DbusBluezBackend:
                 try:
                     await agent_mgr.call_register_agent(_AGENT_PATH, "NoInputNoOutput")
                     agent_registered = True
-                    try:
-                        await agent_mgr.call_request_default_agent(_AGENT_PATH)
-                    except Exception:
-                        pass
                 except Exception as exc:
                     log.debug("[bluetooth] RegisterAgent note: %s", exc)
 
