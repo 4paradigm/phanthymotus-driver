@@ -85,9 +85,9 @@ def _format_detect_help(role_label: str, diag: dict[str, Any], *, scanned_bt: bo
     parts: list[str] = []
     usb_n = int(diag.get("usb_count", 0))
     bt_n = int(diag.get("bluetooth_count", 0))
-    parts.append(f"已检测到 {usb_n} 台 USB、{bt_n} 台蓝牙{role_label}")
-    if scanned_bt:
-        parts.append("（已扫描附近未配对蓝牙，选中未配对设备后保存或启动将自动配对连接）")
+    parts.append(f"已检测到 {usb_n} 台 USB、{bt_n} 台蓝牙{role_label}（插拔 USB 或开启蓝牙配对后自动刷新）")
+    if scanned_bt or bt_n > 0:
+        parts.append("选中未配对蓝牙设备后保存或启动将自动配对连接")
     if diag.get("pulse_error"):
         parts.append(f"PulseAudio 异常: {diag['pulse_error']}")
     if diag.get("bluetooth_error"):
@@ -228,18 +228,21 @@ class ExtMicPlugin:
         self._options: list[dict[str, str]] = []
         self._devices: list[dict[str, Any]] = []
         self._last_diag: dict[str, Any] = {}
-        self._help_text: str = "支持 USB 麦克风与蓝牙耳麦；点「检测」刷新设备列表。"
+        self._help_text: str = "支持 USB 麦克风与蓝牙耳麦；插拔 USB 或开启蓝牙配对模式后自动刷新设备列表。"
         self._next_refresh: float = 0.0
         self._instance_cfg: dict[str, dict[str, Any]] = {}
         self._captures: dict[str, _MicCapture] = {}
         self._closed = False
+        self._coordinator.add_change_listener(lambda: self._refresh_cached(scan_bluetooth=False, force=True))
 
     def start(self) -> None:
         with self._lock:
             self._closed = False
-        self._refresh_cached(scan_bluetooth=False)
+        self._refresh_cached(scan_bluetooth=False, force=True)
+        self._coordinator.start_background_monitor()
 
     def stop(self) -> None:
+        self._coordinator.stop_background_monitor()
         with self._lock:
             self._closed = True
             captures = list(self._captures.values())
@@ -268,7 +271,7 @@ class ExtMicPlugin:
 
     def get_tool(self) -> dict[str, Any]:
         with self._lock:
-            options = list(self._options) or [{"const": "", "title": "未检测到可用麦克风（点「检测」刷新）"}]
+            options = list(self._options) or [{"const": "", "title": "未检测到可用麦克风（接入 USB 或开启蓝牙配对后自动刷新）"}]
             help_text = self._help_text
         return {
             "name": self.PREFIX,
@@ -292,13 +295,6 @@ class ExtMicPlugin:
                         "oneOf": options,
                         "description": help_text,
                         "x-options-action": "detect",
-                    },
-                    "scan_bluetooth": {
-                        "type": "boolean",
-                        "title": "检测时扫描附近未配对蓝牙设备",
-                        "scope": "instance",
-                        "default": False,
-                        "description": "勾选后点击「检测」扫描约 5 秒并筛选附近支持语音输入的蓝牙设备；选中后保存或启动会自动配对连接。",
                     },
                     "auto_unmute": {
                         "type": "boolean",
@@ -585,18 +581,21 @@ class ExtSpeakerPlugin:
         self._options: list[dict[str, str]] = []
         self._devices: list[dict[str, Any]] = []
         self._last_diag: dict[str, Any] = {}
-        self._help_text: str = "支持 USB 扬声器与蓝牙音箱/耳机；点「检测」刷新设备列表。"
+        self._help_text: str = "支持 USB 扬声器与蓝牙音箱/耳机；插拔 USB 或开启蓝牙配对模式后自动刷新设备列表。"
         self._next_refresh: float = 0.0
         self._instance_cfg: dict[str, dict[str, Any]] = {}
         self._sessions: dict[str, _SpeakerSession] = {}
         self._closed = False
+        self._coordinator.add_change_listener(lambda: self._refresh_cached(scan_bluetooth=False, force=True))
 
     def start(self) -> None:
         with self._lock:
             self._closed = False
-        self._refresh_cached(scan_bluetooth=False)
+        self._refresh_cached(scan_bluetooth=False, force=True)
+        self._coordinator.start_background_monitor()
 
     def stop(self) -> None:
+        self._coordinator.stop_background_monitor()
         with self._lock:
             self._closed = True
             ids = list(self._sessions.keys())
@@ -620,7 +619,7 @@ class ExtSpeakerPlugin:
 
     def get_tool(self) -> dict[str, Any]:
         with self._lock:
-            options = list(self._options) or [{"const": "", "title": "未检测到可用扬声器（点「检测」刷新）"}]
+            options = list(self._options) or [{"const": "", "title": "未检测到可用扬声器（接入 USB 或开启蓝牙配对后自动刷新）"}]
             help_text = self._help_text
         actions = {
             "start": (["input_topic"], "启动外接扬声器并订阅上游 audio/pcm-16k 音频流"),
@@ -652,13 +651,6 @@ class ExtSpeakerPlugin:
                         "oneOf": options,
                         "description": help_text,
                         "x-options-action": "detect",
-                    },
-                    "scan_bluetooth": {
-                        "type": "boolean",
-                        "title": "检测时扫描附近未配对蓝牙设备",
-                        "scope": "instance",
-                        "default": False,
-                        "description": "勾选后点击「检测」扫描约 5 秒并筛选附近蓝牙音箱/耳机；选中后保存或启动会自动配对连接。",
                     },
                     "volume": {
                         "type": "integer",

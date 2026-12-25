@@ -735,9 +735,11 @@ class BluetoothAudioManager:
         self.scan_timeout_s = float(cfg.get("scan_timeout_s", 5.0))
         self.pair_timeout_s = float(cfg.get("pair_timeout_s", 20.0))
         self.connect_timeout_s = float(cfg.get("connect_timeout_s", 12.0))
+        self._scan_cache_ttl_s = float(cfg.get("scan_cache_ttl_s", 60.0))
         self._backend = backend if backend is not None else DbusBluezBackend()
         self._lock = threading.RLock()
         self._last_devices: dict[str, BluetoothAudioDevice] = {}
+        self._scanned_devices: dict[str, tuple[float, BluetoothAudioDevice]] = {}
         self._last_readiness: BluetoothReadiness | None = None
 
     def check_readiness(self) -> BluetoothReadiness:
@@ -751,6 +753,7 @@ class BluetoothAudioManager:
     def list_devices(self, *, role: str | None = None, scan: bool = False) -> tuple[list[BluetoothAudioDevice], str]:
         if not self.enabled:
             return [], ""
+        now = time.monotonic()
         try:
             devices = (
                 self._backend.scan_devices(scan_timeout_s=self.scan_timeout_s)
@@ -765,7 +768,22 @@ class BluetoothAudioManager:
             error = str(exc)
         else:
             with self._lock:
-                self._last_devices = {d.address: d for d in devices}
+                if scan:
+                    self._scanned_devices = {d.address: (now, d) for d in devices}
+                    merged = {d.address: d for d in devices}
+                else:
+                    # Keep recently scanned unpaired devices visible between background scans
+                    # while letting live BlueZ state overwrite paired/connected status.
+                    merged = {}
+                    for addr, (ts, sdev) in list(self._scanned_devices.items()):
+                        if (now - ts) <= self._scan_cache_ttl_s:
+                            merged[addr] = sdev
+                        else:
+                            self._scanned_devices.pop(addr, None)
+                    for d in devices:
+                        merged[d.address] = d
+                devices = _sort_bt_devices(list(merged.values()))
+                self._last_devices = merged
         if role:
             devices = [d for d in devices if d.matches_role(role)]
         return devices, error

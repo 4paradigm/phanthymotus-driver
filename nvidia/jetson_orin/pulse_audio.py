@@ -430,17 +430,109 @@ class AudioCoordinator:
         *,
         pulse: Any | None = None,
         bluetooth: BluetoothAudioManager | None = None,
+        refresh_event: threading.Event | None = None,
     ) -> None:
         cfg = audio_config or {}
         bt_cfg = cfg.get("bluetooth") or {}
         self.pulse = pulse if pulse is not None else PulseAudioBackend(cfg)
         self.bluetooth = bluetooth if bluetooth is not None else BluetoothAudioManager(bt_cfg)
         self._card_wait_timeout_s = float(bt_cfg.get("card_wait_timeout_s", 6.0))
+        self._usb_poll_s = float(cfg.get("hotplug_poll_s", 3.0))
+        self._bt_scan_interval_s = float(bt_cfg.get("background_scan_interval_s", 15.0))
+        self._refresh_event = refresh_event
         self._lock = threading.RLock()
         self._bt_mic_leases: dict[str, set[str]] = {}
         self._bt_speaker_leases: dict[str, set[str]] = {}
         self._bt_prev_profile: dict[str, str] = {}
         self._bt_speaker_rebind: dict[str, dict[str, Callable[[PulseEndpoint], None]]] = {}
+        self._listeners: list[Callable[[], None]] = []
+        self._watch_stop = threading.Event()
+        self._watch_thread: threading.Thread | None = None
+        self._last_snapshot: Any = None
+        self._last_bt_scan: float = 0.0
+
+    def add_change_listener(self, callback: Callable[[], None]) -> None:
+        with self._lock:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
+
+    def has_active_bluetooth_streams(self) -> bool:
+        with self._lock:
+            return bool(self._bt_mic_leases or self._bt_speaker_leases)
+
+    def start_background_monitor(self) -> None:
+        with self._lock:
+            if self._watch_thread is not None and self._watch_thread.is_alive():
+                return
+            self._watch_stop.clear()
+            self._watch_thread = threading.Thread(
+                target=self._monitor_loop,
+                name="jetson-audio-discovery",
+                daemon=True,
+            )
+            self._watch_thread.start()
+
+    def stop_background_monitor(self) -> None:
+        self._watch_stop.set()
+        with self._lock:
+            t = self._watch_thread
+            self._watch_thread = None
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
+
+    def _notify_device_change(self) -> None:
+        with self._lock:
+            listeners = list(self._listeners)
+        for cb in listeners:
+            try:
+                cb()
+            except Exception as exc:
+                log.debug("[audio] change listener error: %s", exc)
+        if self._refresh_event is not None:
+            self._refresh_event.set()
+
+    def poll_once(self, *, allow_bt_scan: bool = True) -> bool:
+        """Refresh USB + Bluetooth discovery once; return True if visible options changed."""
+        now = time.monotonic()
+        should_scan_bt = (
+            allow_bt_scan
+            and self.bluetooth.enabled
+            and self._bt_scan_interval_s > 0
+            and not self.has_active_bluetooth_streams()
+            and (self._last_bt_scan == 0.0 or (now - self._last_bt_scan) >= self._bt_scan_interval_s)
+        )
+        if should_scan_bt:
+            self._last_bt_scan = now
+            self.bluetooth.list_devices(role=None, scan=True)
+
+        mic_opts, _, _ = self.list_role_devices("mic", scan_bluetooth=False)
+        spk_opts, _, _ = self.list_role_devices("speaker", scan_bluetooth=False)
+        snap = (
+            tuple((o["const"], o["title"]) for o in mic_opts),
+            tuple((o["const"], o["title"]) for o in spk_opts),
+        )
+        changed = False
+        with self._lock:
+            if self._last_snapshot is not None and snap != self._last_snapshot:
+                changed = True
+            elif self._last_snapshot is None and (snap[0] or snap[1]):
+                changed = True
+            self._last_snapshot = snap
+        if changed:
+            self._notify_device_change()
+        return changed
+
+    def _monitor_loop(self) -> None:
+        # Initial scan right after startup so nearby Bluetooth speakers appear immediately.
+        try:
+            self.poll_once(allow_bt_scan=True)
+        except Exception as exc:
+            log.debug("[audio] initial background discovery failed: %s", exc)
+        while not self._watch_stop.wait(max(1.0, self._usb_poll_s)):
+            try:
+                self.poll_once(allow_bt_scan=True)
+            except Exception as exc:
+                log.debug("[audio] background discovery failed: %s", exc)
 
     def bluetooth_audio_diagnostics(self) -> dict[str, Any]:
         bt_ready = self.bluetooth.check_readiness()
@@ -519,7 +611,7 @@ class AudioCoordinator:
             "usb_count": sum(1 for r in records if r.get("transport") == "usb"),
             "bluetooth_count": sum(1 for r in records if r.get("transport") == "bluetooth"),
         }
-        if scan_bluetooth or bt_devices or bt_error:
+        if self.bluetooth.enabled:
             diag["bluetooth_host"] = self.bluetooth_audio_diagnostics()
         return options, records, diag
 

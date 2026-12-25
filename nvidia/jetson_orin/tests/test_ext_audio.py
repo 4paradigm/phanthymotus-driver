@@ -307,6 +307,23 @@ class ExtAudioCardsTests(unittest.TestCase):
         self.assertEqual(spk.dispatch("stop", {"instance_id": "s1"})["state"], "idle")
         self.assertEqual(h.active_profile, "a2dp_sink")
 
+    def test_background_audio_discovery_populates_unpaired_bt_speaker_and_notifies_core(self):
+        h = _Harness()
+        refresh_event = threading.Event()
+        h.coordinator._refresh_event = refresh_event
+        spk = ExtSpeakerPlugin({}, "jetson_orin", None, h.coordinator)
+        # Before background scan, unpaired Bluetooth speaker is not in tool options yet.
+        spk._refresh_cached(scan_bluetooth=False, force=True)
+        before_consts = [o["const"] for o in spk.get_tool()["configSchema"]["properties"]["device_index"]["oneOf"]]
+        self.assertNotIn(f"bt:{h.bt_mac}", before_consts)
+
+        # Background poll scans Bluetooth, updates speaker tool options, and signals registration refresh.
+        changed = h.coordinator.poll_once(allow_bt_scan=True)
+        self.assertTrue(changed)
+        self.assertTrue(refresh_event.is_set())
+        after_consts = [o["const"] for o in spk.get_tool()["configSchema"]["properties"]["device_index"]["oneOf"]]
+        self.assertIn(f"bt:{h.bt_mac}", after_consts)
+
 
 if __name__ == "__main__":
     unittest.main()

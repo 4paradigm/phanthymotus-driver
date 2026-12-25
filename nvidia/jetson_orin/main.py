@@ -78,7 +78,8 @@ def main() -> None:
     print(f"[bundle] {DRIVER_ID} namespace={namespace} domain={core_domain} port={port}", flush=True)
     ros2 = CoreROS2(core_domain)
     ros2.start_spin()
-    bundle = DriverBundle(build_plugins(config, namespace, ros2))
+    registration_refresh = threading.Event()
+    bundle = DriverBundle(build_plugins(config, namespace, ros2, refresh_event=registration_refresh))
     bundle.start_all()
 
     stopping = threading.Lock()
@@ -101,7 +102,13 @@ def main() -> None:
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     try:
-        start_registration(port, config, DRIVER_ID)
+        start_registration(
+            port,
+            config,
+            DRIVER_ID,
+            refresh_event=registration_refresh,
+            min_refresh_interval_s=3.0,
+        )
         server.serve_forever()
     finally:
         shutdown()

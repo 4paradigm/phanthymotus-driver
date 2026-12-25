@@ -12,11 +12,13 @@ audio:
   pulse_server: "auto"
   pulse_uid: 1000
   pulse_gid: 1000
+  hotplug_poll_s: 3.0
   # Set true to include onboard Jetson HDA/APE devices in audio device lists.
   include_internal: false
   bluetooth:
     enabled: true
     scan_timeout_s: 5.0
+    background_scan_interval_s: 15.0
     pair_timeout_s: 20.0
     connect_timeout_s: 12.0
     card_wait_timeout_s: 6.0
@@ -25,6 +27,7 @@ camera:
   jpeg_quality: 82
   default_fps: 15
   default_resolution: "1280x720"
+  hotplug_poll_s: 2.0
   realsense_enum_timeout_s: 5.0
 
 plugins:

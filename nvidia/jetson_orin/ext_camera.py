@@ -1073,6 +1073,23 @@ class _RealSenseHandle:
 # ── ExtCameraPlugin ───────────────────────────────────────────────────────────
 
 
+def _usb_video_fingerprint() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Cheap (<1 ms) snapshot of V4L2 nodes and USB vendor/product IDs for hotplug detection."""
+    videos = tuple(sorted(glob.glob("/dev/video*")))
+    usb_ids: list[str] = []
+    for dev_dir in sorted(glob.glob("/sys/bus/usb/devices/*")):
+        vid_path = Path(dev_dir) / "idVendor"
+        pid_path = Path(dev_dir) / "idProduct"
+        if vid_path.is_file() and pid_path.is_file():
+            try:
+                vid = vid_path.read_text(encoding="utf-8", errors="ignore").strip()
+                pid = pid_path.read_text(encoding="utf-8", errors="ignore").strip()
+                usb_ids.append(f"{Path(dev_dir).name}:{vid}:{pid}")
+            except OSError:
+                continue
+    return videos, tuple(usb_ids)
+
+
 class ExtCameraPlugin:
     """Multi-instance external USB camera card (UVC RGB + Intel RealSense RGB/Depth/IR)."""
 
@@ -1087,6 +1104,8 @@ class ExtCameraPlugin:
         enumerator: Callable[[], list[dict[str, Any]]] | None = None,
         realsense_session_factory: Callable[[str], SharedRealSenseSession] | None = None,
         uvc_handle_factory: Callable[..., Any] | None = None,
+        refresh_event: threading.Event | None = None,
+        fingerprint_fn: Callable[[], Any] | None = None,
     ) -> None:
         cfg = config or {}
         self._namespace = namespace
@@ -1095,6 +1114,7 @@ class ExtCameraPlugin:
         self._default_fps = int(cfg.get("default_fps", 15))
         self._default_resolution = str(cfg.get("default_resolution", "1280x720"))
         self._rs_enum_timeout_s = float(cfg.get("realsense_enum_timeout_s", 5.0))
+        self._hotplug_poll_s = float(cfg.get("hotplug_poll_s", 2.0))
         self._enumerator = enumerator or (lambda: enumerate_cameras(realsense_timeout_s=self._rs_enum_timeout_s))
         self._rs_session_factory = realsense_session_factory or (
             lambda serial: SharedRealSenseSession(
@@ -1105,13 +1125,18 @@ class ExtCameraPlugin:
             )
         )
         self._uvc_handle_factory = uvc_handle_factory or self._default_uvc_factory
+        self._refresh_event = refresh_event
+        self._fingerprint_fn = fingerprint_fn or _usb_video_fingerprint
         self._lock = threading.RLock()
         self._devices: list[dict[str, Any]] = []
         self._next_refresh = 0.0
-        self._help_text = "支持通用 USB UVC 相机（RGB）与 Intel RealSense 深度相机（RGB / 深度 / 红外）；点「检测」刷新。"
+        self._help_text = "支持通用 USB UVC 相机（RGB）与 Intel RealSense 深度相机（RGB / 深度 / 红外）；插入 USB 相机后自动刷新。"
         self._instance_cfg: dict[str, dict[str, Any]] = {}
         self._handles: dict[str, Any] = {}
         self._rs_sessions: dict[str, SharedRealSenseSession] = {}
+        self._watch_stop = threading.Event()
+        self._watch_thread: threading.Thread | None = None
+        self._last_fingerprint: Any = None
 
     def _default_uvc_factory(self, device: dict[str, Any], instance_id: str, cfg: dict[str, Any]) -> _UvcCameraHandle:
         w, h = map(int, cfg["resolution"].split("x"))
@@ -1127,10 +1152,44 @@ class ExtCameraPlugin:
             domain_id=self._domain_id,
         )
 
+    def _watch_hotplug(self) -> None:
+        while not self._watch_stop.wait(self._hotplug_poll_s):
+            try:
+                fp = self._fingerprint_fn()
+            except Exception:
+                continue
+            if fp == self._last_fingerprint:
+                continue
+            self._last_fingerprint = fp
+            # Wait briefly for V4L2/RealSense interfaces to finish binding after USB attach.
+            if self._watch_stop.wait(0.8):
+                break
+            try:
+                self._refresh_devices(force=True)
+            except Exception as exc:
+                log.debug("[ext_camera] hotplug refresh failed: %s", exc)
+
     def start(self) -> None:
+        self._watch_stop.clear()
+        try:
+            self._last_fingerprint = self._fingerprint_fn()
+        except Exception:
+            self._last_fingerprint = None
         self._refresh_devices(force=True)
+        if self._hotplug_poll_s > 0 and (self._watch_thread is None or not self._watch_thread.is_alive()):
+            self._watch_thread = threading.Thread(
+                target=self._watch_hotplug,
+                name="jetson-ext-camera-watch",
+                daemon=True,
+            )
+            self._watch_thread.start()
 
     def stop(self) -> None:
+        self._watch_stop.set()
+        watch = self._watch_thread
+        self._watch_thread = None
+        if watch is not None and watch.is_alive():
+            watch.join(timeout=2.0)
         with self._lock:
             handles = list(self._handles.values())
             sessions = list(self._rs_sessions.values())
@@ -1155,12 +1214,18 @@ class ExtCameraPlugin:
         devices = self._enumerator()
         rs_n = sum(1 for d in devices if d.get("kind") == "realsense")
         uvc_n = sum(1 for d in devices if d.get("kind") != "realsense")
-        help_text = f"已检测到 {rs_n} 台 RealSense 深度相机、{uvc_n} 台 USB UVC 相机。"
+        help_text = f"已检测到 {rs_n} 台 RealSense 深度相机、{uvc_n} 台 USB UVC 相机（插入 USB 相机后自动刷新）。"
+        changed = False
         with self._lock:
+            old_sig = [(d.get("path"), d.get("video_node"), d.get("name")) for d in self._devices]
+            new_sig = [(d.get("path"), d.get("video_node"), d.get("name")) for d in devices]
+            changed = old_sig != new_sig
             self._devices = list(devices)
             self._help_text = help_text
             self._next_refresh = time.monotonic() + ENUM_CACHE_TTL_S
-            return list(self._devices)
+        if changed and self._refresh_event is not None:
+            self._refresh_event.set()
+        return list(devices)
 
     def _camera_options(self, devices: list[dict[str, Any]], selected: str = "") -> list[dict[str, str]]:
         opts = []
@@ -1169,7 +1234,7 @@ class ExtCameraPlugin:
             opts.append({"const": d["path"], "title": f"[{tag}] {d['name']} ({d['path']})"})
         if selected and not any(o["const"] == selected for o in opts):
             opts.append({"const": selected, "title": f"已选相机（当前离线）: {selected}"})
-        return opts or [{"const": "", "title": "未检测到 USB 相机（接入后点「检测」刷新）"}]
+        return opts or [{"const": "", "title": "未检测到 USB 相机（请接入 Jetson USB-A 口，数秒内自动刷新）"}]
 
     def get_tool(self) -> dict[str, Any]:
         with self._lock:

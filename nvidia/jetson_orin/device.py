@@ -16,12 +16,16 @@ def build_plugins(
     *,
     audio_coordinator: AudioCoordinator | None = None,
     camera_enumerator: Any | None = None,
+    refresh_event: Any | None = None,
 ) -> list[Any]:
     """Build enabled Jetson Orin peripheral plugins: ``ext_camera``, ``ext_mic``, ``ext_speaker``."""
     plugins_cfg = config.get("plugins") or {}
     ros_cfg = config.get("ros") or {}
     domain_id = int(ros_cfg.get("core_domain_id", 42))
-    coordinator = audio_coordinator or AudioCoordinator(config.get("audio") or {})
+    coordinator = audio_coordinator or AudioCoordinator(
+        config.get("audio") or {},
+        refresh_event=refresh_event,
+    )
 
     plugins: list[Any] = []
     if (plugins_cfg.get("ext_camera") or {}).get("enabled", True):
@@ -31,6 +35,7 @@ def build_plugins(
                 namespace,
                 domain_id=domain_id,
                 enumerator=camera_enumerator,
+                refresh_event=refresh_event,
             )
         )
     if (plugins_cfg.get("ext_mic") or {}).get("enabled", True):

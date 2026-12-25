@@ -175,6 +175,46 @@ class ExtCameraTests(unittest.TestCase):
         self.assertTrue(created_rs[0].is_empty())
         plugin.stop()
 
+    def test_camera_hotplug_updates_options_and_triggers_refresh_event(self):
+        import threading
+        import time
+
+        current_devices = []
+        current_fp = [([], [])]
+        refresh_event = threading.Event()
+
+        plugin = ExtCameraPlugin(
+            {"hotplug_poll_s": 0.05},
+            "jetson_orin",
+            enumerator=lambda: list(current_devices),
+            refresh_event=refresh_event,
+            fingerprint_fn=lambda: current_fp[0],
+        )
+        plugin.start()
+        try:
+            self.assertEqual(plugin.get_tool()["configSchema"]["properties"]["device_path"]["oneOf"][0]["const"], "")
+            self.assertFalse(refresh_event.is_set())
+
+            # Simulate plugging in a USB camera after container startup.
+            current_devices.append(
+                {
+                    "path": "uvc://2-1.4",
+                    "video_node": "/dev/video0",
+                    "kind": "uvc",
+                    "name": "USB 2K Camera",
+                    "channels": ["rgb"],
+                    "formats": ["MJPG"],
+                    "resolutions": ["1280x720"],
+                }
+            )
+            current_fp[0] = (["/dev/video0"], ["2-1.4:046d:082d"])
+
+            self.assertTrue(refresh_event.wait(timeout=3.0))
+            opts = plugin.get_tool()["configSchema"]["properties"]["device_path"]["oneOf"]
+            self.assertEqual([o["const"] for o in opts], ["uvc://2-1.4"])
+        finally:
+            plugin.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

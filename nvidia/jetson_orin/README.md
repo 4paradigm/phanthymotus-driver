@@ -13,9 +13,9 @@
 
 | 卡片名 | 类型 | 多实例 | 能力与契约 |
 |---|---|---|---|
-| `ext_camera` | `sensor` | 是 | 支持通用 USB UVC 相机（RGB `image/jpeg`）与 Intel RealSense 深度相机（RGB `image/jpeg`、640×480 深度图 `image/depth-zlib`、左近红外 `image/jpeg`）；同台 RealSense 多实例共享单个采集子进程，支持配置弹窗「检测」热刷新。 |
-| `ext_mic` | `sensor` | 是 | 支持 USB 麦克风与蓝牙耳麦/麦克风，自动枚举并支持在配置弹窗内扫描筛选附近蓝牙音频设备、选中后自动配对连接，输出标准 `audio/pcm-16k`（16kHz 单声道 S16_LE）。 |
-| `ext_speaker` | `actuator` | 是 | 支持 USB 扬声器与蓝牙音箱/耳机，支持弹窗内扫描筛选与自动配对连接，接收上游 `audio/pcm-16k` 流播放，支持按实例流级音量控制（`get_volume` / `set_volume`，0–100）。 |
+| `ext_camera` | `sensor` | 是 | 支持通用 USB UVC 相机（RGB `image/jpeg`）与 Intel RealSense 深度相机（RGB `image/jpeg`、640×480 深度图 `image/depth-zlib`、左近红外 `image/jpeg`）；同台 RealSense 多实例共享单个采集子进程，后台自动检测 USB 热插拔并推送刷新。 |
+| `ext_mic` | `sensor` | 是 | 支持 USB 麦克风与蓝牙耳麦/麦克风，后台自动发现 USB 声卡与附近蓝牙音频设备、选中未配对蓝牙后自动配对连接，输出标准 `audio/pcm-16k`（16kHz 单声道 S16_LE）。 |
+| `ext_speaker` | `actuator` | 是 | 支持 USB 扬声器与蓝牙音箱/耳机，后台自动发现 USB 声卡与附近蓝牙音箱/耳机、选中未配对蓝牙后自动配对连接，接收上游 `audio/pcm-16k` 流播放，支持按实例流级音量控制（`get_volume` / `set_volume`，0–100）。 |
 
 ### 一体设备全双工支持（同时作为麦克风 + 扬声器）
 
