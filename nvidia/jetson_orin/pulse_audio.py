@@ -437,8 +437,8 @@ class AudioCoordinator:
         self.pulse = pulse if pulse is not None else PulseAudioBackend(cfg)
         self.bluetooth = bluetooth if bluetooth is not None else BluetoothAudioManager(bt_cfg)
         self._card_wait_timeout_s = float(bt_cfg.get("card_wait_timeout_s", 6.0))
-        self._usb_poll_s = float(cfg.get("hotplug_poll_s", 3.0))
-        self._bt_scan_interval_s = float(bt_cfg.get("background_scan_interval_s", 15.0))
+        self._usb_poll_s = float(cfg.get("hotplug_poll_s", 5.0))
+        self._bt_scan_interval_s = float(bt_cfg.get("background_scan_interval_s", 60.0))
         env_auto = os.environ.get("AUTO_ENABLE_BLUETOOTH_AUDIO")
         if env_auto is not None:
             self._auto_enable_host_bt = env_auto.strip().lower() not in ("0", "false", "no", "off")
@@ -451,6 +451,7 @@ class AudioCoordinator:
         self._bt_prev_profile: dict[str, str] = {}
         self._bt_speaker_rebind: dict[str, dict[str, Callable[[PulseEndpoint], None]]] = {}
         self._listeners: list[Callable[[], None]] = []
+        self._monitor_owners: set[str] = set()
         self._watch_stop = threading.Event()
         self._watch_thread: threading.Thread | None = None
         self._last_snapshot: Any = None
@@ -464,6 +465,21 @@ class AudioCoordinator:
     def has_active_bluetooth_streams(self) -> bool:
         with self._lock:
             return bool(self._bt_mic_leases or self._bt_speaker_leases)
+
+    def acquire_monitor(self, owner: str) -> None:
+        """Reference-counted start of the shared background discovery monitor."""
+        with self._lock:
+            self._monitor_owners.add(owner)
+        self.start_background_monitor()
+
+    def release_monitor(self, owner: str) -> None:
+        """Stop the shared background monitor only after every card has stopped."""
+        should_stop = False
+        with self._lock:
+            self._monitor_owners.discard(owner)
+            should_stop = not self._monitor_owners
+        if should_stop:
+            self.stop_background_monitor()
 
     def start_background_monitor(self) -> None:
         with self._lock:

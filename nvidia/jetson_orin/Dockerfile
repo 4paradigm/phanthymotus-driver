@@ -34,8 +34,7 @@ ENV PYTHONPATH=/work \
     PYTHONUNBUFFERED=1 \
     RCUTILS_COLORIZED_OUTPUT=0 \
     RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
-    ROS_DOMAIN_ID=42 \
-    ROS_LOCALHOST_ONLY=0
+    ROS_DOMAIN_ID=42
 
 EXPOSE 15754
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && python3 /work/nvidia/jetson_orin/main.py"]

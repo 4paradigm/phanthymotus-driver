@@ -1184,12 +1184,7 @@ class ExtCameraPlugin:
             )
             self._watch_thread.start()
 
-    def stop(self) -> None:
-        self._watch_stop.set()
-        watch = self._watch_thread
-        self._watch_thread = None
-        if watch is not None and watch.is_alive():
-            watch.join(timeout=2.0)
+    def _stop_all_handles(self) -> None:
         with self._lock:
             handles = list(self._handles.values())
             sessions = list(self._rs_sessions.values())
@@ -1205,6 +1200,14 @@ class ExtCameraPlugin:
                 sess.shutdown()
             except Exception:
                 pass
+
+    def stop(self) -> None:
+        self._watch_stop.set()
+        watch = self._watch_thread
+        self._watch_thread = None
+        if watch is not None and watch.is_alive():
+            watch.join(timeout=2.0)
+        self._stop_all_handles()
 
     def _refresh_devices(self, *, force: bool = False) -> list[dict[str, Any]]:
         now = time.monotonic()
@@ -1307,7 +1310,7 @@ class ExtCameraPlugin:
                 },
             },
             "topic_in": [],
-            "topic_out": [{"format": "image/jpeg", "desc": "外接相机视频流（channel=depth 时为 image/depth-zlib）"}],
+            "topic_out": [{"desc": "当前所选通道视频流；具体 topic 与 format（image/jpeg 或 image/depth-zlib）由实例 info 返回"}],
         }
 
     def _topic_entry(self, instance_id: str, channel: str) -> list[dict[str, str]]:
@@ -1405,86 +1408,107 @@ class ExtCameraPlugin:
             return self._handle_detect(args)
 
         instance_id = str(args.get("instance_id") or "").strip()
-        with self._lock:
-            if action == "info":
-                if not instance_id:
-                    self._refresh_devices(force=False)
-                return self._info(instance_id)
 
-            if action == "stop":
-                if instance_id:
+        if action == "info":
+            if not instance_id:
+                self._refresh_devices(force=False)
+            return self._info(instance_id)
+
+        if action == "stop":
+            if instance_id:
+                with self._lock:
                     handle = self._handles.pop(instance_id, None)
-                    if handle is not None:
-                        handle.stop()
-                    self._prune_empty_rs_sessions()
-                    return self._info(instance_id)
-                self.stop()
-                return {"state": "idle", "topic_in": [], "topic_out": []}
-
-            if action == "config":
-                iid = instance_id or "default"
-                if not _INSTANCE_ID_RE.fullmatch(iid):
-                    raise ValueError(f"无效的 instance_id: {iid!r}")
-                previous = dict(self._instance_cfg.get(iid, {}))
-                supplied = {
-                    k: args[k]
-                    for k in ("device_path", "channel", "resolution", "fps", "pixel_format")
-                    if k in args and args[k] is not None
-                }
-                merged_raw = {**previous, **supplied}
-                # Allow saving empty device_path before user clicks `检测` (adapter_ok must stay True).
-                if not merged_raw.get("device_path"):
-                    self._instance_cfg[iid] = merged_raw
-                    return {"status": "ok", "adapter_ok": True, **self._info(iid)}
-
-                cfg, device = self._validate(merged_raw)
-                changed = cfg != previous
-                handle = self._handles.get(iid)
-                if handle is not None and changed:
-                    replacement = self._make_handle(iid, cfg, device)
+                if handle is not None:
                     handle.stop()
-                    self._handles[iid] = replacement
-                    self._instance_cfg[iid] = cfg
-                    replacement.start()
+                with self._lock:
                     self._prune_empty_rs_sessions()
-                else:
-                    self._instance_cfg[iid] = cfg
+                return self._info(instance_id)
+            self._stop_all_handles()
+            return {"state": "idle", "topic_in": [], "topic_out": []}
+
+        if action == "config":
+            iid = instance_id or "default"
+            if not _INSTANCE_ID_RE.fullmatch(iid):
+                raise ValueError(f"无效的 instance_id: {iid!r}")
+            with self._lock:
+                previous = dict(self._instance_cfg.get(iid, {}))
+            supplied = {
+                k: args[k]
+                for k in ("device_path", "channel", "resolution", "fps", "pixel_format")
+                if k in args and args[k] is not None
+            }
+            merged_raw = {**previous, **supplied}
+            # Allow saving empty device_path before a camera is selected (adapter_ok stays True).
+            if not merged_raw.get("device_path"):
+                with self._lock:
+                    self._instance_cfg[iid] = merged_raw
                 return {"status": "ok", "adapter_ok": True, **self._info(iid)}
 
-            if action == "start":
-                if not _INSTANCE_ID_RE.fullmatch(instance_id):
-                    raise ValueError("multiInstance 卡片启动时必须提供有效的 instance_id")
+            # Device enumeration and validation happen outside self._lock so other cards never stall.
+            cfg, device = self._validate(merged_raw)
+            changed = cfg != previous
+            old_handle = None
+            new_handle = None
+            with self._lock:
+                existing = self._handles.get(iid)
+                if existing is not None and changed:
+                    new_handle = self._make_handle(iid, cfg, device)
+                    old_handle = existing
+                    self._handles[iid] = new_handle
+                    self._instance_cfg[iid] = cfg
+                else:
+                    self._instance_cfg[iid] = cfg
+            if old_handle is not None:
+                old_handle.stop()
+            if new_handle is not None:
+                new_handle.start()
+                with self._lock:
+                    self._prune_empty_rs_sessions()
+            return {"status": "ok", "adapter_ok": True, **self._info(iid)}
+
+        if action == "start":
+            if not _INSTANCE_ID_RE.fullmatch(instance_id):
+                raise ValueError("multiInstance 卡片启动时必须提供有效的 instance_id")
+            with self._lock:
                 if any(
                     k != instance_id and k.replace("-", "_") == instance_id.replace("-", "_")
                     for k in self._instance_cfg
                 ):
                     raise ValueError("instance_id 归一化后与已有实例 ROS topic 冲突")
                 previous = dict(self._instance_cfg.get(instance_id, {}))
-                supplied = {
-                    k: args[k]
-                    for k in ("device_path", "channel", "resolution", "fps", "pixel_format")
-                    if k in args and args[k] is not None
-                }
-                cfg, device = self._validate({**previous, **supplied})
-                changed = cfg != previous
-                handle = self._handles.get(instance_id)
-                if handle is not None and changed:
-                    replacement = self._make_handle(instance_id, cfg, device)
-                    handle.stop()
-                    self._handles[instance_id] = replacement
+            supplied = {
+                k: args[k]
+                for k in ("device_path", "channel", "resolution", "fps", "pixel_format")
+                if k in args and args[k] is not None
+            }
+            # Validate & enumerate cameras outside self._lock.
+            cfg, device = self._validate({**previous, **supplied})
+            changed = cfg != previous
+            old_handle = None
+            start_handle = None
+            with self._lock:
+                existing = self._handles.get(instance_id)
+                if existing is not None and changed:
+                    start_handle = self._make_handle(instance_id, cfg, device)
+                    old_handle = existing
+                    self._handles[instance_id] = start_handle
                     self._instance_cfg[instance_id] = cfg
-                    replacement.start()
-                    self._prune_empty_rs_sessions()
                 else:
                     self._instance_cfg[instance_id] = cfg
-                    if handle is None:
-                        handle = self._make_handle(instance_id, cfg, device)
-                        self._handles[instance_id] = handle
-                    handle.start()
-                result = self._info(instance_id)
-                if result["state"] in ("starting", "running"):
-                    result["readiness"] = result["state"]
-                    result["state"] = "running"
-                return result
+                    if existing is None:
+                        existing = self._make_handle(instance_id, cfg, device)
+                        self._handles[instance_id] = existing
+                    start_handle = existing
+            if old_handle is not None:
+                old_handle.stop()
+            if start_handle is not None:
+                start_handle.start()
+            with self._lock:
+                self._prune_empty_rs_sessions()
+            result = self._info(instance_id)
+            if result["state"] in ("starting", "running"):
+                result["readiness"] = result["state"]
+                result["state"] = "running"
+            return result
 
         return None

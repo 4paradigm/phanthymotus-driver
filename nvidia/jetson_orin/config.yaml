@@ -12,14 +12,14 @@ audio:
   pulse_server: "auto"
   pulse_uid: 1000
   pulse_gid: 1000
-  hotplug_poll_s: 3.0
+  hotplug_poll_s: 5.0
   # Set true to include onboard Jetson HDA/APE devices in audio device lists.
   include_internal: false
   bluetooth:
     enabled: true
     auto_enable_host: true
-    scan_timeout_s: 5.0
-    background_scan_interval_s: 15.0
+    scan_timeout_s: 4.0
+    background_scan_interval_s: 60.0
     pair_timeout_s: 20.0
     connect_timeout_s: 12.0
     card_wait_timeout_s: 6.0

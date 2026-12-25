@@ -48,22 +48,33 @@ def _validate_instance_id(instance_id: Any, *, allow_empty_default: bool = False
 
 
 def validate_volume(value: Any) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 100:
+    if isinstance(value, bool):
+        raise ValueError("volume 必须是 0 到 100 之间的整数")
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    elif isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if not isinstance(value, int) or not 0 <= value <= 100:
         raise ValueError("volume 必须是 0 到 100 之间的整数")
     return value
 
 
 def scale_pcm_s16le(raw: bytes, volume: int) -> bytes:
-    """Scale mono S16_LE PCM stream by ``volume`` (0..100) without touching host sink volume."""
+    """Scale mono S16_LE PCM stream by ``volume`` (0..100) using a perceptual curve.
+
+    Uses a quadratic gain curve ``(volume / 100)^2`` so 50% sounds clearly quieter
+    (-12 dB) while 100% is bit-exact passthrough and 0% is pure digital silence.
+    """
     if volume >= 100:
         return raw
     if volume <= 0:
         return bytes(len(raw))
+    gain_num = volume * volume  # 0..10000
     samples = array("h")
     samples.frombytes(raw)
     if sys.byteorder != "little":
         samples.byteswap()
-    scaled = array("h", ((1 if s >= 0 else -1) * (abs(s) * volume // 100) for s in samples))
+    scaled = array("h", ((1 if s >= 0 else -1) * (abs(s) * gain_num // 10000) for s in samples))
     if sys.byteorder != "little":
         scaled.byteswap()
     return scaled.tobytes()
@@ -207,6 +218,7 @@ class ExtMicPlugin:
     """Multi-instance external microphone sensor card (USB + Bluetooth -> ``audio/pcm-16k``)."""
 
     PREFIX = "ext_mic"
+    CONFIG_KEYS = frozenset({"device_index", "auto_unmute"})
 
     def __init__(
         self,
@@ -239,12 +251,10 @@ class ExtMicPlugin:
         with self._lock:
             self._closed = False
         self._refresh_cached(scan_bluetooth=False, force=True)
-        self._coordinator.start_background_monitor()
+        self._coordinator.acquire_monitor(self.PREFIX)
 
-    def stop(self) -> None:
-        self._coordinator.stop_background_monitor()
+    def _stop_all_instances(self) -> None:
         with self._lock:
-            self._closed = True
             captures = list(self._captures.values())
             for cap in captures:
                 cap.cancel.set()
@@ -253,6 +263,12 @@ class ExtMicPlugin:
                 cap.thread.join(timeout=4.0)
         with self._lock:
             self._captures.clear()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._closed = True
+        self._stop_all_instances()
+        self._coordinator.release_monitor(self.PREFIX)
 
     def _refresh_cached(self, *, scan_bluetooth: bool = False, force: bool = False) -> tuple[list[dict[str, str]], list[dict[str, Any]], dict[str, Any]]:
         now = time.monotonic()
@@ -410,13 +426,12 @@ class ExtMicPlugin:
         instance_id = str(args.get("instance_id") or "").strip()
         with self._lock:
             saved = dict(self._instance_cfg.get(instance_id, {}))
-        scan_bt = bool(args.get("scan_bluetooth", saved.get("scan_bluetooth", False)))
         selected = str(args.get("device_index", saved.get("device_index", "")) or "").strip()
-        options, _, diag = self._refresh_cached(scan_bluetooth=scan_bt, force=True)
+        options, _, diag = self._refresh_cached(scan_bluetooth=True, force=True)
         final_options = _preserve_selected_option(
             options, selected, empty_title="未检测到可用麦克风（请接入 USB 或开启蓝牙后重试）"
         )
-        help_text = _format_detect_help("麦克风", diag, scanned_bt=scan_bt)
+        help_text = _format_detect_help("麦克风", diag, scanned_bt=True)
         return {
             "options": {"device_index": final_options},
             "help": {"device_index": help_text},
@@ -429,8 +444,6 @@ class ExtMicPlugin:
             updated = dict(previous)
             if "device_index" in args:
                 updated["device_index"] = str(args.get("device_index") or "").strip()
-            if "scan_bluetooth" in args:
-                updated["scan_bluetooth"] = bool(args.get("scan_bluetooth"))
             if "auto_unmute" in args:
                 updated["auto_unmute"] = bool(args.get("auto_unmute"))
             self._instance_cfg[instance_id] = updated
@@ -483,9 +496,7 @@ class ExtMicPlugin:
             if instance_id:
                 self._stop_instance(instance_id)
                 return self._status(instance_id)
-            self.stop()
-            with self._lock:
-                self._closed = False
+            self._stop_all_instances()
             return {"state": "idle", "topic_in": [], "topic_out": []}
 
         if action == "start":
@@ -560,6 +571,7 @@ class ExtSpeakerPlugin:
     """Multi-instance external speaker actuator card (``audio/pcm-16k`` -> USB / Bluetooth)."""
 
     PREFIX = "ext_speaker"
+    CONFIG_KEYS = frozenset({"device_index", "volume"})
 
     def __init__(
         self,
@@ -592,15 +604,19 @@ class ExtSpeakerPlugin:
         with self._lock:
             self._closed = False
         self._refresh_cached(scan_bluetooth=False, force=True)
-        self._coordinator.start_background_monitor()
+        self._coordinator.acquire_monitor(self.PREFIX)
 
-    def stop(self) -> None:
-        self._coordinator.stop_background_monitor()
+    def _stop_all_instances(self) -> None:
         with self._lock:
-            self._closed = True
             ids = list(self._sessions.keys())
         for iid in ids:
             self._stop_instance(iid)
+
+    def stop(self) -> None:
+        with self._lock:
+            self._closed = True
+        self._stop_all_instances()
+        self._coordinator.release_monitor(self.PREFIX)
 
     def _refresh_cached(self, *, scan_bluetooth: bool = False, force: bool = False) -> tuple[list[dict[str, str]], list[dict[str, Any]], dict[str, Any]]:
         now = time.monotonic()
@@ -927,13 +943,12 @@ class ExtSpeakerPlugin:
         instance_id = str(args.get("instance_id") or "").strip()
         with self._lock:
             saved = dict(self._instance_cfg.get(instance_id, {}))
-        scan_bt = bool(args.get("scan_bluetooth", saved.get("scan_bluetooth", False)))
         selected = str(args.get("device_index", saved.get("device_index", "")) or "").strip()
-        options, _, diag = self._refresh_cached(scan_bluetooth=scan_bt, force=True)
+        options, _, diag = self._refresh_cached(scan_bluetooth=True, force=True)
         final_options = _preserve_selected_option(
             options, selected, empty_title="未检测到可用扬声器（请接入 USB 或开启蓝牙后重试）"
         )
-        help_text = _format_detect_help("扬声器", diag, scanned_bt=scan_bt)
+        help_text = _format_detect_help("扬声器", diag, scanned_bt=True)
         return {
             "options": {"device_index": final_options},
             "help": {"device_index": help_text},
@@ -951,8 +966,6 @@ class ExtSpeakerPlugin:
             updated = dict(previous)
             if "device_index" in args:
                 updated["device_index"] = str(args.get("device_index") or "").strip()
-            if "scan_bluetooth" in args:
-                updated["scan_bluetooth"] = bool(args.get("scan_bluetooth"))
             if vol is not None:
                 updated["volume"] = vol
                 if instance_id in self._sessions:
@@ -976,6 +989,23 @@ class ExtSpeakerPlugin:
                     result["adapter_ok"] = True
         return result
 
+    def _resolve_volume_targets(self, raw_instance_id: Any) -> list[str]:
+        """Resolve which speaker instance(s) a volume call targets.
+
+        Agent Core's canvas execute button and LLM tool calls omit ``instance_id``;
+        when omitted, target all active running sessions (or the single configured
+        instance if idle) instead of writing into an unused ``"default"`` slot.
+        """
+        explicit = str(raw_instance_id or "").strip()
+        if explicit:
+            return [_validate_instance_id(explicit)]
+        with self._lock:
+            if self._sessions:
+                return list(self._sessions.keys())
+            if self._instance_cfg:
+                return list(self._instance_cfg.keys())
+        return ["default"]
+
     def dispatch(self, action: str, args: dict[str, Any]) -> dict[str, Any] | None:
         if action == "detect":
             return self._handle_detect(args)
@@ -983,32 +1013,41 @@ class ExtSpeakerPlugin:
             return self._handle_config(args)
 
         if action == "info":
-            instance_id = str(args.get("instance_id") or "").strip()
-            if not instance_id:
+            raw_iid = str(args.get("instance_id") or "").strip()
+            if not raw_iid:
                 self._refresh_cached(scan_bluetooth=False)
-            return self._status(instance_id or "default")
+                targets = self._resolve_volume_targets("")
+                return self._status(targets[0])
+            return self._status(raw_iid)
 
         if action == "get_volume":
-            instance_id = _validate_instance_id(args.get("instance_id"), allow_empty_default=True)
-            return self._status(instance_id)
+            targets = self._resolve_volume_targets(args.get("instance_id"))
+            status = self._status(targets[0])
+            if len(targets) > 1:
+                status["instances"] = {
+                    iid: self._status(iid)["volume"] for iid in targets
+                }
+            return status
 
         if action == "set_volume":
-            instance_id = _validate_instance_id(args.get("instance_id"), allow_empty_default=True)
             vol = validate_volume(args.get("volume"))
+            targets = self._resolve_volume_targets(args.get("instance_id"))
             with self._lock:
-                self._instance_cfg.setdefault(instance_id, {})["volume"] = vol
-                if instance_id in self._sessions:
-                    self._sessions[instance_id].volume = vol
-            return self._status(instance_id)
+                for iid in targets:
+                    self._instance_cfg.setdefault(iid, {})["volume"] = vol
+                    if iid in self._sessions:
+                        self._sessions[iid].volume = vol
+            status = self._status(targets[0])
+            if len(targets) > 1:
+                status["instances"] = {iid: vol for iid in targets}
+            return status
 
         if action == "stop":
             instance_id = str(args.get("instance_id") or "").strip()
             if instance_id:
                 self._stop_instance(instance_id)
                 return self._status(instance_id)
-            self.stop()
-            with self._lock:
-                self._closed = False
+            self._stop_all_instances()
             return {"state": "idle", "topic_in": [{"format": PCM_FORMAT}], "topic_out": []}
 
         if action == "start":

@@ -215,6 +215,56 @@ class ExtCameraTests(unittest.TestCase):
         finally:
             plugin.stop()
 
+    def test_tool_level_topic_out_omits_fixed_format_and_dispatch_does_not_block_get_tool(self):
+        import threading
+
+        enum_entered = threading.Event()
+        enum_release = threading.Event()
+        calls = [0]
+
+        def _slow_enum():
+            calls[0] += 1
+            if calls[0] >= 2:
+                enum_entered.set()
+                enum_release.wait(timeout=3.0)
+            return [
+                {
+                    "path": "uvc://2-1.2",
+                    "video_node": "/dev/video0",
+                    "kind": "uvc",
+                    "name": "Slow Cam",
+                    "channels": ["rgb"],
+                    "formats": ["MJPG"],
+                    "resolutions": ["1280x720"],
+                }
+            ]
+
+        plugin = ExtCameraPlugin(
+            {"hotplug_poll_s": 0},
+            "jetson_orin",
+            enumerator=_slow_enum,
+            uvc_handle_factory=lambda dev, iid, cfg: _FakeUvcHandle(dev, iid, cfg),
+        )
+        plugin.start()
+        tool = plugin.get_tool()
+        self.assertNotIn("format", tool["topic_out"][0])
+
+        # Start slow camera dispatch on a background thread and ensure get_tool() responds immediately.
+        worker = threading.Thread(
+            target=lambda: plugin.dispatch("start", {"instance_id": "c1", "device_path": "uvc://2-1.2", "channel": "rgb"}),
+            daemon=True,
+        )
+        worker.start()
+        self.assertTrue(enum_entered.wait(timeout=2.0))
+        try:
+            # Must not deadlock/block waiting on _slow_enum.
+            t = plugin.get_tool()
+            self.assertEqual(t["name"], "ext_camera")
+        finally:
+            enum_release.set()
+            worker.join(timeout=2.0)
+            plugin.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

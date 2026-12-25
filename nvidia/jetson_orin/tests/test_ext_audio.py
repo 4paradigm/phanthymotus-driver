@@ -16,6 +16,7 @@ from nvidia.jetson_orin.ext_audio import (
     ExtSpeakerPlugin,
     PCM_FORMAT,
     scale_pcm_s16le,
+    validate_volume,
 )
 from nvidia.jetson_orin.pulse_audio import AudioCoordinator, PulseCard, PulseEndpoint, PulseProfile
 
@@ -180,12 +181,27 @@ class _Harness:
 
 
 class ExtAudioCardsTests(unittest.TestCase):
-    def test_pcm_volume_scaling_is_symmetric_and_bounded(self):
-        samples = struct.pack("<4h", 1000, -1000, 1, -1)
+    def test_pcm_volume_scaling_is_symmetric_and_perceptual(self):
+        samples = struct.pack("<4h", 1000, -1000, 100, -100)
         self.assertEqual(scale_pcm_s16le(samples, 100), samples)
         self.assertEqual(scale_pcm_s16le(samples, 0), bytes(8))
+        # Quadratic perceptual curve: 50% -> 25% linear amplitude (-12 dB).
         half = struct.unpack("<4h", scale_pcm_s16le(samples, 50))
-        self.assertEqual(half, (500, -500, 0, 0))
+        self.assertEqual(half, (250, -250, 25, -25))
+        self.assertEqual(validate_volume(50), 50)
+        self.assertEqual(validate_volume(50.0), 50)
+        self.assertEqual(validate_volume("25"), 25)
+        with self.assertRaises(ValueError):
+            validate_volume(True)
+        with self.assertRaises(ValueError):
+            validate_volume(101)
+
+    def test_config_schema_keys_match_implemented_config_keys(self):
+        h = _Harness()
+        mic = ExtMicPlugin({}, "jetson_orin", None, h.coordinator)
+        spk = ExtSpeakerPlugin({}, "jetson_orin", None, h.coordinator)
+        self.assertEqual(set(mic.get_tool()["configSchema"]["properties"]), ExtMicPlugin.CONFIG_KEYS)
+        self.assertEqual(set(spk.get_tool()["configSchema"]["properties"]), ExtSpeakerPlugin.CONFIG_KEYS)
 
     def test_detect_and_auto_pair_on_config_save_scheme_a(self):
         h = _Harness()
@@ -195,33 +211,27 @@ class ExtAudioCardsTests(unittest.TestCase):
         self.assertEqual(tool["type"], "sensor")
         self.assertEqual(tool["configSchema"]["properties"]["device_index"]["x-options-action"], "detect")
 
-        # 1. Detect without Bluetooth scan: only USB device shown.
-        res_usb = mic.dispatch("detect", {"instance_id": "m1", "scan_bluetooth": False})
-        self.assertEqual(h.scan_calls, 0)
-        consts = [o["const"] for o in res_usb["options"]["device_index"]]
-        self.assertIn("usb:alsa_input.usb-Combo_USB-00.mono-fallback", consts)
-        self.assertNotIn(f"bt:{h.bt_mac}", consts)
-
-        # 2. User ticks scan_bluetooth=True and clicks `检测`: form saves config first, then calls detect.
-        cfg_before_detect = mic.dispatch("config", {"instance_id": "m1", "device_index": "", "scan_bluetooth": True})
+        # 1. Saving empty config before selecting a device does not trigger pairing.
+        cfg_before_detect = mic.dispatch("config", {"instance_id": "m1", "device_index": ""})
         self.assertTrue(cfg_before_detect["adapter_ok"])
         self.assertEqual(h.pair_calls, [])
 
+        # 2. On-demand detect scans nearby Bluetooth audio devices and lists unpaired headset.
         res_bt = mic.dispatch("detect", {"instance_id": "m1"})
         self.assertEqual(h.scan_calls, 1)
         bt_opts = [o for o in res_bt["options"]["device_index"] if o["const"] == f"bt:{h.bt_mac}"]
         self.assertEqual(len(bt_opts), 1)
         self.assertIn("未配对", bt_opts[0]["title"])
 
-        # 3. User selects the unpaired Bluetooth headset and clicks Save -> auto pairs + trusts + connects!
-        saved = mic.dispatch("config", {"instance_id": "m1", "device_index": f"bt:{h.bt_mac}", "scan_bluetooth": True})
+        # 3. Selecting the unpaired Bluetooth headset and saving auto pairs + trusts + connects!
+        saved = mic.dispatch("config", {"instance_id": "m1", "device_index": f"bt:{h.bt_mac}"})
         self.assertEqual(saved["status"], "ok")
         self.assertTrue(saved["adapter_ok"])
         self.assertEqual(h.pair_calls, [h.bt_mac])
         self.assertTrue(h.paired and h.connected)
 
-        # 4. Re-saving unchanged config (e.g. clicking detect again) does NOT re-pair.
-        mic.dispatch("config", {"instance_id": "m1", "device_index": f"bt:{h.bt_mac}", "scan_bluetooth": False})
+        # 4. Re-saving unchanged config does NOT re-pair.
+        mic.dispatch("config", {"instance_id": "m1", "device_index": f"bt:{h.bt_mac}"})
         self.assertEqual(len(h.pair_calls), 1)
 
     def test_simultaneous_mic_and_speaker_on_same_bluetooth_device_rebinds_cleanly(self):
@@ -293,19 +303,42 @@ class ExtAudioCardsTests(unittest.TestCase):
         self.assertEqual(len(spawned_players), 2)
         self.assertEqual(spawned_players[1].sink_name, f"bluez_sink.{h.bt_mac.replace(':', '_')}.headset_head_unit")
 
-        # Volume control works live on running speaker instance.
-        vol_res = spk.dispatch("set_volume", {"instance_id": "s1", "volume": 50})
+        # Volume control works live BOTH with explicit instance_id AND when
+        # instance_id is omitted (as sent by Agent Core's canvas execute button).
+        vol_res = spk.dispatch("set_volume", {"volume": 50})
         self.assertEqual(vol_res["volume"], 50)
-        subscribers["s1"](SimpleNamespace(format=PCM_FORMAT, data=struct.pack("<4h", 100, -100, 200, -200)))
+        self.assertEqual(spk.dispatch("get_volume", {})["volume"], 50)
+        self.assertEqual(spk.dispatch("info", {"instance_id": "s1"})["volume"], 50)
+        subscribers["s1"](SimpleNamespace(format=PCM_FORMAT, data=struct.pack("<4h", 1000, -1000, 200, -200)))
         deadline = time.monotonic() + 1.5
         while len(spawned_players[1].written) == 0 and time.monotonic() < deadline:
             time.sleep(0.02)
-        self.assertEqual(struct.unpack("<4h", bytes(spawned_players[1].written)), (50, -50, 100, -100))
+        self.assertEqual(struct.unpack("<4h", bytes(spawned_players[1].written)), (250, -250, 50, -50))
 
         # Clean shutdown of both cards.
         self.assertEqual(mic.dispatch("stop", {"instance_id": "m1"})["state"], "idle")
         self.assertEqual(spk.dispatch("stop", {"instance_id": "s1"})["state"], "idle")
         self.assertEqual(h.active_profile, "a2dp_sink")
+
+    def test_shared_monitor_refcount_and_no_instance_stop_isolation(self):
+        h = _Harness()
+        mic = ExtMicPlugin({}, "jetson_orin", None, h.coordinator)
+        spk = ExtSpeakerPlugin({}, "jetson_orin", None, h.coordinator)
+        mic.start()
+        spk.start()
+        try:
+            # Stopping all instances of mic via dispatch does NOT close mic or stop shared monitor.
+            mic.dispatch("stop", {})
+            self.assertFalse(mic._closed)
+            self.assertIn("ext_mic", h.coordinator._monitor_owners)
+
+            # Stopping mic plugin still keeps shared monitor alive for ext_speaker.
+            mic.stop()
+            self.assertNotIn("ext_mic", h.coordinator._monitor_owners)
+            self.assertIn("ext_speaker", h.coordinator._monitor_owners)
+        finally:
+            spk.stop()
+        self.assertEqual(h.coordinator._monitor_owners, set())
 
     def test_background_audio_discovery_populates_unpaired_bt_speaker_and_notifies_core(self):
         h = _Harness()
