@@ -115,6 +115,19 @@ class _FakeSensors:
 
 class _FakeNode:
     def __init__(self):
+        if "std_msgs" not in sys.modules or "std_msgs.msg" not in sys.modules:
+            import types
+            std_msgs = types.ModuleType("std_msgs")
+            std_msgs.__path__ = []
+            std_msgs_msg = types.ModuleType("std_msgs.msg")
+
+            class _String:
+                pass
+
+            std_msgs_msg.String = _String
+            std_msgs.msg = std_msgs_msg
+            sys.modules["std_msgs"] = std_msgs
+            sys.modules["std_msgs.msg"] = std_msgs_msg
         self.subs = []
         self.destroyed = []
 
@@ -281,7 +294,7 @@ def test_start_rejects_flying_wires_and_second_start_on_different_topic(monkeypa
 
 def test_resume_refuses_when_motion_blocked_or_disabled():
     bundle = _FakeBundle(verified=True)
-    servo = WholeBodyServo(bundle, node=None)
+    servo = WholeBodyServo(bundle, node=_FakeNode())
     try:
         assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         servo.mark_paused()
@@ -298,7 +311,7 @@ def test_resume_refuses_when_motion_blocked_or_disabled():
 
 def test_atomic_dispatch_splits_leg_arm_head_and_acquires_tracker_leases():
     bundle = _FakeBundle(verified=True)
-    servo = WholeBodyServo(bundle, node=None)
+    servo = WholeBodyServo(bundle, node=_FakeNode())
     try:
         st = servo.dispatch("start", {"input_topic": "/actucore/spatial_action_sequence/cmd"})
         assert st["state"] == "ready"
@@ -323,7 +336,7 @@ def test_atomic_dispatch_splits_leg_arm_head_and_acquires_tracker_leases():
 
 def test_publish_error_pauses_bundle_while_lease_is_current():
     bundle = _FakeBundle(verified=True)
-    servo = WholeBodyServo(bundle, node=None)
+    servo = WholeBodyServo(bundle, node=_FakeNode())
     try:
         assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         # First command succeeds and acquires leases
@@ -353,7 +366,7 @@ def test_publish_error_pauses_bundle_while_lease_is_current():
 
 def test_preempt_and_pause_hold_measured_pose_and_surface_hold_failure():
     bundle = _FakeBundle(verified=True)
-    servo = WholeBodyServo(bundle, node=None)
+    servo = WholeBodyServo(bundle, node=_FakeNode())
     try:
         servo.dispatch("start", {"input_topic": "/actucore/spatial_action_sequence/cmd"})
         _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1)
@@ -379,7 +392,7 @@ def test_preempt_and_pause_hold_measured_pose_and_surface_hold_failure():
 
 def test_watchdog_hold_failure_pauses_bundle_and_marks_uncertain():
     bundle = _FakeBundle(verified=True)
-    servo = WholeBodyServo(bundle, node=None)
+    servo = WholeBodyServo(bundle, node=_FakeNode())
     try:
         assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         info = _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1)
@@ -405,7 +418,7 @@ def test_watchdog_hold_failure_pauses_bundle_and_marks_uncertain():
 
 def test_preempt_fences_in_flight_publish_via_session():
     bundle = _FakeBundle(verified=True)
-    servo = WholeBodyServo(bundle, node=None)
+    servo = WholeBodyServo(bundle, node=_FakeNode())
     try:
         assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1)
@@ -432,7 +445,7 @@ def test_preempt_during_blocking_start_motion_leaves_no_stale_lease():
         return orig_start(channel, tool, modes, publish, validate=validate, request_epoch=request_epoch, notify=notify)
 
     bundle.start_motion = _blocking_start
-    servo = WholeBodyServo(bundle, node=None)
+    servo = WholeBodyServo(bundle, node=_FakeNode())
     try:
         assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         servo._on_ros_msg(_FakeMsg(_make_cmd([0.002] * DOF, seq=1)))
@@ -447,46 +460,54 @@ def test_preempt_during_blocking_start_motion_leaves_no_stale_lease():
         servo.close()
 
 
-def test_head_soft_bounds_preserve_margin_and_widen_for_resting_pose():
-    from whole_body_servo import HEAD_BOUNDS_RAD, HEAD_HARD_BOUNDS_RAD, _widen_head_bounds_for_measured
+def test_head_soft_bounds_preserve_margin_and_clamp_resting_pose():
+    from whole_body_servo import HEAD_BOUNDS_RAD, HEAD_HARD_BOUNDS_RAD, _clamp_head_to_soft_bounds
 
     # Soft bounds match head_servo (+/-28 deg yaw, +/-22 deg pitch), keeping braking margin inside HARD
     assert abs(math.degrees(HEAD_BOUNDS_RAD[0][1]) - 28.0) < 1e-6
     assert abs(math.degrees(HEAD_BOUNDS_RAD[1][1]) - 22.0) < 1e-6
     assert abs(math.degrees(HEAD_HARD_BOUNDS_RAD[1][1]) - 25.0) < 1e-6
 
-    # Resting at +24.8 deg pitch widens ONLY upper pitch bound (clamped to +25 deg HARD), keeping -22 deg lower margin
+    # Resting at +24.8 deg pitch is clamped into +22.0 deg soft band (never widening to hard stop)
     q0 = [0.0] * DOF
     q0[TORSO_DOF + ARM_DOF + 1] = math.radians(24.8)
-    widened = _widen_head_bounds_for_measured(list(HEAD_BOUNDS_RAD), q0)
-    assert widened is not None
-    assert abs(math.degrees(widened[1][0]) - (-22.0)) < 1e-6
-    assert widened[1][1] >= math.radians(24.8)
-    assert widened[1][1] <= HEAD_HARD_BOUNDS_RAD[1][1] + 1e-9
+    clamped = _clamp_head_to_soft_bounds(q0, list(HEAD_BOUNDS_RAD))
+    assert clamped is not None
+    assert clamped[TORSO_DOF + ARM_DOF + 1] == pytest.approx(HEAD_BOUNDS_RAD[1][1], abs=1e-9)
+    assert clamped[TORSO_DOF + ARM_DOF + 1] < HEAD_HARD_BOUNDS_RAD[1][1]
 
 
-def test_measured_q20_rejects_missing_timestamp_and_info_matches_widened_bounds():
+def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen():
     bundle = _FakeBundle(verified=True)
     # 1. Missing capture timestamp (None) must fail closed
     bundle.sensors.joint_positions = lambda: ([0.0] * DOF, None, None)
-    servo = WholeBodyServo(bundle, node=None)
+    servo = WholeBodyServo(bundle, node=_FakeNode())
     try:
         assert servo._measured_q20() is None
         assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "error"
     finally:
         servo.close()
 
-    # 2. When head rests at +24.8 deg pitch, info() control_interface matches widened sink bounds
+    # 2. Missing ROS 2 node must fail closed on live start
+    servo_no_node = WholeBodyServo(_FakeBundle(verified=True), node=None)
+    try:
+        res_nn = servo_no_node.dispatch("start", {"input_topic": "/a/cmd"})
+        assert res_nn["state"] == "error"
+        assert "ROS 2 node" in res_nn["error"]
+    finally:
+        servo_no_node.close()
+
+    # 3. When head rests at +24.8 deg pitch, info() and sink keep +/-22 deg soft bounds (never widened)
     q_rest = [0.0] * DOF
     q_rest[TORSO_DOF + ARM_DOF + 1] = math.radians(24.8)
     bundle2 = _FakeBundle(verified=True)
     bundle2.sensors.joint_positions = lambda: (q_rest, time.monotonic(), None)
-    servo2 = WholeBodyServo(bundle2, node=None)
+    servo2 = WholeBodyServo(bundle2, node=_FakeNode())
     try:
         assert servo2.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         info = servo2.dispatch("info")
         ci = info["control_interface"]
-        assert ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1] >= math.radians(24.8)
+        assert abs(math.degrees(ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1]) - 22.0) < 1e-6
         assert ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1] == pytest.approx(servo2._sink.descriptor.upper[TORSO_DOF + ARM_DOF + 1])
         assert "support_radius_m" not in ci
     finally:
@@ -495,7 +516,7 @@ def test_measured_q20_rejects_missing_timestamp_and_info_matches_widened_bounds(
 
 def test_resume_fails_closed_when_bounds_unverified():
     bundle = _FakeBundle(verified=True)
-    servo = WholeBodyServo(bundle, node=None)
+    servo = WholeBodyServo(bundle, node=_FakeNode())
     try:
         assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         assert servo.dispatch("pause")["state"] == "paused"

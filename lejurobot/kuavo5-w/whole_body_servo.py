@@ -74,12 +74,9 @@ DOF = len(WHOLE_BODY_JOINT_NAMES)   # 20
 
 # Kuavo 5-W v63 head limits imported from head_servo.py (single source of truth):
 # soft braking margin (+/-28 deg yaw / +/-22 deg pitch) inside hard mechanical stops
-# (+/-30 deg yaw / +/-25 deg pitch).
-# At start/resume, if the head is resting outside the soft margin (observed up to +24.8 deg pitch),
-# the commandable bound is widened just enough to cover the measured pose (still clamped to HARD)
-# so ControlSink never deadlocks while preserving braking margin on the opposite side.
-# The widened bound persists for that active session and is recomputed from the fresh measured pose
-# on every subsequent start/resume.
+# (+/-30 deg yaw / +/-25 deg pitch). Descriptor bounds NEVER widen past soft limits;
+# if the head rests outside the soft band at start/resume/hold, rebase/hold clamps
+# the head coordinates into the soft band (matching head_servo.py).
 HEAD_HARD_BOUNDS_RAD = (
     (math.radians(_HEAD_HARD_YAW_MIN_DEG), math.radians(_HEAD_HARD_YAW_MAX_DEG)),
     (math.radians(_HEAD_HARD_PITCH_MIN_DEG), math.radians(_HEAD_HARD_PITCH_MAX_DEG)),
@@ -95,10 +92,10 @@ DEFAULT_EXPECTED_HZ = 50.0
 MAX_HZ = 100.0
 # Timing basis (measured on Kuavo 5-W #026 over local rosbridge + DDS):
 # - /sensors_data_raw publishes at >=100 Hz; end-to-end sensor -> ActuCore -> DDS
-#   -> driver observation age is <60 ms on #026. 300 ms max observation age matches
-#   WATCHDOG_MS and MAX_COMMAND_TTL_MS (15 ticks at 50 Hz, 5x headroom over measured
-#   latency while bounding stale-target error).
-WATCHDOG_MS = 300
+#   -> driver observation age is <60 ms on #026. WATCHDOG_MS = 200 (10 ticks at
+#   50 Hz) matches rm75_6f_v / g1 / tianyi2.0; MAX_OBS_AGE_MS = 300 matches
+#   those drivers as well.
+WATCHDOG_MS = 200
 MAX_OBS_AGE_MS = 300
 MAX_COMMAND_TTL_MS = 300
 MAX_MSG_BYTES = 16384
@@ -183,22 +180,18 @@ def _parse_urdf_head_bounds(urdf_xml: str) -> list[tuple[float, float]] | None:
     return out
 
 
-def _widen_head_bounds_for_measured(
+def _clamp_head_to_soft_bounds(
+    q: list[float] | None,
     head_bounds: list[tuple[float, float]] | None,
-    q0: list[float] | None,
-    *,
-    jitter_rad: float = 0.005,
-) -> list[tuple[float, float]] | None:
-    """Widen soft head bounds just enough to cover the current measured pose (clamped to HARD stops)."""
-    if not head_bounds or len(head_bounds) != HEAD_DOF or q0 is None or len(q0) != DOF:
-        return head_bounds
-    out: list[tuple[float, float]] = []
-    for i, (lo, hi) in enumerate(head_bounds):
-        h_lo, h_hi = HEAD_HARD_BOUNDS_RAD[i]
-        qm = float(q0[TORSO_DOF + ARM_DOF + i])
-        w_lo = max(h_lo, min(lo, qm - jitter_rad))
-        w_hi = min(h_hi, max(hi, qm + jitter_rad))
-        out.append((w_lo, w_hi))
+) -> list[float] | None:
+    """Clamp head elements of a 20-DoF pose into verified soft bounds (matching head_servo.py)."""
+    if q is None or len(q) != DOF:
+        return q
+    bounds = head_bounds if (head_bounds and len(head_bounds) == HEAD_DOF) else list(HEAD_BOUNDS_RAD)
+    out = list(q)
+    for i, (lo, hi) in enumerate(bounds):
+        idx = TORSO_DOF + ARM_DOF + i
+        out[idx] = max(float(lo), min(float(hi), float(out[idx])))
     return out
 
 
@@ -339,7 +332,6 @@ class WholeBodyServo:
         self._leases: dict[str, int] = {}
         self._generation: int | None = None
         self._bounds_cache: tuple[float, list | None, list | None, list | None] = (0.0, None, None, None)
-        self._active_head_bounds: list[tuple[float, float]] | None = None
 
     def _read_runtime_urdf(self) -> str:
         sensors = getattr(self.bundle, "sensors", None)
@@ -598,7 +590,6 @@ class WholeBodyServo:
         ros1 = getattr(self.bundle, "ros1", None)
         ros1_connected = bool(getattr(ros1, "connection", (True, 0))[0]) if ros1 is not None else False
         with self._lock:
-            active_head_b = list(self._active_head_bounds) if self._active_head_bounds else None
             out = {
                 "state": "paused" if self._paused else ("running" if self._running else "idle"),
                 "running": self._running and not self._paused,
@@ -618,7 +609,7 @@ class WholeBodyServo:
             out["control_interface"] = build_descriptor(
                 leg_b,
                 arm_b,
-                active_head_b or head_b,
+                head_b,
                 expected_hz=self._expected_hz,
                 torso_max_speed_rad_s=self._torso_max_speed,
                 arm_max_speed_rad_s=self._arm_max_speed,
@@ -669,11 +660,16 @@ class WholeBodyServo:
                 "error": "fresh measured 20-DoF joint baseline unavailable (fail-closed)",
             }
 
-        eff_head_b = _widen_head_bounds_for_measured(head_b, q0)
+        if not self._dry_run and (self.node is None or not hasattr(self.node, "create_subscription")):
+            return {
+                "state": "error",
+                "error": "ROS 2 node unavailable for input_topic subscription (fail-closed)",
+            }
+
         desc = build_descriptor(
             leg_b,
             arm_b,
-            eff_head_b,
+            head_b,
             expected_hz=self._expected_hz,
             torso_max_speed_rad_s=self._torso_max_speed,
             arm_max_speed_rad_s=self._arm_max_speed,
@@ -690,7 +686,7 @@ class WholeBodyServo:
             require_observation=True,
         )
         if q0 is not None:
-            sink.rebase(q0)
+            sink.rebase(_clamp_head_to_soft_bounds(q0, head_b))
         self._urdf_pub.ensure_published(self.node)
 
         defer_control = bool(self._tracker_busy_channels())
@@ -711,7 +707,6 @@ class WholeBodyServo:
         with self._lock:
             self._input_topic = topic
             self._sink = sink
-            self._active_head_bounds = list(eff_head_b) if eff_head_b else None
             self._running = True
             self._paused = defer_control
             self._pending_cmd = None
@@ -843,8 +838,7 @@ class WholeBodyServo:
             }
 
         leg_b, arm_b, head_b = self._get_verified_bounds()
-        eff_head_b = _widen_head_bounds_for_measured(head_b, q0)
-        if not self._dry_run and not (leg_b and arm_b and eff_head_b):
+        if not self._dry_run and not (leg_b and arm_b and head_b):
             return {
                 "state": "error",
                 "error": "verified leg/arm/head joint bounds unavailable (fail-closed)",
@@ -852,7 +846,7 @@ class WholeBodyServo:
         desc = build_descriptor(
             leg_b,
             arm_b,
-            eff_head_b,
+            head_b,
             expected_hz=self._expected_hz,
             torso_max_speed_rad_s=self._torso_max_speed,
             arm_max_speed_rad_s=self._arm_max_speed,
@@ -869,13 +863,12 @@ class WholeBodyServo:
             require_observation=True,
         )
         if q0 is not None:
-            new_sink.rebase(q0)
+            new_sink.rebase(_clamp_head_to_soft_bounds(q0, head_b))
 
         with self._lock:
             if not self._running or self._sink is None:
                 return {"state": "error", "error": "whole_body_servo is not running"}
             self._sink = new_sink
-            self._active_head_bounds = list(eff_head_b) if eff_head_b else None
             self._paused = False
             self._error = None
             self._pending_cmd = None
@@ -1103,7 +1096,8 @@ class WholeBodyServo:
                 self._error = err
             return err
         try:
-            self._publish_atomic(q)
+            _, _, head_b = self._get_verified_bounds()
+            self._publish_atomic(_clamp_head_to_soft_bounds(q, head_b))
             return None
         except Exception as exc:
             err = f"hold publish failed: {_safe_err(exc)}"
