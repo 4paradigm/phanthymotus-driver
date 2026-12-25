@@ -759,72 +759,122 @@ class RepeatingCommand:
         self._publish_lock = threading.Lock()
         self._lock = threading.Lock()
         self._stop_event: threading.Event | None = None
+        self._command: dict | None = None
         self._started_at: float | None = None
         self._deadline: float | None = None
         self._last_publish_at: float | None = None
         self._publish_count = 0
         self._last_error: str | None = None
 
-    def start(self, command: dict, duration: float) -> StreamSnapshot:
+    @staticmethod
+    def _validate_duration(duration: float) -> float:
         duration = float(duration)
         if not math.isfinite(duration) or (duration < 0 and duration != -1):
             raise ValueError("duration must be -1 or a non-negative finite number")
+        return duration
+
+    def start(self, command: dict, duration: float) -> StreamSnapshot:
+        duration = self._validate_duration(duration)
         with self._lifecycle_lock:
             self._stop_locked()
             if duration == 0:
                 return self.snapshot()
+            return self._start_locked(command, duration)
 
-            stop_event = threading.Event()
-            started_at = self._clock()
-            deadline = None if duration == -1 else started_at + duration
+    def retarget(self, command: dict, duration: float) -> StreamSnapshot:
+        """Update the active command and lease deadline without emitting a zero stop."""
+        duration = self._validate_duration(duration)
+        with self._lifecycle_lock:
+            if duration == 0:
+                self._stop_locked()
+                return self.snapshot()
+            cmd = dict(command)
             with self._publish_lock:
                 with self._lock:
-                    self._stop_event = stop_event
-                    self._started_at = started_at
-                    self._deadline = deadline
-                    self._last_publish_at = started_at
-                    self._publish_count = 1
-                    self._last_error = None
-                try:
-                    # Publish once before handing off to the worker. The lock
-                    # orders this command before a concurrent stop.
-                    self._publisher(command)
-                except Exception as exc:
+                    stop_event = self._stop_event
+                    active = stop_event is not None and not stop_event.is_set()
+                if active:
+                    now = self._clock()
+                    deadline = None if duration == -1 else now + duration
+                    try:
+                        self._publisher(cmd)
+                    except Exception as exc:
+                        stop_event.set()
+                        stop_error = None
+                        try:
+                            self._stop_publisher()
+                        except Exception as stop_exc:
+                            stop_error = f"stop publish failed: {stop_exc}"
+                        with self._lock:
+                            if self._stop_event is stop_event:
+                                self._stop_event = None
+                                self._command = None
+                                self._last_error = stop_error or str(exc)
+                        raise
                     with self._lock:
                         if self._stop_event is stop_event:
-                            self._stop_event = None
-                            self._publish_count = 0
-                            self._last_publish_at = None
-                            self._last_error = str(exc)
-                    raise
+                            self._command = cmd
+                            self._deadline = deadline
+                            self._last_publish_at = now
+                            self._publish_count += 1
+                            self._last_error = None
+                    return self.snapshot()
+            return self._start_locked(cmd, duration)
 
-            thread = threading.Thread(
-                target=self._run,
-                args=(command, stop_event, deadline),
-                daemon=True,
-                name="t800-command-stream",
-            )
-            thread.start()
-            return self.snapshot()
+    def _start_locked(self, command: dict, duration: float) -> StreamSnapshot:
+        stop_event = threading.Event()
+        cmd = dict(command)
+        started_at = self._clock()
+        deadline = None if duration == -1 else started_at + duration
+        with self._publish_lock:
+            with self._lock:
+                self._stop_event = stop_event
+                self._command = cmd
+                self._started_at = started_at
+                self._deadline = deadline
+                self._last_publish_at = started_at
+                self._publish_count = 1
+                self._last_error = None
+            try:
+                # Publish once before handing off to the worker. The lock
+                # orders this command before a concurrent stop.
+                self._publisher(cmd)
+            except Exception as exc:
+                with self._lock:
+                    if self._stop_event is stop_event:
+                        self._stop_event = None
+                        self._command = None
+                        self._publish_count = 0
+                        self._last_publish_at = None
+                        self._last_error = str(exc)
+                raise
 
-    def _run(
-        self,
-        command: dict,
-        stop_event: threading.Event,
-        deadline: float | None,
-    ) -> None:
+        thread = threading.Thread(
+            target=self._run,
+            args=(stop_event,),
+            daemon=True,
+            name="t800-command-stream",
+        )
+        thread.start()
+        return self.snapshot()
+
+    def _run(self, stop_event: threading.Event) -> None:
         try:
             while not stop_event.wait(self._period):
                 now = self._clock()
-                if deadline is not None and now >= deadline:
-                    break
                 with self._publish_lock:
                     with self._lock:
                         owns_stream = (
                             self._stop_event is stop_event
                             and not stop_event.is_set()
                         )
-                    if not owns_stream:
+                        deadline = self._deadline
+                        command = self._command
+                    if (
+                        not owns_stream
+                        or command is None
+                        or (deadline is not None and now >= deadline)
+                    ):
                         break
                     self._publisher(command)
                     with self._lock:
@@ -850,6 +900,7 @@ class RepeatingCommand:
                         with self._lock:
                             if self._stop_event is stop_event:
                                 self._stop_event = None
+                                self._command = None
 
     def stop(self) -> bool:
         with self._lifecycle_lock:
@@ -868,6 +919,7 @@ class RepeatingCommand:
                 with self._lock:
                     if self._stop_event is stop_event:
                         self._stop_event = None
+                        self._command = None
             return True
 
     def snapshot(self) -> StreamSnapshot:

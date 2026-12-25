@@ -1733,7 +1733,7 @@ class DevicePluginContractTests(unittest.TestCase):
 
     def test_safe_motion_mode_rejects_removed_modes(self):
         plugin = self._safe_mode_plugin()
-        for action in ("idle", "passive"):
+        for action in ("idle", "passive", "switch"):
             with self.subTest(action=action):
                 result = plugin.dispatch(action, {})
                 self.assertEqual("rejected", result["state"])

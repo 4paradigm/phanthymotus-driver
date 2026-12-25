@@ -1,0 +1,325 @@
+"""Offline Odin2 registration and #925 navigation integration."""
+
+import json
+import math
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).parent))
+from test_controlled_spatial_nav import (  # noqa: E402
+    FakeRos, NotifyRecorder, SimulatedLocomotion, device, odometry_message,
+)
+from relocalization import read_pcd, register  # noqa: E402
+
+
+def room():
+    vertices = [(0, 0), (8, 0), (8, 3), (6, 3), (6, 6),
+                (0, 6), (0, 0), (0, 3), (2, 3), (2, 4)]
+    xy = np.concatenate([np.linspace(a, b, 100) for a, b in zip(vertices, vertices[1:])])
+    return np.column_stack((xy, np.linspace(-1., 1., len(xy))))
+
+
+def cloud(points, stamp, frame="odom"):
+    return SimpleNamespace(
+        header=odometry_message(stamp=stamp, frame_id=frame).header,
+        fields=[SimpleNamespace(name=k, offset=4*i, datatype=7, count=1) for i, k in enumerate("xyz")],
+        width=len(points), height=1, point_step=12, row_step=len(points)*12,
+        is_bigendian=False, data=points.astype("<f4").tobytes(),
+    )
+
+
+class RegistrationTests(unittest.TestCase):
+    def solve(self, target, scan, verify):
+        return register(target, scan, verify, threading.Event(), time.monotonic() + 10)
+
+    def test_partial_observation_unknown_heading_noise_and_outliers(self):
+        rng = np.random.default_rng(9)
+        target = room()
+        for angle in (1.47, -2.33, 3.13):
+            c, s = math.cos(angle), math.sin(angle)
+            local = target[:650].copy()
+            local[:, :2] = (local[:, :2] - [12, -7]) @ np.array([[c, -s], [s, c]])
+            def sample():
+                return np.vstack((local + rng.normal(0, .02, local.shape), local[:40] + 1))
+            transform, _, overlap = self.solve(target, sample(), sample())
+            np.testing.assert_allclose(transform[:2], [12, -7], atol=.08)
+            self.assertLess(abs(math.remainder(transform[2] - angle, math.tau)), .01)
+            self.assertGreater(overlap, .8)
+
+    def test_repeated_rooms_are_ambiguous(self):
+        scan = room()
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            self.solve(np.vstack([scan, scan + [18, 0, 0]]), scan, scan)
+
+    def test_no_support_or_disagreeing_second_frame(self):
+        scan = room()
+        for points in (scan[:10], scan[:100], scan * np.nan):
+            with self.assertRaises(ValueError):
+                self.solve(scan, points, scan)
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            self.solve(scan, scan, scan + [5, 0, 0])
+
+    def test_binary_and_truncated_pcd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "map.pcd"
+            data = b"FIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nPOINTS 1\nDATA binary\n"
+            path.write_bytes(data + struct.pack("<fff", 1, 2, 3))
+            np.testing.assert_equal(read_pcd(path), [[1, 2, 3]])
+            path.write_bytes(data)
+            with self.assertRaises(ValueError):
+                read_pcd(path)
+
+
+class SpatialTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cfg = {"db_path": tmp.name + "/mapping.db", "map_save_dir": tmp.name,
+                    "nav_loop_interval_s": .01}
+        self.ros = FakeRos()
+        self.loco = SimulatedLocomotion(None, advance_pose=False)
+        self.s = device.ControlledSpatialPlugin(self.cfg, "test", self.ros, self.loco)
+        self.addCleanup(self.s.stop)
+        self.action = self.s.dispatch
+        self.target = room()
+        self.assertEqual(self.s._save_map("hall", self.target)["state"], "saved")
+        self.action("load_map", {"map_name": "hall"})
+        self.odom(10.)
+        # map = R(+90°) odom + (4, 1); odometry starts at (1, 2).
+        self.scan = self.target.copy()
+        self.scan[:, 0], self.scan[:, 1] = self.target[:, 1] - 1, 4 - self.target[:, 0]
+
+    def odom(self, stamp, x=1., frame="odom"):
+        self.s._on_odometry(odometry_message(x=x, y=2., stamp=stamp, frame_id=frame))
+
+    def localize(self, scan=None):
+        if scan is None:
+            scan = self.scan
+        subscribe = self.s._node.create_subscription
+        done = threading.Event()
+
+        # Registration can outlast the 1 s pose lease on emulated ARM. A stationary
+        # Odin2 still publishes throughout matching. Keep the real timeout checks.
+        def stationary_odometry():
+            while not done.wait(.05):
+                self.odom(self.s._odom_stamp + .05)
+
+        stream = threading.Thread(target=stationary_odometry)
+
+        def emit(*args):
+            sub = subscribe(*args)
+            self.odom(10.1)
+            for stamp, frame in [(9., "odom"), (10.03, "other"), (10.05, "odom"),
+                                 (10.05, "odom"), (10.1, "odom")]:
+                sub.callback(cloud(scan if frame == "odom" and stamp > 10 else self.target, stamp, frame))
+            stream.start()
+            return sub
+
+        try:
+            with patch.object(self.s._node, "create_subscription", emit):
+                result = self.action("relocalize", {})
+        finally:
+            done.set()
+            if stream.is_alive():
+                stream.join()
+        self.assertEqual(len(self.s._node.subscriptions), 1)
+        return result
+
+    def test_map_pose_is_shared_by_tags_viewer_and_navigation(self):
+        self.assertIn("relocalize", self.s.get_tool()["inputSchema"]["x-action-params"])
+        goal = {"x": 2., "y": 2., "yaw": math.pi / 2}
+        self.assertIn("error", self.action("navigate_to_pose", goal))
+        self.assertIn("error", self.action("tag_place", {"name": "wrong"}))
+        result = self.localize()
+        self.assertEqual(result.get("status"), "relocalized", result)
+        self.assertFalse(self.loco.moves)
+        self.assertEqual(self.action("get_pose", {})["pose"], result["pose"])
+        pose = self.s.pose_for_map("hall")
+        self.assertIsNone(self.s.pose_for_map("elsewhere"))
+        for k, v in goal.items():
+            self.assertAlmostEqual(pose[k], v, delta=.04)
+        self.assertAlmostEqual(abs(pose["qz"]), math.sqrt(.5), delta=.01)
+        self.action("tag_place", {"name": "dock"})
+        self.odom(self.s._odom_stamp + .1, 1.1)
+        self.assertAlmostEqual(self.action("get_pose", {})["pose"]["y"], 2.1, delta=.04)
+        self.assertAlmostEqual(self.action("list_tags", {})["tags"][0]["distance"], .1, delta=.01)
+        notify = NotifyRecorder()
+        with patch.object(device, "_notify_acp_completion", notify):
+            nav = self.action("navigate_to_tag", {"tag_name": "dock"})
+            self.assertEqual(nav["status"], "navigating")
+            self.assertIn("error", self.action("relocalize", {}))
+            for _ in range(10):
+                if notify.event.wait(.03):
+                    break
+                self.odom(self.s._odom_stamp + .03)
+            self.assertEqual(notify.statuses(), ["completed"])
+            self.assertTrue(all(m["vx"] == m["vyaw"] == 0 for m in self.loco.moves))
+        self.action("load_map", {"map_name": "hall"})
+        self.assertIn("error", self.action("navigate_to_tag", {"tag_name": "dock"}))
+        self.assertNotIn("distance", self.action("list_tags", {})["tags"][0])
+
+    def test_failed_match_never_reuses_prior_alignment(self):
+        self.s._map_from_odom = (2., 1., .5)
+        self.assertIn("insufficient", self.localize(self.scan[:5])["error"])
+        self.assertIn("error", self.action("get_pose", {}))
+        self.assertFalse(self.loco.moves)
+
+    def test_discontinuities_require_new_match(self):
+        for change in (dict(x=11.), dict(frame="new_odom")):
+            self.s._map_from_odom = (1., 0., .5)
+            self.odom(self.s._odom_stamp + .1, **change)
+            self.assertIsNone(self.s.pose_for_map("hall"))
+            self.assertIn("error", self.action("navigate_to_pose", dict(x=0, y=0, yaw=0)))
+
+    def test_cancel_during_capture_prevents_late_install(self):
+        subscribed = threading.Event()
+        subscribe = self.s._node.create_subscription
+        def capture(*args):
+            sub = subscribe(*args)
+            subscribed.set()
+            return sub
+        results = []
+        with patch.object(self.s._node, "create_subscription", capture):
+            t = threading.Thread(target=lambda: results.append(self.action("relocalize", {})))
+            t.start()
+            self.assertTrue(subscribed.wait(2))
+            self.assertIn("error", self.action("delete_map", {"map_name": "hall"}))
+            self.assertEqual(self.action("stop_nav", {})["state"], "canceling")
+            t.join(2)
+        self.assertIn("error", results[0])
+        self.assertEqual(len(self.s._node.subscriptions), 1)
+        self.assertIsNone(self.s.pose_for_map("hall"))
+
+    def test_mapping_does_not_apply_odom_twice(self):
+        self.action("start_mapping", {"map_name": "other"})
+        self.assertIn("error", self.action("relocalize", {}))
+        self.odom(11.)
+        self.s._on_pointcloud(cloud(self.scan, 11.))
+        np.testing.assert_allclose(self.s._global_points, self.scan, atol=1e-6)
+        self.action("cancel_mapping", {})
+        self.assertIn("error", self.action("relocalize", {}))
+
+    def test_map_view_payload_uses_the_corrected_pose_only_for_active_map(self):
+        with patch.dict(sys.modules, {"device": device}):
+            from controlled_spatial_map import make_plugin
+        cfg = dict(self.cfg, cloud_dir=self.cfg["map_save_dir"])
+        view = make_plugin(cfg, "robot", self.ros, client=self.s)
+        self.addCleanup(view.stop)
+        self.assertIsNone(view._startup_error)
+
+        def snapshot():
+            view._map_node.publish_now(force=True)
+            data = bytes(view._map_node._pub.messages[-1].data)
+            x, y, yaw, flags, count = struct.unpack_from("<fffBI", data)
+            self.assertTrue(flags & 4)
+            meta = json.loads(data[17 + 12 * count + 4:])
+            self.assertTrue(meta["local_pcd_available"])
+            return (x, y, yaw), meta
+
+        self.assertFalse(snapshot()[1]["robot"]["pose_available"])
+        self.assertEqual(self.localize()["status"], "relocalized")
+        xyz, meta = snapshot()
+        np.testing.assert_allclose(xyz, [2., 2., -math.pi / 2], atol=.04)
+        self.assertAlmostEqual(meta["robot"]["yaw"], math.pi / 2, delta=.02)
+        self.s._save_map("other", self.target + 10)
+        self.action("load_map", {"map_name": "other"})
+        view._sync_from_db()
+        _, meta = snapshot()
+        self.assertEqual(meta["active_map"], "other")
+        self.assertFalse(meta["robot"]["pose_available"])
+        self.assertGreaterEqual(view._map_node._get_render_cloud_points()[:, 0].min(), 10)
+
+    def test_driver_restart_does_not_restore_a_stale_transform(self):
+        self.assertEqual(self.localize()["status"], "relocalized")
+        restarted = device.ControlledSpatialPlugin(self.cfg, "test", self.ros, self.loco)
+        self.addCleanup(restarted.stop)
+        restarted._on_odometry(odometry_message(stamp=1.))
+        self.assertEqual(restarted._active_map, "hall")
+        self.assertIn("error", restarted.dispatch("get_pose", {}))
+        self.assertIn("error", restarted.dispatch("navigate_to_pose", dict(x=2, y=2, yaw=0)))
+
+    def test_motion_and_odometry_loss_cancel_inflight_matching(self):
+        for fault in ("movement", "stale", "interrupt"):
+            def during_fit(*args):
+                self.odom(self.s._odom_stamp + .01)
+                if fault == "movement":
+                    self.odom(10.2, x=1.1)
+                    self.odom(10.3)
+                elif fault == "stale":
+                    self.s._pose_ts -= 2.
+                else:
+                    self.action("stop_nav", {})
+                return (1., 2., 0.), .99, .99
+            with patch.object(device, "register_clouds", side_effect=during_fit) as fit:
+                with patch.object(self.s, "_capture_scans", return_value=(self.scan, self.scan)):
+                    self.assertIn("error", self.action("relocalize", {}))
+                fit.assert_called_once()
+            self.assertIsNone(self.s.pose_for_map("hall"))
+            self.assertIsNone(self.loco.owner)
+            self.odom(self.s._odom_stamp + .01)
+
+    def test_explicit_body_frame_and_unknown_frame(self):
+        expected = self.scan + [1., 2., 0.]
+        for frame in ("unknown", "base_link"):
+            msg = cloud(self.scan, 10., frame)
+            result = self.s._cloud_in_odom(msg, self.s._odom_frames, self.s._current_pose)
+            if frame == "unknown":
+                self.assertIsNone(result)
+            else:
+                np.testing.assert_allclose(result, expected, atol=1e-6)
+
+    def test_corrected_pose_drives_forward_then_odom_jump_stops_navigation(self):
+        self.assertEqual(self.localize()["status"], "relocalized")
+        notify = NotifyRecorder()
+        sent = threading.Event()
+        step = self.loco.navigation_step
+        def forward(*args):
+            result = step(*args)
+            sent.set()
+            return result
+        with patch.object(device, "_notify_acp_completion", notify), patch.object(
+                self.loco, "navigation_step", forward):
+            goal = dict(x=2., y=4., yaw=math.pi/2)
+            nav = self.action("navigate_to_pose", goal)
+            self.assertTrue(sent.wait(1))
+            self.assertGreater(self.loco.moves[0]["vx"], 0)
+            self.assertAlmostEqual(self.loco.moves[0]["vyaw"], 0, delta=.02)
+            self.odom(self.s._odom_stamp + .1, x=10.)
+            self.assertTrue(notify.event.wait(1))
+            self.assertEqual(notify.statuses(nav["action_id"]), ["error"])
+            self.assertGreater(self.loco.halt_count, 0)
+            self.assertIn("error", self.action("navigate_to_pose", goal))
+
+    def test_xyz_layout_respects_padding_and_byte_order(self):
+        xyz = self.target[:6]
+        msg = cloud(xyz, 10.)
+        msg.width, msg.height, msg.row_step = 3, 2, 40
+        msg.is_bigendian = True
+        msg.data = b"".join(row.astype(">f4").tobytes() + b"pad!" for row in xyz.reshape(2, 3, 3))
+        np.testing.assert_allclose(self.s._parse_pointcloud2(msg), xyz, atol=1e-6)
+        msg.data = msg.data[:-1]
+        self.assertIsNone(self.s._parse_pointcloud2(msg))
+
+    def test_failed_capture_releases_real_loco_without_sending_velocity(self):
+        from test_device_contract import CONFIG
+        from unittest.mock import Mock
+
+        loco = device.LocomotionPlugin(CONFIG, "test", self.ros,
+                                       Mock(current_motion=Mock(return_value=("walk", None))))
+        self.s._locomotion = loco
+        loco.start()
+        self.addCleanup(loco.stop)
+        self.assertIn("error", self.localize(self.scan[:5]))
+        self.assertFalse(loco._publisher.messages)
+        owner = threading.Event()
+        self.assertTrue(loco.claim_navigation(owner))
+        loco.release_navigation(owner)

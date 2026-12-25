@@ -1,0 +1,169 @@
+"""Gravity-aligned Odin2 clouds: global planar map <- odom registration."""
+
+import math
+import time
+
+import numpy as np
+
+
+def read_pcd(path):
+    """Read the XYZ ASCII and uncompressed binary PCDs saved by T800."""
+    with open(path, "rb") as f:
+        header = {}
+        for _ in range(64):
+            parts = f.readline(4096).decode("ascii").split()
+            if parts:
+                header[parts[0]] = parts[1:]
+                if parts[0] == "DATA":
+                    break
+        if (header.get("FIELDS") != ["x", "y", "z"] or
+                header.get("SIZE") != ["4"] * 3 or header.get("TYPE") != ["F"] * 3 or
+                header.get("COUNT", ["1"] * 3) != ["1"] * 3):
+            raise ValueError("expected T800 float32 XYZ PCD")
+        count = int(header["POINTS"][0])
+        if not 0 < count <= 5_000_000:
+            raise ValueError("invalid PCD point count")
+        if header.get("DATA") == ["ascii"]:
+            points = np.loadtxt(f, dtype=np.float32, ndmin=2, max_rows=count + 1)
+        elif header.get("DATA") == ["binary"]:
+            points = np.fromfile(f, dtype="<f4", count=count * 3).reshape(-1, 3)
+        else:
+            raise ValueError("unsupported PCD encoding")
+    if points.shape != (count, 3) or not np.isfinite(points).all():
+        raise ValueError("incomplete or non-finite PCD")
+    return points
+
+
+def map_pose(pose, transform):
+    """Compose the planar correction with the full odometry orientation."""
+    x, y, angle = transform
+    c, s = math.cos(angle), math.sin(angle)
+    a, b = math.cos(angle / 2), math.sin(angle / 2)
+    yaw = pose["yaw"] + angle
+    return dict(pose, x=x + c * pose["x"] - s * pose["y"],
+                y=y + s * pose["x"] + c * pose["y"],
+                yaw=math.atan2(math.sin(yaw), math.cos(yaw)),
+                qx=a * pose["qx"] - b * pose["qy"], qy=b * pose["qx"] + a * pose["qy"],
+                qz=a * pose["qz"] + b * pose["qw"], qw=a * pose["qw"] - b * pose["qz"])
+
+
+def _features(points):
+    # Suppress dominant horizontal surfaces before projecting walls into XY.
+    if len(points) < 50 or not np.isfinite(points).all():
+        raise ValueError("insufficient valid points")
+    if np.ptp(points[:, 2]) > 0.4:
+        heights, counts = np.unique(np.round(points[:, 2] / .1), return_counts=True)
+        for h in heights[counts > len(points) * .12]:
+            points = points[np.abs(points[:, 2] - h * .1) > .12]
+    xy = points[:, :2]
+    if len(xy) < 50 or np.ptp(xy, axis=0).max() > 150:
+        raise ValueError("insufficient structure or map extent exceeds 150 m")
+    # Integer keys keep the cost of deduplicating a multi-million point PCD bounded.
+    cells = np.rint((xy - xy.min(axis=0)) / .08).astype(np.int32)
+    keys = cells[:, 0] * (cells[:, 1].max() + 1) + cells[:, 1]
+    _, indices = np.unique(keys, return_index=True)
+    xy = xy[indices].astype(float)
+    if len(xy) < 50 or np.linalg.eigvalsh(np.cov(xy.T))[0] < .04:
+        raise ValueError("insufficient non-collinear geometry")
+    return xy
+
+
+def _rotation(angle):
+    c, s = math.cos(angle), math.sin(angle)
+    return np.array([[c, s], [-s, c]])  # row vectors
+
+
+def _peaks(target, scan, check):
+    """Linear correlation over every translation, every 5 degrees. Never wrap edges."""
+    from scipy import fft, ndimage
+
+    cell = .20
+    origin = target.min(axis=0)
+    cells = np.rint((target - origin) / cell).astype(int)
+    shape = cells.max(axis=0) + 1
+    radius = int(np.ceil(np.linalg.norm(scan, axis=1).max() / cell))
+    size = tuple(fft.next_fast_len(n + 2 * radius) for n in shape)
+    grid = np.zeros(shape, np.float32)
+    grid[tuple(cells.T)] = 1
+    # Allow for coarse yaw/grid quantization. Only the later metric fit can accept a pose.
+    field = np.exp(-.5 * ndimage.distance_transform_edt(grid == 0) ** 2)
+    spectrum = fft.rfft2(field.astype(np.float32), size)
+    kernel = np.zeros((2 * radius + 1,) * 2, np.float32)
+    peaks = []
+    for angle in np.arange(72) * math.tau / 72:
+        check()
+        kernel.fill(0)
+        offsets = np.rint(scan @ _rotation(angle) / cell).astype(int)
+        # Reflect the kernel so convolution scores a scan centred at each candidate.
+        kernel[tuple((radius - offsets).T)] = 1
+        scores = fft.irfft2(spectrum * fft.rfft2(kernel, size), size)
+        scores = scores[:shape[0] + 2 * radius, :shape[1] + 2 * radius]
+        scale = kernel.sum()
+        for _ in range(4):
+            i, j = np.unravel_index(scores.argmax(), scores.shape)
+            centre = origin + (np.array([i, j]) - radius) * cell
+            peaks.append((scores[i, j] / scale, angle, centre))
+            scores[max(0, i-2):i+3, max(0, j-2):j+3] = 0
+    return sorted(peaks, key=lambda p: -p[0])[:24]
+
+
+def _refine(tree, scan, angle, centre):
+    """Gated 2-D ICP with a closed-form rotation update."""
+    for limit in (.45, .20):
+        for _ in range(15):
+            moved = scan @ _rotation(angle) + centre
+            distances, indices = tree.query(moved, distance_upper_bound=limit)
+            valid = distances < limit
+            if valid.sum() < len(scan) * .45:
+                return None
+            p, q = moved[valid], tree.data[indices[valid]]
+            p0, q0 = p.mean(axis=0), q.mean(axis=0)
+            h = (p - p0).T @ (q - q0)
+            delta = math.atan2(h[0, 1] - h[1, 0], h.trace())
+            centre = (centre - p0) @ _rotation(delta) + q0
+            angle += delta
+            if abs(delta) < .0002 and np.linalg.norm(q0 - p0) < .001:
+                break
+    return angle, centre
+
+
+def register(points, scan, verification, cancelled, deadline):
+    """Return map <- odom (metres, radians) only for one distinct, repeatable match."""
+    from scipy.spatial import cKDTree
+
+    def check():
+        if cancelled.is_set() or time.monotonic() >= deadline:
+            raise ValueError("relocalization cancelled or timed out")
+
+    check()
+    target = _features(points)
+    tree = cKDTree(target)
+    first, second = (_features(p) for p in (scan, verification))
+    pivot = first.mean(axis=0)
+    first = first[::math.ceil(len(first) / 1500)] - pivot
+    second = second[::math.ceil(len(second) / 1500)] - pivot
+    results = []
+    for _, angle, centre in _peaks(target, first, check):
+        check()
+        fit = _refine(tree, first, angle, centre)
+        if fit is None:
+            continue
+        angle, centre = fit
+        rotation = _rotation(angle)
+        distances = [tree.query(p @ rotation + centre)[0] for p in (first, second)]
+        overlap = min(float(np.mean(d <= .15)) for d in distances)
+        score = min(float(np.maximum(0, 1 - d / .20).mean()) for d in distances)
+        results.append((score, overlap, angle, centre))
+    check()
+    if not results:
+        raise ValueError("no matching geometry")
+    # Thresholds are provisional indoor defaults, not calibrated probabilities.
+    score, overlap, angle, centre = max(results, key=lambda r: r[0])
+    if overlap < .70 or score < .55:
+        raise ValueError("insufficient map overlap or inconsistent scans")
+    for other, _, yaw, xy in results:
+        if score - other < .06 and (np.linalg.norm(xy - centre) > .30 or
+                                    abs(math.remainder(yaw - angle, math.tau)) > .15):
+            raise ValueError("ambiguous map match")
+    x, y = centre - pivot @ _rotation(angle)
+    return (float(x), float(y), math.remainder(angle, math.tau)), score, overlap

@@ -145,7 +145,7 @@ class T800DeviceBundle:
         "motion_recorder", "head", "head_servo", "speaker", "teleop_control",
     })
     _STOP_ACTIONS = frozenset({
-        "stop", "stop_move",
+        "stop", "stop_move", "stop_nav",
         "stop_dance", "stop_gesture", "stop_playback", "cancel",
         "release", "stop_command", "record_stop",
     })
@@ -356,9 +356,18 @@ class T800DeviceBundle:
         controlled_spatial_config = plugins.get("controlled_spatial", {})
         if controlled_spatial_config.get("enabled", False):
             try:
-                instance = ControlledSpatialPlugin(controlled_spatial_config, namespace, ros2)
+                instance = ControlledSpatialPlugin(
+                    controlled_spatial_config,
+                    namespace,
+                    ros2,
+                    locomotion=instances.get("locomotion"),
+                )
                 instances["controlled_spatial"] = instance
                 self._plugins.append(instance)
+                # 导航占用 loco 速度流：loco 的 stop_move / 运动中断会取消导航
+                motion_interrupt_group.register(
+                    "controlled_spatial", instance.stop_nav, instance.nav_active
+                )
             except Exception as exc:
                 print(f"[bundle] ControlledSpatialPlugin init failed, controlled_spatial disabled: {exc}", flush=True)
 
@@ -366,7 +375,7 @@ class T800DeviceBundle:
             try:
                 from controlled_spatial_map import make_plugin as make_map_plugin
                 map_cfg = dict(plugins["controlled_spatial_map"])
-                self._plugins.append(make_map_plugin(map_cfg, namespace, ros2))
+                self._plugins.append(make_map_plugin(map_cfg, namespace, ros2, client=instances.get("controlled_spatial")))
                 print("[bundle] ControlledSpatialMapPlugin loaded")
             except Exception as e:
                 print(f"[bundle] ControlledSpatialMapPlugin load skipped: {e}", flush=True)
@@ -376,6 +385,7 @@ class T800DeviceBundle:
                 [
                     instances[key]
                     for key in (
+                        "controlled_spatial",
                         "locomotion", "joint_override", "joint_bridge",
                         "virtual_gamepad", "gesture", "motion_recorder", "head",
                         "head_servo", "speaker", "teleop_control",
@@ -498,7 +508,13 @@ class T800DeviceBundle:
                 if (
                     interrupt_group is not None
                     and definition["type"] == "actuator"
-                    and tool_name in self._MOTION_OUTPUT_TOOLS
+                    and (tool_name in self._MOTION_OUTPUT_TOOLS or (
+                        tool_name == "controlled_spatial"
+                        and (
+                            action in self._STOP_ACTIONS
+                            or action in definition["inputSchema"].get("x-completion", {}).get("actions", ())
+                        )
+                    ))
                 ):
                     interrupt_actions = {
                         binding.get("action")

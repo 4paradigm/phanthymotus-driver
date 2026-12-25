@@ -59,6 +59,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `native_node_control` | actuator | Native SDK 已注册 LogicNode 的动态 start/stop |
 | `virtual_gamepad` | actuator | Native SDK LCM 虚拟手柄：12 按键、6 模拟量和 7 种官方组合键 |
 | `safety` | actuator | 零速度、覆盖释放、关节阻尼及 passive/idle/stand 组合动作 |
+| `controlled_spatial` | actuator | 手动遥控建图（Odin2 里程计点云累积 → `.pcd`）、语义标记、全局重定位（`relocalize`）、Nav2 只规划（`plan_path`）与里程计闭环导航（`navigate_to_tag`/`navigate_to_pose`/`stop_nav`，无避障） |
 | `native_sdk` | actuator | Native SDK status/start/stop/restart |
 
 所有动作差异通过 `x-action-params` 声明。`loco` 始终要求机器人处于
@@ -318,6 +319,118 @@ PulseAudio——这是官方「aplay 播放 + pactl 音量」模型成立的前�
 缓冲会造成明显延迟）。`aplay` 带 `--buffer-time=100000 --period-time=20000`
 压低读前缓冲；部署侧设置 `PULSE_LATENCY_MSEC=40` 控制 PulseAudio
 tsched 延迟上限（见 `deploy/service.yml`）。
+
+### controlled_spatial 在外部 Nav2 地图上只规划
+
+`plan_path` 复用 T800 Driver 的机器人域 ROS 节点。先在隔离环境准备 Humble
+`/compute_path_to_pose` 和 `/global_costmap/get_costmap`。Driver 镜像仅安装消息接口，
+不启动 Nav2。起点、目标均显式给出，使用 Nav2 的 `map` 坐标、米和弧度。
+`footprint_radius_m` 是机身外接圆半径，`gait_margin_m` 是额外步态摆幅余量（米，默认 0）。
+若给定的半径已经包含摆幅，无需再传余量。整条路线和转身使用两者之和
+`swept_radius_m` 复核。该参数不会改写外部 Nav2 配置，规划服务与控制器应单独设置相同包络。
+以下为合成场景，不能直接套用到真机。
+
+```json
+{"action":"plan_path","start_x":1.05,"start_y":2.85,"start_yaw":0,"x":5.05,"y":2.85,"yaw":0,"footprint_radius_m":0.35}
+```
+
+成功时 `state=planned`。下游按顺序读取 `path_xy_m`（每点为 [x,y]），
+`goal` 保留目标朝向。`min_clearance_m` 为整条折线的圆形包络相对致命障碍、
+未知栅格和地图边缘的保守净空下界。`costmap_version` 是全局代价地图几何与内容的摘要，
+可在下次调用时传回以拒绝变化的快照，不能替代 A 提供的业务地图版本。
+服务超时、前后快照不一致、异常坐标系、空路径、终点偏离或净空不足返回
+`state=failed` 和 `error`。仅有规划结果时不会发送导航目标或速度，
+`navigation_goal_sent=false`。规划不验证实时定位、足迹标定或动态制动能力。
+
+该动作不加载 PCD，不修改当前地图和定位。原 `navigate_to_pose` 与
+`navigate_to_tag` 仍走里程计直达逻辑，不会自动跟踪预览路线。
+
+### controlled_spatial 建图、全局重定位与导航
+
+驱动镜像在 ROS 接口编译通过后安装重定位依赖。若在镜像外运行重定位或相关测试，
+请在 `engineai/t800` 目录执行 `python3 -m pip install -r requirements.txt -r requirements-relocalization.txt`。
+
+用 `start_mapping` 开始人工遥控建图，`tag_place` 记录地点，`stop_mapping` 保存
+XYZ 点云和标记。建图和重定位共用 Odin2 的 `cloud/slam` 和 `odometry`。
+点云的 `header.frame_id` 与里程计父坐标系一致时直接使用，与子坐标系一致时按
+机体位姿转换一次。未知坐标系不参与匹配。旧版建图若对已在 odom 系的点云重复
+应用了位姿，保存的墙面可能重影或变形。重定位只读原文件，不能修复这类几何失真。
+
+#### 配合 loco 建图与打点
+
+1. 用新地图名调用 `start_mapping`。检查 `mapping_status` 的 `current_pose` 有效并且
+   `frame_count` 增加，停稳后用 `tag_place(name="A")` 打点。开始采集需要两帧连续有效的
+   里程计，其中至少一帧在开始建图后到达。点云时间戳须递增，且与里程计相差不超过 150 ms。
+   同时启用 `controlled_spatial_map` 时，预览会从本次已接收并变换好的点云中抽样显示。
+2. `loco.move_displacement` 按速度和时间开环执行。等待动作完成、确认机器人停稳，
+   并等到归零后收到新的里程计，再用 `tag_place(name="B")` 打点。归零指令本身不能证明
+   机身已停稳。用 `list_tags` 核对 A、B 坐标与现场距离，指令目标距离不会写入地图。
+3. `buffer_full=true` 表示点数已到上限，后续点云不会写入。确认采集范围后调用
+   `stop_mapping` 保存本次地图与标记。覆盖同名地图时旧标记也会被替换。
+   `cancel_mapping` 丢弃本次点云和标记，保留先前保存的地图与标记。
+
+建图时若检测到异常速度、位姿突跳、里程计时间倒退、断流后恢复或坐标系改变，
+`mapping_status` 返回 `state="mapping_error"` 和具体的 `mapping_error`。此时会冻结采集，
+拒绝打点和保存。排查 Odin2 数据源并确认里程计恢复稳定后，调用 `cancel_mapping` 再重新建图。
+建图状态不会自动控制或停止 `loco`。已有错误标记不会自动修正。
+
+离线回归可在仓库根目录运行 `python -m pytest engineai/t800/tests/test_mapping_loco.py`。
+测试使用模拟 ROS 发布器、合成里程计和点云，验证实际的 `loco` 速度流、归零和打点时序。
+
+#### 重新使用已保存的地图
+
+1. 调用 `load_map(map_name="hall")` 切换到已保存的地图。返回 `localized: false`。
+   仅在 `controlled_spatial_map` 选择预览地图不会切换导航地图。
+2. 保持机器人静止，调用 `relocalize`，无需原点、标记或初始朝向。动作同步返回，
+   不发送速度，不自动启动导航。可用 `stop_nav` 取消。
+3. 仅在 `status="relocalized"` 时使用返回的 `map`、`frame="map"`、`pose`、
+   `score` 和 `overlap`。平面位置 x、y 单位为米，yaw 为弧度。z、俯仰和横滚沿用
+   里程计，不定位楼层。`get_pose`、`tag_place`、`list_tags`、地图预览和两种导航
+   持续使用同一个平面变换。无活动地图时 `get_pose` 的 `frame` 为 `odom`。
+4. 用 `mapping_status` 检查当前地图和 `localized`。先核对位姿与已知标记的方位，
+   再单独调用 `navigate_to_tag(tag_name="dock")` 或 `navigate_to_pose(x, y, yaw)`。
+   机器人被搬动、地图切换、驱动重启或里程计原点改变后需要重新定位。
+
+匹配使用两帧不同时间戳的实时点云。先在 0.20 m 栅格以 5° 步长全图搜索 360°，
+再以二维 ICP 精化候选，用第二帧复核。两帧中较低的 0.15 m 内点比例为 `overlap`，
+较低的平均 `max(0, 1 - 最近邻距离 / 0.20 m)` 为 `score`，两者均为 0–1 的几何指标。
+初始阈值为 0.70 和 0.55。若另一候选相差超过 0.30 m 或 0.15 rad 且分差小于
+0.06，则拒绝歧义结果。这些值需真机标定。当前支持 T800 保存的 ASCII / binary
+XYZ PCD，最多 500 万点，单轴平面跨度不超过 150 m。
+
+采集等待上限 3 s，点云和里程计时间戳差不超过 150 ms，整次定位按 10 s 预算
+检查超时。移动超过 5 cm 或转动超过 0.05 rad、数据中断、地图损坏或匹配不可靠时
+返回错误，不沿用旧变换。定位未完成时禁止按地图导航及写入标记。定位成功后靠
+里程计跟踪，不持续做点云校正。里程计断流、坐标系变化或检测到突跳会使变换失效，
+正在执行的导航会退出并请求归零。无特征或重复的走廊可换到结构更独特的位置重试。
+
+#### 里程计闭环导航
+
+导航（`navigate_to_tag` / `navigate_to_pose`）复用 unitree/g1 的工具契约
+与 ACP 到达回调模式：动作立即返回 `action_id` 并异步执行，到达后经 ACP
+completion 回调 `completed`；`stop_nav` 取消（也是 `on_interrupt_motion`
+hook，`loco.stop_move` 等运动中断会同时取消导航）。T800 厂商栈没有
+Nav2（panther/unixai 走 vendor `NavigateToPose` action），因此后端为
+Odin2 里程计闭环航点跟踪：导航线程按位姿误差（先原地转向对准目标，
+再 P 控制前进）经 `loco` 速度流下发身体系速度指令，复用 loco 的 walk
+状态校验、watchdog 和零速释放；`loco` 卡未启用时导航动作明确报错。
+
+**无避障**：里程计闭环只跟踪位姿，不会绕开障碍物，路径必须空旷；
+失速（`nav_stall_timeout_s`，默认 5.0s 内位移与朝向进度均 ≤ 0.05m/0.05rad）或总超时
+（`navigation_timeout_s`，默认 180s）以 `error` 结束并归零速度流。
+到达判定与 g1 一致：平面距离 ≤ `nav_arrival_radius_m`（默认 0.30m）
+且航向误差 ≤ `nav_yaw_tolerance_rad`（默认 0.15rad），连续两次不同 ROS 里程计时间戳观测满足且
+最终零速释放未报错才判定完成。导航与手动 `loco` 指令严格互斥（导航期间调用手动 `loco` 会提示先调用 `stop_nav`），卡片声明 `x-resource: "base"`。
+速度流采用连续原地更新（`RepeatingCommand.retarget`）：闭环以 `nav_loop_interval_s`（默认 0.05s / 20Hz）刷新速度矢量并续期看门狗租约，不叠加手动行走的准备时长，且步间不会插入零速度停顿；单次租约取 `nav_step_duration_s`（默认 0.5s，须大于 `nav_loop_interval_s`）、观测剩余有效期与任务剩余时间中的最小值，若控制线程挂起或失联则由看门狗到期自动归零。
+`stop_nav` 直接请求归零，释放失败通过错误回执报告，软件回执不能证明物理停车。
+里程计必须有递增的有效时间戳（Odin2 重启导致时间戳回退时需重启驱动以重置单调水位）；单次里程计断流超过 `nav_pose_fresh_s`（默认 1.0s）会直接以 `error` 终止本次导航并归零速度流（fail-closed，不保留目标自动续跑）。重新启动驱动后须重新执行 `relocalize`。
+平移与转向速度运行时始终按 `loco.speed_limits()`（即 `control.max_vx` / `control.max_vyaw`）夹紧。
+
+默认控制增益与安全阈值依据（**以下均为初始值，尚未在 T800 真机标定**）：
+- 沿用 `unitree/g1` 契约初值：`navigation_timeout_s=180`、`nav_arrival_radius_m=0.30`、`nav_yaw_tolerance_rad=0.15`。
+- 沿用本驱动 `ros.source_timeout_sec` 基准：`nav_pose_fresh_s=1.0`（假设真机 Odin2 里程计发布频率显著高于 1Hz，须在真机实测确认）。
+- 保守估计初值（待真机标定）：`speed` 范围 `0.2–0.8 m/s`（默认 `0.5`，低于默认 `max_vx=2.0` 的 40%）、`nav_min_speed_m_s=0.15`、`nav_max_turn_rad_s=0.6`、P 增益 `_NAV_K_LINEAR=0.5` / `_NAV_K_YAW=1.0`、原地转向阈值 `0.5 rad`、失速超时 `nav_stall_timeout_s=5.0` 与进度阈值 `0.05 m/rad`（无避障场景下避免长时间顶撞）、刷新周期 `0.05s` 与看门狗租约 `0.5s`（上限 `3.0s`）。
+- 设计约束：连续 `2` 帧不同里程计时间戳观测达标（防单帧抖动/重放误报到达）。
 
 ## PICO 双臂遥操
 

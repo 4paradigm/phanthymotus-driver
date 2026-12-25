@@ -24,6 +24,7 @@ from nav_msgs.msg import Odometry
 from sensor_msgs.msg import PointCloud2
 
 from device import _MappingDB, _BEST_EFFORT
+from relocalization import read_pcd
 
 
 def _is_finite(value) -> bool:
@@ -54,6 +55,7 @@ class ControlledSpatialMapNode:
         ros2,
         odometry_topic: str,
         pointcloud_topic: str,
+        client=None,
     ):
         import numpy as np
 
@@ -73,6 +75,7 @@ class ControlledSpatialMapNode:
         self._cloud_dir = cloud_dir
 
         # --- state ---
+        self._client = client
         self._current_pose: dict | None = None
         self._map_status = "idle"
         self._active_map: str | None = None
@@ -102,20 +105,22 @@ class ControlledSpatialMapNode:
         self._cached_maps: list[dict] = []
         self._cloud_log_counter = 0
 
-        self._worker = threading.Thread(
-            target=self._cloud_processor_loop,
-            daemon=True,
-            name="t800_controlled_spatial_cloud",
-        )
-        self._worker.start()
-
-        # --- ROS2 subscriptions (robot domain) ---
-        self._odom_sub = self._sub_node.create_subscription(
-            Odometry, odometry_topic, self._on_odometry, _BEST_EFFORT
-        )
-        self._cloud_sub = self._sub_node.create_subscription(
-            PointCloud2, pointcloud_topic, self._on_pointcloud, _BEST_EFFORT
-        )
+        # With the actuator enabled, preview its accepted, transformed cloud directly.
+        # Only a standalone viewer needs a second raw cloud subscription and worker.
+        self._worker = None
+        if client is None:
+            self._odom_sub = self._sub_node.create_subscription(
+                Odometry, odometry_topic, self._on_odometry, _BEST_EFFORT
+            )
+            self._cloud_sub = self._sub_node.create_subscription(
+                PointCloud2, pointcloud_topic, self._on_pointcloud, _BEST_EFFORT
+            )
+            self._worker = threading.Thread(
+                target=self._cloud_processor_loop,
+                daemon=True,
+                name="t800_controlled_spatial_cloud",
+            )
+            self._worker.start()
 
         # --- fallback heartbeat timer (core domain) ---
         self._publish_timer = self._pub_node.create_timer(0.5, self._periodic_publish)
@@ -143,7 +148,8 @@ class ControlledSpatialMapNode:
         except Exception:
             pass
         try:
-            self._worker.join(timeout=2)
+            if self._worker is not None:
+                self._worker.join(timeout=2)
         except Exception:
             pass
         try:
@@ -159,39 +165,23 @@ class ControlledSpatialMapNode:
     # ------------------------------------------------------------------
     # pose / status accessors
     # ------------------------------------------------------------------
-    def update_pose(self, pose: dict, map_status: str | None = None):
-        previous = self.get_map_status()
-        with self._lock:
-            self._current_pose = dict(pose)
-            if map_status is not None:
-                self._map_status = map_status
-        status_changed = map_status is not None and previous != map_status
-        if status_changed:
-            if previous != "mapping" and map_status == "mapping":
-                self.clear_map_buffer(publish=False)
-            self.publish_now(force=True)
-        else:
-            self._maybe_publish_full_map()
-
-    def set_active_map(self, name: str | None):
+    def set_active_map_info(self, name, pcd_path=None):
+        # Never publish a new map pose over another map's point buffer.
+        self.clear_map_buffer(publish=False)
         with self._lock:
             self._active_map = name
-        self.publish_now(force=True)
-
-    def set_active_map_info(
-        self,
-        name: str | None,
-        pcd_path: str | None = None,
-        cloud_path: str | None = None,
-        load_cached: bool = False,
-        clear_for_new: bool = False,
-    ):
-        with self._lock:
-            self._active_map = name
-            if clear_for_new or not self._map_buffer:
-                self._point_source = "none"
-        if clear_for_new:
-            self.clear_map_buffer(publish=False)
+        if pcd_path:
+            try:
+                points = read_pcd(pcd_path)
+            except (OSError, ValueError, KeyError, IndexError) as exc:
+                print(f"[ControlledSpatialMapNode] cannot read PCD: {exc}", flush=True)
+            else:
+                step = max(1, math.ceil(len(points) / self.MAX_SEND_POINTS))
+                with self._map_buffer_lock:
+                    self._render_cloud_points = points[::step].copy()
+                    self._render_cloud_revision = self._map_buffer_revision
+                with self._lock:
+                    self._point_source = "local_pcd"
         self.publish_now(force=True)
 
     def get_active_map(self) -> str | None:
@@ -229,48 +219,6 @@ class ControlledSpatialMapNode:
             self._point_source = "none"
         if publish:
             self.publish_now(force=True)
-
-    def load_pcd_to_buffer(self, pcd_path: str) -> bool:
-        np = ControlledSpatialMapNode.np
-        with self._map_buffer_lock:
-            self._map_buffer.clear()
-            self._pending_voxel_hits.clear()
-            self._map_buffer_revision += 1
-            self._render_cloud_points = np.zeros((0, 3), dtype=np.float32)
-            self._render_cloud_revision = self._map_buffer_revision
-
-        points = self._parse_pcd(pcd_path)
-        if points is None or len(points) == 0:
-            print(f"[ControlledSpatialMapNode] PCD not found or empty: {pcd_path}", flush=True)
-            self.publish_now(force=True)
-            return False
-
-        self._replace_buffer_from_points(points)
-        print(f"[ControlledSpatialMapNode] loaded {len(points)} PCD points from {pcd_path}", flush=True)
-        with self._lock:
-            self._point_source = "local_pcd"
-        self.publish_now(force=True)
-        return True
-
-    def _replace_buffer_from_points(self, points):
-        np = ControlledSpatialMapNode.np
-        voxel_size = self.VOXEL_SIZE
-        with self._map_buffer_lock:
-            self._map_buffer.clear()
-            self._pending_voxel_hits.clear()
-            for i in range(len(points)):
-                ix = int(points[i, 0] / voxel_size)
-                iy = int(points[i, 1] / voxel_size)
-                iz = int(points[i, 2] / voxel_size)
-                self._map_buffer[(ix, iy, iz)] = (
-                    float(points[i, 0]),
-                    float(points[i, 1]),
-                    float(points[i, 2]),
-                )
-            self._map_buffer_dirty = False
-            self._map_buffer_revision += 1
-            self._render_cloud_points = np.zeros((0, 3), dtype=np.float32)
-            self._render_cloud_revision = -1
 
     # ------------------------------------------------------------------
     # ROS2 callbacks
@@ -442,7 +390,7 @@ class ControlledSpatialMapNode:
             return
         self._last_map_publish_time = now
         with self._map_buffer_lock:
-            has_cloud_points = bool(self._map_buffer)
+            has_cloud_points = bool(self._map_buffer) or len(self._render_cloud_points) > 0
         self.publish_now(force=not has_cloud_points, force_meta=False)
 
     def _get_render_cloud_points(self):
@@ -469,6 +417,8 @@ class ControlledSpatialMapNode:
             points = points[::step][: self.MAX_SEND_POINTS]
 
         with self._map_buffer_lock:
+            if self._map_buffer_revision != revision:
+                return self._render_cloud_points
             self._render_cloud_points = points
             self._render_cloud_revision = revision
             self._last_cloud_snapshot_time = now
@@ -489,7 +439,16 @@ class ControlledSpatialMapNode:
             map_status = self._map_status
             point_source = self._point_source
 
-        map_pts = self._get_render_cloud_points()
+        preview = None
+        if self._client is not None:
+            pose = self._client.pose_for_map(active_map)
+            preview = self._client.mapping_preview(active_map, self.MAX_SEND_POINTS)
+        if preview is not None:
+            map_pts = preview["points"]
+            point_source = "live" if len(map_pts) else "none"
+            map_status = "mapping_error" if preview["mapping_error"] else "mapping"
+        else:
+            map_pts = self._get_render_cloud_points()
         if len(map_pts) == 0 and not force:
             return
 
@@ -510,7 +469,7 @@ class ControlledSpatialMapNode:
         active_tags: list[dict] = []
         if active_map:
             try:
-                active_tags = self._db.list_pois(active_map)
+                active_tags = preview["tags"] if preview is not None else self._db.list_pois(active_map)
             except Exception:
                 active_tags = []
 
@@ -570,7 +529,7 @@ class ControlledSpatialMapNode:
                 "active_map": active_map,
                 "map_status": map_status,
                 "native_pcd_path": None,
-                "local_pcd_available": False,
+                "local_pcd_available": point_source == "local_pcd",
                 "point_source": point_source,
                 "robot": {
                     "x": robot_x,
@@ -584,6 +543,9 @@ class ControlledSpatialMapNode:
                 "tag_overlay_points": overlay_point_count,
                 "view_guard_points": len(guard_pts),
             }
+            if preview is not None:
+                meta["mapping_error"] = preview["mapping_error"]
+                meta["buffer_full"] = preview["buffer_full"]
             meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
 
         # v3 binary: header (3xf32 + u8 flags + u32 count) + points + optional meta
@@ -622,7 +584,7 @@ class ControlledSpatialMapNode:
         """Ground cross + border skeleton so an empty map is still visible."""
         points: list[tuple] = []
         tags = active_tags or []
-        if not tags and active_map:
+        if active_tags is None and active_map:
             try:
                 tags = self._db.list_pois(active_map)
             except Exception:
@@ -723,80 +685,6 @@ class ControlledSpatialMapNode:
             safe_name = "map"
         return os.path.join(self._cloud_dir, f"{safe_name}.npz")
 
-    @staticmethod
-    def _parse_pcd(path: str):
-        np = ControlledSpatialMapNode.np
-        if not os.path.exists(path):
-            return None
-        try:
-            with open(path, "rb") as f:
-                header_lines = []
-                while True:
-                    line = f.readline()
-                    if not line:
-                        return None
-                    line_str = line.decode("ascii", errors="ignore").strip()
-                    header_lines.append(line_str)
-                    if line_str.startswith("DATA"):
-                        break
-
-                fields = []
-                field_sizes = []
-                num_points = 0
-                data_type = "ascii"
-                for hl in header_lines:
-                    parts = hl.split()
-                    if not parts:
-                        continue
-                    if parts[0] == "FIELDS":
-                        fields = parts[1:]
-                    elif parts[0] == "SIZE":
-                        field_sizes = [int(s) for s in parts[1:]]
-                    elif parts[0] == "POINTS":
-                        num_points = int(parts[1])
-                    elif parts[0] == "DATA":
-                        data_type = parts[1].lower()
-                if num_points == 0:
-                    return None
-                try:
-                    xi, yi, zi = fields.index("x"), fields.index("y"), fields.index("z")
-                except ValueError:
-                    return None
-
-                if data_type == "ascii":
-                    points = []
-                    for _ in range(num_points):
-                        line = f.readline().decode("ascii", errors="ignore").strip()
-                        vals = line.split()
-                        if len(vals) <= max(xi, yi, zi):
-                            continue
-                        x, y, z = float(vals[xi]), float(vals[yi]), float(vals[zi])
-                        if x == x and y == y and z == z:
-                            points.append((x, y, z))
-                    return np.array(points, dtype=np.float32) if points else None
-
-                if data_type == "binary":
-                    point_size = sum(field_sizes)
-                    raw = f.read(num_points * point_size)
-                    if len(raw) < num_points * point_size:
-                        num_points = len(raw) // point_size
-                    offsets = [0]
-                    for size in field_sizes[:-1]:
-                        offsets.append(offsets[-1] + size)
-                    x_off, y_off, z_off = offsets[xi], offsets[yi], offsets[zi]
-                    points = np.zeros((num_points, 3), dtype=np.float32)
-                    for i in range(num_points):
-                        base = i * point_size
-                        points[i, 0] = struct.unpack_from("<f", raw, base + x_off)[0]
-                        points[i, 1] = struct.unpack_from("<f", raw, base + y_off)[0]
-                        points[i, 2] = struct.unpack_from("<f", raw, base + z_off)[0]
-                    valid = ~np.isnan(points).any(axis=1)
-                    return points[valid]
-        except Exception as e:
-            print(f"[ControlledSpatialMapNode] failed to parse PCD {path}: {e}", flush=True)
-        return None
-
-
 # ======================================================================
 # MCP sensor plugin
 # ======================================================================
@@ -805,7 +693,7 @@ class ControlledSpatialMapPlugin:
 
     PREFIX = "controlled_spatial_map"
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2, *_, **__):
+    def __init__(self, plugin_config: dict, namespace: str, ros2, client=None):
         self._map_topic = f"/{namespace}/controlled_spatial/map"
         db_path = plugin_config.get("db_path", "/opt/phanthy-motus/data/mapping.db")
         self._cloud_dir = plugin_config.get(
@@ -822,6 +710,7 @@ class ControlledSpatialMapPlugin:
         self._map_node = None
         self._startup_error = None
         self._last_selected_map = None
+        self._selection_lock = threading.Lock()
         self._closing = threading.Event()
         self._sync_timer = None
 
@@ -834,8 +723,9 @@ class ControlledSpatialMapPlugin:
                 ros2,
                 odometry_topic,
                 pointcloud_topic,
+                client,
             )
-            self._sync_from_db(force=True)
+            self._sync_from_db()
         except Exception as e:
             self._startup_error = str(e)
             print(f"[ControlledSpatialMap] startup degraded: {e}", flush=True)
@@ -892,7 +782,7 @@ class ControlledSpatialMapPlugin:
     def start(self):
         if not self._map_node:
             return
-        self._sync_from_db(force=True)
+        self._sync_from_db()
         self._map_node.publish_now(force=True)
 
     def stop(self):
@@ -902,6 +792,9 @@ class ControlledSpatialMapPlugin:
             self._sync_timer = None
         if self._map_node:
             self._map_node.stop()
+        with self._selection_lock:
+            if self._db:
+                self._db.close()
 
     def _schedule_sync(self):
         if self._closing.is_set():
@@ -914,7 +807,7 @@ class ControlledSpatialMapPlugin:
         if self._closing.is_set():
             return
         try:
-            self._sync_from_db(force=False)
+            self._sync_from_db()
         except Exception as e:
             print(f"[ControlledSpatialMap] periodic sync error: {e}", flush=True)
         self._schedule_sync()
@@ -925,7 +818,7 @@ class ControlledSpatialMapPlugin:
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action in (self.PREFIX, "start", "refresh"):
             if self._map_node:
-                self._sync_from_db(force=True)
+                self._sync_from_db()
                 self._map_node.publish_now(force=True)
             return self._info("ready")
         if action == "stop":
@@ -935,7 +828,8 @@ class ControlledSpatialMapPlugin:
         if action == "list_maps":
             return self._list_maps()
         if action == "select_map":
-            return self._select_map(args.get("map_name", ""))
+            with self._selection_lock:
+                return self._select_map(args.get("map_name", ""))
         return None
 
     # ------------------------------------------------------------------
@@ -997,47 +891,42 @@ class ControlledSpatialMapPlugin:
             }
 
         self._last_selected_map = map_name
-        self._map_node.set_active_map_info(
-            found.get("name"),
-            found.get("pcd_path"),
-            load_cached=False,
-        )
-        # Best-effort PCD preview; failure is non-fatal.
-        pcd_path = found.get("pcd_path", "")
-        if pcd_path:
-            self._map_node.load_pcd_to_buffer(pcd_path)
+        if status != "mapping":
+            self._map_node.set_active_map_info(map_name, found["pcd_path"])
         return self._info("selected")
 
-    def _sync_from_db(self, force: bool = False) -> None:
-        if not self._db or not self._map_node:
-            return
+    def _sync_from_db(self) -> None:
+        with self._selection_lock:
+            if self._closing.is_set() or not self._db or not self._map_node:
+                return
+            self._sync_selection()
+
+    def _sync_selection(self):
         try:
-            maps = self._db.list_maps_with_pois()
+            maps = self._db.list_maps()
             status = self._db.get_state("map_status") or self._map_node.get_map_status()
             db_active = self._db.get_state("active_map")
             desired = self._last_selected_map or db_active
-            if status == "mapping" and db_active:
+            if status == "mapping":
                 desired = db_active
                 self._last_selected_map = None
-            if desired and not any(m.get("name") == desired for m in maps):
-                desired = None
-            if not desired and maps:
-                desired = maps[0].get("name")
-            if desired:
-                selected = next((m for m in maps if m.get("name") == desired), None)
-                active_changed = self._map_node.get_active_map() != desired
-                if selected and (force or active_changed):
-                    self._map_node.set_active_map_info(
-                        selected.get("name"),
-                        selected.get("pcd_path"),
-                        load_cached=False,
-                        clear_for_new=status == "mapping" and active_changed,
-                    )
+                if self._map_node.get_active_map() != desired:
+                    self._map_node.set_active_map_info(desired)
+                self._map_node.set_map_status(status)
+                return
+            selected = next((m for m in maps if m["name"] == desired), None)
+            if selected is None:
+                self._last_selected_map = None
+                selected = next((m for m in maps if m["name"] == db_active), maps[0] if maps else None)
+            desired = selected["name"] if selected else None
+            was_mapping = self._map_node.get_map_status() == "mapping"
             if status:
                 self._map_node.set_map_status(status)
+            if was_mapping or self._map_node.get_active_map() != desired:
+                self._map_node.set_active_map_info(desired, selected["pcd_path"] if selected else None)
         except Exception as e:
             print(f"[ControlledSpatialMap] DB sync skipped: {e}", flush=True)
 
 
 def make_plugin(plugin_config, namespace, ros2, client=None):
-    return ControlledSpatialMapPlugin(plugin_config, namespace, ros2)
+    return ControlledSpatialMapPlugin(plugin_config, namespace, ros2, client)

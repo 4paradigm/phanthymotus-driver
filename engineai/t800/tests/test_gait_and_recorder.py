@@ -9,6 +9,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -157,6 +158,7 @@ def install_ros_stubs():
 
     std_msgs = types.ModuleType('std_msgs.msg')
     std_msgs.Header = type('Header', (Message,), {})
+    std_msgs.UInt8MultiArray = type('UInt8MultiArray', (Message,), {})
     std_msgs.String = type('String', (Message,), {'__init__': lambda self: setattr(self, 'data', '')})
     sys.modules['std_msgs.msg'] = std_msgs
 
@@ -242,13 +244,35 @@ class GaitPluginContractTests(unittest.TestCase):
         cls.dev = load_device()
 
     def setUp(self):
-        self.state = FakeMotionState(available=["rl_basic", "lower_body_balance"])
-        self.motion_mode = FakeMotionMode(self.state)
-        self.plugin = self.dev.GaitPlugin(
-            {"plugins": {"gait": {"basic_motion_states": ["rl_basic", "walk"]}}},
-            self.motion_mode,
-            self.state,
-        )
+        config = {
+            "control": {"mode_transition_timeout_sec": 2.0},
+            "topics": {"motion_request": "/motion/set_motion_state"},
+            "ros": {"source_timeout_sec": 5.0},
+            "plugins": {"gait": {"basic_motion_states": ["rl_basic", "walk"]}},
+        }
+        ros = FakeRos()
+        self.state = self.dev.StatePlugin(config, "t800", ros)
+        self._feedback("pd_stand", ["rl_basic", "lower_body_balance"])
+        self.motion_mode = self.dev.SafeMotionModePlugin(config, "t800", ros, self.state)
+        self.motion_mode.start()
+        self.requests = []
+        self.requested = threading.Event()
+        self.on_request = self._feedback
+
+        def publish(message):
+            self.requests.append(message.target_motion_name)
+            self.on_request(message.target_motion_name)
+            self.requested.set()
+
+        self.motion_mode._publisher.publish = publish
+        self.plugin = self.dev.GaitPlugin(config, self.motion_mode, self.state)
+        self.completions = []
+        self.plugin._acp_notify = lambda *args: self.completions.append(args)
+
+    def _feedback(self, current, available=()):
+        self.state._on_motion(types.SimpleNamespace(
+            current_motion_task=current, available_transition_motions=available,
+        ))
 
     def test_tool_schema_declares_real_gait_profiles(self):
         tool = self.plugin.get_tool()
@@ -290,52 +314,90 @@ class GaitPluginContractTests(unittest.TestCase):
         self.assertNotIn("terrain", profiles)
 
     def test_select_anthropomorphic_gait_uses_fixed_safe_options_and_acp(self):
-        completions = []
-        self.plugin._acp_notify = lambda *args: completions.append(args)
+        with mock.patch.object(
+            self.motion_mode, "request_target", wraps=self.motion_mode.request_target
+        ) as request:
+            result = self.plugin.dispatch("select", {"gait": "basic", "force": True, "wait": True})
+            self.assertEqual("switching", result["state"])
+            self.assertTrue(result["action_id"].startswith("t800_gait_"))
+            self.plugin._selection_thread.join(timeout=1.0)
+            request.assert_called_once_with(
+                "rl_basic", {"force": False, "wait": False}, exact_from="pd_stand", reassert=False,
+            )
+        self.assertEqual(["rl_basic"], self.requests)
+        self.assertEqual(result["action_id"], self.completions[0][0])
+        self.assertEqual("completed", self.completions[0][1])
+
+    def test_gait_select_uses_safe_mode_publisher_and_waits_for_feedback(self):
+        self._feedback("pd_stand", ["passive", "rl_basic", "joint_bridge"])
+        self.on_request = lambda _target: None
+        self.assertEqual(["basic"], self.plugin.dispatch("status", {})["available_gaits"])
         result = self.plugin.dispatch("select", {"gait": "basic"})
         self.assertEqual("switching", result["state"])
-        self.assertTrue(result["action_id"].startswith("t800_gait_"))
+        self.assertTrue(self.requested.wait(timeout=1.0), self.completions)
+        self.assertEqual(["rl_basic"], self.requests)
+        self.assertEqual([], self.completions)
+
+        self._feedback("rl_basic", ["pd_stand"])
         self.plugin._selection_thread.join(timeout=1.0)
-        self.assertEqual(
-            ("switch", {"target": "rl_basic", "force": False, "wait": False}),
-            self.motion_mode.calls[-1],
-        )
-        self.assertEqual(result["action_id"], completions[0][0])
-        self.assertEqual("completed", completions[0][1])
+        self.assertEqual(1, len(self.completions))
+        self.assertEqual((result["action_id"], "completed"), self.completions[0][:2])
+        self.assertEqual("rl_basic", self.completions[0][2]["current"])
+        self.assertEqual("active", self.plugin.dispatch("status", {})["state"])
 
     def test_select_anthropomorphic_adapts_to_legacy_walk_state(self):
-        self.state.available = ["walk"]
-        self.plugin._acp_notify = lambda *_args: None
+        self._feedback("pd_stand", ["walk"])
         result = self.plugin.dispatch("select", {"gait": "basic"})
         self.assertEqual("switching", result["state"])
         self.plugin._selection_thread.join(timeout=1.0)
-        self.assertEqual("walk", self.motion_mode.calls[-1][1]["target"])
+        self.assertEqual(["walk"], self.requests)
+
+    def test_gait_select_rechecks_exact_transition_before_publishing(self):
+        request = self.motion_mode.request_target
+
+        def transitions_changed(*args, **kwargs):
+            # Both names normalize to "walk" for posture selection.
+            self._feedback("pd_stand", ["lower_body_balance"])
+            return request(*args, **kwargs)
+
+        self.motion_mode.request_target = transitions_changed
+        result = self.plugin.dispatch("select", {"gait": "basic"})
+        self.plugin._selection_thread.join(timeout=1.0)
+        self.assertEqual([], self.requests)
+        self.assertEqual((result["action_id"], "error"), self.completions[0][:2])
+        self.assertEqual("rejected", self.completions[0][2]["state"])
+        self.assertIn("no available transition for rl_basic", self.completions[0][2]["error"])
+
+    def test_stale_gait_feedback_cannot_authorize_or_confirm_selection(self):
+        self._feedback("rl_basic", ["lower_body_balance"])
+        self.state._updated["motion_state"] -= 10.0
+        self.assertEqual([], self.plugin.dispatch("status", {})["available_gaits"])
+        for gait in ("basic", "balanced"):
+            result = self.plugin.dispatch("select", {"gait": gait})
+            self.assertEqual("rejected", result["state"])
+            self.assertIn("stale", result["error"])
+        self.assertEqual([], self.requests)
+
+    def test_gait_cancel_does_not_override_external_mode_and_stop_can_retry(self):
+        self.on_request = lambda _target: self._feedback("passive", ["pd_stand"])
+        self.plugin.dispatch("select", {"gait": "basic"})
+        self.assertTrue(self.requested.wait(timeout=1.0))
+        stopped = self.plugin.halt()
+        self.plugin._selection_thread.join(timeout=1.0)
+        self.assertEqual("rejected", stopped["restore_result"]["state"])
+        self.assertEqual(["rl_basic"], self.requests)
+        self.assertEqual("settling_after_cancel", self.completions[0][2]["state"])
+        self.assertTrue(self.plugin.motion_active())
+
+        self._feedback("rl_basic", ["pd_stand"])
+        self.on_request = self._feedback
+        self.assertEqual("idle", self.plugin.halt()["state"])
+        self.assertEqual(["rl_basic", "pd_stand"], self.requests)
+        self.assertFalse(self.plugin.motion_active())
 
     def test_concurrent_select_claim_is_atomic_before_thread_assignment(self):
-        class BlockingMotionMode(FakeMotionMode):
-            def __init__(self, state):
-                super().__init__(state)
-                self.release = threading.Event()
-
-            def dispatch(self, action, args):
-                self.calls.append((action, dict(args)))
-                self.release.wait(timeout=1.0)
-                self.state.current = args["target"]
-                return {
-                    "state": "completed",
-                    "current": args["target"],
-                    "available": self.state.available,
-                }
-
-        motion_mode = BlockingMotionMode(self.state)
-        plugin = self.dev.GaitPlugin(
-            {"plugins": {"gait": {
-                "basic_motion_states": ["rl_basic", "walk"]
-            }}},
-            motion_mode,
-            self.state,
-        )
-        plugin._acp_notify = lambda *_args: None
+        plugin = self.plugin
+        self.on_request = lambda _target: None
         original_thread = self.dev.threading.Thread
         constructor_entered = threading.Event()
         release_constructor = threading.Event()
@@ -370,7 +432,8 @@ class GaitPluginContractTests(unittest.TestCase):
         finally:
             self.dev.threading.Thread = original_thread
             release_constructor.set()
-            motion_mode.release.set()
+            self._feedback("rl_basic")
+            plugin._selection_thread.join(timeout=1.0)
 
         switching = [result for result in results if result.get("state") == "switching"]
         rejected = [result for result in results if "error" in result]
@@ -381,12 +444,11 @@ class GaitPluginContractTests(unittest.TestCase):
         )
 
     def test_legacy_walk_selected_by_gait_is_accepted_by_loco(self):
-        self.state.available = ["walk"]
-        self.plugin._acp_notify = lambda *_args: None
+        self._feedback("pd_stand", ["walk"])
         selected = self.plugin.dispatch("select", {"gait": "basic"})
         self.assertEqual("switching", selected["state"])
         self.plugin._selection_thread.join(timeout=1.0)
-        self.assertEqual("walk", self.state.current)
+        self.assertEqual("walk", self.state.current_motion()[0])
         loco = self.dev.LocomotionPlugin(
             {
                 "control": {
@@ -408,7 +470,7 @@ class GaitPluginContractTests(unittest.TestCase):
         loco.dispatch("stop_move", {})
 
     def test_loco_stop_move_bypasses_acp_barrier_and_cancels_timed_action(self):
-        self.state.current = "rl_basic"
+        self._feedback("rl_basic")
         loco = self.dev.LocomotionPlugin(
             {
                 "control": {
@@ -449,37 +511,8 @@ class GaitPluginContractTests(unittest.TestCase):
         self.assertEqual("cancelled", completions[0][1])
 
     def test_stop_hook_cancels_gait_and_supersedes_pending_transition(self):
-        class PendingMotionMode:
-            def __init__(self, state):
-                self.state = state
-                self.calls = []
-                self.requested = threading.Event()
-
-            def dispatch(self, action, args):
-                self.calls.append((action, dict(args)))
-                if args["target"] == "rl_basic":
-                    self.requested.set()
-                else:
-                    self.state.current = args["target"]
-                return {
-                    "state": "requested",
-                    "target": args["target"],
-                }
-
-        self.state.current = "pd_stand"
-        motion_mode = PendingMotionMode(self.state)
-        plugin = self.dev.GaitPlugin(
-            {
-                "control": {"mode_transition_timeout_sec": 1.0},
-                "plugins": {"gait": {
-                    "basic_motion_states": ["rl_basic", "walk"]
-                }},
-            },
-            motion_mode,
-            self.state,
-        )
-        completions = []
-        plugin._acp_notify = lambda *args: completions.append(args)
+        plugin = self.plugin
+        self.on_request = lambda target: self._feedback(target) if target == "pd_stand" else None
         group = self.dev.MotionInterruptGroup()
         plugin.set_interrupt_group(group)
         group.register("gait", plugin.halt, plugin.motion_active)
@@ -489,7 +522,7 @@ class GaitPluginContractTests(unittest.TestCase):
         selected = harness.call(
             "gait", "select", {"gait": "basic"}
         )
-        self.assertTrue(motion_mode.requested.wait(timeout=1.0))
+        self.assertTrue(self.requested.wait(timeout=1.0))
         self.assertEqual({selected["action_id"]}, harness.pending_actions())
 
         stopped = harness.call("gait", "stop", {})
@@ -497,117 +530,57 @@ class GaitPluginContractTests(unittest.TestCase):
         self.assertIn(stopped["state"], ("cancelling", "cancelled"))
         plugin._selection_thread.join(timeout=1.0)
         self.assertFalse(plugin.motion_active())
-        self.assertEqual(selected["action_id"], completions[0][0])
-        self.assertEqual("cancelled", completions[0][1])
-        self.assertTrue(any(
-            action == "switch"
-            and args == {
-                "target": "pd_stand",
-                "force": True,
-                "wait": False,
-            }
-            for action, args in motion_mode.calls
-        ))
+        self.assertEqual(selected["action_id"], self.completions[0][0])
+        self.assertEqual("cancelled", self.completions[0][1])
+        self.assertEqual(["rl_basic", "pd_stand"], self.requests)
         self.assertEqual([], group.blocking_outputs())
 
     def test_gait_cancel_stays_fail_closed_until_origin_feedback(self):
-        class LateTargetMotionMode:
-            def __init__(self, state):
-                self.state = state
-                self.requested = threading.Event()
-
-            def dispatch(self, _action, args):
-                if args["target"] == "rl_basic":
-                    self.requested.set()
-                else:
-                    # Simulate the original request taking effect after the
-                    # restore request was already published.
-                    self.state.current = "rl_basic"
-                return {"state": "requested", "target": args["target"]}
-
-        self.state.current = "pd_stand"
-        motion_mode = LateTargetMotionMode(self.state)
-        plugin = self.dev.GaitPlugin(
-            {
-                "control": {"mode_transition_timeout_sec": 1.0},
-                "plugins": {"gait": {
-                    "basic_motion_states": ["rl_basic", "walk"]
-                }},
-            },
-            motion_mode,
-            self.state,
-        )
+        # The first request takes effect only after the restore was sent.
+        plugin = self.plugin
+        self.on_request = lambda target: self._feedback("rl_basic") if target == "pd_stand" else None
         plugin._restore_timeout_sec = 0.02
-        completions = []
-        plugin._acp_notify = lambda *args: completions.append(args)
         group = self.dev.MotionInterruptGroup()
         plugin.set_interrupt_group(group)
         group.register("gait", plugin.halt, plugin.motion_active)
 
         selected = plugin.dispatch("select", {"gait": "basic"})
-        self.assertTrue(motion_mode.requested.wait(timeout=1.0))
+        self.assertTrue(self.requested.wait(timeout=1.0))
         stopped = plugin.halt()
         self.assertEqual("cancelling", stopped["state"])
         plugin._selection_thread.join(timeout=1.0)
 
-        self.assertEqual(selected["action_id"], completions[0][0])
-        self.assertEqual("error", completions[0][1])
+        self.assertEqual(selected["action_id"], self.completions[0][0])
+        self.assertEqual("error", self.completions[0][1])
         self.assertTrue(plugin.motion_active())
         self.assertEqual(["gait"], group.blocking_outputs())
         self.assertIn("settling", plugin.dispatch("status", {})["state"])
 
-        self.state.current = "pd_stand"
+        self._feedback("pd_stand")
         self.assertFalse(plugin.motion_active())
         self.assertEqual([], group.blocking_outputs())
 
     def test_gait_timeout_restores_origin_before_releasing_gate(self):
-        class TimeoutMotionMode:
-            def __init__(self, state):
-                self.state = state
-                self.calls = []
-
-            def dispatch(self, _action, args):
-                self.calls.append(dict(args))
-                if args["target"] == "pd_stand":
-                    self.state.current = "pd_stand"
-                return {"state": "requested", "target": args["target"]}
-
-        self.state.current = "pd_stand"
-        motion_mode = TimeoutMotionMode(self.state)
-        plugin = self.dev.GaitPlugin(
-            {
-                "control": {"mode_transition_timeout_sec": 0.1},
-                "plugins": {"gait": {
-                    "basic_motion_states": ["rl_basic", "walk"]
-                }},
-            },
-            motion_mode,
-            self.state,
-        )
+        plugin = self.plugin
+        self.on_request = lambda target: self._feedback(target) if target == "pd_stand" else None
         plugin._transition_timeout_sec = 0.02
         plugin._restore_timeout_sec = 0.05
-        completions = []
-        plugin._acp_notify = lambda *args: completions.append(args)
-
         selected = plugin.dispatch("select", {"gait": "basic"})
         plugin._selection_thread.join(timeout=1.0)
 
-        self.assertTrue(any(
-            call == {"target": "pd_stand", "force": True, "wait": False}
-            for call in motion_mode.calls
-        ))
-        self.assertEqual(selected["action_id"], completions[0][0])
-        self.assertEqual("error", completions[0][1])
-        self.assertEqual("timeout_recovered", completions[0][2]["state"])
+        self.assertEqual(["rl_basic", "pd_stand"], self.requests)
+        self.assertEqual(selected["action_id"], self.completions[0][0])
+        self.assertEqual("error", self.completions[0][1])
+        self.assertEqual("timeout_recovered", self.completions[0][2]["state"])
         self.assertFalse(plugin.motion_active())
 
     def test_select_rejects_unpublished_profile_before_publish(self):
         result = self.plugin.dispatch("select", {"gait": "terrain"})
         self.assertIn("error", result)
-        self.assertEqual([], self.motion_mode.calls)
+        self.assertEqual([], self.requests)
 
     def test_status_reflects_current_gait(self):
-        self.state.current = "lower_body_balance"
+        self._feedback("lower_body_balance")
         result = self.plugin.dispatch("status", {})
         self.assertEqual("active", result["state"])
         self.assertEqual("balanced", result["gait"])
