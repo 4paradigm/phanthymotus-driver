@@ -189,6 +189,134 @@ class ControlOwnershipTests(unittest.TestCase):
         self.assertFalse(self.ros.sent_services)
         self.assertFalse(self.ros.published)
 
+    def _make_real_whole_body_servo(self):
+        import json
+        from whole_body_servo import WholeBodyServo
+
+        class _StubNode:
+            def create_subscription(self, msg_type, topic, cb, qos):
+                return (topic, cb)
+
+            def destroy_subscription(self, sub):
+                pass
+
+            def create_publisher(self, msg_type, topic, qos):
+                class _Pub:
+                    def publish(self, msg):
+                        pass
+                return _Pub()
+
+        servo = WholeBodyServo(self.bundle, node=_StubNode())
+        # Provide runtime URDF head limits on the test harness so _get_verified_bounds succeeds
+        servo._read_runtime_urdf = lambda: (
+            '<robot name="kuavo">'
+            '<joint name="zhead_1_joint" type="revolute"><limit lower="-0.5236" upper="0.5236"/></joint>'
+            '<joint name="zhead_2_joint" type="revolute"><limit lower="-0.4363" upper="0.4363"/></joint>'
+            '</robot>'
+        )
+        return servo, json
+
+    def _fresh_wb_msg(self, json_mod, values, *, seq=1, stamp_offset_ms=0.0):
+        now_ms = time.time() * 1000.0 + stamp_offset_ms
+        payload = {
+            'schema': 'motus.control/1',
+            'seq': seq,
+            'stamp_ms': now_ms,
+            'obs_stamp_ms': now_ms,
+            'ttl_ms': 300,
+            'source': 'test_control_ownership',
+            'priority': 50,
+            'mode': 'joint_position',
+            'dof': len(values),
+            'values': list(values),
+        }
+
+        class _Msg:
+            data = json_mod.dumps(payload)
+
+        return _Msg()
+
+    def test_whole_body_servo_acquires_three_channels_on_real_bundle_and_keeps_base_independent(self):
+        self.ros.raw()
+        servo, json_mod = self._make_real_whole_body_servo()
+        try:
+            res = servo.dispatch('start', {'input_topic': '/actucore/spatial/cmd'})
+            self.assertEqual(res['state'], 'ready')
+            q0, _, _ = self.bundle.sensors.joint_positions()
+            target = list(q0)
+            target[4] += 0.005
+            servo._on_ros_msg(self._fresh_wb_msg(json_mod, target, seq=1))
+            self.assertTrue(wait_until(lambda: servo.dispatch('info')['applied_count'] >= 1, timeout=1.5))
+            owners = self.bundle.control_ownership()
+            self.assertIn('whole_body_servo', owners['head_exclusive'])
+            self.assertEqual(owners['active_resources'].get('arms'), 'whole_body_servo')
+            self.assertEqual(owners['active_resources'].get('lower_body'), 'whole_body_servo')
+            self.assertEqual(owners['active_resources'].get('head'), 'whole_body_servo')
+            # Independent base channel remains available while whole_body_servo holds upper+lower body
+            base_lease = self.reserve('base_drive', 'base')
+            self.assertTrue(self.bundle.tracker.current('base', base_lease[0]))
+        finally:
+            servo.close()
+            self.release_all()
+
+    def test_whole_body_servo_preempt_and_stale_frame_on_real_start_motion(self):
+        self.ros.raw()
+        servo, json_mod = self._make_real_whole_body_servo()
+        try:
+            self.assertEqual(servo.dispatch('start', {'input_topic': '/actucore/spatial/cmd'})['state'], 'ready')
+            q0, _, _ = self.bundle.sensors.joint_positions()
+            # 1. Preempt inside real start_motion (while real tracker.lock RLock is active) must NOT latch uncertain
+            orig_wait = self.bundle.wait_mode_feedback
+            self.ros.emit('/mobile_manipulator/lb_mpc_control_mode', 1)
+
+            def _preempt_during_mode(*args, **kwargs):
+                servo.preempt()
+                return orig_wait(*args, **kwargs)
+
+            with patch.object(self.bundle, 'wait_mode_feedback', side_effect=_preempt_during_mode):
+                target = list(q0)
+                target[4] += 0.005
+                servo._on_ros_msg(self._fresh_wb_msg(json_mod, target, seq=1))
+                self.assertTrue(wait_until(lambda: servo.dispatch('info')['paused'] is True, timeout=1.5))
+            self.assertFalse(self.bundle.state.motion_send_uncertain)
+            self.assertEqual(self.bundle.control_ownership()['active_resources'], {})
+
+            # 2. Command that ages out during a slow start_motion holds measured pose instead of executing stale target
+            servo.dispatch('stop')
+            self.ros.emit('/mobile_manipulator/lb_mpc_control_mode', 3)
+            self.ros.raw()
+            self.assertEqual(servo.dispatch('start', {'input_topic': '/actucore/spatial/cmd'})['state'], 'ready')
+            self.ros.published.clear()
+            orig_start = self.bundle.start_motion
+
+            def _age_cmd_before_publish(channel, tool, modes, publish, validate=None, request_epoch=None, notify=True):
+                def _aged_publish():
+                    # Simulate 1.0s delay inside start_motion before publish() runs
+                    if servo._active_cmd is not None:
+                        servo._active_cmd = dict(
+                            servo._active_cmd,
+                            stamp_ms=time.time() * 1000.0 - 1000.0,
+                            obs_stamp_ms=time.time() * 1000.0 - 1000.0,
+                        )
+                    return publish()
+                return orig_start(channel, tool, modes, _aged_publish, validate=validate, request_epoch=request_epoch, notify=notify)
+
+            target2 = list(q0)
+            target2[4] += 0.015  # distinct from q0[4]
+            prev_holds = servo.dispatch('info')['hold_count']
+            with patch.object(self.bundle, 'start_motion', side_effect=_age_cmd_before_publish):
+                servo._on_ros_msg(self._fresh_wb_msg(json_mod, target2, seq=2))
+                self.assertTrue(wait_until(lambda: servo.dispatch('info')['hold_count'] > prev_holds, timeout=1.5))
+            self.assertFalse(self.bundle.state.motion_send_uncertain)
+            arm_msgs = [p[2]['position'][0] for p in self.ros.published if p[0] == '/kuavo_arm_traj']
+            self.assertTrue(arm_msgs)
+            # First published frame must be measured q0[4] (deg), NOT stale target2[4]
+            import math
+            self.assertAlmostEqual(arm_msgs[0], math.degrees(q0[4]), places=3)
+        finally:
+            servo.close()
+            self.release_all()
+
 
 if __name__ == '__main__':
     unittest.main()

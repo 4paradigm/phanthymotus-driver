@@ -345,6 +345,7 @@ class WholeBodyServo:
         self._worker: threading.Thread | None = None
         self._stop_ev = threading.Event()
         self._pending_cmd: dict | None = None
+        self._active_cmd: dict | None = None
         self._last_outcome: dict | None = None
         self._applied_count = 0
         self._hold_count = 0
@@ -456,6 +457,25 @@ class WholeBodyServo:
 
         published_initial = False
 
+        def _cmd_is_fresh(cmd: dict | None) -> bool:
+            if not isinstance(cmd, dict):
+                return False
+            now_ms = time.time() * 1000.0
+            stamp_ms = cmd.get("stamp_ms")
+            obs_ms = cmd.get("obs_stamp_ms")
+            ttl_ms = cmd.get("ttl_ms", MAX_COMMAND_TTL_MS)
+            try:
+                s_val = float(stamp_ms)
+                o_val = float(obs_ms)
+                t_val = min(float(ttl_ms), float(MAX_COMMAND_TTL_MS))
+            except (TypeError, ValueError):
+                return False
+            if not (math.isfinite(s_val) and math.isfinite(o_val) and math.isfinite(t_val) and t_val > 0.0):
+                return False
+            if now_ms - s_val > t_val or now_ms - o_val > float(MAX_OBS_AGE_MS):
+                return False
+            return True
+
         def _publish_initial():
             nonlocal published_initial
             # Never raise InterruptedError through bundle.start_motion() — device.py wraps any
@@ -470,11 +490,49 @@ class WholeBodyServo:
                         or (expected_session is not None and self._session != expected_session)
                     ):
                         return
+                    sink = self._sink
+                    active_cmd = self._active_cmd
+                # Re-check freshness & live measured pose after start_motion() (which may
+                # block across ROS 1 enable/mode/chassis transitions for several seconds).
+                q_now = self._measured_q20()
+                if q_now is None:
+                    return
                 # Cancel residual /cmd_head_vel integration before absolute /robot_head_motion_data
                 zero_head = getattr(self.bundle, "zero_head", None)
                 if callable(zero_head):
                     zero_head()
-                self._publish_atomic(initial_values, expected_session=expected_session)
+                head_bounds = (
+                    [
+                        (float(sink.descriptor.lower[TORSO_DOF + ARM_DOF]), float(sink.descriptor.upper[TORSO_DOF + ARM_DOF])),
+                        (float(sink.descriptor.lower[TORSO_DOF + ARM_DOF + 1]), float(sink.descriptor.upper[TORSO_DOF + ARM_DOF + 1])),
+                    ]
+                    if sink is not None
+                    else HEAD_BOUNDS_RAD
+                )
+                if not _cmd_is_fresh(active_cmd):
+                    # Command aged out while waiting for leases/mode: hold current measured pose
+                    # and rebase sink baseline to live pose instead of executing a stale plan.
+                    self._publish_atomic(q_now, expected_session=expected_session, count_as_applied=False)
+                    if sink is not None:
+                        sink.rebase(_clamp_head_to_soft_bounds(q_now, head_bounds))
+                    published_initial = True
+                    return
+                # Step-clamp against live measured pose if another card moved any joint between
+                # start()/resume() and this first publish, then align the sink slew baseline.
+                base_now = _clamp_head_to_soft_bounds(q_now, head_bounds)
+                pub_vals = list(initial_values)
+                clamped_drift = False
+                if sink is not None and sink.descriptor.max_delta_per_step is not None:
+                    deltas = sink.descriptor.max_delta_per_step
+                    for idx in range(DOF):
+                        diff = pub_vals[idx] - base_now[idx]
+                        lim = float(deltas[idx])
+                        if abs(diff) > lim + 1e-9:
+                            pub_vals[idx] = base_now[idx] + math.copysign(lim, diff)
+                            clamped_drift = True
+                self._publish_atomic(pub_vals, expected_session=expected_session)
+                if clamped_drift and sink is not None:
+                    sink.rebase(pub_vals)
                 published_initial = True
             except InterruptedError:
                 return
@@ -1027,6 +1085,8 @@ class WholeBodyServo:
                 if not self._running or self._paused or self._sink is None:
                     continue
                 if self._epoch != getattr(self.bundle, "_stop_epoch", 0):
+                    # bundle.pause() is the sole incrementer of _stop_epoch and cancels all
+                    # tracker leases immediately, so clearing _leases here leaves no stale lease.
                     self._paused = True
                     self._pending_cmd = None
                     self._leases.clear()
@@ -1039,7 +1099,13 @@ class WholeBodyServo:
             try:
                 if cmd is not None:
                     was_holding = bool(sink.stats().get("holding", False))
-                    outcome = sink.submit(cmd)
+                    with self._lock:
+                        self._active_cmd = cmd
+                    try:
+                        outcome = sink.submit(cmd)
+                    finally:
+                        with self._lock:
+                            self._active_cmd = None
                     with self._lock:
                         if self._session == session:
                             self._last_outcome = {
