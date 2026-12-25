@@ -17,7 +17,10 @@ from common.ffmpeg import ffmpeg_executable
 from common.vendor_runtime import action_schema, tool
 
 FIRST_FRAME_S = 5
-FPS = 10
+# Real U1 Pro hardware converts 2048x1536 YUYV to 1024x768 JPEG on CPU at ~5 fps.
+# Pacing the encoder at 5 fps avoids duplicating half the frames and cuts ARM64
+# libx264 CPU contention in half, while keeping reported frame counts accurate.
+FPS = 5
 # U1 Pro converts 2048x1536 YUYV to 1024x768 JPEG on CPU (~5 fps idle, with
 # up to ~0.9s frame gaps under concurrent libx264 encoding). Tolerate 2.0s of
 # encode jitter while still aborting promptly on genuine camera disconnects.

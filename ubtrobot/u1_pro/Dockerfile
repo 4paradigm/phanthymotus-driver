@@ -33,7 +33,7 @@ RUN pip3 install --no-cache-dir -i "${PYPI_MIRROR}" -r /tmp/u1-requirements.txt 
 COPY common/requirements.media.lock /tmp/u1-requirements.media.lock
 RUN set -eu; \
     pip3 install --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
-        -i ${PYPI_MIRROR} -r /tmp/u1-requirements.media.lock; \
+        -i "${PYPI_MIRROR}" -r /tmp/u1-requirements.media.lock; \
     rm /tmp/u1-requirements.media.lock; \
     python3 -c "import imageio_ffmpeg, subprocess; subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=size=16x16', '-frames:v', '1', '-c:v', 'libx264', '-f', 'null', '-'], check=True)"
 

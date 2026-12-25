@@ -15,6 +15,13 @@ from unittest.mock import MagicMock, Mock, patch
 
 from PIL import Image
 
+_HERE = Path(__file__).resolve()
+for _idx in (1, 3):
+    if _idx < len(_HERE.parents):
+        _candidate = str(_HERE.parents[_idx])
+        if _candidate not in sys.path:
+            sys.path.append(_candidate)
+
 import device
 import vision_capture as vision
 from common.vendor_runtime import DriverBundle, marked_strings
