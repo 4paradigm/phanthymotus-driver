@@ -1,22 +1,11 @@
-"""Put the face-file helper on the motion board from the driver, so that no one has to install it by hand.
+"""The motion board of Cruzr Y1, as the face card needs it.
 
-The helper is a small service that copies expression files to and from the
-head screen. It has to run on the motion board, where the screen's USB is. The
-face card sees to it itself each time the driver comes up.
-
-What is done, each step only when the step before found it not done:
-
-1. look at the board: is the helper's program there, and is it this driver's;
-   is a helper started by the driver running; is its port in use;
-2. when the program there is not this driver's, end the helpers started from
-   it and write the program there;
-3. when no helper of the driver's runs and the port is free, start one and
-   wait until it listens;
-4. bring the helper's token back.
-
-A helper that was put on the board by other means, and listens on the port,
-is used as it is: the helper keeps one token and one record of what it
-installed per account, so it makes no difference which helper runs.
+The head screen hangs off the motion board's USB, so a file reaches the
+screen only from there. For an upload or a delete the driver logs in on the
+board and runs one step of the agent (face_board/agent.py), which does what is
+to be done over adb and is gone when it is done. Nothing is installed on the
+board and nothing of the driver stays there, apart from the agent's record of
+the files it installed, in the maintenance account's own folder.
 
 The driver logs in with a private key. It comes from one of two places: the
 face card's settings, where a user enters it once and the driver keeps it in
@@ -27,22 +16,18 @@ after an earlier connection, else from the board itself at the first
 connection: the first connection trusts the board, and every later one checks
 that it is still that board.
 """
-import hashlib
 import json
 import os
 import re
-import shutil
+import shlex
 import stat
 import subprocess
 import tempfile
-import urllib.parse
 
 ACCOUNT = '3rbadm'
-PORT = 18760
-# The board the driver logs in on is the board the helper is asked for: both
-# are named by the helper's address, so that they cannot point at two boards.
-BOARD = urllib.parse.urlsplit(
-    os.environ.get('CRUZR_Y1_FACE_HELPER_URL', 'http://192.168.1.112:%d' % PORT)).hostname or '192.168.1.112'
+# The board to log in on: its address on the robot's own network.
+BOARD = (os.environ.get('CRUZR_Y1_FACE_BOARD') or '192.168.1.112').strip()
+ADDRESS = re.compile(r'[A-Za-z0-9.-]+')
 # What the deployment may mount for the driver: its key for the board (ssh_key)
 # and the board's identity record (known_hosts), put on the host once per robot.
 MOUNTED = '/run/cruzr-driver'
@@ -53,13 +38,12 @@ KNOWN_HOSTS = os.path.join(MOUNTED, 'known_hosts')
 # and the board's identity record (known_hosts) once the board has been seen.
 # Its own folder, so that it is never the file the deployment mounts: the
 # deployment's default puts that one in the robot's data too.
-STORED = os.environ.get('CRUZR_Y1_FACE_HELPER_LOGIN_DIR', '/opt/phanthy-motus/data/cruzr_y1/face-helper-login')
+STORED = os.environ.get('CRUZR_Y1_FACE_BOARD_LOGIN_DIR', '/opt/phanthy-motus/data/cruzr_y1/face-board-login')
 STORED_KEY = os.path.join(STORED, 'ssh_key')
 STORED_KNOWN_HOSTS = os.path.join(STORED, 'known_hosts')
-# A step on the board takes under a second, except the start, which may wait
-# five seconds for the helper to listen.
+# A step on the board takes a few seconds at most. This is well below the
+# 60 s an actuator tool call may last.
 STEP_TIMEOUT_S = 30
-TOKEN = re.compile(r'[0-9a-f]{64}\Z')
 # A private key as it is written in a file, or as it is left after pasting
 # without its line breaks.
 PRIVATE_KEY = re.compile(r'-----BEGIN ([A-Z ]*PRIVATE KEY)-----(.*?)-----END \1-----', re.S)
@@ -71,11 +55,23 @@ SSH_COMPLAINTS = ((b'permission denied', 'driver_key_not_authorized'),
                   (b'connection refused', 'board_unreachable'),
                   (b'no route to host', 'board_unreachable'),
                   (b'network is unreachable', 'board_unreachable'))
+# The agent, as it ships with the driver. It goes along with every step and is
+# never kept on the board.
+AGENT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'face_board', 'agent.py')
 
 
-class HelperSetupError(Exception):
-    """The helper could not be put on the board. The reason is a short code in
-    English naming what failed; it never holds a key or a token."""
+class BoardError(Exception):
+    """The board could not be asked. The reason is a short code in English naming
+    what failed; it never holds a key."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class AgentError(Exception):
+    """The step ran on the board and could not be done. The reason is the agent's
+    own code for what failed."""
 
     def __init__(self, reason):
         super().__init__(reason)
@@ -102,7 +98,7 @@ def _keep(path, content, mode):
         os.chmod(temporary, mode)
         os.replace(temporary, path)
     except OSError:
-        raise HelperSetupError('driver_store_unwritable') from None
+        raise BoardError('driver_store_unwritable') from None
     finally:
         if temporary is not None and os.path.exists(temporary):
             try:
@@ -124,7 +120,7 @@ def store_key(text):
     found = PRIVATE_KEY.search(text) if isinstance(text, str) else None
     letters = re.sub(r'\s+', '', found.group(2)) if found else ''
     if not letters or not re.fullmatch(r'[A-Za-z0-9+/=]+', letters):
-        raise HelperSetupError('board_key_not_a_private_key')
+        raise BoardError('board_key_not_a_private_key')
     kind = found.group(1)
     key = ('-----BEGIN %s-----\n%s\n-----END %s-----\n'
            % (kind, '\n'.join(letters[i:i + 64] for i in range(0, len(letters), 64)), kind)).encode()
@@ -138,11 +134,11 @@ def store_key(text):
             checked = subprocess.run(['ssh-keygen', '-y', '-P', '', '-f', probe], stdin=subprocess.DEVNULL,
                                      capture_output=True, timeout=20)
         except (subprocess.TimeoutExpired, OSError):
-            raise HelperSetupError('ssh_unavailable') from None
+            raise BoardError('ssh_unavailable') from None
     finally:
         os.remove(probe)
     if checked.returncode != 0:
-        raise HelperSetupError('board_key_unusable')
+        raise BoardError('board_key_unusable')
     try:
         with open(STORED_KEY, 'rb') as handle:
             if handle.read() == key:
@@ -162,10 +158,10 @@ def _identity_record():
         asked = subprocess.run(['ssh-keyscan', '-T', '5', '-t', 'ed25519,ecdsa,rsa', BOARD],
                                capture_output=True, timeout=30)
     except (subprocess.TimeoutExpired, OSError):
-        raise HelperSetupError('board_unreachable') from None
+        raise BoardError('board_unreachable') from None
     said = [line for line in asked.stdout.splitlines() if line.strip() and not line.startswith(b'#')]
     if not said:
-        raise HelperSetupError('board_unreachable')
+        raise BoardError('board_unreachable')
     return _keep(STORED_KNOWN_HOSTS, b'\n'.join(said) + b'\n', 0o644)
 
 
@@ -175,20 +171,20 @@ def resolve():
     The key entered in the face card's settings comes first; without one, the
     key the deployment mounts.
     """
-    if not re.fullmatch(r'[A-Za-z0-9.-]+', BOARD):
-        # Not an address a login can be sent to, as the helper's address names it.
-        raise HelperSetupError('board_address_invalid')
+    if not ADDRESS.fullmatch(BOARD):
+        # Not an address a login can be sent to.
+        raise BoardError('board_address_invalid')
     for path, source in ((STORED_KEY, 'card_settings'), (KEY_FILE, 'deployment')):
         if os.path.isfile(path):
             if stat.S_IMODE(os.stat(path).st_mode) & 0o077:
                 # ssh will not use a key that others can read.
-                raise HelperSetupError('driver_key_not_private')
+                raise BoardError('driver_key_not_private')
             return path, _identity_record(), source
     # The reason ends here; the card's README says where a key is entered.
-    raise HelperSetupError('driver_key_missing')
+    raise BoardError('driver_key_missing')
 
 
-def _ssh(command, key, identity, stdin=None):
+def _ssh(command, key, identity, stdin=b''):
     """Run one command on the board as the maintenance account, with the driver's key. Returns what it printed."""
     try:
         done = subprocess.run(['ssh', '-T', '-i', key, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
@@ -197,15 +193,15 @@ def _ssh(command, key, identity, stdin=None):
                                ACCOUNT + '@' + BOARD, command],
                               input=stdin, capture_output=True, timeout=STEP_TIMEOUT_S)
     except subprocess.TimeoutExpired:
-        raise HelperSetupError('board_did_not_answer') from None
+        raise BoardError('board_did_not_answer') from None
     except OSError as exc:
-        raise HelperSetupError('ssh_failed:' + type(exc).__name__) from None
+        raise BoardError('ssh_failed:' + type(exc).__name__) from None
     if done.returncode != 0:
         said = done.stderr.lower()
         for words, reason in SSH_COMPLAINTS:
             if words in said:
-                raise HelperSetupError(reason) from None
-        raise HelperSetupError('ssh_failed:%d' % done.returncode) from None
+                raise BoardError(reason) from None
+        raise BoardError('ssh_failed:%d' % done.returncode) from None
     return done.stdout
 
 
@@ -214,58 +210,29 @@ def _read(path):
         with open(path, 'rb') as handle:
             return handle.read()
     except OSError:
-        raise HelperSetupError('driver_file_unreadable:' + path) from None
+        raise BoardError('driver_file_unreadable:' + path) from None
 
 
-def _board(step, agent_path, key, identity):
-    """Run one step of the agent (face_file_agent.py) on the board; return what it found."""
-    try:
-        # The board's own address goes along: the helper listens on it, and the
-        # port is looked at there.
-        command = 'python3 - %s %d %s' % (step, PORT, BOARD)
-        found = json.loads(_ssh(command, key, identity, _read(agent_path)))
-    except ValueError:
-        raise HelperSetupError('board_answer_invalid') from None
-    if (not isinstance(found, dict) or not isinstance(found.get('digest'), str)
-            or not isinstance(found.get('port'), str) or not isinstance(found.get('token'), str)
-            or not (found.get('pid') == '' or type(found.get('pid')) is int)):
-        raise HelperSetupError('board_answer_invalid')
-    return found
+def run(step, *arguments, data=None):
+    """Run one step of the agent on the board; return what it answered.
 
-
-def ensure_helper(program_path):
-    """Have the helper listening on the board, and bring its token back.
-
-    program_path is the helper's program as it ships with the driver, next to
-    the agent. Returns the token as text. Raises HelperSetupError, with a
-    reason naming the step that failed.
+    The agent's program goes with the step itself, so that nothing has to be
+    on the board beforehand; a file to upload follows on the login's input.
+    Raises BoardError when the board could not be asked or did not answer as
+    the agent does, and AgentError when the step was run and could not be
+    done. The reason names what failed.
     """
     key, identity, _ = resolve()
-    program = _read(program_path)
-    agent_path = os.path.join(os.path.dirname(program_path), 'face_file_agent.py')
-    found = _board('check', agent_path, key, identity)
-    started = False
-    if found['digest'] != hashlib.sha256(program).hexdigest():
-        if found['pid']:
-            # It runs the old program. It is ended first: were the driver to
-            # stop in between, the next start finds the old program on the
-            # board and begins again, instead of leaving the old one running.
-            found = _board('stop', agent_path, key, identity)
-        _ssh('mkdir -p -m 700 driver-face-helper && cat > driver-face-helper/face_file_helper.py', key, identity, program)
-        found = _board('start', agent_path, key, identity)
-        started = True
-        if found['digest'] != hashlib.sha256(program).hexdigest():
-            raise HelperSetupError('helper_program_not_written')
-    elif not found['pid'] and found['port'] == 'free':
-        found = _board('start', agent_path, key, identity)
-        started = True
-    if started and found['port'] != 'in_use':
-        # A token left by an earlier helper says nothing about this one.
-        raise HelperSetupError('helper_did_not_start')
-    if TOKEN.fullmatch(found['token']):
-        return found['token']
-    if found['port'] == 'in_use' and not found['pid']:
-        # Something else listens on the port, and no helper of this account
-        # has ever made a token: that is not a helper.
-        raise HelperSetupError('helper_port_in_use')
-    raise HelperSetupError('helper_token_missing')
+    command = ' '.join(['python3 -c', shlex.quote(_read(AGENT).decode('utf-8')), shlex.quote(step),
+                        *(shlex.quote(argument) for argument in arguments)])
+    try:
+        said = json.loads(_ssh(command, key, identity, b'' if data is None else data))
+    except ValueError:
+        raise BoardError('board_answer_invalid') from None
+    if not isinstance(said, dict) or type(said.get('ok')) is not bool:
+        raise BoardError('board_answer_invalid')
+    if said['ok']:
+        return said
+    if not isinstance(said.get('error'), str) or not said['error']:
+        raise BoardError('board_answer_invalid')
+    raise AgentError(said['error'])

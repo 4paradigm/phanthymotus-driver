@@ -6,7 +6,7 @@ RUN . /opt/ros/humble/setup.sh && colcon build --merge-install --install-base /o
 
 FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR=https://pypi.org/simple/
-# ssh, ssh-keygen and ssh-keyscan, for the face card to put its file helper on the motion board;
+# ssh, ssh-keygen and ssh-keyscan, for the face card to reach the motion board;
 # installed only when the base image does not have them yet.
 RUN set -eu; \
     if [ "$(dpkg-query -W -f='${Status}' openssh-client 2>/dev/null || true)" != "install ok installed" ]; then \
@@ -16,7 +16,7 @@ COPY --from=audio-builder /opt/cruzr-y1-audio/ /opt/cruzr-y1-audio/
 
 WORKDIR /work
 COPY common/ /work/common/
-COPY main.py joint_contract.py base_servo.py controlled_spatial.py spatial_map.py spatial_backend.py camera.py rpc.py device.py cards.py lift.py face.py face_helper_setup.py chest_panel.py interaction.py canvas_lifecycle.py firmware_rpc.py factory_ros.py native_backend.py native_skills.py telemetry.py external_ros.py reader_process.py smoke_external.py config.yaml driver.yaml requirements.txt /work/
+COPY main.py joint_contract.py base_servo.py controlled_spatial.py spatial_map.py spatial_backend.py camera.py rpc.py device.py cards.py lift.py face.py face_board.py chest_panel.py interaction.py canvas_lifecycle.py firmware_rpc.py factory_ros.py native_backend.py native_skills.py telemetry.py external_ros.py reader_process.py smoke_external.py config.yaml driver.yaml requirements.txt /work/
 
 RUN python3 -m pip install --no-cache-dir --index-url "${PYPI_MIRROR}" --timeout 120 --retries 5 -r /work/requirements.txt
 
@@ -28,8 +28,8 @@ ENV PYTHONUNBUFFERED=1
 ENV RCUTILS_COLORIZED_OUTPUT=0
 
 COPY dds-local.xml /opt/phanthy-motus/dds-local.xml
-# The face card's file helper and the agent that puts it on the motion board.
-COPY face_helper/*.py /work/face_helper/
+# The step the face card runs on the motion board for an upload or a delete; it is sent with each login.
+COPY face_board/*.py /work/face_board/
 COPY deploy/ /deploy/
 COPY protocol/ /work/protocol/
 COPY resource/cruzr_y1.urdf /work/resource/cruzr_y1.urdf
