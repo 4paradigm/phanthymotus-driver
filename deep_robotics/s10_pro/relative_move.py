@@ -13,6 +13,8 @@ MAX_AGE = 0.25
 TIMEOUT = 50.0
 POSITION_TOLERANCE = 0.05
 ANGLE_TOLERANCE = math.radians(3)
+TEST_ANGLE_DEG = 15
+TEST_YAW_RATE = .20
 ZERO = (0., 0., 0.)
 
 
@@ -21,6 +23,7 @@ def definition():
         'move': (['x_m', 'y_m', 'confirm'], '按启动机身系平移 0.1–3 米，需连续 LIO 位姿。'),
         'rotate': (['angle_deg', 'confirm'], '按机身 IMU 原地旋转，绝对角度 5–360 度。'),
         'status': ([], '查询当前动作进度或上次结果。'),
+        'check_rotation': ([], '只读检查实发权限、底盘占用和旋转反馈；不切换模式或发送运动指令。'),
         'check_lio': ([], '只读检查两路 LIO 收帧、位姿有效性和使能服务可见性；不启动 LIO 或运动。'),
         'enable_lio': (['confirm'], '显式请求启动原厂 LIO，不运动；默认禁用。用 check_lio 核实是否出帧。'),
         'stop_move': ([], '停止本卡的移动或旋转。'),
@@ -176,15 +179,16 @@ def feedback(motion, translate):
 
 class RelativeController:
     """One bounded move. Angles are accumulated, not reduced to the shortest arc."""
-    def __init__(self, goal, sample, now):
+    def __init__(self, goal, sample, now, *, rotation_test_only=False):
         self.x, self.y, self.angle = goal
+        self.max_yaw_rate = TEST_YAW_RATE if rotation_test_only else .4
         self.start = self.previous = sample
         self.dx = self.dy = self.turn = 0.
         self.remaining = self.best = abs(self.angle) or math.hypot(self.x, self.y)
         self.last_progress = self.last_tick = now
         self.settling = None
         self.started = False
-        self.deadline = now + TIMEOUT
+        self.deadline = now + (5. if rotation_test_only else TIMEOUT)
         self._validate(sample, now)
         if not sample.stationary():
             raise ValueError('NOT_STATIONARY')
@@ -238,7 +242,7 @@ class RelativeController:
             tolerance = ANGLE_TOLERANCE
             if error*self.angle < 0 and self.remaining > tolerance:
                 raise ValueError('OVERSHOOT')
-            command = (0., 0., max(-.4, min(.4, 1.4*error)))
+            command = (0., 0., max(-self.max_yaw_rate, min(self.max_yaw_rate, 1.4*error)))
         else:
             x, y, yaw = sample.position
             x0, y0, yaw0 = self.start.position

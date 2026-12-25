@@ -178,7 +178,15 @@ before taking the base, and the servo refuses to start while a navigation task o
 
 **Experimental, offline-tested only.** `loco_relative_move.allow_live` is false
 in `config.yaml`. By default movement requests return `LIVE_DISABLED`; this is
-not a simulated success. The card never stands up, changes gait or mode,
+not a simulated success. Even with live motion enabled, `rotation_test_only`
+restricts this card to 5–15° per `rotate` request in either direction, caps the
+command at 0.20 rad/s, uses a 5 s deadline and blocks `move`. Only an explicit
+configuration boolean `false` removes this restriction. Both modes also require
+`S10_MOTION_ENABLED=1`. For a supervised rotation trial, use a robot-local copy
+of the image config via `CONFIG_PATH` with `allow_live: true`, `rotation_test_only:
+true` and `lio_enable_command: null`. Remove the override after the trial.
+Check both flags via `status`; the limits do not apply to other chassis cards.
+The card never stands up, changes gait or mode,
 automatically starts LIO, plans a path or avoids obstacles. It shares `loco`'s 10 Hz
 velocity worker, not a second TCP connection. No canvas input wires are needed.
 
@@ -187,6 +195,7 @@ velocity worker, not a second TCP connection. No canvas input wires are needed.
 | `move` | `x_m` forward, `y_m` left, missing component zero. Initial body frame, Euclidean distance 0.1–3 m. S10 translates laterally rather than turning to face the target. |
 | `rotate` | `angle_deg` positive left, negative right, magnitude 5–360°. Successive body IMU yaw differences are unwrapped, including full turns. |
 | `status` | Current or last action, ID, feedback source, estimated displacement and remaining Euclidean error or measured angle and signed angular error. `stop_pending` means the final zero could not be sent. |
+| `check_rotation` | Read-only snapshot of permissions, base ownership, worker and first feedback blocker. `ready` is not an authorization or a substitute for field safety checks. The actual request rechecks all gates. |
 | `check_lio` | Read-only, including with live motion disabled. Reports `/LIO_ENABLE` discovery (not activation), selected publisher and last raw receipt age for each LIO topic. `no_frames` means no callback since discovery. `lio_ready` requires a continuous, fresh control pose, not just DDS discovery. It does not indicate chassis readiness. |
 | `enable_lio` | Commissioning only. Explicit `confirm=true` requests `/LIO_ENABLE` once per driver instance. Requires a verified `lio_enable_command` in deployment configuration (default `null`, independent of `allow_live`). Never accepts a command from the caller. |
 | `stop_move` | Cancel only this card, or retry its failed zero. Both interrupt hooks call it. `loco.stop_move` also interrupts this worker. |

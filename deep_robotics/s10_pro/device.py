@@ -1667,6 +1667,7 @@ class S10RelativeMovePlugin:
     def __init__(self, motion, servo, config):
         self.motion, self.servo = motion, servo
         self.allow_live = config.get('allow_live') is True
+        self.rotation_test_only = config.get('rotation_test_only') is not False
         self.lio_enable = relative_move.LioEnable(config.get('lio_enable_command'))
 
     def get_tool(self):
@@ -1678,10 +1679,38 @@ class S10RelativeMovePlugin:
     def stop(self):
         self.dispatch('stop_move', {})
 
+    def _new_controller(self, goal):
+        sample = relative_move.feedback(self.motion, not goal[2])
+        return relative_move.RelativeController(goal, sample, time.monotonic(),
+                                                rotation_test_only=self.rotation_test_only)
+
+    def _check_rotation(self):
+        # Check the same admission path without allocating an action or sending a command.
+        blockers = []
+        if not self.allow_live:
+            blockers.append('LIVE_DISABLED')
+        if os.getenv('S10_MOTION_ENABLED') != '1':
+            blockers.append('MOTION_DISABLED')
+        with self.servo.chassis_lifecycle:
+            if self.servo.base_in_use():
+                blockers.append('BASE_BUSY')
+            if self.motion._shutdown or not self.motion._thread.is_alive():
+                blockers.append('WORKER_UNAVAILABLE')
+            try:
+                self._new_controller((0., 0., math.radians(5)))
+            except (ValueError, RuntimeError) as exc:
+                blockers.append(str(exc))
+        return {'ready': not blockers, 'blockers': blockers, 'allow_live': self.allow_live,
+                'rotation_test_only': self.rotation_test_only,
+                'max_angle_deg': relative_move.TEST_ANGLE_DEG if self.rotation_test_only else 360,
+                'max_yaw_rate_rad_s': relative_move.TEST_YAW_RATE if self.rotation_test_only else .4}
+
     def dispatch(self, action, args):
         motion = self.motion
         if action == 'start':
-            return {'state': 'ready', 'allow_live': self.allow_live}
+            return {'state': 'ready', 'allow_live': self.allow_live, 'rotation_test_only': self.rotation_test_only}
+        if action == 'check_rotation':
+            return self._check_rotation()
         if action == 'check_lio':
             nodes = motion.nodes
             if nodes is None:
@@ -1710,7 +1739,8 @@ class S10RelativeMovePlugin:
                     result = {**current['relative'].result(), 'state': 'running', 'action_id': current['action_id']}
                 else:
                     result = motion.relative_result or {'state': 'idle'}
-                return {**result, 'allow_live': self.allow_live, 'stop_pending': motion.relative_stop_pending}
+                return {**result, 'allow_live': self.allow_live, 'rotation_test_only': self.rotation_test_only,
+                        'stop_pending': motion.relative_stop_pending}
         if action in {'stop_move', 'stop'}:
             with self.servo.chassis_lifecycle, motion._condition:
                 if motion.relative_busy():
@@ -1727,6 +1757,11 @@ class S10RelativeMovePlugin:
             return {'ok': False, 'code': 'INVALID_ARGUMENT', 'error': str(exc)}
         if not self.allow_live:
             return {'ok': False, 'code': 'LIVE_DISABLED', 'error': 'loco_relative_move.allow_live is false'}
+        if os.getenv('S10_MOTION_ENABLED') != '1':
+            return {'ok': False, 'code': 'MOTION_DISABLED', 'error': 'S10_MOTION_ENABLED must be 1'}
+        if self.rotation_test_only and (action != 'rotate' or abs(goal[2]) > math.radians(relative_move.TEST_ANGLE_DEG)):
+            return {'ok': False, 'code': 'ROTATION_TEST_ONLY',
+                    'error': 'Commissioning only permits rotate with magnitude 5–15 degrees'}
         error = _confirmation_error(action, args)
         if error:
             return error
@@ -1737,8 +1772,7 @@ class S10RelativeMovePlugin:
                 if motion._shutdown or not motion._thread.is_alive():
                     return {'ok': False, 'code': 'WORKER_UNAVAILABLE'}
                 try:
-                    sample = relative_move.feedback(motion, action == 'move')
-                    controller = relative_move.RelativeController(goal, sample, time.monotonic())
+                    controller = self._new_controller(goal)
                 except (ValueError, RuntimeError) as exc:
                     return {'ok': False, 'code': 'NOT_READY', 'error': str(exc)}
                 action_id = f's10_relative_{uuid4().hex}'

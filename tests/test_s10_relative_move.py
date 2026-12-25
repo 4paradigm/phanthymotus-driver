@@ -135,6 +135,7 @@ def refresh(nodes, yaw=0., x=0.):
 
 @pytest.fixture
 def rig(device, monkeypatch):
+    monkeypatch.setenv('S10_MOTION_ENABLED', '1')
     native = FakeNative()
     nodes = SimpleNamespace(_motion_lock=threading.Lock(), motion_state=17, gait_state=0x3002,
                             _display_pose=SimpleNamespace())
@@ -144,7 +145,7 @@ def rig(device, monkeypatch):
     nav = device.S10NavigationPlugin(native)
     nav.attach_servo(servo)
     servo.attach_navigation(nav)
-    card = device.S10RelativeMovePlugin(motion, servo, {'allow_live': True})
+    card = device.S10RelativeMovePlugin(motion, servo, {'allow_live': True, 'rotation_test_only': False})
     events, done = [], threading.Event()
     def finished(*args):
         events.append(args)
@@ -168,6 +169,49 @@ def test_registration_and_default_locked(device, rm):
     assert bundle.dispatch(rm.NAME, {'action': 'enable_lio', 'confirm': True})['code'] == 'LIO_ENABLE_NOT_CONFIGURED'
     assert rm.NAME in {item['name'] for item in yaml.safe_load((DRIVER/'driver.yaml').read_text())['cards']}
     assert 'relative_move.py' in (DRIVER/'Dockerfile').read_text()
+
+
+@pytest.mark.parametrize('setting', [{}, {'rotation_test_only': True}, {'rotation_test_only': 'false'},
+                                    {'rotation_test_only': 0}])
+def test_first_turn_scope_cannot_enable_translation(rig, device, setting):
+    card = device.S10RelativeMovePlugin(rig.motion, rig.servo, {'allow_live': True, **setting})
+    assert card.dispatch('status', {})['rotation_test_only'] is True
+    assert card.dispatch('move', {'confirm': True, 'x_m': .1})['code'] == 'ROTATION_TEST_ONLY'
+    for angle in (-360, -15.01, 15.01, 360):
+        assert card.dispatch('rotate', {'confirm': True, 'angle_deg': angle})['code'] == 'ROTATION_TEST_ONLY'
+    assert card.dispatch('rotate', {'angle_deg': 15})['code'] == 'INVALID_ARGUMENT'
+    assert not rig.native.writes
+    for angle in (-15, 5, 15):
+        refresh(rig.nodes)
+        assert card.dispatch('rotate', {'angle_deg': angle, 'confirm': True})['state'] == 'accepted'
+        card.dispatch('stop_move', {})
+
+
+def test_readonly_rotation_preflight_and_deployment_gate(rig, device, monkeypatch):
+    card = device.S10RelativeMovePlugin(rig.motion, rig.servo, {'allow_live': True})
+    assert card.dispatch('check_rotation', {})['ready']
+    monkeypatch.delenv('S10_MOTION_ENABLED')
+    rig.nodes.motion_received_at -= 1
+    assert card.dispatch('check_rotation', {})['blockers'] == ['MOTION_DISABLED', 'NOT_STANDING']
+    assert card.dispatch('rotate', {'angle_deg': 10, 'confirm': True})['code'] == 'MOTION_DISABLED'
+    monkeypatch.setenv('S10_MOTION_ENABLED', '1')
+    refresh(rig.nodes)
+    rig.nodes.gait_state = 4097
+    assert card.dispatch('check_rotation', {})['blockers'] == ['INVALID_GAIT']
+    assert not rig.native.writes and not rig.motion.is_moving()
+
+
+@pytest.mark.parametrize('angle', [-15, 15])
+def test_rotation_trial_reaches_motor_transport_with_bounded_yaw(rig, device, angle):
+    card = device.S10RelativeMovePlugin(rig.motion, rig.servo, {'allow_live': True})
+    assert card.dispatch('rotate', {'angle_deg': angle, 'confirm': True})['state'] == 'accepted'
+    time.sleep(.02)
+    refresh(rig.nodes)
+    assert rig.native.written.wait(1)
+    sent = rig.native.writes[0]
+    assert sent['Yaw'] == math.copysign(.2, angle) and sent['X'] == sent['Y'] == 0
+    card.dispatch('stop_move', {})
+    assert not any(rig.native.writes[-1].values())
 
 
 def test_explicit_confirmation_and_standing_required(rig):
@@ -233,7 +277,7 @@ def test_closed_loop_worker_reports_once_after_settling(rig):
     assert name == 'loco_relative_move' and aid == receipt['action_id']
     assert status == 'completed' and result['error_m'] == pytest.approx(.03)
     assert result == {k: v for k, v in rig.card.dispatch('status', {}).items()
-                      if k not in ('allow_live', 'stop_pending')}
+                      if k not in ('allow_live', 'rotation_test_only', 'stop_pending')}
     assert not any(rig.native.writes[-1].values())
 
 
