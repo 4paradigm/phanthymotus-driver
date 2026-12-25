@@ -19,8 +19,9 @@ teach:
   max_recording_s: 300
   drag_start_timeout_s: 5
   drag_exit_timeout_s: 10
-  # Longest joint feedback gap that may be interpolated (joints are polled over TCP every 25 ms).
-  max_gap_ms: 150
+  # Longest joint feedback gap that may be interpolated. Joints are polled over TCP every 25 ms;
+  # reads on an RM75-6FB (V1.7.5) take about 8 ms but occasionally stall (215-294 ms observed).
+  max_gap_ms: 400
   # 30 Hz low-follow CANFD passthrough aligned with servo.py. Playback slows down locally
   # wherever the requested speed would exceed the joint speed/acceleration limits below.
   stream_hz: 30

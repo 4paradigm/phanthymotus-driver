@@ -510,7 +510,7 @@ class TrajectoryRecorder:
         limits=None,
         poll_interval_s: float = 0.025,
         health_interval_s: float = 0.5,
-        max_gap_ms: float = 150.0,
+        max_gap_ms: float = 400.0,
         max_duration_s: float = 300.0,
         clock=time.monotonic,
     ):

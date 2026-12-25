@@ -28,6 +28,7 @@ from rm75_teach_simulator import SimulatedRM75Robot  # noqa: E402
 from teaching import ServoPlayback, TeachPlugin, _post_acp_completion  # noqa: E402
 from trajectory import (  # noqa: E402
     SAMPLE_MS,
+    TrajectoryRecorder,
     TrajectoryStore,
     analyze_recording,
     check_joints,
@@ -724,6 +725,22 @@ class RM75TeachPluginIntegrationTests(unittest.TestCase):
             st, res = self._wait_action(p_bad["action_id"], timeout=5.0)
             self.assertEqual("error", st)
             self.assertIn("0.75 deg from final target (tolerance 0.5 deg)", res["reason"])
+
+    def test_recorder_bridges_observed_feedback_stalls_but_rejects_longer_gaps(self):
+        def recorder(name):
+            store = self.teach.store
+            return TrajectoryRecorder(store, store.create(name, "test"), lambda: None, lambda: None,
+                                      max_gap_ms=self.teach.max_gap_ms)
+
+        bridged = recorder("stall_294")
+        bridged._consume_sample(0.0, [0.0] * 7)
+        bridged._consume_sample(0.294, [2.94] + [0.0] * 6)
+        self.assertEqual([0, 50, 100, 150, 200, 250], [p["time_ms"] for p in bridged._points])
+        self.assertAlmostEqual(2.5, bridged._points[-1]["joints_deg"][0])
+        rejected = recorder("stall_401")
+        rejected._consume_sample(0.0, [0.0] * 7)
+        with self.assertRaisesRegex(RuntimeError, "feedback gap 401 ms"):
+            rejected._consume_sample(0.401, [0.0] * 7)
 
     def test_recorder_aborts_on_discontinuous_joint_feedback_jump(self):
         self.sim.auto_drag_motion = False

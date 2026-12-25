@@ -174,7 +174,7 @@ relying on Gen-4-only controller trajectory file APIs:
   and intersects them with `JOINT_LIMITS_DEG`. Any read error or conflicting
   limit aborts immediately without falling back to default limits.
 - **Velocity, acceleration, and discontinuity guards**: recordings are checked
-  for feedback gaps (`teach.max_gap_ms`, default `150`), raw sample jumps and
+  for feedback gaps (`teach.max_gap_ms`, default `400`), raw sample jumps and
   per-joint velocity. Peak acceleration is stored as metadata. Before any
   approach, playback takes the tightest of the rated, drive and controller joint
   limits, scaled by `teach.max_playback_speed_percent` and
