@@ -14,7 +14,7 @@ teleop_control:
   # -> 2,770 frames, peak 4.12 deg with 2 lead_wait recoveries. Verify per site and payload.
   # max_tracking_error_deg must be in [max(0.5, max_lead_deg), 6.0] deg; higher settings are rejected.
   # Check low-speed startup lag per site/load: each lagging joint must advance 0.15 deg within 0.45 s.
-  # Operator viewpoint axis signs (default false = standing behind the base); also toggleable on card start/arm.
+  # Operator viewpoint axis signs (default false = standing behind the base); also toggleable per session on card arm.
   # invert_x: false
   # invert_y: false
   # Opt-in hardware gripper buttons (Circle=open, Square=close, Cross=toggle; requires enabled gripper).

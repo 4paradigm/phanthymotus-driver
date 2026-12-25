@@ -6,11 +6,11 @@
 in the site configuration to register the card. Connect one same-host
 #937 `data/teleop-gamepad` source to **Teleop Control** (merge order: #937
 provides the `sony/dualsense` producer and public `common/teleop_contract.py`
-gamepad validator; until #937 lands, the temporary envelope fallback uses only
-public `common.teleop_contract` APIs).
+gamepad validator; `topic_in: data/teleop-gamepad` has no producer on `main`
+alone, so the card is not canvas-wireable until #937 lands, and the temporary
+fallback pins `MAX_AGE = 150 ms` and should be deleted when rebasing onto #937).
 `start` binds the topic for **input monitoring only** without opening CAN,
-running virtual simulation, or sending motion commands (and accepts optional
-`invert_x` / `invert_y` booleans for front-facing operators). Release L1/R1
+running virtual simulation, or sending motion commands. Release L1/R1
 once, then hold L1 or R1 to verify live `input_state` and requested
 `twist` (once armed, drives Cartesian end-effector motion via pure-NumPy damped
 least-squares CLIK over `resource/upstream/piper_description.urdf`,
@@ -95,7 +95,7 @@ estimate, not a measured hardware limit: while joint error persists at or above
 `min(0.7 × max_lead_deg, 1°)`, require 0.15° of progress toward the target
 within 0.45 s. Validate startup lag and low-speed response per site and load.
 `arm` also accepts optional per-session `enable_gripper`, `invert_x`, and
-`invert_y` booleans (defaulting to the YAML config / `start` viewpoint;
+`invert_y` booleans (defaulting to the YAML config;
 reverted on `disarm`/`stop`), and optional `workspace.base_top_m` caps the base
 guard cylinder height.
 Each axis must make progress toward its own outstanding target. Another

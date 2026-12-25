@@ -8,7 +8,6 @@ checks, and measured hold.
 from collections import deque
 import json
 import math
-import os
 import threading
 import time
 from time import monotonic_ns
@@ -28,7 +27,7 @@ from common.vendor_runtime import action_schema, tool
 NAME = 'teleop_control'
 AXES = ('lx', 'ly', 'rx', 'ry', 'dpad_x')
 BUTTONS = ('cross', 'circle', 'triangle', 'square', 'l1', 'r1', 'ps')
-MAX_AGE = getattr(contract, 'MAX_GAMEPAD_AGE_NS', 150_000_000)
+MAX_AGE = 150_000_000  # 150 ms watchdog; bind to contract.MAX_GAMEPAD_AGE_NS when deleting the #937 fallback
 
 # Speed and slew defaults aligned with PR #937 desktop fine-positioning rates
 # (150 ms watchdog = 7.5 missed frames at 50 Hz DualSense publish rate; real-PiPER
@@ -305,8 +304,6 @@ class TeleopControl:
         unknown_cfg = sorted(set(cfg) - ALLOWED_TELEOP_KEYS)
         if unknown_cfg:
             raise ValueError(f'Unknown teleop_control setting(s): {unknown_cfg}')
-        if 'PIPER_TELEOP_SIDE' in os.environ:
-            raise ValueError('Remove PIPER_TELEOP_SIDE; use one driver with teleop_control.mode: dual.')
         self.deadman_side = peer.side if peer is not None else 'any'
         self.can_interface = config.get('can_interface', 'can0')
         self.tip_offset_z_m = _cfg_num(cfg, 'tip_offset_z_m', TIP_OFFSET_Z_M, 0.0, 0.30)
@@ -328,7 +325,7 @@ class TeleopControl:
         )
         self._default_hw_gripper = _cfg_bool(cfg, 'hardware_gripper_enabled', False)
         self.gripper_torque_nm = _cfg_num(cfg, 'gripper_torque_nm', DEFAULT_GRIPPER_TORQUE_NM, 0.05, 1.0)
-        # Three-level viewpoint inheritance: YAML default -> start() viewpoint -> per-session arm() override.
+        # Per-session viewpoint overrides default to YAML config and revert on disarm.
         self._default_invert_x = _cfg_bool(cfg, 'invert_x', False)
         self._default_invert_y = _cfg_bool(cfg, 'invert_y', False)
         ws = cfg.get('workspace', {})
@@ -363,7 +360,7 @@ class TeleopControl:
         self._events = deque(maxlen=RECENT_EVENTS_MAXLEN)
         self._trace = deque(maxlen=40)
         self._reset()
-        if runtime is not None and hasattr(runtime, 'register_cancel_hook'):
+        if runtime is not None:
             runtime.register_cancel_hook(NAME, self._cancel_own_runtime_locked)
 
     def _record_event(self, kind, detail=None):
@@ -401,21 +398,9 @@ class TeleopControl:
         self.prev_buttons = dict.fromkeys(BUTTONS, False)
         self._clear_feedback()
         self.hardware_gripper_enabled = self._default_hw_gripper
-        self._start_invert_x = self._default_invert_x
-        self._start_invert_y = self._default_invert_y
         self.invert_x = self._default_invert_x
         self.invert_y = self._default_invert_y
         self._last_input_print = {}
-
-    def apply_viewpoint(self, invert_x, invert_y):
-        with self.lock:
-            changed = (invert_x, invert_y) != (self.invert_x, self.invert_y)
-            self._start_invert_x = invert_x
-            self._start_invert_y = invert_y
-            self.invert_x = invert_x
-            self.invert_y = invert_y
-            if changed and self.input_state == 'active':
-                self._block('release_required', error='viewpoint_changed')
 
     def get_tool(self):
         # Intentionally omits x-completion: teleop_control has no ACP completion
@@ -425,7 +410,7 @@ class TeleopControl:
         # timeout is the only outer bound; x-manual-execution is a driver-side
         # convention not yet enforced by agent-core.
         schema = action_schema({
-            'start': (['input_topic', 'invert_x', 'invert_y'],
+            'start': (['input_topic'],
                       'Bind PR #937 gamepad for input monitoring only (never opens CAN)'),
             'exit_teaching_and_hold': (['workspace_clear', 'take_control'],
                 'Exit stopped teaching and hold the measured pose. Wait for the synchronous result. '
@@ -445,9 +430,9 @@ class TeleopControl:
             'enable_gripper': {'type': 'boolean', 'enum': [False, True], 'default': self._default_hw_gripper,
                                'description': 'Enable hardware gripper commands (Circle/Square/Cross) for this session'},
             'invert_x': {'type': 'boolean', 'enum': [False, True], 'default': self._default_invert_x,
-                         'description': 'Invert base-frame X stick direction (front-facing operator)'},
+                         'description': 'Invert base-frame X stick direction (front-facing operator) for this session'},
             'invert_y': {'type': 'boolean', 'enum': [False, True], 'default': self._default_invert_y,
-                         'description': 'Invert base-frame Y stick direction (front-facing operator)'},
+                         'description': 'Invert base-frame Y stick direction (front-facing operator) for this session'},
         })
         schema.update({
             'additionalProperties': False,
@@ -658,8 +643,8 @@ class TeleopControl:
                 raise RuntimeError('No PiperRuntime is attached; hardware teleoperation is unavailable.')
             with self.lock:
                 enable_gripper = _opt_bool(args, 'enable_gripper', self._default_hw_gripper)
-                invert_x = _opt_bool(args, 'invert_x', self._start_invert_x)
-                invert_y = _opt_bool(args, 'invert_y', self._start_invert_y)
+                invert_x = _opt_bool(args, 'invert_x', self._default_invert_x)
+                invert_y = _opt_bool(args, 'invert_y', self._default_invert_y)
                 if self._hw_state == 'stop_unconfirmed':
                     raise RuntimeError('Previous hardware stop was unconfirmed; inspect the robot and call stop first.')
                 if self._hw_state == 'exiting_teaching':
@@ -760,8 +745,8 @@ class TeleopControl:
             self._hw_target_twist = (0.0,) * 6
             self._hw_pending_gripper = None
             self.hardware_gripper_enabled = self._default_hw_gripper
-            self.invert_x = self._start_invert_x
-            self.invert_y = self._start_invert_y
+            self.invert_x = self._default_invert_x
+            self.invert_y = self._default_invert_y
             # Clear cancel bit once the session finishes so subsequent dual arms do not abort on tick 1.
             self._hw_cancel.clear()
             self._hw_thread = None
@@ -1335,7 +1320,7 @@ class TeleopControl:
 
     def dispatch(self, action, args):
         allowed = {
-            'start': {'input_topic', 'invert_x', 'invert_y'},
+            'start': {'input_topic'},
             'exit_teaching_and_hold': {'workspace_clear', 'take_control'},
             'arm': {'workspace_clear', 'take_control', 'enable_gripper', 'invert_x', 'invert_y'},
             'disarm': set(),
@@ -1369,14 +1354,5 @@ class TeleopControl:
             return self.disarm()
         if action == 'start':
             with self._hw_lifecycle, self.lock:
-                invert_x = _opt_bool(args, 'invert_x', self._start_invert_x)
-                invert_y = _opt_bool(args, 'invert_y', self._start_invert_y)
-                hw_busy = self._hw_state != 'disarmed' or (self.peer is not None and self.peer.hardware_state() != 'disarmed')
-                if hw_busy and (invert_x, invert_y) != (self._start_invert_x, self._start_invert_y):
-                    raise RuntimeError('Disarm before changing viewpoint orientation.')
                 self._bind(args.get('input_topic'))
-                if not hw_busy:
-                    self.apply_viewpoint(invert_x, invert_y)
-                    if self.peer is not None:
-                        self.peer.sync_viewpoint(invert_x, invert_y)
         return self.snapshot_info()

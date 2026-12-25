@@ -43,9 +43,6 @@ class _DualPeerLink:
     def detach_shared_input(self):
         self._peer().detach_shared_input()
 
-    def sync_viewpoint(self, invert_x, invert_y):
-        self._peer().apply_viewpoint(invert_x, invert_y)
-
 
 class DualTeleopControl:
     def __init__(self, ros, config, runtime):
@@ -80,8 +77,7 @@ class DualTeleopControl:
                     raise ValueError('Dual teleop requires a primary PiperRuntime.')
                 local['data_dir'] = str(runtime.data_dir / 'teleop-right')
                 owner = PiperRuntime(local)
-                if hasattr(owner, 'bind_permission_owner'):
-                    owner.bind_permission_owner(runtime)
+                owner.bind_permission_owner(runtime)
             try:
                 arm = TeleopControl(ros, local, runtime=owner, lock=self.lock,
                                     peer=_DualPeerLink(self.arms, side))
@@ -91,9 +87,8 @@ class DualTeleopControl:
                 raise
             self.arms[side] = arm
         self.left, self.right = self.arms['left'], self.arms['right']
-        if hasattr(runtime, 'register_cancel_hook'):
-            # The left hook covers the primary CAN only. Card-wide stops must reach both runtimes.
-            runtime.register_cancel_hook(NAME, self.right.cancel_runtime_if_active)
+        # The left hook covers the primary CAN only. Card-wide stops must reach both runtimes.
+        runtime.register_cancel_hook(NAME, self.right.cancel_runtime_if_active)
 
     def get_tool(self):
         tool = self.left.get_tool()

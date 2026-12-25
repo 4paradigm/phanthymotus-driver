@@ -86,7 +86,7 @@ def input_env(monkeypatch):
 
 def test_workspace_base_top_m_configuration_and_validation():
     cfg = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
-    original = pad.TeleopControl(None, cfg, runtime=object()).dispatch('info', {})
+    original = pad.TeleopControl(None, cfg).dispatch('info', {})
     assert 'settled_for_selection' not in original
     assert original['workspace']['r_max_mm'] == 540
     assert original['workspace']['base_top_mm'] is None
@@ -98,7 +98,6 @@ def test_workspace_base_top_m_configuration_and_validation():
     capped = pad.TeleopControl(
         None,
         {**cfg, 'teleop_control': {'workspace': {'z_min_m': .02, 'base_top_m': .22}}},
-        runtime=object(),
     ).dispatch('info', {})
     assert capped['workspace']['z_min_mm'] == 20
     assert capped['workspace']['base_top_mm'] == 220
@@ -107,7 +106,6 @@ def test_workspace_base_top_m_configuration_and_validation():
         pad.TeleopControl(
             None,
             {**cfg, 'teleop_control': {'workspace': {'z_min_m': .10, 'base_top_m': .05}}},
-            runtime=object(),
         )
 
 
@@ -232,8 +230,6 @@ def test_legacy_side_cannot_silently_enable_both_buttons(monkeypatch, capsys):
     with pytest.raises(ValueError, match='deadman_side'):
         pad.TeleopControl(None, {'teleop_control': {'deadman_side': 'left'}})
     monkeypatch.setenv('PIPER_TELEOP_SIDE', 'right')
-    with pytest.raises(ValueError, match='PIPER_TELEOP_SIDE'):
-        pad.TeleopControl(None, {})
     with tempfile.TemporaryDirectory() as tmp:
         bundle = DriverBundle(build_plugins({'data_dir': tmp, 'teleop_control': {'enabled': True}}, 'agilex', None))
         try:
@@ -525,7 +521,8 @@ def test_dual_rebind_does_not_overwrite_right_session_viewpoint(monkeypatch):
         env.bundle.dispatch(pad.NAME, dict(action='arm', side='right', workspace_clear=True,
                                            take_control=True, invert_x=True))
         _wait_info(env, lambda s: s['arms']['right']['hardware_state'] == 'armed')
-        out = env.bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad'})
+        out = env.bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad',
+                                             'invert_x': False, 'invert_y': False})
         assert out['arms']['right']['invert_x'] is True
         env.bundle.dispatch(pad.NAME, {'action': 'disarm'})
         assert env.feed(False)['arms']['right']['invert_x'] is False
@@ -1793,41 +1790,45 @@ def test_hardware_stall_watchdog_aborts_frozen_arm_under_bounded_lead(monkeypatc
 
 
 def test_card_toggles_enable_gripper_and_invert_axes_without_yaml(monkeypatch):
-    # Card-level toggles allow enabling gripper and inverting viewpoint without editing YAML.
+    # Card-level toggles allow enabling gripper and inverting viewpoint per session on arm without editing YAML.
     env = _make_hw_env(monkeypatch)
     try:
         gate = _StepGate(monkeypatch, env.card)
         env.sdk.gripper_enabled = True
         env.sdk.width = 0.0
 
-        # Non-bool values are rejected strictly.
-        with pytest.raises(ValueError, match='invert_y'):
-            env.bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad', 'invert_y': 'yes'})
+        schema = env.card.get_tool()['inputSchema']
+        assert schema['x-action-params']['start']['params'] == ['input_topic']
+
+        # start ignores forwarded schema defaults/overrides for invert_x/invert_y and keeps YAML defaults.
         started = env.bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad', 'invert_y': True})
-        assert started['invert_y'] is True and started['invert_x'] is False
+        assert started['invert_y'] is False and started['invert_x'] is False
         assert started['hardware_gripper_enabled'] is False
 
-        # Input-only mode honors invert_y=True immediately (+lx -> +Y instead of -Y) without fabricating joints.
         env.feed(False)
-        out = env.feed(True, {'lx': 1.0})
-        assert out['twist'][1] > 0.0
-        assert out['joints_deg'] is None
-        env.feed(False)
-
+        # Non-bool values on arm are rejected strictly.
+        with pytest.raises(ValueError, match='invert_y'):
+            env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True,
+                                           'take_control': True, 'invert_y': 'yes'})
         with pytest.raises(ValueError, match='enable_gripper'):
             env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True,
                                            'take_control': True, 'enable_gripper': 1})
         env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True,
-                                       'take_control': True, 'enable_gripper': True})
+                                       'take_control': True, 'enable_gripper': True, 'invert_y': True})
         gate.wait_boundary()
         armed = env.card.snapshot_info()
         assert armed['hardware_state'] == 'armed'
         assert armed['hardware_gripper_enabled'] is True
         assert armed['invert_y'] is True
 
-        # Cannot flip viewpoint via start while armed.
-        with pytest.raises(RuntimeError, match='Disarm'):
-            env.bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad', 'invert_y': False})
+        # Active +lx honors invert_y=True (+Y instead of -Y) on the hardware step.
+        env.feed(True, {'lx': 1.0})
+        gate.step()
+        assert env.card.snapshot_info()['twist'][1] > 0.0
+
+        # Calling start with forwarded invert_y=False while armed does not revert viewpoint.
+        rebound = env.bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad', 'invert_y': False})
+        assert rebound['invert_y'] is True
 
         # Circle opens the real gripper because enable_gripper=True was set on arm.
         env.feed(True, buttons_override={'circle': True})
@@ -1835,13 +1836,11 @@ def test_card_toggles_enable_gripper_and_invert_axes_without_yaml(monkeypatch):
         grip_calls = [c for c in env.sdk.calls if c[0] == 'gripper']
         assert len(grip_calls) == 1 and grip_calls[0][1] == 70000
 
-        # Disarm restores per-session gripper override to YAML default (False) while keeping start's invert_y;
-        # stop resets viewpoint back to YAML defaults.
+        # Disarm restores per-session gripper and viewpoint overrides to YAML defaults (False).
         disarmed = env.bundle.dispatch(pad.NAME, {'action': 'disarm'})
         assert disarmed['hardware_gripper_enabled'] is False
-        assert disarmed['invert_y'] is True
-        env.bundle.dispatch(pad.NAME, {'action': 'stop'})
-        assert env.bundle.dispatch(pad.NAME, {'action': 'info'})['invert_y'] is False
+        assert disarmed['invert_x'] is False
+        assert disarmed['invert_y'] is False
     finally:
         env.cleanup()
 
@@ -2263,29 +2262,42 @@ def test_unknown_keys_malformed_bounds_and_dual_init_cleanup(monkeypatch):
         tmp.cleanup()
 
 
-def test_viewpoint_change_during_active_input_requires_deadman_release(monkeypatch):
-    bundle, feed, _, _, _ = _make_input_env(monkeypatch)
+def test_arm_viewpoint_requires_released_input_and_ignores_non_arm_defaults(monkeypatch):
+    env = _make_hw_env(monkeypatch)
     try:
-        feed(False)
-        active = feed(True, {'ly': 1.0})
+        gate = _StepGate(monkeypatch, env.card)
+        defaults = {'invert_x': False, 'invert_y': False}
+        assert env.bundle.dispatch(
+            pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad', **defaults}
+        )['state'] == 'ready'
+
+        env.feed(False)
+        active = env.feed(True, {'ly': 1.0})
         assert active['input_state'] == 'active' and active['twist'][0] > 0.0
 
-        changed = bundle.dispatch(pad.NAME, {
-            'action': 'start', 'input_topic': '/teleop/gamepad', 'invert_x': True,
+        with pytest.raises(RuntimeError, match='Release both deadman buttons'):
+            env.bundle.dispatch(pad.NAME, {
+                'action': 'arm', 'workspace_clear': True, 'take_control': True, 'invert_x': True,
+            })
+
+        assert env.feed(False)['input_state'] == 'ready'
+        env.bundle.dispatch(pad.NAME, {
+            'action': 'arm', 'workspace_clear': True, 'take_control': True, 'invert_x': True,
         })
-        assert changed['invert_x'] is True
-        assert changed['input_state'] == 'release_required'
-        assert changed['input_error'] == 'viewpoint_changed'
-        assert changed['twist'] == [0.0] * 6
+        gate.wait_boundary()
+        env.feed(True, {'ly': 1.0})
+        gate.step()
+        armed = env.card.snapshot_info()
+        assert armed['invert_x'] is True and armed['twist'][0] < 0.0
 
-        still_held = feed(True, {'ly': 1.0})
-        assert still_held['input_state'] == 'release_required'
+        assert env.bundle.dispatch(pad.NAME, {'action': 'info', **defaults})['invert_x'] is True
+        assert env.bundle.dispatch(
+            pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad', **defaults}
+        )['invert_x'] is True
 
-        assert feed(False)['input_state'] == 'ready'
-        resumed = feed(True, {'ly': 1.0})
-        assert resumed['input_state'] == 'active' and resumed['twist'][0] < 0.0
+        assert env.bundle.dispatch(pad.NAME, {'action': 'disarm'})['invert_x'] is False
     finally:
-        bundle.stop_all()
+        env.cleanup()
 
 
 def test_runtime_halt_block_motion_and_read_state_cancel_active_teleop(monkeypatch):
