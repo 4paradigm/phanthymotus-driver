@@ -268,10 +268,10 @@ class G1DeviceBundle:
                 raise ValueError("waist requires the loco_state publisher (enable loco)")
             from waist import WaistPlugin
 
-            def base_available():
+            def base_available(plugin=loco_plugin):
                 if smart_motion is None and hasattr(loco_client, "MotionIdle"):
                     return loco_client.MotionIdle()
-                return loco_plugin.is_base_available()
+                return plugin.is_base_available()
 
             self._waist = WaistPlugin(
                 self._low_state, loco_state.node.get_fsm, base_available,

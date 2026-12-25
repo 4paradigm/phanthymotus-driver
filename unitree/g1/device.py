@@ -1618,6 +1618,10 @@ class LocoPlugin:
     def pause_streaming(self) -> None:
         self._pause_loco_servo()
 
+    def stop_base(self) -> dict | None:
+        # 复用现有 stop_move 分支停止底盘。
+        return self.dispatch("stop_move", {})
+
     def is_base_available(self) -> dict:
         """Whether explicit loco is idle so loco_servo may safely own the base."""
         smart_motion = getattr(self, "_smart_motion", None)

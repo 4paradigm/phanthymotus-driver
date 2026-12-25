@@ -80,12 +80,12 @@
 
 | 卡片或控制者 | 腰部占用期间 | 转腰前 |
 |---|---|---|
-| `loco`、`switch_mode`、`switch_mode_expert`、`loco_relative_move`、`controlled_spatial`、`spatial` | 允许读取、停止和不驱动机器人的生命周期动作。始终允许 `emergency_stop` | 等待底盘空闲、相对移动结束、其他动作调用返回 |
+| `loco`、`switch_mode`、`switch_mode_expert`、`loco_relative_move`、`controlled_spatial`、`spatial` | 允许读取、停止和不驱动机器人的生命周期动作。两种切换卡的急停入口（`switch_mode` 的 `emergency_stop`、`switch_mode_expert` 的 `fsm_id=0/1`）始终放行 | 等待底盘空闲、相对移动结束、其他动作调用返回 |
 | `loco_servo` | 可查询、暂停或停止，禁止启动与恢复 | 其余检查通过后自动暂停速度流 |
 | `arm`、遥操、示教 | 拒绝执行手势、交还和新的遥操认领 | 先结束遥操或示教。手势完成后仍占用时先用 `arm release` |
 | `servo`、`servo_eef` | 禁止启动与恢复 | 先用 `stop` 交还，暂停仍占用双臂 |
 
-`loco.stop_move`、`loco_relative_move.stop_move` 和 `smart_motion.interrupt_motion` 也会请求腰部回正。
+`switch_mode` 的 `emergency_stop` 与 `switch_mode_expert` 显式传入 `fsm_id` 为 `0`（零力矩）或 `1`（阻尼）的急停入口在转动和保持期间都始终放行；`switch_mode_expert` 未传 `fsm_id` 或传入其他模式仍拒绝。`loco.stop_move`、`loco_relative_move.stop_move` 和 `smart_motion.interrupt_motion` 也会请求腰部回正。
 以后新增的卡只要声明会用到底盘、腰或手臂，腰部占用期间默认拒绝，只放行读取、暂停和停止。
 
 ### 故障与恢复

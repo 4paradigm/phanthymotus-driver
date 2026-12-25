@@ -246,6 +246,15 @@ class WaistPlugin:
             return args.get("mode") not in ("emergency_stop", "get_current_mode")
         if action == "emergency_stop":
             return False
+        if name == "switch_mode_expert" and action == "switch_mode_expert":
+            # 显式传 0（零力矩）或 1（阻尼）属于急停入口，缺省或其他模式仍拒绝。
+            raw = args.get("fsm_id")
+            if type(raw) not in (int, str):
+                return True
+            try:
+                return int(raw) not in (0, 1)
+            except ValueError:
+                return True
         if name in ALLOWED:
             return action not in ALLOWED[name]
         resource = (tool_def.get("inputSchema") or {}).get("x-resource")
@@ -301,8 +310,8 @@ class WaistPlugin:
         if action == "turn":
             return self.turn(args)
         if action == "stop_move":
-            # 空闲时的 stop_move 也要停底盘，和 smart_motion 的 interrupt_motion 用同一方式。
-            return self.cancel() or self.loco.dispatch("stop_move", {})
+            # 空闲时的 stop_move 也要停底盘，通过 loco 的公开接口停止。
+            return self.cancel() or self.loco.stop_base()
         if action == "stop":
             self.cancel(disable=True)
             return {"state": "idle"}
@@ -385,6 +394,7 @@ class WaistPlugin:
         return True
 
     def response_sent(self, action_id):
+        # 只保证终态在回复写出之后发送；Core 解析回复后才登记 action_id，仍有毫秒级间隔，靠顺序减小而非消除。
         if not isinstance(action_id, str) or not action_id:
             return
         with self.lock:

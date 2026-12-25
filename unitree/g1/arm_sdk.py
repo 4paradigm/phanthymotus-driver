@@ -470,6 +470,7 @@ class ArmSdkChannel:
     @property
     def subscriber_count(self):
         # SDK 的 Write(timeout) 只区分零和非零，无法排除遥操自己的监听者。
+        # 依赖 SDK 内部结构（ChannelPublisher → Channel → Writer 的 publication matched 计数），SDK 升级时要核对。
         try:
             writer = self._arm_pub._ChannelPublisher__channel._Channel__writer
             return writer._Writer__publication_matched_count

@@ -144,6 +144,7 @@ class World:
         loco = self.clients["loco"]
         loco.is_base_available = lambda: {"available": self.available}
         loco.pause_streaming = lambda: self.clients["loco_servo"].dispatch("pause", {})
+        loco.stop_base = lambda: loco.dispatch("stop_move", {})
         self.clients["loco_state"].node = NS(get_fsm=self.fsm)
         self.low = NS(snapshot=self.snapshot, start=lambda: None, stop=lambda: self.events.append("low_stop"))
         arm = self.clients["arm"]
@@ -1234,7 +1235,8 @@ class WaistTest(unittest.TestCase):
         servo_eef_cls = load_class("servo_eef.py", "G1ServoEefPlugin", methods=("occupies_arms",))
         arm_cls = load_class("device.py", "ArmActionPlugin",
                              methods=("occupies_arms", "observes_arm_sdk"))
-        loco_cls = load_class("device.py", "LocoPlugin", methods=("pause_streaming",))
+        loco_cls = load_class("device.py", "LocoPlugin",
+                              methods=("pause_streaming", "stop_base", "dispatch"))
 
         for cls in (servo_cls, servo_eef_cls):
             with self.subTest(cls=cls.__name__):
@@ -1267,6 +1269,25 @@ class WaistTest(unittest.TestCase):
         paused = []
         loco_cls.pause_streaming(NS(_pause_loco_servo=lambda: paused.append(True)))
         self.assertEqual(paused, [True])
+
+        stop_paused, stopped = [], []
+        loco_obj = loco_cls.__new__(loco_cls)
+        loco_obj._pause_loco_servo = lambda: stop_paused.append(True)
+        loco_obj._smart_motion = None
+        loco_obj._fallback_motion = None
+        loco_obj._slam_client = None
+        loco_obj._client = NS(StopMove=lambda: (stopped.append(True), 0)[1])
+        stop_result = loco_obj.stop_base()
+        self.assertIsNotNone(stop_result)
+        self.assertEqual(stop_result, {"ret": 0, "state": "idle"})
+        self.assertEqual(stop_paused, [True])
+        self.assertEqual(stopped, [True])
+
+    def test_missing_loco_stop_base_raises_on_stop_move(self):
+        w = self.world()
+        w.card.loco = NS()
+        with self.assertRaises(AttributeError):
+            w.call("stop_move")
 
     def test_missing_peer_interface_rejects_turn_without_pause_or_frames(self):
         cases = (
@@ -1365,6 +1386,83 @@ class WaistTest(unittest.TestCase):
             if job and job.worker:
                 job.worker.join(2)
         self.assert_release(w)
+
+    def test_switch_mode_expert_emergency_fsm_allowed_and_others_denied(self):
+        w = self.world()
+        w.held()
+        expert = w.clients["switch_mode_expert"]
+        try:
+            for fsm_id in (0, 1, "0", "1"):
+                with self.subTest(phase="held", allowed=fsm_id):
+                    self.assertEqual(
+                        w.bundle.dispatch("switch_mode_expert", {"fsm_id": fsm_id})["ret"], 0
+                    )
+            self.assertEqual(len(expert.calls), 4)
+            denied_cases = (
+                ("missing", {}),
+                ("none", {"fsm_id": None}),
+                ("2", {"fsm_id": 2}),
+                ("3", {"fsm_id": 3}),
+                ("4", {"fsm_id": 4}),
+                ("500", {"fsm_id": 500}),
+                ("801", {"fsm_id": 801}),
+                ("abc", {"fsm_id": "abc"}),
+                ("bool_false", {"fsm_id": False}),
+                ("bool_true", {"fsm_id": True}),
+            )
+            for label, payload in denied_cases:
+                with self.subTest(phase="held", denied=label):
+                    self.assertIn(
+                        "保持中",
+                        w.bundle.dispatch("switch_mode_expert", dict(payload))["error"],
+                    )
+            self.assertEqual(len(expert.calls), 4)
+        finally:
+            job = w.card.job
+            w.call("stop_move")
+            w.resume()
+            if job and job.worker:
+                job.worker.join(2)
+        self.assert_release(w)
+
+        w = self.world()
+        w.pause_at(lambda f: w.card.state["state"] == "turning" and f.yaw > .05)
+        reply = w.turn(30)
+        w.wait()
+        try:
+            self.assertEqual(
+                w.bundle.dispatch("switch_mode_expert", {"fsm_id": 1})["ret"], 0
+            )
+            self.assertEqual(w.clients["switch_mode_expert"].calls, ["switch_mode_expert"])
+            self.assertIn(
+                "正在转动",
+                w.bundle.dispatch("switch_mode_expert", {"fsm_id": 801})["error"],
+            )
+        finally:
+            w.resume()
+        w.terminal(reply, "completed")
+        self.assert_release(w)
+
+    def test_switch_mode_expert_damp_while_held_triggers_immediate_zero(self):
+        w = self.world()
+        w.held(30)
+        w.clients["switch_mode_expert"].on_call = lambda: setattr(w, "fsm_id", 1)
+        worker = w.card.job.worker
+        mark = len(w.frames)
+        held_yaw = w.frames[-1].yaw
+        self.assertEqual(w.bundle.dispatch("switch_mode_expert", {"fsm_id": 1})["ret"], 0)
+        self.assertEqual(w.fsm_id, 1)
+        w.resume()
+        worker.join(2)
+        self.assertFalse(worker.is_alive())
+        tail = w.frames[mark:]
+        self.assertEqual(len(tail), 5)
+        self.assertTrue(all(f.weight == 0. for f in tail))
+        self.assertTrue(all(f.yaw == held_yaw for f in tail))
+        self.assertAlmostEqual(tail[0].t - w.frames[mark - 1].t, .01)
+        self.assertEqual(w.call("status")["state"], "failed")
+        self.assert_release(w)
+        self.assertTrue(w.notices.empty())
 
     def test_base_actions_route_only_stop_move_through_bundle(self):
         w = self.world()

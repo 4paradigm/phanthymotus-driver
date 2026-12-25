@@ -47,12 +47,14 @@ plugins:
       angle_jump_slack_deg: 10
   arm:
     enabled: true
+  # 转腰控制。同样走 rt/arm_sdk 直接写关节指令；默认 true 是因为加载后仍是停用状态，
+  # 每次驱动启动都要人先 start，每次 turn 还要 confirm=true。
   waist:
     enabled: true
   # 双臂 + 双夹爪的连续控制（motus.control/1，16 维）。给执行模型用。
   #
   # **默认关闭。** 它走 rt/arm_sdk 直接写关节指令，与内置控制器通过混合权重共存
-  # （无需调试模式），但它仍然是这个驱动里唯一直接驱动电机的东西。开之前读一遍
+  # （无需调试模式），但它仍然直接驱动电机。开之前读一遍
   # servo.py 的模块文档，尤其是交还渐出那一段。
   servo:
     enabled: false
