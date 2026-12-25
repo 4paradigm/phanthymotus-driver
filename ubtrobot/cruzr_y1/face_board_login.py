@@ -165,6 +165,21 @@ def _identity_record():
     return _keep(STORED_KNOWN_HOSTS, b'\n'.join(said) + b'\n', 0o644)
 
 
+def _usable(path):
+    """A key file ssh will use: there, and for the driver's eyes only."""
+    return os.path.isfile(path) and not stat.S_IMODE(os.stat(path).st_mode) & 0o077
+
+
+def deployment_login():
+    """The key the deployment mounts, with the board's identity record."""
+    if not os.path.isfile(KEY_FILE):
+        raise BoardError('driver_key_missing')
+    if not _usable(KEY_FILE):
+        # ssh will not use a key that others can read.
+        raise BoardError('driver_key_not_private')
+    return KEY_FILE, _identity_record()
+
+
 def resolve():
     """The key to log in with, the board's identity record, and where the key comes from.
 
@@ -174,14 +189,12 @@ def resolve():
     if not ADDRESS.fullmatch(BOARD):
         # Not an address a login can be sent to.
         raise BoardError('board_address_invalid')
-    for path, source in ((STORED_KEY, 'card_settings'), (KEY_FILE, 'deployment')):
-        if os.path.isfile(path):
-            if stat.S_IMODE(os.stat(path).st_mode) & 0o077:
-                # ssh will not use a key that others can read.
-                raise BoardError('driver_key_not_private')
-            return path, _identity_record(), source
-    # The reason ends here; the card's README says where a key is entered.
-    raise BoardError('driver_key_missing')
+    if os.path.isfile(STORED_KEY):
+        if not _usable(STORED_KEY):
+            raise BoardError('driver_key_not_private')
+        return STORED_KEY, _identity_record(), 'card_settings'
+    key, identity = deployment_login()
+    return key, identity, 'deployment'
 
 
 def _ssh(command, key, identity, stdin=b''):
@@ -213,6 +226,17 @@ def _read(path):
         raise BoardError('driver_file_unreadable:' + path) from None
 
 
+def _ask(command, key, identity, data):
+    """One login on the board that runs the command; what the board answered, checked to be the agent's answer."""
+    try:
+        said = json.loads(_ssh(command, key, identity, b'' if data is None else data))
+    except ValueError:
+        raise BoardError('board_answer_invalid') from None
+    if not isinstance(said, dict) or type(said.get('ok')) is not bool:
+        raise BoardError('board_answer_invalid')
+    return said
+
+
 def run(step, *arguments, data=None):
     """Run one step of the agent on the board; return what it answered.
 
@@ -221,16 +245,21 @@ def run(step, *arguments, data=None):
     Raises BoardError when the board could not be asked or did not answer as
     the agent does, and AgentError when the step was run and could not be
     done. The reason names what failed.
+
+    When the key entered in the card's settings is one the board does not
+    take, and the deployment mounts a key of its own, that one is tried
+    next: a key pasted by mistake must not shut the deployment's key out.
     """
-    key, identity, _ = resolve()
+    key, identity, source = resolve()
     command = ' '.join(['python3 -c', shlex.quote(_read(AGENT).decode('utf-8')), shlex.quote(step),
                         *(shlex.quote(argument) for argument in arguments)])
     try:
-        said = json.loads(_ssh(command, key, identity, b'' if data is None else data))
-    except ValueError:
-        raise BoardError('board_answer_invalid') from None
-    if not isinstance(said, dict) or type(said.get('ok')) is not bool:
-        raise BoardError('board_answer_invalid')
+        said = _ask(command, key, identity, data)
+    except BoardError as exc:
+        if exc.reason != 'driver_key_not_authorized' or source != 'card_settings' or not os.path.isfile(KEY_FILE):
+            raise
+        key, identity = deployment_login()
+        said = _ask(command, key, identity, data)
     if said['ok']:
         return said
     if not isinstance(said.get('error'), str) or not said['error']:

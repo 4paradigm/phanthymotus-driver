@@ -12,7 +12,7 @@ import os
 import re
 import tempfile
 import threading
-from face_board import AgentError, BoardError, key_source, run as run_on_board, store_key
+from face_board_login import AgentError, BoardError, key_source, run as run_on_board, store_key
 from common import file_intake
 from common.vendor_runtime import tool, action_schema
 
@@ -156,8 +156,10 @@ class FacePlugin:
         try:
             store_key(given)
         except BoardError as exc:
-            # The reason is a code; nothing of the key is repeated.
-            return {'state': 'error', 'error': 'face_board_key_rejected:' + exc.reason}
+            # The reason is a code; nothing of the key is repeated. Agent Core
+            # refuses the card's actions while config says so, which is how
+            # the one who pasted the key learns that it cannot be used.
+            return {'state': 'error', 'error': 'face_board_key_rejected:' + exc.reason, 'adapter_ok': False}
         # Whether the board takes the key is found out by the first upload or delete.
         return {'state': 'completed', 'login_key': key_source()}
 

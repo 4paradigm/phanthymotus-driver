@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import face_board as board
+import face_board_login as board
 
 # Taken before any test replaces it: the login as the driver really makes it.
 REAL_LOGIN = board._ssh
@@ -299,6 +299,63 @@ class TheCommandAsTheBoardWouldRunIt(unittest.TestCase):
             # The record the agent keeps is in the account's own folder, which here is the test's.
             self.assertFalse(os.path.exists(os.path.join(folder.name, 'face-board')))
         self.assertTrue(seen['command'].startswith("python3 -c '"))
+
+
+class WhenTheBoardDoesNotTakeTheStoredKey(BoardCase):
+    """A key pasted in the card's settings that the board refuses must not shut the deployment's key out."""
+
+    def keep_a_stored_key(self):
+        os.makedirs(os.path.dirname(self.stored_key), mode=0o700)
+        with open(self.stored_key, 'wb') as handle:
+            handle.write(b'a key entered in the card settings')
+        os.chmod(self.stored_key, 0o600)
+
+    def answering(self, *answers):
+        """Make each login answer as given, in order: an exception is raised, anything else is the step's answer."""
+        self.board.reply = None
+        answers = list(answers)
+
+        def login(command, key, identity, stdin=b''):
+            self.logins.append((key, identity))
+            first = answers.pop(0)
+            if isinstance(first, Exception):
+                raise first
+            return json.dumps(first).encode()
+        return patch.object(board, '_ssh', login)
+
+    def test_the_key_the_deployment_mounts_is_tried_next(self):
+        self.keep_a_stored_key()
+        with self.answering(board.BoardError('driver_key_not_authorized'), DONE):
+            self.assertEqual(DONE, board.run('delete', 'zz_demo'))
+        # The second login was made with the deployment's key, not with the one from the settings.
+        self.assertEqual([self.stored_key, self.key], [key for key, _ in self.logins])
+        self.assertEqual('card_settings', board.key_source())
+
+    def check(self, prepare, answered, reason):
+        self.keep_a_stored_key()
+        prepare()
+        with self.answering(board.BoardError(answered)):
+            with self.assertRaises(board.BoardError) as failed:
+                board.run('delete', 'zz_demo')
+        self.assertEqual(reason, failed.exception.reason)
+        self.assertEqual(1, len(self.logins))
+
+    def test_nothing_is_tried_again_without_a_deployment_key(self):
+        self.check(lambda: os.remove(self.key), 'driver_key_not_authorized', 'driver_key_not_authorized')
+
+    def test_nothing_is_tried_again_when_the_board_could_not_be_reached(self):
+        # The key was not refused: the board simply did not answer.
+        self.check(lambda: None, 'board_unreachable', 'board_unreachable')
+
+    def test_a_deployment_key_that_others_can_read_is_not_tried(self):
+        self.check(lambda: os.chmod(self.key, 0o644), 'driver_key_not_authorized', 'driver_key_not_private')
+
+    def test_the_deployment_s_own_key_is_not_tried_twice(self):
+        with self.answering(board.BoardError('driver_key_not_authorized')):
+            with self.assertRaises(board.BoardError) as failed:
+                board.run('delete', 'zz_demo')
+        self.assertEqual('driver_key_not_authorized', failed.exception.reason)
+        self.assertEqual(1, len(self.logins))
 
 
 @unittest.skipUnless(shutil.which('ssh-keygen'), 'a key that is kept is checked with ssh-keygen')

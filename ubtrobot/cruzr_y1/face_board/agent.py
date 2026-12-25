@@ -164,7 +164,8 @@ def installed():
             names = json.load(handle)
     except (OSError, ValueError):
         return []
-    return [name for name in names if isinstance(name, str)] if isinstance(names, list) else []
+    # Only a name by the rule is a file this agent could have installed; anything else in the record is not used.
+    return [name for name in names if isinstance(name, str) and NAME.fullmatch(name)] if isinstance(names, list) else []
 
 
 def save_installed(names):
@@ -243,6 +244,9 @@ def upload(name, digest, stream):
 
 def delete(name):
     """Remove a file this agent installed from the screen, once the screen is seen not to hold it any more."""
+    if not NAME.fullmatch(name):
+        # The name goes into a command for the screen: it is taken for what it is only by the rule.
+        return refused('file_invalid_name')
     if name in BUILTIN or name not in installed():
         return refused('file_not_installed')
     deadline = time.monotonic() + STEP_BUDGET_S

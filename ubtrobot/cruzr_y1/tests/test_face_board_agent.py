@@ -170,6 +170,24 @@ class WhatAStepDoes(AgentCase):
         self.assertNotIn('e_stop.mp4', self.screen.pushes)
         self.assertEqual([], self.installed())
 
+    def test_names_in_the_record_that_break_the_rule_are_never_used_in_a_command(self):
+        with open(self.agent.INSTALLED_FILE, 'w') as handle:
+            json.dump(['zz_kept', 'bad name; rm -rf /', '../elsewhere', '', 5, None], handle)
+        self.assertEqual(['zz_kept'], self.installed())
+        asked = []
+        real = self.agent.adb
+
+        def spy(*args, **kwargs):
+            asked.append(args)
+            return real(*args, **kwargs)
+        with patch.object(self.agent, 'adb', side_effect=spy):
+            # A name that breaks the rule is refused before anything is asked of the screen.
+            for name in ('bad name; rm -rf /', '../elsewhere', '', 'Bad-Name', 'a.mp4'):
+                with self.subTest(name=name):
+                    self.assertEqual('file_invalid_name', self.delete(name)['error'])
+        self.assertEqual([], asked)
+        self.assertEqual(['zz_kept'], self.installed())
+
     def test_delete_removes_only_a_file_the_agent_installed(self):
         self.upload('zz_keep', b'keep')
         self.upload('zz_gone', b'gone')

@@ -674,6 +674,7 @@ class SettingsOfTheCardTests(FaceCase):
             saved = card.dispatch('config', {'board_key': PASTED_KEY, 'instance_id': 'card-7', '_tool_name': 'face'})
             # Whether the board takes the key is found out by the first upload or delete: nothing is asked of it here.
             self.assertEqual(('completed', 'card_settings'), (saved['state'], saved['login_key']))
+            self.assertFalse(saved.get('adapter_ok') is False)
         self.assertEqual([call(PASTED_KEY)], kept.call_args_list)
         self.assertNotIn(PASTED_KEY, json.dumps(saved))
         self.assertEqual([], self.board.seen)
@@ -689,12 +690,16 @@ class SettingsOfTheCardTests(FaceCase):
                 self.assertEqual(('error', 'face_board_key_rejected:' + reason), (saved['state'], saved['error']))
                 self.assertNotIn(PASTED_KEY, json.dumps(saved))
                 self.assertEqual(([], 1), (self.board.seen, kept.call_count))
+                # Agent Core refuses every action of a card whose config answers so: this is how the one who
+                # pasted the key learns of it, as the save itself shows no reply.
+                self.assertIs(False, saved.get('adapter_ok'))
 
     def test_what_was_saved_without_a_key_changes_nothing(self):
         card = self.card()
         for saved_values in ({}, {'instance_id': 'card-7'}, {'board_key': '   '}):
             with self.subTest(saved_values=saved_values), patch.object(face, 'store_key') as kept:
                 self.assertEqual(('idle', 'none'), (lambda reply: (reply['state'], reply['login_key']))(card.dispatch('config', saved_values)))
+                self.assertFalse(card.dispatch('config', saved_values).get('adapter_ok') is False)
             self.assertEqual([], kept.call_args_list)
 
     def test_the_key_sent_again_at_every_start_is_kept_each_time_and_the_board_is_not_asked(self):
