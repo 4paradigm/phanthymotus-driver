@@ -146,7 +146,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     try:
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
-                        extra = {"odometry", "navigation"} if variant == "pro" else set()
+                        extra = {"odometry", "navigation", "patrol_task"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])

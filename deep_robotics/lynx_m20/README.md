@@ -127,3 +127,17 @@ A canvas or Solution that switched lamps through `device` fails with
 `Unsupported device action: lights` after upgrading; replace that step with the
 standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
+
+### M20 Pro 多点巡检 patrol_task
+
+仅在 M20_MODEL_VARIANT=pro 下注册。保持 basic_server 可用，人工确认地图、定位、导航模式、站立状态和急停，独占控制端。先在隔离空场验证低速单点，确认停机手段后再测试多点。以下调用会实发移动指令。
+
+```json
+{"action":"start","waypoints":[{"x":1,"y":0,"yaw":0,"point_type":0,"gait":"agile_flat","speed":1,"manner":0,"obs_mode":0,"nav_mode":1,"timeout":60},{"x":2,"y":0,"yaw":1.57,"speed":1}]}
+```
+
+x/y 单位米，yaw 弧度。默认任务点 1、平地 agile_flat、正常速度 0、前进 0、避障开启 0、自主导航 1、每次下发超时 120 秒。可选 agile_stairs、低速 1 / 高速 2、倒退 1、关闭避障 1、直线导航 0。点类型 3 仅透传，不执行充电逻辑。
+
+status 和 /<namespace>/lynx_m20/patrol_task/state 返回零基 index、state、原始 status/error_code、results、reason。无航点 start 仅连接状态流。pause 取消并核实停止，resume 从当前点重新计时下发，cancel 终止。stop_unconfirmed=true 时禁止重启，需现场确认安全并重试 cancel。
+
+独立调用 1002/6、1007/2 和 1003/1、1007/1、1004/1，不调用其他卡。先观察执行态再接受完成，短距离可能错过执行态而超时。250 ms 为轮询间隔，网络阻塞会延长响应。异常时尝试取消，不能替代硬急停。进程内互斥不覆盖外部控制端。实机待核验 BasicStatus、定位、任务应答时序、暂停重发与制动。

@@ -538,6 +538,22 @@ class M20Nodes:
         status["source_publishers"] = self.robot.count_publishers(status["robot_topic"])
         return status
 
+    def check_patrol_motion(self):
+        with self._motion_condition:
+            if self._motion_command is not None or self._motion_shutdown:
+                raise ValueError("motion_busy")
+        with self.lock:
+            if time.monotonic() - self._received_at.get("motion_info", -math.inf) > 1:
+                raise ValueError("stale_motion")
+            state = self.values["motion_info"]["data"]["motion_state"]["state"]
+            if type(state) is not int or state not in (1, 17):
+                raise ValueError("motion_inhibited")
+            hes = self.values.get("hard_estop", {}).get("value", 0)
+            if isinstance(hes, dict):
+                hes = hes["value"]
+            if hes != 0:
+                raise ValueError("hard_estop")
+
     def close(self, *, stop_motion=True):
         if self._closed:
             return
@@ -605,6 +621,20 @@ class M20StatePlugin:
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
 
 
+def patrol_guard(dispatch):
+    def guarded(self, action, args):
+        patrol = vars(self.nodes).get("patrol")
+        if patrol is not None and action == "soft_estop":
+            patrol.interrupt.set()
+        if patrol is None or action in ("soft_estop", "stopmotion", "stop", "info", "start", "status"):
+            return dispatch(self, action, args)
+        with patrol.lock:
+            if patrol.active:
+                raise ValueError("cancel patrol_task first")
+            return dispatch(self, action, args)
+    return guarded
+
+
 class M20MotionPlugin:
     ACTIONS = {
         "stand": (["transport"], "起立；原生协议自动推进状态机，ROS 2 按 1→17 推进"),
@@ -640,6 +670,7 @@ class M20MotionPlugin:
     }))
     def start(self): pass
     def stop(self): self.nodes.stop_velocity()
+    @patrol_guard
     def dispatch(self, action, args):
         try:
             return self._dispatch(action, args)
@@ -723,6 +754,7 @@ class M20ChargePlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @patrol_guard
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -843,6 +875,7 @@ class M20DevicePlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @patrol_guard
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -866,6 +899,7 @@ class M20ProNavigationPlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @patrol_guard
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -891,6 +925,11 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        if nodes.is_pro:
+            from patrol_task import PatrolTask
+            nodes.patrol = PatrolTask(nodes, namespace)
+            nodes.patrol.prepare()
+            plugins.append(nodes.patrol)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:
