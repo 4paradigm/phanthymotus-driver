@@ -1,6 +1,6 @@
 # ROKAE Helios-2.1 驱动
 
-通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。`point2point_teach` 和 `trajectory_teach` 提供单臂拖动示教与回放：开始拖动、开始录制和回放均需显式设置 `confirm=true`，一次只操作一臂，回放会实际驱动该臂。
+通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。`base_drive` 提供按速度和时长的底盘开环移动（默认关闭），`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。`point2point_teach` 和 `trajectory_teach` 提供单臂拖动示教与回放：开始拖动、开始录制和回放均需显式设置 `confirm=true`，一次只操作一臂，回放会实际驱动该臂。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
@@ -11,6 +11,7 @@
 | `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，各自以约 10 Hz 发布 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
+| `base_drive` | actuator | 按 `vx`/`vy`/`vyaw` 和 `duration_s` 移动，在名义终点（速度×时长）停车，通过 ACP 完成；默认关闭 |
 | `loco_relative_move` | actuator | 按起始机体系前进 / 左移后转向，闭环到位后通过 ACP 完成 |
 | `head_gesture` | actuator | 点头、摇头、左右观察、回正和取消，结果在画布卡片内查看 |
 | `mic` | sensor | AIUI 麦克风阵列选定声道，`audio/pcm-16k`，接 Perception ASR |
@@ -152,6 +153,21 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 关节默认 1 秒、电池默认 3 秒无有效报文即过期。断线、无效、过期或停止时清空相应数据；无关报文不刷新有效期。关节流的 `received_at_ms` 是 Driver 接收时间；`timestamp_ms` 是发布时刻。没有厂家采样时间，无法仅凭接收计数排除控制器内部数据冻结。
 
+### 定时移动 `base_drive`
+
+`move` 以恒定机体速度 `vx`（m/s，前为正）、`vy`（m/s，左为正，需另行开启横移）、`vyaw`（°/s，逆时针为正）移动，目标为速度×`duration_s`。做法与启元 Q1 的 `loco` 相同：纯开环，发令时长在动作前按标定算好，途中不用反馈决定停车或修正。详见 [CHASSIS_MOVE_INTERFACE.md](CHASSIS_MOVE_INTERFACE.md)：
+
+- 标定按前、后、左、右、左转、右转分开，共两层。基础模型（速度比例、加速度、减速度、停车延迟）按速度和距离换算发令时长；在此之上，把某个速度下实测的误差（实测−目标，米或度）填进 `error`，下次发令时长按差值补偿，不同速度之间线性插值。
+- 配置写在 `config.yaml` 的 `chassis_calibration`，或部署时用 `HELIOS_BASE_DRIVE_CALIBRATION` 传同样结构的 JSON（优先）。例如前进 1 m/s 多走 8 cm、左转 90°/s 少转 4°：`{"forward":{"error":[[1.0,0.08]]},"turn_left":{"error":[[90,-4]]}}`。
+- 默认标定：平移由 2026-12-21、22 的 41 次真机动作（1～7 m）拟合，以激光定位为准，四个方向共用一组值，其中横移只实测过 1 m/s × 1 s，其余沿用前后方向的结果；转弯由 2026-12-22 的 25 次转弯重新拟合，以里程计×1.081（与底盘三路陀螺仪之比）为准。转弯时激光定位会漂移，不要用它标定转角。
+- 实测覆盖到平移 1.5 m/s、转弯 180°/s。实际车速会超过 1.5 m/s 的动作，发令时长是外推值，先在空旷场地实测。
+- 刹车距离长：发零速（包括 `stop_move`）后，1 m/s 还会滑约 1.1 m，1.5 m/s 约 2.3 m。
+- `HELIOS_BASE_DRIVE_CALIBRATION` 写错时不影响驱动里的其他卡片，只是本卡拒绝 `move`，原因见 `info` 的 `calibration_error`。
+- 底盘唤醒和轮子转向期间（最长约 2.7 s）不计时，按里程计的起步行程反推真正起步的时刻，从那一刻开始计时。
+- 停稳后返回实测位移和误差（定位优先，否则里程计），用于标定。开环无法修正每次加速快慢的差异，速度越高、时间越短越明显；要求终点准确时用 `loco_relative_move`。
+
+运动默认关闭：部署时设置 `HELIOS_CHASSIS_MOTION_ENABLED=1`（横移另设 `HELIOS_CHASSIS_ALLOW_LATERAL=1`），变量为空时按 `config.yaml`。速度上限 `chassis_max_linear_m_s`（`vx` 与 `vy` 的合速度）为 1.5，`chassis_max_angular_deg_s` 为 180，都是真机测过的最高速度，只能调低。单次时长上限 `chassis_max_duration_s` 默认 12 秒，即真机测过的最长动作；确需更久时在 `config.yaml` 里放宽，最多 3525 秒。动作在独立 SDK 子进程中执行，连接、底盘唤醒和刹车码容忍、获取控速重试、零速与释放确认、`stop_move` 异步确认和未确认停车锁存都与 `loco_relative_move` 共用同一套实现（`relative_move_worker.serve`）。两张卡互斥：一张在走或在停时，另一张的 `move` 被拒绝。
+
 ### 相对移动
 
 `move` 保持起始朝向平移 `x_m`（前）/ `y_m`（左），停稳并把位置修正到 3 cm 内，再转 `yaw_deg`（逆时针为正，最多 ±360°），停稳并把角度修正到 1.5° 内。修正合计最多 5 次；只有转向本身使位置偏出 3 cm 时，转完才会再平移。每段沿固定方向逼近，不在段内反向；超调先停稳，再由下一次修正补回。
@@ -188,7 +204,7 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖；`battery` 与 `loco_state` 共用同一条底盘订阅。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
 
-`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。传感器通过 WebSocket 只读订阅。示教卡通过 iNex 执行单臂模式切换与回放。里程计位姿与相对移动由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
+`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。传感器通过 WebSocket 只读订阅。示教卡通过 iNex 执行单臂模式切换与回放。里程计位姿、定时移动与相对移动由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
 
 ## 头部动作
 

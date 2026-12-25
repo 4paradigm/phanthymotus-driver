@@ -226,33 +226,114 @@ class PeripheryTests(unittest.TestCase):
         self.assertEqual(self.periphery.dispatch('camera_depth', 'info')['state'], 'running')
 
     def test_depth_declares_legacy_navi_suffix_even_before_any_source_is_ready(self):
-        tool = next(t for t in self.periphery.tools() if t['name']=='camera_depth')
-        self.assertEqual(tool['topic_out'][0], {'topic':'/test/state/camera_head/visual_depth',
-                                               'format':'image/depth-zlib'})
-        self.assertEqual(tool['topic_out'][1]['format'], 'state/extrinsic')
+        tools = {t['name']: t for t in self.periphery.tools()}
+        tool = tools['camera_depth']
+        head_tool = tools['camera_head']
+        self.assertEqual(tool['topic_out'], [{'topic':'/test/state/camera_head/visual_depth',
+                                              'format':'image/depth-zlib'}])
+        self.assertEqual(head_tool['topic_out'], [{'topic':'/test/state/camera_head',
+                                                   'format':'image/jpeg'}])
+        self.assertTrue({o['topic'] for o in tool['topic_out']}.isdisjoint(
+            {o['topic'] for o in head_tool['topic_out']}))
         info = self.periphery.dispatch('camera_depth', 'info')
         self.assertEqual(info['state'], 'idle')
         self.assertEqual(info['topic_out'], tool['topic_out'])
         self.assertEqual([d['topic'] for d in info['camera_info']],
                          ['/test/state/camera_head/visual_depth','/test/state/camera_depth'])
 
+    def test_chassis_scan_relay_suppresses_direct_scan_interleaving(self):
+        relay_msg = {'header': {'frame_id': 'laser'}, 'angle_min': -1.0, 'angle_increment': 0.5,
+                     'range_min': 0.1, 'range_max': 10.0, 'ranges': [1.0, 2.0, 3.0]}
+        direct_msg = {'header': {'frame_id': 'other_laser'}, 'angle_min': -1.0, 'angle_increment': 0.5,
+                      'range_min': 0.1, 'range_max': 10.0, 'ranges': [4.0, 5.0, 6.0]}
+        self.periphery._on_scan(relay_msg, source='chassis_relay')
+        self.periphery._on_mount({'data': '{}'})
+        self.periphery._on_scan(direct_msg, source='direct')
+        snap = self.periphery.snapshot('laser_scan')
+        self.assertTrue(snap['valid'])
+        self.assertEqual(snap['frame_id'], 'laser')
+        self.assertEqual(snap['ranges'], [1.0, 2.0, 3.0])
+
     def test_mount_requires_numeric_rigid_capture_transform_and_active_camera(self):
         packet = dict(schema='motus.camera_mount/1', parent_frame='base_link',
-                      child_frame='camera_head_color_optical_frame',stamp_ns=123,
+                      origin='ground_projected',
+                      child_frame='camera_head_color_optical_frame', stamp_ns=123,
+                      epoch='mount-epoch-1', clock_id='host_realtime',
+                      stamp_source='measurement', mode='dynamic', length_unit='m',
+                      transform_direction='body_from_camera', version='kuavo_v63_model_v1',
                       status='available', matrix=[[1,0,0,.1],[0,1,0,0],[0,0,1,1.4],[0,0,0,1]])
         self.periphery._on_mount({'data':json.dumps(packet)})
         self.assertFalse(self.periphery._mount_pub.messages)
         self.periphery.dispatch('camera_depth','start')
         self.periphery._on_mount({'data':json.dumps(packet)})
         self.assertEqual(json.loads(self.periphery._mount_pub.messages[-1].data), packet)
-        declaration = self.periphery.dispatch('camera_depth','info')['camera_info'][0]['vendor']['body_mount']
+        vendor = self.periphery.dispatch('camera_depth','info')['camera_info'][0]['vendor']
+        declaration = vendor['body_mount']
+        self.assertEqual(vendor['clock_id'], 'host_realtime')
+        self.assertEqual(vendor['timestamp_semantics'], 'source_capture_mapped')
+        self.assertEqual(vendor['clock_reference'],
+                         {'domain_id': 'test', 'clock_id': 'host_realtime', 'timestamp_basis': 'host_realtime'})
         self.assertEqual(declaration['status'],'available')
+        self.assertEqual(declaration['origin'],'ground_projected')
+        self.assertEqual(declaration['epoch'],'mount-epoch-1')
         self.assertFalse(declaration['accuracy_validated'])
+        bad_origin = dict(packet, origin='pelvis')
+        self.periphery._on_mount({'data':json.dumps(bad_origin)})
+        declaration = self.periphery.dispatch('camera_depth','info')['camera_info'][0]['vendor']['body_mount']
+        self.assertEqual(declaration['status'],'unavailable')
+        self.periphery._on_mount({'data':json.dumps(packet)})
         packet['matrix'][0][0]=2
         self.periphery._on_mount({'data':json.dumps(packet)})
         declaration = self.periphery.dispatch('camera_depth','info')['camera_info'][0]['vendor']['body_mount']
         self.assertEqual(declaration['status'],'unavailable')
-        self.assertEqual(len(self.periphery._mount_pub.messages),1)
+        self.assertEqual(len(self.periphery._mount_pub.messages),2)
+
+    def test_scan_interface_fails_closed_without_tf_and_verifies_from_tf_or_config(self):
+        info = self.periphery.dispatch('laser_scan', 'info')
+        iface = info['scan_interface']
+        self.assertEqual(iface['schema'], 'motus.scan/1')
+        self.assertEqual(iface['points_topic'], '/test/state/laser_scan/points')
+        self.assertEqual(iface['frame_id'], 'laser')
+        self.assertEqual(iface['mount_to_base']['source'], 'unverified')
+        self.assertEqual(iface['rate_hz'], 5.0)
+        # Port 0 remains sensor/pointcloud for saved-canvas compatibility.
+        tool = next(t for t in self.periphery.tools() if t['name'] == 'laser_scan')
+        self.assertEqual(tool['topic_out'][0]['format'], 'sensor/pointcloud')
+        self.assertEqual(tool['topic_out'][1]['format'], 'data/json')
+        # Live TF packet verifies mount_to_base and footprint feeds self_filter_box.
+        self.periphery._footprint = {'front': 0.35, 'rear': 0.35, 'half_width': 0.32}
+        tf_packet = {
+            'schema': 'motus.scan_mount/1',
+            'parent_frame': 'base_link',
+            'child_frame': 'laser',
+            'status': 'available',
+            'mount_to_base': {'x': 0.24, 'y': 0.0, 'yaw': 0.0, 'source': 'chassis_sdk'},
+        }
+        self.periphery._on_laser_mount({'data': json.dumps(tf_packet)})
+        iface = self.periphery.dispatch('laser_scan', 'start')['scan_interface']
+        self.assertEqual(iface['mount_to_base'], {'x': 0.24, 'y': 0.0, 'yaw': 0.0, 'source': 'chassis_sdk'})
+        self.assertEqual(iface['self_filter_box'], {'front': 0.35, 'rear': 0.35, 'half_width': 0.32})
+        # Vendor-specific source name is rejected and falls back to unverified.
+        bad_tf = {**tf_packet, 'mount_to_base': {'x': 0.24, 'y': 0.0, 'yaw': 0.0, 'source': 'leju_vendor'}}
+        self.periphery._on_laser_mount({'data': json.dumps(bad_tf)})
+        iface = self.periphery.dispatch('laser_scan', 'info')['scan_interface']
+        self.assertEqual(iface['mount_to_base']['source'], 'unverified')
+        # Explicit config mount works without live TF, but config may only
+        # claim provenance an operator can supply (vendor-spec/urdf).
+        configured = peripherals_module.Peripherals(
+            self.ros, FakeNode(), 'test',
+            laser_mount={'x': 0.2, 'y': -0.01, 'yaw': 0.05, 'source': 'vendor-spec'},
+        )
+        self.assertEqual(
+            configured.dispatch('laser_scan', 'info')['scan_interface']['mount_to_base'],
+            {'x': 0.2, 'y': -0.01, 'yaw': 0.05, 'source': 'vendor-spec'},
+        )
+        for bad_source in ('measured', 'chassis_sdk', 'custom_vendor'):
+            with self.assertRaises(ValueError):
+                peripherals_module.Peripherals(
+                    self.ros, FakeNode(), 'test',
+                    laser_mount={'x': 0.2, 'y': 0.0, 'yaw': 0.0, 'source': bad_source},
+                )
 
     def test_depth_alias_preserves_bytes_capture_header_and_lifecycle(self):
         self.periphery.dispatch('camera_depth', 'start')
