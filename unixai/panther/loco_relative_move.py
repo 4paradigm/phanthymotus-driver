@@ -461,7 +461,7 @@ class LocoRelativeMovePlugin:
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["start", "info", "move", "stop", "cancel"]},
+                    "action": {"type": "string", "enum": ["start", "info", "move", "stop_move", "stop"]},
                     "x": {
                         "type": "number",
                         "minimum": -self._max_distance_m,
@@ -497,16 +497,16 @@ class LocoRelativeMovePlugin:
                         "params": ["x", "y", "yaw_deg", "speed"],
                         "description": "Execute closed-loop body-frame relative displacement and/or rotation using /odom (no obstacle avoidance)",
                     },
+                    "stop_move": {"params": [], "description": "Stop and cancel the active relative move with confirmed zero velocity"},
                     "stop": {"params": [], "description": "Stop immediately and confirm zero velocity"},
-                    "cancel": {"params": [], "description": "Cancel the active relative move and confirm zero velocity"},
                     "start": {"params": [], "description": "Check controller, /odom, and /cmd_vel readiness"},
                     "info": {"params": [], "description": "Read current relative move state and readiness"},
                 },
                 "x-resource": "base",
                 "x-completion": {"actions": ["move"], "timeout": self._completion_timeout_s},
                 "x-hooks": {
-                    "on_interrupt_motion": {"action": "stop"},
-                    "on_interrupt_all": {"action": "stop"},
+                    "on_interrupt_motion": {"action": "stop_move"},
+                    "on_interrupt_all": {"action": "stop_move"},
                 },
             },
         }
@@ -537,7 +537,7 @@ class LocoRelativeMovePlugin:
     def dispatch(self, action: str, args: dict) -> dict:
         if action in ("start", "info"):
             return self._status(check_ready=(action == "start"))
-        if action in ("stop", "cancel"):
+        if action in ("stop", "stop_move"):
             return self.cancel_move("cancelled_by_request")
         if action != "move":
             raise ValueError(f"unsupported loco_relative_move action: {action}")

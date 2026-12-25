@@ -251,10 +251,10 @@ class SchemaAndPackagingTest(unittest.TestCase):
         schema = tool["inputSchema"]
         self.assertEqual(schema["x-resource"], "base")
         self.assertEqual(schema["x-completion"]["actions"], ["move"])
-        self.assertEqual(schema["x-hooks"]["on_interrupt_motion"], {"action": "stop"})
-        self.assertEqual(schema["x-hooks"]["on_interrupt_all"], {"action": "stop"})
+        self.assertEqual(schema["x-hooks"]["on_interrupt_motion"], {"action": "stop_move"})
+        self.assertEqual(schema["x-hooks"]["on_interrupt_all"], {"action": "stop_move"})
         self.assertFalse(schema["additionalProperties"])
-        self.assertEqual(set(schema["properties"]["action"]["enum"]), {"start", "info", "move", "stop", "cancel"})
+        self.assertEqual(set(schema["properties"]["action"]["enum"]), {"start", "info", "move", "stop_move", "stop"})
         self.assertEqual(schema["properties"]["x"]["maximum"], 5.0)
         self.assertEqual(schema["properties"]["y"]["maximum"], 5.0)
         self.assertEqual(schema["properties"]["yaw_deg"]["maximum"], 180.0)
@@ -578,9 +578,9 @@ class SafetyAndOdomFaultTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
             plugin.dispatch("move", {"x": 0.0, "y": 0.0, "yaw_deg": 0.0})
 
-        # Subscriber returns -> calling stop confirms zero velocity and releases lock.
+        # Subscriber returns -> calling stop_move confirms zero velocity and releases lock.
         device.matched = True
-        stop_reply = plugin.dispatch("stop", {})
+        stop_reply = plugin.dispatch("stop_move", {})
         self.assertEqual(stop_reply["state"], "idle")
         self.assertTrue(stop_reply["stop_confirmed"])
         self.assertFalse(plugin.is_active())
