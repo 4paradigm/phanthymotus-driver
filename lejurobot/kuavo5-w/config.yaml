@@ -59,6 +59,7 @@ plugins:
   arm: {enabled: true}
   leg: {enabled: true}
   head: {enabled: true}
+  head_gesture: {enabled: true}
   # New installations expose preview only; live motion requires operator opt-in.
   teleop_control:
     enabled: true

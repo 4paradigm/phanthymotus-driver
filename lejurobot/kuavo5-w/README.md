@@ -28,6 +28,25 @@ plugins:
 录制回放 `teleop_control.play` 会接管双臂并先移向录制起点，每次须确认移动路径、回放空间和双臂接管，并显式传 `confirm: true`。卡面默认不勾选确认。
 无机器人时可使用独立预览入口；配对、录制及验收步骤见 [遥操与示教说明](kuavo_teleop/README.md)。
 
+## 头部动作 head_gesture
+
+`head_gesture` 与 `head` 互斥，沿用 Kuavo 的绝对角度接口和控制准备流程。旧配置启用 `head` 时默认显示新卡，可用 `plugins.head_gesture.enabled: false` 单独关闭。关闭 `head` 也会关闭新卡。启动卡片不发运动指令，`info` 可查看实测角度、当前头部占用者和控制状态。执行动作可能自动恢复控制并切到 BaseArm，请先确认工作空间和控制权。视觉导航依赖头部相机朝前，导航时请勿使用头部动作。
+
+卡面采用 [Panther #914](https://github.com/4paradigm/phanthymotus-driver/pull/914) 的动作参数和 [Q5 #901](https://github.com/4paradigm/phanthymotus-driver/pull/901) 的下拉标题。点头、摇头和扫视默认各做 2 次，`cycles` 可选 1–3。每次动作以正前方为中心，起始偏差超过 1° 时先平滑归中。
+
+| 动作 | 参数与效果 |
+| --- | --- |
+| 点头 `nod` | `nod_amplitude_deg` 向下 5–20°，默认 12°，每次点头后回正 |
+| 摇头 `shake` | `shake_amplitude_deg` 单侧 5–15°，默认 15°，左右交替后回正 |
+| 左右扫视 `scan` | `scan_amplitude_deg` 单侧 5–15°，默认 15°。每侧到位后停留 `scan_hold_s` 秒，范围 0.2–1，默认 0.8 |
+| 低速归中 `reset` | 固定低速回到偏航、俯仰均为 0° 的位置 |
+
+`speed` 选 `low`、`medium`、`high`（默认），分别限制目标角速度峰值为 6、12、20°/s。按 20 Hz 余弦插值，偏航限制 ±30°、俯仰 ±25°。卡面俯仰正值向上，控制器正值向下。首验可用 `{"action":"nod","cycles":1,"nod_amplitude_deg":5,"speed":"low"}`。
+
+运动返回 `action_id` 后，通过 ACP 回报终态。每个转折点核验新采集的实测反馈，归中还需稳定 0.3 秒。正常到位误差不超过 1°。沿用头部卡的近似到位策略时，需稳定 1 秒，残差不超过动作幅度的 40% 且最多 5°。结果中的 `approximate` 和 `max_waypoint_error_deg` 标明是否近似和各到位点中的最大误差。指令速度和插值参数仍待本机型运动验收。
+
+在画布点 `cancel` 或停止本卡会取消当前手势，并在反馈和控制有效时发送一次实测姿态保持指令。不会自动归中，也不能据此确认物理静止。需要立即取消时请直接操作卡片，语言模型发起的普通调用可能排队。**`stop_move` 是全身软件暂停**，与运动中断钩子共用。中断正在进行的控制恢复、反馈失效、跟踪异常或发送失败也可能触发全身暂停。软件暂停不能代替硬件急停。
+
 ## 接入架构
 
 机器人侧已确认只有 `/opt/ros/noetic`。本驱动采用两个独立运行环境：
@@ -275,7 +294,7 @@ ACP 登记的超时预算另加 45 秒，覆盖首帧等待、编码封装和完
 需要取消时，明确调用 `cancel`，或用 `stop` 停用本卡。
 本卡将 `cancel` 绑定到自定义钩子 `on_interrupt_vision_capture`，使取消可绕过等待，
 并与关节录制的 `on_interrupt_recording` 分开。后台录像的终态由驱动通过 ACP 回报。
-`arm`、`leg`、`head`、`base_drive` 和 `controlled_spatial` 声明各自的运动资源，
+`arm`、`leg`、`head`、`head_gesture`、`base_drive` 和 `controlled_spatial` 声明各自的运动资源，
 与 `vision_capture` 分离，取消录像时保留这些运动卡在 Agent Core 中的在途动作。
 验收时可让主代理开始长录像，期间查询 `info`，再明确要求取消录像。
 核对同一 `action_id` 收到 `cancelled`，`info.active_recording` 清空，`list` 没有新增半成品。
@@ -381,6 +400,7 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | `arm` | `set`、`zero`、`stop_move` | `/kuavo_arm_traj` |
 | `leg` | `set`、`zero`、`move_joints`、`stop_move` | `/lb_leg_traj` |
 | `head` | `move_pos`、`zero`、`stop_move` | `/robot_head_motion_data`；停止残余速度用`/cmd_head_vel` |
+| `head_gesture` | `nod`、`shake`、`scan`、`reset`、`cancel`、`stop_move`、`start/stop/info` | 复用 `head` 的绝对角度话题及实测关节反馈 |
 | `vision_capture` | `capture_photo`、`record_video`、`cancel`、`list`、`delete`、`info`、`start`、`stop` | 读取 `camera_head`、`camera_left`、`camera_right` 已接收的 JPEG |
 | `controlled_spatial` | 建图、保存、打点、载图、按坐标/语义点导航、`stop_nav` | 原生 Leju 导航服务 + JaTen 地图 API |
 | `speaker` | `start`、`stop`、`info`、`set_volume`、`get_volume` | ROS2 `AudioChunk` → 独立rosbridge → 自有底盘PCM播放服务 |
@@ -666,7 +686,7 @@ python3 -c "import hashlib,rospy; print(hashlib.sha256(rospy.get_param('/humanoi
 | `controlled_spatial.start_mapping` | 厂商Cartographer；遥控采图走G12 → 上位机MPC | 全身保持BaseArm；建图切换后确认底盘AUTO及上位机速度输出开启 | 建图转换期间占用base；采图时只选一个底盘输入，遥控器与自动速度流不要同时发令 |
 | `controlled_spatial.stop_mapping/load_map` | 厂商地图服务 | 只在底盘停稳后切换底盘MANUAL，结束恢复AUTO；不改全身BaseArm | 地图转换独占base；未确认的转换不能被新底盘运动覆盖 |
 | `arm` | `/kuavo_arm_traj` → 厂商全身控制器 | BaseArm；不修改底盘速度开关 | 独占arms，与base/head/leg独立 |
-| `head` | `/robot_head_motion_data` → 厂商头部控制 | BaseArm；不修改底盘速度开关 | 独占head，与base/arms/leg独立 |
+| `head`、`head_gesture` | `/robot_head_motion_data` → 厂商头部控制 | BaseArm；不修改底盘速度开关 | 独占head，与base/arms/leg独立 |
 | `leg` | 下肢关节轨迹/躯干位姿 → 厂商MPC/WBC | BaseArm；不修改底盘速度开关 | 独占lower_body，包含腰；与base/arms/head独立 |
 | `speaker` | PCM流 → 底盘播放服务 → 扬声器 | 不参与运动模式 | 可与执行/传感器卡并行 |
 | `joints/model/imu/loco_state/battery/laser_scan/camera_*` | ROS反馈、模型及独立图像/点云转发 | 不参与运动模式 | 不占运动通道，不改变控制权 |
@@ -936,7 +956,7 @@ IMU301帧、位置展示和标准odom各300帧且全部有效，电池/雷达点
 
 2026-11-19 有人旁站验证：低速 `move_relative(x=0.2,y=0.2,yaw=90)`；原比例控制停在约0.072m/2.35°残差，末段积分修正后约13.1s完成ACP，完成时原始里程计残差约0.0182m/0.987°，测试后软件暂停。仅覆盖本次姿态/地面/速度；建图修复已在真机以只读原始里程计停稳探针验证，未创建或切换地图。
 
-近似完成是驱动的任务结束策略，不代表厂商精度保证；仅应用于`base_drive.move_relative`与`head.move_pos/zero`，不改变`controlled_spatial`的原生任务/地图到达确认，也不改变arm/leg的测量收敛要求。
+近似完成是驱动的任务结束策略，不代表厂商精度保证；应用于`base_drive.move_relative`、`head.move_pos/zero`及`head_gesture`，不改变`controlled_spatial`的原生任务/地图到达确认，也不改变arm/leg的测量收敛要求。
 
 重启恢复：`controlled_spatial.info`在四类导航反馈尚未齐备时返回`loading`及`feedback_status.missing`，保留后台启动结果，不将一次状态读取超时当作启动失败；实际导航仍严格要求新鲜完整反馈。底盘speaker进程每2s核对自身start/stop/status的ROS注册，启动宽限10s、连续三次缺失/无法验证即退出，由systemd自动重启并重新注册；处理控制板ROS Master重启而底盘进程仍存活的情况，不重放音频start或PCM。
 

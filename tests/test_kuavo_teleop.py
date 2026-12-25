@@ -1570,7 +1570,8 @@ class PluginTest(unittest.TestCase):
             def tools(self): return []
         collaborators = ("KuavoSensors", "StartupChecks", "Peripherals", "Speaker", "Microphones",
                          "RobotState", "ActionTracker", "BaseDrivePlugin", "ArmPlugin",
-                         "LowerBodyPlugin", "HeadPlugin", "ControlledSpatialPlugin", "SpatialMap", "BaseServo")
+                         "LowerBodyPlugin", "HeadPlugin", "HeadGesturePlugin",
+                         "ControlledSpatialPlugin", "SpatialMap", "BaseServo")
         namespace = {name: Inert for name in collaborators}
         namespace.update(SENSOR_CARDS=(), PERIPHERAL_CARDS=())
         tree = ast.parse((DRIVER / "device.py").read_text())

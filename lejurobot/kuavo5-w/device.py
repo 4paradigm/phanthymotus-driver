@@ -18,6 +18,8 @@ from collections import deque
 from uuid import uuid4
 
 from std_msgs.msg import String
+from common.snapshot_archive import CompletionGate
+import head_gesture as gestures
 from kuavo_sensors import KuavoSensors, SENSOR_CARDS
 from peripherals import Peripherals, CARDS as PERIPHERAL_CARDS
 from speaker import Speaker
@@ -371,6 +373,7 @@ class ActionTracker:
         self.lock = threading.RLock()
         self._active = {}
         self._no_completion = set()
+        self.responses = CompletionGate()
         self._closed = False
         self._callbacks = queue.Queue()
         self._worker = threading.Thread(target=self._deliver, daemon=True, name="acp-callbacks")
@@ -382,6 +385,10 @@ class ActionTracker:
             try:
                 if item is None:
                     return
+                # Also order a fast cancellation (including cancel_all) behind
+                # an opted-in action's MCP reply. Other IDs pass immediately.
+                if not self.responses.wait(item[0], 5):
+                    print(f'[ACP] response timeout for {item[0]}', flush=True)
                 _acp_complete(*item)
             except Exception as exc:
                 print(f"[ACP] callback worker failed: {_safe_log(str(exc))}", flush=True)
@@ -401,6 +408,14 @@ class ActionTracker:
     def current(self, channel, action_id):
         active = self._active.get(channel)
         return active is not None and active[0] == action_id
+
+    def admit(self, channel, action_id):
+        """Turn a private reservation into an action after its worker starts."""
+        with self.lock:
+            if not self.current(channel, action_id):
+                raise InterruptedError('motion stopped before admission')
+            self.responses.open(action_id)
+            self._no_completion.remove(action_id)
 
     def finish(self, channel, action_id, tool, status, result):
         with self.lock:
@@ -1081,6 +1096,13 @@ class LowerBodyPlugin(_KuavoPlugin):
         raise ValueError(f"unknown action: {action}")
 
 
+def _head_target(values):
+    if len(values) != len(HEAD_LIMITS_DEG):
+        raise ValueError('expected head yaw and pitch')
+    return [_number(value, field, low, high)
+            for value, (field, low, high) in zip(values, HEAD_LIMITS_DEG)]
+
+
 class HeadPlugin(_KuavoPlugin):
     PREFIX, CHANNEL = "head", "head"
 
@@ -1106,15 +1128,13 @@ class HeadPlugin(_KuavoPlugin):
             current = [math.degrees(v) for v in measured[0][18:20]]
             for i, value in updates.items():
                 current[i] = value
-            target_deg[:] = [_number(value, field, low, high)
-                             for value, (field, low, high) in zip(current, HEAD_LIMITS_DEG)]
+            target_deg[:] = _head_target(current)
             return measured
         def publish():
             # Cancel residual velocity integration before the SDK's absolute
             # head command. Both topics are implemented by ControlDataManager.
             self.bundle.zero_head()
-            self.ros1.publish('/robot_head_motion_data', 'kuavo_msgs/robotHeadMotionData',
-                              {'joint_data': target_deg})
+            self.bundle.head_position(target_deg)
         aid, cancelled, generation, issued, preparation = self.bundle.start_motion(
             self.CHANNEL, self.PREFIX, self.ALLOWED_MODES, publish,
             validate, request_epoch=self._request_context.stop_epoch)
@@ -1169,12 +1189,228 @@ class HeadPlugin(_KuavoPlugin):
                 'expected_duration_s': 2., 'timeout_s': 8., 'control_preparation': preparation, **result}
 
 
+class HeadGesturePlugin(_KuavoPlugin):
+    PREFIX, CHANNEL = 'head_gesture', 'head'
+
+    def __init__(self, bundle):
+        super().__init__(bundle)
+        self._admitting = threading.Lock()
+        self._done = None
+        self._cancel_epoch = 0
+        self._gesture = self._generation = None
+
+    def tool(self):
+        tool = self.schema('Kuavo 5-W 头部动作。点头、摇头和左右扫视后归中，与 head 共用头部控制权。',
+                           gestures.FIELDS, gestures.ACTIONS, self.CHANNEL, gestures.MOTIONS)
+        schema = tool['inputSchema']
+        schema['additionalProperties'] = False
+        schema['properties']['action']['oneOf'] = [
+            {'const': key, 'title': title} for key, (_, title) in gestures.ACTIONS.items()]
+        # A global interrupt cancels other cards in Core as well. Keep the
+        # card-local cancel/stop distinct from Kuavo's whole-body pause.
+        schema['x-hooks']['on_interrupt_all'] = {'action': 'stop_move'}
+        tool['multiInstance'] = False
+        return tool
+
+    def _sample(self):
+        q, captured, stamp = self.bundle.sensors.joint_positions()
+        return _head_target([math.degrees(v) for v in q[18:20]]), captured, stamp
+
+    def dispatch(self, action, args):
+        if action in ('cancel', 'stop'):
+            return self.stop()
+        if action in ('start', 'stop_move'):
+            return super().dispatch(action, args)
+        if action == 'info':
+            with self.tracker.lock:
+                owner = self.tracker._active.get(self.CHANNEL)
+                active = owner and owner[1] == self.PREFIX
+                status = {'state': 'executing' if active else 'ready',
+                          'motion_enabled': self.state.motion_enabled,
+                          'head_owner': owner[1] if owner else None,
+                          'gesture': self._gesture if active else None,
+                          'limits_deg': {name: [lo, hi] for name, lo, hi in HEAD_LIMITS_DEG},
+                          'control_ownership': self.bundle.control_ownership()}
+                try:
+                    (yaw, pitch), _, _ = self._sample()
+                    status['measured_deg'] = {'yaw': yaw, 'pitch': -pitch}
+                except (RuntimeError, ValueError, ConnectionError) as exc:
+                    status.update(state='error', error=_safe_log(str(exc)))
+                return status
+        if action not in gestures.MOTIONS:
+            return {'state': 'error', 'error': 'unknown head gesture action'}
+        self._request_context.epoch = self._cancel_epoch
+        if not self._admitting.acquire(blocking=False):
+            return {'state': 'error', 'error': 'head gesture preparation is busy'}
+        try:
+            return super().dispatch(action, args)
+        finally:
+            self._admitting.release()
+
+    def response_sent(self, action_id):
+        if isinstance(action_id, gestures.AcceptedGesture):
+            self.tracker.responses.release(action_id)
+
+    def _dispatch(self, action, args):
+        speed, points = gestures.plan(action, args)
+        for target, _ in points:
+            _head_target(target)
+
+        def validate():
+            # Re-read the start after any controller preparation. A local stop
+            # also invalidates a request still waiting for chassis startup.
+            nonlocal start
+            if self._request_context.epoch != self._cancel_epoch:
+                raise InterruptedError('head gesture cancelled during preparation')
+            start, _, _ = self._sample()
+
+        def begin():
+            # Called after tracker.begin while the shared motion lock is held.
+            self.bundle.zero_head()
+            self._generation = self.ros1.connection[1]
+            self._gesture = action
+            self._done = self.tracker._active[self.CHANNEL][2]
+
+        start = None
+        aid, cancelled, generation, issued, preparation = self.bundle.start_motion(
+            self.CHANNEL, self.PREFIX, self.ALLOWED_MODES, begin, validate,
+            request_epoch=self._request_context.stop_epoch, notify=False)
+        if action != 'reset' and gestures.distance(start, gestures.HOME) > 1.:
+            points.insert(0, (gestures.HOME, 0.))
+        # A synchronous refusal (including thread startup failure) must not
+        # emit ACP for an ID the caller never received.
+        with self.tracker.lock:
+            if cancelled.is_set():
+                raise InterruptedError('head gesture cancelled before admission')
+            try:
+                threading.Thread(target=self._run, name='kuavo-head-gesture', daemon=True,
+                                 args=(aid, cancelled, generation, issued, action, speed, start, points)).start()
+                self.tracker.admit(self.CHANNEL, aid)
+            except Exception:
+                self.tracker.cancel(self.CHANNEL, 'worker start failed', status='error')
+                raise
+        return {'state': 'executing', 'action_id': gestures.AcceptedGesture(aid), 'gesture': action,
+                'speed': speed, 'peak_speed_deg_s': gestures.SPEEDS[speed], 'control_preparation': preparation}
+
+    def _checked_pose(self, generation):
+        self.state.require_motion(self.ALLOWED_MODES)
+        if self.ros1.connection != (True, generation):
+            raise ConnectionError('connection changed during head gesture')
+        return self._sample()
+
+    def _send(self, pose):
+        try:
+            self.bundle.head_position(_head_target(pose))
+        except Exception:
+            self.state.motion_blocked = self.state.motion_send_uncertain = True
+            raise
+
+    def stop(self):
+        # Idle lifecycle calls must not wait behind another card's publish.
+        if not self._admitting.locked() and (self._done is None or self._done.is_set()):
+            return {'state': 'idle'}
+        with self.tracker.lock:
+            self._cancel_epoch += 1
+            pending = self.bundle._transition
+            active = self.tracker._active.get(self.CHANNEL)
+            if active and active[1] == self.PREFIX:
+                try:
+                    measured, _, _ = self._checked_pose(self._generation)
+                    self._send(measured)
+                except Exception as exc:
+                    reason = _safe_log(str(exc))
+                else:
+                    self.tracker.cancel(self.CHANNEL, 'head_gesture_cancelled')
+                    return {'state': 'idle', 'hold_sent': True, 'physical_stop_confirmed': False}
+            elif not pending or pending.get('tool') != self.PREFIX:
+                return {'state': 'idle'}
+        # Only interrupt this card's own in-flight resume. Never wait for a
+        # service under tracker.lock or pause a successor that won the race.
+        if active and active[1] == self.PREFIX:
+            self.bundle.pause(reason, status='error', expected=(self.CHANNEL, active[0]))
+            return {'state': 'error', 'error': reason, 'physical_stop_confirmed': False}
+        result = self.bundle.pause('gesture_preparation_cancelled', expected_transition=pending)
+        return result if result.get('error') else {'state': 'idle'}
+
+    def _run(self, aid, cancelled, generation, issued, action, speed, command, points):
+        worst = 0.
+        try:
+            for index, (target, hold) in enumerate(points):
+                # Bound the stable-residual allowance by the motion size. Even
+                # the smallest gesture must actually leave centre and return.
+                amplitude = max(gestures.distance(command, gestures.HOME),
+                                gestures.distance(target, gestures.HOME))
+                for frame in gestures.segment(command, target, speed):
+                    if cancelled.wait(gestures.PERIOD):
+                        return
+                    with self.tracker.lock:
+                        if not self.tracker.current(self.CHANNEL, aid):
+                            return
+                        measured, _, stamp = self._checked_pose(generation)
+                        if time.monotonic() - issued > gestures.RUN_TIMEOUT:
+                            raise TimeoutError('head gesture time budget exceeded')
+                        if gestures.distance(measured, command) > gestures.MAX_TRACKING_DEG:
+                            raise RuntimeError('head gesture tracking error exceeds software limit')
+                        self._send(frame)
+                        command = frame
+                # Check every peak. A final home reading alone is not evidence
+                # of movement. Scan dwell starts only after verified arrival.
+                final = index == len(points) - 1
+                result = self._settle(aid, cancelled, generation, stamp, target, hold,
+                                      min(5., .4 * amplitude), final)
+                if result is None:
+                    return
+                measured, error = result
+                worst = max(worst, error)
+            self.tracker.finish(self.CHANNEL, aid, self.PREFIX, 'completed', {
+                'gesture': action, 'completion_basis': 'measured_head_gesture',
+                'measured_convergence': worst <= 1., 'approximate': worst > 1.,
+                'max_waypoint_error_deg': round(worst, 4),
+                'measured_deg': {'yaw': measured[0], 'pitch': -measured[1]}})
+        except Exception as exc:
+            self.bundle.pause(_safe_log(str(exc)), status='error', expected=(self.CHANNEL, aid))
+
+    def _settle(self, aid, cancelled, generation, stamp, target, hold, tolerance, final):
+        sent = time.monotonic()
+        exact, plateau = _StableFeedback(.3), _StableFeedback(1.)
+        reached = None
+        while not cancelled.wait(.02):
+            with self.tracker.lock:
+                if not self.tracker.current(self.CHANNEL, aid):
+                    return
+                measured, captured, current = self._checked_pose(generation)
+                now = time.monotonic()
+                error = gestures.distance(measured, target)
+                if now - sent > gestures.SETTLE_TIMEOUT + hold:
+                    raise TimeoutError(f'head gesture missed target {target}, error_deg={error:.2f}')
+                if current <= stamp or captured < sent:
+                    continue
+                stamp = current
+                if error > 1.:
+                    exact.reset()
+                if error > tolerance:
+                    plateau.reset()
+                close = error <= 1. and (not final or exact.update(measured, current / 1e9, now))
+                near = error <= tolerance and plateau.update(measured, current / 1e9, now)
+                if not (close or near):
+                    reached = None
+                    continue
+                if reached is None:
+                    reached = (captured, now)
+                if min(captured - reached[0], now - reached[1]) >= hold:
+                    return measured, error
+
+
 class KuavoBundle:
     def __init__(self, config, namespace, ros1, ros2_node, media_factory=None):
         motion_enabled = config.get("motion_enabled", True)
         if type(motion_enabled) is not bool:
             raise ValueError("motion_enabled must be a YAML boolean")
         plugins_cfg = config.get('plugins', {})
+        gesture_cfg = plugins_cfg.get('head_gesture', {})
+        gesture_enabled = gesture_cfg.get('enabled', True) if isinstance(gesture_cfg, dict) else None
+        if type(gesture_enabled) is not bool:
+            raise ValueError('plugins.head_gesture.enabled must be a YAML boolean')
         capture_config = plugins_cfg.get('vision_capture', {})
         capture_enabled = capture_config.get('enabled', True) if isinstance(capture_config, dict) else None
         if type(capture_enabled) is not bool:
@@ -1270,6 +1506,12 @@ class KuavoBundle:
         if self._teaching_loaded:
             self._enabled.add('kuavo5w_teaching')
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}
+        # Follow the existing head allowlist on upgrades. Startup is read-only.
+        if 'head' in self._enabled and gesture_enabled:
+            self.plugins.append(HeadGesturePlugin(self))
+            self._enabled.add('head_gesture')
+        else:
+            self._enabled.discard('head_gesture')
         self._auto_start = [aliases.get(name, name) for name in self._auto_start if name not in ('state', 'switch_mode', 'waist', 'mic')]
         # Existing configurations keep their RGB allowlist. Exposing capture
         # does not start a sensor or record anything at boot. Unlike teleop,
@@ -1289,6 +1531,10 @@ class KuavoBundle:
 
     def zero_head(self):
         self.ros1.publish("/cmd_head_vel", "kuavo_msgs/robotHeadMotionData", {"joint_data": [0.0, 0.0]})
+
+    def head_position(self, target_deg):
+        self.ros1.publish('/robot_head_motion_data', 'kuavo_msgs/robotHeadMotionData',
+                          {'joint_data': target_deg})
 
     def _new_transition(self, action):
         # Caller holds tracker.lock. A stop may supersede any older transition.
