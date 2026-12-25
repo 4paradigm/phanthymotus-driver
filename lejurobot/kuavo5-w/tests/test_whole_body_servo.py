@@ -576,7 +576,10 @@ def test_partial_lease_failure_holds_and_pauses_bundle():
         assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         info = _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1, timeout_s=1.0)
         assert info["paused"] is True
-        assert any(r == "whole_body_servo_failure" for r, _, _ in bundle.pause_calls)
+        # Secondary 'head' failed BEFORE primary 'arms' published: zero frames published,
+        # no whole_body_servo lease leaked, and bundle stays unpaused (failure kept local).
+        assert bundle.ros1.published == []
+        assert all(owner != "whole_body_servo" for _, owner in bundle.tracker._active.values())
         assert "arms" not in bundle.tracker._active
     finally:
         servo.close()

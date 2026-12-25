@@ -264,7 +264,10 @@ def build_descriptor(
         # support_radius_m is intentionally omitted unless derived from runtime footprint
         # so downstream CoM guard stays explicitly off rather than asserting a guessed radius.
         "floor_z_m": 0.0,
-        # Adjacent 2-hop structural links whose mechanical housing spacing is <20 mm by design
+        # Measured directly on Kuavo 5-W #026 runtime URDF (v63): these 5 adjacent 2-hop
+        # structural housing link pairs have constant <20 mm mechanical housing spacing across
+        # the full joint range (base_link/leg_link knee pivot housing, and forearm/wrist housings
+        # zarm_{l,r}{4,5}_link vs zarm_{l,r}{6,7}_link).
         "disabled_collision_pairs": [
             ["base_link", "leg_link"],
             ["zarm_l5_link", "zarm_l7_link"],
@@ -541,17 +544,66 @@ class WholeBodyServo:
             except InterruptedError:
                 return
 
-        lease = self.bundle.start_motion(
-            _PRIMARY_CHANNEL,
-            self.PREFIX,
-            (CARD_CONTROL_MODE,),
-            _publish_initial,
-            _validate,
-            request_epoch=self._epoch,
-            notify=False,
-        )
+        # Acquire secondary channels (lower_body, head) with a no-op publish BEFORE acquiring
+        # primary 'arms' with _publish_initial, so all three channels are owned before the first
+        # 20-DoF frame is published across /lb_leg_traj, /kuavo_arm_traj, /robot_head_motion_data.
+        tracker = getattr(self.bundle, "tracker", None)
+        secondary_leases: dict[str, int] = {}
+
+        def _finish_leases(lease_map: dict[str, int], reason: str) -> None:
+            if tracker is None or not hasattr(tracker, "finish"):
+                return
+            for ch_name, aid_val in lease_map.items():
+                try:
+                    tracker.finish(ch_name, aid_val, self.PREFIX, reason, {"state": reason})
+                except Exception:
+                    pass
+
+        def _validate_primary():
+            with self._lock:
+                if (
+                    self._paused
+                    or not self._running
+                    or self._epoch != getattr(self.bundle, "_stop_epoch", 0)
+                    or (expected_session is not None and self._session != expected_session)
+                ):
+                    raise InterruptedError("whole_body_servo superseded by stop")
+            if self._measured_q20() is None:
+                raise RuntimeError("measured 20-DoF joint baseline unavailable")
+
+        try:
+            first_sec = True
+            for ch in _TRACKER_CHANNELS:
+                if ch == _PRIMARY_CHANNEL:
+                    continue
+                sec_lease = self.bundle.start_motion(
+                    ch,
+                    self.PREFIX,
+                    (CARD_CONTROL_MODE,),
+                    lambda: None,
+                    _validate if first_sec else None,
+                    request_epoch=self._epoch,
+                    notify=False,
+                )
+                first_sec = False
+                secondary_leases[ch] = sec_lease[0]
+            lease = self.bundle.start_motion(
+                _PRIMARY_CHANNEL,
+                self.PREFIX,
+                (CARD_CONTROL_MODE,),
+                _publish_initial,
+                _validate_primary,
+                request_epoch=self._epoch,
+                notify=False,
+            )
+        except Exception:
+            _finish_leases(secondary_leases, "cancelled")
+            raise
+
         primary_aid, _, generation, *_ = lease
-        # Atomically check pause/stop fence and commit primary lease under ONE lock
+        all_leases = dict(secondary_leases)
+        all_leases[_PRIMARY_CHANNEL] = primary_aid
+        # Atomically check pause/stop fence and commit all three leases under ONE lock
         # so preempt()/pause()/mark_paused() cannot slip between check and commit.
         with self._lock:
             superseded = (
@@ -561,63 +613,13 @@ class WholeBodyServo:
                 or (expected_session is not None and self._session != expected_session)
             )
             if not superseded:
-                self._leases = {_PRIMARY_CHANNEL: primary_aid}
+                self._leases = all_leases
                 self._generation = generation
         if superseded:
-            if published_initial:
-                self._hold()
-            tracker = getattr(self.bundle, "tracker", None)
-            if tracker is not None and hasattr(tracker, "finish"):
-                try:
-                    tracker.finish(_PRIMARY_CHANNEL, primary_aid, self.PREFIX, "preempted", {"state": "preempted"})
-                except Exception:
-                    pass
+            # Never call _hold() when superseded: preempt()/pause() already held & released,
+            # and another card (e.g. leg.move_joints) may already own /lb_leg_traj.
+            _finish_leases(all_leases, "preempted")
             raise InterruptedError("whole_body_servo superseded during start_motion")
-        secondary_leases: dict[str, int] = {}
-        tracker = getattr(self.bundle, "tracker", None)
-        try:
-            for ch in _TRACKER_CHANNELS:
-                if ch == _PRIMARY_CHANNEL:
-                    continue
-                sec_lease = self.bundle.start_motion(
-                    ch,
-                    self.PREFIX,
-                    (CARD_CONTROL_MODE,),
-                    lambda: None,
-                    request_epoch=self._epoch,
-                    notify=False,
-                )
-                secondary_leases[ch] = sec_lease[0]
-        except Exception:
-            if tracker is not None and hasattr(tracker, "finish"):
-                for ch, aid in secondary_leases.items():
-                    try:
-                        tracker.finish(ch, aid, self.PREFIX, "cancelled", {"state": "cancelled"})
-                    except Exception:
-                        pass
-            raise
-
-        # Re-check pause/stop/session fence under _lock BEFORE committing secondary leases
-        # so a concurrent preempt()/pause()/mark_paused() cannot leak lower_body/head leases.
-        with self._lock:
-            superseded_after = (
-                self._paused
-                or not self._running
-                or self._epoch != getattr(self.bundle, "_stop_epoch", 0)
-                or (expected_session is not None and self._session != expected_session)
-                or _PRIMARY_CHANNEL not in self._leases
-            )
-            if not superseded_after:
-                self._leases.update(secondary_leases)
-        if superseded_after:
-            if tracker is not None and hasattr(tracker, "finish"):
-                for ch, aid in secondary_leases.items():
-                    try:
-                        tracker.finish(ch, aid, self.PREFIX, "preempted", {"state": "preempted"})
-                    except Exception:
-                        pass
-            self._hold()
-            raise InterruptedError("whole_body_servo superseded during secondary lease acquisition")
 
     def _check_live_ownership_locked(self) -> None:
         if self._dry_run:

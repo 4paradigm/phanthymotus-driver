@@ -255,11 +255,11 @@ class ControlOwnershipTests(unittest.TestCase):
         return _Msg()
 
     def test_whole_body_servo_acquires_three_channels_on_real_bundle_and_keeps_base_independent(self):
-        self.ros.raw()
         servo, json_mod = self._make_real_whole_body_servo()
+        self.ros.raw()
         try:
             res = servo.dispatch('start', {'input_topic': '/actucore/spatial/cmd'})
-            self.assertEqual(res['state'], 'ready')
+            self.assertEqual(res['state'], 'ready', res)
             # Refresh simulated sensor timestamp after start (first rclpy import in container can exceed 0.3s)
             self.ros.raw()
             q0, _, _ = self.bundle.sensors.joint_positions()
@@ -280,10 +280,11 @@ class ControlOwnershipTests(unittest.TestCase):
             self.release_all()
 
     def test_whole_body_servo_preempt_and_stale_frame_on_real_start_motion(self):
-        self.ros.raw()
         servo, json_mod = self._make_real_whole_body_servo()
+        self.ros.raw()
         try:
-            self.assertEqual(servo.dispatch('start', {'input_topic': '/actucore/spatial/cmd'})['state'], 'ready')
+            res = servo.dispatch('start', {'input_topic': '/actucore/spatial/cmd'})
+            self.assertEqual(res['state'], 'ready', res)
             self.ros.raw()
             q0, _, _ = self.bundle.sensors.joint_positions()
             # 1. Preempt inside real start_motion (while real tracker.lock RLock is active) must NOT latch uncertain
