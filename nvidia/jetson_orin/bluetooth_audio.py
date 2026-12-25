@@ -29,6 +29,14 @@ UUID_HEADSET_HS = "00001131"
 UUID_HANDSFREE = "0000111e"
 UUID_HANDSFREE_AG = "0000111f"
 
+# Adapter A2DP audio UUIDs: PulseAudio registers 1108/111f even when bluetoothd
+# runs with `--noplugin=audio,a2dp,avrcp`, whereas 110a (Audio Source) is only
+# advertised when BlueZ's a2dp/audio plugin is actually active.
+ADAPTER_A2DP_UUID_PREFIXES = frozenset({
+    UUID_AUDIO_SOURCE,
+    UUID_AUDIO_SINK,
+})
+
 ADAPTER_AUDIO_UUID_PREFIXES = frozenset({
     UUID_AUDIO_SOURCE,
     UUID_AUDIO_SINK,
@@ -348,7 +356,9 @@ def evaluate_adapter_readiness(adapter_props: dict[str, Any] | None) -> Bluetoot
     address = str(adapter_props.get("Address") or "")
     uuids = tuple(str(u).strip().lower() for u in (adapter_props.get("UUIDs") or ()) if u)
     prefixes = {_uuid_prefix(u) for u in uuids}
-    audio_enabled = bool(prefixes.intersection(ADAPTER_AUDIO_UUID_PREFIXES))
+    # Require A2DP (110a/110b) on the adapter: HFP/HSP (1108/111f) can be
+    # registered by PulseAudio even while bluetoothd has --noplugin=audio,a2dp,avrcp.
+    audio_enabled = bool(prefixes.intersection(ADAPTER_A2DP_UUID_PREFIXES))
     if not audio_enabled:
         return BluetoothReadiness(
             available=False,

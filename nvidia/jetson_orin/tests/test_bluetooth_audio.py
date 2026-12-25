@@ -137,6 +137,18 @@ class BluetoothAudioTests(unittest.TestCase):
         self.assertFalse(readiness.bluetoothd_audio_enabled)
         self.assertIn("enable_bluetooth_audio.sh", readiness.error)
 
+        # Even if PulseAudio registers HFP/HSP (1108/111f), missing A2DP (110a)
+        # still indicates bluetoothd --noplugin=audio,a2dp,avrcp is active.
+        hfp_only_adapter = {
+            **stock_jetpack_adapter,
+            "UUIDs": [
+                *stock_jetpack_adapter["UUIDs"],
+                "00001108-0000-1000-8000-00805f9b34fb",
+                "0000111f-0000-1000-8000-00805f9b34fb",
+            ],
+        }
+        self.assertFalse(evaluate_adapter_readiness(hfp_only_adapter).available)
+
         enabled_adapter = {
             **stock_jetpack_adapter,
             "UUIDs": [

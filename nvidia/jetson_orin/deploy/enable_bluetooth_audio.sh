@@ -36,9 +36,13 @@ fi
 
 echo "[2/4] 配置 bluetooth.service 覆盖项以启用 audio/a2dp/avrcp 插件 ..."
 mkdir -p /etc/systemd/system/bluetooth.service.d
-cat > /etc/systemd/system/bluetooth.service.d/99-enable-audio.conf <<'EOF'
+# Remove legacy drop-in name that sorted before NVIDIA's nv-bluetooth-service.conf ('9' < 'n').
+rm -f /etc/systemd/system/bluetooth.service.d/99-enable-audio.conf
+# Same filename as /usr/lib/systemd/system/bluetooth.service.d/nv-bluetooth-service.conf
+# completely shadows NVIDIA's --noplugin=audio,a2dp,avrcp override in systemd.
+cat > /etc/systemd/system/bluetooth.service.d/nv-bluetooth-service.conf <<'EOF'
 [Service]
-# Override NVIDIA's nv-bluetooth-service.conf which disables audio,a2dp,avrcp.
+# Override NVIDIA's /usr/lib drop-in which disables audio,a2dp,avrcp.
 ExecStart=
 ExecStart=/usr/lib/bluetooth/bluetoothd
 EOF
