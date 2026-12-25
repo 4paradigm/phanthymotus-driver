@@ -104,7 +104,9 @@ plugins:
   loco_relative_move:
     # Fleet default for hardware-verified Panther call-shaped motion cards
     # (matches base_drive, base_servo, arm_control, head, and head_gesture;
-    # verified on Beijing 3F Panther Pro in VALIDATION.md).
+    # verified on Beijing 3F Panther Pro in VALIDATION.md). Enabling here only
+    # exposes the card to Canvas/LLM; the chassis remains inert until an
+    # explicit move is dispatched.
     enabled: true
     # Pure /odom local closed-loop relative displacement (no LiDAR obstacle avoidance).
     # Anchored to existing Panther contracts: max_linear_mps/max_angular_deg_s/publish_rate_hz/

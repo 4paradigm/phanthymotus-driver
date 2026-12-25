@@ -433,6 +433,30 @@ class ClosedLoopConvergenceTest(unittest.TestCase):
         self.assertLessEqual(result["error"]["position_m"], 0.03)
         self.assertLessEqual(abs(result["error"]["yaw_deg"]), 2.0)
 
+    def test_shipped_default_stop_publish_duration_holds_for_1s(self):
+        clock = FakeClock()
+        device = SimulatedPantherBase(clock)
+        device._cfg["plugins"]["base_drive"]["stop_publish_duration_s"] = 1.0
+        completions = []
+        done = threading.Event()
+        plugin = LocoRelativeMovePlugin(
+            device,
+            {"enabled": True, "stop_publish_duration_s": 1.0, "response_barrier_s": 0.5},
+            notify=lambda aid, st, res, tool: (completions.append((aid, st, res, tool)), done.set()),
+            clock=device.clock.monotonic,
+            sleep=device.step_sleep,
+        )
+        device._loco_relative_move = plugin
+        reply = plugin.dispatch("move", {"x": 0.2})
+        plugin.response_sent(reply["action_id"])
+        self.assertTrue(done.wait(5.0))
+        _, status, result, _ = completions[-1]
+        self.assertEqual(status, "completed")
+        self.assertTrue(result["stop_confirmed"])
+        # At 20 Hz over the shipped 1.0 s stop hold, at least 20 matched zeros are published.
+        self.assertGreaterEqual(result["zero_commands_sent"], 20)
+        self.assertEqual(device.commands[-20:], [(0.0, 0.0, 0.0)] * 20)
+
     def test_10hz_odom_with_20hz_control_loop_converges_cleanly(self):
         clock = FakeClock()
         device = SimulatedPantherBase(clock)
@@ -816,7 +840,9 @@ class ArbitrationCancelAndAcpTest(unittest.TestCase):
             auto_release_response=False,
         )
         reply = plugin.dispatch("move", {"x": 0.2})
-        # Even after the fast simulated move finishes, ACP notify waits for response_sent.
+        # An unmarked plain str must NOT release the completion barrier.
+        plugin.response_sent(str(reply["action_id"]))
+        # Even after the fast simulated move finishes, ACP notify waits for AdmittedAction.
         self.assertFalse(done.wait(0.15))
         self.assertEqual(completions, [])
         plugin.response_sent(reply["action_id"])

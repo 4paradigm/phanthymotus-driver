@@ -528,11 +528,9 @@ class LocoRelativeMovePlugin:
             return self._active is not None or self._stop_unconfirmed
 
     def response_sent(self, action_id) -> None:
-        """Release the ACP completion barrier once the MCP response is written."""
+        """Release the ACP completion barrier only for marked admitted actions."""
         if isinstance(action_id, AdmittedAction):
             self._completion_gate.release(str(action_id))
-        elif isinstance(action_id, str) and action_id:
-            self._completion_gate.release(action_id)
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action in ("start", "info"):
@@ -818,11 +816,9 @@ class LocoRelativeMovePlugin:
         vy = max(-self._hard_linear_mps, min(self._hard_linear_mps, vy))
         wz = max(-self._hard_angular_rad_s, min(self._hard_angular_rad_s, wz))
         try:
-            matched = self.device.relative_move_publish(vx, vy, wz)
+            self.device.relative_move_publish(vx, vy, wz)
         except Exception as exc:
             raise MotionAbort("command_failed", f"{type(exc).__name__}: {exc}") from exc
-        if any((vx, vy, wz)) and not matched:
-            raise MotionAbort("subscriber_lost", "base command subscriber disappeared during motion")
 
     def _confirm_zero_stop(self) -> tuple[bool, int, str | None]:
         """Synchronously confirm zero-velocity stop before releasing chassis ownership.
