@@ -857,7 +857,6 @@ class A3Nodes:
         self.values = {}
         self._skill_status_received_at = 0.0
         self._skill_state_subscriber = None
-        self._json_stream_pubs = {}
 
         self._String = String
         self._JointState = JointState
@@ -995,8 +994,7 @@ class A3Nodes:
                 except ImportError as exc:
                     print(f"[spatial_map] map cloud projection unavailable: {exc}", flush=True)
 
-        def mirror(key, msg_type, robot_topic, fmt, qos=None, json_filter=None,
-                   re_encode=None):
+        def mirror(key, msg_type, robot_topic, fmt, qos=None, re_encode=None):
             core_topic = _core_topic(namespace, key)
             as_json = fmt == "data/json"
             if key == "lidar_cloud":
@@ -1008,8 +1006,6 @@ class A3Nodes:
             else:
                 core_msg_type = msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, 5)
-            if as_json:
-                self._json_stream_pubs[key] = pub
 
             def callback(msg):
                 if (re_encode is not None or key in ("lidar_cloud", "mic", "ext_mic")
@@ -1030,11 +1026,6 @@ class A3Nodes:
                     # IMU data changes, otherwise the model stays at the
                     # orientation captured when the last joint packet arrived.
                     self._publish_joint_streams()
-                elif key in ("battery", "estop"):
-                    count = self._media_received.get(key, 0) + 1
-                    self._media_received[key] = count
-                    if count == 1 or count % 100 == 0:
-                        print(f"[state] received={count} key={key} topic={robot_topic}", flush=True)
                 if (self._map_projector and self.map_cloud_active
                         and key in ("lidar_cloud", "camera_chest_front_d457_depth")):
                     self._map_projector.observe("lidar" if key == "lidar_cloud" else "depth", msg)
@@ -1081,7 +1072,7 @@ class A3Nodes:
                     return
                 if as_json:
                     try:
-                        value = json_filter(msg) if json_filter else jsonable(msg)
+                        value = jsonable(msg)
                     except Exception as exc:
                         count = self._stream_errors.get(key, 0) + 1
                         self._stream_errors[key] = count
@@ -1213,13 +1204,59 @@ class A3Nodes:
         if self._pb is not None and wrapper_type is not None:
             bms_topic = "/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel"
             estop_topic = "/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel"
+
+            def subscribe_slow_state(key, robot_topic, decoder, publish_on_change=False):
+                core_topic = _core_topic(namespace, key)
+                pub = self.core.create_publisher(String, core_topic, 5)
+                received = 0
+                last_handled_at = None
+                last_state = None
+
+                def on_state(msg):
+                    nonlocal received, last_handled_at, last_state
+                    received += 1
+                    if received == 1 or received % 6000 == 0:
+                        print(f"[state] received={received} key={key} topic={robot_topic}", flush=True)
+                    now = time.monotonic()
+                    due = last_handled_at is None or now - last_handled_at >= 1.0
+                    if not due and not publish_on_change:
+                        return
+                    try:
+                        value = decoder(msg)
+                    except Exception as exc:
+                        if not publish_on_change:
+                            last_handled_at = now
+                        count = self._stream_errors.get(key, 0) + 1
+                        self._stream_errors[key] = count
+                        if count == 1 or count % 100 == 0:
+                            print(f"[state] decode failed key={key} topic={robot_topic} "
+                                  f"count={count} error={exc}", flush=True)
+                        return
+                    if publish_on_change:
+                        # Publish estop transitions immediately instead of waiting for the 1 Hz
+                        # cadence; exclude header_* timestamps so steady state stays at 1 Hz.
+                        state = {k: v for k, v in value.items() if not k.startswith("header_")}
+                        if not due and state == last_state:
+                            return
+                    output = self._String()
+                    output.data = json.dumps(value, ensure_ascii=False)
+                    pub.publish(output)
+                    last_handled_at = now
+                    if publish_on_change:
+                        last_state = state
+
+                # Separate mutually exclusive groups stop high-rate odom/IMU on the
+                # default group from starving BMS/estop and keep the two isolated.
+                group = MutuallyExclusiveCallbackGroup()
+                self.robot.create_subscription(
+                    wrapper_type, robot_topic, on_state, sensor_qos, callback_group=group)
+                self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": "data/json"}
+
             # BMS/emergency writers on the robot use the sensor-data
             # (BEST_EFFORT) profile.  Do not force RELIABLE here: DDS treats
             # that as incompatible and the state stream then stays empty.
-            mirror("battery", wrapper_type, bms_topic, "data/json",
-                   json_filter=self._decode_bms)
-            mirror("estop", wrapper_type, estop_topic, "data/json",
-                   json_filter=self._decode_emergency)
+            subscribe_slow_state("battery", bms_topic, self._decode_bms)
+            subscribe_slow_state("estop", estop_topic, self._decode_emergency, publish_on_change=True)
             print(f"[state] subscribed battery={bms_topic} estop={estop_topic}", flush=True)
         else:
             missing = "a3_aimdk protobuf" if self._pb is None else "ros2_plugin_proto RosMsgWrapper"
@@ -1228,12 +1265,6 @@ class A3Nodes:
         plugins_cfg = config.get("plugins", {})
         if plugins_cfg.get("auto_charging", {}).get("enabled"):
             self._start_skill_state(namespace)
-
-        # BMS and emergency channels are event/state reports, not high-rate
-        # sensors.  Republish the latest decoded value once per second so the
-        # dashboard stays fresh even when the robot only emits on change.
-        if hasattr(self.robot, "create_timer"):
-            self._slow_state_timer = self.robot.create_timer(1.0, self._republish_slow_states)
 
         self.audio_topics = {}
         self._audio_publishers = {}
@@ -1346,17 +1377,6 @@ class A3Nodes:
                     raise ValueError(f"未收到实时地图定位数据 ({issue})，请先检查定位与 DDS 配置")
                 self._localization_ready.wait(
                     min(0.05, remaining) if self._localization_relay is not None else remaining)
-
-    def _republish_slow_states(self):
-        with self.lock:
-            values = {key: self.values.get(key) for key in ("battery", "estop")}
-        for key, value in values.items():
-            pub = self._json_stream_pubs.get(key)
-            if pub is None or not value:
-                continue
-            output = self._String()
-            output.data = json.dumps(value, ensure_ascii=False)
-            pub.publish(output)
 
     def _audio_chunk(self, msg):
         out = self._AudioChunk()
@@ -1904,6 +1924,17 @@ class A3Nodes:
             wrapper = self._make_wrapper(topic, payload)
         publisher.publish(wrapper)
 
+    # Joint publishers whose holds run on one cancellable writer each:
+    # pub_attr -> (node attribute, writer kind, takes the cross-process arm lease).
+    _REPEAT_CHANNELS = {"arm_command_pub": ("_arm_repeat_channel", "arm", True),
+                        "neck_command_pub": ("_neck_repeat_channel", "joint", False)}
+
+    def stop_joint_channel(self, pub_attr):
+        """End the hold on one joint publisher; raises if its writer will not stop."""
+        channel = getattr(self, self._REPEAT_CHANNELS[pub_attr][0], None)
+        if channel is not None:
+            channel.stop()
+
     def publish_joint_command(self, pub_attr, positions, duration_ms=None, frame_id=""):
         """Publish a JointState command frame, repeating at 100 Hz for duration_ms.
 
@@ -1930,13 +1961,16 @@ class A3Nodes:
             msg.effort = [0.0] * len(names)
             return msg
 
-        if pub_attr == "arm_command_pub":
+        if pub_attr in self._REPEAT_CHANNELS:
             from agibot.A3.teleop_output import JointRepeatChannel
+            attr, kind, arm_writer = self._REPEAT_CHANNELS[pub_attr]
             # Serialise channel creation without holding the node lock across publish/join.
             with self.lock:
-                if not hasattr(self, "_arm_repeat_channel"):
-                    self._arm_repeat_channel = JointRepeatChannel(self.arm_output_lock)
-                channel = self._arm_repeat_channel
+                channel = getattr(self, attr, None)
+                if channel is None:
+                    # Only arm writers take the cross-process arm lease.
+                    channel = JointRepeatChannel(self.arm_output_lock if arm_writer else None, kind)
+                    setattr(self, attr, channel)
             channel.send(lambda: publisher.publish(frame()), int(duration_ms or 0))
             return
         publisher.publish(frame())
@@ -1973,33 +2007,32 @@ class A3Nodes:
         return bytes(data)
 
     def _decode_bms(self, msg):
-        if self._pb is None:
-            return self._wrapper_json(msg)
         channel = self._pb["bms"]()
-        try:
-            channel.ParseFromString(self._wrapper_bytes(msg))
-        except Exception:
-            self._log_pb_decode_failure("battery", msg)
-            return self._wrapper_json(msg)
-        return self._protobuf_flat_json(channel)
+        channel.ParseFromString(self._wrapper_bytes(msg))
+        raw = self._protobuf_json(channel)
+        timestamp = (raw.get("header") or {}).get("timestamp") or {}
+        packs = raw.get("bms_datas") or []
+        sample_time_s = int(timestamp.get("seconds") or 0)
+        out = {
+            "charger_connected": any(pack.get("charger_state") == "ChargerConnected" for pack in packs),
+            "charging": any(pack.get("power_supply_status") == "PowerSupplyStatus_CHARGING" for pack in packs),
+        }
+        if sample_time_s:
+            out["sample_time_s"] = sample_time_s
+        for index, pack in enumerate(packs):
+            out[f"pack{index}_soc_percent"] = pack.get("charge") or 0
+            out[f"pack{index}_voltage_v"] = (pack.get("voltage") or 0) / 1000
+            out[f"pack{index}_current_a"] = (pack.get("current") or 0) / 1000
+            out[f"pack{index}_temperature_c"] = (pack.get("temperature") or 0) / 10
+            abnormal = pack.get("abnormal_state")
+            if abnormal and abnormal != "PowerAbnormalStatus_NORMAL":
+                out[f"pack{index}_fault"] = abnormal
+        return out
 
     def _decode_emergency(self, msg):
-        if self._pb is None:
-            return self._wrapper_json(msg)
         channel = self._pb["estop"]()
-        try:
-            channel.ParseFromString(self._wrapper_bytes(msg))
-        except Exception:
-            self._log_pb_decode_failure("estop", msg)
-            return self._wrapper_json(msg)
+        channel.ParseFromString(self._wrapper_bytes(msg))
         return self._protobuf_flat_json(channel)
-
-    def _log_pb_decode_failure(self, key, msg):
-        count = self._stream_errors.get(key, 0) + 1
-        self._stream_errors[key] = count
-        if count == 1 or count % 100 == 0:
-            print(f"[state] protobuf decode failed key={key} count={count} "
-                  f"bytes={len(self._wrapper_bytes(msg))}", flush=True)
 
     @staticmethod
     def _protobuf_json(message):
@@ -2017,14 +2050,6 @@ class A3Nodes:
         flat = {}
         _flatten_json(nested, "", flat)
         return flat
-
-    @classmethod
-    def _wrapper_json(cls, msg):
-        return {
-            "serialization_type": str(getattr(msg, "serialization_type", "")),
-            "context": [str(item) for item in getattr(msg, "context", [])],
-            "data_size": len(cls._wrapper_bytes(msg)),
-        }
 
     def _start_skill_state(self, namespace):
         status_type = (self._pb or {}).get("skill")
@@ -2070,13 +2095,17 @@ class A3Nodes:
         with self.lock:
             return self.values.get(key, {})
 
-    def auto_charging_sample(self):
+    def skill_status_sample(self):
         with self.lock:
             # SkillPilot normally publishes every second. An old Idle cannot arm START.
             if time.monotonic() - self._skill_status_received_at > 5.0:
                 return self._skill_status_received_at, None
-            value = self.values.get("skill_status", {}).get("auto_charging")
-            return self._skill_status_received_at, value
+            status = self.values.get("skill_status")
+            return self._skill_status_received_at, (dict(status) if status else None)
+
+    def auto_charging_sample(self):
+        received_at, status = self.skill_status_sample()
+        return received_at, (status.get("auto_charging") if status else None)
 
     def _publish_joint_streams(self):
         with self._joint_cache_lock:
@@ -3335,8 +3364,9 @@ class LidarCloudPlugin:
 
 
 class BatteryPlugin:
-    """RosMsgWrapper protobuf stream. With the a3_aimdk wheel the payload is decoded
-    (bms_datas[1]=in-use pack, [0]=absent); without it the raw wrapper fields pass through."""
+    """RosMsgWrapper protobuf stream for A3's dual battery packs (bms_datas[0] and bms_datas[1],
+    which alternate during charging). Decoded at 1 Hz from the latest received message;
+    nothing is published while the topic is silent."""
 
     def __init__(self, nodes):
         self.nodes = nodes
@@ -3344,8 +3374,18 @@ class BatteryPlugin:
 
     def get_tool(self):
         if self.has_stream:
-            return _stream_tool("battery", self.nodes.streams["battery"], "电池状态流（电压/电流/电量/充电状态，双电池包）")
-        return tool("battery", "sensor", "电池状态（a3_aimdk protobuf 未加载）",
+            return _stream_tool(
+                "battery",
+                self.nodes.streams["battery"],
+                "Dual-pack battery state stream published at 1 Hz only when fresh BMS messages arrive "
+                "(silent when no messages are received). Fields: optional sample_time_s (int epoch seconds, "
+                "omitted when the message carries no timestamp), "
+                "charger_connected (bool), charging (bool), and per pack i: pack{i}_soc_percent (%), "
+                "pack{i}_voltage_v (V), pack{i}_current_a (A; positive=charging, negative=discharging), "
+                "pack{i}_temperature_c (C), and optional pack{i}_fault (present only on abnormal status). "
+                "The two packs take turns charging, so one pack may be idle or slightly discharging while the other charges.",
+            )
+        return tool("battery", "sensor", "Battery state stream (unavailable: a3_aimdk protobuf not loaded)",
                     topic_out=[{"topic": _core_topic(self.nodes.namespace, "battery"),
                                 "format": "data/json"}])
 
@@ -3378,9 +3418,14 @@ class EstopPlugin:
 
     def get_tool(self):
         if self.has_stream:
-            return _stream_tool("estop", self.nodes.streams["estop"],
-                                "急停状态流（有线/无线/软件急停 + 各类传感器报警）")
-        return tool("estop", "sensor", "急停状态（a3_aimdk protobuf 未加载）",
+            return _stream_tool(
+                "estop",
+                self.nodes.streams["estop"],
+                "Emergency-stop state stream (wired/wireless/software e-stop and sensor alarms), "
+                "published at 1 Hz during steady state, immediately when state changes, and silent "
+                "when no messages are received.",
+            )
+        return tool("estop", "sensor", "Emergency-stop state stream (unavailable: a3_aimdk protobuf not loaded)",
                     topic_out=[{"topic": _core_topic(self.nodes.namespace, "estop"),
                                 "format": "data/json"}])
 
@@ -3555,11 +3600,12 @@ class McModePlugin:
     RESOURCES = ["base", "leg", "arm_l", "arm_r", "hand_l", "hand_r", "waist", "head"]
 
     ACTIONS = {
-        "get_state": ([], "查询当前姿态、切换状态，以及 stand/lie_down 此刻是否可执行"),
-        "stand": ([], "起立到可控站立态 MOTION（经 skillpilot，与遥控器同链路："
-                      "[PD_STAND →] GET_UP → MOTION）；完成后 ACP 回报，已在 MOTION 时直接返回 done"),
-        "lie_down": ([], "从站立态躺下（经 skillpilot：LIE_DOWN → PASSIVE 零力矩），完成后 ACP 回报；"
-                         "已躺下时直接返回 done"),
+        "get_state": ([], "Query current posture, transition state, and whether stand/lie_down are currently available."),
+        "stand": ([], "Stand up to controllable MOTION posture via SkillPilot (same path as the remote: "
+                      "[PD_STAND ->] GET_UP -> MOTION); reports completion via ACP, or returns done immediately if already in MOTION."),
+        "lie_down": ([], "Lie down from standing via SkillPilot (LIE_DOWN -> PASSIVE zero-torque state); "
+                         "reports completion via ACP, or returns done immediately if already lying down. "
+                         "In PASSIVE state, auto_charging.charge_start is rejected because it requires MOTION."),
     }
 
     def __init__(self, nodes, loco=None):
@@ -3575,8 +3621,9 @@ class McModePlugin:
         schema["x-completion"] = {"actions": ["stand", "lie_down"],
                                   "timeout": self.COMPLETION_TIMEOUT_S}
         return tool("mc_mode", "actuator",
-                    "整机姿态：stand 起立到可控站立态 MOTION（其他运动卡的前提），lie_down 躺下，"
-                    "两者与遥控器同走 skillpilot；get_state 查看当前姿态与可执行动作",
+                    "Whole-body posture control: stand transitions to controllable MOTION posture (prerequisite for other motion cards), "
+                    "lie_down transitions to lying down, both via SkillPilot on the same path as the remote; "
+                    "get_state queries current posture and available actions.",
                     schema)
 
     def start(self):
@@ -4415,9 +4462,7 @@ class ArmControlPlugin:
         pass
 
     def stop(self):
-        channel = getattr(self.nodes, "_arm_repeat_channel", None)
-        if channel is not None:
-            channel.stop()
+        self.nodes.stop_joint_channel("arm_command_pub")
 
     def dispatch(self, action, args):
         if action == "start":
@@ -4586,12 +4631,16 @@ class HeadControlPlugin:
         pass
 
     def stop(self):
-        pass
+        self.nodes.stop_joint_channel("neck_command_pub")
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
+            try:
+                self.stop()
+            except RuntimeError as exc:
+                return {"state": "error", "error": str(exc)}
             return {"state": "idle"}
         if action == "info":
             return {"state": "ready"}
@@ -6468,7 +6517,7 @@ class AutoChargingPlugin:
     对应 SkillPilotService/AutoCharging。command 取
     AutoChargingCommand_START/STOP/RESET；trigger 为触发来源
     （AGENT=1 智能体发起 / AIMMASTER=2 App 手动 / LOW_POWER=3 / IDLE_TIMEOUT=4）。
-    失败后先 STOP 再 RESET 复位。
+    RESET 清除 Failed 状态并恢复 Idle。
 
     两把锁，职责分开，都不跨越对方持有：
 
@@ -6483,10 +6532,10 @@ class AutoChargingPlugin:
     """
 
     ACTIONS = {
-        "charge_start": ([], "启动自主充电流程（导航至充电桩并插枪）"),
-        "charge_stop": ([], "停止自主充电（导航中停止导航；充电中拔枪结束）"),
-        "reset": ([], "失败复位（在 charge_stop 之后调用，恢复 Idle 状态）"),
-        "state": ([], "读取原厂 MQTT 回充状态，未收到有效状态时返回 unknown"),
+        "charge_start": ([], "Start autonomous charging (navigate to the dock and plug in; requires MOTION posture and fresh Idle or Finished SkillPilotState)."),
+        "charge_stop": (["confirm"], "Stop autonomous charging (cancels navigation while docking; unplugs and ends charging when docked). Requires boolean confirm=true unless fresh SkillPilotState reports not charging."),
+        "reset": ([], "Clear Failed state and return to Idle."),
+        "state": ([], "Read SkillPilot MQTT auto-charging state; returns unknown when feedback is missing or older than 5 s."),
     }
 
     TRIGGERS = {"charge_start": "AutoChargingCommand_START",
@@ -6509,7 +6558,13 @@ class AutoChargingPlugin:
         self._stop_requested = False
 
     def get_tool(self):
-        schema = action_schema(self.ACTIONS, {})
+        schema = action_schema(self.ACTIONS, {
+            "confirm": {
+                "type": "boolean",
+                "description": "True when the user has confirmed this charge_stop; required unless fresh SkillPilotState reports not charging.",
+            },
+        })
+        schema["x-is-dangerous"] = True
         # 自主充电会驱动底盘导航到充电桩 —— 与 loco/controlled_spatial 同通道。
         schema["x-resource"] = "base"
         schema["x-completion"] = {"actions": ["charge_start", "charge_stop"],
@@ -6517,10 +6572,16 @@ class AutoChargingPlugin:
         # Keep the hook separate from the public action: Agent Core clears pending
         # actions immediately after an LLM call to an interrupt-bound action.
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "interrupt_charge"}}
-        return tool("auto_charging", "actuator", "自主充电控制（MDU SkillPilotService AutoCharging HTTP RPC；"
-                                                "启动依赖 SkillPilotState 状态反馈；失败后先 charge_stop 再 reset 复位）。"
-                                                "调用 stop 停止本卡片会下发 charge_stop，中断进行中的回充",
-                    schema)
+        return tool(
+            "auto_charging",
+            "actuator",
+            "Autonomous charging control via MDU SkillPilotService/AutoCharging HTTP RPC and SkillPilotState "
+            "MQTT feedback. charge_start requires MOTION posture and fresh Idle or Finished state; "
+            "charge_stop requires boolean confirm=true unless fresh SkillPilotState reports not charging "
+            "(card stop and motion interrupt do not require confirm); reset clears Failed state back to Idle; "
+            "lifecycle stop cancels an active charge_start.",
+            schema,
+        )
 
     def start(self):
         pass
@@ -6610,7 +6671,21 @@ class AutoChargingPlugin:
                 pending.stopping = True
                 pending.stop_in_flight = False
 
-    def _stop_charge(self, *, active_only=False):
+    @classmethod
+    def _is_known_not_charging(cls, status) -> bool:
+        if not status or status.get("auto_charging") == cls._CHARGING_STATE:
+            return False
+        battery = status.get("battery")
+        return isinstance(battery, str) and "NotCharging" in battery
+
+    def _stop_charge(self, *, active_only=False, confirm=None):
+        if not active_only and confirm is not True:
+            _, status = self.nodes.skill_status_sample()
+            if not self._is_known_not_charging(status):
+                return _rejected(
+                    "user_confirmation_required",
+                    "charge_stop is not confirmed, and the robot is charging or no fresh SkillPilotState shows that it is not charging",
+                )
         with self._lock:
             pending = self._pending
             starting = self._starting
@@ -6631,7 +6706,7 @@ class AutoChargingPlugin:
                             "reason": "charge start is in flight; stop will follow it"}
             # The start finished while this was deciding: fall through and stop
             # whatever it armed.
-            return self._stop_charge(active_only=active_only)
+            return self._stop_charge(active_only=active_only, confirm=confirm)
         if active_only:
             return {"state": "idle"}
         after = time.monotonic()
@@ -6717,7 +6792,7 @@ class AutoChargingPlugin:
         if action == "charge_start":
             return self._start_charge()
         if action == "charge_stop":
-            return self._stop_charge()
+            return self._stop_charge(confirm=(args or {}).get("confirm"))
         if action == "reset":
             with self._lock:
                 if self._pending is not None or self._starting:

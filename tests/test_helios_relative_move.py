@@ -18,6 +18,17 @@ DRIVER = Path(__file__).resolve().parents[1] / "rokae/helios"
 spec = importlib.util.spec_from_file_location("relative_move_worker", DRIVER / "relative_move_worker.py")
 worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)
+SDK_PYTHON = "/opt/sdk-python/bin/python3.12"  # what the card launches the worker with
+
+
+def worker_python():
+    """Run the worker on the interpreter it ships with. In the driver image pytest itself runs on
+    the ROS Python 3.10, which rejects the worker's -P option (added in 3.11) and exits at once."""
+    if os.access(SDK_PYTHON, os.X_OK):
+        return SDK_PYTHON
+    if sys.version_info < (3, 11):
+        pytest.skip(f"the worker needs {SDK_PYTHON} or Python >= 3.11 (-P)")
+    return sys.executable
 
 
 class Base:
@@ -371,7 +382,7 @@ def test_move_runs_the_worker_and_reports_completion():
     move, calls, procs, notified = card()
     reply = move.dispatch("move", {"x_m": 0.5, "yaw_deg": 90})
     assert reply["state"] == "running"
-    assert calls[0][1:3] == ["-P", str(DRIVER / "relative_move_worker.py")]
+    assert calls[0][:3] == [SDK_PYTHON, "-P", str(DRIVER / "relative_move_worker.py")]
     assert calls[0][5:8] == ["0.5", "0", "90"]
     assert move.dispatch("move", {"x_m": 1})["error"]
     procs[0].done.set()
@@ -490,7 +501,7 @@ def test_worker_keeps_stdout_and_returns_its_result_on_the_pipe(tmp_path):
     read_fd, write_fd = os.pipe()
     env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))}
     proc = subprocess.run(
-        [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+        [worker_python(), "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
          "0", "0", "0", "0.3", "30", "20", str(write_fd)],
         env=env, pass_fds=(write_fd,), capture_output=True, timeout=30)
     os.close(write_fd)
@@ -519,7 +530,7 @@ def test_worker_exits_even_if_the_sdk_blocks_interpreter_shutdown(tmp_path):
     read_fd, write_fd = os.pipe()
     env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))}
     proc = subprocess.run(
-        [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+        [worker_python(), "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
          "0", "0", "0", "0.3", "30", "20", str(write_fd)],
         env=env, pass_fds=(write_fd,), capture_output=True, timeout=15)
     os.close(write_fd)
@@ -538,29 +549,37 @@ def test_slow_setup_counts_against_the_move_budget(tmp_path):
     lib.mkdir()
     for name, body in FAKE_SDK.items():
         (lib / name).write_text(textwrap.dedent(body))
-    (lib / "nav.py").write_text(textwrap.dedent("""
+    # Timed inside the worker: interpreter start-up is slow in an emulated arm64 image.
+    times = tmp_path / "times"
+    (lib / "nav.py").write_text(textwrap.dedent(f"""
         import time
         class Vector3: pass
         class Twist: pass
+        def mark():
+            with open({str(times)!r}, "a") as f: f.write(f"{{time.monotonic()}}\\n")
         def has_nav_dev(): return True
         def set_third_speed_ctrl():
+            mark()
             time.sleep(1.5)
             return True
-        def close_third_speed_ctrl(): return True
+        def close_third_speed_ctrl():
+            mark()
+            return True
         def send_third_expected_speed(t): return True
     """))
     read_fd, write_fd = os.pipe()
     env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))}
-    started = time.monotonic()
     proc = subprocess.run(
-        [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+        [worker_python(), "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
          "0.5", "0", "0", "0.3", "30", "2.5", str(write_fd)],
         env=env, pass_fds=(write_fd,), capture_output=True, timeout=30)
-    elapsed = time.monotonic() - started
     os.close(write_fd)
     with os.fdopen(read_fd) as results:
         reply = json.loads(results.read())
+    assert proc.returncode == 0, proc.stderr
     assert reply["status"] == "error" and reply["result"]["stop_reason"] == "timeout"
+    acquiring, released = map(float, times.read_text().split())
+    elapsed = released - acquiring
     assert elapsed < 2.5 + 1.0, elapsed  # the base never moves in the fake SDK
 
 
@@ -589,7 +608,7 @@ def test_rejected_zero_speed_or_release_is_never_reported_as_completed(tmp_path,
     read_fd, write_fd = os.pipe()
     env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))}
     proc = subprocess.run(
-        [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+        [worker_python(), "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
          "0", "0", "0", "0.3", "30", "20", str(write_fd)],
         env=env, pass_fds=(write_fd,), capture_output=True, timeout=30)
     os.close(write_fd)
@@ -629,7 +648,7 @@ def test_stop_during_speed_control_acquisition_never_starts_the_controller(tmp_p
     read_fd, write_fd = os.pipe()
     env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))}
     proc = subprocess.run(
-        [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+        [worker_python(), "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
          "0.5", "0", "0", "0.3", "30", "20", str(write_fd)],
         env=env, pass_fds=(write_fd,), capture_output=True, timeout=30)
     os.close(write_fd)
@@ -669,7 +688,7 @@ def test_failed_acquire_zeroes_and_releases_control(tmp_path, acquire):
     read_fd, write_fd = os.pipe()
     env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))}
     proc = subprocess.run(
-        [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+        [worker_python(), "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
          "0.5", "0", "0", "0.3", "30", "20", str(write_fd)],
         env=env, pass_fds=(write_fd,), capture_output=True, timeout=30)
     os.close(write_fd)
@@ -873,7 +892,7 @@ def test_stop_only_worker_never_acquires_or_moves_without_feedback(tmp_path, fai
     read_fd, write_fd = os.pipe()
     try:
         proc = subprocess.run(
-            [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+            [worker_python(), "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
              "0", "0", "0", "0.3", "30", "15", str(write_fd), "stop_only"],
             env={**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))},
             pass_fds=(write_fd,), capture_output=True, timeout=20)
@@ -927,7 +946,7 @@ def _rejecting_worker(tmp_path, mode, odom):
             return False
     '''))
     read_fd, write_fd = os.pipe()
-    argv = [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+    argv = [worker_python(), "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
             "0.3", "0", "0", "0.3", "30", "15", str(write_fd)]
     if mode == "stop_only":
         argv[5:8] = ["0", "0", "0"]
@@ -1366,7 +1385,7 @@ def _braking_worker(tmp_path, resting):
         env[worker.RESTING_ENV] = json.dumps(resting)
     began = time.monotonic()
     proc = subprocess.run(
-        [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+        [worker_python(), "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
          "0", "0", "0", "0.3", "30", "20", str(write_fd)],
         env=env, pass_fds=(write_fd,), capture_output=True, timeout=30)
     os.close(write_fd)

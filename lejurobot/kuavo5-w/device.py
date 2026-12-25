@@ -26,6 +26,10 @@ from startup import StartupChecks
 from controlled_spatial import ControlledSpatialPlugin
 from spatial_map import SpatialMap
 from base_servo import BaseServo
+from head_servo import HeadServo
+from boot_remote import BootRemote
+from chassis_coordinator import ChassisCoordinator
+from upper_velocity_bridge import UpperVelocityBridge
 from base_limits import LINEAR_LIMIT, ANGULAR_LIMIT, SPEED_FRACTIONS
 
 
@@ -162,6 +166,8 @@ class RobotState:
                     in ('external', 'service') else None,
                 'error': _safe_log(value['error'], 100) if isinstance(value.get('error'), str) else None,
                 'meaning': 'boot_result_not_current_control_state'}
+            for key in ('boot_id', 'ready_age_s', 'g12_owner', 'g12_age_s', 'g12_neutral', 'g12_source_configured'):
+                self._controller_boot[key] = value.get(key)
             self._controller_boot_at = time.monotonic()
 
     def require_boot_complete(self):
@@ -290,6 +296,7 @@ class RobotState:
         Official rosbridge replays the publisher's latch on repeated subscribe.
         """
         connected, generation = self._sync_session()
+        definitive_failure = False
         try:
             if not connected:
                 raise ConnectionError('ROS bridge disconnected')
@@ -298,6 +305,7 @@ class RobotState:
             publishers = response.get('publishers')
             if (not isinstance(publishers, list) or len(publishers) != 1
                     or not isinstance(publishers[0], str) or not publishers[0]):
+                definitive_failure = True
                 raise RuntimeError('expected exactly one control-enable publisher')
             issued = time.monotonic()
             self.ros1.subscribe(ENABLE_TOPIC, 'std_msgs/Bool',
@@ -318,8 +326,12 @@ class RobotState:
         except Exception as exc:
             with self._lock:
                 if self._generation == generation:
-                    self._enable_verified_at = None
-                    self._enable_publishers = []
+                    # A missed refresh does not revoke an unexpired proof.
+                    # Publisher loss is definitive; timeouts still expire at
+                    # the original lease deadline, never extending it.
+                    if definitive_failure or not self._enable_trusted(time.monotonic()):
+                        self._enable_verified_at = None
+                        self._enable_publishers = []
                     self._enable_check_error = _safe_log(str(exc))
 
     def close(self):
@@ -373,6 +385,7 @@ class ActionTracker:
         self._no_completion = set()
         self._closed = False
         self._callbacks = queue.Queue()
+        self.on_completed = None
         self._worker = threading.Thread(target=self._deliver, daemon=True, name="acp-callbacks")
         self._worker.start()
 
@@ -407,6 +420,8 @@ class ActionTracker:
             if self.current(channel, action_id):
                 active = self._active.pop(channel)
                 active[2].set()
+                if channel == 'base' and status == 'completed' and self.on_completed is not None:
+                    self.on_completed(tool, result)
                 if action_id in self._no_completion:
                     self._no_completion.discard(action_id)
                 else:
@@ -474,6 +489,10 @@ class _UncertainMotionSend(RuntimeError):
     def __init__(self, channel, action_id, reason):
         super().__init__(_safe_log(reason))
         self.channel, self.action_id = channel, action_id
+
+
+class _ChassisHandoffHeld(RuntimeError):
+    """Background handoff failed, with chassis held and joint control preserved."""
 
 
 class _KuavoPlugin:
@@ -663,6 +682,10 @@ class _KuavoPlugin:
                         self.bundle.require_base_control(self.PREFIX)
                         if self.ros1.connection[1] != generation:
                             raise ConnectionError("connection changed during stopping")
+                        # Keep the explicit zero fresh until ownership is
+                        # released; a single frame falls back to MPC timeout
+                        # behaviour during most of this stop window.
+                        zero()
                         if time.monotonic() >= until:
                             self.tracker.finish(self.CHANNEL, aid, self.PREFIX, "completed", {
                                 "duration_s": duration, "completion_basis": "command_duration_and_vendor_watchdog",
@@ -1174,6 +1197,11 @@ class KuavoBundle:
         motion_enabled = config.get("motion_enabled", True)
         if type(motion_enabled) is not bool:
             raise ValueError("motion_enabled must be a YAML boolean")
+        plugins_cfg = config.get('plugins', {})
+        capture_config = plugins_cfg.get('vision_capture', {})
+        capture_enabled = capture_config.get('enabled', True) if isinstance(capture_config, dict) else None
+        if type(capture_enabled) is not bool:
+            raise ValueError('plugins.vision_capture.enabled must be a YAML boolean')
         self.ros1, self.namespace = ros1, namespace
         for topic, message_type in (
             ("/cmd_vel", "geometry_msgs/Twist"),
@@ -1192,7 +1220,8 @@ class KuavoBundle:
         self.startup_checks = StartupChecks(config.get('host_runtime', {}).get('enabled', True),
                                            config.get('provisioning', {}))
         self.peripherals = Peripherals(ros1, ros2_node, namespace, media_factory=media_factory,
-            camera_ensure=self.startup_checks.ensure_camera if self.startup_checks.enabled else None)
+            camera_ensure=self.startup_checks.ensure_camera if self.startup_checks.enabled else None,
+            laser_mount=config.get('sensors', {}).get('laser_mount'))
         self.speaker = Speaker(ros2_node, media_factory,
             ensure=self.startup_checks.ensure_speaker if self.startup_checks.enabled else None)
         self.microphones = Microphones(ros2_node, namespace, self.startup_checks.provisioner,
@@ -1209,9 +1238,9 @@ class KuavoBundle:
         self._remote_resume = None
         self._remote_mode = None
         self._stop_epoch = 0
+        self._upper_route_key = None
         self.plugins = [BaseDrivePlugin(self), ArmPlugin(self), LowerBodyPlugin(self),
                         HeadPlugin(self)]
-        plugins_cfg = config.get('plugins', {})
         # One recorder shared by teleop_control and kuavo5w_teaching, created on
         # first use by kuavo_teleop.teach.shared_recorder().
         self.teleop_recorder = None
@@ -1242,7 +1271,12 @@ class KuavoBundle:
         self.spatial = ControlledSpatialPlugin(self, config.get('controlled_spatial', {}))
         self.spatial_map = SpatialMap(ros2_node, namespace, self.spatial.archive,
                                       self.spatial.store, self.spatial.preview_pose_updates)
-        self.base_servo = BaseServo(self, ros2_node)
+        self.base_servo = BaseServo(self, ros2_node, (config.get('plugins') or {}).get('base_servo'))
+        self.head_servo = HeadServo(self, ros2_node, (config.get('plugins') or {}).get('head_servo'))
+        self.boot_remote = BootRemote(self, config.get('host_runtime', {}).get('remote_ready_on_first_boot', False))
+        self.upper_bridge = UpperVelocityBridge(self)
+        self.chassis = ChassisCoordinator(self)
+        self.tracker.on_completed = self.upper_bridge.request_return
         if "plugins" in config:
             plugin_config = dict(config['plugins'])
             if 'teleop_control' in plugin_config:
@@ -1256,9 +1290,12 @@ class KuavoBundle:
             if ('controlled_spatial' in plugin_config
                     and plugin_config['controlled_spatial'].get('enabled', True)):
                 plugin_config.setdefault('spatial_map', {'enabled': True})
+            if ('head' in plugin_config
+                    and (plugin_config['head'] or {}).get('enabled', True)):
+                plugin_config.setdefault('head_servo', {'enabled': True})
             self._enabled = {name for name, cfg in plugin_config.items() if cfg.get('enabled', True)}
         else:
-            self._enabled = {"base_drive", "base_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "speaker", "ext_mic",
+            self._enabled = {"base_drive", "base_servo", "head_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "speaker", "ext_mic",
                              *SENSOR_CARDS, *PERIPHERAL_CARDS}
         aliases = {'loco': 'base_drive', 'camera_rgb': 'camera_left', 'camera_rgb_right': 'camera_right'}
         if self._teleop_loaded:
@@ -1267,6 +1304,16 @@ class KuavoBundle:
             self._enabled.add('kuavo5w_teaching')
         self._enabled = {aliases.get(name, name) for name in self._enabled if name not in ('state', 'switch_mode', 'waist', 'mic')}
         self._auto_start = [aliases.get(name, name) for name in self._auto_start if name not in ('state', 'switch_mode', 'waist', 'mic')]
+        # Existing configurations keep their RGB allowlist. Exposing capture
+        # does not start a sensor or record anything at boot. Unlike teleop,
+        # this card never enables motion and only writes media on request.
+        rgb = [name for name in ('camera_head', 'camera_left', 'camera_right') if name in self._enabled]
+        if rgb and capture_enabled:
+            from vision_capture import VisionCapturePlugin
+            self.plugins.append(VisionCapturePlugin(self.peripherals, rgb))
+            self._enabled.add('vision_capture')
+        else:
+            self._enabled.discard('vision_capture')
 
     def twist(self, topic, x=0.0, y=0.0, z=0.0, pitch=0.0, yaw=0.0):
         self.ros1.publish(topic, "geometry_msgs/Twist", {
@@ -1305,7 +1352,8 @@ class KuavoBundle:
             if self._mode_unresolved():
                 raise RuntimeError('remote mode change is unresolved; motion remains blocked')
             base_only = action in ('prepare_chassis', 'mapping_velocity')
-            if base_only and self.spatial.unresolved():
+            if base_only and self.spatial.unresolved() and not (
+                    action == 'prepare_chassis' and self.spatial.preparation_recoverable()):
                 raise RuntimeError(self.spatial.motion_block_reason())
             occupied = 'base' in self.tracker._active if base_only else bool(self.tracker._active)
             if self._closing or self._transition is not None or occupied:
@@ -1394,7 +1442,59 @@ class KuavoBundle:
 
     def start_motion(self, channel, tool, modes, publish, validate=None, request_epoch=None, notify=True):
         """One user action owns resume -> mode -> target, interruptible at each step."""
-        joined = self._wait_for_chassis_start(request_epoch) if channel != 'base' else None
+        if tool != 'remote_control':
+            deadline = time.monotonic() + CHASSIS_PREPARATION_WAIT_S
+            while True:
+                with self.tracker.lock:
+                    transition = self._transition
+                    if not transition or transition.get('tool') != 'remote_control':
+                        break
+                    if (self._closing or (request_epoch is not None and request_epoch != self._stop_epoch)
+                            or transition['cancelled'].is_set()):
+                        raise InterruptedError('motion request superseded by stop')
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('remote_handoff_still_preparing_no_goal_sent')
+                time.sleep(.02)
+        with self.tracker.lock:
+            # A background return may have been queued before boot acquired
+            # its transition. It must not cancel that newer boot owner.
+            if tool == 'remote_control' and self.spatial.boot_remote_pending():
+                raise RuntimeError('boot_remote_handoff_pending')
+            if tool != 'boot_remote_ready':
+                self.boot_remote.cancel('motion_requested')
+        fresh_base_start = (channel == 'base' and tool != 'controlled_spatial'
+                            and self.spatial.base_preparation_required and not self.spatial.mapping_active())
+        if fresh_base_start:
+            with self.tracker.lock:
+                if request_epoch is not None and request_epoch != self._stop_epoch:
+                    raise InterruptedError('motion request superseded by stop')
+                self.state.require_motion_enabled()
+                self.sensors.require_profile()
+                if validate:
+                    validate()
+            prepared = self.spatial.start_chassis()
+            if prepared.get('state') == 'error':
+                raise RuntimeError(prepared['error'])
+        joined = self._wait_for_chassis_start(request_epoch)
+        self.state.require_motion_enabled()
+        upper_velocity = tool != 'controlled_spatial'
+        upper_fast_ready = False
+        if channel == 'base' and upper_velocity:
+            with self.tracker.lock:
+                ukey = (self._stop_epoch, self.ros1.connection)
+                uvel, _ = self.state.read('upper_velocity_enabled')
+                csrc, _ = self.state.read('base_velocity_source')
+                try:
+                    uena = self.state.confirmed_enable()
+                except RuntimeError:
+                    uena = None
+                upper_fast_ready = (
+                    self._upper_route_key == ukey
+                    and self.upper_bridge.info().get('state') == 'ready'
+                    and uena is True and not self.state.motion_blocked
+                    and uvel is True and csrc in (None, 'nav_mpc_move_base')
+                )
+        chassis_mode = 'AUTO' if upper_fast_ready else (self.spatial.motion_chassis_mode() if channel == 'base' else None)
         if not self.tracker.lock.acquire(timeout=DISPATCH_LOCK_TIMEOUT_S):
             raise RuntimeError('control transition is busy; query state before retrying')
         try:
@@ -1413,7 +1513,8 @@ class KuavoBundle:
                 raise RuntimeError('motion command delivery is uncertain; controller reconciliation is required')
             if channel == 'base' and self.spatial.startup_status().get('state') == 'loading':
                 raise RuntimeError('Checking chassis status in background, please wait.')
-            if self.spatial.unresolved() and not self.spatial.allows_independent_motion(channel):
+            mapping = self.spatial.mapping_active()
+            if (self.spatial.unresolved() or mapping) and not self.spatial.allows_independent_motion(channel):
                 raise RuntimeError(self.spatial.motion_block_reason())
             if self._resume_unresolved():
                 raise RuntimeError('remote resume is unresolved; motion remains blocked')
@@ -1437,11 +1538,25 @@ class KuavoBundle:
             # This vendor Bool is latched and published on changes, not a
             # heartbeat. read() invalidates it on a connection-generation change.
             velocity, _ = self.state.read('upper_velocity_enabled')
+            chassis_source, _ = self.state.read('base_velocity_source')
             velocity_ready = channel != 'base' or velocity is upper_velocity
-            if enabled is True and not self.state.motion_blocked and compatible and fresh and velocity_ready:
+            upper_route_key = (self._stop_epoch, self.ros1.connection)
+            route_ready = (channel != 'base' or (chassis_mode == 'AUTO' and
+                           (not upper_velocity or (self._upper_route_key == upper_route_key
+                            and chassis_source in (None, 'nav_mpc_move_base')))))
+            velocity_ready = velocity_ready and route_ready
+            if channel == 'base' and not upper_velocity:
+                self._upper_route_key = None
+            if channel == 'base' and chassis_mode != 'AUTO':
+                self._upper_route_key = None
+            if mapping and not (enabled is True and not self.state.motion_blocked and compatible and fresh):
+                raise RuntimeError('manual_mapping_disallows_shared_enable_or_mode_changes; finish mapping first')
+            if (enabled is True and not self.state.motion_blocked and compatible and fresh and velocity_ready
+                    and (not (channel == 'base' and upper_velocity)
+                         or self.upper_bridge.info().get('state') == 'ready')):
                 return self._publish_motion_locked(channel, tool, modes, publish, validate, preparation, notify=notify)
             base_handoff_only = (channel == 'base' and enabled is True and not self.state.motion_blocked
-                                 and compatible and fresh and not velocity_ready)
+                                 and compatible and fresh and (upper_velocity or not velocity_ready))
             if self.tracker._active and not base_handoff_only:
                 raise RuntimeError('control preparation needs an idle robot; another action is still running')
             target_mode = CARD_CONTROL_MODE
@@ -1452,12 +1567,16 @@ class KuavoBundle:
         finally:
             self.tracker.lock.release()
         try:
-            if channel == 'base' and not upper_velocity and not velocity_ready:
+            if channel == 'base' and upper_velocity:
+                self.upper_bridge.ensure()
+            if channel == 'base' and not velocity_ready:
                 # Resuming with upper velocity still enabled can publish to
                 # the competing chassis input before the native handoff.
                 self.confirm_control(token, '/enable_vel_control', 'std_srvs/SetBool',
                     {'data': False}, 'success', 'upper_velocity_enabled', False)
-                preparation['velocity_owner'] = 'native_navigation'
+                velocity = False
+                if not upper_velocity:
+                    preparation['velocity_owner'] = 'native_navigation'
             if enabled is not True:
                 resume_issued = time.monotonic()
                 self.confirm_control(token, '/enable_control', 'std_srvs/SetBool', {'data': True},
@@ -1474,7 +1593,19 @@ class KuavoBundle:
                     'kuavo_msgs/changeTorsoCtrlMode', {'control_mode': target_mode},
                     'result', 'mpc_mode', target_mode)
                 preparation['mode_changed'] = mode != target_mode
-            if channel == 'base' and upper_velocity and not velocity_ready:
+            if channel == 'base' and not upper_velocity and chassis_mode != 'AUTO':
+                self.spatial.verify_auto_for_motion(token)
+            if channel == 'base' and upper_velocity and not route_ready:
+                # The upper enable flag does not select the independent
+                # chassis mux. Hold/cancel old paths and verify that selection
+                # before publishing a nonzero target from this card.
+                with self.tracker.lock:
+                    self._check_transition(token)
+                    self.twist('/cmd_vel')
+                handoff = self.chassis.execute_upper_handoff(token, upper_route_key, persist_preparation=True)
+                velocity, _ = self.state.read('upper_velocity_enabled')
+                preparation['chassis_velocity_source'] = handoff['velocity_source']
+            if channel == 'base' and upper_velocity and velocity is not True:
                 self.confirm_control(token, '/enable_vel_control', 'std_srvs/SetBool',
                     {'data': True}, 'success', 'upper_velocity_enabled', True)
                 preparation['velocity_owner'] = 'upper_mpc'
@@ -1492,11 +1623,36 @@ class KuavoBundle:
                 return result
         except _UncertainMotionSend:
             raise  # The caller owns cancellation of this already-tracked action.
-        except Exception:
+        except Exception as exc:
+            if channel == 'base' and self.spatial._preparation is not None:
+                self.spatial.preparation_failed(exc)
+            if (tool == 'remote_control' and base_handoff_only
+                    and not preparation['resumed'] and not preparation['mode_changed']):
+                try:
+                    # A failed background chassis handoff need not disable
+                    # already-enabled joints. Fence its release and leave only
+                    # chassis velocity disabled, before preserving body control.
+                    self.confirm_control(token, '/enable_vel_control', 'std_srvs/SetBool', {'data': False},
+                                         'success', 'upper_velocity_enabled', False)
+                    self.spatial.cancel_remote()
+                    with self.tracker.lock:
+                        self._check_transition(token)
+                        if self.state.confirmed_enable() is not True:
+                            raise RuntimeError('joint_enable_changed_during_chassis_recovery')
+                        self._upper_route_key = None
+                        self.state.motion_blocked = False
+                    raise _ChassisHandoffHeld(str(exc)) from exc
+                except _ChassisHandoffHeld:
+                    raise
+                except Exception:
+                    pass  # An unconfirmed stop retains whole-body fallback.
             self.pause('automatic_control_preparation_failed', status='error', expected_transition=token)
             raise
         finally:
             self._end_control(token)
+
+    def prewarm_upper_route(self, request_epoch=None):
+        return self.chassis.prewarm_upper_route(request_epoch=request_epoch)
 
     def prepare_mapping_velocity(self, request_epoch):
         """Restore the factory remote's MPC route without enabling motors."""
@@ -1518,6 +1674,9 @@ class KuavoBundle:
 
     def require_base_control(self, tool):
         self.state.require_motion((CARD_CONTROL_MODE,))
+        if tool != 'controlled_spatial' and self.upper_bridge.thread is not None and (
+                self.upper_bridge.error or not self.upper_bridge.thread.is_alive()):
+            raise RuntimeError('upper_velocity_bridge_failed_stop_and_retry')
         velocity, _ = self.state.read('upper_velocity_enabled')
         if velocity is not (tool != 'controlled_spatial'):
             raise RuntimeError('base velocity ownership changed; stop and prepare the requested base controller')
@@ -1535,15 +1694,23 @@ class KuavoBundle:
             source, source_at = self.state.read('base_velocity_source')
             owners = {channel: active[1] for channel, active in self.tracker._active.items()}
             transition = self._transition
+            bridge = self.upper_bridge.info()
+            chassis_mode, remote_block_reason = self.chassis.mode_and_reason_locked(
+                enabled, velocity, bridge, owners, transition)
             return {'mode_policy': 'BaseArm', 'required_mode': CARD_CONTROL_MODE,
+                    'chassis_mode': chassis_mode.value,
+                    'boot_remote': self.boot_remote.info(),
                     'measured_mode': mode, 'control_enabled': enabled,
                     'motion_blocked': self.state.motion_blocked,
+                    'upper_velocity_bridge': bridge,
+                    'remote_block_reason': remote_block_reason,
                     'base_velocity_route': ('upper_mpc' if velocity is True else
                                             'native_navigation' if velocity is False else 'unknown'),
                     'observed_chassis_velocity_source': source,
                     'observed_source_age_s': time.monotonic()-source_at if source is not None else None,
                     'active_resources': owners,
                     'base_exclusive': ['base_drive', 'base_servo', 'controlled_spatial', 'remote_control'],
+                    'head_exclusive': ['head', 'head_servo'],
                     'transition': transition['action'] if transition is not None else None,
                     'transition_owner': transition.get('tool', 'shared_control') if transition else None,
                     'transition_age_s': max(0., time.monotonic() - transition['started_at'])
@@ -1654,7 +1821,9 @@ class KuavoBundle:
                 return {'state': 'idle'}  # An old preparation cannot pause a newer action.
             if expected is not None and not self.tracker.current(*expected):
                 return {'state': 'idle'}  # An old worker cannot cancel a newer action.
+            self.boot_remote.cancel('software_pause_requested')
             self.base_servo.mark_paused()
+            self.head_servo.mark_paused()
             self._stop_epoch += 1
             interrupted = self._transition is not None
             unresolved = self._resume_unresolved()
@@ -1749,11 +1918,13 @@ class KuavoBundle:
                 + ([self.spatial_map.tool()] if 'spatial_map' in self._enabled else [])
                 + ([self.speaker.tool()] if 'speaker' in self._enabled else [])
                 + [t for t in self.microphones.tools() if t['name'] in self._enabled]
-                + ([self.base_servo.tool()] if 'base_servo' in self._enabled else []))
+                + ([self.base_servo.tool()] if 'base_servo' in self._enabled else [])
+                + ([self.head_servo.tool()] if 'head_servo' in self._enabled else []))
 
     def start_background(self):
         self.startup_checks.start()
         self.spatial.start_background()
+        self.upper_bridge.start_monitor()
         self.peripherals.start()
         if self._enabled.intersection({'mic', 'ext_mic'}):
             self.microphones.start_background()
@@ -1761,6 +1932,7 @@ class KuavoBundle:
         for name in self._auto_start:
             if name in allowed and name in self._enabled:
                 self.dispatch(name, {'action': 'start'})
+        self.boot_remote.start()
 
     def dispatch(self, name, args):
         args = dict(args)
@@ -1770,13 +1942,25 @@ class KuavoBundle:
             return None
         if self._closing:
             return {"state": "error", "error": "driver is shutting down"}
+        if name in ('base_drive', 'base_servo', 'controlled_spatial', 'arm', 'leg', 'head', 'head_servo') and action not in (
+                'start', 'info', 'get_pose', 'get_height', 'list_maps', 'list_tags', 'tag_place', 'untag_place'):
+            # Cancellation is an Event/flag only; lifecycle-only head/arm/leg
+            # attachment must not wait behind a motor-control transition lock.
+            self.boot_remote.cancel('operator_control_requested')
         if name == 'base_drive' and action in ('move', 'move_relative'):
             try:
                 self.base_servo.preempt()
             except Exception as exc:
                 return {'state': 'error', 'error': _safe_log(str(exc))}
+        if name == 'head' and action in ('move_pos', 'zero'):
+            try:
+                self.head_servo.preempt()
+            except Exception as exc:
+                return {'state': 'error', 'error': _safe_log(str(exc))}
         if name == 'base_servo':
             return self.base_servo.dispatch(action, args)
+        if name == 'head_servo':
+            return self.head_servo.dispatch(action, args)
         if name in ('mic', 'ext_mic'):
             return self.microphones.dispatch(name, action, args)
         if name == 'speaker':
@@ -1838,6 +2022,8 @@ class KuavoBundle:
             if result.get("error"):
                 print(f"[shutdown] {_safe_log(result.get('error'))}", flush=True)
         self.base_servo.close()
+        self.head_servo.close()
+        self.boot_remote.close()
         # Every card's `stop` is its lifecycle marker: a no-op for the plain
         # actuators, real teardown for the ones that own a stream or a thread.
         for plugin in self.plugins:
@@ -1845,6 +2031,7 @@ class KuavoBundle:
                 plugin.stop()
             except Exception as exc:
                 print(f'[shutdown] {plugin.PREFIX} stop failed: {_safe_log(str(exc))}', flush=True)
+        self.upper_bridge.close()
         self.state.close()
         self.spatial_map.close()
         self.spatial.close()
