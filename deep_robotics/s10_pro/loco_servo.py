@@ -251,6 +251,12 @@ class S10LocoServoPlugin:
         except (ValueError, TypeError, RuntimeError, OSError) as exc:
             return {"ok": False, "code": "INVALID_ARGUMENT", "message": str(exc)}
 
+    def base_in_use(self):
+        """Check ownership under chassis_lifecycle, without preempting a live servo."""
+        with self._lock:
+            return bool(self._activation or self._stop_pending or self._unrestored()
+                        or (self._running and not self._paused) or self._other_chassis_owner())
+
     def _other_chassis_owner(self):
         if self.motion is not None and self.motion.is_moving():
             return "loco 正在控制底盘，请先停止"
@@ -485,6 +491,8 @@ class S10LocoServoPlugin:
 
     def pause_for_explicit_command(self, _reason=""):
         with self.chassis_lifecycle, self._lock:
+            if _reason in {'goal', 'route', 'localize'} and self.motion and self.motion.relative_busy():
+                return {'state': 'error', 'code': 'BASE_BUSY', 'message': 'stop loco_relative_move first'}
             self._cancel_activation()
             if self._unrestored():
                 return {"state": "error", "code": "RESTORE_UNCONFIRMED",

@@ -91,6 +91,16 @@ controlled_spatial:
   tags_file: /opt/phanthy-motus/data/s10_pro/tags.json
   timeout: 30
 
+# Commission only after verifying IMU/LIO axes, stop behavior and emergency stop.
+loco_relative_move:
+  allow_live: false
+  # Even with live motion enabled, initially restrict this card to 5–15 degree turns.
+  rotation_test_only: true
+  # Optional robot-local [vx, vy] standing offset, verified against an external reference.
+  rotation_test_bias_m_s: null
+  # Separate commissioning permission. Set only to a vendor-verified start command for this firmware.
+  lio_enable_command: null
+
 # Operational settings for the continuous velocity card; no motion at bundle startup.
 loco_servo:
   dry_run: true

@@ -161,6 +161,8 @@ class DisplayOdometry:
         self._last_warning = {}
         self._handles = {}
         self._publishers = {}
+        self._last_rx = {}
+        self._rejections = {}
         self._latest = {}
         self._active = None
         self._origin = None
@@ -268,6 +270,8 @@ class DisplayOdometry:
                 self._motion_clock = None
                 self._handles.clear()
                 self._publishers.clear()
+                self._last_rx.clear()
+                self._rejections.clear()
                 self._latest.clear()
                 self._active = self._origin = None
                 self._reason = "odometry_reader_unavailable"
@@ -286,6 +290,9 @@ class DisplayOdometry:
                 infos = node.get_publishers_info_by_topic(key) if key in candidates else []
                 gid = bytes(infos[0].endpoint_gid) if len(infos) == 1 else None
                 with self._lock:
+                    if gid != self._publishers.get(key):
+                        self._last_rx.pop(key, None)
+                        self._rejections.pop(key, None)
                     if key in self._publishers and gid != self._publishers[key]:
                         self._invalidate(key, "odometry_publisher_changed")
                     if gid is None:
@@ -307,6 +314,7 @@ class DisplayOdometry:
 
     def _invalidate(self, key, reason):
         self._latest.pop(key, None)
+        self._rejections[key] = reason
         if self._meter_key == key:
             self._meter_key = self._anchor = None
         if self._active == key:
@@ -362,6 +370,7 @@ class DisplayOdometry:
                 return
             try:
                 now = time.monotonic()
+                self._last_rx[key] = now
                 old, first = self._latest.get(key, (None, None))
                 # The motion display is only 20 Hz. Bound conversion work on
                 # the high-rate stream without throttling original callbacks.
@@ -375,12 +384,55 @@ class DisplayOdometry:
                     self._invalidate(key, "stale_odometry_pose" if gap else "waiting_for_continuous_odometry")
                     self._latest[key] = (sample, None)
                 else:
+                    self._rejections.pop(key, None)
                     self._latest[key] = (sample, first or old)
                     self._accumulate(key, old, sample)
             except ValueError as exc:
                 self._invalidate(key, str(exc))
             except Exception:
                 self._invalidate(key, "malformed_odometry_message")
+
+    def control_diagnostics(self):
+        """Raw arrivals never renew the controller's validated pose timestamps."""
+        with self._lock:
+            now = time.monotonic()
+            streams = {}
+            for key in LIO_TOPICS:
+                rx = self._last_rx.get(key)
+                sample, first = self._latest.get(key, (None, None))
+                if key not in self._publishers:
+                    reason = self._rejections.get(key, 'no_single_publisher')
+                elif rx is None:
+                    reason = self._rejections.get(key, 'no_frames')
+                elif first is None:
+                    reason = self._rejections.get(key, 'waiting_for_continuous_odometry')
+                else:
+                    reason = self._control_problem(sample, now)
+                streams[key] = {'publisher_selected': key in self._publishers,
+                                'last_rx_ms_ago': None if rx is None else int((now-rx)*1000),
+                                'reason': reason}
+            source = next((k for k in LIO_TOPICS if streams[k]['reason'] is None), None)
+            return {'lio_ready': source is not None, 'source': source, 'streams': streams}
+
+    def _control_problem(self, sample, now):
+        clock = self._robot_now(now) if sample.frame == 'map' else time.time()
+        if clock is None:
+            return 'missing_motion_clock'
+        if not 0 <= now - sample.arrival <= .25 or not abs(clock - sample.stamp_ns / 1e9) <= .25:
+            return 'stale_control_pose'
+        return None
+
+    def control_sample(self):
+        """Borrow one continuous pose pair without changing the mileage/display origin."""
+        with self._lock:
+            now = time.monotonic()
+            for key in LIO_TOPICS:
+                sample, first = self._latest.get(key, (None, None))
+                if first is None or key not in self._publishers:
+                    continue
+                if self._control_problem(sample, now) is None:
+                    return key, sample, first
+        raise ValueError('NO_CONTINUOUS_LIO')
 
     def read(self, now, robot_ms=None):
         with self._lock:

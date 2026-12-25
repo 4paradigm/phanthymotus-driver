@@ -22,6 +22,7 @@ from camera_imu import CameraImu, imu_preview
 from domain_bridge import CoreBridge
 from display_odometry import DisplayOdometry
 from odom_state import OdomTelemetry
+from deep_robotics.s10_pro import relative_move
 from media_workers import MediaWorkers, encode_pointcloud
 from undistortion import CameraUndistortion
 from chassis_settings import GAITS, MODES, NAVIGATION, S10ChassisSettings
@@ -288,6 +289,8 @@ class S10Nodes:
         self.body_height_m = None
         self.body_height_received_at = None
         self._imu_samples = deque(maxlen=250)
+        self.relative_imu = self.relative_speed = self.relative_battery = None
+        self.relative_history = deque(maxlen=11)
         self._display_pose = DisplayOdometry()
         self._odom_telemetry = OdomTelemetry()
         self._imu_preview_last = -math.inf
@@ -596,6 +599,7 @@ class S10Nodes:
         attitude = _imu_roll_pitch(payload)
         now = time.monotonic()
         with self._motion_lock:
+            self.relative_imu = (source_stamp_ns, now, payload)
             if attitude is not None:
                 self._imu_samples.append((source_stamp_ns, now, *attitude))
             if self._imu_notice_enabled:
@@ -733,6 +737,10 @@ class S10Nodes:
                 payload[f"battery_{index}"] = pack
         if zero_placeholders:
             payload["zero_placeholders"] = zero_placeholders
+        levels = [pack.get('battery_level') for key, pack in payload.items() if key.startswith('battery_')]
+        with self._motion_lock:
+            self.relative_battery = ((min(levels), time.monotonic()) if levels and all(
+                type(v) is int and 0 <= v <= 100 for v in levels) else None)
         self._publish_json("battery", payload)
 
     def _forward_loco_state(self, msg):
@@ -774,6 +782,12 @@ class S10Nodes:
             if (type(sec) is int and type(nanosec) is int
                     and 0 <= nanosec < 1_000_000_000):
                 vendor_ms = sec * 1000 + nanosec // 1_000_000
+        with self._motion_lock:
+            self.relative_speed = (vendor_ms, time.monotonic(), (twist[0], twist[1], twist[5]))
+            if self.motion_state not in (1, 17) or self.gait_state != NAVIGATION['Gait']:
+                self.relative_history.clear()
+            else:
+                self.relative_history.append(self.relative_speed)
         from common.odom import resolve_stamp_ms
         stamp_ms, stamp_provenance = resolve_stamp_ms(
             vendor_ms=vendor_ms, received_ms=int(time.time() * 1000))
@@ -1293,6 +1307,8 @@ class S10MotionPlugin:
         self._servo = None
         self._condition = threading.Condition()
         self._active = None
+        self.relative_result = None
+        self.relative_stop_pending = False
         self._transition_lock = threading.Lock()
         self._active_transition = None
         self._shutdown = False
@@ -1304,9 +1320,13 @@ class S10MotionPlugin:
     def attach_servo(self, plugin):
         self._servo = plugin
 
+    def relative_busy(self):
+        with self._condition:
+            return self.relative_stop_pending or bool(self._active and 'relative' in self._active)
+
     def is_moving(self):
         with self._condition:
-            if self._active is not None:
+            if self._active is not None or self.relative_stop_pending:
                 return True
         with self._transition_lock:
             return self._active_transition is not None
@@ -1455,10 +1475,68 @@ class S10MotionPlugin:
     def _send_zero(self, kind=None):
         zero = {"X": 0.0, "Y": 0.0, "Z": 0.0, "Roll": 0.0, "Pitch": 0.0, "Yaw": 0.0}
         if kind in (None, "axis"): self.native.send(0x00100001, 0x00100002, zero)
-        if kind in (None, "velocity"): self.native.send(0x00100001, 0x00110002, zero)
+        if kind in (None, "velocity"):
+            return self.native.send(0x00100001, 0x00110002, zero)
+
+    def _relative_zero(self):
+        self.relative_stop_pending = True
+        result = self._send_zero('velocity')
+        if result.get('state') != 'sent':
+            raise RuntimeError('zero velocity not sent')
+        self.relative_stop_pending = False
+
+    def _end_relative(self, status, reason):
+        # Under _condition: serialize the last zero with cancellation and all ticks.
+        active = self._active
+        self._active = None
+        if not isinstance(active['relative'], relative_move.Preparation):
+            try:
+                self._relative_zero()
+            except Exception as exc:
+                status, reason = 'error', f'STOP_UNCONFIRMED: {exc}; {reason}'
+        self.relative_result = {**active['relative'].result(), 'action_id': active['action_id'],
+                                'state': status, 'reason': reason}
+        _notify_acp_async(active['action_id'], status, self.relative_result.copy(), relative_move.NAME)
+
+    def _relative_tick(self, command):
+        controller = command['relative']
+        try:
+            if isinstance(controller, relative_move.Preparation):
+                if controller.step(self):
+                    self._end_relative('completed', 'navigation_ready')
+                else:
+                    command['next_send'] = time.monotonic() + .1
+                return
+            sample = relative_move.feedback(self, not controller.angle, controller.trial_bias)
+            now = time.monotonic()
+            velocity = controller.step(sample, now)
+            if velocity is not None:
+                vx, vy, wz = velocity
+                items = {'X': vx, 'Y': vy, 'Z': 0., 'Roll': 0., 'Pitch': 0., 'Yaw': wz}
+                expiry = min(controller.deadline, now + .1, *(at + relative_move.MAX_AGE for _, at in sample.clocks))
+                sent = self.native.send(0x00100001, 0x00110002, items, valid_until=expiry)
+                if sent.get('state') != 'sent':
+                    raise RuntimeError('velocity not sent')
+                command['next_send'] = now + .1
+                return
+        except Exception as exc:
+            self._end_relative('error', str(exc))
+            return
+        self._end_relative('completed', 'target_settled')
+
     def _stop_stream(self, send_both=False):
         self._cancel_transition()
         with self._condition:
+            if self.relative_busy():
+                if self._active:
+                    self._end_relative('cancelled', 'stop_move')
+                else:
+                    self._relative_zero()
+                if self.relative_stop_pending:
+                    raise RuntimeError('STOP_UNCONFIRMED')
+                if send_both:
+                    self._send_zero('axis')
+                return
             active = self._active
             self._active = None
             self._condition.notify_all()
@@ -1482,6 +1560,13 @@ class S10MotionPlugin:
                 if self._shutdown: return
                 command = self._active
                 now = time.monotonic()
+                if 'relative' in command:
+                    delay = command['next_send'] - now
+                    if delay > 0:
+                        self._condition.wait(delay)
+                    else:
+                        self._relative_tick(command)
+                    continue
                 if now >= command["deadline"]:
                     self._active = None
                     try:
@@ -1513,6 +1598,9 @@ class S10MotionPlugin:
         return self._dispatch(action, args)
 
     def _dispatch(self, action, args):
+        if action not in {'info', 'stop', 'stop_move', 'damp'} and self.relative_busy():
+            if action not in {'move', 'manual_control', 'axis'} or args.get('duration') != 0:
+                return {'ok': False, 'code': 'BASE_BUSY', 'error': 'stop loco_relative_move first'}
         if action in {"damp", "gait", "mode"}:
             error = _confirmation_error(action, args)
             if error:
@@ -1588,6 +1676,133 @@ class S10MotionPlugin:
                     "duration": 60 if duration == -1 else duration, "auto_stop": True,
                     "action_id": action_id}
         return None
+
+
+class S10RelativeMovePlugin:
+    """Expose a separate card, but let loco's single velocity worker own the base."""
+    def __init__(self, motion, servo, config):
+        self.motion, self.servo = motion, servo
+        self.allow_live = config.get('allow_live') is True
+        self.rotation_test_only = config.get('rotation_test_only') is not False
+        self.trial_bias = config.get('rotation_test_bias_m_s') if self.rotation_test_only else None
+        self.lio_enable = relative_move.LioEnable(config.get('lio_enable_command'))
+
+    def get_tool(self):
+        return relative_move.definition()
+
+    def start(self):
+        pass
+
+    def stop(self):
+        self.dispatch('stop_move', {})
+
+    def _new_controller(self, goal):
+        sample = relative_move.feedback(self.motion, not goal[2], self.trial_bias)
+        return relative_move.RelativeController(goal, sample, time.monotonic(),
+                                                rotation_test_only=self.rotation_test_only,
+                                                trial_bias=self.trial_bias)
+
+    def _check_rotation(self):
+        # Check the same admission path without allocating an action or sending a command.
+        blockers = []
+        if not self.allow_live:
+            blockers.append('LIVE_DISABLED')
+        if os.getenv('S10_MOTION_ENABLED') != '1':
+            blockers.append('MOTION_DISABLED')
+        with self.servo.chassis_lifecycle:
+            if self.servo.base_in_use():
+                blockers.append('BASE_BUSY')
+            if self.motion._shutdown or not self.motion._thread.is_alive():
+                blockers.append('WORKER_UNAVAILABLE')
+            try:
+                self._new_controller((0., 0., math.radians(5)))
+            except (ValueError, RuntimeError) as exc:
+                blockers.append(str(exc))
+        return {'ready': not blockers, 'blockers': blockers, 'allow_live': self.allow_live,
+                'rotation_test_only': self.rotation_test_only,
+                'trial_bias_configured': self.trial_bias is not None,
+                'max_angle_deg': relative_move.TEST_ANGLE_DEG if self.rotation_test_only else 360,
+                'max_yaw_rate_rad_s': relative_move.TEST_YAW_RATE if self.rotation_test_only else .4}
+
+    def dispatch(self, action, args):
+        motion = self.motion
+        if action == 'start':
+            return {'state': 'ready', 'allow_live': self.allow_live, 'rotation_test_only': self.rotation_test_only}
+        if action == 'check_rotation':
+            return self._check_rotation()
+        if action == 'check_lio':
+            nodes = motion.nodes
+            if nodes is None:
+                return {'lio_ready': False, 'code': 'ROS_UNAVAILABLE'}
+            result = nodes._display_pose.control_diagnostics()
+            try:
+                services = dict(nodes.robot.get_service_names_and_types())
+                visible = 'drdds/srv/StdSrvInt32' in services.get('/LIO_ENABLE', ())
+            except (AttributeError, RuntimeError):
+                visible = None
+            return {**result, 'enable_service_visible': visible, 'request': self.lio_enable.status()}
+        if action == 'enable_lio':
+            error = _confirmation_error(action, args)
+            if error:
+                return error
+            if set(args) - {'action', 'confirm', '_tool_name'}:
+                return {'ok': False, 'code': 'INVALID_ARGUMENT', 'error': 'enable_lio accepts only confirm'}
+            with self.servo.chassis_lifecycle:
+                if self.servo.base_in_use():
+                    return {'ok': False, 'code': 'BASE_BUSY'}
+                return self.lio_enable.request(motion.nodes)
+        if action in {'status', 'info'}:
+            with motion._condition:
+                current = motion._active or {}
+                if 'relative' in current:
+                    result = {**current['relative'].result(), 'state': 'running', 'action_id': current['action_id']}
+                else:
+                    result = motion.relative_result or {'state': 'idle'}
+                return {**result, 'allow_live': self.allow_live, 'rotation_test_only': self.rotation_test_only,
+                        'stop_pending': motion.relative_stop_pending}
+        if action in {'stop_move', 'stop'}:
+            with self.servo.chassis_lifecycle, motion._condition:
+                if motion.relative_busy():
+                    try:
+                        motion._stop_stream()
+                    except Exception as exc:
+                        return {'ok': False, 'code': 'STOP_UNCONFIRMED', 'error': str(exc)}
+                return {'state': 'idle'}
+        if action not in {'prepare', 'move', 'rotate'}:
+            return None
+        preparing = action == 'prepare'
+        if preparing and set(args) - {'action', '_tool_name', 'confirm'}:
+            return {'ok': False, 'code': 'INVALID_ARGUMENT', 'error': 'prepare accepts only confirm'}
+        try:
+            goal = None if preparing else relative_move.target(action, args)
+        except ValueError as exc:
+            return {'ok': False, 'code': 'INVALID_ARGUMENT', 'error': str(exc)}
+        if not self.allow_live:
+            return {'ok': False, 'code': 'LIVE_DISABLED', 'error': 'loco_relative_move.allow_live is false'}
+        if os.getenv('S10_MOTION_ENABLED') != '1':
+            return {'ok': False, 'code': 'MOTION_DISABLED', 'error': 'S10_MOTION_ENABLED must be 1'}
+        if not preparing and self.rotation_test_only and (
+                action != 'rotate' or abs(goal[2]) > math.radians(relative_move.TEST_ANGLE_DEG)):
+            return {'ok': False, 'code': 'ROTATION_TEST_ONLY',
+                    'error': 'Commissioning only permits rotate with magnitude 5–15 degrees'}
+        error = _confirmation_error(action, args)
+        if error:
+            return error
+        with self.servo.chassis_lifecycle:
+            if self.servo.base_in_use():
+                return {'ok': False, 'code': 'BASE_BUSY', 'error': 'stop other base tasks first'}
+            with motion._condition:
+                if motion._shutdown or not motion._thread.is_alive():
+                    return {'ok': False, 'code': 'WORKER_UNAVAILABLE'}
+                try:
+                    controller = (relative_move.Preparation(motion, self.trial_bias) if preparing
+                                  else self._new_controller(goal))
+                except (ValueError, RuntimeError) as exc:
+                    return {'ok': False, 'code': 'NOT_READY', 'error': str(exc)}
+                action_id = f's10_relative_{uuid4().hex}'
+                motion._active = {'relative': controller, 'action_id': action_id, 'next_send': time.monotonic() + .1}
+                motion._condition.notify_all()
+                return {'state': 'accepted', 'action_id': action_id}
 
 
 class S10NavigationPlugin:
@@ -1915,7 +2130,8 @@ class S10SingleLightPlugin:
 
 class S10ChargePlugin:
     CONFIRM_ACTIONS = {"start_charging", "stop_charging"}
-    def __init__(self, native): self.native = native
+    def __init__(self, native, servo=None):
+        self.native, self.servo = native, servo
     def get_tool(self):
         result = tool("charging", "actuator", "山猫 S10 自主充电控制；开始自主充电需要显式 confirm=true", action_schema(
             {"start_charging": ([], "开始自主充电"), "stop_charging": ([], "停止自主充电")}, {
@@ -1934,7 +2150,13 @@ class S10ChargePlugin:
             return _plaintext_start_error(self.native) or {"state": "ready"}
         if action == "stop": return {"state": "idle"}
         if action == "info": return {"state": "ready"}
-        if action == "start_charging": return self.native.request(0x00100004, 0x00100002, {"Charge": 1})
+        if action == 'start_charging':
+            if self.servo is None:
+                return self.native.request(0x00100004, 0x00100002, {'Charge': 1})
+            with self.servo.chassis_lifecycle:
+                if self.servo.motion.relative_busy():
+                    return {'ok': False, 'code': 'BASE_BUSY', 'error': 'stop loco_relative_move first'}
+                return self.native.request(0x00100004, 0x00100002, {'Charge': 1})
         if action == "stop_charging": return self.native.request(0x00100004, 0x00100002, {"Charge": 0})
         return None
 
@@ -1957,10 +2179,11 @@ def build_plugins(config, namespace=None, ros2=None):
                servo,
                S10SingleLightPlugin(native, "head"),
                S10SingleLightPlugin(native, "tail"),
-               S10ChargePlugin(native)]
+               S10ChargePlugin(native, servo)]
     if str(config.get("model_variant", "standard")).lower() == "pro":
         from audio import S10MicPlugin, S10SpeakerPlugin
-        plugins.extend([S10ControlledSpatialPlugin(config, navigation),
+        plugins.extend([S10RelativeMovePlugin(motion, servo, config.get('loco_relative_move', {})),
+                        S10ControlledSpatialPlugin(config, navigation),
                         S10MicPlugin(config, namespace or "", nodes), S10SpeakerPlugin(config),
                         FrontDepthPlugin(config, namespace or "", nodes)])
     return plugins

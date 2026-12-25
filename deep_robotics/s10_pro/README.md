@@ -174,6 +174,93 @@ loco command is a synchronous stop and creates no ACP pending action. The contin
 servo has no ACP completion because it is a persistent stream: navigation pauses it
 before taking the base, and the servo refuses to start while a navigation task owns it.
 
+## S10 Pro relative motion (`loco_relative_move`)
+
+**Experimental, offline-tested only.** `loco_relative_move.allow_live` is false
+in `config.yaml`. By default movement requests return `LIVE_DISABLED`; this is
+not a simulated success. Even with live motion enabled, `rotation_test_only`
+restricts this card to 5–15° per `rotate` request in either direction, caps the
+command at 0.20 rad/s, uses a 5 s deadline and blocks `move`. Only an explicit
+configuration boolean `false` removes this restriction. Both modes also require
+`S10_MOTION_ENABLED=1`. For a supervised rotation trial, use a robot-local copy
+of the image config via `CONFIG_PATH` with `allow_live: true`, `rotation_test_only:
+true` and `lio_enable_command: null`. Remove the override after the trial.
+Check both flags via `status`; the limits do not apply to other chassis cards.
+For supervised rotation trials only, a robot-local `rotation_test_bias_m_s: [vx, vy]`
+can describe a standing offset independently measured against a fixed reference.
+Leave unset unless stationary and repeatable in this gait; never estimate it
+from a moving robot. Slow steady translation cannot be ruled out by velocity
+alone. The optional check requires 11 consecutive standing navigation-flat
+samples spanning at least 0.4 s, offset magnitude ≤0.045 m/s, raw speed <0.05 m/s,
+residual ≤0.008 m/s and |yaw rate| <0.02 rad/s. It applies before rotation and
+when settling, never changes published velocity or applies to translation.
+
+Only an explicit `prepare` can stand up or change mode or gait. `move` and
+`rotate` never invoke it. The card never automatically starts LIO, plans a
+path or avoids obstacles. It shares `loco`'s 10 Hz
+velocity worker, not a second TCP connection. No canvas input wires are needed.
+
+| Action | Contract |
+| --- | --- |
+| `prepare` | With `confirm=true`, stand if necessary, select navigation mode and navigation-flat gait, then verify stationary feedback. No translation, rotation or LIO command. |
+| `move` | `x_m` forward, `y_m` left, missing component zero. Initial body frame, Euclidean distance 0.1–3 m. S10 translates laterally rather than turning to face the target. |
+| `rotate` | `angle_deg` positive left, negative right, magnitude 5–360°. Successive body IMU yaw differences are unwrapped, including full turns. |
+| `status` | Current or last action, ID, feedback source, estimated displacement and remaining Euclidean error or measured angle and signed angular error. `stop_pending` means the final zero could not be sent. |
+| `check_rotation` | Read-only snapshot of permissions, base ownership, worker and first feedback blocker. `ready` is not an authorization or a substitute for field safety checks. The actual request rechecks all gates. |
+| `check_lio` | Read-only, including with live motion disabled. Reports `/LIO_ENABLE` discovery (not activation), selected publisher and last raw receipt age for each LIO topic. `no_frames` means no callback since discovery. `lio_ready` requires a continuous, fresh control pose, not just DDS discovery. It does not indicate chassis readiness. |
+| `enable_lio` | Commissioning only. Explicit `confirm=true` requests `/LIO_ENABLE` once per driver instance. Requires a verified `lio_enable_command` in deployment configuration (default `null`, independent of `allow_live`). Never accepts a command from the caller. |
+| `stop_move` | Cancel only this card, or retry its failed zero. Both interrupt hooks call it. `loco.stop_move` also interrupts this worker. |
+
+Do not infer a command from the integer service type. Leave it unset until the
+vendor confirms the start command for the installed firmware. For commissioning,
+ensure no other consumer is using LIO. Both publishers must be selected with no
+frames received, with fresh stationary velocity and no other base task. A first
+`LIO_SERVICE_NOT_READY` means no request was sent; allow DDS discovery to finish.
+After `request_sent`, inspect `check_lio.request` for the raw response (unconfirmed
+after 5 s without a reply). Only `check_lio.lio_ready` verifies usable feedback.
+Never retry an ambiguous write. No automatic enable, disable or reset is sent.
+
+`prepare` requires live permission, exclusive control, clear `HES` and `Charge`,
+valid IMU and motion feedback, and a battery report no older than 5 s above
+15% (a commissioning guard, not a vendor limit). Use only on clear level
+ground, unplugged, under supervision. The observed resting state 0 requires
+fresh low height and gait 0; unknown postures are rejected. Each missing
+step is sent once, in order, only after stable feedback. `status.stage` shows
+`stand_up`, `mode`, `gait` or `ready`; wait for `state=completed` before a
+separate rotation. Timeout, cancellation or lost feedback stops subsequent
+steps. `stop_move` cannot undo an already sent posture or setting command;
+there is no automatic rollback or stand-down. Use hardware emergency stop
+if necessary. `prepare` does not establish LIO availability.
+
+`move` and `rotate` additionally require explicit boolean `confirm=true`, stationary
+standing feedback, freshly reported navigation mode and navigation-flat gait,
+clear `HES` and `Charge`, and exclusive control of the base. Stop any other
+controller first. Both actions require valid stamped `/MOTION_INFO` velocity
+and `/IMU` attitude. Translation also requires a continuous LIO pose pair
+from the reader below. It uses relative position in the initial LIO heading,
+not cumulative mileage, commanded velocity or double-integrated acceleration.
+The result is an estimate, not a guarantee of physical accuracy.
+
+Acceptance returns an `action_id`. Wait for the ACP terminal `completed`,
+`cancelled` or `error`. The controller requests zero in tolerance (5 cm or
+3°) and requires measured low speed for 0.4 s before completion. Initial
+limits are 0.20 m/s and 0.40 rad/s. Feedback older than 250 ms, a changed
+LIO segment, excessive tilt/heading drift, a control gap, no progress for
+2 s outside tolerance, or a 50 s timeout abort the action. On a terminal
+path it attempts zero velocity. A TCP send is **not physical stop confirmation**;
+if the link fails use the hardware emergency stop. Do not retry blindly.
+
+Before hardware commissioning, verify mode/gait and safety feedback fields,
+IMU yaw sign, LIO origin, units and body axes against this particular robot.
+Confirm the vendor loss-of-command watchdog, emergency stop, and exclusive
+operator control in a clear, level test area. Compare feedback against an
+external ruler and angle marks, not against the same odometry. Verify stop
+and interrupt behavior at short range before longer distances. Do not test
+sensor failures by disconnecting a moving robot.
+
+Offline test: `python3 -m pytest -q tests/test_s10_relative_move.py` from the
+repository root. The tests use synthetic observations and a fake transport.
+
 ## Odom outputs
 
 One `odom` card provides both streams. Keep existing navigation connections
