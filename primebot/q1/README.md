@@ -309,6 +309,62 @@ acceptance should cover all six services using a disposable recording. Check
 listing, recording and saving, renaming, playback and its `GetTaskInfo` outcome,
 then explicitly confirm deletion of only the test recording.
 
+## Local teaching and Arm Gesture
+
+The standard Q1 bundle shares one local clip library and one body-control
+session across `action_recording` and `arm_gesture`. Factory recordings remain
+on the robot. Local JSON clips live on the Orin in
+`/opt/phanthy-motus/data/q1_replays`. The driver validates them at startup.
+Version 1 clips have eight arm joints and hold the waist measured at launch.
+Version 2 clips have ten joints and hold the first frame's waist target.
+Neither guarantees a physically level waist.
+
+### Operator workflow
+
+Local output is off by default. The host setting
+`/opt/phanthy-motus/data/q1_settings/upper_replay_enabled` takes precedence
+over the YAML value at startup. A regular file containing `true` enables
+output, `false` disables it, and malformed settings disable it. Restart the
+driver after changing the setting. Check `action_recording.status` for
+`output_enabled`. Changing the setting does not switch the robot mode.
+
+1. In steady `walk_run`, select **start_replay** on Action Recording,
+   enter a clip name such as `welcome` and explicitly confirm. This starts
+   teaching. Choose **finish_and_save_replay** to save, or wait up to
+   30 seconds for automatic finish. The driver exits the vendor teaching
+   session with ABORT to avoid adding an unnamed factory entry. Verify
+   `persisted=true` and check **list_replays**. Only named clips are listed.
+2. Use **switch_replay_mode** with `custom_upper` and explicit confirmation
+   before local playback. Check clearance and emergency stop access.
+   **play_replay** plays at nominal speed with per-segment limits.
+3. For a fixed rate, select **Arm Gesture → play → Gesture**. Select the
+   saved clip, set **Playback speed** (0.5–2.0, default 1) and **Repetitions**
+   (1–5, default 1), then confirm. **play_file** accepts a basename or JSON
+   filename such as `welcome.json`. Paths and factory CSVs are rejected.
+   No decision card or separate live-speed card is required.
+4. New and deleted names trigger a registration refresh. If an open editor
+   still shows an old list, reopen it after the refresh or use **play_file**.
+   Saving the same name replaces its trajectory. A stale or missing name
+   fails without playing the latest clip. **delete_replay** requires the
+   exact clip name and `confirm_delete=true`.
+5. **status** shows the active clip, phase, cycle, position and tracking.
+   **cancel** on Arm Gesture targets only that card's playback. **stop_replay**
+   on Action Recording can stop local playback or cancel capture. Verify
+   physical state before switching back to `walk_run`. Software cancellation
+   cannot replace the hardware emergency stop.
+
+### Rate, limits and completion
+
+The requested scale is fixed at launch. Arm Gesture caps the entire clip at
+the lowest arm segment limit. Compare `requested_speed_scale` and `speed_scale`.
+Alignment to the first frame and between repeats is rate-limited separately.
+Tracking lag may slow or pause progress and a sustained hold may abort it.
+The 300 s wall-clock budget includes alignment and repetitions. A control
+tick gap above 100 ms or feedback older than 200 ms stops publication.
+These are driver watchdogs, not vendor-certified limits. Verify their margins
+on the target image under load. Completion means the command sequence was
+sent. It does not establish physical arrival or rest.
+
 ## Locomotion
 
 The canvas exposes two locomotion actuators. Both use the Q1 base and return an `action_id` on acceptance. Agent Core receives the terminal result through ACP. Agent-dispatched actions that need the same base wait for completion.

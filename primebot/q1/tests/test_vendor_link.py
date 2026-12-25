@@ -120,6 +120,65 @@ class FakeTransport:
 
 
 class SessionTest(unittest.TestCase):
+    def test_preset_status_skips_vendor_rpc_only_while_playing(self):
+        transport, sent = FakeTransport(), []
+        transport.query = Mock(wraps=transport.query)
+        session = LinkSession(transport, sent.append)
+        session.replay = Mock(playing=True)
+        deadline = time.monotonic() + 1
+        session.handle("status", "during", None, deadline)
+        self.assertEqual(sent[-1][2]["state"], "busy")
+        self.assertEqual(sent[-1][2]["code"], "upper_replay_busy")
+        transport.query.assert_not_called()
+        session.replay.playing = False
+        session.handle("status", "after", None, deadline)
+        transport.query.assert_called_once_with()
+
+    def test_stop_supersedes_queued_play_and_preserves_unrelated_calls(self):
+        from collections import deque
+        sent = []
+        session = LinkSession(FakeTransport(), sent.append)
+        session.replay = Mock()
+        session.replay.handle.return_value = {"state": "stopped"}
+        other = ("status", "b", None, 2)
+        inbox = deque([("replay", "a", ("play", {"confirm": True}), 2), other,
+                       ("replay", "c", ("capture", {}), 2)])
+        self.assertEqual(session.stop_replay(inbox), {"state": "stopped"})
+        self.assertEqual(list(inbox), [other])
+        self.assertEqual([(r[1], r[2]["state"]) for r in sent], [("a", "cancelled"), ("c", "cancelled")])
+        session.replay.handle.assert_called_once_with("stop", {})
+
+    def test_replay_ownership(self):
+        transport, sent, motion = FakeTransport(), [], Mock()
+        session = LinkSession(transport, sent.append, motion)
+        session.replay = Mock(playing=True)
+        deadline = time.monotonic() + 5
+        session.handle("motion", "a", ("wave", "a1"), deadline)
+        self.assertEqual(sent[-1][2]["error"], "upper_replay_busy")
+        completion = Mock()
+        session.handle("locomotion", "b", ("move", {"_completion": completion}), deadline)
+        completion.close.assert_called_once()
+        motion.handle.assert_not_called()
+        session.handle("replay", "c", ("info", {}), deadline)
+        session.replay.handle.assert_called_once_with("info", {})
+        session.replay.playing = False
+        motion.state = {"busy": True}
+        session.handle("replay", "d", ("play", {"confirm": True}), deadline)
+        self.assertEqual(sent[-1][2]["error"], "motion_busy")
+
+    def test_replaying_body_is_not_idle_for_a_teaching_reservation(self):
+        transport, sent, motion = FakeTransport(), [], Mock()
+        motion.state = {"busy": False}
+        session = LinkSession(transport, sent.append, motion)
+        session.replay = Mock(playing=True)
+        deadline = time.monotonic() + 5
+        session.handle("reserve_teaching", "r1", "record", deadline)
+        self.assertIs(sent[-1][2]["body_idle"], False)
+        session.replay.playing = False
+        session.handle("reserve_teaching", "r2", "record", deadline)
+        self.assertIs(sent[-1][2]["body_idle"], True)
+        motion.handle.assert_not_called()
+
     def test_teaching_probe_is_read_only_and_requires_idle_locomotion_and_presets(self):
         transport, sent, motion = FakeTransport(), [], Mock()
         session = LinkSession(transport, sent.append, motion)
@@ -179,6 +238,77 @@ class SessionTest(unittest.TestCase):
         session.handle("motion", "r1", ("wave", "a1"), time.monotonic() + 5)
         self.assertEqual(sent[-1][2]["state"], "rejected")
         self.assertIsNone(session.tracker)
+
+    def test_replay_mode_switches_between_walk_run_and_custom_upper_and_blocks_while_busy(self):
+        transport, sent, motion = FakeTransport(mode=1002), [], Mock()
+        motion.state = {"busy": False}
+        session = LinkSession(transport, sent.append, motion)
+        session.replay = Mock(playing=False, capture=None)
+        deadline = time.monotonic() + 10
+
+        session.handle("replay_mode", "m1", 1014, deadline)
+        self.assertEqual(sent[-1][2]["state"], "ready")
+        self.assertEqual(sent[-1][2]["mode"], "BIPED_CUSTOM_UPPER")
+        self.assertEqual(transport.calls, [("mode", 1014)])
+
+        session.handle("replay_mode", "m2", 1014, deadline)
+        self.assertTrue(sent[-1][2]["already_in_mode"])
+        self.assertEqual(transport.calls, [("mode", 1014)])
+
+        session.handle("replay_mode", "m3", 1002, deadline)
+        self.assertEqual(sent[-1][2]["state"], "ready")
+        self.assertEqual(sent[-1][2]["mode"], "BIPED_WALK_RUN")
+        self.assertEqual(transport.calls, [("mode", 1014), ("mode", 1002)])
+
+        transport.mode = 1005
+        transport.calls.clear()
+        session.handle("replay_mode", "m4", 1014, deadline)
+        self.assertEqual(sent[-1][2]["state"], "ready")
+        self.assertEqual(transport.calls, [("mode", 1002), ("mode", 1014)])
+
+        session.replay.playing = True
+        session.handle("replay_mode", "m5", 1002, deadline)
+        self.assertEqual(sent[-1][2]["error"], "upper_replay_busy")
+        session.replay.playing = False
+        session.replay.capture = []
+        session.handle("replay_mode", "m6", 1002, deadline)
+        self.assertEqual(sent[-1][2]["error"], "upper_replay_busy")
+        session.replay.capture = None
+        motion.state = {"busy": True}
+        session.handle("replay_mode", "m7", 1002, deadline)
+        self.assertEqual(sent[-1][2]["state"], "busy")
+
+    def test_replay_play_tolerates_missing_motion_state(self):
+        transport, sent = FakeTransport(), []
+        session = LinkSession(transport, sent.append)
+        session.replay = Mock(playing=False)
+        session.replay.handle.return_value = {"state": "playing"}
+        session.handle("replay", "r1", ("play", {"confirm": True}), time.monotonic() + 5)
+        session.replay.handle.assert_called_once_with("play", {"confirm": True})
+        self.assertEqual(sent[-1][2], {"state": "playing"})
+
+    def test_replay_mode_waits_for_switch_ready_on_custom_upper(self):
+        class DelayedReadyTransport(FakeTransport):
+            def __init__(self):
+                super().__init__(mode=1002)
+                self.custom_queries = 0
+
+            def query(self):
+                info = super().query()
+                if self.mode == 1014:
+                    self.custom_queries += 1
+                    info["switch_ready"] = self.custom_queries >= 3
+                return info
+
+        transport, sent, motion = DelayedReadyTransport(), [], Mock()
+        motion.state = {"busy": False}
+        session = LinkSession(transport, sent.append, motion)
+        session.replay = Mock(playing=False, capture=None)
+        session.handle("replay_mode", "m1", 1014, time.monotonic() + 10)
+        self.assertEqual(transport.custom_queries, 3)
+        self.assertEqual(sent[-1][2]["state"], "ready")
+        self.assertEqual(sent[-1][2]["mode"], "BIPED_CUSTOM_UPPER")
+        self.assertTrue(sent[-1][2]["execution_confirmed"])
 
 
 def fake_link(domain, conn, cancelled):
@@ -242,6 +372,11 @@ class VendorLinkTest(unittest.TestCase):
                 self.assertEqual(claim.result(timeout=1), probe.get("body_idle", False))
             link.release_teaching("stale")
             self.assertFalse(link.reserve_teaching("other"))
+            refused = link.request("replay", ("play", {"confirm": True}), 1)
+            self.assertEqual(refused["error"], "teaching_busy")
+            self.assertEqual((refused["state"], refused["accepted"], refused["command_sent"],
+                              refused["execution_confirmed"]), ("busy", False, False, False))
+            self.assertTrue(sent.empty())
             for action in ("move", "move_distance", "rotate"):
                 self.assertIs(link.request("locomotion", (action, {}), 1)["accepted"], False)
             self.assertFalse(link.request("motion", ("wave", "m3"), 1)["motion_request_sent"])
@@ -258,6 +393,29 @@ class VendorLinkTest(unittest.TestCase):
                 link._route(("reply", rid, {"state": "ready"}))
                 self.assertEqual(control.result(timeout=1)["state"], "ready")
 
+    def test_replay_polls_do_not_own_motion_lock_or_clear_cancel(self):
+        link = VendorLink(93)
+        sent = Queue()
+        link._ready, link._conn = True, Mock(send=sent.put)
+        link.cancel()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            def submit(action):
+                future = pool.submit(link.request, "replay", (action, {}), 2)
+                kind, rid, payload, _ = sent.get(timeout=1)
+                self.assertEqual((kind, payload[0]), ("replay", action))
+                return future, rid
+
+            watcher = submit("info")
+            self.assertFalse(link.busy())
+            write = submit("delete_clip")
+            self.assertTrue(link.busy())
+            query = submit("info")
+            self.assertTrue(link._cancel.is_set())
+            for future, rid in (query, write, watcher):
+                link._route(("reply", rid, {"state": "playing", "id": rid}))
+                self.assertEqual(future.result(timeout=1)["id"], rid)
+            self.assertFalse(link.busy())
+
     def test_requests_battery_completion_and_restart(self):
         link = VendorLink(93, target=fake_link)
         done = []
@@ -267,6 +425,9 @@ class VendorLinkTest(unittest.TestCase):
         try:
             self.wait(lambda: link.state() == "ready")
             self.assertEqual(link.battery()[1], {"percentage": 80})
+            with link._call:
+                self.assertEqual(link.request("replay", ("play", {}), 1)["state"], "busy")
+                self.assertEqual(link.request("replay", ("stop", {}), 1)["state"], "ready")
             self.assertEqual(link.request("status", None, 2)["state"], "ready")
             self.assertEqual(link.request("motion", ("wave", "a1"), 2)["tracking"], "a1")
             self.wait(lambda: done)

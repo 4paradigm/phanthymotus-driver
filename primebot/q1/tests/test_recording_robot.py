@@ -510,6 +510,53 @@ class RecordingLibraryTests(unittest.TestCase):
                 self.assertEqual(result.get("catalog_confirmed", False), accepted is True)
                 self.assertEqual(result.get("_catalog"), after if accepted is True else None)
 
+    def test_abort_capture_sends_record_op_abort_without_catalog_or_save_checks(self):
+        vendor = object.__new__(_Vendor)
+        req = NS(token=NS(), RECORD_AREA_UPPER=1, RECORD_OP_START=1, RECORD_OP_STOP=2, RECORD_OP_ABORT=3)
+        vendor._request = Mock(return_value=req)
+        vendor._write = Mock(return_value=NS(header=header(code=0, state=1)))
+        vendor.catalog = Mock()
+        vendor.ready = Mock()
+        vendor._saved_recording = Mock()
+        result = vendor.execute("abort_capture", None, time.monotonic() + 2, Mock())
+        self.assertIs(result["accepted"], True)
+        self.assertEqual((result["code"], result["status"]), (0, 1))
+        service, sent_req, target = vendor._write.call_args.args[:3]
+        self.assertEqual(service, "RecordMotion")
+        self.assertEqual((sent_req.record_area, sent_req.operation_type, target), (1, 3, None))
+        self.assertEqual(sent_req.token.source, "motus_q1_action_recording")
+        vendor.catalog.assert_not_called()
+        vendor.ready.assert_not_called()
+        vendor._saved_recording.assert_not_called()
+
+    def test_robot_abort_capture_waits_for_lock_and_returns_result(self):
+        robot = RecordingRobot(0)
+        robot._connect = Mock()
+        robot._lock = Mock()
+        channel = robot._channel = Mock()
+        channel.recv.side_effect = [("ready", None), ("result", {"accepted": True, "code": 0, "status": 1})]
+        robot._lock.acquire.return_value = True
+        reply = robot.abort_capture()
+        self.assertEqual((reply["accepted"], reply["code"], reply["status"]), (True, 0, 1))
+        robot._lock.acquire.assert_called_once_with(timeout=0.7)
+        self.assertEqual(channel.send.call_args_list[0].args[0][:2], ("abort_capture", None))
+        robot._lock.release.assert_called_once_with()
+
+    def test_guard_rejects_custom_upper_with_teaching_specific_message(self):
+        info_msg = NS(current_action=NS(value=1014), action_desc="BIPED_CUSTOM_UPPER",
+                      status=NS(value=100), switch_ready=True, source="")
+        state_msg = NS(action_info=info_msg, is_moving=False, is_fallen=False,
+                       lift_state=NS(is_lifted=False), task_info=NS(task_id=0),
+                       motion_status=NS(player_state=NS(value=0), motion="", current_steps=0))
+        torso = NS(pose=NS(pose=NS(orientation=NS(w=1, x=0, y=0, z=0))))
+        common = (2.0, common_state(state_msg))
+        info = reconcile_action(action_info(info_msg), common, 2.2)
+        with self.assertRaises(ValueError) as ctx:
+            _guard(info, common, select_posture({TORSO_ORIENTATION: (2.0, torso)}, 2.2))
+        self.assertNotIn("switch_replay_mode", str(ctx.exception))
+        self.assertIn("BIPED_WALK_RUN", str(ctx.exception))
+        self.assertNotIn("站立互动／舞蹈", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
