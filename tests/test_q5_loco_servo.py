@@ -208,8 +208,12 @@ def test_descriptor_matches_q5_differential_wheeled_contract():
         assert raw["limits"]["upper"][idx] == 0.0
     assert raw["limits"]["upper"][0] == pytest.approx(0.30)
     assert raw["limits"]["upper"][5] == pytest.approx(math.radians(45.0))
-    assert raw["footprint"]["source"] == "estimate"
-    assert raw["footprint"]["half_width"] > 0
+    assert raw["footprint"]["source"] == "vendor-spec"
+    assert raw["footprint"]["half_width"] == pytest.approx(0.260)
+    assert raw["footprint"]["front"] == pytest.approx(0.291)
+    assert raw["footprint"]["height"] == pytest.approx(1.65)
+    assert raw["rate"]["watchdog_ms"] == 500
+    assert raw["rate"]["max_obs_age_ms"] == 600
 
 
 def test_tool_schema_follows_r1_llm_and_hook_contract():
@@ -316,6 +320,42 @@ def test_rotate_only_zeros_vx_and_preserves_wz():
         assert driver.moves[0][0] == 0.0
         assert driver.moves[0][1] == pytest.approx(0.14)
         assert card.dispatch("info", {})["suppressed_translations"] == 1
+
+        # Turning off rotate_only mid-run ramps vx smoothly from 0 instead of jumping.
+        assert card.dispatch("config", {"rotate_only": False})["ok"] is True
+        mono[0] += 100
+        wall[0] += 100
+        client.push_velocity(_twist_msg([0.20, 0, 0, 0, 0, 0.14], seq=2, stamp_ms=wall[0]))
+        assert _wait_until(lambda: len(driver.moves) == 2)
+        assert driver.moves[1][0] == pytest.approx(0.03)
+    finally:
+        card.dispatch("stop", {})
+
+
+def test_aged_valid_observation_ramps_smoothly_without_micro_holds():
+    """Regression test for Q5 #010 stutter with ~450 ms Orin perception latency."""
+    card, client, driver, _, mono, wall = _make_card(dry_run=False)
+    try:
+        card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
+        for seq in range(1, 11):
+            client.push_velocity(
+                _twist_msg(
+                    [0.30, 0, 0, 0, 0, 0.12],
+                    seq=seq,
+                    stamp_ms=wall[0],
+                    obs_stamp_ms=wall[0] - 450,
+                    ttl_ms=300,
+                )
+            )
+            assert _wait_until(lambda n=seq: len(driver.moves) == n)
+            mono[0] += 100
+            wall[0] += 100
+        info = card.dispatch("info", {})
+        assert info["holds"] == 0
+        assert driver.stops == 0
+        # 10 ticks * 0.03 m/s per tick reaches the 0.30 m/s normal ceiling smoothly.
+        assert driver.moves[-1][0] == pytest.approx(0.30)
+        assert driver.moves[-1][1] == pytest.approx(0.12)
     finally:
         card.dispatch("stop", {})
 

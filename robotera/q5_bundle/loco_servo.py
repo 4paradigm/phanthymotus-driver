@@ -50,11 +50,11 @@ DEFAULT_SPEED_PRESET = "normal"
 
 DEFAULT_EXPECTED_HZ = 10.0
 MAX_HZ = 20.0
-WATCHDOG_MS = 400
-MAX_OBS_AGE_MS = 500
-MAX_TTL_MS = 500
+WATCHDOG_MS = 500
+MAX_OBS_AGE_MS = 600
+MAX_TTL_MS = 600
 FUTURE_TOLERANCE_MS = 50
-DEFAULT_COMMAND_LEASE_S = 0.5
+DEFAULT_COMMAND_LEASE_S = 0.6
 
 DEFAULT_LINEAR_ACCEL = 0.30   # m/s^2 -> 0.03 m/s per frame @ 10 Hz
 DEFAULT_ANGULAR_ACCEL = 1.50  # rad/s^2 -> 0.15 rad/s per frame @ 10 Hz
@@ -64,11 +64,13 @@ DEFAULT_MIN_VX = 0.0
 DEFAULT_MIN_WZ = 0.0
 DEFAULT_MIN_WZ_MOVING = 0.0
 
-# Estimated chassis half-width (URDF drive wheels at +/-0.217 m plus chassis
-# shroud and resting arms). Replace with a tape measurement and switch
-# footprint_source to "measured" during hardware bring-up.
-DEFAULT_FOOTPRINT_HALF_WIDTH_M = 0.30
-DEFAULT_FOOTPRINT_SOURCE = "estimate"
+# Static envelope from RobotEra Q5 Product Manual V2.0 (standing dimensions
+# 582 x 519 x 1650 mm; resting arms/hands sit within the 519 mm base width).
+DEFAULT_FOOTPRINT_HALF_WIDTH_M = 0.260  # 519 mm / 2 rounded conservatively up
+DEFAULT_FOOTPRINT_FRONT_M = 0.291       # 582 mm / 2
+DEFAULT_FOOTPRINT_REAR_M = 0.291
+DEFAULT_FOOTPRINT_HEIGHT_M = 1.65       # 1650 mm
+DEFAULT_FOOTPRINT_SOURCE = "vendor-spec"
 VALID_FOOTPRINT_SOURCES = ("estimate", "vendor-spec", "measured")
 
 _WORKER_PERIOD_S = 0.02
@@ -254,6 +256,9 @@ def build_descriptor(
         "footprint": {
             "shape": "box",
             "half_width": footprint_half_width,
+            "front": DEFAULT_FOOTPRINT_FRONT_M,
+            "rear": DEFAULT_FOOTPRINT_REAR_M,
+            "height": DEFAULT_FOOTPRINT_HEIGHT_M,
             "source": footprint_source,
             "arms": "at-rest",
         },
@@ -365,6 +370,7 @@ class Plugin:
         self._stop_failures = 0
         self._suppressed_translations = 0
         self._readiness_problem_msg = ""
+        self._last_applied_values = ZERO
         self._last_command: dict | None = None
         self._last_error = ""
 
@@ -387,6 +393,12 @@ class Plugin:
         )
 
     def _new_sink(self) -> ControlSink:
+        # Keep hold_on_command_expiry=False (matching R1 and Tianyi 2.0):
+        # ttl_ms and max_obs_age_ms gate admission on submit(), while live
+        # motion is bounded by WATCHDOG_MS and the subprocess command_lease_s.
+        # On Q5's Orin running vop + visual_depth (~300-450 ms obs age),
+        # per-frame expiry holds fired between 10 Hz packets and reset the
+        # slew ramp to 0, causing noticeable stutter during low-speed rotation.
         sink = ControlSink(
             self._descriptor,
             self._apply,
@@ -394,7 +406,7 @@ class Plugin:
             on_abort=lambda: self._hold("abort"),
             clock=self._clock,
             wall_clock=self._wall_clock,
-            hold_on_command_expiry=True,
+            hold_on_command_expiry=False,
             max_ttl_ms=MAX_TTL_MS,
             future_tolerance_ms=FUTURE_TOLERANCE_MS,
             require_observation=True,
@@ -691,6 +703,7 @@ class Plugin:
             self._stop_failures = 0
             self._suppressed_translations = 0
             self._readiness_problem_msg = ""
+            self._last_applied_values = ZERO
             self._last_command = None
             self._last_error = ""
             self._inbox.activate(generation, True)
@@ -903,8 +916,13 @@ class Plugin:
             return
         with self._sink_lock:
             outcome = sink.submit(command)
-            if outcome is not None and outcome.applied and outcome.values is not None and not any(outcome.values):
-                sink.rebase(ZERO)
+            if outcome is not None and outcome.applied:
+                if outcome.values is not None and not any(outcome.values):
+                    sink.rebase(ZERO)
+                elif self._last_applied_values != outcome.values:
+                    # Keep the slew baseline synchronized with the actual output
+                    # (for example when rotate_only zeroes vx or readiness refused).
+                    sink.rebase(self._last_applied_values)
         if outcome is not None:
             with self._lock:
                 self._last_command = {
@@ -962,6 +980,7 @@ class Plugin:
             with self._lock:
                 self._refused += 1
                 self._readiness_problem_msg = problem
+                self._last_applied_values = ZERO
                 count = self._refused
                 was_moving = self._hardware_moving
             if count == 1 or count % 100 == 0:
@@ -970,9 +989,11 @@ class Plugin:
                 self._hold("readiness_lost")
             return
 
+        actual_values = (vx, 0.0, 0.0, 0.0, 0.0, wz)
         with self._lock:
             self._readiness_problem_msg = ""
             self._applied += 1
+            self._last_applied_values = actual_values
             applied = self._applied
 
         if dry_run:
@@ -992,6 +1013,11 @@ class Plugin:
         with self._lock:
             if ok:
                 self._hardware_moving = True
+                if applied == 1 or applied % 50 == 0:
+                    print(
+                        f"[loco_servo] Twist(vx={vx:+.3f}, wz={wz:+.3f}) [#{applied}]",
+                        flush=True,
+                    )
             else:
                 self._publish_errors += 1
                 errs = self._publish_errors
@@ -1005,6 +1031,7 @@ class Plugin:
     def _hold(self, reason: str = "", *, force_physical: bool = False) -> bool:
         with self._lock:
             self._holds += 1
+            self._last_applied_values = ZERO
             dry_run = self._dry_run and not force_physical
             sink = self._sink
 

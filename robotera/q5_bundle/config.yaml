@@ -29,9 +29,9 @@ plugins:
     angular_acceleration: 1.50
     min_vx: 0.0
     min_wz: 0.0
-    footprint_half_width: 0.30
-    footprint_source: "estimate"  # update to "measured" after tape measurement on Q5
-    command_lease_s: 0.5
+    footprint_half_width: 0.260  # Q5 V2.0 manual: 582 x 519 x 1650 mm (resting arms inside 519 mm base)
+    footprint_source: "vendor-spec"
+    command_lease_s: 0.6
     require_fsm_ready: true
   joints:
     enabled: true
