@@ -14,8 +14,9 @@ build_context_extras:
 # plugins (robot_ready, system_health, estop, diagnostics, simple_action) are
 # intentionally excluded, and joints.py's extra `model` resource tool is included.
 cards:
-  - { name: base_drive,        type: actuator }
-  - { name: joints,            type: sensor }
+  - { name: base_drive,         type: actuator }
+  - { name: loco_relative_move, type: actuator }
+  - { name: joints,             type: sensor }
   - { name: joints_state,      type: sensor }
   - { name: battery,           type: sensor }
   - { name: hand_state,        type: sensor }

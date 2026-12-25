@@ -97,7 +97,11 @@ class Q5Bundle:
         print(f"[bundle] All {len(self._plugins)} plugins started", flush=True)
 
     def stop_all(self):
-        for p in self._plugins:
+        # Stop closed-loop relative motion first so odom feedback stays live
+        # while physical zero-speed confirmation runs.
+        priority = [p for p in self._plugins if getattr(p, "PREFIX", "") == "loco_relative_move"]
+        remaining = [p for p in self._plugins if p not in priority]
+        for p in priority + remaining:
             stop = getattr(p, "stop", None)
             if not callable(stop):
                 continue
@@ -106,6 +110,15 @@ class Q5Bundle:
             except Exception:
                 pass
         print("[bundle] All plugins stopped")
+
+    def action_response_sent(self, action_id: str) -> None:
+        for p in self._plugins:
+            fn = getattr(p, "response_sent", None)
+            if callable(fn):
+                try:
+                    fn(action_id)
+                except Exception as e:
+                    print(f"[bundle] {type(p).__module__} response_sent failed: {e}", flush=True)
 
     def get_all_tools(self):
         tools = []
@@ -215,7 +228,13 @@ def make_handler():
                     if result is None:
                         err(-32601, f"Unknown tool: {name}")
                     else:
-                        ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                        try:
+                            ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                        finally:
+                            action_id = result.get("action_id") if isinstance(result, dict) else None
+                            notify_sent = getattr(_bundle, "action_response_sent", None)
+                            if isinstance(action_id, str) and action_id and callable(notify_sent):
+                                notify_sent(action_id)
                 else:
                     err(-32601, f"Method not found: {method}")
             except Exception as e:
