@@ -381,11 +381,14 @@ class M20Nodes:
         # command can never be sent after this stop sequence.
         self._send_stream_frame_locked(command, zero=True, repeats=3)
 
-    def _start_motion_stream(self, transport, native_command, values, duration, motion, return_result=False):
+    def _start_motion_stream(self, transport, native_command, values, duration, motion, return_result=False,
+                             owner=None, refuse_if_busy=False):
         with self._motion_condition:
             if self._motion_shutdown:
                 raise RuntimeError("Driver is stopping")
             previous_command = self._motion_command
+            if refuse_if_busy and previous_command is not None:
+                raise RuntimeError("motion stream is busy")
             previous = previous_command["motion"] if previous_command else None
             if previous_command:
                 self._stop_stream_locked(previous_command)
@@ -395,6 +398,7 @@ class M20Nodes:
                 "values": values,
                 "interval": 0.05 if transport == "native" else 0.1,
                 "motion": motion,
+                "owner": owner,
             }
             result = self._send_stream_frame_locked(command)
             started = time.monotonic()
@@ -486,6 +490,55 @@ class M20Nodes:
             self._active_motion = None
             self._motion_condition.notify_all()
         self.publish_motion_event("motion_stopped", reason=reason, previous=active)
+
+    def start_owned_velocity(self, owner, values, duration):
+        """Start a native axis stream owned by one card; refuse to preempt another."""
+        motion = {
+            "action": "motion_primitive", "transport": "native", "owner": owner,
+            "x": values.get("X", 0.0), "y": values.get("Y", 0.0), "yaw": values.get("Yaw", 0.0),
+            "duration": duration,
+        }
+        previous, result = self._start_motion_stream(
+            "native", 21, dict(values), duration, motion, return_result=True,
+            owner=owner, refuse_if_busy=True,
+        )
+        self.publish_motion_event("motion_started" if previous is None else "motion_updated",
+                                  previous=previous, current=motion)
+        return result
+
+    def update_owned_velocity(self, owner, values):
+        """Update the active owned stream in place; returns False when it was replaced or expired."""
+        with self._motion_condition:
+            command = self._motion_command
+            if command is None or command.get("owner") != owner or command["transport"] != "native":
+                return False
+            command["values"] = dict(values)
+            return True
+
+    def stop_owned_velocity(self, owner, reason="command"):
+        """Stop only the stream still owned by *owner*; return False otherwise."""
+        with self._motion_condition:
+            command = self._motion_command
+            if command is None or command.get("owner") != owner:
+                return False
+            self._stop_stream_locked(command)
+            self._motion_command = None
+            self._active_motion = None
+            self._motion_condition.notify_all()
+        self.publish_motion_event("motion_stopped", reason=reason, previous=command["motion"])
+        return True
+
+    def fresh_stream_value(self, key, max_age=STREAM_STALE_AFTER_S):
+        """Return (value, age_s) only while the stream sample is within max_age."""
+        with self.lock:
+            value = self.values.get(key)
+            received = self._received_at.get(key)
+        if value is None or received is None:
+            return None, None
+        age = time.monotonic() - received
+        if age > max_age:
+            return None, age
+        return value, age
 
     def motion_summary(self):
         with self.lock:
@@ -882,7 +935,10 @@ def build_plugins(config, namespace, ros2):
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
     nodes = M20Nodes(config, namespace, ros2)
-    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
+    from motion_primitives_plugin import M20MotionPrimitivesPlugin
+
+    plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionPrimitivesPlugin(nodes), M20MotionEventsPlugin(nodes),
+               M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
         if config.get("battery", {}).get("enabled", True) is True:
