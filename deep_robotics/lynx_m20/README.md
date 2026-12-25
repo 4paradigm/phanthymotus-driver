@@ -127,3 +127,25 @@ A canvas or Solution that switched lamps through `device` fails with
 `Unsupported device action: lights` after upgrading; replace that step with the
 standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
+
+## M20 Pro 静止六轴姿态 body_pose（实验性，默认关闭）
+
+依据[山猫软件开发指南 §1.2.4–5](https://alidocs.dingtalk.com/i/p/OlnXRl7ed542DGLp/docs/qnYMoO1rWxDL7r6LHbad2kA9W47Z3je9)。
+[公开运控说明](https://developer.deeprobotics.cn/docs/m20/interfaces/control/state/)中移动步态仅 X、Y、Yaw 有效。
+实机固件、姿态模式下的运动状态码和各轴尺度尚未验证。须先确认设备支持静止 0xF001，
+现场有人监护、急停可用，结束导航、充电、遥控及其他控制源后才可启用。
+同进程拦截不能排除已下发的自主任务或外部进程。反馈按本机接收时刻计算，不检测上游重放。
+
+仅 Pro 且 config.yaml 中 body_pose.enabled 为布尔 true 时动态注册，依赖已启用的 basic_server。
+沿用驱动原生 TCP/UDP 和 /MOTION_INFO，无新依赖。MCP 工具名 body_pose，通过 action 分派。
+
+1. status 查看 stationary、gait、height、phase、reason。要求 motion_state=17、反馈不超过 300 ms，
+   vel_x、vel_y、vel_yaw 绝对值各不超过 0.02。该阈值仅为暂定值。
+2. enter 保存原步态并请求 Type 2 Cmd 23。只有收到请求返回之后的新 0xF001 反馈才会 ready。
+3. adjust 接受 x/y/z/roll/pitch/yaw，至少一项，各轴归一化限幅 ±0.2，未设轴归零。
+   duration 为 0.1–2 秒，默认 0.5 秒。以约 20 Hz 刷新 Cmd 21，到期发送三次零帧。
+4. stop 或 reset 清空指令并发零帧，不承诺机械回中。exit 请求原步态，等到 idle 才表示反馈确认。
+   失联、步态变化、刷新延迟或切换超时会锁定 fault，禁止继续 adjust。核对现场后用 exit 恢复。
+   UDP 发送成功不等于物理停稳。退出进程只尝试归零，不自动切换步态。
+5. 状态流 /<namespace>/lynx_m20/body_pose/state 为 JSON。command 是请求值，未标定为角度或厘米。
+   离线回归在仓库根目录执行 python -X utf8 -m pytest tests/test_lynx_m20*.py -q（支持 glob 的 shell）。
