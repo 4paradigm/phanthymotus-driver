@@ -171,6 +171,8 @@ class PantherDevice:
 
     _teleop_active = False
     _teleop_grippers_owned = False
+    _loco_relative_move = None
+    _odom_latest: dict | None = None
 
     def __init__(self, config: dict, namespace: str, executor):
         import rclpy
@@ -193,6 +195,7 @@ class PantherDevice:
         self._lock = threading.RLock()
         self._base_gate = threading.RLock()
         self._base_servo = None
+        self._loco_relative_move = None
         self._controlled_spatial = None
         self._cache: dict[str, tuple[object, float]] = {}
         self._last_card_publish: dict[str, float] = {}
@@ -224,6 +227,7 @@ class PantherDevice:
         self._odom_window: list[list] = []
         self._odom_vendor_ms = None
         self._odom_vendor_meta: dict = {}
+        self._odom_latest: dict | None = None
         self._odom_segment = uuid4().hex
         self._odom_last_stamp = 0
         self._odom_frames = None
@@ -393,6 +397,8 @@ class PantherDevice:
             return
         if self._base_servo is not None:
             self._base_servo.stop()
+        if self._loco_relative_move is not None:
+            self._loco_relative_move.close()
         base_cfg = self._cfg.get("plugins", {}).get("base_drive", {})
         stop_wait = (float(base_cfg.get("stop_match_timeout_s", 3.0))
                      + float(base_cfg.get("stop_publish_duration_s", 1.0)))
@@ -544,7 +550,7 @@ class PantherDevice:
 
     def _on_odom(self, msg) -> None:
         received_ms = time.time_ns() // 1_000_000
-        self._put("odom", msg)
+        received = self._put("odom", msg)
         twist = msg.twist.twist
         header = msg.header.stamp
         vendor_ms = int(header.sec) * 1000 + int(header.nanosec) // 1_000_000
@@ -556,9 +562,12 @@ class PantherDevice:
             self._odom_last_stamp = source_stamp
             self._odom_frames = frames
             pose, quality = odom_pose(msg, self._odom_segment)
+            vx = json_float(twist.linear.x)
+            vy = json_float(twist.linear.y)
+            wz = json_float(twist.angular.z)
             self._odom_window.append([
-                json_float(twist.linear.x), json_float(twist.linear.y), None,
-                None, None, json_float(twist.angular.z),
+                vx, vy, None,
+                None, None, wz,
             ])
             self._odom_vendor_ms = vendor_ms
             self._odom_vendor_meta = {
@@ -566,6 +575,15 @@ class PantherDevice:
                 "frame_id": msg.header.frame_id,
                 "child_frame_id": msg.child_frame_id,
                 "pose": pose, "motus_slam": quality,
+            }
+            self._odom_latest = {
+                "received": received,
+                "segment": self._odom_segment,
+                "stamp_ns": source_stamp,
+                "pose": pose,
+                "vx": vx,
+                "vy": vy,
+                "wz": wz,
             }
 
     def _subscribe_laser(self, message_type, qos) -> None:
@@ -1149,44 +1167,59 @@ class PantherDevice:
                 _notify_completion(action_id, status, completion, "base_drive")
             return
 
-    def base_check_available(self, owner):
-        """Called under _base_gate: a resource label alone is not a motor lock."""
+    def odom_snapshot(self) -> dict | None:
+        """Return the latest domain-0 /odom pose, segment, and twist snapshot."""
+        with self._lock:
+            return dict(self._odom_latest) if self._odom_latest is not None else None
+
+    def base_check_non_servo_available(self, owner):
+        """Check non-servo chassis owners under _base_gate before pausing base_servo."""
         if self._closed:
             raise RuntimeError("Panther device is closing")
-        if owner != "base_servo" and self._base_servo is not None and self._base_servo._reserved:
-            raise RuntimeError("base_servo owns the chassis; confirm its stop first")
+        if owner != "loco_relative_move" and self._loco_relative_move is not None and self._loco_relative_move.is_active():
+            raise RuntimeError("loco_relative_move owns the chassis; stop it and confirm zero velocity first")
         if owner != "controlled_spatial" and self._controlled_spatial is not None and self._controlled_spatial.nav:
             raise RuntimeError("Nav2 owns the chassis; stop navigation and await its terminal result")
         if self._drive_stop_request is not None or (owner != "base_drive" and self._drive_action_id is not None):
             raise RuntimeError("base_drive motion or its zero-output stop is still active")
 
-    def servo_prepare(self, dry_run=False):
-        if not dry_run:
-            self._ensure_motion_ready()
-            self._require_controller("movebase3_drive_controller")
-            from rcl_interfaces.srv import GetParameters
-            client = self._node.create_client(GetParameters, "/movebase3_drive_controller/get_parameters")
-            try:
-                if not client.wait_for_service(timeout_sec=2):
-                    raise RuntimeError("cannot verify the base controller command timeout")
-                request = GetParameters.Request()
-                request.names = ["cmd_vel_timeout"]
-                result = self._wait_future(client.call_async(request), 3.)
-                value = result.values[0]
-                timeout = value.double_value if value.type == 3 else value.integer_value if value.type == 2 else None
-                if timeout is None or not math.isfinite(timeout) or not 0 < timeout <= .5:
-                    raise RuntimeError("base_servo requires controller cmd_vel_timeout in (0, 0.5] seconds")
-            finally:
-                self._node.destroy_client(client)
-            self._select_drive_topic()
+    def base_check_available(self, owner):
+        """Called under _base_gate: a resource label alone is not a motor lock."""
+        self.base_check_non_servo_available(owner)
+        if owner != "base_servo" and self._base_servo is not None and self._base_servo._reserved:
+            raise RuntimeError("base_servo owns the chassis; confirm its stop first")
 
-    def servo_publish(self, values):
-        """All stream output stays on the robot domain and uses the existing route."""
-        moving = any(values)
+    def _verify_base_cmd_vel_timeout(self, card: str) -> None:
+        """Verify movebase3_drive_controller cmd_vel_timeout is in (0, 0.5] s."""
+        from rcl_interfaces.srv import GetParameters
+        client = self._node.create_client(GetParameters, "/movebase3_drive_controller/get_parameters")
+        try:
+            if not client.wait_for_service(timeout_sec=2):
+                raise RuntimeError("cannot verify the base controller command timeout")
+            request = GetParameters.Request()
+            request.names = ["cmd_vel_timeout"]
+            result = self._wait_future(client.call_async(request), 3.)
+            value = result.values[0]
+            timeout = value.double_value if value.type == 3 else value.integer_value if value.type == 2 else None
+            if timeout is None or not math.isfinite(timeout) or not 0 < timeout <= .5:
+                raise RuntimeError(f"{card} requires controller cmd_vel_timeout in (0, 0.5] seconds")
+        finally:
+            self._node.destroy_client(client)
+
+    def relative_move_prepare(self) -> tuple[str, dict[str, int]]:
+        """Verify base motion readiness, active controller, cmd_vel_timeout, and matched /cmd_vel topic."""
+        self._ensure_motion_ready()
+        self._require_controller("movebase3_drive_controller")
+        self._verify_base_cmd_vel_timeout("loco_relative_move")
+        return self._select_drive_topic()
+
+    def _publish_base_twist(self, vx: float, vy: float, wz: float) -> bool:
+        """Shared robot-domain Twist guard & publish path for base_servo and loco_relative_move."""
+        moving = any((vx, vy, wz))
         if moving:
             self._ensure_motion_ready()
             states, received = self._get("controllers")
-            if not fresh(received, 3.) or not states or states.get("movebase3_drive_controller") != "active":
+            if not fresh(received, 3.0) or not states or states.get("movebase3_drive_controller") != "active":
                 raise RuntimeError("base controller state is stale or inactive")
         with self._drive_lock:
             matched = self._drive_publisher_matched(self._drive_pub)
@@ -1194,9 +1227,26 @@ class PantherDevice:
                 raise RuntimeError("base command subscriber disappeared or device is closing")
             if self._drive_pub is not None:
                 msg = self._twist_type()
-                msg.linear.x, msg.linear.y, msg.angular.z = values[0], values[1], values[5]
+                msg.linear.x = float(vx)
+                msg.linear.y = float(vy)
+                msg.angular.z = float(wz)
                 self._drive_pub.publish(msg)
             return matched
+
+    def relative_move_publish(self, vx: float, vy: float, wz: float) -> bool:
+        """Publish one body-frame Twist on the existing matched Panther base command route."""
+        return self._publish_base_twist(vx, vy, wz)
+
+    def servo_prepare(self, dry_run=False):
+        if not dry_run:
+            self._ensure_motion_ready()
+            self._require_controller("movebase3_drive_controller")
+            self._verify_base_cmd_vel_timeout("base_servo")
+            self._select_drive_topic()
+
+    def servo_publish(self, values):
+        """All stream output stays on the robot domain and uses the existing route."""
+        return self._publish_base_twist(values[0], values[1], values[5])
 
     def drive(self, args: dict) -> dict:
         if args.get("action", "move") == "move":
@@ -1206,8 +1256,11 @@ class PantherDevice:
             if action in ("move", "stop", "cancel"):
                 if self._base_servo is not None:
                     self._base_servo.pause_for_explicit_command()
-                if action in ("stop", "cancel") and self._controlled_spatial is not None and self._controlled_spatial.nav:
-                    return self._controlled_spatial.stop_nav()
+                if action in ("stop", "cancel"):
+                    if self._controlled_spatial is not None and self._controlled_spatial.nav:
+                        return self._controlled_spatial.stop_nav()
+                    if self._loco_relative_move is not None and self._loco_relative_move.is_active():
+                        return self._loco_relative_move.cancel_move("cancelled_by_base_drive")
                 if action == "move":
                     self.base_check_available("base_drive")
             return self._drive_impl(args)

@@ -101,6 +101,34 @@ plugins:
       radius: 0.37
       source: "configured"
       provenance: "Operator-selected 0.33 m chassis half-width, checked against vendor CAD; retain vendor Nav2 0.37 m turning radius"
+  loco_relative_move:
+    # Fleet default for hardware-verified Panther call-shaped motion cards
+    # (matches base_drive, base_servo, arm_control, head, and head_gesture;
+    # verified on Beijing 3F Panther Pro in VALIDATION.md). Enabling here only
+    # exposes the card to Canvas/LLM; the chassis remains inert until an
+    # explicit move is dispatched.
+    enabled: true
+    # Pure /odom local closed-loop relative displacement (no LiDAR obstacle avoidance).
+    # Anchored to existing Panther contracts: max_linear_mps/max_angular_deg_s/publish_rate_hz/
+    # stop_repetitions/stop_match_timeout_s from base_drive; max_odom_age_s from base_servo (500 ms).
+    # Measured on Beijing 3F Panther Pro (2026-12-24, VALIDATION.md): pos_tol_m=0.025 and
+    # yaw_tol_deg=1.5 comfortably bound observed convergence (worst 1.33 cm / 0.48 deg across runs).
+    # Conservative estimates (not individually swept): stall_timeout_s=2.0 ceiling scaled down by
+    # tier speed via max_stall_travel_m=0.40 (0.8 s floor -> <=0.40 m blind push even at fast 0.50 m/s).
+    # stop_publish_duration_s=1.0 matches base_drive.stop_publish_duration_s.
+    max_distance_m: 5.0
+    max_yaw_deg: 180.0
+    max_linear_mps: 0.50
+    max_angular_deg_s: 45.0
+    publish_rate_hz: 20.0
+    pos_tol_m: 0.025
+    yaw_tol_deg: 1.5
+    max_odom_age_s: 0.5
+    stall_timeout_s: 2.0
+    max_stall_travel_m: 0.40
+    stop_repetitions: 5
+    stop_publish_duration_s: 1.0
+    stop_match_timeout_s: 3.0
   arm_control:
     enabled: true
     max_duration_s: 20.0
