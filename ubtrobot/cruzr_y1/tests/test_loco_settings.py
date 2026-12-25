@@ -134,8 +134,9 @@ class LocoSettingsTests(unittest.TestCase):
                   if key not in ('start', 'stop', 'info', 'config')]
         self.assertEqual(['pause', 'resume'], public)
         self.assertNotIn('topic_out', card)
-        self.assertEqual(['resume'], [a for a, v in actions.items() if 'confirm_motion' in v['params']])
-        self.assertNotIn('default', schema['properties']['confirm_motion'])
+        for name in public:
+            self.assertEqual([], actions[name]['params'])
+        self.assertNotIn('confirm_motion', schema['properties'])
         fields = card['configSchema']['properties']
         self.assertNotIn('confirm_motion', fields)
         self.assertEqual(['slow', 'normal', 'fast', 'custom'], fields['speed_preset']['enum'])

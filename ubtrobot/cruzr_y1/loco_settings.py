@@ -10,7 +10,6 @@ from common.vendor_runtime import action_schema, tool
 DEFAULT_TOPIC = '/actucore/navi/cmd'
 PRESETS = {'slow': 0.15, 'normal': 0.30, 'fast': 0.50}
 DEFAULT_LINEAR = 0.8
-RESUME_TUNING = ('speed_preset', 'wz_limit', 'rotate_only')
 
 
 def _positive(key, value, maximum=None):
@@ -30,7 +29,7 @@ def _fields(drive: dict) -> dict:
     angular = _positive('max_angular_speed_rad_s', drive.get('max_angular_speed_rad_s', 1.0))
     fields = {
         'dry_run': {'title': '空跑模式 (dry_run)', 'type': 'boolean', 'default': True,
-                    'description': '开启后仅校验和预览。关闭后仍需在 resume 中确认实控。'},
+                    'description': '开启后仅校验和预览。关闭后启动项目仍待命，执行 resume 才申请实控。'},
         'rotate_only': {'title': '仅转向模式 (rotate_only)', 'type': 'boolean', 'default': False,
                         'description': '开启后将前后和横移速度清零，保留转向。'},
         'speed_preset': {'title': '平移速度档位 (speed_preset)',
@@ -177,17 +176,12 @@ def definition(settings: dict, drive: dict, raw: dict) -> dict:
     for key in ('speed_preset', 'footprint_source'):
         field = props[key]
         field['oneOf'] = [{'const': item} for item in field.pop('enum')]
-    props['speed_preset']['description'] = '可选填 slow、normal、fast 或 custom。留空沿用已配置档位。'
-    props['rotate_only']['description'] = '仅转向填 true，恢复平移填 false。留空沿用配置。'
     props['input_topic'] = {'type': 'string', 'description': f'绝对 ROS 话题，默认 {DEFAULT_TOPIC}。'}
-    props['confirm_motion'] = {
-        'type': 'boolean',
-        'description': '实控前确认场地安全且备好急停，本次填 true。空跑无需填写。'}
     schema = action_schema({
         'start': (['input_topic', *fields], '按画布连线启动空跑或等待本次实控确认。'),
         'stop': ([], '停止订阅，实控停车确认后释放底盘。'),
         'pause': ([], '暂停速度流并确认停车，也可取消待确认状态。'),
-        'resume': (['confirm_motion', *RESUME_TUNING], '可调档位、转向限速与仅转向。实控须确认，空跑无需填写。'),
+        'resume': ([], '按已保存的配置恢复接收新指令。关闭空跑时，执行此动作即申请底盘实控。'),
         'info': ([], '查看控制接口、速度、时效、底盘回执和里程计反馈。'),
         'config': (list(fields), '支持运行中调参，先清零再接受新帧。实控放宽限制须重新确认，Navi 重启后读取新能力。'),
     }, props)

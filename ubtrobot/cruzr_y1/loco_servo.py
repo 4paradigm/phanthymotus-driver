@@ -9,8 +9,7 @@ import uuid
 
 from common import odom
 from device import WorkerClient
-from loco_settings import (DEFAULT_TOPIC, RESUME_TUNING, configure, defaults,
-                           definition, descriptor)
+from loco_settings import DEFAULT_TOPIC, configure, defaults, definition, descriptor
 from loco_stream import VelocityStream, finite, monotonic_ms, wall_ms
 
 OWNER = 'cruzr_loco_servo'
@@ -39,6 +38,7 @@ class LocoServoPlugin:
         if type(self.watchdog) is not int or not 20 <= self.watchdog <= 1000:
             raise ValueError('watchdog_ms_out_of_range')
         self.topic = DEFAULT_TOPIC
+        self.canvas_instance = None
         self.odom_topic = f'/{namespace}/state/odom'
         self.lock = threading.RLock()
         self.lifecycle, self.io = threading.Lock(), threading.Lock()
@@ -76,7 +76,7 @@ class LocoServoPlugin:
             waiting = self.running and not self.paused and not self.active
             armed = self.active and self.session is not None
             mode = ('故障，须检查停车结果' if self.error else '未启动' if not self.running
-                    else '已暂停' if self.paused else '待确认，使用 resume 并填写 confirm_motion=true'
+                    else '已暂停' if self.paused else '待确认，确认现场安全后执行 resume 申请实控'
                     if waiting else '实控' if armed else '空跑')
             feedback = self.feedback
             if feedback and not odom.is_fresh(feedback, wall_ms(), 500):
@@ -172,10 +172,27 @@ class LocoServoPlugin:
             self.subscriptions.append(self.node.create_subscription(
                 String, topic, lambda msg, cb=callback: cb(msg, stream), qos_profile_sensor_data))
 
-    def _activate(self, args):
+    def _check_resume(self, args):
+        if self.settings.keys() & args.keys():
+            raise ValueError('resume 不接受配置参数，请使用左侧 loco_servo 齿轮')
+        if 'input_topic' in args and args['input_topic'] != self.topic:
+            raise ValueError('loco_servo_resume_topic_mismatch')
+        if self.settings['dry_run']:
+            return
+        if 'instance_id' in args and self.canvas_instance and args['instance_id'] != self.canvas_instance:
+            raise ValueError('loco_servo_resume_instance_mismatch')
+        # 单实例画布在 start 传卡片 ID，点击执行时只自动带入连线话题。
+        # 只有本次显式 resume 能申请实控。旧客户端明确拒绝时不可回退到画布路径。
+        wired_resume = self.canvas_instance is not None and args.get('input_topic') == self.topic
+        if args.get('confirm_motion', wired_resume) is not True:
+            raise ValueError('wired canvas resume or confirm_motion=true required')
+
+    def _activate(self, *, resume_args=None):
+        if resume_args is not None:
+            self._check_resume(resume_args)
         if not self.settings['dry_run']:
-            if args.get('confirm_motion') is not True:
-                raise ValueError('confirm_motion=true required for this resume')
+            if resume_args is None:
+                raise ValueError('loco_servo_explicit_resume_required')
             self.gate.claim(OWNER)
             self.session, self.seq = uuid.uuid4().hex, 0
         try:
@@ -310,6 +327,7 @@ class LocoServoPlugin:
             self.active, self.paused = False, not stop and self.running
             if stop:
                 self.running = False
+                self.canvas_instance = None
             if self.stream:
                 self.stream.pending = None
                 self.stream.hold('stop' if stop else f'handover:{handover}' if handover else 'pause')
@@ -453,33 +471,23 @@ class LocoServoPlugin:
                     overrides = {key: args[key] for key in self.settings if key in args}
                     if overrides:
                         self._configure(overrides)
+                    instance = args.get('instance_id')
+                    wired = 'input_topic' in args or bool(topics)
+                    self.canvas_instance = instance if wired and isinstance(instance, str) and instance.strip() else None
                     self.topic, self.running, self.paused = topic, True, False
                     self.start_raw = self.raw
                     self.stream = self.feedback = self.stop_confirmed = None
                     # 普通画布 start 不携带本次人工确认。实控只由独立 resume 激活。
                     if self.settings['dry_run']:
                         try:
-                            self._activate(args)
+                            self._activate()
                         except Exception:
                             self.running = False
                             raise
                 elif action == 'resume':
                     if not self.running:
                         raise RuntimeError('start_loco_servo_before_resume')
-                    # 画布暂停后可以就地调整常用参数，绝不通过 resume 切换空跑或绕过确认。
-                    overrides = {key: args[key] for key in RESUME_TUNING if key in args}
-                    original = self.settings, self.raw
-                    if overrides:
-                        updated = configure(self.settings, overrides, self.drive)
-                        updated_raw = descriptor(updated, self.drive, self.hz)
-                        with self.lock:
-                            self.settings, self.raw = updated, updated_raw
-                    try:
-                        self._activate(args)
-                    except Exception:
-                        with self.lock:
-                            self.settings, self.raw = original
-                        raise
+                    self._activate(resume_args=args)
                 else:
                     raise ValueError('unknown_loco_servo_action')
                 return self._info()

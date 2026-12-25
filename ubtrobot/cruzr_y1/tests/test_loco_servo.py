@@ -82,13 +82,13 @@ class ServoTests(unittest.TestCase):
         self.assertFalse(waiting['armed'])
         self.assertEqual('error', self.call('start')['state'])
         for bad in (False, 1, 'true', None):
-            self.assertEqual('error', self.call('resume', confirm_motion=bad)['state'])
+            self.assertEqual('error', self.call('resume', input_topic='/custom/cmd', confirm_motion=bad)['state'])
         self.node.create_subscription.assert_not_called()
         self.worker.call.assert_not_called()
         self.assertIsNone(self.gate.owner)
         self.assertEqual('paused', self.call('pause')['state'])
         self.assertEqual('paused', self.call('config', dry_run=False)['state'])
-        armed = self.call('resume', confirm_motion=True)
+        armed = self.call('resume', input_topic='/custom/cmd')
         self.assertTrue(armed['armed'])
         self.assertEqual('/custom/cmd', armed['topic_in'][0]['topic'])
         self.assertEqual(OWNER, self.gate.owner)
@@ -99,6 +99,39 @@ class ServoTests(unittest.TestCase):
         self.assertEqual('idle', self.call('stop', instance_id='one')['state'])
         self.assertIsNone(self.gate.owner)
         self.assertFalse(self.writes)
+
+    def test_canvas_resume_uses_saved_settings_and_checks_wiring_each_time(self):
+        topic = '/actucore/navi/cmd'
+        saved = dict(dry_run=False, speed_preset='custom', max_linear_speed_mps=.19,
+                     max_vy=.08, rotate_only=True, wz_limit=.12)
+        self.call('config', **saved)
+        waiting = self.call('start', input_topic=topic, instance_id='card-1')
+        self.assertTrue(waiting['awaiting_confirmation'])
+        self.assertFalse(self.call('config', **saved)['armed'])
+        for args in ({}, {'input_topic': '/other'}, {'input_topic': topic, 'instance_id': 'old'}):
+            self.assertEqual('error', self.call('resume', **args)['state'])
+        for key in saved:
+            with self.subTest(key=key):
+                self.assertEqual('error', self.call('resume', input_topic=topic, **{key: saved[key]})['state'])
+        self.worker.call.assert_not_called()
+        self.assertIsNone(self.gate.owner)
+        # Core 的单实例执行按钮仅附带接线话题，不附带配置和卡片 ID。
+        armed = self.call('resume', input_topic=topic)
+        self.assertTrue(armed['armed'])
+        self.assertEqual((.19, .08, .12, True),
+                         (armed['vx_limit'], armed['vy_limit'], armed['wz_limit'], armed['rotate_only']))
+        self.assertFalse(self.writes)
+        self.assertEqual('paused', self.call('pause', input_topic=topic)['state'])
+        self.assertFalse(self.call('config', **saved)['armed'])
+        self.status['estop'] = True
+        self.assertIn('stationary_healthy_autonomous_chassis', self.call('resume', input_topic=topic)['error'])
+        self.assertIsNone(self.gate.owner)
+        self.assertFalse(self.writes)
+        self.call('stop')
+        self.status['estop'] = False
+        self.call('start', instance_id='card-1')
+        self.assertIn('wired canvas', self.call('resume', input_topic=topic)['error'])
+        self.assertIsNone(self.gate.owner)
 
     def test_invalid_config_cannot_fall_back_to_real_mode(self):
         self.call('config', dry_run=False)
@@ -664,8 +697,12 @@ class ServoTests(unittest.TestCase):
         self.assertEqual('fast', self.call('info')['speed_preset'])
         self.assertEqual('error', self.call('resume', speed_preset='unknown', confirm_motion=True)['state'])
         self.assertIsNone(self.gate.owner)
-        result = self.call('resume', confirm_motion=True, speed_preset='slow',
-                           rotate_only=True, wz_limit=.12)
+        self.assertEqual('error', self.call('resume', confirm_motion=True, speed_preset='slow',
+                                           rotate_only=True, wz_limit=.12)['state'])
+        self.assertEqual('fast', self.call('info')['speed_preset'])
+        self.assertIsNone(self.gate.owner)
+        self.call('config', speed_preset='slow', rotate_only=True, wz_limit=.12)
+        result = self.call('resume', confirm_motion=True)
         self.assertTrue(result['armed'])
         self.assertEqual(.15, result['vx_limit'])
         self.assertFalse(any(result['output']))
