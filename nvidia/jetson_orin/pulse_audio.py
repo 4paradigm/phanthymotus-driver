@@ -303,11 +303,29 @@ class PulseAudioBackend:
         self.include_internal = bool(cfg.get("include_internal", False))
         self._lock = threading.RLock()
         self._resolved_server: str | None = None
+        self._resolved_uid: int | None = None
+        self._resolved_gid: int | None = None
 
-    def subprocess_user_kwargs(self) -> dict[str, int]:
+    def _creds_for_candidate(self, candidate: str) -> tuple[int, int]:
+        if candidate.startswith("unix:"):
+            sock_path = candidate[5:]
+            try:
+                st = os.stat(sock_path)
+                return int(st.st_uid), int(st.st_gid)
+            except OSError:
+                pass
+        return self._uid, self._gid
+
+    def subprocess_user_kwargs(self, *, uid: int | None = None, gid: int | None = None) -> dict[str, int]:
         if os.geteuid() == 0:
-            return {"user": self._uid, "group": self._gid}
+            eff_uid = uid if uid is not None else (self._resolved_uid if self._resolved_uid is not None else self._uid)
+            eff_gid = gid if gid is not None else (self._resolved_gid if self._resolved_gid is not None else self._gid)
+            return {"user": eff_uid, "group": eff_gid}
         return {}
+
+    def resolved_uid(self) -> int:
+        with self._lock:
+            return self._resolved_uid if self._resolved_uid is not None else self._uid
 
     def _candidate_servers(self) -> list[str]:
         if self._configured_server and self._configured_server != "auto":
@@ -339,6 +357,7 @@ class PulseAudioBackend:
         failures: list[str] = []
         for candidate in self._candidate_servers():
             env = self._clean_env(candidate)
+            cand_uid, cand_gid = self._creds_for_candidate(candidate)
             try:
                 proc = subprocess.run(
                     ["pactl", "info"],
@@ -346,7 +365,7 @@ class PulseAudioBackend:
                     timeout=1.5,
                     capture_output=True,
                     text=True,
-                    **self.subprocess_user_kwargs(),
+                    **self.subprocess_user_kwargs(uid=cand_uid, gid=cand_gid),
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 failures.append(f"{candidate}: {exc}")
@@ -354,6 +373,8 @@ class PulseAudioBackend:
             if proc.returncode == 0:
                 with self._lock:
                     self._resolved_server = candidate
+                    self._resolved_uid = cand_uid
+                    self._resolved_gid = cand_gid
                 return candidate
             failures.append(f"{candidate}: {(proc.stderr or '').strip()[:120]}")
         raise RuntimeError("无法连接宿主机 PulseAudio 服务: " + "; ".join(failures))
@@ -576,7 +597,7 @@ class AudioCoordinator:
         if self._auto_enable_host_bt and self.bluetooth.enabled:
             try:
                 res = self.auto_enable_host_bluetooth_audio()
-                print(f"[audio] host bluetooth audio check: {res.get('status')}", flush=True)
+                log.info("[audio] host bluetooth audio check: %s", res.get("status"))
             except Exception as exc:
                 log.warning("[audio] auto_enable_host_bluetooth_audio error: %s", exc)
         # Initial scan right after startup so nearby Bluetooth speakers appear immediately.
@@ -644,7 +665,8 @@ class AudioCoordinator:
         except OSError as exc:
             return {"status": "error", "error": str(exc), "diagnostics": diag}
 
-        pulse_uid = str(getattr(self.pulse, "_uid", 1000))
+        resolved_uid_fn = getattr(self.pulse, "resolved_uid", None)
+        pulse_uid = str(resolved_uid_fn() if callable(resolved_uid_fn) else getattr(self.pulse, "_uid", 1000))
         cmd = ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "bash", "-s", "--", pulse_uid]
         run_fn = runner or subprocess.run
         log.info("[audio] host Bluetooth audio not ready; running bootstrap via nsenter (uid=%s)", pulse_uid)

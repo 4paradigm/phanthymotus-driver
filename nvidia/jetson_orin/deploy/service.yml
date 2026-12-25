@@ -11,14 +11,12 @@ nvidia-jetson-orin:
     - /opt/phanthy-motus/data:/opt/phanthy-motus/data
     - /dev:/dev
     - /sys:/sys:ro
-    - /run/user/1000/pulse:/run/user/1000/pulse
+    - /run/user:/run/user
     - /var/run/dbus/system_bus_socket:/var/run/dbus/system_bus_socket
   environment:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
-    - PULSE_UID=${PULSE_UID:-1000}
-    - PULSE_GID=${PULSE_GID:-1000}
     - AUTO_ENABLE_BLUETOOTH_AUDIO=${AUTO_ENABLE_BLUETOOTH_AUDIO:-1}
     - PYTHONUNBUFFERED=1
   logging:

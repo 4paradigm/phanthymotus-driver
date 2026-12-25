@@ -58,6 +58,8 @@ def encode_depth(raw: np.ndarray, scale: float) -> bytes:
         raise ValueError(f"Expected a {DEPTH_WIDTH}x{DEPTH_HEIGHT} uint16 depth frame, got {raw.shape} {raw.dtype}")
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError(f"Invalid depth scale: {scale!r}")
+    if scale == 0.001:
+        return zlib.compress(raw.astype("<u2", copy=False).tobytes(), 1)
     mm = np.rint(raw.astype(np.float64) * scale * 1000.0)
     mm[(mm < 1) | (mm > 65535)] = 0
     return zlib.compress(mm.astype("<u2").tobytes(), 1)
@@ -1341,7 +1343,9 @@ class ExtCameraPlugin:
         }
 
     def _topic_entry(self, instance_id: str, channel: str) -> list[dict[str, str]]:
-        topic = f"/{self._namespace}/{self.PREFIX}/{instance_id.replace('-', '_')}/{channel}" if instance_id else ""
+        if not instance_id:
+            return []
+        topic = f"/{self._namespace}/{self.PREFIX}/{instance_id.replace('-', '_')}/{channel}"
         return [{"topic": topic, "format": TOPIC_FORMATS.get(channel, "image/jpeg")}]
 
     def _info(self, instance_id: str) -> dict[str, Any]:
@@ -1387,17 +1391,20 @@ class ExtCameraPlugin:
             raise ValueError("depth / infrared 通道需要 Intel RealSense 深度相机，当前所选设备为普通 USB UVC 相机")
 
         if device.get("kind") != "realsense":
-            fps = merged.setdefault("fps", self._default_fps)
+            fps = self._default_fps if merged.get("fps") is None else merged["fps"]
+            merged["fps"] = fps
             if isinstance(fps, bool) or not isinstance(fps, int) or not 1 <= fps <= 60:
                 raise ValueError("RGB fps 必须是 1 到 60 之间的整数")
             avail_res = device.get("resolutions") or []
             default_res = self._default_resolution if self._default_resolution in avail_res else (avail_res[0] if avail_res else "1280x720")
-            res = str(merged.setdefault("resolution", default_res))
+            res = str(default_res if merged.get("resolution") is None else merged["resolution"])
+            merged["resolution"] = res
             if not _RESOLUTION_RE.fullmatch(res):
                 raise ValueError("RGB 分辨率格式必须为 WIDTHxHEIGHT")
             if avail_res and res not in avail_res:
                 raise ValueError(f"所选相机不支持分辨率 {res}")
-            fmt = str(merged.setdefault("pixel_format", "auto"))
+            fmt = str("auto" if merged.get("pixel_format") is None else merged["pixel_format"])
+            merged["pixel_format"] = fmt
             if fmt != "auto" and device.get("formats") and fmt not in device["formats"]:
                 raise ValueError(f"所选相机不支持像素格式 {fmt}")
         return merged, device
