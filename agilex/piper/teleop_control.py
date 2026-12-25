@@ -26,8 +26,8 @@ from common import teleop_contract as contract
 from common.vendor_runtime import action_schema, tool
 
 NAME = 'teleop_control'
-AXES = ('lx', 'ly', 'rx', 'ry', 'dpad_x', 'dpad_y')
-BUTTONS = tuple('cross circle triangle square l1 r1 l3 r3 options create ps'.split())
+AXES = ('lx', 'ly', 'rx', 'ry', 'dpad_x')
+BUTTONS = ('cross', 'circle', 'triangle', 'square', 'l1', 'r1', 'ps')
 MAX_AGE = getattr(contract, 'MAX_GAMEPAD_AGE_NS', 150_000_000)
 
 # Speed and slew defaults aligned with PR #937 desktop fine-positioning rates
@@ -118,13 +118,28 @@ def _req_int(value, name, *, minimum=0):
     return value
 
 
+def _validate_required_controls(controls):
+    validated = contract.validate_controls(controls)
+    axes, buttons = validated.get('axes', {}), validated.get('buttons', {})
+    req_axes = (*AXES, 'l2', 'r2')
+    if not set(req_axes).issubset(axes) or any(
+            not axes[k]['available'] or len(axes[k]['value']) != 1 for k in req_axes):
+        raise ValueError('invalid_gamepad_axes')
+    if any(axes[k]['value'][0] < 0 for k in ('l2', 'r2')) or axes['dpad_x']['value'][0] not in (-1, 0, 1):
+        raise ValueError('invalid_gamepad_range')
+    if not set(BUTTONS).issubset(buttons) or any(
+            not buttons[k]['available'] or type(buttons[k].get('pressed')) is not bool for k in BUTTONS):
+        raise ValueError('invalid_gamepad_buttons')
+    return validated
+
+
 def _validate(frame, clock, now):
     if hasattr(contract, 'validate_gamepad_input'):
-        return contract.validate_gamepad_input(frame, clock_id=clock, now_ns=now, max_age_ns=MAX_AGE)
-    # Temporary fallback mirroring PR #937 sony/dualsense wire fields
-    # (schema, kind, instance_id, device_id, clock_id, sequence, connection_epoch,
-    # space_epoch, received_monotonic_ns, last_event_monotonic_ns, flags, controls);
-    # delete once #937 lands on main and validate_gamepad_input is available.
+        validated = contract.validate_gamepad_input(frame, clock_id=clock, now_ns=now, max_age_ns=MAX_AGE)
+        _validate_required_controls(validated.get('controls'))
+        return validated
+    # Temporary envelope fallback mirroring PR #937 sony/dualsense wire fields;
+    # delete once #937 lands on main and contract.validate_gamepad_input is available.
     if not isinstance(frame, dict):
         raise ValueError('invalid_message')
     try:
@@ -148,18 +163,7 @@ def _validate(frame, clock, now):
     for flag in ('active', 'connected', 'deadman_left', 'deadman_right', 'boost'):
         if type(frame.get(flag)) is not bool:
             raise ValueError('invalid_gamepad_flag')
-    controls = contract.validate_controls(frame.get('controls'))
-    axes, buttons = controls.get('axes', {}), controls.get('buttons', {})
-    req_axes = (*AXES, 'l2', 'r2')
-    if not set(req_axes).issubset(axes) or any(
-            not axes[k]['available'] or len(axes[k]['value']) != 1 for k in req_axes):
-        raise ValueError('invalid_gamepad_axes')
-    if any(axes[k]['value'][0] < 0 for k in ('l2', 'r2')) or any(
-            axes[k]['value'][0] not in (-1, 0, 1) for k in ('dpad_x', 'dpad_y')):
-        raise ValueError('invalid_gamepad_range')
-    if not set(BUTTONS).issubset(buttons) or any(
-            not buttons[k]['available'] or type(buttons[k].get('pressed')) is not bool for k in BUTTONS):
-        raise ValueError('invalid_gamepad_buttons')
+    _validate_required_controls(frame.get('controls'))
     return frame
 
 
@@ -357,6 +361,8 @@ class TeleopControl:
         self._events = deque(maxlen=RECENT_EVENTS_MAXLEN)
         self._trace = deque(maxlen=40)
         self._reset()
+        if runtime is not None and hasattr(runtime, 'register_cancel_hook'):
+            runtime.register_cancel_hook(NAME, self._cancel_own_runtime_locked)
 
     def _record_event(self, kind, detail=None):
         entry = {'ts_ms': int(time.time() * 1000), 'event': kind}
@@ -410,13 +416,12 @@ class TeleopControl:
                 self._block('release_required', error='viewpoint_changed')
 
     def get_tool(self):
-        # Manual calls: arm returns a snapshot after starting the worker;
-        # disarm bounds its join to 2 s per arm. Teaching exit waits for the
-        # actual hold result (5 s switch deadline plus preflight), not an ACP
-        # job: do not report completion early. Stop can interrupt the wait.
-        # Note: x-manual-execution is currently a driver-side convention (not yet
-        # enforced by agent-core); non-manual callers rely on the ~5.5 s bound
-        # staying well inside Core's 60 s tool timeout.
+        # Intentionally omits x-completion: teleop_control has no ACP completion
+        # emitter and operators wait synchronously for confirmed hold results
+        # (~5.5 s bound on exit_teaching_and_hold; <=2 s per arm on disarm;
+        # arm returns immediately after launching the worker). Core's 60 s tool
+        # timeout is the only outer bound; x-manual-execution is a driver-side
+        # convention not yet enforced by agent-core.
         schema = action_schema({
             'start': (['input_topic', 'invert_x', 'invert_y'],
                       'Bind PR #937 gamepad for input monitoring only (never opens CAN)'),
@@ -467,6 +472,8 @@ class TeleopControl:
             raise ValueError('Connect one gamepad input topic first.')
         if self.node is not None:
             if self.topic == topic:
+                if self.peer is not None:
+                    self.peer.attach_shared_input(self)
                 return
             raise RuntimeError('Stop before rebinding the gamepad.')
         if not self.ros or self.ros.ctx_core is None:
@@ -479,11 +486,16 @@ class TeleopControl:
         try:
             node.create_subscription(String, topic, lambda msg: self._receive(node, msg.data),
                                      qos_profile_sensor_data)
+            self.node, self.topic, self.input_state, self.input_error = node, topic, 'waiting', None
+            if self.peer is not None:
+                self.peer.attach_shared_input(self)
             self.ros.executor_core.add_node(node)
         except Exception:
+            self.node, self.topic, self.input_state, self.input_error = None, None, 'idle', None
+            if self.peer is not None:
+                self.peer.detach_shared_input()
             node.destroy_node()
             raise
-        self.node, self.topic, self.input_state, self.input_error = node, topic, 'waiting', None
 
     def _check_hw_active(self):
         if self._hw_cancel.is_set() or (self.runtime is not None and self.runtime.cancel.is_set()):
@@ -510,23 +522,27 @@ class TeleopControl:
         if self.runtime is not None:
             self.runtime.require_motion_permission()
 
+    def _cancel_own_runtime_locked(self):
+        """Cancel an active session on self.runtime while self.runtime.lifecycle is held."""
+        active = self.runtime.gate.locked() and self.runtime.active_card == NAME
+        if active:
+            self.runtime.cancel.set()
+            if self.runtime.driver is not None:
+                self.runtime.driver.cancel_motion()
+            self._hw_cancel.set()
+            return True
+        with self.lock:
+            if self._hw_state in ('arming', 'exiting_teaching'):
+                self._hw_cancel.set()
+                return True
+        return False
+
     def cancel_runtime_if_active(self):
         """Cancel an active runtime operation or startup window on this session."""
-        active = False
-        if self.runtime is not None:
-            with self.runtime.lifecycle:
-                active = self.runtime.gate.locked() and self.runtime.active_card == NAME
-                if active:
-                    self.runtime.cancel.set()
-                    if self.runtime.driver is not None:
-                        self.runtime.driver.cancel_motion()
-                    self._hw_cancel.set()
-        if not active:
-            with self.lock:
-                if self._hw_state in ('arming', 'exiting_teaching'):
-                    self._hw_cancel.set()
-                    return True
-        return active
+        if self.runtime is None:
+            return False
+        with self.runtime.lifecycle:
+            return self._cancel_own_runtime_locked()
 
     def is_cancel_requested(self):
         return self._hw_cancel.is_set()
@@ -559,6 +575,10 @@ class TeleopControl:
             if self.node is None:
                 self.node, self.topic = peer.node, peer.topic
                 self.input_state, self.input_error = 'waiting', None
+
+    def detach_shared_input(self):
+        with self.lock:
+            self.node, self.topic, self.input_state, self.input_error = None, None, 'idle', None
 
     def _exit_teaching(self, args):
         from agilex.piper.intent_teaching import exit_teaching_and_hold
@@ -1045,6 +1065,7 @@ class TeleopControl:
         if self._request_disarm_and_join():
             raise RuntimeError('Teleop worker is still stopping; stop not confirmed.')
         with self.lock:
+            # Reachable on re-entrant stop() from teaching_exit_thread, where join returns False.
             if self._hw_state == 'exiting_teaching':
                 raise RuntimeError('Teaching exit cancellation pending; check status before retrying.')
             if self._hw_thread is not None and self._hw_thread.is_alive():

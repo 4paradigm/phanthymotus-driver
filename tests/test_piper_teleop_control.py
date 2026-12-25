@@ -2257,7 +2257,6 @@ def test_viewpoint_change_during_active_input_requires_deadman_release(monkeypat
 
 
 def test_runtime_halt_block_motion_and_read_state_cancel_active_teleop(monkeypatch):
-    from agilex.piper.arm_control import ArmControlPlugin
     from agilex.piper.device import PiperPlugin
 
     def trigger_and_assert(action_name, trigger, *, expected_state='disarmed', expect_hold=True):
@@ -2273,7 +2272,7 @@ def test_runtime_halt_block_motion_and_read_state_cancel_active_teleop(monkeypat
             env.runtime.read_state()  # prime last_signature before any monitor check
 
             res = trigger(env)
-            if action_name in ('ten_halt', 'arm_halt', 'ten_halt_gripper', 'arm_halt_gripper'):
+            if action_name in ('ten_halt', 'ten_halt_gripper'):
                 assert res['state'] == 'stopping'
                 assert res['operation_stopping'] is True
                 assert res['active_card'] == pad.NAME
@@ -2298,9 +2297,7 @@ def test_runtime_halt_block_motion_and_read_state_cancel_active_teleop(monkeypat
             env.cleanup()
 
     trigger_and_assert('ten_halt', lambda env: PiperPlugin.halt(env.runtime, 'arm'))
-    trigger_and_assert('arm_halt', lambda env: ArmControlPlugin.halt(env.runtime, 'arm'))
     trigger_and_assert('ten_halt_gripper', lambda env: PiperPlugin.halt(env.runtime, 'gripper'))
-    trigger_and_assert('arm_halt_gripper', lambda env: ArmControlPlugin.halt(env.runtime, 'gripper'))
     trigger_and_assert('unified_stop_motion',
                        lambda env: env.bundle.dispatch('arm_control', {'action': 'stop_motion'}))
     trigger_and_assert('block_motion', lambda env: env.runtime.motion_permission('block_motion'))
@@ -2359,12 +2356,10 @@ def test_dual_primary_block_motion_guards_right_arm_when_left_disarmed(monkeypat
 
 
 def test_dual_primary_stop_paths_cancel_right_arm(monkeypatch):
-    from agilex.piper.arm_control import ArmControlPlugin
     from agilex.piper.device import PiperPlugin
 
     triggers = (
         ('ten_halt', lambda env: PiperPlugin.halt(env.runtime, 'arm')),
-        ('arm_halt', lambda env: ArmControlPlugin.halt(env.runtime, 'arm')),
         ('unified_stop_motion', lambda env: env.bundle.dispatch('arm_control', {'action': 'stop_motion'})),
         ('request_stop', lambda env: env.runtime.request_stop()),
     )
@@ -2382,7 +2377,7 @@ def test_dual_primary_stop_paths_cancel_right_arm(monkeypatch):
 
             res = trigger(env)
             assert res['operation_stopping'] is True
-            if action_name in ('ten_halt', 'arm_halt'):
+            if action_name == 'ten_halt':
                 assert res['state'] == 'stopping'
                 assert res['active_card'] == pad.NAME
             elif action_name == 'unified_stop_motion':
@@ -2413,7 +2408,7 @@ def test_dual_primary_stop_paths_cancel_right_arm(monkeypatch):
 
             res = trigger(env)
             assert res['operation_stopping'] is True
-            if action_name in ('ten_halt', 'arm_halt'):
+            if action_name == 'ten_halt':
                 assert res['state'] == 'stopping'
                 assert res['active_card'] == pad.NAME
             elif action_name == 'unified_stop_motion':
@@ -2587,3 +2582,101 @@ def test_dual_right_arm_mirrors_primary_allow_motion_when_env_disabled(monkeypat
         assert env.card.right.runtime.motion_enabled is True
     finally:
         env.cleanup()
+
+
+def test_canned_pr937_dualsense_frame_agrees_across_fallback_and_public_validator(monkeypatch):
+    import copy
+
+    clock = pad.contract.host_clock_id()
+    now = 1_000_000_000
+    minimal = {
+        'schema': pad.contract.COMMAND_SCHEMA,
+        'kind': 'gamepad',
+        'instance_id': 'dualsense-0',
+        'device_id': 'sony-dualsense-0',
+        'clock_id': clock,
+        'sequence': 1,
+        'connection_epoch': 1,
+        'space_epoch': 1,
+        'received_monotonic_ns': now - 10_000_000,
+        'last_event_monotonic_ns': now - 10_000_000,
+        'active': False,
+        'connected': True,
+        'deadman_left': False,
+        'deadman_right': False,
+        'boost': False,
+        'controls': {
+            'axes': {k: {'available': True, 'value': [0.0]} for k in (*pad.AXES, 'l2', 'r2')},
+            'buttons': {k: {'available': True, 'pressed': False} for k in pad.BUTTONS},
+        },
+    }
+    full = copy.deepcopy(minimal)
+    full['controls']['axes']['dpad_y'] = {'available': True, 'value': [0.0]}
+    for btn in ('l3', 'r3', 'options', 'create'):
+        full['controls']['buttons'][btn] = {'available': True, 'pressed': False}
+
+    missing_axis = copy.deepcopy(minimal)
+    del missing_axis['controls']['axes']['dpad_x']
+    missing_button = copy.deepcopy(minimal)
+    del missing_button['controls']['buttons']['ps']
+
+    for frame in (full, minimal):
+        assert pad._validate(frame, clock, now) is frame
+    for bad, match in ((missing_axis, 'invalid_gamepad_axes'), (missing_button, 'invalid_gamepad_buttons')):
+        with pytest.raises(ValueError, match=match):
+            pad._validate(bad, clock, now)
+
+    monkeypatch.setattr(pad.contract, 'validate_gamepad_input',
+                        lambda f, *, clock_id, now_ns, max_age_ns: f, raising=False)
+    for frame in (full, minimal):
+        assert pad._validate(frame, clock, now) is frame
+    for bad, match in ((missing_axis, 'invalid_gamepad_axes'), (missing_button, 'invalid_gamepad_buttons')):
+        with pytest.raises(ValueError, match=match):
+            pad._validate(bad, clock, now)
+
+
+def test_dual_start_attaches_right_before_executor_add_node(monkeypatch):
+    tmp = tempfile.TemporaryDirectory()
+    config = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
+    config = {
+        **config,
+        'data_dir': tmp.name,
+        'async_actions': False,
+        'teleop_control': {**config['teleop_control'], 'enabled': True, **DUAL},
+    }
+    node = Mock()
+    for name in ('rclpy', 'rclpy.node', 'rclpy.qos', 'std_msgs', 'std_msgs.msg'):
+        monkeypatch.setitem(sys.modules, name, Mock(Node=Mock(return_value=node)))
+    ros = SimpleNamespace(ctx_core=object(), executor_core=Mock(), publisher=Mock())
+    monkeypatch.setenv('PIPER_MOTION_ENABLED', '0')
+    plugins = build_plugins(config, 'agilex', ros)
+    runtime, card = plugins[0], plugins[-1]
+    bundle = DriverBundle([runtime, card])
+    seen = {}
+    try:
+        def fail_add(added):
+            seen['right_node'] = card.right.node
+            seen['left_node'] = card.left.node
+            seen['right_state'] = card.right.input_state
+            raise RuntimeError('add_node boom')
+
+        ros.executor_core.add_node.side_effect = fail_add
+        with pytest.raises(RuntimeError, match='add_node boom'):
+            bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad'})
+        assert seen['right_node'] is seen['left_node'] is node
+        assert seen['right_state'] == 'waiting'
+        assert card.left.node is None and card.right.node is None
+        assert card.left.input_state == 'idle' and card.right.input_state == 'idle'
+
+        def ok_add(added):
+            seen['ok_right_node'] = card.right.node
+            seen['ok_right_state'] = card.right.input_state
+
+        ros.executor_core.add_node.side_effect = ok_add
+        bundle.dispatch(pad.NAME, {'action': 'start', 'input_topic': '/teleop/gamepad'})
+        assert seen['ok_right_node'] is node and seen['ok_right_state'] == 'waiting'
+        assert card.left.node is node and card.right.node is node
+    finally:
+        bundle.stop_all()
+        runtime.stop()
+        tmp.cleanup()

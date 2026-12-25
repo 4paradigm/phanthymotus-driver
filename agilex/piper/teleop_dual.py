@@ -2,7 +2,7 @@
 import threading
 
 from agilex.piper.runtime import PiperRuntime
-from agilex.piper.teleop_control import TeleopControl
+from agilex.piper.teleop_control import NAME, TeleopControl
 
 
 class _DualPeerLink:
@@ -36,6 +36,12 @@ class _DualPeerLink:
 
     def deliver_input_error(self, exc):
         self._peer().report_invalid_input(exc)
+
+    def attach_shared_input(self, source):
+        self._peer().attach_shared_input(source)
+
+    def detach_shared_input(self):
+        self._peer().detach_shared_input()
 
 
 class DualTeleopControl:
@@ -82,8 +88,8 @@ class DualTeleopControl:
                 raise
             self.arms[side] = arm
         self.left, self.right = self.arms['left'], self.arms['right']
-        if hasattr(runtime, 'register_teleop_cancel_hook'):
-            runtime.register_teleop_cancel_hook(self._cancel_right_runtime)
+        if hasattr(runtime, 'register_cancel_hook'):
+            runtime.register_cancel_hook(NAME, self._cancel_right_runtime)
 
     def _cancel_right_runtime(self):
         return self.right.cancel_runtime_if_active()
@@ -177,7 +183,6 @@ class DualTeleopControl:
             if action == 'start':
                 self.left.dispatch(action, forwarded)
                 with self.lock:
-                    self.right.attach_shared_input(self.left)
                     if self.left.hardware_state() == self.right.hardware_state() == 'disarmed':
                         self.right.apply_viewpoint(self.left.invert_x, self.left.invert_y)
                 return self._info()

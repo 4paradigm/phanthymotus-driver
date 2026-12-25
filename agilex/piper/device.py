@@ -5,7 +5,7 @@ import time
 
 from agilex.piper.cards import TITLES, build_tools
 from agilex.piper.control import healthy, mode_name, ready_to_move, teaching_stopped
-from agilex.piper.runtime import PERMISSION_CARDS, PiperRuntime, confirm, number
+from agilex.piper.runtime import PiperRuntime, confirm, number
 
 
 class PiperPlugin(PiperRuntime):
@@ -205,9 +205,9 @@ class PiperPlugin(PiperRuntime):
                     'message': '已确认失能；相应电机保持力已释放'}
 
     def halt(self, target):
-        affected_cards = set(PERMISSION_CARDS) - {'arm_control', 'piper_arm', 'piper_gripper', 'piper_mode'}
+        affected_cards = {'piper_joint', 'piper_enable', 'piper_disable', 'piper_standby', 'piper_can'}
         if target == 'gripper':
-            affected_cards = {'piper_gripper', 'teleop_control'}
+            affected_cards = {'piper_gripper'}
         elif target == 'all':
             affected_cards |= {'piper_gripper', 'piper_photo'}
         with self.lifecycle:
@@ -221,9 +221,11 @@ class PiperPlugin(PiperRuntime):
                 self.cancel.set()
                 if self.driver is not None and active != 'piper_photo':
                     self.driver.cancel_motion()
-            if 'teleop_control' in affected_cards and self._cancel_teleop_hooks():
-                affected = True
-                active = active or 'teleop_control'
+            if target in {'arm', 'gripper', 'all'}:
+                hook_affected, hook_card = self._cancel_hooks_locked()
+                if hook_affected:
+                    affected = True
+                    active = active or hook_card
         return {'state': 'stopping' if affected else 'idle', 'operation_stopping': affected,
                 'active_card': active, 'motor_torque_released': False,
                 'message': '已请求取消并尽力保持；请读取反馈和完成结果' if affected else '本驱动当前没有所选范围内的动作',
