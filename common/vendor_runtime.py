@@ -235,16 +235,25 @@ class DriverBundle:
         return None
 
     def action_response_sent(self, action_id):
-        """Tell plugins that the MCP response carrying *action_id* was sent.
+        """Notify plugins after writing the MCP response for *action_id*.
 
         Async actuators must not emit their ACP completion before Agent Core has
         registered the pending action; an immediate failure otherwise races the
-        dispatch response and the completion is lost.
+        dispatch response and the completion is lost. Legacy markers also get
+        this notification after a failed attempt. Set require_response_write
+        on the marked string class to require a successful write and flush.
         """
+        self._notify_response("response_sent", action_id)
+
+    def action_response_failed(self, action_id):
+        """Report a failed admission write without releasing the success gate."""
+        self._notify_response("response_failed", action_id)
+
+    def _notify_response(self, name, action_id):
         if not action_id:
             return
         for plugin in self.plugins:
-            hook = getattr(plugin, "response_sent", None)
+            hook = getattr(plugin, name, None)
             if hook is None:
                 continue
             try:
@@ -277,7 +286,39 @@ def make_handler(
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
             self.end_headers()
-            self.wfile.write(body)
+            if self.wfile.write(body) != len(body):
+                raise OSError("incomplete MCP response write")
+
+        def _send_tool_result(self, bundle, result, ok):
+            legacy, admissions = [], {}
+            for value in marked_strings(result):
+                if getattr(type(value), "require_response_write", False) is True:
+                    # An ID may appear in several nested fields. Keep distinct
+                    # card-specific marker types even when their text matches.
+                    admissions.setdefault((type(value), str(value)), value)
+                else:
+                    legacy.append(value)
+
+            written = False
+            try:
+                text = json.dumps(jsonable(result), ensure_ascii=False)
+                try:
+                    ok({"content": [{"type": "text", "text": text}]})
+                    if admissions:
+                        self.wfile.flush()
+                except OSError:
+                    # Do not append a JSON-RPC error to a partial HTTP reply.
+                    self.close_connection = True
+                    return
+                written = True
+            finally:
+                for value in admissions.values():
+                    if written:
+                        bundle.action_response_sent(value)
+                    else:
+                        bundle.action_response_failed(value)
+                for value in legacy:
+                    bundle.action_response_sent(value)
 
         def do_GET(self):
             if self.path == "/health":
@@ -337,21 +378,10 @@ def make_handler(
                         error(-32600, f"{name} requires loopback without Origin")
                         return
                     result = bundle.dispatch(name, params.get("arguments") or {})
-                    # A card may mark a string in its result to say "tell me
-                    # when this reply is out" (an admitted recording holds its
-                    # completion until then).  The runtime does not interpret
-                    # the mark; it returns the marked values after the write.
-                    marked = marked_strings(result)
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
-                        try:
-                            ok({"content": [{"type": "text", "text": json.dumps(jsonable(result), ensure_ascii=False)}]})
-                        finally:
-                            # Notify even if writing the response failed; the
-                            # card decides what an unconfirmed reply means.
-                            for value in marked:
-                                bundle.action_response_sent(value)
+                        self._send_tool_result(bundle, result, ok)
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

@@ -10,6 +10,7 @@ import struct
 import threading
 import time
 from array import array
+from functools import wraps
 
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
@@ -126,6 +127,7 @@ class M20Nodes:
         self._header_lock = threading.Lock()
         self.values = {}
         self._received_at = {}
+        self._motion_stop_generation = 0
         self._publish_errors = {}
         self._joint_invalid = False
         self._joint_drops = 0
@@ -134,6 +136,9 @@ class M20Nodes:
         self.native_velocity_command = 25
         self._motion_condition = threading.Condition(threading.Lock())
         self._motion_command = None
+        self.relativeloco = None
+        self.battery_feedback = None
+        self._stand_transition = None
         self._motion_shutdown = False
         self.motion_event_topic = f"/{namespace}/lynx_m20/motion_events"
         self.motion_event_pub = self.core.create_publisher(String, self.motion_event_topic, 50)
@@ -200,6 +205,14 @@ class M20Nodes:
     def _record_stream(self, key, value, received_at):
         value = _state_json_value(value)
         with self.lock:
+            # The control loop can miss a short emergency followed by idle.
+            # Only observe the subscriber event; do not issue a mode command.
+            if key in ("motion_info", "hard_estop") and isinstance(value, dict):
+                data = value.get("data")
+                state = data.get("motion_state") if isinstance(data, dict) else None
+                if ((key == "motion_info" and isinstance(state, dict) and state.get("state") == 2)
+                        or (key == "hard_estop" and (value.get("value") == 1 or data == 1))):
+                    self._motion_stop_generation = getattr(self, "_motion_stop_generation", 0) + 1
             self.values[key] = value
             if received_at is not None:
                 self._received_at[key] = received_at
@@ -342,6 +355,9 @@ class M20Nodes:
         }
 
     def set_native_velocity(self, command: int, values: dict, duration: float = 0) -> dict:
+        # Reject before replacing an existing ROS stream or changing its stop path.
+        if getattr(self.native, "enabled", True) is False:
+            raise ValueError("basic_server 已关闭，未启动原厂速度流")
         self.native_velocity_command = int(command)
         action = "axis" if int(command) == 21 else "velocity"
         motion = {"action": action, "transport": "native", "x": values.get("X", 0.0), "y": values.get("Y", 0.0), "yaw": values.get("Yaw", 0.0), "duration": duration}
@@ -471,6 +487,7 @@ class M20Nodes:
 
     def stop_velocity(self, reason="command"):
         with self._motion_condition:
+            self._stand_transition = None
             command = self._motion_command
             active = command["motion"] if command else self._active_motion
             if command:
@@ -544,8 +561,11 @@ class M20Nodes:
         self._closed = True
         with self._motion_condition:
             self._motion_shutdown = True
+            self._stand_transition = None
             self._motion_condition.notify_all()
         try:
+            if self.relativeloco is not None:
+                self.relativeloco.stop()
             if stop_motion:
                 self.stop_velocity(reason="driver_shutdown")
         finally:
@@ -605,6 +625,26 @@ class M20StatePlugin:
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
 
 
+def _base_actions(*writes, interrupts=()):
+    """Keep other base writers out while a relative navigation task is pending."""
+    def decorate(dispatch):
+        @wraps(dispatch)
+        def guarded(self, action, args):
+            card = vars(self.nodes).get("relativeloco")
+            if card is None or (action not in writes and action not in interrupts):
+                return dispatch(self, action, args)
+            with card.other_control(interrupt=action in interrupts) as active:
+                if action == "cancel" and active:
+                    # The owner sends the one global native cancellation, if needed.
+                    return {"state": "cancelling"}
+                result = dispatch(self, action, args)
+                if action == "stopmotion" and active:
+                    return {"state": "cancelling", "velocity_stop": result}
+                return result
+        return guarded
+    return decorate
+
+
 class M20MotionPlugin:
     ACTIONS = {
         "stand": (["transport"], "起立；原生协议自动推进状态机，ROS 2 按 1→17 推进"),
@@ -617,6 +657,7 @@ class M20MotionPlugin:
     }
     def __init__(self, nodes):
         self.nodes = nodes
+        self._stand_lock = vars(nodes).get("_motion_condition") or threading.Lock()
     def get_tool(self):
         return tool("motion", "actuator", "山猫 M20 官方运动状态、步态和速度控制", action_schema(self.ACTIONS, {
             "transport": {"type": "string", "enum": ["native", "ros2"], "default": "native", "description": "控制通道；推荐 native，axis 仅支持 native"},
@@ -640,6 +681,8 @@ class M20MotionPlugin:
     }))
     def start(self): pass
     def stop(self): self.nodes.stop_velocity()
+    @_base_actions("stand", "lie", "gait", "axis", "velocity",
+                   interrupts=("stop", "stopmotion", "soft_estop"))
     def dispatch(self, action, args):
         try:
             return self._dispatch(action, args)
@@ -652,28 +695,28 @@ class M20MotionPlugin:
 
     def _dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
+        if action in ("soft_estop", "lie", "stop", "stopmotion"):
+            with self._stand_lock:
+                self.nodes._stand_transition = None
         if action == "stop":
             self.nodes.stop_velocity(reason="command")
             return {"state": "idle"}
         transport = args.get("transport", "native")
         self.nodes.publish_motion_event("motion_requested", action=action, transport=transport, arguments={key: value for key, value in args.items() if not key.startswith("_")})
+        if action != "stopmotion" and transport not in ("native", "ros2"):
+            raise ValueError("transport 必须是 native 或 ros2，未下发运动指令")
+        if (action in ("stand", "lie", "soft_estop", "gait") and transport == "native"
+                and getattr(self.nodes.native, "enabled", True) is False):
+            raise ValueError("basic_server 已关闭，未下发原厂运动指令")
         if action in ("stand", "lie", "soft_estop"):
             target = {"stand": 1, "lie": 4, "soft_estop": 2}[action]
             if transport == "native":
                 result = self.nodes.native.request(2, 22, {"MotionParam": target})
                 self.nodes.publish_motion_event("motion_request_accepted", action=action, transport=transport, response=result)
                 return result
-            result = self.nodes.publish_motion_state(target)
-            if action == "stand":
-                def enter_rl():
-                    deadline = time.monotonic() + 10
-                    while time.monotonic() < deadline:
-                        if self.nodes.motion_summary()["state"] == 1:
-                            self.nodes.publish_motion_state(17); return
-                        time.sleep(0.1)
-                threading.Thread(target=enter_rl, daemon=True).start()
-                result["transition"] = [1, 17]
-            return result
+            if action != "stand":
+                return self.nodes.publish_motion_state(target)
+            return self._stand_ros()
         if action == "gait":
             gait = GAITS[args["gait"]]
             result = self.nodes.native.request(2, 23, {"GaitParam": gait}) if transport == "native" else self.nodes.publish_gait(gait)
@@ -694,6 +737,39 @@ class M20MotionPlugin:
             if transport == "native":
                 return self.nodes.set_native_velocity(25, values, duration)
             return self.nodes.set_ros_velocity(values["X"], values["Y"], values["Yaw"], duration)
+
+
+    def _stand_ros(self):
+        token = object()
+
+        def enter_rl():
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    standing = self.nodes.motion_summary()["state"] == 1
+                    with self._stand_lock:
+                        if self.nodes._stand_transition is not token:
+                            return
+                        if standing:
+                            self.nodes.publish_motion_state(17)
+                            return
+                    time.sleep(0.1)
+            finally:
+                with self._stand_lock:
+                    if self.nodes._stand_transition is token:
+                        self.nodes._stand_transition = None
+
+        with self._stand_lock:
+            if vars(self.nodes).get("_motion_shutdown"):
+                raise ValueError("驱动正在停止")
+            self.nodes._stand_transition = token
+            try:
+                result = self.nodes.publish_motion_state(1)
+                threading.Thread(target=enter_rl, daemon=True).start()
+            except Exception:
+                self.nodes._stand_transition = None
+                raise
+        return dict(result, transition=[1, 17])
 
 
 class M20MotionEventsPlugin:
@@ -723,6 +799,7 @@ class M20ChargePlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @_base_actions("start_charging", "stop_charging", "reset")
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -843,6 +920,7 @@ class M20DevicePlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @_base_actions("mode", "sleep", "wake", "auto_sleep")
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -866,6 +944,7 @@ class M20ProNavigationPlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @_base_actions("goal", "localize", interrupts=("cancel",))
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -885,11 +964,17 @@ def build_plugins(config, namespace, ros2):
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        if config.get("relativeloco", {}).get("enabled", True) is True:
+            from deep_robotics.lynx_m20.relativeloco import RelativeLoco
+
+            nodes.relativeloco = RelativeLoco(nodes)
+            plugins.append(nodes.relativeloco)
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
+            nodes.battery_feedback = battery.motion_feedback
             plugins.append(battery)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
