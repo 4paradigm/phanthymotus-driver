@@ -410,8 +410,90 @@ def test_head_gesture_never_acquires_control_from_another_operator(monkeypatch):
 
     with pytest.raises(RuntimeError, match="operator"):
         asyncio.run(session.acquire_control())
+    asyncio.run(session.close())
 
     rpc.assert_awaited_once_with("session/status", {}, timeout=2)
+
+
+def failed_acquire_session(reply, *cleanup_frames):
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(side_effect=[
+        {"id": 1, "result": {"held": False, "mine": False}},
+        reply, *cleanup_frames,
+    ]))
+    return InexHeadSession(socket, threading.Event())
+
+
+@pytest.mark.parametrize("reply, error", [
+    (asyncio.TimeoutError(), asyncio.TimeoutError),
+    (asyncio.CancelledError(), asyncio.CancelledError),
+    ({"id": 2, "result": {"mine": 1}}, head.InexRpcError),
+    ({"id": 2, "error": {"code": -1}}, head.InexRpcError),
+])
+def test_unconfirmed_head_acquire_only_recovers_for_release(reply, error):
+    session = failed_acquire_session(
+        reply,
+        {"id": 3, "result": {"held": True, "mine": True}},
+        {"id": 4, "result": {}},
+        {"id": 5, "result": {"held": False, "mine": False}},
+    )
+
+    async def run():
+        try:
+            await session.acquire_control()
+        finally:
+            await session.close()
+            await session.close()
+
+    with pytest.raises(error):
+        asyncio.run(run())
+    calls = [c.args[0] for c in session.socket.send_json.await_args_list]
+    assert [c["method"] for c in calls] == [
+        "session/status", "session/acquire", "session/status", "session/release", "session/status",
+    ]
+    assert calls[1]["params"]["force"] is False
+    assert not session.owned and not session.pending
+
+
+@pytest.mark.parametrize("status, error", [
+    ({"held": False, "mine": False}, None),
+    ({"held": True, "mine": False, "owner_name": "Motus Helios Head"}, "Motus Helios Head"),
+    ({"held": True, "mine": False, "owner_name": "operator"}, "operator"),
+    ({"held": True}, "HMI"),
+    ({"held": False, "mine": True}, "HMI"),
+    ({"held": 1, "mine": True}, "HMI"),
+    ({"held": True, "mine": 1}, "HMI"),
+    (None, "HMI"),
+])
+def test_late_head_grant_never_authorizes_release_without_current_ownership(status, error):
+    session = failed_acquire_session(
+        asyncio.TimeoutError(),
+        {"id": 2, "result": {"mine": True}},  # Late grant, possibly followed by takeover.
+        {"id": 3, "result": status} if status is not None else asyncio.TimeoutError(),
+    )
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(session.acquire_control())
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            asyncio.run(session.close())
+    else:
+        asyncio.run(session.close())
+    assert [c.args[0]["method"] for c in session.socket.send_json.await_args_list] == [
+        "session/status", "session/acquire", "session/status",
+    ]
+    assert not session.owned and not session.pending
+
+
+def test_recovered_head_grant_requires_confirmed_release():
+    session = failed_acquire_session(
+        asyncio.TimeoutError(),
+        {"id": 3, "result": {"held": True, "mine": True}},
+        {"id": 4, "result": {}},
+        {"id": 5, "result": {"held": True, "mine": True}},
+    )
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(session.acquire_control())
+    with pytest.raises(RuntimeError, match="未确认 iNex 控制权已释放"):
+        asyncio.run(session.close())
 
 
 def capture_completion(monkeypatch):

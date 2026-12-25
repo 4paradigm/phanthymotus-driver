@@ -178,6 +178,7 @@ class InexHeadSession(InexSocketSession):
         super().__init__(socket, HEAD_MOTION_PART)
         self.cancelled = cancelled
         self.next_beat = 0.0
+        self.acquire_unconfirmed = False
         self.load_state = None
         self.motion_requested = False
 
@@ -216,8 +217,8 @@ class InexHeadSession(InexSocketSession):
         await super().renew_lease()
         self.next_beat = time.monotonic() + LEASE_INTERVAL_S
 
-    async def require_available_control(self):
-        status = await self.rpc("session/status", {}, timeout=2)
+    @staticmethod
+    def require_available_control(status):
         if type(status.get("held")) is not bool:
             raise RuntimeError("无法确认 iNex 控制权状态")
         if status["held"]:
@@ -228,14 +229,26 @@ class InexHeadSession(InexSocketSession):
             )
 
     async def acquire_control(self):
-        await self.require_available_control()
-        try:
-            await self.acquire_lease("Motus Helios Head", timeout=2)
-        except InexRpcError:
-            # Another client may have acquired control since our status query.
-            await self.require_available_control()
-            raise
+        self.require_available_control(await self.rpc("session/status", {}, timeout=RPC_REPLY_TIMEOUT_S))
+        self.acquire_unconfirmed = True
+        await self.acquire_lease("Motus Helios Head", timeout=RPC_REPLY_TIMEOUT_S)
+        self.acquire_unconfirmed = False
         self.next_beat = time.monotonic() + LEASE_INTERVAL_S
+
+    async def _reconcile_acquire(self):
+        # A grant can outlive a missing reply. Only the original socket's
+        # ownership flags authorize cleanup, never the shared display name.
+        self.acquire_unconfirmed = False
+        try:
+            status = await self.rpc("session/status", {}, timeout=RPC_REPLY_TIMEOUT_S)
+        except Exception as exc:
+            raise RuntimeError("未确认 iNex 控制权归属，请在 HMI 核对") from exc
+        if status.get("mine") is True and status.get("held") is True:
+            self.owned = True
+        elif status.get("mine") is False and type(status.get("held")) is bool:
+            self.require_available_control(status)
+        else:
+            raise RuntimeError("未确认 iNex 控制权归属，请在 HMI 核对")
 
     def check(self, *, require_power=True):
         if self.cancelled.is_set():
@@ -439,6 +452,8 @@ class InexHeadSession(InexSocketSession):
         self.load_state = None
 
     async def close(self):
+        if self.acquire_unconfirmed:
+            await self._reconcile_acquire()
         if not self.owned:
             # A takeover ends our authority, not necessarily the motion.
             return
