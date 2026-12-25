@@ -202,14 +202,14 @@ class PiperRuntime:
             self._external_motion_cards.add(card_name)
             self._cancel_hooks.append((card_name, hook))
 
-    def _cancel_hooks_locked(self, *, card_name=None):
+    def _cancel_hooks_locked(self, *, card_name=None, gripper_only=False):
         # Caller holds self.lifecycle.
         affected = False
         matched_card = None
         for hook_card, hook in self._cancel_hooks:
             if card_name is not None and hook_card != card_name:
                 continue
-            if hook():
+            if hook(gripper_only=gripper_only):
                 affected = True
                 matched_card = matched_card or hook_card
         return affected, matched_card

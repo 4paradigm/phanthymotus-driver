@@ -50,10 +50,10 @@ def _gamepad_feed(monkeypatch, bundle, node, clock_id):
     def feed(active=True, axes_override=None, buttons_override=None, **changes):
         clock.return_value += 20_000_000
         t = clock.return_value
-        axes = dict.fromkeys((*pad.AXES, 'l2', 'r2'), 0.0)
+        axes = dict.fromkeys((*pad.AXES, 'l2', 'r2', 'dpad_y'), 0.0)
         if axes_override:
             axes.update(axes_override)
-        buttons = dict.fromkeys(pad.BUTTONS, False)
+        buttons = dict.fromkeys((*pad.BUTTONS, 'l3', 'r3', 'options', 'create'), False)
         buttons['l1'] = bool(active)
         if buttons_override:
             buttons.update(buttons_override)
@@ -64,7 +64,7 @@ def _gamepad_feed(monkeypatch, bundle, node, clock_id):
             connected=True, active=active, deadman_left=buttons['l1'], deadman_right=buttons['r1'],
             boost=False, controls={
                 'axes': {k: {'available': True, 'value': [v]} for k, v in axes.items()},
-                'buttons': {k: {'available': True, 'pressed': buttons[k]} for k in pad.BUTTONS},
+                'buttons': {k: {'available': True, 'pressed': v} for k, v in buttons.items()},
             },
         )
         data.update(changes)
@@ -1850,8 +1850,9 @@ def test_all_actions_return_plain_dicts_and_opt_in_and_public_contract_only(monk
         finally:
             tmp.cleanup()
 
-        # Fallback validator uses only public common.teleop_contract APIs (no contract._* calls).
+        # Once #937 is available the fallback helpers must not be needed.
         stub = SimpleNamespace(
+            validate_gamepad_input=Mock(side_effect=lambda frame, **kwargs: frame),
             COMMAND_SCHEMA=pad.contract.COMMAND_SCHEMA,
             MAX_WIRE_BYTES=pad.contract.MAX_WIRE_BYTES,
             validate_controls=pad.contract.validate_controls,
@@ -1870,6 +1871,7 @@ def test_all_actions_return_plain_dicts_and_opt_in_and_public_contract_only(monk
             },
         }
         assert pad._validate(frame, 'clk', now) is frame
+        stub.validate_gamepad_input.assert_called_once_with(frame, clock_id='clk', now_ns=now, max_age_ns=pad.MAX_AGE)
     finally:
         env.cleanup()
 
@@ -2263,14 +2265,23 @@ def test_runtime_halt_block_motion_and_read_state_cancel_active_teleop(monkeypat
         env = _make_hw_env(monkeypatch)
         try:
             gate = _StepGate(monkeypatch, env.card)
+            env.sdk.gripper_enabled = True
             env.feed(False)
-            env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True})
+            env.bundle.dispatch(pad.NAME, {'action': 'arm', 'workspace_clear': True, 'take_control': True,
+                                           'enable_gripper': action_name == 'ten_halt_gripper'})
             gate.wait_boundary()
             env.feed(True, {'ly': 1.0})
             gate.step(2)
             assert env.card.snapshot_info()['applied_frames'] >= 2
             env.runtime.read_state()  # prime last_signature before any monitor check
 
+            if action_name == 'ten_halt':
+                assert not PiperPlugin.halt(env.runtime, 'gripper')['operation_stopping']
+                assert not env.runtime.cancel.is_set() and not env.card.is_cancel_requested()
+                gate.step(1)
+                assert env.card.snapshot_info()['applied_frames'] >= 3
+            if action_name == 'request_stop':
+                env.runtime.manual_motion_permission = True
             res = trigger(env)
             if action_name in ('ten_halt', 'ten_halt_gripper'):
                 assert res['state'] == 'stopping'
@@ -2280,8 +2291,9 @@ def test_runtime_halt_block_motion_and_read_state_cancel_active_teleop(monkeypat
                 assert res['state'] == 'stopping'
                 assert res['operation_stopping'] is True
                 assert env.runtime.task['state'] == 'idle'
-            elif action_name == 'block_motion':
-                assert res['motion_enabled'] is False
+            elif action_name in ('block_motion', 'request_stop'):
+                assert not env.runtime.manual_motion_permission
+                assert not env.runtime.motion_enabled
                 assert res['operation_stopping'] is True
                 assert env.runtime.cancel.is_set()
                 assert env.driver.cancelled.is_set()
@@ -2300,6 +2312,7 @@ def test_runtime_halt_block_motion_and_read_state_cancel_active_teleop(monkeypat
     trigger_and_assert('ten_halt_gripper', lambda env: PiperPlugin.halt(env.runtime, 'gripper'))
     trigger_and_assert('unified_stop_motion',
                        lambda env: env.bundle.dispatch('arm_control', {'action': 'stop_motion'}))
+    trigger_and_assert('request_stop', lambda env: env.runtime.request_stop(pad.NAME))
     trigger_and_assert('block_motion', lambda env: env.runtime.motion_permission('block_motion'))
 
     def fault_signature(env):
@@ -2402,6 +2415,7 @@ def test_dual_primary_stop_paths_cancel_right_arm(monkeypatch):
             assert env.card.left.hardware_state() == 'disarmed'
             assert env.card.right.hardware_state() == 'armed'
 
+            assert not PiperPlugin.halt(env.runtime, 'gripper')['operation_stopping']
             photo_stop = env.runtime.request_stop('piper_photo')
             assert photo_stop['operation_stopping'] is False
             assert not env.card.right.runtime.cancel.is_set()
@@ -2423,13 +2437,8 @@ def test_dual_primary_stop_paths_cancel_right_arm(monkeypatch):
 
 
 def test_fallback_validator_and_consume_allow_optional_extra_controls(monkeypatch):
-    stub = SimpleNamespace(
-        COMMAND_SCHEMA=pad.contract.COMMAND_SCHEMA,
-        MAX_WIRE_BYTES=pad.contract.MAX_WIRE_BYTES,
-        validate_controls=pad.contract.validate_controls,
-        host_clock_id=pad.contract.host_clock_id,
-    )
-    monkeypatch.setattr(pad, 'contract', stub)
+    stub = pad.contract
+    monkeypatch.delattr(stub, 'validate_gamepad_input', raising=False)
     now = 1_000_000_000
     base_axes = {k: {'available': True, 'value': [0.0]} for k in (*pad.AXES, 'l2', 'r2')}
     base_buttons = {k: {'available': True, 'pressed': False} for k in pad.BUTTONS}
@@ -2584,7 +2593,7 @@ def test_dual_right_arm_mirrors_primary_allow_motion_when_env_disabled(monkeypat
         env.cleanup()
 
 
-def test_canned_pr937_dualsense_frame_agrees_across_fallback_and_public_validator(monkeypatch):
+def test_canned_pr937_dualsense_frame_and_missing_controls(monkeypatch):
     import copy
 
     clock = pad.contract.host_clock_id()
@@ -2615,19 +2624,17 @@ def test_canned_pr937_dualsense_frame_agrees_across_fallback_and_public_validato
     for btn in ('l3', 'r3', 'options', 'create'):
         full['controls']['buttons'][btn] = {'available': True, 'pressed': False}
 
-    missing_axis = copy.deepcopy(minimal)
+    missing_axis = copy.deepcopy(full)
     del missing_axis['controls']['axes']['dpad_x']
-    missing_button = copy.deepcopy(minimal)
+    missing_button = copy.deepcopy(full)
     del missing_button['controls']['buttons']['ps']
 
-    for frame in (full, minimal):
-        assert pad._validate(frame, clock, now) is frame
+    assert pad._validate(full, clock, now) == full
     for bad, match in ((missing_axis, 'invalid_gamepad_axes'), (missing_button, 'invalid_gamepad_buttons')):
         with pytest.raises(ValueError, match=match):
             pad._validate(bad, clock, now)
 
-    monkeypatch.setattr(pad.contract, 'validate_gamepad_input',
-                        lambda f, *, clock_id, now_ns, max_age_ns: f, raising=False)
+    monkeypatch.delattr(pad.contract, 'validate_gamepad_input', raising=False)
     for frame in (full, minimal):
         assert pad._validate(frame, clock, now) is frame
     for bad, match in ((missing_axis, 'invalid_gamepad_axes'), (missing_button, 'invalid_gamepad_buttons')):

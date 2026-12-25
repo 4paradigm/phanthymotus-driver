@@ -89,10 +89,7 @@ class DualTeleopControl:
             self.arms[side] = arm
         self.left, self.right = self.arms['left'], self.arms['right']
         if hasattr(runtime, 'register_cancel_hook'):
-            runtime.register_cancel_hook(NAME, self._cancel_right_runtime)
-
-    def _cancel_right_runtime(self):
-        return self.right.cancel_runtime_if_active()
+            runtime.register_cancel_hook(NAME, self.right.cancel_runtime_if_active)
 
     def get_tool(self):
         tool = self.left.get_tool()

@@ -222,7 +222,7 @@ class PiperPlugin(PiperRuntime):
                 if self.driver is not None and active != 'piper_photo':
                     self.driver.cancel_motion()
             if target in {'arm', 'gripper', 'all'}:
-                hook_affected, hook_card = self._cancel_hooks_locked()
+                hook_affected, hook_card = self._cancel_hooks_locked(gripper_only=target == 'gripper')
                 if hook_affected:
                     affected = True
                     active = active or hook_card

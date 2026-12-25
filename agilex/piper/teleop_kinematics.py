@@ -1,4 +1,8 @@
-"""PiPER FK, constrained differential IK and modeled tip boundaries (no ROS or SDK)."""
+"""PiPER FK, constrained differential IK and modeled tip boundaries (no ROS or SDK).
+
+Use the six-joint URDF chain with NumPy to avoid adding ArmChain's
+Pinocchio dependency to the PiPER image. Reuse user_motion rotations.
+"""
 import math
 from pathlib import Path
 import xml.etree.ElementTree as ET

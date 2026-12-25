@@ -106,18 +106,6 @@ def _validate_pair(value, name, *, low_min=None, high_max=None):
     return [low, high]
 
 
-def _req_text(value, name, *, maximum=256):
-    if not isinstance(value, str) or not value or len(value) > maximum:
-        raise ValueError('invalid_' + name)
-    return value
-
-
-def _req_int(value, name, *, minimum=0):
-    if type(value) is not int or not minimum <= value <= (1 << 63) - 1:
-        raise ValueError('invalid_' + name)
-    return value
-
-
 def _validate_required_controls(controls):
     validated = contract.validate_controls(controls)
     axes, buttons = validated.get('axes', {}), validated.get('buttons', {})
@@ -140,26 +128,12 @@ def _validate(frame, clock, now):
         return validated
     # Temporary envelope fallback mirroring PR #937 sony/dualsense wire fields;
     # delete once #937 lands on main and contract.validate_gamepad_input is available.
-    if not isinstance(frame, dict):
-        raise ValueError('invalid_message')
-    try:
-        encoded = json.dumps(frame, allow_nan=False, separators=(',', ':'))
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError('invalid_json') from exc
-    if len(encoded.encode('utf-8')) > contract.MAX_WIRE_BYTES:
-        raise ValueError('message_too_large')
+    contract._wire(frame)
     if frame.get('schema') != contract.COMMAND_SCHEMA or frame.get('kind') != 'gamepad':
         raise ValueError('invalid_gamepad_schema')
-    _req_text(frame.get('instance_id'), 'instance_id')
-    _req_text(frame.get('device_id'), 'device_id')
-    if frame.get('clock_id') != clock:
-        raise ValueError('input_clock_mismatch')
-    _req_text(clock, 'clock_id')
-    for key in ('sequence', 'connection_epoch', 'space_epoch', 'received_monotonic_ns', 'last_event_monotonic_ns'):
-        _req_int(frame.get(key), key)
-    _req_int(now, 'now_ns')
-    if not 0 <= now - frame['received_monotonic_ns'] <= MAX_AGE:
-        raise ValueError('input_stale')
+    contract._identity(frame, clock_id=clock)
+    contract._integer(frame.get('last_event_monotonic_ns'), 'last_event_monotonic_ns')
+    contract._fresh(frame['received_monotonic_ns'], now, MAX_AGE)
     for flag in ('active', 'connected', 'deadman_left', 'deadman_right', 'boost'):
         if type(frame.get(flag)) is not bool:
             raise ValueError('invalid_gamepad_flag')
@@ -522,8 +496,12 @@ class TeleopControl:
         if self.runtime is not None:
             self.runtime.require_motion_permission()
 
-    def _cancel_own_runtime_locked(self):
+    def _cancel_own_runtime_locked(self, *, gripper_only=False):
         """Cancel an active session on self.runtime while self.runtime.lifecycle is held."""
+        if gripper_only:
+            with self.lock:
+                if not self.hardware_gripper_enabled or self._hw_state == 'exiting_teaching':
+                    return False
         active = self.runtime.gate.locked() and self.runtime.active_card == NAME
         if active:
             self.runtime.cancel.set()
@@ -537,12 +515,12 @@ class TeleopControl:
                 return True
         return False
 
-    def cancel_runtime_if_active(self):
+    def cancel_runtime_if_active(self, *, gripper_only=False):
         """Cancel an active runtime operation or startup window on this session."""
         if self.runtime is None:
             return False
         with self.runtime.lifecycle:
-            return self._cancel_own_runtime_locked()
+            return self._cancel_own_runtime_locked(gripper_only=gripper_only)
 
     def is_cancel_requested(self):
         return self._hw_cancel.is_set()
@@ -552,6 +530,8 @@ class TeleopControl:
             return self._hw_state
 
     def is_settled(self):
+        # Callers may already hold the shared session lock. Do not invert
+        # lifecycle -> session lock order; a failed readiness check fails closed.
         with self.lock:
             return (self._hw_state == 'armed' and not self._hw_cancel.is_set() and not self._input_fault
                     and self._settled_stamp is not None and fresh(self._settled_stamp)

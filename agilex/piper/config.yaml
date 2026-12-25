@@ -13,6 +13,7 @@ teleop_control:
   # -> 3,852 frames, peak 1.28 deg; (2) speed=28%, step=1.5 deg, lead=4.0 deg, max_err=6.0 deg
   # -> 2,770 frames, peak 4.12 deg with 2 lead_wait recoveries. Verify per site and payload.
   # max_tracking_error_deg must be in [max(0.5, max_lead_deg), 8.0] deg (MAX_TRACKING_ERR_DEG).
+  # 8.0 deg is a configuration cap, not a tested setting. #018 exercised settings up to 6.0 deg.
   # Operator viewpoint axis signs (default false = standing behind the base); also toggleable on card start/arm.
   # invert_x: false
   # invert_y: false

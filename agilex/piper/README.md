@@ -6,8 +6,8 @@
 in the site configuration to register the card. Connect one same-host
 #937 `data/teleop-gamepad` source to **Teleop Control** (merge order: #937
 provides the `sony/dualsense` producer and public `common/teleop_contract.py`
-gamepad validator; until #937 lands, a self-contained local validator handles
-the same wire contract without accessing `common` internals).
+gamepad validator; until #937 lands, the temporary fallback delegates wire,
+identity and freshness checks to the existing `common.teleop_contract` helpers).
 `start` binds the topic for **input monitoring only** without opening CAN,
 running virtual simulation, or sending motion commands (and accepts optional
 `invert_x` / `invert_y` booleans for front-facing operators). Release L1/R1
