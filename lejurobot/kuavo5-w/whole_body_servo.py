@@ -346,6 +346,7 @@ class WholeBodyServo:
         self._stop_ev = threading.Event()
         self._pending_cmd: dict | None = None
         self._active_cmd: dict | None = None
+        self._pending_rebase: list[float] | None = None
         self._last_outcome: dict | None = None
         self._applied_count = 0
         self._hold_count = 0
@@ -511,14 +512,16 @@ class WholeBodyServo:
                 )
                 if not _cmd_is_fresh(active_cmd):
                     # Command aged out while waiting for leases/mode: hold current measured pose
-                    # and rebase sink baseline to live pose instead of executing a stale plan.
+                    # and defer sink.rebase() until after submit() returns (ControlSink.submit
+                    # overwrites _last_values right after apply() returns).
                     self._publish_atomic(q_now, expected_session=expected_session, count_as_applied=False)
-                    if sink is not None:
-                        sink.rebase(_clamp_head_to_soft_bounds(q_now, head_bounds))
+                    with self._lock:
+                        self._pending_rebase = _clamp_head_to_soft_bounds(q_now, head_bounds)
                     published_initial = True
                     return
                 # Step-clamp against live measured pose if another card moved any joint between
-                # start()/resume() and this first publish, then align the sink slew baseline.
+                # start()/resume() and this first publish, then align the sink slew baseline
+                # after submit() finishes.
                 base_now = _clamp_head_to_soft_bounds(q_now, head_bounds)
                 pub_vals = list(initial_values)
                 clamped_drift = False
@@ -531,8 +534,9 @@ class WholeBodyServo:
                             pub_vals[idx] = base_now[idx] + math.copysign(lim, diff)
                             clamped_drift = True
                 self._publish_atomic(pub_vals, expected_session=expected_session)
-                if clamped_drift and sink is not None:
-                    sink.rebase(pub_vals)
+                if clamped_drift:
+                    with self._lock:
+                        self._pending_rebase = list(pub_vals)
                 published_initial = True
             except InterruptedError:
                 return
@@ -1101,11 +1105,19 @@ class WholeBodyServo:
                     was_holding = bool(sink.stats().get("holding", False))
                     with self._lock:
                         self._active_cmd = cmd
+                        self._pending_rebase = None
                     try:
                         outcome = sink.submit(cmd)
                     finally:
                         with self._lock:
                             self._active_cmd = None
+                            rebase_vals = self._pending_rebase
+                            self._pending_rebase = None
+                            still_current = self._session == session and self._sink is sink
+                    if rebase_vals is not None and still_current:
+                        # Apply deferred rebase OUTSIDE submit() so ControlSink._last_values
+                        # matches the frame actually published rather than the stale/unclamped target.
+                        sink.rebase(rebase_vals)
                     with self._lock:
                         if self._session == session:
                             self._last_outcome = {

@@ -331,9 +331,11 @@ class ControlOwnershipTests(unittest.TestCase):
             self.assertFalse(self.bundle.state.motion_send_uncertain)
             arm_msgs = [p[2]['position'][0] for p in self.ros.published if p[0] == '/kuavo_arm_traj']
             self.assertTrue(arm_msgs)
-            # First published frame must be measured q0[4] (deg), NOT stale target2[4]
+            # First published frame must be measured q0[4] (deg), NOT stale target2[4],
+            # and deferred sink.rebase() outside submit() must keep _last_values at q0[4] (not target2[4]).
             import math
             self.assertAlmostEqual(arm_msgs[0], math.degrees(q0[4]), places=3)
+            self.assertAlmostEqual(servo._sink._last_values[4], q0[4], places=5)
         finally:
             servo.close()
             self.release_all()
