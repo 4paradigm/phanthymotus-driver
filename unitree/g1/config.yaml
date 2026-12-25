@@ -47,6 +47,8 @@ plugins:
       angle_jump_slack_deg: 10
   arm:
     enabled: true
+  waist:
+    enabled: true
   # 双臂 + 双夹爪的连续控制（motus.control/1，16 维）。给执行模型用。
   #
   # **默认关闭。** 它走 rt/arm_sdk 直接写关节指令，与内置控制器通过混合权重共存

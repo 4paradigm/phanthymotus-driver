@@ -87,8 +87,11 @@ class G1DeviceBundle:
         self._plugins: list = []
         self._smart_motion = smart_motion
         plugins_cfg = cfg.get("plugins", {})
+        self._waist = None
+        load_waist = plugins_cfg.get("waist", {}).get("enabled", False)
         self._low_state = None
-        if plugins_cfg.get('state', {}).get('enabled', False) or cfg.get('teleop_control', {}).get('enabled', False):
+        if (load_waist or plugins_cfg.get('state', {}).get('enabled', False)
+                or cfg.get('teleop_control', {}).get('enabled', False)):
             from low_state import LowStateSource
             self._low_state = LowStateSource()
         camera_plugin = None
@@ -208,6 +211,20 @@ class G1DeviceBundle:
             self._plugins.append(ArmActionPlugin(plugins_cfg["arm"], namespace, executor, arm_client))
             print("[bundle] ArmActionPlugin loaded")
 
+        if load_waist:
+            if not plugins_cfg.get("loco", {}).get("enabled", False):
+                raise ValueError("waist requires the loco_state publisher (enable loco)")
+            from waist import WaistPlugin
+
+            def base_available():
+                if smart_motion is None and hasattr(loco_client, "MotionIdle"):
+                    return loco_client.MotionIdle()
+                return loco_plugin.is_base_available()
+
+            self._waist = WaistPlugin(self._low_state, loco_state.node.get_fsm, base_available,
+                                      loco_plugin, self._plugins, getattr(self, "_point_card", None))
+            self._plugins.append(self._waist)
+
         self._motion_bus = None
         if cfg.get('motion_control', {}).get('enabled', False):
             raise ValueError('motion_control is removed; use teleop_control')
@@ -223,7 +240,8 @@ class G1DeviceBundle:
                 raise ValueError('teleop_control requires arm plugin')
             effective = dict(control_cfg)
             effective['servo_position'] = True
-            stream = ArmStreamExecutor(effective, namespace, arm_client, low_state=self._low_state)
+            stream = ArmStreamExecutor(effective, namespace, arm_client, low_state=self._low_state,
+                                       legacy_busy=lambda: self._waist is not None and self._waist.busy)
             motion = MotionControl(dict(effective), stream)
             stream.motion_control = motion
             arm._stream = stream
@@ -348,6 +366,8 @@ class G1DeviceBundle:
         print(f"[bundle] All {len(self._plugins)} plugins started", flush=True)
 
     def stop_all(self) -> None:
+        if self._waist is not None:
+            self._waist.stop()
         # Cancel capture consumers before stopping the shared RealSense producer.
         capture_plugins = [
             p for p in self._plugins if getattr(p, "PREFIX", "") == "vision_capture"]
@@ -356,7 +376,7 @@ class G1DeviceBundle:
         # Stop the direct closed-loop task before other base plugins.
         point_plugins = [p for p in other_plugins
                          if getattr(p, "PREFIX", "") in ("loco_relative_move", "loco_servo")]
-        remaining_plugins = [p for p in other_plugins if p not in point_plugins]
+        remaining_plugins = [p for p in other_plugins if p not in point_plugins and p is not self._waist]
         for p in capture_plugins + point_plugins + remaining_plugins:
             p.stop()
         # Keep feedback alive until every control owner has completed its stop.
@@ -387,10 +407,26 @@ class G1DeviceBundle:
                     is_base = (resource == "base" or isinstance(resource, list) and "base" in resource
                                or tool_name in ("loco", "switch_mode", "switch_mode_expert", "spatial"))
                     interrupts_motion = tool_name == "smart_motion" and action == "interrupt_motion"
-                    if point and tool_name != "loco_relative_move" and (is_base or interrupts_motion) and tool_def["type"] == "actuator":
-                        result = point.dispatch_base(p, action, args)
-                    else:
-                        result = p.dispatch(action, args)
+                    waist_card = getattr(self, "_waist", None)
+                    if waist_card and (interrupts_motion or
+                                       tool_name in ("loco", "loco_relative_move") and action == "stop_move"):
+                        waist_card.cancel()
+                    if tool_name == "waist":
+                        # turn enters dispatch_base after its slow admission checks.
+                        is_base = action == "stop_move"
+                    guarded = waist_card and waist_card.conflicts(tool_name, action, args)
+                    if guarded:
+                        error = waist_card.enter_peer(tool_name)
+                        if error:
+                            return {"error": error}
+                    try:
+                        if point and tool_name != "loco_relative_move" and (is_base or interrupts_motion) and tool_def["type"] == "actuator":
+                            result = point.dispatch_base(p, action, args)
+                        else:
+                            result = p.dispatch(action, args)
+                    finally:
+                        if guarded:
+                            waist_card.leave_peer(tool_name)
                     # A plugin that only knows its own verbs declines these
                     # rather than failing at them — see common/lifecycle.py.
                     if action in _lifecycle.LIFECYCLE_ACTIONS and _lifecycle.is_declined(result):
@@ -505,7 +541,18 @@ def make_handler():
                     if result is None:
                         err(-32601, f"Unknown tool: {name}")
                     else:
-                        ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                        try:
+                            ok({"content": [{"type": "text", "text": json.dumps(result)}]})
+                        finally:
+                            waist_card = getattr(_bundle, "_waist", None)
+                            hook = getattr(waist_card, "response_sent", None)
+                            if hook is not None and isinstance(result, dict):
+                                action_id = result.get("action_id")
+                                if isinstance(action_id, str) and action_id:
+                                    try:
+                                        hook(action_id)
+                                    except Exception as exc:
+                                        print(f"[mcp] waist response_sent failed: {exc}", flush=True)
                 else:
                     err(-32601, f"Method not found: {method}")
             except Exception as e:
