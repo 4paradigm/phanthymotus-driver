@@ -2,6 +2,7 @@ nvidia-jetson-orin:
   image: __IMAGE__
   container_name: embodied-nvidia-jetson-orin
   network_mode: host
+  pid: host
   privileged: true
   env_file:
     - /opt/phanthy-motus/.env
@@ -21,6 +22,7 @@ nvidia-jetson-orin:
     - PULSE_UID=${PULSE_UID:-1000}
     - PULSE_GID=${PULSE_GID:-1000}
     - PULSE_COOKIE=/run/jetson-pulse-config/cookie
+    - AUTO_ENABLE_BLUETOOTH_AUDIO=${AUTO_ENABLE_BLUETOOTH_AUDIO:-1}
     - PYTHONUNBUFFERED=1
   logging:
     driver: local

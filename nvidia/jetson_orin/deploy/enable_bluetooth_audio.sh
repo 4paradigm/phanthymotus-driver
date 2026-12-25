@@ -16,8 +16,15 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-PULSE_USER="${1:-${SUDO_USER:-nvidia}}"
-PULSE_UID="$(id -u "${PULSE_USER}")"
+ARG_USER="${1:-${SUDO_USER:-nvidia}}"
+if [[ "${ARG_USER}" =~ ^[0-9]+$ ]]; then
+    PULSE_UID="${ARG_USER}"
+    PULSE_USER="$(getent passwd "${PULSE_UID}" | cut -d: -f1 || true)"
+    PULSE_USER="${PULSE_USER:-nvidia}"
+else
+    PULSE_USER="${ARG_USER}"
+    PULSE_UID="$(id -u "${PULSE_USER}")"
+fi
 
 echo "[1/4] 检查并安装 pulseaudio-module-bluetooth ..."
 if ! dpkg-query -W -f='${Status}' pulseaudio-module-bluetooth 2>/dev/null | grep -qx 'install ok installed'; then

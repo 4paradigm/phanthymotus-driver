@@ -439,6 +439,11 @@ class AudioCoordinator:
         self._card_wait_timeout_s = float(bt_cfg.get("card_wait_timeout_s", 6.0))
         self._usb_poll_s = float(cfg.get("hotplug_poll_s", 3.0))
         self._bt_scan_interval_s = float(bt_cfg.get("background_scan_interval_s", 15.0))
+        env_auto = os.environ.get("AUTO_ENABLE_BLUETOOTH_AUDIO")
+        if env_auto is not None:
+            self._auto_enable_host_bt = env_auto.strip().lower() not in ("0", "false", "no", "off")
+        else:
+            self._auto_enable_host_bt = bool(bt_cfg.get("auto_enable_host", True))
         self._refresh_event = refresh_event
         self._lock = threading.RLock()
         self._bt_mic_leases: dict[str, set[str]] = {}
@@ -523,6 +528,14 @@ class AudioCoordinator:
         return changed
 
     def _monitor_loop(self) -> None:
+        # On stock JetPack 6 hosts, automatically enable bluetoothd audio plugins
+        # and pulseaudio-module-bluetooth once if not already active (non-blocking).
+        if self._auto_enable_host_bt and self.bluetooth.enabled:
+            try:
+                res = self.auto_enable_host_bluetooth_audio()
+                print(f"[audio] host bluetooth audio check: {res.get('status')}", flush=True)
+            except Exception as exc:
+                log.warning("[audio] auto_enable_host_bluetooth_audio error: %s", exc)
         # Initial scan right after startup so nearby Bluetooth speakers appear immediately.
         try:
             self.poll_once(allow_bt_scan=True)
@@ -551,6 +564,73 @@ class AudioCoordinator:
             "pulseaudio_bluetooth_module": pa_bt_module,
             "warnings": warnings,
         }
+
+    def auto_enable_host_bluetooth_audio(
+        self,
+        *,
+        script_path: str | None = None,
+        timeout_s: float = 120.0,
+        runner: Callable[..., Any] | None = None,
+    ) -> dict[str, Any]:
+        """Ensure host Bluetooth audio (bluetoothd plugins + pulseaudio-module-bluetooth) is enabled.
+
+        Safe and idempotent: returns immediately when already enabled; when running
+        in a privileged ``pid: host`` container with ``nsenter``, invokes
+        ``enable_bluetooth_audio.sh`` on the host once and refreshes device listings.
+        """
+        if not self.bluetooth.enabled:
+            return {"status": "disabled"}
+
+        diag = self.bluetooth_audio_diagnostics()
+        if diag["bluetooth_ready"]:
+            return {"status": "already_ready", "diagnostics": diag}
+        if not (diag.get("bluez") or {}).get("adapter_found"):
+            return {"status": "no_adapter", "diagnostics": diag}
+
+        candidates = [script_path] if script_path else [
+            "/deploy/enable_bluetooth_audio.sh",
+            str(os.path.join(os.path.dirname(__file__), "deploy", "enable_bluetooth_audio.sh")),
+        ]
+        resolved_script = next((p for p in candidates if p and os.path.isfile(p)), None)
+        if not resolved_script:
+            return {"status": "script_missing", "diagnostics": diag}
+
+        try:
+            with open(resolved_script, "r", encoding="utf-8") as fh:
+                script_body = fh.read()
+        except OSError as exc:
+            return {"status": "error", "error": str(exc), "diagnostics": diag}
+
+        pulse_uid = str(getattr(self.pulse, "_uid", 1000))
+        cmd = ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "bash", "-s", "--", pulse_uid]
+        run_fn = runner or subprocess.run
+        log.info("[audio] host Bluetooth audio not ready; running bootstrap via nsenter (uid=%s)", pulse_uid)
+        try:
+            proc = run_fn(
+                cmd,
+                input=script_body,
+                text=True,
+                capture_output=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        except Exception as exc:
+            log.warning("[audio] host Bluetooth audio bootstrap failed to start: %s", exc)
+            return {"status": "error", "error": str(exc), "diagnostics": diag}
+
+        after = self.bluetooth_audio_diagnostics()
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()[-300:]
+            log.warning("[audio] host Bluetooth audio bootstrap failed (rc=%s): %s", proc.returncode, err)
+            return {"status": "error", "returncode": proc.returncode, "error": err, "diagnostics": after}
+
+        log.info("[audio] host Bluetooth audio bootstrap completed (ready=%s)", after["bluetooth_ready"])
+        # Re-probe audio + Bluetooth so UI warnings clear immediately.
+        try:
+            self.poll_once(allow_bt_scan=True)
+        except Exception:
+            self._notify_device_change()
+        return {"status": "enabled" if after["bluetooth_ready"] else "incomplete", "diagnostics": after}
 
     def list_role_devices(
         self, role: str, *, scan_bluetooth: bool = False

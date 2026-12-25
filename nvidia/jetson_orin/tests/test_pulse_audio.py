@@ -230,6 +230,59 @@ class PulseAudioCoordinatorTests(unittest.TestCase):
         self.assertIn("bluetoothd", str(ctx.exception))
         self.assertIn("pulseaudio-module-bluetooth", str(ctx.exception))
 
+    def test_auto_enable_host_bluetooth_audio_skips_when_ready_and_runs_nsenter_when_missing(self):
+        from types import SimpleNamespace
+
+        state = {"pa_bt": False, "bt_audio": False}
+        invocations = []
+
+        class _Pulse:
+            _uid = 1000
+
+            def has_bluetooth_module(self):
+                return state["pa_bt"]
+
+            def list_sources(self):
+                return []
+
+            def list_sinks(self):
+                return []
+
+        class _BtBackend:
+            def check_readiness(self):
+                return BluetoothReadiness(
+                    available=state["bt_audio"],
+                    adapter_found=True,
+                    adapter_powered=True,
+                    bluetoothd_audio_enabled=state["bt_audio"],
+                    error="" if state["bt_audio"] else "disabled",
+                )
+
+            def list_devices(self):
+                return []
+
+            def scan_devices(self, *, scan_timeout_s=5.0):
+                return []
+
+        def _fake_runner(cmd, **kwargs):
+            invocations.append((cmd, kwargs.get("input", "")))
+            state["pa_bt"] = True
+            state["bt_audio"] = True
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        coord = AudioCoordinator({}, pulse=_Pulse(), bluetooth=BluetoothAudioManager({}, backend=_BtBackend()))
+        res1 = coord.auto_enable_host_bluetooth_audio(runner=_fake_runner)
+        self.assertEqual(res1["status"], "enabled")
+        self.assertEqual(len(invocations), 1)
+        self.assertEqual(invocations[0][0][:4], ["nsenter", "-t", "1", "-m"])
+        self.assertEqual(invocations[0][0][-1], "1000")
+        self.assertIn("pulseaudio-module-bluetooth", invocations[0][1])
+
+        # Second call is a fast no-op because host is already ready.
+        res2 = coord.auto_enable_host_bluetooth_audio(runner=_fake_runner)
+        self.assertEqual(res2["status"], "already_ready")
+        self.assertEqual(len(invocations), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

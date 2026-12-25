@@ -17,6 +17,7 @@ audio:
   include_internal: false
   bluetooth:
     enabled: true
+    auto_enable_host: true
     scan_timeout_s: 5.0
     background_scan_interval_s: 15.0
     pair_timeout_s: 20.0

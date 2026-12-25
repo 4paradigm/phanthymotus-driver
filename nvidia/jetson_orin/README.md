@@ -28,19 +28,13 @@
 
 ---
 
-## JetPack 6 宿主机蓝牙音频前置准备（一次性）
+## JetPack 6 宿主机蓝牙音频自动准备
 
 实机验证（Jetson Orin / JetPack 6 / L4T R36.4.3 / Ubuntu 22.04）发现出厂系统有两项默认限制：
 1. `/usr/lib/systemd/system/bluetooth.service.d/nv-bluetooth-service.conf` 以 `--noplugin=audio,a2dp,avrcp` 启动 `bluetoothd`，禁用了全部蓝牙音频插件；
 2. 默认未安装 `pulseaudio-module-bluetooth`。
 
-若需要使用蓝牙麦克风或蓝牙扬声器，请在 Jetson Orin 宿主机执行一次：
-
-```bash
-sudo bash deploy/enable_bluetooth_audio.sh
-```
-
-> 若仅使用 USB 相机与 USB 音频设备，则无需运行此脚本；若未运行但尝试使用蓝牙设备，卡片会在「检测」提示及启动错误中明确告知缺少的前置项。
+容器默认以 `pid: host` + `privileged: true` 启动时，会在后台自动检测这两项状态：若尚未开启，自动通过 `nsenter` 在宿主机执行 [deploy/enable_bluetooth_audio.sh](deploy/enable_bluetooth_audio.sh) 完成开启并刷新设备列表（已开启则直接跳过，零副作用；可通过环境变量 `AUTO_ENABLE_BLUETOOTH_AUDIO=0` 关闭自动准备，或手动在宿主机执行 `sudo bash deploy/enable_bluetooth_audio.sh`）。
 
 ---
 
