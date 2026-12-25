@@ -24,7 +24,7 @@
 | [`phanthy/office`](phanthy/office/README.md) | 办公室场景：前台 Windows 电脑 + 打印机 | 15750 | 经 SSH 查询当天访客并在访客系统网页上打印访客贴 |
 | [`linkerhand/l20`](linkerhand/l20/README.md) | 灵心巧手 L20-10 | 15734 | USB-CAN、16 主动关节控制、数字手势、自适应接触停止抓握与独立触觉感知，共四张卡片 |
 | `phanthy/remote_control` | 远程控制桥接 | 15710 | 远程控制中继 |
-| [`qarmbot/armcafe`](qarmbot/armcafe/README.md) | 千臂智能咖啡机（QarmBot ArmCafe） | 15752 | 云端 REST API（三张 actuator 卡片）：状态与菜单查询、单/多杯下单制作与艺术拉花上传、口令门控全量云端运维，以及多实例 `ext_speaker` 外接扬声器播放 |
+| [`qarmbot/armcafe`](qarmbot/armcafe/README.md) | 千臂智能咖啡机（QarmBot ArmCafe） | 15752 | 云端 REST API（两张 actuator 卡片）：状态与菜单查询、单/多杯下单制作与艺术拉花上传、口令门控全量云端运维 |
 
 ## 快速开始
 

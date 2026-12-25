@@ -20,6 +20,8 @@ coffee:
   upload_dir: ""
 
 ext_speaker:
+  # Off until it has been tried on a real machine. To switch it on for one deployment, set
+  # ARMCAFE_EXT_SPEAKER_ENABLED=1 in the environment of the container.
   enabled: false
 
 ros:

@@ -250,18 +250,35 @@ class ExtSpeakerTests(unittest.TestCase):
         self.ros.executor_core.add_node.assert_called_once_with(self.node.return_value)
         self.executor.add_node.assert_not_called()
 
-    def test_repeated_start_is_idempotent_and_a_new_topic_rewires(self):
+    def test_repeated_start_reads_the_device_list_again(self):
         self.call("config", device_index=USB)
         self.call(input_topic="/ns/tts/a")
         self.assertEqual("ready", self.call(input_topic="/ns/tts/a")["state"])
         self.assertEqual(1, len(self.processes))
-        self.assertEqual("ready", self.call(input_topic="/ns/tts/b")["state"])
+        self.run.return_value.stdout = HDMI_BLOCK
+        removed = self.call(input_topic="/ns/tts/a")
+        self.assertEqual("Selected speaker is unavailable", removed["error"])
+        self.assertEqual(1, len(self.processes))
+        self.assertEqual("ready", self.call("info")["state"])
+        self.run.return_value.stdout = SINKS
+        self.processes[0].returncode = 1
+        self.assertEqual("ready", self.call(input_topic="/ns/tts/a")["state"])
         self.assertEqual(2, len(self.processes))
         self.assertTrue(self.processes[0].stdin.closed)
+        self.assertEqual("ready", self.call(input_topic="/ns/tts/b")["state"])
+        self.assertEqual(3, len(self.processes))
         topics = [call.args[1] for call in self.node.return_value.create_subscription.call_args_list]
-        self.assertEqual(["/ns/tts/a", "/ns/tts/b"], topics)
-        self.assertEqual(1, self.node.return_value.destroy_node.call_count)
+        self.assertEqual(["/ns/tts/a", "/ns/tts/a", "/ns/tts/b"], topics)
+        self.assertEqual(2, self.node.return_value.destroy_node.call_count)
         self.assertEqual(["/ns/tts/b"], [entry["topic"] for entry in self.call("info")["topic_in"]])
+
+    def test_stop_reports_a_writer_that_does_not_exit(self):
+        self.call(input_topic=TOPIC, device_index=USB)
+        stuck = Mock()
+        stuck.is_alive.return_value = True
+        self.plugin._playbacks["card-a"].thread = stuck
+        self.assertEqual("Speaker is still stopping", self.call("stop")["error"])
+        self.assertTrue(self.processes[0].stdin.closed)
 
     def test_config_while_running_defers_the_device_change(self):
         self.run.return_value.stdout = THREE
@@ -341,18 +358,27 @@ class ExtSpeakerTests(unittest.TestCase):
         self.plugin.start()
         self.assertEqual("ready", self.call(input_topic=TOPIC, device_index=USB)["state"])
 
-    def test_malformed_chunks_fail_closed_until_restart(self):
+    def test_malformed_chunk_stops_the_instance_and_frees_the_sink(self):
         for bad, fmt in ((b"\x01", FORMAT), (FRAME, "audio/mp3"), (bytes(32002), FORMAT)):
             self.assertEqual("ready", self.call(input_topic=TOPIC, device_index=USB)["state"])
+            player = self.processes[-1]
             self.feed(bad, fmt=fmt)
+            self.wait_for(lambda: self.call("info")["active_instances"] == [])
             info = self.call("info")
             self.assertEqual("error", info["state"])
-            self.assertIn("expected mono PCM S16LE/16kHz", info["error"])
+            self.assertEqual("expected mono PCM S16LE/16kHz AudioChunk, maximum one second per chunk",
+                             info["error"])
+            self.assertTrue(player.stdin.closed)
             self.feed()
             self.assertEqual(0, self.call("info")["chunks_played"])
-            self.assertEqual([], select.select([self.processes[-1].reader], [], [], 0)[0])
-        self.assertEqual("ready", self.call(input_topic=TOPIC)["state"])
-        self.assertEqual("ready", self.call("info")["state"])
+            self.assertEqual(b"", os.read(player.reader.fileno(), 4096))
+            self.assertEqual("idle", self.call("stop")["state"])
+            other = self.call(instance_id="card-b", input_topic="/ns/tts/b", device_index=USB)
+            self.assertEqual("ready", other["state"])
+            self.assertEqual("idle", self.call("stop", instance_id="card-b")["state"])
+        self.assertEqual(6, len(self.processes))
+        self.assertEqual(6, self.node.return_value.destroy_node.call_count)
+        self.assertEqual("ready", self.call(input_topic=TOPIC, device_index=USB)["state"])
         self.feed()
         self.assertEqual(FRAME, self.read_pcm(self.processes[-1], len(FRAME)))
 
@@ -370,8 +396,11 @@ class ExtSpeakerTests(unittest.TestCase):
         self.processes[0].crash(1, b"Connection failed: Connection refused\n")
         self.feed()
         self.wait_for(lambda: self.call("info")["state"] == "error")
+        self.wait_for(lambda: self.call("info")["active_instances"] == [])
         self.assertEqual("paplay exited with code 1: Connection failed: Connection refused",
                          self.call("info")["error"])
+        self.assertTrue(self.processes[0].stdin.closed)
+        self.node.return_value.destroy_node.assert_called_once()
         self.assertFalse(self.call("config", device_index=USB)["pending_restart"])
         self.assertEqual("idle", self.call("info")["state"])
         self.assertEqual("ready", self.call(input_topic=TOPIC)["state"])
@@ -436,7 +465,7 @@ class ExtSpeakerTests(unittest.TestCase):
         self.assertEqual({"state": "ready", "device_index": USB, "volume": 60}, self.call("set_volume", volume=60.0))
         self.assertEqual([["pactl", "get-sink-volume", USB], ["pactl", "set-sink-volume", USB, "60%"],
                           ["pactl", "get-sink-volume", USB]], commands)
-        for bad in (True, -1, 101, "50", 12.5, None):
+        for bad in (True, -1, 101, "50", 12.5, None, float("inf"), float("-inf"), float("nan"), 10 ** 400):
             with self.assertRaises(ValueError):
                 self.call("set_volume", volume=bad)
         self.assertEqual(3, len(commands))
@@ -512,8 +541,18 @@ def test_main_registers_ext_speaker_only_when_enabled(monkeypatch):
     ros = SimpleNamespace()
     for config in ({}, {"ext_speaker": {"enabled": False}}, {"ext_speaker": "on"}):
         assert coffee == {tool["name"] for tool in DriverBundle(build_plugins(config, "ns", ros)).get_all_tools()}
+    monkeypatch.setenv("ARMCAFE_EXT_SPEAKER_ENABLED", "1")
+    switched_on = DriverBundle(build_plugins({}, "ns", ros))
+    assert coffee | {"ext_speaker"} == {tool["name"] for tool in switched_on.get_all_tools()}
+    monkeypatch.setenv("ARMCAFE_EXT_SPEAKER_ENABLED", "false")
+    switched_off = DriverBundle(build_plugins({"ext_speaker": {"enabled": True}}, "ns", ros))
+    assert coffee == {tool["name"] for tool in switched_off.get_all_tools()}
+    monkeypatch.delenv("ARMCAFE_EXT_SPEAKER_ENABLED")
     shipped = yaml.safe_load((ROOT / "qarmbot/armcafe/config.yaml").read_text(encoding="utf-8"))
     assert shipped["ext_speaker"]["enabled"] is False
+    listing = yaml.safe_load((ROOT / "qarmbot/armcafe/driver.yaml").read_text(encoding="utf-8"))
+    assert [("coffee_maker", "actuator"), ("coffee_ops", "actuator")] == [
+        (card["name"], card["type"]) for card in listing["cards"]]
 
     bundle = DriverBundle(build_plugins({"ext_speaker": {"enabled": True}}, "qarmbot_armcafe", ros))
     assert coffee | {"ext_speaker"} == {tool["name"] for tool in bundle.get_all_tools()}

@@ -10,6 +10,7 @@ resamples and mixes. Placing the card on the canvas plays nothing.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import queue
 import re
@@ -36,7 +37,12 @@ _LOG = logging.getLogger(__name__)
 
 
 def _sinks(text: str) -> dict[str, dict]:
-    """Parse LC_ALL=C ``pactl list sinks`` output into selectable output devices."""
+    """Parse LC_ALL=C ``pactl list sinks`` output into selectable output devices.
+
+    A sink that does not report ``device.class`` counts as ``sound``, as in
+    ``engineai/t800/ext_mic.py``; virtual sinks such as ``auto_null`` report
+    ``abstract`` and are left out.
+    """
     devices = {}
     for block in re.split(r"(?m)^Sink #", text)[1:]:
         number, _, body = block.partition("\n")
@@ -127,6 +133,18 @@ def _error(message: str) -> dict:
     return {"state": "error", "error": message, "message": message}
 
 
+def _volume_level(value: Any) -> int:
+    """The volume as an integer from 0 to 100; anything else is a ValueError."""
+    message = "volume must be an integer from 0 to 100"
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(message)
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+        raise ValueError(message)
+    if not 0 <= value <= 100:
+        raise ValueError(message)
+    return int(value)
+
+
 def _alive(play: "_Playback | None") -> bool:
     return play is not None and play.thread is not None and play.thread.is_alive()
 
@@ -141,7 +159,8 @@ class _Playback:
     node: Any = None
     subscription: Any = None
     thread: threading.Thread | None = None
-    claimed: bool = False
+    gate: threading.Lock = field(default_factory=threading.Lock)
+    released: bool = False
     pending_restart: bool = False
     chunks: int = 0
     dropped: int = 0
@@ -275,13 +294,9 @@ class ExtSpeakerPlugin:
         with self._lock:
             if self._closed:
                 return _error("ext_speaker is shutting down")
-            play = self._playbacks.get(key)
-            if _alive(play) and device and device != play.device:
+            current = self._playbacks.get(key)
+            if _alive(current) and device and device != current.device:
                 raise ValueError("Stop this instance before changing the speaker")
-            if _alive(play) and not play.error and play.topic == topic:
-                return {"state": "ready", "instance_id": key, "input_topic": topic,
-                        "device_index": play.device, "topic_in": [{"topic": topic, "format": FORMAT}]}
-        self._stop_instance(key)
         devices, problem = self._probe(_PROBE_SEC)
         if problem:
             return _error(problem)
@@ -296,15 +311,22 @@ class ExtSpeakerPlugin:
                 device = next(iter(devices))
             if device not in devices:
                 return _error("Selected speaker is unavailable")
+            current = self._playbacks.get(key)
+            if (current is not None and current.device == device and current.topic == topic
+                    and not current.error and _alive(current)
+                    and current.process is not None and current.process.poll() is None):
+                return {"state": "ready", "instance_id": key, "input_topic": topic,
+                        "device_index": device, "topic_in": [{"topic": topic, "format": FORMAT}]}
             if devices[device]["muted"]:
                 return _error("Selected speaker is muted; unmute it on the host and start again")
-            if any(other != key and p.claimed and p.device == device and (p.thread is None or p.thread.is_alive())
+            if any(other != key and p.device == device and (p.thread is None or p.thread.is_alive())
                    for other, p in self._playbacks.items()):
                 return _error("Speaker is in use by another ext_speaker instance")
+            previous = self._playbacks.get(key)
             play = _Playback(device, topic)
-            play.claimed = True
             self._playbacks[key] = play
             self._selection[key] = device
+        self._release(previous)
         try:
             play.process = _spawn_player(device)
         except OSError as exc:
@@ -354,7 +376,21 @@ class ExtSpeakerPlugin:
             play = self._playbacks.pop(key, None)
         return self._release(play) if play is not None else {"state": "idle"}
 
-    def _release(self, play: _Playback) -> dict:
+    def _release(self, play: "_Playback | None") -> dict:
+        if play is None:
+            return {"state": "idle"}
+        with play.gate:
+            if not play.released:
+                play.released = True
+                self._teardown(play)
+        thread = play.thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=_STOP_JOIN_SEC)
+            if thread.is_alive():
+                return _error("Speaker is still stopping")
+        return {"state": "idle"}
+
+    def _teardown(self, play: _Playback) -> None:
         play.cancel.set()
         process = play.process
         if process is not None:
@@ -376,14 +412,8 @@ class ExtSpeakerPlugin:
                 node.destroy_node()
             except Exception:
                 pass
-        thread = play.thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=_STOP_JOIN_SEC)
-            if thread.is_alive():
-                return _error("Speaker is still stopping")
         if process is not None:
             _close(process.stderr)
-        return {"state": "idle"}
 
     def _subscribe(self, key: str, play: _Playback) -> None:
         from audio_msgs.msg import AudioChunk
@@ -407,6 +437,7 @@ class ExtSpeakerPlugin:
             return
         if getattr(message, "format", FORMAT) not in _FORMATS or len(pcm) % 2 or len(pcm) > _MAX_CHUNK_BYTES:
             play.error = "expected mono PCM S16LE/16kHz AudioChunk, maximum one second per chunk"
+            play.cancel.set()
             return
         if self._enqueue(play, pcm):
             play.last_chunk = time.monotonic()
@@ -449,12 +480,14 @@ class ExtSpeakerPlugin:
             if not play.cancel.is_set():
                 play.error = str(exc) or type(exc).__name__
                 _LOG.error("ext_speaker playback ended: %s", play.error)
+        finally:
+            if play.error:
+                self._release(play)
 
     def _volume(self, key: str, action: str, args: dict) -> dict:
         value = args.get("volume")
-        if action == "set_volume" and (isinstance(value, bool) or not isinstance(value, (int, float))
-                                       or value != int(value) or not 0 <= value <= 100):
-            raise ValueError("volume must be an integer from 0 to 100")
+        if action == "set_volume":
+            _volume_level(value)
         with self._guard(key), self._lock:
             play = self._playbacks.get(key)
             device = play.device if play is not None and (play.thread is None or _alive(play)) else \
@@ -478,14 +511,10 @@ class ExtSpeakerPlugin:
             if play is not None:
                 if play.error:
                     state = "error"
-                elif play.cancel.is_set():
-                    state = "stopping"
                 elif play.thread is None:
                     state = "starting"
-                elif play.thread.is_alive():
-                    state = "playing" if time.monotonic() - play.last_chunk < 0.3 else "ready"
                 else:
-                    state = "stopping"
+                    state = "playing" if time.monotonic() - play.last_chunk < 0.3 else "ready"
             topic = play.topic if play is not None else ""
             if not topic and isinstance(input_topic, str) and "//" not in input_topic \
                     and re.fullmatch(r"/[A-Za-z_][A-Za-z0-9_/]*", input_topic):

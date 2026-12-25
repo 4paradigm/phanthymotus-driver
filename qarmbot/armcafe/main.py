@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 from pathlib import Path
@@ -20,6 +21,17 @@ from qarmbot.armcafe.coffee_plugin import CoffeePlugin, validate_acp_config
 from qarmbot.armcafe.ext_speaker import ExtSpeakerPlugin
 
 
+def _ext_speaker_enabled(config: dict) -> bool:
+    """ARMCAFE_EXT_SPEAKER_ENABLED decides when it is set; otherwise config.yaml does."""
+    override = os.environ.get("ARMCAFE_EXT_SPEAKER_ENABLED", "").strip().lower()
+    if override in ("1", "true", "yes", "on"):
+        return True
+    if override in ("0", "false", "no", "off"):
+        return False
+    setting = config.get("ext_speaker")
+    return isinstance(setting, dict) and bool(setting.get("enabled", False))
+
+
 def main() -> None:
     try:
         validate_acp_config()
@@ -29,8 +41,7 @@ def main() -> None:
 
     def build_plugins(config: dict, _namespace: str, ros2):
         plugins = [CoffeePlugin(config, tools_changed=refresh.set)]
-        ext_speaker = config.get("ext_speaker")
-        if isinstance(ext_speaker, dict) and ext_speaker.get("enabled", False):
+        if _ext_speaker_enabled(config):
             plugins.append(ExtSpeakerPlugin(ros2, tools_changed=refresh.set))
         return plugins
 
