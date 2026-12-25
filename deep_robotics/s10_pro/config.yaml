@@ -91,6 +91,12 @@ controlled_spatial:
   tags_file: /opt/phanthy-motus/data/s10_pro/tags.json
   timeout: 30
 
+# Commission only after verifying IMU/LIO axes, stop behavior and emergency stop.
+loco_relative_move:
+  allow_live: false
+  # Separate commissioning permission. Set only to a vendor-verified start command for this firmware.
+  lio_enable_command: null
+
 # Operational settings for the continuous velocity card; no motion at bundle startup.
 loco_servo:
   dry_run: true

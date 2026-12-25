@@ -25,6 +25,7 @@ cards:
   - { name: camera_front_depth, type: sensor }
   - { name: camera_right, type: sensor }
   - { name: loco,        type: actuator }
+  - { name: loco_relative_move, type: actuator }
   - { name: loco_servo,  type: actuator }
   - { name: head_light,  type: actuator }
   - { name: tail_light,  type: actuator }

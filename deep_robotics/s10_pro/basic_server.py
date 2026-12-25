@@ -294,12 +294,16 @@ class BasicServerClient:
             raise TimeoutError("S10 TCP response timed out")
         return payload
 
-    def send(self, message_type: int, command: int, items: dict | None = None):
-        """Send a documented fire-and-forget command (axis/velocity have no reply)."""
+    def send(self, message_type: int, command: int, items: dict | None = None, *, valid_until=None):
+        """Send a fire-and-forget command. Never reconnect to send a feedback-bound velocity."""
         if not self.enabled:
             return {"state": "disabled"}
         with self._lock:
-            self._connect()
+            if valid_until is not None:
+                if self._socket is None or time.monotonic() >= valid_until:
+                    raise TimeoutError("S10 velocity disconnected or expired")
+            else:
+                self._connect()
             self._ensure_reader()
             message_id = self._next_id()
             self._socket.sendall(encode_frame(message_id, message_type, command, items))

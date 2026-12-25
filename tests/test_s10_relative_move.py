@@ -1,0 +1,379 @@
+"""No ROS, network or hardware: exercise the controller and the real S10 velocity worker."""
+from concurrent.futures import Future
+import importlib.util
+import sys
+import math
+from pathlib import Path
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from common.vendor_runtime import DriverBundle
+
+DRIVER = Path(__file__).resolve().parents[1] / 'deep_robotics' / 's10_pro'
+
+
+@pytest.fixture(scope='module')
+def device():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(DRIVER))
+        spec = importlib.util.spec_from_file_location('s10_relative_device', DRIVER / 'device.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        yield module
+
+
+@pytest.fixture
+def rm(device):
+    return device.relative_move
+
+
+def sample(rm, t, x=0., y=0., yaw=0., velocity=(0., 0., 0.), segment=('LIO',), age=0.):
+    return rm.Feedback(yaw, velocity, ((1000+t-age, t-age),)*3, (x, y, yaw), segment)
+
+
+@pytest.mark.parametrize('action,args', [
+    ('rotate', {}), ('rotate', {'angle_deg': True}), ('rotate', {'angle_deg': 361}),
+    ('rotate', {'angle_deg': float('nan')}), ('rotate', {'angle_deg': 90, 'x_m': 1}),
+    ('move', {'x_m': .01}), ('move', {'x_m': float('inf')}), ('move', {'x_m': '1'}),
+    ('move', {'x_m': 3, 'y_m': .1}), ('move', {'angle_deg': 42, 'x_m': 1}),
+])
+def test_reject_invalid(rm, action, args):
+    with pytest.raises(ValueError):
+        rm.target(action, args)
+
+
+@pytest.mark.parametrize('action,args', [
+    ('rotate', {'angle_deg': a}) for a in [5, 90, -90, 180, -270, 360, -360]
+] + [('move', {'x_m': x, 'y_m': y}) for x, y in [(1, 0), (-1, 0), (0, -.5), (.4, .6), (3, 0)]])
+def test_closed_loop_nonzero_heading_and_angle_wrap(rm, action, args):
+    goal = rm.target(action, args)
+    x, y, yaw = 4., -2., math.radians(178)
+    velocity = rm.ZERO
+    ctrl = rm.RelativeController(goal, sample(rm, 0, x, y, yaw), 0)
+    for i in range(1, 500):
+        t = i/10
+        velocity = ctrl.step(sample(rm, t, x, y, math.remainder(yaw, math.tau), velocity), t)
+        if velocity is None:
+            break
+        a, b, w = velocity
+        assert math.hypot(a, b) <= .20001 and abs(w) <= .4
+        x += .1 * (a*math.cos(yaw) - b*math.sin(yaw))
+        y += .1 * (a*math.sin(yaw) + b*math.cos(yaw))
+        yaw += .1 * w
+    assert velocity is None
+    result = ctrl.result()
+    if action == 'rotate':
+        assert result['actual_angle_deg'] == pytest.approx(args['angle_deg'], abs=3)
+        assert abs(result['error_deg']) <= 3
+    else:
+        assert result['error_m'] <= .05
+        assert result['actual_x_m'] == pytest.approx(goal[0], abs=.05)
+        assert result['actual_y_m'] == pytest.approx(goal[1], abs=.05)
+
+
+@pytest.mark.parametrize('kwargs,code', [
+    ({'age': .3}, 'STALE_FEEDBACK'), ({'segment': ('other',)}, 'LIO_SEGMENT_CHANGED'),
+    ({'x': 1.}, 'LIO_JUMP'), ({'yaw': .8}, 'IMU_JUMP'), ({'x': float('nan')}, 'INVALID_FEEDBACK'),
+])
+def test_discontinuities(rm, kwargs, code):
+    ctrl = rm.RelativeController((1., 0., 0.), sample(rm, 0), 0)
+    ctrl.step(sample(rm, .1), .1)
+    with pytest.raises(ValueError, match=code):
+        ctrl.step(sample(rm, .2, **kwargs), .2)
+
+
+def test_no_progress_and_timeout(rm):
+    ctrl = rm.RelativeController((1., 0., 0.), sample(rm, 0), 0)
+    with pytest.raises(ValueError, match='NO_PROGRESS'):
+        for i in range(1, 25):
+            ctrl.step(sample(rm, i/10), i/10)
+    with pytest.raises(ValueError, match='TIMEOUT'):
+        ctrl.step(sample(rm, 51), 51)
+    with pytest.raises(ValueError, match='NOT_STATIONARY'):
+        rm.RelativeController((1., 0., 0.), sample(rm, 0, velocity=(.2, 0, 0)), 0)
+
+
+class FakeNative:
+    def __init__(self):
+        self.config = {}
+        self.writes = []
+        self.fail_zero = False
+        self.basic = {'ControlUsageMode': 1, 'Gait': 0x3002, 'Charge': 0, 'HES': 0}
+        self.written = threading.Event()
+
+    def snapshot(self):
+        key = '1048676:15728640'
+        return {'connected': True, 'report_received_at': {key: time.monotonic()},
+                'reports': {key: {'PatrolDevice': {'Items': {'BasicStatus': self.basic}}}}}
+
+    def send(self, kind, cmd, items, *, valid_until=None):
+        assert kind == 0x00100001 and cmd == 0x00110002
+        if any(items.values()):
+            assert valid_until is not None and valid_until > time.monotonic()
+        elif self.fail_zero:
+            raise OSError('test link lost')
+        self.writes.append(items)
+        self.written.set()
+        return {'state': 'sent'}
+
+
+def refresh(nodes, yaw=0., x=0.):
+    t = time.monotonic()
+    with nodes._motion_lock:
+        nodes.motion_received_at = t
+        nodes.relative_imu = (int(t*1e9), t, {'orientation_w': math.cos(yaw/2), 'orientation_z': math.sin(yaw/2),
+                                               'orientation_x': 0., 'orientation_y': 0.})
+        nodes.relative_speed = (int(t*1000), t, (0., 0., 0.))
+    pose = SimpleNamespace(xyz=(x, 0., 0.), rpy=(0., 0., yaw), frame='map', child='',
+                           stamp_ns=int(t*1e9), arrival=t)
+    nodes._display_pose.control_sample = lambda: ('/LIO_ODOM', pose, SimpleNamespace(stamp_ns=1))
+
+
+@pytest.fixture
+def rig(device, monkeypatch):
+    native = FakeNative()
+    nodes = SimpleNamespace(_motion_lock=threading.Lock(), motion_state=17, gait_state=0x3002,
+                            _display_pose=SimpleNamespace())
+    motion = device.S10MotionPlugin(native, nodes)
+    servo = device.S10LocoServoPlugin(native, motion=motion)
+    motion.attach_servo(servo)
+    nav = device.S10NavigationPlugin(native)
+    nav.attach_servo(servo)
+    servo.attach_navigation(nav)
+    card = device.S10RelativeMovePlugin(motion, servo, {'allow_live': True})
+    events, done = [], threading.Event()
+    def finished(*args):
+        events.append(args)
+        done.set()
+    monkeypatch.setattr(device, '_notify_acp_async', finished)
+    motion.start()
+    refresh(nodes)
+    yield SimpleNamespace(native=native, nodes=nodes, motion=motion, servo=servo,
+                          nav=nav, card=card, events=events, done=done)
+    native.fail_zero = False
+    motion.stop()
+
+
+def test_registration_and_default_locked(device, rm):
+    cfg = yaml.safe_load((DRIVER/'config.yaml').read_text())
+    bundle = DriverBundle(device.build_plugins(cfg))
+    desc = next(d for d in bundle.get_all_tools() if d['name'] == rm.NAME)
+    assert desc['inputSchema']['x-resource'] == 'base'
+    assert desc['inputSchema']['x-hooks']['on_interrupt_motion']['action'] == 'stop_move'
+    assert bundle.dispatch(rm.NAME, {'action': 'rotate', 'angle_deg': 90, 'confirm': True})['code'] == 'LIVE_DISABLED'
+    assert bundle.dispatch(rm.NAME, {'action': 'enable_lio', 'confirm': True})['code'] == 'LIO_ENABLE_NOT_CONFIGURED'
+    assert rm.NAME in {item['name'] for item in yaml.safe_load((DRIVER/'driver.yaml').read_text())['cards']}
+    assert 'relative_move.py' in (DRIVER/'Dockerfile').read_text()
+
+
+def test_explicit_confirmation_and_standing_required(rig):
+    for bad in (None, 1, 'true', False):
+        result = rig.card.dispatch('move', {'x_m': 1, 'confirm': bad})
+        assert result['code'] == 'INVALID_ARGUMENT'
+    rig.nodes.motion_state = 4
+    assert rig.card.dispatch('rotate', {'angle_deg': 90, 'confirm': True})['error'] == 'NOT_STANDING'
+    rig.nodes.motion_state = 17
+    rig.native.basic['HES'] = 1
+    assert rig.card.dispatch('move', {'x_m': 1, 'confirm': True})['error'] == 'INVALID_HES'
+    assert not rig.native.writes
+
+
+def test_ownership_and_cancel(rig, device):
+    args = {'x_m': 1, 'confirm': True}
+    rig.servo._running = True
+    assert rig.card.dispatch('move', args)['code'] == 'BASE_BUSY'
+    rig.servo._running = False
+    rig.nav._active_goal = 'other'
+    assert rig.card.dispatch('move', args)['code'] == 'BASE_BUSY'
+    rig.nav._active_goal = None
+    accepted = rig.card.dispatch('move', args)
+    assert rig.card.dispatch('move', args)['code'] == 'BASE_BUSY'
+    assert rig.motion.dispatch('move', {})['code'] == 'BASE_BUSY'
+    assert rig.nav.dispatch('goal', dict(x=1, y=0, yaw_degrees=0, confirm=True))['code'] == 'BASE_BUSY'
+    charge = device.S10ChargePlugin(rig.native, rig.servo)
+    assert charge.dispatch('start_charging', {'confirm': True})['code'] == 'BASE_BUSY'
+    time.sleep(.02)
+    refresh(rig.nodes)
+    assert rig.native.written.wait(1) and rig.native.writes[-1]['X'] > 0
+    assert rig.card.dispatch('status', {})['state'] == 'running'
+    rig.card.dispatch('stop_move', {})
+    rig.card.stop()
+    assert not any(rig.native.writes[-1].values())
+    assert len(rig.events) == 1
+    aid, state, result, tool = rig.events[0]
+    assert (aid, state, tool) == (accepted['action_id'], 'cancelled', 'loco_relative_move')
+    assert not rig.motion.is_moving()
+
+
+def test_feedback_loss_stops_even_when_lio_unavailable(rig, device):
+    lio = rig.nodes._display_pose = device.DisplayOdometry()
+    assert rig.card.dispatch('move', {'x_m': 1, 'confirm': True})['error'] == 'NO_CONTINUOUS_LIO'
+    rig.card.dispatch('rotate', {'angle_deg': -90, 'confirm': True})
+    time.sleep(.02)
+    rig.nodes._display_pose = SimpleNamespace()
+    refresh(rig.nodes)
+    rig.nodes._display_pose = lio
+    assert rig.native.written.wait(1) and rig.native.writes[-1]['Yaw'] < 0
+    assert rig.done.wait(1)
+    assert rig.events[0][1] == 'error'
+    assert not any(rig.native.writes[-1].values())
+
+
+def test_closed_loop_worker_reports_once_after_settling(rig):
+    receipt = rig.card.dispatch('move', {'x_m': .1, 'confirm': True})
+    deadline = time.monotonic() + 2
+    while not rig.done.wait(.025) and time.monotonic() < deadline:
+        refresh(rig.nodes, x=.07 if rig.native.written.is_set() else 0.)
+    assert len(rig.events) == 1
+    aid, status, result, name = rig.events[0]
+    assert name == 'loco_relative_move' and aid == receipt['action_id']
+    assert status == 'completed' and result['error_m'] == pytest.approx(.03)
+    assert result == {k: v for k, v in rig.card.dispatch('status', {}).items()
+                      if k not in ('allow_live', 'stop_pending')}
+    assert not any(rig.native.writes[-1].values())
+
+
+def test_loco_stop_cancels_relative_but_not_the_reverse(rig, device):
+    rig.card.dispatch('rotate', {'angle_deg': 90, 'confirm': True})
+    rig.motion.dispatch('stop', {})
+    assert rig.events[0][1] == 'cancelled'
+    rig.motion._acp_callback = lambda *_: None
+    with rig.motion._condition:
+        other = {'action_id': 'other', 'kind': 'velocity', 'deadline': time.monotonic()+2,
+                 'next_send': time.monotonic()+1}
+        rig.motion._active = other
+        rig.card.dispatch('stop_move', {})
+        assert rig.motion._active is other
+        rig.motion._active = None
+
+
+def test_check_lio_readonly_without_motion_authorization(rig, device):
+    rig.card.allow_live = False
+    reader = rig.nodes._display_pose = device.DisplayOdometry()
+    rig.nodes.robot = SimpleNamespace(get_service_names_and_types=lambda: [
+        ('/LIO_ENABLE', ['drdds/srv/StdSrvInt32'])])
+    key = '/LIO_ODOM'
+    reader._publishers[key] = b'publisher'
+    status = rig.card.dispatch('check_lio', {})
+    assert status['enable_service_visible'] and not status['lio_ready']
+    assert status['streams'][key]['reason'] == 'no_frames'
+    assert status['streams']['/LIO_ODOM_HIGH_FREQUENCY']['reason'] == 'no_single_publisher'
+    reader.receive(key, SimpleNamespace(header=SimpleNamespace(frame_id='wrong'), child_frame_id=''))
+    status = rig.card.dispatch('check_lio', {})
+    assert not status['lio_ready'] and not rig.native.writes
+    assert status['streams'][key]['last_rx_ms_ago'] is not None
+    assert status['streams'][key]['reason'] == 'unexpected_odometry_frame'
+
+
+@pytest.fixture
+def commissioning(rig, device, monkeypatch):
+    # Synthetic sentinel, NOT a vendor command. No ROS network is involved.
+    command = -1234567
+    requests, future = [], Future()
+    service = SimpleNamespace(Request=SimpleNamespace)
+    monkeypatch.setitem(sys.modules, 'drdds.srv', SimpleNamespace(StdSrvInt32=service))
+    client = SimpleNamespace(service_is_ready=lambda: True,
+                             call_async=lambda req: requests.append(req.command) or future)
+    def create_client(typ, name):
+        assert typ is service and name == '/LIO_ENABLE'
+        return client
+    rig.nodes.robot = SimpleNamespace(create_client=create_client)
+    reader = rig.nodes._display_pose = device.DisplayOdometry()
+    reader._publishers.update({'/LIO_ODOM': b'A', '/LIO_ODOM_HIGH_FREQUENCY': b'B'})
+    card = device.S10RelativeMovePlugin(rig.motion, rig.servo, {'lio_enable_command': command})
+    return SimpleNamespace(card=card, client=client, command=command, requests=requests, future=future,
+                           reader=reader, enable=lambda: card.dispatch('enable_lio', {'confirm': True}))
+
+
+def test_manual_lio_enable_separates_reply_from_ready(commissioning, rig):
+    c = commissioning
+    assert not c.card.allow_live
+    assert c.enable()['state'] == 'request_sent'
+    assert c.enable()['code'] == 'LIO_ALREADY_REQUESTED'
+    assert c.card.dispatch('check_lio', {})['request']['state'] == 'pending'
+    c.card.lio_enable.sent_at -= 6
+    assert c.card.dispatch('check_lio', {})['request']['state'] == 'unconfirmed'
+    c.future.set_result(SimpleNamespace(result=42))
+    diag = c.card.dispatch('check_lio', {})
+    assert diag['request'] == {'state': 'replied', 'vendor_result': 42}
+    assert not diag['lio_ready'] and c.requests == [c.command] and not rig.native.writes
+
+
+def test_enable_only_when_confirmed_idle_and_no_frames(commissioning, rig):
+    c = commissioning
+    for args in ({}, {'confirm': 1}, {'confirm': True, 'command': 0}):
+        assert c.card.dispatch('enable_lio', args)['code'] == 'INVALID_ARGUMENT'
+    rig.servo._running = True
+    assert c.enable()['code'] == 'BASE_BUSY'
+    rig.servo._running = False
+    c.client.service_is_ready = lambda: False
+    assert c.enable()['code'] == 'LIO_SERVICE_NOT_READY'
+    rig.nodes.relative_speed = (1, time.monotonic(), (.1, 0., 0.))
+    assert c.enable()['code'] == 'STATIONARY_FEEDBACK_REQUIRED'
+    c.reader.receive('/LIO_ODOM', SimpleNamespace())
+    assert c.enable()['code'] == 'CHECK_LIO_FIRST'
+    assert not c.requests and not rig.native.writes
+
+
+def test_enable_does_not_repeat_on_unknown_delivery(commissioning):
+    c = commissioning
+    def fail(req):
+        c.requests.append(req.command)
+        raise RuntimeError('unknown delivery')
+    c.client.call_async = fail
+    assert c.enable()['code'] == 'LIO_REQUEST_UNCONFIRMED'
+    assert c.enable()['code'] == 'LIO_ALREADY_REQUESTED'
+    assert c.requests == [c.command]
+
+
+@pytest.mark.parametrize('value', [None, True, '1', 1.2, 2**31, -2**31-1])
+def test_invalid_command_stays_disabled(rm, value):
+    assert rm.LioEnable(value).request(None)['code'] == 'LIO_ENABLE_NOT_CONFIGURED'
+
+
+def test_actual_lio_cache_excludes_stale_and_single_samples(device):
+    reader = device.DisplayOdometry()
+    key = '/LIO_ODOM'
+    now = time.monotonic()
+    item = SimpleNamespace(frame='map', stamp_ns=10000000000, arrival=now)
+    reader._publishers[key] = b'publisher'
+    reader._motion_clock = (10000, now)
+    reader._last_rx[key] = now
+    reader._latest[key] = (item, None)
+    assert not reader.control_diagnostics()['lio_ready']
+    with pytest.raises(ValueError, match='NO_CONTINUOUS_LIO'):
+        reader.control_sample()
+    first = SimpleNamespace(stamp_ns=9950000000)
+    reader._latest[key] = (item, first)
+    assert reader.control_sample() == (key, item, first)
+    assert reader.control_diagnostics()['source'] == key
+    item.arrival -= .5
+    assert reader.control_diagnostics()['streams'][key]['reason'] == 'stale_control_pose'
+    with pytest.raises(ValueError, match='NO_CONTINUOUS_LIO'):
+        reader.control_sample()
+
+
+def test_expired_velocity_cannot_reconnect_or_write(device, monkeypatch):
+    native = device.BasicServerClient({})
+    monkeypatch.setattr(native, '_connect', lambda: pytest.fail('must not reconnect'))
+    with pytest.raises(TimeoutError):
+        native.send(0x00100001, 0x00110002, {}, valid_until=time.monotonic()+1)
+    native._socket = SimpleNamespace(sendall=lambda *_: pytest.fail('must not send'))
+    with pytest.raises(TimeoutError):
+        native.send(0x00100001, 0x00110002, {}, valid_until=time.monotonic()-1)
+
+
+def test_failed_stop_blocks_reuse_until_explicit_retry(rig):
+    rig.card.dispatch('move', {'x_m': 1, 'confirm': True})
+    rig.native.fail_zero = True
+    assert rig.card.dispatch('stop_move', {})['code'] == 'STOP_UNCONFIRMED'
+    assert rig.card.dispatch('status', {})['stop_pending']
+    assert rig.card.dispatch('move', {'x_m': 1, 'confirm': True})['code'] == 'BASE_BUSY'
+    rig.native.fail_zero = False
+    rig.card.dispatch('stop_move', {})
+    assert not rig.motion.is_moving()
+    assert len(rig.events) == 1 and rig.events[0][1] == 'error'
