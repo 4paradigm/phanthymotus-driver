@@ -19,6 +19,11 @@ coffee:
   ops_password: ""
   upload_dir: ""
 
+ext_speaker:
+  # Off until it has been tried on a real machine. To switch it on for one deployment, set
+  # ARMCAFE_EXT_SPEAKER_ENABLED=1 in the environment of the container.
+  enabled: false
+
 ros:
   # Use the local Agent Core domain without a second ROS2 context.
   robot_domain_id: 42
