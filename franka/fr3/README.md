@@ -36,9 +36,9 @@ reports `waiting_for_camera` only when no RGB source is fresh.
 `capture_photo` returns the saved JPEG path after a new frame arrives.
 `record_video` accepts an integer `duration_s` from 1 to the configured limit
 (30 seconds by default), with a default recording of 5 seconds. It returns an
-`action_id` and the planned MP4 path on admission. Wait for its ACP terminal
-status or check `info.last_recording` before using the file. Only one video
-can record at a time. While completion delivery is pending,
+`action_id` and a planned `file_path` on admission, as on RM75. Only use the
+file once ACP or `info.last_recording` reports `completed` for that action ID.
+Only one video can record at a time. While completion delivery is pending,
 `info.active_recording.state` is `stopping` even if `last_recording` already
 contains the result. Wait for `active_recording` to clear before recording
 again. A photo can be taken from the same source during recording.
@@ -52,11 +52,16 @@ Recording stops with an error if the input stalls for 0.5 seconds, equivalent
 to three frame periods at the slowest supported RGB rate of 6 Hz. This limit
 also applies when the video encoder samples fewer frames per second.
 
+At startup the FR3 driver adds the local Core alias `phanthy-motus` and
+loopback addresses to its proxy bypass list. For a custom Core hostname
+that requires a direct connection, include it in the driver's `no_proxy`.
+
 The service puts completed files in the persistent
 `/opt/phanthy-motus/data/vision_capture/franka/fr3` directory. Core sees the
 archive root `/opt/phanthy-motus/data/vision_capture` at
-`/work/resource/vision_capture`. Set `PHANTHY_CHANNEL_OUTPUT_DIR` to that
-absolute archive path in Core if it differs. For example, an override of
+`/work/resource/vision_capture`. If Core mounts the archive elsewhere, set
+`PHANTHY_CHANNEL_OUTPUT_DIR` in the **FR3 driver container** to the absolute
+path visible inside Core. For example, an override of
 `/mnt/archive` maps a photo to `/mnt/archive/franka/fr3/photos/<name>.jpg`.
 Both media types keep their local `file_path`. A directory outside the
 archive root has no known channel mapping, so the driver omits

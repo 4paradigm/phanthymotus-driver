@@ -7,11 +7,13 @@ import importlib.util
 import math
 import os
 from pathlib import Path
+import runpy
 import sys
 import threading
 import time
 import types
 import unittest
+import urllib.request
 from unittest import mock
 import xml.etree.ElementTree as ET
 
@@ -33,6 +35,23 @@ hardware = load_module("franka_test_hardware", "hardware.py")
 discovery = load_module("franka_test_discovery", "discovery.py")
 with mock.patch.dict(sys.modules, {"hardware": hardware, "discovery": discovery}):
     device = load_module("franka_test_device", "device.py")
+
+
+def test_local_core_bypasses_proxy_at_driver_startup():
+    for rules in ({}, {"NO_PROXY": "office.test"}, {"no_proxy": "office.test"},
+                  {"no_proxy": "*"}):
+        with mock.patch.dict(os.environ, {"https_proxy": "http://proxy.test", **rules}, clear=True), \
+             mock.patch.dict(sys.modules, {"device": device}), \
+             mock.patch("common.vendor_runtime.run_driver") as start:
+            runpy.run_path(str(DRIVER / "main.py"), run_name="__main__")
+            start.assert_called_once()
+            proxies = urllib.request.getproxies_environment()
+            assert proxies["https"] == "http://proxy.test"
+            for host in ("phanthy-motus:15678", "localhost", "127.0.0.1", "[::1]"):
+                assert urllib.request.proxy_bypass_environment(host, proxies)
+            assert urllib.request.proxy_bypass_environment("office.test", proxies) == bool(rules)
+            assert urllib.request.proxy_bypass_environment("remote.test", proxies) == (
+                rules.get("no_proxy") == "*")
 
 
 class FakeSession:

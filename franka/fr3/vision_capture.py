@@ -347,11 +347,12 @@ class VisionCapturePlugin:
         return {**admitted, "state": "recording", "media_type": "video",
                 "requested_duration_s": duration, "source": source.public(),
                 "queued_at": queued_at, "file_path": str(destination),
-                "message": "Recording accepted. The requested file is available after completion."}
+                "message": "Recording accepted. Use file_path only after this action_id reports completed."}
 
     def response_sent(self, action_id):
         with self._lock:
-            if self._recording and self._recording.action_id == action_id:
+            # RecordingSlot checks both the admission marker and the action ID.
+            if self._recording is not None:
                 self._recording.slot.response_sent(action_id)
 
     def _record(self, session, source, destination):

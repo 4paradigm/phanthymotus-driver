@@ -340,6 +340,36 @@ def test_cancel_wins_before_publish_and_releases_gate(capture, monkeypatch, tmp_
     assert card.dispatch("info", {})["state"] == "ready"
 
 
+def test_cancel_after_link_removes_published_video(capture, monkeypatch, tmp_path):
+    card, _, notify = capture
+    linked = threading.Event()
+    record = card._record
+
+    def encode(session, source, temporary):
+        temporary.parent.mkdir()
+        temporary.write_bytes(b"encoded")
+        return {"captured_at": "test", "duration_s": session.duration_s, "frames": 1}
+
+    def after_link(session, source, destination):
+        result = record(session, source, destination)
+        linked.set()
+        assert session.cancel_event.wait(5)
+        return result
+
+    monkeypatch.setattr(card, "_encoder_available", lambda: True)
+    monkeypatch.setattr(card, "_encode", encode)
+    monkeypatch.setattr(card, "_record", after_link)
+    take = card.dispatch("record_video", {"duration_s": 1})
+    card.response_sent(take["action_id"])
+    assert linked.wait(2)
+    path = Path(take["file_path"])
+    assert path.read_bytes() == b"encoded"
+    assert card.dispatch("cancel", {})["state"] == "idle"
+    status, payload = wait_terminal(card, notify, take, acknowledged=True)
+    assert status == "cancelled" and payload["code"] == "RECORD_CANCELLED"
+    assert "file_path" not in payload and not list((tmp_path / "videos").iterdir())
+
+
 def test_recording_reserves_its_source_and_rebind_blocks_publish(capture, monkeypatch, tmp_path):
     card, camera, notify = capture
     entered = threading.Event()
@@ -458,6 +488,7 @@ def test_real_h264_output(capture, jpeg, monkeypatch, fps, duration):
     assert not path.exists()
     status, payload = wait_terminal(card, notify, result)
     assert status == "completed", payload
+    assert payload["file_path"] == str(path)
     assert path.stat().st_size > 0
     assert "channel_reply_path" not in payload
     assert payload["recorded_duration_s"] == duration
