@@ -12,7 +12,7 @@ from unittest.mock import Mock, call, patch
 
 import face
 from face import BUILTIN, FacePlugin, NOT_SHOWABLE, SHOWABLE, inspect_mp4
-from native_backend import NativeBackend
+from native_backend import NEVER_REPORTS, NativeBackend
 
 SERVICE = 'rosanext.expression.grpc.Expresser'
 # What a user pastes into the settings; nothing of it may come back out of the card.
@@ -27,9 +27,9 @@ CLEAR = {'estop': None, 'fault': None, 'available': False, 'any_source_available
                      'chassis': {'available': True, 'estop': False, 'fault': False},
                      'joint:joint-torso-lift': {'available': True, 'estop': False, 'fault': False},
                      'left_arm': {'available': False, 'estop': None, 'fault': None,
-                                  'reason': 'no_verified_arm_safety_source'},
+                                  'reason': NEVER_REPORTS},
                      'right_arm': {'available': False, 'estop': None, 'fault': None,
-                                   'reason': 'no_verified_arm_safety_source'}}}
+                                   'reason': NEVER_REPORTS}}}
 
 
 def source(**flags):
@@ -257,6 +257,10 @@ class FaceCardTests(FaceCase):
                 self.assertEqual(('completed', False, 'face_not_shown:face_safety_status_unknown'),
                                  (result['state'], result['shown'], result['warning']))
                 self.assertEqual([], [method for method, _ in card.worker.calls if method == 'face.express'])
+
+    def test_the_arms_are_known_by_what_the_backend_itself_says_of_them(self):
+        # One definition for both: were the backend to change its wording, the card would follow it.
+        self.assertIs(NEVER_REPORTS, face.NEVER_REPORTS)
 
     def test_a_source_that_can_be_read_but_does_not_say_whether_there_is_an_estop_leaves_it_unknown(self):
         unknown = source()

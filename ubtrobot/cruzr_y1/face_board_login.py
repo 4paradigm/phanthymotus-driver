@@ -202,6 +202,9 @@ def _ssh(command, key, identity, stdin=b''):
     try:
         done = subprocess.run(['ssh', '-T', '-i', key, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
                                '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + identity,
+                               # The board is known by the driver's own record alone, not by whatever the
+                               # host may hold for it.
+                               '-o', 'GlobalKnownHostsFile=/dev/null',
                                '-o', 'UpdateHostKeys=no', '-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR',
                                ACCOUNT + '@' + BOARD, command],
                               input=stdin, capture_output=True, timeout=STEP_TIMEOUT_S)

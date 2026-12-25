@@ -181,7 +181,7 @@ class HowTheDriverAsksTheBoard(BoardCase):
         command = run.call_args.args[0]
         self.assertEqual(('ssh', '3rbadm@192.168.1.112'), (command[0], command[-2]))
         for option in ('-i', self.key, 'IdentitiesOnly=yes', 'BatchMode=yes', 'StrictHostKeyChecking=yes',
-                       'UserKnownHostsFile=' + self.known):
+                       'UserKnownHostsFile=' + self.known, 'GlobalKnownHostsFile=/dev/null'):
             self.assertIn(option, command)
         # Nothing is asked of a terminal, and nothing is printed by the login itself.
         self.assertEqual((), tuple(word for word in command if word in ('-t', '-tt', '-v')))

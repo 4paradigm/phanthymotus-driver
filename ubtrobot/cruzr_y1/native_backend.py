@@ -15,6 +15,10 @@ from telemetry import source_timing
 
 CHASSIS = 'rosa.hardware.grpc.Chassis'
 CAMERA = 'rosa.hardware.grpc.CameraService'
+# What estop.latest says of a safety source for which this robot has nothing
+# to read, now or ever: the arms. The face card goes by this constant as well,
+# so that the two cannot disagree.
+NEVER_REPORTS = 'no_verified_arm_safety_source'
 
 
 class NativeBackend:
@@ -258,7 +262,7 @@ class NativeBackend:
         # not establish arm emergency-stop status; never infer safety from them.
         for side in ('left_arm','right_arm'):
             sources[side] = {'available':False,'estop':None,'fault':None,
-                             'reason':'no_verified_arm_safety_source'}
+                             'reason':NEVER_REPORTS}
         complete = all(s['available'] for s in sources.values())
         active = any(s['estop'] is True for s in sources.values())
         faults = [s['fault'] for s in sources.values()]
