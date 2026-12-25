@@ -88,6 +88,10 @@ class SnapshotBackend:
                     self.laser_mount.update(message_dict(tf), topic, self.clock())
 
     def receive(self, source, message):
+        # Timestamp /odom once on entry to the robot-domain reader. A later
+        # RPC, polling cycle or subscription callback must not renew this age.
+        if source == 'odom':
+            received, receipt_ns = self.clock(), time.time_ns()
         if source == 'map':
             width, height = message.info.width, message.info.height
             if width*height > 4_000_000 or width*height != len(message.data):
@@ -103,8 +107,12 @@ class SnapshotBackend:
                 return  # Repeated/regressed captures never renew sample freshness.
             if stamp is not None:
                 self.source_stamps[source] = stamp
-            data['timing'] = source_timing(data)
-            received = self.clock()
+            if source == 'odom':
+                data['timing'] = source_timing(data, receipt_ns)
+                data['timing']['receipt_monotonic_s'] = received
+            else:
+                data['timing'] = source_timing(data)
+                received = self.clock()
             if source == 'scan':
                 # Bind geometry to this capture. Later TF updates cannot relabel
                 # a cached scan or turn it into another observation.
@@ -192,11 +200,14 @@ def main():
         rclpy.init()
         node = rclpy.create_node('cruzr_y1_external_reader')
         subscriptions = []
-        for source, message_type, topic in (('odom', Odometry, '/odom'), ('imu', Imu, '/imu'),
+        from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+        subscriptions.append(node.create_subscription(Odometry, '/odom',
+            lambda msg: snapshots.receive('odom', msg),
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)))
+        for source, message_type, topic in (('imu', Imu, '/imu'),
                                             ('scan', LaserScan, '/scan'), ('pose', PoseStamped, '/slam/pose')):
             subscriptions.append(node.create_subscription(message_type, topic,
                 lambda msg, source=source: snapshots.receive(source, msg), qos_profile_sensor_data))
-        from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
         subscriptions.append(node.create_subscription(OccupancyGrid, '/map',
             lambda msg: snapshots.receive('map', msg), QoSProfile(depth=1,
                 reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.TRANSIENT_LOCAL)))

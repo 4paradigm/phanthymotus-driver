@@ -8,7 +8,7 @@ import time
 import xml.etree.ElementTree as ET
 from uuid import uuid4
 
-from common.odom import build_interface, build_sample
+from common.odom import build_interface, build_sample, is_fresh, resolve_stamp_ms
 from telemetry import source_timing, display_fields
 from joint_contract import model_path, lift_identity
 from common.vendor_runtime import action_schema, tool
@@ -111,9 +111,19 @@ class LocoStatePlugin(_JsonSensorPlugin):
             return value if isinstance(value, (int, float)) and math.isfinite(value) else None
         values = [finite(linear.get("x")), finite(linear.get("y")), None,
                   None, None, finite(angular.get("z"))]
+        # A cached ROS sample must carry its original reader receipt. Older
+        # synchronous (non-caching) adapters may only have read-completion time.
+        if raw.get('source') == 'ros-adapter' and not isinstance(raw.get('timing'), dict):
+            raise ValueError('odom_reader_receipt_missing')
         timing = source_timing(raw)
-        sample = build_sample(stamp_ms=timing['stamp_ns'] // 1_000_000, twist=values,
-                              pose=raw.get("pose"), vendor={**raw, 'timing': timing})
+        receipt_ns, source_ns = timing.get('receipt_stamp_ns'), timing.get('source_stamp_ns')
+        if type(receipt_ns) is not int or receipt_ns <= 0:
+            raise ValueError('odom_reader_receipt_invalid')
+        stamp_ms, provenance = resolve_stamp_ms(
+            vendor_ms=source_ns // 1_000_000 if type(source_ns) is int else None,
+            received_ms=receipt_ns // 1_000_000)
+        sample = build_sample(stamp_ms=stamp_ms, twist=values, pose=raw.get("pose"),
+                              vendor={**raw, 'timing': timing, **provenance})
         # A separately received map pose may be absent/stale. Never relabel wheel
         # odometry as localization or inject map-frame position into body twist.
         localization = raw.get("localization") or {}
@@ -146,12 +156,26 @@ class LocoStatePlugin(_JsonSensorPlugin):
                          "yaw_rate_rad_s": values[5]}
         self._display.update(chassis_available=bool(self._chassis_status),chassis_error=self._chassis_error,
                              **{'chassis_'+k:v for k,v in self._chassis_status.items()})
+        # chassis.status may have blocked. Don't let a delayed snapshot become
+        # a fresh observation even for consumers that use their callback time.
+        self._check_odom_age(sample)
         return sample
+
+    @staticmethod
+    def _check_odom_age(sample):
+        timing = sample['vendor']['timing']
+        first = timing.get('receipt_monotonic_s')
+        now_ms = time.time_ns() // 1_000_000
+        if (not is_fresh(sample, now_ms, 500)
+                or not 0 <= now_ms - timing['receipt_stamp_ns'] // 1_000_000 <= 500
+                or (first is not None and not 0 <= time.monotonic() - first <= .5)):
+            raise ValueError('odom_stale_or_future')
 
     def _make_message(self, payload):
         message = super()._make_message(payload)
         if self._display_publisher is not None:
             self._display_publisher.publish(super()._make_message(display_fields(self._display)))
+        self._check_odom_age(payload)
         return message
 
     def _state(self):
@@ -160,8 +184,8 @@ class LocoStatePlugin(_JsonSensorPlugin):
         out["display"] = getattr(self, "_display", {})
         out["odom_interface"] = build_interface(
             provides=["vx", "vy", "wz"], rate_hz=self._hz,
-            pose_drift="unbounded", timing={"stamp_source": "robot" if
-                ((self._last.get('vendor') or {}).get('timing') or {}).get('source_stamp_ns') else "received"})
+            pose_drift="unbounded", timing={
+                "stamp_source": (self._last.get('vendor') or {}).get('stamp_source', 'received')})
         out['source_timing'] = ((self._last.get('vendor') or {}).get('timing') or {})
         out["odom_interface"]["topic"] = self._topic
         return out

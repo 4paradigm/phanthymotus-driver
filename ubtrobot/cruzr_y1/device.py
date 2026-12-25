@@ -793,7 +793,7 @@ class LidarSensorPlugin:
 
     def _topics(self):
         return [{"topic": self._points_topic, "format": "sensor/pointcloud",
-                 "desc": "Navi 点云 · base_link，X 向前，Y 向左，单位米"},
+                 "desc": "Navi 点云 · base_link，X 向前，Y 向左，单位米。使用原厂底盘 TF 或原生 base_link 扫描。"},
                 {"topic": self._json_topic, "format": "data/json", "desc": "原始测距与角度，米/弧度"}]
 
     def _ensure_ros(self):
@@ -969,10 +969,16 @@ class LidarSensorPlugin:
         state = "error" if self._last_error else "idle"
         if self._running and not self._last_error:
             state = "loading" if age is None else "stale" if age > 3 else "running"
+        # Core reads this once at startup. The factory chassis ROS interface
+        # supplies TF or native base_link scans. Only checked clouds reach this
+        # port, so its transform is always identity. The actual per-scan source
+        # and laser offset are in latest.mount_to_base, never reapplied by Navi.
         result = {"state": state, "age_s": age,
                   "topic_out": self._topics(),
                   "scan_interface": {"schema": "motus.scan/1", "frame_id": "base_link",
-                                     "points_topic": self._points_topic},
+                                     "points_topic": self._points_topic, "rate_hz": self._hz,
+                                     "mount_to_base": {"x": 0., "y": 0., "yaw": 0.,
+                                                       "source": "chassis_sdk"}},
                   "native_topic": {"topic": self._topic, "type": "sensor_msgs/msg/LaserScan"},
                   "scans_published": self._scans, "clouds_published": self._clouds,
                   "latest": self._last}

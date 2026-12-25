@@ -20,7 +20,7 @@ class Message:
 
 
 class FrontendContracts(unittest.TestCase):
-    def laser_card(self):
+    def laser_card(self, **config):
         messages = patch.dict(sys.modules, {
             'std_msgs.msg': Obj(Header=lambda: Obj(stamp=Obj(sec=0, nanosec=0)),
                                 String=Message, UInt8MultiArray=Message),
@@ -28,7 +28,7 @@ class FrontendContracts(unittest.TestCase):
         })
         messages.start()
         self.addCleanup(messages.stop)
-        card = LidarSensorPlugin({}, 'test', MappingWorker({}), None)
+        card = LidarSensorPlugin(config, 'test', MappingWorker({}), None)
         card._publisher, card._json_publisher, card._points_publisher = Mock(), Mock(), Mock()
         # Approximate factory base_link <- laser transform observed on Y1.
         mount = {'parent': 'base_link', 'child': 'laser', 'source': '/tf_static',
@@ -48,7 +48,9 @@ class FrontendContracts(unittest.TestCase):
         self.assertEqual('motus.scan/1', interface['schema'])
         self.assertEqual('base_link', interface['frame_id'])
         self.assertEqual(outputs[0]['topic'], interface['points_topic'])
-        self.assertNotIn('mount_to_base', interface)
+        self.assertEqual(10., interface['rate_hz'])
+        self.assertEqual({'x': 0., 'y': 0., 'yaw': 0., 'source': 'chassis_sdk'},
+                         interface['mount_to_base'])
         self.assertNotIn('self_filter_box', interface)
         card._publish(scan)
         native = card._publisher.publish.call_args.args[0]
@@ -71,9 +73,42 @@ class FrontendContracts(unittest.TestCase):
         self.assertAlmostEqual(-.00453515, front[1], places=6)
         for point in (right, front):
             self.assertEqual((0., 0.), point[2:])
-        self.assertEqual('base_link', card.dispatch('info', {})['latest']['points_frame_id'])
+        info = card.dispatch('info', {})
+        self.assertEqual(interface, info['scan_interface'])
+        self.assertEqual('base_link', info['latest']['points_frame_id'])
+        self.assertEqual(scan['mount_to_base'], info['latest']['mount_to_base'])
         self.assertEqual(outputs, card._state()['topic_out'])
         self.assertEqual(1, card._publisher.publish.call_count)
+
+    def test_laser_startup_contract_does_not_substitute_for_factory_data(self):
+        card, scan = self.laser_card(hz=8.)
+        with patch.object(card, '_ensure_ros'), patch('device.threading.Thread'):
+            card.start()
+        self.addCleanup(card.stop)
+        info = card.dispatch('info', {})
+        interface = info['scan_interface']
+        self.assertEqual(8., interface['rate_hz'])
+        self.assertEqual('loading', info['state'])
+        self.assertFalse(info['latest'])
+        self.assertEqual(0, info['clouds_published'])
+        del scan['mount_to_base']
+        card._publish(scan)
+        info = card.dispatch('info', {})
+        self.assertEqual('lidar_tf_unavailable', info['message'])
+        self.assertIsNone(info['latest']['mount_to_base'])
+        self.assertIsNone(info['latest']['points_frame_id'])
+        card._points_publisher.publish.assert_not_called()
+
+        native = {'parent': 'base_link', 'child': 'base_link', 'source': 'identity',
+                  'x': 0., 'y': 0., 'z': 0., 'yaw': 0.}
+        card._publish(dict(scan, frame_id='base_link', header={'frame_id': 'base_link'},
+                           mount_to_base=native))
+        info = card.dispatch('info', {})
+        self.assertEqual(interface, info['scan_interface'])
+        self.assertEqual(native, info['latest']['mount_to_base'])
+        self.assertEqual(1, info['clouds_published'])
+        wire = bytes(card._points_publisher.publish.call_args.args[0].data)
+        self.assertEqual((1., 0., 0., 0.), struct.unpack_from('<ffff', wire, 8))
 
     def test_laser_invalid_mount_preserves_raw_and_recovers_without_reusing_old_mount(self):
         card, scan = self.laser_card()
@@ -95,6 +130,9 @@ class FrontendContracts(unittest.TestCase):
         self.assertEqual(1 + len(invalid), card._json_publisher.publish.call_count)
         changed = dict(mount, x=.25, y=0., yaw=0., source='/tf')
         card._publish(dict(scan, mount_to_base=changed))
+        info = card.dispatch('info', {})
+        self.assertEqual(changed, info['latest']['mount_to_base'])
+        self.assertEqual(0., info['scan_interface']['mount_to_base']['x'])
         self.assertEqual(2, card._points_publisher.publish.call_count)
         wire = bytes(card._points_publisher.publish.call_args.args[0].data)
         self.assertEqual((1.25, 0., 0., 0.), struct.unpack_from('<ffff', wire, 8))
@@ -152,6 +190,25 @@ class FrontendContracts(unittest.TestCase):
         self.assertEqual([c['name'] for c in manifest['cards']], [c.get_tool()['name'] for c in cards])
         imu = next(c for c in cards if isinstance(c, ImuSensorPlugin))
         self.assertEqual(30, imu._hz)
+
+    def test_loco_servo_uses_deployed_base_drive_limits_and_hardware_watchdog(self):
+        import yaml
+        config = yaml.safe_load((Path(__file__).resolve().parents[1] / 'config.yaml').read_text())
+        drive = config['plugins']['base_drive']
+        self.assertEqual(100, drive['watchdog_ms'])
+        for watchdog in (100, 150):
+            # A different valid value catches falling back to the built-in default.
+            drive['watchdog_ms'] = watchdog
+            cards = build_plugins(config, 'test', None)
+            servo = next(card for card in cards if card.get_tool()['name'] == 'loco_servo')
+            result = servo.dispatch('config', {'speed_preset': 'custom', 'max_linear_speed_mps': .8,
+                                               'max_vy': .8})
+            self.assertEqual('idle', result['state'])
+            info = servo.dispatch('info', {})
+            self.assertEqual(watchdog, info['hardware_watchdog_ms'])
+            self.assertEqual(300, info['control_interface']['rate']['watchdog_ms'])
+            self.assertEqual([drive['max_linear_speed_mps']]*2,
+                             info['control_interface']['limits']['upper'][:2])
 
     def test_laser_acquisition_recovers_after_reader_startup_race(self):
         import threading

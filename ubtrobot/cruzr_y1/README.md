@@ -91,6 +91,8 @@
 - `drive_calls` 统计发往 worker 的速度请求，包含刷新。`accepted` 只计成功回执，`applied` 只计成功的新运动帧。`rejected / expired / refused / rpc_errors` 分别跟踪输入拒绝、时效问题、后端拒绝和调用异常。时效拒绝也可能计入输入拒绝。`stop_calls` 是停车请求次数。
 - `last_command` 包含序号、观测及指令时间、接收时间、处理时间、排队耗时和限幅前后速度。`step_clamped` 表示共享限步生效，`vector_scaled` 表示合速约束生效。`last_drive` 显示最近一次请求、是否刷新、回执和往返时间。两者按 `seq` 关联。`stop_reason` 记录最近一次归零原因。若 10 Hz 时观测已过 420 ms，只剩 80 ms，下一帧到来前仍应停车。此时先排查上游延迟和时钟偏差。
 - `measured` 是最近一条有效的 `motus.odom/1` 机身速度，未知轴为 null。缺少有效反馈或样本超过 500 ms 时整项为 null。按时间戳对齐时检查 `clock_verified`。空跑拟输出、厂商接受和实车运动是三项独立证据。
+- `loco_state` 按共享的 `resolve_stamp_ms` 选择时间。原厂时钟可用且与外挂板相差不超过 2 秒时，`stamp_source=robot`。缺少有效时间或偏差过大时，`stamp_source=received`，使用外挂板首次收到该帧的时间。`vendor.timing` 保留原始采集时间和接收时间，`vendor.stamp_reason` 说明回退原因。接收时间无法反映上游传输延迟。
+- 500 ms 有效期同时受选用的时间戳和本机首收时间约束。读缓存、查询底盘状态或再次收到同一帧都不能延长有效期。原生 ROS 读取器依据递增的有效源时间戳去重，用本机单调时钟限制缓存年龄。该处理只影响里程计，速度指令和看门狗沿用原有时限。
 
 新卡与原卡、定距移动和原厂导航共用 Y1 的 MotionGate。实控需确认原厂导航空闲、底盘静止且处于正常自主模式。worker 用会话和递增序号拒绝迟到的写入。主进程和 worker 需要使用同一版镜像。此机制仅约束本驱动链路，其他控制终端仍需现场协调。
 
@@ -197,9 +199,10 @@ model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点�
 
 ### 静态核对
 
-1. 保持底盘不受控。查看 `laser_scan.info`，确认 `clouds_published` 持续增长、`latest.points_frame_id=base_link`，并核对 `latest.mount_to_base` 的来源、米制平移和偏航角（弧度）。`scan_interface` 只声明转换后的首口与帧名。
+1. 保持底盘静止，关闭运动控制。查看 `laser_scan.info`，确认 `clouds_published` 持续增长、`latest.points_frame_id=base_link`，并核对 `latest.mount_to_base` 的原始变换来源、米制平移和偏航角（弧度）。`scan_interface.rate_hz` 为配置的轮询频率。首口已经在车体坐标系，故 `scan_interface.mount_to_base` 声明 `x=y=yaw=0`、`source=chassis_sdk`。原厂雷达的物理安装偏移只在驱动中应用一次。
 2. 用位置已知的静止物体核对前、左、右的点云方向和距离。确认 Navi 的 `inputs.lidar` 指向首口、`lidar_age_ms` 持续更新。旧版 Core 即使未转发 `scan_info`，点云坐标仍已转换，Navi 可能保留未验证安装位置的限制。
 3. 缺失或无效的变换、过期的动态变换、未知帧和全无效量程都会暂停发布点云。`info.message` 说明原因，原始扫描仍可查看，新的有效扫描可恢复输出。没有点云时不能据此推断通道畅通。驱动不扩大车身过滤区，也不声明已验证整周覆盖。
+4. 对比距离前先确认测量起点。点云的 X 是相对 `base_link` 原点的前向距离。减去雷达安装平移 X 可得相对光心的前向分量，斜向测距还要计入横向偏移。Navi 的车头净距另取决于所配置的车身长度和轮廓。估计值不能替代实测外廓。
 
 ## ext_mic / speaker 主机桥
 

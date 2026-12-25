@@ -1,4 +1,5 @@
 """以模拟时钟、真实画布包装层和模拟原厂接口回放 Y1 速度流。"""
+import asyncio
 import json
 import math
 import sys
@@ -9,9 +10,10 @@ from unittest.mock import Mock, patch
 
 from base_servo import BaseServoPlugin
 from canvas_lifecycle import CanvasCard
-from cards import MotionGate
+from cards import LocoStatePlugin, MotionGate
 from common.odom import build_sample
 from common.vendor_runtime import DriverBundle
+from external_ros import SnapshotBackend
 from loco_servo import LocoServoPlugin, OWNER
 from native_backend import NativeBackend
 
@@ -170,6 +172,62 @@ class ServoTests(unittest.TestCase):
         self.call('stop')
         self.assertEqual('cruzr_servo', self.gate.owner)
         self.worker.call.assert_not_called()
+
+    def test_skewed_odom_uses_first_reader_receipt_through_state_and_servo(self):
+        self.activate(dry=True)
+        receipt = 1_798_192_800_000
+        source = 1_777_322_907_311_000_000
+        reader = SnapshotBackend(clock=lambda: 1000. + self.ms / 1000)
+        sample = {'header': {'stamp': {'sec': source//10**9, 'nanosec': source%10**9}},
+                  'twist': {'twist': {'linear': {'x': .05, 'y': -.01}, 'angular': {'z': 0.}}}}
+        with patch('external_ros.time.time_ns', return_value=receipt*10**6):
+            reader.receive('odom', sample)
+        self.ms = 300
+        worker = Mock()
+        worker.call.side_effect = [asyncio.run(reader.dispatch('chassis.odometry', {})), {}]
+        state = LocoStatePlugin({}, 'test', worker, None)
+        with patch('cards.time') as clock, patch('loco_servo.wall_ms', side_effect=lambda: receipt+self.ms):
+            clock.time_ns.return_value = (receipt+self.ms)*10**6
+            clock.monotonic.return_value = 1000.3
+            result = state._read()
+            self.assertEqual(receipt, result['stamp_ms'])
+            self.assertIn('stamp_reason', result['vendor'])
+            msg = SimpleNamespace(data=json.dumps(result))
+            self.card._odom(msg, self.card.stream)
+            measured = self.call('info')['measured']
+            self.assertEqual((.05, -.01, 0.), tuple(measured[k] for k in ('vx', 'vy', 'wz')))
+            self.assertEqual('received', measured['stamp_source'])
+            self.assertEqual(source, measured['source_stamp_ns'])
+            self.assertEqual(receipt*10**6, measured['reader_receipt_ns'])
+            self.assertFalse(measured['clock_verified'])
+            self.ms = 500
+            self.assertIsNotNone(self.call('info')['measured'])
+            self.ms = 501
+            self.card._odom(msg, self.card.stream)
+            self.assertIsNone(self.call('info')['measured'])
+        self.worker.call.assert_not_called()
+
+    def test_reader_order_survives_wall_clock_step_without_extending_deadline(self):
+        self.activate(dry=True)
+        def receive(stamp, first, vx):
+            msg = build_sample(stamp_ms=stamp, twist=[vx, None, None, None, None, None],
+                               vendor={'timing': {'receipt_monotonic_s': first}})
+            self.card._odom(SimpleNamespace(data=json.dumps(msg)), self.card.stream)
+        with patch('loco_servo.wall_ms') as wall:
+            wall.return_value = 1_000_000_000
+            receive(wall.return_value, 1000., .1)
+            self.ms = 100
+            wall.return_value -= 100
+            receive(wall.return_value, 1000.1, .2)
+            wall.return_value += 100
+            receive(wall.return_value, 1000., .1)
+            receive(wall.return_value, 1000.1, .3)
+            receive(wall.return_value, 1000.2, .4)
+            self.assertEqual(.2, self.call('info')['measured']['vx'])
+            self.ms = 601
+            self.assertIsNone(self.call('info')['measured'])
+            receive(wall.return_value, 1000.1005, .5)
+            self.assertIsNone(self.call('info')['measured'])
 
     def replay(self, age):
         self.activate()

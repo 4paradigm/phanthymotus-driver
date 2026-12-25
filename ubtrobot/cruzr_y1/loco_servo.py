@@ -45,6 +45,7 @@ class LocoServoPlugin:
         self.generation = self.stopping = 0
         self.error = self.config_error = None
         self.node = self.thread = self.stream = self.feedback = None
+        self.feedback_deadline = 0.
         self.subscriptions = []
         self.session = None
         self.seq = 0
@@ -77,7 +78,8 @@ class LocoServoPlugin:
                     else '已暂停' if self.paused else '待确认，确认现场安全后执行 resume 申请实控'
                     if waiting else '实控' if armed else '空跑')
             feedback = self.feedback
-            if feedback and not odom.is_fresh(feedback, wall_ms(), 500):
+            if feedback and (monotonic_ms() > self.feedback_deadline
+                             or not odom.is_fresh(feedback, wall_ms(), 500)):
                 feedback = None
             limits = self.raw['limits']['upper']
             last = stream.last if stream else None
@@ -134,10 +136,11 @@ class LocoServoPlugin:
 
     def _odom(self, message, stream):
         sample = _json(message)
+        received, now = wall_ms(), monotonic_ms()
         if (not isinstance(sample, dict) or sample.get('schema') != odom.SCHEMA or
                 sample.get('frame') != odom.BODY_FRAME or
                 not isinstance(sample.get('twist'), list) or len(sample['twist']) != 6 or
-                not finite(sample.get('stamp_ms')) or not odom.is_fresh(sample, wall_ms(), 500)):
+                not finite(sample.get('stamp_ms')) or not odom.is_fresh(sample, received, 500)):
             return
         units = sample.get('units')
         if not isinstance(units, dict) or units.get('linear') != 'm/s' or units.get('angular') != 'rad/s':
@@ -145,14 +148,34 @@ class LocoServoPlugin:
         values = {key: odom.axis(sample, key) for key in ('vx', 'vy', 'wz')}
         if not any(map(finite, values.values())):
             return
-        vendor = sample.get('vendor')
-        timing = vendor.get('timing') if isinstance(vendor, dict) else None
-        mapping = timing.get('clock_mapping') if isinstance(timing, dict) else None
+        vendor = sample.get('vendor') or {}
+        if not isinstance(vendor, dict) or not isinstance(vendor.get('timing', {}), dict):
+            return
+        timing = vendor.get('timing', {})
+        mapping = timing.get('clock_mapping')
+        # Preserve the unused portion of the 500 ms window across clock steps.
+        # The local reader and the subscriber share the Jetson monotonic clock.
+        deadline = now + 500 - (received - sample['stamp_ms'])
+        first = timing.get('receipt_monotonic_s')
+        if first is not None:
+            if not finite(first) or not 0 <= now - first * 1000 <= 500:
+                return
+            deadline = min(deadline, first * 1000 + 500)
         with self.lock:
-            if self.active and stream is self.stream and (
-                    not self.feedback or sample['stamp_ms'] > self.feedback['stamp_ms']):
+            # A backwards wall-clock correction must not block subsequent
+            # reader samples. Legacy publishers only have the wall stamp.
+            previous = self.feedback or {}
+            previous_first = previous.get('reader_monotonic_s')
+            newer = (first > previous_first if first is not None and previous_first is not None
+                     else not previous or sample['stamp_ms'] > previous['stamp_ms'])
+            if self.active and stream is self.stream and newer:
+                self.feedback_deadline = deadline
                 self.feedback = {
-                    'stamp_ms': sample['stamp_ms'], 'received_ms': wall_ms(),
+                    'stamp_ms': sample['stamp_ms'], 'received_ms': received,
+                    'stamp_source': vendor.get('stamp_source', 'unknown'),
+                    'source_stamp_ns': timing.get('source_stamp_ns'),
+                    'reader_receipt_ns': timing.get('receipt_stamp_ns'),
+                    'reader_monotonic_s': first,
                     'clock_verified': isinstance(mapping, dict) and mapping.get('verified') is True,
                     'units': {'linear': 'm/s', 'angular': 'rad/s'},
                     **{k: v if finite(v) else None for k, v in values.items()},
