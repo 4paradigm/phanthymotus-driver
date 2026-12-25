@@ -11,8 +11,8 @@ import threading
 import time
 from pathlib import Path
 
+from common.snapshot_archive import acp_notify
 from common.vendor_runtime import action_schema, tool
-from franka.fr3.core_acp import post_completion
 from discovery import Discovery
 from hardware import JOINT_LOWER, JOINT_UPPER, JOINT_MARGIN, SessionManager, canonical_ip
 
@@ -859,7 +859,8 @@ class JointControlPlugin(FrankaPlugin):
                                 "error": error}
 
     def _post_completion(self, action_id, status, result):
-        if not post_completion(action_id, status, result, self.PREFIX):
+        if not acp_notify(action_id, status, result, self.PREFIX, verify_ack=True,
+                          allow_nan=False, verify_hostname=True):
             raise RuntimeError("Agent Core did not acknowledge this action_id")
 
     def _dispatch(self, action, args):

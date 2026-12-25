@@ -81,14 +81,15 @@ of `ffmpeg`. The compressed package layer grew from 68,817,190 to
 172,935,371 bytes (+99.3 MiB). This compares layers on the same base across
 two builds. Package repository updates can affect the exact delta.
 
-The FR3 driver maintainers own `core_acp.py` for both `joint_control` and
-`vision_capture`. This adapter preserves the arm callback's strict JSON,
-mounted-CA verification and action ID acknowledgement. On main, the shared
-`common.snapshot_archive.acp_notify` supports acknowledgement and a mounted
-CA, but its `require_ca_cert` mode disables hostname checks and its JSON
-encoder allows non-finite numbers. FR3 requires hostname verification for
-named Core services and rejects non-finite numbers before sending. Keep
-both guarantees when consolidating these callbacks.
+Both `joint_control` and `vision_capture` deliver ACP completions through the
+shared `common.snapshot_archive.acp_notify` with `verify_hostname=True` and
+`allow_nan=False`. That mode requires `https://` and `AGENT_CORE_CA_CERT` and
+verifies the certificate hostname for named Core services; literal loopback
+hosts (`localhost` or a numeric loopback address) skip the hostname check,
+verify the certificate when a CA is configured, and keep the legacy unverified
+path when none is. Payloads are strict JSON: non-finite numbers and non-JSON
+values are rejected before sending, and the response must acknowledge the
+action ID.
 
 The default Core endpoint is `https://phanthy-motus:15678`. Both cards verify
 the certificate against the mounted CA and check the hostname even though

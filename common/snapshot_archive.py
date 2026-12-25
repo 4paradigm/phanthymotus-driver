@@ -22,6 +22,7 @@ Completion helpers are also used by qarmbot/armcafe and unixai/panther.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -95,11 +96,15 @@ def build_channel_path(path, output_dir):
 
 # -- photos ---------------------------------------------------------------------
 
-def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_prefix="IMG"):
+def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_prefix="IMG",
+               before_publish=None):
     """Archive one frame from *source* as ``<output_dir>/photos/<name>.jpg``.
 
     Checks run cheapest-first so a rejected request never touches the camera or
     the disk: name, then name collision, then the frame, then the JPEG bytes.
+    *before_publish*, when given, runs after the bytes are on disk and before the
+    exclusive link; it may raise to cancel publication (a driver rechecks a
+    cancelled request or a rebound camera there).
     """
     name, problem = _requested_name(image_name, photo_name)
     if problem:
@@ -123,11 +128,13 @@ def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_pre
     if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
         return error("CAMERA_UNAVAILABLE", "frame is not a complete JPEG")
     try:
-        _publish(path, data)
+        _publish(path, data, before_publish)
     except FileExistsError:
         return error("FILE_EXISTS", f"file already exists: {path.name}")
     except OSError as exc:
         return error("SAVE_FAILED", str(exc))
+    except Exception as exc:
+        return error("CAPTURE_FAILED", str(exc))
     result = ok("captured", media_type="photo", file_path=str(path), filename=path.name,
                 channel_reply_path=build_channel_path(path, output_dir),
                 mime="image/jpeg", size=len(data),
@@ -230,7 +237,7 @@ def publish_file(temporary, destination):
     os.link(str(temporary), str(destination))
 
 
-def _publish(path, data):
+def _publish(path, data, before_publish=None):
     """Write *data* to a unique hidden temp file, fsync, then publish exclusively.
 
     Each writer gets a unique temp file via ``uuid4``, so two captures of the
@@ -246,6 +253,8 @@ def _publish(path, data):
             tmp.write(data)
             tmp.flush()
             os.fsync(tmp.fileno())
+        if before_publish is not None:
+            before_publish()
         publish_file(temporary, path)
         temporary.unlink(missing_ok=True)
     except FileExistsError:
@@ -258,9 +267,20 @@ def _publish(path, data):
 
 # -- ACP terminal event ---------------------------------------------------------
 
+def _is_loopback_host(hostname):
+    if not hostname:
+        return False
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
 def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
                hostname_whitelist=("localhost", "127.0.0.1"),
-               require_ca_cert=False):
+               require_ca_cert=False, allow_nan=True, verify_hostname=False):
     """POST one terminal event to Agent Core's ``/api/acp/complete``.
 
     Never raises: a lost callback is logged and reported as False. TLS checks are
@@ -269,12 +289,60 @@ def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
     True, ``AGENT_CORE_URL`` must use ``https://`` and provide a valid CA file
     from ``AGENT_CORE_CA_CERT`` with ``CERT_REQUIRED`` and ``check_hostname = False``
     (Agent Core's self-signed cert has no SAN).
+
+    *allow_nan* False encodes the payload as strict JSON (no ``default=str``) and
+    fails before transport when it cannot. When *verify_hostname* is True, named
+    endpoints require ``https://`` and ``AGENT_CORE_CA_CERT`` and verify the
+    certificate hostname; literal loopback hosts skip the hostname check, verify
+    the certificate when a CA is configured, and keep the legacy unverified path
+    when none is configured.
     """
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
-    payload = json.dumps({"action_id": action_id, "status": status, "result": result,
-                          "tool": tool, "ts": time.time()}, default=str).encode()
+    try:
+        if allow_nan:
+            payload = json.dumps({"action_id": action_id, "status": status, "result": result,
+                                  "tool": tool, "ts": time.time()}, default=str).encode()
+        else:
+            payload = json.dumps({"action_id": action_id, "status": status, "result": result,
+                                  "tool": tool, "ts": time.time()}, allow_nan=False).encode()
+    except (TypeError, ValueError):
+        print(f"[{tool}] ACP callback failed for action {action_id}: invalid JSON payload", flush=True)
+        return False
     parts = urlsplit(url)
-    if require_ca_cert:
+    if verify_hostname:
+        loopback = _is_loopback_host(parts.hostname)
+        if parts.scheme == "http" and loopback:
+            context = ssl.create_default_context()
+        elif parts.scheme != "https":
+            print(
+                f"[{tool}] ACP callback failed for action {action_id}: "
+                f"verify_hostname requires HTTPS except on loopback (got scheme={parts.scheme!r})",
+                flush=True,
+            )
+            return False
+        else:
+            cert_path = os.environ.get("AGENT_CORE_CA_CERT", "").strip()
+            if cert_path:
+                try:
+                    context = ssl.create_default_context(cafile=cert_path)
+                except Exception as exc:
+                    print(f"[{tool}] ACP callback TLS context failed for action {action_id}: {exc}",
+                          flush=True)
+                    return False
+                if loopback:
+                    context.check_hostname = False
+            elif loopback:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+            else:
+                print(
+                    f"[{tool}] ACP callback failed for action {action_id}: "
+                    "AGENT_CORE_CA_CERT is required for named Core callbacks",
+                    flush=True,
+                )
+                return False
+    elif require_ca_cert:
         if parts.scheme != "https":
             print(
                 f"[{tool}] ACP callback failed for action {action_id}: "

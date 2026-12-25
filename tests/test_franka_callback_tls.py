@@ -12,8 +12,23 @@ from unittest import mock
 
 import pytest
 from test_franka_joint_control import device
-from franka.fr3.core_acp import _core_tls_context
+from common import snapshot_archive as sa
 from franka.fr3.vision_capture import VisionCapturePlugin
+
+
+def _tls_context(url):
+    contexts = []
+
+    def capture(request, timeout, context):
+        contexts.append(context)
+        raise OSError("not sending")
+
+    with mock.patch.dict("os.environ", {"AGENT_CORE_URL": url}), \
+         mock.patch("common.snapshot_archive.urllib.request.urlopen", capture):
+        assert not sa.acp_notify("tls-probe", "completed", {}, "vision_capture",
+                                 allow_nan=False, verify_hostname=True)
+    assert len(contexts) == 1
+    return contexts[0]
 
 
 @pytest.mark.parametrize("cert_host", ["phanthy-motus", "other.example", None])
@@ -65,9 +80,9 @@ def test_core_tls_for_acp_and_remote_verification(monkeypatch, cert_host):
                 plugin._post_completion("tls-test", "completed", {"measured": True})
                 assert VisionCapturePlugin._notify_core("capture-test", "completed", {})
                 for host in ("localhost", "127.0.0.1", "[::1]"):
-                    local = _core_tls_context(f"https://{host}:15678")
+                    local = _tls_context(f"https://{host}:15678")
                     assert not local.check_hostname and local.verify_mode == ssl.CERT_REQUIRED
-                named = _core_tls_context("https://phanthy-motus:15678")
+                named = _tls_context("https://phanthy-motus:15678")
                 assert named.check_hostname and named.verify_mode == ssl.CERT_REQUIRED
                 # Reproduce the service's extra_hosts mapping without external DNS.
                 address = socket.getaddrinfo("127.0.0.1", server.server_port, type=socket.SOCK_STREAM)
@@ -81,7 +96,7 @@ def test_core_tls_for_acp_and_remote_verification(monkeypatch, cert_host):
                             plugin._post_completion("named-joint", "completed", {})
                         assert not VisionCapturePlugin._notify_core("named-capture", "completed", {})
                 for host in ("core.example", "localhost.example", "172.16.0.2"):
-                    remote = _core_tls_context(f"https://{host}:15678")
+                    remote = _tls_context(f"https://{host}:15678")
                     assert remote.check_hostname and remote.verify_mode == ssl.CERT_REQUIRED
             expected = ["tls-test", "capture-test"]
             if cert_host == "phanthy-motus":
@@ -95,10 +110,11 @@ def test_core_tls_for_acp_and_remote_verification(monkeypatch, cert_host):
             worker.join(2)
 
 
-def test_remote_core_requires_mounted_ca(monkeypatch):
+def test_remote_core_requires_mounted_ca(monkeypatch, capsys):
     monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
-    with pytest.raises(RuntimeError, match="AGENT_CORE_CA_CERT"):
-        _core_tls_context("https://phanthy-motus:15678")
+    monkeypatch.setenv("AGENT_CORE_URL", "https://phanthy-motus:15678")
+    assert not VisionCapturePlugin._notify_core("aid", "completed", {})
+    assert "AGENT_CORE_CA_CERT" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("invalid", [float("nan"), float("inf"), float("-inf"), object()])
@@ -106,8 +122,8 @@ def test_fr3_rejects_non_json_completion_before_transport(monkeypatch, invalid):
     monkeypatch.setenv("AGENT_CORE_URL", "http://127.0.0.1:15678")
     result = {"feedback": {"positions": [0.1, invalid]}}
     plugin = object.__new__(device.JointControlPlugin)
-    with mock.patch("urllib.request.build_opener") as opener:
+    with mock.patch("urllib.request.urlopen") as opener:
         with pytest.raises(RuntimeError):
             plugin._post_completion("invalid-joint", "completed", result)
         assert not VisionCapturePlugin._notify_core("invalid-capture", "completed", result)
-        opener.return_value.open.assert_not_called()
+        opener.assert_not_called()

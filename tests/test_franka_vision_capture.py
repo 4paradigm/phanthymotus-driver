@@ -16,7 +16,8 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
-from franka.fr3 import capture_encoder, core_acp
+from common import snapshot_archive as sa
+from franka.fr3 import capture_encoder
 from franka.fr3 import vision_capture as media
 
 
@@ -220,7 +221,7 @@ def test_stop_during_photo_write_cleans_hidden_file(capture, jpeg, monkeypatch, 
         observed.append(card.dispatch("info", {})["state"])
         observed.append(card.start()["code"])
 
-    monkeypatch.setattr(media.os, "fsync", stop_during_write)
+    monkeypatch.setattr(os, "fsync", stop_during_write)
     result = card.dispatch("capture_photo", {})
     assert observed == ["stopping", "stopping", "CAPTURE_STOPPING"]
     assert card.dispatch("info", {})["state"] == "idle"
@@ -497,16 +498,15 @@ def test_tls_keeps_ca_verification_and_checks_ack(monkeypatch):
     monkeypatch.setenv("AGENT_CORE_URL", "https://phanthy-motus:15678")
     monkeypatch.setenv("AGENT_CORE_CA_CERT", "/cert.pem")
     monkeypatch.setattr(ssl, "create_default_context", tls)
-    opener = Mock(return_value=SimpleNamespace(open=send))
-    monkeypatch.setattr(core_acp.urllib.request, "build_opener", opener)
-    monkeypatch.setattr(core_acp.time, "sleep", Mock())
+    monkeypatch.setattr(sa.urllib.request, "urlopen", send)
+    monkeypatch.setattr(sa.time, "sleep", Mock())
     assert media.VisionCapturePlugin._notify_core("take1", "cancelled", {})
     tls.assert_called_once_with(cafile="/cert.pem")
     assert context.verify_mode == ssl.CERT_REQUIRED
     assert send.call_count == 2
     for call in send.call_args_list:
         request = call.args[0]
-        assert opener.call_args.args[1]._context is context
+        assert call.kwargs["context"] is context
         assert request.full_url == "https://phanthy-motus:15678/api/acp/complete"
         body = json.loads(request.data)
         assert body["status"] == "cancelled"
@@ -527,20 +527,19 @@ def test_legacy_acp_uses_default_transport_without_ca(monkeypatch, url):
     if url:
         monkeypatch.setenv("AGENT_CORE_URL", url)
     send = Mock(return_value=BytesIO(b'{"ok": true, "action_id": "legacy"}'))
-    opener = Mock(return_value=SimpleNamespace(open=send))
-    monkeypatch.setattr(core_acp.urllib.request, "build_opener", opener)
+    monkeypatch.setattr(sa.urllib.request, "urlopen", send)
 
     assert media.VisionCapturePlugin._notify_core("legacy", "completed", {})
     request = send.call_args.args[0]
-    assert request.full_url == (url or "https://127.0.0.1:15678") + "/api/acp/complete"
-    context = opener.call_args.args[1]._context
+    assert request.full_url == (url or "https://localhost:15678") + "/api/acp/complete"
+    context = send.call_args.kwargs["context"]
     assert context.verify_mode == (ssl.CERT_NONE if url is None else ssl.CERT_REQUIRED)
 
 
-def test_acp_rejects_cleartext_remote_core(monkeypatch):
+def test_acp_rejects_cleartext_remote_core(monkeypatch, capsys):
     monkeypatch.setenv("AGENT_CORE_URL", "http://core.example:15678")
-    with pytest.raises(ValueError, match="requires HTTPS"):
-        media.VisionCapturePlugin._notify_core("take", "completed", {})
+    assert not media.VisionCapturePlugin._notify_core("take", "completed", {})
+    assert "requires HTTPS" in capsys.readouterr().out
 
 
 def test_stop_reports_stopping_until_the_recording_worker_exits(capture, monkeypatch, tmp_path):

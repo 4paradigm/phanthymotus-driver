@@ -5,17 +5,19 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 import logging
-import os
 from pathlib import Path
 import shutil
 import threading
 import time
 from uuid import uuid4
 
-from common.snapshot_archive import RecordingSlot, build_channel_path, error, publish_file
+from common.ffmpeg import ffmpeg_executable
+from common.snapshot_archive import (
+    Frame, FrameUnavailable, RecordingSlot, acp_notify, build_channel_path, error,
+    publish_file, save_photo,
+)
 from common.vendor_runtime import action_schema, tool
 from franka.fr3.capture_encoder import encode_mjpeg_h264
-from franka.fr3.core_acp import post_completion
 
 LOG = logging.getLogger(__name__)
 ARCHIVE_ROOT = Path("/opt/phanthy-motus/data/vision_capture")
@@ -112,6 +114,30 @@ class Recording:
         state = "stopping" if self.stopping or self.slot.last is not None else "recording"
         return {"action_id": self.action_id, "state": state, "source": self.source.public(),
                 "duration_s": self.duration_s, "started_at": self.started_at}
+
+
+class _PhotoFrames:
+    """FrameSource over JpegFrames for the shared snapshot archive."""
+
+    def __init__(self, frames):
+        self._frames = frames
+        self.captured_at = None
+
+    def take_frame(self):
+        import cv2
+        import numpy as np
+
+        frame = self._frames.next(0, time.monotonic() + FIRST_FRAME_S)
+        if frame is None:
+            raise FrameUnavailable("No fresh RGB JPEG received after the request")
+        stamp_ns, received, data = frame
+        if cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR) is None:
+            raise RuntimeError("Invalid JPEG from selected RGB camera")
+        self.captured_at = _frame_timestamp(stamp_ns)
+        return Frame(data, max(0.0, time.monotonic() - received))
+
+    def frame_info(self):
+        return {}
 
 
 class VisionCapturePlugin:
@@ -271,39 +297,21 @@ class VisionCapturePlugin:
                 self._photo = None
 
     def _save_photo(self, frames, source):
-        import cv2
-        import numpy as np
+        photo = _PhotoFrames(frames)
 
-        frame = frames.next(0, time.monotonic() + FIRST_FRAME_S)
-        if frame is None:
-            return error("CAPTURE_FAILED", "No fresh RGB JPEG received after the request")
-        stamp_ns, received, data = frame
-        captured_at = _frame_timestamp(stamp_ns)
-        if cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR) is None:
-            return error("CAPTURE_FAILED", "Invalid JPEG from selected RGB camera")
-        age = round(max(0.0, time.monotonic() - received), 2)
-        path = self._destination("photos", "IMG", ".jpg")
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self._temporary(path)
-            with temporary.open("xb") as out:
-                try:
-                    out.write(data)
-                    out.flush()
-                    os.fsync(out.fileno())
-                    # A stop or rebind while writing must prevent publication.
-                    with self._lock:
-                        frames.check()
-                        publish_file(temporary, path)
-                finally:
-                    temporary.unlink(missing_ok=True)
-        except FileExistsError:
-            return error("FILE_EXISTS", f"file already exists: {path.name}")
-        except OSError as exc:
-            return error("SAVE_FAILED", str(exc))
-        result = self._media(path, source, "photo", captured_at)
-        return dict(result, state="captured", filename=path.name, mime="image/jpeg",
-                    size=len(data), frame_age_s=age)
+        def check_before_publish():
+            # A stop or rebind while writing must prevent publication.
+            with self._lock:
+                frames.check()
+
+        result = save_photo(photo, self._output, before_publish=check_before_publish)
+        if not result.get("ok"):
+            return result
+        # The shared helper maps channel paths relative to output_dir; FR3
+        # archives under <archive root>/franka/fr3 and maps from the root.
+        result.pop("channel_reply_path", None)
+        result.update(self._media(Path(result["file_path"]), source, "photo", photo.captured_at))
+        return result
 
     def _admit(self, args):
         duration = args.get("duration_s", self._default_duration)
@@ -401,11 +409,12 @@ class VisionCapturePlugin:
 
     @staticmethod
     def _encoder_available():
-        return all(shutil.which(name) for name in ("ffmpeg", "ffprobe"))
+        return ffmpeg_executable() is not None and shutil.which("ffprobe") is not None
 
     @staticmethod
     def _notify_core(action_id, status, result):
-        return post_completion(action_id, status, result, VisionCapturePlugin.PREFIX, retries=2)
+        return acp_notify(action_id, status, result, VisionCapturePlugin.PREFIX, retries=2,
+                          verify_ack=True, allow_nan=False, verify_hostname=True)
 
     def _deliver_terminal(self, action_id, status, result):
         try:

@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 
+from common.ffmpeg import ffmpeg_executable
 from common.snapshot_archive import terminate_process
 
 
@@ -18,7 +19,8 @@ def _mjpeg_h264_command(path, duration, fps):
     # Avoid -vsync (removed in FFmpeg 9) and -fps_mode (absent in Jammy).
     filters = ("scale=out_range=tv,pad=ceil(iw/2)*2:ceil(ih/2)*2,"
                f"setpts=PTS-STARTPTS,fps={fps},tpad=stop_mode=clone:stop=-1")
-    return ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-v", "error", "-xerror",
+    return [ffmpeg_executable() or "ffmpeg",
+            "-hide_banner", "-nostdin", "-y", "-v", "error", "-xerror",
             "-use_wallclock_as_timestamps", "1", "-f", "mjpeg", "-probesize", "32",
             "-analyzeduration", "0", "-framerate", str(fps), "-i", "pipe:0",
             "-an", "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2",
