@@ -13,6 +13,21 @@ vision_capture:
   output_dir: /opt/phanthy-motus/data/vision_capture/realman
   fps: 15
   max_duration_s: 30
+teach:
+  enabled: true
+  data_dir: /opt/phanthy-motus/data/teach/realman
+  max_recording_s: 300
+  drag_start_timeout_s: 5
+  drag_exit_timeout_s: 10
+  # 30 Hz low-follow CANFD passthrough aligned with servo.py; playback protection is set
+  # to 100% of the RM75 mechanical speed/acceleration limits with TOPP corner scaling so
+  # any drag-taught trajectory plays smoothly at 1x and 1.5x without exceeding hardware caps.
+  stream_hz: 30
+  tracking_tolerance_deg: 10.0
+  max_approach_speed_percent: 30
+  max_playback_speed_percent: 100
+  max_playback_accel_percent: 100
+  max_auto_approach_deg: 10.0
 safety:
   max_speed_percent: 10
   default_speed_percent: 5

@@ -18,14 +18,46 @@ JOINT_LIMITS_DEG = [(-178.0, 178.0), (-130.0, 130.0), (-178.0, 178.0),
                     (-135.0, 135.0), (-178.0, 178.0), (-128.0, 128.0),
                     (-360.0, 360.0)]
 JOINT_MAX_SPEED_DEG_S = [180.0, 180.0, 225.0, 225.0, 225.0, 225.0, 225.0]
+JOINT_MAX_ACCEL_DEG_S2 = [600.0, 600.0, 750.0, 750.0, 750.0, 750.0, 750.0]
+
+TRANSPORT_ERROR_CODES = (-1, -2)
+AMBIGUOUS_ERROR_CODES = (-1, -2, -3, -5)
+_SDK_CODE_HINTS = {
+    -1: "data send failed / controller disconnected",
+    -2: "data receive failed or controller timeout",
+    -3: "malformed or incomplete response from controller",
+    -4: "arrival device check failed",
+    -5: "single-thread timeout waiting for controller response",
+    -7: "API unsupported by current controller generation/firmware",
+}
 
 
-def _sdk_result(name, result):
+def _format_sdk_error(name: str, code: int) -> str:
+    hint = _SDK_CODE_HINTS.get(int(code))
+    if hint:
+        return f"{name} failed with RealMan SDK code {code} ({hint})"
+    return f"{name} failed with RealMan SDK code {code}"
+
+
+class RealManSDKError(RuntimeError):
+    """RuntimeError carrying the numeric RealMan API2 return code."""
+
+    def __init__(self, method: str, code: int, message: str | None = None):
+        self.method = method
+        self.code = int(code)
+        self.transport_error = self.code in TRANSPORT_ERROR_CODES
+        self.ambiguous = self.code in AMBIGUOUS_ERROR_CODES
+        super().__init__(message or _format_sdk_error(method, self.code))
+
+
+def _sdk_result(name, result, on_transport_error=None):
     if not isinstance(result, tuple) or not result:
         raise RuntimeError(f"{name} returned an invalid SDK result: {result!r}")
     code = int(result[0])
     if code != 0:
-        raise RuntimeError(f"{name} failed with RealMan SDK code {code}")
+        if code in TRANSPORT_ERROR_CODES and on_transport_error is not None:
+            on_transport_error(name, code)
+        raise RealManSDKError(name, code)
     if len(result) == 2:
         return jsonable(result[1])
     return jsonable(result[1:])
@@ -46,6 +78,7 @@ class RM75SDKClient:
         self._protected_owner = None
         self._robot = None
         self._handle = None
+        self._communication_lost = False
         self._last_connection_error = None
         self._trajectory_event = threading.Event()
         self._trajectory_lock = threading.Lock()
@@ -61,7 +94,26 @@ class RM75SDKClient:
 
     @property
     def connected(self):
-        return self._handle is not None and int(getattr(self._handle, "id", -1)) >= 0
+        return (
+            not self._communication_lost
+            and self._handle is not None
+            and int(getattr(self._handle, "id", -1)) >= 0
+        )
+
+    def _invalidate_dead_handle_locked(self, method: str, code: int) -> None:
+        """Tear down a broken TCP SDK handle on -1/-2 without releasing active device ownership."""
+        self._communication_lost = True
+        self._last_connection_error = _format_sdk_error(method, code)
+        self.discard_trajectory_wait()
+        robot, self._robot = self._robot, None
+        self._handle = None
+        self._event_callback = None
+        if robot is not None and hasattr(robot, "rm_delete_robot_arm"):
+            try:
+                robot.rm_delete_robot_arm()
+            except Exception:
+                pass
+        print(f"[rm75] SDK transport invalidated after {method} code={code}", flush=True)
 
     def start(self):
         if not self.enabled:
@@ -94,6 +146,15 @@ class RM75SDKClient:
         with self._lock:
             if self.connected and self._robot is not None:
                 return False
+            if self._robot is not None:
+                stale_robot, self._robot = self._robot, None
+                self._handle = None
+                self._event_callback = None
+                if hasattr(stale_robot, "rm_delete_robot_arm"):
+                    try:
+                        stale_robot.rm_delete_robot_arm()
+                    except Exception:
+                        pass
             robot = RoboticArm(rm_thread_mode_e.RM_TRIPLE_MODE_E)
             handle = robot.rm_create_robot_arm(self.ip, self.port)
             if handle is None or int(getattr(handle, "id", -1)) < 0:
@@ -106,6 +167,7 @@ class RM75SDKClient:
                 raise ConnectionError(self._last_connection_error)
             self._robot = robot
             self._handle = handle
+            self._communication_lost = False
             self._event_callback = rm_event_callback_ptr(self._on_arm_event)
             self._robot.rm_get_arm_event_call_back(self._event_callback)
             self._last_connection_error = None
@@ -121,6 +183,7 @@ class RM75SDKClient:
             self.discard_trajectory_wait()
             robot, self._robot = self._robot, None
             self._handle = None
+            self._communication_lost = False
             self._event_callback = None
             if robot is not None:
                 robot.rm_delete_robot_arm()
@@ -129,6 +192,7 @@ class RM75SDKClient:
         return {
             "state": "connected" if self.connected else "disabled" if not self.enabled else "disconnected",
             "endpoint": f"{self.ip}:{self.port}" if self.ip else None,
+            "communication_lost": bool(self._communication_lost),
             "last_connection_error": self._last_connection_error,
             "read_only": not self.motion_enabled,
             "motion_enabled": self.motion_enabled,
@@ -140,7 +204,11 @@ class RM75SDKClient:
         with self._lock:
             if not self.connected or self._robot is None:
                 raise ConnectionError("RM75 SDK is not connected")
-            return _sdk_result(method, getattr(self._robot, method)(*args))
+            return _sdk_result(
+                method,
+                getattr(self._robot, method)(*args),
+                on_transport_error=self._invalidate_dead_handle_locked,
+            )
 
     def upload_recording(self, path, speed, slot, run=False):
         self._check_owner()
@@ -162,9 +230,14 @@ class RM75SDKClient:
             raise RuntimeError(f"rm_send_project returned an invalid SDK result: {result!r}")
         code, error_line = int(result[0]), int(result[1])
         if code != 0:
-            raise RuntimeError(
-                f"rm_send_project failed with RealMan SDK code {code}; "
-                f"controller error line={error_line}"
+            if code in TRANSPORT_ERROR_CODES:
+                with self._lock:
+                    self._invalidate_dead_handle_locked("rm_send_project", code)
+            raise RealManSDKError(
+                "rm_send_project",
+                code,
+                f"{_format_sdk_error('rm_send_project', code)}; "
+                f"controller error line={error_line}",
             )
         if error_line != -1:
             raise RuntimeError(f"trajectory project rejected at line {error_line}")
@@ -180,7 +253,9 @@ class RM75SDKClient:
                 raise RuntimeError(f"{method} returned an invalid SDK result: {result!r}")
             code = int(result["return_code"])
             if code != 0:
-                raise RuntimeError(f"{method} failed with RealMan SDK code {code}")
+                if code in TRANSPORT_ERROR_CODES:
+                    self._invalidate_dead_handle_locked(method, code)
+                raise RealManSDKError(method, code)
             return jsonable(result)
 
     def joint_states(self):
@@ -197,6 +272,8 @@ class RM75SDKClient:
             raise RuntimeError("Exclusive SDK command requires device ownership")
 
     def command(self, method, *args, _owner=None):
+        with self._lock:
+            self._check_owner(_owner)
         if not self.connected or self._robot is None:
             self.ensure_connected()
         with self._lock:
@@ -205,7 +282,9 @@ class RM75SDKClient:
                 raise ConnectionError("RM75 SDK is not connected")
             code = int(getattr(self._robot, method)(*args))
             if code != 0:
-                raise RuntimeError(f"{method} failed with RealMan SDK code {code}")
+                if code in TRANSPORT_ERROR_CODES:
+                    self._invalidate_dead_handle_locked(method, code)
+                raise RealManSDKError(method, code)
             return code
 
     def _on_arm_event(self, data):
@@ -258,6 +337,7 @@ class RM75SDKClient:
         # 状态发布或预检可能卡在 SDK 查询并长期持有 _lock。三线程模式的原生
         # block=0 运动不能因此被饿死；只做原子引用快照，生命周期 stop 会先停止
         # 各插件，不会与正常的新运动并发销毁句柄。
+        self._check_owner()
         if not self.connected or self._robot is None:
             self.ensure_connected()
         # The calling card holds motion_gate for its action. Keep this path
@@ -281,7 +361,11 @@ class RM75SDKClient:
             # 让事件完成后下一条命令仍可进入控制器。
             code = int(getattr(robot, method)(*args))
             if code != 0:
-                raise RuntimeError(f"{method} failed with RealMan SDK code {code}")
+                if code in TRANSPORT_ERROR_CODES:
+                    with self._lock:
+                        if self._robot is robot:
+                            self._invalidate_dead_handle_locked(method, code)
+                raise RealManSDKError(method, code)
             return code
         except Exception:
             self._discard_trajectory_wait(generation)
@@ -438,6 +522,15 @@ class ExclusiveSDKClient:
 
     def command(self, method, *args):
         return self._client.command(method, *args, _owner=self._token)
+
+    def ensure_connected(self):
+        return self._client.ensure_connected()
+
+    def reserved_by_other(self) -> bool:
+        with self._client._lock:
+            if self._client._protected_owner is self._token:
+                return False
+            return self._client._protected_owner is not None or self._client.motion_lock.locked()
 
     def status(self):
         return self._client.status()

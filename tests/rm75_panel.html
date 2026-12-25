@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RM75 · 手动示教</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10171f;color:#edf3f9;font:14px system-ui}
+header,footer,.row,label{display:flex;align-items:center;gap:10px}
+header{padding:16px 24px;border-bottom:1px solid #304150}strong{font-size:18px}
+small,#help{color:#aabccb}#status{margin-left:auto;color:#67e3c4}
+main{display:grid;grid-template-columns:1fr 320px;min-height:calc(100vh - 62px)}
+section{position:relative;min-height:420px;overflow:hidden}
+canvas{width:100%;height:100%;position:absolute;touch-action:none;cursor:grab}
+aside{padding:20px;background:#19232f;border-left:1px solid #304150}
+h3{margin:0 0 12px;font-size:14px}input,button,select{font:inherit;color:inherit;min-width:0}
+button,select,input[type=text]{padding:9px 11px;border:1px solid #405164;border-radius:7px;background:#253343}
+button{cursor:pointer}button:disabled{opacity:.4;cursor:default}button:hover:enabled{filter:brightness(1.2)}
+#record,#save{background:#eb7347;color:#130f0c;border:0;font-weight:650}
+#play{background:#66dbbe;color:#0a2923;border:0}input[type=range]{accent-color:#64d9c1;width:100%}
+.row>*{flex:1}.row{margin:9px 0}label{height:32px;font:13px monospace}output{text-align:right;min-width:60px}
+hr{border:0;border-top:1px solid #344250;margin:18px 0}
+#help{position:absolute;top:18px;left:20px;pointer-events:none;line-height:1.8}
+footer{position:absolute;bottom:16px;left:18px}#msg{color:#ffbe90;font-size:13px;overflow-wrap:anywhere}
+#list,#name{width:100%}#clock{font:14px monospace;margin-left:auto}
+@media(max-width:760px){main{display:block}section{height:52vh}header{padding:12px}small{display:none}}
+</style>
+<header><strong>RM75 / 手动示教</strong><small>本地仿真 · 7 轴</small><span id="status">正在连接</span></header>
+<main><section><canvas></canvas>
+<div id="help">录制时拖动橙色末端，或左右拖动关节<br>拖动空白处旋转视角 · 滚轮缩放</div>
+<footer><button id="reset">重置视角</button><button id="clear">清除轨迹线</button></footer></section>
+<aside><h3 class="row">录制动作 <span id="clock"></span></h3>
+<input id="name" type="text" maxlength="80" placeholder="输入新轨迹名称">
+<div class="row"><button id="record">开始录制</button><button id="save" disabled>停止并保存</button></div>
+<div id="msg"></div><hr><h3>关节角度</h3><div id="joints"></div>
+<hr><h3>已保存轨迹</h3><select id="list"></select>
+<label class="row" style="font:13px system-ui;height:auto"><input id="twoStage" type="checkbox" style="flex:0">两阶段回起点确认（大跨度防碰撞）</label>
+<div class="row"><select id="speed"><option>0.25x</option><option>0.5x</option><option selected>1x</option><option>1.5x</option><option>2x</option></select>
+<button id="play">回放</button><button id="pause">暂停</button><button id="stop">减速停止</button></div>
+<small>与 Motus 的 teach 卡共享轨迹。青色为录制路径，橙色为回放路径（软件减速停止，非物理急停）。</small></aside></main>
+<script type="module">
+const $=id=>document.getElementById(id), canvas=document.querySelector('canvas'), ctx=canvas.getContext('2d')
+async function api(path, body){
+  const response=await fetch('/'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})
+  const result=await response.json()
+  if(!response.ok || result.error) throw Error(result.error||response.statusText)
+  return result
+}
+const {limits,lengths}=await api('model')
+let q=[0,15,0,-45,0,30,0], yaw=.55, pitch=.22, zoom=1, state='', recording=false
+let width,height,scale,points=[],drag,recordPath=[],playPath=[],started,latestName,dirty=false,sending=false
+const clamp=(x,a,b)=>Math.max(a,Math.min(b,x))
+const bound=(i,v)=>clamp(v,...limits[i])
+const add=(a,b,k=1)=>a.map((v,i)=>v+k*b[i])
+// The display URDF alternates local Z and Y revolute joints.
+function forward(angles){
+  let x=[1,0,0],y=[0,1,0],z=[0,0,1],chain=[[0,0,0]]
+  for(const [i,d] of lengths.entries()){
+    chain.push(add(chain.at(-1),z,d))
+    if(i===7) break
+    const a=angles[i]*Math.PI/180,c=Math.cos(a),s=Math.sin(a)
+    const rotate=(u,v)=>add(u.map(n=>n*c),v,s)
+    if(i%2===0) [x,y]=[rotate(x,y),rotate(y,x.map(n=>-n))]
+    else [z,x]=[rotate(z,x),rotate(x,z.map(n=>-n))]
+  }
+  chain.push(add(chain.at(-1),x,.065))
+  return chain
+}
+function project([x,y,z]){
+  const depth=y*Math.cos(yaw)-x*Math.sin(yaw)
+  return [width/2+scale*(x*Math.cos(yaw)+y*Math.sin(yaw)),
+    height*.54-scale*((z-.65)*Math.cos(pitch)+depth*Math.sin(pitch))]
+}
+function line(a,b,color,size){
+  ctx.beginPath();ctx.moveTo(...a);ctx.lineTo(...b);ctx.strokeStyle=color;ctx.lineWidth=size;ctx.stroke()
+}
+function dot(p,r,color){
+  ctx.fillStyle=color;ctx.beginPath();ctx.arc(...p,r,0,Math.PI*2);ctx.fill()
+}
+function draw(){
+  width=canvas.clientWidth;height=canvas.clientHeight;scale=Math.min(width/1.8,height/1.82)*zoom
+  const ratio=devicePixelRatio
+  if(canvas.width!==Math.round(width*ratio)||canvas.height!==Math.round(height*ratio)){
+    canvas.width=width*ratio;canvas.height=height*ratio
+  }
+  ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,width,height)
+  for(let i=-10;i<=10;i++){
+    line(project([i/10,-1,0]),project([i/10,1,0]),'#233444',1)
+    line(project([-1,i/10,0]),project([1,i/10,0]),'#233444',1)
+  }
+  for(const [path,color] of [[recordPath,'#4fdab7'],[playPath,'#ff9766']]){
+    ctx.beginPath();for(const p of path)ctx.lineTo(...project(p))
+    ctx.strokeStyle=color;ctx.lineWidth=2;ctx.stroke()
+  }
+  points=forward(q).map(project);ctx.lineCap='round'
+  for(let i=1;i<=8;i++){
+    line(points[i-1],points[i],'#445b70',20)
+    line(points[i-1],points[i],'#c6d4df',14)
+    line(points[i-1],points[i],'#f6faff',4)
+  }
+  line(points[8],points[9],'#ffa16f',6)
+  dot(points[0],16,'#748ca0')
+  for(let i=1;i<=7;i++){
+    const p=points[i];dot(p,12,'#263e52');dot(p,7,'#63dec6')
+    ctx.fillStyle='#d6e4ef';ctx.font='12px monospace';ctx.fillText('J'+i,p[0]+16,p[1]+4)
+  }
+  dot(points[8],12,'#ff854d');dot(points[8],4,'white')
+  sliders.forEach((e,i)=>{e.value=q[i];e.nextElementSibling.value=q[i].toFixed(1)+'°'})
+}
+const sliders=limits.map(([min,max],i)=>{
+  const label=document.createElement('label')
+  label.innerHTML='J'+(i+1)+'<input type="range" step=".1" min="'+min+'" max="'+max+'"><output></output>'
+  $('joints').append(label)
+  const input=label.querySelector('input')
+  input.oninput=()=>{q[i]=+input.value;dirty=true;draw()}
+  input.disabled=true
+  return input
+})
+// Damped screen-space inverse kinematics, preserving the free wrist rotation.
+function reach(x,y){
+  const tip=angles=>project(forward(angles)[8])
+  for(let k=0;k<14;k++){
+    const p=tip(q),dx=x-p[0],dy=y-p[1]
+    if(Math.hypot(dx,dy)<1)break
+    let a=1,b=0,c=1
+    const jac=q.slice(0,6).map((v,i)=>{
+      const next=q.slice();next[i]+=.1
+      const t=tip(next),u=(t[0]-p[0])*10,w=(t[1]-p[1])*10
+      a+=u*u;b+=u*w;c+=w*w
+      return [u,w]
+    })
+    const det=a*c-b*b
+    jac.forEach(([u,w],i)=>q[i]=bound(i,q[i]+clamp((u*(c*dx-b*dy)+w*(a*dy-b*dx))/det,-3,3)))
+  }
+}
+canvas.onpointerdown=e=>{
+  const x=e.clientX-canvas.getBoundingClientRect().left,y=e.clientY-canvas.getBoundingClientRect().top
+  let index=0,dist=21
+  for(let i=8;i>0;i--){
+    const d=Math.hypot(points[i][0]-x,points[i][1]-y)
+    if(d<dist){index=i;dist=d}
+  }
+  if(index&&!recording){$('msg').textContent='先输入名称并开始录制，再拖动关节。';return}
+  drag={index,x,y};if(e.isTrusted)canvas.setPointerCapture(e.pointerId)
+}
+canvas.onpointermove=e=>{
+  if(!drag)return
+  const {index,x,y}=drag,dx=e.clientX-canvas.getBoundingClientRect().left-x,dy=e.clientY-canvas.getBoundingClientRect().top-y
+  if(!index){yaw+=dx*.01;pitch=clamp(pitch+dy*.01,-1.45,1.45)}
+  else if(recording){
+    if(index===8)reach(e.clientX-canvas.getBoundingClientRect().left,e.clientY-canvas.getBoundingClientRect().top)
+    else q[index-1]=bound(index-1,q[index-1]+dx*.45)
+    dirty=true
+  }
+  drag.x=e.clientX-canvas.getBoundingClientRect().left;drag.y=e.clientY-canvas.getBoundingClientRect().top;draw()
+}
+canvas.onpointerup=canvas.onpointercancel=canvas.onlostpointercapture=()=>drag=null
+canvas.onwheel=e=>{e.preventDefault();zoom=clamp(zoom*Math.exp(-e.deltaY*.001),.35,3);draw()}
+$('reset').onclick=()=>{yaw=.55;pitch=.22;zoom=1;draw()}
+$('clear').onclick=()=>{recordPath=[];playPath=[];draw()}
+new ResizeObserver(draw).observe(canvas)
+async function refresh(){
+  const list=$('list'),selected=latestName||list.value
+  const items=await api('list')
+  list.replaceChildren(...items.filter(t=>t.state==='recorded').map(t=>new Option(t.name+' · '+t.duration_s+' s',t.name)))
+  if([...list.options].some(o=>o.value===selected))list.value=selected
+}
+function report(e){$('msg').textContent=e.message}
+let pending
+async function flush(){
+  if(pending)await pending
+  if(!dirty||!recording)return
+  dirty=false
+  pending=api('action',{action:'drag',angles:q})
+  try{await pending}finally{pending=null}
+}
+async function action(action,args={}){
+  if(sending)return
+  sending=true;$('msg').textContent=''
+  try{
+    if(action==='stop_trajectory')await flush()
+    await api('action',{action,...args})
+  }catch(e){report(e)}finally{sending=false}
+}
+$('record').onclick=()=>{
+  const name=$('name').value.trim()
+  if(!name)return report(Error('请输入轨迹名称'))
+  latestName=name;action('start_trajectory',{name})
+}
+$('save').onclick=()=>action('stop_trajectory')
+$('play').onclick=()=>{
+  playPath=[]
+  const twoStage=$('twoStage').checked
+  action('play',{name:$('list').value,speed:$('speed').value,pause_at_start:twoStage,allow_large_approach:twoStage,return_to_start:false})
+}
+$('pause').onclick=()=>action(state.startsWith('paused')?'resume':'pause')
+$('stop').onclick=()=>action('stop_motion')
+const labels={
+  ready:'就绪',
+  recording:'录制中',
+  playing:'回放中',
+  paused:'已暂停',
+  paused_at_start:'起点已暂停(待继续)',
+  moving_to_start:'前往起点',
+  returning_to_start:'返回起点',
+  stopping:'减速停止中',
+  stop_unconfirmed:'停止待确认',
+  drag_cleanup_required:'需退出拖动',
+  disconnected:'未连接',
+  unknown:'通信中断(状态未知)'
+}
+let previousId
+async function tick(){
+  try{
+    await flush()
+    const info=await api('state'),old=state
+    state=info.state;recording=state==='recording'
+    if(!recording||old!==state)q=info.angles
+    if(recording&&old!==state){recordPath=[];playPath=[];started=Date.now();latestName=info.recording_name}
+    if(state==='ready'&&old!==state)await refresh()
+    if(recording||state==='playing'){
+      const path=recording?recordPath:playPath
+      const tip=forward(q)[8]
+      if(!path.length||Math.hypot(...add(tip,path.at(-1),-1))>.001)path.push(tip)
+    }
+    $('clock').textContent=recording?((Date.now()-started)/1000).toFixed(1)+' s':''
+    $('status').textContent=labels[state]||state
+    $('record').disabled=$('name').disabled=state!=='ready'
+    $('save').disabled=!recording
+    $('play').disabled=state!=='ready'||!$('list').value
+    const pausable=['playing','moving_to_start','returning_to_start'].includes(state)||state.startsWith('paused')
+    $('pause').disabled=!pausable
+    $('pause').textContent=state.startsWith('paused')?'继续':'暂停'
+    $('stop').disabled=state==='ready'||state==='disconnected'||recording
+    sliders.forEach(s=>s.disabled=!recording)
+    const last=info.last_completion
+    if(last&&last.action_id!==previousId){
+      previousId=last.action_id
+      const r=last.result||{}
+      if(last.status==='error'||last.status==='failed'){
+        $('msg').textContent='失败：'+(r.reason||last.error||JSON.stringify(r))
+      }else if(last.status==='cancelled'){
+        $('msg').textContent=String(r.reason||'').startsWith('paused')?'已暂停（点击“继续”恢复）':'已取消：'+(r.reason||'已停止')
+      }else if(old&&state==='ready'){
+        $('msg').textContent=r.max_tracking_error_deg!==undefined
+          ?`回放完成（终点误差 ${r.final_max_error_deg}° · 最大跟踪误差 ${r.max_tracking_error_deg}° · 平均 ${r.mean_tracking_error_deg}° · ${r.elapsed_s}s）`
+          :'操作完成'
+      }
+    }
+    draw()
+  }catch(e){$('status').textContent='正在重连';report(e)}
+  setTimeout(tick,40)
+}
+tick()
+</script></html>

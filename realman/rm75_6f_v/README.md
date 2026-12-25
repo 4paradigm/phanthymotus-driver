@@ -31,6 +31,11 @@ Available tools are:
   the requested base-frame B using
   joint-space planning by default, with an explicit TCP-linear mode available.
   Relative `move_offset`, absolute `movel`, and waypoint `movep` are not exposed.
+- `teach`: drag teaching recording (`rm_start_drag_teach` / `rm_stop_drag_teach`),
+  named local 50 ms 7-DOF trajectory persistence, dynamic velocity/acceleration
+  validation, two-stage start-pose verification (`rm_movej`), and low-follow
+  CANFD stream playback (`rm_movej_canfd(..., follow=False)`) with pause, resume,
+  and controlled software deceleration stop (`rm_set_arm_slow_stop`).
 - `ext_camera`: multi-instance upper-computer USB camera card. A RealSense
   instance can publish RGB, depth, or left infrared without going through the
   RealMan controller.
@@ -151,6 +156,48 @@ consumed; this prevents a late event from completing the next action.
 The controller's collision level, electronic fences, virtual walls, and
 physical safety system remain responsible for collision protection; the driver
 has no environment model and does not plan a detour around obstacles.
+
+## Drag teaching and CANFD trajectory playback (`teach`)
+
+`teach` provides local 7-DOF trajectory recording and playback compatible with
+both Gen-3 (e.g. RM75-6FB `V1.7.5`) and Gen-4 RealMan controllers without
+relying on Gen-4-only controller trajectory file APIs:
+
+- **Controller limits fail closed**: before entering drag or starting playback,
+  `teach` reads `rm_get_joint_drive_min_pos` and `rm_get_joint_drive_max_pos`
+  and intersects them with `JOINT_LIMITS_DEG`. Any read error or conflicting
+  limit aborts immediately without falling back to default limits.
+- **Velocity, acceleration, and discontinuity guards**: recordings are checked
+  for feedback gaps, raw sample jumps and per-joint velocity. Peak acceleration
+  is stored as metadata. Before any approach, playback queries the controller's
+  joint velocity and drive acceleration limits (`rm_get_joint_drive_max_speed` /
+  `rm_get_joint_drive_max_acc`), sets protection ceilings to `100%` of the
+  mechanical limits (`teach.max_playback_speed_percent: 100`,
+  `teach.max_playback_accel_percent: 100`), and computes a path-preserving
+  time-optimal rate schedule (`plan_playback_schedule`) so any valid drag-taught
+  trajectory plays smoothly at `1x`, `1.5x`, and `2x` without distorting the
+  taught path or exceeding mechanical limits (`rm_movej_canfd(..., follow=False)`
+  at `30 Hz`, tracking deviation cap `10.0°`).
+- **Two-stage start-pose protection**: if any joint deviates from the recorded
+  start pose by more than `teach.max_auto_approach_deg` (default `10°`),
+  one-shot automatic playback is rejected. Operators must clear the workspace
+  and either move near the start pose first or explicitly set
+  `allow_large_approach=true` together with `pause_at_start=true` to confirm
+  start arrival before `resume`.
+- **Controlled stop, ambiguous-command latching & sibling-card safety**:
+  drag entry (`rm_start_drag_teach`), start approach (`rm_movej`), and CANFD
+  streaming (`rm_movej_canfd`) mark arm ownership as active/uncertain *before*
+  transmitting the SDK command. If communication drops (`-1`/`-2`/timeout)
+  before a reply arrives, the SDK handle is invalidated for clean reconnect and
+  arm ownership stays latched (`state: unknown`, `stop_state: unknown` /
+  `stop_failed`) until `stop_motion` or `stop_trajectory` confirms drag exit
+  and two consecutive stationary polls (`rm_set_arm_slow_stop` is a software
+  controlled deceleration, **not** a hardware physical E-stop). When `teach` is
+  idle and a sibling exclusive card (such as `weigh` or `vision_pick_and_drop`)
+  owns the arm, `teach.stop_motion` does not issue SDK writes or interfere with
+  that card. When deploying to a shared Jetson host running unmerged feature
+  cards (such as `weigh`), merge those card files/branches into the build
+  before replacing the container image so sibling cards are never lost.
 
 The HTTP service listens on port `15718` and provides `/health` and `/mcp`.
 The normal Agent Core runtime still initializes its ROS/DDS transport, but robot

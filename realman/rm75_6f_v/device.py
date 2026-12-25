@@ -1929,14 +1929,28 @@ def build_plugins(config, namespace, ros2):
     client = RM75SDKClient(config)
     shared = client.shared_client()
     arm = RM75Plugin(shared, config, namespace=namespace, ros2=ros2)
+    cartesian = CartesianPlugin(shared, config, arm_plugin=arm, namespace=namespace, ros2=ros2)
     plugins = [
         client,
         arm,
         GripperPlugin(shared, config, namespace=namespace, ros2=ros2),
         RM75ServoPlugin(shared, config, namespace=namespace, ros2=ros2),
-        CartesianPlugin(shared, config, arm_plugin=arm, namespace=namespace, ros2=ros2),
+        cartesian,
         PickPlacePlugin(client.exclusive_client(), config, namespace, ros2),
     ]
+    teach_config = config.get("teach", {})
+    if teach_config.get("enabled", False):
+        from teaching import TeachPlugin
+
+        plugins.append(
+            TeachPlugin(
+                client.exclusive_client(),
+                config,
+                namespace=namespace,
+                ros2=ros2,
+                on_pose_changed=cartesian._invalidate_confirmed_pose,
+            )
+        )
     camera_config = config.get("ext_camera", {})
     ext_camera_plugin = None
     if camera_config.get("enabled", False):

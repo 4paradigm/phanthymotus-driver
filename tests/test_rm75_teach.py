@@ -1,0 +1,909 @@
+"""Unit and integration tests for RealMan RM75-6F-V `teach` card and `TrajectoryStore`."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIVER = ROOT / "realman" / "rm75_6f_v"
+for _p in (str(DRIVER), str(ROOT), str(ROOT / "tests")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from common.vendor_runtime import DriverBundle  # noqa: E402
+import device  # noqa: E402
+from hardware import RM75SDKClient, RealManSDKError  # noqa: E402
+from rm75_teach_simulator import SimulatedRM75Robot  # noqa: E402
+from teaching import ServoPlayback, TeachPlugin  # noqa: E402
+from trajectory import (  # noqa: E402
+    SAMPLE_MS,
+    TrajectoryRecorder,
+    TrajectoryStore,
+    check_joints,
+    plan_playback_schedule,
+    validate_trajectory_dynamics,
+)
+
+
+class RM75TeachManifestContractTests(unittest.TestCase):
+    def test_manifest_and_deployment_declare_teach_card(self):
+        manifest = (DRIVER / "driver.yaml").read_text(encoding="utf-8")
+        self.assertIn("{ name: teach,            type: actuator }", manifest)
+
+        config = (DRIVER / "config.yaml").read_text(encoding="utf-8")
+        self.assertIn("teach:\n  enabled: true", config)
+        self.assertIn("data_dir: /opt/phanthy-motus/data/teach/realman", config)
+        self.assertIn("stream_hz: 30", config)
+        self.assertIn("tracking_tolerance_deg: 10.0", config)
+        self.assertIn("max_approach_speed_percent: 30", config)
+        self.assertIn("max_playback_speed_percent: 100", config)
+        self.assertIn("max_playback_accel_percent: 100", config)
+        self.assertIn("max_auto_approach_deg: 10.0", config)
+
+        dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("teaching.py trajectory.py /work/realman/rm75_6f_v/", dockerfile)
+
+        service = (DRIVER / "deploy" / "service.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "${RM75_TEACH_DATA_DIR:-/opt/phanthy-motus/data/teach/realman}:/opt/phanthy-motus/data/teach/realman",
+            service,
+        )
+        self.assertIn("RM75_TEACH_DATA_DIR=/opt/phanthy-motus/data/teach/realman", service)
+
+    def test_build_plugins_registers_teach_when_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugins = device.build_plugins(
+                {"teach": {"enabled": True, "data_dir": tmp}},
+                "rm75",
+                None,
+            )
+            bundle = DriverBundle(plugins)
+            names = [t["name"] for t in bundle.get_all_tools()]
+            self.assertIn("teach", names)
+            teach_plugin = next(p for p in plugins if isinstance(p, TeachPlugin))
+            self.assertIs(teach_plugin.client._client, plugins[0])
+
+    def test_sdk_client_invalidates_dead_handle_on_minus_one_and_reconnects(self):
+        client = RM75SDKClient({"arm_ip": "192.168.1.18", "tcp_port": 8080})
+        client.enabled = True
+        first_robot = mock.Mock()
+        first_robot.rm_get_joint_degree.return_value = (-1, [0.0] * 7)
+        client._robot = first_robot
+        client._handle = mock.Mock(id=1)
+
+        with self.assertRaisesRegex(RuntimeError, "SDK code -1"):
+            client.call("rm_get_joint_degree")
+        self.assertFalse(client.connected)
+        self.assertEqual("disconnected", client.status()["state"])
+        self.assertTrue(client.status()["communication_lost"])
+        first_robot.rm_delete_robot_arm.assert_called_once_with()
+
+        second_robot = mock.Mock()
+        second_robot.rm_create_robot_arm.return_value = mock.Mock(id=2)
+        second_robot.rm_get_joint_degree.return_value = (0, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+        fake_mod = mock.Mock(
+            RoboticArm=mock.Mock(return_value=second_robot),
+            rm_event_callback_ptr=lambda fn: fn,
+            rm_thread_mode_e=mock.Mock(RM_TRIPLE_MODE_E=2),
+        )
+        with mock.patch("hardware.SDK_LIBRARY_PATH") as fake_lib, mock.patch.dict(
+            "sys.modules", {"Robotic_Arm.rm_robot_interface": fake_mod}
+        ):
+            fake_lib.is_file.return_value = True
+            joints = client.call("rm_get_joint_degree")
+        self.assertEqual([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], joints)
+        self.assertTrue(client.connected)
+        self.assertEqual("connected", client.status()["state"])
+        self.assertFalse(client.status()["communication_lost"])
+        self.assertIsNone(client.status()["last_connection_error"])
+
+    def test_sdk_error_classification_matches_realman_api2(self):
+        err_timeout = RealManSDKError("rm_start_drag_teach", -2)
+        self.assertTrue(err_timeout.transport_error)
+        self.assertTrue(err_timeout.ambiguous)
+        self.assertIn("timeout", str(err_timeout))
+
+        err_reject = RealManSDKError("rm_start_drag_teach", 1)
+        self.assertFalse(err_reject.transport_error)
+        self.assertFalse(err_reject.ambiguous)
+
+        err_device = RealManSDKError("rm_movej", -4)
+        self.assertFalse(err_device.ambiguous)
+        self.assertIn("arrival device", str(err_device))
+
+        err_gen = RealManSDKError("rm_movel_offset", -7)
+        self.assertFalse(err_gen.ambiguous)
+        self.assertIn("unsupported", str(err_gen))
+
+
+class RM75TrajectoryStoreTests(unittest.TestCase):
+    def test_fast_drag_preserved_and_playable_at_1x_and_1_5x_within_mechanical_limits(self):
+        from trajectory import analyze_recording
+        # Reproduces real RM75 hand-drag acceleration peak (767.65 deg/s^2 on J6 at 1x, 1727 deg/s^2 raw at 1.5x)
+        rows = [[0.0] * 5 + [v, 0.0] for v in (0.0, 0.0, 1.919125, 3.83825, 3.83825)]
+        self.assertAlmostEqual(analyze_recording(rows)["max_accel_deg_s2"], 767.65)
+        for speed in (0.5, 1.0):
+            with self.assertRaisesRegex(ValueError, "acceleration"):
+                validate_trajectory_dynamics(rows, speed_multiplier=speed, max_accel_percent=25)
+        validate_trajectory_dynamics(rows, speed_multiplier=0.25, max_accel_percent=25)
+
+        # TOPP schedule guarantees 1x and 1.5x are playable while capping scheduled accel <= 750 deg/s^2 (100% mechanical)
+        sched_1x = plan_playback_schedule(rows, speed_multiplier=1.0, max_speed_percent=100.0, max_accel_percent=100.0)
+        self.assertLessEqual(sched_1x["peak_scheduled_accel_deg_s2"], 750.0 + 1e-3)
+        sched_1_5x = plan_playback_schedule(rows, speed_multiplier=1.5, max_speed_percent=100.0, max_accel_percent=100.0)
+        self.assertTrue(sched_1_5x["rate_clamped"])
+        self.assertLessEqual(sched_1_5x["peak_scheduled_accel_deg_s2"], 750.0 + 1e-3)
+
+        # Corrupted teleport jump (15 deg in 50 ms = 300 deg/s > 180 deg/s J1 mechanical limit) still fails closed
+        with self.assertRaisesRegex(ValueError, "velocity"):
+            analyze_recording([[0.0] * 7, [15.0] + [0.0] * 6])
+        with self.assertRaisesRegex(ValueError, "velocity"):
+            plan_playback_schedule([[0.0] * 7, [15.0] + [0.0] * 6], speed_multiplier=1.0)
+
+    def test_store_lifecycle_uniqueness_recovery_and_checksum(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TrajectoryStore(tmp)
+            self.assertEqual([], store.list_trajectories())
+
+            rec = store.create("  取料动作_A  ", "192.168.1.18:8080")
+            self.assertEqual("取料动作_A", rec["name"])
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                store.create("取料动作_A", "192.168.1.18:8080")
+
+            # Simulate driver crash during active recording -> recovered as incomplete
+            reopened = TrajectoryStore(tmp)
+            listed = reopened.list_trajectories()
+            self.assertEqual(1, len(listed))
+            self.assertEqual("incomplete", listed[0]["state"])
+            self.assertIn("restarted", listed[0]["reason"])
+            with self.assertRaisesRegex(RuntimeError, "not complete"):
+                reopened.samples("取料动作_A")
+
+            self.assertEqual({"name": "取料动作_A", "state": "deleted"}, reopened.delete("取料动作_A"))
+            self.assertEqual([], reopened.list_trajectories())
+
+    def test_check_joints_enforces_seven_dof_and_rm75_limits(self):
+        self.assertEqual([0.0] * 7, check_joints([0] * 7))
+        with self.assertRaisesRegex(ValueError, "7 joint angles"):
+            check_joints([0.0] * 6)
+        with self.assertRaisesRegex(ValueError, "finite"):
+            check_joints([True, 0, 0, 0, 0, 0, 0])
+        with self.assertRaisesRegex(ValueError, "outside RM75 travel"):
+            check_joints([190.0, 0, 0, 0, 0, 0, 0])
+
+    def test_servo_playback_interpolates_accurately(self):
+        pts = [[0.0] * 7, [10.0] * 7, [20.0] * 7]
+        pb = ServoPlayback("demo", pts, 1.0)
+        self.assertEqual(2 * SAMPLE_MS, pb.duration_ms)
+        mid = pb.at(SAMPLE_MS / 2.0)
+        self.assertTrue(all(abs(v - 5.0) < 1e-6 for v in mid))
+        end = pb.at(pb.duration_ms)
+        self.assertTrue(all(abs(v - 20.0) < 1e-6 for v in end))
+
+    def test_dynamics_rejects_overspeed_and_sudden_reversal_spikes(self):
+        # Reproduce test1 jump: 44.23 deg in 50 ms = 884.6 deg/s on J1 (limit 180 deg/s)
+        jump_points = [
+            {"time_ms": 0, "joints_deg": [0.0] * 7},
+            {"time_ms": 50, "joints_deg": [44.23, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+            {"time_ms": 100, "joints_deg": [45.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+        ]
+        with self.assertRaisesRegex(ValueError, "joint1 velocity 884.60 deg/s"):
+            validate_trajectory_dynamics(jump_points)
+
+        # Sub-velocity-limit sudden reversal: +5 deg then -5 deg in 50 ms (100 deg/s < 180, but 4000 deg/s^2 > 600)
+        reversal_points = [
+            {"time_ms": 0, "joints_deg": [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+            {"time_ms": 50, "joints_deg": [15.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+            {"time_ms": 100, "joints_deg": [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+        ]
+        with self.assertRaisesRegex(ValueError, "sudden direction reversal / acceleration spike"):
+            validate_trajectory_dynamics(reversal_points)
+
+        # Smooth 50 deg/s constant motion (+2.5 deg per 50 ms): valid at 1x under 40% cap (72 deg/s), rejected at 2x (100 deg/s)
+        smooth_50 = [
+            {"time_ms": i * 50, "joints_deg": [i * 2.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+            for i in range(6)
+        ]
+        summary = validate_trajectory_dynamics(smooth_50, speed_multiplier=1.0, max_speed_percent=40.0, max_accel_percent=50.0)
+        self.assertAlmostEqual(50.0, summary["max_speed_deg_s"], places=2)
+        with self.assertRaisesRegex(ValueError, "max safe multiplier <= 1.44x"):
+            validate_trajectory_dynamics(smooth_50, speed_multiplier=2.0, max_speed_percent=40.0, max_accel_percent=50.0)
+
+    def test_panel_html_error_handling_and_bounded_manual_drag(self):
+        html = (ROOT / "tests" / "rm75_panel.html").read_text(encoding="utf-8")
+        self.assertIn("last.status==='error'", html)
+        self.assertIn("max_tracking_error_deg", html)
+
+        sim = SimulatedRM75Robot(auto_drag_motion=False)
+        sim.rm_start_drag_teach(0)
+        # Simulate abrupt UI slider whip to 90 deg; simulator slews smoothly
+        sim.set_drag_target([90.0, -40.0, 45.0, -60.0, 30.0, 20.0, -50.0])
+        samples = []
+        base = time.monotonic()
+        for idx in range(8):
+            sim._last_clock = base + idx * 0.05 - 0.05
+            with mock.patch("time.monotonic", return_value=base + idx * 0.05):
+                _, joints = sim.rm_get_joint_degree()
+            samples.append({"time_ms": idx * 50, "joints_deg": joints})
+        dynamics = validate_trajectory_dynamics(samples, speed_multiplier=1.0, max_speed_percent=20.0, max_accel_percent=25.0)
+        self.assertLessEqual(dynamics["max_speed_deg_s"], 36.0)
+
+
+class RM75TeachPluginIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.sim = SimulatedRM75Robot(speed_scale=30.0, auto_drag_motion=True)
+        self.sdk = self.sim.attach(RM75SDKClient({"arm_ip": "127.0.0.1", "tcp_port": 8080}))
+        self.completions: list[tuple[str, str, dict]] = []
+        self.cond = threading.Condition()
+
+        def notify(action_id: str, status: str, result: dict):
+            with self.cond:
+                self.completions.append((action_id, status, result))
+                self.cond.notify_all()
+
+        self.config = {
+            "safety": {
+                "max_speed_percent": 10,
+                "default_speed_percent": 5,
+                "target_tolerance_deg": 0.5,
+                "poll_interval_seconds": 0.01,
+                "start_grace_seconds": 0.1,
+                "stall_timeout_seconds": 1.0,
+            },
+            "teach": {
+                "enabled": True,
+                "data_dir": self.tmpdir.name,
+                "max_recording_s": 5.0,
+                "drag_start_timeout_s": 1.0,
+                "drag_exit_timeout_s": 2.0,
+                "stream_hz": 50.0,
+                "max_playback_speed_percent": 100.0,
+                "max_playback_accel_percent": 100.0,
+                "max_auto_approach_deg": 15.0,
+            },
+        }
+        self.arm = device.RM75Plugin(self.sdk.shared_client(), self.config, namespace="rm75")
+        self.arm._acp_callback = lambda aid, st, res: notify(aid, st, res)
+        self.teach = TeachPlugin(
+            self.sdk.exclusive_client(),
+            self.config,
+            namespace="rm75",
+            notify=notify,
+        )
+
+    def tearDown(self):
+        self.teach.shutdown()
+        self.tmpdir.cleanup()
+
+    def _wait_action(self, action_id: str, timeout: float = 5.0) -> tuple[str, dict]:
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            while time.monotonic() < deadline:
+                for aid, status, result in self.completions:
+                    if aid == str(action_id):
+                        return status, result
+                self.cond.wait(0.02)
+        self.fail(f"Timed out waiting for ACP completion of {action_id}; got {self.completions}")
+
+    def _record_sample_take(self, name: str = "pick_demo", duration_s: float = 0.18) -> dict:
+        started = self.teach.dispatch("start_trajectory", {"name": name, "confirm_motion": True})
+        self.assertEqual("running", started["state"])
+        status, res = self._wait_action(started["action_id"])
+        self.assertEqual("completed", status, res)
+        self.assertEqual("entered", res["drag"])
+        self.assertEqual("recording", self.teach.dispatch("info", {})["state"])
+
+        time.sleep(duration_s)
+        stopped = self.teach.dispatch("stop_trajectory", {"confirm_motion": True})
+        st2, res2 = self._wait_action(stopped["action_id"])
+        self.assertEqual("completed", st2, res2)
+        self.assertEqual("recorded", res2["state"])
+        self.assertGreaterEqual(res2["point_count"], 3)
+        return res2
+
+    def test_record_list_play_and_return_to_start(self):
+        summary = self._record_sample_take("pour_water", duration_s=0.2)
+        listed = self.teach.dispatch("list_trajectories", {})["trajectories"]
+        self.assertEqual(1, len(listed))
+        self.assertEqual("pour_water", listed[0]["name"])
+        self.assertEqual(summary["point_count"], listed[0]["point_count"])
+
+        # Displace arm within auto-approach limit (<= 15 deg) so play executes approach movej first
+        start_pose = self.teach.store.samples("pour_water")["points"][0]["joints_deg"]
+        displaced = [start_pose[0] + 12.0, *start_pose[1:]]
+        self.sim.joints = list(displaced)
+
+        play_resp = self.teach.dispatch(
+            "play",
+            {
+                "name": "pour_water",
+                "speed": "2x",
+                "approach_speed": "normal",
+                "return_to_start": "true",
+                "confirm_motion": True,
+            },
+        )
+        status, result = self._wait_action(play_resp["action_id"], timeout=8.0)
+        self.assertEqual("completed", status, result)
+        self.assertTrue(result["moved_to_start"])
+        self.assertTrue(result["returned_to_start"])
+        self.assertIn("final_max_error_deg", result)
+        self.assertIn("max_tracking_error_deg", result)
+        self.assertIn("mean_tracking_error_deg", result)
+        self.assertIn("elapsed_s", result)
+        self.assertLessEqual(result["final_max_error_deg"], 0.5)
+        for a, b in zip(self.sim.joints, start_pose):
+            self.assertAlmostEqual(a, b, delta=0.5)
+
+        deleted = self.teach.dispatch("delete_trajectory", {"name": "pour_water", "confirm_motion": True})
+        self.assertEqual("deleted", deleted["state"])
+        self.assertEqual([], self.teach.dispatch("list_trajectories", {})["trajectories"])
+
+    def test_pause_at_start_reserves_arm_against_joint_control_then_resumes(self):
+        self._record_sample_take("station_a", duration_s=0.16)
+        start_pose = self.teach.store.samples("station_a")["points"][0]["joints_deg"]
+        end_pose = self.teach.store.samples("station_a")["points"][-1]["joints_deg"]
+        self.sim.joints = [start_pose[0] + 10.0, *start_pose[1:]]
+
+        play_resp = self.teach.dispatch(
+            "play",
+            {
+                "name": "station_a",
+                "speed": "1x",
+                "pause_at_start": "true",
+                "confirm_motion": True,
+            },
+        )
+        status, result = self._wait_action(play_resp["action_id"])
+        self.assertEqual("cancelled", status)
+        self.assertEqual("paused_at_start", result["reason"])
+        self.assertEqual("paused_at_start", self.teach.dispatch("info", {})["state"])
+
+        # While paused_at_start, arm ownership is held: joint_control must be blocked!
+        with self.assertRaisesRegex(RuntimeError, "another motion is active"):
+            self.arm.dispatch("set", {"_tool_name": "joint_control", "joint1_deg": 0.0, "confirm_motion": True})
+
+        # Deleting while paused is also blocked
+        with self.assertRaisesRegex(RuntimeError, "stop active"):
+            self.teach.dispatch("delete_trajectory", {"name": "station_a", "confirm_motion": True})
+
+        resume_resp = self.teach.dispatch("resume", {"confirm_motion": True})
+        r_status, r_result = self._wait_action(resume_resp["action_id"])
+        self.assertEqual("completed", r_status, r_result)
+        for a, b in zip(self.sim.joints, end_pose):
+            self.assertAlmostEqual(a, b, delta=0.8)
+        self.assertFalse(self.teach.dispatch("info", {})["arm_reserved"])
+
+    def test_mid_stream_pause_and_resume_and_drift_guard(self):
+        self._record_sample_take("long_take", duration_s=0.45)
+        play_resp = self.teach.dispatch(
+            "play",
+            {"name": "long_take", "speed": "0.25x", "confirm_motion": True},
+        )
+        time.sleep(0.12)
+        pause_resp = self.teach.dispatch("pause", {"confirm_motion": True})
+        p_status, p_res = self._wait_action(pause_resp["action_id"], timeout=5.0)
+        self.assertEqual("completed", p_status, p_res)
+        self.assertEqual("paused", p_res["reason"])
+
+        play_st, play_res = self._wait_action(play_resp["action_id"], timeout=5.0)
+        self.assertEqual("cancelled", play_st)
+        self.assertEqual("paused", play_res["reason"])
+
+        # Resume cleanly to completion
+        res_resp = self.teach.dispatch("resume", {"confirm_motion": True})
+        r_status, r_res = self._wait_action(res_resp["action_id"], timeout=8.0)
+        self.assertEqual("completed", r_status, r_res)
+        self.assertEqual("ready", self.teach.dispatch("info", {})["state"])
+
+    def test_stop_motion_aborts_recording_without_confirm_motion(self):
+        started = self.teach.dispatch("start_trajectory", {"name": "aborted_take", "confirm_motion": True})
+        self._wait_action(started["action_id"])
+        time.sleep(0.12)
+
+        # Emergency stop hook calls stop_motion with empty args (no confirm_motion)
+        stop_resp = self.teach.dispatch("stop_motion", {})
+        st, res = self._wait_action(stop_resp["action_id"])
+        self.assertEqual("completed", st, res)
+        self.assertFalse(self.sim.in_drag)
+        self.assertFalse(self.teach.dispatch("info", {})["arm_reserved"])
+        rec = self.teach.store.load("aborted_take")
+        self.assertEqual("incomplete", rec["state"])
+
+    def test_safety_gates_and_checksum_tampering(self):
+        self._record_sample_take("checked_take", duration_s=0.15)
+        with self.assertRaisesRegex(ValueError, "confirm_motion"):
+            self.teach.dispatch("play", {"name": "checked_take"})
+
+        self.sdk.motion_enabled = False
+        with self.assertRaisesRegex(PermissionError, "RM_MOTION_ENABLED"):
+            self.teach.dispatch("play", {"name": "checked_take", "confirm_motion": True})
+        self.sdk.motion_enabled = True
+
+        # Tamper with samples.json on disk -> checksum error
+        samples_path = self.teach.store._directory("checked_take") / "samples.json"
+        payload = json.loads(samples_path.read_text(encoding="utf-8"))
+        payload["points"][0]["joints_deg"][0] += 1.0
+        samples_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        play_resp = self.teach.dispatch("play", {"name": "checked_take", "confirm_motion": True})
+        st, res = self._wait_action(play_resp["action_id"])
+        self.assertEqual("error", st)
+        self.assertIn("checksum mismatch", res["reason"])
+
+    def test_large_start_pose_deviation_requires_two_stage_confirmation(self):
+        self._record_sample_take("safe_station", duration_s=0.18)
+        start_pose = self.teach.store.samples("safe_station")["points"][0]["joints_deg"]
+        end_pose = self.teach.store.samples("safe_station")["points"][-1]["joints_deg"]
+        # Displace J1 by 32 deg (> 15 deg max_auto_approach_deg)
+        self.sim.joints = [start_pose[0] + 32.0, *start_pose[1:]]
+
+        # 1. Default one-shot play must reject before sending rm_movej
+        cmd_before = len(self.sim.commands)
+        p1 = self.teach.dispatch("play", {"name": "safe_station", "confirm_motion": True})
+        st1, res1 = self._wait_action(p1["action_id"])
+        self.assertEqual("error", st1)
+        self.assertIn("deviates 32.00 deg on joint1", res1["reason"])
+        movej_calls = [c for c in self.sim.commands[cmd_before:] if c[0] == "rm_movej"]
+        self.assertEqual([], movej_calls)
+
+        # 2. allow_large_approach=true without pause_at_start=true is rejected upfront
+        with self.assertRaisesRegex(ValueError, "requires pause_at_start=true"):
+            self.teach.dispatch(
+                "play",
+                {
+                    "name": "safe_station",
+                    "allow_large_approach": "true",
+                    "pause_at_start": "false",
+                    "confirm_motion": True,
+                },
+            )
+
+        # 3. Two-stage confirmation: Stage 1 moves to start and pauses; Stage 2 resumes playback
+        p2 = self.teach.dispatch(
+            "play",
+            {
+                "name": "safe_station",
+                "allow_large_approach": "true",
+                "pause_at_start": "true",
+                "confirm_motion": True,
+            },
+        )
+        st2, res2 = self._wait_action(p2["action_id"])
+        self.assertEqual("cancelled", st2)
+        self.assertEqual("paused_at_start", res2["reason"])
+        for a, b in zip(self.sim.joints, start_pose):
+            self.assertAlmostEqual(a, b, delta=0.5)
+
+        r2 = self.teach.dispatch("resume", {"confirm_motion": True})
+        st3, res3 = self._wait_action(r2["action_id"])
+        self.assertEqual("completed", st3, res3)
+        for a, b in zip(self.sim.joints, end_pose):
+            self.assertAlmostEqual(a, b, delta=0.5)
+
+    def test_controller_limits_fail_closed_on_read_error_or_tighter_bound(self):
+        self._record_sample_take("limit_take", duration_s=0.18)
+
+        # Controller limit read failure must NOT silently fall back to JOINT_LIMITS_DEG
+        self.sim.failure_method = "rm_get_joint_drive_min_pos"
+        p_fail = self.teach.dispatch("play", {"name": "limit_take", "confirm_motion": True})
+        st, res = self._wait_action(p_fail["action_id"])
+        self.assertEqual("error", st)
+        self.assertIn("rm_get_joint_drive_min_pos failed", res["reason"])
+
+        r_fail = self.teach.dispatch("start_trajectory", {"name": "blocked_rec", "confirm_motion": True})
+        st_r, res_r = self._wait_action(r_fail["action_id"])
+        self.assertEqual("error", st_r)
+        self.assertIn("rm_get_joint_drive_min_pos failed", res_r["reason"])
+        self.sim.failure_method = None
+
+        # Tighter controller max limit on J2 (+5 deg when trajectory starts near +15 deg) fails closed
+        self.sim.drive_max_pos[1] = 5.0
+        p_tight = self.teach.dispatch("play", {"name": "limit_take", "confirm_motion": True})
+        st_t, res_t = self._wait_action(p_tight["action_id"])
+        self.assertEqual("error", st_t)
+        self.assertIn("outside RM75 travel", res_t["reason"])
+
+    def test_disconnect_invalidates_handle_latches_ownership_and_recovers_after_stop(self):
+        self._record_sample_take("net_drop_take", duration_s=0.4)
+        start_pose = self.teach.store.samples("net_drop_take")["points"][0]["joints_deg"]
+        self.sim.joints = list(start_pose)
+
+        play_resp = self.teach.dispatch(
+            "play",
+            {"name": "net_drop_take", "speed": "0.25x", "confirm_motion": True},
+        )
+        time.sleep(0.08)
+
+        # Simulate Ethernet drop returning RealMan SDK code -1
+        self.sim.disconnected = True
+        self.sim.transport_error_code = -1
+
+        st, res = self._wait_action(play_resp["action_id"], timeout=5.0)
+        self.assertEqual("error", st)
+        self.assertIn("SDK code -1", res["reason"])
+        self.assertEqual("unknown", res.get("stop_state"))
+        self.assertFalse(self.sdk.connected)
+        self.assertEqual("disconnected", self.sdk.status()["state"])
+        self.assertTrue(self.sdk.status()["communication_lost"])
+
+        # Arm ownership MUST remain latched while stop cannot be confirmed!
+        info = self.teach.dispatch("info", {})
+        self.assertEqual("unknown", info["state"])
+        self.assertEqual("unknown", info["stop_state"])
+        self.assertTrue(info["arm_reserved"])
+
+        # Colleague's exclusive card (e.g. weigh) and joint_control must stay blocked
+        weigh_exclusive = self.sdk.exclusive_client()
+        self.assertFalse(weigh_exclusive.acquire(blocking=False))
+
+        # Calling stop_motion while still disconnected must report error/unknown, NOT stopped!
+        stop_while_down = self.teach.dispatch("stop_motion", {})
+        st_down, res_down = self._wait_action(stop_while_down["action_id"])
+        self.assertEqual("error", st_down)
+        self.assertEqual("unknown", res_down["stop_state"])
+        self.assertTrue(self.teach.dispatch("info", {})["arm_reserved"])
+
+        # Reconnect cable: new play is still blocked until stop_motion confirms rest (no auto-resume!)
+        self.sim.disconnected = False
+        with self.assertRaisesRegex(RuntimeError, "not yet confirmed"):
+            self.teach.dispatch("play", {"name": "net_drop_take", "confirm_motion": True})
+
+        # Explicit stop_motion reconnects SDK handle without container restart, confirms rest, releases lock
+        stop_ok = self.teach.dispatch("stop_motion", {})
+        st_ok, res_ok = self._wait_action(stop_ok["action_id"])
+        self.assertEqual("completed", st_ok, res_ok)
+        self.assertEqual("stopped", res_ok["stop_state"])
+        self.assertTrue(self.sdk.connected)
+        self.assertEqual("ready", self.teach.dispatch("info", {})["state"])
+        self.assertFalse(self.teach.dispatch("info", {})["arm_reserved"])
+
+        # Now another exclusive card (weigh / pick_place) can acquire the arm cleanly
+        self.assertTrue(weigh_exclusive.acquire(blocking=False))
+        with self.assertRaisesRegex(RuntimeError, "another arm operation is active"):
+            self.teach.dispatch("start_trajectory", {"name": "blocked_by_weigh", "confirm_motion": True})
+        weigh_exclusive.release()
+
+    def test_strict_final_tolerance_rejects_0_75_deg_error_when_tolerance_is_0_5(self):
+        self.teach.max_recording_s = 1.0
+        # Shorten settle timeout for fast unit verification of 0.75 deg > 0.5 deg tolerance
+        with mock.patch("teaching.SERVO_SETTLE_S", 0.35):
+            self._record_sample_take("precision_take", duration_s=0.16)
+            start_pose = self.teach.store.samples("precision_take")["points"][0]["joints_deg"]
+            self.sim.joints = list(start_pose)
+            self.sim.servo_gap_deg = 0.75
+
+            p_bad = self.teach.dispatch("play", {"name": "precision_take", "confirm_motion": True})
+            st, res = self._wait_action(p_bad["action_id"], timeout=5.0)
+            self.assertEqual("error", st)
+            self.assertIn("0.75 deg from final target (tolerance 0.5 deg)", res["reason"])
+
+    def test_recorder_aborts_on_discontinuous_joint_feedback_jump(self):
+        self.sim.auto_drag_motion = False
+        started = self.teach.dispatch("start_trajectory", {"name": "glitch_take", "confirm_motion": True})
+        self._wait_action(started["action_id"])
+        time.sleep(0.06)
+        # Inject an unphysical 45 deg encoder teleport during recording
+        with self.sim.lock:
+            self.sim.joints[0] += 45.0
+        # Wait for auto-end completion triggered by discontinuity guard
+        deadline = time.monotonic() + 3.0
+        auto_err = None
+        with self.cond:
+            while time.monotonic() < deadline:
+                for aid, st, res in self.completions:
+                    if aid.startswith("rm75_teach_recording_") and st == "error":
+                        auto_err = res
+                        break
+                if auto_err is not None:
+                    break
+                self.cond.wait(0.02)
+        self.assertIsNotNone(auto_err, self.completions)
+        self.assertEqual("incomplete", auto_err["state"])
+        self.assertIn("discontinuous joint1 feedback jump", auto_err["reason"])
+        self.assertFalse(self.sim.in_drag)
+        self.assertFalse(self.teach.dispatch("info", {})["arm_reserved"])
+
+    def test_stop_motion_detects_hung_worker_and_keeps_arm_reserved(self):
+        self.teach.drag_exit_timeout_s = 0.05
+        release_hung = threading.Event()
+        hung_thread = threading.Thread(target=lambda: release_hung.wait(3.0), daemon=True)
+        hung_thread.start()
+        try:
+            self.teach._acquire_arm()
+            with self.teach._lock:
+                self.teach._active = {
+                    "action_id": "fake_hung_job",
+                    "action": "play",
+                    "stage": "playing",
+                    "cancel": threading.Event(),
+                    "pause": threading.Event(),
+                    "thread": hung_thread,
+                    "moving": False,
+                    "submitted": True,
+                }
+            # Patch join timeout margin so the test completes in ~0.1s instead of 5s
+            orig_join = hung_thread.join
+            hung_thread.join = lambda timeout=None: orig_join(0.05)
+            stop_resp = self.teach.dispatch("stop_motion", {})
+            st, res = self._wait_action(stop_resp["action_id"], timeout=3.0)
+            self.assertEqual("error", st)
+            self.assertIn("did not terminate within stop deadline", res["reason"])
+            self.assertEqual("stop_failed", res["stop_state"])
+            self.assertTrue(self.teach.dispatch("info", {})["arm_reserved"])
+        finally:
+            release_hung.set()
+            hung_thread.join(1.0)
+            self.teach._stop_unconfirmed = False
+            if self.teach._owns_arm:
+                self.teach._release_arm()
+
+    def test_ambiguous_start_drag_disconnect_latches_ownership_until_drag_exit_confirmed(self):
+        # Simulate controller receiving rm_start_drag_teach (arm enters drag) while TCP reply drops (-2).
+        orig_start_drag = self.sim.rm_start_drag_teach
+
+        def drop_after_entering_drag(trajectory_record=0):
+            rc = orig_start_drag(trajectory_record)
+            self.assertEqual(0, rc)
+            self.sim.disconnected = True
+            self.sim.transport_error_code = -2
+            return -2
+
+        self.sim.rm_start_drag_teach = drop_after_entering_drag
+        try:
+            started = self.teach.dispatch("start_trajectory", {"name": "drop_on_drag", "confirm_motion": True})
+            st, res = self._wait_action(started["action_id"])
+        finally:
+            self.sim.rm_start_drag_teach = orig_start_drag
+
+        self.assertEqual("error", st)
+        self.assertIn("SDK code -2", res["reason"])
+        self.assertEqual("unknown", res.get("stop_state"))
+        self.assertTrue(self.sim.in_drag)
+        self.assertFalse(self.sdk.connected)
+
+        info = self.teach.dispatch("info", {})
+        self.assertEqual("unknown", info["state"])
+        self.assertEqual("unknown", info["stop_state"])
+        self.assertEqual("uncertain", info["drag_state"])
+        self.assertTrue(info["drag_cleanup_required"])
+        self.assertTrue(info["arm_reserved"])
+
+        # Sibling exclusive card (e.g. colleague's weigh card) MUST remain blocked while drag exit is unconfirmed.
+        weigh_exclusive = self.sdk.exclusive_client()
+        self.assertFalse(weigh_exclusive.acquire(blocking=False))
+
+        # Reconnect cable: new play/start still blocked until stop_motion/stop_trajectory exits drag & confirms rest.
+        self.sim.disconnected = False
+        with self.assertRaisesRegex(RuntimeError, "previous drag exit is not yet confirmed"):
+            self.teach.dispatch("start_trajectory", {"name": "blocked_new", "confirm_motion": True})
+
+        stop_resp = self.teach.dispatch("stop_motion", {})
+        st_rec, res_rec = self._wait_action(stop_resp["action_id"])
+        self.assertEqual("completed", st_rec, res_rec)
+        self.assertEqual("stopped", res_rec["stop_state"])
+        self.assertFalse(self.sim.in_drag)
+        self.assertEqual("ready", self.teach.dispatch("info", {})["state"])
+        self.assertEqual("none", self.teach.dispatch("info", {})["drag_state"])
+        self.assertFalse(self.teach.dispatch("info", {})["arm_reserved"])
+        self.assertTrue(weigh_exclusive.acquire(blocking=False))
+        weigh_exclusive.release()
+
+    def test_ambiguous_start_drag_before_arm_entered_recovers_when_gen3_returns_code_1(self):
+        # Cable drops BEFORE controller enters drag (rm_start_drag_teach returns -1, sim.in_drag stays False).
+        orig_start_drag = self.sim.rm_start_drag_teach
+        orig_stop_drag = self.sim.rm_stop_drag_teach
+
+        def drop_before_drag(trajectory_record=0):
+            self.sim.disconnected = True
+            self.sim.transport_error_code = -1
+            return -1
+
+        def gen3_reject_stop_when_not_in_drag():
+            if not self.sim.in_drag:
+                return 1
+            return orig_stop_drag()
+
+        self.sim.rm_start_drag_teach = drop_before_drag
+        self.sim.rm_stop_drag_teach = gen3_reject_stop_when_not_in_drag
+        try:
+            started = self.teach.dispatch("start_trajectory", {"name": "drop_before_drag", "confirm_motion": True})
+            st, res = self._wait_action(started["action_id"])
+            self.assertEqual("error", st)
+            self.assertTrue(self.teach.dispatch("info", {})["arm_reserved"])
+            self.assertFalse(self.sim.in_drag)
+
+            # Reconnect cable: stop_motion must recover cleanly via slow_stop + rest verification even if
+            # Gen-3 replies code 1 ("not in drag") to rm_stop_drag_teach.
+            self.sim.disconnected = False
+            stop_resp = self.teach.dispatch("stop_motion", {})
+            st2, res2 = self._wait_action(stop_resp["action_id"])
+            self.assertEqual("completed", st2, res2)
+            self.assertEqual("stopped", res2["stop_state"])
+            self.assertFalse(self.teach.dispatch("info", {})["arm_reserved"])
+            self.assertEqual("ready", self.teach.dispatch("info", {})["state"])
+        finally:
+            self.sim.rm_start_drag_teach = orig_start_drag
+            self.sim.rm_stop_drag_teach = orig_stop_drag
+
+    def test_ambiguous_movej_and_first_canfd_disconnect_latch_ownership(self):
+        self._record_sample_take("ack_drop_take", duration_s=0.18)
+        start_pose = self.teach.store.samples("ack_drop_take")["points"][0]["joints_deg"]
+
+        # Case A: rm_movej starts motion then drops ACK (-2)
+        self.sim.joints = [start_pose[0] + 10.0, *start_pose[1:]]
+        orig_movej = self.sim.rm_movej
+
+        def drop_movej_ack(joint, v, r=0, connect=0, block=0):
+            rc = orig_movej(joint, v, r, connect, block)
+            self.assertEqual(0, rc)
+            self.sim.disconnected = True
+            self.sim.transport_error_code = -2
+            return -2
+
+        self.sim.rm_movej = drop_movej_ack
+        try:
+            p1 = self.teach.dispatch("play", {"name": "ack_drop_take", "confirm_motion": True})
+            st1, res1 = self._wait_action(p1["action_id"])
+        finally:
+            self.sim.rm_movej = orig_movej
+
+        self.assertEqual("error", st1)
+        self.assertEqual("unknown", res1.get("stop_state"))
+        self.assertTrue(self.teach.dispatch("info", {})["arm_reserved"])
+        self.assertFalse(self.sdk.exclusive_client().acquire(blocking=False))
+
+        self.sim.disconnected = False
+        s1 = self.teach.dispatch("stop_motion", {})
+        st_s1, res_s1 = self._wait_action(s1["action_id"])
+        self.assertEqual("completed", st_s1, res_s1)
+        self.assertFalse(self.teach.dispatch("info", {})["arm_reserved"])
+
+        # Case B: already at start pose -> very first rm_movej_canfd packet drops ACK (-1)
+        self.sim.joints = list(start_pose)
+        orig_canfd = self.sim.rm_movej_canfd
+
+        def drop_first_canfd_ack(joint, follow=False, expand=0.0, trajectory_mode=0, radio=0):
+            rc = orig_canfd(joint, follow, expand, trajectory_mode, radio)
+            self.assertEqual(0, rc)
+            self.sim.disconnected = True
+            self.sim.transport_error_code = -1
+            return -1
+
+        self.sim.rm_movej_canfd = drop_first_canfd_ack
+        try:
+            p2 = self.teach.dispatch("play", {"name": "ack_drop_take", "confirm_motion": True})
+            st2, res2 = self._wait_action(p2["action_id"])
+        finally:
+            self.sim.rm_movej_canfd = orig_canfd
+
+        self.assertEqual("error", st2)
+        self.assertEqual("unknown", res2.get("stop_state"))
+        self.assertTrue(self.teach.dispatch("info", {})["arm_reserved"])
+        self.assertFalse(self.sdk.exclusive_client().acquire(blocking=False))
+
+        self.sim.disconnected = False
+        s2 = self.teach.dispatch("stop_motion", {})
+        st_s2, res_s2 = self._wait_action(s2["action_id"])
+        self.assertEqual("completed", st_s2, res_s2)
+        self.assertFalse(self.teach.dispatch("info", {})["arm_reserved"])
+
+    def test_stop_motion_during_active_playback_preserves_ownership_and_stops_cleanly(self):
+        self._record_sample_take("stop_mid_play", duration_s=0.45)
+        start_pose = self.teach.store.samples("stop_mid_play")["points"][0]["joints_deg"]
+        self.sim.joints = list(start_pose)
+
+        play_resp = self.teach.dispatch(
+            "play",
+            {"name": "stop_mid_play", "speed": "0.25x", "confirm_motion": True},
+        )
+        time.sleep(0.1)
+        stop_resp = self.teach.dispatch("stop_motion", {})
+
+        st_stop, res_stop = self._wait_action(stop_resp["action_id"], timeout=5.0)
+        self.assertEqual("completed", st_stop, res_stop)
+        self.assertEqual("stopped", res_stop["stop_state"])
+
+        st_play, res_play = self._wait_action(play_resp["action_id"], timeout=5.0)
+        self.assertEqual("cancelled", st_play, res_play)
+        self.assertEqual("ready", self.teach.dispatch("info", {})["state"])
+        self.assertFalse(self.teach.dispatch("info", {})["arm_reserved"])
+
+    def test_teach_does_not_interfere_with_colleague_weigh_card_during_interrupt_hooks(self):
+        # Simulate colleague's WeighPlugin holding exclusive arm ownership.
+        weigh_client = self.sdk.exclusive_client()
+        self.assertTrue(weigh_client.acquire(blocking=False))
+        try:
+            info = self.teach.dispatch("info", {})
+            self.assertFalse(info["arm_reserved"])
+            self.assertTrue(info["arm_reserved_by_other"])
+
+            cmd_before = len(self.sim.commands)
+            with self.assertRaisesRegex(RuntimeError, "another arm operation is active"):
+                self.teach.dispatch("start_trajectory", {"name": "blocked_by_weigh", "confirm_motion": True})
+
+            # Agent Core fans out on_interrupt_motion / on_interrupt_all to teach.stop_motion while weigh owns the arm.
+            stop_resp = self.teach.dispatch("stop_motion", {})
+            st, res = self._wait_action(stop_resp["action_id"], timeout=3.0)
+            self.assertEqual("completed", st, res)
+            self.assertTrue(res["already_idle"])
+            self.assertEqual("idle", res["stop_state"])
+            self.assertEqual("teach_idle_arm_owned_by_other_card", res["reason"])
+
+            # Verify teach issued ZERO motion/stop SDK commands while weigh owned the arm.
+            writes = [
+                c[0]
+                for c in self.sim.commands[cmd_before:]
+                if c[0] in ("rm_set_arm_slow_stop", "rm_stop_drag_teach", "rm_start_drag_teach", "rm_movej", "rm_movej_canfd")
+            ]
+            self.assertEqual([], writes)
+            # Verify weigh still holds exclusive ownership and can execute its own commands cleanly.
+            self.assertEqual(0, weigh_client.command("rm_set_arm_slow_stop"))
+        finally:
+            weigh_client.release()
+
+        self.assertFalse(self.teach.dispatch("info", {})["arm_reserved_by_other"])
+
+    def test_brisk_drag_plays_smoothly_at_1x_and_1_5x_up_to_mechanical_limit(self):
+        # Construct a brisk drag trajectory matching real-hardware test_real_04 / test_real_03 peaks
+        # (J5 speed ~75 deg/s, raw accel ~780 deg/s^2 at 1x -> ~1755 deg/s^2 raw at 1.5x).
+        points = []
+        q5 = 0.0
+        v5 = 0.0
+        for idx in range(16):
+            t = idx * 0.05
+            # Smooth brisk S-flick on J5 peaking above 750 deg/s^2 raw 1x accel
+            target_v = 75.0 * (1.0 if 3 <= idx <= 9 else 0.0)
+            dv = max(-3.9, min(3.9, (target_v - v5)))
+            v5 += dv
+            if idx > 0:
+                q5 += v5 * 0.05
+            points.append({"time_ms": idx * SAMPLE_MS, "joints_deg": [0.0, 15.0, 0.0, -45.0, round(q5, 4), 30.0, 0.0]})
+
+        rec = self.teach.store.create("brisk_real_drag", "127.0.0.1:8080")
+        samples_path = self.teach.store._directory("brisk_real_drag") / "samples.json"
+        payload = {
+            "version": 1,
+            "robot_model": "rm75-6f-v",
+            "arm_dof": 7,
+            "sample_ms": SAMPLE_MS,
+            "points": points,
+        }
+        samples_path.write_text(json.dumps(payload), encoding="utf-8")
+        rec.update(
+            state="recorded",
+            end_reason="stop_trajectory",
+            point_count=len(points),
+            duration_s=round((len(points) - 1) * SAMPLE_MS / 1000.0, 3),
+            samples_sha256=hashlib.sha256(samples_path.read_bytes()).hexdigest(),
+        )
+        self.teach.store.save(rec)
+
+        # Also test raw 0.001 RPM/s firmware unit conversion (100000 -> 600 deg/s^2) on drive_max_acc
+        self.sim.drive_max_acc = [100000.0, 100000.0, 125000.0, 125000.0, 125000.0, 125000.0, 125000.0]
+
+        for tier in ("1x", "1.5x"):
+            self.sim.joints = list(points[0]["joints_deg"])
+            resp = self.teach.dispatch(
+                "play",
+                {"name": "brisk_real_drag", "speed": tier, "confirm_motion": True},
+            )
+            st, res = self._wait_action(resp["action_id"], timeout=8.0)
+            self.assertEqual("completed", st, (tier, res))
+            self.assertLessEqual(res["final_max_error_deg"], 0.5)
+            for a, b in zip(self.sim.joints, points[-1]["joints_deg"]):
+                self.assertAlmostEqual(a, b, delta=0.5)
+
+
+if __name__ == "__main__":
+    unittest.main()
