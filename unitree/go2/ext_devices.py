@@ -14,6 +14,7 @@ import re
 import subprocess
 import threading
 import time
+import uuid
 from typing import Any, Optional
 from pathlib import Path
 
@@ -27,6 +28,9 @@ from std_msgs.msg import Header
 from sensor_msgs.msg import CompressedImage
 from audio_msgs.msg import AudioChunk
 
+import body_mount
+import camera_specs
+
 log = logging.getLogger(__name__)
 
 _LOW_LAT_QOS = QoSProfile(
@@ -37,6 +41,8 @@ _LOW_LAT_QOS = QoSProfile(
 )
 
 JPEG_QUALITY = 80
+# Share a failed probe across the immediate config/start pair for one camera.
+INTRINSICS_RETRY_SECONDS = 5.0
 
 # Preferred pixel format order when auto-selecting
 _FOURCC_PRIORITY = ['MJPG', 'H264', 'YUYV']
@@ -152,6 +158,14 @@ def _realsense_usb_path(device_path: str) -> str:
         # A failed node must not abort discovery of other connected cameras.
         return ''
     return ''
+
+
+def _usb_serial(usb_path: str) -> str:
+    """Identify the current camera without opening the SDK or exposing its serial."""
+    try:
+        return (Path(usb_path) / 'serial').read_text().strip()
+    except (OSError, UnicodeError):
+        return ''
 
 
 def _enumerate_ext_cameras() -> list[dict]:
@@ -707,14 +721,52 @@ class _StereoCameraNode:
 class ExtCameraPlugin:
     PREFIX = "ext_camera"
 
-    def __init__(self, plugin_cfg: dict, namespace: str, executor):
+    def __init__(self, plugin_cfg: dict, namespace: str, executor, network_iface: str = ''):
         self._namespace = namespace
         self._executor = executor
+        self._network_iface = network_iface
         self._lock = threading.RLock()
         self._nodes = {}
         self._instance_configs = {}
         self._sessions = {}
+        self._intrinsics = {}  # (usb_path, serial) -> (factory dict or error, retry deadline)
+        self._probing = set()  # camera keys with a probe in flight
+        self._seen_realsense = set()
         self._available_devices = _enumerate_ext_cameras()
+        # A measured RealSense mount enables the dynamic depth body_mount;
+        # a malformed one is reported and treated as not measured.
+        self._mount = self._mount_error = self._mount_epoch = None
+        try:
+            self._mount = body_mount.parse_config((plugin_cfg or {}).get('realsense_mount'))
+        except ValueError as exc:
+            self._mount_error = str(exc)
+            log.warning(f'[ext_camera] {exc}; depth body_mount disabled')
+        self._remember_realsense(self._available_devices)
+        if self._mount:
+            log.warning('[ext_camera] Experimental body_mount: IMU tilt signs were checked on a real Go2 '
+                        'on 2026-12-21 and 2026-12-25. Extrinsic accuracy is not validated. '
+                        'Verify floor projection on this robot before navigating.')
+            self._mount_epoch = f'go2-ext-camera-{uuid.uuid4().hex[:12]}'
+
+    def _remember_realsense(self, devices):
+        # One measured mount cannot describe several cameras. Remember every camera
+        # seen so a later V4L2 scan that misses one cannot re-enable the mount.
+        identities = {
+            serial or device['usb_path']
+            for device in devices
+            if device.get('realsense') and device.get('usb_path')
+            for serial in [_usb_serial(device['usb_path'])]
+        }
+        self._seen_realsense.update(identities)
+        if self._mount and len(self._seen_realsense) > 1:
+            self._mount = self._mount_epoch = None
+            self._mount_error = (
+                'realsense_mount describes one camera, but several RealSense cameras were seen. '
+                'The mount is disabled; keep only the measured camera and restart the driver.'
+            )
+            log.warning('[ext_camera] %s', self._mount_error)
+            for session in self._sessions.values():
+                session.drop_mount()
 
     def get_tools(self) -> list:
         devices = [{"const": d["path"], "title": f"{d['name']} ({d['path']})"}
@@ -755,26 +807,112 @@ class ExtCameraPlugin:
         topic = f"/{self._namespace}/ext_camera/{instance_id.replace('-', '_')}/{channel}" if instance_id else ''
         return [{'topic': topic, 'format': 'image/depth-zlib' if channel == 'depth' else 'image/jpeg'}]
 
+    def _camera_info(self, cfg, topic_out):
+        """Declaration of the current output, answered whether or not it streams."""
+        topic = topic_out[0]['topic']
+        if not topic or not cfg:
+            # Never configured: no camera was selected, so there is nothing to declare.
+            return [], None
+        channel = cfg.get('channel', 'rgb')
+        # Another instance's V4L2 scan can temporarily miss this node.
+        usb_path = cfg.get('realsense_usb_path')
+        realsense = bool(usb_path)
+        if channel == 'rgb':
+            width, height = cfg.get('width'), cfg.get('height')
+        else:
+            from realsense import WIDTH as width, HEIGHT as height
+        factory = None
+        if realsense:
+            serial = _usb_serial(usb_path)
+            key = (usb_path, serial)
+            if not serial:
+                factory = 'RealSense USB serial unavailable'
+            elif key in self._probing:
+                factory = 'RealSense intrinsics probe in progress; query info again'
+            elif key not in self._intrinsics:
+                factory = 'No intrinsics cached for this camera; re-run config/start'
+            else:
+                factory, _ = self._intrinsics[key]
+        error = factory if isinstance(factory, str) else None
+        if isinstance(factory, dict):
+            factory = factory['rgb'].get(f'{width}x{height}') if channel == 'rgb' else factory.get(channel)
+        else:
+            factory = None
+        try:
+            return [camera_specs.declaration(topic=topic, format=topic_out[0]['format'],
+                                             channel=channel, namespace=self._namespace,
+                                             width=width, height=height, realsense=realsense,
+                                             factory=factory, mount_epoch=self._mount_epoch)], error
+        except ValueError as exc:
+            return [], str(exc)
+
+    def _read_intrinsics(self, instance_id, args, devices):
+        """Probe the selected RealSense before `dispatch` takes the lock.
+
+        A probe can take seconds; holding the lock for it would stall `info`
+        for every other instance.
+        Agent Core reads `camera_info` from `info` once just before starting
+        consumers, so returning early would start navi without intrinsics.
+        """
+        with self._lock:
+            path = args.get('device_path') or self._instance_configs.get(instance_id, {}).get('device_path')
+            self._available_devices = devices
+            device = next((d for d in devices if d['path'] == path), None) if path else (
+                devices[0] if devices else None)
+            usb_path = (device or {}).get('usb_path')
+            if not device or not device.get('realsense') or not usb_path:
+                return
+            serial = _usb_serial(usb_path)
+            key = (usb_path, serial)
+            if not serial or key in self._probing:
+                return
+            if key in self._intrinsics:
+                _, retry_at = self._intrinsics[key]
+                if retry_at is None or time.monotonic() < retry_at:
+                    return
+            self._probing.add(key)
+        from realsense import read_intrinsics
+        try:
+            result = read_intrinsics(usb_path)
+        except Exception as exc:  # Declared as unknown; never blocks streaming.
+            result = f'RealSense intrinsics unavailable: {exc}'
+            log.warning(f'[ext_camera] {result}')
+        with self._lock:
+            self._probing.discard(key)
+            # Unplug/replug can race the out-of-process probe.
+            if _usb_serial(usb_path) == serial:
+                retry_at = time.monotonic() + INTRINSICS_RETRY_SECONDS if isinstance(result, str) else None
+                self._intrinsics[key] = (result, retry_at)
+
     def _info(self, instance_id):
         cfg = self._instance_configs.get(instance_id, {})
         channel = cfg.get('channel', 'rgb')
         info = (self._nodes[instance_id]._status_dict() if instance_id in self._nodes else {'state': 'idle'})
-        return {**info, 'channel': channel, 'device_path': cfg.get('device_path', ''),
-                'topic_in': [], 'topic_out': self._topic(instance_id, channel),
-                'available_devices': self._available_devices,
-                'active_instances': list(self._nodes)}
+        topic_out = self._topic(instance_id, channel)
+        camera_info, error = self._camera_info(cfg, topic_out)
+        result = {**info, 'channel': channel, 'device_path': cfg.get('device_path', ''),
+                  'topic_in': [], 'topic_out': topic_out, 'camera_info': camera_info,
+                  'available_devices': self._available_devices,
+                  'active_instances': list(self._nodes)}
+        if error:
+            result['camera_info_error'] = error
+        if channel == 'depth':
+            result['realsense_mount'] = {'configured': self._mount is not None,
+                                         'measured_on': (self._mount or {}).get('measured_on'),
+                                         'error': self._mount_error}
+        return result
 
-    def _validate(self, cfg):
+    def _validate(self, cfg, devices):
         cfg = dict(cfg)
         channel = cfg.setdefault('channel', 'rgb')
         if channel not in ('rgb', 'depth', 'infrared'):
             raise ValueError('channel must be rgb, depth or infrared')
-        self._available_devices = _enumerate_ext_cameras()
-        path = cfg.get('device_path') or (self._available_devices[0]['path'] if self._available_devices else '')
-        device = next((d for d in self._available_devices if d['path'] == path), None)
+        path = cfg.get('device_path') or (devices[0]['path'] if devices else '')
+        device = next((d for d in devices if d['path'] == path), None)
         if device is None:
             raise ValueError('Selected external camera is unavailable')
         cfg['device_path'] = path
+        cfg['realsense_usb_path'] = device.get('usb_path') if device.get('realsense') else None
         if channel != 'rgb':
             if not device.get('realsense') or not device.get('usb_path'):
                 raise ValueError('depth/infrared requires a RealSense camera with a resolvable physical USB path')
@@ -790,6 +928,7 @@ class ExtCameraPlugin:
                 raise ValueError('RGB resolution must be WIDTHxHEIGHT')
             if device.get('resolutions') and resolution not in device['resolutions']:
                 raise ValueError('RGB resolution is not advertised by the selected camera')
+            cfg['width'], cfg['height'] = map(int, resolution.split('x'))
             fmt = cfg.setdefault('pixel_format', 'auto')
             if fmt != 'auto' and fmt not in device.get('formats', []):
                 raise ValueError('RGB pixel_format is not advertised by the selected camera')
@@ -802,18 +941,26 @@ class ExtCameraPlugin:
                 other_cfg = self._instance_configs[other]
                 if other != instance_id and other_cfg['channel'] == 'rgb' and other_cfg['device_path'] == cfg['device_path']:
                     raise ValueError('RGB device is already in use by another instance')
-            width, height = map(int, cfg['resolution'].split('x'))
             return _ExtCameraNode(device['path'], device['name'], self._namespace, instance_id,
-                                  fps=cfg['fps'], width=width, height=height,
+                                  fps=cfg['fps'], width=cfg['width'], height=cfg['height'],
                                   pixel_format=cfg['pixel_format'], available_formats=device['formats'])
         from realsense import RealSenseSession
         usb_path = device['usb_path']
         if usb_path not in self._sessions:
-            self._sessions[usb_path] = RealSenseSession(self._namespace, usb_path)
+            mount = ({'matrix': body_mount.body_from_optical(self._mount), 'epoch': self._mount_epoch}
+                     if self._mount else None)
+            self._sessions[usb_path] = RealSenseSession(self._namespace, usb_path, mount=mount,
+                                                        network_iface=self._network_iface)
         return _StereoCameraNode(self._sessions[usb_path], instance_id, channel)
 
     def dispatch(self, action, args):
         instance_id = args.get('instance_id', '')
+        if action in ('config', 'start'):
+            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,127}', instance_id):
+                raise ValueError('A valid instance_id is required')
+            # One V4L2 snapshot for the probe and validation, outside the plugin lock.
+            devices = _enumerate_ext_cameras()
+            self._read_intrinsics(instance_id, args, devices)
         with self._lock:
             if action == 'info':
                 return self._info(instance_id)
@@ -827,15 +974,14 @@ class ExtCameraPlugin:
                 return self._info(instance_id)
             if action not in ('config', 'start'):
                 return None
-            if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,127}', instance_id):
-                raise ValueError('A valid instance_id is required')
+            self._remember_realsense(devices)
             if any(key != instance_id and key.replace('-', '_') == instance_id.replace('-', '_')
                    for key in self._instance_configs):
                 raise ValueError('instance_id collides with an existing ROS topic')
             supplied = {k: v for k, v in args.items() if k in
                         ('channel', 'device_path', 'device_name', 'fps', 'resolution', 'pixel_format')}
             previous = self._instance_configs.get(instance_id, {})
-            cfg, device = self._validate({**previous, **supplied})
+            cfg, device = self._validate({**previous, **supplied}, devices)
             changed = cfg != previous
             node = self._nodes.get(instance_id)
             if node is not None and changed:

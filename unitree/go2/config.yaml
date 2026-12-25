@@ -11,6 +11,20 @@ plugins:
     enabled: true
   loco:
     enabled: true
+  # 给 navi 等导航策略用的连续速度输入（motus.control/1 twist）。需要 loco 也启用。
+  loco_servo:
+    enabled: true
+    expected_hz: 10
+    dry_run: true  # 默认空跑，和 S10 Pro 一致；画布 ⚙ 里关掉后重新启动才驱动底盘。
+    rotate_only: false
+    # 只有站立/行走状态才执行速度指令；只有没接底盘的台架才需要关。
+    require_standing: true
+    speed_preset: normal  # 前后速度上限：slow=0.30、normal=0.60 m/s。
+    min_vx: 0.25  # m/s，向规划器声明的最低稳定前进速度；2026-12-21 一台 Go2 实测 0.20 m/s 持续 3 s 只前进 0.09 m。不做最低速度补偿。
+    min_wz: 0.0  # rad/s，向规划器声明的最小稳定转向；未实测。
+    linear_acceleration: 2.5  # m/s²，低于 min_vx × expected_hz（默认 2.5）时不会更慢。
+    angular_acceleration: 2.0  # rad/s²，转向步长不低于 min_wz。
+    wz_limit: 1.0  # rad/s，不超过本卡的转向上限。
   obstacles_avoid:
     enabled: true
   camera:
@@ -44,3 +58,9 @@ plugins:
     enabled: true
   ext_camera:
     enabled: true
+    # RealSense 相对机身中心（base_link，躯干中心）的安装位置，用于给 navi 发
+    # 动态 body_mount（地面投影外参），让它按高度滤掉地面。必须在这台狗上实测：
+    #   forward_m 向前、left_m 向左、up_m 向上（米，量到镜头），pitch_down_deg 向下俯角（度），
+    #   measured_on 实测日期。未实测时保持 null：不声明 body_mount，navi 退回 2D 模式。
+    # 在本机确认机身倾斜时地面仍投影到约 0 m 之前，导航部署保持 null。
+    realsense_mount: null

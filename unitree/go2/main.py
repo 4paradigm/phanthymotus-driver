@@ -31,12 +31,15 @@ import signal
 import socket
 import sys
 import threading
+import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import yaml
 
 import rclpy
+import rclpy.exceptions
 import rclpy.executors
 
 from unitree_sdk2py.core.channel import ChannelFactoryInitialize
@@ -71,6 +74,7 @@ def _resolve_namespace(cfg: dict) -> str:
 class Go2DeviceBundle:
     def __init__(self, cfg: dict, namespace: str, executor, rpc_proxy: RpcProxy, network_iface: str = "eth0"):
         self._plugins: list = []
+        self.loco_servo = None
         self._rpc_proxy = rpc_proxy
         plugins_cfg = cfg.get("plugins", {})
 
@@ -91,9 +95,25 @@ class Go2DeviceBundle:
 
         if plugins_cfg.get("loco", {}).get("enabled", False):
             from device import LocoStatePlugin, LocoPlugin
-            self._plugins.append(LocoStatePlugin(plugins_cfg["loco"], namespace, executor))
-            self._plugins.append(LocoPlugin(plugins_cfg["loco"], namespace, executor, rpc_proxy))
+            loco_state = LocoStatePlugin(plugins_cfg["loco"], namespace, executor)
+            loco = LocoPlugin(plugins_cfg["loco"], namespace, executor, rpc_proxy)
+            self._plugins.append(loco_state)
+            self._plugins.append(loco)
             print("[bundle] LocoStatePlugin + LocoPlugin loaded")
+
+            # Stream-shaped twin of loco, for navi and other policies. Built
+            # here because it shares loco's RpcProxy and arbitrates with it.
+            if plugins_cfg.get("loco_servo", {}).get("enabled", False):
+                from common.config_errors import ConfigErrorAdapter
+                from loco_servo import LocoServoPlugin
+                self.loco_servo = LocoServoPlugin(
+                    plugins_cfg["loco_servo"], namespace, executor, rpc_proxy,
+                    loco_plugin=loco, state_source=loco_state)
+                # Rejected settings come back as JSON-RPC errors, as on S10 Pro.
+                self._plugins.append(ConfigErrorAdapter(self.loco_servo))
+                print("[bundle] LocoServoPlugin loaded")
+        elif plugins_cfg.get("loco_servo", {}).get("enabled", False):
+            print("[bundle] LocoServoPlugin skipped: it needs loco enabled")
 
         if plugins_cfg.get("obstacles_avoid", {}).get("enabled", False):
             from device import ObstaclesAvoidPlugin
@@ -147,7 +167,8 @@ class Go2DeviceBundle:
         external_camera = None
         if plugins_cfg.get("ext_camera", {}).get("enabled", False):
             from ext_devices import ExtCameraPlugin
-            external_camera = ExtCameraPlugin(plugins_cfg["ext_camera"], namespace, executor)
+            external_camera = ExtCameraPlugin(plugins_cfg["ext_camera"], namespace, executor,
+                                             network_iface=network_iface)
             self._plugins.append(external_camera)
             print("[bundle] ExtCameraPlugin loaded")
 
@@ -353,6 +374,36 @@ def _start_registration(mcp_port: int, name: str, category: str):
     threading.Thread(target=_run, daemon=True, name="register").start()
 
 
+_SPIN_ERROR_LIMIT = 10  # About one 500 ms loco_servo watchdog interval at 50 ms per retry.
+
+
+def _spin_forever(executor, ok, recoverable, on_fault, sleep=time.sleep):
+    # Keep spinning after errors because loco_servo's watchdog runs on this thread.
+    errors = consecutive = 0
+    last_logged_type = None
+    while ok():
+        try:
+            executor.spin_once(timeout_sec=0.1)
+        except Exception as exc:
+            if not ok():
+                return
+            errors += 1
+            consecutive += 1
+            if type(exc) is not last_logged_type or errors % 100 == 0:
+                print(f"[bundle] spin_once error #{errors}:\n{traceback.format_exc()}", end="", flush=True)
+                last_logged_type = type(exc)
+            broken = consecutive >= _SPIN_ERROR_LIMIT
+            if broken or not isinstance(exc, recoverable):
+                # Retry an unconfirmed StopMove even if the ROS timer cannot run.
+                try:
+                    on_fault(f"ROS 收消息线程异常：{type(exc).__name__}: {exc}", broken)
+                except Exception:
+                    print(f"[bundle] on_fault failed:\n{traceback.format_exc()}", end="", flush=True)
+            sleep(0.05)
+        else:
+            consecutive = 0
+
+
 def main():
     global _bundle
 
@@ -396,11 +447,10 @@ def main():
     # every spawned subprocess silently lost stdout. SDK prints are now gated at
     # source (UNITREE_RPC_DEBUG), so no redirection is needed.
 
-    # RPC Proxy — runs SportClient + ObstaclesAvoidClient + VuiClient + VideoClient + MotionSwitcherClient
-    # in a subprocess to avoid GIL contention.
+    # Isolate sport from slow RPCs and both workers from driver GIL contention.
     rpc_iface = iface if dds_ok else network_iface
     rpc_proxy = RpcProxy(network_iface=rpc_iface)
-    print("[bundle] RpcProxy subprocess started (sport, obstacles_avoid, vui, video, motion_switcher)")
+    print("[bundle] RpcProxy workers started (sport and all other clients separately)")
 
     # ROS2
     rclpy.init()
@@ -409,9 +459,12 @@ def main():
     _bundle = Go2DeviceBundle(cfg, namespace, executor, rpc_proxy, network_iface=rpc_iface)
     _bundle.start_all()
 
+    def _on_fault(reason, broken):
+        if _bundle.loco_servo is not None:
+            _bundle.loco_servo.receive_fault(reason, broken)
+
     def _spin():
-        while rclpy.ok():
-            executor.spin_once(timeout_sec=0.1)
+        _spin_forever(executor, rclpy.ok, rclpy.exceptions.InvalidHandle, _on_fault)
 
     spin_thread = threading.Thread(target=_spin, daemon=True, name="bundle_spin")
     spin_thread.start()

@@ -449,6 +449,12 @@ class VuiPlugin:
 
 # ── LocoStatePlugin (sensor) ─────────────────────────────────────────────────
 
+# The FSM is cached at full rt/sportmodestate DDS rate. Across six navi runs on
+# 2026-12-21 the 10 Hz /ubuntu/loco/state relay had 102 ms median, 124 ms max gaps.
+# The servo watchdog covers about four worst-case relay periods.
+POSTURE_MAX_AGE_S = 0.5
+
+
 class _LocoStateNode(Node):
     """Subscribes to DDS rt/sportmodestate and republishes at 10Hz to ROS2."""
 
@@ -459,6 +465,9 @@ class _LocoStateNode(Node):
         self._topic = topic
         self._pub = self.create_publisher(String, topic, _LOW_LAT_QOS)
         self._last_pub_time = 0.0
+        # Latest FSM code at full DDS rate, for loco_servo's posture gate.
+        self.last_fsm = None
+        self.last_fsm_at = float("-inf")
 
         try:
             from unitree_sdk2py.core.channel import ChannelSubscriber
@@ -471,6 +480,11 @@ class _LocoStateNode(Node):
 
     def _on_state(self, msg) -> None:
         now = time.monotonic()
+        try:
+            self.last_fsm = int(msg.error_code)
+            self.last_fsm_at = now
+        except Exception:
+            pass
         if now - self._last_pub_time < self._THROTTLE_INTERVAL:
             return
         self._last_pub_time = now
@@ -516,6 +530,38 @@ class LocoStatePlugin:
             "topic_out": [{"topic": self._topic, "format": "data/json"}],
         }
 
+    def latest_fsm(self):
+        """(FSM code or None, age in seconds) from rt/sportmodestate."""
+        node = self._node
+        if node.last_fsm is None:
+            return None, float("inf")
+        return node.last_fsm, time.monotonic() - node.last_fsm_at
+
+    def legs_locked(self):
+        """Return whether the last received FSM code says the legs are locked.
+
+        StopMove releases stand lock, so none may be sent to a dog last seen locked,
+        however old that state is. A stale state alone does not count as locked,
+        because a dog last seen walkable may still be walking and must be stopped.
+        Remaining gap: legs locked after the state stalled are not known to be
+        locked, so a stop then still unlocks them.
+        """
+        code, _age = self.latest_fsm()
+        return code in _GO2_LOCKED_FSM
+
+    def standing_problem(self, max_age_s=POSTURE_MAX_AGE_S):
+        """Return why the dog is not known to be freshly standing, or None."""
+        code, age = self.latest_fsm()
+        if code is None:
+            return "没有可用的 rt/sportmodestate 运动状态，拒绝速度命令"
+        if age < 0 or age > max_age_s:
+            return f"运动状态已过期（{max(0.0, age):.2f}s），拒绝速度命令"
+        if code not in _GO2_MOVABLE_FSM:
+            name = _GO2_STATE_CODES.get(code, "unknown")
+            return (f"机器狗当前状态码 {code}（{name}），不是站立/行走状态，拒绝速度命令。"
+                    "趴着时先用 loco 的 stand_up 站起来，再用 balance_stand 解除锁定")
+        return None
+
     def start(self) -> None:
         pass
 
@@ -542,16 +588,55 @@ _GO2_STATE_CODES = {
     2011: "handstand", 2012: "front_flip", 2013: "back_flip", 2014: "left_flip",
     2016: "cross_step", 2017: "upright",
 }
+# FSM codes in which a Move is a walk. Anything else, including cross_step,
+# upright and any code this table does not know, refuses loco_servo commands.
+_GO2_MOVABLE_FSM = frozenset({100, 1013, 1015, 1016, 1017, 2007, 2010})
+# In the 2026-12-22 robot test, StopMove released stand lock (1002 -> 100).
+# We include damping (1001) as a precaution because its response was not measured.
+_GO2_LOCKED_FSM = frozenset({1001, 1002})
 
 
 class LocoPlugin:
     """Go2 locomotion control via SportClient RPC — exposes 4 tools."""
     PREFIX = "loco"
 
+    # Preference actions for the completeness test. Dispatch checks only _MOTION_ACTIONS.
+    _NON_MOTION = {"speed_level", "switch_joystick", "auto_recovery_set",
+                   "auto_recovery_get"}
+    # Actions below actually command the chassis and pause loco_servo first.
+    _MOTION_ACTIONS = {
+        "move", "stop_move", "balance_stand", "stand_up", "stand_down",
+        "recovery_stand", "damp", "euler", "free_walk", "free_bound",
+        "free_jump", "free_avoid", "classic_walk", "walk_upright",
+        "cross_step", "trot_run", "static_walk", "economic_gait",
+        "switch_avoid_mode", "hello", "stretch", "content", "heart",
+        "scrape", "sit", "rise_sit", "pose", "dance1", "dance2",
+        "front_flip", "back_flip", "left_flip", "front_jump",
+        "front_pounce", "hand_stand",
+    }
+    # Still allowed when loco_servo cannot confirm its own stop.
+    _STOP_ACTIONS = {"stop_move", "damp"}
+
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy):
         self._proxy = rpc_proxy
         self._continuous_move_lock = threading.Lock()
         self._continuous_move_stop: threading.Event | None = None
+        self._servo = None
+        self._latched_moving = False
+        # Motion commands in flight; loco_servo will not start or resume meanwhile.
+        self._claims_lock = threading.Lock()
+        self._claims = 0
+
+    def attach_servo(self, servo) -> None:
+        self._servo = servo
+
+    def is_moving(self) -> bool:
+        """Whether a loco motion command or move is in progress."""
+        with self._continuous_move_lock:
+            continuous = self._continuous_move_stop is not None
+        with self._claims_lock:
+            claimed = self._claims > 0
+        return continuous or self._latched_moving or claimed
 
     def get_tools(self) -> list:
         return [self._loco_tool(), self._switch_gait_tool(), self._gesture_tool(), self._acrobatics_tool()]
@@ -630,7 +715,7 @@ class LocoPlugin:
                     "trot_run":          {"params": [],       "description": "Regular running mode — max 3.7m/s (⚠️ DANGEROUS, no terrain adaptation)"},
                     "static_walk":       {"params": [],       "description": "Regular walking mode — elegant but no terrain adaptation"},
                     "economic_gait":     {"params": [],       "description": "Economy/battery-saving mode — ~4h on single battery"},
-                    "switch_avoid_mode": {"params": [],       "description": "Disable front/rear obstacle dodging when joystick not pushed (in avoid mode)"},
+                    "switch_avoid_mode": {"params": [],       "description": "Disable front/rear obstacle dodging when joystick not pushed (in avoid mode, pauses loco_servo)"},
                 },
             },
         }
@@ -701,8 +786,17 @@ class LocoPlugin:
         pass
 
     def stop(self) -> None:
+        self._stop_move()
+
+    def _stop_move_rpc(self) -> int:
+        ret = self._proxy.StopMove()
+        if ret == 0:
+            self._latched_moving = False
+        return ret
+
+    def _stop_move(self) -> int:
         self._stop_continuous_move()
-        self._proxy.StopMove()
+        return self._stop_move_rpc()
 
     def _stop_continuous_move(self) -> bool:
         with self._continuous_move_lock:
@@ -719,6 +813,7 @@ class LocoPlugin:
         stop_event = threading.Event()
         with self._continuous_move_lock:
             self._continuous_move_stop = stop_event
+            self._latched_moving = True
 
         def run() -> None:
             failed = False
@@ -730,7 +825,7 @@ class LocoPlugin:
                     stop_event.wait(0.1)
             finally:
                 if failed:
-                    self._proxy.StopMove()
+                    self._stop_move_rpc()
                 with self._continuous_move_lock:
                     if self._continuous_move_stop is stop_event:
                         self._continuous_move_stop = None
@@ -743,7 +838,24 @@ class LocoPlugin:
             return {"state": "ready"}
         if action == "stop":
             return {"state": "idle"}
+        if self._servo is None or action not in self._MOTION_ACTIONS:
+            return self._dispatch(action, args)
+        # An explicit instruction outranks a streaming policy, as on the S10
+        # Pro: pause loco_servo under its lifecycle lock, then claim the
+        # chassis so the stream cannot start or resume until this returns.
+        with self._servo.chassis_lifecycle:
+            error = self._servo.pause_for_explicit_command(f"loco.{action}")
+            if error and action not in self._STOP_ACTIONS:
+                return error
+            with self._claims_lock:
+                self._claims += 1
+        try:
+            return self._dispatch(action, args)
+        finally:
+            with self._claims_lock:
+                self._claims -= 1
 
+    def _dispatch(self, action: str, args: dict) -> dict | None:
         # ── loco tool actions ──
         if action == "move":
             vx   = max(-2.5, min(3.8, float(args.get("vx",   0))))
@@ -753,14 +865,15 @@ class LocoPlugin:
             duration = args.get("duration")
             if duration is None:
                 if self._stop_continuous_move():
-                    self._proxy.StopMove()
+                    self._stop_move_rpc()
                 ret = self._proxy.Move(vx, vy, vyaw_rps)
+                if ret == 0:
+                    self._latched_moving = any((vx, vy, vyaw_rps))
                 return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps}
 
             duration = float(duration)
             if duration == 0:
-                self._stop_continuous_move()
-                ret = self._proxy.StopMove()
+                ret = self._stop_move()
                 return {"ret": ret, "status": "stopped", "duration": 0}
             if duration < -1:
                 return {"ret": -1, "message": "duration must be -1, 0, or a positive number"}
@@ -768,11 +881,12 @@ class LocoPlugin:
                 return self._start_continuous_move(vx, vy, vyaw_rps, vyaw_dps)
 
             if self._stop_continuous_move():
-                self._proxy.StopMove()
+                self._stop_move_rpc()
             ret = self._proxy.Move(vx, vy, vyaw_rps)
             if ret != 0:
                 return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
 
+            self._latched_moving = True
             try:
                 deadline = time.monotonic() + duration
                 while time.monotonic() < deadline:
@@ -782,11 +896,10 @@ class LocoPlugin:
                         if ret != 0:
                             return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
             finally:
-                self._proxy.StopMove()
+                self._stop_move_rpc()
             return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw_dps, "duration": duration}
         elif action == "stop_move":
-            self._stop_continuous_move()
-            ret = self._proxy.StopMove()
+            ret = self._stop_move()
             return {"ret": ret}
         elif action == "balance_stand":
             ret = self._proxy.BalanceStand()
@@ -796,12 +909,16 @@ class LocoPlugin:
             return {"ret": ret}
         elif action == "stand_down":
             ret = self._proxy.StandDown()
+            if ret == 0:
+                self._latched_moving = False
             return {"ret": ret}
         elif action == "recovery_stand":
             ret = self._proxy.RecoveryStand()
             return {"ret": ret}
         elif action == "damp":
             ret = self._proxy.Damp()
+            if ret == 0:
+                self._latched_moving = False
             return {"ret": ret}
         elif action == "euler":
             roll = max(-math.degrees(0.75), min(math.degrees(0.75), float(args.get("roll", 0))))

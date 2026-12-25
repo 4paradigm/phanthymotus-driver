@@ -1856,6 +1856,18 @@ reads `min_magnitude` at negotiation and raises its own ceilings off it
 (`plugins/navi/policy.py::adopt_limits`) — that is the pattern to copy, not a
 number to hard-code.
 
+### `dry_run` — say when commands are swallowed
+
+In dry run, add `dry_run: true` to the `control_interface` returned by `start` and
+`info`. When live, omit it or set it to `false`. This optional, additive status
+hint sets no limits and grants no permissions. `parse_descriptor` ignores it
+during validation. When `dry_run` is `true`, navi warns that commands are accepted
+and counted but the robot will not move.
+Only an operator may disable dry run, so keep that action out of `x-action-params`.
+The R1, G1, AS2W, Bumi, Tianyi 2.0 and Go2 cards report it.
+`deep_robotics/s10_pro` does not yet, so a missing key does not prove that a
+card is live.
+
 ### `footprint` — declare the space your robot occupies
 
 Optional, and additive to `motus.control/1`: an existing consumer that has never
@@ -2454,6 +2466,14 @@ may publish several ports and a consumer may have several inputs, so neither sid
 can join on list position — and joining on the upstream *card's name* would undo
 the reason cards dispatch inputs by what they carry.
 
+S10 Pro and Go2 depth ports use optional `vendor` fields to describe the depth
+grid (`registered_view` is `camera_front` on S10 Pro and `infrared_left` on Go2,
+both with `depth_aligned_to_rgb: false`), optical-axis depth (`depth_quantity: optical_z`,
+`depth_unit: mm`, `invalid_depth_value: 0`) and, on Go2 when factory intrinsics
+are available, the SDK's distortion model (`realsense_distortion_model`).
+Consumers must accept declarations without these fields, which navi ignores
+because it uses `registration_to_color` for registration.
+
 ### How it reaches a consumer
 
 Returned from the camera tool's `info()`. agent-core already calls `info()` on
@@ -2487,6 +2507,8 @@ is handed its *consumer's* action space). Two consequences worth knowing:
 Checklist before you call it done:
 
 - [ ] every camera tool's `info()` carries a `camera_info` entry for its topic
+      once a camera is selected. An instance without a configured camera returns
+      an empty list.
 - [ ] unmeasured lenses report `half_fov_rad: null` with `source: "unknown"`
 - [ ] `half_fov_rad` is the **half** angle (`build()` refuses a full one, but
       only when it exceeds 90 deg — below that nothing can catch the mistake)
@@ -2494,6 +2516,62 @@ Checklist before you call it done:
 - [ ] the spec module is listed in the bundle's Dockerfile `COPY` lines
       (`tests/test_dockerfile_copies.py` checks this)
 - [ ] a unit test calls `parse()` on every declaration the driver can emit
+
+## Camera mounts (`motus.camera_mount/1`)
+
+The depth port's `camera_info` describes the lens. Its optional
+`vendor.body_mount` describes a topic carrying the transform from the
+camera optical frame to a ground-projected body frame. Omit the mount
+when the installation is unknown. Once a dynamic mount is declared,
+`navi` can wait for a usable pair or stop if it cannot obtain one.
+
+### Declaration on the depth port
+
+The reader is `phanthymotus/actucore/plugins/navi/camera.py`, functions `mount_topic` and `capture_mount`.
+It checks the following fields on the depth entry.
+
+| Under `vendor` | Meaning |
+|---|---|
+| `frame_id`, `clock_id` | Nonempty optical frame and measurement clock identifiers. |
+| `clock_reference` | Nonempty `domain_id` identifying the clock domain, with both `clock_id` and `timestamp_basis` set to `host_realtime`. |
+| `timestamp_semantics` | `source_capture_mapped`. The frame carries the capture time mapped to the host clock. |
+| `body_mount` | Nonempty `topic` and the identity fields below. |
+
+Each sample repeats these eight fields from `vendor.body_mount` exactly:
+
+- `schema` = `motus.camera_mount/1`, `mode` = `dynamic` or `static`,
+  `length_unit` = `m`, `transform_direction` = `body_from_camera`.
+- `parent_frame` = `base_footprint`, or `base_link` / `body` with
+  `origin: ground_projected` in the declaration. The resulting z coordinate
+  must be height above the ground. `child_frame` equals `vendor.frame_id`.
+- `epoch` and `version` are nonempty strings. Samples from a different
+  declaration must not be paired with current frames.
+
+### Measurements and failure handling
+
+Publish JSON in `std_msgs/String` on the declared topic. An `available`
+sample carries a finite 4×4 rigid `matrix` mapping camera points into the
+declared parent frame. Its rotation is orthonormal with determinant +1 and
+the last row is `[0, 0, 0, 1]`. The reader treats accuracy as validated
+only if both declaration and measurement set `accuracy_validated: true`.
+
+- **Dynamic.** Publish the sample before its depth frame. Use the same
+  positive integer `stamp_ns` as the frame's capture stamp, set
+  `stamp_source` to `measurement` and copy `vendor.clock_id` into `clock_id`.
+  Processing time cannot substitute for a missing capture stamp.
+- **Unavailable.** Report `status: unavailable` and the reason. A zero
+  stamp cannot form a dynamic pair. For a valid stamped frame the reader
+  can accept a nested `previous_measurement` with a rigid matrix and its
+  original positive `stamp_ns` no later than the frame stamp. Any repeated
+  identity, clock, stamp source or source fields must agree with the outer
+  sample. Never re-date an older transform. Go2 omits this optional fallback.
+- **Static.** A fixed transform can omit `stamp_ns` or use a nonnegative
+  integer. If present, `clock_id` must match the declaration. An unavailable
+  static sample supplies no transform.
+
+Before enabling height filtering, check the projected floor at level and
+tilted body poses on the target robot. The schema cannot verify physical
+mount alignment, IMU signs or the meaning of a vendor's height reading.
 
 ## LiDAR Scans (`motus.scan/1`)
 

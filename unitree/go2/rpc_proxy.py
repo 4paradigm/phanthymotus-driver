@@ -5,7 +5,9 @@ The driver process has many threads (ROS2 executor, camera capture, mic capture,
 causing severe GIL contention. CycloneDDS listener callbacks (which need the GIL) get
 starved, so RPC responses arrive >5s late or timeout entirely.
 
-Running RPC calls in a subprocess with minimal threads avoids this entirely.
+Separate subprocesses keep RPC callbacks away from the driver's busy threads.
+Sport has its own worker so slow calls such as snapshots cannot delay Move or
+StopMove. All other clients share a second worker.
 """
 
 import multiprocessing
@@ -13,73 +15,85 @@ import threading
 import time
 
 
+DEFAULT_RPC_TIMEOUT_S = 15.0
+
+
+def _execute_rpc(client, cmd, cmd_queue):
+    """Run one SDK method and return its paired reply."""
+    method = cmd.get("method")
+    if cmd["client"] == "sport":
+        remaining = cmd["deadline"] - time.monotonic()
+        if remaining <= 0:
+            # Keep the last stop even if its caller has already timed out.
+            if method not in ("StopMove", "Damp") or not cmd_queue.empty():
+                return {"id": cmd["id"], "error": "request expired", "expired": True}
+            timeout = 0.5
+        else:
+            timeout = max(0.05, min(10.0, remaining))
+        client.SetTimeout(timeout)
+
+    result = getattr(client, method)(*cmd.get("args", []), **cmd.get("kwargs", {}))
+    return {"id": cmd["id"], "result": result}
+
+
 def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.Queue,
-                network_iface: str):
-    """Subprocess: holds dedicated RPC clients, processes commands sequentially."""
+                network_iface: str, lane: str):
+    """Process one lane of RPC commands sequentially.
+
+    Deadlines use the parent's time.monotonic() values, so the worker must run
+    on the same host.
+    """
     # Spawned child: fresh interpreter, does not inherit the parent's sys.stdout.
     from common import logsafe
     logsafe.install(check_fd=False)
-    from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelPublisher
-    from unitree_sdk2py.go2.sport.sport_client import SportClient
-    from unitree_sdk2py.go2.obstacles_avoid.obstacles_avoid_client import ObstaclesAvoidClient
-    from unitree_sdk2py.go2.vui.vui_client import VuiClient
-    from unitree_sdk2py.go2.video.video_client import VideoClient
-    from unitree_sdk2py.comm.motion_switcher.motion_switcher_client import MotionSwitcherClient
-    from unitree_sdk2py.a2.audio.audio_client import AudioClient
+    from unitree_sdk2py.core.channel import ChannelFactoryInitialize
 
     ChannelFactoryInitialize(0, network_iface)
 
-    sport = SportClient()
-    sport.SetTimeout(10.0)
-    sport.Init()
+    def _init(client, timeout=10.0):
+        client.SetTimeout(timeout)
+        client.Init()
+        return client
 
-    obstacles_avoid = ObstaclesAvoidClient()
-    obstacles_avoid.SetTimeout(10.0)
-    obstacles_avoid.Init()
+    if lane == "sport":
+        from unitree_sdk2py.go2.sport.sport_client import SportClient
+        clients = {"sport": _init(SportClient())}
+    else:
+        from unitree_sdk2py.core.channel import ChannelPublisher
+        from unitree_sdk2py.go2.obstacles_avoid.obstacles_avoid_client import ObstaclesAvoidClient
+        from unitree_sdk2py.go2.vui.vui_client import VuiClient
+        from unitree_sdk2py.go2.video.video_client import VideoClient
+        from unitree_sdk2py.comm.motion_switcher.motion_switcher_client import MotionSwitcherClient
+        from unitree_sdk2py.a2.audio.audio_client import AudioClient
 
-    vui = VuiClient()
-    vui.SetTimeout(10.0)
-    vui.Init()
+        clients = {
+            "obstacles_avoid": _init(ObstaclesAvoidClient()),
+            "vui": _init(VuiClient()),
+            "video": _init(VideoClient()),
+            "motion_switcher": _init(MotionSwitcherClient(), 5.0),
+            "audio": _init(AudioClient()),
+        }
 
-    video = VideoClient()
-    video.SetTimeout(10.0)
-    video.Init()
+        # AudioHub megaphone publisher (in subprocess to avoid GIL issues in main process)
+        from unitree_sdk2py.idl.unitree_api.msg.dds_ import (
+            Request_, RequestHeader_, RequestIdentity_, RequestLease_, RequestPolicy_,
+        )
+        audiohub_pub = ChannelPublisher("rt/api/audiohub/request", Request_)
+        audiohub_pub.Init()
 
-    motion_switcher = MotionSwitcherClient()
-    motion_switcher.SetTimeout(5.0)
-    motion_switcher.Init()
+        def _audiohub_send(api_id, parameter_dict):
+            import json as _json
+            identity = RequestIdentity_(id=int(time.time() * 1000) % 2147483648, api_id=api_id)
+            lease = RequestLease_(id=0)
+            policy = RequestPolicy_(priority=0, noreply=False)
+            header = RequestHeader_(identity=identity, lease=lease, policy=policy)
+            req = Request_(header=header, parameter=_json.dumps(parameter_dict), binary=[])
+            audiohub_pub.Write(req)
 
-    audio = AudioClient()
-    audio.SetTimeout(10.0)
-    audio.Init()
-
-    # AudioHub megaphone publisher (in subprocess to avoid GIL issues in main process)
-    from unitree_sdk2py.idl.unitree_api.msg.dds_ import (
-        Request_, RequestHeader_, RequestIdentity_, RequestLease_, RequestPolicy_,
-    )
-    audiohub_pub = ChannelPublisher("rt/api/audiohub/request", Request_)
-    audiohub_pub.Init()
-
-    def _audiohub_send(api_id, parameter_dict):
-        import json as _json
-        identity = RequestIdentity_(id=int(time.time() * 1000) % 2147483648, api_id=api_id)
-        lease = RequestLease_(id=0)
-        policy = RequestPolicy_(priority=0, noreply=False)
-        header = RequestHeader_(identity=identity, lease=lease, policy=policy)
-        req = Request_(header=header, parameter=_json.dumps(parameter_dict), binary=[])
-        audiohub_pub.Write(req)
-
-    clients = {
-        "sport": sport,
-        "obstacles_avoid": obstacles_avoid,
-        "vui": vui,
-        "video": video,
-        "motion_switcher": motion_switcher,
-        "audio": audio,
-    }
+        clients["audiohub"] = _audiohub_send
 
     time.sleep(0.5)
-    print("[RpcWorker] ready (Go2: sport, obstacles_avoid, vui, video, motion_switcher, audio, audiohub)", flush=True)
+    print(f"[RpcWorker] ready (Go2: {', '.join(clients)})", flush=True)
 
     while True:
         try:
@@ -89,14 +103,19 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
         if cmd is None:
             break
 
+        request_id = cmd["id"]
         client_name = cmd.get("client")
-        method = cmd.get("method")
-        args = cmd.get("args", [])
-        kwargs = cmd.get("kwargs", {})
 
         try:
+            client = clients.get(client_name)
+            if client is None:
+                result_queue.put({"id": request_id, "error": f"unknown client: {client_name}"})
+                continue
+
             # Special handling for audiohub commands
             if client_name == "audiohub":
+                args = cmd.get("args", [])
+                kwargs = cmd.get("kwargs", {})
                 api_id = args[0] if args else kwargs.get("api_id", 0)
                 param = args[1] if len(args) > 1 else kwargs.get("param", {})
                 if api_id == 4003 and isinstance(param, bytes):
@@ -108,56 +127,86 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
                     chunks = [b64_data[i:i+chunk_size] for i in range(0, len(b64_data), chunk_size)]
                     total = len(chunks)
                     for i, chunk in enumerate(chunks, 1):
-                        _audiohub_send(4003, {
+                        client(4003, {
                             "current_block_size": len(chunk),
                             "block_content": chunk,
                             "current_block_index": i,
                             "total_block_number": total,
                         })
                         time.sleep(0.01)
-                    result_queue.put({"result": 0})
                 else:
-                    _audiohub_send(api_id, param)
-                    result_queue.put({"result": 0})
+                    client(api_id, param)
+                result_queue.put({"id": request_id, "result": 0})
                 continue
 
-            client = clients.get(client_name)
-            if client is None:
-                result_queue.put({"error": f"unknown client: {client_name}"})
-                continue
-            fn = getattr(client, method)
-            result = fn(*args, **kwargs)
-            result_queue.put({"result": result})
+            result_queue.put(_execute_rpc(client, cmd, cmd_queue))
         except Exception as e:
-            result_queue.put({"error": str(e)})
+            result_queue.put({"id": request_id, "error": str(e)})
 
 
-class RpcProxy:
-    """Proxy that forwards RPC calls to a subprocess, avoiding GIL contention."""
+class _RpcLane:
+    """One worker with its own queues and one caller at a time."""
 
-    def __init__(self, network_iface: str = "eth0"):
-        ctx = multiprocessing.get_context("spawn")
+    def __init__(self, ctx, network_iface: str, lane: str):
         self._cmd_q = ctx.Queue()
         self._result_q = ctx.Queue()
         self._proc = ctx.Process(
             target=_rpc_worker,
-            args=(self._cmd_q, self._result_q, network_iface),
+            args=(self._cmd_q, self._result_q, network_iface, lane),
             daemon=True,
         )
         self._proc.start()
         self._lock = threading.Lock()
+        self._request_id = 0
 
-    def _call(self, client: str, method: str, *args, timeout: float = 15.0, **kwargs):
-        with self._lock:
-            self._cmd_q.put({"client": client, "method": method, "args": args, "kwargs": kwargs})
-            try:
-                r = self._result_q.get(timeout=timeout)
-            except Exception:
+    def _call(self, client: str, method: str, *args, timeout: float = DEFAULT_RPC_TIMEOUT_S, **kwargs):
+        lock_timeout = kwargs.pop("_lock_timeout", None)
+        # A short timeout covers lock wait and RPC, so set the deadline before acquiring.
+        # Default calls wait indefinitely for the lock and time only the RPC.
+        if timeout < DEFAULT_RPC_TIMEOUT_S or lock_timeout is not None:
+            deadline = time.monotonic() + timeout
+            wait = timeout if lock_timeout is None else min(timeout, lock_timeout)
+            if not self._lock.acquire(timeout=wait):
                 return None
+        else:
+            self._lock.acquire()
+            deadline = time.monotonic() + timeout
+        try:
+            self._request_id += 1
+            # Linux CLOCK_MONOTONIC is system-wide, so the worker can compare this deadline.
+            self._cmd_q.put({"id": self._request_id, "client": client, "method": method,
+                             "args": args, "kwargs": kwargs, "deadline": deadline})
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                try:
+                    r = self._result_q.get(timeout=remaining)
+                except Exception:
+                    return None
+                # A timed-out call can still finish in the worker.
+                if r["id"] == self._request_id:
+                    break
             if "error" in r:
-                print(f"[RpcProxy] {client}.{method} error: {r['error']}", flush=True)
+                if not r.get("expired"):
+                    print(f"[RpcProxy] {client}.{method} error: {r['error']}", flush=True)
                 return None
             return r["result"]
+        finally:
+            self._lock.release()
+
+
+class RpcProxy:
+    """Keep sport RPCs independent of all other SDK calls."""
+
+    def __init__(self, network_iface: str = "eth0"):
+        ctx = multiprocessing.get_context("spawn")
+        self._sport = _RpcLane(ctx, network_iface, "sport")
+        self._other = _RpcLane(ctx, network_iface, "other")
+
+    def _call(self, client: str, method: str, *args, timeout: float = DEFAULT_RPC_TIMEOUT_S, **kwargs):
+        lane = self._sport if client == "sport" else self._other
+        return lane._call(client, method, *args, timeout=timeout, **kwargs)
 
     def _call_code(self, client: str, method: str, *args, **kwargs) -> int:
         """For methods that return a single int code."""
@@ -179,11 +228,18 @@ class RpcProxy:
         return result
 
     def stop(self):
-        try:
-            self._cmd_q.put(None)
-            self._proc.join(timeout=3)
-        except Exception:
-            pass
+        # Signal both workers before waiting for either to finish.
+        lanes = (self._sport, self._other)
+        for lane in lanes:
+            try:
+                lane._cmd_q.put(None)
+            except Exception:
+                pass
+        for lane in lanes:
+            try:
+                lane._proc.join(timeout=3)
+            except Exception:
+                pass
 
     # ── SportClient interface ─────────────────────────────────────────────────
 
@@ -193,8 +249,10 @@ class RpcProxy:
     def BalanceStand(self):
         return self._call_code("sport", "BalanceStand")
 
-    def StopMove(self):
-        return self._call_code("sport", "StopMove")
+    def StopMove(self, timeout: float = DEFAULT_RPC_TIMEOUT_S):
+        # Keep the historical bounded 15 s default while other default calls
+        # acquire the queue lock without a timeout.
+        return self._call_code("sport", "StopMove", timeout=timeout, _lock_timeout=timeout)
 
     def StandUp(self):
         return self._call_code("sport", "StandUp")
@@ -208,8 +266,8 @@ class RpcProxy:
     def Euler(self, roll: float, pitch: float, yaw: float):
         return self._call_code("sport", "Euler", roll, pitch, yaw)
 
-    def Move(self, vx: float, vy: float, vyaw: float):
-        return self._call_code("sport", "Move", vx, vy, vyaw)
+    def Move(self, vx: float, vy: float, vyaw: float, timeout: float = DEFAULT_RPC_TIMEOUT_S):
+        return self._call_code("sport", "Move", vx, vy, vyaw, timeout=timeout)
 
     def Sit(self):
         return self._call_code("sport", "Sit")

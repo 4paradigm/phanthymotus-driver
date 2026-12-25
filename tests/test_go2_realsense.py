@@ -1,5 +1,6 @@
 """Wire format and shared stereo ownership; USB acquisition is tested on Go2."""
 import importlib.util
+import json
 from pathlib import Path
 import queue
 import sys
@@ -72,6 +73,52 @@ class DepthEncodingTests(unittest.TestCase):
                 rs.encode_depth(bad, .001)
 
 
+class IntrinsicsProbeTests(unittest.TestCase):
+    def probe(self, arrival, exits=False):
+        ctx = mock.Mock()
+        proc = ctx.Process.return_value
+        self.elapsed = 0.
+        self.events = []
+
+        def get(timeout):
+            self.elapsed += min(arrival, timeout)
+            if arrival > timeout:
+                raise queue.Empty
+            return {'intrinsics': {'fx': 383.2}}
+
+        def join(timeout):
+            self.events.append(('join', timeout))
+            self.elapsed += timeout
+            if exits:
+                proc.is_alive.return_value = False
+
+        def kill():
+            self.events.append(('kill', self.elapsed))
+
+        ctx.Queue.return_value.get.side_effect = get
+        proc.is_alive.return_value = True
+        proc.join.side_effect = join
+        proc.kill.side_effect = kill
+        with mock.patch.object(rs.mp, 'get_context', return_value=ctx), \
+             mock.patch.object(rs.time, 'monotonic', side_effect=lambda: 100. + self.elapsed):
+            return rs.read_intrinsics('/usb', timeout=2.)
+
+    def test_timeout_kills_immediately_then_joins(self):
+        with self.assertRaisesRegex(RuntimeError, 'timed out'):
+            self.probe(arrival=3.)
+        self.assertEqual(self.events, [('kill', 2.), ('join', .5)])
+        self.assertLessEqual(self.elapsed, 2.5)
+
+    def test_late_result_survives_a_stuck_child(self):
+        self.assertEqual(self.probe(arrival=1.75), {'fx': 383.2})
+        self.assertEqual(self.events, [('join', .25), ('kill', 2.), ('join', .5)])
+        self.assertLessEqual(self.elapsed, 2.5)
+
+    def test_normal_exit_gets_one_second_without_a_kill(self):
+        self.assertEqual(self.probe(arrival=.25, exits=True), {'fx': 383.2})
+        self.assertEqual(self.events, [('join', 1.)])
+
+
 class StatusQueue(queue.Queue):
     def cancel_join_thread(self):
         pass
@@ -82,6 +129,7 @@ class StatusQueue(queue.Queue):
 
 class FakeProcess:
     def __init__(self, *, target, args, **kwargs):
+        self.args = args
         self.quit = args[4]
         self.alive = False
         self.closed = False
@@ -176,20 +224,58 @@ class StereoLifecycleTests(unittest.TestCase):
         self.now.return_value += 10.1
         self.assertEqual(self.session.info('card-a', 'depth')['state'], 'error')
 
+    def test_drop_mount_restarts_running_capture_without_mount_for_all_wanted(self):
+        self.session.mount = {'matrix': [[1]], 'epoch': 'mounted'}
+        self.session.start('card-a', 'depth')
+        self.session.start('card-b', 'infrared')
+        old = self.session._proc
+        self.session.drop_mount()
+        self.assertIsNone(self.session.mount)
+        self.assertTrue(old.closed)
+        self.assertIsNot(self.session._proc, old)
+        self.assertIsNone(self.session._proc.args[6])
+        self.assertEqual(self.session._proc.args[2], {'card-a': 'depth', 'card-b': 'infrared'})
+
+    def test_drop_mount_without_process_only_clears_mount(self):
+        self.session.mount = {'matrix': [[1]], 'epoch': 'mounted'}
+        self.session._wanted = {'card-a': 'depth'}
+        self.session.drop_mount()
+        self.assertIsNone(self.session.mount)
+        self.assertIsNone(self.session._proc)
+        self.assertEqual(self.session._wanted, {'card-a': 'depth'})
+
+    def test_drop_mount_without_mount_is_a_noop(self):
+        self.session._wanted = {'card-a': 'depth'}
+        with mock.patch.object(self.session, '_close') as close, \
+                mock.patch.object(self.session, 'start') as start:
+            self.session.drop_mount()
+        close.assert_not_called()
+        start.assert_not_called()
+        self.assertEqual(self.session._wanted, {'card-a': 'depth'})
+
 
 class StereoCaptureTests(unittest.TestCase):
     """Exercise the real worker loop with timed SDK frames and no ROS hardware."""
 
-    def capture(self, samples, usb_path='/sys/devices/usb1/1-1', physical_port=None):
+    def capture(self, samples, usb_path='/sys/devices/usb1/1-1', physical_port=None,
+                clock_error=None, mounted=False, domain='global', pose_error=None, channel=None,
+                clock_supported=True, usb_type='3.2'):
+        if mounted and channel is None:
+            channel = 'depth'
         clock = [100.0]
         quit_event = threading.Event()
         statuses = queue.Queue()
+        commands = queue.Queue()
+        self.published = []
+        self.destroyed = []
         samples = iter(samples)
+
+        fps_value = 15 if usb_type.startswith('3') else 6
 
         def profile(kind, fmt, index):
             return types.SimpleNamespace(
                 stream_type=lambda: kind, format=lambda: fmt,
-                stream_index=lambda: index, fps=lambda: 6,
+                stream_index=lambda: index, fps=lambda: fps_value,
                 as_video_stream_profile=lambda: types.SimpleNamespace(
                     width=lambda: 640, height=lambda: 480))
 
@@ -203,17 +289,29 @@ class StereoCaptureTests(unittest.TestCase):
                 return False, None
             clock[0] = 100.0 + elapsed
             p = next((p for p in profiles if p.stream_type() == kind), None)
+            if p and kind == channel:
+                commands.put({})  # remove the route on the next worker iteration
+                dtype = np.uint16 if kind == 'depth' else np.uint8
+                frame = types.SimpleNamespace(profile=p, get_data=lambda: np.zeros((480, 640), dtype=dtype))
+                if mounted:
+                    frame.get_frame_timestamp_domain = lambda: domain
+                    frame.get_timestamp = lambda: 1234.5
+                return True, frame
             return (True, types.SimpleNamespace(profile=p)) if p else (False, None)
 
         sensor = mock.Mock()
         sensor.get_depth_scale.return_value = .001
+        sensor.supports.return_value = clock_supported
+        sensor.set_option.side_effect = clock_error
         sensor.get_stream_profiles.return_value = profiles
         device = types.SimpleNamespace(
             supports=lambda key: True,
             get_info=lambda key: {'physical_port': physical_port or usb_path + '/1-1:1.0/video4linux/video0',
-                                  'usb_type_descriptor': '2.1', 'name': 'D435i'}[key],
+                                  'usb_type_descriptor': usb_type, 'name': 'D435i'}[key],
             first_depth_sensor=lambda: sensor)
         sdk = types.SimpleNamespace(
+            timestamp_domain=types.SimpleNamespace(global_time='global', system_time='system'),
+            option=types.SimpleNamespace(global_time_enabled='global_time_enabled'),
             context=lambda: types.SimpleNamespace(query_devices=lambda: [device]),
             camera_info=types.SimpleNamespace(physical_port='physical_port',
                 usb_type_descriptor='usb_type_descriptor', name='name'),
@@ -223,19 +321,104 @@ class StereoCaptureTests(unittest.TestCase):
         ros = types.SimpleNamespace(init=mock.Mock(), create_node=mock.Mock(return_value=mock.Mock()),
                                     shutdown=mock.Mock())
         logsafe = types.SimpleNamespace(install=mock.Mock())
-        modules = {'common': types.SimpleNamespace(logsafe=logsafe), 'cv2': types.SimpleNamespace(),
+        node = ros.create_node.return_value
+        self.ros_stamp = types.SimpleNamespace(sec=42, nanosec=123)
+        node.get_clock.return_value.now.return_value.to_msg.return_value = self.ros_stamp
+        node.create_publisher.side_effect = lambda cls, topic, qos: types.SimpleNamespace(
+            topic=topic, publish=lambda msg: self.published.append((topic, msg)))
+        node.destroy_publisher.side_effect = lambda pub: self.destroyed.append(pub.topic)
+
+        def image():
+            return types.SimpleNamespace(header=types.SimpleNamespace(stamp=types.SimpleNamespace()))
+
+        cv2 = types.SimpleNamespace(IMWRITE_JPEG_QUALITY=1, imencode=lambda *a: (True, np.array([1])))
+        modules = {'common': types.SimpleNamespace(logsafe=logsafe), 'cv2': cv2,
                    'pyrealsense2': sdk, 'rclpy': ros,
                    'rclpy.qos': types.SimpleNamespace(qos_profile_sensor_data=None),
-                   'sensor_msgs.msg': types.SimpleNamespace(CompressedImage=object)}
+                   'sensor_msgs.msg': types.SimpleNamespace(CompressedImage=image),
+                   'std_msgs.msg': types.SimpleNamespace(String=types.SimpleNamespace)}
+        mount = None
+        if mounted:
+            spec = importlib.util.spec_from_file_location('body_mount', SOURCE.with_name('body_mount.py'))
+            body = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(body)
+            modules['body_mount'] = body
+            mount = {'matrix': np.eye(4).tolist(), 'epoch': 'test'}
+        poses = mock.Mock()
+        poses.at.return_value = ({'height_m': .3, 'roll_rad': 0., 'pitch_rad': 0.}, None)
         with mock.patch.dict(sys.modules, modules), \
+             mock.patch.object(rs, '_start_pose_feed', return_value=(poses, None), side_effect=pose_error), \
              mock.patch.object(rs.time, 'monotonic', side_effect=lambda: clock[0]):
-            # Empty routes still require both SDK streams to remain healthy.
-            rs._capture('robot_a', usb_path, {}, queue.Queue(), quit_event, statuses)
+            routes = {'card-a': channel} if channel else {}
+            rs._capture('robot_a', usb_path, routes, commands, quit_event, statuses, mount)
         logsafe.install.assert_called_once_with(check_fd=False)
+        if mounted and clock_supported:
+            sensor.set_option.assert_called_once_with(sdk.option.global_time_enabled, 1)
+        else:
+            if not mounted:
+                sensor.supports.assert_not_called()
+            sensor.set_option.assert_not_called()
         sensor.stop.assert_called_once()
         sensor.close.assert_called_once()
         errors = [s['error'] for s in list(statuses.queue) if s.get('error')]
+        if channel:
+            self.assertEqual(errors, [])
+            session = rs.RealSenseSession('robot_a', usb_path)
+            session._queue = statuses
+            self.info = session.info('card-a', channel)
         return errors, ros.create_node.call_args.args[0]
+
+    def test_unmounted_stereo_keeps_ros_stamp_without_reading_sdk_time(self):
+        for channel in ('depth', 'infrared'):
+            with self.subTest(channel=channel):
+                self.capture([(.1, channel)], channel=channel)
+                self.assertEqual(len(self.published), 1)
+                self.assertIs(self.published[0][1].header.stamp, self.ros_stamp)
+                self.assertEqual(self.info['last_timestamp'], {'domain': 'ros', 'source': 'ros_now'})
+                self.assertIsNone(self.info['body_mount'])
+
+    def test_mounted_infrared_publishes_with_mapped_or_zero_stamp(self):
+        for domain, expected, source in [('global', (1, 234_500_000), 'source_capture_mapped'),
+                                         ('hardware', (0, 0), 'unavailable'),
+                                         ('system', (0, 0), 'unavailable')]:
+            with self.subTest(domain=domain):
+                self.capture([(.1, 'infrared')], channel='infrared', mounted=True, domain=domain)
+                self.assertEqual(len(self.published), 1)
+                stamp = self.published[0][1].header.stamp
+                self.assertEqual((stamp.sec, stamp.nanosec), expected)
+                self.assertEqual(self.info['last_timestamp'], {'domain': domain, 'source': source})
+
+    def test_mount_precedes_depth_with_equal_stamp_and_both_publishers_are_removed(self):
+        self.capture([(.1, 'depth'), (.4, 'depth')], mounted=True)
+        depth = '/robot_a/ext_camera/card_a/depth'
+        self.assertEqual([topic for topic, _ in self.published], [depth + '/body_mount', depth])
+        self.assertCountEqual(self.destroyed, [depth, depth + '/body_mount'])
+        sample = json.loads(self.published[0][1].data)
+        stamp = self.published[1][1].header.stamp
+        self.assertEqual(sample['status'], 'available')
+        self.assertEqual(sample['stamp_ns'], 1_234_500_000)
+        self.assertEqual(sample['stamp_ns'], stamp.sec * 10**9 + stamp.nanosec)
+        self.assertEqual(self.info['body_mount']['available'], 1)
+        self.assertEqual(self.info['last_timestamp'], {'domain': 'global', 'source': 'source_capture_mapped'})
+
+    def test_unmapped_time_and_failed_pose_feed_keep_depth_but_refuse_mount(self):
+        for domain, error, reason in [('hardware', None, 'no host-mapped'),
+                                      ('system', None, 'no host-mapped'),
+                                      ('global', RuntimeError('DDS failed'), 'DDS failed')]:
+            with self.subTest(domain=domain):
+                self.capture([(.1, 'depth')], mounted=True, domain=domain, pose_error=error)
+                self.assertEqual(len(self.published), 2)
+                sample = json.loads(self.published[0][1].data)
+                self.assertEqual(sample['status'], 'unavailable')
+                self.assertIn(reason, sample['reason'])
+                self.assertEqual(self.info['body_mount']['unavailable'], 1)
+                self.assertEqual(self.info['body_mount']['last_reason'], sample['reason'])
+                if domain != 'global':
+                    stamp = self.published[1][1].header.stamp
+                    self.assertEqual((stamp.sec, stamp.nanosec, sample['stamp_ns']), (0, 0, 0))
+                    self.assertEqual(sample['stamp_source'], 'unavailable')
+                source = 'source_capture_mapped' if domain == 'global' else 'unavailable'
+                self.assertEqual(self.info['last_timestamp'], {'domain': domain, 'source': source})
 
     def test_worker_can_bind_the_rsusb_backend_identifier(self):
         fields = {'busnum': '1', 'devpath': '1', 'devnum': '4'}
@@ -243,6 +426,31 @@ class StereoCaptureTests(unittest.TestCase):
                                side_effect=lambda p: fields[p.name]):
             errors, _ = self.capture([(.1, 'depth'), (.2, 'infrared')], physical_port='1-1-4')
         self.assertEqual(errors, [])
+
+    def test_global_time_failure_does_not_stop_streaming(self):
+        with self.assertLogs(level='WARNING'):
+            errors, _ = self.capture([(.1, 'depth'), (.2, 'infrared')], mounted=True,
+                                     clock_error=RuntimeError('clock unavailable'))
+        self.assertEqual(errors, [])
+        self.assertEqual(self.info['body_mount']['error'], 'RealSense global time unavailable: clock unavailable')
+        self.assertEqual(self.info['frames_published'], 1)
+
+    def test_usb2_mount_reports_the_usb3_requirement_and_keeps_streaming(self):
+        with self.assertLogs(level='WARNING') as logs:
+            errors, _ = self.capture([(.1, 'depth')], mounted=True, usb_type='2.1')
+        message = 'realsense_mount needs USB 3 (15 fps); on USB 2 mounted frames may be unavailable'
+        self.assertIn(message, self.info['body_mount']['error'])
+        self.assertEqual(sum(message in entry for entry in logs.output), 1)
+        self.assertEqual(errors, [])
+        self.assertEqual(self.info['frames_published'], 1)
+
+    def test_unsupported_global_time_and_pose_failure_are_both_reported(self):
+        with self.assertLogs(level='WARNING'):
+            self.capture([(.1, 'depth')], mounted=True, clock_supported=False,
+                         domain='hardware', pose_error=RuntimeError('DDS failed'))
+        self.assertEqual(self.info['body_mount']['error'],
+                         'RealSense global time not supported; body pose feed unavailable: DDS failed')
+        self.assertEqual(self.info['frames_published'], 1)
 
     def test_slow_usb_first_frames_get_the_startup_window(self):
         errors, _ = self.capture([(4, None), (4.5, 'depth'), (5, 'infrared')])
