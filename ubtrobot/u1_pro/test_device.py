@@ -956,12 +956,28 @@ class U1CardContractTests(unittest.TestCase):
     def test_authorization_fails_closed_for_rejected_vendor_response(self):
         import device
 
-        nodes = types.SimpleNamespace(
-            config={"auth": {key: "present" for key in ("appid", "api_key", "api_secret", "device_id", "license")}},
-            string_call=mock.Mock(return_value={"ok": False, "code": "AUTHORIZE_FAILED", "data": {}}),
-        )
-        with self.assertRaisesRegex(RuntimeError, "authorization was rejected"):
-            device.U1Nodes.initialize_robot(nodes)
+        for code, summary in (
+            ("AUTHORIZE_FAILED", "authorization was rejected"),
+            ("AUTH_CREDENTIALS_INVALID", "authorization was rejected"),
+            ("AUTH_DEVICE_MISMATCH", "authorization was rejected"),
+            ("AUTH_LICENSE_INVALID", "authorization was rejected"),
+            ("FUTURE_AUTH_CODE", "authorization was rejected"),
+            ("DEVICE_BUSY", "device is busy"),
+            ("INTERNAL_ERROR", "internal error"),
+            ("INVALID\nCODE", "authorization was rejected"),
+        ):
+            with self.subTest(code=code):
+                nodes = types.SimpleNamespace(
+                    config={"auth": {key: "present" for key in ("appid", "api_key", "api_secret", "device_id", "license")}},
+                    string_call=mock.Mock(return_value={"ok": False, "code": code, "message": "private detail"}),
+                )
+                with self.assertRaisesRegex(RuntimeError, summary) as rejected:
+                    device.U1Nodes.initialize_robot(nodes)
+                if code != "INVALID\nCODE":
+                    self.assertIn(code, str(rejected.exception))
+                else:
+                    self.assertNotIn("INVALID", str(rejected.exception))
+                self.assertNotIn("private detail", str(rejected.exception))
 
     def test_authorization_failure_does_not_disable_wakeup_or_expose_plugins(self):
         import device
@@ -1119,19 +1135,23 @@ class U1CardContractTests(unittest.TestCase):
 
         nodes = FakeNodes()
         expression = device.ExpressionPlugin(device.AudioPlugin(nodes))
-        result = expression.dispatch("play", {"name": "smile"})
-        self.assertEqual(result["state"], "queued")
-        self.assertEqual(expression.audio._active["vendor_uuid"], "adapter-1")
-        expression.audio._on_playback_state({"uuid": "adapter-1", "phase": "result",
-                                              "success": True, "state_name": "COMPLETED"})
-        head = device.HeadPlugin(expression.audio)
-        result = head.dispatch("play", {"name": "shake"})
-        self.assertEqual(result["state"], "queued")
-        self.assertEqual(expression.audio._active["vendor_uuid"], "adapter-2")
-        self.assertEqual([name for name, _params in nodes.string_calls],
-                         ["play_action", "play_action"])
-        self.assertEqual([params["action"] for _name, params in nodes.string_calls], ["A007", "A011"])
-        self.assertTrue(all(params["uuid"] for _name, params in nodes.string_calls))
+        with mock.patch.object(device, "_acp_notify"):
+            result = expression.dispatch("play", {"name": "smile"})
+            self.assertEqual(result["state"], "queued")
+            self.assertEqual(expression.audio._active["vendor_uuid"], "adapter-1")
+            expression.audio._on_playback_state({"uuid": "adapter-1", "phase": "result",
+                                                  "success": True, "state_name": "COMPLETED"})
+            head = device.HeadPlugin(expression.audio)
+            result = head.dispatch("play", {"name": "shake"})
+            self.assertEqual(result["state"], "queued")
+            self.assertEqual(expression.audio._active["vendor_uuid"], "adapter-2")
+            self.assertEqual([name for name, _params in nodes.string_calls],
+                             ["play_action", "play_action"])
+            self.assertEqual([params["action"] for _name, params in nodes.string_calls], ["A007", "A011"])
+            self.assertTrue(all(params["uuid"] for _name, params in nodes.string_calls))
+            expression.audio._on_playback_state({"uuid": "adapter-2", "state": "SUCCEEDED"})
+            self.assertIsNone(expression.audio._active)
+            self.assertIsNone(expression.audio._playback_timer)
 
     def test_video_stream_enables_distinct_eye_topics_and_closes(self):
         import device
@@ -1199,23 +1219,192 @@ class U1CardContractTests(unittest.TestCase):
         nodes = object.__new__(device.U1Nodes)
         nodes._video_users = 0
         nodes._video_stream = {}
+        nodes._video_enabled_vision = False
         nodes._video_lock = threading.Lock()
         nodes.trigger_call = mock.Mock(side_effect=[
+            {"ok": True, "data": {"enabled": True}},
             {"ok": True, "data": {"path": "/tmp/robo/ipc/video.stream",
                                    "frame_payload_size": 8388608, "max_frames": 8}},
             {"ok": True, "data": {"state": "OPEN"}},
             {"ok": True},
         ])
+        nodes.set_system_enabled = mock.Mock()
         first = nodes.open_video()
         second = nodes.open_video()
         self.assertEqual(first["stream"]["path"], second["stream"]["path"])
         self.assertEqual(nodes._video_users, 2)
-        self.assertEqual(nodes.trigger_call.call_args_list, [mock.call("video_open"),
-                                                              mock.call("video_state")])
+        nodes.set_system_enabled.assert_not_called()
+        self.assertEqual(nodes.trigger_call.call_args_list, [
+            mock.call("vision_enabled_state"),
+            mock.call("video_open"),
+            mock.call("video_state"),
+        ])
         self.assertEqual(nodes.close_video(), {"state": "open", "users": 1})
-        self.assertEqual(nodes.trigger_call.call_count, 2)
+        self.assertEqual(nodes.trigger_call.call_count, 3)
         self.assertEqual(nodes.close_video(), {"state": "closed", "users": 0, "vendor": {"ok": True}})
         self.assertEqual(nodes.trigger_call.call_args_list[-1], mock.call("video_close"))
+        nodes.set_system_enabled.assert_not_called()
+
+    def test_open_video_enables_vision_when_disabled(self):
+        import device
+
+        nodes = object.__new__(device.U1Nodes)
+        nodes._video_users = 0
+        nodes._video_stream = {}
+        nodes._video_enabled_vision = False
+        nodes._video_lock = threading.Lock()
+        order = []
+
+        def fake_trigger(name):
+            order.append(("trigger", name))
+            if name == "vision_enabled_state":
+                return {"success": False, "code": "OK", "data": {"enabled": False}}
+            if name == "video_open":
+                return {"ok": True, "data": {"path": "/tmp/robo/ipc/video.stream",
+                                             "frame_payload_size": 8388608, "max_frames": 8}}
+            if name == "video_state":
+                return {"ok": True, "data": {"state": "OPEN"}}
+            if name == "video_close":
+                return {"ok": True}
+            raise AssertionError(f"unexpected trigger: {name}")
+
+        def fake_set(name, enabled):
+            order.append(("set", name, enabled))
+            return {"ok": True, "enabled": enabled}
+
+        nodes.trigger_call = fake_trigger
+        nodes.set_system_enabled = fake_set
+        opened = nodes.open_video()
+        self.assertEqual(opened["users"], 1)
+        self.assertTrue(nodes._video_enabled_vision)
+        self.assertEqual(nodes.open_video()["users"], 2)
+        self.assertEqual(nodes.close_video()["users"], 1)
+        self.assertTrue(nodes._video_enabled_vision)
+        self.assertEqual(nodes.close_video()["users"], 0)
+        self.assertFalse(nodes._video_enabled_vision)
+        self.assertEqual(order, [
+            ("trigger", "vision_enabled_state"),
+            ("set", "vision_enabled", True),
+            ("trigger", "video_open"),
+            ("trigger", "video_state"),
+            ("trigger", "video_close"),
+            ("set", "vision_enabled", False),
+        ])
+
+        nodes_read_err = object.__new__(device.U1Nodes)
+        nodes_read_err._video_users = 0
+        nodes_read_err._video_stream = {}
+        nodes_read_err._video_enabled_vision = False
+        nodes_read_err._video_lock = threading.Lock()
+        nodes_read_err.trigger_call = mock.Mock(side_effect=RuntimeError("vision state unavailable"))
+        nodes_read_err.set_system_enabled = mock.Mock()
+        with self.assertRaisesRegex(RuntimeError, "vision state unavailable"):
+            nodes_read_err.open_video()
+        nodes_read_err.set_system_enabled.assert_not_called()
+
+        for bad_state in ({"ok": False, "code": "DEVICE_BUSY"}, {"ok": True, "data": {}}):
+            nodes_bad_state = object.__new__(device.U1Nodes)
+            nodes_bad_state._video_users = 0
+            nodes_bad_state._video_stream = {}
+            nodes_bad_state._video_enabled_vision = False
+            nodes_bad_state._video_lock = threading.Lock()
+            nodes_bad_state.trigger_call = mock.Mock(return_value=bad_state)
+            nodes_bad_state.set_system_enabled = mock.Mock()
+            with self.assertRaisesRegex(RuntimeError, "vision_enabled state readback failed"):
+                nodes_bad_state.open_video()
+            self.assertFalse(nodes_bad_state._video_enabled_vision)
+            nodes_bad_state.set_system_enabled.assert_not_called()
+
+        nodes_rollback = object.__new__(device.U1Nodes)
+        nodes_rollback._video_users = 0
+        nodes_rollback._video_stream = {}
+        nodes_rollback._video_enabled_vision = False
+        nodes_rollback._video_lock = threading.Lock()
+        nodes_rollback.trigger_call = mock.Mock(side_effect=[
+            {"ok": True, "data": {"enabled": False}},
+            {"ok": False, "code": "VIDEO_OPEN_FAILED"},
+        ])
+        nodes_rollback.set_system_enabled = mock.Mock(return_value={"ok": True})
+        with self.assertRaisesRegex(RuntimeError, "video stream open was rejected"):
+            nodes_rollback.open_video()
+        self.assertEqual(nodes_rollback._video_users, 0)
+        self.assertFalse(nodes_rollback._video_enabled_vision)
+        self.assertEqual(nodes_rollback.set_system_enabled.call_args_list, [
+            mock.call("vision_enabled", True),
+            mock.call("vision_enabled", False),
+        ])
+
+        nodes_set_err = object.__new__(device.U1Nodes)
+        nodes_set_err._video_users = 0
+        nodes_set_err._video_stream = {}
+        nodes_set_err._video_enabled_vision = False
+        nodes_set_err._video_lock = threading.Lock()
+        nodes_set_err.trigger_call = mock.Mock(return_value={"ok": True, "data": {"enabled": False}})
+        nodes_set_err.set_system_enabled = mock.Mock(side_effect=[
+            RuntimeError("U1 Pro vision_enabled state readback failed"),
+            {"ok": True},
+        ])
+        with self.assertRaisesRegex(RuntimeError, "state readback failed"):
+            nodes_set_err.open_video()
+        self.assertFalse(nodes_set_err._video_enabled_vision)
+        self.assertEqual(nodes_set_err.set_system_enabled.call_args_list, [
+            mock.call("vision_enabled", True),
+            mock.call("vision_enabled", False),
+        ])
+
+        nodes_close_err = object.__new__(device.U1Nodes)
+        nodes_close_err._video_users = 1
+        nodes_close_err._video_stream = {"path": "/tmp/robo/ipc/video.stream"}
+        nodes_close_err._video_enabled_vision = True
+        nodes_close_err._video_lock = threading.Lock()
+        nodes_close_err.trigger_call = mock.Mock(side_effect=RuntimeError("video close failed"))
+        nodes_close_err.set_system_enabled = mock.Mock(return_value={"ok": True})
+        with self.assertRaisesRegex(RuntimeError, "video close failed"):
+            nodes_close_err.close_video()
+        self.assertEqual(nodes_close_err._video_users, 0)
+        self.assertFalse(nodes_close_err._video_enabled_vision)
+        nodes_close_err.set_system_enabled.assert_called_once_with("vision_enabled", False)
+
+        nodes_shutdown = object.__new__(device.U1Nodes)
+        nodes_shutdown._closed = False
+        nodes_shutdown.set_mic_enabled = mock.Mock()
+        nodes_shutdown.stop_mic_reader = mock.Mock()
+        nodes_shutdown._event_forwarding = {}
+        nodes_shutdown.close_speaker_subscription = mock.Mock()
+        nodes_shutdown._mic_subscription = None
+        nodes_shutdown._video_users = 1
+        nodes_shutdown._video_stream = {"path": "/tmp/robo/ipc/video.stream"}
+        nodes_shutdown._video_enabled_vision = True
+        nodes_shutdown.trigger_call = mock.Mock(return_value={"ok": True})
+        nodes_shutdown.set_system_enabled = mock.Mock(return_value={"ok": True})
+        nodes_shutdown._audio_executor = mock.Mock()
+        nodes_shutdown.audio_device = mock.Mock()
+        nodes_shutdown._rclpy = mock.Mock(ok=mock.Mock(return_value=False))
+        nodes_shutdown._audio_context = object()
+        nodes_shutdown._audio_thread = mock.Mock()
+        nodes_shutdown._executor_robot = mock.Mock()
+        nodes_shutdown._executor_core = mock.Mock()
+        nodes_shutdown.robot = mock.Mock()
+        nodes_shutdown.core = mock.Mock()
+        nodes_shutdown.close()
+        self.assertEqual(nodes_shutdown._video_users, 0)
+        self.assertFalse(nodes_shutdown._video_enabled_vision)
+        nodes_shutdown.set_system_enabled.assert_called_once_with("vision_enabled", False)
+
+        # Explicit operator write via system_controls overrides auto-restore.
+        nodes_override = object.__new__(device.U1Nodes)
+        nodes_override._video_users = 1
+        nodes_override._video_stream = {"path": "/tmp/robo/ipc/video.stream"}
+        nodes_override._video_enabled_vision = True
+        nodes_override._video_lock = threading.Lock()
+        nodes_override.trigger_call = mock.Mock(return_value={"ok": True})
+        nodes_override.set_system_enabled = mock.Mock(return_value={"ok": True, "enabled": True})
+        controls = device.SystemControlsPlugin(nodes_override)
+        controls.dispatch("enable", {"control": "visual_behavior"})
+        self.assertFalse(nodes_override._video_enabled_vision)
+        nodes_override.set_system_enabled.reset_mock()
+        nodes_override.close_video()
+        nodes_override.set_system_enabled.assert_not_called()
 
     def test_lifecycle_start_does_not_repeat_robot_initialization(self):
         import device
@@ -1295,7 +1484,7 @@ class U1CardContractTests(unittest.TestCase):
         import device
 
         nodes = FakeNodes()
-        head = device.HeadPlugin(device.AudioPlugin(nodes))
+        head = device.HeadPlugin(device.AudioPlugin(nodes, timer_factory=lambda *a, **kw: mock.Mock()))
         head_schema = head.get_tool()["inputSchema"]
         self.assertEqual(head_schema["x-completion"]["actions"], ["play"])
         self.assertEqual(head_schema["properties"]["name"]["enum"],
@@ -1398,7 +1587,7 @@ class U1CardContractTests(unittest.TestCase):
         import device
 
         nodes = FakeNodes()
-        plugin = device.AudioPlugin(nodes)
+        plugin = device.AudioPlugin(nodes, timer_factory=lambda *a, **kw: mock.Mock())
         plugin.start()
         action = plugin.dispatch("speak", {"text": "hello", "action_id": "request-1"})
         self.assertEqual(action["state"], "queued")
@@ -1429,6 +1618,219 @@ class U1CardContractTests(unittest.TestCase):
             playback = notify.call_args.args[2]["playback"]
             self.assertEqual(playback["message"], "x" * 512)
             self.assertNotIn("unexpected", playback)
+
+    def test_sdk_v1_playback_only_completes_on_matching_terminal_state(self):
+        import device
+
+        plugin = device.AudioPlugin(FakeNodes(), timer_factory=lambda *a, **kw: mock.Mock())
+        for terminal, status in (
+            ("SUCCEEDED", "completed"), ("FAILED", "error"), ("TIMEOUT", "error"),
+            ("CANCELLED", "cancelled"), ("PREEMPTED", "cancelled"),
+        ):
+            with self.subTest(terminal=terminal), mock.patch.object(device, "_acp_notify") as notify:
+                queued = plugin.dispatch("speak", {"text": "hello", "action_id": terminal})
+                self.assertEqual(queued["state"], "queued")
+                vendor_uuid = plugin._active["vendor_uuid"]
+                for state in ("PENDING", "RUNNING", "UNKNOWN"):
+                    plugin._on_playback_state({"data": {"uuid": vendor_uuid, "state": state}})
+                plugin._on_playback_state({"data": {"uuid": "another-request", "state": terminal}})
+                notify.assert_not_called()
+                data = {"uuid": vendor_uuid, "state": terminal}
+                if terminal == "PREEMPTED":
+                    data["reason"] = "CHANNEL_PREEMPTED"
+                plugin._on_playback_state({"data": data})
+                plugin._on_playback_state({"data": data})
+                self.assertIsNone(plugin._active)
+                self.assertIsNone(plugin._playback_timer)
+                notify.assert_called_once_with(
+                    terminal, status, {"state": terminal.lower(), "action_id": terminal, "playback": data}, "tts")
+
+    def test_missing_playback_event_releases_slot_and_ignores_late_completion(self):
+        import device
+
+        timers = []
+
+        class FakeTimer:
+            def __init__(self, interval, callback, args=()):
+                self.interval = interval
+                self.callback = callback
+                self.args = args
+                self.daemon = False
+                self.started = False
+                self.cancelled = False
+                timers.append(self)
+
+            def start(self):
+                self.started = True
+
+            def cancel(self):
+                self.cancelled = True
+
+        nodes = FakeNodes()
+        plugin = device.AudioPlugin(nodes, timer_factory=FakeTimer)
+        with mock.patch.object(device, "_acp_notify") as notify:
+            plugin.dispatch("speak", {"text": "hello", "action_id": "reused-id"})
+            active = plugin._active
+            first_timer = timers[-1]
+            self.assertTrue(first_timer.started)
+            first_timer.callback(*first_timer.args)
+            self.assertIsNone(plugin._active)
+            self.assertEqual(nodes.interrupts, 1)
+            self.assertEqual(notify.call_args.args[2]["state"], "timeout")
+
+            plugin.dispatch("speak", {"text": "next", "action_id": "reused-id"})
+            second_timer = timers[-1]
+            first_timer.callback(active)
+            plugin._on_playback_state({"uuid": active["vendor_uuid"], "state": "SUCCEEDED"})
+            self.assertIsNotNone(plugin._active)
+            self.assertEqual(nodes.interrupts, 1)
+            self.assertFalse(second_timer.cancelled)
+            notify.assert_called_once()
+
+            plugin._on_playback_state({"uuid": plugin._active["vendor_uuid"], "state": "SUCCEEDED"})
+            self.assertIsNone(plugin._active)
+            self.assertTrue(second_timer.cancelled)
+            self.assertEqual(notify.call_count, 2)
+
+            nodes.trigger_call = mock.Mock(side_effect=RuntimeError("interrupt unavailable"))
+            plugin.dispatch("speak", {"text": "again", "action_id": "timeout-after-interrupt-error"})
+            third_timer = timers[-1]
+            third_timer.callback(*third_timer.args)
+            self.assertIsNone(plugin._active)
+            self.assertEqual(notify.call_args.args[2]["state"], "timeout")
+
+    def test_timeout_holds_slot_during_interrupt_and_reports_timeout(self):
+        import device
+
+        timers = []
+
+        class FakeTimer:
+            def __init__(self, interval, callback, args=()):
+                self.interval = interval
+                self.callback = callback
+                self.args = args
+                self.daemon = False
+                timers.append(self)
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                pass
+
+        nodes = FakeNodes()
+        plugin = device.AudioPlugin(nodes, timer_factory=FakeTimer)
+        concurrent_result = {}
+
+        def interrupt_with_concurrent_calls(name):
+            self.assertEqual(name, "interrupt")
+            concurrent_result["dispatch"] = plugin.dispatch("speak", {"text": "next"})
+            plugin._on_playback_state({"data": {"uuid": plugin._active["vendor_uuid"], "state": "CANCELLED"}})
+            nodes.interrupts += 1
+            return {"success": True}
+
+        nodes.trigger_call = interrupt_with_concurrent_calls
+        with mock.patch.object(device, "_acp_notify") as notify:
+            plugin.dispatch("speak", {"text": "hello", "action_id": "slow-1"})
+            timers[-1].callback(*timers[-1].args)
+            self.assertEqual(concurrent_result["dispatch"]["state"], "error")
+            self.assertIn("another U1 Pro audio action is active", concurrent_result["dispatch"]["message"])
+            self.assertEqual(nodes.interrupts, 1)
+            self.assertIsNone(plugin._active)
+            notify.assert_called_once()
+            self.assertEqual(notify.call_args.args[1], "error")
+            self.assertEqual(notify.call_args.args[2]["state"], "timeout")
+
+    def test_early_terminal_event_before_vendor_uuid_return_completes_action(self):
+        import device
+
+        timers = []
+
+        class FakeTimer:
+            def __init__(self, interval, callback, args=()):
+                self.interval = interval
+                self.callback = callback
+                self.args = args
+                self.daemon = False
+                self.started = False
+                timers.append(self)
+
+            def start(self):
+                self.started = True
+
+            def cancel(self):
+                pass
+
+        nodes = FakeNodes()
+        plugin = device.AudioPlugin(nodes, timer_factory=FakeTimer)
+        original_string_call = nodes.string_call
+
+        def string_call_with_early_event(name, params):
+            response = original_string_call(name, params)
+            plugin._on_playback_state({"data": {"uuid": response["data"]["uuid"], "state": "SUCCEEDED"}})
+            return response
+
+        nodes.string_call = string_call_with_early_event
+        with mock.patch.object(device, "_acp_notify") as notify:
+            result = plugin.dispatch("speak", {"text": "hi", "action_id": "fast-1"})
+            self.assertEqual(result["state"], "succeeded")
+            self.assertEqual(result["status"], "completed")
+            self.assertNotIn("action_id", result)
+            self.assertEqual(result["playback"]["state"], "SUCCEEDED")
+            self.assertIsNone(plugin._active)
+            self.assertEqual(timers, [])
+            notify.assert_not_called()
+
+    def test_sdk_v1_state_takes_precedence_over_legacy_phase(self):
+        import device
+
+        plugin = device.AudioPlugin(FakeNodes(), timer_factory=lambda *a, **kw: mock.Mock())
+        for phase in (None, "result"):
+            with self.subTest(phase=phase), mock.patch.object(device, "_acp_notify") as notify:
+                plugin.dispatch("speak", {"text": "hello"})
+                vendor_uuid = plugin._active["vendor_uuid"]
+                plugin._on_playback_state({"uuid": vendor_uuid, "state": "RUNNING", "phase": "result"})
+                plugin._on_playback_state({"uuid": vendor_uuid, "state": "PAUSED", "phase": "result"})
+                plugin._on_playback_state({"uuid": vendor_uuid, "state": "FAILED", "phase": "feedback"})
+                notify.assert_not_called()
+                self.assertIsNotNone(plugin._active)
+                plugin._on_playback_state({
+                    "uuid": vendor_uuid, "state": "SUCCEEDED", "phase": phase,
+                    "reason": "x" * 600, "progress": "START_READ_ALOUD",
+                })
+                notify.assert_called_once()
+                self.assertEqual(notify.call_args.args[1], "completed")
+                playback = notify.call_args.args[2]["playback"]
+                self.assertEqual(playback["reason"], "x" * 512)
+                self.assertNotIn("progress", playback)
+
+    def test_playback_timeout_uses_sent_text_length(self):
+        import device
+
+        intervals = []
+
+        class FakeTimer:
+            def __init__(self, interval, callback, args=()):
+                del callback, args
+                self.daemon = False
+                intervals.append(interval)
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                pass
+
+        for text, expected in (("hello", 5 / 3 + 10), ("字" * 600, 210), ("字" * 5000, 4096 / 3 + 10)):
+            with self.subTest(length=len(text)):
+                plugin = device.AudioPlugin(FakeNodes(), timer_factory=FakeTimer)
+                result = plugin.dispatch("speak", {"text": text})
+                self.assertEqual(set(result), {"state", "action_id", "request"})
+                self.assertEqual(intervals[-1], expected)
+
+        head = device.HeadPlugin(device.AudioPlugin(FakeNodes(), timer_factory=FakeTimer))
+        head.dispatch("play", {"name": "nod"})
+        self.assertEqual(intervals[-1], device.PLAYBACK_TIMEOUT)
 
     def test_speaker_callback_drops_audio_after_stop(self):
         import device
