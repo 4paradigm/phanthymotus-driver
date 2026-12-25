@@ -605,6 +605,21 @@ class M20StatePlugin:
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
 
 
+def chassis_guard(dispatch):
+    """Serialize local writers with the Pro docking session."""
+    def guarded(self, action, args):
+        controller = vars(self.nodes).get("auto_charge")
+        if controller is not None and action == "soft_estop":
+            controller.estop.set()
+        if controller is None or action in ("info", "status", "stopmotion", "soft_estop", "stop"):
+            return dispatch(self, action, args)
+        with controller.lock:
+            if controller.busy:
+                raise RuntimeError("auto_charge owns chassis")
+            return dispatch(self, action, args)
+    return guarded
+
+
 class M20MotionPlugin:
     ACTIONS = {
         "stand": (["transport"], "起立；原生协议自动推进状态机，ROS 2 按 1→17 推进"),
@@ -640,6 +655,7 @@ class M20MotionPlugin:
     }))
     def start(self): pass
     def stop(self): self.nodes.stop_velocity()
+    @chassis_guard
     def dispatch(self, action, args):
         try:
             return self._dispatch(action, args)
@@ -723,6 +739,7 @@ class M20ChargePlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @chassis_guard
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -843,6 +860,7 @@ class M20DevicePlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @chassis_guard
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -866,6 +884,7 @@ class M20ProNavigationPlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @chassis_guard
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -891,6 +910,12 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        if nodes.is_pro:
+            from deep_robotics.lynx_m20.auto_charge import AutoCharge
+
+            nodes.auto_charge = AutoCharge(nodes, config.get("auto_charge", {}), namespace)
+            nodes.auto_charge.prepare_publisher()
+            plugins.append(nodes.auto_charge)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:

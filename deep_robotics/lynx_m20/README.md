@@ -127,3 +127,33 @@ A canvas or Solution that switched lamps through `device` fails with
 `Unsupported device action: lights` after upgrading; replace that step with the
 standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
+
+### M20 Pro autonomous docking (auto_charge)
+
+Pro only, disabled by default. Use a supervised test area with a working
+hardware emergency stop, a localized robot in navigation mode and a known
+charging point. Verify the firmware returns integer ErrorCode/ErrCode for
+writes, 1007/1 Status=0 for idle, 4 for termination and 1002/6
+BasicStatus.Charge=0/1/2/3 for idle/approach/charging/exit. Confirm BMS
+polarity against an independent meter. Set M20_MODEL_VARIANT=pro and mount
+the edited config.yaml at /work/deep_robotics/lynx_m20/config.yaml (read only).
+Set auto_charge.enabled=true and current_sign=1 for positive charging amps
+or -1 for negative. Keep disabled until these assumptions are validated.
+Stop external planners and remote writers. The chassis guard covers only
+this driver process and cannot arbitrate other controllers.
+
+Call auto_charge with a surveyed pose in map metres and yaw in radians, e.g.
+{"action":"start","x":1.2,"y":0.4,"yaw":0,"map_id":0,"gait":"agile_flat","speed":0,"timeout":180,"retries":0}.
+A parameterless start is a lifecycle probe. Use cancel to abort, not stop.
+Only explicit goal rejections retry after checking idle, within one total
+timeout in seconds. No blind retries on transport failures. Navigation uses
+1003/1 PointInfo=3 with obstacle avoidance. Every 0.5 s plus RPC time,
+status and /<namespace>/lynx_m20/auto_charge/state expose phase, busy,
+raw reports, errors and receive ages. Only charging indicates Charge=2
+with positive calibrated net current from direct /BATTERY_DATA within 3 s.
+Receive age cannot establish sensor clock integrity. Check for evidence_lost.
+Cancel sends 1004/1 before conditional 2/24 Charge=0, including on timeout.
+Wait for busy=false. Unknown means check the robot and retain exclusive
+control. A confirmed reset (action reset, confirm true) sends Charge=2
+only with navigation idle. Neither acknowledgements nor reset prove docking.
+Low-battery policies, dock discovery and localization are outside this card.

@@ -33,3 +33,8 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+# Pro only. Enable after verifying exclusive control and BMS polarity.
+auto_charge:
+  enabled: false
+  current_sign: 0  # +1 for positive charging current, -1 for negative
