@@ -1,0 +1,180 @@
+"""Tests for multi-instance ext_camera (UVC RGB + shared-session RealSense RGB/Depth/IR)."""
+
+from __future__ import annotations
+
+import unittest
+import zlib
+
+import numpy as np
+
+from nvidia.jetson_orin.ext_camera import (
+    DEPTH_HEIGHT,
+    DEPTH_WIDTH,
+    ExtCameraPlugin,
+    encode_depth,
+    parse_v4l2_formats,
+)
+
+
+class _FakeRealSenseSession:
+    def __init__(self, serial: str):
+        self.serial = serial
+        self.routes = {}
+        self.shutdown_called = False
+
+    def start(self, instance_id: str, channel: str):
+        self.routes[instance_id] = channel
+        return self.info(instance_id, channel)
+
+    def stop(self, instance_id: str):
+        self.routes.pop(instance_id, None)
+
+    def shutdown(self):
+        self.routes.clear()
+        self.shutdown_called = True
+
+    def is_empty(self):
+        return not self.routes
+
+    def info(self, instance_id: str, channel: str):
+        fmt = "image/depth-zlib" if channel == "depth" else "image/jpeg"
+        return {
+            "state": "running" if instance_id in self.routes else "idle",
+            "fresh": instance_id in self.routes,
+            "frames": 5 if instance_id in self.routes else 0,
+            "channel": channel,
+            "device_kind": "realsense",
+            "serial_number": self.serial,
+            "topic_in": [],
+            "topic_out": [{"topic": f"/jetson_orin/ext_camera/{instance_id}/{channel}", "format": fmt}],
+        }
+
+
+class _FakeUvcHandle:
+    def __init__(self, device, instance_id, cfg):
+        self.device = device
+        self.instance_id = instance_id
+        self.cfg = cfg
+        self.running = False
+
+    def start(self):
+        self.running = True
+        return self.info()
+
+    def stop(self):
+        self.running = False
+
+    def info(self):
+        return {
+            "state": "running" if self.running else "idle",
+            "fresh": self.running,
+            "frames": 3 if self.running else 0,
+            "channel": "rgb",
+            "device_kind": "uvc",
+            "topic_in": [],
+            "topic_out": [{"topic": f"/jetson_orin/ext_camera/{self.instance_id}/rgb", "format": "image/jpeg"}],
+        }
+
+
+class ExtCameraTests(unittest.TestCase):
+    def test_encode_depth_contract(self):
+        raw = np.zeros((DEPTH_HEIGHT, DEPTH_WIDTH), dtype=np.uint16)
+        raw[0, 0] = 1000  # 1.0 m at scale 0.001 -> 1000 mm
+        raw[0, 1] = 65535  # 65.535 m -> valid
+        payload = encode_depth(raw, 0.001)
+        decoded = np.frombuffer(zlib.decompress(payload), dtype="<u2").reshape(DEPTH_HEIGHT, DEPTH_WIDTH)
+        self.assertEqual(int(decoded[0, 0]), 1000)
+        self.assertEqual(int(decoded[0, 1]), 65535)
+        self.assertEqual(int(decoded[1, 0]), 0)
+
+        # Out-of-range measurements clamp to 0 (invalid), never wrap around.
+        huge = np.full((DEPTH_HEIGHT, DEPTH_WIDTH), 50000, dtype=np.uint16)
+        decoded_huge = np.frombuffer(zlib.decompress(encode_depth(huge, 0.01)), dtype="<u2")
+        self.assertTrue(np.all(decoded_huge == 0))
+
+        with self.assertRaises(ValueError):
+            encode_depth(np.zeros((10, 10), dtype=np.uint16), 0.001)
+
+    def test_parse_v4l2_formats(self):
+        sample = """
+        [0]: 'MJPG' (Motion-JPEG, compressed)
+                Size: Discrete 1280x720
+                Size: Discrete 640x480
+        [1]: 'YUYV' (YUYV 4:2:2)
+                Size: Discrete 640x480
+        """
+        fmts, ress = parse_v4l2_formats(sample)
+        self.assertEqual(fmts, ["MJPG", "YUYV"])
+        self.assertEqual(ress, ["1280x720", "640x480"])
+
+    def test_realsense_shared_session_and_uvc_constraints(self):
+        devices = [
+            {
+                "path": "realsense://12345678",
+                "kind": "realsense",
+                "serial_number": "12345678",
+                "name": "Intel RealSense D435I",
+                "channels": ["rgb", "depth", "infrared"],
+                "formats": ["BGR8"],
+                "resolutions": ["1280x720", "640x480"],
+            },
+            {
+                "path": "uvc://2-1.2",
+                "video_node": "/dev/video2",
+                "kind": "uvc",
+                "name": "Logitech C920",
+                "channels": ["rgb"],
+                "formats": ["MJPG", "YUYV"],
+                "resolutions": ["1280x720", "640x480"],
+            },
+        ]
+        created_rs = []
+
+        def _rs_factory(serial):
+            s = _FakeRealSenseSession(serial)
+            created_rs.append(s)
+            return s
+
+        plugin = ExtCameraPlugin(
+            {},
+            "jetson_orin",
+            enumerator=lambda: list(devices),
+            realsense_session_factory=_rs_factory,
+            uvc_handle_factory=lambda dev, iid, cfg: _FakeUvcHandle(dev, iid, cfg),
+        )
+        plugin.start()
+
+        # Detect updates options in place.
+        det = plugin.dispatch("detect", {"instance_id": "cam_rgb"})
+        self.assertEqual(len(det["options"]["device_path"]), 2)
+        self.assertIn("RealSense", det["help"]["device_path"])
+
+        # UVC rejects depth channel.
+        with self.assertRaises(ValueError):
+            plugin.dispatch("start", {"instance_id": "uvc_bad", "device_path": "uvc://2-1.2", "channel": "depth"})
+
+        # UVC RGB starts cleanly; second instance on same UVC is rejected.
+        uvc_res = plugin.dispatch("start", {"instance_id": "uvc_1", "device_path": "uvc://2-1.2", "channel": "rgb"})
+        self.assertEqual(uvc_res["state"], "running")
+        self.assertEqual(uvc_res["topic_out"][0]["format"], "image/jpeg")
+        with self.assertRaises(ValueError):
+            plugin.dispatch("start", {"instance_id": "uvc_2", "device_path": "uvc://2-1.2", "channel": "rgb"})
+
+        # RealSense RGB + Depth share a SINGLE child session!
+        rs_rgb = plugin.dispatch("start", {"instance_id": "rs_rgb", "device_path": "realsense://12345678", "channel": "rgb"})
+        rs_dep = plugin.dispatch("start", {"instance_id": "rs_dep", "device_path": "realsense://12345678", "channel": "depth"})
+        self.assertEqual(len(created_rs), 1)
+        self.assertEqual(rs_rgb["topic_out"][0]["format"], "image/jpeg")
+        self.assertEqual(rs_dep["topic_out"][0]["format"], "image/depth-zlib")
+        self.assertEqual(set(created_rs[0].routes.keys()), {"rs_rgb", "rs_dep"})
+
+        # Stopping RGB leaves Depth active; stopping Depth prunes the session.
+        plugin.dispatch("stop", {"instance_id": "rs_rgb"})
+        self.assertEqual(set(created_rs[0].routes.keys()), {"rs_dep"})
+        plugin.dispatch("stop", {"instance_id": "rs_dep"})
+        self.assertTrue(created_rs[0].is_empty())
+        plugin.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

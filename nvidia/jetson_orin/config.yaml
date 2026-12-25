@@ -1,0 +1,36 @@
+name: "NVIDIA Jetson Orin Peripherals"
+mcp_port: 15754
+# Explicit namespace so this companion driver never collides with a robot driver
+# running on the same Jetson Orin host (e.g. robotera/q5_bundle, ubtrobot/cruzr_y1).
+ros_namespace: "jetson_orin"
+
+ros:
+  core_domain_id: 42
+
+audio:
+  # "auto" discovers /run/user/<uid>/pulse/native on the Jetson host.
+  pulse_server: "auto"
+  pulse_uid: 1000
+  pulse_gid: 1000
+  # Set true to include onboard Jetson HDA/APE devices in audio device lists.
+  include_internal: false
+  bluetooth:
+    enabled: true
+    scan_timeout_s: 5.0
+    pair_timeout_s: 20.0
+    connect_timeout_s: 12.0
+    card_wait_timeout_s: 6.0
+
+camera:
+  jpeg_quality: 82
+  default_fps: 15
+  default_resolution: "1280x720"
+  realsense_enum_timeout_s: 5.0
+
+plugins:
+  ext_camera:
+    enabled: true
+  ext_mic:
+    enabled: true
+  ext_speaker:
+    enabled: true

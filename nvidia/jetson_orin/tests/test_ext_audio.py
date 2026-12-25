@@ -1,0 +1,312 @@
+"""Tests for multi-instance ext_mic and ext_speaker cards (USB + Bluetooth pairing & duplex)."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import io
+import struct
+import threading
+from types import SimpleNamespace
+import time
+import unittest
+
+from nvidia.jetson_orin.bluetooth_audio import BluetoothAudioDevice, BluetoothAudioManager, BluetoothReadiness
+from nvidia.jetson_orin.ext_audio import (
+    ExtMicPlugin,
+    ExtSpeakerPlugin,
+    PCM_FORMAT,
+    scale_pcm_s16le,
+)
+from nvidia.jetson_orin.pulse_audio import AudioCoordinator, PulseCard, PulseEndpoint, PulseProfile
+
+
+class _FakePipeProcess:
+    def __init__(self, sink_name: str):
+        self.sink_name = sink_name
+        self.written = bytearray()
+        self._closed = False
+        self.stdin = self
+
+    def write(self, data):
+        if self._closed:
+            raise BrokenPipeError("closed")
+        self.written.extend(data)
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self._closed = True
+
+    def poll(self):
+        return 0 if self._closed else None
+
+    def terminate(self):
+        self._closed = True
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        self._closed = True
+
+
+class _Harness:
+    def __init__(self):
+        self.bt_mac = "AA:BB:CC:DD:EE:FF"
+        self.paired = False
+        self.connected = False
+        self.pair_calls = []
+        self.scan_calls = 0
+        self.active_profile = "a2dp_sink"
+
+        harness = self
+
+        class _Pulse:
+            def has_bluetooth_module(self):
+                return True
+
+            def list_sources(self):
+                eps = [
+                    PulseEndpoint(
+                        kind="source",
+                        pulse_name="alsa_input.usb-Combo_USB-00.mono-fallback",
+                        pulse_id=1,
+                        display_name="Combo USB Mic",
+                        transport="usb",
+                        muted=False,
+                    )
+                ]
+                if harness.connected and harness.active_profile == "headset_head_unit":
+                    eps.append(
+                        PulseEndpoint(
+                            kind="source",
+                            pulse_name=f"bluez_source.{harness.bt_mac.replace(':', '_')}.headset_head_unit",
+                            pulse_id=2,
+                            display_name="BT Headset",
+                            transport="bluetooth",
+                            bluetooth_mac=harness.bt_mac,
+                            muted=False,
+                        )
+                    )
+                return eps
+
+            def list_sinks(self):
+                eps = [
+                    PulseEndpoint(
+                        kind="sink",
+                        pulse_name="alsa_output.usb-Combo_USB-00.analog-stereo",
+                        pulse_id=11,
+                        display_name="Combo USB Speaker",
+                        transport="usb",
+                    )
+                ]
+                if harness.connected:
+                    eps.append(
+                        PulseEndpoint(
+                            kind="sink",
+                            pulse_name=f"bluez_sink.{harness.bt_mac.replace(':', '_')}.{harness.active_profile}",
+                            pulse_id=12,
+                            display_name="BT Headset",
+                            transport="bluetooth",
+                            bluetooth_mac=harness.bt_mac,
+                        )
+                    )
+                return eps
+
+            def list_cards(self):
+                if not harness.connected:
+                    return []
+                return [
+                    PulseCard(
+                        card_id=9,
+                        name=f"bluez_card.{harness.bt_mac.replace(':', '_')}",
+                        active_profile=harness.active_profile,
+                        bluetooth_mac=harness.bt_mac,
+                        profiles={
+                            "a2dp_sink": PulseProfile("a2dp_sink", "A2DP", 1, 0, True),
+                            "headset_head_unit": PulseProfile("headset_head_unit", "HFP", 1, 1, True),
+                        },
+                    )
+                ]
+
+            def set_card_profile(self, card_name, profile):
+                harness.active_profile = profile
+
+        class _BtBackend:
+            def check_readiness(self):
+                return BluetoothReadiness(available=True, adapter_found=True, adapter_powered=True, bluetoothd_audio_enabled=True)
+
+            def list_devices(self):
+                if not harness.paired:
+                    return []
+                return [
+                    BluetoothAudioDevice(
+                        address=harness.bt_mac,
+                        name="BT Headset",
+                        paired=harness.paired,
+                        trusted=harness.paired,
+                        connected=harness.connected,
+                        supports_mic=True,
+                        supports_speaker=True,
+                        kind="headset",
+                    )
+                ]
+
+            def scan_devices(self, *, scan_timeout_s=5.0):
+                harness.scan_calls += 1
+                return [
+                    BluetoothAudioDevice(
+                        address=harness.bt_mac,
+                        name="BT Headset",
+                        paired=harness.paired,
+                        trusted=harness.paired,
+                        connected=harness.connected,
+                        rssi=-45,
+                        supports_mic=True,
+                        supports_speaker=True,
+                        kind="headset",
+                    )
+                ]
+
+            def pair_and_connect(self, mac, **kwargs):
+                harness.pair_calls.append(mac)
+                harness.paired = True
+                harness.connected = True
+                return self.scan_devices()[0]
+
+        self.coordinator = AudioCoordinator({}, pulse=_Pulse(), bluetooth=BluetoothAudioManager({}, backend=_BtBackend()))
+
+
+class ExtAudioCardsTests(unittest.TestCase):
+    def test_pcm_volume_scaling_is_symmetric_and_bounded(self):
+        samples = struct.pack("<4h", 1000, -1000, 1, -1)
+        self.assertEqual(scale_pcm_s16le(samples, 100), samples)
+        self.assertEqual(scale_pcm_s16le(samples, 0), bytes(8))
+        half = struct.unpack("<4h", scale_pcm_s16le(samples, 50))
+        self.assertEqual(half, (500, -500, 0, 0))
+
+    def test_detect_and_auto_pair_on_config_save_scheme_a(self):
+        h = _Harness()
+        mic = ExtMicPlugin({}, "jetson_orin", None, h.coordinator)
+        tool = mic.get_tool()
+        self.assertTrue(tool["multiInstance"])
+        self.assertEqual(tool["type"], "sensor")
+        self.assertEqual(tool["configSchema"]["properties"]["device_index"]["x-options-action"], "detect")
+
+        # 1. Detect without Bluetooth scan: only USB device shown.
+        res_usb = mic.dispatch("detect", {"instance_id": "m1", "scan_bluetooth": False})
+        self.assertEqual(h.scan_calls, 0)
+        consts = [o["const"] for o in res_usb["options"]["device_index"]]
+        self.assertIn("usb:alsa_input.usb-Combo_USB-00.mono-fallback", consts)
+        self.assertNotIn(f"bt:{h.bt_mac}", consts)
+
+        # 2. User ticks scan_bluetooth=True and clicks `检测`: form saves config first, then calls detect.
+        cfg_before_detect = mic.dispatch("config", {"instance_id": "m1", "device_index": "", "scan_bluetooth": True})
+        self.assertTrue(cfg_before_detect["adapter_ok"])
+        self.assertEqual(h.pair_calls, [])
+
+        res_bt = mic.dispatch("detect", {"instance_id": "m1"})
+        self.assertEqual(h.scan_calls, 1)
+        bt_opts = [o for o in res_bt["options"]["device_index"] if o["const"] == f"bt:{h.bt_mac}"]
+        self.assertEqual(len(bt_opts), 1)
+        self.assertIn("未配对", bt_opts[0]["title"])
+
+        # 3. User selects the unpaired Bluetooth headset and clicks Save -> auto pairs + trusts + connects!
+        saved = mic.dispatch("config", {"instance_id": "m1", "device_index": f"bt:{h.bt_mac}", "scan_bluetooth": True})
+        self.assertEqual(saved["status"], "ok")
+        self.assertTrue(saved["adapter_ok"])
+        self.assertEqual(h.pair_calls, [h.bt_mac])
+        self.assertTrue(h.paired and h.connected)
+
+        # 4. Re-saving unchanged config (e.g. clicking detect again) does NOT re-pair.
+        mic.dispatch("config", {"instance_id": "m1", "device_index": f"bt:{h.bt_mac}", "scan_bluetooth": False})
+        self.assertEqual(len(h.pair_calls), 1)
+
+    def test_simultaneous_mic_and_speaker_on_same_bluetooth_device_rebinds_cleanly(self):
+        h = _Harness()
+        h.paired = True
+        h.connected = True
+
+        published_frames = []
+
+        @contextmanager
+        def _fake_pub(ros2, suffix, topic):
+            def pub(frame: bytes):
+                published_frames.append((topic, frame))
+
+            yield pub
+
+        def _fake_capture(cap, emit):
+            emit(b"\x01\x00" * 512)
+            while not cap.cancel.is_set():
+                cap.cancel.wait(0.05)
+
+        subscribers = {}
+
+        def _fake_sub(ros2, iid, topic, cb):
+            subscribers[iid] = cb
+            return SimpleNamespace(close=lambda: subscribers.pop(iid, None)), None
+
+        spawned_players = []
+
+        def _fake_player(endpoint, sess):
+            p = _FakePipeProcess(endpoint.pulse_name)
+            spawned_players.append(p)
+            return p
+
+        mic = ExtMicPlugin({}, "jetson_orin", None, h.coordinator, publisher_factory=_fake_pub, capture_runner=_fake_capture)
+        spk = ExtSpeakerPlugin({}, "jetson_orin", None, h.coordinator, subscriber_factory=_fake_sub, player_factory=_fake_player)
+
+        # Speaker waiting_for_input when input_topic is absent.
+        waiting = spk.dispatch("start", {"instance_id": "s1", "device_index": f"bt:{h.bt_mac}"})
+        self.assertEqual(waiting["state"], "waiting_for_input")
+
+        # 1. Start speaker on Bluetooth headset (starts on A2DP sink).
+        s_res = spk.dispatch("start", {"instance_id": "s1", "device_index": f"bt:{h.bt_mac}", "input_topic": "/tts/audio"})
+        self.assertEqual(s_res["state"], "running")
+        self.assertEqual(s_res["pulse_device"], f"bluez_sink.{h.bt_mac.replace(':', '_')}.a2dp_sink")
+
+        # Feed PCM chunk + invalid chunks (EOF, wrong format, odd bytes).
+        subscribers["s1"](SimpleNamespace(format=PCM_FORMAT, data=b"__EOF__"))
+        subscribers["s1"](SimpleNamespace(format="audio/other", data=b"\x10\x00" * 16))
+        subscribers["s1"](SimpleNamespace(format=PCM_FORMAT, data=b"\x01"))
+        subscribers["s1"](SimpleNamespace(format=PCM_FORMAT, data=b"\x10\x00" * 32))
+
+        deadline = time.monotonic() + 1.5
+        while len(spawned_players[0].written) == 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(len(spawned_players[0].written), 64)
+
+        # 2. Start mic on the SAME Bluetooth headset -> promotes card to HFP and rebinds speaker!
+        m_res = mic.dispatch("start", {"instance_id": "m1", "device_index": f"bt:{h.bt_mac}"})
+        self.assertEqual(m_res["state"], "running")
+        self.assertEqual(m_res["topic_out"][0]["topic"], "/jetson_orin/ext_mic/m1/audio")
+        self.assertEqual(h.active_profile, "headset_head_unit")
+        self.assertTrue(len(published_frames) >= 1)
+
+        # Wait for playback loop to apply rebind and spawn new HFP player.
+        deadline = time.monotonic() + 1.5
+        while len(spawned_players) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(len(spawned_players), 2)
+        self.assertEqual(spawned_players[1].sink_name, f"bluez_sink.{h.bt_mac.replace(':', '_')}.headset_head_unit")
+
+        # Volume control works live on running speaker instance.
+        vol_res = spk.dispatch("set_volume", {"instance_id": "s1", "volume": 50})
+        self.assertEqual(vol_res["volume"], 50)
+        subscribers["s1"](SimpleNamespace(format=PCM_FORMAT, data=struct.pack("<4h", 100, -100, 200, -200)))
+        deadline = time.monotonic() + 1.5
+        while len(spawned_players[1].written) == 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(struct.unpack("<4h", bytes(spawned_players[1].written)), (50, -50, 100, -100))
+
+        # Clean shutdown of both cards.
+        self.assertEqual(mic.dispatch("stop", {"instance_id": "m1"})["state"], "idle")
+        self.assertEqual(spk.dispatch("stop", {"instance_id": "s1"})["state"], "idle")
+        self.assertEqual(h.active_profile, "a2dp_sink")
+
+
+if __name__ == "__main__":
+    unittest.main()

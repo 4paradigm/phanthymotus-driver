@@ -1,0 +1,713 @@
+"""Host PulseAudio discovery, USB/Bluetooth endpoint enumeration, and shared BT card arbitration.
+
+Runs ``pactl`` / ``parec`` / ``paplay`` against the Jetson Orin host's PulseAudio
+server (typically ``/run/user/1000/pulse/native``) so both USB audio devices and
+Bluetooth audio peripherals work concurrently without locking ``/dev/snd``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import glob
+import logging
+import os
+import re
+import subprocess
+import threading
+import time
+from typing import Any, Callable
+
+from nvidia.jetson_orin.bluetooth_audio import (
+    BluetoothAudioDevice,
+    BluetoothAudioManager,
+    BluetoothReadiness,
+    mac_to_pulse_suffix,
+    normalize_mac,
+)
+
+log = logging.getLogger(__name__)
+
+_PACTL_TIMEOUT_S = 2.0
+
+# Preferred profile ordering for Bluetooth duplex (mic + speaker) vs speaker-only playback.
+_DUPLEX_PROFILE_PRIORITY = (
+    "headset-head-unit-msbc",
+    "headset_head_unit",
+    "handsfree_head_unit",
+    "headset-head-unit",
+    "headset-head-unit-cvsd",
+)
+_SPEAKER_ONLY_PROFILE_PRIORITY = (
+    "a2dp-sink-aac",
+    "a2dp-sink-sbc_xq",
+    "a2dp-sink-sbc",
+    "a2dp-sink",
+    "a2dp_sink",
+)
+
+_BT_MAC_IN_NAME_RE = re.compile(r"([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})")
+
+
+@dataclass(frozen=True)
+class PulseEndpoint:
+    kind: str  # "source" | "sink"
+    pulse_name: str
+    pulse_id: int
+    display_name: str
+    transport: str  # "usb" | "bluetooth" | "internal"
+    muted: bool | None = None
+    bluetooth_mac: str = ""
+
+    @property
+    def device_id(self) -> str:
+        if self.transport == "bluetooth" and self.bluetooth_mac:
+            return f"bt:{self.bluetooth_mac}"
+        return f"{self.transport}:{self.pulse_name}"
+
+    def display_title(self) -> str:
+        prefix = {"usb": "USB", "bluetooth": "蓝牙·已连接", "internal": "板载"}.get(self.transport, self.transport)
+        ident = self.bluetooth_mac if self.bluetooth_mac else self.pulse_name
+        return f"[{prefix}] {self.display_name} ({ident})"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "device_id": self.device_id,
+            "transport": self.transport,
+            "kind": self.kind,
+            "pulse_name": self.pulse_name,
+            "pulse_id": self.pulse_id,
+            "name": self.display_name,
+            "muted": self.muted,
+            "bluetooth_mac": self.bluetooth_mac,
+        }
+
+
+@dataclass(frozen=True)
+class PulseProfile:
+    name: str
+    description: str
+    sinks: int
+    sources: int
+    available: bool
+
+
+@dataclass(frozen=True)
+class PulseCard:
+    card_id: int
+    name: str
+    active_profile: str
+    profiles: dict[str, PulseProfile] = field(default_factory=dict)
+    bluetooth_mac: str = ""
+
+
+def _extract_bt_mac(name: str, props: dict[str, str]) -> str:
+    for candidate in (props.get("device.string", ""), props.get("api.bluez5.address", "")):
+        if candidate:
+            try:
+                return normalize_mac(candidate)
+            except ValueError:
+                pass
+    match = _BT_MAC_IN_NAME_RE.search(name)
+    if match:
+        try:
+            return normalize_mac(match.group(1))
+        except ValueError:
+            pass
+    return ""
+
+
+def _is_realsense_dummy_audio(name: str, label: str, props: dict[str, str]) -> bool:
+    hay = " ".join((name, label, props.get("device.product.name", ""), props.get("device.vendor.name", ""))).lower()
+    return "realsense" in hay
+
+
+def parse_pulse_endpoints(text: str, kind: str, *, include_internal: bool = False) -> list[PulseEndpoint]:
+    """Parse ``LC_ALL=C pactl list sources`` or ``pactl list sinks`` output."""
+    if kind not in ("source", "sink"):
+        raise ValueError(f"Unsupported PulseAudio endpoint kind: {kind!r}")
+    header = "Source #" if kind == "source" else "Sink #"
+    results: list[PulseEndpoint] = []
+
+    for block in re.split(rf"(?m)^{header}", text)[1:]:
+        number_str, _, body = block.partition("\n")
+        if not number_str.strip().isdigit():
+            continue
+        pulse_id = int(number_str.strip())
+        fields = dict(re.findall(r"(?m)^[ \t]*(Name|Description|Mute):[ \t]+(.+)$", body))
+        props = dict(re.findall(r'(?m)^\s*([\w.\-]+)\s+=\s+"([^"]*)"', body))
+        name = fields.get("Name", "").strip()
+        if not name:
+            continue
+        if kind == "source" and name.endswith(".monitor"):
+            continue
+        if props.get("device.class", "sound") not in ("sound", ""):
+            continue
+
+        bus = props.get("device.bus", "").strip().lower()
+        api = props.get("device.api", "").strip().lower()
+        lower_name = name.lower()
+        if (
+            bus == "bluetooth"
+            or api == "bluez5"
+            or lower_name.startswith(("bluez_source.", "bluez_sink.", "bluez_input.", "bluez_output."))
+        ):
+            transport = "bluetooth"
+        elif bus == "usb" or lower_name.startswith(("alsa_input.usb-", "alsa_output.usb-")):
+            transport = "usb"
+        else:
+            transport = "internal"
+
+        if transport == "internal" and not include_internal:
+            continue
+
+        label = (
+            props.get("device.description")
+            or props.get("device.product.name")
+            or fields.get("Description")
+            or name
+        ).strip()
+        if transport == "usb" and _is_realsense_dummy_audio(name, label, props):
+            continue
+
+        bt_mac = _extract_bt_mac(name, props) if transport == "bluetooth" else ""
+        muted = {"yes": True, "no": False}.get(fields.get("Mute", "").strip().lower())
+        results.append(
+            PulseEndpoint(
+                kind=kind,
+                pulse_name=name,
+                pulse_id=pulse_id,
+                display_name=label,
+                transport=transport,
+                muted=muted,
+                bluetooth_mac=bt_mac,
+            )
+        )
+    return results
+
+
+def parse_pulse_cards(text: str) -> list[PulseCard]:
+    """Parse ``LC_ALL=C pactl list cards`` output."""
+    cards: list[PulseCard] = []
+    for block in re.split(r"(?m)^Card #", text)[1:]:
+        number_str, _, body = block.partition("\n")
+        if not number_str.strip().isdigit():
+            continue
+        card_id = int(number_str.strip())
+        name_m = re.search(r"(?m)^[ \t]*Name:[ \t]+(.+)$", body)
+        if not name_m:
+            continue
+        card_name = name_m.group(1).strip()
+        active_m = re.search(r"(?m)^[ \t]*Active Profile:[ \t]+(.+)$", body)
+        active_profile = active_m.group(1).strip() if active_m else ""
+        props = dict(re.findall(r'(?m)^\s*([\w.\-]+)\s+=\s+"([^"]*)"', body))
+
+        profiles: dict[str, PulseProfile] = {}
+        prof_section = re.search(r"(?ms)^[ \t]*Profiles:\n(.*?)(?=^[ \t]*Active Profile:|\Z)", body)
+        if prof_section:
+            for line in prof_section.group(1).splitlines():
+                m = re.match(
+                    r"^\s*([^\s:]+):\s*(.*?)\s*\(sinks:\s*(\d+),\s*sources:\s*(\d+),\s*priority:\s*\d+(?:,\s*available:\s*(yes|no))?\)\s*$",
+                    line,
+                )
+                if not m:
+                    continue
+                pname, pdesc, sinks_s, sources_s, avail_s = m.groups()
+                profiles[pname] = PulseProfile(
+                    name=pname,
+                    description=pdesc.strip(),
+                    sinks=int(sinks_s),
+                    sources=int(sources_s),
+                    available=(avail_s != "no"),
+                )
+
+        bt_mac = _extract_bt_mac(card_name, props) if ("bluez" in card_name.lower() or props.get("device.bus") == "bluetooth") else ""
+        cards.append(
+            PulseCard(
+                card_id=card_id,
+                name=card_name,
+                active_profile=active_profile,
+                profiles=profiles,
+                bluetooth_mac=bt_mac,
+            )
+        )
+    return cards
+
+
+def select_bluetooth_profile(card: PulseCard, *, need_mic: bool) -> str | None:
+    """Choose the best available PulseAudio profile on a Bluetooth card."""
+    available = {name: p for name, p in card.profiles.items() if p.available and name != "off"}
+    if not available:
+        return None
+
+    if need_mic:
+        for candidate in _DUPLEX_PROFILE_PRIORITY:
+            prof = available.get(candidate)
+            if prof and prof.sources >= 1:
+                return candidate
+        # Fallback to any available profile exposing a microphone source.
+        for name, prof in available.items():
+            if prof.sources >= 1:
+                return name
+        return None
+
+    # Speaker-only: prefer high-quality A2DP sink, fallback to HFP/HSP if needed.
+    for candidate in _SPEAKER_ONLY_PROFILE_PRIORITY:
+        prof = available.get(candidate)
+        if prof and prof.sinks >= 1:
+            return candidate
+    for candidate in _DUPLEX_PROFILE_PRIORITY:
+        prof = available.get(candidate)
+        if prof and prof.sinks >= 1:
+            return candidate
+    for name, prof in available.items():
+        if prof.sinks >= 1:
+            return name
+    return None
+
+
+def parse_device_id(device_id: str) -> tuple[str, str]:
+    """Split ``transport:value`` device identifier.
+
+    Bare PulseAudio names (legacy/manual) are accepted as ``usb`` or ``bt``.
+    """
+    raw = str(device_id or "").strip()
+    if not raw:
+        raise ValueError("未选择音频设备")
+    if raw.startswith("bt:"):
+        return "bluetooth", normalize_mac(raw[3:])
+    if raw.startswith("usb:"):
+        target = raw[4:].strip()
+        if not target:
+            raise ValueError("USB 音频设备标识为空")
+        return "usb", target
+    if raw.startswith("internal:"):
+        target = raw[9:].strip()
+        if not target:
+            raise ValueError("板载音频设备标识为空")
+        return "internal", target
+    if raw.startswith(("bluez_source.", "bluez_sink.", "bluez_input.", "bluez_output.")):
+        mac = _extract_bt_mac(raw, {})
+        if mac:
+            return "bluetooth", mac
+    return "usb", raw
+
+
+class PulseAudioBackend:
+    """Subprocess wrapper around ``pactl`` with automatic host server resolution."""
+
+    def __init__(self, config: dict[str, Any] | None = None) -> None:
+        cfg = config or {}
+        self._configured_server = str(os.environ.get("PULSE_SERVER") or cfg.get("pulse_server") or "auto").strip()
+        self._uid = int(os.environ.get("PULSE_UID", cfg.get("pulse_uid", 1000)))
+        self._gid = int(os.environ.get("PULSE_GID", cfg.get("pulse_gid", 1000)))
+        self.include_internal = bool(cfg.get("include_internal", False))
+        self._lock = threading.RLock()
+        self._resolved_server: str | None = None
+
+    def subprocess_user_kwargs(self) -> dict[str, int]:
+        if os.geteuid() == 0:
+            return {"user": self._uid, "group": self._gid}
+        return {}
+
+    def _candidate_servers(self) -> list[str]:
+        if self._configured_server and self._configured_server != "auto":
+            return [self._configured_server]
+        candidates = [f"unix:/run/user/{self._uid}/pulse/native"]
+        for path in sorted(glob.glob("/run/user/*/pulse/native")):
+            uri = f"unix:{path}"
+            if uri not in candidates:
+                candidates.append(uri)
+        for path in sorted(glob.glob("/tmp/pulse-*/native")):
+            uri = f"unix:{path}"
+            if uri not in candidates:
+                candidates.append(uri)
+        return candidates
+
+    def resolve_server(self, *, force: bool = False) -> str:
+        with self._lock:
+            if self._resolved_server and not force:
+                return self._resolved_server
+        failures: list[str] = []
+        for candidate in self._candidate_servers():
+            env = {**os.environ, "LC_ALL": "C", "PULSE_SERVER": candidate}
+            try:
+                proc = subprocess.run(
+                    ["pactl", "info"],
+                    env=env,
+                    timeout=1.5,
+                    capture_output=True,
+                    text=True,
+                    **self.subprocess_user_kwargs(),
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                failures.append(f"{candidate}: {exc}")
+                continue
+            if proc.returncode == 0:
+                with self._lock:
+                    self._resolved_server = candidate
+                return candidate
+            failures.append(f"{candidate}: {(proc.stderr or '').strip()[:120]}")
+        raise RuntimeError("无法连接宿主机 PulseAudio 服务: " + "; ".join(failures))
+
+    def subprocess_env(self) -> dict[str, str]:
+        server = self.resolve_server()
+        return {**os.environ, "LC_ALL": "C", "PULSE_SERVER": server}
+
+    def pactl(self, *args: str, timeout: float = _PACTL_TIMEOUT_S) -> str:
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            server = self.resolve_server(force=(attempt > 0))
+            env = {**os.environ, "LC_ALL": "C", "PULSE_SERVER": server}
+            try:
+                proc = subprocess.run(
+                    ["pactl", *args],
+                    env=env,
+                    timeout=timeout,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    **self.subprocess_user_kwargs(),
+                )
+                return proc.stdout
+            except subprocess.CalledProcessError as exc:
+                last_exc = exc
+                stderr = (exc.stderr or "").strip()
+                if attempt == 0 and ("Connection refused" in stderr or "Connection failure" in stderr):
+                    continue
+                raise RuntimeError(f"pactl {' '.join(args)} 失败: {stderr or exc}") from exc
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    continue
+                raise RuntimeError(f"pactl {' '.join(args)} 失败: {exc}") from exc
+        raise RuntimeError(f"pactl {' '.join(args)} 失败: {last_exc}")
+
+    def has_bluetooth_module(self) -> bool:
+        try:
+            out = self.pactl("list", "short", "modules", timeout=1.5)
+        except Exception:
+            return False
+        lower = out.lower()
+        return any(
+            token in lower
+            for token in ("module-bluetooth-discover", "module-bluez5-discover", "module-bluez5-device")
+        )
+
+    def list_sources(self) -> list[PulseEndpoint]:
+        return parse_pulse_endpoints(
+            self.pactl("list", "sources"), "source", include_internal=self.include_internal
+        )
+
+    def list_sinks(self) -> list[PulseEndpoint]:
+        return parse_pulse_endpoints(
+            self.pactl("list", "sinks"), "sink", include_internal=self.include_internal
+        )
+
+    def list_cards(self) -> list[PulseCard]:
+        return parse_pulse_cards(self.pactl("list", "cards"))
+
+    def set_card_profile(self, card_name: str, profile: str) -> None:
+        self.pactl("set-card-profile", card_name, profile, timeout=3.0)
+
+    def set_source_mute(self, source_name: str, muted: bool) -> None:
+        self.pactl("set-source-mute", source_name, "1" if muted else "0", timeout=1.5)
+
+
+class AudioCoordinator:
+    """Shared coordinator between ``ext_mic`` and ``ext_speaker`` cards.
+
+    Handles:
+    - Unified USB + Bluetooth enumeration & role filtering;
+    - On-demand Bluetooth pairing / connection;
+    - Shared ``bluez_card`` HFP/HSP vs A2DP profile arbitration so a single
+      Bluetooth headset/speakerphone can be used simultaneously as both mic
+      and speaker without one card kicking the other off.
+    """
+
+    def __init__(
+        self,
+        audio_config: dict[str, Any] | None = None,
+        *,
+        pulse: Any | None = None,
+        bluetooth: BluetoothAudioManager | None = None,
+    ) -> None:
+        cfg = audio_config or {}
+        bt_cfg = cfg.get("bluetooth") or {}
+        self.pulse = pulse if pulse is not None else PulseAudioBackend(cfg)
+        self.bluetooth = bluetooth if bluetooth is not None else BluetoothAudioManager(bt_cfg)
+        self._card_wait_timeout_s = float(bt_cfg.get("card_wait_timeout_s", 6.0))
+        self._lock = threading.RLock()
+        self._bt_mic_leases: dict[str, set[str]] = {}
+        self._bt_speaker_leases: dict[str, set[str]] = {}
+        self._bt_prev_profile: dict[str, str] = {}
+        self._bt_speaker_rebind: dict[str, dict[str, Callable[[PulseEndpoint], None]]] = {}
+
+    def bluetooth_audio_diagnostics(self) -> dict[str, Any]:
+        bt_ready = self.bluetooth.check_readiness()
+        pa_bt_module = self.pulse.has_bluetooth_module()
+        warnings: list[str] = []
+        if not bt_ready.available and bt_ready.error:
+            warnings.append(bt_ready.error)
+        if bt_ready.adapter_found and not pa_bt_module:
+            warnings.append(
+                "宿主机 PulseAudio 未加载蓝牙音频模块（缺少 pulseaudio-module-bluetooth），"
+                "请先在 Jetson 宿主机运行 deploy/enable_bluetooth_audio.sh"
+            )
+        return {
+            "bluetooth_ready": bt_ready.available and pa_bt_module,
+            "bluez": bt_ready.to_dict(),
+            "pulseaudio_bluetooth_module": pa_bt_module,
+            "warnings": warnings,
+        }
+
+    def list_role_devices(
+        self, role: str, *, scan_bluetooth: bool = False
+    ) -> tuple[list[dict[str, str]], list[dict[str, Any]], dict[str, Any]]:
+        """Enumerate USB and Bluetooth audio devices suitable for ``role`` (``mic`` | ``speaker``)."""
+        if role not in ("mic", "speaker"):
+            raise ValueError(f"Unsupported role: {role!r}")
+
+        pulse_error = ""
+        pulse_endpoints: list[PulseEndpoint] = []
+        try:
+            pulse_endpoints = self.pulse.list_sources() if role == "mic" else self.pulse.list_sinks()
+        except Exception as exc:
+            pulse_error = str(exc)
+
+        bt_devices, bt_error = self.bluetooth.list_devices(role=role, scan=scan_bluetooth)
+        bt_by_mac = {d.address: d for d in bt_devices}
+
+        options: list[dict[str, str]] = []
+        records: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        # 1. USB (and optionally internal) PulseAudio endpoints first.
+        for ep in pulse_endpoints:
+            if ep.transport == "bluetooth":
+                continue
+            if ep.device_id in seen_ids:
+                continue
+            seen_ids.add(ep.device_id)
+            options.append({"const": ep.device_id, "title": ep.display_title()})
+            records.append(ep.to_dict())
+
+        # 2. Connected Bluetooth PulseAudio endpoints not yet in BlueZ filtered cache.
+        for ep in pulse_endpoints:
+            if ep.transport != "bluetooth" or not ep.bluetooth_mac:
+                continue
+            if ep.device_id in seen_ids:
+                continue
+            seen_ids.add(ep.device_id)
+            bt_dev = bt_by_mac.get(ep.bluetooth_mac)
+            title = bt_dev.display_title() if bt_dev else ep.display_title()
+            options.append({"const": ep.device_id, "title": title})
+            rec = bt_dev.to_dict() if bt_dev else ep.to_dict()
+            rec["pulse_name"] = ep.pulse_name
+            records.append(rec)
+
+        # 3. Remaining Bluetooth audio devices (connected on another profile, paired, or newly scanned).
+        for bt_dev in bt_devices:
+            if bt_dev.device_id in seen_ids:
+                continue
+            seen_ids.add(bt_dev.device_id)
+            options.append({"const": bt_dev.device_id, "title": bt_dev.display_title()})
+            records.append(bt_dev.to_dict())
+
+        diag: dict[str, Any] = {
+            "pulse_error": pulse_error,
+            "bluetooth_error": bt_error,
+            "usb_count": sum(1 for r in records if r.get("transport") == "usb"),
+            "bluetooth_count": sum(1 for r in records if r.get("transport") == "bluetooth"),
+        }
+        if scan_bluetooth or bt_devices or bt_error:
+            diag["bluetooth_host"] = self.bluetooth_audio_diagnostics()
+        return options, records, diag
+
+    def ensure_bluetooth_paired_if_needed(self, device_id: str) -> dict[str, Any] | None:
+        """Pair and connect immediately if ``device_id`` points to an unpaired Bluetooth device."""
+        transport, target = parse_device_id(device_id)
+        if transport != "bluetooth":
+            return None
+        known = self.bluetooth.get_known_device(target)
+        if known is not None and known.paired and known.connected:
+            return {"paired": True, "connected": True, "address": target, "name": known.name}
+        bt_diag = self.bluetooth_audio_diagnostics()
+        if not bt_diag["bluetooth_ready"]:
+            raise RuntimeError("；".join(bt_diag["warnings"]) or "宿主机蓝牙音频未就绪")
+        dev = self.bluetooth.ensure_paired_and_connected(target)
+        return {"paired": dev.paired, "connected": dev.connected, "address": dev.address, "name": dev.name}
+
+    def acquire_mic(self, device_id: str, instance_id: str) -> PulseEndpoint:
+        transport, target = parse_device_id(device_id)
+        if transport != "bluetooth":
+            return self._resolve_usb_endpoint("source", target)
+        return self._acquire_bluetooth("mic", target, instance_id)
+
+    def acquire_speaker(
+        self,
+        device_id: str,
+        instance_id: str,
+        *,
+        rebind_cb: Callable[[PulseEndpoint], None] | None = None,
+    ) -> PulseEndpoint:
+        transport, target = parse_device_id(device_id)
+        if transport != "bluetooth":
+            return self._resolve_usb_endpoint("sink", target)
+        return self._acquire_bluetooth("speaker", target, instance_id, rebind_cb=rebind_cb)
+
+    def release_mic(self, device_id: str, instance_id: str) -> None:
+        try:
+            transport, target = parse_device_id(device_id)
+        except ValueError:
+            return
+        if transport != "bluetooth":
+            return
+        with self._lock:
+            leases = self._bt_mic_leases.get(target)
+            if leases:
+                leases.discard(instance_id)
+                if not leases:
+                    self._bt_mic_leases.pop(target, None)
+            self._maybe_restore_profile_locked(target)
+
+    def release_speaker(self, device_id: str, instance_id: str) -> None:
+        try:
+            transport, target = parse_device_id(device_id)
+        except ValueError:
+            return
+        if transport != "bluetooth":
+            return
+        with self._lock:
+            leases = self._bt_speaker_leases.get(target)
+            if leases:
+                leases.discard(instance_id)
+                if not leases:
+                    self._bt_speaker_leases.pop(target, None)
+            cbs = self._bt_speaker_rebind.get(target)
+            if cbs:
+                cbs.pop(instance_id, None)
+                if not cbs:
+                    self._bt_speaker_rebind.pop(target, None)
+            self._maybe_restore_profile_locked(target)
+
+    def _resolve_usb_endpoint(self, kind: str, pulse_name: str) -> PulseEndpoint:
+        endpoints = self.pulse.list_sources() if kind == "source" else self.pulse.list_sinks()
+        for ep in endpoints:
+            if ep.pulse_name == pulse_name:
+                return ep
+        label = "麦克风" if kind == "source" else "扬声器"
+        raise RuntimeError(f"所选 USB {label} 当前不可用 ({pulse_name})，请检查设备连接并重新检测")
+
+    def _find_bt_card(self, mac: str) -> PulseCard | None:
+        suffix = mac_to_pulse_suffix(mac)
+        for card in self.pulse.list_cards():
+            if card.bluetooth_mac == mac or suffix in card.name.upper():
+                return card
+        return None
+
+    def _wait_bt_card(self, mac: str) -> PulseCard:
+        deadline = time.monotonic() + self._card_wait_timeout_s
+        while True:
+            card = self._find_bt_card(mac)
+            if card is not None:
+                return card
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"蓝牙设备 {mac} 已连接，但在 PulseAudio 中未出现音频设备节点；"
+                    "请确认宿主机已安装 pulseaudio-module-bluetooth 并启用 bluetoothd 音频插件"
+                )
+            time.sleep(0.25)
+
+    def _wait_bt_endpoint(self, kind: str, mac: str, *, timeout_s: float = 4.0) -> PulseEndpoint:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            endpoints = self.pulse.list_sources() if kind == "source" else self.pulse.list_sinks()
+            for ep in endpoints:
+                if ep.transport == "bluetooth" and ep.bluetooth_mac == mac:
+                    return ep
+            if time.monotonic() >= deadline:
+                label = "麦克风输入 (source)" if kind == "source" else "扬声器输出 (sink)"
+                raise RuntimeError(f"蓝牙设备 {mac} 未暴露 PulseAudio {label}，该设备可能不支持此音频模式")
+            time.sleep(0.2)
+
+    def _acquire_bluetooth(
+        self,
+        role: str,
+        mac: str,
+        instance_id: str,
+        *,
+        rebind_cb: Callable[[PulseEndpoint], None] | None = None,
+    ) -> PulseEndpoint:
+        bt_diag = self.bluetooth_audio_diagnostics()
+        if not bt_diag["bluetooth_ready"]:
+            raise RuntimeError("；".join(bt_diag["warnings"]) or "宿主机蓝牙音频未就绪")
+
+        # Perform BlueZ Pair/Trust/Connect outside the profile lock if needed.
+        known = self.bluetooth.get_known_device(mac)
+        if known is None or not (known.paired and known.connected):
+            self.bluetooth.ensure_paired_and_connected(mac)
+
+        rebind_targets: list[tuple[Callable[[PulseEndpoint], None], PulseEndpoint]] = []
+        with self._lock:
+            card = self._wait_bt_card(mac)
+            need_mic = (role == "mic") or bool(self._bt_mic_leases.get(mac))
+            desired_profile = select_bluetooth_profile(card, need_mic=need_mic)
+            if not desired_profile:
+                if need_mic:
+                    raise RuntimeError(
+                        f"蓝牙设备 {mac} 没有可用的通话/麦克风 Profile（HFP/HSP），无法作为麦克风使用"
+                    )
+                raise RuntimeError(f"蓝牙设备 {mac} 没有可用的播放 Profile，无法作为扬声器使用")
+
+            if mac not in self._bt_prev_profile and card.active_profile:
+                self._bt_prev_profile[mac] = card.active_profile
+
+            profile_changed = card.active_profile != desired_profile
+            if profile_changed:
+                log.info(
+                    "[audio] switching Bluetooth card %s profile %s -> %s (need_mic=%s)",
+                    card.name,
+                    card.active_profile,
+                    desired_profile,
+                    need_mic,
+                )
+                self.pulse.set_card_profile(card.name, desired_profile)
+
+            endpoint = self._wait_bt_endpoint("source" if role == "mic" else "sink", mac)
+
+            if role == "mic":
+                self._bt_mic_leases.setdefault(mac, set()).add(instance_id)
+                # If a speaker instance is already bound to this Bluetooth device and
+                # we just switched A2DP -> HFP/HSP, notify it to rebind to the new sink.
+                if profile_changed and self._bt_speaker_rebind.get(mac):
+                    try:
+                        new_sink = self._wait_bt_endpoint("sink", mac, timeout_s=3.0)
+                        for cb in list(self._bt_speaker_rebind[mac].values()):
+                            rebind_targets.append((cb, new_sink))
+                    except Exception as exc:
+                        log.warning("[audio] failed to resolve HFP sink after profile switch for %s: %s", mac, exc)
+            else:
+                self._bt_speaker_leases.setdefault(mac, set()).add(instance_id)
+                if rebind_cb is not None:
+                    self._bt_speaker_rebind.setdefault(mac, {})[instance_id] = rebind_cb
+
+        for cb, new_sink in rebind_targets:
+            try:
+                cb(new_sink)
+            except Exception as exc:
+                log.warning("[audio] speaker rebind callback failed for %s: %s", mac, exc)
+
+        return endpoint
+
+    def _maybe_restore_profile_locked(self, mac: str) -> None:
+        if self._bt_mic_leases.get(mac) or self._bt_speaker_leases.get(mac):
+            return
+        prev = self._bt_prev_profile.pop(mac, None)
+        if not prev or prev == "off":
+            return
+        try:
+            card = self._find_bt_card(mac)
+            if card is not None and card.active_profile != prev and prev in card.profiles and card.profiles[prev].available:
+                self.pulse.set_card_profile(card.name, prev)
+        except Exception as exc:
+            log.debug("[audio] restoring profile %s on %s skipped: %s", prev, mac, exc)
