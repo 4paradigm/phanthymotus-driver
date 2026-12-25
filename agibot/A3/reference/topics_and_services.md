@@ -95,15 +95,22 @@ The original move reports `cancelled` via ACP after a successful zero frame.
 The `mc_mode` card exposes `stand`, `lie_down` and
 `get_state`. A firmware reading of `DAMPING` can still appear in state feedback.
 
+`loco_servo` is Navi's way to walk the robot: it subscribes to the core-domain
+topic `/actucore/navi/cmd` (`motus.control/1` twist, `std_msgs/String` JSON,
+received through the domain-42 bridge process) and feeds every accepted command
+to the same 20 Hz locomotion channel `loco.move` uses. Same card contract as
+`x-humanoid/tianyi2.0/loco_servo.py`; dry run by default. While it holds the
+chassis `loco.move` answers `BUSY`; posture changes and `loco.stop` pause it.
+
 ### HTTP JSON RPC (all POST)
 
 | Service@unit:port | Method | Driver tool | Notes |
 |---|---|---|---|
 | SkillPilotService@MDU:52893 | PosturalTransition | `mc_mode` (`stand` / `lie_down`) | `type=PosturalTransitionType_GetUp/LieDown`, request header in `req_header`; same entry as the remote/App, keeping SkillPilot posture state synchronized; ACP completes after GetAction confirms MOTION / PASSIVE (stand also waits for settling) |
 | SkillPilotService@MDU:52893 | PlayEmoticon / StopEmoticon | `face_play` (`play` / `cancel`, state hooks) | dev guide v3.3 §7.10.5–6; `priority` 440; robot `repeat` −1 = loop (card exposes 0 = loop); played by `e_path` with `e_id` −1. Finite plays complete over ACP after the catalog duration × repeat (no playback receipt). Shipped firmware: StopEmoticon answers code 0 but does not end a loop (the forwarded HFAEmoction carries no priority); re-sending the same file with `repeat` 1 ends it after the current pass, so `cancel` does that first (A3 Ultra, 2026-12-07) |
-| MotionControlActionService@MDU:56322 | GetAction | `mc_mode` (`get_state`) / motion gates | reads `info.current_action`, `info.status`, `info.stage.description`; motion commands require MOTION and reject PREPARE |
+| MotionControlActionService@MDU:56322 | GetAction | `mc_mode` (`get_state`) / motion gates | reads `info.current_action`, `info.status`, `info.stage.description`; motion commands require MOTION and reject PREPARE. `loco_servo` also reads it before restarting the locomotion publisher and every 0.5 s while the publisher runs. |
 | MotionControlActionService@MDU:56322 | GetNextActions | `mc_mode` | `get_state.next_actions` lists firmware action names; `can` reports availability of the card actions `stand` and `lie_down` |
-| MotionControlMotionService@MDU:56322 | GetVelocityLimitValue | `loco.move` | firmware limits intersect the card limits; firmware angular rad/s converted to card deg/s |
+| MotionControlMotionService@MDU:56322 | GetVelocityLimitValue | `loco.move`, `loco_servo` (live start/resume) | firmware limits intersect the card limits; firmware angular rad/s converted to card deg/s. `loco_servo` narrows its declared limits to them. |
 | MotionControlMotionService@MDU:56322 | Enable/Disable/CheckArmCompliance | `arm_control` (`compliance_enable`/`compliance_disable`/`compliance_check`) | all take `{}` |
 | MotionCommandService@MDU:56444 | SendMotionCommand | `motion_play` (`execute`/`reset`) | `motion_id` is the motion file's **absolute path**, taken from the motion catalog; `cmd_end` auto-returns to initial pose |
 | TTSService@HDU:59301 | PlayTTS | `tts` | `text` ≤1024 bytes, `priority_level` `INTERACTION_L6` |
@@ -130,7 +137,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 
 | Topic | Message | Driver tool | Notes |
 |---|---|---|---|
-| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. All three velocity fields carry signed fractions of the firmware limit for that direction. |
+| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move`, `loco_servo` | SAFE, NAVIGATION, 20 Hz. All three velocity fields carry signed fractions of the firmware limit for that direction. One publisher thread serves both cards; a velocity stream and a walk never run together. |
 | `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` with nonzero `vyaw` | Tracks signed yaw across ±180° during both translating and yaw-only moves. |
 | `/motion/control/move_waist` | RosMsgWrapper (pb `MoveWaist`) | `waist_control` | waist_pitch/waist_yaw rad, waist_height m |
 | `/motion/control/arm_joint_command` | sensor_msgs/JointState | `arm_control` (`send`) | 100 Hz ≤30 ms gap, velocity/effort = 0, ≤4 rad/s |

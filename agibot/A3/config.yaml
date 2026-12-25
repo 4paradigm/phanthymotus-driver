@@ -110,6 +110,21 @@ plugins:
     # vyaw 是相对转角。vx、vy 均为 0 或省略时为 [-180, 180]°，任一非零时为 [-45, 45]°。
     # 平移时 duration ∈ (0,60] 秒，vyaw/duration 须在 ±45°/s 和固件限速内。
     # 到时平移减速，可继续修正朝向最多 6 秒。原地转动可省略 duration。转角由腿部里程计确认到位、停稳后回报 ACP。
+  loco_servo:
+    enabled: true
+    # 连续速度流（Navi 视觉导航）：订阅 /actucore/navi/cmd 的 motus.control/1 twist，
+    # 经 loco 的 20 Hz 速度通道驱动机器人行走，断流 500 ms 自动停车。
+    # 默认 dry_run（只校验和计数，不发速度）；首次上机先空跑，确认后再在卡片设置里关闭。
+    # 前进上限按档位 slow/normal/fast = 0.15/0.30/0.50 m/s，后退、侧移和转向不超过 loco 的卡片限速，
+    # 并与固件 GetVelocityLimitValue 取交集。速度流占用底盘期间 loco.move 被拒绝；
+    # mc_mode 姿态切换和 loco.stop 会先暂停本卡，之后需要显式 resume。
+    dry_run: true
+    speed_preset: normal
+    # linear_acceleration: 0.5        # m/s²，与 loco 的加速斜坡一致
+    # angular_acceleration: 1.5708    # rad/s²，即 loco 的 90°/s²
+    # wz_limit: 0.7854                # rad/s（45°/s），默认不额外限制
+    # min_vx / min_wz: 0              # 实测死区，仅向规划器声明
+    # footprint: {half_width: 0.0, source: measured}   # 量得机身半宽后再填写，否则不声明
   arm_control:
     enabled: true
     # Also carries arm compliance enable/disable/check (former arm_compliance card).
