@@ -1295,11 +1295,6 @@ class KuavoBundle:
             if ('head' in plugin_config
                     and (plugin_config['head'] or {}).get('enabled', True)):
                 plugin_config.setdefault('head_servo', {'enabled': True})
-            if any(
-                k in plugin_config and (plugin_config[k] or {}).get('enabled', True)
-                for k in ('arm', 'leg', 'head')
-            ):
-                plugin_config.setdefault('whole_body_servo', {'enabled': True})
             self._enabled = {name for name, cfg in plugin_config.items() if cfg.get('enabled', True)}
         else:
             self._enabled = {"base_drive", "base_servo", "head_servo", "whole_body_servo", "controlled_spatial", "spatial_map", "arm", "leg", "head", "speaker", "ext_mic",
