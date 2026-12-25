@@ -34,10 +34,7 @@ m20 = load("lynx_m20_contract", DRIVER / "device.py")
 
 
 def load_entry():
-    # main.py does `from device import ...`; other drivers' tests leave their own
-    # top-level `device` in sys.modules, so pin it to M20's for the import.
-    with patch.dict(sys.modules, {"device": m20}):
-        return load("m20_entry", DRIVER / "main.py")
+    return load("m20_entry", DRIVER / "main.py")
 
 
 class FakeNative:
@@ -591,7 +588,7 @@ class LynxM20LidarDeploymentTests(unittest.TestCase):
         core.create_publisher.side_effect = lambda cls, topic, depth: outputs.setdefault(topic, Mock())
         modules = {name: Mock() for name in ("drdds.msg", "nav_msgs.msg", "sensor_msgs.msg", "rclpy.qos")}
         modules["rclpy.node"] = Mock(Node=Mock(return_value=robot))
-        modules["domain_bridge"] = Mock(CoreBridge=Mock(return_value=core))
+        modules["deep_robotics.lynx_m20.domain_bridge"] = Mock(CoreBridge=Mock(return_value=core))
         core.errors.return_value = {}
         array_type = Mock(side_effect=SimpleNamespace)
         modules["std_msgs.msg"] = SimpleNamespace(String=SimpleNamespace, UInt8MultiArray=array_type)

@@ -15,6 +15,12 @@ basic_server:
   udp_port: 30000
   tcp_port: 30001
   timeout: 1.5
+gas_sensor:
+  enabled: true
+  host: "127.0.0.1"
+  udp_port: 8686
+  # Single relay receiver: authorize only after on-site exclusive confirmation.
+  allow_exclusive_registration: false
 battery:
   enabled: true
   stale_after_s: 3.0

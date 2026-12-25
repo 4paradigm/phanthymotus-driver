@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import struct
@@ -11,9 +12,9 @@ import threading
 import time
 from array import array
 
-from basic_server import BasicServerClient
+from deep_robotics.lynx_m20.basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
-from m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf, ordered_joints
+from deep_robotics.lynx_m20.m20_model import JOINT_DIRECTIONS, JOINT_NAMES, JOINT_OFFSETS, kinematic_urdf, ordered_joints
 
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
@@ -114,7 +115,7 @@ class M20Nodes:
         self.robot = Node("lynx_m20_driver_robot", context=ros2.ctx_robot)
         # Core domain 42 is published from a spawned process (see main.py):
         # one FastDDS profile per process, and this one is robot-facing.
-        from domain_bridge import CoreBridge
+        from deep_robotics.lynx_m20.domain_bridge import CoreBridge
         self.core = CoreBridge(os.environ.get("M20_CORE_FASTDDS_PROFILE", "/opt/phanthy-motus/dds-local.xml"))
         topics = config.get("topics", {})
         self.motion_state_pub = self.robot.create_publisher(MotionState, topics.get("motion_state", "/MOTION_STATE"), 10)
@@ -885,6 +886,20 @@ def build_plugins(config, namespace, ros2):
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        if nodes.is_pro:
+            try:
+                from deep_robotics.lynx_m20.gas_sensor import GasSensorPlugin, gas_config
+
+                gas_cfg = gas_config(config)
+                if gas_cfg["enabled"] is True:
+                    gas = GasSensorPlugin(nodes, gas_cfg, namespace)
+                    gas.prepare_publisher()
+                    plugins.append(gas)
+            except Exception as exc:
+                # Isolate the optional payload, never shared bridge startup.
+                logging.getLogger(__name__).warning(
+                    "Skipping gas_sensor during registration (%s)", type(exc).__name__
+                )
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 
