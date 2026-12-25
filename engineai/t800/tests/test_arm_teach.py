@@ -726,6 +726,8 @@ def test_p2p_tool_schema_and_confirm_gates(tmp_path: Path) -> None:
     assert "kind" not in schema["x-action-params"]["delete"]["required"]
     assert tool["configSchema"]["properties"]["dry_run"]["scope"] == "instance"
     assert tool["configSchema"]["properties"]["dry_run"]["default"] is True
+    assert tool["configSchema"]["properties"]["confirm"]["scope"] == "instance"
+    assert tool["configSchema"]["properties"]["confirm"]["default"] is False
 
     traj_tool = env.traj.get_tool()
     traj_schema = traj_tool["inputSchema"]
@@ -738,6 +740,8 @@ def test_p2p_tool_schema_and_confirm_gates(tmp_path: Path) -> None:
     assert traj_schema["properties"]["side"]["enum"] == ["left", "right", "arms", "upper_body"]
     assert traj_tool["configSchema"]["properties"]["dry_run"]["scope"] == "instance"
     assert traj_tool["configSchema"]["properties"]["dry_run"]["default"] is True
+    assert traj_tool["configSchema"]["properties"]["confirm"]["scope"] == "instance"
+    assert traj_tool["configSchema"]["properties"]["confirm"]["default"] is False
 
     no_confirm = env.p2p.dispatch("begin_drag", {"side": "right"})
     assert no_confirm["state"] == "error" and no_confirm["code"] == "confirm_required"

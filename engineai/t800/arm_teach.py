@@ -2231,6 +2231,30 @@ class _SimpleOverrideMsg:
         self.damping: list[float] = []
 
 
+def _teach_config_schema() -> dict:
+    """Shared instance-scoped canvas configSchema exposing both dry_run and confirm together."""
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "dry_run": {
+                "type": "boolean",
+                "default": True,
+                "scope": "instance",
+                "title": "安全空跑模式（true 禁止下发关节控制 / false 允许真机示教）",
+                "description": "默认 true（安全空跑，不下发关节覆盖指令）；确认周围安全并准备真机示教前与 confirm=true 一起设为 false。",
+            },
+            "confirm": {
+                "type": "boolean",
+                "default": False,
+                "scope": "instance",
+                "title": "确认解除安全空跑（dry_run=false 时必须勾选 true）",
+                "description": "仅在将 dry_run 从 true 切换为 false 时要求为 true；切回 dry_run=true 无需勾选。",
+            },
+        },
+    }
+
+
 class Point2PointTeachPlugin:
     """Single-arm, dual-arm, and upper-body gravity-compensated drag point & sequence teaching card."""
 
@@ -2321,19 +2345,7 @@ class Point2PointTeachPlugin:
             "type": "actuator",
             "multiInstance": False,
             "description": "T800 无 VR 单臂/双臂/上半身重力补偿拖动点位示教、实测点位记录、预览与有序回放（默认 dry_run=true 安全空跑，真机动作需先配置 dry_run=false 且 confirm=true；运动/电机/关节/IMU 严格 fail-closed，电源遥测新鲜时校验）。",
-            "configSchema": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "dry_run": {
-                        "type": "boolean",
-                        "default": True,
-                        "scope": "instance",
-                        "title": "安全空跑模式（true 禁止下发关节控制 / false 允许真机示教）",
-                        "description": "默认 true（安全空跑，不下发关节覆盖指令）；确认周围安全并准备真机示教前切换为 false。",
-                    },
-                },
-            },
+            "configSchema": _teach_config_schema(),
             "inputSchema": schema,
         }
 
@@ -2448,19 +2460,7 @@ class TrajectoryTeachPlugin:
             "type": "actuator",
             "multiInstance": False,
             "description": "T800 无 VR 单臂/双臂/上半身重力补偿拖动轨迹录制、预览、自动回起点与可暂停调速回放（默认 dry_run=true 安全空跑，真机动作需先配置 dry_run=false 且 confirm=true；运动/电机/关节/IMU 严格 fail-closed，电源遥测新鲜时校验）。",
-            "configSchema": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "dry_run": {
-                        "type": "boolean",
-                        "default": True,
-                        "scope": "instance",
-                        "title": "安全空跑模式（true 禁止下发关节控制 / false 允许真机示教）",
-                        "description": "默认 true（安全空跑，不下发关节覆盖指令）；确认周围安全并准备真机示教前切换为 false。",
-                    },
-                },
-            },
+            "configSchema": _teach_config_schema(),
             "inputSchema": schema,
         }
 
