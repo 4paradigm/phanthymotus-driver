@@ -55,7 +55,7 @@ MAX_SPEED_PERCENT = 30
 DEFAULT_MAX_HW_STEP_DEG = 1.5
 DEFAULT_MAX_LEAD_DEG = 4.0
 DEFAULT_MAX_TRACKING_ERR_DEG = 6.0
-MAX_TRACKING_ERR_DEG = 8.0   # Tight hard ceiling above the 6.0 deg unloaded #018 default; verify per site
+MAX_TRACKING_ERR_DEG = DEFAULT_MAX_TRACKING_ERR_DEG  # Highest setting exercised on unloaded #018
 # Engineering estimates, not measured stall limits: require 10% of the
 # default step toward a sustained target within nine nominal 20 Hz periods.
 # Uses elapsed time; validate startup lag and encoder noise per installation.
@@ -1260,7 +1260,6 @@ class TeleopControl:
                 'input_error': self.input_error,
                 'hardware_state': self._hw_state,
                 'hardware_reason': self._hw_reason,
-                'settled_for_selection': self.is_settled(),
                 'applied_frames': self._hw_applied,
                 'tracking_error_deg': round(self._hw_tracking_err_deg, 3),
                 'max_tracking_error_seen_deg': round(self._hw_max_tracking_err_deg, 3),
@@ -1293,6 +1292,8 @@ class TeleopControl:
                 'gripper_mm': None if self.width is None else round(self.width, 2),
                 'recent_events': [event.copy() for event in self._events],
             }
+            if self.peer is not None:
+                info['settled_for_selection'] = self.is_settled()
         return info
 
     def dispatch(self, action, args):

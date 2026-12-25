@@ -89,6 +89,7 @@ class DualTeleopControl:
             self.arms[side] = arm
         self.left, self.right = self.arms['left'], self.arms['right']
         if hasattr(runtime, 'register_cancel_hook'):
+            # The left hook covers the primary CAN only. Card-wide stops must reach both runtimes.
             runtime.register_cancel_hook(NAME, self.right.cancel_runtime_if_active)
 
     def get_tool(self):

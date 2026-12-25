@@ -12,8 +12,8 @@ teleop_control:
   # ceilings informed by two PiPER #018 runs: (1) speed=10%, step=0.6 deg, lead=1.5 deg, max_err=3.0 deg
   # -> 3,852 frames, peak 1.28 deg; (2) speed=28%, step=1.5 deg, lead=4.0 deg, max_err=6.0 deg
   # -> 2,770 frames, peak 4.12 deg with 2 lead_wait recoveries. Verify per site and payload.
-  # max_tracking_error_deg must be in [max(0.5, max_lead_deg), 8.0] deg (MAX_TRACKING_ERR_DEG).
-  # 8.0 deg is a configuration cap, not a tested setting. #018 exercised settings up to 6.0 deg.
+  # max_tracking_error_deg must be in [max(0.5, max_lead_deg), 6.0] deg; higher settings are rejected.
+  # Check low-speed startup lag per site/load: each lagging joint must advance 0.15 deg within 0.45 s.
   # Operator viewpoint axis signs (default false = standing behind the base); also toggleable on card start/arm.
   # invert_x: false
   # invert_y: false

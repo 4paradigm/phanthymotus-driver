@@ -87,6 +87,7 @@ def input_env(monkeypatch):
 def test_workspace_base_top_m_configuration_and_validation():
     cfg = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
     original = pad.TeleopControl(None, cfg, runtime=object()).dispatch('info', {})
+    assert 'settled_for_selection' not in original
     assert original['workspace']['r_max_mm'] == 540
     assert original['workspace']['base_top_mm'] is None
     assert original['limits'] is None
@@ -574,7 +575,9 @@ def _arm_settled_pair(monkeypatch, env, wall):
         wall[0] += .2
         for gate in gates:
             gate.step()
-    assert env.bundle.dispatch(pad.NAME, {'action': 'info'})['ready_to_select']
+    info = env.bundle.dispatch(pad.NAME, {'action': 'info'})
+    assert info['ready_to_select']
+    assert all(arm['settled_for_selection'] for arm in info['arms'].values())
     return gates
 
 
@@ -1372,7 +1375,7 @@ def test_hardware_arm_requires_deadman_release_if_already_held_and_rejects_busy_
     {'workspace': {'floor_mm': 60}},
     {'workspace': {'joint_margin_deg': 2}, 'joint_margin_deg': 1},
     {'workspace': {'r_min_m': .3, 'r_max_m': .2}},
-    {'max_tracking_error_deg': 12.0},
+    {'max_tracking_error_deg': 6.01},
     {'max_lead_deg': 4.0, 'max_tracking_error_deg': 2.0},
 ])
 def test_invalid_teleop_config_rejected(bad_cfg):
