@@ -199,7 +199,6 @@ def build_descriptor(
     torso_max_speed_rad_s: float = DEFAULT_TORSO_MAX_SPEED_RAD_S,
     arm_max_speed_rad_s: float = DEFAULT_ARM_MAX_SPEED_RAD_S,
     head_max_speed_rad_s: float = DEFAULT_HEAD_YAW_MAX_SPEED_RAD_S,
-    head_pitch_max_speed_rad_s: float | None = None,
     urdf_topic: str = "",
     dry_run: bool = False,
 ) -> dict:
@@ -208,11 +207,7 @@ def build_descriptor(
     torso_spd = _positive(torso_max_speed_rad_s, "torso_max_speed_rad_s")
     arm_spd = _positive(arm_max_speed_rad_s, "arm_max_speed_rad_s")
     head_yaw_spd = _positive(head_max_speed_rad_s, "head_max_speed_rad_s")
-    head_pitch_spd = _positive(
-        DEFAULT_HEAD_PITCH_MAX_SPEED_RAD_S if head_pitch_max_speed_rad_s is None else head_pitch_max_speed_rad_s,
-        "head_pitch_max_speed_rad_s",
-    )
-    head_spds = [head_yaw_spd, min(head_yaw_spd, head_pitch_spd)]
+    head_spds = [head_yaw_spd, min(head_yaw_spd, DEFAULT_HEAD_PITCH_MAX_SPEED_RAD_S)]
 
     if (
         leg_bounds
@@ -293,6 +288,7 @@ class WholeBodyServo:
         self.node = node
         self._lock = threading.Lock()
         self._pub_lock = threading.Lock()
+        self._start_lock = threading.Lock()
         self._expected_hz = _positive(cfg.get("expected_hz", DEFAULT_EXPECTED_HZ), "expected_hz")
         if self._expected_hz > MAX_HZ:
             raise ValueError(f"expected_hz must be <= {MAX_HZ}")
@@ -328,6 +324,8 @@ class WholeBodyServo:
         self._pending_cmd: dict | None = None
         self._last_outcome: dict | None = None
         self._applied_count = 0
+        self._hold_count = 0
+        self._tick_session: int | None = None
         self._error: str | None = None
         self._session = 0
         self._epoch = getattr(bundle, "_stop_epoch", 0)
@@ -497,8 +495,27 @@ class WholeBodyServo:
                         pass
                 raise
 
+        # Re-check pause/stop/session fence under _lock BEFORE committing secondary leases
+        # so a concurrent preempt()/pause()/mark_paused() cannot leak lower_body/head leases.
         with self._lock:
-            self._leases.update(secondary_leases)
+            superseded_after = (
+                self._paused
+                or not self._running
+                or self._epoch != getattr(self.bundle, "_stop_epoch", 0)
+                or (expected_session is not None and self._session != expected_session)
+                or _PRIMARY_CHANNEL not in self._leases
+            )
+            if not superseded_after:
+                self._leases.update(secondary_leases)
+        if superseded_after:
+            if tracker is not None and hasattr(tracker, "finish"):
+                for ch, aid in secondary_leases.items():
+                    try:
+                        tracker.finish(ch, aid, self.PREFIX, "preempted", {"state": "preempted"})
+                    except Exception:
+                        pass
+            self._hold()
+            raise InterruptedError("whole_body_servo superseded during secondary lease acquisition")
 
     def _check_live_ownership_locked(self) -> None:
         if self._dry_run:
@@ -606,6 +623,9 @@ class WholeBodyServo:
                 "urdf_published": self._urdf_pub.published,
                 "input_topic": self._input_topic or None,
                 "applied_count": self._applied_count,
+                "hold_count": self._hold_count,
+                "holding": bool(self._sink.stats().get("holding", False)) if self._sink is not None else False,
+                "stood_down": bool(self._sink.stats().get("stood_down", False)) if self._sink is not None else False,
                 "last_outcome": dict(self._last_outcome) if self._last_outcome else None,
             }
             if self._error:
@@ -625,6 +645,10 @@ class WholeBodyServo:
         return out
 
     def _start(self, args: dict) -> dict:
+        with self._start_lock:
+            return self._start_serialized(args)
+
+    def _start_serialized(self, args: dict) -> dict:
         topic = str(args.get("input_topic") or "").strip()
         if not topic.startswith("/") or len(topic) <= 1:
             return {
@@ -977,7 +1001,23 @@ class WholeBodyServo:
                 with self._lock:
                     should_tick = self._sink is sink and not self._paused and self._session == session
                 if should_tick:
-                    sink.tick()
+                    self._tick_session = session
+                    try:
+                        tick_out = sink.tick()
+                    finally:
+                        self._tick_session = None
+                    if tick_out is not None:
+                        with self._lock:
+                            if self._session == session:
+                                self._last_outcome = {
+                                    "verdict": tick_out.verdict.value,
+                                    "reason": tick_out.reason,
+                                }
+                        log.info(
+                            "whole_body_servo tick verdict=%s reason=%s",
+                            tick_out.verdict.value,
+                            tick_out.reason,
+                        )
                 with self._lock:
                     if self._sink is sink and not self._paused and self._session == session and self._leases:
                         self._check_live_ownership_locked()
@@ -1018,7 +1058,13 @@ class WholeBodyServo:
                         pass
                 self._release_leases("error")
 
-    def _publish_atomic(self, values_rad: list[float], *, expected_session: int | None = None) -> None:
+    def _publish_atomic(
+        self,
+        values_rad: list[float],
+        *,
+        expected_session: int | None = None,
+        count_as_applied: bool = True,
+    ) -> None:
         if len(values_rad) != DOF:
             raise ValueError(f"expected {DOF} joint values, got {len(values_rad)}")
         leg_deg = [math.degrees(float(v)) for v in values_rad[:TORSO_DOF]]
@@ -1030,7 +1076,10 @@ class WholeBodyServo:
                     if not self._running or self._paused or self._session != expected_session:
                         raise InterruptedError("whole_body_servo publish superseded by pause/stop")
             if self._dry_run:
-                self._applied_count += 1
+                if count_as_applied:
+                    self._applied_count += 1
+                else:
+                    self._hold_count += 1
                 return
             ros1 = getattr(self.bundle, "ros1", None)
             if ros1 is None:
@@ -1063,7 +1112,10 @@ class WholeBodyServo:
                 "kuavo_msgs/robotHeadMotionData",
                 {"joint_data": head_deg},
             )
-            self._applied_count += 1
+            if count_as_applied:
+                self._applied_count += 1
+            else:
+                self._hold_count += 1
 
     def _apply(self, values, gripper=None) -> None:
         vals = list(values)
@@ -1083,16 +1135,16 @@ class WholeBodyServo:
         self._publish_atomic(vals, expected_session=session)
 
     def _on_watchdog_hold(self) -> None:
-        """ControlSink watchdog/expiry hook: escalate failed holds to _loop error handler."""
-        err = self._hold()
+        """ControlSink watchdog/expiry hook: fenced by worker session; escalate failed holds."""
+        err = self._hold(expected_session=self._tick_session)
         if err:
             self._mark_hold_uncertain(err)
             exc = RuntimeError(err)
             exc._hold_attempted = True
             raise exc
 
-    def _hold(self) -> str | None:
-        """Publish one measured-pose hold frame (hold != ramped deceleration)."""
+    def _hold(self, *, expected_session: int | None = None) -> str | None:
+        """Publish one unclamped measured-pose hold frame (holds in place without moving)."""
         q = self._measured_q20()
         if q is None:
             if self._dry_run:
@@ -1102,9 +1154,10 @@ class WholeBodyServo:
                 self._error = err
             return err
         try:
-            _, _, head_b = self._get_verified_bounds()
-            self._publish_atomic(_clamp_head_to_soft_bounds(q, head_b))
+            self._publish_atomic(q, expected_session=expected_session, count_as_applied=False)
             return None
+        except InterruptedError:
+            raise
         except Exception as exc:
             err = f"hold publish failed: {_safe_err(exc)}"
             with self._lock:

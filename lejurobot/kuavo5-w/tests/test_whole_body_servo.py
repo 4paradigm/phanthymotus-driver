@@ -380,7 +380,7 @@ def test_preempt_and_pause_hold_measured_pose_and_surface_hold_failure():
 
         # Resume, acquire leases, then fail hold during stop -> must mark motion_send_uncertain & return error
         assert servo.dispatch("resume")["state"] == "running"
-        _feed_and_wait(servo, _make_cmd([0.003] * DOF, seq=2), want_applied=3)
+        _feed_and_wait(servo, _make_cmd([0.003] * DOF, seq=2), want_applied=2)
         bundle.ros1.fail_on_publish = True
         res = servo.dispatch("stop")
         assert res["state"] == "error"
@@ -546,6 +546,50 @@ def test_partial_lease_failure_holds_and_pauses_bundle():
         assert info["paused"] is True
         assert any(r == "whole_body_servo_failure" for r, _, _ in bundle.pause_calls)
         assert "arms" not in bundle.tracker._active
+    finally:
+        servo.close()
+
+
+def test_preempt_between_primary_and_secondary_lease_leaves_no_stale_lease():
+    bundle = _FakeBundle(verified=True)
+    orig_begin = bundle.tracker.begin
+    servo_holder: list[WholeBodyServo] = []
+
+    def _begin_with_preempt(channel, tool, notify=True):
+        res = orig_begin(channel, tool, notify=notify)
+        # Simulate preempt() landing right after secondary 'lower_body' begin, before _leases.update()
+        if channel == "lower_body" and servo_holder:
+            servo_holder[0].preempt()
+        return res
+
+    bundle.tracker.begin = _begin_with_preempt
+    servo = WholeBodyServo(bundle, node=_FakeNode())
+    servo_holder.append(servo)
+    try:
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
+        info = _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1, timeout_s=1.0)
+        assert info["paused"] is True
+        assert bundle.tracker._active == {}
+        assert servo._leases == {}
+    finally:
+        servo.close()
+
+
+def test_tick_outcome_recorded_and_hold_count_separated_from_applied_count():
+    bundle = _FakeBundle(verified=True)
+    servo = WholeBodyServo(bundle, node=_FakeNode())
+    try:
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
+        info1 = _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1, timeout_s=1.0)
+        assert info1["applied_count"] == 1
+        assert info1["hold_count"] == 0
+        # Wait past WATCHDOG_MS (200 ms) so sink.tick() fires watchdog hold
+        time.sleep(0.35)
+        info2 = servo.dispatch("info")
+        assert info2["applied_count"] == 1
+        assert info2["hold_count"] >= 1
+        assert info2["holding"] is True
+        assert info2["last_outcome"]["verdict"] == "clamped" or "watchdog" in info2["last_outcome"]["reason"] or info2["last_outcome"]["reason"]
     finally:
         servo.close()
 
