@@ -101,12 +101,21 @@ async def identify_configuration(reader):
         reader.configuration['mode'], reader.configuration['state'])
 
 
+def json_topics(enabled_cards):
+    from device import SENSOR_TOPICS
+    from arm_servo import STATE_TOPIC
+    topics = [SENSOR_TOPICS[name] for name in enabled_cards if name in SENSOR_TOPICS]
+    if 'loco_servo_arm' in enabled_cards and STATE_TOPIC not in topics:
+        topics.append(STATE_TOPIC)
+    return topics
+
+
 async def run():
-    from device import Adapter, SENSOR_TOPICS, PORT, LOG
+    from device import Adapter, PORT, LOG
     from ros2 import JsonPublisher
     from camera import CAMERA_SOURCES
     settings = load_settings()
-    publisher = JsonPublisher([SENSOR_TOPICS[name] for name in settings['enabled_cards'] if name in SENSOR_TOPICS],
+    publisher = JsonPublisher(json_topics(settings['enabled_cards']),
         image_topics=[source[0] for name, source in CAMERA_SOURCES.items() if name in settings['enabled_cards']])
     tasks = []
     runner = None
