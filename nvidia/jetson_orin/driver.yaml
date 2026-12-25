@@ -1,0 +1,15 @@
+id: nvidia-jetson-orin-driver
+name: NVIDIA Jetson Orin Peripherals
+category: driver
+hardware_provider: nvidia
+hardware_model: jetson_orin
+image_name: nvidia-jetson-orin
+port: 15754
+mcp_url: "http://localhost:15754/mcp"
+description: "Jetson Orin 外接外设驱动：支持 USB UVC/RealSense 相机（RGB/深度/红外）、USB 及蓝牙麦克风与扬声器（含自动发现与配对），可与本体机器人驱动同板共存"
+build_context_extras:
+  - ../../common
+cards:
+  - { name: ext_camera,  type: sensor }
+  - { name: ext_mic,     type: sensor }
+  - { name: ext_speaker, type: actuator }
