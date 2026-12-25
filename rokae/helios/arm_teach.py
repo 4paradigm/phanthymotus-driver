@@ -74,8 +74,8 @@ class AcceptedTeachAction(str):
 
     response_mark = "helios_teach_admitted"
 
-    def __new__(cls, tool_name):
-        action = super().__new__(cls, "helios-teach-" + uuid4().hex)
+    def __new__(cls, tool_name, *, prefix="helios-teach"):
+        action = super().__new__(cls, f"{prefix}-{uuid4().hex}")
         action.tool_name = tool_name
         action.written = Future()
         return action

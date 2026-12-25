@@ -16,6 +16,26 @@
 
 现场使用的 ARM64 镜像为 `bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/rokae/helios-2.1:release.261210.425daeb`，构建提交为 `425daeb`。[PR #703 Bot 构建记录](https://github.com/4paradigm/phanthymotus-driver/pull/703#issuecomment-7573523997)
 
+## 头部位置控制真机验证
+
+2026-12-23，测试人员在 Helios-2.1 上使用 ARM64 镜像 `release.261223.985a69d`（提交 `985a69d`）验证了 `head`。报告记录 `move_pos` 转到目标姿态并返回正常回执，`look_at` 转向符合预期，画布下方显示 yaw −90°～90°、pitch −30°～40°。报告未记录具体目标角度和测试方向。[真机测试记录](https://github.com/4paradigm/phanthymotus-driver/pull/1019#issuecomment-7981231117) · [Bot 构建记录](https://github.com/4paradigm/phanthymotus-driver/pull/1019#issuecomment-7981248184)
+
+本地 WebSocket 模拟覆盖租约被收回、其他会话接管和租约查询超时。已提交的头部动作在这些情况下仍会发送头部分区制动，使用当前规划器和头部关节速度反馈确认停稳。测试也覆盖规划器省略空闲分组，以及 ACP 动作受理、终态和错误回传。
+
+2026-12-23，现场在画布下发目标 yaw 90°、pitch 0°，约 4 秒后执行 `cancel`。操作人员观察到头部停动。日志显示取消已受理，随后 ACP 因 iNex 制动回执缺少驱动预期的状态码而报告 `error`。镜像标签未随日志记录。
+
+2026-12-23，现场使用 ARM64 镜像 `release.261223.a8b123b`（提交 `5ac553d`）复测画布 `cancel` 通过。16:23:17，`head` 受理 yaw 90°、pitch 0° 的目标，动作 ID 为 `helios-teach-d15c1a84dc154b2681c93708c522edc4`。16:23:21，`cancel` 返回 `cancelling`，操作人员观察到头部停稳。16:23:22，同一动作的 ACP 终态为 `cancelled`，表明驱动完成停稳与 iNex 租约释放检查。16:23:39，卡片状态为 `ready`，`last_result` 保留同一动作的取消终态。[Bot 构建记录](https://github.com/4paradigm/phanthymotus-driver/pull/1019#issuecomment-7985252638)
+
+本次现场验收范围为画布上的指定角度、预设方向和手动取消。Core 中断钩子使用模拟测试覆盖。
+
+2026-12-24，现场在 Helios 真机上使用镜像 `release.261224.9ef583e`（提交 `9ef583e`）复测画布。12:38:49，`move_pos` 的目标为 yaw 60°、pitch 0°，ACP 返回 `completed`。12:39:02，`look_at forward` 回到 yaw 0°、pitch 0°，返回 `completed`。再次向 yaw 60° 运动时，12:39:09 发出 `cancel`，回执为 `cancelling`，操作人员观察到头部停稳，同一动作在 12:39:12 返回 `cancelled`。[现场复测记录](https://github.com/4paradigm/phanthymotus-driver/pull/1030#issuecomment-8020830424) · [对应镜像构建](https://github.com/4paradigm/phanthymotus-driver/pull/1030#issuecomment-8020640924)
+
+画布空字段、运动确认和头部关节位置模式校验由本地回归覆盖。头部与手臂、腰部共用 iNex 状态判读和关节反馈解析。本地按同样输入对比实测版 `9ef583e` 和本轮重构，`move_pos`、`look_at forward`、手动取消和租约丢失四种模拟场景的 iNex 请求序列和动作结果均一致。
+
+2026-12-24，现场在 Helios 真机画布上用镜像 `release.261224.b76766f`（提交 `b76766f`）确认了 `look_at` 四个方向的实际朝向。目标依次为 `left`（yaw +45°、pitch 0°）、`right`（yaw −45°、pitch 0°）、`up`（yaw 0°、pitch −20°）、`down`（yaw 0°、pitch +20°）。四项均符合预期，ACP 分别在 14:21:14、14:21:42、14:22:36、14:23:00 返回 `completed`。[真机复测记录](https://github.com/4paradigm/phanthymotus-driver/pull/1030#issuecomment-8023421105) · [对应镜像构建](https://github.com/4paradigm/phanthymotus-driver/pull/1030#issuecomment-8023195768)
+
+20 秒到位超时根据 50% 默认速度下的标称 12.5°/s 估算，180° 行程约需 14.4 秒，余量留给加减速和停稳。这个估算尚无 −90° 到 +90° 全行程的实测数据。制动应答后等待 3 秒是给头部减速和刷新反馈预留的工程估算。现场日志只记录了从发出取消到收到 ACP 终态的总耗时，未单独测量制动应答到头部停稳的间隔。
+
 ## 正式验收记录项
 
 - 评审 bridge Core 的共享网络覆盖配置，并使用 bot 指定镜像替换旧实例。

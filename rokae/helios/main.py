@@ -7,6 +7,7 @@ logsafe.install()
 import os
 import signal
 import threading
+import time
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -24,6 +25,7 @@ from .joint_controller import InexJointController
 from .relative_move import HeliosRelativeMove
 from .waist import HeliosWaist
 from .audio import HeliosMic, HeliosSpeaker
+from .head_position import SHUTDOWN_TIMEOUT, HeliosHeadPosition
 
 
 def main():
@@ -40,9 +42,12 @@ def main():
     namespace = resolve_namespace(config)
     depth_card = create_depth_card(config, ros2, namespace)
     chassis = chassis_feedback(config)
+    state_url = os.environ.get("HELIOS_STATE_URL", config["state_url"])
+    motion_enabled = os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1"
     arm_control = None
-    if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
-        arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
+    if motion_enabled:
+        arm_control = InexJointController(state_url)
+    head = HeliosHeadPosition(arm_control, motion_gate=motion_gate)
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
@@ -51,11 +56,10 @@ def main():
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
                HeliosRelativeMove(config),
                HeliosJointMove(config, controller=arm_control),
-               # Shares arm_control's controller: one iNex lease holder per process.
                HeliosWaist(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
                HeliosMic(config, namespace, ros2),
-               HeliosSpeaker(config, ros2)]
+               HeliosSpeaker(config, ros2), head]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
@@ -86,11 +90,18 @@ def main():
               f"motion_transport={motion}", flush=True)
         server.serve_forever()
     finally:
-        bundle.stop_all()
-        depth_card.join()
-        executor.shutdown()
-        server.server_close()
-        rclpy.shutdown(context=context)
+        # stop_all visits head first and signals cancellation. Its iNex cleanup
+        # runs while the remaining cards and ROS shut down.
+        head_deadline = time.monotonic() + SHUTDOWN_TIMEOUT
+        try:
+            bundle.stop_all()
+            depth_card.join()
+            executor.shutdown()
+            server.server_close()
+            rclpy.shutdown(context=context)
+        finally:
+            if not head.wait_for_shutdown(head_deadline):
+                print("[head] iNex cleanup did not finish before shutdown", flush=True)
 
 
 if __name__ == "__main__":

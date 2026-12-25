@@ -18,6 +18,22 @@
 | `waist` | actuator | 四轴腰部：升降 j1–j3、偏航 j4、上下电与只读状态，与 `arm_control` 共用 iNex 会话 |
 | `point2point_teach` | actuator | 单臂拖动示教、点位管理和有序回放 |
 | `trajectory_teach` | actuator | 手把手录制单臂连续轨迹，自动回起点并回放 |
+| `head` | actuator | 两轴头部指定角度和预设方向 |
+
+## 头部位置控制 `head`
+
+在画布选择 `move_pos` 或 `look_at`，并确认本次运动。命令使用角度：
+
+| 动作 | 输入 |
+|---|---|
+| `move_pos` | `yaw` 和 `pitch`，留空或省略的轴取 0°。原厂模型范围为 −90° 至 90° 和 −30° 至 40°。 |
+| `look_at` | `target`，可选 `forward`、`left`、`right`、`up` 或 `down`，留空或省略时取 `forward`。依次对应 (0°, 0°)、(45°, 0°)、(−45°, 0°)、(0°, −20°)、(0°, 20°)。 |
+
+运动需要 `confirm_motion=true`。请先通过 iNex HMI 准备头部上电和关节位置模式。执行时以实时软限位与模型限位的交集校验目标，以 50% 位置控制速度执行。`move_pos` 和 `look_at` 受理后返回 `action_id`，Core 在收到 ACP 完成前保留 `head`、`arm`、`waist` 和 `leg` 资源。终态回执的 `target_deg` 和 `actual_deg` 分别为目标角度和到位停稳后的反馈角度。可在画布选择 `status` 查看最近一次终态，选择 `cancel` 取消当前动作。
+
+头部卡与 `arm_control` 和 `waist` 共用同一个进程内控制器，一次只允许其中一张卡建立运动会话。头部获得该会话后，通过 WebSocket 向 iNex 申请非抢占式控制权。端点由 `HELIOS_STATE_URL` 或 `config.yaml` 的 `state_url` 指定。设为 `HELIOS_JOINT_MOVE_ENABLED=0` 时，头部卡报告 `unavailable`。
+
+运动等待上限为 20 秒，停稳采用手臂卡同样的 0.1°/s 阈值。动作提交后，停卡、取消、Core 中断或租约检查失败都会通过 `robot/halt` 对头部分区制动，并以新鲜规划器和关节反馈确认头部停稳。启动应答缺失或报错时也会制动，除非应答明确报告 `motion_active: 0`。制动无需重新申请租约。释放租约应答最多等 12 秒。确认到位或取消后确认停稳时，释放应答超时会保留 `completed` 或 `cancelled` 终态，并附 `release_warning`。真机验证范围见 [VALIDATION.md](VALIDATION.md#头部位置控制真机验证)。
 
 ## 手臂控制 `arm_control`
 
