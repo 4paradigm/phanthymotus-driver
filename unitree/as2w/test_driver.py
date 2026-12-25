@@ -807,6 +807,14 @@ class TestDriverContracts(unittest.TestCase):
             def __init__(self, *_args):
                 created.append("vision_capture")
 
+        traversability = types.ModuleType("common.traversability.plugin")
+
+        class FakeTraversabilityPlugin:
+            def __init__(self, cfg, namespace, executor, *, declarations):
+                self.config, self.namespace = cfg, namespace
+                self.declarations = declarations
+
+        traversability.TraversabilityPlugin = FakeTraversabilityPlugin
         device = types.ModuleType("device")
         device.StatePlugin = device.LocoPlugin = device.SpecialMotionPlugin = object
         device.LedPlugin = object
@@ -842,6 +850,7 @@ class TestDriverContracts(unittest.TestCase):
             "controlled_spatial": spatial,
             "slam_mapping": mapping,
             "vision_capture": vision,
+            "common.traversability.plugin": traversability,
         }
         with patch.dict(sys.modules, modules):
             degraded = self.main.Bundle(
@@ -852,6 +861,18 @@ class TestDriverContracts(unittest.TestCase):
         self.assertEqual([], degraded.plugins)
         self.assertEqual(["mic", "vision_capture"], created)
         self.assertEqual(2, len(ready.plugins))
+
+        config["plugins"]["traversability"] = {"enabled": True}
+        config["traversability_camera_info"] = [{"schema": "motus.camera/1"}]
+        with patch.dict(sys.modules, modules):
+            for dds_ready, iface in ((False, None), (True, "eth0")):
+                with self.subTest(dds_ready=dds_ready):
+                    bundle = self.main.Bundle(config, "test", object(), object(), iface,
+                                              dds_ready=dds_ready)
+                    cards = [p for p in bundle.plugins if isinstance(p, FakeTraversabilityPlugin)]
+                    self.assertEqual(1, len(cards))
+                    self.assertEqual("test", cards[0].namespace)
+                    self.assertEqual(config["traversability_camera_info"], cards[0].declarations)
 
     def test_camera_start_returns_running_with_async_readiness(self):
         plugin = self.multimedia.CameraPlugin.__new__(self.multimedia.CameraPlugin)
