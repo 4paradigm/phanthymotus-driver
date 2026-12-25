@@ -68,7 +68,7 @@ def registered_pair(color, depth, registration):
                 and all(abs(a - b) <= 1e-4 for a, b in zip(color['K'], depth['K'])))
 
 
-def declare(card, topic, fmt, info=None, dimensions=None, aligned=False):
+def declare(card, topic, fmt, info=None, dimensions=None, aligned=False, *, namespace=''):
     lens = 'camera_head' if card == 'camera_depth' and aligned else card
     width, height = dimensions or ((640, 480) if card in ('camera_head', 'camera_depth') else (None, None))
     if info and dimensions and (info['width'], info['height']) != dimensions:
@@ -84,12 +84,22 @@ def declare(card, topic, fmt, info=None, dimensions=None, aligned=False):
         vendor.update(aligned_to_rgb=aligned, unit='mm', invalid_value=0,
                       registration='Orbbec SDK software D2C' if aligned else 'unverified')
     if card in ('camera_head', 'camera_depth'):
-        vendor.update(mount='articulated_head', clock_id='orbbec_head_system_ros_header',
-                      timestamp_semantics='sdk_frame_system_timestamp',
-                      clock_mapping={'verified': False, 'uncertainty_ns': None},
+        domain_id = (namespace or '').strip('/') or 'kuavo5-w'
+        # head_camera.launch enables Orbbec SDK enable_sync_host_time:=true, which
+        # maps device capture timestamps into Jetson host_realtime; verified=False
+        # honestly reflects that sub-ms cross-device uncertainty is unbenchmarked.
+        vendor.update(mount='articulated_head', clock_id='host_realtime',
+                      timestamp_semantics='source_capture_mapped',
+                      clock_reference={'domain_id': domain_id, 'clock_id': 'host_realtime',
+                                       'timestamp_basis': 'host_realtime'},
+                      clock_mapping={'verified': False, 'uncertainty_ns': None,
+                                     'method': 'orbbec_sdk_enable_sync_host_time'},
                       registration='registered_rectified' if aligned else 'unverified',
                       body_mount_status='unavailable: no calibrated body-to-optical transform')
-        vendor['navigation_requirement'] = 'Head forward and stationary; navi does not compensate head motion.'
+        vendor['navigation_requirement'] = (
+            'Dynamic body_mount (motus.camera_mount/1) tracks head joints; '
+            'consumers without dynamic mount compensation must keep the head forward and stationary.'
+        )
     ident = 'lejurobot/kuavo5-w/' + lens
     return [build(topic=topic, id=ident, format=fmt, pipeline=[ident, card],
                   vendor=vendor, **fields)]

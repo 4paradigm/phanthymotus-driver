@@ -23,6 +23,7 @@ from .joint_move import HeliosJointMove, TOOL_NAME
 from .joint_controller import InexJointController
 from .relative_move import HeliosRelativeMove
 from .chassis_move import HeliosChassisMove
+from .waist import HeliosWaist
 from .audio import HeliosMic, HeliosSpeaker
 
 
@@ -54,6 +55,8 @@ def main():
                relative_move,
                base_drive,
                HeliosJointMove(config, controller=arm_control),
+               # Shares arm_control's controller: one iNex lease holder per process.
+               HeliosWaist(config, controller=arm_control),
                ArmTeach(config, motion_gate=motion_gate), TrajectoryTeach(config, motion_gate=motion_gate),
                HeliosMic(config, namespace, ros2),
                HeliosSpeaker(config, ros2)]
