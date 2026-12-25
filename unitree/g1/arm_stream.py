@@ -175,6 +175,11 @@ class ArmStreamExecutor:
         with self.lock:
             return self._opening
 
+    @property
+    def observes_arm_sdk(self) -> bool:
+        with self.lock:
+            return self._arm_observer is not None
+
     def cancel_preparation(self):
         """Cancel cold acquisition without waiting for IK or invoking action 99."""
         with self.lock:

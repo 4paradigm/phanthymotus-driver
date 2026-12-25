@@ -275,6 +275,10 @@ class G1ServoPlugin:
     def stop(self):
         self._stop()
 
+    def occupies_arms(self) -> bool:
+        # stop 先清 _running，再用两秒交还权重。
+        return self._running or bool(self._channel.weight)
+
     # ── actions ──────────────────────────────────────────────────────────────
 
     def _start(self, args: dict):
