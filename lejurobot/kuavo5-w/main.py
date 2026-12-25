@@ -26,7 +26,7 @@ _bundle = None
 
 class _McpRequestLog:
     """One bounded sampler shared by all HTTP connections/worker threads."""
-    TOOLS = frozenset(('base_drive', 'base_servo', 'controlled_spatial', 'arm', 'leg', 'waist', 'head', 'head_gesture', 'teleop_control', 'kuavo5w_teaching', 'speaker', 'mic', 'ext_mic',
+    TOOLS = frozenset(('base_drive', 'base_servo', 'head_servo', 'controlled_spatial', 'arm', 'leg', 'waist', 'head', 'head_gesture', 'teleop_control', 'kuavo5w_teaching', 'speaker', 'mic', 'ext_mic',
                        'joints', 'imu', 'loco_state', 'model', 'vision_capture',
                        'battery', 'laser_scan', 'camera_left', 'camera_right', 'camera_head', 'camera_depth'))
     STATES = frozenset(('ready', 'idle', 'running', 'executing', 'paused',

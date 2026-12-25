@@ -30,7 +30,7 @@ plugins:
 
 ## 头部动作 head_gesture
 
-`head_gesture` 与 `head` 互斥，沿用 Kuavo 的绝对角度接口和控制准备流程。旧配置启用 `head` 时默认显示新卡，可用 `plugins.head_gesture.enabled: false` 单独关闭。关闭 `head` 也会关闭新卡。启动卡片不发运动指令，`info` 可查看实测角度、当前头部占用者和控制状态。执行动作可能自动恢复控制并切到 BaseArm，请先确认工作空间和控制权。视觉导航依赖头部相机朝前，导航时请勿使用头部动作。
+`head_gesture`、`head` 和 `head_servo` 共用头部通道。执行手势时会暂停 `head_servo`，手势结束后需要显式 `resume` 才能恢复已连接的导航输入。若 `head` 正在执行动作，手势会返回忙碌。旧配置启用 `head` 时默认显示新卡，可用 `plugins.head_gesture.enabled: false` 单独关闭。关闭 `head` 也会关闭新卡。启动卡片不发运动指令，`info` 可查看实测角度、当前头部占用者和控制状态。执行动作可能自动恢复控制并切到 BaseArm，请先确认工作空间和控制权。视觉导航可能依赖头部跟随，导航时请勿插入头部动作。
 
 卡面采用 [Panther #914](https://github.com/4paradigm/phanthymotus-driver/pull/914) 的动作参数和 [Q5 #901](https://github.com/4paradigm/phanthymotus-driver/pull/901) 的下拉标题。点头、摇头和扫视默认各做 2 次，`cycles` 可选 1–3。每次动作以正前方为中心，起始偏差超过 1° 时先平滑归中。
 
@@ -199,12 +199,18 @@ controller/host/chassis分别报告checking/ready/blocked及错误，不传输�
 开机状态超过3秒未更新会阻止运动。新运动动作在参数/限位通过后自动恢复，不恢复旧目标；
 相机、音频或基础遥测的start/info不会触发enable=true。
 
+默认开启的 `host_runtime.remote_ready_on_first_boot: true` 仅在上述开机初始化并确认暂停完成后，
+等待底盘 WebSocket 反馈与已核验的回中 G12 摇杆就绪（180 秒窗口内），通过持久化的一次性主机/控制器开机许可
+执行**单次** H12 遥控交还（启用 BaseArm 并接通底盘速度桥，不发送运动目标）。容器重启、软件停止或人工接管后
+均不重放；如需开机后保持暂停由人工手动使能，可将该项设为 `false`。
+
 ### 数据桥接、相机和人工排障
 
 上下位机kuavo_msgs可能同名但MD5不同；自动部署会从实际控制器导出生成的Python msg/srv，
 仅供bridge/rosapi进程优先加载，不覆盖厂商工作区。消息映射变化时重载bridge，不重启控制器。
 本地固定助手每5秒检查基础bridge/电池服务；头部RGB/深度卡缺帧时分别请求固定的head/depth操作，
 不接受任意unit或命令。wrapper将旧版rosbridge绑定到loopback，设置TCP_NODELAY/2MB缓冲；不改系统ROS包。
+底盘遥测子进程（`battery_relay.py`）仅在自身进程内将厂商局域网主机名（默认 `m485-73`，可通过环境变量 `KUAVO_BATTERY_CHASSIS_HOSTNAME` 覆盖）解析到底盘 IP，不修改宿主机 DNS。
 
 默认自动输出joints/imu/loco_state/battery/laser_scan及四路图像；运行中的相机卡缺帧约每5秒重试，
 未运行的头部卡不启动相机。speaker.start同时唤醒底盘服务检查。首次安装尚未完成时卡可能返回starting/error，
@@ -231,7 +237,7 @@ FastDDS/std_msgs/sensor_msgs以及新增openssh-client/sshpass仅在基础镜像
 | 卡片 | 数据与启动行为 |
 | --- | --- |
 | `battery` | `/battery` 主电池的 SOC(%)、电流(A)、温度(°C)；保留另两路厂商来源及不同 status，不把主电池0V当成有效电压 |
-| `laser_scan` | 首路 `sensor/pointcloud` 原生二进制点云，次路原始 `/scan` JSON；保留全部有效点，laser 坐标、z=0，不推测底盘 TF |
+| `laser_scan` | 首路 `sensor/pointcloud` 原生二进制点云，次路原始 `/scan` JSON，并声明 `motus.scan/1`（含底盘 `base_link -> laser` 平面外参 `/motus/kuavo5w/laser_mount`） |
 | `camera_left` | 左路 `/camera_1/color/image_raw/compressed`，原生 ROS2 `CompressedImage` / `image/jpeg` |
 | `camera_right` | 右路 `/camera_2/color/image_raw/compressed`，同上；保留源时间戳，空 frame_id 保持为空 |
 | `camera_head` | 头部 Orbbec Gemini335L，640×480 RGB JPEG；宿主机已有 Orbbec ROS1 驱动和 OpenCV/numpy 时安装转发 |
@@ -396,7 +402,8 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 | 卡片 | 动作 | 官方 ROS1 接口 |
 | --- | --- | --- |
 | `base_drive` | `move`、`move_relative`、`stop_move` | `/cmd_vel`；相对位姿动作使用新鲜 `/odom` 闭环 |
-| `base_servo` | `pause`、`resume`；生命周期 `start/stop/info` | ActuCore navi 的 `control/velocity` → `/cmd_vel` |
+| `base_servo` | `pause`、`resume`、`config`（`speed_preset` / `dry_run`）；生命周期 `start/stop/info` | ActuCore navi 的 `control/velocity` → `/cmd_vel` |
+| `head_servo` | `pause`、`resume`；生命周期 `start/stop/info` | ActuCore navi 的 `control/head_velocity` → `/cmd_head_vel`（默认开启供 `navi` 头部跟随，未连线 `start` 前不订阅也不发控） |
 | `arm` | `set`、`zero`、`stop_move` | `/kuavo_arm_traj` |
 | `leg` | `set`、`zero`、`move_joints`、`stop_move` | `/lb_leg_traj` |
 | `head` | `move_pos`、`zero`、`stop_move` | `/robot_head_motion_data`；停止残余速度用`/cmd_head_vel` |
@@ -411,7 +418,7 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 
 `base_servo` 是轮式底盘连续伺服卡。在画布将 ActuCore navi 的 `control/velocity` 输出连接到它；Agent Core 在 start 传入 `input_topic`，并从返回值读取 `control_interface` 描述符。相机/深度连接对应传感器，里程计连接 `loco_state` 的 odom 流。
 
-视觉导航接线：`camera_head → vop → navi`（检测结果）、`camera_depth → navi`（米制深度）、`loco_state` 的 `state/odom → navi`，最后 `navi → base_servo`。需要预览叠加时，也可将 `camera_head` 的图像直接连入 navi。**不要把底盘 camera_left/right 的检测框与头部 camera_depth 混用**；它们来自不同镜头，像素位置不对应。底盘RGB如需视觉深度，应从同一路RGB生成 visual_depth。头部相机可转动，当前 navi 不补偿头部姿态，因此导航前须让头部朝正前，导航期间保持不动。
+视觉导航接线：`camera_head → vop → navi`（检测结果）、`camera_depth → navi`（米制深度）、`loco_state` 的 `state/odom → navi`、`laser_scan → navi`（2D 雷达避障，声明 `motus.scan/1`），输出分别连到 `navi → base_servo`（底盘）和 `navi → head_servo`（头部跟随）。需要预览叠加时，也可将 `camera_head` 的图像直接连入 navi。**不要把底盘 camera_left/right 的检测框与头部 camera_depth 混用**；它们来自不同镜头，像素位置不对应。底盘RGB如需视觉深度，应从同一路RGB生成 visual_depth。`camera_head` 与 `camera_depth` 不再重复暴露独立的 `state/extrinsic` 输出端口（旧画布若连接该端口需删除）；动态外参（`motus.camera_mount/1`，`origin: ground_projected`）统一随 `camera_info` 携带。
 
 四路相机在 `info/start` 返回 `motus.camera/1` 声明；分辨率取实际JPEG或深度图，内参K/D来自各自ROS CameraInfo，不复制其他型号的FOV。缺少标定时保持 unknown。头部深度只有在 `depth_registration=true`、RGB/深度都使用color optical frame、分辨率和K一致时，才与RGB共享镜头ID并输出有效帧；等待校验时为 loading。VOP沿输入传递镜头ID和分辨率，navi按声明的 `image/depth-zlib` 绑定深度，而非依赖话题名后缀。更新后须重新启动上游和navi，以刷新启动时冻结的声明。
 
@@ -422,13 +429,14 @@ rosmsg show kuavo_msgs/twoArmHandPoseCmd
 `base_servo.info.control_interface.footprint` 优先读取真机 `/humanoid_description` 中 `base_link` 的直立圆柱碰撞体，标注 `source: vendor-spec`、`scope: chassis`，附运行时URDF哈希；当前v63模型半径0.37m，因此前/后/半宽均为0.37m，不另加规划器padding。此为厂家底盘模型，非全身实测包络，机器人高度仍为null。模型缺失/不支持时退回厂商costmap多边形加padding并标记estimate；若costmap包络更大则保留更大的估计值。当前现场costmap为±0.34m加0.01m padding。伸臂、头部姿态和实际避障效果须另行验证。
 
 
-速度协议与 R1 一致：ROS2 `std_msgs/String` JSON，`motus.control/1`、`mode=twist`、`dof=6`，机身系 `[vx,vy,vz,wx,wy,wz]`，单位 m/s、rad/s，vz/wx/wy 必须为零。复用主节点 domain 42 的隔离 DDS，工作线程经 rosbridge 转发 ROS1 `/cmd_vel`。期望10Hz、最大20Hz；校验序号、TTL和观测时间，300ms断流发零速、拒绝500ms以上旧观测；慢速使能完成后再次检查首帧是否过期，不执行积压旧目标。ROS2回调仅保留最新消息，不等待SSH或控制服务。
+速度协议与 R1 一致：ROS2 `std_msgs/String` JSON，`motus.control/1`、`mode=twist`、`dof=6`，机身系 `[vx,vy,vz,wx,wy,wz]`，单位 m/s、rad/s，vz/wx/wy 必须为零。复用主节点 domain 42 的隔离 DDS，工作线程经 rosbridge 转发 ROS1 `/cmd_vel`。期望10Hz、最大20Hz；校验序号、TTL和观测时间，300ms断流发零速、拒绝1000ms以上旧观测（适配头部 Orbbec Gemini 335L 软件 D2C ~500ms 硬件对齐滞后，实测全链路 670–788ms）；支持通过 `config` 动作设置 `speed_preset`（`low`/`medium`/`high`）与 `dry_run`；慢速使能完成后再次检查首帧是否过期，不执行积压旧目标。ROS2回调仅保留最新消息，不等待SSH或控制服务。
 
 `pause`及全局中断锁存暂停，需`resume`才接收后续帧；普通`base_drive.move/move_relative`优先暂停伺服。与厂商导航/建图共用内部base通道互斥。速度流不创建ACP pending，视觉导航到达由ActuCore navi负责ACP。容器启动不会自动订阅速度流。`info`返回输入话题、描述符、底盘准备状态、最近校验结果和执行次数。厂商控制器的速度超时机制保留。
 
 `base_servo.start` 成功接受输入订阅统一返回执行器生命周期 `state: ready`；
 `stream_state` 与 `startup` 单独报告 paused/loading/running 和底盘准备结果。
 ready 仅表示卡片生命周期已接受，不表示底盘已完成准备或已使能；未完成准备时不执行速度输入。
+当 `base_servo` 处于 `running` 且底盘空闲无原生导航任务时，后台会自动预热上位机速度桥并将底盘 mux 切至 `nav_mpc_move_base`（`prewarm_upper_route`），以便首帧速度直通并保持 H12 遥控就绪。
 `info` 保留实际流状态，重复 start 同样返回 ready，且不重新接管其他底盘动作。
 
 速度依据为2026-11-19真机只读核对：正在使用的 `humanoid_wheel_interface/config/kuavo_s63/task.info` 中 `wheel_move.max_vel=[0.8,0.8,1.6]`；底盘 `leju_node.launch` 及运行时 `/leju_node/max_linear_vel`、`max_angular_vel` 均为1.0。驱动取交集：平移合速度0.8m/s、旋转1rad/s。这是厂商软件命令包络，不宣称硬件极限；其他固件仍可能进一步限幅。官方《轮臂控制API》给出了单位和停止语义，没有统一的硬件最高速度数字。`controlled_spatial`仍遵守厂商路径规划器自己的速度限制。
