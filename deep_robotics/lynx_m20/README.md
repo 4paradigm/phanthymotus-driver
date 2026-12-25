@@ -27,7 +27,7 @@ Standard 和 Pro 的雷达卡都以 `sensor/pointcloud` 发布，每帧最多 10
 
 M20 Pro 需要在 **GOS** 的雷达驱动配置 `/opt/robot/share/node_driver/config/config.yaml` 中启用 `send_separately: true`。确认 `rsdriver.service` 已加载该配置，前雷达 `lidar` 订阅 `/LIDAR/POINTS`，后雷达 `lidar_rear` 订阅 `/LIDAR/POINTS2`。合流时无法可靠区分两颗雷达，驱动不会把一路数据复制到两张卡上。
 
-`state` 每秒推送一次。连续 3 秒没有有效新帧时雷达标记为 `stale`，源时钟回退后需观察到新时间戳继续递增才恢复。`/MOTION_INFO` 仅用于聚合状态和运动反馈，聚合摘要省略零载荷。非有限浮点值统一显示为 `null`。
+`state` 每秒推送一次。连续 3 秒没有有效新帧时雷达标记为 `stale`，源时钟回退后需观察到新时间戳继续递增才恢复。`/MOTION_INFO` 由聚合状态、运动反馈和 `odom` 共用一个内部订阅，不注册独立的 `motion_info` 卡。聚合摘要省略零载荷。非有限浮点值统一显示为 `null`。
 
 若 `stream_status` 报告 `publish_error`，可查询 `state.publish_errors` 定位失败的话题。单路发布成功后自动清除该路错误。Core 发布进程异常退出时驱动停止并由 Compose 的 `restart: always` 重启。
 
@@ -47,8 +47,28 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - `imu` 将 `/IMU` 的姿态、角速度和线加速度等字段以 `data/json` 发布到 `/<ns>/lynx_m20/imu`。
 - **Standard 和 Pro** 的 `joints` 在 `/<ns>/lynx_m20/state/joints` 输出 `sensor/skeleton`，画布通过 `model` 加载骨架。原始关节 JSON 请从聚合状态 `state.joints` 读取。
 - 关节优先按名称匹配。仅当 `data_id` 完整覆盖 0–15 或 1–16 时按编号补全。仅对 16 个名称均为四空格、编号均为 0 的 SDK 占位帧按数组顺序映射。无法确认的角度输出 `null`。`stream_status.joints` 的 `age_s` 是原始关节数据接收时长，转换失败标记 `invalid`，发布失败标记 `publish_error`。
-- 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
-- M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
+- 三张原生状态卡只读心跳缓存的 `1002/4`、`1002/5`、`1002/6` 原协议报文，无独立输出端口。满 3 秒后查询返回 `stale`。聚合快照 `state.basic_server.reports` 保留最后一次有效报文，`stale_reports` 列出过期的上报键。错误或全空上报立即清除对应报文，并记入 `report_errors`。单次响应超时保留缓存，连续两次超时或 TCP 断开时清空缓存，下一次请求重连并等待新上报。
+- 前后相机默认启用，可通过 `config.yaml` 的 `camera_front.enabled` 和 `camera_rear.enabled` 分别关闭。禁用后不注册该卡及其发布器。启用的相机在卡片启动时才拉取 H.265 RTSP `video1`/`video2`，等比缩小并按需补边，输出 480×360 JPEG。编码上限为 30 FPS，低帧率输入不补帧。等首帧时返回 `loading`，重复启动不延长等待时间。断流后自动重连。停止时工作线程尚未退出会返回 `state=stopping` 和 `stream_state=stopping`。
+- 相机 `info` 在启动前即可返回 `motus.camera/1` 声明。视场角未标定，`half_fov_rad` 为 `null`，`source` 为 `unknown`。`info.power_on` 表示电源状态，缺少有效上报时为 `null`。
+- **Standard 和 Pro** 均提供 `odom` 速度卡，复用 `/MOTION_INFO` 订阅（[官方标称 20 Hz](https://developer.deeprobotics.cn/docs/m20/guide/communication/ros2-dds/)），按 10 Hz 输出 `/<ns>/lynx_m20/state/odom`（`motus.odom/1`）。每 100 ms 对前向、侧向速度（m/s）和偏航角速度（rad/s）分别取均值，未测轴为 `null`，空窗口不发消息。`vendor.samples` 记录有效帧数。速度流独立于 `/ODOM`，状态见 `state.stream_status.odom`。
+- 速度流使用窗口内最后一条有效帧的时间。机器人时间超出偏差范围、晚于接收时间或缺失时，回退到该帧的接收时间。`vendor.stamp_source` 在每个样本中记录实际采用的 `robot` 或 `received` 来源。由于来源可能逐帧回退，`info.odom_interface` 不声明固定的 `timing.stamp_source`。
+- **仅 Pro** 注册原始位姿卡 `odometry` 和导航卡 `navigation`。后者支持定位初始化、单点导航、取消和状态查询。`odometry` 将本体 `/ODOM` 转发到 Core 域 42 的 `/<ns>/lynx_m20/odometry`（`data/odometry`），状态见 `state.stream_status.odometry`。仅 Pro 的速度样本附带 `vendor.localization`。定位上报异常时，`report_state` 标明原因，定位码和置信度置空，速度照常发布。
+
+### 原生状态与 ROS 数据来源
+
+三张只读卡保留[原生上报](https://developer.deeprobotics.cn/docs/m20/guide/communication/basic-server/)的字段和单位。需要设备诊断时可直接查询，或读取 `state.basic_server.reports` 中对应的键。
+
+| 只读卡 | 快照键 | 与领域卡的关系 |
+|---|---|---|
+| `native_motion_status` | `1002:4` | 运动、姿态和关节流沿用 ROS 数据。`MotorStatus.Joint` 中[腿部关节为角度，轮关节为转速](https://developer.deeprobotics.cn/docs/m20/interfaces/device/joint-state/)，不能整组覆盖 `joints` 的位置。 |
+| `native_device_status` | `1002:5` | `battery`、`gps` 沿用各自的 DDS 数据源。相机 `info.power_on` 读取 `DevEnable.Video`。CPU、设备温度和原生电池信息保留在快照中。 |
+| `native_basic_status` | `1002:6` | `BasicStatus` 保留模式、方向、休眠和电源管理等字段。充电流程使用 `charge_status`，保留 [ROS 专有的状态 6 和错误码](https://developer.deeprobotics.cn/docs/m20/interfaces/navigation/charging/)。 |
+
+### 已有调用方迁移
+
+- **Standard 和 Pro** 的 `native_motion_status`、`native_device_status`、`native_basic_status` 由主动 TCP 查询改为读取心跳缓存。调用方需处理 `waiting`、`stale` 和错误状态。
+- **Standard 和 Pro** 的前后相机输出由 RTSP 地址改为 `image/jpeg`。旧画布需将原有连线改绑到 `camera_front` 或 `camera_rear` 的 JPEG 话题。直接拉流时，默认查询和 `action=read` 均用 `source_url`、`source_format` 取代原来的 `url`、`format`。
+- **仅 Pro** 的原始 `data/odometry` 画布继续使用 `odometry`。曾使用 #785 版本的画布，请将原始位姿来源改回 `odometry`，将标准速度来源改为 `odom`。
 
 ## 型号边界
 
@@ -58,11 +78,12 @@ Compose 读取宿主机的 `/opt/phanthy-motus/.env`（安装脚本创建，与�
 
 ## 标准部署与共享运行时
 
+- 相机依赖 FFmpeg 解码 H.265。对比共用 15 个基础层的 ARM64 镜像 `release.261215.dd16289` 和 `release.261217.5651d44`，加入 FFmpeg 后，APT 层压缩大小从 3,341 字节增至 104,632,509 字节，增加约 99.8 MiB。该层未压缩的 tar 数据增加约 255.1 MiB，实际占用随基础镜像和依赖版本变化。
 - 使用公司 Dashboard / PR 镜像部署流程；镜像内的 `/deploy/service.yml` 是正式部署契约。使用 host 网络、只读 fleet DDS profile、固定 Driver ID 与有界日志。
 - 本体 ROS Domain 0 只启用 GOS 本机雷达使用的回环地址和经校验的机器人网卡地址（`10.21.31.0/24` 或 `10.21.33.0/24`）。父进程在创建 DDS 参与者前加载机器人配置，`ros.core_domain_id` 为 `null`。独立发布进程使用只读挂载的 `dds-local.xml` 接入 Core Domain 42。缺少该文件或机器人路由时启动失败。
 - 现场 M20 Pro 可通过持久环境变量 `M20_MODEL_VARIANT=pro` 或上文的宿主机配置选择型号。切换镜像后核对生效的型号，不要直接修改运行容器。
 - 各 Card 在组装阶段通过共享 `nodes.core.create_publisher` 注册 Topic，Bridge 启动前完成注册。连续数据采用有界最新值队列，运动事件保留已入队顺序，队满拒绝新事件并记录丢弃；不是可靠持久化事件总线。后续音频输入/控制订阅需独立验证其队列和生命周期，不能直接假定与输出等价。
-- 保留原厂协议与控制路径。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
+- 保留原厂协议和控制路径。传感器接口变化见[已有调用方迁移](#已有调用方迁移)。选配气体/云台授权及 Secret 由对应适配层声明，不纳入通用 Runtime。
 - Card 生命周期与业务动作分离：`info`/`start`/`stop` 分别按公司契约返回 `ready`、`ready`（流式可为 `running`）、`idle`；不得把通用启停映射为充电、导航或休眠命令。实际充电使用 `start_charging`/`stop_charging`（原 `start`/`stop` 名称保留给生命周期），实际运动停止使用 `stopmotion`，运动 Card 的生命周期停止仍执行安全停止。共享状态/运动事件发布器由 bundle 管理，Canvas 停止不会关闭其他 Card 的共享资源；该响应不证明硬件已停止发布。独立采样、录音或控制资源必须按各自 Card 契约验证停止及释放。
 - 新增或迁移 Card 必须通过生命周期/业务命令分离、共享资源所有权、显式业务动作与错误参数回归测试。注册和生命周期通过不代表真实硬件功能验收通过。
 - 回滚：使用公司部署入口恢复之前核验的镜像与持久配置；同一设备只运行一个完整 Driver。公共契约检查：`python scripts/check_service_yml.py deep_robotics/lynx_m20`，回归：`python -m unittest discover -s tests -p 'test_lynx_m20*.py'`。
