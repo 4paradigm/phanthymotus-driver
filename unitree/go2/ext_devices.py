@@ -743,7 +743,8 @@ class ExtCameraPlugin:
             log.warning(f'[ext_camera] {exc}; depth body_mount disabled')
         self._remember_realsense(self._available_devices)
         if self._mount:
-            log.warning('[ext_camera] Experimental body_mount: IMU tilt signs are unverified on Go2. '
+            log.warning('[ext_camera] Experimental body_mount: IMU tilt signs were checked on a real Go2 '
+                        'on 2026-12-21 and 2026-12-25. Extrinsic accuracy is not validated. '
                         'Verify floor projection on this robot before navigating.')
             self._mount_epoch = f'go2-ext-camera-{uuid.uuid4().hex[:12]}'
 

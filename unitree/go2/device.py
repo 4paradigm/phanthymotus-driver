@@ -537,9 +537,17 @@ class LocoStatePlugin:
             return None, float("inf")
         return node.last_fsm, time.monotonic() - node.last_fsm_at
 
-    def legs_locked(self, max_age_s=POSTURE_MAX_AGE_S):
-        code, age = self.latest_fsm()
-        return code in _GO2_LOCKED_FSM and 0 <= age <= max_age_s
+    def legs_locked(self):
+        """Return whether the last received FSM code says the legs are locked.
+
+        StopMove releases stand lock, so none may be sent to a dog last seen locked,
+        however old that state is. A stale state alone does not count as locked,
+        because a dog last seen walkable may still be walking and must be stopped.
+        Remaining gap: legs locked after the state stalled are not known to be
+        locked, so a stop then still unlocks them.
+        """
+        code, _age = self.latest_fsm()
+        return code in _GO2_LOCKED_FSM
 
     def standing_problem(self, max_age_s=POSTURE_MAX_AGE_S):
         """Return why the dog is not known to be freshly standing, or None."""

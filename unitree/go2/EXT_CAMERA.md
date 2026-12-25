@@ -205,8 +205,11 @@ a dynamic, ground-projected `motus.camera_mount/1`:
   For a zero image stamp, `vop` omits `image_stamp` and still runs detection.
 - Enabling `realsense_mount` for navigation requires checking on the robot first
   that the floor projects to about 0 m with the body level and tilted in both
-  pitch and roll. On 2026-12-21, pitch was verified on one Go2, but roll was
-  not: commanded ±8° produced only about ±1°. `accuracy_validated` stays
+  pitch and roll. On 2026-12-21, pitch was verified on one Go2. On 2026-12-25,
+  roll was checked on one stand-locked Go2 with two feet of one side raised. At
+  IMU roll +5.1, +10.0 and -8.5 degrees, the floor projected through
+  `body_mount` stayed level within 0.8 degrees left to right, and would tilt by
+  9.6 to 19.2 degrees with the sign flipped. `accuracy_validated` stays
   `false`.
 
 ## Build and verification

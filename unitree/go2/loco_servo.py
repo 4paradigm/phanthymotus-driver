@@ -43,10 +43,10 @@ MAX_HZ = 20.0
 # with healthy RPCs. A lost Move reply can delay StopMove by MOVE_TIMEOUT_S,
 # at most about 1.0 s total or 0.6 m (derived, not measured). No stop arrives
 # while DDS is down.
-# Go2 stops were measured on 2026-12-21 and 2026-12-23 at body speeds of
-# 0.07-0.46 m/s, the last at the 0.60 m/s command ceiling. After StopMove,
-# speed fell below 0.05 m/s within 0.29 s and the dog travelled at most 6 cm.
-# Flat floor only.
+# Go2 stops were measured on 2026-12-21, 2026-12-23 and 2026-12-25 at body
+# speeds of 0.07-0.56 m/s, under commands up to the 0.60 m/s ceiling. After
+# StopMove, speed fell below 0.05 m/s within 0.29 s and the dog travelled about
+# 6 cm. Flat floor only.
 WATCHDOG_MS = 500
 MAX_COMMAND_TTL_MS = 500
 MAX_OBS_AGE_MS = 500
@@ -389,7 +389,10 @@ class LocoServoPlugin:
                 return {"state": "error", "message": "StopMove unconfirmed; stream remains paused"}
             self._paused = bool(paused)
             self._barrier_ms = int(time.time() * 1000)
-            return {"state": "paused" if paused else "running", "input": self._topic}
+            result = {"state": "paused" if paused else "running", "input": self._topic}
+            if self._stop_deferred:
+                result["message"] = STOP_DEFERRED_MESSAGE
+            return result
 
     def pause_for_explicit_command(self, _reason=""):
         """Called by ``loco`` under ``chassis_lifecycle`` before it drives the
@@ -556,6 +559,12 @@ class LocoServoPlugin:
             self._sink = None
 
     def _hold(self, *_args):
+        """Hold the chassis, retrying any unconfirmed StopMove.
+
+        False means a StopMove is unconfirmed and will be retried. True means
+        nothing is unconfirmed, but a stop may be deferred until the legs unlock
+        (``_stop_deferred``).
+        """
         if (self._paused or not self._running) and not self._stop_pending and self._other_chassis_owner():
             # Leave loco's move alone unless a StopMove is still unconfirmed.
             return True

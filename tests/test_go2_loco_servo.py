@@ -647,11 +647,13 @@ def test_starting_does_not_depend_on_posture():
 
 
 @pytest.mark.parametrize("code,age,locked", [
-    (DAMPING, 0, True), (STAND_LOCK, 0.5, True), (AGILE, 0.05, False),
-    (2016, 0.05, False), (None, 0.05, False), (9999, 0.05, False),
-    (STAND_LOCK, 0.501, False), (DAMPING, -0.01, False),
+    (DAMPING, 0, True), (DAMPING, 0.501, True), (DAMPING, 60, True),
+    (STAND_LOCK, 0, True), (STAND_LOCK, 0.501, True), (STAND_LOCK, 60, True),
+    (AGILE, 0, False), (AGILE, 60, False), (2016, 0, False),
+    (2016, 60, False), (None, 0, False), (None, 60, False),
+    (9999, 0, False), (9999, 60, False),
 ])
-def test_legs_locked_requires_a_fresh_lock_code(code, age, locked):
+def test_legs_locked_uses_the_last_received_fsm_code(code, age, locked):
     assert FakeState(code=code, age=age).legs_locked() is locked
 
 
@@ -901,11 +903,112 @@ def test_an_unconfirmed_stop_waits_for_unlock_before_retrying(stop_ret):
     assert proxy.stops == (3 if stop_ret else 2)
 
 
-def test_a_stale_lock_does_not_suppress_stop_on_pause():
+@pytest.mark.parametrize("trigger", ["watchdog", "pause", "stop"])
+@pytest.mark.parametrize("refused", [False, True])
+def test_walk_then_stale_lock_defers_watchdog_pause_and_stop_until_fresh_walkable(
+        trigger, refused):
     proxy = FakeProxy()
-    c = started(proxy=proxy, state=FakeState(code=STAND_LOCK, age=0.501))
+    state = FakeState()
+    c = started(proxy=proxy, state=state)
+    if trigger == "watchdog":
+        now = c._barrier_ms + 1
+        c._sink._clock = c._sink._wall_clock = lambda: now
+        send(c, [0.3, 0, 0, 0, 0, 0], stamp_ms=now)
+        state.code = STAND_LOCK
+        if refused:
+            send(c, [0.3, 0, 0, 0, 0, 0], seq=2, stamp_ms=now)
+    else:
+        send(c, [0.3, 0, 0, 0, 0, 0])
+        state.code = STAND_LOCK
+        if refused:
+            send(c, [0.3, 0, 0, 0, 0, 0], seq=2)
+
+    state.age = 60
+    if refused:
+        info = c.dispatch("info", {})
+        assert info["stop_deferred"] and info["last_command"]["output"] == [0.0] * 6
+    if trigger == "watchdog":
+        now += loco_servo.WATCHDOG_MS + 1
+        c._tick()
+    else:
+        c.dispatch(trigger, {})
+
+    assert proxy.stops == 0
+    assert c.dispatch("info", {})["stop_deferred"]
+    state.code, state.age = AGILE, 60
+    c._tick()
+    assert proxy.stops == 0
+    state.age = 0.05
+    c._tick()
+    assert proxy.stops == 1
+    c._tick()
+    assert proxy.stops == 1
+
+
+@pytest.mark.parametrize("trigger", ["watchdog", "pause", "stop"])
+def test_stale_locked_legs_without_walking_do_not_defer_a_stop(trigger):
+    proxy = FakeProxy()
+    state = FakeState(code=STAND_LOCK, age=0.05 if trigger == "watchdog" else 60)
+    c = started(proxy=proxy, state=state)
+    if trigger == "watchdog":
+        now = c._barrier_ms + 1
+        c._sink._clock = c._sink._wall_clock = lambda: now
+        send(c, [0.3, 0, 0, 0, 0, 0], stamp_ms=now)
+        assert c.dispatch("info", {})["refused"] == 1
+        state.age = 60
+        now += loco_servo.WATCHDOG_MS + 1
+        c._tick()
+    else:
+        assert c.dispatch(trigger, {})["state"] == ("paused" if trigger == "pause" else "idle")
+
+    assert proxy.stops == 0 and not c.dispatch("info", {})["stop_deferred"]
+
+
+@pytest.mark.parametrize("trigger", ["watchdog", "refused", "pause", "stop"])
+def test_walk_then_stale_walkable_state_still_sends_stop(trigger):
+    proxy = FakeProxy()
+    state = FakeState()
+    c = started(proxy=proxy, state=state)
+    if trigger == "watchdog":
+        now = c._barrier_ms + 1
+        c._sink._clock = c._sink._wall_clock = lambda: now
+        send(c, [0.3, 0, 0, 0, 0, 0], stamp_ms=now)
+        state.age = 60
+        now += loco_servo.WATCHDOG_MS + 1
+        c._tick()
+    else:
+        send(c, [0.3, 0, 0, 0, 0, 0])
+        state.age = 60
+        if trigger == "refused":
+            send(c, [0.3, 0, 0, 0, 0, 0], seq=2)
+        else:
+            c.dispatch(trigger, {})
+    assert proxy.stops == 1 and not c.dispatch("info", {})["stop_deferred"]
+
+
+def test_pause_with_no_received_state_still_sends_stop():
+    proxy = FakeProxy()
+    c = started(proxy=proxy, state=FakeState(code=None, age=60))
     assert c.dispatch("pause", {})["state"] == "paused"
     assert proxy.stops == 1
+
+
+def test_pause_and_resume_report_deferred_stop_only_when_present():
+    c, proxy, _state = walk_then_lock()
+    expected = loco_servo.STOP_DEFERRED_MESSAGE
+    assert c.dispatch("pause", {}) == {
+        "state": "paused", "input": "/actucore/navi/cmd", "message": expected}
+    assert c.dispatch("resume", {}) == {
+        "state": "running", "input": "/actucore/navi/cmd", "message": expected}
+    assert proxy.stops == 0
+
+    proxy = FakeProxy()
+    c = started(proxy=proxy, state=FakeState())
+    send(c, [0.3, 0, 0, 0, 0, 0])
+    assert c.dispatch("pause", {}) == {"state": "paused", "input": "/actucore/navi/cmd"}
+    assert proxy.stops == 1
+    assert c.dispatch("resume", {}) == {"state": "running", "input": "/actucore/navi/cmd"}
+    assert proxy.stops == 2
 
 
 @pytest.mark.parametrize("code", [2016, 2017, 9999])
