@@ -3,11 +3,10 @@
 import copy
 import math
 import threading
-import time
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
-from .motion import ObservationMotion, pose_close
+from .motion import ObservationMotion
 from .inputs import ObservationInputs
 from .geometry import displacement, positions, rotation_degrees
 from .transfer import Transfer
@@ -102,6 +101,14 @@ class PickPlacePlugin:
         self._last_result = None
         self._observation = None
         self._motion_blocked = False
+
+    def motion_config(self):
+        """Return one consistent copy of the shared motion settings for a new job."""
+        with self._config_lock:
+            return {key: self._config[key] for key in (
+                "observation_joints_deg", "speed_percent", "x_compensation_mm",
+                "y_compensation_mm", "pick_grip_force", "pick_descent_mm", "place_descent_mm",
+            )}
 
     def get_tools(self):
         transfer_guidance = (
@@ -405,7 +412,7 @@ class PickPlacePlugin:
                 result.pop("final_pose", None)  # The return may have moved beyond the place pose.
         return self._finish(active, status, result)
 
-    def _make_observation(self, photo, active, feedback, frames):
+    def make_observation(self, photo, active, feedback, frames):
         observation_id = active["observation_id"]
         metadata = {key: value for key, value in photo.items() if key not in ("jpeg", "depth_zlib", "request_id")}
         metadata.update(observation_id=observation_id, arm_endpoint=self.client.status()["endpoint"],
@@ -439,34 +446,21 @@ class PickPlacePlugin:
             active["observation_id"] = "vision_pick_and_drop_observe_" + uuid4().hex
         motion = ObservationMotion(self.client, active["cancel"])
         config = active["config"]
-        target = [float(value) for value in config["observation_joints_deg"].split(",")]
-        motion.validate_target(target)
-        motion.settled()
-        # A completed transfer returns even when image inputs are unavailable.
-        if active["action"] == "observe":
-            while True:
-                motion.read()
-                readiness = self._inputs.info()
-                if readiness["state"] == "error":
-                    raise RuntimeError(readiness["error"])
-                if readiness["fresh"]:
-                    break
-                active["cancel"].wait(0.1)
-        motion.settled()
-        frames = motion.frames()
-        with self._config_lock:
-            motion.check_cancel()
-            active["motion_sent"] = True
-            self.client.command("rm_movej", target, config["speed_percent"], 0, 0, 0)
+
+        def send(method, *args):
+            with self._config_lock:
+                motion.check_cancel()
+                active["motion_sent"] = True
+                self.client.command(method, *args)
+
+        inputs = self._inputs if active["action"] == "observe" else None
+        target, frames, feedback = motion.move_to_observation(config, send, inputs)
+
         def camera_ready():
             state = self._inputs.info()
             if state["state"] == "error":
                 raise RuntimeError(state.get("error") or "Observation input feedback stopped")
             return state["state"] == "running" and state["fresh"]
-
-        feedback = motion.settled(target)
-        if motion.frames() != frames:
-            raise RuntimeError("Coordinate frames changed during observation")
 
         if active["action"] != "observe":
             active["return_completed"] = True
@@ -478,30 +472,8 @@ class PickPlacePlugin:
         if active["action"] != "observe":
             active["stage"] = "observing"
 
-        def still_at_observation():
-            nonlocal feedback
-            current = motion.read()
-            if motion.frames() != frames:
-                raise RuntimeError("Coordinate frames changed during observation")
-            if not pose_close(current["pose"], feedback["pose"], distance=0.002, angle=1):
-                raise RuntimeError("Arm moved during photograph capture")
-            if (not current["idle"] or not pose_close(current["pose"], feedback["pose"], distance=0.0003)
-                    or any(abs(a-b) > 0.2 for a, b in zip(current["joints"], target))):
-                feedback = motion.settled(target)
-                # Tell snapshot to drop RGB-D/VOP from before settling.
-                return False
-            return camera_ready()
-
-        while True:
-            photo = self._inputs.snapshot(time.time() + 0.15, active["cancel"], still_at_observation)
-            after = motion.settled(target, check=camera_ready)
-            if motion.frames() != frames or not pose_close(after["pose"], feedback["pose"], distance=0.002, angle=1):
-                raise RuntimeError("Observation pose or coordinate frames changed during capture")
-            if pose_close(after["pose"], feedback["pose"], distance=0.0003):
-                break
-            # No new arm command: capture a new window at the settled pose.
-            feedback = after
-        observation = self._make_observation(photo, active, feedback, frames)
+        photo, feedback = motion.capture_at_observation(self._inputs, target, frames, feedback, camera_ready)
+        observation = self.make_observation(photo, active, feedback, frames)
         result = copy.deepcopy(observation["result"])
         with self._config_lock:
             motion.check_cancel()

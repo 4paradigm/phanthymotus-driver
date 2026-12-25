@@ -375,10 +375,9 @@ class ObservationInputs:
                 cancel.wait(0.05)
                 continue
             with self._condition:
-                for name, values in self._buffers.items():
-                    while values and (values[0]["timestamp"] if name == "objects"
-                                      else values[0]["stamp_ns"] / 1e9) <= after:
-                        values.popleft()
+                # info() uses the last delivery to track liveness. Clearing the
+                # queues here would restart settling between two VOP messages.
+                # Apply the time cutoff to candidates below, not to the reader.
                 buffers = {key: list(values) for key, values in self._buffers.items()}
                 identity = self.identity()
                 calibration = copy.deepcopy(self._calibration)

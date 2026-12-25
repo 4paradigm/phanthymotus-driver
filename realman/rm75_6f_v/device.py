@@ -1924,18 +1924,21 @@ class CartesianPlugin:
 
 def build_plugins(config, namespace, ros2):
     from pick_place import PickPlacePlugin
+    from realman.rm75_6f_v.weigh import build_weigh
     from servo import RM75ServoPlugin
 
     client = RM75SDKClient(config)
     shared = client.shared_client()
     arm = RM75Plugin(shared, config, namespace=namespace, ros2=ros2)
+    pick_place = PickPlacePlugin(client.exclusive_client(), config, namespace, ros2)
     plugins = [
         client,
         arm,
         GripperPlugin(shared, config, namespace=namespace, ros2=ros2),
         RM75ServoPlugin(shared, config, namespace=namespace, ros2=ros2),
         CartesianPlugin(shared, config, arm_plugin=arm, namespace=namespace, ros2=ros2),
-        PickPlacePlugin(client.exclusive_client(), config, namespace, ros2),
+        pick_place,
+        build_weigh(shared, config, ros2, pick_place=pick_place),
     ]
     camera_config = config.get("ext_camera", {})
     ext_camera_plugin = None
