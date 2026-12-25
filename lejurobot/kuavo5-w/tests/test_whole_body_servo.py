@@ -191,7 +191,8 @@ def _make_cmd(vals, seq=1):
 def test_descriptor_parses_strictly_with_groups_base_axes_and_exact_velocity():
     leg_b = [(-0.5, 0.8)] * TORSO_DOF
     arm_b = [(-2.0, 2.0)] * ARM_DOF
-    raw = build_descriptor(leg_b, arm_b, urdf_topic="/kuavo_test/robot_description")
+    head_b = [(-0.4, 0.4), (-0.3, 0.3)]
+    raw = build_descriptor(leg_b, arm_b, head_b, urdf_topic="/kuavo_test/robot_description")
     desc = parse_descriptor(raw)
     assert desc.dof == 20
     assert desc.mode == "joint_position"
@@ -203,8 +204,11 @@ def test_descriptor_parses_strictly_with_groups_base_axes_and_exact_velocity():
     assert raw["limits"]["max_velocity"][0] == pytest.approx(DEFAULT_TORSO_MAX_SPEED_RAD_S)
     assert raw["limits"]["max_velocity"][TORSO_DOF] == pytest.approx(DEFAULT_ARM_MAX_SPEED_RAD_S)
     assert raw["limits"]["max_velocity"][TORSO_DOF + ARM_DOF] == pytest.approx(DEFAULT_HEAD_MAX_SPEED_RAD_S)
+    # Unverified head_bounds must raise instead of silently substituting soft defaults
     with pytest.raises(ValueError):
-        build_descriptor(leg_b, arm_b, expected_hz=0)
+        build_descriptor(leg_b, arm_b)
+    with pytest.raises(ValueError):
+        build_descriptor(leg_b, arm_b, head_b, expected_hz=0)
 
 
 def test_tool_schema_declares_group_resources_hooks_and_dangerous():
@@ -214,6 +218,11 @@ def test_tool_schema_declares_group_resources_hooks_and_dangerous():
     assert schema["x-is-dangerous"] is True
     assert schema["x-hooks"]["on_interrupt_motion"] == {"action": "pause"}
     assert schema["x-hooks"]["on_interrupt_all"] == {"action": "pause"}
+    action_params = schema["x-action-params"]
+    assert action_params["start"]["params"] == ["input_topic"]
+    for act in ("start", "stop", "info", "pause", "resume"):
+        assert act in action_params
+        assert action_params[act].get("description")
 
 
 def test_info_omits_fabricated_limits_when_unverified():
@@ -482,3 +491,20 @@ def test_measured_q20_rejects_missing_timestamp_and_info_matches_widened_bounds(
         assert "support_radius_m" not in ci
     finally:
         servo2.close()
+
+
+def test_resume_fails_closed_when_bounds_unverified():
+    bundle = _FakeBundle(verified=True)
+    servo = WholeBodyServo(bundle, node=None)
+    try:
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
+        assert servo.dispatch("pause")["state"] == "paused"
+        # Simulate runtime URDF / bounds becoming unverified while paused
+        bundle.sensors.verified = False
+        servo._bounds_cache = (0.0, None, None, None)
+        res = servo.dispatch("resume")
+        assert res["state"] == "error"
+        assert "bounds" in res["error"]
+        assert servo.dispatch("info")["paused"] is True
+    finally:
+        servo.close()

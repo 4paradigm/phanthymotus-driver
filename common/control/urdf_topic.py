@@ -22,7 +22,7 @@ from typing import Callable
 log = logging.getLogger(__name__)
 
 
-def qos_latched():
+def _qos_latched():
     """Standard ROS 2 latched QoS profile for URDF (/robot_description convention)."""
     from rclpy.qos import (
         DurabilityPolicy,
@@ -87,7 +87,7 @@ class LatchedUrdfPublisher:
             try:
                 from std_msgs.msg import String
                 if self._publisher is None:
-                    self._publisher = node.create_publisher(String, self.topic, qos_latched())
+                    self._publisher = node.create_publisher(String, self.topic, _qos_latched())
                 msg = String()
                 msg.data = xml
                 self._publisher.publish(msg)

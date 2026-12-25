@@ -1,7 +1,8 @@
 """ActuCore motus.control/1 20-DoF whole-body joint_position sink for Kuavo 5-W.
 
-Single ControlSink atomically dispatches one 20-DoF upper/lower-body command
-per tick (preventing cross-card clock tearing):
+Single ControlSink dispatches one 20-DoF upper/lower-body command per tick
+under a single publish lock (preventing cross-card clock tearing and
+interleaving):
 - indices ``0..3``   (``torso``): ``knee_joint``, ``leg_joint``,
   ``waist_pitch_joint``, ``waist_yaw_joint`` -> ROS 1 ``/lb_leg_traj`` (deg)
 - indices ``4..17``  (``left_arm``, ``right_arm``): ``zarm_l1_joint..l7``,
@@ -12,18 +13,19 @@ per tick (preventing cross-card clock tearing):
 Design guarantees:
 - No flying wires: ``start()`` requires an explicit absolute ``input_topic``.
 - Fail-closed limits & baseline: never publishes fabricated +/-pi limits when
-  live ``sensors.joint_bounds('leg'/'arm')`` are unverified, and refuses live
-  ``start``/``resume`` until a fresh measured 20-DoF baseline exists so the
-  first command cannot bypass slew/velocity clamping.
+  live ``sensors.joint_bounds('leg'/'arm')`` or URDF head limits are unverified,
+  and refuses live ``start``/``resume`` until a fresh measured 20-DoF baseline
+  exists so the first command cannot bypass slew/velocity clamping.
 - Full driver motion gate & ownership protocol: checks
   ``bundle.state.require_motion_enabled()`` on ``start``/``resume``, acquires
   ``arms``/``lower_body``/``head`` leases via ``bundle.start_motion(...)``,
   re-checks ``bundle.state.require_motion((CARD_CONTROL_MODE,))`` and
   ``bundle.ros1.connection`` generation on every apply/tick, and pauses the
   bundle on publish/disconnect errors instead of letting the worker die silently.
-- Thread-safe atomic dispatch: a dedicated publish lock serializes the 3 ROS 1
+- Thread-safe one-tick dispatch: a dedicated publish lock serializes the 3 ROS 1
   topic publishes between the 50 Hz worker and ``pause``/``stop``/``preempt``
-  holds so no tick can tear across channels.
+  holds so no card thread can interleave across channels (if the ROS 1 bridge
+  drops mid-tick, the worker fails closed, holds, and pauses the bundle).
 - Pause semantics: ``_pause()``, ``_stop()``, and ``preempt()`` publish a final
   measured-pose hold frame and release leases; ``mark_paused()`` (called under
   ``tracker.lock`` by ``bundle.pause()``) only sets the paused flag and clears
@@ -42,6 +44,17 @@ import time
 import xml.etree.ElementTree as ET
 
 from common.control import ControlSink, LatchedUrdfPublisher
+from head_servo import (
+    DEFAULT_MAX_WZ as _HEAD_DEFAULT_MAX_WZ,
+    DEFAULT_PITCH_MAX_DEG as _HEAD_SOFT_PITCH_MAX_DEG,
+    DEFAULT_PITCH_MIN_DEG as _HEAD_SOFT_PITCH_MIN_DEG,
+    DEFAULT_YAW_MAX_DEG as _HEAD_SOFT_YAW_MAX_DEG,
+    DEFAULT_YAW_MIN_DEG as _HEAD_SOFT_YAW_MIN_DEG,
+    HARD_PITCH_MAX_DEG as _HEAD_HARD_PITCH_MAX_DEG,
+    HARD_PITCH_MIN_DEG as _HEAD_HARD_PITCH_MIN_DEG,
+    HARD_YAW_MAX_DEG as _HEAD_HARD_YAW_MAX_DEG,
+    HARD_YAW_MIN_DEG as _HEAD_HARD_YAW_MIN_DEG,
+)
 
 TORSO_JOINT_NAMES = (
     "knee_joint",
@@ -59,20 +72,23 @@ ARM_DOF = len(ARM_JOINT_NAMES)      # 14
 HEAD_DOF = len(HEAD_JOINT_NAMES)    # 2
 DOF = len(WHOLE_BODY_JOINT_NAMES)   # 20
 
-# Kuavo 5-W v63 head limits: soft braking margin matches head_servo.py (+/-28 deg yaw / +/-22 deg pitch),
-# while hard mechanical stops match device.HEAD_LIMITS_DEG (+/-30 deg yaw / +/-25 deg pitch).
+# Kuavo 5-W v63 head limits imported from head_servo.py (single source of truth):
+# soft braking margin (+/-28 deg yaw / +/-22 deg pitch) inside hard mechanical stops
+# (+/-30 deg yaw / +/-25 deg pitch).
 # At start/resume, if the head is resting outside the soft margin (observed up to +24.8 deg pitch),
 # the commandable bound is widened just enough to cover the measured pose (still clamped to HARD)
 # so ControlSink never deadlocks while preserving braking margin on the opposite side.
+# The widened bound persists for that active session and is recomputed from the fresh measured pose
+# on every subsequent start/resume.
 HEAD_HARD_BOUNDS_RAD = (
-    (math.radians(-30.0), math.radians(30.0)),
-    (math.radians(-25.0), math.radians(25.0)),
+    (math.radians(_HEAD_HARD_YAW_MIN_DEG), math.radians(_HEAD_HARD_YAW_MAX_DEG)),
+    (math.radians(_HEAD_HARD_PITCH_MIN_DEG), math.radians(_HEAD_HARD_PITCH_MAX_DEG)),
 )
 HEAD_BOUNDS_RAD = (
-    (math.radians(-28.0), math.radians(28.0)),
-    (math.radians(-22.0), math.radians(22.0)),
+    (math.radians(_HEAD_SOFT_YAW_MIN_DEG), math.radians(_HEAD_SOFT_YAW_MAX_DEG)),
+    (math.radians(_HEAD_SOFT_PITCH_MIN_DEG), math.radians(_HEAD_SOFT_PITCH_MAX_DEG)),
 )
-DEFAULT_HEAD_MAX_SPEED_RAD_S = 0.45
+DEFAULT_HEAD_MAX_SPEED_RAD_S = _HEAD_DEFAULT_MAX_WZ
 
 CARD_CONTROL_MODE = 3
 DEFAULT_EXPECTED_HZ = 50.0
@@ -204,16 +220,24 @@ def build_descriptor(
     arm_spd = _positive(arm_max_speed_rad_s, "arm_max_speed_rad_s")
     head_spd = _positive(head_max_speed_rad_s, "head_max_speed_rad_s")
 
-    hb = list(head_bounds) if (head_bounds and len(head_bounds) == HEAD_DOF) else list(HEAD_BOUNDS_RAD)
-    if leg_bounds and len(leg_bounds) == TORSO_DOF and arm_bounds and len(arm_bounds) == ARM_DOF:
-        combined = list(leg_bounds) + list(arm_bounds) + hb
+    if (
+        leg_bounds
+        and len(leg_bounds) == TORSO_DOF
+        and arm_bounds
+        and len(arm_bounds) == ARM_DOF
+        and head_bounds
+        and len(head_bounds) == HEAD_DOF
+    ):
+        combined = list(leg_bounds) + list(arm_bounds) + list(head_bounds)
         lower = [float(lo) for lo, _ in combined]
         upper = [float(hi) for _, hi in combined]
     elif dry_run:
         lower = list(_DRY_RUN_LOWER)
         upper = list(_DRY_RUN_UPPER)
     else:
-        raise ValueError("verified leg_bounds (4) and arm_bounds (14) are required for live descriptor")
+        raise ValueError(
+            "verified leg_bounds (4), arm_bounds (14), and head_bounds (2) are required for live descriptor"
+        )
 
     period = 1.0 / hz
     torso_step = torso_spd * period
@@ -506,7 +530,7 @@ class WholeBodyServo:
             "name": self.PREFIX,
             "type": "actuator",
             "description": (
-                "Kuavo 5-W 20-DoF 上下身及头部统一伺服（单 ControlSink 50 Hz 原子拆分："
+                "Kuavo 5-W 20-DoF 上下身及头部统一伺服（单 ControlSink 50 Hz 单锁同拍拆分："
                 "0..3 腿腰 → /lb_leg_traj，4..17 双臂 → /kuavo_arm_traj，18..19 头部 → /robot_head_motion_data；"
                 "隐式发布 latched URDF，无需 model 卡；需显式接入 control/joint 绝对话题）。"
             ),
@@ -526,8 +550,26 @@ class WholeBodyServo:
                     "on_interrupt_all": {"action": "pause"},
                 },
                 "x-action-params": {
-                    "pause": {"params": []},
-                    "resume": {"params": []},
+                    "start": {
+                        "params": ["input_topic"],
+                        "description": "启动 20-DoF 统一关节位置伺服并订阅上游 control/joint 绝对话题",
+                    },
+                    "stop": {
+                        "params": [],
+                        "description": "停止 20-DoF 伺服、发送当前姿态保持帧并释放通道租约",
+                    },
+                    "info": {
+                        "params": [],
+                        "description": "查询 20-DoF 伺服运行状态、校验限位与 motus.control/1 接口描述符",
+                    },
+                    "pause": {
+                        "params": [],
+                        "description": "暂停 20-DoF 伺服、保持当前姿态并释放通道租约",
+                    },
+                    "resume": {
+                        "params": [],
+                        "description": "在重新校验实测基线与关节限位后恢复 20-DoF 伺服",
+                    },
                 },
             },
         }
@@ -802,38 +844,38 @@ class WholeBodyServo:
 
         leg_b, arm_b, head_b = self._get_verified_bounds()
         eff_head_b = _widen_head_bounds_for_measured(head_b, q0)
-        new_sink = None
-        if (leg_b and arm_b and eff_head_b) or self._dry_run:
-            desc = build_descriptor(
-                leg_b,
-                arm_b,
-                eff_head_b,
-                expected_hz=self._expected_hz,
-                torso_max_speed_rad_s=self._torso_max_speed,
-                arm_max_speed_rad_s=self._arm_max_speed,
-                head_max_speed_rad_s=self._head_max_speed,
-                urdf_topic=self._urdf_topic,
-                dry_run=self._dry_run,
-            )
-            new_sink = ControlSink(
-                desc,
-                apply=self._apply,
-                on_watchdog=self._on_watchdog_hold,
-                hold_on_command_expiry=True,
-                max_ttl_ms=MAX_COMMAND_TTL_MS,
-                require_observation=True,
-            )
-            if q0 is not None:
-                new_sink.rebase(q0)
+        if not self._dry_run and not (leg_b and arm_b and eff_head_b):
+            return {
+                "state": "error",
+                "error": "verified leg/arm/head joint bounds unavailable (fail-closed)",
+            }
+        desc = build_descriptor(
+            leg_b,
+            arm_b,
+            eff_head_b,
+            expected_hz=self._expected_hz,
+            torso_max_speed_rad_s=self._torso_max_speed,
+            arm_max_speed_rad_s=self._arm_max_speed,
+            head_max_speed_rad_s=self._head_max_speed,
+            urdf_topic=self._urdf_topic,
+            dry_run=self._dry_run,
+        )
+        new_sink = ControlSink(
+            desc,
+            apply=self._apply,
+            on_watchdog=self._on_watchdog_hold,
+            hold_on_command_expiry=True,
+            max_ttl_ms=MAX_COMMAND_TTL_MS,
+            require_observation=True,
+        )
+        if q0 is not None:
+            new_sink.rebase(q0)
 
         with self._lock:
             if not self._running or self._sink is None:
                 return {"state": "error", "error": "whole_body_servo is not running"}
-            if new_sink is not None:
-                self._sink = new_sink
-                self._active_head_bounds = list(eff_head_b) if eff_head_b else None
-            elif q0 is not None:
-                self._sink.rebase(q0)
+            self._sink = new_sink
+            self._active_head_bounds = list(eff_head_b) if eff_head_b else None
             self._paused = False
             self._error = None
             self._pending_cmd = None
@@ -959,7 +1001,7 @@ class WholeBodyServo:
                         self._paused = True
                         self._pending_cmd = None
                         self._session += 1
-                if had_leases:
+                if had_leases and not getattr(exc, "_hold_attempted", False):
                     hold_err = self._hold()
                     if hold_err:
                         self._mark_hold_uncertain(hold_err)
@@ -994,7 +1036,7 @@ class WholeBodyServo:
             ros1 = getattr(self.bundle, "ros1", None)
             if ros1 is None:
                 raise RuntimeError("ROS 1 bridge unavailable")
-            # Atomic dispatch within one ControlSink tick
+            # One-tick, lock-serialized dispatch across the 3 ROS 1 topics
             ros1.publish(
                 "/lb_leg_traj",
                 "sensor_msgs/JointState",
@@ -1046,7 +1088,9 @@ class WholeBodyServo:
         err = self._hold()
         if err:
             self._mark_hold_uncertain(err)
-            raise RuntimeError(err)
+            exc = RuntimeError(err)
+            exc._hold_attempted = True
+            raise exc
 
     def _hold(self) -> str | None:
         """Publish one measured-pose hold frame (hold != ramped deceleration)."""
