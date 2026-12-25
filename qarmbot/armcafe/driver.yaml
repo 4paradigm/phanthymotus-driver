@@ -6,9 +6,10 @@ hardware_model: armcafe
 image_name: qarmbot-armcafe
 port: 15752
 mcp_url: "http://localhost:15752/mcp"
-description: "千臂智能咖啡机（ArmBot 云端 API）驱动，提供状态与菜单查询、下单制作（含实时菜单下拉与艺术拉花）及全量云端运维控制"
+description: "千臂智能咖啡机（ArmBot 云端 API）驱动，提供状态与菜单查询、下单制作（含实时菜单下拉与艺术拉花）、全量云端运维控制及 ext_speaker 外接扬声器播放"
 build_context_extras:
   - ../../common
 cards:
   - { name: coffee_maker, type: actuator }
   - { name: coffee_ops, type: actuator }
+  - { name: ext_speaker, type: actuator }

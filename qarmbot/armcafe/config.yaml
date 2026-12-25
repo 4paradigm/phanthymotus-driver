@@ -19,6 +19,9 @@ coffee:
   ops_password: ""
   upload_dir: ""
 
+ext_speaker:
+  enabled: false
+
 ros:
   # Use the local Agent Core domain without a second ROS2 context.
   robot_domain_id: 42

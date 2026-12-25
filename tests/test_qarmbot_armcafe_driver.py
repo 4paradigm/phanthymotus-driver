@@ -160,6 +160,7 @@ def test_driver_yaml_and_tool_schemas_contract():
     assert card_pairs == [
         ("coffee_maker", "actuator"),
         ("coffee_ops", "actuator"),
+        ("ext_speaker", "actuator"),
     ]
 
     coffee = CoffeePlugin({}, notify=lambda *_: None)

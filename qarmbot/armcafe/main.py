@@ -17,6 +17,7 @@ logsafe.install()
 
 from common.vendor_runtime import run_driver
 from qarmbot.armcafe.coffee_plugin import CoffeePlugin, validate_acp_config
+from qarmbot.armcafe.ext_speaker import ExtSpeakerPlugin
 
 
 def main() -> None:
@@ -26,8 +27,12 @@ def main() -> None:
         print(f"[armcafe] ACP unavailable at startup: {exc}", flush=True)
     refresh = threading.Event()
 
-    def build_plugins(config: dict, _namespace: str, _ros2):
-        return [CoffeePlugin(config, tools_changed=refresh.set)]
+    def build_plugins(config: dict, _namespace: str, ros2):
+        plugins = [CoffeePlugin(config, tools_changed=refresh.set)]
+        ext_speaker = config.get("ext_speaker")
+        if isinstance(ext_speaker, dict) and ext_speaker.get("enabled", False):
+            plugins.append(ExtSpeakerPlugin(ros2, tools_changed=refresh.set))
+        return plugins
 
     run_driver(
         __file__,
