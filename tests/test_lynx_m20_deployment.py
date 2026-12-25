@@ -146,7 +146,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                     try:
                         bundle = DriverBundle(plugins)
                         cards = bundle.get_all_tools()
-                        extra = {"odometry", "navigation"} if variant == "pro" else set()
+                        extra = {"odometry", "navigation", "base_teach"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
@@ -189,7 +189,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 core.destroy_node.assert_called_once()
 
     def test_startup_failure_cleans_up_without_sending_stop_command(self):
-        nodes = Mock(is_pro=True, streams={})
+        nodes = Mock(is_pro=True, streams={}, config={})
         nodes.core.start.side_effect = RuntimeError("worker unavailable")
         with patch.dict(os.environ, {"M20_MODEL_VARIANT": "pro"}, clear=True), patch.object(device, "M20Nodes", return_value=nodes), patch.dict(
                 sys.modules, {"std_msgs.msg": SimpleNamespace(String=type("String", (), {}))}):

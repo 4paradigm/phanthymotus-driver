@@ -127,3 +127,40 @@ A canvas or Solution that switched lamps through `device` fails with
 `Unsupported device action: lights` after upgrading; replace that step with the
 standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
+
+## M20 Pro 底盘示教 base_teach
+
+仅 pro 注册。直接使用 /ODOM 位姿及源时间戳、/MOTION_INFO 机体速度和步态、
+1002/6 BasicStatus 使用模式、方向和 HES。独立进行 SE(2) 起点变换、短弧插值、
+速度前馈和机体系误差反馈，通过 /NAV_CMD 输出。无需其他卡片。
+不规划路径、不避障、不自动切换步态或模式。
+
+按顺序向 base_teach 传入以下参数，录制期间由操作者示教，保存前先停稳。
+
+    {"action":"record","name":"route1"}
+    {"action":"save"}
+    {"action":"list"}
+    {"action":"play","name":"route1"}
+    {"action":"status"}
+
+回放期间可用 pause、resume、stop。录制时 stop 丢弃未保存数据。
+删除用 {"action":"delete","name":"route1"}。同名拒绝覆盖。
+默认目录 /tmp/m20-base-teach，跨容器保留需要挂载专用可写卷。
+轨迹 JSON 数组含相对秒 t、stamp_ns、frame、pose (m,m,rad)、
+velocity (m/s,m/s,rad/s)、mode、gait、direction。最长 300 秒。
+约 20 Hz 采样，按新里程计帧记录。反馈超过 250 ms、原生报告超过 1.5 秒、
+源时间回退或冻结、模式/步态/方向不匹配时停止。混合模式轨迹不能回放。
+
+订阅 /<ns>/lynx_m20/base_teach/state (data/json)，查看 progress (0–1)、
+target、actual、机体系 error、command 及 reason。默认 dry_run 仍跟踪真实反馈，
+静止时长轨迹可能因误差超过 0.5 m 或 0.7 rad 停止。终点容差 3 cm、0.05 rad，
+最多补偿 3 秒。线速度上限 0.2 m/s，角速度上限 0.35 rad/s，速度租约 150 ms。
+这些是离线初值，未做实机标定。
+
+实机前核实固件的 BasicStatus 字段（direction_field 默认 ControlDirection，
+实际字段名和 0/1 编码待核实，缺失时记 null 并禁止实发）、导航模式 1、
+/NAV_CMD 单位与轴向、时钟、急停及制动距离。只在封闭空场、专人监护、
+独占底盘且硬件急停可用时验证，禁止与导航任务并发。
+确认后配置 base_teach.allow_live=true，重启并在导航模式录制，
+回放需显式传 dry_run=false 和 confirm=true。先验证短距离、暂停、停止和断流。
+发布零速只代表请求停止，必须独立核实机器人已停稳。
