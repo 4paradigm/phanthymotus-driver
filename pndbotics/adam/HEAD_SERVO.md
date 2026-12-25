@@ -1,5 +1,7 @@
 # Adam Pro 视觉转头
 
+使用 Traditional MPC Stand 时请看 [Standing 画布部署与跟随](STANDING_HEAD_SERVO.md)。该配置由 NUC 发布上身参考，驱动不创建全身 LowCmd 写入器。下文适用于原开发者模式。
+
 `camera_head → VOP → Navi.head_cmd → head_servo`。Navi 根据连续检测结果输出双轴角速度，Adam 用现有的 DDS 写线程更新颈部位置。无需深度、手眼标定或机械臂 IK。
 
 **首个有效的非零速度会接管整条 31 轴 `rt/lowcmd`。** 其余 29 轴保持接管时的实测位置目标，含双腿。这个控制模式没有动态平衡能力。请按 [PNDbotics 真机开发说明](https://wiki.pndbotics.com/robot/quick_development/) 在可靠悬挂、静止的开发者模式下验证，现场人员掌握实体急停。确保悬挂系统能防止机身旋转，人员远离关节活动范围。停止行走、动作、手动上身控制和外部 LowCmd 程序。驱动内的互斥无法排除其他进程或外部控制器。

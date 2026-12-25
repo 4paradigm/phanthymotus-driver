@@ -250,7 +250,10 @@ class EStopPlugin:
         try:
             reply, mode, _ = self.read_rl_status()
             state["fsm_state"] = mode
-            known = mode == "STOP" or mode in RL_OWNED_STATES
+            if "standing_ready" in reply:
+                state["standing_ready"] = reply["standing_ready"]
+                state["standing_reason"] = reply["standing_reason"]
+            known = mode == "STOP" or mode in RL_OWNED_STATES or reply.get("standing_ready")
             state["fsm_status"] = "ok" if known else reply.get("code") or "unknown"
         except Exception as exc:
             state["fsm_status"] = type(exc).__name__
@@ -313,6 +316,9 @@ class EStopPlugin:
         if self.config_warning:
             data["config_warning"] = self.config_warning
         data["fsm_status"] = (state or {}).get("fsm_status", "unknown")
+        if state and "standing_ready" in state:
+            data["standing_ready"] = state["standing_ready"]
+            data["standing_reason"] = state["standing_reason"]
         data["rl_conflict"] = rl_conflict
         data["first_poll_pending"] = pending
         data["poll_age_ms"] = (None if started is None or received is None

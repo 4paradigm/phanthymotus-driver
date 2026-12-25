@@ -1,4 +1,4 @@
-"""Navi head_cmd -> Adam Pro neck targets, using the existing LowCmd writer."""
+"""Navi head_cmd -> Adam Pro neck targets, shared by the LowCmd and MPC Stand backends."""
 from __future__ import annotations
 
 import json
@@ -63,25 +63,22 @@ def error(message):
     return {"state": "error", "success": False, "error": message}
 
 
-class HeadServoPlugin:
-    """One ROS subscriber per canvas session. No separate motor thread.
-
-    The controller lock serializes subscription callbacks with the 50 Hz sampler.
-    Lifecycle operations can block on ROS teardown and DDS release, so use a
-    separate lock for them and never wait while holding the controller lock.
-    """
+class HeadServoCore:
+    """Canvas, control/head_velocity validation and neck integration. No motor I/O."""
 
     PREFIX = "head_servo"
     name = PREFIX
+    backend = "developer_lowcmd"
+    consent = "allow_full_body_hold"
+    consent_desc = "接管 31 轴"
 
-    def __init__(self, arm, executor, feedback, power, conflict=None):
-        self.arm = arm
+    def __init__(self, executor, feedback, power, lifecycle, control_lock):
         self.executor = executor
         self.feedback = feedback
         self.power = power
         self.indices = tuple(ADAM_PRO_JOINTS.index(HEAD_JOINT_CONTROLS[a][1]) for a in AXES)
-        self.lifecycle = arm.lifecycle_lock if arm is not None else None
-        self.conflict = conflict
+        self.lifecycle = lifecycle
+        self.control_lock = control_lock
         self.authorized_instance = None
         self.instance = None
         self._starting = None
@@ -124,11 +121,14 @@ class HeadServoPlugin:
                 },
             },
             "configSchema": {"type": "object", "properties": {
-                "allow_full_body_hold": {
+                "backend": {"type": "string", "enum": ["developer_lowcmd", "standing_mpc"],
+                            "scope": "instance", "default": self.backend,
+                            "title": "控制后端（须与驱动启动配置一致）"},
+                **({self.consent: {
                     "type": "boolean", "default": False, "scope": "instance",
                     "title": "允许静止状态下接管全身并保持其余 29 轴",
                     "description": "启动前核对当前卡片和历史共享配置，旧授权可能被画布重放。",
-                },
+                }} if self.consent else {}),
             }},
         }
 
@@ -163,6 +163,7 @@ class HeadServoPlugin:
                 self.node = None
 
     def _new_sink(self):
+        self.command_until_ms = 0
         self.sink = ControlSink(
             self.interface, self._apply, on_watchdog=self._hold, on_abort=self._hold,
             hold_on_command_expiry=True, require_observation=True, max_ttl_ms=WATCHDOG_MS,
@@ -174,7 +175,9 @@ class HeadServoPlugin:
         self.power.servo_active = active
         self.feedback.set_servo_active(active)
 
-    def _connect(self, args):
+    def _check_start(self, args):
+        if args.get("backend", self.backend) != self.backend:
+            return error(f"启动配置与当前驱动 {self.backend} 不一致")
         topic = args.get("input_topic")
         topics = args.get("input_topics")
         if topics:
@@ -186,32 +189,303 @@ class HeadServoPlugin:
             return error("请连接 Navi 的 head_cmd（control/head_velocity）")
         instance = args.get("instance_id")
         if not isinstance(instance, str) or not instance.strip():
-            return error("授权接管 31 轴需要画布 instance_id")
+            return error(f"授权{self.consent_desc}需要画布 instance_id" if self.consent
+                         else "Standing 需要画布 instance_id")
+        if self.instance is not None and instance != self.instance:
+            return error("head_servo 正在被另一个画布实例使用")
+        if self._starting is not None:
+            return error("head_servo 正在启动")
+        if self.session is not None:
+            if topic != self.topic:
+                return error("切换输入前请先停止 head_servo")
+            with self.control_lock:
+                return self._info()
+        if self.consent and self.authorized_instance != instance:
+            return error(f"请在卡片设置中授权{self.consent_desc}")
+        if self.executor is None or not self.feedback or not self.power:
+            return error("需要 ROS 2、state 和 estop")
+        if self.power.startup_error or self.power.config_warning:
+            return error(self.power.startup_error or self.power.config_warning)
+        # Both the sensor freshness check and the writer age check must pass.
+        hz = self.power.poll_rate_hz
+        budget_ms = min(MAX_PAC_AGE_MS, self.power.stale_after_ms)
+        if 1000 / hz + PAC_REFRESH_MARGIN_MS >= budget_ms:
+            return error(f"estop.poll_rate_hz={hz} Hz 的周期加 {PAC_REFRESH_MARGIN_MS} ms 余量"
+                         f"必须小于供电有效期 {budget_ms} ms，"
+                         "请恢复默认 2 Hz 和 estop.state_timeout_sec=5 后重启驱动")
+        return instance, topic
+
+    def _hold(self):
+        self._apply([0.] * 6, None)
+
+    def _apply(self, values, _gripper):
+        new = tuple(values[4:])
+        # A zero followed by another frame within one writer tick must still
+        # cancel the old lead before the next integration.
+        self.brake = tuple(pending or (not speed and bool(old))
+                           for speed, pending, old in zip(new, self.brake, self.rate))
+        self.rate = new
+
+    def _tick(self):
+        event = self.sink.tick()
+        if event:
+            self.reason = event.reason
+            self.sink.rebase([0.] * 6)
+        return event
+
+    def receive(self, token, payload):
+        try:
+            frame = json.loads(payload)
+        except (ValueError, TypeError, RecursionError):
+            frame = None
+        with self.control_lock:
+            if token is not self.session or self.session is None or self.paused:
+                return
+            # Snapshot readiness at receipt. The first poll may finish before
+            # the next writer tick, which must never revive an earlier command.
+            waiting = (self.writes == 0 and not self._lowcmd_active()
+                       and self.power.cached_status().get("first_poll_pending"))
+            self._tick()
+            try:
+                outcome = self.sink.submit(frame)
+            except (ValueError, TypeError, OverflowError) as exc:
+                self.reason = str(exc)
+                return
+            self.reason = "" if outcome.applied else outcome.reason
+            if outcome.applied:
+                self.command_until_ms = outcome.expires_at_ms
+            if waiting and outcome.applied:
+                # Keep the sink's sequence checks, but discard the velocity.
+                self._hold()
+                self.sink.rebase([0.] * 6)
+                self.reason = "waiting for a fresh head_cmd after PAC startup"
+
+    def _feedback(self, *, takeover=False):
+        state, stamp = self.feedback.servo_feedback()
+        if state is None or stamp is None:
+            raise ValueError("no rt/lowstate feedback")
+        age = time.monotonic() - stamp
+        if not 0 <= age <= MAX_AGE:
+            raise ValueError(f"lowstate age {age:.3f}s outside 0..{MAX_AGE}s")
+        power = self.power.cached_status()
+        if power.get("emergency_stop") is not False:
+            raise ValueError(power.get("message") or "PAC power or estop unavailable")
+        pac_age = power.get("poll_age_ms")
+        if not isinstance(pac_age, (int, float)) or not 0 <= pac_age <= MAX_PAC_AGE_MS:
+            raise ValueError(f"PAC age {pac_age} ms outside 0..{MAX_PAC_AGE_MS} ms")
+        # Reuse the PAC monitor's cached FSM snapshot. The controller may
+        # take ownership between reservation and the first nonzero frame.
+        if power.get("rl_conflict"):
+            raise ValueError(power["rl_conflict"])
+        mode = power.get("fsm_state")
+        if mode in RL_OWNED_STATES:
+            raise ValueError(f"RL controller is in {mode}")
+        motors = state.motor_state
+        if len(motors) != len(ADAM_PRO_JOINTS):
+            raise ValueError(f"expected {len(ADAM_PRO_JOINTS)} motors, received {len(motors)}")
+        q = []
+        for i, motor in enumerate(motors):
+            if motor.state or not math.isfinite(motor.q) or not math.isfinite(motor.dq):
+                raise ValueError(f"motor {i}: state={motor.state}, q={motor.q}, dq={motor.dq}")
+            if takeover and abs(motor.dq) > STILL_RAD_S:
+                raise ValueError(f"motor {i}: |dq|={abs(motor.dq):.3f} > {STILL_RAD_S} rad/s")
+            q.append(float(motor.q))
+        for axis, i, limit in zip(AXES, self.indices, HARD_LIMITS):
+            angle = q[i]
+            if abs(angle) > limit:
+                raise ValueError(f"{axis}: {math.degrees(angle):.2f}° outside ±{math.degrees(limit):g}°")
+        return q, power
+
+    def fault_locked(self, reason):
+        self._hold()
+        self.fault = self.reason = reason or "LowCmd feedback unavailable"
+        self.paused = True
+
+    def _integrate(self, q, dt, *, releasing=False):
+        takeover = self.target is None
+        actual = tuple(q[i] for i in self.indices)
+        if takeover:
+            self.target = actual
+        targets = []
+        for axis, measured, target, rate, limit, brake in zip(
+                AXES, actual, self.target, self.rate, LIMITS, self.brake):
+            # On the first release tick the validated measurement replaces
+            # the old target. Later ticks must still check the held pose.
+            if not (releasing and brake) and abs(measured - target) > 2 * LEAD:
+                raise ValueError(f"{axis} tracking error {math.degrees(target-measured):.2f}° "
+                                 f"exceeds ±{math.degrees(2*LEAD):g}°")
+            if brake:
+                target = measured
+            if rate:
+                # Outside a soft limit permit only inward motion, never a snap
+                # to the boundary. Never integrate missed ticks after a stall.
+                lo = max(min(-limit, target), min(measured - LEAD, target))
+                hi = min(max(limit, target), max(measured + LEAD, target))
+                target = max(lo, min(hi, target + rate * dt))
+            targets.append(target)
+        self.target = tuple(targets)
+        self.brake = (False, False)
+        return (q if takeover else None), dict(zip(self.indices, targets))
+
+    def _info(self):
+        def degrees(pair):
+            return None if pair is None else dict(zip(AXES, map(math.degrees, pair)))
+        # Show fresh physical angles even before the first velocity frame.
+        # Info never polls a device or takes ownership.
+        power = self.power.cached_status(include_stats=True) if self.power else {}
+        pending = self.session is not None and power.get("first_poll_pending", False)
+        estop = power.get("emergency_stop")
+        if pending and estop is False:
+            estop = None  # A previous session cannot confirm current power.
+        actual = age = None
+        if self.feedback:
+            sample, stamp = self.feedback.servo_feedback()
+            if sample is not None and stamp is not None:
+                age = time.monotonic() - stamp
+                if 0 <= age <= MAX_AGE and len(sample.motor_state) == len(ADAM_PRO_JOINTS):
+                    angles = tuple(sample.motor_state[i].q for i in self.indices)
+                    if all(map(math.isfinite, angles)):
+                        actual = angles
+        reserved = self._reserved()
+        state = "paused" if self.paused else "running"
+        if self._starting is not None:
+            state = "starting"
+        elif self.session is None:
+            state = "releasing" if reserved else "idle"
+        reason = self.reason
+        if reason == "command predates the current start/resume":
+            reason += ". If this persists, check for clock skew between Navi and the driver."
+        descriptor = deepcopy(self.interface.raw)
+        return {
+            "state": state, "backend": self.backend,
+            "control_interface": descriptor,
+            "navi_nonzero_obs_stamp_basis": "navi_detection_received",
+            "capture_time_verified": False,
+            "topic_in": [{"format": FORMAT, **({"topic": self.topic} if self.topic else {})}],
+            "input_topic": self.topic, "actual_deg": degrees(actual),
+            "feedback_age_ms": None if age is None else round(age * 1000, 1),
+            "emergency_stop": estop,
+            # Current age from poll start. max_refresh_age_ms peaks just before refresh.
+            "estop_age_ms": power.get("poll_age_ms"),
+            "pac_pending": pending,
+            "pac_limit_ms": MAX_PAC_AGE_MS,
+            "pac_stats": power.get("poll_stats"),
+            "fsm_state": power.get("fsm_state"),
+            "fsm_status": power.get("fsm_status"),
+            "rl_conflict": power.get("rl_conflict"),
+            "target_deg": degrees(self.target), "rate_rad_s": dict(zip(AXES, self.rate)),
+            "limits_deg": degrees(LIMITS), "reason": reason,
+            "lowcmd_active": reserved and self._lowcmd_active() and not self.fault and self.target is not None,
+            "reserved": reserved, "fault": self.fault, "writes": self.writes,
+            "stats": self.sink.stats() if self.sink else {},
+        }
+
+    def dispatch(self, action, args):
+        reply = self._dispatch(action, args)
+        # All lifecycle replies use the same snapshot. Sort only after the
+        # writer and PAC locks have been released, without a second poll.
+        stats = (reply or {}).get("pac_stats")
+        if stats is not None and "durations_ms" in stats:
+            durations = stats.pop("durations_ms")
+            stats["last_ms"] = durations[-1] if durations else None
+            ordered = sorted(durations)
+            for p in (95, 99):
+                stats[f"p{p}_ms"] = ordered[math.ceil(len(ordered) * p / 100) - 1] if ordered else None
+        return reply
+
+    def _dispatch(self, action, args):
+        if action == "start":
+            reply = self._connect(args)
+            # Actuator startup acknowledges readiness. A repeated start must
+            # still expose a paused session and must never resume it.
+            if reply["state"] == "running":
+                reply["state"] = "ready"
+            return reply
+        if action == "info":
+            with self.control_lock:
+                return self._info()
+        with self.lifecycle:
+            if self.instance is not None and args.get("instance_id", self.instance) != self.instance:
+                return error("head_servo 正在被另一个画布实例使用")
+            if action == "stop" or (action == "pause" and self._starting is not None):
+                return self._disconnect()
+            if action == "config":
+                if args.get("backend", self.backend) != self.backend:
+                    self.authorized_instance = None
+                    return error(f"本驱动已绑定 {self.backend}，切换后端需要更换驱动启动配置")
+                if not self.consent:
+                    return {"state": "configured", "backend": self.backend}
+                # Agent Core sends instance-scoped config before start.
+                instance = args.get("instance_id")
+                allow = args.get(self.consent)
+                if allow is True and (not isinstance(instance, str) or not instance.strip()):
+                    return error(f"授权{self.consent_desc}需要画布 instance_id")
+                if not isinstance(allow, bool):
+                    return error(f"需要布尔值 {self.consent}")
+                self.authorized_instance = instance if allow else None
+                if not allow and self.instance is not None:
+                    return self._disconnect()
+                return {"state": "configured", self.consent: allow}
+            with self.control_lock:
+                if action not in ("pause", "resume"):
+                    return None
+                if self.session is None:
+                    return self._info()
+                if action == "pause":
+                    self.paused = True
+                    self._hold()
+                elif self.paused:
+                    if self.fault:
+                        try:
+                            self._recover()
+                        except Exception as exc:
+                            self.fault_locked(str(exc))
+                            return error(self.fault)
+                        self.fault = ""
+                        self.target = None
+                    self._new_sink()
+                    self.reason = ""
+                    self.paused = False
+                return self._info()
+
+    def stop(self):
+        return self.dispatch("stop", {})
+
+
+class HeadServoPlugin(HeadServoCore):
+    """Original developer-mode backend. Only this subclass owns the shared writer."""
+
+    def __init__(self, arm, executor, feedback, power, conflict=None):
+        super().__init__(executor, feedback, power,
+                         arm.lifecycle_lock if arm is not None else None,
+                         arm.target_lock if arm is not None else None)
+        self.arm = arm
+        self.conflict = conflict
+
+    def _lowcmd_active(self):
+        return self.arm.lowcmd_active
+
+    def _reserved(self):
+        return self.arm.target_provider is self
+
+    def _recover(self):
+        self._sample(takeover=True)
+
+    def dispatch(self, action, args):
+        if self.arm is None:
+            if action == "stop":
+                return {"state": "idle", "reserved": False, "lowcmd_active": False}
+            return error(HEAD_SERVO_ARM_REQUIRED)
+        return super().dispatch(action, args)
+
+    def _connect(self, args):
         arm = self.arm
         token = object()
         with self.lifecycle:
-            if self.instance is not None and instance != self.instance:
-                return error("head_servo 正在被另一个画布实例使用")
-            if self._starting is not None:
-                return error("head_servo 正在启动")
-            if self.session is not None:
-                if topic != self.topic:
-                    return error("切换输入前请先停止 head_servo")
-                with arm.target_lock:
-                    return self._info()
-            if self.authorized_instance != instance:
-                return error("请在卡片设置中授权接管 31 轴")
-            if self.executor is None or not self.feedback or not self.power:
-                return error("需要 ROS 2、state 和 estop")
-            if self.power.startup_error or self.power.config_warning:
-                return error(self.power.startup_error or self.power.config_warning)
-            # Both the sensor freshness check and the writer age check must pass.
-            hz = self.power.poll_rate_hz
-            budget_ms = min(MAX_PAC_AGE_MS, self.power.stale_after_ms)
-            if 1000 / hz + PAC_REFRESH_MARGIN_MS >= budget_ms:
-                return error(f"estop.poll_rate_hz={hz} Hz 的周期加 {PAC_REFRESH_MARGIN_MS} ms 余量"
-                             f"必须小于供电有效期 {budget_ms} ms，"
-                             "请恢复默认 2 Hz 和 estop.state_timeout_sec=5 后重启驱动")
+            check = self._check_start(args)
+            if isinstance(check, dict):
+                return check
+            instance, topic = check
             try:
                 arm.attach_target_provider(self)
             except RuntimeError as exc:
@@ -269,82 +543,8 @@ class HeadServoPlugin:
             failures.append(f"{operation}反馈监测失败，{exc}")
         return {**error("；".join(failures)), "reserved": reserved}
 
-    def _hold(self):
-        self._apply([0.] * 6, None)
-
-    def _apply(self, values, _gripper):
-        new = tuple(values[4:])
-        # A zero followed by another frame within one writer tick must still
-        # cancel the old lead before the next integration.
-        self.brake = tuple(pending or (not speed and bool(old))
-                           for speed, pending, old in zip(new, self.brake, self.rate))
-        self.rate = new
-
-    def _tick(self):
-        event = self.sink.tick()
-        if event:
-            self.reason = event.reason
-            self.sink.rebase([0.] * 6)
-
-    def receive(self, token, payload):
-        try:
-            frame = json.loads(payload)
-        except (ValueError, TypeError, RecursionError):
-            frame = None
-        with self.arm.target_lock:
-            if token is not self.session or self.session is None or self.paused:
-                return
-            # Snapshot readiness at receipt. The first poll may finish before
-            # the next writer tick, which must never revive an earlier command.
-            waiting = (self.writes == 0 and not self.arm.lowcmd_active
-                       and self.power.cached_status().get("first_poll_pending"))
-            self._tick()
-            try:
-                outcome = self.sink.submit(frame)
-            except (ValueError, TypeError, OverflowError) as exc:
-                self.reason = str(exc)
-                return
-            self.reason = "" if outcome.applied else outcome.reason
-            if waiting and outcome.applied:
-                # Keep the sink's sequence checks, but discard the velocity.
-                self._hold()
-                self.sink.rebase([0.] * 6)
-                self.reason = "waiting for a fresh head_cmd after PAC startup"
-
     def _sample(self, *, takeover=False):
-        state, stamp = self.feedback.servo_feedback()
-        if state is None or stamp is None:
-            raise ValueError("no rt/lowstate feedback")
-        age = time.monotonic() - stamp
-        if not 0 <= age <= MAX_AGE:
-            raise ValueError(f"lowstate age {age:.3f}s outside 0..{MAX_AGE}s")
-        power = self.power.cached_status()
-        if power.get("emergency_stop") is not False:
-            raise ValueError(power.get("message") or "PAC power or estop unavailable")
-        pac_age = power.get("poll_age_ms")
-        if not isinstance(pac_age, (int, float)) or not 0 <= pac_age <= MAX_PAC_AGE_MS:
-            raise ValueError(f"PAC age {pac_age} ms outside 0..{MAX_PAC_AGE_MS} ms")
-        # Reuse the PAC monitor's cached FSM snapshot. The controller may
-        # take ownership between reservation and the first nonzero frame.
-        if power.get("rl_conflict"):
-            raise ValueError(power["rl_conflict"])
-        mode = power.get("fsm_state")
-        if mode in RL_OWNED_STATES:
-            raise ValueError(f"RL controller is in {mode}")
-        motors = state.motor_state
-        if len(motors) != len(ADAM_PRO_JOINTS):
-            raise ValueError(f"expected {len(ADAM_PRO_JOINTS)} motors, received {len(motors)}")
-        q = []
-        for i, motor in enumerate(motors):
-            if motor.state or not math.isfinite(motor.q) or not math.isfinite(motor.dq):
-                raise ValueError(f"motor {i}: state={motor.state}, q={motor.q}, dq={motor.dq}")
-            if takeover and abs(motor.dq) > STILL_RAD_S:
-                raise ValueError(f"motor {i}: |dq|={abs(motor.dq):.3f} > {STILL_RAD_S} rad/s")
-            q.append(float(motor.q))
-        for axis, i, limit in zip(AXES, self.indices, HARD_LIMITS):
-            angle = q[i]
-            if abs(angle) > limit:
-                raise ValueError(f"{axis}: {math.degrees(angle):.2f}° outside ±{math.degrees(limit):g}°")
+        q, _ = self._feedback(takeover=takeover)
         if not self.arm.writer_matched():
             # Discovery can lag startup. Once we own the body, loss of the
             # reader is a fault, including during release or fault recovery.
@@ -352,11 +552,6 @@ class HeadServoPlugin:
                 raise ValueError("rt/lowcmd has no matched DDS reader")
             return None
         return q
-
-    def fault_locked(self, reason):
-        self._hold()
-        self.fault = self.reason = reason or "LowCmd feedback unavailable"
-        self.paused = True
 
     def sample_locked(self, dt, *, releasing):
         """Return a fresh takeover pose if needed and just the neck targets."""
@@ -375,153 +570,7 @@ class HeadServoPlugin:
             self.sink.rebase([0.] * 6)
             self.reason = "waiting for rt/lowcmd DDS reader and a fresh head_cmd"
             return None
-        actual = tuple(q[i] for i in self.indices)
-        if takeover:
-            self.target = actual
-        targets = []
-        for axis, measured, target, rate, limit, brake in zip(
-                AXES, actual, self.target, self.rate, LIMITS, self.brake):
-            # On the first release tick the validated measurement replaces
-            # the old target. Later ticks must still check the held pose.
-            if not (releasing and brake) and abs(measured - target) > 2 * LEAD:
-                raise ValueError(f"{axis} tracking error {math.degrees(target-measured):.2f}° "
-                                 f"exceeds ±{math.degrees(2*LEAD):g}°")
-            if brake:
-                target = measured
-            if rate:
-                # Outside a soft limit permit only inward motion, never a snap
-                # to the boundary. Never integrate missed ticks after a stall.
-                lo = max(min(-limit, target), min(measured - LEAD, target))
-                hi = min(max(limit, target), max(measured + LEAD, target))
-                target = max(lo, min(hi, target + rate * dt))
-            targets.append(target)
-        self.target = tuple(targets)
-        self.brake = (False, False)
-        return (q if takeover else None), dict(zip(self.indices, targets))
-
-    def _info(self):
-        def degrees(pair):
-            return None if pair is None else dict(zip(AXES, map(math.degrees, pair)))
-        # Show fresh physical angles even before the first velocity frame.
-        # Info never polls a device or takes ownership.
-        power = self.power.cached_status(include_stats=True) if self.power else {}
-        pending = self.session is not None and power.get("first_poll_pending", False)
-        estop = power.get("emergency_stop")
-        if pending and estop is False:
-            estop = None  # A previous session cannot confirm current power.
-        actual = age = None
-        if self.feedback:
-            sample, stamp = self.feedback.servo_feedback()
-            if sample is not None and stamp is not None:
-                age = time.monotonic() - stamp
-                if 0 <= age <= MAX_AGE and len(sample.motor_state) == len(ADAM_PRO_JOINTS):
-                    angles = tuple(sample.motor_state[i].q for i in self.indices)
-                    if all(map(math.isfinite, angles)):
-                        actual = angles
-        reserved = self.arm.target_provider is self
-        state = "paused" if self.paused else "running"
-        if self._starting is not None:
-            state = "starting"
-        elif self.session is None:
-            state = "releasing" if reserved else "idle"
-        reason = self.reason
-        if reason == "command predates the current start/resume":
-            reason += ". If this persists, check for clock skew between Navi and the driver."
-        descriptor = deepcopy(self.interface.raw)
-        return {
-            "state": state,
-            "control_interface": descriptor,
-            "navi_nonzero_obs_stamp_basis": "navi_detection_received",
-            "capture_time_verified": False,
-            "topic_in": [{"format": FORMAT, **({"topic": self.topic} if self.topic else {})}],
-            "input_topic": self.topic, "actual_deg": degrees(actual),
-            "feedback_age_ms": None if age is None else round(age * 1000, 1),
-            "emergency_stop": estop,
-            # Current age from poll start. max_refresh_age_ms peaks just before refresh.
-            "estop_age_ms": power.get("poll_age_ms"),
-            "pac_pending": pending,
-            "pac_limit_ms": MAX_PAC_AGE_MS,
-            "pac_stats": power.get("poll_stats"),
-            "fsm_state": power.get("fsm_state"),
-            "fsm_status": power.get("fsm_status"),
-            "rl_conflict": power.get("rl_conflict"),
-            "target_deg": degrees(self.target), "rate_rad_s": dict(zip(AXES, self.rate)),
-            "limits_deg": degrees(LIMITS), "reason": reason,
-            "lowcmd_active": reserved and self.arm.lowcmd_active and not self.fault and self.target is not None,
-            "reserved": reserved, "fault": self.fault, "writes": self.writes,
-            "stats": self.sink.stats() if self.sink else {},
-        }
-
-    def dispatch(self, action, args):
-        reply = self._dispatch(action, args)
-        # All lifecycle replies use the same snapshot. Sort only after the
-        # writer and PAC locks have been released, without a second poll.
-        stats = (reply or {}).get("pac_stats")
-        if stats is not None and "durations_ms" in stats:
-            durations = stats.pop("durations_ms")
-            stats["last_ms"] = durations[-1] if durations else None
-            ordered = sorted(durations)
-            for p in (95, 99):
-                stats[f"p{p}_ms"] = ordered[math.ceil(len(ordered) * p / 100) - 1] if ordered else None
-        return reply
-
-    def _dispatch(self, action, args):
-        if self.arm is None:
-            if action == "stop":
-                return {"state": "idle", "reserved": False, "lowcmd_active": False}
-            return error(HEAD_SERVO_ARM_REQUIRED)
-        if action == "start":
-            reply = self._connect(args)
-            # Actuator startup acknowledges readiness. A repeated start must
-            # still expose a paused session and must never resume it.
-            if reply["state"] == "running":
-                reply["state"] = "ready"
-            return reply
-        if action == "info":
-            with self.arm.target_lock:
-                return self._info()
-        with self.lifecycle:
-            if self.instance is not None and args.get("instance_id", self.instance) != self.instance:
-                return error("head_servo 正在被另一个画布实例使用")
-            if action == "stop" or (action == "pause" and self._starting is not None):
-                return self._disconnect()
-            if action == "config":
-                # Agent Core sends instance-scoped config before start.
-                instance = args.get("instance_id")
-                allow = args.get("allow_full_body_hold")
-                if allow is True and (not isinstance(instance, str) or not instance.strip()):
-                    return error("授权接管 31 轴需要画布 instance_id")
-                if not isinstance(allow, bool):
-                    return error("需要布尔值 allow_full_body_hold")
-                self.authorized_instance = instance if allow else None
-                if not allow and self.instance is not None:
-                    return self._disconnect()
-                return {"state": "configured", "allow_full_body_hold": allow}
-            with self.arm.target_lock:
-                if action not in ("pause", "resume"):
-                    return None
-                if self.session is None:
-                    return self._info()
-                if action == "pause":
-                    self.paused = True
-                    self._hold()
-                elif self.paused:
-                    if self.fault:
-                        # A suspended writer cannot reuse 31 old targets.
-                        try:
-                            self._sample(takeover=True)
-                        except Exception as exc:
-                            self.fault_locked(str(exc))
-                            return error(self.fault)
-                        self.fault = ""
-                        self.target = None
-                    self._new_sink()
-                    self.reason = ""
-                    self.paused = False
-                return self._info()
-
-    def stop(self):
-        return self.dispatch("stop", {})
+        return self._integrate(q, dt, releasing=releasing)
 
     def _disconnect(self):
         arm = self.arm

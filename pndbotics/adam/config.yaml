@@ -100,6 +100,8 @@ plugins:
   waist:
     enabled: true
   head_servo:
+    # Standing deployment sets ADAM_HEAD_BACKEND=standing_mpc at startup.
+    # The following defaults concern developer_lowcmd only.
     # Opt in on site only: Navi timestamps detection receipt, not image capture.
     # Enabling only registers the card. Takeover also requires per-instance
     # allow_full_body_hold, canvas start and a fresh, valid nonzero head_cmd.

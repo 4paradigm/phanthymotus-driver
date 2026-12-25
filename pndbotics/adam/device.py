@@ -5291,6 +5291,8 @@ class AdamDeviceBundle:
         self._plugins = []
         self._tool_map = {}  # tool_name → plugin
 
+        from standing_mpc import standing_profile
+        standing = standing_profile(config)
         variant = config.get("variant", "sp")
         plugins_cfg = config.get("plugins", {})
         self._ros2_enabled = bool(
@@ -5298,7 +5300,7 @@ class AdamDeviceBundle:
             and executor is not None
             and (ros2_enabled is None or ros2_enabled)
         )
-        hand_enabled = plugins_cfg.get("hand", {}).get("enabled", True)
+        hand_enabled = not standing and plugins_cfg.get("hand", {}).get("enabled", True)
         hand_state_enabled = plugins_cfg.get("hand_state", {}).get("enabled", True)
         self._hand_state_cache = (
             HandStateCache(dds_handstate_sub)
@@ -5335,7 +5337,7 @@ class AdamDeviceBundle:
         read_state = servo_power.read_robot_state if servo_power else None
         loco_cfg = plugins_cfg.get("loco", {})
         self._loco = None
-        if loco_cfg.get("enabled", True):
+        if not standing and loco_cfg.get("enabled", True):
             self._loco = RlLocoPlugin(
                 loco_cfg, namespace, executor,
                 grpc_client=grpc_client, read_state=read_state,
@@ -5350,7 +5352,7 @@ class AdamDeviceBundle:
                     ("tracking_motion", TrackingMotionPlugin))
         for card_name, card_class in rl_cards:
             card_cfg = plugins_cfg.get(card_name, {})
-            if card_cfg.get("enabled", False):
+            if not standing and card_cfg.get("enabled", False):
                 self._plugins.append(card_class(
                     card_cfg, namespace, executor, grpc_client=grpc_client, read_state=read_state,
                 ))
@@ -5381,7 +5383,7 @@ class AdamDeviceBundle:
         # Direct upper-body control is DDS-only and intentionally remains
         # available when ROS2 is absent or isolated on the Jetson.
         arm = None
-        if plugins_cfg.get("arm", {}).get("enabled", True):
+        if not standing and plugins_cfg.get("arm", {}).get("enabled", True):
             arm = ArmControlPlugin(
                 plugins_cfg.get("arm", {}), namespace, executor,
                 grpc_client=grpc_client,
@@ -5397,9 +5399,13 @@ class AdamDeviceBundle:
         # Safety checks follow the constructed plugins, independent of tool aliases.
         self._arm = arm
         if plugins_cfg.get("head_servo", {}).get("enabled", False):
-            if arm is None:
+            if not standing and arm is None:
                 print(f"[adam] WARNING: {HEAD_SERVO_ARM_REQUIRED}", flush=True)
-            if self._ros2_enabled:
+            if standing:
+                from standing_servo import StandingHeadServo
+                self._plugins.append(StandingHeadServo(
+                    executor if self._ros2_enabled else None, servo_feedback, servo_power))
+            elif self._ros2_enabled:
                 from head_servo import HeadServoPlugin
                 self._plugins.append(HeadServoPlugin(
                     arm, executor, servo_feedback, servo_power, self._motion_conflict))
