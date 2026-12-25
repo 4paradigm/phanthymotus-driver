@@ -44,6 +44,10 @@ COPY resource/      /work/resource/
 COPY common/ /work/common/
 COPY main.py        /work/main.py
 COPY device.py      /work/device.py
+COPY head_servo.py  /work/head_servo.py
+COPY standing_mpc.py /work/standing_mpc.py
+COPY standing_servo.py /work/standing_servo.py
+COPY standing_live/ /work/standing_live/
 COPY adam_mic.py    /work/adam_mic.py
 COPY adam_mic_alsa.py /work/adam_mic_alsa.py
 COPY estop.py       /work/estop.py
