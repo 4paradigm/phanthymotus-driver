@@ -64,8 +64,14 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     ROOT.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(Path(__file__).with_name('controller_boot.py'), ROOT / 'controller_boot.py')
-    (ROOT / 'controller_boot.py').chmod(0o644)
+    here = Path(__file__).resolve()
+    repo_logsafe = here.parents[3] / 'common' / 'logsafe.py' if len(here.parents) > 3 else None
+    for name in ('controller_boot.py', 'logsafe.py'):
+        src = here.with_name(name)
+        if not src.is_file() and name == 'logsafe.py' and repo_logsafe and repo_logsafe.is_file():
+            src = repo_logsafe
+        shutil.copyfile(src, ROOT / name)
+        (ROOT / name).chmod(0o644)
     Path('/etc/systemd/system/' + UNIT).write_text(unit)
     subprocess.run(['systemctl', 'daemon-reload'], check=True)
     subprocess.run(['systemctl', 'enable', UNIT], check=True)

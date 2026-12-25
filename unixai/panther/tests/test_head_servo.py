@@ -40,7 +40,8 @@ class FakeHeadDevice:
     head = device_module.PantherDevice.head
 
     def __init__(self):
-        self._head_gate = threading.RLock()
+        self._head_arb_lock = threading.RLock()
+        self._head_gate = self._head_arb_lock
         self._head_lock = threading.RLock()
         self._head_active = None
         self._head_servo = None
@@ -79,6 +80,9 @@ class FakeHeadDevice:
         self.head_servo_prepare = Mock()
         self._ensure_motion_ready = Mock()
         self._head_impl = Mock(return_value={"state": "queued"})
+
+    def schema_joint_limits_deg(self) -> dict[str, tuple[float, float]]:
+        return {}
 
     def head_servo_state(self, *, dry_run: bool = False, max_age_s: float = 0.5):
         if self.fail_state and not dry_run:
@@ -501,6 +505,61 @@ class HeadServoStreamTest(unittest.TestCase):
         stopped = self.device.head({"action": "stop"})
         self.assertEqual(stopped["state"], "idle")
         self.assertTrue(stopped["stopped"])
+        self.assertFalse(stopped["head_servo"]["stop_confirmed"])
+        self.assertTrue(stopped["head_servo"]["reserved"])
+
+    def test_head_gesture_and_head_servo_arbitrate_shared_head_lock(self):
+        from common.snapshot_archive import CompletionGate
+
+        dev = object.__new__(device_module.PantherDevice)
+        dev._lock = threading.RLock()
+        dev._head_lock = threading.RLock()
+        dev._head_arb_lock = threading.RLock()
+        dev._head_gate = dev._head_arb_lock
+        dev._head_gesture_gate = CompletionGate()
+        dev._head_active = None
+        dev._closed = False
+        dev._cfg = self.device._cfg
+        dev._model_joint_limits = {
+            "joint_head0": (math.radians(-19.94), math.radians(85.94)),
+            "joint_head1": (math.radians(-90.0), math.radians(90.0)),
+        }
+        dev._joint_limits = dict(dev._model_joint_limits)
+        dev._cache = {}
+        dev._head_pub = NS(get_subscription_count=lambda: 1, publish=lambda _msg: None)
+        dev.head_servo_state = self.device.head_servo_state
+        dev.head_servo_publish = self.device.head_servo_publish
+        dev.head_servo_prepare = Mock()
+
+        servo = HeadServoPlugin(dev, dev._cfg["plugins"]["head_servo"])
+        dev._head_servo = servo
+        servo._running = True
+        servo._arm()
+
+        # Starting a gesture worker pauses head_servo when hold confirms.
+        ran = threading.Event()
+        active = {"action_id": "g1", "stop": threading.Event(), "thread": None}
+        dev._start_head_worker(active, lambda: ran.set(), (), "test_head_gesture")
+        self.assertTrue(ran.wait(timeout=2.0))
+        active["thread"].join(timeout=2.0)
+        self.assertFalse(servo.reserved)
+        self.assertTrue(servo._stop_confirmed)
+
+        # While an explicit head/head_gesture worker is active, head_servo refuses arming.
+        dev._head_active = {"action_id": "g_busy", "stop": threading.Event()}
+        with self.assertRaisesRegex(RuntimeError, "explicit head motion is still active"):
+            dev.head_check_available("head_servo")
+        dev._head_active = None
+
+        # Unconfirmed servo hold blocks _start_head_worker, while head_gesture stop still succeeds.
+        servo._arm()
+        self.device.matched = False
+        blocked = {"action_id": "g2", "stop": threading.Event(), "thread": None}
+        with self.assertRaisesRegex(RuntimeError, "hold is unconfirmed"):
+            dev._start_head_worker(blocked, lambda: None, (), "test_head_gesture_blocked")
+        self.assertIsNone(dev._head_active)
+        stopped = dev.head_gesture({"action": "stop"})
+        self.assertEqual(stopped["state"], "idle")
         self.assertFalse(stopped["head_servo"]["stop_confirmed"])
         self.assertTrue(stopped["head_servo"]["reserved"])
 

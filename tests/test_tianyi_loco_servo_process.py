@@ -116,7 +116,7 @@ def process_setup(monkeypatch, native_worker):
         card = module.LocoServoPlugin(config, "ubuntu", ros)
         cards.append(card)
         if start:
-            result = card.dispatch("start", {})
+            result = card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
             assert result["state"] == "running", result
             time.sleep(0.005)  # Commands must follow the start timestamp barrier.
         return card
@@ -147,7 +147,7 @@ def test_process_start_is_inert_and_parent_keeps_ros_subscription(process_setup)
     card.start()
     assert card._process is None
     assert not process_setup.ros.executor_core.nodes
-    info = card.dispatch("start", {})
+    info = card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
     assert info["dispatch"]["mode"] == "process_worker"
     assert info["dispatch"]["worker_pid"] == card._process.pid != os.getpid()
     assert info["dispatch"]["worker_alive"]
@@ -379,7 +379,7 @@ def test_old_motion_callback_is_rejected_by_subscription_generation(process_setu
     wait_info(card, lambda item: item["counts"]["accepted"] == 2)
 
 
-@pytest.mark.parametrize("action,args", [("start", {}), ("config", {})])
+@pytest.mark.parametrize("action,args", [("start", {"input_topic": "/actucore/navi/cmd"}), ("config", {})])
 def test_idempotent_mutation_confirms_stop_before_clearing_pending_zero(
         process_setup, monkeypatch, action, args):
     card = process_setup.create()
@@ -434,13 +434,13 @@ def test_acceleration_configuration_survives_control_process_recreation(process_
     updated = card.dispatch("config", {"linear_acceleration": .2, "angular_acceleration": 1.5})
     assert updated["ok"] and updated["acceleration_limits"] == {
         "linear_m_s2": .2, "angular_rad_s2": 1.5}
-    assert card.dispatch("start", {})["state"] == "running"
+    assert card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
     active = card.dispatch("info", {})
     assert active["linear_acceleration"] == .2 and active["angular_acceleration"] == 1.5
     changed = card.dispatch("config", {"angular_acceleration": 2.0})
     assert changed["ok"] and changed["linear_acceleration"] == .2
     assert card.stop()["state"] == "idle"
-    assert card.dispatch("start", {})["state"] == "running"
+    assert card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["state"] == "running"
     restarted = card.dispatch("info", {})
     assert restarted["linear_acceleration"] == .2 and restarted["angular_acceleration"] == 2.0
 
@@ -449,7 +449,7 @@ def test_fast_speed_preset_reaches_native_worker_and_survives_restart(process_se
     card = process_setup.create(start=False)
     configured = card.dispatch("config", {"speed_preset": "fast"})
     assert configured["ok"] and configured["vx_limit"] == 0.5
-    started = card.dispatch("start", {})
+    started = card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
     assert started["state"] == "running" and started["speed_preset"] == "fast"
     time.sleep(0.005)
     send(card, command(values=[0.4, 0, 0, 0, 0, 0.2]))
@@ -457,7 +457,7 @@ def test_fast_speed_preset_reaches_native_worker_and_survives_restart(process_se
     assert active["last"]["requested"][0] == 0.4
     assert active["backend"]["state"] == "active"
     assert card.stop()["state"] == "idle"
-    restarted = card.dispatch("start", {})
+    restarted = card.dispatch("start", {"input_topic": "/actucore/navi/cmd"})
     assert restarted["state"] == "running"
     assert restarted["speed_preset"] == "fast" and restarted["vx_limit"] == 0.5
     assert restarted["control_interface"]["limits"]["upper"][0] == 0.5

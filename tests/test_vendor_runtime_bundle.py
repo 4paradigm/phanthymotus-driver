@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+import threading
 import unittest
 from collections import OrderedDict
 from pathlib import Path
@@ -29,6 +30,116 @@ class DriverBundleCollectionTests(unittest.TestCase):
         plugin = object()
         bundle = DriverBundle([plugin])
         self.assertEqual(bundle.plugins, [plugin])
+
+
+class RegistrationTests(unittest.TestCase):
+    def test_refresh_event_wakes_registration_before_heartbeat_timeout(self):
+        refresh = threading.Event()
+        waiting = threading.Event()
+        posted_again = threading.Event()
+        workers = []
+        requests = []
+        wait = refresh.wait
+
+        def tracked_wait(timeout):
+            self.assertEqual(timeout, 30)
+            waiting.set()
+            return wait(timeout)
+
+        def post(request, **_kwargs):
+            requests.append(request)
+            if len(requests) == 2:
+                posted_again.set()
+                raise SystemExit
+            return io.BytesIO()
+
+        def start_worker(*args, **kwargs):
+            target = kwargs.pop("target")
+
+            def run():
+                try:
+                    target()
+                except SystemExit:
+                    pass
+
+            worker = threading.Thread(*args, target=run, **kwargs)
+            workers.append(worker)
+            return worker
+
+        with (patch.object(refresh, "wait", side_effect=tracked_wait),
+              patch.object(vendor_runtime, "threading", SimpleNamespace(Thread=start_worker)),
+              patch("urllib.request.urlopen", side_effect=post)):
+            vendor_runtime.start_registration(
+                9000, {}, "armcafe", refresh_event=refresh, min_refresh_interval_s=0,
+            )
+            try:
+                self.assertTrue(waiting.wait(2))
+                self.assertEqual(len(requests), 1)
+                refresh.set()
+                self.assertTrue(posted_again.wait(2))
+            finally:
+                refresh.set()
+                workers[0].join(timeout=2)
+        self.assertFalse(workers[0].is_alive())
+        self.assertEqual([request.get_method() for request in requests], ["POST", "POST"])
+
+    def test_refresh_event_coalesces_bursts_and_retains_trailing_update(self):
+        import time
+
+        refresh = threading.Event()
+        first_waiting = threading.Event()
+        done = threading.Event()
+        workers = []
+        timestamps = []
+        wait = refresh.wait
+
+        def tracked_wait(timeout):
+            if len(timestamps) == 1:
+                first_waiting.set()
+            return wait(timeout)
+
+        def post(request, **_kwargs):
+            timestamps.append(time.monotonic())
+            if len(timestamps) == 2:
+                # Trigger another update while POST #2 is in flight; it must not be lost.
+                refresh.set()
+            elif len(timestamps) == 3:
+                done.set()
+                raise SystemExit
+            return io.BytesIO()
+
+        def start_worker(*args, **kwargs):
+            target = kwargs.pop("target")
+
+            def run():
+                try:
+                    target()
+                except SystemExit:
+                    pass
+
+            worker = threading.Thread(*args, target=run, **kwargs)
+            workers.append(worker)
+            return worker
+
+        with (patch.object(refresh, "wait", side_effect=tracked_wait),
+              patch.object(vendor_runtime, "threading", SimpleNamespace(Thread=start_worker)),
+              patch("urllib.request.urlopen", side_effect=post)):
+            vendor_runtime.start_registration(
+                9000, {}, "armcafe", refresh_event=refresh, min_refresh_interval_s=0.12,
+            )
+            try:
+                self.assertTrue(first_waiting.wait(2))
+                # Burst of rapid menu updates within the cooldown window coalesces into POST #2.
+                for _ in range(5):
+                    refresh.set()
+                self.assertTrue(done.wait(2))
+            finally:
+                refresh.set()
+                workers[0].join(timeout=2)
+        self.assertFalse(workers[0].is_alive())
+        self.assertEqual(len(timestamps), 3)
+        self.assertGreaterEqual(timestamps[1] - timestamps[0], 0.1)
+        self.assertGreaterEqual(timestamps[2] - timestamps[1], 0.1)
 
 
 class DriverLifecycleTests(unittest.TestCase):

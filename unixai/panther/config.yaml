@@ -151,6 +151,10 @@ plugins:
     publish_rate_hz: 20.0
     # Runtime-verified channel order: yaw -> joint_head0, pitch -> joint_head1.
     home_pose_deg: {yaw_deg: 0.0, pitch_deg: 0.0}
+  # Semantic head gestures verified on Panther hardware (2026-12-21,
+  # VALIDATION.md); shake/scan bounds derive from bundled + live URDF limits.
+  head_gesture:
+    enabled: true
   head_servo:
     # Disabled by default and locked to dry_run until Panther /joint_states
     # publish rate, observation/controller/feedback latency, effective
@@ -173,6 +177,14 @@ plugins:
   # Continuous 50 Hz arm servo remains disabled until watchdog/hold behavior
   # has been measured on Panther hardware.
   servo: {enabled: false}
+  teleop_control:
+    enabled: true
+    # Default to shadow mode until Panther live teleop measurements/approval are recorded.
+    mode: "shadow"
+    position_scale: 0.7
+    rate_hz: 50.0
+    max_joint_speed_deg_s: 45.0
+    enable_gripper: true
 
   controlled_spatial:
     enabled: true
