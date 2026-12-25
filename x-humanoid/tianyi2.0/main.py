@@ -426,6 +426,11 @@ class TianyiDeviceBundle:
             self._plugins.append(HandPlugin(plugins_cfg["hand"], namespace, ros2))
             print("[bundle] HandPlugin loaded")
 
+        if plugins_cfg.get("hand_imitate", {}).get("enabled", False):
+            from hand_imitate import TianyiHandImitatePlugin
+            self._plugins.append(TianyiHandImitatePlugin(plugins_cfg["hand_imitate"], namespace, ros2))
+            print("[bundle] TianyiHandImitatePlugin loaded")
+
         if plugins_cfg.get("servo", {}).get("enabled", False):
             from servo import TianyiServoPlugin
             # Stream-shaped control of both arms and both hands (motus.control/1).
