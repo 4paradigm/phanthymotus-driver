@@ -4,6 +4,7 @@ import json
 import os
 import threading
 import time
+from contextlib import ExitStack
 
 from common.vendor_runtime import tool
 from .feedback import StreamFeedbackClient
@@ -82,6 +83,8 @@ class HeliosEstop:
         self._stale_timeout = config.get("estop_stale_timeout_s", 1.0)
         self._ros2 = ros2
         self._lock = threading.RLock()
+        self._lifecycle = threading.Lock()
+        self._pending_stop = ()
         self._running = False
         self._node = None
         self._publisher = None
@@ -126,7 +129,8 @@ class HeliosEstop:
             previous, self._clients = self._clients, replacement
             self._state_url = url
             self._last_state = None  # Publish the new source on the next timer tick.
-            return previous
+            # A concurrent stop owns its detached clients, including retries.
+            return () if previous is self._pending_stop else previous
 
     def get_tools(self):
         return [tool(
@@ -137,7 +141,12 @@ class HeliosEstop:
         )]
 
     def start(self):
-        with self._lock:
+        with self._lifecycle:
+            self._finish_stop()
+            self._start()
+
+    def _start(self):
+        with ExitStack() as rollback, self._lock:
             if self._running:
                 return
             if self._ros2 is not None:
@@ -160,24 +169,43 @@ class HeliosEstop:
                     client.start()
                 self._running = True
             except Exception:
-                self.stop()
+                self._detach(rollback)
                 raise
 
     def stop(self):
-        with self._lock:
-            for client in self._clients:
-                client.stop()
-            self._running = False
+        with self._lifecycle, ExitStack() as cleanup, self._lock:
+            self._detach(cleanup)
+
+    def _detach(self, cleanup):
+        # Stop exposing live data before releasing the timer lock. ExitStack
+        # tears down ROS and joins workers only after that lock is released.
+        self._running = False
+        if not self._pending_stop:
+            self._pending_stop = self._clients
+        cleanup.callback(self._finish_stop)
+        if self._node is not None:
+            cleanup.callback(self._node.destroy_node)
+            cleanup.callback(self._ros2.executor_core.remove_node, self._node)
+        try:
             self._publish(force=True)
-            if self._node is not None:
-                self._ros2.executor_core.remove_node(self._node)
-                self._node.destroy_node()
-                self._node = None
-                self._publisher = None
-            self._last_state = None
+        finally:
+            self._node = self._publisher = self._last_state = None
+
+    def _finish_stop(self):
+        # Keep the clients on failure: start() must not reuse a dying worker.
+        if not self._pending_stop:
+            return
+        with ExitStack() as workers:
+            for client in reversed(self._pending_stop):
+                workers.callback(client.stop)
+        with self._lock:
+            self._pending_stop = ()
 
     def payload(self):
         with self._lock:
+            if not self._running:
+                return {"is_estop": None, "is_remote_estop": None, "is_power_on": None,
+                        "work_time": None, "state": "idle"}
             snapshot, power, uptime = (client.snapshot() for client in self._clients)
         data = snapshot["estop"] if snapshot["available"] else {}
         return {

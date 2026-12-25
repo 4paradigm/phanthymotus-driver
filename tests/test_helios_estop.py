@@ -2,6 +2,7 @@ import asyncio
 import json
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -60,9 +61,9 @@ def test_estop_publishes_changed_state_before_periodic_refresh(monkeypatch):
                 "connected": True, "received_at_ms": 1000}
     power = {"power": False, "available": True}
     uptime = {"available": True, "uptime": 60, "age_ms": 1300}
-    card = HeliosEstop({}, clients=(SimpleNamespace(snapshot=lambda: snapshot),
-                                   SimpleNamespace(snapshot=lambda: power),
-                                   SimpleNamespace(snapshot=lambda: uptime)))
+    clients = [Mock(snapshot=Mock(return_value=value)) for value in (snapshot, power, uptime)]
+    card = HeliosEstop({}, clients=clients)
+    card.start()
     card._publisher = SimpleNamespace(publish=lambda msg: samples.append(json.loads(msg.data)))
     card._message_type = SimpleNamespace
 
@@ -101,13 +102,19 @@ def test_estop_publishes_changed_state_before_periodic_refresh(monkeypatch):
     assert samples[-1]["state"] == "reconnecting"
 
 
-def test_estop_canvas_stop_releases_ros_resources_and_can_restart(monkeypatch):
+@pytest.fixture
+def estop_ros(monkeypatch):
     first_node, second_node = Mock(), Mock()
     monkeypatch.setitem(sys.modules, "rclpy.node", SimpleNamespace(
         Node=Mock(side_effect=[first_node, second_node]),
     ))
     monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(String=SimpleNamespace))
     ros2 = SimpleNamespace(ctx_core=object(), executor_core=Mock())
+    return ros2, first_node, second_node
+
+
+def test_estop_canvas_stop_releases_ros_resources_and_can_restart(estop_ros):
+    ros2, first_node, second_node = estop_ros
     client = Mock()
     client.snapshot.return_value = {"available": False, "state": "idle"}
     power_client, uptime_client = Mock(), Mock()
@@ -135,6 +142,82 @@ def test_estop_canvas_stop_releases_ros_resources_and_can_restart(monkeypatch):
     second_node.create_timer.assert_called_once()
     bundle.dispatch("estop", {"action": "stop"})
     second_node.destroy_node.assert_called_once_with()
+
+
+@pytest.mark.parametrize("failed_index", [0, 1, 2])
+def test_estop_stop_failure_releases_node_and_retries_before_restart(estop_ros, failed_index):
+    ros2, first, second = estop_ros
+    sources = [Mock() for _ in range(3)]
+    sources[0].snapshot.return_value = {"available": True, "state": "online",
+                                        "estop": {"is_estop": False, "is_remote_estop": False}}
+    sources[1].snapshot.return_value = {"available": True, "power": True}
+    sources[2].snapshot.return_value = {"available": True, "uptime": 10, "age_ms": 0}
+    card = HeliosEstop({}, ros2=ros2, clients=sources)
+    card.start()
+    assert card.payload()["state"] == "online"
+    sources[failed_index].stop.side_effect = RuntimeError("worker did not stop")
+    with pytest.raises(RuntimeError, match="worker did not stop"):
+        card.stop()
+    for source in sources:
+        source.stop.assert_called_once()
+    ros2.executor_core.remove_node.assert_called_once_with(first)
+    first.destroy_node.assert_called_once()
+    idle = {"state": "idle", "is_estop": None, "is_remote_estop": None,
+            "is_power_on": None, "work_time": None}
+    assert card.payload() == idle
+    assert json.loads(first.create_publisher.return_value.publish.call_args.args[0].data) == idle
+    with pytest.raises(RuntimeError, match="worker did not stop"):
+        card.dispatch("start", {})
+    for source in sources:
+        source.start.assert_called_once()
+    assert card.payload() == idle
+    sources[failed_index].stop.side_effect = None
+    card.start()
+    assert card.payload()["state"] == "online"
+    for source in sources:
+        assert source.start.call_count == 2
+    card.stop()
+    second.destroy_node.assert_called_once()
+
+
+@pytest.mark.parametrize("partial_start", [False, True])
+def test_estop_cleanup_does_not_hold_publish_lock(partial_start):
+    sources = [Mock() for _ in range(3)]
+    card = HeliosEstop({}, clients=sources)
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_stop():
+        entered.set()
+        release.wait(5)
+
+    sources[0].stop.side_effect = slow_stop
+    if partial_start:
+        sources[1].start.side_effect = RuntimeError("start failed")
+    else:
+        card.start()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        cleanup = pool.submit(card.start if partial_start else card.stop)
+        try:
+            assert entered.wait(2)
+            pool.submit(card._publish).result(timeout=1)
+            assert pool.submit(card.payload).result(timeout=1)["state"] == "idle"
+            # Switching the shared address must not join the same workers again.
+            if not partial_start:
+                joints = HeliosJoints({"state_url": "ws://localhost/old"},
+                                      on_state_url_change=card.configure_state_url)
+                args = {"_tool_name": "joints", "state_url": "ws://localhost/next"}
+                pool.submit(joints.dispatch, "config", args).result(timeout=1)
+                assert joints.client.url == card._state_url == args["state_url"]
+        finally:
+            release.set()
+        if partial_start:
+            with pytest.raises(RuntimeError, match="start failed"):
+                cleanup.result(timeout=2)
+        else:
+            cleanup.result(timeout=2)
+    for source in sources:
+        source.stop.assert_called_once()
 
 
 @pytest.mark.parametrize("slow_index", [0, 2])
