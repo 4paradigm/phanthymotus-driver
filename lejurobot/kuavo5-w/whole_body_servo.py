@@ -38,10 +38,13 @@ Design guarantees:
 from __future__ import annotations
 
 import json
+import logging
 import math
 import threading
 import time
 import xml.etree.ElementTree as ET
+
+log = logging.getLogger(__name__)
 
 from common.control import ControlSink, LatchedUrdfPublisher
 from head_servo import (
@@ -71,9 +74,9 @@ DOF = len(WHOLE_BODY_JOINT_NAMES)   # 20
 
 # Kuavo 5-W v63 head soft limits imported from head_servo.py (single source of truth):
 # +/-28 deg yaw / +/-22 deg pitch (leaving 2-3 deg braking margin inside the +/-30 / +/-25 deg
-# mechanical stops). Descriptor bounds NEVER widen past soft limits; if the head rests outside
-# the soft band at start/resume/hold, rebase/hold clamps the head coordinates into the soft band
-# (matching head_servo.py).
+# mechanical stops). Descriptor bounds NEVER widen past soft limits; rebase() clamps the slew
+# baseline into soft bounds while _hold() publishes the raw measured pose unclamped so holding
+# keeps the head stationary in place without commanding an unrequested move.
 HEAD_BOUNDS_RAD = (
     (math.radians(_HEAD_SOFT_YAW_MIN_DEG), math.radians(_HEAD_SOFT_YAW_MAX_DEG)),
     (math.radians(_HEAD_SOFT_PITCH_MIN_DEG), math.radians(_HEAD_SOFT_PITCH_MAX_DEG)),
@@ -471,29 +474,27 @@ class WholeBodyServo:
             raise InterruptedError("whole_body_servo superseded during start_motion")
         secondary_leases: dict[str, int] = {}
         tracker = getattr(self.bundle, "tracker", None)
-        if tracker is not None and hasattr(tracker, "begin"):
-            lock = getattr(tracker, "lock", None)
-            try:
-                if lock is not None:
-                    lock.acquire()
-                try:
-                    for ch in _TRACKER_CHANNELS:
-                        if ch == _PRIMARY_CHANNEL:
-                            continue
-                        if ch in getattr(tracker, "_active", {}):
-                            raise RuntimeError(f"{ch} became busy during whole_body_servo start")
-                        aid, _ = tracker.begin(ch, self.PREFIX, notify=False)
-                        secondary_leases[ch] = aid
-                finally:
-                    if lock is not None:
-                        lock.release()
-            except Exception:
+        try:
+            for ch in _TRACKER_CHANNELS:
+                if ch == _PRIMARY_CHANNEL:
+                    continue
+                sec_lease = self.bundle.start_motion(
+                    ch,
+                    self.PREFIX,
+                    (CARD_CONTROL_MODE,),
+                    lambda: None,
+                    request_epoch=self._epoch,
+                    notify=False,
+                )
+                secondary_leases[ch] = sec_lease[0]
+        except Exception:
+            if tracker is not None and hasattr(tracker, "finish"):
                 for ch, aid in secondary_leases.items():
                     try:
                         tracker.finish(ch, aid, self.PREFIX, "cancelled", {"state": "cancelled"})
                     except Exception:
                         pass
-                raise
+            raise
 
         # Re-check pause/stop/session fence under _lock BEFORE committing secondary leases
         # so a concurrent preempt()/pause()/mark_paused() cannot leak lower_body/head leases.
@@ -1007,17 +1008,20 @@ class WholeBodyServo:
                     finally:
                         self._tick_session = None
                     if tick_out is not None:
+                        prev_reason = None
                         with self._lock:
                             if self._session == session:
+                                prev_reason = (self._last_outcome or {}).get("reason")
                                 self._last_outcome = {
                                     "verdict": tick_out.verdict.value,
                                     "reason": tick_out.reason,
                                 }
-                        log.info(
-                            "whole_body_servo tick verdict=%s reason=%s",
-                            tick_out.verdict.value,
-                            tick_out.reason,
-                        )
+                        if tick_out.reason != prev_reason:
+                            log.info(
+                                "whole_body_servo tick verdict=%s reason=%s",
+                                tick_out.verdict.value,
+                                tick_out.reason,
+                            )
                 with self._lock:
                     if self._sink is sink and not self._paused and self._session == session and self._leases:
                         self._check_live_ownership_locked()
@@ -1076,10 +1080,11 @@ class WholeBodyServo:
                     if not self._running or self._paused or self._session != expected_session:
                         raise InterruptedError("whole_body_servo publish superseded by pause/stop")
             if self._dry_run:
-                if count_as_applied:
-                    self._applied_count += 1
-                else:
-                    self._hold_count += 1
+                with self._lock:
+                    if count_as_applied:
+                        self._applied_count += 1
+                    else:
+                        self._hold_count += 1
                 return
             ros1 = getattr(self.bundle, "ros1", None)
             if ros1 is None:
@@ -1112,10 +1117,11 @@ class WholeBodyServo:
                 "kuavo_msgs/robotHeadMotionData",
                 {"joint_data": head_deg},
             )
-            if count_as_applied:
-                self._applied_count += 1
-            else:
-                self._hold_count += 1
+            with self._lock:
+                if count_as_applied:
+                    self._applied_count += 1
+                else:
+                    self._hold_count += 1
 
     def _apply(self, values, gripper=None) -> None:
         vals = list(values)

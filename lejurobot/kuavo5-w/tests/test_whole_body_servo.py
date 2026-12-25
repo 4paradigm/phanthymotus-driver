@@ -152,6 +152,8 @@ class _FakeBundle:
 
     def start_motion(self, channel, tool, modes, publish, validate=None, request_epoch=None, notify=True):
         self.state.require_motion(modes)
+        if channel in self.tracker._active:
+            raise RuntimeError(f"{channel} is busy")
         if validate is not None:
             validate()
         aid, cancelled = self.tracker.begin(channel, tool, notify=notify)
@@ -589,7 +591,11 @@ def test_tick_outcome_recorded_and_hold_count_separated_from_applied_count():
         assert info2["applied_count"] == 1
         assert info2["hold_count"] >= 1
         assert info2["holding"] is True
-        assert info2["last_outcome"]["verdict"] == "clamped" or "watchdog" in info2["last_outcome"]["reason"] or info2["last_outcome"]["reason"]
+        assert info2["paused"] is False
+        assert info2.get("error") is None
+        assert bundle.pause_calls == []
+        assert info2["last_outcome"]["verdict"] in ("dropped", "clamped", "aborted")
+        assert info2["last_outcome"]["reason"]
     finally:
         servo.close()
 
