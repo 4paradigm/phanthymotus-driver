@@ -11,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 from xml.sax.saxutils import escape
+from laser_mount import LaserMount
 from telemetry import header_stamp_ns, source_timing
 
 
@@ -77,6 +78,14 @@ class SnapshotBackend:
             raise ValueError('max_age_s_must_be_positive')
         self.clock, self.lock, self.samples, self.sequence = clock, threading.Lock(), {}, 0
         self.source_stamps = {}
+        self.laser_mount = LaserMount()
+
+    def receive_laser_tf(self, message, topic):
+        # Ignore map, odometry and joint transforms before converting ROS fields.
+        for tf in message.transforms:
+            if tf.child_frame_id == 'laser':
+                with self.lock:
+                    self.laser_mount.update(message_dict(tf), topic, self.clock())
 
     def receive(self, source, message):
         if source == 'map':
@@ -95,8 +104,16 @@ class SnapshotBackend:
             if stamp is not None:
                 self.source_stamps[source] = stamp
             data['timing'] = source_timing(data)
+            received = self.clock()
+            if source == 'scan':
+                # Bind geometry to this capture. Later TF updates cannot relabel
+                # a cached scan or turn it into another observation.
+                data.update(self.laser_mount.for_scan(data.get('header') or {}, received, self.max_age_s))
+                # Navi's frame-less point-cloud input starts its 600 ms age
+                # window on receipt. Never inject an already expired sample.
+                data['scan_deadline'] = received + min(.6, self.max_age_s)
             self.sequence += 1
-            self.samples[source] = (self.clock(), self.sequence, data)
+            self.samples[source] = (received, self.sequence, data)
 
     def health(self):
         with self.lock:
@@ -140,7 +157,8 @@ class SnapshotBackend:
                     'source': 'ros-adapter', 'localization': localization}
         if source == 'imu':
             return {'measurement': data, 'timestamp': sequence, 'timing': data['timing']}
-        return {'scan': {**data, 'frame_id': data.get('header', {}).get('frame_id', '')}}
+        return {'sequence': sequence,
+                'scan': {**data, 'frame_id': data.get('header', {}).get('frame_id', '')}}
 
 
 def main():
@@ -182,6 +200,17 @@ def main():
         subscriptions.append(node.create_subscription(OccupancyGrid, '/map',
             lambda msg: snapshots.receive('map', msg), QoSProfile(depth=1,
                 reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.TRANSIENT_LOCAL)))
+        try:
+            from tf2_msgs.msg import TFMessage
+        except ImportError:
+            # Raw scans and the rest of the reader remain available.
+            snapshots.laser_mount.error = 'lidar_tf2_msgs_unavailable'
+        else:
+            subscriptions.append(node.create_subscription(TFMessage, '/tf_static',
+                lambda msg: snapshots.receive_laser_tf(msg, '/tf_static'), QoSProfile(depth=8,
+                    reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.TRANSIENT_LOCAL)))
+            subscriptions.append(node.create_subscription(TFMessage, '/tf',
+                lambda msg: snapshots.receive_laser_tf(msg, '/tf'), qos_profile_sensor_data))
         runner = AsyncRunner()
         server = ThreadingHTTPServer(('127.0.0.1', port), make_handler(backend, runner))
         server.daemon_threads = True

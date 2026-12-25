@@ -177,7 +177,7 @@ Y1地图本体由导航板原厂SLAM/MapRepository保存：stop_mapping调用Com
 | 卡片 | 输出 |
 |---|---|
 | imu | 最高30Hz data/json，向量和时间字段展开；全零协方差数组保留紧凑占位 |
-| laser_scan | 仿Kuavo的sensor/pointcloud：UInt8MultiArray，小端step=16/count头+float32 XYZI；另有原始JSON与LaserScan |
+| laser_scan | 首口为车体坐标系 `base_link` 点云，沿用 `sensor/pointcloud` 的小端 step=16/count 头和 float32 XYZI。第二口 JSON 和原生 LaserScan 保留雷达坐标系。 |
 | loco_state | 扁平当前位姿展示及chassis_*状态（2Hz查询）；另一端口为Navi motus.odom/1，保留body速度和odom源时间 |
 | joints | 按真实关节名展开position/velocity/effort/position_unit的data/json；同次测量另输出sensor/skeleton，未知值null |
 | battery / estop | 原生电池SoC/charging及急停反馈，未知单位不猜测 |
@@ -186,6 +186,18 @@ estop分别读取系统EStopControl、底盘Chassis及已发现关节的ObserveS
 | model | 镜像内真实URDF，见resource/README.md，不附大体积mesh |
 
 model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点；实时 skeleton 消息中 q 为米、手臂关节 q 为弧度。需要支持 prismatic 骨段和 URDF ZYX 旋转顺序的 Core（fix_joints_present）；不再将升降冻结为 fixed 快照或插入旋转补偿关节。升级后重新打开一次关节图加载原生模型，后续位置随实时消息更新，无需反复重载。
+
+## laser_scan 接入 Navi
+
+把 `laser_scan` 第一输出口 `/<ns>/state/laser_scan/points` 接到 Navi 的点云输入。第二口 `/<ns>/state/laser_scan` 供查看原始距离和角度，`/<ns>/scan` 保留原生 LaserScan。旧版首口按雷达光心输出，升级后请移除消费者中额外的雷达到车身变换，避免旋转两次。
+
+[优必选雷达说明](https://ihdev.ubtrobot.com/zh-cn/guides/system-services/hardware-control/lidar-sensors/)定义了光心坐标系、弧度角与米制有效量程。[Y1 设备标识](https://ihdev.ubtrobot.com/zh-cn/reference/cruzry1/hardware/lidar-2d/)为 `lidar-chassis-front`，实际 ROS 扫描帧为 `laser`。[随车关节模型](resource/cruzr_y1.urdf)的根节点是 `base_link`，没有雷达关节。雷达安装变换取自原厂 ROS 域的 `/tf_static` 或 `/tf`，只接受父帧 `base_link`、子帧 `laser` 的直接水平安装变换。驱动先转动每个有效点，再加安装平移，按[底盘坐标约定](https://ihdev.ubtrobot.com/zh-cn/guides/system-services/hardware-control/chassis/)输出 X 向前、Y 向左的点云。若原生帧已为 `base_link`，直接使用原值。
+
+### 静态核对
+
+1. 保持底盘不受控。查看 `laser_scan.info`，确认 `clouds_published` 持续增长、`latest.points_frame_id=base_link`，并核对 `latest.mount_to_base` 的来源、米制平移和偏航角（弧度）。`scan_interface` 只声明转换后的首口与帧名。
+2. 用位置已知的静止物体核对前、左、右的点云方向和距离。确认 Navi 的 `inputs.lidar` 指向首口、`lidar_age_ms` 持续更新。旧版 Core 即使未转发 `scan_info`，点云坐标仍已转换，Navi 可能保留未验证安装位置的限制。
+3. 缺失或无效的变换、过期的动态变换、未知帧和全无效量程都会暂停发布点云。`info.message` 说明原因，原始扫描仍可查看，新的有效扫描可恢复输出。没有点云时不能据此推断通道畅通。驱动不扩大车身过滤区，也不声明已验证整周覆盖。
 
 ## ext_mic / speaker 主机桥
 

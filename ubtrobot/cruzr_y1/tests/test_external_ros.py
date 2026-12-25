@@ -93,14 +93,18 @@ class ExternalReaderTests(unittest.TestCase):
             'geometry_msgs': SimpleNamespace(), 'geometry_msgs.msg': SimpleNamespace(PoseStamped=object()),
             'sensor_msgs': SimpleNamespace(),
             'sensor_msgs.msg': SimpleNamespace(Imu=object(), LaserScan=object()),
+            'tf2_msgs.msg': SimpleNamespace(TFMessage=object()),
         }
         ros.spin.side_effect = modules['rclpy.executors'].ExternalShutdownException()
         with patch.dict(sys.modules, modules), patch.dict(os.environ, {'ROS_DOMAIN_ID': '42'}), \
              patch('native_backend.NativeBackend', side_effect=lambda s:s), patch('external_ros.network_settings', return_value=('192.168.1.254', '192.168.1.4', 23)), \
              patch('http.server.ThreadingHTTPServer', return_value=http) as server:
             main()
-        self.assertEqual(['/odom', '/imu', '/scan', '/slam/pose', '/map'],
+        self.assertEqual(['/odom', '/imu', '/scan', '/slam/pose', '/map', '/tf_static', '/tf'],
                          [call.args[1] for call in node.create_subscription.call_args_list])
+        self.assertIs(modules['rclpy.qos'].qos_profile_sensor_data,
+                      node.create_subscription.call_args_list[-1].args[3])
+        modules['rclpy.qos'].QoSProfile.assert_any_call(depth=8, reliability=1, durability=1)
         self.assertEqual(('127.0.0.1', 18748), server.call_args.args[0])
         http.shutdown.assert_called_once()
         http.server_close.assert_called_once()
