@@ -2321,9 +2321,10 @@ class _LowStateNode(Node):
                 or not 0 <= time.monotonic_ns()-sample.sampled_ns <= 200_000_000):
             return
         self._last_lowstate_sample = sample
-        self._on_state(sample.message)
+        age_ns = time.monotonic_ns() - sample.sampled_ns
+        self._on_state(sample.message, (time.time_ns() - age_ns) // 1_000_000)
 
-    def _on_state(self, msg) -> None:
+    def _on_state(self, msg, stamp_ms) -> None:
         imu = msg.imu_state
         imu_data = {
             "quaternion":    list(imu.quaternion),
@@ -2352,7 +2353,8 @@ class _LowStateNode(Node):
                     "temp": list(m.temperature),
                 })
             joints_out = String()
-            joints_out.data = json.dumps({"joints": joints, "imu_quat": list(msg.imu_state.quaternion)})
+            from g1_joints import skeleton
+            joints_out.data = json.dumps(skeleton(joints, msg.imu_state.quaternion, stamp_ms))
             self._joints_pub.publish(joints_out)
 
             posture = self._estimate_posture(msg)

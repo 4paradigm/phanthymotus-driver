@@ -28,6 +28,7 @@ cards:
   - { name: loco_relative_move,     type: actuator }
   - { name: switch_mode,            type: actuator }
   - { name: switch_mode_expert,     type: actuator }
+  - { name: arm_servo,              type: actuator }
   - { name: arm,                    type: actuator }
   - { name: teleop_control,         type: actuator }
   - { name: g1_teaching,            type: actuator }

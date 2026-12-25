@@ -66,6 +66,7 @@ COPY controlled_spatial.py /work/controlled_spatial.py
 COPY controlled_spatial_map.py /work/controlled_spatial_map.py
 COPY pointcloud_utils.py /work/pointcloud_utils.py
 COPY av_recording.py /work/av_recording.py
+COPY arm_servo.py g1_joints.py /work/
 COPY servo.py /work/servo.py
 COPY arm_sdk.py /work/arm_sdk.py
 COPY trajectory.py trajectory_control.py playback_speed.py /work/

@@ -17,6 +17,7 @@
 | 双臂遥操 | `teleop_control` | 启用；接收设备输入，控制原厂 G1_23 固定假手双臂，提供对齐反馈及轨迹录制/回放；见[遥操使用说明](motion/README.md#使用) |
 | 网页录制技能 | `g1_teaching` | 复用双臂遥操的录制和回放；在原执行卡完成检查、录制、试运行并保存普通 Skill；见[录制技能说明](../../common/skill_workbench/README.md) |
 | 实时动作调速 | `motion_speed_control` | 调整正在执行的连续双臂示教轨迹，支持 0.5～2 倍速，实际范围受轨迹及关节限速约束 |
+| 通用 IK | `arm_servo` | 默认启用，只校验指令，默认机型 G1_23 |
 | 连续控制 | `servo`、`servo_eef` | 关闭；分别接收关节目标和末端位姿目标，按需启用 |
 | 音频与灯光 | `mic`、`tts`、`speaker`、`led` | 启用；麦克风输入、文本播报、音频播放和 LED 控制 |
 | 视觉 | `camera_rgb`、`camera_depth`、`camera_distance`、`vision_capture` | 启用；RealSense 图像、距离、拍照和录像 |
@@ -25,6 +26,24 @@
 | 外接设备 | `ext_mic`、`ext_camera` | 启用；外接麦克风和相机 |
 
 旧 `slam` 插件默认关闭。独立 `motion_control` 卡片入口已移除；双臂遥操使用 `teleop_control`。旧配置显式启用 `motion_control` 时，驱动会报迁移错误。
+
+## 通用 IK 与 arm_servo
+
+画布连接 `joints`（sensor/skeleton）→ `ik` → `arm_servo`（control/joint）。先核对 `plugins.arm_servo.model` 与实机一致。默认 `dry_run: true` 仍需真实关节反馈，只检查指令，不打开 SDK 写通道，也不模拟机械臂跟随。
+
+| model | 左臂 / 右臂电机编号 | IK 自动选择的末端 |
+|---|---|---|
+| `g1_23` | 15–19 / 22–26 | 左右 wrist_roll_rubber_hand |
+| `g1_29` | 15–21 / 22–28 | 左右 hand_palm_link |
+
+- `info.control_interface` 提供分组 `arm_l` 和 `arm_r`，角度单位为 rad。模型从 `/<namespace>/arm_servo/urdf` 获取，基座为 `torso_link`。不控制腰、腿或手指。29 自由度模型将没有反馈的手指固定在 URDF 零位，保留连杆。实际手型、工具和负载可能超出模型，碰撞检测不能覆盖这些差异。
+- 启动项目后，用 IK 的 `get_pose` 核对两臂。只读测试可用 `{"action":"move_by","arm":"arm_l","dz":0.005}`，检查下游 `info` 中的 `accepted_frames`、`sink.counters` 和 `last_error`。5 轴手臂不保证能同时满足任意位置和姿态。只读测试后先停止项目。
+- 控制频率 30 Hz，每步最多 0.01 rad，速度上限 0.6 rad/s。250 ms 无有效指令后停止写新目标，下一条通过检查的指令可继续。反馈超过 200 ms、机型不匹配或写入异常时拒绝启动或暂停。暂停保留控制权，`resume` 重建订阅，`stop` 渐出交权。写入回执不代表手臂到位。
+- 实机路径尚未验收。现场确认机型、空间、外部控制源和急停措施后，才可在部署配置中关闭顶层 `teleop_control.enabled` 和插件 `arm`、`servo`、`servo_eef`，保留 `state`、`loco`，将 `plugins.arm_servo.dry_run` 改为 `false` 并重启。启动项目会立即经 `rt/arm_sdk` 渐入接管。仅接收新鲜 FSM 500 或 801。交权失败时检查机器人并重试 `stop`，不要切换控制源。
+
+### 离线复测
+
+在驱动仓库根目录运行 `python -m pytest -q tests/test_g1_arm_servo.py`。将 [ActuCore #544](https://github.com/4paradigm/phanthymotus/pull/544) 的仓库根目录加入 `PYTHONPATH` 并安装 NumPy 后，两个集成用例会加载真实 IK 插件。验证版本为 `9f5de5346e3ec022b271b97ed634d439f28f5ecc`。测试替代 ROS 传输与 ACP 回调，按理想跟随回填合成反馈，覆盖左右臂独立位移、另一臂保持和双臂同步。未连接 DDS 或实机。
 
 ## 实时动作调速
 
