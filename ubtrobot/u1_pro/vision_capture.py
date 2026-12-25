@@ -18,9 +18,10 @@ from common.vendor_runtime import action_schema, tool
 
 FIRST_FRAME_S = 5
 FPS = 10
-# Five sampling periods tolerate brief jitter. This is an engineering cutoff
-# for frozen/late video, not a measured camera latency guarantee.
-MAX_GAP_S = 0.5
+# U1 Pro converts 2048x1536 YUYV to 1024x768 JPEG on CPU (~5 fps idle, with
+# up to ~0.9s frame gaps under concurrent libx264 encoding). Tolerate 2.0s of
+# encode jitter while still aborting promptly on genuine camera disconnects.
+MAX_GAP_S = 2.0
 DEFAULT_DURATION_S = 5
 MAX_DURATION_S = 300
 COMPLETION_GRACE_S = 45  # First-frame wait, encoder flush and ACP delivery.

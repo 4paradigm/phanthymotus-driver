@@ -262,7 +262,8 @@ class CaptureTests(unittest.TestCase):
         self.data = jpeg(65)
         self.assertEqual(self.finish(self.admit(), 'error')['code'], 'UNSUPPORTED_RESOLUTION')
         spawn.assert_not_called()
-        for next_frame in (lambda: (time.monotonic(), self.other), lambda: (time.monotonic() - 1, jpeg()),
+        for next_frame in (lambda: (time.monotonic(), self.other),
+                           lambda: (time.monotonic() - (vision.MAX_GAP_S + 0.5), jpeg()),
                            lambda: None, lambda: (time.monotonic(), b'bad')):
             data = jpeg()
             spawn.reset_mock()
