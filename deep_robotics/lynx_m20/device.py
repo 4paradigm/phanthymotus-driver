@@ -410,6 +410,34 @@ class M20Nodes:
             self._motion_condition.notify_all()
         return (previous, result) if return_result else previous
 
+    def teach_command(self, velocity, *, acquire=False):
+        """Lease NAV_CMD to teach for one short interval, never renew after stop."""
+        with self._motion_condition:
+            now = time.monotonic()
+            cmd = self._motion_command
+            owned = cmd and cmd["motion"]["action"] == "base_teach"
+            if velocity is None:
+                if owned:
+                    self._stop_stream_locked(cmd)
+                    self._motion_command = self._active_motion = None
+                    self._motion_condition.notify_all()
+                return
+            if self._motion_shutdown:
+                raise RuntimeError("driver_stopping")
+            if acquire:
+                if cmd:
+                    raise RuntimeError("motion_busy")
+                cmd = dict(transport="ros2", motion={"action": "base_teach"},
+                           interval=.15, started=now, duration=.15)
+            elif not owned or now >= cmd["deadline"]:
+                raise RuntimeError("motion_lease_lost")
+            self._publish_nav_cmd(velocity)
+            cmd.update(values=tuple(velocity), last_send=now,
+                       deadline=now+.15, next_send=now+.15)
+            self._motion_command = cmd
+            self._active_motion = cmd["motion"]
+            self._motion_condition.notify_all()
+
     def _motion_stream_loop(self):
         watchdog = float(self.config.get("velocity_command_timeout", 0.5))
         while True:
@@ -885,6 +913,11 @@ def build_plugins(config, namespace, ros2):
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        if nodes.is_pro:
+            from base_teach import BaseTeach
+            teach = BaseTeach(nodes, namespace)
+            teach.prepare()
+            plugins.append(teach)
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 
