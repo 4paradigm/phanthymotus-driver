@@ -306,13 +306,13 @@ class World:
             self.notify_gate.wait(2)
         self.notices.put((ident, status, result, kwargs, threading.current_thread()))
 
-    def terminal(self, reply, status, *, busy=False):
+    def terminal(self, reply, status, *, busy=False, retries=2):
         self.test.assertTrue(reply.get("accepted"), reply)
         ident, actual, result, options, thread = self.notices.get(timeout=2)
         self.test.assertEqual((ident, actual), (reply["action_id"], status), result)
         self.test.assertEqual(options["tool"], "waist")
         self.test.assertTrue(options["verify_ack"])
-        self.test.assertGreater(options["retries"], 0)
+        self.test.assertEqual(options["retries"], retries)
         self.test.assertIs(result["busy"], busy)
         self.test.assertNotEqual(thread, threading.current_thread())
         self.test.assertFalse(thread.daemon)
@@ -370,13 +370,14 @@ class WaistTest(unittest.TestCase):
         self.assertIs(rule["then"]["properties"]["confirm"]["const"], True)
         for key, limits in (("yaw_deg", (-145, 145, 0)), ("duration_s", (.5, 10, 1.5)), ("hold_s", (0, 10, 1))):
             self.assertEqual(tuple(schema["properties"][key][k] for k in ("minimum", "maximum", "default")), limits)
+        self.assertIs(schema["properties"]["keep"]["default"], False)
         self.assertEqual(w.turn()["error"], "腰部卡已停用")
         w.call("start")
         for confirm in ({}, {"confirm": 1}, {"confirm": False}, {"confirm": "true"}):
             self.assertIn("confirm=true", w.call("turn", yaw_deg=10, **confirm)["error"])
         for angle in (0, 145.01, -145.01, True, math.nan, "10"):
             self.assertIn("error", w.turn(angle))
-        for params in (dict(duration_s=.49), dict(duration_s=11), dict(hold_s=-1), dict(hold_s=11), dict(keep=1)):
+        for params in (dict(duration_s=.49), dict(duration_s=11), dict(hold_s=-1), dict(hold_s=11), dict(keep=1), dict(keep=None)):
             self.assertIn("error", w.turn(**params))
         self.assertFalse(w.call("center")["accepted"])
         w.call("stop")
@@ -795,7 +796,7 @@ class WaistTest(unittest.TestCase):
         w.fail = lambda y, weight: True
         with patch("builtins.print") as log:
             w.shutdown()
-            result = w.terminal(reply, "error")
+            result = w.terminal(reply, "error", retries=0)
         self.assertNotIn("可能仍由", str(log.call_args))
         self.assertNotIn("可能仍由", result["message"])
         self.assertEqual(w.frames[-1].weight, 0.)
@@ -865,7 +866,7 @@ class WaistTest(unittest.TestCase):
             w.fail = lambda y, weight: weight == 0
             with patch("builtins.print") as log:
                 w.shutdown()
-                result = w.terminal(reply, "error", busy=True)
+                result = w.terminal(reply, "error", busy=True, retries=0)
             self.assertIn("腰和双臂可能仍由 arm_sdk 控制", result["message"])
             self.assertIn("遥控器", str(log.call_args))
             self.assertTrue(all(a[2] == 0 for a in w.attempts[-5:]))
@@ -934,12 +935,14 @@ class WaistTest(unittest.TestCase):
             "servo": streams, "servo_eef": streams, "loco_servo": streams,
         }
         self.assertEqual({t["name"] for t in tools}, set(blocked))
+        self.assertEqual(set(waist.ALLOWED), set(blocked))
         for definition in tools:
             name = definition["name"]
             props = definition["inputSchema"]["properties"]
             enum = props.get("action", props.get("mode"))
             verbs = set(enum["enum"]) if enum else {name}
             self.assertTrue(blocked[name] <= verbs, name)
+            self.assertEqual(waist.ALLOWED[name] - {"start", "stop", "info", "pause"} - verbs, set(), name)
             # Cross-card stops end this hold. Exercise those at the end.
             for action in (verbs | {"start", "stop", "info", "new_action"}) - {"stop_move"}:
                 with self.subTest(name=name, action=action):
@@ -1506,6 +1509,161 @@ class WaistTest(unittest.TestCase):
         self.assertEqual(w.attempts, [])
         self.assertEqual(w.frames, [])
         self.assertIn(("closed", w.now), w.events)
+
+    def test_unconfirmed_zero_recovery_requires_verified_start(self):
+        # 普通空闲状态下 start 不检查反馈。
+        w = World(self)
+        w.fsm_id, w.mode, w.low_age = 1, 1, 1.0
+        self.assertEqual(w.call("start"), {"state": "ready"})
+
+        w = self.world()
+        w.fail = lambda yaw, weight: bool(w.frames) and weight == 0
+        with patch("builtins.print"):
+            failed = w.terminal(w.turn(), "error", busy=True)
+        locked_state = dict(w.card.state)
+        self.assertIn("再用 start 重新启用腰部卡", failed["message"])
+        w.fail = lambda yaw, weight: False
+
+        # stop 不清除锁定，turn 和 loco 仍被拒绝。
+        self.assertEqual(w.call("stop"), {"state": "idle"})
+        self.assertIs(w.card.enabled, False)
+        self.assertEqual(w.card.state, locked_state)
+        self.assertEqual(w.turn()["error"], locked_state["message"])
+        self.assertEqual(w.call("move", "loco")["error"], locked_state["message"])
+
+        # fsm_mode=1、FSM=1、反馈过期以及取反馈异常，start 均拒绝且保持锁定。
+        for label, patcher, reason in (
+            ("fsm_mode_1", lambda: patch.object(w, "mode", 1), "fsm_mode"),
+            ("fsm_1", lambda: patch.object(w, "fsm_id", 1), "500"),
+            ("low_stale", lambda: patch.object(w, "low_age", .101), "LowState"),
+            ("fsm_stale", lambda: patch.object(w, "fsm_age", .101), "FSM"),
+            ("snapshot_error", lambda: patch.object(w.low, "snapshot", side_effect=RuntimeError("sensor down")),
+             "sensor down"),
+        ):
+            with self.subTest(case=label), patcher():
+                w.card.enabled = True
+                res = w.call("start")
+                self.assertIn("error", res)
+                self.assertIn(reason, res["error"])
+                self.assertIn(waist.RECOVERY, res["error"])
+                self.assertIs(w.card.enabled, False)
+                self.assertEqual(w.card.state, locked_state)
+                self.assertEqual(w.turn()["error"], locked_state["message"])
+                self.assertEqual(w.call("move", "loco")["error"], locked_state["message"])
+
+        # 恢复 FSM 500 且 fsm_mode=0 后，start 解除锁定，turn 与 loco move 恢复正常。
+        self.assertEqual(w.call("start"), {"state": "ready"})
+        self.assertIs(w.card.enabled, True)
+        self.assertEqual(w.call("status"), {"state": "idle", "busy": False})
+        self.assertEqual(w.call("move", "loco")["ret"], 0)
+        w.frames.clear()
+        w.terminal(w.turn(15, duration_s=.5), "completed")
+        self.assert_release(w)
+
+        # 正在 held 时调用 start 不影响保持。
+        w = self.world()
+        w.held(20)
+        w.mode = 1
+        self.assertEqual(w.call("start"), {"state": "ready"})
+        w.mode = 0
+        status = w.call("status")
+        self.assertEqual((status["state"], status["busy"], status["held"]), ("held", True, True))
+        self.assertIsNotNone(w.card.job)
+        self.assertIn("保持中", w.call("move", "loco")["error"])
+        center = w.call("center")
+        w.resume()
+        w.terminal(center, "completed")
+        self.assert_release(w)
+
+    def test_held_explicit_keep_false_returns_and_handback(self):
+        # 保持 30° 时显式传 keep=False：到 40°、保持约 0.5 秒、回到起始角、权重归零、只报一次 completed。
+        w = self.world()
+        w.motors[12].q = -.05
+        w.held(30)
+        mark = len(w.frames)
+        reply = w.turn(10, keep=False, hold_s=.5)
+        w.resume(lambda f: w.card.state["state"] == "returning")
+        self.assertNotIn("held", w.call("status"))
+        self.assertTrue(w.notices.empty())
+        w.resume()
+        result = w.terminal(reply, "completed", busy=False)
+        self.assertEqual(result["target_yaw_deg"], 40.)
+        self.assertEqual(result["measured_yaw_deg"], 40.)
+        self.assertNotIn("held", result)
+        self.assertTrue(w.notices.empty())
+        at_target = [f for f in w.frames[mark:] if math.isclose(f.yaw, math.radians(40), abs_tol=1e-9)]
+        self.assertEqual(len(at_target), 51)
+        self.assertAlmostEqual(at_target[-1].t - at_target[0].t, .5, delta=.011)
+        self.assertAlmostEqual(w.frames[-1].yaw, -.05)
+        self.assert_release(w)
+        status = w.call("status")
+        self.assertIs(status["busy"], False)
+        self.assertNotIn("held", status)
+        self.assertEqual(w.call("move", "loco")["ret"], 0)
+        self.assertEqual(w.call("execute", "arm")["ret"], 0)
+
+        # 省略 keep 仍保持；keep=True 仍保持；keep=None 报错且继续保持；相对累计超限拒绝且继续保持。
+        w = self.world()
+        w.held(30)
+        self.assertIn("布尔值", w.turn(5, keep=None)["error"])
+        self.assertIn("累计", w.turn(120, keep=False)["error"])
+        self.assertEqual((w.call("status")["state"], w.call("status")["held"]), ("held", True))
+        for extra, expected in (({}, 40.), ({"keep": True}, 50.)):
+            reply = w.turn(10, duration_s=.5, **extra)
+            w.resume(lambda f: w.card.state["state"] == "held")
+            done = w.terminal(reply, "completed", busy=False)
+            self.assertEqual(done["target_yaw_deg"], expected)
+            self.assertTrue(done["held"])
+            status = w.call("status")
+            self.assertEqual((status["state"], status["busy"], status["held"]), ("held", True, True))
+        center = w.call("center")
+        w.resume()
+        w.terminal(center, "completed")
+        self.assert_release(w)
+
+        # 这条路径中途 stop_move 报 cancelled 并回正。
+        for phase in ("turning", "holding", "returning"):
+            with self.subTest(stop_phase=phase):
+                w = self.world()
+                w.motors[12].q = -.05
+                w.held(30)
+                reply = w.turn(10, keep=False, hold_s=.5, duration_s=1.0)
+                w.resume(lambda f: w.card.state["state"] == phase
+                         and (phase != "turning" or f.yaw > math.radians(33)))
+                w.call("stop_move")
+                w.resume()
+                result = w.terminal(reply, "cancelled", busy=False)
+                self.assertEqual(result["state"], "stopped")
+                self.assertAlmostEqual(w.frames[-1].yaw, -.05)
+                status = w.call("status")
+                self.assertIs(status["busy"], False)
+                self.assertNotIn("held", status)
+                self.assert_release(w)
+                self.assertTrue(w.notices.empty())
+
+    def test_acp_retries_zero_on_shutdown_and_two_normally(self):
+        # 平时完成与取消均重试 2 次。
+        w = self.world()
+        w.terminal(w.turn(10, duration_s=.5), "completed", retries=2)
+        self.assert_release(w)
+
+        w = self.world()
+        w.pause_at(lambda f: f.yaw > .05)
+        reply = w.turn(20, duration_s=.5)
+        w.wait()
+        w.call("stop_move")
+        w.resume()
+        w.terminal(reply, "cancelled", retries=2)
+        self.assert_release(w)
+
+        # 驱动关闭时（deadline 不为 None）不再重试，retries 为 0。
+        w = self.world()
+        w.pause_at(lambda f: f.yaw > .05)
+        reply = w.turn(20, duration_s=.5)
+        w.wait()
+        w.shutdown()
+        w.terminal(reply, "cancelled", retries=0)
+        self.assert_release(w)
 
 
 if __name__ == "__main__":

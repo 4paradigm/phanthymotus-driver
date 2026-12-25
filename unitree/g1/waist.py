@@ -49,7 +49,7 @@ FAULT_FADE_DEG_S = 15
 # 实测保持 145° 时 docker stop 整个驱动用 12.5 秒，因此部署需要 30 秒宽限期。
 SHUTDOWN_S = 12
 RECOVERY = ("腰和双臂可能仍由 arm_sdk 控制，请先扶稳或吊住机器人，再用遥控器切到阻尼，"
-            "确认安全后重新站起并恢复常规运控 500")
+            "确认安全后重新站起并恢复常规运控 500，再用 start 重新启用腰部卡")
 BUSY = "上一条指令仍在执行"
 
 BODY_RESOURCES = ("base", "waist", "arm_l", "arm_r")
@@ -62,7 +62,7 @@ EXEMPT_TOOLS = frozenset({"teleop_control", "g1_teaching"})
 ACTIONS = {
     "turn": (["yaw_deg", "hold_s", "duration_s", "keep", "confirm"],
              "转腰到目标角度，keep 为 false 时保持 hold_s 秒后回到起始角度并交还控制权，"
-             "keep 为 true 时到位后一直保持，保持中再发 turn 按相对角度转动"),
+             "keep 为 true 时到位后一直保持；保持中再发 turn 按相对角度转动，省略 keep 会继续保持，显式 false 则到位后回正交还"),
     "center": ([], "从保持姿态回到起始角度并交还控制权"),
     "stop_move": ([], "停止腰部转动并回正"),
     "status": ([], "查看腰部转动状态"),
@@ -112,10 +112,10 @@ def turn_parameters(args, held):
         if abs(total) > MAX_YAW_DEG:
             raise ValueError(f"保持中的 turn 按相对角度转动，累计为 {total:g}°，超出 ±{MAX_YAW_DEG}°，腰部保持当前姿态")
         values["yaw_deg"] = total
-    keep = args.get("keep", False)
+    keep = args.get("keep", held is not None)
     if type(keep) is not bool:
         raise ValueError("keep 应为布尔值 true 或 false")
-    values["keep"] = keep or held is not None
+    values["keep"] = keep
     return values
 
 
@@ -183,10 +183,10 @@ def measurement(sample, stopped=False):
             ("停止时" if stopped else "") + "关节状态过期或不完整，未能读到实测角度"}
 
 
-def report(ident, result):
+def report(ident, result, retries=2):
     status = {"completed": "completed", "stopped": "cancelled", "failed": "error"}[result["state"]]
     threading.Thread(target=acp_notify, args=(ident, status, result),
-                     kwargs=dict(tool="waist", verify_ack=True, retries=2), daemon=False).start()
+                     kwargs=dict(tool="waist", verify_ack=True, retries=retries), daemon=False).start()
 
 
 class WaistPlugin:
@@ -212,7 +212,8 @@ class WaistPlugin:
         props = {k: dict(type="number", minimum=lo, maximum=hi, default=default, description=label)
                  for k, (lo, hi, default, label) in NUMBERS.items()}
         props["keep"] = dict(type="boolean", default=False,
-                             description="到位后一直保持不回正，保持中再发 turn 按相对角度转动，用 center 回正")
+                             description="到位后一直保持不回正，保持中再发 turn 按相对角度转动"
+                                         "（省略 keep 会继续保持，显式 false 则到位后回正交还），用 center 回正")
         props["confirm"] = dict(type="boolean", description="确认现场条件后必须显式传 true，腰部和双臂会动")
         schema = action_schema(ACTIONS, props)
         schema["allOf"] = [{
@@ -224,7 +225,7 @@ class WaistPlugin:
         schema["x-completion"] = {"actions": ["turn", "center"], "timeout": 120}
         schema["x-hooks"] = {k: {"action": "stop_move"} for k in ("on_interrupt_motion", "on_interrupt_all")}
         return tool(self.PREFIX, "actuator", "G1 腰部转动，双臂保持原位。默认停用，需先 start。"
-                    "keep 为 true 时一直保持，期间可按相对角度继续转动，center 回正。", schema)
+                    "keep 为 true 时一直保持，期间可按相对角度继续转动（省略 keep 继续保持，显式 false 到位后回正交还），center 回正。", schema)
 
     def start(self):
         pass
@@ -319,6 +320,15 @@ class WaistPlugin:
             if action in ("status", "info", self.PREFIX):
                 return dict(self.state)
             if action == "start":
+                if self.job is None and self.state["busy"]:
+                    # 30 次真机交接录像：权重 > 0 后 0.1 s 内 fsm_mode 变 1，归零后 0.1 s 内变回 0，故 fsm_mode=0 说明 arm_sdk 已交还。
+                    try:
+                        body_fault(self.low_state.snapshot(), self.get_fsm(), starting=True)
+                    except Exception as exc:
+                        self.enabled = False
+                        reason = str(exc) or type(exc).__name__
+                        return {**self.state, "error": f"{reason}。{RECOVERY}"}
+                    self.state = {"state": "idle", "busy": False}
                 self.enabled = True
                 return {"state": "ready"}
             if action == "center":
@@ -591,7 +601,7 @@ class WaistController:
             self.hold(SETTLE_S if params["keep"] else params["hold_s"])
             self.fields.update(measurement(self.card.low_state.snapshot()))
             if not params["keep"]:
-                return
+                return params
             params = self.keep_held()
 
     def return_to(self, duration):
@@ -663,7 +673,7 @@ class WaistController:
         try:
             self.prepare()
             try:
-                self.move(params)
+                params = self.move(params)
             except Stopped:
                 self.fields.update(measurement(self.card.low_state.snapshot(), stopped=True))
             self.return_to(params["duration_s"])
@@ -707,6 +717,7 @@ class WaistController:
         with card.lock:
             if card.job is not self:
                 return
+            retries = 0 if self.deadline is not None else 2
             if self.owned:
                 error = f"{error}。{RECOVERY}" if error else RECOVERY
                 print(f"[waist] {error}", flush=True)
@@ -731,4 +742,4 @@ class WaistController:
             if self.center and card.queue_report(self.center, final):
                 ready.append((self.center, final))
         for ident, payload in ready:
-            report(ident, payload)
+            report(ident, payload, retries=retries)

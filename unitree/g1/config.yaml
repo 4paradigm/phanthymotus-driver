@@ -47,8 +47,10 @@ plugins:
       angle_jump_slack_deg: 10
   arm:
     enabled: true
-  # 转腰控制。同样走 rt/arm_sdk 直接写关节指令；默认 true 是因为加载后仍是停用状态，
-  # 每次驱动启动都要人先 start，每次 turn 还要 confirm=true。
+  # 转腰控制（与 servo 不同）：servo 收模型的连续关节流，start 之后每一帧都能动关节，
+  # 所以默认关闭；waist 每次 turn 是一个有界动作，每次都要 confirm=true，限速 0.6 rad/s，
+  # 自动交还（keep=true 除外），和同样默认开启、同样动双臂的 arm 手势卡同级；
+  # 加载后停用，要由人发 start（在画布开启智能控制时发出）。
   waist:
     enabled: true
   # 双臂 + 双夹爪的连续控制（motus.control/1，16 维）。给执行模型用。
