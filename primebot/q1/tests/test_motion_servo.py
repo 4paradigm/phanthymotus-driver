@@ -27,15 +27,17 @@ def load_motion_module():
 
     msg = stub_module("aimdk_msgs.msg", **{
         name: type(name, (), {}) for name in (
-            "CommonState", "McActionStatus", "McFormState", "McInputAction",
-            "McLocomotionVelocity")
+            "CommonState", "JointCommand", "JointStateArray", "McActionStatus", "McCustomJointCommand",
+            "McFormState", "McInputAction", "McLocomotionVelocity")
     })
     msg.McInputAction.INPUTACTION_ADD = 1
     msg.McInputAction.INPUTACTION_DELETE = 2
     srv = stub_module("aimdk_msgs.srv", **{
         name: type(name, (), {}) for name in ("GetMcAction", "SetMcAction", "SetMcInputSource")
     })
-    rclpy = stub_module("rclpy", create_node=lambda *_args, **_kwargs: None)
+    qos = stub_module("rclpy.qos", QoSProfile=Stub, ReliabilityPolicy=Stub,
+                       qos_profile_sensor_data=Stub())
+    rclpy = stub_module("rclpy", create_node=lambda *_args, **_kwargs: None, qos=qos)
     executors = stub_module("rclpy.executors", SingleThreadedExecutor=Stub)
     aimdk = stub_module("aimdk_msgs", msg=msg, srv=srv)
     spec = importlib.util.spec_from_file_location("_q1_motion_servo_test", Q1 / "motion.py")
@@ -43,6 +45,7 @@ def load_motion_module():
     replacements = {
         "rclpy": rclpy,
         "rclpy.executors": executors,
+        "rclpy.qos": qos,
         "aimdk_msgs": aimdk,
         "aimdk_msgs.msg": msg,
         "aimdk_msgs.srv": srv,
@@ -57,6 +60,8 @@ class MotionServoOwnershipTest(unittest.TestCase):
         controller = motion_module.MotionController.__new__(motion_module.MotionController)
         controller.lock = threading.Lock()
         controller.state = {"state": "idle", "busy": False}
+        controller.held = None
+        controller.pending = None
         controller.servo_enabled = True
         controller.servo_last_seq = 10
         controller.servo_external_motion = True
@@ -167,8 +172,9 @@ class MotionServoOwnershipTest(unittest.TestCase):
         completion = Mock()
         completion.__enter__ = Mock(return_value=completion)
         completion.__exit__ = Mock(return_value=False)
+        controller.pending = completion
         with patch.object(controller, "move", return_value={}):
-            controller.run("move", {}, completion)
+            controller.run("move", {})
 
         self.assertFalse(controller.servo_rearm_required)
         self.assertEqual(controller.state["state"], "completed")
@@ -184,8 +190,9 @@ class MotionServoOwnershipTest(unittest.TestCase):
         completion = Mock()
         completion.__enter__ = Mock(return_value=completion)
         completion.__exit__ = Mock(return_value=False)
+        controller.pending = completion
         with patch.object(controller, "move", side_effect=RuntimeError("cleanup failed")):
-            controller.run("move", {}, completion)
+            controller.run("move", {})
 
         self.assertTrue(controller.servo_rearm_required)
         self.assertEqual(controller.state["state"], "failed")
