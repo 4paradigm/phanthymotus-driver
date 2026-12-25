@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
+import math
 from pathlib import Path
+import random
 import sys
 import tempfile
 import threading
@@ -26,12 +27,47 @@ from rm75_teach_simulator import SimulatedRM75Robot  # noqa: E402
 from teaching import ServoPlayback, TeachPlugin  # noqa: E402
 from trajectory import (  # noqa: E402
     SAMPLE_MS,
-    TrajectoryRecorder,
     TrajectoryStore,
+    analyze_recording,
     check_joints,
-    plan_playback_schedule,
-    validate_trajectory_dynamics,
 )
+
+
+def _random_hand_drag(rng: random.Random) -> list[list[float]]:
+    """Back-and-forth strokes of varied length and pace on every joint."""
+    size = [rng.uniform(5.0, 35.0) for _ in range(7)]
+    period = [rng.uniform(0.8, 2.5) for _ in range(7)]
+    phase = [rng.uniform(0.0, math.tau) for _ in range(7)]
+    return [
+        [a * math.sin(math.tau * i * 0.05 / p + f) + rng.gauss(0.0, 0.01) for a, p, f in zip(size, period, phase)]
+        for i in range(50)
+    ]
+
+
+def _sample_profile(playback, profile, hz, frames, until_s=math.inf):
+    """Append frames the way the stream loop does and leave `playback` at the last one."""
+    tick = 0
+    playback.last_rate = 0.0
+    while tick / hz < min(profile.duration_s, until_s):
+        tick += 1
+        position_s, playback.last_rate = profile.at(tick / hz)
+        playback.position_ms = position_s * 1000.0
+        frames.append(playback.at(playback.position_ms))
+
+
+def _peak_frame_ratios(frames, hz, playback) -> tuple[float, float]:
+    """Peak frame-to-frame joint speed and acceleration relative to the limits."""
+    speed = max(
+        abs(b - a) * hz / limit
+        for prev, cur in zip(frames, frames[1:])
+        for a, b, limit in zip(prev, cur, playback.max_speed_deg_s)
+    )
+    accel = max(
+        abs(c - 2 * b + a) * hz * hz / limit
+        for first, mid, last in zip(frames, frames[1:], frames[2:])
+        for a, b, c, limit in zip(first, mid, last, playback.max_accel_deg_s2)
+    )
+    return speed, accel
 
 
 class RM75TeachManifestContractTests(unittest.TestCase):
@@ -43,7 +79,7 @@ class RM75TeachManifestContractTests(unittest.TestCase):
         self.assertIn("teach:\n  enabled: true", config)
         self.assertIn("data_dir: /opt/phanthy-motus/data/teach/realman", config)
         self.assertIn("stream_hz: 30", config)
-        self.assertIn("tracking_tolerance_deg: 10.0", config)
+        self.assertIn("tracking_tolerance_deg: 5.0", config)
         self.assertIn("max_approach_speed_percent: 30", config)
         self.assertIn("max_playback_speed_percent: 100", config)
         self.assertIn("max_playback_accel_percent: 100", config)
@@ -126,28 +162,47 @@ class RM75TeachManifestContractTests(unittest.TestCase):
 
 
 class RM75TrajectoryStoreTests(unittest.TestCase):
-    def test_fast_drag_preserved_and_playable_at_1x_and_1_5x_within_mechanical_limits(self):
-        from trajectory import analyze_recording
-        # Reproduces real RM75 hand-drag acceleration peak (767.65 deg/s^2 on J6 at 1x, 1727 deg/s^2 raw at 1.5x)
+    def test_fast_drag_is_kept_and_joint_jumps_are_rejected(self):
+        # J6 peak from a real RM75 hand drag: above the 600 deg/s^2 limit, slowed down on playback.
         rows = [[0.0] * 5 + [v, 0.0] for v in (0.0, 0.0, 1.919125, 3.83825, 3.83825)]
         self.assertAlmostEqual(analyze_recording(rows)["max_accel_deg_s2"], 767.65)
-        for speed in (0.5, 1.0):
-            with self.assertRaisesRegex(ValueError, "acceleration"):
-                validate_trajectory_dynamics(rows, speed_multiplier=speed, max_accel_percent=25)
-        validate_trajectory_dynamics(rows, speed_multiplier=0.25, max_accel_percent=25)
+        self.assertTrue(ServoPlayback("fast", rows, 1.0).rate_clamped)
+        self.assertFalse(ServoPlayback("slow", rows, 0.5).rate_clamped)
 
-        # TOPP schedule guarantees 1x and 1.5x are playable while capping scheduled accel <= 750 deg/s^2 (100% mechanical)
-        sched_1x = plan_playback_schedule(rows, speed_multiplier=1.0, max_speed_percent=100.0, max_accel_percent=100.0)
-        self.assertLessEqual(sched_1x["peak_scheduled_accel_deg_s2"], 750.0 + 1e-3)
-        sched_1_5x = plan_playback_schedule(rows, speed_multiplier=1.5, max_speed_percent=100.0, max_accel_percent=100.0)
-        self.assertTrue(sched_1_5x["rate_clamped"])
-        self.assertLessEqual(sched_1_5x["peak_scheduled_accel_deg_s2"], 750.0 + 1e-3)
+        # 44.23 deg in 50 ms cannot be a real J1 motion.
+        with self.assertRaisesRegex(ValueError, "joint1 velocity"):
+            analyze_recording([[0.0] * 7, [44.23] + [0.0] * 6])
 
-        # Corrupted teleport jump (15 deg in 50 ms = 300 deg/s > 180 deg/s J1 mechanical limit) still fails closed
-        with self.assertRaisesRegex(ValueError, "velocity"):
-            analyze_recording([[0.0] * 7, [15.0] + [0.0] * 6])
-        with self.assertRaisesRegex(ValueError, "velocity"):
-            plan_playback_schedule([[0.0] * 7, [15.0] + [0.0] * 6], speed_multiplier=1.0)
+    def test_streamed_frames_respect_joint_limits_through_pause_and_resume(self):
+        rng = random.Random(75)
+        for case in range(24):
+            points = _random_hand_drag(rng)
+            speed, hz = rng.choice((0.25, 0.5, 1.0, 1.5, 2.0)), rng.choice((10.0, 30.0, 50.0))
+            playback = ServoPlayback("take", points, speed)
+            frames = [playback.at(0.0)]
+            pause_at = rng.uniform(0.0, playback.profile.duration_s)
+            _sample_profile(playback, playback.profile, hz, frames, until_s=pause_at)
+            _sample_profile(playback, playback.plan_pause(playback.last_rate), hz, frames)
+            frames.append(frames[-1])
+            _sample_profile(playback, playback.plan_from_here(), hz, frames)
+            frames.append(frames[-1])
+
+            with self.subTest(case=case, speed=speed, hz=hz):
+                for got, want in zip(frames[-1], points[-1]):
+                    self.assertAlmostEqual(want, got, places=6)
+                speed_ratio, accel_ratio = _peak_frame_ratios(frames, hz, playback)
+                self.assertLessEqual(speed_ratio, 1.0 + 1e-6)
+                self.assertLessEqual(accel_ratio, 1.0 + 1e-6)
+
+    def test_playback_path_stays_close_to_the_recording(self):
+        points = _random_hand_drag(random.Random(6))
+        path = ServoPlayback("take", points, 1.0).path
+        self.assertEqual(points[0], path.position(0.0))
+        self.assertEqual(points[-1], path.position(path.duration_s))
+        for i in range(1, len(points) - 1):
+            for j, value in enumerate(path.position(i * SAMPLE_MS / 1000.0)):
+                bend = abs(points[i + 1][j] - 2 * points[i][j] + points[i - 1][j])
+                self.assertLessEqual(abs(value - points[i][j]), bend / 8.0 + 1e-9)
 
     def test_store_lifecycle_uniqueness_recovery_and_checksum(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -189,35 +244,6 @@ class RM75TrajectoryStoreTests(unittest.TestCase):
         end = pb.at(pb.duration_ms)
         self.assertTrue(all(abs(v - 20.0) < 1e-6 for v in end))
 
-    def test_dynamics_rejects_overspeed_and_sudden_reversal_spikes(self):
-        # Reproduce test1 jump: 44.23 deg in 50 ms = 884.6 deg/s on J1 (limit 180 deg/s)
-        jump_points = [
-            {"time_ms": 0, "joints_deg": [0.0] * 7},
-            {"time_ms": 50, "joints_deg": [44.23, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
-            {"time_ms": 100, "joints_deg": [45.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
-        ]
-        with self.assertRaisesRegex(ValueError, "joint1 velocity 884.60 deg/s"):
-            validate_trajectory_dynamics(jump_points)
-
-        # Sub-velocity-limit sudden reversal: +5 deg then -5 deg in 50 ms (100 deg/s < 180, but 4000 deg/s^2 > 600)
-        reversal_points = [
-            {"time_ms": 0, "joints_deg": [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
-            {"time_ms": 50, "joints_deg": [15.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
-            {"time_ms": 100, "joints_deg": [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
-        ]
-        with self.assertRaisesRegex(ValueError, "sudden direction reversal / acceleration spike"):
-            validate_trajectory_dynamics(reversal_points)
-
-        # Smooth 50 deg/s constant motion (+2.5 deg per 50 ms): valid at 1x under 40% cap (72 deg/s), rejected at 2x (100 deg/s)
-        smooth_50 = [
-            {"time_ms": i * 50, "joints_deg": [i * 2.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
-            for i in range(6)
-        ]
-        summary = validate_trajectory_dynamics(smooth_50, speed_multiplier=1.0, max_speed_percent=40.0, max_accel_percent=50.0)
-        self.assertAlmostEqual(50.0, summary["max_speed_deg_s"], places=2)
-        with self.assertRaisesRegex(ValueError, "max safe multiplier <= 1.44x"):
-            validate_trajectory_dynamics(smooth_50, speed_multiplier=2.0, max_speed_percent=40.0, max_accel_percent=50.0)
-
     def test_panel_html_error_handling_and_bounded_manual_drag(self):
         html = (ROOT / "tests" / "rm75_panel.html").read_text(encoding="utf-8")
         self.assertIn("last.status==='error'", html)
@@ -234,7 +260,7 @@ class RM75TrajectoryStoreTests(unittest.TestCase):
             with mock.patch("time.monotonic", return_value=base + idx * 0.05):
                 _, joints = sim.rm_get_joint_degree()
             samples.append({"time_ms": idx * 50, "joints_deg": joints})
-        dynamics = validate_trajectory_dynamics(samples, speed_multiplier=1.0, max_speed_percent=20.0, max_accel_percent=25.0)
+        dynamics = analyze_recording(samples, max_speed_percent=20.0)
         self.assertLessEqual(dynamics["max_speed_deg_s"], 36.0)
 
 
@@ -383,6 +409,32 @@ class RM75TeachPluginIntegrationTests(unittest.TestCase):
         for a, b in zip(self.sim.joints, end_pose):
             self.assertAlmostEqual(a, b, delta=0.8)
         self.assertFalse(self.teach.dispatch("info", {})["arm_reserved"])
+
+    def test_stop_after_recording_reached_its_limit_returns_the_saved_take(self):
+        with self.assertRaisesRegex(RuntimeError, "no recording has been started"):
+            self.teach.dispatch("stop_trajectory", {"confirm_motion": True})
+        self.teach.max_recording_s = 0.2
+        started = self.teach.dispatch("start_trajectory", {"name": "auto_end", "confirm_motion": True})
+        self.assertEqual("completed", self._wait_action(started["action_id"])[0])
+        self.assertTrue(self.teach.recorder.finished.wait(3.0))
+
+        stopped = self.teach.dispatch("stop_trajectory", {"confirm_motion": True})
+        status, result = self._wait_action(stopped["action_id"])
+        self.assertEqual("completed", status, result)
+        self.assertEqual("recorded", result["state"])
+        self.assertEqual("limit_reached", result["end_reason"])
+        self.assertFalse(self.teach.dispatch("info", {})["arm_reserved"])
+
+    def test_playback_uses_the_tightest_known_joint_limits(self):
+        with mock.patch.object(self.teach, "_query_optional_joint_floats", return_value=None):
+            _, accel, _ = self.teach._effective_kinematic_limits()
+        self.assertEqual([600.0] * 7, accel)
+        reported = {"rm_get_joint_drive_max_acc": [900.0] * 7, "rm_get_joint_max_acc": [300.0] * 7}
+        with mock.patch.object(
+            self.teach, "_query_optional_joint_floats", side_effect=lambda method, **_: reported.get(method)
+        ):
+            _, accel, _ = self.teach._effective_kinematic_limits()
+        self.assertEqual([300.0] * 7, accel)
 
     def test_mid_stream_pause_and_resume_and_drift_guard(self):
         self._record_sample_take("long_take", duration_s=0.45)
@@ -861,8 +913,7 @@ class RM75TeachPluginIntegrationTests(unittest.TestCase):
         q5 = 0.0
         v5 = 0.0
         for idx in range(16):
-            t = idx * 0.05
-            # Smooth brisk S-flick on J5 peaking above 750 deg/s^2 raw 1x accel
+            # Smooth brisk S-flick on J5 peaking above 750 deg/s^2 at 1x
             target_v = 75.0 * (1.0 if 3 <= idx <= 9 else 0.0)
             dv = max(-3.9, min(3.9, (target_v - v5)))
             v5 += dv

@@ -168,16 +168,22 @@ relying on Gen-4-only controller trajectory file APIs:
   and intersects them with `JOINT_LIMITS_DEG`. Any read error or conflicting
   limit aborts immediately without falling back to default limits.
 - **Velocity, acceleration, and discontinuity guards**: recordings are checked
-  for feedback gaps, raw sample jumps and per-joint velocity. Peak acceleration
-  is stored as metadata. Before any approach, playback queries the controller's
-  joint velocity and drive acceleration limits (`rm_get_joint_drive_max_speed` /
-  `rm_get_joint_drive_max_acc`), sets protection ceilings to `100%` of the
-  mechanical limits (`teach.max_playback_speed_percent: 100`,
-  `teach.max_playback_accel_percent: 100`), and computes a path-preserving
-  time-optimal rate schedule (`plan_playback_schedule`) so any valid drag-taught
-  trajectory plays smoothly at `1x`, `1.5x`, and `2x` without distorting the
-  taught path or exceeding mechanical limits (`rm_movej_canfd(..., follow=False)`
-  at `30 Hz`, tracking deviation cap `10.0°`).
+  for feedback gaps (`teach.max_gap_ms`, default `150`), raw sample jumps and
+  per-joint velocity. Peak acceleration is stored as metadata. Before any
+  approach, playback takes the tightest of the rated, drive and controller joint
+  limits, scaled by `teach.max_playback_speed_percent` and
+  `teach.max_playback_accel_percent` (default `100`). It then plans one
+  rest-to-rest rate profile over a smooth path through the recording and streams
+  frames sampled from that profile (`rm_movej_canfd(..., follow=False)` at
+  `30 Hz`). Commanded joint speed and acceleration therefore stay within those
+  limits at every speed tier, including start, stop, pause and resume; fast parts
+  run slower than requested (`rate_clamped`, `min_scheduled_rate`). Smoothing
+  rounds a corner by at most 1/8 of its second difference (about `0.2°` at
+  `600°/s²`); the start and end poses are exact. These are command limits: the
+  acceleration of the physical arm is not measured. Playback stops if the arm
+  deviates more than `teach.tracking_tolerance_deg` (default `5°`).
+- **Recording that ends by itself**: at `teach.max_recording_s` the take is saved
+  and reported; a later `stop_trajectory` returns that result.
 - **Two-stage start-pose protection**: if any joint deviates from the recorded
   start pose by more than `teach.max_auto_approach_deg` (default `10°`),
   one-shot automatic playback is rejected. Operators must clear the workspace

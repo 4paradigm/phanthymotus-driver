@@ -18,7 +18,8 @@ JOINT_LIMITS_DEG = [(-178.0, 178.0), (-130.0, 130.0), (-178.0, 178.0),
                     (-135.0, 135.0), (-178.0, 178.0), (-128.0, 128.0),
                     (-360.0, 360.0)]
 JOINT_MAX_SPEED_DEG_S = [180.0, 180.0, 225.0, 225.0, 225.0, 225.0, 225.0]
-JOINT_MAX_ACCEL_DEG_S2 = [600.0, 600.0, 750.0, 750.0, 750.0, 750.0, 750.0]
+# Read back from an RM75-6FB (controller V1.7.5): 600 deg/s^2 on every joint.
+JOINT_MAX_ACCEL_DEG_S2 = [600.0] * 7
 
 TRANSPORT_ERROR_CODES = (-1, -2)
 AMBIGUOUS_ERROR_CODES = (-1, -2, -3, -5)

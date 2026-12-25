@@ -45,21 +45,21 @@ except ModuleNotFoundError as exc:
 JOINT_LIMITS_DEG = _hardware.JOINT_LIMITS_DEG
 JOINT_MAX_SPEED_DEG_S = _hardware.JOINT_MAX_SPEED_DEG_S
 JOINT_MAX_ACCEL_DEG_S2 = _hardware.JOINT_MAX_ACCEL_DEG_S2
-JOINT_NAMES = _hardware.JOINT_NAMES
 RealManSDKError = _hardware.RealManSDKError
 
 REST_SPEED_DEG_S = _trajectory.REST_SPEED_DEG_S
 SAMPLE_MS = _trajectory.SAMPLE_MS
 TrajectoryRecorder = _trajectory.TrajectoryRecorder
 TrajectoryStore = _trajectory.TrajectoryStore
+PlaybackPath = _trajectory.PlaybackPath
+analyze_recording = _trajectory.analyze_recording
 check_joints = _trajectory.check_joints
-plan_playback_schedule = _trajectory.plan_playback_schedule
-validate_trajectory_dynamics = _trajectory.validate_trajectory_dynamics
+plan_pause = _trajectory.plan_pause
+plan_playback = _trajectory.plan_playback
 
 DEFAULT_DATA_DIR = "/opt/phanthy-motus/data/teach/realman"
 # Align default low-follow CANFD passthrough rate with RM75 servo.py (30 Hz)
-# and enforce 100% of the RM75 mechanical speed/acceleration limits with automatic
-# path-preserving time scaling so 1x and 1.5x playback never choke on drag peaks.
+# and slow down locally wherever the requested speed would exceed the joint limits.
 DEFAULT_STREAM_HZ = 30.0
 MIN_LOW_FOLLOW_HZ = 10.0
 MAX_LOW_FOLLOW_HZ = 50.0
@@ -67,10 +67,10 @@ DEFAULT_MAX_PLAYBACK_SPEED_PERCENT = 100.0
 DEFAULT_MAX_PLAYBACK_ACCEL_PERCENT = 100.0
 DEFAULT_MAX_APPROACH_SPEED_PERCENT = 30
 DEFAULT_MAX_AUTO_APPROACH_DEG = 10.0
-MAX_HARDWARE_ACCEL_CAP_DEG_S2 = 1800.0
+DEFAULT_MAX_GAP_MS = 150.0
 SERVO_RAMP_S = 0.5
 SERVO_STALL_S = 0.25
-SERVO_TRACKING_DEG = 10.0
+SERVO_TRACKING_DEG = 5.0
 SERVO_TRACKING_WINDOW_S = 0.8
 SERVO_SETTLE_S = 10.0
 
@@ -91,35 +91,48 @@ class AcceptedTeachAction(str):
 
 
 class ServoPlayback:
-    """Cursor along one recorded 7-DOF trajectory (in ms of original recording)."""
+    """Position along one recorded 7-DOF trajectory (in ms of the original recording)."""
 
     def __init__(self, trajectory_name: str, points: list[list[float]], speed: float, plan: dict | None = None):
         self.name = trajectory_name
         self.points = points
         self.speed = float(speed)
         self.plan = plan or {}
-        self.segment_rates: list[float] | None = self.plan.get("segment_rates")
-        self.max_speed_deg_s: list[float] = list(
-            self.plan.get("max_speed_deg_s") or JOINT_MAX_SPEED_DEG_S
-        )
+        self.path = PlaybackPath(points)
+        self.max_speed_deg_s = list(self.plan.get("max_speed_deg_s") or JOINT_MAX_SPEED_DEG_S)
+        self.max_accel_deg_s2 = list(self.plan.get("max_accel_deg_s2") or JOINT_MAX_ACCEL_DEG_S2)
         self.duration_ms = float((len(points) - 1) * SAMPLE_MS)
         self.position_ms = 0.0
         self.tracking_samples = 0
         self.tracking_error_sum_deg = 0.0
         self.max_tracking_error_deg = 0.0
+        # Planned here so an unplayable trajectory is rejected before the arm moves.
+        self.profile = self.plan_from_here()
+        self.rate_clamped = self.profile.limited
+        self.min_scheduled_rate = round(self.profile.min_rate, 4)
+
+    def plan_from_here(self):
+        return plan_playback(
+            self.path,
+            speed=self.speed,
+            max_speed_deg_s=self.max_speed_deg_s,
+            max_accel_deg_s2=self.max_accel_deg_s2,
+            start_s=self.position_ms / 1000.0,
+            ramp_s=SERVO_RAMP_S,
+        )
+
+    def plan_pause(self, rate: float):
+        return plan_pause(
+            self.path,
+            start_s=self.position_ms / 1000.0,
+            rate=rate,
+            speed=self.speed,
+            max_accel_deg_s2=self.max_accel_deg_s2,
+            ramp_s=SERVO_RAMP_S,
+        )
 
     def at(self, position_ms: float) -> list[float]:
-        clamped = min(max(0.0, float(position_ms)), self.duration_ms)
-        index = min(int(clamped // SAMPLE_MS), len(self.points) - 2)
-        alpha = min(1.0, max(0.0, (clamped - index * SAMPLE_MS) / SAMPLE_MS))
-        return [a + alpha * (b - a) for a, b in zip(self.points[index], self.points[index + 1])]
-
-    def rate_at(self, position_ms: float) -> float:
-        if not self.segment_rates:
-            return self.speed
-        clamped = min(max(0.0, float(position_ms)), self.duration_ms)
-        index = min(int(clamped // SAMPLE_MS), len(self.segment_rates) - 1)
-        return float(self.segment_rates[index])
+        return self.path.position(position_ms / 1000.0)
 
     def record_tracking_error(self, err_deg: float) -> None:
         numeric = max(0.0, float(err_deg))
@@ -216,7 +229,6 @@ class TeachPlugin:
 
         safety = config.get("safety", {}) or {}
         self.max_speed_percent = min(max(1, int(safety.get("max_speed_percent", 10))), 100)
-        self.default_speed_percent = min(max(1, int(safety.get("default_speed_percent", 5))), self.max_speed_percent)
         self.tolerance = _positive_float(safety.get("target_tolerance_deg", 0.5), "safety.target_tolerance_deg")
         self.poll_interval = _positive_float(safety.get("poll_interval_seconds", 0.05), "safety.poll_interval_seconds")
         self.start_grace_s = _positive_float(safety.get("start_grace_seconds", 2.0), "safety.start_grace_seconds")
@@ -237,7 +249,7 @@ class TeachPlugin:
             settings.get("drag_exit_timeout_s", 10.0), "teach.drag_exit_timeout_s", maximum=120.0
         )
         self.max_gap_ms = _positive_float(
-            settings.get("max_gap_ms", 500.0), "teach.max_gap_ms", maximum=5000.0
+            settings.get("max_gap_ms", DEFAULT_MAX_GAP_MS), "teach.max_gap_ms", maximum=500.0
         )
         self.stream_hz = _positive_float(
             settings.get("stream_hz", DEFAULT_STREAM_HZ), "teach.stream_hz", maximum=MAX_LOW_FOLLOW_HZ
@@ -311,7 +323,7 @@ class TeachPlugin:
                 ),
                 "stop_trajectory": (
                     ["confirm_motion"],
-                    "结束拖动录制：发送 rm_stop_drag_teach 退出拖动，确认机械臂停稳后校验保存轨迹并释放占用",
+                    "结束拖动录制：发送 rm_stop_drag_teach 退出拖动，确认机械臂停稳后校验保存轨迹并释放占用；若录制已自动结束（如达到时长上限），返回其结果",
                 ),
                 "list_trajectories": ([], "列出本地已保存轨迹的名称、录制时间、时长、采样点数和状态"),
                 "delete_trajectory": (["name", "confirm_motion"], "按名称删除本地轨迹（录制或回放进行中不可删除）"),
@@ -438,7 +450,10 @@ class TeachPlugin:
                     or self._drag_state != "none"
                 ):
                     raise RuntimeError("stop active teaching/recording/paused session before deleting a trajectory")
-                return self.store.delete(args.get("name"))
+                deleted = self.store.delete(args.get("name"))
+                if self.recorder is not None and self.recorder.record["name"] == deleted["name"]:
+                    self.recorder = None
+                return deleted
         if action in self.ACTIONS:
             return self._start_action(action, args)
         return None
@@ -643,21 +658,11 @@ class TeachPlugin:
         eff_speed: list[float] = []
         eff_accel: list[float] = []
         for idx in range(len(JOINT_LIMITS_DEG)):
-            spec_v = JOINT_MAX_SPEED_DEG_S[idx]
-            candidates_v = [v[idx] for v in (drive_speed, ctrl_speed) if v is not None]
-            # Respect any tighter actuator/controller speed limit while never exceeding RM75 rated speed.
-            chosen_v = min([spec_v, *candidates_v]) if candidates_v else spec_v
-            eff_speed.append(max(10.0, chosen_v))
-
-            spec_a = JOINT_MAX_ACCEL_DEG_S2[idx]
-            if drive_accel is not None:
-                # Use the actuator drive's actual mechanical ceiling (bounded to protect the 6FB wrist sensor).
-                chosen_a = min(MAX_HARDWARE_ACCEL_CAP_DEG_S2, max(100.0, drive_accel[idx]))
-            elif ctrl_accel is not None:
-                chosen_a = min(MAX_HARDWARE_ACCEL_CAP_DEG_S2, max(spec_a, ctrl_accel[idx]))
-            else:
-                chosen_a = spec_a
-            eff_accel.append(chosen_a)
+            # Use the tightest of the rated, drive and controller limits.
+            speeds = [v[idx] for v in (drive_speed, ctrl_speed) if v is not None]
+            accels = [a[idx] for a in (drive_accel, ctrl_accel) if a is not None]
+            eff_speed.append(min([JOINT_MAX_SPEED_DEG_S[idx], *speeds]))
+            eff_accel.append(min([JOINT_MAX_ACCEL_DEG_S2[idx], *accels]))
 
         meta = {
             "effective_max_speed_deg_s": [round(v, 2) for v in eff_speed],
@@ -755,8 +760,9 @@ class TeachPlugin:
                 raise RuntimeError(
                     "previous arm stop is not yet confirmed; recover connection and call stop_motion first"
                 )
-            if action == "stop_trajectory" and not recording and not drag_pending:
-                raise RuntimeError("no recording is currently active")
+            # A recording that already ended by itself (e.g. at max_recording_s) returns its result.
+            if action == "stop_trajectory" and self.recorder is None and not drag_pending:
+                raise RuntimeError("no recording has been started")
             if action in ("pause", "resume") and self._resume_context is None and self._active is None:
                 raise RuntimeError("no teaching playback is active or paused")
             if self._resume_context is not None and self._active is None and action not in ("resume", "stop_motion"):
@@ -1004,7 +1010,7 @@ class TeachPlugin:
                 if err:
                     raise RuntimeError(f"could not confirm exit from drag: {err}")
                 return {"state": "idle", "reason": "drag_recovered"}
-            raise RuntimeError("no recording is currently active")
+            raise RuntimeError("no recording has been started")
 
         if not recorder.finished.is_set():
             self._claim_report(recorder)
@@ -1100,23 +1106,22 @@ class TeachPlugin:
         self.client.command("rm_set_arm_slow_stop")
         raise TimeoutError(f"movej deadline ({max_duration:.1f} s) exceeded")
 
-    def _stream_canfd(self, active: dict, playback: ServoPlayback, *, ramp_in: bool = True) -> str:
-        """Stream `rm_movej_canfd` along `playback` with velocity ramping and per-frame step guards."""
+    def _stream_canfd(self, active: dict, playback: ServoPlayback) -> str:
+        """Stream `rm_movej_canfd` along the planned profile with per-frame step guards."""
         active["moving"] = False
         active["stage"] = "playing"
         cancel, pause = active["cancel"], active["pause"]
         if pause.is_set():
             return "paused"
 
-        rate = 0.0 if ramp_in else playback.rate_at(playback.position_ms)
-        ramp_done = not ramp_in
-        rate_step = playback.speed * self.servo_period_s / SERVO_RAMP_S
-        decel_window_ms = min(SERVO_RAMP_S * 0.5 * playback.speed * 1000.0, playback.duration_ms * 0.35)
-        min_landing_rate = min(playback.speed, max(0.05, playback.speed * 0.15))
+        profile = playback.profile
+        elapsed_s = 0.0
+        rate = 0.0
+        pausing = False
 
         last_commanded = list(playback.at(playback.position_ms))
         max_frame_steps = [
-            max_spd * (self.max_playback_speed_percent / 100.0) * self.servo_period_s * 1.35
+            max_spd * self.servo_period_s * 1.05
             for max_spd in playback.max_speed_deg_s
         ]
 
@@ -1131,32 +1136,16 @@ class TeachPlugin:
                     self.client.command("rm_set_arm_slow_stop")
                 raise RuntimeError("teaching interrupted")
 
-            scheduled_rate = playback.rate_at(playback.position_ms)
-            if pause.is_set():
-                rate = min(scheduled_rate, max(0.0, rate - rate_step))
-            else:
-                if decel_window_ms > 1e-3 and (playback.duration_ms - playback.position_ms) < decel_window_ms:
-                    rem_ratio = max(0.0, (playback.duration_ms - playback.position_ms) / decel_window_ms)
-                    wanted = min(scheduled_rate, max(min_landing_rate, playback.speed * rem_ratio))
-                else:
-                    wanted = scheduled_rate
-                if not ramp_done:
-                    if rate + rate_step >= wanted - 1e-9:
-                        rate = wanted
-                        ramp_done = True
-                    else:
-                        rate = min(wanted, rate + rate_step)
-                else:
-                    # `scheduled_rate` is already forward/backward acceleration-bounded by TOPP;
-                    # follow corner slowdowns immediately so mechanical accel limits are never overshot.
-                    rate = wanted
+            if pause.is_set() and not pausing:
+                pausing = True
+                profile = playback.plan_pause(rate)
+                elapsed_s = 0.0
+            if elapsed_s >= profile.duration_s:
+                return "paused" if pausing and playback.position_ms < playback.duration_ms - 1e-6 else "finished"
 
-            if pause.is_set() and rate <= 1e-9:
-                return "paused"
-            if playback.position_ms >= playback.duration_ms:
-                return "finished"
-
-            next_pos = min(playback.duration_ms, playback.position_ms + rate * self.servo_period_s * 1000.0)
+            elapsed_s += self.servo_period_s
+            next_s, rate = profile.at(elapsed_s)
+            next_pos = min(playback.duration_ms, next_s * 1000.0)
             target = playback.at(next_pos)
             for j, (prev_q, next_q, max_step) in enumerate(zip(last_commanded, target, max_frame_steps), 1):
                 step_deg = abs(next_q - prev_q)
@@ -1253,8 +1242,8 @@ class TeachPlugin:
             f"playback ended {last_err:.2f} deg from final target (tolerance {self.tolerance:g} deg)"
         )
 
-    def _execute_playback_flow(self, active: dict, playback: ServoPlayback, *, ramp_in: bool = True, moved_to_start: bool):
-        outcome = self._stream_canfd(active, playback, ramp_in=ramp_in)
+    def _execute_playback_flow(self, active: dict, playback: ServoPlayback, *, moved_to_start: bool):
+        outcome = self._stream_canfd(active, playback)
         if outcome == "paused":
             self._confirm_rest(active["cancel"], self.drag_exit_timeout_s)
             with self._lock:
@@ -1285,8 +1274,8 @@ class TeachPlugin:
             "final_max_error_deg": final_err,
             "max_tracking_error_deg": round(playback.max_tracking_error_deg, 4),
             "mean_tracking_error_deg": round(playback.mean_tracking_error_deg(), 4),
-            "rate_clamped": bool(playback.plan.get("rate_clamped", False)),
-            "min_scheduled_rate": playback.plan.get("min_scheduled_rate", playback.speed),
+            "rate_clamped": playback.rate_clamped,
+            "min_scheduled_rate": playback.min_scheduled_rate,
         }
 
         if playback.plan.get("return_to_start"):
@@ -1324,22 +1313,22 @@ class TeachPlugin:
     def _begin_play(self, active: dict, args: dict):
         self._preflight(require_enabled=True)
         limits = self._effective_limits()
-        hw_max_speed, hw_max_accel, kinematic_meta = self._effective_kinematic_limits()
+        hw_max_speed, hw_max_accel, _ = self._effective_kinematic_limits()
         actual = self._read_joints(limits=limits)
 
         record, data = self.store.playback(args["name"], self._endpoint())
         points = [check_joints(p["joints_deg"], limits=limits) for p in data["points"]]
         speed_mult = SPEED_TIERS[args["speed"]]
-        schedule = plan_playback_schedule(
-            points,
-            speed_multiplier=speed_mult,
-            max_speed_percent=self.max_playback_speed_percent,
-            max_accel_percent=self.max_playback_accel_percent,
-            max_speed_deg_s=hw_max_speed,
-            max_accel_deg_s2=hw_max_accel,
-            sample_ms=SAMPLE_MS,
-            limits=limits,
-        )
+        # A joint jump beyond the rated speed is corrupt data; reject it instead of slowing down.
+        analyze_recording(points, limits=limits)
+        plan = {
+            "max_speed_deg_s": [v * self.max_playback_speed_percent / 100.0 for v in hw_max_speed],
+            "max_accel_deg_s2": [a * self.max_playback_accel_percent / 100.0 for a in hw_max_accel],
+            "approach_speed_pct": self._approach_speed_percent(args["approach_speed"]),
+            "pause_at_start": args["pause_at_start"],
+            "return_to_start": args["return_to_start"],
+        }
+        playback = ServoPlayback(record["name"], points, speed_mult, plan)
 
         start_pose = points[0]
         allow_large = bool(args.get("allow_large_approach", False))
@@ -1369,22 +1358,7 @@ class TeachPlugin:
                     f"with pause_at_start=true, or set return_to_start=false"
                 )
 
-        approach_pct = self._approach_speed_percent(args["approach_speed"])
-        plan = {
-            "points": points,
-            "speed": speed_mult,
-            "segment_rates": schedule["segment_rates"],
-            "max_speed_deg_s": hw_max_speed,
-            "max_accel_deg_s2": hw_max_accel,
-            "rate_clamped": schedule["rate_clamped"],
-            "min_scheduled_rate": schedule["min_scheduled_rate"],
-            "kinematic_limits": kinematic_meta,
-            "approach_speed_pct": approach_pct,
-            "pause_at_start": args["pause_at_start"],
-            "return_to_start": args["return_to_start"],
-            "allow_large_approach": allow_large,
-        }
-
+        approach_pct = plan["approach_speed_pct"]
         move_res = self._move_joints(active, start_pose, approach_pct, "moving_to_start")
         if move_res["outcome"] == "paused":
             with self._lock:
@@ -1393,7 +1367,7 @@ class TeachPlugin:
                     "name": record["name"],
                     "target": start_pose,
                     "speed_pct": approach_pct,
-                    "plan": plan,
+                    "playback": playback,
                 }
             active["hold"] = True
             return "cancelled", {
@@ -1403,7 +1377,6 @@ class TeachPlugin:
             }
 
         moved = bool(move_res["moved"])
-        playback = ServoPlayback(record["name"], points, speed_mult, plan)
         if plan["pause_at_start"]:
             with self._lock:
                 if active["cancel"].is_set():
@@ -1422,7 +1395,7 @@ class TeachPlugin:
                 "moved_to_start": moved,
             }
 
-        return self._execute_playback_flow(active, playback, ramp_in=True, moved_to_start=moved)
+        return self._execute_playback_flow(active, playback, moved_to_start=moved)
 
     def _begin_resume(self, active: dict):
         with self._lock:
@@ -1443,25 +1416,24 @@ class TeachPlugin:
                 raise RuntimeError(
                     f"arm drifted {drift:.2f} deg away from paused position; call stop_motion then play again"
                 )
+            playback.profile = playback.plan_from_here()
             with self._lock:
                 self._resume_context = None
             return self._execute_playback_flow(
                 active,
                 playback,
-                ramp_in=True,
                 moved_to_start=bool(pending.get("moved_to_start", False)),
             )
 
         if kind == "approach_start":
-            plan = pending["plan"]
+            playback = pending["playback"]
             move_res = self._move_joints(active, pending["target"], pending["speed_pct"], "moving_to_start")
             if move_res["outcome"] == "paused":
                 active["hold"] = True
                 return "cancelled", {"reason": "paused", "stage": "moving_to_start", "name": name}
             with self._lock:
                 self._resume_context = None
-            playback = ServoPlayback(name, plan["points"], plan["speed"], plan)
-            if plan["pause_at_start"]:
+            if playback.plan["pause_at_start"]:
                 with self._lock:
                     self._resume_context = {
                         "kind": "stream",
@@ -1472,7 +1444,7 @@ class TeachPlugin:
                     }
                 active["hold"] = True
                 return "cancelled", {"reason": "paused_at_start", "name": name, "moved_to_start": True}
-            return self._execute_playback_flow(active, playback, ramp_in=True, moved_to_start=True)
+            return self._execute_playback_flow(active, playback, moved_to_start=True)
 
         if kind == "return_to_start":
             move_res = self._move_joints(active, pending["target"], pending["speed_pct"], "returning_to_start")
@@ -1528,7 +1500,7 @@ class TeachPlugin:
                     "name": ctx["name"],
                     **(
                         {"position_s": round(ctx["playback"].position_ms / 1000.0, 3)}
-                        if "playback" in ctx
+                        if ctx["kind"] == "stream"
                         else {"stage": ctx["kind"]}
                     ),
                 }

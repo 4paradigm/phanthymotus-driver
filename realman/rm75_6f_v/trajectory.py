@@ -7,6 +7,7 @@ identically.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from datetime import datetime
 import hashlib
 import json
@@ -104,197 +105,192 @@ def analyze_recording(points, *, max_speed_percent=100.0, limits=None):
     return analyze_trajectory_dynamics(rows, limits=limits)
 
 
-def validate_trajectory_dynamics(
-    points: list,
-    *,
-    speed_multiplier: float = 1.0,
-    max_speed_percent: float = 100.0,
-    max_accel_percent: float = 100.0,
-    sample_ms: int = SAMPLE_MS,
-    limits=None,
-) -> dict:
-    """Reject trajectories exceeding per-joint velocity, acceleration, or reversal limits."""
-    if not math.isfinite(speed_multiplier) or speed_multiplier <= 0:
-        raise ValueError("speed_multiplier must be a positive finite number")
-    if not math.isfinite(max_speed_percent) or not 0 < max_speed_percent <= 100.0:
-        raise ValueError("max_speed_percent must be within (0, 100]")
-    if not math.isfinite(max_accel_percent) or not 0 < max_accel_percent <= 100.0:
-        raise ValueError("max_accel_percent must be within (0, 100]")
-    if not isinstance(points, list) or not 2 <= len(points) <= MAX_POINTS:
-        raise ValueError(f"trajectory requires 2..{MAX_POINTS} points")
+class PlaybackPath:
+    """Recorded samples as a uniform quadratic B-spline over recording time in seconds.
 
-    dt = float(sample_ms) / 1000.0
-    speed_ratio = float(max_speed_percent) / 100.0
-    accel_ratio = float(max_accel_percent) / 100.0
-    rows = [_extract_joint_row(point, limits=limits) for point in points]
-
-    prev_dq: list[float] | None = None
-    for idx in range(1, len(rows)):
-        t_s = idx * dt
-        curr_dq = [rows[idx][j] - rows[idx - 1][j] for j in range(ARM_DOF)]
-        for j, dq in enumerate(curr_dq):
-            allowed_v = JOINT_MAX_SPEED_DEG_S[j] * speed_ratio
-            actual_v = (abs(dq) / dt) * speed_multiplier
-            if actual_v > allowed_v + 1e-6:
-                raw_v = abs(dq) / dt
-                max_safe_mult = allowed_v / max(1e-6, raw_v)
-                raise ValueError(
-                    f"trajectory joint{j + 1} velocity {actual_v:.2f} deg/s at {t_s:.2f} s "
-                    f"(step {abs(dq):.2f} deg / {sample_ms} ms at {speed_multiplier:g}x) "
-                    f"exceeds limit {allowed_v:.2f} deg/s ({max_speed_percent:g}% of {JOINT_MAX_SPEED_DEG_S[j]:g} deg/s; "
-                    f"max safe multiplier <= {max_safe_mult:.2f}x)"
-                )
-        if prev_dq is not None:
-            for j in range(ARM_DOF):
-                allowed_a = JOINT_MAX_ACCEL_DEG_S2[j] * accel_ratio
-                actual_a = (abs(curr_dq[j] - prev_dq[j]) / (dt * dt)) * (speed_multiplier ** 2)
-                if actual_a > allowed_a + 1e-6:
-                    reversal = prev_dq[j] * curr_dq[j] < -1e-6
-                    kind = "sudden direction reversal / acceleration spike" if reversal else "acceleration"
-                    raise ValueError(
-                        f"trajectory joint{j + 1} {kind} {actual_a:.1f} deg/s^2 at {t_s:.2f} s "
-                        f"({speed_multiplier:g}x) exceeds limit {allowed_a:.1f} deg/s^2 "
-                        f"({max_accel_percent:g}% of {JOINT_MAX_ACCEL_DEG_S2[j]:g} deg/s^2)"
-                    )
-        prev_dq = curr_dq
-
-    return analyze_trajectory_dynamics(rows, sample_ms=sample_ms, limits=limits)
-
-
-def plan_playback_schedule(
-    points: list,
-    *,
-    speed_multiplier: float = 1.0,
-    max_speed_percent: float = 100.0,
-    max_accel_percent: float = 100.0,
-    max_speed_deg_s: list[float] | tuple[float, ...] | None = None,
-    max_accel_deg_s2: list[float] | tuple[float, ...] | None = None,
-    sample_ms: int = SAMPLE_MS,
-    limits=None,
-) -> dict:
-    """Compute a path-preserving time-optimal playback rate schedule `segment_rates`.
-
-    Every recorded waypoint is preserved with zero spatial distortion:
-    - Corrupted/teleported recordings exceeding raw RM75 capture velocity limits
-      still fail closed via `analyze_recording`.
-    - Segments within mechanical limits run at full `speed_multiplier` (e.g. 1x, 1.5x, 2x).
-    - Any brief corner where `speed_multiplier` would locally exceed the effective
-      joint speed or joint acceleration limit is smoothly time-scaled right up to
-      100% of the allowed limit via curvature clamping + forward/backward TOPP passes.
+    Joint velocity is continuous and joint acceleration is constant between
+    half-sample knots, equal to the second difference of the samples. The path starts
+    and ends exactly on the recording; an interior corner is rounded by at most 1/8 of
+    its second difference (0.19 deg at 600 deg/s^2). It stays inside the samples'
+    convex hull, so joint limits that hold for the samples hold for the path.
     """
-    if not math.isfinite(speed_multiplier) or speed_multiplier <= 0:
-        raise ValueError("speed_multiplier must be a positive finite number")
-    if not math.isfinite(max_speed_percent) or not 0 < max_speed_percent <= 100.0:
-        raise ValueError("max_speed_percent must be within (0, 100]")
-    if not math.isfinite(max_accel_percent) or not 0 < max_accel_percent <= 100.0:
-        raise ValueError("max_accel_percent must be within (0, 100]")
-    if not isinstance(points, list) or not 2 <= len(points) <= MAX_POINTS:
-        raise ValueError(f"trajectory requires 2..{MAX_POINTS} points")
 
-    base_speed = list(max_speed_deg_s) if max_speed_deg_s is not None else list(JOINT_MAX_SPEED_DEG_S)
-    base_accel = list(max_accel_deg_s2) if max_accel_deg_s2 is not None else list(JOINT_MAX_ACCEL_DEG_S2)
-    if len(base_speed) != ARM_DOF or len(base_accel) != ARM_DOF:
-        raise ValueError(f"{ARM_DOF} joint speed/acceleration bounds are required")
+    def __init__(self, points: list, *, sample_ms: int = SAMPLE_MS):
+        if len(points) < 2:
+            raise ValueError("playback requires at least 2 points")
+        self.points = points
+        self.dt = sample_ms / 1000.0
+        self.segments = len(points) - 1
+        self.duration_s = self.segments * self.dt
+        self._slopes = [
+            [(b - a) / self.dt for a, b in zip(points[i], points[i + 1])] for i in range(self.segments)
+        ]
 
-    rows = [_extract_joint_row(point, limits=limits) for point in points]
-    # Fail closed on corrupted / unphysical encoder teleport jumps (> 100% raw capture speed).
-    analyze_recording(rows, max_speed_percent=100.0, limits=limits)
+    def _locate(self, s: float) -> tuple[int, float]:
+        """Nearest sample index and offset from it, in samples (-0.5..0.5)."""
+        x = min(max(0.0, s / self.dt), float(self.segments))
+        index = min(int(x + 0.5), self.segments)
+        return index, x - index
 
-    dt = float(sample_ms) / 1000.0
-    if dt <= 0:
-        raise ValueError("sample_ms must be positive")
-    speed_ratio = float(max_speed_percent) / 100.0
-    accel_ratio = float(max_accel_percent) / 100.0
-    allowed_v = [max(1e-3, float(v) * speed_ratio) for v in base_speed]
-    allowed_a = [max(1e-3, float(a) * accel_ratio) for a in base_accel]
+    def position(self, s: float) -> list[float]:
+        index, offset = self._locate(s)
+        if index in (0, self.segments):
+            slope = self._slopes[0 if index == 0 else -1]
+            return [q + v * offset * self.dt for q, v in zip(self.points[index], slope)]
+        before, after = 0.5 * (0.5 - offset) ** 2, 0.5 * (0.5 + offset) ** 2
+        return [
+            before * a + (1.0 - before - after) * b + after * c
+            for a, b, c in zip(self.points[index - 1], self.points[index], self.points[index + 1])
+        ]
 
-    n_seg = len(rows) - 1
-    dq = [[rows[i + 1][j] - rows[i][j] for j in range(ARM_DOF)] for i in range(n_seg)]
-    rates = [float(speed_multiplier)] * n_seg
-    min_rate_floor = 0.02
+    def velocity(self, s: float) -> list[float]:
+        index, offset = self._locate(s)
+        if index in (0, self.segments):
+            return self._slopes[0 if index == 0 else -1]
+        return [
+            a + (0.5 + offset) * (b - a) for a, b in zip(self._slopes[index - 1], self._slopes[index])
+        ]
 
-    # 1. Per-segment joint velocity ceiling.
-    for i in range(n_seg):
-        for j in range(ARM_DOF):
-            step = abs(dq[i][j])
-            if step > 1e-9:
-                v_cap = max(min_rate_floor, (allowed_v[j] * dt) / step)
-                if v_cap < rates[i]:
-                    rates[i] = v_cap
+    def curvature(self, s: float) -> list[float]:
+        """Joint acceleration at 1x inside the half-sample cell containing `s`."""
+        index, _ = self._locate(s)
+        if index in (0, self.segments):
+            return [0.0] * ARM_DOF
+        return [(b - a) / self.dt for a, b in zip(self._slopes[index - 1], self._slopes[index])]
 
-    # 2. Waypoint curvature / direction-change joint acceleration ceiling.
-    for i in range(1, n_seg):
-        for j in range(ARM_DOF):
-            ddq = abs(dq[i][j] - dq[i - 1][j])
-            if ddq > 1e-9:
-                r_corner = max(min_rate_floor, math.sqrt((allowed_a[j] * dt * dt) / ddq))
-                if r_corner < rates[i - 1]:
-                    rates[i - 1] = r_corner
-                if r_corner < rates[i]:
-                    rates[i] = r_corner
+    def nodes(self, start_s: float) -> list[float]:
+        """`start_s` followed by every later half-sample knot."""
+        half = self.dt / 2.0
+        first = int(start_s / half + 1e-6) + 1
+        return [start_s, *(k * half for k in range(first, 2 * self.segments + 1))]
 
-    def _waypoint_accel_ok(wp_idx: int, r_prev: float, r_curr: float) -> bool:
-        dt_eff = 0.5 * dt * (1.0 / max(min_rate_floor, r_prev) + 1.0 / max(min_rate_floor, r_curr))
-        for j in range(ARM_DOF):
-            dv = abs(dq[wp_idx][j] * r_curr - dq[wp_idx - 1][j] * r_prev) / dt
-            if dv / dt_eff > allowed_a[j] + 1e-5:
-                return False
-        return True
 
-    # 3. Forward pass: bound longitudinal rate increases by allowed joint acceleration.
-    for i in range(1, n_seg):
-        if rates[i] > rates[i - 1] and not _waypoint_accel_ok(i, rates[i - 1], rates[i]):
-            lo, hi = rates[i - 1], rates[i]
-            for _ in range(18):
-                mid = 0.5 * (lo + hi)
-                if _waypoint_accel_ok(i, rates[i - 1], mid):
-                    lo = mid
-                else:
-                    hi = mid
-            rates[i] = lo
+class RateProfile:
+    """Playback position over wall time; the playback rate changes linearly in each cell."""
 
-    # 4. Backward pass: bound longitudinal rate decreases approaching tight corners.
-    for i in range(n_seg - 2, -1, -1):
-        if rates[i] > rates[i + 1] and not _waypoint_accel_ok(i + 1, rates[i], rates[i + 1]):
-            lo, hi = rates[i + 1], rates[i]
-            for _ in range(18):
-                mid = 0.5 * (lo + hi)
-                if _waypoint_accel_ok(i + 1, mid, rates[i + 1]):
-                    lo = mid
-                else:
-                    hi = mid
-            rates[i] = lo
+    def __init__(self, nodes: list[float], rates_sq: list[float], *, limited: bool = False, min_rate: float = 0.0):
+        self.nodes = nodes
+        self.rates = [math.sqrt(max(0.0, w)) for w in rates_sq]
+        self.limited = limited
+        self.min_rate = min_rate
+        self.times = [0.0]
+        for i in range(len(nodes) - 1):
+            mean = 0.5 * (self.rates[i] + self.rates[i + 1])
+            self.times.append(self.times[-1] + (nodes[i + 1] - nodes[i]) / mean)
+        self.duration_s = self.times[-1]
 
-    peak_v = 0.0
-    for i in range(n_seg):
-        for j in range(ARM_DOF):
-            peak_v = max(peak_v, abs(dq[i][j]) / dt * rates[i])
+    def at(self, elapsed_s: float) -> tuple[float, float]:
+        """Return `(position_s, rate)` after `elapsed_s` of playback."""
+        if elapsed_s >= self.duration_s:
+            return self.nodes[-1], self.rates[-1]
+        i = max(0, bisect_right(self.times, elapsed_s) - 1)
+        tau = max(0.0, elapsed_s - self.times[i])
+        change = (self.rates[i + 1] - self.rates[i]) / (self.times[i + 1] - self.times[i])
+        rate = self.rates[i] + change * tau
+        return self.nodes[i] + 0.5 * (self.rates[i] + rate) * tau, rate
 
-    peak_a = 0.0
-    for i in range(1, n_seg):
-        dt_eff = 0.5 * dt * (1.0 / max(min_rate_floor, rates[i - 1]) + 1.0 / max(min_rate_floor, rates[i]))
-        for j in range(ARM_DOF):
-            acc = (abs(dq[i][j] * rates[i] - dq[i - 1][j] * rates[i - 1]) / dt) / dt_eff
-            peak_a = max(peak_a, acc)
 
-    nominal_duration_s = (n_seg * dt) / float(speed_multiplier)
-    scheduled_duration_s = sum(dt / max(min_rate_floor, r) for r in rates)
-    clamped_count = sum(1 for r in rates if r < float(speed_multiplier) - 1e-4)
+def _rate_change_bounds(curvature, rate_sq, slopes, max_accel, ramp) -> tuple[float, float]:
+    """Allowed playback-rate change per second, given |curvature*rate^2 + slope*change| <= max_accel."""
+    low, high = -ramp, ramp
+    for slope_row in slopes:
+        for bend, slope, bound in zip(curvature, slope_row, max_accel):
+            if abs(slope) < 1e-9:
+                continue
+            offset = bend * rate_sq if slope > 0 else -bend * rate_sq
+            low = max(low, (-bound - offset) / abs(slope))
+            high = min(high, (bound - offset) / abs(slope))
+    # Holding the rate is always allowed below the per-cell cap; absorb rounding only.
+    return min(low, 0.0), max(high, 0.0)
 
-    return {
-        "segment_rates": rates,
-        "requested_speed_multiplier": float(speed_multiplier),
-        "min_scheduled_rate": round(min(rates, default=float(speed_multiplier)), 4),
-        "max_scheduled_rate": round(max(rates, default=float(speed_multiplier)), 4),
-        "rate_clamped": clamped_count > 0,
-        "full_speed_ratio": round(1.0 - clamped_count / max(1, n_seg), 4),
-        "nominal_duration_s": round(nominal_duration_s, 3),
-        "scheduled_duration_s": round(scheduled_duration_s, 3),
-        "peak_scheduled_speed_deg_s": round(peak_v, 3),
-        "peak_scheduled_accel_deg_s2": round(peak_a, 3),
-        "allowed_speed_deg_s": [round(v, 3) for v in allowed_v],
-        "allowed_accel_deg_s2": [round(a, 3) for a in allowed_a],
-    }
+
+def plan_playback(
+    path: PlaybackPath,
+    *,
+    speed: float,
+    max_speed_deg_s: list[float],
+    max_accel_deg_s2: list[float],
+    start_s: float = 0.0,
+    ramp_s: float = 0.5,
+) -> RateProfile:
+    """Fastest rest-to-rest profile up to `speed` within joint speed and acceleration limits.
+
+    Acceleration includes both path curvature and rate changes, so frames sampled from
+    this profile at any stream frequency respect the same limits.
+    """
+    if not math.isfinite(speed) or speed <= 0:
+        raise ValueError("speed must be a positive finite number")
+    for bounds in (max_speed_deg_s, max_accel_deg_s2):
+        if len(bounds) != ARM_DOF or not all(math.isfinite(v) and v > 0 for v in bounds):
+            raise ValueError(f"{ARM_DOF} positive joint speed/acceleration bounds are required")
+    nodes = path.nodes(start_s)
+    ramp = speed / ramp_s
+    cells = []
+    caps = [speed * speed] * len(nodes)
+    for i in range(len(nodes) - 1):
+        width = nodes[i + 1] - nodes[i]
+        curvature = path.curvature(0.5 * (nodes[i] + nodes[i + 1]))
+        v0, v1 = path.velocity(nodes[i]), path.velocity(nodes[i + 1])
+        cells.append((width, curvature, v0, v1))
+        cap = speed * speed
+        for bend, a, b, v_max, a_max in zip(curvature, v0, v1, max_speed_deg_s, max_accel_deg_s2):
+            fastest = max(abs(a), abs(b))
+            if fastest > 1e-9:
+                cap = min(cap, (v_max / fastest) ** 2)
+            if abs(bend) > 1e-9:
+                cap = min(cap, a_max / abs(bend))
+        caps[i], caps[i + 1] = min(caps[i], cap), min(caps[i + 1], cap)
+    lowest_cap = min(caps)
+
+    # Backward pass: the fastest rate at each node from which later limits remain reachable.
+    # The acceleration inside a cell is linear in position, so checking both ends is exact.
+    rates_sq = list(caps)
+    rates_sq[-1] = 0.0
+    for i in range(len(cells) - 1, -1, -1):
+        width, curvature, v0, v1 = cells[i]
+        early = [v - 2.0 * bend * width for v, bend in zip(v0, curvature)]
+        low, _ = _rate_change_bounds(curvature, rates_sq[i + 1], (early, v1), max_accel_deg_s2, ramp)
+        rates_sq[i] = min(rates_sq[i], rates_sq[i + 1] - 2.0 * width * low)
+    # Forward pass: accelerate from rest without exceeding the backward result.
+    rates_sq[0] = 0.0
+    for i, (width, curvature, v0, v1) in enumerate(cells):
+        late = [v + 2.0 * bend * width for v, bend in zip(v1, curvature)]
+        _, high = _rate_change_bounds(curvature, rates_sq[i], (v0, late), max_accel_deg_s2, ramp)
+        rates_sq[i + 1] = min(rates_sq[i + 1], rates_sq[i] + 2.0 * width * high)
+    return RateProfile(
+        nodes, rates_sq, limited=lowest_cap < speed * speed * (1.0 - 1e-6), min_rate=math.sqrt(lowest_cap)
+    )
+
+
+def plan_pause(
+    path: PlaybackPath,
+    *,
+    start_s: float,
+    rate: float,
+    speed: float,
+    max_accel_deg_s2: list[float],
+    ramp_s: float = 0.5,
+) -> RateProfile:
+    """Slow down along the path from `rate` to rest as fast as the ramp and joint limits allow."""
+    nodes, rates_sq = [start_s], [rate * rate]
+    for end in path.nodes(start_s)[1:]:
+        if rates_sq[-1] <= 1e-12:
+            break
+        begin, current = nodes[-1], rates_sq[-1]
+        width = end - begin
+        curvature = path.curvature(0.5 * (begin + end))
+        late = [v + 2.0 * bend * width for v, bend in zip(path.velocity(end), curvature)]
+        low, _ = _rate_change_bounds(
+            curvature, current, (path.velocity(begin), late), max_accel_deg_s2, speed / ramp_s
+        )
+        following = current + 2.0 * width * low
+        if following <= 0.0:
+            nodes.append(begin - current / (2.0 * low))
+            rates_sq.append(0.0)
+            break
+        nodes.append(end)
+        rates_sq.append(following)
+    return RateProfile(nodes, rates_sq)
 
 
 def check_joints(values, limits=None) -> list[float]:
@@ -515,7 +511,7 @@ class TrajectoryRecorder:
         limits=None,
         poll_interval_s: float = 0.025,
         health_interval_s: float = 0.5,
-        max_gap_ms: float = 500.0,
+        max_gap_ms: float = 150.0,
         max_duration_s: float = 300.0,
         max_record_speed_percent: float = 100.0,
         clock=time.monotonic,
