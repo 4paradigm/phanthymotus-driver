@@ -15,15 +15,16 @@ class IntegratedEntryContract(unittest.TestCase):
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
         names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard",
-                 "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard",
-                 "VisionCaptureCard")
+                 "PresetPosturesCard", "VendorLink", "LocoCard", "WaistCard", "LocoStateCard",
+                 "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
-        # Two cards are read for their attributes, so they stand in as objects
-        # whose class is named after the card rather than as plain strings.
+        # Cards whose attributes are read need named objects instead of strings.
         scope['MicCard'].from_ros = Mock(
             return_value=type('MicCard', (), {'pulse_server': None, 'source': None})())
         scope['LocoStateCard'] = Mock(
             return_value=type('LocoStateCard', (), {'samples': 'samples'})())
+        scope['ImuCard'] = Mock(
+            return_value=type('ImuCard', (), {'samples': object()})())
         scope['partial'] = partial
         scope['run_link'] = Mock()
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
@@ -32,11 +33,17 @@ class IntegratedEntryContract(unittest.TestCase):
         return result, scope
 
     def test_dashboard_registers_upstream_cards_and_the_new_pair(self):
-        result, _ = self.build(Q1 / "main.py", "build_plugins")
+        result, constructors = self.build(Q1 / "main.py", "build_plugins")
+        vendor_target = constructors["VendorLink"].call_args.kwargs["target"]
+        imu = result.pop(1)
+        self.assertIs(imu, constructors["ImuCard"].return_value)
+        self.assertIs(vendor_target.keywords["imu_output"], imu.samples)
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
-                          "MicCard", "LocoCard", "JointsCard", "ExpressionCard",
-                          "VisionCaptureCard"])
+                          "ActionRecordingCard", "NativeTtsCard", "MicCard", "LocoCard", "WaistCard", "JointsCard", "ExpressionCard",
+                          "CameraRgbCard", "VisionCaptureCard"])
+        constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=constructors["VendorLink"].return_value)
+        constructors["NativeTtsCard"].assert_called_once_with(constructors["VendorLink"].return_value)
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")

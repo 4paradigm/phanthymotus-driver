@@ -14,6 +14,20 @@ odometry_sdk_port: 9003
 # loco_relative_move cruise caps; the chassis applies its own physical limits too.
 relative_max_linear_m_s: 0.3
 relative_max_angular_deg_s: 30
+# waist: four-axis body (leg lift j1..j3, waist yaw j4); shares the arm's iNex lease.
+waist:
+  max_speed_percent: 30
+  default_speed_percent: 10
+  max_delta_deg: 20             # move_waist_absolute / move_waist_relative, per request
+  preset_max_delta_deg: 180     # leg height, yaw rotation and homing, per request
+  target_tolerance_deg: 1.0
+  # Joint speed at 100%, an ESTIMATE until measured on the robot. It only sizes
+  # the motion timeout (10 s + 2 x travel time, capped below): too high and a
+  # legitimate slow move is halted mid-way, so err low.
+  nominal_speed_deg_s: 10
+  max_motion_timeout_s: 300
+  leg_height_zero_deg: [-65.0, 130.0, -65.0]   # height 0, j1..j3
+  leg_height_max_deg: [0.0, 0.0, 0.0]          # height 100, j1..j3
 publish_hz: 10
 stale_timeout_s: 1.0
 connect_timeout_s: 3.0
