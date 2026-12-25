@@ -10,6 +10,7 @@ description: "PiPER Arm control with Joints, color camera, RealSense depth and m
 build_context_extras:
   - ../../common
 cards:
+  - { name: piper_trajectory, type: actuator }
   - { name: arm_control, type: actuator }
   - { name: joints, type: sensor }
   - { name: piper_camera_live, type: sensor }

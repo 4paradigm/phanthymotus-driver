@@ -113,6 +113,15 @@ remain fixed. **SDK COS publication is deferred at the operator's request**;
 [SDK_ARTIFACT.md](SDK_ARTIFACT.md) records that remaining merge finding. No ZIP,
 credential or site configuration is committed.
 
+## Motion permission in Compose
+
+The PiPER Compose service enables motion by default when `PIPER_MOTION_ENABLED`
+is unset. This applies to arm, gripper, teaching handoff and trajectory commands.
+To disable motion, set `PIPER_MOTION_ENABLED=0` in the Compose environment
+or project `.env` and recreate the service. An explicit empty value also disables
+motion. A container restart alone does not apply a changed environment.
+The standalone image keeps its default of 0.
+
 ## Device access and optional camera
 
 `deploy/service.yml` uses host networking for host SocketCAN and loopback DDS,

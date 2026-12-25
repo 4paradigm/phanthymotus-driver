@@ -406,6 +406,12 @@ class UnifiedControlPlugin(IntentControlPlugin):
                 raise RuntimeError(public_error(exc)) from exc
 
     def stop_motion(self):
+        with self.lifecycle:
+            if self.active_card == 'piper_trajectory':
+                self.cancel.set()
+                if self.driver is not None:
+                    self.driver.cancel_motion()
+                return {'state': 'stopping', 'operation_stopping': True, 'motor_torque_released': False}
         result = super().stop_motion()
         if result['operation_stopping']:
             return result

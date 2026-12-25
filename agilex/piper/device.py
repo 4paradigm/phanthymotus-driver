@@ -241,6 +241,11 @@ def build_plugins(config, namespace, ros2):
         from agilex.piper.three_view_card import ThreeViewLive
 
         plugins.append(ThreeViewLive(namespace, ros2, three_view))
+    trajectory = config.get('trajectory') or {}
+    if trajectory.get('enabled') is True:
+        from agilex.piper.trajectory.card import Card
+
+        plugins.append(Card(runtime))
     from agilex.piper.ext_camera import PiperExtCameraPlugin
 
     # Match common.vendor_runtime.run_driver in the spawned ROS process.
