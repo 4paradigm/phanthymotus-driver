@@ -96,6 +96,8 @@ loco_relative_move:
   allow_live: false
   # Even with live motion enabled, initially restrict this card to 5–15 degree turns.
   rotation_test_only: true
+  # Optional robot-local [vx, vy] standing offset, verified against an external reference.
+  rotation_test_bias_m_s: null
   # Separate commissioning permission. Set only to a vendor-verified start command for this firmware.
   lio_enable_command: null
 

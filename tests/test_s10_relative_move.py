@@ -214,6 +214,35 @@ def test_rotation_trial_reaches_motor_transport_with_bounded_yaw(rig, device, an
     assert not any(rig.native.writes[-1].values())
 
 
+def test_standing_offset_is_local_to_restricted_rotation(rig, device):
+    bias = [-.012, -.0394]
+    now = time.monotonic()
+    samples = [(1000+i*50, now-.5+i*.05, (*bias, .004)) for i in range(11)]
+    rig.nodes.relative_history = samples
+    rig.nodes.relative_speed = samples[-1]
+    cfg = {'allow_live': True, 'rotation_test_bias_m_s': bias}
+    card = device.S10RelativeMovePlugin(rig.motion, rig.servo, cfg)
+    assert card.dispatch('check_rotation', {})['ready']
+    assert not rig.card.dispatch('check_rotation', {})['ready']
+    full = device.S10RelativeMovePlugin(rig.motion, rig.servo, dict(cfg, rotation_test_only=False))
+    assert not full.dispatch('check_rotation', {})['ready']
+    assert full.dispatch('move', {'x_m': .1, 'confirm': True})['error'] == 'NOT_STATIONARY'
+    assert not rig.native.writes
+
+
+def test_standing_offset_rejects_glitches_and_motion(rm):
+    bias = [-.012, -.0394]
+    history = [(1000+i*50, 1.+i*.05, (*bias, .004)) for i in range(11)]
+    assert rm._trial_stationary(history, bias)
+    assert not rm._trial_stationary(history[1:], bias)
+    assert not rm._trial_stationary([history[0]]*11, bias)
+    for velocity in ((0., 0., 0.), (*bias, .021), (-.012, -.029, 0.), (None, 0., 0.)):
+        assert not rm._trial_stationary(history[:5]+[(1250, 1.25, velocity)]+history[6:], bias)
+    for invalid in (True, [0., True], [.04, .04], [float('nan'), 0], [0.]):
+        with pytest.raises(ValueError, match='INVALID_TRIAL_BIAS'):
+            rm._trial_stationary(history, invalid)
+
+
 def test_explicit_confirmation_and_standing_required(rig):
     for bad in (None, 1, 'true', False):
         result = rig.card.dispatch('move', {'x_m': 1, 'confirm': bad})

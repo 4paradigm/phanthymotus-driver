@@ -72,6 +72,27 @@ def _stationary(velocity):
     return math.hypot(vx, vy) <= .03 and abs(wz) <= .05
 
 
+def _trial_stationary(history, bias):
+    """Check a fixed, independently measured standing offset. Never auto-zero a moving base."""
+    if (not isinstance(bias, (list, tuple)) or len(bias) != 2
+            or any(type(v) not in (int, float) or not -.045 <= v <= .045 for v in bias)
+            or math.hypot(*bias) > .045):
+        raise ValueError('INVALID_TRIAL_BIAS')
+    if len(history) < 11:
+        return False
+    previous = None
+    for stamp, at, velocity in history:
+        if not stamp or None in velocity:
+            return False
+        if previous and not (0 < stamp-previous[0] <= 100 and 0 < at-previous[1] <= .12):
+            return False
+        vx, vy, wz = velocity
+        if not (math.hypot(vx, vy) < .05 and math.dist((vx, vy), bias) <= .008 and abs(wz) < .02):
+            return False
+        previous = (stamp, at)
+    return history[-1][1]-history[0][1] >= .4 and history[-1][0]-history[0][0] >= 400
+
+
 @dataclass(frozen=True)
 class Feedback:
     yaw: float
@@ -80,8 +101,11 @@ class Feedback:
     clocks: tuple
     position: tuple = ()
     segment: tuple = ()
+    trial_stationary: bool | None = None
 
     def stationary(self):
+        if self.trial_stationary is not None:
+            return self.trial_stationary
         return _stationary(self.velocity)
 
 
@@ -139,7 +163,7 @@ class LioEnable:
         return {'state': 'request_sent', 'lio_ready': False}
 
 
-def feedback(motion, translate):
+def feedback(motion, translate, trial_bias=None):
     """Use only native observations. No integration of commands or display mileage."""
     nodes = motion.nodes
     if nodes is None:
@@ -154,6 +178,7 @@ def feedback(motion, translate):
             raise ValueError('INVALID_' + key.upper())
     with nodes._motion_lock:
         imu, speed = nodes.relative_imu, nodes.relative_speed
+        history = tuple(nodes.relative_history) if trial_bias is not None and not translate else ()
     if not imu or not speed:
         raise ValueError('NO_FEEDBACK')
     imu_stamp, imu_at, payload = imu
@@ -174,12 +199,16 @@ def feedback(motion, translate):
         position = (*sample.xyz[:2], sample.rpy[2])
         segment = (key, sample.frame, sample.child, first.stamp_ns)
         clocks += ((sample.stamp_ns / 1e9, sample.arrival),)
-    return Feedback(yaw, velocity, clocks, position, segment)
+    trial_still = None
+    if not translate and trial_bias is not None:
+        trial_still = _trial_stationary(history, trial_bias)
+    return Feedback(yaw, velocity, clocks, position, segment, trial_still)
 
 
 class RelativeController:
     """One bounded move. Angles are accumulated, not reduced to the shortest arc."""
-    def __init__(self, goal, sample, now, *, rotation_test_only=False):
+    def __init__(self, goal, sample, now, *, rotation_test_only=False, trial_bias=None):
+        self.trial_bias = trial_bias if rotation_test_only else None
         self.x, self.y, self.angle = goal
         self.max_yaw_rate = TEST_YAW_RATE if rotation_test_only else .4
         self.start = self.previous = sample

@@ -290,6 +290,7 @@ class S10Nodes:
         self.body_height_received_at = None
         self._imu_samples = deque(maxlen=250)
         self.relative_imu = self.relative_speed = None
+        self.relative_history = deque(maxlen=11)
         self._display_pose = DisplayOdometry()
         self._odom_telemetry = OdomTelemetry()
         self._imu_preview_last = -math.inf
@@ -779,6 +780,10 @@ class S10Nodes:
                 vendor_ms = sec * 1000 + nanosec // 1_000_000
         with self._motion_lock:
             self.relative_speed = (vendor_ms, time.monotonic(), (twist[0], twist[1], twist[5]))
+            if self.motion_state not in (1, 17) or self.gait_state != NAVIGATION['Gait']:
+                self.relative_history.clear()
+            else:
+                self.relative_history.append(self.relative_speed)
         from common.odom import resolve_stamp_ms
         stamp_ms, stamp_provenance = resolve_stamp_ms(
             vendor_ms=vendor_ms, received_ms=int(time.time() * 1000))
@@ -1491,7 +1496,7 @@ class S10MotionPlugin:
     def _relative_tick(self, command):
         controller = command['relative']
         try:
-            sample = relative_move.feedback(self, not controller.angle)
+            sample = relative_move.feedback(self, not controller.angle, controller.trial_bias)
             now = time.monotonic()
             velocity = controller.step(sample, now)
             if velocity is not None:
@@ -1668,6 +1673,7 @@ class S10RelativeMovePlugin:
         self.motion, self.servo = motion, servo
         self.allow_live = config.get('allow_live') is True
         self.rotation_test_only = config.get('rotation_test_only') is not False
+        self.trial_bias = config.get('rotation_test_bias_m_s') if self.rotation_test_only else None
         self.lio_enable = relative_move.LioEnable(config.get('lio_enable_command'))
 
     def get_tool(self):
@@ -1680,9 +1686,10 @@ class S10RelativeMovePlugin:
         self.dispatch('stop_move', {})
 
     def _new_controller(self, goal):
-        sample = relative_move.feedback(self.motion, not goal[2])
+        sample = relative_move.feedback(self.motion, not goal[2], self.trial_bias)
         return relative_move.RelativeController(goal, sample, time.monotonic(),
-                                                rotation_test_only=self.rotation_test_only)
+                                                rotation_test_only=self.rotation_test_only,
+                                                trial_bias=self.trial_bias)
 
     def _check_rotation(self):
         # Check the same admission path without allocating an action or sending a command.
@@ -1702,6 +1709,7 @@ class S10RelativeMovePlugin:
                 blockers.append(str(exc))
         return {'ready': not blockers, 'blockers': blockers, 'allow_live': self.allow_live,
                 'rotation_test_only': self.rotation_test_only,
+                'trial_bias_configured': self.trial_bias is not None,
                 'max_angle_deg': relative_move.TEST_ANGLE_DEG if self.rotation_test_only else 360,
                 'max_yaw_rate_rad_s': relative_move.TEST_YAW_RATE if self.rotation_test_only else .4}
 

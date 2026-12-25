@@ -186,6 +186,15 @@ configuration boolean `false` removes this restriction. Both modes also require
 of the image config via `CONFIG_PATH` with `allow_live: true`, `rotation_test_only:
 true` and `lio_enable_command: null`. Remove the override after the trial.
 Check both flags via `status`; the limits do not apply to other chassis cards.
+For supervised rotation trials only, a robot-local `rotation_test_bias_m_s: [vx, vy]`
+can describe a standing offset independently measured against a fixed reference.
+Leave unset unless stationary and repeatable in this gait; never estimate it
+from a moving robot. Slow steady translation cannot be ruled out by velocity
+alone. The optional check requires 11 consecutive standing navigation-flat
+samples spanning at least 0.4 s, offset magnitude ≤0.045 m/s, raw speed <0.05 m/s,
+residual ≤0.008 m/s and |yaw rate| <0.02 rad/s. It applies before rotation and
+when settling, never changes published velocity or applies to translation.
+
 The card never stands up, changes gait or mode,
 automatically starts LIO, plans a path or avoids obstacles. It shares `loco`'s 10 Hz
 velocity worker, not a second TCP connection. No canvas input wires are needed.
