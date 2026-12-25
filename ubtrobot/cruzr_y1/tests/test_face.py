@@ -109,6 +109,7 @@ class FaceCase(unittest.TestCase):
         # driver is refused, with a stable reason, unless a test says otherwise.
         self.patches = [patch.object(face, 'REGISTRY_FILE', self.registry), patch.object(face, 'TOKEN_FILE', self.token),
                         patch.object(face, 'UPLOAD_DIR', UPLOAD_DIR), patch.object(face, '_token_from_driver', None),
+                        patch.object(face, '_helper_state', 'not_set_up'),
                         patch.object(face, 'setup_helper', side_effect=face.HelperSetupError('not_set_up_in_tests')),
                         patch.object(face, 'store_key', side_effect=face.HelperSetupError('not_kept_in_tests')),
                         patch.object(face, 'key_source', return_value='none'),
@@ -129,11 +130,11 @@ class FaceCase(unittest.TestCase):
         return path
 
     def settled(self, card):
-        """Wait for the card's background set-up of the helper to end; True when it did."""
+        """Wait for the background set-up of the helper to end; True when it ended."""
         deadline = time.monotonic() + 5
-        while card._set_up_running and time.monotonic() < deadline:
+        while face.helper_stand() == 'setting_up' and time.monotonic() < deadline:
             time.sleep(0.01)
-        return not card._set_up_running
+        return face.helper_stand() != 'setting_up'
 
 
 class Mp4InspectionTests(unittest.TestCase):
@@ -359,12 +360,17 @@ class FaceCardTests(FaceCase):
             handle.write('short')
         self.assertIn('face_helper_token_invalid', card.dispatch('delete', {'target': 'zz_x'})['error'])
         os.remove(self.token)
-        # With no token file, the helper is set up from the driver, and the
-        # token it keeps on the motion board is used.
+        # With no token file, the helper is set up from the driver in the
+        # background: a call that finds it not set up is refused, to be made again.
         with patch.object(face, 'setup_helper', side_effect=face.HelperSetupError('driver_key_not_authorized')) as set_up:
+            self.assertEqual('face_helper_not_set_up:setting_up', card.dispatch('delete', {'target': 'zz_x'})['error'])
+            self.assertTrue(self.settled(card))
+            # From then on, what became of the set-up is told.
             self.assertEqual('face_helper_not_set_up:driver_key_not_authorized', card.dispatch('delete', {'target': 'zz_x'})['error'])
         FakeHelper.replies = {}
         with patch.object(face, 'setup_helper', return_value=TOKEN) as set_up:
+            self.assertEqual('face_helper_not_set_up:driver_key_not_authorized', card.dispatch('delete', {'target': 'zz_x'})['error'])
+            self.assertTrue(self.settled(card))
             self.assertEqual('completed', card.dispatch('delete', {'target': 'zz_x'})['state'])
         self.assertEqual((1, face.HELPER_PROGRAM), (set_up.call_count, set_up.call_args.args[0]))
         self.assertEqual(('DELETE', '/face/files/zz_x', 'Bearer ' + TOKEN, b''), FakeHelper.seen[-1])
@@ -431,7 +437,12 @@ class HelperSetUpTests(FaceCase):
         with open(self.registry, 'w') as handle:
             json.dump(['zz_x'], handle)
         card = self.card()
+        # Nothing waits for the set-up: the call is refused at once, to be made again.
+        self.assertEqual('face_helper_not_set_up:setting_up', card.dispatch('delete', {'target': 'zz_x'})['error'])
+        self.assertTrue(self.settled(card))
+        # From then on the reason is told.
         self.assertEqual('face_helper_not_set_up:not_set_up_in_tests', card.dispatch('delete', {'target': 'zz_x'})['error'])
+        self.assertTrue(self.settled(card))
         result = card.dispatch('upload', {'file': self.uploaded(mp4()), 'name': 'zz_new'})
         self.assertEqual(('error', 'face_helper_not_set_up:not_set_up_in_tests'), (result['state'], result['error']))
         self.assertEqual(['zz_x'], card.registered())
@@ -449,16 +460,47 @@ class HelperSetUpTests(FaceCase):
             return real(request, timeout=timeout)
         return calls, open_
 
-    def test_when_nothing_answers_the_helper_anymore_it_is_set_up_again_and_the_request_is_made_once_more(self):
+    def test_when_nothing_answers_the_helper_anymore_it_is_set_up_again_and_the_next_call_goes_through(self):
+        # With a reboot of the motion board the helper is gone, and with it the use of the token.
         os.remove(self.token)
         with open(self.registry, 'w') as handle:
             json.dump(['zz_x'], handle)
         card = self.card()
         calls, open_ = self.refused_once()
-        with patch.object(face, 'setup_helper', return_value=TOKEN) as set_up, patch.object(face.urllib.request, 'urlopen', side_effect=open_):
+        with patch.object(face, '_token_from_driver', TOKEN), patch.object(face, 'setup_helper', return_value=TOKEN) as set_up, \
+                patch.object(face.urllib.request, 'urlopen', side_effect=open_):
+            # Nothing was sent, so nothing can be repeated: the call is refused...
+            first = card.dispatch('delete', {'target': 'zz_x'})
+            self.assertEqual(('error', 'face_helper_not_set_up:setting_up'), (first['state'], first['error']))
+            self.assertEqual(['zz_x'], card.registered())
+            self.assertTrue(self.settled(card))
+            # ...the helper is set up again in the background, and the call made again goes through.
             result = card.dispatch('delete', {'target': 'zz_x'})
-        self.assertEqual(('completed', 'zz_x', 2, 2), (result['state'], result['deleted'], set_up.call_count, len(calls)))
+        self.assertEqual(('completed', 'zz_x', 1, 2), (result['state'], result['deleted'], set_up.call_count, len(calls)))
         self.assertEqual([], card.registered())
+
+    def test_once_the_helper_was_set_up_and_is_gone_again_a_call_is_refused_as_not_set_up(self):
+        os.remove(self.token)
+        with open(self.registry, 'w') as handle:
+            json.dump(['zz_x'], handle)
+        card = self.card()
+        with patch.object(face, 'setup_helper', return_value=TOKEN) as set_up:
+            # Set up once, as start does it; the helper stands.
+            card.dispatch('start', {})
+            self.assertTrue(self.settled(card))
+            self.assertEqual('ready', card.dispatch('info', {})['helper'])
+            # Then the motion board reboots: nothing answers.
+            with patch.object(face.urllib.request, 'urlopen', side_effect=urllib.error.URLError(ConnectionRefusedError(111, 'Connection refused'))):
+                first = card.dispatch('delete', {'target': 'zz_x'})
+                self.assertTrue(self.settled(card))
+                second = card.dispatch('delete', {'target': 'zz_x'})
+        # Not "ready" any more: the helper is set up again each time, and each call is refused to be made again.
+        for result in (first, second):
+            self.assertEqual(('error', 'face_helper_not_set_up:setting_up'), (result['state'], result['error']))
+        # Once when the card started, and once more after each call that found the helper gone.
+        self.assertEqual(3, set_up.call_count)
+        self.assertTrue(self.settled(card))
+        self.assertEqual(['zz_x'], card.registered())
 
     def test_a_token_file_on_the_host_is_kept_when_nothing_answers_and_the_request_is_not_made_again(self):
         with open(self.registry, 'w') as handle:
@@ -476,10 +518,10 @@ class HelperSetUpTests(FaceCase):
         with open(self.registry, 'w') as handle:
             json.dump(['zz_x'], handle)
         card = self.card()
-        with patch.object(face, 'setup_helper', return_value=TOKEN) as set_up, \
+        with patch.object(face, '_token_from_driver', TOKEN), patch.object(face, 'setup_helper', return_value=TOKEN) as set_up, \
                 patch.object(face.urllib.request, 'urlopen', side_effect=TimeoutError('timed out')) as opened:
             result = card.dispatch('delete', {'target': 'zz_x'})
-        self.assertEqual(('error', 'face_helper_unreachable:TimeoutError', 1, 1), (result['state'], result['error'], opened.call_count, set_up.call_count))
+        self.assertEqual(('error', 'face_helper_unreachable:TimeoutError', 1, 0), (result['state'], result['error'], opened.call_count, set_up.call_count))
         self.assertEqual(['zz_x'], card.registered())
 
     def test_show_and_delete_take_a_typed_name_and_the_definition_names_the_vendor_expressions_in_english(self):
@@ -765,12 +807,13 @@ if __name__ == '__main__':
 class SettingsOfTheCardTests(FaceCase):
     """What the user fills in under the card's gear button: the key for the motion board."""
 
-    def test_the_settings_are_offered_under_the_card_s_gear_button_and_the_key_is_masked(self):
+    def test_the_settings_are_offered_next_to_the_card_in_the_canvas_list_and_the_key_is_masked(self):
         definition = self.card().get_tool()
         board_key = definition['configSchema']['properties']['board_key']
-        # scope instance is what puts the form under the card's gear button; a
-        # password field is masked and left out when a solution is packed.
-        self.assertEqual(('instance', 'password', 'string'), (board_key['scope'], board_key['format'], board_key['type']))
+        # scope shared is what puts the form behind the button next to the card
+        # in the canvas's list of cards; a password field is masked and left
+        # out when a solution is packed.
+        self.assertEqual(('shared', 'password', 'string'), (board_key['scope'], board_key['format'], board_key['type']))
         # The platform sends what was saved by calling the card's config action.
         self.assertIn('config', definition['inputSchema']['properties']['action']['enum'])
         self.assertEqual(['board_key'], definition['inputSchema']['x-action-params']['config']['params'])
@@ -807,7 +850,7 @@ class SettingsOfTheCardTests(FaceCase):
                 self.assertNotIn(PASTED_KEY, json.dumps(saved))
                 # Nothing was tried on the board, and the card is as it was.
                 # (Its own record is read: info would be the first try at the board.)
-                self.assertEqual(([], 1, 'not_set_up'), (setting_up.call_args_list, kept.call_count, card._helper))
+                self.assertEqual(([], 1, 'not_set_up'), (setting_up.call_args_list, kept.call_count, face.helper_stand()))
 
     def test_what_was_saved_without_a_key_changes_nothing(self):
         os.remove(self.token)

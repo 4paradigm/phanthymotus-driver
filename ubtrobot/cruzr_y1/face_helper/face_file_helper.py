@@ -17,9 +17,11 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# The screen's adb serial. Set FACE_HELPER_SCREEN to it on a robot whose head
-# screen is not the only adb device on the board. When it is not set, and
-# exactly one device is connected, that one is used.
+# The screen's adb serial. It has to be given on a robot whose head screen is
+# not the only adb device on the board: by the driver, from the deployment's
+# CRUZR_Y1_FACE_HELPER_SCREEN, where the driver starts this program; or else
+# by FACE_HELPER_SCREEN here. When it is not given, and exactly one device is
+# connected, that one is used.
 SCREEN = os.environ.get('FACE_HELPER_SCREEN', '')
 RESOURCE = '/oem/resource'
 BUILTIN = {'abnormal', 'black', 'blue', 'boot', 'charging', 'color', 'default', 'e_stop', 'fault',
@@ -39,7 +41,9 @@ TIMEOUT_RC = 124
 # Asking adb which devices are connected is quick, and is not to be done for
 # every call: the answer is kept this long.
 DEVICES_CACHE_S = 5.0
-_devices_seen = {'at': None, 'serial': None}
+# What the last asking for the devices found: when, the one device, how many,
+# and, when the screen could not be told out, why.
+_devices_seen = {'at': None, 'serial': None, 'found': None, 'problem': None}
 DEVICES_LOCK = threading.Lock()
 
 
@@ -63,17 +67,33 @@ def one_device(timeout=ADB_TIMEOUT):
             if len(words) >= 2 and words[1] == 'device':
                 serials.append(words[0])
         serial = serials[0] if len(serials) == 1 else None
-        _devices_seen.update(at=now, serial=serial)
+        _devices_seen.update(at=now, serial=serial, found=len(serials))
         return serial
 
 
 def screen_serial():
-    """Which adb device the screen is, or None with the reason it is not known."""
+    """Which adb device the screen is, or None with the reason it is not known.
+
+    The reason says what is missing. With several devices it also names the
+    setting that tells which one is the screen.
+    """
     if SCREEN:
         return SCREEN, None
     if one_device() is not None:
+        _devices_seen['problem'] = None
         return _devices_seen['serial'], None
-    return None, 'screen_not_found:set_FACE_HELPER_SCREEN'
+    found = _devices_seen['found']
+    if not found:
+        reason = 'screen_not_found:' + ('no_device_connected' if found == 0 else 'adb_did_not_answer')
+    else:
+        reason = 'screen_not_found:several_devices:set_CRUZR_Y1_FACE_HELPER_SCREEN'
+    _devices_seen['problem'] = reason
+    return None, reason
+
+
+def screen_error(fallback):
+    """The error to answer a request by: why the screen is not known, when that is what failed."""
+    return _devices_seen['problem'] or fallback
 
 
 def adb(*args, timeout=ADB_TIMEOUT):
@@ -177,7 +197,7 @@ class Handler(BaseHTTPRequestHandler):
     def failure(self, result, error):
         if result.returncode == TIMEOUT_RC:
             return self.reply(504, {'ok': False, 'error': 'screen_timeout'})
-        return self.reply(502, {'ok': False, 'error': error})
+        return self.reply(502, {'ok': False, 'error': screen_error(error)})
 
     def authorized(self):
         try:
@@ -194,7 +214,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {'ok': False, 'error': 'not_found'})
         files = screen_files(timeout=REQUEST_BUDGET_S)
         if files is None:
-            return self.reply(503, {'ok': False, 'error': 'screen_unavailable'})
+            return self.reply(503, {'ok': False, 'error': screen_error('screen_unavailable')})
         return self.reply(200, {'ok': True, 'files': files, 'installed': installed()})
 
     def do_PUT(self):
@@ -230,7 +250,7 @@ class Handler(BaseHTTPRequestHandler):
         if screen_sha256(name, timeout=self.remaining(deadline)) != digest:
             # Take the file back off, then say whether the screen could be read.
             adb('shell', 'rm -f ' + screen_path(name), timeout=self.remaining(deadline))
-            error = 'screen_verify_failed' if screen_files(timeout=self.remaining(deadline)) is not None else 'screen_unavailable'
+            error = 'screen_verify_failed' if screen_files(timeout=self.remaining(deadline)) is not None else screen_error('screen_unavailable')
             return self.reply(502, {'ok': False, 'error': error})
         update_installed(add=name)
         return self.reply(200, {'ok': True, 'name': name, 'sha256': digest, 'bytes': length})
@@ -251,7 +271,7 @@ class Handler(BaseHTTPRequestHandler):
         if files is None:
             # Whether the file is gone is not known: keep the name so that the
             # request can be repeated.
-            return self.reply(502, {'ok': False, 'error': 'screen_unavailable'})
+            return self.reply(502, {'ok': False, 'error': screen_error('screen_unavailable')})
         if name in files:
             return self.reply(502, {'ok': False, 'error': 'screen_remove_failed'})
         update_installed(remove=name)

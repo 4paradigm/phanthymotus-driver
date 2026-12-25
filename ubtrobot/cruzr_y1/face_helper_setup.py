@@ -49,7 +49,9 @@ KNOWN_HOSTS = os.path.join(MOUNTED, 'known_hosts')
 # What the driver keeps for itself, in the robot's data, which stays when its
 # container is replaced: the key entered in the face card's settings (ssh_key),
 # and the board's identity record (known_hosts) once the board has been seen.
-STORED = os.environ.get('CRUZR_Y1_DRIVER_DIR', '/opt/phanthy-motus/data/cruzr_y1/driver')
+# Its own folder, so that it is never the file the deployment mounts: the
+# deployment's default puts that one in the robot's data too.
+STORED = os.environ.get('CRUZR_Y1_FACE_HELPER_LOGIN_DIR', '/opt/phanthy-motus/data/cruzr_y1/face-helper-login')
 STORED_KEY = os.path.join(STORED, 'ssh_key')
 STORED_KNOWN_HOSTS = os.path.join(STORED, 'known_hosts')
 # A step on the board takes under a second, except the start, which may wait

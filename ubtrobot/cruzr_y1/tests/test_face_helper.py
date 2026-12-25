@@ -319,16 +319,31 @@ class HelperTests(HelperCase):
     def test_with_no_device_connected_nothing_is_sent_and_the_reason_is_given(self):
         board, seen = self.board_with_devices(b'List of devices attached\n')
         result = board.adb('shell', 'ls')
-        self.assertEqual(125, result.returncode)
-        self.assertEqual(b'screen_not_found:set_FACE_HELPER_SCREEN', result.stderr)
+        self.assertEqual((125, b'screen_not_found:no_device_connected'), (result.returncode, result.stderr))
         self.assertEqual([['adb', 'devices']], seen)
+        # And that is what a request is answered by, not a bare "unavailable".
+        self.assertEqual('screen_not_found:no_device_connected', board.screen_error('screen_unavailable'))
 
-    def test_with_more_than_one_device_none_is_chosen_and_the_serial_is_asked_for(self):
+    def test_with_more_than_one_device_none_is_chosen_and_the_setting_to_name_the_screen_is(self):
         board, seen = self.board_with_devices(b'List of devices attached\nscreen123\tdevice\nphone456\tdevice\n')
         result = board.adb('shell', 'ls')
-        self.assertEqual(125, result.returncode)
-        self.assertEqual(b'screen_not_found:set_FACE_HELPER_SCREEN', result.stderr)
+        self.assertEqual((125, b'screen_not_found:several_devices:set_CRUZR_Y1_FACE_HELPER_SCREEN'), (result.returncode, result.stderr))
         self.assertEqual([['adb', 'devices']], seen)
+        self.assertEqual('screen_not_found:several_devices:set_CRUZR_Y1_FACE_HELPER_SCREEN', board.screen_error('screen_push_failed'))
+
+    def test_with_the_screen_found_again_a_request_is_answered_by_its_own_error(self):
+        board, seen = self.board_with_devices(b'List of devices attached\n')
+        board.adb('shell', 'ls')
+        board._devices_seen['at'] -= board.DEVICES_CACHE_S + 1
+        seen.clear()
+
+        def run(cmd, **kwargs):
+            seen.append(cmd)
+            listing = b'List of devices attached\nscreen123\tdevice\n' if cmd == ['adb', 'devices'] else b''
+            return subprocess.CompletedProcess(cmd, 0 if cmd == ['adb', 'devices'] else 1, listing, b'')
+        with patch.object(board.subprocess, 'run', side_effect=run):
+            self.assertEqual(1, board.adb('shell', 'ls').returncode)
+        self.assertEqual('screen_unavailable', board.screen_error('screen_unavailable'))
 
     def test_a_device_that_is_offline_or_unauthorised_does_not_count_as_connected(self):
         board, seen = self.board_with_devices(b'List of devices attached\nscreen123\toffline\nphone456\tunauthorized\n')
@@ -347,7 +362,7 @@ class HelperTests(HelperCase):
                 raise subprocess.TimeoutExpired('adb', 10)
             return subprocess.CompletedProcess(cmd, 0, b'List of devices attached\nscreen123\tdevice\n', b'')
         with patch.object(board.subprocess, 'run', side_effect=run):
-            self.assertEqual(125, board.adb('shell', 'ls').returncode)
+            self.assertEqual((125, b'screen_not_found:adb_did_not_answer'), (lambda result: (result.returncode, result.stderr))(board.adb('shell', 'ls')))
             self.assertEqual([['adb', 'devices']], seen)
             board.adb('shell', 'ls')
         self.assertEqual(['adb', '-s', 'screen123', 'shell', 'ls'], seen[2])

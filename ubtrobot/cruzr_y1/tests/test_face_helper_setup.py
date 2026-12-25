@@ -392,6 +392,29 @@ class WhatTheAgentDoes(unittest.TestCase):
         self.assertEqual([None, None], [other.poll() for other in others])
 
 
+    def test_the_helper_is_known_by_what_was_written_down_when_it_was_started(self):
+        found = self.agent.start(self.port, self.home)
+        with open(self.agent.path(self.agent.NOTE, self.home)) as handle:
+            number, started = handle.read().split()
+        self.assertEqual((str(found['pid']), self.agent.identity(found['pid'])[0]), (number, started))
+
+    def test_a_process_that_only_has_the_helper_s_number_is_left_alone(self):
+        # After a reboot of the board, the number may belong to a process that has nothing to do with the helper.
+        other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        self.addCleanup(other.kill)
+        with open(self.agent.path(self.agent.NOTE, self.home), 'w') as handle:
+            handle.write('%d 1\n' % other.pid)
+        after = self.agent.stop(self.port, self.home)
+        self.assertEqual(('', None), (after['pid'], other.poll()))
+
+    def test_what_was_written_down_for_a_helper_that_is_gone_is_not_taken_for_one_that_runs(self):
+        # A number that no process has now.
+        with open(self.agent.path(self.agent.NOTE, self.home), 'w') as handle:
+            handle.write('%d 1\n' % (2 ** 22 + 12345))
+        self.assertEqual('', self.agent.state(self.port, self.home)['pid'])
+        self.assertEqual([], self.agent.helper_pids(self.home))
+
+
 @unittest.skipUnless(shutil.which('ssh-keygen'), 'a key that is kept is checked with ssh-keygen')
 class AKeyEnteredInTheSettings(unittest.TestCase):
     """The private key a user pastes into the face card's settings, and how the driver keeps it."""
@@ -459,3 +482,4 @@ class AKeyEnteredInTheSettings(unittest.TestCase):
         for line in locked_text.splitlines():
             self.assertNotIn(line.strip(), failed.exception.reason)
         self.assertFalse(os.path.exists(self.stored_key))
+

@@ -44,11 +44,14 @@ HELPER_URL = os.environ.get('CRUZR_Y1_FACE_HELPER_URL', 'http://192.168.1.112:18
 HELPER_TIMEOUT = 30
 # The helper's program, as it ships with the driver, to be put on the motion board.
 HELPER_PROGRAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'face_helper', 'face_file_helper.py')
-# The token brought back from the motion board once the helper was set up from
-# the driver, with one set-up at a time. A token file on this host is used
-# instead, and then none of this is touched.
+# The helper as set up from the driver: the token brought back from the motion
+# board and kept from then on, and what became of the last set-up, for info to
+# tell. One set-up at a time. A token file on this host is used instead, and
+# then none of this is touched.
 _setting_up = threading.Lock()
 _token_from_driver = None
+_state_lock = threading.Lock()
+_helper_state = 'not_set_up'
 
 
 def inspect_mp4(data):
@@ -135,7 +138,11 @@ def driver_token():
 
 
 def from_driver_token():
-    """The helper's token, setting the helper up from the driver once; it is kept from then on."""
+    """The helper's token, setting the helper up from the driver once; it is kept from then on.
+
+    Only the thread of a background set-up comes here: setting the helper up
+    means logins on the motion board, which can take longer than a call may last.
+    """
     with _setting_up:
         global _token_from_driver
         if _token_from_driver is None:
@@ -143,12 +150,61 @@ def from_driver_token():
         return _token_from_driver
 
 
-def helper_token():
-    """The helper's token, with the helper set up from the driver when no token was put here by hand.
+def helper_stand():
+    """How the helper stands, as far as this driver knows: 'ready', 'setting_up',
+    'not_set_up' before any try, or 'not_set_up:' with the reason after one that failed."""
+    if os.path.isfile(TOKEN_FILE) or driver_token() is not None:
+        return 'ready'
+    with _state_lock:
+        return _helper_state
 
-    A token file on this host is used as it is. Without one, the helper is
-    put on the motion board by the driver, and the token it keeps there is
-    brought back and held in memory.
+
+def _set_up_helper():
+    """Set the helper up from the driver, and keep what became of it for info to tell."""
+    global _helper_state
+    try:
+        from_driver_token()
+    except HelperSetupError as exc:
+        with _state_lock:
+            _helper_state = 'not_set_up:' + exc.reason
+    else:
+        with _state_lock:
+            _helper_state = 'ready'
+
+
+def see_to_helper(again):
+    """Set the helper up from the driver in the background, unless that is being done already.
+
+    A set-up that failed is tried again only when again is True: when the card
+    starts, never because info was asked, so that info keeps telling why it
+    failed. Returns True when a set-up is going on.
+    """
+    global _helper_state
+    if os.path.isfile(TOKEN_FILE) or driver_token() is not None:
+        return False
+    with _state_lock:
+        if _helper_state == 'setting_up':
+            return True
+        if not again and _helper_state.startswith('not_set_up:'):
+            return False
+        _helper_state = 'setting_up'
+    try:
+        threading.Thread(target=_set_up_helper, daemon=True).start()
+    except RuntimeError:
+        # No thread could be started; the next start or info tries again.
+        with _state_lock:
+            _helper_state = 'not_set_up'
+        raise
+    return True
+
+
+def helper_token():
+    """The helper's token, for an upload or a delete.
+
+    A token file on this host is used as it is. Without one, the token the
+    driver brought back from the motion board is used. When the helper was not
+    set up yet, nothing waits for that here: a set-up is started in the
+    background, and the call is refused to be made again.
     """
     if os.path.isfile(TOKEN_FILE):
         try:
@@ -159,19 +215,33 @@ def helper_token():
         if not re.fullmatch(r'[0-9a-f]{64}', token):
             raise RuntimeError('face_helper_token_invalid')
         return token
-    try:
-        return from_driver_token()
-    except HelperSetupError as exc:
-        raise RuntimeError('face_helper_not_set_up:' + exc.reason) from None
+    token = driver_token()
+    if token is not None:
+        return token
+    # Setting the helper up means logins on the motion board, which can take
+    # longer than a call may last: it is left to the background, and this call
+    # is refused. What is told is how the helper stood: that a set-up is going
+    # on, or why the last one failed.
+    stand = helper_stand()
+    reason = stand.partition(':')[2] or ('setting_up' if stand == 'not_set_up' else stand)
+    see_to_helper(again=True)
+    raise RuntimeError('face_helper_not_set_up:' + reason) from None
 
 
 def helper_gone():
-    """Forget the token from the motion board, as the helper there is gone. True when there was one."""
-    global _token_from_driver
+    """Forget the helper as it was set up from the driver: it is gone from the
+    motion board, or is to be set up again with another key. True when its token was kept.
+
+    What was told of it is forgotten with it: the helper is not set up now,
+    whatever became of the set-up before.
+    """
+    global _token_from_driver, _helper_state
     with _setting_up:
         known = _token_from_driver is not None
         _token_from_driver = None
-        return known
+    with _state_lock:
+        _helper_state = 'not_set_up'
+    return known
 
 
 def helper(method, name, body=None):
@@ -191,8 +261,9 @@ def helper(method, name, body=None):
             raise RuntimeError('face_helper_rejected:' + str(code or 'http_' + str(exc.code))) from None
         except urllib.error.URLError as exc:
             # Nothing listens on the helper's port: with a reboot of the
-            # motion board the helper is gone. It is set up again, once, and
-            # only when nothing was sent, so that a transfer is never repeated.
+            # motion board the helper is gone. Its set-up is started again in
+            # the background, and only when nothing was sent, so that a
+            # transfer is never repeated; the call itself is refused.
             if attempt == 1 and isinstance(exc.reason, ConnectionRefusedError) and helper_gone():
                 continue
             raise RuntimeError('face_helper_unreachable:' + type(exc).__name__) from None
@@ -217,54 +288,12 @@ class FacePlugin:
         if any(name in BUILTIN for name in custom) or len(set(custom)) != len(custom):
             raise ValueError('face_custom_names_invalid')
         self.configured = tuple(custom)
-        # What became of setting the helper up from the driver, for a host
-        # with no token file: 'setting_up', 'ready', 'not_set_up' before any
-        # try, or 'not_set_up:' with the reason after one that failed.
-        self._helper = 'not_set_up'
-        self._set_up_running = False
-
-    def _set_up_helper(self):
-        try:
-            from_driver_token()
-        except HelperSetupError as exc:
-            self._helper = 'not_set_up:' + exc.reason
-        else:
-            self._helper = 'ready'
-        finally:
-            self._set_up_running = False
-
-    def _see_to_helper(self, again):
-        """Set the helper up from the driver in the background: a motion board that
-        cannot be reached must not hold up the start of the card, or its info.
-
-        A set-up that failed is tried again when the card starts, never because
-        info was asked: info keeps telling why it failed.
-        """
-        if self._set_up_running or driver_token() is not None or os.path.isfile(TOKEN_FILE):
-            return
-        if not again and self._helper.startswith('not_set_up:'):
-            return
-        self._set_up_running = True
-        self._helper = 'setting_up'
-        thread = threading.Thread(target=self._set_up_helper, daemon=True)
-        try:
-            thread.start()
-        except RuntimeError:
-            self._set_up_running = False
-            raise
-        return thread
-
-    def _helper_state(self):
-        """How the helper stands, as far as this card knows."""
-        if driver_token() is not None or os.path.isfile(TOKEN_FILE):
-            return 'ready'
-        return self._helper
 
     def _take_settings(self, args):
         """Take what was saved in the card's settings. It is sent when it is saved, and again at every start."""
         given = args.get('board_key')
         if not isinstance(given, str) or not given.strip():
-            return {'state': 'idle', 'helper': self._helper_state()}
+            return {'state': 'idle', 'helper': helper_stand()}
         try:
             changed = store_key(given)
         except HelperSetupError as exc:
@@ -273,10 +302,9 @@ class FacePlugin:
         if changed:
             # What was set up with the key there was before, if anything, is not kept.
             helper_gone()
-            self._helper = 'not_set_up'
         # Whether the board accepts the key is found out now, in the background.
-        self._see_to_helper(True)
-        return {'state': 'completed', 'helper': self._helper_state()}
+        see_to_helper(again=True)
+        return {'state': 'completed', 'helper': helper_stand()}
 
     def registered(self):
         try:
@@ -342,10 +370,12 @@ class FacePlugin:
                             'description': '登录运控板的私钥，在卡片的设置窗口里填写。'}})
         schema.update({'x-resource': 'face', 'x-is-dangerous': False})
         definition = tool('face', 'actuator', 'Y1 头部表情屏：按名称显示或删除表情，上传自定义表情动画，用 list 查询名称。急停或故障期间不更换表情。', schema)
-        # The card's settings, under its gear button. The private key is a
-        # secret: the field is masked, and never packed into a shared solution.
+        # The card's settings, behind the button next to it in the canvas's list
+        # of cards: one place for them all, as this card is one of a kind on a
+        # canvas. The private key is a secret: the field is masked, and never
+        # packed into a shared solution.
         definition['configSchema'] = {'type': 'object', 'properties': {
-            'board_key': {'type': 'string', 'format': 'password', 'scope': 'instance',
+            'board_key': {'type': 'string', 'format': 'password', 'scope': 'shared',
                           'description': '登录运控板的私钥。打开私钥文件，复制全部内容粘贴到这里，保存后卡片用它登录运控板、安装传送服务。'}}}
         return definition
 
@@ -385,7 +415,7 @@ class FacePlugin:
         if action == 'list':
             return {'state': 'idle', 'expressions': self.catalog()}
         if action in ('start', 'info'):
-            self._see_to_helper(action == 'start')
+            see_to_helper(action == 'start')
             try:
                 status = self.worker.call('face.status')
                 if not isinstance(status, dict):
@@ -394,8 +424,8 @@ class FacePlugin:
             except Exception as exc:
                 return {'state': 'error', 'error': str(exc)}
             if action == 'start':
-                return {'state': 'ready', 'expressing': expressing, 'helper': self._helper_state()}
-            return {'state': 'idle', 'expressing': expressing, 'helper': self._helper_state(),
+                return {'state': 'ready', 'expressing': expressing, 'helper': helper_stand()}
+            return {'state': 'idle', 'expressing': expressing, 'helper': helper_stand(),
                     'helper_key': key_source(), 'expressions': self.catalog()}
         try:
             if action == 'config':

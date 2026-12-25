@@ -7,22 +7,26 @@ done on the board, it logs in as the maintenance account and runs this program
 there: `python3 - <step> <port>`, with this file on its standard input. Nothing
 of it stays on the board.
 
-It changes only two things: the helper's program, kept at
-~/driver-face-helper/face_file_helper.py, and helper processes that were
-started from that program. A helper put on the board by other means is left
-alone. The helper's own files, its token and its record of what it installed
-under ~/face-helper, are read here and written by the helper itself.
+It changes only two things. One is the helper's program, kept at
+~/driver-face-helper/face_file_helper.py. The other is the helper it started
+itself: when it starts one, it writes the process's number and the moment it
+started down in ~/driver-face-helper/started.txt, and a process counts as that
+helper only while both are the ones written down. So a process that merely got
+the same number later is never touched, and a helper put on the board by other
+means is left alone. The helper's own files, its token and its record of what
+it installed under ~/face-helper, are read here and written by the helper
+itself.
 
 Every step ends by printing one line of JSON with what it found on the board:
 
   digest  SHA-256 of the program there, or "none" when there is none
-  pid     process id of a helper started from that program, or ""
+  pid     number of the helper the agent started, or "" when it does not run
   port    "in_use" when something on the board listens on the helper's port
   token   the helper's token, or "" when the board has none
 
-The steps are: check, which reports; stop, which ends the helpers started from
-the program; and start, which starts one when none runs and the port is free,
-and waits until it listens.
+The steps are: check, which reports; stop, which ends the helper the agent
+started; and start, which starts one when it does not run and the port is
+free, and waits until it listens.
 """
 import hashlib
 import json
@@ -33,9 +37,11 @@ import subprocess
 import sys
 import time
 
-# Both under the maintenance account's home. The driver writes the program to
+# All under the maintenance account's home. The driver writes the program to
 # the first path before it asks for the start step.
 PROGRAM = 'driver-face-helper/face_file_helper.py'
+# Where the agent writes down the helper it started.
+NOTE = 'driver-face-helper/started.txt'
 # Where the helper keeps its token, however the helper was started.
 TOKEN = 'face-helper/token'
 # How long to wait for a started helper to listen on its port.
@@ -48,20 +54,43 @@ def path(name, home=None):
     return os.path.join(home or os.path.expanduser('~'), *name.split('/'))
 
 
-def helper_pids(program):
-    """The processes that were started as `python3 <program>`."""
-    found = []
-    for entry in os.listdir('/proc'):
-        if not entry.isdigit():
-            continue
-        try:
-            with open('/proc/' + entry + '/cmdline', 'rb') as handle:
-                words = handle.read().split(b'\0')
-        except OSError:
-            continue
-        if len(words) > 1 and os.path.basename(words[0]).startswith(b'python') and words[1] == program.encode():
-            found.append(int(entry))
-    return found
+def identity(pid):
+    """When a process started and whether it still runs, as the system tells it.
+
+    None when there is no such process or it cannot be seen. The second value
+    is the process's state, which is 'Z' for one that has ended and only waits
+    to be collected.
+    """
+    try:
+        with open('/proc/%d/stat' % pid) as handle:
+            fields = handle.read().rsplit(') ', 1)[1].split()
+    except (OSError, ValueError):
+        return None
+    if len(fields) < 20:
+        return None
+    return fields[19], fields[0]
+
+
+def helper_pids(home=None):
+    """The helper the agent started, while it runs: the process it wrote down when it started it."""
+    try:
+        with open(path(NOTE, home)) as handle:
+            number, started = handle.read().split()
+    except (OSError, ValueError):
+        return []
+    pid = int(number)
+    found = identity(pid)
+    if found is None or found[1] == 'Z' or found[0] != started:
+        # Gone, ended but not yet collected, or another process that only has the number.
+        return []
+    return [pid]
+
+
+def note_down(pid, home=None):
+    """Write down the helper that was just started: its number, and when it started."""
+    found = identity(pid)
+    with open(path(NOTE, home), 'w') as handle:
+        handle.write('%d %s\n' % (pid, found[0] if found else '-'))
 
 
 def listening(port):
@@ -89,31 +118,29 @@ def digest_of(program):
 
 def state(port, home=None):
     """What is on the board."""
-    program = path(PROGRAM, home)
-    running = helper_pids(program)
+    running = helper_pids(home)
     try:
         with open(path(TOKEN, home)) as handle:
             token = handle.read().strip()
     except (OSError, UnicodeDecodeError):
         token = ''
-    return {'digest': digest_of(program), 'pid': running[0] if running else '',
+    return {'digest': digest_of(path(PROGRAM, home)), 'pid': running[0] if running else '',
             'port': 'in_use' if listening(port) else 'free', 'token': token}
 
 
 def stop(port, home=None):
-    """End the helpers started from the program, and wait until they are gone and their port is free."""
-    program = path(PROGRAM, home)
-    ended = bool(helper_pids(program))
-    for ending in (signal.SIGTERM, signal.SIGKILL):
-        for pid in helper_pids(program):
+    """End the helper the agent started, and wait until it is gone and its port is free."""
+    ending = helper_pids(home)
+    for way in (signal.SIGTERM, signal.SIGKILL):
+        for pid in helper_pids(home):
             try:
-                os.kill(pid, ending)
+                os.kill(pid, way)
             except OSError:
                 pass
         deadline = time.monotonic() + STOP_WAIT_S
-        while helper_pids(program) and time.monotonic() < deadline:
+        while helper_pids(home) and time.monotonic() < deadline:
             time.sleep(0.05)
-    if ended:
+    if ending:
         # The system lets go of the port a moment after the helper is gone.
         deadline = time.monotonic() + LISTEN_WAIT_S
         while listening(port) and time.monotonic() < deadline:
@@ -122,18 +149,19 @@ def stop(port, home=None):
 
 
 def start(port, home=None, screen=''):
-    """Start the helper when none started by the driver runs and its port is free; wait until it listens.
+    """Start the helper when the agent's helper does not run and its port is free; wait until it listens.
 
     screen is the head screen's adb serial for a board that has more than one
     adb device; it is empty where the screen is the only one.
     """
-    program = path(PROGRAM, home)
-    if not helper_pids(program) and not listening(port):
+    if not helper_pids(home) and not listening(port):
         # In a session of its own and tied to nothing of the login that
         # started it, so that it goes on when the login ends.
-        subprocess.Popen([sys.executable, program], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True,
-                         env=dict(os.environ, FACE_HELPER_SCREEN=screen) if screen else None)
+        process = subprocess.Popen([sys.executable, path(PROGRAM, home)], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   start_new_session=True, close_fds=True,
+                                   env=dict(os.environ, FACE_HELPER_SCREEN=screen) if screen else None)
+        note_down(process.pid, home)
         deadline = time.monotonic() + LISTEN_WAIT_S
         while not listening(port) and time.monotonic() < deadline:
             time.sleep(0.1)
