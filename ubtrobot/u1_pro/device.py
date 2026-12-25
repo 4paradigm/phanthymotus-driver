@@ -1569,7 +1569,6 @@ class EyeCameraPlugin:
         self._frame_condition = threading.Condition()
         self._latest_jpeg = None
         self._latest_frame_monotonic = None
-        self._frame_sequence = 0
         self._frames = 0
         self._last_error = ""
         self._reader = None
@@ -1667,7 +1666,10 @@ class EyeCameraPlugin:
                 except Exception as close_exc:
                     self._last_error = f"{self._last_error}; stream close failed: {str(close_exc)[:128]}"[:256]
                 self._video_open = False
-            self.running = False
+            with self._frame_condition:
+                self.running = False
+                self._latest_jpeg = None
+                self._latest_frame_monotonic = None
         return self._state()
 
     def stop(self):
@@ -1764,7 +1766,6 @@ class EyeCameraPlugin:
                     return
                 self._latest_frame_monotonic = time.monotonic()
                 self._latest_jpeg = jpeg
-                self._frame_sequence += 1
                 self._frames += 1
                 self._frame_condition.notify_all()
             self._frame_ready.set()
@@ -1789,21 +1790,6 @@ class EyeCameraPlugin:
             self._publish_frame(payload, metadata, timestamp)
         else:
             self._enqueue_frame(payload, metadata, timestamp)
-
-    def wait_for_jpeg(self, after_sequence=None, timeout_s=5.0):
-        deadline = time.monotonic() + max(0.0, float(timeout_s))
-        with self._frame_condition:
-            baseline = self._frame_sequence if after_sequence is None else after_sequence
-            while self._latest_jpeg is None or self._frame_sequence <= baseline:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return None, self._frame_sequence
-                self._frame_condition.wait(timeout=remaining)
-            return self._latest_jpeg, self._frame_sequence
-
-    def frame_sequence(self):
-        with self._frame_condition:
-            return self._frame_sequence
 
     def _state(self):
         result = {

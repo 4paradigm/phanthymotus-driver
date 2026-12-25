@@ -154,7 +154,7 @@ class CaptureTests(unittest.TestCase):
         self.use(patch.object(vision, 'FIRST_FRAME_S', .04))
         stale = time.monotonic()
         for read in (lambda: (True, (stale, self.data)), lambda: (True, None),
-                     lambda: (True, (time.monotonic(), self.data[:-2])),
+                     lambda: (True, (time.monotonic(), self.data[:10])),
                      lambda: (True, (time.monotonic(), b'\xff\xd8bad\xff\xd9'))):
             self.left.latest_frame.side_effect = read
             self.assertEqual(self.call('capture_photo')['code'], 'CAMERA_UNAVAILABLE')
@@ -306,6 +306,15 @@ class CaptureTests(unittest.TestCase):
             self.assertFalse(list(self.videos.iterdir()))
         size, count = 8, 1
         self.assertEqual(self.finish(self.admit(), 'completed')['size'], 8)
+        # Trailing bytes after EOI must not falsely trip resolution-change checks.
+        self.data = jpeg() + b'\x00\x00'
+        self.assertEqual(self.finish(self.admit(), 'completed')['size'], 8)
+        # Falling behind real-time pacing aborts cleanly with RECORD_FAILED and no temp file.
+        with patch.object(vision, 'MAX_GAP_S', -1.0):
+            behind = self.finish(self.admit(), 'error')
+            self.assertEqual(behind['code'], 'RECORD_FAILED', behind)
+            self.assertIn('behind real time', behind['message'])
+            self.assertFalse([p for p in self.videos.iterdir() if p.name.startswith('.')])
 
     @unittest.skipUnless(os.name == 'posix' and vision.ffmpeg_executable(), 'requires POSIX FFmpeg')
     def test_stop_reaps_real_encoder(self):

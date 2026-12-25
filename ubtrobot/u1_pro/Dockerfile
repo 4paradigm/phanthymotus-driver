@@ -30,6 +30,7 @@ RUN test -s /usr/share/keyrings/ros2-archive-keyring.gpg || \
     python3-pip python3-pil pulseaudio-utils ros-humble-rmw-cyclonedds-cpp && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /tmp/u1-requirements.txt
 RUN pip3 install --no-cache-dir -i "${PYPI_MIRROR}" -r /tmp/u1-requirements.txt && rm /tmp/u1-requirements.txt
+# Headless robot base image has no FFmpeg/libx264; install the shared hash-pinned ARM64 wheel for vision_capture MP4 encoding (see README.md for size impact).
 COPY common/requirements.media.lock /tmp/u1-requirements.media.lock
 RUN set -eu; \
     pip3 install --no-cache-dir --no-deps --only-binary=:all: --require-hashes \

@@ -26,6 +26,7 @@ import json
 import os
 import re
 import ssl
+import struct
 import threading
 import time
 import urllib.request
@@ -76,6 +77,37 @@ class FrameSource(Protocol):
 
 
 # -- names and paths ------------------------------------------------------------
+
+def jpeg_dimensions(data):
+    """Read JPEG SOF dimensions without decoding pixels or requiring trailing EOI."""
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) < 4 or bytes(data[:2]) != b"\xff\xd8":
+        return None
+    i = 2
+    while i + 4 <= len(data):
+        if data[i] != 0xFF:
+            return None
+        while i < len(data) and data[i] == 0xFF:
+            i += 1
+        if i >= len(data):
+            return None
+        marker = data[i]
+        i += 1
+        if marker in (0xD9, 0xDA):
+            return None
+        if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+            continue
+        if i + 2 > len(data):
+            return None
+        size = struct.unpack_from(">H", data, i)[0]
+        if size < 2 or i + size > len(data):
+            return None
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                      0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF) and size >= 8:
+            height, width = struct.unpack_from(">HH", data, i + 3)
+            return (width, height) if width > 0 and height > 0 else None
+        i += size
+    return None
+
 
 def validate_filename(name):
     """Return ``(name, None)`` for a legal filename stem, else ``(None, reason)``."""
