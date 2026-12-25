@@ -177,8 +177,8 @@ relying on Gen-4-only controller trajectory file APIs:
   for feedback gaps (`teach.max_gap_ms`, default `400`), raw sample jumps and
   per-joint velocity. Peak acceleration is stored as metadata. Before any
   approach, playback takes the tightest of the rated, drive and controller joint
-  limits, scaled by `teach.max_playback_speed_percent` and
-  `teach.max_playback_accel_percent` (default `100`). It then plans one
+  limits, scaled by `teach.max_playback_speed_percent`
+  (default `30`) and `teach.max_playback_accel_percent` (default `50`). It then plans one
   rest-to-rest rate profile over a smooth path through the recording and streams
   frames sampled from that profile (`rm_movej_canfd(..., follow=False)` at
   `30 Hz`). Commanded joint speed and acceleration therefore stay within those

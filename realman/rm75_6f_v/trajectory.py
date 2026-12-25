@@ -29,7 +29,6 @@ except ModuleNotFoundError as exc:
 
 JOINT_LIMITS_DEG = _hardware.JOINT_LIMITS_DEG
 JOINT_MAX_SPEED_DEG_S = _hardware.JOINT_MAX_SPEED_DEG_S
-JOINT_MAX_ACCEL_DEG_S2 = _hardware.JOINT_MAX_ACCEL_DEG_S2
 
 ARM_DOF = len(JOINT_LIMITS_DEG)
 SAMPLE_MS = 50
@@ -60,8 +59,6 @@ def analyze_trajectory_dynamics(
     rows = [_extract_joint_row(point, limits=limits) for point in points]
     peak_speed = [0.0] * ARM_DOF
     peak_accel = [0.0] * ARM_DOF
-    peak_speed_ratio = 0.0
-    peak_accel_ratio = 0.0
 
     prev_dq: list[float] | None = None
     for idx in range(1, len(rows)):
@@ -70,26 +67,18 @@ def analyze_trajectory_dynamics(
             spd = abs(dq) / dt
             if spd > peak_speed[j]:
                 peak_speed[j] = spd
-            ratio = spd / JOINT_MAX_SPEED_DEG_S[j]
-            if ratio > peak_speed_ratio:
-                peak_speed_ratio = ratio
         if prev_dq is not None:
             for j in range(ARM_DOF):
                 acc = abs(curr_dq[j] - prev_dq[j]) / (dt * dt)
                 if acc > peak_accel[j]:
                     peak_accel[j] = acc
-                a_ratio = acc / JOINT_MAX_ACCEL_DEG_S2[j]
-                if a_ratio > peak_accel_ratio:
-                    peak_accel_ratio = a_ratio
         prev_dq = curr_dq
 
     return {
         "peak_joint_speed_deg_s": [round(v, 3) for v in peak_speed],
         "max_speed_deg_s": round(max(peak_speed, default=0.0), 3),
-        "peak_speed_ratio": round(peak_speed_ratio, 4),
         "peak_joint_accel_deg_s2": [round(v, 3) for v in peak_accel],
         "max_accel_deg_s2": round(max(peak_accel, default=0.0), 3),
-        "peak_accel_ratio": round(peak_accel_ratio, 4),
     }
 
 

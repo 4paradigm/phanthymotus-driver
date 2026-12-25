@@ -109,8 +109,8 @@ class RM75TeachManifestContractTests(unittest.TestCase):
         self.assertIn("stream_hz: 30", config)
         self.assertIn("tracking_tolerance_deg: 5.0", config)
         self.assertIn("max_approach_speed_percent: 10", config)
-        self.assertIn("max_playback_speed_percent: 100", config)
-        self.assertIn("max_playback_accel_percent: 100", config)
+        self.assertIn("max_playback_speed_percent: 30", config)
+        self.assertIn("max_playback_accel_percent: 50", config)
         self.assertIn("max_auto_approach_deg: 10.0", config)
 
         dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
@@ -248,6 +248,47 @@ class RM75TrajectoryStoreTests(unittest.TestCase):
                 speed_ratio, accel_ratio = _peak_frame_ratios(stream.frames, hz, playback)
                 self.assertLessEqual(speed_ratio, 1.0 + 1e-6)
                 self.assertLessEqual(accel_ratio, 1.0 + 1e-6)
+
+    def _stream_with_reads(self, read_s):
+        """Stream a take while each joint read costs `read_s(n)` seconds; return stream and frame index per read."""
+        points = _random_hand_drag(random.Random(3))
+        playback = ServoPlayback("take", points, 1.0)
+        stream = _VirtualStream(30.0, points[0])
+        reads, checks = [], []
+
+        def read(limits=None):
+            reads.append(len(stream.frames))
+            stream.now += read_s(len(reads))
+            return list(stream.frames[-1])
+
+        def preflight(**_):
+            checks.append(len(stream.frames))
+            stream.now += 0.008
+            return {}
+
+        stream.plugin._read_joints = read
+        stream.plugin._preflight = preflight
+        return stream, playback, reads, checks
+
+    def test_feedback_reads_do_not_crowd_the_frame_stream(self):
+        stream, playback, reads, checks = self._stream_with_reads(lambda n: 0.008)
+        self.assertEqual("finished", stream.run(playback))
+        self.assertGreater(len(checks), 2)
+        self.assertGreaterEqual(min(b - a for a, b in zip(reads, reads[1:])), 4)
+        self.assertLessEqual(max(b - a for a, b in zip(reads, reads[1:])), 7)
+        self.assertFalse(set(reads) & set(checks))
+
+    def test_stream_survives_the_measured_read_stall_but_stops_on_a_longer_one(self):
+        stream, playback, _, _ = self._stream_with_reads(lambda n: 0.294 if n == 5 else 0.008)
+        self.assertEqual("finished", stream.run(playback))
+        self.assertEqual([], stream.stops)
+        speed_ratio, accel_ratio = _peak_frame_ratios(stream.frames, 30.0, playback)
+        self.assertLessEqual(max(speed_ratio, accel_ratio), 1.0 + 1e-6)
+
+        stream, playback, _, _ = self._stream_with_reads(lambda n: 0.5 if n == 5 else 0.008)
+        with self.assertRaisesRegex(RuntimeError, "stream stalled"):
+            stream.run(playback)
+        self.assertEqual(["rm_set_arm_slow_stop"], stream.stops)
 
     def test_playback_path_stays_close_to_the_recording(self):
         points = _random_hand_drag(random.Random(6))
@@ -510,6 +551,13 @@ class RM75TeachPluginIntegrationTests(unittest.TestCase):
         self.assertEqual("none", self.teach._drag_state)
         self.assertEqual([], self.teach.dispatch("list_trajectories", {})["trajectories"])
         self.teach._release_arm()
+
+    def test_info_does_not_retry_failed_limit_reads_on_every_call(self):
+        self.teach._cached_kinematic_meta = None
+        with mock.patch.object(self.teach, "_effective_kinematic_limits", side_effect=RuntimeError("no reply")) as read:
+            for _ in range(5):
+                self.teach.dispatch("info", {})
+        self.assertEqual(1, read.call_count)
 
     def test_playback_uses_the_tightest_known_joint_limits(self):
         with mock.patch.object(self.teach, "_query_optional_joint_floats", return_value=None):

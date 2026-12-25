@@ -31,9 +31,10 @@ teach:
   # rm_movej to/from the start pose; never above safety.max_speed_percent.
   max_approach_speed_percent: 10
   # Playback follows the recorded speed, so it is limited by these shares of the joint limits
-  # and not by safety.max_speed_percent.
-  max_playback_speed_percent: 100
-  max_playback_accel_percent: 100
+  # and not by safety.max_speed_percent. Robot runs so far reached 48.6 deg/s and 281 deg/s^2;
+  # raise these only after faster runs have been measured.
+  max_playback_speed_percent: 30
+  max_playback_accel_percent: 50
   max_auto_approach_deg: 10.0
 safety:
   max_speed_percent: 10

@@ -61,13 +61,18 @@ DEFAULT_DATA_DIR = "/opt/phanthy-motus/data/teach/realman"
 DEFAULT_STREAM_HZ = 30.0
 MIN_LOW_FOLLOW_HZ = 10.0
 MAX_LOW_FOLLOW_HZ = 50.0
-DEFAULT_MAX_PLAYBACK_SPEED_PERCENT = 100.0
-DEFAULT_MAX_PLAYBACK_ACCEL_PERCENT = 100.0
+# Close to what has been run on a robot (48.6 deg/s, 281 deg/s^2); see config.yaml.
+DEFAULT_MAX_PLAYBACK_SPEED_PERCENT = 30.0
+DEFAULT_MAX_PLAYBACK_ACCEL_PERCENT = 50.0
 DEFAULT_MAX_APPROACH_SPEED_PERCENT = 10
 DEFAULT_MAX_AUTO_APPROACH_DEG = 10.0
 DEFAULT_MAX_GAP_MS = 400.0
 SERVO_RAMP_S = 0.5
-SERVO_STALL_S = 0.25
+# Joint reads stall for up to 294 ms on the robot. No frame is skipped after a stall.
+SERVO_STALL_S = 0.4
+SERVO_TRACKING_CHECK_S = 0.165
+SERVO_HEALTH_CHECK_S = 0.5
+KINEMATIC_RETRY_S = 30.0
 SERVO_TRACKING_DEG = 5.0
 SERVO_TRACKING_WINDOW_S = 0.8
 SERVO_SETTLE_S = 10.0
@@ -263,6 +268,7 @@ class TeachPlugin:
         self._resume_context: dict | None = None
         self._last_completion: dict | None = None
         self._cached_kinematic_meta: dict | None = None
+        self._kinematic_retry_at = 0.0
         self._shutting_down = False
 
         self.contract_timeout = int(math.ceil(self.max_recording_s / 0.25 + self.motion_timeout_s + 60))
@@ -328,7 +334,7 @@ class TeachPlugin:
                     "type": "string",
                     "enum": list(SPEED_TIERS),
                     "default": "1x",
-                    "description": "回放速度档位（相对原录制速度）：0.25x、0.5x、1x（默认）、1.5x、2x（局部尖峰自动按机械臂速度/加速度上限保形时间缩放，保证平滑执行）",
+                    "description": "回放速度档位（相对原录制速度）：0.25x、0.5x、1x（默认）、1.5x、2x（局部尖峰自动按机械臂速度/加速度上限保形时间缩放；默认上限为关节额定速度的 30%、加速度的 50%，超出部分会放慢）",
                 },
                 "approach_speed": {
                     "type": "string",
@@ -491,11 +497,12 @@ class TeachPlugin:
             and not reserved_by_other
             and not recording
             and active is None
+            and time.monotonic() >= self._kinematic_retry_at
         ):
             try:
                 self._effective_kinematic_limits()
             except Exception:
-                pass
+                self._kinematic_retry_at = time.monotonic() + KINEMATIC_RETRY_S
 
         return {
             "state": state,
@@ -1076,6 +1083,7 @@ class TeachPlugin:
         sent = deque([(time.monotonic(), list(last_commanded))])
         deadline = time.monotonic()
         last_health = deadline
+        last_tracking = -math.inf
         tick_count = 0
 
         while True:
@@ -1108,11 +1116,12 @@ class TeachPlugin:
             while len(sent) > 1 and now - sent[0][0] > SERVO_TRACKING_WINDOW_S:
                 sent.popleft()
 
-            # Check arm health and tracking periodically so TCP round-trips don't starve 30-50 Hz stream.
-            if tick_count % 5 == 0 or now - last_health >= 0.2:
-                if now - last_health >= 0.5:
-                    self._preflight(require_enabled=True)
-                    last_health = now
+            # At most one extra TCP round-trip per frame, each on its own timer, to keep the frame period steady.
+            if now - last_health >= SERVO_HEALTH_CHECK_S:
+                self._preflight(require_enabled=True)
+                last_health = now
+            elif now - last_tracking >= SERVO_TRACKING_CHECK_S:
+                last_tracking = now
                 actual = self._read_joints()
                 sent_targets = [ref_target for _, ref_target in sent]
                 tracking_err = min(
