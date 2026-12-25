@@ -1,0 +1,55 @@
+x-humanoid-omni:
+  image: __IMAGE__
+  container_name: embodied-x-humanoid-omni
+  network_mode: host
+  # Least-privilege container hardening (no privileged mode, no ipc: host):
+  # - CHOWN/FOWNER are needed strictly to grant group-rw (0660, nvidia gid) on
+  #   root-owned /dev/shm/fastrtps_* & sem.fastrtps_* created by body_control.service.
+  # - apparmor:unconfined is required on Ubuntu 24.04 (Jetson Thor) so dbus-send
+  #   can talk to the mounted host /run/dbus/system_bus_socket (docker-default
+  #   AppArmor blocks system D-Bus registration otherwise).
+  # - No /dev mount or device_cgroup_rules needed: all sensors/actuators (including
+  #   optional chest RealSense D455) communicate strictly over loopback ROS 2 DDS.
+  cap_drop:
+    - ALL
+  cap_add:
+    - CHOWN
+    - FOWNER
+  security_opt:
+    - no-new-privileges:true
+    - apparmor:unconfined
+  volumes:
+    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    # Host /dev/shm rw mount is needed solely so host_services.py (with CHOWN/FOWNER)
+    # can grant group-rw (0660 root:nvidia) on root-owned Omni FastDDS SHM/sem files
+    # (`fastrtps_*`, `sem.fastrtps_*`). Single-occupant host assumption: without
+    # `pid: host` the container cannot scope SHM globs by host PID; this assumes
+    # Omni's body_control.service is the only root FastDDS SHM participant on this
+    # Jetson (fleet containers using dds-local.xml have useBuiltinTransports=false
+    # and do not create FastDDS SHM segments). Remove together with the D-Bus mount
+    # below and CHOWN/FOWNER caps if launching `bash omni_run.sh` manually over SSH.
+    - /dev/shm:/dev/shm:rw
+    - /opt/phanthy-motus/data:/opt/phanthy-motus/data
+    # System D-Bus socket for one-click zero-SSH startup of Omni's pre-installed
+    # vendor units (body_control, livox_mid360s, rl_control), matching the pattern
+    # in agilex/bunker-mini/deploy/service.yml.
+    # Security note: mounting the host system D-Bus socket allows systemd Manager
+    # calls from this container (equivalent to host root systemd control); the
+    # operator explicitly requires zero-SSH one-click startup. Mitigations:
+    # MCP binds 127.0.0.1 loopback only, host_services.py checks ALLOWED_HOST_UNITS
+    # and never calls StopUnit/RestartUnit. If you prefer starting `bash omni_run.sh`
+    # over SSH manually, remove this mount and set OMNI_AUTO_START_HOST_SERVICES=0.
+    - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
+  environment:
+    - ROS_DOMAIN_ID=42
+    - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
+    - OMNI_AUTO_START_HOST_SERVICES=${OMNI_AUTO_START_HOST_SERVICES:-1}
+    - PYTHONUNBUFFERED=1
+    - RCUTILS_COLORIZED_OUTPUT=0
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+  restart: always

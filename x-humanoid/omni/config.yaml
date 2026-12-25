@@ -1,0 +1,135 @@
+mcp_port: 15753
+ros_namespace: ""   # Leave empty to auto-use sanitized hostname
+name: "X-humanoid Omni Bundle"
+
+# Robot-side ROS2 stack runs on host domain 0 (loopback 127.0.0.1);
+# Agent Core runs on domain 42 (loopback 127.0.0.1).
+robot_domain_id: 0
+core_domain_id: 42
+
+# One-click host service bootstrap via mounted /run/dbus/system_bus_socket.
+# Strictly idempotent (StartUnit only; never restarts/stops running services).
+# Set OMNI_AUTO_START_HOST_SERVICES=0 to disable.
+host_services:
+  auto_start: true
+  startup_wait_s: 1.5
+  # Enabled by default for zero-SSH Jetson Thor Omni deployments where host
+  # body_control.service (User=root) and rl_control.service (User=nvidia, gid=1000)
+  # share FastDDS SHM/semaphores. Set to match `getent group nvidia` on target host,
+  # or comment out / omit to disable host /dev/shm chmod completely.
+  shm_group_gid: 1000
+  units:
+    - unit: "body_control.service"
+      telemetry_key: "body"
+      # Wait for live /body/status (up to 10s) + 2.0s settle, matching omni_run.sh
+      wait_for_telemetry_s: 10.0
+      after_start_delay_s: 2.0
+    - unit: "livox_mid360s.service"
+      telemetry_key: null
+      after_start_delay_s: 0.5
+    - unit: "rl_control.service"
+      telemetry_key: "motion"
+      # Wait for /hric/motion/status while relaxing new SHM + sem.fastrtps_* permissions
+      wait_for_telemetry_s: 10.0
+      after_start_delay_s: 1.0
+
+plugins:
+  state:
+    enabled: true
+    # Publish rates (Hz) to Agent Core domain 42
+    joints_hz: 10.0
+    imu_hz: 10.0
+    posture_hz: 5.0
+    battery_hz: 2.0
+    motors_hz: 2.0
+    power_board_hz: 2.0
+    remote_hz: 2.0
+    # Posture classification thresholds (degrees from vertical)
+    tilt_warn_deg: 20.0
+    fallen_deg: 45.0
+
+  loco_state:
+    enabled: true
+    hz: 10.0
+    status_topic: "/hric/motion/status"
+    stale_timeout_s: 1.5
+
+  loco:
+    enabled: true
+    cmd_vel_topic: "/hric/robot/cmd_vel"
+    set_mode_service: "/hric/motion/set_motion_mode"
+    sbus_topic: "/sbus_data/event"
+    # Operator confirmation password for protected switch_mode actions
+    # (enable_auto, disable_auto, enter_fixed_pose, return_passive).
+    # Intentionally blank in repo (no hardcoded default) — set directly in the
+    # dashboard switch_mode ⚙ tool-level settings (or OMNI_MODE_SWITCH_PASSWORD env);
+    # when unset, protected switches fail closed.
+    mode_switch_password: ""
+    # Conservative Agent operating limits (vendor LocoMode.yaml max is [-0.5, 1.0], ±0.5, ±1.0 rad/s)
+    max_vx_forward: 0.6
+    max_vx_backward: 0.4
+    max_vy: 0.3
+    max_vyaw_deg: 45.0
+    # Maximum allowed duration for timed move() calls (seconds)
+    max_move_duration_s: 15.0
+    # Safe bounded fallback if a caller omits duration (explicit duration<=0 still enables continuous move)
+    default_move_duration_s: 2.0
+    # Soft-start linear velocity ramp duration (seconds; official manual: no sudden full-stick launch)
+    move_ramp_s: 0.4
+    # Publish rate while executing timed move() (Hz; rl_control timeout is 0.5s)
+    cmd_publish_hz: 20.0
+    # Mode switch & e-stop freshness bounds (measured live on omni-87, 2026-12-25):
+    # - /power/status (~20 Hz): dt min=48.9 ms, p50=50.6 ms, p99=51.7 ms, max=52.15 ms
+    # - /hric/motion/status (~255 Hz): dt min=0.85 ms, p50=2.48 ms, p99=3.71 ms, max=5.45 ms
+    # 0.5 s matches vendor ros_service.yaml cmd_vel_timeout (0.5 s) and sits ~9.6x above
+    # measured /power/status max inter-arrival jitter (~10 missed frames).
+    status_stale_s: 0.5
+    # Dedicated freshness bound for 400-645 Hz /body/status & /body/cmd_ctrl in the
+    # leg-actuation tracking gate (measured /body/status max dt=2.90 ms, p99=2.13 ms;
+    # 0.2 s gives ~69x jitter margin while bounding stale tracking checks tightly).
+    leg_telemetry_stale_s: 0.2
+    max_enter_loco_tilt_deg: 20.0
+    enter_loco_timeout_s: 15.0
+    # Post-transition zero-velocity settle hold before reporting enter_loco completed
+    enter_loco_settle_s: 1.0
+    # FixedPose D-key interpolation ramp & post-ramp settle wait (measured on omni-87:
+    # D pulse 20:11:25.28 -> cmd_ctrl reached FixedPose target at 20:11:27.79, ~2.3-2.5s)
+    fixed_pose_ramp_s: 2.5
+    fixed_pose_settle_s: 2.0
+    # Measured on omni-87 (2026-12-22 rosbag2_2026_12_22-19_57_33):
+    # - Actuated FixedPose max leg tracking error: 0.0791 rad (lying) / 0.0661-0.1354 rad (upright)
+    # - Unactuated / severed-SHM limp error: 0.60-0.65 rad (knee target +0.5585 vs limp -0.04)
+    # 0.25 rad (~14.3 deg) sits ~1.85x above healthy upright and ~2.4x below limp failure.
+    max_fixed_pose_tracking_error_rad: 0.25
+    service_call_timeout_s: 3.0
+
+  lidar:
+    enabled: true
+    # Livox Mid-360s ROS2 topic when livox_mid360s.service is running
+    input_topics:
+      - "/lidar_points"
+      - "/livox/lidar"
+    # Sensor native cadence is ~10 Hz (89-101 ms on omni-87); LidarPlugin applies a 0.85x
+    # jitter margin so slightly early frames are never dropped while keeping depth=1 + single-slot latch.
+    hz: 10.0
+    # Uniformly cap output points so each frame is <= 36 KB (single loopback UDP datagram < 64 KB,
+    # eliminating IP fragmentation and WebSocket queue lag while preserving 360-deg coverage).
+    max_points: 3000
+    # Apply official slam_omini_mid360/humanoid_slam.yaml extrinsic (yaw=180 deg, pitch=+22.5 deg)
+    # + sensor/pointcloud renderer wire alignment so the rendered cloud is upright and level.
+    normalize_orientation: true
+
+  # Optional built-in RealSense D455 bridge (disabled by default: host ships
+  # realsense_camera.service for optional chest D455 units, but omni-87 has no
+  # physical RealSense attached; flip to true on machines equipped with D455).
+  camera:
+    enabled: false
+    # Omni host realsense_camera.service topics on domain 0 (D455)
+    color_topic: "/camera/camera/color/image_raw"
+    color_info_topic: "/camera/camera/color/camera_info"
+    depth_topic: "/camera/camera/depth/image_rect_raw"
+    depth_info_topic: "/camera/camera/depth/camera_info"
+    rgb_hz: 15.0
+    depth_hz: 15.0
+    jpeg_quality: 80
+    stale_timeout_s: 3.0

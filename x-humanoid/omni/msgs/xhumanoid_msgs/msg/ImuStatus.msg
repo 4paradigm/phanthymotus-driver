@@ -1,0 +1,5 @@
+geometry_msgs/Quaternion orientation
+geometry_msgs/Vector3 angular_velocity
+geometry_msgs/Vector3 linear_acceleration
+xhumanoid_msgs/Euler euler
+uint32 error

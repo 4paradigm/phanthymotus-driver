@@ -1,0 +1,6 @@
+# Optional camera RGB JPEG encoding dependency — installed ONLY when building with
+# `--build-arg INSTALL_CAMERA_DEPS=1` (for D455-equipped robots enabling `plugins.camera.enabled: true`).
+# Default image skips this file completely so ros-base's apt numpy 1.21.5 stays untouched and slim.
+# Keep numpy<2 pin when enabled so OpenCV never upgrades ros-base's numpy 1.21.5 and breaks Humble C extensions.
+numpy>=1.21,<2
+opencv-python-headless>=4.8,<4.11
