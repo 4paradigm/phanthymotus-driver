@@ -191,7 +191,25 @@ class ControlOwnershipTests(unittest.TestCase):
 
     def _make_real_whole_body_servo(self):
         import json
+        import sys
+        import types
         from whole_body_servo import WholeBodyServo
+
+        if 'std_msgs.msg' not in sys.modules:
+            try:
+                import std_msgs.msg  # noqa: F401
+            except ImportError:
+                std_msgs = types.ModuleType('std_msgs')
+                std_msgs.__path__ = []
+                std_msgs_msg = types.ModuleType('std_msgs.msg')
+
+                class _String:
+                    data = ''
+
+                std_msgs_msg.String = _String
+                std_msgs.msg = std_msgs_msg
+                sys.modules['std_msgs'] = std_msgs
+                sys.modules['std_msgs.msg'] = std_msgs_msg
 
         class _StubNode:
             def create_subscription(self, msg_type, topic, cb, qos):
@@ -242,6 +260,8 @@ class ControlOwnershipTests(unittest.TestCase):
         try:
             res = servo.dispatch('start', {'input_topic': '/actucore/spatial/cmd'})
             self.assertEqual(res['state'], 'ready')
+            # Refresh simulated sensor timestamp after start (first rclpy import in container can exceed 0.3s)
+            self.ros.raw()
             q0, _, _ = self.bundle.sensors.joint_positions()
             target = list(q0)
             target[4] += 0.005
@@ -264,6 +284,7 @@ class ControlOwnershipTests(unittest.TestCase):
         servo, json_mod = self._make_real_whole_body_servo()
         try:
             self.assertEqual(servo.dispatch('start', {'input_topic': '/actucore/spatial/cmd'})['state'], 'ready')
+            self.ros.raw()
             q0, _, _ = self.bundle.sensors.joint_positions()
             # 1. Preempt inside real start_motion (while real tracker.lock RLock is active) must NOT latch uncertain
             orig_wait = self.bundle.wait_mode_feedback
