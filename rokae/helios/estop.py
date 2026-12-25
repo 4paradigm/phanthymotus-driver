@@ -91,7 +91,8 @@ class HeliosEstop:
         self._last_state = None
         self._last_publish_at = 0.0
         self._topics = [{"topic": f"/{namespace}/state/estop", "format": "data/json"}]
-        self._state_url = os.getenv("HELIOS_STATE_URL") or config.get("state_url")
+        self._default_url = os.getenv("HELIOS_STATE_URL") or config.get("state_url")
+        self._state_url = self._default_url
         self._clients = clients or self._new_clients(self._state_url)
 
     def _new_clients(self, url):
@@ -136,6 +137,7 @@ class HeliosEstop:
         return [tool(
             "estop", "sensor",
             "只读报告 iNex 硬件急停、软件急停和上身关节上电状态。"
+            "source 为 deployment 时读取部署地址，override 表示读取其他地址，不能据此判断运动控制器的急停状态。"
             "work_time 为 iNex 控制服务连续运行时间（秒）。无有效数据时对应字段为 null。",
             topic_out=self._topics,
         )]
@@ -203,12 +205,15 @@ class HeliosEstop:
 
     def payload(self):
         with self._lock:
+            # Motion stays on the deployment endpoint when joints switches.
+            source = "deployment" if self._state_url == self._default_url else "override"
             if not self._running:
-                return {"is_estop": None, "is_remote_estop": None, "is_power_on": None,
+                return {"source": source, "is_estop": None, "is_remote_estop": None, "is_power_on": None,
                         "work_time": None, "state": "idle"}
             snapshot, power, uptime = (client.snapshot() for client in self._clients)
         data = snapshot["estop"] if snapshot["available"] else {}
         return {
+            "source": source,
             "is_estop": data.get("is_estop"),
             "is_remote_estop": data.get("is_remote_estop"),
             "is_power_on": power["power"] if power["available"] else None,

@@ -13,6 +13,7 @@ from common.vendor_runtime import DriverBundle
 from rokae.helios import estop
 from rokae.helios.device import HeliosJoints
 from rokae.helios.estop import HeliosEstop, parse_estop, parse_power
+from rokae.helios.joint_controller import InexJointController
 
 
 def test_estop_source_and_power_flags():
@@ -70,7 +71,7 @@ def test_estop_publishes_changed_state_before_periodic_refresh(monkeypatch):
     card._publish()
     assert samples[-1] == {
         "is_estop": False, "is_remote_estop": False, "is_power_on": False,
-        "work_time": 61, "state": "online",
+        "work_time": 61, "state": "online", "source": "deployment",
     }
     snapshot["received_at_ms"] = 1100
     uptime["age_ms"] = 2000
@@ -162,7 +163,7 @@ def test_estop_stop_failure_releases_node_and_retries_before_restart(estop_ros, 
         source.stop.assert_called_once()
     ros2.executor_core.remove_node.assert_called_once_with(first)
     first.destroy_node.assert_called_once()
-    idle = {"state": "idle", "is_estop": None, "is_remote_estop": None,
+    idle = {"state": "idle", "source": "deployment", "is_estop": None, "is_remote_estop": None,
             "is_power_on": None, "work_time": None}
     assert card.payload() == idle
     assert json.loads(first.create_publisher.return_value.publish.call_args.args[0].data) == idle
@@ -298,6 +299,45 @@ def test_failed_start_rolls_back_both_sources(monkeypatch):
     replacements[4].start.assert_not_called()
 
 
+def test_estop_marks_override_even_when_readings_match(monkeypatch):
+    monkeypatch.delenv("HELIOS_STATE_URL", raising=False)
+    monkeypatch.setattr(estop, "time", SimpleNamespace(monotonic=lambda: 10.0))
+    config = {"state_url": "ws://localhost/deployed"}
+    motion = InexJointController(config["state_url"])
+
+    # No socket or motion session. Both endpoints report identical, fresh data.
+    def clients(url):
+        status = {"available": True, "state": "online",
+                  "estop": {"is_estop": False, "is_remote_estop": False}}
+        return (Mock(url=url, snapshot=Mock(return_value=status)),
+                Mock(url=url, snapshot=Mock(return_value={"available": False})),
+                Mock(url=url, snapshot=Mock(return_value={"available": False})))
+
+    card = HeliosEstop(config, clients=clients(motion.url))
+    monkeypatch.setattr(card, "_new_clients", clients)
+    joints = HeliosJoints(config, on_state_url_change=card.configure_state_url)
+    bundle = DriverBundle([joints, card])
+    samples = []
+    card._publisher = SimpleNamespace(publish=lambda msg: samples.append(json.loads(msg.data)))
+    card._message_type = SimpleNamespace
+    card.start()
+    try:
+        switches = [(None, "deployment"), ("ws://localhost/other", "override"), ("default", "deployment")]
+        for index, (url, source) in enumerate(switches, 1):
+            if url:
+                bundle.dispatch("joints", {"action": "config", "state_url": url})
+            assert motion.url == config["state_url"]
+            assert (joints.client.url == motion.url) == (source == "deployment")
+            card._publish()
+            assert len(samples) == index
+            assert samples[-1] == bundle.dispatch("estop", {"action": "read"})["data"]
+            assert samples[-1]["source"] == source
+            assert samples[-1]["is_estop"] is False
+            assert "ws://" not in json.dumps(samples[-1])
+    finally:
+        card.stop()
+
+
 @pytest.mark.parametrize("use_env_override", [False, True])
 def test_estop_shared_state_url_switches_all_sources(monkeypatch, use_env_override):
     async def scenario():
@@ -365,6 +405,8 @@ def test_estop_shared_state_url_switches_all_sources(monkeypatch, use_env_overri
                     await asyncio.sleep(0.01)
 
             await asyncio.wait_for(check(), 3)
+            expected = "deployment" if endpoint == "primary" else "override"
+            assert (await dispatch("read"))["data"]["source"] == expected
 
         try:
             tools = {tool["name"]: tool for tool in bundle.get_all_tools()}
@@ -398,11 +440,13 @@ def test_estop_shared_state_url_switches_all_sources(monkeypatch, use_env_overri
             assert connections["alternate"] == active
 
             await dispatch("stop")
+            assert card.payload()["source"] == "override"
             await dispatch("config", tool_name="joints", state_url="default")
             assert joints.client.url == joints.scope_client.url == primary
             assert joints.client.snapshot()["state"] == "idle"
             assert joints.scope_client.snapshot()["state"] == "idle"
             assert card.payload()["state"] == "idle"
+            assert card.payload()["source"] == "deployment"
             await dispatch("start")
             await expect_source("primary", "alternate", False, 120)
 

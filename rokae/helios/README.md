@@ -101,10 +101,11 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 ### 急停与上电状态
 
-`estop` 通过 `/rokae_helios/state/estop` 发布 `data/json`，共五个字段。
+`estop` 通过 `/rokae_helios/state/estop` 发布 `data/json`。查看急停状态前先核对 `source`。当它为 `override` 时，即使显示 `online`，也不能据此判断运动控制器的急停状态。
 
 | 字段 | 含义 |
 |---|---|
+| `source` | `deployment` 表示当前订阅地址与启动时的部署地址一致（优先使用 `HELIOS_STATE_URL`），`override` 表示地址不同。停止或断连时仍标记所选地址的来源，不代表连接有效。 |
 | `is_estop` | iNex 硬件急停来源。按 iNex 1.0.9 的 `safety/estop_status` 消息中 `params.source_mask` 第 1 和第 2 位解析 |
 | `is_remote_estop` | iNex 软件急停来源。按同一来源掩码的第 0 位解析 |
 | `is_power_on` | iNex `robot/system_status.powered_mask` 报告双臂、躯干、头部中有任一部件上电 |
