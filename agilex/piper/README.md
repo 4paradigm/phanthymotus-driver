@@ -1,13 +1,13 @@
 # PiPER arm control and monitoring
 
-### Gamepad teleoperation (input-only on start)
+## Gamepad teleoperation (input-only on start)
 
 `teleop_control` is disabled by default. Set `teleop_control.enabled: true`
 in the site configuration to register the card. Connect one same-host
 #937 `data/teleop-gamepad` source to **Teleop Control** (merge order: #937
 provides the `sony/dualsense` producer and public `common/teleop_contract.py`
-gamepad validator; until #937 lands, the temporary fallback delegates wire,
-identity and freshness checks to the existing `common.teleop_contract` helpers).
+gamepad validator; until #937 lands, the temporary envelope fallback uses only
+public `common.teleop_contract` APIs).
 `start` binds the topic for **input monitoring only** without opening CAN,
 running virtual simulation, or sending motion commands (and accepts optional
 `invert_x` / `invert_y` booleans for front-facing operators). Release L1/R1
@@ -72,10 +72,12 @@ and `trace.arms` separately, particularly for unconfirmed stops. There is no
 inter-arm collision detection or synchronized motion. Use only isolated,
 non-overlapping workspaces; never use for common loads.
 
-Migration: unset any leftover `PIPER_TELEOP_SIDE` environment variable (it
-raises a startup error during upgrades or rollbacks) and remove `deadman_side`
-before enabling teleop. Replace separate side instances with one dual card, not
-two single-arm consumers of the same gamepad. Verify physical left/right wiring.
+Migration: unset any leftover `PIPER_TELEOP_SIDE` environment variable (during
+driver startup, `build_plugins` logs a warning and skips registering
+`teleop_control` so `arm_control`, `joints`, `model`, and cameras remain
+available) and remove `deadman_side` before enabling teleop. Replace separate
+side instances with one dual card, not two single-arm consumers of the same
+gamepad. Verify physical left/right wiring.
 
 If teaching is stopped but still owns the arm, use the separate manual
 `teleop_control.exit_teaching_and_hold` action before arming. Both physical

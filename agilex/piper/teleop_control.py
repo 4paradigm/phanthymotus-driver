@@ -106,6 +106,18 @@ def _validate_pair(value, name, *, low_min=None, high_max=None):
     return [low, high]
 
 
+def _req_text(value, name, *, maximum=256):
+    if not isinstance(value, str) or not value or len(value) > maximum:
+        raise ValueError('invalid_' + name)
+    return value
+
+
+def _req_int(value, name, *, minimum=0):
+    if type(value) is not int or not minimum <= value <= (1 << 63) - 1:
+        raise ValueError('invalid_' + name)
+    return value
+
+
 def _validate_required_controls(controls):
     validated = contract.validate_controls(controls)
     axes, buttons = validated.get('axes', {}), validated.get('buttons', {})
@@ -126,14 +138,28 @@ def _validate(frame, clock, now):
         validated = contract.validate_gamepad_input(frame, clock_id=clock, now_ns=now, max_age_ns=MAX_AGE)
         _validate_required_controls(validated.get('controls'))
         return validated
-    # Temporary envelope fallback mirroring PR #937 sony/dualsense wire fields;
-    # delete once #937 lands on main and contract.validate_gamepad_input is available.
-    contract._wire(frame)
+    # Temporary envelope fallback using only public common.teleop_contract APIs;
+    # delete once PR #937 lands on main and contract.validate_gamepad_input is available.
+    if not isinstance(frame, dict):
+        raise ValueError('invalid_message')
+    try:
+        encoded = json.dumps(frame, allow_nan=False, separators=(',', ':'))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('invalid_json') from exc
+    if len(encoded.encode('utf-8')) > contract.MAX_WIRE_BYTES:
+        raise ValueError('message_too_large')
     if frame.get('schema') != contract.COMMAND_SCHEMA or frame.get('kind') != 'gamepad':
         raise ValueError('invalid_gamepad_schema')
-    contract._identity(frame, clock_id=clock)
-    contract._integer(frame.get('last_event_monotonic_ns'), 'last_event_monotonic_ns')
-    contract._fresh(frame['received_monotonic_ns'], now, MAX_AGE)
+    _req_text(frame.get('instance_id'), 'instance_id')
+    _req_text(frame.get('device_id'), 'device_id')
+    if frame.get('clock_id') != clock:
+        raise ValueError('input_clock_mismatch')
+    _req_text(clock, 'clock_id')
+    for key in ('sequence', 'connection_epoch', 'space_epoch', 'received_monotonic_ns', 'last_event_monotonic_ns'):
+        _req_int(frame.get(key), key)
+    _req_int(now, 'now_ns')
+    if not 0 <= now - frame['received_monotonic_ns'] <= MAX_AGE:
+        raise ValueError('input_stale')
     for flag in ('active', 'connected', 'deadman_left', 'deadman_right', 'boost'):
         if type(frame.get(flag)) is not bool:
             raise ValueError('invalid_gamepad_flag')
@@ -286,8 +312,10 @@ class TeleopControl:
         self.tip_offset_z_m = _cfg_num(cfg, 'tip_offset_z_m', TIP_OFFSET_Z_M, 0.0, 0.30)
         self.lin_speed = _cfg_num(cfg, 'linear_speed_m_s', DEFAULT_LIN_SPEED, 0.01, MAX_LIN_SPEED)
         self.ang_speed = _cfg_num(cfg, 'angular_speed_rad_s', DEFAULT_ANG_SPEED, 0.05, MAX_ANG_SPEED)
-        self.boost_lin = _cfg_num(cfg, 'boost_linear_m_s', DEFAULT_BOOST_LIN, self.lin_speed, MAX_LIN_SPEED)
-        self.boost_ang = _cfg_num(cfg, 'boost_angular_rad_s', DEFAULT_BOOST_ANG, self.ang_speed, MAX_ANG_SPEED)
+        self.boost_lin = _cfg_num(cfg, 'boost_linear_m_s', max(DEFAULT_BOOST_LIN, self.lin_speed),
+                                  self.lin_speed, MAX_LIN_SPEED)
+        self.boost_ang = _cfg_num(cfg, 'boost_angular_rad_s', max(DEFAULT_BOOST_ANG, self.ang_speed),
+                                  self.ang_speed, MAX_ANG_SPEED)
         self.lin_accel = _cfg_num(cfg, 'max_linear_accel_m_s2', DEFAULT_LIN_ACCEL, 0.05, 5.0)
         self.ang_accel = _cfg_num(cfg, 'max_angular_accel_rad_s2', DEFAULT_ANG_ACCEL, 0.2, 10.0)
         self.hardware_rate_hz = _cfg_num(cfg, 'hardware_rate_hz', DEFAULT_HW_RATE_HZ, 5.0, 50.0)
@@ -596,6 +624,13 @@ class TeleopControl:
                 driver = self.runtime.connected(cancel_event=self.runtime.cancel)
                 result = exit_teaching_and_hold(driver, on_switch=on_switch, require_permission=check_exit)
                 check_exit()
+            with self.lock:
+                self._record_event(
+                    'teaching_exit',
+                    f'side={self.deadman_side} executed={result.get("executed")} '
+                    f'mode={result.get("control_mode")} firmware={result.get("firmware")} '
+                    f'max_drift={result.get("max_drift_deg")}',
+                )
             return {**result, 'state': 'completed', 'hardware_state': 'disarmed'}
         except BaseException as exc:
             failure = str(exc)
@@ -608,6 +643,8 @@ class TeleopControl:
                 if self._hw_state == 'stop_unconfirmed':
                     self._hw_hold_error = failure
                     self._hw_hold_submitted = False
+                if failure is not None:
+                    self._record_event('teaching_exit_failed', f'side={self.deadman_side} {failure}')
                 self._hw_cancel.clear()
                 self._teaching_exit_thread = None
                 self._teaching_exit_done.set()
@@ -1340,4 +1377,6 @@ class TeleopControl:
                 self._bind(args.get('input_topic'))
                 if not hw_busy:
                     self.apply_viewpoint(invert_x, invert_y)
+                    if self.peer is not None:
+                        self.peer.sync_viewpoint(invert_x, invert_y)
         return self.snapshot_info()

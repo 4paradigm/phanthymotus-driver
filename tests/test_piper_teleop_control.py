@@ -228,12 +228,21 @@ def test_teleop_is_opt_in():
                 bundle.stop_all()
 
 
-def test_legacy_side_cannot_silently_enable_both_buttons(monkeypatch):
+def test_legacy_side_cannot_silently_enable_both_buttons(monkeypatch, capsys):
     with pytest.raises(ValueError, match='deadman_side'):
         pad.TeleopControl(None, {'teleop_control': {'deadman_side': 'left'}})
     monkeypatch.setenv('PIPER_TELEOP_SIDE', 'right')
     with pytest.raises(ValueError, match='PIPER_TELEOP_SIDE'):
         pad.TeleopControl(None, {})
+    with tempfile.TemporaryDirectory() as tmp:
+        bundle = DriverBundle(build_plugins({'data_dir': tmp, 'teleop_control': {'enabled': True}}, 'agilex', None))
+        try:
+            names = {tool['name'] for tool in bundle.get_all_tools()}
+            assert pad.NAME not in names
+            assert {'arm_control', 'joints', 'model'} <= names
+            assert 'PIPER_TELEOP_SIDE' in capsys.readouterr().out
+        finally:
+            bundle.stop_all()
 
 
 def test_single_arm_accepts_either_deadman(input_env):
@@ -756,6 +765,7 @@ def test_teaching_exit_is_explicit_and_only_on_teleop(monkeypatch):
         env.sdk.calls.clear()
         assert not env.bundle.dispatch(pad.NAME, args)['executed']
         assert env.sdk.calls == []
+        assert 'teaching_exit' in [e['event'] for e in env.card.snapshot_info()['recent_events']]
     finally:
         env.cleanup()
 
@@ -1385,6 +1395,22 @@ def test_invalid_teleop_config_rejected(bad_cfg):
         pad.TeleopControl(SimpleNamespace(ctx_core=object(), executor_core=Mock()), config)
 
 
+def test_high_base_speed_without_explicit_boost_uses_speed_as_boost_floor():
+    base = yaml.safe_load((Path(pad.__file__).parent / 'config.yaml').read_text())
+    teleop_cfg = {
+        k: v for k, v in base['teleop_control'].items()
+        if k not in ('boost_linear_m_s', 'boost_angular_rad_s')
+    }
+    teleop_cfg.update(linear_speed_m_s=0.20, angular_speed_rad_s=0.70)
+    card = pad.TeleopControl(SimpleNamespace(ctx_core=object(), executor_core=Mock()),
+                             {**base, 'teleop_control': teleop_cfg})
+    assert card.boost_lin == 0.20
+    assert card.boost_ang == 0.70
+    with pytest.raises(ValueError, match='boost_linear_m_s'):
+        pad.TeleopControl(SimpleNamespace(ctx_core=object(), executor_core=Mock()),
+                          {**base, 'teleop_control': {**teleop_cfg, 'boost_linear_m_s': 0.16}})
+
+
 @pytest.mark.parametrize('fault', ['stale', 'disabled', 'error'])
 def test_hardware_gripper_fault_during_motion_stops_arm(monkeypatch, fault):
     env = _make_hw_env(monkeypatch, {'hardware_gripper_enabled': True})
@@ -1970,6 +1996,7 @@ def test_diagnose_accepts_both_enabled_and_disabled_teleop_rollback(monkeypatch)
                         report = diagnose.diagnose('http://fake/mcp')
                     assert report['passed'], report['errors']
                     assert ('teleop_control' in report['cards']) is enabled
+                    assert report['teleop_control_registered'] is enabled
                 finally:
                     for plugin in plugins:
                         plugin.stop()

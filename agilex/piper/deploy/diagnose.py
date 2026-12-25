@@ -80,6 +80,7 @@ def diagnose(endpoint, photos=0):
         unexpected = set(cards) - expected - {"teleop_control"}
         if missing or unexpected:
             raise RuntimeError(f"Production tools mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}")
+        report["teleop_control_registered"] = "teleop_control" in cards
         return cards
     cards = check("cards", check_cards)
     def snapshot(key):

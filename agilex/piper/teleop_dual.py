@@ -43,6 +43,9 @@ class _DualPeerLink:
     def detach_shared_input(self):
         self._peer().detach_shared_input()
 
+    def sync_viewpoint(self, invert_x, invert_y):
+        self._peer().apply_viewpoint(invert_x, invert_y)
+
 
 class DualTeleopControl:
     def __init__(self, ros, config, runtime):
@@ -180,9 +183,6 @@ class DualTeleopControl:
                     raise RuntimeError('Retry stop before restarting dual teleop.')
             if action == 'start':
                 self.left.dispatch(action, forwarded)
-                with self.lock:
-                    if self.left.hardware_state() == self.right.hardware_state() == 'disarmed':
-                        self.right.apply_viewpoint(self.left.invert_x, self.left.invert_y)
                 return self._info()
             if action not in ('arm', 'exit_teaching_and_hold'):
                 raise ValueError('Unsupported dual teleop action')

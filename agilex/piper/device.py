@@ -1,6 +1,7 @@
 """Ten focused cards on one shared PiPER runtime and CAN connection."""
 from dataclasses import asdict
 import math
+import os
 import time
 
 from agilex.piper.cards import TITLES, build_tools
@@ -260,14 +261,18 @@ def build_plugins(config, namespace, ros2):
     if type(enabled) is not bool:
         raise ValueError('teleop_control.enabled must be a boolean')
     if enabled:
-        from agilex.piper.teleop_control import TeleopControl
-
-        mode = teleop_cfg.get('mode', 'single')
-        if mode == 'dual':
-            from agilex.piper.teleop_dual import DualTeleopControl
-            plugins.append(DualTeleopControl(ros2, config, runtime))
-        elif mode == 'single' and 'arms' not in teleop_cfg:
-            plugins.append(TeleopControl(ros2, config, runtime=runtime))
+        if 'PIPER_TELEOP_SIDE' in os.environ:
+            print('[teleop_control] WARNING: PIPER_TELEOP_SIDE is retired; teleop_control not registered. '
+                  'Remove PIPER_TELEOP_SIDE and use one driver with teleop_control.mode: dual.', flush=True)
         else:
-            raise ValueError('Invalid teleop mode or arms configuration')
+            from agilex.piper.teleop_control import TeleopControl
+
+            mode = teleop_cfg.get('mode', 'single')
+            if mode == 'dual':
+                from agilex.piper.teleop_dual import DualTeleopControl
+                plugins.append(DualTeleopControl(ros2, config, runtime))
+            elif mode == 'single' and 'arms' not in teleop_cfg:
+                plugins.append(TeleopControl(ros2, config, runtime=runtime))
+            else:
+                raise ValueError('Invalid teleop mode or arms configuration')
     return plugins
