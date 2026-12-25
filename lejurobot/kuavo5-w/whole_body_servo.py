@@ -97,7 +97,8 @@ MAX_OBS_AGE_MS = 300
 MAX_COMMAND_TTL_MS = 300
 MAX_MSG_BYTES = 16384
 
-# Speed caps (estimated conservative defaults well below Kuavo URDF motor velocity
+# Speed caps (conservative defaults well below Kuavo URDF motor velocity limits;
+# backed by Kuavo 5-W #026 free-space lag measurements at speed=0.8: arm 0.116 rad, torso 0.075 rad)
 # limits; head yaw/pitch 0.45/0.35 rad/s match head_servo.DEFAULT_MAX_WZ/DEFAULT_MAX_WY).
 # Hard ceilings prevent config typos from commanding unsafe per-tick step jumps into
 # mechanical stops; head ceilings import head_servo.HARD_MAX_YAW/PITCH_DEG_S (50/40 deg/s).
@@ -630,25 +631,31 @@ class WholeBodyServo:
             _finish_leases(all_leases, "preempted")
             raise InterruptedError("whole_body_servo superseded during start_motion")
 
-    def _check_live_ownership_locked(self) -> None:
+    def _check_live_ownership(
+        self,
+        leases: dict[str, str],
+        epoch: int,
+        generation: object,
+    ) -> None:
+        """Check live ownership outside self._lock to preserve lock order: tracker.lock -> _pub_lock -> _lock."""
         if self._dry_run:
             return
-        if self._epoch != getattr(self.bundle, "_stop_epoch", 0):
+        if epoch != getattr(self.bundle, "_stop_epoch", 0):
             raise InterruptedError("whole_body_servo superseded by stop")
-        if not self._leases:
+        if not leases:
             return
         tracker = getattr(self.bundle, "tracker", None)
         if tracker is not None and hasattr(tracker, "current"):
-            for ch, aid in self._leases.items():
+            for ch, aid in leases.items():
                 if not tracker.current(ch, aid):
                     raise InterruptedError(f"whole_body_servo ownership on {ch} was cancelled")
         state = getattr(self.bundle, "state", None)
         if state is not None and hasattr(state, "require_motion"):
             state.require_motion((CARD_CONTROL_MODE,))
         ros1 = getattr(self.bundle, "ros1", None)
-        if ros1 is not None and self._generation is not None:
+        if ros1 is not None and generation is not None:
             conn = getattr(ros1, "connection", None)
-            if conn is not None and conn != (True, self._generation):
+            if conn is not None and conn != (True, generation):
                 raise ConnectionError("ROS 1 connection changed during whole_body_servo")
 
     def tool(self) -> dict:
@@ -1170,9 +1177,12 @@ class WholeBodyServo:
                                 }
                         if tick_out.reason != prev_reason:
                             _log(f"tick verdict={tick_out.verdict.value} reason={tick_out.reason}")
+                check_snap = None
                 with self._lock:
                     if self._sink is sink and not self._paused and self._session == session and self._leases:
-                        self._check_live_ownership_locked()
+                        check_snap = (dict(self._leases), self._epoch, self._generation)
+                if check_snap is not None:
+                    self._check_live_ownership(*check_snap)
             except InterruptedError as exc:
                 release_session = None
                 with self._lock:
@@ -1289,9 +1299,12 @@ class WholeBodyServo:
             self._acquire_leases(vals, expected_session=session)
             return
         with self._lock:
-            self._check_live_ownership_locked()
+            check_snap = (dict(self._leases), self._epoch, self._generation)
             last_pub = self._last_published_q
             sink = self._sink
+        self._check_live_ownership(*check_snap)
+        # Hardware-side slew clamp against raw _last_published_q bridges any gap between an
+        # out-of-band measured head start and ControlSink's soft-clamped rebase baseline.
         if last_pub is not None and sink is not None and sink.descriptor.max_delta_per_step is not None:
             deltas = sink.descriptor.max_delta_per_step
             for idx in range(DOF):

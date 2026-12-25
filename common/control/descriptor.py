@@ -9,6 +9,10 @@ Validation is strict and names the offending field. A descriptor is written by
 hand once per driver and then drives motors forever; a silent typo in it is not
 a bug that shows up as an exception somewhere, it is a robot moving to the
 wrong place. `parse_descriptor` therefore rejects rather than defaults.
+
+Optional spatial metadata fields (`urdf_topic`, `floor_z_m`, `support_radius_m`,
+`disabled_collision_pairs`, `groups[].cost_tier`) are strictly validated when
+present and preserved on `Descriptor.raw` / `Group.raw` for upstream consumers.
 """
 
 from __future__ import annotations

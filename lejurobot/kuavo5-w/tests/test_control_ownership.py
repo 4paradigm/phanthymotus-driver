@@ -225,6 +225,7 @@ class ControlOwnershipTests(unittest.TestCase):
                 return _Pub()
 
         servo = WholeBodyServo(self.bundle, node=_StubNode())
+        self.bundle.whole_body_servo = servo
         # Provide runtime URDF head limits on the test harness so _get_verified_bounds succeeds
         servo._read_runtime_urdf = lambda: (
             '<robot name="kuavo">'
@@ -337,6 +338,56 @@ class ControlOwnershipTests(unittest.TestCase):
             import math
             self.assertAlmostEqual(arm_msgs[0], math.degrees(q0[4]), places=3)
             self.assertAlmostEqual(servo._sink._last_values[4], q0[4], places=5)
+        finally:
+            servo.close()
+            self.release_all()
+
+    def test_whole_body_servo_concurrent_bundle_pause_while_ticking_does_not_deadlock(self):
+        import threading
+
+        servo, json_mod = self._make_real_whole_body_servo()
+        self.ros.raw()
+        try:
+            res = servo.dispatch('start', {'input_topic': '/actucore/spatial/cmd'})
+            self.assertEqual(res['state'], 'ready', res)
+            self.ros.raw()
+            q0, _, _ = self.bundle.sensors.joint_positions()
+            target = list(q0)
+            target[4] += 0.005
+            servo._on_ros_msg(self._fresh_wb_msg(json_mod, target, seq=1))
+            self.assertTrue(wait_until(lambda: servo.dispatch('info')['applied_count'] >= 1, timeout=1.5))
+
+            # Drive continuous ticks while repeatedly calling real bundle.pause() from another thread;
+            # any lock-order inversion between tracker.lock and servo._lock/_pub_lock would deadlock here.
+            stop_feed = threading.Event()
+
+            def _feed():
+                seq = 2
+                while not stop_feed.is_set():
+                    self.ros.raw()
+                    servo._on_ros_msg(self._fresh_wb_msg(json_mod, target, seq=seq))
+                    seq += 1
+                    time.sleep(0.005)
+
+            feeder = threading.Thread(target=_feed, daemon=True)
+            feeder.start()
+            try:
+                pause_done = threading.Event()
+
+                def _do_pause():
+                    self.bundle.pause('test_concurrent_pause')
+                    pause_done.set()
+
+                pauser = threading.Thread(target=_do_pause, daemon=True)
+                pauser.start()
+                self.assertTrue(pause_done.wait(timeout=2.0), 'bundle.pause() deadlocked against whole_body_servo worker')
+                pauser.join(timeout=1.0)
+            finally:
+                stop_feed.set()
+                feeder.join(timeout=1.0)
+
+            self.assertTrue(servo.dispatch('info')['paused'])
+            self.assertEqual(self.bundle.control_ownership()['active_resources'], {})
         finally:
             servo.close()
             self.release_all()
