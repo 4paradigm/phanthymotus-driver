@@ -1,7 +1,6 @@
 """Head-only position control via the Helios iNex HMI protocol."""
 
 import asyncio
-from concurrent.futures import TimeoutError as FutureTimeout
 import logging
 import math
 import os
@@ -13,8 +12,9 @@ from uuid import uuid4
 import aiohttp
 
 from common.logsafe import scrub
+from common.snapshot_archive import AdmittedAction, CompletionGate
 from common.vendor_runtime import action_schema, tool
-from .acp import AdmittedAction, core_tls_context, response_sent
+from .arm_teach import core_tls_context
 from .feedback import validate_url
 from .inex_session import (ESTOP, JOINT, LEASE_RELEASE_TIMEOUT_S, PLAN, RPC_REPLY_TIMEOUT_S,
                            SYSTEM, TOPICS, InexRpcError, InexSocketSession)
@@ -146,8 +146,9 @@ def completion_callback():
 
 
 async def notify_completion(action_id, status, result, *, core_url, context):
-    # notify_core accepts an HTTP success alone. Head completion additionally
-    # requires a JSON acknowledgement for this exact action before rearming.
+    # Teaching's notify_core does not check the action ID. snapshot_archive.acp_notify
+    # checks it but urllib can follow redirects and only bounds socket operations.
+    # Keep the preflight TLS context and a total deadline per non-redirecting POST.
     payload = {"action_id": action_id, "status": status, "result": result,
                "tool": HeliosHead.PREFIX, "ts": time.time()}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=ACP_REQUEST_S)) as client:
@@ -491,6 +492,7 @@ class HeliosHead:
         self.cancelled = None
         self.worker = None
         self.active_id = None
+        self._completion_gate = CompletionGate()
         self.last_error = None
         self.completion_failed = False
         self.shutdown_deadline = None
@@ -544,6 +546,8 @@ class HeliosHead:
         return definition
 
     def dispatch(self, action, args):
+        if action == self.PREFIX:
+            return self.get_tool()
         if action in ("start", "info"):
             with self.lock:
                 if self.completion_failed:
@@ -613,7 +617,7 @@ class HeliosHead:
                 callback = completion_callback()
             except (OSError, ValueError, RuntimeError):
                 return {"error": "无法初始化回执，请检查 AGENT_CORE_URL 的 HTTPS 地址和 AGENT_CORE_CA_CERT 证书"}
-            action_id = AdmittedAction(self.PREFIX, f"head_gesture_{uuid4().hex}")
+            action_id = f"{self.PREFIX}_{uuid4().hex}"
             cancelled = threading.Event()
             worker = threading.Thread(
                 target=self.run_action, args=(action_id, waypoints, speed, result, cancelled, callback),
@@ -622,21 +626,24 @@ class HeliosHead:
             if self.motion_gate is not None and not self.motion_gate.acquire(blocking=False):
                 return {"error": "已有示教会话，请先结束录制、拖动或回放"}
             self.cancelled = cancelled
-            self.active_id = str(action_id)
+            self.active_id = action_id
             self.worker = worker
+            self._completion_gate.open(action_id)
             try:
                 worker.start()
             except RuntimeError:
+                self._completion_gate.close(action_id)
                 if self.motion_gate is not None:
                     self.motion_gate.release()
                 self.cancelled = None
                 self.active_id = None
                 self.worker = None
                 return {"error": "Could not start head action worker"}
-        return {"state": "running", "action_id": action_id, **result}
+        return {"state": "running", "action_id": AdmittedAction(action_id), **result}
 
     def response_sent(self, action_id):
-        response_sent(self.PREFIX, action_id)
+        if isinstance(action_id, AdmittedAction):
+            self._completion_gate.release(str(action_id))
 
     def run_action(self, action_id, waypoints, speed, result, cancelled, callback):
         response_deadline = time.monotonic() + MCP_RESPONSE_TIMEOUT_SECONDS
@@ -659,11 +666,9 @@ class HeliosHead:
         # Only a successfully acknowledged callback may rearm motion.
         completion_failed = True
         try:
-            try:
-                action_id.written.result(timeout=max(0, response_deadline - time.monotonic()))
-            except FutureTimeout as exc:
-                raise TimeoutError("MCP response hook did not release the completion") from exc
-            asyncio.run(callback(str(action_id), status, {"state": status, **result}))
+            if not self._completion_gate.wait(action_id, timeout=max(0, response_deadline - time.monotonic())):
+                raise TimeoutError("MCP response hook did not release the completion")
+            asyncio.run(callback(action_id, status, {"state": status, **result}))
             completion_failed = False
         except (Exception, asyncio.CancelledError) as exc:
             reason = scrub(str(exc)).replace("\r", " ").replace("\n", " ")[:180]

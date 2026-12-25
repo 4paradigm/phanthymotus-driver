@@ -46,6 +46,34 @@ def enabled_driver(**kwargs):
     return driver
 
 
+def test_head_tool_lookup_without_action_is_read_only(monkeypatch):
+    driver = enabled_driver()
+    bundle = DriverBundle([driver])
+    worker = Mock()
+    monkeypatch.setattr(head.threading, "Thread", worker)
+    for args in ({}, {"action": driver.PREFIX}, {"confirm_motion": True}):
+        assert bundle.dispatch(driver.PREFIX, args) == driver.get_tool()
+    assert bundle.dispatch(driver.PREFIX, {"action": "info"}) == {
+        "state": "ready", "motion_enabled": True, "completion_failed": False,
+    }
+    assert "error" in bundle.dispatch(driver.PREFIX, {"action": "unknown"})
+    worker.assert_not_called()
+
+
+def test_head_worker_start_failure_closes_admission(monkeypatch, configured_core):
+    gate = threading.Lock()
+    driver = enabled_driver(motion_gate=gate)
+    worker = Mock()
+    worker.return_value.start.side_effect = RuntimeError("cannot start thread")
+    monkeypatch.setattr(head.threading, "Thread", worker)
+    close = Mock(wraps=driver._completion_gate.close)
+    monkeypatch.setattr(driver._completion_gate, "close", close)
+    assert "error" in driver.dispatch("reset", {"confirm_motion": True})
+    close.assert_called_once_with(worker.call_args.kwargs["args"][0])
+    assert not gate.locked()
+    assert driver.dispatch("info", {})["state"] == "ready"
+
+
 @pytest.mark.parametrize(
     ("action", "waypoints"),
     [
@@ -1058,13 +1086,17 @@ def test_head_start_and_halt_use_controller_deadlines_without_slowing_heartbeat(
 def test_head_cannot_release_a_teaching_admission_or_a_plain_id():
     driver = enabled_driver()
     teach = AcceptedTeachAction("point2point_teach")
-    motion = head.AdmittedAction(driver.PREFIX, "head-id")
+    motion = head.AdmittedAction("head-id")
+    driver._completion_gate.open(str(motion))
     driver.response_sent(teach)
     driver.response_sent(str(motion))
-    assert not teach.written.done() and not motion.written.done()
+    driver.response_sent(head.AdmittedAction("unrelated-id"))
+    assert not driver._completion_gate.wait(str(motion), timeout=0)
+    driver._completion_gate.open(str(motion))
     driver.response_sent(motion)
     driver.response_sent(motion)
-    assert motion.written.done() and not teach.written.done()
+    assert driver._completion_gate.wait(str(motion), timeout=0)
+    assert not teach.written.done()
 
 
 def test_slow_power_reply_is_not_lost_during_heartbeat():
@@ -1344,10 +1376,17 @@ def test_head_completion_rejects_untrusted_peer_then_accepts_mounted_cert(monkey
         async def complete(request):
             body = await request.json()
             received.append(body["action_id"])
+            if body["action_id"] == "redirect":
+                raise web.HTTPFound("/other")
             return web.json_response({"ok": True, "action_id": body["action_id"]})
+
+        async def other(request):
+            received.append("redirect followed")
+            return web.json_response({"ok": True, "action_id": "redirect"})
 
         app = web.Application()
         app.router.add_post("/api/acp/complete", complete)
+        app.router.add_get("/other", other)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(core_cert, core_cert.with_suffix(".key"))
         runner = web.AppRunner(app)
@@ -1361,8 +1400,10 @@ def test_head_completion_rejects_untrusted_peer_then_accepts_mounted_cert(monkey
                 await head.completion_callback()("untrusted", "error", {})
             assert not received
             monkeypatch.setenv("AGENT_CORE_CA_CERT", str(core_cert))
+            with pytest.raises(RuntimeError, match="HTTP 302"):
+                await head.completion_callback()("redirect", "completed", {})
             await head.completion_callback()("trusted", "completed", {})
-            assert received == ["trusted"]
+            assert received == ["redirect", "trusted"]
         finally:
             await runner.cleanup()
 
@@ -1443,9 +1484,10 @@ def test_unconfirmed_completion_blocks_next_motion(monkeypatch, capsys, reply_wr
     notify = AsyncMock(side_effect=RuntimeError("Agent Core did not acknowledge the action ID"))
     monkeypatch.setattr(driver, "execute", execute)
     cancelled = threading.Event()
-    action_id = head.AdmittedAction(driver.PREFIX, "head_gesture_test")
+    action_id = "head_gesture_test"
+    driver._completion_gate.open(action_id)
     if reply_written:
-        driver.response_sent(action_id)
+        driver.response_sent(head.AdmittedAction(action_id))
     else:
         monkeypatch.setattr(head, "MCP_RESPONSE_TIMEOUT_SECONDS", 0)
     driver.run_action(action_id, [], 25, {}, cancelled, notify)
@@ -1476,8 +1518,9 @@ def test_unconfirmed_completion_blocks_next_motion(monkeypatch, capsys, reply_wr
 def test_callback_exception_keeps_motion_blocked(monkeypatch, capsys, failure):
     driver = enabled_driver()
     monkeypatch.setattr(driver, "execute", AsyncMock())
-    action_id = head.AdmittedAction(driver.PREFIX, "head_gesture_bad_ack")
-    driver.response_sent(action_id)
+    action_id = "head_gesture_bad_ack"
+    driver._completion_gate.open(action_id)
+    driver.response_sent(head.AdmittedAction(action_id))
     driver.run_action(action_id, [], 25, {}, threading.Event(), AsyncMock(side_effect=failure))
 
     assert type(failure).__name__ in capsys.readouterr().out
@@ -1503,10 +1546,10 @@ def test_long_motion_does_not_add_another_mcp_timeout(monkeypatch):
     clock.monotonic.side_effect = [0, head.MAX_SEQUENCE_SECONDS]
     monkeypatch.setattr(head, "time", clock)
     monkeypatch.setattr(driver, "execute", AsyncMock())
-    action_id = head.AdmittedAction(driver.PREFIX, "head_gesture_test")
-    action_id.written = Mock()
+    action_id = "head_gesture_test"
+    monkeypatch.setattr(driver._completion_gate, "wait", Mock(return_value=True))
     driver.run_action(action_id, [], 25, {}, threading.Event(), AsyncMock())
-    action_id.written.result.assert_called_once_with(timeout=0)
+    driver._completion_gate.wait.assert_called_once_with(action_id, timeout=0)
     schema = driver.get_tool()["inputSchema"]
     assert head.MAX_SEQUENCE_SECONDS == 52
     assert head.HALT_CONFIRM_S == 4
