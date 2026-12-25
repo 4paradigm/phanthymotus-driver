@@ -245,6 +245,51 @@ def test_descriptor_parses_strictly_with_groups_base_axes_and_exact_velocity():
         WholeBodyServo(_FakeBundle(), node=None, config={"torso_max_speed_rad_s": 5.0})
     with pytest.raises(ValueError):
         WholeBodyServo(_FakeBundle(), node=None, config={"arm_max_speed_rad_s": 5.0})
+    # parse_descriptor validates optional spatial metadata fields fail-closed
+    bad_urdf = dict(raw, urdf_topic="relative/urdf")
+    with pytest.raises(Exception):
+        parse_descriptor(bad_urdf)
+    bad_floor = dict(raw, floor_z_m="ground")
+    with pytest.raises(Exception):
+        parse_descriptor(bad_floor)
+    bad_pairs = dict(raw, disabled_collision_pairs=["not_a_pair"])
+    with pytest.raises(Exception):
+        parse_descriptor(bad_pairs)
+
+
+def test_stop_concurrent_with_start_and_channels_busy_does_not_pause_bundle():
+    # 1. stop() landing mid-_start_serialized() leaves card stopped and destroys the created subscription
+    bundle = _FakeBundle(verified=True)
+    node = _FakeNode()
+    servo = WholeBodyServo(bundle, node=node)
+    orig_ensure = servo._urdf_pub.ensure_published
+
+    def _stop_during_start(n):
+        servo.dispatch("stop")
+        return orig_ensure(n)
+
+    servo._urdf_pub.ensure_published = _stop_during_start
+    try:
+        res = servo.dispatch("start", {"input_topic": "/a/cmd"})
+        assert res["state"] == "idle"
+        assert servo.dispatch("info")["running"] is False
+        assert len(node.destroyed) == len(node.subs) == 1
+    finally:
+        servo.close()
+
+    # 2. "channels busy" failure before any lease is committed must NOT call bundle.pause()
+    bundle2 = _FakeBundle(verified=True)
+    servo2 = WholeBodyServo(bundle2, node=_FakeNode())
+    try:
+        assert servo2.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
+        # Another card grabs 'arms' before first command arrives
+        bundle2.tracker._active["arms"] = (77, "arm")
+        info = _feed_and_wait(servo2, _make_cmd([0.002] * DOF, seq=1), want_applied=1, timeout_s=1.0)
+        assert info["paused"] is True
+        assert "channels busy" in (info["error"] or "")
+        assert bundle2.pause_calls == []
+    finally:
+        servo2.close()
 
 
 def test_tool_schema_declares_group_resources_hooks_and_dangerous():

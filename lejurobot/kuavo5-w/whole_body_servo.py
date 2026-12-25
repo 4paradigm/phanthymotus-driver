@@ -344,6 +344,7 @@ class WholeBodyServo:
         self._input_topic = ""
         self._sub = None
         self._sub_generation = 0
+        self._stop_gen = 0
         self._sink: ControlSink | None = None
         self._worker: threading.Thread | None = None
         self._stop_ev = threading.Event()
@@ -647,6 +648,7 @@ class WholeBodyServo:
         return {
             "name": self.PREFIX,
             "type": "actuator",
+            "multiInstance": False,
             "description": (
                 "Kuavo 5-W 20-DoF 上下身及头部统一伺服（单 ControlSink 50 Hz 单锁同拍拆分："
                 "0..3 腿腰 → /lb_leg_traj，4..17 双臂 → /kuavo_arm_traj，18..19 头部 → /robot_head_motion_data；"
@@ -760,6 +762,7 @@ class WholeBodyServo:
                 "error": "whole_body_servo requires an explicit absolute input_topic (no flying wires)",
             }
         with self._lock:
+            start_stop_gen = self._stop_gen
             if self._running:
                 if topic != self._input_topic:
                     return {"state": "error", "error": "stop before changing input_topic"}
@@ -837,26 +840,37 @@ class WholeBodyServo:
             )
         # Allocate a fresh per-session stop_ev so a slow previous worker can never be un-cancelled.
         worker_stop_ev = threading.Event()
+        stopped_during_start = False
         with self._lock:
-            self._input_topic = topic
-            self._sink = sink
-            self._running = True
-            self._paused = defer_control
-            self._pending_cmd = None
-            self._error = None
-            self._last_outcome = None
-            self._session += 1
-            self._epoch = getattr(self.bundle, "_stop_epoch", 0)
-            self._sub_generation = new_gen
-            self._sub = new_sub
-            self._stop_ev = worker_stop_ev
-            self._worker = threading.Thread(
-                target=self._loop,
-                args=(worker_stop_ev,),
-                name="kuavo-whole-body-servo",
-                daemon=True,
-            )
-            self._worker.start()
+            if self._stop_gen != start_stop_gen:
+                stopped_during_start = True
+            else:
+                self._input_topic = topic
+                self._sink = sink
+                self._running = True
+                self._paused = defer_control
+                self._pending_cmd = None
+                self._error = None
+                self._last_outcome = None
+                self._session += 1
+                self._epoch = getattr(self.bundle, "_stop_epoch", 0)
+                self._sub_generation = new_gen
+                self._sub = new_sub
+                self._stop_ev = worker_stop_ev
+                self._worker = threading.Thread(
+                    target=self._loop,
+                    args=(worker_stop_ev,),
+                    name="kuavo-whole-body-servo",
+                    daemon=True,
+                )
+                self._worker.start()
+        if stopped_during_start:
+            if new_sub is not None and self.node is not None and hasattr(self.node, "destroy_subscription"):
+                try:
+                    self.node.destroy_subscription(new_sub)
+                except Exception:
+                    pass
+            return {"state": "idle", "error": "whole_body_servo stopped during start"}
 
         out = {
             "state": "ready",
@@ -882,6 +896,7 @@ class WholeBodyServo:
 
     def _stop(self) -> dict:
         with self._lock:
+            self._stop_gen += 1
             was_live = self._running and not self._paused and bool(self._leases)
             primary_aid = self._leases.get(_PRIMARY_CHANNEL)
             self._running = False
