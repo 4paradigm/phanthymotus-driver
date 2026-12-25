@@ -12,9 +12,8 @@ starts it as a plain background process of that account, and reads the token
 from `~/face-helper/token`. `face_file_agent.py`, next to this program in the
 driver, is what the driver runs on the board to do so. The key is entered once
 in the face card's settings, or the deployment provides it; the driver's README
-says how, in its section on the face card. For a board with more than one adb
-device, the driver passes the head screen's serial from its own setting
-`CRUZR_Y1_FACE_HELPER_SCREEN`. Nobody has to install the helper by hand.
+says how, in its section on the face card. Nobody has to install the helper by
+hand, and nothing has to be set for the head screen.
 
 What it does:
 
@@ -43,14 +42,15 @@ It runs as the unprivileged maintenance user, listens on port 18760, and only
 acts when called. It does not change any vendor program or configuration. By
 default it listens on every interface; a robot can narrow that with the
 environment variable `FACE_HELPER_BIND` (for example `192.168.1.112`) without
-editing the service. The screen's adb serial comes from the environment:
-`CRUZR_Y1_FACE_HELPER_SCREEN` in the driver's deployment, which the driver
-passes on when it starts this program, or `FACE_HELPER_SCREEN` here when the
-helper was installed by hand. When it is not given and exactly one adb device
-is connected, that one is used. With no device connected, upload and delete
-answer `screen_not_found:no_device_connected`; with more than one, they answer
-`screen_not_found:several_devices:set_CRUZR_Y1_FACE_HELPER_SCREEN`, and the
-serial has to be set on that robot.
+editing the service. Which adb device is the head screen is found out here,
+with nothing to be set on any robot: the screen's adb serial differs from one
+robot to the next, but every screen of this model is of USB type `2207:0011`,
+and on this model of robot it hangs off USB port 1-4 of the motion board. So
+the screen is the adb device of that USB type, else the one on that port, else
+the only adb device when there is exactly one. With no device connected,
+upload and delete answer `screen_not_found:no_device_connected`; with several
+devices none of which is the screen, they answer
+`screen_not_found:none_of_the_devices_is_the_screen`. The card passes these on.
 
 The token is sent as a plaintext bearer header over the robot's internal
 network, the same protection the vendor's own services on that network rely on.

@@ -17,12 +17,16 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# The screen's adb serial. It has to be given on a robot whose head screen is
-# not the only adb device on the board: by the driver, from the deployment's
-# CRUZR_Y1_FACE_HELPER_SCREEN, where the driver starts this program; or else
-# by FACE_HELPER_SCREEN here. When it is not given, and exactly one device is
-# connected, that one is used.
-SCREEN = os.environ.get('FACE_HELPER_SCREEN', '')
+# How the head screen is told from the other adb devices on the board, with
+# nothing to be set on each robot. The screen's adb serial differs from one
+# robot to the next; the USB device it is does not. Every screen of this model
+# is of USB type 2207:0011 (a Rockchip device), and on this model of robot it
+# hangs off USB port 1-4 of the motion board. So the screen is the adb device
+# of that USB type, else the one on that port, else the only adb device there
+# is when there is exactly one.
+SCREEN_USB_TYPE = '2207:0011'
+SCREEN_USB_PORT = '1-4'
+USB_DEVICES = '/sys/bus/usb/devices'
 RESOURCE = '/oem/resource'
 BUILTIN = {'abnormal', 'black', 'blue', 'boot', 'charging', 'color', 'default', 'e_stop', 'fault',
            'full_battery', 'gray', 'green', 'low_battery', 'red', 'task_normal', 'task_paused', 'white'}
@@ -41,52 +45,79 @@ TIMEOUT_RC = 124
 # Asking adb which devices are connected is quick, and is not to be done for
 # every call: the answer is kept this long.
 DEVICES_CACHE_S = 5.0
-# What the last asking for the devices found: when, the one device, how many,
-# and, when the screen could not be told out, why.
-_devices_seen = {'at': None, 'serial': None, 'found': None, 'problem': None}
+# What the last asking for the devices found: when; the devices, each with the
+# USB port it is on; and, when the screen could not be told out, why.
+_devices_seen = {'at': None, 'devices': None, 'problem': None}
 DEVICES_LOCK = threading.Lock()
 
 
-def one_device(timeout=ADB_TIMEOUT):
-    """The serial of the one adb device on the board; None when there is not exactly one.
+def connected_devices(timeout=ADB_TIMEOUT):
+    """The adb devices connected to the board, each as (serial, USB port); None when adb did not answer.
 
-    Told apart by the caller: no device, and more than one, both leave no
-    serial to send to.
+    Only devices that are in the state adb calls "device" count: one that is
+    offline or not authorised cannot be spoken to.
     """
     with DEVICES_LOCK:
         now = time.monotonic()
         if _devices_seen['at'] is not None and now - _devices_seen['at'] < DEVICES_CACHE_S:
-            return _devices_seen['serial']
+            return _devices_seen['devices']
         try:
-            result = subprocess.run(['adb', 'devices'], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+            result = subprocess.run(['adb', 'devices', '-l'], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
         except (subprocess.TimeoutExpired, OSError):
+            # Not kept: the next call asks again.
             return None
-        serials = []
+        found = []
         for line in result.stdout.decode('utf-8', 'replace').splitlines()[1:]:
             words = line.split()
             if len(words) >= 2 and words[1] == 'device':
-                serials.append(words[0])
-        serial = serials[0] if len(serials) == 1 else None
-        _devices_seen.update(at=now, serial=serial, found=len(serials))
-        return serial
+                port = next((word[4:] for word in words[2:] if word.startswith('usb:')), '')
+                found.append((words[0], port))
+        _devices_seen.update(at=now, devices=found)
+        return found
+
+
+def usb_type(port):
+    """The USB type of what hangs off a USB port of the board, as vendor:product; '' when it cannot be read."""
+    if not re.fullmatch(r'\d+-[\d.]+', port):
+        return ''
+    try:
+        with open(os.path.join(USB_DEVICES, port, 'idVendor')) as vendor:
+            maker = vendor.read().strip()
+        with open(os.path.join(USB_DEVICES, port, 'idProduct')) as product:
+            kind = product.read().strip()
+    except OSError:
+        return ''
+    return maker + ':' + kind
 
 
 def screen_serial():
-    """Which adb device the screen is, or None with the reason it is not known.
+    """The adb serial of the head screen, or None with the reason it is not known.
 
-    The reason says what is missing. With several devices it also names the
-    setting that tells which one is the screen.
+    The screen is told out by its USB type, else by the USB port it is on,
+    else by being the only adb device. The reason says which of these was
+    missing.
     """
-    if SCREEN:
-        return SCREEN, None
-    if one_device() is not None:
+    devices = connected_devices()
+    if devices is None:
+        return _no_screen('screen_not_found:adb_did_not_answer')
+    if not devices:
+        return _no_screen('screen_not_found:no_device_connected')
+    several = False
+    for matching in ([serial for serial, port in devices if usb_type(port) == SCREEN_USB_TYPE],
+                     [serial for serial, port in devices if port == SCREEN_USB_PORT]):
+        if len(matching) == 1:
+            _devices_seen['problem'] = None
+            return matching[0], None
+        several = several or len(matching) > 1
+    if len(devices) == 1 and not several:
+        # Nothing told the screen out, and nothing else is connected that could be mistaken for it.
         _devices_seen['problem'] = None
-        return _devices_seen['serial'], None
-    found = _devices_seen['found']
-    if not found:
-        reason = 'screen_not_found:' + ('no_device_connected' if found == 0 else 'adb_did_not_answer')
-    else:
-        reason = 'screen_not_found:several_devices:set_CRUZR_Y1_FACE_HELPER_SCREEN'
+        return devices[0][0], None
+    return _no_screen('screen_not_found:' + ('several_devices_look_like_the_screen' if several
+                                             else 'none_of_the_devices_is_the_screen'))
+
+
+def _no_screen(reason):
     _devices_seen['problem'] = reason
     return None, reason
 

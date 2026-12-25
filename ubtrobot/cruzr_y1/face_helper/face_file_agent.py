@@ -148,19 +148,14 @@ def stop(port, home=None):
     return state(port, home)
 
 
-def start(port, home=None, screen=''):
-    """Start the helper when the agent's helper does not run and its port is free; wait until it listens.
-
-    screen is the head screen's adb serial for a board that has more than one
-    adb device; it is empty where the screen is the only one.
-    """
+def start(port, home=None):
+    """Start the helper when the agent's helper does not run and its port is free; wait until it listens."""
     if not helper_pids(home) and not listening(port):
         # In a session of its own and tied to nothing of the login that
         # started it, so that it goes on when the login ends.
         process = subprocess.Popen([sys.executable, path(PROGRAM, home)], stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   start_new_session=True, close_fds=True,
-                                   env=dict(os.environ, FACE_HELPER_SCREEN=screen) if screen else None)
+                                   start_new_session=True, close_fds=True)
         note_down(process.pid, home)
         deadline = time.monotonic() + LISTEN_WAIT_S
         while not listening(port) and time.monotonic() < deadline:
@@ -173,8 +168,7 @@ STEPS = {'check': state, 'stop': stop, 'start': start}
 
 def main():
     step, port = sys.argv[1], int(sys.argv[2])
-    screen = sys.argv[3] if len(sys.argv) > 3 else ''
-    found = start(port, screen=screen) if step == 'start' else STEPS[step](port)
+    found = STEPS[step](port)
     print(json.dumps(found))
     return 0
 

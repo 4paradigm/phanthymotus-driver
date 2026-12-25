@@ -20,7 +20,6 @@ ubtrobot-cruzr-y1:
     - CRUZR_Y1_URDF_PATH=${CRUZR_Y1_URDF_PATH:-}
     - CRUZR_Y1_FACE_HELPER_URL=${CRUZR_Y1_FACE_HELPER_URL:-http://192.168.1.112:18760}
     - CRUZR_Y1_FACE_HELPER_TOKEN_FILE=${CRUZR_Y1_FACE_HELPER_TOKEN_FILE:-/opt/phanthy-motus/data/cruzr_y1/face-helper.token}
-    - CRUZR_Y1_FACE_HELPER_SCREEN=${CRUZR_Y1_FACE_HELPER_SCREEN:-}
     - PYTHONUNBUFFERED=1
   logging:
     driver: local

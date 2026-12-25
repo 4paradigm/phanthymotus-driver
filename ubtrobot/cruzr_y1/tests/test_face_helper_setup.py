@@ -112,7 +112,7 @@ class BoardCase(unittest.TestCase):
                      patch.object(setup, 'STORED_KEY', self.stored_key),
                      patch.object(setup, 'STORED_KNOWN_HOSTS', self.stored_known),
                      patch.object(setup, '_ssh', self.login),
-                     patch.dict(os.environ, {'CRUZR_Y1_FACE_HELPER_SCREEN': ''})):
+                     ):
             item.start()
             self.addCleanup(item.stop)
 
@@ -329,15 +329,10 @@ class HowTheDriverLogsIn(BoardCase):
                 run.return_value = subprocess.CompletedProcess((), 0, printed, b'')
                 self.assertEqual('board_answer_invalid', self.reason())
 
-    def test_the_screen_serial_goes_to_the_board_and_one_that_is_not_a_serial_is_refused_here(self):
+    def test_nothing_more_than_the_step_and_the_port_is_sent_to_the_board(self):
         run = self.through_ssh(0, b'', self.found_on_board(digest=hashlib.sha256(PROGRAM).hexdigest(), token=TOKEN, port='in_use'))
-        with patch.dict(os.environ, {'CRUZR_Y1_FACE_HELPER_SCREEN': 'f353c153b92a4e98'}):
-            setup.ensure_helper(self.program)
-        self.assertEqual('python3 - check 18760 f353c153b92a4e98', run.call_args.args[0][-1])
-        with patch.dict(os.environ, {'CRUZR_Y1_FACE_HELPER_SCREEN': 'x; rm -rf ~'}):
-            self.assertEqual('screen_serial_invalid', self.reason())
-
-
+        self.assertEqual(TOKEN, setup.ensure_helper(self.program))
+        self.assertEqual('python3 - check 18760', run.call_args.args[0][-1])
 @unittest.skipUnless(os.path.isdir('/proc'), 'the agent finds processes through /proc')
 class WhatTheAgentDoes(unittest.TestCase):
     """The agent for real, on this machine, with a pretend helper in a temporary home."""

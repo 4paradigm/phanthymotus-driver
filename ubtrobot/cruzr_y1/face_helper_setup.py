@@ -39,8 +39,6 @@ import tempfile
 BOARD = '192.168.1.112'
 ACCOUNT = '3rbadm'
 PORT = 18760
-# The head screen's adb serial, for a board with more than one adb device.
-SCREEN = re.compile(r'[A-Za-z0-9._-]*\Z')
 # What the deployment may mount for the driver: its key for the board (ssh_key)
 # and the board's identity record (known_hosts), put on the host once per robot.
 MOUNTED = '/run/cruzr-driver'
@@ -211,11 +209,8 @@ def _read(path):
 
 def _board(step, agent_path, key, identity):
     """Run one step of the agent (face_file_agent.py) on the board; return what it found."""
-    screen = os.environ.get('CRUZR_Y1_FACE_HELPER_SCREEN', '')
-    if not SCREEN.fullmatch(screen):
-        raise HelperSetupError('screen_serial_invalid')
     try:
-        found = json.loads(_ssh('python3 - %s %d %s' % (step, PORT, screen), key, identity, _read(agent_path)))
+        found = json.loads(_ssh('python3 - %s %d' % (step, PORT), key, identity, _read(agent_path)))
     except ValueError:
         raise HelperSetupError('board_answer_invalid') from None
     if (not isinstance(found, dict) or not isinstance(found.get('digest'), str)

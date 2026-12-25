@@ -259,113 +259,149 @@ class HelperTests(HelperCase):
         with open(token) as handle:
             self.assertEqual(64, len(handle.read()))
 
-    def test_the_adb_serial_can_be_overridden_by_an_environment_variable(self):
-        with patch.dict(os.environ, {'FACE_HELPER_SCREEN': 'abc123'}):
-            board = load_helper()
-        seen = []
-
-        def run(cmd, **kwargs):
-            seen.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0, b'ok', b'')
-        self.assertEqual('abc123', board.SCREEN)
-        with patch.object(board.subprocess, 'run', side_effect=run):
-            board.adb('shell', 'ls')
-        self.assertEqual(['adb', '-s', 'abc123', 'shell', 'ls'], seen[0])
-
     def test_an_adb_call_that_hangs_or_dies_is_answered_instead_of_raised(self):
-        # The serial is given, so that the call goes straight to adb: what is
+        board = load_helper()
+        # The screen is known, so that the call goes straight to adb: what is
         # tried here is adb hanging, not which devices are connected.
-        with patch.dict(os.environ, {'FACE_HELPER_SCREEN': 'abc123'}):
-            board = load_helper()
-        with patch.object(board.subprocess, 'run', side_effect=subprocess.TimeoutExpired('adb', 10)):
-            result = board.adb('shell', 'ls')
-        self.assertEqual(board.TIMEOUT_RC, result.returncode)
-        with patch.object(board.subprocess, 'run', side_effect=OSError('adb missing')):
-            result = board.adb('shell', 'ls')
-        self.assertEqual(125, result.returncode)
+        with patch.object(board, 'screen_serial', return_value=('screen123', None)):
+            with patch.object(board.subprocess, 'run', side_effect=subprocess.TimeoutExpired('adb', 10)):
+                result = board.adb('shell', 'ls')
+            self.assertEqual(board.TIMEOUT_RC, result.returncode)
+            with patch.object(board.subprocess, 'run', side_effect=OSError('adb missing')):
+                result = board.adb('shell', 'ls')
+            self.assertEqual(125, result.returncode)
 
-    def board_with_devices(self, reply):
-        """The helper with no serial given, and adb devices answering with `reply`."""
-        with patch.dict(os.environ, {'FACE_HELPER_SCREEN': ''}):
-            board = load_helper()
+    # What is connected to the board: (adb serial, USB port, USB type).
+    SCREEN = ('f353c153b92a4e98', '1-4', '2207:0011')
+    PHONE = ('ABCDEF0123', '2-1', '18d1:4ee7')
+
+    def board_with_devices(self, devices):
+        """The helper with `devices` connected to the board, each as (serial, USB port, USB type)."""
+        board = load_helper()
+        types = {port: kind for _, port, kind in devices}
+        listing = 'List of devices attached\n' + ''.join(
+            '%s\tdevice usb:%s product:x model:x device:x transport_id:1\n' % (serial, port) for serial, port, _ in devices)
         seen = []
 
         def run(cmd, **kwargs):
             seen.append(cmd)
-            if cmd == ['adb', 'devices']:
-                return subprocess.CompletedProcess(cmd, 0, reply, b'')
-            return subprocess.CompletedProcess(cmd, 0, b'ok', b'')
-        patcher = patch.object(board.subprocess, 'run', side_effect=run)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+            listing_or_ok = listing.encode() if cmd == ['adb', 'devices', '-l'] else b'ok'
+            return subprocess.CompletedProcess(cmd, 0, listing_or_ok, b'')
+        for patcher in (patch.object(board.subprocess, 'run', side_effect=run),
+                        patch.object(board, 'usb_type', side_effect=lambda port: types.get(port, '0000:0000'))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         return board, seen
 
-    def test_with_no_serial_given_the_one_device_on_the_board_is_used(self):
-        board, seen = self.board_with_devices(b'List of devices attached\nf353c153b92a4e98\tdevice\n')
+    def test_the_screen_is_the_device_of_the_screen_s_usb_type(self):
+        board, seen = self.board_with_devices([self.SCREEN, self.PHONE])
         board.adb('shell', 'ls')
-        self.assertEqual([['adb', 'devices'], ['adb', '-s', 'f353c153b92a4e98', 'shell', 'ls']], seen)
+        self.assertEqual([['adb', 'devices', '-l'], ['adb', '-s', self.SCREEN[0], 'shell', 'ls']], seen)
+
+    def test_when_no_device_is_of_the_screen_s_usb_type_the_usb_port_tells_it_out(self):
+        # A screen of another batch: another USB type, on the port this model of robot has it on.
+        board, seen = self.board_with_devices([('screen456', '1-4', '2207:000c'), self.PHONE])
+        board.adb('shell', 'ls')
+        self.assertEqual(['adb', '-s', 'screen456', 'shell', 'ls'], seen[1])
+
+    def test_when_more_than_one_device_is_of_the_screen_s_usb_type_the_usb_port_still_tells_it_out(self):
+        board, seen = self.board_with_devices([self.SCREEN, ('screen789', '3-1', '2207:0011'), self.PHONE])
+        board.adb('shell', 'ls')
+        self.assertEqual(['adb', '-s', self.SCREEN[0], 'shell', 'ls'], seen[1])
+
+    def test_when_the_screen_is_the_only_device_it_is_used_even_if_nothing_tells_it_out(self):
+        board, seen = self.board_with_devices([('screen456', '3-1', '2207:000c')])
+        board.adb('shell', 'ls')
+        self.assertEqual(['adb', '-s', 'screen456', 'shell', 'ls'], seen[1])
 
     def test_the_devices_are_asked_for_once_and_then_remembered_for_a_while(self):
-        board, seen = self.board_with_devices(b'List of devices attached\nf353c153b92a4e98\tdevice\n')
+        board, seen = self.board_with_devices([self.SCREEN, self.PHONE])
         for _ in range(3):
             board.adb('shell', 'ls')
             board.adb('push', 'a', 'b')
-        self.assertEqual(1, sum(1 for cmd in seen if cmd == ['adb', 'devices']))
+        self.assertEqual(1, sum(1 for cmd in seen if cmd == ['adb', 'devices', '-l']))
         self.assertEqual(6, len(seen) - 1)
         board._devices_seen['at'] -= board.DEVICES_CACHE_S + 1
         board.adb('shell', 'ls')
-        self.assertEqual(2, sum(1 for cmd in seen if cmd == ['adb', 'devices']))
+        self.assertEqual(2, sum(1 for cmd in seen if cmd == ['adb', 'devices', '-l']))
 
     def test_with_no_device_connected_nothing_is_sent_and_the_reason_is_given(self):
-        board, seen = self.board_with_devices(b'List of devices attached\n')
+        board, seen = self.board_with_devices([])
         result = board.adb('shell', 'ls')
         self.assertEqual((125, b'screen_not_found:no_device_connected'), (result.returncode, result.stderr))
-        self.assertEqual([['adb', 'devices']], seen)
+        self.assertEqual([['adb', 'devices', '-l']], seen)
         # And that is what a request is answered by, not a bare "unavailable".
         self.assertEqual('screen_not_found:no_device_connected', board.screen_error('screen_unavailable'))
 
-    def test_with_more_than_one_device_none_is_chosen_and_the_setting_to_name_the_screen_is(self):
-        board, seen = self.board_with_devices(b'List of devices attached\nscreen123\tdevice\nphone456\tdevice\n')
+    def test_with_more_than_one_device_none_of_which_is_the_screen_none_is_chosen_and_the_reason_says_so(self):
+        board, seen = self.board_with_devices([self.PHONE, ('PHONE2', '3-1', '18d1:4ee7')])
         result = board.adb('shell', 'ls')
-        self.assertEqual((125, b'screen_not_found:several_devices:set_CRUZR_Y1_FACE_HELPER_SCREEN'), (result.returncode, result.stderr))
-        self.assertEqual([['adb', 'devices']], seen)
-        self.assertEqual('screen_not_found:several_devices:set_CRUZR_Y1_FACE_HELPER_SCREEN', board.screen_error('screen_push_failed'))
+        self.assertEqual((125, b'screen_not_found:none_of_the_devices_is_the_screen'), (result.returncode, result.stderr))
+        self.assertEqual([['adb', 'devices', '-l']], seen)
+        self.assertEqual('screen_not_found:none_of_the_devices_is_the_screen', board.screen_error('screen_push_failed'))
+
+    def test_when_more_than_one_device_looks_like_the_screen_none_is_chosen(self):
+        board, seen = self.board_with_devices([('screen123', '2-1', '2207:0011'), ('screen456', '3-1', '2207:0011')])
+        result = board.adb('shell', 'ls')
+        self.assertEqual(b'screen_not_found:several_devices_look_like_the_screen', result.stderr)
+        self.assertEqual([['adb', 'devices', '-l']], seen)
+
+    def test_a_device_that_is_offline_or_unauthorised_does_not_count_as_connected(self):
+        board = load_helper()
+        seen = []
+        listing = b'List of devices attached\nscreen123\toffline usb:1-4\nphone456\tunauthorized usb:2-1\n'
+
+        def run(cmd, **kwargs):
+            seen.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, listing if cmd == ['adb', 'devices', '-l'] else b'', b'')
+        with patch.object(board.subprocess, 'run', side_effect=run):
+            result = board.adb('shell', 'ls')
+        self.assertEqual((125, b'screen_not_found:no_device_connected'), (result.returncode, result.stderr))
+        self.assertEqual([['adb', 'devices', '-l']], seen)
 
     def test_with_the_screen_found_again_a_request_is_answered_by_its_own_error(self):
-        board, seen = self.board_with_devices(b'List of devices attached\n')
+        board, seen = self.board_with_devices([])
         board.adb('shell', 'ls')
         board._devices_seen['at'] -= board.DEVICES_CACHE_S + 1
         seen.clear()
 
         def run(cmd, **kwargs):
             seen.append(cmd)
-            listing = b'List of devices attached\nscreen123\tdevice\n' if cmd == ['adb', 'devices'] else b''
-            return subprocess.CompletedProcess(cmd, 0 if cmd == ['adb', 'devices'] else 1, listing, b'')
-        with patch.object(board.subprocess, 'run', side_effect=run):
+            listing = b'List of devices attached\nscreen123\tdevice usb:1-4\n' if cmd == ['adb', 'devices', '-l'] else b''
+            return subprocess.CompletedProcess(cmd, 0 if cmd == ['adb', 'devices', '-l'] else 1, listing, b'')
+        with patch.object(board.subprocess, 'run', side_effect=run), patch.object(board, 'usb_type', return_value='2207:0011'):
             self.assertEqual(1, board.adb('shell', 'ls').returncode)
         self.assertEqual('screen_unavailable', board.screen_error('screen_unavailable'))
 
-    def test_a_device_that_is_offline_or_unauthorised_does_not_count_as_connected(self):
-        board, seen = self.board_with_devices(b'List of devices attached\nscreen123\toffline\nphone456\tunauthorized\n')
-        result = board.adb('shell', 'ls')
-        self.assertEqual(125, result.returncode)
-        self.assertEqual([['adb', 'devices']], seen)
-
     def test_when_asking_for_the_devices_hangs_nothing_is_sent_and_the_next_call_tries_again(self):
-        with patch.dict(os.environ, {'FACE_HELPER_SCREEN': ''}):
-            board = load_helper()
+        board = load_helper()
         seen = []
 
         def run(cmd, **kwargs):
             seen.append(cmd)
             if len(seen) == 1:
                 raise subprocess.TimeoutExpired('adb', 10)
-            return subprocess.CompletedProcess(cmd, 0, b'List of devices attached\nscreen123\tdevice\n', b'')
-        with patch.object(board.subprocess, 'run', side_effect=run):
-            self.assertEqual((125, b'screen_not_found:adb_did_not_answer'), (lambda result: (result.returncode, result.stderr))(board.adb('shell', 'ls')))
-            self.assertEqual([['adb', 'devices']], seen)
+            return subprocess.CompletedProcess(cmd, 0, b'List of devices attached\nscreen123\tdevice usb:1-4\n', b'')
+        with patch.object(board.subprocess, 'run', side_effect=run), patch.object(board, 'usb_type', return_value='2207:0011'):
+            result = board.adb('shell', 'ls')
+            self.assertEqual((125, b'screen_not_found:adb_did_not_answer'), (result.returncode, result.stderr))
+            self.assertEqual([['adb', 'devices', '-l']], seen)
             board.adb('shell', 'ls')
         self.assertEqual(['adb', '-s', 'screen123', 'shell', 'ls'], seen[2])
+
+    def test_the_usb_type_of_a_port_is_read_from_the_usb_devices_the_board_lists(self):
+        board = load_helper()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for port, kind in (('1-4', '2207:0011'), ('2-1', '2bc5:0808')):
+            os.makedirs(os.path.join(folder.name, port))
+            for name, half in (('idVendor', kind.split(':')[0]), ('idProduct', kind.split(':')[1])):
+                with open(os.path.join(folder.name, port, name), 'w') as handle:
+                    handle.write(half + '\n')
+        with patch.object(board, 'USB_DEVICES', folder.name):
+            # A port with nothing on it, and a name that is not a port at all, give no type.
+            self.assertEqual(('2207:0011', '2bc5:0808', '', ''), (board.usb_type('1-4'), board.usb_type('2-1'),
+                                                                 board.usb_type('9-9'), board.usb_type('../1-4')))
 
     def test_a_hung_screen_produces_a_timeout_reply_not_a_dropped_connection(self):
         def hang(*args, **kwargs):
