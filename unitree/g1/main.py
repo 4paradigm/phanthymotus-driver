@@ -203,6 +203,14 @@ class G1DeviceBundle:
             self._plugins.append(self._point_card)
             print("[bundle] LocoRelativeMovePlugin loaded (direct SDK)")
 
+        if plugins_cfg.get("arm_servo", {}).get("enabled", False):
+            from arm_servo import G1ArmServo, validate_config
+            validate_config(cfg)
+            fsm = loco_state.node.get_fsm if plugins_cfg.get("loco", {}).get("enabled") else None
+            self._arm_servo = G1ArmServo(plugins_cfg["arm_servo"], namespace, executor,
+                                         self._low_state, fsm)
+            self._plugins.append(self._arm_servo)
+
         if plugins_cfg.get("arm", {}).get("enabled", False):
             from device import ArmActionPlugin
             self._plugins.append(ArmActionPlugin(plugins_cfg["arm"], namespace, executor, arm_client))
@@ -387,6 +395,8 @@ class G1DeviceBundle:
                     is_base = (resource == "base" or isinstance(resource, list) and "base" in resource
                                or tool_name in ("loco", "switch_mode", "switch_mode_expert", "spatial"))
                     interrupts_motion = tool_name == "smart_motion" and action == "interrupt_motion"
+                    if interrupts_motion and hasattr(self, "_arm_servo"):
+                        self._arm_servo.dispatch("pause", {})
                     if point and tool_name != "loco_relative_move" and (is_base or interrupts_motion) and tool_def["type"] == "actuator":
                         result = point.dispatch_base(p, action, args)
                     else:

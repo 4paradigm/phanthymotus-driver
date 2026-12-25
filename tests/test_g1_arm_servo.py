@@ -1,0 +1,211 @@
+"""G1 arm_servo contract tests. Optional integration uses the ActuCore #544 checkout."""
+import json
+from pathlib import Path
+import sys
+import time
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
+
+import pytest
+
+G1 = Path(__file__).resolve().parents[1] / "unitree" / "g1"
+sys.path.insert(0, str(G1))
+try:
+    import arm_servo as servo
+    from g1_joints import skeleton
+finally:
+    sys.path.remove(str(G1))
+
+
+def setup_card(model="g1_23", dry_run=True):
+    motors = [NS(mode=0, q=0.) for _ in range(35)]
+    source = Mock()
+    source.snapshot.side_effect = lambda: NS(sampled_ns=time.monotonic_ns(), message=NS(motor_state=motors))
+    card = servo.G1ArmServo(dict(model=model, dry_run=dry_run), "g1", Mock(), source,
+                            lambda: dict(fsm_id=500, ts=time.time()))
+    for i in card.ids:
+        motors[i].mode = 1
+    card.node = Mock()
+    card._subscribe = Mock()
+    return card, motors
+
+
+def start(card):
+    return card.dispatch("start", {"input_topics": ["/ik"]})
+
+
+def command(card, **changes):
+    now = int(time.time()*1000)
+    msg = dict(schema="motus.control/1", mode="joint_position", seq=1, source="actucore:ik",
+               priority=50, dof=len(card.ids), values=[0.] * len(card.ids),
+               stamp_ms=now, obs_stamp_ms=now, ttl_ms=66)
+    msg.update(changes)
+    return json.dumps(msg)
+
+
+@pytest.mark.parametrize("model,n", [("g1_23", 5), ("g1_29", 7)])
+def test_descriptor(model, n):
+    card, motors = setup_card(model)
+    assert card.ids == tuple(range(15, 15+n)) + tuple(range(22, 22+n))
+    assert card.desc.joint_names[n] == "right_shoulder_pitch_joint"
+    assert card.desc.lower[1] != card.desc.lower[n+1]
+    assert card.raw["urdf_topic"] == "/g1/arm_servo/urdf"
+    assert card.get_tool()["topic_in"][0]["format"] == "control/joint"
+    motors[20].mode ^= 1
+    assert start(card)["state"] == "error"
+
+
+def test_dry_run_lifecycle_and_feedback():
+    card, motors = setup_card()
+    with patch.object(servo, "ArmSdkChannel") as sdk:
+        assert start(card)["state"] == "running"
+        old = card.generation
+        card.receive(command(card), old)
+        assert card.frames == 1
+        assert card.dispatch("pause", {})["state"] == "paused"
+        assert card.dispatch("resume", {})["state"] == "running"
+        card.receive(command(card), old)
+        assert card.frames == 1
+        motors[15].q = float("nan")
+        card.tick()
+        assert card.paused
+        card.low_state.snapshot.side_effect = lambda: NS(sampled_ns=time.monotonic_ns()-300_000_000)
+        assert card.dispatch("resume", {})["state"] == "error"
+        card.stop()
+        sdk.assert_not_called()
+
+
+@pytest.mark.parametrize("changes", [dict(obs_stamp_ms=0), dict(ttl_ms=300), dict(dof=14),
+                                     dict(values=[1.] * 10), dict(values=[float("nan")] * 10)])
+def test_reject_invalid_frame(changes):
+    card, _ = setup_card()
+    start(card)
+    card.receive(command(card, **changes), card.generation)
+    assert card.frames == 0 and card.error
+
+
+def test_live_writer_and_watchdog(monkeypatch):
+    card, motors = setup_card(dry_run=False)
+    motors[15].q = .2
+    sdk = Mock(weight=0.)
+    sdk.publish_servo_position.return_value = True
+    factory = Mock(return_value=sdk)
+    monkeypatch.setattr(servo, "ArmSdkChannel", factory)
+    monkeypatch.setattr(servo, "RAMP_HZ", 1)
+    monkeypatch.setattr(servo.time, "sleep", lambda _: None)
+    assert start(card)["state"] == "running"
+    assert factory.call_args.kwargs["grippers"] is False
+    assert sdk.publish_servo_position.call_args.args[0][0] == .2
+    sdk.weight = 1.
+    card.receive(command(card, values=[.205] + [0.]*9), card.generation)
+    assert card.frames == 1
+    writes = sdk.publish_servo_position.call_count
+    card.sink._clock = lambda: card.sink._last_apply_ms + 300
+    card.tick()
+    assert card.sink.stats()["holding"] and sdk.publish_servo_position.call_count == writes
+    sdk.publish_servo_position.return_value = False
+    assert card.dispatch("stop", {})["state"] == "error"
+    assert start(card)["state"] == "error"
+    sdk.publish_servo_position.return_value = True
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert sdk.publish_servo_position.call_args.kwargs["weight"] == 0.
+    sdk.close.assert_called_once()
+
+
+@pytest.mark.parametrize("conflict", ["arm", "servo", "servo_eef", "teleop_control"])
+def test_exclusive_live_config(conflict):
+    plugins = dict(state=dict(enabled=True), loco=dict(enabled=True), arm_servo=dict(dry_run=False))
+    cfg = dict(plugins=plugins)
+    servo.validate_config(cfg)
+    (cfg if conflict == "teleop_control" else plugins)[conflict] = dict(enabled=True)
+    with pytest.raises(ValueError, match="exclusive"):
+        servo.validate_config(cfg)
+
+
+@pytest.mark.parametrize("model", ["g1_23", "g1_29"])
+def test_actucore_ik(model):
+    ik_module = pytest.importorskip("actucore.plugins.ik.plugin")
+    card, motors = setup_card(model)
+    n = len(card.ids)//2
+    motors[16].q, motors[23].q = .35, -.35
+    ik = ik_module.IKPlugin({}, None)
+    ik._open_ros = Mock()
+    ik._fire_acp_async = Mock()
+    ik._fetch_urdf_from_topic = Mock(return_value=card.xml)
+    result = ik.dispatch("ik", dict(action="start", control_interface=card.raw, input_topic="/g1/state/joints"))
+    assert result["state"] == "running", result
+    ik._fetch_urdf_from_topic.assert_called_once_with(card.raw["urdf_topic"])
+    assert set(result["arms"]) == {"arm_l", "arm_r"}
+    assert start(card)["state"] == "running"
+
+    def observe():
+        joints = [dict(idx=i, q=m.q) for i, m in enumerate(motors)]
+        state = skeleton(joints, [1, 0, 0, 0], int(time.time()*1000))
+        ik._on_json_input(NS(data=json.dumps(state)))
+
+    for action in [dict(action="move_by", arm="arm_l", dz=.005),
+                   dict(action="move_by", arm="arm_r", dx=.005),
+                   dict(action="move_joints", arms={a: dict(deltas=[.015]+[0.]*(n-1))
+                                                    for a in ("arm_l", "arm_r")})]:
+        observe()
+        result = ik.dispatch("ik", action)
+        assert result["ok"], result
+        before = card.frames
+        for _ in range(150):
+            observe()
+            msg = ik.next_command()
+            if msg is None:
+                break
+            if "arm" in action:
+                held = card.ids[n:] if action["arm"] == "arm_l" else card.ids[:n]
+                assert all(msg["values"][card.ids.index(i)] == motors[i].q for i in held)
+            previous = card.frames
+            card.receive(json.dumps(msg), card.generation)
+            assert card.frames == previous + 1
+            assert not card.error and card.last == tuple(msg["values"])
+            for i, value in zip(card.ids, card.last):
+                motors[i].q = value
+            time.sleep(1/servo.HZ)
+        else:
+            pytest.fail("IK queue did not drain")
+        assert card.frames > before
+    # Planning between moves can exceed the watchdog on a slow host.
+    # Its idle holds count as drops, independently of the submitted frames.
+    assert card.sink.stats()["counters"]["applied"] == card.frames
+
+
+def test_takeover_interrupt_returns_weight(monkeypatch):
+    card, _ = setup_card(dry_run=False)
+    sdk = Mock(weight=0.)
+
+    def write(q, weight):
+        sdk.weight = weight
+        card.interrupt.set()
+        return True
+
+    sdk.publish_servo_position.side_effect = write
+    monkeypatch.setattr(servo, "ArmSdkChannel", Mock(return_value=sdk))
+    monkeypatch.setattr(servo.time, "sleep", lambda _: None)
+    result = start(card)
+    assert result["state"] == "error" and "interrupted" in result["message"]
+    assert sdk.weight == 0.
+    sdk.close.assert_called_once()
+    card._subscribe.assert_not_called()
+
+
+def test_model_publisher_and_cleanup(monkeypatch):
+    card, _ = setup_card()
+    node = Mock()
+    monkeypatch.setitem(sys.modules, "rclpy.node", NS(Node=Mock(return_value=node)))
+    monkeypatch.setitem(sys.modules, "rclpy.qos", NS(
+        DurabilityPolicy=NS(TRANSIENT_LOCAL="latched"), QoSProfile=NS,
+        ReliabilityPolicy=NS(RELIABLE="reliable")))
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", NS(String=NS))
+    card.node = None
+    card.start()
+    _, topic, qos = node.create_publisher.call_args.args
+    assert topic == card.raw["urdf_topic"]
+    assert (qos.depth, qos.durability, qos.reliability) == (1, "latched", "reliable")
+    assert node.create_publisher.return_value.publish.call_args.args[0].data == card.xml
+    card.stop()
+    node.destroy_node.assert_called_once()

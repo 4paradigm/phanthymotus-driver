@@ -45,6 +45,10 @@ plugins:
       overspeed_hold_s: 0.2
       position_jump_slack_m: 0.1
       angle_jump_slack_deg: 10
+  arm_servo:
+    enabled: true
+    model: g1_23  # g1_23 (5+5) or g1_29 (7+7)
+    dry_run: true  # No SDK writer. See README before changing this.
   arm:
     enabled: true
   # 双臂 + 双夹爪的连续控制（motus.control/1，16 维）。给执行模型用。
