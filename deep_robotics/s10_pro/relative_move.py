@@ -20,13 +20,14 @@ ZERO = (0., 0., 0.)
 
 def definition():
     schema = action_schema({
+        'prepare': (['confirm'], '一键准备：必要时起身，切换导航模式、导航平地步态。逐项等反馈，不平移、不旋转。'),
         'move': (['x_m', 'y_m', 'confirm'], '按启动机身系平移 0.1–3 米，需连续 LIO 位姿。'),
         'rotate': (['angle_deg', 'confirm'], '按机身 IMU 原地旋转，绝对角度 5–360 度。'),
         'status': ([], '查询当前动作进度或上次结果。'),
         'check_rotation': ([], '只读检查实发权限、底盘占用和旋转反馈；不切换模式或发送运动指令。'),
         'check_lio': ([], '只读检查两路 LIO 收帧、位姿有效性和使能服务可见性；不启动 LIO 或运动。'),
         'enable_lio': (['confirm'], '显式请求启动原厂 LIO，不运动；默认禁用。用 check_lio 核实是否出帧。'),
-        'stop_move': ([], '停止本卡的移动或旋转。'),
+        'stop_move': ([], '停止移动或旋转，或取消后续准备步骤。已发出的起身命令无法撤回。'),
     }, {
         'x_m': {'type': 'number', 'minimum': -3, 'maximum': 3, 'description': '前正后负（米）'},
         'y_m': {'type': 'number', 'minimum': -3, 'maximum': 3, 'description': '左正右负（米）'},
@@ -34,7 +35,7 @@ def definition():
         'confirm': {'type': 'boolean', 'description': '确认本次操作。运动前须清空现场；enable_lio 仅请求启动定位。'},
     })
     schema.update({'x-resource': 'base', 'x-is-dangerous': True,
-                   'x-completion': {'actions': ['move', 'rotate'], 'timeout': 60},
+                   'x-completion': {'actions': ['prepare', 'move', 'rotate'], 'timeout': 60},
                    'x-hooks': {event: {'action': 'stop_move'} for event in
                                ('on_interrupt_motion', 'on_interrupt_all')}})
     return tool(NAME, 'actuator', '山猫 S10 Pro 相对位移与定角旋转。需静止站立、导航模式和导航平地步态；不避障。', schema)
@@ -72,12 +73,21 @@ def _stationary(velocity):
     return math.hypot(vx, vy) <= .03 and abs(wz) <= .05
 
 
-def _trial_stationary(history, bias):
-    """Check a fixed, independently measured standing offset. Never auto-zero a moving base."""
+def _near_bias(velocity, bias):
+    vx, vy, wz = velocity
+    return math.hypot(vx, vy) < .05 and math.dist((vx, vy), bias) <= .008 and abs(wz) < .02
+
+
+def _validate_bias(bias):
     if (not isinstance(bias, (list, tuple)) or len(bias) != 2
             or any(type(v) not in (int, float) or not -.045 <= v <= .045 for v in bias)
             or math.hypot(*bias) > .045):
         raise ValueError('INVALID_TRIAL_BIAS')
+
+
+def _trial_stationary(history, bias):
+    """Check a fixed, independently measured standing offset. Never auto-zero a moving base."""
+    _validate_bias(bias)
     if len(history) < 11:
         return False
     previous = None
@@ -86,8 +96,7 @@ def _trial_stationary(history, bias):
             return False
         if previous and not (0 < stamp-previous[0] <= 100 and 0 < at-previous[1] <= .12):
             return False
-        vx, vy, wz = velocity
-        if not (math.hypot(vx, vy) < .05 and math.dist((vx, vy), bias) <= .008 and abs(wz) < .02):
+        if not _near_bias(velocity, bias):
             return False
         previous = (stamp, at)
     return history[-1][1]-history[0][1] >= .4 and history[-1][0]-history[0][0] >= 400
@@ -176,6 +185,10 @@ def feedback(motion, translate, trial_bias=None):
         value, stamp = motion.settings.reported(key)
         if value != expected or stamp is None or not 0 <= time.monotonic()-stamp <= 1.0:
             raise ValueError('INVALID_' + key.upper())
+    return _observations(nodes, translate, trial_bias)
+
+
+def _observations(nodes, translate, trial_bias):
     with nodes._motion_lock:
         imu, speed = nodes.relative_imu, nodes.relative_speed
         history = tuple(nodes.relative_history) if trial_bias is not None and not translate else ()
@@ -203,6 +216,116 @@ def feedback(motion, translate, trial_bias=None):
     if not translate and trial_bias is not None:
         trial_still = _trial_stationary(history, trial_bias)
     return Feedback(yaw, velocity, clocks, position, segment, trial_still)
+
+
+class Preparation:
+    """One chassis owner and one ACP result; no retries, rollback or velocity commands."""
+    steps = ('stand_up', 'mode', 'gait', 'ready')
+
+    def __init__(self, motion, bias):
+        if bias is not None:
+            _validate_bias(bias)
+        self.bias = bias
+        self.sent = []
+        self.waiting = None
+        self.since = self.last_tick = time.monotonic()
+        self.deadline = self.since + 20.
+        self.stable = None
+        self.previous = None
+        self.stage, _, _, _ = self._observe(motion)
+
+    def result(self):
+        return {'action': 'prepare', 'stage': self.stage, 'sent': list(self.sent)}
+
+    def _observe(self, motion):
+        nodes = motion.nodes
+        if nodes is None or not motion.native.snapshot().get('connected'):
+            raise ValueError('DISCONNECTED')
+        for key in ('HES', 'Charge'):
+            value, at = motion.settings.reported(key)
+            if value != 0 or at is None or not 0 <= time.monotonic()-at <= 1:
+                raise ValueError('INVALID_' + key.upper())
+        mode, mode_at = motion.settings.reported('ControlUsageMode')
+        if mode not in (0, 1, 2) or mode_at is None or not 0 <= time.monotonic()-mode_at <= 1:
+            raise ValueError('INVALID_CONTROLUSAGEMODE')
+        with nodes._motion_lock:
+            state, gait, at = nodes.motion_state, nodes.gait_state, nodes.motion_received_at
+            battery = nodes.relative_battery
+            height, height_at = nodes.body_height_m, nodes.body_height_received_at
+        now = time.monotonic()
+        if not battery or not 0 <= now-battery[1] <= 5:
+            raise ValueError('NO_FRESH_BATTERY')
+        if battery[0] <= 15:
+            raise ValueError('LOW_BATTERY')
+        if at is None or not 0 <= now-at <= MAX_AGE or gait is None:
+            raise ValueError('STALE_FEEDBACK')
+        # This S10 also reports 0 when resting. Never infer a lying posture from 0 alone.
+        if state == 0 and self.waiting != 'stand_up' and not (
+                gait == 0 and height_at is not None and 0 <= now-height_at <= MAX_AGE
+                and height is not None and .02 <= height < .14):
+            raise ValueError('UNKNOWN_POSTURE')
+        if state not in (0, 4, 1, 17):
+            raise ValueError('UNKNOWN_POSTURE')
+        sample = _observations(nodes, False, self.bias if state in (1, 17) else None)
+        now = time.monotonic()
+        if any(not 0 <= now-arrival <= MAX_AGE for _, arrival in sample.clocks):
+            raise ValueError('STALE_FEEDBACK')
+        if self.previous and any(t <= prev for (t, _), (prev, _) in zip(sample.clocks, self.previous)):
+            raise ValueError('STALE_FEEDBACK')
+        self.previous = sample.clocks
+        if state not in (1, 17):
+            stage = 'stand_up'
+        elif mode != NAVIGATION['ControlUsageMode']:
+            stage = 'mode'
+        elif gait != NAVIGATION['Gait']:
+            stage = 'gait'
+        else:
+            stage = 'ready'
+        return stage, sample, at, mode_at
+
+    def step(self, motion):
+        now = time.monotonic()
+        if now >= self.deadline or now-self.last_tick > .5:
+            raise ValueError('PREPARE_TIMEOUT')
+        self.last_tick = now
+        stage, sample, at, mode_at = self._observe(motion)
+        if self.waiting:
+            report = mode_at if self.waiting == 'mode' else at
+            if stage == self.waiting or report <= self.since:
+                if now-self.since >= (8 if self.waiting == 'stand_up' else 4):
+                    raise ValueError('TIMEOUT_' + self.waiting.upper())
+                return False
+            self.waiting = None
+        if stage in self.sent or self.steps.index(stage) < self.steps.index(self.stage):
+            raise ValueError('PREPARATION_STATE_CHANGED')
+        if self.stage != stage:
+            self.stage, self.stable, self.since = stage, None, now
+        # The nav-only calibration history cannot exist before changing gait.
+        still = sample.stationary()
+        if self.bias is not None and stage in ('mode', 'gait'):
+            still = _near_bias(sample.velocity, self.bias)
+        if not still:
+            self.stable = None
+            if now-self.since > 3:
+                raise ValueError('NOT_STATIONARY')
+            return False
+        if self.stable is None:
+            self.stable = now
+        if now-self.stable < .4:
+            return False
+        if stage == 'ready':
+            return True
+        expiry = min(now + .1, *(arrival + MAX_AGE for _, arrival in sample.clocks))
+        if stage == 'stand_up':
+            result = motion.native.send(0x00100001, 0x00200002, {'MotionParam': 1}, valid_until=expiry)
+        else:
+            key = 'ControlUsageMode' if stage == 'mode' else 'Gait'
+            result = motion.settings.send(key, NAVIGATION[key], valid_until=expiry)
+        if result.get('state') != 'sent':
+            raise RuntimeError('PREPARE_SEND_FAILED')
+        self.sent.append(stage)
+        self.waiting, self.since, self.stable = stage, time.monotonic(), None
+        return False
 
 
 class RelativeController:

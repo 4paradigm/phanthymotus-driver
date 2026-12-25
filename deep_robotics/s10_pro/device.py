@@ -289,7 +289,7 @@ class S10Nodes:
         self.body_height_m = None
         self.body_height_received_at = None
         self._imu_samples = deque(maxlen=250)
-        self.relative_imu = self.relative_speed = None
+        self.relative_imu = self.relative_speed = self.relative_battery = None
         self.relative_history = deque(maxlen=11)
         self._display_pose = DisplayOdometry()
         self._odom_telemetry = OdomTelemetry()
@@ -737,6 +737,10 @@ class S10Nodes:
                 payload[f"battery_{index}"] = pack
         if zero_placeholders:
             payload["zero_placeholders"] = zero_placeholders
+        levels = [pack.get('battery_level') for key, pack in payload.items() if key.startswith('battery_')]
+        with self._motion_lock:
+            self.relative_battery = ((min(levels), time.monotonic()) if levels and all(
+                type(v) is int and 0 <= v <= 100 for v in levels) else None)
         self._publish_json("battery", payload)
 
     def _forward_loco_state(self, msg):
@@ -1485,10 +1489,11 @@ class S10MotionPlugin:
         # Under _condition: serialize the last zero with cancellation and all ticks.
         active = self._active
         self._active = None
-        try:
-            self._relative_zero()
-        except Exception as exc:
-            status, reason = 'error', f'STOP_UNCONFIRMED: {exc}; {reason}'
+        if not isinstance(active['relative'], relative_move.Preparation):
+            try:
+                self._relative_zero()
+            except Exception as exc:
+                status, reason = 'error', f'STOP_UNCONFIRMED: {exc}; {reason}'
         self.relative_result = {**active['relative'].result(), 'action_id': active['action_id'],
                                 'state': status, 'reason': reason}
         _notify_acp_async(active['action_id'], status, self.relative_result.copy(), relative_move.NAME)
@@ -1496,6 +1501,12 @@ class S10MotionPlugin:
     def _relative_tick(self, command):
         controller = command['relative']
         try:
+            if isinstance(controller, relative_move.Preparation):
+                if controller.step(self):
+                    self._end_relative('completed', 'navigation_ready')
+                else:
+                    command['next_send'] = time.monotonic() + .1
+                return
             sample = relative_move.feedback(self, not controller.angle, controller.trial_bias)
             now = time.monotonic()
             velocity = controller.step(sample, now)
@@ -1757,17 +1768,21 @@ class S10RelativeMovePlugin:
                     except Exception as exc:
                         return {'ok': False, 'code': 'STOP_UNCONFIRMED', 'error': str(exc)}
                 return {'state': 'idle'}
-        if action not in {'move', 'rotate'}:
+        if action not in {'prepare', 'move', 'rotate'}:
             return None
+        preparing = action == 'prepare'
+        if preparing and set(args) - {'action', '_tool_name', 'confirm'}:
+            return {'ok': False, 'code': 'INVALID_ARGUMENT', 'error': 'prepare accepts only confirm'}
         try:
-            goal = relative_move.target(action, args)
+            goal = None if preparing else relative_move.target(action, args)
         except ValueError as exc:
             return {'ok': False, 'code': 'INVALID_ARGUMENT', 'error': str(exc)}
         if not self.allow_live:
             return {'ok': False, 'code': 'LIVE_DISABLED', 'error': 'loco_relative_move.allow_live is false'}
         if os.getenv('S10_MOTION_ENABLED') != '1':
             return {'ok': False, 'code': 'MOTION_DISABLED', 'error': 'S10_MOTION_ENABLED must be 1'}
-        if self.rotation_test_only and (action != 'rotate' or abs(goal[2]) > math.radians(relative_move.TEST_ANGLE_DEG)):
+        if not preparing and self.rotation_test_only and (
+                action != 'rotate' or abs(goal[2]) > math.radians(relative_move.TEST_ANGLE_DEG)):
             return {'ok': False, 'code': 'ROTATION_TEST_ONLY',
                     'error': 'Commissioning only permits rotate with magnitude 5–15 degrees'}
         error = _confirmation_error(action, args)
@@ -1780,7 +1795,8 @@ class S10RelativeMovePlugin:
                 if motion._shutdown or not motion._thread.is_alive():
                     return {'ok': False, 'code': 'WORKER_UNAVAILABLE'}
                 try:
-                    controller = self._new_controller(goal)
+                    controller = (relative_move.Preparation(motion, self.trial_bias) if preparing
+                                  else self._new_controller(goal))
                 except (ValueError, RuntimeError) as exc:
                     return {'ok': False, 'code': 'NOT_READY', 'error': str(exc)}
                 action_id = f's10_relative_{uuid4().hex}'

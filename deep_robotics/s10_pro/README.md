@@ -195,12 +195,14 @@ samples spanning at least 0.4 s, offset magnitude ≤0.045 m/s, raw speed <0.05 
 residual ≤0.008 m/s and |yaw rate| <0.02 rad/s. It applies before rotation and
 when settling, never changes published velocity or applies to translation.
 
-The card never stands up, changes gait or mode,
-automatically starts LIO, plans a path or avoids obstacles. It shares `loco`'s 10 Hz
+Only an explicit `prepare` can stand up or change mode or gait. `move` and
+`rotate` never invoke it. The card never automatically starts LIO, plans a
+path or avoids obstacles. It shares `loco`'s 10 Hz
 velocity worker, not a second TCP connection. No canvas input wires are needed.
 
 | Action | Contract |
 | --- | --- |
+| `prepare` | With `confirm=true`, stand if necessary, select navigation mode and navigation-flat gait, then verify stationary feedback. No translation, rotation or LIO command. |
 | `move` | `x_m` forward, `y_m` left, missing component zero. Initial body frame, Euclidean distance 0.1–3 m. S10 translates laterally rather than turning to face the target. |
 | `rotate` | `angle_deg` positive left, negative right, magnitude 5–360°. Successive body IMU yaw differences are unwrapped, including full turns. |
 | `status` | Current or last action, ID, feedback source, estimated displacement and remaining Euclidean error or measured angle and signed angular error. `stop_pending` means the final zero could not be sent. |
@@ -218,7 +220,19 @@ After `request_sent`, inspect `check_lio.request` for the raw response (unconfir
 after 5 s without a reply). Only `check_lio.lio_ready` verifies usable feedback.
 Never retry an ambiguous write. No automatic enable, disable or reset is sent.
 
-Live motion actions additionally require explicit boolean `confirm=true`, stationary
+`prepare` requires live permission, exclusive control, clear `HES` and `Charge`,
+valid IMU and motion feedback, and a battery report no older than 5 s above
+15% (a commissioning guard, not a vendor limit). Use only on clear level
+ground, unplugged, under supervision. The observed resting state 0 requires
+fresh low height and gait 0; unknown postures are rejected. Each missing
+step is sent once, in order, only after stable feedback. `status.stage` shows
+`stand_up`, `mode`, `gait` or `ready`; wait for `state=completed` before a
+separate rotation. Timeout, cancellation or lost feedback stops subsequent
+steps. `stop_move` cannot undo an already sent posture or setting command;
+there is no automatic rollback or stand-down. Use hardware emergency stop
+if necessary. `prepare` does not establish LIO availability.
+
+`move` and `rotate` additionally require explicit boolean `confirm=true`, stationary
 standing feedback, freshly reported navigation mode and navigation-flat gait,
 clear `HES` and `Charge`, and exclusive control of the base. Stop any other
 controller first. Both actions require valid stamped `/MOTION_INFO` velocity

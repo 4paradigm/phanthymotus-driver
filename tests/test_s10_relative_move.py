@@ -164,6 +164,8 @@ def test_registration_and_default_locked(device, rm):
     bundle = DriverBundle(device.build_plugins(cfg))
     desc = next(d for d in bundle.get_all_tools() if d['name'] == rm.NAME)
     assert desc['inputSchema']['x-resource'] == 'base'
+    assert 'prepare' in desc['inputSchema']['x-completion']['actions']
+    assert bundle.dispatch(rm.NAME, {'action': 'prepare', 'confirm': True})['code'] == 'LIVE_DISABLED'
     assert desc['inputSchema']['x-hooks']['on_interrupt_motion']['action'] == 'stop_move'
     assert bundle.dispatch(rm.NAME, {'action': 'rotate', 'angle_deg': 90, 'confirm': True})['code'] == 'LIVE_DISABLED'
     assert bundle.dispatch(rm.NAME, {'action': 'enable_lio', 'confirm': True})['code'] == 'LIO_ENABLE_NOT_CONFIGURED'
@@ -241,6 +243,122 @@ def test_standing_offset_rejects_glitches_and_motion(rm):
     for invalid in (True, [0., True], [.04, .04], [float('nan'), 0], [0.]):
         with pytest.raises(ValueError, match='INVALID_TRIAL_BIAS'):
             rm._trial_stationary(history, invalid)
+
+
+@pytest.fixture
+def prep(rig, device, monkeypatch):
+    rig.nodes.relative_battery = (60, time.monotonic())
+    rig.nodes.body_height_m = .08
+    rig.nodes.body_height_received_at = time.monotonic()
+    rig.nodes.relative_history = []
+    rig.nodes.motion_state = rig.nodes.gait_state = 0
+    rig.native.basic['ControlUsageMode'] = 0
+    rig.card = device.S10RelativeMovePlugin(rig.motion, rig.servo, {'allow_live': True})
+    def send(kind, command, items, *, valid_until=None):
+        assert valid_until > time.monotonic()
+        rig.native.writes.append((kind, command, items))
+        return {'state': 'sent'}
+    monkeypatch.setattr(rig.native, 'send', send)
+    return rig
+
+
+def advance_preparation(rig, count, timeout=1.6):
+    end = time.monotonic()+timeout
+    while not rig.done.wait(.025) and time.monotonic() < end:
+        refresh(rig.nodes)
+        rig.nodes.body_height_received_at = time.monotonic()
+        if len(rig.native.writes) >= count:
+            break
+    assert len(rig.native.writes) == count
+
+
+def test_prepare_single_action_in_order_then_no_velocity(prep):
+    args = {'confirm': True}
+    accepted = prep.card.dispatch('prepare', args)
+    assert accepted['state'] == 'accepted'
+    assert prep.card.dispatch('prepare', args)['code'] == 'BASE_BUSY'
+    assert prep.card.dispatch('rotate', dict(args, angle_deg=10))['code'] == 'BASE_BUSY'
+    advance_preparation(prep, 1)
+    assert prep.card.dispatch('status', {})['stage'] == 'stand_up'
+    prep.nodes.motion_state, prep.nodes.gait_state = 17, 4097
+    advance_preparation(prep, 2)
+    prep.native.basic['ControlUsageMode'] = 1
+    advance_preparation(prep, 3)
+    prep.nodes.gait_state = 12290
+    end = time.monotonic()+1.5
+    while not prep.done.wait(.025) and time.monotonic() < end:
+        refresh(prep.nodes)
+    assert prep.native.writes == [(0x00100001, 0x00200002, {'MotionParam': 1}),
+                                  (0x00100002, 0x00500002, {'Mode': 1}),
+                                  (0x00100001, 0x00300002, {'GaitParam': 12290})]
+    assert len(prep.events) == 1
+    aid, state, result, name = prep.events[0]
+    assert (aid, state, name) == (accepted['action_id'], 'completed', 'loco_relative_move')
+    assert result['stage'] == 'ready' and result['sent'] == ['stand_up', 'mode', 'gait']
+
+
+def test_prepare_already_ready_skips_all_writes(prep):
+    prep.nodes.motion_state, prep.nodes.gait_state = 17, 12290
+    prep.native.basic['ControlUsageMode'] = 1
+    assert prep.card.dispatch('prepare', {'confirm': True})['state'] == 'accepted'
+    end = time.monotonic()+1.5
+    while not prep.done.wait(.025) and time.monotonic() < end:
+        refresh(prep.nodes)
+    assert prep.events[0][1] == 'completed' and not prep.native.writes
+
+
+def test_prepare_trial_bias_waits_for_feedback_and_does_not_resend(prep):
+    prep.card.trial_bias = [-.012, -.0394]
+    prep.nodes.motion_state, prep.nodes.gait_state = 17, 4097
+    def update():
+        refresh(prep.nodes)
+        stamp, at, _ = prep.nodes.relative_speed
+        prep.nodes.relative_speed = (stamp, at, (-.012, -.0394, 0.))
+    update()
+    assert prep.card.dispatch('prepare', {'confirm': True})['state'] == 'accepted'
+    end = time.monotonic()+1.5
+    while not prep.native.writes and time.monotonic() < end:
+        update()
+        time.sleep(.025)
+    with prep.motion._condition:
+        prep.motion._active['relative'].since -= 5
+    update()
+    assert prep.done.wait(1) and prep.events[0][2]['reason'] == 'TIMEOUT_MODE'
+    assert len(prep.native.writes) == 1
+
+
+def test_prepare_cancel_stops_further_steps(prep):
+    prep.nodes.motion_state, prep.nodes.gait_state = 17, 4097
+    prep.card.dispatch('prepare', {'confirm': True})
+    advance_preparation(prep, 1)
+    assert prep.native.writes[0][2] == {'Mode': 1}
+    prep.card.dispatch('stop_move', {})
+    assert prep.done.wait(1) and prep.events[0][1] == 'cancelled'
+    assert len(prep.native.writes) == 1 and not prep.motion.is_moving()
+
+
+def test_prepare_rejects_unconfirmed_and_unsafe_states(prep):
+    for args in ({}, {'confirm': 1}, {'confirm': True, 'angle_deg': 10}):
+        assert prep.card.dispatch('prepare', args)['code'] == 'INVALID_ARGUMENT'
+    action = lambda: prep.card.dispatch('prepare', {'confirm': True})
+    for key in ('Charge', 'HES'):
+        prep.native.basic[key] = 1
+        assert action()['error'] == 'INVALID_' + key.upper()
+        prep.native.basic[key] = 0
+    prep.nodes.body_height_m = .4
+    assert action()['error'] == 'UNKNOWN_POSTURE'
+    prep.nodes.relative_battery = (12, time.monotonic())
+    assert action()['error'] == 'LOW_BATTERY'
+    prep.nodes.relative_battery = None
+    assert action()['error'] == 'NO_FRESH_BATTERY'
+    assert not prep.native.writes
+
+
+def test_prepare_lost_feedback_aborts_before_write(prep):
+    prep.card.dispatch('prepare', {'confirm': True})
+    assert prep.done.wait(1) and prep.events[0][1] == 'error'
+    assert prep.events[0][2]['reason'] == 'STALE_FEEDBACK'
+    assert not prep.native.writes
 
 
 def test_explicit_confirmation_and_standing_required(rig):
