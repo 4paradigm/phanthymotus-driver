@@ -394,8 +394,10 @@ class LynxM20ContractTests(unittest.TestCase):
                 nodes.close.assert_not_called()
 
     def test_charging_actions_have_distinct_names_and_keep_protocol(self):
+        from contextlib import nullcontext
         from unittest.mock import Mock
         nodes = Mock()
+        nodes.chassis_request.side_effect = lambda **_: nullcontext()
         plugin = m20.M20ChargePlugin(nodes)
         actions = plugin.get_tool()["inputSchema"]["properties"]["action"]["enum"]
         self.assertEqual({"start_charging", "stop_charging", "reset"}, set(actions))
