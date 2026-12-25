@@ -110,6 +110,7 @@ class FaceCase(unittest.TestCase):
         self.patches = [patch.object(face, 'REGISTRY_FILE', self.registry), patch.object(face, 'TOKEN_FILE', self.token),
                         patch.object(face, 'UPLOAD_DIR', UPLOAD_DIR), patch.object(face, '_token_from_driver', None),
                         patch.object(face, '_helper_state', 'not_set_up'), patch.object(face, '_failed_at', None),
+                        patch.object(face, '_forgotten', 0),
                         patch.object(face, 'setup_helper', side_effect=face.HelperSetupError('not_set_up_in_tests')),
                         patch.object(face, 'store_key', side_effect=face.HelperSetupError('not_kept_in_tests')),
                         patch.object(face, 'key_source', return_value='none'),
@@ -513,6 +514,49 @@ class HelperSetUpTests(FaceCase):
             saved = card.dispatch('config', {'board_key': PASTED_KEY})
             self.assertTrue(self.settled(card))
             self.assertEqual(('completed', 'ready', 2), (saved['state'], card.dispatch('info', {})['helper'], set_up.call_count))
+
+    def test_a_call_that_forgets_the_helper_does_not_wait_for_a_set_up_that_is_going_on(self):
+        # Another key is saved while the helper is being set up. Setting the helper up means logins on the
+        # motion board, which can take longer than a call may last: saving the key must not wait for them.
+        os.remove(self.token)
+        card = self.card()
+        entered, release, holds = threading.Event(), threading.Event(), []
+
+        def set_up(program):
+            holds.append(program)
+            if len(holds) == 1:
+                # The set-up with the key there was before takes as long as the test holds it.
+                entered.set()
+                release.wait(5)
+            return TOKEN
+
+        with patch.object(face, 'setup_helper', side_effect=set_up), patch.object(face, 'store_key', return_value=True):
+            card.dispatch('start', {})
+            self.assertTrue(entered.wait(5))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                saved = pool.submit(card.dispatch, 'config', {'board_key': PASTED_KEY}).result(timeout=5)
+            # Answered while the set-up is still going on.
+            self.assertEqual(('completed', 'setting_up', 1), (saved['state'], saved['helper'], len(holds)))
+            release.set()
+            self.assertTrue(self.settled(card))
+        # What the first set-up brought back was had with the key there was before: it is not kept, and the
+        # helper is set up again with the saved key.
+        self.assertEqual((2, 'ready'), (len(holds), card.dispatch('info', {})['helper']))
+
+    def test_a_call_is_never_refused_as_not_set_up_with_ready_as_the_reason(self):
+        # A set-up may end between the helper being looked for and the call being refused: that is no reason to tell.
+        with patch.object(face, 'helper_stand', return_value='ready'), patch.object(face, 'setup_helper') as set_up:
+            self.assertEqual('face_helper_not_set_up:setting_up', str(face.not_set_up()))
+        self.assertEqual([], set_up.call_args_list)
+
+    def test_start_and_info_answer_an_error_when_no_set_up_thread_can_be_started(self):
+        os.remove(self.token)
+        card = self.card()
+        with patch.object(face, 'see_to_helper', side_effect=RuntimeError("can't start new thread")):
+            for action in ('start', 'info'):
+                self.assertEqual({'state': 'error', 'error': "can't start new thread"}, card.dispatch(action, {}))
+        # The card itself is not affected.
+        self.assertEqual('idle', card.dispatch('list', {})['state'])
 
     def test_a_failed_set_up_is_reported_by_upload_and_delete_without_a_stack_trace(self):
         os.remove(self.token)

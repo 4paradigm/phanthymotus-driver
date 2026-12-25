@@ -50,12 +50,20 @@ HELPER_TIMEOUT = 30
 HELPER_PROGRAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'face_helper', 'face_file_helper.py')
 # The helper as set up from the driver: the token brought back from the motion
 # board and kept from then on, and what became of the last set-up, for info to
-# tell. One set-up at a time. A token file on this host is used instead, and
-# then none of this is touched.
+# tell. A token file on this host is used instead, and then none of this is
+# touched.
+# One set-up at a time: _setting_up is held by the thread that sets the helper
+# up, for as long as that takes, logins on the motion board included, and by
+# nothing else. The token and what became of the last set-up are kept under
+# _state_lock, which is never held for longer than it takes to note something.
 _setting_up = threading.Lock()
-_token_from_driver = None
 _state_lock = threading.Lock()
+_token_from_driver = None
 _helper_state = 'not_set_up'
+# How many times the helper was forgotten. A set-up keeps the token it brings
+# back only when the helper was not forgotten while it was going on, as it is
+# when another key is saved: that token was had with the key there was before.
+_forgotten = 0
 # After a set-up failed, the next one is started no sooner than this, so that
 # calls made again and again do not set the driver logging in on the board
 # again and again.
@@ -154,9 +162,19 @@ def from_driver_token():
     """
     with _setting_up:
         global _token_from_driver
-        if _token_from_driver is None:
-            _token_from_driver = setup_helper(HELPER_PROGRAM)
-        return _token_from_driver
+        while True:
+            with _state_lock:
+                token, forgotten = _token_from_driver, _forgotten
+            if token is not None:
+                return token
+            token = setup_helper(HELPER_PROGRAM)
+            with _state_lock:
+                if forgotten == _forgotten:
+                    _token_from_driver = token
+                    return token
+            # The helper was forgotten while it was being set up, as when
+            # another key was saved: what came back is not kept, and the helper
+            # is set up again with the key there is now.
 
 
 def helper_stand():
@@ -234,7 +252,9 @@ def not_set_up():
     failed. A set-up that is started here may be done by the time this is read.
     """
     stand = helper_stand()
-    reason = stand.partition(':')[2] or ('setting_up' if stand == 'not_set_up' else stand)
+    # 'ready' here only when a set-up ended between the helper being looked
+    # for and this: the helper stands ready, and there is no reason to tell.
+    reason = stand.partition(':')[2] if stand.startswith('not_set_up:') else 'setting_up'
     see_to_helper(again=True)
     return RuntimeError('face_helper_not_set_up:' + reason)
 
@@ -267,13 +287,15 @@ def helper_gone():
     motion board, or is to be set up again with another key. True when its token was kept.
 
     What was told of it is forgotten with it: the helper is not set up now,
-    whatever became of the set-up before.
+    whatever became of the set-up before. This never waits for a set-up that
+    is going on, which means logins on the motion board: that one finds the
+    helper forgotten, and does its work again.
     """
-    global _token_from_driver, _helper_state
-    with _setting_up:
+    global _token_from_driver, _helper_state, _forgotten
+    with _state_lock:
         known = _token_from_driver is not None
         _token_from_driver = None
-    with _state_lock:
+        _forgotten += 1
         _helper_state = 'not_set_up'
     return known
 
@@ -455,8 +477,8 @@ class FacePlugin:
         if action == 'list':
             return {'state': 'idle', 'expressions': self.catalog()}
         if action in ('start', 'info'):
-            see_to_helper(action == 'start')
             try:
+                see_to_helper(action == 'start')
                 status = self.worker.call('face.status')
                 if not isinstance(status, dict):
                     raise RuntimeError('face_status_invalid')

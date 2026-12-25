@@ -6,9 +6,12 @@ RUN . /opt/ros/humble/setup.sh && colcon build --merge-install --install-base /o
 
 FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR=https://pypi.org/simple/
-# ssh and scp, for the face card to put its file helper on the motion board.
-RUN apt-get update && apt-get install -y --no-install-recommends openssh-client \
-    && rm -rf /var/lib/apt/lists/*
+# ssh and scp, for the face card to put its file helper on the motion board;
+# installed only when the base image does not have them yet.
+RUN set -eu; \
+    if [ "$(dpkg-query -W -f='${Status}' openssh-client 2>/dev/null || true)" != "install ok installed" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends openssh-client && rm -rf /var/lib/apt/lists/*; \
+    fi
 COPY --from=audio-builder /opt/cruzr-y1-audio/ /opt/cruzr-y1-audio/
 
 WORKDIR /work

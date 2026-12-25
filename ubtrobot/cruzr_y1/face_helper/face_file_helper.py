@@ -45,10 +45,15 @@ TIMEOUT_RC = 124
 # Asking adb which devices are connected is quick, and is not to be done for
 # every call: the answer is kept this long.
 DEVICES_CACHE_S = 5.0
-# What the last asking for the devices found: when; the devices, each with the
-# USB port it is on; and, when the screen could not be told out, why.
-_devices_seen = {'at': None, 'devices': None, 'problem': None}
+# What the last asking for the devices found: when; and the devices, each with
+# the USB port it is on.
+_devices_seen = {'at': None, 'devices': None}
 DEVICES_LOCK = threading.Lock()
+# Why the screen could not be told out at the last asking, for the error of a
+# request that then could not reach it. A lock of its own, held only to note
+# or read that: DEVICES_LOCK is held while adb is asked, which takes longer.
+_problem_lock = threading.Lock()
+_problem = None
 
 
 def connected_devices(timeout=ADB_TIMEOUT):
@@ -106,25 +111,33 @@ def screen_serial():
     for matching in ([serial for serial, port in devices if usb_type(port) == SCREEN_USB_TYPE],
                      [serial for serial, port in devices if port == SCREEN_USB_PORT]):
         if len(matching) == 1:
-            _devices_seen['problem'] = None
+            _note_problem(None)
             return matching[0], None
         several = several or len(matching) > 1
     if len(devices) == 1 and not several:
         # Nothing told the screen out, and nothing else is connected that could be mistaken for it.
-        _devices_seen['problem'] = None
+        _note_problem(None)
         return devices[0][0], None
     return _no_screen('screen_not_found:' + ('several_devices_look_like_the_screen' if several
-                                             else 'none_of_the_devices_is_the_screen'))
+                                              else 'none_of_the_devices_is_the_screen'))
+
+
+def _note_problem(reason):
+    global _problem
+    with _problem_lock:
+        _problem = reason
 
 
 def _no_screen(reason):
-    _devices_seen['problem'] = reason
+    _note_problem(reason)
     return None, reason
 
 
 def screen_error(fallback):
     """The error to answer a request by: why the screen is not known, when that is what failed."""
-    return _devices_seen['problem'] or fallback
+    with _problem_lock:
+        problem = _problem
+    return problem or fallback
 
 
 def adb(*args, timeout=ADB_TIMEOUT):

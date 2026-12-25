@@ -133,7 +133,10 @@ def store_key(text):
         with os.fdopen(fd, 'wb') as handle:
             handle.write(key)
         try:
-            checked = subprocess.run(['ssh-keygen', '-y', '-P', '', '-f', probe], capture_output=True, timeout=20)
+            # Nothing is read: a key protected by a passphrase is refused here
+            # and now, instead of ssh-keygen asking for one.
+            checked = subprocess.run(['ssh-keygen', '-y', '-P', '', '-f', probe], stdin=subprocess.DEVNULL,
+                                     capture_output=True, timeout=20)
         except (subprocess.TimeoutExpired, OSError):
             raise HelperSetupError('ssh_unavailable') from None
     finally:
