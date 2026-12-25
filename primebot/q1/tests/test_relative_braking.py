@@ -12,7 +12,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loco import LocoCard, RELATIVE_TOOL
-from motion import McActionStatus, SOURCE, WALK
+from motion import McActionStatus, McFormState, SOURCE, WALK
 from relative_motion import RelativeMotion, translation_velocity
 
 
@@ -25,6 +25,7 @@ class CoastPlant:
         self.lock = Lock()
         self.cancel = SimpleNamespace(is_set=lambda: False, wait=self.step)
         self.native = SimpleNamespace(is_fallen=False, lift_state=SimpleNamespace(is_lifted=False),
+                                      form_state=SimpleNamespace(current_form=McFormState.BIPEDAL),
                                       action_info=SimpleNamespace(action_desc=WALK, status=SimpleNamespace(value=McActionStatus.RUNNING)),
                                       input_source=SimpleNamespace(name=SOURCE))
         self.step(0.)
@@ -45,11 +46,17 @@ class CoastPlant:
 
     def move(self, target):
         clock = SimpleNamespace(monotonic=lambda: self.time, time_ns=lambda: round(self.time * 1e9))
-        with patch("relative_motion.time", clock):
+        with patch("relative_motion.time", clock), patch("motion.time", clock):
             return self.feedback.run(self, "move_distance", {"x_m": target, "y_m": 0.})
 
 
 class BrakingTest(unittest.TestCase):
+    def test_non_bipedal_form_stops_relative_motion(self):
+        plant = CoastPlant()
+        plant.native.form_state.current_form = -1
+        with self.assertRaisesRegex(RuntimeError, "行走模式或姿态已改变"):
+            plant.move(.4)
+
     def test_forward_targets_with_deployed_coast(self):
         service_path = Path(__file__).resolve().parents[1] / "deploy" / "service.yml"
         env = yaml.safe_load(service_path.read_text())["primebot-q1"]["environment"]

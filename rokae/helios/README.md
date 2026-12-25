@@ -15,6 +15,7 @@
 | `mic` | sensor | AIUI 麦克风阵列选定声道，`audio/pcm-16k`，接 Perception ASR |
 | `speaker` | actuator | 播放 `audio/pcm-16k`（如 Perception TTS），见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md) |
 | `arm_control` | actuator | 单臂七轴关节运动与双臂复位，默认启用 iNex 后端 |
+| `waist` | actuator | 四轴腰部：升降 j1–j3、偏航 j4、上下电与只读状态，与 `arm_control` 共用 iNex 会话 |
 | `point2point_teach` | actuator | 单臂拖动示教、点位管理和有序回放 |
 | `trajectory_teach` | actuator | 手把手录制单臂连续轨迹，自动回起点并回放 |
 
@@ -66,6 +67,34 @@ image='<Bot 构建的 Helios 镜像完整名称>'
 ```
 
 旧版 Compose 可使用一份生成的基础配置副本。将 `rokae-helios` 服务中的 `HELIOS_JOINT_MOVE_ENABLED` 写成字面量 `0`，并从 `volumes` 删除目标为 `/run/helios-core-ca/cert.pem`、`/opt/helios-inex-sdk` 和 `/opt/helios-inex-config` 的三条长格式挂载。用 `docker compose -f <配置副本> config` 检查这三个目标已移除，然后沿用原 Compose 项目名更新该服务。
+
+## 腰部 `waist`
+
+body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线）。
+
+| 动作 | 参数 | 说明 |
+|---|---|---|
+| `status` | 无 | 只读：角度、速度、上电、`robot_mode`、急停、控制权持有者、软限位 |
+| `power_on` / `power_off` | `confirm_move=true` | 只切换 body 电源组；不可中断 |
+| `move_waist_absolute` | `j1..j4`、`speed`、`confirm_move=true` | 绝对角度（度），留空轴保持当前角度 |
+| `move_waist_relative` | `j1..j4`、`speed`、`confirm_move=true` | 相对偏移（度），留空按 0 |
+| `set_leg_height` | `height`、`speed`、`confirm_move=true` | 高度 0–100 线性插值 j1..j3（默认 0 为 `-65, 130, -65`，100 为 `0, 0, 0`），j4 保持 |
+| `home_leg_lift` | `speed`、`confirm_move=true` | 升降回高度 0 |
+| `rotate_waist_absolute` / `rotate_waist_relative` | `angle`、`speed`、`confirm_move=true` | j4 绝对角度或相对偏移 |
+| `home_waist_yaw` | `speed`、`confirm_move=true` | j4 回 0° |
+| `request_stop` | 无 | 中断当前运动；终态由原动作的 ACP 回执报告。打断（`on_interrupt_all` / `on_interrupt_motion`）也调用它，没有在动时返回 `idle` |
+
+所有动作共用一个 `speed`，整数 5–30%，默认 10%。单次位移上限：`move_waist_*` 20°，其余预设 180°；按行程计算，例如偏航从 −150° 到 +60° 行程 210°，即使两端都在软限位内也会拒绝。每次运动都读取控制器 `robot/get_soft_limits(part=BODY)` 校验目标。运动超时按行程估算：`10 s + 2 × 行程 / (nominal_speed_deg_s × speed%)`，上限 `max_motion_timeout_s`（默认 300 s）；`nominal_speed_deg_s` 默认 10（保守估计值，偏低只会让超时更宽松），需在真机实测 j4 速度后校准。以上参数都在 `config.yaml` 的 `waist` 段。
+
+腰部和 `arm_control` 使用同一个 `InexJointController`，进程内同一时间只持有一个 iNex 会话：手臂运动期间请求腰部动作会立即失败并说明会话被哪个部件占用，反之亦然。卡片同时声明 `x-resource: [arm, waist, leg]`，让 ACP 在排队层面就串行化两者。外部 HMI 客户端持有控制权时动作同样被拒绝，不抢占。
+
+运动要求 body 已上电、`robot_mode` 为 WholeBody(3) 或 BodyOnly(4)、无急停、规划器空闲且静止；`power_on` 允许控制器处于未上电状态。运动失败、超时或被 `request_stop` 中断时，先制动、确认停稳、取消队列，再释放控制权；清理未确认时回执为 `error` 并带原因。制动、取消和停稳确认不依赖控制权：运动中控制权被其他 HMI 客户端取走或心跳失败时，本卡仍会发送制动。body 碰撞检测与安全监控属于厂家配置，本卡不启用。
+
+`status.state` 取值：`ready`（可运动）、`running`、`not_ready`（空闲但不可运动，如 `robot_mode` 不是 3/4，原因见 `not_ready`）、`unpowered`、`fault`、`unavailable`（后端未配置或 HMI 不可达）。
+
+释放控制权时，厂家 iNex 服务端可能数秒才应答 `session/release`，本驱动最多等 12 s。超时不改变已完成动作的回执：结果仍为 `completed`，附 `release_warning`。若 HMI 仍保留租约，下一次动作会以“控制权已被占用”拒绝，不会抢占。`arm_control` 同样适用。
+
+真机记录（旧独立驱动，ms-1826，镜像 `release.261221.2a3da6f`）：上电、升降、90° 偏航、回零、下电均已完成；未覆盖 180° 偏航和运动中中断。合并后的实现需重新验收。
 
 ## 数据与单位
 
