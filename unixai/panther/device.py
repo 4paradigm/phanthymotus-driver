@@ -47,6 +47,7 @@ from contracts import (
     parse_joint_indices,
     parse_laser_mounts,
     parse_joint_limits,
+    rpy_rotation,
     plan_head_gesture,
     populate_switch_request,
     validate_drive,
@@ -56,11 +57,27 @@ from common.odom import build_sample, mean_twist, resolve_stamp_ms
 from common.snapshot_archive import AdmittedAction, CompletionGate
 from core_bridge import BridgeWorker, XYZ_POINT_STEP, output_topics
 from joint_display import dedicated_row, display_gripper_row, joint_row, render_model
+from collision import CLEARANCE_DEFAULT, FLOOR_Z_DEFAULT, PantherCollision
 from panther_media import VisionCapture
 from spatial_inputs import odom_pose, stamp_ns
 
 
 MODEL_PATH = Path(__file__).with_name("resource") / "panther.urdf"
+# 1 mm near-target no-op tolerance; matches observed encoder quantization.
+LIFT_SETTLE_POSITION_M = 0.001
+# At rest the real controller alternates between adjacent 1 mm readings;
+# 1.5 mm is the chosen guard span above that measured quantization. The
+# controller reports zero velocity in feedback, so settling is derived from
+# the position span over the window (<= 1.5 mm in 0.5 s, ~3 mm/s mean).
+LIFT_SETTLE_SPAN_M = 0.0015
+LIFT_SETTLE_TIME_S = 0.5
+# Maximum startup delay observed on Panther Pro before movement begins.
+LIFT_START_GRACE_S = 3.0
+GRIPPER_SETTLE_TIME_S = 0.5
+# Normalized controller travel/velocity guard thresholds (not metres);
+# exercised during real-robot validation.
+GRIPPER_POSITION_EPS = 0.002
+GRIPPER_VELOCITY_EPS = 0.005
 HEAD_GESTURE_RESPONSE_BARRIER_S = 5.0
 # Deliberate trade-off over a tighter ~2.2 s bound: _poll_controllers runs on a
 # 1.0 s timer and skips ticks when a prior future is still in flight or errors,
@@ -125,16 +142,6 @@ def _message_dict(value):
     return str(value)
 
 
-def _mount_rotation(rpy) -> tuple:
-    """Rotation matrix for URDF fixed-axis roll, pitch, yaw (R = Rz * Ry * Rx)."""
-    roll, pitch, yaw = rpy
-    cr, sr, cp, sp, cy, sy = (math.cos(roll), math.sin(roll), math.cos(pitch),
-                              math.sin(pitch), math.cos(yaw), math.sin(yaw))
-    return ((cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr),
-            (sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr),
-            (-sp, cp * sr, cp * cr))
-
-
 def project_laser_scan(msg, mount=None) -> bytes:
     """Pack valid lidar returns as XYZ float32.
 
@@ -144,7 +151,7 @@ def project_laser_scan(msg, mount=None) -> bytes:
     if not all(math.isfinite(v) for v in (msg.angle_min, msg.angle_increment)):
         raise ValueError("LaserScan angles must be finite")
     if mount is not None:
-        (tx, ty, tz), rotation = mount[0], _mount_rotation(mount[1])
+        (tx, ty, tz), rotation = mount[0], rpy_rotation(mount[1])
     points = bytearray()
     for i, distance in enumerate(msg.ranges):
         if not math.isfinite(distance) or not msg.range_min <= distance <= msg.range_max:
@@ -215,6 +222,9 @@ class PantherDevice:
         self._model_joint_limits = parse_joint_limits(self._model_urdf)
         self._urdf = ""
         self._joint_limits: dict[str, tuple[float, float]] = {}
+        # Runtime collision geometry is the committed MH3 STL-derived OBB model.
+        self._collision_model: PantherCollision | None = None
+        self._collision_enabled = bool(self._cfg.get("plugins", {}).get("collision", {}).get("enabled", True))
         # The live control URDF can have fixed lift and finger joints. Keep the
         # articulated display model separate from live motion validation.
         self._render_urdf, self._render_mimics = render_model(self._model_urdf)
@@ -237,6 +247,8 @@ class PantherDevice:
         self._controller_query_lock = threading.Lock()
         self._arm_lock = threading.RLock()
         self._arm_active = None
+        self._lift_active = None  # Protected by _arm_lock, like _arm_active.
+        self._gripper_pending = {}  # One post-command feedback window per side, under _arm_lock.
         self._teleop_active = False
         self._teleop_grippers_owned = False
         self._head_lock = threading.RLock()
@@ -528,14 +540,96 @@ class PantherDevice:
         )
 
     def _on_gripper(self, side: str, msg) -> None:
-        self._put(f"gripper_{side}", msg)
+        # The controller can interleave -32.767 with valid normalized travel.
+        # Invalid frames must neither replace nor refresh the last good sample.
+        if self._gripper_row(side, msg) is None:
+            return
+        received = self._put(f"gripper_{side}", msg)
+        self._update_gripper_interlock(side, msg, received)
         self._publish_cached_joints()
         self._publish_robot_state()
 
+    @staticmethod
+    def _gripper_row(side, msg):
+        name = PantherCollision.GRIPPER_JOINT_NAMES[0 if side == "left" else 1]
+        return dedicated_row(msg, name, gripper=True)
+
+    def _gripper_sample(self, side, msg, received):
+        return self._gripper_row(side, msg) if msg is not None and fresh(received) else None
+
+    def _update_gripper_interlock(self, side, msg, received):
+        with self._arm_lock:
+            # Settling requires two stable samples at least 0.5 s apart and
+            # resets on any valid-feedback gap over 0.5 s; this assumes valid
+            # feedback faster than 2 Hz (roughly 100 Hz observed on the robot).
+            pending = self._gripper_pending.get(side)
+            if pending is None or received <= pending["last_at"]:
+                return
+            gap = received - pending["last_at"]
+            pending["last_at"] = received
+            row = self._gripper_sample(side, msg, received)
+            if row is None or row.get("dq", 0.0) is None:
+                pending["stable"] = None
+                return
+            position = row["q"]
+            if pending["initial"] is None:
+                pending["initial"] = position
+            if abs(row.get("dq", 0.0)) > GRIPPER_VELOCITY_EPS:
+                pending["stable"] = None
+                pending["moved"] = True
+                return
+            if abs(position - pending["initial"]) > GRIPPER_POSITION_EPS:
+                pending["moved"] = True
+            # A grasp may stop short on contact. Until motion is observed,
+            # stationary samples away from the target cannot acknowledge it.
+            if not pending["moved"] and abs(position - pending["target"]) > GRIPPER_POSITION_EPS:
+                pending["stable"] = None
+                return
+            stable = pending["stable"]
+            if (stable is None or gap > GRIPPER_SETTLE_TIME_S
+                    or abs(position - stable[1]) > GRIPPER_POSITION_EPS):
+                pending["stable"] = (received, position)
+            elif received - stable[0] >= GRIPPER_SETTLE_TIME_S:
+                del self._gripper_pending[side]
+
     def _on_lifting(self, msg) -> None:
-        self._put("lifting", msg)
+        received = self._put("lifting", msg)
+        self._update_lift_interlock(msg, received)
         self._publish_cached_joints()
         self._publish_robot_state()
+
+    def _update_lift_interlock(self, msg, received: float) -> None:
+        with self._arm_lock:
+            active = self._lift_active
+            if active is None or active["published_at"] is None or received <= active["published_at"]:
+                return
+            previous = active["last_feedback_at"]
+            if previous is not None and received <= previous:
+                return
+            active["last_feedback_at"] = received
+            position = msg.position[0] if msg.position else math.nan
+            if not math.isfinite(position):
+                active["settled"] = None
+                return
+            if abs(position - active["initial_position"]) > LIFT_SETTLE_SPAN_M:
+                active["motion_seen"] = True
+            # Before motion, exclude the controller's startup interval. Only
+            # subsequent feedback can establish a stable position window.
+            if not active["motion_seen"] and received - active["published_at"] < LIFT_START_GRACE_S:
+                active["settled"] = None
+                return
+            settled = active["settled"]
+            if settled is None or (previous is not None and received - previous > LIFT_SETTLE_TIME_S):
+                active["settled"] = (received, position, position)
+                return
+            since, low, high = settled
+            low, high = min(low, position), max(high, position)
+            if high - low > LIFT_SETTLE_SPAN_M:
+                active["settled"] = (received, position, position)
+            elif received - since >= LIFT_SETTLE_TIME_S:
+                self._lift_active = None
+            else:
+                active["settled"] = (since, low, high)
 
     def _publish_cached_joints(self):
         msg, received = self._get("joints")
@@ -810,7 +904,7 @@ class PantherDevice:
     def _lifting_limits(self):
         """Use configured SDK limits; the live URDF may encode lift as fixed."""
         configured = self._cfg["plugins"]["lifting"]
-        configured_min = float(configured.get("min_position_m", 0.0))
+        configured_min = float(configured["min_position_m"])
         configured_max = float(configured["max_position_m"])
         feedback, _ = self._get("lifting")
         joint_name = next((name for name in getattr(feedback, "name", []) if name), None)
@@ -952,6 +1046,52 @@ class PantherDevice:
             }
             out["source_topics"][side] = f"/{side}_gripper/joint_states"
         return out
+
+    def _collision_checker(self) -> PantherCollision:
+        """Lazily build the required gate from the bundled articulated model."""
+        if not self._collision_enabled:
+            raise ValueError("self-collision detection must be enabled for lifting")
+        if self._collision_model is None:
+            cfg = self._cfg.get("plugins", {}).get("collision", {})
+            self._collision_model = PantherCollision(
+                self._model_urdf, clearance_m=cfg.get("clearance_m", CLEARANCE_DEFAULT),
+                floor_z_m=cfg.get("floor_z_m", FLOOR_Z_DEFAULT),
+            )
+        return self._collision_model
+
+    def _check_lifting_motion(self, target_m: float) -> None:
+        try:
+            checker = self._collision_checker()
+        except Exception as exc:
+            raise RuntimeError(f"motion rejected by collision check: {str(exc)[:400]}") from exc
+        with self._lock:
+            joints, joints_at = self._get("joints")
+            lift, lift_at = self._get("lifting")
+            grippers = [(side, name, *self._get(f"gripper_{side}"))
+                        for side, name in zip(("left", "right"), PantherCollision.GRIPPER_JOINT_NAMES)]
+        if joints is None or not fresh(joints_at):
+            raise RuntimeError("fresh arm joint feedback is required")
+        if lift is None or not fresh(lift_at) or not lift.position:
+            raise RuntimeError("fresh lifting feedback is required")
+        measured = dict(zip(joints.name, joints.position))
+        required = (*LEFT_ARM_JOINTS, *RIGHT_ARM_JOINTS)
+        missing = [name for name in required if name not in measured]
+        if missing:
+            raise RuntimeError("missing arm joint feedback: " + ", ".join(missing))
+        try:
+            current = {name: finite_number(measured[name], name) for name in required}
+            measured_lift = finite_number(lift.position[0], "lifting feedback")
+        except ValueError as exc:
+            raise RuntimeError(f"invalid joint or lifting feedback: {exc}") from exc
+        for side, name, msg, received in grippers:
+            row = dedicated_row(msg, name, gripper=True) if msg is not None and fresh(received) else None
+            if row is None:
+                raise RuntimeError(f"fresh valid {side} gripper feedback is required")
+            current[name] = display_gripper_row(row)["q"]
+        try:
+            checker.check_lifting_target(current, measured_lift, target_m)
+        except ValueError as exc:
+            raise RuntimeError(f"motion rejected by collision check: {str(exc)[:400]}") from exc
 
     def _ensure_motion_ready(self) -> None:
         status = self.robot_state()
@@ -1484,6 +1624,8 @@ class PantherDevice:
             )
 
         with self._arm_lock:
+            if self._lift_active is not None:
+                raise RuntimeError("lifting is active; wait for it to settle before moving the arms")
             if self._arm_active:
                 raise RuntimeError("an arm move is already active; call stop first")
             if self._teleop_active:
@@ -1500,7 +1642,11 @@ class PantherDevice:
                 name="panther_arm_motion",
             )
             active["thread"] = thread
-            thread.start()
+            try:
+                thread.start()
+            except Exception:
+                self._arm_active = None
+                raise
         result = {"state": "queued", "action_id": action_id, "action": action,
                   "side": side, "duration_s": duration}
         if requested is not None and duration > requested:
@@ -1696,10 +1842,9 @@ class PantherDevice:
     def gripper(self, args: dict) -> dict:
         action = args.get("action", "set")
         if action == "stop":
-            return {
-                "state": "idle",
-                "note": "single position command: nothing is in flight in this driver, and no further command will be sent",
-            }
+            with self._arm_lock:
+                return {"state": "idle", "pending_sides": sorted(self._gripper_pending),
+                        "note": "stop does not cancel a published gripper position command"}
         if action in ("start", "info"):
             states = self.controller_states()
             self._require_states(states, {
@@ -1708,9 +1853,12 @@ class PantherDevice:
             })
             feedback = self.gripper_state()
             stale = [side for side in ("left", "right") if not feedback[side]["fresh"]]
-            if stale:
-                raise RuntimeError("fresh gripper feedback is required for: " + ", ".join(stale))
-            return {"state": "ready", "feedback": feedback, "controllers": states}
+            with self._arm_lock:
+                pending = sorted(self._gripper_pending)
+            state = "moving" if pending else "waiting_for_data" if stale else "ready"
+            return {"state": state, "pending_sides": pending,
+                    "feedback_unavailable_sides": stale,
+                    "feedback": feedback, "controllers": states}
         if action not in ("set", "open", "close"):
             raise ValueError(f"unsupported gripper action: {action}")
         self._ensure_motion_ready()
@@ -1729,19 +1877,35 @@ class PantherDevice:
                     finite_number(args.get("position"), "position"))
         if not 0.0 <= position <= 1.0:
             raise ValueError("position must be in [0, 1]")
+        # Serialize both publishes with lift reservation. A new command can
+        # supersede a pending grasp, but must start its own feedback window.
         with self._arm_lock:
             if self._teleop_grippers_owned:
                 raise RuntimeError("Panther grippers are reserved by teleop_control")
+            if self._lift_active is not None:
+                raise RuntimeError("lifting is active; wait for it to settle before moving the grippers")
             for item in sides:
-                self._publish_gripper_position(item, position)
+                row = self._gripper_sample(item, *self._get(f"gripper_{item}"))
+                try:
+                    self._publish_gripper_position(item, position)
+                finally:
+                    # Delivery is uncertain on error. Keep even a partial
+                    # two-sided publish protected until feedback confirms it.
+                    self._gripper_pending[item] = {
+                        "initial": row["q"] if row else None, "target": position,
+                        "last_at": time.monotonic(), "moved": False, "stable": None,
+                    }
         return {"state": "commanded", "side": side, "mode": "parallel", "position": position}
 
     def lifting(self, args: dict) -> dict:
         action = args.get("action", "set_position")
         if action == "stop":
+            with self._arm_lock:
+                moving = self._lift_active is not None
             return {
                 "state": "idle",
-                "note": "single position command: nothing is in flight in this driver, and no further command will be sent",
+                "lift_active": moving,
+                "note": "the position controller does not support cancellation; no stop command was sent",
             }
         if action in ("start", "info"):
             states = self.controller_states()
@@ -1750,7 +1914,9 @@ class PantherDevice:
             if not feedback["fresh"]:
                 raise RuntimeError("fresh /lifting_controller/joint_states is required")
             minimum, maximum, limit_source, joint_name = self._lifting_limits()
-            return {"state": "ready", "feedback": feedback, "controllers": states,
+            with self._arm_lock:
+                moving = self._lift_active is not None
+            return {"state": "moving" if moving else "ready", "feedback": feedback, "controllers": states,
                     "limits_m": [minimum, maximum], "limit_source": limit_source,
                     "joint_name": joint_name}
         if action not in ("set_position", "home"):
@@ -1767,11 +1933,43 @@ class PantherDevice:
             raise RuntimeError("lifting limits are invalid; refusing motion")
         if not minimum <= position <= maximum:
             raise ValueError(f"position_m must be in [{minimum}, {maximum}]")
-        message = JointState()
-        message.header.stamp = self._node.get_clock().now().to_msg()
-        message.name = [""]; message.position = [position]
-        message.velocity = []; message.effort = []
-        self._lifting_pub.publish(message)
+        with self._arm_lock:
+            if self._arm_active is not None:
+                raise RuntimeError("arm motion is active; wait for it to finish before lifting")
+            if self._gripper_pending:
+                sides = ", ".join(sorted(self._gripper_pending))
+                raise RuntimeError(f"gripper feedback not settled ({sides}); wait before lifting")
+            if self._lift_active is not None:
+                raise RuntimeError("lifting is already active; wait for it to settle")
+            active = {"initial_position": None, "motion_seen": False, "published_at": None,
+                      "last_feedback_at": None, "settled": None}
+            self._lift_active = active
+        try:
+            feedback, received = self._get("lifting")
+            if (feedback is None or not fresh(received) or not feedback.position
+                    or not math.isfinite(feedback.position[0])):
+                raise RuntimeError("fresh lifting position is required for the arm/lift interlock")
+            active["initial_position"] = feedback.position[0]
+            if abs(position - active["initial_position"]) <= LIFT_SETTLE_POSITION_M:
+                with self._arm_lock:
+                    self._lift_active = None
+                return {"state": "already_at_target", "action": action, "position_m": feedback.position[0],
+                        "limits_m": [minimum, maximum], "limit_source": limit_source, "joint_name": joint_name}
+            self._check_lifting_motion(position)
+            message = JointState()
+            message.header.stamp = self._node.get_clock().now().to_msg()
+            message.name = [""]; message.position = [position]
+            message.velocity = []; message.effort = []
+        except Exception:
+            with self._arm_lock:
+                self._lift_active = None
+            raise
+        try:
+            self._lifting_pub.publish(message)
+        finally:
+            # A publish failure does not prove that the controller did not receive it.
+            with self._arm_lock:
+                active["published_at"] = time.monotonic()
         return {"state": "commanded", "action": action, "position_m": position,
                 "limits_m": [minimum, maximum], "limit_source": limit_source,
                 "joint_name": joint_name}

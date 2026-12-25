@@ -90,6 +90,269 @@ class PantherAudioContractTest(unittest.TestCase):
 
 
 class PantherDriverTest(unittest.TestCase):
+    def test_arm_and_lift_interlock_covers_check_publish_and_settle(self):
+        device = object.__new__(device_module.PantherDevice)
+        device._lock = threading.RLock()
+        device._arm_lock = threading.RLock()
+        device._arm_active = {"action_id": "test"}
+        device._lift_active = None
+        device._gripper_pending = {}
+        device._cfg = {"plugins": {"arm_control": {"max_duration_s": 20.0}}}
+        names = [*contracts.LEFT_ARM_JOINTS, *contracts.RIGHT_ARM_JOINTS]
+        device._joint_limits = device._model_joint_limits = dict.fromkeys(names, (-math.pi, math.pi))
+        device._cache = {"joints": (SimpleNamespace(name=names, position=[0.0] * len(names)),
+                                    time.monotonic()),
+                         "lifting": (SimpleNamespace(position=[0.5], velocity=[0.0]),
+                                     time.monotonic())}
+        device._ensure_motion_ready = lambda: None
+        device._require_controller = lambda _: None
+        device._cfg["plugins"]["lifting"] = yaml.safe_load((DRIVER / "config.yaml").read_text())["plugins"]["lifting"]
+        device._node = SimpleNamespace(get_clock=lambda: SimpleNamespace(
+            now=lambda: SimpleNamespace(to_msg=lambda: None)))
+        published = []
+        device._lifting_pub = SimpleNamespace(publish=published.append)
+        sensor_msgs = ModuleType("sensor_msgs")
+        sensor_msgs.msg = ModuleType("sensor_msgs.msg")
+        sensor_msgs.msg.JointState = lambda: SimpleNamespace(header=SimpleNamespace())
+        arm_request = {"side": "left", "shoulder_rot": 5.0, "duration_s": 1.0}
+        lift_request = {"position_m": 0.6}
+
+        def reject_arm():
+            with self.assertRaisesRegex(RuntimeError, "lifting is active"):
+                device.arm(arm_request)
+
+        def reject_lift(_):
+            reject_arm()
+            raise RuntimeError("target collision")
+
+        with patch.dict(sys.modules, {"sensor_msgs": sensor_msgs, "sensor_msgs.msg": sensor_msgs.msg}):
+            for invalid in (0.05, 0.099, 0.651, 0.72):
+                with self.assertRaisesRegex(ValueError, "position_m must be in"):
+                    device.lifting({"position_m": invalid})
+            for allowed in (0.1, 0.35, 0.65):
+                with self.assertRaisesRegex(RuntimeError, "arm motion is active"):
+                    device.lifting({"position_m": allowed})
+            device._arm_active = None
+            device._check_lifting_motion = reject_lift
+            with self.assertRaisesRegex(RuntimeError, "target collision"):
+                device.lifting(lift_request)
+            self.assertIsNone(device._lift_active)
+            self.assertEqual(published, [])
+
+            result = device.lifting({"position_m": 0.5})
+            self.assertEqual(result["state"], "already_at_target")
+            self.assertIsNone(device._lift_active)
+            self.assertEqual(published, [])
+
+            device._check_lifting_motion = lambda _: reject_arm()
+            device.lifting(lift_request)
+            self.assertEqual(len(published), 1)
+            reject_arm()
+            stopped = device.lifting({"action": "stop"})
+            self.assertEqual(stopped["state"], "idle")
+            self.assertTrue(stopped["lift_active"])
+            self.assertEqual(len(published), 1)
+            reject_arm()
+
+        active = device._lift_active
+        start = active["published_at"]
+        with patch.object(device_module, "fresh", return_value=True):
+            def feedback(dt, position, velocity=0.0):
+                device._update_lift_interlock(SimpleNamespace(position=[position], velocity=[velocity]), start + dt)
+
+            feedback(-0.1, 0.5, 0.01)
+            for dt, q in ((0.1, 0.5), (0.4, 0.501), (0.7, 0.5)):
+                feedback(dt, q)
+            reject_arm()  # Stationary feedback before motion must not release the lock.
+            feedback(0.8, 0.51, 0.01)
+            for dt in (1.0, 1.8, 2.1):
+                feedback(dt, 0.55)
+            reject_arm()
+            feedback(2.2, 0.551)
+            feedback(2.35, 0.552)  # Two 1 mm steps in one window: still not settled.
+            reject_arm()
+            for dt, q in ((2.55, 0.551), (2.75, 0.552), (2.9, 0.551)):
+                feedback(dt, q)  # Stable within one encoder step, short of the target.
+        with patch.dict(sys.modules, {"sensor_msgs": sensor_msgs, "sensor_msgs.msg": sensor_msgs.msg}):
+            device.lifting(lift_request)
+        start = device._lift_active["published_at"]
+        with patch.object(device_module, "fresh", return_value=True):
+            for dt in (0.2, 0.5, 0.8, 2.9, 3.1, 3.4):
+                feedback(dt, 0.5)
+            reject_arm()
+            with patch.dict(sys.modules, {"sensor_msgs": sensor_msgs, "sensor_msgs.msg": sensor_msgs.msg}):
+                with self.assertRaisesRegex(RuntimeError, "lifting is already active"):
+                    device.lifting({"action": "home"})
+            feedback(11.0, 0.5)  # Feedback resumed; the gap does not count.
+            reject_arm()
+            feedback(11.3, 0.501)
+            reject_arm()
+            feedback(11.6, 0.5)  # Stable despite 1 mm jitter, 10 cm short of target.
+            self.assertIsNone(device._lift_active)
+        device._run_arm = lambda *_: None
+        self.assertFalse(device.lifting({"action": "stop"})["lift_active"])
+        self.assertEqual(device.arm(arm_request)["state"], "queued")
+        device._arm_active = None
+        device._lift_active = None
+        device._gripper_pending = {"left": {}}
+        device._check_lifting_motion = reject_lift
+        with patch.dict(sys.modules, {"sensor_msgs": sensor_msgs, "sensor_msgs.msg": sensor_msgs.msg}):
+            with self.assertRaisesRegex(RuntimeError, "gripper feedback not settled"):
+                device.lifting({"action": "home"})
+            device._gripper_pending = {}
+            with self.assertRaisesRegex(RuntimeError, "target collision"):
+                device.lifting({"action": "home"})
+            self.assertIsNone(device._lift_active)
+            device._check_lifting_motion = lambda _: None
+            device._put("lifting", SimpleNamespace(position=[0.5], velocity=[0.0]))
+            self.assertEqual(device.lifting({"action": "home"})["state"], "commanded")
+        self.assertEqual(published[-1].position, [0.6])
+        self.assertIsNotNone(device._lift_active)
+
+    def test_lift_gripper_interlock_waits_for_both_sides_after_publish(self):
+        device = object.__new__(device_module.PantherDevice)
+        device._arm_lock = threading.RLock()
+        device._lock = threading.RLock()
+        device._cache = {}
+        device._gripper_pending = {}
+        device._arm_active = None
+        device._require_controller = lambda _: None
+        device._lifting_limits = lambda: (0.1, 0.65, "test", "height")
+        device._put("lifting", SimpleNamespace(position=[0.6], velocity=[0.0]))
+        def sample(q):
+            return SimpleNamespace(name=[""], position=[q], velocity=[], effort=[])
+        device._put("gripper_left", sample(0.0))
+        device._cfg = {"plugins": {}}
+        device._ensure_motion_ready = lambda: None
+        device.controller_states = lambda: {
+            f"{side}_unix_gripper3_controller": "active" for side in ("left", "right")}
+        published = []
+        device._left_gripper_pub = device._right_gripper_pub = SimpleNamespace(publish=published.append)
+        modules = {}
+        for package, message in (("sensor_msgs", "JointState"), ("unix_msgs", "GripperCommand")):
+            modules[package] = ModuleType(package)
+            modules[f"{package}.msg"] = msg = ModuleType(f"{package}.msg")
+            modules[package].msg = msg
+            setattr(msg, message, SimpleNamespace)
+        with patch.dict(sys.modules, modules):
+            for published_at in (None, time.monotonic()):
+                device._lift_active = {"published_at": published_at}
+                with self.assertRaisesRegex(RuntimeError, "lifting is active"):
+                    device.gripper({"action": "close"})
+                self.assertEqual(device.gripper({"action": "stop"})["state"], "idle")
+            self.assertEqual(published, [])
+            device._lift_active = None
+            self.assertEqual(device.gripper({"action": "close"})["state"], "commanded")
+            self.assertEqual(len(published), 2)
+            def blocked():
+                with self.assertRaisesRegex(RuntimeError, "gripper feedback not settled"):
+                    device.lifting({"position_m": 0.65})
+                self.assertIsNone(device._lift_active)
+
+            blocked()  # Fresh cached positions predate both commands.
+            self.assertEqual(device.gripper({"action": "stop"})["pending_sides"], ["left", "right"])
+            start = time.monotonic()
+            with patch.object(device_module, "fresh", return_value=True):
+                for dt in (0.1, 0.4, 0.7):
+                    device._update_gripper_interlock("left", sample(1.0), start + dt)
+                    device._update_gripper_interlock("right", sample(0.0), start + dt)
+                self.assertEqual(list(device._gripper_pending), ["right"])
+                blocked()
+                # Right fingers stopped on an object. A gap resets settling.
+                for dt in (0.8, 1.5, 1.8):
+                    device._update_gripper_interlock("right", sample(0.65), start + dt)
+                blocked()
+                device._update_gripper_interlock("right", sample(0.65), start + 2.1)
+            self.assertEqual(device.lifting({"action": "set_position", "position_m": 0.6})["state"],
+                             "already_at_target")
+
+    def test_gripper_discards_false_readings_without_refreshing_feedback(self):
+        device = object.__new__(device_module.PantherDevice)
+        device._lock = threading.RLock()
+        device._arm_lock = threading.RLock()
+        device._cache = {}
+        device._gripper_pending = {"left": {
+            "initial": 0.5, "target": 0.0, "last_at": 10.0, "moved": False, "stable": None,
+        }}
+        device._publish_cached_joints = device._publish_robot_state = lambda: None
+
+        def receive(at, position):
+            with patch.object(time, "monotonic", return_value=at):
+                device._on_gripper("left", SimpleNamespace(
+                    name=["joint_lf"], position=[position], velocity=[0.0], effort=[]))
+
+        receive(10.1, 0.0)
+        receive(10.2, -32.767)
+        self.assertEqual(device._get("gripper_left")[1], 10.1)
+        receive(10.4, 0.0)
+        receive(10.5, -32.767)
+        self.assertIn("left", device._gripper_pending)
+        receive(10.7, 0.0)
+        self.assertNotIn("left", device._gripper_pending)
+
+        receive(13.0, -32.767)
+        with patch.object(time, "monotonic", return_value=13.0):
+            feedback = device.gripper_state()["left"]
+        self.assertEqual(device._get("gripper_left")[0].position, [0.0])
+        self.assertEqual(device._get("gripper_left")[1], 10.7)
+        self.assertFalse(feedback["fresh"])
+        device.controller_states = lambda: {
+            f"{side}_unix_gripper3_controller": "active" for side in ("left", "right")}
+        with patch.object(time, "monotonic", return_value=13.0):
+            started = device.gripper({"action": "start"})
+        self.assertEqual(started["state"], "waiting_for_data")
+        self.assertEqual(started["feedback_unavailable_sides"], ["left", "right"])
+
+    def test_collision_gate_uses_config_and_rejects_unavailable_model(self):
+        device = object.__new__(device_module.PantherDevice)
+        device._collision_enabled = True
+        device._collision_model = None
+        device._cfg = {"plugins": {"collision": {"clearance_m": 0.03, "floor_z_m": 0.06}}}
+        device._model_urdf = device_module.MODEL_PATH.read_text(encoding="utf-8")
+        checker = device._collision_checker()
+        self.assertEqual((checker.clearance, checker.floor_z), (0.03, 0.06))
+        self.assertIs(device._collision_checker(), checker)
+
+        device._collision_model = None
+        device._model_urdf = "invalid URDF"
+        with self.assertRaisesRegex(RuntimeError, "motion rejected by collision check"):
+            device._check_lifting_motion(0.5)
+
+        device._collision_enabled = False
+        for target in (0.1, 0.5, 0.65):
+            with self.subTest(target=target), self.assertRaisesRegex(
+                RuntimeError, "self-collision detection must be enabled for lifting"
+            ):
+                device._check_lifting_motion(target)
+
+    def test_lift_collision_gate_uses_fresh_gripper_linkage_positions(self):
+        device = object.__new__(device_module.PantherDevice)
+        device._lock = threading.RLock()
+        device._cache = {}
+        names = contracts.LEFT_ARM_JOINTS + contracts.RIGHT_ARM_JOINTS
+        device._put("joints", SimpleNamespace(name=names, position=[0.0] * len(names)))
+        device._put("lifting", SimpleNamespace(position=[0.6]))
+        device._collision_checker = lambda: None
+        device._cache.pop("joints")
+        with self.assertRaisesRegex(RuntimeError, "fresh arm joint feedback is required"):
+            device._check_lifting_motion(0.65)
+        device._put("joints", SimpleNamespace(name=names[:-1], position=[0.0] * (len(names) - 1)))
+        with self.assertRaisesRegex(RuntimeError, f"missing arm joint feedback: {names[-1]}"):
+            device._check_lifting_motion(0.65)
+        device._put("joints", SimpleNamespace(name=names, position=[0.0] * len(names)))
+        for side, position in (("left", 0.25), ("right", 1.0)):
+            device._put(f"gripper_{side}", SimpleNamespace(name=[""], position=[position], velocity=[], effort=[]))
+        checked = []
+        device._collision_checker = lambda: SimpleNamespace(
+            check_lifting_target=lambda joints, current, target: checked.append((joints, current, target)))
+        device._check_lifting_motion(0.7)
+        self.assertEqual(checked, [({**dict.fromkeys(names, 0.0), "joint_lf": 0.75, "joint_rf": 0.0}, 0.6, 0.7)])
+        msg, received = device._get("gripper_right")
+        device._cache["gripper_right"] = (msg, received - 60)
+        with self.assertRaisesRegex(RuntimeError, "fresh valid right gripper feedback is required"):
+            device._check_lifting_motion(0.7)
+        self.assertEqual(len(checked), 1)
+
     def test_agent_core_can_discover_all_cards_over_mcp(self):
         card_names = ("joints", "robot_state", "battery", "imu", "odom", "laser_scan",
                       "camera_color", "camera_depth")
@@ -112,7 +375,8 @@ class PantherDriverTest(unittest.TestCase):
                            "max_angular_deg_s": 45.0, "max_duration_s": 10.0},
             "arm_control": {"enabled": True, "max_duration_s": 20.0},
             "gripper": {"enabled": True},
-            "lifting": {"enabled": True, "max_position_m": 0.8, "home_position_m": 0.6},
+            "lifting": {"enabled": True, "min_position_m": 0.4, "max_position_m": 0.8,
+                        "home_position_m": 0.6},
             "head": {"enabled": True, "low_speed_deg_s": 10.0, "high_speed_deg_s": 20.0},
             "head_gesture": {"enabled": True},
         }}
@@ -151,7 +415,8 @@ class PantherDriverTest(unittest.TestCase):
                            "max_angular_deg_s": 45.0, "max_duration_s": 10.0},
             "arm_control": {"enabled": True, "max_duration_s": 20.0},
             "gripper": {"enabled": True},
-            "lifting": {"enabled": True, "max_position_m": 0.8, "home_position_m": 0.6},
+            "lifting": {"enabled": True, "min_position_m": 0.4, "max_position_m": 0.8,
+                        "home_position_m": 0.6},
             "head": {"enabled": True, "low_speed_deg_s": 10.0,
                      "high_speed_deg_s": 20.0,
                      "home_pose_deg": {"yaw_deg": 0.0, "pitch_deg": 0.0}},
@@ -226,11 +491,16 @@ class PantherDriverTest(unittest.TestCase):
         self.assertNotRegex(exposed, r'"(?:head[01]|la[0-7]|ra[0-7])_rad"')
 
     def test_one_shot_actuators_accept_canvas_stop_without_motion_confirmation(self):
-        device = (DRIVER / "device.py").read_text()
-        self.assertEqual(
-            device.count("single position command: nothing is in flight in this driver"),
-            2,
-        )
+        device = object.__new__(device_module.PantherDevice)
+        device._arm_lock = threading.RLock()
+        device._gripper_pending = {}
+        device._lift_active = None
+        for name, method in (("gripper", device.gripper), ("lifting", device.lifting)):
+            with self.subTest(actuator=name):
+                plugin = plugins.ActuatorPlugin(device, name, "test", {}, method)
+                result = plugin.dispatch("stop", {})
+                self.assertEqual(result["state"], "idle")
+                self.assertNotIn("confirm_motion", result)
 
     def test_actuator_dispatch_does_not_inject_driver_confirmation(self):
         captured = []
@@ -313,6 +583,7 @@ class PantherDriverTest(unittest.TestCase):
             device._lock = threading.RLock()
             device._arm_lock = threading.RLock()
             device._arm_active = None
+            device._lift_active = None
             names = [*contracts.LEFT_ARM_JOINTS, *contracts.RIGHT_ARM_JOINTS]
             device._model_joint_limits = (model_limits or
                                           dict.fromkeys(names, (-math.pi, math.pi)))
@@ -396,6 +667,7 @@ class PantherDriverTest(unittest.TestCase):
             device._lock = threading.RLock()
             device._arm_lock = threading.RLock()
             device._arm_active = None
+            device._lift_active = None
             device._model_joint_limits = vendor_limits
             device._joint_limits = dict.fromkeys(names, (-math.pi, math.pi))
             joint_msg = SimpleNamespace(name=names, position=[0.0] * len(names))
@@ -473,13 +745,22 @@ class PantherDriverTest(unittest.TestCase):
         model = DRIVER / "resource" / "panther.urdf"
         self.assertTrue(model.exists())
         model_text = model.read_text(encoding="utf-8")
+        source = (model.parent / "SOURCE.md").read_text(encoding="utf-8")
+        digest = hashlib.sha256(model.read_bytes()).hexdigest()
+        self.assertIn(f"runtime SHA-256 is\n`{digest}`", source)
         self.assertIn('<robot\n  name="pmm_urdf">', model_text)
         self.assertIn("joint_la0", model_text)
         self.assertIn("package://pmm_urdf/meshes/", model_text)
-        self.assertEqual(
-            hashlib.sha256(model_text.encode("utf-8")).hexdigest(),
-            "abcd54d188f93c62247816b93c9998e112b1be36cd2bae582910d393c4f4902d",
-        )
+        root = ET.fromstring(model_text)
+        self.assertEqual(len(root.findall(".//collision/geometry/box")), 48)
+        self.assertEqual(len(root.findall(".//collision/geometry/mesh")), 15)
+        for link_name in ("base_link", "body_link", "link_la0", "link_lf13", "right_connector"):
+            self.assertIsNotNone(
+                root.find(f"link[@name='{link_name}']/collision/geometry/box"), link_name)
+        self.assertEqual(len(root.findall("joint")), 48)
+        self.assertEqual(len(root.findall(".//mimic")), 10)
+        self.assertIsNotNone(root.find("joint[@name='joint_lf']"))
+        self.assertIsNotNone(root.find("joint[@name='joint_rf']"))
         dockerfile = (DRIVER / "Dockerfile").read_text()
         self.assertIn("COPY resource/panther.urdf /work/resource/panther.urdf", dockerfile)
         device = (DRIVER / "device.py").read_text()
@@ -1210,7 +1491,7 @@ class PantherDriverTest(unittest.TestCase):
         config = (DRIVER / "config.yaml").read_text()
         main = (DRIVER / "main.py").read_text()
         self.assertIn('cmd_topics: ["/cmd_vel", "/cmd_vel_teleop"]', config)
-        self.assertIn("min_position_m: 0.4", config)
+        self.assertIn("min_position_m: 0.1", config)
         self.assertIn("max_position_m: 0.65", config)
         self.assertIn("yaw_min_deg: -90.0", config)
         self.assertIn("pitch_min_deg: -86.0", config)
@@ -1255,4 +1536,3 @@ class PantherDriverTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

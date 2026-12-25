@@ -483,6 +483,122 @@ Independent-arm fields add an `l_` or `r_` prefix. Their compact descriptions
 put the degree range first so narrow cards show the safety limit. The old
 `j0_deg`/`la0_deg`/`ra0_deg`-style keys remain accepted as hidden API aliases.
 
+## Kinematic collision gate
+
+Before publishing a lift command (`set_position` or `home`), the `lifting`
+card checks clearance along the lift path from the measured height to the
+target height, in steps of at most 5 cm, using measured arm and gripper
+feedback. Gripper linkage
+poses use the bundled URDF's mimic joints; missing or stale gripper feedback
+rejects the command. Out-of-range samples such as the observed `-32.767`
+are discarded without refreshing the last valid sample or contributing to
+gripper settling. The collision primitives are
+convex boxes, and the `lifting` card translates the moving assembly vertically
+with the arms held fixed. A violation at any sampled height, including the
+initial height, rejects the command.
+### Motion interlocks
+
+Both lift actions are mutually exclusive with `arm_control` and `gripper`
+commands. During live PICO teleoperation, the operator coordinates the arms
+and grippers with the lift. Each commanded
+gripper blocks lift reservation until fresh post-command feedback is stable
+for 0.5 s at the target or after observed motion (including contact with an
+object). Missing feedback and `stop` do not clear this reservation. A new
+gripper command restarts the affected side's window. Arms and grippers can
+still work together when no lift is active.
+
+The lift reserves the interlock before checking clearance. A request within
+1 mm of the measured height is a no-op. After publication, a 0.5 s window
+of fresh readings spanning at most 1.5 mm releases the reservation regardless
+of target error. A gap over 0.5 s restarts the window. Settling uses position
+alone; slow drift within this span also qualifies.
+
+**Delayed start:** If no motion is observed, the window starts after the
+3 s startup interval measured by the operator. A queued or stalled command
+can therefore release the interlock after about 3.5 s at its initial height.
+If the controller starts later, arm and gripper commands may already be
+running. The interlock only holds the checked pose until release.
+
+### Recovery
+
+Restore the affected controller and its joint-state stream. For a gripper,
+reissue the intended command when the controller is operational to start a new
+feedback window. If a lift command was dropped and remains pending, isolate
+motion, confirm the controller has stopped and cleared its pending commands,
+then restart the Panther driver and check `info` for fresh feedback before
+resuming operation. Card `stop` does not cancel a physical position command.
+The collision check applies to lift paths; `arm_control` trajectories are
+outside its scope.
+
+### Model and validation
+Runtime kinematics and collision geometry are loaded from the single bundled
+`resource/panther.urdf`. Its embedded link-local `<collision>` boxes are
+conservative envelopes generated from Panther Pro STL meshes in the robot's
+ROS 2 Humble `mh3_description` package (version `0.0.1`, installed under
+`/opt/ros/humble/share/mh3_description/meshes`). The file contains 48 boxes on
+the links consumed by the collision and ground checks, with the base split into
+100 mm horizontal slices; the other 15 links keep the vendor's original mesh
+collision elements, which the gate does not read. Joints, limits and mimic
+definitions exist only once in this file. The fixed base STL includes the rear
+lift column; the chest and both arms follow the bundled `body_joint` kinematic
+branch. Missing or non-box collision geometry on a checked link rejects motion
+rather than falling back to inertial estimates. See `resource/SOURCE.md` for
+provenance and the exact modification of the vendor URDF.
+With
+`clearance_m: 0.005`, a lift command is refused when a checked pair falls below
+the margin or an arm, wrist, or gripper box extends below `floor_z_m`
+(the configured `0.0 m` reference in `base_link`, validated on the real robot;
+override it with a calibrated floor height when available).
+The gate checks arm-vs-arm, wrist/hand-vs-body, cross-arm gripper pairs, and
+arms and grippers against the fixed base and rear column. The reported box
+clearance is a conservative lower bound from the separating axes. The
+designed shoulder/chest and same-arm gripper interfaces are excluded. Setting
+`plugins.collision.enabled: false` prevents new lift motion. Both
+`set_position` and `home` use the same fail-closed reservation, fresh-feedback
+checks, lift-path collision check and settling interlock.
+
+`gripper.start` and `gripper.info` require active controllers. Callers that
+previously caught an exception for missing or stale feedback should now read
+`state` and `feedback_unavailable_sides`. A pending command takes precedence
+and returns `moving`; otherwise unavailable feedback returns `waiting_for_data`.
+Only fresh feedback on both sides with no pending command returns `ready`.
+
+The card and driver match the Panther Pro controller limits of 0.10–0.65 m.
+A full-range move checks 12 heights including both endpoints. The 5 cm
+sampling interval is distinct from the 5 mm pair clearance. A narrow overlap
+between samples can go undetected.
+
+See [Lift and collision observations](VALIDATION.md#lift-and-collision-observations)
+for the Beijing 3F Panther Pro machine ID, dated Canvas events, ROS readings,
+model replay and operator observations behind the thresholds below.
+Threshold basis:
+
+- `clearance_m: 0.005` and `floor_z_m: 0.0`: configured guard/reference values
+  used during hardware validation (the floor reference is not a calibrated
+  measurement).
+- Lift settle span `1.5 mm`: chosen above the measured `1 mm` encoder
+  quantization observed at rest on the robot; with the 0.5 s window this
+  bounds the mean drift at about 3 mm/s.
+- Gripper position epsilon `0.002` and gripper velocity epsilon `0.005`
+  (normalized travel): implementation guard thresholds exercised during
+  hardware validation, not measured physical constants.
+
+Verification example (joint angles in radians, lift in metres):
+
+```python
+from pathlib import Path
+from collision import PantherCollision
+checker = PantherCollision(Path('resource/panther.urdf').read_text(encoding='utf-8'))
+joints = dict.fromkeys(checker.ARM_JOINT_NAMES + checker.GRIPPER_JOINT_NAMES, 0.0)
+lifting_m, target_m = 0.60, 0.65
+checker.check_state(joints, lifting_m)                    # None or list of violations
+checker.check_lifting_target(joints, lifting_m, target_m)  # raises on a path violation
+```
+
+Run the example in `/work` inside the image. From the repository root, use
+`from unixai.panther.collision import PantherCollision` and the path
+`unixai/panther/resource/panther.urdf`.
+
 ## PICO teleoperation and trajectory teaching
 
 Connect `teleop_device` to `teleop_control` in Canvas. Connect the paired PICO
@@ -610,7 +726,7 @@ Session counters reset at the next successful input session start.
 ```bash
 python3 scripts/check_service_yml.py unixai/panther
 python3 tests/test_panther_driver.py -v
-python3 -m pytest unixai/panther/test_panther_vision_capture.py
+python3 -m pytest unixai/panther/test_panther_vision_capture.py unixai/panther/tests/test_collision.py
 ```
 
 Deployment uses the image's `/deploy/service.yml` fragment. The repository

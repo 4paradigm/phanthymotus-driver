@@ -505,8 +505,8 @@ def build_plugins(config, namespace, device):
     if on("lifting"):
         schema = _action_schema(
             ["start", "info", "set_position", "home", "stop"],
-            {"position_m": {"type": "number", "minimum": enabled["lifting"].get("min_position_m", 0.0), "maximum": enabled["lifting"]["max_position_m"],
-                            "description": f"[{enabled['lifting'].get('min_position_m', 0.0):g}, {enabled['lifting']['max_position_m']:g}] m"}},
+            {"position_m": {"type": "number", "minimum": enabled["lifting"]["min_position_m"], "maximum": enabled["lifting"]["max_position_m"],
+                            "description": f"[{enabled['lifting']['min_position_m']:g}, {enabled['lifting']['max_position_m']:g}] m"}},
             {"set_position": {"params": ["position_m"], "description": "Set lifting height"},
              "home": {"params": [], "description": f"Move to {enabled['lifting'].get('home_position_m', 0.6):g} m home height"},
              "stop": {"params": [], "description": "End the card lifecycle"},

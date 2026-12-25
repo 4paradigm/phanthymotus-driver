@@ -137,9 +137,16 @@ plugins:
     closed_position: 1.0
   lifting:
     enabled: true
-    min_position_m: 0.4
+    min_position_m: 0.1
     max_position_m: 0.65
     home_position_m: 0.6
+  collision:
+    # Required self-collision and ground clearance gate for lifting motion.
+    # Distance < clearance_m => command refused with violation details.
+    enabled: true
+    clearance_m: 0.005
+    # Conservative floor reference in base_link.
+    floor_z_m: 0.0
   head:
     enabled: true
     yaw_min_deg: -90.0
