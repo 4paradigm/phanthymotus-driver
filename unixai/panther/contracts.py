@@ -154,21 +154,6 @@ def mirrored_arm_degrees(value, field: str = "positions_deg") -> list[float]:
     return [item * sign for item, sign in zip(values, ARM_MIRROR_SIGNS)]
 
 
-def head_config_limits_deg(head_cfg: dict | None) -> dict[str, tuple[float, float]]:
-    """Return configured Panther head ``(min_deg, max_deg)`` bounds for yaw and pitch."""
-    cfg = head_cfg or {}
-    return {
-        HEAD_YAW_JOINT: (
-            float(cfg.get("yaw_min_deg", -90.0)),
-            float(cfg.get("yaw_max_deg", 90.0)),
-        ),
-        HEAD_PITCH_JOINT: (
-            float(cfg.get("pitch_min_deg", -86.0)),
-            float(cfg.get("pitch_max_deg", 20.0)),
-        ),
-    }
-
-
 def head_target_from_degrees(args: dict, current: dict[str, float]) -> list[float]:
     """Map user-facing yaw/pitch degrees to the two verified controller channels."""
     yaw = args.get("yaw_deg")
