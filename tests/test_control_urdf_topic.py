@@ -47,7 +47,7 @@ def test_node_without_create_publisher_fails_safely():
 def test_republishes_only_when_urdf_hash_changes(monkeypatch):
     import common.control.urdf_topic as urdf_mod
 
-    monkeypatch.setattr(urdf_mod, "qos_latched", lambda: 1)
+    monkeypatch.setattr(urdf_mod, "_qos_latched", lambda: 1)
     node = _FakeNode()
     xmls = ["<robot name='v1'/>", "<robot name='v1'/>", "<robot name='v2'/>"]
     idx = {"i": 0}
