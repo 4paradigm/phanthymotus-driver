@@ -107,12 +107,11 @@ PARAMETERS = {
 
 
 def _move_timeout(distance_deg, speed_deg_s):
+    # Load precedes start. Only the start acknowledgement overlaps travel.
     # Arrival feedback can be buffered during the last inline renewal.
-    # The start acknowledgement shares the travel window, bounded by the
-    # normal controller RPC deadline even if no feedback arrives.
     travel = distance_deg / speed_deg_s
-    travel_window = RPC_TIMEOUT_S + travel + max(FEEDBACK_MAX_AGE_S, travel / 2)
-    return RENEWAL_TIMEOUT_S + max(RPC_REPLY_TIMEOUT_S, travel_window) + RENEWAL_TIMEOUT_S
+    travel_window = travel + max(FEEDBACK_MAX_AGE_S, travel / 2)
+    return 2 * RENEWAL_TIMEOUT_S + RPC_TIMEOUT_S + max(RPC_REPLY_TIMEOUT_S, travel_window)
 
 
 def _motion_values(action, args):
@@ -173,12 +172,24 @@ async def notify_completion(action_id, status, result, *, core_url, context):
 class InexHeadSession(InexSocketSession):
     rpc_timeout = RPC_TIMEOUT_S
     halt_timeout = RPC_REPLY_TIMEOUT_S
+    legacy_ack_methods = frozenset({"robot/halt", "robot/start_joint_waypoint_path"})
 
     def __init__(self, socket, cancelled):
         super().__init__(socket, HEAD_MOTION_PART)
         self.cancelled = cancelled
         self.next_beat = 0.0
         self.motion_requested = False
+
+    async def rpc(self, method, params, timeout=None, *, check_feedback=None):
+        reply = await super().rpc(method, params, timeout, check_feedback=check_feedback)
+        if method in self.legacy_ack_methods and "status" not in reply and "error_code" not in reply:
+            # Some iNex HMIs expose only MotionRep's mode and activity.
+            # Require IDLE/inactive for halt or MOVE_TO_TARGET/active for start.
+            expected = 0 if method == "robot/halt" else 1
+            if (reply.keys() != {"motion_mode", "motion_active"}
+                    or any(type(value) is not int or value != expected for value in reply.values())):
+                raise InexRpcError(f"Unexpected iNex {method} motion acknowledgement")
+        return reply
 
     def control_transferred(self):
         self.owned = False
@@ -327,19 +338,35 @@ class InexHeadSession(InexSocketSession):
         if self.check():
             raise RuntimeError("iNex planner became busy")
         self.head_angles_deg()  # Revalidate feedback received during renewal.
-        self.motion_requested = True
-        reply = await self.rpc("robot/start_movetojoint", {
-            "part": HEAD_MOTION_PART, "head": target,
+        if not self.owned:
+            self.control_transferred()
+        # iNex reserves start_movetojoint for hold-to-run. Use the HMI's
+        # non-looping joint trajectory protocol, one head target at a time.
+        loaded = await self.rpc("robot/load_joint_waypoints", {
+            "part": HEAD_MOTION_PART, "waypoints": [{"joints": target, "blend_deg": 0}],
             "speed_scale": speed_deg_s / HEAD_PTP_MAX_SPEED_DEG_S,
+        })
+        if type(loaded.get("status")) is not int or loaded["status"] != 0:
+            raise InexRpcError("iNex did not acknowledge head waypoint load")
+        if not self.owned:
+            self.control_transferred()
+        if self.check():
+            raise RuntimeError("iNex planner became busy during head waypoint load")
+        self.head_angles_deg()
+        started = time.monotonic()
+        self.motion_requested = True
+        reply = await self.rpc("robot/start_joint_waypoint_path", {
+            "part": HEAD_MOTION_PART, "loop": 0,
         }, timeout=RPC_REPLY_TIMEOUT_S)
-        active = reply.get("motion_active") if isinstance(reply, dict) else None
-        if type(active) is not int or active != 1:
+        active, mode = reply.get("motion_active"), reply.get("motion_mode", 1)
+        if type(active) is not int or active != 1 or type(mode) is not int or mode != 1:
             raise RuntimeError("iNex did not start head motion")
         # The caller bounds the entire move, including the RPCs above.
         while True:
             moving = self.check()
-            if not moving and all(abs(a - b) <= HEAD_TARGET_TOLERANCE_DEG
-                                  for a, b in zip(self.head_angles_deg(), target)):
+            if (not moving and self.fresh((PLAN, JOINT), started)
+                    and all(abs(a - b) <= HEAD_TARGET_TOLERANCE_DEG
+                            for a, b in zip(self.head_angles_deg(), target))):
                 self.motion_requested = False
                 return
             await self.receive(0.08)
@@ -359,7 +386,8 @@ class InexHeadSession(InexSocketSession):
         deadline = time.monotonic() + HALT_CONFIRM_S
         while (remaining := deadline - time.monotonic()) > 0:
             await self.receive(remaining)
-            if PLAN in self.state and JOINT in self.state:
+            if (PLAN in self.state and JOINT in self.state
+                    and self.fresh((PLAN, JOINT), time.monotonic() - FEEDBACK_MAX_AGE_S)):
                 plan = self.topic_data(PLAN)
                 active = plan.get("global_active")
                 planner = plan["head"].get("planner_state") if "head" in plan else 0

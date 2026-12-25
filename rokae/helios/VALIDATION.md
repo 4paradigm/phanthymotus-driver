@@ -35,4 +35,52 @@
 
 ## 头部手势真机验证
 
-当前 PR 仅完成离线验证，头部控制保持 Disabled。启用前需要在授权的 Helios-2.1 上记录 Driver 提交、机器标识、`robot/system_status.profile`、`powered_mask`、`robot/power_on` 返回值，以及 group 4 是否只对应头部。依次记录 `nod`、`reset`、五周期 `shake`、运动中 `stop` 和 HMI 接管时的时间戳、反馈位置、规划器状态和停机结果。确认 `robot/start_movetojoint` 的 `part=3` 请求只作用于头部后，再补充截图或日志链接。
+**验收阻断，头部控制保持 Disabled。** [PR #649](https://github.com/4paradigm/phanthymotus-driver/pull/649) 在 Helios-2.1（ms-1826）有实机调试记录。原厂控制器确认了头部路由，但六段运动均触发持续按住保护超时，后两段在运动中触发整机暂停。驱动随后未能确认头部暂停回执。
+
+核对提交 `9ca0354858f1a282a2321772d476d1dc37a0522e`，ARM64 镜像 `bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/rokae/helios-2.1:release.261224.fb5371b`。历史调试容器和本轮只读探测所用镜像 ID 相同，`head.py`、`inex_session.py`、`acp.py` 的 SHA-256 与提交一致。以下时间均为 UTC。
+
+### 2026-12-24 历史运动记录
+
+取自板端 `/opt/inex/log/inex.log`、独立调试卡 `head_gesture_ly649` 的 Driver 日志及 Core 动作终态。未按整机部署流程验收。
+
+| 时间 | 实机观察 | 能确认的范围 |
+| --- | --- | --- |
+| 10:53:21.824–22.164 | `power_on group=4 powered_mask=0x8`，`profile=1 plan_part=3`，控制器报告“上电：头部（servo_group=4）” | 目标机 HMI 的 `control.js:172,642–646` 也将头部映射到运动分区 3、上电组 4。本次仅头部电源位为 1。未保留当时上电前的掩码和原始 `robot/power_on` 回包，事件号 `100040101` 不能当作 RPC 返回码。 |
+| 10:53:22.574–28.067 | 四次 `part=3`，头部目标绝对值依次为 12°、0°、12°、0°，与两周期 `nod` 一致。Core 记录 `completed` | 每段先回到 READY，随后触发整机暂停。缺少逐轴实测和原始动作名，不能据此判定点头通过或独立 `reset` 通过。 |
+| 10:53:28.774–35.942 | 第二条动作的目标以 −25°、+25° 交替，符合 `shake`。仅见两次下发，两次均在 RUNNING 时触发保护。Core 记录 `error` | 六次 PTP 均标为头部、`MotionProfile=1`，躯干和左右臂目标均为 0。目标记录无法证明其他轴的实际位移。五周期摇头未通过。 |
+| 10:53:35.874–35.885 | 另一次头部 `halt part=3` 后规划器报告 `active=0 dt_ms=10`。Driver 报 `did not acknowledge success (result fields: motion_active, motion_mode)`，随后控制权释放 | 10 ms 仅为规划器处理时间。未记录这两个字段的值、物理停稳时间或 HMI 主动接管。 |
+
+每段均出现 `hold deadman timeout age_ms=1095 (limit=1000)`，随后 HMI 调用整机 `halt part=255` 和 `stop_motion`。目标机 `shell.js:322–367` 分开处理控制权续约与持续按住保护。该次实测版本只续约控制权。另外，`inex_session.checked_result` 会拒绝仅含上述两个字段的暂停回执，导致 `head.halt` 没有进入新反馈确认阶段。须保留原厂保护，核实受支持的运动控制方式与暂停应答契约后再进行动态复测。
+
+### 2026-12-25 只读补测
+
+- 03:56:01–03:56:11，直接订阅 iNex。100 帧 `robot/system_status` 均为 `profile=1, powered_mask=0, state=0`。100 帧规划器反馈均为 `global_active=0`，空闲时无 head 子项。100 帧急停反馈均为 `estop_active=0`。这组数据与前一天的上电事件分属两次采样。
+- 03:59:51–03:59:52，使用上述镜像中的原卡和会话类连接同机 HMI，仅放行订阅、状态查询和软限位查询。卡片启动返回 `ready, motion_enabled=false`，未持有控制权，带上电要求的检查返回 `Head is not powered`，空闲 `stop` 返回 `idle`。未注册画布、上电或执行运动。
+- `robot/get_soft_limits(part=3)` 返回 `status=0, n=2`，偏航 −180° 至 90°，俯仰 −30° 至 40°。与驱动模型取交集后偏航 −90° 至 90°。板端 `motion_params.yaml:43–45` 两轴 PTP 速度、加速度、加加速度上限分别为 25°/s、80°/s²、400°/s³。
+
+### 2026-12-25 真机画布排查
+
+04:03–04:07，在同机切换到上述 PR 完整镜像，运行主 Driver、Core `release.261215.70933d5` 和原厂 iNex。画布仅放置 `rokae-helios / head_gesture` 一张卡。此段为排查记录，未执行动态验收。
+
+- 画布启动前，Driver 的 `info` 返回 `motion_enabled=false`。04:05:31 从页面启动，画布显示卡片已就绪。04:05:48 再查 `info` 已为 `true`。Core 的 `canvas/tool-configs` 显示该驱动的共享配置已保存 `head_control=enabled`。验收前要核对实际生效值，不能只看 schema 默认值。启用控制权限与头部实际通电是两件事。
+- 04:05:56 从 Core 停止项目。04:06:03 又收到一次页面启动请求，04:06:18 再次停止。两次均记录 `teardown done: 1/1 stopped`。未点击动作执行，iNex 在此窗口未记录上电、PTP 或持续按住保护超时。仅核实空闲启停，未验证运动中的停止、接管及未确认动作的拒绝回执。
+- 退出前将测试驱动运行时控制设回 Disabled，复查 `motion_enabled=false`，未覆盖 Core 已保存的共享配置。移除本轮临时卡，恢复原画布和原主驱动 `release.261224.345098e`。复核原有七个容器运行、项目已停止。
+
+### 本地修复后的验证范围
+
+上述实机记录仅对应 `9ca0354`。本地修复参照目标机原厂 HMI 的 `pages/traj.js`（`buildJointWpsForPart`、`loadTrajWaypoints`、`startOneTrajPathPart`），将每段改为头部单路点、非循环关节轨迹。对仅含 `motion_mode` 和 `motion_active` 的暂停回执，只有两者均为整数 0 才进入新反馈确认。历史日志仅保留字段名，未保留字段值。
+
+本地模拟覆盖五周期摇头的 11 个目标、加载失败、加载期间取消和接管、启动回执异常、暂停及反馈过期。新路径未上电实测，仍需验证目标固件对单路点的支持、头部独立路由、实际停稳时间、暂停后队列状态和 HMI 接管。不能沿用旧路径的动作结论。
+
+### 软件阈值的证据边界
+
+| 驱动阈值 | 已有观测 | 还需验证 |
+| --- | --- | --- |
+| 到位容差 0.5° | 未上电时 101 帧关节反馈，两轴峰峰值均为 0.0001236° | 运动后目标与实测终点误差、重复性 |
+| 动作预算 52 s | 首次调用 HTTP 回执到 Core 完成事件约 6.54 s，期间有保护超时 | 正常完整序列及五周期耗时 |
+| RPC 0.45 s | 空闲 `session/status` 20 次往返中位数 3.029 ms，最大 53.885 ms | 运动负载下的续约和状态查询延迟 |
+| 暂停确认 4 s | 规划器处理 10 ms，驱动未确认回执 | 在途停止后新鲜反馈和独立物理停稳时间 |
+| 上电预算 30 s | 一次控制器内部上电处理约 340 ms。原厂 HMI 的上电调用也使用 30 s 超时 | 原始回包以及请求到已上电且 READY 的端到端时间 |
+| 续约间隔 0.15 s | 六次持续按住保护超时。控制权续约和持续按住保护是两种机制 | 正常运动时的实际续约间隔、抖动与失去控制权后的行为 |
+
+动态复测需逐项记录上电前后掩码与原始回包、`nod`、独立 `reset`、五周期 `shake`、运动中 `stop`、HMI 接管的时间戳、全轴反馈、规划器状态、动作终态与现场停稳观察。以上静态采样不能用于签署动态验收。

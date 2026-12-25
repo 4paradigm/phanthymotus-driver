@@ -95,7 +95,7 @@ def timed_session(monkeypatch, mock_head_socket):
 
 
 @pytest.mark.parametrize("action, args, expected_seconds", [
-    ("nod", {}, 4 * (0.9 + 2 + 0.9)),
+    ("nod", {}, 4 * (0.9 + 0.45 + 2 + 0.9)),
     ("scan", {}, 8 * 3.25 + (25 + 7 * 25.5) / 25 + 4 * 1.9),
     ("shake", {"cycles": 5}, 4.25 + 9 * (2.25 + 1.5 * 50.5 / 25) + 4.27),
 ])
@@ -615,7 +615,9 @@ def test_head_status_only_heartbeat_checks_ownership_before_move(mine):
     replies = [
         {"id": 1, "result": {"status": 0}},
         {"id": 2, "result": {} if mine is None else {"mine": mine}},
-        {"id": 3, "result": {"status": 0, "motion_active": 1}},
+        {"id": 3, "result": {"status": 0}},
+        {"id": 4, "result": {"motion_mode": 1, "motion_active": 1}},
+        {"method": head.PLAN, "params": feedback()[head.PLAN]},
         {"method": head.JOINT, "params": feedback()[head.JOINT]},
     ]
     replies[-1]["params"]["pos"]["head"][1] = math.radians(5)
@@ -626,7 +628,7 @@ def test_head_status_only_heartbeat_checks_ownership_before_move(mine):
     expected = ["session/heartbeat", "session/status"]
     if mine is True:
         asyncio.run(session.move([0, 5], 25))
-        expected.append("robot/start_movetojoint")
+        expected.extend(["robot/load_joint_waypoints", "robot/start_joint_waypoint_path"])
         assert session.owned
     else:
         with pytest.raises(RuntimeError, match="控制权已转移"):
@@ -674,6 +676,167 @@ def test_scan_dwell_renews_lease_until_operator_takes_over(monkeypatch):
     assert sent == ["session/heartbeat", "session/status"] * (len(sent) // 2)
 
 
+@pytest.mark.parametrize("condition,match", [
+    ("cancel", "cancelled"), ("estop", "Emergency stop"), ("takeover", "控制权已转移"),
+    ("busy", "planner became busy"), ("stale", "stale"), ("invalid_joint", "Invalid iNex joint"),
+    ("rejected", "rejected"), ("missing_status", "waypoint load"), ("timeout", "timeout"),
+])
+def test_head_never_starts_an_unconfirmed_or_interrupted_load(condition, match):
+    session = InexHeadSession(Mock(), threading.Event())
+    session.owned = True
+    session.state = {k: (time.monotonic(), v) for k, v in feedback().items()}
+    replies = [{"id": 1, "result": {"mine": True}}]
+    if condition == "takeover":
+        replies.append({"method": "session/control", "params": {"mine": False}})
+    if condition == "estop":
+        replies.append({"method": head.ESTOP, "params": {"estop_active": True}})
+    if condition == "busy":
+        replies.append({"method": head.PLAN, "params": {**feedback()[head.PLAN], "global_active": 1}})
+    result = {"rejected": {"status": 1}, "missing_status": {"error_code": 0}}.get(condition, {"status": 0})
+    replies.append({"id": 2, "result": result})
+
+    async def send(message):
+        if message["method"] != "robot/load_joint_waypoints":
+            return
+        if condition == "timeout":
+            raise TimeoutError("load timeout")
+        if condition == "cancel":
+            session.cancelled.set()
+        if condition == "stale":
+            session.state[head.PLAN] = (time.monotonic() - 2, feedback()[head.PLAN])
+        if condition == "invalid_joint":
+            session.topic_data(head.JOINT)["pos"]["head"][0] = True
+
+    session.socket.send_json = AsyncMock(side_effect=send)
+    session.socket.receive_json = AsyncMock(side_effect=replies)
+    with pytest.raises((RuntimeError, TimeoutError, head.HeadMotionCancelled), match=match):
+        asyncio.run(session.move([-25, 0], 25))
+    assert [c.args[0]["method"] for c in session.socket.send_json.await_args_list] == [
+        "session/heartbeat", "robot/load_joint_waypoints",
+    ]
+    assert not session.motion_requested and not session.pending
+
+
+@pytest.mark.parametrize("reply", [
+    {"status": 0, "motion_active": 0}, {"status": 0, "motion_active": True},
+    {"status": 0, "motion_active": 1, "motion_mode": 2}, {"motion_active": 1},
+    {"motion_mode": 1, "motion_active": 1, "reject_reason": 9},
+])
+def test_head_uncertain_start_requires_halt_before_release(reply):
+    readings = feedback()
+    frames = [
+        {"id": 1, "result": {"mine": True}}, {"id": 2, "result": {"status": 0}},
+        {"id": 3, "result": reply}, {"id": 4, "result": {"motion_mode": 0, "motion_active": 0}},
+        {"method": head.PLAN, "params": readings[head.PLAN]},
+        {"method": head.JOINT, "params": readings[head.JOINT]},
+        {"id": 5, "result": {}}, {"id": 6, "result": {"mine": False}},
+    ]
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(side_effect=frames))
+    session = InexHeadSession(socket, threading.Event())
+    session.owned = True
+    session.state = {k: (time.monotonic(), v) for k, v in readings.items()}
+    with pytest.raises(RuntimeError, match="iNex"):
+        asyncio.run(session.move([10, 0], 25))
+    asyncio.run(session.close())
+    assert [c.args[0]["method"] for c in socket.send_json.await_args_list] == [
+        "session/heartbeat", "robot/load_joint_waypoints", "robot/start_joint_waypoint_path",
+        "robot/halt", "session/release", "session/status",
+    ]
+
+
+def test_five_shakes_run_as_eleven_separate_non_looping_head_paths():
+    driver = enabled_driver()
+    targets = driver.build_waypoints("shake", head._motion_values("shake", {"cycles": 5}))
+    expected = [[-25, 0], [25, 0]] * 5 + [[0, 0]]
+    replies = asyncio.Queue()
+    loaded, reached = [], []
+
+    async def send(message):
+        method, params = message["method"], message["params"]
+        if method == "session/heartbeat":
+            assert params == {}
+            result = {"mine": True}
+        elif method == "robot/load_joint_waypoints":
+            assert reached == loaded
+            target = expected[len(loaded)]
+            assert params == {"part": 3, "speed_scale": 1.0, "waypoints": [{"joints": target, "blend_deg": 0}]}
+            loaded.append(target)
+            result = {"status": 0}
+        else:
+            assert method == "robot/start_joint_waypoint_path"
+            assert params == {"part": 3, "loop": 0}
+            result = {"motion_mode": 1, "motion_active": 1}
+            frame = feedback()
+            frame[head.JOINT]["pos"]["head"] = list(map(math.radians, loaded[-1]))
+            for topic, data in frame.items():
+                replies.put_nowait({"method": topic, "params": data})
+        replies.put_nowait({"id": message["id"], "result": result})
+
+    async def receive(timeout):
+        return replies.get_nowait()
+
+    async def run():
+        session = InexHeadSession(Mock(send_json=send, receive_json=receive), threading.Event())
+        session.owned = True
+        session.state = {k: (time.monotonic(), v) for k, v in feedback().items()}
+        for target, _ in targets:
+            await session.move(list(target), 25)
+            assert not session.motion_requested
+            reached.append(list(target))
+
+    asyncio.run(run())
+    assert loaded == reached == expected
+
+
+def test_head_hmi_idle_reply_still_requires_new_plan_and_joint_feedback():
+    idle = feedback()
+    frames = [
+        {"id": 1, "result": {"motion_mode": 0, "motion_active": 0}},
+        {"method": head.JOINT, "params": idle[head.JOINT]},
+        {"method": head.PLAN, "params": {"global_active": 1, "head": {"planner_state": 2}}},
+        {"method": head.PLAN, "params": idle[head.PLAN]},
+    ]
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(side_effect=frames))
+    session = InexHeadSession(socket, threading.Event())
+    session.owned = session.motion_requested = True
+    session.next_beat = math.inf
+    session.state = {key: (time.monotonic(), value) for key, value in idle.items()}
+    asyncio.run(session.halt())
+    assert socket.receive_json.await_count == len(frames)
+    assert socket.send_json.await_args.args[0]["params"] == {"part": 3, "brake_level": 0}
+
+
+@pytest.mark.parametrize("fields", [
+    {"motion_mode": 0}, {"motion_active": 0}, {"motion_mode": False, "motion_active": 0},
+    {"motion_mode": 0, "motion_active": False}, {"motion_mode": 0, "motion_active": 1},
+    {"motion_mode": 1, "motion_active": 0}, {"motion_mode": 0, "motion_active": 0, "reject_reason": 9},
+    {"motion_mode": 0, "motion_active": 0, "status": 1},
+    {"motion_mode": 0, "motion_active": 0, "code": 42},
+])
+def test_head_halt_rejects_unconfirmed_or_failed_legacy_reply(fields):
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(return_value={"id": 1, "result": fields}))
+    session = InexHeadSession(socket, threading.Event())
+    session.owned = True
+    with pytest.raises(head.InexRpcError, match="robot/halt"):
+        asyncio.run(session.request_halt())
+
+
+def test_head_halt_rechecks_joint_freshness_after_braking():
+    session = InexHeadSession(None, threading.Event())
+    session.owned = True
+    session.rpc = AsyncMock(return_value={"motion_mode": 0, "motion_active": 0})
+    samples = iter([head.FEEDBACK_MAX_AGE_S + 1, 0])
+
+    async def receive(_):
+        now = time.monotonic()
+        session.state[head.PLAN] = (now, feedback()[head.PLAN])
+        session.state[head.JOINT] = (now - next(samples), feedback()[head.JOINT])
+
+    session.receive = AsyncMock(side_effect=receive)
+    asyncio.run(session.halt())
+    assert session.receive.await_count == 2
+
+
 def test_halt_cannot_use_cached_idle_feedback(monkeypatch, caplog):
     clock = Mock()
     clock.monotonic.side_effect = [0, 0.1, 2.1, 4.1]
@@ -702,10 +865,15 @@ def test_head_start_and_halt_use_controller_deadlines_without_slowing_heartbeat(
         if method == "session/heartbeat":
             assert timeout is None and session.rpc_timeout == 0.45
             return {"mine": True}
+        if method == "robot/load_joint_waypoints":
+            assert timeout is None
+            assert params == {"part": 3, "waypoints": [{"joints": [25, 0], "blend_deg": 0}], "speed_scale": 1.0}
+            return {"status": 0}
         assert timeout == 2
-        if method == "robot/start_movetojoint":
-            assert params == {"part": 3, "head": [25, 0], "speed_scale": 1.0}
+        if method == "robot/start_joint_waypoint_path":
+            assert params == {"part": 3, "loop": 0}
             readings[head.JOINT]["pos"]["head"][0] = math.radians(25)
+            session.state = {topic: (time.monotonic(), data) for topic, data in readings.items()}
             return {"motion_active": 1}
         assert method == "robot/halt"
         return {"status": 0}
@@ -714,7 +882,7 @@ def test_head_start_and_halt_use_controller_deadlines_without_slowing_heartbeat(
     asyncio.run(session.move([25, 0], 25))
     asyncio.run(session.request_halt())
     assert [call.args[0] for call in session.rpc.await_args_list] == [
-        "session/heartbeat", "robot/start_movetojoint", "robot/halt",
+        "session/heartbeat", "robot/load_joint_waypoints", "robot/start_joint_waypoint_path", "robot/halt",
     ]
 
 
@@ -849,12 +1017,19 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
                 if release_error == "rpc_error":
                     self.pending.append({"id": message["id"], "error": {"code": -32000}})
                     return
-            elif method == "robot/start_movetojoint":
-                assert set(params) == {"part", "head", "speed_scale"}
+            elif method == "robot/load_joint_waypoints":
+                assert set(params) == {"part", "waypoints", "speed_scale"}
                 assert params["part"] == 3
                 assert params["speed_scale"] == 0.4
                 assert power_case == "already_powered" or power_confirmed
-                motions.append(params["head"])
+                waypoint, = params["waypoints"]
+                assert waypoint["blend_deg"] == 0
+                self.loaded = waypoint["joints"]
+                result = {"status": 0}
+            elif method == "robot/start_joint_waypoint_path":
+                assert params == {"part": 3, "loop": 0}
+                motions.append(self.loaded)
+                self.loaded = None
                 result = {"motion_active": 1, "status": 0}
                 if interrupt:
                     schema = driver.get_tool()["inputSchema"]
@@ -873,7 +1048,8 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
                         }
                 else:
                     reading = readings["joint/state"]
-                    reading["pos"]["head"] = list(map(math.radians, params["head"]))
+                    reading["pos"]["head"] = list(map(math.radians, motions[-1]))
+                    self.pending.append({"method": head.PLAN, "params": readings[head.PLAN]})
                     self.pending.append({"method": "joint/state", "params": reading})
             else:
                 pytest.fail(f"Unexpected iNex method {method}")
@@ -915,7 +1091,7 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
         assert status == receipt["state"] == "error"
         assert "控制权已转移" in receipt["error"]
         assert "未确认头部停止" in receipt["error"]
-        assert sent[-1] == "robot/start_movetojoint"
+        assert sent[-1] == "robot/start_joint_waypoint_path"
         assert motions == [[0, 12]]
         return
     if stops:
