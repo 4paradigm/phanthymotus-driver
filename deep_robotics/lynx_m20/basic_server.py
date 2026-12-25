@@ -7,11 +7,36 @@ import socket
 import struct
 import threading
 import time
+from contextlib import nullcontext
 from datetime import datetime
 
 
 SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
+GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
+MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
+_SAFETY_FIELDS = {"MotionState": MOTION_STATES.values(), "ControlUsageMode": (0, 1, 2), "HES": (0, 1)}
+_STOP_VALUES = {"HES": 1, "MotionState": MOTION_STATES["soft_estop"]}
+
+
+def _is_motion_constraint(key, value):
+    # These fields can veto a command, but cannot establish a fresh motion state.
+    return key == "ControlUsageMode" or _STOP_VALUES.get(key) == value
+
+
+def error_code(*sections):
+    """Return None for a missing code, 0 for explicit success, or the vendor error."""
+    result = None
+    for section in sections:
+        if not isinstance(section, dict) or "ErrorCode" not in section:
+            continue
+        code = section["ErrorCode"]
+        if type(code) not in (int, str) or code == "":
+            raise ValueError("basic_server ErrorCode 无效")
+        if code not in (0, "0"):
+            return code
+        result = 0
+    return result
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -69,7 +94,7 @@ class StreamDecoder:
 
 
 class BasicServerClient:
-    """可靠指令走 TCP，高频速度指令走 UDP，并用 1Hz 心跳接收状态上报。"""
+    """可靠指令走 TCP，高频速度指令走 UDP，读取 TCP 回执时一并接收状态上报。"""
 
     def __init__(self, config: dict):
         native = config.get("basic_server", {})
@@ -92,6 +117,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
+        self._basic_status = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -109,22 +135,83 @@ class BasicServerClient:
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             self.latest[key] = payload
+            if (body.get("Type"), body.get("Command")) != (1002, 6):
+                return
+            items = body.get("Items")
+            if not isinstance(items, dict):
+                return
+            # Firmware can also report HES directly in Items.
+            status = items.get("BasicStatus", {})
+            if not isinstance(status, dict):
+                return
+            try:
+                if error_code(items, body, payload, status) not in (None, 0):
+                    return
+            except ValueError:
+                return
+            fields = [(key, status[key]) for key in _SAFETY_FIELDS if key in status]
+            if "HES" in items:
+                fields.append(("HES", items["HES"]))
+            updates = dict(fields)
+            if any(type(v) is not int or v not in _SAFETY_FIELDS[k] or v != updates[k] for k, v in fields):
+                # Inconsistent reports may assert a stop, never clear one or grant motion.
+                updates = {k: v for k, v in fields if type(v) is int and _STOP_VALUES.get(k) == v}
+            elif "Gait" in status:
+                # An unknown gait supersedes the previous value without discarding valid safety fields.
+                gait = status["Gait"]
+                prone = updates.get("MotionState") == MOTION_STATES["lie"]
+                if type(gait) is int and (gait in GAITS.values() or (prone and gait == 0)):
+                    updates["Gait"] = gait
+                else:
+                    self._basic_status.pop("Gait", None)
+            now = time.monotonic()
+            self._basic_status.update({k: (now, v) for k, v in updates.items()})
 
-    def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
+    def basic_status(self, *, since=0.0):
+        """Partial reports refresh only their fields. Stops require explicit release."""
+        with self._state_lock:
+            return {
+                key: value for key, (received, value) in self._basic_status.items()
+                if received > since or _is_motion_constraint(key, value)
+            }
+
+    def request(self, message_type: int, command: int, items: dict | None = None, *, send_guard=None) -> dict:
         if not self.enabled:
             return {"state": "disabled"}
         with self._tcp_lock:
-            self._connect_tcp()
-            message_id = self._next_id()
-            self._tcp.sendall(encode_frame(message_id, message_type, command, items))
-            deadline = time.monotonic() + self.timeout
-            while time.monotonic() < deadline:
-                for received_id, payload in self._decoder.feed(self._tcp.recv(65536)):
-                    self._remember(payload)
-                    body = payload.get("PatrolDevice", {})
-                    if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
-                        return payload
-            raise TimeoutError("basic_server TCP 响应超时")
+            try:
+                self._connect_tcp()
+                message_id = self._next_id()
+                frame = encode_frame(message_id, message_type, command, items)
+                # Serialize the final permission check with the write, never the reply wait.
+                with send_guard or nullcontext() as cancelled:
+                    if cancelled:
+                        return {"state": "cancelled", "reason": cancelled}
+                    self._tcp.sendall(frame)
+                return self._receive_reply(message_id, message_type, command)
+            except (OSError, ValueError):
+                # Reset the socket and its decoder together, before releasing the TCP lock.
+                self._disconnect_locked()
+                raise
+
+    def _receive_reply(self, message_id, message_type, command):
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            data = self._tcp.recv(65536)
+            if not data:
+                raise ConnectionError("basic_server TCP connection closed")
+            reply = None
+            for received_id, payload in self._decoder.feed(data):
+                if not isinstance(payload, dict) or not isinstance(payload.get("PatrolDevice"), dict):
+                    raise ValueError("basic_server 响应格式无效")
+                self._remember(payload)
+                body = payload["PatrolDevice"]
+                if received_id == message_id and body.get("Type") == int(message_type) and body.get("Command") == int(command):
+                    reply = payload
+            # A BasicStatus frame can follow the heartbeat reply in the same read.
+            if reply is not None:
+                return reply
+        raise TimeoutError("basic_server TCP 响应超时")
 
     def send_velocity(self, command: int, items: dict) -> dict:
         if not self.enabled:
@@ -140,13 +227,13 @@ class BasicServerClient:
         if not self.enabled or self._thread:
             return
         def heartbeat():
-            while not self._stop.wait(1.0):
+            # Leave room for TCP latency inside the one-second motion feedback window.
+            while not self._stop.wait(0.5):
                 try:
                     self.request(100, 100)
                     self.last_error = None
                 except Exception as exc:
                     self.last_error = str(exc)
-                    self._close_tcp()
         self._thread = threading.Thread(target=heartbeat, daemon=True, name="m20-basic-server")
         self._thread.start()
 
@@ -157,11 +244,18 @@ class BasicServerClient:
 
     def _close_tcp(self):
         with self._tcp_lock:
-            if self._tcp:
-                try: self._tcp.close()
-                except OSError: pass
-                self._tcp = None
-            self._decoder = StreamDecoder()
+            self._disconnect_locked()
+
+    def _disconnect_locked(self):
+        with self._state_lock:
+            self._basic_status = {
+                k: item for k, item in self._basic_status.items() if _is_motion_constraint(k, item[1])
+            }
+        if self._tcp:
+            try: self._tcp.close()
+            except OSError: pass
+            self._tcp = None
+        self._decoder = StreamDecoder()
 
     def _close_udp(self):
         with self._udp_lock:

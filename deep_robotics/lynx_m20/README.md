@@ -37,9 +37,9 @@ Compose 部署的 Standard 和 Pro 都按到 `basic_server.host` 的 IPv4 路由
 
 Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 HTTP 端口再注册。退出时由同一处停止插件，回收 M20 的 DDS 发布进程，再关闭 ROS 上下文并等待执行器线程退出。
 
-- `basic_server` 原生协议：TCP `10.21.31.103:30001` 可靠指令与 1 Hz 心跳，UDP `10.21.31.103:30000` 高频运动指令；包含官方 16 字节帧头、JSON ASDU、响应关联与状态上报缓存。
+- `basic_server` 通过 TCP `10.21.31.103:30001` 发送可靠指令与心跳，通过 UDP `10.21.31.103:30000` 发送高频运动指令。驱动解析官方 16 字节帧头与 JSON ASDU，匹配回执并缓存状态上报。
 - ROS 2 / Fast DDS：`/MOTION_STATE`、`/GAIT`、`/NAV_CMD`、`/MOTION_INFO`、`/IMU`、前后雷达、硬急停、选配充电和 GNSS。
-- 运动：起立、趴下、软急停、4 种官方步态、归一化轴控制、导航速度与停止。`axis`/`velocity` 支持 `duration`：留空默认 1 秒，大于 0 时持续刷新并到期自动归零，明确设为 0 时持续到独立 `stop`；底层 0.5 秒失联看门狗保持生效。ROS 2 起立会按文档等待反馈后执行 `state=1 → state=17`。
+- 运动控制由 [loco](#loco) 动作卡提供，支持原生协议与 ROS 2。
 - 运动事件：新增只读 `motion_events` Sensor，发布动作请求/接受、真实运动状态与步态变化、运动开始/更新/停止、定时结束和命令失败；请求接受与真实反馈确认分开记录。
 - 选配自主充电：开始、退出和异常强制复位。
 - 照明灯：独立 `lights` Actuator 卡片（Standard / Pro 均注册），直接提供 `front` 和 `rear` 两个 `off`/`on` 开关参数（无额外 `action` 选择栏），下发原生 `basic_server` 命令 `1101/2`；详见下文 [Lights](#lights)。
@@ -49,6 +49,30 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - 关节优先按名称匹配。仅当 `data_id` 完整覆盖 0–15 或 1–16 时按编号补全。仅对 16 个名称均为四空格、编号均为 0 的 SDK 占位帧按数组顺序映射。无法确认的角度输出 `null`。`stream_status.joints` 的 `age_s` 是原始关节数据接收时长，转换失败标记 `invalid`，发布失败标记 `publish_error`。
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
+
+## Loco
+
+原 `motion` 动作卡已更名为 `loco`。旧画布和 MCP 调用需将工具名改为 `loco`，动作名和参数保持不变。
+
+`loco` 默认使用 `native`。普通姿态、步态和每帧非零速度都要求最近 1 秒内收到有效的 `BasicStatus` 或 `/MOTION_INFO` 运动状态，独立于仪表盘的 3 秒显示门限。姿态或步态请求后须等待新反馈。
+
+驱动在读取 TCP 回执时处理 `BasicStatus` 上报。每次[原生心跳](https://developer.deeprobotics.cn/docs/m20/guide/communication/basic-server/)请求结束后等待 0.5 秒再发起下一次，实际间隔还包括 TCP 往返和等待共享连接的时间。ROS 2 的 [`/MOTION_INFO`](https://developer.deeprobotics.cn/docs/m20/guide/communication/ros2-dds/) 独立接收，两个通道均按实际接收时间判断有效性。
+
+- [M20 运动控制协议 Cmd=22](https://developer.deeprobotics.cn/docs/m20/interfaces/control/state/)仅允许从 0、3 或 4 起立。状态 2 时不能用 `stand` 解除软急停。ROS 2 发送 1 后最多等 10 秒，收到本次请求后的状态 1 且原生反馈无冲突时才补发 17。任一通道已报 17 时不再发送。被拒绝的 `lie` 不会取消起立。
+- `lie` 和 `gait` 要求无活动的非零速度流。最近 0.25 秒内的最后 3 帧 `/MOTION_INFO` 须跨越至少 50 ms，均为状态 17，步态一致且速度稳定。姿态、步态请求或停止非零速度流后须重新采样。抖动超限时本次请求被拒绝，稳定后可重新操作，不会自动补发。
+- 通常要求平面合速度 ≤ 0.01 m/s、偏航角速度绝对值 ≤ 0.01 rad/s。仅在 M20 Pro 常规模式（0）且两个通道均报告状态 17、敏捷平地步态（12290）时，另接受 3 帧速度向量都落在校准范围内，偏航限制不变。两种静止条件不能混用。
+- `config.yaml` 的 `pro_agile_flat_rest` 默认采用单台设备的实测中心 `center_m_s: [0.031, -0.004]` 和容差半径 `tolerance_m_s: 0.003`，容差须大于 0 且不超过 0.01 m/s。未校准的设备请将该项设为 `null` 或省略，仅使用常规静止条件。可用 `CONFIG_PATH` 指定该设备的完整配置文件。
+- `gait` 可选 `basic`、`standard_stairs`、`agile_flat`、`agile_stairs`。再次切换或趴下前，须有请求后的 `gait_state.gait` 或 `BasicStatus.Gait` 与目标一致，两者冲突时继续等待。明确拒绝会解除等待。10 秒后仍未确认时，下一次请求返回超时，需核实后重试。趴下时上报的 `Gait=0` 仅作为反馈保留。
+- `axis` 仅用原生通道，适用于常规或辅助模式，输入为归一化轴值。`velocity` 适用于导航模式，`x/y` 为 m/s，`yaw` 为 rad/s。两者的非零指令要求状态 17。卡片沿用各分量 [-1, 1] 的输入范围，有模式上报时会检查匹配关系，不自动切换模式。
+- `duration` 单位为秒，留空默认 1，正数最多 60，到期发送零速度。显式设为 0 时持续刷新，使用 `stopmotion` 停止。反馈过期、状态不再允许或刷新超时也会结束发送。
+- `loco` 声明底盘资源 `base`。定时 `axis` 和 `velocity` 返回 `action_id`，归零后通过 ACP 通知 Agent Core。按时结束且归零发送成功上报 `completed`，提前停止或被替换上报 `cancelled`，刷新、看门狗或归零异常上报 `error`。这些结果只描述驱动执行情况。持续移动（`duration=0`）不登记等待。系统中断 `on_interrupt_motion` 和 `on_interrupt_all` 均调用 `stopmotion`。
+- `stopmotion`、生命周期 `stop`、`soft_estop` 和关闭驱动会取消排队中的普通姿态和步态请求及 ROS 2 起立后续指令。停止和软急停无需反馈。原生软急停仍需等待共享连接可用，排队期间仅关闭驱动会取消它。已写入 TCP 的请求无法撤回。
+- 原生状态按字段计时，错误回执不能刷新运动许可。未知步态会清除缓存的步态，保留同帧有效的运动状态、模式和急停字段。TCP 超时会断开连接，已知控制模式限制和急停状态保留至同一来源明确更新，均不能替代新鲜运动状态。
+- 定时到期或看门狗触发时，`motion_stopped.reason` 记录停止原因。主动停止或切换普通指令时，若活动速度流的归零帧发送失败，驱动记录 `motion_stopped` 和 `stop_error`，此时只能确认驱动已停止刷新。
+
+原生 TCP 返回保留厂商报文，按 [basic_server 回执](https://developer.deeprobotics.cn/docs/m20/guide/communication/basic-server/)区分 `acknowledged`、`rejected`、`unconfirmed`、`invalid_reply` 和 `disabled`。只有明确的零错误码表示请求已被接受。ROS 2 的 `published`、速度流的 `streaming` 和本地停止的 `stopped` 只描述驱动操作。请通过后续 `motion_info` 的状态、步态及速度字段核实实机结果。
+
+[M20 Pro `loco` 运动验收记录](acceptance/basic-loco.md) 包含静止样本、默认偏置的计算依据和待验证的实机动作。
 
 ## 型号边界
 
