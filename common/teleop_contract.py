@@ -265,3 +265,65 @@ def host_clock_id() -> str:
     if boot_id.exists():
         return boot_id.read_text(encoding="utf-8").strip()
     return "unknown-boot"
+
+
+# ROS-free helpers shared by the robot-side teleop cards (T800, Q1).
+# X+A confirms the baseline and Y+B releases authority; both must be held this long.
+HOLD_CONFIRM_NS = 1_000_000_000
+
+
+def unique_json_pairs(pairs):
+    """``json.loads`` hook that refuses duplicate keys instead of keeping the last one."""
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate_field")
+        out[key] = value
+    return out
+
+
+def positive_finite(value, name: str, *, lower: float = 0.0, upper: float = 1e6,
+                    inclusive_lower: bool = False) -> float:
+    """A real number in (lower, upper], or [lower, upper] with *inclusive_lower*."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"invalid_{name}")
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"invalid_{name}") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"invalid_{name}")
+    if num > upper or (num < lower if inclusive_lower else num <= lower):
+        raise ValueError(f"invalid_{name}")
+    return num
+
+
+def button_pressed(frame: dict, side: str, button: str) -> bool:
+    """True only for a button the controller reports as available and pressed."""
+    controls = frame.get(side, {}).get("controls")
+    if not isinstance(controls, dict):
+        return False
+    buttons = controls.get("buttons")
+    if not isinstance(buttons, dict):
+        return False
+    state = buttons.get(button)
+    if not isinstance(state, dict):
+        return False
+    return state.get("available") is True and state.get("pressed") is True
+
+
+def operator_controls(frame: dict) -> tuple[bool, str | None]:
+    """Return (both grips held, combo) where combo is confirm, reset, conflict or None.
+
+    A combo counts only with both grips released; pressing both combos is a conflict.
+    """
+    left = frame["left"]["grip"] >= 0.5
+    right = frame["right"]["grip"] >= 0.5
+    confirm = button_pressed(frame, "left", "x") and button_pressed(frame, "right", "a")
+    reset = button_pressed(frame, "left", "y") and button_pressed(frame, "right", "b")
+    combo = None
+    if confirm or reset:
+        combo = "confirm" if confirm else "reset"
+        if left or right or (confirm and reset):
+            combo = "conflict"
+    return left and right, combo
