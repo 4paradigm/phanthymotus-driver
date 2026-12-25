@@ -69,6 +69,8 @@ COPY camera_specs.py /work/camera_specs.py
 COPY rpc_proxy.py /work/rpc_proxy.py
 COPY ext_devices.py /work/ext_devices.py
 COPY loco_servo.py /work/loco_servo.py
+COPY relative_feedback.py /work/relative_feedback.py
+COPY loco_relative_move.py /work/loco_relative_move.py
 COPY config.yaml /work/config.yaml
 COPY deploy/     /deploy/
 
