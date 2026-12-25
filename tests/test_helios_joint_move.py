@@ -15,7 +15,7 @@ from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 import pytest
 
 from common.vendor_runtime import DriverBundle, make_handler
-from rokae.helios.joint_move import Feedback, HeliosJointMove, MotionNotSubmitted
+from rokae.helios.joint_move import Feedback, HeliosJointMove, LeaseReleaseUnconfirmed, MotionNotSubmitted
 
 
 class Controller:
@@ -301,6 +301,21 @@ class HeliosJointMoveTests(unittest.TestCase):
         self.assertEqual(self.result(receipt, "error")["active_side"], "right")
         self.assertEqual([command[:2] for command in self.control.commands],
                          [("acquire", "right"), ("move", "right"), ("stop", "right"), ("release", "right")])
+
+    def test_unacknowledged_release_after_a_completed_move_is_only_a_warning(self):
+        release = self.control.release
+
+        def slow_release(side):
+            release(side)
+            raise LeaseReleaseUnconfirmed("iNex did not acknowledge session/release within 12 s")
+
+        self.control.release = slow_release
+        self.control.arrive.set()
+        receipt = self.call("move_j", side="left", joint1_deg=0, confirm_move=True)
+        details = self.result(receipt, "completed")
+        self.assertEqual(details["reason"], "target_reached")
+        self.assertIn("session/release", details["release_warning"])
+        self.assertIsNone(self.card._side)
 
     def test_reset_does_not_move_left_when_right_lease_release_is_unconfirmed(self):
         release = self.control.release
