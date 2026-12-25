@@ -5,6 +5,10 @@ ubtrobot-cruzr-y1:
   volumes:
     - /opt/phanthy-motus/data:/opt/phanthy-motus/data
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    # What the face card needs to log in on the motion board: the
+    # driver's own key for the board (ssh_key) and the board's identity record
+    # (known_hosts). Put on the host once per robot; never part of the image.
+    - ${CRUZR_Y1_DRIVER_CREDENTIALS:-/opt/phanthy-motus/data/cruzr_y1/driver}:/run/cruzr-driver:ro
   environment:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
@@ -14,6 +18,7 @@ ubtrobot-cruzr-y1:
     - CRUZR_Y1_ROBOT_DOMAIN=${CRUZR_Y1_ROBOT_DOMAIN:-23}
     - CRUZR_Y1_WORKER_URL=${CRUZR_Y1_WORKER_URL:-http://127.0.0.1:18748}
     - CRUZR_Y1_URDF_PATH=${CRUZR_Y1_URDF_PATH:-}
+    - CRUZR_Y1_FACE_BOARD=${CRUZR_Y1_FACE_BOARD:-192.168.1.112}
     - PYTHONUNBUFFERED=1
   logging:
     driver: local

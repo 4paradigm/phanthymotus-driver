@@ -26,6 +26,7 @@ cards:
   - { name: spatial_map, type: actuator }
   - { name: lifting, type: actuator }
   - { name: chest_panel, type: actuator }
+  - { name: face, type: actuator }
   - { name: model, type: resource }
   - { name: speaker, type: actuator }
   - { name: ext_mic, type: sensor }

@@ -441,6 +441,7 @@ def run_driver(
     build_plugins: Callable[[dict, str, DualDomainROS2], Iterable[Any]],
     *,
     listen_host: str = "",
+    upload_max_bytes: int | None = None,
     config: dict | None = None,
     registration_refresh: threading.Event | None = None,
 ) -> None:
@@ -473,7 +474,9 @@ def run_driver(
             raise DriverStopping("Driver is stopping")
         return bundle
 
-    server = ThreadingHTTPServer((listen_host, port), make_handler(active_bundle, server_name, driver_id))
+    server = ThreadingHTTPServer((listen_host, port),
+                                 make_handler(active_bundle, server_name, driver_id,
+                                              upload_max_bytes=upload_max_bytes))
 
     def shutdown(signum=None, _frame=None):
         # One-shot gate. A second signal can interrupt the first handler on the main thread.

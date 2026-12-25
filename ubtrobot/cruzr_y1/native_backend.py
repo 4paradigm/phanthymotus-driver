@@ -15,6 +15,10 @@ from telemetry import source_timing
 
 CHASSIS = 'rosa.hardware.grpc.Chassis'
 CAMERA = 'rosa.hardware.grpc.CameraService'
+# What estop.latest says of a safety source for which this robot has nothing
+# to read, now or ever: the arms. The face card goes by this constant as well,
+# so that the two cannot disagree.
+NEVER_REPORTS = 'no_verified_arm_safety_source'
 
 
 class NativeBackend:
@@ -54,6 +58,8 @@ class NativeBackend:
     def call(self, method, params):
         if method.startswith('chest_panel.'):
             return self._chest_panel(method, params)
+        if method.startswith('face.'):
+            return self._face(method, params)
         if method.startswith('spatial.'):
             return self.spatial.call(method,params)
         if method in ('lift.status', 'lift.hold', 'lift.set_target'):
@@ -152,6 +158,21 @@ class NativeBackend:
             return self._camera(method, params)
         raise RuntimeError('native_method_not_yet_available: '+method)
 
+    def _face(self, method, params):
+        # The vendor accepts any name and forwards it to the screen unchanged,
+        # so the card has already checked the name before this call.
+        service = 'rosanext.expression.grpc.Expresser'
+        device = {'device_id': 'expresser_face'}
+        if method == 'face.status':
+            reply = self.rpc.call('motion', service, 'GetStatus', device, timeout=2)
+            if not isinstance(reply.get('value'), dict):
+                raise RuntimeError('face_status_missing')
+            return reply['value']
+        if method == 'face.express':
+            self.rpc.call('motion', service, 'Express', {**device, 'what': params['expression']}, timeout=5)
+            return {'accepted': True}
+        raise RuntimeError('native_method_not_yet_available: '+method)
+
     def _chest_panel(self, method, params=None):
         servo = 'rosanext.hardware.grpc.Servo'
         device = {'device_id': 'servo_chest_plate'}
@@ -241,11 +262,12 @@ class NativeBackend:
         # not establish arm emergency-stop status; never infer safety from them.
         for side in ('left_arm','right_arm'):
             sources[side] = {'available':False,'estop':None,'fault':None,
-                             'reason':'no_verified_arm_safety_source'}
+                             'reason':NEVER_REPORTS}
         complete = all(s['available'] for s in sources.values())
         active = any(s['estop'] is True for s in sources.values())
         faults = [s['fault'] for s in sources.values()]
-        return {'estop':True if active else False if complete else None,
+        # Which sources this robot can never read, for a card to know which missing source is no cause to refuse.
+        return {'never_reports':[name for name,s in sources.items() if s.get('reason')==NEVER_REPORTS],'estop':True if active else False if complete else None,
                 'fault':True if True in faults else False if all(v is False for v in faults) else None,
                 'available':complete,'any_source_available':any(s['available'] for s in sources.values()),
                 'coverage_complete':complete,'sources':sources,
