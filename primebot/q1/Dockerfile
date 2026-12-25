@@ -23,8 +23,9 @@ RUN if ! command -v ffmpeg >/dev/null || ! dpkg -s gstreamer1.0-tools gstreamer1
 WORKDIR /work
 COPY deploy/service.yml deploy/camera-relay.yml /deploy/
 COPY common/ common/
-# The wildcard packages these Q1 modules, including camera_isp.py, camera_rgb.py,
-# camera_relay.py, and loco_servo.py, without a second hand-maintained COPY list.
+# Copy all Q1 Python modules, including camera_isp.py, camera_rgb.py,
+# camera_relay.py and loco_servo.py. A wildcard keeps the image in sync when a
+# new card is added.
 COPY *.py primebot/q1/
 COPY config.yaml primebot/q1/
 COPY deploy/jetson_main.py /work/primebot/q1/jetson_main.py

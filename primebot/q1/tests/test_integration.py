@@ -17,8 +17,9 @@ class IntegratedEntryContract(unittest.TestCase):
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
         names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard",
-                 "PresetPosturesCard", "VendorLink", "LocoCard", "LocoStateCard", "LocoServoCard",
-                 "ImuCard", "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard")
+                 "PresetPosturesCard", "VendorLink", "LocoCard", "WaistCard", "LocoStateCard",
+                 "LocoServoCard", "ImuCard", "CameraRgbCard", "VisionCaptureCard",
+                 "ActionRecordingCard", "NativeTtsCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
         scope["MicCard"].from_ros = Mock(return_value=SimpleNamespace(pulse_server="pulse-server", source="pulse-source"))
         scope["LocoStateCard"].return_value = SimpleNamespace(samples=object())
@@ -39,7 +40,7 @@ class IntegratedEntryContract(unittest.TestCase):
         link = constructors["VendorLink"].return_value
         self.assertEqual(result, [state, imu, "BatteryCard", "LedCard", "PresetPosturesCard",
                                   "ActionRecordingCard", "NativeTtsCard", mic, "LocoCard",
-                                  "LocoServoCard", "JointsCard",
+                                  "WaistCard", "LocoServoCard", "JointsCard",
                                   "ExpressionCard", "CameraRgbCard", "VisionCaptureCard"])
         vendor_target = constructors["VendorLink"].call_args.kwargs["target"]
         self.assertIs(vendor_target.keywords["loco_state_output"], state.samples)
@@ -47,10 +48,12 @@ class IntegratedEntryContract(unittest.TestCase):
         self.assertTrue(vendor_target.keywords["locomotion"])
         driver = yaml.safe_load((Q1 / "driver.yaml").read_text(encoding="utf-8"))
         self.assertIn({"name": "loco_servo", "type": "actuator"}, driver["cards"])
+        self.assertIn({"name": "waist", "type": "actuator"}, driver["cards"])
         self.assertIn("COPY *.py primebot/q1/", (Q1 / "Dockerfile").read_text(encoding="utf-8"))
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
         constructors["NativeTtsCard"].assert_called_once_with(link)
         constructors["LocoCard"].assert_called_once_with(link)
+        constructors["WaistCard"].assert_called_once_with(link)
         constructors["LocoServoCard"].assert_called_once_with(constructors["_ros"], link)
         constructors["VisionCaptureCard"].assert_called_once_with(
             {}, pulse_server=mic.pulse_server, pulse_source=mic.source)
