@@ -206,24 +206,12 @@ class G1DeviceBundle:
             self._plugins.append(self._point_card)
             print("[bundle] LocoRelativeMovePlugin loaded (direct SDK)")
 
+        arm_plugin = None
         if plugins_cfg.get("arm", {}).get("enabled", False):
             from device import ArmActionPlugin
-            self._plugins.append(ArmActionPlugin(plugins_cfg["arm"], namespace, executor, arm_client))
+            arm_plugin = ArmActionPlugin(plugins_cfg["arm"], namespace, executor, arm_client)
+            self._plugins.append(arm_plugin)
             print("[bundle] ArmActionPlugin loaded")
-
-        if load_waist:
-            if not plugins_cfg.get("loco", {}).get("enabled", False):
-                raise ValueError("waist requires the loco_state publisher (enable loco)")
-            from waist import WaistPlugin
-
-            def base_available():
-                if smart_motion is None and hasattr(loco_client, "MotionIdle"):
-                    return loco_client.MotionIdle()
-                return loco_plugin.is_base_available()
-
-            self._waist = WaistPlugin(self._low_state, loco_state.node.get_fsm, base_available,
-                                      loco_plugin, self._plugins, getattr(self, "_point_card", None))
-            self._plugins.append(self._waist)
 
         self._motion_bus = None
         if cfg.get('motion_control', {}).get('enabled', False):
@@ -259,17 +247,38 @@ class G1DeviceBundle:
         # servo 默认**关闭**，和 arm 不同。arm 放的是厂商预设手势，经过内置控制器；
         # servo 直接往 rt/arm_sdk 写关节指令，是这个驱动第一次驱动电机本身。
         # 一个默认开启的执行器卡片，等于容器一重启就可以被 start —— 开关留给人。
+        servos = []
         if plugins_cfg.get("servo", {}).get("enabled", False):
             from servo import G1ServoPlugin
-            self._plugins.append(G1ServoPlugin(plugins_cfg["servo"], namespace, executor))
+            arm_servo = G1ServoPlugin(plugins_cfg["servo"], namespace, executor)
+            servos.append(arm_servo)
+            self._plugins.append(arm_servo)
             print("[bundle] G1ServoPlugin loaded")
 
         # servo_eef 同样默认关闭，理由比 servo 还多一条：它一次真机都没跑过。
         if plugins_cfg.get("servo_eef", {}).get("enabled", False):
             from servo_eef import G1ServoEefPlugin
-            self._plugins.append(
-                G1ServoEefPlugin(plugins_cfg["servo_eef"], namespace, executor))
+            servo_eef = G1ServoEefPlugin(plugins_cfg["servo_eef"], namespace, executor)
+            servos.append(servo_eef)
+            self._plugins.append(servo_eef)
             print("[bundle] G1ServoEefPlugin loaded")
+
+        if load_waist:
+            if not plugins_cfg.get("loco", {}).get("enabled", False):
+                raise ValueError("waist requires the loco_state publisher (enable loco)")
+            from waist import WaistPlugin
+
+            def base_available():
+                if smart_motion is None and hasattr(loco_client, "MotionIdle"):
+                    return loco_client.MotionIdle()
+                return loco_plugin.is_base_available()
+
+            self._waist = WaistPlugin(
+                self._low_state, loco_state.node.get_fsm, base_available,
+                loco_plugin, arm=arm_plugin, servos=servos,
+                point=getattr(self, "_point_card", None),
+            )
+            self._plugins.append(self._waist)
 
         if plugins_cfg.get("asr", {}).get("enabled", False):
             from device import AsrPlugin
@@ -403,18 +412,19 @@ class G1DeviceBundle:
                     action = args.pop("action", tool_name)
                     args['_tool_name'] = tool_name  # let multi-tool plugins know which tool was called
                     point = getattr(self, "_point_card", None)
-                    resource = tool_def.get("inputSchema", {}).get("x-resource")
-                    is_base = (resource == "base" or isinstance(resource, list) and "base" in resource
-                               or tool_name in ("loco", "switch_mode", "switch_mode_expert", "spatial"))
+                    base_actions = getattr(p, "BASE_ACTIONS", None)
+                    if base_actions is not None:
+                        is_base = action in base_actions
+                    else:
+                        resource = tool_def.get("inputSchema", {}).get("x-resource")
+                        is_base = (resource == "base" or isinstance(resource, list) and "base" in resource
+                                   or tool_name in ("loco", "switch_mode", "switch_mode_expert", "spatial"))
                     interrupts_motion = tool_name == "smart_motion" and action == "interrupt_motion"
                     waist_card = getattr(self, "_waist", None)
                     if waist_card and (interrupts_motion or
                                        tool_name in ("loco", "loco_relative_move") and action == "stop_move"):
                         waist_card.cancel()
-                    if tool_name == "waist":
-                        # turn enters dispatch_base after its slow admission checks.
-                        is_base = action == "stop_move"
-                    guarded = waist_card and waist_card.conflicts(tool_name, action, args)
+                    guarded = waist_card and waist_card.conflicts(tool_def, action, args)
                     if guarded:
                         error = waist_card.enter_peer(tool_name)
                         if error:

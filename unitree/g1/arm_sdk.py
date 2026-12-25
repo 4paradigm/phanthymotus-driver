@@ -470,8 +470,13 @@ class ArmSdkChannel:
     @property
     def subscriber_count(self):
         # SDK 的 Write(timeout) 只区分零和非零，无法排除遥操自己的监听者。
-        writer = self._arm_pub._ChannelPublisher__channel._Channel__writer
-        return writer._Writer__publication_matched_count
+        try:
+            writer = self._arm_pub._ChannelPublisher__channel._Channel__writer
+            return writer._Writer__publication_matched_count
+        except AttributeError as exc:
+            raise RuntimeError(
+                "unitree_sdk2py 的发布者内部结构已变化，无法确认 rt/arm_sdk 是否有订阅者，请核对 SDK 版本"
+            ) from exc
 
     @property
     def measured_waist(self) -> dict:

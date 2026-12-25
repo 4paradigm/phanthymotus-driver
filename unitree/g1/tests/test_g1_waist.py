@@ -21,12 +21,13 @@ from unitree.g1 import arm_sdk, arm_stream, waist
 from unitree.g1.loco_relative_move import LocoRelativeMovePlugin
 
 
-def load_class(filename, name, **env):
+def load_class(filename, name, *, methods=None, **env):
     tree = ast.parse((G1 / filename).read_text(encoding="utf8"))
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == name)
     if name != "G1DeviceBundle":
+        keep = set(methods or ())
         node.body = [n for n in node.body if isinstance(n, ast.FunctionDef)
-                     and (n.name.endswith("_tool") or n.name == "_tool_def")]
+                     and (n.name.endswith("_tool") or n.name == "_tool_def" or n.name in keep)]
     exec(compile(ast.Module(body=[node], type_ignores=[]), filename, "exec"), env)
     return env[name]
 
@@ -89,16 +90,22 @@ POSE = tuple(i / 100 for i in ARMS)
 
 
 class Peer:
-    def __init__(self, name):
+    def __init__(self, name, *, resource=None, tool_type="actuator", include_schema=True):
         self.PREFIX = name
+        self.resource = resource
+        self.tool_type = tool_type
+        self.include_schema = include_schema
         self.calls = []
-        self._running = False
-        self._channel = NS(weight=0.)
-        self._stream = None
         self.on_call = None
 
     def get_tool(self):
-        return {"name": self.PREFIX, "type": "actuator"}
+        definition = {"name": self.PREFIX, "type": self.tool_type}
+        if self.include_schema:
+            schema = {"type": "object", "properties": {}}
+            if self.resource is not None:
+                schema["x-resource"] = self.resource
+            definition["inputSchema"] = schema
+        return definition
 
     def dispatch(self, action, args):
         self.calls.append(action)
@@ -136,19 +143,30 @@ class World:
         self.clients = {n: Peer(n) for n in (*waist.ALLOWED, "smart_motion", "loco_state")}
         loco = self.clients["loco"]
         loco.is_base_available = lambda: {"available": self.available}
-        loco._pause_loco_servo = lambda: self.clients["loco_servo"].dispatch("pause", {})
+        loco.pause_streaming = lambda: self.clients["loco_servo"].dispatch("pause", {})
         self.clients["loco_state"].node = NS(get_fsm=self.fsm)
         self.low = NS(snapshot=self.snapshot, start=lambda: None, stop=lambda: self.events.append("low_stop"))
-        self.clients["arm"]._stream = None
+        arm = self.clients["arm"]
+        arm._stream = None
+        arm.occupies_arms = lambda: bool(arm._stream.status()["ownership_held"]) if arm._stream is not None else False
+        arm.observes_arm_sdk = lambda: bool(arm._stream.observes_arm_sdk) if arm._stream is not None else False
+        for name in ("servo", "servo_eef"):
+            servo = self.clients[name]
+            servo.occupied = False
+            servo.occupies_arms = lambda s=servo: s.occupied
+        self.teleop = Peer("teleop_control", resource=["arm_l", "arm_r"])
+        self.teaching = Peer("g1_teaching", resource=["arm_l", "arm_r"])
         device = NS(LocoPlugin=lambda *a, **k: loco, LocoStatePlugin=lambda *a: self.clients["loco_state"],
-                    StatePlugin=object, ArmActionPlugin=lambda *a: self.clients["arm"], _loco_acp_notify=None)
+                    StatePlugin=object, ArmActionPlugin=lambda *a: arm, _loco_acp_notify=None)
         modules = {
             "device": device, "low_state": NS(LowStateSource=lambda: self.low),
             "waist": waist, "arm_stream": arm_stream, "arm_sdk": arm_sdk,
+            "servo": NS(G1ServoPlugin=lambda *a, **k: self.clients["servo"]),
+            "servo_eef": NS(G1ServoEefPlugin=lambda *a, **k: self.clients["servo_eef"]),
             "motion_control": NS(MotionControl=lambda *a: None),
-            "teleop_control": NS(TeleopControl=lambda *a, **k: Peer("teleop_control")),
+            "teleop_control": NS(TeleopControl=lambda *a, **k: self.teleop),
             "teleop_bus": NS(TeleopBus=lambda *a: None),
-            "teaching": NS(teaching_plugin=lambda *a: Peer("g1_teaching")),
+            "teaching": NS(teaching_plugin=lambda *a: self.teaching),
             "playback_speed": NS(PlaybackSpeedCard=lambda *a: Peer("motion_speed_control")),
             "unitree_sdk2py.core.channel": NS(ChannelPublisher=self.publisher),
             "unitree_sdk2py.idl.unitree_hg.msg.dds_": NS(LowCmd_=object),
@@ -160,12 +178,12 @@ class World:
                         patch.object(waist, "FeedbackSubscriber", self.subscriber)):
             context.start()
             test.addCleanup(context.stop)
-        config = {n: {"enabled": True} for n in ("loco", "arm", "waist")}
+        config = {n: {"enabled": True} for n in ("loco", "arm", "servo", "servo_eef", "waist")}
         config["smart_motion"] = {"enabled": False}
         self.bundle = Bundle(dict(plugins=config, teleop_control={"enabled": True}), "g1", None,
                              None, None, None, None, smart_motion=object())
         self.card = self.bundle._waist
-        self.stream = self.clients["arm"]._stream
+        self.stream = arm._stream
         self.point = LocoRelativeMovePlugin({}, NS(), None)
         self.point.cancel_and_stop = self.stop_point
         self.point.dispatch = self.clients["loco_relative_move"].dispatch
@@ -204,7 +222,8 @@ class World:
         return round(self.now * 1e9)
 
     def time(self):
-        return 1000 + self.now
+        # 墙上时钟相对单调时钟带固定大偏移，两种时钟混用会立刻暴露。
+        return 1_700_000_000.0 + self.now
 
     def sleep(self, seconds):
         self.now += seconds
@@ -378,9 +397,8 @@ class WaistTest(unittest.TestCase):
                 (w.motors[26], "q", math.inf, "无效"), (w, "external", .01, "rt/arm_sdk"),
                 (w, "available", False, "底盘"), (w.stream, "session_id", "teaching", "示教"),
                 (w.stream, "_legacy_pending", True, "arm release"),
-                (w.clients["servo"]._channel, "weight", .1, "servo"),
-                (w.clients["servo"], "_running", True, "servo"),
-                (w.clients["servo_eef"], "_running", True, "servo_eef")):
+                (w.clients["servo"], "occupied", True, "servo"),
+                (w.clients["servo_eef"], "occupied", True, "servo_eef")):
             with self.subTest(attr=attr), patch.object(obj, attr, value):
                 self.assertIn(reason, w.turn()["error"])
         self.assertEqual(w.events[-1], "observed")
@@ -458,6 +476,13 @@ class WaistTest(unittest.TestCase):
         w.writer._Writer__publication_matched_count = 2
         w.terminal(w.turn(), "completed")
         self.assert_release(w)
+
+        # prepare 每次循环实时查询监听者，check_owners 之后才打开也要拦截。
+        w = self.world()
+        w.before_open = lambda: setattr(w.stream, "_arm_observer", object())
+        result = w.terminal(w.turn(), "error")
+        self.assertIn("订阅者", result["message"])
+        self.assertEqual(w.attempts, [])
 
     def test_stale_during_admission_and_stop_during_discovery(self):
         w = self.world()
@@ -1203,6 +1228,186 @@ class WaistTest(unittest.TestCase):
             reply = post_mcp(no_waist_bundle, "loco", {"action": "move"})
             self.assertTrue(reply["accepted"])
             self.assertIn("action_id", reply)
+
+    def test_real_plugin_public_methods(self):
+        servo_cls = load_class("servo.py", "G1ServoPlugin", methods=("occupies_arms",))
+        servo_eef_cls = load_class("servo_eef.py", "G1ServoEefPlugin", methods=("occupies_arms",))
+        arm_cls = load_class("device.py", "ArmActionPlugin",
+                             methods=("occupies_arms", "observes_arm_sdk"))
+        loco_cls = load_class("device.py", "LocoPlugin", methods=("pause_streaming",))
+
+        for cls in (servo_cls, servo_eef_cls):
+            with self.subTest(cls=cls.__name__):
+                self.assertIs(cls.occupies_arms(NS(_running=False, _channel=NS(weight=0.0))), False)
+                self.assertIs(cls.occupies_arms(NS(_running=True, _channel=NS(weight=0.0))), True)
+                self.assertIs(cls.occupies_arms(NS(_running=False, _channel=NS(weight=0.1))), True)
+
+        self.assertIs(arm_cls.occupies_arms(NS(_stream=None)), False)
+        self.assertIs(arm_cls.observes_arm_sdk(NS(_stream=None)), False)
+
+        idle_stream = NS(status=lambda: {"ownership_held": False}, observes_arm_sdk=False)
+        busy_stream = NS(status=lambda: {"ownership_held": True}, observes_arm_sdk=True)
+        self.assertIs(arm_cls.occupies_arms(NS(_stream=idle_stream)), False)
+        self.assertIs(arm_cls.occupies_arms(NS(_stream=busy_stream)), True)
+        self.assertIs(arm_cls.observes_arm_sdk(NS(_stream=idle_stream)), False)
+        self.assertIs(arm_cls.observes_arm_sdk(NS(_stream=busy_stream)), True)
+
+        stream = arm_stream.ArmStreamExecutor({}, "g1", None)
+        self.assertIs(stream.observes_arm_sdk, False)
+        self.assertIs(arm_cls.occupies_arms(NS(_stream=stream)), False)
+        self.assertIs(arm_cls.observes_arm_sdk(NS(_stream=stream)), False)
+        stream.session_id = "teleop"
+        stream._arm_observer = object()
+        self.assertIs(stream.observes_arm_sdk, True)
+        self.assertIs(arm_cls.occupies_arms(NS(_stream=stream)), True)
+        self.assertIs(arm_cls.observes_arm_sdk(NS(_stream=stream)), True)
+        stream._arm_observer = None
+        self.assertIs(arm_cls.observes_arm_sdk(NS(_stream=stream)), False)
+
+        paused = []
+        loco_cls.pause_streaming(NS(_pause_loco_servo=lambda: paused.append(True)))
+        self.assertEqual(paused, [True])
+
+    def test_missing_peer_interface_rejects_turn_without_pause_or_frames(self):
+        cases = (
+            ("arm_occupies_arms", lambda w: setattr(w.card, "arm", NS(observes_arm_sdk=lambda: False))),
+            ("arm_observes_arm_sdk", lambda w: setattr(w.card, "arm", NS(occupies_arms=lambda: False))),
+            ("servo_occupies_arms", lambda w: setattr(w.card, "servos", (NS(PREFIX="servo"),))),
+            ("servo_prefix", lambda w: setattr(w.card, "servos", (NS(occupies_arms=lambda: False),))),
+            ("loco_pause_streaming", lambda w: setattr(w.card, "loco", NS())),
+            ("point_busy", lambda w: setattr(w.card, "point", NS(faulted=False))),
+            ("point_faulted", lambda w: setattr(w.card, "point", NS(busy=False))),
+        )
+        for label, break_interface in cases:
+            with self.subTest(case=label):
+                w = self.world()
+                break_interface(w)
+                reply = w.turn()
+                self.assertIs(reply.get("accepted"), False)
+                self.assertIn("error", reply)
+                self.assertEqual(w.clients["loco_servo"].calls, [])
+                self.assertEqual(w.attempts, [])
+                self.assertEqual(w.frames, [])
+                self.assertIsNone(w.card.job)
+                self.assertEqual(w.card.state, {"state": "idle", "busy": False})
+
+    def test_unlisted_card_default_deny_and_teleop_exemption(self):
+        w = self.world()
+        extras = [
+            Peer("extra_base", resource="base"),
+            Peer("extra_arm", resource=["arm_l"]),
+            Peer("extra_waist", resource=["waist", "x"]),
+            Peer("extra_mouth", resource="mouth"),
+            Peer("extra_no_resource", resource=None),
+            Peer("extra_no_schema", include_schema=False),
+            Peer("extra_sensor", resource="base", tool_type="sensor"),
+        ]
+        w.bundle._plugins.extend(extras)
+        peers_during_teaching = []
+        w.teaching.on_call = lambda: peers_during_teaching.append(dict(w.card.peers))
+        w.held()
+        try:
+            for name in ("extra_base", "extra_arm", "extra_waist"):
+                peer = next(p for p in extras if p.PREFIX == name)
+                for action in ("start", "move", "execute", "resume", "custom_action"):
+                    with self.subTest(name=name, action=action):
+                        self.assertIn("保持中", w.call(action, name)["error"])
+                self.assertEqual(peer.calls, [])
+                for action in ("stop", "stop_move", "pause", "info", "status", "emergency_stop"):
+                    with self.subTest(name=name, action=action):
+                        self.assertEqual(w.call(action, name)["ret"], 0)
+            for name in ("extra_mouth", "extra_no_resource", "extra_no_schema", "extra_sensor"):
+                for action in ("start", "move", "custom_action", "info", "stop"):
+                    with self.subTest(name=name, action=action):
+                        self.assertEqual(w.call(action, name)["ret"], 0)
+            self.assertEqual(w.teleop.get_tool()["inputSchema"]["x-resource"], ["arm_l", "arm_r"])
+            for action in ("info", "record_start"):
+                with self.subTest(name="teleop_control", action=action):
+                    self.assertEqual(w.call(action, "teleop_control")["ret"], 0)
+            self.assertEqual(w.teaching.get_tool()["inputSchema"]["x-resource"], ["arm_l", "arm_r"])
+            for action in ("start", "ui", "preview"):
+                with self.subTest(name="g1_teaching", action=action):
+                    self.assertEqual(w.call(action, "g1_teaching")["ret"], 0)
+            self.assertEqual(peers_during_teaching, [{}, {}, {}])
+            self.assertEqual(dict(w.card.peers), {})
+            self.assertEqual(w.stream.dispatch("claim", {})["error"], "legacy_motion_pending")
+        finally:
+            job = w.card.job
+            w.call("stop_move")
+            w.resume()
+            if job and job.worker:
+                job.worker.join(2)
+        self.assert_release(w)
+        peers_during_teaching.clear()
+        for action in ("start", "ui", "preview"):
+            with self.subTest(name="g1_teaching_idle", action=action):
+                self.assertEqual(w.call(action, "g1_teaching")["ret"], 0)
+        self.assertEqual(peers_during_teaching, [{}, {}, {}])
+        self.assertEqual(dict(w.card.peers), {})
+
+    def test_emergency_stop_via_switch_mode_allowed_across_loco_tools(self):
+        w = self.world()
+        w.held()
+        try:
+            for tool_name in ("loco", "switch_mode", "switch_mode_expert"):
+                with self.subTest(tool=tool_name):
+                    self.assertEqual(
+                        w.call("switch_mode", tool_name, mode="emergency_stop")["ret"], 0
+                    )
+                    self.assertIn(
+                        "保持中",
+                        w.call("switch_mode", tool_name, mode="lie2standup")["error"],
+                    )
+        finally:
+            job = w.card.job
+            w.call("stop_move")
+            w.resume()
+            if job and job.worker:
+                job.worker.join(2)
+        self.assert_release(w)
+
+    def test_base_actions_route_only_stop_move_through_bundle(self):
+        w = self.world()
+        seen = []
+        orig = w.point.dispatch_base
+        def spy(plugin, action, args):
+            seen.append((plugin, action))
+            return orig(plugin, action, args)
+        with patch.object(w.point, "dispatch_base", side_effect=spy):
+            self.assertIn("confirm=true", w.call("turn", yaw_deg=10)["error"])
+            self.assertEqual(seen, [])
+            w.terminal(w.turn(), "completed")
+            self.assertEqual(len(seen), 1)
+            self.assertIsInstance(seen[0][0], waist.WaistController)
+            self.assertEqual(seen[0][1], "turn")
+            seen.clear()
+            self.assertEqual(w.call("stop_move")["ret"], 0)
+            self.assertEqual(seen, [(w.card, "stop_move")])
+        self.assert_release(w)
+
+    def test_subscriber_count_missing_attribute_fails_turn_with_zero_frames(self):
+        expected = "unitree_sdk2py 的发布者内部结构已变化，无法确认 rt/arm_sdk 是否有订阅者，请核对 SDK 版本"
+        for label, pub in (
+            ("missing_channel", NS()),
+            ("missing_writer", NS(_ChannelPublisher__channel=NS())),
+            ("missing_count", NS(_ChannelPublisher__channel=NS(_Channel__writer=NS()))),
+        ):
+            with self.subTest(case=label):
+                channel = arm_sdk.ArmSdkChannel(grippers=False, waist=True)
+                channel._arm_pub = pub
+                with self.assertRaises(RuntimeError) as cm:
+                    _ = channel.subscriber_count
+                self.assertEqual(str(cm.exception), expected)
+                self.assertIsInstance(cm.exception.__cause__, AttributeError)
+
+        w = self.world()
+        w.stream._arm_observer = object()
+        w.writer = NS()
+        result = w.terminal(w.turn(), "error")
+        self.assertIn(expected, result["message"])
+        self.assertEqual(w.attempts, [])
+        self.assertEqual(w.frames, [])
+        self.assertIn(("closed", w.now), w.events)
 
 
 if __name__ == "__main__":

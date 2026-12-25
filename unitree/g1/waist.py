@@ -21,20 +21,43 @@ else:
 YAW = arm_sdk.WAIST_MOTOR_IDS["yaw"]
 DRIVEN = (YAW, *MOTOR_IDS)
 ABSENT = (13, 14, 20, 21, 27, 28)
-# G1 URDF ±150°，留 5° 余量。只实测过向左 120°、15°/s。
-# 向右、超过 120° 和沿用 Q1 的 0.6 rad/s 峰值均未验证。
+# 真机自测（2026-12-25，上海 G1，提交 d91d506，12 次接管，左右均到 145°，峰值 0.6 rad/s）：
+# 指令与实测最大相差 1.73°；机身最大倾斜 1.8°；双臂最大偏移 1.16°；
+# 到位稳定 0.3 秒后，实测与目标最多差 0.36°。
+# URDF ±150°，两端各留 5° 余量；左右 145° 与 0.6 rad/s 已在真机跑过，0.6 沿用 Q1，属保守取值而非硬件极限。
 MAX_YAW_DEG = 145
 MAX_SPEED_RAD_S = 0.6
 MIN_DURATION_S, DEFAULT_DURATION_S, MAX_DURATION_S = 0.5, 1.5, 10
 DEFAULT_HOLD_S, MAX_HOLD_S = 1, 10
+# 估计值，自测中没有误触发。
 FRESH_S = 0.1
+START_SPEED_RAD_S = 0.1
+# 启动 8° 为估计值；转动中 25° 与 loco_relative_move 的 tilt_threshold_deg 一致，未做倾倒实测。
+START_TILT_DEG = 8
+RUN_TILT_DEG = 25
+# 估计值：10° 约为实测最大偏差 1.73° 的 6 倍，真机未做受阻试验；回程放宽到 20° 给已受阻的腰留退回余量。
+BLOCKED_DEG = 10
+RETURN_BLOCKED_DEG = 20
 RATE_HZ = 100
+# 沿用 Q1，实测稳定 0.3 秒后残差最多 0.36°。
 SETTLE_S = 0.3
+# 估计值，实测双臂最大偏移 1.16°。
 TAKEOVER_S = 2
+# 估计值。
+FAULT_FADE_DEG_S = 15
+# 推算：145° 限速回正 6.6 秒 + 稳定 0.3 秒 + 交还 2 秒 = 8.9 秒，故障渐退最长 145/15 = 9.7 秒，再留余量。
+# 实测保持 145° 时 docker stop 整个驱动用 12.5 秒，因此部署需要 30 秒宽限期。
 SHUTDOWN_S = 12
 RECOVERY = ("腰和双臂可能仍由 arm_sdk 控制，请先扶稳或吊住机器人，再用遥控器切到阻尼，"
             "确认安全后重新站起并恢复常规运控 500")
 BUSY = "上一条指令仍在执行"
+
+BODY_RESOURCES = ("base", "waist", "arm_l", "arm_r")
+DEFAULT_ALLOWED = frozenset({"stop", "stop_move", "pause", "info", "status"})
+# teleop_control 和 g1_teaching 声明了 arm_l、arm_r，但共用同一套双臂认领，
+# 占用期间已由 ArmStreamExecutor 的 legacy_busy 拒绝；其余 record_start、inspect、
+# ui、preview、check 等操作不动身体，豁免以保持其既有行为。
+EXEMPT_TOOLS = frozenset({"teleop_control", "g1_teaching"})
 
 ACTIONS = {
     "turn": (["yaw_deg", "hold_s", "duration_s", "keep", "confirm"],
@@ -57,6 +80,7 @@ NUMBERS = {
 _LIFECYCLE = {"start", "stop", "info"}
 _STREAM = {"stop", "pause", "info"}
 _SPATIAL = _LIFECYCLE | {"list_tags", "stop_mapping", "pause_nav", "stop_nav"}
+# arm、switch_mode 等没有声明 x-resource，且各卡的读取和停止动作名不同，仍需显式白名单。
 ALLOWED = {
     "loco": _LIFECYCLE | {"stop_move", "get_fsm_id", "get_fsm_mode", "get_balance_mode",
                           "get_swing_height", "get_stand_height", "get_phase"},
@@ -111,7 +135,7 @@ def fresh(sample):
     return sample is not None and 0 <= time.monotonic_ns() - sample.sampled_ns <= FRESH_S * 1e9
 
 
-def body_fault(sample, fsm, yaw=None, *, starting=False, limit=10):
+def body_fault(sample, fsm, yaw=None, *, starting=False, limit=BLOCKED_DEG):
     """所有依赖反馈的帧共用此检查。返回同一帧的关节，避免检查后换样。"""
     try:
         if (not 0 <= time.time() - fsm["ts"] <= FRESH_S or
@@ -134,7 +158,7 @@ def body_fault(sample, fsm, yaw=None, *, starting=False, limit=10):
             raise ValueError
     except (AttributeError, IndexError, TypeError, ValueError):
         raise Fault("stale", "LowState 关节或姿态反馈过期或无效，请检查连接并确认机器人站稳")
-    tilt = 8 if starting else 25
+    tilt = START_TILT_DEG if starting else RUN_TILT_DEG
     if max(abs(roll), abs(pitch)) > math.radians(tilt):
         raise Fault("down", f"机身倾斜超过 {tilt}°，请扶稳机器人并恢复直立")
     if starting:
@@ -142,7 +166,7 @@ def body_fault(sample, fsm, yaw=None, *, starting=False, limit=10):
             raise Fault("mode", "运控尚未静止，请等 fsm_mode 回到 0")
         if any(motors[i].mode for i in ABSENT) or any(not motors[i].mode for i in DRIVEN):
             raise Fault("model", "仅支持 23 自由度 G1，请核对腰和双臂关节是否使能")
-        if any(abs(motors[i].dq) > 0.1 for i in DRIVEN):
+        if any(abs(motors[i].dq) > START_SPEED_RAD_S for i in DRIVEN):
             raise Fault("moving", "腰或双臂仍在运动，请等机器人站稳")
     if yaw is not None and abs(motors[YAW].q - yaw) > math.radians(limit):
         raise Fault("blocked", f"转腰受阻，实测与指令相差超过 {limit}°，请清除障碍并确认机器人站稳")
@@ -167,11 +191,16 @@ def report(ident, result):
 
 class WaistPlugin:
     PREFIX = "waist"
+    # turn 在自己的慢检查之后才进入 dispatch_base，只有 stop_move 由 bundle 直接走底盘路由。
+    BASE_ACTIONS = frozenset({"stop_move"})
 
-    def __init__(self, low_state, get_fsm, base_available, loco, plugins, point=None):
+    def __init__(self, low_state, get_fsm, base_available, loco,
+                 arm=None, servos=(), point=None):
         self.low_state, self.get_fsm = low_state, get_fsm
         self.base_available, self.loco = base_available, loco
-        self.plugins, self.point = plugins, point
+        self.arm = arm
+        self.servos = tuple(servos)
+        self.point = point
         self.lock = threading.Lock()
         self.peers = Counter()
         self.enabled = False
@@ -191,7 +220,7 @@ class WaistPlugin:
             "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
         }]
         schema["x-is-dangerous"] = True
-        schema["x-resource"] = ["base", "waist", "arm_l", "arm_r"]
+        schema["x-resource"] = list(BODY_RESOURCES)
         schema["x-completion"] = {"actions": ["turn", "center"], "timeout": 120}
         schema["x-hooks"] = {k: {"action": "stop_move"} for k in ("on_interrupt_motion", "on_interrupt_all")}
         return tool(self.PREFIX, "actuator", "G1 腰部转动，双臂保持原位。默认停用，需先 start。"
@@ -208,13 +237,27 @@ class WaistPlugin:
         with self.lock:
             return self.occupies_body()
 
-    @staticmethod
-    def conflicts(name, action, args):
+    @classmethod
+    def conflicts(cls, tool_def, action, args):
+        name = tool_def.get("name", "")
+        if name == cls.PREFIX or tool_def.get("type") != "actuator" or name in EXEMPT_TOOLS:
+            return False
         if action == "switch_mode":
             return args.get("mode") not in ("emergency_stop", "get_current_mode")
         if action == "emergency_stop":
             return False
-        return name in ALLOWED and action not in ALLOWED[name]
+        if name in ALLOWED:
+            return action not in ALLOWED[name]
+        resource = (tool_def.get("inputSchema") or {}).get("x-resource")
+        if isinstance(resource, str):
+            resources = (resource,)
+        elif isinstance(resource, (list, tuple, set, frozenset)):
+            resources = resource
+        else:
+            resources = ()
+        if not any(r in BODY_RESOURCES for r in resources):
+            return False
+        return action not in DEFAULT_ALLOWED
 
     def enter_peer(self, name):
         with self.lock:
@@ -258,6 +301,7 @@ class WaistPlugin:
         if action == "turn":
             return self.turn(args)
         if action == "stop_move":
+            # 空闲时的 stop_move 也要停底盘，和 smart_motion 的 interrupt_motion 用同一方式。
             return self.cancel() or self.loco.dispatch("stop_move", {})
         if action == "stop":
             self.cancel(disable=True)
@@ -304,10 +348,10 @@ class WaistPlugin:
             job = self.job
         try:
             if not relative:
-                self.check_owners(job)
+                self.check_owners()
                 job.observe_publishers()
                 if not job.cancel.is_set():
-                    self.loco._pause_loco_servo()
+                    self.loco.pause_streaming()
             if self.point:
                 return self.point.dispatch_base(job, "turn", params)
             return job.dispatch("turn", params)
@@ -319,17 +363,17 @@ class WaistPlugin:
                     self.job = None
                     self.state = {"state": "idle", "busy": False}
 
-    def check_owners(self, job):
-        for plugin in self.plugins:
-            name = getattr(plugin, "PREFIX", "")
-            if name == "arm" and plugin._stream:
-                job.stream = plugin._stream
-                if job.stream.status()["ownership_held"]:
-                    raise ValueError("遥操、示教或手臂手势占用双臂，请先结束控制。手势完成后请用 arm release 交还")
-            # stop 先清 _running，再用两秒交还权重。
-            if name in ("servo", "servo_eef") and (plugin._running or plugin._channel.weight):
+    def check_owners(self):
+        if self.arm is not None:
+            if self.arm.occupies_arms():
+                raise ValueError("遥操、示教或手臂手势占用双臂，请先结束控制。手势完成后请用 arm release 交还")
+            # 提前核对接口，避免启动线程后再于 prepare 阶段发现缺失。
+            self.arm.observes_arm_sdk()
+        for servo in self.servos:
+            name = servo.PREFIX
+            if servo.occupies_arms():
                 raise ValueError(f"{name} 正在占用双臂，请先 stop")
-        if self.point and (self.point.busy or self.point.faulted):
+        if self.point is not None and (self.point.busy or self.point.faulted):
             raise ValueError("loco_relative_move 正在运行或未确认停止，请先 stop_move")
         if (self.base_available() or {}).get("available") is not True:
             raise ValueError("底盘未空闲，请先停止 loco 或导航")
@@ -363,13 +407,12 @@ class WaistController:
         self.cancel = threading.Event()
         self.deadline = None
         self.worker = self.pending = self.center = self.queued = None
-        self.stream = None
         self.channel = None
         self.weight = 0.0
         self.owned = False
         self.released = False
         self.yaw = self.origin = None
-        self.limit = 10
+        self.limit = BLOCKED_DEG
         self.next_tick = None
         self.fields = {}
 
@@ -443,7 +486,8 @@ class WaistController:
             if self.cancel.is_set():
                 raise Stopped
             motors = self.check(starting=True)
-            if self.stream and self.stream._arm_observer is not None and self.channel.subscriber_count < 2:
+            if (self.card.arm is not None and self.card.arm.observes_arm_sdk()
+                    and self.channel.subscriber_count < 2):
                 time.sleep(min(1 / RATE_HZ, max(0., end - time.monotonic())))
                 continue
             self.arms = tuple(motors[i].q for i in MOTOR_IDS)
@@ -545,7 +589,7 @@ class WaistController:
             return
         self.phase("returning")
         while True:
-            fast = self.cancel.is_set() or self.limit == 20
+            fast = self.cancel.is_set() or self.limit == RETURN_BLOCKED_DEG
             span = transition_time(self.yaw, self.origin, 0 if fast else duration)
             try:
                 self.ease(self.origin, span, stoppable=not fast)
@@ -587,7 +631,7 @@ class WaistController:
                 except Fault as exc:
                     fault = exc
             if fault and not fault.immediate and self.owned:
-                seconds = max(arm_sdk.HANDBACK_S, abs(math.degrees(self.yaw)) / 15)
+                seconds = max(arm_sdk.HANDBACK_S, abs(math.degrees(self.yaw)) / FAULT_FADE_DEG_S)
                 self.fade(seconds, blind=True)
         except Fault as exc:
             fault = fault or exc
@@ -619,7 +663,7 @@ class WaistController:
             fault = exc
             self.fields.update(measurement(self.card.low_state.snapshot(), self.cancel.is_set()))
             if exc.kind == "blocked":
-                self.limit = 20
+                self.limit = RETURN_BLOCKED_DEG
                 try:
                     self.return_to(0)
                 except Fault as second:
