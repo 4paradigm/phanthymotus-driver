@@ -1,0 +1,50 @@
+*{box-sizing:border-box}
+:host{font-variant-numeric:tabular-nums}
+header,.actions,article{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+.grow{flex:1;min-width:130px}
+h2,h3,p{margin:0}
+h2{margin-bottom:4px}
+h3{font-size:17px}
+small,code,#motion,#total{color:#586e84;font-size:13px}
+small{display:block}
+label,b{font-weight:550}
+button,a,textarea{border:1px solid #cfdbe5;border-radius:8px;background:white;color:inherit;font:inherit;padding:8px 12px}
+button,a{cursor:pointer;text-decoration:none}
+button:disabled{opacity:.45;cursor:default}
+a,button:hover:enabled,strong,#notice{color:#08776b}
+button:hover:enabled,a:hover{border-color:#148979}
+.primary,.primary:hover:enabled{background:#08776b;color:white;border-color:transparent}
+.danger,.bad,#notice.bad,[role=alert]{color:#a83624}
+#state.active{color:#ba3728}
+#auto[aria-pressed=true]{background:#e4f4f1;color:#065f58;border-color:#98d5ca}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.18fr);gap:18px;margin:20px 0;align-items:start}
+section,dialog{border:1px solid #dae4ed;border-radius:12px;background:#fff;padding:20px;color:inherit;overflow-wrap:anywhere}
+section header,dialog header{margin-bottom:16px}
+textarea{resize:vertical;width:100%;display:block;margin:6px 0 12px}
+textarea:disabled{background:#f5f7fa}
+.actions,.auto header{margin-bottom:10px}
+.auto{margin-top:18px;border-top:1px solid #e4e9ef;padding-top:16px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;padding:14px;background:#f5f7fa;border-radius:8px}
+.stats b{font-size:18px}
+#bridge,#channels,p:not(:empty){margin-top:14px}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{text-align:right;padding:7px 5px;border-bottom:1px solid #e5eaf0;white-space:nowrap}
+th{color:#586e84;font-weight:550}
+td:first-child,th:first-child{text-align:left;white-space:normal;overflow-wrap:anywhere}
+article{border-top:1px solid #e5eaf0;padding:12px 0}
+article:last-child{padding-bottom:0}
+article span{min-width:80px;text-align:right}
+dialog{max-width:min(710px,94%);max-height:85vh}
+dialog::backdrop{background:#12213566}
+@media(max-width:880px){
+  .grid{grid-template-columns:minmax(0,1fr)}
+  article .grow{flex-basis:100%}
+  article span{text-align:left;min-width:0}
+}
+@media(max-width:520px){
+  section,dialog{padding:14px}
+  article span:nth-of-type(3){margin-right:auto}
+  .stats{grid-template-columns:repeat(2,1fr)}
+  .actions{gap:6px}
+  button,a{padding:7px 9px}
+}

@@ -19,10 +19,13 @@ from completion import ArmCompletion, MotionPeers, ACP_TIMEOUT
 from pose import Pose, tool as pose_tool, arguments as pose_arguments
 from head import HeadCompletion, tool as head_tool, arguments as head_arguments, card_degrees, COORDINATE_CONVENTION
 from camera import CameraStream, CAMERA_SOURCES
+from rua import card as rua_card
 from gripper import Gripper, tool as gripper_tool, command as gripper_command, MOTION_ACTIONS, recovery_arguments, normalize_arguments, GRIPPER_SIDES, combined_tool, combined_arguments
 
 LOG = logging.getLogger('tron2')
-VERSION = '0.25.0'
+VERSION = '0.25.1'
+ACTUATORS = {'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper',
+             'pose', 'head_visual_follow', 'rua'} | set(GRIPPER_SIDES)
 PORT = 15791
 SERVER_NAME = 'LimX TRON2 Sensors and Arm Control'
 TOPICS = {name: '/limx_tron2/' + name for name in
@@ -55,7 +58,7 @@ class Adapter:
         self.publish = publish
         self.settings = settings
         self.enabled = settings['enabled_cards']
-        if set(self.enabled) - (set(SENSOR_TOPICS) | set(CAMERA_SOURCES) | ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES))):
+        if set(self.enabled) - (set(SENSOR_TOPICS) | set(CAMERA_SOURCES) | ACTUATORS):
             raise ValueError('Unknown TRON2 card in configuration')
         if 'head_visual_follow' in self.enabled and (not {'camera','move_head'} <= set(self.enabled) or not {'joint_state','joints'} & set(self.enabled)):
             raise ValueError('头部跟随需要joint_state、camera和move_head')
@@ -63,6 +66,10 @@ class Adapter:
         self._lower_closed = False
         self._lower_stop_task = None
         self.follow_runtime = None
+        self.rua = None
+        if 'rua' in self.enabled:
+            from rua.runtime import Runtime
+            self.rua = Runtime()
         self.reader = reader or RobotReader(settings)
         self.stand = Stand(self.reader, self._report_lower_completion)
         self.sit_down = SitDown(self.reader, self._report_lower_completion)
@@ -214,7 +221,7 @@ class Adapter:
                                    **metadata_properties()}},
                 'topic_out': [{'topic': CAMERA_SOURCES[name][0], 'format': 'image/jpeg'}]})
         for name in self.enabled:
-            if name in ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or name in CAMERA_SOURCES:
+            if name not in SENSOR_TOPICS:
                 continue
             tools.append({'name': name, 'type': 'sensor', 'multiInstance': False,
                 'description': DESCRIPTIONS[name],
@@ -232,6 +239,8 @@ class Adapter:
         if 'head_visual_follow' in self.enabled:
             from head_follow.engine import tool as follow_tool
             tools.append(follow_tool())
+        if 'rua' in self.enabled:
+            tools.append(rua_card.tool())
         return tools
 
     def _skeleton_display(self):
@@ -280,6 +289,8 @@ class Adapter:
 
     def call(self, name, args):
         allowed = {'action', 'instance_id', '_trace_id'}
+        if name == 'rua':
+            allowed.update(rua_card.PARAMETERS)
         if name == 'loco_servo_arm':
             allowed |= {'input_topic', 'input_topics', 'dry_run'}
         if name == 'head_visual_follow':
@@ -365,6 +376,8 @@ class Adapter:
             raise ValueError('An action string is required')
         if name not in self.enabled:
             raise ValueError('Unknown tool')
+        if name == 'rua':
+            return rua_card.command(action, args)
         if name == 'move_head':
             if action in ('info','start','stop'):
                 if set(args) - {'action','instance_id','_trace_id'}:
@@ -517,6 +530,8 @@ class Adapter:
                     break
                 await asyncio.sleep(.05)
         data = self.call(name, args)
+        if name == 'rua':
+            return await rua_card.execute(self.rua, **data)
         if name == 'loco_leg':
             if args.get('action') == 'stop':
                 return await self.close_lower()
@@ -609,7 +624,7 @@ class Adapter:
                     error = False
                 except (ValueError, TypeError) as exc:
                     data, error = {'error': str(exc)[:240],
-                        'read_only': params.get('name') not in self.enabled or params.get('name') not in ({'loco_servo_arm', 'loco_leg', 'arm_control', 'move_head', 'gripper', 'pose', 'head_visual_follow'} | set(GRIPPER_SIDES)) or
+                        'read_only': params.get('name') not in self.enabled or params.get('name') not in ACTUATORS or
                             params.get('name') in GRIPPER_SIDES and params.get('arguments', {}).get('action') not in MOTION_ACTIONS,
                         'motion_sent': getattr(exc, 'motion_sent', False)}, True
                     if params.get('name') == 'gripper' and 'gripper' in self.enabled:
@@ -658,6 +673,8 @@ class Adapter:
 
     async def health(self, request):
         data = self.health_data()
+        if self.rua is not None:
+            data['rua'] = self.rua.health()
         if self.follow_runtime is not None:
             data['head_visual_follow'] = await asyncio.to_thread(self.follow_runtime.info)
         return web.json_response(data,status=200 if data['ready'] else 503)
