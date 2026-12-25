@@ -1,6 +1,15 @@
 # Noetix Bumi driver
 
+The shipped configuration exposes [`patrol`](PATROL_LOCAL.md) in the Bumi
+driver's **ACTUATOR** group on Canvas. Startup subscribes to battery and motion
+telemetry. A patrol requires an explicit `begin`, and taking a photo requires
+`inspect`. If you mount an older configuration, check `plugins.patrol.enabled`.
+
 The bundle exposes Bumi sensor, locomotion, audio, camera, motion-state, and independent sound-direction cards. The direction card is implemented in `direction_card.py`; the other cards remain in `device.py`.
+
+The optional [`patrol_baseline` card](PATROL_BASELINE.md) reads an operator-defined
+baseline and prepares unsent inspection reports. It is disabled by default and
+ships with a fixed-point rehearsal template; hardware acceptance is pending.
 
 ## `mic` and `sound_direction`
 
