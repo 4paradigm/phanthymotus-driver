@@ -881,6 +881,14 @@ class M20ProNavigationPlugin:
 def build_plugins(config, namespace, ros2):
     config = dict(config)
     config["model_variant"] = resolve_model_variant(config)
+    sdk = config.get("sdk_deploy", {})
+    if type(sdk.get("enabled", False)) is not bool:
+        raise ValueError("sdk_deploy.enabled must be boolean")
+    if sdk.get("enabled"):
+        if config["model_variant"] != "pro" or sdk.get("prerequisites_confirmed") is not True:
+            raise ValueError("SDK Deploy requires Pro and confirmed SDK prerequisites")
+        from deep_robotics.lynx_m20.sdk_deploy import SDKDeploy
+        return [SDKDeploy(namespace, ros2)]
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
