@@ -28,7 +28,7 @@ RUN . /opt/ros/humble/setup.sh && \
     command -v parec >/dev/null && \
     command -v paplay >/dev/null && \
     command -v v4l2-ctl >/dev/null && \
-    PYTHONPATH=/work python3 -c "import nvidia.jetson_orin.main, nvidia.jetson_orin.device, nvidia.jetson_orin.ext_camera, nvidia.jetson_orin.ext_audio, nvidia.jetson_orin.pulse_audio, nvidia.jetson_orin.bluetooth_audio; from audio_msgs.msg import AudioChunk; from sensor_msgs.msg import CompressedImage; import dbus_next, cv2, numpy, yaml; print('jetson_orin runtime imports ok')"
+    PYTHONPATH="/work:${PYTHONPATH:-}" python3 -c "import nvidia.jetson_orin.main, nvidia.jetson_orin.device, nvidia.jetson_orin.ext_camera, nvidia.jetson_orin.ext_audio, nvidia.jetson_orin.pulse_audio, nvidia.jetson_orin.bluetooth_audio; from audio_msgs.msg import AudioChunk; from sensor_msgs.msg import CompressedImage; import dbus_next, cv2, numpy, yaml; print('jetson_orin runtime imports ok')"
 
 ENV PYTHONPATH=/work \
     PYTHONUNBUFFERED=1 \
