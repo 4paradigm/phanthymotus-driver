@@ -10,6 +10,8 @@ from uuid import uuid4
 
 NAME = 'head_face_follow'
 MAX_AGE = 0.45
+YAW_DEADBAND = .045
+PITCH_DEADBAND = .07
 
 
 def people(data, now):
@@ -118,10 +120,12 @@ def _receive(topic, out, done):
 
 def step(point, current, previous, limits, speed, dt):
     target = []
-    for error, q, prev, (lo, hi) in zip((-point[0], point[1]), current, previous, limits):
+    # Image right is negative yaw; image down is positive controller pitch.
+    axes = ((-point[0], YAW_DEADBAND, 4.0), (point[1], PITCH_DEADBAND, 2.0))
+    for (error, deadband, gain), q, prev, (lo, hi) in zip(axes, current, previous, limits):
         if not lo <= q <= hi or not math.isfinite(q):
             raise RuntimeError('head feedback outside limits')
-        delta = math.copysign(min(1, max(0, abs(error) - .07) * 2), error) * speed * dt
+        delta = math.copysign(min(1, max(0, abs(error) - deadband) * gain), error) * speed * dt
         lead = math.radians(2)
         if abs(prev - q) > lead + 1e-6:
             raise RuntimeError('head feedback lag')
@@ -138,6 +142,7 @@ class HeadFaceFollow:
         self.topic = camera + '/objects'
         self.bound = False
         self.state = 'idle'
+        self.yaw_limit = None
         self.error = None
 
     def get_tool(self):
@@ -186,6 +191,8 @@ class HeadFaceFollow:
                         raise ValueError('expected ' + self.topic)
             if action in ('info', 'start'):
                 return {'state': self.state, 'input_connected': self.bound, 'error': self.error,
+                        'yaw_limit': self.yaw_limit if self.state == 'tracking' else None,
+                        'speed_deg_s': active['speed_deg_s'] if owned else None,
                         'topic_in': self.get_tool()['topic_in'], 'topic_out': []}
             if action != 'follow' or not self.bound:
                 raise ValueError('connect camera_color → VOP → head_face_follow and select follow')
@@ -194,9 +201,10 @@ class HeadFaceFollow:
             if active:
                 raise RuntimeError('head busy')
             _, cfg, _ = dev._head_preflight('head')
-            speed, rate = dev._head_motion_timing(cfg, 'low')
+            speed, rate = dev._head_motion_timing(cfg, 'high')
             ident = 'panther_follow_' + uuid4().hex
-            job = dict(action='follow', action_id=ident, stop=threading.Event(), speed_deg_s=speed)
+            job = dict(action='follow', action_id=ident, stop=threading.Event(), speed='high', speed_deg_s=speed)
+            self.yaw_limit = None
             self.state, self.error = 'waiting_for_data', None
             dev._head_gesture_gate.open(ident)
             try:
@@ -272,6 +280,9 @@ class HeadFaceFollow:
             q = [current[k] for k in HEAD_JOINTS]
             old = previous or q
             target = step(point, q, old, [limits[k] for k in HEAD_JOINTS], speed, 1 / rate)
+            lo, hi = limits[HEAD_JOINTS[0]]
+            self.yaw_limit = ('right' if point[0] > YAW_DEADBAND and target[0] <= lo else
+                              'left' if point[0] < -YAW_DEADBAND and target[0] >= hi else None)
             if job['stop'].is_set() or not 0 <= time.time() - stamp <= MAX_AGE:
                 continue
             if target != old:

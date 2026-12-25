@@ -30,6 +30,18 @@ def test_limits_and_deadband():
         step((1, 1), [math.nan, 0], [0, 0], limits, .2, .05)
 
 
+@pytest.mark.parametrize('x, direction', [(-.35, 1), (.35, -1)])
+def test_horizontal_follow_at_high_speed(x, direction):
+    limits = [(math.radians(-19.94), math.radians(84.9)), (-.3, 1.4)]
+    q = [0., .12]
+    for i in range(5):
+        q = step((x, 0), q, q, limits, math.radians(20), .05)
+        assert q == pytest.approx([direction * math.radians(i + 1), .12])
+    q = [limits[0][direction > 0], 0.]
+    yaw, pitch = step((x, .7), q, q, limits, math.radians(20), .05)
+    assert yaw == q[0] and pitch > 0
+
+
 def test_follow_without_head_card():
     dev, published = _make_device()
     card, = plugins.build_plugins({'plugins': {'head_face_follow': {'enabled': True}}}, 'unixai_panther', dev)
@@ -38,6 +50,7 @@ def test_follow_without_head_card():
     assert card.dispatch('start', {'input_topic': '/unixai_panther/panther/camera/rgb/objects'})['input_connected']
     with patch.object(card, 'track', lambda job, rate: job['stop'].wait(3)), patch.object(device_module, '_notify_completion') as notify:
         result = card.dispatch('follow', {})
+        assert card.dispatch('info', {})['speed_deg_s'] == dev._cfg['plugins']['head']['high_speed_deg_s']
         card.response_sent(result['action_id'])
         assert card.dispatch('pause', {})['stopped']
         notify.assert_called_once_with(result['action_id'], 'cancelled', {'action': 'follow'}, 'head_face_follow')
