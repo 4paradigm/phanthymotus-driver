@@ -3,7 +3,6 @@ import ast
 from functools import partial
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 Q1 = Path(__file__).resolve().parents[1]
@@ -14,17 +13,21 @@ class IntegratedEntryContract(unittest.TestCase):
         tree = ast.parse(path.read_text())
         function = next(n for n in tree.body
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
-        names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard",
+        names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard", "SpeakerCard",
                  "PresetPosturesCard", "VendorLink", "LocoCard", "WaistCard", "LocoStateCard",
                  "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
         # Cards whose attributes are read need named objects instead of strings.
-        scope['MicCard'].from_ros = Mock(
-            return_value=type('MicCard', (), {'pulse_server': None, 'source': None})())
+        mic = type("MicCard", (), {})()
+        mic.pulse_server = "tcp:test-mic"
+        mic.source = None
+        mic.topic_out = [{"topic": "/test_q1/mic/audio"}]
+        scope["MicCard"].from_ros = Mock(return_value=mic)
         scope['LocoStateCard'] = Mock(
             return_value=type('LocoStateCard', (), {'samples': 'samples'})())
         scope['ImuCard'] = Mock(
             return_value=type('ImuCard', (), {'samples': object()})())
+        scope["SpeakerCard"].return_value = type("SpeakerCard", (), {"volume": object()})()
         scope['partial'] = partial
         scope['run_link'] = Mock()
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
@@ -40,10 +43,16 @@ class IntegratedEntryContract(unittest.TestCase):
         self.assertIs(vendor_target.keywords["imu_output"], imu.samples)
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
-                          "ActionRecordingCard", "NativeTtsCard", "MicCard", "LocoCard", "WaistCard", "JointsCard", "ExpressionCard",
-                          "CameraRgbCard", "VisionCaptureCard"])
-        constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=constructors["VendorLink"].return_value)
-        constructors["NativeTtsCard"].assert_called_once_with(constructors["VendorLink"].return_value)
+                          "ActionRecordingCard", "SpeakerCard", "NativeTtsCard", "MicCard",
+                          "LocoCard", "WaistCard", "JointsCard", "ExpressionCard", "CameraRgbCard", "VisionCaptureCard"])
+        link = constructors["VendorLink"].return_value
+        constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=link)
+        output = constructors["SpeakerCard"].return_value
+        constructors["NativeTtsCard"].assert_called_once_with(link, speaker=output, volume=output.volume)
+        speaker = constructors["SpeakerCard"].call_args
+        self.assertIs(speaker.args[1], link)
+        self.assertEqual(speaker.kwargs["mic_topic"], "/test_q1/mic/audio")
+        self.assertIs(speaker.kwargs["mic_server"], constructors["MicCard"].from_ros.return_value.pulse_server)
 
     def test_jetson_serves_both_new_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")

@@ -12,6 +12,13 @@ light:
 mic:
   pulse_server: ""
   source: alsa_input.platform-aw89403_sound.pro-input-0
+speaker:
+  live_topics: [/remote_control/mic]  # External live inputs. The onboard mic is included automatically.
+  pulse_server: ""
+  pulse_sink: ""
+  host: ""
+  port: 6001
+  timeout_s: 2
 vision_capture:
   rtsp_url: "rtsp://127.0.0.1:2554/live_head_monocular_centra"
 camera_rgb:

@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from acp import PipeAction
 from common.vendor_runtime import action_schema, tool
+from volume_rpc import failure, volume_payload
 
 SERVICES = {"speak": "PlayTts", "get_volume": "GetVolume", "set_volume": "SetVolume",
             "interrupt": "StopTtsTraceId"}
@@ -22,16 +23,14 @@ STOPPING = ("interrupt", "interrupt_all")
 FIRMWARE_TRACE = re.compile(r"(q1-tts-[0-9a-f]{32})_[A-Za-z0-9]+")
 
 
-def failure(code, message, uncertain=False, **extra):
-    return {"ret": 1, "error": code, "message": message, "execution_uncertain": uncertain, **extra}
-
-
 class SpeechAction(PipeAction):
     """A sentence accepted by the firmware, awaiting its terminal status."""
 
 
-def _payload(action, args):
+def request_payload(action, args):
     """Validate the public arguments of *action*; return the IPC payload."""
+    if action in ("get_volume", "set_volume"):
+        return volume_payload(action, args)
     if not isinstance(args, dict):
         raise ValueError("arguments must be an object")
     if action == "speak":
@@ -41,11 +40,6 @@ def _payload(action, args):
         if type(interrupt) is not bool:
             raise ValueError("interrupt must be boolean")
         return {"text": text, "interrupt": interrupt}
-    if action == "set_volume":
-        volume = args.get("volume")
-        if type(volume) is not int or not 0 <= volume <= 100:
-            raise ValueError("volume must be an integer between 0 and 100")
-        return {"volume": volume}
     if action == "interrupt":
         trace = args.get("trace_id")
         if not isinstance(trace, str) or not trace.strip() or len(trace) > 128:
@@ -57,7 +51,9 @@ def _payload(action, args):
 class NativeTtsCard:
     PREFIX = "tts"
 
-    def __init__(self, link):
+    def __init__(self, link, *, speaker=None, volume=None):
+        self.speaker = speaker
+        self.volume = volume
         self.link, self._lock, self._cancelled = link, threading.Lock(), threading.Event()
 
     def get_tool(self):
@@ -84,7 +80,7 @@ class NativeTtsCard:
 
     def response_sent(self, action_id):
         if isinstance(action_id, SpeechAction):
-            action_id.notify_completion()
+            action_id.notify_completion(self.speaker.finish_speech if self.speaker else None)
 
     def start(self):
         with self._lock:
@@ -102,12 +98,14 @@ class NativeTtsCard:
             return {"state": "ready" if action == "start" else "idle"}
         if action not in (*SERVICES, "interrupt_all"):
             return None
-        payload = _payload(action, args)
         # A stopped card refuses new speech but can still silence what it said.
         with self._lock:
             cancelled = None if action in STOPPING else self._cancelled
         if cancelled is not None and cancelled.is_set():
             return failure("stopped", "Start this card before calling it")
+        if action in ("get_volume", "set_volume") and self.volume is not None:
+            return self.volume.call(action, args, cancelled=cancelled)
+        payload = request_payload(action, args)
         if action != "speak":
             return self._request(action, payload, cancelled)
         with ExitStack() as cleanup:
@@ -115,6 +113,11 @@ class NativeTtsCard:
             cleanup.callback(receiver.close)
             cleanup.callback(writer.close)
             trace = "q1-tts-" + uuid4().hex
+            if self.speaker is not None:
+                self.speaker.pause_for_speech(trace)
+                # Rejection releases immediately. Accepted or uncertain calls transfer
+                # ownership to the same terminal event that completes the ACP action.
+                cleanup.callback(self.speaker.finish_speech, trace)
             result = self._request(action, {**payload, "_trace": trace, "_completion": writer}, cancelled)
             if result["ret"] == 0 or result.get("execution_uncertain"):
                 # The child holds its own copy of the writer; ours must close so

@@ -52,7 +52,7 @@ def interface_addresses():
     return found
 
 
-def wired_endpoint(robot_ip):
+def wired_endpoint(robot_ip, *, log_route=True):
     """(interface, local address) of the direct wired link to the Q1, or None on the Q1 itself.
 
     Raises RuntimeError when the Q1 is not reachable over a directly attached
@@ -70,7 +70,8 @@ def wired_endpoint(robot_ip):
             continue
         on_link = IPv4Address(peer) in IPv4Network(f"{address}/{netmask}", strict=False)
         if on_link and is_wired_port(interface):
-            print(f"[q1] SDK peer {peer} via {interface} ({local})", flush=True)
+            if log_route:
+                print(f"[q1] SDK peer {peer} via {interface} ({local})", flush=True)
             return interface, local
         raise RuntimeError(f"No direct Ethernet link to Q1 {peer} (kernel selects {interface}, {local})")
     raise RuntimeError(f"No interface owns {local}, the source address for Q1 {peer}")
