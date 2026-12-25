@@ -1,8 +1,8 @@
 """Camera-owned motus.camera/1 geometry; never borrow another lens's FOV."""
 import math
-import struct
 
 from common.camera_info import build
+from common.snapshot_archive import jpeg_dimensions  # noqa: F401 (re-exported)
 
 INFO_TOPICS = {
     'camera_left': '/camera_1/color/camera_info',
@@ -10,35 +10,6 @@ INFO_TOPICS = {
     'camera_head': '/camera_head/color/image_rect/camera_info',
     'camera_depth': '/camera_head/depth/image_rect/camera_info',
 }
-
-
-def jpeg_dimensions(data):
-    """Read JPEG SOF dimensions without decoding pixels or importing OpenCV."""
-    i = 2
-    while i + 4 <= len(data) and data[:2] == b'\xff\xd8':
-        if data[i] != 255:
-            return None
-        while i < len(data) and data[i] == 255:
-            i += 1
-        if i >= len(data):
-            return None
-        marker = data[i]
-        i += 1
-        if marker in (0xD9, 0xDA):
-            return None
-        if marker == 0x01 or 0xD0 <= marker <= 0xD8:
-            continue
-        if i + 2 > len(data):
-            return None
-        size = struct.unpack_from('>H', data, i)[0]
-        if size < 2 or i + size > len(data):
-            return None
-        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
-                      0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF) and size >= 8:
-            height, width = struct.unpack_from('>HH', data, i + 3)
-            return (width, height) if width > 0 and height > 0 else None
-        i += size
-    return None
 
 
 def calibration(message):

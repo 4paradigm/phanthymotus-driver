@@ -859,3 +859,15 @@ def test_remove_partial(tmp_path):
     clip.write_bytes(b"x")
     assert sa.remove_partial(clip) is None and not clip.exists()
     assert sa.remove_partial(clip) is None  # 已不存在也不算错
+
+
+def test_jpeg_dimensions_parses_sof_and_allows_trailing_bytes():
+    import struct
+
+    baseline = b"\xff\xd8\xff\xc0" + struct.pack(">HBHHB", 8, 8, 768, 1024, 0) + b"\xff\xd9"
+    progressive = b"\xff\xd8\xff\xe0\x00\x04xx\xff\xc2" + struct.pack(">HBHHB", 8, 8, 480, 640, 0) + b"\xff\xd9"
+    assert sa.jpeg_dimensions(baseline) == (1024, 768)
+    assert sa.jpeg_dimensions(progressive) == (640, 480)
+    assert sa.jpeg_dimensions(baseline + b"\x00\x00") == (1024, 768)
+    for bad in (b"", b"not-jpeg", b"\xff\xd8\xff\xd9", b"\xff\xd8bad\xff\xd9", baseline[:6], None):
+        assert sa.jpeg_dimensions(bad) is None

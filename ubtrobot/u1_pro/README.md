@@ -12,6 +12,7 @@
 - `expression`、`head`：通过 SDK `play_action` 播放声明的动作名称。动作提交后以 ACP 关联播放结果；`interrupt`/`stop` 会调用 SDK 中断服务。两张卡共享同一个动作执行队列。
 - `system_controls`：统一控制 `wakeup`、`wakeup_followup` 和 `visual_behavior` 三个固件行为开关。
 - `camera_left`、`camera_right`：打开 SDK video stream，并分别订阅 domain `2` 的 `/sensor/camera/left_eye/color/raw`、`/sensor/camera/right_eye/color/raw`，转换后输出 JPEG。SDK 共享内存视频流没有选择左右眼的参数；只有元数据明确标记了对应眼睛时，才会将环形缓冲帧作为该眼的备用输入，避免把一幅画面伪装成左右两路。
+- `vision_capture` 复用已启动的相机流，默认左眼 `camera_left`，可选右眼 `camera_right`。`capture_photo` 等待新帧并保存 JPEG，可用 `image_name` 指定不带扩展名的文件名。`record_video` 后台录制无声 H.264 MP4（5 fps，匹配真机 CPU YUYV→JPEG 实测帧率，`duration_s` 为 1–300 秒，默认 5 秒）。收到 `queued` 后等待 ACP `completed`，按 `action_id` 核对 `info.last_recording`。同一时间只能录一段。`cancel` 取消录像，`stop` 停用拍摄卡，`start` 重新启用，均不改变相机开关。`list` 按时间倒序列出存档，`delete` 使用完整文件名 `name`。默认存档目录为 `/opt/phanthy-motus/data/vision_capture/u1_pro`，`U1_PRO_DATA_DIR` 可覆盖数据根目录，`PHANTHY_CHANNEL_OUTPUT_DIR` 可覆盖回传路径根目录。
 
 ## 启动与行为控制
 
@@ -23,11 +24,17 @@
 
 ## 运行环境
 
-部署需要 host network、domain `20`/`2`/`42` 所需的 ROS 访问，以及对 `/tmp/robo/ipc` 和 `/dev/shm` 的运行时挂载。`/tmp/robo/ipc` 是临时运行态，不应作为持久配置目录；服务端每次打开流都会重新创建共享内存文件。容器需要 ROS Humble 的 CycloneDDS RMW。Docker 构建阶段的 colcon/CMake/C++ 工具仅用于编译本地 ROS 接口；最终镜像还包含运行期 Pillow、NumPy、PyYAML 和 CycloneDDS 依赖。
+部署需要 host network、domain `20`/`2`/`42` 所需的 ROS 访问，以及对 `/tmp/robo/ipc` 和 `/dev/shm` 的运行时挂载。`/tmp/robo/ipc` 是临时运行态，不应作为持久配置目录；服务端每次打开流都会重新创建共享内存文件。容器需要 ROS Humble 的 CycloneDDS RMW。Docker 构建阶段的 colcon/CMake/C++ 工具仅用于编译本地 ROS 接口；最终镜像还包含运行期 Pillow、NumPy、PyYAML、CycloneDDS 以及 `vision_capture` 所需的 `imageio-ffmpeg` 依赖。
+
+### 媒体编码依赖与镜像体积说明
+
+当前 `ros-base` 基础镜像不包含 `ffmpeg` / `libx264`，而 `vision_capture` 需要将 JPEG 帧实时封装为无声 H.264 MP4，因此运行时镜像通过仓库统一的哈希锁文件 `common/requirements.media.lock`（`--no-deps --only-binary=:all: --require-hashes`）安装自包含的 ARM64 `imageio-ffmpeg` wheel，不新增 apt 图形库依赖，且安装后删除临时锁文件。
+
+该步骤使 `imageio-ffmpeg` 成为本驱动镜像的显式运行期依赖，并带来显著体积增长：与 `agibot/A3`、`lejurobot/kuavo5-w` 使用完全相同的 ARM64 wheel 锁步骤一致，解包后的 `imageio_ffmpeg*` 包目录约 125 MiB（127,944 KiB），压缩层增量约 +61.3 MiB（+64.3 MB）。该体积估算基于当前基础镜像，若更换基础镜像 digest 或其已内置 `ffmpeg`/`libx264`，需重新核实上述前提。
 
 ## 本地检查
 
 ```bash
-PYTHONPATH=ubtrobot/u1_pro python3 -m unittest discover -s ubtrobot/u1_pro -p 'test_*.py' -v
+PYTHONPATH=ubtrobot/u1_pro python3 -m unittest discover -s ubtrobot/u1_pro/tests -p 'test_*.py' -v
 python3 scripts/check_service_yml.py ubtrobot/u1_pro
 ```
