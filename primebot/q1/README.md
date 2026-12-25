@@ -685,6 +685,10 @@ The Dockerfile keeps upstream's `ros-base:latest` reference and adds no new base
 
 本卡消费 `motus.teleop.command/1`，用 PICO 双手握持、标定和释放事件管理输入。Q1 的接管还依赖厂家模式切换、输入源注册与注销，以及腰部保持指令。PICO 会话负责手势和渐入，厂家适配层负责模式及控制权。每条 live 运动或保持指令在写入厂家进程前经过通用 ControlSink，检查时效、关节限位和限速；看门狗超时触发厂家控制权释放。NumPy 用于 FK/IK；基础镜像缺少系统 NumPy 时安装会增加镜像大小。
 
-**Live 合并验收待完成，当前仅用于受控实机验证。** 先前镜像 `release.261218.434c2c8` 曾在板载 NVIDIA Jetson 的 Q1 探索版观察到手臂跟随。当前版本仍需重新验证。仍需在目标 Q1 探索版记录固件、实际关节与运控状态流频率和最大间隔，核对 200/300 ms 新鲜度门限；记录 50 Hz 指令间隔、1 rad/s 限速、0.4 s 渐入和 500 ms 输入源租约的实测结果。接管失败、正常退出和输入源注销也需要厂家状态回读，记录切换前后的模式及控制方。
+进入、退出 `BIPED_CUSTOM_UPPER` 与腰部卡走同一个 `MotionController.switch_mode`：一次请求后，运控遥测和 `GetMcAction` 都确认才算切换完成。可进入的模式表和 1014、1002 两个模式号只在 `waist.py` 维护一份。
+
+**live 必须使用本机 URDF。** FK/IK 读取 `/opt/phanthy-motus/models/q1/q1_v3.urdf`（可用 `Q1_MODEL_PATH` 覆盖）。该文件缺失时，`shadow` 用内置的 Q1 v3 参数继续预览，live 准入返回 `kinematics_model_missing:<路径>`，不会用内置参数驱动手臂。`status` 的 `kinematics_model` 显示当前使用的模型。
+
+**Live 合并验收待完成，当前仅用于受控实机验证。** 先前镜像 `release.261218.434c2c8` 曾在板载 NVIDIA Jetson 的 Q1 探索版观察到手臂跟随。当前版本仍需重新验证。仍需在目标 Q1 探索版记录固件、实际关节与运控状态流频率和最大间隔，核对 300/300 ms 新鲜度门限（关节反馈沿用 `waist.py` 实测的 0.3 s）；记录 50 Hz 指令间隔、1 rad/s 限速、0.4 s 渐入和 500 ms 输入源租约的实测结果。接管失败、正常退出和输入源注销也需要厂家状态回读，记录切换前后的模式及控制方。
 
 全量测试可在一次性 Q1 测试容器内运行：挂载与镜像同一提交的仓库，在仓库根目录执行 `bash primebot/q1/tests/run_in_image.sh`。脚本加载 ROS 和厂家工作空间，准备 pytest 和 JSON Schema 测试依赖，再运行整套 Q1 测试。首次安装依赖需要软件源网络和相应权限。

@@ -23,29 +23,21 @@ from common.control.rotation import rot_to_quat_xyzw
 from teleop_geometry import RelativeMapping, axis_angle_rot, rpy_to_rot
 from teleop_arm_ik import ArmKinematics, IKResult, JointDef
 from joints import JOINT_NAMES
+from waist import UPPER_JOINTS
 
 BASE_LINK = "pelvis"
 TORSO_LINK = "torso_link"
 
-WAIST_JOINTS = ("waist_roll_joint", "waist_yaw_joint")
-LEFT_ARM_JOINTS = (
-    "left_shoulder_pitch_joint",
-    "left_shoulder_roll_joint",
-    "left_shoulder_yaw_joint",
-    "left_elbow_joint",
-)
-RIGHT_ARM_JOINTS = (
-    "right_shoulder_pitch_joint",
-    "right_shoulder_roll_joint",
-    "right_shoulder_yaw_joint",
-    "right_elbow_joint",
-)
+# The ten McCustomJointCommand joints, in the order the waist card already sends them.
+WAIST_JOINTS = UPPER_JOINTS[:2]
+LEFT_ARM_JOINTS = UPPER_JOINTS[2:6]
+RIGHT_ARM_JOINTS = UPPER_JOINTS[6:]
 ARM_JOINTS = {
     "left": LEFT_ARM_JOINTS,
     "right": RIGHT_ARM_JOINTS,
 }
 DUAL_ARM_JOINTS = LEFT_ARM_JOINTS + RIGHT_ARM_JOINTS
-UPPER_BODY_JOINTS = WAIST_JOINTS + DUAL_ARM_JOINTS
+UPPER_BODY_JOINTS = UPPER_JOINTS
 
 JOINT_ORDINAL = {name: i for i, name in enumerate(JOINT_NAMES)}
 WAIST_INDICES = tuple(JOINT_ORDINAL[name] for name in WAIST_JOINTS)
@@ -113,10 +105,13 @@ class Q1ArmKinematics(ArmKinematics):
         path = Path(urdf_path) if urdf_path is not None else None
         if path is not None and path.is_file():
             joints_by_child = self._parse_urdf(path)
-            self._source = str(path)
+            self.source = str(path)
         else:
             joints_by_child = self._builtin_tree()
-            self._source = "builtin_q1_v3"
+            self.source = "builtin_q1_v3"
+        # The built-in tree serves tests and shadow previews. Live control needs the mounted URDF.
+        self.requested_path = str(path) if path is not None else None
+        self.from_urdf = self.source != "builtin_q1_v3"
         self._chains: dict[str, list[JointDef]] = {
             side: self._build_chain(joints_by_child, BASE_LINK, tip_link)
             for side, tip_link in TIP_LINKS.items()

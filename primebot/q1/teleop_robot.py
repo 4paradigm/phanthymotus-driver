@@ -13,23 +13,15 @@ from __future__ import annotations
 
 import math
 import time
-from threading import Lock
+from threading import Event, Lock
 
+import waist
 from teleop_kinematics import UPPER_BODY_JOINTS, WAIST_JOINTS
 
 TELEOP_SOURCE = "phanthymotus_q1_teleop"
-CUSTOM_UPPER_MODE = "BIPED_CUSTOM_UPPER"
-CUSTOM_UPPER_CODE = 1014
-RELEASE_MODE = "BIPED_WALK_RUN"
-RELEASE_CODE = 1002
-# Teleop supports a narrower set than the walking controller.
-ALLOWED_ENTRY_MODES = frozenset({
-    "BIPED_WALK_RUN",
-    "BIPED_WHOLE_BODY_CTRL",
-    "BIPED_CUSTOM_UPPER",
-    "BIPED_STAND_DEFAULT",
-    "BIPED_WALK_RUN_DEFAULT",
-})
+CUSTOM_UPPER_MODE, CUSTOM_UPPER_CODE = waist.CUSTOM_UPPER
+RELEASE_MODE, RELEASE_CODE = waist.WALK
+ALLOWED_ENTRY_MODES = waist.TELEOP_ENTRY_MODES
 DEFAULT_SOURCE_TIMEOUT_MS = 500
 
 
@@ -76,18 +68,14 @@ class UpperBodyTeleopBackend:
         self._motion.input_source(action, missing_ok, source=TELEOP_SOURCE, timeout_ms=timeout_ms)
 
     def _switch_mode(self, mode_desc: str, mode_code: int, timeout_s: float = 8.0, *, check_cancel=None):
-        from aimdk_msgs.msg import McActionStatus
+        """The waist's transition: one request, then telemetry and GetMcAction must both confirm it.
 
-        self._motion.request_mode(TELEOP_SOURCE, mode_desc, mode_code)
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            if check_cancel is not None:
-                check_cancel()
-            cur = self._motion.read_mode()
-            if cur.action_desc == mode_desc and cur.status.value == McActionStatus.RUNNING:
-                return
-            time.sleep(0.1)
-        raise RuntimeError(f"等待 {mode_desc} 就绪超时")
+        Entry leaves from any teleop entry mode; every other target leaves BIPED_CUSTOM_UPPER.
+        Teleop never consults the loco worker's cancel event, which a finished stop leaves set.
+        """
+        origins = tuple(ALLOWED_ENTRY_MODES) if mode_desc == CUSTOM_UPPER_MODE else (CUSTOM_UPPER_MODE,)
+        self._motion.switch_mode(mode_desc, mode_code, origins, keep=check_cancel, timeout=timeout_s,
+                                 source=TELEOP_SOURCE, cancel=Event())
 
     def acquire(self, *, timeout_ms: int = DEFAULT_SOURCE_TIMEOUT_MS, deadline: float = math.inf, cancelled=None) -> dict:
         with self._lock:

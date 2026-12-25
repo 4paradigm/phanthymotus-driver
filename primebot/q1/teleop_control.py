@@ -55,16 +55,17 @@ from common.teleop_contract import (
     binding_from_topic,
     canonical_instance,
     host_clock_id,
+    operator_controls,
+    positive_finite,
+    unique_json_pairs,
     validate_input,
 )
-from teleop_input import (
-    admit_frame, check_loopback_profile, consume_operator_hold,
-    operator_controls, positive_finite, track_operator_hold, unique_json_pairs,
-)
+from teleop_input import admit_frame, check_loopback_profile, consume_operator_hold, track_operator_hold
 from common.vendor_runtime import action_schema
 from joints import JOINT_NAMES
 from common.control import ControlSink, Verdict
 from teleop_robot import ALLOWED_ENTRY_MODES
+from waist import DAMPING, JOINT_FRESH_S, STIFFNESS
 
 from teleop_kinematics import (
     DEFAULT_URDF_PATH,
@@ -76,7 +77,9 @@ from teleop_kinematics import (
     RelativeMapping,
 )
 
-MAX_JOINT_FEEDBACK_AGE_S = 0.2
+# Measured /aima/hal/joint/state: 18 Hz, largest gap 102 ms (waist.py). A lapse is not
+# a dropped frame here: it ends live control, so use the waist's measured 0.3 s.
+MAX_JOINT_FEEDBACK_AGE_S = JOINT_FRESH_S
 MAX_MOTION_STATE_AGE_S = 0.3
 MAX_TRAJECTORY_STEP_S = 0.05
 MAX_CONFIGURED_JOINT_SPEED_RAD_S = 10.0
@@ -84,8 +87,8 @@ ALIGN_POS_TOL_M = 0.04
 ALIGN_ROT_TOL_RAD = 0.25
 DEFAULT_FASTDDS_PROFILE = "/opt/phanthy-motus/dds-local.xml"
 
-DEFAULT_STIFFNESS = [20.0] * len(UPPER_BODY_JOINTS)
-DEFAULT_DAMPING = [3.0] * len(UPPER_BODY_JOINTS)
+DEFAULT_STIFFNESS = [STIFFNESS] * len(UPPER_BODY_JOINTS)
+DEFAULT_DAMPING = [DAMPING] * len(UPPER_BODY_JOINTS)
 
 
 def _validate_upper_body_bounds(q_22: Sequence[float], limits) -> str | None:
@@ -238,6 +241,12 @@ class Q1TeleopControlCard:
             raise ValueError("invalid_gain_vector")
 
         self._kinematics = Q1ArmKinematics(urdf_path)
+        # urdf_path=None selects the built-in model on purpose (tests, offline review).
+        # A configured path that is missing must never drive the arms with substitute numbers.
+        self._live_model_problem = (
+            f"kinematics_model_missing:{self._kinematics.requested_path}"
+            if urdf_path is not None and not self._kinematics.from_urdf else None
+        )
         self._mapping = RelativeMapping(self._position_scale)
         self._server_epoch = secrets.token_hex(16)
 
@@ -499,6 +508,7 @@ class Q1TeleopControlCard:
                 "live_authority": self._live_authority,
                 "engaged": self._engaged,
                 "calibrated": self._mapping.anchor is not None,
+                "kinematics_model": self._kinematics.source,
                 "mapping_epoch": self._mapping.epoch,
                 "bound_instance_id": self._bound_instance_id,
                 "bound_device_id": self._bound_device_id,
@@ -722,6 +732,8 @@ class Q1TeleopControlCard:
         self._sink_position = values
 
     def _check_live_admission(self, q_22: list[float] | None = None, *, probe=True) -> str | None:
+        if self._live_model_problem is not None:
+            return self._live_model_problem
         if q_22 is None:
             q_22, joint_err, _ = self._read_joints()
             if joint_err is not None or q_22 is None:
@@ -1043,9 +1055,10 @@ class Q1TeleopControlCard:
             self._enter_hold("ik_target_unreachable", q_22=q_22, now_ns=now_ns)
             return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
-        # PR #882 / P0-1: re-check joint feedback, live health, input deadline, AND
-        # generation/input_pause AFTER IK solve so a release/tracking-loss frame or
-        # fault arriving during IK or admission check can never emit motion.
+        # PR #882 / P0-1: re-check joint feedback, live health AND generation/input_pause
+        # AFTER IK solve so a release/tracking-loss frame or fault arriving during IK or
+        # admission check can never emit motion. Input age is judged once, by ControlSink's
+        # ttl_ms on the frame's receipt time; an "expired:" verdict enters input_stale hold.
         observation_read_ns = self._clock()
         current_q, current_err, current_age = self._read_joints()
         post_problem = current_err or self._check_live_admission(current_q, probe=False)
@@ -1056,14 +1069,6 @@ class Q1TeleopControlCard:
             if self._closed.is_set() or generation != self._generation or self._input_pause is not None:
                 return None
             now_ns = self._clock()
-            if not 0 <= now_ns - int(frame["received_monotonic_ns"]) < MAX_INPUT_AGE_NS:
-                self._ready_after_release = True
-                stale_ik = True
-            else:
-                stale_ik = False
-        if stale_ik:
-            self._enter_hold("ik_stale", q_22=current_q, now_ns=now_ns)
-            return self._maybe_publish_feedback(frame, measured_fk, now_ns, stale=False)
 
         self._joint_stamp_ns = observation_read_ns - round(current_age * 1e9)
         target_arms = np.array(ik_left.q_arm + ik_right.q_arm, dtype=np.float64)

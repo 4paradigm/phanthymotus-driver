@@ -1,11 +1,10 @@
-"""Shared local DDS, input and operator controls for PICO consumers."""
+"""Q1 teleop input admission: loopback DDS check, frame ordering and X+A / Y+B holds."""
 from __future__ import annotations
 
-import math
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from common.teleop_contract import canonical_instance
+from common.teleop_contract import HOLD_CONFIRM_NS, canonical_instance
 
 
 def check_loopback_profile(path: str | Path, domain: int = 42) -> None:
@@ -34,61 +33,6 @@ def check_loopback_profile(path: str | Path, domain: int = 42) -> None:
     raise ValueError("teleop_requires_loopback_profile")
 
 
-def unique_json_pairs(pairs):
-    out = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError("duplicate_field")
-        out[key] = value
-    return out
-
-
-def positive_finite(value, name: str, *, lower: float = 0.0, upper: float = 1e6,
-                     inclusive_lower: bool = False) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"invalid_{name}")
-    try:
-        num = float(value)
-    except OverflowError as exc:
-        raise ValueError(f"invalid_{name}") from exc
-    if not math.isfinite(num):
-        raise ValueError(f"invalid_{name}")
-    if inclusive_lower:
-        if num < lower or num > upper:
-            raise ValueError(f"invalid_{name}")
-    else:
-        if num <= lower or num > upper:
-            raise ValueError(f"invalid_{name}")
-    return num
-
-
-def _button_pressed(frame: dict, side: str, button: str) -> bool:
-    controls = frame.get(side, {}).get("controls")
-    if not isinstance(controls, dict):
-        return False
-    buttons = controls.get("buttons")
-    if not isinstance(buttons, dict):
-        return False
-    state = buttons.get(button)
-    if not isinstance(state, dict):
-        return False
-    return state.get("available") is True and state.get("pressed") is True
-
-
-def operator_controls(frame: dict) -> tuple[bool, str | None]:
-    left = frame["left"]["grip"] >= 0.5
-    right = frame["right"]["grip"] >= 0.5
-    confirm = _button_pressed(frame, "left", "x") and _button_pressed(frame, "right", "a")
-    reset = _button_pressed(frame, "left", "y") and _button_pressed(frame, "right", "b")
-    released = not (left or right)
-    combo = None
-    if confirm or reset:
-        combo = "confirm" if confirm else "reset"
-        if not released or (confirm and reset):
-            combo = "conflict"
-    return left and right, combo
-
-
 def admit_frame(frame, identity, bound_instance, bound_device, previous_identity, sequence, previous):
     """Check binding and ordering against the current session under the caller's lock."""
     if bound_instance and canonical_instance(frame["instance_id"]) != bound_instance:
@@ -104,9 +48,6 @@ def admit_frame(frame, identity, bound_instance, bound_device, previous_identity
     if frame["sequence"] <= sequence:
         return False
     return previous is None or frame["received_monotonic_ns"] >= previous["received_monotonic_ns"]
-
-
-HOLD_CONFIRM_NS = 1_000_000_000
 
 
 def track_operator_hold(since, combo, stamp_ns, *, interrupted):

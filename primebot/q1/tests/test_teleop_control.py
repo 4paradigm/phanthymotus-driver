@@ -26,8 +26,50 @@ from common.teleop_contract import (
 from joints import JOINT_NAMES
 from unittest.mock import Mock
 from teleop_vendor_link import TeleopLinkSession, TeleopVendorLink
-from teleop_control import Q1TeleopControlCard
+from teleop_control import MAX_JOINT_FEEDBACK_AGE_S, Q1TeleopControlCard
 from teleop_kinematics import DUAL_ARM_INDICES, Q1ArmKinematics, RelativeMapping
+
+
+class TeleopModeSharingTest(unittest.TestCase):
+    def test_teleop_entry_modes_come_from_the_walking_table(self):
+        import waist
+        from teleop_robot import ALLOWED_ENTRY_MODES, CUSTOM_UPPER_CODE, CUSTOM_UPPER_MODE, RELEASE_CODE, RELEASE_MODE
+
+        self.assertEqual(ALLOWED_ENTRY_MODES, frozenset({
+            "BIPED_WALK_RUN", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_UPPER",
+            "BIPED_STAND_DEFAULT", "BIPED_WALK_RUN_DEFAULT"}))
+        self.assertLessEqual(ALLOWED_ENTRY_MODES, waist.STANDING_MODES | {waist.WALK[0]})
+        self.assertEqual((CUSTOM_UPPER_MODE, CUSTOM_UPPER_CODE), waist.CUSTOM_UPPER)
+        self.assertEqual((RELEASE_MODE, RELEASE_CODE), waist.WALK)
+
+    def test_teleop_joint_order_matches_the_waist_frames(self):
+        import waist
+        from teleop_kinematics import UPPER_BODY_JOINTS
+
+        self.assertEqual(UPPER_BODY_JOINTS, waist.UPPER_JOINTS)
+
+    def test_backend_switches_through_the_waist_transition_with_its_own_source_and_cancel(self):
+        from teleop_robot import TELEOP_SOURCE, UpperBodyTeleopBackend
+
+        backend = UpperBodyTeleopBackend.__new__(UpperBodyTeleopBackend)
+        backend._motion = Mock()
+        check = Mock()
+        backend._switch_mode("BIPED_CUSTOM_UPPER", 1014, check_cancel=check)
+        args, kwargs = backend._motion.switch_mode.call_args
+        self.assertEqual(args[:2], ("BIPED_CUSTOM_UPPER", 1014))
+        self.assertEqual(set(args[2]), {"BIPED_WALK_RUN", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_UPPER",
+                                        "BIPED_STAND_DEFAULT", "BIPED_WALK_RUN_DEFAULT"})
+        self.assertEqual(kwargs["source"], TELEOP_SOURCE)
+        self.assertIs(kwargs["keep"], check)
+        self.assertEqual(kwargs["timeout"], 8.0)
+        # A stop on the loco or waist card leaves the worker's own event set; teleop must not see it.
+        self.assertFalse(kwargs["cancel"].is_set())
+
+        backend._switch_mode("BIPED_STAND_DEFAULT", 1234, timeout_s=5.0)
+        args, kwargs = backend._motion.switch_mode.call_args
+        self.assertEqual(args, ("BIPED_STAND_DEFAULT", 1234, ("BIPED_CUSTOM_UPPER",)))
+        self.assertIsNone(kwargs["keep"])
+        self.assertEqual(kwargs["timeout"], 5.0)
 
 
 class TeleopLinkSessionTest(unittest.TestCase):
@@ -246,7 +288,7 @@ class TestQ1TeleopKinematics(unittest.TestCase):
 
 
 class TestQ1TeleopControl(unittest.TestCase):
-    def _make_card(self, **cfg):
+    def _make_card(self, urdf_path=None, **cfg):
         clock = _FakeClock()
         link = _FakeTeleopLink()
         q_22 = [0.0] * len(JOINT_NAMES)
@@ -266,13 +308,35 @@ class TestQ1TeleopControl(unittest.TestCase):
             link_client=link,
             joint_reader=lambda: (list(q_22), None),
             motion_reader=lambda: dict(motion_state),
-            urdf_path=None,
+            urdf_path=urdf_path,
             clock=clock,
             clock_id="test-clock",
             feedback_sink=feedbacks.append,
             auto_loop=False,
         )
         return card, clock, link, motion_state, feedbacks
+
+    def test_live_refuses_the_builtin_model_when_the_configured_urdf_is_missing(self):
+        card, clock, link, _, _ = self._make_card(urdf_path="/nonexistent/q1_v3.urdf", mode="live")
+        self.assertEqual(card.info()["kinematics_model"], "builtin_q1_v3")
+        card.dispatch("start", {"input_topic": COMMAND_TOPIC})
+        for seq in range(1, 7):
+            card.receive(_make_frame(seq, clock(), x=True, a=True))
+            card.step()
+            clock.advance_ms(210)
+        card.receive(_make_frame(7, clock()))
+        card.step()
+        clock.advance_ms(20)
+        card.receive(_make_frame(8, clock(), left_grip=1, right_grip=1))
+        card.step()
+        self.assertEqual(link.acquires, 0)
+        self.assertEqual(link.commands, [])
+        self.assertFalse(card.info()["engaged"])
+        self.assertEqual(card._check_live_admission(), "kinematics_model_missing:/nonexistent/q1_v3.urdf")
+
+    def test_explicit_builtin_model_keeps_live_available_for_offline_tests(self):
+        card, _, _, _, _ = self._make_card(mode="live")
+        self.assertIsNone(card._live_model_problem)
 
     def test_missing_joint_sample_has_numeric_age_for_headset(self):
         card, clock, _, _, _ = self._make_card()
@@ -470,9 +534,14 @@ class TestQ1TeleopControl(unittest.TestCase):
     def test_control_sink_refuses_observation_expired_before_pipe_submission(self):
         card, clock, link = self._engaged_session()
         original_send = link.send_command
+        # The joint sample is already 200 ms old, so a 101 ms IPC delay puts the
+        # observation 1 ms past the sink's limit while the PICO command stays fresh.
+        joints = card._read_joints()[0]
+        card._joint_reader = lambda: (list(joints), None, 0.2)
+        delay_ms = int(MAX_JOINT_FEEDBACK_AGE_S * 1000) - 200 + 1
 
         def delayed_send(payload, guard):
-            clock.advance_ms(201)
+            clock.advance_ms(delay_ms)
             return original_send(payload, guard)
 
         link.send_command = delayed_send
