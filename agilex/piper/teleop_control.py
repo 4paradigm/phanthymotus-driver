@@ -121,7 +121,10 @@ def _req_int(value, name, *, minimum=0):
 def _validate(frame, clock, now):
     if hasattr(contract, 'validate_gamepad_input'):
         return contract.validate_gamepad_input(frame, clock_id=clock, now_ns=now, max_age_ns=MAX_AGE)
-    # Remove the fallback when the minimum supported common version includes #937.
+    # Temporary fallback mirroring PR #937 sony/dualsense wire fields
+    # (schema, kind, instance_id, device_id, clock_id, sequence, connection_epoch,
+    # space_epoch, received_monotonic_ns, last_event_monotonic_ns, flags, controls);
+    # delete once #937 lands on main and validate_gamepad_input is available.
     if not isinstance(frame, dict):
         raise ValueError('invalid_message')
     try:
@@ -503,9 +506,27 @@ class TeleopControl:
             if self._hw_state not in ('disarmed', 'stop_unconfirmed'):
                 self._hw_cancel.set()
 
-    def signal_hw_cancel(self):
-        """Lock-free wake for a stop hook holding runtime.lifecycle while gate is locked."""
-        self._hw_cancel.set()
+    def require_motion_permission(self):
+        if self.runtime is not None:
+            self.runtime.require_motion_permission()
+
+    def cancel_runtime_if_active(self):
+        """Cancel an active runtime operation or startup window on this session."""
+        active = False
+        if self.runtime is not None:
+            with self.runtime.lifecycle:
+                active = self.runtime.gate.locked() and self.runtime.active_card == NAME
+                if active:
+                    self.runtime.cancel.set()
+                    if self.runtime.driver is not None:
+                        self.runtime.driver.cancel_motion()
+                    self._hw_cancel.set()
+        if not active:
+            with self.lock:
+                if self._hw_state in ('arming', 'exiting_teaching'):
+                    self._hw_cancel.set()
+                    return True
+        return active
 
     def is_cancel_requested(self):
         return self._hw_cancel.is_set()
@@ -1285,10 +1306,13 @@ class TeleopControl:
         }
         if action not in allowed:
             raise ValueError('Unsupported teleop_control action')
-        # Agent Core injects canvas-wired `input_topic` on every action call, not only `start`.
-        extra = set(args) - allowed[action] - {'_tool_name', 'action', 'instance_id', 'input_topic'}
+        # Agent Core submits canvas-wired `input_topic` and schema defaults/retained
+        # fields across actions; reject undeclared keys and strip non-action ones.
+        declared = {'input_topic', 'workspace_clear', 'take_control', 'enable_gripper', 'invert_x', 'invert_y'}
+        extra = set(args) - declared - {'_tool_name', 'action', 'instance_id'}
         if extra:
             raise ValueError(f'Unsupported parameter(s) for teleop_control {action}: {sorted(extra)}')
+        args = {k: v for k, v in args.items() if k in allowed[action] or k in {'_tool_name', 'action', 'instance_id'}}
         if action == 'trace':
             with self.lock:
                 return {'hardware_state': self._hw_state, 'hardware_reason': self._hw_reason,

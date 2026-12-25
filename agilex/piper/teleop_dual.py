@@ -29,7 +29,7 @@ class _DualPeerLink:
         self._peer().request_cancel()
 
     def require_motion_permission(self):
-        self._peer().runtime.require_motion_permission()
+        self._peer().require_motion_permission()
 
     def deliver_frame(self, frame, now):
         self._peer().ingest_validated_frame(frame, now)
@@ -82,20 +82,7 @@ class DualTeleopControl:
             runtime.register_teleop_cancel_hook(self._cancel_right_runtime)
 
     def _cancel_right_runtime(self):
-        right_rt = self.right.runtime
-        with right_rt.lifecycle:
-            active = right_rt.gate.locked() and right_rt.active_card == 'teleop_control'
-            if active:
-                right_rt.cancel.set()
-                if right_rt.driver is not None:
-                    right_rt.driver.cancel_motion()
-                self.right.signal_hw_cancel()
-        if not active:
-            with self.lock:
-                if self.right.hardware_state() in ('arming', 'exiting_teaching'):
-                    self.right.request_cancel()
-                    return True
-        return active
+        return self.right.cancel_runtime_if_active()
 
     def get_tool(self):
         tool = self.left.get_tool()
@@ -163,15 +150,19 @@ class DualTeleopControl:
             self.lifecycle.release()
 
     def dispatch(self, action, args):
-        if action in ('info', 'trace', 'stop', 'disarm'):
-            extra = set(args) - {'_tool_name', 'action', 'instance_id', 'input_topic'}
-            if extra:
-                raise ValueError(f'Unexpected dual teleop parameters: {sorted(extra)}')
+        declared = {
+            '_tool_name', 'action', 'instance_id', 'input_topic',
+            'workspace_clear', 'take_control', 'enable_gripper', 'invert_x', 'invert_y', 'side',
+        }
+        extra = set(args) - declared
+        if extra:
+            raise ValueError(f'Unexpected dual teleop parameters: {sorted(extra)}')
+        forwarded = {k: v for k, v in args.items() if k != 'side'}
         if action == 'info':
             return self._info()
         if action == 'trace':
             with self.lock:
-                return {'arms': {side: arm.dispatch(action, args) for side, arm in self.arms.items()}}
+                return {'arms': {side: arm.dispatch(action, forwarded) for side, arm in self.arms.items()}}
         if action in ('stop', 'disarm'):
             self._stop_sessions(unbind=action == 'stop')
             return self._info()
@@ -180,7 +171,7 @@ class DualTeleopControl:
                 if self._stopping:
                     raise RuntimeError('Retry stop before restarting dual teleop.')
             if action == 'start':
-                self.left.dispatch(action, args)
+                self.left.dispatch(action, forwarded)
                 with self.lock:
                     self.right.attach_shared_input(self.left)
                     if self.left.hardware_state() == self.right.hardware_state() == 'disarmed':
@@ -200,5 +191,5 @@ class DualTeleopControl:
                     raise RuntimeError('Check both arm states before takeover.')
                 for session in self.arms.values():
                     session.require_released_input()
-            result = arm.dispatch(action, {k: v for k, v in args.items() if k != 'side'})
+            result = arm.dispatch(action, forwarded)
             return {**result, 'side': side}

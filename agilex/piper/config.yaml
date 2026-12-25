@@ -19,6 +19,9 @@ teleop_control:
   # Opt-in hardware gripper buttons (Circle=open, Square=close, Cross=toggle; requires enabled gripper).
   # Also toggleable per session via arm(enable_gripper=true) on the card.
   # hardware_gripper_enabled: false
+  # URDF joint7/joint8 finger-joint origin from gripper_base (not a site-calibrated fingertip TCP).
+  # Measure and set for the installed fingers/tool; use 0.0 for the Joint 6 flange.
+  # tip_offset_z_m: 0.1358
   # Body constraint: joint_margin_deg defaults to 2 degrees inside SDK/deployment limits.
   # Installation-specific tip guards, metres in base frame. Verify for each station.
   # workspace:

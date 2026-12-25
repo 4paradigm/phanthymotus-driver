@@ -14,7 +14,9 @@ running virtual simulation, or sending motion commands (and accepts optional
 once, then hold L1 or R1 to verify live `input_state` and requested
 `twist` (once armed, drives Cartesian end-effector motion via pure-NumPy damped
 least-squares CLIK over `resource/upstream/piper_description.urdf`,
-`tip_offset_z_m: 0.1358` gripper tip default; set `0.0` for the Joint 6 flange):
+`tip_offset_z_m: 0.1358` default at the URDF `joint7`/`joint8` finger-joint
+origin from `gripper_base` — not a site-calibrated fingertip TCP; measure and
+set `tip_offset_z_m` for the installed fingers/tool, or `0.0` for the Joint 6 flange):
 - `LY` / `-LX`: base-frame X / Y translation; `R2` / `L2`: +Z / -Z translation
 - `D-Pad X` / `RY` / `RX`: Roll / Pitch / Yaw angular velocity (D-Pad Y reserved)
 - `Circle` / `Square` / `Cross`: open / close / toggle gripper; `Triangle`: toggle boost

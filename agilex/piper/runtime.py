@@ -213,7 +213,7 @@ class PiperRuntime:
                 self.closed = True
             else:
                 self.stopped_cards.add(name)
-            if name is None or name in {"arm_control", "piper_arm", "piper_joint", "piper_permission"}:
+            if name is None or name in {"arm_control", "teleop_control", "piper_arm", "piper_joint", "piper_permission"}:
                 self.revoke_manual_permission()
             if name not in {"piper_photo", "piper_status"}:
                 self.previews.invalidate()

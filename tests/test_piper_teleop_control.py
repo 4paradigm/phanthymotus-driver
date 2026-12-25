@@ -2321,6 +2321,11 @@ def test_runtime_halt_block_motion_and_read_state_cancel_active_teleop(monkeypat
             env.sdk.mode = 'STANDBY(0x0)'
             env.runtime.read_state(monitor=True)
             assert not env.driver.cancelled.is_set()
+        env.runtime.manual_motion_permission = True
+        env.runtime.motion_enabled = True
+        env.runtime.request_stop(pad.NAME)
+        assert env.runtime.motion_enabled is False
+        assert env.runtime.manual_motion_permission is False
     finally:
         env.cleanup()
 
@@ -2495,3 +2500,49 @@ def test_fallback_validator_and_consume_allow_optional_extra_controls(monkeypatc
     }
     with pytest.raises(ValueError, match='invalid_gamepad_buttons'):
         pad._validate(missing_button, 'clk', now)
+
+
+def test_canvas_hidden_default_fields_accepted_on_single_and_dual_actions(monkeypatch):
+    # Single-arm mode: Agent Core forwards schema defaults/retained fields on every action.
+    env = _make_hw_env(monkeypatch)
+    try:
+        hidden = {'enable_gripper': False, 'invert_x': False, 'invert_y': False,
+                  'workspace_clear': False, 'take_control': False, 'input_topic': '/teleop/gamepad'}
+        env.feed(False)
+        assert env.bundle.dispatch(pad.NAME, {'action': 'start', **hidden})['state'] == 'ready'
+        assert env.bundle.dispatch(pad.NAME, {'action': 'info', **hidden})['state'] == 'ready'
+        assert 'samples' in env.bundle.dispatch(pad.NAME, {'action': 'trace', **hidden})
+        env.sdk.mode, env.sdk.teach = 'TEACHING_MODE(0x2)', 'STOP_RECORDING(0x2)'
+        res = env.bundle.dispatch(pad.NAME, {
+            'action': 'exit_teaching_and_hold', **hidden, 'workspace_clear': True, 'take_control': True,
+        })
+        assert res['executed'] is True
+        assert env.bundle.dispatch(pad.NAME, {'action': 'disarm', **hidden})['hardware_state'] == 'disarmed'
+        assert env.bundle.dispatch(pad.NAME, {'action': 'stop', **hidden})['state'] == 'idle'
+        with pytest.raises(ValueError, match='Unsupported parameter'):
+            env.bundle.dispatch(pad.NAME, {'action': 'info', **hidden, 'typo': 1})
+    finally:
+        env.cleanup()
+
+    # Dual-arm mode: retained `side` and hidden defaults must also be accepted without error.
+    env = _make_hw_env(monkeypatch, DUAL)
+    try:
+        hidden = {'enable_gripper': False, 'invert_x': False, 'invert_y': False,
+                  'workspace_clear': False, 'take_control': False,
+                  'side': 'right', 'input_topic': '/teleop/gamepad'}
+        env.feed(False)
+        assert env.bundle.dispatch(pad.NAME, {'action': 'start', **hidden})['mode'] == 'dual'
+        assert env.bundle.dispatch(pad.NAME, {'action': 'info', **hidden})['mode'] == 'dual'
+        assert 'arms' in env.bundle.dispatch(pad.NAME, {'action': 'trace', **hidden})
+        right = env.card.right.runtime.connected().arm
+        right.mode, right.teach = 'TEACHING_MODE(0x2)', 'STOP_RECORDING(0x2)'
+        res = env.bundle.dispatch(pad.NAME, {
+            'action': 'exit_teaching_and_hold', **hidden, 'workspace_clear': True, 'take_control': True,
+        })
+        assert res['side'] == 'right' and res['executed'] is True
+        assert env.bundle.dispatch(pad.NAME, {'action': 'disarm', **hidden})['mode'] == 'dual'
+        assert env.bundle.dispatch(pad.NAME, {'action': 'stop', **hidden})['state'] == 'idle'
+        with pytest.raises(ValueError, match='Unexpected dual teleop parameters'):
+            env.bundle.dispatch(pad.NAME, {'action': 'info', **hidden, 'typo': 1})
+    finally:
+        env.cleanup()

@@ -14,7 +14,7 @@ MAX_STEP_RAD = 0.05          # Direction-preserving per-step joint clamp (~2.86 
 POS_PRIORITY_WEIGHT = np.array([1.0, 1.0, 1.0, 0.15, 0.15, 0.15], dtype=float)
 MAX_CONSTRAINED_POS_ERR_M = 0.0015  # 1.5 mm modeled per-tick translation residual cap under active-set joint locking
 SHOULDER_Z_M = 0.123         # joint1 Z origin from piper_description.urdf
-TIP_OFFSET_Z_M = 0.1358      # link6 -> gripper tip from piper_description.urdf
+TIP_OFFSET_Z_M = 0.1358      # URDF link6/gripper_base -> joint7/joint8 origin (not calibrated TCP; verify per tool)
 WORKSPACE_GUARDS = frozenset(('floor_guard', 'base_guard', 'reach_guard'))
 URDF_PATH = Path(__file__).with_name('resource') / 'upstream' / 'piper_description.urdf'
 

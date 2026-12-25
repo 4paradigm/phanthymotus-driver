@@ -1,14 +1,9 @@
 # Exit teaching and hold
 
-On the PiPER gamepad card, start input monitoring first, then explicitly select
-`teleop_control.exit_teaching_and_hold` with `workspace_clear=true` and
-`take_control=true`. This synchronous operation shares the arm mutex and
-requires the existing deployment motion permission. It cannot grant permission.
-Keep the workspace clear: switching modes can restore stiffness. Release the
-gamepad before the request and keep it sending fresh released frames. In
-single-card dual mode both sessions must be disarmed; specify `side: left`
-or `side: right`. Only that arm is switched. No `arm_control` card is needed.
-Start, deadman and Arm never request this switch.
+`arm_control` now exposes `exit_teaching_and_hold` with the English label
+**Exit teaching and hold**. It takes no parameters and participates in the same
+asynchronous task, completion, Stop and feedback lifecycle as Move. Move itself
+continues to reject teaching mode.
 
 The action requires fresh, finite, in-limit joint feedback, no fault, all six
 arm motors already enabled, and teaching recording/playback stopped. It queries
@@ -26,12 +21,30 @@ Completion requires fresh feedback newer than the command, CAN mode, all arm
 motors enabled, the controller's reached flag, and each joint within 0.5 degrees
 of the captured pose continuously for 0.5 seconds. The switch/hold deadline is
 5 seconds. Mode ownership loss, fault, stale feedback, changed enables or drift
-above 1 degree fails the task. Disarm and Stop request cancellation. A failed switch attempt latches
-`stop_unconfirmed`; inspect the physical arm before clearing via Stop. It cannot undo an already transmitted mode change or
+above 1 degree fails the task. Stop prevents further old targets and allows
+one best-effort hold at the latest measured pose only if CAN control remains
+healthy and enabled. It cannot undo an already transmitted mode change or
 guarantee a hold after feedback/control is lost. No failure falls back to reset.
 
 The completion result includes the firmware, measured/target angles and maximum
-observed drift. Wait for the action result and verify CAN feedback. Teleoperation remains
+observed drift. `info` and the background parameter stream expose actual task
+phase/results; accepting a task is not completion.
+
+## Teleop card (`teleop_control.exit_teaching_and_hold`)
+
+`arm_control.exit_teaching_and_hold` remains available on `arm_control`. On the
+PiPER gamepad card, start input monitoring first, then explicitly select
+`teleop_control.exit_teaching_and_hold` with `workspace_clear=true` and
+`take_control=true`. This synchronous operation shares the arm mutex, requires
+the existing deployment motion permission (it cannot grant permission), and
+requires fresh released gamepad input. In single-card dual mode both sessions
+must be disarmed; specify `side: left` or `side: right` so only that arm is
+switched. Start, deadman and Arm never request this switch.
+
+It reuses the same firmware, stationary-sampling, hold, and 5-second deadline
+checks above. Disarm and Stop request cancellation. A failed switch attempt
+latches `stop_unconfirmed`; inspect the physical arm before clearing via Stop.
+Wait for the action result and verify CAN feedback. Teleoperation remains
 disarmed and requires a separate explicit Arm request.
 
 ## Evidence and limits
