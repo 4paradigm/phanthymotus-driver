@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -33,7 +34,7 @@ class PretendBoard:
         self.reply = reply
         self.commands, self.inputs = [], []
 
-    def __call__(self, command, key, identity, stdin=b''):
+    def __call__(self, command, key, identity, stdin=b"", timeout=None):
         self.commands.append(command)
         self.inputs.append(stdin)
         if isinstance(self.reply, Exception):
@@ -66,7 +67,7 @@ class BoardCase(unittest.TestCase):
             item.start()
             self.addCleanup(item.stop)
 
-    def login(self, command, key, identity, stdin=b''):
+    def login(self, command, key, identity, stdin=b"", timeout=None):
         """The board as the driver's logins find it, noting the key and the identity record each login was given."""
         self.logins.append((key, identity))
         return self.board(command, key, identity, stdin)
@@ -251,6 +252,28 @@ class HowTheDriverAsksTheBoard(BoardCase):
         self.assertLess(board.STEP_TIMEOUT_S, 60)
         self.assertLess(25, board.STEP_TIMEOUT_S)
 
+    def test_the_whole_step_has_one_budget(self):
+        run = self.through_ssh(0, self.said())
+        board.run('delete', 'zz_demo')
+        spent = run.call_args.kwargs['timeout']
+        self.assertTrue(0 < spent <= board.STEP_TIMEOUT_S)
+        self.assertGreater(spent, board.STEP_TIMEOUT_S - 5)
+
+    def test_the_first_connection_asks_for_the_board_s_identity_within_the_same_budget(self):
+        os.remove(self.known)
+        run = self.through_ssh(0, self.said())
+        board.run('delete', 'zz_demo')
+        asked, logged_in = [call.kwargs['timeout'] for call in run.call_args_list]
+        self.assertEqual('ssh-keyscan', run.call_args_list[0].args[0][0])
+        self.assertTrue(0 < logged_in <= asked <= board.STEP_TIMEOUT_S)
+
+    def test_what_is_left_of_the_budget_is_all_a_login_may_take(self):
+        run = self.through_ssh(0, self.said())
+        with patch.object(board, '_ssh', REAL_LOGIN):
+            board._ssh('true', self.key, self.known, b'', timeout=board.remaining(time.monotonic() + 0.5))
+        # Never less than a second, so that a login is still tried.
+        self.assertEqual(1.0, run.call_args.kwargs['timeout'])
+
     def test_the_board_logged_in_on_is_the_one_the_setting_names(self):
         try:
             for address in ('192.168.1.77', 'motion-board'):
@@ -283,7 +306,7 @@ class TheCommandAsTheBoardWouldRunIt(unittest.TestCase):
             handle.write('the board as the host knows it\n')
         seen = {}
 
-        def shell(command, key, identity, stdin=b''):
+        def shell(command, key, identity, stdin=b"", timeout=None):
             seen['command'] = command
             # No adb on the machine that runs the tests, as a rule: the step then says it found no screen.
             done = subprocess.run(['sh', '-c', command], input=stdin, capture_output=True, timeout=120,
@@ -314,9 +337,11 @@ class WhenTheBoardDoesNotTakeTheStoredKey(BoardCase):
         """Make each login answer as given, in order: an exception is raised, anything else is the step's answer."""
         self.board.reply = None
         answers = list(answers)
+        self.timeouts = []
 
-        def login(command, key, identity, stdin=b''):
+        def login(command, key, identity, stdin=b"", timeout=None):
             self.logins.append((key, identity))
+            self.timeouts.append(timeout)
             first = answers.pop(0)
             if isinstance(first, Exception):
                 raise first
@@ -330,6 +355,8 @@ class WhenTheBoardDoesNotTakeTheStoredKey(BoardCase):
         # The second login was made with the deployment's key, not with the one from the settings.
         self.assertEqual([self.stored_key, self.key], [key for key, _ in self.logins])
         self.assertEqual('card_settings', board.key_source())
+        # The second login gets what is left of the one budget of the step, not a budget of its own.
+        self.assertTrue(0 < self.timeouts[1] <= self.timeouts[0] <= board.STEP_TIMEOUT_S)
 
     def check(self, prepare, answered, reason):
         self.keep_a_stored_key()

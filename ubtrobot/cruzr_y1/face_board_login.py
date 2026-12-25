@@ -23,6 +23,7 @@ import shlex
 import stat
 import subprocess
 import tempfile
+import time
 
 ACCOUNT = '3rbadm'
 # The board to log in on: its address on the robot's own network.
@@ -41,8 +42,10 @@ KNOWN_HOSTS = os.path.join(MOUNTED, 'known_hosts')
 STORED = os.environ.get('CRUZR_Y1_FACE_BOARD_LOGIN_DIR', '/opt/phanthy-motus/data/cruzr_y1/face-board-login')
 STORED_KEY = os.path.join(STORED, 'ssh_key')
 STORED_KNOWN_HOSTS = os.path.join(STORED, 'known_hosts')
-# A step on the board takes a few seconds at most. This is well below the
-# 60 s an actuator tool call may last.
+# The whole of a step on the board ends within this time, the first
+# connection's asking for the board's identity and a second login included.
+# A step takes a few seconds at most; this is well below the 60 s an
+# actuator tool call may last.
 STEP_TIMEOUT_S = 30
 # A private key as it is written in a file, or as it is left after pasting
 # without its line breaks.
@@ -149,14 +152,19 @@ def store_key(text):
     return True
 
 
-def _identity_record():
+def remaining(deadline):
+    """Seconds left of a step's budget, so that a slow board cannot take a call past its limit."""
+    return max(1.0, deadline - time.monotonic())
+
+
+def _identity_record(deadline=None):
     """The file that says what the board is, for every login to be checked against."""
     for path in (KNOWN_HOSTS, STORED_KNOWN_HOSTS):
         if os.path.isfile(path):
             return path
     try:
         asked = subprocess.run(['ssh-keyscan', '-T', '5', '-t', 'ed25519,ecdsa,rsa', BOARD],
-                               capture_output=True, timeout=30)
+                               capture_output=True, timeout=STEP_TIMEOUT_S if deadline is None else remaining(deadline))
     except (subprocess.TimeoutExpired, OSError):
         raise BoardError('board_unreachable') from None
     said = [line for line in asked.stdout.splitlines() if line.strip() and not line.startswith(b'#')]
@@ -170,17 +178,17 @@ def _usable(path):
     return os.path.isfile(path) and not stat.S_IMODE(os.stat(path).st_mode) & 0o077
 
 
-def deployment_login():
+def deployment_login(deadline=None):
     """The key the deployment mounts, with the board's identity record."""
     if not os.path.isfile(KEY_FILE):
         raise BoardError('driver_key_missing')
     if not _usable(KEY_FILE):
         # ssh will not use a key that others can read.
         raise BoardError('driver_key_not_private')
-    return KEY_FILE, _identity_record()
+    return KEY_FILE, _identity_record(deadline)
 
 
-def resolve():
+def resolve(deadline=None):
     """The key to log in with, the board's identity record, and where the key comes from.
 
     The key entered in the face card's settings comes first; without one, the
@@ -192,12 +200,12 @@ def resolve():
     if os.path.isfile(STORED_KEY):
         if not _usable(STORED_KEY):
             raise BoardError('driver_key_not_private')
-        return STORED_KEY, _identity_record(), 'card_settings'
-    key, identity = deployment_login()
+        return STORED_KEY, _identity_record(deadline), 'card_settings'
+    key, identity = deployment_login(deadline)
     return key, identity, 'deployment'
 
 
-def _ssh(command, key, identity, stdin=b''):
+def _ssh(command, key, identity, stdin=b'', timeout=STEP_TIMEOUT_S):
     """Run one command on the board as the maintenance account, with the driver's key. Returns what it printed."""
     try:
         done = subprocess.run(['ssh', '-T', '-i', key, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
@@ -207,7 +215,7 @@ def _ssh(command, key, identity, stdin=b''):
                                '-o', 'GlobalKnownHostsFile=/dev/null',
                                '-o', 'UpdateHostKeys=no', '-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR',
                                ACCOUNT + '@' + BOARD, command],
-                              input=stdin, capture_output=True, timeout=STEP_TIMEOUT_S)
+                              input=stdin, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise BoardError('board_did_not_answer') from None
     except OSError as exc:
@@ -229,10 +237,10 @@ def _read(path):
         raise BoardError('driver_file_unreadable:' + path) from None
 
 
-def _ask(command, key, identity, data):
+def _ask(command, key, identity, data, deadline):
     """One login on the board that runs the command; what the board answered, checked to be the agent's answer."""
     try:
-        said = json.loads(_ssh(command, key, identity, b'' if data is None else data))
+        said = json.loads(_ssh(command, key, identity, b'' if data is None else data, timeout=remaining(deadline)))
     except ValueError:
         raise BoardError('board_answer_invalid') from None
     if not isinstance(said, dict) or type(said.get('ok')) is not bool:
@@ -253,16 +261,17 @@ def run(step, *arguments, data=None):
     take, and the deployment mounts a key of its own, that one is tried
     next: a key pasted by mistake must not shut the deployment's key out.
     """
-    key, identity, source = resolve()
+    deadline = time.monotonic() + STEP_TIMEOUT_S
+    key, identity, source = resolve(deadline)
     command = ' '.join(['python3 -c', shlex.quote(_read(AGENT).decode('utf-8')), shlex.quote(step),
                         *(shlex.quote(argument) for argument in arguments)])
     try:
-        said = _ask(command, key, identity, data)
+        said = _ask(command, key, identity, data, deadline)
     except BoardError as exc:
         if exc.reason != 'driver_key_not_authorized' or source != 'card_settings' or not os.path.isfile(KEY_FILE):
             raise
-        key, identity = deployment_login()
-        said = _ask(command, key, identity, data)
+        key, identity = deployment_login(deadline)
+        said = _ask(command, key, identity, data, deadline)
     if said['ok']:
         return said
     if not isinstance(said.get('error'), str) or not said['error']:

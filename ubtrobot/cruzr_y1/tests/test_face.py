@@ -23,6 +23,7 @@ UPLOAD_DIR = tempfile.mkdtemp()
 # four sources can be read. The system source tells of e-stops only: it has
 # no fault to tell.
 CLEAR = {'estop': None, 'fault': None, 'available': False, 'any_source_available': True,
+         'never_reports': ['left_arm', 'right_arm'],
          'sources': {'system': {'available': True, 'estop': False, 'fault': None},
                      'chassis': {'available': True, 'estop': False, 'fault': False},
                      'joint:joint-torso-lift': {'available': True, 'estop': False, 'fault': False},
@@ -258,9 +259,28 @@ class FaceCardTests(FaceCase):
                                  (result['state'], result['shown'], result['warning']))
                 self.assertEqual([], [method for method, _ in card.worker.calls if method == 'face.express'])
 
-    def test_the_arms_are_known_by_what_the_backend_itself_says_of_them(self):
-        # One definition for both: were the backend to change its wording, the card would follow it.
-        self.assertIs(NEVER_REPORTS, face.NEVER_REPORTS)
+    def test_the_sources_that_may_be_missing_are_the_ones_the_backend_names(self):
+        # The backend keeps the list of the sources this robot can never read, as the arms. The card goes by that
+        # list and by nothing else, so that a source the backend comes to name is allowed here without a change.
+        def reply(listed, **sources):
+            safety = json.loads(json.dumps(CLEAR))
+            safety['never_reports'] = listed
+            safety['sources'].update(sources)
+            return safety
+        # Without the list, nothing missing is allowed: that is not a state the card knows.
+        for safety in (reply(None), reply('left_arm')):
+            with self.subTest(listed=safety['never_reports']):
+                result = FacePlugin({'registry_file': self.registry}, worker(safety)).dispatch('show', {'expression': 'task_normal'})
+                self.assertEqual(('error', 'face_safety_status_unknown'), (result['state'], result['error']))
+        # A source the backend names may be missing, whatever its reason says.
+        named = {'available': False, 'estop': None, 'fault': None, 'reason': 'a reason of its own'}
+        card = FacePlugin({'registry_file': self.registry}, worker(reply(['left_arm', 'right_arm', 'head'], head=named)))
+        self.assertEqual('completed', card.dispatch('show', {'expression': 'task_normal'})['state'])
+        # One it does not name may not be, whatever its reason says.
+        unnamed = {'available': False, 'estop': None, 'fault': None, 'reason': NEVER_REPORTS}
+        card = FacePlugin({'registry_file': self.registry}, worker(reply(['left_arm', 'right_arm'], head=unnamed)))
+        shown = card.dispatch('show', {'expression': 'task_normal'})
+        self.assertEqual(('error', 'face_safety_status_unknown'), (shown['state'], shown['error']))
 
     def test_a_source_that_can_be_read_but_does_not_say_whether_there_is_an_estop_leaves_it_unknown(self):
         unknown = source()

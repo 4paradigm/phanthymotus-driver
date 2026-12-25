@@ -266,7 +266,8 @@ class NativeBackend:
         complete = all(s['available'] for s in sources.values())
         active = any(s['estop'] is True for s in sources.values())
         faults = [s['fault'] for s in sources.values()]
-        return {'estop':True if active else False if complete else None,
+        # Which sources this robot can never read, for a card to know which missing source is no cause to refuse.
+        return {'never_reports':[name for name,s in sources.items() if s.get('reason')==NEVER_REPORTS],'estop':True if active else False if complete else None,
                 'fault':True if True in faults else False if all(v is False for v in faults) else None,
                 'available':complete,'any_source_available':any(s['available'] for s in sources.values()),
                 'coverage_complete':complete,'sources':sources,

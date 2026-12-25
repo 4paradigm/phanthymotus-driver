@@ -13,9 +13,6 @@ import re
 import tempfile
 import threading
 from face_board_login import AgentError, BoardError, key_source, run as run_on_board, store_key
-# What the backend says of a safety source for which this robot has nothing to read, now or ever: the arms. It is
-# the backend's own constant, so that a change of wording there is followed here and does not stop the card.
-from native_backend import NEVER_REPORTS
 from common import file_intake
 from common.vendor_runtime import tool, action_schema
 
@@ -34,8 +31,6 @@ MEANING = {'default': 'standby', 'task_normal': 'task in progress', 'task_paused
 # head screen has to mean that the robot really is in e-stop.
 NOT_SHOWABLE = ('e_stop', 'fault')
 SHOWABLE = tuple(name for name in BUILTIN if name not in NOT_SHOWABLE)
-# Every safety source that cannot be read, other than the arms, leaves it
-# unknown whether the robot is in e-stop or fault.
 NAME = re.compile(r'[a-z0-9_]{1,32}')
 NAME_RULE = '名称只能由小写字母、数字和下划线组成，长度 1 到 32，且不能与已有表情重名'
 MAX_BYTES = 2 * 1024 * 1024
@@ -247,27 +242,28 @@ class FacePlugin:
         # The vendor shows e-stop and fault screens itself; never cover them.
         # Every source that can be read must say that there is no e-stop; its
         # fault counts when it tells of one, as the system source does not.
-        # A source that cannot be read is stood for only by there being
-        # nothing to read for it, as for the arms of this robot. Any other
-        # source that cannot be read, as one that went stale, leaves it
-        # unknown whether the robot is in e-stop or fault: the screen is left
-        # alone.
+        # A source that cannot be read leaves it unknown whether the robot is
+        # in e-stop or fault, and the screen is left alone, unless the backend
+        # names it as one this robot can never read, as it does the arms. The
+        # backend keeps that list, so that a source it comes to name is known
+        # here without a change.
         safety = self.worker.call('estop.latest')
         safety = safety if isinstance(safety, dict) else {}
         sources = safety.get('sources')
-        sources = [source for source in sources.values() if isinstance(source, dict)] if isinstance(sources, dict) else []
-        active = any(source.get('estop') is True or source.get('fault') is True for source in sources)
+        sources = {name: source for name, source in sources.items() if isinstance(source, dict)} if isinstance(sources, dict) else {}
+        active = any(source.get('estop') is True or source.get('fault') is True for source in sources.values())
         if active or safety.get('estop') is True or safety.get('fault') is True:
             raise RuntimeError('face_safety_expression_active')
-        for source in sources:
+        never_reports = safety.get('never_reports')
+        for name, source in sources.items():
             if source.get('available'):
                 # The backend lets a source be readable only with its e-stop a
                 # fact; were it not one, it would not be known.
                 if source.get('estop') is not False:
                     raise RuntimeError('face_safety_status_unknown')
-            elif source.get('reason') != NEVER_REPORTS:
+            elif not isinstance(never_reports, list) or name not in never_reports:
                 raise RuntimeError('face_safety_status_unknown')
-        if not any(source.get('available') for source in sources):
+        if not any(source.get('available') for source in sources.values()):
             raise RuntimeError('face_safety_status_unknown')
 
     def _show(self, expression):
