@@ -38,13 +38,10 @@ Design guarantees:
 from __future__ import annotations
 
 import json
-import logging
 import math
 import threading
 import time
 import xml.etree.ElementTree as ET
-
-log = logging.getLogger(__name__)
 
 from common.control import ControlSink, LatchedUrdfPublisher
 from head_servo import (
@@ -54,6 +51,8 @@ from head_servo import (
     DEFAULT_PITCH_MIN_DEG as _HEAD_SOFT_PITCH_MIN_DEG,
     DEFAULT_YAW_MAX_DEG as _HEAD_SOFT_YAW_MAX_DEG,
     DEFAULT_YAW_MIN_DEG as _HEAD_SOFT_YAW_MIN_DEG,
+    HARD_MAX_PITCH_DEG_S as _HEAD_HARD_MAX_PITCH_DEG_S,
+    HARD_MAX_YAW_DEG_S as _HEAD_HARD_MAX_YAW_DEG_S,
 )
 
 TORSO_JOINT_NAMES = (
@@ -100,8 +99,14 @@ MAX_MSG_BYTES = 16384
 
 # Speed caps (estimated conservative defaults well below Kuavo URDF motor velocity
 # limits; head yaw/pitch 0.45/0.35 rad/s match head_servo.DEFAULT_MAX_WZ/DEFAULT_MAX_WY).
+# Hard ceilings prevent config typos from commanding unsafe per-tick step jumps into
+# mechanical stops; head ceilings import head_servo.HARD_MAX_YAW/PITCH_DEG_S (50/40 deg/s).
 DEFAULT_TORSO_MAX_SPEED_RAD_S = 0.35
 DEFAULT_ARM_MAX_SPEED_RAD_S = 1.0
+HARD_MAX_TORSO_SPEED_RAD_S = 1.0
+HARD_MAX_ARM_SPEED_RAD_S = 1.5
+HARD_MAX_HEAD_YAW_SPEED_RAD_S = math.radians(_HEAD_HARD_MAX_YAW_DEG_S)
+HARD_MAX_HEAD_PITCH_SPEED_RAD_S = math.radians(_HEAD_HARD_MAX_PITCH_DEG_S)
 BOUNDS_CACHE_TTL_S = 0.5
 
 _GROUPS = (
@@ -118,17 +123,24 @@ _DRY_RUN_LOWER = tuple([-math.pi] * DOF)
 _DRY_RUN_UPPER = tuple([math.pi] * DOF)
 
 
-def _positive(value, name: str) -> float:
+def _positive(value, name: str, ceiling: float | None = None) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a positive finite number")
     val = float(value)
     if not math.isfinite(val) or val <= 0.0:
         raise ValueError(f"{name} must be > 0")
+    if ceiling is not None and val > ceiling:
+        raise ValueError(f"{name} must be <= {ceiling:g}")
     return val
 
 
 def _safe_err(exc: Exception) -> str:
     return str(exc).encode("unicode_escape").decode("ascii")[:400]
+
+
+def _log(msg: str) -> None:
+    safe = str(msg).encode("unicode_escape").decode("ascii")[:400]
+    print(f"[whole_body_servo] {safe}", flush=True)
 
 
 def _qos_best_effort():
@@ -206,11 +218,14 @@ def build_descriptor(
     dry_run: bool = False,
 ) -> dict:
     """Build a motus.control/1 descriptor for Kuavo 5-W 20-DoF whole-body servo."""
-    hz = _positive(expected_hz, "expected_hz")
-    torso_spd = _positive(torso_max_speed_rad_s, "torso_max_speed_rad_s")
-    arm_spd = _positive(arm_max_speed_rad_s, "arm_max_speed_rad_s")
-    head_yaw_spd = _positive(head_max_speed_rad_s, "head_max_speed_rad_s")
-    head_spds = [head_yaw_spd, min(head_yaw_spd, DEFAULT_HEAD_PITCH_MAX_SPEED_RAD_S)]
+    hz = _positive(expected_hz, "expected_hz", MAX_HZ)
+    torso_spd = _positive(torso_max_speed_rad_s, "torso_max_speed_rad_s", HARD_MAX_TORSO_SPEED_RAD_S)
+    arm_spd = _positive(arm_max_speed_rad_s, "arm_max_speed_rad_s", HARD_MAX_ARM_SPEED_RAD_S)
+    head_yaw_spd = _positive(head_max_speed_rad_s, "head_max_speed_rad_s", HARD_MAX_HEAD_YAW_SPEED_RAD_S)
+    head_spds = [
+        head_yaw_spd,
+        min(head_yaw_spd, DEFAULT_HEAD_PITCH_MAX_SPEED_RAD_S, HARD_MAX_HEAD_PITCH_SPEED_RAD_S),
+    ]
 
     if (
         leg_bounds
@@ -292,20 +307,25 @@ class WholeBodyServo:
         self._lock = threading.Lock()
         self._pub_lock = threading.Lock()
         self._start_lock = threading.Lock()
-        self._expected_hz = _positive(cfg.get("expected_hz", DEFAULT_EXPECTED_HZ), "expected_hz")
-        if self._expected_hz > MAX_HZ:
-            raise ValueError(f"expected_hz must be <= {MAX_HZ}")
+        self._expected_hz = _positive(
+            cfg.get("expected_hz", DEFAULT_EXPECTED_HZ),
+            "expected_hz",
+            MAX_HZ,
+        )
         self._torso_max_speed = _positive(
             cfg.get("torso_max_speed_rad_s", DEFAULT_TORSO_MAX_SPEED_RAD_S),
             "torso_max_speed_rad_s",
+            HARD_MAX_TORSO_SPEED_RAD_S,
         )
         self._arm_max_speed = _positive(
             cfg.get("arm_max_speed_rad_s", DEFAULT_ARM_MAX_SPEED_RAD_S),
             "arm_max_speed_rad_s",
+            HARD_MAX_ARM_SPEED_RAD_S,
         )
         self._head_max_speed = _positive(
             cfg.get("head_max_speed_rad_s", DEFAULT_HEAD_MAX_SPEED_RAD_S),
             "head_max_speed_rad_s",
+            HARD_MAX_HEAD_YAW_SPEED_RAD_S,
         )
         self._dry_run = bool(cfg.get("dry_run", False))
 
@@ -1027,7 +1047,7 @@ class WholeBodyServo:
                                 "reason": outcome.reason,
                             }
                     if was_holding and outcome.applied:
-                        log.info("whole_body_servo resumed from watchdog hold")
+                        _log("resumed from watchdog hold")
                 with self._lock:
                     should_tick = self._sink is sink and not self._paused and self._session == session
                 if should_tick:
@@ -1046,11 +1066,7 @@ class WholeBodyServo:
                                     "reason": tick_out.reason,
                                 }
                         if tick_out.reason != prev_reason:
-                            log.info(
-                                "whole_body_servo tick verdict=%s reason=%s",
-                                tick_out.verdict.value,
-                                tick_out.reason,
-                            )
+                            _log(f"tick verdict={tick_out.verdict.value} reason={tick_out.reason}")
                 with self._lock:
                     if self._sink is sink and not self._paused and self._session == session and self._leases:
                         self._check_live_ownership_locked()

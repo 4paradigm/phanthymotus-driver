@@ -231,6 +231,20 @@ def test_descriptor_parses_strictly_with_groups_base_axes_and_exact_velocity():
         build_descriptor(leg_b, arm_b)
     with pytest.raises(ValueError):
         build_descriptor(leg_b, arm_b, head_b, expected_hz=0)
+    with pytest.raises(ValueError):
+        build_descriptor(leg_b, arm_b, head_b, expected_hz=200.0)
+    with pytest.raises(ValueError):
+        build_descriptor(leg_b, arm_b, head_b, head_max_speed_rad_s=8.0)
+    with pytest.raises(ValueError):
+        build_descriptor(leg_b, arm_b, head_b, torso_max_speed_rad_s=5.0)
+    with pytest.raises(ValueError):
+        build_descriptor(leg_b, arm_b, head_b, arm_max_speed_rad_s=5.0)
+    with pytest.raises(ValueError):
+        WholeBodyServo(_FakeBundle(), node=None, config={"head_max_speed_rad_s": 8.0})
+    with pytest.raises(ValueError):
+        WholeBodyServo(_FakeBundle(), node=None, config={"torso_max_speed_rad_s": 5.0})
+    with pytest.raises(ValueError):
+        WholeBodyServo(_FakeBundle(), node=None, config={"arm_max_speed_rad_s": 5.0})
 
 
 def test_tool_schema_declares_group_resources_hooks_and_dangerous():
@@ -532,6 +546,16 @@ def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen()
         q_in_band[TORSO_DOF + ARM_DOF + 1] = math.radians(22.0)
         info_ok = _feed_and_wait(servo2, _make_cmd(q_in_band, seq=2), want_applied=1)
         assert info_ok["applied_count"] >= 1
+        # Hold publishes raw unclamped measured pose (+24.8 deg pitch) while sink._last_values stays at last commanded (+22.0 deg)
+        last_cmd_pitch = servo2._sink._last_values[TORSO_DOF + ARM_DOF + 1]
+        assert abs(math.degrees(last_cmd_pitch) - 22.0) < 1e-6
+        bundle2.ros1.published.clear()
+        hold_err = servo2._hold()
+        assert hold_err is None
+        head_holds = [msg for topic, _, msg in bundle2.ros1.published if topic == "/robot_head_motion_data"]
+        assert len(head_holds) == 1
+        assert head_holds[0]["joint_data"][1] == pytest.approx(24.8, abs=1e-4)
+        assert servo2._sink._last_values[TORSO_DOF + ARM_DOF + 1] == pytest.approx(last_cmd_pitch)
     finally:
         servo2.close()
 

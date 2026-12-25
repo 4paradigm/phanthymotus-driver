@@ -15,11 +15,8 @@ import time.
 from __future__ import annotations
 
 import hashlib
-import logging
 import threading
 from typing import Callable
-
-log = logging.getLogger(__name__)
 
 
 def _qos_latched():
@@ -96,6 +93,12 @@ class LatchedUrdfPublisher:
                 self._last_error = None
                 return True
             except Exception as exc:
-                self._last_error = f"{type(exc).__name__}: {exc}"
-                log.warning("Failed to publish latched URDF on %s: %s", self.topic, self._last_error)
+                err = f"{type(exc).__name__}: {exc}"
+                if err != self._last_error:
+                    safe_err = err.encode("unicode_escape").decode("ascii")[:300]
+                    print(
+                        f"[LatchedUrdfPublisher] failed to publish {self.topic}: {safe_err}",
+                        flush=True,
+                    )
+                self._last_error = err
                 return False

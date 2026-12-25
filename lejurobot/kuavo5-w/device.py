@@ -1295,8 +1295,10 @@ class KuavoBundle:
             if ('head' in plugin_config
                     and (plugin_config['head'] or {}).get('enabled', True)):
                 plugin_config.setdefault('head_servo', {'enabled': True})
-            if ('arm' in plugin_config
-                    and (plugin_config['arm'] or {}).get('enabled', True)):
+            if any(
+                k in plugin_config and (plugin_config[k] or {}).get('enabled', True)
+                for k in ('arm', 'leg', 'head')
+            ):
                 plugin_config.setdefault('whole_body_servo', {'enabled': True})
             self._enabled = {name for name, cfg in plugin_config.items() if cfg.get('enabled', True)}
         else:
@@ -1715,7 +1717,7 @@ class KuavoBundle:
                     'observed_source_age_s': time.monotonic()-source_at if source is not None else None,
                     'active_resources': owners,
                     'base_exclusive': ['base_drive', 'base_servo', 'controlled_spatial', 'remote_control'],
-                    'head_exclusive': ['head', 'head_servo'],
+                    'head_exclusive': ['head', 'head_servo', 'whole_body_servo'],
                     'transition': transition['action'] if transition is not None else None,
                     'transition_owner': transition.get('tool', 'shared_control') if transition else None,
                     'transition_age_s': max(0., time.monotonic() - transition['started_at'])
