@@ -59,7 +59,7 @@ Domain 69；Agent Core 数据流使用 Domain 42。驱动兼容两种部署方�
 | `native_node_control` | actuator | Native SDK 已注册 LogicNode 的动态 start/stop |
 | `virtual_gamepad` | actuator | Native SDK LCM 虚拟手柄：12 按键、6 模拟量和 7 种官方组合键 |
 | `safety` | actuator | 零速度、覆盖释放、关节阻尼及 passive/idle/stand 组合动作 |
-| `controlled_spatial` | actuator | 手动遥控建图（Odin2 里程计点云累积 → `.pcd`）、语义标记、全局重定位（`relocalize`）与里程计闭环导航（`navigate_to_tag`/`navigate_to_pose`/`stop_nav`，无避障） |
+| `controlled_spatial` | actuator | 手动遥控建图（Odin2 里程计点云累积 → `.pcd`）、语义标记、全局重定位（`relocalize`）、Nav2 只规划（`plan_path`）与里程计闭环导航（`navigate_to_tag`/`navigate_to_pose`/`stop_nav`，无避障） |
 | `native_sdk` | actuator | Native SDK status/start/stop/restart |
 
 所有动作差异通过 `x-action-params` 声明。`loco` 始终要求机器人处于
@@ -319,6 +319,31 @@ PulseAudio——这是官方「aplay 播放 + pactl 音量」模型成立的前�
 缓冲会造成明显延迟）。`aplay` 带 `--buffer-time=100000 --period-time=20000`
 压低读前缓冲；部署侧设置 `PULSE_LATENCY_MSEC=40` 控制 PulseAudio
 tsched 延迟上限（见 `deploy/service.yml`）。
+
+### controlled_spatial 在外部 Nav2 地图上只规划
+
+`plan_path` 复用 T800 Driver 的机器人域 ROS 节点。先在隔离环境准备 Humble
+`/compute_path_to_pose` 和 `/global_costmap/get_costmap`。Driver 镜像仅安装消息接口，
+不启动 Nav2。起点、目标均显式给出，使用 Nav2 的 `map` 坐标、米和弧度。
+`footprint_radius_m` 是机身外接圆半径，`gait_margin_m` 是额外步态摆幅余量（米，默认 0）。
+若给定的半径已经包含摆幅，无需再传余量。整条路线和转身使用两者之和
+`swept_radius_m` 复核。该参数不会改写外部 Nav2 配置，规划服务与控制器应单独设置相同包络。
+以下为合成场景，不能直接套用到真机。
+
+```json
+{"action":"plan_path","start_x":1.05,"start_y":2.85,"start_yaw":0,"x":5.05,"y":2.85,"yaw":0,"footprint_radius_m":0.35}
+```
+
+成功时 `state=planned`。下游按顺序读取 `path_xy_m`（每点为 [x,y]），
+`goal` 保留目标朝向。`min_clearance_m` 为整条折线的圆形包络相对致命障碍、
+未知栅格和地图边缘的保守净空下界。`costmap_version` 是全局代价地图几何与内容的摘要，
+可在下次调用时传回以拒绝变化的快照，不能替代 A 提供的业务地图版本。
+服务超时、前后快照不一致、异常坐标系、空路径、终点偏离或净空不足返回
+`state=failed` 和 `error`。仅有规划结果时不会发送导航目标或速度，
+`navigation_goal_sent=false`。规划不验证实时定位、足迹标定或动态制动能力。
+
+该动作不加载 PCD，不修改当前地图和定位。原 `navigate_to_pose` 与
+`navigate_to_tag` 仍走里程计直达逻辑，不会自动跟踪预览路线。
 
 ### controlled_spatial 建图、全局重定位与导航
 

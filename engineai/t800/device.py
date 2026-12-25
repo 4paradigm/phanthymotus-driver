@@ -7144,6 +7144,10 @@ class ControlledSpatialPlugin:
         self._nav_label: str | None = None
         self._last_navigation: dict | None = None
         self._pose_ts = 0.0  # monotonic stamp，导航用位姿新鲜度判定
+        # Optional C-stage Nav2 adapter. It is injected by the offline/ROS
+        # integration harness and remains disabled for the existing vendor
+        # odometry navigation path unless explicitly installed.
+        self._guide_adapter = None
 
         # 启动时从 DB 恢复上次的 active_map（持久化）
         if self._db.get_state("map_status") == "mapping":
@@ -7181,6 +7185,8 @@ class ControlledSpatialPlugin:
                 "list_tags": ([], "列出当前活动地图的所有标记，含相对机器人的距离和方位"),
                 "load_map": (["map_name"], "加载已有地图，导航前须执行 relocalize"),
                 "relocalize": ([], "保持静止，用 Odin2 实时点云在活动地图中全局重定位，无需初始位姿，返回地图位姿和匹配质量"),
+                "plan_path": (["start_x", "start_y", "start_yaw", "x", "y", "yaw", "footprint_radius_m", "gait_margin_m", "costmap_version"],
+                              "只在外部 Nav2 的 map 代价地图规划 P0 到 P1，返回路径与净空，不发送运动指令"),
                 "navigate_to_tag": (["tag_name", "speed"], "导航到指定语义标记，异步执行，到达后经 ACP 回调完成（里程计闭环，无避障）"),
                 "navigate_to_pose": (["x", "y", "yaw", "speed"], "导航到活动地图坐标，异步执行，到达后经 ACP 回调完成"),
                 "stop_nav": ([], "取消当前导航或重定位"),
@@ -7192,6 +7198,12 @@ class ControlledSpatialPlugin:
                 "name": {"type": "string", "description": "标记名称"},
                 "description": {"type": "string", "description": "标记描述（可选）"},
                 "tag_name": {"type": "string", "description": "导航目标标记名称（需与 tag_place 名称完全一致）"},
+                "start_x": {"type": "number", "description": "Nav2 map 起点 X，米"},
+                "start_y": {"type": "number", "description": "Nav2 map 起点 Y，米"},
+                "start_yaw": {"type": "number", "description": "起点朝向，rad"},
+                "footprint_radius_m": {"type": "number", "description": "机身外接圆半径，米，若已含步态摆幅则步态余量填 0"},
+                "gait_margin_m": {"type": "number", "minimum": 0, "default": 0, "description": "额外步态摆幅余量，米，规划复核时计入"},
+                "costmap_version": {"type": "string", "description": "可选，要求与上次规划的代价地图摘要相同"},
                 "x": {"type": "number", "description": "目标 X 坐标，米（活动地图坐标系）"},
                 "y": {"type": "number", "description": "目标 Y 坐标，米（活动地图坐标系）"},
                 "yaw": {"type": "number", "description": "目标朝向，rad"},
@@ -7219,6 +7231,7 @@ class ControlledSpatialPlugin:
                 "T800 人工控制建图、语义标记与里程计导航卡片（与 unitree/g1 controlled_spatial 对齐）。"
                 "人工遥控行走时按 Odin2 里程计位姿累积点云，生成并保存 .pcd 地图。"
                 "支持开始/停止/取消建图、状态查询、地图管理、语义标记（tag）管理、已保存地图加载和全局重定位，"
+                "可通过 plan_path 在外部 Nav2 地图只规划，不执行路径。"
                 "以及基于里程计闭环的 navigate_to_tag / navigate_to_pose 导航（无避障，需空旷场地）。"
             ),
             "inputSchema": schema,
@@ -7245,6 +7258,19 @@ class ControlledSpatialPlugin:
         self._db.close()
 
     def dispatch(self, action: str, args: dict) -> dict:
+        guide_adapter = getattr(self, "_guide_adapter", None)
+        if guide_adapter is not None and action in ("navigate_to_tag", "stop_nav", "get_pose"):
+            if action == "navigate_to_tag":
+                return guide_adapter.navigate_to_tag(
+                    args.get("tag_name", ""), args.get("action_id"),
+                    args.get("map_id"), args.get("map_version"),
+                )
+            if action == "stop_nav":
+                return guide_adapter.stop_nav(args.get("action_id"), args.get("goal_uuid"))
+            return guide_adapter.get_pose(self._get_pose_tuple)
+        if action == "plan_path":
+            from nav2_plan import plan_path
+            return plan_path(self._node, args)
         if action == "relocalize":
             return self._relocalize()
         if action in ("start_mapping", "stop_mapping", "cancel_mapping", "load_map", "delete_map",
@@ -7256,6 +7282,27 @@ class ControlledSpatialPlugin:
                     return {"error": "stop navigation before changing the active map"}
                 return self._dispatch_spatial(action, args)
         return self._dispatch_spatial(action, args)
+
+    def install_guide_adapter(self, adapter) -> None:
+        """Install the C-stage adapter before accepting guide actions.
+
+        Injection keeps the normal T800 vendor navigation behavior unchanged
+        and gives the ROS2 simulator one explicit control boundary to test.
+        """
+        if adapter is None or not all(hasattr(adapter, name) for name in
+                                     ("navigate_to_tag", "stop_nav", "get_pose")):
+            raise TypeError("guide adapter must provide navigate_to_tag, stop_nav and get_pose")
+        with self._nav_lock:
+            if self.nav_active():
+                raise RuntimeError("stop navigation before installing guide adapter")
+            self._guide_adapter = adapter
+
+    def _get_pose_tuple(self):
+        result = self._get_pose_action()
+        if "error" in result:
+            raise RuntimeError(result["error"])
+        pose = result.get("pose") or {}
+        return pose["x"], pose["y"], pose["yaw"]
 
     def _dispatch_spatial(self, action, args):
         if action in ("start",):
