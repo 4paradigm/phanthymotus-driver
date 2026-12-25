@@ -340,6 +340,94 @@ class ExtAudioCardsTests(unittest.TestCase):
             spk.stop()
         self.assertEqual(h.coordinator._monitor_owners, set())
 
+    def test_rebind_during_closed_stdin_value_error_keeps_speaker_running(self):
+        h = _Harness()
+        h.paired = True
+        h.connected = True
+        subscribers = {}
+
+        def _fake_sub(ros2, iid, topic, cb):
+            subscribers[iid] = cb
+            return SimpleNamespace(close=lambda: subscribers.pop(iid, None)), None
+
+        spawned = []
+        write_entered = threading.Event()
+        release_write = threading.Event()
+
+        class _RacingPlayer(_FakePipeProcess):
+            def write(self, data):
+                if len(spawned) == 1:
+                    write_entered.set()
+                    release_write.wait(timeout=2.0)
+                    raise ValueError("I/O operation on closed file")
+                return super().write(data)
+
+        def _player_factory(endpoint, sess):
+            p = _RacingPlayer(endpoint.pulse_name)
+            spawned.append(p)
+            return p
+
+        spk = ExtSpeakerPlugin({}, "jetson_orin", None, h.coordinator, subscriber_factory=_fake_sub, player_factory=_player_factory)
+        spk.dispatch("start", {"instance_id": "s1", "device_index": f"bt:{h.bt_mac}", "input_topic": "/tts"})
+        try:
+            subscribers["s1"](SimpleNamespace(format=PCM_FORMAT, data=b"\x01\x00" * 16))
+            self.assertTrue(write_entered.wait(timeout=2.0))
+
+            # Trigger rebind while playback thread is mid-write and raise ValueError on old stdin.
+            new_sink = PulseEndpoint(
+                kind="sink",
+                pulse_name=f"bluez_sink.{h.bt_mac.replace(':', '_')}.headset_head_unit",
+                pulse_id=99,
+                display_name="BT Headset",
+                transport="bluetooth",
+                bluetooth_mac=h.bt_mac,
+            )
+            spk._request_rebind(spk._sessions["s1"], new_sink)
+            release_write.set()
+
+            deadline = time.monotonic() + 2.0
+            while len(spawned) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(spawned), 2)
+            self.assertEqual(spk.dispatch("info", {"instance_id": "s1"})["state"], "running")
+
+            # Subsequent audio plays on the rebound HFP sink without error.
+            subscribers["s1"](SimpleNamespace(format=PCM_FORMAT, data=b"\x02\x00" * 16))
+            deadline = time.monotonic() + 1.5
+            while len(spawned[1].written) == 0 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(spawned[1].written), 32)
+            self.assertEqual(spk.dispatch("info", {"instance_id": "s1"})["state"], "running")
+        finally:
+            spk.stop()
+
+    def test_multi_speaker_set_volume_requires_instance_id(self):
+        h = _Harness()
+        h.paired = True
+        h.connected = True
+
+        def _fake_sub(ros2, iid, topic, cb):
+            return SimpleNamespace(close=lambda: None), None
+
+        spk = ExtSpeakerPlugin(
+            {},
+            "jetson_orin",
+            None,
+            h.coordinator,
+            subscriber_factory=_fake_sub,
+            player_factory=lambda ep, sess: _FakePipeProcess(ep.pulse_name),
+        )
+        try:
+            spk.dispatch("start", {"instance_id": "s1", "device_index": f"bt:{h.bt_mac}", "input_topic": "/tts1"})
+            spk.dispatch("start", {"instance_id": "s2", "device_index": "usb:alsa_output.usb-Combo_USB-00.analog-stereo", "input_topic": "/tts2"})
+            with self.assertRaises(ValueError):
+                spk.dispatch("set_volume", {"volume": 40})
+            res = spk.dispatch("set_volume", {"instance_id": "s2", "volume": 40})
+            self.assertEqual(res["volume"], 40)
+            self.assertEqual(spk.dispatch("info", {"instance_id": "s1"})["volume"], 100)
+        finally:
+            spk.stop()
+
     def test_background_audio_discovery_populates_unpaired_bt_speaker_and_notifies_core(self):
         h = _Harness()
         refresh_event = threading.Event()

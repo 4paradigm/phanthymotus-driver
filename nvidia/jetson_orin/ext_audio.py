@@ -31,6 +31,8 @@ MIC_FRAME_BYTES = 1024  # 512 mono samples @ 16 kHz, S16_LE = 32 ms
 MIC_FRAME_NS = 32_000_000
 FIRST_FRAME_TIMEOUT_S = 3.0
 LIST_CACHE_TTL_S = 3.0
+# Stream end-of-utterance sentinel bytes emitted by upstream Agent Core / TTS cards
+# (matches ubtrobot/cruzr_y1); never played as PCM samples.
 EOF_MARKERS = frozenset({b"__EOF__", b"EOF"})
 
 _INSTANCE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$")
@@ -322,7 +324,7 @@ class ExtMicPlugin:
                 },
             },
             "topic_in": [],
-            "topic_out": [{"format": PCM_FORMAT, "desc": "外接麦克风 16kHz PCM 音频"}],
+            "topic_out": [{"format": PCM_FORMAT, "desc": "外接麦克风 16kHz PCM 音频；具体实例 topic 由 info 返回"}],
         }
 
     def _topic(self, instance_id: str) -> str:
@@ -774,13 +776,22 @@ class ExtSpeakerPlugin:
             pass
 
     def _request_rebind(self, sess: _SpeakerSession, new_sink: PulseEndpoint) -> None:
-        """Called by AudioCoordinator when a shared Bluetooth card switches A2DP -> HFP."""
+        """Called by AudioCoordinator when a shared Bluetooth card switches A2DP -> HFP.
+
+        Never closes ``proc.stdin`` from the caller's thread (the playback loop owns
+        stdin I/O and closing it cross-thread triggers ``ValueError``). Instead,
+        records ``pending_rebind_sink`` and terminates the child so the playback
+        loop cleanly tears down the old pipe and spawns a new ``paplay``.
+        """
         with sess.rebind_lock:
             sess.pending_rebind_sink = new_sink
             old_proc = sess.process
-            sess.process = None
         if old_proc is not None:
-            self._close_process(old_proc)
+            try:
+                if old_proc.poll() is None:
+                    old_proc.terminate()
+            except Exception:
+                pass
 
     def _playback_loop(self, sess: _SpeakerSession) -> None:
         try:
@@ -790,7 +801,12 @@ class ExtSpeakerPlugin:
                 with sess.rebind_lock:
                     rebind_sink = sess.pending_rebind_sink
                     sess.pending_rebind_sink = None
+                    old_proc = sess.process if rebind_sink is not None else None
+                    if rebind_sink is not None:
+                        sess.process = None
                 if rebind_sink is not None:
+                    if old_proc is not None:
+                        self._close_process(old_proc)
                     log.info(
                         "[ext_speaker:%s] rebinding playback sink -> %s",
                         sess.instance_id,
@@ -820,7 +836,14 @@ class ExtSpeakerPlugin:
                 scaled = scale_pcm_s16le(raw, sess.volume)
                 with sess.rebind_lock:
                     proc = sess.process
+                    if sess.pending_rebind_sink is not None:
+                        # Re-queue chunk? Better: swap sink first on next iteration.
+                        proc = None
                 if proc is None:
+                    try:
+                        sess.pcm_queue.put_nowait(raw)
+                    except queue.Full:
+                        pass
                     continue
                 try:
                     remaining = memoryview(scaled)
@@ -835,10 +858,11 @@ class ExtSpeakerPlugin:
                     pace = deadline - time.monotonic() - 0.08
                     if pace > 0:
                         sess.cancel.wait(pace)
-                except (BrokenPipeError, OSError) as exc:
+                except (BrokenPipeError, OSError, ValueError) as exc:
                     with sess.rebind_lock:
-                        if sess.pending_rebind_sink is not None:
-                            continue
+                        rebind_pending = sess.pending_rebind_sink is not None
+                    if rebind_pending:
+                        continue
                     if not sess.cancel.is_set():
                         raise RuntimeError(f"扬声器音频写入失败: {exc}") from exc
         except Exception as exc:
@@ -989,22 +1013,29 @@ class ExtSpeakerPlugin:
                     result["adapter_ok"] = True
         return result
 
-    def _resolve_volume_targets(self, raw_instance_id: Any) -> list[str]:
-        """Resolve which speaker instance(s) a volume call targets.
+    def _resolve_volume_target(self, raw_instance_id: Any) -> str:
+        """Resolve which speaker instance a volume call targets.
 
-        Agent Core's canvas execute button and LLM tool calls omit ``instance_id``;
-        when omitted, target all active running sessions (or the single configured
-        instance if idle) instead of writing into an unused ``"default"`` slot.
+        Agent Core's canvas execute button and single-speaker LLM calls omit
+        ``instance_id``; when omitted and exactly one speaker instance is running
+        (or configured), target that instance. When multiple instances are active,
+        require an explicit ``instance_id`` instead of silently broadcasting to all.
         """
         explicit = str(raw_instance_id or "").strip()
         if explicit:
-            return [_validate_instance_id(explicit)]
+            return _validate_instance_id(explicit)
         with self._lock:
-            if self._sessions:
-                return list(self._sessions.keys())
-            if self._instance_cfg:
-                return list(self._instance_cfg.keys())
-        return ["default"]
+            active = list(self._sessions.keys())
+            configured = list(self._instance_cfg.keys())
+        if len(active) == 1:
+            return active[0]
+        if len(active) > 1:
+            raise ValueError(f"当前有多个运行中的扬声器实例 ({', '.join(sorted(active))})，请指定 instance_id")
+        if len(configured) == 1:
+            return configured[0]
+        if len(configured) > 1:
+            raise ValueError(f"当前配置了多个扬声器实例 ({', '.join(sorted(configured))})，请指定 instance_id")
+        return "default"
 
     def dispatch(self, action: str, args: dict[str, Any]) -> dict[str, Any] | None:
         if action == "detect":
@@ -1016,31 +1047,23 @@ class ExtSpeakerPlugin:
             raw_iid = str(args.get("instance_id") or "").strip()
             if not raw_iid:
                 self._refresh_cached(scan_bluetooth=False)
-                targets = self._resolve_volume_targets("")
-                return self._status(targets[0])
+                with self._lock:
+                    fallback = next(iter(self._sessions), next(iter(self._instance_cfg), "default"))
+                return self._status(fallback)
             return self._status(raw_iid)
 
         if action == "get_volume":
-            targets = self._resolve_volume_targets(args.get("instance_id"))
-            status = self._status(targets[0])
-            if len(targets) > 1:
-                status["instances"] = {
-                    iid: self._status(iid)["volume"] for iid in targets
-                }
-            return status
+            target = self._resolve_volume_target(args.get("instance_id"))
+            return self._status(target)
 
         if action == "set_volume":
             vol = validate_volume(args.get("volume"))
-            targets = self._resolve_volume_targets(args.get("instance_id"))
+            target = self._resolve_volume_target(args.get("instance_id"))
             with self._lock:
-                for iid in targets:
-                    self._instance_cfg.setdefault(iid, {})["volume"] = vol
-                    if iid in self._sessions:
-                        self._sessions[iid].volume = vol
-            status = self._status(targets[0])
-            if len(targets) > 1:
-                status["instances"] = {iid: vol for iid in targets}
-            return status
+                self._instance_cfg.setdefault(target, {})["volume"] = vol
+                if target in self._sessions:
+                    self._sessions[target].volume = vol
+            return self._status(target)
 
         if action == "stop":
             instance_id = str(args.get("instance_id") or "").strip()

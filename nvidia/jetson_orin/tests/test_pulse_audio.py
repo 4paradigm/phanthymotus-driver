@@ -283,6 +283,84 @@ class PulseAudioCoordinatorTests(unittest.TestCase):
         self.assertEqual(res2["status"], "already_ready")
         self.assertEqual(len(invocations), 1)
 
+    def test_bluetooth_acquire_wait_does_not_block_other_device_release(self):
+        import threading
+
+        mac_a = "AA:BB:CC:DD:EE:01"
+        mac_b = "AA:BB:CC:DD:EE:02"
+        waiting_a = threading.Event()
+        release_a = threading.Event()
+
+        class _SlowPulse:
+            def has_bluetooth_module(self):
+                return True
+
+            def list_cards(self):
+                if not release_a.is_set():
+                    waiting_a.set()
+                    release_a.wait(timeout=3.0)
+                return [
+                    PulseCard(
+                        card_id=1,
+                        name=f"bluez_card.{mac_a.replace(':', '_')}",
+                        active_profile="a2dp_sink",
+                        bluetooth_mac=mac_a,
+                        profiles={"a2dp_sink": PulseProfile("a2dp_sink", "A2DP", 1, 0, True)},
+                    ),
+                    PulseCard(
+                        card_id=2,
+                        name=f"bluez_card.{mac_b.replace(':', '_')}",
+                        active_profile="a2dp_sink",
+                        bluetooth_mac=mac_b,
+                        profiles={"a2dp_sink": PulseProfile("a2dp_sink", "A2DP", 1, 0, True)},
+                    ),
+                ]
+
+            def list_sinks(self):
+                return [
+                    PulseEndpoint("sink", f"bluez_sink.{mac_a.replace(':', '_')}.a2dp_sink", 1, "A", "bluetooth", bluetooth_mac=mac_a),
+                    PulseEndpoint("sink", f"bluez_sink.{mac_b.replace(':', '_')}.a2dp_sink", 2, "B", "bluetooth", bluetooth_mac=mac_b),
+                ]
+
+            def list_sources(self):
+                return []
+
+            def set_card_profile(self, card_name, profile):
+                pass
+
+        class _Bt:
+            def check_readiness(self):
+                return BluetoothReadiness(available=True, adapter_found=True, adapter_powered=True, bluetoothd_audio_enabled=True)
+
+            def list_devices(self):
+                return [
+                    BluetoothAudioDevice(address=mac_a, name="A", paired=True, connected=True, supports_speaker=True),
+                    BluetoothAudioDevice(address=mac_b, name="B", paired=True, connected=True, supports_speaker=True),
+                ]
+
+            def pair_and_connect(self, target, **kwargs):
+                return BluetoothAudioDevice(address=target, name="Dev", paired=True, connected=True, supports_speaker=True)
+
+        coord = AudioCoordinator({}, pulse=_SlowPulse(), bluetooth=BluetoothAudioManager({}, backend=_Bt()))
+        # Pre-seed an active lease on device B (no profile restore needed on release).
+        coord._bt_speaker_leases[mac_b] = {"spk_b"}
+
+        worker = threading.Thread(target=lambda: coord.acquire_speaker(f"bt:{mac_a}", "spk_a"), daemon=True)
+        worker.start()
+        self.assertTrue(waiting_a.wait(timeout=2.0))
+        try:
+            done = threading.Event()
+            releaser = threading.Thread(
+                target=lambda: (coord.release_speaker(f"bt:{mac_b}", "spk_b"), done.set()),
+                daemon=True,
+            )
+            releaser.start()
+            # Must NOT block behind device A's slow pactl wait!
+            self.assertTrue(done.wait(timeout=0.5))
+        finally:
+            release_a.set()
+            worker.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

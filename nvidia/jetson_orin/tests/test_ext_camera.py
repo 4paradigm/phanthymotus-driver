@@ -224,9 +224,10 @@ class ExtCameraTests(unittest.TestCase):
 
         def _slow_enum():
             calls[0] += 1
-            if calls[0] >= 2:
-                enum_entered.set()
-                enum_release.wait(timeout=3.0)
+            if calls[0] == 1:
+                return []
+            enum_entered.set()
+            enum_release.wait(timeout=3.0)
             return [
                 {
                     "path": "uvc://2-1.2",
@@ -249,7 +250,7 @@ class ExtCameraTests(unittest.TestCase):
         tool = plugin.get_tool()
         self.assertNotIn("format", tool["topic_out"][0])
 
-        # Start slow camera dispatch on a background thread and ensure get_tool() responds immediately.
+        # Start slow camera dispatch (cache miss forces enum) and ensure get_tool() responds immediately.
         worker = threading.Thread(
             target=lambda: plugin.dispatch("start", {"instance_id": "c1", "device_path": "uvc://2-1.2", "channel": "rgb"}),
             daemon=True,
@@ -263,6 +264,10 @@ class ExtCameraTests(unittest.TestCase):
         finally:
             enum_release.set()
             worker.join(timeout=2.0)
+            # Second start hits the warm cache without re-running _slow_enum!
+            before_calls = calls[0]
+            plugin.dispatch("config", {"instance_id": "c1", "device_path": "uvc://2-1.2", "channel": "rgb"})
+            self.assertEqual(calls[0], before_calls)
             plugin.stop()
 
 

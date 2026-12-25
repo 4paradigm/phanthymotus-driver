@@ -450,6 +450,7 @@ class AudioCoordinator:
         self._bt_speaker_leases: dict[str, set[str]] = {}
         self._bt_prev_profile: dict[str, str] = {}
         self._bt_speaker_rebind: dict[str, dict[str, Callable[[PulseEndpoint], None]]] = {}
+        self._bt_card_locks: dict[str, threading.Lock] = {}
         self._listeners: list[Callable[[], None]] = []
         self._monitor_owners: set[str] = set()
         self._watch_stop = threading.Event()
@@ -743,6 +744,14 @@ class AudioCoordinator:
             return self._resolve_usb_endpoint("sink", target)
         return self._acquire_bluetooth("speaker", target, instance_id, rebind_cb=rebind_cb)
 
+    def _card_lock(self, mac: str) -> threading.Lock:
+        with self._lock:
+            lock = self._bt_card_locks.get(mac)
+            if lock is None:
+                lock = threading.Lock()
+                self._bt_card_locks[mac] = lock
+            return lock
+
     def release_mic(self, device_id: str, instance_id: str) -> None:
         try:
             transport, target = parse_device_id(device_id)
@@ -750,13 +759,16 @@ class AudioCoordinator:
             return
         if transport != "bluetooth":
             return
+        restore_prev: str | None = None
         with self._lock:
             leases = self._bt_mic_leases.get(target)
             if leases:
                 leases.discard(instance_id)
                 if not leases:
                     self._bt_mic_leases.pop(target, None)
-            self._maybe_restore_profile_locked(target)
+            restore_prev = self._pop_restore_profile_locked(target)
+        if restore_prev:
+            self._restore_profile_unlocked(target, restore_prev)
 
     def release_speaker(self, device_id: str, instance_id: str) -> None:
         try:
@@ -765,6 +777,7 @@ class AudioCoordinator:
             return
         if transport != "bluetooth":
             return
+        restore_prev: str | None = None
         with self._lock:
             leases = self._bt_speaker_leases.get(target)
             if leases:
@@ -776,7 +789,9 @@ class AudioCoordinator:
                 cbs.pop(instance_id, None)
                 if not cbs:
                     self._bt_speaker_rebind.pop(target, None)
-            self._maybe_restore_profile_locked(target)
+            restore_prev = self._pop_restore_profile_locked(target)
+        if restore_prev:
+            self._restore_profile_unlocked(target, restore_prev)
 
     def _resolve_usb_endpoint(self, kind: str, pulse_name: str) -> PulseEndpoint:
         endpoints = self.pulse.list_sources() if kind == "source" else self.pulse.list_sinks()
@@ -835,10 +850,16 @@ class AudioCoordinator:
         if known is None or not (known.paired and known.connected):
             self.bluetooth.ensure_paired_and_connected(mac)
 
+        # Serialize PulseAudio profile operations per Bluetooth MAC only; never hold
+        # the coordinator-wide self._lock across blocking pactl subprocess waits.
         rebind_targets: list[tuple[Callable[[PulseEndpoint], None], PulseEndpoint]] = []
-        with self._lock:
+        with self._card_lock(mac):
             card = self._wait_bt_card(mac)
-            need_mic = (role == "mic") or bool(self._bt_mic_leases.get(mac))
+            with self._lock:
+                need_mic = (role == "mic") or bool(self._bt_mic_leases.get(mac))
+                if mac not in self._bt_prev_profile and card.active_profile:
+                    self._bt_prev_profile[mac] = card.active_profile
+
             desired_profile = select_bluetooth_profile(card, need_mic=need_mic)
             if not desired_profile:
                 if need_mic:
@@ -846,9 +867,6 @@ class AudioCoordinator:
                         f"蓝牙设备 {mac} 没有可用的通话/麦克风 Profile（HFP/HSP），无法作为麦克风使用"
                     )
                 raise RuntimeError(f"蓝牙设备 {mac} 没有可用的播放 Profile，无法作为扬声器使用")
-
-            if mac not in self._bt_prev_profile and card.active_profile:
-                self._bt_prev_profile[mac] = card.active_profile
 
             profile_changed = card.active_profile != desired_profile
             if profile_changed:
@@ -863,21 +881,23 @@ class AudioCoordinator:
 
             endpoint = self._wait_bt_endpoint("source" if role == "mic" else "sink", mac)
 
-            if role == "mic":
-                self._bt_mic_leases.setdefault(mac, set()).add(instance_id)
-                # If a speaker instance is already bound to this Bluetooth device and
-                # we just switched A2DP -> HFP/HSP, notify it to rebind to the new sink.
-                if profile_changed and self._bt_speaker_rebind.get(mac):
-                    try:
-                        new_sink = self._wait_bt_endpoint("sink", mac, timeout_s=3.0)
-                        for cb in list(self._bt_speaker_rebind[mac].values()):
-                            rebind_targets.append((cb, new_sink))
-                    except Exception as exc:
-                        log.warning("[audio] failed to resolve HFP sink after profile switch for %s: %s", mac, exc)
-            else:
-                self._bt_speaker_leases.setdefault(mac, set()).add(instance_id)
-                if rebind_cb is not None:
-                    self._bt_speaker_rebind.setdefault(mac, {})[instance_id] = rebind_cb
+            speaker_cbs: list[Callable[[PulseEndpoint], None]] = []
+            with self._lock:
+                if role == "mic":
+                    self._bt_mic_leases.setdefault(mac, set()).add(instance_id)
+                    if profile_changed and self._bt_speaker_rebind.get(mac):
+                        speaker_cbs = list(self._bt_speaker_rebind[mac].values())
+                else:
+                    self._bt_speaker_leases.setdefault(mac, set()).add(instance_id)
+                    if rebind_cb is not None:
+                        self._bt_speaker_rebind.setdefault(mac, {})[instance_id] = rebind_cb
+
+            if speaker_cbs:
+                try:
+                    new_sink = self._wait_bt_endpoint("sink", mac, timeout_s=3.0)
+                    rebind_targets = [(cb, new_sink) for cb in speaker_cbs]
+                except Exception as exc:
+                    log.warning("[audio] failed to resolve HFP sink after profile switch for %s: %s", mac, exc)
 
         for cb, new_sink in rebind_targets:
             try:
@@ -887,15 +907,29 @@ class AudioCoordinator:
 
         return endpoint
 
-    def _maybe_restore_profile_locked(self, mac: str) -> None:
+    def _pop_restore_profile_locked(self, mac: str) -> str | None:
         if self._bt_mic_leases.get(mac) or self._bt_speaker_leases.get(mac):
-            return
+            return None
         prev = self._bt_prev_profile.pop(mac, None)
         if not prev or prev == "off":
-            return
-        try:
-            card = self._find_bt_card(mac)
-            if card is not None and card.active_profile != prev and prev in card.profiles and card.profiles[prev].available:
-                self.pulse.set_card_profile(card.name, prev)
-        except Exception as exc:
-            log.debug("[audio] restoring profile %s on %s skipped: %s", prev, mac, exc)
+            return None
+        return prev
+
+    def _restore_profile_unlocked(self, mac: str, prev: str) -> None:
+        with self._card_lock(mac):
+            with self._lock:
+                # Re-check in case another lease arrived while waiting for the card lock.
+                if self._bt_mic_leases.get(mac) or self._bt_speaker_leases.get(mac):
+                    self._bt_prev_profile.setdefault(mac, prev)
+                    return
+            try:
+                card = self._find_bt_card(mac)
+                if (
+                    card is not None
+                    and card.active_profile != prev
+                    and prev in card.profiles
+                    and card.profiles[prev].available
+                ):
+                    self.pulse.set_card_profile(card.name, prev)
+            except Exception as exc:
+                log.debug("[audio] restoring profile %s on %s skipped: %s", prev, mac, exc)

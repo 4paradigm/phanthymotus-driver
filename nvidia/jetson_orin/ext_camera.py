@@ -1210,22 +1210,21 @@ class ExtCameraPlugin:
         self._stop_all_handles()
 
     def _refresh_devices(self, *, force: bool = False) -> list[dict[str, Any]]:
-        now = time.monotonic()
         with self._lock:
-            if not force and now < self._next_refresh:
+            if not force and time.monotonic() < self._next_refresh:
                 return list(self._devices)
         devices = self._enumerator()
         rs_n = sum(1 for d in devices if d.get("kind") == "realsense")
         uvc_n = sum(1 for d in devices if d.get("kind") != "realsense")
         help_text = f"已检测到 {rs_n} 台 RealSense 深度相机、{uvc_n} 台 USB UVC 相机（插入 USB 相机后自动刷新）。"
-        changed = False
+        refreshed_at = time.monotonic()
         with self._lock:
             old_sig = [(d.get("path"), d.get("video_node"), d.get("name")) for d in self._devices]
             new_sig = [(d.get("path"), d.get("video_node"), d.get("name")) for d in devices]
             changed = old_sig != new_sig
             self._devices = list(devices)
             self._help_text = help_text
-            self._next_refresh = time.monotonic() + ENUM_CACHE_TTL_S
+            self._next_refresh = refreshed_at + ENUM_CACHE_TTL_S
         if changed and self._refresh_event is not None:
             self._refresh_event.set()
         return list(devices)
@@ -1341,13 +1340,19 @@ class ExtCameraPlugin:
             raise ValueError("channel 必须是 rgb、depth 或 infrared")
         merged["channel"] = channel
 
-        devices = self._refresh_devices(force=True)
+        # Reuse the background-refreshed device cache on the hot MCP path;
+        # only trigger a synchronous re-scan when cache is empty or target is absent.
+        with self._lock:
+            devices = list(self._devices)
         path = str(merged.get("device_path") or "").strip()
-        if not path and devices:
-            path = devices[0]["path"]
-        device = next((d for d in devices if d["path"] == path or d.get("video_node") == path), None)
+        device = next((d for d in devices if d["path"] == path or d.get("video_node") == path), None) if path else (devices[0] if devices else None)
         if device is None:
-            raise ValueError(f"所选相机当前不可用 ({path or '未选择'})，请检查 USB 连接后点击「检测」刷新")
+            devices = self._refresh_devices(force=True)
+            if not path and devices:
+                path = devices[0]["path"]
+            device = next((d for d in devices if d["path"] == path or d.get("video_node") == path), None)
+        if device is None:
+            raise ValueError(f"所选相机当前不可用 ({path or '未选择'})，请检查 USB 连接后重试")
         merged["device_path"] = device["path"]
 
         if channel != "rgb" and device.get("kind") != "realsense":

@@ -4,7 +4,7 @@ FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR
 
 RUN missing=""; \
-    for package in python3-pip libusb-1.0-0 libglib2.0-0 util-linux v4l-utils pulseaudio-utils ros-humble-rmw-fastrtps-cpp ros-humble-sensor-msgs; do \
+    for package in python3-pip libusb-1.0-0 util-linux v4l-utils pulseaudio-utils ros-humble-rmw-fastrtps-cpp ros-humble-sensor-msgs; do \
         dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed' \
             || missing="$missing $package"; \
     done; \
