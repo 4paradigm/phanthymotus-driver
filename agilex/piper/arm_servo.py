@@ -27,6 +27,7 @@ class ArmServo:
             raise ValueError('Verify both CAN identities and base transforms before live servo')
         self.lock = threading.RLock()
         self.cancel_takeover = threading.Event()
+        self.stop_stream = threading.Event()
         self.takeover_result = {}
         self.node = self.subscription = self.session = self.sink = None
         self.topic = self.error = ''
@@ -149,7 +150,8 @@ class ArmServo:
             self.sink = sink
             self.session = leases.pop_all()
             self.topic, self.error, self.accepted = topic, '', 0
-            self.last_time = None
+            self.stop_stream.clear()
+            self.next_dispatch = 0.0
 
     def _subscribe(self, topic, generation):
         from rclpy.qos import QoSProfile, ReliabilityPolicy
@@ -228,6 +230,7 @@ class ArmServo:
     def dispatch(self, action, args):
         if action in ('pause', 'stop'):
             self.cancel_takeover.set()
+            self.stop_stream.set()
         with self.lock:
             if action == 'exit_teaching_and_hold':
                 return self._takeover(args)
@@ -267,7 +270,10 @@ class ArmServo:
                 if not result.applied:
                     self.error = result.reason
                     return
-                self.last_time = time.monotonic()
+                # Keep the nominal cadence, but leave half a period after both
+                # SDK writes even when the previous dispatch ran late.
+                self.next_dispatch = max(self.next_dispatch + 1 / HZ,
+                                         time.monotonic() + .5 / HZ)
                 self.accepted += 1
                 self.error = ''
             except Exception as exc:
@@ -280,8 +286,13 @@ class ArmServo:
             raise ValueError('Target outside effective joint bounds')
         if any(abs(v-requested) > 1e-8 for v, requested in zip(values, self.current['values'])):
             raise ValueError('IK target exceeds the permitted per-frame step')
-        if self.last_time is not None and time.monotonic() - self.last_time < .5 / HZ:
-            raise ValueError('Excessive command rate')
+        # Pace the single in-flight frame. The ROS subscription has depth one.
+        # Do not build a backlog or reuse feedback sampled before this wait.
+        now = time.monotonic()
+        if self.stop_stream.wait(max(0., self.next_dispatch - now)):
+            raise RuntimeError('Stream stopped before dispatch')
+        self.next_dispatch = max(self.next_dispatch, now)
+        self._permission()
         actual = self._read()
         if not self.dry_run and any(abs(q-v) > 3*STEP for q, v in zip(actual, values)):
             raise RuntimeError('Measured joint tracking error')
@@ -309,7 +320,7 @@ class ArmServo:
             if self.blocked:
                 raise RuntimeError(self.error)
             self.sink.rebase(self._read())
-            self.last_time = None
+            self.next_dispatch = 0.0
 
     def tick(self):
         with self.lock:
@@ -344,6 +355,7 @@ class ArmServo:
 
     def stop(self):
         self.cancel_takeover.set()
+        self.stop_stream.set()
         with self.lock:
             self._close()
             self.topic = ''

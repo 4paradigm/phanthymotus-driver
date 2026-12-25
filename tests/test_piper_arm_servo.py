@@ -159,6 +159,31 @@ class PairTests(unittest.TestCase):
         self.assertEqual(self.right.driver.arm.raw[0], -1200)
         self.assertFalse(self.left.gate.locked())
 
+    def test_early_frames_are_paced_without_pausing(self):
+        self.begin()
+        times = []
+        for seq in range(1, 5):
+            self.servo.receive(self.command(seq=seq), self.servo.generation)
+            times.append(time.monotonic())
+            self.assertEqual(self.servo.accepted, seq, self.servo.error)
+        self.assertGreaterEqual(times[-1] - times[0], .14)
+        self.assertTrue(self.servo.session)
+
+    def test_expired_during_pacing_never_reaches_motors(self):
+        self.begin()
+        msg = self.command(ttl_ms=20)
+        self.servo.next_dispatch = time.monotonic() + .05
+        self.servo.receive(msg, self.servo.generation)
+        self.assertIn('Expired', self.servo.error)
+        self.assertFalse(any(a.driver.arm.calls for a in self.servo.arms))
+
+    def test_stop_interrupts_pacing_before_write(self):
+        self.begin()
+        self.servo.stop_stream.set()
+        self.servo.receive(self.command(), self.servo.generation)
+        self.assertFalse(self.servo.session)
+        self.assertFalse(any(a.driver.arm.calls for a in self.servo.arms))
+
     def test_ros_wiring(self):
         node = Mock()
         ros = Mock()
