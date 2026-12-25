@@ -93,6 +93,8 @@ plugins:
     video_fps: 15
     default_video_seconds: 5
     max_video_seconds: 60
+  teleop_control:
+    enabled: true
   arm:
     enabled: true
     # Vendor arm-control example uses 50Hz complete rt/lowcmd packets.
