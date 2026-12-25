@@ -31,6 +31,7 @@ cards:
   - {name: panther_teaching, type: actuator}
   - {name: gripper, type: actuator}
   - {name: lifting, type: actuator}
+  - {name: head_face_follow, type: actuator}
   - {name: head, type: actuator}
   - {name: head_gesture, type: actuator}
 

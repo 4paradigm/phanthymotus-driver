@@ -162,7 +162,7 @@ def head_target_from_degrees(args: dict, current: dict[str, float]) -> list[floa
         raise ValueError("at least one of yaw_deg/pitch_deg is required")
     return [
         current.get(HEAD_YAW_JOINT) if yaw is None else degrees_to_radians(yaw, "yaw_deg"),
-        current.get(HEAD_PITCH_JOINT) if pitch is None else degrees_to_radians(pitch, "pitch_deg"),
+        current.get(HEAD_PITCH_JOINT) if pitch is None else -degrees_to_radians(pitch, "pitch_deg"),
     ]
 
 
@@ -210,8 +210,8 @@ def effective_head_cfg_bounds_deg(
             yaw_hi = min(yaw_hi, float(m_hi))
         if HEAD_PITCH_JOINT in model_limits_deg:
             m_lo, m_hi = model_limits_deg[HEAD_PITCH_JOINT]
-            pitch_lo = max(pitch_lo, float(m_lo))
-            pitch_hi = min(pitch_hi, float(m_hi))
+            pitch_lo = max(pitch_lo, -float(m_hi))
+            pitch_hi = min(pitch_hi, -float(m_lo))
     if yaw_lo > yaw_hi or pitch_lo > pitch_hi:
         raise ValueError("configured and bundled URDF head limits do not overlap")
     return yaw_lo, yaw_hi, pitch_lo, pitch_hi
@@ -222,8 +222,8 @@ def head_gesture_amplitude_bounds_deg(
 ) -> dict[str, tuple[float, float, float]]:
     """Derive ``(min_deg, max_deg, default_deg)`` bounds inside the reachable head envelope."""
     home_yaw_deg, home_pitch_deg = head_home_pose_deg(head_cfg)
-    yaw_lo, yaw_hi, _pitch_lo, pitch_hi = effective_head_cfg_bounds_deg(head_cfg, model_limits_deg)
-    nod_cap = math.floor(max(0.0, pitch_hi - home_pitch_deg) * 10.0) / 10.0
+    yaw_lo, yaw_hi, pitch_lo, _pitch_hi = effective_head_cfg_bounds_deg(head_cfg, model_limits_deg)
+    nod_cap = math.floor(max(0.0, home_pitch_deg - pitch_lo) * 10.0) / 10.0
     yaw_cap = float(math.floor(max(0.0, min(home_yaw_deg - yaw_lo, yaw_hi - home_yaw_deg))))
 
     def _bound(const_min: float, const_max: float, const_default: float, cap: float) -> tuple[float, float, float]:
@@ -262,7 +262,7 @@ def plan_head_gesture(
             raise ValueError("speed must be low, medium, or high")
 
     home_yaw = math.radians(home_yaw_deg)
-    home_pitch = math.radians(home_pitch_deg)
+    home_pitch = -math.radians(home_pitch_deg)
     waypoints: list[tuple[float, float, float]] = []
     meta: dict = {"speed": speed_name}
 
@@ -383,7 +383,7 @@ def head_gesture_worst_case_duration_s(
         raise ValueError("head_gesture publish_rate_hz must be positive")
     speed_rad_s = math.radians(min(speeds.values()))
     corners = [
-        (math.radians(yaw), math.radians(pitch))
+        (math.radians(yaw), -math.radians(pitch))
         for yaw in (yaw_min, yaw_max)
         for pitch in (pitch_min, pitch_max)
     ]

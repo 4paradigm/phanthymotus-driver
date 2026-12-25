@@ -140,6 +140,7 @@ plugins:
     min_position_m: 0.4
     max_position_m: 0.65
     home_position_m: 0.6
+  head_face_follow: {enabled: true}
   head:
     enabled: true
     yaw_min_deg: -90.0

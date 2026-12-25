@@ -513,6 +513,10 @@ def build_plugins(config, namespace, device):
              "start": {"params": [], "description": "Check controller and feedback readiness"},
              "info": {"params": [], "description": "Read controller and feedback readiness"}}, "waist")
         plugins.append(ActuatorPlugin(device, "lifting", "Panther lifting position control", schema, device.lifting))
+    if on("head_face_follow"):
+        from core_bridge import output_topics
+        from head_face_follow import HeadFaceFollow
+        plugins.append(HeadFaceFollow(device, output_topics(namespace)["camera_color"]["topic"]))
     if on("head"):
         head_limits = device.schema_joint_limits_deg() or {}
         try:
@@ -533,7 +537,7 @@ def build_plugins(config, namespace, device):
                          "description": f"[{yaw_min:g}, {yaw_max:g}] deg; +left, -right"},
              "pitch_deg": {"type": "number", "minimum": pitch_min,
                            "maximum": pitch_max,
-                           "description": f"[{pitch_min:g}, {pitch_max:g}] deg; +down, -up"},
+                           "description": f"[{pitch_min:g}, {pitch_max:g}] deg; +up, -down"},
              "speed": {"type": "string", "enum": ["low", "high"], "default": "high",
                        "description": f"low={enabled['head'].get('low_speed_deg_s', 10.0):g} deg/s; high={enabled['head'].get('high_speed_deg_s', 20.0):g} deg/s"}},
             {"look": {"params": ["yaw_deg", "pitch_deg", "speed"], "description": "Move smoothly to a pan/tilt target"},

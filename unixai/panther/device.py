@@ -1819,7 +1819,7 @@ class PantherDevice:
         yaw_min, yaw_max, pitch_min, pitch_max = effective_head_cfg_bounds_deg(cfg)
         configured_limits = {
             HEAD_JOINTS[0]: (math.radians(yaw_min), math.radians(yaw_max)),
-            HEAD_JOINTS[1]: (math.radians(pitch_min), math.radians(pitch_max)),
+            HEAD_JOINTS[1]: (-math.radians(pitch_max), -math.radians(pitch_min)),
         }
         effective_limits = intersect_joint_limits(HEAD_JOINTS, configured_limits, urdf_limits)
         return current, cfg, effective_limits
@@ -1864,11 +1864,12 @@ class PantherDevice:
         current, cfg, effective_limits = self._head_preflight("head")
         if action == "home":
             home_yaw_deg, home_pitch_deg = head_home_pose_deg(cfg)
-            target = [math.radians(home_yaw_deg), math.radians(home_pitch_deg)]
+            target = [math.radians(home_yaw_deg), -math.radians(home_pitch_deg)]
         else:
             target = head_target_from_degrees(args, current)
         yaw_min, yaw_max, pitch_min, pitch_max = effective_head_cfg_bounds_deg(cfg)
-        target_deg = [math.degrees(value) if value is not None else None for value in target]
+        target_deg = [math.degrees(value) * sign if value is not None else None
+                      for value, sign in zip(target, (1, -1))]
         if target_deg[0] is not None and not yaw_min <= target_deg[0] <= yaw_max:
             raise ValueError(f"yaw_deg must be in [{yaw_min}, {yaw_max}]")
         if target_deg[1] is not None and not pitch_min <= target_deg[1] <= pitch_max:
@@ -1901,7 +1902,7 @@ class PantherDevice:
         )
         return {"state": "queued", "action_id": action_id,
                 "action": action, "speed": speed_name, "speed_deg_s": speed_deg_s,
-                "yaw_deg": math.degrees(target[0]), "pitch_deg": math.degrees(target[1])}
+                "yaw_deg": math.degrees(target[0]), "pitch_deg": -math.degrees(target[1])}
 
     def _run_head_motion(self, active: dict, start: list[float], target: list[float]) -> None:
         from std_msgs.msg import Float64MultiArray
@@ -1912,7 +1913,7 @@ class PantherDevice:
         status = "completed"
         result = {"action": active["action"], "speed": active["speed"],
                   "speed_deg_s": active["speed_deg_s"],
-                  "yaw_deg": math.degrees(target[0]), "pitch_deg": math.degrees(target[1])}
+                  "yaw_deg": math.degrees(target[0]), "pitch_deg": -math.degrees(target[1])}
         try:
             for index in range(1, steps + 1):
                 if active["stop"].wait(1.0 / rate):
@@ -1929,6 +1930,10 @@ class PantherDevice:
                 if self._head_active is active:
                     self._head_active = None
             _notify_completion(active["action_id"], status, result, "head")
+
+    def finish_face_follow(self, ident, status, result):
+        self._head_gesture_gate.wait(ident, timeout=3.0)
+        _notify_completion(ident, status, result, 'head_face_follow')
 
     def head_gesture_response_sent(self, action_id) -> None:
         if isinstance(action_id, AdmittedAction):

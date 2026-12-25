@@ -416,7 +416,7 @@ Motion-card angles are exposed in degrees. The ROS messages and live URDF still
 use radians, so conversion happens only at the robot boundary. The head mapping
 follows physical-robot testing rather than the vendor URDF axis labels:
 `yaw_deg` controls the first head channel (`joint_head0`) and `pitch_deg`
-controls the second (`joint_head1`). Both `head` and `head_gesture` serialize
+controls the second (`joint_head1`). Card pitch is positive up and negative down; the controller uses the opposite sign. The default card range −86° to +20° maps to −20° to +86° on the controller. Both `head` and `head_gesture` serialize
 stopping the previous head worker, waiting for it to exit, and starting the
 replacement under `_head_arb_lock` after input/limit validation; if a prior head
 worker has not finished stopping within the join timeout, the new command is
@@ -619,3 +619,15 @@ image reference, and starts it as an isolated Compose project.
 
 
 Joint skeleton preview publishes up to 30Hz, bounded by the actual `/joint_states` arrival rate. Each message is a measured pose; no interpolation or predicted lift positions are generated. The matching Core skeleton relay uses latest-only buffering for a slow viewer.
+
+## Panther 头部人脸跟随（head_face_follow）
+
+画布接线：`camera_color → vop → head_face_follow`。VOP 打开 `publish_bbox` 并识别 `person`。使用同一台机器的 640×480 RGB；跟随卡片内部读取同源画面与 `/unixai_panther/panther/camera/rgb/objects`。不需要额外拖入 `head` 或 `decision_core`。
+
+`start` 绑定输入，`follow` 开始，`info` 查询，`pause` 停止追加位置目标并保留绑定，`stop` 解除绑定。暂停不会回零，也不会撤回已发送的目标。与 head 和 head_gesture 共用头部工作线程；已有动作时跟随拒绝启动，新手动动作可替换跟随。
+
+VOP 人体框只用于筛选，OpenCV 正脸中心决定转动方向。初选靠近画面中心的脸，随后按空间连续性关联；多人接近时等待，不识别身份。连续两次定位后进入 tracking。无脸进入 waiting_face；输入超 450 ms 进入 waiting_for_data。侧脸、背面和遮挡可能导致丢失，重新捕获时可能换人。VOP 使用发布时间扣除推理耗时估计观测时间，与 RGB 接收时间容差 250 ms，并非硬件帧同步。
+
+跟随使用 head 高速档 `high_speed_deg_s`（默认 20°/s），保留 2° 前瞻限制。水平死区为半宽的 4.5%，竖直死区为半高的 7%。人脸偏左时增加 yaw，偏右时减小 yaw。两轴独立限幅；`info.yaw_limit` 为 `left` 或 `right` 时表示该方向目标已被限位截断，俯仰仍可跟随。`speed_deg_s` 表示指令速度上限。
+
+实机验收待完成：记录镜像、话题频率、关节与图像时间；分别测试左右上下移动时偏差是否减小、居中抖动、多人交叉、遮挡、断流、暂停、手动接管和限位附近动作。阈值为初始工程值。
