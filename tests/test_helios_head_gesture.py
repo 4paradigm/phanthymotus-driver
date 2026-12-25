@@ -1115,6 +1115,98 @@ def test_slow_power_reply_is_not_lost_during_heartbeat():
     assert not session.pending
 
 
+@pytest.mark.parametrize("reason", ["iNex planner is busy", "Missing or stale iNex feedback"])
+def test_rejected_gesture_does_not_fail_later_teardown(monkeypatch, configured_core, timed_session, reason):
+    driver = enabled_driver()
+    complete = capture_completion(monkeypatch)
+    timed_session.check.side_effect = RuntimeError(reason)
+    action = driver.dispatch("nod", {"confirm_motion": True})
+    worker = driver.worker
+    driver.response_sent(action["action_id"])
+    action_id, status, result = complete()
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert (action_id, status, result["error"]) == (action["action_id"], "error", reason)
+    timed_session.move.assert_not_awaited()
+    for _ in range(2):
+        assert driver.dispatch("info", {})["state"] == "ready"
+        assert driver.dispatch("stop", {}) == {"state": "idle"}
+
+
+@pytest.mark.parametrize("failure", [None, "halt", "release"])
+def test_stop_confirmation_does_not_wait_for_lease_or_acp(
+    monkeypatch, configured_core, mock_head_socket, failure,
+):
+    gate = threading.Lock()
+    driver = enabled_driver(motion_gate=gate)
+    session = InexHeadSession(None, threading.Event())
+    session.owned = True
+    session.acquire_control = AsyncMock()
+    session.fresh = Mock(return_value=True)
+    session.check = Mock(return_value=False)
+    session.head_angles_deg = Mock(return_value=[0, 0])
+    session.head_limits = AsyncMock(return_value=head.HEAD_MODEL_LIMITS_DEG)
+    session.ensure_head_power = AsyncMock()
+    monkeypatch.setattr(head, "InexHeadSession", lambda *_: session)
+    snapshots = {}
+
+    def observe(phase):
+        snapshots[phase] = (
+            driver.dispatch("stop", {}), driver.dispatch("info", {}), gate.locked(),
+            driver.dispatch("reset", {"confirm_motion": True}),
+        )
+
+    async def move(*args):
+        session.motion_requested = True
+        observe("moving")
+        raise head.HeadMotionCancelled("Head action cancelled")
+
+    async def halt():
+        observe("braking")
+        if failure == "halt":
+            raise TimeoutError()
+
+    async def release():
+        # Sample inside the pending RPC, independent of wall clock and CI load.
+        observe("release")
+        if failure == "release":
+            raise TimeoutError()
+
+    async def notify(action_id, status, result, **kwargs):
+        observe("acp")
+        snapshots["outcome"] = (action_id, status, result)
+
+    session.move, session.halt, session.release_lease = move, halt, release
+    monkeypatch.setattr(head, "notify_completion", notify)
+    action = driver.dispatch("nod", {"confirm_motion": True, "cycles": 1})
+    worker = driver.worker
+    driver.response_sent(action["action_id"])
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    action_id, status, result = snapshots["outcome"]
+    assert action_id == action["action_id"]
+    assert status == ("error" if failure else "cancelled")
+    for phase in ("moving", "braking", "release", "acp"):
+        stop, info, locked, retry = snapshots[phase]
+        assert locked == (phase != "acp")
+        assert "already running" in retry["error"]
+        if phase in ("moving", "braking"):
+            assert stop["state"] == info["state"] == "stopping"
+        elif failure == "halt" or (failure == "release" and phase == "acp"):
+            assert stop["state"] == info["state"] == "error"
+        else:
+            for reply in (stop, info):
+                assert reply["state"] == "idle"
+                assert reply["cleanup_pending"] is True
+                assert type(reply["action_id"]) is str and reply["action_id"] == action_id
+    if failure:
+        assert driver.dispatch("stop", {}) == {"state": "error", "error": result["error"]}
+        assert driver.dispatch("info", {})["error"] == result["error"]
+    else:
+        assert driver.dispatch("stop", {}) == {"state": "idle"}
+        assert driver.dispatch("info", {})["state"] == "ready"
+
+
 @pytest.mark.parametrize(("interrupt", "power_case"), [
     (None, "already_powered"),
     ("stop", "already_powered"),
@@ -1215,6 +1307,11 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
                 return
             elif method == "session/release":
                 assert params == {}
+                if interrupt == "stop_after_load":
+                    assert "plan/cancel" in sent
+                    assert driver.dispatch("info", {})["state"] == "idle"
+                elif interrupt == "cancel_rejected":
+                    assert "未确认头部路点已清除" in driver.dispatch("info", {})["error"]
                 # The HMI can notify loss of ownership before acknowledging release.
                 self.pending.append({"method": "session/control", "params": {"mine": False}})
                 if release_error == "timeout":
@@ -1236,6 +1333,7 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
             elif method == "plan/cancel":
                 assert params == {"part": 3}
                 assert self.loaded == [0, 12] and not motions
+                assert driver.dispatch("info", {})["state"] == "stopping"
                 result = {"error_code": 1 if interrupt == "cancel_rejected" else 0}
             elif method == "robot/start_joint_waypoint_path":
                 assert params == {"part": 3, "loop": 0}
@@ -1302,6 +1400,8 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
         assert status == receipt["state"] == "error"
         assert "控制权已转移" in receipt["error"]
         assert "未确认头部停止" in receipt["error"]
+        assert driver.dispatch("stop", {}) == {"state": "error", "error": receipt["error"]}
+        assert driver.dispatch("info", {})["error"] == receipt["error"]
         assert sent[-1] == "robot/start_joint_waypoint_path"
         assert motions == [[0, 12]]
         return

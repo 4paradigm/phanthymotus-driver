@@ -136,6 +136,10 @@ class HeadMotionCancelled(RuntimeError):
     """The operator stopped the gesture before it completed."""
 
 
+class HeadCleanupError(RuntimeError):
+    """A stop, queued waypoint or control lease still needs operator attention."""
+
+
 def completion_callback():
     endpoint = os.environ.get("AGENT_CORE_URL", "https://127.0.0.1:15678").rstrip("/")
     cert = os.getenv("AGENT_CORE_CA_CERT")
@@ -199,9 +203,9 @@ class InexHeadSession(InexSocketSession):
     def control_transferred(self):
         self.owned = False
         if self.motion_requested:
-            raise RuntimeError("iNex 控制权已转移，未确认头部停止，请立即在 HMI 核对头部状态")
+            raise HeadCleanupError("iNex 控制权已转移，未确认头部停止，请立即在 HMI 核对头部状态")
         if self.load_state:
-            raise RuntimeError("iNex 控制权已转移，未确认头部路点已清除，请在 HMI 核对，勿续跑")
+            raise HeadCleanupError("iNex 控制权已转移，未确认头部路点已清除，请在 HMI 核对，勿续跑")
         raise RuntimeError("iNex 控制权已转移，请在 HMI 核对头部状态")
 
     async def receive(self, timeout):
@@ -243,13 +247,13 @@ class InexHeadSession(InexSocketSession):
         try:
             status = await self.rpc("session/status", {}, timeout=RPC_REPLY_TIMEOUT_S)
         except Exception as exc:
-            raise RuntimeError("未确认 iNex 控制权归属，请在 HMI 核对") from exc
+            raise HeadCleanupError("未确认 iNex 控制权归属，请在 HMI 核对") from exc
         if status.get("mine") is True and status.get("held") is True:
             self.owned = True
         elif status.get("mine") is False and type(status.get("held")) is bool:
             self.require_available_control(status)
         else:
-            raise RuntimeError("未确认 iNex 控制权归属，请在 HMI 核对")
+            raise HeadCleanupError("未确认 iNex 控制权归属，请在 HMI 核对")
 
     def check(self, *, require_power=True):
         if self.cancelled.is_set():
@@ -452,7 +456,7 @@ class InexHeadSession(InexSocketSession):
             raise InexRpcError("iNex rejected head waypoint cancellation")
         self.load_state = None
 
-    async def close(self):
+    async def close(self, on_motion_end=None):
         if self.acquire_unconfirmed:
             await self._reconcile_acquire()
         if not self.owned:
@@ -464,21 +468,27 @@ class InexHeadSession(InexSocketSession):
                 await self.halt()
             elif self.load_state:
                 await self._cancel_loaded_waypoint()
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             if self.motion_requested:
                 logger.error("Head robot/halt failed: %s", scrub(str(exc)) or type(exc).__name__)
                 failures.append("未确认头部停止，请立即在 HMI 核对头部状态")
             else:
                 logger.error("Head plan/cancel failed: %s", scrub(str(exc)) or type(exc).__name__)
                 failures.append("未确认头部路点已清除，请在 HMI 核对，勿续跑")
+            if on_motion_end is not None:
+                on_motion_end(failures[0])
+        else:
+            # Report confirmed inactivity before the potentially slow lease RPC.
+            if on_motion_end is not None:
+                on_motion_end()
         finally:
             try:
                 await self.release_lease()
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
                 logger.error("Head control release failed: %s", scrub(str(exc)) or type(exc).__name__)
                 failures.append("未确认 iNex 控制权已释放，请在 HMI 核对")
         if failures:
-            raise RuntimeError("。".join(failures))
+            raise HeadCleanupError("。".join(failures))
 
 
 class HeliosHead:
@@ -545,6 +555,20 @@ class HeliosHead:
         }}
         return definition
 
+    def _motion_ended(self, error=None):
+        # active_id still reserves the action slot through release and ACP delivery.
+        with self.lock:
+            self.cancelled = None
+            if error:
+                self.last_error = error
+
+    def _inactive_status(self):
+        if self.last_error:
+            return {"state": "error", "error": self.last_error}
+        if self.active_id is not None:
+            return {"state": "idle", "cleanup_pending": True, "action_id": self.active_id}
+        return {"state": "idle"}
+
     def dispatch(self, action, args):
         if action == self.PREFIX:
             return self.get_tool()
@@ -562,8 +586,8 @@ class HeliosHead:
                 if self.cancelled is not None:
                     info.update(state="stopping" if self.cancelled.is_set() else "running",
                                 action_id=self.active_id)
-                elif self.last_error:
-                    info.update(state="error", error=self.last_error)
+                elif self.last_error or self.active_id is not None:
+                    info.update(self._inactive_status())
                 return info
         if action == "config":
             selection = args.get("head_control")
@@ -584,11 +608,9 @@ class HeliosHead:
                     # A plain ID correlates the stop with the original ACP
                     # result without opening its MCP response gate.
                     return {"state": "stopping", "action_id": self.active_id}
-                if self.last_error:
-                    return {"state": "error", "error": self.last_error}
-                if action == "cancel":
+                if action == "cancel" and not self.last_error:
                     return {"state": "idle", "reason": "no_active_motion"}
-                return {"state": "idle"}
+                return self._inactive_status()
         if action not in MOTION_ACTION_PARAMS:
             return {"error": "未知头部动作"}
         if args.get("confirm_motion") is not True:
@@ -611,7 +633,7 @@ class HeliosHead:
                 return {"error": "请在 Motus 卡片设置中启用 iNex 头部控制"}
             if self.completion_failed:
                 return {"error": COMPLETION_ERROR}
-            if self.cancelled is not None:
+            if self.active_id is not None:
                 return {"error": "Head action already running"}
             try:
                 callback = completion_callback()
@@ -660,7 +682,9 @@ class HeliosHead:
             status = "error"
             result = {**result, "error": type(exc).__name__}
         finally:
-            # execute() has released iNex control. A slow ACP reply must not hold the teaching lock.
+            # Also covers failures before a session existed or any motion was sent.
+            self._motion_ended()
+            # Lease cleanup has finished. A slow ACP reply must not hold the teaching lock.
             if self.motion_gate is not None:
                 self.motion_gate.release()
         # Only a successfully acknowledged callback may rearm motion.
@@ -677,7 +701,8 @@ class HeliosHead:
         finally:
             with self.lock:
                 self.completion_failed = completion_failed
-                self.last_error = result.get("error") if status == "error" else None
+                if status == "completed":
+                    self.last_error = None
                 self.active_id = None
                 self.cancelled = None
                 self.worker = None
@@ -792,11 +817,16 @@ class HeliosHead:
                                 raise TimeoutError(f"头部观察停留超时。{exc}") from exc
                 except Exception as exc:
                     failure = str(exc) or type(exc).__name__
+                    if isinstance(exc, HeadCleanupError):
+                        self._motion_ended(failure)
                     raise
                 finally:
                     try:
-                        await session.close()
+                        await session.close(self._motion_ended)
                     except RuntimeError as exc:
+                        message = f"{failure}。{exc}" if failure else str(exc)
+                        if isinstance(exc, HeadCleanupError):
+                            self._motion_ended(message)
                         if failure:
-                            raise RuntimeError(f"{failure}。{exc}") from exc
+                            raise RuntimeError(message) from exc
                         raise
