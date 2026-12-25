@@ -155,6 +155,24 @@ plugins:
   # VALIDATION.md); shake/scan bounds derive from bundled + live URDF limits.
   head_gesture:
     enabled: true
+  head_servo:
+    # Disabled by default and locked to dry_run until Panther /joint_states
+    # publish rate, observation/controller/feedback latency, effective
+    # speed/acceleration, low-speed stop distance, and axis signs are measured
+    # on hardware and recorded in VALIDATION.md, and a matching
+    # control/head_velocity producer (ActuCore Navi port 2 contract,
+    # 4paradigm/phanthymotus#476) is available on the target host.
+    enabled: false
+    dry_run: true
+    # Provisional / unmeasured dry-run limits (not measured on hardware yet):
+    # - expected_hz=10 Hz matches Navi default; max_wy/wz=0.34 rad/s stays below
+    #   head.high_speed_deg_s=20 deg/s (0.349 rad/s); acceleration and max_lead_deg
+    #   are conservative estimates pending hardware stop-distance measurement.
+    expected_hz: 10.0
+    max_wy_rad_s: 0.34
+    max_wz_rad_s: 0.34
+    angular_acceleration_rad_s2: 1.0
+    max_lead_deg: 5.0
 
   # Continuous 50 Hz arm servo remains disabled until watchdog/hold behavior
   # has been measured on Panther hardware.

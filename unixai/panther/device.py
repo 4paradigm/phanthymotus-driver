@@ -193,6 +193,7 @@ class PantherDevice:
         self._lock = threading.RLock()
         self._base_gate = threading.RLock()
         self._base_servo = None
+        self._head_servo = None
         self._controlled_spatial = None
         self._cache: dict[str, tuple[object, float]] = {}
         self._last_card_publish: dict[str, float] = {}
@@ -393,6 +394,15 @@ class PantherDevice:
             return
         if self._base_servo is not None:
             self._base_servo.stop()
+        if self._head_servo is not None:
+            head_stop = self._head_servo.stop()
+            if isinstance(head_stop, dict) and not head_stop.get("stop_confirmed"):
+                detail = head_stop.get("error") or "hold command could not be confirmed"
+                print(
+                    f"[head_servo] shutdown hold stop is unconfirmed ({detail}); "
+                    "last delivered head target may remain active",
+                    flush=True,
+                )
         base_cfg = self._cfg.get("plugins", {}).get("base_drive", {})
         stop_wait = (float(base_cfg.get("stop_match_timeout_s", 3.0))
                      + float(base_cfg.get("stop_publish_duration_s", 1.0)))
@@ -1059,14 +1069,14 @@ class PantherDevice:
                 self._drive_topic = selected
             publisher = self._drive_pub
         match_deadline = time.monotonic() + timeout_s
-        while not self._drive_publisher_matched(publisher) and time.monotonic() < match_deadline:
+        while not self._publisher_matched(publisher) and time.monotonic() < match_deadline:
             time.sleep(0.05)
-        if not self._drive_publisher_matched(publisher):
+        if not self._publisher_matched(publisher):
             raise RuntimeError(f"Panther base publisher did not match a subscriber on {selected}")
         return selected, self._drive_topic_status()
 
     @staticmethod
-    def _drive_publisher_matched(publisher) -> bool:
+    def _publisher_matched(publisher) -> bool:
         try:
             return publisher is not None and publisher.get_subscription_count() > 0
         except Exception:
@@ -1103,7 +1113,7 @@ class PantherDevice:
                     return
                 publisher = self._drive_pub
                 topic = self._drive_topic
-            if not self._drive_publisher_matched(publisher):
+            if not self._publisher_matched(publisher):
                 if request.get("publish_while_unmatched") and publisher is not None:
                     try:
                         publisher.publish(Twist())
@@ -1118,7 +1128,7 @@ class PantherDevice:
                 with self._drive_lock:
                     if self._drive_stop_request is not request:
                         return
-                if not self._drive_publisher_matched(publisher):
+                if not self._publisher_matched(publisher):
                     sent = 0
                     break
                 try:
@@ -1189,7 +1199,7 @@ class PantherDevice:
             if not fresh(received, 3.) or not states or states.get("movebase3_drive_controller") != "active":
                 raise RuntimeError("base controller state is stale or inactive")
         with self._drive_lock:
-            matched = self._drive_publisher_matched(self._drive_pub)
+            matched = self._publisher_matched(self._drive_pub)
             if moving and (not matched or self._closed):
                 raise RuntimeError("base command subscriber disappeared or device is closing")
             if self._drive_pub is not None:
@@ -1252,7 +1262,7 @@ class PantherDevice:
                         if generation != self._drive_generation:
                             return
                         publisher = self._drive_pub
-                        if not self._drive_publisher_matched(publisher):
+                        if not self._publisher_matched(publisher):
                             subscriber_lost = True
                         else:
                             subscriber_lost = False
@@ -1776,6 +1786,97 @@ class PantherDevice:
                 "limits_m": [minimum, maximum], "limit_source": limit_source,
                 "joint_name": joint_name}
 
+    def head_check_available(self, owner: str) -> None:
+        """Called under _head_arb_lock: prevent head cards from fighting."""
+        if getattr(self, "_closed", False):
+            raise RuntimeError("Panther device is closing")
+        head_servo = getattr(self, "_head_servo", None)
+        if owner != "head_servo" and head_servo is not None and head_servo.reserved:
+            raise RuntimeError("head_servo owns the head; confirm its hold stop first")
+        with self._head_lock:
+            head_active = self._head_active is not None
+        if owner != "head" and head_active:
+            raise RuntimeError("explicit head motion is still active; call stop first")
+
+    def head_servo_prepare(self, dry_run: bool = False, max_age_s: float = 0.5) -> None:
+        if not dry_run:
+            self._ensure_motion_ready()
+            self._require_controller("head_forward_position_controller")
+            self.head_servo_state(dry_run=False, max_age_s=max_age_s)
+            if not self._publisher_matched(self._head_pub):
+                raise RuntimeError("head command publisher has no matched subscriber")
+
+    def head_servo_state(self, *, dry_run: bool = False, max_age_s: float = 0.5):
+        cfg = self._cfg["plugins"].get("head", {})
+        model_limits_deg = (
+            self.schema_joint_limits_deg()
+            if getattr(self, "_model_joint_limits", None)
+            else None
+        )
+        yaw_min, yaw_max, pitch_min, pitch_max = effective_head_cfg_bounds_deg(
+            cfg, model_limits_deg
+        )
+        cfg_limits = {
+            HEAD_JOINTS[0]: (math.radians(yaw_min), math.radians(yaw_max)),
+            HEAD_JOINTS[1]: (math.radians(pitch_min), math.radians(pitch_max)),
+        }
+        joint_msg, received = self._get("joints")
+        measured = None
+        measured_stale = False
+        if joint_msg is not None and fresh(received, max_age_s):
+            current = {name: value for name, value in zip(joint_msg.name, joint_msg.position)}
+            if all(name in current for name in HEAD_JOINTS):
+                measured = (
+                    finite_number(current[HEAD_JOINTS[0]], f"current.{HEAD_JOINTS[0]}"),
+                    finite_number(current[HEAD_JOINTS[1]], f"current.{HEAD_JOINTS[1]}"),
+                )
+        if measured is None:
+            if not dry_run:
+                raise RuntimeError(
+                    f"fresh /joint_states (<= {max_age_s:g}s) with head joints is required for head_servo"
+                )
+            measured_stale = True
+            measured = (0.0, 0.0)
+
+        with self._lock:
+            live_limits = dict(self._joint_limits)
+        effective = {}
+        for name in HEAD_JOINTS:
+            c_lo, c_hi = cfg_limits[name]
+            if name in live_limits:
+                l_lo, l_hi = live_limits[name]
+                lo, hi = max(c_lo, l_lo), min(c_hi, l_hi)
+            elif not dry_run:
+                raise RuntimeError(f"live URDF limits are required for {name}")
+            else:
+                lo, hi = c_lo, c_hi
+            if lo > hi:
+                raise RuntimeError(f"configured and live URDF limits do not overlap for {name}")
+            effective[name] = (lo, hi)
+        return measured, (effective[HEAD_JOINTS[0]], effective[HEAD_JOINTS[1]]), measured_stale
+
+    def head_servo_publish(
+        self, yaw_rad: float, pitch_rad: float, *, moving: bool = True
+    ) -> bool:
+        """Publish a bounded head position target on domain 0."""
+        if moving:
+            self._ensure_motion_ready()
+            states, received = self._get("controllers")
+            # _poll_controllers runs on a 1.0 s timer; use the same 3.0 s bound
+            # as servo_publish instead of /joint_states' tighter feedback age.
+            if (not fresh(received, 3.0) or not states
+                    or states.get("head_forward_position_controller") != "active"):
+                raise RuntimeError("head controller state is stale or inactive")
+        matched = self._publisher_matched(self._head_pub)
+        if moving and (not matched or self._closed):
+            raise RuntimeError("head command subscriber disappeared or device is closing")
+        if self._head_pub is not None:
+            from std_msgs.msg import Float64MultiArray
+            message = Float64MultiArray()
+            message.data = [float(yaw_rad), float(pitch_rad)]
+            self._head_pub.publish(message)
+        return matched
+
     def _head_info(self, card_name: str) -> dict:
         with self._head_lock:
             active = ({key: self._head_active[key] for key in
@@ -1796,10 +1897,11 @@ class PantherDevice:
                 "limits_loaded": True, "controllers": states}
 
     def _head_preflight(
-        self, plugin_name: str
+        self, plugin_name: str, *, ensure_ready: bool = True
     ) -> tuple[dict[str, float], dict, dict[str, tuple[float, float]]]:
         """Validate readiness, controller, fresh joints, and effective head limits."""
-        self._ensure_motion_ready()
+        if ensure_ready:
+            self._ensure_motion_ready()
         self._require_controller("head_forward_position_controller")
         joint_msg, received = self._get("joints")
         if joint_msg is None or not fresh(received):
@@ -1855,13 +1957,32 @@ class PantherDevice:
 
     def head(self, args: dict) -> dict:
         action = args.get("action", "look")
+        if action in ("look", "home"):
+            self._ensure_motion_ready()
+        with self._head_arb_lock:
+            head_servo = getattr(self, "_head_servo", None)
+            if action in ("stop", "cancel"):
+                result = self._head_impl(args)
+                if head_servo is not None:
+                    result["head_servo"] = head_servo.pause_for_explicit_command(
+                        require_confirmed=False
+                    )
+                return result
+            if action in ("look", "home"):
+                if head_servo is not None:
+                    head_servo.pause_for_explicit_command(require_confirmed=True)
+                self.head_check_available("head")
+            return self._head_impl(args)
+
+    def _head_impl(self, args: dict) -> dict:
+        action = args.get("action", "look")
         if action in ("start", "info"):
             return self._head_info("head")
         if action in ("stop", "cancel"):
             return self._stop_head("cancelled_by_request", wait_s=5.0)
         if action not in ("look", "home"):
             raise ValueError(f"unsupported head action: {action}")
-        current, cfg, effective_limits = self._head_preflight("head")
+        current, cfg, effective_limits = self._head_preflight("head", ensure_ready=False)
         if action == "home":
             home_yaw_deg, home_pitch_deg = head_home_pose_deg(cfg)
             target = [math.radians(home_yaw_deg), math.radians(home_pitch_deg)]
@@ -1935,8 +2056,12 @@ class PantherDevice:
             self._head_gesture_gate.release(str(action_id))
 
     def _start_head_worker(self, active: dict, target, args: tuple, name: str) -> None:
-        """Atomically stop any active head worker, wait for exit, and start its replacement."""
+        """Atomically pause head_servo, stop any active head worker, and start its replacement."""
         with self._head_arb_lock:
+            head_servo = getattr(self, "_head_servo", None)
+            if head_servo is not None:
+                head_servo.pause_for_explicit_command(require_confirmed=True)
+            self.head_check_available("head")
             stopped = self._stop_head("replaced_by_new_command", wait_s=5.0)
             if stopped.get("state") == "stopping":
                 raise RuntimeError("previous head motion is still stopping; call stop and retry")
@@ -1973,7 +2098,14 @@ class PantherDevice:
         if action in ("start", "info"):
             return self._head_info("head_gesture")
         if action in ("stop", "cancel"):
-            return self._stop_head("cancelled_by_request", wait_s=5.0)
+            with self._head_arb_lock:
+                result = self._stop_head("cancelled_by_request", wait_s=5.0)
+                head_servo = getattr(self, "_head_servo", None)
+                if head_servo is not None:
+                    result["head_servo"] = head_servo.pause_for_explicit_command(
+                        require_confirmed=False
+                    )
+                return result
         if action not in HEAD_GESTURE_ACTIONS:
             raise ValueError(f"unsupported head_gesture action: {action}")
         current, cfg, effective_limits = self._head_preflight("head_gesture")
