@@ -88,6 +88,10 @@ def external_status(topic="/go2/ext_camera/usb_one/rgb"):
 
 class CaptureHarness(unittest.TestCase):
     def setUp(self):
+        # ExtCameraPlugin imports the stereo dimensions when handling info.
+        realsense = mock.patch.dict(sys.modules, {"realsense": types.SimpleNamespace(WIDTH=640, HEIGHT=480)})
+        realsense.start()
+        self.addCleanup(realsense.stop)
         self.directory = tempfile.TemporaryDirectory()
         self.executor = mock.Mock()
         self.plugin = capture.VisionCapturePlugin({"output_dir": self.directory.name}, "go2", self.executor)
