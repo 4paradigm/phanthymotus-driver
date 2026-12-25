@@ -314,18 +314,24 @@ class ExtMicPlugin:
         with self._lock:
             options = list(self._options) or [{"const": "", "title": "未检测到可用麦克风（接入 USB 或开启蓝牙配对后自动刷新）"}]
             help_text = self._help_text
+        actions = {
+            "start": (["device_index", "auto_unmute"], "启动外接麦克风采集并发布 audio/pcm-16k 音频流"),
+            "stop": ([], "停止外接麦克风采集并释放设备"),
+            "info": ([], "查询麦克风运行状态、输出 topic 与可用设备"),
+        }
+        schema = action_schema(
+            actions,
+            {
+                "device_index": {"type": "string", "description": "麦克风设备标识（usb:<source> 或 bt:<MAC>），留空使用实例配置或首台设备"},
+                "auto_unmute": {"type": "boolean", "description": "启动时临时解除该音源静音，停止时恢复"},
+            },
+        )
         return {
             "name": self.PREFIX,
             "type": "sensor",
             "multiInstance": True,
             "description": "Jetson Orin 外接麦克风（USB / 蓝牙），按实例输出标准 16kHz 单声道 PCM 音频流（audio/pcm-16k）。",
-            "inputSchema": {
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": {"type": "string", "enum": ["start", "stop", "info"]},
-                },
-            },
+            "inputSchema": schema,
             "configSchema": {
                 "type": "object",
                 "properties": {

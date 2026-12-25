@@ -361,6 +361,67 @@ class PulseAudioCoordinatorTests(unittest.TestCase):
             release_a.set()
             worker.join(timeout=2.0)
 
+    def test_concurrent_pair_on_same_mac_is_serialized_and_runs_once(self):
+        import threading
+
+        mac = "AA:BB:CC:DD:EE:99"
+        entered = threading.Event()
+        release = threading.Event()
+        state = {"paired": False, "connected": False, "pair_calls": 0}
+
+        class _Pulse:
+            def has_bluetooth_module(self):
+                return True
+
+            def list_cards(self):
+                return []
+
+            def list_sources(self):
+                return []
+
+            def list_sinks(self):
+                return []
+
+        class _Bt:
+            def check_readiness(self):
+                return BluetoothReadiness(available=True, adapter_found=True, adapter_powered=True, bluetoothd_audio_enabled=True)
+
+            def list_devices(self):
+                if not state["paired"]:
+                    return []
+                return [
+                    BluetoothAudioDevice(
+                        address=mac,
+                        name="Combo",
+                        paired=state["paired"],
+                        trusted=state["paired"],
+                        connected=state["connected"],
+                        supports_mic=True,
+                        supports_speaker=True,
+                    )
+                ]
+
+            def pair_and_connect(self, target, **kwargs):
+                state["pair_calls"] += 1
+                entered.set()
+                release.wait(timeout=2.0)
+                state["paired"] = True
+                state["connected"] = True
+                return self.list_devices()[0]
+
+        coord = AudioCoordinator({}, pulse=_Pulse(), bluetooth=BluetoothAudioManager({}, backend=_Bt()))
+        results = []
+        t1 = threading.Thread(target=lambda: results.append(coord._ensure_bt_connected_serialized(mac)), daemon=True)
+        t2 = threading.Thread(target=lambda: results.append(coord._ensure_bt_connected_serialized(mac)), daemon=True)
+        t1.start()
+        self.assertTrue(entered.wait(timeout=1.0))
+        t2.start()
+        release.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(state["pair_calls"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

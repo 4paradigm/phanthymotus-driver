@@ -1326,7 +1326,12 @@ class ExtCameraPlugin:
                 },
             },
             "topic_in": [],
-            "topic_out": [{"desc": "当前所选通道视频流；具体 topic 与 format（image/jpeg 或 image/depth-zlib）由实例 info 返回"}],
+            "topic_out": [{
+                "desc": (
+                    "外接相机当前通道视频流；因多实例可分别选择 rgb/infrared (image/jpeg) 或 depth (image/depth-zlib)，"
+                    "工具级不写死单一 format，Agent Core 运行时按实例 info 返回的 topic 与 format 渲染。"
+                )
+            }],
         }
 
     def _topic_entry(self, instance_id: str, channel: str) -> list[dict[str, str]]:

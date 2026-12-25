@@ -451,6 +451,7 @@ class AudioCoordinator:
         self._bt_prev_profile: dict[str, str] = {}
         self._bt_speaker_rebind: dict[str, dict[str, Callable[[PulseEndpoint], None]]] = {}
         self._bt_card_locks: dict[str, threading.Lock] = {}
+        self._bt_pair_locks: dict[str, threading.Lock] = {}
         self._bt_pair_tasks: dict[str, threading.Thread] = {}
         self._bt_pair_status: dict[str, dict[str, Any]] = {}
         self._listeners: list[Callable[[], None]] = []
@@ -740,7 +741,7 @@ class AudioCoordinator:
         bt_diag = self.bluetooth_audio_diagnostics()
         if not bt_diag["bluetooth_ready"]:
             raise RuntimeError("；".join(bt_diag["warnings"]) or "宿主机蓝牙音频未就绪")
-        dev = self.bluetooth.ensure_paired_and_connected(target)
+        dev = self._ensure_bt_connected_serialized(target)
         return {"paired": dev.paired, "connected": dev.connected, "address": dev.address, "name": dev.name}
 
     def trigger_bluetooth_pair_async(self, device_id: str) -> dict[str, Any] | None:
@@ -764,7 +765,7 @@ class AudioCoordinator:
 
             def _worker():
                 try:
-                    dev = self.bluetooth.ensure_paired_and_connected(target)
+                    dev = self._ensure_bt_connected_serialized(target)
                     with self._lock:
                         self._bt_pair_status[target] = {
                             "state": "connected" if dev.connected else "paired",
@@ -830,6 +831,22 @@ class AudioCoordinator:
                 lock = threading.Lock()
                 self._bt_card_locks[mac] = lock
             return lock
+
+    def _pair_lock(self, mac: str) -> threading.Lock:
+        with self._lock:
+            lock = self._bt_pair_locks.get(mac)
+            if lock is None:
+                lock = threading.Lock()
+                self._bt_pair_locks[mac] = lock
+            return lock
+
+    def _ensure_bt_connected_serialized(self, mac: str) -> BluetoothAudioDevice:
+        """Serialize BlueZ pair/connect per MAC so concurrent cards do not race on the same headset."""
+        with self._pair_lock(mac):
+            known = self.bluetooth.get_known_device(mac)
+            if known is not None and known.paired and known.connected:
+                return known
+            return self.bluetooth.ensure_paired_and_connected(mac)
 
     def release_mic(self, device_id: str, instance_id: str) -> None:
         try:
@@ -924,10 +941,9 @@ class AudioCoordinator:
         if not bt_diag["bluetooth_ready"]:
             raise RuntimeError("；".join(bt_diag["warnings"]) or "宿主机蓝牙音频未就绪")
 
-        # Perform BlueZ Pair/Trust/Connect outside the profile lock if needed.
-        known = self.bluetooth.get_known_device(mac)
-        if known is None or not (known.paired and known.connected):
-            self.bluetooth.ensure_paired_and_connected(mac)
+        # Serialize BlueZ Pair/Trust/Connect per MAC outside the profile card lock so
+        # two cards starting on the same unpaired headset do not invoke Pair() twice.
+        self._ensure_bt_connected_serialized(mac)
 
         # Serialize PulseAudio profile operations per Bluetooth MAC only; never hold
         # the coordinator-wide self._lock across blocking pactl subprocess waits.
