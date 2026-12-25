@@ -214,7 +214,8 @@ def _board(step, agent_path, key, identity):
     except ValueError:
         raise HelperSetupError('board_answer_invalid') from None
     if (not isinstance(found, dict) or not isinstance(found.get('digest'), str)
-            or not isinstance(found.get('port'), str) or not isinstance(found.get('token'), str)):
+            or not isinstance(found.get('port'), str) or not isinstance(found.get('token'), str)
+            or not (found.get('pid') == '' or type(found.get('pid')) is int)):
         raise HelperSetupError('board_answer_invalid')
     return found
 

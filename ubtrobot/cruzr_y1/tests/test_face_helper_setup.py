@@ -324,6 +324,9 @@ class HowTheDriverLogsIn(BoardCase):
     def test_an_answer_that_is_not_what_the_agent_would_say_is_reported_without_its_content(self):
         run = self.through_ssh(0, b'')
         for printed in (b'<html>maintenance</html>', json.dumps({'token': TOKEN, 'digest': 5, 'port': 'free'}).encode(),
+                        # A reply without the number of the helper's process is not one to go by.
+                        json.dumps({'digest': 'none', 'port': 'free', 'token': ''}).encode(),
+                        json.dumps({'digest': 'none', 'port': 'free', 'token': '', 'pid': '731'}).encode(),
                         json.dumps([TOKEN]).encode()):
             with self.subTest(printed=printed):
                 run.return_value = subprocess.CompletedProcess((), 0, printed, b'')

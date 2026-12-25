@@ -432,6 +432,28 @@ class HelperSetUpTests(FaceCase):
             self.assertTrue(self.settled(card))
             self.assertEqual(('ready', 2), (card.dispatch('info', {})['helper'], set_up.call_count))
 
+    def test_a_set_up_that_fails_in_a_way_the_driver_has_no_reason_for_does_not_leave_the_card_waiting_forever(self):
+        os.remove(self.token)
+        card = self.card()
+        with patch.object(face, 'setup_helper', side_effect=KeyError('pid')) as broken:
+            card.dispatch('start', {})
+            self.assertTrue(self.settled(card))
+            # Not "setting up" any more: what raised is told, and a later start tries again.
+            self.assertEqual('not_set_up:setup_failed:KeyError', card.dispatch('info', {})['helper'])
+            with open(self.registry, 'w') as handle:
+                json.dump(['zz_x'], handle)
+            self.assertEqual('face_helper_not_set_up:setup_failed:KeyError',
+                             card.dispatch('delete', {'target': 'zz_x'})['error'])
+            self.assertEqual(['zz_x'], card.registered())
+            self.assertTrue(self.settled(card))
+        # Once when the card started, and once more because the delete needed the helper.
+        self.assertEqual(2, broken.call_count)
+        with patch.object(face, 'setup_helper', return_value=TOKEN) as set_up:
+            card.dispatch('start', {})
+            self.assertTrue(self.settled(card))
+            self.assertEqual('ready', card.dispatch('info', {})['helper'])
+        self.assertEqual(1, set_up.call_count)
+
     def test_a_failed_set_up_is_reported_by_upload_and_delete_without_a_stack_trace(self):
         os.remove(self.token)
         with open(self.registry, 'w') as handle:
@@ -813,7 +835,9 @@ class SettingsOfTheCardTests(FaceCase):
         # scope shared is what puts the form behind the button next to the card
         # in the canvas's list of cards; a password field is masked and left
         # out when a solution is packed.
-        self.assertEqual(('shared', 'password', 'string'), (board_key['scope'], board_key['format'], board_key['type']))
+        self.assertEqual(('shared', 'password', 'string', True),
+                         (board_key['scope'], board_key['format'], board_key['type'], board_key['x-sensitive']))
+        self.assertIs(True, definition['inputSchema']['properties']['board_key']['x-sensitive'])
         # The platform sends what was saved by calling the card's config action.
         self.assertIn('config', definition['inputSchema']['properties']['action']['enum'])
         self.assertEqual(['board_key'], definition['inputSchema']['x-action-params']['config']['params'])

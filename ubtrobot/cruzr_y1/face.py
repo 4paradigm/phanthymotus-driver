@@ -160,13 +160,21 @@ def helper_stand():
 
 
 def _set_up_helper():
-    """Set the helper up from the driver, and keep what became of it for info to tell."""
+    """Set the helper up from the driver, and keep what became of it for info to tell.
+
+    Whatever goes wrong, the card is left knowing that the helper is not set
+    up, so that the next start of the card tries again.
+    """
     global _helper_state
     try:
         from_driver_token()
     except HelperSetupError as exc:
         with _state_lock:
             _helper_state = 'not_set_up:' + exc.reason
+    except Exception as exc:
+        # A failure the driver has no reason of its own for: name what raised.
+        with _state_lock:
+            _helper_state = 'not_set_up:setup_failed:' + type(exc).__name__
     else:
         with _state_lock:
             _helper_state = 'ready'
@@ -245,31 +253,31 @@ def helper_gone():
 
 
 def helper(method, name, body=None):
-    for attempt in (1, 2):
-        token = helper_token()
-        request = urllib.request.Request(HELPER_URL + '/face/files' + ('/' + name if name else ''), data=body,
-                                         method=method, headers={'Authorization': 'Bearer ' + token,
-                                                                 'Content-Type': 'application/octet-stream'})
+    token = helper_token()
+    request = urllib.request.Request(HELPER_URL + '/face/files' + ('/' + name if name else ''), data=body,
+                                     method=method, headers={'Authorization': 'Bearer ' + token,
+                                                             'Content-Type': 'application/octet-stream'})
+    try:
+        with urllib.request.urlopen(request, timeout=HELPER_TIMEOUT) as response:
+            raw = response.read(64 * 1024)
+    except urllib.error.HTTPError as exc:
         try:
-            with urllib.request.urlopen(request, timeout=HELPER_TIMEOUT) as response:
-                raw = response.read(64 * 1024)
-        except urllib.error.HTTPError as exc:
-            try:
-                code = json.loads(exc.read(64 * 1024) or b'{}').get('error')
-            except (ValueError, AttributeError):
-                code = None
-            raise RuntimeError('face_helper_rejected:' + str(code or 'http_' + str(exc.code))) from None
-        except urllib.error.URLError as exc:
+            code = json.loads(exc.read(64 * 1024) or b'{}').get('error')
+        except (ValueError, AttributeError):
+            code = None
+        raise RuntimeError('face_helper_rejected:' + str(code or 'http_' + str(exc.code))) from None
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, ConnectionRefusedError) and helper_gone():
             # Nothing listens on the helper's port: with a reboot of the
-            # motion board the helper is gone. Its set-up is started again in
-            # the background, and only when nothing was sent, so that a
-            # transfer is never repeated; the call itself is refused.
-            if attempt == 1 and isinstance(exc.reason, ConnectionRefusedError) and helper_gone():
-                continue
-            raise RuntimeError('face_helper_unreachable:' + type(exc).__name__) from None
-        except OSError as exc:
-            raise RuntimeError('face_helper_unreachable:' + type(exc).__name__) from None
-        break
+            # motion board the helper is gone, and with it the use of its
+            # token. Nothing was sent, so nothing can be repeated: the set-up
+            # is started again in the background, and this call is refused,
+            # to be made again.
+            see_to_helper(again=True)
+            raise RuntimeError('face_helper_not_set_up:setting_up') from None
+        raise RuntimeError('face_helper_unreachable:' + type(exc).__name__) from None
+    except OSError as exc:
+        raise RuntimeError('face_helper_unreachable:' + type(exc).__name__) from None
     try:
         reply = json.loads(raw or b'{}')
     except ValueError:
@@ -366,7 +374,7 @@ class FacePlugin:
                       'description': '要上传的动画文件，mp4 格式。'},
               'name': {'type': 'string', 'pattern': '^[a-z0-9_]{0,32}$',
                        'description': '上传后的表情名称，只含小写字母、数字和下划线，不能与已有表情重名。留空时按文件名生成。'},
-              'board_key': {'type': 'string', 'format': 'password',
+              'board_key': {'type': 'string', 'format': 'password', 'x-sensitive': True,
                             'description': '登录运控板的私钥，在卡片的设置窗口里填写。'}})
         schema.update({'x-resource': 'face', 'x-is-dangerous': False})
         definition = tool('face', 'actuator', 'Y1 头部表情屏：按名称显示或删除表情，上传自定义表情动画，用 list 查询名称。急停或故障期间不更换表情。', schema)
@@ -375,7 +383,7 @@ class FacePlugin:
         # canvas. The private key is a secret: the field is masked, and never
         # packed into a shared solution.
         definition['configSchema'] = {'type': 'object', 'properties': {
-            'board_key': {'type': 'string', 'format': 'password', 'scope': 'shared',
+            'board_key': {'type': 'string', 'format': 'password', 'x-sensitive': True, 'scope': 'shared',
                           'description': '登录运控板的私钥。打开私钥文件，复制全部内容粘贴到这里，保存后卡片用它登录运控板、安装传送服务。'}}}
         return definition
 
