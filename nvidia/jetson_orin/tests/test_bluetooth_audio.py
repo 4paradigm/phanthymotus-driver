@@ -8,6 +8,7 @@ from nvidia.jetson_orin.bluetooth_audio import (
     BluetoothAudioDevice,
     BluetoothAudioManager,
     BluetoothReadiness,
+    DbusBluezBackend,
     UUID_AUDIO_SINK,
     UUID_HANDSFREE,
     classify_bt_device,
@@ -200,6 +201,38 @@ class BluetoothAudioTests(unittest.TestCase):
         paired = mgr.ensure_paired_and_connected("aa:bb:cc:dd:ee:03")
         self.assertTrue(paired.paired and paired.connected)
         self.assertEqual(backend.pair_calls, ["AA:BB:CC:DD:EE:03"])
+
+    def test_dbus_backend_scan_does_not_hold_lock_across_inquiry_wait(self):
+        import threading
+        import time
+
+        backend = DbusBluezBackend()
+        started = threading.Event()
+
+        def _fake_start():
+            started.set()
+            return "/org/bluez/hci0", True
+
+        def _fake_stop(adapter_path, was_started):
+            return []
+
+        backend._start_discovery_rpc = _fake_start
+        backend._stop_discovery_and_collect_rpc = _fake_stop
+
+        t = threading.Thread(target=lambda: backend.scan_devices(scan_timeout_s=3.0), daemon=True)
+        t.start()
+        self.assertTrue(started.wait(timeout=1.0))
+        try:
+            # Acquiring backend._lock while scan_devices is sleeping must succeed immediately.
+            t0 = time.monotonic()
+            acquired = backend._lock.acquire(timeout=0.3)
+            elapsed = time.monotonic() - t0
+            self.assertTrue(acquired)
+            backend._lock.release()
+            self.assertLess(elapsed, 0.3)
+        finally:
+            backend._scan_interrupt.set()
+            t.join(timeout=1.5)
 
 
 if __name__ == "__main__":

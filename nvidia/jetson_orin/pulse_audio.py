@@ -451,7 +451,10 @@ class AudioCoordinator:
         self._bt_prev_profile: dict[str, str] = {}
         self._bt_speaker_rebind: dict[str, dict[str, Callable[[PulseEndpoint], None]]] = {}
         self._bt_card_locks: dict[str, threading.Lock] = {}
+        self._bt_pair_tasks: dict[str, threading.Thread] = {}
+        self._bt_pair_status: dict[str, dict[str, Any]] = {}
         self._listeners: list[Callable[[], None]] = []
+        self._latest_role_data: dict[str, tuple[list[dict[str, str]], list[dict[str, Any]], dict[str, Any]]] = {}
         self._monitor_owners: set[str] = set()
         self._watch_stop = threading.Event()
         self._watch_thread: threading.Thread | None = None
@@ -513,6 +516,16 @@ class AudioCoordinator:
         if self._refresh_event is not None:
             self._refresh_event.set()
 
+    def get_cached_role_devices(
+        self, role: str
+    ) -> tuple[list[dict[str, str]], list[dict[str, Any]], dict[str, Any]] | None:
+        with self._lock:
+            entry = self._latest_role_data.get(role)
+            if entry is None:
+                return None
+            opts, recs, diag = entry
+            return list(opts), list(recs), dict(diag)
+
     def poll_once(self, *, allow_bt_scan: bool = True) -> bool:
         """Refresh USB + Bluetooth discovery once; return True if visible options changed."""
         now = time.monotonic()
@@ -527,14 +540,18 @@ class AudioCoordinator:
             self._last_bt_scan = now
             self.bluetooth.list_devices(role=None, scan=True)
 
-        mic_opts, _, _ = self.list_role_devices("mic", scan_bluetooth=False)
-        spk_opts, _, _ = self.list_role_devices("speaker", scan_bluetooth=False)
+        mic_res = self.list_role_devices("mic", scan_bluetooth=False)
+        spk_res = self.list_role_devices("speaker", scan_bluetooth=False)
+        mic_opts, _, _ = mic_res
+        spk_opts, _, _ = spk_res
         snap = (
             tuple((o["const"], o["title"]) for o in mic_opts),
             tuple((o["const"], o["title"]) for o in spk_opts),
         )
         changed = False
         with self._lock:
+            self._latest_role_data["mic"] = mic_res
+            self._latest_role_data["speaker"] = spk_res
             if self._last_snapshot is not None and snap != self._last_snapshot:
                 changed = True
             elif self._last_snapshot is None and (snap[0] or snap[1]):
@@ -725,6 +742,68 @@ class AudioCoordinator:
             raise RuntimeError("；".join(bt_diag["warnings"]) or "宿主机蓝牙音频未就绪")
         dev = self.bluetooth.ensure_paired_and_connected(target)
         return {"paired": dev.paired, "connected": dev.connected, "address": dev.address, "name": dev.name}
+
+    def trigger_bluetooth_pair_async(self, device_id: str) -> dict[str, Any] | None:
+        """Start Bluetooth pairing/connection in the background so MCP ``config`` returns immediately."""
+        transport, target = parse_device_id(device_id)
+        if transport != "bluetooth":
+            return None
+        known = self.bluetooth.get_known_device(target)
+        if known is not None and known.paired and known.connected:
+            return {"state": "connected", "paired": True, "connected": True, "address": target, "name": known.name}
+
+        bt_diag = self.bluetooth_audio_diagnostics()
+        if not bt_diag["bluetooth_ready"]:
+            raise RuntimeError("；".join(bt_diag["warnings"]) or "宿主机蓝牙音频未就绪")
+
+        with self._lock:
+            existing = self._bt_pair_tasks.get(target)
+            if existing is not None and existing.is_alive():
+                return {"state": "pairing", "address": target}
+            self._bt_pair_status[target] = {"state": "pairing", "address": target}
+
+            def _worker():
+                try:
+                    dev = self.bluetooth.ensure_paired_and_connected(target)
+                    with self._lock:
+                        self._bt_pair_status[target] = {
+                            "state": "connected" if dev.connected else "paired",
+                            "paired": dev.paired,
+                            "connected": dev.connected,
+                            "address": dev.address,
+                            "name": dev.name,
+                        }
+                except Exception as exc:
+                    log.warning("[audio] async Bluetooth pair/connect failed for %s: %s", target, exc)
+                    with self._lock:
+                        self._bt_pair_status[target] = {
+                            "state": "error",
+                            "address": target,
+                            "error": str(exc),
+                        }
+                finally:
+                    with self._lock:
+                        self._bt_pair_tasks.pop(target, None)
+                    try:
+                        self.poll_once(allow_bt_scan=False)
+                    except Exception:
+                        self._notify_device_change()
+
+            t = threading.Thread(target=_worker, name=f"jetson-bt-pair-{target[-5:]}", daemon=True)
+            self._bt_pair_tasks[target] = t
+            t.start()
+        return {"state": "pairing", "address": target}
+
+    def get_bluetooth_pair_status(self, device_id: str) -> dict[str, Any] | None:
+        try:
+            transport, target = parse_device_id(device_id)
+        except ValueError:
+            return None
+        if transport != "bluetooth":
+            return None
+        with self._lock:
+            status = self._bt_pair_status.get(target)
+            return dict(status) if status is not None else None
 
     def acquire_mic(self, device_id: str, instance_id: str) -> PulseEndpoint:
         transport, target = parse_device_id(device_id)

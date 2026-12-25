@@ -223,10 +223,14 @@ class ExtAudioCardsTests(unittest.TestCase):
         self.assertEqual(len(bt_opts), 1)
         self.assertIn("未配对", bt_opts[0]["title"])
 
-        # 3. Selecting the unpaired Bluetooth headset and saving auto pairs + trusts + connects!
+        # 3. Selecting the unpaired Bluetooth headset and saving triggers async pairing (non-blocking).
         saved = mic.dispatch("config", {"instance_id": "m1", "device_index": f"bt:{h.bt_mac}"})
         self.assertEqual(saved["status"], "ok")
         self.assertTrue(saved["adapter_ok"])
+        self.assertEqual(saved["bluetooth"]["state"], "pairing")
+        deadline = time.monotonic() + 2.0
+        while not (h.paired and h.connected) and time.monotonic() < deadline:
+            time.sleep(0.02)
         self.assertEqual(h.pair_calls, [h.bt_mac])
         self.assertTrue(h.paired and h.connected)
 
@@ -426,6 +430,38 @@ class ExtAudioCardsTests(unittest.TestCase):
             self.assertEqual(res["volume"], 40)
             self.assertEqual(spk.dispatch("info", {"instance_id": "s1"})["volume"], 100)
         finally:
+            spk.stop()
+
+    def test_speaker_start_returns_promptly_when_bluetooth_connect_is_slow(self):
+        h = _Harness()
+        pair_started = threading.Event()
+        pair_release = threading.Event()
+        orig_pair = h.coordinator.bluetooth._backend.pair_and_connect
+
+        def _slow_pair(mac, **kwargs):
+            pair_started.set()
+            pair_release.wait(timeout=5.0)
+            return orig_pair(mac, **kwargs)
+
+        h.coordinator.bluetooth._backend.pair_and_connect = _slow_pair
+        spk = ExtSpeakerPlugin(
+            {},
+            "jetson_orin",
+            None,
+            h.coordinator,
+            subscriber_factory=lambda ros2, iid, topic, cb: (SimpleNamespace(close=lambda: None), None),
+            player_factory=lambda ep, sess: _FakePipeProcess(ep.pulse_name),
+        )
+        try:
+            t0 = time.monotonic()
+            res = spk.dispatch("start", {"instance_id": "s_slow", "device_index": f"bt:{h.bt_mac}", "input_topic": "/tts"})
+            elapsed = time.monotonic() - t0
+            self.assertTrue(pair_started.is_set())
+            self.assertLess(elapsed, 2.8)
+            self.assertEqual(res["state"], "running")
+            self.assertEqual(res["readiness"], "starting")
+        finally:
+            pair_release.set()
             spk.stop()
 
     def test_background_audio_discovery_populates_unpaired_bt_speaker_and_notifies_core(self):

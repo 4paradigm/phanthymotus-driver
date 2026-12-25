@@ -410,7 +410,10 @@ class DbusBluezBackend:
 
     def __init__(self, *, dbus_socket: str = "/var/run/dbus/system_bus_socket") -> None:
         self._dbus_socket = dbus_socket
+        # Serializes short D-Bus round-trips only; never held across discovery sleeps.
         self._lock = threading.RLock()
+        self._scan_lock = threading.Lock()
+        self._scan_interrupt = threading.Event()
 
     def _run_async(self, coro, *, timeout_s: float) -> Any:
         async def runner():
@@ -489,9 +492,7 @@ class DbusBluezBackend:
         with self._lock:
             return self._run_async(_impl(), timeout_s=timeout_s)
 
-    def scan_devices(self, *, scan_timeout_s: float = 5.0) -> list[BluetoothAudioDevice]:
-        duration = max(1.0, min(float(scan_timeout_s), 20.0))
-
+    def _start_discovery_rpc(self) -> tuple[str, bool]:
         async def _impl():
             from dbus_next import Variant
 
@@ -522,22 +523,49 @@ class DbusBluezBackend:
                 except Exception as exc:
                     if "InProgress" not in str(exc):
                         raise
-                try:
-                    await asyncio.sleep(duration)
-                finally:
-                    if started:
-                        try:
-                            await adapter_iface.call_stop_discovery()
-                        except Exception:
-                            pass
+                return adapter_path, started
+            finally:
+                bus.disconnect()
 
+        with self._lock:
+            return self._run_async(_impl(), timeout_s=5.0)
+
+    def _stop_discovery_and_collect_rpc(self, adapter_path: str, started: bool) -> list[BluetoothAudioDevice]:
+        async def _impl():
+            bus = await self._connect_bus()
+            try:
+                if started and adapter_path:
+                    try:
+                        intro = await bus.introspect("org.bluez", adapter_path)
+                        adapter_obj = bus.get_proxy_object("org.bluez", adapter_path, intro)
+                        adapter_iface = adapter_obj.get_interface("org.bluez.Adapter1")
+                        await adapter_iface.call_stop_discovery()
+                    except Exception:
+                        pass
                 objects = await self._managed_objects(bus)
                 return self._extract_devices(objects)
             finally:
                 bus.disconnect()
 
         with self._lock:
-            return self._run_async(_impl(), timeout_s=duration + 6.0)
+            return self._run_async(_impl(), timeout_s=5.0)
+
+    def scan_devices(self, *, scan_timeout_s: float = 4.0) -> list[BluetoothAudioDevice]:
+        """Run a BlueZ inquiry without holding ``self._lock`` during the wait window.
+
+        ``check_readiness()``, ``list_devices()``, and ``pair_and_connect()`` remain
+        unblocked while the scan sleeps; ``pair_and_connect()`` also interrupts the
+        sleep early so discovery stops before pairing starts.
+        """
+        duration = max(1.0, min(float(scan_timeout_s), 20.0))
+        with self._scan_lock:
+            self._scan_interrupt.clear()
+            adapter_path, started = self._start_discovery_rpc()
+            try:
+                self._scan_interrupt.wait(timeout=duration)
+            finally:
+                devices = self._stop_discovery_and_collect_rpc(adapter_path, started)
+            return devices
 
     def pair_and_connect(
         self,
@@ -547,6 +575,8 @@ class DbusBluezBackend:
         connect_timeout_s: float = 12.0,
     ) -> BluetoothAudioDevice:
         target = normalize_mac(mac)
+        # Wake any sleeping background inquiry so BlueZ stops discovery before Pair().
+        self._scan_interrupt.set()
 
         async def _impl():
             from dbus_next import Variant

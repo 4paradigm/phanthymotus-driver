@@ -7,10 +7,13 @@ import zlib
 
 import numpy as np
 
+from common.camera_info import parse as parse_camera_info
 from nvidia.jetson_orin.ext_camera import (
     DEPTH_HEIGHT,
     DEPTH_WIDTH,
     ExtCameraPlugin,
+    SharedRealSenseSession,
+    _extract_realsense_intrinsics,
     encode_depth,
     parse_v4l2_formats,
 )
@@ -94,6 +97,59 @@ class ExtCameraTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             encode_depth(np.zeros((10, 10), dtype=np.uint16), 0.001)
+
+    def test_realsense_intrinsics_and_session_info_satisfy_camera_info_contract(self):
+        from types import SimpleNamespace
+
+        class _FakeProfile:
+            def __init__(self, model):
+                self._intr = SimpleNamespace(
+                    width=640,
+                    height=480,
+                    fx=386.5,
+                    fy=386.5,
+                    ppx=321.2,
+                    ppy=240.8,
+                    coeffs=[0.0, 0.0, 0.0, 0.0, 0.0],
+                    model=model,
+                )
+
+            def get_intrinsics(self):
+                return self._intr
+
+        intr_bc = _extract_realsense_intrinsics(_FakeProfile("distortion.inverse_brown_conrady"))
+        self.assertEqual(intr_bc["distortion_model"], "unknown")
+        self.assertEqual(intr_bc["vendor"]["realsense_distortion_model"], "inverse_brown_conrady")
+
+        intr_none = _extract_realsense_intrinsics(_FakeProfile("distortion.none"))
+        self.assertEqual(intr_none["distortion_model"], "pinhole")
+        self.assertEqual(intr_none["vendor"]["realsense_distortion_model"], "none")
+
+        # Exercise the real SharedRealSenseSession.info() (not _FakeRealSenseSession) with intrinsics.
+        session = SharedRealSenseSession("jetson_orin", "12345678")
+        session._status = {
+            "routes": {"cam_depth": {"channel": "depth", "frames": 3, "generation": 1, "last_frame": 1e12}},
+            "metadata": {"depth": intr_bc, "rgb": intr_none},
+            "profiles": {
+                "depth": {"width": 640, "height": 480, "fps": 15},
+                "rgb": {"width": 1280, "height": 720, "fps": 15},
+            },
+            "device_name": "Intel RealSense D435I",
+            "usb_type": "3.2",
+            "depth_scale_m": 0.001,
+            "error": None,
+        }
+        depth_info = session.info("cam_depth", "depth")
+        self.assertEqual(len(depth_info["camera_info"]), 1)
+        parsed = parse_camera_info(depth_info["camera_info"][0])
+        self.assertEqual(parsed.distortion_model, "unknown")
+        self.assertEqual(parsed.source, "vendor-spec")
+        self.assertEqual(parsed.vendor["realsense_distortion_model"], "inverse_brown_conrady")
+        self.assertEqual(depth_info["topic_out"][0]["format"], "image/depth-zlib")
+
+        rgb_info = session.info("cam_rgb", "rgb")
+        parsed_rgb = parse_camera_info(rgb_info["camera_info"][0])
+        self.assertEqual(parsed_rgb.distortion_model, "pinhole")
 
     def test_parse_v4l2_formats(self):
         sample = """

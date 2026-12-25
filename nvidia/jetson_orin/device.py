@@ -21,7 +21,8 @@ def build_plugins(
     """Build enabled Jetson Orin peripheral plugins: ``ext_camera``, ``ext_mic``, ``ext_speaker``."""
     plugins_cfg = config.get("plugins") or {}
     ros_cfg = config.get("ros") or {}
-    domain_id = int(ros_cfg.get("core_domain_id", 42))
+    core_domain = ros_cfg.get("core_domain_id")
+    domain_id = int(core_domain if core_domain is not None else ros_cfg.get("robot_domain_id", 42))
     coordinator = audio_coordinator or AudioCoordinator(
         config.get("audio") or {},
         refresh_event=refresh_event,

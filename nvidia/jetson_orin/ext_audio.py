@@ -30,6 +30,7 @@ PCM_FORMAT = "audio/pcm-16k"
 MIC_FRAME_BYTES = 1024  # 512 mono samples @ 16 kHz, S16_LE = 32 ms
 MIC_FRAME_NS = 32_000_000
 FIRST_FRAME_TIMEOUT_S = 3.0
+START_READY_WAIT_S = 2.0  # Keep synchronous MCP start calls under the ~3 s threshold.
 LIST_CACHE_TTL_S = 3.0
 # Stream end-of-utterance sentinel bytes emitted by upstream Agent Core / TTS cards
 # (matches ubtrobot/cruzr_y1); never played as PCM samples.
@@ -170,6 +171,14 @@ def _read_pcm_frames(audio_stream, events_stream, source_id: int, cancel: thread
             raise RuntimeError("超过 3 秒未收到完整 PCM 音频帧")
 
 
+def _ros_core_context(ros2: Any) -> Any:
+    return getattr(ros2, "ctx_core", None) or getattr(ros2, "ctx_robot", None)
+
+
+def _ros_core_executor(ros2: Any) -> Any:
+    return getattr(ros2, "executor_core", None) or getattr(ros2, "executor_robot", None)
+
+
 @contextmanager
 def _ros_mic_publisher(ros2: Any, suffix: str, topic: str):
     """Create a standalone ROS2 AudioChunk publisher on the Core DDS domain."""
@@ -178,7 +187,7 @@ def _ros_mic_publisher(ros2: Any, suffix: str, topic: str):
     from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
     node_name = re.sub(r"[^a-zA-Z0-9_]", "_", f"jetson_ext_mic_{suffix}")[:64]
-    node = Node(node_name, context=ros2.ctx_core)
+    node = Node(node_name, context=_ros_core_context(ros2))
     try:
         qos = QoSProfile(
             depth=10,
@@ -247,7 +256,21 @@ class ExtMicPlugin:
         self._instance_cfg: dict[str, dict[str, Any]] = {}
         self._captures: dict[str, _MicCapture] = {}
         self._closed = False
-        self._coordinator.add_change_listener(lambda: self._refresh_cached(scan_bluetooth=False, force=True))
+        self._coordinator.add_change_listener(self._apply_coordinator_snapshot)
+
+    def _apply_coordinator_snapshot(self) -> None:
+        cached = self._coordinator.get_cached_role_devices("mic")
+        if cached is None:
+            self._refresh_cached(scan_bluetooth=False, force=True)
+            return
+        options, devices, diag = cached
+        help_text = _format_detect_help("麦克风", diag, scanned_bt=False)
+        with self._lock:
+            self._options = options
+            self._devices = devices
+            self._last_diag = diag
+            self._help_text = help_text
+            self._next_refresh = time.monotonic() + LIST_CACHE_TTL_S
 
     def start(self) -> None:
         with self._lock:
@@ -458,10 +481,9 @@ class ExtMicPlugin:
             transport, _ = parse_device_id(new_device)
             if transport == "bluetooth":
                 try:
-                    bt_info = self._coordinator.ensure_bluetooth_paired_if_needed(new_device)
+                    bt_info = self._coordinator.trigger_bluetooth_pair_async(new_device)
                     if bt_info:
                         result["bluetooth"] = bt_info
-                        self._refresh_cached(scan_bluetooth=False, force=True)
                 except Exception as exc:
                     result["status"] = "error"
                     result["error"] = str(exc)
@@ -533,8 +555,7 @@ class ExtMicPlugin:
                 self._captures[instance_id] = cap
                 cap.thread.start()
 
-            wait_s = 15.0 if device_id.startswith("bt:") else (FIRST_FRAME_TIMEOUT_S + 2.0)
-            cap.ready.wait(timeout=wait_s)
+            cap.ready.wait(timeout=START_READY_WAIT_S)
             status = self._status(instance_id)
             if status["state"] == "error":
                 self._stop_instance(instance_id)
@@ -554,6 +575,7 @@ class _SpeakerSession:
     volume: int = 100
     endpoint: PulseEndpoint | None = None
     cancel: threading.Event = field(default_factory=threading.Event)
+    ready: threading.Event = field(default_factory=threading.Event)
     pcm_queue: queue.Queue = field(default_factory=lambda: queue.Queue(maxsize=256))
     rebind_lock: threading.Lock = field(default_factory=threading.Lock)
     pending_rebind_sink: PulseEndpoint | None = None
@@ -567,6 +589,7 @@ class _SpeakerSession:
     last_frame: float | None = None
     error: str = ""
     acquired: bool = False
+    started: bool = False
 
 
 class ExtSpeakerPlugin:
@@ -600,7 +623,21 @@ class ExtSpeakerPlugin:
         self._instance_cfg: dict[str, dict[str, Any]] = {}
         self._sessions: dict[str, _SpeakerSession] = {}
         self._closed = False
-        self._coordinator.add_change_listener(lambda: self._refresh_cached(scan_bluetooth=False, force=True))
+        self._coordinator.add_change_listener(self._apply_coordinator_snapshot)
+
+    def _apply_coordinator_snapshot(self) -> None:
+        cached = self._coordinator.get_cached_role_devices("speaker")
+        if cached is None:
+            self._refresh_cached(scan_bluetooth=False, force=True)
+            return
+        options, devices, diag = cached
+        help_text = _format_detect_help("扬声器", diag, scanned_bt=False)
+        with self._lock:
+            self._options = options
+            self._devices = devices
+            self._last_diag = diag
+            self._help_text = help_text
+            self._next_refresh = time.monotonic() + LIST_CACHE_TTL_S
 
     def start(self) -> None:
         with self._lock:
@@ -697,7 +734,7 @@ class ExtSpeakerPlugin:
             if sess.error:
                 state = "error"
             elif sess.thread is not None and sess.thread.is_alive():
-                state = "running"
+                state = "stopping" if sess.cancel.is_set() else ("running" if sess.started else "starting")
 
         volume = sess.volume if sess is not None else int(cfg.get("volume", 100))
         result: dict[str, Any] = {
@@ -795,6 +832,28 @@ class ExtSpeakerPlugin:
 
     def _playback_loop(self, sess: _SpeakerSession) -> None:
         try:
+            endpoint = self._coordinator.acquire_speaker(
+                sess.device_id,
+                sess.instance_id,
+                rebind_cb=lambda new_sink: self._request_rebind(sess, new_sink),
+            )
+            sess.acquired = True
+            sess.endpoint = endpoint
+            if sess.cancel.is_set():
+                return
+            proc = (
+                self._player_factory(endpoint, sess)
+                if self._player_factory is not None
+                else self._spawn_paplay(endpoint)
+            )
+            with sess.rebind_lock:
+                sess.process = proc
+            node, sub = self._create_ros_subscription(sess)
+            sess.ros_node = node
+            sess.ros_sub = sub
+            sess.started = True
+            sess.ready.set()
+
             deadline = time.monotonic()
             while not sess.cancel.is_set():
                 # Apply any pending Bluetooth profile-switch rebind.
@@ -837,7 +896,6 @@ class ExtSpeakerPlugin:
                 with sess.rebind_lock:
                     proc = sess.process
                     if sess.pending_rebind_sink is not None:
-                        # Re-queue chunk? Better: swap sink first on next iteration.
                         proc = None
                 if proc is None:
                     try:
@@ -870,10 +928,15 @@ class ExtSpeakerPlugin:
                 sess.error = str(exc)
                 log.warning("[ext_speaker:%s] playback failed: %s", sess.instance_id, exc)
         finally:
+            self._destroy_ros_subscription(sess)
             with sess.rebind_lock:
                 proc = sess.process
                 sess.process = None
             self._close_process(proc)
+            if sess.acquired:
+                sess.acquired = False
+                self._coordinator.release_speaker(sess.device_id, sess.instance_id)
+            sess.ready.set()
 
     def _on_audio_chunk(self, sess: _SpeakerSession, msg: Any) -> None:
         if sess.cancel.is_set() or sess.error:
@@ -911,7 +974,7 @@ class ExtSpeakerPlugin:
         from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
         node_name = re.sub(r"[^a-zA-Z0-9_]", "_", f"jetson_ext_spk_{sess.instance_id}")[:64]
-        node = Node(node_name, context=self._ros.ctx_core)
+        node = Node(node_name, context=_ros_core_context(self._ros))
         qos = QoSProfile(
             depth=20,
             history=HistoryPolicy.KEEP_LAST,
@@ -924,7 +987,7 @@ class ExtSpeakerPlugin:
             lambda msg: self._on_audio_chunk(sess, msg),
             qos,
         )
-        self._ros.executor_core.add_node(node)
+        _ros_core_executor(self._ros).add_node(node)
         return node, sub
 
     def _destroy_ros_subscription(self, sess: _SpeakerSession) -> None:
@@ -939,7 +1002,7 @@ class ExtSpeakerPlugin:
                 close()
             return
         try:
-            self._ros.executor_core.remove_node(node)
+            _ros_core_executor(self._ros).remove_node(node)
         except Exception:
             pass
         try:
@@ -953,14 +1016,19 @@ class ExtSpeakerPlugin:
         if sess is None:
             return
         sess.cancel.set()
-        self._destroy_ros_subscription(sess)
         with sess.rebind_lock:
             proc = sess.process
-            sess.process = None
-        self._close_process(proc)
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except Exception:
+                pass
         if sess.thread is not None:
-            sess.thread.join(timeout=3.0)
+            sess.thread.join(timeout=4.0)
+        self._destroy_ros_subscription(sess)
         if sess.acquired:
+            sess.acquired = False
             self._coordinator.release_speaker(sess.device_id, sess.instance_id)
 
     def _handle_detect(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1003,10 +1071,9 @@ class ExtSpeakerPlugin:
             transport, _ = parse_device_id(new_device)
             if transport == "bluetooth":
                 try:
-                    bt_info = self._coordinator.ensure_bluetooth_paired_if_needed(new_device)
+                    bt_info = self._coordinator.trigger_bluetooth_pair_async(new_device)
                     if bt_info:
                         result["bluetooth"] = bt_info
-                        self._refresh_cached(scan_bluetooth=False, force=True)
                 except Exception as exc:
                     result["status"] = "error"
                     result["error"] = str(exc)
@@ -1102,46 +1169,26 @@ class ExtSpeakerPlugin:
                 input_topic=input_topic,
                 volume=volume,
             )
-            try:
-                endpoint = self._coordinator.acquire_speaker(
-                    device_id,
-                    instance_id,
-                    rebind_cb=lambda new_sink: self._request_rebind(sess, new_sink),
+            sess.thread = threading.Thread(
+                target=self._playback_loop,
+                args=(sess,),
+                name=f"ext-speaker-{instance_id}",
+                daemon=True,
+            )
+            with self._lock:
+                self._instance_cfg.setdefault(instance_id, {}).update(
+                    {"device_index": device_id, "volume": volume}
                 )
-                sess.acquired = True
-                sess.endpoint = endpoint
-                proc = (
-                    self._player_factory(endpoint, sess)
-                    if self._player_factory is not None
-                    else self._spawn_paplay(endpoint)
-                )
-                with sess.rebind_lock:
-                    sess.process = proc
-                node, sub = self._create_ros_subscription(sess)
-                sess.ros_node = node
-                sess.ros_sub = sub
-                sess.thread = threading.Thread(
-                    target=self._playback_loop,
-                    args=(sess,),
-                    name=f"ext-speaker-{instance_id}",
-                    daemon=True,
-                )
-                with self._lock:
-                    self._instance_cfg.setdefault(instance_id, {}).update(
-                        {"device_index": device_id, "volume": volume}
-                    )
-                    self._sessions[instance_id] = sess
-                sess.thread.start()
-                return self._status(instance_id)
-            except Exception as exc:
-                sess.cancel.set()
-                self._destroy_ros_subscription(sess)
-                with sess.rebind_lock:
-                    proc = sess.process
-                    sess.process = None
-                self._close_process(proc)
-                if sess.acquired:
-                    self._coordinator.release_speaker(device_id, instance_id)
-                return {"state": "error", "error": str(exc), "device_index": device_id}
+                self._sessions[instance_id] = sess
+            sess.thread.start()
+
+            sess.ready.wait(timeout=START_READY_WAIT_S)
+            status = self._status(instance_id)
+            if status["state"] == "error":
+                self._stop_instance(instance_id)
+            elif status["state"] in ("starting", "running"):
+                status["readiness"] = status["state"]
+                status["state"] = "running"
+            return status
 
         return None

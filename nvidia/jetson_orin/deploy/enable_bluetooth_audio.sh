@@ -51,18 +51,18 @@ systemctl daemon-reload
 if ! systemctl is-active --quiet bluetooth.service; then
     echo "  bluetooth.service 未运行，正在启动 ..."
     systemctl start bluetooth.service
-elif ps -eo args | grep -q "[/]usr/lib/bluetooth/bluetoothd.*--noplugin"; then
-    # Only restart bluetoothd if no existing Bluetooth device is currently connected,
-    # so we never drop an active gamepad or telemetry peripheral mid-session.
+elif ! bluetoothctl show 2>/dev/null | grep -qiE "0000110a|0000110b"; then
+    # Restart bluetoothd only when A2DP UUIDs are still absent AND no Bluetooth
+    # device is currently connected, so an active gamepad/peripheral is never dropped.
     connected_bt="$(bluetoothctl devices Connected 2>/dev/null | grep -E '^Device ' || true)"
     if [ -z "${connected_bt}" ]; then
-        echo "  bluetooth.service 仍带 --noplugin 且当前无已连蓝牙设备，重启使其生效 ..."
+        echo "  bluetooth.service 尚未暴露 A2DP 音频 UUID 且当前无已连蓝牙设备，重启使其生效 ..."
         systemctl restart bluetooth.service
     else
         echo "  警告：检测到当前有已连接的蓝牙设备，跳过强制重启 bluetooth.service 以免断连；配置将在下次重启或手动重启蓝牙服务后生效。"
     fi
 else
-    echo "  bluetooth.service 已启用音频插件，无需重启。"
+    echo "  bluetooth.service 已暴露 A2DP 音频插件，无需重启。"
 fi
 
 echo "[3/4] 刷新用户 ${PULSE_USER} (uid=${PULSE_UID}) 的 PulseAudio 蓝牙模块 ..."

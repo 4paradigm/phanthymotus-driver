@@ -66,14 +66,20 @@ def encode_depth(raw: np.ndarray, scale: float) -> bytes:
 def _extract_realsense_intrinsics(video_profile: Any) -> dict[str, Any]:
     intr = video_profile.get_intrinsics()
     fx, fy, ppx, ppy = float(intr.fx), float(intr.fy), float(intr.ppx), float(intr.ppy)
-    if fx <= 0 or fy <= 0:
+    coeffs = [float(c) for c in (intr.coeffs or [])]
+    if fx <= 0 or fy <= 0 or not all(np.isfinite([fx, fy, ppx, ppy, *coeffs])):
         return {}
+    # common.camera_info accepts ("pinhole", "fisheye", "equidistant", "unknown").
+    # Map RealSense distortion enum the same way as agilex/piper/camera_depth.py
+    # and preserve the native SDK name in vendor metadata.
+    raw_model = str(getattr(intr, "model", "unknown")).rsplit(".", 1)[-1]
     return {
         "width": int(intr.width),
         "height": int(intr.height),
         "K": [fx, 0.0, ppx, 0.0, fy, ppy, 0.0, 0.0, 1.0],
-        "D": [float(c) for c in (intr.coeffs or [])],
-        "distortion_model": "plumb_bob",
+        "D": coeffs,
+        "distortion_model": "pinhole" if raw_model == "none" else "unknown",
+        "vendor": {"realsense_distortion_model": raw_model},
     }
 
 
@@ -745,6 +751,8 @@ class SharedRealSenseSession:
         topic = f"/{self.namespace}/ext_camera/{instance_id.replace('-', '_')}/{channel}"
         prof = (snap.get("profiles") or {}).get(channel) or {}
         intr = (snap.get("metadata") or {}).get(channel) or {}
+        vendor_meta = {"serial_number": self.serial_number, "device_name": snap.get("device_name") or ""}
+        vendor_meta.update(intr.get("vendor") or {})
         cam_info = build_camera_info(
             topic=topic,
             id=f"nvidia/jetson_orin/ext_camera/{channel}",
@@ -756,7 +764,7 @@ class SharedRealSenseSession:
             K=intr.get("K"),
             source="vendor-spec" if intr.get("K") else "unknown",
             pipeline=("nvidia/jetson_orin/ext_camera",),
-            vendor={"serial_number": self.serial_number, "device_name": snap.get("device_name") or ""},
+            vendor=vendor_meta,
         )
         result: dict[str, Any] = {
             "state": state,
@@ -1134,9 +1142,18 @@ class ExtCameraPlugin:
         self._instance_cfg: dict[str, dict[str, Any]] = {}
         self._handles: dict[str, Any] = {}
         self._rs_sessions: dict[str, SharedRealSenseSession] = {}
+        self._device_locks: dict[str, threading.Lock] = {}
         self._watch_stop = threading.Event()
         self._watch_thread: threading.Thread | None = None
         self._last_fingerprint: Any = None
+
+    def _device_lock(self, device_path: str) -> threading.Lock:
+        with self._lock:
+            lock = self._device_locks.get(device_path)
+            if lock is None:
+                lock = threading.Lock()
+                self._device_locks[device_path] = lock
+            return lock
 
     def _default_uvc_factory(self, device: dict[str, Any], instance_id: str, cfg: dict[str, Any]) -> _UvcCameraHandle:
         w, h = map(int, cfg["resolution"].split("x"))
@@ -1452,23 +1469,25 @@ class ExtCameraPlugin:
             # Device enumeration and validation happen outside self._lock so other cards never stall.
             cfg, device = self._validate(merged_raw)
             changed = cfg != previous
-            old_handle = None
-            new_handle = None
-            with self._lock:
-                existing = self._handles.get(iid)
-                if existing is not None and changed:
-                    new_handle = self._make_handle(iid, cfg, device)
-                    old_handle = existing
-                    self._handles[iid] = new_handle
-                    self._instance_cfg[iid] = cfg
-                else:
-                    self._instance_cfg[iid] = cfg
-            if old_handle is not None:
-                old_handle.stop()
-            if new_handle is not None:
-                new_handle.start()
+            # Serialize handle swaps per physical device so concurrent UVC claims cannot race.
+            with self._device_lock(cfg["device_path"]):
+                old_handle = None
+                new_handle = None
                 with self._lock:
-                    self._prune_empty_rs_sessions()
+                    existing = self._handles.get(iid)
+                    if existing is not None and changed:
+                        new_handle = self._make_handle(iid, cfg, device)
+                        old_handle = existing
+                        self._handles[iid] = new_handle
+                        self._instance_cfg[iid] = cfg
+                    else:
+                        self._instance_cfg[iid] = cfg
+                if old_handle is not None:
+                    old_handle.stop()
+                if new_handle is not None:
+                    new_handle.start()
+                    with self._lock:
+                        self._prune_empty_rs_sessions()
             return {"status": "ok", "adapter_ok": True, **self._info(iid)}
 
         if action == "start":
@@ -1489,27 +1508,28 @@ class ExtCameraPlugin:
             # Validate & enumerate cameras outside self._lock.
             cfg, device = self._validate({**previous, **supplied})
             changed = cfg != previous
-            old_handle = None
-            start_handle = None
-            with self._lock:
-                existing = self._handles.get(instance_id)
-                if existing is not None and changed:
-                    start_handle = self._make_handle(instance_id, cfg, device)
-                    old_handle = existing
-                    self._handles[instance_id] = start_handle
-                    self._instance_cfg[instance_id] = cfg
-                else:
-                    self._instance_cfg[instance_id] = cfg
-                    if existing is None:
-                        existing = self._make_handle(instance_id, cfg, device)
-                        self._handles[instance_id] = existing
-                    start_handle = existing
-            if old_handle is not None:
-                old_handle.stop()
-            if start_handle is not None:
-                start_handle.start()
-            with self._lock:
-                self._prune_empty_rs_sessions()
+            with self._device_lock(cfg["device_path"]):
+                old_handle = None
+                start_handle = None
+                with self._lock:
+                    existing = self._handles.get(instance_id)
+                    if existing is not None and changed:
+                        start_handle = self._make_handle(instance_id, cfg, device)
+                        old_handle = existing
+                        self._handles[instance_id] = start_handle
+                        self._instance_cfg[instance_id] = cfg
+                    else:
+                        self._instance_cfg[instance_id] = cfg
+                        if existing is None:
+                            existing = self._make_handle(instance_id, cfg, device)
+                            self._handles[instance_id] = existing
+                        start_handle = existing
+                if old_handle is not None:
+                    old_handle.stop()
+                if start_handle is not None:
+                    start_handle.start()
+                with self._lock:
+                    self._prune_empty_rs_sessions()
             result = self._info(instance_id)
             if result["state"] in ("starting", "running"):
                 result["readiness"] = result["state"]

@@ -5,7 +5,12 @@ mcp_port: 15754
 ros_namespace: "jetson_orin"
 
 ros:
-  core_domain_id: 42
+  # Single-domain companion driver: one context on Agent Core domain 42 (core_domain_id: null
+  # tells DualDomainROS2 not to open a second context). `lo` keeps CYCLONEDDS_URI honest
+  # while rmw_fastrtps_cpp uses /opt/phanthy-motus/dds-local.xml.
+  robot_domain_id: 42
+  core_domain_id: null
+  robot_interface: lo
 
 audio:
   # "auto" discovers /run/user/<uid>/pulse/native on the Jetson host.
