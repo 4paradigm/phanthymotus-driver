@@ -592,16 +592,16 @@ def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen()
         max_step_deg = math.degrees(servo2._sink.descriptor.max_delta_per_step[TORSO_DOF + ARM_DOF + 1])
         assert abs(head_first[0]["joint_data"][1] - 24.8) <= max_step_deg + 1e-4
         assert head_first[0]["joint_data"][1] < 24.8  # moving inward toward 22.0 deg
-        # Hold publishes raw unclamped measured pose (+24.8 deg pitch) while sink._last_values stays at clamped baseline
-        last_cmd_pitch = servo2._sink._last_values[TORSO_DOF + ARM_DOF + 1]
-        assert abs(math.degrees(last_cmd_pitch) - 22.0) < 1e-3
+        # Hold publishes raw unclamped measured pose (+24.8 deg pitch) and syncs both _last_published_q
+        # (raw +24.8 deg) and sink._last_values (clamped +22.0 deg) to the confirmed hold pose.
         bundle2.ros1.published.clear()
         hold_err = servo2._hold()
         assert hold_err is None
         head_holds = [msg for topic, _, msg in bundle2.ros1.published if topic == "/robot_head_motion_data"]
         assert len(head_holds) == 1
         assert head_holds[0]["joint_data"][1] == pytest.approx(24.8, abs=1e-4)
-        assert servo2._sink._last_values[TORSO_DOF + ARM_DOF + 1] == pytest.approx(last_cmd_pitch)
+        assert math.degrees(servo2._last_published_q[TORSO_DOF + ARM_DOF + 1]) == pytest.approx(24.8, abs=1e-4)
+        assert math.degrees(servo2._sink._last_values[TORSO_DOF + ARM_DOF + 1]) == pytest.approx(22.0, abs=1e-3)
     finally:
         servo2.close()
 

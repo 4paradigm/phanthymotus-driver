@@ -429,8 +429,10 @@ class WholeBodyServo:
             active = dict(getattr(tracker, "_active", None) or {})
         return [ch for ch in _TRACKER_CHANNELS if ch in active]
 
-    def _release_leases(self, reason: str = "paused") -> None:
+    def _release_leases(self, reason: str = "paused", *, expected_session: int | None = None) -> None:
         with self._lock:
+            if expected_session is not None and self._session != expected_session:
+                return
             leases = dict(self._leases)
             self._leases.clear()
             self._generation = None
@@ -1172,16 +1174,20 @@ class WholeBodyServo:
                     if self._sink is sink and not self._paused and self._session == session and self._leases:
                         self._check_live_ownership_locked()
             except InterruptedError as exc:
+                release_session = None
                 with self._lock:
                     if self._session == session:
                         self._error = _safe_err(exc)
                         self._paused = True
                         self._pending_cmd = None
                         self._session += 1
-                self._release_leases("preempted")
+                        release_session = self._session
+                if release_session is not None:
+                    self._release_leases("preempted", expected_session=release_session)
             except Exception as exc:
                 primary_aid = None
                 had_leases = False
+                release_session = None
                 with self._lock:
                     if self._session == session:
                         self._error = _safe_err(exc)
@@ -1190,6 +1196,7 @@ class WholeBodyServo:
                         self._paused = True
                         self._pending_cmd = None
                         self._session += 1
+                        release_session = self._session
                 if had_leases and not getattr(exc, "_hold_attempted", False):
                     self._hold()
                 # Pause bundle BEFORE releasing leases so device.py's
@@ -1204,7 +1211,8 @@ class WholeBodyServo:
                         )
                     except Exception:
                         pass
-                self._release_leases("error")
+                if release_session is not None:
+                    self._release_leases("error", expected_session=release_session)
 
     def _publish_atomic(
         self,
@@ -1319,6 +1327,15 @@ class WholeBodyServo:
             return err
         try:
             self._publish_atomic(q, expected_session=expected_session, count_as_applied=False)
+            with self._lock:
+                self._last_published_q = list(q)
+                sink = self._sink
+            if sink is not None:
+                head_bounds = [
+                    (float(sink.descriptor.lower[TORSO_DOF + ARM_DOF]), float(sink.descriptor.upper[TORSO_DOF + ARM_DOF])),
+                    (float(sink.descriptor.lower[TORSO_DOF + ARM_DOF + 1]), float(sink.descriptor.upper[TORSO_DOF + ARM_DOF + 1])),
+                ]
+                sink.rebase(_clamp_head_to_soft_bounds(q, head_bounds))
             return None
         except InterruptedError:
             raise
