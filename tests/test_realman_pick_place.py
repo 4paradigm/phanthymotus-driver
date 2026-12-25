@@ -343,12 +343,12 @@ class ObserveTests(unittest.TestCase):
 
     def test_cancellation_before_snapshot_commit_leaves_no_usable_observation(self):
         from unittest import mock
-        prepare = self.plugin._make_observation
+        prepare = self.plugin.make_observation
         def cancelled(*args):
             observation = prepare(*args)
             self.plugin.dispatch("cancel", {})
             return observation
-        with mock.patch.object(self.plugin, "_make_observation", side_effect=cancelled):
+        with mock.patch.object(self.plugin, "make_observation", side_effect=cancelled):
             result = self.observe()
         self.assertEqual(result["state"], "cancelled", result)
         self.assertTrue(result["observation_required"])

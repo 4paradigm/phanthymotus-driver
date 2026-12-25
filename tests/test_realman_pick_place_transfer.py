@@ -61,7 +61,7 @@ class TransferTests(unittest.TestCase):
                                 "model": "distortion.none", "coeffs": [0]*5}}
         self.photo_data = photo
         self.photo_pose = self.pose[:]
-        self.plugin._observation = self.plugin._make_observation(photo, {
+        self.plugin._observation = self.plugin.make_observation(photo, {
             "observation_id": "photo-" + uuid4().hex,
             "config": dict(self.plugin._config)}, {"joints": self.joints, "pose": self.pose},
             {"work": self.copy(self.frame), "tool": self.copy(self.frame)})

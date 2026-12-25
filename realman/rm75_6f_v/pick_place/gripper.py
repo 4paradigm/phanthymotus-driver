@@ -72,19 +72,30 @@ class Gripper:
     def move(self, position, *, close_wait_s=1.0):
         self.state()
         self.send("rm_set_hand_follow_pos", [position, 0, 0, 0, 0, 0], True)
+        if position != 0:
+            return self.wait_for_position(position)
+        # An object may prevent zero opening; do not gate lifting on it.
         closed_after = time.monotonic() + close_wait_s
-        stable, previous = 0, None
+        while True:
+            self.state()
+            if time.monotonic() >= closed_after:
+                return
+            self.motion.cancel.wait(0.15)
+
+    def wait_for_position(self, position, *, diagnostics=None):
+        stable, previous, checks = 0, None, 0
         while True:
             state = self.state()
-            actual = state["pos"][0]
-            if position == 0:
-                # An object may prevent zero opening; do not gate lifting on it.
-                if time.monotonic() >= closed_after:
-                    return
-            else:
-                at_target = abs(actual - position) <= 5 and state["dof_state"][0] == 2 and abs(state["speed"][0]) <= 1
-                stable = stable + 1 if at_target and (previous is None or abs(actual - previous) <= 2) else 0
-                previous = actual
-                if stable >= 4:
-                    return
+            actual, speed, status = (state[k][0] for k in ("pos", "speed", "dof_state"))
+            at_target = abs(actual - position) <= 5 and status == 2 and abs(speed) <= 1
+            stable = stable + 1 if at_target and (previous is None or abs(actual - previous) <= 2) else 0
+            previous = actual
+            checks += 1
+            if diagnostics is not None:
+                diagnostics.update(closed_position=actual, closed_speed=speed, closed_dof_state=status,
+                                   close_checks=checks, close_best_run=max(stable, diagnostics.get("close_best_run", 0)))
+            if stable >= 4:
+                return True
+            if position == 0 and checks >= 12:
+                return False
             self.motion.cancel.wait(0.15)

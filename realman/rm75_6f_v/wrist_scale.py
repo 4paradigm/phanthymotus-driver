@@ -96,7 +96,7 @@ class WristScale:
         self.client.ensure_trajectory_ready()
         info = self.client.call("rm_get_robot_info")
         if (not isinstance(info, dict) or info.get("arm_dof") != 7
-                or info.get("force_type") not in ("6F", "6FB", "6F-V", "6FB-V")):
+                or info.get("force_type") not in ("6F", "6FB", "6FB-V")):
             raise MeasurementError("unsupported_sensor", "需要七轴六维力机械臂")
         return self._sample_once()
 

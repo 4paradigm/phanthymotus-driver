@@ -412,7 +412,7 @@ class PickPlacePlugin:
                 result.pop("final_pose", None)  # The return may have moved beyond the place pose.
         return self._finish(active, status, result)
 
-    def _make_observation(self, photo, active, feedback, frames):
+    def make_observation(self, photo, active, feedback, frames):
         observation_id = active["observation_id"]
         metadata = {key: value for key, value in photo.items() if key not in ("jpeg", "depth_zlib", "request_id")}
         metadata.update(observation_id=observation_id, arm_endpoint=self.client.status()["endpoint"],
@@ -473,7 +473,7 @@ class PickPlacePlugin:
             active["stage"] = "observing"
 
         photo, feedback = motion.capture_at_observation(self._inputs, target, frames, feedback, camera_ready)
-        observation = self._make_observation(photo, active, feedback, frames)
+        observation = self.make_observation(photo, active, feedback, frames)
         result = copy.deepcopy(observation["result"])
         with self._config_lock:
             motion.check_cancel()

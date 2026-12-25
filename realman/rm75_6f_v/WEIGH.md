@@ -14,7 +14,7 @@ Motus 卡片名为 `weigh`，执行抓取称重的动作也叫 `weigh`。旧的�
 | `read` | 传 `action_id` 核对本次结果，成功时把 `summary` 原样传给 `task_done`。校准状态保留在无参 `read()` 的 `calibrated` 和 `last_measurement.calibrated` 中 |
 | `prepare` | 可选。传 `confirm=true`，检查配置、视觉输入和六维力读数。成功返回 `state=ready`、`moved=false`，不运动、不保存零点 |
 | `weigh` | `target` 填 VOP 标签或物品键。每次运动须显式传 `confirm_motion=true`。可传 `wait_s` 等待目标出现，取值 0 至 30 秒，默认 0 仅取一组新帧 |
-| `reset` | `confirm=true` 清除历史。可接收天轶的 `palm_empty` 布尔声明，RM75 不据此松爪或解除故障锁定 |
+| `reset` | `confirm=true` 清除历史。持物异常时还需现场人员确认已处理且空爪，显式传 `palm_empty=true`。驱动核验静止后才解锁，停止失败仍需现场维护。 |
 
 四个公开动作直接使用 RM75 单臂。停止卡片会中止正在运行的称重。可直接调用 `weigh`。它先移动到观察位，随后拍照并查找目标。即便没有目标，也会执行这段移动。等待时间从到达观察位开始计算，目标缺失、同名目标不唯一或等待超时均不下探。
 
@@ -22,11 +22,11 @@ Motus 卡片名为 `weigh`，执行抓取称重的动作也叫 `weigh`。旧的�
 
 收到 `state=running` 后，将返回的 `next_call` 原样作为同一张卡下一次调用的参数。任务仍在运行时等待终态，不重发抓取。卡片仅保留当前或最近一次任务，编号不匹配、重启或重置后返回 `unknown_action`。回调通知由平台接收，不能当作工具名调用。
 
-称重任务在 Motus 中占用 `arm` 和 `mouth`，运行期间平台会跳过同一语音通道的 `on_notify` 提示，包括其他卡片的自动提示。完成通知只给出状态和下一步查询参数，不含克数。请等同一编号的 `read` 成功后再播报。独立于该通道的播报由平台管理。
+称重仅占用 `arm`，不占用语音通道。平台的运动中断和全局中断通过内部 `cancel` 请求停止。完成通知不含克数，等同一编号的 `read` 成功后再播报。
 
 卡片自动到观察位拍照，定位目标后在上方张爪、去皮。下探到位后记录闭爪前的实际末端位姿，夹起并升回去皮位置称量，再回到记录的抓取位姿，到位后松爪。抓取卡确认夹爪张开后，机械臂上抬、采集补偿读数并回程。张开反馈只能确认夹爪位置，无法确认物品已经脱离，卡片不再通过腕力判断是否可以回程。只有称重有效且回程到位后才用抓取卡的夹持力收爪。确认闭合后，`read(action_id)` 返回 `gripper_closed=true`。取消、故障或无有效称重结果时不追加收爪动作。
 
-结果中的 `pick_z_mm` 和 `release_z_mm` 分别为闭爪和松爪前的基座坐标系末端高度。仅当 `status=completed` 且 `ok`、`valid`、`returned` 均为真时使用顶层 `mass_g` 宣告整轮成功。`returned` 表示机械臂已回程，`object_position_verified=false` 表示物品最终位置未通过视觉复核。
+结果中的 `pick_z_mm` 和 `release_z_mm` 分别为闭爪和松爪前的基座坐标系末端高度。仅当 `status=completed` 且 `ok`、`valid`、`returned` 均为真时使用顶层 `mass_g` 宣告整轮成功。`returned` 表示机械臂已回程。
 
 回程后只发送一次收爪命令，连续 4 次反馈符合位置、速度和状态要求才确认闭合。若收爪失败，`read(action_id)` 返回错误，不提供播报克数。无参 `read` 仍在 `last_measurement` 保存此次测量供排查，`vision.last.result` 中保留最后一次可用的 `closed_position`、`closed_speed` 和 `closed_dof_state`。若 `recovery_required=true`，停止自动流程并由现场人员处理。
 
@@ -47,6 +47,8 @@ Motus 卡片名为 `weigh`，执行抓取称重的动作也叫 `weigh`。旧的�
 - `prepare` 的 `force_check` 提供两组静止读数，不保存零点。画布未启用时仍可读取，外层 `inputs_unavailable` 表示视觉尚未就绪。内层 `below_resolution` 表示力差未超过采样波动，`unstable` 表示空载窗口波动较大。
 
 ## 静置与复采
+
+1° 姿态容差、下表的静置时间和采样间隔为工程估计。0.30 N 是复采阈值，实际分辨能力随当轮波动和漂移变化。整轮共用工位的 `max_motion_seconds` 时间预算，避免反馈异常导致无限等待，超时会中断动作并进入停止处理。
 
 | 阶段 | 到位后额外等待 | 每组样本 | 两次仍不稳定时 |
 |---|---:|---:|---|

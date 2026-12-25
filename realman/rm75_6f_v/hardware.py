@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import math
 import os
 from pathlib import Path
@@ -28,13 +27,7 @@ def _sdk_result(name, result):
     if code != 0:
         raise RuntimeError(f"{name} failed with RealMan SDK code {code}")
     if len(result) == 2:
-        payload = result[1]
-        if name == "rm_get_force_data" and isinstance(payload, dict):
-            # API2's rm_force_data_t.to_dict() leaves c_float[6] arrays
-            # intact. jsonable would turn each of them into an empty dict.
-            payload = {k: list(v) if isinstance(v, ctypes.Array) else v
-                       for k, v in payload.items()}
-        return jsonable(payload)
+        return jsonable(result[1])
     return jsonable(result[1:])
 
 

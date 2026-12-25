@@ -173,12 +173,8 @@ class _Cycle:
                 self.set_stage("wait_target")
         self.result.update(label=self.item["label"], confidence=confidence, position=point,
                            observation_id=self.action_id + "_observation")
-        # Construct the same aligned snapshot contract as vision_pick_and_drop.
-        metadata = {name: photo[name] for name in ("width", "height", "intrinsics", "depth_scale_m")}
-        metadata.update(arm_endpoint=self.arm.status()["endpoint"], pose=initial["pose"], frames=frames,
-                        observation_id=self.result["observation_id"], config=self.config,
-                        depth_encoding="zlib/uint16-le", depth_aligned_to="color")
-        observation = {"metadata": metadata, "result": self.result, "depth_zlib": photo["depth_zlib"]}
+        observation = self.card.pick_place.make_observation(
+            photo, {"observation_id": self.result["observation_id"], "config": self.config}, initial, frames)
         self.transfer = Transfer(self.arm, motion, observation, self.config, [point],
                                  self.send, self.set_stage, return_to_pick=True)
         self.transfer.gripper.verify()
@@ -225,25 +221,10 @@ class _Cycle:
         t.set_stage("close_empty")
         t.holding_object_possible = True
         t.gripper.move(0)
-        # Only retry feedback, never the close command. Match the pick card's settling window.
-        stable = 0
-        previous = None
-        for attempt in range(12):
-            if attempt:
-                self.cancel.wait(0.15)
-            state = t.gripper.state()
-            pos, speed, status = (state[key][0] for key in ("pos", "speed", "dof_state"))
-            self.result.update(closed_position=pos, closed_speed=speed, closed_dof_state=status)
-            at_target = abs(pos) <= 5 and abs(speed) <= 1 and status == 2
-            stable = stable + 1 if at_target and (previous is None or abs(pos - previous) <= 2) else 0
-            previous = pos
-            self.result["close_checks"] = attempt + 1
-            self.result["close_best_run"] = max(stable, self.result.get("close_best_run", 0))
-            if stable >= 4:
-                t.holding_object_possible = False
-                self.result["gripper_closed"] = True
-                return
-        raise MeasurementError("close_unconfirmed", "回位后未连续确认夹爪完全闭合")
+        if not t.gripper.wait_for_position(0, diagnostics=self.result):
+            raise MeasurementError("close_unconfirmed", "回位后未连续确认夹爪完全闭合")
+        t.holding_object_possible = False
+        self.result["gripper_closed"] = True
 
     def run(self):
         self.motion = _Motion(self.arm, self.cancel, self.card.safety["max_motion_seconds"])
@@ -334,14 +315,14 @@ class WeighPlugin:
             "prepare": (["confirm"], "可选。检查配置、视觉和六维力状态，不运动。"),
             ACTION: (["wait_s", "target", "confirm_motion"],
                      "先移动到观察位拍照，再识别、去皮、抓取、称重，回到抓取位姿松爪。称重有效且回程后合爪。即使目标不存在也会先移动。"),
-            "reset": (["confirm", "palm_empty"], "清除称重结果，不松爪、不解除故障锁定。"),
+            "reset": (["confirm", "palm_empty"], "清除记录。持物异常经现场人员处理并确认空爪后，核验静止并解除称重锁。"),
         }, {
             "target": {"type": "string", "minLength": 1,
                        "description": "read 返回 vision.target_mode=vop_label 时填 VOP 标签，如 orange。configured 时从 vision.targets 选取。"},
             "confirm": {"type": "boolean", "description": "确认准备称重或清除记录"},
             "wait_s": {"type": "number", "minimum": 0, "maximum": MAX_WAIT_S, "default": 0,
                        "description": "等待视觉目标的秒数，0 表示只检查一组新帧"},
-            "palm_empty": {"type": "boolean", "description": "兼容天轶的空手声明。RM75 重置不松爪，不能解除异常锁定"},
+            "palm_empty": {"type": "boolean", "description": "仅在现场人员明确确认恢复完成且空爪后传 true，不得自行推断"},
             "confirm_motion": {"type": "boolean", "const": True,
                                "description": "现场人员明确授权本次自动到观察位、抓取、称重和放回"},
             "action_id": {"type": "string", "description": "weigh 返回的完整动作编号，供 read 核对"},
@@ -356,8 +337,9 @@ class WeighPlugin:
         ]
         schema["x-completion"] = {"actions": [ACTION],
                                   "timeout": int(self.safety.get("max_motion_seconds", 300)) + 30}
-        # Motus skips on_notify narration on a channel held by a pending ACP action.
-        schema["x-resource"] = ["arm", "mouth"]
+        schema["x-resource"] = ["arm"]
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "cancel"},
+                             "on_interrupt_all": {"action": "cancel"}}
         schema["x-is-dangerous"] = True
         return tool(
             "weigh", "actuator",
@@ -403,9 +385,8 @@ class WeighPlugin:
         else:
             if args.get("confirm_motion") is not True:
                 return _error("confirmation_required", "每次运动须显式传 confirm_motion=true")
-            # Agent Core adds _trace_id after the model's arguments are logged.
-            extra = args.keys() - {"target", "side", "wait_s", "confirm_motion",
-                                   "instance_id", "_tool_name", "_trace_id"}
+            allowed = {"target", "side", "wait_s", "confirm_motion", "instance_id"}
+            extra = {key for key in args if not key.startswith("_")} - allowed
             if extra:
                 return _error("bad_arguments", "称重动作不支持这些参数：" + ", ".join(sorted(extra)))
             target = args.get("target")
@@ -531,7 +512,7 @@ class WeighPlugin:
             return _error("unknown_action", "未找到本次称重记录，不能引用其他任务的重量")
         result = job["result"]
         if (job["status"] != "completed" or self._recovery
-                or not all(result.get(k) is True for k in ("ok", "valid", "returned"))
+                or not all(result.get(k) is True for k in ("ok", "valid", "returned", "gripper_closed"))
                 or not _finite(result.get("mass_g"))):
             return _error(result.get("code", "invalid_result"), result.get("error", "无有效称重结果"),
                           action_id=action_id, status=job["status"], recovery_required=self._recovery,
@@ -610,9 +591,8 @@ class WeighPlugin:
             if action in ("prepare", ACTION):
                 return self._begin(action, args)
             if action == "cancel":
-                # Keep direct calls from older clients working without advertising this action.
-                if not self._active or args.get("action_id") != self._active.action_id:
-                    return _error("unknown_action", "需指定当前运行的视觉称重任务")
+                if not self._active or args.get("action_id", self._active.action_id) != self._active.action_id:
+                    return _error("unknown_action", "未找到匹配的运行中任务")
                 return self._cancel(self._active)
             if self._active or self._stopping:
                 return _error("busy", "请等待本次任务结束")
@@ -622,15 +602,17 @@ class WeighPlugin:
                 if "palm_empty" in args and not isinstance(args["palm_empty"], bool):
                     return _error("bad_arguments", "palm_empty 须为布尔值")
                 if self._recovery:
-                    return _error("recovery_required", "现场处理异常后再重置")
+                    if args.get("palm_empty") is not True or self._last_job["result"].get("stop_error"):
+                        return _error("recovery_required", "请现场处理停止故障或确认已恢复且空爪")
+                    try:
+                        self.client.ensure_trajectory_ready()
+                        _Motion(self.arm, threading.Event(), 5).settled()
+                    except Exception as exc:
+                        return _error("recovery_required", str(exc)[:200])
+                    self.arm.motion_lock.release()
+                    self._recovery = False
                 self._last_job = None
                 return {"state": "reset", "side": SIDE, "moved": False}
-            if action == "calibrate":
-                scale = args.get("scale")
-                if not _finite(scale) or scale <= 0:
-                    return _error("scale_out_of_range", "scale 必须为有限正数")
-                self.settings["scale"] = scale
-                return {"state": "calibrated", "scale": scale}
             if action == "config":
                 return _error("bad_arguments", "请在 vision_pick_and_drop 卡上设置抓取参数")
             return _error("unsupported_action", "不支持该动作，请刷新称重卡")

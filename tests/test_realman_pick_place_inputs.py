@@ -246,6 +246,12 @@ class InputTests(unittest.TestCase):
                     executor.add_node.assert_not_called()
                     executor.remove_node.assert_not_called()
 
+    def test_snapshot_preserves_freshness_until_next_frame(self):
+        self.snapshot()
+        self.assertTrue(self.inputs.info()["fresh"])
+        self.advance(.05)
+        self.assertTrue(self.inputs.info()["fresh"])
+
     def test_dds_source_timestamp_is_used_instead_of_image_header(self):
         result = self.snapshot()
         metadata = result["source_calibration"]
