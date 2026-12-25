@@ -1,11 +1,12 @@
 # ROKAE Helios-2.1 驱动
 
-通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。`point2point_teach` 和 `trajectory_teach` 提供单臂拖动示教与回放：开始拖动、开始录制和回放均需显式设置 `confirm=true`，一次只操作一臂，回放会实际驱动该臂。
+通过 iNex 和底盘 WebSocket 读取 20 轴关节、双电池和急停状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机以及头部和胸部的深度相机及 IMU。传感器卡可独立开始和停止。`loco_relative_move` 提供底盘闭环相对移动，`arm_control` 提供关节运动与双臂复位。`point2point_teach` 和 `trajectory_teach` 提供单臂拖动示教与回放：开始拖动、开始录制和回放均需显式设置 `confirm=true`，一次只操作一臂，回放会实际驱动该臂。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
 | `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
 | `battery` | sensor | 两块电池状态，默认 1 Hz |
+| `estop` | sensor | 急停、上身上电与控制服务运行时间 |
 | `camera_rgb` | sensor，支持多实例 | 选择一路彩色相机，标准 JPEG / FPS 视图，默认 15 fps |
 | `camera_depth` | sensor，支持多实例 | 每个实例选择头部或胸部，发布原生毫米深度，见 [深度部署与接口](DEPTH_INTERFACE.md) |
 | `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
@@ -98,6 +99,21 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 ## 数据与单位
 
+### 急停与上电状态
+
+`estop` 通过 `/rokae_helios/state/estop` 发布 `data/json`。查看急停状态前先核对 `source`。当它为 `override` 时，即使显示 `online`，也不能据此判断运动控制器的急停状态。
+
+| 字段 | 含义 |
+|---|---|
+| `source` | `deployment` 表示当前订阅地址与启动时的部署地址一致（优先使用 `HELIOS_STATE_URL`），`override` 表示地址不同。停止或断连时仍标记所选地址的来源，不代表连接有效。 |
+| `is_estop` | iNex 硬件急停来源。按 iNex 1.0.9 的 `safety/estop_status` 消息中 `params.source_mask` 第 1 和第 2 位解析 |
+| `is_remote_estop` | iNex 软件急停来源。按同一来源掩码的第 0 位解析 |
+| `is_power_on` | iNex `robot/system_status.powered_mask` 报告双臂、躯干、头部中有任一部件上电 |
+| `work_time` | iNex 控制服务连续运行时间，单位为秒。每 10 秒只读查询 `system/uptime`，按整数请求 ID 匹配回复，读取 `result.system_uptime_s`。两次查询间按接收后经过的时间递增。回复无效、断连或连续 30 秒无有效回复时返回 `null` |
+| `state` | `online` 表示有有效急停状态且未触发。`estop_active` 表示 iNex 报告整体急停，包含未归入前两个来源的触发。其他值表示等待、失联、数据过期、无效或停止 |
+
+急停和上电状态流各自检查数据新鲜度。超过 `config.yaml` 中的 `estop_stale_timeout_s`（默认 1 秒，约 10 个实测平均周期）未收到有效消息时，清空对应值并重连。`state` 只反映急停流，`work_time` 为 `null` 表示运行时间不可用。硬件与软件来源位来自 iNex 组件，非零掩码尚未实机对照，详见[验证记录](VALIDATION.md#estop)。底盘控制器状态由其独立接口提供。
+
 ### 里程计
 
 - `/{namespace}/loco/state`（`data/json`）显示原厂 `position=[x,y,null]`、
@@ -173,7 +189,7 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 ## 画布与 Core 前端
 
-在卡片共享配置中保存状态地址，再将需要的 `joints`、`battery`、`camera_rgb`、`imu` 或 `loco_state` 加入画布并启动。`model` 无需单独运行；首次请求时读取同一 iNex 地址的 `/api/robot_3d_model` 及其同源 `urdf_url`，核对 20 轴名称后在进程内缓存。没有把厂家模型打入镜像。模型服务暂不可用时明确返回错误，不影响传感器订阅启动。监控页从 `joints` 自动生成骨架。
+在卡片共享配置中保存状态地址，再将需要的 `joints`、`battery`、`estop`、`camera_rgb`、`imu` 或 `loco_state` 加入画布并启动。`model` 无需单独运行；首次请求时读取同一 iNex 地址的 `/api/robot_3d_model` 及其同源 `urdf_url`，核对 20 轴名称后在进程内缓存。没有把厂家模型打入镜像。模型服务暂不可用时明确返回错误，不影响传感器订阅启动。监控页从 `joints` 自动生成骨架。
 
 官方 Core 无需修改即可使用：监控页按真实 Driver ID 读取 URDF 显示骨架，电池在日志视图每字段一行、"最新"模式每字段一格。已知差异：
 
@@ -185,7 +201,9 @@ body 组为四轴：j1–j3 是升降电机，j4 是腰部偏航（固定接线�
 
 ## 配置
 
-默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖；`battery` 与 `loco_state` 共用同一条底盘订阅。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
+侧栏切换 `state_url` 只更新关节反馈、模型和急停读数。关节运动和示教仍使用驱动启动时的部署地址。切换到其他控制器后，请核对读数来源与实际控制对象，切勿依据另一台设备的急停读数操作当前设备。新订阅启动失败时保留原地址。若旧连接清理失败，驱动上报错误并保留已切换的新地址。
+
+默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖；`joints`、`model` 和 `estop` 共用 `state_url`（在 `joints` 共享配置中留空或传入 `null` 保留当前地址，输入 `default` 恢复部署默认地址，切换后 `estop` 在收到新数据前显示为 `null`），`battery` 与 `loco_state` 共用同一条底盘订阅。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
 
 `config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。传感器通过 WebSocket 只读订阅。示教卡通过 iNex 执行单臂模式切换与回放。里程计位姿与相对移动由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
 
@@ -226,7 +244,7 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_hel
 python scripts/check_service_yml.py rokae/helios
 ```
 
-测试覆盖映射和单位、缺失和非有限值、独立过期、断线重连、停止再启动、握手取消、MCP 模型响应，以及电池连接不发送应用层控制消息。固定样本仅用于回归，不作为生产数据源。
+测试覆盖映射和单位、缺失和非有限值、独立过期、断线重连、停止再启动、握手取消、MCP 模型响应，急停来源和地址切换、RGB 相机实例隔离，以及电池连接不发送应用层控制消息。固定样本仅用于回归，不作为生产数据源。
 
 ## 构建与部署
 

@@ -10,6 +10,49 @@
 
 这些结果仅说明调试实现的数据链路可用，不代表当前时刻所有卡片都在线，也不是 bot 构建镜像的验收。历史机器日志、画布布局和操作记录保存在开发工作区，不随 Driver 镜像发布。
 
+## estop
+
+### Helios-2.1 实机只读记录
+
+以下报文直接采自机载 iNex，采集时间早于下方 Driver 镜像复测。
+
+2026-11-27 收到的急停通知。2026-11-30 在同一个 4 秒采样窗口内，`safety/estop_status` 和 `robot/system_status` 各收到 40 帧，平均各约 10 Hz（约 100 ms 一帧）。留存的急停样本同样为零掩码。急停和上电沿用同一 iNex 服务的关节超时策略，默认 1 秒无有效数据即过期，约对应 10 个平均发布周期。采样计数不能说明最大帧间隔。
+
+```json
+{"jsonrpc": "2.0", "method": "safety/estop_status", "params": {"estop_active": 0, "phase": 0, "source_mask": 0}}
+```
+
+2026-11-30 查询控制服务运行时间。探针使用整数 ID 17，回复原样返回该 ID。Driver 使用整数 ID 1，仅匹配本次请求的 ID。
+
+```jsonl
+{"jsonrpc": "2.0", "id": 17, "method": "system/uptime", "params": {}}
+{"id": 17, "jsonrpc": "2.0", "result": {"system_uptime_s": 21168}}
+```
+
+2026-12-01 在同机临时 Core 和 ARM64 Driver 上复测 [`release.261130.1256eb4`（提交 `1256eb4`）](https://github.com/4paradigm/phanthymotus-driver/pull/642#issuecomment-7274000106)。对照 iNex 的 `source_mask=0`、`powered_mask=0`，卡片返回如下。随后监控流的 `work_time` 增至 1117 秒。卡片停止后清空数据，重启后恢复，切换地址后 3 条连接均迁移并可切回。
+
+```json
+{"is_estop": false, "is_power_on": false, "is_remote_estop": false, "state": "online", "work_time": 1115}
+```
+
+### 上电位依据与实机样本
+
+2026-11-30 核对机载 iNex 的 `web_ui_component/resources/js/app.js`。在 `onSystemStatus` 中，第 82 行标注 `powered_mask` 的位 0、1、2、3 分别为左臂、右臂、躯干、头部，第 87 行读取该字段。急停卡用 `0x0F` 判断这四个部件是否有任一上电。
+
+2026-12-01 的 Helios-2.1 只读探针从 `robot/system_status` 的 `params` 中提取并保存了以下两个字段。当时现场 Compose 文件指向 `release.261201.c1dfe12`（`c1dfe12`）。这是直接读取 iNex 的历史摘录，未经过本 PR 的卡片。
+
+```json
+{"powered_mask": 8, "activity": 0}
+```
+
+按上述 HMI 定义，`8` 仅置位头部，对应 `is_power_on=true`。此样本与前述零值覆盖了两种输入，没有逐一实测双臂和躯干上电，也不能据此推断急停来源。
+
+### 急停来源位依据与验证边界
+
+在机载 iNex 1.0.9 的 `safety_component::on_update` 和 `EstopDetector::build_source_mask` 中核对了输入与掩码的对应关系。软件急停请求对应位 0（`0x01`），硬件状态字的位 12 和位 11 分别对应来源位 1（`0x02`）和位 2（`0x04`）。整体急停以 `estop_active` 为准。
+
+留存的实机报文只能验证未触发状态。非零掩码用例是合成测试，仍需将带有已知来源的非零原始通知与同一时刻的卡片输出逐项对照，并记录镜像和提交。上述历史复测不覆盖后续提交。
+
 ## 手臂控制真机验证
 
 截至 2026-12-10，现场测试人员已确认珞石 Helios-2.1 的 `arm_control` 通过真机画布验证。标准部署默认启用原生 iNex 运动通道。

@@ -85,7 +85,7 @@ class TeachingCard:
     """Own one motion session and share the robot lease with the other teaching card."""
 
     def __init__(self, config, *, connect=connection, store_path=None, completion=None, motion_gate=None):
-        self.url = validate_url(os.getenv("HELIOS_STATE_URL", config["state_url"]))
+        self.url = validate_url(os.getenv("HELIOS_STATE_URL") or config["state_url"])
         self.connect = connect
         self.store = TeachStore(store_path or os.getenv("HELIOS_TEACH_DB", "/var/lib/helios-teach/points.db"))
         self.completion = completion
