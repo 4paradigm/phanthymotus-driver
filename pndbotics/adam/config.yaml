@@ -4,9 +4,9 @@ ros_namespace: ""  # auto-detect from hostname
 # Robot variant: "lite" (23 DOF), "sp" (29 DOF), "pro" (31 DOF)
 variant: "pro"
 
-# gRPC endpoint for RL locomotion control (fixed service port is 50051)
+# gRPC endpoint for traditional MPC locomotion
 grpc_host: "10.10.20.127"
-grpc_port: 50051
+grpc_port: 6666
 
 # DDS domain ID (must match the robot controller).  Adam developer/RL mode
 # publishes rt/lowstate and accepts commands on domain 1.
@@ -34,21 +34,27 @@ plugins:
       stale_after_sec: 10
       reconnect_sec: 2
   leg_odometry:
+    # Dedicated read-only rt/lowstate on DDS domain 0. Arm/hand keep the shared domain.
     enabled: true
     publish_rate_hz: 10
+    record: true
   estop:
     enabled: true
     poll_rate_hz: 2
     state_timeout_sec: 5
     pac_url: "http://10.10.20.127:8626"
     http_timeout_sec: 2
+  loco_mpc:
+    enabled: true
+    # Experimental. Domain 1 must already be in Walk. No automatic mode change.
+    allow_domain_1_walk: false
+  # Only active when the deployment selects the RL profile.
   loco:
-    enabled: true
+    enabled: false
     grpc_api: "rl"
-  # Focused RL execution cards. Keep ``loco`` enabled for the backwards-
-  # compatible aggregate card; each focused card can be disabled separately.
+  # Motion playback requires the RL service.
   motion:
-    enabled: true
+    enabled: false
   tracking_motion:
     # PNDbotics Adam currently has no supported recording or file-discovery
     # API for this card; leave it hidden until one is available.

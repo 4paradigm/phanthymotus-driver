@@ -1,4 +1,4 @@
-"""PNDbotics Adam reinforcement-learning gRPC adapter for PhanthyMotus."""
+"""PNDbotics Adam traditional and reinforcement-learning gRPC adapters for PhanthyMotus."""
 
 from __future__ import annotations
 
@@ -203,3 +203,74 @@ class AdamGrpcClient:
         response = self._call(
             "Shutdown", pb2.ShutdownRequest(force=bool(force)))
         return self._response(response)
+
+
+class MpcGrpcClient:
+    """Traditional Adam service. Never change the hardware control domain."""
+
+    api = "mpc"
+
+    def __init__(self, host, port=6666):
+        import adam_control_pb2
+        import adam_control_pb2_grpc
+        self._pb = adam_control_pb2
+        self._stub_type = adam_control_pb2_grpc.RobotControlStub
+        self._addr = f"{host}:{port}"
+
+    def connect(self):
+        self._channel = grpc.insecure_channel(self._addr)
+        self._stub = self._stub_type(self._channel)
+
+    def close(self):
+        self._channel.close()
+
+    def _request(self, method, fields=(), *, timeout=1.0, **kwargs):
+        request = getattr(self._pb, method + "Request")(**kwargs)
+        try:
+            reply = getattr(self._stub, method)(request, timeout=timeout)
+        except grpc.RpcError as exc:
+            return AdamGrpcClient._rpc_error(exc)
+        return AdamGrpcClient._response(reply, fields)
+
+    def get_robot_state(self):
+        result = self._request("GetRobotState",
+                               ("fsm_name", "mode_enable_list", "current_control_mode",
+                                "x_vel", "y_vel", "yaw_vel"),
+                               get_state_flag=True)
+        if result.get("success"):
+            result["fsm_state"] = result.pop("fsm_name")
+            result["mode_enable_list"] = list(result["mode_enable_list"])
+        return result
+
+    def check_walk(self, *, allow_domain_1_walk=False):
+        control = self._request("GetControlState", ("domain_id",))
+        if not control.get("success"):
+            return control
+        domain = control.get("domain_id")
+        allowed = (0, 1) if allow_domain_1_walk is True else (0,)
+        if type(domain) is not int or domain not in allowed:
+            return {"success": False, "code": "MPC_REQUIRED",
+                    "message": "Control domain not enabled for MPC", "domain_id": domain}
+        state = self.get_robot_state()
+        if not state.get("success"):
+            return state
+        reported = state.get("current_control_mode")
+        if type(reported) is not int or reported != domain:
+            return {"success": False, "code": "DOMAIN_MISMATCH",
+                    "message": "Control and robot state disagree",
+                    "domain_id": domain, "current_control_mode": reported}
+        if domain == 1 and state.get("fsm_state") != "Walk":
+            return {"success": False, "code": "WALK_NOT_ALLOWED",
+                    "message": "Domain 1 requires an existing Walk state", "state": state}
+        return state
+
+    def enter_walk(self):
+        return self._request("SetMode", mode="Walk")
+
+    def enter_stand(self):
+        return self._request("SetMode", mode="Stand")
+
+    def set_velocity(self, vx, vy, vyaw, *, timeout=1.0):
+        # Vendor spelling. False limits the server command to five seconds.
+        return self._request("SetSpeed", x_speed=vx, y_speed=vy,
+                             yaw_speed=vyaw, continous=False, timeout=timeout)

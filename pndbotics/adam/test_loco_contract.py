@@ -72,6 +72,7 @@ class LocoContractTests(unittest.TestCase):
         grpc = _Grpc()
         plugin = RlLocoPlugin({}, "adam", None, grpc)
 
+        self.addCleanup(plugin.stop)  # Invalidate the timer before the next test installs callbacks.
         schema = plugin.get_tool()["inputSchema"]
         self.assertEqual(["move", "set_height", "stop"], schema["properties"]["action"]["enum"])
         self.assertNotIn("target_state", schema["properties"])
