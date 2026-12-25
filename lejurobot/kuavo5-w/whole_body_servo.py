@@ -45,15 +45,12 @@ import xml.etree.ElementTree as ET
 
 from common.control import ControlSink, LatchedUrdfPublisher
 from head_servo import (
+    DEFAULT_MAX_WY as _HEAD_DEFAULT_MAX_WY,
     DEFAULT_MAX_WZ as _HEAD_DEFAULT_MAX_WZ,
     DEFAULT_PITCH_MAX_DEG as _HEAD_SOFT_PITCH_MAX_DEG,
     DEFAULT_PITCH_MIN_DEG as _HEAD_SOFT_PITCH_MIN_DEG,
     DEFAULT_YAW_MAX_DEG as _HEAD_SOFT_YAW_MAX_DEG,
     DEFAULT_YAW_MIN_DEG as _HEAD_SOFT_YAW_MIN_DEG,
-    HARD_PITCH_MAX_DEG as _HEAD_HARD_PITCH_MAX_DEG,
-    HARD_PITCH_MIN_DEG as _HEAD_HARD_PITCH_MIN_DEG,
-    HARD_YAW_MAX_DEG as _HEAD_HARD_YAW_MAX_DEG,
-    HARD_YAW_MIN_DEG as _HEAD_HARD_YAW_MIN_DEG,
 )
 
 TORSO_JOINT_NAMES = (
@@ -72,20 +69,18 @@ ARM_DOF = len(ARM_JOINT_NAMES)      # 14
 HEAD_DOF = len(HEAD_JOINT_NAMES)    # 2
 DOF = len(WHOLE_BODY_JOINT_NAMES)   # 20
 
-# Kuavo 5-W v63 head limits imported from head_servo.py (single source of truth):
-# soft braking margin (+/-28 deg yaw / +/-22 deg pitch) inside hard mechanical stops
-# (+/-30 deg yaw / +/-25 deg pitch). Descriptor bounds NEVER widen past soft limits;
-# if the head rests outside the soft band at start/resume/hold, rebase/hold clamps
-# the head coordinates into the soft band (matching head_servo.py).
-HEAD_HARD_BOUNDS_RAD = (
-    (math.radians(_HEAD_HARD_YAW_MIN_DEG), math.radians(_HEAD_HARD_YAW_MAX_DEG)),
-    (math.radians(_HEAD_HARD_PITCH_MIN_DEG), math.radians(_HEAD_HARD_PITCH_MAX_DEG)),
-)
+# Kuavo 5-W v63 head soft limits imported from head_servo.py (single source of truth):
+# +/-28 deg yaw / +/-22 deg pitch (leaving 2-3 deg braking margin inside the +/-30 / +/-25 deg
+# mechanical stops). Descriptor bounds NEVER widen past soft limits; if the head rests outside
+# the soft band at start/resume/hold, rebase/hold clamps the head coordinates into the soft band
+# (matching head_servo.py).
 HEAD_BOUNDS_RAD = (
     (math.radians(_HEAD_SOFT_YAW_MIN_DEG), math.radians(_HEAD_SOFT_YAW_MAX_DEG)),
     (math.radians(_HEAD_SOFT_PITCH_MIN_DEG), math.radians(_HEAD_SOFT_PITCH_MAX_DEG)),
 )
-DEFAULT_HEAD_MAX_SPEED_RAD_S = _HEAD_DEFAULT_MAX_WZ
+DEFAULT_HEAD_YAW_MAX_SPEED_RAD_S = _HEAD_DEFAULT_MAX_WZ    # 0.45 rad/s (head_servo.DEFAULT_MAX_WZ)
+DEFAULT_HEAD_PITCH_MAX_SPEED_RAD_S = _HEAD_DEFAULT_MAX_WY  # 0.35 rad/s (head_servo.DEFAULT_MAX_WY)
+DEFAULT_HEAD_MAX_SPEED_RAD_S = DEFAULT_HEAD_YAW_MAX_SPEED_RAD_S
 
 CARD_CONTROL_MODE = 3
 DEFAULT_EXPECTED_HZ = 50.0
@@ -101,7 +96,7 @@ MAX_COMMAND_TTL_MS = 300
 MAX_MSG_BYTES = 16384
 
 # Speed caps (estimated conservative defaults well below Kuavo URDF motor velocity
-# limits; head 0.45 rad/s matches head_servo.DEFAULT_MAX_WZ).
+# limits; head yaw/pitch 0.45/0.35 rad/s match head_servo.DEFAULT_MAX_WZ/DEFAULT_MAX_WY).
 DEFAULT_TORSO_MAX_SPEED_RAD_S = 0.35
 DEFAULT_ARM_MAX_SPEED_RAD_S = 1.0
 BOUNDS_CACHE_TTL_S = 0.5
@@ -203,7 +198,8 @@ def build_descriptor(
     expected_hz: float = DEFAULT_EXPECTED_HZ,
     torso_max_speed_rad_s: float = DEFAULT_TORSO_MAX_SPEED_RAD_S,
     arm_max_speed_rad_s: float = DEFAULT_ARM_MAX_SPEED_RAD_S,
-    head_max_speed_rad_s: float = DEFAULT_HEAD_MAX_SPEED_RAD_S,
+    head_max_speed_rad_s: float = DEFAULT_HEAD_YAW_MAX_SPEED_RAD_S,
+    head_pitch_max_speed_rad_s: float | None = None,
     urdf_topic: str = "",
     dry_run: bool = False,
 ) -> dict:
@@ -211,7 +207,12 @@ def build_descriptor(
     hz = _positive(expected_hz, "expected_hz")
     torso_spd = _positive(torso_max_speed_rad_s, "torso_max_speed_rad_s")
     arm_spd = _positive(arm_max_speed_rad_s, "arm_max_speed_rad_s")
-    head_spd = _positive(head_max_speed_rad_s, "head_max_speed_rad_s")
+    head_yaw_spd = _positive(head_max_speed_rad_s, "head_max_speed_rad_s")
+    head_pitch_spd = _positive(
+        DEFAULT_HEAD_PITCH_MAX_SPEED_RAD_S if head_pitch_max_speed_rad_s is None else head_pitch_max_speed_rad_s,
+        "head_pitch_max_speed_rad_s",
+    )
+    head_spds = [head_yaw_spd, min(head_yaw_spd, head_pitch_spd)]
 
     if (
         leg_bounds
@@ -235,10 +236,9 @@ def build_descriptor(
     period = 1.0 / hz
     torso_step = torso_spd * period
     arm_step = arm_spd * period
-    head_step = head_spd * period
-    max_delta = [torso_step] * TORSO_DOF + [arm_step] * ARM_DOF + [head_step] * HEAD_DOF
+    max_delta = [torso_step] * TORSO_DOF + [arm_step] * ARM_DOF + [s * period for s in head_spds]
     # Declared max_velocity matches the real configured speed cap enforced by step clamping at expected_hz.
-    max_vel = [torso_spd] * TORSO_DOF + [arm_spd] * ARM_DOF + [head_spd] * HEAD_DOF
+    max_vel = [torso_spd] * TORSO_DOF + [arm_spd] * ARM_DOF + list(head_spds)
     descriptor = {
         "control_interface": "motus.control/1",
         "mode": "joint_position",
@@ -450,7 +450,8 @@ class WholeBodyServo:
             notify=False,
         )
         primary_aid, _, generation, *_ = lease
-        # Re-check pause/stop fence AFTER blocking start_motion() returns
+        # Atomically check pause/stop fence and commit primary lease under ONE lock
+        # so preempt()/pause()/mark_paused() cannot slip between check and commit.
         with self._lock:
             superseded = (
                 self._paused
@@ -458,6 +459,9 @@ class WholeBodyServo:
                 or self._epoch != getattr(self.bundle, "_stop_epoch", 0)
                 or (expected_session is not None and self._session != expected_session)
             )
+            if not superseded:
+                self._leases = {_PRIMARY_CHANNEL: primary_aid}
+                self._generation = generation
         if superseded:
             self._hold()
             tracker = getattr(self.bundle, "tracker", None)
@@ -467,11 +471,6 @@ class WholeBodyServo:
                 except Exception:
                     pass
             raise InterruptedError("whole_body_servo superseded during start_motion")
-        # Commit primary lease immediately after start_motion() published the initial frame
-        # so any subsequent secondary-lease failure still triggers _hold() + bundle.pause() in _loop.
-        with self._lock:
-            self._leases = {_PRIMARY_CHANNEL: primary_aid}
-            self._generation = generation
         secondary_leases: dict[str, int] = {}
         tracker = getattr(self.bundle, "tracker", None)
         if tracker is not None and hasattr(tracker, "begin"):

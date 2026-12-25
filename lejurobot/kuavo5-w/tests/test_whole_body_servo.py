@@ -213,10 +213,11 @@ def test_descriptor_parses_strictly_with_groups_base_axes_and_exact_velocity():
     assert [g.name for g in desc.groups] == ["torso", "left_arm", "right_arm", "head"]
     assert raw["urdf_topic"] == "/kuavo_test/robot_description"
     assert raw["base_axes"] == {"forward": "+x", "left": "+y", "up": "+z"}
-    # Declared max_velocity must match configured speed cap (not 2x)
+    # Declared max_velocity must match configured speed cap (head yaw 0.45 / pitch 0.35 matching head_servo)
     assert raw["limits"]["max_velocity"][0] == pytest.approx(DEFAULT_TORSO_MAX_SPEED_RAD_S)
     assert raw["limits"]["max_velocity"][TORSO_DOF] == pytest.approx(DEFAULT_ARM_MAX_SPEED_RAD_S)
     assert raw["limits"]["max_velocity"][TORSO_DOF + ARM_DOF] == pytest.approx(DEFAULT_HEAD_MAX_SPEED_RAD_S)
+    assert raw["limits"]["max_velocity"][TORSO_DOF + ARM_DOF + 1] == pytest.approx(0.35)
     # Unverified head_bounds must raise instead of silently substituting soft defaults
     with pytest.raises(ValueError):
         build_descriptor(leg_b, arm_b)
@@ -461,12 +462,11 @@ def test_preempt_during_blocking_start_motion_leaves_no_stale_lease():
 
 
 def test_head_soft_bounds_preserve_margin_and_clamp_resting_pose():
-    from whole_body_servo import HEAD_BOUNDS_RAD, HEAD_HARD_BOUNDS_RAD, _clamp_head_to_soft_bounds
+    from whole_body_servo import HEAD_BOUNDS_RAD, _clamp_head_to_soft_bounds
 
-    # Soft bounds match head_servo (+/-28 deg yaw, +/-22 deg pitch), keeping braking margin inside HARD
+    # Soft bounds match head_servo (+/-28 deg yaw, +/-22 deg pitch), keeping braking margin inside +/-30/+/-25 stops
     assert abs(math.degrees(HEAD_BOUNDS_RAD[0][1]) - 28.0) < 1e-6
     assert abs(math.degrees(HEAD_BOUNDS_RAD[1][1]) - 22.0) < 1e-6
-    assert abs(math.degrees(HEAD_HARD_BOUNDS_RAD[1][1]) - 25.0) < 1e-6
 
     # Resting at +24.8 deg pitch is clamped into +22.0 deg soft band (never widening to hard stop)
     q0 = [0.0] * DOF
@@ -474,7 +474,6 @@ def test_head_soft_bounds_preserve_margin_and_clamp_resting_pose():
     clamped = _clamp_head_to_soft_bounds(q0, list(HEAD_BOUNDS_RAD))
     assert clamped is not None
     assert clamped[TORSO_DOF + ARM_DOF + 1] == pytest.approx(HEAD_BOUNDS_RAD[1][1], abs=1e-9)
-    assert clamped[TORSO_DOF + ARM_DOF + 1] < HEAD_HARD_BOUNDS_RAD[1][1]
 
 
 def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen():
