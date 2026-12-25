@@ -17,7 +17,7 @@ class DeployContract(unittest.TestCase):
     def test_camera_relay_is_packaged_and_uses_only_the_selected_device(self):
         import yaml
         dockerfile = (HERE / "Dockerfile").read_text()
-        self.assertIn("deploy/camera-relay.yml /deploy/", dockerfile)
+        self.assertIn("deploy/camera-relay.yml deploy/motus-q1-pulse-tcp.service deploy/motus-q1-pulse-tcp.sh /deploy/", dockerfile)
         for module in ("camera_isp.py", "camera_rgb.py", "camera_relay.py"):
             self.assertIn(module, dockerfile)
         for fragment in ("service.yml", "camera-relay.yml"):
@@ -29,6 +29,15 @@ class DeployContract(unittest.TestCase):
 
     def test_dashboard_fragment(self):
         self.check((HERE / 'deploy' / 'service.yml').read_text())
+
+    def test_q1_pulse_service_is_packaged(self):
+        unit = (HERE / 'deploy/motus-q1-pulse-tcp.service').read_text()
+        helper = (HERE / 'deploy/motus-q1-pulse-tcp.sh').read_text()
+        self.assertIn('motus-q1-pulse-tcp', unit)
+        self.assertIn('Restart=always', unit)
+        self.assertIn('module-native-protocol-tcp', helper)
+        self.assertIn('listen=${ADDRESS}', helper)
+        self.assertNotIn('listen=0.0.0.0', helper)
 
     def test_reader_and_deployment_are_ros2_only(self):
         dockerfile = (HERE / 'Dockerfile').read_text()

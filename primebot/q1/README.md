@@ -695,11 +695,28 @@ commissioned. Pulling a Jetson image alone cannot install a service on a
 separate motion board.
 
 **Board commissioning** uses the Q1 vendor Pulse service on the private wired
-link. The shared Q1 deployment already enables `motus-q1-pulse-tcp.service`
-at user boot and exposes PulseAudio at `tcp:<Q1_ROBOT_IP>:4713`. Keep that
-service enabled so it returns after a board reboot. Raw PCM has no
-authentication, so keep the link private. No per-card settings, SSH keys or
-startup commands are required on the Jetson.
+link. Install and enable
+[`deploy/motus-q1-pulse-tcp.service`](deploy/motus-q1-pulse-tcp.service) and
+[`deploy/motus-q1-pulse-tcp.sh`](deploy/motus-q1-pulse-tcp.sh) once as the Q1
+audio user. The service binds PulseAudio to `tcp:<Q1_ROBOT_IP>:4713`, waits for
+the audio session after boot, and restores the listener after a Pulse restart.
+For a standard board deployment, run the following as that audio user from the
+checked-out repository, then enable user lingering for the audio user.
+
+```bash
+install -Dm600 primebot/q1/deploy/motus-q1-pulse-tcp.service \
+  "$HOME/.config/systemd/user/motus-q1-pulse-tcp.service"
+install -Dm700 primebot/q1/deploy/motus-q1-pulse-tcp.sh \
+  "$HOME/.local/lib/motus-q1-pulse-tcp"
+systemctl --user daemon-reload
+systemctl --user enable --now motus-q1-pulse-tcp.service
+loginctl enable-linger "$(id -un)"
+```
+
+The same two files are copied to `/deploy/` in the driver image for a standard
+deployment pipeline.
+Raw PCM has no authentication, so keep the link private. No per-card settings,
+SSH keys or startup commands are required on the Jetson.
 
 The driver first tries the legacy `<Q1_ROBOT_IP>:6001` PCM listener. If it is
 absent on the default direct Q1 link, it automatically uses the persistent
@@ -713,21 +730,6 @@ For diagnosis on the board, check `systemctl --user status motus-q1-pulse-tcp`,
 `pactl --server=tcp:<Q1_ROBOT_IP>:4713 info` and `ss -ltn 'sport = :4713'`.
 Explicit `speaker.host` or `speaker.port` overrides do not use this fallback.
 
-### Board-local Pulse playback
-
-For board-local Pulse/PipeWire playback, run `pactl list short sinks` as the
-board's audio user to identify the speaker. Apply the optional
-[Pulse override](deploy/compose.pulse.yaml) to the host's existing Compose
-project. Use the file from this repository for the host-side override.
-Set `Q1_PULSE_DIR` to the directory containing the audio user's
-`native` socket and `Q1_PULSE_PLAYBACK_SINK` to the selected sink name.
-Compose rejects the override if either value is empty or missing.
-The override mounts the socket directory and defaults `Q1_SPEAKER_PULSE_SERVER`
-to `unix:/run/q1-pulse/native`. The container needs permission to connect to that socket.
-Agent Core regenerates the service from `deploy/service.yml` on each Driver
-deployment. Re-apply this override after a redeploy, or carry the same mount
-and environment values in the host deployment configuration.
-
 A sink selects Pulse playback. Set it through `Q1_PULSE_PLAYBACK_SINK` or
 `speaker.pulse_sink` in `config.yaml`. With neither set, playback stays on TCP.
 Playback and `pactl` use the first configured server in this order:
@@ -739,11 +741,10 @@ Playback and `pactl` use the first configured server in this order:
 5. The PulseAudio client default
 
 Set the playback server explicitly when recording and playback use different
-hosts. Playback settings do not enable recording. To record from the same
-mounted socket, set `Q1_MIC_PULSE_SERVER=unix:/run/q1-pulse/native` as well.
+hosts. Playback settings do not enable recording.
 Volume changes affect all streams on the selected sink and persist after
-the speaker stops. Board-local playback uses `libpulse0` and volume control uses `pactl` from
-`pulseaudio-utils`.
+the speaker stops. Playback uses `libpulse0` and volume control uses `pactl`
+from `pulseaudio-utils`.
 
 ## Photos and video with `vision_capture`
 

@@ -1,7 +1,0 @@
-services:
-  primebot-q1:
-    volumes:
-      - "${Q1_PULSE_DIR:?Set Q1_PULSE_DIR to the directory containing the native socket}:/run/q1-pulse:ro"
-    environment:
-      Q1_SPEAKER_PULSE_SERVER: "${Q1_SPEAKER_PULSE_SERVER:-unix:/run/q1-pulse/native}"
-      Q1_PULSE_PLAYBACK_SINK: "${Q1_PULSE_PLAYBACK_SINK:?Set Q1_PULSE_PLAYBACK_SINK to the playback sink name}"

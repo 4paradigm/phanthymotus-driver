@@ -13,7 +13,7 @@ def _report_completion(receiver, action_id, tool_name, action, on_terminal=None)
             result = receiver.recv()
         except (EOFError, OSError):
             result = {"state": "failed", "busy": False, "action": action,
-                      "message": "Q1 厂家连接在返回动作结果前退出"}
+                      "message": "Q1 运控进程在返回动作结果前退出"}
         finally:
             # Release local resources before waiting for Core to acknowledge ACP.
             if on_terminal is not None:
