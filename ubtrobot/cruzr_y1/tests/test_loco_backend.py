@@ -71,6 +71,29 @@ class LocoBackendTests(unittest.TestCase):
         self.backend.call('chassis.stop', {'if_driver_owned': True})
         self.assertTrue(self.backend.call('chassis.servo_admit', {'confirm_motion': True})['admitted'])
 
+    def test_legacy_takeover_checks_factory_idle_once_then_rechecks_after_300ms(self):
+        idle = self.backend.spatial.idle
+        with patch('native_backend.time') as clock:
+            clock.monotonic.return_value = clock.time.return_value = 1.
+            self.admit(self.first)
+            self.assertTrue(self.drive(self.first, 1, expires_wall_ms=1200)['accepted'])
+            self.assertTrue(self.stop(self.first, 2)['accepted'])
+            idle.assert_called_once_with()
+            idle.reset_mock()
+
+            # base_drive has no servo session. Its first command needs a fresh
+            # check even though servo admission happened less than 300 ms ago.
+            takeover = 1.01
+            for elapsed_ms in range(0, 271, 30):
+                clock.monotonic.return_value = clock.time.return_value = takeover + elapsed_ms / 1000
+                self.assertTrue(self.drive(None, None, expires_wall_ms=None)['accepted'])
+                self.assertIsNone(self.backend._servo_session)
+                idle.assert_called_once_with()
+            clock.monotonic.return_value = clock.time.return_value = takeover + .320
+            self.assertTrue(self.drive(None, None, expires_wall_ms=None)['accepted'])
+            self.assertEqual(2, idle.call_count)
+            self.assertEqual(['Drive', 'Stop'] + ['Drive'] * 11, self.writes())
+
     def test_uncertain_stop_retains_session_for_retry(self):
         self.admit(self.first)
         self.drive(self.first, 1)

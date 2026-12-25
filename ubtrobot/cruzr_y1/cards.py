@@ -480,10 +480,13 @@ class BaseDrivePlugin:
 
 class BuiltinSkillPlugin:
     """Internal workflow runner for navigation, localization and factory presets."""
-    def __init__(self, config, worker, name, skill, gate=None, notify=None):
+    def __init__(self, config, worker, name, skill, gate=None, notify=None, *,
+                 allow_servo_handover=False):
         self.config, self.worker = config, worker
         self.name, self.skill = name, skill
         self.gate, self.notify = gate, notify or _acp_notify
+        # Only the workflow constructor may opt in. Canvas arguments cannot grant ownership.
+        self._allow_servo_handover = allow_servo_handover is True
         self.lock = threading.RLock()
         self.active, self.latest = None, None
         self.cancel_requested = threading.Event()
@@ -563,7 +566,7 @@ class BuiltinSkillPlugin:
                     raise ValueError("skill_action_active")
                 ident = f"cruzr_{self.name}_{uuid4().hex}"
                 if self.gate:
-                    if self.skill == 'Navigation':
+                    if self._allow_servo_handover:
                         self.gate.claim_explicit(ident, self.name + '.' + action)
                     else:
                         self.gate.claim(ident)

@@ -84,6 +84,31 @@ class CardContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             WorkerClient("http://192.168.1.4:18748")
 
+    def test_worker_timeout_rebinds_default_http_and_leaves_original_unchanged(self):
+        client = WorkerClient("http://127.0.0.1:18748/", timeout_s=50)
+        fast = client.with_timeout(1)
+        with patch("device.urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value.read.return_value = b'{"state":"ready"}'
+            self.assertEqual({"state": "ready"}, fast.health())
+            client.health()
+        self.assertEqual([1., 50.], [call.kwargs["timeout"] for call in urlopen.call_args_list])
+        self.assertEqual(client.base_url, fast.base_url)
+        with self.assertRaises(ValueError):
+            client.with_timeout(0)
+
+    def test_loco_servo_keeps_injected_transport_with_its_own_timeout(self):
+        from loco_servo import LocoServoPlugin
+
+        def transport(path, payload):
+            self.assertEqual("/rpc", path)
+            return {"id": payload["id"], "result": {"method": payload["method"]}}
+
+        client = WorkerClient("http://127.0.0.1:18748", timeout_s=50, transport=transport)
+        card = LocoServoPlugin({}, {}, "test", None, client, MotionGate())
+        self.assertEqual((1., 50.), (card.worker.timeout_s, client.timeout_s))
+        with patch("device.urlopen", side_effect=AssertionError("unexpected HTTP call")):
+            self.assertEqual({"method": "chassis.status"}, card.worker.call("chassis.status"))
+
     def test_worker_client_checks_response_id_and_errors(self):
         client = WorkerClient("http://127.0.0.1:18748", transport=lambda *_: {
             "id": 1, "result": {"accepted": True}})

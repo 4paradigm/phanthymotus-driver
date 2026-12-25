@@ -61,6 +61,7 @@ class VelocityStream:
                               expired=0, refused=0, rpc_errors=0, stop_calls=0)
         self.pending = self.last = self.last_drive = None
         self.settings_barrier = None
+        self.stop_barrier = None
         self.stop_reason = None
         self.brake = False
         self.output = ZERO
@@ -108,6 +109,12 @@ class VelocityStream:
         if (command.get('frame', 'base_link') != 'base_link' or not isinstance(interface, dict)
                 or interface.get('frame', 'base_link') != 'base_link'):
             return self.reject('base_link_required')
+        if self.stop_barrier and any(values):
+            source, seq, stopped_at = self.stop_barrier
+            if (received < stopped_at or
+                    (command.get('source') == source and type(command.get('seq')) is int
+                     and command['seq'] <= seq)):
+                return self.reject('before_expired_zero')
         if self.settings_barrier and any(values):
             changed_at, changed_wall = self.settings_barrier
             sent = command.get('stamp_ms')
@@ -125,7 +132,7 @@ class VelocityStream:
                 return self.reject(f'{axis}_outside_limits')
         x, y = _scale(x, y, self.limits[0])
         entry = (command, received, stamp, [x, y, 0., 0., 0., yaw])
-        # 零速在接收时即校验并锁存刹车。无效零帧不能清空已经通过的指令。
+        # 有效零速不排队。过期的显式停车只触发本地保护，不赋予过期指令控制权。
         if not (x or y or yaw):
             if self._submit(*entry):
                 self.pending = None
@@ -170,9 +177,10 @@ class VelocityStream:
             self.last['observation_age_ms'] = wall - command['obs_stamp_ms']
         if not result.applied:
             self.counts['rejected'] += 1
-            if result.verdict.value == 'dropped' and ('expired' in result.reason or
-                                                      'observation' in result.reason):
+            if result.verdict.value == 'dropped' and result.reason.startswith(('expired:', 'observation ')):
                 self.counts['expired'] += 1
+                if not any(command['values']):
+                    self._hold_on_expired_zero(command, received)
             return False
         self.counts['validated'] += 1
         self.output = _fit_translation(result.values, self.output, self.limits[0])
@@ -210,6 +218,28 @@ class VelocityStream:
             self.last_step = received
             self.command_seq = command['seq']
         return True
+
+    def _hold_on_expired_zero(self, command, received):
+        # ControlSink 在检查序号与来源仲裁之前就会丢弃过期帧。
+        # 只允许当前运动来源的新零帧撤销旧运动，不接纳该帧或续租。
+        source, seq = command['source'], command.get('seq')
+        if type(seq) is not int or not finite(command.get('priority', 0)):
+            return
+        if self.stop_barrier and source == self.stop_barrier[0] and seq <= self.stop_barrier[1]:
+            return
+        if self.deadline:
+            # 排队中的其他来源尚未通过仲裁，无权打断当前来源。
+            if source != self.sink.stats()['holder'] or seq <= self.command_seq:
+                return
+        elif self.pending is None or self.pending[0].get('source') != source:
+            return
+        if self.pending and self.pending[0].get('source') == source:
+            pending_seq = self.pending[0].get('seq')
+            if type(pending_seq) is int and seq <= pending_seq:
+                return
+        self.pending = None
+        self.stop_barrier = (source, seq, received)
+        self.hold('expired_zero')
 
     def remaining(self):
         return min(self.deadline - monotonic_ms(), self.expires_wall - wall_ms())

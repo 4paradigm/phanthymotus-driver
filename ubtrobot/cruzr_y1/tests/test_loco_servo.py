@@ -364,6 +364,80 @@ class ServoTests(unittest.TestCase):
         self.assertAlmostEqual(.03, self.writes[-1][2]['velocity']['linear_y'])
         self.assertEqual(0, self.writes[-1][2]['velocity']['linear_x'])
 
+    def test_stale_observation_stop_cancels_pending_and_fences_delayed_motion(self):
+        self.activate()
+        delayed = self.send(1, x=.1)
+        self.ms = 1
+        self.send(2, x=0, age=501)
+        stream = self.card.stream
+        self.assertIsNone(stream.pending)
+        self.assertEqual('expired_zero', stream.stop_reason)
+        self.assertEqual('dropped', stream.last['verdict'])
+        self.assertEqual(1, stream.counts['expired'])
+        self.assertEqual(0, stream.counts['validated'])
+        self.assertIsNone(stream.sink.stats()['holder'])
+        self.card._tick()
+        self.ms = 15
+        self.card._receive(delayed, stream)
+        self.card._tick()
+        self.assertEqual('before_expired_zero', stream.last['reason'])
+        self.assertFalse(self.writes)
+        self.send(3, x=.1)
+        self.card._tick()
+        self.assertEqual(['Drive'], [op for _, op, _ in self.writes])
+        self.assertEqual(3, stream.last_drive['seq'])
+
+    def test_expired_zero_brakes_active_drive_before_any_next_frame(self):
+        self.activate()
+        self.send(1)
+        self.card._tick()
+        self.ms = 20
+        self.send(2)
+        self.send(3, x=0, age=501)
+        self.assertTrue(self.card.stream.brake)
+        self.assertIsNone(self.card.stream.pending)
+        self.ms = 55
+        self.send(4)
+        self.card._tick()
+        info = self.call('info')
+        self.assertEqual(['Drive', 'Stop'], [op for _, op, _ in self.writes])
+        self.assertTrue(info['stop_confirmed'])
+        self.assertEqual('expired_zero', info['stop_reason'])
+        self.assertEqual(0, info['lease_remaining_ms'])
+        self.ms = 60
+        self.card._tick()
+        self.assertEqual(4, self.card.stream.last_drive['seq'])
+
+    def test_expired_zero_lease_stops_refresh_without_accepting_stale_frame(self):
+        self.activate()
+        self.send(1)
+        self.card._tick()
+        self.ms = 40
+        self.send(2, x=0, stamp_ms=1_000_000_000, ttl_ms=30)
+        self.card._tick()
+        self.ms = 85
+        self.card._tick()
+        self.assertEqual(['Drive', 'Stop'], [op for _, op, _ in self.writes])
+        self.assertEqual(1, self.card.stream.counts['rejected'])
+        self.assertEqual(1, self.card.stream.counts['validated'])
+
+    def test_foreign_malformed_or_older_stop_does_not_cancel_pending(self):
+        self.activate()
+        self.send(2)
+        self.card._tick()
+        self.ms = 10
+        self.send(4)
+        for fields in ({'seq': 3}, {'seq': 5, 'source': 'other'}, {'seq': True},
+                       {'seq': 5, 'frame': 'map'}, {'seq': 5, 'priority': None},
+                       {'seq': 5, 'obs_stamp_ms': None}):
+            with self.subTest(fields=fields):
+                self.send(x=0, age=501, **fields)
+                self.assertFalse(self.card.stream.brake)
+                self.assertEqual(4, self.card.stream.pending[0]['seq'])
+        self.ms = 60
+        self.card._tick()
+        self.assertEqual(4, self.card.stream.last_drive['seq'])
+
     def test_invalid_frames_before_motion_do_not_reach_worker(self):
         self.activate()
         for i, changes in enumerate((

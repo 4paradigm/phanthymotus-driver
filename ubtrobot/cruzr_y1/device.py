@@ -35,9 +35,14 @@ class WorkerClient:
             raise ValueError("worker timeout_s must be positive")
         self.base_url = base_url.rstrip("/")
         self.timeout_s = float(timeout_s)
-        self._transport = transport or self._http_transport
+        self._injected_transport = transport
+        self._transport = self._http_transport if transport is None else transport
         self._request_id = 0
         self._request_id_lock = threading.Lock()
+
+    def with_timeout(self, timeout_s: float) -> WorkerClient:
+        """Share an injected transport, but bind default HTTP to the new client."""
+        return WorkerClient(self.base_url, timeout_s, transport=self._injected_transport)
 
     def _http_transport(self, path: str, payload: dict | None):
         body = None if payload is None else json.dumps(payload).encode("utf-8")

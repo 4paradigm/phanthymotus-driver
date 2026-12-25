@@ -26,10 +26,8 @@ def _json(message):
 
 class LocoServoPlugin:
     def __init__(self, config, drive_config, namespace, ros2, worker, gate):
-        self.worker, self.gate = worker, gate
-        if isinstance(worker, WorkerClient):
-            transport = worker._transport if worker._transport != worker._http_transport else None
-            self.worker = WorkerClient(worker.base_url, timeout_s=1., transport=transport)
+        self.worker = worker.with_timeout(1.) if isinstance(worker, WorkerClient) else worker
+        self.gate = gate
         self.ros2, self.namespace = ros2, namespace
         self.drive, self.hz = drive_config, config.get('expected_hz', 10)
         self.settings = defaults(config, self.drive)
