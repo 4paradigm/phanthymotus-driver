@@ -761,15 +761,12 @@ The control card retains its live JPEG preview during mapping.
 | Action | Effect |
 | --- | --- |
 | `start`, `refresh`, `info`, `stop` | Start the stream, resync, inspect status or stop the viewer. |
-| `list_maps` | List verified S10 maps and local cloud recordings with their tags. |
-| `select_map` | Preview an exact `map_name` without changing localization. Saved PCD and projected occupancy grids work without a live cloud. |
-| `save_cloud` | Snapshot the current point buffer to the viewer's local cache. |
-| `record_cloud`, `stop_record_cloud` | Collect registered points under `map_name` and save on stop. Set `overwrite=false` to protect an existing recording. |
+| `list_maps` | Return the same storage, summary and map details as controlled_spatial. |
+| `select_map` | Apply the named map, restart localization and verify activation. |
 
-The cache defaults to `/opt/phanthy-motus/data/s10_pro/controlled_spatial_clouds`
-and can be redirected with `S10_MAP_CLOUD_DIR`. A recording never changes
-the NOS map or the navigation target. Use `controlled_spatial` for actual
-mapping, localization, tagging and navigation.
+During mapping the stream follows live 3D scans and matching SLAM odometry.
+After a verified save it shows the new map. Hide the robot marker until
+localization is valid on the displayed map, and hide it again on loss.
 
 ## Image and deployment
 
@@ -836,7 +833,7 @@ area of `50m x 50m`, a static environment, a loop-closure route, unobstructed
 LiDAR, online LiDAR/IMU, and a stationary standing robot in normal mode, agile
 mode, basic gait before mapping starts. `controlled_spatial` exposes `map_disk`,
 `list_maps`, and read-only `mapping_status`, plus confirmed `map_activate`,
-`load_map`, `start_mapping`, and `stop_mapping`. The guide documents
+`controlled_spatial_map.select_map`, `start_mapping`, and `stop_mapping`. The guide documents
 `drmap map activate MAP_NAME` after mapping and `drmap map apply MAP_NAME`
 followed by a localization restart when switching an existing map; the card
 preserves those two workflows separately. The canvas exposes an optional map
@@ -895,7 +892,7 @@ and the raw `pose` query. Use the following names for new workflows.
   `no_rviz` is not exposed by the canvas.
   If activation or the newly saved map cannot be verified, check `list_maps` and
   `mapping_status` before retrying. A command may already have taken effect.
-- Use `load_map` for an existing map. `delete_map` removes a map's tags only
+- Use `controlled_spatial_map.select_map` for an existing map. `delete_map` removes a map's tags only
   after checking that the inactive map disappeared from the inventory.
 - Check `get_pose` against the [S10 localization protocol](https://developer.deeprobotics.cn/docs/s10/interfaces/navigation/localization/).
   Tag creation and navigation require finite pose data, `Location=0` and

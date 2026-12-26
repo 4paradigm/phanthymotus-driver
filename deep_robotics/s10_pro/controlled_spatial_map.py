@@ -4,14 +4,12 @@ from __future__ import annotations
 
 from array import array
 import math
-import os
-from pathlib import Path
 import threading
 import time
 
 from common.vendor_runtime import tool
 from deep_robotics.s10_pro.spatial_map import (
-    MAX_POINTS, CloudCache, display_frame, encode_mapping, grid_frame, live_grid,
+    MAX_POINTS, display_frame, encode_mapping, grid_frame, live_grid,
     merge_cloud, pcd_frame,
 )
 
@@ -48,11 +46,9 @@ class ControlledSpatialMapPlugin:
         prefix = "/" + "/".join(filter(None, [namespace.strip("/"), "controlled_spatial"]))
         self.outputs = [{"topic": prefix + "/map", "format": "sensor/mapping"}]
         self.mapping_output = {"topic": prefix + "/live", "format": "image/jpeg"}
-        self.cache = CloudCache(os.environ.get("S10_MAP_CLOUD_DIR") or
-                                Path(spatial.tags_file).parent / "controlled_spatial_clouds")
         self._lock = threading.RLock()
         self._publisher = self._monitor_pub = None
-        self._running = self._recording = False
+        self._running = False
         self._slam_subs = {}
         self._slam_timer = None
         self._maps = []
@@ -66,21 +62,17 @@ class ControlledSpatialMapPlugin:
 
     def get_tool(self):
         return tool(self.PREFIX, "sensor",
-                    "S10 Pro 地图、点位、实时位置与 SLAM 点云预览。仅保存本地显示缓存。",
+                    "S10 Pro live 3D map. select_map applies a saved map and restarts localization.",
                     {"type": "object", "properties": {
                         "action": {"type": "string", "enum": [
-                            "start", "stop", "info", "refresh", "select_map", "list_maps",
-                            "save_cloud", "record_cloud", "stop_record_cloud"]},
-                        "map_name": {"type": "string", "description": "选择地图或录制点云的名称"},
-                        "overwrite": {"type": "boolean", "description": "允许覆盖同名点云缓存"},
+                            "start", "stop", "info", "refresh", "select_map", "list_maps"]},
+                        "map_name": {"type": "string", "description": "Map to activate and localize on"},
                     }}, topic_out=self.outputs)
 
     def _reset(self, name, *, pinned=False):
         self._generation += 1
         self._selected = name
         self._pinned = pinned
-        self._recording = False
-        self._record_interrupted = False
         self._cloud = self._pending = None
         self._last_frame = self._last_error = None
         self._last_pose = None
@@ -111,8 +103,6 @@ class ControlledSpatialMapPlugin:
         with self._lock:
             if not self._running:
                 return
-            if self._recording and self._cloud:
-                self._save()
             self._session.set()
             self._running = False
             self.nodes.remove_lidar_map_listener(self._on_pointcloud)
@@ -125,22 +115,20 @@ class ControlledSpatialMapPlugin:
                 self.nodes.robot.destroy_subscription(sub)
             self._slam_subs.clear()
 
-    def live(self, name, mode="3D"):
+    def live(self, name, mode="3D", *, active=None):
         """Called by the control card after a verified transition. No control RPC here."""
         self.start()
         with self._lock:
-            if self._recording and self._cloud:
-                self._save()
             self._mapping = self.spatial._mapping_before is not None
-            self._active = None if self._mapping else name
+            self._active = None if self._mapping else active
             self._live_mode = mode
-            self._reset(name)
+            self._reset(name, pinned=not self._mapping and name != active)
             self._last_sync = 0.
 
     def live_frame(self):
-        """Share immutable live samples only. Never forward a recording or a pinned preview."""
+        """Share immutable live samples only. Skip pinned previews."""
         with self._lock:
-            if not self._running or self._recording or self._pinned or not self._cloud:
+            if not self._running or self._pinned or not self._cloud:
                 return None
             if self._mapping != (self.spatial._mapping_before is not None):
                 return None
@@ -207,23 +195,11 @@ class ControlledSpatialMapPlugin:
         data = self.spatial._map_inventory()
         active = self.spatial._active_map(data)
         remote = self.spatial._valid_maps(data) if data else set()
-        caches = set(self.cache.names())
-        maps = [{"name": n, "tags": tags_for(self.spatial, n),
-                 "native": n in remote, "cached": n in caches}
-                for n in sorted(remote | caches, key=lambda n: (n != active, n)) if valid_name(n)]
+        maps = [{"name": n, "tags": tags_for(self.spatial, n), "native": True}
+                for n in sorted(remote, key=lambda n: (n != active, n)) if valid_name(n)]
         return maps, active, data is not None
 
-    def _load(self, name, native):
-        try:
-            cached = self.cache.load(name)
-            if cached:
-                return cached
-        except (OSError, KeyError, TypeError, ValueError):
-            if not native:
-                raise ValueError("INVALID_CACHE")
-        if not native:
-            raise ValueError("CLOUD_UNAVAILABLE")
-
+    def _load(self, name):
         def fetch(filename):
             found, data = self.spatial.saved_grid(name, filename)
             if found != name:
@@ -257,15 +233,11 @@ class ControlledSpatialMapPlugin:
             if self._mapping:
                 self._active = None
                 return
-            if self._recording:
-                if not self._record_interrupted and (not online or self._record_origin != active):
-                    self._generation += 1
-                    self._record_interrupted = True
-                    self._last_error = "RECORD_SOURCE_CHANGED"
-                    self._pending = None
+            if not online:
                 return
             if not self._pinned:
-                desired = active or (maps[0]["name"] if maps else None)
+                latest = getattr(self.spatial, "_latest_saved", None)
+                desired = latest if latest and any(m["name"] == latest for m in maps) else active or (maps[0]["name"] if maps else None)
                 if self._selected != desired:
                     self._reset(desired)
             name = self._selected
@@ -279,7 +251,7 @@ class ControlledSpatialMapPlugin:
             self._preview_at = time.monotonic() + 30
             generation = self._generation
         try:
-            cloud = self._load(name, entry["native"])
+            cloud = self._load(name)
         except Exception:
             with self._lock:
                 if generation == self._generation and not self._cloud:
@@ -301,7 +273,7 @@ class ControlledSpatialMapPlugin:
                     generation = self._generation
                     name = self._selected
                     check = (name and self._active == name and not self._mapping
-                             and not self._recording and time.monotonic() - self._last_sync < 6)
+                             and time.monotonic() - self._last_sync < 6)
                 if check:
                     raw, _ = self.spatial._localization()
                     with self._lock:
@@ -320,7 +292,7 @@ class ControlledSpatialMapPlugin:
         now = time.monotonic()
         if self._mapping and self._cloud:
             return self._mapping_pose(self._cloud[1]["frame_id"])
-        if (self._last_pose and self._selected and self._selected == self._active and not self._recording
+        if (self._last_pose and self._selected and self._selected == self._active
                 and now - self._last_pose[0] < 1.5 and now - self._last_sync < 6):
             return self._last_pose[1]
         return None
@@ -329,7 +301,7 @@ class ControlledSpatialMapPlugin:
         # DDS callbacks only retain the newest sample. No conversion, SSH or disk access here.
         with self._lock:
             now = time.monotonic()
-            if not self._running or now < self._next_frame or (self._pinned and not self._recording):
+            if not self._running or now < self._next_frame or self._pinned:
                 return
             registered = source == "/REGIS_ALIGNED_POINTS"
             if registered and (self._mapping or not self._active or now - self._last_sync >= 6):
@@ -338,11 +310,9 @@ class ControlledSpatialMapPlugin:
                 return
             # A registered scan from a lost localization can be in the wrong
             # place even when its ROS frame is named "map". Keep the saved map.
-            if registered and not self._recording and self._pose() is None:
+            if not self._mapping and self._pose() is None and (registered or self._cloud):
                 return
-            if self._recording and (self._record_interrupted or self._record_origin != self._active):
-                return
-            if not self._mapping and not self._recording and (not self._active or self._selected != self._active):
+            if not self._mapping and (not self._active or self._selected != self._active):
                 return
             header = message.get("header", {}) if isinstance(message, dict) else message.header
             frame = (header.get("frame_id", "") if isinstance(header, dict) else header.frame_id).strip("/")
@@ -358,7 +328,7 @@ class ControlledSpatialMapPlugin:
             message, source = self._pending
             self._pending = None
             generation, name, previous = self._generation, self._selected, self._cloud
-            accumulate = self._recording or bool(source)
+            accumulate = bool(source)
         payload, meta = encode_mapping(message, name, MAX_POINTS)
         if not meta["point_count"]:
             return
@@ -369,7 +339,7 @@ class ControlledSpatialMapPlugin:
         with self._lock:
             if generation != self._generation or not self._running:
                 return
-            if source == "/REGIS_ALIGNED_POINTS" and not self._recording and self._pose() is None:
+            if source == "/REGIS_ALIGNED_POINTS" and self._pose() is None:
                 return
             self._cloud = cloud
             self._last_error = None
@@ -385,7 +355,7 @@ class ControlledSpatialMapPlugin:
             payload, info = self._cloud
             name, maps, pose = self._selected, self._maps, self._pose()
             tags = next((m["tags"] for m in maps if m["name"] == name), []) if not mapping else []
-            status = ("recording" if self._recording else "mapping" if mapping else
+            status = ("mapping" if mapping else
                       "localized" if pose else "idle")
             metadata = dict(info, maps=maps, tags=tags, map_status=status, point_source=info["source"],
                             local_pcd_available=info["source"] in ("PCD", "cached_cloud"),
@@ -428,22 +398,10 @@ class ControlledSpatialMapPlugin:
             return {"state": state or ("running" if self._running else "idle"),
                     "topic_out": self.outputs, "active_map": self._selected,
                     "robot_active_map": self._active, "map_count": len(self._maps),
-                    "recording": self._recording, "cloud_dir": str(self.cache.root),
                     "point_count": meta.get("point_count", 0), "point_source": meta.get("source"),
                     "pose_available": self._pose() is not None, "frame_id": meta.get("frame_id"),
                     "frame_age_s": age, "waiting_for_cloud": self._running and not self._cloud,
                     "startup_error": None if self.nodes else "ROS_UNAVAILABLE", "error": self._last_error}
-
-    def _save(self):
-        with self._lock:
-            if not self._cloud or not valid_name(self._selected):
-                return {"saved": False, "error": "NO_CLOUD"}
-            try:
-                self.cache.save(self._selected, self._cloud, not self._recording or self._overwrite)
-            except (ValueError, OSError) as exc:
-                return {"saved": False, "error": type(exc).__name__}
-            self._overwrite = True
-            return {"saved": True, "cloud_path": str(self.cache.path(self._selected))}
 
     def dispatch(self, action, args):
         if action == "info":
@@ -452,25 +410,8 @@ class ControlledSpatialMapPlugin:
             self.stop()
             return self._info("idle")
         if action == "list_maps":
-            maps, active, online = self._catalog()
-            return {**self._info(), "maps": maps, "map_count": len(maps),
-                    "active_map": self._selected or active, "robot_active_map": active,
-                    "inventory_available": online}
-        if action == "save_cloud":
-            result = self._save()
-            return {**self._info("saved" if result["saved"] else "ready"), **result}
-        if action == "stop_record_cloud":
-            with self._lock:
-                result = self._save() if self._recording else {"saved": False}
-                was_recording = self._recording
-                if was_recording:
-                    self._generation += 1
-                    self._recording = False
-                    self._pending = None
-                    self._last_sync = 0.
-                return {"status": "stopped", "map_name": self._selected,
-                        "was_recording": was_recording, **result}
-        if action not in (self.PREFIX, "start", "refresh", "select_map", "record_cloud"):
+            return self.spatial.dispatch("list_maps", {})
+        if action not in (self.PREFIX, "start", "refresh", "select_map"):
             return {"error": "INVALID_ACTION"}
         if self.nodes is None:
             return {"error": "ROS_UNAVAILABLE", "state": "degraded"}
@@ -482,43 +423,13 @@ class ControlledSpatialMapPlugin:
         name = args.get("map_name")
         if not valid_name(name):
             return {"error": "INVALID_MAP_NAME"}
-        overwrite = args.get("overwrite", True)
-        if isinstance(overwrite, str) and overwrite.lower() in ("true", "false"):
-            overwrite = overwrite.lower() == "true"
-        if action == "record_cloud" and not isinstance(overwrite, bool):
-            return {"error": "INVALID_OVERWRITE"}
-        self.start()
-        with self._lock:
-            if self._recording or self._mapping or self.spatial._mapping_before is not None:
-                return {"error": "RECORDING_OR_MAPPING_ACTIVE"}
-            generation = self._generation
-        maps, active, online = self._catalog()
-        entry = next((m for m in maps if m["name"] == name), None)
-        if action == "select_map":
-            if not entry:
-                return {"error": "MAP_NOT_FOUND" if online else "MAP_UNAVAILABLE"}
-            try:
-                cloud = self._load(name, entry["native"])
-            except Exception:
-                if name != active:
-                    return {"error": "CLOUD_UNAVAILABLE"}
-                cloud = None
-        else:
-            if not online:
-                return {"error": "MAP_UNAVAILABLE"}
-            if entry and entry["native"] and name != active:
-                return {"error": "MAP_NOT_ACTIVE"}
-            if not overwrite and self.cache.path(name).exists():
-                return {"error": "CACHE_EXISTS"}
-        with self._lock:
-            if generation != self._generation or not self._running or self.spatial._mapping_before is not None:
-                return {"error": "SELECTION_CHANGED"}
-            self._maps, self._active = maps, active
-            self._reset(name, pinned=True)
-            self._last_sync = time.monotonic()
-            if action == "select_map":
-                self._cloud = cloud
-                self._pinned = cloud is not None
-                return {**self._info("selected"), "selected_map": name}
-            self._recording, self._record_origin, self._overwrite = True, active, overwrite
-            return {"status": "recording", "map_name": name, "cloud_path": str(self.cache.path(name))}
+        if self.spatial._mapping_before is not None:
+            return {"ok": False, "error": "MAPPING_ACTIVE"}
+        maps, _, online = self._catalog()
+        if not online or not any(m["name"] == name for m in maps):
+            return {"ok": False, "error": "MAP_NOT_FOUND" if online else "MAP_UNAVAILABLE"}
+        result = self.spatial.select_map(name)
+        if not result.get("ok"):
+            return result
+        self._sync(force=True)
+        return {**self._info("selected"), **result, "selected_map": name}

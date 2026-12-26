@@ -43,7 +43,7 @@ class S10ControlledSpatialPlugin:
     # Keep old MCP calls working without duplicating controls in the canvas.
     LEGACY_ACTIONS = {
         "mapping_start": "start_mapping", "mapping_stop": "stop_mapping",
-        "map_list": "list_maps", "map_apply": "load_map", "map_delete": "delete_map",
+        "map_list": "list_maps", "map_delete": "delete_map",
         "cancel": "stop_nav",
     }
     ACTIONS = {
@@ -55,7 +55,6 @@ class S10ControlledSpatialPlugin:
         "list_tags": ([], "List current map tags with relative positions when localized."),
         "list_maps": ([], "Show map storage, saved maps and the verified active map."),
         "delete_map": (["map_name"], "Delete an inactive map and its associated tags."),
-        "load_map": (["map_name"], "Load an existing map and restart localization."),
         "navigate_to_tag": (["tag_name", "speed"], "Execute to start autonomous navigation to a named tag with obstacle avoidance."),
         "navigate_to_pose": (["x", "y", "yaw", "speed", "mode"], "Navigate autonomously to a pose with obstacle avoidance. Yaw is in radians."),
         "stop_nav": ([], "Cancel the current navigation task."),
@@ -377,8 +376,14 @@ class S10ControlledSpatialPlugin:
         action = self.LEGACY_ACTIONS.get(action, action)
         if action == "start_mapping" and (args.get("view_mode") or "3D") not in ("2D", "3D"):
             return {"ok": False, "code": "INVALID_ARGUMENT"}
-        if action == "load_map" and not args.get("map_name") and getattr(self, "_latest_saved", None):
-            args = dict(args, map_name=self._latest_saved)
+        if action in ("load_map", "map_apply"):
+            return {"ok": False, "code": "INVALID_ACTION"}
+        return self._dispatch_checked(action, args)
+
+    def select_map(self, name):
+        return self._dispatch_checked("load_map", {"map_name": name, "confirm": True})
+
+    def _dispatch_checked(self, action, args):
         if action in self.CONFIRM_ACTIONS and action in self.ACTIONS:
             args = {"confirm": True, **args}
         if action in self.CONFIRM_ACTIONS and args.get("confirm") is not True:
@@ -443,14 +448,15 @@ class S10ControlledSpatialPlugin:
             result = self._dispatch_spatial(action, args)
             if result and result.get("ok"):
                 monitor = getattr(self, "_map_monitor", None)
-                if action == "stop_mapping" and result.get("activated"):
-                    self._latest_saved = result["active_map"]
-                if monitor and (action in ("start_mapping", "load_map") or
-                                (action == "stop_mapping" and result.get("activated"))):
-                    name = result.get("active_map") or args.get("map_name")
+                if action == "stop_mapping":
+                    self._latest_saved = result["map_name"]
+                elif action == "load_map":
+                    self._latest_saved = None
+                if monitor and action in ("start_mapping", "load_map", "stop_mapping"):
+                    name = result.get("map_name") or args.get("map_name")
                     mode = (args.get("view_mode") or "3D") if action == "start_mapping" else "3D"
                     try:
-                        monitor.live(name, mode)
+                        monitor.live(name, mode, active=result.get("active_map"))
                         result.update(view_mode=mode, topic_out=[monitor.mapping_output] if action == "start_mapping" else [monitor.outputs[0]])
                     except Exception as exc:
                         result["monitor_error"] = str(exc)

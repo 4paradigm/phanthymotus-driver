@@ -1732,7 +1732,7 @@ def test_controlled_spatial_uses_fixed_drmap_commands_and_confirmation(monkeypat
     assert plugin.dispatch("map_activate", {"map_name": "office"})["code"] == "INVALID_ARGUMENT"
     assert plugin.dispatch("map_activate", {"confirm": True, "map_name": "office"})["ok"] is True
     assert "drmap map activate office" in calls[-2][0][-1]
-    assert plugin.dispatch("map_apply", {"confirm": True, "map_name": "office"})["ok"] is True
+    assert plugin.select_map("office")["ok"] is True
     assert "drmap map apply office && systemctl restart localization.service" in calls[-2][0][-1]
     assert plugin.dispatch("mapping_start", {"confirm": True})["ok"] is True
     assert "drmap mapping start" in calls[-1][0][-1]
@@ -1846,9 +1846,9 @@ def test_controlled_spatial_tianyi_menu_and_legacy_aliases(spatial_card):
     card = spatial_card()
     schema = card.get_tool()["inputSchema"]
     actions = schema["properties"]["action"]["enum"]
-    assert actions[:13] == [
+    assert actions[:12] == [
         "start_mapping", "stop_mapping", "tag_place", "untag_place", "list_tags",
-        "list_maps", "delete_map", "load_map", "navigate_to_tag", "navigate_to_pose",
+        "list_maps", "delete_map", "navigate_to_tag", "navigate_to_pose",
         "stop_nav", "get_pose", "get_localization_quality",
     ]
     assert not set(actions).intersection({"mapping_start", "mapping_stop", "map_list",
@@ -1871,7 +1871,7 @@ def test_controlled_spatial_tianyi_menu_and_legacy_aliases(spatial_card):
     listed = card.dispatch("list_maps", {})
     assert listed["active_map"] == "office"
     assert listed["maps"] == card.dispatch("map_list", {})["data"]["maps"]
-    assert card.dispatch("load_map", {"map_name": "office", "confirm": True})["status"] == "loaded"
+    assert card.select_map("office")["status"] == "loaded"
     start = card.dispatch("start_mapping", {"map_name": "survey", "no_activate": True})
     assert start["status"] == "mapping"
     assert card.dispatch("get_pose", {})["code"] == "MAPPING_ACTIVE"
@@ -2125,7 +2125,7 @@ def test_controlled_spatial_delete_only_removes_verified_map_tags(spatial_card, 
 
 def test_controlled_spatial_no_activate_keeps_previous_tags(spatial_card):
     card = spatial_card()
-    assert card.dispatch("map_apply", {"map_name": "office", "confirm": True})["ok"]
+    assert card.select_map("office")["ok"]
     assert card.dispatch("tag_place", {"name": "dock"})["ok"]
     before = card.dispatch("list_tags", {})
     assert before["map"] == "office" and before["tags"][0]["name"] == "dock"
@@ -2234,7 +2234,7 @@ def test_controlled_spatial_stale_map_not_reported_as_success(spatial_card, monk
     inventory = card._map_inventory()
     monkeypatch.setattr(card, "_map_inventory", lambda: inventory)
     monkeypatch.setattr(card, "_run_drmap", lambda args: {"ok": True})
-    assert card.dispatch("map_apply", {"map_name": "other", "confirm": True})["code"] == "MAP_NOT_VERIFIED"
+    assert card.select_map("other")["code"] == "MAP_NOT_VERIFIED"
     assert card.dispatch("mapping_start", {"confirm": True})["ok"]
     assert card.dispatch("mapping_stop", {"confirm": True})["code"] == "MAP_NOT_VERIFIED"
     assert card.dispatch("delete_map", {"map_name": "office", "confirm": True})["code"] == "MAP_UNAVAILABLE"

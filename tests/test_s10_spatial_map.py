@@ -75,7 +75,14 @@ def card(tmp_path, monkeypatch):
         {"name": "A", "is_valid": True, "is_active": True},
         {"name": "B", "is_valid": True, "is_active": False},
         {"name": "C", "is_valid": False}]})
-    spatial.dispatch = Mock(side_effect=AssertionError("must never forward actuator actions"))
+    def apply(command):
+        assert "drmap map apply B" in command and "restart localization.service" in command
+        data = spatial._map_inventory.return_value
+        data["active_map"] = "B"
+        for item in data["maps"]:
+            item["is_active"] = item["name"] == "B"
+        return {"ok": True}
+    spatial._run_command = Mock(side_effect=apply)
     spatial.saved_grid = Mock(side_effect=ValueError("no PCD"))
     card = sensor.ControlledSpatialMapPlugin(spatial, "/test/", Mock())
     # Advance the two workers manually to reproduce races deterministically.
@@ -98,9 +105,8 @@ def test_matches_g1_card_and_single_sensor_registration(card):
     for field in ("name", "type", "multiInstance", "topic_out"):
         assert actual[field] == expected[field]
     props = actual["inputSchema"]["properties"]
-    other = expected["inputSchema"]["properties"]
-    assert {k: v["type"] for k, v in props.items()} == {k: v["type"] for k, v in other.items()}
-    assert props["action"]["enum"] == other["action"]["enum"]
+    assert set(props) == {"action", "map_name"}
+    assert set(props["action"]["enum"]) == {"start", "stop", "info", "refresh", "list_maps", "select_map"}
     manifest = yaml.safe_load((root / "deep_robotics/s10_pro/driver.yaml").read_text(encoding="utf8"))
     from deep_robotics.s10_pro.spatial_map import S10SpatialMap
     viewer = S10SpatialMap(card.spatial, "/test/", None, card).get_tool()
@@ -133,21 +139,20 @@ def pcd_data():
             b"POINTS 1\nDATA binary\n" + struct.pack("<ffff", 1, 2, 3, 0))
 
 
-def test_inactive_map_preview_is_read_only_and_isolates_tags(card):
+def test_select_applies_map_and_isolates_tags(card):
     card.spatial.saved_grid.side_effect = lambda n, f: (n, pcd_data())
     assert card.dispatch("select_map", {"map_name": "C"})["error"] == "MAP_NOT_FOUND"
     assert card.dispatch("select_map", {"map_name": "B"})["state"] == "selected"
-    card._last_pose = (time.monotonic(), (2, 3, 1.57))
-    card._on_pointcloud(message())
+    card.spatial._run_command.assert_called_once()
     assert card._pending is None
     card._render()
     xyz, meta = packet(card._publisher.publish.call_args.args[0].data.tobytes())
     assert xyz == (0, 0, 0)
-    assert meta["active_map"] == "B" and meta["robot_active_map"] == "A"
+    assert meta["active_map"] == "B" and meta["robot_active_map"] == "B"
     assert [t["name"] for t in meta["tags"]] == ["B1"]
     assert not meta["robot"]["pose_available"]
     assert meta["tag_overlay_points"] > 0 and meta["map_points"] == 1
-    card.spatial.dispatch.assert_not_called()
+
 
 
 def test_live_pose_and_tags_use_map_yaw_and_display_heading(card):
@@ -167,23 +172,12 @@ def test_live_pose_and_tags_use_map_yaw_and_display_heading(card):
     assert not card.dispatch("info", {})["pose_available"]
 
 
-def test_recording_and_replay_never_write_the_native_map(card):
-    assert not card.dispatch("save_cloud", {})["saved"]
-    args = {"map_name": "trial", "overwrite": False}
-    assert card.dispatch("record_cloud", args)["status"] == "recording"
-    assert "error" in card.dispatch("select_map", {"map_name": "A"})
-    for x in (1., 2., 2.):
-        card._next_frame = 0.
-        card._on_pointcloud(message(x))
-        card._consume()
-    assert card.dispatch("stop_record_cloud", {})["saved"]
-    assert card.dispatch("record_cloud", args)["error"] == "CACHE_EXISTS"
-    assert card.dispatch("stop", {})["state"] == "idle"
-    assert card.dispatch("list_maps", {})["map_count"] == 3
-    info = card.dispatch("select_map", args)
-    assert info["point_source"] == "cached_cloud" and info["point_count"] == 2
-    assert card.dispatch("save_cloud", {})["saved"]
-    card.spatial.dispatch.assert_not_called()
+def test_list_maps_matches_control(card):
+    card.spatial._run_drmap = Mock(return_value={"ok": True, "data": card.spatial._map_inventory()})
+    assert card.dispatch("list_maps", {}) == card.spatial.dispatch("list_maps", {})
+    assert "load_map" not in card.spatial.ACTIONS
+    for action in ("save_cloud", "record_cloud", "stop_record_cloud"):
+        assert card.dispatch(action, {})["error"] == "INVALID_ACTION"
 
 
 def test_lost_localization_does_not_add_registered_points_to_saved_map(card):
@@ -198,23 +192,6 @@ def test_lost_localization_does_not_add_registered_points_to_saved_map(card):
     assert card._cloud[1]["source"] == "/REGIS_ALIGNED_POINTS"
 
 
-def test_recording_cannot_mix_different_active_maps(card):
-    card.dispatch("record_cloud", {"map_name": "trial", "overwrite": "false"})
-    card._on_pointcloud(message())
-    card._consume()
-    original = card.spatial._map_inventory.return_value
-    card.spatial._map_inventory.return_value = None
-    card._sync()
-    card.spatial._map_inventory.return_value = original
-    card._sync()
-    card._next_frame = 0.
-    card._on_pointcloud(message(4.))
-    assert card._pending is None
-    assert card.dispatch("info", {})["error"] == "RECORD_SOURCE_CHANGED"
-    assert card.dispatch("stop_record_cloud", {})["saved"]
-    assert card.cache.load("trial")[1]["point_count"] == 1
-
-
 def test_stop_mapping_without_activation_resumes_previous_map(card):
     card.spatial.saved_grid.side_effect = lambda n, f: (n, pcd_data())
     card.spatial._mapping_before = ({"A"}, "A", True)
@@ -226,8 +203,8 @@ def test_stop_mapping_without_activation_resumes_previous_map(card):
 
 
 @pytest.mark.parametrize("bad", ["", " ", "../A", "..", "x\\y", False, 12, "\n"])
-def test_recording_rejects_bad_names(card, bad):
-    assert card.dispatch("record_cloud", {"map_name": bad})["error"] == "INVALID_MAP_NAME"
+def test_select_rejects_bad_names(card, bad):
+    assert card.dispatch("select_map", {"map_name": bad})["error"] == "INVALID_MAP_NAME"
 
 
 def test_grid_fallback_retains_origin_and_rotation(card):
