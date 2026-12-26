@@ -1168,6 +1168,10 @@ class LocoPlugin:
             self._moving_owner = None
             return {"state": "idle", "ret": ret}
         if action != "get_state":
+            if self._servo is not None and action not in ("stop_move", "move"):
+                error = self._servo.handoff_error(action)
+                if error:
+                    return error
             owner = self._other_chassis_owner()
             if owner:
                 return {"ret": -1, "accepted": False, "action": action,
@@ -1204,6 +1208,10 @@ class LocoPlugin:
             # healthy navigation stream.  Once accepted, the explicit command
             # wins before either writer touches the chassis.
             preempted_servo = self._preempt_servo("loco.move")
+            if self._servo is not None:
+                error = self._servo.handoff_error(action)
+                if error:
+                    return error
             state_name, state, state_error = self._read_state()
             if state_error:
                 return {**state_error, "action": "move"}
@@ -1825,6 +1833,10 @@ class SpecialMotionPlugin:
                 # Reserve the shared handover while stopping the stream and
                 # acquiring this card's own motion slot.
                 self._preempt_servo(f"special_motion.{action}")
+                if self._servo is not None:
+                    error = self._servo.handoff_error(action)
+                    if error:
+                        return error
                 return self._start_motion(action, args)
         return None
 

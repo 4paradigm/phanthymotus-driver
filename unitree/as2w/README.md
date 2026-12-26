@@ -67,42 +67,37 @@ field remains zero, while `position_z` carries the measured body height.
 Accordingly, `body_height` mirrors `position_z`; its observed range is
 approximately 0 to 0.4 m, where 0 means lying down and 0.4 means standing.
 
-`loco_servo` consumes a wired `control/velocity` topic carrying
-`motus.control/1` twist commands. Bundle startup is inert; canvas `start`
-requires `input_topic` (or `input_topics`). It uses the shared ControlSink for
-contract validation, freshness, source arbitration, speed limits and command
-step limits, and calls the AS2 three-argument `Move(vx, vy, vyaw)` API.
-Unsupported vz/wx/wy axes are pinned to zero. Stream silence triggers
-`StopMove` after 300 ms, checked by a 150 ms timer. Invalid posture or a failed
-Move RPC also stops motion. The card supports `pause`, `resume`, `info` and
-runtime `config` for `dry_run`, `rotate_only` and `require_standing`.
-It starts in `dry_run`; changing to live control requires an explicit
-`confirm=true`. The driver also prevents it from running concurrently with
-manual `loco`, `special_motion`, or vendor `controlled_spatial` navigation.
-Starting and resuming the card validate the AS2 motion posture before arming
-the stream; changing an already-running card from dry-run to live control does
-the same. Every command checks again as a defensive fallback. Failed state RPCs
-therefore fail closed before the ROS subscription is opened or motion resumes.
+### AS2-W 接入 Navi，先空跑检查
 
-Until AS2-W motion response is measured, `loco_servo` uses an initial indoor
-envelope of vx +/-0.30 m/s, vy +/-0.10 m/s and yaw +/-0.40 rad/s. At the
-default 10 Hz, command changes are limited to 0.03 m/s forward, 0.02 m/s
-lateral and 0.05 rad/s yaw per tick. These are commissioning limits, not
-vendor performance claims; raise them only after direction, deadband, stopping
-distance and lateral support have been verified on the deployed firmware.
-The 300 ms watchdog and 500 ms maximum observation age are likewise provisional
-commissioning bounds, not measured AS2-W stopping guarantees. Keep `dry_run`
-enabled until end-to-end message latency, silence-to-StopMove time, and physical
-stopping distance have been recorded on the deployed robot and firmware.
+`loco_servo` 只接一路底盘速度流。随包配置默认可见且空跑。容器启动时不会订阅或移动。
 
-Explicit `loco.move` and `loco.stop_move` pause the policy stream before
-sending their commands. Servo start/resume refuses while loco owns a movement;
-stopping a preempted servo does not stop that manual movement. After stopping
-loco, explicitly resume the policy. AS2 speed deadbands have not been measured,
-so the descriptor does not copy R1's gait thresholds. The navigation footprint
-uses Unitree's published AS2-W standing envelope (721 x 493 x 521 mm): the
-descriptor declares a 0.2465 m half-width and navi adds its own motion margin.
-The velocity frame and physical stop behavior still need verification on AS2W.
+1. 同一台 `camera` 的图像并联接到 `vop` 和 `visual_depth`。将目标检测结果、深度图和
+   `loco_state` 的第二路 `state/odom` 接到 Navi。把 Navi 的 `cmd`（端口 0，`control/velocity`）
+   接到 `loco_servo`。不要接头部端口 `head_cmd`。两条不同速度话题会被拒绝。
+2. 启动前检查 `config.yaml` 或 `CONFIG_PATH` 指定文件中的 `plugins.loco_servo`。
+   保持 `enabled: true`、`dry_run: true`、`require_standing: true`。文件配置在进程启动时读取。
+   旧挂载缺少开关时随 `loco` 注册并强制空跑和姿态检查，明确关闭伺服卡时不注册。
+   画布配置中的 `rotate_only` 只保留转向。运行时更改配置后读回 `info` 确认是否生效。
+   关闭空跑或姿态保护须操作员明确确认，普通模型工具不提供确认字段。
+3. 先查 `info.control_interface`。Navi 根据六轴速度、车宽和车长限制策略输出。
+   启动画布后匹配 `info.topic_in` 与 Navi 的实际话题，核对相机视野、深度来源和里程计时效提示。
+   姿态不可读、底盘占用或看门狗注册失败时停止排查，不能靠关闭保护继续。
+4. 空跑时核对 `last.seq`、`last.verdict` 和 `last.output`。它们表示最近一条命令的处理结果，
+   车体实测速度另看 `state/odom`。缺轴保持未知。目标接近时检查零速，断流时检查 `holds`。
+   `pause` 保留订阅，`resume` 复查控制权和姿态，`stop` 成功后 `topic_in` 为空。
+   `stop_error` 非空表示停车请求失败，保持暂停并由现场核实。不得用新动作试探。
+
+默认 10 Hz。速度按 `[vx, vy, vz, wx, wy, wz]` 排列，前后、横向、偏航上限分别为
+0.30 m/s、0.10 m/s、0.40 rad/s，每帧最大变化为 0.03、0.02、0.05，另外三轴锁零。
+经来源、优先级、序号和时效校验后，零分量立即清除对应轴，全零走停车路径。
+空跑不会发送 `Move` 或 `StopMove`。实时路径的 `Move(vx, vy, vyaw)` 使用弧度每秒。
+运行时按指令期限、观测时效（500 ms）和看门狗（300 ms）中先到者请求停车，
+每 20 ms 检查一次。同步 RPC 和调度可能延迟检查，不能据此承诺实际停车时间。
+手动移动、特技或原厂导航接管前先暂停速度流。停车请求失败时拒绝新的运动接管。
+
+车身按已有站立尺寸 721 × 493 × 521 mm 声明，前后对称，半长 0.3605 m，半宽 0.2465 m，
+由 Navi 另加运动余量。默认限值用于调试，未声明未经测量的死区。现场方向、横移支持、
+响应延迟、停稳距离和固件状态仍需独立验证。仅凭订阅成功、指令回执或模拟输出不能判定真机停稳。
 
 The checked-in `resource/as2w.urdf` kinematic model is based on Unitree's
 official `unitree_ros/robots/as2w_description`; it retains inertial and joint
