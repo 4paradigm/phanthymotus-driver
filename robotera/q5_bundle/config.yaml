@@ -15,6 +15,24 @@ plugins:
     max_duration_s: 5.0
     publish_rate_hz: 10.0
     stop_repetitions: 3
+  loco_servo:
+    enabled: true
+    # Keep dry_run enabled on first real-robot bring-up; switch off on the card
+    # once navi negotiation, velocity signs, and watchdog braking are verified.
+    dry_run: true
+    rotate_only: false
+    speed_preset: "normal"  # slow=0.15, normal=0.30, fast=0.50 m/s
+    expected_hz: 10.0
+    max_vx: 0.50
+    max_wz: 0.7853981634    # 45 deg/s, aligned with base_drive
+    linear_acceleration: 0.30
+    angular_acceleration: 1.50
+    min_vx: 0.0
+    min_wz: 0.0
+    footprint_half_width: 0.30
+    footprint_source: "estimate"  # update to "measured" after tape measurement on Q5
+    command_lease_s: 0.5
+    require_fsm_ready: true
   joints:
     enabled: true
   joints_state:
