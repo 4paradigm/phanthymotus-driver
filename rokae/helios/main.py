@@ -25,6 +25,28 @@ from .relative_move import HeliosRelativeMove
 from .chassis_move import HeliosChassisMove
 from .waist import HeliosWaist
 from .audio import HeliosMic, HeliosSpeaker
+from .head import HeliosHead
+
+
+def stop_plugins(bundle, head):
+    # Start the head join immediately without delaying cancellation of the
+    # other actuators. Keep their original reverse order on the main thread.
+    worker, _ = head.begin_shutdown()
+    if worker is None:
+        bundle.stop_all()
+        return
+    joiner = threading.Thread(target=DriverBundle([head]).stop_all, name="helios-head-shutdown")
+    try:
+        joiner.start()
+    except RuntimeError:
+        # Cancellation has already started. Preserve normal teardown if
+        # the process cannot allocate another thread.
+        bundle.stop_all()
+        return
+    try:
+        DriverBundle(plugin for plugin in bundle.plugins if plugin is not head).stop_all()
+    finally:
+        joiner.join()
 
 
 def main():
@@ -46,6 +68,7 @@ def main():
         arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
     relative_move, base_drive = HeliosRelativeMove(config), HeliosChassisMove(config)
     HeliosRelativeMove.share_base(relative_move, base_drive)  # one card drives the base at a time
+    head = HeliosHead(config, motion_gate=motion_gate)
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
@@ -54,6 +77,7 @@ def main():
                HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
                relative_move,
                base_drive,
+               head,
                HeliosJointMove(config, controller=arm_control),
                # Shares arm_control's controller: one iNex lease holder per process.
                HeliosWaist(config, controller=arm_control),
@@ -90,7 +114,7 @@ def main():
               f"motion_transport={motion}", flush=True)
         server.serve_forever()
     finally:
-        bundle.stop_all()
+        stop_plugins(bundle, head)
         depth_card.join()
         executor.shutdown()
         server.server_close()

@@ -60,7 +60,7 @@ def test_main_driver_descriptor_advertises_imu_with_existing_cards():
         "joints": "sensor", "battery": "sensor", "camera_rgb": "sensor",
         "camera_depth": "sensor", "imu": "sensor", "loco_state": "sensor",
         "base_drive": "actuator", "loco_relative_move": "actuator", "model": "resource", "arm_control": "actuator",
-        "waist": "actuator",
+        "waist": "actuator", "head_gesture": "actuator",
         "mic": "sensor", "speaker": "actuator",
         "point2point_teach": "actuator", "trajectory_teach": "actuator",
     }

@@ -19,6 +19,8 @@ import aiohttp
 
 from .feedback import GROUPS, validate_url
 from .inex_sdk_rpc import PART_AXES, PART_IDS
+from .inex_session import (ESTOP, JOINT, LEASE_RELEASE_TIMEOUT_S, PLAN, RPC_REPLY_TIMEOUT_S,
+                           SYSTEM, TOPICS, checked_result)
 from .joint_move import (Feedback, LeaseReleaseUnconfirmed, MotionNotSubmitted, STATIONARY_SPEED_DEG_S,
                          finite)
 
@@ -42,15 +44,9 @@ POWER_TIMEOUT_S = 12.0
 #: instead of the whole container failing to start on a missing bind source.
 INEX_SDK_DIR = Path("/opt/helios-inex-sdk")
 INEX_MACHINE_ID_FILE = Path("/opt/helios-inex-config/machine_id")
-SYSTEM, PLAN, ESTOP, JOINT = "robot/system_status", "plan/status", "safety/estop_status", "joint/state"
-TOPICS = (SYSTEM, PLAN, ESTOP, JOINT)
 STATIONARY_SAMPLES = 3
 START_READY_TIMEOUT_S = 2.0
 LEASE_HEARTBEAT_S = 0.4
-RPC_REPLY_TIMEOUT_S = 2.0
-#: The vendor iNex server can take several seconds to acknowledge
-#: session/release on the robot (ms-1826), far beyond the normal RPC deadline.
-LEASE_RELEASE_TIMEOUT_S = 12.0
 #: InexJointController.release waits for the whole close(): native worker,
 #: heartbeat, session/release, session/status and the socket close.
 RELEASE_WAIT_S = LEASE_RELEASE_TIMEOUT_S + 8
@@ -285,18 +281,10 @@ class InexSession:
             msg = await self.receive(deadline)
             if type(msg.get("id")) is not int or msg["id"] != request_id:
                 continue
-            reply = msg.get("result")
-            if msg.get("error") is not None or not isinstance(reply, dict):
-                raise RuntimeError(f"iNex rejected {method}: {msg.get('error')}")
-            for field in ("status", "reject_reason", "error_code"):
-                if field in reply and _integer(reply[field], field) != 0:
-                    raise RuntimeError(f"iNex rejected {method}: {field}={reply[field]}")
-            # The HMI lease messages use mine; motion messages must provide
-            # an explicit success code, not just a JSON-RPC result object.
-            if not method.startswith("session/") and not ({"status", "error_code"} & reply.keys()):
-                fields = ", ".join(sorted(reply)[:12]) or "none"
-                raise RuntimeError(f"iNex {method} did not acknowledge success (result fields: {fields})")
-            return reply
+            # The deployed arm/waist client historically ignored the optional
+            # `ok` field. Keep that compatibility until the firmware reply
+            # type is verified, while retaining status/error validation.
+            return checked_result(method, msg, require_boolean_ok=False)
 
     async def sample(self, *, deadline=math.inf):
         baseline = time.monotonic()
