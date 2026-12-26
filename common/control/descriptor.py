@@ -9,6 +9,10 @@ Validation is strict and names the offending field. A descriptor is written by
 hand once per driver and then drives motors forever; a silent typo in it is not
 a bug that shows up as an exception somewhere, it is a robot moving to the
 wrong place. `parse_descriptor` therefore rejects rather than defaults.
+
+Optional spatial metadata fields (`urdf_topic`, `floor_z_m`, `support_radius_m`,
+`disabled_collision_pairs`, `groups[].cost_tier`) are strictly validated when
+present and preserved on `Descriptor.raw` for upstream consumers.
 """
 
 from __future__ import annotations
@@ -422,6 +426,35 @@ def parse_descriptor(raw: dict) -> Descriptor:
                 f"descriptor.response axis {axis!r} belongs to non-twist "
                 f"group {group.name!r}"
             )
+
+    if "urdf_topic" in raw and raw["urdf_topic"] is not None:
+        ut = raw["urdf_topic"]
+        if not isinstance(ut, str) or not ut.startswith("/") or len(ut) <= 1:
+            raise DescriptorError("descriptor.urdf_topic must be an absolute ROS topic string")
+    for opt_num in ("floor_z_m", "support_radius_m"):
+        if opt_num in raw and raw[opt_num] is not None:
+            val = raw[opt_num]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise DescriptorError(f"descriptor.{opt_num} must be a finite number")
+            if opt_num == "support_radius_m" and float(val) <= 0.0:
+                raise DescriptorError("descriptor.support_radius_m must be > 0")
+    if "disabled_collision_pairs" in raw and raw["disabled_collision_pairs"] is not None:
+        pairs = raw["disabled_collision_pairs"]
+        if not isinstance(pairs, list) or any(
+            not isinstance(p, (list, tuple))
+            or len(p) != 2
+            or not all(isinstance(s, str) and s.strip() for s in p)
+            for p in pairs
+        ):
+            raise DescriptorError(
+                "descriptor.disabled_collision_pairs must be a list of [link_a, link_b] name pairs"
+            )
+    if isinstance(raw.get("groups"), list):
+        for g_raw in raw["groups"]:
+            if isinstance(g_raw, dict) and "cost_tier" in g_raw and g_raw["cost_tier"] is not None:
+                ct = g_raw["cost_tier"]
+                if isinstance(ct, bool) or not isinstance(ct, int) or ct < 0:
+                    raise DescriptorError("descriptor.groups[].cost_tier must be a non-negative integer")
 
     return Descriptor(
         mode=mode,

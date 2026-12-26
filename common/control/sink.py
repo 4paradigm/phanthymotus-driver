@@ -706,11 +706,24 @@ class ControlSink:
                 continue
             lo, hi = self.descriptor.lower[i], self.descriptor.upper[i]
             if value < lo or value > hi:
-                return Outcome(
-                    Verdict.REJECTED,
-                    f"{self.descriptor.joint_names[i]} at {value} outside "
-                    f"[{lo}, {hi}]",
+                # Allow strictly inward step-clamped recovery when the rebased baseline
+                # started outside soft bounds (e.g. head resting between soft limit and
+                # mechanical stop walking inward at max_delta_per_step). Outward or
+                # stationary out-of-bounds values remain rejected.
+                prev = self._last_values[i] if self._last_values is not None else None
+                inward_recovery = (
+                    prev is not None
+                    and (
+                        (value > hi and prev > hi and value < prev)
+                        or (value < lo and prev < lo and value > prev)
+                    )
                 )
+                if not inward_recovery:
+                    return Outcome(
+                        Verdict.REJECTED,
+                        f"{self.descriptor.joint_names[i]} at {value} outside "
+                        f"[{lo}, {hi}]",
+                    )
 
         max_velocity = self.descriptor.max_velocity
         if max_velocity is None or self._last_values is None or self._last_apply_ms is None:

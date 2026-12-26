@@ -1658,12 +1658,30 @@ from it.
              "max_obs_age_ms": 300},
     "force_torque": [30.0, 30.0, 30.0, 5.0, 5.0, 5.0],   # or null — REQUIRED either way
     "urdf_ref": "mcp__<id>__model",
+    "urdf_topic": "/<ns>/<card>/urdf",                    # optional: latched ROS 2 String URDF topic
 }
 ```
 
 `force_torque` must be present **even as `null`**. `parse_descriptor` rejects a
 descriptor that omits it, because omitting it is how a robot ends up assumed to
 have a protection it does not have.
+
+Optional `urdf_topic`: when a joint-servo driver publishes the live robot URDF
+XML on ROS 2 (e.g. via `common.control.LatchedUrdfPublisher`), declare its
+absolute topic name here. Publishers MUST use latched QoS
+(`TRANSIENT_LOCAL` / `RELIABLE`, depth 1) and publish once when the servo card
+starts or responds to `info`, so downstream ActuCore planners (such as
+`spatial_action_sequence`) can consume the runtime URDF without polling MCP.
+
+Optional spatial/whole-body metadata fields (consumed by whole-body ActuCore
+planners when present; ignored by older consumers):
+- `floor_z_m` (`float`): explicit ground plane height in `base_link` (meters).
+- `support_radius_m` (`float`): measured/derived circular CoM support radius in
+  `base_link` XY (meters); omit when unknown so the CoM guard stays explicitly off.
+- `disabled_collision_pairs` (`list[[link_a, link_b]]`): adjacent structural
+  link pairs whose mechanical housing clearance is below safety margin by design.
+- `groups[].cost_tier` (`int`, optional): `0` for primary end-effectors/limbs,
+  `1` for shared torso/lift ancestors.
 
 #### `groups` — 混合向量，以及 `advisory`
 
