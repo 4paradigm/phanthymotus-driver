@@ -2246,6 +2246,17 @@ class TestDriverContracts(unittest.TestCase):
         self.assertEqual([], s.dispatch("info", {})["topic_in"])
         self.assertEqual("", s.dispatch("info", {})["input"])
 
+    def test_navi_mixed_twist_group_does_not_label_yaw_as_linear_speed(self):
+        from common.control import parse_descriptor
+        servo = self.loco_servo.LocoServoPlugin({}, "test", object(), _Proxy())
+        desc = servo.dispatch("info", {})["control_interface"]
+        self.assertEqual(["vx", "vy", "vz", "wx", "wy", "wz"], desc["joint_names"])
+        self.assertEqual("m/s", desc["units"]["linear"])
+        self.assertEqual("rad/s", desc["units"]["angular"])
+        group, = parse_descriptor(desc).groups
+        self.assertEqual(("base", 0, 6), (group.resource, group.offset, group.count))
+        self.assertFalse(group.unit, "a mixed twist cannot have a single group unit")
+
     def test_navi_zero_axes_and_full_stop_survive_slew_limits(self):
         s, proxy = self._started_servo()
         for seq in range(1, 6):

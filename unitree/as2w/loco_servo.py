@@ -78,8 +78,8 @@ def build_descriptor(expected_hz=DEFAULT_EXPECTED_HZ):
             # A zero axis from Navi cancels that component immediately.
             "zero_immediate": True,
         },
-        "groups": [{"name": "base", "offset": 0, "count": 6,
-                    "unit": "m/s", "resource": "base"}],
+        # The base spans both linear and angular axes. Use the two units above.
+        "groups": [{"name": "base", "offset": 0, "count": 6, "resource": "base"}],
         "frame": "base_link",
         "rate": {
             "max_hz": MAX_HZ,
