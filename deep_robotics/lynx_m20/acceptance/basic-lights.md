@@ -11,7 +11,7 @@ The vendor specifies command 1101/2 in the [Lynx M20 Software Development Manual
 
 ## Current verification status
 
-- **Offline unit & deployment tests**: Passed. Positive `ErrorCode: 0` ack shapes in unit tests are synthetic envelopes based on the documented `PatrolDevice` structure; a live `1101/2` reply has not yet been captured on hardware (if firmware omits `ErrorCode`, `_light_reply` conservatively reports `unconfirmed` with `reason: "missing_result"`).
+- **Offline unit & deployment tests**: Passed. Positive `ErrorCode: 0` ack shapes in unit tests are synthetic envelopes based on the documented `PatrolDevice` structure; a live `1101/2` reply has not yet been captured on hardware (if firmware omits `ErrorCode`, `_native_reply` conservatively reports `unconfirmed` with `reason: "missing_result"`).
 - **On-robot deployment & MCP discovery (M20 Pro `10.21.31.104`, `release.261217.594c7a0`)**: Verified container startup, Agent Core registration (`云深处山猫 M20 Pro`), 25-tool MCP listing, `lights` two-switch schema (`front`/`rear`, no `action` field), `lights` `info -> ready`, and removal of `lights` from `device`.
 - **Live physical lamp actuation**: Pending on-site operator test (step 2 below).
 
@@ -19,4 +19,4 @@ The vendor specifies command 1101/2 in the [Lynx M20 Software Development Manual
 
 1. Deploy this build with `basic_server` enabled and add the `lights` card. Confirm the Canvas card shows only `front` and `rear` (`off`/`on`) dropdowns with no `action` dropdown, and confirm card `start`, `info`, and `stop` send no lamp commands.
 2. With the robot stationary and approved for testing, execute `front="on", rear="off"`, `front="off", rear="on"`, `front="on", rear="on"`, and `front="off", rear="off"`. Visually verify both lamps after each command and record the captured raw `1101/2` reply shape alongside the reported classification.
-3. Confirm `device` no longer exposes or accepts `lights` in Canvas or MCP dispatch.
+3. Confirm lamps can be controlled only through the standalone `lights` card in Canvas or MCP dispatch.

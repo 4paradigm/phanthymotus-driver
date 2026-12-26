@@ -37,7 +37,8 @@ class LightCardTests(unittest.TestCase):
     def setUp(self):
         self.native = Mock()
         nodes = SimpleNamespace(native=self.native)
-        self.bundle = DriverBundle([device.M20LightsPlugin(nodes), device.M20DevicePlugin(nodes)])
+        nodes.run_motion = Mock(side_effect=lambda command, *args: command(*args))
+        self.bundle = DriverBundle([device.M20LightsPlugin(nodes), device.M20HibernatePlugin(nodes)])
 
     def call(self, **arguments):
         return self.bundle.dispatch("lights", arguments)
@@ -143,18 +144,19 @@ class LightCardTests(unittest.TestCase):
         self.assertEqual("idle", self.call(action="stop")["state"])
         self.native.request.assert_not_called()
 
-    def test_device_omits_and_rejects_lights_actions(self):
+    def test_hibernation_omits_and_rejects_lights_actions(self):
         tools = {item["name"]: item for item in self.bundle.get_all_tools()}
-        device_schema = tools["device"]["inputSchema"]
-        self.assertNotIn("lights", device_schema["x-action-params"])
-        self.assertNotIn("lights_status", device_schema["x-action-params"])
-        self.assertNotIn("front", device_schema["properties"])
-        self.assertNotIn("rear", device_schema["properties"])
+        schema = tools["hibernation"]["inputSchema"]
+        self.assertNotIn("device", tools)
+        self.assertNotIn("lights", schema["x-action-params"])
+        self.assertNotIn("lights_status", schema["x-action-params"])
+        self.assertNotIn("front", schema["properties"])
+        self.assertNotIn("rear", schema["properties"])
 
         for action in ("lights", "lights_status"):
             with self.subTest(action=action):
                 with self.assertRaises(ValueError):
-                    self.bundle.dispatch("device", {"action": action, "front": True, "rear": False})
+                    self.bundle.dispatch("hibernation", {"action": action, "front": True, "rear": False})
         self.native.request.assert_not_called()
 
 
