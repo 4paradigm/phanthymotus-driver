@@ -537,11 +537,17 @@ class ExclusiveSDKClient:
 def preflight_arm(client, *, require_enabled: bool = True) -> dict:
     """Verify RM75 joint errors, controller errors, and optionally joint enable flags."""
     state = client.call("rm_get_arm_all_state")
+    if not isinstance(state, dict):
+        raise RuntimeError(f"invalid arm state payload: {state!r}")
     joint_errors = [int(value) for value in state.get("joint_err_code", [])]
     if len(joint_errors) != len(JOINT_LIMITS_DEG) or any(joint_errors):
         raise RuntimeError(f"joint error preflight failed: {joint_errors}")
     arm_errors = state.get("err", {})
-    err_list = arm_errors.get("err", []) if isinstance(arm_errors, dict) else []
+    if not isinstance(arm_errors, dict):
+        raise RuntimeError(f"malformed arm error payload: {arm_errors!r}")
+    err_list = arm_errors.get("err", [])
+    if not isinstance(err_list, (list, tuple)):
+        raise RuntimeError(f"malformed arm error list: {arm_errors!r}")
     arm_error_codes = [int(value) for value in err_list if int(value) != 0]
     if arm_error_codes:
         raise RuntimeError(f"arm error preflight failed: {arm_errors}")

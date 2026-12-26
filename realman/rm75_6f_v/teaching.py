@@ -201,7 +201,7 @@ class TeachPlugin:
         store=None,
         notify=None,
         on_pose_changed=None,
-        enabled: bool = True,
+        enabled: bool = False,
     ):
         self.client = client
         self._ros2 = ros2
@@ -1178,7 +1178,7 @@ class TeachPlugin:
                 max_spd = max(abs(b - a) / dt for a, b in zip(prev_joints, actual))
                 at_rest = max_spd <= REST_SPEED_DEG_S
             prev_joints, prev_t = actual, now
-            if last_err <= self.tolerance and (at_rest or settled >= 1):
+            if last_err <= self.tolerance and at_rest:
                 settled += 1
                 if settled >= 2:
                     return round(last_err, 4)

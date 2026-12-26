@@ -20,7 +20,28 @@ from common.teaching import (
     SAMPLE_MS,
     BaseTrajectoryRecorder,
     BaseTrajectoryStore,
+    # Re-exported for existing callers (tests/test_dobot_teach.py:16) without modifying
+    # Dobot test files in this PR (which would be collected inside the RM75 image).
+    atomic_json as atomic_json,
 )
+
+__all__ = [
+    "SAMPLE_MS",
+    "MAX_POINTS",
+    "MAX_BYTES",
+    "atomic_json",
+    "JOINT_LIMITS_DEG",
+    "REST_SPEED_DEG_S",
+    "DRAG_EXIT_RUNNING_MS",
+    "DRAG_EXIT_MS",
+    "protection_fault",
+    "interval_fault",
+    "drag_state_fault",
+    "at_rest_after_drag",
+    "check_joints",
+    "TrajectoryStore",
+    "TrajectoryRecorder",
+]
 
 if __package__:
     from .control import JOINT_LIMITS_DEG

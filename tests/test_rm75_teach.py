@@ -24,7 +24,7 @@ for _p in (str(DRIVER), str(ROOT), str(ROOT / "tests")):
 from common.teaching import atomic_json  # noqa: E402
 from common.vendor_runtime import DriverBundle  # noqa: E402
 import device  # noqa: E402
-from hardware import RM75SDKClient, RealManSDKError  # noqa: E402
+from hardware import RM75SDKClient, RealManSDKError, preflight_arm  # noqa: E402
 from rm75_teach_simulator import SimulatedRM75Robot  # noqa: E402
 from teaching import ServoPlayback, TeachPlugin, _post_acp_completion  # noqa: E402
 from trajectory import (  # noqa: E402
@@ -59,7 +59,7 @@ class _VirtualStream:
         client = mock.Mock()
         client.command.side_effect = self._command
         with tempfile.TemporaryDirectory() as tmp:
-            self.plugin = TeachPlugin(client, {"teach": {"stream_hz": hz, "data_dir": tmp}})
+            self.plugin = TeachPlugin(client, {"teach": {"stream_hz": hz, "data_dir": tmp}}, enabled=True)
         self.plugin._preflight = lambda **_: {}
         self.plugin._read_joints = lambda limits=None: list(self.frames[-1])
 
@@ -219,8 +219,43 @@ class RM75TeachManifestContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as cfg_dir, tempfile.TemporaryDirectory() as host_dir, mock.patch.dict(
             "os.environ", {"RM75_TEACH_DATA_DIR": host_dir}
         ):
-            plugin = TeachPlugin(mock.Mock(), {"teach": {"data_dir": cfg_dir}})
+            plugin = TeachPlugin(mock.Mock(), {"teach": {"data_dir": cfg_dir}}, enabled=True)
             self.assertEqual(Path(cfg_dir).resolve(), plugin.store.root)
+
+    def test_teach_plugin_defaults_to_disabled_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = mock.Mock()
+            plugin = TeachPlugin(client, {"teach": {"data_dir": tmp}})
+            self.assertFalse(plugin.enabled)
+            self.assertEqual({"state": "idle", "teach_enabled": False}, plugin.dispatch("start", {}))
+            with self.assertRaisesRegex(PermissionError, "RM75_TEACH_ENABLED"):
+                plugin.dispatch("start_trajectory", {"name": "blocked", "confirm_motion": True})
+            client.command.assert_not_called()
+
+    def test_preflight_arm_fails_closed_on_malformed_err_payload(self):
+        base_state = {
+            "joint_err_code": [0] * 7,
+            "joint_en_flag": [1] * 7,
+            "err": {"err": [0]},
+        }
+        client = mock.Mock()
+        client.call.return_value = base_state
+        self.assertEqual(base_state, preflight_arm(client))
+
+        for bad_state in (
+            None,
+            [],
+            {**base_state, "err": None},
+            {**base_state, "err": 1},
+            {**base_state, "err": "controller_fault"},
+            {**base_state, "err": [1]},
+            {**base_state, "err": {"err": None}},
+            {**base_state, "err": {"err": 1}},
+        ):
+            with self.subTest(bad_state=bad_state):
+                client.call.return_value = bad_state
+                with self.assertRaises(RuntimeError):
+                    preflight_arm(client)
 
     def test_approach_speed_never_exceeds_the_driver_safety_cap(self):
         def percents(safety, teach):
@@ -228,6 +263,7 @@ class RM75TeachManifestContractTests(unittest.TestCase):
                 plugin = TeachPlugin(
                     mock.Mock(),
                     {"safety": {"max_speed_percent": safety}, "teach": {"max_approach_speed_percent": teach, "data_dir": tmp}},
+                    enabled=True,
                 )
                 return [plugin._approach_speed_percent(tier) for tier in ("slow", "normal", "fast")]
 
@@ -497,6 +533,7 @@ class RM75TeachPluginIntegrationTests(unittest.TestCase):
             self.config,
             namespace="rm75",
             notify=notify,
+            enabled=True,
         )
 
     def tearDown(self):
