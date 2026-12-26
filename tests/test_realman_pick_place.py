@@ -221,10 +221,7 @@ class ObserveTests(unittest.TestCase):
         self.camera.topics.return_value = [{"topic": t, "format": f} for t, f in zip(self.camera.identity()["topics"], ("image/jpeg", "image/depth-zlib", "data/json"))]
         self.plugin = PickPlacePlugin(self.client, {}, inputs=self.camera)
         self.copy = copy.deepcopy
-        from contextlib import ExitStack
-        self.patches = ExitStack()
-        self.addCleanup(self.patches.close)
-        self.completion_factory = self.patches.enter_context(mock.patch("pick_place.Completion"))
+        self.completion_factory = self.enterContext(mock.patch("pick_place.Completion"))
         self.completion_factory.return_value.send.return_value = ("accepted", None)
 
     def command(self, method, *args):

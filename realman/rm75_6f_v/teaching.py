@@ -279,14 +279,6 @@ class TeachPlugin:
 
         self.contract_timeout = int(math.ceil(self.max_recording_s / 0.25 + self.motion_timeout_s + 60))
 
-    @property
-    def _in_drag(self) -> bool:
-        return self._drag_state != "none"
-
-    @_in_drag.setter
-    def _in_drag(self, value: bool) -> None:
-        self._drag_state = "active" if value else "none"
-
     # ── MCP contract ─────────────────────────────────────────────────────────
 
     def get_tools(self) -> list[dict]:
@@ -849,54 +841,38 @@ class TeachPlugin:
     def _leave_drag(self, *, release_if_idle: bool = True) -> str | None:
         """Exit drag teach, confirm rest, and release ownership only when no foreground action holds the baton.
 
-        `_drag_state` is cleared ONLY after both drag exit and rest confirmation succeed,
-        so any failed or interrupted recovery retries `rm_stop_drag_teach` and keeps arm
-        ownership latched until verified stationary.
+        `_drag_state` is cleared ONLY after `rm_stop_drag_teach` succeeds (code 0); the SDK's
+        generic code 1 error cannot prove drag is off, so any non-zero failure keeps `_drag_state`
+        and arm ownership latched until a subsequent `rm_stop_drag_teach` succeeds. Once drag exit
+        is confirmed by code 0, `_stop_unconfirmed` keeps arm ownership latched until `_preflight`
+        and `_confirm_rest` also pass.
         """
         with self._lock:
-            drag_state = self._drag_state
-            needs_drag_exit = drag_state != "none" or self._drag_cleanup_failed
+            needs_drag_exit = self._drag_state != "none" or self._drag_cleanup_failed
         try:
             if needs_drag_exit:
-                try:
-                    self.client.command("rm_stop_drag_teach")
-                    # Drag exit was accepted by the controller, but rest is not yet confirmed;
-                    # downgrade "active" -> "uncertain" so a retry after a drop during _confirm_rest
-                    # can still recover if Gen-3 replies code 1 ("not in drag").
-                    with self._lock:
-                        if self._drag_state == "active":
-                            self._drag_state = "uncertain"
-                except Exception as exc:
-                    # Gen-3 replies code 1 ("not in drag") to `rm_stop_drag_teach` either when an
-                    # ambiguous `rm_start_drag_teach` never entered drag (`uncertain`) or when the
-                    # operator already exited drag via the arm's physical teach button (`active`).
-                    # Issue a controlled slow-stop and still verify healthy, stationary joint
-                    # feedback before clearing the drag latch.
-                    if (
-                        drag_state in ("active", "uncertain")
-                        and isinstance(exc, RealManSDKError)
-                        and not exc.ambiguous
-                        and exc.code == 1
-                    ):
-                        self.client.command("rm_set_arm_slow_stop")
-                    else:
-                        raise
+                self.client.command("rm_stop_drag_teach")
+                with self._lock:
+                    self._drag_state = "none"
+                    self._drag_cleanup_failed = False
+                    self._stop_unconfirmed = True
             self._preflight(require_enabled=False)
             self._confirm_rest(threading.Event(), self.drag_exit_timeout_s)
             with self._lock:
-                self._drag_state = "none"
-                self._drag_cleanup_failed = False
+                self._stop_unconfirmed = False
                 if (
                     release_if_idle
                     and self._active is None
-                    and not self._stop_unconfirmed
                     and self._resume_context is None
                 ):
                     self._release_arm()
             return None
         except Exception as exc:
             with self._lock:
-                self._drag_cleanup_failed = True
+                if self._drag_state != "none":
+                    self._drag_cleanup_failed = True
+                else:
+                    self._stop_unconfirmed = True
             return str(exc)
 
     def _begin_record(self, active: dict, args: dict) -> dict:
@@ -1006,7 +982,11 @@ class TeachPlugin:
                     self._drag_cleanup_failed = True
                 raise TimeoutError("recording cleanup did not finish within deadline")
         with self._lock:
-            still_pending = self._drag_cleanup_failed or self._drag_state != "none"
+            still_pending = (
+                self._drag_cleanup_failed
+                or self._drag_state != "none"
+                or self._stop_unconfirmed
+            )
         if still_pending:
             err = self._leave_drag(release_if_idle=False)
             if err:

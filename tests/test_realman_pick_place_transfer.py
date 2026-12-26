@@ -34,12 +34,12 @@ class TransferTests(unittest.TestCase):
         self.now = 1000.0
         self.on_wait = lambda: None
         # Advance settling and feedback checks without sleeping or bypassing them.
-        self.patches.enter_context(mock.patch("pick_place.time.monotonic", side_effect=lambda: self.now))
+        self.enterContext(mock.patch("pick_place.time.monotonic", side_effect=lambda: self.now))
         original = ObservationMotion.__init__
         def initialize(motion, client, cancel):
             original(motion, client, cancel)
             cancel.wait = self.wait
-        self.patches.enter_context(mock.patch.object(ObservationMotion, "__init__", initialize))
+        self.enterContext(mock.patch.object(ObservationMotion, "__init__", initialize))
         self.depth = np.full((3, 4), 400, dtype="<u2")
         self.depth[2, 3] = 500
         self.make_photo()
@@ -827,8 +827,6 @@ class TransferTests(unittest.TestCase):
             if pending:
                 ready, target, count = pending[0]
                 self.assertEqual(len(self.commands), count)
-                # Simulate long travel without polling at hardware frequency in CI.
-                self.now += 1.0
                 if self.now >= ready:
                     self.pose = target
                     pending.clear()

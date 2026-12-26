@@ -960,102 +960,91 @@ class RM75TeachPluginIntegrationTests(unittest.TestCase):
         self.assertTrue(weigh_exclusive.acquire(blocking=False))
         weigh_exclusive.release()
 
-    def test_ambiguous_start_drag_before_arm_entered_recovers_when_gen3_returns_code_1(self):
-        # Cable drops BEFORE controller enters drag (rm_start_drag_teach returns -1, sim.in_drag stays False).
+    def test_generic_sdk_error_on_stop_drag_keeps_latch_until_stop_drag_succeeds(self):
+        # SDK code 1 is generic ("控制器返回false，参数错误或机械臂状态发生错误") and cannot prove
+        # drag teach is off. Both `uncertain` and `active` drag latches MUST stay held until a
+        # subsequent `rm_stop_drag_teach` returns 0 and rest is confirmed.
         orig_start_drag = self.sim.rm_start_drag_teach
         orig_stop_drag = self.sim.rm_stop_drag_teach
+        sibling = self.sdk.exclusive_client()
 
         def drop_before_drag(trajectory_record=0):
             self.sim.disconnected = True
             self.sim.transport_error_code = -1
             return -1
 
-        def gen3_reject_stop_when_not_in_drag():
-            if not self.sim.in_drag:
-                return 1
-            return orig_stop_drag()
-
-        self.sim.rm_start_drag_teach = drop_before_drag
-        self.sim.rm_stop_drag_teach = gen3_reject_stop_when_not_in_drag
         try:
+            # 1) `uncertain` latch: rm_stop_drag_teach returning code 1 keeps drag & arm latched
+            #    even when the arm appears stationary, until rm_stop_drag_teach returns 0.
+            self.sim.rm_start_drag_teach = drop_before_drag
+            self.sim.rm_stop_drag_teach = lambda: 1
             started = self.teach.dispatch("start_trajectory", {"name": "drop_before_drag", "confirm_motion": True})
-            st, res = self._wait_action(started["action_id"])
+            st, _ = self._wait_action(started["action_id"])
             self.assertEqual("error", st)
+            self.assertEqual("uncertain", self.teach.dispatch("info", {})["drag_state"])
             self.assertTrue(self.teach.dispatch("info", {})["arm_reserved"])
-            self.assertFalse(self.sim.in_drag)
 
-            # Reconnect cable: stop_motion must recover cleanly via slow_stop + rest verification even if
-            # Gen-3 replies code 1 ("not in drag") to rm_stop_drag_teach.
             self.sim.disconnected = False
-            stop_resp = self.teach.dispatch("stop_motion", {})
-            st2, res2 = self._wait_action(stop_resp["action_id"])
-            self.assertEqual("completed", st2, res2)
-            self.assertEqual("stopped", res2["stop_state"])
-            self.assertFalse(self.teach.dispatch("info", {})["arm_reserved"])
-            self.assertEqual("ready", self.teach.dispatch("info", {})["state"])
-        finally:
+            sm_fail = self.teach.dispatch("stop_motion", {})
+            st_fail, res_fail = self._wait_action(sm_fail["action_id"])
+            self.assertEqual("error", st_fail)
+            self.assertEqual("stop_failed", res_fail["stop_state"])
+            info_fail = self.teach.dispatch("info", {})
+            self.assertEqual("drag_cleanup_required", info_fail["state"])
+            self.assertEqual("uncertain", info_fail["drag_state"])
+            self.assertTrue(info_fail["drag_cleanup_required"])
+            self.assertTrue(info_fail["arm_reserved"])
+            self.assertFalse(sibling.acquire(blocking=False))
+
+            # Once rm_stop_drag_teach succeeds (code 0), drag clears and ownership releases.
             self.sim.rm_start_drag_teach = orig_start_drag
             self.sim.rm_stop_drag_teach = orig_stop_drag
-
-    def test_active_drag_exited_on_arm_recovers_when_gen3_returns_code_1(self):
-        # Normal recording (`_drag_state == "active"`) where the operator ends drag via the arm's
-        # physical teach button, so Gen-3 replies non-ambiguous code 1 ("not in drag") to rm_stop_drag_teach.
-        orig_stop_drag = self.sim.rm_stop_drag_teach
-
-        def gen3_reject_stop_when_not_in_drag():
-            if not self.sim.in_drag:
-                return 1
-            return orig_stop_drag()
-
-        self.sim.rm_stop_drag_teach = gen3_reject_stop_when_not_in_drag
-        try:
-            # 1) stop_trajectory recovers via slow_stop + preflight + rest confirmation and releases ownership.
-            started = self.teach.dispatch("start_trajectory", {"name": "arm_btn_stop_traj", "confirm_motion": True})
-            st_s, _ = self._wait_action(started["action_id"])
-            self.assertEqual("completed", st_s)
-            self.assertEqual("active", self.teach._drag_state)
-            self.sim.joints = [5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-            time.sleep(0.12)
-            # Operator ends drag from the arm's own teach button before calling stop_trajectory.
-            self.sim.in_drag = False
-            cmd_before = len(self.sim.commands)
-            stopped = self.teach.dispatch("stop_trajectory", {"confirm_motion": True})
-            st_e, res_e = self._wait_action(stopped["action_id"])
-            self.assertEqual("completed", st_e, res_e)
-            self.assertIn("rm_set_arm_slow_stop", [c[0] for c in self.sim.commands[cmd_before:]])
-            info = self.teach.dispatch("info", {})
-            self.assertEqual("ready", info["state"])
-            self.assertEqual("none", info["drag_state"])
-            self.assertFalse(info["drag_cleanup_required"])
-            self.assertFalse(info["arm_reserved"])
-            sibling = self.sdk.exclusive_client()
+            sm_ok = self.teach.dispatch("stop_motion", {})
+            st_ok, res_ok = self._wait_action(sm_ok["action_id"])
+            self.assertEqual("completed", st_ok, res_ok)
+            self.assertEqual("stopped", res_ok["stop_state"])
+            info_ok = self.teach.dispatch("info", {})
+            self.assertEqual("ready", info_ok["state"])
+            self.assertEqual("none", info_ok["drag_state"])
+            self.assertFalse(info_ok["arm_reserved"])
             self.assertTrue(sibling.acquire(blocking=False))
             sibling.release()
 
-            # 2) stop_motion while recording also recovers cleanly when drag was ended on the arm,
-            #    and keeps the latch held if rest is not yet confirmed until a retry succeeds.
-            started2 = self.teach.dispatch("start_trajectory", {"name": "arm_btn_stop_motion", "confirm_motion": True})
+            # 2) `active` latch: rm_stop_drag_teach returning code 1 on stop_trajectory or stop_motion
+            #    must NOT clear `_drag_state` or hand the arm to sibling cards.
+            started2 = self.teach.dispatch("start_trajectory", {"name": "active_code1_latch", "confirm_motion": True})
             st_s2, _ = self._wait_action(started2["action_id"])
             self.assertEqual("completed", st_s2)
             self.assertEqual("active", self.teach._drag_state)
+            self.sim.joints = [5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
             time.sleep(0.10)
-            self.sim.in_drag = False
 
-            with mock.patch.object(self.teach, "_confirm_rest", side_effect=TimeoutError("still moving")):
-                sm1 = self.teach.dispatch("stop_motion", {})
-                st_m1, _ = self._wait_action(sm1["action_id"])
-            self.assertEqual("error", st_m1)
+            self.sim.rm_stop_drag_teach = lambda: 1
+            stopped2 = self.teach.dispatch("stop_trajectory", {"confirm_motion": True})
+            st_e2, _ = self._wait_action(stopped2["action_id"])
+            self.assertEqual("error", st_e2)
             info_latched = self.teach.dispatch("info", {})
             self.assertEqual("drag_cleanup_required", info_latched["state"])
             self.assertEqual("active", info_latched["drag_state"])
+            self.assertTrue(info_latched["drag_cleanup_required"])
             self.assertTrue(info_latched["arm_reserved"])
+            self.assertTrue(self.sim.in_drag)
             self.assertFalse(sibling.acquire(blocking=False))
 
-            # Retry once arm is at rest -> clears drag latch and releases arm ownership.
-            sm2 = self.teach.dispatch("stop_motion", {})
-            st_m2, res_m2 = self._wait_action(sm2["action_id"])
-            self.assertEqual("completed", st_m2, res_m2)
-            self.assertEqual("stopped", res_m2["stop_state"])
+            sm_code1 = self.teach.dispatch("stop_motion", {})
+            st_m1, _ = self._wait_action(sm_code1["action_id"])
+            self.assertEqual("error", st_m1)
+            self.assertEqual("active", self.teach.dispatch("info", {})["drag_state"])
+            self.assertTrue(self.teach.dispatch("info", {})["arm_reserved"])
+            self.assertFalse(sibling.acquire(blocking=False))
+
+            # Recovery succeeds only after rm_stop_drag_teach returns 0.
+            self.sim.rm_stop_drag_teach = orig_stop_drag
+            sm_rec = self.teach.dispatch("stop_motion", {})
+            st_rec, res_rec = self._wait_action(sm_rec["action_id"])
+            self.assertEqual("completed", st_rec, res_rec)
+            self.assertEqual("stopped", res_rec["stop_state"])
+            self.assertFalse(self.sim.in_drag)
             info_done = self.teach.dispatch("info", {})
             self.assertEqual("ready", info_done["state"])
             self.assertEqual("none", info_done["drag_state"])
@@ -1063,26 +1052,49 @@ class RM75TeachPluginIntegrationTests(unittest.TestCase):
             self.assertFalse(info_done["arm_reserved"])
             self.assertTrue(sibling.acquire(blocking=False))
             sibling.release()
-
-            # 3) A non-code-1 rejection (e.g. code 2) must NOT clear the active drag latch.
-            started3 = self.teach.dispatch("start_trajectory", {"name": "arm_err_code2", "confirm_motion": True})
-            st_s3, _ = self._wait_action(started3["action_id"])
-            self.assertEqual("completed", st_s3)
-            time.sleep(0.08)
-            self.sim.rm_stop_drag_teach = lambda: 2
-            sm3 = self.teach.dispatch("stop_motion", {})
-            st_m3, _ = self._wait_action(sm3["action_id"])
-            self.assertEqual("error", st_m3)
-            self.assertEqual("active", self.teach.dispatch("info", {})["drag_state"])
-            self.assertTrue(self.teach.dispatch("info", {})["arm_reserved"])
-            # Clean up with real stop_drag so tearDown sees a healthy arm.
-            self.sim.rm_stop_drag_teach = orig_stop_drag
-            sm4 = self.teach.dispatch("stop_motion", {})
-            st_m4, _ = self._wait_action(sm4["action_id"])
-            self.assertEqual("completed", st_m4)
-            self.assertFalse(self.teach.dispatch("info", {})["arm_reserved"])
         finally:
+            self.sim.rm_start_drag_teach = orig_start_drag
             self.sim.rm_stop_drag_teach = orig_stop_drag
+
+    def test_rest_failure_after_confirmed_stop_drag_latches_stop_unconfirmed_without_resending_stop_drag(self):
+        # Once rm_stop_drag_teach returns 0 (drag off confirmed), a failure during _confirm_rest
+        # must clear `_drag_state` while keeping `_stop_unconfirmed` and arm ownership latched,
+        # so the retry via stop_motion confirms rest without re-issuing rm_stop_drag_teach.
+        sibling = self.sdk.exclusive_client()
+        started = self.teach.dispatch("start_trajectory", {"name": "rest_after_drag_ok", "confirm_motion": True})
+        st_s, _ = self._wait_action(started["action_id"])
+        self.assertEqual("completed", st_s)
+        time.sleep(0.10)
+
+        with mock.patch.object(self.teach, "_confirm_rest", side_effect=TimeoutError("still moving")):
+            sm1 = self.teach.dispatch("stop_motion", {})
+            st_m1, res_m1 = self._wait_action(sm1["action_id"])
+        self.assertEqual("error", st_m1)
+        self.assertEqual("stop_failed", res_m1["stop_state"])
+        self.assertFalse(self.sim.in_drag)
+        info_mid = self.teach.dispatch("info", {})
+        self.assertEqual("stop_unconfirmed", info_mid["state"])
+        self.assertEqual("none", info_mid["drag_state"])
+        self.assertFalse(info_mid["drag_cleanup_required"])
+        self.assertTrue(info_mid["stop_unconfirmed"])
+        self.assertTrue(info_mid["arm_reserved"])
+        self.assertFalse(sibling.acquire(blocking=False))
+
+        # Retry stop_motion confirms rest via slow_stop + _confirm_rest and does NOT re-call rm_stop_drag_teach.
+        cmd_before = len(self.sim.commands)
+        sm2 = self.teach.dispatch("stop_motion", {})
+        st_m2, res_m2 = self._wait_action(sm2["action_id"])
+        self.assertEqual("completed", st_m2, res_m2)
+        self.assertEqual("stopped", res_m2["stop_state"])
+        retry_cmds = [c[0] for c in self.sim.commands[cmd_before:]]
+        self.assertNotIn("rm_stop_drag_teach", retry_cmds)
+        self.assertIn("rm_set_arm_slow_stop", retry_cmds)
+        info_done = self.teach.dispatch("info", {})
+        self.assertEqual("ready", info_done["state"])
+        self.assertFalse(info_done["stop_unconfirmed"])
+        self.assertFalse(info_done["arm_reserved"])
+        self.assertTrue(sibling.acquire(blocking=False))
+        sibling.release()
 
     def test_ambiguous_movej_and_first_canfd_disconnect_latch_ownership(self):
         self._record_sample_take("ack_drop_take", duration_s=0.18)
