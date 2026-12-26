@@ -30,6 +30,7 @@ from pathlib import Path
 
 import numpy as np
 
+from arm_path import ArmPath, DualStopPath, GENERIC_DUAL_PROFILE
 from estop import EStopPlugin
 from leg_odometry import AdamLegOdometry, odom_interface as leg_odom_interface
 from battery_status import BatteryStatusReceiver
@@ -183,6 +184,24 @@ HAND_DEFAULT_OPEN = [
 HAND_DEFAULT_CLOSED = [0] * HAND_POSITION_COUNT
 HAND_DEFAULT_THUMB_CLOSE = [100, 1000, 100, 1000]
 
+# Adam Pro reports hand feedback INVERTED relative to the command: a fully
+# extended channel reads 0 on the raw DDS while a fully curled channel reads
+# 1800. Map [0, 1800] -> [1000, 0] before the standard 0..1000 clamp. Enabled
+# via ``hand.feedback_profile = adam_pro_inverted_1800``.
+HAND_RAW_FEEDBACK_MAX = 1800
+
+
+def _invert_hand_positions(positions) -> list[int]:
+    """Invert Adam Pro raw hand feedback into the 0..1000 command convention."""
+    result = []
+    for raw in positions:
+        if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+            result.append(HAND_POSITION_MIN)
+            continue
+        value = max(0, min(HAND_RAW_FEEDBACK_MAX, int(raw)))
+        result.append(round(HAND_POSITION_MAX * (HAND_RAW_FEEDBACK_MAX - value) / HAND_RAW_FEEDBACK_MAX))
+    return result
+
 
 def _coerce_hand_positions(values, *, limit: int, expected: int = HAND_POSITION_COUNT) -> list[int]:
     """Validate and clamp a raw hand position vector.
@@ -214,12 +233,18 @@ def _coerce_hand_positions(values, *, limit: int, expected: int = HAND_POSITION_
     return result
 
 
-def _normalize_hand_state_positions(position) -> list[int]:
-    """Return HandState_ positions in Adam's effective 0..1000 range."""
+def _normalize_hand_state_positions(position, *, invert=False) -> list[int]:
+    """Return HandState_ positions in Adam's effective 0..1000 range.
+
+    ``invert`` maps the inverted Adam Pro raw feedback (0=extended, 1800=curled)
+    back to the command convention before clamping.
+    """
     try:
         raw_positions = list(position)[:HAND_POSITION_COUNT]
     except (TypeError, ValueError):
         raw_positions = []
+    if invert:
+        raw_positions = _invert_hand_positions(raw_positions)
 
     try:
         positions = _coerce_hand_positions(
@@ -234,9 +259,10 @@ def _normalize_hand_state_positions(position) -> list[int]:
     return positions[:HAND_POSITION_COUNT]
 
 
-def _hand_state_payload(position, received_at_ms: int, *, fresh: bool) -> dict:
+def _hand_state_payload(position, received_at_ms: int, *, fresh: bool,
+                        invert: bool = False, raw_position=None) -> dict:
     """Convert HandState_ into the payload returned by hand.get_state."""
-    positions = _normalize_hand_state_positions(position)
+    positions = _normalize_hand_state_positions(position, invert=invert)
 
     def side(values):
         return {
@@ -248,7 +274,7 @@ def _hand_state_payload(position, received_at_ms: int, *, fresh: bool) -> dict:
 
     now_ms = int(time.time() * 1000)
     age_ms = max(0, now_ms - int(received_at_ms))
-    return {
+    payload = {
         "timestamp_ms": now_ms,
         "received_at_ms": int(received_at_ms),
         "age_ms": age_ms,
@@ -258,6 +284,9 @@ def _hand_state_payload(position, received_at_ms: int, *, fresh: bool) -> dict:
         "left": side(positions[:6]),
         "right": side(positions[6:12]),
     }
+    if raw_position is not None:
+        payload["raw_position"] = list(raw_position)[:HAND_POSITION_COUNT]
+    return payload
 
 
 def _destroy_ros_node(executor, node):
@@ -277,8 +306,9 @@ def _destroy_ros_node(executor, node):
 class HandStateCache:
     """Own one DDS hand-state reader and fan its samples out to plugins."""
 
-    def __init__(self, subscriber=None):
+    def __init__(self, subscriber=None, invert_feedback=False):
         self._subscriber = subscriber
+        self._invert_feedback = bool(invert_feedback)
         self._closed = False
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
@@ -397,19 +427,31 @@ class HandStateCache:
             received_monotonic = self._received_monotonic
         if position is None or not self._fresh(received_monotonic, timeout_sec):
             return None
+        if self._invert_feedback:
+            position = _invert_hand_positions(position)
         return position
 
-    def snapshot(self, timeout_sec: float) -> dict | None:
+    def snapshot(self, timeout_sec: float, *, strict=False) -> dict | None:
         with self._lock:
             position = list(self._latest_position) if self._latest_position is not None else None
             received_at_ms = self._received_at_ms
             received_monotonic = self._received_monotonic
         if position is None:
             return None
+        if strict:
+            # Legacy displays pad missing channels with zero. They may never
+            # be treated as a measured fist during a supervised batch.
+            if len(position) != 12 or any(isinstance(v, bool) or not isinstance(v, (int, np.integer))
+                                          or v < 0 for v in position):
+                return None
+        raw = list(position)
+        if self._invert_feedback:
+            position = _invert_hand_positions(position)
         return _hand_state_payload(
             position,
             received_at_ms,
             fresh=self._fresh(received_monotonic, timeout_sec),
+            raw_position=raw if self._invert_feedback else None,
         )
 
     def status(self, timeout_sec: float) -> dict:
@@ -1602,8 +1644,8 @@ class ArmControlPlugin:
     """Human-facing Adam Pro arm control over the vendor's DDS lowcmd API.
 
     The official arm-control example continuously publishes a complete LowCmd:
-    all non-arm joints hold their measured startup positions, while only the
-    fourteen arm joints receive the requested targets.  Sending a sparse
+    terminal moves use a measured reference captured on acquisition. Only
+    the selected arm targets overwrite the reference. Sending a sparse
     command is unsafe because ``rt/lowcmd`` owns the full body.
     """
 
@@ -1643,9 +1685,10 @@ class ArmControlPlugin:
         self._namespace = namespace
         self._publisher = dds_lowcmd_pub
         self._lowstate_sub = dds_arm_lowstate_sub
+        self._air_gesture = kwargs.get("air_gesture")
         self._rate_hz = float(plugin_config.get("control_rate_hz", self._RATE_HZ))
         self._rate_hz = max(10.0, min(100.0, self._rate_hz))
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._state_ready = threading.Event()
         self._thread = None
@@ -1654,10 +1697,40 @@ class ArmControlPlugin:
         self._target_q = {}
         self._active = False
         self._streaming = False
-        self._soft_arms = False
         self._release_started_at = None
         self._writes = 0
         self._last_error = None
+        self._changed = threading.Condition(self._lock)
+        self._lifecycle = threading.Lock()
+        self._estop = kwargs.get("estop")
+        self._reader_thread = self._power_thread = None
+        self._tick = self._sample_time = None
+        self._speed_ok = False
+        self._review_limits = {i: self._REVIEW_SPEED for i in self._REVIEW_LEGS}
+        # 头部俯仰/偏航在 terminal 会话内允许更快的速度，避免正常转头触发
+        # 全身 7°/s 的 NOT_STILL 准入门限。范围已由 HEAD_JOINT_CONTROLS 限制。
+        for _joint in ("neckYaw", "neckPitch"):
+            self._review_limits[ADAM_PRO_JOINTS.index(_joint)] = math.radians(30.0)
+        self._over_speed = {}
+        self._motor_flags = {}
+        self._feedback_error = "waiting for rt/lowstate"
+        self._settled_since = self._final_at = None
+        self._tolerances = {}
+        self._quiet_since = None
+        self._quiet_bounds = {}
+        self._current_dq = None
+        self._step_origin = {}
+        self._hold_record = None
+        self._fixed_arrival = False
+        self._writing = False
+        self._segment_id = 0
+        self._accepted_id = self._last_write_at = None
+        self._path = self._tracking_fault = None
+        self._prepared = None
+        # Only an idle -> terminal transition with no DDS write attempted.
+        self._pending_takeover = None
+        self._terminal = False
+        self._elapsed = 0.0
         # Smooth-segment state. Each _set_targets call opens a segment that
         # minimum-jerk blends from the pose being written when the call lands
         # (_seg_start, indexed by joint like _target_q) to the newest targets
@@ -1666,6 +1739,15 @@ class ArmControlPlugin:
         self._seg_start = {}
         self._seg_span = self._DEFAULT_TRANSITION_SECONDS
         self._seg_started_at = time.monotonic()
+        # 头部独立插值目标（与手臂 terminal 会话共享，不竞争 rt/lowcmd 写入）
+        self._head_start = {}
+        self._head_target = {}
+        self._head_goal = {}
+        self._head_span = 0.0
+        self._head_started_at = 0.0
+        self._head_elapsed = 0.0
+        self._head_done = False
+        self._head_settled_since = None
 
     @staticmethod
     def _joint_index(joint_name: str) -> int:
@@ -1707,27 +1789,327 @@ class ArmControlPlugin:
                 -value if axis in cls._MIRROR_NEGATED_AXES else value)
         return mirrored
 
-    def _read_initial_state(self):
-        if self._lowstate_sub is None:
+    # One dedicated LowState reader. Its blocking Read never runs on the
+    # periodic writer. All timeouts here are monotonic, independent of ROS time.
+    _FRESH_S = 0.25
+    # Whole-body admission and target-joint arrival have separate limits.
+    # 7°/s across every joint: a hanging humanoid's passive legs (the right hip
+    # in particular) report a few °/s of sway even when physically still, so a
+    # 5°/s base kept tripping ENDPOINT_CHECK at every rest point.
+    _QUIET_SPEED = math.radians(7.0)
+    # These per-joint exceptions now match the base limit; kept so the two
+    # known-noisy legs never regress below it after a future re-tune.
+    _REVIEW_LEGS = (ADAM_PRO_JOINTS.index("hipPitch_Left"),
+                    ADAM_PRO_JOINTS.index("kneePitch_Right"))
+    _REVIEW_SPEED = math.radians(7.0)
+    _ARRIVAL_S = 0.10
+    _ARRIVAL_SPEED = math.radians(2.0)
+    # Observe a plateau after the final command. Never infer contact-free
+    # motion or successful tracking from low velocity alone. A real humanoid
+    # never truly freezes: encoder noise, servo micro-corrections and gravity
+    # sag blow past a 0.25°/s / 0.02° gate, so every rest point wedges in
+    # ENDPOINT_NOT_STABLE. Treat ~1°/s drift and up to 1° wander over a short
+    # 0.2 s window as "still".
+    _PLATEAU_S = .2
+    _PLATEAU_GAP = .05
+    _PLATEAU_SPEED = math.radians(1.0)
+    _PLATEAU_SPAN = math.radians(1.0)
+    _MIN_RESPONSE = math.radians(.05)
+    _HOLD_TOL = math.radians(.05)
+    _HOLD_SPAN = 2.
+    _POSITION_TOL = math.radians(0.5)
+    # 头部到位容差：给正常稳态误差留余量，但明显未到位（如 20° vs 40°）不能报到位
+    _HEAD_TOL = math.radians(3.0)
+    # Ordinary manual terminal steps only. Card, precise and hold tolerances
+    # remain independent of this acceptance threshold.
+    # Large humanoids hold centimetre-scale steady-state error; a 1.5° gate
+    # rejects every otherwise-finished move (a ~1.9° shoulder-roll residual
+    # was observed to wedge the whole batch in OBSERVING). ~20° residual is
+    # treated as arrival.
+    _MANUAL_TOL = math.radians(20.0)
+    _ANGLE_EPS = 1.e-12  # round-off from subtracting angles in radians
+    _TERMINAL_INCREMENT = math.radians(0.2)
+    _REVIEW_DRIFT = math.radians(0.2)
+    # Independent checks: proposed batch setpoint vs. latest measurement,
+    # then the last written command vs. measured pose over all 31 axes.
+    # Equal limits leave no early-warning gap. These values are experimental.
+    # Tracking is checked against a physical humanoid, not a servo bench: a
+    # lag of 10° is routine during a large arm move, so only pause/fault well
+    # beyond normal tracking error.
+    _PATH_LAG_LIMIT = math.radians(30.0)
+    _TRACKING_LIMIT = math.radians(30.0)
+    _REVIEW_SECONDS = 30.0
+
+    @staticmethod
+    def _error(code, message):
+        return {"success": False, "code": code, "message": message}
+
+    def _fresh(self, now):
+        return (self._state_ready.is_set() and self._sample_time is not None
+                and 0 <= now - self._sample_time <= self._FRESH_S)
+
+    def _cancel_air_hand(self):
+        if isinstance(self._path, DualStopPath) and self._air_gesture is not None:
+            self._air_gesture._control._cancel_air()
+
+    def _fault(self, message):
+        # Never auto-resume old targets after DDS failure, feedback loss or
+        # power interruption. Do not claim a successful handoff on this path.
+        self._last_error = self._last_error or message
+        self._cancel_air_hand()
+        self._clear_head()
+        self._prepared = None
+        self._settled_since = None
+        self._changed.notify_all()
+
+    def _clear_head(self):
+        """清空头部插值/到位状态（不触碰手臂 _path/_elapsed/_segment_id）。"""
+        self._head_start = {}
+        self._head_target = {}
+        self._head_goal = {}
+        self._head_done = False
+        self._head_elapsed = 0.0
+        self._head_settled_since = None
+
+    def _invalidate_feedback(self, reason):
+        self._state_ready.clear()
+        self._feedback_error = reason
+        self._speed_ok = False
+        self._settled_since = self._prepared = None
+        if self._active:
+            self._fault(reason)
+
+    def _check_admission_speed(self, dq, flags):
+        """Evaluate every accepted frame. Arrival and tracking are independent."""
+        self._over_speed = {
+            i: v for i, v in enumerate(dq)
+            if abs(v) > self._review_limits.get(i, self._QUIET_SPEED)
+        }
+        self._speed_ok = not flags and not self._over_speed
+
+    def _feed(self, state):
+        motors = state.motor_state
+        tick = state.tick
+        if len(motors) != self._DOF or type(tick) is not int or not 0 <= tick < 2**32:
+            raise ValueError("invalid 31-axis LowState or tick")
+        q = [float(m.q) for m in motors]
+        dq = [float(m.dq) for m in motors]
+        if not all(math.isfinite(x) for x in q + dq):
+            raise ValueError("non-finite LowState position or velocity")
+        flags = {ADAM_PRO_JOINTS[i]: int(m.state) for i, m in enumerate(motors) if m.state}
+        with self._changed:
+            now = time.monotonic()
+            if self._sample_time is not None and now - self._sample_time > self._FRESH_S:
+                self._invalidate_feedback("rt/lowstate timed out")
+            if self._tick is not None and not 0 < (tick - self._tick) % 2**32 < 2**31:
+                return  # a duplicate or an older sample must not refresh the clock
+            if self._sample_time is None or now - self._sample_time > self._PLATEAU_GAP:
+                self._quiet_since = None
+                self._settled_since = None
+            self._check_admission_speed(dq, flags)
+            self._tick, self._sample_time = tick, now
+            self._current_q, self._current_dq, self._motor_flags = q, dq, flags
+            self._feedback_error = None
+            self._state_ready.set()
+            if self._prepared is not None:
+                self._changed.notify_all()
+            if not self._active and not self._last_error:
+                # An idle preview follows measurements. Once acquired, never
+                # feed new telemetry back into the full-body hold reference.
+                self._hold_q = q.copy()
+                self._seg_current = q.copy()
+            review = self._prepared or self._pending_takeover
+            if review and (flags or max(abs(a - b) for a, b in zip(
+                    q, review["pose"])) > self._REVIEW_DRIFT):
+                review["invalid"] = True
+            if flags and self._active:
+                self._fault(f"nonzero motor state: {flags}")
+            if self._terminal and self._active and self._release_started_at is None:
+                worst = max(range(self._DOF), key=lambda i: abs(q[i]-self._seg_current[i]))
+                if abs(q[worst]-self._seg_current[worst]) > self._TRACKING_LIMIT + self._ANGLE_EPS:
+                    if self._tracking_fault is None:
+                        self._tracking_fault = dict(
+                            tick=tick, axis=worst, joint=ADAM_PRO_JOINTS[worst],
+                            limit_deg=round(math.degrees(self._TRACKING_LIMIT), 5),
+                            measured_deg=round(math.degrees(q[worst]), 5),
+                            commanded_deg=round(math.degrees(self._seg_current[worst]), 5),
+                            error_deg=round(math.degrees(abs(q[worst]-self._seg_current[worst])), 5))
+                    self._fault("tracking deviation exceeds terminal limit")
+            if (not self._active or self._final_at is None or now <= self._final_at
+                    or self._last_error or self._release_started_at is not None
+                    or not self._target_q or any(
+                        self._outside_tolerance(i) or abs(dq[i]) > self._ARRIVAL_SPEED
+                        for i in self._target_q)
+                    or (self._fixed_arrival and self._progress_error())):
+                self._settled_since = None
+            elif self._settled_since is None:
+                self._settled_since = now
+            # 头部到位静稳：插值结束 + 实测在容差内 + 头部速度低于到位阈值
+            head_ready = bool(self._active and self._head_goal and self._head_done
+                              and self._last_error is None
+                              and self._release_started_at is None
+                              and all(abs(q[i] - goal) <= self._HEAD_TOL + self._ANGLE_EPS
+                                      and abs(dq[i]) <= self._ARRIVAL_SPEED
+                                      for i, goal in self._head_goal.items()))
+            if not head_ready:
+                self._head_settled_since = None
+            elif self._head_settled_since is None:
+                self._head_settled_since = now
+            self._observe_plateau(now, q, dq)
+            if (isinstance(self._path, DualStopPath) and self._active and self._terminal
+                    and self._release_started_at is None and not self._last_error):
+                self._path.observe(self, now)
+            if review and review.get("offset_segment") is not None:
+                # The confirmation belongs to this exact stable observation.
+                # Motion followed by a return to the preview pose invalidates it.
+                if (self._quiet_since != review["quiet_since"]
+                        or tuple(self._misses()) != review["offset_axes"]
+                        or self._progress_error()):
+                    review["invalid"] = True
+            if review and review.get("hold_segment") is not None:
+                # A review is tied to a continuous observation, even if the
+                # arm moves away and returns to the same angle before commit.
+                if (self._quiet_since != review["quiet_since"]
+                        or self._phase(now) != "STABLE_OFFSET"
+                        or any(abs(q[i] - review["pose"][i]) > self._PLATEAU_SPAN
+                               for i in self._target_q)):
+                    review["invalid"] = True
+
+    def _observe_plateau(self, now, q, dq):
+        if (not self._active or not self._terminal or not self._target_q
+                or self._final_at is None or now <= self._final_at
+                or self._last_error or self._release_started_at is not None
+                or any(abs(dq[i]) > self._PLATEAU_SPEED for i in self._target_q)):
+            self._quiet_since = None
             return
-        while not self._stop_event.is_set() and not self._state_ready.is_set():
+        if self._quiet_since is not None:
+            for i, bounds in self._quiet_bounds.items():
+                bounds[0] = min(bounds[0], q[i])
+                bounds[1] = max(bounds[1], q[i])
+                if bounds[1] - bounds[0] > self._PLATEAU_SPAN:
+                    self._quiet_since = None
+                    break
+        if self._quiet_since is None:
+            self._quiet_since = now
+            self._quiet_bounds = {i: [q[i], q[i]] for i in self._target_q}
+
+    def _plateau(self, now):
+        return (self._quiet_since is not None and self._fresh(now)
+                and now - self._sample_time <= self._PLATEAU_GAP
+                and self._sample_time - self._quiet_since >= self._PLATEAU_S)
+
+    def _outside_tolerance(self, i):
+        return abs(self._current_q[i] - self._target_q[i]) > self._tolerances[i] + self._ANGLE_EPS
+
+    def _misses(self):
+        return [i for i in self._target_q if self._outside_tolerance(i)]
+
+    def _responses(self):
+        # Only changed setpoints can demonstrate a response. Do not count
+        # drift of another arm or a retained target as progress in this step.
+        for i, origin in self._step_origin.items():
+            expected = self._target_q[i] - origin
+            change = self._target_q[i] - self._seg_start[i]
+            if min(abs(change), abs(expected)) + self._ANGLE_EPS < self._MIN_RESPONSE:
+                continue
+            toward = (self._current_q[i] - origin) * math.copysign(1., expected)
+            if toward + self._ANGLE_EPS >= self._MIN_RESPONSE:
+                yield i, "moved"
+            else:
+                yield i, "unconfirmed"
+
+    def _progress_error(self):
+        if self._path and self._path.observed:
+            return None
+        moved = unconfirmed = False
+        for _, response in self._responses():
+            if response == "moved":
+                moved = True
+            else:
+                unconfirmed = True
+        if not moved and (unconfirmed or (self._path and self._path.motion_requested)):
+            return "NO_PROGRESS"
+        return None
+
+    def _phase(self, now):
+        if self._last_error:
+            return "FAULT"
+        if self._release_started_at is not None:
+            return "RELEASING"
+        if not self._active:
+            return "IDLE"
+        if not self._fresh(now):
+            return "STALE"
+        if self._path and self._path.reason:
+            return "PATH_PAUSED"
+        if self._final_at is None:
+            return "INTERPOLATING"
+        if self._settled(now):
+            return "AT_TARGET"
+        if not self._plateau(now):
+            return "OBSERVING"
+        missed = self._misses()
+        if self._fixed_arrival:
+            # Numerical proximity alone cannot prove a command was followed.
+            return self._progress_error() or ("OFFSET_WARNING" if missed else "OBSERVING")
+        if not missed:
+            return "OBSERVING"
+        if self._hold_record is not None:
+            return "HOLD_MISSED"
+        if len(missed) != 1 or missed[0] not in self._step_origin:
+            return "OFFSET_BLOCKED"
+        i = missed[0]
+        start, actual, goal = self._step_origin[i], self._current_q[i], self._target_q[i]
+        if abs(actual - start) < self._MIN_RESPONSE:
+            return "NO_PROGRESS"
+        # Only a partial response in the requested direction, without
+        # overshoot, inside the existing absolute position tolerance.
+        if (not (start < actual < goal or goal < actual < start)
+                or abs(goal - actual) > self._POSITION_TOL):
+            return "OFFSET_BLOCKED"
+        return "STABLE_OFFSET"
+
+    def _poll_feedback(self):
+        while not self._stop_event.is_set():
             try:
-                state = self._lowstate_sub.Read(timeout=0.2)
-                motors = getattr(state, "motor_state", None) if state else None
-                if motors is not None and len(motors) >= self._DOF:
-                    hold_q = [float(motors[index].q) for index in range(self._DOF)]
-                    if all(math.isfinite(value) for value in hold_q):
-                        with self._lock:
-                            self._hold_q = hold_q
-                            self._current_q = hold_q.copy()
-                            self._seg_current = hold_q.copy()
-                            self._seg_start = {}
-                            self._seg_started_at = time.monotonic()
-                        self._state_ready.set()
-                        return
+                state = self._lowstate_sub.Read(timeout=0.05)
+                if state is not None:
+                    self._feed(state)
+                else:
+                    self._stop_event.wait(0.002)
             except Exception as exc:
-                self._last_error = f"rt/lowstate read failed: {exc}"
-                self._stop_event.wait(0.1)
+                with self._changed:
+                    self._invalidate_feedback(f"rt/lowstate read failed: {exc}")
+                self._stop_event.wait(0.02)
+
+    def _settled(self, now):
+        return bool(self._active and self._fresh(now) and not self._last_error
+                    and self._release_started_at is None and self._settled_since is not None
+                    and (self._hold_record is None or self._plateau(now))
+                    and self._sample_time - self._settled_since >= self._ARRIVAL_S)
+
+    def _matched(self):
+        try:
+            return self._publisher is not None and self._publisher.IsMatched() is True
+        except Exception:
+            return False
+
+    def _power_ok(self):
+        # Only read the existing PAC cache here. Never put HTTP on the DDS loop.
+        if self._estop is None:
+            return False
+        try:
+            data = self._estop._data()
+            return data.get("fresh") is True and data.get("emergency_stop") is False
+        except Exception:
+            return False
+
+    def _poll_power(self):
+        # The ROS timer normally does this. On a DDS-only deployment it does
+        # not exist, so poll the same sensor off the control thread.
+        while not self._stop_event.is_set():
+            self._estop._refresh()
+            self._stop_event.wait(0.5)
 
     @classmethod
     def _ease(cls, progress: float) -> float:
@@ -1740,81 +2122,175 @@ class ArmControlPlugin:
         u = max(0.0, min(1.0, progress))
         return u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
 
+    def _cancel_takeover_locked(self, error):
+        # No publisher call yet. Do not start a hold or a release sequence.
+        self._path = None
+        self._pending_takeover["rejection"] = error
+        self._pending_takeover = None
+        self._active = self._streaming = self._terminal = False
+        self._clear_head()
+        self._target_q.clear()
+        self._seg_start.clear()
+        self._tolerances.clear()
+        self._seg_span = self._elapsed = 0.0
+        self._hold_q = self._current_q.copy()
+        self._seg_current = self._current_q.copy()
+        self._changed.notify_all()
+
     def _write_command(self, dt: float):
-        with self._lock:
-            if not self._state_ready.is_set() or self._hold_q is None:
-                return
+        with self._changed:
             now = time.monotonic()
-            active = self._active
-            streaming = self._streaming
-            soft_arms = self._soft_arms
-            release_started_at = self._release_started_at
-            targets = self._target_q.copy()
-            hold_q = self._hold_q.copy()
-
-            release_ratio = 0.0
-            finish_release = False
-            if release_started_at is not None:
-                release_ratio = min(1.0, (now - release_started_at) / self._RELEASE_SECONDS)
-                if release_ratio >= 1.0:
-                    # Publish one final complete command with zero arm gains;
-                    # stopping before this write would leave the prior PD
-                    # gains latched in the robot controller.
-                    finish_release = True
-            elif not active and not streaming:
+            if not self._active or self._last_error or self._writing:
                 return
-
-            # Sample a minimum-jerk blend between the pose commanded at the
-            # start of the current segment and the newest target.  The span is
-            # the longer of the configured transition and the shortest duration
-            # whose easing peak stays inside the velocity limit, so a full
-            # gesture eases over several seconds — and retargeting mid-motion
-            # starts from the current output rather than jumping back to the
-            # old start.
-            span = max(1e-6, self._seg_span)
-            eased = self._ease((now - self._seg_started_at) / span)
-            current_q = list(self._seg_current)
-            for index, start in self._seg_start.items():
-                current_q[index] = start + (targets[index] - start) * eased
-            self._seg_current = list(current_q)
-
+            if not self._fresh(now) or self._motor_flags:
+                self._fault("LowState unavailable, stale or faulted")
+                return
+            if not self._matched():
+                self._fault("rt/lowcmd has no matched reader")
+                return
+            if self._terminal and not self._power_ok():
+                self._fault("PAC power or emergency-stop status is unavailable or unsafe")
+                return
+            if self._last_write_at is not None and now - self._last_write_at > self._FRESH_S:
+                self._fault("LowCmd worker stalled")
+                return
+            release = self._release_started_at
+            ratio = min(1.0, (now - release) / self._RELEASE_SECONDS) if release is not None else 0.0
+            serial = self._segment_id
+            current = list(self._seg_current)
+            elapsed = self._elapsed
+            path = self._path
+            crossed = False
+            if release is None:
+                if self._terminal:
+                    # First frame holds the acquisition pose. Never make up
+                    # a late frame with a jump. Keep all axes on one timebase.
+                    if self._accepted_id == serial:
+                        elapsed += max(0.0, min(dt, 1.0 / self._rate_hz, now - self._last_write_at))
+                else:
+                    elapsed = max(0.0, now - self._seg_started_at)
+                if path is not None:
+                    if (isinstance(path, DualStopPath) and path.fresh_rest(now)
+                            and (len(path.events) not in path.CUES or len(path.events) in path.hand_done)):
+                        path.require_still(self)
+                    result = path.sample(elapsed, now, self._current_q)
+                    if isinstance(path, DualStopPath) and path.done and not path.hand_closed:
+                        self._cancel_air_hand()
+                        path.hand_closed = True
+                    if result is None:
+                        # Keep the last successfully written setpoint. A pause
+                        # must never mark the rest of this path as completed.
+                        elapsed = self._elapsed
+                    else:
+                        elapsed, values, crossed = result
+                        for i, value in zip(path.ids, values):
+                            current[i] = value
+                else:
+                    eased = self._ease(elapsed / self._seg_span)
+                    for i, start in self._seg_start.items():
+                        current[i] = start + (self._target_q[i] - start) * eased
+                # 头部独立平滑插值：与手臂路径并存，不覆盖手臂目标。
+                # 单帧推进量按控制周期上限累加：调度延迟只拉长运动时间，不追赶跳变。
+                if self._head_target:
+                    head_step = max(0.0, min(dt, 1.0 / self._rate_hz))
+                    self._head_elapsed = min(self._head_span, self._head_elapsed + head_step)
+                    head_u = (self._head_elapsed / self._head_span) \
+                        if self._head_span > 0 else 1.0
+                    head_eased = self._ease(head_u)
+                    for i, start in self._head_start.items():
+                        current[i] = start + (self._head_target[i] - start) * head_eased
+                    if head_u >= 1.0:
+                        self._head_start = {}
+                        self._head_target = {}
+                        self._head_done = True
+                for i in self._seg_start:
+                    if self._terminal and abs(current[i] - self._seg_current[i]) > self._TERMINAL_INCREMENT + 1e-10:
+                        self._fault("terminal increment exceeded")
+                        return
+            self._writing = True
         try:
             command = pnd_adam_msg_dds__LowCmd_(self._DOF)
             command.mode_pr = 0
-            for index, joint_name in enumerate(ADAM_PRO_JOINTS):
-                motor = command.motor_cmd[index]
-                motor.mode = 1
-                motor.q = current_q[index] if index in targets else hold_q[index]
-                motor.dq = 0.0
-                motor.tau = 0.0
-                kp, kd = self._pd_for_joint(joint_name)
-                is_arm = joint_name.startswith((
-                    "waist", "neck", "shoulder", "elbow", "wrist"))
-                arm_scale = 1.0
-                if is_arm and (soft_arms or release_started_at is not None):
-                    arm_scale = 1.0 - release_ratio
-                motor.kp = kp * arm_scale
-                motor.kd = kd
-                motor.ki = 0.0
-            self._publisher.Write(command)
-            self._writes += 1
-            self._last_error = None
-            if finish_release:
-                with self._lock:
-                    self._release_started_at = None
-                    self._active = False
-                    self._target_q.clear()
-                    self._soft_arms = True
+            for i, name in enumerate(ADAM_PRO_JOINTS):
+                motor = command.motor_cmd[i]
+                motor.mode, motor.q = 1, current[i]
+                motor.dq = motor.tau = motor.ki = 0.0
+                kp, motor.kd = self._pd_for_joint(name)
+                # Existing controller also releases waist and neck gains.
+                upper = name.startswith(("waist", "neck", "shoulder", "elbow", "wrist"))
+                motor.kp = kp * (1.0 - ratio if upper else 1.0)
+            with self._changed:
+                if (self._last_error or release != self._release_started_at
+                        or self._stop_event.is_set() or not self._active):
+                    self._writing = False
+                    self._changed.notify_all()
+                    return
+                # New feedback may arrive during frame construction. Recheck
+                # only on initial terminal acquisition, never mid-motion.
+                review = self._pending_takeover
+                if review is not None:
+                    error = self._ready_error() or self._measurement_error()
+                    if not error and "air_start" in review:
+                        _, names, ids, goals, _, _ = review["path"]
+                        if not DualStopPath.start_matches(names, [self._current_q[i] for i in ids],
+                                                          False, goals[0]):
+                            error = self._error("REVIEW_CHANGED", "Start changed before first write")
+                    if not error and not self._power_ok():
+                        error = self._error("POWER_UNCONFIRMED", "PAC changed before first write")
+                    if not error and (review["invalid"] or
+                                      time.monotonic() - review["created"] > self._REVIEW_SECONDS):
+                        error = self._error("REVIEW_CHANGED", "Expired or pose drifted before first write")
+                    if error:
+                        self._writing = False
+                        self._cancel_takeover_locked(error)
+                        return
+                    # Once a write is attempted, keep the existing SDK
+                    # failure path. Do not report an unconfirmed write as idle.
+                    self._pending_takeover = None
+            if self._publisher.Write(command) is not True:
+                raise RuntimeError("SDK Write did not return True")
         except Exception as exc:
-            self._last_error = f"rt/lowcmd write failed: {exc}"
+            with self._changed:
+                self._writing = False
+                self._fault(f"rt/lowcmd write failed: {exc}")
+            return
+        with self._changed:
+            self._writing = False
+            self._writes += 1
+            self._last_write_at = time.monotonic()
+            self._seg_current = current
+            self._elapsed = elapsed
+            if crossed:
+                path.crossed(self._current_q, self._tick, elapsed)
+                if path.pause_at == len(path.events) and not path.reason:
+                    self._target_q = {i: current[i] for i in path.ids}
+                    self._seg_span = elapsed
+            if release is not None and ratio >= 1.0:
+                self._release_started_at = None
+                self._active = self._streaming = self._terminal = False
+                self._path = None
+                self._target_q.clear()
+                self._seg_start.clear()
+                self._stop_event.set()
+            elif release is None and self._release_started_at is None and not self._last_error:
+                self._accepted_id = serial
+                if (elapsed >= self._seg_span and self._final_at is None
+                        and not (path and path.reason)):
+                    self._final_at = self._last_write_at
+            self._changed.notify_all()
 
     def _run(self):
-        self._read_initial_state()
         interval = 1.0 / self._rate_hz
         previous = time.monotonic()
         while not self._stop_event.wait(interval):
             now = time.monotonic()
-            self._write_command(min(0.1, now - previous))
+            try:
+                self._write_command(now - previous)
+            except Exception as exc:
+                with self._changed:
+                    self._writing = False
+                    self._fault(f"LowCmd worker failed: {exc}")
+                break
             previous = now
 
     # Grouped moves are the primary way an agent steers one body segment: a
@@ -1934,7 +2410,7 @@ class ArmControlPlugin:
                 f"关节限位见各字段 minimum/maximum。"
                 "通过 set_shoulder/set_elbow/set_wrist 选择部位，再设置该部位的一个或多个角度。"
                 "可选 duration_s 放慢动作，加速请求会被限速自动钳位。"
-                "前置条件：机器人已站立，且没有其它卡片正在占用上肢通道；"
+                "开发者模式下，首次调用会写入全身 31 个关节。先检查支撑和控制权。"
                 "执行前确认手臂活动范围内无人和障碍物。stop 会先按厂商顺序释放增益再停止下发。"
             ),
             "inputSchema": {
@@ -1948,135 +2424,508 @@ class ArmControlPlugin:
         }
 
     def start(self):
-        if self._thread is None or not self._thread.is_alive():
+        with self._lifecycle:
+            if self._last_error:
+                return self._error("ARM_FAULT", self._last_error)
+            if self._thread is not None and self._thread.is_alive():
+                return
             self._stop_event.clear()
-            self._thread = threading.Thread(target=self._run, daemon=True,
-                                            name="adam_arm_lowcmd")
+            if self._lowstate_sub is not None:
+                self._reader_thread = threading.Thread(target=self._poll_feedback,
+                                                       name="adam_arm_feedback", daemon=True)
+                self._reader_thread.start()
+            if self._estop is not None and self._estop._pub is None:
+                self._power_thread = threading.Thread(target=self._poll_power,
+                                                      name="adam_arm_power", daemon=True)
+                self._power_thread.start()
+            self._thread = threading.Thread(target=self._run, name="adam_arm_lowcmd", daemon=True)
             self._thread.start()
 
     def stop(self):
-        with self._lock:
-            if self._active or self._streaming:
-                self._release_started_at = time.monotonic()
-        # Give the official Kp ramp-down sequence a chance to reach zero.
-        deadline = time.monotonic() + self._RELEASE_SECONDS + 0.2
-        while time.monotonic() < deadline:
-            with self._lock:
-                if self._release_started_at is None:
-                    break
-            time.sleep(0.02)
-        self._stop_event.set()
-        if self._thread is not None and self._thread is not threading.current_thread():
-            self._thread.join(1.0)
-        self._thread = None
+        result = self._stop_and_wait(shutdown=True)
+        if not result["success"]:
+            logging.getLogger(__name__).error("Adam arm shutdown: %s", result["message"])
 
-    def _stop_and_wait(self):
-        """Stop action lifecycle: ramp gains down, then end lowcmd ownership."""
-        with self._lock:
-            if not (self._active or self._streaming):
-                return {"success": True, "state": "idle"}
-            self._release_started_at = time.monotonic()
-        deadline = time.monotonic() + self._RELEASE_SECONDS + 0.25
-        while time.monotonic() < deadline:
-            with self._lock:
-                releasing = self._release_started_at is not None
-            if not releasing:
-                break
-            time.sleep(0.02)
-        self._stop_event.set()
-        thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(1.0)
-        self._thread = None
-        with self._lock:
-            self._streaming = False
-            self._active = False
-        return {"success": True, "state": "idle",
-                "message": "Arm lowcmd control stopped after gain release"}
+    def _stop_and_wait(self, shutdown=False, expected_segment=None):
+        with self._lifecycle:
+            with self._changed:
+                if expected_segment is not None and (
+                        expected_segment != self._segment_id or not self._terminal):
+                    return self._error("ARM_CHANGED", "Terminal segment changed")
+                self._prepared = None
+                if self._pending_takeover is not None and not self._last_error:
+                    self._cancel_takeover_locked(self._error("ARM_INTERRUPTED", "Stopped before takeover"))
+                self._clear_head()
+                if not self._active and not shutdown and not self._last_error:
+                    return {"success": True, "state": "idle"}
+                if self._active and not self._last_error:
+                    self._cancel_air_hand()
+                    self._release_started_at = time.monotonic()
+                    self._changed.notify_all()
+                    if not self._changed.wait_for(
+                            lambda: not self._active or self._last_error,
+                            timeout=self._RELEASE_SECONDS + 0.5):
+                        self._fault("Final gain release write not confirmed")
+                self._stop_event.set()
+                self._changed.notify_all()
+            for thread in (self._thread, self._reader_thread, self._power_thread):
+                if thread is not None and thread is not threading.current_thread():
+                    thread.join(1.0)
+            with self._changed:
+                if any(t and t.is_alive() for t in (self._thread, self._reader_thread, self._power_thread)):
+                    self._fault("Worker shutdown not confirmed")
+                else:
+                    self._thread = self._reader_thread = self._power_thread = None
+                self._state_ready.clear()
+                self._sample_time = self._settled_since = None
+                self._speed_ok = False
+                if self._last_error:
+                    return self._error("RELEASE_UNCONFIRMED", self._last_error)
+                return {"success": True, "state": "idle", "message": "Final release frame written locally"}
 
     def _ready_error(self):
-        if self._publisher is None:
-            return {"success": False, "code": "DDS_UNAVAILABLE",
-                    "message": "rt/lowcmd publisher is unavailable"}
-        if not self._state_ready.is_set():
-            return {"success": False, "code": "LOWSTATE_UNAVAILABLE",
-                    "message": "Waiting for a complete rt/lowstate message in developer mode"}
-        if self._last_error:
-            return {"success": False, "code": "DDS_WRITE_FAILED", "message": self._last_error}
-        return None
+        with self._changed:
+            if self._last_error:
+                return self._error("ARM_FAULT", self._last_error)
+            if self._stop_event.is_set() or self._release_started_at is not None:
+                return self._error("ARM_STOPPING", "Arm writer stopped or releasing")
+            if not self._fresh(time.monotonic()):
+                return self._error("LOWSTATE_UNAVAILABLE", "A fresh complete LowState is required")
+            if self._motor_flags:
+                return self._error("MOTOR_STATUS", str(self._motor_flags))
+            if not self._matched():
+                return self._error("DDS_UNAVAILABLE", "No matched rt/lowcmd reader")
+            return None
 
-    def _set_targets(self, targets: dict[str, float],
-                     *, preferred_span: float | None = None,
-                     velocity_limit: float | None = None):
+    def _step_error(self, now, hold_segment=None, arrival="fixed"):
         error = self._ready_error()
         if error:
             return error
-        if not targets:
-            # Activating rt/lowcmd ownership without a single joint target
-            # would take the whole body away from whatever currently owns it
-            # and then hold every joint where it stands, which looks like a
-            # silent freeze to the caller.  Refuse instead.
-            return {"success": False, "code": "INVALID_ARGUMENT",
-                    "message": "no upper-body joints were selected"}
-        with self._lock:
-            target_q = self._target_q.copy()
-            target_q.update({self._joint_index(name): value
-                             for name, value in targets.items()})
-            # Start a new smooth segment from the pose currently being written
-            # (not from the previous target), so mid-motion retargets are
-            # continuous and the eased profile always ends exactly at the
-            # newest goal.
-            self._target_q = target_q
-            self._seg_start = {index: self._seg_current[index]
-                               for index in self._target_q}
-            self._seg_started_at = time.monotonic()
-            max_distance = 0.0
-            for index in self._target_q:
-                max_distance = max(
-                    max_distance,
-                    abs(self._target_q[index] - self._seg_current[index]),
-                )
-            # Budget for the easing peak, not the average: the shortest span
-            # whose midpoint stays at or below _MAX_VELOCITY_RAD_S is
-            # 1.875 * distance / velocity.  The configured transition remains a
-            # floor, so short moves are never quicker than the smoothing
-            # constant and long moves ease within the velocity limit.
-            # A caller may hand in a stricter velocity ceiling (semantic arm
-            # gestures use a slower one so a salute or a wave reads as calm
-            # rather than hurried).  When omitted the controller-wide limit
-            # applies, so the raw arm_control/waist/head cards keep their
-            # existing rhythm.
-            limit = (velocity_limit if velocity_limit is not None
-                     else self._MAX_VELOCITY_RAD_S)
-            peak_span = (self._EASE_PEAK_RATE * max_distance / limit)
-            if preferred_span is None:
-                self._seg_span = max(
-                    0.25, peak_span,
-                    self._DEFAULT_TRANSITION_SECONDS if max_distance > 0 else 0.25)
-            else:
-                # A caller-chosen duration may only ever slow a move down: the
-                # request is clamped up to the shortest span whose easing peak
-                # still respects _MAX_VELOCITY_RAD_S, so speed control can
-                # never defeat the limit the default policy enforces.  This is
-                # what makes a short, quick gesture such as a wave possible
-                # without punching through the velocity ceiling.
-                requested = max(0.1, float(preferred_span))
-                self._seg_span = (max(requested, peak_span)
-                                  if max_distance > 0 else 0.25)
-            self._release_started_at = None
-            self._active = True
-            self._streaming = True
-            self._soft_arms = False
-        # The worker may need one 20ms tick. This confirms the protocol write,
-        # not physical movement, which DDS does not acknowledge.
-        before = self._writes
-        deadline = time.monotonic() + 0.15
-        while self._writes <= before and time.monotonic() < deadline:
-            time.sleep(0.005)
-        if self._writes <= before:
-            return {"success": False, "code": "DDS_WRITE_FAILED",
-                    "message": self._last_error or "rt/lowcmd was not written"}
+        if not self._power_ok():
+            return self._error("POWER_UNCONFIRMED", "PAC emergency-stop state unknown, stale or active")
+        if self._active and not self._terminal:
+            return self._error("RESOURCE_BUSY", "Another upper-body action owns LowCmd")
+        if hold_segment is not None:
+            if (type(hold_segment) is not int or hold_segment != self._segment_id
+                    or self._phase(now) != "STABLE_OFFSET"):
+                return self._error("HOLD_UNAVAILABLE", "No eligible measured offset for this segment")
+        elif self._active and not self._target_q and self._head_done:
+            # 头-only 保持态：无需手臂到位判定，但必须按实测判断头部是否到位
+            error = self._measurement_error()
+            if error:
+                return error
+            if not self._head_at_target(now):
+                return self._error("OFFSET_WARNING",
+                                   "头部实测未到位，可继续 head_pitch 或手动调整")
+            return None
+        elif self._active and not self._settled(now):
+            phase = self._phase(now)
+            if phase == "INTERPOLATING":
+                return self._error("ARM_MOVING", "Previous interpolation is still in progress")
+            if phase == "STABLE_OFFSET":
+                return self._error(phase, "实测稳定但未到位。排除接触和故障后可单独预览 hold")
+            if phase == "OFFSET_WARNING" and arrival == "fixed":
+                return self._measurement_error()
+            return self._error(phase, "未达到实测到位条件，禁止追加目标。请查看 state")
+        return self._measurement_error()
+
+    def _measurement_error(self):
+        if not self._speed_ok:
+            axes = {ADAM_PRO_JOINTS[i]: round(math.degrees(v), 5)
+                    for i, v in self._over_speed.items()}
+            limits = {ADAM_PRO_JOINTS[i]: math.degrees(self._review_limits.get(i, self._QUIET_SPEED))
+                      for i in self._over_speed}
+            return {**self._error("NOT_STILL", "Latest 31-axis feedback exceeds the speed limit"),
+                    "tick": self._tick, "limit_deg_s": min(limits.values(), default=math.degrees(self._QUIET_SPEED)),
+                    "limits_deg_s": limits,
+                    "over_limit_deg_s": axes}
+        for controls in (ARM_JOINT_CONTROLS, HEAD_JOINT_CONTROLS, WAIST_JOINT_CONTROLS):
+            for _, name, lo, hi in controls.values():
+                if not lo <= math.degrees(self._current_q[self._joint_index(name)]) <= hi:
+                    return self._error("MEASURED_LIMIT", f"{name} outside card range")
         return None
+
+    def _head_at_target(self, now):
+        """头部到位判定：插值完成 + 实测在容差内 + 持续静稳。"""
+        if not self._head_done or not self._head_goal:
+            return False
+        if not self._fresh(now) or self._head_settled_since is None:
+            return False
+        if self._sample_time is None or self._sample_time - self._head_settled_since < self._ARRIVAL_S:
+            return False
+        return True
+
+    def _set_head(self, targets, preferred_span, angles):
+        """头部俯仰/偏航：与手臂 terminal 会话共享同一控制器，不竞争 rt/lowcmd。
+
+        手臂路径完成或保持时可平滑转头；未接管时做一次头-only 接管（保持其余关节）。
+        头部目标是独立的平滑插值，不覆盖手臂目标、也不被手臂路径重置。
+        """
+        with self._changed:
+            if not self._changed.wait_for(lambda: not self._writing, timeout=0.15):
+                return self._error("RESOURCE_BUSY", "Previous DDS write pending")
+            now = time.monotonic()
+            error = self._ready_error()
+            if error:
+                return error
+            if not self._power_ok():
+                return self._error("POWER_UNCONFIRMED",
+                                   "PAC emergency-stop status unknown, stale or active")
+            if self._active and not self._terminal:
+                return self._error("RESOURCE_BUSY", "Another upper-body action owns LowCmd")
+            if not self._thread or not self._thread.is_alive():
+                return self._error("ARM_STOPPED", "Start the feedback and writer threads first")
+            if self._active and self._target_q and not self._settled(now):
+                # 手臂轨迹仍在执行：明确拒绝，不触碰 _path/_segment_id/_elapsed
+                return self._error("ARM_MOVING", "手臂轨迹仍在执行，暂不支持并发转头")
+            if (self._active and self._path is not None
+                    and not self._path.done and self._path.reason is None):
+                return self._error("ARM_MOVING", "手臂轨迹仍在执行，暂不支持并发转头")
+            # 首次接管复用全身静稳/限位检查（速度超限会被拒绝）
+            error = self._measurement_error()
+            if error:
+                return error
+            if not self._active:
+                # 头-only 首次接管：持有当前全身姿态，进入 terminal 会话。
+                # 首帧从当前实测姿态连续开始，不设置 _accepted_id（由 writer 首帧后赋值）。
+                self._hold_q = self._current_q.copy()
+                self._seg_current = self._current_q.copy()
+                self._last_write_at = None
+                self._active = True
+                self._streaming = True
+                self._terminal = True
+                self._segment_id += 1
+                self._final_at = self._settled_since = None
+                self._elapsed = 0.0
+                self._fixed_arrival = False
+            # 头部目标独立于手臂状态：不重置 _segment_id/_final_at/_settled_since/_elapsed
+            self._head_start = {i: self._seg_current[i] for i in targets}
+            self._head_target = dict(targets)
+            self._head_goal = dict(targets)
+            self._head_elapsed = 0.0
+            self._head_done = False
+            self._head_settled_since = None
+            # 五次平滑峰值 1.875，单帧最大 _TERMINAL_INCREMENT（0.2°），据此自动最短时长
+            distance = max(abs(goal - self._head_start[i]) for i, goal in self._head_target.items())
+            limit = self._TERMINAL_INCREMENT * self._rate_hz
+            requested = (self._DEFAULT_TRANSITION_SECONDS if preferred_span is None
+                         else max(0.1, preferred_span))
+            self._head_span = (max(requested, self._EASE_PEAK_RATE * distance / limit)
+                               if distance else 0.25)
+            self._head_started_at = now
+            self._changed.notify_all()
+        return {"success": True, "state": "active", "action": "set_head",
+                "angles_deg": angles, "duration_s": self._head_span,
+                "protocol": "rt/lowcmd", "segment_id": self._segment_id}
+
+    def _prepare_path(self, args):
+        # Same localhost-only review/commit and same DDS publisher as manual steps.
+        fields = {"points", "first", "previous", "duration_s"}
+        dual = args.get("profile") == DualStopPath.PROFILE
+        generic_dual = args.get("profile") == GENERIC_DUAL_PROFILE
+        if dual or generic_dual:
+            fields.add("profile")
+        if set(args) - {"_tool_name"} != fields:
+            return self._error("INVALID_ARGUMENT", "Unexpected path arguments")
+        points, first = args["points"], args["first"]
+        if (type(first) is not int or first < 1 or not isinstance(points, list)
+                or not 1 <= len(points) <= ArmPath.MAX_POINTS):
+            return self._error("INVALID_ARGUMENT", "Expected 1-10 points and a positive row number")
+        names = tuple(k for k in ARM_JOINT_CONTROLS if dual or generic_dual or k.startswith("left_"))
+        ids = tuple(self._joint_index(ARM_JOINT_CONTROLS[k][1]) for k in names)
+        def read_row(row):
+            if (not isinstance(row, dict) or set(row) != set(names)
+                    or any(type(v) not in (float, int) for v in row.values())):
+                if dual or generic_dual:
+                    raise ValueError("Expected exactly 14 arm angles")
+                raise ValueError("Each point needs exactly seven left-arm absolute angles")
+            return tuple(_arm_target_radians(k, row[k])[1] for k in names)
+        try:
+            previous = read_row(args["previous"])
+            goals = [read_row(row) for row in points]
+            if dual:
+                if any(row[j] != goals[0][j] for row in goals for j, name in enumerate(names)
+                       if name.startswith("right_") or "wrist" in name):
+                    raise ValueError("Hold the right arm and wrists after the first point")
+            # The path planner bounds the interpolated velocity, even when
+            # adjacent user waypoints are far apart. Keep the start check below.
+            duration = args["duration_s"]
+            if type(duration) not in (float, int) or not 0 < duration <= 60:
+                raise ValueError("Expected seconds per point in (0, 60]")
+            if dual:
+                DualStopPath.validate(points, first, duration)
+        except (TypeError, ValueError, OverflowError) as exc:
+            return self._error("INVALID_ARGUMENT", str(exc))
+        with self._changed:
+            now = time.monotonic()
+            error = self._step_error(now)
+            if error:
+                return error
+            actual = tuple(self._current_q[i] for i in ids)
+            if self._active and self._target_q:
+                if (set(self._target_q) != set(ids) or
+                        any(abs(self._seg_current[i]-y) > math.radians(.00001)
+                            for i,y in zip(ids, previous))):
+                    return self._error("START_MISMATCH", "Previous commanded row does not match")
+            elif max(abs(x-y) for x,y in zip(actual, previous)) > self._MANUAL_TOL:
+                return self._error("START_MISMATCH", "Idle pose differs from the start reference")
+            if dual:
+                if (not DualStopPath.start_matches(names, actual, self._active, goals[0])
+                        or args["previous"] != (points[0] if self._active else DualStopPath.START)
+                        or (self._path and (not self._path.done or self._path.reason
+                                            or self._path.pause_at is not None))):
+                    return self._error("START_MISMATCH", "Need a separated start or completed dual hold")
+                if self._air_gesture is None:
+                    return self._error("HAND_UNAVAILABLE", "Need hand and hand_gesture")
+                try:
+                    hand_start = self._air_gesture.air_snapshot()
+                except ValueError as exc:
+                    return self._error("HAND_UNAVAILABLE", str(exc))
+            targets = {ADAM_PRO_JOINTS[i]: v for i,v in zip(ids, goals[-1])}
+            reply = self._review_step(targets, args["duration_s"], None, points[-1], "fixed")
+            if not reply.get("success"):
+                return reply
+            self._prepared["path"] = (first, names, ids, goals, dual, generic_dual)
+            if dual:
+                self._prepared["air_start"] = hand_start
+                reply.update(profile=DualStopPath.PROFILE, endpoint_limit_deg=DualStopPath.END_LIMIT_DEG,
+                             hand_cues={str(k): v for k, v in DualStopPath.CUES.items()})
+            elif generic_dual:
+                reply.update(profile=GENERIC_DUAL_PROFILE)
+            reply.update(path_api=1, first=first, points=[row.copy() for row in points],
+                         previous=args["previous"].copy(), seconds=args["duration_s"])
+            return reply
+
+    def _path_pulse(self, args):
+        with self._changed:
+            path = self._path
+            if (not path or args.get("step_id") != path.token or
+                    args.get("segment_id") != self._segment_id or not self._terminal):
+                return self._error("PATH_CHANGED", "Path token or owner changed")
+            now = time.monotonic()
+            path.pulse(now, args.get("pause") is True)
+            if (isinstance(path, DualStopPath) and not path.done and path.pause_at is None):
+                row = len(path.events)
+                if (self._ready_error() or not self._power_ok() or not self._active
+                        or self._last_error or self._release_started_at is not None):
+                    path.reason = dict(code="ARM_UNAVAILABLE", row=row)
+                elif not path.cue_due(now) or path.require_still(self):
+                    try:
+                        self._air_gesture.air_update(path, now)
+                    except Exception as exc:
+                        path.reason = dict(code="HAND_CHECK", row=row, detail=str(exc))
+            if isinstance(path, DualStopPath) and (path.done or path.pause_at is not None):
+                self._cancel_air_hand()
+            return self._joint_state()
+
+    def _prepare_step(self, args):
+        if "points" in args:
+            return self._prepare_path(args)
+        if "hold_segment" in args:
+            # Use the same localhost-only two-phase protocol. A hold cannot
+            # take a caller-supplied angle, custom speed or arbitrary duration.
+            if (set(args) - {"_tool_name"} != {"hold_segment"}
+                    or type(args["hold_segment"]) is not int):
+                return self._error("INVALID_ARGUMENT", "hold requires just an integer segment id")
+            with self._changed:
+                return self._review_step(None, self._HOLD_SPAN, args["hold_segment"])
+        arrival = args.get("arrival_mode", "fixed")
+        if arrival not in ("fixed", "precise"):
+            return self._error("INVALID_ARGUMENT", "arrival_mode must be fixed or precise")
+        raw = args.get("joints")
+        if not isinstance(raw, dict) or not raw:
+            return self._error("INVALID_ARGUMENT", "Provide at least one arm angle in degrees")
+        try:
+            if any(type(x) not in (float, int) for x in raw.values()):
+                raise ValueError("Each joint angle must be a number")
+            targets = dict(_arm_target_radians(k, v) for k, v in raw.items())
+            span, error = self._preferred_span(args)
+        except (ValueError, TypeError, OverflowError) as exc:
+            return self._error("INVALID_ARGUMENT", str(exc))
+        if error:
+            return error
+        with self._changed:
+            return self._review_step(targets, span, None, raw, arrival)
+
+    def _review_step(self, targets, span, hold_segment, raw=None, arrival="hold"):
+        now = time.monotonic()
+        error = self._step_error(now, hold_segment, arrival)
+        if error:
+            return error
+        offset = self._segment_id if self._phase(now) == "OFFSET_WARNING" else None
+        if hold_segment is not None:
+            i, = self._misses()
+            name = ADAM_PRO_JOINTS[i]
+            key = next(k for k, val in ARM_JOINT_CONTROLS.items() if val[1] == name)
+            targets = {name: self._current_q[i]}
+            raw = {key: math.degrees(self._current_q[i])}
+        token = uuid.uuid4().hex
+        self._prepared = {
+            "token": token, "created": now, "tick": self._tick, "pose": self._current_q.copy(),
+            "targets": targets, "span": span, "invalid": False,
+            "hold_segment": hold_segment, "quiet_since": self._quiet_since, "arrival": arrival,
+            "offset_segment": offset, "offset_axes": tuple(self._misses()) if offset is not None else (),
+        }
+        return {"success": True, "step_id": token, "expires_s": self._REVIEW_SECONDS,
+                "joints_deg": raw.copy(), "initial_takeover": not self._active,
+                "hold_segment": hold_segment, "arrival_mode": arrival,
+                "offset_segment": offset,
+                "tolerance_deg": math.degrees(self._MANUAL_TOL) if arrival == "fixed" else None,
+                "snapshot": self._joint_state()}
+
+    def _commit_step(self, args):
+        with self._changed:
+            plan = self._prepared
+            if plan is None or args.get("step_id") != plan["token"]:
+                return self._error("UNKNOWN_STEP", "Step missing, already used or replaced")
+            if plan["offset_segment"] is not None and (
+                    type(args.get("confirm_offset")) is not int
+                    or args["confirm_offset"] != plan["offset_segment"]):
+                self._prepared = None
+                return self._error("REVIEW_CHANGED", "须确认本次预览显示的上一段偏差")
+            if plan["hold_segment"] is not None and (
+                    type(args.get("confirm_hold")) is not int
+                    or args["confirm_hold"] != plan["hold_segment"]):
+                self._prepared = None
+                return self._error("HOLD_UNCONFIRMED", "Separate hold confirmation required")
+            # Wait for evidence that the stream is live, without holding up
+            # the DDS reader or stop. A second confirmation cannot reuse it.
+            self._changed.wait_for(
+                lambda: self._prepared is not plan or
+                (self._tick != plan["tick"] and not self._writing), timeout=0.15)
+            if self._prepared is not plan:
+                return self._error("UNKNOWN_STEP", "Review superseded or invalidated")
+            self._prepared = None
+            if self._writing:
+                return self._error("RESOURCE_BUSY", "Previous write still pending")
+            return self._set_targets(plan["targets"], preferred_span=plan["span"], review=plan)
+
+    def _set_targets(self, targets: dict[str, float],
+                     *, preferred_span: float | None = None,
+                     velocity_limit: float | None = None, review=None):
+        if not targets:
+            return self._error("INVALID_ARGUMENT", "no upper-body joints were selected")
+        with self._changed:
+            if not self._changed.wait_for(lambda: not self._writing, timeout=0.15):
+                return self._error("RESOURCE_BUSY", "Previous DDS write pending")
+            now = time.monotonic()
+            if review is not None:
+                error = self._step_error(now, review["hold_segment"], review["arrival"])
+                if error:
+                    return error
+                offset = self._segment_id if self._phase(now) == "OFFSET_WARNING" else None
+                if offset != review["offset_segment"]:
+                    return self._error("REVIEW_CHANGED", "偏差状态已改变，请重新预览")
+                if (review["invalid"] or now - review["created"] > self._REVIEW_SECONDS
+                        or self._tick == review["tick"]):
+                    return self._error("REVIEW_CHANGED", "Expired, no new feedback or pose drifted")
+            else:
+                if self._terminal:
+                    return self._error("RESOURCE_BUSY", "Terminal owns the upper-body controller")
+                error = self._ready_error()
+                if error:
+                    return error
+            if not self._thread or not self._thread.is_alive():
+                return self._error("ARM_STOPPED", "Start the feedback and writer threads first")
+            if review and "air_start" in review:
+                _, names, ids, goals, _, _ = review["path"]
+                if not DualStopPath.start_matches(names, [self._current_q[i] for i in ids],
+                                                  self._active, goals[0]):
+                    return self._error("REVIEW_CHANGED", "Start left the separated range")
+                try:
+                    if self._air_gesture.air_snapshot() != review["air_start"]:
+                        return self._error("REVIEW_CHANGED", "Hand changed during review")
+                except ValueError as exc:
+                    return self._error("HAND_UNAVAILABLE", str(exc))
+            self._prepared = None
+            self._path = None
+            if review and "path" in review:
+                first, names, ids, goals, dual, generic_dual = review["path"]
+                start = self._seg_current if self._active else self._current_q
+                profile = DualStopPath if dual else ArmPath
+                extra = dict(requested=preferred_span, easing=self._ease,
+                             speed_limit=min(self._MAX_VELOCITY_RAD_S, self._TERMINAL_INCREMENT*self._rate_hz),
+                             peak_rate=self._EASE_PEAK_RATE) if dual else {}
+                self._path = profile(
+                    review["token"], first, names, ids, [start[i] for i in ids],
+                    [self._current_q[i] for i in ids], goals, preferred_span,
+                    min(self._MAX_VELOCITY_RAD_S, self._TERMINAL_INCREMENT*self._rate_hz),
+                    self._MANUAL_TOL, self._MIN_RESPONSE,
+                    self._PATH_LAG_LIMIT, period=1.0 / self._rate_hz, **extra)
+                if dual:
+                    self._path.right, self._path.hand_target, self._path.write_stamp = review["air_start"]
+                self._path.until = now + ArmPath.LEASE_S
+            self._terminal = review is not None
+            self._pending_takeover = review if not self._active else None
+            hold = review is not None and review["hold_segment"] is not None
+            self._fixed_arrival = review is not None and review["arrival"] == "fixed"
+            self._stage_locked(targets, preferred_span, velocity_limit, hold=hold)
+            if self._path:
+                self._seg_span = self._path.duration
+            serial = self._segment_id
+            self._changed.wait_for(
+                lambda: self._accepted_id == serial or self._segment_id != serial
+                or (review is not None and "rejection" in review)
+                or self._last_error or self._release_started_at is not None
+                or self._stop_event.is_set(), timeout=0.25)
+            if review is not None and "rejection" in review:
+                return review["rejection"]
+            if (self._segment_id != serial or self._release_started_at is not None
+                    or self._stop_event.is_set()):
+                return self._error("ARM_INTERRUPTED", "Segment superseded or stopped")
+            if self._accepted_id != serial or self._last_error:
+                self._fault("Timed out waiting for first LowCmd write")
+                return self._error("DDS_WRITE_FAILED", self._last_error)
+            if review is not None:
+                return {"success": True, "write_confirmed": True, "settled": False,
+                        "segment_id": serial, "span_s": self._seg_span, "protocol": "rt/lowcmd"}
+            return None
+
+    def _stage_locked(self, targets, preferred_span=None, velocity_limit=None, *, hold=False):
+        if not self._active:
+            self._hold_q = self._current_q.copy()
+            self._seg_current = self._hold_q.copy()
+            self._target_q.clear()
+            self._last_write_at = None
+        self._segment_id += 1
+        self._final_at = self._settled_since = None
+        self._quiet_since = None
+        self._quiet_bounds.clear()
+        self._hold_record = None
+        self._elapsed = 0.0
+        changed = {self._joint_index(name): value for name, value in targets.items()}
+        self._step_origin = {i: self._current_q[i] for i in changed}
+        if hold:
+            i, = changed
+            self._hold_record = {
+                "segment_id": self._segment_id - 1, "joint": ADAM_PRO_JOINTS[i],
+                "previous_target_deg": round(math.degrees(self._target_q[i]), 5),
+                "measured_deg": round(math.degrees(self._current_q[i]), 5),
+                "previous_settled": False,
+            }
+        self._target_q.update(changed)
+        self._seg_start = {i: self._seg_current[i] for i in self._target_q}
+        self._seg_started_at = time.monotonic()
+        distance = max(abs(goal - self._seg_start[i]) for i, goal in self._target_q.items())
+        limit = velocity_limit if velocity_limit is not None else self._MAX_VELOCITY_RAD_S
+        if self._terminal:
+            limit = min(limit, self._TERMINAL_INCREMENT * self._rate_hz)
+        requested = self._DEFAULT_TRANSITION_SECONDS if preferred_span is None else max(0.1, preferred_span)
+        self._seg_span = max(requested, self._EASE_PEAK_RATE * distance / limit) if distance else 0.25
+        for i, goal in self._target_q.items():
+            if hold:
+                if i in changed:
+                    self._tolerances[i] = self._HOLD_TOL
+            elif self._fixed_arrival:
+                self._tolerances[i] = self._MANUAL_TOL
+            elif i in changed:
+                delta = abs(goal - self._current_q[i])
+                self._tolerances[i] = (min(self._POSITION_TOL, delta / 2)
+                                       if self._terminal and delta >= math.radians(.02)
+                                       else self._POSITION_TOL)
+            elif self._terminal:
+                self._tolerances[i] = min(self._tolerances[i], self._POSITION_TOL)
+        self._active = self._streaming = True
 
     def _preferred_span(self, args: dict) -> tuple[float | None, dict | None]:
         """Parse the optional ``duration_s`` request into a target span.
@@ -2106,47 +2955,113 @@ class ArmControlPlugin:
             return self._seg_span
 
     def _joint_state(self) -> dict:
-        """Report the angles this card is writing, and how far from target.
-
-        These are commanded values, not measured ones: the card only reads
-        ``rt/lowstate`` once to capture its hold pose, so live joint feedback
-        stays on the ``joints`` and ``motor_state`` sensor cards.
-        """
-        with self._lock:
-            targets = dict(self._target_q)
-            commanded = list(self._seg_current)
-            span = self._seg_span
-            started_at = self._seg_started_at
-            active = self._active
-        max_error = 0.0
-        joints = {}
-        for control, (label, joint, minimum, maximum) in ARM_JOINT_CONTROLS.items():
-            index = self._joint_index(joint)
-            target = targets.get(index)
-            error = abs(target - commanded[index]) if target is not None else None
-            if error is not None:
-                max_error = max(max_error, error)
-            joints[control] = {
-                "label": label,
-                "commanded_deg": round(math.degrees(commanded[index]), 2),
-                "target_deg": (round(math.degrees(target), 2)
-                               if target is not None else None),
-                "error_deg": (round(math.degrees(error), 2)
-                              if error is not None else None),
-                "limits_deg": {"minimum": minimum, "maximum": maximum},
+        with self._changed:
+            now = time.monotonic()
+            fresh = self._fresh(now)
+            head_only = bool(not self._target_q and self._head_done)
+            tracking = bool(self._active and self._terminal
+                            and (self._target_q or head_only)
+                            and fresh and not self._last_error
+                            and self._release_started_at is None)
+            responses = (dict(self._responses()) if tracking and self._fixed_arrival
+                         and self._target_q else {})
+            phase = self._phase(now)
+            head_at_target = self._head_at_target(now) if head_only else False
+            if head_only:
+                # 头-only 保持态：按实测判断到位，明显未到位如实报 OFFSET_WARNING
+                phase = "AT_TARGET" if head_at_target else "OFFSET_WARNING"
+            offsets = set(self._misses()) if phase == "OFFSET_WARNING" else set()
+            worker = bool(self._thread and self._thread.is_alive())
+            block = self._step_error(now) if tracking else None
+            ready = tracking and worker and block is None
+            joints = {}
+            for key, (label, name, lo, hi) in ARM_JOINT_CONTROLS.items():
+                i = self._joint_index(name)
+                goal = self._target_q.get(i)
+                measured = self._current_q[i] if fresh else None
+                joints[key] = {
+                    "label": label,
+                    "measured_deg": round(math.degrees(measured), 5) if fresh else None,
+                    "speed_deg_s": (round(math.degrees(self._current_dq[i]), 5)
+                                    if fresh and self._current_dq is not None else None),
+                    "response": responses.get(i),
+                    "commanded_deg": (round(math.degrees(self._seg_current[i]), 5)
+                                      if self._active and self._last_write_at is not None else None),
+                    "target_deg": round(math.degrees(goal), 5) if goal is not None else None,
+                    "tolerance_deg": (round(math.degrees(self._tolerances[i]), 5)
+                                      if goal is not None else None),
+                    "error_deg": (round(math.degrees(abs(goal - measured)), 5)
+                                  if fresh and goal is not None else None),
+                    "limits_deg": {"minimum": lo, "maximum": hi},
+                }
+            head = {}
+            for key, (label, name, lo, hi) in HEAD_JOINT_CONTROLS.items():
+                i = self._joint_index(name)
+                measured = self._current_q[i] if fresh else None
+                head[key] = {
+                    "label": label,
+                    "measured_deg": round(math.degrees(measured), 5) if fresh else None,
+                    "commanded_deg": (round(math.degrees(self._seg_current[i]), 5)
+                                      if self._active and self._last_write_at is not None else None),
+                    "target_deg": (round(math.degrees(self._head_goal[i]), 5)
+                                   if i in self._head_goal else None),
+                    "at_target": (self._head_at_target(now) if self._head_goal else None),
+                    "tolerance_deg": round(math.degrees(self._HEAD_TOL), 5),
+                    "limits_deg": {"minimum": lo, "maximum": hi},
+                }
+            return {
+                "terminal_api": 1, "path_api": 1,
+                "dual_stop_profile": DualStopPath.PROFILE if self._air_gesture is not None else None,
+                "dual_final_stable": bool(isinstance(self._path, DualStopPath)
+                                           and len(self._path.events) == 9 and self._plateau(now)),
+                "path_control_hz": self._rate_hz,
+                "path_speed_deg_s": math.degrees(min(
+                    self._MAX_VELOCITY_RAD_S, self._TERMINAL_INCREMENT * self._rate_hz)),
+                "no_follow_policy": "warn",
+                "review_speed_limits_deg_s": {
+                    ADAM_PRO_JOINTS[i]: math.degrees(self._review_limits.get(i, self._QUIET_SPEED))
+                    for i in self._REVIEW_LEGS
+                } if fresh else None,
+                "path": self._path.report() if self._path else None,
+                "tracking_fault": self._tracking_fault,
+                "path_lag_limit_deg": round(math.degrees(self._PATH_LAG_LIMIT), 5),
+                "tracking_limit_deg": round(math.degrees(self._TRACKING_LIMIT), 5),
+                "state": ("error" if self._last_error else "releasing" if self._release_started_at
+                          else "active" if self._active else "idle"),
+                "owner": "terminal" if self._terminal else "card" if self._active else None,
+                "tracking_joint_count": (len(self._target_q) + (1 if head_only else len(self._head_target))),
+                "settled": (head_at_target if head_only else self._settled(now)),
+                # Completion is not an assertion of accuracy or permission to move.
+                # In fixed mode, a stable residual already has its own review handshake.
+                "segment_complete": bool(tracking and (
+                    phase == "AT_TARGET" or (self._fixed_arrival and phase == "OFFSET_WARNING"))),
+                "motion_phase": phase,
+                "offset_joints": [k for k, (_, name, _, _) in ARM_JOINT_CONTROLS.items()
+                                  if self._joint_index(name) in offsets] if offsets else [],
+                "arrival_mode": ("fixed" if self._fixed_arrival else
+                                 "hold" if self._hold_record else "precise") if tracking else None,
+                "within_tolerance": (head_at_target if head_only else not self._misses()) if tracking else None,
+                "moving": ((not head_at_target) if head_only else (self._final_at is None or any(
+                    abs(self._current_dq[i]) > self._ARRIVAL_SPEED for i in self._target_q)))
+                    if tracking else None,
+                "motion_observed": ((head_at_target) if head_only else
+                                    (True if self._path and self._path.observed else
+                                     "moved" in responses.values() if responses else None)),
+                "ready_for_next": ready,
+                "next_block": None if ready else (block or {"code": "ARM_STOPPED" if not worker else phase}),
+                "hold_record": dict(self._hold_record) if self._hold_record and self._active else None,
+                "segment_id": self._segment_id, "writes": self._writes,
+                "segment": {"span_s": round(self._seg_span, 4), "elapsed_s": round(self._elapsed, 4)},
+                "feedback_fresh": fresh, "lowstate_tick": self._tick if fresh else None,
+                "feedback_age_ms": (round(1000 * (now - self._sample_time), 2)
+                                    if self._sample_time is not None else None),
+                "feedback_error": None if fresh else self._feedback_error or "stale LowState",
+                "motor_flags": self._motor_flags.copy(), "last_error": self._last_error,
+                "dds_matched": self._matched(), "power_ok": self._power_ok(),
+                "worker_running": worker,
+                "joints": joints, "head": head,
+                "protocol": "rt/lowcmd", "angle_source": "rt/lowstate",
             }
-        tracking = len(targets)
-        return {
-            "state": "active" if active else "idle",
-            "tracking_joint_count": tracking,
-            "settled": bool(tracking) and max_error < math.radians(0.5),
-            "segment": {"span_s": round(span, 3),
-                        "elapsed_s": round(max(0.0, time.monotonic() - started_at), 3)},
-            "joints": joints,
-            "protocol": "rt/lowcmd",
-            "angle_source": "commanded (rt/lowcmd targets); measured feedback is on "
-                            "the joints and motor_state sensor cards",
-        }
 
     def _group_targets(self, action: str, args: dict) -> dict | None:
         """Resolve a grouped shoulder/elbow/wrist request into radian targets.
@@ -2177,15 +3092,15 @@ class ArmControlPlugin:
 
     def dispatch(self, action: str, args: dict) -> dict:
         if action == "start":
-            # A canvas stop tears the lowcmd worker down (_stop_and_wait sets
-            # the stop event and clears the thread).  A later start must bring
-            # the writer back, or every arm target fails DDS_WRITE_FAILED until
-            # the container restarts.  ``start`` is idempotent: it reuses a
-            # live thread and only spawns one when the previous one exited.
-            self.start()
-            return {"state": "ready"}
+            return self.start() or {"state": "ready"}
         if action == "stop":
-            return self._stop_and_wait()
+            return self._stop_and_wait(expected_segment=args.get("expected_segment"))
+        if action == "path_pulse":
+            return self._path_pulse(args)
+        if action == "prepare_step":
+            return self._prepare_step(args)
+        if action == "commit_step":
+            return self._commit_step(args)
         if action == "reset":
             error = self._ready_error()
             if error:
@@ -2208,6 +3123,30 @@ class ArmControlPlugin:
                     "protocol": "rt/lowcmd"}
         if action == "get_state":
             return self._joint_state()
+        if action == "head_state":
+            s = self._joint_state()
+            return {"success": True, "head": s.get("head"), "state": s.get("state"),
+                    "owner": s.get("owner"), "segment_id": s.get("segment_id"),
+                    "feedback_fresh": s.get("feedback_fresh")}
+        if action == "set_head":
+            try:
+                targets = {}
+                angles = {}
+                for control in HEAD_JOINT_CONTROLS:
+                    field = f"{control}_deg"
+                    if args.get(field) is None:
+                        continue
+                    joint, radians = _head_target_radians(control, args[field])
+                    targets[self._joint_index(joint)] = radians
+                    angles[control] = float(args[field])
+                if not targets:
+                    raise ValueError("provide at least one of yaw_deg or pitch_deg")
+            except (TypeError, ValueError) as exc:
+                return {"success": False, "code": "INVALID_ARGUMENT", "message": str(exc)}
+            span, span_error = self._preferred_span(args)
+            if span_error:
+                return span_error
+            return self._set_head(targets, span, angles)
         # Compound shoulder/elbow/wrist verbs land in the same segment as a
         # single-joint request, so they smooth together instead of racing.
         if action in self._GROUP_JOINTS:
@@ -2295,11 +3234,10 @@ class ArmControlPlugin:
                     "joints_set": len(targets), "duration_s": span,
                     "protocol": "rt/lowcmd"}
         if action == "info":
-            return {"state": "active" if self._active else "idle",
-                    "lowstate_ready": self._state_ready.is_set(),
-                    "dds_writer_ready": self._publisher is not None,
-                    "writes": self._writes, "last_error": self._last_error,
-                    "protocol": "rt/lowcmd"}
+            state = self._joint_state()
+            return {"state": state["state"], "lowstate_ready": state["feedback_fresh"],
+                    "dds_writer_ready": state["dds_matched"], "writes": state["writes"],
+                    "last_error": state["last_error"], "protocol": "rt/lowcmd"}
         return None
 
 
@@ -2993,6 +3931,8 @@ class HandPlugin:
             self._state_timeout_sec = 1.0
 
         self._hand_pub = dds_hand_pub
+        self._air_until = 0.
+        self._air_active = False
         self._state_cache = state_cache or HandStateCache()
         self._owns_state_cache = state_cache is None
         self._lock = threading.Lock()
@@ -3237,7 +4177,8 @@ class HandPlugin:
 
     def stop(self):
         with self._lock:
-            self._active = False
+            self._air_active = self._active = False
+            self._air_until = 0.
         with self._lifecycle_lock:
             thread = self._control_thread
             stop_event = self._control_stop_event
@@ -3300,8 +4241,20 @@ class HandPlugin:
             result["last_write_error"] = last_write_error
         return result
 
+    def _cancel_air(self):
+        with self._lock:
+            if self._air_active:
+                self._air_active = self._active = False
+                # Discard an incomplete hand ramp. Never turn it into a
+                # deferred target on a later action for the opposite hand.
+                self._command_positions = self._target_positions = None
+            self._air_until = 0.
+
     def _record_write_failure(self, message: str):
         with self._lock:
+            if self._air_active:
+                self._air_active = self._active = False
+                self._command_positions = self._target_positions = None
             self._last_write_ok = False
             self._last_write_at_ms = int(time.time() * 1000)
             self._last_write_error = message
@@ -3324,6 +4277,9 @@ class HandPlugin:
             ok = False
             error = str(exc)
         with self._lock:
+            if not ok and self._air_active:
+                self._air_active = self._active = False
+                self._command_positions = self._target_positions = None
             self._last_write_ok = ok
             self._last_write_at_ms = int(time.time() * 1000)
             self._last_write_error = error
@@ -3336,6 +4292,9 @@ class HandPlugin:
                 if stop_event.is_set():
                     break
                 with self._lock:
+                    if self._air_active and time.monotonic() >= self._air_until:
+                        self._air_active = self._active = False
+                        self._command_positions = self._target_positions = None
                     active = self._active
                     target = list(self._target_positions) if self._target_positions is not None else None
                     command = list(self._command_positions) if self._command_positions is not None else None
@@ -3360,11 +4319,13 @@ class HandPlugin:
                             self._wake_event.clear()
                         continue
                     with self._lock:
+                        if self._target_positions is None:
+                            continue  # An in-flight air gesture was cancelled.
                         self._command_positions = list(command)
                         if converged:
                             # Reached the target; stop actively writing to save
                             # CPU/bus until a new target arrives.
-                            self._active = False
+                            self._air_active = self._active = False
                 if self._wake_event.wait(period):
                     self._wake_event.clear()
                     if stop_event.is_set():
@@ -3406,6 +4367,9 @@ class HandPlugin:
         if result.get("state") not in ("ready",):
             return result
         with self._lock:
+            if self._air_active or time.monotonic() < self._air_until:
+                return {"error": "RESOURCE_BUSY", "state": "error",
+                        "message": "Supervised dual-arm batch owns the hand"}
             if self._command_positions is None:
                 # First activation: start ramping from the current state so the
                 # hand doesn't snap to the new target in one 400Hz step.
@@ -3611,6 +4575,89 @@ class HandGesturePlugin:
 
     def __init__(self, control: HandPlugin):
         self._control = control
+
+    def _air_read(self):
+        # Called only by the supervised RPC, never by the 50 Hz arm writer.
+        h = self._control
+        p = h._state_cache.snapshot(h._state_timeout_sec, strict=True) or {}
+        if (h._closed or not h._control_thread or not h._control_thread.is_alive()
+                or (h._control_stop_event and h._control_stop_event.is_set())
+                or not h._publisher_matched() or h._last_write_ok is False or h._last_write_error
+                or p.get("fresh") is not True or not 0 <= p.get("age_ms", 9999) < 250
+                or len(p.get("position", [])) != 12 or h._max_val != 1000
+                or self._shape_for("open_palm", "left") != [1000]*5+[0]
+                or self._shape_for("fist", "left") != [0,0,0,0,100,1000]):
+            raise ValueError("Hand worker, profile, publisher or feedback unavailable")
+        return p
+
+    def air_snapshot(self):
+        h = self._control
+        with h._lock:
+            pos = self._air_read()["position"]
+            if h._active or any(v is not None and v[6:] != pos[6:]
+                                for v in (h._target_positions, h._command_positions)):
+                raise ValueError("Hand busy or right hand would change")
+            return (pos[6:], None if h._target_positions is None else h._target_positions[:],
+                    h._last_write_at_ms)
+
+    def air_update(self, path, now):
+        # A single in-memory enqueue to the running hand card. Never start a
+        # worker, open a second writer, wait for fingers or accept a client ACK.
+        h = self._control
+        with h._lock:
+            p = self._air_read()
+            now = time.monotonic()
+            if now >= path.until:
+                raise ValueError("Expired arm heartbeat")
+            h._air_until = path.until
+            pos = p["position"]
+            if h._target_positions != path.hand_target or pos[6:] != path.right:
+                raise ValueError("Hand target or right feedback changed")
+            if path.hand is None:
+                if h._active or h._last_write_at_ms != path.write_stamp:
+                    raise ValueError("Another hand command was detected")
+                if not path.cue_due(now):
+                    return
+                row = len(path.events)
+                name = path.CUES[row]
+                if (h._command_positions is not None and h._command_positions[6:] != path.right):
+                    raise ValueError("Right hand ramp changed")
+                # The target and ramp are applied by the existing _control_loop.
+                # Seed from the measured hand, including unchanged right channels.
+                path.hand_target = self._shape_for(name, "left") + path.right
+                path.hand = dict(row=row, name=name, before=pos[:6], start=now,
+                                 stamp=p["received_at_ms"], samples=0)
+                h._command_positions = pos[:]
+                h._target_positions = path.hand_target[:]
+                h._air_active = h._active = True
+                h._wake_event.set()
+                return
+            pending = path.hand
+            if now - pending["start"] >= 3.0:
+                raise ValueError("Left hand did not confirm the gesture within 3 s")
+            if (h._active or h._command_positions != path.hand_target or h._last_write_ok is not True
+                    or (h._last_write_at_ms or 0) <= (path.write_stamp or 0)
+                    or p["received_at_ms"] <= max(pending["stamp"], h._last_write_at_ms)):
+                return
+            # Two different post-write samples. Clamped readings do not prove
+            # physical finger extension. An already-open 003 can stay at 1000.
+            opening = pending["name"] == "open_palm"
+            start = pending["before"][:4]
+            already = pending["row"] == 3 and min(start) >= 900
+            moved = all((x >= 900 and (already or x > b)) if opening else
+                        (x <= 500 and x < b) for x,b in zip(pos[:4], start))
+            pending["stamp"] = p["received_at_ms"]
+            pending["samples"] = pending["samples"] + 1 if moved else 0
+            if pending["samples"] < 2 or not path.fresh_rest(now):
+                return
+            path.write_stamp = h._last_write_at_ms
+            path.events[-1]["hand"] = dict(gesture=pending["name"], side="left",
+                                           before=pending["before"], after=pos[:6],
+                                           already_open=already, sample_ms=pending["stamp"],
+                                           last_write_ms=path.write_stamp)
+            path.hand_done.append(pending["row"])
+            path.hand = None
+
 
     def _shape_for(self, gesture: str, side: str) -> list[int]:
         """Return the six per-hand channel values for a gesture."""
@@ -3926,6 +4973,13 @@ class ZedCameraPlugin:
         self._photo_waiters = 0
         self._latest_rgb = None
         self._rgb_sequence = 0
+        # Raw one-shot RGB-D snapshot for vision-guided alignment. Uses the
+        # same capture loop, returns uncropped left colour + full-resolution
+        # depth millimetres together with the left intrinsics.
+        self._grab_condition = threading.Condition(self._lock)
+        self._grab_waiter = 0
+        self._latest_grab = None
+        self._grab_sequence = 0
         self._state = {
             "state": "idle",
             "available": False,
@@ -3957,7 +5011,17 @@ class ZedCameraPlugin:
             self._tool(
                 "camera_head",
                 "Adam ZED Mini left RGB image from the local Jetson ZED SDK",
-                self._topics["camera_head"], self._FORMATS["camera_head"]),
+                self._topics["camera_head"], self._FORMATS["camera_head"],
+                {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["grab", "start", "stop", "info"],
+                            "description": "grab returns one uncropped left RGB + full-resolution depth millimetres with left intrinsics",
+                        },
+                    },
+                }),
             self._tool(
                 "camera_depth",
                 "Adam ZED Mini depth image, zlib-compressed little-endian uint16 millimetres",
@@ -4383,6 +5447,44 @@ class ZedCameraPlugin:
                 now = time.monotonic()
 
                 with self._lock:
+                    grab_requested = self._grab_waiter > 0
+                if grab_requested and self._capture_active():
+                    try:
+                        status_rgb = camera.retrieve_image(image, sl.VIEW.LEFT, sl.MEM.CPU)
+                        status_depth = camera.retrieve_measure(depth, sl.MEASURE.DEPTH, sl.MEM.CPU)
+                        if (status_rgb != sl.ERROR_CODE.SUCCESS
+                                or status_depth != sl.ERROR_CODE.SUCCESS):
+                            raise RuntimeError(
+                                f"grab retrieve failed: rgb={status_rgb} depth={status_depth}")
+                        rgb = np.array(image.get_data(), copy=True)
+                        depth_m = np.array(depth.get_data(), copy=True)
+                        if rgb.ndim != 3 or rgb.shape[2] < 3:
+                            raise RuntimeError("grab RGB shape invalid")
+                        if depth_m.ndim == 3:
+                            depth_m = depth_m[:, :, 0]
+                        if depth_m.shape[:2] != rgb.shape[:2]:
+                            raise RuntimeError("grab RGB/depth dimensions differ")
+                        depth_mm = np.zeros(depth_m.shape, dtype=np.uint16)
+                        valid = np.isfinite(depth_m) & (depth_m > 0.0)
+                        depth_mm[valid] = np.clip(
+                            depth_m[valid] * 1000.0, 0.0, 65535.0).astype(np.uint16)
+                        with self._grab_condition:
+                            self._grab_sequence += 1
+                            self._latest_grab = {
+                                "rgb": rgb,
+                                "depth_mm": depth_mm,
+                                "width": int(image.get_width()),
+                                "height": int(image.get_height()),
+                                "timestamp_ms": int(time.time() * 1000),
+                                "intrinsics": self._state.get("left_intrinsics"),
+                                "sequence": self._grab_sequence,
+                            }
+                            self._grab_condition.notify_all()
+                    except Exception as exc:
+                        if self._capture_active():
+                            self._set_error(f"grab capture failed: {exc}")
+
+                with self._lock:
                     rgb_enabled = (
                         self._card_enabled["camera_head"]
                         or self._photo_waiters > 0)
@@ -4696,6 +5798,8 @@ class ZedCameraPlugin:
 
 
     def dispatch(self, action, args):
+        if action == "grab":
+            return self._grab(args)
         tool_name = args.get("_tool_name", action)
         if tool_name not in self._CARD_NAMES:
             return {"state": self._state.get("state", "idle")}
@@ -4733,6 +5837,53 @@ class ZedCameraPlugin:
         if action in ("info", tool_name):
             return self._card_response(tool_name)
         return {"state": self._state.get("state", "idle")}
+
+    def _grab(self, args):
+        """Return one uncropped left RGB + full-resolution depth (mm) snapshot."""
+        import base64
+        try:
+            timeout = max(0.2, min(float(args.get("timeout_s", 3.0)), 10.0))
+        except (TypeError, ValueError):
+            timeout = 3.0
+        # start() may call stop() to clean up a dead capture thread, and both
+        # take self._lock, so start the camera before holding the lock.
+        if not self._running:
+            self.start()
+        request_seq = self._grab_sequence
+        with self._grab_condition:
+            self._grab_waiter += 1
+        try:
+            deadline = time.monotonic() + timeout
+            grab = None
+            with self._grab_condition:
+                while (self._latest_grab is None
+                       or self._latest_grab["sequence"] <= request_seq):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._grab_condition.wait(min(0.05, remaining))
+                grab = self._latest_grab
+            if grab is None or grab["sequence"] <= request_seq:
+                return {"success": False, "code": "CAMERA_TIMEOUT",
+                        "message": "no fresh ZED frame"}
+            rgb = grab["rgb"]
+            return {
+                "success": True,
+                "width": grab["width"],
+                "height": grab["height"],
+                "rgb_channels": int(rgb.shape[2]) if rgb.ndim == 3 else 1,
+                "rgb_b64": base64.b64encode(rgb.tobytes()).decode("ascii"),
+                "depth_mm_b64": base64.b64encode(
+                    grab["depth_mm"].tobytes()).decode("ascii"),
+                "timestamp_ms": grab["timestamp_ms"],
+                "intrinsics": grab["intrinsics"],
+                "sequence": grab["sequence"],
+            }
+        finally:
+            with self._grab_condition:
+                self._grab_waiter -= 1
+                if self._grab_waiter <= 0:
+                    self._latest_grab = None
 
 
 # ---------------------------------------------------------------------------
@@ -5112,8 +6263,12 @@ class AdamDeviceBundle:
         )
         hand_enabled = plugins_cfg.get("hand", {}).get("enabled", True)
         hand_state_enabled = plugins_cfg.get("hand_state", {}).get("enabled", True)
+        hand_feedback_inverted = (
+            str(plugins_cfg.get("hand", {}).get("feedback_profile", "")).strip().lower()
+            == "adam_pro_inverted_1800"
+        )
         self._hand_state_cache = (
-            HandStateCache(dds_handstate_sub)
+            HandStateCache(dds_handstate_sub, invert_feedback=hand_feedback_inverted)
             if hand_enabled or hand_state_enabled else None
         )
 
@@ -5132,12 +6287,14 @@ class AdamDeviceBundle:
         # Physical emergency-stop sensor. This is intentionally read-only and
         # observes PAC actuator/RCU power; the software FSM remains STOP both
         # before and after Adam's physical emergency-stop button is pressed.
+        estop = None
         if plugins_cfg.get("estop", {}).get("enabled", True):
             p = EStopPlugin(
                 plugins_cfg.get("estop", {}), namespace, executor,
                 grpc_client=grpc_client,
             )
             self._plugins.append(p)
+            estop = p
 
         # The default LocoPlugin preserves the historic dashboard contract;
         # the RL variant exposes the full pnd.robot gRPC API.
@@ -5177,13 +6334,15 @@ class AdamDeviceBundle:
                 plugins_cfg.get("vision_capture", {}), camera_plugin))
 
         # HandPlugin and the read-only hand-state sensor share one DDS cache.
+        air_gesture = None
         if hand_enabled:
             p = HandPlugin(plugins_cfg.get("hand", {}), namespace, executor,
                            dds_hand_pub=dds_hand_pub,
                            state_cache=self._hand_state_cache)
             self._plugins.append(p)
             if plugins_cfg.get("hand_gesture", {}).get("enabled", True):
-                self._plugins.append(HandGesturePlugin(p))
+                air_gesture = HandGesturePlugin(p)
+                self._plugins.append(air_gesture)
 
         # Direct upper-body control is DDS-only and intentionally remains
         # available when ROS2 is absent or isolated on the Jetson.
@@ -5193,6 +6352,8 @@ class AdamDeviceBundle:
                 grpc_client=grpc_client,
                 dds_lowcmd_pub=dds_lowcmd_pub,
                 dds_arm_lowstate_sub=dds_arm_lowstate_sub,
+                air_gesture=air_gesture,
+                estop=estop,
                 variant=variant,
             )
             self._plugins.append(p)
