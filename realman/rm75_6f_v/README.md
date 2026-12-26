@@ -170,9 +170,16 @@ relying on Gen-4-only controller trajectory file APIs:
   return an actionable `RM75_TEACH_ENABLED=1` error instead of unknown-tool).
   For a PR image:
   `curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo RM75_TEACH_ENABLED=1 bash -s -- <image>`.
-- **Approach speed**: moves to and from the start pose use `rm_movej` at 5/8/10%
+- **Persistent data mount**: `deploy/service.yml` mounts
+  `${RM75_TEACH_DATA_DIR:-/opt/phanthy-motus/data/teach/realman}` read-write at
+  `/opt/phanthy-motus/data/teach/realman` nested inside the read-only
+  `/opt/phanthy-motus/data:ro` mount (Docker orders nested bind mounts by path
+  depth so the inner writable mount wins; `RM75_TEACH_DATA_DIR` changes only the
+  host-side directory, while the container path stays fixed to `config.yaml`).
+- **Approach & playback speed**: moves to and from the start pose use `rm_movej` at 5/8/10%
   (`slow`/`normal`/`fast`) and never exceed `safety.max_speed_percent`. Playback
-  itself follows the recorded speed and is bounded by the joint limits below.
+  defaults to `0.5x` (verified margin; `0.25x` and `1x` also available) and is
+  bounded by the joint limits below.
 - **Controller limits fail closed**: before entering drag or starting playback,
   `teach` reads `rm_get_joint_drive_min_pos` and `rm_get_joint_drive_max_pos`
   and intersects them with `JOINT_LIMITS_DEG`. Any read error or conflicting

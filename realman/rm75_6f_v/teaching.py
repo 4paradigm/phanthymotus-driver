@@ -45,6 +45,9 @@ JOINT_LIMITS_DEG = _hardware.JOINT_LIMITS_DEG
 JOINT_MAX_SPEED_DEG_S = _hardware.JOINT_MAX_SPEED_DEG_S
 JOINT_MAX_ACCEL_DEG_S2 = _hardware.JOINT_MAX_ACCEL_DEG_S2
 RealManSDKError = _hardware.RealManSDKError
+effective_joint_limits = _hardware.effective_joint_limits
+motion_deadline_seconds = _hardware.motion_deadline_seconds
+preflight_arm = _hardware.preflight_arm
 
 REST_SPEED_DEG_S = _trajectory.REST_SPEED_DEG_S
 SAMPLE_MS = _trajectory.SAMPLE_MS
@@ -331,8 +334,8 @@ class TeachPlugin:
                 "speed": {
                     "type": "string",
                     "enum": list(SPEED_TIERS),
-                    "default": "1x",
-                    "description": "回放速度档位（相对原录制速度）：0.25x、0.5x、1x（默认）（局部尖峰自动按机械臂速度/加速度上限保形时间缩放；默认上限为关节额定速度的 30%、加速度的 50%，超出部分会放慢）",
+                    "default": "0.5x",
+                    "description": "回放速度档位（相对原录制速度）：0.25x、0.5x（默认）、1x（局部尖峰自动按机械臂速度/加速度上限保形时间缩放；默认上限为关节额定速度的 30%、加速度的 50%，超出部分会放慢）",
                 },
                 "approach_speed": {
                     "type": "string",
@@ -563,56 +566,19 @@ class TeachPlugin:
             self.client.release()
 
     def _preflight(self, *, require_enabled: bool = True) -> dict:
-        state = self.client.call("rm_get_arm_all_state")
-        joint_errors = [int(v) for v in state.get("joint_err_code", [])]
-        if len(joint_errors) != 7 or any(joint_errors):
-            raise RuntimeError(f"joint error preflight failed: {joint_errors}")
-        arm_errors = state.get("err", {})
-        err_list = arm_errors.get("err", []) if isinstance(arm_errors, dict) else []
-        arm_error_codes = [int(v) for v in err_list if int(v) != 0]
-        if arm_error_codes:
-            raise RuntimeError(f"arm error preflight failed: {arm_error_codes}")
-        if require_enabled:
-            enabled = [int(v) for v in state.get("joint_en_flag", [])]
-            if len(enabled) != 7 or not all(enabled):
-                raise RuntimeError(f"all seven joints must be enabled: {enabled}")
-        return state
+        return preflight_arm(self.client, require_enabled=require_enabled)
 
     def _effective_limits(self) -> list[tuple[float, float]]:
         """Fail closed if real controller drive limits cannot be read or conflict with RM75 limits."""
-        raw_min = self.client.call("rm_get_joint_drive_min_pos")
-        raw_max = self.client.call("rm_get_joint_drive_max_pos")
-        if not isinstance(raw_min, (list, tuple)) or not isinstance(raw_max, (list, tuple)):
-            raise RuntimeError("controller did not return valid joint drive limit lists")
-        if len(raw_min) != len(JOINT_LIMITS_DEG) or len(raw_max) != len(JOINT_LIMITS_DEG):
-            raise RuntimeError(
-                f"controller did not return seven joint limits (min={len(raw_min)}, max={len(raw_max)})"
-            )
-        bounds: list[tuple[float, float]] = []
-        for index, ((o_low, o_high), raw_d_low, raw_d_high) in enumerate(
-            zip(JOINT_LIMITS_DEG, raw_min, raw_max), 1
-        ):
-            if isinstance(raw_d_low, bool) or isinstance(raw_d_high, bool):
-                raise RuntimeError(f"invalid boolean controller limit for joint{index}")
-            try:
-                d_low = float(raw_d_low)
-                d_high = float(raw_d_high)
-            except (TypeError, ValueError) as exc:
-                raise RuntimeError(f"non-numeric controller limit for joint{index}") from exc
-            if not math.isfinite(d_low) or not math.isfinite(d_high) or d_low > d_high:
-                raise RuntimeError(
-                    f"invalid controller drive limits for joint{index}: [{d_low}, {d_high}]"
-                )
-            low, high = max(o_low, d_low), min(o_high, d_high)
-            if not math.isfinite(low) or not math.isfinite(high) or low > high:
-                raise RuntimeError(
-                    f"conflicting controller limits for joint{index}: "
-                    f"drive [{d_low:g}, {d_high:g}] vs RM75 [{o_low:g}, {o_high:g}]"
-                )
-            bounds.append((low, high))
-        return bounds
+        return effective_joint_limits(self.client)
 
-    def _query_optional_joint_floats(self, method: str, *, raw_rpm_threshold: float) -> list[float] | None:
+    def _query_optional_joint_floats(
+        self,
+        method: str,
+        *,
+        raw_rpm_threshold: float,
+        log_units: bool = False,
+    ) -> list[float] | None:
         """Query 7 positive joint limits from controller, converting raw 0.001-RPM units if needed."""
         try:
             raw = self.client.call(method)
@@ -623,6 +589,7 @@ class TeachPlugin:
         if not isinstance(raw, (list, tuple)) or len(raw) != len(JOINT_LIMITS_DEG):
             return None
         parsed: list[float] = []
+        converted = False
         for item in raw:
             if isinstance(item, bool) or not isinstance(item, (int, float)):
                 return None
@@ -631,9 +598,11 @@ class TeachPlugin:
                 return None
             if val > raw_rpm_threshold:
                 # RealMan raw protocol stores 0.001 RPM (or 0.001 RPM/s); 1 RPM = 6 deg/s.
-                print(f"[rm75 teach] {method}: {val:g} read as 0.001 RPM units", flush=True)
+                converted = True
                 val *= 0.006
             parsed.append(val)
+        if converted and log_units:
+            print(f"[rm75 teach] {method}: detected 0.001-RPM units, converted to deg/s", flush=True)
         return parsed
 
     def _effective_kinematic_limits(self) -> tuple[list[float], list[float], dict]:
@@ -643,10 +612,20 @@ class TeachPlugin:
         deg/s^2 ([600, ...]). The 2000 / 10000 thresholds only convert legacy 0.001-RPM payloads
         and fail safe downward because the result is always intersected with rated RM75 limits.
         """
-        drive_speed = self._query_optional_joint_floats("rm_get_joint_drive_max_speed", raw_rpm_threshold=2000.0)
-        ctrl_speed = self._query_optional_joint_floats("rm_get_joint_max_speed", raw_rpm_threshold=2000.0)
-        drive_accel = self._query_optional_joint_floats("rm_get_joint_drive_max_acc", raw_rpm_threshold=10000.0)
-        ctrl_accel = self._query_optional_joint_floats("rm_get_joint_max_acc", raw_rpm_threshold=10000.0)
+        with self._lock:
+            log_units = self._cached_kinematic_meta is None
+        drive_speed = self._query_optional_joint_floats(
+            "rm_get_joint_drive_max_speed", raw_rpm_threshold=2000.0, log_units=log_units
+        )
+        ctrl_speed = self._query_optional_joint_floats(
+            "rm_get_joint_max_speed", raw_rpm_threshold=2000.0, log_units=log_units
+        )
+        drive_accel = self._query_optional_joint_floats(
+            "rm_get_joint_drive_max_acc", raw_rpm_threshold=10000.0, log_units=log_units
+        )
+        ctrl_accel = self._query_optional_joint_floats(
+            "rm_get_joint_max_acc", raw_rpm_threshold=10000.0, log_units=log_units
+        )
 
         eff_speed: list[float] = []
         eff_accel: list[float] = []
@@ -722,7 +701,7 @@ class TeachPlugin:
             args["name"] = self.store.normalize(args.get("name"))
             if not self.store.exists(args["name"]):
                 raise FileNotFoundError(f"trajectory not found: {args['name']}")
-            speed = args.get("speed", "1x")
+            speed = args.get("speed", "0.5x")
             approach = args.get("approach_speed", "slow")
             if type(speed) is not str or speed not in SPEED_TIERS:
                 raise ValueError(f"speed must be one of {', '.join(SPEED_TIERS)}")
@@ -1016,11 +995,7 @@ class TeachPlugin:
     # ── Trajectory motion & CANFD playback ───────────────────────────────────
 
     def _motion_deadline_s(self, start: list[float], target: list[float], speed_pct: int) -> float:
-        estimates = [
-            abs(b - a) / max(1e-3, max_spd * speed_pct / 100.0)
-            for a, b, max_spd in zip(start, target, JOINT_MAX_SPEED_DEG_S)
-        ]
-        return min(self.motion_timeout_s, max(20.0, max(estimates, default=0.0) * 3.0 + 10.0))
+        return motion_deadline_seconds(start, target, speed_pct, self.motion_timeout_s, min_seconds=20.0)
 
     def _move_joints(self, active: dict, target: list[float], speed_pct: int, stage: str) -> dict:
         """Execute bounded `rm_movej` to `target` with pause, cancel, and stall detection.

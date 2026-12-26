@@ -532,3 +532,70 @@ class ExclusiveSDKClient:
 
     def status(self):
         return self._client.status()
+
+
+def preflight_arm(client, *, require_enabled: bool = True) -> dict:
+    """Verify RM75 joint errors, controller errors, and optionally joint enable flags."""
+    state = client.call("rm_get_arm_all_state")
+    joint_errors = [int(value) for value in state.get("joint_err_code", [])]
+    if len(joint_errors) != len(JOINT_LIMITS_DEG) or any(joint_errors):
+        raise RuntimeError(f"joint error preflight failed: {joint_errors}")
+    arm_errors = state.get("err", {})
+    err_list = arm_errors.get("err", []) if isinstance(arm_errors, dict) else []
+    arm_error_codes = [int(value) for value in err_list if int(value) != 0]
+    if arm_error_codes:
+        raise RuntimeError(f"arm error preflight failed: {arm_errors}")
+    if require_enabled:
+        enabled = [int(value) for value in state.get("joint_en_flag", [])]
+        if len(enabled) != len(JOINT_LIMITS_DEG) or not all(enabled):
+            raise RuntimeError(f"all seven joints must be enabled before motion: {enabled}")
+    return state
+
+
+def effective_joint_limits(client) -> list[tuple[float, float]]:
+    """Intersect official RM75 limits with live controller drive limits; fail closed on invalid data."""
+    raw_min = client.call("rm_get_joint_drive_min_pos")
+    raw_max = client.call("rm_get_joint_drive_max_pos")
+    if not isinstance(raw_min, (list, tuple)) or not isinstance(raw_max, (list, tuple)):
+        raise RuntimeError("controller did not return valid joint drive limit lists")
+    if len(raw_min) != len(JOINT_LIMITS_DEG) or len(raw_max) != len(JOINT_LIMITS_DEG):
+        raise RuntimeError(
+            f"controller did not return seven joint limits (min={len(raw_min)}, max={len(raw_max)})"
+        )
+    bounds: list[tuple[float, float]] = []
+    for index, ((official_low, official_high), raw_low, raw_high) in enumerate(
+        zip(JOINT_LIMITS_DEG, raw_min, raw_max), 1
+    ):
+        if isinstance(raw_low, bool) or isinstance(raw_high, bool):
+            raise RuntimeError(f"invalid boolean controller limit for joint{index}")
+        try:
+            drive_low = float(raw_low)
+            drive_high = float(raw_high)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(f"non-numeric controller limit for joint{index}") from exc
+        if not math.isfinite(drive_low) or not math.isfinite(drive_high) or drive_low > drive_high:
+            raise RuntimeError(f"invalid controller limits for joint{index}: [{drive_low}, {drive_high}]")
+        low, high = max(official_low, drive_low), min(official_high, drive_high)
+        if not math.isfinite(low) or not math.isfinite(high) or low > high:
+            raise RuntimeError(
+                f"invalid controller limits for joint{index}: "
+                f"drive [{drive_low:g}, {drive_high:g}] vs RM75 [{official_low:g}, {official_high:g}]"
+            )
+        bounds.append((low, high))
+    return bounds
+
+
+def motion_deadline_seconds(
+    start,
+    target,
+    speed_percent: float,
+    max_motion_seconds: float,
+    *,
+    min_seconds: float = 30.0,
+) -> float:
+    """Compute a conservative joint-motion deadline from per-joint rated speeds."""
+    estimates = [
+        abs(expected - actual) / max(1e-3, maximum * speed_percent / 100.0)
+        for actual, expected, maximum in zip(start, target, JOINT_MAX_SPEED_DEG_S)
+    ]
+    return min(max_motion_seconds, max(min_seconds, max(estimates, default=0.0) * 3.0 + 10.0))

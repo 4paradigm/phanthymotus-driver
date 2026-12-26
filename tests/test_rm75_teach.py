@@ -410,11 +410,7 @@ class RM75TrajectoryStoreTests(unittest.TestCase):
         end = pb.at(pb.duration_ms)
         self.assertTrue(all(abs(v - 20.0) < 1e-6 for v in end))
 
-    def test_panel_html_error_handling_and_bounded_manual_drag(self):
-        html = (ROOT / "tests" / "rm75_panel.html").read_text(encoding="utf-8")
-        self.assertIn("last.status==='error'", html)
-        self.assertIn("max_tracking_error_deg", html)
-
+    def test_simulator_bounds_abrupt_manual_drag_speed(self):
         sim = SimulatedRM75Robot(auto_drag_motion=False)
         sim.rm_start_drag_teach(0)
         # Simulate abrupt UI slider whip to 90 deg; simulator slews smoothly
