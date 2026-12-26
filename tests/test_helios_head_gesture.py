@@ -138,9 +138,9 @@ def timed_session(monkeypatch, mock_head_socket):
 
 
 @pytest.mark.parametrize("action, args, expected_seconds", [
-    ("nod", {}, 4 * (0.9 + 0.45 + 2 + 0.9)),
-    ("scan", {}, 8 * 3.25 + (25 + 7 * 25.5) / 25 + 4 * 1.9),
-    ("shake", {"cycles": 5}, 4.25 + 9 * (2.25 + 1.5 * 50.5 / 25) + 4.27),
+    ("nod", {}, 4 * (0.9 + 0.45 + 0.15 + 2 + 0.9)),
+    ("scan", {}, 8 * 3.40 + (25 + 7 * 25.5) / 25 + 4 * 1.9),
+    ("shake", {"cycles": 5}, 4.40 + 9 * (2.40 + 1.5 * 50.5 / 25) + 4.42),
 ])
 def test_preflight_reserves_travel_dwell_and_one_inflight_renewal(monkeypatch, timed_session, action, args, expected_seconds):
     driver = enabled_driver()
@@ -182,7 +182,7 @@ def test_slow_renewal_never_spends_next_move_or_cleanup_time(monkeypatch, timed_
     timed_session.ensure_head_power.side_effect = use_remaining_power_time
     monkeypatch.setattr(head.asyncio, "wait_for", use_whole_window)
     asyncio.run(enabled_driver().execute([((25, 0), 0), ((0, 0), 0)], 25, threading.Event()))
-    assert limits == pytest.approx([4.25, 3.37 + 0.1])
+    assert limits == pytest.approx([4.40, 3.52 + 0.1])
     assert clock.monotonic() == pytest.approx(head.MAX_SEQUENCE_SECONDS)
 
 
@@ -741,7 +741,8 @@ def test_head_status_only_heartbeat_checks_ownership_before_move(mine):
         {"id": 1, "result": {"status": 0}},
         {"id": 2, "result": {} if mine is None else {"mine": mine}},
         {"id": 3, "result": {"status": 0}},
-        {"id": 4, "result": {"motion_mode": 1, "motion_active": 1}},
+        {"id": 4, "result": {"held": True, "mine": True}},
+        {"id": 5, "result": {"motion_mode": 1, "motion_active": 1}},
         {"method": head.PLAN, "params": feedback()[head.PLAN]},
         {"method": head.JOINT, "params": feedback()[head.JOINT]},
     ]
@@ -753,7 +754,7 @@ def test_head_status_only_heartbeat_checks_ownership_before_move(mine):
     expected = ["session/heartbeat", "session/status"]
     if mine is True:
         asyncio.run(session.move([0, 5], 25))
-        expected.extend(["robot/load_joint_waypoints", "robot/start_joint_waypoint_path"])
+        expected.extend(["robot/load_joint_waypoints", "session/status", "robot/start_joint_waypoint_path"])
         assert session.owned
     else:
         with pytest.raises(RuntimeError, match="控制权已转移"):
@@ -761,6 +762,58 @@ def test_head_status_only_heartbeat_checks_ownership_before_move(mine):
         assert not session.owned
     assert not session.motion_requested and not session.pending
     assert [call.args[0]["method"] for call in socket.send_json.await_args_list] == expected
+
+
+@pytest.mark.parametrize("event", ["lost", "broadcast", "missing", "invalid", "timeout",
+                                   "stop", "busy", "estop", "invalid_joint"])
+def test_head_rechecks_control_and_feedback_between_load_and_start(event, native_head):
+    frames = [
+        {"id": 1, "result": {"mine": True}},
+        {"id": 2, "result": {"status": 0}},
+    ]
+    status = {"mine": True, "held": True}
+    if event == "lost":
+        status["mine"] = False
+    elif event == "broadcast":
+        frames.append({"method": "session/control", "params": {"mine": False}})
+    elif event == "missing":
+        del status["held"]
+    elif event == "invalid":
+        status["mine"] = 1
+    elif event == "busy":
+        frames.append({"method": head.PLAN, "params": {**feedback()[head.PLAN], "global_active": 1}})
+    elif event == "estop":
+        frames.append({"method": head.ESTOP, "params": {"estop_active": True}})
+    elif event == "invalid_joint":
+        frames.append({"method": head.JOINT, "params": {"pos": {}}})
+    frames.append({"id": 3, "result": status})
+    cancelled = threading.Event()
+
+    async def receive(timeout):
+        if socket.send_json.await_count == 3:
+            assert 0 < timeout <= head.LEASE_INTERVAL_S
+            if event == "stop":
+                cancelled.set()
+            if event == "timeout":
+                raise asyncio.TimeoutError
+        return frames.pop(0)
+
+    socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(side_effect=receive))
+    session = InexHeadSession(socket, cancelled)
+    session.owned = True
+    session.queue_host = "inex.test"
+    session.state = {k: (time.monotonic(), v) for k, v in feedback().items()}
+    with pytest.raises((RuntimeError, asyncio.TimeoutError)):
+        asyncio.run(session.move([10, 0], 25))
+    assert session.load_state == "loaded" and not session.motion_requested
+    assert not session.pending
+    if event in ("lost", "broadcast"):
+        assert not session.owned
+        asyncio.run(session.close())
+        native_head.stdin.write.assert_not_called()
+    assert [c.args[0]["method"] for c in socket.send_json.await_args_list] == [
+        "session/heartbeat", "robot/load_joint_waypoints", "session/status",
+    ]
 
 
 def test_scan_dwell_renews_lease_until_operator_takes_over(monkeypatch):
@@ -991,12 +1044,13 @@ def test_head_uncertain_start_requires_halt_before_release(reply):
     readings = feedback()
     frames = [
         {"id": 1, "result": {"mine": True}}, {"id": 2, "result": {"status": 0}},
-        {"id": 3, "result": reply}, {"id": 4, "result": {"motion_mode": 0, "motion_active": 0}},
+        {"id": 3, "result": {"mine": True, "held": True}},
+        {"id": 4, "result": reply}, {"id": 5, "result": {"motion_mode": 0, "motion_active": 0}},
         {"method": head.PLAN, "params": readings[head.PLAN]},
         {"method": head.JOINT, "params": readings[head.JOINT]},
         {"method": head.PLAN, "params": readings[head.PLAN]},
         {"method": head.JOINT, "params": readings[head.JOINT]},
-        {"id": 5, "result": {}}, {"id": 6, "result": {"mine": False}},
+        {"id": 6, "result": {}}, {"id": 7, "result": {"mine": False}},
     ]
     socket = Mock(send_json=AsyncMock(), receive_json=AsyncMock(side_effect=frames))
     session = InexHeadSession(socket, threading.Event())
@@ -1006,7 +1060,7 @@ def test_head_uncertain_start_requires_halt_before_release(reply):
         asyncio.run(session.move([10, 0], 25))
     asyncio.run(session.close())
     assert [c.args[0]["method"] for c in socket.send_json.await_args_list] == [
-        "session/heartbeat", "robot/load_joint_waypoints", "robot/start_joint_waypoint_path",
+        "session/heartbeat", "robot/load_joint_waypoints", "session/status", "robot/start_joint_waypoint_path",
         "robot/halt", "session/release", "session/status",
     ]
 
@@ -1029,6 +1083,9 @@ def test_five_shakes_run_as_eleven_separate_non_looping_head_paths():
             assert params == {"part": 3, "speed_scale": 1.0, "waypoints": [{"joints": target, "blend_deg": 0}]}
             loaded.append(target)
             result = {"status": 0}
+        elif method == "session/status":
+            assert len(loaded) == len(reached) + 1
+            result = {"mine": True, "held": True}
         else:
             assert method == "robot/start_joint_waypoint_path"
             assert params == {"part": 3, "loop": 0}
@@ -1154,6 +1211,9 @@ def test_head_start_and_halt_use_controller_deadlines_without_slowing_heartbeat(
             assert timeout is None
             assert params == {"part": 3, "waypoints": [{"joints": [25, 0], "blend_deg": 0}], "speed_scale": 1.0}
             return {"status": 0}
+        if method == "session/status":
+            assert timeout == head.LEASE_INTERVAL_S
+            return {"mine": True, "held": True}
         assert timeout == 2
         if method == "robot/start_joint_waypoint_path":
             assert params == {"part": 3, "loop": 0}
@@ -1167,7 +1227,7 @@ def test_head_start_and_halt_use_controller_deadlines_without_slowing_heartbeat(
     asyncio.run(session.move([25, 0], 25))
     asyncio.run(session.request_halt())
     assert [call.args[0] for call in session.rpc.await_args_list] == [
-        "session/heartbeat", "robot/load_joint_waypoints", "robot/start_joint_waypoint_path", "robot/halt",
+        "session/heartbeat", "robot/load_joint_waypoints", "session/status", "robot/start_joint_waypoint_path", "robot/halt",
     ]
 
 
@@ -1303,6 +1363,7 @@ def test_stop_confirmation_does_not_wait_for_lease_or_acp(
     ("halt_rejected", "already_powered"),
     ("halt_timeout", "already_powered"),
     ("halt_bad_status", "already_powered"),
+    ("transfer_before_return", "already_powered"),
     ("transfer", "already_powered"),
     ("on_interrupt_motion", "already_powered"),
     ("on_interrupt_all", "already_powered"),
@@ -1361,6 +1422,8 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
                 result = {"held": False, "mine": False}
                 if "robot/load_joint_waypoints" in sent and "session/release" not in sent:
                     result = {"held": True, "mine": True}
+                    if interrupt == "transfer_before_return" and sent.count("robot/load_joint_waypoints") == 2:
+                        result["mine"] = False
                 if "session/release" in sent:
                     if release_error == "still_held":
                         result = {"held": True, "mine": True}
@@ -1431,7 +1494,7 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
                 motions.append(self.loaded)
                 self.loaded = None
                 result = {"motion_active": 1, "status": 0}
-                if interrupt:
+                if interrupt and interrupt != "transfer_before_return":
                     schema = driver.get_tool()["inputSchema"]
                     assert "nod" in schema["x-completion"]["actions"]
                     if interrupt == "transfer":
@@ -1487,13 +1550,17 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
     failure = {"rejected": "上电失败", "estop_on_power": "Emergency stop",
                "outside_limits": "超出 iNex 允许范围",
                "boolean_position": "Invalid iNex joint feedback"}.get(power_case)
-    if interrupt == "transfer":
+    if interrupt in ("transfer", "transfer_before_return"):
         assert status == receipt["state"] == "error"
         assert "控制权已转移" in receipt["error"]
-        assert "未确认头部停止" in receipt["error"]
         assert driver.dispatch("stop", {}) == {"state": "error", "error": receipt["error"]}
         assert driver.dispatch("info", {})["error"] == receipt["error"]
-        assert sent[-1] == "robot/start_joint_waypoint_path"
+        if interrupt == "transfer_before_return":
+            assert "未确认头部路点已清除" in receipt["error"]
+            assert sent[-2:] == ["robot/load_joint_waypoints", "session/status"]
+        else:
+            assert "未确认头部停止" in receipt["error"]
+            assert sent[-1] == "robot/start_joint_waypoint_path"
         assert motions == [[0, 12]]
         return
     if stops:

@@ -111,11 +111,13 @@ PARAMETERS = {
 
 
 def _move_timeout(distance_deg, speed_deg_s):
-    # Load precedes start. Only the start acknowledgement overlaps travel.
+    # Budget one lease interval for the post-load ownership round trip.
+    # Only the start acknowledgement overlaps travel.
     # Arrival feedback can be buffered during the last inline renewal.
     travel = distance_deg / speed_deg_s
     travel_window = travel + max(FEEDBACK_MAX_AGE_S, travel / 2)
-    return 2 * RENEWAL_TIMEOUT_S + RPC_TIMEOUT_S + max(RPC_REPLY_TIMEOUT_S, travel_window)
+    return (2 * RENEWAL_TIMEOUT_S + RPC_TIMEOUT_S + LEASE_INTERVAL_S
+            + max(RPC_REPLY_TIMEOUT_S, travel_window))
 
 
 def _motion_values(action, args):
@@ -449,6 +451,17 @@ class InexHeadSession(InexSocketSession):
         if self.check():
             raise RuntimeError("iNex planner became busy during head waypoint load")
         self.head_angles_deg()
+        # A takeover can race the load acknowledgement. Do not start a new
+        # segment on the pre-load heartbeat while a control event is buffered.
+        status = await self.rpc("session/status", {}, timeout=LEASE_INTERVAL_S)
+        if not self.owned or status.get("mine") is False:
+            self.control_transferred()
+        if status.get("mine") is not True or status.get("held") is not True:
+            raise InexRpcError("Cannot verify head control before waypoint start")
+        # The status round trip may itself have delivered a stop or new feedback.
+        if self.check():
+            raise RuntimeError("iNex planner became busy before head waypoint start")
+        self.head_angles_deg()
         started = time.monotonic()
         # From the first start attempt, even a lost reply requires braking.
         self.load_state = None
@@ -555,7 +568,10 @@ class InexHeadSession(InexSocketSession):
         if self.acquire_unconfirmed:
             await self._reconcile_acquire()
         if not self.owned:
-            # A takeover ends our authority, not necessarily the motion.
+            # The WebSocket client's request_halt requires ownership. The halt
+            # addresses a partition, not our action. Bypassing this guard after
+            # a takeover could brake the new owner's move.
+            # control_transferred reports unconfirmed motion/queue cleanup.
             return
         failures = []
         try:
