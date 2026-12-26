@@ -33,6 +33,69 @@
 
 控制链使用独立1秒HTTP超时，不继承通用50秒worker超时。ControlSink看门狗回调仅清零本地指令、标记待停；Drive/Stop/ObserveStatus在控制锁外通过单一I/O通道顺序执行。stop/pause先标记暂停/终止，再至多等待I/O锁150ms；已阻塞则返回stop_outcome_unconfirmed并保留资源。获得通道后Stop和状态查询各受1秒传输超时限制，线程退出检查200ms；未确认停车/线程退出前不释放资源，需重试stop。info不等待生命周期锁；配置和resume不能绕过未完成停车。硬件Drive仍带100ms看门狗和绝对过期时间；HTTP超时并不能取消已经送到板端的RPC，不将超时解释为停车完成。
 
+### loco_servo — Navi 连续速度控制
+
+这是独立的单实例执行卡。为兼容已有画布，保留 `base_servo` 的注册、参数和连线。两张卡默认空跑，**每个画布只接一张底盘速度执行卡**。两卡复用底盘描述和控制锁。新卡要求按会话核对回执并支持显式交权，旧卡保留原有启停流程。`base_drive` 继续负责定时、定距和定角度动作，感知、路径决策和避障由上游提供。
+
+#### 接线与启动
+
+1. 在左侧 Y1 工具列表搜索 `loco_servo`，从工具旁的齿轮进入共享配置。第一次保留 `dry_run=true`。共享齿轮在项目运行期间锁定。需要持久保存时，先关闭智能控制，保存后重启项目。运行中的调整见下文。
+2. 将 Navi 的 `control/velocity` 输出接到本卡。将 `loco_state` 的第二口 `state/odom` 接回 Navi，按导航任务接好目标和深度等感知输入。本卡自行旁听同一 Y1 的里程计。
+3. 启动项目，点卡片右上角的「详情」查看模式、收帧、校验和输出速度。卡面只提供 `pause` 和 `resume`。调用 `info` 可查看完整的 `input_topic`、`control_interface`、限幅后的 `output` 与 `counts`。空跑不占用底盘，不调用准入、运动或停车接口。
+4. 关闭空跑后，启动项目只会返回 `state=ready`、`armed=false`、`awaiting_confirmation=true`。此时没有订阅速度流。**在已连线的画布上执行 `resume` 即申请本次实控，无需填写参数。** 执行前先确认现场安全及上游任务状态。通过原厂自主模式、静止、急停和故障检查后，底盘可能立即响应新指令。通过「详情」或 `info` 中的 `armed` 核对实控状态。只有本次准入后的新指令可生效。
+5. `pause` 取消等待或暂停并解绑订阅，中断钩子也调用它。关闭项目会调用 `stop`。有过运动指令时，须收到停车回执且原厂状态报告 `moving=false` 才可交权。停车超时或状态未知时保留占用，处理现场异常后重试暂停或停止，核对控制权已释放。若单独重启 Navi 导致序号重置，需暂停再恢复本卡，实控要重新确认。也可一起重启项目。回退时关闭项目，再将 Navi 的速度输出改接原卡，按原卡流程启动。
+
+#### 运行中调参和控制权交接
+
+- **画布配置**　空跑、速度档位、横移和转向限速、仅转向等设置均在左侧齿轮保存。`pause` 和 `resume` 均无参数表单。旧版画布若在恢复时附带调参字段，驱动会拒绝该请求，请刷新画布。保存、重放配置及启动项目均不会自动申请实控。
+- **调用约定**　画布启动时传入卡片 ID 和连线话题，单实例执行 `resume` 时自动附带同一 `input_topic`。这些元数据仅用于核对连线，不能验证调用者身份。其他客户端也能构造相同请求，应限制控制接口的访问。缺少上述画布上下文的旧客户端实控恢复仍须本次明确传入 `confirm_motion=true`。该字段不写入配置，显式传入其他值无法恢复实控。
+- **驱动即时调参**　通过 MCP 给 `loco_servo` 发送 `{"action":"config","speed_preset":"slow"}` 等配置。相同配置不打断控制，无效组合整批拒绝。运行中收紧限速、减小加速度或切到只转时，驱动清队列并停车，实控须确认停稳，随后仅接收配置变更后的新指令。保留当前来源和序号校验，从零重新加速。等待在途写入超时或停车失败时保留旧设置和控制权，先处理故障并重试暂停。
+- **需要重新确认的情况**　切换空跑模式会暂停。实控期间扩大运动范围、增加加速度、调整车身尺寸或最小速度时也会暂停。检查 `state`、`armed`，通过 `resume` 恢复。关闭空跑或保存设置不会自动取得实控权。
+- **Navi 重新协商**　驱动立即按新设置限幅，已启动的 Navi 沿用启动时读取的参数。`navi_restart_required=true` 表示当前控制接口与本卡启动时不同。需要让规划器采用新上限、阈值或车身尺寸时，先保存设置再一起重启项目。尤其在车身外缘扩大时，核对新尺寸已生效再恢复实控。
+- **自动交接**　`base_drive.move`、`base_drive.move_relative`、`controlled_spatial.navigate_to_pose` 和 `controlled_spatial.navigate_to_tag` 通过参数及运动确认检查后，可以请求实控中的新卡暂停。确认停止与释放后才能接管。相对移动在交接完成后读取里程计原点。交接期间拒绝第三方抢占，停车结果未知时不执行新动作。动作结束后伺服保持暂停，不重放旧速度。空跑只旁听。旧 `base_servo`、其他控制者和地图编辑沿用原有互斥规则。
+
+#### 参数与协议
+
+| 配置 | 行为 |
+|---|---|
+| `speed_preset` | `slow`、`normal`、`fast` 分别为 0.15、0.30、0.50 m/s。默认 normal。选择 `custom` 时使用 `max_linear_speed_mps`。所有档位都受本机 `base_drive` 平移上限约束。 |
+| `max_vy`、`wz_limit` | 分别限制横移（m/s）和转向（rad/s）。默认本机上限。`max_vy=0` 屏蔽横移。启用轴的原始请求越界时拒绝整帧。各轴均合法但斜向合速超档时，按比例缩小平移目标。切换方向时，中间输出也受合速上限约束。 |
+| `linear_acceleration`、`angular_acceleration` | 标称值 0.3 m/s²、0.6 rad/s²。协商步长取加速度除以期望频率，再与本轴最小有效速度取大值。转向同时覆盖原地和行进两项。较快的新帧按实际接收间隔缩短加速度预算，平移预算按速度变化方向分配，仍保留各轴标定步长。由 `ControlSink` 统一限步，显式零轴直接归零。标定后实际步长可能超过标称加速度对应的增量。 |
+| `rotate_only` | 开启后强制清零前后和横移，只保留转向。与 `dry_run` 一起提供给 Navi。 |
+| `min_vx`、`min_vy`、`min_wz`、`min_wz_moving` | 依次为前后、横移、原地转向和行进转向的实测最小有效速度，单位 m/s 或 rad/s。未标定保持全 0。非零值供 Navi 规划及步长计算，执行端不会把小目标抬高到阈值。见[真机记录与离线标定](LOCO_CALIBRATION.md)。 |
+| `footprint_half_width` | 默认声明 0.35 m（`estimate`），与当前 Navi 默认半宽对齐。避障余量由 Navi 另加。实控前核对导航姿态下中心线到左右最外缘的较大值，包含双臂、附件及载荷。显式填 0 时省略整个 footprint，沿用 Navi 自身默认值。 |
+| `turn_radius_m` | 从原地旋转中心到最远外缘的距离（m）。填 0 不声明。非零时必须填写半宽，且半径不小于半宽。 |
+| `footprint_source` | 车身尺寸共用一个来源。默认 `estimate`，厂商规格选 `vendor-spec`，所有已填尺寸都经当前姿态实测才选 `measured`。更换姿态、附件或载荷后须重新核对。 |
+
+输入为 Core 域 42 的 `std_msgs/String`，默认话题 `/actucore/navi/cmd`，画布接线提供的 `input_topic` 优先。协议为 `motus.control/1`，`mode=twist`，机身坐标系 `base_link`。六轴顺序为 `[vx, vy, vz, wx, wy, wz]`，只接受前后、横移和转向。转向使用 rad/s，区别于 `base_drive.move` 的度每秒。
+
+`ControlSink` 校验消息、时效、来源和序号。默认期望 10 Hz，速度下发上限 20 Hz。非零指令取最新帧，合法零速立即锁存停车，后续运动不能覆盖。刷新沿用原速度和截止时间。硬件看门狗超时也终止旧帧刷新。
+
+若同一运动来源发送了序号更新的全零指令，但指令或观测已过期，卡片仍将其计为拒绝和过期，同时执行本地保护（`stop_reason=expired_zero`）。清空待发运动、取消当前续发，拦截该来源迟到的旧序号。已下发过速度且未确认停车时，先执行 Stop 并检查 `moving=false`。未下发运动时无需请求底盘停车。后续新速度仍须通过完整校验，停车保护不授予控制权。
+
+#### 时限来源与待验边界
+
+以下是协议和配置依据，尚未在本机型实测链路延迟或停车距离。实际有效期取指令、观测和接收看门狗剩余时间的最小值。按[真机记录表](LOCO_CALIBRATION.md)核对各时钟、延迟分布和停稳结果后再评估这些值。
+
+| 时限 | 依据与检查方法 |
+|---|---|
+| 指令 TTL | [Navi 协商逻辑](https://github.com/4paradigm/phanthymotus/blob/ba1497597b15798c7829aa697de1c65f077b42da/actucore/plugins/control_stream/negotiate.py#L236-L255)取两个控制周期，至少 50 ms，最多到接收看门狗。离线回环 10 Hz 协商出 200 ms，降到 5 Hz 时为 300 ms。新卡通过 `rate.max_command_ttl_ms` 声明 300 ms 上限，超过上限的输入整帧拒绝。 |
+| 观测与接收 | 沿用 [Y1 原卡描述](base_servo.py)的观测上限 500 ms 和接收看门狗 300 ms。前者与 Navi 默认观测窗口一致，后者在默认频率下相当于 3 个周期。时间戳最多允许超前 50 ms。 |
+| 底盘 Drive | [base_drive 配置](config.yaml)默认 100 ms。最高写入频率 20 Hz，每 50 ms 最多刷新一次。新卡把本次配置值记在 `hardware_watchdog_ms`，worker 按实际剩余时长进一步缩短，少于 20 ms 不下发。成功回执的 `last_drive.watchdog_ms` 是发给厂商的时长，实际停稳时间需独立测量。 |
+
+#### 用 info 定位速度问题
+
+诊断接口仍兼容 `read` 别名。画布通过「详情」调用 `info`，仅展示摘要。
+
+- `counts.received / validated / dry_run_frames` 分别统计本次会话接收、校验通过和空跑校验通过的帧数。`coalesced` 统计被更新运动帧替换的数量。
+- `drive_calls` 统计发往 worker 的速度请求，包含刷新。`accepted` 只计成功回执，`applied` 只计成功的新运动帧。`rejected / expired / refused / rpc_errors` 分别跟踪输入拒绝、时效问题、后端拒绝和调用异常。时效拒绝也可能计入输入拒绝。`stop_calls` 是停车请求次数。
+- `last_command` 包含序号、观测及指令时间、接收时间、处理时间、排队耗时和限幅前后速度。`step_clamped` 表示共享限步生效，`vector_scaled` 表示合速约束生效。`last_drive` 显示最近一次请求、是否刷新、回执和往返时间。两者按 `seq` 关联。`stop_reason` 记录最近一次归零原因。若 10 Hz 时观测已过 420 ms，只剩 80 ms，下一帧到来前仍应停车。此时先排查上游延迟和时钟偏差。
+- `measured` 是最近一条有效的 `motus.odom/1` 机身速度，未知轴为 null。缺少有效反馈或样本超过 500 ms 时整项为 null。按时间戳对齐时检查 `clock_verified`。空跑拟输出、厂商接受和实车运动是三项独立证据。
+- `loco_state` 按共享的 `resolve_stamp_ms` 选择时间。原厂时钟可用且与外挂板相差不超过 2 秒时，`stamp_source=robot`。缺少有效时间或偏差过大时，`stamp_source=received`，使用外挂板首次收到该帧的时间。`vendor.timing` 保留原始采集时间和接收时间，`vendor.stamp_reason` 说明回退原因。接收时间无法反映上游传输延迟。
+- 500 ms 有效期同时受选用的时间戳和本机首收时间约束。读缓存、查询底盘状态或再次收到同一帧都不能延长有效期。原生 ROS 读取器依据递增的有效源时间戳去重，用本机单调时钟限制缓存年龄。该处理只影响里程计，速度指令和看门狗沿用原有时限。
+
+新卡与原卡、定距移动和原厂导航共用 Y1 的 MotionGate。实控需确认原厂导航空闲、底盘静止且处于正常自主模式。worker 用会话和递增序号拒绝迟到的写入。主进程和 worker 需要使用同一版镜像。此机制仅约束本驱动链路，其他控制终端仍需现场协调。
+
 ### arm_gesture
 
 `action`先选类别，画布按x-action-params显示该类别专属的预设下拉；只用驱动现有协议，不修改前端。类别为posture（16）、box_handling（39）、depalletize（22）、pick_place（45）、eef_cnc（15）、lift_planning（2）、maintenance（14），共153项，每项有中文名称，执行映射仍使用原厂avatar动作。
@@ -118,7 +181,7 @@ Y1地图本体由导航板原厂SLAM/MapRepository保存：stop_mapping调用Com
 | 卡片 | 输出 |
 |---|---|
 | imu | 最高30Hz data/json，向量和时间字段展开；全零协方差数组保留紧凑占位 |
-| laser_scan | 仿Kuavo的sensor/pointcloud：UInt8MultiArray，小端step=16/count头+float32 XYZI；另有原始JSON与LaserScan |
+| laser_scan | 首口为车体坐标系 `base_link` 点云，沿用 `sensor/pointcloud` 的小端 step=16/count 头和 float32 XYZI。第二口 JSON 和原生 LaserScan 保留雷达坐标系。 |
 | loco_state | 扁平当前位姿展示及chassis_*状态（2Hz查询）；另一端口为Navi motus.odom/1，保留body速度和odom源时间 |
 | joints | 按真实关节名展开position/velocity/effort/position_unit的data/json；同次测量另输出sensor/skeleton，未知值null |
 | battery / estop | 原生电池SoC/charging及急停反馈，未知单位不猜测 |
@@ -127,6 +190,19 @@ estop分别读取系统EStopControl、底盘Chassis及已发现关节的ObserveS
 | model | 镜像内真实URDF，见resource/README.md，不附大体积mesh |
 
 model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点；实时 skeleton 消息中 q 为米、手臂关节 q 为弧度。需要支持 prismatic 骨段和 URDF ZYX 旋转顺序的 Core（fix_joints_present）；不再将升降冻结为 fixed 快照或插入旋转补偿关节。升级后重新打开一次关节图加载原生模型，后续位置随实时消息更新，无需反复重载。
+
+## laser_scan 接入 Navi
+
+把 `laser_scan` 第一输出口 `/<ns>/state/laser_scan/points` 接到 Navi 的点云输入。第二口 `/<ns>/state/laser_scan` 供查看原始距离和角度，`/<ns>/scan` 保留原生 LaserScan。旧版首口按雷达光心输出，升级后请移除消费者中额外的雷达到车身变换，避免旋转两次。
+
+[优必选雷达说明](https://ihdev.ubtrobot.com/zh-cn/guides/system-services/hardware-control/lidar-sensors/)定义了光心坐标系、弧度角与米制有效量程。[Y1 设备标识](https://ihdev.ubtrobot.com/zh-cn/reference/cruzry1/hardware/lidar-2d/)为 `lidar-chassis-front`，实际 ROS 扫描帧为 `laser`。[随车关节模型](resource/cruzr_y1.urdf)的根节点是 `base_link`，没有雷达关节。雷达安装变换取自原厂 ROS 域的 `/tf_static` 或 `/tf`，只接受父帧 `base_link`、子帧 `laser` 的直接水平安装变换。驱动先转动每个有效点，再加安装平移，按[底盘坐标约定](https://ihdev.ubtrobot.com/zh-cn/guides/system-services/hardware-control/chassis/)输出 X 向前、Y 向左的点云。若原生帧已为 `base_link`，直接使用原值。
+
+### 静态核对
+
+1. 保持底盘静止，关闭运动控制。查看 `laser_scan.info`，确认 `clouds_published` 持续增长、`latest.points_frame_id=base_link`，并核对 `latest.mount_to_base` 的原始变换来源、米制平移和偏航角（弧度）。`scan_interface.rate_hz` 为配置的轮询频率。首口已经在车体坐标系，故 `scan_interface.mount_to_base` 声明 `x=y=yaw=0`、`source=chassis_sdk`。原厂雷达的物理安装偏移只在驱动中应用一次。
+2. 用位置已知的静止物体核对前、左、右的点云方向和距离。确认 Navi 的 `inputs.lidar` 指向首口、`lidar_age_ms` 持续更新。旧版 Core 即使未转发 `scan_info`，点云坐标仍已转换，Navi 可能保留未验证安装位置的限制。
+3. 缺失或无效的变换、过期的动态变换、未知帧和全无效量程都会暂停发布点云。`info.message` 说明原因，原始扫描仍可查看，新的有效扫描可恢复输出。没有点云时不能据此推断通道畅通。驱动不扩大车身过滤区，也不声明已验证整周覆盖。
+4. 对比距离前先确认测量起点。点云的 X 是相对 `base_link` 原点的前向距离。减去雷达安装平移 X 可得相对光心的前向分量，斜向测距还要计入横向偏移。Navi 的车头净距另取决于所配置的车身长度和轮廓。估计值不能替代实测外廓。
 
 ## ext_mic / speaker 主机桥
 

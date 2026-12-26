@@ -33,7 +33,7 @@ class MCPBindingTests(unittest.TestCase):
                 runtime.run_driver(__file__,'test-driver','test',lambda *args:[],**options)
                 self.assertEqual((expected,15751),server.call_args.args[0])
                 server.return_value.serve_forever.assert_called_once()
-                registration.assert_called_once_with(15751,config,'test-driver')
+                registration.assert_called_once_with(15751,config,'test-driver',refresh_event=None)
                 bundle.return_value.stop_all.assert_called_once()
                 ros.return_value.shutdown.assert_called_once()
 

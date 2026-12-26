@@ -23,6 +23,7 @@ def main():
     if not 1 <= args.port <= 65535 or not 0 < args.timeout <= 120:
         parser.error('port must be 1..65535 and timeout must be 0..120 seconds')
     from device import WorkerClient
+    from laser_mount import checked_mount
     from reader_process import ReaderProcess
     env = {'CRUZR_Y1_ROBOT_INTERFACE': args.interface,
            'CRUZR_Y1_ROBOT_IP': args.robot_ip, 'CRUZR_Y1_ROBOT_DOMAIN': str(args.domain),
@@ -48,10 +49,12 @@ def main():
                 assert odom.get('pose') and odom.get('twist'), 'odometry_fields_missing'
                 assert imu.get('angular_velocity') and imu.get('linear_acceleration'), 'imu_fields_missing'
                 assert scan.get('ranges'), 'laser_ranges_missing'
+                mount = checked_mount(scan, now=time.monotonic())
                 core = check_core(args.timeout) if args.check_core else 'not_requested'
                 health = client.health()
                 print(json.dumps({'health': health, 'core': core, 'scan_ranges': len(scan['ranges']),
                                   'odom_frame': odom.get('header', {}).get('frame_id'),
+                                  'laser_mount_to_base': mount,
                                   'scan_frame': scan.get('frame_id'), 'result': 'PASS'}, ensure_ascii=False))
                 return
             except Exception as exc:
@@ -86,7 +89,7 @@ def check_core(timeout):
         if name == 'laser_points':
             import struct
             step, count = struct.unpack_from('<II', bytes(message.data))
-            if step != 16 or len(message.data) != 8 + step * count:
+            if step != 16 or count == 0 or len(message.data) != 8 + step * count:
                 raise ValueError('pointcloud_preview_envelope_invalid')
         elif name != 'laser_scan':
             json.loads(message.data)  # Require actual JSON, not just a message.

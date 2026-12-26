@@ -102,7 +102,8 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual([.1, .2, None, None, None, .3], data["twist"])
         self.assertEqual("motus.odom/1", data["schema"])
         self.assertEqual(raw["pose"], data["pose"])
-        self.assertEqual(raw, {k: v for k, v in data["vendor"].items() if k != "timing"})
+        self.assertEqual(raw, {k: data["vendor"][k] for k in raw})
+        self.assertEqual("received", data["vendor"]["stamp_source"])
         self.assertEqual("state/odom", card.get_tool()["topic_out"][1]["format"])
         self.assertEqual(["vx", "vy", "wz"], card._state()["odom_interface"]["provides"])
 
@@ -239,6 +240,30 @@ class SkillLifecycleTests(unittest.TestCase):
         card = BuiltinSkillPlugin({}, worker, name, skill,
                                   gate=gate, notify=lambda *args: None)
         return card, worker, gate
+
+    def test_skill_name_and_user_settings_do_not_grant_servo_handover(self):
+        from cards import FactoryMotionPlugin
+        from unittest.mock import Mock
+        worker, gate, pause = MappingWorker({}), MotionGate(), Mock()
+        gate.bind_servo('servo', pause)
+        gate.claim('servo')
+        settings = {'allow_servo_handover': True}
+        nav = BuiltinSkillPlugin(settings, worker, 'controlled_spatial', 'Navigation', gate)
+        arm = FactoryMotionPlugin(settings, worker, gate)
+        category, preset = next((c['id'], p['id']) for c in arm.CATEGORIES
+                                for p in c['presets'] if not p.get('blocked_reason'))
+        with patch('cards.threading.Thread') as thread:
+            for card, action, fields in (
+                (nav, 'move_to', {'x': 1, 'y': 0, 'yaw': 0}),
+                (arm, category, {category + '_preset': preset}),
+            ):
+                with self.subTest(action=action):
+                    result = card.dispatch(action, {**fields, **settings, 'confirm_motion': True})
+                    self.assertEqual('base_busy:servo', result['error'])
+                    self.assertEqual('servo', gate.owner)
+            thread.assert_not_called()
+        pause.assert_not_called()
+        self.assertEqual([], worker.calls)
 
     def test_idle_lifecycle_for_all_skills_has_no_hardware_side_effects(self):
         for case in self.CASES:

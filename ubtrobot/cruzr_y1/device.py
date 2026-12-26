@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen, build_opener, HTTPSHandler, HTTPRedirectHandler
 
 from common.vendor_runtime import tool
+from laser_mount import checked_mount
 from telemetry import source_timing, camera_timing, set_message_stamp, display_fields
 
 
@@ -34,9 +35,14 @@ class WorkerClient:
             raise ValueError("worker timeout_s must be positive")
         self.base_url = base_url.rstrip("/")
         self.timeout_s = float(timeout_s)
-        self._transport = transport or self._http_transport
+        self._injected_transport = transport
+        self._transport = self._http_transport if transport is None else transport
         self._request_id = 0
         self._request_id_lock = threading.Lock()
+
+    def with_timeout(self, timeout_s: float) -> WorkerClient:
+        """Share an injected transport, but bind default HTTP to the new client."""
+        return WorkerClient(self.base_url, timeout_s, transport=self._injected_transport)
 
     def _http_transport(self, path: str, payload: dict | None):
         body = None if payload is None else json.dumps(payload).encode("utf-8")
@@ -757,7 +763,7 @@ class EstopSensorPlugin(_JsonSensorPlugin):
 
 class LidarSensorPlugin:
     PREFIX = "laser_scan"
-    DESCRIPTION = "Cruzr Y1 底盘前侧 2D 激光雷达 LaserScan。"
+    DESCRIPTION = "Cruzr Y1 前侧 2D 激光雷达，向 Navi 提供车体坐标系点云，另保留原始扫描。"
 
     def __init__(self, config, namespace, worker, ros2):
         self._namespace = namespace
@@ -775,6 +781,7 @@ class LidarSensorPlugin:
         self._node = None
         self._last_error = ""
         self._scans = 0
+        self._clouds = 0
         self._received_at = None
         self._last = {}
         self._lock = threading.RLock()
@@ -786,7 +793,7 @@ class LidarSensorPlugin:
 
     def _topics(self):
         return [{"topic": self._points_topic, "format": "sensor/pointcloud",
-                 "desc": "二维雷达扫描转 XYZ 点云，z=0；laser 坐标系，非三维雷达"},
+                 "desc": "Navi 点云 · base_link，X 向前，Y 向左，单位米。使用原厂底盘 TF 或原生 base_link 扫描。"},
                 {"topic": self._json_topic, "format": "data/json", "desc": "原始测距与角度，米/弧度"}]
 
     def _ensure_ros(self):
@@ -821,6 +828,7 @@ class LidarSensorPlugin:
             self._source_scan_key = None
             self._stop_event = threading.Event()
             self._running = True
+            self._last = {}
             self._received_at = None
             self._last_error = ""
             self._thread = threading.Thread(target=self._poll_loop,
@@ -871,7 +879,7 @@ class LidarSensorPlugin:
         msg.header = Header()
         now = time.time()
         set_message_stamp(msg.header, source_timing(scan))
-        msg.header.frame_id = str(scan.get("frame_id") or "lidar-chassis-front")
+        msg.header.frame_id = str(scan.get("frame_id") or "")
         for field in ("angle_min", "angle_max", "angle_increment", "time_increment",
                       "scan_time", "range_min", "range_max"):
             if scan.get(field) is not None:
@@ -891,17 +899,30 @@ class LidarSensorPlugin:
             raw.data = json.dumps({k: v for k, v in payload.items() if k != "points"},
                                   allow_nan=False, separators=(",", ":"))
             self._json_publisher.publish(raw)
-        if self._points_publisher is not None:
+        # A missing transform must never turn an optical-frame scan into an
+        # apparent base_link observation, including an empty "clear" cloud.
+        mount = None
+        error = ""
+        try:
+            mount = checked_mount(scan, now=time.monotonic())
+        except ValueError as exc:
+            error = str(exc)
+        if not error and not payload["valid_points"]:
+            error = "lidar_no_valid_returns"
+        if not error and self._points_publisher is not None:
             from std_msgs.msg import UInt8MultiArray
             from array import array
             cloud = UInt8MultiArray()
-            cloud.data = array('B', self.pointcloud_bytes(payload))
+            cloud.data = array('B', self.pointcloud_bytes(payload, mount))
             self._points_publisher.publish(cloud)
+            self._clouds += 1
         self._last = {"frame_id": msg.header.frame_id, "ranges": len(msg.ranges),
+                      "valid_points": payload["valid_points"], "mount_to_base": mount,
+                      "points_frame_id": "base_link" if not error else None,
                       "timestamp_ms": int(now * 1000)}
         self._scans += 1
         self._received_at = time.monotonic()
-        self._last_error = ""
+        self._last_error = error
 
     @staticmethod
     def scan_payload(scan):
@@ -924,28 +945,43 @@ class LidarSensorPlugin:
                 points.append({"x": value * math.cos(angle), "y": value * math.sin(angle)})
         return {"valid": True, "units": {"range": "m", "angle": "rad"},
                 "header": scan.get('header'), "timing": source_timing(scan),
-                "frame_id": scan.get("frame_id", "laser"), "angle_min": angle_min,
+                "frame_id": scan.get("frame_id", ""), "angle_min": angle_min,
                 "angle_increment": increment, "range_min": low, "range_max": high,
                 "ranges": ranges, "points": points, "valid_points": len(points)}
 
     @staticmethod
-    def pointcloud_bytes(payload):
-        # Same native envelope as kuavo5-w: uint32 step/count, then float32
-        # x/y/z/intensity. Distances stay in the actual laser frame, z=0.
-        import struct
+    def pointcloud_bytes(payload, mount):
+        # Apply the factory transform once, before the frame-less XYZI wire
+        # format. This also works with Core versions that omit scan_info.
         points = payload["points"]
-        return struct.pack('<II', 16, len(points)) + b''.join(
-            struct.pack('<ffff', p["x"], p["y"], 0., 0.) for p in points)
+        c, s = math.cos(mount["yaw"]), math.sin(mount["yaw"])
+        tx, ty, tz = mount["x"], mount["y"], mount["z"]
+        buf = bytearray(8 + 16 * len(points))
+        struct.pack_into('<II', buf, 0, 16, len(points))
+        for i, point in enumerate(points):
+            x, y = point["x"], point["y"]
+            struct.pack_into('<ffff', buf, 8 + 16*i,
+                             tx + c*x - s*y, ty + s*x + c*y, tz, 0.)
+        return bytes(buf)
 
     def _state(self):
         age = None if self._received_at is None else time.monotonic() - self._received_at
         state = "error" if self._last_error else "idle"
         if self._running and not self._last_error:
             state = "loading" if age is None else "stale" if age > 3 else "running"
+        # Core reads this once at startup. The factory chassis ROS interface
+        # supplies TF or native base_link scans. Only checked clouds reach this
+        # port, so its transform is always identity. The actual per-scan source
+        # and laser offset are in latest.mount_to_base, never reapplied by Navi.
         result = {"state": state, "age_s": age,
                   "topic_out": self._topics(),
+                  "scan_interface": {"schema": "motus.scan/1", "frame_id": "base_link",
+                                     "points_topic": self._points_topic, "rate_hz": self._hz,
+                                     "mount_to_base": {"x": 0., "y": 0., "yaw": 0.,
+                                                       "source": "chassis_sdk"}},
                   "native_topic": {"topic": self._topic, "type": "sensor_msgs/msg/LaserScan"},
-                  "scans_published": self._scans, "latest": self._last}
+                  "scans_published": self._scans, "clouds_published": self._clouds,
+                  "latest": self._last}
         if self._last_error:
             result["message"] = self._last_error
         return result
@@ -981,6 +1017,7 @@ def build_plugins(config: dict, namespace: str, ros2):
     from lift import LiftPlugin
     from chest_panel import ChestPanelPlugin
     from base_servo import BaseServoPlugin
+    from loco_servo import LocoServoPlugin
     from controlled_spatial import ControlledSpatial
     from spatial_map import SpatialMapPlugin
     from camera import CameraCard, StereoCameraCard
@@ -997,6 +1034,9 @@ def build_plugins(config: dict, namespace: str, ros2):
         cards.append(BaseDrivePlugin(plugins.get('base_drive', {}), worker, gate))
     if enabled('base_servo'):
         cards.append(BaseServoPlugin(plugins.get('base_servo',{}),plugins.get('base_drive',{}),namespace,ros2,worker,gate))
+    if enabled('loco_servo'):
+        cards.append(LocoServoPlugin(plugins['loco_servo'], plugins.get('base_drive', {}),
+                                     namespace, ros2, worker, gate))
     if enabled('arm_gesture'):
         cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))
     if enabled('camera'):

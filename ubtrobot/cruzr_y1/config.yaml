@@ -71,3 +71,20 @@ plugins:
     enabled: true
     expected_hz: 10
     dry_run: true
+  loco_servo:
+    enabled: true
+    expected_hz: 10
+    dry_run: true
+    speed_preset: normal
+    rotate_only: false
+    linear_acceleration: 0.3
+    angular_acceleration: 0.6
+    # 速度下限仅用实测值。全 0 时不向 Navi 声明最小速度。
+    min_vx: 0.0
+    min_vy: 0.0
+    min_wz: 0.0
+    min_wz_moving: 0.0
+    # 对齐 Navi 默认半宽（m），尚未实测。离线标定不会回写此值，避障余量由 Navi 另加。
+    footprint_half_width: 0.35
+    turn_radius_m: 0.0
+    footprint_source: estimate

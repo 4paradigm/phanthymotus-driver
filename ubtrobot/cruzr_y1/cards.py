@@ -8,7 +8,7 @@ import time
 import xml.etree.ElementTree as ET
 from uuid import uuid4
 
-from common.odom import build_interface, build_sample
+from common.odom import build_interface, build_sample, is_fresh, resolve_stamp_ms
 from telemetry import source_timing, display_fields
 from joint_contract import model_path, lift_identity
 from common.vendor_runtime import action_schema, tool
@@ -111,9 +111,19 @@ class LocoStatePlugin(_JsonSensorPlugin):
             return value if isinstance(value, (int, float)) and math.isfinite(value) else None
         values = [finite(linear.get("x")), finite(linear.get("y")), None,
                   None, None, finite(angular.get("z"))]
+        # A cached ROS sample must carry its original reader receipt. Older
+        # synchronous (non-caching) adapters may only have read-completion time.
+        if raw.get('source') == 'ros-adapter' and not isinstance(raw.get('timing'), dict):
+            raise ValueError('odom_reader_receipt_missing')
         timing = source_timing(raw)
-        sample = build_sample(stamp_ms=timing['stamp_ns'] // 1_000_000, twist=values,
-                              pose=raw.get("pose"), vendor={**raw, 'timing': timing})
+        receipt_ns, source_ns = timing.get('receipt_stamp_ns'), timing.get('source_stamp_ns')
+        if type(receipt_ns) is not int or receipt_ns <= 0:
+            raise ValueError('odom_reader_receipt_invalid')
+        stamp_ms, provenance = resolve_stamp_ms(
+            vendor_ms=source_ns // 1_000_000 if type(source_ns) is int else None,
+            received_ms=receipt_ns // 1_000_000)
+        sample = build_sample(stamp_ms=stamp_ms, twist=values, pose=raw.get("pose"),
+                              vendor={**raw, 'timing': timing, **provenance})
         # A separately received map pose may be absent/stale. Never relabel wheel
         # odometry as localization or inject map-frame position into body twist.
         localization = raw.get("localization") or {}
@@ -146,12 +156,26 @@ class LocoStatePlugin(_JsonSensorPlugin):
                          "yaw_rate_rad_s": values[5]}
         self._display.update(chassis_available=bool(self._chassis_status),chassis_error=self._chassis_error,
                              **{'chassis_'+k:v for k,v in self._chassis_status.items()})
+        # chassis.status may have blocked. Don't let a delayed snapshot become
+        # a fresh observation even for consumers that use their callback time.
+        self._check_odom_age(sample)
         return sample
+
+    @staticmethod
+    def _check_odom_age(sample):
+        timing = sample['vendor']['timing']
+        first = timing.get('receipt_monotonic_s')
+        now_ms = time.time_ns() // 1_000_000
+        if (not is_fresh(sample, now_ms, 500)
+                or not 0 <= now_ms - timing['receipt_stamp_ns'] // 1_000_000 <= 500
+                or (first is not None and not 0 <= time.monotonic() - first <= .5)):
+            raise ValueError('odom_stale_or_future')
 
     def _make_message(self, payload):
         message = super()._make_message(payload)
         if self._display_publisher is not None:
             self._display_publisher.publish(super()._make_message(display_fields(self._display)))
+        self._check_odom_age(payload)
         return message
 
     def _state(self):
@@ -160,8 +184,8 @@ class LocoStatePlugin(_JsonSensorPlugin):
         out["display"] = getattr(self, "_display", {})
         out["odom_interface"] = build_interface(
             provides=["vx", "vy", "wz"], rate_hz=self._hz,
-            pose_drift="unbounded", timing={"stamp_source": "robot" if
-                ((self._last.get('vendor') or {}).get('timing') or {}).get('source_stamp_ns') else "received"})
+            pose_drift="unbounded", timing={
+                "stamp_source": (self._last.get('vendor') or {}).get('stamp_source', 'received')})
         out['source_timing'] = ((self._last.get('vendor') or {}).get('timing') or {})
         out["odom_interface"]["topic"] = self._topic
         return out
@@ -172,12 +196,43 @@ class MotionGate:
     def __init__(self):
         self.lock = threading.RLock()
         self.owner = None
+        self._servo_owner = self._pause_servo = self._handover = None
+
+    def bind_servo(self, owner, pause):
+        """Only the single continuous velocity card may volunteer to yield."""
+        with self.lock:
+            if self._pause_servo is not None:
+                raise ValueError('loco_servo_already_bound')
+            self._servo_owner, self._pause_servo = owner, pause
 
     def claim(self, owner):
         with self.lock:
+            if self._handover is not None:
+                raise ValueError('base_handover_pending:' + self._handover)
             if self.owner is not None:
                 raise ValueError("base_busy:" + self.owner)
             self.owner = owner
+
+    def claim_explicit(self, owner, reason):
+        """Call only after validating the requested motion and its confirmation."""
+        with self.lock:
+            if self.owner is None or self.owner != self._servo_owner or self._handover is not None:
+                return self.claim(owner)
+            # Reserve the gap between release and takeover, including against
+            # a concurrent resume. Never hold the gate lock across a stop RPC.
+            self._handover = owner
+        try:
+            try:
+                confirmed = self._pause_servo(reason)
+            except Exception as exc:
+                raise ValueError('loco_servo_stop_unconfirmed') from exc
+            with self.lock:
+                if confirmed is not True or self.owner is not None:
+                    raise ValueError('loco_servo_stop_unconfirmed')
+                self.owner = owner
+        finally:
+            with self.lock:
+                self._handover = None
 
     def release(self, owner):
         with self.lock:
@@ -312,26 +367,27 @@ class BaseDrivePlugin:
                     if math.hypot(velocity["vx"],velocity["vy"]) > self._max_linear + 1e-9 or abs(velocity["wz"]) > self._max_angular + 1e-9:
                         raise ValueError("velocity exceeds configured driver cap")
                     ident, cancelled = "cruzr_move_" + uuid4().hex, threading.Event()
-                    self.gate.claim(ident)
+                    self.gate.claim_explicit(ident, 'base_drive.move')
                     self._active = (ident, cancelled)
                     threading.Thread(target=self._move, args=(ident, cancelled, duration, velocity), daemon=True).start()
                     return {"state": "moving", "action_id": ident}
                 if action == 'move_relative':
-                    with self.gate.lock:
-                        if self.gate.owner:
-                            raise ValueError('base_busy:'+self.gate.owner)
                     x,y,yaw = [_finite_number(args.get(k),k) for k in ('x','y','yaw')]
                     if math.hypot(x,y)>5 or abs(yaw)>180:
                         raise ValueError('relative_target_exceeds_5m_or_180deg')
                     speed=args.get('speed','low')
                     if speed not in ('low','medium','high'):
                         raise ValueError('invalid_speed_preset')
-                    self._relative_frame=None
-                    initial=self._odom_pose()
-                    px,py,pa=initial
-                    target=(px+math.cos(pa)*x-math.sin(pa)*y,py+math.sin(pa)*x+math.cos(pa)*y,pa+math.radians(yaw))
                     ident,cancelled='cruzr_move_'+uuid4().hex,threading.Event()
-                    self.gate.claim(ident)
+                    self.gate.claim_explicit(ident, 'base_drive.move_relative')
+                    # The origin must be measured after the previous owner stopped.
+                    try:
+                        self._relative_frame=None
+                        px,py,pa=self._odom_pose()
+                    except Exception:
+                        self.gate.release(ident)
+                        raise
+                    target=(px+math.cos(pa)*x-math.sin(pa)*y,py+math.sin(pa)*x+math.cos(pa)*y,pa+math.radians(yaw))
                     self._active=(ident,cancelled)
                     threading.Thread(target=self._relative,args=(ident,cancelled,target,speed),daemon=True).start()
                     return {'state':'moving','action_id':ident}
@@ -448,10 +504,13 @@ class BaseDrivePlugin:
 
 class BuiltinSkillPlugin:
     """Internal workflow runner for navigation, localization and factory presets."""
-    def __init__(self, config, worker, name, skill, gate=None, notify=None):
+    def __init__(self, config, worker, name, skill, gate=None, notify=None, *,
+                 allow_servo_handover=False):
         self.config, self.worker = config, worker
         self.name, self.skill = name, skill
         self.gate, self.notify = gate, notify or _acp_notify
+        # Only the workflow constructor may opt in. Canvas arguments cannot grant ownership.
+        self._allow_servo_handover = allow_servo_handover is True
         self.lock = threading.RLock()
         self.active, self.latest = None, None
         self.cancel_requested = threading.Event()
@@ -531,7 +590,10 @@ class BuiltinSkillPlugin:
                     raise ValueError("skill_action_active")
                 ident = f"cruzr_{self.name}_{uuid4().hex}"
                 if self.gate:
-                    self.gate.claim(ident)
+                    if self._allow_servo_handover:
+                        self.gate.claim_explicit(ident, self.name + '.' + action)
+                    else:
+                        self.gate.claim(ident)
                 self.cancel_requested = threading.Event()
                 self.started = False
                 self.active = ident
