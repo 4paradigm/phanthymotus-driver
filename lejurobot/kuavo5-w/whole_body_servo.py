@@ -349,7 +349,7 @@ class WholeBodyServo:
         self._error: str | None = None
         self._session = 0
         self._epoch = getattr(bundle, "_stop_epoch", 0)
-        self._leases: dict[str, int] = {}
+        self._leases: dict[str, str] = {}
         self._generation: int | None = None
         self._bounds_cache: tuple[float, list | None, list | None, list | None] = (0.0, None, None, None)
 
@@ -496,9 +496,9 @@ class WholeBodyServo:
         # primary 'arms' with _publish_initial, so all three channels are owned before the first
         # 20-DoF frame is published across /lb_leg_traj, /kuavo_arm_traj, /robot_head_motion_data.
         tracker = getattr(self.bundle, "tracker", None)
-        secondary_leases: dict[str, int] = {}
+        secondary_leases: dict[str, str] = {}
 
-        def _finish_leases(lease_map: dict[str, int], reason: str) -> None:
+        def _finish_leases(lease_map: dict[str, str], reason: str) -> None:
             if tracker is None or not hasattr(tracker, "finish"):
                 return
             for ch_name, aid_val in lease_map.items():
@@ -1091,7 +1091,7 @@ class WholeBodyServo:
                 self._pending_cmd = payload
 
     def _loop(self, stop_ev: threading.Event) -> None:
-        period = 1.0 / max(10.0, self._expected_hz)
+        period = 1.0 / self._expected_hz
         next_t = time.monotonic() + period
         while not stop_ev.wait(max(0.0, next_t - time.monotonic())):
             now_t = time.monotonic()
