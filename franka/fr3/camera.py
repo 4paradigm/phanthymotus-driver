@@ -1,7 +1,8 @@
 """Franka camera cards, reusing the existing RealSense capture backend."""
 
-import threading
+from contextlib import contextmanager
 import re
+import threading
 
 from common.camera_info import build as camera_info
 from common.camera_contract import stream_semantics
@@ -128,6 +129,36 @@ class ExtCameraPlugin:
             source="unknown", pipeline=("franka/fr3/ext_camera",),
         )]
         return result
+
+    @contextmanager
+    def hold_rgb_routes(self):
+        """Keep routes stable across a final source check and file publication."""
+        with self._lock:
+            yield
+
+    def rgb_sources(self):
+        """Read the existing RGB routes without starting or reconfiguring a camera."""
+        with self._lock:
+            sources = {}
+            for instance_id, node in self._nodes.items():
+                cfg = self._instance_configs[instance_id]
+                if cfg["channel"] != "rgb":
+                    continue
+                status = node._status_dict()
+                if status["state"] != "running" or not status["fresh"]:
+                    continue
+                serial = cfg["device_path"].removeprefix("realsense://")
+                sources[instance_id] = {
+                    "serial": serial,
+                    "name": status.get("device_name") or instance_id,
+                    "topic": self._topic(instance_id, "rgb")[0]["topic"],
+                    "frame_id": stream_semantics(self._namespace, serial, "rgb")["frame_id"],
+                    # The discovery token also moves on no-op config calls.
+                    # An actual route change replaces this node.
+                    "binding": node,
+                    "last_frame_age_s": status.get("last_frame_age_s"),
+                }
+            return sources
 
     def dispatch(self, action, args):
         if args.get("_tool_name", self.PREFIX) != self.PREFIX:

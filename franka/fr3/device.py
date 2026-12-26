@@ -11,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 
+from common.snapshot_archive import acp_notify
 from common.vendor_runtime import action_schema, tool
 from discovery import Discovery
 from hardware import JOINT_LOWER, JOINT_UPPER, JOINT_MARGIN, SessionManager, canonical_ip
@@ -19,27 +20,6 @@ from hardware import JOINT_LOWER, JOINT_UPPER, JOINT_MARGIN, SessionManager, can
 JOINT_NAMES = tuple(f"fr3_joint{i}" for i in range(1, 8))
 JOINT_FORMAT = "sensor/skeleton"
 log = logging.getLogger(__name__)
-
-
-def _core_tls_context(url):
-    """Match the Core example for loopback; keep remote TLS verification."""
-    import ipaddress
-    import os
-    import ssl
-    from urllib.parse import urlsplit
-
-    host = urlsplit(url).hostname
-    local = host == "localhost"
-    try:
-        local = local or ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        pass
-    if local:
-        return ssl._create_unverified_context()
-    ca = os.environ.get("AGENT_CORE_CA_CERT")
-    if not ca:
-        raise RuntimeError("AGENT_CORE_CA_CERT is required for Core callbacks")
-    return ssl.create_default_context(cafile=ca)
 
 
 class RosPublisher:
@@ -879,22 +859,8 @@ class JointControlPlugin(FrankaPlugin):
                                 "error": error}
 
     def _post_completion(self, action_id, status, result):
-        import os
-        import urllib.request
-
-        url = os.environ.get("AGENT_CORE_URL", "https://127.0.0.1:15678").rstrip("/")
-        context = _core_tls_context(url)
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
-        body = {"action_id": action_id, "status": status, "result": result,
-                "tool": self.PREFIX, "ts": time.time()}
-        request = urllib.request.Request(url + "/api/acp/complete",
-                                         data=json.dumps(body, allow_nan=False).encode(),
-                                         headers={"Content-Type": "application/json"}, method="POST")
-        with opener.open(request, timeout=3) as response:
-            acknowledgement = json.load(response)
-        if (not isinstance(acknowledgement, dict) or acknowledgement.get("ok") is not True
-                or acknowledgement.get("action_id") != action_id):
+        if not acp_notify(action_id, status, result, self.PREFIX, verify_ack=True,
+                          allow_nan=False, verify_hostname=True):
             raise RuntimeError("Agent Core did not acknowledge this action_id")
 
     def _dispatch(self, action, args):
@@ -977,6 +943,16 @@ def build_plugins(config, namespace, ros2, access_configured=None):
     from franka.fr3.camera import ExtCameraPlugin
     from franka.fr3.gripper import GripperPlugin
     from franka.fr3.pnp_remote_teleop import PnpRemoteTeleopPlugin
+    from franka.fr3.vision_capture import VisionCapturePlugin
+    camera = ExtCameraPlugin(config.get("ext_camera", {}), namespace, ros2)
+    capture_config = config.get("vision_capture", {})
+    capture = []
+    core_executor = getattr(ros2, "executor_core", None)
+    if capture_config.get("enabled", True):
+        if core_executor is None:
+            print("[fr3] vision_capture unavailable: no Core executor; check ros.core_domain_id", flush=True)
+        else:
+            capture.append(VisionCapturePlugin(capture_config, core_executor, camera))
     if access_configured is None:
         from franka.fr3.arm_ip_sync import access_configured
     if not access_configured():
@@ -994,9 +970,7 @@ def build_plugins(config, namespace, ros2, access_configured=None):
         controller = JointControlPlugin(standalone, namespace, ros2,
             manager=sensor._manager, discovery=sensor._discovery)
         gripper = GripperPlugin(standalone, namespace, ros2, discovery=sensor._discovery)
-        return [sensor, controller, gripper,
-                ExtCameraPlugin(config.get("ext_camera", {}), namespace, ros2),
-                PnpRemoteTeleopPlugin()]
+        return [sensor, controller, gripper, camera, *capture, PnpRemoteTeleopPlugin()]
     from franka.fr3.pick_place import PickPlacePlugin
     controller_configuration = ControllerConfiguration(config.get("motion_arm_ips", {}))
     controller_configuration.start()
@@ -1007,10 +981,9 @@ def build_plugins(config, namespace, ros2, access_configured=None):
                            controller_configuration=controller_configuration)
     controller._arm_ip_peer = gripper
     gripper._arm_ip_peer = controller
-    camera = ExtCameraPlugin(config.get("ext_camera", {}), namespace, ros2)
     pick = PickPlacePlugin(config, sensor._manager, camera, ros2, gripper_manager=gripper._manager,
                            controller_configuration=controller_configuration, acquire_gripper=gripper.acquire_for_vision)
 
-    return [controller_configuration, sensor, controller, gripper, camera, pick,
+    return [controller_configuration, sensor, controller, gripper, camera, *capture, pick,
             PnpRemoteTeleopPlugin(controller_configuration=controller_configuration,
                                  joint_streams=sensor.joint_streams)]
