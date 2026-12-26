@@ -1929,11 +1929,22 @@ class CartesianPlugin:
 def build_plugins(config, namespace, ros2):
     from pick_place import PickPlacePlugin
     from servo import RM75ServoPlugin
+    from teaching import TeachPlugin
 
     client = RM75SDKClient(config)
     shared = client.shared_client()
     arm = RM75Plugin(shared, config, namespace=namespace, ros2=ros2)
     cartesian = CartesianPlugin(shared, config, arm_plugin=arm, namespace=namespace, ros2=ros2)
+    # The deployment is the only switch: service.yml always sets this variable.
+    # Register the card unconditionally to stay in sync with driver.yaml; when
+    # disabled, TeachPlugin keeps info read-only and rejects motion/mutating calls.
+    raw_teach_enabled = os.environ.get("RM75_TEACH_ENABLED", "0")
+    teach_enabled = raw_teach_enabled == "1"
+    if raw_teach_enabled not in ("0", "1"):
+        print(
+            f"[rm75] ignoring invalid RM75_TEACH_ENABLED={raw_teach_enabled!r}; expected '0' or '1', teach card disabled",
+            flush=True,
+        )
     plugins = [
         client,
         arm,
@@ -1941,23 +1952,15 @@ def build_plugins(config, namespace, ros2):
         RM75ServoPlugin(shared, config, namespace=namespace, ros2=ros2),
         cartesian,
         PickPlacePlugin(client.exclusive_client(), config, namespace, ros2),
+        TeachPlugin(
+            client.exclusive_client(),
+            config,
+            namespace=namespace,
+            ros2=ros2,
+            on_pose_changed=cartesian.invalidate_confirmed_pose,
+            enabled=teach_enabled,
+        ),
     ]
-    # The deployment is the only switch: service.yml always sets this variable.
-    teach_enabled = os.environ.get("RM75_TEACH_ENABLED", "0")
-    if teach_enabled not in ("0", "1"):
-        raise ValueError("RM75_TEACH_ENABLED must be 0 or 1")
-    if teach_enabled == "1":
-        from teaching import TeachPlugin
-
-        plugins.append(
-            TeachPlugin(
-                client.exclusive_client(),
-                config,
-                namespace=namespace,
-                ros2=ros2,
-                on_pose_changed=cartesian.invalidate_confirmed_pose,
-            )
-        )
     camera_config = config.get("ext_camera", {})
     ext_camera_plugin = None
     if camera_config.get("enabled", False):

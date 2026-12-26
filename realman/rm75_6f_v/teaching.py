@@ -77,7 +77,7 @@ SERVO_TRACKING_DEG = 5.0
 SERVO_TRACKING_WINDOW_S = 0.8
 SERVO_SETTLE_S = 10.0
 
-SPEED_TIERS = {"0.25x": 0.25, "0.5x": 0.5, "1x": 1.0, "1.5x": 1.5, "2x": 2.0}
+SPEED_TIERS = {"0.25x": 0.25, "0.5x": 0.5, "1x": 1.0}
 # Fraction of the effective approach cap (default 10% -> slow=5%, normal=8%, fast=10%).
 APPROACH_RATIOS = {"slow": 0.5, "normal": 0.75, "fast": 1.0}
 
@@ -110,9 +110,7 @@ class ServoPlayback:
         self.tracking_error_sum_deg = 0.0
         self.max_tracking_error_deg = 0.0
         # Planned here so an unplayable trajectory is rejected before the arm moves.
-        self.profile = self.plan_from_here()
-        self.rate_clamped = self.profile.limited
-        self.min_scheduled_rate = round(self.profile.min_rate, 4)
+        self.replan_from_here()
 
     def plan_from_here(self):
         return plan_playback(
@@ -123,6 +121,12 @@ class ServoPlayback:
             start_s=self.position_ms / 1000.0,
             ramp_s=SERVO_RAMP_S,
         )
+
+    def replan_from_here(self):
+        self.profile = self.plan_from_here()
+        self.rate_clamped = self.profile.limited
+        self.min_scheduled_rate = round(self.profile.min_rate, 4)
+        return self.profile
 
     def plan_pause(self, rate: float):
         return plan_pause(
@@ -194,11 +198,13 @@ class TeachPlugin:
         store=None,
         notify=None,
         on_pose_changed=None,
+        enabled: bool = True,
     ):
         self.client = client
         self._ros2 = ros2
         self._namespace = namespace.strip("/") or "rm75"
         self._on_pose_changed = on_pose_changed
+        self.enabled = bool(enabled)
 
         safety = config.get("safety", {}) or {}
         max_speed_percent = min(max(1, int(safety.get("max_speed_percent", 10))), 100)
@@ -253,7 +259,7 @@ class TeachPlugin:
             maximum=360.0,
         )
 
-        data_dir = os.environ.get("RM75_TEACH_DATA_DIR") or settings.get("data_dir") or DEFAULT_DATA_DIR
+        data_dir = settings.get("data_dir") or DEFAULT_DATA_DIR
         self.store = store if store is not None else TrajectoryStore(data_dir)
         self._notify = notify
 
@@ -334,7 +340,7 @@ class TeachPlugin:
                     "type": "string",
                     "enum": list(SPEED_TIERS),
                     "default": "1x",
-                    "description": "回放速度档位（相对原录制速度）：0.25x、0.5x、1x（默认）、1.5x、2x（局部尖峰自动按机械臂速度/加速度上限保形时间缩放；默认上限为关节额定速度的 30%、加速度的 50%，超出部分会放慢）",
+                    "description": "回放速度档位（相对原录制速度）：0.25x、0.5x、1x（默认）（局部尖峰自动按机械臂速度/加速度上限保形时间缩放；默认上限为关节额定速度的 30%、加速度的 50%，超出部分会放慢）",
                 },
                 "approach_speed": {
                     "type": "string",
@@ -400,6 +406,8 @@ class TeachPlugin:
 
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
+            if not self.enabled:
+                return {"state": "disabled", "teach_enabled": False}
             return {"state": "ready"}
         if action == "stop":
             self.shutdown()
@@ -407,8 +415,15 @@ class TeachPlugin:
         if action == "info":
             return self._status_info()
         if action == "list_trajectories":
+            if not self.enabled and not self.store.root.exists():
+                return {"trajectories": []}
             return {"trajectories": self.store.list_trajectories()}
         if action == "delete_trajectory":
+            if not self.enabled:
+                raise PermissionError(
+                    "drag teaching is disabled by deployment configuration; "
+                    "set RM75_TEACH_ENABLED=1 in the deployment environment"
+                )
             if args.get("confirm_motion") is not True:
                 raise ValueError("confirm_motion=true is required")
             with self._lock:
@@ -469,7 +484,10 @@ class TeachPlugin:
             cleanup_failed = self._drag_cleanup_failed
             stop_unconfirmed = self._stop_unconfirmed
 
-        if recording:
+        if not self.enabled:
+            state = "disabled"
+            stop_state = "idle"
+        elif recording:
             state = "recording"
             stop_state = "running"
         elif active is not None:
@@ -492,7 +510,8 @@ class TeachPlugin:
             stop_state = "stopped" if connected else "disconnected"
 
         if (
-            self._cached_kinematic_meta is None
+            self.enabled
+            and self._cached_kinematic_meta is None
             and connected
             and not reserved_by_other
             and not recording
@@ -507,10 +526,11 @@ class TeachPlugin:
         return {
             "state": state,
             "stop_state": stop_state,
+            "teach_enabled": self.enabled,
             "connected": connected,
             "communication_lost": bool(conn_status.get("communication_lost", False)),
             "last_connection_error": conn_status.get("last_connection_error"),
-            "motion_enabled": bool(self.client.motion_enabled),
+            "motion_enabled": bool(self.client.motion_enabled and self.enabled),
             "arm_reserved": owns,
             "arm_reserved_by_other": reserved_by_other,
             "drag_state": drag_state,
@@ -688,6 +708,11 @@ class TeachPlugin:
     # ── Admission & dispatch ─────────────────────────────────────────────────
 
     def _start_action(self, action: str, raw_args: dict) -> dict:
+        if action != "stop_motion" and not self.enabled:
+            raise PermissionError(
+                "drag teaching is disabled by deployment configuration; "
+                "set RM75_TEACH_ENABLED=1 in the deployment environment"
+            )
         if action != "stop_motion" and not self.client.motion_enabled:
             raise PermissionError("motion is locked; set RM_MOTION_ENABLED=1 before teaching or playback")
         if action != "stop_motion" and raw_args.get("confirm_motion") is not True:
@@ -842,11 +867,17 @@ class TeachPlugin:
                         if self._drag_state == "active":
                             self._drag_state = "uncertain"
                 except Exception as exc:
-                    # If the initial `rm_start_drag_teach` failed ambiguously (e.g. cable dropped
-                    # before the controller ever entered drag), Gen-3 may reply code 1 ("not in drag")
-                    # to `rm_stop_drag_teach` after reconnect. Issue a controlled slow-stop and still
-                    # verify healthy, stationary joint feedback before clearing the uncertain latch.
-                    if drag_state == "uncertain" and isinstance(exc, RealManSDKError) and not exc.ambiguous:
+                    # Gen-3 replies code 1 ("not in drag") to `rm_stop_drag_teach` either when an
+                    # ambiguous `rm_start_drag_teach` never entered drag (`uncertain`) or when the
+                    # operator already exited drag via the arm's physical teach button (`active`).
+                    # Issue a controlled slow-stop and still verify healthy, stationary joint
+                    # feedback before clearing the drag latch.
+                    if (
+                        drag_state in ("active", "uncertain")
+                        and isinstance(exc, RealManSDKError)
+                        and not exc.ambiguous
+                        and exc.code == 1
+                    ):
                         self.client.command("rm_set_arm_slow_stop")
                     else:
                         raise
@@ -1128,7 +1159,7 @@ class TeachPlugin:
                     max(abs(a - b) for a, b in zip(actual, ref_target))
                     for ref_target in sent_targets
                 )
-                # Interpolate between consecutive streamed frames so 1.5x/2x step spacing at 30 Hz
+                # Interpolate between consecutive streamed frames so step spacing at 30 Hz
                 # does not add artificial midpoint discretization error.
                 for prev_ref, next_ref in zip(sent_targets, sent_targets[1:]):
                     for alpha in (0.25, 0.5, 0.75):
@@ -1372,7 +1403,7 @@ class TeachPlugin:
                 raise RuntimeError(
                     f"arm drifted {drift:.2f} deg away from paused position; call stop_motion then play again"
                 )
-            playback.profile = playback.plan_from_here()
+            playback.replan_from_here()
             with self._lock:
                 self._resume_context = None
             return self._execute_playback_flow(
@@ -1490,6 +1521,14 @@ class TeachPlugin:
                         self._resume_context = None
                     status = "completed"
                     result = {"reason": "stopped", "stop_state": "stopped"}
+                elif not self.enabled:
+                    # Disabled teach card never owns the arm; keep interrupt fan-out hooks non-invasive.
+                    status = "completed"
+                    result = {
+                        "reason": "teach_disabled",
+                        "stop_state": "idle",
+                        "already_idle": True,
+                    }
                 elif not self.client.connected:
                     raise ConnectionError("RM75 controller is disconnected; cannot confirm arm state")
                 elif hasattr(self.client, "reserved_by_other") and self.client.reserved_by_other():

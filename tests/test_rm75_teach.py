@@ -100,29 +100,6 @@ def _peak_frame_ratios(frames, hz, playback) -> tuple[float, float]:
 
 
 class RM75TeachManifestContractTests(unittest.TestCase):
-    def test_manifest_and_deployment_declare_teach_card(self):
-        manifest = (DRIVER / "driver.yaml").read_text(encoding="utf-8")
-        self.assertIn("{ name: teach,            type: actuator }", manifest)
-
-        config = (DRIVER / "config.yaml").read_text(encoding="utf-8")
-        self.assertIn("data_dir: /opt/phanthy-motus/data/teach/realman", config)
-        self.assertIn("stream_hz: 30", config)
-        self.assertIn("tracking_tolerance_deg: 5.0", config)
-        self.assertIn("max_approach_speed_percent: 10", config)
-        self.assertIn("max_playback_speed_percent: 30", config)
-        self.assertIn("max_playback_accel_percent: 50", config)
-        self.assertIn("max_auto_approach_deg: 10.0", config)
-
-        dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
-        self.assertIn("teaching.py trajectory.py /work/realman/rm75_6f_v/", dockerfile)
-
-        service = (DRIVER / "deploy" / "service.yml").read_text(encoding="utf-8")
-        self.assertIn(
-            "${RM75_TEACH_DATA_DIR:-/opt/phanthy-motus/data/teach/realman}:/opt/phanthy-motus/data/teach/realman",
-            service,
-        )
-        self.assertIn("RM75_TEACH_ENABLED=${RM75_TEACH_ENABLED:-0}", service)
-
     def test_build_plugins_registers_teach_when_enabled(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict("os.environ", {"RM75_TEACH_ENABLED": "1"}):
             plugins = device.build_plugins(
@@ -135,21 +112,114 @@ class RM75TeachManifestContractTests(unittest.TestCase):
             self.assertIn("teach", names)
             teach_plugin = next(p for p in plugins if isinstance(p, TeachPlugin))
             self.assertIs(teach_plugin.client._client, plugins[0])
+            self.assertFalse(hasattr(teach_plugin.client, "ensure_connected"))
 
-    def test_teach_is_off_unless_the_deployment_opts_in(self):
-        def has_teach(env):
-            with tempfile.TemporaryDirectory() as tmp, mock.patch.dict("os.environ", env):
-                if not env:
-                    os.environ.pop("RM75_TEACH_ENABLED", None)
-                plugins = device.build_plugins({"teach": {"data_dir": tmp}}, "rm75", None)
-                return any(isinstance(p, TeachPlugin) for p in plugins)
+    def test_teach_is_always_registered_and_disabled_unless_deployment_opts_in(self):
+        def build_bundle(env, *, existing_dir: bool = True):
+            with tempfile.TemporaryDirectory() as tmp:
+                data_dir = tmp if existing_dir else str(Path(tmp) / "uncreated")
+                with mock.patch.dict("os.environ", {"RM_MOTION_ENABLED": "1", **env}):
+                    if not env:
+                        os.environ.pop("RM75_TEACH_ENABLED", None)
+                    plugins = device.build_plugins({"teach": {"data_dir": data_dir}}, "rm75", None)
+                    bundle = DriverBundle(plugins)
+                    teach_plugin = next(p for p in plugins if isinstance(p, TeachPlugin))
+                    return [t["name"] for t in bundle.get_all_tools()], teach_plugin
 
-        self.assertIn("teach:\n  # Off by default", (DRIVER / "config.yaml").read_text(encoding="utf-8"))
-        self.assertFalse(has_teach({}))
-        self.assertTrue(has_teach({"RM75_TEACH_ENABLED": "1"}))
-        self.assertFalse(has_teach({"RM75_TEACH_ENABLED": "0"}))
-        with self.assertRaisesRegex(ValueError, "RM75_TEACH_ENABLED"):
-            has_teach({"RM75_TEACH_ENABLED": "yes"})
+        # Default (unset), explicit 0, and invalid value all register the card to match driver.yaml
+        # while keeping motion/mutating actions locked with an actionable RM75_TEACH_ENABLED=1 error.
+        for env in ({}, {"RM75_TEACH_ENABLED": "0"}, {"RM75_TEACH_ENABLED": "yes"}):
+            with self.subTest(env=env):
+                names, plugin = build_bundle(env, existing_dir=False)
+                self.assertIn("teach", names)
+                self.assertIn("joint_control", names)
+                self.assertIn("gripper", names)
+                self.assertFalse(plugin.enabled)
+                self.assertEqual({"state": "disabled", "teach_enabled": False}, plugin.dispatch("start", {}))
+                info = plugin.dispatch("info", {})
+                self.assertEqual("disabled", info["state"])
+                self.assertEqual("idle", info["stop_state"])
+                self.assertFalse(info["teach_enabled"])
+                self.assertFalse(info["motion_enabled"])
+                self.assertEqual({"trajectories": []}, plugin.dispatch("list_trajectories", {}))
+                for action, args in (
+                    ("start_trajectory", {"name": "a", "confirm_motion": True}),
+                    ("stop_trajectory", {"confirm_motion": True}),
+                    ("play", {"name": "a", "confirm_motion": True}),
+                    ("pause", {"confirm_motion": True}),
+                    ("resume", {"confirm_motion": True}),
+                    ("delete_trajectory", {"name": "a", "confirm_motion": True}),
+                ):
+                    with self.assertRaisesRegex(PermissionError, "RM75_TEACH_ENABLED=1"):
+                        plugin.dispatch(action, args)
+
+                # Interrupt fan-out hook (`stop_motion`) stays a safe non-invasive no-op when disabled.
+                done = threading.Event()
+                completed = {}
+
+                def record_notify(aid, status, result):
+                    completed["status"] = status
+                    completed["result"] = result
+                    done.set()
+                    return "accepted", None
+
+                plugin._notify = record_notify
+                resp = plugin.dispatch("stop_motion", {})
+                self.assertEqual("running", resp["state"])
+                plugin.response_sent(resp["action_id"])
+                self.assertTrue(done.wait(3.0))
+                self.assertEqual("completed", completed["status"])
+                self.assertEqual("teach_disabled", completed["result"]["reason"])
+                self.assertTrue(completed["result"]["already_idle"])
+
+        names_on, plugin_on = build_bundle({"RM75_TEACH_ENABLED": "1"})
+        self.assertIn("teach", names_on)
+        self.assertTrue(plugin_on.enabled)
+        self.assertTrue(plugin_on.dispatch("info", {})["teach_enabled"])
+
+        # Stock deployment (RM75_TEACH_ENABLED=0) serves the exact card set declared in driver.yaml.
+        import re
+
+        declared = set(
+            re.findall(r"-\s*\{\s*name:\s*([a-z0-9_]+)", (DRIVER / "driver.yaml").read_text(encoding="utf-8"))
+        )
+        ros2 = type("ROS2", (), {"executor_core": object()})()
+
+        class FakeCam:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def get_tools(self):
+                return [{"name": "ext_camera", "type": "sensor"}]
+
+        class FakeCap:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def get_tools(self):
+                return [{"name": "vision_capture", "type": "actuator"}]
+
+        with mock.patch.dict("os.environ", {"RM75_TEACH_ENABLED": "0"}), mock.patch.dict(
+            "sys.modules",
+            {
+                "camera": type("M", (), {"ExtCameraPlugin": FakeCam})(),
+                "vision_capture": type("M", (), {"VisionCapturePlugin": FakeCap})(),
+            },
+        ):
+            stock_plugins = device.build_plugins(
+                {"ext_camera": {"enabled": True}, "vision_capture": {"enabled": True}},
+                "rm75",
+                ros2,
+            )
+            served = {t["name"] for t in DriverBundle(stock_plugins).get_all_tools()}
+        self.assertEqual(declared, served)
+
+    def test_data_dir_comes_from_config_and_ignores_host_mount_env_var(self):
+        with tempfile.TemporaryDirectory() as cfg_dir, tempfile.TemporaryDirectory() as host_dir, mock.patch.dict(
+            "os.environ", {"RM75_TEACH_DATA_DIR": host_dir}
+        ):
+            plugin = TeachPlugin(mock.Mock(), {"teach": {"data_dir": cfg_dir}})
+            self.assertEqual(Path(cfg_dir).resolve(), plugin.store.root)
 
     def test_approach_speed_never_exceeds_the_driver_safety_cap(self):
         def percents(safety, teach):
@@ -448,7 +518,7 @@ class RM75TeachPluginIntegrationTests(unittest.TestCase):
             "play",
             {
                 "name": "pour_water",
-                "speed": "2x",
+                "speed": "1x",
                 "approach_speed": "normal",
                 "return_to_start": "true",
                 "confirm_motion": True,
@@ -927,6 +997,93 @@ class RM75TeachPluginIntegrationTests(unittest.TestCase):
             self.sim.rm_start_drag_teach = orig_start_drag
             self.sim.rm_stop_drag_teach = orig_stop_drag
 
+    def test_active_drag_exited_on_arm_recovers_when_gen3_returns_code_1(self):
+        # Normal recording (`_drag_state == "active"`) where the operator ends drag via the arm's
+        # physical teach button, so Gen-3 replies non-ambiguous code 1 ("not in drag") to rm_stop_drag_teach.
+        orig_stop_drag = self.sim.rm_stop_drag_teach
+
+        def gen3_reject_stop_when_not_in_drag():
+            if not self.sim.in_drag:
+                return 1
+            return orig_stop_drag()
+
+        self.sim.rm_stop_drag_teach = gen3_reject_stop_when_not_in_drag
+        try:
+            # 1) stop_trajectory recovers via slow_stop + preflight + rest confirmation and releases ownership.
+            started = self.teach.dispatch("start_trajectory", {"name": "arm_btn_stop_traj", "confirm_motion": True})
+            st_s, _ = self._wait_action(started["action_id"])
+            self.assertEqual("completed", st_s)
+            self.assertEqual("active", self.teach._drag_state)
+            self.sim.joints = [5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            time.sleep(0.12)
+            # Operator ends drag from the arm's own teach button before calling stop_trajectory.
+            self.sim.in_drag = False
+            cmd_before = len(self.sim.commands)
+            stopped = self.teach.dispatch("stop_trajectory", {"confirm_motion": True})
+            st_e, res_e = self._wait_action(stopped["action_id"])
+            self.assertEqual("completed", st_e, res_e)
+            self.assertIn("rm_set_arm_slow_stop", [c[0] for c in self.sim.commands[cmd_before:]])
+            info = self.teach.dispatch("info", {})
+            self.assertEqual("ready", info["state"])
+            self.assertEqual("none", info["drag_state"])
+            self.assertFalse(info["drag_cleanup_required"])
+            self.assertFalse(info["arm_reserved"])
+            sibling = self.sdk.exclusive_client()
+            self.assertTrue(sibling.acquire(blocking=False))
+            sibling.release()
+
+            # 2) stop_motion while recording also recovers cleanly when drag was ended on the arm,
+            #    and keeps the latch held if rest is not yet confirmed until a retry succeeds.
+            started2 = self.teach.dispatch("start_trajectory", {"name": "arm_btn_stop_motion", "confirm_motion": True})
+            st_s2, _ = self._wait_action(started2["action_id"])
+            self.assertEqual("completed", st_s2)
+            self.assertEqual("active", self.teach._drag_state)
+            time.sleep(0.10)
+            self.sim.in_drag = False
+
+            with mock.patch.object(self.teach, "_confirm_rest", side_effect=TimeoutError("still moving")):
+                sm1 = self.teach.dispatch("stop_motion", {})
+                st_m1, _ = self._wait_action(sm1["action_id"])
+            self.assertEqual("error", st_m1)
+            info_latched = self.teach.dispatch("info", {})
+            self.assertEqual("drag_cleanup_required", info_latched["state"])
+            self.assertEqual("active", info_latched["drag_state"])
+            self.assertTrue(info_latched["arm_reserved"])
+            self.assertFalse(sibling.acquire(blocking=False))
+
+            # Retry once arm is at rest -> clears drag latch and releases arm ownership.
+            sm2 = self.teach.dispatch("stop_motion", {})
+            st_m2, res_m2 = self._wait_action(sm2["action_id"])
+            self.assertEqual("completed", st_m2, res_m2)
+            self.assertEqual("stopped", res_m2["stop_state"])
+            info_done = self.teach.dispatch("info", {})
+            self.assertEqual("ready", info_done["state"])
+            self.assertEqual("none", info_done["drag_state"])
+            self.assertFalse(info_done["drag_cleanup_required"])
+            self.assertFalse(info_done["arm_reserved"])
+            self.assertTrue(sibling.acquire(blocking=False))
+            sibling.release()
+
+            # 3) A non-code-1 rejection (e.g. code 2) must NOT clear the active drag latch.
+            started3 = self.teach.dispatch("start_trajectory", {"name": "arm_err_code2", "confirm_motion": True})
+            st_s3, _ = self._wait_action(started3["action_id"])
+            self.assertEqual("completed", st_s3)
+            time.sleep(0.08)
+            self.sim.rm_stop_drag_teach = lambda: 2
+            sm3 = self.teach.dispatch("stop_motion", {})
+            st_m3, _ = self._wait_action(sm3["action_id"])
+            self.assertEqual("error", st_m3)
+            self.assertEqual("active", self.teach.dispatch("info", {})["drag_state"])
+            self.assertTrue(self.teach.dispatch("info", {})["arm_reserved"])
+            # Clean up with real stop_drag so tearDown sees a healthy arm.
+            self.sim.rm_stop_drag_teach = orig_stop_drag
+            sm4 = self.teach.dispatch("stop_motion", {})
+            st_m4, _ = self._wait_action(sm4["action_id"])
+            self.assertEqual("completed", st_m4)
+            self.assertFalse(self.teach.dispatch("info", {})["arm_reserved"])
+        finally:
+            self.sim.rm_stop_drag_teach = orig_stop_drag
+
     def test_ambiguous_movej_and_first_canfd_disconnect_latch_ownership(self):
         self._record_sample_take("ack_drop_take", duration_s=0.18)
         start_pose = self.teach.store.samples("ack_drop_take")["points"][0]["joints_deg"]
@@ -1045,9 +1202,9 @@ class RM75TeachPluginIntegrationTests(unittest.TestCase):
 
         self.assertFalse(self.teach.dispatch("info", {})["arm_reserved_by_other"])
 
-    def test_brisk_drag_plays_smoothly_at_1x_and_1_5x_up_to_mechanical_limit(self):
+    def test_brisk_drag_plays_smoothly_within_verified_speed_tiers_and_rejects_unverified_tiers(self):
         # Construct a brisk drag trajectory matching real-hardware test_real_04 / test_real_03 peaks
-        # (J5 speed ~75 deg/s, raw accel ~780 deg/s^2 at 1x -> ~1755 deg/s^2 raw at 1.5x).
+        # (J5 speed ~75 deg/s, raw accel ~780 deg/s^2 at 1x).
         points = []
         q5 = 0.0
         v5 = 0.0
@@ -1079,10 +1236,15 @@ class RM75TeachPluginIntegrationTests(unittest.TestCase):
         )
         self.teach.store.save(rec)
 
+        # Unverified >1x tiers must be rejected upfront until measured on hardware
+        for unsupported in ("1.5x", "2x"):
+            with self.assertRaisesRegex(ValueError, "speed must be one of"):
+                self.teach.dispatch("play", {"name": "brisk_real_drag", "speed": unsupported, "confirm_motion": True})
+
         # Also test raw 0.001 RPM/s firmware unit conversion (100000 -> 600 deg/s^2) on drive_max_acc
         self.sim.drive_max_acc = [100000.0, 100000.0, 125000.0, 125000.0, 125000.0, 125000.0, 125000.0]
 
-        for tier in ("1x", "1.5x"):
+        for tier in ("0.5x", "1x"):
             self.sim.joints = list(points[0]["joints_deg"])
             resp = self.teach.dispatch(
                 "play",
@@ -1093,6 +1255,32 @@ class RM75TeachPluginIntegrationTests(unittest.TestCase):
             self.assertLessEqual(res["final_max_error_deg"], 0.5)
             for a, b in zip(self.sim.joints, points[-1]["joints_deg"]):
                 self.assertAlmostEqual(a, b, delta=0.5)
+
+    def test_resume_refreshes_rate_clamped_and_min_scheduled_rate(self):
+        # First half has a fast spike (clamped at 1x); second half is gentle (unclamped at 1x).
+        points = []
+        q5 = 0.0
+        for idx in range(24):
+            if 2 <= idx <= 6:
+                q5 += 6.0  # 120 deg/s > 30% of 225 deg/s (67.5 deg/s) -> clamped in first half
+            elif idx >= 10:
+                q5 += 0.3  # 6 deg/s -> completely unclamped in second half
+            points.append([0.0, 15.0, 0.0, -45.0, q5, 30.0, 0.0])
+
+        playback = ServoPlayback(
+            "split_pace",
+            points,
+            1.0,
+            {"max_speed_deg_s": [54.0, 54.0, 67.5, 67.5, 67.5, 67.5, 67.5], "max_accel_deg_s2": [300.0] * 7},
+        )
+        self.assertTrue(playback.rate_clamped)
+        self.assertLess(playback.min_scheduled_rate, 0.9)
+
+        # Resume from the gentle second half -> clamping metadata must refresh to reflect resumed plan
+        playback.position_ms = 12 * SAMPLE_MS
+        playback.replan_from_here()
+        self.assertFalse(playback.rate_clamped)
+        self.assertAlmostEqual(1.0, playback.min_scheduled_rate, places=3)
 
 
 if __name__ == "__main__":

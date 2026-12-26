@@ -524,9 +524,6 @@ class ExclusiveSDKClient:
     def command(self, method, *args):
         return self._client.command(method, *args, _owner=self._token)
 
-    def ensure_connected(self):
-        return self._client.ensure_connected()
-
     def reserved_by_other(self) -> bool:
         with self._client._lock:
             if self._client._protected_owner is self._token:

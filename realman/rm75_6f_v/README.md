@@ -163,8 +163,12 @@ has no environment model and does not plan a detour around obstacles.
 both Gen-3 (e.g. RM75-6FB `V1.7.5`) and Gen-4 RealMan controllers without
 relying on Gen-4-only controller trajectory file APIs:
 
-- **Off by default**: set `RM75_TEACH_ENABLED=1` in the deployment environment to
-  register the card. For a PR image:
+- **Off by default**: the `teach` card is always registered to match
+  `driver.yaml`, while teaching, recording, deletion and playback actions stay
+  locked until `RM75_TEACH_ENABLED=1` is set in the deployment environment
+  (read-only `info`/`list_trajectories` still work and disabled motion calls
+  return an actionable `RM75_TEACH_ENABLED=1` error instead of unknown-tool).
+  For a PR image:
   `curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo RM75_TEACH_ENABLED=1 bash -s -- <image>`.
 - **Approach speed**: moves to and from the start pose use `rm_movej` at 5/8/10%
   (`slow`/`normal`/`fast`) and never exceed `safety.max_speed_percent`. Playback
@@ -187,8 +191,9 @@ relying on Gen-4-only controller trajectory file APIs:
   rounds a corner by at most 1/8 of its second difference (about `0.2°` at
   `600°/s²`); the start and end poses are exact. These are command limits: the
   acceleration of the physical arm is not measured. Playback stops if the arm
-  deviates more than `teach.tracking_tolerance_deg` (default `5°`, an estimate
-  that still has to be confirmed on a robot) from every frame of the last 0.8 s.
+  deviates more than `teach.tracking_tolerance_deg` (default `5°`; measured
+  `0.64°` at `0.25x` and `2.30°–4.03°` at `1x` on an RM75-6FB `V1.7.5`, with
+  `SPEED_TIERS` limited to `0.25x`/`0.5x`/`1x`) from every frame of the last 0.8 s.
 - **Recording that ends by itself**: at `teach.max_recording_s` the take is saved
   and shown as `last_recording` in `info`; a later `stop_trajectory` returns it.
   No completion is sent, because no action is pending.

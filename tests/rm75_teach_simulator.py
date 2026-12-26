@@ -405,10 +405,10 @@ def serve_local_motus(port: int | None = None, data_dir: str | None = None) -> N
     os.environ.setdefault("RM_MOTION_ENABLED", "1")
     os.environ.setdefault("RM_ARM_IP", "127.0.0.1")
     os.environ["RM75_TEACH_ENABLED"] = "1"
-    if data_dir:
-        os.environ["RM75_TEACH_DATA_DIR"] = data_dir
 
     cfg = load_config(str(DRIVER_DIR / "main.py"))
+    if data_dir:
+        cfg.setdefault("teach", {})["data_dir"] = data_dir
     if port is not None:
         cfg["mcp_port"] = int(port)
     # Disable USB RealSense cards in pure virtual VM environment without physical camera

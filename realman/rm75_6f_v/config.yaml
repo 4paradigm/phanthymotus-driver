@@ -14,7 +14,8 @@ vision_capture:
   fps: 15
   max_duration_s: 30
 teach:
-  # Off by default: the card streams joint motion. RM75_TEACH_ENABLED=1 is the only switch.
+  # Motion/recording off by default: the card stays registered to match driver.yaml,
+  # and RM75_TEACH_ENABLED=1 is the only switch that enables teaching/playback actions.
   data_dir: /opt/phanthy-motus/data/teach/realman
   max_recording_s: 300
   drag_start_timeout_s: 5
@@ -25,8 +26,9 @@ teach:
   # 30 Hz low-follow CANFD passthrough aligned with servo.py. Playback slows down locally
   # wherever the requested speed would exceed the joint speed/acceleration limits below.
   stream_hz: 30
-  # [estimated] Not yet measured on a robot. The arm is compared with every frame of the last
-  # 0.8 s, so following lag alone does not count. Set it from max_tracking_error_deg of real runs.
+  # Measured on RM75-6FB (V1.7.5) up to 1x: 0.64 deg at 0.25x and 2.30-4.03 deg at 1x.
+  # The arm is compared with every frame of the last 0.8 s, so steady following lag does not count.
+  # Higher speed tiers (> 1x) remain removed from SPEED_TIERS until measured on hardware.
   tracking_tolerance_deg: 5.0
   # rm_movej to/from the start pose; never above safety.max_speed_percent.
   max_approach_speed_percent: 10
