@@ -25,7 +25,9 @@ from face_play import (  # noqa: E402
     SPEECH_IDLE_FALLBACK_SEC,
     SPEECH_MAX_NO_IDLE_SEC,
     U1FaceArbiter,
+    build_emotion_prompt_guide,
     parse_face_play_config,
+    resolve_expression_name,
 )
 
 
@@ -542,6 +544,41 @@ class U1FaceArbiterTests(unittest.TestCase):
         self.assertEqual(self.backend.active_auto()["expression"], "thinking")
         self.assertNotIn(("interrupt_auto", "thinking"), self.backend.calls)
         self.assertEqual(self.arbiter.on_hook("on_idle")["expression"], "blink")
+
+    def test_emotion_resolution_and_prompt_guide_follow_available_catalog(self):
+        full_catalog = {
+            **CATALOG,
+            "sad": ("A021", "伤心/难过"),
+            "surprised": ("A022", "惊讶"),
+            "laugh": ("A033", "大笑"),
+            "shy": ("A018", "害羞"),
+            "got_it": ("A030", "想到了"),
+        }
+        # Canonical names, Chinese catalog labels (including slash-separated), and aliases resolve cleanly.
+        self.assertEqual(resolve_expression_name("  HAPPY ", full_catalog), "happy")
+        self.assertEqual(resolve_expression_name("开心", full_catalog), "happy")
+        self.assertEqual(resolve_expression_name("伤心", full_catalog), "sad")
+        self.assertEqual(resolve_expression_name("难过", full_catalog), "sad")
+        self.assertEqual(resolve_expression_name("welcome", full_catalog), "happy")
+        self.assertEqual(resolve_expression_name("sorry", full_catalog), "sad")
+        self.assertEqual(resolve_expression_name("抱歉", full_catalog), "sad")
+        self.assertEqual(resolve_expression_name("wow", full_catalog), "surprised")
+        self.assertEqual(resolve_expression_name("搞笑", full_catalog), "laugh")
+        self.assertEqual(resolve_expression_name("eureka", full_catalog), "got_it")
+
+        # Unknown inputs and firmware-missing targets fail closed (`None`).
+        self.assertIsNone(resolve_expression_name("not-an-emotion", full_catalog))
+        self.assertIsNone(resolve_expression_name("", full_catalog))
+        self.assertIsNone(resolve_expression_name(123, full_catalog))
+        self.assertIsNone(resolve_expression_name("sorry", CATALOG))  # `sad` absent from minimal CATALOG
+
+        # Prompt guide only mentions presets available in the firmware catalog.
+        minimal_guide = build_emotion_prompt_guide(CATALOG)
+        self.assertIn("happy", minimal_guide)
+        self.assertIn("confused", minimal_guide)
+        self.assertNotIn("laugh", minimal_guide)
+        self.assertNotIn("surprised", minimal_guide)
+        self.assertEqual(build_emotion_prompt_guide({}), "")
 
 
 if __name__ == "__main__":

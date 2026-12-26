@@ -2251,10 +2251,17 @@ class FacePlayPlugin:
         }
 
     def get_tool(self) -> dict:
+        emotion_guide = u1_face_play.build_emotion_prompt_guide(self.expressions)
+        play_desc = (
+            "主动播放指定的仿生面部表情（与感知 tts 的 mouth 通道独立，可在 tts.speak 前或同轮调用，实现边做表情边说话）。"
+            "触发后在保护窗口内自动覆盖默认微表情，完成后经 ACP 回报；平淡事实性问答无需调用，每轮最多调用一次。"
+        )
+        if emotion_guide:
+            play_desc = f"{play_desc} {emotion_guide}"
         actions = {
             "start": ([], "启用 U1 Pro 表情播放与对话状态自动联动卡片（启动本身不触发舵机动作）。"),
-            "list": ([], "列出固件可用预设表情（名称、动作 ID、中文说明）及当前状态联动配置。"),
-            "play": (["name"], "手动播放指定预设表情；手动触发后保护窗口内自动状态表情让路，完成后经 ACP 回报。"),
+            "list": ([], "列出固件可用预设表情（名称、动作 ID、中文说明与推荐情绪场景）及当前状态联动配置。"),
+            "play": (["name"], play_desc),
             "cancel": ([], "打断本卡片当前正在播放的表情（不会干扰其他卡片正在执行的 tts 或 head 动作）。"),
             "interrupt": ([], "立即打断本卡片当前正在播放的表情。"),
             "stop": ([], "停止本卡片及对话状态自动表情联动；若本卡片有动作正在播放则一并打断。"),
@@ -2262,12 +2269,21 @@ class FacePlayPlugin:
         }
         name_prop: dict[str, Any] = {
             "type": "string",
-            "description": "预设表情名称（可先通过 list 查看），如 smile、thinking、blink、confused。",
+            "description": (
+                "预设表情名称（优先传英文标准名，也兼容中文标签或常见情绪词如 欢迎/抱歉/惊讶/happy/laugh/surprised/got_it/sad/shy）。"
+            ),
         }
         if self.expressions:
             name_prop["enum"] = sorted(self.expressions)
             name_prop["oneOf"] = [
-                {"const": key, "title": f"{self.expressions[key][1]} ({key})"}
+                {
+                    "const": key,
+                    "title": (
+                        f"{self.expressions[key][1]} ({key}) — {u1_face_play.EXPRESSION_GUIDES[key]}"
+                        if key in u1_face_play.EXPRESSION_GUIDES
+                        else f"{self.expressions[key][1]} ({key})"
+                    ),
+                }
                 for key in sorted(self.expressions)
             ]
         schema = action_schema(actions, {
@@ -2282,11 +2298,15 @@ class FacePlayPlugin:
             hook: {"action": "effect", "params": {"hook_id": hook}}
             for hook in u1_face_play.HOOKS
         }
+        tool_desc = (
+            "U1 Pro 仿生面部表情播放与对话状态自动联动：x-hooks 仅在思考/说话/空闲/异常时提供基础微表情；"
+            "当回复带有明显情绪（如欢迎、赞美、幽默、惊讶、抱歉、安慰、灵机一动、害羞、晚安）时，"
+            "应主动在说话前或与 tts.speak 同轮调用 play 展示强情绪表情（手动表情、头部动作与原生 TTS 优先）。"
+        )
         definition = tool(
             self.PREFIX,
             "actuator",
-            "U1 Pro 仿生面部表情播放与对话状态自动联动：支持手动播放预设表情，也可在开启智能控制后通过 x-hooks "
-            "随思考、说话、空闲与异常状态自动做出微表情（手动表情、头部动作与原生 TTS 优先）。",
+            tool_desc,
             schema,
         )
         definition["configSchema"] = self._config_schema()
@@ -2304,7 +2324,12 @@ class FacePlayPlugin:
 
     def _list_expressions(self) -> list[dict[str, str]]:
         return [
-            {"name": key, "motion_id": self.expressions[key][0], "label": self.expressions[key][1]}
+            {
+                "name": key,
+                "motion_id": self.expressions[key][0],
+                "label": self.expressions[key][1],
+                "recommended_for": u1_face_play.EXPRESSION_GUIDES.get(key, ""),
+            }
             for key in sorted(self.expressions)
         ]
 
@@ -2351,13 +2376,15 @@ class FacePlayPlugin:
             return {
                 "state": "ready" if info["canvas_active"] else "idle",
                 "expressions": self._list_expressions(),
+                "prompt_guide": u1_face_play.build_emotion_prompt_guide(self.expressions),
                 "config": info["config"],
             }
         if action == "play":
-            name = str(args.get("name") or args.get("expression") or "").strip().lower()
-            if name not in self.expressions:
+            raw_name = args.get("name") or args.get("expression") or args.get("emotion") or ""
+            name = u1_face_play.resolve_expression_name(raw_name, self.expressions)
+            if name is None:
                 raise ValueError("face_play.play requires one of the declared expression names")
-            legacy_action, _motion_name = self.expressions[name]
+            legacy_action, motion_name = self.expressions[name]
             action_id = str(args.get("action_id") or uuid.uuid4())[:128]
             self.arbiter.prepare_manual_play()
             queued = self.audio._queue("play_action", {"action": legacy_action}, action_id, self.PREFIX)
@@ -2370,6 +2397,12 @@ class FacePlayPlugin:
                         else returned_uuid
                     )
                 self.arbiter.note_manual_play(name, vendor_uuid)
+                return {
+                    **queued,
+                    "expression": name,
+                    "motion_id": legacy_action,
+                    "label": motion_name,
+                }
             return queued
         if action == "effect":
             hook = str(args.get("hook_id") or "").strip()

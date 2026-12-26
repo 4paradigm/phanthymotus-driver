@@ -63,6 +63,209 @@ SPEECH_IDLE_FALLBACK_SEC = 15.0
 SPEECH_MAX_NO_IDLE_SEC = 60.0
 MAX_SPEECH_STREAM_RESCHEDULES = 150
 
+# Concise scene hints surfaced in `face_play.list` and tool descriptions so an LLM
+# chooses visibly expressive U1 Pro presets during emotional turns (Scheme D).
+EXPRESSION_GUIDES: dict[str, str] = {
+    "happy": "欢迎/赞美/开心回答",
+    "laugh": "讲笑话/逗趣/大笑",
+    "surprised": "惊讶/惊叹/意外发现",
+    "got_it": "灵机一动/恍然大悟/给出解答",
+    "sad": "抱歉/遗憾/同情安慰",
+    "shy": "被夸奖/害羞/谦虚",
+    "affectionate": "亲切撒娇/卖萌互动",
+    "silly_face": "俏皮互动/开玩笑",
+    "blow_kiss": "热情告别/感谢互动",
+    "confused": "疑惑/没听清/遇到异常",
+    "frown": "严肃提醒/担忧",
+    "angry": "严正拒绝/假装生气",
+    "raise_eyebrow": "好奇/反问/引起注意",
+    "gaze": "专注聆听/注视访客",
+    "thinking": "思考推演",
+    "smile": "温和微笑/礼貌回应",
+    "good_night": "晚安/道别",
+    "wake_up": "苏醒/开始接待",
+    "sleepy": "困倦/休息",
+    "anxious": "紧张/焦急",
+    "afraid": "害怕/受惊",
+    "contempt": "轻蔑/吐槽",
+    "pout": "委屈/嘟嘴",
+    "distracted": "发呆/走神",
+    "blink": "自然眨眼/收尾",
+    "close_eyes": "闭眼休息",
+    "open_mouth": "张嘴惊叹",
+}
+
+# Semantic emotion intents (EN/ZH) mapped to canonical firmware expression names.
+# Resolution still checks the live firmware `available` catalog and fails closed.
+EMOTION_ALIASES: dict[str, str] = {
+    "welcome": "happy",
+    "greeting": "happy",
+    "cheerful": "happy",
+    "joy": "happy",
+    "joyful": "happy",
+    "delighted": "happy",
+    "excited": "happy",
+    "glad": "happy",
+    "praise": "happy",
+    "欢迎": "happy",
+    "高兴": "happy",
+    "愉快": "happy",
+    "兴奋": "happy",
+    "喜悦": "happy",
+    "赞美": "happy",
+    "funny": "laugh",
+    "humor": "laugh",
+    "humorous": "laugh",
+    "joke": "laugh",
+    "lol": "laugh",
+    "haha": "laugh",
+    "搞笑": "laugh",
+    "哈哈": "laugh",
+    "幽默": "laugh",
+    "爆笑": "laugh",
+    "wow": "surprised",
+    "shock": "surprised",
+    "shocked": "surprised",
+    "amazed": "surprised",
+    "astonished": "surprised",
+    "震惊": "surprised",
+    "惊叹": "surprised",
+    "意外": "surprised",
+    "吃惊": "surprised",
+    "idea": "got_it",
+    "eureka": "got_it",
+    "aha": "got_it",
+    "realized": "got_it",
+    "insight": "got_it",
+    "灵感": "got_it",
+    "恍然大悟": "got_it",
+    "明白了": "got_it",
+    "懂了": "got_it",
+    "sorry": "sad",
+    "apology": "sad",
+    "apologize": "sad",
+    "apologetic": "sad",
+    "regret": "sad",
+    "sympathy": "sad",
+    "empathy": "sad",
+    "comfort": "sad",
+    "抱歉": "sad",
+    "对不起": "sad",
+    "遗憾": "sad",
+    "同情": "sad",
+    "安慰": "sad",
+    "委屈": "pout",
+    "embarrassed": "shy",
+    "blush": "shy",
+    "modest": "shy",
+    "不好意思": "shy",
+    "谦虚": "shy",
+    "脸红": "shy",
+    "playful": "affectionate",
+    "cute": "affectionate",
+    "tease": "silly_face",
+    "调皮": "silly_face",
+    "俏皮": "silly_face",
+    "卖萌": "affectionate",
+    "可爱": "affectionate",
+    "curious": "raise_eyebrow",
+    "question": "confused",
+    "puzzled": "confused",
+    "unsure": "confused",
+    "doubt": "confused",
+    "疑惑": "confused",
+    "不解": "confused",
+    "好奇": "raise_eyebrow",
+    "serious": "frown",
+    "stern": "frown",
+    "concern": "frown",
+    "concerned": "frown",
+    "严肃": "frown",
+    "担忧": "frown",
+    "mad": "angry",
+    "upset": "angry",
+    "愤怒": "angry",
+    "气愤": "angry",
+    "nervous": "anxious",
+    "worried": "anxious",
+    "worry": "anxious",
+    "紧张": "anxious",
+    "担心": "anxious",
+    "scared": "afraid",
+    "fear": "afraid",
+    "terrified": "afraid",
+    "害怕": "afraid",
+    "tired": "sleepy",
+    "drowsy": "sleepy",
+    "困了": "sleepy",
+    "疲惫": "sleepy",
+    "bye": "good_night",
+    "goodbye": "good_night",
+    "goodnight": "good_night",
+    "晚安": "good_night",
+    "再见": "good_night",
+    "礼貌": "smile",
+    "微笑": "smile",
+}
+
+_PROMPT_GUIDE_ORDER: tuple[tuple[str, str], ...] = (
+    ("happy", "欢迎/赞美/开心"),
+    ("laugh", "幽默/大笑"),
+    ("surprised", "惊讶/惊叹"),
+    ("got_it", "灵机一动/解答"),
+    ("sad", "抱歉/安慰/遗憾"),
+    ("shy", "害羞/被夸奖"),
+    ("affectionate", "亲切/卖萌"),
+    ("silly_face", "调皮/开玩笑"),
+    ("confused", "疑惑/没听清"),
+    ("frown", "严肃提醒"),
+    ("angry", "生气/严正拒绝"),
+    ("good_night", "晚安/道别"),
+)
+
+
+def resolve_expression_name(
+    raw: Any,
+    available: dict[str, tuple[str, str]],
+) -> str | None:
+    """Resolve a canonical expression key, Chinese catalog label, or emotion alias.
+
+    Returns the canonical expression key only if it exists in *available*,
+    failing closed (`None`) for unknown or firmware-unsupported motions.
+    """
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned in available:
+        return cleaned
+
+    for key, (_motion_id, label) in available.items():
+        normalized_label = str(label).strip().lower()
+        if cleaned == normalized_label:
+            return key
+        for part in normalized_label.split("/"):
+            if part and cleaned == part.strip():
+                return key
+
+    aliased = EMOTION_ALIASES.get(cleaned)
+    if aliased and aliased in available:
+        return aliased
+    return None
+
+
+def build_emotion_prompt_guide(available: dict[str, tuple[str, str]]) -> str:
+    """Build a concise LLM-facing scene-to-expression cheatsheet for *available*."""
+    items = [
+        f"{scene}→{key}"
+        for key, scene in _PROMPT_GUIDE_ORDER
+        if key in available
+    ]
+    if not items:
+        return ""
+    return "常用强情绪推荐：" + "，".join(items) + "。"
+
 
 def _start_timer(delay: float, callback: Callable[[], None]) -> None:
     """Run *callback* on a daemon timer; swallow and log unexpected exceptions."""

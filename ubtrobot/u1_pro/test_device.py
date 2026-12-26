@@ -2048,6 +2048,64 @@ class U1CardContractTests(unittest.TestCase):
                     self.assertTrue(card.dispatch("interrupt", {})["interrupted"])
                     self.assertEqual(nodes.interrupts, 2)
 
+    def test_face_play_emotion_prompt_guide_and_semantic_play_aliases(self):
+        import device
+
+        clock = [100.0]
+        nodes = FakeNodes()
+        audio = device.AudioPlugin(nodes, clock=lambda: clock[0])
+        face_play = device.FacePlayPlugin(audio, clock=lambda: clock[0], schedule=lambda d, cb: None)
+
+        tool_def = face_play.get_tool()
+        self.assertIn("tts.speak", tool_def["description"])
+        play_desc = tool_def["inputSchema"]["x-action-params"]["play"]["description"]
+        self.assertIn("happy", play_desc)
+        self.assertIn("laugh", play_desc)
+        self.assertIn("surprised", play_desc)
+
+        listing = face_play.dispatch("list", {})
+        self.assertIn("happy", listing["prompt_guide"])
+        by_name = {item["name"]: item for item in listing["expressions"]}
+        self.assertTrue(by_name["happy"]["recommended_for"])
+
+        # Start card on Canvas and verify an LLM emotion call preempts `on_thinking`
+        # and holds priority against concurrent `on_speaking` baseline micro-expressions.
+        face_play.dispatch("start", {"instance_id": "canvas-1"})
+        self.assertEqual(face_play.dispatch("effect", {"hook_id": "on_thinking"})["state"], "playing")
+
+        queued = face_play.dispatch("play", {"emotion": "抱歉", "action_id": "emo-1"})
+        self.assertEqual(queued["state"], "queued")
+        self.assertEqual(queued["expression"], "sad")
+        self.assertEqual(queued["motion_id"], "A021")
+        self.assertEqual(nodes.string_calls[-1][1]["action"], "A021")
+        self.assertEqual(
+            face_play.dispatch("effect", {"hook_id": "on_speaking"}),
+            {"state": "skipped", "reason": "vendor_action_busy"},
+        )
+
+        # Finish `sad`, then verify English alias + Chinese label work too, and unknown fails closed.
+        audio._on_playback_state({
+            "uuid": audio._active["vendor_uuid"],
+            "phase": "result",
+            "success": True,
+            "state_name": "COMPLETED",
+        })
+        queued_welcome = face_play.dispatch("play", {"name": "welcome", "action_id": "emo-2"})
+        self.assertEqual(queued_welcome["expression"], "happy")
+        self.assertEqual(queued_welcome["motion_id"], "A023")
+        audio._on_playback_state({
+            "uuid": audio._active["vendor_uuid"],
+            "phase": "result",
+            "success": True,
+            "state_name": "COMPLETED",
+        })
+        queued_zh = face_play.dispatch("play", {"name": "大笑", "action_id": "emo-3"})
+        self.assertEqual(queued_zh["expression"], "laugh")
+        self.assertEqual(queued_zh["motion_id"], "A033")
+
+        with self.assertRaises(ValueError):
+            face_play.dispatch("play", {"name": "nonexistent_emotion"})
+
 
 if __name__ == "__main__":
     unittest.main()
