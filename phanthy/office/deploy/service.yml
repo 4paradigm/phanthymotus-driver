@@ -7,6 +7,7 @@ phanthy-office:
     # Pinned SSH host key of the front-desk PC.
     - /opt/phanthy-motus/data:/opt/phanthy-motus/data
   environment:
+    - ACCESS_TOKEN=${ACCESS_TOKEN:-}
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
