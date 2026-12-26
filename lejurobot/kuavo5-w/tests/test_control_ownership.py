@@ -276,6 +276,14 @@ class ControlOwnershipTests(unittest.TestCase):
             # Independent base channel remains available while whole_body_servo holds upper+lower body
             base_lease = self.reserve('base_drive', 'base')
             self.assertTrue(self.bundle.tracker.current('base', base_lease[0]))
+            # Dispatching head_servo start through bundle.dispatch preempts whole_body_servo cooperatively
+            self.bundle._enabled.add('head_servo')
+            self.bundle.dispatch('head_servo', {'action': 'start', 'input_topic': '/navi/head_vel'})
+            self.assertTrue(servo.dispatch('info')['paused'])
+            owners_after = self.bundle.control_ownership()['active_resources']
+            self.assertNotIn('arms', owners_after)
+            self.assertNotIn('lower_body', owners_after)
+            self.assertNotIn('head', owners_after)
         finally:
             servo.close()
             self.release_all()

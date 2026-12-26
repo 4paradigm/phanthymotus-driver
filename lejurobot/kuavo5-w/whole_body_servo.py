@@ -287,6 +287,10 @@ def build_descriptor(
     return descriptor
 
 
+class _TransientLeaseError(RuntimeError):
+    """Recoverable pre-lease condition (channels busy / temporary sensor gap): drop frame without pausing."""
+
+
 class WholeBodyServo:
     """Single-ControlSink 20-DoF whole-body servo for Kuavo 5-W."""
 
@@ -450,9 +454,9 @@ class WholeBodyServo:
                     raise InterruptedError("whole_body_servo superseded by stop")
             busy = self._tracker_busy_channels()
             if busy:
-                raise RuntimeError(f"channels busy: {', '.join(busy)}; stop current action first")
+                raise _TransientLeaseError(f"channels busy: {', '.join(busy)}; stop current action first")
             if self._measured_q20() is None:
-                raise RuntimeError("measured 20-DoF joint baseline unavailable")
+                raise _TransientLeaseError("measured 20-DoF joint baseline unavailable")
 
         published_initial = False
 
@@ -1142,6 +1146,15 @@ class WholeBodyServo:
                         check_snap = (dict(self._leases), self._epoch, self._generation)
                 if check_snap is not None:
                     self._check_live_ownership(*check_snap)
+            except _TransientLeaseError as exc:
+                # Transient pre-lease contention or sensor gap: drop this command without pausing
+                # the card so subsequent frames recover automatically once the channel clears.
+                with self._lock:
+                    if self._session == session:
+                        self._last_outcome = {
+                            "verdict": "dropped",
+                            "reason": _safe_err(exc),
+                        }
             except InterruptedError as exc:
                 release_session = None
                 with self._lock:
@@ -1267,6 +1280,8 @@ class WholeBodyServo:
 
     def _on_watchdog_hold(self) -> None:
         """ControlSink watchdog/expiry hook: fenced by worker session; escalate failed holds."""
+        if self._tick_session is None:
+            raise InterruptedError("whole_body_servo watchdog hold invoked outside worker tick")
         err = self._hold(expected_session=self._tick_session)
         if err:
             exc = RuntimeError(err)

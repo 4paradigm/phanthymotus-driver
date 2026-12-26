@@ -277,17 +277,30 @@ def test_stop_concurrent_with_start_and_channels_busy_does_not_pause_bundle():
     finally:
         servo.close()
 
-    # 2. "channels busy" failure before any lease is committed must NOT call bundle.pause()
+    # 2. Transient "channels busy" before any lease is committed drops the frame without pausing
+    #    the card or the bundle, and recovers automatically once the channel is released.
     bundle2 = _FakeBundle(verified=True)
     servo2 = WholeBodyServo(bundle2, node=_FakeNode())
     try:
         assert servo2.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         # Another card grabs 'arms' before first command arrives
         bundle2.tracker._active["arms"] = (77, "arm")
-        info = _feed_and_wait(servo2, _make_cmd([0.002] * DOF, seq=1), want_applied=1, timeout_s=1.0)
-        assert info["paused"] is True
-        assert "channels busy" in (info["error"] or "")
+        servo2._on_ros_msg(_FakeMsg(_make_cmd([0.002] * DOF, seq=1)))
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            lo = servo2.dispatch("info").get("last_outcome") or {}
+            if lo.get("verdict") == "dropped" and "channels busy" in (lo.get("reason") or ""):
+                break
+            time.sleep(0.01)
+        info = servo2.dispatch("info")
+        assert info["paused"] is False
+        assert info["last_outcome"]["verdict"] == "dropped"
+        assert "channels busy" in (info["last_outcome"]["reason"] or "")
         assert bundle2.pause_calls == []
+        # Once 'arms' is released, the next command succeeds without requiring resume()
+        bundle2.tracker._active.pop("arms", None)
+        info_ok = _feed_and_wait(servo2, _make_cmd([0.002] * DOF, seq=2), want_applied=1, timeout_s=1.0)
+        assert info_ok["applied_count"] >= 1
     finally:
         servo2.close()
 
