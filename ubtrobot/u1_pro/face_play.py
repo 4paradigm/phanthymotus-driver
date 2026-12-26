@@ -52,6 +52,13 @@ DEFAULT_EFFECTS: dict[str, str] = {
     "on_idle": "blink",
 }
 
+# Servo-pacing defaults measured on Shenzhen U1 Pro (10.120.26.242):
+#   blink (A001) ~0.89 s, smile (A007) ~6.40 s, thinking (A029) ~7.32 s,
+#   interrupt_action_audio round-trip ~0.61 s.
+# - `DEFAULT_COOLDOWN_SEC = 2.5`: bounds repeated re-triggers on the 25-DOF
+#   physical silicone servos (unlike AgiBot A3's 0.5 s LCD video throttle).
+# - `DEFAULT_MIN_PREEMPT_SEC = 1.0`: exceeds the ~0.61 s interrupt latency so a
+#   started servo preset ramps visibly before a higher-rank stage preempts it.
 DEFAULT_COOLDOWN_SEC = 2.5
 DEFAULT_MIN_PREEMPT_SEC = 1.0
 DEFAULT_MANUAL_HOLD_SEC = 10.0
@@ -208,19 +215,19 @@ EMOTION_ALIASES: dict[str, str] = {
     "微笑": "smile",
 }
 
-_PROMPT_GUIDE_ORDER: tuple[tuple[str, str], ...] = (
-    ("happy", "欢迎/赞美/开心"),
-    ("laugh", "幽默/大笑"),
-    ("surprised", "惊讶/惊叹"),
-    ("got_it", "灵机一动/解答"),
-    ("sad", "抱歉/安慰/遗憾"),
-    ("shy", "害羞/被夸奖"),
-    ("affectionate", "亲切/卖萌"),
-    ("silly_face", "调皮/开玩笑"),
-    ("confused", "疑惑/没听清"),
-    ("frown", "严肃提醒"),
-    ("angry", "生气/严正拒绝"),
-    ("good_night", "晚安/道别"),
+_PROMPT_GUIDE_ORDER: tuple[str, ...] = (
+    "happy",
+    "laugh",
+    "surprised",
+    "got_it",
+    "sad",
+    "shy",
+    "affectionate",
+    "silly_face",
+    "confused",
+    "frown",
+    "angry",
+    "good_night",
 )
 
 
@@ -258,9 +265,9 @@ def resolve_expression_name(
 def build_emotion_prompt_guide(available: dict[str, tuple[str, str]]) -> str:
     """Build a concise LLM-facing scene-to-expression cheatsheet for *available*."""
     items = [
-        f"{scene}→{key}"
-        for key, scene in _PROMPT_GUIDE_ORDER
-        if key in available
+        f"{EXPRESSION_GUIDES[key]}→{key}"
+        for key in _PROMPT_GUIDE_ORDER
+        if key in available and key in EXPRESSION_GUIDES
     ]
     if not items:
         return ""
@@ -555,17 +562,11 @@ class U1FaceArbiter:
                 self.showing = None
                 self.showing_expression = None
 
-    def on_hook(
-        self,
-        hook: str,
-        *,
-        error: bool = False,
-        after_speech: bool = False,
-    ) -> dict[str, Any]:
+    def on_hook(self, hook: str) -> dict[str, Any]:
         if hook not in self.HOOKS:
             raise ValueError(f"face_play: unknown hook {hook!r}")
         with self._lock:
-            plan = self._decide_on_hook_locked(hook, error=error, after_speech=after_speech)
+            plan = self._decide_on_hook_locked(hook)
         return self._execute_plan(plan)
 
     def release_after_speech(self, seq: int, _retries: int = 0) -> dict[str, Any]:
@@ -766,13 +767,7 @@ class U1FaceArbiter:
         sibling_until = sibling_last + hold_sec if math.isfinite(sibling_last) else float("-inf")
         return now < max(self._manual_until, sibling_until)
 
-    def _decide_on_hook_locked(
-        self,
-        hook: str,
-        *,
-        error: bool = False,
-        after_speech: bool = False,
-    ) -> tuple:
+    def _decide_on_hook_locked(self, hook: str) -> tuple:
         if not self.canvas_active:
             return ("return", self._skip_locked("card_not_started"))
         if not self._settings["auto_enabled"]:
@@ -790,11 +785,7 @@ class U1FaceArbiter:
             self._turn_thinking_until = float("-inf")
             self.speech_seq += 1
             self._speech_turn_seq = self._turn_seq
-            will_track = bool(
-                effects.get("on_speaking")
-                or effects.get("on_idle")
-                or (error and effects.get("on_error"))
-            )
+            will_track = bool(effects.get("on_speaking") or effects.get("on_idle"))
             self._speaking = will_track
             self._speech_open = will_track
             if will_track:
@@ -803,13 +794,8 @@ class U1FaceArbiter:
                     SPEECH_MAX_NO_IDLE_SEC,
                     lambda seq=seq: self._speech_idle_fallback(seq),
                 )
-            if error and effects.get("on_error"):
-                hook = "on_error"
 
         if hook == "on_idle":
-            if after_speech:
-                self._speech_open = False
-                return self._schedule_or_finish_speech_locked(now)
             self._turn_thinking_until = float("-inf")
             if self._speaking:
                 if self._turn_open and (self._speech_open or self._is_backend_speaking(now)):

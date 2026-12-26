@@ -1458,6 +1458,10 @@ class AudioPlugin:
         with self._lock:
             return self._last_manual_at
 
+    def active_snapshot(self) -> dict | None:
+        with self._lock:
+            return dict(self._active) if self._active else None
+
     def is_speech_playing(self, now: float | None = None) -> bool:
         current = self._clock() if now is None else now
         with self._lock:
@@ -1651,7 +1655,15 @@ class AudioPlugin:
             return {"accepted": False, "reason": rpc_failed_reason}
         return {"accepted": True, "action_id": action_id, "vendor_uuid": final_uuid, "request": result}
 
-    def _queue(self, kind: str, payload: dict, action_id: str, tool_name: str = "audio") -> dict:
+    def queue_action(
+        self,
+        kind: str,
+        payload: dict,
+        action_id: str,
+        tool_name: str = "audio",
+        *,
+        hold_manual: bool = True,
+    ) -> dict:
         preempted_auto = None
         settled_early = None
         early_result: dict | None = None
@@ -1675,7 +1687,12 @@ class AudioPlugin:
                 vendor_uuid = str(uuid.uuid4())
                 vendor_payload = dict(payload)
                 vendor_payload["uuid"] = vendor_uuid
-                self._last_manual_at = now
+                # Manual face/head motions arm `manual_hold_sec` so automatic hooks
+                # do not overwrite an intentional gesture; native `tts.speak` yields
+                # naturally via `is_manual_busy()` while playing, without blocking
+                # subsequent turns' `on_thinking` / `on_idle` / `on_error` hooks.
+                if hold_manual:
+                    self._last_manual_at = now
                 self._active = {
                     "action_id": action_id,
                     "vendor_uuid": vendor_uuid,
@@ -1724,6 +1741,15 @@ class AudioPlugin:
             raise RuntimeError(vendor_failed_msg)
         return {"state": "queued", "action_id": action_id, "request": result}
 
+    def _queue(self, kind: str, payload: dict, action_id: str, tool_name: str = "audio") -> dict:
+        return self.queue_action(
+            kind,
+            payload,
+            action_id,
+            tool_name,
+            hold_manual=(tool_name != "tts"),
+        )
+
     def _finish_active_action(self, active: dict, data: dict) -> None:
         state_name = str(data.get("state_name") or data.get("state") or "").upper()
         failed = state_name == "FAILED" or data.get("success") is False
@@ -1757,15 +1783,13 @@ class AudioPlugin:
         if action == "start":
             return self.start()
         if action == "info":
-            with self._lock:
-                active = dict(self._active) if self._active else None
-            return {"state": "ready" if self.running else "idle", "active": active}
+            return {"state": "ready" if self.running else "idle", "active": self.active_snapshot()}
         if action == "speak":
             text = str(args.get("text", "")).strip()
             if not text:
                 raise ValueError("tts.speak requires text")
             action_id = str(args.get("action_id") or uuid.uuid4())[:128]
-            return self._queue("play_text", {"text": text[:4096]}, action_id, "tts")
+            return self.queue_action("play_text", {"text": text[:4096]}, action_id, "tts", hold_manual=False)
         if action in ("interrupt", "stop"):
             return self.stop()
         return None
@@ -2122,7 +2146,7 @@ class ExpressionPlugin:
         })
         schema["x-completion"] = {"actions": ["play"], "timeout": 120}
         schema["x-resource"] = VENDOR_ACTION_RESOURCE
-        return tool(self.PREFIX, "actuator", "控制 U1 Pro 预设表情和轻量手势，例如微笑和眨眼；头部动作由 head 卡片提供。", schema)
+        return tool(self.PREFIX, "actuator", "控制 U1 Pro 预设表情和轻量手势，例如微笑和眨眼；若画布已启用 face_play，优先使用 face_play 即可（无需重复调用本卡）；头部动作由 head 卡片提供。", schema)
 
     def start(self):
         self.running = True
@@ -2141,13 +2165,11 @@ class ExpressionPlugin:
                 raise ValueError("expression.play requires one of the declared expression names")
             legacy_action, _motion_name = self.EXPRESSIONS[name]
             action_id = str(args.get("action_id") or uuid.uuid4())[:128]
-            return self.audio._queue("play_action", {"action": legacy_action}, action_id, "expression")
+            return self.audio.queue_action("play_action", {"action": legacy_action}, action_id, "expression")
         if action in ("interrupt", "stop"):
             return self.stop()
         if action == "info":
-            with self.audio._lock:
-                active = dict(self.audio._active) if self.audio._active else None
-            return {"state": "ready" if self.running else "idle", "active": active}
+            return {"state": "ready" if self.running else "idle", "active": self.audio.active_snapshot()}
         return None
 
 
@@ -2387,15 +2409,15 @@ class FacePlayPlugin:
             legacy_action, motion_name = self.expressions[name]
             action_id = str(args.get("action_id") or uuid.uuid4())[:128]
             self.arbiter.prepare_manual_play()
-            queued = self.audio._queue("play_action", {"action": legacy_action}, action_id, self.PREFIX)
+            queued = self.audio.queue_action("play_action", {"action": legacy_action}, action_id, self.PREFIX)
             if queued.get("state") == "queued":
                 returned_uuid = _vendor_action_uuid(queued.get("request") or {})
-                with self.audio._lock:
-                    vendor_uuid = (
-                        self.audio._active.get("vendor_uuid")
-                        if self.audio._active and self.audio._active.get("action_id") == action_id
-                        else returned_uuid
-                    )
+                active = self.audio.active_snapshot()
+                vendor_uuid = (
+                    active.get("vendor_uuid")
+                    if active and active.get("action_id") == action_id
+                    else returned_uuid
+                )
                 self.arbiter.note_manual_play(name, vendor_uuid)
                 return {
                     **queued,
@@ -2406,14 +2428,9 @@ class FacePlayPlugin:
             return queued
         if action == "effect":
             hook = str(args.get("hook_id") or "").strip()
-            return self.arbiter.on_hook(
-                hook,
-                error=args.get("error") is True,
-                after_speech=args.get("after_speech") is True,
-            )
+            return self.arbiter.on_hook(hook)
         if action == "info":
-            with self.audio._lock:
-                active = dict(self.audio._active) if self.audio._active else None
+            active = self.audio.active_snapshot()
             info = self.arbiter.info()
             return {
                 "state": "ready" if info["canvas_active"] else "idle",
@@ -2583,7 +2600,7 @@ class HeadPlugin:
                 raise ValueError("head.play requires one of the declared head motion names")
             legacy_action, _motion_name = self.HEAD_ACTIONS[name]
             action_id = str(args.get("action_id") or uuid.uuid4())[:128]
-            return self.audio._queue("play_action", {"action": legacy_action}, action_id, "head")
+            return self.audio.queue_action("play_action", {"action": legacy_action}, action_id, "head")
         if action in ("interrupt", "stop"):
             return self.stop()
         if action == "info":

@@ -12,6 +12,10 @@ ros:
 plugins:
   face_play:
     auto_enabled: true
+    # Measured on Shenzhen U1 Pro: blink=0.89s, smile=6.40s, thinking=7.32s,
+    # interrupt_action_audio=~0.61s. `cooldown_sec` limits re-driving the 25
+    # physical facial servos; `min_preempt_sec` (> 0.61s interrupt latency)
+    # lets a started expression ramp visibly before a higher stage preempts it.
     cooldown_sec: 2.5
     min_preempt_sec: 1.0
     manual_hold_sec: 10.0

@@ -2106,6 +2106,43 @@ class U1CardContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             face_play.dispatch("play", {"name": "nonexistent_emotion"})
 
+    def test_native_tts_does_not_arm_manual_hold_against_subsequent_auto_hooks(self):
+        import device
+
+        clock = [100.0]
+        nodes = FakeNodes()
+        audio = device.AudioPlugin(nodes, clock=lambda: clock[0])
+        face_play = device.FacePlayPlugin(audio, clock=lambda: clock[0], schedule=lambda d, cb: None)
+        face_play.dispatch("start", {"instance_id": "canvas-1"})
+
+        # Turn 1: thinking starts, then native `tts.speak` preempts it safely.
+        self.assertEqual(face_play.dispatch("effect", {"hook_id": "on_thinking"})["state"], "playing")
+        queued = audio.dispatch("speak", {"text": "你好", "action_id": "tts-native-1"})
+        self.assertEqual(queued["state"], "queued")
+        self.assertEqual(audio.active_snapshot()["tool_name"], "tts")
+
+        # While native `tts.speak` is playing, auto hooks yield (`vendor_action_busy`).
+        self.assertEqual(
+            face_play.dispatch("effect", {"hook_id": "on_error"}),
+            {"state": "skipped", "reason": "vendor_action_busy"},
+        )
+
+        # Once native `tts.speak` completes, `manual_hold` is NOT armed, so the next turn works immediately.
+        with mock.patch.object(device, "_acp_notify"):
+            audio._on_playback_state({
+                "uuid": audio.active_snapshot()["vendor_uuid"],
+                "phase": "result",
+                "success": True,
+                "state_name": "COMPLETED",
+            })
+        self.assertIsNone(audio.active_snapshot())
+        self.assertFalse(face_play.arbiter.info()["manual_hold"])
+
+        clock[0] += 3.0
+        next_turn = face_play.dispatch("effect", {"hook_id": "on_thinking"})
+        self.assertEqual(next_turn["state"], "playing")
+        self.assertEqual(next_turn["expression"], "thinking")
+
 
 if __name__ == "__main__":
     unittest.main()

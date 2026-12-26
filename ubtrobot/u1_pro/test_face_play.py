@@ -315,13 +315,15 @@ class U1FaceArbiterTests(unittest.TestCase):
         self.assertEqual(heard["state"], "playing")
         self.assertEqual(heard["expression"], "gaze")
 
-    def test_error_speech_holds_confused_then_falls_back_to_speaking_or_idle(self):
+    def test_error_hold_protects_confused_then_falls_back_to_speaking_or_idle(self):
         self.arbiter.configure({"on_hearing": "gaze"})
-        # Error speech starts: plays `confused` and blocks `on_idle` & `on_hearing` during hold.
-        err = self.arbiter.on_hook("on_speaking", error=True)
+        # Agent Core fires `on_error`; perception TTS then speaks an apology (`on_speaking`).
+        err = self.arbiter.on_hook("on_error")
         self.assertEqual(err["state"], "playing")
         self.assertEqual(err["hook"], "on_error")
         self.assertEqual(err["expression"], "confused")
+        self.assertEqual(self.arbiter.on_hook("on_speaking")["reason"], "error_hold")
+        self.assertTrue(self.arbiter.speaking)
 
         self.timers.advance(1.2)
         self.assertEqual(self.arbiter.on_hook("on_hearing")["reason"], "error_hold")
@@ -332,10 +334,11 @@ class U1FaceArbiterTests(unittest.TestCase):
         self.assertEqual(outcomes[0]["hook"], "on_speaking")
         self.assertEqual(outcomes[0]["expression"], "smile")
 
-        # Now test short error speech that ends BEFORE error_hold_sec expires.
+        # Now test short error apology that ends BEFORE error_hold_sec expires.
         self.backend.finish_auto(self.arbiter)
         self.timers.advance(5.0)
-        self.assertEqual(self.arbiter.on_hook("on_speaking", error=True)["hook"], "on_error")
+        self.assertEqual(self.arbiter.on_hook("on_error")["hook"], "on_error")
+        self.assertEqual(self.arbiter.on_hook("on_speaking")["reason"], "error_hold")
         self.timers.advance(0.8)
         self.arbiter.on_hook("on_idle")
         self.timers.advance(DEFAULT_SPEECH_END_GRACE_SEC + 0.05)
@@ -535,7 +538,7 @@ class U1FaceArbiterTests(unittest.TestCase):
         self.arbiter.configure({"speech_end_grace_sec": 0.8, "min_preempt_sec": 0.3})
         self.arbiter.on_hook("on_speaking")
         self.backend.finish_auto(self.arbiter)
-        self.arbiter.on_hook("on_idle", after_speech=True)
+        self.arbiter.on_hook("on_idle")
         self.timers.advance(0.1)
         self.assertEqual(self.arbiter.on_hook("on_thinking")["state"], "playing")
 
@@ -572,10 +575,10 @@ class U1FaceArbiterTests(unittest.TestCase):
         self.assertIsNone(resolve_expression_name(123, full_catalog))
         self.assertIsNone(resolve_expression_name("sorry", CATALOG))  # `sad` absent from minimal CATALOG
 
-        # Prompt guide only mentions presets available in the firmware catalog.
+        # Prompt guide derives wording from EXPRESSION_GUIDES and only mentions available presets.
         minimal_guide = build_emotion_prompt_guide(CATALOG)
-        self.assertIn("happy", minimal_guide)
-        self.assertIn("confused", minimal_guide)
+        self.assertIn("欢迎/赞美/开心回答→happy", minimal_guide)
+        self.assertIn("疑惑/没听清/遇到异常→confused", minimal_guide)
         self.assertNotIn("laugh", minimal_guide)
         self.assertNotIn("surprised", minimal_guide)
         self.assertEqual(build_emotion_prompt_guide({}), "")
