@@ -113,7 +113,7 @@ HARD_MAX_HEAD_PITCH_SPEED_RAD_S = math.radians(_HEAD_HARD_MAX_PITCH_DEG_S)
 BOUNDS_CACHE_TTL_S = 0.5
 
 _GROUPS = (
-    {"name": "torso", "offset": 0, "count": 4, "unit": "rad", "resource": "leg", "cost_tier": 1},
+    {"name": "torso", "offset": 0, "count": 4, "unit": "rad", "resource": "lower_body", "cost_tier": 1},
     {"name": "left_arm", "offset": 4, "count": 7, "unit": "rad", "resource": "arm_l", "cost_tier": 0},
     {"name": "right_arm", "offset": 11, "count": 7, "unit": "rad", "resource": "arm_r", "cost_tier": 0},
     {"name": "head", "offset": 18, "count": 2, "unit": "rad", "resource": "head", "cost_tier": 0},
@@ -669,6 +669,8 @@ class WholeBodyServo:
             return {"state": "error", "error": _safe_err(exc)}
 
     def _info(self) -> dict:
+        if not self._urdf_pub.published:
+            self._urdf_pub.ensure_published(self.node)
         leg_b, arm_b, head_b = self._get_verified_bounds()
         limits_verified = bool(leg_b and arm_b and head_b)
         ros1 = getattr(self.bundle, "ros1", None)

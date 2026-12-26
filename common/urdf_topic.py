@@ -71,6 +71,7 @@ class LatchedUrdfPublisher:
         return xml if isinstance(xml, str) and xml.strip() else ""
 
     def ensure_published(self, node) -> bool:
+        """Publish the URDF once (or on hash change). Intended for start/info lifecycle calls, not hot loops."""
         if not self.topic or node is None or not hasattr(node, "create_publisher"):
             return False
         xml = self.read_urdf()

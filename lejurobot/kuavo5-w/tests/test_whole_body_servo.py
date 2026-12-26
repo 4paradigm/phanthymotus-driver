@@ -295,7 +295,7 @@ def test_stop_concurrent_with_start_and_channels_busy_does_not_pause_bundle():
 def test_tool_schema_declares_group_resources_hooks_and_dangerous():
     servo = WholeBodyServo(_FakeBundle(), node=None)
     schema = servo.tool()["inputSchema"]
-    assert schema["x-resource"] == ["leg", "arm_l", "arm_r", "head"]
+    assert schema["x-resource"] == ["lower_body", "arm_l", "arm_r", "head"]
     assert schema["x-is-dangerous"] is True
     assert schema["x-hooks"]["on_interrupt_motion"] == {"action": "pause"}
     assert schema["x-hooks"]["on_interrupt_all"] == {"action": "pause"}
@@ -529,10 +529,10 @@ def test_preempt_during_blocking_start_motion_leaves_no_stale_lease():
         servo.close()
 
 
-def test_head_soft_bounds_preserve_margin():
+def test_head_bounds_match_mechanical_stops():
     from whole_body_servo import HEAD_BOUNDS_RAD
 
-    # Hardware/firmware limits match HeadPlugin & head_servo (+/-30 deg yaw, +/-25 deg pitch)
+    # Hardware/firmware limits match HeadPlugin & head_servo.HARD_* (+/-30 deg yaw, +/-25 deg pitch)
     assert abs(math.degrees(HEAD_BOUNDS_RAD[0][1]) - 30.0) < 1e-6
     assert abs(math.degrees(HEAD_BOUNDS_RAD[1][1]) - 25.0) < 1e-6
 
