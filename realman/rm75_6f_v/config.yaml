@@ -13,6 +13,36 @@ vision_capture:
   output_dir: /opt/phanthy-motus/data/vision_capture/realman
   fps: 15
   max_duration_s: 30
+teach:
+  # Motion/recording off by default: the card stays registered to match driver.yaml,
+  # and RM75_TEACH_ENABLED=1 is the only switch that enables teaching/playback actions.
+  data_dir: /opt/phanthy-motus/data/teach/realman
+  max_recording_s: 300
+  drag_start_timeout_s: 5
+  drag_exit_timeout_s: 10
+  # Longest joint feedback gap that may be interpolated. Joints are polled over TCP every 25 ms;
+  # reads on an RM75-6FB (V1.7.5) take about 8 ms but occasionally stall (215-294 ms observed).
+  max_gap_ms: 400
+  # 30 Hz low-follow CANFD passthrough aligned with servo.py. Playback slows down locally
+  # wherever the requested speed would exceed the joint speed/acceleration limits below.
+  stream_hz: 30
+  # Measured on RM75-6FB (V1.7.5, standard parallel gripper unloaded) across all enabled
+  # tiers (0.25x / 0.5x / 1x): 0.64 deg at 0.25x, 0.5x completed cleanly, and 2.30-4.03 deg
+  # at 1x (including 2.33 deg on a 1x mid-stream pause -> resume run). The arm is compared with
+  # every frame of the last 0.8 s, so steady following lag does not count.
+  # Headroom above the 4.03 deg 1x worst case is ~24% (~0.97 deg), so a safe mid-playback
+  # abort (rm_set_arm_slow_stop) is the expected failure mode at 1x under heavier payload
+  # or brisker takes; raise this only with new hardware measurements.
+  # Higher speed tiers (> 1x) remain removed from SPEED_TIERS until measured on hardware.
+  tracking_tolerance_deg: 5.0
+  # rm_movej to/from the start pose; never above safety.max_speed_percent.
+  max_approach_speed_percent: 10
+  # Playback follows the recorded speed, so it is limited by these shares of the joint limits
+  # and not by safety.max_speed_percent. Robot runs so far reached 48.6 deg/s and 281 deg/s^2;
+  # raise these only after faster runs have been measured.
+  max_playback_speed_percent: 30
+  max_playback_accel_percent: 50
+  max_auto_approach_deg: 10.0
 safety:
   max_speed_percent: 10
   default_speed_percent: 5

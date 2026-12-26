@@ -27,6 +27,7 @@ except ModuleNotFoundError as exc:
 
 from hardware import (
     JOINT_NAMES, JOINT_LIMITS_DEG, JOINT_MAX_SPEED_DEG_S, RM75SDKClient,
+    effective_joint_limits, motion_deadline_seconds, preflight_arm,
 )
 
 
@@ -238,18 +239,7 @@ class RM75Plugin:
         }
 
     def _preflight(self):
-        state = self.client.call("rm_get_arm_all_state")
-        joint_errors = [int(value) for value in state.get("joint_err_code", [])]
-        arm_errors = state.get("err", {})
-        if len(joint_errors) != 7 or any(joint_errors):
-            raise RuntimeError(f"joint error preflight failed: {joint_errors}")
-        arm_error_codes = [int(value) for value in arm_errors.get("err", []) if int(value) != 0]
-        if arm_error_codes:
-            raise RuntimeError(f"arm error preflight failed: {arm_errors}")
-        enabled = [int(value) for value in state.get("joint_en_flag", [])]
-        if len(enabled) != 7 or not all(enabled):
-            raise RuntimeError(f"all seven joints must be enabled before motion: {enabled}")
-        return state
+        return preflight_arm(self.client, require_enabled=True)
 
     def _prepare_target(self, args):
         if not self.client.motion_enabled:
@@ -264,20 +254,13 @@ class RM75Plugin:
             index: args.get(field, current[index])
             for index, field in enumerate(joint_fields)
         }
-        controller_min = [float(value) for value in self.client.call("rm_get_joint_drive_min_pos")]
-        controller_max = [float(value) for value in self.client.call("rm_get_joint_drive_max_pos")]
-        if len(controller_min) != 7 or len(controller_max) != 7:
-            raise RuntimeError("controller did not return seven joint limits")
+        bounds = effective_joint_limits(self.client)
         target = [0.0] * 7
         for index, raw in requested.items():
             value = float(raw)
             if not math.isfinite(value):
                 raise ValueError(f"joint{index + 1}_deg must be finite")
-            official_low, official_high = JOINT_LIMITS_DEG[index]
-            low = max(official_low, controller_min[index])
-            high = min(official_high, controller_max[index])
-            if not math.isfinite(low) or not math.isfinite(high) or low > high:
-                raise RuntimeError(f"invalid controller limits for joint{index + 1}: [{low}, {high}]")
+            low, high = bounds[index]
             if not low <= value <= high:
                 raise ValueError(f"joint{index + 1}_deg must be within [{low}, {high}]")
             target[index] = value
@@ -287,11 +270,9 @@ class RM75Plugin:
         return current, target, speed
 
     def _motion_deadline_seconds(self, start, target, speed_percent):
-        estimates = [
-            abs(expected - actual) / (maximum * speed_percent / 100.0)
-            for actual, expected, maximum in zip(start, target, JOINT_MAX_SPEED_DEG_S)
-        ]
-        return min(self.max_motion_seconds, max(30.0, max(estimates, default=0.0) * 3.0 + 10.0))
+        return motion_deadline_seconds(
+            start, target, speed_percent, self.max_motion_seconds, min_seconds=30.0
+        )
 
     def _acp_callback(self, action_id: str, status: str, result: dict):
         """POST action completion to Agent Core."""
@@ -1415,6 +1396,10 @@ class CartesianPlugin:
             self._confirmed_pose_mm_deg = list(pose)
             self._confirmed_pose_revision += 1
 
+    def invalidate_confirmed_pose(self):
+        """Forget the confirmed pose after another card has moved the arm."""
+        self._invalidate_confirmed_pose()
+
     def _invalidate_confirmed_pose(self):
         with self._confirmed_pose_lock:
             self._confirmed_pose_mm_deg = None
@@ -1925,17 +1910,37 @@ class CartesianPlugin:
 def build_plugins(config, namespace, ros2):
     from pick_place import PickPlacePlugin
     from servo import RM75ServoPlugin
+    from teaching import TeachPlugin
 
     client = RM75SDKClient(config)
     shared = client.shared_client()
     arm = RM75Plugin(shared, config, namespace=namespace, ros2=ros2)
+    cartesian = CartesianPlugin(shared, config, arm_plugin=arm, namespace=namespace, ros2=ros2)
+    # The deployment is the only switch: service.yml always sets this variable.
+    # Register the card unconditionally to stay in sync with driver.yaml; when
+    # disabled, TeachPlugin keeps info read-only and rejects motion/mutating calls.
+    raw_teach_enabled = os.environ.get("RM75_TEACH_ENABLED", "0")
+    teach_enabled = raw_teach_enabled == "1"
+    if raw_teach_enabled not in ("0", "1"):
+        print(
+            f"[rm75] ignoring invalid RM75_TEACH_ENABLED={raw_teach_enabled!r}; expected '0' or '1', teach card disabled",
+            flush=True,
+        )
     plugins = [
         client,
         arm,
         GripperPlugin(shared, config, namespace=namespace, ros2=ros2),
         RM75ServoPlugin(shared, config, namespace=namespace, ros2=ros2),
-        CartesianPlugin(shared, config, arm_plugin=arm, namespace=namespace, ros2=ros2),
+        cartesian,
         PickPlacePlugin(client.exclusive_client(), config, namespace, ros2),
+        TeachPlugin(
+            client.exclusive_client(),
+            config,
+            namespace=namespace,
+            ros2=ros2,
+            on_pose_changed=cartesian.invalidate_confirmed_pose,
+            enabled=teach_enabled,
+        ),
     ]
     camera_config = config.get("ext_camera", {})
     ext_camera_plugin = None

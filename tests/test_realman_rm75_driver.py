@@ -116,6 +116,7 @@ class RealManRM75ImageContractTests(unittest.TestCase):
         # block is discarded, and the same class ends up as two objects.
         from servo import RM75ServoPlugin
         from pick_place import PickPlacePlugin
+        from teaching import TeachPlugin
 
         calls = []
 
@@ -131,7 +132,7 @@ class RealManRM75ImageContractTests(unittest.TestCase):
             )
         self.assertEqual(
             [device.RM75SDKClient, device.RM75Plugin, device.GripperPlugin,
-             RM75ServoPlugin, device.CartesianPlugin, PickPlacePlugin, FakeCamera],
+             RM75ServoPlugin, device.CartesianPlugin, PickPlacePlugin, TeachPlugin, FakeCamera],
             [type(plugin) for plugin in enabled],
         )
         self.assertIs(enabled[0], enabled[1].client._client)
@@ -144,7 +145,7 @@ class RealManRM75ImageContractTests(unittest.TestCase):
         disabled = device.build_plugins({}, "rm75", ros2)
         self.assertEqual(
             [device.RM75SDKClient, device.RM75Plugin, device.GripperPlugin,
-             RM75ServoPlugin, device.CartesianPlugin, PickPlacePlugin],
+             RM75ServoPlugin, device.CartesianPlugin, PickPlacePlugin, TeachPlugin],
             [type(plugin) for plugin in disabled],
         )
 

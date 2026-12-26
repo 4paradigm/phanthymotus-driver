@@ -31,6 +31,11 @@ Available tools are:
   the requested base-frame B using
   joint-space planning by default, with an explicit TCP-linear mode available.
   Relative `move_offset`, absolute `movel`, and waypoint `movep` are not exposed.
+- `teach`: drag teaching recording (`rm_start_drag_teach` / `rm_stop_drag_teach`),
+  named local 50 ms 7-DOF trajectory persistence, dynamic velocity/acceleration
+  validation, two-stage start-pose verification (`rm_movej`), and low-follow
+  CANFD stream playback (`rm_movej_canfd(..., follow=False)`) with pause, resume,
+  and controlled software deceleration stop (`rm_set_arm_slow_stop`).
 - `ext_camera`: multi-instance upper-computer USB camera card. A RealSense
   instance can publish RGB, depth, or left infrared without going through the
   RealMan controller.
@@ -151,6 +156,74 @@ consumed; this prevents a late event from completing the next action.
 The controller's collision level, electronic fences, virtual walls, and
 physical safety system remain responsible for collision protection; the driver
 has no environment model and does not plan a detour around obstacles.
+
+## Drag teaching and CANFD trajectory playback (`teach`)
+
+`teach` provides local 7-DOF trajectory recording and playback compatible with
+both Gen-3 (e.g. RM75-6FB `V1.7.5`) and Gen-4 RealMan controllers without
+relying on Gen-4-only controller trajectory file APIs:
+
+- **Off by default**: the `teach` card is always registered to match
+  `driver.yaml`, while teaching, recording, deletion and playback actions stay
+  locked until `RM75_TEACH_ENABLED=1` is set in the deployment environment
+  (read-only `info`/`list_trajectories` still work and disabled motion calls
+  return an actionable `RM75_TEACH_ENABLED=1` error instead of unknown-tool).
+  For a PR image:
+  `curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo RM75_TEACH_ENABLED=1 bash -s -- <image>`.
+- **Persistent data mount**: `deploy/service.yml` mounts
+  `${RM75_TEACH_DATA_DIR:-/opt/phanthy-motus/data/teach/realman}` read-write at
+  `/opt/phanthy-motus/data/teach/realman` nested inside the read-only
+  `/opt/phanthy-motus/data:ro` mount (Docker orders nested bind mounts by path
+  depth so the inner writable mount wins; `RM75_TEACH_DATA_DIR` changes only the
+  host-side directory, while the container path stays fixed to `config.yaml`).
+- **Approach & playback speed**: moves to and from the start pose use `rm_movej` at 5/8/10%
+  (`slow`/`normal`/`fast`) and never exceed `safety.max_speed_percent`. Playback
+  defaults to `0.5x` (verified margin; `0.25x` and `1x` also available) and is
+  bounded by the joint limits below.
+- **Controller limits fail closed**: before entering drag or starting playback,
+  `teach` reads `rm_get_joint_drive_min_pos` and `rm_get_joint_drive_max_pos`
+  and intersects them with `JOINT_LIMITS_DEG`. Any read error or conflicting
+  limit aborts immediately without falling back to default limits.
+- **Velocity, acceleration, and discontinuity guards**: recordings are checked
+  for feedback gaps (`teach.max_gap_ms`, default `400`), raw sample jumps and
+  per-joint velocity. Peak acceleration is stored as metadata. Before any
+  approach, playback takes the tightest of the rated, drive and controller joint
+  limits, scaled by `teach.max_playback_speed_percent`
+  (default `30`) and `teach.max_playback_accel_percent` (default `50`). It then plans one
+  rest-to-rest rate profile over a smooth path through the recording and streams
+  frames sampled from that profile (`rm_movej_canfd(..., follow=False)` at
+  `30 Hz`). Commanded joint speed and acceleration therefore stay within those
+  limits at every speed tier, including start, stop, pause and resume; fast parts
+  run slower than requested (`rate_clamped`, `min_scheduled_rate`). Smoothing
+  rounds a corner by at most 1/8 of its second difference (about `0.2°` at
+  `600°/s²`); the start and end poses are exact. These are command limits: the
+  acceleration of the physical arm is not measured. Playback stops if the arm
+  deviates more than `teach.tracking_tolerance_deg` (default `5°`; measured
+  `0.64°` at `0.25x` and `2.30°–4.03°` at `1x` on an RM75-6FB `V1.7.5`, with
+  `SPEED_TIERS` limited to `0.25x`/`0.5x`/`1x`) from every frame of the last 0.8 s.
+- **Recording that ends by itself**: at `teach.max_recording_s` the take is saved
+  and shown as `last_recording` in `info`; a later `stop_trajectory` returns it.
+  No completion is sent, because no action is pending.
+- **Two-stage start-pose protection**: if any joint deviates from the recorded
+  start pose by more than `teach.max_auto_approach_deg` (default `10°`),
+  one-shot automatic playback is rejected. Operators must clear the workspace
+  and either move near the start pose first or explicitly set
+  `allow_large_approach=true` together with `pause_at_start=true` to confirm
+  start arrival before `resume`.
+- **Controlled stop, ambiguous-command latching & sibling-card safety**:
+  drag entry (`rm_start_drag_teach`), start approach (`rm_movej`), and CANFD
+  streaming (`rm_movej_canfd`) mark arm ownership as active/uncertain *before*
+  transmitting the SDK command. If communication drops (`-1`/`-2`/timeout)
+  before a reply arrives, the SDK handle is invalidated for clean reconnect and
+  arm ownership stays latched (`state: unknown`, `stop_state: unknown` /
+  `stop_failed`) until `stop_motion` or `stop_trajectory` confirms drag exit
+  and two consecutive stationary polls (`rm_set_arm_slow_stop` is a software
+  controlled deceleration, **not** a hardware physical E-stop). When `teach` is
+  idle and a sibling exclusive card (such as `weigh` or `vision_pick_and_drop`)
+  owns the arm, `teach.stop_motion` does not issue SDK writes or interfere with
+  that card. When deploying to a shared Jetson host running unmerged feature
+  cards (such as `weigh`), merge those card files/branches into the build
+  before replacing the container image so sibling cards are never lost.
 
 The HTTP service listens on port `15718` and provides `/health` and `/mcp`.
 The normal Agent Core runtime still initializes its ROS/DDS transport, but robot
