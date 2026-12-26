@@ -50,8 +50,12 @@ class FakeNative:
 
 
 class FakeNodes:
+    run_motion = m20.M20Nodes.run_motion
+
     def __init__(self):
         self.native = FakeNative()
+        self.chassis_command_lock = threading.Lock()
+        self.sleep_interlock = False
         self.last_velocity = None
         self.motion_event_topic = "/host/lynx_m20/motion_events"
         self.events = []
@@ -82,6 +86,8 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes._motion_condition = threading.Condition(threading.Lock())
         nodes._motion_command = None
         nodes._motion_shutdown = False
+        nodes.chassis_command_lock = threading.Lock()
+        nodes.sleep_interlock = False
         nodes._active_motion = None
         nodes.events = []
         nodes.nav_frames = []
@@ -348,20 +354,37 @@ class LynxM20ContractTests(unittest.TestCase):
         worker.join(1)
         self.assertEqual(1, len(client._udp.sent))
 
-    def test_device_commands_use_documented_native_protocol(self):
+    def test_tcp_keeps_mode_reports_after_the_reply_in_the_same_read(self):
+        client = protocol.BasicServerClient({})
+        client._tcp = Mock()
+        reply = protocol.encode_frame(1, 100, 100)
+        report = protocol.encode_frame(42, 1002, 6, {"ControlUsageMode": 1})
+        client._tcp.recv.return_value = reply + report
+        with patch.object(protocol.time, "monotonic", return_value=10):
+            self.assertEqual(100, client.request(100, 100)["PatrolDevice"]["Type"])
+            self.assertEqual(protocol.decode_frame(report)[1], client.read_report("1002:6", since=0, max_age=3))
+            self.assertIsNone(client.read_report("1002:6", since=10, max_age=3))
+        with patch.object(protocol.time, "monotonic", return_value=14):
+            self.assertIsNone(client.read_report("1002:6", since=0, max_age=3))
+        client.close()
+        with patch.object(protocol.time, "monotonic", return_value=11):
+            self.assertIsNone(client.read_report("1002:6", since=0, max_age=3))
+
+    def test_tcp_closed_connection_fails_immediately(self):
+        client = protocol.BasicServerClient({})
+        client._tcp = Mock()
+        client._tcp.recv.return_value = b""
+        with self.assertRaises(ConnectionError):
+            client.request(100, 100)
+
+    def test_light_commands_use_documented_native_protocol(self):
         nodes = FakeNodes()
         lights = m20.M20LightsPlugin(nodes).dispatch("lights", {"front": "on", "rear": "off"})
         self.assertEqual((1101, 2, {"Front": 1, "Back": 0}), (lights["type"], lights["command"], lights["items"]))
-        plugin = m20.M20DevicePlugin(nodes)
-        mode = plugin.dispatch("mode", {"mode": "assist"})
-        self.assertEqual({"Mode": 2}, mode["items"])
-        sleep = plugin.dispatch("auto_sleep", {"enabled": True, "minutes": 10})
-        self.assertEqual({"Auto": True, "Sleep": False, "Time": 10}, sleep["items"])
 
     def test_all_card_lifecycle_dispatch_is_separate_from_business_commands(self):
         from unittest.mock import Mock
         from common.vendor_runtime import DriverBundle
-
         nodes = Mock()
         nodes.state_output = [{"topic": "/host/lynx_m20/state", "format": "data/json"}]
         nodes.streams = {"imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
@@ -370,7 +393,7 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.motion_event_topic = "/host/lynx_m20/motion_events"
         plugins = [m20.M20StatePlugin(nodes), m20.M20MotionPlugin(nodes),
                    m20.M20MotionEventsPlugin(nodes), m20.M20ChargePlugin(nodes),
-                   m20.M20DevicePlugin(nodes), m20.M20LightsPlugin(nodes),
+                   m20.M20HibernatePlugin(nodes), m20.M20LightsPlugin(nodes),
                    m20.M20ProNavigationPlugin(nodes)]
         bundle = DriverBundle(plugins)
         for definition in bundle.get_all_tools():
@@ -396,6 +419,7 @@ class LynxM20ContractTests(unittest.TestCase):
     def test_charging_actions_have_distinct_names_and_keep_protocol(self):
         from unittest.mock import Mock
         nodes = Mock()
+        nodes.run_motion.side_effect = lambda command, *args: command(*args)
         plugin = m20.M20ChargePlugin(nodes)
         actions = plugin.get_tool()["inputSchema"]["properties"]["action"]["enum"]
         self.assertEqual({"start_charging", "stop_charging", "reset"}, set(actions))
@@ -407,9 +431,44 @@ class LynxM20ContractTests(unittest.TestCase):
             plugin.dispatch("unknown", {})
         nodes.native.request.assert_not_called()
 
-    def test_unknown_device_and_navigation_actions_fail_without_commands(self):
+    def test_base_driving_cards_declare_shared_resources(self):
+        nodes = Mock()
+        motion = m20.M20MotionPlugin(nodes).get_tool()
+        navigation = m20.M20ProNavigationPlugin(nodes).get_tool()
+        charging = m20.M20ChargePlugin(nodes).get_tool()
+        hibernation = m20.M20HibernatePlugin(nodes).get_tool()
+        self.assertEqual("base", motion["inputSchema"]["x-resource"])
+        self.assertEqual(["base", "map"], navigation["inputSchema"]["x-resource"])
+        self.assertEqual("base", charging["inputSchema"]["x-resource"])
+        self.assertEqual("base", hibernation["inputSchema"]["x-resource"])
+
+    def test_motion_summary_reports_feedback_age(self):
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock = threading.Lock()
+        nodes.values = {"motion_info": {"data": {"motion_state": {"state": 4}}}}
+        nodes._received_at = {"motion_info": time.monotonic()}
+        fresh = nodes.motion_summary()
+        self.assertEqual(4, fresh["state"])
+        self.assertLess(fresh["age_s"], 1)
+
+    def test_hibernation_uses_basic_status_fallback_when_push_is_missing(self):
+        nodes = Mock(native=Mock(enabled=True), is_pro=False, sleep_interlock=False)
+        nodes.native.read_report.return_value = None
+        nodes.native.request.return_value = {
+            "PatrolDevice": {"Type": 1002, "Command": 6,
+                              "Items": {"ControlUsageMode": 0}}
+        }
+        nodes.motion_active.return_value = False
+        nodes.motion_summary.return_value = {
+            "state": 4, "age_s": 0.1, "vel_x": 0, "vel_y": 0, "vel_yaw": 0,
+        }
+        result = m20.M20HibernatePlugin(nodes).dispatch("check", {})
+        self.assertTrue(result["sleep_ready"])
+        nodes.native.request.assert_called_once_with(1002, 6)
+
+    def test_unknown_hibernation_and_navigation_actions_fail_without_commands(self):
         from unittest.mock import Mock
-        for cls in (m20.M20DevicePlugin, m20.M20LightsPlugin, m20.M20ProNavigationPlugin):
+        for cls in (m20.M20HibernatePlugin, m20.M20LightsPlugin, m20.M20ProNavigationPlugin):
             nodes = Mock()
             plugin = cls(nodes)
             with self.assertRaises(ValueError):
