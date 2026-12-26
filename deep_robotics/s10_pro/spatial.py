@@ -380,10 +380,10 @@ class S10ControlledSpatialPlugin:
             return {"ok": False, "code": "INVALID_ACTION"}
         return self._dispatch_checked(action, args)
 
-    def select_map(self, name):
-        return self._dispatch_checked("load_map", {"map_name": name, "confirm": True})
+    def select_map(self, name, *, expected_generation=None):
+        return self._dispatch_checked("load_map", {"map_name": name, "confirm": True}, expected_generation)
 
-    def _dispatch_checked(self, action, args):
+    def _dispatch_checked(self, action, args, expected_generation=None):
         if action in self.CONFIRM_ACTIONS and action in self.ACTIONS:
             args = {"confirm": True, **args}
         if action in self.CONFIRM_ACTIONS and args.get("confirm") is not True:
@@ -445,6 +445,11 @@ class S10ControlledSpatialPlugin:
                 if self.navigation is None:
                     return {"ok": False, "code": "UNAVAILABLE", "error": "native navigation is unavailable"}
                 return self._location_info(action)
+            if expected_generation is not None:
+                monitor = self._map_monitor
+                if (not monitor._running or monitor._generation != expected_generation
+                        or self._active_map(self._map_inventory()) != args["map_name"]):
+                    return {"ok": False, "code": "SELECTION_CHANGED"}
             result = self._dispatch_spatial(action, args)
             if result and result.get("ok"):
                 monitor = getattr(self, "_map_monitor", None)
@@ -456,7 +461,8 @@ class S10ControlledSpatialPlugin:
                     name = result.get("map_name") or args.get("map_name")
                     mode = (args.get("view_mode") or "3D") if action == "start_mapping" else "3D"
                     try:
-                        monitor.live(name, mode, active=result.get("active_map"))
+                        monitor.live(name, mode, active=result.get("active_map"),
+                                     saved=action == "stop_mapping" and result.get("activated"))
                         result.update(view_mode=mode, topic_out=[monitor.mapping_output] if action == "start_mapping" else [monitor.outputs[0]])
                     except Exception as exc:
                         result["monitor_error"] = str(exc)

@@ -238,3 +238,28 @@ def test_mapping_pose_rejects_stale_or_unrelated_frames(card):
     assert card._mapping_pose("base_link") is None
     card._frame_poses["map"] = (0., "map", (2., 3., 0.))
     assert card._mapping_pose("map") is None
+
+
+def test_auto_load_once_per_session_and_verified_save(card):
+    card.start()
+    card.spatial._run_command = Mock(side_effect=lambda cmd: {"ok": True})
+    for _ in range(3):
+        card._sync()
+        card._ensure_loaded()
+    assert card.spatial._run_command.call_count == 1
+    assert "map apply A" in card.spatial._run_command.call_args.args[0]
+    card.spatial._mapping_before = ({"A"}, "A", False)
+    card.live("B")
+    card._ensure_loaded()
+    assert card.spatial._run_command.call_count == 1
+    data = card.spatial._map_inventory.return_value
+    data["active_map"] = "B"
+    for item in data["maps"]:
+        item["is_active"] = item["name"] == "B"
+    card.spatial._run_drmap = Mock(return_value={"ok": True})
+    assert card.spatial.dispatch("stop_mapping", {})["activated"]
+    for _ in range(3):
+        card._sync()
+        card._ensure_loaded()
+    assert card.spatial._run_command.call_count == 2
+    assert "map apply B" in card.spatial._run_command.call_args.args[0]

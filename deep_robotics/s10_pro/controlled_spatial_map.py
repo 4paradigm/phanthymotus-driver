@@ -57,6 +57,8 @@ class ControlledSpatialMapPlugin:
         self._session = None
         self._last_sync = 0.
         self._mapping = False
+        self._auto_load = True
+        self._load_error = None
         self._live_mode = "3D"
         self._reset(None)
 
@@ -91,6 +93,8 @@ class ControlledSpatialMapPlugin:
                     self.PREFIX, self.outputs[0]["topic"], UInt8MultiArray)
             self.nodes.add_lidar_map_listener(self._on_pointcloud)
             self._running = True
+            self._auto_load = True
+            self._load_error = None
             self._mapping = self.spatial._mapping_before is not None
             self._last_sync = 0.
             self._session = threading.Event()
@@ -115,13 +119,15 @@ class ControlledSpatialMapPlugin:
                 self.nodes.robot.destroy_subscription(sub)
             self._slam_subs.clear()
 
-    def live(self, name, mode="3D", *, active=None):
+    def live(self, name, mode="3D", *, active=None, saved=False):
         """Called by the control card after a verified transition. No control RPC here."""
         self.start()
         with self._lock:
             self._mapping = self.spatial._mapping_before is not None
             self._active = None if self._mapping else active
             self._live_mode = mode
+            self._auto_load = saved
+            self._load_error = None
             self._reset(name, pinned=not self._mapping and name != active)
             self._last_sync = 0.
 
@@ -262,11 +268,29 @@ class ControlledSpatialMapPlugin:
                 self._cloud = cloud
                 self._last_error = None
 
+    def _ensure_loaded(self):
+        # Claim one attempt per display session or verified save. Never restart
+        # localization on each polling tick, even if the robot is still lost.
+        with self._lock:
+            name = self._selected
+            if (not self._auto_load or not self._running or self._mapping or not name
+                    or self._active != name or not self._last_sync or self._pinned):
+                return
+            generation = self._generation
+            self._auto_load = False
+        result = self.spatial.select_map(name, expected_generation=generation)
+        with self._lock:
+            if generation == self._generation and not result.get("ok"):
+                code = result.get("code") or "MAP_LOAD_FAILED"
+                self._auto_load = code in ("BUSY", "ACTION_IN_PROGRESS")
+                self._load_error = code
+
     def _sync_loop(self, done):
         while not done.is_set():
             try:
                 if time.monotonic() - self._last_sync >= 5:
                     self._sync()
+                self._ensure_loaded()
                 with self._lock:
                     if done.is_set():
                         return
@@ -401,7 +425,7 @@ class ControlledSpatialMapPlugin:
                     "point_count": meta.get("point_count", 0), "point_source": meta.get("source"),
                     "pose_available": self._pose() is not None, "frame_id": meta.get("frame_id"),
                     "frame_age_s": age, "waiting_for_cloud": self._running and not self._cloud,
-                    "startup_error": None if self.nodes else "ROS_UNAVAILABLE", "error": self._last_error}
+                    "startup_error": None if self.nodes else "ROS_UNAVAILABLE", "error": self._load_error or self._last_error, "auto_load_pending": self._auto_load}
 
     def dispatch(self, action, args):
         if action == "info":
