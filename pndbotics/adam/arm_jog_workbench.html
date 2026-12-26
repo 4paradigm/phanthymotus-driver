@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Adam Pro 右肘点动</title>
+<style>
+  :root { color-scheme: light dark; font: 15px system-ui, sans-serif; }
+  body { margin: 0; color: #182735; background: #fff; }
+  main { max-width: 350px; margin: auto; padding: 20px; text-align: center; }
+  h1 { margin: 0; font-size: 16px; font-weight: 600; }
+  output { display: block; margin: 12px 0 4px; font-size: clamp(40px, 14vw, 58px);
+           font-weight: 600; font-variant-numeric: tabular-nums; }
+  p { margin: 0 0 20px; min-height: 1.5em; color: #566575; font-size: 14px; }
+  div { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  button { border: 0; border-radius: 10px; padding: 13px 0; background: #006858;
+           color: white; cursor: pointer; font: 600 21px system-ui; }
+  button:enabled:active { filter: brightness(.8); }
+  button:disabled { opacity: .42; cursor: default; }
+  #stop { grid-column: 1 / -1; background: #b32c35; font-size: 17px; }
+  @media (prefers-color-scheme: dark) {
+    body { color: #f1f5f9; background: #16212b; }
+    p { color: #b6c5d3; }
+  }
+</style>
+<main>
+  <h1>右肘实测角度</h1>
+  <output id="actual">—</output>
+  <p id="status" role="status">等待连接</p>
+  <div>
+    <button id="minus" disabled>−1°</button>
+    <button id="plus" disabled>+1°</button>
+    <button id="stop" disabled>停止</button>
+  </div>
+</main>
+<script>
+(() => {
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const reasons = {
+    motion_disabled: '真机运动未启用', site_authorization_pending: '等待现场许可',
+    one_degree_unsupported: '现场参数不支持 1° 点动或到位判断',
+    vendor_adapter_unavailable: '真机控制接口不可用', joint_limit: '超出关节限位',
+    invalid_step: '当前限位不允许点动 1°', feedback_stale: '实测反馈已过期',
+    feedback_missing: '等待实测反馈', feedback_invalid: '实测反馈无效',
+    feedback_stopped: '已停止读取', dds_unavailable: '未连接机器人',
+    motion_timeout: '未确认到位', session_timeout: '控制会话已超时',
+    release_unconfirmed: '停止后未确认控制权交接', body_not_still: '机器人尚未静止',
+    interlocks_unverified: '运动联锁未确认', non_target_motion: '其他关节异常移动',
+  };
+  const reason = code => reasons[code] || code;
+  const requests = new Map();
+  let port, state, session, error = '';
+  let id = 0, seq = 0, revision = 0, renewAt = 0;
+  let polling = false, sending = false, stopping = false;
+
+  function measured() {
+    const angle = state?.joints?.right_elbow?.measured_deg;
+    return ['real_read_only', 'real_control'].includes(state?.mode)
+      && state.feedback_fresh === true && Number.isFinite(angle) ? angle : null;
+  }
+
+  function permitted() {
+    return state?.mode === 'real_control' && state.motion_available === true
+      && state.state === 'running' && !state.fault_code && measured() !== null
+      && state.step_range_deg?.[1] >= 1 && !document.hidden;
+  }
+
+  function withinLimits(delta) {
+    const [lo, hi] = state?.joints?.right_elbow?.limits_deg || [];
+    const angle = measured();
+    return angle !== null && lo <= angle && angle <= hi && lo <= angle + delta && angle + delta <= hi;
+  }
+
+  function canJog(delta) {
+    if (sending || stopping || !permitted() || !withinLimits(delta)) return false;
+    return session ? state.control_state === 'HOLDING' && state.measured_arrival === true
+                   : state.control_state === 'IDLE' && !state.busy;
+  }
+
+  function message() {
+    if (!state) return error || '等待实测反馈';
+    if (state.mode === 'dry_run') return '离线模拟 / DRY-RUN，未接入真机';
+    if (state.fault_code) return reason(state.fault_code);
+    if (stopping || state.control_state === 'STOPPING') {
+      return state.handoff_state === 'damping' ? '阻尼保持中，等待现场停流'
+        : state.handoff_state === 'stream_closed' ? '已停流，等待现场确认交接' : '正在停止';
+    }
+    if (measured() === null) return reason(state.feedback_error) || '等待实测反馈';
+    if (error) return error;
+    if (state.mode === 'real_read_only') return '已连接真机 · 只读';
+    if (state.control_released) return '已停止，控制权已交接';
+    if (!state.motion_available) return reason(state.motion_blocker) || '暂不可点动';
+    if (state.step_range_deg?.[1] < 1) return reasons.invalid_step;
+    if (sending) return '正在请求点动';
+    if (state.busy && !session) return '其他会话正在控制';
+    if (state.control_state === 'MOVING') return '运动中';
+    if (state.control_state === 'HOLDING' && state.measured_arrival) return '实测到位';
+    if (!withinLimits(1) && !withinLimits(-1)) return reasons.joint_limit;
+    return canJog(1) || canJog(-1) ? '可点动' : '等待就绪';
+  }
+
+  function render() {
+    const angle = measured();
+    $('actual').textContent = angle === null ? '—' : angle.toFixed(2) + '°';
+    $('status').textContent = message();
+    $('minus').disabled = !canJog(-1);
+    $('plus').disabled = !canJog(1);
+    $('stop').disabled = stopping || !(session || sending);
+  }
+
+  function call(action, args = {}) {
+    return new Promise((resolve, reject) => {
+      const key = String(++id);
+      const timer = setTimeout(() => {
+        if (action === 'prepare') requests.set(key, {expired: true});
+        else requests.delete(key);
+        reject(new Error('通信超时'));
+      }, 1400);
+      requests.set(key, {resolve, reject, timer});
+      port.postMessage({id: key, method: 'call', args: {action, ...args}});
+    });
+  }
+
+  function accept(result) {
+    if (result?.success !== true || !result.joints) {
+      throw new Error(reason(result?.code) || '无法读取反馈');
+    }
+    state = result;
+  }
+
+  async function halt(failure) {
+    const owned = session;
+    ++revision;
+    session = null;
+    sending = false;
+    state = null;
+    error = failure || '';
+    stopping = Boolean(owned);
+    render();
+    if (!owned) return;
+    try {
+      accept(await call('stop', {session_id: owned}));
+    } catch {
+      error = '停止未确认，请现场检查';
+    } finally {
+      stopping = false;
+      render();
+    }
+  }
+
+  async function jog(delta) {
+    if (!canJog(delta)) return;
+    const current = ++revision;
+    sending = true;
+    error = '';
+    render();
+    try {
+      if (!session) {
+        const ready = await call('prepare');
+        if (current !== revision) {
+          if (ready?.session_id) call('stop', {session_id: ready.session_id}).catch(() => {});
+          return;
+        }
+        session = ready?.session_id;
+        seq = 0;
+        accept(ready);
+        if (!session) throw new Error('未取得控制会话');
+        // Never replay a click after a lost connection or an expired initial lease.
+        const deadline = performance.now() + state.renew_after_ms * 3;
+        while (permitted() && state.control_state === 'READY' && state.initial_hold_pending) {
+          if (performance.now() >= deadline) throw new Error('等待初始保持超时');
+          await new Promise(resolve => setTimeout(resolve, 40));
+          if (current !== revision) return;
+          const info = await call('info');
+          if (current !== revision) return;
+          accept(info);
+          render();
+        }
+        if (state.control_state !== 'READY' || state.initial_hold_pending !== false
+            || !(performance.now() < deadline)) throw new Error('初始保持未确认');
+      }
+      if (!permitted()) throw new Error('当前不允许点动');
+      if (!withinLimits(delta)) throw new Error(reasons.joint_limit);
+      const result = await call('jog', {
+        session_id: session, seq: ++seq, joint: 'right_elbow', delta_deg: delta,
+      });
+      if (current !== revision) return;
+      accept(result);
+      renewAt = performance.now() + state.renew_after_ms;
+    } catch (failure) {
+      if (current === revision) await halt(failure.message);
+    } finally {
+      if (current === revision) sending = false;
+      render();
+    }
+  }
+
+  async function poll() {
+    if (!port || polling || sending || stopping || document.hidden) return;
+    const current = revision;
+    polling = true;
+    try {
+      const info = await call('info');
+      if (current !== revision) return;
+      accept(info);
+      if (!session) {
+        if (error === '通信超时' || error === '工作台通信失败') error = '';
+        return;
+      }
+      if (!permitted() || !['MOVING', 'HOLDING'].includes(state.control_state)) {
+        await halt(reason(state.fault_code || state.feedback_error || state.motion_blocker));
+      } else if (performance.now() >= renewAt) {
+        const renewed = await call('renew', {session_id: session, seq: ++seq});
+        if (current !== revision) return;
+        accept(renewed);
+        renewAt = performance.now() + state.renew_after_ms;
+      }
+    } catch (failure) {
+      if (current === revision) await halt(failure.message);
+    } finally {
+      polling = false;
+      render();
+    }
+  }
+
+  window.addEventListener('message', event => {
+    if (port || event.source !== parent || event.data?.protocol !== 'motus.workbench/1' || !event.ports[0]) return;
+    port = event.ports[0];
+    port.onmessage = ({data}) => {
+      const request = requests.get(data?.id);
+      if (!request) return;
+      requests.delete(data.id);
+      if (request.expired) {
+        // A timed-out prepare may still have acquired control.
+        if (data?.result?.session_id) call('stop', {session_id: data.result.session_id}).catch(() => {});
+        return;
+      }
+      clearTimeout(request.timer);
+      if (data.error) request.reject(new Error('工作台通信失败'));
+      else request.resolve(data.result);
+    };
+    port.onmessageerror = () => halt('工作台通信失败');
+    poll();
+  });
+  $('plus').addEventListener('click', () => jog(1));
+  $('minus').addEventListener('click', () => jog(-1));
+  $('stop').addEventListener('click', () => halt());
+  const leave = () => { if (!stopping) halt(); };
+  window.addEventListener('pagehide', leave);
+  document.addEventListener('visibilitychange', () => document.hidden ? leave() : poll());
+  setInterval(poll, 120);
+})();
+</script>
+</html>
