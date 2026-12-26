@@ -26,8 +26,9 @@ teach:
   # 30 Hz low-follow CANFD passthrough aligned with servo.py. Playback slows down locally
   # wherever the requested speed would exceed the joint speed/acceleration limits below.
   stream_hz: 30
-  # Measured on RM75-6FB (V1.7.5) up to 1x: 0.64 deg at 0.25x and 2.30-4.03 deg at 1x
-  # (including 2.33 deg on a 1x mid-stream pause -> resume run). The arm is compared with
+  # Measured on RM75-6FB (V1.7.5, standard parallel gripper unloaded) across all enabled
+  # tiers (0.25x / 0.5x / 1x): 0.64 deg at 0.25x, 0.5x completed cleanly, and 2.30-4.03 deg
+  # at 1x (including 2.33 deg on a 1x mid-stream pause -> resume run). The arm is compared with
   # every frame of the last 0.8 s, so steady following lag does not count.
   # Headroom above the 4.03 deg 1x worst case is ~24% (~0.97 deg), so a safe mid-playback
   # abort (rm_set_arm_slow_stop) is the expected failure mode at 1x under heavier payload

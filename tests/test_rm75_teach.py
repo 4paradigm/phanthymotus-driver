@@ -135,7 +135,7 @@ class RM75TeachManifestContractTests(unittest.TestCase):
                 self.assertIn("joint_control", names)
                 self.assertIn("gripper", names)
                 self.assertFalse(plugin.enabled)
-                self.assertEqual({"state": "disabled", "teach_enabled": False}, plugin.dispatch("start", {}))
+                self.assertEqual({"state": "idle", "teach_enabled": False}, plugin.dispatch("start", {}))
                 info = plugin.dispatch("info", {})
                 self.assertEqual("disabled", info["state"])
                 self.assertEqual("idle", info["stop_state"])

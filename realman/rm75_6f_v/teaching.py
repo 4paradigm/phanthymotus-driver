@@ -399,7 +399,7 @@ class TeachPlugin:
     def dispatch(self, action: str, args: dict) -> dict | None:
         if action == "start":
             if not self.enabled:
-                return {"state": "disabled", "teach_enabled": False}
+                return {"state": "idle", "teach_enabled": False}
             return {"state": "ready"}
         if action == "stop":
             self.shutdown()
@@ -637,7 +637,12 @@ class TeachPlugin:
         return parsed
 
     def _effective_kinematic_limits(self) -> tuple[list[float], list[float], dict]:
-        """Resolve per-joint mechanical velocity and acceleration ceilings from the RM75 controller."""
+        """Resolve per-joint mechanical velocity and acceleration ceilings from the RM75 controller.
+
+        On RM75-6FB (V1.7.5) all four getters already return deg/s ([180, 180, 225, ...]) and
+        deg/s^2 ([600, ...]). The 2000 / 10000 thresholds only convert legacy 0.001-RPM payloads
+        and fail safe downward because the result is always intersected with rated RM75 limits.
+        """
         drive_speed = self._query_optional_joint_floats("rm_get_joint_drive_max_speed", raw_rpm_threshold=2000.0)
         ctrl_speed = self._query_optional_joint_floats("rm_get_joint_max_speed", raw_rpm_threshold=2000.0)
         drive_accel = self._query_optional_joint_floats("rm_get_joint_drive_max_acc", raw_rpm_threshold=10000.0)
