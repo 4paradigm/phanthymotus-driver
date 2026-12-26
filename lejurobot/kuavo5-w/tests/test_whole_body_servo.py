@@ -593,16 +593,15 @@ def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen()
         max_step_deg = math.degrees(servo2._sink.descriptor.max_delta_per_step[TORSO_DOF + ARM_DOF + 1])
         assert abs(head_first[0]["joint_data"][1] - 24.8) <= max_step_deg + 1e-4
         assert head_first[0]["joint_data"][1] < 24.8  # moving inward toward 22.0 deg
-        # Hold publishes raw unclamped measured pose (+24.8 deg pitch) and syncs both _last_published_q
-        # (raw +24.8 deg) and sink._last_values (clamped +22.0 deg) to the confirmed hold pose.
+        # Hold publishes raw unclamped measured pose (+24.8 deg pitch) and rebases ControlSink
+        # directly to the confirmed raw hold pose (+24.8 deg) with zero baseline divergence.
         bundle2.ros1.published.clear()
         hold_err = servo2._hold()
         assert hold_err is None
         head_holds = [msg for topic, _, msg in bundle2.ros1.published if topic == "/robot_head_motion_data"]
         assert len(head_holds) == 1
         assert head_holds[0]["joint_data"][1] == pytest.approx(24.8, abs=1e-4)
-        assert math.degrees(servo2._last_published_q[TORSO_DOF + ARM_DOF + 1]) == pytest.approx(24.8, abs=1e-4)
-        assert math.degrees(servo2._sink._last_values[TORSO_DOF + ARM_DOF + 1]) == pytest.approx(22.0, abs=1e-3)
+        assert math.degrees(servo2._sink._last_values[TORSO_DOF + ARM_DOF + 1]) == pytest.approx(24.8, abs=1e-4)
     finally:
         servo2.close()
 
@@ -733,5 +732,27 @@ def test_resume_fails_closed_when_bounds_unverified():
         assert res["state"] == "error"
         assert "bounds" in res["error"]
         assert servo.dispatch("info")["paused"] is True
+    finally:
+        servo.close()
+
+
+def test_worker_failure_hold_fenced_against_concurrent_preempt():
+    """If preempt() runs before the worker's failure _hold() publishes, the stale hold is dropped."""
+    bundle = _FakeBundle(verified=True)
+    servo = WholeBodyServo(bundle, node=_FakeNode())
+    try:
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
+        _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1, timeout_s=1.0)
+        with servo._lock:
+            release_session = servo._session + 1
+            servo._paused = True
+            servo._session = release_session
+        # Another card's preempt/resume advances _session past release_session before worker's _hold runs
+        with servo._lock:
+            servo._session += 1
+        bundle.ros1.published.clear()
+        with pytest.raises(InterruptedError):
+            servo._hold(expected_session=release_session, allow_paused=True)
+        assert bundle.ros1.published == []
     finally:
         servo.close()

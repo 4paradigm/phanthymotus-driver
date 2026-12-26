@@ -1970,8 +1970,18 @@ class KuavoBundle:
         if name == 'base_servo':
             return self.base_servo.dispatch(action, args)
         if name == 'head_servo':
+            if action in ('start', 'resume'):
+                try:
+                    self.whole_body_servo.preempt()
+                except Exception as exc:
+                    return {'state': 'error', 'error': _safe_log(str(exc))}
             return self.head_servo.dispatch(action, args)
         if name == 'whole_body_servo':
+            if action in ('start', 'resume'):
+                try:
+                    self.head_servo.preempt()
+                except Exception as exc:
+                    return {'state': 'error', 'error': _safe_log(str(exc))}
             return self.whole_body_servo.dispatch(action, args)
         if name in ('mic', 'ext_mic'):
             return self.microphones.dispatch(name, action, args)

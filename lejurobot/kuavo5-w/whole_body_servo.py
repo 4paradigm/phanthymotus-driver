@@ -193,24 +193,6 @@ def _parse_urdf_head_bounds(urdf_xml: str) -> list[tuple[float, float]] | None:
     return out
 
 
-def _clamp_head_to_soft_bounds(
-    q: list[float] | None,
-    head_bounds: list[tuple[float, float]] | None,
-) -> list[float] | None:
-    """Clamp head elements into soft bounds for ControlSink rebase so a head resting in the
-    soft-to-hard margin (e.g. 24.8 deg vs 22 deg soft bound) is never deadlocked by
-    ControlSink's step gate; actual published frames are still slew-limited against raw
-    measured pose by _last_published_q."""
-    if q is None or len(q) != DOF:
-        return q
-    bounds = head_bounds if (head_bounds and len(head_bounds) == HEAD_DOF) else list(HEAD_BOUNDS_RAD)
-    out = list(q)
-    for i, (lo, hi) in enumerate(bounds):
-        idx = TORSO_DOF + ARM_DOF + i
-        out[idx] = max(float(lo), min(float(hi), float(out[idx])))
-    return out
-
-
 def build_descriptor(
     leg_bounds=None,
     arm_bounds=None,
@@ -356,7 +338,6 @@ class WholeBodyServo:
         self._worker: threading.Thread | None = None
         self._stop_ev = threading.Event()
         self._pending_cmd: dict | None = None
-        self._last_published_q: list[float] | None = None
         self._last_outcome: dict | None = None
         self._applied_count = 0
         self._hold_count = 0
@@ -501,18 +482,8 @@ class WholeBodyServo:
                 if callable(zero_head):
                     zero_head()
                 self._publish_atomic(q_now, expected_session=expected_session, count_as_applied=False)
-                head_bounds = (
-                    [
-                        (float(sink.descriptor.lower[TORSO_DOF + ARM_DOF]), float(sink.descriptor.upper[TORSO_DOF + ARM_DOF])),
-                        (float(sink.descriptor.lower[TORSO_DOF + ARM_DOF + 1]), float(sink.descriptor.upper[TORSO_DOF + ARM_DOF + 1])),
-                    ]
-                    if sink is not None
-                    else HEAD_BOUNDS_RAD
-                )
                 if sink is not None:
-                    sink.rebase(_clamp_head_to_soft_bounds(q_now, head_bounds))
-                with self._lock:
-                    self._last_published_q = list(q_now)
+                    sink.rebase(q_now)
                 published_initial = True
             except InterruptedError:
                 return
@@ -610,9 +581,16 @@ class WholeBodyServo:
             return
         tracker = getattr(self.bundle, "tracker", None)
         if tracker is not None and hasattr(tracker, "current"):
-            for ch, aid in leases.items():
-                if not tracker.current(ch, aid):
-                    raise InterruptedError(f"whole_body_servo ownership on {ch} was cancelled")
+            t_lock = getattr(tracker, "lock", None)
+            if t_lock is not None:
+                with t_lock:
+                    for ch, aid in leases.items():
+                        if not tracker.current(ch, aid):
+                            raise InterruptedError(f"whole_body_servo ownership on {ch} was cancelled")
+            else:
+                for ch, aid in leases.items():
+                    if not tracker.current(ch, aid):
+                        raise InterruptedError(f"whole_body_servo ownership on {ch} was cancelled")
         state = getattr(self.bundle, "state", None)
         if state is not None and hasattr(state, "require_motion"):
             state.require_motion((CARD_CONTROL_MODE,))
@@ -801,7 +779,7 @@ class WholeBodyServo:
             require_observation=True,
         )
         if q0 is not None:
-            sink.rebase(_clamp_head_to_soft_bounds(q0, head_b))
+            sink.rebase(q0)
         self._urdf_pub.ensure_published(self.node)
 
         defer_control = bool(self._tracker_busy_channels())
@@ -998,11 +976,13 @@ class WholeBodyServo:
             require_observation=True,
         )
         if q0 is not None:
-            new_sink.rebase(_clamp_head_to_soft_bounds(q0, head_b))
+            new_sink.rebase(q0)
 
         with self._lock:
             if not self._running or self._sink is None:
                 return {"state": "error", "error": "whole_body_servo is not running"}
+            if self.node is None or self._sub is None:
+                return {"state": "error", "error": "whole_body_servo subscription unavailable"}
             self._sink = new_sink
             self._paused = False
             self._error = None
@@ -1033,9 +1013,13 @@ class WholeBodyServo:
             self._paused = True
             self._pending_cmd = None
             self._session += 1
+            preempt_session = self._session
         hold_err = None
         if was_live:
-            hold_err = self._hold()
+            try:
+                hold_err = self._hold(expected_session=preempt_session, allow_paused=True)
+            except InterruptedError:
+                hold_err = None
             if hold_err:
                 if primary_aid is not None and hasattr(self.bundle, "pause"):
                     try:
@@ -1046,9 +1030,9 @@ class WholeBodyServo:
                         )
                     except Exception:
                         pass
-        self._release_leases("error" if hold_err else "preempted")
+        self._release_leases("error" if hold_err else "preempted", expected_session=preempt_session)
         if hold_err:
-            raise RuntimeError(hold_err)
+            raise RuntimeError(f"whole_body_servo hold failed: {hold_err}")
 
     def close(self) -> None:
         self._stop()
@@ -1170,7 +1154,10 @@ class WholeBodyServo:
                         self._session += 1
                         release_session = self._session
                 if had_leases and not getattr(exc, "_hold_attempted", False):
-                    self._hold()
+                    try:
+                        self._hold(expected_session=release_session, allow_paused=True)
+                    except InterruptedError:
+                        pass
                 # Pause bundle BEFORE releasing leases so device.py's
                 # tracker.current(*expected) guard recognizes this worker.
                 aid = getattr(exc, "action_id", None) or primary_aid
@@ -1191,6 +1178,7 @@ class WholeBodyServo:
         values_rad: list[float],
         *,
         expected_session: int | None = None,
+        allow_paused: bool = False,
         count_as_applied: bool = True,
     ) -> None:
         if len(values_rad) != DOF:
@@ -1201,7 +1189,7 @@ class WholeBodyServo:
         with self._pub_lock:
             if expected_session is not None:
                 with self._lock:
-                    if not self._running or self._paused or self._session != expected_session:
+                    if not self._running or (not allow_paused and self._paused) or self._session != expected_session:
                         raise InterruptedError("whole_body_servo publish superseded by pause/stop")
             if self._dry_run:
                 with self._lock:
@@ -1261,25 +1249,8 @@ class WholeBodyServo:
             self._acquire_leases(expected_session=session)
         with self._lock:
             check_snap = (dict(self._leases), self._epoch, self._generation)
-            last_pub = self._last_published_q
-            sink = self._sink
         self._check_live_ownership(*check_snap)
-        # Hardware-side slew clamp against raw _last_published_q: ControlSink.submit() runs
-        # _clamp_step() BEFORE _check_hard_limits() (common/control/sink.py:286-296, 708-714),
-        # so rebasing ControlSink to a raw out-of-band head pose (e.g. +24.8 deg vs +22 deg soft
-        # bound) would reject every inward-clamped step (+24.4 deg > +22 deg) and permanently
-        # deadlock the sink. Keeping ControlSink rebased to soft bounds while slewing against raw
-        # _last_published_q here walks the head smoothly inward without a single-tick jump.
-        if last_pub is not None and sink is not None and sink.descriptor.max_delta_per_step is not None:
-            deltas = sink.descriptor.max_delta_per_step
-            for idx in range(DOF):
-                diff = vals[idx] - last_pub[idx]
-                lim = float(deltas[idx])
-                if abs(diff) > lim + 1e-9:
-                    vals[idx] = last_pub[idx] + math.copysign(lim, diff)
         self._publish_atomic(vals, expected_session=session)
-        with self._lock:
-            self._last_published_q = list(vals)
 
     def _on_watchdog_hold(self) -> None:
         """ControlSink watchdog/expiry hook: fenced by worker session; escalate failed holds."""
@@ -1289,7 +1260,7 @@ class WholeBodyServo:
             exc._hold_attempted = True
             raise exc
 
-    def _hold(self, *, expected_session: int | None = None) -> str | None:
+    def _hold(self, *, expected_session: int | None = None, allow_paused: bool = False) -> str | None:
         """Publish one unclamped measured-pose hold frame (holds in place without moving).
 
         Only marks ``motion_send_uncertain`` when an actual ROS 1 publish raises; a transient
@@ -1304,16 +1275,11 @@ class WholeBodyServo:
                 self._error = err
             return err
         try:
-            self._publish_atomic(q, expected_session=expected_session, count_as_applied=False)
+            self._publish_atomic(q, expected_session=expected_session, allow_paused=allow_paused, count_as_applied=False)
             with self._lock:
-                self._last_published_q = list(q)
                 sink = self._sink
             if sink is not None:
-                head_bounds = [
-                    (float(sink.descriptor.lower[TORSO_DOF + ARM_DOF]), float(sink.descriptor.upper[TORSO_DOF + ARM_DOF])),
-                    (float(sink.descriptor.lower[TORSO_DOF + ARM_DOF + 1]), float(sink.descriptor.upper[TORSO_DOF + ARM_DOF + 1])),
-                ]
-                sink.rebase(_clamp_head_to_soft_bounds(q, head_bounds))
+                sink.rebase(q)
             return None
         except InterruptedError:
             raise

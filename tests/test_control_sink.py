@@ -1366,3 +1366,30 @@ def test_parse_descriptor_validates_optional_spatial_fields():
     bad_tier["groups"] = [{"name": "arm", "offset": 0, "count": 2, "unit": "rad", "cost_tier": -1}]
     with pytest.raises(DescriptorError, match="cost_tier"):
         parse_descriptor(bad_tier)
+
+
+def test_rebase_outside_bounds_allows_strictly_inward_recovery_and_rejects_outward():
+    """A joint rebased outside soft bounds can walk inward at max_delta_per_step without deadlocking."""
+    clock = FakeClock()
+    applied = []
+    raw = descriptor_dict()
+    raw["limits"]["lower"] = [-1.0, -1.0]
+    raw["limits"]["upper"] = [1.0, 1.0]
+    raw["limits"]["max_delta_per_step"] = [0.2, 0.2]
+    sink = make_sink(clock, lambda v, g: applied.append(v), parse_descriptor(raw))
+    sink.rebase([1.3, 0.0])  # joint 0 starts 0.3 rad above upper soft bound
+
+    # Outward command is still rejected
+    out_bad = sink.submit(message(clock, [1.5, 0.0], seq=1))
+    assert out_bad.verdict is Verdict.REJECTED
+
+    # In-band command walks smoothly inward: 1.3 -> 1.1 (clamped, inward) -> 0.9 (in-band)
+    clock.advance(20)
+    out1 = sink.submit(message(clock, [0.5, 0.0], seq=2))
+    assert out1.verdict is Verdict.CLAMPED
+    assert applied[-1][0] == pytest.approx(1.1)
+
+    clock.advance(20)
+    out2 = sink.submit(message(clock, [0.5, 0.0], seq=3))
+    assert out2.verdict is Verdict.CLAMPED
+    assert applied[-1][0] == pytest.approx(0.9)
