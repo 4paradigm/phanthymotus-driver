@@ -61,6 +61,7 @@ class ControlledSpatialMapPlugin:
         self._session = None
         self._last_sync = 0.
         self._mapping = False
+        self._live_mode = "3D"
         self._reset(None)
 
     def get_tool(self):
@@ -132,8 +133,22 @@ class ControlledSpatialMapPlugin:
                 self._save()
             self._mapping = self.spatial._mapping_before is not None
             self._active = None if self._mapping else name
+            self._live_mode = mode
             self._reset(name)
             self._last_sync = 0.
+
+    def live_frame(self):
+        """Share immutable live samples only. Never forward a recording or a pinned preview."""
+        with self._lock:
+            if not self._running or self._recording or self._pinned or not self._cloud:
+                return None
+            if self._mapping != (self.spatial._mapping_before is not None):
+                return None
+            if not self._mapping and (not self._active or self._active != self._selected
+                                      or time.monotonic() - self._last_sync >= 6
+                                      or self._cloud[1]["source"] in ("cached_cloud", "PCD", "PGM")):
+                return None
+            return self._cloud, self._pose(), self._live_mode if self._mapping else "3D"
 
     def _discover_mapping(self):
         if not self._running:

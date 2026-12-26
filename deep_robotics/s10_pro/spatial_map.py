@@ -1,4 +1,4 @@
-"""Bounded S10 map conversion, G1-compatible rendering and local preview storage."""
+"""S10 2D/3D viewer and map conversion shared with the G1-compatible sensor."""
 
 from __future__ import annotations
 
@@ -10,6 +10,10 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+import threading
+import time
+
+from common.vendor_runtime import action_schema, tool
 
 from deep_robotics.s10_pro.pointcloud import convert_pointcloud
 
@@ -237,3 +241,237 @@ class CloudCache:
             raise ValueError("INVALID_CACHE")
         return bytes(17) + body, dict(version=3, source="cached_cloud", frame_id=info["frame"],
                                       point_count=len(body)//12, map_name=name)
+
+
+def grid_jpeg(data, pose=None, config=None):
+    """Render the native occupancy raster, preserving unknown cells and map orientation."""
+    from PIL import Image, ImageDraw
+
+    with Image.open(io.BytesIO(data), formats=["PPM"]) as image:
+        if image.mode != "L" or image.width * image.height > 16 * 1024 * 1024:
+            raise ValueError("INVALID_GRID")
+        width, height = image.size
+        image.thumbnail((1280, 1280), Image.Resampling.NEAREST)
+        if pose is not None:
+            x, y, theta = map(float, config["origin"])
+            res = float(config["resolution"])
+            if res <= 0 or not all(map(math.isfinite, (x, y, theta, res, *pose))):
+                raise ValueError("INVALID_TRANSFORM")
+            v = complex(pose[0] - x, pose[1] - y) * complex(math.cos(theta), -math.sin(theta)) / res
+            if not (0 <= v.real < width and 0 <= v.imag < height):
+                raise ValueError("POSE_OUTSIDE_GRID")
+            image = image.convert("RGB")
+            cx, cy = v.real * image.width / width, (height - v.imag) * image.height / height
+            angle = pose[2] - theta
+            vertices = [(cx + r*math.cos(angle+a), cy - r*math.sin(angle+a))
+                        for r, a in ((13, 0), (9, 2.45), (9, -2.45))]
+            ImageDraw.Draw(image).polygon(vertices, fill="#22c55e", outline="#064832")
+        out = io.BytesIO()
+        image.save(out, "JPEG", quality=93)
+        return out.getvalue()
+
+
+class S10SpatialMap:
+    """Independent saved-map selection. Only the sensor owns SLAM and the live monitor."""
+
+    PREFIX = "spatial_map"
+
+    def __init__(self, spatial, namespace, nodes, sensor):
+        self.spatial, self.nodes, self.sensor = spatial, nodes, sensor
+        topic = "/" + "/".join(filter(None, (namespace.strip("/"), self.PREFIX)))
+        self.outputs = [{"topic": topic, "format": "sensor/mapping"},
+                        {"topic": topic + "/grid", "format": "image/jpeg"}]
+        self._lock = threading.RLock()
+        self._publishers = {}
+        self._session = None
+        self._generation = 0
+        self._reset()
+
+    def get_tool(self):
+        schema = action_schema({
+            "list_maps": ([], "List saved S10 maps."),
+            "show_robot": ([], "Show the robot on the active map when localized."),
+            "select_map": (["map_name", "view_mode"], "Preview a saved grid or point cloud."),
+        }, {"map_name": {"type": "string"},
+            "view_mode": {"type": "string", "enum": ["2D", "3D"],
+                          "description": "2D occupancy grid or 3D point cloud"}})
+        return tool(self.PREFIX, "actuator", "S10 2D / 3D map", schema, topic_out=self.outputs)
+
+    def _reset(self, name=None, mode="3D", preview=None):
+        self._generation += 1
+        self._name, self._mode, self._preview = name, mode, preview
+        self._tracking = self._pose_valid = False
+        self._config = self._published = self._error = self._source = None
+        self._count = 0
+        self._frame = "preview" if preview else None
+
+    def start(self):
+        with self._lock:
+            if self.nodes is not None and self._session is None:
+                self._session = threading.Event()
+                threading.Thread(target=self._loop, args=(self._session,), daemon=True).start()
+
+    def stop(self):
+        with self._lock:
+            if self._session is not None:
+                self._session.set()
+                self._session = None
+            self._reset()
+
+    def _info(self):
+        with self._lock:
+            age = time.monotonic() - self._published if self._published is not None else None
+            return {"state": "running" if self._session else "stopped", "map_name": self._name,
+                    "view_mode": self._mode, "source": self._source, "point_count": self._count,
+                    "frame_id": self._frame, "frame_age_s": age, "error": self._error,
+                    "waiting_for_cloud": self._session is not None and age is None,
+                    "pose_available": self._pose_valid and age is not None and age < 2,
+                    "topic_out": [self.outputs[1 if self._mode == "2D" else 0]]}
+
+    def _read(self, name, filename):
+        actual, data = self.spatial.saved_grid(name, filename)
+        if actual != name:
+            raise ValueError("MAP_MISMATCH")
+        return data
+
+    def _select(self, name, mode, generation):
+        if mode not in ("2D", "3D"):
+            return {"ok": False, "code": "INVALID_ARGUMENT"}
+        try:
+            if mode == "2D":
+                data = self._read(name, "occ_grid.pgm")
+                preview = (data, grid_jpeg(data))
+            else:
+                preview = pcd_frame(self._read(name, "full_cloud.pcd"), name, MAX_POINTS)
+        except (OSError, ValueError, KeyError, IndexError, TypeError, OverflowError, SyntaxError):
+            return {"ok": False, "code": "GRID_UNAVAILABLE" if mode == "2D" else "CLOUD_UNAVAILABLE"}
+        with self._lock:
+            if generation != self._generation:
+                return {"ok": False, "code": "SELECTION_CHANGED"}
+            self._reset(name, mode, preview)
+            self.start()
+            return {"ok": True, "selected_map": name, **self._info()}
+
+    def _pose(self, name):
+        result = self.spatial.dispatch("get_pose", {})
+        if not result.get("ok"):
+            raise ValueError(result.get("code", "POSE_UNAVAILABLE"))
+        if result.get("map") != name:
+            raise ValueError("MAP_NOT_ACTIVE")
+        pose = tuple(float(result["pose"][k]) for k in ("x", "y", "yaw"))
+        if not all(map(math.isfinite, pose)):
+            raise ValueError("POSE_UNAVAILABLE")
+        return pose
+
+    def dispatch(self, action, args):
+        if action == "list_maps":
+            return self.spatial.dispatch("list_maps", {})
+        if action in (self.PREFIX, "start", "refresh"):
+            self.start()
+            return self._info()
+        if action == "stop":
+            self.stop()
+            return self._info()
+        if action == "info":
+            return self._info()
+        if action not in ("select_map", "show_robot"):
+            return {"ok": False, "code": "INVALID_ACTION"}
+        if self.nodes is None:
+            return {"ok": False, "code": "ROS_UNAVAILABLE"}
+        with self._lock:
+            generation = self._generation
+            selected = self._name if self._preview else None
+            mode = self._mode
+            if action == "show_robot" and self.spatial._mapping_before is not None:
+                self._reset()
+                self.start()
+                return self._info()
+        inventory = self.spatial.dispatch("list_maps", {})
+        active = inventory.get("active_map")
+        if action == "select_map":
+            name = args.get("map_name")
+            if not isinstance(name, str) or not name or not any(
+                    isinstance(m, dict) and m.get("name") == name for m in inventory.get("maps", [])):
+                return {"ok": False, "code": "NOT_FOUND"}
+            return self._select(name, args.get("view_mode") or ("3D" if name == active else "2D"), generation)
+        if not active or (selected and selected != active):
+            return {**self._info(), "ok": False, "code": "MAP_NOT_ACTIVE",
+                    "active_map": active, "pose_available": False}
+        if not selected:
+            result = self._select(active, mode, generation)
+            if not result["ok"]:
+                return result
+            generation += 1
+        try:
+            self._pose(active)
+            config = None
+            if mode == "2D":
+                import yaml
+                config = yaml.safe_load(self._read(active, "occ_grid.yaml"))
+        except (ValueError, OSError, TypeError, KeyError) as exc:
+            return {**self._info(), "ok": False, "pose_available": False, "code": str(exc)}
+        with self._lock:
+            if generation != self._generation:
+                return {"ok": False, "code": "SELECTION_CHANGED"}
+            self._generation += 1
+            self._tracking, self._config = True, config
+            return {"ok": True, **self._info()}
+
+    def _render(self):
+        with self._lock:
+            generation, preview, mode = self._generation, self._preview, self._mode
+            name, tracking, config = self._name, self._tracking, self._config
+        pose = error = None
+        if preview is None:
+            sample = self.sensor.live_frame()
+            if not sample:
+                return
+            preview, pose, mode = sample
+            name = preview[1]["map_name"]
+        elif tracking:
+            try:
+                pose = self._pose(name)
+            except (ValueError, KeyError, TypeError) as exc:
+                error = str(exc)
+        if mode == "2D":
+            from sensor_msgs.msg import CompressedImage
+            msg = CompressedImage()
+            msg.format = "jpeg"
+            if self._preview is None:
+                msg.data = live_grid(preview[0], preview[1]["point_count"], pose)
+            else:
+                msg.data = preview[1]
+                if pose is not None:
+                    try:
+                        msg.data = grid_jpeg(preview[0], pose, config)
+                    except (ValueError, TypeError, KeyError) as exc:
+                        pose, error = None, str(exc)
+        else:
+            from array import array
+            from std_msgs.msg import UInt8MultiArray
+            msg = UInt8MultiArray()
+            msg.data = array("B", display_frame(preview[0], dict(preview[1], view_mode=mode), pose))
+        with self._lock:
+            if generation != self._generation or self._session is None:
+                return
+            if mode not in self._publishers:
+                out = self.outputs[1 if mode == "2D" else 0]
+                self._publishers[mode] = self.nodes.bridge.create_publisher(self.PREFIX, out["topic"], type(msg))
+            self._publishers[mode].publish(msg)
+            self._published, self._error = time.monotonic(), error
+            self._name, self._mode, self._pose_valid = name, mode, pose is not None
+            if self._preview is None:
+                self._frame = preview[1]["frame_id"]
+            if self._preview and mode == "2D":
+                self._source, self._count = "PGM", 0
+            else:
+                self._source, self._count = preview[1]["source"], preview[1]["point_count"]
+
+    def _loop(self, done):
+        while not done.wait(.25 if self._preview is None else 1.):
+            try:
+                self._render()
+            except Exception as exc:
+                with self._lock:
+                    if not done.is_set():
+                        self._error, self._pose_valid = type(exc).__name__, False

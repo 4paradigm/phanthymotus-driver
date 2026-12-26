@@ -748,6 +748,10 @@ silently choosing `/ALIGNED_POINTS` cannot fix that publishing boundary.
 
 ## Controlled spatial map sensor
 
+Use the `spatial_map` actuator for interactive map viewing. Choose `list_maps`
+to find a map, `select_map` for a 2D grid or 3D point cloud, or `show_robot`
+to follow the localized robot. The Monitor sensor remains available separately.
+
 Add `controlled_spatial_map` to Monitor. Like G1 it publishes a single v3
 `sensor/mapping` stream on `/<namespace>/controlled_spatial/map`. It combines
 registered SLAM clouds or a saved map with map-scoped tags and a verified

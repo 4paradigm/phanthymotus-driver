@@ -102,8 +102,13 @@ def test_matches_g1_card_and_single_sensor_registration(card):
     assert {k: v["type"] for k, v in props.items()} == {k: v["type"] for k, v in other.items()}
     assert props["action"]["enum"] == other["action"]["enum"]
     manifest = yaml.safe_load((root / "deep_robotics/s10_pro/driver.yaml").read_text(encoding="utf8"))
-    cards = [entry["name"] for entry in manifest["cards"] if entry["type"] == "sensor"]
-    assert cards.count(actual["name"]) == 1 and not {"map_view", "spatial_map"}.intersection(cards)
+    from deep_robotics.s10_pro.spatial_map import S10SpatialMap
+    viewer = S10SpatialMap(card.spatial, "/test/", None, card).get_tool()
+    assert viewer["name"] == "spatial_map" and viewer["type"] == "actuator"
+    for plugin in (actual, viewer):
+        assert [entry["type"] for entry in manifest["cards"]
+                if entry["name"] == plugin["name"]] == [plugin["type"]]
+    assert all(entry["name"] != "map_view" for entry in manifest["cards"])
 
 
 def test_map_switch_discards_inflight_cloud(card, monkeypatch):

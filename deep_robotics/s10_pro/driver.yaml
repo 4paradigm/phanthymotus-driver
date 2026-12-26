@@ -31,5 +31,6 @@ cards:
   - { name: tail_light,  type: actuator }
   - { name: charging,    type: actuator }
   - { name: controlled_spatial, type: actuator }
+  - { name: spatial_map, type: actuator }
   - { name: mic,       type: sensor }
   - { name: speaker,   type: actuator }
