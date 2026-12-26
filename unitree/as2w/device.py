@@ -768,6 +768,8 @@ class LocoPlugin:
         self.motion_lock = threading.RLock()
         self._stop = None
         self._transition_stop = None
+        self._chassis_action_id = None
+        self._stop_error = ""
         self._servo = None
         self._special_motion = None
         self._controlled_spatial = None
@@ -800,10 +802,11 @@ class LocoPlugin:
         return ""
 
     def is_moving(self):
-        """Whether this call-shaped card currently owns an ongoing movement."""
+        """Also reserve the chassis during asynchronous posture transitions."""
         with self._lock:
             return (self._moving or self._stop is not None
-                    or self._transition_stop is not None)
+                    or self._transition_stop is not None
+                    or self._chassis_action_id is not None or bool(self._stop_error))
 
     def _preempt_servo(self, reason):
         if self._servo is None:
@@ -898,19 +901,15 @@ class LocoPlugin:
         with self.motion_lock:
             if self._moving_owner is not stop_event:
                 return
-            try:
-                if stop:
-                    self.proxy.StopMove()
-            except Exception:
-                pass
-            finally:
-                self._moving = False
-                self._moving_owner = None
-                with self._lock:
-                    if self._stop is stop_event:
-                        self._stop = None
-                    if self._transition_stop is stop_event:
-                        self._transition_stop = None
+            ret = self._request_stop() if stop else 0
+            self._moving = False
+            self._moving_owner = None
+            with self._lock:
+                if self._stop is stop_event:
+                    self._stop = None
+                if self._transition_stop is stop_event:
+                    self._transition_stop = None
+            return ret
 
     def _transition_to_balance_and_move(self, action_id, vx, vy, yaw, duration, stop_event):
         deadline = time.monotonic() + 12.0
@@ -1060,7 +1059,15 @@ class LocoPlugin:
                             "suggested_actions": ["get_state", "stop_move"]})
                         return
         finally:
-            self._release_move(stop_event, stop=True)
+            stop_ret = self._release_move(stop_event, stop=True)
+        if stop_ret is None:
+            _acp_notify(action_id, "cancelled", {"action": "move", "duration": duration,
+                                                 "reason": "Replaced by a newer action"})
+            return
+        if stop_ret != 0:
+            _acp_notify(action_id, "error", {"action": "move", "duration": duration,
+                                             "ret": stop_ret, "error": "StopMove failed"})
+            return
         _acp_notify(action_id, "completed",
                     {"action": "move", "ret": 0, "duration": duration,
                      "reason": "requested duration elapsed"})
@@ -1094,12 +1101,23 @@ class LocoPlugin:
     def start(self): pass
     def stop(self):
         with self.motion_lock:
-            self._preempt_servo("loco.shutdown")
-            self._cancel_transition()
-            self._stop_continuous()
-            self.proxy.StopMove()
-            self._moving = False
-            self._moving_owner = None
+            return self._dispatch("stop", {})
+
+    def _request_stop(self):
+        """Caller holds motion_lock. A rejected stop must block the next owner."""
+        try:
+            ret = self.proxy.StopMove()
+        except Exception as exc:
+            self._stop_error = f"StopMove 异常，未确认停止：{exc}"
+            return 3104
+        if type(ret) is not int or ret != 0:
+            self._stop_error = f"StopMove 返回 {ret}，未确认停止，请现场核实"
+            return ret if type(ret) is int else 3104
+        self._stop_error = ""
+        self._moving = False
+        self._moving_owner = None
+        return 0
+
     def _stop_continuous(self):
         event = self._stop
         self._stop = None
@@ -1111,30 +1129,74 @@ class LocoPlugin:
                 if self.proxy.Move(vx, vy, yaw) != 0: break
                 event.wait(.1)
         threading.Thread(target=run, daemon=True).start()
+    def _launch_chassis_action(self, action, worker, *args, issued=False, stop_pending=False):
+        """Reserve before returning to the caller, including the StopMove wait."""
+        action_id = f"as2w_loco_{uuid4().hex[:8]}"
+        self._chassis_action_id = action_id
+        try:
+            threading.Thread(target=self._run_chassis_action, daemon=True,
+                             name=f"as2w-loco-{action}",
+                             args=(action_id, action, worker, args)).start()
+        except RuntimeError as exc:
+            self._chassis_action_id = None
+            reason = f"无法启动动作线程：{exc}"
+            extra = {}
+            if stop_pending:
+                # The previous writer has lost ownership. No worker is left
+                # to send the already requested stop on this failure path.
+                extra["stop_ret"] = self._request_stop()
+                if self._stop_error:
+                    reason += f"，{self._stop_error}"
+            elif issued:
+                reason += "，底盘状态未确认，请现场核实"
+                self._stop_error = reason
+            return {"ret": -1, "accepted": False, "action": action,
+                    "error": "WORKER_UNAVAILABLE", "reason": reason, **extra}
+        return {"ret": 0, "accepted": True, "action": action,
+                "status": "stopping" if action == "stop_move" else "running",
+                "action_id": action_id}
+
+    def _run_chassis_action(self, action_id, action, worker, args):
+        try:
+            outcome = worker(action_id, *args)
+        except Exception as exc:
+            outcome = ("error", {"action": action, "unconfirmed": True,
+                                 "error": f"{action} RPC failed: {exc}"})
+        with self.motion_lock:
+            if self._chassis_action_id != action_id:
+                outcome = ("cancelled", {"action": action, "reason": "Stopped by operator"})
+            else:
+                self._chassis_action_id = None
+                status, detail = outcome
+                if status == "error" and not self._stop_error:
+                    if action == "stop_move" or detail.get("unconfirmed"):
+                        self._stop_error = f"{action} 终态未确认，请现场核实"
+        _acp_notify(action_id, *outcome)
+
     def _await_posture(self, action_id, action, expected_name):
         deadline = time.monotonic() + 20
         left_old_state = False
         matches = 0
         while time.monotonic() < deadline:
+            if self._chassis_action_id != action_id:
+                return
             result = self.proxy.GetState()
             if not isinstance(result, tuple) or len(result) != 2:
-                _acp_notify(action_id, "error", {
-                    "ret": result if isinstance(result, int) else 3104,
+                return ("error", {
+                    "unconfirmed": True, "ret": result if type(result) is int else 3104,
                     "action": action,
                     "error": "Unable to read robot locomotion state",
                     "reason": "The controller did not return an FSM state while waiting for the transition",
                     "suggested_actions": ["get_state", "retry"]})
-                return
             code, state = result
-            if code != 0 or not isinstance(state, dict):
-                _acp_notify(action_id, "error", {
-                    "ret": code,
+            if type(code) is not int or code != 0 or not isinstance(state, dict):
+                return ("error", {
+                    "unconfirmed": True, "ret": code,
                     "current_state": "UNKNOWN",
                     "action": action,
                     "error": "Unable to read robot locomotion state",
                     "reason": "The controller returned an invalid FSM state while waiting for the transition",
                     "suggested_actions": ["get_state", "retry"]})
-                return
             name = str(state.get("fsm_name", "")).upper()
             if name and name != "DAMPING":
                 left_old_state = True
@@ -1144,10 +1206,9 @@ class LocoPlugin:
             else:
                 matches = 0
             if matches >= 2:
-                _acp_notify(action_id, "completed", {"action": action, "state": state})
-                return
+                return ("completed", {"action": action, "state": state})
             time.sleep(.25)
-        _acp_notify(action_id, "error", {"action": action,
+        return ("error", {"action": action, "unconfirmed": True,
                     "current_state": name or "UNKNOWN",
                     "error": "controller state did not reach the expected posture within 20 seconds",
                     "reason": f"The controller did not enter {expected_name}",
@@ -1158,16 +1219,31 @@ class LocoPlugin:
             return self._dispatch(action, args)
 
     def _dispatch(self, action, args):
-        if action in ("start", "info"): return {"state": "ready"}
+        if action in ("start", "info"):
+            if self._stop_error:
+                return {"state": "error", "stop_error": self._stop_error}
+            return {"state": "ready"}
         if action == "stop":
+            self._chassis_action_id = None
             self._preempt_servo("loco.stop")
             self._cancel_transition()
             self._stop_continuous()
-            ret = self.proxy.StopMove()
-            self._moving = False
-            self._moving_owner = None
+            ret = self._request_stop()
+            if self._stop_error:
+                return {"state": "error", "ret": ret, "reason": self._stop_error}
             return {"state": "idle", "ret": ret}
         if action != "get_state":
+            if self._stop_error and action != "stop_move":
+                return {"ret": -1, "accepted": False, "action": action,
+                        "error": "LOCO_STOP_FAILED", "reason": self._stop_error}
+            if self._chassis_action_id is not None and action != "stop_move":
+                return {"ret": -1, "accepted": False, "action": action,
+                        "error": "CHASSIS_IN_USE",
+                        "reason": f"动作 {self._chassis_action_id} 正在占用底盘"}
+            if self._servo is not None and action not in ("stop_move", "move"):
+                error = self._servo.handoff_error(action)
+                if error:
+                    return error
             owner = self._other_chassis_owner()
             if owner:
                 return {"ret": -1, "accepted": False, "action": action,
@@ -1204,6 +1280,10 @@ class LocoPlugin:
             # healthy navigation stream.  Once accepted, the explicit command
             # wins before either writer touches the chassis.
             preempted_servo = self._preempt_servo("loco.move")
+            if self._servo is not None:
+                error = self._servo.handoff_error(action)
+                if error:
+                    return error
             state_name, state, state_error = self._read_state()
             if state_error:
                 return {**state_error, "action": "move"}
@@ -1286,22 +1366,17 @@ class LocoPlugin:
                     "action": "move", "action_id": action_id,
                     "current_state": state_name, "duration": duration}
         if action == "stop_move":
+            self._chassis_action_id = None
             preempted_servo = self._preempt_servo("loco.stop_move")
             self._cancel_transition()
             self._stop_continuous()
-            action_id = f"as2w_loco_{uuid4().hex[:8]}"
-            self._moving = True
-            self._moving_owner = action_id
-            threading.Thread(target=self._stop_move_worker,
-                             args=(action_id, action_id), daemon=True,
-                             name="as2w-loco-stop-move").start()
-            return {"ret": 0, "accepted": True, "status": "stopping",
-                    "action": action, "action_id": action_id,
-                    **({"preempted_loco_servo": True}
-                       if preempted_servo else {})}
+            self._moving_owner = None  # cancelled workers may no longer issue StopMove
+            result = self._launch_chassis_action(action, self._stop_move_worker, stop_pending=True)
+            if preempted_servo:
+                result["preempted_loco_servo"] = True
+            return result
         methods = {"stand_up": ("StandUp", "STAND_UP"), "stand_down": ("StandDown", "STAND_DOWN"), "balance_stand": ("BalanceStand", "BALANCE_STAND"), "recovery_stand": ("RecoveryStand", "RECOVERY_STAND")}
         if action in methods:
-            self._cancel_transition()
             state_name, state, state_error = self._read_state()
             if state_error:
                 return {**state_error, "action": action}
@@ -1313,19 +1388,6 @@ class LocoPlugin:
                 return self._not_allowed(action, state_name,
                     "The robot is already standing; use balance_stand or move",
                     ["balance_stand", "move", "stand_down"])
-            if action == "stand_down" and self._is_moving(state_name):
-                action_id = f"as2w_loco_{uuid4().hex[:8]}"
-                method, expected_name = methods[action]
-                threading.Thread(
-                    target=self._stop_then_posture,
-                    args=(action_id, action, method, expected_name, state_name),
-                    daemon=True,
-                    name="as2w-loco-stop-then-stand-down",
-                ).start()
-                return {"ret": 0, "accepted": True, "status": "running",
-                        "action": action, "action_id": action_id,
-                        "current_state": state_name,
-                        "transition": "stop_move_then_stand_down"}
             if action == "stand_down" and state_name in self._DOWN:
                 return self._not_allowed(action, state_name,
                     "The robot is already down or damping",
@@ -1344,15 +1406,34 @@ class LocoPlugin:
                 return self._not_allowed(action, state_name,
                     "Posture transition cannot be issued while the robot is moving",
                     ["stop_move", action])
+            stop_first = action == "stand_down" and (
+                self._is_moving(state_name) or self.is_moving())
+            if self.is_moving() and not stop_first:
+                return self._not_allowed(action, state_name, "底盘仍在移动，请先停止",
+                                         ["get_state", "stop_move"])
+            already_stopped = False
+            if self._servo is not None:
+                error, already_stopped = self._servo.pause_for_posture(action)
+                if error:
+                    return error
+            self._cancel_transition()
             method, expected_name = methods[action]
-            ret = getattr(self.proxy, method)()
-            if ret != 0:
-                return self._rpc_rejected(action, state_name, ret,
-                    "SportClient rejected the posture transition",
-                    ["get_state", "stop_move", "stand_up", "recovery_stand"])
-            action_id = f"as2w_loco_{uuid4().hex[:8]}"
-            threading.Thread(target=self._await_posture, args=(action_id, action, expected_name), daemon=True).start()
-            return {"ret": 0, "accepted": True, "status": "running", "action": action, "action_id": action_id}
+            if not stop_first:
+                ret = getattr(self.proxy, method)()
+                if type(ret) is not int or ret != 0:
+                    return self._rpc_rejected(action, state_name, ret,
+                        "SportClient rejected the posture transition",
+                        ["get_state", "stop_move", "stand_up", "recovery_stand"])
+                return self._launch_chassis_action(
+                    action, self._await_posture, action, expected_name, issued=True)
+            self._stop_continuous()
+            self._moving_owner = None
+            result = self._launch_chassis_action(
+                action, self._stop_then_posture, action, state_name, already_stopped,
+                stop_pending=not already_stopped)
+            if result["accepted"]:
+                result.update(current_state=state_name, transition="stop_move_then_stand_down")
+            return result
         if action == "speed_level":
             preset = args.get("speed_preset", "normal")
             if preset not in {"slow", "normal", "fast"}: return {"ret": -1, "error": "speed_preset must be slow, normal, or fast"}
@@ -1448,12 +1529,13 @@ class LocoPlugin:
         balance_requested = False
         balance_ret = None
         while time.monotonic() < deadline:
+            if self._chassis_action_id != action_id:
+                return
             name, state, error = self._read_state()
             if error:
-                _acp_notify(action_id, "error", {
+                return ("error", {
                     **error, "action": completed_action,
                     "reason": "StopMove was accepted, but state confirmation failed"})
-                return
             last_state = name
             if not self._is_moving(name):
                 result = {"action": completed_action, "ret": 0,
@@ -1461,21 +1543,23 @@ class LocoPlugin:
                           "reason": "controller left walking state"}
                 if completion_extra:
                     result.update(completion_extra)
-                _acp_notify(action_id, "completed", result)
-                return
+                return ("completed", result)
             if not balance_requested:
-                balance_requested = True
-                balance_ret = self.proxy.BalanceStand()
-                print(
-                    f"[loco] stop stabilization action_id={action_id} "
-                    f"state={name} BalanceStand ret={balance_ret}",
-                    flush=True,
-                )
-                if balance_ret != 0:
-                    break
-                self._state_override = "BALANCE_STAND"
-                self._state_override_until = time.monotonic() + 10.0
-                self._state_hint = "BALANCE_STAND"
+                with self.motion_lock:
+                    if self._chassis_action_id != action_id:
+                        return
+                    balance_requested = True
+                    balance_ret = self.proxy.BalanceStand()
+                    print(
+                        f"[loco] stop stabilization action_id={action_id} "
+                        f"state={name} BalanceStand ret={balance_ret}",
+                        flush=True,
+                    )
+                    if balance_ret != 0:
+                        break
+                    self._state_override = "BALANCE_STAND"
+                    self._state_override_until = time.monotonic() + 10.0
+                    self._state_hint = "BALANCE_STAND"
             time.sleep(0.1)
         if balance_ret == 0:
             result = {"action": completed_action, "ret": 0,
@@ -1486,9 +1570,8 @@ class LocoPlugin:
                           "GetState still reports a stale walking label")}
             if completion_extra:
                 result.update(completion_extra)
-            _acp_notify(action_id, "completed", result)
-            return
-        _acp_notify(action_id, "error", {
+            return ("completed", result)
+        return ("error", {
             "action": completed_action, "ret": 0,
             "current_state": last_state, "balance_ret": balance_ret,
             "error": "StopMove was accepted but balance normalization failed",
@@ -1497,84 +1580,40 @@ class LocoPlugin:
             "suggested_actions": [
                 "get_state", "retry_stop", "balance_stand"]})
 
-    def _stop_then_posture(self, action_id, action, method, expected_name,
-                           state_name):
+    def _stop_then_posture(self, action_id, action, state_name, already_stopped):
         """Serialize StopMove before a posture command from a walking FSM."""
-        try:
-            with self.motion_lock:
-                self._cancel_transition()
-                self._stop_continuous()
-                stop_ret = self.proxy.StopMove()
-                if stop_ret == 0:
-                    self._moving = False
-                    self._moving_owner = None
-        except Exception as exc:
-            _acp_notify(action_id, "error", {
-                "action": action, "ret": 3104,
-                "current_state": state_name,
-                "error": "StopMove RPC failed before posture transition",
-                "reason": (
-                    "Could not stop the active velocity command: "
-                    f"{type(exc).__name__}: {str(exc)[:160]}"),
-                "suggested_actions": ["get_state", "retry_stop"]})
-            return
-        if stop_ret != 0:
-            _acp_notify(action_id, "error", self._rpc_rejected(
-                action, state_name, stop_ret,
-                "StopMove was rejected, so the posture transition was not sent",
-                ["get_state", "stop_move", action]))
-            return
+        with self.motion_lock:
+            if self._chassis_action_id != action_id:
+                return
+            stop_ret = 0 if already_stopped else self._request_stop()
+            if stop_ret != 0:
+                return ("error", self._rpc_rejected(
+                    action, state_name, stop_ret, self._stop_error,
+                    ["get_state", "stop_move"]))
         time.sleep(0.2)
-        try:
-            with self.motion_lock:
-                ret = getattr(self.proxy, method)()
-        except Exception as exc:
-            _acp_notify(action_id, "error", {
-                "action": action, "ret": 3104,
-                "current_state": state_name, "stop_ret": stop_ret,
-                "error": "Posture RPC failed after StopMove",
-                "reason": (
-                    f"{method} could not reach the sport controller: "
-                    f"{type(exc).__name__}: {str(exc)[:160]}"),
-                "suggested_actions": ["get_state", "retry_stop", action]})
-            return
-        if ret != 0:
-            _acp_notify(action_id, "error", self._rpc_rejected(
-                action, state_name, ret,
-                f"{method} was rejected after StopMove",
-                ["get_state", "retry_stop", "balance_stand", action]))
-            return
-        self._state_hint = None
-        self._state_override = None
-        self._state_override_until = 0.0
-        self._await_posture(action_id, action, expected_name)
+        with self.motion_lock:
+            if self._chassis_action_id != action_id:
+                return
+            ret = self.proxy.StandDown()
+            if type(ret) is not int or ret != 0:
+                return ("error", self._rpc_rejected(
+                    action, state_name, ret, "StandDown was rejected after StopMove",
+                    ["get_state", "retry_stop", "balance_stand", action]))
+            self._state_hint = None
+            self._state_override = None
+            self._state_override_until = 0.0
+        return self._await_posture(action_id, action, "STAND_DOWN")
 
-    def _stop_move_worker(self, action_id, owner=None):
-        try:
-            with self.motion_lock:
-                if owner is not None and self._moving_owner != owner:
-                    _acp_notify(action_id, "cancelled", {
-                        "action": "stop_move", "reason": "Replaced by a newer loco command"})
-                    return
-                ret = self.proxy.StopMove()
-                if ret == 0:
-                    self._moving = False
-                    self._moving_owner = None
-        except Exception as exc:
-            _acp_notify(action_id, "error", {
-                "action": "stop_move", "ret": 3104,
-                "error": "StopMove RPC failed",
-                "reason": f"The stop command could not reach the sport controller: {type(exc).__name__}: {str(exc)[:160]}",
-                "suggested_actions": ["get_state", "retry_stop"]})
-            return
-        if ret != 0:
-            _acp_notify(action_id, "error", {
-                "action": "stop_move", "ret": ret, "rpc_ret": ret,
-                "error": "StopMove was rejected",
-                "reason": "SportClient did not accept the stop command",
-                "suggested_actions": ["get_state", "retry_stop"]})
-            return
-        self._await_stopped(action_id)
+    def _stop_move_worker(self, action_id):
+        with self.motion_lock:
+            if self._chassis_action_id != action_id:
+                return
+            ret = self._request_stop()
+            if ret != 0:
+                return ("error", {"action": "stop_move", "ret": ret, "rpc_ret": ret,
+                                  "error": "StopMove failed", "reason": self._stop_error,
+                                  "suggested_actions": ["get_state", "retry_stop"]})
+        return self._await_stopped(action_id)
 
 
 class SpecialMotionPlugin:
@@ -1825,6 +1864,10 @@ class SpecialMotionPlugin:
                 # Reserve the shared handover while stopping the stream and
                 # acquiring this card's own motion slot.
                 self._preempt_servo(f"special_motion.{action}")
+                if self._servo is not None:
+                    error = self._servo.handoff_error(action)
+                    if error:
+                        return error
                 return self._start_motion(action, args)
         return None
 

@@ -46,6 +46,9 @@ def _install_device_stubs():
     rclpy.node = rclpy_node
     sys.modules["rclpy"] = rclpy
     sys.modules["rclpy.node"] = rclpy_node
+    groups = types.ModuleType("rclpy.callback_groups")
+    groups.MutuallyExclusiveCallbackGroup = object
+    sys.modules["rclpy.callback_groups"] = groups
     rclpy_executors = types.ModuleType("rclpy.executors")
     rclpy_executors.MultiThreadedExecutor = type("MultiThreadedExecutor", (), {})
     rclpy.executors = rclpy_executors
@@ -1805,6 +1808,7 @@ class TestDriverContracts(unittest.TestCase):
                    "values": [0.1, -0.1, 0, 0, 0, 0.2], "source": "navigation",
                    "seq": seq, "stamp_ms": int(time.time() * 1000), "ttl_ms": 300}
         command.update(changes)
+        command.setdefault("obs_stamp_ms", command["stamp_ms"])
         return types.SimpleNamespace(data=json.dumps(command))
 
     def test_loco_servo_start_is_inert_and_requires_wiring(self):
@@ -2198,6 +2202,607 @@ class TestDriverContracts(unittest.TestCase):
         self.assertIn("camera_specs.py", (ROOT / "Dockerfile").read_text())
         self.assertIn("name: loco_servo", (ROOT / "driver.yaml").read_text())
         self.assertIn("loco_servo:", (ROOT / "config.yaml").read_text())
+
+    def test_navi_legacy_discovery_is_inert_and_respects_disables(self):
+        modules = {"device": self.device, "multimedia": self.multimedia,
+                   "loco_servo": self.loco_servo, "controlled_spatial": self.spatial,
+                   "slam_mapping": self.mapping, "lidar": types.SimpleNamespace(LidarPlugin=object)}
+        for flags, expected in [
+            ({}, True),
+            ({"loco_servo": {"enabled": True}}, True),
+            ({"loco_servo": {"dry_run": False, "require_standing": False}}, True),
+            ({"loco_servo": {"enabled": False}}, False),
+            ({"loco_servo": {"enabled": "false"}}, False),
+            ({"loco": {"enabled": False}}, False),
+        ]:
+            with self.subTest(flags=flags), patch.dict(sys.modules, modules):
+                proxy = _Proxy()
+                b = self.main.Bundle({"plugins": flags}, "test", object(), proxy,
+                                     None, dds_ready=False)
+                names = [t["name"] for t in b.tools()]
+                self.assertEqual(int(expected), names.count("loco_servo"))
+                if expected:
+                    info = b.call("loco_servo", {"action": "info"})
+                    self.assertTrue(info["dry_run"] and info["require_standing"])
+                    self.assertEqual("idle", info["state"])
+                self.assertEqual(([], 0), (proxy.moves, proxy.stops))
+
+    def test_navi_one_topic_and_pre_start_descriptor(self):
+        s = self.loco_servo.LocoServoPlugin({}, "test", object(), _Proxy())
+        info = s.dispatch("info", {})
+        d = info["control_interface"]
+        self.assertTrue(d["limits"]["zero_immediate"])
+        self.assertAlmostEqual(.721, 2 * d["footprint"]["half_length"])
+        self.assertEqual([], info["topic_in"])
+        self.assertNotIn("confirm", s.get_tool()["inputSchema"]["x-action-params"]["config"]["params"])
+        with patch.object(s, "_open") as opened:
+            for args in ({"input_topics": "/a"}, {"input_topics": [None]},
+                         {"input_topics": ["/a", "/b"]},
+                         {"input_topic": "/a", "input_topics": ["/b"]}):
+                self.assertEqual("error", s.dispatch("start", args)["state"])
+            opened.assert_not_called()
+            result = s.dispatch("start", {"input_topic": "/a", "input_topics": ["/a"]})
+            self.assertEqual(d, result["control_interface"])
+            opened.assert_called_once_with("/a")
+        self.assertEqual([{"topic": "/a", "format": "control/velocity"}],
+                         s.dispatch("info", {})["topic_in"])
+        s.dispatch("stop", {})
+        self.assertEqual([], s.dispatch("info", {})["topic_in"])
+        self.assertEqual("", s.dispatch("info", {})["input"])
+
+    def test_navi_mixed_twist_group_does_not_label_yaw_as_linear_speed(self):
+        from common.control import parse_descriptor
+        servo = self.loco_servo.LocoServoPlugin({}, "test", object(), _Proxy())
+        desc = servo.dispatch("info", {})["control_interface"]
+        self.assertEqual(["vx", "vy", "vz", "wx", "wy", "wz"], desc["joint_names"])
+        self.assertEqual("m/s", desc["units"]["linear"])
+        self.assertEqual("rad/s", desc["units"]["angular"])
+        group, = parse_descriptor(desc).groups
+        self.assertEqual(("base", 0, 6), (group.resource, group.offset, group.count))
+        self.assertFalse(group.unit, "a mixed twist cannot have a single group unit")
+
+    def test_navi_zero_axes_and_full_stop_survive_slew_limits(self):
+        s, proxy = self._started_servo()
+        for seq in range(1, 6):
+            s._on_message(self._velocity_message(seq))
+        self.assertEqual((.03, -.02, .05), proxy.moves[0])
+        self.assertEqual((.10, -.10, .20), proxy.moves[-1])
+        s._on_message(self._velocity_message(6, values=[0, 0, 0, 0, 0, .20]))
+        self.assertEqual((0., 0., .20), proxy.moves[-1])
+        s._on_message(self._velocity_message(7, values=[0] * 6))
+        self.assertEqual((6, 1), (len(proxy.moves), proxy.stops))
+        self.assertEqual([0.] * 6, s.dispatch("info", {})["last"]["output"])
+        s._on_message(self._velocity_message(8))
+        self.assertEqual((.03, -.02, .05), proxy.moves[-1])
+
+    def test_navi_untrusted_zero_cannot_override_arbitration(self):
+        s, proxy = self._started_servo()
+        s._on_message(self._velocity_message(2, priority=50))
+        for seq, kwargs in [(2, {}), (3, {"stamp_ms": 1}), (4, {"mode": "other"}),
+                            (5, {"source": "secondary", "priority": 1})]:
+            s._on_message(self._velocity_message(seq, values=[0] * 6, **kwargs))
+            self.assertIn(s._last_command["verdict"], {"REJECTED", "DROPPED"})
+        self.assertEqual((1, 0), (len(proxy.moves), proxy.stops))
+
+    def test_navi_rejects_invalid_raw_axes_before_slew(self):
+        s, proxy = self._started_servo()
+        s._on_message(self._velocity_message())
+        for value in (.31, True, 10 ** 400, float("nan"), None):
+            s._on_message(self._velocity_message(2, values=[value, 0, 0, 0, 0, 0]))
+            self.assertEqual("REJECTED", s._last_command["verdict"])
+        self.assertEqual(1, len(proxy.moves))
+
+    def test_navi_expiry_uses_shorter_of_observation_and_ttl(self):
+        for age, expiry in [(0, 200), (470, 30)]:
+            with self.subTest(age=age):
+                s, proxy = self._started_servo()
+                stamp, clock = int(time.time() * 1000), [1000]
+                s._sink._clock = lambda: clock[0]
+                s._sink._wall_clock = lambda: stamp
+                with patch.object(time, "time", return_value=stamp / 1000):
+                    for seq in (1, 2, 3):
+                        s._on_message(self._velocity_message(
+                            seq, stamp_ms=stamp, obs_stamp_ms=stamp - age, ttl_ms=200))
+                    clock[0] += expiry - 1
+                    s._tick()
+                    self.assertEqual(0, proxy.stops)
+                    clock[0] += 1
+                    s._tick()
+                    self.assertEqual(1, proxy.stops)
+                    s._on_message(self._velocity_message(4, stamp_ms=stamp))
+                    self.assertEqual((.03, -.02, .05), proxy.moves[-1])
+
+    def test_navi_delayed_posture_rpc_cannot_revive_a_command(self):
+        s, proxy = self._started_servo()
+        stamp = int(time.time() * 1000)
+        s._sink._wall_clock = lambda: stamp
+        with patch.object(time, "time", return_value=(stamp + 250) / 1000):
+            s._on_message(self._velocity_message(1, stamp_ms=stamp, ttl_ms=200))
+        self.assertEqual(([], 1), (proxy.moves, proxy.stops))
+        self.assertEqual("REFUSED", s._last_command["verdict"])
+
+    def test_navi_expiry_cannot_be_overwritten_by_the_next_message(self):
+        s, proxy = self._started_servo()
+        clock = [1000]
+        s._sink._clock = lambda: clock[0]
+        for seq in range(1, 5):
+            s._on_message(self._velocity_message(seq, ttl_ms=200))
+        clock[0] += 201
+        s._on_message(self._velocity_message(5))
+        self.assertEqual(1, proxy.stops)
+        self.assertEqual((.03, -.02, .05), proxy.moves[-1])
+
+    def test_navi_expired_dry_run_has_no_live_side_effect(self):
+        proxy = _Proxy()
+        s = self.loco_servo.LocoServoPlugin({}, "test", object(), proxy)
+        with patch.object(s, "_open"):
+            s.dispatch("start", {"input_topic": "/test"})
+        clock = [1000]
+        s._sink._clock = lambda: clock[0]
+        s._on_message(self._velocity_message())
+        self.assertTrue(s.dispatch("config", {"dry_run": False, "confirm": True})["ok"])
+        clock[0] += 301
+        s._tick()
+        self.assertEqual(([], 0), (proxy.moves, proxy.stops))
+
+    def test_navi_failed_timer_or_executor_leaves_no_active_callback(self):
+        for failure in ("timer", "add"):
+            with self.subTest(failure=failure):
+                callbacks = []
+                destroyed = []
+                node = types.SimpleNamespace(
+                    create_subscription=lambda _, topic, cb, depth: callbacks.append(cb) or object(),
+                    create_timer=lambda period, cb, **kw: None if failure == "timer" else object(),
+                    destroy_node=lambda: destroyed.append(True))
+                executor = types.SimpleNamespace(add_node=lambda _: False, remove_node=lambda _: None)
+                proxy = _Proxy()
+                s = self.loco_servo.LocoServoPlugin({"dry_run": False}, "test", executor, proxy)
+                with patch("rclpy.node.Node", return_value=node):
+                    self.assertEqual("error", s.dispatch("start", {"input_topic": "/a"})["state"])
+                self.assertEqual([True], destroyed)
+                self.assertEqual("idle", s.dispatch("info", {})["state"])
+                with patch.object(s, "_open"):
+                    s.dispatch("start", {"input_topic": "/b"})
+                callbacks[0](self._velocity_message())
+                self.assertEqual([], proxy.moves)
+
+    def test_navi_rechecks_exact_posture_for_each_move(self):
+        s, proxy = self._started_servo()
+        s._on_message(self._velocity_message())
+        for seq, name in enumerate(("AI_FALL", "NOT_WALKING", "MOVE_ERROR"), 2):
+            proxy.state = name
+            s._on_message(self._velocity_message(seq))
+            self.assertEqual("REFUSED", s._last_command["verdict"])
+        self.assertEqual(1, len(proxy.moves))
+
+    def test_navi_no_replay_across_pause_and_restart(self):
+        s, proxy = self._started_servo()
+        for seq in range(1, 5):
+            s._on_message(self._velocity_message(seq))
+        old = s._sink
+        s.dispatch("pause", {})
+        s.dispatch("pause", {})
+        self.assertEqual(1, proxy.stops)
+        stamp = int(time.time() * 1000)
+        with patch.object(time, "time", return_value=(stamp + 50) / 1000):
+            s.dispatch("resume", {})
+            s._on_message(self._velocity_message(5, stamp_ms=stamp))
+            self.assertEqual(4, len(proxy.moves))
+            s._on_message(self._velocity_message(4))
+            self.assertEqual(4, len(proxy.moves))
+            s._on_message(self._velocity_message(6))
+            self.assertEqual((.03, -.02, .05), proxy.moves[-1])
+        s.dispatch("stop", {})
+        with patch.object(s, "_open"):
+            s.dispatch("start", {"input_topics": ["/new"]})
+        s._on_message(self._velocity_message(9), old)
+        self.assertEqual(5, len(proxy.moves))
+        with patch.object(s._sink, "tick") as tick:
+            s._tick(old)
+            tick.assert_not_called()
+        s._on_message(self._velocity_message(1))
+        self.assertEqual(6, len(proxy.moves))
+
+    def test_navi_stop_rpc_failure_is_visible_and_blocks_new_motion(self):
+        s, proxy = self._started_servo()
+        s._on_message(self._velocity_message())
+        with patch.object(proxy, "StopMove", return_value=3104):
+            s._on_message(self._velocity_message(2, values=[0] * 6))
+            info = s.dispatch("info", {})
+            self.assertIn("3104", info["stop_error"])
+            self.assertEqual("SDK_ERROR", info["last"]["verdict"])
+            self.assertEqual("error", s.dispatch("resume", {})["state"])
+            self.assertEqual("error", s.dispatch("stop", {})["state"])
+            s._on_message(self._velocity_message(3))
+        self.assertEqual(1, len(proxy.moves))
+        self.assertEqual("idle", s.dispatch("stop", {})["state"])
+
+    def test_navi_refuses_malformed_payload_and_missing_observation(self):
+        s, proxy = self._started_servo()
+        source = "mcp__actucore__navi"
+        for producer in (source, "mcp__actucore__vla", "another-policy"):
+            with self.subTest(producer=producer):
+                msg = self._velocity_message(source=producer)
+                command = json.loads(msg.data)
+                del command["obs_stamp_ms"]
+                msg.data = json.dumps(command)
+                s._on_message(msg)
+                self.assertEqual("REJECTED", s._last_command["verdict"])
+        for args in ({"source": source, "obs_stamp_ms": None}, {"gripper": {}}, {"gripper": .3}):
+            with self.subTest(args=args):
+                s._on_message(self._velocity_message(**args))
+                self.assertEqual("REJECTED", s._last_command["verdict"])
+        self.assertEqual(([], 0), (proxy.moves, proxy.stops))
+        s._on_message(self._velocity_message(source=source, obs_stamp_ms=int(time.time() * 1000)))
+        self.assertEqual(1, len(proxy.moves))
+
+    def test_navi_live_filter_change_stops_first_and_rolls_back_on_failure(self):
+        for ret in (0, 3104):
+            with self.subTest(ret=ret):
+                s, proxy = self._started_servo()
+                s._on_message(self._velocity_message())
+                before = []
+
+                def stop():
+                    before.append(s._rotate_only)
+                    return ret
+
+                with patch.object(proxy, "StopMove", side_effect=stop):
+                    result = s.dispatch("config", {"rotate_only": True})
+                self.assertEqual([False], before)
+                self.assertEqual(ret == 0, result["ok"])
+                self.assertEqual(ret == 0, s._rotate_only)
+                s._on_message(self._velocity_message(2))
+                self.assertEqual(1 if ret else 2, len(proxy.moves))
+                if ret == 0:
+                    self.assertEqual((0., 0., .05), proxy.moves[-1])
+
+    def test_navi_slow_posture_cannot_block_watchdog_or_cross_pause(self):
+        for pause in (True, False):
+            with self.subTest(pause=pause):
+                s, proxy = self._started_servo()
+                now = [1000]
+                s._sink._clock = lambda: now[0]
+                s._on_message(self._velocity_message(ttl_ms=200))
+                entered, release, done = threading.Event(), threading.Event(), threading.Event()
+
+                def read():
+                    entered.set()
+                    release.wait(3)
+                    return 0, {"fsm_name": "AI_STAND_UP"}
+
+                def interrupt():
+                    if pause:
+                        s.dispatch("pause", {})
+                    else:
+                        now[0] += 201
+                        s._tick()
+                    done.set()
+
+                with patch.object(proxy, "GetState", side_effect=read):
+                    reader = threading.Thread(target=s._on_message, args=(self._velocity_message(2),))
+                    reader.start()
+                    self.assertTrue(entered.wait(1))
+                    other = threading.Thread(target=interrupt)
+                    other.start()
+                    try:
+                        self.assertTrue(done.wait(1))
+                        self.assertEqual(1, proxy.stops)
+                    finally:
+                        release.set()
+                        reader.join(2)
+                        other.join(2)
+                self.assertEqual(1, len(proxy.moves))
+                self.assertEqual(1, proxy.stops)
+
+    def test_navi_failed_stop_denies_handoff_before_issuing_other_actions(self):
+        for first in ("move", "front_flip", "navigate_to", "resume_navigation"):
+            with self.subTest(first=first):
+                proxy = _Proxy()
+                loco = self.device.LocoPlugin({}, "test", None, proxy)
+                s, _ = self._started_servo(proxy, loco)
+                special = self.device.SpecialMotionPlugin({}, "test", None, proxy)
+                special.attach_servo(s)
+                s.attach_special_motion(special)
+                nav = self.spatial.ControlledSpatialPlugin.__new__(self.spatial.ControlledSpatialPlugin)
+                nav._nav_lock = threading.Lock()
+                nav._nav_done = threading.Event()
+                nav._nav_action_id = None
+                nav._navigation_active = False
+                nav._loco = None
+                nav._client = types.SimpleNamespace(call=lambda *args: self.fail("unexpected nav RPC"))
+                nav.attach_servo(s)
+                s.attach_controlled_spatial(nav)
+                s._on_message(self._velocity_message())
+                calls = {
+                    "move": (loco, {"vx": .1, "vy": 0, "vyaw": 0}),
+                    "front_flip": (special, {"confirm": True}),
+                    "navigate_to": (nav, {"x": 1, "y": 1}),
+                    "resume_navigation": (nav, {}),
+                }
+                with patch.object(proxy, "StopMove", return_value=3104) as stop, \
+                        patch.object(special, "_start_motion") as start_motion:
+                    for action in (first, *calls):
+                        target, args = calls[action]
+                        result = target.dispatch(action, args)
+                        self.assertIs(result["accepted"], False)
+                        self.assertIn("3104", result["reason"])
+                        self.assertNotIn("action_id", result)
+                    start_motion.assert_not_called()
+                    self.assertEqual(1, stop.call_count)
+                    self.assertEqual(1, len(proxy.moves))
+                    self.assertFalse(nav.is_navigating())
+                    self.assertIsNone(nav._nav_action_id)
+                    self.assertFalse(loco.is_moving())
+                    self.assertEqual(0, loco.dispatch("get_state", {})["ret"])
+                self.assertEqual("idle", s.dispatch("stop", {})["state"])
+                self.assertTrue(loco.dispatch("move", calls["move"][1])["accepted"])
+
+    def test_navi_posture_owns_chassis_until_matching_completion(self):
+        for initial in ("AI_FREE_WALK", "AI_STAND_UP"):
+            with self.subTest(initial=initial):
+                proxy = _Proxy()
+                loco = self.device.LocoPlugin({}, "test", None, proxy)
+                s, _ = self._started_servo(proxy, loco)
+                s._on_message(self._velocity_message(1))
+                proxy.state = initial
+                nav = self.spatial.ControlledSpatialPlugin.__new__(self.spatial.ControlledSpatialPlugin)
+                nav.attach_loco(loco)
+                nav._special_motion = None
+                nav._client = types.SimpleNamespace(call=lambda *a: self.fail("unexpected nav RPC"))
+                checked = []
+
+                def interleave(delay):
+                    if checked:
+                        return
+                    checked.append(delay)
+                    self.assertTrue(loco.is_moving())
+                    self.assertEqual("paused", s.dispatch("info", {})["state"])
+                    self.assertEqual("error", s.dispatch("resume", {})["state"])
+                    s._on_message(self._velocity_message(2))
+                    self.assertEqual(1, len(proxy.moves))
+                    self.assertEqual(-1, nav.dispatch("navigate_to", {"x": 1})["ret"])
+                    self.assertFalse(loco.dispatch("move", {"vx": .1, "vy": 0, "vyaw": 0})["accepted"])
+                    self.assertEqual(0, loco.dispatch("get_state", {})["ret"])
+
+                with patch.object(threading.Thread, "start", autospec=True) as start, \
+                        patch.object(time, "sleep", side_effect=interleave), \
+                        patch.object(self.device, "_acp_notify") as notify:
+                    result = loco.dispatch("stand_down", {})
+                    self.assertTrue(result["accepted"])
+                    self.assertTrue(loco.is_moving())
+                    start.call_args.args[0].run()
+                self.assertEqual([.2 if initial == "AI_FREE_WALK" else .25], checked)
+                self.assertEqual(1, proxy.stops)
+                self.assertEqual("AI_STAND_DOWN", proxy.state)
+                self.assertFalse(loco.is_moving())
+                notify.assert_called_once()
+                self.assertEqual((result["action_id"], "completed"), notify.call_args.args[:2])
+
+    def test_navi_posture_cancellation_cannot_drive_or_release_new_owner(self):
+        for cancel_before_start in (False, True):
+            with self.subTest(cancel_before_start=cancel_before_start):
+                proxy = _Proxy()
+                loco = self.device.LocoPlugin({}, "test", None, proxy)
+                s, _ = self._started_servo(proxy, loco)
+                proxy.state = "AI_FREE_WALK"
+                newer = []
+
+                def cancel_and_replace(*_):
+                    loco.dispatch("stop", {})
+                    newer.append(loco.dispatch("balance_stand", {}))
+
+                with patch.object(threading.Thread, "start", autospec=True) as start, \
+                        patch.object(self.device, "_acp_notify") as notify, \
+                        patch.object(proxy, "StandDown") as down:
+                    result = loco.dispatch("stand_down", {})
+                    worker = start.call_args.args[0]
+                    if cancel_before_start:
+                        cancel_and_replace()
+                    with patch.object(time, "sleep", side_effect=cancel_and_replace):
+                        worker.run()
+                    down.assert_not_called()
+                    self.assertEqual(1, len(newer))
+                    self.assertTrue(loco.is_moving())
+                    self.assertEqual("error", s.dispatch("resume", {})["state"])
+                    self.assertEqual((result["action_id"], "cancelled"), notify.call_args.args[:2])
+                    with patch.object(time, "sleep"):
+                        start.call_args.args[0].run()
+                    self.assertEqual((newer[0]["action_id"], "completed"), notify.call_args.args[:2])
+                    self.assertEqual(2, notify.call_count)
+                    self.assertFalse(loco.is_moving())
+
+    def test_navi_posture_validates_before_preemption_and_refuses_failed_stop(self):
+        proxy = _Proxy()
+        loco = self.device.LocoPlugin({}, "test", None, proxy)
+        s, _ = self._started_servo(proxy, loco)
+        s._on_message(self._velocity_message(1))
+        self.assertFalse(loco.dispatch("stand_up", {})["accepted"])
+        self.assertEqual("running", s.dispatch("info", {})["state"])
+        self.assertEqual(0, proxy.stops)
+        with patch.object(proxy, "StopMove", return_value=3104), \
+                patch.object(proxy, "StandDown") as down, patch.object(threading.Thread, "start") as start:
+            result = loco.dispatch("stand_down", {})
+            self.assertFalse(result["accepted"])
+            self.assertEqual("SERVO_STOP_FAILED", result["error"])
+            self.assertNotIn("action_id", result)
+            down.assert_not_called()
+            start.assert_not_called()
+            self.assertFalse(loco.is_moving())
+
+    def test_navi_posture_dry_pause_cannot_substitute_for_vendor_stop(self):
+        for stop_result in (3104, False, TimeoutError("unavailable")):
+            with self.subTest(stop_result=stop_result):
+                proxy = _Proxy()
+                loco = self.device.LocoPlugin({}, "test", None, proxy)
+                s = self.loco_servo.LocoServoPlugin({}, "test", object(), proxy, loco_plugin=loco)
+                with patch.object(s, "_open"):
+                    s.dispatch("start", {"input_topic": "/test/velocity"})
+                proxy.state = "AI_FREE_WALK"
+                with patch.object(threading.Thread, "start", autospec=True) as start, \
+                        patch.object(self.device, "_acp_notify") as notify, \
+                        patch.object(proxy, "StopMove", side_effect=[stop_result]) as stop, \
+                        patch.object(proxy, "StandDown") as down:
+                    result = loco.dispatch("stand_down", {})
+                    start.call_args.args[0].run()
+                    stop.assert_called_once()
+                    down.assert_not_called()
+                    notify.assert_called_once()
+                    self.assertEqual((result["action_id"], "error"), notify.call_args.args[:2])
+                    self.assertEqual("paused", s.dispatch("info", {})["state"])
+                    self.assertEqual("error", s.dispatch("resume", {})["state"])
+                    self.assertTrue(loco.is_moving())
+                    self.assertEqual("error", loco.dispatch("info", {})["state"])
+
+    def test_navi_posture_cancel_by_stop_move_prevents_delayed_stand_down(self):
+        proxy = _Proxy()
+        loco = self.device.LocoPlugin({}, "test", None, proxy)
+        s, _ = self._started_servo(proxy, loco)
+        proxy.state = "AI_FREE_WALK"
+        with patch.object(threading.Thread, "start", autospec=True) as start, \
+                patch.object(self.device, "_acp_notify") as notify, \
+                patch.object(proxy, "StandDown") as down:
+            result = loco.dispatch("stand_down", {})
+            posture = start.call_args.args[0]
+            stop = loco.dispatch("stop_move", {})
+            posture.run()
+            down.assert_not_called()
+            self.assertEqual((result["action_id"], "cancelled"), notify.call_args.args[:2])
+            self.assertEqual("error", s.dispatch("resume", {})["state"])
+            start.call_args.args[0].run()
+            self.assertEqual((stop["action_id"], "completed"), notify.call_args.args[:2])
+            self.assertEqual(2, notify.call_count)
+            self.assertFalse(loco.is_moving())
+
+    def test_navi_posture_failed_cancel_blocks_motion_until_stop_succeeds(self):
+        proxy = _Proxy()
+        loco = self.device.LocoPlugin({}, "test", None, proxy)
+        s, _ = self._started_servo(proxy, loco)
+        proxy.state = "AI_FREE_WALK"
+        with patch.object(threading.Thread, "start", autospec=True) as start, \
+                patch.object(self.device, "_acp_notify") as notify:
+            result = loco.dispatch("stand_down", {})
+            with patch.object(proxy, "StopMove", return_value=3104):
+                stopped = loco.dispatch("stop", {})
+            start.call_args.args[0].run()
+            self.assertEqual((result["action_id"], "cancelled"), notify.call_args.args[:2])
+            self.assertEqual("error", stopped["state"])
+            self.assertEqual(3104, stopped["ret"])
+            self.assertTrue(loco.is_moving())
+            self.assertEqual("error", s.dispatch("resume", {})["state"])
+            self.assertFalse(loco.dispatch("move", {"vx": .1, "vy": 0, "vyaw": 0})["accepted"])
+            self.assertEqual("idle", loco.dispatch("stop", {})["state"])
+            self.assertFalse(loco.is_moving())
+            self.assertEqual("running", s.dispatch("resume", {})["state"])
+
+    def test_navi_posture_stale_stop_worker_cannot_stabilize_over_new_owner(self):
+        proxy = _Proxy()
+        loco = self.device.LocoPlugin({}, "test", None, proxy)
+        s, _ = self._started_servo(proxy, loco)
+        s.dispatch("pause", {})
+        seen = []
+
+        def replace_during_confirmation():
+            seen.append(s.dispatch("resume", {})["state"])
+            loco.dispatch("stop", {})
+            seen.append(s.dispatch("resume", {})["state"])
+            return "AI_FREE_WALK", {}, None
+
+        with patch.object(threading.Thread, "start", autospec=True) as start, \
+                patch.object(self.device, "_acp_notify") as notify, \
+                patch.object(loco, "_read_state", side_effect=replace_during_confirmation):
+            result = loco.dispatch("stop_move", {})
+            start.call_args.args[0].run()
+            self.assertEqual(["error", "running"], seen)
+            self.assertEqual(0, proxy.balance_stands)
+            self.assertEqual((result["action_id"], "cancelled"), notify.call_args.args[:2])
+            self.assertFalse(loco.is_moving())
+
+    def test_navi_posture_worker_start_failure_does_not_leave_orphan_action(self):
+        for initial in ("AI_STAND_UP", "AI_FREE_WALK"):
+            with self.subTest(initial=initial):
+                proxy = _Proxy()
+                loco = self.device.LocoPlugin({}, "test", None, proxy)
+                s, _ = self._started_servo(proxy, loco)
+                proxy.state = initial
+                with patch.object(threading.Thread, "start", side_effect=RuntimeError("unavailable")):
+                    result = loco.dispatch("stand_down", {})
+                self.assertFalse(result["accepted"])
+                self.assertNotIn("action_id", result)
+                self.assertIn("unavailable", result["reason"])
+                self.assertEqual(initial == "AI_STAND_UP", loco.is_moving())
+                self.assertEqual("paused", s.dispatch("info", {})["state"])
+                self.assertEqual("idle", loco.dispatch("stop", {})["state"])
+                self.assertFalse(loco.is_moving())
+
+    def test_navi_posture_timed_move_stop_error_cannot_release_servo(self):
+        proxy = _Proxy()
+        loco = self.device.LocoPlugin({}, "test", None, proxy)
+        s, _ = self._started_servo(proxy, loco)
+        with patch.object(threading.Thread, "start", autospec=True) as start, \
+                patch.object(self.device, "_acp_notify") as notify:
+            result = loco.dispatch("move", {"vx": .1, "vy": 0, "vyaw": 0, "duration": .01})
+            with patch.object(proxy, "StopMove", return_value=3104):
+                start.call_args.args[0].run()
+            notify.assert_called_once()
+            self.assertEqual((result["action_id"], "error"), notify.call_args.args[:2])
+            self.assertIn("3104", loco.dispatch("info", {})["stop_error"])
+            self.assertEqual("error", s.dispatch("resume", {})["state"])
+            self.assertEqual("idle", loco.dispatch("stop", {})["state"])
+            self.assertEqual("running", s.dispatch("resume", {})["state"])
+
+    def test_navi_posture_thread_failure_stops_displaced_move_once(self):
+        for action in ("stop_move", "stand_down"):
+            for stop_ret in (0, 3104):
+                with self.subTest(action=action, stop_ret=stop_ret):
+                    proxy = _Proxy()
+                    loco = self.device.LocoPlugin({}, "test", None, proxy)
+                    with patch.object(threading.Thread, "start", autospec=True) as start, \
+                            patch.object(self.device, "_acp_notify") as notify, \
+                            patch.object(proxy, "StopMove", return_value=stop_ret) as stop, \
+                            patch.object(proxy, "StandDown") as down:
+                        moving = loco.dispatch("move", {"vx": .1, "vy": 0, "vyaw": 0, "duration": 1})
+                        worker = start.call_args.args[0]
+                        proxy.state = "AI_FREE_WALK"
+                        start.side_effect = RuntimeError("unavailable")
+                        result = loco.dispatch(action, {})
+                        self.assertFalse(result["accepted"])
+                        worker.run()
+                        stop.assert_called_once()
+                        down.assert_not_called()
+                        self.assertEqual(stop_ret, result["stop_ret"])
+                        self.assertEqual(bool(stop_ret), loco.is_moving())
+                        self.assertEqual((moving["action_id"], "cancelled"), notify.call_args.args[:2])
+
+    def test_navi_posture_unknown_result_blocks_stale_standing_feedback(self):
+        proxy = _Proxy()
+        loco = self.device.LocoPlugin({}, "test", None, proxy)
+        s, _ = self._started_servo(proxy, loco)
+        with patch.object(threading.Thread, "start", autospec=True) as start, \
+                patch.object(self.device, "_acp_notify") as notify:
+            result = loco.dispatch("stand_down", {})
+            with patch.object(proxy, "GetState", return_value=(3104, {})):
+                start.call_args.args[0].run()
+            self.assertEqual((result["action_id"], "error"), notify.call_args.args[:2])
+            proxy.state = "AI_STAND_UP"
+            self.assertEqual("error", s.dispatch("resume", {})["state"])
+            s._on_message(self._velocity_message(1))
+            self.assertEqual([], proxy.moves)
+            self.assertEqual("error", loco.dispatch("info", {})["state"])
+            self.assertEqual("idle", loco.dispatch("stop", {})["state"])
+            self.assertFalse(loco.is_moving())
+
+    def test_navi_stop_retry_cannot_interrupt_a_different_owner(self):
+        s, proxy = self._started_servo()
+        with patch.object(proxy, "StopMove", return_value=3104):
+            s.dispatch("pause", {})
+        s.attach_special_motion(types.SimpleNamespace(is_running=lambda: True))
+        before = s.dispatch("info", {})["holds"]
+        self.assertEqual("error", s.dispatch("stop", {})["state"])
+        self.assertEqual(before, s.dispatch("info", {})["holds"])
+        self.assertEqual(0, proxy.stops)
+        s.attach_special_motion(None)
+        self.assertEqual("idle", s.dispatch("stop", {})["state"])
 
     def test_remote_controller_button_map_and_reserved_bit(self):
         mappings = {

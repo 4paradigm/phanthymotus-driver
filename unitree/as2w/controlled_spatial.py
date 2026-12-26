@@ -254,6 +254,11 @@ class ControlledSpatialPlugin:
                     return {"ret": -1,
                             "error": "Chassis is owned by another controller",
                             "reason": f"{owner} 正在占用底盘"}
+                self._preempt_servo(f"controlled_spatial.{action}")
+                if getattr(self, "_servo", None) is not None:
+                    error = self._servo.handoff_error(action)
+                    if error:
+                        return error
                 # Reserve vendor navigation before releasing the shared lock,
                 # so another controller cannot enter during the service RPC.
                 with self._nav_lock:
@@ -264,7 +269,6 @@ class ControlledSpatialPlugin:
                         self._nav_action_id = action_id
                         self._nav_done.clear()
                         self._nav_result = None
-                self._preempt_servo(f"controlled_spatial.{action}")
             if previous:
                 _acp_notify(previous, "cancelled", {
                     "reason": "superseded by new navigation request"})
