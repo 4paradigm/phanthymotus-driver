@@ -15,6 +15,7 @@ import threading
 import time
 
 from common.control import ControlSink, parse_descriptor
+from common.control.sink import Outcome
 
 
 # Initial indoor visual-navigation envelope. These are deliberately far below
@@ -100,6 +101,23 @@ def build_descriptor(expected_hz=DEFAULT_EXPECTED_HZ):
     }
 
 
+class _VelocitySink(ControlSink):
+    def screen(self, command):
+        """Read-only until submit. Reuse the sink's actual bounds before slew.
+
+        Twist has no max_velocity derivative limit. Other cards keep their
+        existing clamp order. Only submit may acquire priority or advance seq.
+        """
+        error = self._check_contract(command)
+        if error is not None:
+            return error
+        values = tuple(command["values"])
+        validity = self._check_freshness(command, self._wall_clock(), hold_on_expiry=any(values))
+        if isinstance(validity, Outcome):
+            return validity
+        return self._check_hard_limits(values, self._clock())
+
+
 class LocoServoPlugin:
     """Subscribe to one velocity stream and safely apply it to SportClient."""
 
@@ -143,6 +161,7 @@ class LocoServoPlugin:
         self._last_command = None
         self._posture_error = ""
         self._accept_from_ms = 0
+        self._window = None
         self._last_output = ZERO  # Slew reference only, never measured velocity.
         self._stop_error = ""
         self._pending = None
@@ -288,10 +307,10 @@ class LocoServoPlugin:
         if self._executor is None:
             return {"state": "error", "message": "没有 ROS 上下文，无法订阅"}
 
-        self._sink = ControlSink(
+        self._sink = _VelocitySink(
             self._descriptor, self._apply, on_watchdog=self._expired,
             on_abort=self._expired, hold_on_command_expiry=True,
-            require_live_lease=True, future_tolerance_ms=0)
+            require_live_lease=True, require_observation=True, future_tolerance_ms=0)
         self._input_topic = topic
         self._last_command = None
         self._running = True
@@ -310,6 +329,7 @@ class LocoServoPlugin:
 
     def _new_window(self):
         """Discard queued commands without resetting source arbitration or seq."""
+        self._window = object()
         self._accept_from_ms = int(time.time() * 1000)
         self._last_output = ZERO
         self._sink.rebase(ZERO)
@@ -388,6 +408,12 @@ class LocoServoPlugin:
             self._hold()
         print(f"[loco_servo] paused by explicit command: {reason}", flush=True)
         return not self._stop_error
+
+    def pause_for_posture(self, action):
+        """Distinguish a successful StopMove from an inert dry-run pause."""
+        with self._lock:
+            paused = self.pause_for_explicit_command(f"loco.{action}")
+            return self.handoff_error(action), paused and not self._dry_run
 
     def handoff_error(self, action):
         """Called under the shared chassis lock before another writer acts."""
@@ -476,6 +502,7 @@ class LocoServoPlugin:
             }
 
     def _open(self, topic):
+        from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
         from rclpy.node import Node
         from std_msgs.msg import String
 
@@ -484,7 +511,10 @@ class LocoServoPlugin:
         try:
             subscription = node.create_subscription(
                 String, topic, lambda msg: self._on_message(msg, session), 1)
-            ticker = node.create_timer(TICK_S, lambda: self._tick(session))
+            # A slow state query must not monopolize the timer's callback group.
+            self._watchdog_group = MutuallyExclusiveCallbackGroup()
+            ticker = node.create_timer(TICK_S, lambda: self._tick(session),
+                                       callback_group=self._watchdog_group)
             if not subscription or not ticker or self._executor.add_node(node) is False:
                 raise RuntimeError("未能注册速度订阅或看门狗")
         except Exception:
@@ -497,8 +527,8 @@ class LocoServoPlugin:
         self._node = node
 
     def _on_message(self, message, session=None):
-        # Serialize submit/apply, watchdog, pause and shutdown. A callback that
-        # started before preemption must finish before the explicit command.
+        # Only the read-only posture RPC is outside the chassis lock. A stop,
+        # expiry, restart or mode change invalidates its outstanding result.
         with self._lock:
             sink = self._sink
             if sink is None or not self._running or self._paused:
@@ -522,29 +552,34 @@ class LocoServoPlugin:
                     self._last_command = {"verdict": "REJECTED", "reason": "底盘不接受 gripper",
                                           "at": time.time()}
                     return
-                if (command.get("source") == "mcp__actucore__navi"
-                        and command.get("obs_stamp_ms") is None):
-                    self._last_command = {"verdict": "REJECTED", "reason": "Navi 缺少观测时间",
-                                          "at": time.time()}
-                    return
                 stamp = command.get("stamp_ms")
                 if type(stamp) in (float, int) and stamp < self._accept_from_ms:
                     self._last_command = {"verdict": "DROPPED", "reason": "指令早于本次启动或恢复",
                                           "at": time.time()}
                     return
-                # ControlSink applies step limits before hard limits. Reject
-                # out-of-envelope requests before slewing can conceal them.
-                values = command.get("values")
-                if isinstance(values, list) and len(values) == 6:
-                    for axis, value, lo, hi in zip(AXIS_NAMES, values, self._descriptor.lower,
-                                                   self._descriptor.upper):
-                        if type(value) not in (int, float) or not lo <= value <= hi:
-                            self._last_command = {"verdict": "REJECTED",
-                                                  "reason": f"{axis} 不在 [{lo}, {hi}]",
-                                                  "at": time.time()}
-                            return
+            error = sink.screen(command)
+            if error is not None:
+                self._last_command = {"verdict": error.verdict.name, "reason": error.reason,
+                                      "at": time.time()}
+                if isinstance(command, dict):
+                    self._last_command["seq"] = command.get("seq")
+                return
+            window = self._window
+            values = command["values"]
+            check = self._require_standing and (
+                values[5] or (not self._rotate_only and any(values[:2])))
+        posture = self._read_posture() if check else ""
+        with self._lock:
+            if not self._running or self._paused or sink is not self._sink or window is not self._window:
+                return
+            if any(self._last_output):
+                sink.tick()
+                if self._paused or window is not self._window:
+                    return
+            if check:
+                self._posture_error = posture
             self._last_command = None
-            self._pending = command
+            self._pending = (command, posture)
             try:
                 outcome = sink.submit(command)
             finally:
@@ -574,19 +609,19 @@ class LocoServoPlugin:
     def _posture_problem(self, force=False):
         if not self._require_standing and not force:
             return ""
+        self._posture_error = self._read_posture()
+        return self._posture_error
+
+    def _read_posture(self):
         try:
             code, state = self._proxy.GetState()
         except Exception as exc:
-            self._posture_error = f"读不到运动状态（{exc}）"
-            return self._posture_error
+            return f"读不到运动状态（{exc}）"
         if type(code) is not int or code != 0 or not isinstance(state, dict):
-            self._posture_error = f"读不到运动状态（code={code}）"
-            return self._posture_error
+            return f"读不到运动状态（code={code}）"
         name = str(state.get("fsm_name", "")).strip().upper()
         standing = name in STANDING_STATES or name in MOVING_STATES
-        self._posture_error = ("" if standing else
-                               f"机器人当前状态 {name or 'UNKNOWN'} 不允许移动")
-        return self._posture_error
+        return "" if standing else f"机器人当前状态 {name or 'UNKNOWN'} 不允许移动"
 
     def _apply(self, values, _gripper=None):
         with self._lock:
@@ -601,14 +636,12 @@ class LocoServoPlugin:
                 if not self._stop_error:
                     self._applied += 1
                 return
-            problem = self._posture_problem()
-            if not problem and self._pending is not None:
+            cmd, problem = self._pending if self._pending is not None else (None, self._posture_problem())
+            if not problem and cmd is not None:
                 # GetState is synchronous; a valid packet can expire mid-RPC.
-                cmd = self._pending
                 now = int(time.time() * 1000)
-                obs = cmd.get("obs_stamp_ms")
                 if (not 0 <= now - cmd["stamp_ms"] < min(cmd["ttl_ms"], WATCHDOG_MS)
-                        or (obs is not None and not 0 <= now - obs < MAX_OBS_AGE_MS)):
+                        or not 0 <= now - cmd["obs_stamp_ms"] < MAX_OBS_AGE_MS):
                     problem = "读取姿态后指令或观测已过期"
             if problem:
                 self._refused += 1
@@ -649,6 +682,7 @@ class LocoServoPlugin:
             # shutdown must not stop a subsequent explicit loco movement.
             if (self._loco is not None and self._loco.is_moving()) or self._other_owner():
                 return
+            self._window = object()
             self._holds += 1
             if not self._dry_run:
                 try:
