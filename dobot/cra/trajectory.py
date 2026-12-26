@@ -20,7 +20,6 @@ from common.teaching import (
     SAMPLE_MS,
     BaseTrajectoryRecorder,
     BaseTrajectoryStore,
-    atomic_json,
 )
 
 if __package__:

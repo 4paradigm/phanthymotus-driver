@@ -9,11 +9,12 @@ import time
 
 import pytest
 
+from common.teaching import atomic_json
 from dobot.cra.device import DobotSensors
 from dobot.cra.feedback import FeedbackClient, FeedbackSubscription
 from dobot.cra import trajectory
 from dobot.cra.teaching import ServoPlayback
-from dobot.cra.trajectory import TrajectoryRecorder, TrajectoryStore, at_rest_after_drag, atomic_json
+from dobot.cra.trajectory import TrajectoryRecorder, TrajectoryStore, at_rest_after_drag
 from test_dobot_joint_move import Feedback, set_mode
 from test_dobot_cra_sensors import FakeConnection, packet, wait_until
 

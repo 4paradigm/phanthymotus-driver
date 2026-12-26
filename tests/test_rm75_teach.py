@@ -21,6 +21,7 @@ for _p in (str(DRIVER), str(ROOT), str(ROOT / "tests")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from common.teaching import atomic_json  # noqa: E402
 from common.vendor_runtime import DriverBundle  # noqa: E402
 import device  # noqa: E402
 from hardware import RM75SDKClient, RealManSDKError  # noqa: E402
@@ -391,6 +392,36 @@ class RM75TrajectoryStoreTests(unittest.TestCase):
 
             self.assertEqual({"name": "取料动作_A", "state": "deleted"}, reopened.delete("取料动作_A"))
             self.assertEqual([], reopened.list_trajectories())
+
+    def test_discard_removes_leftover_atomic_tmp_files_and_rejects_tmp_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TrajectoryStore(tmp)
+            rec = store.create("crash_take", "192.168.1.18:8080")
+            rec.update(state="incomplete", reason="driver restarted during recording")
+            store.save(rec)
+            directory = store._directory("crash_take")
+
+            # Failed atomic write leaves no leftover .tmp file behind.
+            with self.assertRaises(ValueError):
+                atomic_json(directory / "samples.json", {"bad": float("nan")})
+            self.assertEqual([], list(directory.glob("*.tmp")))
+
+            # Symlinked .tmp sibling is rejected before any file is unlinked.
+            outside = Path(tmp) / "outside.txt"
+            outside.write_text("keep", encoding="utf-8")
+            tmp_link = directory / "manifest.json.99999.tmp"
+            tmp_link.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                store.delete("crash_take")
+            self.assertTrue((directory / "manifest.json").is_file())
+            self.assertTrue(outside.is_file())
+            tmp_link.unlink()
+
+            # Regular leftover .tmp siblings from a killed write do not block delete().
+            (directory / "manifest.json.12345.tmp").write_text("{", encoding="utf-8")
+            (directory / "samples.json.67890.tmp").write_text("{", encoding="utf-8")
+            self.assertEqual({"name": "crash_take", "state": "deleted"}, store.delete("crash_take"))
+            self.assertFalse(directory.exists())
 
     def test_check_joints_enforces_seven_dof_and_rm75_limits(self):
         self.assertEqual([0.0] * 7, check_joints([0] * 7))

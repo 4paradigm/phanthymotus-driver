@@ -27,11 +27,18 @@ MAX_BYTES = 32 * 1024 * 1024
 def atomic_json(path: Path, value: dict) -> None:
     """Write JSON atomically via a per-thread temp file + fsync + replace."""
     temporary = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        json.dump(value, handle, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            json.dump(value, handle, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 class BaseTrajectoryStore:
@@ -198,10 +205,13 @@ class BaseTrajectoryStore:
             if not directory.exists():
                 return
             files = ("raw.jsonl", "samples.json", "manifest.json", *self.EXTRA_DISCARD_FILES)
-            if any((directory / filename).is_symlink() for filename in files):
-                raise ValueError("trajectory files may not be symlinks")
+            targets = [directory / filename for filename in files]
             for filename in files:
-                (directory / filename).unlink(missing_ok=True)
+                targets.extend(directory.glob(f"{filename}.*.tmp"))
+            if any(target.is_symlink() for target in targets):
+                raise ValueError("trajectory files may not be symlinks")
+            for target in targets:
+                target.unlink(missing_ok=True)
             directory.rmdir()
 
 
