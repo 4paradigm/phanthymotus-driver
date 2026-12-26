@@ -87,6 +87,7 @@ def card(tmp_path, monkeypatch):
     card = sensor.ControlledSpatialMapPlugin(spatial, "/test/", Mock())
     # Advance the two workers manually to reproduce races deterministically.
     monkeypatch.setattr(card, "_render_loop", lambda event: None)
+    monkeypatch.setattr(card, "_pose_loop", lambda event: None)
     monkeypatch.setattr(card, "_sync_loop", lambda event: None)
     yield card
     card.stop()
@@ -263,3 +264,26 @@ def test_auto_load_once_per_session_and_verified_save(card):
         card._ensure_loaded()
     assert card.spatial._run_command.call_count == 2
     assert "map apply B" in card.spatial._run_command.call_args.args[0]
+
+
+def test_retry_then_pose_timeout_and_loss(card):
+    card.start()
+    card._sync()
+    card.spatial.select_map = Mock(side_effect=[{"ok": False}, {"ok": True}])
+    card._ensure_loaded()
+    card._ensure_loaded()
+    assert card.spatial.select_map.call_count == 1
+    card._retry_at = 0
+    card._ensure_loaded()
+    assert not card._auto_load
+    card.spatial.navigation = Mock()
+    card.spatial.navigation.dispatch.side_effect = [
+        {"PatrolDevice": {"Items": dict(Location=0, Relocation=1, PosX=1, PosY=2, YawDegrees=0)}},
+        TimeoutError(), {"PatrolDevice": {"Items": {"Location": 1}}}]
+    card._poll_pose()
+    card._last_sync -= 7
+    with pytest.raises(TimeoutError):
+        card._poll_pose()
+    assert card._pose() == (1, 2, 0)
+    card._poll_pose()
+    assert card._pose() is None

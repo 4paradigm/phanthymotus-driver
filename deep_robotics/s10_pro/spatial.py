@@ -221,7 +221,7 @@ class S10ControlledSpatialPlugin:
         self._tags = data
         return True
 
-    def _localization(self):
+    def _localization(self, *, strict=False):
         try:
             items = self.navigation.dispatch("pose", {})["PatrolDevice"]["Items"]
             # S10 localization protocol: Location=1 means lost even when XYZ is populated.
@@ -233,7 +233,8 @@ class S10ControlledSpatialPlugin:
             if all(type(v) in (int, float) and math.isfinite(v) for v in pose.values()):
                 return pose, items.get("Confidence")
         except (KeyError, TypeError, ValueError, OverflowError, OSError):
-            pass
+            if strict:
+                raise
         return None, None
 
     @staticmethod

@@ -54,6 +54,8 @@ class ControlledSpatialMapPlugin:
         self._maps = []
         self._active = None
         self._generation = 0
+        self._retry_at = self._attempts = 0
+        self._loading = False
         self._session = None
         self._last_sync = 0.
         self._mapping = False
@@ -95,12 +97,13 @@ class ControlledSpatialMapPlugin:
             self._running = True
             self._auto_load = True
             self._load_error = None
+            self._retry_at = self._attempts = 0
             self._mapping = self.spatial._mapping_before is not None
             self._last_sync = 0.
             self._session = threading.Event()
             if self.nodes.robot is not None:
                 self._slam_timer = self.nodes.robot.create_timer(2., self._discover_mapping)
-            for work in (self._sync_loop, self._render_loop):
+            for work in (self._sync_loop, self._pose_loop, self._render_loop):
                 threading.Thread(target=work, args=(self._session,), daemon=True).start()
 
     def stop(self):
@@ -128,6 +131,7 @@ class ControlledSpatialMapPlugin:
             self._live_mode = mode
             self._auto_load = saved
             self._load_error = None
+            self._retry_at = self._attempts = 0
             self._reset(name, pinned=not self._mapping and name != active)
             self._last_sync = 0.
 
@@ -224,13 +228,17 @@ class ControlledSpatialMapPlugin:
         with self._lock:
             if generation != self._generation:
                 return
+            if not online:
+                self._last_error = "MAP_LIST_UNAVAILABLE"
+                return
             if active != self._active:
+                if active and not self._mapping and not self._pinned:
+                    self._auto_load = True
+                    self._retry_at = self._attempts = 0
                 self._last_pose = None
             self._maps, self._active = maps, active
             self._last_sync = time.monotonic()
-            if not online:
-                self._last_error = "MAP_LIST_UNAVAILABLE"
-            elif self._last_error == "MAP_LIST_UNAVAILABLE":
+            if self._last_error == "MAP_LIST_UNAVAILABLE":
                 self._last_error = None
             if self._mapping and self.spatial._mapping_before is None:
                 # A stopped session may have saved without activation or failed verification.
@@ -238,8 +246,6 @@ class ControlledSpatialMapPlugin:
                 self._reset(active)
             if self._mapping:
                 self._active = None
-                return
-            if not online:
                 return
             if not self._pinned:
                 latest = getattr(self.spatial, "_latest_saved", None)
@@ -273,43 +279,64 @@ class ControlledSpatialMapPlugin:
         # localization on each polling tick, even if the robot is still lost.
         with self._lock:
             name = self._selected
-            if (not self._auto_load or not self._running or self._mapping or not name
-                    or self._active != name or not self._last_sync or self._pinned):
+            if (not self._auto_load or self._loading or not self._running or self._mapping
+                    or not name or self._active != name or self._pinned
+                    or time.monotonic() < self._retry_at or not self._last_sync):
                 return
             generation = self._generation
-            self._auto_load = False
-        result = self.spatial.select_map(name, expected_generation=generation)
+            self._loading = True
+            self._last_pose = None
+        try:
+            result = self.spatial.select_map(name, expected_generation=generation)
+        except Exception as exc:
+            result = {"ok": False, "code": type(exc).__name__}
         with self._lock:
-            if generation == self._generation and not result.get("ok"):
-                code = result.get("code") or "MAP_LOAD_FAILED"
-                self._auto_load = code in ("BUSY", "ACTION_IN_PROGRESS")
-                self._load_error = code
+            self._loading = False
+            if generation != self._generation:
+                return
+            if result.get("ok"):
+                self._auto_load = False
+                self._load_error = None
+                return
+            code = result.get("code") or "MAP_LOAD_FAILED"
+            self._load_error = code
+            if code not in ("BUSY", "ACTION_IN_PROGRESS"):
+                self._attempts += 1
+            self._auto_load = self._attempts < 3
+            self._retry_at = time.monotonic() + (5 if not self._attempts else 15 * self._attempts)
 
     def _sync_loop(self, done):
         while not done.is_set():
             try:
                 if time.monotonic() - self._last_sync >= 5:
                     self._sync()
-                self._ensure_loaded()
-                with self._lock:
-                    if done.is_set():
-                        return
-                    generation = self._generation
-                    name = self._selected
-                    check = (name and self._active == name and not self._mapping
-                             and time.monotonic() - self._last_sync < 6)
-                if check:
-                    raw, _ = self.spatial._localization()
-                    with self._lock:
-                        if generation == self._generation and name == self._active:
-                            pose = self.spatial._public_pose(raw) if raw else None
-                            self._last_pose = (time.monotonic(), tuple(pose[k] for k in ("x", "y", "yaw"))) if pose else None
+                if not done.is_set():
+                    self._ensure_loaded()
             except Exception as exc:
                 with self._lock:
-                    if done.is_set():
-                        return
-                    self._last_error = type(exc).__name__
-                    self._last_pose = None
+                    if not done.is_set():
+                        self._last_error = type(exc).__name__
+            done.wait(.5)
+
+    def _poll_pose(self):
+        with self._lock:
+            generation, name = self._generation, self._selected
+            if (not self._running or self._mapping or self._loading or self._auto_load
+                    or not name or name != self._active or not self._last_sync):
+                return
+        raw, _ = self.spatial._localization(strict=True)
+        pose = self.spatial._public_pose(raw) if raw else None
+        with self._lock:
+            if self._running and generation == self._generation and name == self._active and not self._loading:
+                self._last_pose = (time.monotonic(), tuple(pose[k] for k in ("x", "y", "yaw"))) if pose else None
+
+    def _pose_loop(self, done):
+        while not done.is_set():
+            try:
+                self._poll_pose()
+            except (OSError, TimeoutError, KeyError, TypeError, ValueError, OverflowError, RuntimeError, AttributeError):
+                # Missing response: the display TTL bounds reuse of the last sample.
+                pass
             done.wait(.5)
 
     def _pose(self):
@@ -317,7 +344,7 @@ class ControlledSpatialMapPlugin:
         if self._mapping and self._cloud:
             return self._mapping_pose(self._cloud[1]["frame_id"])
         if (self._last_pose and self._selected and self._selected == self._active
-                and now - self._last_pose[0] < 1.5 and now - self._last_sync < 6):
+                and now - self._last_pose[0] < 2.5 and now - self._last_sync < 15):
             return self._last_pose[1]
         return None
 
@@ -425,7 +452,7 @@ class ControlledSpatialMapPlugin:
                     "point_count": meta.get("point_count", 0), "point_source": meta.get("source"),
                     "pose_available": self._pose() is not None, "frame_id": meta.get("frame_id"),
                     "frame_age_s": age, "waiting_for_cloud": self._running and not self._cloud,
-                    "startup_error": None if self.nodes else "ROS_UNAVAILABLE", "error": self._load_error or self._last_error, "auto_load_pending": self._auto_load}
+                    "startup_error": None if self.nodes else "ROS_UNAVAILABLE", "error": self._load_error or self._last_error, "auto_load_pending": self._auto_load or self._loading}
 
     def dispatch(self, action, args):
         if action == "info":
@@ -442,6 +469,10 @@ class ControlledSpatialMapPlugin:
         if action in (self.PREFIX, "start", "refresh"):
             self.start()
             if action == "refresh":
+                with self._lock:
+                    if self._load_error:
+                        self._auto_load = True
+                        self._retry_at = self._attempts = 0
                 self._sync(force=True)
             return self._info("ready")
         name = args.get("map_name")
