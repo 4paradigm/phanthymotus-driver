@@ -7,9 +7,9 @@ import math
 import threading
 import time
 
-from common.vendor_runtime import tool
+from common.vendor_runtime import action_schema, tool
 from deep_robotics.s10_pro.spatial_map import (
-    MAX_POINTS, display_frame, encode_mapping, grid_frame, live_grid,
+    MAX_POINTS, display_frame, encode_mapping, grid_frame,
     merge_cloud, pcd_frame,
 )
 
@@ -45,9 +45,8 @@ class ControlledSpatialMapPlugin:
         self.nodes = nodes
         prefix = "/" + "/".join(filter(None, [namespace.strip("/"), "controlled_spatial"]))
         self.outputs = [{"topic": prefix + "/map", "format": "sensor/mapping"}]
-        self.mapping_output = {"topic": prefix + "/live", "format": "image/jpeg"}
         self._lock = threading.RLock()
-        self._publisher = self._monitor_pub = None
+        self._publisher = None
         self._running = False
         self._slam_subs = {}
         self._slam_timer = None
@@ -67,11 +66,14 @@ class ControlledSpatialMapPlugin:
     def get_tool(self):
         return tool(self.PREFIX, "sensor",
                     "S10 Pro live 3D map. select_map applies a saved map and restarts localization.",
-                    {"type": "object", "properties": {
-                        "action": {"type": "string", "enum": [
-                            "start", "stop", "info", "refresh", "select_map", "list_maps"]},
-                        "map_name": {"type": "string", "description": "Map to activate and localize on"},
-                    }}, topic_out=self.outputs)
+                    action_schema({
+                        "start": ([], "Start map display."),
+                        "stop": ([], "Stop map display."),
+                        "info": ([], "Show stream status."),
+                        "select_map": (["map_name"], "Apply a map and restart localization."),
+                        "list_maps": ([], "List maps and storage."),
+                    }, {"map_name": {"type": "string", "description": "Map to activate"}}),
+                    topic_out=self.outputs)
 
     def _reset(self, name, *, pinned=False):
         self._generation += 1
@@ -413,24 +415,11 @@ class ControlledSpatialMapPlugin:
                             native_pcd_path=None, robot_active_map=self._active)
         msg = UInt8MultiArray()
         msg.data = array("B", display_frame(payload, metadata, pose))
-        jpeg = live_grid(payload, info["point_count"], pose) if mapping else None
         with self._lock:
             if generation != self._generation or not self._running:
                 return
             self._publisher.publish(msg)
             self._last_frame = time.monotonic()
-            if jpeg:
-                self._publish_monitor(jpeg)
-
-    def _publish_monitor(self, jpeg):
-        from sensor_msgs.msg import CompressedImage
-        if self._monitor_pub is None:
-            self._monitor_pub = self.nodes.bridge.create_publisher(
-                "controlled_spatial", self.mapping_output["topic"], CompressedImage)
-        frame = CompressedImage()
-        frame.format, frame.data = "jpeg", jpeg
-        self._monitor_pub.publish(frame)
-
     def _render_loop(self, done):
         while not done.wait(.25):
             try:
@@ -462,18 +451,12 @@ class ControlledSpatialMapPlugin:
             return self._info("idle")
         if action == "list_maps":
             return self.spatial.dispatch("list_maps", {})
-        if action not in (self.PREFIX, "start", "refresh", "select_map"):
+        if action not in (self.PREFIX, "start", "select_map"):
             return {"error": "INVALID_ACTION"}
         if self.nodes is None:
             return {"error": "ROS_UNAVAILABLE", "state": "degraded"}
-        if action in (self.PREFIX, "start", "refresh"):
+        if action in (self.PREFIX, "start"):
             self.start()
-            if action == "refresh":
-                with self._lock:
-                    if self._load_error:
-                        self._auto_load = True
-                        self._retry_at = self._attempts = 0
-                self._sync(force=True)
             return self._info("ready")
         name = args.get("map_name")
         if not valid_name(name):

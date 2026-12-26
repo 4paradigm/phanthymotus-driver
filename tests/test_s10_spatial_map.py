@@ -107,7 +107,7 @@ def test_matches_g1_card_and_single_sensor_registration(card):
         assert actual[field] == expected[field]
     props = actual["inputSchema"]["properties"]
     assert set(props) == {"action", "map_name"}
-    assert set(props["action"]["enum"]) == {"start", "stop", "info", "refresh", "list_maps", "select_map"}
+    assert set(props["action"]["enum"]) == {"start", "stop", "info", "list_maps", "select_map"}
     manifest = yaml.safe_load((root / "deep_robotics/s10_pro/driver.yaml").read_text(encoding="utf8"))
     from deep_robotics.s10_pro.spatial_map import S10SpatialMap
     viewer = S10SpatialMap(card.spatial, "/test/", None, card).get_tool()
@@ -158,7 +158,8 @@ def test_select_applies_map_and_isolates_tags(card):
 
 def test_live_pose_and_tags_use_map_yaw_and_display_heading(card):
     assert card.dispatch("start", {})["state"] == "ready"
-    card.dispatch("refresh", {})
+    card.start()
+    card._sync(force=True)
     card._on_pointcloud(message(frame="base_link"))
     card._on_pointcloud(message())
     card._consume()
@@ -183,7 +184,8 @@ def test_list_maps_matches_control(card):
 
 def test_lost_localization_does_not_add_registered_points_to_saved_map(card):
     card.spatial.saved_grid.side_effect = lambda n, f: (n, pcd_data())
-    card.dispatch("refresh", {})
+    card.start()
+    card._sync(force=True)
     card._on_pointcloud(message(4.), "/REGIS_ALIGNED_POINTS")
     assert card._pending is None and card._cloud[1]["source"] == "PCD"
     card._last_pose = (time.monotonic(), (1., 2., 0.))

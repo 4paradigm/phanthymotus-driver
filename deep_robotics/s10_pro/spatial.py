@@ -47,7 +47,7 @@ class S10ControlledSpatialPlugin:
         "cancel": "stop_nav",
     }
     ACTIONS = {
-        "start_mapping": (["map_name", "view_mode"],
+        "start_mapping": (["map_name"],
                           "Start mapping while stationary in normal mode and basic gait. Check LiDAR/IMU and plan a loop."),
         "stop_mapping": ([], "Stop mapping and verify the saved map."),
         "tag_place": (["name", "description"], "Tag the current localized pose. Existing names are not replaced."),
@@ -132,7 +132,6 @@ class S10ControlledSpatialPlugin:
         result = tool(self.PREFIX, "actuator",
                       "山猫 S10 本体建图、地图管理、定位、打点和导航。请在定位正常后打点或导航。建图建议限于 50m×50m；开始前需确认机器人静止站立并处于常规模式-敏捷-基础步态、雷达无遮挡、IMU/雷达在线、环境静态且路线规划为闭环。激活/切换地图会重启定位；",
                       action_schema(self.ACTIONS, {
-                           "view_mode": {"type": "string", "enum": ["2D", "3D"], "default": "3D"},
                            "map_name": {"type": "string", "description": "Optional map name; drmap appends a timestamp."},
                           "x": {"type": "number"}, "y": {"type": "number"},
                           "z": {"type": "number", "default": 0},
@@ -167,9 +166,6 @@ class S10ControlledSpatialPlugin:
             result["inputSchema"]["x-hooks"] = {
                 "on_interrupt_motion": {"action": "stop_nav"},
             }
-        monitor = getattr(self, "_map_monitor", None)
-        if monitor is not None:
-            result["topic_out"] = [monitor.mapping_output]
         return result
 
     def start(self):
@@ -375,8 +371,6 @@ class S10ControlledSpatialPlugin:
 
     def dispatch(self, action, args):
         action = self.LEGACY_ACTIONS.get(action, action)
-        if action == "start_mapping" and (args.get("view_mode") or "3D") not in ("2D", "3D"):
-            return {"ok": False, "code": "INVALID_ARGUMENT"}
         if action in ("load_map", "map_apply"):
             return {"ok": False, "code": "INVALID_ACTION"}
         return self._dispatch_checked(action, args)
@@ -460,11 +454,9 @@ class S10ControlledSpatialPlugin:
                     self._latest_saved = None
                 if monitor and action in ("start_mapping", "load_map", "stop_mapping"):
                     name = result.get("map_name") or args.get("map_name")
-                    mode = (args.get("view_mode") or "3D") if action == "start_mapping" else "3D"
                     try:
-                        monitor.live(name, mode, active=result.get("active_map"),
+                        monitor.live(name, active=result.get("active_map"),
                                      saved=action == "stop_mapping" and result.get("activated"))
-                        result.update(view_mode=mode, topic_out=[monitor.mapping_output] if action == "start_mapping" else [monitor.outputs[0]])
                     except Exception as exc:
                         result["monitor_error"] = str(exc)
             return result

@@ -756,11 +756,11 @@ Add `controlled_spatial_map` to Monitor. Like G1 it publishes a single v3
 `sensor/mapping` stream on `/<namespace>/controlled_spatial/map`. It combines
 registered SLAM clouds or a saved map with map-scoped tags and a verified
 robot pose. `pose_available=false` means the header origin is a placeholder.
-The control card retains its live JPEG preview during mapping.
+Monitor live mapping on the controlled spatial map sensor.
 
 | Action | Effect |
 | --- | --- |
-| `start`, `refresh`, `info`, `stop` | Start the stream, resync, inspect status or stop the viewer. |
+| `start`, `info`, `stop` | Start the stream, inspect status or stop the viewer. |
 | `list_maps` | Return the same storage, summary and map details as controlled_spatial. |
 | `select_map` | Apply the named map, restart localization and verify activation. |
 
