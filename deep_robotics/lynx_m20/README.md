@@ -128,14 +128,14 @@ the standalone `lights` card with `"off"`/`"on"` switch values. See
 
 ## 休眠
 
-通过 `config.yaml` 的 `basic_server` 连接机器人控制服务，在 Standard / Pro 的画布中添加 `hibernation` 执行卡。手动操作无需连线，默认选中只读的休眠条件检查。
+通过 `config.yaml` 的 `basic_server` 连接机器人控制服务，在画布中添加 `hibernation` 执行卡。手动操作无需连线，默认选中 `Enter hibernation`。
 
 | 画布操作 | MCP action | 使用方法 |
 | --- | --- | --- |
-| Enter hibernation | `hibernate` | 机器人必须已经停止、趴下并处于常规或辅助模式。在确认下拉框选择 `Confirm (true)`。驱动实时复检全部休眠条件，通过后以 `1101/6` 发送 `Sleep: true`。卡片不会替用户执行趴下或模式切换。失败时返回 JSON 中的 `reason`、`sleep_blockers` 和 `message`。 |
-| Wake robot | `wake` | 在确认下拉框选择 `Confirm (true)`，驱动以 `1101/6` 发送 `Sleep: false`。 |
+| Enter hibernation | `hibernate` | 机器人必须已经停止、趴下并处于常规或辅助模式。驱动实时复检全部休眠条件，通过后以 `1101/6` 发送 `Sleep: true`。卡片不会替用户执行趴下或模式切换。失败时返回 JSON 中的 `reason`、`sleep_blockers` 和 `message`。 |
+| Wake robot | `wake` | 直接以 `1101/6` 发送 `Sleep: false`，失败时返回 JSON 原因。 |
 
-进入休眠和唤醒均要求 `confirm: true`，确认下拉框默认选择 `Do not execute (false)`。驱动使用 `1101/7` 自动回读，重试时间默认 5 秒，回读与目标一致时返回 `confirmed`。休眠预检直接在 `hibernate` 的 JSON 返回值中提供原因。
+选择操作后点击执行。驱动使用 `1101/7` 自动回读，重试窗口为 5 秒。回读与目标一致时返回 `state: success`。失败时通过 JSON 的 `reason` 和 `message` 说明原因。
 
 休眠或唤醒结果不明确时，驱动限制新的底盘运动和导航目标，仍可停止运动、软急停或取消导航。唤醒请求在机器人原本已唤醒且回读失败时不会新增互锁。休眠请求回读不明确时，重新执行 `wake`，回读确认唤醒后恢复运动。后续手动休眠会读取新的模式反馈。原 `device` 卡的 `sleep` 和 `wake` 分别迁移为 `hibernation` 的 `hibernate` 和 `wake`。原设备卡的模式切换、自动休眠和独立休眠查询按产品范围移除，旧画布流程需要改用当前休眠卡和机器人端已有模式控制。当前驱动不会替用户切换 `ControlUsageMode`，Pro 导航任务也需要机器人已经处于导航模式。协议字段见[云深处 M20 模式接口](https://developer.deeprobotics.cn/docs/m20/interfaces/device/mode/)。
 

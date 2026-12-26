@@ -2,12 +2,12 @@
 
 ## Scope
 
-The `hibernation` card exposes `hibernate` and `wake`. The driver
-requires the robot to already be lying down, stationary, and in normal or assist
-mode before `hibernate`. It does not issue a lie-down or mode-switch command.
+The `hibernation` card exposes `hibernate` and `wake`. Both actions execute
+directly. Before `hibernate`, the robot must be lying down, stationary, and in
+normal or assist mode.
 
-Hibernate preflight errors are returned in JSON with `reason`, `sleep_blockers`,
-and `message`.
+Matching readback returns `state: success`. Errors include `reason` and `message`.
+Hibernation readiness failures also list the conditions in `sleep_blockers`.
 
 ## Hardware result
 

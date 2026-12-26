@@ -64,18 +64,9 @@ class HibernateCardTests(unittest.TestCase):
         self.assertEqual(["Enter hibernation", "Wake robot"],
                          [choice["title"] for choice in schema["properties"]["action"]["oneOf"]])
         self.assertEqual("hibernate", schema["properties"]["action"]["default"])
-        self.assertEqual({"action", "confirm"}, set(schema["properties"]))
-        confirm = schema["properties"]["confirm"]
-        self.assertEqual("boolean", confirm["type"])
-        self.assertIs(False, confirm["default"])
-        self.assertEqual([False, True], confirm["enum"])
-        self.assertEqual([False, True], [choice["const"] for choice in confirm["oneOf"]])
-        self.assertEqual(["Do not execute (false)", "Confirm (true)"],
-                         [choice["title"] for choice in confirm["oneOf"]])
-        self.assertEqual(["confirm"], schema["x-action-params"]["hibernate"]["params"])
-        self.assertEqual(["confirm"], schema["x-action-params"]["wake"]["params"])
-        self.assertEqual(["confirm"], schema["x-action-params"]["hibernate"]["required"])
-        self.assertEqual(["confirm"], schema["x-action-params"]["wake"]["required"])
+        self.assertEqual({"action"}, set(schema["properties"]))
+        self.assertEqual([], schema["x-action-params"]["hibernate"]["params"])
+        self.assertEqual([], schema["x-action-params"]["wake"]["params"])
         self.assertIs(True, schema["x-is-dangerous"])
         self.assertEqual("base", schema["x-resource"])
         self.assertEqual({"state": "ready"}, self.call("start"))
@@ -88,13 +79,6 @@ class HibernateCardTests(unittest.TestCase):
             self.bundle.dispatch("hibernation", {})
         self.native.request.assert_not_called()
 
-    def test_explicit_confirmation_is_required(self):
-        for action in ("hibernate", "wake"):
-            for confirm in (None, False, 1, "true"):
-                with self.subTest(action=action, confirm=confirm):
-                    self.assertEqual("confirmation_required", self.call(action, confirm=confirm)["state"])
-        self.native.request.assert_not_called()
-
     def test_preflight_uses_measured_motion_feedback_and_reported_mode(self):
         for key, value, reason in (
             ("state", 17, "fresh_lying_feedback_required"),
@@ -104,21 +88,24 @@ class HibernateCardTests(unittest.TestCase):
             ("vel_yaw", 0.06, "robot_moving"),
         ):
             with self.subTest(key=key, value=value), patch.dict(self.motion, {key: value}):
-                self.assertIn(reason, self.plugin._check()["sleep_blockers"])
-                self.assertEqual(reason, self.call("hibernate", confirm=True)["reason"])
+                result = self.call("hibernate")
+                self.assertEqual("precondition_failed", result["state"])
+                self.assertEqual(reason, result["reason"])
+                self.assertIn(reason, result["sleep_blockers"])
+                self.assertTrue(result["message"])
         self.nodes.motion_active.return_value = True
-        self.assertEqual("chassis_motion_active", self.call("hibernate", confirm=True)["reason"])
+        self.assertEqual("chassis_motion_active", self.call("hibernate")["reason"])
         self.nodes.motion_active.return_value = False
         self.native.read_report.return_value = reply({"BasicStatus": {"ControlUsageMode": 1}})
-        self.assertEqual("navigation_mode_active", self.call("hibernate", confirm=True)["reason"])
+        self.assertEqual("navigation_mode_active", self.call("hibernate")["reason"])
         self.native.read_report.return_value = None
         self.assertFalse(self.plugin._check()["sleep_ready"])
-        self.assertEqual("mode_unconfirmed", self.call("hibernate", confirm=True)["reason"])
+        self.assertEqual("mode_unconfirmed", self.call("hibernate")["reason"])
         self.native.read_report.return_value = reply({"ControlUsageMode": 2})
         self.assertTrue(self.plugin._check()["sleep_ready"])
         self.motion["age_s"] = 4
-        self.assertEqual("fresh_lying_feedback_required", self.call("hibernate", confirm=True)["reason"])
-        self.assertGreaterEqual(self.native.request.call_count, 2)
+        self.assertEqual("fresh_lying_feedback_required", self.call("hibernate")["reason"])
+        self.assertEqual([call(1002, 6), call(1002, 6)], self.native.request.call_args_list)
 
     def test_pro_checks_idle_navigation_and_rechecks_freshness(self):
         self.nodes.is_pro = True
@@ -128,7 +115,7 @@ class HibernateCardTests(unittest.TestCase):
         self.assertEqual(["navigation_not_idle"], check["sleep_blockers"])
         self.native.request.assert_called_once_with(1007, 1, None)
         self.native.request.reset_mock()
-        self.assertEqual("navigation_not_idle", self.call("hibernate", confirm=True)["reason"])
+        self.assertEqual("navigation_not_idle", self.call("hibernate")["reason"])
         self.native.request.assert_called_once_with(1007, 1, None)
         self.native.request.reset_mock()
 
@@ -137,7 +124,7 @@ class HibernateCardTests(unittest.TestCase):
             return reply({"ErrorCode": "0x2302", "Status": 4})
 
         self.native.request.side_effect = idle_after_motion_ages
-        self.assertEqual("fresh_lying_feedback_required", self.call("hibernate", confirm=True)["reason"])
+        self.assertEqual("fresh_lying_feedback_required", self.call("hibernate")["reason"])
         self.native.request.assert_called_once_with(1007, 1, None)
 
     def test_native_payloads_and_internal_readback(self):
@@ -150,9 +137,9 @@ class HibernateCardTests(unittest.TestCase):
                 self.native.request.side_effect = [
                     reply({"ErrorCode": 0}), reply({"Code": "0x0000", **observed}),
                 ]
-                result = self.call(action, confirm=True)
-                self.assertEqual(("confirmed", "acknowledged", True),
-                                 (result["state"], result["write_state"], result["physical_state_confirmed"]))
+                result = self.call(action)
+                self.assertEqual({"state": "success", "action": action, "sleep": target["Sleep"],
+                                  "physical_state_confirmed": True}, result)
                 self.assertEqual([call(1101, 6, target), call(1101, 7, None)], self.native.request.call_args_list)
 
     def test_unconfirmed_hibernation_requires_verified_wake(self):
@@ -162,7 +149,7 @@ class HibernateCardTests(unittest.TestCase):
         nav = device.M20ProNavigationPlugin(self.nodes)
         goal = {"x": 1, "y": 2, "yaw": 0}
         self.native.request.side_effect = [TimeoutError(), reply({"Sleep": False})]
-        result = self.call("hibernate", confirm=True)
+        result = self.call("hibernate")
         self.assertEqual(("unconfirmed", False), (result["state"], result["physical_state_confirmed"]))
 
         for bad_status in (
@@ -175,7 +162,7 @@ class HibernateCardTests(unittest.TestCase):
         ):
             with self.subTest(status=bad_status):
                 self.native.request.side_effect = [reply({"ErrorCode": 0}), bad_status]
-                self.assertFalse(self.call("wake", confirm=True)["physical_state_confirmed"])
+                self.assertFalse(self.call("wake")["physical_state_confirmed"])
                 self.assertEqual("sleep_not_cleared", motion.dispatch("axis", {})["reason"])
                 self.assertEqual("sleep_not_cleared", nav.dispatch("goal", goal)["reason"])
 
@@ -189,7 +176,7 @@ class HibernateCardTests(unittest.TestCase):
         self.native.request.assert_called_with(1004, 1)
 
         self.native.request.side_effect = [reply({"ErrorCode": 0}), reply({"Sleep": False}), {}]
-        self.assertEqual("confirmed", self.call("wake", confirm=True)["state"])
+        self.assertEqual("success", self.call("wake")["state"])
         nav.dispatch("goal", goal)
         self.assertEqual((1003, 1), self.native.request.call_args.args[:2])
 
@@ -199,14 +186,14 @@ class HibernateCardTests(unittest.TestCase):
         native.request = Mock(side_effect=[reply({"ErrorCode": 0}), reply({"Sleep": False}), None])
         self.nodes.native = native
         self.assertEqual("navigation", self.plugin._check()["actual_mode"])
-        self.assertEqual("confirmed", self.call("wake", confirm=True)["state"])
-        self.assertEqual("mode_unconfirmed", self.call("hibernate", confirm=True)["reason"])
+        self.assertEqual("success", self.call("wake")["state"])
+        self.assertEqual("mode_unconfirmed", self.call("hibernate")["reason"])
         native._remember({"PatrolDevice": {"Type": 1002, "Command": 6, "Items": {"ControlUsageMode": 0}}})
         self.assertTrue(self.plugin._check()["sleep_ready"])
 
     def test_rejected_commands_do_not_start_readback_or_latch_motion(self):
         self.native.request.return_value = reply({"ErrorCode": 9})
-        self.assertEqual("rejected", self.call("hibernate", confirm=True)["state"])
+        self.assertEqual("rejected", self.call("hibernate")["state"])
         self.native.request.assert_called_once_with(1101, 6, {"Sleep": True})
         self.assertEqual("moved", self.nodes.run_motion(lambda: "moved"))
 
@@ -222,16 +209,16 @@ class HibernateCardTests(unittest.TestCase):
 
         self.native.request.side_effect = request
         with ThreadPoolExecutor(max_workers=1) as pool:
-            task = pool.submit(self.call, "hibernate", confirm=True)
+            task = pool.submit(self.call, "hibernate")
             try:
                 self.assertTrue(entered.wait(2))
-                self.assertEqual("chassis_busy", self.call("wake", confirm=True)["reason"])
+                self.assertEqual("chassis_busy", self.call("wake")["reason"])
                 self.assertEqual("chassis_busy", self.nodes.run_motion(Mock())["reason"])
                 self.assertFalse(self.plugin._check()["sleep_ready"])
                 self.assertEqual("idle", self.call("stop")["state"])
             finally:
                 release.set()
-            self.assertEqual("confirmed", task.result()["state"])
+            self.assertEqual("success", task.result()["state"])
 
     def test_readback_retries_without_resending_write(self):
         self.native.request.side_effect = [
@@ -244,7 +231,7 @@ class HibernateCardTests(unittest.TestCase):
 
         with (patch.object(time, "monotonic", side_effect=lambda: clock[0]),
               patch.object(time, "sleep", side_effect=advance)):
-            self.assertEqual("confirmed", self.call("wake", confirm=True)["state"])
+            self.assertEqual("success", self.call("wake")["state"])
         self.assertEqual([call(1101, 6, {"Sleep": False}), call(1101, 7, None), call(1101, 7, None)],
                          self.native.request.call_args_list)
 
@@ -254,16 +241,18 @@ class HibernateCardTests(unittest.TestCase):
         with (patch.object(time, "monotonic", side_effect=lambda: clock[0]),
               patch.object(time, "sleep", side_effect=advance)):
             started = clock[0]
-            result = self.call("wake", confirm=True)
+            result = self.call("wake")
         self.assertEqual(5.0, clock[0] - started)
         self.assertTrue(result["confirmation_timed_out"])
+        self.assertEqual(("unconfirmed", "sleep_state_mismatch"), (result["state"], result["reason"]))
         self.assertFalse(result["physical_state_confirmed"])
         self.assertEqual("moved", self.nodes.run_motion(lambda: "moved"))
 
     def test_wake_on_awake_robot_does_not_latch_interlock(self):
         self.plugin.CONFIRM_WAIT_S = 0
         self.native.request.side_effect = [reply({"ErrorCode": 0}), TimeoutError()]
-        result = self.call("wake", confirm=True)
+        result = self.call("wake")
+        self.assertEqual(("unconfirmed", "reply_timeout"), (result["state"], result["reason"]))
         self.assertFalse(result["physical_state_confirmed"])
         self.assertFalse(self.nodes.sleep_interlock)
         self.assertEqual("moved", self.nodes.run_motion(lambda: "moved"))

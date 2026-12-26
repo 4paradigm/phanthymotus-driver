@@ -872,8 +872,8 @@ STATIONARY_SPEED_LIMIT = 0.05  # Conservative engineering threshold in m/s, not 
 STATIONARY_YAW_LIMIT = 0.05  # Conservative engineering threshold in rad/s, not a hardware measurement.
 MODE_NAMES = {0: "normal", 1: "navigation", 2: "assist"}
 HIBERNATION_ACTIONS = {
-    "hibernate": (["confirm"], "Enter hibernation"),
-    "wake": (["confirm"], "Wake robot"),
+    "hibernate": ([], "Enter hibernation"),
+    "wake": ([], "Wake robot"),
 }
 
 
@@ -906,20 +906,11 @@ class M20HibernatePlugin:
         self._woke_at = 0.0
 
     def get_tool(self):
-        schema = action_schema(HIBERNATION_ACTIONS, {
-            "confirm": {
-                "type": "boolean", "default": False, "enum": [False, True],
-                "oneOf": [{"const": False, "title": "Do not execute (false)"},
-                          {"const": True, "title": "Confirm (true)"}],
-                "description": "Confirm that the area is safe before executing.",
-            },
-        })
+        schema = action_schema(HIBERNATION_ACTIONS, {})
         schema["properties"]["action"].update(
             default="hibernate",
             oneOf=[{"const": action, "title": title} for action, (_, title) in HIBERNATION_ACTIONS.items()],
         )
-        schema["x-action-params"]["hibernate"]["required"] = ["confirm"]
-        schema["x-action-params"]["wake"]["required"] = ["confirm"]
         schema["x-is-dangerous"] = True
         schema["x-resource"] = "base"
         return tool("hibernation", "actuator", "Lynx M20 hibernation and wake control", schema)
@@ -986,8 +977,6 @@ class M20HibernatePlugin:
                 return {**check, "sleep_ready": False, "sleep_blockers": ["navigation_not_idle"],
                         "message": "Ensure the navigation task has ended."}
             check = self._check()
-        if check["sleep_ready"]:
-            check["message"] = "Ready to hibernate. Select Enter hibernation and confirm."
         return check
 
     def dispatch(self, action, args):
@@ -999,12 +988,10 @@ class M20HibernatePlugin:
             return {"state": "ready", **self._check()}
         if action not in ("hibernate", "wake"):
             raise ValueError(f"Unsupported hibernation action: {action}")
-        if args.get("confirm") is not True:
-            return {"state": "confirmation_required", "message": "Select Confirm (true) in the confirmation menu.",
-                    "physical_state_confirmed": False}
         if not self.nodes.chassis_command_lock.acquire(blocking=False):
             return {"state": "precondition_failed", "reason": "chassis_busy",
-                    "sleep_ready": False, "message": "The chassis is busy. Try again shortly."}
+                    "sleep_ready": False, "physical_state_confirmed": False,
+                    "message": "The chassis is busy. Try again shortly."}
         try:
             return self._execute(action)
         finally:
@@ -1025,49 +1012,55 @@ class M20HibernatePlugin:
             self.nodes.sleep_interlock = was_blocked
             message = ("Enable basic_server first." if reply["state"] == "disabled"
                        else f"The robot rejected the command (error {reply['vendor_error_code']}).")
-            return {**reply, "message": message, "action": action, "physical_state_confirmed": False}
+            return {**reply, "reason": reply["state"], "message": message,
+                    "action": action, "physical_state_confirmed": False}
 
         # A timed-out write may still take effect. Only a verified wake clears the interlock.
         deadline = time.monotonic() + self.CONFIRM_WAIT_S
         while True:
-            observed = self._readback()
-            matched = observed is sleep
+            observed, read_error = self._readback()
             remaining = deadline - time.monotonic()
-            if matched or remaining <= 0:
+            if observed is sleep or remaining <= 0:
                 break
             time.sleep(min(self.POLL_INTERVAL_S, remaining))
+            if time.monotonic() >= deadline:
+                break
 
-        if matched and not sleep:
-            self._woke_at = time.monotonic()
-            self.nodes.sleep_interlock = False
+        if observed is sleep:
+            if not sleep:
+                self._woke_at = time.monotonic()
+                self.nodes.sleep_interlock = False
+            return {"state": "success", "action": action, "sleep": observed,
+                    "physical_state_confirmed": True}
 
-        message = "The robot is hibernating." if sleep else "The robot is awake."
-        if not matched:
-            message = "The operation could not be confirmed. Check the robot's state."
-        result = {
-            "state": "confirmed" if matched else reply["state"],
-            "message": message,
+        reason = reply.get("reason") or read_error or "sleep_state_mismatch"
+        return {
+            "state": "unconfirmed",
+            "reason": reason,
+            "message": "The robot did not report the requested sleep state. Check its status.",
             "write_state": reply["state"],
             "action": action,
             "sleep": observed,
-            "physical_state_confirmed": matched,
-            "confirmation_timed_out": not matched,
+            "physical_state_confirmed": False,
+            "confirmation_timed_out": True,
         }
-        for key, value in reply.items():
-            result.setdefault(key, value)
-        return result
 
-    def _readback(self) -> bool | None:
+    def _readback(self) -> tuple[bool | None, str | None]:
         # 1101/7 replies use Items.Code for the query result, while write replies
         # may expose ErrorCode at the envelope or Items level.
-        items = _status_items(_send_native_command(self.nodes.native, 1101, 7))
+        reply = _send_native_command(self.nodes.native, 1101, 7)
+        items = _status_items(reply)
+        if reply["state"] == "rejected":
+            return None, "readback_rejected"
+        if not items:
+            return None, reply.get("reason") or "invalid_readback"
         code = items.get("Code", 0)
         if type(code) not in (int, str) or code not in (0, "0", "0x0000"):
-            return None
+            return None, "invalid_readback"
         sleep = items.get("Sleep")
         if type(sleep) is bool or (type(sleep) is int and sleep in (0, 1)):
-            return bool(sleep)
-        return None
+            return bool(sleep), None
+        return None, "invalid_readback"
 
     def _navigation_idle(self) -> bool:
         result = _send_native_command(self.nodes.native, 1007, 1)
