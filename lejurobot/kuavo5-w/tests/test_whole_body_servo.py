@@ -543,11 +543,39 @@ def test_preempt_during_blocking_start_motion_leaves_no_stale_lease():
 
 
 def test_head_bounds_match_mechanical_stops():
-    from whole_body_servo import HEAD_BOUNDS_RAD
+    from pathlib import Path
+    import xml.etree.ElementTree as ET
+    from whole_body_servo import HEAD_BOUNDS_RAD, _parse_urdf_head_bounds, build_descriptor
 
     # Hardware/firmware limits match HeadPlugin & head_servo.HARD_* (+/-30 deg yaw, +/-25 deg pitch)
     assert abs(math.degrees(HEAD_BOUNDS_RAD[0][1]) - 30.0) < 1e-6
     assert abs(math.degrees(HEAD_BOUNDS_RAD[1][1]) - 25.0) < 1e-6
+
+    # URDF narrower than +/-30/+/-25 narrows the intersection
+    narrow_urdf = (
+        '<robot name="narrow">'
+        '<joint name="zhead_1_joint" type="revolute"><limit lower="-0.2" upper="0.2"/></joint>'
+        '<joint name="zhead_2_joint" type="revolute"><limit lower="-0.15" upper="0.15"/></joint>'
+        '</robot>'
+    )
+    narrow = _parse_urdf_head_bounds(narrow_urdf)
+    assert narrow == [(-0.2, 0.2), (-0.15, 0.15)]
+
+    # Empty intersection (lo >= hi) returns None -> start fails closed
+    disjoint_urdf = (
+        '<robot name="disjoint">'
+        '<joint name="zhead_1_joint" type="revolute"><limit lower="1.0" upper="2.0"/></joint>'
+        '<joint name="zhead_2_joint" type="revolute"><limit lower="-0.1" upper="0.1"/></joint>'
+        '</robot>'
+    )
+    assert _parse_urdf_head_bounds(disjoint_urdf) is None
+
+    # All 5 declared disabled_collision_pairs exist verbatim in resource/kuavo5w_model.urdf
+    urdf_path = Path(__file__).resolve().parents[1] / "resource" / "kuavo5w_model.urdf"
+    if urdf_path.exists():
+        urdf_links = {el.attrib.get("name") for el in ET.parse(urdf_path).getroot().findall("link")}
+        for a, b in build_descriptor(dry_run=True)["disabled_collision_pairs"]:
+            assert a in urdf_links and b in urdf_links, (a, b)
 
 
 def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen():
@@ -636,10 +664,18 @@ def test_partial_lease_failure_holds_and_pauses_bundle():
     servo = WholeBodyServo(bundle, node=_FakeNode())
     try:
         assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
-        info = _feed_and_wait(servo, _make_cmd([0.002] * DOF, seq=1), want_applied=1, timeout_s=1.0)
-        assert info["paused"] is True
-        # Secondary 'head' failed BEFORE primary 'arms' published: zero frames published,
-        # no whole_body_servo lease leaked, and bundle stays unpaused (failure kept local).
+        servo._on_ros_msg(_FakeMsg(_make_cmd([0.002] * DOF, seq=1)))
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            lo = servo.dispatch("info").get("last_outcome") or {}
+            if lo.get("verdict") == "dropped":
+                break
+            time.sleep(0.01)
+        info = servo.dispatch("info")
+        assert info["paused"] is False
+        assert info["last_outcome"]["verdict"] == "dropped"
+        # Secondary 'head' busy BEFORE primary 'arms' published: zero frames published,
+        # no whole_body_servo lease leaked, and bundle stays unpaused (transient contention).
         assert bundle.ros1.published == []
         assert all(owner != "whole_body_servo" for _, owner in bundle.tracker._active.values())
         assert "arms" not in bundle.tracker._active

@@ -253,10 +253,10 @@ def build_descriptor(
         # support_radius_m is intentionally omitted unless derived from runtime footprint
         # so downstream CoM guard stays explicitly off rather than asserting a guessed radius.
         "floor_z_m": 0.0,
-        # Measured directly on Kuavo 5-W #026 runtime URDF (v63): these 5 adjacent 2-hop
-        # structural housing link pairs have constant <20 mm mechanical housing spacing across
-        # the full joint range (base_link/leg_link knee pivot housing, and forearm/wrist housings
-        # zarm_{l,r}{4,5}_link vs zarm_{l,r}{6,7}_link).
+        # Measured directly on Kuavo 5-W #026 runtime URDF (v63, resource/kuavo5w_model.urdf):
+        # these 5 adjacent 2-hop structural housing link pairs have invariant <20 mm mechanical
+        # housing overlap/spacing across the full joint range (base_link/leg_link knee pivot
+        # housing ~0 mm, forearm/wrist housings zarm_{l,r}{4,5}_link vs zarm_{l,r}{6,7}_link <15 mm).
         "disabled_collision_pairs": [
             ["base_link", "leg_link"],
             ["zarm_l5_link", "zarm_l7_link"],
@@ -517,7 +517,7 @@ class WholeBodyServo:
                 ):
                     raise InterruptedError("whole_body_servo superseded by stop")
             if self._measured_q20() is None:
-                raise RuntimeError("measured 20-DoF joint baseline unavailable")
+                raise _TransientLeaseError("measured 20-DoF joint baseline unavailable")
 
         try:
             first_sec = True
@@ -544,8 +544,22 @@ class WholeBodyServo:
                 request_epoch=self._epoch,
                 notify=False,
             )
-        except Exception:
+        except _TransientLeaseError:
             _finish_leases(secondary_leases, "cancelled")
+            raise
+        except Exception as exc:
+            _finish_leases(secondary_leases, "cancelled")
+            if not published_initial and isinstance(exc, RuntimeError):
+                ros1 = getattr(self.bundle, "ros1", None)
+                msg_low = str(exc).lower()
+                if (
+                    self._tracker_busy_channels()
+                    or (ros1 is not None and not getattr(ros1, "motion_ready", True))
+                    or "is busy" in msg_low
+                    or "warming up" in msg_low
+                    or "transition is busy" in msg_low
+                ):
+                    raise _TransientLeaseError(str(exc)) from exc
             raise
 
         primary_aid, _, generation, *_ = lease
@@ -913,7 +927,9 @@ class WholeBodyServo:
 
     def _pause(self) -> dict:
         with self._lock:
-            was_live = self._running and not self._paused and bool(self._leases)
+            if not self._running:
+                return {"state": "idle"}
+            was_live = not self._paused and bool(self._leases)
             primary_aid = self._leases.get(_PRIMARY_CHANNEL)
             self._paused = True
             self._pending_cmd = None
@@ -1227,7 +1243,8 @@ class WholeBodyServo:
             ros1 = getattr(self.bundle, "ros1", None)
             if ros1 is None:
                 raise RuntimeError("ROS 1 bridge unavailable")
-            # One-tick, lock-serialized dispatch across the 3 ROS 1 topics
+            # Lock-serialized sequential dispatch across the 3 ROS 1 topics; if the bridge drops
+            # mid-tick, the exception escalates to bundle.pause() + motion_send_uncertain.
             ros1.publish(
                 "/lb_leg_traj",
                 "sensor_msgs/JointState",
