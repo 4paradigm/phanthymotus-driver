@@ -1,11 +1,17 @@
-"""Jetson entry for the integrated Q1 joints and expression cards."""
+"""Jetson entry for the Q1 joints, expression and screen_media cards."""
 from common.vendor_runtime import run_driver
 from joints import JointsCard
 from expression import ExpressionCard
+from screen_media import ScreenMediaCard
 
 def plugins(config, namespace, ros):
     domain = config["ros"]["robot_domain_id"]
-    return [JointsCard(namespace, ros, domain), ExpressionCard(domain)]
+    media = ScreenMediaCard.from_config(domain, config.get("screen_media", {}))
+    return [
+        JointsCard(namespace, ros, domain),
+        ExpressionCard(media.screen),
+        media,
+    ]
 
 if __name__ == "__main__":
     run_driver(__file__, "primebot-q1-driver", "q1-jetson-joints-expression", plugins)

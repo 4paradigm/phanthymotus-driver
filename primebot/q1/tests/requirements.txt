@@ -1,3 +1,4 @@
-# Local schema validation only; not part of the robot runtime image.
+# Local test dependencies; the robot image installs Pillow from apt.
 jsonschema>=4,<5
 PyYAML>=6,<7
+Pillow>=9,<13

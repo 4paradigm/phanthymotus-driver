@@ -1,10 +1,8 @@
 """No hardware playback in these tests."""
 import sys
-import threading
 import unittest
 from pathlib import Path
-from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 Q1_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -12,6 +10,7 @@ for path in (Q1_DIR, REPO_ROOT):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
+from screen_player import ScreenPlayer
 from expression import (EMOTIONS, ExpressionCard, interpret_response,
                         playback_spec)
 
@@ -37,17 +36,10 @@ class ExpressionContracts(unittest.TestCase):
                 playback_spec("play", {"emotion": value})
 
     def card(self):
-        card = ExpressionCard.__new__(ExpressionCard)
-        card.lock = threading.Lock()
-        card.io_lock = threading.Lock()
-        card.closed = threading.Event()
-        card._request = Mock(return_value={"state": "accepted"})
-        card.worker = NS(pid=None, is_alive=lambda: False)
-        card.stopping = NS(set=lambda: None)
-        card.channel = NS(close=lambda: None, closed=False)
-        card.child = NS(close=lambda: None)
-        card.counter = 0
-        return card
+        screen = ScreenPlayer(93)
+        self.addCleanup(screen.stop)
+        screen._request = Mock(return_value={"state": "accepted"})
+        return ExpressionCard(screen)
 
     def test_prefix_matches_tool_name(self):
         self.assertEqual(ExpressionCard.PREFIX, "expression")
@@ -58,7 +50,7 @@ class ExpressionContracts(unittest.TestCase):
         self.assertEqual(card.dispatch("stop", {})["state"], "idle")
         for action in ("start", "stop"):
             self.assertFalse(card.dispatch(action, {})["request_sent"])
-        card._request.assert_not_called()
+        card.screen._request.assert_not_called()
 
     def test_no_false_async_completion(self):
         card = self.card()
@@ -68,34 +60,41 @@ class ExpressionContracts(unittest.TestCase):
         result = card.dispatch("play", {"emotion": "happy"})
         self.assertEqual(result["state"], "accepted")
         self.assertIsNone(result.get("playback_completed"))
-        card._request.assert_called_once_with("play", {"emotion": "happy"})
+        card.screen._request.assert_called_once_with("play", {"emotion": "happy"})
 
     def test_play_and_info_use_separate_operations(self):
         card = self.card()
-        card.dispatch("info", {})
-        card._request.assert_called_once_with("info", {})
-        card._request.reset_mock()
+        info = card.dispatch("info", {})
+        self.assertEqual(info["emotions"], EMOTIONS)
+        self.assertTrue({"speech_effect", "last_request"}.isdisjoint(info))
+        for action in ("play_video", "play_effect", "effect", "show_image"):
+            self.assertIsNone(card.dispatch(action, {}))
+        with self.assertRaises(ValueError):
+            card.dispatch("play", {"emotion": "invalid"})
+        card.screen._request.assert_called_once_with("info", {})
+        card.screen._request.reset_mock()
         card.dispatch("reset", {})
-        card._request.assert_called_once_with("reset", {})
+        card.screen._request.assert_called_once_with("reset", {})
 
     def test_busy_and_closed_do_not_send(self):
         card = self.card()
-        card.lock.acquire()
+        card.screen.lock.acquire()
         self.assertEqual(card.dispatch("reset", {})["state"], "busy")
-        card.lock.release()
+        card.screen.lock.release()
         card.stop()
         self.assertEqual(card.dispatch("reset", {})["state"], "error")
-        card._request.assert_not_called()
+        card.screen._request.assert_not_called()
 
     def test_dead_worker_reports_error_without_sending(self):
         card = self.card()
-        card.worker = NS(pid=None, is_alive=lambda: True)
-        card.channel = NS(close=lambda: None, closed=False)
-        card.channel.send = Mock(side_effect=BrokenPipeError("closed"))
-        card._request = ExpressionCard._request.__get__(card)
-        result = card.dispatch("info", {})
+        screen = card.screen
+        del screen._request
+        with patch.object(screen.worker, "is_alive", return_value=True), \
+                patch.object(screen.channel, "send", side_effect=BrokenPipeError("closed")):
+            result = card.dispatch("info", {})
         self.assertEqual(result["state"], "error")
         self.assertFalse(result["request_sent"])
+        self.assertEqual(result["emotions"], EMOTIONS)
 
     def test_both_response_codes_required_and_no_false_completion(self):
         spec = playback_spec("play", {"emotion": "happy"})

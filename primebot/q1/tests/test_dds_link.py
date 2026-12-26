@@ -7,11 +7,13 @@ import json
 import math
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
 from multiprocessing import Pipe
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -287,6 +289,113 @@ class DdsLinkTest(unittest.TestCase):
             spinner.join(timeout=3)
             node.destroy_node()
             rclpy.shutdown()
+
+    def test_screen_media_uses_shared_playemotion_and_generated_mp4(self):
+        from ament_index_python.packages import get_package_share_directory
+        from aimdk_msgs.msg import TtsStatus
+        from aimdk_msgs.srv import PlayEmotion
+        from rclpy.executors import SingleThreadedExecutor
+        from rclpy.qos import qos_profile_sensor_data
+        from tts import DOMAIN, BEGIN, PLAYING, END
+        from expression import ExpressionCard, SERVICE
+        from screen_media import ScreenMediaCard
+        from sdk_network import vendor_node, write_wired_profile
+
+        calls = []
+
+        def play(req, response):
+            calls.append((req.type, list(req.emotion_ids), list(req.file_paths), req.priority, req.loop_count))
+            response.header.header.code = 0
+            response.header.status.value = 1
+            return response
+
+        def publish(trace, value):
+            msg = TtsStatus(domain=DOMAIN, trace_id="q1-tts-" + trace * 32)
+            msg.tts_status.value = value
+            publisher.publish(msg)
+
+        def wait(predicate, detail, timeout=12):
+            deadline = time.monotonic() + timeout
+            while not predicate():
+                self.assertLess(time.monotonic(), deadline, detail)
+                time.sleep(.05)
+
+        # Both the fake service and the driver's subprocess must stay on loopback.
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ):
+            profile = Path(directory) / "loopback.xml"
+            base = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
+            write_wired_profile(base, "127.0.0.1", profile)
+            os.environ.pop("Q1_ROBOT_IP", None)
+            os.environ.update(Q1_SCREEN_MODE="", Q1_SCREEN_EFFECTS="builtin", Q1_FASTDDS_PROFILE=str(profile),
+                              ROS_LOCALHOST_ONLY="1", ROS_AUTOMATIC_DISCOVERY_RANGE="LOCALHOST")
+            with vendor_node("q1_fake_screen", 93) as node:
+                node.create_service(PlayEmotion, SERVICE, play)
+                publisher = node.create_publisher(TtsStatus, "/interaction/tts_status", qos_profile_sensor_data)
+                executor = SingleThreadedExecutor()
+                executor.add_node(node)
+                media = ScreenMediaCard.from_config(93, {})
+                screen = ExpressionCard(media.screen)
+                spinner = threading.Thread(target=executor.spin)
+                spinner.start()
+                try:
+                    screen.start()
+                    media.start()
+                    wait(lambda: screen.dispatch("info", {}).get("service_ready"), "PlayEmotion discovery")
+                    wait(publisher.get_subscription_count, "native speech discovery")
+                    # An utterance begun before activation cannot claim the screen.
+                    screen.dispatch("start", {})
+                    publish("a", BEGIN)
+                    time.sleep(.4)
+                    self.assertFalse(media.dispatch("info", {})["speech_effect"]["active"])
+                    self.assertEqual(media.dispatch("start", {})["state"], "ready")
+                    publish("a", PLAYING)
+                    happy = screen.dispatch("play", {"emotion": "happy"})
+                    video = media.dispatch("play_video", {"path": "/fixture.mp4", "loop_count": 3})
+                    self.assertEqual(video["request_id"], happy["request_id"] + 1)
+                    with patch("screen_media.encode_mp4", return_value=b"clip") as encode, \
+                            patch.object(media.transfer, "publish", return_value="/draw.mp4") as upload:
+                        self.assertTrue(media.dispatch("draw", {"drawing": "[]"})["accepted"])
+                    upload.assert_called_once_with(b"clip", encode.call_args.kwargs["deadline"])
+                    self.assertTrue(media.dispatch("reset", {})["accepted"])
+                    self.assertEqual(calls[:2], [("emotion", [3003], [], 0, 1), ("file", [], ["/fixture.mp4"], 0, 3)])
+                    self.assertEqual(calls[2], ("file", [], ["/draw.mp4"], 0, 1))
+                    calm = ("emotion", [3001], [], 0, 1)
+                    self.assertEqual(calls[3:], [calm])
+
+                    # Wait for native speech ownership before issuing a bare Core idle.
+                    publish("b", BEGIN)
+                    wait(lambda: len(calls) >= 5 and not media.screen.lock.locked(), "speaking")
+                    self.assertTrue(media.dispatch("info", {})["speech_effect"]["native_speech"])
+                    self.assertEqual(calls[4:], [("emotion", [3027], [], 0, 0)])
+                    publish("b", PLAYING)
+                    self.assertEqual(media.dispatch("effect", {"hook_id": "on_idle"})["state"], "skipped")
+                    publish("b", END)
+                    wait(lambda: len(calls) >= 6 and not media.screen.lock.locked(), "release", timeout=4)
+                    self.assertEqual(calls[5:], [calm])
+                    self.assertEqual(media.dispatch("info", {})["last_request"]["action"], "on_idle")
+
+                    hooks = media.get_tool()["inputSchema"]["x-hooks"]
+                    for hook, emotion, loops in (("on_kws_wakeup", 3020, 1), ("on_hearing", 3026, 1),
+                                                ("on_thinking", 3025, 0), ("on_error", 3005, 0)):
+                        binding = hooks[hook]
+                        self.assertTrue(media.dispatch(binding["action"], binding["params"])["accepted"])
+                        self.assertEqual(calls[-1], ("emotion", [emotion], [], 0, loops))
+                    wait(lambda: len(calls) >= 11 and not media.screen.lock.locked(), "error handback")
+                    self.assertEqual(media.dispatch("stop", {})["state"], "idle")
+                    publish("c", BEGIN)
+                    time.sleep(.4)
+                    publish("c", END)
+                    self.assertEqual(calls[10:], [calm], "unexpected playback after canvas stop")
+                    media.dispatch("start", {})
+                    self.assertTrue(media.dispatch("effect", {"hook_id": "on_thinking"})["accepted"])
+                    screen.stop()
+                    media.stop()
+                    self.assertEqual(calls[11:], [("emotion", [3025], [], 0, 0), calm])
+                finally:
+                    media.stop()
+                    screen.stop()
+                    executor.shutdown()
+                    spinner.join(timeout=2)
 
 
 if __name__ == "__main__":

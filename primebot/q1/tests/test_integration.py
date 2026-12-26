@@ -3,7 +3,6 @@ import ast
 from functools import partial
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 Q1 = Path(__file__).resolve().parents[1]
@@ -16,7 +15,7 @@ class IntegratedEntryContract(unittest.TestCase):
                         if isinstance(n, ast.FunctionDef) and n.name == function_name)
         names = ("BatteryCard", "JointsCard", "ExpressionCard", "LedCard", "MicCard",
                  "PresetPosturesCard", "VendorLink", "LocoCard", "WaistCard", "LocoStateCard",
-                 "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard")
+                 "CameraRgbCard", "VisionCaptureCard", "ActionRecordingCard", "NativeTtsCard", "ScreenMediaCard")
         scope = {name: Mock(name=name, return_value=name) for name in names}
         # Cards whose attributes are read need named objects instead of strings.
         scope['MicCard'].from_ros = Mock(
@@ -25,14 +24,19 @@ class IntegratedEntryContract(unittest.TestCase):
             return_value=type('LocoStateCard', (), {'samples': 'samples'})())
         scope['ImuCard'] = Mock(
             return_value=type('ImuCard', (), {'samples': object()})())
+        scope['ScreenMediaCard'].from_config.return_value = type('ScreenMediaCard', (), {'screen': object()})()
         scope['partial'] = partial
         scope['run_link'] = Mock()
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), scope)
         ros = object()
-        result = scope[function_name]({"ros": {"robot_domain_id": 17}}, "test_q1", ros)
+        settings = {"effects": {"on_speaking": {"emotion": "speaking"}}}
+        result = scope[function_name]({"ros": {"robot_domain_id": 17}, "screen_media": settings}, "test_q1", ros)
+        media = scope["ScreenMediaCard"].from_config
+        media.assert_called_once_with(17, settings)
+        scope["ExpressionCard"].assert_called_once_with(media.return_value.screen)
         return result, scope
 
-    def test_dashboard_registers_upstream_cards_and_the_new_pair(self):
+    def test_dashboard_registers_upstream_cards_and_screen_media(self):
         result, constructors = self.build(Q1 / "main.py", "build_plugins")
         vendor_target = constructors["VendorLink"].call_args.kwargs["target"]
         imu = result.pop(1)
@@ -41,16 +45,16 @@ class IntegratedEntryContract(unittest.TestCase):
         self.assertEqual([type(x).__name__ if not isinstance(x, str) else x for x in result],
                          ["LocoStateCard", "BatteryCard", "LedCard", "PresetPosturesCard",
                           "ActionRecordingCard", "NativeTtsCard", "MicCard", "LocoCard", "WaistCard", "JointsCard", "ExpressionCard",
-                          "CameraRgbCard", "VisionCaptureCard"])
+                          "ScreenMediaCard", "CameraRgbCard", "VisionCaptureCard"])
         constructors["ActionRecordingCard"].assert_called_once_with(17, motion_link=constructors["VendorLink"].return_value)
         constructors["NativeTtsCard"].assert_called_once_with(constructors["VendorLink"].return_value)
 
-    def test_jetson_serves_both_new_cards_without_robot_bundle(self):
+    def test_jetson_serves_both_screen_cards_without_robot_bundle(self):
         result, constructors = self.build(Q1 / "deploy/jetson_main.py", "plugins")
-        self.assertEqual(result, ["JointsCard", "ExpressionCard"])
+        expression = constructors["ExpressionCard"].return_value
+        media = constructors["ScreenMediaCard"].from_config.return_value
+        self.assertEqual(result, ["JointsCard", expression, media])
         constructors["BatteryCard"].assert_not_called()
-        constructors["ExpressionCard"].assert_called_once_with(17)
-
 
 if __name__ == "__main__":
     unittest.main()
