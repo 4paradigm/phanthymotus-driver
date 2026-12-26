@@ -31,7 +31,7 @@ Design guarantees:
   ``tracker.lock`` by ``bundle.pause()``) only sets the paused flag and clears
   leases, relying on ``bundle.pause()``'s ``/enable_control=False``.
 - Publishes verified runtime URDF on a latched ROS 2 topic via
-  ``common.control.LatchedUrdfPublisher`` so ActuCore ``spatial_action_sequence``
+  ``common.urdf_topic.LatchedUrdfPublisher`` so ActuCore ``spatial_action_sequence``
   needs no separate ``model`` card on the canvas.
 """
 
@@ -43,16 +43,17 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
-from common.control import ControlSink, LatchedUrdfPublisher
+from common.control import ControlSink
+from common.urdf_topic import LatchedUrdfPublisher
 from head_servo import (
     DEFAULT_MAX_WY as _HEAD_DEFAULT_MAX_WY,
     DEFAULT_MAX_WZ as _HEAD_DEFAULT_MAX_WZ,
-    DEFAULT_PITCH_MAX_DEG as _HEAD_SOFT_PITCH_MAX_DEG,
-    DEFAULT_PITCH_MIN_DEG as _HEAD_SOFT_PITCH_MIN_DEG,
-    DEFAULT_YAW_MAX_DEG as _HEAD_SOFT_YAW_MAX_DEG,
-    DEFAULT_YAW_MIN_DEG as _HEAD_SOFT_YAW_MIN_DEG,
     HARD_MAX_PITCH_DEG_S as _HEAD_HARD_MAX_PITCH_DEG_S,
     HARD_MAX_YAW_DEG_S as _HEAD_HARD_MAX_YAW_DEG_S,
+    HARD_PITCH_MAX_DEG as _HEAD_HARD_PITCH_MAX_DEG,
+    HARD_PITCH_MIN_DEG as _HEAD_HARD_PITCH_MIN_DEG,
+    HARD_YAW_MAX_DEG as _HEAD_HARD_YAW_MAX_DEG,
+    HARD_YAW_MIN_DEG as _HEAD_HARD_YAW_MIN_DEG,
 )
 
 TORSO_JOINT_NAMES = (
@@ -71,14 +72,13 @@ ARM_DOF = len(ARM_JOINT_NAMES)      # 14
 HEAD_DOF = len(HEAD_JOINT_NAMES)    # 2
 DOF = len(WHOLE_BODY_JOINT_NAMES)   # 20
 
-# Kuavo 5-W v63 head soft limits imported from head_servo.py (single source of truth):
-# +/-28 deg yaw / +/-22 deg pitch (leaving 2-3 deg braking margin inside the +/-30 / +/-25 deg
-# mechanical stops). Descriptor bounds NEVER widen past soft limits; rebase() clamps the slew
-# baseline into soft bounds while _hold() publishes the raw measured pose unclamped so holding
-# keeps the head stationary in place without commanding an unrequested move.
+# Kuavo 5-W v63 head mechanical/firmware limits imported from head_servo.py (single source
+# of truth, matching HeadPlugin): +/-30 deg yaw / +/-25 deg pitch. Descriptor bounds intersect
+# these with runtime URDF <limit> so ControlSink enforces the true reachable hardware bounds
+# without rejecting a resting head pose (e.g. +24.8 deg) on rebase.
 HEAD_BOUNDS_RAD = (
-    (math.radians(_HEAD_SOFT_YAW_MIN_DEG), math.radians(_HEAD_SOFT_YAW_MAX_DEG)),
-    (math.radians(_HEAD_SOFT_PITCH_MIN_DEG), math.radians(_HEAD_SOFT_PITCH_MAX_DEG)),
+    (math.radians(_HEAD_HARD_YAW_MIN_DEG), math.radians(_HEAD_HARD_YAW_MAX_DEG)),
+    (math.radians(_HEAD_HARD_PITCH_MIN_DEG), math.radians(_HEAD_HARD_PITCH_MAX_DEG)),
 )
 DEFAULT_HEAD_YAW_MAX_SPEED_RAD_S = _HEAD_DEFAULT_MAX_WZ    # 0.45 rad/s (head_servo.DEFAULT_MAX_WZ)
 DEFAULT_HEAD_PITCH_MAX_SPEED_RAD_S = _HEAD_DEFAULT_MAX_WY  # 0.35 rad/s (head_servo.DEFAULT_MAX_WY)
@@ -113,7 +113,7 @@ HARD_MAX_HEAD_PITCH_SPEED_RAD_S = math.radians(_HEAD_HARD_MAX_PITCH_DEG_S)
 BOUNDS_CACHE_TTL_S = 0.5
 
 _GROUPS = (
-    {"name": "torso", "offset": 0, "count": 4, "unit": "rad", "resource": "lower_body", "cost_tier": 1},
+    {"name": "torso", "offset": 0, "count": 4, "unit": "rad", "resource": "leg", "cost_tier": 1},
     {"name": "left_arm", "offset": 4, "count": 7, "unit": "rad", "resource": "arm_l", "cost_tier": 0},
     {"name": "right_arm", "offset": 11, "count": 7, "unit": "rad", "resource": "arm_r", "cost_tier": 0},
     {"name": "head", "offset": 18, "count": 2, "unit": "rad", "resource": "head", "cost_tier": 0},
@@ -669,7 +669,6 @@ class WholeBodyServo:
             return {"state": "error", "error": _safe_err(exc)}
 
     def _info(self) -> dict:
-        self._urdf_pub.ensure_published(self.node)
         leg_b, arm_b, head_b = self._get_verified_bounds()
         limits_verified = bool(leg_b and arm_b and head_b)
         ros1 = getattr(self.bundle, "ros1", None)
@@ -685,6 +684,7 @@ class WholeBodyServo:
                 "urdf_topic": self._urdf_topic,
                 "urdf_published": self._urdf_pub.published,
                 "input_topic": self._input_topic or None,
+                "active_leases": sorted(self._leases.keys()),
                 "applied_count": self._applied_count,
                 "hold_count": self._hold_count,
                 "holding": bool(self._sink.stats().get("holding", False)) if self._sink is not None else False,
@@ -889,6 +889,7 @@ class WholeBodyServo:
                 self.node.destroy_subscription(sub)
             except Exception:
                 pass
+        self._urdf_pub.destroy(self.node)
         if hold_err:
             state = getattr(self.bundle, "state", None)
             return {
@@ -1246,7 +1247,7 @@ class WholeBodyServo:
             self._publish_atomic(vals, expected_session=session)
             return
         if need_lease:
-            self._acquire_leases(expected_session=session)
+            raise RuntimeError("whole_body_servo leases not acquired before _apply")
         with self._lock:
             check_snap = (dict(self._leases), self._epoch, self._generation)
         self._check_live_ownership(*check_snap)

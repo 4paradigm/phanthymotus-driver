@@ -1,4 +1,4 @@
-"""Offline unit tests for ``common.control.LatchedUrdfPublisher``."""
+"""Offline unit tests for ``common.urdf_topic.LatchedUrdfPublisher``."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ DRIVER_ROOT = Path(__file__).resolve().parents[1]
 if str(DRIVER_ROOT) not in sys.path:
     sys.path.insert(0, str(DRIVER_ROOT))
 
-from common.control.urdf_topic import LatchedUrdfPublisher
+from common.urdf_topic import LatchedUrdfPublisher
 
 
 class _FakePub:
@@ -45,7 +45,7 @@ def test_node_without_create_publisher_fails_safely():
 
 
 def test_republishes_only_when_urdf_hash_changes(monkeypatch):
-    import common.control.urdf_topic as urdf_mod
+    import common.urdf_topic as urdf_mod
 
     monkeypatch.setattr(urdf_mod, "_qos_latched", lambda: 1)
     node = _FakeNode()

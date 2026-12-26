@@ -1667,7 +1667,7 @@ descriptor that omits it, because omitting it is how a robot ends up assumed to
 have a protection it does not have.
 
 Optional `urdf_topic`: when a joint-servo driver publishes the live robot URDF
-XML on ROS 2 (e.g. via `common.control.LatchedUrdfPublisher`), declare its
+XML on ROS 2 (e.g. via `common.urdf_topic.LatchedUrdfPublisher`), declare its
 absolute topic name here. Publishers MUST use latched QoS
 (`TRANSIENT_LOCAL` / `RELIABLE`, depth 1) and publish once when the servo card
 starts or responds to `info`, so downstream ActuCore planners (such as

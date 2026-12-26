@@ -295,7 +295,7 @@ def test_stop_concurrent_with_start_and_channels_busy_does_not_pause_bundle():
 def test_tool_schema_declares_group_resources_hooks_and_dangerous():
     servo = WholeBodyServo(_FakeBundle(), node=None)
     schema = servo.tool()["inputSchema"]
-    assert schema["x-resource"] == ["lower_body", "arm_l", "arm_r", "head"]
+    assert schema["x-resource"] == ["leg", "arm_l", "arm_r", "head"]
     assert schema["x-is-dangerous"] is True
     assert schema["x-hooks"]["on_interrupt_motion"] == {"action": "pause"}
     assert schema["x-hooks"]["on_interrupt_all"] == {"action": "pause"}
@@ -532,9 +532,9 @@ def test_preempt_during_blocking_start_motion_leaves_no_stale_lease():
 def test_head_soft_bounds_preserve_margin():
     from whole_body_servo import HEAD_BOUNDS_RAD
 
-    # Soft bounds match head_servo (+/-28 deg yaw, +/-22 deg pitch), keeping braking margin inside +/-30/+/-25 stops
-    assert abs(math.degrees(HEAD_BOUNDS_RAD[0][1]) - 28.0) < 1e-6
-    assert abs(math.degrees(HEAD_BOUNDS_RAD[1][1]) - 22.0) < 1e-6
+    # Hardware/firmware limits match HeadPlugin & head_servo (+/-30 deg yaw, +/-25 deg pitch)
+    assert abs(math.degrees(HEAD_BOUNDS_RAD[0][1]) - 30.0) < 1e-6
+    assert abs(math.degrees(HEAD_BOUNDS_RAD[1][1]) - 25.0) < 1e-6
 
 
 def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen():
@@ -557,7 +557,8 @@ def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen()
     finally:
         servo_no_node.close()
 
-    # 3. When head rests at +24.8 deg pitch, info() and sink keep +/-22 deg soft bounds (never widened)
+    # 3. When head rests at +24.8 deg pitch (inside +/-25 deg mechanical stops), info() and sink
+    #    enforce +/-25 deg hard bounds without widening and slew smoothly inward from +24.8 deg.
     q_rest = [0.0] * DOF
     q_rest[TORSO_DOF + ARM_DOF + 1] = math.radians(24.8)
     bundle2 = _FakeBundle(verified=True)
@@ -567,12 +568,14 @@ def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen()
         assert servo2.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
         info = servo2.dispatch("info")
         ci = info["control_interface"]
-        assert abs(math.degrees(ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1]) - 22.0) < 1e-6
+        assert abs(math.degrees(ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1]) - 25.0) < 1e-6
         assert ci["limits"]["upper"][TORSO_DOF + ARM_DOF + 1] == pytest.approx(servo2._sink.descriptor.upper[TORSO_DOF + ARM_DOF + 1])
         assert "support_radius_m" not in ci
-        # Feeding a command at +24.8 deg pitch is REJECTED (soft margin enforced);
-        # feeding a command clamped to +22.0 deg from +24.8 deg resting pose is APPLIED.
-        cmd_over = _make_cmd(q_rest, seq=1)
+        # Feeding a command at +26.0 deg pitch is REJECTED (exceeds +/-25 deg hard stop);
+        # feeding a command at +22.0 deg from +24.8 deg resting pose is APPLIED and slewed smoothly.
+        q_over = list(q_rest)
+        q_over[TORSO_DOF + ARM_DOF + 1] = math.radians(26.0)
+        cmd_over = _make_cmd(q_over, seq=1)
         servo2._on_ros_msg(_FakeMsg(cmd_over))
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline:

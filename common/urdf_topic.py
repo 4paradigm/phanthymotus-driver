@@ -7,9 +7,8 @@ can advertise its verified runtime URDF over a ``TRANSIENT_LOCAL`` ROS 2
 ``spatial_action_sequence`` then fetch the robot model over DDS with zero
 per-robot path configuration.
 
-``rclpy`` and ``std_msgs`` are imported lazily so ``common.control`` remains
-testable on machines without a ROS 2 installation and stays stdlib-only at
-import time.
+``rclpy`` and ``std_msgs`` are imported lazily so ``common.urdf_topic`` stays
+stdlib-only at import time and testable on machines without ROS 2.
 """
 
 from __future__ import annotations
@@ -102,3 +101,16 @@ class LatchedUrdfPublisher:
                     )
                 self._last_error = err
                 return False
+
+    def destroy(self, node) -> None:
+        """Destroy the underlying ROS 2 publisher if created."""
+        with self._lock:
+            pub = self._publisher
+            self._publisher = None
+            self._published = False
+            self._published_hash = None
+        if pub is not None and node is not None and hasattr(node, "destroy_publisher"):
+            try:
+                node.destroy_publisher(pub)
+            except Exception:
+                pass
