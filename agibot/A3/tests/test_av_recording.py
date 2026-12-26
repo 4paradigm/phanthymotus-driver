@@ -45,6 +45,12 @@ def jpeg(seed=0):
     return b"\xff\xd8" + bytes([seed & 0xFF] * 100) + b"\xff\xd9"
 
 
+def stub_encoder(monkeypatch, popen):
+    """仅替换录像模块的编码进程，保留 imageio-ffmpeg 的探测调用。"""
+    subprocess_stub = types.SimpleNamespace(Popen=popen, DEVNULL=av.subprocess.DEVNULL)
+    monkeypatch.setattr(av, "subprocess", subprocess_stub)
+
+
 def test_fixed_duration_limits_samples():
     """超过 duration 的 PCM 被截到 limit。"""
     import io
@@ -200,27 +206,6 @@ def test_encoder_command_runs_the_given_executable():
     assert cmd[0] == "/opt/ffmpeg/bin/ffmpeg"
 
 
-def test_the_pinned_wheel_supplies_the_ffmpeg_binary(monkeypatch):
-    """The image's ffmpeg comes from imageio-ffmpeg, not from apt."""
-    wheel = types.SimpleNamespace(get_ffmpeg_exe=lambda: "/site/imageio_ffmpeg/binaries/ffmpeg")
-    monkeypatch.setitem(sys.modules, "imageio_ffmpeg", wheel)
-    assert av.ffmpeg_executable() == "/site/imageio_ffmpeg/binaries/ffmpeg"
-
-
-def test_without_the_wheel_ffmpeg_comes_from_path(monkeypatch):
-    monkeypatch.setitem(sys.modules, "imageio_ffmpeg", None)  # import raises ImportError
-    assert av.ffmpeg_executable() == "ffmpeg"
-
-
-def test_a_wheel_without_a_binary_falls_back_to_path(monkeypatch):
-    def missing():
-        raise RuntimeError("No ffmpeg exe could be found")
-
-    monkeypatch.setitem(sys.modules, "imageio_ffmpeg",
-                        types.SimpleNamespace(get_ffmpeg_exe=missing))
-    assert av.ffmpeg_executable() == "ffmpeg"
-
-
 def test_the_encode_runs_the_resolved_executable(tmp_path, monkeypatch):
     seen = {}
 
@@ -238,12 +223,21 @@ def test_the_encode_runs_the_resolved_executable(tmp_path, monkeypatch):
             return self.returncode
 
     monkeypatch.setattr(av, "ffmpeg_executable", lambda: "/pinned/ffmpeg")
-    monkeypatch.setattr(av.subprocess, "Popen", lambda cmd, **kwargs: Done(cmd))
+    stub_encoder(monkeypatch, lambda cmd, **kwargs: Done(cmd))
     spool = tmp_path / "spool"
     spool.mkdir()
     (spool / "000000.jpg").write_bytes(jpeg())
     av._encode(StubSession(), spool, [(0.0, "000000.jpg")], tmp_path, None)
     assert seen["cmd"][0] == "/pinned/ffmpeg"
+
+
+def test_missing_encoder_reports_unavailable_before_spawning(tmp_path, monkeypatch):
+    import pytest
+    monkeypatch.setattr(av, 'ffmpeg_executable', lambda: None)
+    monkeypatch.setattr(av.subprocess, 'Popen', lambda *a, **kw: pytest.fail('encoder was not available'))
+    with pytest.raises(av.RecordingError) as failure:
+        av._encode(StubSession(), tmp_path, [], tmp_path)
+    assert failure.value.code == 'ENCODER_UNAVAILABLE'
 
 def test_input_node_uses_the_given_context(monkeypatch):
     """A3 initialises only its named contexts; the default one is never rclpy.init'd."""
@@ -326,7 +320,7 @@ def test_mp4_is_published_only_after_a_successful_encode(tmp_path, monkeypatch):
         started["cmd"] = cmd
         return FakeProcess(cmd)
 
-    monkeypatch.setattr(av.subprocess, "Popen", fake_popen)
+    stub_encoder(monkeypatch, fake_popen)
     tap = queue.Queue()
     host = av.RecordingHost(
         output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
@@ -436,7 +430,7 @@ def test_a_failed_encode_removes_the_temp_and_reports_ffmpegs_error(tmp_path, mo
         seen["temp"] = Path(cmd[-1])
         return FailedEncoder(cmd)
 
-    monkeypatch.setattr(av.subprocess, "Popen", fake_popen)
+    stub_encoder(monkeypatch, fake_popen)
     result = av.record_av(host_for(tmp_path), StubSession())
     assert result["ok"] is False and result["code"] == "AV_ENCODE_FAILED"
     assert not seen["temp"].exists()
@@ -474,7 +468,7 @@ def test_cancelling_during_the_encode_removes_the_temp(tmp_path, monkeypatch):
         def wait(self, timeout=None):
             return self.returncode
 
-    monkeypatch.setattr(av.subprocess, "Popen", lambda cmd, **k: Encoding(cmd))
+    stub_encoder(monkeypatch, lambda cmd, **k: Encoding(cmd))
     session = StubSession()
     result = {}
 
@@ -587,7 +581,7 @@ def test_video_only_recording_never_opens_the_audio_path(tmp_path, monkeypatch):
         started["cmd"] = cmd
         return FakeProcess(cmd)
 
-    monkeypatch.setattr(av.subprocess, "Popen", fake_popen)
+    stub_encoder(monkeypatch, fake_popen)
     host = av.RecordingHost(
         output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
         executor=types.SimpleNamespace(context=object(),

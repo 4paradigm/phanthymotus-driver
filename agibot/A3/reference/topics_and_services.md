@@ -12,8 +12,8 @@ and noetix/bumi: `lidar_cloud` (g1), `battery`/`estop` (tianyi2.0/q5_bundle),
 `loco` (noetix/bumi 腿式同款 — 轮式底盘卡才叫 base_drive/chassis_raw，A3 是
 双足人形), `arm_control`/`hand_control`/`head_control`/
 `waist_control` (tianyi2.0/q5_bundle style). The `resource_list` card is
-dissolved into `list` actions on the play cards; `arm_compliance` is absorbed
-by `arm_control`; `wakeup` is dropped (AimDK v3.2 exposes only wake-word
+dissolved into `list` actions on the cards for each resource type; `arm_compliance`
+is absorbed by `arm_control`; `wakeup` is dropped (AimDK v3.2 exposes only wake-word
 events, no raw mic stream — useless without audio access).
 
 Compute units (fixed IPs, subnet 10.42.10.x; third-party host joins the same
@@ -27,6 +27,15 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 | MDU | 10.42.10.12 | motion control |
 
 ## Wired into this driver
+
+In existing A3 canvases and skills, replace the `audio` card with `speaker`
+for `get_volume`, `set_volume`, `mute`, and `unmute`, and with `tts` for
+`list` and playback (`tts.play_media`) -- the audio resource list sits on the
+card that plays those files, as it does for `motion_play` and `face_play`.
+Connecting an `audio/pcm-16k` stream to `speaker` starts playback through
+`/audiohal/audio/playback`. Configure the volume limit under
+`plugins.speaker.max_volume`; a persisted config may still carry the legacy
+`plugins.audio.max_volume`, which is read as a fallback.
 
 In existing A3 canvases and skills, change the `loco` action from `walk`
 to `move`. The canvas uses body-frame velocities `vx` (positive forward,
@@ -91,6 +100,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | Service@unit:port | Method | Driver tool | Notes |
 |---|---|---|---|
 | SkillPilotService@MDU:52893 | PosturalTransition | `mc_mode` (`stand` / `lie_down`) | `type=PosturalTransitionType_GetUp/LieDown`, request header in `req_header`; same entry as the remote/App, keeping SkillPilot posture state synchronized; ACP completes after GetAction confirms MOTION / PASSIVE (stand also waits for settling) |
+| SkillPilotService@MDU:52893 | PlayEmoticon / StopEmoticon | `face_play` (`play` / `cancel`, state hooks) | dev guide v3.3 §7.10.5–6; `priority` 440; robot `repeat` −1 = loop (card exposes 0 = loop); played by `e_path` with `e_id` −1. Finite plays complete over ACP after the catalog duration × repeat (no playback receipt). Shipped firmware: StopEmoticon answers code 0 but does not end a loop (the forwarded HFAEmoction carries no priority); re-sending the same file with `repeat` 1 ends it after the current pass, so `cancel` does that first (A3 Ultra, 2026-12-07) |
 | MotionControlActionService@MDU:56322 | GetAction | `mc_mode` (`get_state`) / motion gates | reads `info.current_action`, `info.status`, `info.stage.description`; motion commands require MOTION and reject PREPARE |
 | MotionControlActionService@MDU:56322 | GetNextActions | `mc_mode` | `get_state.next_actions` lists firmware action names; `can` reports availability of the card actions `stand` and `lie_down` |
 | MotionControlMotionService@MDU:56322 | GetVelocityLimitValue | `loco.move` | firmware limits intersect the card limits; firmware angular rad/s converted to card deg/s |
@@ -102,9 +112,8 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | TTSService@HDU:59301 | StopTTSTraceId | `tts` (`stop_trace_id`) | |
 | AgentControlService@HDU:59301 | SetVoiceEnable | driver startup | disable_builtin_voice |
 | HalAudioService@HDU:56666 | SetMicSourceRequest / GetMicSourceRequest | `mic` / `ext_mic` start | 0=internal, 1=external |
-| HalAudioService@HDU:56666 | GetAudioVolume / SetAudioVolume | `audio` (`get_volume`/`set_volume`/`mute`/`unmute`) | `type` `SPEAKER_BUILT_IN`; driver hard-caps at 70 (>70 risks damage) |
-| HalAudioService@HDU:56666 | PlayFile / StopPlay | `audio` (`play`/`stop_play`) | raw file playback (TTS alternative) |
-| ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `audio` (audio) + `controlled_spatial` (`list_maps`, map class) | resource_list card dissolved into the play cards |
+| HalAudioService@HDU:56666 | GetAudioVolume / SetAudioVolume | `speaker` (`get_volume`/`set_volume`/`mute`/`unmute`) | AimDK 3.2 enum `SPEAKRE_BUILT_IN`. Mute sends volume 0. Unmute restores the level it saved, or the configured limit when it has none (hard maximum 70). |
+| ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `tts` (audio) + `controlled_spatial` (`list_maps`, map class) | Each card lists the resources it plays. |
 | MappingService@ADU:50807 | StartMapping / StopMapping | `controlled_spatial` (`start_mapping`/`stop_mapping`) | StopMapping with `map_name` = SAVING_MAP |
 | MappingService@ADU:50807 | Get2DWholeMap | `spatial_map` | resolution/origin/occupancy grid; `spatial_map` republishes it as a `sensor/mapping` point cloud |
 | MappingService@ADU:50807 | GetRealtimeMapData | `spatial_map`, `controlled_spatial` (`tag_place` during mapping) | current mapping grid, robot pose and lidar hits |
@@ -113,16 +122,17 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | PncService@ADU:53176 | ActionNaviToPose / ActionNaviToPoint / … | `controlled_spatial` (`navigate_to_pose`/`navigate_to_tag`) | `task_id=0` auto-assigns; driver remembers the assigned id |
 | PncService@ADU:53176 | ActionGetState | `controlled_spatial` navigation completion polling | |
 | PncService@ADU:53176 | ActionCancelTask / ActionEmergencyStop / … | `controlled_spatial` (`stop_nav`) | |
-| SkillPilotService@MDU:52893 | AutoCharging | `auto_charging` | START/STOP/RESET; trigger AGENT=1. START requires an idle or finished SkillPilot state. ACP holds `base` during docking and stopping. |
+| SkillPilotService@MDU:52893 | AutoCharging | `auto_charging` | START/STOP/RESET; trigger AGENT=1. START requires MOTION posture and a fresh Idle/Finished SkillPilot state; `charge_stop` requires boolean `confirm=true` (otherwise rejected with `user_confirmation_required`) unless fresh `SkillPilotState` confirms not charging (`auto_charging != AutoChargingState_Charging` and `battery` contains `NotCharging`), including while a `charge_start` is in progress (card `stop` and `interrupt_charge` do not require confirm); RESET clears Failed back to Idle. ACP holds `base` during docking and stopping. |
 
 ### ROS 2 topics (robot domain 232, BEST_EFFORT QoS)
+
+`/skill/pilot/face/play` (RosMsgWrapper `HFAEmoction`, dev guide v3.2) is no longer used: on shipped robots MDU `skillpilot.yaml` enables only the `mqtt` backend for it, so ROS 2 samples have no consumer. `face_play` uses the SkillPilot RPC above.
 
 | Topic | Message | Driver tool | Notes |
 |---|---|---|---|
 | `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. All three velocity fields carry signed fractions of the firmware limit for that direction. |
 | `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` with nonzero `vyaw` | Tracks signed yaw across ±180° during both translating and yaw-only moves. |
 | `/motion/control/move_waist` | RosMsgWrapper (pb `MoveWaist`) | `waist_control` | waist_pitch/waist_yaw rad, waist_height m |
-| `/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction` | RosMsgWrapper (pb `HFAEmoction`) | `face_play` | e_path/e_id/repeat/priority(440)/is_stop |
 | `/motion/control/arm_joint_command` | sensor_msgs/JointState | `arm_control` (`send`) | 100 Hz ≤30 ms gap, velocity/effort = 0, ≤4 rad/s |
 | `/motion/control/hand_joint_command` | sensor_msgs/JointState | `hand_control` | 0..2000 per finger; frame_id = AgiHand/O10Hand |
 | `/motion/control/neck_joint_command` | sensor_msgs/JointState | `head_control` | head_yaw/head_pitch |
@@ -137,14 +147,14 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 
 ### Protobuf-carrier streams (need `a3_aimdk` wheel to decode)
 
-| Topic | pb type | Driver tool |
-|---|---|---|
-| `/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel` | BmsStateChannel | `battery` |
-| `/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel` | EmergencyStateChannel | `estop` |
+| Topic | pb type | Driver tool | Notes |
+|---|---|---|---|
+| `/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel` | BmsStateChannel | `battery` | ~100 Hz on robot; dedicated `MutuallyExclusiveCallbackGroup` on `robot` node; decoded and published inside the subscription callback at 1 Hz (silent when no messages arrive) into optional `sample_time_s` (omitted when timestamp is absent or 0), `charger_connected`, `charging`, per-pack `pack{i}_soc_percent`/`pack{i}_voltage_v`/`pack{i}_current_a`/`pack{i}_temperature_c` (raw mV, mA, and 0.1 °C units inferred from live readings; not documented by vendor), and optional `pack{i}_fault`. |
+| `/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel` | EmergencyStateChannel | `estop` | ~100 Hz on robot; dedicated `MutuallyExclusiveCallbackGroup` on `robot` node; decoded via `_protobuf_flat_json` inside the subscription callback and published at 1 Hz during steady state or immediately when non-`header_*` state changes (silent when no messages arrive). |
 
 ### MQTT skill state
 
-The MDU publishes `SkillPilotState` on AimRT channel `/skill/pilot/state` through its broker on port `1883`. The driver subscribes to `/channel/%2Fskill%2Fpilot%2Fstate/pb%3Aaimdk.protocol.SkillPilotState`. `auto_charging.state` returns the current `auto_charging` enum, or `{"state":"unknown"}` when feedback is missing or more than five seconds old. A fresh `Charging` sample completes docking, and a fresh `Idle` or `Finished` sample confirms stopping.
+The MDU publishes `SkillPilotState` on AimRT channel `/skill/pilot/state` through its broker on port `1883`. The driver subscribes to `/channel/%2Fskill%2Fpilot%2Fstate/pb%3Aaimdk.protocol.SkillPilotState`. `auto_charging.state` returns the current `auto_charging` enum, or `{"state":"unknown"}` when feedback is missing or more than five seconds old. A fresh `Charging` sample completes docking, and a fresh `Idle` or `Finished` sample confirms stopping. The `charge_stop` confirmation gate checks both `auto_charging` and `battery`: on 2026-12-23 on an A3 robot with a manually plugged charging cable, live samples carried `auto_charging=AutoChargingState_Idle` alongside `battery=BatteryState_DualBattery_Charging`.
 
 ## Documented but not wired
 

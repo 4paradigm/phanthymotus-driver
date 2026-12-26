@@ -34,11 +34,12 @@ def odometry_pose(message, epoch):
         cov = finite_vector(cov, 36)
     except ValueError:
         cov = None
-    pose = dict(stamp_ms=ns/1e6, frame_id=header['frame_id'],
+    pose = dict(stamp_ms=ns // 1_000_000, frame_id=header['frame_id'],
                 child_frame_id=message['child_frame_id'], position=p, quaternion=q, covariance=cov)
     quality = dict(profile='motus_slam/1', status='tracking', stamp_ns=ns,
                    stamp_source='measurement', clock_id='ros1_odom_header', epoch=epoch,
-                   pose_reference='body', pose_source='/odom',
+                   segment_id=epoch, pose_reference='body', pose_kind='measured', planar=True,
+                   pose_source='/odom', source_topic='/odom',
                    timestamp_semantics='vendor_ros_header', synchronization='unverified',
                    measurement=dict(schema='motus.slam_frame/1', stamp_ns=ns,
                                     frame_id=header['frame_id'], clock_id='ros1_odom_header',

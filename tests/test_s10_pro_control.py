@@ -225,7 +225,7 @@ def test_state_cards_expose_core_topics_when_ros_nodes_are_present(monkeypatch):
     device = _load_device(monkeypatch)
     native = FakeNative({})
     nodes = type("Nodes", (), {"topics": {
-        "imu": {"topic": "/robot/imu", "format": "data/json"},
+        "imu": {"topic": "/robot/state/imu", "format": "data/json"},
         "joints": {"topic": "/robot/joints", "format": "sensor/skeleton"},
         "joint_state": {"topic": "/robot/joint_state", "format": "data/json"},
         "loco_state": {"topic": "/robot/loco_state", "format": "data/json"},
@@ -237,8 +237,8 @@ def test_state_cards_expose_core_topics_when_ros_nodes_are_present(monkeypatch):
     tools = {item["name"]: item for item in plugin.get_tools()}
     assert "state" not in tools
     assert tools["joints"]["topic_out"] == [{"topic": "/robot/joints", "format": "sensor/skeleton"}]
-    assert plugin.dispatch("info", {"_tool_name": "imu"})["topic_out"][0]["topic"] == "/robot/imu"
-    assert plugin.dispatch("start", {"_tool_name": "imu"})["topic_out"][0]["topic"] == "/robot/imu"
+    assert plugin.dispatch("info", {"_tool_name": "imu"})["topic_out"][0]["topic"] == "/robot/state/imu"
+    assert plugin.dispatch("start", {"_tool_name": "imu"})["topic_out"][0]["topic"] == "/robot/state/imu"
     assert plugin.dispatch("start", {"_tool_name": "joints"})["topic_out"][0]["format"] == "sensor/skeleton"
     assert plugin.dispatch("info", {"_tool_name": "lidar_cloud"})["topic_out"][0]["format"] == "sensor/pointcloud"
     assert plugin.dispatch("info", {"_tool_name": "lidar_map"})["topic_out"][0]["format"] == "sensor/pointcloud"
@@ -352,8 +352,9 @@ def s10_ros(monkeypatch):
     class FakeBridge:
         def __init__(self, *_args):
             self.publishers = {}
-        def create_publisher(self, lane, topic, _msg_type):
+        def create_publisher(self, lane, topic, _msg_type, **kwargs):
             publisher = FakePublisher()
+            publisher.queue_settings = kwargs
             self.publishers[lane] = publisher
             return publisher
         def stats(self, _lane):
@@ -413,14 +414,14 @@ def test_robot_ros_samples_are_forwarded_to_agent_core(s10_ros, monkeypatch):
     }
     nodes = device.S10Nodes({"camera_rtsp": camera_rtsp, "media_workers": True}, "robot", ros2)
     callbacks = nodes.robot.subscriptions
-    assert nodes.topics["imu"]["topic"] == "/robot/imu"
+    assert nodes.topics["imu"]["topic"] == "/robot/state/imu"
     assert "/s10/depth" in callbacks
     assert "/s10/depth" in nodes._lidar_topics
 
     imu = SimpleNamespace(linear_acceleration=SimpleNamespace(x=1.0, y=2.0, z=3.0))
     callbacks["/IMU"](imu)
     imu_payload = json.loads(nodes.publishers["imu"].messages[-1].data)
-    assert imu_payload["linear_acceleration_z"] == 3.0
+    assert imu_payload["linear_acceleration"]["z"] == 3.0
 
     joints = [SimpleNamespace(position=index, velocity=0.1, torque=0.2, motion_temp=30.0)
               for index in range(16)]
@@ -467,7 +468,8 @@ def test_robot_ros_samples_are_forwarded_to_agent_core(s10_ros, monkeypatch):
     loco_definition = next(card for card in state_card.get_tools() if card["name"] == "loco_state")
     assert loco_definition["topic_out"] == [{"topic": "/robot/loco_state", "format": "data/json"}]
     odom_definition = next(card for card in state_card.get_tools() if card["name"] == "odom")
-    assert odom_definition["topic_out"] == [nodes.topics["odom"]]
+    assert odom_definition["topic_out"] == [
+        nodes.topics["odom"], {"topic": "/robot/state/odometry", "format": "data/json"}]
 
     # An unsynchronized robot clock uses the receipt of each new MotionInfo.
     # Navi can use these sample times without a separate component timestamp.
@@ -700,6 +702,7 @@ def test_camera_ros_topics_are_not_subscribed(monkeypatch):
     sensor_msg.PointCloud2 = type("PointCloud2", (), {})
     monkeypatch.setitem(__import__("sys").modules, "sensor_msgs.msg", sensor_msg)
     nodes = device.S10Nodes.__new__(device.S10Nodes)
+    nodes.publishers = {}
     subscriptions = []
     nodes.robot = SimpleNamespace(
         get_topic_names_and_types=lambda: [

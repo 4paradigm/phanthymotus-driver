@@ -10,21 +10,21 @@ import sys
 from pathlib import Path
 
 
+_WORKER_DIR = str(Path(__file__).resolve().parent)
+if _WORKER_DIR not in sys.path and (Path(_WORKER_DIR) / "servo_ipc.py").is_file():
+    sys.path.insert(0, _WORKER_DIR)
+
+from servo_ipc import (
+    install_child_logging as _install_child_logging_shared,
+    recv_exact as _recv_exact,
+    recv_packet as _recv_packet,
+    send_packet as _send_packet,
+    terminate_process_group as _terminate_process_group,
+)
+
+
 def _install_child_logging():
-    # A fresh interpreter inherits file descriptors, not the parent's Python
-    # stream wrappers. Resolve common/ before importing any controller code.
-    # Sources are nested in the repository, but the image flattens this file
-    # to /work/. Walk existing parents instead of indexing past the root.
-    for source_root in Path(__file__).resolve().parents:
-        if (source_root / "common" / "logsafe.py").is_file():
-            if str(source_root) not in sys.path:
-                sys.path.insert(0, str(source_root))
-            break
-    try:
-        from common import logsafe
-        logsafe.install(check_fd=False)
-    except ImportError as exc:
-        sys.stderr.write(f"[loco-servo-worker] logsafe unavailable ({exc}); stdout unprotected\n")
+    _install_child_logging_shared("loco-servo-worker", __file__)
 
 
 if __name__ == "__main__":
@@ -36,7 +36,6 @@ import math
 import os
 import signal
 import socket
-import struct
 import subprocess
 import threading
 import time
@@ -49,32 +48,7 @@ from loco_servo import (CONFIG_KEYS, LocoServoPlugin as _Core, TOGGLES,
 from slamtec_velocity import SlamtecVelocityBackend
 
 _MAX_PACKET = 65536
-_MAX_RPC = 262144
 _UNCERTAIN_STOP_S = 1.5  # Includes the native firmware heartbeat timeout.
-
-
-def _send_packet(channel, value):
-    data = json.dumps(value, allow_nan=False).encode()
-    if len(data) > _MAX_RPC:
-        raise ValueError("control RPC exceeds size limit")
-    channel.sendall(struct.pack("!I", len(data)) + data)
-
-
-def _recv_exact(channel, count):
-    chunks = bytearray()
-    while len(chunks) < count:
-        part = channel.recv(count - len(chunks))
-        if not part:
-            raise EOFError("control channel closed")
-        chunks.extend(part)
-    return bytes(chunks)
-
-
-def _recv_packet(channel):
-    size, = struct.unpack("!I", _recv_exact(channel, 4))
-    if size > _MAX_RPC:
-        raise ValueError("control RPC exceeds size limit")
-    return json.loads(_recv_exact(channel, size))
 
 
 class _ControlOutbox:
@@ -390,18 +364,8 @@ class LocoServoPlugin:
                 pass
 
     def _terminate_group(self):
-        process = self._process
-        if process is not None:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass  # There is no remaining member of this owned group.
-            except OSError:
-                try:
-                    process.kill()  # EOF also revokes the native helper lease.
-                except OSError:
-                    pass  # Keep the fault latched; live children block handover.
-                return
+        if not _terminate_process_group(self._process):
+            return
         # Start the backup wait only once the whole owned group was targeted
         # successfully (or has vanished), not merely its Python parent. An
         # orphan blocked in an SDK call might otherwise refresh much later.

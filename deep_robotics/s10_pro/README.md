@@ -12,9 +12,9 @@ charging and navigation.
 | Cameras | AOS RTSP streams on `10.21.33.103:8554` | Four JPEG streams on the existing `camera_front`, `camera_rear`, `camera_left`, and `camera_right` topics |
 | `camera_front_depth` | Front RGB, `/LIDAR/POINTS` and automatically loaded robot-specific calibration | One completed front-view depth stream on `/{namespace}/camera_front/depth`, `image/depth-zlib`, 640x480 uint16 millimetres |
 | LiDAR | 22 historical/live PointCloud2 candidates; `/ACCUMULATED_POINTS_MAP` remains the map source | Split `lidar_cloud` and `lidar_map` `sensor/pointcloud` streams with bounded latest-frame workers; only one fresh cloud source is active at a time |
-| IMU | `/IMU` (`sensor_msgs/msg/Imu`) | source `header.stamp`, quaternion (w,x,y,z), angular velocity, linear acceleration, Euler angles (radians), temperature |
+| IMU | `/IMU` (`sensor_msgs/msg/Imu`) | Tianyi-style JSON preview and a `motus.imu/1` six-axis stream for future visual-inertial odometry |
 | `loco_servo` | `control/velocity` (`motus.control/1`, twist) | bounded continuous velocity commands to the native S10 TCP controller; dry-run by default |
-| Odom | `/MOTION_INFO` (`drdds/msg/MotionInfo`) | `state/odom` with measured body `vx`, `vy`, and `wz`; no fabricated pose |
+| Odom | `/MOTION_INFO`, optional LIO and the existing body IMU feed | `state/odom` with measured body velocities, followed by a `data/json` motion snapshot |
 | `mic` | AOS ALSA capture device, local or SSH-forwarded | `/{namespace}/mic/audio`, `audio/pcm-16k` (`audio_msgs/msg/AudioChunk`), for the Perception ASR card |
 | `speaker` | connected `audio/pcm-16k` input topic | plays TTS PCM on the AOS ALSA playback device, locally or over SSH |
 
@@ -61,9 +61,9 @@ in `s10_skeleton.py`.
 The skeleton represents posture and does not track global translation.
 
 Battery values retain the vendor message units: voltage is 10 mV and current
-is signed 10 mA; `soc` is percent. Missing SOH/cell voltages and IMU temperature
-are null/empty, not invented measurements. Missing or invalid IMU source time
-is `header.stamp: null`. Point coordinates remain in the input LiDAR frame;
+is signed 10 mA. `soc` is percent. Missing SOH and cell voltages remain null or
+empty. Both IMU ports omit temperature. Missing or invalid IMU source time
+prevents an algorithm packet. Point coordinates remain in the input LiDAR frame;
 there is no mounting transform, temporal accumulation or object recognition.
 Joint latency and LiDAR coordinate refinements remain separate local work.
 
@@ -174,15 +174,186 @@ loco command is a synchronous stop and creates no ACP pending action. The contin
 servo has no ACP completion because it is a persistent stream: navigation pauses it
 before taking the base, and the servo refuses to start while a navigation task owns it.
 
+## Odom outputs
+
+One `odom` card provides both streams. Keep existing navigation connections
+on output 0. The table uses the default `s10_pro` namespace.
+
+| Output | Topic | Format | What to read |
+| --- | --- | --- | --- |
+| 0 | `/s10_pro/state/odom` | `state/odom` | Measured body velocities `vx`, `vy`, `wz` in `twist`, the original timestamp and vendor fields. `pose` is null. |
+| 1 | `/s10_pro/state/odometry` | `data/json` | S10 measurements in the Tianyi `loco_state` layout, including velocity, motion status, body IMU, LIO pose, displacement, mileage and errors. |
+
+### Inspect the streams on the canvas
+
+1. Open the project with the `odom` card. **查看数据流** on the card opens
+   output 0. Check that `stamp_ms` advances as MotionInfo arrives. Read
+   `vendor.stamp_source` on that message to see which clock supplied it.
+2. Open **监控** and find `/s10_pro/state/odometry`. If `ROS_NAMESPACE` is
+   customized, use that namespace in place of `s10_pro`.
+3. Choose **最新** to inspect the current snapshot. Snapshots start with
+   the first MotionInfo message. Check `pose_source` to see which LIO
+   stream supplied the position.
+4. Switch to **日志** and compare consecutive snapshots. An advancing
+   `timestamp_ms` can reflect a new speed sample alone. Check
+   `sample_timestamps_ms.pose` and `sample_timestamps_ms.length` separately
+   to confirm that position and mileage have fresh samples.
+
+### Which contract applies to each output?
+
+`info.odom_interface.topic` identifies output 0 by its actual topic, including
+the configured namespace. Only this output implements `motus.odom/1`.
+Its `pose` stays null even when LIO is available, so `pose_drift: none`
+describes the absence of a pose on this port. Output 1 shows an LIO estimate
+that can drift. Use `pose_source` and `frame_id` from that snapshot when
+interpreting its position.
+
+Output 1 keeps the 22 top-level fields of Tianyi 2.0's `loco_state` so the
+same monitor layout can display both robots. The S10 adapter uses MotionInfo,
+the existing body IMU feed and LIO. It preserves the S10 motion thresholds
+and the measured coordinate frame. The nested `imu.availibilityBitMap` uses
+Tianyi's spelling and bit assignments to flag valid fields in this snapshot.
+The adapter omits `imu.uptime_ms` because the S10 feed has no equivalent
+uptime. The snapshot uses the latest body measurement from the shared
+`/IMU` subscription, including orientation and per-field covariance checks.
+Its IMU timestamp is the host receipt time. The 30 Hz preview limit and
+algorithm packet checks on the [IMU card](#imu-outputs) do not filter these
+body samples.
+
+### Timing and availability
+
+The nominal MotionInfo stream is 20 Hz (50 ms median interval on the S10
+test unit). The 10 Hz acceleration settings apply to command generation.
+
+Consumers can cache the interface at startup. Its `timing.stamp_source`
+stays at `received` to declare the host receipt clock available as a fallback.
+For each velocity sample, use `stamp_ms` and read `vendor.stamp_source` for
+the actual clock. `resolve_stamp_ms` keeps a usable robot timestamp
+(`robot`) and falls back to receipt time (`received`) for a missing or
+skewed timestamp.
+
+The `info` action reports outputs in wire order, sample age, observed rates
+and errors. If the second publisher cannot start, only output 0 is listed.
+Snapshot and publication failures set `errors.output` with the failing stage
+and exception type. A new successful motion publication clears the error.
+Repeated failures are logged at most once per stage per minute.
+
+`info.state` is `running` with fresh valid body velocity and `waiting` while
+waiting for it. An output failure takes precedence and sets `error`.
+`velocity_available` and `pose_available` report the two inputs separately.
+Without a valid pose the original velocity port continues to run and the
+JSON snapshot has `available: false`. The second stream's diagnostics list
+the MotionInfo trigger and its publisher count separately from the active
+`pose_source`, its publisher count and any `pose_reason`. Cached LIO mileage
+keeps its original timestamp and carries `errors.length` when stale.
+
+`info.sampling.pose_speed_hz` counts MotionInfo-triggered snapshots in the
+last two seconds. `pose_hz`, `imu_hz` and `length_hz` count distinct sample
+timestamps observed in those snapshots. With MotionInfo at 20 Hz and no LIO,
+`pose_speed_hz` can be 20 while `pose_hz` and `length_hz` are both zero.
+
+- `available` requires fresh position, attitude and measured velocity.
+  Position and RPY come from two consecutive valid odometry samples.
+  If `available` is false while `position` is populated, check
+  `errors.speed`. Check `imu.available` separately for the body IMU.
+  `mode` and `body_height` remain null in this snapshot.
+- A snapshot can have `available: true` while `length` is null. Check
+  `errors.length` before using the total. If only `errors.storage`
+  reports `lio_mileage_save_failed`, the live total is still usable,
+  but a restart can lose the latest changes until a save succeeds.
+- `motion_status` is moving at a horizontal speed of at least 0.05 m/s
+  or an absolute yaw rate of at least 0.02 rad/s. These thresholds apply
+  only to the label. Missing speed yields unknown.
+- The driver listens for existing `/LIO_ODOM` and `/LIO_ODOM_HIGH_FREQUENCY`
+  streams. It never calls `/LIO_ENABLE` or subscribes to `/ODOM` for this card.
+  Both LIO streams accept native `map` with an empty child, or `odom` or `lio_odom` with
+  child `base_link`. The driver checks the native clock against MotionInfo.
+  Snapshot timestamps use receipt time on the driver host. Map localization
+  alone does not start the LIO reader. Without a fresh LIO pose, `position`,
+  `rpy` and `displacement` are null and velocity keeps updating.
+- Pose and speed expire after 500 ms. The body IMU expires after 250 ms.
+  When MotionInfo stops, the timer emits one invalid snapshot after expiry.
+  It retains the last mileage with its original sample time and an error.
+  The next MotionInfo sample rearms the notice. Polling `info` still reports
+  the current age. The first port only publishes on MotionInfo.
+
+### Compare mileage and displacement
+
+In **监控 → 日志**, record `length`, `position` and
+`displacement.origin.stamp_ms` at each stop. Use samples with fresh pose
+and mileage and no `errors.length`. The total can include earlier trips.
+Subtract the starting `length` to measure the current trip.
+
+The table shows approximate readings for a 1 m outbound leg and a 1 m
+return on level ground, starting at the current LIO segment origin.
+
+| Stop | `length` (m) | Travel since start (m) | `displacement.distance` (m) |
+| --- | ---: | ---: | ---: |
+| Start | 12.0 | 0.0 | 0.0 |
+| Turnaround | 13.0 | 1.0 | 1.0 |
+| Back at start | 14.0 | 2.0 | 0.0 |
+
+Opening the monitor does not reset the segment origin. If the trip starts
+elsewhere in the same segment, compare the first and last `position`
+coordinates to check the return point. For horizontal error in metres,
+use `hypot(x_end - x_start, y_end - y_start)`.
+
+If `length` changes during a stop, log the change separately from each
+travel leg. Compare `motion_status` and the horizontal positions across
+the stop. The label alone cannot distinguish slight movement from LIO
+position noise.
+
+Check that `displacement.origin.stamp_ms` stays the same when comparing
+distances from the origin. If LIO stops, `errors.length` reports
+`stale_lio_mileage` for a cached total. Wait for that error to clear and
+start a new measurement. Travel during the gap is excluded.
+
+- `length` sums horizontal LIO steps of at least 2 cm from the last accepted
+  point. Only one source contributes at a time. A slow movement can reach
+  this threshold across several samples. The `stationary` label does not
+  freeze the total, so a position fluctuation of 2 cm or more can also count.
+- The driver saves changes to `/opt/phanthy-motus/data/s10_pro/lio_mileage.json`
+  once a second and attempts a final save on shutdown. Shutdown waits up to
+  one second for the reader, so a slow write may leave the final increment
+  unsaved. Override the path with `S10_LIO_MILEAGE_FILE` and keep the
+  directory on a persistent volume to retain totals across deployments.
+  The adjacent `.lock` file stays on disk. Its OS lock permits a single writer.
+  If a save fails after initialization, the in-memory total keeps updating.
+  `errors.storage` reports `lio_mileage_save_failed` until a retry succeeds.
+  A restart before that retry can lose unsaved progress. If the initial total
+  cannot be read or the lock is held elsewhere, `length` stays null and
+  `lio_mileage_storage_unavailable` is reported. The driver leaves the file
+  intact. Resolve the file or lock issue before restarting the reader.
+- `displacement.distance` is the 3D distance from the current segment origin.
+  A pose gap over 500 ms, a publisher or frame change, or a clock reset
+  starts a new segment. Two consecutive valid samples establish the new
+  origin. The driver keeps the accumulated mileage and skips the gap.
+  Source and monotonic receipt intervals must agree within 200 ms.
+  A constant offset between clocks cancels out in this comparison.
+
+### Publishing cost
+
+The second output adds one CoreBridge publisher process per driver instance.
+Each output has its own one-message queue. Keeping them separate prevents
+a new JSON snapshot from replacing a pending velocity message. The driver
+enqueues the velocity first, then builds and serializes the snapshot.
+This uses additional CPU and memory. The LIO reader runs in a separate
+thread that starts only when the driver discovers a matching LIO topic.
+It keeps the latest high-rate pose with its own timestamp. Averaging
+positions across a turn would smooth the path used to compute mileage.
+
 ## Runtime
 
 The shared MCP server binds all host interfaces on port 15745. `ROS_NAMESPACE` defaults to
 `s10_pro`; output topics follow `/<namespace>/<stream>` (for example
-`/s10_pro/imu`).
-Four sensor calls use empty arguments. Start/stop/status/config lifecycle calls
-remain supported by the shared MCP bundle; stopping a card releases only its
-own subscription lease. Data is published only while the relevant input is
-fresh. Input freshness uses local monotonic receipt time, not ROS clock time.
+`/s10_pro/state/imu`).
+The IMU and odom cards share persistent robot subscriptions. Stopping either
+card leaves these feeds available to passive monitors. IMU stop cancels its
+preview timeout notice until the next start. The odom timer invalidates stale
+fields independently. Freshness uses local monotonic receipt time.
+An empty odom call returns the same status and interface as `info`.
+If either secondary publisher fails to start, the affected card advertises
+only its first port and reports the failure in `info`.
 
 Fast DDS profile selection is process-global. The robot-domain participant is
 intentionally reachable on the validated S10-facing subnet (and loopback) so it
@@ -224,6 +395,112 @@ A one-frame low-latency pipeline reconnects after stream interruption. The
 previous ROS image-topic receive path has been removed because the vendor camera service
 does not publish camera images over DDS. The final image includes the `ffmpeg`
 runtime for RTSP demuxing.
+
+## IMU outputs
+
+Both outputs share a single body `/IMU` subscription and carry JSON in
+`std_msgs/msg/String`. Opening the IMU card does not start a camera.
+
+| Index | Topic | Format | Purpose |
+| --- | --- | --- | --- |
+| 0 | `/{namespace}/state/imu` | `data/json` | Latest measurements for the dashboard, up to 30 Hz |
+| 1 | `/{namespace}/camera/rgbd/imu` | `sensor/imu` | `camera_imu`, reserved for future visual-inertial odometry (VIO) development |
+
+**查看数据流** opens the first output. In **监控**, select **最新** or **日志**
+on `…/state/imu`. The preview follows Tianyi's IMU card. A complete reading
+has four fields, in this order.
+
+```json
+{"available":true,"timestamp_ms":1793343577638,"linear_acceleration":{"x":0.0,"y":0.0,"z":9.8},"angular_velocity":{"x":0.1,"y":0.2,"z":0.3}}
+```
+
+The preview reports acceleration in m/s² and angular velocity in rad/s. It
+omits a missing or invalid vector. If neither group is usable it publishes
+`available=false` with a reason. A half-second timer reports a missing stream
+once after at least 500 ms without input. The preview uses receipt time in
+milliseconds if source time is invalid. The algorithm stream always requires
+measurement time.
+
+### Compatibility with the original IMU topic
+
+Direct ROS subscribers can keep using `/{namespace}/imu` as a ROS String.
+The driver forwards the original flat JSON including `orientation_*`,
+`angular_velocity_*`, `linear_acceleration_*`, `sec`, `nanosec` and any
+covariance arrays from the source. It uses the same body subscription and
+a separate latest-only bridge queue of depth one. Each incoming sample
+is serialized independently of the 30 Hz preview. This costs one additional
+publisher process and one serialization per sample. The compatibility topic
+is available directly over ROS and keeps the card at two visible ports.
+
+**Canvas migration.** Connections that resolve output 0 by index now receive
+`/{namespace}/state/imu`. Update consumers of flat keys such as
+`angular_velocity_z` to read `angular_velocity.z`. Consumers that need
+orientation or covariance can subscribe directly to `/{namespace}/imu`.
+The depth pose cache still reads each body measurement. The native TCP
+read actions are unchanged.
+
+On Agent Core versions without a dedicated IMU renderer, **监控** shows at most
+the first 120 characters of each algorithm message. Subscribe to the second
+topic as a ROS 2 String to inspect the full JSON. No VIO consumer or dashboard
+changes ship here.
+
+### Six-axis algorithm output
+
+The driver sends a `motus.imu/1` packet for each valid body IMU measurement.
+The first 19 fields follow the [Tianyi development branch's algorithm packet
+with both translations](https://github.com/4paradigm/phanthymotus-driver/blob/73e58c92129416aacef0100e37a9948e13f2a369/x-humanoid/tianyi2.0/rgbd_camera.py#L758-L770).
+The S10 uses its own source, frame names, clock and mount model. It appends
+`clock_mapping` with `verified: false` and `uncertainty_ns: null`. No joint
+calibration has been verified, so the packet omits `calibration_id`.
+
+A separate 40-entry nonblocking FIFO preserves order during
+short stalls. Both the angular velocity (rad/s) and the linear acceleration
+(m/s²) must be complete and finite. Per [ROS 2 sensor_msgs/Imu](https://github.com/ros2/common_interfaces/blob/humble/sensor_msgs/msg/Imu.msg),
+a zero covariance matrix means unknown uncertainty. A first element of
+`-1` in either vector's covariance marks it unavailable and prevents a
+six-axis packet. Orientation covariance has no effect on the two vectors.
+
+Both vectors come from one message and use its original ROS timestamp in nanoseconds.
+`clock_id=s10_pro_imu_ros_header` identifies the sensor time domain.
+The RTSP path timestamps the RGB image at publication. The mapping between
+image capture time and IMU source time remains unverified. Keep both separate
+from LiDAR-derived depth time. The `info` response reports this in
+`imu_status.clock_mapping` and keeps `imu_status.fusion.state` at `unavailable`.
+The driver compares source and arrival intervals. Within a driver instance,
+measurement timestamps must strictly increase, including after an outage.
+Duplicate and older samples report `duplicate_or_reordered_stamp` and leave
+the epoch and delay baseline unchanged. After a gap over 500 ms, the first
+valid newer sample starts a new epoch. If the source clock resets backwards,
+this output resumes when it passes the last accepted timestamp or when the
+driver is reinitialized.
+The 1,000 ppm drift limit is a design tolerance. A gradual increase in
+latency of up to 1 ms per second can be absorbed by the delay baseline.
+This guard never modifies the source time. The info response
+reports the current `imu_status.epoch`, input rejections (`rejected_samples`),
+and separate `sample_failures`, `encoding_failures` and `bridge_failures`
+counters. `validated_samples` counts samples that pass validation before
+encoding and enqueue. Only successful local enqueues count as `published`.
+Unexpected exceptions log their stage and type at most once per stage every
+10 seconds. A change to a rejection reason is logged at most once per
+reason every 10 seconds. The log omits the input payload.
+A downstream subscriber must check actual reception independently.
+Inspect `imu_status.fusion` on the info response before using motion with images.
+
+Two archived S10 Pro `/IMU` captures (1,203 samples each) both reported
+an empty `header.frame_id`. For this case the driver labels the assumed
+forward/left/up axes at the IMU origin as `s10_pro_imu_flu_model`.
+It also accepts `base_link` and `body` as forward/left/up. A change between
+accepted frames starts a new epoch. Any other frame stops that sample at
+the second output with `unsupported_input_frame`. Inspect the received name
+in `info.imu_status.input_frame_id`. The driver does not infer a transform
+for an unknown frame. The preview continues.
+
+The default front mount uses the [S10 manual](https://developer.deeprobotics.cn/docs/s10/guide/hardware/mechanics/)
+for positions in the body frame. The stock front optical
+frame is right/down/forward. The rotation maps source vectors to optical
+coordinates. The translation in metres is the rotated difference between
+IMU and optical centre positions. Vectors retain their source components.
+The fields `rotation_source` and `translation_source` identify these choices.
 
 ## Front-camera completed depth
 
