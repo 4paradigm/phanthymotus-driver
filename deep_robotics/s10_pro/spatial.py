@@ -50,7 +50,7 @@ class S10ControlledSpatialPlugin:
         "start_mapping": (["map_name"],
                           "Start mapping while stationary in normal mode and basic gait. Check LiDAR/IMU and plan a loop."),
         "stop_mapping": ([], "Stop mapping and verify the saved map."),
-        "tag_place": (["name", "description"], "Tag the current localized pose. Existing names are not replaced."),
+        "tag_place": (["name", "description"], "Tag the live SLAM pose during mapping or the localized pose afterwards. Existing names are not replaced."),
         "untag_place": (["name"], "Remove a tag from the current map."),
         "list_tags": ([], "List current map tags with relative positions when localized."),
         "list_maps": ([], "Show map storage, saved maps and the verified active map."),
@@ -85,6 +85,8 @@ class S10ControlledSpatialPlugin:
         self._dispatch_lock = threading.Lock()
         self._cancel_epoch = 0
         self._mapping_before = None
+        self._pending_tags = {}
+        self._pending_frame = None
         self._tags = {"maps": {}}
         self._tag_load_error = False
         self._navigation_timeout = max(10, math.ceil(float(config.get("navigation_task_timeout", 180))) + 10)
@@ -463,7 +465,51 @@ class S10ControlledSpatialPlugin:
         finally:
             self._spatial_lock.release()
 
+    def _mapping_tags(self, action, args):
+        tags = self._pending_tags
+        if action == "list_tags":
+            entries = [self._tag_entry(k, v, None) for k, v in sorted(tags.items())]
+            return dict(ok=True, pending=True, tag_count=len(tags), tag_names=sorted(tags), tags=entries)
+        name = args.get("name")
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 64:
+            return dict(ok=False, code="INVALID_ARGUMENT")
+        name = name.strip()
+        if name in tags:
+            return dict(ok=False, code="TAG_EXISTS")
+        if self._tag_load_error:
+            return dict(ok=False, code="PERSISTENCE_FAILED")
+        monitor = getattr(self, "_map_monitor", None)
+        sample = monitor.mapping_sample() if monitor else None
+        if not sample:
+            return dict(ok=False, code="POSE_UNAVAILABLE", error="Wait for matching SLAM odometry")
+        frame, (x, y, yaw) = sample
+        if self._pending_frame and frame != self._pending_frame:
+            return dict(ok=False, code="FRAME_CHANGED")
+        tag = dict(x=x, y=y, z=0., yaw_degrees=math.degrees(yaw),
+                   updated_at=time.time(), description=str(args.get("description") or ""))
+        self._pending_frame = frame
+        self._pending_tags = {**tags, name: tag}
+        return dict(ok=True, status="pending", pending=True, name=name,
+                    pose=self._public_pose(tag), frame_id=frame)
+
+    def _finish_mapping_tags(self, result):
+        pending = self._pending_tags
+        if not pending:
+            return
+        name = result.get("map_name")
+        maps = self._tags["maps"]
+        if (result.get("ok") and name and not pending.keys() & maps.get(name, {}).keys()
+                and self._commit_tags(name, {**maps, name: {**maps.get(name, {}), **pending}})):
+            result["saved_tags"] = sorted(pending)
+        else:
+            result.update(tag_error="TAGS_NOT_COMMITTED", unsaved_tags=pending,
+                          tag_frame=self._pending_frame)
+        self._pending_tags = {}
+        self._pending_frame = None
+
     def _dispatch_spatial(self, action, args):
+        if self._mapping_before is not None and action in ("tag_place", "list_tags"):
+            return self._mapping_tags(action, args)
         if action in self.GOAL_ACTIONS | {"tag_place", "localize"} and self.navigation is None:
             return {"ok": False, "code": "UNAVAILABLE", "error": "native navigation is unavailable"}
         if (action not in {"list_tags", "untag_place", "stop_mapping"}
@@ -570,6 +616,7 @@ class S10ControlledSpatialPlugin:
                 else:
                     result.update(ok=True, status="stopped",
                                   message="地图已保存，未请求激活" if no_activate else "地图已保存并激活")
+                self._finish_mapping_tags(result)
             return result
         return None
 

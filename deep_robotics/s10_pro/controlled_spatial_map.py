@@ -20,11 +20,12 @@ def valid_name(name):
             and "\\" not in name)
 
 
-def tags_for(spatial, name):
+def tags_for(spatial, name, pending=False):
     if spatial._tag_load_error:
         return []
     tags = []
-    for key, value in sorted(spatial._tags["maps"].get(name, {}).items()):
+    source = spatial._pending_tags if pending else spatial._tags["maps"].get(name, {})
+    for key, value in sorted(source.items()):
         try:
             tag = spatial._tag_entry(key, value, None)
             yaw = tag.get("yaw", 0.)
@@ -196,6 +197,14 @@ class ControlledSpatialMapPlugin:
             with self._lock:
                 if self._mapping:
                     self._frame_poses[frame] = (time.monotonic(), frame, pose)
+
+    def mapping_sample(self):
+        with self._lock:
+            if not self._running or not self._mapping or not self._cloud:
+                return None
+            frame = self._cloud[1]["frame_id"].lstrip("/")
+            pose = self._mapping_pose(frame)
+            return (frame, pose) if pose else None
 
     def _mapping_pose(self, frame):
         sample = self._frame_poses.get((frame or "").lstrip("/"))
@@ -407,7 +416,7 @@ class ControlledSpatialMapPlugin:
             generation, mapping = self._generation, self._mapping
             payload, info = self._cloud
             name, maps, pose = self._selected, self._maps, self._pose()
-            tags = next((m["tags"] for m in maps if m["name"] == name), []) if not mapping else []
+            tags = next((m["tags"] for m in maps if m["name"] == name), []) if not mapping else tags_for(self.spatial, name, pending=True)
             status = ("mapping" if mapping else
                       "localized" if pose else "idle")
             metadata = dict(info, maps=maps, tags=tags, map_status=status, point_source=info["source"],

@@ -289,3 +289,22 @@ def test_retry_then_pose_timeout_and_loss(card):
     assert card._pose() == (1, 2, 0)
     card._poll_pose()
     assert card._pose() is None
+
+
+def test_mapping_tag_isolated_until_verified_save(card):
+    ctl = card.spatial
+    ctl._mapping_before = ({"A"}, "A", True)
+    card.live("survey")
+    assert ctl.dispatch("tag_place", {"name": "door"})["code"] == "POSE_UNAVAILABLE"
+    card._cloud = encode_mapping(message(), "survey", 10)
+    card._frame_poses["map"] = (time.monotonic(), "map", (2., 4., math.pi/2))
+    assert ctl.dispatch("tag_place", {"name": "door"})["pending"]
+    assert ctl.dispatch("tag_place", {"name": "door"})["code"] == "TAG_EXISTS"
+    assert ctl.dispatch("list_tags", {})["tag_names"] == ["door"]
+    assert "door" not in ctl._tags["maps"]["A"]
+    ctl._run_drmap = Mock(return_value={"ok": True})
+    ctl._commit_tags = Mock(return_value=True)
+    assert ctl.dispatch("stop_mapping", {})["saved_tags"] == ["door"]
+    target, maps = ctl._commit_tags.call_args.args
+    assert target == "B" and maps["B"]["door"]["yaw_degrees"] == pytest.approx(90)
+    assert "B1" in maps["B"] and "door" not in maps["A"]
