@@ -30,7 +30,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 DEVICE_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = DEVICE_DIR.parent.parent
@@ -243,7 +243,7 @@ FULL_PLUGINS = {
                                      f"{os.getpid()}" / "state.json")},
     "vision_capture": {"enabled": True},
     "mc_mode": {"enabled": True},
-    "loco": {"enabled": True}, "arm_control": {"enabled": True},
+    "loco": {"enabled": True}, "loco_servo": {"enabled": True}, "arm_control": {"enabled": True},
     "hand_control": {"enabled": True}, "head_control": {"enabled": True},
     "waist_control": {"enabled": True},
     "motion_play": {"enabled": True}, "tts": {"enabled": True},
@@ -819,7 +819,7 @@ class ToolInventoryTests(unittest.TestCase):
         plugins, _ = build_bundle_plugins(config)
         by_name = {d["name"]: d["type"] for d in tool_definitions(plugins)}
         expected_actuators = {
-            "mc_mode", "loco", "arm_control", "hand_control", "head_control",
+            "mc_mode", "loco", "loco_servo", "arm_control", "hand_control", "head_control",
             "waist_control", "motion_play", "tts", "speaker",
             "face_play", "controlled_spatial", "spatial_map", "auto_charging",
             "vision_capture",
@@ -896,7 +896,7 @@ class ToolInventoryTests(unittest.TestCase):
                                                 "camera_chest_front_d457_depth"])
 
     def test_jazzy_relay_camera_subscriptions_use_media_executor(self):
-        from unittest.mock import patch
+        from unittest.mock import Mock, patch
 
         class InvalidHandle(Exception):
             pass
@@ -1063,10 +1063,11 @@ class ToolInventoryTests(unittest.TestCase):
         depth_pub = nodes.core.publishers[f"/{nodes.namespace}/camera_chest_front_d457_depth"]
 
         import numpy as np
-        h, w = 4, 6
-        depth = np.arange(h * w, dtype=np.uint16)
+        h, w = 480, 848
+        depth = np.arange(h * w, dtype="<u2").reshape(h, w)
         msg = FakeMsg()
         msg.height, msg.width, msg.encoding, msg.data = h, w, "16UC1", depth.tobytes()
+        msg.step, msg.is_bigendian = w * 2, False
         depth_cb(msg)
         self.assertTrue(depth_pub.first_publish.wait(1), "timed out waiting for depth frame")
         self.assertEqual(len(depth_pub.published), 1, "depth frame must be compressed and published")
@@ -1076,6 +1077,7 @@ class ToolInventoryTests(unittest.TestCase):
         expected = device.a3_cameras.depth_to_contract(depth.reshape(h, w))
         self.assertEqual(zlib.decompress(out.data), np.ascontiguousarray(expected).tobytes())
         self.assertEqual(len(zlib.decompress(out.data)), 640 * 480 * 2)
+        self.assertIs(out.header, msg.header)
 
     def test_camera_encoder_skips_unknown_encoding(self):
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -2563,6 +2565,88 @@ class RpcDispatchTests(unittest.TestCase):
         frames = self._loco_payloads()
         self.assertGreater(frames[0]["data"]["lateral_velocity"], 0)
         self.assertEqual([f["data"]["lateral_velocity"] for f in frames[1:]], [0])
+
+    def test_loco_servo_callback_drives_the_existing_publisher_backend(self):
+        from agibot.A3.simulate_navi import command_message
+
+        loco = self.plugins["loco"]
+        nodes = Mock()
+        card = device.LocoServoPlugin(nodes, acceleration=loco.ACCEL, motion=loco)
+        self.addCleanup(card.stop)
+        self.assertEqual(card.dispatch("start", {"input_topic": "/test/velocity"})["state"], "running")
+        receive = nodes.core.create_subscription.call_args.args[2]
+        now_ms = int(time.time() * 1000)
+        message = command_message(1, (0.1, 0, 0, 0, 0, 0.2), now_ms, now_ms - 40)
+        receive(types.SimpleNamespace(data=json.dumps(message)))
+        self.assertEqual(card.dispatch("info", {})["last"]["verdict"], "clamped")
+        self._wait_until(lambda: any(f["data"]["forward_velocity"] > 0 for f in self._loco_payloads()))
+        card.dispatch("stop", {})
+        self._wait_until(lambda: loco._thread is None)
+        self.assertEqual(self._loco_payloads()[-1]["data"]["forward_velocity"], 0.0)
+
+    def test_loco_servo_backend_brakes_when_the_command_lease_expires(self):
+        loco = self.plugins["loco"]
+        captured = self._capture_notifications()
+        owner = loco.open_velocity_stream()
+        with self.assertRaisesRegex(RuntimeError, "未空闲"):
+            loco.open_velocity_stream()
+        self.assertEqual(loco.dispatch("move", {"vx": 0.1, "duration": 1})["code"], "BUSY")
+        loco.submit_velocity_stream(owner, (0.15, 0, 0, 0, 0, 0.2), time.monotonic() + 0.25)
+        self._wait_until(lambda: any(f["data"]["forward_velocity"] > 0 for f in self._loco_payloads()))
+        self._wait_until(lambda: loco._thread is None)
+        frames = [f["data"] for f in self._loco_payloads()]
+        self.assertTrue(any(f["angular_velocity"] > 0 for f in frames))
+        self.assertTrue(all(f["forward_velocity"] == 0 and f["angular_velocity"] == 0
+                            for f in frames[-loco.STOP_FRAMES:]))
+        self.assertEqual(captured, [])
+        with self.assertRaisesRegex(RuntimeError, "未持有"):
+            loco.submit_velocity_stream(owner, (0.1, 0, 0, 0, 0, 0), time.monotonic() + 0.1)
+        self.assertEqual(loco.dispatch("move", {"vx": 0.1, "duration": 1})["state"], "accepted")
+
+    def test_posture_block_revokes_idle_servo_before_first_command(self):
+        loco = self.plugins["loco"]
+        owner = loco.open_velocity_stream()
+        self.assertTrue(loco.block("posture transition"))
+        loco.unblock()
+        with self.assertRaises(RuntimeError):
+            loco.submit_velocity_stream(owner, (0.1, 0, 0, 0, 0, 0), time.monotonic() + 0.2)
+        self.assertEqual(self._loco_payloads(), [])
+
+    def test_loco_servo_idle_zero_does_not_wait_for_motion_state(self):
+        loco = self.plugins["loco"]
+        owner = loco.open_velocity_stream()
+        now = loco._state_at + loco.MONITOR_S + 1.0
+        state_at = loco._state_at
+
+        def slow_motion_state(*args, **kwargs):
+            nonlocal now
+            now += 0.407
+            return {"action": "MOTION", "status": "RUNNING"}
+
+        with patch.object(device, "time", types.SimpleNamespace(monotonic=lambda: now)), \
+                patch.object(device, "_mc_info", side_effect=slow_motion_state) as motion_state:
+            loco.submit_velocity_stream(owner, (0, 0, 0, 0, 0, 0), now + 0.16)
+            motion_state.assert_not_called()
+            self.assertEqual(loco._state_at, state_at)
+            self.assertIsNone(loco._thread)
+
+            with self.assertRaisesRegex(RuntimeError, "速度指令在校验时已过期"):
+                loco.submit_velocity_stream(owner, (0.03, 0, 0, 0, 0, 0), now + 0.16)
+            motion_state.assert_called_once_with(loco.nodes.rpc, timeout=loco.MONITOR_RPC_TIMEOUT_S)
+            self.assertIsNone(loco._thread)
+            self.assertEqual(self._loco_payloads(), [])
+
+    def test_loco_servo_backend_rejects_firmware_limit_and_honors_loco_stop(self):
+        self.transport.responses["MotionControlMotionService/GetVelocityLimitValue"] = {
+            "vel_limit_value": dict(FIRMWARE_VEL_LIMITS, angular_velocity_limit_max=0.1)}
+        loco = self.plugins["loco"]
+        owner = loco.open_velocity_stream()
+        with self.assertRaisesRegex(ValueError, "超出"):
+            loco.submit_velocity_stream(owner, (0, 0, 0, 0, 0, 0.2), time.monotonic() + 0.2)
+        self.assertEqual(self._loco_payloads(), [])
+        loco.dispatch("stop_move", {})
+        with self.assertRaisesRegex(RuntimeError, "未持有"):
+            loco.submit_velocity_stream(owner, (0.1, 0, 0, 0, 0, 0), time.monotonic() + 0.2)
 
     def test_loco_move_publishes_full_navigation_channel(self):
         loco = find_plugin(self.plugins, "loco")
@@ -7323,6 +7407,7 @@ class RelayDepthContractTests(unittest.TestCase):
         depth = np.random.default_rng(2).integers(1, 9000, (height, width), dtype=np.uint16)
         msg = FakeMsg()
         msg.width, msg.height, msg.step, msg.data = width, height, width * 2, depth.tobytes()
+        msg.encoding, msg.is_bigendian = "16UC1", False
         out = self.relay._encode_image(msg, "chest_front_d457_depth")
         payload = np.frombuffer(zlib.decompress(bytes(out.data)), dtype=np.uint16)
         self.assertEqual(payload.size, 640 * 480)
@@ -7339,6 +7424,7 @@ class RelayDepthContractTests(unittest.TestCase):
         rows[:, :width * 2] = np.arange(width * height, dtype=np.uint16).reshape(height, width).view(np.uint8)
         msg = FakeMsg()
         msg.width, msg.height, msg.step, msg.data = width, height, step, rows.tobytes()
+        msg.encoding, msg.is_bigendian = "16UC1", False
         out = self.relay._encode_image(msg, "waist_front_d415_depth")
         payload = np.frombuffer(zlib.decompress(bytes(out.data)), dtype=np.uint16)
         self.assertEqual(payload.size, 640 * 480)
