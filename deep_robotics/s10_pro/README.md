@@ -163,7 +163,7 @@ reports the stop error. `info` reports effective settings, the descriptor,
 accepted/dry-run/refused counters and the last command verdict/output. Settings
 persist across stop/start; canvas/deployment configuration supplies them again
 after container recreation. `loco_servo` in config.yaml contains the defaults.
-The `navigation.route` action sends a sequence of up to 64 vendor `Item` targets
+The `controlled_spatial.route` action sends a sequence of up to 64 vendor `Item` targets
 in one native task request; each point has map coordinates, yaw, and point type,
 while the route shares gait, speed, direction, obstacle, and navigation mode.
 ACP assigns `base` to `loco`, `loco_servo`, navigation, and charging, and `map`
@@ -746,6 +746,31 @@ locators. Jetson therefore cannot discover them through the physical subnet,
 even in domain 0 with compatible sensor QoS. Changing Jetson subscriber QoS or
 silently choosing `/ALIGNED_POINTS` cannot fix that publishing boundary.
 
+## Controlled spatial map sensor
+
+Use the `spatial_map` actuator for interactive map viewing. Choose `list_maps`
+to find a map, `select_map` for a 2D grid or 3D point cloud, or `show_robot`
+to follow the localized robot. The Monitor sensor remains available separately.
+
+Add `controlled_spatial_map` to Monitor. Like G1 it publishes a single v3
+`sensor/mapping` stream on `/<namespace>/controlled_spatial/map`. It combines
+registered SLAM clouds or a saved map with map-scoped tags and a verified
+robot pose. `pose_available=false` means the header origin is a placeholder.
+The control card retains its live JPEG preview during mapping.
+
+| Action | Effect |
+| --- | --- |
+| `start`, `refresh`, `info`, `stop` | Start the stream, resync, inspect status or stop the viewer. |
+| `list_maps` | List verified S10 maps and local cloud recordings with their tags. |
+| `select_map` | Preview an exact `map_name` without changing localization. Saved PCD and projected occupancy grids work without a live cloud. |
+| `save_cloud` | Snapshot the current point buffer to the viewer's local cache. |
+| `record_cloud`, `stop_record_cloud` | Collect registered points under `map_name` and save on stop. Set `overwrite=false` to protect an existing recording. |
+
+The cache defaults to `/opt/phanthy-motus/data/s10_pro/controlled_spatial_clouds`
+and can be redirected with `S10_MAP_CLOUD_DIR`. A recording never changes
+the NOS map or the navigation target. Use `controlled_spatial` for actual
+mapping, localization, tagging and navigation.
+
 ## Image and deployment
 
 Build with the repository's normal driver build workflow. `driver.yaml` declares
@@ -810,15 +835,17 @@ fail closed. The vendor's body-mapping guide documents a recommended maximum
 area of `50m x 50m`, a static environment, a loop-closure route, unobstructed
 LiDAR, online LiDAR/IMU, and a stationary standing robot in normal mode, agile
 mode, basic gait before mapping starts. `controlled_spatial` exposes `map_disk`,
-`map_list`, and read-only `mapping_status`, plus confirmed `map_activate`,
-`map_apply`, `mapping_start`, and `mapping_stop`. The guide documents
+`list_maps`, and read-only `mapping_status`, plus confirmed `map_activate`,
+`load_map`, `start_mapping`, and `stop_mapping`. The guide documents
 `drmap map activate MAP_NAME` after mapping and `drmap map apply MAP_NAME`
 followed by a localization restart when switching an existing map; the card
-preserves those two workflows separately. Start accepts an optional map name,
-`no_activate`, and
-`no_rviz`, matching the documented `drmap mapping start` options. A map started
-with `no_activate` can later be activated through the card's confirmed
-`map_activate` action.
+preserves those two workflows separately. The canvas exposes an optional map
+name and the safety-preserving `no_activate` option for `start_mapping`;
+execution is the operator's acknowledgement of
+the documented stationary posture, sensor, and route preconditions. Mapping
+starts with the normal activation and RViz defaults. `stop_mapping` has no
+extra confirmation field; execute it only when intentionally ending the
+current mapping session.
 Stopping mapping is documented to restart localization automatically; status
 uses `drmap mapping status` plus both systemd services and
 `/tmp/mapping_path.env` for operator verification. The vendor CLI has no
@@ -842,6 +869,62 @@ status, start options, and result files. `controlled_spatial` combines those
 documented operations with driver-managed tags because the vendor CLI does not
 expose a tag API.
 
+### Using controlled_spatial
+
+The canvas follows the [Tianyi 2.0 spatial card](../../x-humanoid/tianyi2.0/controlled_spatial.py)
+for shared operations. The S10 uses `confirm=true` for changes to maps, tag
+deletion, localization reset, navigation and cancellation. The S10 firmware
+does not expose Tianyi's map unloading, virtual tracks, walls, areas or
+artifact POIs through this integration. Existing clients can still dispatch
+`mapping_start`, `mapping_stop`, `map_list`, `map_apply`, `map_delete`, `cancel`
+and the raw `pose` query. Use the following names for new workflows.
+
+- Check `list_maps` and `mapping_status` first. The active NOS entry must be valid
+  and agree with the active flag. The driver reads the current inventory on card
+  start, on tag operations and before navigation. It does not infer a map from a
+  requested prefix or an old tag file. Unscoped legacy tags remain under
+  `active` and are not silently moved to the current map.
+- `list_tags` puts `tag_count` and `tag_names` first for small canvas previews.
+  `tag_summary` includes distance (meters) and bearing when localized; `tags` retains full details.
+- `list_maps` puts `active_map`, `map_count` and `map_summary` before full
+  `maps` and `data` details. Successful lists omit duplicate raw command output.
+  After a successful stop command, `map_name`, `saved` and `activated` report
+  the verified result; null means unknown, not a confirmed failure.
+- `start_mapping` snapshots valid maps. `stop_mapping` returns `new_maps` and
+  `active_map`. `no_activate=true` preserves the previously active map;
+  `no_rviz` is not exposed by the canvas.
+  If activation or the newly saved map cannot be verified, check `list_maps` and
+  `mapping_status` before retrying. A command may already have taken effect.
+- Use `load_map` for an existing map. `delete_map` removes a map's tags only
+  after checking that the inactive map disappeared from the inventory.
+- Check `get_pose` against the [S10 localization protocol](https://developer.deeprobotics.cn/docs/s10/interfaces/navigation/localization/).
+  Tag creation and navigation require finite pose data, `Location=0` and
+  `Relocation` idle (1) or successful (2). The returned yaw is in radians.
+  `get_localization_quality` scales valid S10 confidence from 0–1 to 0–100.
+  A lost fix cannot supply a pose or quality. This score is informational.
+  When localization is lost, verify the map and use the operator-confirmed
+  `localize` action with a known map pose. Do not infer the pose from a lost fix.
+- Use `tag_place` at a known localized location. The canvas does not expose an
+  overwrite control; a duplicate name returns `TAG_EXISTS` and leaves the old
+  point unchanged. Check `list_tags` after switching maps. Tagging during
+  mapping remains blocked because the driver has no verified map-frame SLAM
+  pose source for that session; stop mapping and wait for valid localization
+  before saving points.
+  `list_tags` includes yaw in radians and, when localized, distance in meters
+  and bearing relative to the robot. `untag_place` removes one tag by name.
+- `navigate_to_tag` takes `tag_name`. Both `navigate_to_*` actions use free
+  navigation (mode 0) with obstacle avoidance enabled. Modes 1 and 2 require
+  virtual tracks on Tianyi and are rejected before dispatch on S10.
+  The driver maps speed ratios 0.1–0.5 (default 0.5) to low, above 0.5 and
+  below 0.7 to normal, and 0.7–1.0 to high. Native `goal` and `route` retain
+  the [vendor speed codes](https://developer.deeprobotics.cn/docs/s10/interfaces/navigation/task/)
+  (0 normal, 1 low, 2 high). `stop_nav` cancels an active task.
+- `navigate_to_pose` takes yaw in radians. Native `goal`, `route` and `localize`
+  take yaw_degrees in degrees. Wait for the ACP terminal event after an accepted
+  goal, including `navigate_to_tag` and `navigate_to_pose`. Card stop cancels a
+  goal owned by this driver. Check the actual robot state after a cancellation
+  or a communication timeout.
+
 ## Validation
 
 Run from repository root:
@@ -850,7 +933,7 @@ Run from repository root:
 python3 -m pytest -q tests/test_s10_pro_control.py tests/test_s10_pro_audio.py
 ```
 
-The latest local run passed 99 tests. Tests use synthetic messages, fake native
+Tests use synthetic messages, fake native
 TCP clients, and fake Core-domain subscribers; they do not send robot commands.
 They cover interface auto-detection, AOS/NOS separation, control confirmation,
 valid/invalid continuous-control messages, tested `loco` speed-limit parity,
