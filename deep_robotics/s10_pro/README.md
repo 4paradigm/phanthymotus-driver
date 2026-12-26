@@ -469,24 +469,26 @@ locators. Jetson therefore cannot discover them through the physical subnet,
 even in domain 0 with compatible sensor QoS. Changing Jetson subscriber QoS or
 silently choosing `/ALIGNED_POINTS` cannot fix that publishing boundary.
 
-## Saved map monitor
+## Controlled spatial map sensor
 
-Add `map_view` to the canvas and select `start` to see the saved occupancy map
-as a JPEG tile in Monitor. Leave `map_name` empty to follow the active map, or set
-the exact name from `controlled_spatial.list_maps` to preview another saved map.
-Use `info` to check the selected map or a load error. Stop and restart to change
-the selection. The card publishes at 1 Hz and checks the NOS map every 10 seconds.
-It does not require localization, change the active map, or display live SLAM.
+Add `controlled_spatial_map` to Monitor. Like G1 it publishes a single v3
+`sensor/mapping` stream on `/<namespace>/controlled_spatial/map`. It combines
+registered SLAM clouds or a saved map with map-scoped tags and a verified
+robot pose. `pose_available=false` means the header origin is a placeholder.
+The control card retains its live JPEG preview during mapping.
 
-## Live 3D spatial map
+| Action | Effect |
+| --- | --- |
+| `start`, `refresh`, `info`, `stop` | Start the stream, resync, inspect status or stop the viewer. |
+| `list_maps` | List verified S10 maps and local cloud recordings with their tags. |
+| `select_map` | Preview an exact `map_name` without changing localization. Saved PCD and projected occupancy grids work without a live cloud. |
+| `save_cloud` | Snapshot the current point buffer to the viewer's local cache. |
+| `record_cloud`, `stop_record_cloud` | Collect registered points under `map_name` and save on stop. Set `overwrite=false` to protect an existing recording. |
 
-Add `spatial_map` to Monitor to render the active `/ACCUMULATED_POINTS_MAP`
-stream through the canvas `sensor/mapping` renderer. `list_maps` delegates to
-`controlled_spatial`; `select_map` selects only the currently active map because
-S10 does not expose saved 3D point-cloud files. The point coordinates retain the
-source PointCloud2 frame and are bounded to 80,000 points. S10 has no separate
-3D-recording, saved-cloud deletion, or trajectory-buffer endpoint, so those
-Tianyi actions return `UNSUPPORTED` rather than changing the robot's map.
+The cache defaults to `/opt/phanthy-motus/data/s10_pro/controlled_spatial_clouds`
+and can be redirected with `S10_MAP_CLOUD_DIR`. A recording never changes
+the NOS map or the navigation target. Use `controlled_spatial` for actual
+mapping, localization, tagging and navigation.
 
 ## Image and deployment
 

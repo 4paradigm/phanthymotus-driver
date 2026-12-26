@@ -18,7 +18,7 @@ cards:
   - { name: battery,     type: sensor }
   - { name: lidar_cloud, type: sensor }
   - { name: lidar_map,   type: sensor }
-  - { name: map_view,    type: sensor }
+  - { name: controlled_spatial_map, type: sensor }
   - { name: camera_rear,  type: sensor }
   - { name: camera_left,  type: sensor }
   - { name: camera_front, type: sensor }

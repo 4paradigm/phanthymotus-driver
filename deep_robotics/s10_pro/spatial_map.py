@@ -1,15 +1,20 @@
-"""Live S10 accumulated point-cloud map for the canvas mapping renderer."""
+"""Bounded S10 map conversion, G1-compatible rendering and local preview storage."""
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import math
+import os
+from pathlib import Path
 import struct
-import threading
-import time
+import tempfile
 
-from common.vendor_runtime import action_schema, tool
 from deep_robotics.s10_pro.pointcloud import convert_pointcloud
+
+MAX_POINTS = 80000
+DISPLAY_LIMIT = 16000
 
 
 def encode_mapping(message, map_name=None, max_points=80000):
@@ -27,28 +32,38 @@ def encode_mapping(message, map_name=None, max_points=80000):
     return payload, metadata
 
 
-def display_frame(payload, metadata, mode, pose):
-    import math
-    count = metadata["point_count"]
-    points = bytearray(payload[17:17 + count * 12])
-    if mode == "2D":
-        for index in range(8, len(points), 12):
-            struct.pack_into("<f", points, index, 0)
+def display_frame(payload, metadata, pose):
+    """Only display points in this packet. Never include overlays in a saved cloud."""
+    import numpy as np
+    xyz = np.frombuffer(payload, dtype="<f4", offset=17, count=metadata["point_count"] * 3).reshape(-1, 3)
+    markers = []
+    for t in metadata.get("tags", [])[:64]:
+        x, y, yaw = t["x"], t["y"], t["yaw"]
+        for i in range(32):
+            a = i * math.pi / 16
+            markers.append((x + .18*math.cos(a), y + .18*math.sin(a), .1))
+            markers.append((x, y, .05*i))
+            markers.append((x + .025*i*math.cos(yaw), y + .025*i*math.sin(yaw), .5))
+    # Keep the stock renderer's initial bounding sphere valid when changing maps.
+    guards = [(x, y, -.02) for x in (-300., 0., 300.) for y in (-300., 0., 300.) if x or y]
+    limit = DISPLAY_LIMIT - len(markers) - len(guards)
+    if len(xyz) > limit:
+        xyz = xyz[np.linspace(0, len(xyz)-1, limit, dtype=int)]
     valid = pose is not None and all(math.isfinite(v) for v in pose)
     x, y, yaw = pose if valid else (0., 0., 0.)
-    robot = dict(x=x, y=y, yaw=yaw, pose_available=valid,
-                 marker="triangle", color="#22c55e")
-    data = dict(metadata, active_map=metadata.get("map_name"), robot=robot,
-                pose_available=valid, view_mode=mode)
-    raw = json.dumps(data).encode()
-    return (struct.pack("<fffBI", x, y, -yaw, 7, count) + points
+    robot = dict(x=x, y=y, yaw=yaw, pose_available=valid)
+    data = dict(metadata, active_map=metadata.get("map_name"), robot=robot, pose_available=valid,
+                map_points=metadata["point_count"], tag_overlay_points=len(markers),
+                view_guard_points=len(guards))
+    raw = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    count = len(xyz) + len(markers) + len(guards)
+    return (struct.pack("<fffBI", x, y, -yaw, 7, count) + xyz.tobytes()
+            + np.asarray(markers + guards, dtype="<f4").tobytes()
             + struct.pack("<I", len(raw)) + raw)
 
 
 def live_grid(payload, count, pose):
     """Render measured floor and obstacle samples, leaving unseen cells gray."""
-    import io
-    import math
     import numpy as np
     from PIL import Image, ImageDraw
 
@@ -87,7 +102,6 @@ def live_grid(payload, count, pose):
 
 
 def pcd_frame(data, name, limit):
-    import io
     import numpy as np
     stream = io.BytesIO(data)
     header = {}
@@ -100,7 +114,11 @@ def pcd_frame(data, name, limit):
     if (header.get("DATA") != ["binary"] or header.get("FIELDS", [])[:3] != ["x", "y", "z"]
             or header.get("TYPE", [])[:3] != ["F"] * 3 or header.get("SIZE", [])[:3] != ["4"] * 3):
         raise ValueError("Unsupported PCD layout")
-    stride = sum(map(int, header["SIZE"]))
+    counts = list(map(int, header.get("COUNT", ["1"] * len(header["SIZE"]))))
+    sizes = list(map(int, header["SIZE"]))
+    if counts[:3] != [1, 1, 1] or len(counts) != len(sizes) or min(sizes + counts) <= 0:
+        raise ValueError("Invalid PCD fields")
+    stride = sum(n * size for n, size in zip(counts, sizes))
     count = int(header["POINTS"][0])
     if stride < 12 or count < 1 or stream.tell() + stride * count != len(data):
         raise ValueError("Invalid PCD size")
@@ -113,399 +131,109 @@ def pcd_frame(data, name, limit):
                                          point_count=len(xyz), map_name=name)
 
 
-def overlay(data, config, pose):
-    import io
-    from PIL import Image, ImageDraw
-    with Image.open(io.BytesIO(data)) as image:
-        im = image.convert("RGB")
-    x, y, theta = config["origin"]
-    v = complex(pose[0]-x, pose[1]-y) * complex(math.cos(theta), -math.sin(theta)) / config["resolution"]
-    if not (0 <= v.real < im.width and 0 <= v.imag < im.height):
-        raise ValueError("Pose outside grid")
-    yaw = pose[2] - theta
-    draw = ImageDraw.Draw(im)
-    draw.polygon([(v.real+r*math.cos(yaw+a), im.height-1-v.imag-r*math.sin(yaw+a))
-                  for r, a in ((13, 0), (9, 2.45), (9, -2.45))], fill="#22c55e", outline="#064832")
-    im.thumbnail((1280, 1280))
-    out = io.BytesIO()
-    im.save(out, "JPEG", quality=95)
-    return out.getvalue()
+def grid_frame(data, config, name, limit=MAX_POINTS):
+    """Project occupied cell centres using the saved S10 origin and rotation."""
+    import numpy as np
+    import yaml
+    from PIL import Image
+
+    spec = yaml.safe_load(config)
+    x, y, theta = map(float, spec["origin"])
+    res = float(spec["resolution"])
+    if res <= 0 or not all(map(math.isfinite, (x, y, theta, res))):
+        raise ValueError("Invalid grid origin or resolution")
+    with Image.open(io.BytesIO(data), formats=["PPM"]) as im:
+        if im.mode != "L" or im.width * im.height > 16 * 1024 * 1024:
+            raise ValueError("Invalid occupancy grid")
+        pixels = np.asarray(im)
+        threshold = float(spec.get("occupied_thresh", .65))
+        occupied = pixels > 255 * threshold if spec.get("negate") else pixels < 255 * (1 - threshold)
+        rows, cols = np.nonzero(occupied)
+    if not len(rows):
+        raise ValueError("No occupied cells")
+    step = max(1, math.ceil(len(rows) / limit))
+    dx = (cols[::step] + .5) * res
+    dy = (pixels.shape[0] - rows[::step] - .5) * res
+    xyz = np.column_stack((x + dx*math.cos(theta) - dy*math.sin(theta),
+                           y + dx*math.sin(theta) + dy*math.cos(theta), np.zeros_like(dx))).astype("<f4")
+    if not np.isfinite(xyz).all():
+        raise ValueError("Invalid grid coordinates")
+    return bytes(17) + xyz.tobytes(), dict(version=3, source="PGM", frame_id="map",
+                                         point_count=len(xyz), map_name=name)
 
 
-def saved_preview(data):
-    from deep_robotics.s10_pro.map_view import grid_jpeg
-    return grid_jpeg(data)
+def merge_cloud(previous, current):
+    """Combine partial registered frames without growing the buffer indefinitely."""
+    import numpy as np
+    if previous is None:
+        return current
+    payload, meta = current
+    if previous[1]["frame_id"] != meta["frame_id"] or previous[1]["map_name"] != meta["map_name"]:
+        raise ValueError("CLOUD_FRAME_MISMATCH")
+    parts = [np.frombuffer(buf, dtype="<f4", offset=17, count=3*m["point_count"]).reshape(-1, 3)
+             for buf, m in (previous, current)]
+    pts = np.concatenate(parts)
+    _, idx = np.unique(np.floor(pts / .06), axis=0, return_index=True)
+    if len(idx) > MAX_POINTS:
+        idx = idx[np.linspace(0, len(idx)-1, MAX_POINTS, dtype=int)]
+    return bytes(17) + pts[idx].astype("<f4", copy=False).tobytes(), dict(meta, point_count=len(idx))
 
 
-class S10SpatialMap:
-    PREFIX = "spatial_map"
-    MAX_POINTS = 80000
+class CloudCache:
+    """One atomic file per recording. The body contains only little-endian XYZ."""
 
-    def __init__(self, spatial, namespace, nodes):
-        self.spatial = spatial
-        spatial._map_monitor = self
-        self._mode = "3D"
-        self.nodes = nodes
-        topic = "/" + "/".join(filter(None, (namespace.strip("/"), self.PREFIX)))
-        self.outputs = [{"topic": topic, "format": "sensor/mapping"}]
-        self._lock = threading.Lock()
-        self._running = False
-        self._selected_map = None
-        self._image_output = {"topic": topic + "/grid", "format": "image/jpeg"}
-        self.outputs.append(self._image_output)
-        self.mapping_output = {"topic": topic.rsplit("/", 1)[0] + "/controlled_spatial/live",
-                               "format": "image/jpeg"}
-        self._monitor_pub = None
-        self._image_publisher = None
-        self._publisher = None
-        self._slam_pose = None
-        self._frame_poses = {}
-        self._slam_subs = {}
-        self._slam_timer = None
-        self._generation = 0
-        self._reset_display()
+    def __init__(self, root):
+        self.root = Path(root)
 
-    def _reset_display(self):
-        self._generation += 1
-        if getattr(self, "_preview", None):
-            self._preview.set()
-        self._preview = None
-        self._track = False
-        self._next_frame = 0.0
-        self._slam_pose = None
-        self._frame_poses = {}
-        self._pose_valid = False
-        self._primary_at = None
-        self._source = None
-        self._published_at = None
-        self._last_frame = None
-        self._last_points = 0
-        self._last_error = None
+    def path(self, name):
+        return self.root / (hashlib.sha256(name.encode()).hexdigest() + ".xyz")
 
-    def get_tool(self):
-        schema = action_schema({
-            "list_maps": ([], "List saved S10 maps."),
-            "show_robot": ([], "Show robot on the selected map when localized."),
-            "select_map": (["map_name", "view_mode"], "Show a saved 2D grid or the active 3D cloud."),
-        }, {"map_name": {"type": "string"},
-            "view_mode": {"type": "string", "enum": ["2D", "3D"],
-                          "description": "2D saved grid / 3D active point cloud"}})
-        return tool(self.PREFIX, "actuator", "S10 2D / 3D map", schema,
-                    topic_out=self.outputs)
-
-    def start(self):
-        if self.nodes is None:
-            return
-        from std_msgs.msg import UInt8MultiArray
-        if self._publisher is None:
-            self._publisher = self.nodes.bridge.create_publisher(
-                self.PREFIX, self.outputs[0]["topic"], UInt8MultiArray)
-        with self._lock:
-            if self._running:
-                return
-            self._running = True
-        self.nodes.add_lidar_map_listener(self._on_pointcloud)
-
-    def stop(self):
-        with self._lock:
-            was_running = self._running
-            self._running = False
-            self._selected_map = None
-            self._reset_display()
-        if was_running and self.nodes is not None:
-            self.nodes.remove_lidar_map_listener(self._on_pointcloud)
-
-    def _discover_mapping(self):
-        if not self._running or getattr(self.spatial, "_mapping_before", None) is None:
-            return
-        from nav_msgs.msg import Odometry
-        from sensor_msgs.msg import PointCloud2
-        from rclpy.qos import qos_profile_sensor_data
-        for topic, types in self.nodes.robot.get_topic_names_and_types():
-            if topic in self._slam_subs:
-                continue
-            key = topic.lower().split("/")[-1]
-            if key in ("odometry", "lio_odom", "lio_odometry", "mapping_odom", "laser_odom_to_init", "slam_odom") and "nav_msgs/msg/Odometry" in types:
-                kind, cb = Odometry, self._cache_odom
-            elif key in ("slam_accumulated_points_map", "slam_aligned_points", "cloud_registered", "laser_cloud_map", "cloud_map", "map_cloud", "lasercloudmap") and "sensor_msgs/msg/PointCloud2" in types:
-                kind = PointCloud2
-                def cb(msg, source=topic):
-                    if getattr(self.spatial, "_mapping_before", None) is not None:
-                        self._on_pointcloud(msg, source)
-            else:
-                continue
-            self._slam_subs[topic] = self.nodes.robot.create_subscription(
-                kind, topic, cb, qos_profile_sensor_data)
-
-    def _cache_odom(self, msg):
-        if getattr(self.spatial, "_mapping_before", None) is None:
-            return
-        p = msg.pose.pose
-        q = p.orientation
-        norm = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w
-        if not 0.98 <= norm <= 1.02:
-            return
-        yaw = math.atan2(2*(q.w*q.z + q.x*q.y), 1-2*(q.y*q.y + q.z*q.z))
-        pose = (p.position.x, p.position.y, yaw)
-        if all(math.isfinite(v) for v in pose):
-            self._slam_pose = (time.monotonic(), msg.header.frame_id.lstrip("/"), pose)
-            self._frame_poses[self._slam_pose[1]] = self._slam_pose
-
-    def _mapping_pose(self, frame):
-        sample = self._frame_poses.get((frame or "").lstrip("/"))
-        if sample and frame and sample[1] == frame.lstrip("/") and time.monotonic() - sample[0] <= 1:
-            return sample[2]
-        return None
-
-    def live(self, name, mode):
-        self.start()
-        with self._lock:
-            self._reset_display()
-            self._mode = mode
-            self._selected_map = name
-        if getattr(self.spatial, "_mapping_before", None) is not None and self._slam_timer is None:
-            self._slam_timer = self.nodes.robot.create_timer(2.0, self._discover_mapping)
-
-    def dispatch(self, action, args):
-        if action == "show_robot":
-            with self._lock:
-                selected = self._selected_map
-                mode = self._mode
-                generation = self._generation
-            mapping = getattr(self.spatial, "_mapping_before", None) is not None
-            if not mapping:
-                active = self.spatial.dispatch("list_maps", {}).get("active_map")
-                if not active or (selected and selected != active):
-                    return {**self._info(), "ok": False, "code": "MAP_NOT_ACTIVE",
-                            "active_map": active, "pose_available": False,
-                            "error": "Load the selected map with controlled_spatial.load_map to locate the robot."}
-                if not selected:
-                    self.live(active, mode)
-                else:
-                    with self._lock:
-                        if self._preview and generation == self._generation:
-                            self._track = True
-                    pose = self.spatial.dispatch("get_pose", {})
-                    if not pose.get("ok"):
-                        return {**self._info(), "ok": False, "pose_available": False,
-                                "code": pose.get("code", "POSE_UNAVAILABLE"),
-                                "error": pose.get("error", "Waiting for localization")}
-                    with self._lock:
-                        if self._generation != generation:
-                            return {"ok": False, "code": "SELECTION_CHANGED"}
-                        self._track = True
-            return self._info()
-        if action in (self.PREFIX, "start", "refresh"):
-            self.start()
-            return self._info()
-        if action == "stop":
-            self.stop()
-            return self._info()
-        if action == "info":
-            return self._info()
-        if action == "list_maps":
-            return self.spatial.dispatch("list_maps", {})
-        if action == "select_map":
-            name = args.get("map_name")
-            result = self.spatial.dispatch("list_maps", {})
-            maps = result.get("maps", []) if isinstance(result, dict) else []
-            if not isinstance(name, str) or not any(
-                    isinstance(item, dict) and item.get("name") == name for item in maps):
-                return {"ok": False, "code": "NOT_FOUND", "error": "unknown map_name"}
-            preview = None
-            active = result.get("active_map") == name
-            mode = args.get("view_mode") or ("3D" if active else "2D")
-            if mode not in ("2D", "3D"):
-                return {"ok": False, "code": "INVALID_ARGUMENT", "error": "Choose 2D or 3D"}
-            if mode == "3D":
-                try:
-                    _, data = self.spatial.saved_grid(name, "full_cloud.pcd")
-                    preview = pcd_frame(data, name, self.MAX_POINTS)
-                except (ValueError, OSError, KeyError, IndexError, TypeError) as exc:
-                    if not active:
-                        return {"ok": False, "code": "CLOUD_UNAVAILABLE", "error": str(exc)}
-                    self.live(name, mode)
-                    return {"ok": True, "selected_map": name, "source_warning": str(exc), **self._info()}
-            else:
-                try:
-                    actual, data = self.spatial.saved_grid(name)
-                    if actual != name:
-                        raise ValueError("MAP_MISMATCH")
-                    preview = (saved_preview(data), data)
-                except (ValueError, OSError, SyntaxError) as exc:
-                    return {"ok": False, "code": "GRID_UNAVAILABLE", "error": str(exc)}
-            if self.nodes is None:
-                return {"ok": False, "code": "ROS_UNAVAILABLE"}
-            self.start()
-            with self._lock:
-                if self._selected_map != name or self._preview or preview:
-                    self._reset_display()
-                    self._selected_map = name
-                if preview:
-                    from sensor_msgs.msg import CompressedImage
-                    if self._image_publisher is None:
-                        self._image_publisher = self.nodes.bridge.create_publisher(
-                            self.PREFIX, self._image_output["topic"], CompressedImage)
-                    self._mode = mode
-                    self._preview = threading.Event()
-                    self._last_points = 0
-                    self._last_frame = "preview"
-                    threading.Thread(target=self._repeat_preview,
-                                     args=(self._preview, preview, mode, name), daemon=True).start()
-            return {"ok": True, "selected_map": name, **self._info()}
-        return {"ok": False, "code": "INVALID_ACTION", "error": f"unknown action: {action}"}
-
-    def _info(self):
-        with self._lock:
-            age = None if self._published_at is None else time.monotonic() - self._published_at
-            return {"source": self._source, "pose_available": self._pose_valid and age is not None and age < 2,
-                    "mapping_topics": list(self._slam_subs),
-                    "view_mode": self._mode, "frame_age_s": age, "waiting_for_cloud": self._running and age is None,
-                    "state": "running" if self._running else "stopped",
-                    "map_name": self._selected_map, "point_count": self._last_points,
-                    "frame_id": self._last_frame, "error": self._last_error,
-                    "topic_out": [self.outputs[1 if self._mode == "2D" else 0]]}
-
-    def _repeat_preview(self, cancel, payload, mode, name):
-        import yaml
-        from sensor_msgs.msg import CompressedImage
-        from std_msgs.msg import UInt8MultiArray
-        config = None
-        # show_robot verifies the active map before enabling tracking.
-        # Refresh it outside the frame loop so SSH cannot stall the 3D stream.
-        def verify_active():
-            while not cancel.wait(2):
-                if not self._track:
+    def names(self):
+        for path in self.root.glob("*.xyz"):
+            try:
+                if path.is_symlink() or not path.is_file():
                     continue
-                try:
-                    active = self.spatial._active_map(self.spatial._map_inventory())
-                except Exception:
-                    active = None
-                if active != name:
-                    with self._lock:
-                        if self._preview is cancel:
-                            self._track = False
-                            self._pose_valid = False
-                    continue
+                with path.open("rb") as handle:
+                    name = json.loads(handle.readline(1024))["name"]
+                    if isinstance(name, str) and path == self.path(name):
+                        yield name
+            except (OSError, KeyError, TypeError, ValueError):
+                continue
 
-        if mode == "3D":
-            threading.Thread(target=verify_active, daemon=True).start()
-        while not cancel.is_set():
-            started = time.monotonic()
-            pose = None
-            error = None
-            jpeg = payload[0]
-            if self._track:
-                try:
-                    if mode == "2D" and config is None:
-                        config = yaml.safe_load(self.spatial.saved_grid(name, "occ_grid.yaml")[1])
-                    if mode == "2D" and self.spatial._active_map(self.spatial._map_inventory()) != name:
-                        raise ValueError("MAP_NOT_ACTIVE")
-                    raw = self.spatial.dispatch("get_pose", {})
-                    if not raw.get("ok"):
-                        raise ValueError(raw.get("code", "POSE_UNAVAILABLE"))
-                    pose = tuple(float(raw["pose"][k]) for k in ("x", "y", "yaw"))
-                    if mode == "2D":
-                        jpeg = overlay(payload[1], config, pose)
-                except Exception as exc:
-                    pose, error = None, str(exc)
-            if mode == "2D":
-                msg = CompressedImage()
-                msg.format, msg.data = "jpeg", jpeg
-                pub = self._image_publisher
-            else:
-                msg = UInt8MultiArray()
-                msg.data = list(display_frame(payload[0], payload[1], mode, pose))
-                pub = self._publisher
-            with self._lock:
-                if cancel is not self._preview or not self._running:
-                    return
-                try:
-                    pub.publish(msg)
-                    self._published_at = time.monotonic()
-                    self._source = "PGM" if mode == "2D" else "PCD"
-                    self._last_points = 0 if mode == "2D" else payload[1]["point_count"]
-                    self._pose_valid = pose is not None
-                    self._last_error = error
-                except Exception as exc:
-                    self._last_error = str(exc)
-            period = 0.25 if mode == "3D" and self._track else 1.0
-            cancel.wait(max(0.02, period - (time.monotonic() - started)))
+    def save(self, name, cloud, overwrite):
+        payload, meta = cloud
+        count = meta["point_count"]
+        if not 0 < count <= MAX_POINTS or meta["map_name"] != name:
+            raise ValueError("NO_CLOUD")
+        body = payload[17:17 + count*12]
+        if len(body) != count*12:
+            raise ValueError("INVALID_CLOUD")
+        self.root.mkdir(parents=True, exist_ok=True)
+        target = self.path(name)
+        header = json.dumps({"name": name, "frame": meta["frame_id"][:128]}, ensure_ascii=False).encode()
+        with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as file:
+            tmp = Path(file.name)
+            try:
+                file.write(header + b"\n" + body)
+                file.close()
+                if overwrite:
+                    os.replace(tmp, target)
+                else:
+                    os.link(tmp, target)
+            finally:
+                file.close()
+                tmp.unlink(missing_ok=True)
 
-    def _publish_monitor(self, jpeg):
-        from sensor_msgs.msg import CompressedImage
-        if self._monitor_pub is None:
-            self._monitor_pub = self.nodes.bridge.create_publisher(
-                "controlled_spatial", self.mapping_output["topic"], CompressedImage)
-        frame = CompressedImage()
-        frame.format, frame.data = "jpeg", jpeg
-        self._monitor_pub.publish(frame)
-
-    def _on_pointcloud(self, message, source=None):
-        with self._lock:
-            now = time.monotonic()
-            if not self._running or self._preview or now < self._next_frame:
-                return
-            if source and self._primary_at and now - self._primary_at < 2:
-                return
-            frame = getattr(getattr(message, "header", None), "frame_id", "")
-            if source and frame.strip("/") == "base_link":
-                return
-            self._next_frame = now + 0.35
-            generation = self._generation
-            mode = self._mode
-            map_name = self._selected_map
-        try:
-            payload, metadata = encode_mapping(message, map_name, self.MAX_POINTS)
-            if source and metadata.get("frame_id", "").strip("/") == "base_link":
-                return
-            pose = None
-            if len(payload) >= 21:
-                pose = None
-                if source:
-                    metadata["source"] = source
-                if getattr(self.spatial, "_mapping_before", None) is not None:
-                    pose = self._mapping_pose(metadata["frame_id"])
-                else:
-                    try:
-                        raw = self.spatial.dispatch("get_pose", {})
-                        candidate = raw.get("pose", raw)
-                        if raw.get("ok", True) and isinstance(candidate, dict):
-                            pose = tuple(float(candidate[k]) for k in ("x", "y", "yaw"))
-                    except Exception:
-                        pose = None
-                if mode == "2D":
-                    jpeg = live_grid(payload, metadata["point_count"], pose)
-                else:
-                    payload = display_frame(payload, metadata, mode, pose)
-            from std_msgs.msg import UInt8MultiArray
-            output = UInt8MultiArray()
-            output.data = list(payload)
-            with self._lock:
-                if generation != self._generation:
-                    return
-                if mode == "2D":
-                    from sensor_msgs.msg import CompressedImage
-                    if self._image_publisher is None:
-                        self._image_publisher = self.nodes.bridge.create_publisher(
-                            self.PREFIX, self._image_output["topic"], CompressedImage)
-                    frame = CompressedImage()
-                    frame.format, frame.data = "jpeg", jpeg
-                    self._image_publisher.publish(frame)
-                else:
-                    self._publisher.publish(output)
-                if getattr(self.spatial, "_mapping_before", None) is not None:
-                    self._publish_monitor(jpeg if mode == "2D" else
-                                          live_grid(payload, metadata["point_count"], pose))
-                self._published_at = time.monotonic()
-                self._pose_valid = pose is not None
-                self._source = source or "/ACCUMULATED_POINTS_MAP"
-                if not source:
-                    self._primary_at = self._published_at
-                self._last_points = metadata["point_count"]
-                self._last_frame = metadata["frame_id"]
-                self._last_error = None
-        except Exception as exc:
-            with self._lock:
-                if generation == self._generation:
-                    self._last_error = str(exc)
+    def load(self, name):
+        import numpy as np
+        path = self.path(name)
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as file:
+            info = json.loads(file.readline(1024))
+            body = file.read(MAX_POINTS*12 + 1)
+        if (info["name"] != name or not isinstance(info["frame"], str) or not body
+                or len(body) % 12 or not np.isfinite(np.frombuffer(body, dtype="<f4")).all()):
+            raise ValueError("INVALID_CACHE")
+        return bytes(17) + body, dict(version=3, source="cached_cloud", frame_id=info["frame"],
+                                      point_count=len(body)//12, map_name=name)
