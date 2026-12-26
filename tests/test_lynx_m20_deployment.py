@@ -137,6 +137,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         for variant in ("standard", "pro"):
             with self.subTest(variant=variant):
                 robot, core, native = Mock(), Mock(), Mock(host="10.21.31.103")
+                native.gps_report.return_value = None
                 modules = dict(imports, **{"rclpy.node": SimpleNamespace(Node=Mock(return_value=robot)),
                                           "domain_bridge": SimpleNamespace(CoreBridge=Mock(return_value=core))})
                 ros2 = SimpleNamespace(ctx_robot=object(), ctx_core=None, executor_robot=Mock(), executor_core=None)
@@ -152,7 +153,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         self.assertEqual("start", core.method_calls[-1][0])
                         base = "/lynx_m20/lynx_m20"
                         topics = [call.args[1] for call in core.create_publisher.call_args_list]
-                        for name in ("lidar", "lidar_rear", "state", "imu"):
+                        for name in ("lidar", "lidar_rear", "state", "imu", "gps"):
                             self.assertEqual(1, topics.count(f"{base}/{name}"), name)
                         self.assertEqual(1, topics.count("/lynx_m20/state/battery"))
                         self.assertTrue(set(topics).isdisjoint(f"{base}/{name}" for name in removed))
@@ -169,13 +170,13 @@ class RuntimeIntegrationTests(unittest.TestCase):
                                     if name == "joints":
                                         self.assertEqual([{"topic": f"{base}/state/joints", "format": "sensor/skeleton"}],
                                                          card["topic_out"])
-                                    if name == "imu":
-                                        self.assertEqual([{"topic": f"{base}/imu", "format": "data/json"}], card["topic_out"])
+                                    if name in ("imu", "gps"):
+                                        self.assertEqual([{"topic": f"{base}/{name}", "format": "data/json"}], card["topic_out"])
                                     start = "running" if card.get("topic_out") else "ready"
                                     for action, state in (("info", "ready"), ("start", start), ("stop", "idle")):
                                         reply = bundle.dispatch(name, {"action": action})
                                         self.assertEqual(state, reply["state"])
-                                        if name in ("joints", "imu"):
+                                        if name in ("joints", "imu", "gps"):
                                             self.assertEqual(card["topic_out"], reply["topic_out"])
                             safe_stop.assert_called_once_with(reason="command")
                         native.request.assert_not_called()
