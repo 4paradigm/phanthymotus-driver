@@ -449,7 +449,7 @@ def parse_descriptor(raw: dict) -> Descriptor:
             raise DescriptorError(
                 "descriptor.disabled_collision_pairs must be a list of [link_a, link_b] name pairs"
             )
-    if isinstance(raw.get("groups"), list):
+    if isinstance(raw.get("groups"), (list, tuple)):
         for g_raw in raw["groups"]:
             if isinstance(g_raw, dict) and "cost_tier" in g_raw and g_raw["cost_tier"] is not None:
                 ct = g_raw["cost_tier"]

@@ -693,6 +693,8 @@ class WholeBodyServo:
                 "stood_down": bool(self._sink.stats().get("stood_down", False)) if self._sink is not None else False,
                 "last_outcome": dict(self._last_outcome) if self._last_outcome else None,
             }
+            if self._urdf_pub.last_error:
+                out["urdf_error"] = self._urdf_pub.last_error
             if self._error:
                 out["error"] = self._error
         if limits_verified or self._dry_run:
@@ -861,6 +863,7 @@ class WholeBodyServo:
             self._running = False
             self._paused = False
             self._session += 1
+            stop_session = self._session
             self._sub_generation += 1
             self._stop_ev.set()
             worker = self._worker
@@ -874,7 +877,10 @@ class WholeBodyServo:
             worker.join(timeout=2.0)
         hold_err = None
         if was_live:
-            hold_err = self._hold()
+            try:
+                hold_err = self._hold(expected_session=stop_session, allow_paused=True)
+            except InterruptedError:
+                hold_err = None
             if hold_err:
                 if primary_aid is not None and hasattr(self.bundle, "pause"):
                     try:
@@ -885,7 +891,7 @@ class WholeBodyServo:
                         )
                     except Exception:
                         pass
-        self._release_leases("error" if hold_err else "stopped")
+        self._release_leases("error" if hold_err else "stopped", expected_session=stop_session)
         if sub is not None and self.node is not None and hasattr(self.node, "destroy_subscription"):
             try:
                 self.node.destroy_subscription(sub)
@@ -908,9 +914,13 @@ class WholeBodyServo:
             self._paused = True
             self._pending_cmd = None
             self._session += 1
+            pause_session = self._session
         hold_err = None
         if was_live:
-            hold_err = self._hold()
+            try:
+                hold_err = self._hold(expected_session=pause_session, allow_paused=True)
+            except InterruptedError:
+                hold_err = None
             if hold_err:
                 if primary_aid is not None and hasattr(self.bundle, "pause"):
                     try:
@@ -921,7 +931,7 @@ class WholeBodyServo:
                         )
                     except Exception:
                         pass
-        self._release_leases("error" if hold_err else "paused")
+        self._release_leases("error" if hold_err else "paused", expected_session=pause_session)
         if hold_err:
             state = getattr(self.bundle, "state", None)
             return {
@@ -1192,7 +1202,7 @@ class WholeBodyServo:
         with self._pub_lock:
             if expected_session is not None:
                 with self._lock:
-                    if not self._running or (not allow_paused and self._paused) or self._session != expected_session:
+                    if (not allow_paused and (not self._running or self._paused)) or self._session != expected_session:
                         raise InterruptedError("whole_body_servo publish superseded by pause/stop")
             if self._dry_run:
                 with self._lock:

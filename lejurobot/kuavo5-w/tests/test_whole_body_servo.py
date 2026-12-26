@@ -757,5 +757,21 @@ def test_worker_failure_hold_fenced_against_concurrent_preempt():
         with pytest.raises(InterruptedError):
             servo._hold(expected_session=release_session, allow_paused=True)
         assert bundle.ros1.published == []
+
+        # Also verify _pause() racing mark_paused() (which advances _session and clears leases)
+        # skips the stale final hold and publishes zero frames after release.
+        orig_hold = servo._hold
+
+        def _hold_after_mark_paused(*args, **kwargs):
+            servo.mark_paused()
+            return orig_hold(*args, **kwargs)
+
+        servo._paused = False
+        servo._leases = {"arms": 1, "lower_body": 2, "head": 3}
+        servo._hold = _hold_after_mark_paused
+        bundle.ros1.published.clear()
+        res = servo._pause()
+        assert res["state"] == "paused"
+        assert bundle.ros1.published == []
     finally:
         servo.close()
