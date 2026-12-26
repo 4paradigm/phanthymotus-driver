@@ -2,19 +2,37 @@
 """Franka entry point using the shared Driver runtime."""
 
 import os
+import re
+from urllib.parse import urlsplit
+from urllib.request import getproxies_environment, proxy_bypass_environment
 
 from common.vendor_runtime import run_driver
 from device import build_plugins
 
 
-if __name__ == "__main__":
-    # Core is mapped to loopback in the FR3 service. Keep local ACP callbacks
-    # direct even when the container inherits an HTTPS proxy.
-    bypass = os.environ.get("no_proxy", os.environ.get("NO_PROXY", ""))
-    if bypass != "*":
-        local = "phanthy-motus,localhost,127.0.0.1,[::1]"
-        os.environ["no_proxy"] = f"{bypass},{local}" if bypass else local
+def _bypass_core_proxy():
+    """Keep FR3 registration and ACP direct for the configured Core endpoint."""
+    proxies = getproxies_environment()
+    if not (proxies.get("https") or proxies.get("http")):
+        return
+    try:
+        core = urlsplit(os.environ.get("AGENT_CORE_URL", "https://localhost:15678"))
+        if core.scheme not in ("http", "https") or not core.hostname or core.port == 0:
+            return
+    except ValueError:
+        return
+    # Preserve IPv6 brackets and explicit ports. Never copy credentials,
+    # wildcards or extra comma-separated rules into the process environment.
+    target = core.netloc
+    if not re.fullmatch(r"[a-zA-Z0-9_.:\[\]-]+", target) or target.startswith("."):
+        return
+    if not proxy_bypass_environment(target, proxies):
+        existing = proxies.get("no", "")
+        os.environ["no_proxy"] = f"{existing},{target}" if existing else target
 
+
+if __name__ == "__main__":
+    _bypass_core_proxy()
     run_driver(
         __file__,
         driver_id="franka-fr3-driver",

@@ -52,9 +52,11 @@ Recording stops with an error if the input stalls for 0.5 seconds, equivalent
 to three frame periods at the slowest supported RGB rate of 6 Hz. This limit
 also applies when the video encoder samples fewer frames per second.
 
-At startup the FR3 driver adds the local Core alias `phanthy-motus` and
-loopback addresses to its proxy bypass list. For a custom Core hostname
-that requires a direct connection, include it in the driver's `no_proxy`.
+When an HTTP or HTTPS proxy is configured, the FR3 driver adds the Core
+endpoint from `AGENT_CORE_URL` to its process's `no_proxy` list at startup.
+Set `FRANKA_AGENT_CORE_URL` in the deployment to override the service default.
+The driver preserves existing exclusions and includes the port when specified.
+Custom Core endpoints must be reachable directly.
 
 The service puts completed files in the persistent
 `/opt/phanthy-motus/data/vision_capture/franka/fr3` directory. Core sees the

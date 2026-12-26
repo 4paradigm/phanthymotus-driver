@@ -37,21 +37,39 @@ with mock.patch.dict(sys.modules, {"hardware": hardware, "discovery": discovery}
     device = load_module("franka_test_device", "device.py")
 
 
-def test_local_core_bypasses_proxy_at_driver_startup():
-    for rules in ({}, {"NO_PROXY": "office.test"}, {"no_proxy": "office.test"},
-                  {"no_proxy": "*"}):
-        with mock.patch.dict(os.environ, {"https_proxy": "http://proxy.test", **rules}, clear=True), \
-             mock.patch.dict(sys.modules, {"device": device}), \
-             mock.patch("common.vendor_runtime.run_driver") as start:
-            runpy.run_path(str(DRIVER / "main.py"), run_name="__main__")
-            start.assert_called_once()
-            proxies = urllib.request.getproxies_environment()
-            assert proxies["https"] == "http://proxy.test"
-            for host in ("phanthy-motus:15678", "localhost", "127.0.0.1", "[::1]"):
-                assert urllib.request.proxy_bypass_environment(host, proxies)
-            assert urllib.request.proxy_bypass_environment("office.test", proxies) == bool(rules)
-            assert urllib.request.proxy_bypass_environment("remote.test", proxies) == (
-                rules.get("no_proxy") == "*")
+def _startup_proxies(**env):
+    with mock.patch.dict(os.environ, {"https_proxy": "http://proxy.test", **env}, clear=True), \
+         mock.patch.dict(sys.modules, {"device": device}), \
+         mock.patch("common.vendor_runtime.run_driver") as start:
+        runpy.run_path(str(DRIVER / "main.py"), run_name="__main__")
+        start.assert_called_once()
+        return urllib.request.getproxies_environment()
+
+
+def test_configured_core_bypasses_proxy_at_driver_startup():
+    assert urllib.request.proxy_bypass_environment("localhost:15678", _startup_proxies())
+    for endpoint in ("phanthy-motus:15678", "custom.example:18443", "other.example",
+                     "localhost", "127.0.0.1:15678", "192.0.2.1:8443", "[::1]", "[2001:db8::1]:8443"):
+        proxies = _startup_proxies(AGENT_CORE_URL=f"https://{endpoint}/core/")
+        assert urllib.request.proxy_bypass_environment(endpoint, proxies)
+        assert not urllib.request.proxy_bypass_environment("remote.test", proxies)
+        assert not urllib.request.proxy_bypass_environment("custom.example:443", proxies)
+
+
+def test_core_bypass_preserves_existing_proxy_rules():
+    for rules in ({"NO_PROXY": "office.test"}, {"no_proxy": "office.test"}, {"no_proxy": "*"}):
+        proxies = _startup_proxies(AGENT_CORE_URL="https://core.example:443", **rules)
+        assert proxies["https"] == "http://proxy.test"
+        assert urllib.request.proxy_bypass_environment("core.example:443", proxies)
+        assert urllib.request.proxy_bypass_environment("office.test", proxies)
+        assert urllib.request.proxy_bypass_environment("remote.test", proxies) == (
+            rules.get("no_proxy") == "*")
+
+
+def test_invalid_core_url_cannot_add_proxy_exceptions():
+    for url in ("", "https://[", "https://host:bad", "https://user:pass@host",
+                "https://*", "https://host,remote.test", "file://host"):
+        assert _startup_proxies(AGENT_CORE_URL=url, no_proxy="office.test")["no"] == "office.test"
 
 
 class FakeSession:
