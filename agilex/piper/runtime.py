@@ -51,6 +51,13 @@ def limits(value, count, label):
     return value
 
 
+MOTION_CARDS = frozenset({
+    "arm_control", "piper_arm", "piper_joint",
+    "piper_gripper", "piper_enable", "piper_disable",
+})
+PERMISSION_CARDS = MOTION_CARDS | frozenset({"piper_mode", "piper_standby", "piper_can"})
+
+
 class PiperRuntime:
     def __init__(self, config, namespace="piper", ros2=None, driver_factory=PiperDriver):
         self.config = config
@@ -74,6 +81,8 @@ class PiperRuntime:
         self.cancel = threading.Event()
         self.closed = False
         self.stopped_cards = set()
+        self._cancel_hooks = []
+        self._external_motion_cards = set()
         self.active_card = None
         self.active_object = None
         self.previews = Previews()
@@ -84,7 +93,8 @@ class PiperRuntime:
         self.node = None
         self.publisher = None
         self.last_image = None
-        self.motion_enabled = os.environ.get("PIPER_MOTION_ENABLED", "0") == "1"
+        self._motion_enabled = os.environ.get("PIPER_MOTION_ENABLED", "0") == "1"
+        self._permission_owner = None
         self.manual_motion_permission = False
         self.camera_enabled = os.environ.get("PIPER_CAMERA_ENABLED", "0") == "1"
 
@@ -187,13 +197,32 @@ class PiperRuntime:
             else:
                 self.stopped_cards.discard(name)
 
+    def register_cancel_hook(self, card_name, hook):
+        with self.lifecycle:
+            self._external_motion_cards.add(card_name)
+            self._cancel_hooks.append((card_name, hook))
+
+    def _cancel_hooks_locked(self, *, card_name=None, gripper_only=False):
+        # Caller holds self.lifecycle.
+        affected = False
+        matched_card = None
+        for hook_card, hook in self._cancel_hooks:
+            if card_name is not None and hook_card != card_name:
+                continue
+            if hook(gripper_only=gripper_only):
+                affected = True
+                matched_card = matched_card or hook_card
+        return affected, matched_card
+
     def request_stop(self, name=None):
         with self.lifecycle:
             if name is None:
                 self.closed = True
             else:
                 self.stopped_cards.add(name)
-            if name is None or name in {"arm_control", "piper_arm", "piper_joint", "piper_permission"}:
+            if (name is None
+                    or name in {"arm_control", "piper_arm", "piper_joint", "piper_permission"}
+                    or name in self._external_motion_cards):
                 self.revoke_manual_permission()
             if name not in {"piper_photo", "piper_status"}:
                 self.previews.invalidate()
@@ -203,6 +232,8 @@ class PiperRuntime:
                 self.previews.invalidate()
                 if self.driver is not None and self.active_card != "piper_photo":
                     self.driver.cancel_motion()
+            hook_affected, _ = self._cancel_hooks_locked(card_name=name)
+            affected = hook_affected or affected
         return {"state": "idle", "operation_stopping": affected,
                 "motor_torque_released": False,
                 "note": "Best-effort hold only; not an emergency stop. CAN loss can prevent holding."}
@@ -293,14 +324,16 @@ class PiperRuntime:
                 state = self.connected().get_state()
             except Exception:
                 self.previews.invalidate()
-                if self.driver is not None and self.active_card in {"arm_control", "piper_arm", "piper_joint", "piper_gripper", "piper_enable", "piper_disable"}:
+                if self.driver is not None and (self.active_card in MOTION_CARDS or self.active_card in self._external_motion_cards):
                     self.driver.cancel_motion()
                 raise
             observed = signature(state)
             if self.last_signature is not None and self.last_signature != observed:
                 self.previews.invalidate()
-                if (monitor and self.active_card in {"arm_control", "piper_arm", "piper_joint", "piper_gripper", "piper_enable", "piper_disable"}
-                        and self.active_action not in {"prepare", "enable", "disable", "switch_mode"}):
+                if (monitor and (self.active_card in MOTION_CARDS or self.active_card in self._external_motion_cards)
+                        and self.active_action not in {
+                            "prepare", "enable", "disable", "switch_mode", "exit_teaching_and_hold",
+                        }):
                     self.driver.cancel_motion()
             self.last_signature = observed
             return state
@@ -379,7 +412,25 @@ class PiperRuntime:
         self.require_motion_permission()
         confirm(args, "workspace_clear")
 
+    def bind_permission_owner(self, owner):
+        self._permission_owner = owner
+
+    @property
+    def motion_enabled(self):
+        if self._permission_owner is not None:
+            return self._permission_owner.motion_enabled
+        return self._motion_enabled
+
+    @motion_enabled.setter
+    def motion_enabled(self, value):
+        if self._permission_owner is not None:
+            self._permission_owner.motion_enabled = value
+        else:
+            self._motion_enabled = value
+
     def require_motion_permission(self):
+        if self._permission_owner is not None:
+            return self._permission_owner.require_motion_permission()
         if not self.motion_enabled:
             raise RuntimeError("运动许可关闭：请到「操作许可」开启本次控制；Mac USB-CAN 仍需主机授权")
 
@@ -398,11 +449,14 @@ class PiperRuntime:
             with self.lifecycle:
                 self.motion_enabled = self.manual_motion_permission = False
                 self.previews.invalidate()
-                affected = self.gate.locked() and self.active_card in {"arm_control", "piper_arm", "piper_joint", "piper_gripper", "piper_mode", "piper_enable", "piper_disable", "piper_standby", "piper_can"}
+                affected = self.gate.locked() and (
+                    self.active_card in PERMISSION_CARDS or self.active_card in self._external_motion_cards)
                 if affected:
                     self.cancel.set()
                     if self.driver is not None:
                         self.driver.cancel_motion()
+                hook_affected, _ = self._cancel_hooks_locked()
+                affected = hook_affected or affected
             return {"motion_enabled": False, "operation_stopping": affected,
                     "motor_torque_released": False, "executed": False,
                     "reminder": "运动许可已关闭；不会失能。失能仍需现场支撑确认。"}

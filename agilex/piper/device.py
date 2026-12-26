@@ -1,6 +1,7 @@
 """Ten focused cards on one shared PiPER runtime and CAN connection."""
 from dataclasses import asdict
 import math
+import os
 import time
 
 from agilex.piper.cards import TITLES, build_tools
@@ -221,6 +222,11 @@ class PiperPlugin(PiperRuntime):
                 self.cancel.set()
                 if self.driver is not None and active != 'piper_photo':
                     self.driver.cancel_motion()
+            if target in {'arm', 'gripper', 'all'}:
+                hook_affected, hook_card = self._cancel_hooks_locked(gripper_only=target == 'gripper')
+                if hook_affected:
+                    affected = True
+                    active = active or hook_card
         return {'state': 'stopping' if affected else 'idle', 'operation_stopping': affected,
                 'active_card': active, 'motor_torque_released': False,
                 'message': '已请求取消并尽力保持；请读取反馈和完成结果' if affected else '本驱动当前没有所选范围内的动作',
@@ -248,4 +254,25 @@ def build_plugins(config, namespace, ros2):
     configured = ros.get('core_domain_id', 42)
     core_domain = None if configured is None else int(configured)
     plugins.append(PiperExtCameraPlugin(namespace=namespace, domain_id=core_domain))
+    teleop_cfg = config.get('teleop_control', {})
+    if not isinstance(teleop_cfg, dict):
+        raise ValueError('teleop_control config must be a mapping')
+    enabled = teleop_cfg.get('enabled', False)
+    if type(enabled) is not bool:
+        raise ValueError('teleop_control.enabled must be a boolean')
+    if enabled:
+        if 'PIPER_TELEOP_SIDE' in os.environ:
+            print('[teleop_control] WARNING: PIPER_TELEOP_SIDE is retired; teleop_control not registered. '
+                  'Remove PIPER_TELEOP_SIDE and use one driver with teleop_control.mode: dual.', flush=True)
+        else:
+            from agilex.piper.teleop_control import TeleopControl
+
+            mode = teleop_cfg.get('mode', 'single')
+            if mode == 'dual':
+                from agilex.piper.teleop_dual import DualTeleopControl
+                plugins.append(DualTeleopControl(ros2, config, runtime))
+            elif mode == 'single' and 'arms' not in teleop_cfg:
+                plugins.append(TeleopControl(ros2, config, runtime=runtime))
+            else:
+                raise ValueError('Invalid teleop mode or arms configuration')
     return plugins
