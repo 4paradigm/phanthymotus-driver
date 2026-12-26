@@ -124,8 +124,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
         expected = {card["name"] for card in manifest["cards"]}
-        removed = {"motion_info", "errors", "capabilities", "ros_graph"}
+        removed = {"motion_info", "errors", "capabilities", "ros_graph", "device"}
         self.assertTrue(expected.isdisjoint(removed))
+        self.assertIn("hibernation", expected)
         imports = {
             "drdds.msg": SimpleNamespace(**{name: type(name, (), {}) for name in
                 ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus")}),
@@ -148,6 +149,16 @@ class RuntimeIntegrationTests(unittest.TestCase):
                         cards = bundle.get_all_tools()
                         extra = {"odometry", "navigation"} if variant == "pro" else set()
                         self.assertCountEqual(expected | extra, [card["name"] for card in cards])
+                        for plugin in plugins:
+                            if isinstance(plugin, (device.M20HibernatePlugin, device.M20MotionPlugin,
+                                                   device.M20ProNavigationPlugin)):
+                                self.assertIs(nodes, plugin.nodes)
+                        nodes.sleep_interlock = True
+                        self.assertEqual("sleep_not_cleared", bundle.dispatch("motion", {"action": "axis"})["reason"])
+                        if variant == "pro":
+                            goal = {"action": "goal", "x": 1, "y": 2, "yaw": 0}
+                            self.assertEqual("sleep_not_cleared", bundle.dispatch("navigation", goal)["reason"])
+                        nodes.sleep_interlock = False
                         core.start.assert_called_once()
                         self.assertEqual("start", core.method_calls[-1][0])
                         base = "/lynx_m20/lynx_m20"
