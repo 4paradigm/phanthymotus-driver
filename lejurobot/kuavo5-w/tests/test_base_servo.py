@@ -449,6 +449,29 @@ class BaseServoTests(unittest.TestCase):
         self.assertIsNone(self.servo._latest)
         self.assertEqual(len(self.nonzero()), 1)
 
+    def test_stale_odometry_receive_time_blocks_start_even_with_a_fresh_stamp(self):
+        self.odometry.stop()
+        self.heartbeat.stop()
+        self.bundle.upper_bridge._record_chassis_feedback({'age_s': .01, 'error': None}, time.monotonic())
+        stamp = 1_800_000_000
+        with patch.object(fixtures.sensors_module, 'time', wraps=time) as clock:
+            clock.time.return_value = stamp
+            clock.time_ns.return_value = stamp * 10**9
+            clock.monotonic.return_value = time.monotonic()
+            sample = {'child_frame_id': 'base_link', 'header': {'stamp': {'secs': stamp, 'nsecs': 0}},
+                      'twist': {'twist': {'linear': {'x': 0., 'y': 0.}, 'angular': {'z': 0.}}}}
+            self.bundle.sensors._on_odom(sample)
+            clock.monotonic.return_value += .6
+            result = self.start()
+            self.assertEqual(result['state'], 'error')
+            self.assertIn('capture=fresh', result['error'])
+            self.assertIn('receive=stale', result['error'])
+            self.assertIn('receive_age_s=0.600', result['error'])
+            self.assertIsNone(self.servo._subscription)
+            self.bundle.sensors._on_odom(sample)
+            self.assertEqual(self.start()['state'], 'ready')
+            self.assertFalse(self.ros.published or self.ros.sent_services)
+
     def test_servo_rejects_missing_stale_wrong_frame_and_moving_odometry(self):
         self.odometry.stop()
         self.assertEqual(self.start()['state'], 'error')

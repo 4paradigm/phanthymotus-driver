@@ -28,6 +28,69 @@ class SensorTests(unittest.TestCase):
             'twist': {'twist': {'linear': dict(x=vx, y=vy, z=0.),
                                 'angular': dict(x=0., y=0., z=wz)}}})
 
+    def test_servo_odometry_reports_capture_and_receive_ages_independently(self):
+        stamp = 1_800_000_000
+        with patch.object(sensors_module, 'time', wraps=time) as clock:
+            for captured_ns, received_ns, capture, receive in (
+                (0, 600_000_000, 'fresh', 'stale'),
+                (600_000_000, 0, 'stale', 'fresh'),
+                (-1, 0, 'future', 'fresh'),
+                (0, -1, 'fresh', 'future'),
+                (500_000_001, 500_000_001, 'stale', 'stale'),
+                (-3_000_000_000, 600_000_000, 'future', 'stale'),
+            ):
+                with self.subTest(captured_ns=captured_ns, received_ns=received_ns):
+                    clock.time_ns.return_value = stamp * 10**9 + captured_ns
+                    clock.time.return_value = clock.time_ns.return_value / 1e9
+                    clock.monotonic.return_value = 0.
+                    self.odom(0., 0., 0., secs=stamp)
+                    clock.monotonic.return_value = received_ns / 1e9
+                    with self.assertRaises(RuntimeError) as error:
+                        self.hub.require_servo_odometry(stationary=True, linear_limit=.24, angular_limit=.3)
+                    reason = str(error.exception)
+                    self.assertIn(f'capture={capture}', reason)
+                    self.assertIn(f'receive={receive}', reason)
+                    self.assertIn(f'capture_age_s={captured_ns / 1e9:.9f}', reason)
+                    self.assertIn(f'receive_age_s={received_ns / 1e9:.9f}', reason)
+                    self.assertIn('limit_s=0.5', reason)
+                    self.assertEqual('clock sync' in reason, capture != 'fresh')
+
+    def test_servo_odometry_never_substitutes_display_arrival_for_capture(self):
+        stamp = 1_800_000_000
+        with patch.object(sensors_module, 'time', wraps=time) as clock:
+            clock.time.return_value = stamp
+            clock.time_ns.return_value = stamp * 10**9
+            clock.monotonic.return_value = 1.
+            for offset, status in ((-3, 'stale'), (3, 'future')):
+                self.odom(0., 0., 0., secs=stamp + offset)
+                timing = self.hub._data['loco_state']['vendor']['source_timing']
+                self.assertEqual(timing['stamp_source'], 'received')
+                self.assertEqual(timing['stamp_ms'], stamp * 1000)
+                with self.assertRaisesRegex(RuntimeError, f'capture={status}'):
+                    self.hub.require_servo_odometry(stationary=False, linear_limit=.24, angular_limit=.3)
+            self.odom(0., 0., 0., secs=0)
+            with self.assertRaisesRegex(ValueError, '/odom header.stamp is invalid'):
+                self.hub.require_servo_odometry(stationary=False, linear_limit=.24, angular_limit=.3)
+
+    def test_servo_odometry_inclusive_time_and_speed_limits(self):
+        stamp = 1_800_000_000
+        with patch.object(sensors_module, 'time', wraps=time) as clock:
+            clock.time.return_value = stamp
+            clock.time_ns.return_value = stamp * 10**9
+            clock.monotonic.return_value = 1.
+            self.odom(.24, 0., -.3, secs=stamp)
+            self.hub.require_servo_odometry(stationary=False, linear_limit=.24, angular_limit=.3)
+            clock.time_ns.return_value += 500_000_000
+            clock.monotonic.return_value += .5
+            self.hub.require_servo_odometry(stationary=False, linear_limit=.24, angular_limit=.3)
+            with self.assertRaisesRegex(RuntimeError, 'linear_limit=0.01'):
+                self.hub.require_servo_odometry(stationary=True, linear_limit=.24, angular_limit=.3)
+            self.odom(.240001, 0., 0., secs=stamp)
+            with self.assertRaises(RuntimeError) as error:
+                self.hub.require_servo_odometry(stationary=False, linear_limit=.24, angular_limit=.3)
+            for field in ('vx=0.240001', 'linear_limit=0.24', 'capture_age_s=0.500', 'receive_age_s=0.000'):
+                self.assertIn(field, str(error.exception))
+
     def test_discovers_wheel_profile_and_local_model(self):
         self.hub.require_profile()
         self.assertEqual(self.hub.health()['profile']['robot_type'], 1)
