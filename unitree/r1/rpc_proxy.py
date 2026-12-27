@@ -249,7 +249,12 @@ class RpcProxy:
                     "minimum": minimum, "servo": servo, "admit_by": admit_by,
                 })
             except Full:
+                count = channel._full_count = getattr(channel, "_full_count", 0) + 1
+                if count == 1 or count % 100 == 0:
+                    print(f"[RpcProxy] queue full: {client}.{method} not enqueued "
+                          f"(seq={seq}, occurrence={count})", flush=True)
                 return None
+            channel._full_count = 0
             t0 = time.monotonic()
             if budget is not None:
                 timeout = admit_by - t0
@@ -347,7 +352,9 @@ class RpcProxy:
         return self._call_code("loco", "StopMove", servo=True)
 
     def SetVelocityBefore(self, vx, vy, omega, duration, *, deadline, minimum):
-        """Keep a Navi frame's monotonic expiry across the process boundary."""
+        """deadline and admit_by use the same host's Linux CLOCK_MONOTONIC
+        in both processes. Neither timestamp is a Unix time or sent to R1.
+        """
         return self._call_code("loco", "SetVelocity", vx, vy, omega, duration,
                                deadline=deadline, minimum=minimum, servo=True)
 

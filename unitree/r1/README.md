@@ -4,6 +4,10 @@
 
 旧版现场曾出现 `applied: 33, refused: 0` 而底盘未动的情况。排查时先看 `info.dry_run`。空跑中的 `applied` 只表示模拟应用了指令。若 `refused` 增加，再核对 `last.reason`、`posture_problem` 和停车故障。
 
+伺服 `stop_fault` 或普通移动 `loco_stop_unconfirmed` 仍为真时，`info.state` 显示 `error`。检查现场后，在对应卡片手动执行 `stop` 或 `stop_move`，核对停车回执和实际停稳情况。若 ROS 资源清理失败，`stop` 另附 `cleanup_error`，最近一次清理错误可在 `info.last_cleanup_error` 查询。清理结果不改变停车判定。
+
+旧挂载缺少 `velocity_source` 时，驱动沿用 `mcp__actucore__navi`，启动日志会提示，`info.velocity_source_defaulted` 为真。显式填写的来源不能是空值或含首尾空格。
+
 1. 驱动启动时读取 `config.yaml`。启用 `plugins.loco` 后可搜索 `loco_servo`。旧挂载缺 `enabled` 或 `dry_run` 时以空跑加载，显式关闭 `loco_servo.enabled` 或 `loco.enabled` 时不加载。画布中的空跑、仅转向和站立检查保存后立即生效。实控切换配置会先请求停车，停车未确认则整组更新失败。
 2. 将 Navi `cmd`（端口 0）连至唯一的 `control/velocity` 输入。勿连接头部输出。默认仅接受 `mcp__actucore__navi`。若用其他策略，先确认输出是底盘速度，再在驱动配置中填写 `plugins.loco_servo.velocity_source` 并重启驱动。启动后核对话题、`dry_run`、`velocity_source`、`source`、`last` 和 `last_twist`。速度顺序为前后、横向、偏航，分别用 m/s、m/s、rad/s。车身半长 0.095 m 来自原有前后尺寸，不含摆臂和跨步余量。
 3. 驱动检查来源、序号、时间戳和原始速度范围，按原限步从零开始。Navi 10 Hz 对应 200 ms 有效期，观测年龄上限 500 ms。任一剩余期限不足 150 ms 则拒绝非零速度，不延长有效期。150 ms 是工程保护下限，仍待固件实测。实控全零走独立停车路径。

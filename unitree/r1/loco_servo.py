@@ -143,6 +143,9 @@ FOOTPRINT_REAR = 0.095
 FOOTPRINT_HEIGHT = 1.23
 
 DEFAULT_EXPECTED_HZ = 10.0
+# A legacy mount can replace the packaged YAML itself. Keep the published
+# chassis source pinned even in that case, and verify both defaults in tests.
+DEFAULT_VELOCITY_SOURCE = "mcp__actucore__navi"
 MAX_HZ = 20.0
 # Generous next to an arm's 200 ms because a chassis at 0.4 m/s travels 12 cm in
 # this window, and because the upstream is a perception pipeline whose frame
@@ -311,8 +314,10 @@ class LocoServoPlugin:
         self._default_dry = self._dry_run = config.get("dry_run", True)
         # Core's head stream also carries six twist values, often without an
         # interface echo. Bind one expected producer even on the first frame.
-        self._expected_source = config.get("velocity_source", "mcp__actucore__navi")
-        if not isinstance(self._expected_source, str) or not self._expected_source.strip():
+        self._source_defaulted = "velocity_source" not in config
+        self._expected_source = config.get("velocity_source", DEFAULT_VELOCITY_SOURCE)
+        if (not isinstance(self._expected_source, str) or not self._expected_source
+                or self._expected_source.strip() != self._expected_source):
             raise ValueError("loco_servo.velocity_source 必须是非空字符串")
         # Whether a command requires the robot to be standing. Checked per
         # command rather than at start — see `_posture_problem`. Configurable
@@ -371,6 +376,7 @@ class LocoServoPlugin:
         # failure an operator has to be able to see after the stream recovers.
         self._stop_failures = 0
         self._last_stop_ret = 0
+        self._last_cleanup_error = ""
         self._fsm_problem = ""
         # -inf rather than 0: the first command must actually read the FSM.
         self._fsm_checked_at = float("-inf")
@@ -561,13 +567,10 @@ class LocoServoPlugin:
             self._sink = None
             for key, value in previous.items():
                 setattr(self, "_" + key, value)
-            node, ticker = self._sub_node, self._ticker
-            self._sub_node = self._ticker = None
             message = f"启动失败: {exc}"
-            try:
-                self._close(node, ticker)
-            except Exception as cleanup:
-                message += f"，订阅清理失败: {cleanup}"
+            cleanup_error = self._detach()
+            if cleanup_error:
+                message += f"，订阅清理失败: {cleanup_error}"
             return {"ok": False, "state": "error", "message": message}
         self._input_topic = topic
         self._source = ""
@@ -577,6 +580,8 @@ class LocoServoPlugin:
         self._running = True
         self._paused = False
         self._applied = self._holds = 0
+        if self._source_defaulted:
+            print(f"[loco_servo] velocity_source omitted, expecting {self._expected_source}", flush=True)
         return {"state": "running", "input": topic, "dry_run": self._dry_run,
                 "rotate_only": self._rotate_only, "control_interface": self._interface()}
 
@@ -609,20 +614,23 @@ class LocoServoPlugin:
             return {"state": "idle"}
         must_brake = self._stop_fault or not self._paused
         self._running = self._paused = False
+        self._restart_pending = False
         self._sink = None
         self._epoch += 1
         if must_brake and self._hold(recover_fault=self._stop_fault):
             self._stop_fault = False
-        self._close(self._sub_node, self._ticker)
-        self._sub_node = self._ticker = None
-        if self._stop_fault:
-            return self._fault_reply()
-        return {"state": "idle"}
+        cleanup_error = self._detach()
+        result = self._fault_reply() if self._stop_fault else {"state": "idle"}
+        if cleanup_error:
+            result["cleanup_error"] = cleanup_error
+        return result
 
     def _info(self):
         with self._lock:
+            loco_fault = getattr(self._loco, "stop_unconfirmed", False) is True
             return {
-                "state": ("running" if self._running and not self._paused else
+                "state": ("error" if self._stop_fault or loco_fault else
+                          "running" if self._running and not self._paused else
                           "paused" if self._running else "idle"),
                 "input": self._input_topic,
                 "dry_run": self._dry_run,
@@ -646,9 +654,11 @@ class LocoServoPlugin:
                 "last_ret": self._last_ret,
                 "stop_failures": self._stop_failures,
                 "stop_fault": self._stop_fault,
-                "loco_stop_unconfirmed": getattr(self._loco, "stop_unconfirmed", False) is True,
+                "loco_stop_unconfirmed": loco_fault,
+                "last_cleanup_error": self._last_cleanup_error,
                 "source": self._source,
                 "velocity_source": self._expected_source,
+                "velocity_source_defaulted": self._source_defaulted,
                 "restart_pending": self._restart_pending,
                 "sink": self._sink.stats() if self._sink else None,
                 "last_twist": self._last_twist,
@@ -780,9 +790,22 @@ class LocoServoPlugin:
             raise
         self._sub_node, self._ticker = node, ticker
 
-    def _close(self, node, ticker):
+    def _detach(self):
+        # The old callbacks have already lost their sink. A ROS teardown
+        # failure must not hide a failed brake or skip the next plugin's stop.
+        node, ticker = self._sub_node, self._ticker
+        self._sub_node = self._ticker = None
         if node is None:
-            return
+            return ""
+        try:
+            self._close(node, ticker)
+            self._last_cleanup_error = ""
+        except Exception as exc:
+            self._last_cleanup_error = f"{type(exc).__name__}: {exc}"
+            print(f"[loco_servo] ROS teardown failed: {self._last_cleanup_error}", flush=True)
+        return self._last_cleanup_error
+
+    def _close(self, node, ticker):
         try:
             if ticker is not None:
                 node.destroy_timer(ticker)
@@ -833,6 +856,21 @@ class LocoServoPlugin:
             sink.tick()
             if self._paused or self._stop_fault:
                 return
+            if (self._last_seq is not None and command["seq"] < self._last_seq
+                    and type(command.get("stamp_ms")) in (float, int)
+                    and command["stamp_ms"] > self._last_stamp):
+                # Quarantine a possible producer restart before submit. Count
+                # only the original rejection. validate never consumes a seq,
+                # including the synthetic one used to check all other fields.
+                rejected = sink.validate(command, record_rejection=True)
+                if sink.validate({**command, "seq": self._last_seq + 1}) is None:
+                    self._last_stamp = command["stamp_ms"]
+                    self._paused = self._restart_pending = True
+                    self._reject("序号回退，疑似上游重启。请核对接线和现场后手动恢复")
+                    print("[loco_servo] source sequence restarted; explicit resume required", flush=True)
+                else:
+                    self._reject(rejected.reason if rejected else "无效重启帧")
+                return
             self._apply_error = ""
             self._command = command
             try:
@@ -842,17 +880,6 @@ class LocoServoPlugin:
             if outcome.applied:
                 self._last_seq = command["seq"]
                 self._last_stamp = max(self._last_stamp, command["stamp_ms"])
-            elif (self._last_seq is not None and command["seq"] < self._last_seq
-                  and type(command.get("stamp_ms")) in (float, int)
-                  and command["stamp_ms"] > self._last_stamp
-                  and sink.validate({**command, "seq": self._last_seq + 1}) is None):
-                # The ordinary sink has rejected this sequence. Screen all
-                # non-ordering fields without ever submitting a synthetic seq.
-                self._last_stamp = command["stamp_ms"]
-                self._paused = self._restart_pending = True
-                self._reject("序号回退，疑似上游重启。请核对接线和现场后手动恢复")
-                print("[loco_servo] source sequence restarted; explicit resume required", flush=True)
-                return
             if not outcome.applied or self._apply_error:
                 self._reject(self._apply_error or outcome.reason)
                 return

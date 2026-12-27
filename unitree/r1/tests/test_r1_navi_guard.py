@@ -176,12 +176,15 @@ def test_unconfirmed_brake_needs_explicit_confirmed_stop(ret):
     card._on_message(frame())
     client.StopMove.side_effect = [ret, ret, 0]
     assert card.dispatch("pause", {})["state"] == "error"
+    assert card._info()["state"] == "error"
     assert card.dispatch("resume", {})["state"] == "error"
     card._on_message(frame(2))
     assert client.SetVelocity.call_count == 1
     assert card.dispatch("stop", {})["state"] == "error"
+    assert card._info()["state"] == "error"
     assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "error"
     assert card.dispatch("stop", {})["state"] == "idle"
+    assert card._info()["state"] == "idle"
     assert card.dispatch("start", {"input_topics": [TOPIC]})["state"] == "running"
 
 
@@ -225,7 +228,7 @@ def test_timer_checks_expiry_and_ignores_previous_subscription(clock):
     assert client.SetVelocity.call_count == 2
 
 
-def test_bundle_registration_and_dispatch(monkeypatch):
+def bundle_class():
     # Load the real bundle without importing ROS and hardware modules.
     src = (BASE / "main.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
@@ -233,7 +236,11 @@ def test_bundle_registration_and_dispatch(monkeypatch):
                  and node.name == "R1DeviceBundle"]
     env = {"_lifecycle": lifecycle}
     exec(compile(tree, "main.py", "exec"), env)
-    bundle = env["R1DeviceBundle"]
+    return env["R1DeviceBundle"]
+
+
+def test_bundle_registration_and_dispatch(monkeypatch):
+    bundle = bundle_class()
     fake = Mock()
     fake.get_tools.return_value = []
     fake.is_moving.return_value = False
@@ -244,6 +251,7 @@ def test_bundle_registration_and_dispatch(monkeypatch):
     monkeypatch.setitem(sys.modules, "loco_servo", servo)
     monkeypatch.setattr(servo.LocoServoPlugin, "_open", Mock())
     actual = yaml.safe_load((BASE / "config.yaml").read_text(encoding="utf-8"))["plugins"]
+    assert actual["loco_servo"]["velocity_source"] == servo.DEFAULT_VELOCITY_SOURCE
     for cfg, dry_run in [(actual["loco_servo"], True), (None, True),
                          ({"enabled": True}, True),
                          ({"dry_run": False}, True), ({"enabled": False}, None),
@@ -266,6 +274,8 @@ def test_bundle_registration_and_dispatch(monkeypatch):
         start = driver.dispatch("loco_servo", {"action": "start", "input_topic": TOPIC})
         assert start["dry_run"] is dry_run
         stream = next(p for p in driver._plugins if isinstance(p, servo.LocoServoPlugin))
+        assert stream._info()["velocity_source"] == "mcp__actucore__navi"
+        assert stream._info()["velocity_source_defaulted"] == ("velocity_source" not in (cfg or {}))
         time.sleep(.002)
         stream._on_message(frame())
         assert sdk.SetVelocity.call_count == (0 if dry_run else 1)
@@ -674,8 +684,12 @@ def test_navi_restart_needs_explicit_resume_and_new_frames(stop_code, clock):
     clock.advance(10)
     client.StopMove.return_value = stop_code
     reset_frame = frame(1, control_interface=card._interface())
+    submit = card._sink.submit = Mock(wraps=card._sink.submit)
     card._on_message(reset_frame)
-    assert card._info()["restart_pending"] and card._info()["state"] == "paused"
+    submit.assert_not_called()
+    assert card._info()["sink"]["counters"]["dropped"] == 1
+    assert card._info()["restart_pending"]
+    assert card._info()["state"] == ("error" if stop_code else "paused")
     client.StopMove.assert_called_once()
     clock.advance(10)
     backlog = frame(3501)
@@ -727,6 +741,12 @@ def test_explicit_producer_and_frame_contract():
     client.SetVelocity.assert_not_called()
     other._on_message(frame(source="base_policy"))
     assert client.SetVelocity.call_count == 1
+
+
+@pytest.mark.parametrize("bad", [None, "", "  ", " navi", 42, False])
+def test_invalid_explicit_source_cannot_fall_back_to_navi(bad):
+    with pytest.raises(ValueError, match="velocity_source"):
+        servo.LocoServoPlugin({"velocity_source": bad}, "r1", Mock(), Mock())
 
 
 def test_refusal_throttle_and_stop_failure_logged(capsys):
@@ -816,6 +836,7 @@ def test_failed_explicit_stop_keeps_motion_and_posture_locked(failed):
     loco.dispatch("move", {"vx": .35, "duration": 3.})
     assert "error" in loco.dispatch("stop_move", {})
     assert card._info()["loco_stop_unconfirmed"]
+    assert card._info()["state"] == "error"
     assert "error" in loco.dispatch("move", {"vx": .4, "duration": 3.})
     assert "error" in loco.dispatch("switch_mode", {"mode": "standup2lie"})
     assert card.dispatch("resume", {})["state"] == "error"
@@ -823,6 +844,7 @@ def test_failed_explicit_stop_keeps_motion_and_posture_locked(failed):
     assert loco.is_moving()
     assert loco.dispatch("stop_move", {})["ret"] == 0
     assert not card._info()["loco_stop_unconfirmed"]
+    assert card._info()["state"] == "paused"
     with loco._fsm_busy:
         assert "error" in loco.dispatch("move", {"vx": .4, "duration": 3.})
     assert client.SetVelocity.call_count == 1
@@ -855,7 +877,7 @@ def test_bundled_sdk_discards_only_timed_out_requests(monkeypatch):
     assert pending.Get(201) is None
 
 
-def test_stalled_worker_cannot_accumulate_commands(monkeypatch):
+def test_stalled_worker_cannot_accumulate_commands(monkeypatch, capsys):
     rpc = rpc_module()
     ctx = Mock()
     ctx.Queue.side_effect = Queue
@@ -867,6 +889,7 @@ def test_stalled_worker_cannot_accumulate_commands(monkeypatch):
     assert proxy._cmd_q.qsize() == 2
     assert proxy.StopMoveForServo() == 3104
     assert proxy._cmd_q.qsize() == 2
+    assert capsys.readouterr().out.count("queue full: loco.GetFsmId not enqueued") == 1
 
 
 @pytest.mark.parametrize("recovery_ret", [0, 3104, False, None, TimeoutError()])
@@ -924,3 +947,51 @@ def test_ordinary_stop_budget_bounds_lock_wait_and_late_delivery(clock, monkeypa
     rpc._serve(proxy._cmd_q, proxy._result_q, {"loco": sdk})
     assert "expired" in proxy._result_q.get_nowait()["error"]
     sdk.StopMove.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["destroy_timer", "remove_node", "destroy_node"])
+@pytest.mark.parametrize("brake_ret", [0, 9])
+def test_teardown_failure_preserves_brake_result_and_detaches_callbacks(stage, brake_ret, clock):
+    card, client = open_card()
+    old_sink = card._sink
+    card._on_message(frame())
+    client.StopMove.return_value = brake_ret
+    card._sub_node = node = Mock()
+    card._ticker = timer = object()
+    target = card._executor if stage == "remove_node" else node
+    getattr(target, stage).side_effect = RuntimeError(stage)
+
+    reply = card.dispatch("stop", {})
+    assert reply["state"] == card._info()["state"] == ("error" if brake_ret else "idle")
+    assert stage in reply["cleanup_error"] == card._info()["last_cleanup_error"]
+    assert card._sink is card._sub_node is card._ticker is None
+    node.destroy_timer.assert_called_once_with(timer)
+    card._executor.remove_node.assert_called_once_with(node)
+    node.destroy_node.assert_called_once()
+    client.StopMove.assert_called_once()
+    if brake_ret:
+        assert reply["code"] == "STOP_UNCONFIRMED"
+        assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "error"
+        client.StopMove.return_value = 0
+        assert card.dispatch("stop", {})["state"] == "idle"
+    assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "running"
+    clock.advance(10)
+    card._on_message(frame(2), old_sink)
+    card._tick(old_sink)
+    assert client.SetVelocity.call_count == 1
+
+
+def test_shutdown_continues_past_servo_cleanup_failure():
+    card, client = open_card()
+    card._sub_node = node = Mock()
+    card._ticker = Mock()
+    node.destroy_timer.side_effect = RuntimeError("timer teardown")
+    plugin = Mock()
+    bundle_type = bundle_class()
+    bundle = bundle_type.__new__(bundle_type)
+    bundle._plugins = [card, plugin]
+    bundle.stop_all()
+    plugin.stop.assert_called_once()
+    client.StopMove.assert_called_once()
+    assert "timer teardown" in card._info()["last_cleanup_error"]
+    assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "error"
