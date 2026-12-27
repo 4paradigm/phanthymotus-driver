@@ -17,6 +17,21 @@ class _BrakeFailed(RuntimeError):
     """A stop has already been attempted. Retain ownership for explicit retry."""
 
 
+def matches_servo_stop(result, servo_id, write_seq, *, wrote):
+    """Verify the reader's ordered stop receipt for either chassis card."""
+    measured = result.get('measured')
+    basis = result.get('stop_basis')
+    # Only the reader can prove a pre-send cancellation under its write
+    # lock. A bare not_driver_owned flag is never a stop receipt.
+    consistent = (basis == 'no_write' and not wrote and result.get('not_driver_owned') is True
+                  or basis == 'confirmed_stop' and result.get('not_driver_owned') is False)
+    return (result.get('accepted') is True and consistent
+            and type(result.get('servo_id')) is int and type(result.get('write_seq')) is int
+            and result['servo_id'] == servo_id and result['write_seq'] == write_seq
+            and isinstance(measured,dict) and measured.get('source') == '/odom'
+            and all(type(measured.get(k)) in (int,float) and measured[k] == 0 for k in ('vx','vy','wz')))
+
+
 def _input_topic(args, default):
     topics = args.get('input_topics', [])
     if not isinstance(topics, list) or len(topics) > 1:
@@ -77,6 +92,7 @@ class BaseServoPlugin:
         self.brake_error = None
         self.transferring = False
         self.stop_receipt = None
+        self._session_wrote = False
         self.raw=descriptor(config,drive_config)
         watchdog = drive_config.get('watchdog_ms', 100)
         if type(watchdog) is not int or not 20 <= watchdog <= 1000:
@@ -187,15 +203,15 @@ class BaseServoPlugin:
             self.stop_confirmed = False
         try:
             result=self._write('chassis.stop',if_driver_owned=True)
-            if self.transferring and not self._matching_stop(result):
+            if not matches_servo_stop(result,self.servo_id,self.write_seq,wrote=self._session_wrote):
                 raise RuntimeError('base_servo_stop_receipt_mismatch')
-            confirmed=(result.get('accepted') is True and
-                       self.worker.call('chassis.status').get('moving') is False)
+            confirmed=self.worker.call('chassis.status').get('moving') is False
             with self.lock:
                 self.stop_confirmed=confirmed
                 if confirmed:
                     self.measured=result.get('measured')
                     self.stop_receipt = result
+                    self._session_wrote = result['stop_basis'] == 'confirmed_stop'
                     self.hardware_active=False
                     self.hold_pending=False
             if not confirmed:
@@ -216,6 +232,7 @@ class BaseServoPlugin:
             raise RuntimeError('base_servo_vendor_admission_denied')
         self.servo_id, self.write_seq = ident, 0
         self.stop_receipt = None
+        self._session_wrote = False
         self.measured = result.get('measured')
 
     def _reject(self, reason):
@@ -353,7 +370,8 @@ class BaseServoPlugin:
                             self._reject('out_of_order_pending_seq')
                             return
                     self.inbox = (raw, receipt, receipt_wall)
-        self._cancel_pending(pending)
+        if pending:
+            self.cancel_write(*pending)
 
     def _tick(self):
         command = None
@@ -425,6 +443,7 @@ class BaseServoPlugin:
                         self._reject('drive_expired' if reply.get('expired') else 'drive_not_accepted')
                         raise RuntimeError(self.last['reason'])
                     self.accepted += 1
+                    self._session_wrote = True
                     self.measured = reply.get('measured')
             finally:
                 try:
@@ -480,18 +499,11 @@ class BaseServoPlugin:
             self.error = None
         return {'state':'idle' if stop else 'paused','terminal_confirmed':self.stop_confirmed}
 
-    def _matching_stop(self, result):
-        measured = result.get('measured')
-        return (result.get('accepted') is True and result.get('not_driver_owned',False) is False
-                and result.get('servo_id') == self.servo_id and result.get('write_seq') == self.write_seq
-                and isinstance(measured,dict) and measured.get('source') == '/odom'
-                and all(type(measured.get(k)) in (int,float) and measured[k] == 0 for k in ('vx','vy','wz')))
-
     def _handoff_session(self, args):
         if not self.stop_confirmed or self.hardware_active or self.brake_error is not None:
             raise RuntimeError('base_servo_stop_not_confirmed')
         previous, last = self.servo_id, self.write_seq
-        if last and not self._matching_stop(self.stop_receipt or {}):
+        if last and not matches_servo_stop(self.stop_receipt or {},previous,last,wrote=self._session_wrote):
             with self.lock:
                 self.stop_confirmed = False
                 self.hardware_active = self.hold_pending = True
@@ -506,7 +518,7 @@ class BaseServoPlugin:
         measured = reply.get('measured')
         if (reply.get('admitted') is not True or reply.get('servo_id') != ident
                 or reply.get('handoff_from') != previous or reply.get('handoff_seq') != last
-                or reply.get('stop_basis') != ('confirmed_stop' if last else 'no_write')
+                or reply.get('stop_basis') != (self.stop_receipt['stop_basis'] if last else 'no_write')
                 or not isinstance(measured,dict) or measured.get('source') != '/odom'
                 or measured.get('frame') not in ('base_link','base_footprint')
                 or any(type(measured.get(k)) not in (int,float) or measured[k] != 0 for k in ('vx','vy','wz'))):
@@ -544,7 +556,8 @@ class BaseServoPlugin:
                 self.generation += 1
                 generation, pending = self.generation, self.inflight
             try:
-                self._cancel_pending(pending)
+                if pending:
+                    self.cancel_write(*pending)
                 self._halt(False,retain_owner=True)
                 if cancelled.is_set() or self.generation != generation:
                     raise RuntimeError('base_move_cancelled')
@@ -632,22 +645,24 @@ class BaseServoPlugin:
                 'accepted_drive_calls':self.accepted,'last_measured':self.measured,
                 'last_drive':self.last_drive,
                 'output':self.output,'owner':self.gate.owner,'hardware_active':self.hardware_active,
-                'last':self.last,'control_interface':self.raw,'stop_confirmed':self.stop_confirmed})
+                'last':self.last,'control_interface':self.raw,'stop_confirmed':self.stop_confirmed,
+                'stop_basis':(self.stop_receipt or {}).get('stop_basis')})
 
-    def _cancel_pending(self, pending):
+    def cancel_write(self, servo_id, write_seq):
+        """Invalidate a pending servo or explicit-move write. Still verify the brake separately."""
         # Never hold the subscription or control locks during the local RPC.
-        if not pending or not self.cancel_worker:
+        if not self.cancel_worker:
             return
         try:
-            reply = self.cancel_worker.call('chassis.cancel_pending',servo_id=pending[0],write_seq=pending[1])
+            reply = self.cancel_worker.call('chassis.cancel_pending',servo_id=servo_id,write_seq=write_seq)
             through = reply.get('cancelled_through')
-            if type(through) is not int or through < pending[1]:
+            if type(through) is not int or through < write_seq:
                 raise RuntimeError('pending_sequence_not_confirmed')
         except Exception as exc:
             # Cancellation never replaces the actual brake. Don't overwrite
             # a later session's telemetry with an old notification failure.
             with self.lock:
-                if self.inflight == pending:
+                if self.inflight == (servo_id,write_seq):
                     self._reject('cancel_unconfirmed: '+str(exc))
 
     def dispatch(self, action, args):
@@ -672,7 +687,8 @@ class BaseServoPlugin:
                 self.generation += 1
             generation = self.generation
             pending = self.inflight if halt else None
-        self._cancel_pending(pending)
+        if pending:
+            self.cancel_write(*pending)
         with self.lifecycle:
             try:
                 if halt:

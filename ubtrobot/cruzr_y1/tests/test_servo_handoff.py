@@ -13,7 +13,7 @@ from native_backend import NativeBackend
 from test_navi_servo import command
 
 
-class HandoffTests(unittest.TestCase):
+class _ReaderFixture(unittest.TestCase):
     def setUp(self):
         self.node = Mock()
         ros = SimpleNamespace(ctx_core=None,executor_core=Mock())
@@ -45,9 +45,6 @@ class HandoffTests(unittest.TestCase):
         self.initial = self.servo.servo_id
         self.callback = self.node.create_subscription.call_args.args[2]
         time.sleep(.003)
-        self.callback(command(1))
-        self.servo._tick()
-        self.assertEqual(['Drive'],self.writes)
         self.args = dict(vx=.05,duration=.1,confirm_motion=True,takeover_servo=True)
 
     def sample(self):
@@ -80,6 +77,150 @@ class HandoffTests(unittest.TestCase):
         if self.tamper and method=='chassis.servo_admit':
             result.pop('measured',None)
         return result
+
+
+class PreflightTests(_ReaderFixture):
+    def cancel_in_preflight(self):
+        # Deliver the next zero frame through the actual subscription while
+        # the real reader is waiting for a battery reply, before firmware Drive.
+        def cancel(board,service,method,*a,**kw):
+            if method == 'GetBatteryStatus':
+                self.callback(command(2,x=0,w=0))
+            return self.firmware(board,service,method,*a,**kw)
+        self.backend.rpc.call.side_effect=cancel
+        self.callback(command(1))
+        with patch.object(self.servo.event,'wait',side_effect=[False,True]):
+            self.servo._run()
+        self.backend.rpc.call.side_effect=self.firmware
+        self.assertTrue(self.servo.last_drive['cancelled'])
+        self.assertEqual([('chassis.drive',1),('chassis.cancel_pending',1),('chassis.stop',2)],
+                         [(method,p['write_seq']) for method,p in self.calls if 'write_seq' in p])
+        self.assertEqual([],self.writes)
+
+    def test_zero_before_first_send_then_takeover_without_braking_unowned_chassis(self):
+        self.cancel_in_preflight()
+        self.assertTrue(self.servo.stop_confirmed)
+        receipt=self.servo.stop_receipt
+        with patch('cards.threading.Thread.start',autospec=True) as launch:
+            out=self.drive.dispatch('move',self.args)
+        self.assertEqual('moving',out['state'],out)
+        self.assertEqual(1,launch.call_count)
+        self.assertEqual('no_write',receipt['stop_basis'])
+        self.assertEqual(2,receipt['write_seq'])
+        self.assertGreater(self.servo.measured['stamp_ns'],receipt['measured']['stamp_ns'])
+        self.assertEqual(out['action_id'],self.gate.owner)
+        self.assertTrue(self.servo.paused)
+        self.assertEqual([],self.writes)
+
+    def test_unproven_no_write_needs_explicit_retry_and_fresh_stationary_feedback(self):
+        def ambiguous(method,**p):
+            out=self.call(method,**p)
+            if method=='chassis.stop':
+                out.pop('stop_basis',None)
+            return out
+        self.worker.call.side_effect=ambiguous
+        self.cancel_in_preflight()
+        self.assertFalse(self.servo.stop_confirmed)
+        self.assertIn('receipt_mismatch',self.servo.error)
+        self.assertEqual('error',self.drive.dispatch('move',self.args)['state'])
+        self.worker.call.side_effect=self.call
+        self.x=.1
+        self.sample()
+        self.assertFalse(self.servo.stop()['terminal_confirmed'])
+        self.assertEqual('cruzr_servo',self.gate.owner)
+        self.x=0.
+        self.sample()
+        self.assertTrue(self.servo.stop()['terminal_confirmed'])
+        self.assertEqual('no_write',self.servo.stop_receipt['stop_basis'])
+        self.assertIsNone(self.gate.owner)
+        self.assertEqual([],self.writes)
+
+    def test_final_presend_check_restores_no_write_before_takeover(self):
+        def cancel_before_invoke(board,service,method,*a,**kw):
+            if method=='Drive':
+                # FirmwareRpc rechecks this budget after preparing the request.
+                self.callback(command(2,x=0,w=0))
+                kw['budget']()
+            return self.firmware(board,service,method,*a,**kw)
+        self.backend.rpc.call.side_effect=cancel_before_invoke
+        self.callback(command(1))
+        self.servo._tick()
+        self.assertTrue(self.servo.last_drive['cancelled'])
+        with patch('cards.threading.Thread.start',autospec=True):
+            out=self.drive.dispatch('move',self.args)
+        self.assertEqual('moving',out['state'],out)
+        self.assertEqual('no_write',self.servo.stop_receipt['stop_basis'])
+        self.assertEqual([],self.writes)
+
+    def test_cancelled_drive_still_requires_new_handoff_sample(self):
+        self.cancel_in_preflight()
+        self.update=False
+        out=self.drive.dispatch('move',self.args)
+        self.assertEqual('error',out['state'])
+        self.assertIn('odometry',out['error'])
+        self.assertEqual('cruzr_servo',self.gate.owner)
+        self.assertEqual([],self.writes)
+
+    def test_previous_confirmed_brake_survives_next_cancelled_preflight(self):
+        self.callback(command(1))
+        self.servo._tick()
+        self.callback(command(2,x=0,w=0))
+        self.servo._tick()
+        self.assertEqual(['Drive','Stop'],self.writes)
+        def cancel(board,service,method,*a,**kw):
+            if method=='GetBatteryStatus':
+                self.callback(command(4,x=0,w=0))
+            return self.firmware(board,service,method,*a,**kw)
+        self.backend.rpc.call.side_effect=cancel
+        self.servo.last_submit=self.servo.last_apply=0
+        self.callback(command(3))
+        self.servo._tick()
+        self.backend.rpc.call.side_effect=self.firmware
+        self.assertTrue(self.servo.last_drive['cancelled'])
+        with patch('cards.threading.Thread.start',autospec=True):
+            out=self.drive.dispatch('move',self.args)
+        self.assertEqual('moving',out['state'],out)
+        self.assertEqual('confirmed_stop',self.servo.stop_receipt['stop_basis'])
+        self.assertEqual(['Drive','Stop'],self.writes)
+
+    def test_ambiguous_drive_timeout_still_requires_physical_brake(self):
+        def timeout(board,service,method,*a,**kw):
+            result=self.firmware(board,service,method,*a,**kw)
+            if method=='Drive':
+                raise TimeoutError('drive_reply_lost')
+            return result
+        self.backend.rpc.call.side_effect=timeout
+        self.fail_brake=True
+        self.callback(command(1))
+        with patch.object(self.servo.event,'wait',side_effect=[False,True]):
+            self.servo._run()
+        self.assertFalse(self.servo.stop_confirmed)
+        self.assertEqual('error',self.drive.dispatch('move',self.args)['state'])
+        self.assertEqual('cruzr_servo',self.gate.owner)
+        self.assertEqual(['Drive','Stop'],self.writes)
+        self.fail_brake=False
+        self.assertTrue(self.servo.stop()['terminal_confirmed'])
+        self.assertEqual(['Drive','Stop','Stop'],self.writes)
+        self.assertEqual('confirmed_stop',self.servo.stop_receipt['stop_basis'])
+
+
+class HandoffTests(_ReaderFixture):
+    def setUp(self):
+        super().setUp()
+        self.callback(command(1))
+        self.servo._tick()
+        self.assertEqual(['Drive'],self.writes)
+
+    def test_lost_post_stop_feedback_retry_never_repeats_stop_or_claims_no_write(self):
+        self.after_brake=False
+        self.assertEqual('error',self.drive.dispatch('move',self.args)['state'])
+        self.assertFalse(self.servo.stop_confirmed)
+        self.assertEqual('cruzr_servo',self.gate.owner)
+        self.sample()
+        self.assertTrue(self.servo.stop()['terminal_confirmed'])
+        self.assertEqual('confirmed_stop',self.servo.stop_receipt['stop_basis'])
+        self.assertEqual(['Drive','Stop'],self.writes)
+        self.assertIsNone(self.gate.owner)
 
     def test_unconfirmed_invalid_and_passive_actions_never_take_over(self):
         for edit in ({'confirm_motion':1},{'takeover_servo':False},{'takeover_servo':'true'},
@@ -190,6 +331,67 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(['Drive','Stop'],self.writes)
         self.assertFalse(self.servo.stop_confirmed)
         self.assertEqual('cruzr_servo',self.gate.owner)
+
+    def test_accepted_drive_cannot_be_reclassified_as_no_write(self):
+        def contradictory(method,**p):
+            out=self.call(method,**p)
+            if method=='chassis.stop':
+                out.update(stop_basis='no_write',not_driver_owned=True)
+            return out
+        self.worker.call.side_effect=contradictory
+        self.assertFalse(self.servo.stop()['terminal_confirmed'])
+        self.assertEqual('cruzr_servo',self.gate.owner)
+        self.worker.call.side_effect=self.call
+        self.assertTrue(self.servo.stop()['terminal_confirmed'])
+        self.assertEqual(['Drive','Stop'],self.writes)
+
+    def test_explicit_stop_cancels_new_session_preflight_without_firmware_write(self):
+        entered,release,finished=threading.Event(),threading.Event(),threading.Event()
+        def block(board,service,method,*a,**kw):
+            if method=='GetBatteryStatus' and self.backend._servo_id != self.initial:
+                entered.set()
+                release.wait(1)
+            return self.firmware(board,service,method,*a,**kw)
+        def observe(method,**p):
+            out=self.call(method,**p)
+            if method=='chassis.cancel_pending':
+                release.set()
+            return out
+        self.backend.rpc.call.side_effect=block
+        self.worker.call.side_effect=observe
+        self.drive.notify.side_effect=lambda *a:finished.set()
+        with patch.object(self.servo,'cancel_write',wraps=self.servo.cancel_write) as cancel:
+            out=self.drive.dispatch('move',self.args)
+            self.assertEqual('moving',out['state'],out)
+            try:
+                self.assertTrue(entered.wait(1))
+                token=self.drive._session
+                self.drive.dispatch('stop_move',{})
+                cancel.assert_called_once_with(token,1)
+            finally:
+                release.set()
+                finished.wait(2)
+        self.assertEqual((out['action_id'],'cancelled'),self.drive.notify.call_args.args[:2])
+        self.assertEqual(['Drive','Stop'],self.writes)
+        self.assertIsNone(self.gate.owner)
+
+    def test_explicit_move_does_not_release_on_missing_stop_basis(self):
+        def ambiguous(method,**p):
+            out=self.call(method,**p)
+            if method=='chassis.stop' and p['servo_id']!=self.initial:
+                out.pop('stop_basis',None)
+            return out
+        self.worker.call.side_effect=ambiguous
+        finished=threading.Event()
+        self.drive.notify.side_effect=lambda *a:finished.set()
+        out=self.drive.dispatch('move',self.args)
+        self.assertTrue(finished.wait(2))
+        self.assertEqual((out['action_id'],'error'),self.drive.notify.call_args.args[:2])
+        self.assertEqual(out['action_id'],self.gate.owner)
+        self.worker.call.side_effect=self.call
+        self.assertTrue(self.drive.dispatch('stop_move',{})['terminal_confirmed'])
+        self.assertEqual(2,self.writes.count('Stop'))
+        self.assertIsNone(self.gate.owner)
 
     def test_estop_on_first_explicit_drive_blocks_output_and_keeps_servo_paused(self):
         def emergency(board,service,method,*args,**kwargs):

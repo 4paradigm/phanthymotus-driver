@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from uuid import uuid4
 
 from common.odom import build_interface, build_sample
+from base_servo import matches_servo_stop
 from telemetry import source_timing, display_fields
 from joint_contract import model_path, lift_identity
 from common.vendor_runtime import action_schema, tool
@@ -196,7 +197,7 @@ class BaseDrivePlugin:
         self._worker = worker.clone(timeout_s=1.) if isinstance(worker, WorkerClient) else worker
         self.servo = self._pending = self._session = self._inflight = None
         self._write_seq = 0
-        self._brake_failed = self._braked = False
+        self._brake_failed = self._braked = self._session_wrote = False
         self._io_lock = threading.Lock()
         self._max_linear = float(config.get("max_linear_speed_mps", 0.8))
         self._max_angular = float(config.get("max_angular_speed_rad_s", 1.0))
@@ -285,8 +286,7 @@ class BaseDrivePlugin:
             try:
                 result = self._worker.call('chassis.stop',if_driver_owned=True,
                                            servo_id=self._session,write_seq=self._write_seq)
-                if (result.get('accepted') is not True or result.get('servo_id') != self._session
-                        or result.get('write_seq') != self._write_seq):
+                if not matches_servo_stop(result,self._session,self._write_seq,wrote=self._session_wrote):
                     raise WorkerError('base_stop_unconfirmed')
             except Exception:
                 self._brake_failed = True
@@ -316,8 +316,11 @@ class BaseDrivePlugin:
                                   expires_mono_ms=time.monotonic()*1000+100)
             try:
                 reply = self._worker.call('chassis.drive', **velocity, **params)
-                if self._session is not None and reply.get('accepted') is not True and not cancelled.is_set():
-                    raise WorkerError('base_drive_not_accepted')
+                if self._session is not None:
+                    if reply.get('accepted') is True:
+                        self._session_wrote = True
+                    elif not cancelled.is_set():
+                        raise WorkerError('base_drive_not_accepted')
             finally:
                 with self._lock:
                     self._inflight = None
@@ -338,7 +341,7 @@ class BaseDrivePlugin:
                 inflight = self._inflight
                 self._brake_failed = False  # Explicit retry only.
         if inflight:
-            self.servo._cancel_pending(inflight)
+            self.servo.cancel_write(*inflight)
         try:
             result, stationary = self._stop_hardware(owner)
         except Exception as exc:
@@ -424,7 +427,7 @@ class BaseDrivePlugin:
                 if cancelled.is_set() or self.gate.owner != ident:
                     raise RuntimeError('base_move_cancelled_or_ownership_lost')
                 self._session,self._write_seq = session,0
-                self._brake_failed = self._braked = False
+                self._brake_failed = self._braked = self._session_wrote = False
                 self._active = self._pending
                 self._pending = None
                 threading.Thread(target=self._relative if relative else self._move,

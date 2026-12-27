@@ -26,6 +26,14 @@ def command(seq, x=.1, y=0., w=.1, **kwargs):
     return SimpleNamespace(data=json.dumps({**data, **kwargs}))
 
 
+def accepted_motion(method, **p):
+    result=dict(admitted=True,servo_id=p.get('servo_id'),moving=False,accepted=True)
+    if method=='chassis.stop':
+        result.update(write_seq=p['write_seq'],stop_basis='confirmed_stop',not_driver_owned=False,
+                      measured=dict(source='/odom',vx=0.,vy=0.,wz=0.))
+    return result
+
+
 class CanvasTests(unittest.TestCase):
     def test_packaged_legacy_and_explicit_disable(self):
         from main import canvas_plugins
@@ -67,8 +75,7 @@ class CanvasTests(unittest.TestCase):
 
     def setUp(self):
         self.node, self.worker = Mock(), Mock()
-        self.worker.call.side_effect = lambda method,**p: dict(admitted=True,servo_id=p.get('servo_id'),
-                                                              moving=False,accepted=True)
+        self.worker.call.side_effect = accepted_motion
         self.ros = SimpleNamespace(ctx_core=None,executor_core=Mock())
         self.card = BaseServoPlugin({}, {'max_linear_speed_mps':.8},'test',self.ros,self.worker,MotionGate())
         modules = {'rclpy.node':SimpleNamespace(Node=Mock(return_value=self.node)),
@@ -251,7 +258,10 @@ class CanvasTests(unittest.TestCase):
                 return {'accepted':accepted,'cancelled':not accepted}
             if method == 'chassis.stop' and brake_failed:
                 raise TimeoutError('zero_brake_unknown')
-            return {'accepted':True,'moving':False}
+            result=accepted_motion(method,**p)
+            if method == 'chassis.stop' and not accepted:
+                result.update(stop_basis='no_write',not_driver_owned=True)
+            return result
         self.worker.call.side_effect = call
         callback(command(1))
         # Run exactly one tick, so a brake deferred to a later tick cannot pass.
@@ -357,7 +367,7 @@ class CanvasTests(unittest.TestCase):
         self.assertIsNotNone(self.card.gate.owner)
         self.assertEqual('error',self.card.dispatch('resume',{'confirm_motion':True})['state'])
         self.assertIn('drive_expired',self.card.dispatch('info',{})['error'])
-        self.worker.call.return_value = {'accepted':True, 'moving':False}
+        self.worker.call.side_effect = accepted_motion
         self.assertEqual('idle',self.card.stop()['state'])
         self.assertIsNone(self.card.gate.owner)
 
@@ -395,8 +405,7 @@ class CanvasTests(unittest.TestCase):
         self.assertEqual(['chassis.stop'],[c.args[0] for c in self.worker.call.call_args_list])
         self.assertFalse(self.card.stop_confirmed)
         self.assertEqual('cruzr_servo',self.card.gate.owner)
-        self.worker.call.side_effect = None
-        self.worker.call.return_value = {'accepted':True,'moving':False}
+        self.worker.call.side_effect = accepted_motion
         self.assertEqual('idle',self.card.stop()['state'])
         self.assertIsNone(self.card.gate.owner)
 

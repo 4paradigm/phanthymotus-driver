@@ -10,6 +10,7 @@ from cards import MotionGate
 from common.control import parse_descriptor
 from native_backend import NativeBackend
 from device import WorkerClient
+from test_navi_servo import accepted_motion
 
 
 class ServoTests(unittest.TestCase):
@@ -67,7 +68,7 @@ class ServoTests(unittest.TestCase):
                 entered,release=threading.Event(),threading.Event()
                 def call(method,**kwargs):
                     if method=='chassis.stop':entered.set();release.wait(2)
-                    return {'moving':False,'accepted':True}
+                    return accepted_motion(method,**kwargs)
                 w.call.side_effect=call
                 t=threading.Thread(target=c._tick);t.start()
                 try:
@@ -88,7 +89,7 @@ class ServoTests(unittest.TestCase):
         def call(method,**kwargs):
             calls.append(method)
             if method=='chassis.drive':entered.set();release.wait(2)
-            return {'moving':False,'accepted':True}
+            return accepted_motion(method,**kwargs)
         w.call.side_effect=call
         t=threading.Thread(target=c._tick);t.start()
         try:
@@ -117,7 +118,7 @@ class ServoTests(unittest.TestCase):
                         release.wait(3)
                     if method=='chassis.stop' and fail:
                         raise TimeoutError('brake_failed')
-                    return {'moving':False,'accepted':True}
+                    return accepted_motion(method,**args)
                 w.call.side_effect=call
                 thread=c.thread=threading.Thread(target=c._run)
                 thread.start()
@@ -189,11 +190,11 @@ class ServoTests(unittest.TestCase):
         rpc.call.assert_not_called()
 
     def card(self,dry=False):
-        worker=Mock();worker.call.return_value={'moving':False,'accepted':True}
+        worker=Mock();worker.call.side_effect=accepted_motion
         gate=MotionGate();card=BaseServoPlugin({'dry_run':dry},{},'test',None,worker,gate)
         card.inbox_lock=threading.Lock();card.inbox=None
         card.running=True;card.paused=False
-        if not dry:gate.claim('cruzr_servo');card.owner='cruzr_servo'
+        if not dry:gate.claim('cruzr_servo');card.owner='cruzr_servo';card.servo_id=1
         with patch('time.time',return_value=time.time()-.002):
             card._new_sink()
         return card,worker,gate
@@ -240,7 +241,7 @@ class ServoTests(unittest.TestCase):
         c,w,g=self.card();c.hardware_active=True;w.call.side_effect=RuntimeError('offline')
         self.assertEqual('error',c.dispatch('stop',{})['state'])
         self.assertEqual('cruzr_servo',g.owner)
-        w.call.side_effect=None
+        w.call.side_effect=accepted_motion
         self.assertEqual('idle',c.dispatch('stop',{})['state'])
         self.assertIsNone(g.owner)
 

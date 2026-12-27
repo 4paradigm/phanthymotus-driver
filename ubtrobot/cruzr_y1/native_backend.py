@@ -41,7 +41,7 @@ class NativeBackend:
         self._cancel_lock = threading.Lock()
         self._cancel_through = 0
         self._servo_id = self._servo_seq = 0
-        self._servo_stop_seq = None
+        self._servo_stop_seq = self._servo_stop_basis = None
         self._servo_limits = self._braked_at = None
         self._chest_lock = threading.RLock()
         self._chest_owned = False
@@ -235,7 +235,7 @@ class NativeBackend:
                 if (not servo or params.get('takeover_servo') is not True or not self._servo_limits
                         or type(previous) is not int or previous != self._servo_id
                         or type(last) is not int or last != self._servo_seq
-                        or (last and last != self._servo_stop_seq)):
+                        or (last and last != self._servo_stop_seq) or not self._servo_stop_basis):
                     raise RuntimeError('base_servo_unconfirmed_handoff')
                 # The previous session is idle under _chassis_lock. Require a
                 # separate, newer body-speed observation before issuing a token.
@@ -255,10 +255,11 @@ class NativeBackend:
                 result.update(servo_id=ident, measured=self._servo_conditions(status, limits,after=after))
                 if after:
                     result.update(handoff_from=previous,handoff_seq=last,
-                                  stop_basis='confirmed_stop' if last else 'no_write')
+                                  stop_basis=self._servo_stop_basis)
                 with self._cancel_lock:
                     self._servo_id, self._servo_seq, self._cancel_through = ident, 0, 0
                 self._servo_stop_seq = None
+                self._servo_stop_basis = 'no_write'
                 self._servo_limits, self._braked_at = limits, None
             return result
 
@@ -277,21 +278,29 @@ class NativeBackend:
 
         if method == 'chassis.stop':
             result = {'accepted': True}
-            if (servo or params.get('if_driver_owned')) and not self._drive_active:
-                result['not_driver_owned'] = True
-            else:
+            if self._drive_active or not (servo or params.get('if_driver_owned')):
                 self._drive_checked_at = float('-inf')
                 self.rpc.call('navigation', CHASSIS, 'Stop')
                 self._drive_active = False
                 if servo:
                     self._braked_at = time.monotonic(), time.time_ns()
+            elif not servo:
+                result['not_driver_owned'] = True
             if servo:
                 result['measured'] = self._servo_speed(self._servo_limits, True, self._braked_at)
                 if self.call('chassis.status',{}).get('moving') is not False:
                     raise RuntimeError('base_servo_stop_status_unconfirmed')
+                # A cancelled preflight advances the ordering fence but never
+                # reaches firmware. A previously sent brake, including one
+                # awaiting feedback on explicit retry, must keep its own basis.
+                if self._braked_at is not None:
+                    self._servo_stop_basis = 'confirmed_stop'
+                if self._servo_stop_basis is None:
+                    raise RuntimeError('base_servo_stop_unconfirmed')
                 self._braked_at = None
                 self._servo_stop_seq = seq
-                result.update(servo_id=ident,write_seq=seq)
+                result.update(servo_id=ident,write_seq=seq,stop_basis=self._servo_stop_basis,
+                              not_driver_owned=self._servo_stop_basis == 'no_write')
             return result
 
         if self._braked_at is not None:
@@ -344,6 +353,9 @@ class NativeBackend:
                 return {'accepted':False,'expired':True}
             watchdog = min(watchdog,remaining)
         active_before = self._drive_active
+        basis_before = self._servo_stop_basis
+        if servo:
+            self._servo_stop_basis = None
         self._drive_active = True  # a timeout may still have delivered the command
         try:
             self.rpc.call('navigation', CHASSIS, 'Drive', {'velocity': dict(zip(
@@ -351,6 +363,7 @@ class NativeBackend:
         except _DriveAborted:
             # Only the pre-send deadline check can prove nothing was sent.
             self._drive_active = active_before
+            self._servo_stop_basis = basis_before
             raise
         return result
 

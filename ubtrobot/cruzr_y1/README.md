@@ -24,7 +24,8 @@
 - `move_relative(x,y,yaw,speed)`：相对机身位移，米；yaw为度，范围[-180,180]，合位移≤5m。speed为low/medium/high，对应限速30%/60%/100%。按有效odom闭环，到位阈值2cm/1°、稳定0.5秒，停车反馈后ACP完成；停滞8秒或总计120秒报错并请求停车。
 - `stop_move()`取消本卡运动，不制动其他卡片导航。生命周期stop也走本卡取消。info读取状态与限速。
 - **接管正在实控的 Navi 伺服**　操作员先检查场地和急停，核对本次动作目标和单位。通过已授权的工具调用入口提交 `base_drive.move` 或 `move_relative`，在同一请求的 `arguments` 中显式传布尔值 `confirm_motion=true` 和 `takeover_servo=true`。后者不写入配置、不从上次操作继承、不加入模型动作参数。缺确认或参数不合法时不会接管。未占用时沿用原来的运动确认要求。
-- 交接先暂停伺服并退订，检查上一会话的 Stop 回执、写入序号和停车后静止采样。若上一会话从未写入，reader 核实序号为零并标记 `no_write`，不向其他卡片发制动。随后复查原厂空闲、底盘模式、急停、电量和本次交接开始后新收到的三轴零速反馈，核实新会话后再转移控制权。相对移动在交接后读取起始位姿。确认 `moving` 回执和同一 `action_id` 的完成通知，检查伺服仍为 `paused`。结束后不会自动恢复，实控恢复须重新确认。
+- 交接先暂停伺服并退订，核对会话、写入序号和停车依据。若 reader 确认本次会话从未向原厂发送 Drive，包括首帧在发出前撤销，即使写序已前进也标记 `no_write`，不制动其他控制方。若 Drive 已发出或结果不明，须取得原厂 Stop 回执、停车后新的三轴静止采样和静止状态，才能标记 `confirmed_stop`。在 `base_servo.info` 中查看 `stop_basis`，单独的 `not_driver_owned` 不能证明已停车。
+- 两种情况都要复查原厂空闲、底盘模式、急停、电量和本次交接开始后新收到的三轴零速反馈，核实新会话后再转移控制权。相对移动在交接后读取起始位姿。确认 `moving` 回执和同一 `action_id` 的完成通知，检查伺服仍为 `paused`。结束后不会自动恢复，实控恢复须重新确认。
 - 交接中用 `stop_move` 取消待执行动作。返回 `terminal_confirmed=false` 时需核实状态。若伺服停车失败，保留原控制权，现场确认后由操作员显式 `base_servo.stop` 重试。若已交权且移动卡停车失败，用 `base_drive.stop_move` 核实或重试。此前的停车回执只能避免重复制动，重新确认时还会读取当前状态和有效的三轴静止反馈。
 - 默认平移**合速度≤0.8m/s**、旋转≤1rad/s（约57.2958°/s）。硬件RPC、配置项 `max_angular_speed_rad_s`、base_servo及odom仍为SI弧度制，MCP角速度只转换一次。
 
@@ -33,6 +34,8 @@
 ### base_servo · 用 Navi 控制 Y1 底盘速度
 
 保留既有画布卡名 `base_servo`，用途对应 `loco_servo`。这张卡只消费速度流，规划和避障由 Navi 处理。随包和缺少开关的旧挂载默认可搜索、空跑。旧挂载缺开关时只能空跑，实控必须显式启用 `plugins.base_servo.enabled`。开关只接受布尔值，类型错误时记录告警并禁用。明确配置 `plugins.base_servo.enabled: false` 后不注册。空跑不申请底盘、不查原厂服务、不发运动或停车请求。
+
+画布动作面板没有 `confirm_motion` 参数，无法直接启动或恢复实控。关闭空跑后仍需按第 4 步通过操作员入口逐次确认。
 
 1. 将目标检测和深度接入 Navi，推荐同时把 `loco_state` 的 `state/odom` 输出接至 Navi。将 Navi 的 **cmd（端口 0，control/velocity）** 单独接到 Y1 底盘伺服。请勿接头部控制或显示端口。画布传入 `input_topic` 或单元素 `input_topics`，两者并存须一致。未指定时沿用 `/actucore/navi/cmd`。
 2. 先在卡片设置中保持 `dry_run=true`，启动后查看 `info`。核对话题、空跑标志、`last.seq`、`last.source`、`last.verdict` 和限步后的 `output`。空跑时 `accepted_drive_calls` 不增长。按顺序检查非零、分轴归零、全零、断流、暂停和恢复。启动和恢复均拒绝同毫秒及更早的帧。暂停退订，恢复后仍要求序号递增。若 Navi 在暂停期间重启，`last.reason=non_increasing_seq` 时按 `last.hint` 先 `stop` 再重新 `start`。切换空跑须先停止，相同设置可重放。
