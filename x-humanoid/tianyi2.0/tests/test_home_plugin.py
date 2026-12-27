@@ -7,7 +7,7 @@ import types
 from pathlib import Path
 
 
-def _load_device_module():
+def _load_device_module(monkeypatch):
     """Load device.py without requiring ROS 2 in the unit-test environment."""
     rclpy = types.ModuleType("rclpy")
     rclpy.node = types.ModuleType("rclpy.node")
@@ -29,13 +29,15 @@ def _load_device_module():
     rclpy.qos.ReliabilityPolicy = Enum
     rclpy.qos.HistoryPolicy = Enum
     rclpy.qos.DurabilityPolicy = Enum
-    sys.modules.update({"rclpy": rclpy, "rclpy.node": rclpy.node, "rclpy.qos": rclpy.qos})
+    for name, mod in (("rclpy", rclpy), ("rclpy.node", rclpy.node), ("rclpy.qos", rclpy.qos)):
+        monkeypatch.setitem(sys.modules, name, mod)
 
     std_msgs = types.ModuleType("std_msgs")
     std_msgs.msg = types.ModuleType("std_msgs.msg")
     for name in ("String", "Bool", "UInt32MultiArray"):
         setattr(std_msgs.msg, name, type(name, (), {}))
-    sys.modules.update({"std_msgs": std_msgs, "std_msgs.msg": std_msgs.msg})
+    for name, mod in (("std_msgs", std_msgs), ("std_msgs.msg", std_msgs.msg)):
+        monkeypatch.setitem(sys.modules, name, mod)
 
     module = types.ModuleType("tianyi_device_test")
     source = (Path(__file__).parents[1] / "device.py").read_text(encoding="utf-8")
@@ -74,15 +76,15 @@ class _Client:
         return {"ok": True}
 
 
-def _plugin(status):
-    module = _load_device_module()
-    module.time.sleep = lambda _: None
+def _plugin(monkeypatch, status):
+    module = _load_device_module(monkeypatch)
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
     client = _Client(status)
     return module, module.HomePlugin({}, "", None, client), client
 
 
-def test_home_schema_owns_go_home():
-    module, home, _ = _plugin({"action_state": 1, "result": 0})
+def test_home_schema_owns_go_home(monkeypatch):
+    module, home, _ = _plugin(monkeypatch, {"action_state": 1, "result": 0})
     tool = home.get_tool()
     home_actions = tool["inputSchema"]["properties"]["action"]["enum"]
     assert "go_home" in home_actions
@@ -95,15 +97,15 @@ def test_home_schema_owns_go_home():
     assert "go_home" not in module.NavPlugin({}, "", types.SimpleNamespace(ctx_tianyi=None, executor_tianyi=types.SimpleNamespace(add_node=lambda _: None)), _Client({})).get_tool()["inputSchema"]["properties"]["action"]["enum"]
 
 
-def test_set_dock_resolves_pose_from_dock_id():
-    _, home, client = _plugin({"action_state": 1, "result": 0})
+def test_set_dock_resolves_pose_from_dock_id(monkeypatch):
+    _, home, client = _plugin(monkeypatch, {"action_state": 1, "result": 0})
     result = home.dispatch("set_dock", {"dock_id": "dock-a"})
     assert result["pose"] == {"x": 1, "y": 2, "yaw": 0}
     assert client.calls == [("set_home_pose", {"x": 1, "y": 2, "yaw": 0})]
 
 
-def test_register_dock_selects_new_dock():
-    _, home, client = _plugin({"action_state": 1, "result": 0})
+def test_register_dock_selects_new_dock(monkeypatch):
+    _, home, client = _plugin(monkeypatch, {"action_state": 1, "result": 0})
     result = home.dispatch("register_dock", {"display_name": "main_dock"})
     assert result["state"] == "registered_and_selected"
     assert result["pose"] == {"x": 3, "y": 4, "yaw": 0.5}
@@ -113,8 +115,8 @@ def test_register_dock_selects_new_dock():
     ]
 
 
-def test_home_poll_only_completes_on_done_success():
-    module, home, _ = _plugin({"action_state": 4, "result": 0})
+def test_home_poll_only_completes_on_done_success(monkeypatch):
+    module, home, _ = _plugin(monkeypatch, {"action_state": 4, "result": 0})
     calls = []
     module._acp_notify = lambda *args: calls.append(args)
     home._active_poll = "a"
@@ -122,8 +124,8 @@ def test_home_poll_only_completes_on_done_success():
     assert calls[0][1] == "completed"
 
 
-def test_home_poll_does_not_complete_when_action_disappears():
-    module, home, _ = _plugin({"action_state": -1})
+def test_home_poll_does_not_complete_when_action_disappears(monkeypatch):
+    module, home, _ = _plugin(monkeypatch, {"action_state": -1})
     calls = []
     module._acp_notify = lambda *args: calls.append(args)
     home._MISSING_ACTION_TIMEOUT = -1

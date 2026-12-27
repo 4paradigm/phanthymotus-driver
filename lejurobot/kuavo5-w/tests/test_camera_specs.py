@@ -21,6 +21,13 @@ class CameraSpecsTests(unittest.TestCase):
         self.assertEqual(d['K'], c['K'])
         self.assertEqual((d['width'], d['height']), (640, 480))
         self.assertIsNone(d['half_fov_rad'])  # consumer derives from K
+        self.assertEqual(d['vendor']['clock_id'], 'host_realtime')
+        self.assertEqual(d['vendor']['timestamp_semantics'], 'source_capture_mapped')
+        self.assertEqual(d['vendor']['clock_reference'],
+                         {'domain_id': 'kuavo5-w', 'clock_id': 'host_realtime',
+                          'timestamp_basis': 'host_realtime'})
+        ns_d = declare('camera_depth', '/depth', 'image/depth-zlib', c, aligned=True, namespace='/robot_a')[0]
+        self.assertEqual(ns_d['vendor']['clock_reference']['domain_id'], 'robot_a')
 
     def test_registration_requires_parameter_frame_intrinsics_and_dimensions(self):
         c = calibration(self.info())

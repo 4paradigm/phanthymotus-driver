@@ -127,6 +127,16 @@ class McpTests(unittest.TestCase):
         self.assertEqual(logger._buckets['ok']['suppressed'], 799)
         self.assertEqual(len(logger._buckets), 1)
 
+    def test_archive_state_changes_are_not_hidden_by_request_sampling(self):
+        logger = main._McpRequestLog()
+        states = ['queued', 'captured', 'listed', 'listed', 'deleted']
+        with patch.object(main, 'time', types.SimpleNamespace(monotonic=lambda: 0.)), patch('builtins.print') as log:
+            for state in states:
+                logger.emit('media request', event=('vision_capture', state))
+        self.assertEqual(log.call_count, 4)
+        for call, state in zip(log.call_args_list, ('queued', 'captured', 'listed', 'deleted')):
+            self.assertIn(f'tool=vision_capture state={state}', call.args[0])
+
     def test_sampled_request_logs_still_escape_and_cap_untrusted_lines(self):
         handler_type = main._handler()
         handler = handler_type.__new__(handler_type)
@@ -266,7 +276,8 @@ class DeploymentTests(unittest.TestCase):
         for line in (ROOT / "Dockerfile").read_text().splitlines():
             if line.startswith("COPY "):
                 for source in shlex.split(line)[1:-1]:
-                    candidate = extras.get(source.rstrip('/'), ROOT / source)
+                    parts = Path(source).parts
+                    candidate = extras.get(parts[0], ROOT / parts[0]).joinpath(*parts[1:])
                     self.assertTrue(candidate.exists(), f"COPY source missing: {source}")
         self.assertIn("COPY deploy/ /deploy/", (ROOT / "Dockerfile").read_text())
         self.assertIn("COPY resource/ /work/resource/", (ROOT / "Dockerfile").read_text())
