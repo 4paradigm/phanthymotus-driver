@@ -233,7 +233,7 @@ class Plugin:
 
     def start(self):
         # Bundle boot advertises the card. Only the wired start opens DDS.
-        return {"state": self.state}
+        return {"state": "ready"}
 
     def request_pause(self):
         """Bound base owner API for manual interruption."""
@@ -339,8 +339,11 @@ class Plugin:
                         self._set_modes(True)
                     return _error(str(exc))
                 if self.state != "idle":
-                    return ({"state": self.state, "input": self.topic} if topic == self.topic
-                            else _error("先停止当前话题"))
+                    if topic != self.topic:
+                        return _error("先停止当前话题")
+                    if self.state == "paused":
+                        return _error("伺服已暂停，请明确恢复或停止")
+                    return self._started()
             else:
                 if self.state != "paused":
                     return _error("只有暂停状态可恢复")
@@ -367,8 +370,10 @@ class Plugin:
                 if self._opening is not token:
                     return _error("伺服启动已取消")
                 result = self._open(topic, channel)
-                if result["state"] == "running":
+                if result["state"] == "ready":
                     channel = None  # the reader now owns cleanup
+                    if action == "resume":
+                        result["state"] = self.state
                 return result
         except Exception as exc:
             return _error(f"无法建立伺服订阅，{exc}")
@@ -419,7 +424,12 @@ class Plugin:
                 self.base.release_servo(self)
             self.state, self.receiver = "idle", None
             raise
-        return {"state": self.state, "input": topic, "dry_run": self.dry,
+        return self._started()
+
+    def _started(self):
+        # Actuator startup acknowledges readiness. info.state continues to
+        # report the actual receiver lifecycle (idle, running or paused).
+        return {"state": "ready", "stream_state": self.state, "input": self.topic, "dry_run": self.dry,
                 "control_interface": self.interface()}
 
     def _read(self, channel):

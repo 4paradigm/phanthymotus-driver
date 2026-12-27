@@ -155,13 +155,16 @@ class _SubprocDriver:
         return True
 
     def stop(self):
-        if not self.start():
-            return False
-        try:
-            self._cmd_q.put_nowait({"kind": "stop"})
-        except Exception:
-            return False
-        return True
+        # Shutdown must address the existing worker, never start a replacement
+        # and mistake its empty queue for a stop of the original publisher.
+        with self._lock:
+            if self._proc is None or not self._proc.is_alive() or not self._ready.is_set():
+                return False
+            try:
+                self._cmd_q.put_nowait({"kind": "stop"})
+            except Exception:
+                return False
+            return True
 
     def servo(self, vx, wz, deadline):
         """Single publisher, one in-flight frame. Receipt means local write only."""
@@ -500,11 +503,27 @@ class Plugin:
 
     def stop(self):
         with self.motion_lock:
-            if self.servo_owner is not None:
-                return self.servo_owner.stop()
-            self._driver.stop()
-            self._finish_active("cancelled", {"reason": "plugin_stopped"})
-            return {"state": "idle"}
+            owner = self.servo_owner
+            try:
+                if owner is not None:
+                    result = owner.stop()
+            finally:
+                # The owner's acknowledged brake and the publisher's
+                # scheduled stop are distinct. Never skip the latter on exit.
+                queued = self._driver.stop()
+            if owner is not None and result.get("state") != "idle":
+                return result
+            stopped = self._finish_stop(queued, "plugin_stopped", owned=owner is not None)
+            return {"state": "idle"} if stopped["ok"] else stopped
+
+    def _finish_stop(self, queued, reason, *, owned=False):
+        active = self._finish_active("cancelled" if queued else "failed",
+                                     {"reason": reason if queued else "stop_not_queued"})
+        action_id = active["action_id"] if active else None
+        if not queued and (owned or active is not None):
+            return {"ok": False, "state": "error", "action_id": action_id,
+                    "message": "底盘停车请求未能入队，未确认停稳"}
+        return {"ok": True, "state": "idle", "reason": "command", "action_id": action_id}
 
     def busy(self):
         with self._action_lock:
@@ -602,7 +621,9 @@ class Plugin:
     def dispatch(self, action, args):
         with self.motion_lock:
             if self.servo_owner is not None:
-                if action in ("cancel", "stop"):
+                if action == "stop":
+                    return self.servo_owner.stop()
+                if action == "cancel":
                     return self.servo_owner.request_pause()
                 if action == "info":
                     return {"state": "owned_by_loco_servo", "safety": self._control_status()}
@@ -619,10 +640,7 @@ class Plugin:
                     "active_command": active["command"] if active else None,
                     "safety": self._control_status()}
         if action in ("cancel", "stop"):
-            self._driver.stop()
-            active = self._finish_active("cancelled", {"reason": "cancelled_by_request"})
-            return {"ok": True, "state": "idle", "reason": "command",
-                    "action_id": active["action_id"] if active else None}
+            return self._finish_stop(self._driver.stop(), "cancelled_by_request")
 
         if action not in ("forward", "backward", "turn_left", "turn_right", "move"):
             return None

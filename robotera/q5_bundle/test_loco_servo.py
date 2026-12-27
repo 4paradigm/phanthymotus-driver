@@ -94,7 +94,9 @@ def rig(monkeypatch):
 def start(rig, **config):
     p = rig.plugin
     assert p.dispatch("config", {"dry_run": False, **config})["ok"]
-    assert p.dispatch("start", {"input_topics": ["/one"]})["state"] == "running"
+    opened = p.dispatch("start", {"input_topics": ["/one"]})
+    assert opened["state"] == "ready" and opened["stream_state"] == "running"
+    assert p.dispatch("info", {})["state"] == "running"
     rig.time += 1
     return p
 
@@ -117,6 +119,27 @@ def test_manifest_mounted_missing_disabled_and_no_boot_action():
             assert "footprint" not in info["control_interface"]
             assert not bundle.dispatch("loco_servo", {"action": "config", "dry_run": False})["ok"]
             assert "resume" not in bundle.get_all_tools()[0]["inputSchema"]["x-action-params"]
+
+
+def test_actuator_ready_is_separate_from_stream_and_does_not_reopen_input(rig, monkeypatch):
+    p = rig.plugin
+    channel = Mock()
+    monkeypatch.setattr(servo, "Input", channel)
+    assert p.start() == {"state": "ready"}
+    assert p.dispatch("info", {})["state"] == "idle"
+    channel.assert_not_called()
+    for _ in range(2):
+        result = p.dispatch("start", {"input_topic": "/one"})
+        assert result["state"] == "ready" and result["stream_state"] == "running"
+        assert p.dispatch("info", {})["state"] == "running"
+        assert result["dry_run"] is True and p.receiver is channel.return_value
+    channel.assert_called_once_with("/one")
+    channel.return_value.close.assert_not_called()
+    assert p.dispatch("pause", {})["state"] == "paused"
+    assert p.dispatch("start", {"input_topic": "/one"})["state"] == "error"
+    assert p.dispatch("info", {})["state"] == "paused"
+    assert p.dispatch("stop", {})["state"] == "idle"
+    assert not rig.writes and rig.base.servo_owner is None
 
 
 def test_bundle_binds_declared_siblings_independently_of_card_name_and_order(monkeypatch):
@@ -449,6 +472,9 @@ def test_manual_timed_move_with_dry_servo_keeps_matching_receipt(rig, monkeypatc
     assert rig.base.servo_owner is None
     driver = rig.base._driver = base_drive._SubprocDriver(10, 3, "", enabled=False)
     driver.start = Mock(return_value=True)
+    driver._proc = Mock()
+    driver._proc.is_alive.return_value = True
+    driver._ready.set()
     driver._cmd_q = queue.Queue()
     scheduler = base_drive._CommandScheduler(10, 3)
     result = rig.base.dispatch("forward", {"speed_mps": .1, "duration_s": .2, "action_id": "timed"})
@@ -473,6 +499,21 @@ def test_manual_timed_move_with_dry_servo_keeps_matching_receipt(rig, monkeypatc
     assert notify.call_count == 1 and not rig.base.busy()
     assert notify.call_args.args[:2] == ("timed", "completed" if end == "duration" else "cancelled")
     assert driver._cmd_q.empty() and not rig.writes
+
+
+@pytest.mark.parametrize("end", ["cancel", "stop", "shutdown"])
+def test_failed_manual_stop_does_not_report_idle_or_success(rig, monkeypatch, end):
+    notify = Mock()
+    monkeypatch.setattr(base_drive, "_acp_notify", notify)
+    rig.client.get_lifecycle_state.return_value = "active"
+    rig.base._driver.stop.return_value = False
+    ack = rig.base.dispatch("forward", {"speed_mps": .1, "duration_s": .5, "action_id": "manual1"})
+    assert ack["state"] == "queued"
+    result = rig.base.stop() if end == "shutdown" else rig.base.dispatch(end, {})
+    assert not result["ok"] and result["state"] == "error" and result["action_id"] == "manual1"
+    rig.base._complete_after_duration("manual1", .5)
+    assert notify.call_count == 1 and notify.call_args.args[:2] == ("manual1", "failed")
+    assert notify.call_args.args[2]["reason"] == "stop_not_queued"
 
 
 def test_dead_publisher_does_not_replay_old_commands_or_acks(monkeypatch):
@@ -505,13 +546,89 @@ def test_base_uses_bound_owner_interface_without_sibling_dispatch(rig, action):
 
     assert not interrupt()["ok"]
     assert rig.base.servo_owner is p and p.state == "paused"
-    assert p.stop_pending == (action == "shutdown")
+    assert p.stop_pending == (action != "cancel")
     assert [w[:2] for w in rig.writes] == [(.03, .05), (0., 0.)]
+    assert rig.base._driver.stop.call_count == int(action == "shutdown")
     rig.time += 1
     rig.odom._on_msg(odometry(rig.time))
-    assert interrupt()["state"] == ("idle" if action == "shutdown" else "paused")
+    if action != "cancel":
+        assert "停止" in p._start_input("resume", {})["message"]
+    assert interrupt()["state"] == ("paused" if action == "cancel" else "idle")
     assert rig.base.servo_owner is None and len(rig.writes) == 2
+    assert p.dry == (action != "cancel")
     p.dispatch.assert_not_called()
+
+
+def test_base_explicit_stop_cannot_turn_into_a_pause_or_restore_live(rig):
+    p = start(rig)
+    p._accept(message(rig.time))
+    assert not rig.base.dispatch("stop", {})["ok"]
+    assert p.dispatch("info", {})["stop_pending"]
+    assert not p.dispatch("resume", {})["ok"]
+    rig.time += 1
+    rig.odom._on_msg(odometry(rig.time))
+    assert not p.dispatch("resume", {})["ok"]
+    assert rig.base.dispatch("stop", {})["state"] == "idle"
+    assert p.state == "idle" and p.dry and rig.base.servo_owner is None
+    assert p.receiver is None and len(rig.writes) == 2
+    assert not p.dispatch("resume", {})["ok"]
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_bundle_shutdown_schedules_publisher_stop_after_servo_brake(rig, confirmed):
+    p = start(rig)
+    p._accept(message(rig.time))
+    events = []
+    driver = rig.base._driver
+    driver.servo.side_effect = lambda *args: events.append(args) or confirmed
+    driver.stop.side_effect = lambda: events.append("publisher_stop") or True
+    bundle = main.Q5Bundle.__new__(main.Q5Bundle)
+    bundle._plugins = [rig.base, p]
+    bundle.stop_all()
+    assert events[:2] == [(0., 0., None), "publisher_stop"]
+    assert all(item == (0., 0., None) for item in events[2:])
+    driver.stop.assert_called_once_with()
+    assert p.state == "paused" and p.stop_pending and rig.base.servo_owner is p
+    assert bool(p.fault) is not confirmed
+    assert not p.dispatch("resume", {})["ok"]
+
+
+def test_shutdown_of_idle_owner_still_signals_publisher(rig):
+    p = start(rig)
+    assert rig.base.stop() == {"state": "idle"}
+    rig.base._driver.stop.assert_called_once_with()
+    assert p.dry and p.state == "idle" and not rig.writes
+
+
+def test_publisher_stop_attempted_if_owner_raises(rig):
+    p = start(rig)
+    p.stop = Mock(side_effect=RuntimeError("owner error"))
+    with pytest.raises(RuntimeError, match="owner error"):
+        rig.base.stop()
+    rig.base._driver.stop.assert_called_once_with()
+    assert rig.base.servo_owner is p
+
+
+def test_shutdown_does_not_report_idle_on_failed_publisher_stop(rig):
+    start(rig)
+    rig.base._driver.stop.return_value = False
+    result = rig.base.stop()
+    assert result["state"] == "error" and not result["ok"]
+
+
+def test_stop_does_not_start_or_replace_a_publisher():
+    driver = base_drive._SubprocDriver(10, 3, "", enabled=False)
+    driver.start = Mock(side_effect=AssertionError("must not spawn on stop"))
+    driver._cmd_q = queue.Queue()
+    assert not driver.stop()
+    driver._proc = Mock()
+    driver._proc.is_alive.return_value = False
+    driver._ready.set()
+    assert not driver.stop() and driver._cmd_q.empty()
+    driver._proc.is_alive.return_value = True
+    assert driver.stop()
+    assert driver._cmd_q.get_nowait() == {"kind": "stop"}
+    driver.start.assert_not_called()
 
 
 def test_bound_owner_failed_stop_retains_the_fault_and_exclusive_lock(rig):
@@ -623,6 +740,16 @@ def test_guard_denies_unknown_and_unsafe(rig, case, reason):
     json.dumps(p.dispatch("info", {}), allow_nan=False)
 
 
+def test_estop_between_velocity_frames_is_checked_on_the_next_poll(rig):
+    p = start(rig)
+    p._accept(message(rig.time))
+    rig.time += 20
+    rig.fsm["state"] = 7
+    p._tick()
+    assert p.state == "paused" and "FSM" in p.reason
+    assert [w[:2] for w in rig.writes] == [(.03, .05), (0., 0.)]
+
+
 def test_loss_while_moving_and_no_bypass(rig):
     p = start(rig)
     p._accept(message(rig.time))
@@ -710,7 +837,8 @@ def test_servo_requires_actual_source_time_even_on_fresh_local_fsm(rig, source_a
         assert result["state"] == "error" and "FSM" in result["message"]
         assert rig.base.servo_owner is None and not rig.writes
         return
-    assert result["state"] == "running"
+    assert result["state"] == "ready" and result["stream_state"] == "running"
+    assert p.dispatch("info", {})["state"] == "running"
     rig.time += 1
     p._accept(message(rig.time))
     rig.fsm["message_timestamp_ms"] = None
