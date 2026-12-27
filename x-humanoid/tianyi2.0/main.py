@@ -542,15 +542,25 @@ class TianyiDeviceBundle:
 
         self._head_command_lock = _threading.RLock()
         self._head_servo = None
-        if plugins_cfg.get("head_servo", {}).get("enabled", False):
+        head_cfg = plugins_cfg.get("head_servo", {})
+        if not isinstance(head_cfg, dict):
+            print("[bundle] plugins.head_servo 必须是配置对象，跳过头部伺服卡", flush=True)
+        elif not isinstance(head_cfg.get("enabled", False), bool):
+            print("[bundle] plugins.head_servo.enabled 必须为布尔值，跳过头部伺服卡", flush=True)
+        elif head_cfg.get("enabled", False):
             from head_servo_process import HeadServoPlugin
-            self._head_servo = HeadServoPlugin(
-                plugins_cfg["head_servo"], namespace, ros2,
-                conflict=self._head_motion_problem)
-            if self._head_gesture is not None:
-                self._head_gesture.set_head_owner(self._head_servo.reserves_head)
-            self._plugins.append(self._head_servo)
-            print("[bundle] HeadServoPlugin loaded")
+            try:
+                head = HeadServoPlugin(
+                    head_cfg, namespace, ros2, conflict=self._head_motion_problem)
+            except (ValueError, TypeError, OverflowError) as exc:
+                print(f"[bundle] plugins.head_servo 配置无效，跳过头部伺服卡。"
+                      f"{type(exc).__name__} {str(exc)[:240]!r}", flush=True)
+            else:
+                self._head_servo = head
+                if self._head_gesture is not None:
+                    self._head_gesture.set_head_owner(head.reserves_head)
+                self._plugins.append(head)
+                print("[bundle] HeadServoPlugin loaded")
 
         self._head_motions_for = self._plugins
         self._head_motions = self._build_head_motions()

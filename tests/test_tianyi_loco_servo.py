@@ -522,6 +522,9 @@ def test_navi_head_resource_cannot_masquerade_as_base_with_a_different_source(se
     {"resource": "head", "control_interface": {"resource": "base"}},
     {"format": "control/head_velocity", "control_interface": {"format": "control/velocity"}},
     {"groups": [{"resource": "base"}, {"resource": "head"}]},
+    {"groups": [{"format": "control/head_velocity"}]},
+    {"groups": [{"frame": "head_link"}]},
+    {"control_interface": {"groups": [{"frame": "base_link", "frame_id": "head_link"}]}},
     {"resource": "base", "control_interface": {"groups": [{"resource": "head"}]}},
     {"source": "mcp__actucore__navi_head", "format": "control/velocity", "resource": "base"},
 ])

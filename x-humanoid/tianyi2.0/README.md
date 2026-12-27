@@ -194,11 +194,11 @@ can be used as a precision target. This follows the upstream
 3. 查看 `info` 的 `input`、`control_interface`、`dry_run` 和 `dry_run_only`。收到底盘速度后，核对 `counts.accepted`、`last`、`output`。只允许前后速度 `vx`（米/秒）和偏航角速度 `wz`（弧度/秒）。默认前进首步上限为 0.03 米/秒，转向为 0.2 弧度/秒。首次纯空跑时 `counts.published` 保持 0，SDK 不连接。确认分轴归零和全零立即生效，再检查断流、暂停、恢复和停止。切换空跑、恢复或启动后只接受更晚的新帧，同一毫秒的帧也会丢弃。暂停恢复保留来源序号，系统时钟回拨不会降低当前会话的最早可接受时间。
 4. 实机控制须另获授权并核实现场安全。有效速度流期间底盘由伺服卡保留，普通导航和回充等按原有互斥处理。收到最后一条有效帧后，500 毫秒未续帧先请求零速，1000 毫秒未续帧再取消已持有的 SDK 动作。空跑状态和写入结果不能证明机器人已经停稳。本版真机效果仍待实测。
 
-**缺少开关的旧挂载只允许空跑。** 有 ROS 接收端且其他参数有效时，缺整个配置段或缺 `enabled` 仍会注册卡片，`dry_run_only: true`。已有 `dry_run: false` 会在启动日志中告警，该值不生效，其他参数保留。画布或 MCP 的 `config`、`start` 不能解锁实动。只有这类挂载需要在获授权后补写 `enabled: true`、核对 `dry_run` 并重启容器，才能切换实动。显式 `enabled: false` 隐藏卡片。
+**缺少开关的旧挂载只允许空跑。** 有 ROS 接收端且其他参数有效时，缺整个配置段或缺 `enabled` 仍会注册底盘卡片，`dry_run_only: true`。为防止旧配置意外生效，驱动构造时会强制 `dry_run: true`。已有 `dry_run: false` 会在启动日志中告警，其他参数保留。画布或 MCP 的 `config`、`start` 不能解锁实动。只有这类挂载需要在获授权后补写 `enabled: true`、核对 `dry_run` 并重启容器，才能切换实动。显式 `enabled: false` 隐藏卡片。
 
 若 `plugins.loco_servo` 明确写成 `null` 或列表，开关值不是布尔值，或速度参数校验失败，启动日志会指出配置问题并只跳过这张卡。其他工具仍可注册。检查日志中的 `plugins.loco_servo`，修正挂载并重启。例如 `speed_preset: slow` 的前向上限为 0.15 米/秒，`min_vx: 0.2` 会与之冲突。系统不会擅自调整限值。
 
-端口 0 的 `cmd` 也可能承载头部纯偏航。若命令顶层或 `control_interface` 回显中有 `format`，须为 `control/velocity`。每一处 `resource` 和 `groups[].resource` 均须指向 `base`。任一声明冲突都会在仲裁前拒绝，原因见 `last.reason`。无这些字段的旧底盘帧仍可接收。保留对头部端口 2 的 `/head_cmd` 话题和 `mcp__actucore__navi_head` 来源的拒绝。旧生产端若没有任何目标声明，仅凭六轴偏航无法区分同一端口上的头部与底盘。接线前须核对输出用途，头部只接端口 2。
+端口 0 的 `cmd` 也可能承载头部纯偏航。命令顶层、`control_interface` 回显及各自的 `groups` 中，显式 `format` 须为 `control/velocity`，`resource` 须为 `base`。分组若声明坐标系，须为 `base_link`。任一声明冲突都会在仲裁前拒绝，原因见 `last.reason`。无这些字段的旧底盘帧仍可接收。保留对头部端口 2 的 `/head_cmd` 话题和 `mcp__actucore__navi_head` 来源的拒绝。旧生产端若没有任何目标声明，仅凭六轴偏航无法区分同一端口上的头部与底盘。接线前须核对输出用途，头部优先接端口 2。
 
 普通 `twist` 命令无需携带顶层坐标系或描述回显。若显式声明，顶层和周期回显中的 `frame`、`frame_id` 需符合 `base_link`，仅顶层 `frame` 兼容旧值 `body`。单位应为米/秒、弧度/秒、秒。与底盘协议、模式、轴数、轴序或单位冲突的回显会被拒绝。
 
@@ -268,8 +268,9 @@ velocity topic. If supplied together, `input_topic` and the sole entry in
 `input_topics` must agree. There is no fallback topic. Connect only Navi's
 chassis `cmd` port. The head port can send a pure yaw with the same six axes.
 Check that port 0 actually targets the chassis. When supplied at the top
-level or in `control_interface`, `format` must be `control/velocity`, and
-`resource` and all explicit group resources must be `base`. Legacy base
+level, in `control_interface` or in their groups, `format` must be
+`control/velocity` and `resource` must be `base`. Group frames must match
+`base_link` when declared. Legacy base
 frames may omit these fields. The card also refuses `/head_cmd` topics and
 the current `mcp__actucore__navi_head` source. Without a declared target,
 pure yaw on the same port can be indistinguishable. Wire the head to port 2.
@@ -285,7 +286,8 @@ in dry-run. Starting an already paused/yielded session does not resume it.
 
 **Legacy mounts missing `plugins.loco_servo` or its `enabled` key are dry-run
 only.** With a ROS receiver, the card remains visible and `info.dry_run_only`
-is true. A mounted `dry_run: false` triggers a warning and has no effect.
+is true. The driver forces `dry_run: true` on this path. A mounted
+`dry_run: false` triggers a warning and has no effect.
 Both `config` and `start` reject requests to disable dry-run. To change this
 deployment setting, first obtain authorization, set `enabled: true`, review
 the saved `dry_run` value and restart the container. Explicit `enabled: false`
@@ -614,16 +616,24 @@ Official references: [platform and heartbeat API](https://developer.slamtec.com/
 
 ## Head servo card
 
-**头部接线与排错**。天轶 `head_servo` 只接 Navi 端口 2 的
-`head_cmd`（`control/head_velocity`）。旧流程若使用主输出 `cmd` 控头，
-需改接端口 2。先保持空跑，启动后用 `info` 核对话题和 `counts.accepted`。
+**头部接线与排错**。天轶 `head_servo` 优先接 Navi 端口 2 的
+`head_cmd`（`control/head_velocity`）。先保持空跑，启动后用 `info`
+核对话题和 `counts.accepted`。
 传入 `input_topics` 时只能有一路，同时传 `input_topic` 时必须一致。多路、
 冲突或以 `/navi/cmd` 结尾的接线会在启动工作进程前报错。
-自定义话题也会拒绝 Navi 主输出 `mcp__actucore__navi` 和显式冲突的
-坐标系或资源，原因见 `last.reason`。头部描述回显可省略，声明时
-`frame` 和 `frame_id` 应为 `head_link`，资源应为 `head`。
-名称检查只能拦截已知错接。若转发端同时更换话题、改写来源并省略目标信息，
+
+若在自定义话题使用 Navi 端口 0 控头，来源 `mcp__actucore__navi`
+每帧顶层都须同时带 `format: control/head_velocity` 和 `resource: head`。
+缺任一项请改接端口 2。其余合法头部流仍可省略这两项。
+命令、描述回显及分组中的显式声明须一致，`frame` 和 `frame_id` 须指向
+`head_link`。检查失败时查看 `last.reason`。来源和话题检查只用于兼容旧版，
+不授予实动权限。若转发端同时更换话题、改写来源并省略目标信息，
 单凭纯偏航数值无法判断它要控制哪个部位。
+
+随包 `plugins.head_servo` 默认启用且空跑。旧挂载缺少 `enabled` 或明确关闭时
+保留关闭。配置段类型错误、开关非布尔值或限值错误时，启动日志会提示并跳过
+头部卡。启动、暂停恢复和切换空跑状态后，须等待时间戳严格晚于切换毫秒的新帧。
+恢复或切换空跑状态保留各来源已接受的序号，系统时钟回拨也不会降低会话时间下限。
 
 `head_servo` is a continuous angular-velocity actuator for Tianyi 2.0's head
 (`head_link`, domain-42 `control/head_velocity` input -> domain-0 `/head/cmd_pos`
@@ -638,10 +648,12 @@ position increments). It accepts `motus.control/1` `twist` messages using `wy`
 - **Lifecycle & arbitration**: bundle startup is inert; only MCP/canvas `start`
   with one explicit `control/head_velocity` stream subscribes. A single
   `input_topics` entry and `input_topic` must agree if both are supplied.
-  Use Navi port 2 (`head_cmd`). Rewire legacy port 0 setups. The card rejects
-  `/navi/cmd` suffixes at start and the current Navi port 0 source even on
-  custom topics. Optional frame and resource declarations must agree with
-  `head_link` and `head`. These checks cannot distinguish unlabeled yaw
+  Prefer Navi port 2 (`head_cmd`). The card rejects `/navi/cmd` suffixes at
+  start. On a custom topic, the port 0 source `mcp__actucore__navi` needs
+  both `format: control/head_velocity` and `resource: head` at the top of
+  every frame. Use port 2 if the producer omits either. Explicit targets in
+  messages, echoes and groups must agree and frames must match `head_link`.
+  These compatibility checks cannot distinguish unlabeled yaw
   commands if a relay changes both topic and source. `head_servo` and
   `head` / `head_gesture` share atomic bidirectional arbitration: active head
   gestures block `head_servo` start/resume, and a running `head_servo` blocks
@@ -656,8 +668,14 @@ position increments). It accepts `motus.control/1` `twist` messages using `wy`
   watchdog, `pause`, and `stop` each publish a single feedback-anchored hold
   command so the motor controller stops immediately without coasting to the
   `max_lead_deg` lookahead, and live `config` updates call
-  `ControlSink.reconfigure()` in place so sequence arbitration and
-  `max_delta_per_step` baselines survive.
+  `ControlSink.reconfigure()` in place. Limit-only updates keep the slew
+  baseline. Start, resume and dry-run changes require a command stamped
+  strictly after the transition millisecond. Resume and mode changes keep
+  sequence and priority history and restart the velocity ramp from zero.
+  Clock rollback cannot lower the session's minimum timestamp.
+- The bundled head card is enabled in dry-run. An omitted or false
+  `plugins.head_servo.enabled` keeps the head card off. A malformed section,
+  toggle or limit generates a startup warning and skips only this card.
 
 ## Head camera snapshot card
 

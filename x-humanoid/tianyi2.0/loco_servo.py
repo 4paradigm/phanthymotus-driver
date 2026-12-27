@@ -842,10 +842,14 @@ class LocoServoPlugin:
             if "resource" in fields and fields["resource"] != "base":
                 return f"{prefix}resource must target the base"
             groups = fields.get("groups", [])
-            if not isinstance(groups, list) or any(
-                    not isinstance(group, dict) or group.get("resource", "base") != "base"
-                    for group in groups):
+            if not isinstance(groups, list):
                 return f"{prefix}groups must target the base"
+            for index, group in enumerate(groups):
+                if (not isinstance(group, dict) or group.get("resource", "base") != "base"
+                        or group.get("format", "control/velocity") != "control/velocity"
+                        or group.get("frame", "base_link") != "base_link"
+                        or group.get("frame_id", "base_link") != "base_link"):
+                    return f"{prefix}groups[{index}] must target the base"
             units = fields.get("units", {})
             if not isinstance(units, dict):
                 return f"{prefix}units must be an object"

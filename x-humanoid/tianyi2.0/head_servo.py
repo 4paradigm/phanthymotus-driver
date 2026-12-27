@@ -140,6 +140,11 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
+def _next_stamp_ms() -> int:
+    # The sink's lower bound is inclusive. Exclude the transition millisecond.
+    return int(time.time() * 1000) + 1
+
+
 def _validated_input_topic(args: dict) -> str:
     """Validate the same wiring before spawning a worker and before subscribing."""
     topic = args.get("input_topic")
@@ -160,27 +165,43 @@ def _validated_input_topic(args: dict) -> str:
     return topic
 
 
-def _head_stream_problem(payload) -> str | None:
+def _head_stream_problem(payload, descriptor) -> str | None:
     if not isinstance(payload, dict):
         return "head command must be an object"
-    # Both Navi outputs can be identical yaw-only twists. The port 0 source
-    # is a veto on custom topics between descriptor echoes, never a grant.
-    if payload.get("source") == "mcp__actucore__navi":
-        return "Navi cmd cannot drive the head; connect head_cmd"
+    # Legacy port 0 yaw is ambiguous between descriptor echoes. A remapped
+    # port 0 needs both per-frame head tags, regardless of earlier messages.
+    if payload.get("source") == "mcp__actucore__navi" and (
+            payload.get("format") != "control/head_velocity" or payload.get("resource") != "head"):
+        return "ambiguous or chassis Navi cmd cannot drive the head; connect head_cmd"
     echo = payload.get("control_interface", {})
     if not isinstance(echo, dict):
         return "control_interface must be an object"
+    for key in ("control_interface", "mode", "dof", "joint_names"):
+        if key in echo and echo[key] != descriptor[key]:
+            return f"control_interface.{key} conflicts with head twist"
     for prefix, fields in (("", payload), ("control_interface.", echo)):
+        units = fields.get("units", {})
+        if not isinstance(units, dict):
+            return f"{prefix}units must be an object"
+        for key, expected in descriptor["units"].items():
+            if key in units and units[key] != expected:
+                return f"{prefix}units.{key} must be {expected}"
+        if "format" in fields and fields["format"] != "control/head_velocity":
+            return f"{prefix}format must be control/head_velocity"
         for key in ("frame", "frame_id"):
             if key in fields and fields[key] != "head_link":
                 return f"{prefix}{key} must match head_link"
         if "resource" in fields and fields["resource"] != "head":
             return f"{prefix}resource must target the head"
         groups = fields.get("groups", [])
-        if not isinstance(groups, list) or any(
-                not isinstance(group, dict) or group.get("resource", "head") != "head"
-                for group in groups):
+        if not isinstance(groups, list):
             return f"{prefix}groups must target the head"
+        for index, group in enumerate(groups):
+            if (not isinstance(group, dict) or group.get("resource", "head") != "head"
+                    or group.get("format", "control/head_velocity") != "control/head_velocity"
+                    or group.get("frame", "head_link") != "head_link"
+                    or group.get("frame_id", "head_link") != "head_link"):
+                return f"{prefix}groups[{index}] must target the head"
     return None
 
 
@@ -229,6 +250,7 @@ class HeadServoPlugin:
         self._paused = False
         self._holding_state = ""
         self._watchdog_hold_published = False
+        self._waiting_for_command = False
         self._events: list[dict] = []
         self._input_topic = ""
         self._sink = None
@@ -464,14 +486,21 @@ class HeadServoPlugin:
             if self._running and not self._paused and not was_dry_run and new_dry_run:
                 self._hold(source="config")
             self._commit_config(validated)
-            if was_dry_run and not self._dry_run:
+            if was_dry_run != self._dry_run:
                 self._target_rad = None
                 self._last_apply_at = None
-                self._moving_cmd = False
+                self._last_command = [0.0] * 6
                 self._watchdog_hold_published = False
-                if self._sink is not None:
-                    self._sink = self._new_sink()
+                self._rearm()
         return self._info()
+
+    def _rearm(self):
+        if self._sink is not None:
+            self._sink.rearm(min_stamp_ms=_next_stamp_ms())
+            self._sink.rebase([0.0] * 6)
+            # Keep arbitration and sequence history. A dry or already braked
+            # command must not generate a new watchdog hold after resume.
+            self._waiting_for_command = not self._moving_cmd
 
     def _new_sink(self) -> ControlSink:
         sink = ControlSink(
@@ -483,7 +512,7 @@ class HeadServoPlugin:
             require_observation=True,
             max_ttl_ms=WATCHDOG_MS,
             future_tolerance_ms=50,
-            min_stamp_ms=int(time.time() * 1000),
+            min_stamp_ms=_next_stamp_ms(),
         )
         sink.rebase([0.0] * 6)
         return sink
@@ -513,6 +542,7 @@ class HeadServoPlugin:
                 return {"state": "error", "error": f"head_servo ROS init failed: {exc}"}
             self._commit_config(validated)
             self._sink = self._new_sink()
+            self._waiting_for_command = False
             self._input_topic = topic
             self._running = True
             self._paused = False
@@ -584,6 +614,7 @@ class HeadServoPlugin:
             self._watchdog_hold_published = False
             if not was_paused:
                 self._hold(source="pause")
+                self._rearm()
                 self._announce("paused", "explicit pause")
         return self._info()
 
@@ -594,17 +625,15 @@ class HeadServoPlugin:
             conflict = self._conflict()
             if conflict:
                 return {"state": "error", "error": conflict}
-            was_paused = self._paused
+            if not self._paused:
+                return self._info()
             self._paused = False
             self._holding_state = ""
             self._watchdog_hold_published = False
             self._target_rad = None
-            self._moving_cmd = False
             self._last_apply_at = None
-            if was_paused and self._sink is not None:
-                self._sink = self._new_sink()
-            if was_paused:
-                self._announce("resumed_from_pause", "explicit resume")
+            self._rearm()
+            self._announce("resumed_from_pause", "explicit resume")
         return self._info()
 
     def _info(self) -> dict:
@@ -828,7 +857,7 @@ class HeadServoPlugin:
             if err:
                 self._handle_safety_block(err, sink=sink)
                 return
-            problem = _head_stream_problem(payload)
+            problem = _head_stream_problem(payload, self._descriptor)
             if problem:
                 self._counts["rejected"] += 1
                 self._last_error = problem
@@ -855,7 +884,7 @@ class HeadServoPlugin:
     def _tick(self):
         with self._lock:
             sink = self._sink
-            if sink is None or not self._running or self._paused:
+            if sink is None or not self._running or self._paused or self._waiting_for_command:
                 return
             sink.tick()
 
@@ -896,6 +925,7 @@ class HeadServoPlugin:
             self._handle_safety_block(err)
             return
 
+        self._waiting_for_command = False
         self._last_command = [0.0, 0.0, 0.0, 0.0, wy, wz]
         target = self._integrate_target(wy, wz, now)
         self._watchdog_hold_published = False
