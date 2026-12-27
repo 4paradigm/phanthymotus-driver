@@ -16,6 +16,8 @@
 
 镜像内 `/work/config.yaml` 的 `plugins.loco_servo` 默认启用，`dry_run: true`，`rotate_only: false`。使用 `CONFIG_PATH` 挂载旧配置且缺少伺服项时也默认注册为空跑。显式关闭本卡，或缺少已启用的 `loco`、`state`、`motion_switcher`，或启用另一条原生控制路径 `controlled_spatial` 时不注册。驱动本身启动时不订阅速度流。
 
+已启用的伺服挂载仅接受布尔型的 `dry_run` 和 `rotate_only`。误填 `rotate`、把布尔值写成字符串等会让本卡保持 `error`，驱动日志及 `info.message` 给出问题字段。其他插件可继续启动，手动卡的反馈保护仍生效。无法通过画布 `config` 或 `start` 覆盖挂载错误。先修正挂载，在下次获准启动驱动时检查 `info`。
+
 | 项目 | 本卡约定 |
 | --- | --- |
 | 输入 | `std_msgs/String` 内的 `motus.control/1` JSON，来源 `mcp__actucore__navi`，`twist`，`base_link`，按 `vx vy vz wx wy wz` 顺序 |
@@ -42,7 +44,14 @@ Core 只周期性回显 `control_interface`。普通帧可省略回显，未协�
 
 实动会话从启动检查开始记录接管事件。手柄短暂按下又释放、出现锁定或反馈时间不递增，都会使原会话失效，包括暂停、模式查询和停车等待期间。需要明确停止并重新检查，恢复操作无法清除接管记录。
 
-手动和伺服共用阻尼保护。发出 `Damp` 后，仅有成功回执仍禁止 `Move` 和 `StopMove`，须再收到回执之后的递增运控状态，确认可走模式、步态和动作进度。请求失败或回执丢失时保留保护。
+手动和伺服共用阻尼保护。即使伺服空跑，手动卡的保护也已生效。已知锁腿后即使反馈断流，也不能据此推断已解锁。`stop_move` 和 `move(duration=0)` 此时返回 `ret=-1`，`message` 提示 `sport` 过期及接收年龄。手动持续移动在下一次发送前也会检查锁定。发出 `Damp` 后，仅有成功回执仍禁止 `Move` 和 `StopMove`，须再收到回执之后、设备时间递增且接收顺序和时效均有效的运控状态，确认可走模式、步态和动作进度。请求失败或回执丢失时保留保护。
+
+## 空间导航交接
+
+1. 用 `info.base_blockers` 查看阻止实动启动的插件。启用伺服后，空间导航从路径规划起占用底盘，交还控制权前拒绝另一轮导航及普通手动移动。人工 `stop_move`、`move(duration=0)`、`damp` 会先取消待发的导航指令，停车仍遵守阻尼保护。
+2. 调用 `spatial.stop_nav` 后，`release_pending=true` 表示已要求取消，清理仍在进行。`wait_navigation_done` 等待该次导航结束。取消、超时、SLAM 断开及执行故障都会保留失败结果，直到受理下一次导航。停止地图传感器不会取消导航。规划结果迟到或代理队列拥堵时，取消后未入队的导航指令将被拦截。已入队的指令无法撤回。
+3. 导航已接管时，退出前尝试一次 `OA_Move(0, 0, 0)`，随后请求 `OA_UseRemoteCommandFromApi(False)` 交还避障控制权。零速调用只确认本地发送，控制权交还另有应答。原导航大角度转向还会调用运动服务 `SportClient.Move`，两项返回成功均不能证明实际停稳。实动伺服须再等交还之后新收到的 `sport`、`low` 两路反馈并通过全部静止检查。
+4. 零速发送失败或控制权交还未确认时，`info.base_blockers.spatial` 和 `spatial.get_status` 的 `base_blocker` 会标出接口名、返回码或异常类型。该进程保留故障，不自动重试或恢复运动。单靠反馈刷新、查询状态或停止伺服均无法解除锁定。先按现场安全流程确认停稳及控制权。进程退出时最多给导航清理留出 3 秒等待，超时只报告未确认，无法保证已停稳。
 
 ## 停车未确认时
 
@@ -53,3 +62,7 @@ Core 只周期性回显 `control_interface`。普通帧可省略回显，未协�
 ## 离线测试
 
 在仓库根目录运行 `python3 -m pytest -q tests/test_go2*.py tests/test_control*.py unitree/go2/tests`。专项测试代替硬件和 ROS 通道，覆盖真实驱动入口、原始回调、接线、时效、限步、互斥与故障。未在目标镜像或真机确认。
+
+实机复核需记录机型、固件、镜像版本、锁定状态下手动 `move`、`stop_move`、`damp` 的行为、导航交接时两路反馈的变化及真实停稳时间。没有本版本的实机记录。
+
+维护随包 SDK 时请保留 `unitree_sdk2py/rpc/request_future.py` 中的本地修复。`RequestFutureQueue.Remove` 按请求编号移除等待项，编号不存在时也可安全返回。更新上游副本后需回归超时及迟到回执。

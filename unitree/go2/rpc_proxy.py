@@ -11,6 +11,7 @@ Running RPC calls in a subprocess with minimal threads avoids this entirely.
 import multiprocessing
 import threading
 import time
+from contextlib import nullcontext
 
 
 def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.Queue,
@@ -150,13 +151,16 @@ class RpcProxy:
         self._lock = threading.Lock()
         self._serial = 0
 
-    def _call(self, client: str, method: str, *args, timeout: float = 15.0, **kwargs):
+    def _call(self, client: str, method: str, *args, timeout: float = 15.0, guard=None, **kwargs):
         with self._lock:
             # A delayed success from an older Move cannot confirm StopMove or
             # the release of OA control when handing the chassis to Navi.
-            self._serial += 1
-            self._cmd_q.put({"request": self._serial, "client": client, "method": method,
-                             "args": args, "kwargs": kwargs})
+            # Recheck cancellation after waiting for other RPCs. Keep the
+            # navigation lock only for enqueue, never across the reply wait.
+            with guard() if guard else nullcontext():
+                self._serial += 1
+                self._cmd_q.put({"request": self._serial, "client": client, "method": method,
+                                 "args": args, "kwargs": kwargs})
             deadline = time.monotonic() + timeout
             try:
                 while True:
@@ -222,8 +226,8 @@ class RpcProxy:
     def Euler(self, roll: float, pitch: float, yaw: float):
         return self._call_code("sport", "Euler", roll, pitch, yaw)
 
-    def Move(self, vx: float, vy: float, vyaw: float):
-        return self._call_code("sport", "Move", vx, vy, vyaw)
+    def Move(self, vx: float, vy: float, vyaw: float, *, guard=None):
+        return self._call_code("sport", "Move", vx, vy, vyaw, guard=guard)
 
     def Sit(self):
         return self._call_code("sport", "Sit")
@@ -320,14 +324,14 @@ class RpcProxy:
 
     # ── ObstaclesAvoidClient interface ────────────────────────────────────────
 
-    def OA_SwitchSet(self, on: bool):
-        return self._call_code("obstacles_avoid", "SwitchSet", on)
+    def OA_SwitchSet(self, on: bool, *, guard=None):
+        return self._call_code("obstacles_avoid", "SwitchSet", on, guard=guard)
 
     def OA_SwitchGet(self):
         return self._call_tuple("obstacles_avoid", "SwitchGet")
 
-    def OA_Move(self, vx: float, vy: float, vyaw: float):
-        return self._call_code("obstacles_avoid", "Move", vx, vy, vyaw)
+    def OA_Move(self, vx: float, vy: float, vyaw: float, *, guard=None):
+        return self._call_code("obstacles_avoid", "Move", vx, vy, vyaw, guard=guard)
 
     def OA_MoveToAbsolutePosition(self, x: float, y: float, yaw: float):
         return self._call_code("obstacles_avoid", "MoveToAbsolutePosition", x, y, yaw)
@@ -335,8 +339,8 @@ class RpcProxy:
     def OA_MoveToIncrementPosition(self, x: float, y: float, yaw: float):
         return self._call_code("obstacles_avoid", "MoveToIncrementPosition", x, y, yaw)
 
-    def OA_UseRemoteCommandFromApi(self, flag: bool):
-        return self._call_code("obstacles_avoid", "UseRemoteCommandFromApi", flag)
+    def OA_UseRemoteCommandFromApi(self, flag: bool, *, guard=None):
+        return self._call_code("obstacles_avoid", "UseRemoteCommandFromApi", flag, guard=guard)
 
     # ── VuiClient interface ───────────────────────────────────────────────────
 

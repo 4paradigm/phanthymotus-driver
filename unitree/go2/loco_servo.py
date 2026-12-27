@@ -92,7 +92,15 @@ def _clients():
 class LocoServo:
     def __init__(self, config, executor, loco, base_busy):
         self.feedback = Feedback()
-        self._configured = _settings(OPTIONS, {k: v for k, v in config.items() if k != "enabled"})
+        self.config_error = None
+        try:
+            fields = {k: v for k, v in config.items() if k != "enabled"}
+            self._configured = _settings(OPTIONS, {"config": fields})
+        except ValueError as exc:
+            # Keep the feedback interlock and other tools available. An
+            # invalid mount cannot be made live through start/config overrides.
+            self.config_error = f"plugins.loco_servo 配置错误，{exc}"
+            self._configured = OPTIONS.copy()
         self._settings = self._configured
         self._instances = {}
         self._instance = None
@@ -112,8 +120,8 @@ class LocoServo:
         self._retries = 0
         self._node = self._sink = None
         self._topic = ""
-        self._state = "idle"
-        self._fault = None
+        self._state = "error" if self.config_error else "idle"
+        self._fault = self.config_error
         self._stop_due = False
         self._last = None
         self._sent = self._simulated = self._refused = 0
@@ -157,7 +165,7 @@ class LocoServo:
         if result["state"] == "error":
             print(f"[go2] {result['message']}", flush=True)
 
-    def call_other(self, action, call, *, emergency=False):
+    def call_other(self, action, call, *, emergency=False, prepare=None):
         """Reserve ownership across a competing MCP call, including timed moves."""
         if emergency:
             self._interrupt.set()
@@ -174,14 +182,19 @@ class LocoServo:
                 # This servo holds the only live writer. Never queue a manual
                 # emergency behind video IPC, or send StopMove before Damp.
                 self._state, self._fault = "error", f"已被 {action} 中断，请停止伺服"
-                if action != "damp" and self.feedback.locked:
-                    return {"ret": -1, "state": "error", "message": "阻尼或站立锁定，未发 StopMove"}
+                reason = self.feedback.stop_block_reason
+                if action != "damp" and reason:
+                    return {"ret": -1, "state": "error", "message": reason}
                 self._stop_due = True
                 if not self._brake(damp=action == "damp"):
                     return {"ret": self._stop_ret, "state": "error", "message": self._fault}
                 return {"ret": 0, "status": "stopped", "duration": 0} if action == "move" else {"ret": 0}
             elif emergency and self._settings["dry_run"] and self._state == "running":
                 self._interrupt.clear()
+            if prepare is not None:
+                refusal = prepare(bool(self._other_calls))
+                if refusal:
+                    return refusal
             self._other_calls += 1
         try:
             return call()
@@ -195,6 +208,7 @@ class LocoServo:
             settings = self._instances.get(instance, self._configured)
         return {"state": self._state, "message": self._fault, "input": self._topic,
                 "instance_id": self._instance,
+                "base_blockers": self._base_busy(),
                 "topic_in": [{"topic": self._topic, "format": "control/velocity"}],
                 "stop_pending": self._stop_due and self._state == "error",
                 "stop_retries": self._retries,
@@ -204,6 +218,14 @@ class LocoServo:
                 "refused": self._refused, "feedback": self.feedback.inspect(
                     self._stop_due, generation=self._control_generation),
                 "control_interface": descriptor(settings), **settings}
+
+    def _check_ownership(self):
+        blockers = self._base_busy()
+        if blockers:
+            details = "，".join(f"{name} {reason}" for name, reason in blockers.items())
+            raise ValueError(f"其他底盘控制尚未释放，{details}")
+        if self._other_calls:
+            raise ValueError("其他底盘操作尚未结束")
 
     def _activate(self, action, args):
         instance = args.get("instance_id")
@@ -226,8 +248,8 @@ class LocoServo:
                     raise ValueError("恢复不能更换速度输入")
                 settings = self._settings
                 control = self._control_generation
-            if not settings["dry_run"] and (self._other_calls or self._base_busy()):
-                raise ValueError("其他底盘控制尚未释放")
+            if not settings["dry_run"]:
+                self._check_ownership()
             self._starting = True
             self._interrupt.clear()
             generation = self._generation
@@ -247,8 +269,7 @@ class LocoServo:
                         or generation != self._generation):
                     raise ValueError("启动或恢复已被中断")
                 if not settings["dry_run"]:
-                    if self._other_calls or self._base_busy():
-                        raise ValueError("其他底盘控制尚未释放")
+                    self._check_ownership()
                     self._check_feedback(control)
                     self._sdk = sdk
                 if action == "start":
@@ -274,6 +295,10 @@ class LocoServo:
             self._interrupt.set()
         with self._lock:
             instance = args.get("instance_id")
+            if self.config_error:
+                if action == "config":
+                    raise ValueError(self.config_error)
+                return self._info()
             if action == "info":
                 return self._info(instance)
             if action == "config":
@@ -407,8 +432,9 @@ class LocoServo:
         was_moving = self._stop_due or any(self._output)
         if self._stop_due:
             try:
-                if not damp and self.feedback.locked:
-                    raise RuntimeError("阻尼或站立锁定，未发 StopMove")
+                reason = self.feedback.stop_block_reason
+                if not damp and reason:
+                    raise RuntimeError(reason)
                 generation = self.feedback.override_generation
                 if retry_generation is not None:
                     if self._interrupt.is_set() or generation != retry_generation:

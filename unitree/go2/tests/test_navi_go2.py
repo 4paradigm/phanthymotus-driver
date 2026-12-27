@@ -1332,3 +1332,328 @@ def test_real_watchdog_thread_period_retry_window_and_exit(rig, elapsed, retry):
     assert r.dispatch("stop")["state"] == "idle"
     calls[0].join(1)
     assert done.is_set() and not calls[0].is_alive()
+
+
+@pytest.mark.parametrize("config", [{"rotate": True}, {"dry_run": "false"},
+                                     {"dry_run": False, "typo": True}])
+def test_malformed_mount_disarms_only_the_servo(rig, config):
+    r = rig
+    app = bundle(r.main, loco_servo=config)
+    app.start_all()
+    try:
+        assert app.dispatch("loco_state", {"action": "info"})["state"] == "running"
+        info = app.dispatch("loco_servo", {"action": "info"})
+        assert info["state"] == "error" and "plugins.loco_servo" in info["message"]
+        assert info["dry_run"] is True
+        assert app.dispatch("loco_servo", {"action": "start", "input_topic": TOPIC,
+                                           "dry_run": False})["state"] == "error"
+        with pytest.raises(ValueError):
+            app.dispatch("loco_servo", {"action": "config", "dry_run": False})
+        assert app._servo._node is None and not r.module._clients.called
+        assert app._servo._loco.servo_feedback is app._servo.feedback
+    finally:
+        app.stop_all()
+
+
+@pytest.mark.parametrize("stop", [{"action": "stop_move"}, {"action": "move", "duration": 0}])
+def test_stale_manual_lock_remains_visible_and_rejects_old_clear(rig, stop):
+    r = rig
+    sample(r)
+    sample(r, error_code=1002)
+    r.clock.t += 600
+    result = r.app.dispatch("loco", stop.copy())
+    assert result["ret"] == -1 and "过期" in result["message"] and "600" in result["message"]
+    assert not r.app._rpc_proxy.StopMove.called
+    # A delayed pre-lock callback with an advancing device timestamp does not
+    # count as fresh confirmation of unlock.
+    msg = NS(stamp=NS(sec=1, nanosec=3), velocity=[0., 0., 0.], yaw_speed=0.,
+             mode=0, gait_type=0, progress=0., error_code=100,
+             imu_state=NS(gyroscope=[0., 0., 0.]))
+    r.card.feedback.sport(msg, r.clock.monotonic() - .601)
+    assert r.app.dispatch("loco", stop.copy())["ret"] == -1
+    assert not r.app._rpc_proxy.StopMove.called
+    sample(r, stamp=4)
+    assert r.app.dispatch("loco", stop.copy())["ret"] == 0
+    assert r.app._rpc_proxy.StopMove.call_count == 1
+
+
+def test_manual_repeat_honors_new_stand_lock(rig):
+    r = rig
+    sample(r)
+    sample(r, error_code=1002)
+    loco = r.card._loco
+    token = loco._move_token = threading.Event()
+    assert loco._repeat_move(token, (.2, 0., 0.), .01) == -1
+    assert token.is_set() and loco.stop_failed and not r.app._rpc_proxy.mock_calls
+
+
+@pytest.fixture()
+def navigation(rig):
+    # Construct only the planner and worker path. Never run the SpatialPlugin
+    # constructor, which otherwise starts native SLAM services on the host.
+    r = rig
+    sys.modules["std_msgs.msg"].UInt8MultiArray = NS
+    spec = importlib.util.spec_from_file_location("go2_spatial", ROOT / "spatial.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.time = NS(time=r.clock.time, monotonic=r.clock.monotonic, sleep=lambda _: None)
+    nav = object.__new__(module.SpatialPlugin)
+    nav._nav_executing, nav._nav_workers = False, 0
+    nav._nav_lock = threading.Lock()
+    nav._nav_release_error = None
+    nav._nav_closed = False
+    nav._nav_idle = threading.Event()
+    nav._nav_idle.set()
+    nav._client = Mock()
+    nav.servo_feedback = r.card.feedback
+    nav._node = Mock(_nav_arrived=threading.Event(), _nav_error=None)
+    nav._node.get_pose_nav.return_value = {"x": 0., "y": 0., "yaw": 0.}
+    nav._node.is_slam_alive.return_value = True
+    nav._ensure_planner_loaded = lambda: True
+    nav._planner = Mock()
+    nav._planner.get_grid_as_points.return_value = None
+    nav._planner.plan.return_value = [(0., 0.)]
+    nav._pos_tag_topic = nav._mapping_topic = nav._slam_cloud_topic = nav._grid_map_topic = ""
+    nav._rpc_proxy = r.app._rpc_proxy
+    nav._rpc_proxy.OA_SwitchSet.return_value = 0
+    nav._rpc_proxy.OA_Move.return_value = 0
+    nav._rpc_proxy.OA_UseRemoteCommandFromApi.return_value = 0
+    r.app._plugins.append(nav)
+    sample(r)
+    sample(r)
+    return nav
+
+
+def navigate(r, nav):
+    result = r.app.dispatch("spatial", {"action": "navigate_to_map_coordinate", "x": 0., "y": 0.})
+    assert result["status"] == "navigating"
+    assert nav._node._nav_arrived.wait(1)
+
+
+@pytest.mark.parametrize("failure", [False, RuntimeError("mock SLAM exception"), None])
+def test_nav_terminal_paths_release_and_require_new_feedback(rig, navigation, failure):
+    r, nav = rig, navigation
+    if failure is not None:
+        nav._node.is_slam_alive.side_effect = [True, failure]
+    navigate(r, nav)
+    assert nav._rpc_proxy.mock_calls == [
+        call.OA_SwitchSet(True, guard=nav._nav_guard),
+        call.OA_UseRemoteCommandFromApi(True, guard=nav._nav_guard),
+        call.OA_Move(0, 0, 0), call.OA_UseRemoteCommandFromApi(False)]
+    assert not nav.motion_busy()
+    end = nav.dispatch("wait_navigation_done", {})
+    assert end["status"] == ("error" if failure is not None else "arrived")
+    assert nav.dispatch("wait_navigation_done", {})["status"] == end["status"]
+    # OA_Move uses the no-reply API. Even a successful control release cannot
+    # make an old stationary sample proof of the current velocity.
+    result = r.dispatch("start", input_topic=TOPIC, dry_run=False)
+    assert result["state"] == "error" and "导航" in result["message"]
+    assert not r.sdk.mock_calls
+    r.clock.t += 1
+    sample(r, velocity=[.2, 0., 0.])
+    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    sample(r)
+    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "ready"
+
+
+@pytest.mark.parametrize("zero, release, stage", [
+    (3104, 0, "OA_Move"), (False, 0, "OA_Move"), (0, 3104, "OA_UseRemoteCommandFromApi"),
+    (0, RuntimeError("unknown release"), "OA_UseRemoteCommandFromApi"),
+])
+def test_nav_cleanup_failure_latches_named_owner(rig, navigation, zero, release, stage):
+    r, nav = rig, navigation
+    nav._rpc_proxy.OA_Move.return_value = zero
+    nav._rpc_proxy.OA_UseRemoteCommandFromApi.side_effect = [0, release]
+    navigate(r, nav)
+    assert nav.motion_busy() and nav._rpc_proxy.OA_Move.call_count == 1
+    assert nav.dispatch("wait_navigation_done", {})["status"] == "error"
+    assert stage in r.info()["base_blockers"]["spatial"]
+    r.clock.t += 100
+    sample(r)
+    result = r.dispatch("start", input_topic=TOPIC, dry_run=False)
+    assert result["state"] == "error" and "spatial" in result["message"] and stage in result["message"]
+    assert "error" in nav.dispatch("navigate_to_map_coordinate", {"x": 0., "y": 0.})
+    assert nav.motion_busy() and nav._rpc_proxy.OA_Move.call_count == 1 and not r.sdk.mock_calls
+    move = r.app.dispatch("loco", {"action": "move", "vx": .1})
+    assert move["ret"] == -1 and stage in move["message"] and not nav._rpc_proxy.Move.called
+    assert r.app.dispatch("loco", {"action": "stop_move"})["ret"] == 0
+    assert nav.motion_busy()
+
+
+def test_nav_release_in_flight_blocks_next_navigation_and_servo(rig, navigation):
+    r, nav = rig, navigation
+    entered, allow = threading.Event(), threading.Event()
+    def control(acquire, **kwargs):
+        if not acquire:
+            entered.set()
+            assert allow.wait(3)
+        return 0
+    nav._rpc_proxy.OA_UseRemoteCommandFromApi.side_effect = control
+    args = {"action": "navigate_to_map_coordinate", "x": 0., "y": 0.}
+    try:
+        assert r.app.dispatch("spatial", args.copy())["status"] == "navigating"
+        assert entered.wait(1)
+        assert r.app.dispatch("spatial", {"action": "stop_nav"})["release_pending"]
+        assert nav.motion_busy() and "spatial" in r.info()["base_blockers"]
+        assert "error" in r.app.dispatch("spatial", args.copy())
+        assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+        r.clock.t += 1
+        sample(r)
+    finally:
+        allow.set()
+    assert nav._node._nav_arrived.wait(1)
+    assert not nav.motion_busy() and nav._rpc_proxy.OA_Move.call_count == 1
+    assert nav.dispatch("wait_navigation_done", {})["status"] != "arrived"
+    r.clock.t += 1
+    msg = NS(stamp=NS(sec=1, nanosec=4), velocity=[0., 0., 0.], yaw_speed=0.,
+             mode=0, gait_type=0, progress=0., error_code=100,
+             imu_state=NS(gyroscope=[0., 0., 0.]))
+    r.card.feedback.sport(msg, r.clock.monotonic())
+    result = r.dispatch("start", input_topic=TOPIC, dry_run=False)
+    assert result["state"] == "error" and "low" in result["message"] and not r.sdk.mock_calls
+    sample(r, stamp=5)
+    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "ready"
+
+
+@pytest.mark.parametrize("step", ["switch", "control"])
+def test_nav_denied_control_never_moves(rig, navigation, step):
+    nav = navigation
+    if step == "switch":
+        nav._rpc_proxy.OA_SwitchSet.return_value = 3104
+    else:
+        nav._rpc_proxy.OA_UseRemoteCommandFromApi.side_effect = [3104, 0]
+    navigate(rig, nav)
+    assert nav.dispatch("wait_navigation_done", {})["status"] == "error"
+    assert not nav.motion_busy() and not nav._rpc_proxy.OA_Move.called and not nav._rpc_proxy.Move.called
+    control = nav._rpc_proxy.OA_UseRemoteCommandFromApi
+    expected = [] if step == "switch" else [call(True, guard=nav._nav_guard), call(False)]
+    assert control.call_args_list == expected
+
+
+@pytest.mark.parametrize("action", ["stop_nav", "pause_nav"])
+def test_nav_cancel_pending_plan(rig, navigation, action):
+    nav = navigation
+    entered, allow = threading.Event(), threading.Event()
+    def plan(*args):
+        entered.set()
+        assert allow.wait(3)
+        return [(0., 0.)]
+    nav._planner.plan.side_effect = plan
+    result = {}
+    def start():
+        result.update(nav.dispatch("navigate_to_map_coordinate", {"x": 0., "y": 0.}))
+    worker = threading.Thread(target=start)
+    worker.start()
+    try:
+        assert entered.wait(1)
+        nav.dispatch(action, {})
+    finally:
+        allow.set()
+        worker.join(1)
+    assert "error" in result and not nav.motion_busy()
+    assert not nav._rpc_proxy.mock_calls
+    assert nav.dispatch("wait_navigation_done", {})["status"] == "error"
+
+
+@pytest.mark.parametrize("stop", ["stop_nav", "stop", "stop_move", "damp"])
+def test_nav_cancel_while_reading_front_distance(rig, navigation, stop):
+    nav = navigation
+    entered, allow = threading.Event(), threading.Event()
+    def distance():
+        if entered.is_set():
+            raise AssertionError("motion continued after stop")
+        entered.set()
+        assert allow.wait(3)
+        return 2.
+    nav._node.get_front_obstacle_dist.side_effect = distance
+    nav._planner.plan.return_value = [(1., 0.)]
+    try:
+        assert nav.dispatch("navigate_to_map_coordinate", {"x": 1., "y": 0.})["status"] == "navigating"
+        assert entered.wait(1)
+        assert rig.app.dispatch("slam_mapping", {"action": "stop"})["state"] == "idle"
+        assert nav._nav_executing
+        if stop in ("stop_nav", "stop"):
+            rig.app.dispatch("spatial", {"action": stop})
+        else:
+            nav._rpc_proxy.Damp.return_value = 0
+            assert rig.app.dispatch("loco", {"action": stop})["ret"] == 0
+    finally:
+        allow.set()
+    assert nav._node._nav_arrived.wait(1) and not nav.motion_busy()
+    assert nav._rpc_proxy.OA_Move.call_args_list == [call(0, 0, 0)]
+    assert nav.dispatch("wait_navigation_done", {})["status"] == "error"
+
+
+def test_nav_shutdown_rejects_new_requests(rig, navigation):
+    nav = navigation
+    nav.stop()
+    assert "error" in nav.dispatch("navigate_to_map_coordinate", {"x": 0., "y": 0.})
+    assert not nav._rpc_proxy.mock_calls
+
+
+def test_nav_cannot_take_manual_control(rig, navigation):
+    nav = navigation
+    assert rig.app.dispatch("loco", {"action": "move", "vx": .1})["ret"] == 0
+    denied = rig.app.dispatch("spatial", {"action": "navigate_to_map_coordinate", "x": 0., "y": 0.})
+    assert "error" in denied and not nav._rpc_proxy.OA_SwitchSet.called
+    assert rig.app.dispatch("loco", {"action": "stop_move"})["ret"] == 0
+    navigate(rig, nav)
+
+
+def test_nav_old_wait_cannot_cancel_next_request(rig, navigation):
+    nav = navigation
+    previous = nav._nav_idle
+    def switch_request(timeout):
+        assert nav.reserve_navigation() is None
+    previous.wait = switch_request
+    assert nav.dispatch("wait_navigation_done", {"stall_timeout": 0})["status"] == "error"
+    assert nav._nav_executing
+    result = nav.dispatch("wait_navigation_done", {"stall_timeout": 0})
+    assert result["status"] == "timeout" and not nav._nav_executing
+    assert "error" in nav.run_reserved_navigation("navigate_to_map_coordinate", {"x": 0., "y": 0.})
+    assert nav.dispatch("wait_navigation_done", {})["error"] == result["error"]
+    assert not nav._rpc_proxy.mock_calls and not nav.motion_busy()
+
+
+@pytest.mark.parametrize("enqueued", [False, True])
+def test_nav_queued_ipc_rechecks_cancel_before_enqueue(rig, navigation, enqueued):
+    nav = navigation
+    proxy = object.__new__(rig.proxy.RpcProxy)
+    proxy._serial = 0
+    proxy._cmd_q, proxy._result_q = queue.Queue(), queue.Queue()
+    proxy._lock = threading.Lock()
+    nav._rpc_proxy = proxy
+    nav._planner.plan.return_value = [(1., 0.)]
+    nav._node.get_front_obstacle_dist.return_value = 2.
+    waiting, allow = threading.Event(), threading.Event()
+    original = proxy.OA_Move
+    def move(*args, **kwargs):
+        if any(args):
+            waiting.set()
+            if not enqueued:
+                assert allow.wait(3)
+        return original(*args, **kwargs)
+    proxy.OA_Move = move
+    def reply():
+        cmd = proxy._cmd_q.get(timeout=1)
+        assert cmd["kwargs"] == {}
+        proxy._result_q.put({"request": cmd["request"], "result": 0})
+        return cmd["method"], cmd["args"]
+    assert nav.dispatch("navigate_to_map_coordinate", {"x": 1., "y": 0.})["status"] == "navigating"
+    assert reply() == ("SwitchSet", (True,))
+    assert reply() == ("UseRemoteCommandFromApi", (True,))
+    try:
+        assert waiting.wait(1)
+        if enqueued:
+            cmd = proxy._cmd_q.get(timeout=1)
+            assert (cmd["method"], cmd["args"]) == ("Move", (.8, 0, 0.))
+        assert nav.dispatch("stop_nav", {})["release_pending"]
+        if enqueued:
+            proxy._result_q.put({"request": cmd["request"], "result": 0})
+    finally:
+        allow.set()
+    # No velocity can enter IPC after cancellation, including one that
+    # already passed the check before calling the proxy.
+    assert reply() == ("Move", (0, 0, 0))
+    assert reply() == ("UseRemoteCommandFromApi", (False,))
+    assert nav._nav_idle.wait(1) and proxy._cmd_q.empty() and not nav.motion_busy()

@@ -27,6 +27,14 @@ class Feedback:
         self._locked = False
         self._override_generation = 0
         self._damp_after = None
+        self._nav_release = None
+
+    def navigation_released(self):
+        # The OA zero uses a no-reply writer. Pre-release telemetry cannot
+        # demonstrate that this handover ended at rest.
+        with self._lock:
+            self._nav_release = time.monotonic()
+            self._override_generation += 1
 
     @property
     def override_generation(self):
@@ -49,7 +57,9 @@ class Feedback:
         # progression, never subtract a boot timestamp from host wall time.
         with self._lock:
             previous = self._samples.get(source)
-            valid = type(stamp) is int and stamp > 0
+            valid = (type(stamp) is int and stamp > 0
+                     and 0 <= time.monotonic() - now < MAX_AGE
+                     and (previous is None or now >= previous[1]))
             if source == "sport":
                 if sample["fsm"] in (1001, 1002) or sample["mode"] in (6, 7):
                     self._locked = True
@@ -68,7 +78,8 @@ class Feedback:
                                            or sample["remote"].get("active") is not False)):
                 self._override_generation += 1
             if not valid or previous and stamp <= previous[0]:
-                self._samples[source] = (previous[0] if previous else 0, now, None)
+                self._samples[source] = (previous[0] if previous else 0,
+                                         max(now, previous[1]) if previous else now, None)
                 return
             self._samples[source] = (stamp, now, sample if previous and previous[0] else None)
 
@@ -96,8 +107,25 @@ class Feedback:
 
     @property
     def locked(self):
+        return self.stop_block_reason is not None
+
+    @property
+    def stop_block_reason(self):
         with self._lock:
-            return self._locked or self._damp_after is not None
+            if not self._locked and self._damp_after is None:
+                return None
+            reason = ("阻尼请求后尚未确认新的可走状态" if self._damp_after is not None
+                      else "阻尼或站立锁定")
+            _, arrival, data = self._samples.get("sport", (None, None, None))
+        if arrival is None:
+            reason += "，sport 反馈缺失"
+        else:
+            age = time.monotonic() - arrival
+            if not 0 <= age < MAX_AGE:
+                reason += f"，sport 反馈过期 {age * 1000:.1f} ms"
+            elif data is None:
+                reason += "，sport 时间戳无效或尚未递增"
+        return reason + "，禁止 Move 和 StopMove"
 
     def inspect(self, moving, *, after=None, generation=None):
         with self._lock:
@@ -105,6 +133,7 @@ class Feedback:
             locked = self._locked
             damp = self._damp_after is not None
             override = self._override_generation
+            nav_release = self._nav_release
         now = time.monotonic()
         issues = []
         if generation is not None and override != generation:
@@ -123,6 +152,8 @@ class Feedback:
                 issues.append(f"{key} 停车后没有新反馈")
             elif not 0 <= now - arrival < MAX_AGE:
                 issues.append(f"{key} 过期 {ages[key]} ms")
+            elif nav_release is not None and arrival <= nav_release:
+                issues.append(f"导航释放控制权后还没有新的 {key} 反馈")
         sport = samples.get("sport", (None, None, None))[2] or {}
         low = samples.get("low", (None, None, None))[2] or {}
         if locked:

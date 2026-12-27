@@ -506,6 +506,9 @@ class _LocoStateNode(Node):
 class LocoStatePlugin:
     PREFIX = "loco_state"
 
+    def attach_feedback(self, feedback):
+        self._node.servo_feedback = feedback
+
     def __init__(self, plugin_config: dict, namespace: str, executor):
         self._topic = f"/{namespace}/loco/state"
         self._node = _LocoStateNode(self._topic)
@@ -576,12 +579,17 @@ class LocoPlugin:
         finally:
             self._move_lock.release()
 
+    def attach_feedback(self, feedback):
+        self.servo_feedback = feedback
+
     def _stop_locked(self, *, damp=False):
         if self._move_token is not None:
             self._move_token.set()
             self._move_token = None
         self.stop_failed = self._unconfirmed_move = True
-        if not damp and self.servo_feedback is not None and self.servo_feedback.locked:
+        self._stop_blocked = (self.servo_feedback.stop_block_reason
+                              if not damp and self.servo_feedback is not None else None)
+        if self._stop_blocked:
             return -1  # StopMove can itself release a stand lock.
         if damp and self.servo_feedback is not None:
             self.servo_feedback.begin_damp()
@@ -590,6 +598,12 @@ class LocoPlugin:
         if damp and not self.stop_failed and self.servo_feedback is not None:
             self.servo_feedback.confirm_damp()
         return ret if type(ret) is int else -1
+
+    def _manual_stop_locked(self):
+        ret = self._stop_locked()
+        if self._stop_blocked:
+            return {"ret": ret, "state": "error", "message": self._stop_blocked}
+        return {"ret": ret}
 
     def get_tools(self) -> list:
         return [self._loco_tool(), self._switch_gait_tool(), self._gesture_tool(), self._acrobatics_tool()]
@@ -751,6 +765,8 @@ class LocoPlugin:
             with self._move_lock:
                 if self._move_token is not token:
                     return -1
+                if self.servo_feedback is not None and self.servo_feedback.locked:
+                    return self._stop_locked()
                 if deadline is not None and time.monotonic() >= deadline:
                     return self._stop_locked()
                 self._unconfirmed_move = True
@@ -791,10 +807,11 @@ class LocoPlugin:
             velocity = (vx, vy, vyaw_rps)
             with self._move_lock:
                 if duration == 0:
-                    ret = self._stop_locked()
-                    return {"ret": ret, "status": "stopped" if ret == 0 else "error", "duration": 0}
-                if self.servo_feedback is not None and self.servo_feedback.locked:
-                    return {"ret": -1, "state": "error", "message": "阻尼或站立锁定，禁止移动"}
+                    result = self._manual_stop_locked()
+                    return {**result, "status": "stopped" if result["ret"] == 0 else "error", "duration": 0}
+                reason = self.servo_feedback.stop_block_reason if self.servo_feedback is not None else None
+                if reason:
+                    return {"ret": -1, "state": "error", "message": reason}
                 if self.stop_failed:
                     return {"ret": -1, "state": "error", "message": "上一段移动停车未确认"}
                 if self._move_token is not None:
@@ -818,7 +835,7 @@ class LocoPlugin:
             return {"ret": self._repeat_move(token, velocity, duration), **response, "duration": duration}
         elif action == "stop_move":
             with self._move_lock:
-                return {"ret": self._stop_locked()}
+                return self._manual_stop_locked()
         elif action == "balance_stand":
             ret = self._proxy.BalanceStand()
             return {"ret": ret}
@@ -1397,6 +1414,9 @@ class _LowStateNode(Node):
 
 class StatePlugin:
     PREFIX = "state"
+
+    def attach_feedback(self, feedback):
+        self._node.servo_feedback = feedback
 
     def __init__(self, plugin_config: dict, namespace: str, executor):
         self._imu_topic     = f"/{namespace}/state/imu"
