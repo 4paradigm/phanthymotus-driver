@@ -101,6 +101,8 @@ Dry-run loco_servo skips this transport handshake.
    画布通过 `input_topic` 或单元素 `input_topics` 传入话题，两者都指定时必须一致。
    未接线不会启动，也不会为错误接线准备模式或步态。直接调用若一并传入已查询的
    `topic_in` 或 `input_bindings`，其内容只用于排查接错线，不替代实际话题。
+   二者都要求绑定项包含与实际接线一致的非空 `topic`。工具的静态端口说明没有绑定话题，
+   直接回填会提示 `topic_in[0].topic` 或 `input_bindings[0].topic` 缺失或无效。
 2. 在卡片齿轮中设置速度档、只转不走和限步参数。保存后旧帧失效，修改规划上限后重启
    Navi 重新读入。画布选择启动时不再显示这些参数，请先在齿轮页保存。
    模型工具仅保留暂停和查询。人工配置、启动、停止和恢复仍从画布执行。
@@ -116,9 +118,12 @@ Dry-run loco_servo skips this transport handshake.
    Core 的 `_head` 来源、非 `base_link` 坐标系和不一致的接线也会被拒绝。
    仅连接可信的底盘速度源。没有附带端口信息、且伪装成底盘的直接 ROS 发布者无法靠名称识别。
    接线绑定、帧中或回显的接口描述中写明的
-   单位、模式和轴序须与底盘接口一致。用 `info.last_command` 的 `source`、`seq`
-   核对同一来源和序号的处理结果。早于当前接收门限的帧仍显示 `DROPPED`，底层拒绝也计入
-   `info.refused`。重新启动会清除上一订阅的末帧记录。
+   单位、模式和轴序须与底盘接口一致。用 `info.last_command.reason` 区分两种 `DROPPED`。
+   重新启动会清除上一订阅的末帧记录。
+   - `queued before start/resume/config` 表示订阅进程收到帧的单调时钟时间不晚于启用时刻。
+     驱动在解析之前丢弃该帧，末帧记录没有 `source` 和 `seq`，不增加 `info.refused` 或公共控制器计数。
+   - `command predates start/resume/config` 表示帧在启用后收到，但指令时间戳早于允许的首个毫秒。
+     公共控制器记一次 `rejected`，`info.refused` 增加一次，末帧记录保留有效的 `source` 和 `seq`。
 4. Core 与驱动在同一主机，Unix 毫秒时间戳只允许 1 ms 取整差。所有来源均须携带实际
    观测时间 `obs_stamp_ms`，旧策略缺项也会拒绝，不能用发送时间掩盖过期观测。
    启动、恢复或修改配置后从下一毫秒接收新指令。此前已经到达订阅进程的排队帧会被丢弃，

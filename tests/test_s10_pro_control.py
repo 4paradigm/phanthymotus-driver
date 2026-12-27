@@ -2005,6 +2005,72 @@ def test_s10_motion_posture_gate_requires_fresh_standing_state(monkeypatch, stat
     assert expected in plugin.standing_problem()
 
 
+@pytest.mark.parametrize("key", ["topic_in", "input_bindings"])
+@pytest.mark.parametrize("topic", ["<omitted>", None, "", "  ", 7])
+def test_loco_servo_names_incomplete_binding_before_preparation(monkeypatch, key, topic):
+    monkeypatch.syspath_prepend(str(DRIVER))
+    monkeypatch.setenv("S10_MOTION_ENABLED", "1")
+    from loco_servo import S10LocoServoPlugin
+
+    native = FakeNative({})
+    plugin = S10LocoServoPlugin(native, ros2=object())
+    monkeypatch.setattr("loco_servo.CoreSubscriber", lambda *_: pytest.fail("unexpected subscription"))
+    # Static tool metadata describes the port but has no bound topic.
+    binding = plugin.get_tool()["topic_in"][0]
+    if topic != "<omitted>":
+        binding["topic"] = topic
+    result = plugin.dispatch("start", {
+        "input_topic": "/nav/cmd", key: [binding], "dry_run": False, "confirm": True,
+    })
+    assert result["state"] == "error"
+    assert f"{key}[0].topic" in result["message"] and "input_topic" not in result["message"]
+    assert not native.calls and not plugin.dispatch("info", {})["topic_in"]
+    assert "缺少 input_topic" in plugin.dispatch("start", {})["message"]
+
+
+def test_loco_servo_distinguishes_queued_and_old_timestamp_drops(monkeypatch):
+    monkeypatch.syspath_prepend(str(DRIVER))
+    from loco_servo import S10LocoServoPlugin
+
+    native = FakeNative({})
+    plugin = S10LocoServoPlugin(native, ros2=object())
+    subscriber = SimpleNamespace(_process=SimpleNamespace(is_alive=lambda: True), stop=lambda: None)
+    monkeypatch.setattr("loco_servo.CoreSubscriber", lambda *_: subscriber)
+    monkeypatch.setattr(plugin, "_read_loop", lambda: None)
+    now = [10000]
+    monkeypatch.setattr(plugin, "_wall_ms", lambda: now[0])
+    binding = [{"topic": "/nav/cmd", "format": "control/velocity"}]
+    try:
+        result = plugin.dispatch("start", {
+            "input_topic": "/nav/cmd", "topic_in": binding, "input_bindings": binding, "dry_run": True,
+        })
+        assert result["state"] == "ready" and result["topic_in"] == binding
+        now[0] += 1
+        frame = {"schema": "motus.control/1", "mode": "twist", "dof": 6,
+                 "source": "test-policy", "seq": 1, "stamp_ms": now[0], "obs_stamp_ms": now[0],
+                 "ttl_ms": 200, "values": [.01, 0, 0, 0, 0, 0]}
+        with plugin._lock:
+            for offset in (-1, 0):
+                plugin._receive(json.dumps(frame), plugin._armed_ns + offset)
+                info = plugin.dispatch("info", {})
+                assert info["last_command"] == {"verdict": "DROPPED", "reason": "queued before start/resume/config"}
+                assert info["refused"] == info["applied"] == 0
+                assert not plugin._sink.stats()["counters"]
+            old = {**frame, "stamp_ms": now[0] - 1, "obs_stamp_ms": now[0] - 1}
+            plugin._receive(json.dumps(old), plugin._armed_ns + 1)
+            info = plugin.dispatch("info", {})
+            assert info["last_command"] == {"verdict": "DROPPED", "reason": "command predates start/resume/config",
+                                            "source": "test-policy", "seq": 1}
+            assert info["refused"] == plugin._sink.stats()["counters"]["rejected"] == 1
+            assert info["applied"] == 0
+            plugin._receive(json.dumps(frame), plugin._armed_ns + 2)
+        info = plugin.dispatch("info", {})
+        assert info["dry_run_commands"] == info["applied"] == info["refused"] == 1
+        assert info["last_command"]["verdict"] == "APPLIED" and not native.calls
+    finally:
+        plugin.stop()
+
+
 def _receive_servo_frame(plugin, values, seq=1):
     with plugin._lock:
         stamp = max(plugin._wall_ms(), plugin._barrier_ms + 1)

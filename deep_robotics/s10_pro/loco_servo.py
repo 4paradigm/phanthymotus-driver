@@ -419,7 +419,10 @@ class S10LocoServoPlugin:
                     problem = self._contract_problem(bindings[0], binding=True)
                     if problem:
                         return {"state": "error", "message": f"{key}: {problem}"}
-                    topics = [*topics, bindings[0].get("topic")]
+                    bound_topic = bindings[0].get("topic")
+                    if not isinstance(bound_topic, str) or not bound_topic.strip():
+                        return {"state": "error", "message": f"{key}[0].topic 缺失或无效，请提供非空话题名"}
+                    topics = [*topics, bound_topic]
             if not all(isinstance(t, str) and t.strip() for t in topics):
                 return {"state": "error", "message": "缺少 input_topic，请连接 control/velocity 输出"}
             topic = topics[0].strip()
