@@ -1435,6 +1435,9 @@ def test_session_stamp_barrier_rejects_commands_predating_start_resume_and_arm(m
     plugin._on_message(types.SimpleNamespace(data=json.dumps(pre_resume)))
     assert len(published) == 1  # only the pause hold
     assert plugin._counts["rejected"] == 3
+    assert plugin._sink.counters["rejected"] == 3
+    assert plugin._counts["dropped"] == 0
+    assert plugin._last["verdict"] == "REJECTED"
     assert "predates" in plugin._last["reason"]
 
     # Fresh command after resume is accepted and published.
@@ -1506,6 +1509,8 @@ def test_head_transition_keeps_sequence_arbitration_and_clock_floor(monkeypatch,
         return plugin._last
 
     assert "predates" in send(7)["reason"] and not writes
+    assert plugin._last["verdict"] == "REJECTED" and plugin._counts["dropped"] == 0
+    assert sink.stats()["holder"] is None
     wall_ms[0] += 10
     send(7)
     assert plugin._counts["accepted"] == 1

@@ -296,6 +296,7 @@ class LocoServoPlugin:
         self._backend = None
         self._sink = None
         self._session_floor_ms = 0
+        self._validate_old_frame = None
         self._running = self._paused = False
         self._yielded = False
         self._generation = 0
@@ -651,12 +652,17 @@ class LocoServoPlugin:
         stamp = command.get("stamp_ms") if isinstance(command, dict) else None
         if type(stamp) not in (int, float) or not 0 <= stamp < self._session_floor_ms:
             return None
-        # Preserve the frame and the live wall clock for observation checks.
-        # Only the live sink has a session floor, callbacks and sequence state.
-        probe = self._velocity_sink(apply=None)
-        check = probe.validate(command)
+        # Cache only the read-only method, under the controller lock. It uses
+        # the original timestamps and current clock, without a session floor.
+        if self._validate_old_frame is None:
+            self._validate_old_frame = self._velocity_sink(apply=None).validate
+        check = self._validate_old_frame(command)
         if check is None or check.verdict is Verdict.DROPPED:
-            return Outcome(Verdict.DROPPED, "command predates start/resume/config")
+            # Expiry precedes the bounds check. Preserve the actual age/limit.
+            reason = "command predates start/resume/config"
+            if check is not None:
+                reason = f"{check.reason}, {reason}"
+            return Outcome(Verdict.DROPPED, reason)
         return check
 
     def _process_message(self, message, generation=None, received_at=None):
@@ -1083,6 +1089,7 @@ class LocoServoPlugin:
             self._min_wz = min_wz
             self._descriptor = descriptor
             self._parsed_descriptor = parsed_descriptor
+            self._validate_old_frame = None  # Next probe must use the new limits.
             self._inbox.activate(self._generation,
                                  self._running and not self._paused and not self._yielded)
         return {"ok": True, **self._info()}

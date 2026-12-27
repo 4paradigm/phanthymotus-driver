@@ -515,6 +515,56 @@ def test_navi_old_frame_invalid_observation_rejected_once_without_submit(setup, 
     assert len(servo._backend.messages) == 1 and any(servo._backend.messages[0])
 
 
+@pytest.mark.parametrize("age,obs_age,reason", [
+    (200, 200, "expired: 200 ms old, ttl 200 ms"),
+    (201, 601, "expired: 201 ms old, ttl 200 ms"),
+    (0, 600, "observation 600 ms old, limit 600 ms"),
+])
+def test_navi_old_frame_expiry_precedes_raw_bounds(setup, age, obs_age, reason):
+    servo = setup.create()
+    assert servo.dispatch("start", {"input_topic": "/navi/cmd"})["state"] == "running"
+    msg = command(setup, [0, 0, 0, 0, 0, 5.0], seq=7, priority=99)
+    msg["stamp_ms"] -= age
+    msg["obs_stamp_ms"] -= obs_age
+    send(servo, msg)
+    assert servo._last == {"verdict": "DROPPED", "reason": f"{reason}, command predates start/resume/config"}
+    assert servo._counts["dropped"] == 1
+    assert servo._counts["rejected"] == servo._counts["accepted"] == 0
+    assert not servo._sink.counters and servo._sink.stats()["holder"] is None
+    assert not servo._backend.messages
+    setup.clock.advance()
+    send(servo, command(setup, seq=7))
+    assert servo._counts["accepted"] == 1 and len(servo._backend.messages) == 1
+
+
+def test_navi_old_frame_reuses_read_only_probe_until_limits_change(setup, monkeypatch):
+    servo = setup.create()
+    assert servo.dispatch("start", {"input_topic": "/navi/cmd"})["state"] == "running"
+    probes = []
+    factory = servo._velocity_sink
+
+    def capture(**options):
+        probe = factory(**options)
+        probes.append(probe)
+        return probe
+
+    monkeypatch.setattr(servo, "_velocity_sink", capture)
+    msg = command(setup, seq=7)
+    for _ in range(2):
+        send(servo, msg)
+        assert servo._last["verdict"] == "DROPPED"
+    assert len(probes) == 1
+    assert not servo._backend.messages
+    assert servo.dispatch("config", {"speed_preset": "slow"})["ok"]
+    assert servo._backend.messages == [[0] * 6]  # Required stop on limit change.
+    send(servo, msg)
+    assert servo._last["verdict"] == "REJECTED" and "axis 0: vx" in servo._last["reason"]
+    assert len(probes) == 2
+    assert all(not probe.counters and probe.stats()["holder"] is None for probe in probes)
+    assert servo._counts["dropped"] == 2 and servo._counts["rejected"] == 1
+    assert servo._backend.messages == [[0] * 6]
+
+
 @pytest.mark.parametrize("boundary,axis,value", [
     ("start", 5, 5.0), ("resume", 5, -5.0), ("start", 1, .01),
     ("config", 0, .2), ("config", 0, -.2),
