@@ -42,6 +42,8 @@ INTERFACE = {
     "groups": [{"name": "base", "offset": 0, "count": 6, "resource": "base"}],
 }
 CONTRACT = parse_descriptor(INTERFACE)
+# Bound the caller's wait only. The original RPC keeps its own deadline.
+INFO_WAIT_S = 1 / INTERFACE["rate"]["max_hz"]
 
 
 def input_topic(args):
@@ -190,6 +192,7 @@ class LocoServoCard:
         # config before the interrupt hook, even with a frame in flight.
         self.quick = threading.RLock()
         self.pausing = False
+        self.info_pending = False
         self.interrupt_epoch = 0
         self.worker_error = None
         self.topic = self.node = self.gate = self.token = None
@@ -469,6 +472,56 @@ class LocoServoCard:
             self.topic = None
         return self._status()
 
+    def _busy_info(self):
+        message = "伺服请求处理中，当前厂家状态未确认，请稍后查询"
+        return {"state": "busy", "message": message, "description": message,
+                "live_session_reserved": self.token is not None,
+                "input_topic": self.topic, "control_interface": deepcopy(INTERFACE)}
+
+    def _refresh_info(self, token, epoch, instance, result, done):
+        # Serialize with frames and closes even after the caller stops waiting.
+        # An on-time reply may be the only proof of a completed stop.
+        with self.lock:
+            try:
+                if self.token != token:
+                    return
+                if self.interrupt_epoch != epoch or self.pausing:
+                    # A frame may have reported a real fault while this query
+                    # was waiting to start. Never mask it with a busy reply.
+                    if self.state == "error" or self.pausing:
+                        result.update(self._status(instance))
+                    return
+                if self._request("info") and not self.gate and self.vendor.get("state") == "idle":
+                    self.token, self.state = None, self.after_stop
+                    if self.state == "idle":
+                        self.topic = None
+                result.update(self._status(instance))
+            finally:
+                self.info_pending = False
+                done.set()
+
+    def _info(self, instance):
+        if not self.lock.acquire(timeout=INFO_WAIT_S):
+            return self._busy_info()
+        try:
+            if not self.token:
+                return self._status(instance)
+            if self.info_pending:
+                return self._busy_info()
+            self.info_pending = True
+            result, done = {}, threading.Event()
+            try:
+                threading.Thread(target=self._refresh_info, name="q1_servo_info", daemon=True,
+                                 args=(self.token, self.interrupt_epoch, instance, result, done)).start()
+            except RuntimeError as exc:
+                self.info_pending = False
+                return {**self._busy_info(), "message": f"未启动状态查询，当前厂家状态未确认 {exc}"}
+        finally:
+            self.lock.release()
+        if done.wait(INFO_WAIT_S) and result:
+            return result
+        return self._busy_info()
+
     def dispatch(self, action, args):
         if action == "pause":
             return self._pause()
@@ -493,22 +546,7 @@ class LocoServoCard:
                     return self._stopping()
                 return {"state": "error", "message": "尚在请求停车，请先核实停稳"}
         if action in ("info", self.PREFIX):
-            # Wait at most one input period behind a frame. Do not shorten
-            # its independent brake/release budget or report stale feedback.
-            if not self.lock.acquire(timeout=1 / INTERFACE["rate"]["max_hz"]):
-                message = "伺服请求处理中，当前厂家状态未确认，请稍后查询"
-                return {"state": "busy", "message": message, "description": message,
-                        "live_session_reserved": self.token is not None,
-                        "input_topic": self.topic, "control_interface": deepcopy(INTERFACE)}
-            try:
-                if self.token:
-                    if self._request("info") and not self.gate and self.vendor.get("state") == "idle":
-                        self.token, self.state = None, self.after_stop
-                        if self.state == "idle":
-                            self.topic = None
-                return self._status(instance)
-            finally:
-                self.lock.release()
+            return self._info(instance)
         with self.lock:
             if action == "stop":
                 return self._close("idle")

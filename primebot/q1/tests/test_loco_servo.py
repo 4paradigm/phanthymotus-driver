@@ -169,6 +169,28 @@ def test_canvas_instance_config_and_replay(clock):
     assert [c.args[1][1] for c in card.link.request.call_args_list] == ["open", "close"]
 
 
+def test_reconnect_without_instance_never_sets_or_replaces_live_config(clock):
+    card = LocoServoCard(Mock(), Mock(), True)
+    card._subscribe = Mock()
+    card.link.request.side_effect = lambda kind, packet, timeout: {
+        "ok": True, "state": "idle" if packet[1] == "close" else "running"}
+    bundle = DriverBundle([card])
+    call = lambda action, **args: bundle.dispatch("loco_servo", dict(action=action, **args))
+    code = call("info", instance_id="one")["confirmation_id"]
+    live = dict(dry_run=False, confirm=True, confirmation_id=code)
+    assert call("config", **live)["state"] == "error"
+    assert not card.settings and call("start", instance_id="two", input_topic=TOPIC)["dry_run"]
+    call("stop")
+    card.link.request.assert_not_called()
+    live["confirmation_id"] = call("info", instance_id="one")["confirmation_id"]
+    assert call("config", instance_id="one", **live)["confirmation_valid"]
+    assert call("config", dry_run=True, confirm=False)["state"] == "error"
+    assert call("start", input_topic=TOPIC)["state"] == "error"
+    assert not call("start", instance_id="one", input_topic=TOPIC)["dry_run"]
+    assert call("stop")["state"] == "idle"
+    assert [c.args[1][1] for c in card.link.request.call_args_list] == ["open", "close"]
+
+
 @pytest.mark.parametrize("cause", ["instance", "restart", "timeout", "failed_start", "pause", "stop",
                                     "wrong_type", "no_confirm", "no_permission", "missing_id"])
 def test_confirmation_only_for_one_instance_and_start(clock, cause):
@@ -1191,6 +1213,111 @@ def test_open_budget_separate_from_close_and_info(clock):
         assert budgets == pytest.approx({"open": .9 * opening, "info": 3.6, "close": 3.6})
         engine.io.register.assert_not_called()
         engine.io.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["running", "stopped", "lost", "pause", "stop"])
+def test_slow_info_does_not_lose_the_original_reply_or_unlock_early(clock, outcome):
+    link = VendorLink(93)
+    card = LocoServoCard(Mock(), link, True)
+    card._subscribe = Mock()
+    entered, release = threading.Event(), threading.Event()
+    wire = []
+    held = outcome == "stopped"
+    with ThreadPoolExecutor(max_workers=2) as worker:
+        def send(packet):
+            if packet[0] == "reserve_teaching":
+                worker.submit(link._route, ("reply", packet[1], {"body_idle": True}))
+                return
+            _, rid, (identity, action, _), _ = packet
+            wire.append((identity, action, rid))
+            reply = dict(ok=True, state="running")
+            if action == "close":
+                reply.update(state="stopping" if held else "idle", published=[0.]*3 if held else None,
+                             standstill_confirmed=False if held else None)
+            if action == "info":
+                entered.set()
+                if held:
+                    reply.update(state="idle", standstill_confirmed=True)
+                def delayed():
+                    assert release.wait(1.5)
+                    if outcome == "lost":
+                        link._lost(Mock(is_alive=Mock(return_value=False)), link._conn)
+                    else:
+                        link._route(("reply", rid, reply))
+                worker.submit(delayed)
+            else:
+                if action == "close" and outcome == "running":
+                    # A duplicate of the old info reply cannot satisfy this close.
+                    worker.submit(link._route, ("reply", wire[-2][2], {"ok": True, "state": "running"}))
+                worker.submit(link._route, ("reply", rid, reply))
+        link._conn, link._ready = Mock(send=send), True
+        assert start_live(card)["state"] == "ready"
+        token, gate = card.token, card.gate
+        if held:
+            assert card.dispatch("stop", {})["state"] == "stopping"
+        try:
+            future = worker.submit(card.dispatch, "info", {})
+            assert entered.wait(.5)
+            result = future.result(timeout=.45)
+            assert result["state"] == "busy" and result["live_session_reserved"]
+            assert "vendor" not in result and "未确认" in result["message"]
+            assert card.dispatch(card.PREFIX, {})["state"] == "busy"
+            assert card.token == token == link._servo_session and not link.reserve_teaching("early")
+            assert not link._servo_fault and gate.cancelled.is_set() is held
+            assert [a for _, a, _ in wire].count("info") == 1
+            if outcome == "pause":
+                assert card.dispatch("pause", {})["state"] == "stopping"
+                assert gate.cancelled.is_set() and link._cancel.is_set()
+            elif outcome == "stop":
+                stopping = worker.submit(card.dispatch, "stop", {})
+                assert gate.cancelled.wait(.5) and link._cancel.wait(.5)
+                assert not stopping.done() and link._servo_session == token
+        finally:
+            release.set()
+        with card.lock:
+            assert link._servo_fault or not link._pending
+        if held:
+            assert card.token is link._servo_session is None and link.reserve_teaching("after")
+            assert card.vendor["standstill_confirmed"] is True and card.state == "idle"
+        elif outcome == "lost":
+            assert link._servo_fault and card.state == "error" and gate.cancelled.is_set()
+            assert card.token == token == link._servo_session and not link.reserve_teaching("blocked")
+        elif outcome == "pause":
+            assert not wait_status(card, "paused")["live_session_reserved"]
+        elif outcome == "stop":
+            stopped = stopping.result(timeout=1.)
+            assert stopped["state"] == "idle" and not stopped["live_session_reserved"]
+            assert [action for _, action, _ in wire] == ["open", "info", "close"]
+        else:
+            assert card.state == "running" and not gate.cancelled.is_set()
+            assert card.dispatch("stop", {})["state"] == "idle"
+        assert len({identity for identity, _, _ in wire}) == 1
+        assert len({rid for _, _, rid in wire}) == len(wire)
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_info_thread_failure_or_delayed_start_does_not_cross_sessions(clock, delayed):
+    card = LocoServoCard(Mock(), Mock(), True)
+    card._subscribe = Mock()
+    card.link.request.side_effect = lambda kind, packet, timeout: {
+        "ok": True, "state": "idle" if packet[1] == "close" else "running"}
+    assert start_live(card)["state"] == "ready"
+    token = card.token
+    threads = []
+    def launch(thread):
+        if not delayed:
+            raise RuntimeError("query thread unavailable")
+        threads.append(thread)
+    with patch.object(threading.Thread, "start", launch):
+        assert card.dispatch("info", {})["state"] == "busy"
+    assert card.token == token and card.state == "running" and not card.gate.cancelled.is_set()
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert start_live(card)["state"] == "ready" and card.token != token
+    if delayed:
+        threads[0].run()
+    assert card.dispatch("info", {})["state"] == "ready"
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert [c.args[1][1] for c in card.link.request.call_args_list] == ["open", "close", "open", "info", "close"]
 
 
 @pytest.mark.parametrize("late,confirmed", [(0., True), (.005, False)])
