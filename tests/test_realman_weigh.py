@@ -147,6 +147,20 @@ class CardTests(unittest.TestCase):
         self.assertEqual(self.card.dispatch("weigh", {})["code"], "confirmation_required")
         self.assertEqual(self.card.dispatch("cancel", {})["code"], "unsupported_action")
 
+    def test_calibration_status_matches_scale_validation(self):
+        self.card.pick_place.motion_config.return_value = {"speed_percent": 10}
+        self.assertFalse(self.card.dispatch("read", {})["calibrated"])
+        for value in (0, -1, True, "1", float("nan"), float("inf")):
+            with self.subTest(value=value):
+                self.card.settings["scale"] = value
+                self.assertFalse(self.card.dispatch("read", {})["calibrated"])
+                self.assertFalse(self.card.dispatch("info", {})["calibrated"])
+                with self.assertRaises(ValueError):
+                    WristScale(None, self.card.settings)
+        self.card.settings["scale"] = 1.05
+        self.assertTrue(self.card.dispatch("read", {})["calibrated"])
+        self.assertEqual(WristScale(None, self.card.settings).scale, 1.05)
+
     def test_speed_limits(self):
         self.card.safety["max_speed_percent"] = 10
         self.card.pick_place.motion_config.return_value = {"speed_percent": 50}

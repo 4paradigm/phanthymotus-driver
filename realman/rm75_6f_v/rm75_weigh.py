@@ -586,7 +586,7 @@ class WeighPlugin:
                     "max_span_n": MAX_SPAN_N,
                     "recovery_required": self._recovery,
                     "last_error": last.get("code"), "last_holding_object_possible": last.get("holding_object_possible"),
-                    "last_measurement": None, "calibrated": self.settings.get("scale") is not None,
+                    "last_measurement": None, "calibrated": WristScale.valid_scale(self.settings.get("scale")),
                 }
                 targets = self.vision.get("targets", {})
                 mode = "configured" if targets else "vop_label"

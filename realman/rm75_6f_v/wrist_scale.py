@@ -67,12 +67,16 @@ def _window(samples, timestamp):
 class WristScale:
     """Measure force changes at one reproducible arm posture."""
 
+    @staticmethod
+    def valid_scale(value):
+        return is_finite_number(value) and value > 0
+
     def __init__(self, client, config, *, clock=time.monotonic):
         self.client = client
         self._clock = clock
         self.zero = None
         self.scale = config.get("scale")
-        if self.scale is not None and (not is_finite_number(self.scale) or self.scale <= 0):
+        if self.scale is not None and not self.valid_scale(self.scale):
             raise ValueError("Invalid wrist scale")
 
     def _sample_once(self):

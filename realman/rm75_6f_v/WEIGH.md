@@ -5,7 +5,7 @@
 ## 画布
 
 - 同一台相机的深度图接输入 1，RGB 接输入 2，并将这路 RGB 同时接入 VOP。VOP 物品列表接输入 3。
-- 称重卡和抓取卡各自管理视觉订阅，停用一张卡时另一张仍可接收数据。只做称重时，仅需给称重卡连接这三路输入。
+- 称重卡和抓取卡各自管理视觉订阅，停用一张卡时另一张仍可接收数据。两张卡同时启用会分别解压深度帧，增加 Jetson 的 CPU 占用。只做称重时，仅需给称重卡连接这三路输入。
 - 将 `remote_message` 接到 `decision_core`，从决策核心的绿色执行端连接到 `weigh` 卡片。本流程无需再调用独立的 `observe` 或 `grab_to`。
 - 确认夹爪空载且本次运动获准，路径包括从当前姿态到观察位。无需提前到达观察位。决策模型不得自行代填确认或失败后自动重试。
 
@@ -32,7 +32,9 @@
 
 ## 实机测试记录
 
-在 Jetson 和睿尔曼 RM75-6F-V 机械臂上测试。基于 `rm75-weigh-teach:review-v5` 部署称重模块，测试时的 `weigh.py` 和 `wrist_scale.py` 的 SHA-256 前缀分别为 `69fbece86480` 和 `efd4a707f72c`。工位配置为 `weigh.vision.enabled=true`，按 VOP 标签选择目标（`target_mode=vop_label`）。本次工位运行速度为 50%。仓库默认速度上限为 10%，工位可用 `safety.weigh_max_speed_percent` 单独设置称重上限。
+2026-12-27 在 Jetson 和睿尔曼 RM75-6F-V 上测试，基础镜像为 `rm75-weigh-teach:review-v5`。本次称重模块对应提交 `647224f97` 的源码。部署时将夹爪、搬运和 `make_observation()` 合入 `weigh.py`，部署文件 `weigh.py` 和 `wrist_scale.py` 的 SHA-256 前缀分别为 `69fbece86480` 和 `efd4a707f72c`。
+
+工位配置为 `weigh.vision.enabled=true`，按 VOP 标签选择目标（`target_mode=vop_label`）。本次工位运行速度为 50%。仓库默认速度上限为 10%，工位可用 `safety.weigh_max_speed_percent` 单独设置称重上限。
 
 17:04:34，在 PhanthyMotus 画布执行 `weigh`，目标为橘子（`target=orange`）。17:05:22，平台收到任务完成通知，耗时 48 秒。17:06:06，`read` 按同一任务编号返回有效读数 **68.2 克**，摘要显示约 68 克。机械臂已回程，夹爪已合上。
 
@@ -59,6 +61,8 @@ PhanthyMotus 活动日志节选（`read` 返回字段）
 `weigh` 是异步运动动作，零点限于本次任务。请用 `read` 的 `vision` 查看视觉与任务状态，`last_measurement` 查看最近的有效结果。
 
 每次任务调用 `vision_pick_and_drop` 的 `motion_config()` 读取运动配置快照，再由 `make_observation()` 将本次图像、检测结果和机械臂位姿组合成抓取所需的观察数据。观察关节角、运行速度、X/Y 补偿、夹持力和抓取下降距离在抓取卡设置。称重放回使用本次闭爪前记录的位姿，普通搬运继续使用 `place_descent_mm`。任务中途修改只影响下次称重。
+
+放回时，实测抓取位姿与规划位置的 XY 坐标可能有偏差。放回下探和松爪上抬前，机械臂须在起点 1 mm 内停稳，同时与目标竖直路径的 XY 偏差不得超过 2 mm。这里的 2 mm 是沿用抓取卡运动中横向偏差上限的工程估计。到位时 XY 偏差仍须在 1 mm 内。
 
 调速使用抓取卡齿轮中的「本卡片运行速度」。观察、水平、升降和回程共用一个速度。上限读取工位的 `safety.weigh_max_speed_percent`，未单独设置时沿用 `safety.max_speed_percent`。`read` 返回 `speed_percent` 和 `return_to_pick`，可在不运动的情况下检查配置。
 
