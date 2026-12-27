@@ -37,12 +37,13 @@ def _require_live_confirmation(args):
         raise ValueError("Robot output requires operator confirmation for this call (confirm=true).")
 
 
-def _project_wiring_only(args):
-    # Core's _start_and_resolve sends only the card ID and resolved topic.
-    # DriverBundle adds _tool_name. This shape can only restrict output.
-    return (args.keys() == {"_tool_name", "instance_id", "input_topic"}
-            and args["_tool_name"] == "base_servo"
-            and isinstance(args["instance_id"], str) and bool(args["instance_id"].strip()))
+def _wiring_without_motion_settings(args):
+    # _input_topic has already checked cardinality and agreement. Extra Core
+    # metadata does not grant permission to move or identify the caller.
+    return (args.get("_tool_name") == "base_servo"
+            and isinstance(args.get("instance_id"), str) and bool(args["instance_id"].strip())
+            and ("input_topic" in args or "input_topics" in args)
+            and not {"dry_run", "rotate_only", "confirm"}.intersection(args))
 
 
 def _input_topic(args):
@@ -323,7 +324,7 @@ class BaseServoPlugin:
                     raise RuntimeError("base_servo is paused; use resume")
             elif self._reserved:
                 raise RuntimeError("previous stop is unconfirmed")
-            dry_run = self._dry_run or (not self._running and _project_wiring_only(args))
+            dry_run = self._dry_run or (not self._running and _wiring_without_motion_settings(args))
             self._check_run_settings(args, dry_run=dry_run)
             if self._running:
                 return self.info()

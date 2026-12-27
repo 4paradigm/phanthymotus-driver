@@ -164,17 +164,20 @@ SLAM accuracy. The source's numeric data remains available with that provenance.
 1. 在画布搜索 `base_servo`，把 Navi 的 `cmd`（端口 0，`control/velocity`）单独接到这张卡。不要接头部速度或多个来源。单路 `input_topics` 和 `input_topic` 指定同一话题时可以并存。画布未接线而传入空字符串时会报错。完全省略两个参数的旧 MCP 调用仍用 `/actucore/navi/cmd`。
 2. 镜像的 `plugins.base_servo` 默认可见并空跑，启动容器不占底盘。明确设置 `enabled: false` 会隐藏卡片。挂载的 `enabled: true, dry_run: false` 保留原设置，仍需当次确认才能启动实动。部署配置重启生效。在停止或确认暂停后用 `config` 设置空跑和仅转向，再启动或恢复。与现有设置冲突的 `start` 或 `resume` 参数会被拒绝。
 3. 先保持空跑，核对 `info` 的 `input_topic`、`dry_run`、`rotate_only` 和车身声明。按现有收臂配置，Navi 读取半宽 0.33 米和转弯半径 0.37 米，未推算车长。显式启动后先显示 `ready`，新鲜且有效的非零速度帧到达才显示 `running`。检查前后、横向速度的单位为米/秒，偏航为弧度/秒。超限、错坐标系和过期数据不会产生新的动作。
-4. 在空跑下验证分轴归零、全零、断流、暂停、停止和重启。同话题重复启动返回当前状态。已有非零输出时仍显示 `running`，不会重建会话。即使空闲时只发零速，实际输出通路短暂失去订阅者也会触发暂停。出现 `stop_unconfirmed` 时卡片仍保留底盘，连续三次零速写入有匹配订阅者后才释放。确认现场安全后，暂停中的会话需显式恢复，已停止的会话需重新启动，两者都只接收新帧。`stop_confirmed` 只描述空跑或零速写入结果，物理停稳、制动距离和本次版本真机效果待测。
+4. 在空跑下验证分轴归零、全零、断流、暂停、停止和重启。读取当前状态用 `info`。未暂停时，空跑或已给出当次实动确认的同话题重复启动才会返回当前状态，不重建会话。实动中重复 `start` 仍须当次 `confirm: true`，缺少确认会报错，不会将既有会话切到空跑，也不会代替 `pause` 或 `stop`。
+5. 即使空闲时只发零速，实际输出通路短暂失去订阅者也会触发暂停。出现 `stop_unconfirmed` 时卡片仍保留底盘，连续三次零速写入有匹配订阅者后才释放。确认现场安全后，暂停中的会话需显式恢复，已停止的会话需重新启动，两者都只接收新帧。`stop_confirmed` 只描述空跑或零速写入结果，物理停稳、制动距离和本次版本真机效果待测。
 
 **实动必须另获授权。** 当前 Core 画布自动接线和项目启动支持空跑，不提供当次实动确认。保存设置、重连和模型的拆分工具均不提供 `confirm` 参数。需实测时，由已获授权的操作员使用 Agent Core 的 `POST /api/mcp/{mcp_id}/call`，请求体选择 `tool: base_servo`，下列参数逐次放在 `arguments` 中。也可使用受控的 MCP `tools/call`，指定 `name: base_servo`。确认值只接受布尔 `true`。它表达调用者本次确认，不能核验操作者身份，须限制调用端权限。
 
-**自动接线时先读回 `info`。** 若当前设置为实动，已停止的卡片收到 Core 的标准接线请求（`action: start`、非空 `instance_id` 和单个 `input_topic`，无其他参数），会将本进程的设置切换到空跑，日志与 `info.warning` 提示缺少当次确认，`info.dry_run` 为真。这样可以启动项目并核对接线。仅靠暂停恢复、重放设置或停止再启动不会自动切回实动。不会改写挂载文件，重启容器后仍按部署配置和当次确认重新判断。若显式要求实动、携带无效确认或尝试无确认恢复实动，则拒绝。接线错误等启动失败在当前 Core 上可能导致整个项目回滚。
+**自动接线时先读回 `info`。** 若当前设置为实动，已停止的卡片经 MCP 收到 `action: start`、非空 `instance_id` 和一路有效输入，且未传 `dry_run`、`rotate_only` 或 `confirm`，会将本进程的设置切换到空跑。Core 附加的描述信息不影响此判断，也不授予权限。日志与 `info.warning` 提示缺少当次确认，`info.dry_run` 为真。暂停恢复、重放设置或停止再启动不会自动切回实动。挂载文件不变，重启容器后按部署配置和当次确认重新判断。接线错误或对已有实动会话的未确认重复启动可能导致 Core 回滚整个项目。
 
 - 先用 `action: info` 核对当前话题和设置。停止或暂停并确认零速后，关闭空跑时在同一次调用传 `action: config`、`dry_run: false` 和 `confirm: true`。核对返回的 `dry_run` 和 `rotate_only`。此步不启动底盘。
 - 实动启动每次都需 `action: start`、实际接线的 `input_topic` 和新的 `confirm: true`。实动恢复每次都需 `action: resume` 和新的 `confirm: true`。建议两种调用同时传预期的 `dry_run`、`rotate_only`，防止 Core 在调用前恢复旧设置引起不一致。若保存的 `dry_run: true` 被恢复，显式要求实动的请求会因冲突被拒绝。核对已保存设置及 `info`，勿反复启动。检查卡片自身的 `state`、`error` 和 `dry_run`，HTTP 成功或 `ready` 均不能证明已开启实动。
 - `pause`、`stop`、`info` 和切回空跑无需确认。试验结束后停止并核对 `stop_confirmed`，再用 `config` 恢复 `dry_run: true`。
 
-旧挂载启用了 `base_drive` 但缺 `base_servo.enabled` 时，卡片可见且 `info.dry_run_only` 为真。已有 `dry_run: false` 会打印告警并保持空跑，`config` 和 `start` 都不能解锁实动。获得实动授权后，须在部署配置显式设定 `base_servo.enabled: true`，同时核实原有 `dry_run` 设置，再重启生效。
+两张底盘卡都依赖挂载中 `plugins.base_drive` 的速度上限 `max_linear_mps` 和 `max_angular_deg_s`。限值缺失、非正或无效时，启动日志会指出缺项并跳过依赖它的卡，其他工具仍可注册。只有定时移动卡还要求 `max_duration_s`。请核实现场限值并修正挂载，驱动不会代填运动上限。
+
+旧挂载已启用 `base_drive`、速度上限有效但缺 `base_servo.enabled` 时，伺服卡可见且 `info.dry_run_only` 为真。已有 `dry_run: false` 会打印告警并保持空跑，`config` 和 `start` 都不能解锁实动。获得实动授权后，须在部署配置显式设定 `base_servo.enabled: true`，同时核实原有 `dry_run` 设置，再重启生效。
 
 旧挂载只有 `radius` 和 `half_width`、没有 `shape` 时也会映射 `turn_radius_m`。挂载缺少 `footprint`、留空、填 `null` 或 `{}` 时，卡片省略该声明。Navi 保留自身的保守半宽（本次对照的 Core 为 0.35 米），并报告车身声明缺失。若尺寸声明非空却不完整、相互冲突或数值非法，驱动会在日志中报告 `Skipping base_servo`，仅跳过这张卡，其他工具仍可注册。请检查挂载并重启，系统不会替换无效的限值。
 
@@ -195,16 +198,21 @@ Panther `/cmd_vel` route (or its configured fallback) on robot domain 0.
 Angular values here are **rad/s**, unlike the call-shaped `base_drive` form.
 
 The card's bundle `start()` is inert. Canvas project startup supports dry-run.
-If live output was configured, a stopped card receiving only `action: start`,
-a nonempty `instance_id` and one `input_topic` over MCP switches to dry-run.
+If live output was configured, a stopped card receiving `action: start`,
+a nonempty `instance_id` and one valid input over MCP switches to dry-run
+when `dry_run`, `rotate_only` and `confirm` are absent. Additional Core
+metadata does not authorize output.
 Check `info.dry_run`, `info.warning` and the log. This change persists across
 pause, config replay and stop/start within the process. It leaves the deployment
 file untouched. To enable live output again, confirm both the configuration
 change and the next start or resume. Explicit requests for live output without
 confirmation still fail. A startup error can roll back the entire Core project.
 An accepted `start` reserves the chassis and attaches an isolated FastDDS
-domain-42 receiver. Repeating it on the same topic returns the actual state,
-including `running` during nonzero output. `pause` zeros the output and
+domain-42 receiver. Use `info` to read the current state. A matching repeat
+`start` on an unpaused session returns the current state only in dry-run or
+with fresh live confirmation. An unconfirmed live repeat fails without
+stopping or changing the session and can trigger a Core project rollback.
+`pause` zeros the output and
 releases ownership after three matched zero writes. `resume`
 requires fresh readiness, ownership and newly generated commands. `stop`
 also tears down the receiver. Configure `dry_run` and `rotate_only` only after
@@ -223,7 +231,10 @@ reading status and restoring dry-run do not require approval. Legacy mounts
 missing `base_servo.enabled` remain dry-run only until explicitly enabled in
 the deployment and restarted. An explicit `enabled: false` hides the card.
 
-The default ceilings inherit `base_drive`: 0.50 m/s per linear axis and 45°/s
+Both cards require positive finite `base_drive.max_linear_mps` and
+`base_drive.max_angular_deg_s` on the mount. Only finite moves also require
+`base_drive.max_duration_s`. Invalid limits skip the affected cards at startup.
+The packaged ceilings are 0.50 m/s per linear axis and 45°/s
 (0.785 rad/s) in yaw. The servo config can lower either ceiling. Acceleration
 step bounds use configured acceleration divided by the expected input rate
 (10 Hz by default). The maximum input rate is 20 Hz.

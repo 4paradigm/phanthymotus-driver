@@ -618,6 +618,83 @@ class StreamTest(unittest.TestCase):
 
 
 class LifecycleTest(unittest.TestCase):
+    def test_missing_drive_or_speed_caps_preserves_other_mcp_cards(self):
+        caps = {"enabled": True, "max_linear_mps": .5, "max_angular_deg_s": 45., "max_duration_s": 10.}
+        for mount in ({}, {"base_drive": None}, {"base_drive": {}},
+                      {"base_drive": {"enabled": False, "max_linear_mps": .5}},
+                      {"base_drive": {"enabled": True, "max_angular_deg_s": 45.}},
+                      {"base_drive": {**caps, "max_linear_mps": float("nan")}},
+                      {"base_drive": {**caps, "max_angular_deg_s": True}}):
+            with self.subTest(mount=mount):
+                device = Device()
+                device.topics = {"battery": {"topic": "/test/battery", "format": "data/json"}}
+                device.sensor_info = Mock(return_value={"fresh": True})
+                device._cfg["plugins"] = {**mount, "battery": {"enabled": True},
+                    "base_servo": {"enabled": True, "dry_run": False, "max_linear_mps": .2}}
+                with patch("builtins.print") as log:
+                    bundle = DriverBundle(build_plugins(device._cfg, "lab", device))
+                self.assertIn("Skipping base_servo", str(log.call_args_list))
+                self.assertIn("base_drive", str(log.call_args_list))
+                self.assertEqual([t["name"] for t in bundle.get_all_tools()], ["battery"])
+                self.assertEqual(bundle.dispatch("battery", {"action": "info"})["state"], "running")
+                self.assertIsNone(bundle.dispatch("base_servo", {"action": "start", "confirm": True}))
+                self.assertIsNone(device._base_servo)
+                device.servo_prepare.assert_not_called()
+
+    def test_drive_duration_is_not_a_servo_speed_cap(self):
+        device = Device()
+        device._cfg["plugins"]["base_drive"]["enabled"] = True
+        bundle = DriverBundle(build_plugins(device._cfg, "lab", device))
+        self.assertEqual([t["name"] for t in bundle.get_all_tools()], ["base_servo"])
+        self.assertTrue(bundle.dispatch("base_servo", {"action": "info"})["dry_run_only"])
+        device.servo_prepare.assert_not_called()
+
+    def test_shutdown_when_no_drive_was_registered(self):
+        for plugins in ({}, {"base_drive": None}):
+            with self.subTest(plugins=plugins):
+                device = PantherDevice.__new__(PantherDevice)
+                device._cfg = {"plugins": plugins}
+                device._closed = False
+                device._base_servo = device._drive_stop_request = device._drive_action_id = None
+                device._drive_pub = device._drive_topic = device._stereo_camera = None
+                device._drive_lock = threading.Lock()
+                device._stop_arm, device._stop_head = Mock(), Mock()
+                device._vision, device._camera, device._bridge = Mock(), Mock(), Mock()
+                device._executor, device._node = Mock(), Mock()
+                device.close()
+                self.assertTrue(device._closed)
+                device._node.destroy_node.assert_called_once()
+
+    def test_project_metadata_allows_only_dry_run_and_never_confirms_repeat_start(self):
+        device = Device()
+        card = BaseServoPlugin(device, {"dry_run": False})
+        bundle = DriverBundle([card])
+        wire = {"action": "start", "instance_id": "servo", "input_topic": "/navi/chassis",
+                "control_interface": card.get_tool()["control_interface"]}
+        with patch.object(card, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+            for extra in ({"dry_run": False}, {"confirm": False}, {"rotate_only": False},
+                          {"input_topics": ["/navi/chassis", "/navi/b"]}):
+                self.assertEqual(bundle.dispatch("base_servo", {**wire, **extra})["state"], "error")
+            device.servo_prepare.assert_not_called()
+            result = bundle.dispatch("base_servo", wire)
+            self.assertEqual(result["state"], "ready")
+            self.assertTrue(result["dry_run"])
+            self.assertIn("confirm", result["warning"])
+            device.servo_prepare.assert_called_once_with(True)
+            ctx.Process.assert_called_once()
+            self.assertFalse(device.output)
+
+    def test_bundled_default_input_accepts_navi_chassis_topic(self):
+        device = Device()
+        cfg = yaml.safe_load((ROOT / "config.yaml").read_text())["plugins"]["base_servo"]
+        card = BaseServoPlugin(device, cfg)
+        with patch.object(card, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+            result = card.dispatch("start", {})
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual(result["input_topic"], "/actucore/navi/cmd")
+        self.assertEqual(ctx.Process.call_args.kwargs["args"][0], result["input_topic"])
+        device.servo_prepare.assert_called_once_with(True)
+
     def test_null_or_empty_mounted_footprint_leaves_navi_defaults(self):
         drive = yaml.safe_load((ROOT / "config.yaml").read_text())["plugins"]["base_drive"]
         for text in ("footprint:", "footprint: null", "footprint: {}"):
@@ -702,6 +779,12 @@ class LifecycleTest(unittest.TestCase):
             ctx.Process.assert_not_called()
             self.assertFalse(bundle.dispatch("base_servo", {**wire, "confirm": True})["dry_run"])
             self.assertEqual(bundle.dispatch("base_servo", wire)["state"], "error")
+            card._apply([0., 0., 0., 0., 0., .1])
+            before = card.info()
+            self.assertEqual(before["state"], "running")
+            self.assertIn("confirm", bundle.dispatch("base_servo", wire)["error"])
+            self.assertEqual(bundle.dispatch("base_servo", {**wire, "confirm": True}), before)
+            self.assertEqual(len(device.output), 1)
             self.assertFalse(card.info()["dry_run"])
             device.servo_prepare.assert_called_once_with(False)
             ctx.Process.assert_called_once()

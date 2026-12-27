@@ -393,7 +393,7 @@ class PantherDevice:
             return
         if self._base_servo is not None:
             self._base_servo.stop()
-        base_cfg = self._cfg.get("plugins", {}).get("base_drive", {})
+        base_cfg = self._drive_stop_config()
         stop_wait = (float(base_cfg.get("stop_match_timeout_s", 3.0))
                      + float(base_cfg.get("stop_publish_duration_s", 1.0)))
         self.cancel_drive("driver_shutdown", force=True, wait_s=stop_wait)
@@ -1086,9 +1086,15 @@ class PantherDevice:
                 "last_error": request.get("last_error"),
                 "message": "waiting for a matched subscriber before sending zero velocity"}
 
+    def _drive_stop_config(self) -> dict:
+        # Shutdown runs even when no base card could register. The existing
+        # defaults here apply to stopping only, never to motion limits.
+        cfg = self._cfg.get("plugins", {}).get("base_drive")
+        return cfg if isinstance(cfg, dict) else {}
+
     def _drive_stop_worker(self, request: dict) -> None:
         from geometry_msgs.msg import Twist
-        cfg = self._cfg["plugins"]["base_drive"]
+        cfg = self._drive_stop_config()
         rate = max(1.0, float(cfg.get("publish_rate_hz", 20.0)))
         duration = max(0.1, float(cfg.get("stop_publish_duration_s", 1.0)))
         repetitions = max(1, int(cfg.get("stop_repetitions", 5)))
@@ -1287,7 +1293,7 @@ class PantherDevice:
                      completion_status: str = "cancelled",
                      completion_result: dict | None = None,
                      wait_s: float | None = None) -> dict:
-        cfg = self._cfg["plugins"]["base_drive"]
+        cfg = self._drive_stop_config()
         default_wait = (float(cfg.get("stop_match_timeout_s", 3.0))
                         + float(cfg.get("stop_publish_duration_s", 1.0)))
         pending = self._wait_for_pending_drive_stop(default_wait if wait_s is None else wait_s)
