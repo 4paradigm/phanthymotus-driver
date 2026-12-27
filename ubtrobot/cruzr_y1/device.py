@@ -89,7 +89,10 @@ class WorkerClient:
             raise WorkerError("worker_protocol_error: mismatched response id")
         if response.get("error"):
             error = response["error"]
-            raise WorkerError(f"{error.get('code', 'worker_error')}: {error.get('message', '')}")
+            exc = WorkerError(f"{error.get('code', 'worker_error')}: {error.get('message', '')}")
+            if method == 'chassis.drive' and isinstance(error.get('drive_timing'), dict):
+                exc.drive_timing = error['drive_timing']
+            raise exc
         result = response.get("result")
         if not isinstance(result, dict):
             raise WorkerError("worker_protocol_error: result must be an object")

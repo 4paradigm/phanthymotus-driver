@@ -248,6 +248,20 @@ class CanvasTests(unittest.TestCase):
             'chassis.cancel_pending',servo_id=self.card.servo_id,write_seq=1)
         self.assertEqual((0,1,1),(self.card.applied,self.card.rejected,self.card.last_seq))
 
+    def test_short_host_lease_identifies_rejection_before_any_reader_request(self):
+        callback=self.activate(dry_run=False,confirm_motion=True)
+        self.worker.reset_mock()
+        with patch('time.monotonic',return_value=250.):
+            callback(command(1,ttl_ms=15))
+            self.card._tick()
+        self.worker.call.assert_not_called()
+        self.assertEqual(ZERO,self.card.output)
+        drive=self.card.dispatch('info',{})['last_drive']
+        self.assertTrue(drive['expired'])
+        self.assertFalse(drive['accepted'])
+        self.assertEqual('driver',drive['timing']['stage'])
+        self.assertLess(drive['timing']['remaining_ms'],20)
+
     def test_minimum_watchdog_is_not_the_preflight_time_budget(self):
         self.card.watchdog_ms = 20
         callback = self.activate(dry_run=False,confirm_motion=True)
@@ -679,7 +693,10 @@ class ReaderTests(unittest.TestCase):
             release.set()
             drive.join(1)
         self.assertFalse(self.actions)
+        timing=result[0].pop('drive_timing')
         self.assertEqual([{'accepted':False,'cancelled':True}],result)
+        self.assertEqual('drive',timing['stage'])
+        self.assertIn('battery',timing['stages_ms'])
         self.assertTrue(self.backend.call('chassis.drive',dict(self.target,write_seq=3))['accepted'])
 
     def test_legacy_drive_retains_its_existing_idle_check_interval(self):

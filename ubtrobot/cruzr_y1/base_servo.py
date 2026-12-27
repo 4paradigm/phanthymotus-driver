@@ -414,6 +414,9 @@ class BaseServoPlugin:
                     now, wall = time.monotonic()*1000, time.time()*1000
                     expiry = min(self.wall_deadline, wall + deadline-now)
                     if expiry-wall < 20:
+                        self.last_drive = {'seq':self.last_seq,'source':self.source,'values':values,
+                                           'expires_wall_ms':expiry,'accepted':False,'expired':True,
+                                           'timing':{'stage':'driver','remaining_ms':round(expiry-wall,3)}}
                         self._hold()
                         return
                     self.hardware_active = True
@@ -426,14 +429,23 @@ class BaseServoPlugin:
                     drive_expiry = min(deadline,now+100)
                     self.inflight = (self.servo_id,self.write_seq+1)
                     self.last_drive = {'seq':self.last_seq, 'source':self.source, 'values':values,
-                                       'expires_wall_ms':expiry, 'accepted':None}
-                reply = self._write('chassis.drive', vx=values[0], vy=values[1], wz=values[5],
-                                    watchdog_ms=self.watchdog_ms, expires_wall_ms=expiry,
-                                    expires_mono_ms=drive_expiry)
+                                       'expires_wall_ms':expiry, 'accepted':None,
+                                       'write_seq':self.inflight[1]}
+                try:
+                    reply = self._write('chassis.drive', vx=values[0], vy=values[1], wz=values[5],
+                                        watchdog_ms=self.watchdog_ms, expires_wall_ms=expiry,
+                                        expires_mono_ms=drive_expiry)
+                except Exception as exc:
+                    with self.lock:
+                        self.last_drive['timing'] = getattr(exc,'drive_timing',None)
+                    raise
                 with self.lock:
+                    self.last_drive['timing'] = reply.get('drive_timing')
                     self.last_drive['accepted'] = reply.get('accepted') is True
                     if reply.get('accepted') is not True:
                         self._hold()
+                        if reply.get('expired') is True:
+                            self.last_drive['expired'] = True
                         if reply.get('cancelled') and self.zero_during_drive:
                             # Keep the accepted zero frame in info.last. The
                             # earlier drive's cancellation belongs to last_drive.

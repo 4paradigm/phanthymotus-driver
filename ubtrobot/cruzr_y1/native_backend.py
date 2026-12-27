@@ -21,6 +21,36 @@ class _DriveAborted(RuntimeError):
     """A servo frame lost its lease or was cancelled before transmission."""
 
 
+class _DriveTimeout(TimeoutError):
+    """asyncio copies bare TimeoutError across thread hops, losing its diagnostics."""
+
+
+class _DriveTiming:
+    """Per-write diagnostics only. Never read by admission or budget checks."""
+
+    def __init__(self):
+        self.deadline = None
+        self.stages = {}
+
+    def start(self, expiry, deadline):
+        self.expiry, self.deadline = expiry, deadline
+        self.started = self.since = time.monotonic()
+        self.initial_ms = min(expiry-time.time()*1000, deadline-self.started*1000)
+        self.current = 'entry'
+
+    def enter(self, name):
+        now = time.monotonic()
+        self.stages[self.current] = round((now-self.since)*1000,3)
+        self.current, self.since = name, now
+
+    def report(self):
+        now = time.monotonic()
+        self.stages[self.current] = round((now-self.since)*1000,3)
+        remaining = min(self.expiry-time.time()*1000, self.deadline-now*1000)
+        return dict(stage=self.current,stages_ms=self.stages,elapsed_ms=round((now-self.started)*1000,3),
+                    initial_ms=round(self.initial_ms,3),remaining_ms=round(remaining,3))
+
+
 class NativeBackend:
     def __init__(self, snapshots, rpc=None, factory=None, *, odom_clock_error_bound_ms=None):
         self.snapshots = snapshots
@@ -146,10 +176,22 @@ class NativeBackend:
                     return {'cancelled_through':self._cancel_through}
         if method in ('chassis.servo_admit','chassis.drive','chassis.stop'):
             with self._chassis_lock:
+                timing = _DriveTiming() if method=='chassis.drive' and 'servo_id' in params else None
                 try:
-                    return self._chassis_write(method, params)
+                    result = self._chassis_write(method, params, timing)
                 except _DriveAborted as exc:
-                    return {'accepted':False, str(exc):True}
+                    result = {'accepted':False, str(exc):True}
+                except Exception as exc:
+                    if timing and timing.deadline is not None:
+                        if type(exc) is TimeoutError:
+                            timeout = _DriveTimeout(*exc.args)
+                            timeout.drive_timing = timing.report()
+                            raise timeout from exc
+                        exc.drive_timing = timing.report()
+                    raise
+                if timing:
+                    result['drive_timing'] = timing.report()
+                return result
         if method == 'joints.start':
             return self.factory.start()
         if method == 'joints.stop':
@@ -202,24 +244,30 @@ class NativeBackend:
                 'clock_error_bound_ms':bound, 'max_sample_age_ms':age + bound,'max_age_ms':max_age,
                 'clock_mapping':'deployment_declared', 'frame':sample['child_frame_id']}
 
-    def _servo_conditions(self, status, limits, budget=None, *, after=None):
+    def _servo_conditions(self, status, limits, budget=None, *, after=None, timing=None):
         if (status.get('mode') != 'CHASSIS_MODE_AUTONOMOUS' or status.get('estop') is not False
                 or status.get('fault') is not False or type(status.get('moving')) is not bool):
             raise RuntimeError('base_servo_chassis_health_or_mode_changed')
         if not self._drive_active and status['moving']:
             raise RuntimeError('base_servo_chassis_already_moving')
+        if timing:
+            timing.enter('estop')
         emergency = self.rpc.call('navigation','rosanext.system.grpc.EStopControl','GetStatus',
                                   **rpc_options(budget))['value']
         if emergency.get('is_active') is not False:
             raise RuntimeError('base_servo_system_estop_active_or_unknown')
+        if timing:
+            timing.enter('battery')
         battery = self.call('battery.latest', {}, budget=budget)
         level = battery['soc_percent']
         if type(level) is not int or not 0 < level <= 100 or battery['charging'] is not False:
             raise RuntimeError('base_servo_battery_unknown_empty_or_charging')
+        if timing:
+            timing.enter('odometry')
         measured = self._servo_speed(limits, not status['moving'], after)
         return dict(measured, soc_percent=level)
 
-    def _chassis_write(self, method, params):
+    def _chassis_write(self, method, params, timing):
         ident = params.get('servo_id')
         servo = 'servo_id' in params
         if servo and (type(ident) is not int or ident <= 0):
@@ -322,6 +370,7 @@ class NativeBackend:
             if math.hypot(*values[:2]) > self._servo_limits[0] or abs(values[2]) > self._servo_limits[1]:
                 raise ValueError('base_servo_speed_exceeded')
             deadline = min(mono,time.monotonic()*1000+300)
+            timing.start(expiry,deadline)
 
             def budget():
                 with self._cancel_lock:
@@ -335,16 +384,19 @@ class NativeBackend:
             budget()
             # A workflow or navigation task can start between servo writes,
             # including after handoff. Only legacy drives reuse an idle check.
-            self.spatial.idle(budget=budget)
+            timing.enter('workflow')
+            self.spatial.idle(budget=budget,timing=timing)
         elif time.monotonic()-self._drive_checked_at > .3:
             self.spatial.idle()
             self._drive_checked_at = time.monotonic()
         if servo:
+            timing.enter('chassis')
             status = self.call('chassis.status',{},budget=budget)
-            result['measured'] = self._servo_conditions(status,self._servo_limits,budget)
+            result['measured'] = self._servo_conditions(status,self._servo_limits,budget,timing=timing)
         if expiry is not None:
             remaining = int(expiry-time.time()*1000)
             if servo:
+                timing.enter('drive')
                 options = rpc_options(budget)
                 remaining = int(options['timeout']*1000)
             if remaining < 20:

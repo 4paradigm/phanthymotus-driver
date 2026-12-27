@@ -320,7 +320,10 @@ class BaseDrivePlugin:
                     if reply.get('accepted') is True:
                         self._session_wrote = True
                     elif not cancelled.is_set():
-                        raise WorkerError('base_drive_not_accepted')
+                        exc = WorkerError('base_drive_expired' if reply.get('expired') else 'base_drive_not_accepted')
+                        exc.drive_timing = reply.get('drive_timing')
+                        raise exc
+                    return reply.get('drive_timing')
             finally:
                 with self._lock:
                     self._inflight = None
@@ -444,10 +447,11 @@ class BaseDrivePlugin:
 
     def _move(self, ident, cancelled, duration, velocity):
         status, result = "completed", {}
+        timing = None
         try:
             deadline = float("inf") if duration == -1 else time.monotonic() + duration
             while not cancelled.is_set() and time.monotonic() < deadline:
-                self._drive(ident, cancelled, velocity)
+                timing = self._drive(ident, cancelled, velocity)
                 cancelled.wait(min(self._watchdog_ms / 3000.0, max(0, deadline-time.monotonic())))
             self._stop_hardware(ident)
             stationary_deadline = time.monotonic() + 5
@@ -459,6 +463,7 @@ class BaseDrivePlugin:
             self._release_motion(ident)
         except Exception as exc:
             status, result = "error", {"error": str(exc), "physical_outcome": "unknown"}
+            timing = getattr(exc,'drive_timing',None)
             try:
                 self._stop_hardware(ident)
             except Exception:
@@ -467,6 +472,8 @@ class BaseDrivePlugin:
             with self._lock:
                 if self._active and self._active[0] == ident:
                     self._active = None
+            if timing:
+                result['drive_timing'] = timing
             self.notify(ident, status, result, "base_drive")
 
     def start(self):
@@ -496,6 +503,7 @@ class BaseDrivePlugin:
         fraction={'low':.3,'medium':.6,'high':1.}[speed]
         linear,angular=self._max_linear*fraction,self._max_angular*fraction
         status,result='error',{}
+        timing=None
         try:
             deadline=time.monotonic()+120
             stable_since=None
@@ -525,7 +533,7 @@ class BaseDrivePlugin:
                               'wz':max(-angular,min(angular,angle))}
                 if time.monotonic()>deadline:
                     raise TimeoutError('relative_move_timeout')
-                self._drive(ident, cancelled, velocity)
+                timing=self._drive(ident, cancelled, velocity)
                 cancelled.wait(self._watchdog_ms/3000.)
             self._stop_hardware(ident)
             until=time.monotonic()+5
@@ -538,12 +546,15 @@ class BaseDrivePlugin:
             self._release_motion(ident)
         except Exception as exc:
             result={'error':str(exc),'physical_outcome':'unknown'}
+            timing=getattr(exc,'drive_timing',None)
             try:self._stop_hardware(ident)
             except Exception:pass
         finally:
             with self._lock:
                 if self._active and self._active[0] == ident:
                     self._active=None
+            if timing:
+                result['drive_timing']=timing
             self.notify(ident,status,result,'base_drive')
 
 

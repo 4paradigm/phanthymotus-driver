@@ -135,11 +135,13 @@ class SpatialBackend:
             raise ValueError('map_missing_or_ambiguous; select map_uuid or unique map_name')
         return matches[0]
 
-    def idle(self, *, budget=None):
+    def idle(self, *, budget=None, timing=None):
         if budget is None:
             self.skills.assert_factory_idle()
         else:
             self.skills.assert_factory_idle(budget=budget)
+        if timing:
+            timing.enter('navigation')
         status=self.invoke('Navigator','GetStatus',budget=budget).get('value',{}).get('state')
         if status not in ('NAVIGATION_STATE_STOPPED','NAVIGATION_STATE_COMPLETED','NAVIGATION_STATE_ABORTED','NAVIGATION_STATE_IDLE'):
             raise RuntimeError('factory_navigator_busy_or_unknown')

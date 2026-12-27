@@ -157,6 +157,97 @@ class FactoryIdleTests(_ReaderFixture):
     def test_second_frame_evaluates_idle_within_existing_deadline(self):
         self.second_frame('slow')
 
+    def test_expiry_names_blocked_stage_and_last_completed_check_in_info(self):
+        self.callback(command(1))
+        with patch('native_backend.time.monotonic',return_value=time.monotonic()) as clock:
+            def slow(board,service,method,*a,**kw):
+                if method=='InFlightWorkflowStatus':
+                    clock.return_value+=.082
+                return self.factory(board,service,method,*a,**kw)
+            self.backend.rpc.call.side_effect=slow
+            with patch.object(self.servo.event,'wait',side_effect=[False,True]):
+                self.servo._run()
+        info=self.servo.dispatch('info',{})
+        self.assertTrue(info['paused'])
+        self.assertIn('drive_expired',info['error'])
+        self.assertFalse(info['last_drive']['accepted'])
+        self.assertEqual([],self.writes)
+        timing=info['last_drive']['timing']
+        self.assertEqual('navigation',timing['stage'])
+        self.assertEqual(82,timing['stages_ms']['workflow'])
+        self.assertEqual(82,timing['elapsed_ms'])
+        self.assertEqual(18,timing['remaining_ms'])
+        self.assertNotIn('drive',timing['stages_ms'])
+
+    def test_success_exposes_actual_drive_time_separate_from_preflight(self):
+        self.callback(command(1))
+        with patch('native_backend.time.monotonic',return_value=time.monotonic()) as clock:
+            def timed(board,service,method,*a,**kw):
+                clock.return_value+=.005
+                return self.factory(board,service,method,*a,**kw)
+            self.backend.rpc.call.side_effect=timed
+            self.servo._tick()
+        self.assertEqual(['Drive'],self.writes)
+        timing=self.servo.dispatch('info',{})['last_drive']['timing']
+        self.assertEqual(30,timing['elapsed_ms'])
+        self.assertEqual(70,timing['remaining_ms'])
+        self.assertEqual(5,timing['stages_ms']['drive'])
+        self.assertEqual(5,timing['stages_ms']['battery'])
+        self.assertEqual(5,timing['stages_ms']['estop'])
+        self.assertEqual(5,timing['stages_ms']['chassis'])
+        self.assertEqual(5,timing['stages_ms']['navigation'])
+        self.assertEqual(5,timing['stages_ms']['workflow'])
+        self.assertIn('odometry',timing['stages_ms'])
+
+    def test_battery_timeout_is_not_a_drive_receipt(self):
+        # A bare TimeoutError is copied across the asyncio thread boundary.
+        # Exercise the actual reader envelope, not only a synchronous double.
+        from http.server import ThreadingHTTPServer
+        from device import WorkerClient
+        from rpc import AsyncRunner, make_handler
+        runner=AsyncRunner()
+        self.addCleanup(runner.close)
+        server=ThreadingHTTPServer(('127.0.0.1',0),make_handler(self.backend,runner))
+        self.addCleanup(server.server_close)
+        thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.01},daemon=True)
+        thread.start()
+        self.addCleanup(thread.join,1)
+        self.addCleanup(server.shutdown)
+        self.servo.worker=WorkerClient(f'http://127.0.0.1:{server.server_port}',timeout_s=1.)
+        def fault(board,service,method,*a,**kw):
+            if method=='GetBatteryStatus':
+                raise TimeoutError('battery_rpc_timeout')
+            return self.factory(board,service,method,*a,**kw)
+        self.backend.rpc.call.side_effect=fault
+        self.callback(command(1))
+        with patch.object(self.servo.event,'wait',side_effect=[False,True]):
+            self.servo._run()
+        info=self.servo.dispatch('info',{})
+        self.assertIn('TimeoutError: battery_rpc_timeout',info['error'])
+        self.assertTrue(info['paused'])
+        self.assertIsNone(info['last_drive']['accepted'])
+        self.assertEqual([],self.writes)
+        self.assertEqual('battery',info['last_drive']['timing']['stage'])
+
+    def test_takeover_exposes_pre_send_expiry_with_action_id(self):
+        with patch('cards.threading.Thread.start',autospec=True):
+            out=self.drive.dispatch('move',self.args)
+        self.assertEqual('moving',out['state'],out)
+        with patch('native_backend.time.monotonic',return_value=time.monotonic()) as clock:
+            def delayed(board,service,method,*a,**kw):
+                if method=='GetBatteryStatus':
+                    clock.return_value+=.085
+                return self.factory(board,service,method,*a,**kw)
+            self.backend.rpc.call.side_effect=delayed
+            self.drive._move(*self.drive._active,.1,dict(vx=.03,vy=0,wz=0))
+        self.assertEqual([],self.writes)
+        ident,status,payload,_=self.drive.notify.call_args.args
+        self.assertEqual((out['action_id'],'error'),(ident,status))
+        timing=payload['drive_timing']
+        self.assertEqual('drive',timing['stage'])
+        self.assertEqual(85,timing['stages_ms']['battery'])
+        self.assertEqual(15,timing['remaining_ms'])
+
 
 class PreflightTests(_ReaderFixture):
     def cancel_in_preflight(self):
