@@ -179,6 +179,47 @@ def test_odom_outputs_and_native_axes(k1):
     k1.robot.set_velocity.assert_not_called()
 
 
+def test_legacy_lengths_are_independent_of_navi_velocity_shape(k1):
+    b = bundle(k1)
+    reading = sample(position=[1, 2], orientation=(0, 0, 0, 1, 2),
+                     linear_velocity=np.array([.25, -.125]), angular_velocity=[0, 0, .1, .2])
+    k1.robot.subscribe_odom.call_args.args[0](reading)
+    old, = k1.pubs["/kit/state/odom"]
+    assert old["position"] == [1, 2]
+    assert old["orientation"] == [0, 0, 0, 1, 2]
+    assert old["linear_velocity"] == [.25, -.125]
+    assert old["angular_velocity"] == [0, 0, .1, .2]
+    assert old["timestamp"] == reading.timestamp
+    k1.timers["_publish_navi_odom"][1]()
+    new, = k1.pubs["/kit/navi/state/odom"]
+    assert new["twist"] == [None] * 6
+    assert servo(b, "info")["feedback"]["axis_status"] == dict.fromkeys(("vx", "vy", "wz"), "invalid")
+    k1.robot.set_velocity.assert_not_called()
+
+
+def test_legacy_preserves_integers_and_masks_invalid_elements_in_place(k1):
+    cache = k1.cache.K1Feedback()
+    exact = 2**53 + 1
+    old = cache.odom(sample(position=np.array([exact, 1, 2], dtype=np.int64),
+                            orientation=[1, np.nan, None, np.inf, -np.inf],
+                            linear_velocity=[None, .5, -np.inf], angular_velocity=[0, 0, .125]))
+    wire = json.loads(json.dumps(old, allow_nan=False))
+    assert wire["position"] == [exact, 1, 2] and type(wire["position"][0]) is int
+    assert wire["orientation"] == [1, None, None, None, None]
+    assert wire["linear_velocity"] == [None, .5, None]
+    assert cache.take_sample()["twist"] == [None, .5, None, None, None, .125]
+
+
+def test_legacy_absent_or_null_fields_do_not_fabricate_values(k1):
+    cache = k1.cache.K1Feedback()
+    old = cache.odom(SimpleNamespace(timestamp=time.time(), frame_id="odom", child_frame_id="base_link",
+                                    linear_velocity=None, position=[True, "0", 3]))
+    assert old["position"] == [None, None, 3]
+    assert old["orientation"] == old["linear_velocity"] == old["angular_velocity"] == []
+    assert cache.info()["axis_status"] == dict.fromkeys(("vx", "vy", "wz"), "missing")
+    assert cache.take_sample()["twist"] == [None] * 6
+
+
 @pytest.mark.parametrize("updates,expected,status", [
     ({"linear_velocity": None}, [None, None, .05], ["missing", "missing", "ok"]),
     ({"angular_velocity": None}, [.1, -.02, None], ["ok", "ok", "missing"]),

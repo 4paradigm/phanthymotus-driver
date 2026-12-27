@@ -11,6 +11,7 @@
 
 ## 如何核对读数
 
+- 旧口 `data/json` 按原顺序保留位置、朝向、线速度和角速度数组的长度与有效数值。整组缺失时输出空数组，单项缺失、非数值或非有限值在原位置输出 `null`。新口 `state/odom` 分别校验两组速度，只接受三分量数组。例如线速度只有两项时，旧口保留这两项，新口的 `vx`、`vy` 均为 `null`，合格的偏航速度仍可读取。
 - `preview` 按 `[vx, vy, vz, wx, wy, wz]` 排列。K1 的平面分量为向前、向左和逆时针，线速度单位 m/s，角速度单位 rad/s。限步和限幅来自联调策略，不能当作真机限速、死区或制动能力。
 - `feedback` 仅读取同一个 BoosterRobot 的原有推送缓存。分轴查看 `vx`、`vy`、`wz`、`axis_status` 和 `units`。缺失、无效分别标记 `missing`、`invalid`。未确认的值为 `null`。`raw` 仅用于追查原始读数，不用于判断停稳。
 - `sample_age_ms` 为距里程计采样的毫秒数，`received_age_ms` 为距本地收到推送的毫秒数。只接受子坐标系为 `base_link` 或 `base_footprint` 的机身速度。父子坐标系同名时标记 `frame_conflict`，原口保留原值，新口三轴均为 `null`。无法确认坐标系、无效时间戳、重复帧、同刻冲突、倒序和超过 500 ms 的样本分别显示 `unverified_frame`、`invalid_stamp`、`duplicate`、`conflict`、`out_of_order`、`stale`。其中 500 ms 沿用 Navi 通用观测窗口。接收时超前的时间戳不会因等待转发而变为有效。

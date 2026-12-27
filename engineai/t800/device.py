@@ -644,6 +644,10 @@ class StatePlugin:
         with self._lock:
             return self._current_motion, list(self._available_motions)
 
+    def motion_state_snapshot(self) -> dict:
+        """Read the cached motion task with the state stream's freshness checks."""
+        return self._snapshot("motion_state")
+
     def motion_snapshot(self) -> tuple[str, list[str], int]:
         with self._lock:
             return (
@@ -1697,20 +1701,7 @@ class OdometerPlugin:
                 "data_state": self._snapshot().get("state"),
             }
         if action in ("odometer", "status"):
-            # Expose just the read-only comparison metadata, including before
-            # the first measurement. Never return the mutable driver config.
-            control = self._config.get("control", {})
-            limits = {}
-            for axis, key in (("x", "max_vx"), ("y", "max_vy"), ("yaw", "max_vyaw")):
-                limit = control.get(key)
-                if type(limit) in (int, float) and math.isfinite(limit) and limit > 0:
-                    limits[axis] = limit
-            return {
-                **self._snapshot(),
-                "source_topic": str(self._config.get("topics", {}).get("odometry", "")),
-                "timeout_sec": self._timeout,
-                "control_limits": limits,
-            }
+            return self.status_snapshot()
         if action == "reset_trip":
             with self._lock:
                 self._trip_distance_m = 0.0
@@ -1726,6 +1717,21 @@ class OdometerPlugin:
         if action == "stop":
             return {"state": "idle"}
         return {"error": f"unknown odometer action: {action}"}
+
+    def status_snapshot(self) -> dict:
+        """Read one cached Odin2 sample and its comparison metadata, even before first data."""
+        control = self._config.get("control", {})
+        limits = {}
+        for axis, key in (("x", "max_vx"), ("y", "max_vy"), ("yaw", "max_vyaw")):
+            limit = control.get(key)
+            if type(limit) in (int, float) and math.isfinite(limit) and limit > 0:
+                limits[axis] = limit
+        return {
+            **self._snapshot(),
+            "source_topic": str(self._config.get("topics", {}).get("odometry", "")),
+            "timeout_sec": self._timeout,
+            "control_limits": limits,
+        }
 
     def _record_invalid(self, reason: str) -> None:
         with self._lock:
@@ -2065,7 +2071,7 @@ class OdometerPlugin:
 
 def navi_feedback(odometer: OdometerPlugin | None, state: StatePlugin | None) -> dict:
     """Compare Navi with cached Odin2 twist only, never with commands or joystick estimates."""
-    mode = state.dispatch("motion_state", {}) if state is not None else {}
+    mode = state.motion_state_snapshot() if state is not None else {}
     result = {
         "available": False,
         "velocity": {"x": None, "y": None, "yaw": None},
@@ -2077,7 +2083,7 @@ def navi_feedback(odometer: OdometerPlugin | None, state: StatePlugin | None) ->
     }
     if odometer is None:
         return {**result, "reason": "odometer_unavailable"}
-    sample = odometer.dispatch("status", {})
+    sample = odometer.status_snapshot()
     result["source_topic"] = sample["source_topic"]
     result["timeout_sec"] = sample["timeout_sec"]
     # The dashboard retains the previous valid pose when it rejects an input.

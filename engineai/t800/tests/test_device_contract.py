@@ -456,10 +456,53 @@ class DevicePluginContractTests(unittest.TestCase):
         self.assertGreaterEqual(measured["source_age_ms"], 99)
         self.assertFalse(any(n.publishers for n in ros.executor_robot.nodes))
 
+    def _preview_with_cached_feedback(self):
+        bundle, _ = self._preview_bundle({"odometer": {"enabled": True}})
+        state, = (p for p in bundle._active_plugins if isinstance(p, self.device.StatePlugin))
+        odom, = (p for p in bundle._active_plugins if isinstance(p, self.device.OdometerPlugin))
+        state._on_motion(types.SimpleNamespace(current_motion_task="passive",
+                                              available_transition_motions=[]))
+        odom._on_odometry(odometry_message(stamp=time.time() - 0.1, linear=(0.1, 0, 0)))
+        return bundle, state, odom
+
+    def test_navi_preview_reads_each_cache_once_without_sibling_dispatch(self):
+        bundle, state, odom = self._preview_with_cached_feedback()
+        with (
+            mock.patch.object(state, "dispatch", wraps=state.dispatch) as state_dispatch,
+            mock.patch.object(odom, "dispatch", wraps=odom.dispatch) as odom_dispatch,
+            mock.patch.object(state, "_snapshot", wraps=state._snapshot) as motion_read,
+            mock.patch.object(odom, "_snapshot", wraps=odom._snapshot) as odom_read,
+        ):
+            feedback = bundle.dispatch("loco_servo", {"action": "info"})["feedback"]
+            self.assertEqual("passive", feedback["motion_task"])
+            self.assertEqual(0.1, feedback["velocity"]["x"])
+            motion_read.assert_called_once_with("motion_state")
+            odom_read.assert_called_once_with()
+            self.assertEqual([], state_dispatch.call_args_list + odom_dispatch.call_args_list)
+
+        state._updated["motion_state"] = time.monotonic() - 60.0
+        feedback = bundle.dispatch("loco_servo", {"action": "info"})["feedback"]
+        self.assertIsNone(feedback["motion_task"])
+        self.assertEqual(0.1, feedback["velocity"]["x"])
+
+    def test_navi_preview_excludes_failed_providers_with_cached_data(self):
+        bundle, state, odom = self._preview_with_cached_feedback()
+        bundle.stop_all()
+        with (
+            mock.patch.object(state, "start", side_effect=RuntimeError("no motion state")),
+            mock.patch.object(odom, "start", side_effect=RuntimeError("no odometry")),
+        ):
+            bundle.start_all()
+        self.assertEqual({"StatePlugin", "OdometerPlugin"}, set(bundle._startup_errors))
+        feedback = bundle.dispatch("loco_servo", {"action": "info"})["feedback"]
+        self.assertEqual("odometer_unavailable", feedback["reason"])
+        self.assertIsNone(feedback["motion_task"])
+        self.assertEqual({"x": None, "y": None, "yaw": None}, feedback["velocity"])
+
     def test_navi_preview_needs_only_public_odometer_status(self):
         config = dict(CONFIG, plugins={"odometer": {"source_timeout_sec": 0.25}})
         odom = self.device.OdometerPlugin(config, "robot", self.ros)
-        public = types.SimpleNamespace(dispatch=odom.dispatch)
+        public = types.SimpleNamespace(status_snapshot=odom.status_snapshot)
         empty = self.device.navi_feedback(public, None)
         self.assertEqual("no_data", empty["reason"])
         self.assertEqual(CONFIG["topics"]["odometry"], empty["source_topic"])

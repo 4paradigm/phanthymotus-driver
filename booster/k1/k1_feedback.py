@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from numbers import Real
+from numbers import Integral, Real
 
 from common.odom import build_sample
 
@@ -22,6 +22,24 @@ def _number(value):
     except (TypeError, ValueError, OverflowError):
         return None
     return value if math.isfinite(value) else None
+
+
+def _legacy_number(value):
+    # JSON integers (including numpy integer scalars) need not round-trip
+    # through float. Booleans are not odometry measurements.
+    if isinstance(value, Integral) and not isinstance(value, bool):
+        return int(value)
+    return _number(value)
+
+
+def _legacy_vector(raw):
+    """Keep the SDK array's length and order even if Navi rejects its shape."""
+    if raw is None or isinstance(raw, (str, bytes, dict)):
+        return []
+    try:
+        return [_legacy_number(value) for value in raw]
+    except (TypeError, ValueError, OverflowError):
+        return []
 
 
 def _vector(raw, size=3):
@@ -56,17 +74,22 @@ class K1Feedback:
     def odom(self, msg):
         # The twist in ROS Odometry is expressed in child_frame_id. The parent
         # (usually "odom") is the pose reference, not the velocity frame.
-        linear, lin_status = _vector(getattr(msg, "linear_velocity", None))
-        angular, ang_status = _vector(getattr(msg, "angular_velocity", None))
+        raw_linear = getattr(msg, "linear_velocity", None)
+        raw_angular = getattr(msg, "angular_velocity", None)
+        raw_stamp = getattr(msg, "timestamp", None)
         parent = _frame(getattr(msg, "frame_id", None))
         child = _frame(getattr(msg, "child_frame_id", None))
-        stamp = _number(getattr(msg, "timestamp", None))
         legacy = {
-            "position": _vector(getattr(msg, "position", None))[0],
-            "orientation": _vector(getattr(msg, "orientation", None), 4)[0],
-            "linear_velocity": linear, "angular_velocity": angular,
-            "timestamp": stamp, "frame_id": parent, "child_frame_id": child,
+            "position": _legacy_vector(getattr(msg, "position", None)),
+            "orientation": _legacy_vector(getattr(msg, "orientation", None)),
+            "linear_velocity": _legacy_vector(raw_linear),
+            "angular_velocity": _legacy_vector(raw_angular),
+            "timestamp": _legacy_number(raw_stamp), "frame_id": parent, "child_frame_id": child,
         }
+        # Only the Navi port requires three components per velocity vector.
+        linear, lin_status = _vector(raw_linear)
+        angular, ang_status = _vector(raw_angular)
+        stamp = _number(raw_stamp)
         values = (linear or [None] * 3)[:2] + [(angular or [None] * 3)[2]]
         statuses = lin_status[:2] + [ang_status[2]]
         with self._lock:
