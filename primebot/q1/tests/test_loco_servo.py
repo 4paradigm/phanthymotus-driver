@@ -20,7 +20,9 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1]))
 from common.vendor_runtime import DriverBundle
 import loco
+import servo_limits
 from loco_servo import INTERFACE, LocoServoCard, TwistGate, ZERO
+from preset_robot import RobotTransport
 from servo_motion import NativeIO, PRIORITY, SOURCE, ServoMotion
 from vendor_link import LinkSession, VendorLink
 
@@ -72,8 +74,15 @@ def test_manifest():
     assert {"name": "loco_servo", "type": "actuator"} in yaml.safe_load(
         (HERE / "driver.yaml").read_text(encoding="utf-8"))["cards"]
     docker = (HERE / "Dockerfile").read_text(encoding="utf-8")
-    for expected in ("loco_servo.py", "servo_motion.py", "GetCurrentInputSource", "McLocomotionVelocity"):
+    for expected in ("loco_servo.py", "servo_limits.py", "servo_motion.py", "GetCurrentInputSource", "McLocomotionVelocity"):
         assert expected in docker
+
+
+def test_vendor_servo_does_not_import_the_canvas_or_control_sink():
+    with patch.dict(sys.modules, dict.fromkeys(("loco_servo", "loco", "acp", "waist", "common.control"))):
+        sys.modules.pop("servo_limits", None)
+        module = runpy.run_path(str(HERE / "servo_motion.py"))
+        assert module["check_deadband"].__module__ == "servo_limits"
 
 
 @pytest.mark.parametrize("args", [
@@ -828,6 +837,7 @@ def test_parent_releases_only_after_positive_confirmation(clock):
         owner.name = ""
         assert call("open")["ok"]
         assert call("close")["ok"] and link.reserve_teaching("unused")
+        assert not link._cancel.is_set()
         link.release_teaching("unused")
         assert call("open")["ok"]
         payload = dict(values=(.2, 0., 0., 0., 0., 0.), expires=100.2, source="navi")
@@ -845,6 +855,72 @@ def test_parent_releases_only_after_positive_confirmation(clock):
             result = call("info")
         assert result["standstill_confirmed"] is True
         assert link.reserve_teaching("after")
+        assert not link._cancel.is_set()
+
+
+@pytest.mark.parametrize("moved,interrupt", [
+    (False, None), (True, None), (False, "before"), (True, "before"),
+    (False, "during"), (True, "during"), (True, "stopping"),
+])
+def test_servo_release_preserves_only_unrelated_cancellation(clock, moved, interrupt):
+    link = VendorLink(93)
+    engine, state, owner = sample()
+    engine.cancelled = link._cancel
+    # The recording worker is separate. Verify its idle probe and, separately,
+    # the cancellation check on the shared vendor transport without creating ROS.
+    transport = RobotTransport.__new__(RobotTransport)
+    transport.cancelled, transport.deadline = link._cancel, 101.
+    session = LinkSession(transport, link._route, engine.motion, servo=engine)
+    card = LocoServoCard(Mock(), link, True)
+    card._subscribe = Mock()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        def deliver(packet):
+            if packet[0] == "servo" and packet[2][1] == "close":
+                assert link._cancel.is_set()
+                if interrupt == "during":
+                    # Cancel from another thread while send holds the pipe lock.
+                    worker.submit(link.cancel).result(timeout=.5)
+            worker.submit(session.handle, *packet)
+        link._conn, link._ready = Mock(send=deliver), True
+        assert start_live(card)["state"] == "ready"
+        if moved:
+            payload = dict(values=(.2, 0., 0., 0., 0., 0.), expires=100.2, source="navi")
+            def frame(seq):
+                return link.request("servo", (card.token, "frame", dict(payload, seq=seq)), .3)
+            assert frame(1)["state"] == "priming"
+            owner.name, owner.priority, owner.timeout = SOURCE, PRIORITY, 300
+            assert frame(2)["ok"]
+            engine.io.publish.assert_called_with((.2, 0., 0.))
+        if interrupt == "before":
+            link.cancel()
+        result = card.dispatch("stop", {})
+        if moved:
+            assert result["state"] == "stopping" and link._cancel.is_set()
+            engine.io.publish.assert_called_with((0., 0., 0.))
+            assert not link.reserve_teaching("early")
+            if interrupt == "stopping":
+                link.cancel()
+            owner.name = ""
+            for dt in (.1, .3, .5, .72):
+                clock[0] = 100. + dt
+                state.header.stamp.nanosec = int(dt * 1e9) - 10
+                engine.motion.sample = clock[0], state
+                engine.observe_odom(engine.odom[1])
+                result = card.dispatch("info", {})
+                if dt < .72:
+                    assert link._cancel.is_set() and not link.reserve_teaching("early")
+            assert result["vendor"]["standstill_confirmed"] is True
+        else:
+            engine.io.publish.assert_not_called()
+        assert result["state"] == "idle" and not result["live_session_reserved"]
+        assert link.reserve_teaching("after")
+        if interrupt is None:
+            transport.check()
+            link.cancel(servo_token="former-session")
+            transport.check()
+        else:
+            with pytest.raises(RuntimeError, match="请求已取消"):
+                transport.check()
 
 
 @pytest.mark.parametrize("source_at_third", [.12, .7, 0.])
@@ -1200,8 +1276,13 @@ def test_axis_software_limits_and_reversal(clock, idx, axis, key, unit, maximum)
 
 
 def test_axis_software_limits_are_independent(clock, monkeypatch):
-    # Perturb just the degree-valued input in a private copy of this module.
-    monkeypatch.setattr(loco, "MIN_YAW_DEG_S", math.degrees(.3))
+    # Perturb only the native yaw floor and verify both unit conventions.
+    monkeypatch.setattr(servo_limits, "MIN_YAW_RAD_S", .3)
+    timed = runpy.run_path(str(HERE / "loco.py"))
+    assert timed["MIN_YAW_DEG_S"] == math.degrees(.3)
+    assert timed["move_parameters"]({"vx": .2, "vy": .2, "vyaw": math.degrees(.3)})["vx"] == .2
+    with pytest.raises(ValueError):
+        timed["move_parameters"]({"vyaw": math.degrees(.2)})
     variant = runpy.run_path(str(HERE / "loco_servo.py"))
     limits = variant["INTERFACE"]["limits"]
     assert limits["min_magnitude"] == [.2, .2, 0, 0, 0, .3]
@@ -1370,6 +1451,7 @@ def test_explicit_close_recovers_timeout_only_after_proven_stop(clock, moved):
             assert result["standstill_confirmed"] is True
         assert result["ok"] and result["state"] == "idle"
         assert link._servo_fault is None and link.reserve_teaching("after")
+        assert not link._cancel.is_set()
 
 
 def test_restarted_child_cannot_prove_old_close_even_with_positive_reply(clock):

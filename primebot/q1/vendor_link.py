@@ -293,6 +293,7 @@ class VendorLink:
         # Never wait for the pipe lock to interrupt a body request.
         self._cancel_lock = threading.Lock()
         self._cancel_epoch = 0
+        self._servo_cancel_owner = None
         self._lock = threading.Lock()
         self._call = threading.Lock()
         self._closing = threading.Event()
@@ -327,7 +328,7 @@ class VendorLink:
             if self._closing.is_set():
                 return
             self._closing.set()
-            self._cancel.set()
+            self.cancel()
             conn, process, thread = self._conn, self._process, self._thread
             if conn is not None:
                 try:
@@ -353,9 +354,17 @@ class VendorLink:
     def battery(self):
         return self._battery
 
-    def cancel(self):
+    def cancel(self, *, servo_token=None):
         """Stop a request in progress from sending any further SDK command."""
         with self._cancel_lock:
+            if servo_token is None:
+                # A body interrupt takes precedence over the servo stop and
+                # must survive its eventual close/standstill reply.
+                self._servo_cancel_owner = None
+            elif servo_token != self._servo_session:
+                return
+            elif not self._cancel.is_set():
+                self._servo_cancel_owner = (servo_token, self._servo_open_id)
             self._cancel_epoch += 1
             self._cancel.set()
 
@@ -466,7 +475,7 @@ class VendorLink:
                     elif action == "open" or not token or token != self._servo_session:
                         return {"ok": False, "state": "error", "message": "伺服会话不匹配或尚未释放"}
                     if action == "close":
-                        self._cancel.set()
+                        self.cancel(servo_token=token)
                         self._servo_closing = True
                     elif self._servo_closing and action != "info":
                         return {"ok": False, "state": "error", "message": "伺服正在停车"}
@@ -491,7 +500,7 @@ class VendorLink:
                     conn.send((kind, rid, payload, deadline - 0.1 * timeout))
                 except (BrokenPipeError, OSError) as exc:
                     if kind == "servo":
-                        self._cancel.set()
+                        self.cancel(servo_token=token)
                         self._servo_output_possible |= action == "frame"
                         self._servo_fault = "厂家通信中断，未确认停车"
                     return {"state": "unknown" if kind != "status" else "unavailable", **slot["progress"],
@@ -523,7 +532,7 @@ class VendorLink:
                         return slot["result"]
                     self._pending.pop(rid, None)
                     if self._servo_session == token:
-                        self._cancel.set()
+                        self.cancel(servo_token=token)
                         self._servo_output_possible |= action == "frame"
                         self._servo_fault = "厂家伺服请求超时，未确认停车"
             return {"state": "unknown", **slot["progress"], "execution_confirmed": False,
@@ -599,9 +608,13 @@ class VendorLink:
                                       and "standstill_confirmed" in result and result["standstill_confirmed"] is None)
                             if (closing and result.get("state") == "idle"
                                     and (result.get("standstill_confirmed") is True or unused)):
-                                self._servo_session = self._servo_fault = self._servo_conn = None
-                                self._servo_open_id = None
-                                self._servo_closing = False
+                                with self._cancel_lock:
+                                    if self._servo_cancel_owner == (token, self._servo_open_id):
+                                        self._cancel.clear()
+                                        self._servo_cancel_owner = None
+                                    self._servo_session = self._servo_fault = self._servo_conn = None
+                                    self._servo_open_id = None
+                                    self._servo_closing = False
                             elif closing and result.get("state") == "stopping":
                                 pass  # Waiting for evidence. Do not unlock or obscure the in-progress reply.
                             elif self._servo_fault or closing:

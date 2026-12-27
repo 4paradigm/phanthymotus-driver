@@ -9,18 +9,11 @@ from uuid import uuid4
 
 from common.control import ControlSink, parse_descriptor
 from common.vendor_runtime import action_schema, tool
-from loco import FIELDS, MAX_YAW_DEG_S, MIN_LINEAR_M_S, MIN_YAW_DEG_S
+from servo_limits import (JOINT_NAMES, LOWER, MIN_LINEAR_M_S, MIN_YAW_RAD_S, UPPER,
+                          WATCHDOG_MS, check_deadband, minimum_magnitudes)
 
-# Q1 Explorer manual §2.3, standing dimensions 88 × 39 × 18 cm.
-# The static rectangle does not account for sway, swing or accessories.
-X, Y, W = FIELDS["vx"][2], FIELDS["vy"][2], math.radians(MAX_YAW_DEG_S)
-# loco.move_parameters uses m/s and degrees/s. Only yaw needs converting.
-# MIN_YAW_DEG_S is degrees(0.2), so the native yaw floor is 0.2 rad/s.
-MIN_YAW_RAD_S = round(math.radians(MIN_YAW_DEG_S), 12)
-MIN_BY_AXIS = (MIN_LINEAR_M_S, MIN_LINEAR_M_S, 0, 0, 0, MIN_YAW_RAD_S)
-AXIS_UNITS = ("m/s",) * 3 + ("rad/s",) * 3
+MIN_BY_AXIS = minimum_magnitudes()
 ZERO = (0.,) * 6
-WATCHDOG_MS = 300
 # Read-only preflight. No source is claimed until the first eligible frame.
 OPEN_TIMEOUT = 1.9  # Leave scheduling margin within the 2 s synchronous budget.
 # Allow a frame that triggers a stop to return the result of DELETE as well.
@@ -29,9 +22,9 @@ IPC_TIMEOUT = 4.
 CONFIRM_TTL = 120
 INTERFACE = {
     "control_interface": "motus.control/1", "mode": "twist", "dof": 6,
-    "frame": "base_link", "joint_names": ["vx", "vy", "vz", "wx", "wy", "wz"],
+    "frame": "base_link", "joint_names": list(JOINT_NAMES),
     "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
-    "limits": {"lower": [-X, -Y, 0, 0, 0, -W], "upper": [X, Y, 0, 0, 0, W],
+    "limits": {"lower": list(LOWER), "upper": list(UPPER),
                # Driver rejection floors for Navi, not measured gait thresholds.
                "min_magnitude": list(MIN_BY_AXIS),
                # One minimum per step in the axis unit. The parser requires
@@ -40,7 +33,8 @@ INTERFACE = {
                "zero_immediate": True},
     "rate": {"max_hz": 20, "expected_hz": 10, "watchdog_ms": WATCHDOG_MS,
              "max_command_ttl_ms": WATCHDOG_MS, "max_obs_age_ms": 500},
-    # Standing envelope only. Approximate the pivot by the box midpoint.
+    # Q1 Explorer manual §2.3, standing dimensions 88 × 39 × 18 cm.
+    # No sway, swing or accessories. Approximate the pivot by the box midpoint.
     # NaviPlugin._start uses 2 * half_length for its rear clearance check.
     "footprint": {"shape": "box", "half_width": .195, "height": .88, "front": .09,
                   "rear": .09, "half_length": .09, "source": "estimate"},
@@ -60,12 +54,6 @@ def input_topic(args):
                              for x in topics) or len(set(topics)) != 1:
         raise ValueError("请连接唯一的绝对 control/velocity 话题")
     return topics[0]
-
-
-def check_deadband(values):
-    for axis, value, minimum, unit in zip(CONTRACT.joint_names, values, MIN_BY_AXIS, AXIS_UNITS):
-        if 0 < abs(value) < minimum:
-            raise ValueError(f"{axis} 非零幅度不得小于驱动下限 {minimum:g} {unit}")
 
 
 class TwistGate:
@@ -447,9 +435,10 @@ class LocoServoCard:
             gate = self.gate
             if gate:
                 gate.cancelled.set()
-                if self.token:
+                token = self.token
+                if token:
                     # The child may be publishing while its IPC call is pending.
-                    self.link.cancel()
+                    self.link.cancel(servo_token=token)
 
     def _close(self, state):
         with self.quick:

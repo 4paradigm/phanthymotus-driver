@@ -3,7 +3,8 @@ import math
 import time
 
 from led import BATTERY_MAX_AGE_S, warnings_for
-from loco_servo import CONTRACT, WATCHDOG_MS, W, X, Y, check_deadband
+from servo_limits import (LOWER, MAX_VX_M_S, MAX_VY_M_S, MAX_YAW_RAD_S, UPPER,
+                          WATCHDOG_MS, check_deadband)
 
 SOURCE = "phanthymotus_q1_navi"
 PRIORITY = 20  # SDK secondary development range 20–39, below rc/vr/app_proxy.
@@ -198,7 +199,7 @@ class ServoMotion:
         self.battery = time.monotonic(), msg
 
     def check(self, stationary, owner, rpc_deadline=None):
-        limits = STILL if stationary else (X, Y, W)
+        limits = STILL if stationary else (MAX_VX_M_S, MAX_VY_M_S, MAX_YAW_RAD_S)
         self.feedback = {"axes": {axis: {"value": None, "limit": limit, "unit": unit}
                                   for axis, limit, unit in zip(("vx", "vy", "wz"), limits, ("m/s", "m/s", "rad/s"))},
                          "age_ms": None}
@@ -353,9 +354,9 @@ class ServoMotion:
         values = payload["values"]
         # This process receives only the clamped vector, not the control frame.
         # Independently reject corrupt IPC before indexing or publishing.
-        require(isinstance(values, (list, tuple)) and len(values) == CONTRACT.dof
+        require(isinstance(values, (list, tuple)) and len(values) == len(UPPER)
                 and all(type(v) in (int, float) and lo <= v <= hi
-                        for v, lo, hi in zip(values, CONTRACT.lower, CONTRACT.upper)), "厂家进程收到错误速度向量")
+                        for v, lo, hi in zip(values, LOWER, UPPER)), "厂家进程收到错误速度向量")
         check_deadband(values)
         velocity = values[0], values[1], values[5]
         expires = payload["expires"]
