@@ -998,16 +998,21 @@ def build_plugins(config: dict, namespace: str, ros2):
                           float(worker_cfg.get('timeout_s', 10)))
     gate, model = MotionGate(), ModelPlugin(plugins.get('model', {}))
     cards = []
+    drive = None
     if enabled('base_drive'):
-        cards.append(BaseDrivePlugin(plugins.get('base_drive', {}), worker, gate))
+        drive = BaseDrivePlugin(plugins.get('base_drive', {}), worker, gate)
+        cards.append(drive)
     servo = plugins.get('base_servo', {})
     if isinstance(servo, dict) and servo.get('enabled', True) is True:
         # A legacy mount with no servo section should discover the card, but
         # cannot inherit an opt-in to physical control from a missing switch.
         if 'enabled' not in servo:
             servo = dict(servo, dry_run=True)
-        cards.append(BaseServoPlugin(servo,plugins.get('base_drive',{}),namespace,ros2,worker,gate,
-                                     live_enabled='enabled' in servo))
+        stream = BaseServoPlugin(servo,plugins.get('base_drive',{}),namespace,ros2,worker,gate,
+                                 live_enabled='enabled' in servo)
+        cards.append(stream)
+        if drive is not None:
+            drive.servo = stream
     elif not isinstance(servo,dict) or servo.get('enabled') is not False:
         logging.getLogger(__name__).warning('plugins.base_servo.enabled must be a boolean; card disabled')
     if enabled('arm_gesture'):

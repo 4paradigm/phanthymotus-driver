@@ -75,6 +75,8 @@ class BaseServoPlugin:
         self.io_lock = threading.Lock()
         self.hold_pending = False
         self.brake_error = None
+        self.transferring = False
+        self.stop_receipt = None
         self.raw=descriptor(config,drive_config)
         watchdog = drive_config.get('watchdog_ms', 100)
         if type(watchdog) is not int or not 20 <= watchdog <= 1000:
@@ -166,7 +168,8 @@ class BaseServoPlugin:
 
     def _flush_hold(self):
         # One I/O lane prevents a late host drive call overtaking our brake.
-        # A stalled in-flight call never holds the lifecycle/control lock.
+        # Bound lifecycle contention as in base_drive: one 100 ms software
+        # budget plus one 20 Hz period, not a measured physical stop time.
         if not self.io_lock.acquire(timeout=.15):
             raise RuntimeError('base_servo_io_busy; stop_outcome_unconfirmed')
         try:
@@ -184,12 +187,15 @@ class BaseServoPlugin:
             self.stop_confirmed = False
         try:
             result=self._write('chassis.stop',if_driver_owned=True)
+            if self.transferring and not self._matching_stop(result):
+                raise RuntimeError('base_servo_stop_receipt_mismatch')
             confirmed=(result.get('accepted') is True and
                        self.worker.call('chassis.status').get('moving') is False)
             with self.lock:
                 self.stop_confirmed=confirmed
                 if confirmed:
                     self.measured=result.get('measured')
+                    self.stop_receipt = result
                     self.hardware_active=False
                     self.hold_pending=False
             if not confirmed:
@@ -209,6 +215,7 @@ class BaseServoPlugin:
         if result.get('admitted') is not True or result.get('servo_id') != ident:
             raise RuntimeError('base_servo_vendor_admission_denied')
         self.servo_id, self.write_seq = ident, 0
+        self.stop_receipt = None
         self.measured = result.get('measured')
 
     def _reject(self, reason):
@@ -225,9 +232,6 @@ class BaseServoPlugin:
         if type(raw.get('seq')) is not int or raw['seq'] < 0:
             raise ValueError('invalid_navi_seq')
         if self.last_seq is not None and raw['seq'] <= self.last_seq:
-            self.rejected += 1
-            self.last = {'verdict':'dropped','reason':'non_increasing_seq','seq':raw['seq'],
-                         'hint':'若 Navi 已重启，请先 stop 再 start 重新建立序号。'}
             return None
         _finite_number(raw.get('priority',0),'priority')
         echo = raw.get('control_interface', {})
@@ -253,7 +257,7 @@ class BaseServoPlugin:
             raise ValueError('six_twist_axes_required')
         # Screen pending candidates without advancing sequence, slew or lease.
         # submit() rechecks the command at consumption time.
-        rejected = self.sink.validate(raw, record_rejection=True)
+        rejected = self.sink.validate(raw)
         if rejected is not None:
             raise ValueError(rejected.reason)
         # Y1 also constrains the norm, not only the per-axis bounds.
@@ -261,12 +265,26 @@ class BaseServoPlugin:
             raise ValueError('linear_speed_outside_limits')
         return values
 
+    def _screen(self, raw):
+        # Each caller returns immediately on rejection. A pure preview never
+        # increments counters or overwrites the latest command outcome.
+        try:
+            values = self._check_input(raw)
+        except (ValueError, OverflowError, TypeError) as exc:
+            self._reject(str(exc))
+            return None
+        if values is None:
+            self.rejected += 1
+            self.last = {'verdict':'dropped','reason':'non_increasing_seq','seq':raw['seq'],
+                         'hint':'若 Navi 已重启，请先 stop 再 start 重新建立序号。'}
+        return values
+
     def _due(self):
         return time.monotonic()*1000 - self.last_submit >= 1000/self.raw['rate']['expected_hz']
 
     def _submit(self, raw, receipt, receipt_wall=None, early_cancel=False):
         try:
-            if self._check_input(raw) is None:
+            if self._screen(raw) is None:
                 return
             out = self.sink.submit(raw)
         except (ValueError, OverflowError, TypeError) as exc:
@@ -313,12 +331,8 @@ class BaseServoPlugin:
             if sink is not self.sink or not self.running or self.paused:
                 return
             self.received += 1
-            try:
-                values = self._check_input(raw)
-                if values is None:
-                    return
-            except (ValueError, OverflowError) as exc:
-                self._reject(str(exc))
+            values = self._screen(raw)
+            if values is None:
                 return
             with self.inbox_lock:
                 cancel = not any(values) or any(old and not new for old,new in zip(self.output, values))
@@ -384,6 +398,7 @@ class BaseServoPlugin:
                         return
                     self.hardware_active = True
                     self.stop_confirmed = False
+                    self.stop_receipt = None
                     self.drive_deadline = now + min(self.watchdog_ms, expiry-wall)
                     # The configured hardware watchdog starts on delivery.
                     # Reserving just 20 ms for all checks and transport would
@@ -440,7 +455,7 @@ class BaseServoPlugin:
                 with self.lock:
                     self.error+='; '+str(stop_error)
 
-    def _halt(self, stop):
+    def _halt(self, stop, *, retain_owner=False):
         with self.lock:
             self.paused = True
             if stop:
@@ -459,11 +474,98 @@ class BaseServoPlugin:
             self.node.destroy_subscription(self.subscription)
             self.subscription = None
         with self.lock:
-            if self.owner:
+            if self.owner and not retain_owner:
                 self.gate.release(self.owner)
                 self.owner = self.servo_id = None
             self.error = None
         return {'state':'idle' if stop else 'paused','terminal_confirmed':self.stop_confirmed}
+
+    def _matching_stop(self, result):
+        measured = result.get('measured')
+        return (result.get('accepted') is True and result.get('not_driver_owned',False) is False
+                and result.get('servo_id') == self.servo_id and result.get('write_seq') == self.write_seq
+                and isinstance(measured,dict) and measured.get('source') == '/odom'
+                and all(type(measured.get(k)) in (int,float) and measured[k] == 0 for k in ('vx','vy','wz')))
+
+    def _handoff_session(self, args):
+        if not self.stop_confirmed or self.hardware_active or self.brake_error is not None:
+            raise RuntimeError('base_servo_stop_not_confirmed')
+        previous, last = self.servo_id, self.write_seq
+        if last and not self._matching_stop(self.stop_receipt or {}):
+            with self.lock:
+                self.stop_confirmed = False
+                self.hardware_active = self.hold_pending = True
+                self.brake_error = 'base_servo_stop_receipt_mismatch'
+            raise _BrakeFailed(self.brake_error)
+        ident = time.monotonic_ns()
+        upper = self.raw['limits']['upper']
+        beginning = time.time_ns()
+        reply = self.worker.call('chassis.servo_admit',confirm_motion=args['confirm_motion'],
+                                 takeover_servo=args['takeover_servo'],handoff_from=previous,handoff_seq=last,
+                                 servo_id=ident,linear_limit=upper[0],angular_limit=upper[5])
+        measured = reply.get('measured')
+        if (reply.get('admitted') is not True or reply.get('servo_id') != ident
+                or reply.get('handoff_from') != previous or reply.get('handoff_seq') != last
+                or reply.get('stop_basis') != ('confirmed_stop' if last else 'no_write')
+                or not isinstance(measured,dict) or measured.get('source') != '/odom'
+                or measured.get('frame') not in ('base_link','base_footprint')
+                or any(type(measured.get(k)) not in (int,float) or measured[k] != 0 for k in ('vx','vy','wz'))):
+            raise RuntimeError('base_servo_handoff_unverified')
+        stamp, bound = measured.get('stamp_ns'), measured.get('clock_error_bound_ms')
+        limit = measured.get('max_age_ms')
+        if (type(limit) not in (int,float) or not 0 < limit <= 500 or type(stamp) is not int
+                or type(bound) not in (int,float) or not 0 <= bound < limit
+                or stamp-beginning <= bound*1e6 or not bound <= (time.time_ns()-stamp)/1e6 < limit-bound):
+            raise RuntimeError('base_servo_handoff_odometry_not_fresh')
+        self.measured = measured
+        return ident
+
+    def claim_for_move(self, ident, cancelled, args):
+        """Keep the old gate occupied throughout pause, brake and readmission."""
+        if not self.lifecycle.acquire(blocking=False):
+            raise RuntimeError('base_servo_lifecycle_busy')
+        try:
+            with self.lock:
+                if self.stopping or cancelled.is_set():
+                    raise RuntimeError('base_move_cancelled')
+                if not self.running or self.paused:
+                    if args.get('takeover_servo') is True:
+                        raise RuntimeError('no_active_servo_to_take_over')
+                    self.gate.claim(ident)
+                    return None
+                live = not self.dry_run
+                if live and (args.get('confirm_motion') is not True or args.get('takeover_servo') is not True):
+                    raise ValueError('base_busy:cruzr_servo; takeover_servo=true required')
+                if live and (not self.owner or self.gate.owner != self.owner or not self.servo_id):
+                    raise RuntimeError('base_servo_ownership_lost')
+                self.transferring = True
+                self.paused = True
+                self.event.set()
+                self.generation += 1
+                generation, pending = self.generation, self.inflight
+            try:
+                self._cancel_pending(pending)
+                self._halt(False,retain_owner=True)
+                if cancelled.is_set() or self.generation != generation:
+                    raise RuntimeError('base_move_cancelled')
+                session = self._handoff_session(args) if live else None
+                with self.lock:
+                    if cancelled.is_set() or self.generation != generation:
+                        raise RuntimeError('base_move_cancelled')
+                    if live:
+                        self.gate.transfer(self.owner,ident)
+                        self.owner = self.servo_id = None
+                    else:
+                        self.gate.claim(ident)
+                return session
+            except Exception as exc:
+                with self.lock:
+                    self.error = str(exc)
+                raise
+        finally:
+            with self.lock:
+                self.transferring = False
+            self.lifecycle.release()
 
     def _dry_setting(self, dry):
         if type(dry) is not bool:
@@ -553,6 +655,13 @@ class BaseServoPlugin:
             return self._info()
         halt = action in ('stop','pause')
         with self.lock:
+            if self.transferring:
+                if halt:
+                    # The transfer is already braking. Invalidate its pending
+                    # grant immediately without waiting on the lifecycle lock.
+                    self.generation += 1
+                return {'state':'error','error':'base_servo_handoff_pending',
+                        'terminal_confirmed':False}
             if halt:
                 if action == 'stop':
                     # Only an explicit stop after a failed attempt permits retry.
