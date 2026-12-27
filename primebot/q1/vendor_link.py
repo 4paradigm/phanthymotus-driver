@@ -390,7 +390,8 @@ class VendorLink:
 
     def request(self, kind, payload, timeout, cancelled=None):
         deadline = time.monotonic() + timeout
-        if kind == "servo" and payload[1] == "open":
+        opening = kind == "servo" and payload[1] == "open"
+        if opening:
             with self._cancel_lock:
                 open_epoch = self._cancel_epoch
         light = kind == "light"
@@ -407,17 +408,19 @@ class VendorLink:
                 teaching_busy = {"state": "busy", "accepted": False, **none_sent,
                                  "message": "Recording or playback is using body control. "
                                             "No motion command was sent."}
-                with self._lock:
-                    if self._teaching_id is not None:
-                        return teaching_busy
-            if not self._call.acquire(timeout=0 if reserving else timeout):
+                if not opening:
+                    with self._lock:
+                        if self._teaching_id is not None:
+                            return teaching_busy
+            # An open never queues behind another body request or link startup.
+            # Teaching is checked below under both locks before reserving.
+            if not self._call.acquire(timeout=0 if reserving or opening else timeout):
                 return {"state": "busy", **none_sent, "message": "另一个请求仍在处理，本次未发送"}
         else:
             none_sent = {"accepted": False, "command_sent": False, "execution_confirmed": False}
         rid = None
         try:
-            # Light changes and new teaching sessions never wait for startup.
-            if not self._lock.acquire(blocking=not (light or reserving)):
+            if not self._lock.acquire(blocking=not (light or reserving or opening)):
                 return {"state": "busy", **none_sent, "message": "厂家连接正忙，本次未发送"}
             try:
                 # A reservation may have started while we waited for _call.

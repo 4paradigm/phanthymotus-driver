@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace as N
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from contextlib import suppress
 
 import pytest
@@ -806,6 +806,77 @@ def test_timeout_and_late_reply_preserve_interlock():
     assert not link.request("servo", ("two", "open", {}), .2)["ok"]
     assert not link.request("locomotion", ("move", {}), .2)["accepted"]
     link._conn.send.assert_called_once()
+
+
+def test_open_budget_separate_from_close_and_info(clock):
+    link = VendorLink(93)
+    engine, _, _ = sample()
+    session = LinkSession(Mock(), link._route, engine.motion, servo=engine)
+    card = LocoServoCard(Mock(), link, True)
+    card._subscribe = Mock()
+    budgets = {}
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        def transmit(packet):
+            budgets[packet[2][1]] = packet[3] - clock[0]
+            worker.submit(session.handle, *packet)
+        link._conn, link._ready = Mock(send=transmit), True
+        with patch.object(link, "request", wraps=link.request) as request:
+            assert start_live(card)["state"] == "ready"
+            assert card.dispatch("info", {})["state"] == "ready"
+            assert card.dispatch("stop", {})["state"] == "idle"
+        opening, info, close = [call.args[2] for call in request.call_args_list]
+        assert 0 < opening <= 2 and info == close == 4
+        assert budgets == pytest.approx({"open": .9 * opening, "info": 3.6, "close": 3.6})
+        engine.io.register.assert_not_called()
+        engine.io.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("late,confirmed", [(0., True), (.005, False)])
+def test_open_budget_expired_success_never_arms_card(clock, late, confirmed):
+    card = LocoServoCard(Mock(), Mock(), True)
+    node, calls = Mock(), []
+    card._subscribe = lambda *_: setattr(card, "node", node)
+    card._forward = Mock()
+    def request(kind, packet, timeout):
+        calls.append((packet[0], packet[1], timeout))
+        if packet[1] == "open":
+            clock[0] += timeout + late
+            return {"ok": True, "state": "running"}
+        clock[0] += 3.
+        return {"ok": confirmed, "state": "idle" if confirmed else "unknown"}
+    card.link.request.side_effect = request
+    result = start_live(card)
+    assert result["state"] == "error" and result["dry_run"] and "超时" in result["message"]
+    assert result["live_session_reserved"] is not confirmed
+    assert [c[1] for c in calls] == ["open", "close"] and calls[0][0] == calls[1][0]
+    assert calls[1][2] == 4 and card.gate is card.node is None
+    node.destroy_node.assert_called_once()
+    card._forward.assert_not_called()
+
+
+@pytest.mark.parametrize("busy", ["_lock", "_call"])
+def test_open_budget_rejects_busy_link_without_queueing(busy):
+    link = VendorLink(93)
+    link._ready, link._conn = True, Mock()
+    lock = getattr(link, busy)
+    lock.acquire()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        try:
+            task = worker.submit(link.request, "servo", ("one", "open", {}), .4)
+            assert task.result(timeout=.2)["state"] == "busy"
+        finally:
+            lock.release()
+    assert link._servo_session is None
+    link._conn.send.assert_not_called()
+
+
+def test_open_budget_preserves_teaching_reservation():
+    link = VendorLink(93)
+    link._ready, link._conn, link._teaching_id = True, Mock(), "record"
+    result = link.request("servo", ("one", "open", {}), .1)
+    assert result["state"] == "busy" and result["accepted"] is False
+    assert link._servo_session is None and link._teaching_id == "record"
+    link._conn.send.assert_not_called()
 
 
 def test_deadband_counts_as_rejection_without_reserving_source(clock):

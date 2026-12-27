@@ -17,6 +17,8 @@ X, Y, W = FIELDS["vx"][2], FIELDS["vy"][2], math.radians(MAX_YAW_DEG_S)
 MIN = round(math.radians(MIN_YAW_DEG_S), 12)
 ZERO = (0.,) * 6
 WATCHDOG_MS = 300
+# Read-only preflight. No source is claimed until the first eligible frame.
+OPEN_TIMEOUT = 1.9  # Leave scheduling margin within the 2 s synchronous budget.
 # Allow a frame that triggers a stop to return the result of DELETE as well.
 # Only the original packet lease can authorise publishing a nonzero velocity.
 IPC_TIMEOUT = 4.
@@ -319,7 +321,13 @@ class LocoServoCard:
     def _request(self, action, **payload):
         try:
             options = {"cancelled": self.gate.cancelled} if action == "frame" else {}
-            self.vendor = self.link.request("servo", (self.token, action, payload), IPC_TIMEOUT, **options)
+            timeout = OPEN_TIMEOUT if action == "open" else IPC_TIMEOUT
+            deadline = time.monotonic() + timeout if action == "open" else None
+            self.vendor = self.link.request("servo", (self.token, action, payload), timeout, **options)
+            if deadline is not None and self.vendor.get("ok") is True and time.monotonic() >= deadline:
+                # Even a reply routed on time may reach this thread too late.
+                # Keep the original token for the independently budgeted close.
+                self.vendor = {"ok": False, "state": "unknown", "message": "厂家启动检查超时，未启用速度输入"}
         except Exception as exc:
             self.vendor = {"state": "unknown", "message": f"厂家通信异常 {exc}"}
         if self.vendor.get("ok") is not True:
