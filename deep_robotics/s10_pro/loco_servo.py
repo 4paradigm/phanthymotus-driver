@@ -351,23 +351,35 @@ class S10LocoServoPlugin:
     def _wall_ms():
         return int(time.time() * 1000)
 
+    @property
+    def _min_stamp_ms(self):
+        return self._barrier_ms + 1
+
     def _arm_stream(self):
         # Keep the high-water mark across stop/start, which replaces the sink.
         # Commands are stamped in whole ms. The first eligible stamp is the
         # following millisecond, even when the wall clock moved backwards.
         self._barrier_ms = max(self._barrier_ms, self._wall_ms())
         if self._sink is not None:
-            self._sink.rearm(min_stamp_ms=self._barrier_ms + 1)
+            self._sink.rearm(min_stamp_ms=self._min_stamp_ms)
         # Independently reject payloads queued with a rounded-up timestamp.
         self._armed_ns = time.monotonic_ns()
 
+    def _velocity_sink(self, *, apply, wall_clock, on_watchdog=None):
+        # Admission and pre-write checks share policy, never sequence history.
+        return ControlSink(
+            self._descriptor, apply, on_watchdog=on_watchdog, on_abort=on_watchdog,
+            clock=lambda: self._monotonic_ms(), wall_clock=wall_clock,
+            hold_on_command_expiry=True, require_live_lease=True, require_observation=True,
+            reject_raw_bounds=True, future_tolerance_ms=FUTURE_TOLERANCE_MS,
+            min_stamp_ms=self._min_stamp_ms,
+        )
+
     def _new_sink(self):
         self._last = None
-        self._sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold,
-                                 on_abort=self._hold, hold_on_command_expiry=True,
-                                 clock=lambda: self._monotonic_ms(), wall_clock=lambda: self._wall_ms(),
-                                 require_live_lease=True, require_observation=True, reject_raw_bounds=True,
-                                 future_tolerance_ms=FUTURE_TOLERANCE_MS)
+        self._sink = self._velocity_sink(
+            apply=self._apply, wall_clock=lambda: self._wall_ms(), on_watchdog=self._hold,
+        )
         self._last_output = [0.] * 6
         self._sink.rebase(self._last_output)
 
@@ -681,7 +693,7 @@ class S10LocoServoPlugin:
             # Count every rejection. Only translate the diagnostic after the
             # sink has made its decision, independent of its error wording.
             stamp = command.get("stamp_ms") if isinstance(command, dict) else None
-            if type(stamp) in (int, float) and 0 <= stamp < self._barrier_ms + 1:
+            if type(stamp) in (int, float) and 0 <= stamp < self._min_stamp_ms:
                 self._last = {"verdict": "DROPPED", "reason": "command predates start/resume/config"}
                 return
         self._last = {"verdict": verdict,
@@ -775,8 +787,7 @@ class S10LocoServoPlugin:
         def effective_wall():
             return max(self._wall_ms(), origin + self._monotonic_ms() - received)
 
-        verifier = ControlSink(self._descriptor, apply=None, wall_clock=effective_wall,
-                               require_live_lease=True, require_observation=True, hold_on_command_expiry=True)
+        verifier = self._velocity_sink(apply=None, wall_clock=effective_wall)
 
         def check():
             if (self._monotonic_ms() - received >= self._descriptor.watchdog_ms
