@@ -136,6 +136,9 @@ class CoreBridge:
 
 
 def _publish_core(profile, domain, lanes, stop, ready):
+    from common import logsafe
+    logsafe.install(check_fd=False)
+
     # A spawned child selects its own profile before any ROS participant.
     for key in ("FASTDDS_DEFAULT_PROFILES_FILE", "FASTDDS_BUILTIN_TRANSPORTS",
                 "ROS_DISCOVERY_SERVER", "ROS_SUPER_CLIENT"):
@@ -144,8 +147,6 @@ def _publish_core(profile, domain, lanes, stop, ready):
     os.environ["ROS_DOMAIN_ID"] = str(domain)
     os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
     os.environ["ROS_LOCALHOST_ONLY"] = "0"
-    from common import logsafe
-    logsafe.install(check_fd=False)
 
     import rclpy
     from rclpy.node import Node

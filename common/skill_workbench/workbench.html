@@ -361,6 +361,10 @@ footer.managing {z-index:4}
     const frame=plotData[Math.round(Number($('scrub').value)/100*(plotData.length-1))],x=35+frame.t/Math.max(.001,plotData.at(-1).t)*570;
     $('cursor-time').textContent=frame.t.toFixed(2)+' s';$('cursor')?.setAttribute('x1',x);$('cursor')?.setAttribute('x2',x);
     const rows=frame.joints.map((q,i)=>[jointLabel(i),q.toFixed(3)]);
+    if(presentation().normalized_grippers) {
+      for(const [side,v] of Object.entries(frame.grippers || {}))
+        rows.push([side==='left'?'左夹爪目标':'右夹爪目标',(v*100).toFixed(1)+'%']);
+    }
     if(presentation().grippers && frame.widths)rows.push(...frame.widths.map((v,i)=>[`${groups()[i]?.label || ''}夹爪 / mm`,v.toFixed(2)]));
     table($('frame-values'),['目标','数值'],rows);
   }
