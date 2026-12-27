@@ -55,6 +55,8 @@ class Input:
 
     def __init__(self, topic):
         self.sock, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        # Keep FASTRTPS_DEFAULT_PROFILES_FILE from deploy/service.yml's
+        # read-only dds-local.xml mount for the Agent Core domain.
         env = dict(os.environ, RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
                    ROS_DOMAIN_ID=os.environ.get("AGENT_CORE_ROS_DOMAIN_ID", "42"))
         env.pop("CYCLONEDDS_URI", None)

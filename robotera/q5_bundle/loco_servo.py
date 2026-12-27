@@ -171,7 +171,10 @@ class Plugin:
         # offline dry runs. No measured dead band is implied.
         dv, dw = ((self.vx / RATE_HZ, self.wz / RATE_HZ) if self.calibration_error
                   else (c["step_vx_mps"], c["step_wz_radps"]))
-        upper = [self.vx, 0., 0., 0., 0., self.wz]
+        # Pinned limits disable an axis in both ControlSink and Navi.
+        # The shared descriptor requires strictly positive step sizes even
+        # for pinned axes (as for vy, vz, wx and wy).
+        upper = [0. if self.rotate else self.vx, 0., 0., 0., 0., self.wz]
         interface = {
             "control_interface": "motus.control/1", "mode": "twist", "dof": 6,
             "frame": "base_link", "joint_names": ["vx", "vy", "vz", "wx", "wy", "wz"],
@@ -217,8 +220,8 @@ class Plugin:
                                    "input_topics": {"type": "array", "items": {"type": "string"},
                                                     "minItems": 1, "maxItems": 1},
                                    "dry_run": {"type": "boolean"}, "rotate_only": {"type": "boolean"}},
-                    # Core turns each listed action into a model tool. Only
-                    # the Canvas wiring and config flow should start motion.
+                    # This limits model tools only. Raw MCP access still needs
+                    # deployment authorization, calibration and live interlocks.
                     "x-action-params": {"pause": {"params": [], "description": "暂停并请求底盘停车"},
                                         "info": {"params": [], "description": "查看伺服及反馈状态"}},
                     "x-hooks": {"on_interrupt_motion": {"action": "pause"},
@@ -237,12 +240,12 @@ class Plugin:
 
     def request_pause(self):
         """Bound base owner API for manual interruption."""
-        with self.lock:
+        with self.base.interrupt_motion() if self.base else self.lock:
             return self._close(False)
 
     def stop(self):
         """Shared shutdown path for the bundle, the base and explicit stop."""
-        with self.lock:
+        with self.base.interrupt_motion() if self.base else self.lock:
             return self._close(True)
 
     def dispatch(self, action, args):
@@ -257,6 +260,7 @@ class Plugin:
             return self.stop()
         with self.lock:
             if action == "info":
+                # Core checks the actual binding here, not the tool's default.
                 return {"state": self.state, "input": self.topic, "control_interface": self.interface(),
                         "expected_source": self.expected_source,
                         "topic_in": ([{"topic": self.topic, "format": "control/velocity"}]
@@ -528,9 +532,20 @@ class Plugin:
         if self.sink.tick() is not None:
             self._reject("输入断流或超过有效期")
         elif self.moving:
+            if self.base.interrupt_pending():
+                return self._brake()
             problem = self._check()
             if problem:
                 self._reject(problem)
+
+    def _interrupted(self):
+        if not self.base.interrupt_pending():
+            return False
+        # Keep ownership for the waiting stop/pause handler. This thread
+        # can brake a previous frame now, without a second concurrent writer.
+        self._drop("底盘收到取消或停止请求，本帧未下发")
+        self._brake()
+        return True
 
     def _accept(self, msg):
         if self.state != "running" or self.fault:
@@ -545,10 +560,18 @@ class Plugin:
             return self._reject("指令来源与部署配置 expected_source 不符")
         if type(msg.get("seq")) is int and msg["seq"] >= 0:
             self.last["seq"] = msg["seq"]
+        # Legacy previews can include legal translation alongside yaw.
+        # Only project a finite, in-envelope vx. Invalid values must still
+        # reach raw-bound validation. Retain the original for replay checks.
+        packet = msg
+        values = msg.get("values")
+        if (self.rotate and isinstance(values, (list, tuple)) and len(values) == 6
+                and guard.finite(values[0]) and abs(values[0]) <= self.vx):
+            packet = dict(msg, values=[0., *values[1:]])
         # Preflight never consumes a sequence or advances the ramp. The sink
         # can report expiry before checking seq, so still reject malformed or
         # negative sequence numbers even for an expired packet.
-        failure = self.sink.validate(msg, record_rejection=True)
+        failure = self.sink.validate(packet, record_rejection=True)
         if failure and failure.verdict != Verdict.DROPPED:
             return self._not_applied(msg, failure)
         if self.last["seq"] is None:
@@ -563,9 +586,8 @@ class Plugin:
         # Reject bad data even in a burst. Dropping *after* submit would
         # consume a sequence, advance the ramp and renew the previous lease.
         now = _ms()
-        packet = msg
         if self.last_step is not None and now < self.last_step + self.period_ms * .75:
-            request = (0. if self.rotate else msg["values"][0], msg["values"][5])
+            request = (packet["values"][0], packet["values"][5])
             if any(request):
                 if not any(old and not new for old, new in zip(self.last_velocity, request)):
                     return self._drop("速度帧过密，未续期")
@@ -579,9 +601,6 @@ class Plugin:
             return self._not_applied(msg, result)
         self.last_accepted = msg
         vx, wz = result.values[0], result.values[5]
-        if self.rotate:
-            vx = 0.
-            self.sink.rebase((0., 0., 0., 0., 0., wz))
         self.last.update(vx_mps=vx, wz_radps=wz)
         self.reason = ""
         if not vx and not wz:
@@ -602,7 +621,13 @@ class Plugin:
             self.simulated += 1
             self.last["verdict"] = "simulated"
             return
+        if self._interrupted():
+            return
         problem = self._check()
+        # A stop can arrive during a slow graph query. Preserve its owner
+        # even if this first packet also expired while the caller waited.
+        if self._interrupted():
+            return
         if previous is not None and _ms() >= previous:
             return self._reject("核对反馈期间上一帧已过期，先停车", pause=True)
         if problem or _ms() >= result.expires_at_ms:

@@ -12,6 +12,7 @@ or media callbacks.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import math
 import multiprocessing as mp
 import os
@@ -346,6 +347,8 @@ class Plugin:
         )
         self._action_lock = threading.Lock()
         self.motion_lock = threading.RLock()
+        self._interrupt_lock = threading.Lock()
+        self._pending_interrupts = 0
         self._servo_owner = None
         self._active_action = None
 
@@ -501,8 +504,26 @@ class Plugin:
                             status=self._control_status())
         return {"state": "ready", "safety": self._control_status()}
 
+    @contextmanager
+    def interrupt_motion(self):
+        """Announce cancellation before waiting for the serialized brake."""
+        # Never hold the intent lock during I/O or while taking motion_lock.
+        # A count keeps one caller from clearing another's outstanding stop.
+        with self._interrupt_lock:
+            self._pending_interrupts += 1
+        try:
+            with self.motion_lock:
+                yield
+        finally:
+            with self._interrupt_lock:
+                self._pending_interrupts -= 1
+
+    def interrupt_pending(self):
+        with self._interrupt_lock:
+            return self._pending_interrupts > 0
+
     def stop(self):
-        with self.motion_lock:
+        with self.interrupt_motion():
             owner = self.servo_owner
             try:
                 if owner is not None:
@@ -619,7 +640,7 @@ class Plugin:
         }
 
     def dispatch(self, action, args):
-        with self.motion_lock:
+        with self.interrupt_motion() if action in ("stop", "cancel") else self.motion_lock:
             if self.servo_owner is not None:
                 if action == "stop":
                     return self.servo_owner.stop()

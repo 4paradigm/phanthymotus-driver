@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import time
 from concurrent.futures import Future
-from threading import Event, Thread
+from threading import Event, Thread, current_thread
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -252,10 +252,13 @@ def test_tool_defaults_match_interface_during_concurrent_config(rig, monkeypatch
         for key, value in (("dry_run", dry), ("rotate_only", rotate)):
             assert tool["control_interface"][key] is value
             assert tool["configSchema"]["properties"][key]["default"] is value
+        assert tool["control_interface"]["limits"]["upper"][0] == (0. if rotate else .5)
     old["control_interface"]["limits"]["upper"][0] = 999.
-    assert p.get_tool()["control_interface"]["limits"]["upper"][0] == .5
+    assert p.get_tool()["control_interface"]["limits"]["upper"][0] == 0.
     assert p.stop()["state"] == "idle"
     assert p.get_tool()["configSchema"]["properties"]["dry_run"]["default"] is True
+    assert p.dispatch("config", {"rotate_only": False})["ok"]
+    assert p.get_tool()["control_interface"]["limits"]["upper"][0] == .5
 
 
 @pytest.mark.parametrize("source", ["", None, "*", "  ", "navi?", "navi|other", ["navi"], True])
@@ -643,12 +646,150 @@ def test_bound_owner_failed_stop_retains_the_fault_and_exclusive_lock(rig):
 
 def test_rotate_and_replay_never_revive_translation(rig):
     p = start(rig, rotate_only=True)
-    p._accept(message(rig.time))
+    assert p.sink.descriptor.upper[0] == p.sink.descriptor.lower[0] == 0.
+    assert p.sink.descriptor.upper[5] == p.wz
+    original = message(rig.time)
+    p._accept(original)
+    assert original["values"][0] == .2
     assert rig.writes[-1][:2] == (0., .05)
     assert not p.dispatch("config", {"rotate_only": False})["ok"]
     rig.time += 100
     p._accept(message(rig.time, seq=2, wz=0.))
     assert rig.writes[-1][:2] == (0., 0.)
+
+
+def test_rotation_only_preview_matches_negotiated_limits_and_restores_translation(rig):
+    p = rig.plugin
+    config = p.dispatch("config", {"rotate_only": True})
+    opened = p.dispatch("start", {"input_topic": "/one"})
+    for result in (config, opened, p.get_tool(), p.dispatch("info", {})):
+        descriptor = result["control_interface"]
+        assert descriptor["rotate_only"] and descriptor["dry_run"]
+        limits = descriptor["limits"]
+        assert limits["upper"] == [0.] * 5 + [p.wz]
+        assert limits["lower"] == [0.] * 5 + [-p.wz]
+        assert servo.parse_descriptor(descriptor).max_delta_per_step[5] == .05
+    rig.time += 1
+    p._accept(message(rig.time))
+    assert p.last["vx_mps"] == 0. and p.last["wz_radps"] == .05
+    assert p.simulated == 1 and not rig.writes
+    assert p.stop()["state"] == "idle"
+    limits = p.dispatch("config", {"rotate_only": False})["control_interface"]["limits"]
+    assert (limits["lower"][0], limits["upper"][0]) == (-p.vx, p.vx)
+
+
+@pytest.mark.parametrize("vx", [True, None, "0", math.nan, math.inf, .501, -.501])
+def test_rotate_only_does_not_mask_invalid_translation(rig, vx):
+    p = start(rig, rotate_only=True)
+    p._accept(message(rig.time, vx=vx))
+    assert not rig.writes and p.last["verdict"] == "rejected"
+    assert p.sink.stats()["holder"] is None
+    p._accept(message(rig.time, vx=0.))
+    assert rig.writes[-1][:2] == (0., .05)
+
+
+def test_rotate_only_still_detects_rewritten_sequence(rig):
+    p = start(rig, rotate_only=True)
+    p._accept(message(rig.time, vx=.1))
+    p._accept(message(rig.time, vx=.2))
+    assert p.state == "paused" and [w[:2] for w in rig.writes] == [(0., .05), (0., 0.)]
+
+
+@pytest.mark.parametrize("phase", ["graph", "graph_expired", "graph_moving", "ack", "timeout"])
+@pytest.mark.parametrize("action", ["cancel", "stop", "servo_pause", "servo_stop"])
+def test_interrupt_announced_before_motion_lock_serializes_brake(rig, phase, action):
+    p = start(rig)
+    base = rig.base
+    if phase == "graph_moving":
+        p._accept(message(rig.time))
+        rig.time += 100
+    entered, release, waiting, finished = Event(), Event(), Event(), Event()
+    original = base.motion_lock
+
+    class ObservedLock:
+        def __enter__(self):
+            if current_thread() is interrupter:
+                waiting.set()
+            return original.__enter__()
+
+        def __exit__(self, *args):
+            return original.__exit__(*args)
+
+    p.lock = base.motion_lock = ObservedLock()
+
+    def stall():
+        entered.set()
+        return release.wait(5)
+
+    def query(*_):
+        return stall() if phase.startswith("graph") and not entered.is_set() else True
+
+    def send(vx, wz, _):
+        rig.writes.append((vx, wz))
+        if (vx or wz) and phase in ("ack", "timeout"):
+            return stall() and phase != "timeout"
+        return True
+
+    rig.client.servo_controller.side_effect = query
+    base._driver.servo.side_effect = send
+
+    def receive():
+        with p.lock:
+            p._accept(message(rig.time, seq=2))
+
+    def interrupt():
+        if action.startswith("servo_"):
+            p.dispatch(action[6:], {})
+        else:
+            base.dispatch(action, {})
+        finished.set()
+
+    reader, interrupter = Thread(target=receive), Thread(target=interrupt)
+    reader.start()
+    try:
+        assert entered.wait(2)
+        interrupter.start()
+        assert waiting.wait(2) and base.interrupt_pending() and not finished.is_set()
+        assert len(rig.writes) == (0 if phase in ("graph", "graph_expired") else 1)
+        if phase == "graph_expired":
+            rig.time += 200
+    finally:
+        release.set()
+        reader.join(2)
+        if interrupter.ident is not None:
+            interrupter.join(2)
+    assert finished.is_set() and not reader.is_alive() and not interrupter.is_alive()
+    assert not base.interrupt_pending()
+    if phase in ("graph", "graph_expired"):
+        assert not rig.writes and base.servo_owner is None
+        assert p.state == ("idle" if action.endswith("stop") else "paused")
+    else:
+        assert [w[:2] for w in rig.writes] == [(.03, .05), (0., 0.)]
+        assert p.state == "paused" and base.servo_owner is p
+        assert p.stop_pending == action.endswith("stop")
+    assert bool(p.fault) == (phase == "timeout")
+
+
+def test_outstanding_interrupt_prevents_queries_and_clears_after_last_caller(rig):
+    p = start(rig)
+    p._accept(message(rig.time))
+    rig.client.servo_controller.reset_mock()
+    with rig.base.interrupt_motion():
+        with rig.base.interrupt_motion():
+            p._tick()
+        assert rig.base.interrupt_pending()
+        rig.time += 1
+        p._accept(message(rig.time, seq=2))
+        rig.client.servo_controller.assert_not_called()
+        assert [w[:2] for w in rig.writes] == [(.03, .05), (0., 0.)]
+        assert p.last["verdict"] == "dropped"
+        p.request_pause()
+    assert not rig.base.interrupt_pending()
+    rig.odom._on_msg(odometry(rig.time))
+    assert p.dispatch("resume", {})["state"] == "running"
+    rig.time += 1
+    p._accept(message(rig.time, seq=3))
+    assert rig.writes[-1][:2] == (.03, .05)
 
 
 @pytest.mark.parametrize("bad", ["stop", "move", "raise"])
