@@ -1,4 +1,4 @@
-"""Offline Navi stream regressions. No ROS graph or hardware SDK."""
+"""G1-only Navi regressions live with the driver and need no ROS graph or hardware SDK."""
 from __future__ import annotations
 
 import ast
@@ -501,6 +501,101 @@ def check_blocked_handoff(monkeypatch, card, client):
 
 
 @pytest.mark.parametrize("backend", ["smart", "fallback", "direct"])
+@pytest.mark.parametrize("ack", [(0, "{}"), (9, "{}"), (False, ""), None, TimeoutError("nav timeout")])
+def test_stop_move_pauses_injected_slam_once_per_request(monkeypatch, backend, ack):
+    loco = attached_loco(monkeypatch, None, Mock())
+    slam = loco._slam_client = Mock()
+    slam.PauseNav.side_effect = [ack, ack]
+    if backend == "direct":
+        loco._smart_motion = None
+        stop = loco._client.StopMove
+        stop.return_value = 0
+    else:
+        if backend == "fallback":
+            loco._smart_motion = None
+            loco._fallback_motion = Mock()
+        stop = (loco._smart_motion or loco._fallback_motion).stop
+        stop.return_value = {"ret": 0, "state": "idle"}
+    for count in (1, 2):
+        result = loco.dispatch("stop_move", {})
+        assert stop.call_count == slam.PauseNav.call_count == count
+        assert result["ret"] == 0
+        if isinstance(ack, tuple) and type(ack[0]) is int and ack[0] == 0:
+            assert result["nav_pause"] == {"ret": 0, "status": "paused"}
+        else:
+            assert result["nav_pause"]["status"] == "unconfirmed"
+            assert "PauseNav" in result["nav_pause"]["error"]
+    slam.ResumeNav.assert_not_called()
+    if loco._smart_motion:
+        loco._smart_motion.pause_nav.assert_not_called()
+        loco._smart_motion.resume_nav.assert_not_called()
+
+
+@pytest.mark.parametrize("with_slam", [True, False])
+def test_backend_exception_does_not_lose_servo_or_nav_result(monkeypatch, with_slam):
+    card, sdk = open_card()
+    sdk.StopMove.return_value = 9
+    loco = attached_loco(monkeypatch, card, Mock())
+    loco._smart_motion.stop.side_effect = TimeoutError("stop timeout")
+    if with_slam:
+        loco._slam_client = Mock()
+        loco._slam_client.PauseNav.side_effect = TimeoutError("nav timeout")
+    reply = loco.dispatch("stop_move", {})
+    assert "stop timeout" in reply["error"] and reply["state"] == "stop_failed"
+    assert reply["servo_pause_error"]["servo"]["code"] == "STOP_UNCONFIRMED"
+    if with_slam:
+        loco._slam_client.PauseNav.assert_called_once()
+        assert "nav timeout" in reply["nav_pause"]["error"]
+    else:
+        assert "nav_pause" not in reply
+    loco._smart_motion.stop.assert_called_once()
+    loco._smart_motion.pause_nav.assert_not_called()
+    sdk.StopMove.assert_called_once()
+    sdk.SetVelocity.assert_not_called()
+
+
+def test_smart_stop_only_falls_back_to_main_slam_before_enqueue(monkeypatch):
+    monkeypatch.syspath_prepend(str(BASE))
+    import safety_harness
+    proxy = safety_harness.SmartMotionProxy.__new__(safety_harness.SmartMotionProxy)
+    proxy._req_lock, proxy._dispatch_lock = threading.Lock(), threading.Lock()
+    proxy._req_counter, proxy._pending = 0, {}
+    sent = []
+    proxy._cmd_queue = SimpleNamespace(put=sent.append)
+    loco = attached_loco(monkeypatch, None, Mock())
+    loco._smart_motion = proxy
+    def wait_for_result(timeout):
+        assert 0 < timeout <= 15.
+        if len(sent) == 1:
+            raise safety_harness.queue.Empty
+        return {"ret": 7, "state": "stop_failed", "error": "StopMove failed",
+                "nav_pause": {"ret": 0, "status": "paused"}}
+
+    monkeypatch.setattr(safety_harness, "queue", SimpleNamespace(
+        Empty=safety_harness.queue.Empty, Queue=lambda maxsize: SimpleNamespace(get=wait_for_result)))
+    loco._slam_client = Mock()
+    loco._slam_client.PauseNav.return_value = (0, "")
+    for req_id in (1, 2):
+        reply = loco.dispatch("stop_move", {})
+        assert sent[-1] == {"method": "stop", "_req_id": f"req_{req_id}",
+                            "reason": "command", "pause_navigation": True}
+        assert not proxy._pending and len(sent) == req_id
+        loco._slam_client.PauseNav.assert_not_called()
+        if req_id == 1:
+            assert "timeout" in reply["error"] and reply["nav_pause"]["status"] == "unconfirmed"
+        else:
+            assert reply["ret"] == 7 and reply["nav_pause"]["status"] == "paused"
+    # Startup/shutdown IPC failure cannot suppress SLAM or queue a retry.
+    proxy._cmd_queue = Mock()
+    proxy._cmd_queue.put.side_effect = OSError("queue closed")
+    reply = loco.dispatch("stop_move", {})
+    assert "queue closed" in reply["error"] and reply["nav_pause"]["status"] == "paused"
+    assert not proxy._pending
+    loco._slam_client.PauseNav.assert_called_once()
+    proxy._cmd_queue.put.assert_called_once()
+
+
+@pytest.mark.parametrize("backend", ["smart", "fallback", "direct"])
 @pytest.mark.parametrize("ret", [0, 7])
 def test_stop_move_reports_unconfirmed_servo_and_still_stops_backend(monkeypatch, backend, ret):
     card, sdk = open_card()
@@ -820,6 +915,36 @@ def test_repeated_pause_invalidates_a_pending_resume():
     card._on_message(frame(2))
     client.SetVelocity.assert_called_once()
     client.StopMove.assert_called_once()
+
+
+def test_interrupt_uses_bound_pause_and_never_calls_peer_dispatch(monkeypatch):
+    from unitree.g1.loco_relative_move import LocoRelativeMovePlugin
+    card, client = open_card()
+    card._on_message(frame())
+    point = LocoRelativeMovePlugin({}, Mock(), Mock())
+    point.set_loco_servo(card)
+    monkeypatch.setattr(card, "dispatch", Mock(side_effect=AssertionError("indirect interrupt")))
+    assert point.dispatch_base(card, "pause", {})["state"] == "paused"
+    client.StopMove.assert_called_once()
+    card.dispatch.assert_not_called()
+
+
+def test_first_start_with_toggle_rearms_once_and_fences_same_ms(wall, monkeypatch):
+    client = Mock()
+    client.SetVelocity.return_value = 0
+    card = servo.G1LocoServoPlugin({"dry_run": True}, "g1", Mock(), client,
+                                  lambda: {"ts": time.time(), "fsm_id": 500})
+    card._open = Mock()
+    rearm = Mock(wraps=card._rearm)
+    monkeypatch.setattr(card, "_rearm", rearm)
+    assert card.dispatch("start", {"input_topic": TOPIC, "dry_run": False})["state"] == "ready"
+    assert card.dispatch("config", {"dry_run": False})["ok"]
+    rearm.assert_called_once()
+    card._on_message(frame())
+    client.SetVelocity.assert_not_called()
+    wall.ms += 1
+    card._on_message(frame())
+    client.SetVelocity.assert_called_once()
 
 
 @pytest.mark.parametrize("transition", ["enable", "resume", "restart"])

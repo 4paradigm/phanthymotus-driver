@@ -412,14 +412,19 @@ class G1LocoServoPlugin:
             },
         }
 
+    def pause_for_interrupt(self) -> dict:
+        """A brake-only callback that does not wait for base arbitration IPC."""
+        with self._stream_lock:
+            return self._halt(True)
+
     def dispatch(self, action: str, args: dict):
+        if action == "pause":
+            return self.pause_for_interrupt()
         with self._stream_lock:
             if action == "info":
                 return self._info()
             if action == "stop":
                 return self._stop()
-            if action == "pause":
-                return self._halt(True)
             if action not in ("start", "resume", "config"):
                 return None
             error = self._toggle_error(args)
@@ -570,10 +575,11 @@ class G1LocoServoPlugin:
                 self._sink = None
                 self._input_topic = ""
                 return {"state": "error", "message": f"订阅 {topic} 失败：{exc}"}
-            self._apply_toggles(args)
+            changes = self._apply_toggles(args)
             self._source = ""
             self._last_command = self._last_twist = None
-            self._rearm()
+            if not changes:  # A changed toggle has already fenced this transition.
+                self._rearm(first_start=True)
             self._running = True
             return self._start_reply()
 
@@ -797,13 +803,16 @@ class G1LocoServoPlugin:
                     and (owner is None or owner is sink)):
                 sink.tick()
 
-    def _rearm(self):
+    def _rearm(self, *, first_start=False):
         self._epoch += 1
         now_ms = int(time.time() * 1000)
         # Navi stamps have millisecond resolution. On a transition an already
         # queued packet can share the new timestamp even with a higher seq.
         # ControlSink uses an inclusive floor, so wait for the next millisecond.
-        self._since_ms = now_ms if self._since_ms is None else max(self._since_ms, now_ms + 1)
+        if first_start and self._since_ms is None:
+            self._since_ms = now_ms
+        else:
+            self._since_ms = max(self._since_ms or 0, now_ms + 1)
         if self._sink is not None:
             self._sink.rearm(min_stamp_ms=self._since_ms)
         self._rebase_zero()

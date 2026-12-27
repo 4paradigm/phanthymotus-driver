@@ -13,7 +13,6 @@ def test_slow_decode_cannot_block_another_reader_or_hide_source_age():
     result = subprocess.run([sys.executable, __file__, 'reader'], capture_output=True,
                             text=True, timeout=15)
     assert result.returncode == 0, result.stdout + result.stderr
-    print(result.stdout, end='')
 
 
 def initialize():

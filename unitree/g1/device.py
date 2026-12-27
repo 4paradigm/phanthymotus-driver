@@ -1614,6 +1614,51 @@ class LocoPlugin:
         from loco_servo import pause_loco_servo
         return pause_loco_servo(servo)
 
+    def _stop_move(self) -> dict:
+        """Keep servo, chassis and SLAM acknowledgements independent."""
+        try:
+            pause_error = self._pause_loco_servo()
+        except Exception as exc:
+            pause_error = {"error": f"loco_servo 暂停失败：{exc}"}
+
+        worker_pause = self._slam_client is not None and callable(
+            getattr(type(self._smart_motion), "stop_with_nav_pause", None))
+        try:
+            if self._smart_motion:
+                result = (self._smart_motion.stop_with_nav_pause() if worker_pause
+                          else self._smart_motion.stop())
+            elif self._fallback_motion:
+                result = self._fallback_motion.stop()
+            else:
+                ret = self._client.StopMove()
+                confirmed = type(ret) is int and ret == 0
+                result = {"ret": ret, "state": "idle" if confirmed else "stop_failed"}
+                if not confirmed:
+                    result["error"] = f"StopMove failed or unconfirmed: code={ret}"
+        except Exception as exc:
+            result = {"state": "stop_failed", "error": f"StopMove failed: {exc}"}
+        if not isinstance(result, dict):
+            result = {"state": "stop_failed", "error": "底盘停车回执缺失或无效"}
+        if self._slam_client is not None and "nav_pause" not in result:
+            # The worker owns navigation state. After submission it may already
+            # have paused it, even if its correlated reply never arrived.
+            if worker_pause and result.get("queued") is not False:
+                nav_pause = {"status": "unconfirmed", "error": "PauseNav result unknown"}
+            else:
+                try:
+                    code, _ = self._slam_client.PauseNav()
+                    if type(code) is int and code == 0:
+                        nav_pause = {"ret": code, "status": "paused"}
+                    else:
+                        nav_pause = {"ret": code, "status": "unconfirmed",
+                                     "error": f"PauseNav failed or unconfirmed: code={code}"}
+                except Exception as exc:
+                    nav_pause = {"status": "unconfirmed", "error": f"PauseNav failed: {exc}"}
+            result = {**result, "nav_pause": nav_pause}
+        if pause_error:
+            result = {**result, "servo_pause_error": pause_error}
+        return result
+
     def _emergency_stop(self) -> dict:
         # Damp is independent of both the current FSM and the servo handoff.
         try:
@@ -1895,30 +1940,7 @@ class LocoPlugin:
                 threading.Thread(target=self._acp_wait_move, args=(action_id,), daemon=True).start()
             return result
         elif action == "stop_move":
-            # A failed pause must never suppress the independent stop. Report
-            # both outcomes without clearing the servo's latched stop fault.
-            pause_error = self._pause_loco_servo()
-            if self._smart_motion:
-                result = self._smart_motion.stop()
-            elif self._fallback_motion:
-                result = self._fallback_motion.stop()
-            else:
-                ret = self._client.StopMove()
-                confirmed = type(ret) is int and ret == 0
-                result = {"ret": ret, "state": "idle" if confirmed else "stop_failed"}
-                if not confirmed:
-                    result["error"] = f"StopMove failed or unconfirmed: code={ret}"
-            # Send the movement stop before waiting for navigation RPCs.
-            if not self._smart_motion and self._slam_client:
-                try:
-                    self._slam_client.PauseNav()
-                except Exception:
-                    pass
-            if pause_error:
-                if not isinstance(result, dict):
-                    result = {"state": "stop_failed", "error": "底盘停车回执缺失或无效"}
-                return {**result, "servo_pause_error": pause_error}
-            return result
+            return self._stop_move()
         elif action in ("switch_mode", "lie2standup", "standup2lie", "standup2squat",
                         "squat2standup", "emergency_stop", "get_current_mode"):
             # x-action-params split: action is the mode directly
@@ -4020,26 +4042,22 @@ class SpatialPlugin:
                 return {"status": "navigating", "target_pose": {"x": x, "y": y, "yaw": yaw}}
             return {"error": f"NavigateTo failed, code={code}", "response": resp}
 
-        elif action == "pause_nav":
+        elif action in ("pause_nav", "resume_nav", "stop_nav"):
             if self._smart_motion:
-                return self._smart_motion.pause_nav()
-            code, resp = self._client.PauseNav()
-            return {"status": "paused"} if code == 0 else {"error": f"PauseNav failed, code={code}"}
-
-        elif action == "resume_nav":
-            if self._smart_motion:
-                return self._smart_motion.resume_nav()
-            code, resp = self._client.ResumeNav()
-            return {"status": "resumed"} if code == 0 else {"error": f"ResumeNav failed, code={code}"}
-
-        elif action == "stop_nav":
-            if self._smart_motion:
-                result = self._smart_motion.stop_nav()
+                result = getattr(self._smart_motion, action)()
+            else:
+                method = "ResumeNav" if action == "resume_nav" else "PauseNav"
+                try:
+                    code, _ = getattr(self._client, method)()
+                except Exception as exc:
+                    return {"error": f"{method} failed: {exc}"}
+                if type(code) is not int or code != 0:
+                    return {"error": f"{method} failed or unconfirmed, code={code}"}
+                result = {"status": {"pause_nav": "paused", "resume_nav": "resumed",
+                                     "stop_nav": "stopped"}[action]}
+            if action == "stop_nav" and "error" not in result and result.get("status") == "stopped":
                 self._node.set_nav_target(None)
-                return result
-            self._client.PauseNav()
-            self._node.set_nav_target(None)
-            return {"status": "stopped"}
+            return result
 
         return None
 

@@ -67,6 +67,7 @@ class LocoRelativeMovePlugin:
         # Optional streaming velocity actuator (loco_servo); explicit motions
         # pause it first so two cards never fight over the same base controller.
         self._loco_servo = None
+        self._pause_servo = None
         self.diagnostics_dir = Path(config.get('diagnostics_dir', '/tmp/g1-relative-motion'))
         self.command_lock = threading.RLock()
         # Serialize callers across the entire handoff, including the feedback
@@ -96,6 +97,7 @@ class LocoRelativeMovePlugin:
     def set_loco_servo(self, servo) -> None:
         """Wire the stream directly. SmartMotion cannot see its ownership."""
         self._loco_servo = servo
+        self._pause_servo = getattr(servo, "pause_for_interrupt", None)
 
     def get_tools(self):
         return [{
@@ -262,8 +264,8 @@ class LocoRelativeMovePlugin:
     def dispatch_base(self, plugin, action, args):
         # This interrupt only brakes the peer. A concurrent start/resume
         # holding handoff_lock may be waiting for SmartMotion IPC.
-        if plugin is self._loco_servo and action == "pause":
-            return plugin.dispatch(action, args)
+        if plugin is self._loco_servo and action == "pause" and callable(self._pause_servo):
+            return self._pause_servo()
         with self.handoff_lock:
             return self._dispatch_base(plugin, action, args)
 
