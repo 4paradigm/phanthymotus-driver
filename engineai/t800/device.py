@@ -1730,7 +1730,7 @@ class OdometerPlugin:
             point = self._velocity_baseline
             rejection = self._velocity_rejection
         topics = self._config.get("topics", {})
-        expected = topics.get("odometry_child_frame_id", "base_link")
+        expected = topics.get("odometry_child_frame_id")
         if not isinstance(expected, str) or not expected or any(c.isspace() for c in expected):
             expected = None
         result = {
@@ -2131,7 +2131,8 @@ def navi_feedback(odometer: OdometerPlugin | None, state: StatePlugin | None) ->
     )
     if sample["frame_id"] and sample["frame_id"] == sample["child_frame_id"]:
         return {**result, "reason": "frame_conflict"}
-    if not sample["frame_id"].strip() or sample["child_frame_id"] != sample["expected_child_frame_id"]:
+    if (not sample["expected_child_frame_id"] or not sample["frame_id"].strip()
+            or sample["child_frame_id"] != sample["expected_child_frame_id"]):
         return {**result, "reason": "unverified_frame"}
     if age is None or age < 0:
         return {**result, "reason": "missing_stamp" if age is None else "future_stamp"}

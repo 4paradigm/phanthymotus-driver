@@ -1,8 +1,10 @@
 """TRON2 WF only. Real discovery and reader, captured DDS and WebSocket traffic."""
 import asyncio
+from contextlib import contextmanager
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -417,6 +419,111 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self.adapter.loco_servo.odom.started -= 10
         self.assertEqual((await self.feedback())['state'], 'ack_timeout')
         self.assertFalse(self.r._pose_feedback_leases)
+        await self.call('stop')
+
+    async def test_off_loop_timeout_releases_polling_on_the_owner_loop_once(self):
+        self.opt_in()
+        owner = threading.get_ident()
+        events = []
+        lease = self.r.pose_feedback
+
+        @contextmanager
+        def track():
+            with lease():
+                events.append(('enter', threading.get_ident()))
+                try:
+                    yield
+                finally:
+                    events.append(('exit', threading.get_ident()))
+
+        with patch.object(self.r, 'pose_feedback', track):
+            await self.start()
+        wheel = self.adapter.loco_servo
+        wheel.odom.started -= 10
+        def snapshot(health):
+            if health:
+                return self.adapter.health_data()['wf_feedback']
+            return wheel.preview.dispatch('info', {})['feedback']
+
+        snapshots = await asyncio.gather(*(asyncio.to_thread(snapshot, i % 2) for i in range(4)))
+        await asyncio.sleep(0)
+        self.assertTrue(all(s['state'] == 'ack_timeout' for s in snapshots))
+        self.assertEqual([('enter', owner), ('exit', owner)], events)
+        self.assertFalse(self.r._pose_feedback_leases)
+        self.assertEqual(self.writes(), [True])
+        await self.call('stop')
+
+    async def test_setup_failure_releases_binding_and_lease_before_retry(self):
+        loop = asyncio.get_running_loop()
+        for method in ('pose_feedback', 'call_later'):
+            with self.subTest(method=method):
+                self.opt_in()
+                source = self.r if method == 'pose_feedback' else loop
+                with patch.object(source, method, side_effect=RuntimeError('setup failed')):
+                    with self.assertRaisesRegex(RuntimeError, 'setup failed'):
+                        await self.start()
+                self.assertIsNone(self.adapter.loco_servo.bound_ws)
+                self.assertFalse(self.r._pose_feedback_leases or self.bus.active)
+                self.ws.send_json.assert_not_called()
+                await self.start()
+                self.assertEqual(self.writes(), [True])
+                await self.call('stop')
+
+    async def test_late_timeout_cleanup_never_releases_the_new_lease(self):
+        self.opt_in()
+        await self.start()
+        wheel = self.adapter.loco_servo
+        wheel.odom.started -= 10
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, 'call_soon_threadsafe') as queue:
+            worker = threading.Thread(target=wheel.feedback)
+            worker.start()
+            worker.join(timeout=1)
+            self.assertFalse(worker.is_alive())
+            queue.assert_called_once()
+        self.r.disconnect('changed')
+        self.ws = self.r.ws = SimpleNamespace(closed=False, send_json=AsyncMock())
+        self.r.accept_info({'accid':WF, 'data':STATUS})
+        await self.start()
+        new = wheel.odom
+        callback, *args = queue.call_args.args
+        callback(*args)
+        self.assertEqual(len(self.r._pose_feedback_leases), 1)
+        self.assertIs(new, wheel.odom)
+        self.assertEqual('pending', (await self.feedback())['state'])
+        await self.call('stop')
+        self.assertFalse(self.r._pose_feedback_leases)
+
+    async def test_concurrent_snapshot_cannot_mix_old_velocity_and_new_stamp(self):
+        self.opt_in()
+        await self.start()
+        await self.ack()
+        first = now_ms()
+        await self.packet('notify_odom', ODOM, stamp=first)
+        wheel = self.adapter.loco_servo
+        reading, replaced = threading.Event(), threading.Event()
+
+        def clock():
+            if not reading.is_set():
+                reading.set()  # info has already selected the old velocity.
+                replaced.wait(.25)
+            return first + 2
+
+        def replace():
+            try:
+                wheel.receive(self.ws, {'title':'notify_odom', 'accid':WF, 'timestamp':first + 1,
+                                       'data':{**ODOM, 'twist_linear':[.9, 0., 0.]}})
+            finally:
+                replaced.set()
+
+        with patch('wf_odom.now_ms', side_effect=clock):
+            read = asyncio.create_task(asyncio.to_thread(wheel.feedback))
+            self.assertTrue(await asyncio.to_thread(reading.wait, 1))
+            await asyncio.to_thread(replace)
+            old = await read
+            new = wheel.feedback()
+        self.assertEqual((first, .31), (old['message_stamp_ms'], old['axes']['vx']['value']))
+        self.assertEqual((first + 1, .9), (new['message_stamp_ms'], new['axes']['vx']['value']))
         await self.call('stop')
 
     async def test_timeout_without_packet_or_info_releases_polling(self):

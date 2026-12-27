@@ -49,7 +49,8 @@ class WFOdometry:
                 time.monotonic() - self.started >= self.reader.settings['response_timeout_seconds']):
             self.invalidate('ack_timeout' if self.state == 'pending' else 'disable_unconfirmed')
 
-    async def switch(self, enable):
+    def prepare_switch(self, enable):
+        """Bind the request to this session under the preview's state lock."""
         if enable:
             self.ws, self.serial = self.reader.ws, self.reader.serial
             self.start_ms = now_ms()
@@ -61,13 +62,19 @@ class WFOdometry:
         # Install both transitions before yielding. A short round-trip may
         # deliver a correlated ACK before send_json has returned.
         self.invalidate('pending' if enable else 'disable_requested')
+        return {
+            'title': 'request_enable_odom', 'accid': self.serial, 'guid': self.guid,
+            'timestamp': now_ms(), 'data': {'enable': enable},
+        }
+
+    async def send_switch(self, request, state_lock):
+        if request is None:
+            return
         try:
-            await asyncio.wait_for(self.ws.send_json({
-                'title': 'request_enable_odom', 'accid': self.serial, 'guid': self.guid,
-                'timestamp': now_ms(), 'data': {'enable': enable},
-            }), timeout=.5)
+            await asyncio.wait_for(self.ws.send_json(request), timeout=.5)
         except (OSError, RuntimeError, asyncio.TimeoutError, aiohttp.ClientError) as exc:
-            self.invalidate('send_unconfirmed' if enable else 'disable_unconfirmed')
+            with state_lock:
+                self.invalidate('send_unconfirmed' if request['data']['enable'] else 'disable_unconfirmed')
             raise ValueError('里程计订阅请求结果未确认') from exc
 
     def invalidate(self, state, field=None):

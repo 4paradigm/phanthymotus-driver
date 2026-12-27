@@ -315,6 +315,7 @@ CONFIG = {
         "tts": "/hardware/tts", "native_node_control": "/motion/node_control",
         "heartbeat": "/heartbeat",
         "odometry": "/manifold/ODIN2/device0/odometry",
+        "odometry_child_frame_id": "base_link",  # Explicitly known in the simulated test rig.
         "vision_cloud_raw": "/manifold/ODIN2/device0/cloud/raw",
         "vision_cloud_slam": "/manifold/ODIN2/device0/cloud/slam",
         "vision_camera_left": "/manifold/ODIN2/device0/camera0/compressed",
@@ -360,12 +361,13 @@ class DevicePluginContractTests(unittest.TestCase):
     def tearDown(self):
         self.device._notify_acp_completion = self._original_notify_acp
 
-    def _preview_bundle(self, plugins):
+    def _preview_bundle(self, plugins, *, topics=None):
         from main import T800DeviceBundle
 
         ros = FakeRos()
         with mock.patch.dict(sys.modules, {"device": self.device}):
-            bundle = T800DeviceBundle(dict(CONFIG, plugins=plugins), "robot", ros)
+            config = dict(CONFIG, plugins=plugins, topics=CONFIG["topics"] if topics is None else topics)
+            bundle = T800DeviceBundle(config, "robot", ros)
             bundle.start_all()
         self.addCleanup(bundle.stop_all)
         self.assertEqual({}, bundle._startup_errors)
@@ -582,6 +584,32 @@ class DevicePluginContractTests(unittest.TestCase):
                 self.assertEqual(2, status["sample_count"]["valid"])
                 self.assertEqual(0, status["sample_count"]["invalid"])
                 self.assertEqual(5, status["trajectory_point_count"])  # 0 through 0.1 m, spaced 0.025 m
+
+    def test_navi_preview_packaged_and_legacy_frames_are_unverified(self):
+        defaults = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+        legacy = dict(defaults["topics"])
+        legacy.pop("odometry_child_frame_id", None)
+        for topics in (defaults["topics"], legacy):
+            with self.subTest(configured="odometry_child_frame_id" in topics):
+                bundle, ros = self._preview_bundle({"odometer": {"enabled": True}}, topics=topics)
+                self.assertIn("loco_servo", [tool["name"] for tool in bundle.get_all_tools()])
+                node, = [n for n in ros.executor_robot.nodes if n.name == "t800_odometer"]
+                now = time.time()
+                for index in (0, 1):
+                    node.subscriptions[0].callback(odometry_message(
+                        stamp=now - .2 + .1 * index, x=.01 * index, linear=(.1, 0, 0)))
+                info = bundle.dispatch("loco_servo", {"action": "info"})
+                feedback = info["feedback"]
+                self.assertFalse(info["physical_output"])
+                self.assertFalse(feedback["available"])
+                self.assertEqual("unverified_frame", feedback["reason"])
+                self.assertIsNone(feedback["expected_child_frame_id"])
+                self.assertEqual({"x": None, "y": None, "yaw": None}, feedback["velocity"])
+                self.assertEqual(.1, feedback["raw_velocity"]["x"])
+                pose = bundle.dispatch("odometer", {"action": "status"})
+                self.assertEqual(.1, pose["linear_velocity_m_s"]["x"])
+                self.assertEqual(2, pose["sample_count"]["valid"])
+                self.assertAlmostEqual(.01, pose["trip_distance_m"])
 
     def test_navi_preview_requires_one_explicit_exact_body_frame(self):
         for expected, child, available in (

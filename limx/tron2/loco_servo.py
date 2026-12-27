@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import ExitStack
 import re
+import threading
 
 from common.control.navi_preview import NaviPreview
 from wf_odom import WFOdometry
@@ -23,7 +24,10 @@ class WheelPreview:
         self.publisher = None
         self.subscribe_odom = subscribe_odom is True
         self.odom = WFOdometry(self.reader)
-        self.polling = ExitStack()
+        # HTTP status reads can overlap the reader loop. Never hold this lock
+        # across a socket await or a call back into NaviPreview.
+        self._state_lock = threading.Lock()
+        self.polling = None
         self.lock = asyncio.Lock()
         self.bound_ws = None
         self.preview = NaviPreview(
@@ -59,8 +63,9 @@ class WheelPreview:
         status = self.reader.sample('robot_status')
         battery = self.reader.sample('battery_state')
         data = status.get('data') or {}
-        snapshot = self.odom.info()
-        self._release_failed_poll()
+        with self._state_lock:
+            snapshot = self.odom.info()
+            self._release_failed_poll()
         return {**snapshot, 'subscription_configured':self.subscribe_odom,
                 'status':data.get('status'), 'working_mode':data.get('working_mode'),
                 'status_age_s':status.get('reception_age_seconds'),
@@ -74,43 +79,105 @@ class WheelPreview:
         if self.bound_ws is not None:
             self.preview.dispatch('pause', {'action':'pause'})
 
+    def _close_poll_locked(self):
+        if self.polling is None:
+            return
+        # Detach exactly this lease. A delayed close must not touch the next
+        # session. pose_feedback wakes an asyncio.Event on the reader loop.
+        loop, stack = self.polling
+        self.polling = None
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if current is loop:
+            stack.close()
+        else:
+            loop.call_soon_threadsafe(stack.close)
+
     def _release_failed_poll(self):
         if self.odom.state in ('ack_timeout', 'rejected'):
-            self.polling.close()
+            self._close_poll_locked()
 
     def _ack_deadline(self, odom):
-        if self.odom is odom and odom.state == 'pending':
-            odom.invalidate('ack_timeout')
-            self._release_failed_poll()
+        with self._state_lock:
+            if self.odom is odom and odom.state == 'pending':
+                odom.invalidate('ack_timeout')
+                self._release_failed_poll()
 
     def receive(self, ws, body):
-        self.odom.receive(ws, body)
-        self._release_failed_poll()
-        if self.bound_ws is ws and body.get('title') == 'notify_robot_info':
+        with self._state_lock:
+            self.odom.receive(ws, body)
+            self._release_failed_poll()
+            bound = self.bound_ws is ws
+        if bound and body.get('title') == 'notify_robot_info':
             try:
                 self._available()
             except ValueError:
                 self.interrupt()
 
     def disconnect(self):
-        if self.bound_ws is not None:
+        with self._state_lock:
+            bound = self.bound_ws is not None
             self.bound_ws = None
+            self._close_poll_locked()
+            self.odom = WFOdometry(self.reader)
+            self.odom.invalidate('disconnected')
+        if bound:
             self.preview.dispatch('stop', {})
-            self.polling.close()
-        self.odom = WFOdometry(self.reader)
-        self.odom.invalidate('disconnected')
 
     async def _stop(self):
-        self.bound_ws = None
+        with self._state_lock:
+            self.bound_ws = None
+            self._close_poll_locked()
+            odom = self.odom
+            odom.expire()
+            close = odom.needs_close() and odom.state != 'disable_requested'
+            request = odom.prepare_switch(False) if close else None
         result = self.preview.dispatch('stop', {'action':'stop'})
-        self.polling.close()
-        self.odom.expire()
-        if self.odom.needs_close() and self.odom.state != 'disable_requested':
-            await self.odom.switch(False)
+        await odom.send_switch(request, self._state_lock)
         if result.get('state') == 'error':
             raise ValueError(result.get('message') or 'Navi 预览停止失败')
         return {**result, 'feedback':self.feedback(), 'motion_sent':False,
                 'physical_stop_verified':False}
+
+    async def _start_feedback(self, status):
+        odom = WFOdometry(self.reader)
+        try:
+            with self._state_lock:
+                self.bound_ws = self.reader.ws
+                self.odom = odom
+                if not self.subscribe_odom:
+                    odom.invalidate('disabled')
+                    return
+                if not odom_firmware(status.get('sw_version')):
+                    odom.invalidate('firmware_unverified')
+                    return
+                loop = asyncio.get_running_loop()
+                stack = ExitStack()
+                self.polling = loop, stack
+                stack.enter_context(self.reader.pose_feedback())
+                deadline = loop.call_later(
+                    self.reader.settings['response_timeout_seconds'], self._ack_deadline, odom)
+                stack.callback(deadline.cancel)
+                request = odom.prepare_switch(True)
+            await odom.send_switch(request, self._state_lock)
+            with self._state_lock:
+                if self.odom is not odom or not odom.current() or self.bound_ws is not self.reader.ws:
+                    raise ValueError('连接已变化，请重新检查构型')
+            self._available()
+        except (Exception, asyncio.CancelledError):
+            with self._state_lock:
+                if self.odom is not odom:
+                    raise  # disconnect already released this session
+                self.bound_ws = None
+                self._close_poll_locked()
+                # A failed send remains visible until an explicit stop.
+                close = odom.needs_close() and odom.state != 'send_unconfirmed'
+                request = odom.prepare_switch(False) if close else None
+            self.preview.dispatch('stop', {})
+            await odom.send_switch(request, self._state_lock)
+            raise
 
     async def call(self, args):
         action = args.get('action', 'info')
@@ -121,39 +188,14 @@ class WheelPreview:
                 raise ValueError('仅支持已连接并识别的 WF_TRON2A 轮足构型')
             if action in ('start','resume'):
                 status = self._available()
-            if action == 'start' and self.bound_ws is None and self.odom.needs_close():
-                raise ValueError('上次里程计订阅关闭未确认，请查 info 并使用 stop 清理')
+            with self._state_lock:
+                start = action == 'start' and self.bound_ws is None
+                if start and self.odom.needs_close():
+                    raise ValueError('上次里程计订阅关闭未确认，请查 info 并使用 stop 清理')
             result = self.preview.dispatch(action, args)
             if result['state'] == 'error':
                 raise ValueError(result.get('message') or result.get('reason') or 'Navi 预览请求被拒绝')
-            if action == 'start' and self.bound_ws is None:
-                self.bound_ws = self.reader.ws
-                self.odom = WFOdometry(self.reader)
-                if not self.subscribe_odom:
-                    self.odom.invalidate('disabled')
-                elif not odom_firmware(status.get('sw_version')):
-                    self.odom.invalidate('firmware_unverified')
-                else:
-                    # Keep the reader's single receive loop. A feedback lease
-                    # shortens its joint poll interval, as for existing actions.
-                    self.polling.enter_context(self.reader.pose_feedback())
-                    deadline = asyncio.get_running_loop().call_later(
-                        self.reader.settings['response_timeout_seconds'], self._ack_deadline, self.odom)
-                    self.polling.callback(deadline.cancel)
-                    try:
-                        await self.odom.switch(True)
-                        if not self.odom.current() or self.bound_ws is not self.reader.ws:
-                            raise ValueError('连接已变化，请重新检查构型')
-                        self._available()
-                    except (Exception, asyncio.CancelledError):
-                        self.bound_ws = None
-                        self.preview.dispatch('stop', {})
-                        self.polling.close()
-                        # Pair a successful send with a bounded read-only close
-                        # if ownership changed during the await. A failed send
-                        # remains visible and needs an explicit stop to drain.
-                        if self.odom.needs_close() and self.odom.state != 'send_unconfirmed':
-                            await self.odom.switch(False)
-                        raise
+            if start:
+                await self._start_feedback(status)
                 result = self.preview.dispatch('info', {})
             return {**result, 'motion_sent':False, 'physical_stop_verified':False}
