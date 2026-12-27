@@ -5,7 +5,7 @@ import math
 import re
 import threading
 import time
-from common.control import ControlSink, parse_descriptor
+from common.control import ControlSink, Outcome, Verdict, parse_descriptor
 from common.vendor_runtime import action_schema, tool
 from device import WorkerClient, _finite_number
 
@@ -118,7 +118,7 @@ class BaseServoPlugin:
         self.last_apply=0
         self.error=None
         self.last=None
-        self.applied=self.received=self.rejected=0
+        self.applied=self.received=self.rejected=self.dropped=0
         self.stop_confirmed=True
         self.hardware_active=False
 
@@ -202,6 +202,7 @@ class BaseServoPlugin:
                 return
             self.stop_confirmed = False
         try:
+            # io_lock covers both the sequence increment and receipt check.
             result=self._write('chassis.stop',if_driver_owned=True)
             if not matches_servo_stop(result,self.servo_id,self.write_seq,wrote=self._session_wrote):
                 raise RuntimeError('base_servo_stop_receipt_mismatch')
@@ -239,6 +240,20 @@ class BaseServoPlugin:
         self.rejected += 1
         self.last = {'verdict': 'rejected', 'reason': reason}
 
+    def _record_input(self, raw, outcome):
+        self.last = {'verdict':outcome.verdict.value,'reason':outcome.reason,
+                     'seq':raw['seq'],'source':raw['source']}
+        if outcome.verdict == Verdict.DROPPED:
+            self.dropped += 1
+        elif not outcome.applied:
+            self.rejected += 1
+
+    def _drive_failure(self, reason):
+        # A reader refusal belongs to a write, not a second input verdict.
+        self.last_drive['reason'] = reason
+        if self.last and self.last.get('seq') == self.last_drive['seq'] and self.last['verdict'] in ('applied','clamped'):
+            self.last['reason'] = reason
+
     def _check_input(self, raw):
         if not isinstance(raw, dict):
             raise ValueError('navi_message_object_required')
@@ -274,9 +289,9 @@ class BaseServoPlugin:
             raise ValueError('six_twist_axes_required')
         # Screen pending candidates without advancing sequence, slew or lease.
         # submit() rechecks the command at consumption time.
-        rejected = self.sink.validate(raw)
-        if rejected is not None:
-            raise ValueError(rejected.reason)
+        outcome = self.sink.validate(raw)
+        if outcome is not None:
+            return outcome
         # Y1 also constrains the norm, not only the per-axis bounds.
         if math.hypot(*values[:2]) > self.raw['limits']['upper'][0]:
             raise ValueError('linear_speed_outside_limits')
@@ -291,26 +306,32 @@ class BaseServoPlugin:
             self._reject(str(exc))
             return None
         if values is None:
-            self.rejected += 1
-            self.last = {'verdict':'dropped','reason':'non_increasing_seq','seq':raw['seq'],
-                         'hint':'若 Navi 已重启，请先 stop 再 start 重新建立序号。'}
+            self._record_input(raw,Outcome(Verdict.DROPPED,'non_increasing_seq'))
+            self.last['hint'] = '若 Navi 已重启，请先 stop 再 start 重新建立序号。'
+            return None
+        if isinstance(values,Outcome):
+            self._record_input(raw,values)
+            return None
         return values
 
     def _due(self):
         return time.monotonic()*1000 - self.last_submit >= 1000/self.raw['rate']['expected_hz']
 
-    def _submit(self, raw, receipt, receipt_wall=None, early_cancel=False):
+    def _submit(self, raw, receipt, receipt_wall=None):
+        # Buffered input can have aged or been overtaken since receipt.
+        if self._screen(raw) is not None:
+            self._commit(raw,receipt,receipt_wall)
+
+    def _commit(self, raw, receipt, receipt_wall, early_cancel=False):
+        # Even an immediate cancellation must pass the sink's live lease
+        # and arbitration checks. No second read-only preview is necessary.
         try:
-            if self._screen(raw) is None:
-                return
             out = self.sink.submit(raw)
         except (ValueError, OverflowError, TypeError) as exc:
             self._reject(str(exc))
             return
-        self.last = {'verdict':out.verdict.value, 'reason':out.reason, 'seq':raw['seq'],
-                     'source':raw['source']}
+        self._record_input(raw,out)
         if not out.applied:
-            self.rejected += 1
             return
         self.source = raw['source']
         self.last_seq = raw['seq']
@@ -359,7 +380,7 @@ class BaseServoPlugin:
                     # Only committed sequence numbers can bar a cancellation.
                     # An unprocessed high seq must never mask a subsequent stop.
                     previous_seq = self.last_seq
-                    self._submit(raw, receipt, receipt_wall, early_cancel=not self._due())
+                    self._commit(raw, receipt, receipt_wall, early_cancel=not self._due())
                     if self.last_seq != previous_seq:
                         self.inbox = None
                         if self.hold_pending and self.inflight and not self.zero_during_drive:
@@ -369,7 +390,7 @@ class BaseServoPlugin:
                     if self.inbox:
                         previous = self.inbox[0]
                         if raw['source'] == previous.get('source') and raw['seq'] <= previous['seq']:
-                            self._reject('out_of_order_pending_seq')
+                            self._record_input(raw,Outcome(Verdict.DROPPED,'out_of_order_pending_seq'))
                             return
                     self.inbox = (raw, receipt, receipt_wall)
         if pending:
@@ -452,10 +473,10 @@ class BaseServoPlugin:
                             self.last_drive['cancelled'] = True
                             return
                         if reply.get('cancelled') and self.event.is_set():
-                            self._reject('drive_cancelled')
+                            self._drive_failure('drive_cancelled')
                             return
-                        self._reject('drive_expired' if reply.get('expired') else 'drive_not_accepted')
-                        raise RuntimeError(self.last['reason'])
+                        self._drive_failure('drive_expired' if reply.get('expired') else 'drive_not_accepted')
+                        raise RuntimeError(self.last_drive['reason'])
                     self.accepted += 1
                     self._session_wrote = True
                     self.measured = reply.get('measured')
@@ -556,6 +577,8 @@ class BaseServoPlugin:
                     raise RuntimeError('base_move_cancelled')
                 if not self.running or self.paused:
                     if args.get('takeover_servo') is True:
+                        if self.owner and self.gate.owner == self.owner:
+                            raise RuntimeError('base_servo_paused_with_owner; verify stop via base_servo.stop')
                         raise RuntimeError('no_active_servo_to_take_over')
                     self.gate.claim(ident)
                     return None
@@ -655,7 +678,7 @@ class BaseServoPlugin:
                 'state':'error' if self.error else 'idle' if not self.running else 'paused' if self.paused else 'ready',
                 'error':self.error,'dry_run':self.dry_run,'input_topic':self.topic,
                 'running':self.running, 'paused':self.running and self.paused,
-                'received':self.received,'applied':self.applied,'rejected':self.rejected,
+                'received':self.received,'applied':self.applied,'rejected':self.rejected,'dropped':self.dropped,
                 'accepted_drive_calls':self.accepted,'last_measured':self.measured,
                 'last_drive':self.last_drive,
                 'output':self.output,'owner':self.gate.owner,'hardware_active':self.hardware_active,
@@ -676,8 +699,8 @@ class BaseServoPlugin:
             # Cancellation never replaces the actual brake. Don't overwrite
             # a later session's telemetry with an old notification failure.
             with self.lock:
-                if self.inflight == (servo_id,write_seq):
-                    self._reject('cancel_unconfirmed: '+str(exc))
+                if self.inflight == (servo_id,write_seq) and self.last_drive is not None:
+                    self.last_drive['cancel_error'] = 'cancel_unconfirmed: '+str(exc)
 
     def dispatch(self, action, args):
         if action in ('info', 'read'):

@@ -24,6 +24,17 @@ class _ReaderFixture(unittest.TestCase):
         self.gate = self.drive.gate
         self.calls, self.writes = [], []
         self.snapshots = SnapshotBackend(max_age_s=.2)
+        self.post_brake_sample = False
+        read_snapshot = self.snapshots.servo_snapshot
+        def read_after_stop(after=None):
+            # Provide the successful fixture's sample after the fake Stop
+            # has returned. A timer can fire before the brake receipt.
+            if self.post_brake_sample:
+                self.assertIsNotNone(after)
+                self.post_brake_sample = False
+                self.sample()
+            return read_snapshot(after)
+        self.snapshots.servo_snapshot = read_after_stop
         self.backend = NativeBackend(self.snapshots,Mock(),Mock(),odom_clock_error_bound_ms=0)
         self.backend.spatial.idle = Mock()
         self.backend.rpc.call.side_effect = self.firmware
@@ -59,8 +70,7 @@ class _ReaderFixture(unittest.TestCase):
             if method == 'Stop':
                 if self.fail_brake:
                     raise TimeoutError('brake_unconfirmed')
-                if self.after_brake:
-                    threading.Timer(.01,self.sample).start()
+                self.post_brake_sample = self.after_brake
             return {}
         if self.update and method == 'GetBatteryStatus':
             self.sample()
@@ -78,6 +88,53 @@ class _ReaderFixture(unittest.TestCase):
         if self.tamper and method=='chassis.servo_admit':
             result.pop('measured',None)
         return result
+
+
+class StopFeedbackTests(_ReaderFixture):
+    def test_legacy_move_and_relative_wait_for_stationary_after_transient_motion(self):
+        self.assertEqual('idle',self.servo.stop()['state'])
+        for action,args in (('move',dict(vx=.03,duration=.1)),('move_relative',dict(x=0,y=0,yaw=0))):
+            with self.subTest(action=action):
+                checks=[]
+                done=threading.Event()
+                self.drive.notify.side_effect=lambda *a:done.set()
+                def worker(method,**params):
+                    if method=='chassis.status':
+                        checks.append(self.gate.owner)
+                        return {'moving':len(checks)<3}
+                    if method=='chassis.odometry':
+                        return self.call(method,**params)
+                    return {'accepted':True}
+                self.worker.call.side_effect=worker
+                out=self.drive.dispatch(action,dict(args,confirm_motion=True))
+                self.assertEqual('moving',out['state'],out)
+                self.assertTrue(done.wait(2))
+                self.assertEqual([out['action_id']]*3,checks)
+                self.assertEqual((out['action_id'],'completed'),self.drive.notify.call_args.args[:2])
+                self.assertIsNone(self.gate.owner)
+
+    def test_new_motion_after_confirmed_servo_brake_requires_manual_recheck(self):
+        checks=[]
+        def after_brake(method,**params):
+            result=self.call(method,**params)
+            if method=='chassis.status' and params.get('servo_id'):
+                checks.append(self.gate.owner)
+                if len(checks)==2:
+                    result['moving']=True
+            return result
+        self.worker.call.side_effect=after_brake
+        done=threading.Event()
+        self.drive.notify.side_effect=lambda *a:done.set()
+        out=self.drive.dispatch('move',self.args)
+        self.assertEqual('moving',out['state'],out)
+        self.assertTrue(done.wait(2))
+        ident,status,payload,_=self.drive.notify.call_args.args
+        self.assertEqual((out['action_id'],'error'),(ident,status))
+        self.assertIn('base_stop_unconfirmed',payload['error'])
+        self.assertEqual(ident,self.gate.owner)
+        self.assertTrue(self.drive.dispatch('stop_move',{})['terminal_confirmed'])
+        self.assertEqual(1,self.writes.count('Stop'))
+        self.assertIsNone(self.gate.owner)
 
 
 class FactoryIdleTests(_ReaderFixture):
@@ -428,15 +485,7 @@ class HandoffTests(_ReaderFixture):
             return self.call(method,**params)
         self.worker.call.side_effect = worker
         args = dict(x=.1,y=0,yaw=0,confirm_motion=True,takeover_servo=True)
-        # The executor is mocked, so provide the next measured sample inline.
         with patch('cards.threading.Thread.start',autospec=True) as launch:
-            self.after_brake = False
-            original = self.snapshots.servo_snapshot
-            def refreshed(after=None):
-                if after is not None:
-                    self.sample()
-                return original(after)
-            self.snapshots.servo_snapshot = refreshed
             out=self.drive.dispatch('move_relative',args)
         self.assertEqual('moving',out['state'],out)
         self.assertEqual(1,launch.call_count)
@@ -496,8 +545,10 @@ class HandoffTests(_ReaderFixture):
 
     def test_failed_brake_latches_and_does_not_auto_retry(self):
         self.fail_brake=True
-        for _ in range(2):
-            self.assertEqual('error',self.drive.dispatch('move',self.args)['state'])
+        self.assertEqual('error',self.drive.dispatch('move',self.args)['state'])
+        again=self.drive.dispatch('move',self.args)
+        self.assertEqual('error',again['state'])
+        self.assertIn('base_servo.stop',again['error'])
         self.assertEqual(['Drive','Stop'],self.writes)
         self.assertEqual('cruzr_servo',self.gate.owner)
         self.assertTrue(self.servo.paused)
@@ -746,13 +797,13 @@ class HandoffTests(_ReaderFixture):
         self.assertEqual(before,self.servo.rejected)
         self.assertIs(previous,self.servo.last)
         self.callback(command(1))
-        self.assertEqual(before+1,self.servo.rejected)
+        self.assertEqual((before,1),(self.servo.rejected,self.servo.dropped))
         self.servo._submit(raw,time.monotonic())
-        self.assertEqual(before+2,self.servo.rejected)
+        self.assertEqual((before,2),(self.servo.rejected,self.servo.dropped))
         self.assertEqual('non_increasing_seq',self.servo.last['reason'])
         self.callback(command(2))
         self.servo._submit(json.loads(command(3).data),time.monotonic())
         self.servo.last_submit=0
         self.servo._tick()
-        self.assertEqual(before+3,self.servo.rejected)
+        self.assertEqual((before,3),(self.servo.rejected,self.servo.dropped))
         self.assertEqual(2,self.servo.last['seq'])

@@ -203,6 +203,61 @@ class CanvasTests(unittest.TestCase):
             self.assertEqual(ZERO,self.card.output)
         self.worker.call.assert_not_called()
 
+    def test_expired_and_stale_are_dropped_but_malformed_frames_are_rejected(self):
+        callback=self.activate(dry_run=False,confirm_motion=True)
+        self.worker.reset_mock()
+        msg=command(1)
+        stamp=json.loads(msg.data)['stamp_ms']
+        with patch.object(self.card.sink,'_wall_clock',return_value=stamp+201):
+            callback(msg)
+        self.assertEqual('dropped',self.card.last['verdict'])
+        self.assertIn('expired',self.card.last['reason'])
+        callback(command(2,obs_stamp_ms=time.time()*1000-501))
+        self.assertEqual('dropped',self.card.last['verdict'])
+        self.assertIn('observation',self.card.last['reason'])
+        callback(command(3,units={'linear':'cm/s','angular':'rad/s'}))
+        self.assertEqual('rejected',self.card.last['verdict'])
+        callback(command(4,x=10.))
+        self.assertEqual('rejected',self.card.last['verdict'])
+        info=self.card.dispatch('info',{})
+        self.assertEqual((4,0,2,2),(info['received'],info['applied'],info['dropped'],info['rejected']))
+        self.assertIsNone(self.card.last_seq)
+        self.worker.call.assert_not_called()
+
+    def test_early_zero_expiring_between_preview_and_submit_is_counted_once(self):
+        callback=self.activate(dry_run=False,confirm_motion=True)
+        self.worker.reset_mock()
+        msg=command(2,x=0,w=0)
+        stamp=json.loads(msg.data)['stamp_ms']
+        sink=self.card.sink
+        with patch.object(sink,'_wall_clock',side_effect=[stamp,stamp+201]), \
+             patch.object(sink,'validate',wraps=sink.validate) as preview, \
+             patch.object(sink,'submit',wraps=sink.submit) as submit:
+            callback(msg)
+        self.assertEqual(1,preview.call_count)
+        self.assertEqual(1,submit.call_count)
+        info=self.card.dispatch('info',{})
+        self.assertEqual((1,0,1,0),(info['received'],info['applied'],info['dropped'],info['rejected']))
+        self.assertEqual('dropped',info['last']['verdict'])
+        self.assertIsNone(self.card.last_seq)
+        self.worker.call.assert_not_called()
+
+    def test_delayed_inbox_and_out_of_order_pending_each_drop_one(self):
+        callback=self.activate(dry_run=False,confirm_motion=True)
+        self.worker.reset_mock()
+        msg=command(9)
+        stamp=json.loads(msg.data)['stamp_ms']
+        callback(msg)
+        callback(command(8))
+        self.assertEqual('dropped',self.card.last['verdict'])
+        self.assertEqual('out_of_order_pending_seq',self.card.last['reason'])
+        with patch.object(self.card.sink,'_wall_clock',return_value=stamp+201):
+            self.card._tick()
+        info=self.card.dispatch('info',{})
+        self.assertEqual((2,0,2,0),(info['received'],info['applied'],info['dropped'],info['rejected']))
+        self.assertIn('expired',info['last']['reason'])
+        self.worker.call.assert_not_called()
+
     def test_slew_between_valid_vectors_can_exceed_circular_limit(self):
         callback = self.activate(dry_run=False,confirm_motion=True)
         # Both endpoints have norm < .8. Independent .03 steps visit
@@ -218,15 +273,15 @@ class CanvasTests(unittest.TestCase):
         self.assertEqual((0,1,1),(self.card.applied,self.card.rejected,self.card.last_seq))
         callback(invalid_step)
         self.assertEqual('non_increasing_seq',self.card.last['reason'])
-        self.assertEqual((0,2),(self.card.applied,self.card.rejected))
+        self.assertEqual((0,1,1),(self.card.applied,self.card.rejected,self.card.dropped))
         callback(command(2,x=0,w=0))
-        self.assertEqual((1,2,2),(self.card.applied,self.card.rejected,self.card.last_seq))
+        self.assertEqual((1,1,1,2),(self.card.applied,self.card.rejected,self.card.dropped,self.card.last_seq))
         self.assertEqual(ZERO,self.card.output)
         self.worker.call.assert_not_called()
         self.card.last_submit=0
         callback(command(3))
         self.card._tick()
-        self.assertEqual((2,2,3),(self.card.applied,self.card.rejected,self.card.last_seq))
+        self.assertEqual((2,1,1,3),(self.card.applied,self.card.rejected,self.card.dropped,self.card.last_seq))
         self.assertEqual(['chassis.drive'],[c.args[0] for c in self.worker.call.call_args_list])
 
     def test_axis_cancel_holds_and_invalidates_pending_even_if_slew_is_rejected(self):
@@ -411,6 +466,7 @@ class CanvasTests(unittest.TestCase):
         self.assertEqual(0,info['accepted_drive_calls'])
         self.assertFalse(info['stop_confirmed'])
         self.assertIn('drive_expired', info['error'])
+        self.assertEqual((1,0),(info['applied'],info['rejected']))
         self.assertIsNotNone(self.card.gate.owner)
         self.assertEqual('error',self.card.dispatch('resume',{'confirm_motion':True})['state'])
         self.assertIn('drive_expired',self.card.dispatch('info',{})['error'])

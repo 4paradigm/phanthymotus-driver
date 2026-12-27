@@ -250,9 +250,9 @@ class BaseDrivePlugin:
                 self._session = None
             self.gate.release(ident)
 
-    def _stationary(self):
-        if self._session is None:
-            return self._worker.call('chassis.status').get('moving') is False
+    def _verify_servo_stop(self):
+        # An ordered brake already proved a stop. Any later disagreement
+        # or missing axis invalidates it and needs an explicit operator check.
         status = self._worker.call('chassis.status',servo_id=self._session,write_seq=self._write_seq)
         measured = status.get('measured')
         if (status.get('moving') is not False or status.get('servo_id') != self._session
@@ -260,6 +260,18 @@ class BaseDrivePlugin:
                 or any(type(measured.get(k)) not in (int,float) or measured[k] != 0 for k in ('vx','vy','wz'))):
             raise WorkerError('base_stop_unconfirmed')
         return True
+
+    def _wait_stationary(self):
+        if self._session is not None:
+            self._verify_servo_stop()
+            return
+        # A legacy Stop receipt only acknowledges the request. Wait for the
+        # original five-second settling window without issuing another Stop.
+        deadline = time.monotonic()+5
+        while self._worker.call('chassis.status').get('moving') is not False:
+            if time.monotonic() >= deadline:
+                raise WorkerError('stop_not_confirmed')
+            time.sleep(.05)
 
     def _stop_hardware(self, owner):
         # Serialize with drive, but never block lifecycle cancellation on I/O.
@@ -281,7 +293,7 @@ class BaseDrivePlugin:
             if self._braked:
                 # The receipt avoids duplicate brake writes only. It cannot
                 # establish that the base is stationary at this later instant.
-                return {'accepted':True},self._stationary()
+                return {'accepted':True},self._verify_servo_stop()
             self._write_seq += 1
             try:
                 result = self._worker.call('chassis.stop',if_driver_owned=True,
@@ -292,7 +304,7 @@ class BaseDrivePlugin:
                 self._brake_failed = True
                 raise
             self._braked = True
-            return result,self._stationary()
+            return result,self._verify_servo_stop()
         finally:
             self._io_lock.release()
 
@@ -454,11 +466,7 @@ class BaseDrivePlugin:
                 timing = self._drive(ident, cancelled, velocity)
                 cancelled.wait(min(self._watchdog_ms / 3000.0, max(0, deadline-time.monotonic())))
             self._stop_hardware(ident)
-            stationary_deadline = time.monotonic() + 5
-            while not self._stationary():
-                if time.monotonic() >= stationary_deadline:
-                    raise WorkerError("stop_not_confirmed")
-                time.sleep(0.05)
+            self._wait_stationary()
             status = "cancelled" if cancelled.is_set() else "completed"
             self._release_motion(ident)
         except Exception as exc:
@@ -536,11 +544,7 @@ class BaseDrivePlugin:
                 timing=self._drive(ident, cancelled, velocity)
                 cancelled.wait(self._watchdog_ms/3000.)
             self._stop_hardware(ident)
-            until=time.monotonic()+5
-            while not self._stationary():
-                if time.monotonic()>until:
-                    raise RuntimeError('stop_not_confirmed')
-                time.sleep(.05)
+            self._wait_stationary()
             status='cancelled' if cancelled.is_set() else 'completed'
             result={'target':{'x_m':target[0],'y_m':target[1],'yaw_deg':math.degrees(target[2])}}
             self._release_motion(ident)
