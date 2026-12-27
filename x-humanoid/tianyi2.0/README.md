@@ -610,6 +610,17 @@ Official references: [platform and heartbeat API](https://developer.slamtec.com/
 
 ## Head servo card
 
+**头部接线与排错**。天轶 `head_servo` 只接 Navi 端口 2 的
+`head_cmd`（`control/head_velocity`）。旧流程若使用主输出 `cmd` 控头，
+需改接端口 2。先保持空跑，启动后用 `info` 核对话题和 `counts.accepted`。
+传入 `input_topics` 时只能有一路，同时传 `input_topic` 时必须一致。多路、
+冲突或以 `/navi/cmd` 结尾的接线会在启动工作进程前报错。
+自定义话题也会拒绝 Navi 主输出 `mcp__actucore__navi` 和显式冲突的
+坐标系或资源，原因见 `last.reason`。头部描述回显可省略，声明时
+`frame` 和 `frame_id` 应为 `head_link`，资源应为 `head`。
+名称检查只能拦截已知错接。若转发端同时更换话题、改写来源并省略目标信息，
+单凭纯偏航数值无法判断它要控制哪个部位。
+
 `head_servo` is a continuous angular-velocity actuator for Tianyi 2.0's head
 (`head_link`, domain-42 `control/head_velocity` input -> domain-0 `/head/cmd_pos`
 position increments). It accepts `motus.control/1` `twist` messages using `wy`
@@ -621,9 +632,13 @@ position increments). It accepts `motus.control/1` `twist` messages using `wy`
   head motion occurs until `dry_run: false` is explicitly set in `start` or
   `config`.
 - **Lifecycle & arbitration**: bundle startup is inert; only MCP/canvas `start`
-  with an explicit `input_topic` (wired from a `control/head_velocity` producer
-  such as `navi` port 2) subscribes to the stream—unwired `start` fails closed
-  without falling back to a hardcoded topic. `head_servo` and
+  with one explicit `control/head_velocity` stream subscribes. A single
+  `input_topics` entry and `input_topic` must agree if both are supplied.
+  Use Navi port 2 (`head_cmd`). Rewire legacy port 0 setups. The card rejects
+  `/navi/cmd` suffixes at start and the current Navi port 0 source even on
+  custom topics. Optional frame and resource declarations must agree with
+  `head_link` and `head`. These checks cannot distinguish unlabeled yaw
+  commands if a relay changes both topic and source. `head_servo` and
   `head` / `head_gesture` share atomic bidirectional arbitration: active head
   gestures block `head_servo` start/resume, and a running `head_servo` blocks
   discrete head/gesture motions until paused or stopped.

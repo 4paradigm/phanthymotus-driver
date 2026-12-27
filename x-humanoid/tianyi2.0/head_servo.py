@@ -19,6 +19,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 import threading
 import time
 
@@ -137,6 +138,50 @@ def build_descriptor(hz: float = DEFAULT_HZ, max_wy: float = DEFAULT_MAX_WY,
 
 def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
+
+
+def _validated_input_topic(args: dict) -> str:
+    """Validate the same wiring before spawning a worker and before subscribing."""
+    topic = args.get("input_topic")
+    if "input_topics" in args:
+        topics = args["input_topics"]
+        if not isinstance(topics, list) or len(topics) != 1:
+            raise ValueError("input_topics must contain one control/head_velocity topic")
+        if "input_topic" in args and topic != topics[0]:
+            raise ValueError("input_topic and input_topics disagree")
+        topic = topics[0]
+    if not isinstance(topic, str) or not topic.strip():
+        raise ValueError("input_topic is required; connect a control/head_velocity source")
+    topic = topic.strip()
+    if not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", topic):
+        raise ValueError("input_topic must be an absolute ROS topic")
+    if topic.endswith("/navi/cmd"):
+        raise ValueError("input_topic must use Navi head_cmd, not the chassis cmd port")
+    return topic
+
+
+def _head_stream_problem(payload) -> str | None:
+    if not isinstance(payload, dict):
+        return "head command must be an object"
+    # Both Navi outputs can be identical yaw-only twists. The port 0 source
+    # is a veto on custom topics between descriptor echoes, never a grant.
+    if payload.get("source") == "mcp__actucore__navi":
+        return "Navi cmd cannot drive the head; connect head_cmd"
+    echo = payload.get("control_interface", {})
+    if not isinstance(echo, dict):
+        return "control_interface must be an object"
+    for prefix, fields in (("", payload), ("control_interface.", echo)):
+        for key in ("frame", "frame_id"):
+            if key in fields and fields[key] != "head_link":
+                return f"{prefix}{key} must match head_link"
+        if "resource" in fields and fields["resource"] != "head":
+            return f"{prefix}resource must target the head"
+        groups = fields.get("groups", [])
+        if not isinstance(groups, list) or any(
+                not isinstance(group, dict) or group.get("resource", "head") != "head"
+                for group in groups):
+            return f"{prefix}groups must target the head"
+    return None
 
 
 class HeadServoPlugin:
@@ -444,22 +489,10 @@ class HeadServoPlugin:
         return sink
 
     def _start(self, args: dict) -> dict:
-        raw_topic = args.get("input_topic")
-        topic = raw_topic.strip() if isinstance(raw_topic, str) else ""
-        if not topic:
-            topics = args.get("input_topics")
-            if isinstance(topics, list) and topics and isinstance(topics[0], str):
-                topic = topics[0].strip()
-        if not topic:
-            return {
-                "state": "error",
-                "error": "input_topic is required; connect a control/head_velocity source",
-            }
-        if not topic.startswith("/"):
-            return {
-                "state": "error",
-                "error": "input_topic must be an absolute ROS topic",
-            }
+        try:
+            topic = _validated_input_topic(args)
+        except ValueError as exc:
+            return {"state": "error", "error": str(exc)}
 
         with self._lock:
             if self._running:
@@ -794,6 +827,12 @@ class HeadServoPlugin:
             err = self._safety_check(time.monotonic())
             if err:
                 self._handle_safety_block(err, sink=sink)
+                return
+            problem = _head_stream_problem(payload)
+            if problem:
+                self._counts["rejected"] += 1
+                self._last_error = problem
+                self._last = {"verdict": "REJECTED", "reason": problem}
                 return
             outcome = sink.submit(payload)
             if outcome.applied:

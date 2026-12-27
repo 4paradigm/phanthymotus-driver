@@ -81,7 +81,8 @@ def _twist_msg(wy, wz, seq=1, now_ms=None, vx=0.0):
         "obs_stamp_ms": ts,
         "ttl_ms": 200,
         "priority": 50,
-        "source": "mcp__actucore__navi",
+        # Navi._step_head (port 2). Port 0 is exercised as a miswire below.
+        "source": "mcp__actucore__navi_head",
         "mode": "twist",
         "dof": 6,
         "values": [vx, 0.0, 0.0, 0.0, wy, wz],
@@ -152,6 +153,67 @@ def test_start_requires_input_topic_and_accepts_input_topics(monkeypatch):
     assert started["topic_in"] == [{"topic": TEST_INPUT_TOPIC, "format": "control/head_velocity"}]
     assert plugin.dispatch("stop", {})["state"] == "idle"
     assert plugin._info()["topic_in"] == [{"format": "control/head_velocity"}]
+
+
+@pytest.mark.parametrize("args", [
+    {"input_topic": "/actucore/navi/cmd"},
+    {"input_topics": ["/robot/navi/cmd"]},
+    {"input_topics": ["/actucore/navi/cmd", TEST_INPUT_TOPIC]},
+    {"input_topics": [TEST_INPUT_TOPIC, "/actucore/navi/cmd"]},
+    {"input_topic": TEST_INPUT_TOPIC, "input_topics": ["/actucore/navi/cmd"]},
+    {"input_topic": "/actucore/navi/cmd", "input_topics": [TEST_INPUT_TOPIC]},
+    {"input_topic": TEST_INPUT_TOPIC, "input_topics": []},
+    {"input_topic": None, "input_topics": [TEST_INPUT_TOPIC]},
+    {"input_topic": TEST_INPUT_TOPIC, "input_topics": TEST_INPUT_TOPIC},
+])
+def test_head_rejects_miswiring_before_subscription_or_worker_spawn(monkeypatch, args):
+    plugin = _make_plugin()
+    _, facade, spawned = _make_fake_process_facade(monkeypatch)
+    opened = []
+    monkeypatch.setattr(plugin, "_open_ros", opened.append)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    for card in (plugin, facade):
+        result = card.dispatch("start", dict(args, dry_run=False))
+        assert result["state"] == "error" and "input_topic" in result["error"]
+        assert card.dispatch("info", {})["dry_run"] and not card.reserves_head()
+    assert opened == spawned == []
+
+
+@pytest.mark.parametrize("extra", [
+    {"source": "mcp__actucore__navi"},
+    {"source": "mcp__actucore__navi", "control_interface": {"frame": "base_link"}},
+    {"source": "custom", "control_interface": {"groups": [{"resource": "base"}]}},
+    {"control_interface": {"groups": [{"resource": "head"}, {"resource": "base"}]}},
+    {"control_interface": {"frame": "base_link"}},
+    {"control_interface": {"frame": "head_link", "frame_id": "base_link"}},
+    {"frame": "head_link", "frame_id": "base_link"},
+    {"frame": "base_link", "control_interface": {"frame": "head_link"}},
+    {"resource": "base"},
+    {"control_interface": None},
+    {"control_interface": {"groups": [None]}},
+])
+def test_head_blocks_chassis_yaw_before_arbitration_or_motor_publish(monkeypatch, extra):
+    plugin = _make_plugin(dry_run=False)
+    plugin._cmd_pub, writes = _install_fake_bodyctrl(monkeypatch)
+    monkeypatch.setattr(plugin, "_open_ros", lambda _topic: None)
+    monkeypatch.setattr(plugin, "_start_watchdog", lambda: None)
+    topic = "/custom/velocity"
+    assert plugin.dispatch("start", {"input_topic": topic, "input_topics": [topic]})["state"] == "running"
+    plugin._on_head_status(_status_msg())
+    plugin._on_power_status(_power_msg())
+    msg = _twist_msg(0.0, 0.2)
+    plugin._on_message(types.SimpleNamespace(data=json.dumps(dict(msg, **extra))))
+    assert plugin._last["verdict"] == "REJECTED" and plugin._last["reason"]
+    assert plugin._counts["rejected"] == 1 and plugin._counts["accepted"] == 0
+    assert not writes and plugin._sink.stats()["holder"] is None
+
+    for seq, source in enumerate(("mcp__actucore__navi_head", "custom"), 1):
+        good = dict(msg, seq=seq, source=source)
+        if seq == 1:
+            good["control_interface"] = HS.build_descriptor()
+        plugin._on_message(types.SimpleNamespace(data=json.dumps(good)))
+        assert len(writes) == seq and writes[-1].cmds[2].pos > 0
+    plugin.stop()
 
 
 def test_control_sink_rejects_linear_vx_and_accepts_wy_wz():
