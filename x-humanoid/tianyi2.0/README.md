@@ -216,7 +216,9 @@ can be used as a precision target. This follows the upstream
 
 普通 `twist` 命令无需携带顶层坐标系或描述回显。若显式声明，顶层和周期回显中的 `frame`、`frame_id` 需符合 `base_link`，仅顶层 `frame` 兼容旧值 `body`。单位应为米/秒、弧度/秒、秒。与底盘协议、模式、轴数、轴序或单位冲突的回显会被拒绝。
 
-共享库沿用 [AS2-W #1062 的 8cd503a2](https://github.com/4paradigm/phanthymotus-driver/pull/1062/commits/8cd503a2122c62a2f77a9bf337e60dc55fbb343e) 中的 `common/control/sink.py` 和 `tests/test_control_sink.py`，两文件内容一致，默认行为未变。天轶显式启用 `reject_raw_bounds=True`，用 `validate` 先核对原始速度，再应用本机型 `wz_limit` 和仅转向设置。暂停、恢复及需要停车的配置变更通过 `rearm` 更新命令时间下限。协议结构、数值类型或有效期错误优先报告为 `REJECTED`，即使消息同时早于切换时间。通过这些检查的旧会话帧记为 `DROPPED`。无效帧不会触发动作或续期。
+共享库沿用 [AS2-W #1062 的 8cd503a2](https://github.com/4paradigm/phanthymotus-driver/pull/1062/commits/8cd503a2122c62a2f77a9bf337e60dc55fbb343e) 中的 `common/control/sink.py` 和 `tests/test_control_sink.py`，两文件内容一致，默认行为未变。天轶显式启用 `reject_raw_bounds=True`，用 `validate` 先核对原始速度，再应用本机型 `wz_limit` 和仅转向设置。暂停、恢复及需要停车的配置变更通过 `rearm` 更新命令时间下限。
+
+旧帧若同时存在协议结构、数值类型或有效期错误，优先报告该错误。若旧帧的原始速度超出当前描述的上下限，`last.reason` 会同时给出首个越界轴、请求值、允许范围和旧帧原因。以上两种情况均记一次 `REJECTED`。只因早于切换时间而失效的帧记为 `DROPPED`。无效帧不会触发动作或续期。
 
 `loco_servo` is a separate actuator for an incoming `control/velocity` stream.
 Its `start` action requires an explicit `input_topic` (or `input_topics`) wired
@@ -243,7 +245,11 @@ restriction does not claim lateral motion has been validated on the chassis.
 Configured operating caps default to 0.3 m/s and 1.0 rad/s, not vendor maximum
 ratings. Non-finite values, unsupported axes and out-of-range commands are
 rejected. `ControlSink` checks the schema, TTL, observation age, sequence and
-source priority. Rejected/stale messages never feed the watchdog.
+source priority. A frame that predates a session transition and exceeds a
+raw axis bound counts once as `REJECTED`. Its `last.reason` reports the
+first offending axis, requested value, current bounds and timestamp issue.
+A frame refused only for predating the transition counts as `DROPPED`.
+Neither case renews the watchdog.
 
 The control descriptor declares the measured navigation-posture footprint as
 `half_width: 0.275` m (`0.55` m overall width, source `measured`). Navi owns the

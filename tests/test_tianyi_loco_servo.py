@@ -481,6 +481,46 @@ def test_navi_old_frame_keeps_contract_error_and_rejection_count(setup, invalid)
     assert servo._counts["accepted"] == 1 and any(servo._backend.messages[-1])
 
 
+@pytest.mark.parametrize("boundary,axis,value", [
+    ("start", 5, 5.0), ("resume", 5, -5.0), ("start", 1, .01),
+    ("config", 0, .2), ("config", 0, -.2),
+])
+def test_navi_old_frame_reports_raw_bounds_without_claiming_sequence(setup, boundary, axis, value):
+    servo = setup.create(wz_limit=.1)
+    assert servo.dispatch("start", {"input_topic": "/navi/cmd"})["state"] == "running"
+    if boundary == "resume":
+        assert servo.dispatch("pause", {})["state"] == "paused"
+        setup.clock.advance()
+        assert servo.dispatch("resume", {})["state"] == "running"
+    elif boundary == "config":
+        setup.clock.advance()
+        assert servo.dispatch("config", {"speed_preset": "slow"})["ok"]
+    before = list(servo._backend.messages)
+    values = [0.] * 6
+    values[axis] = value
+    send(servo, command(setup, values, seq=7, priority=99))
+    assert servo._last["verdict"] == "REJECTED"
+    desc = servo._parsed_descriptor
+    reason = servo._last["reason"]
+    assert f"axis {axis}: {desc.joint_names[axis]} at {value}" in reason
+    assert f"outside [{desc.lower[axis]}, {desc.upper[axis]}]" in reason
+    assert "predates start/resume/config" in reason
+    assert servo._counts["rejected"] == servo._sink.counters["rejected"] == 1
+    assert servo._counts["dropped"] == servo._counts["accepted"] == 0
+
+    # An inclusive endpoint is legal even if the local turn cap is smaller.
+    values[axis] = desc.upper[axis] if value > 0 else desc.lower[axis]
+    send(servo, command(setup, values, seq=7, priority=99))
+    assert servo._last == {"verdict": "DROPPED", "reason": "command predates start/resume/config"}
+    assert servo._counts["dropped"] == 1 and servo._counts["accepted"] == 0
+    assert servo._counts["rejected"] == servo._sink.counters["rejected"] == 1
+    assert servo._backend.messages == before and servo._sink.stats()["holder"] is None
+    setup.clock.advance()
+    send(servo, command(setup, [0, 0, 0, 0, 0, .2], seq=7))
+    assert servo._counts["accepted"] == 1
+    assert servo._backend.messages[len(before):] == [[0, 0, 0, 0, 0, .1]]
+
+
 @pytest.mark.parametrize("boundary", ["start", "resume", "config"])
 def test_navi_old_frame_verdict_does_not_depend_on_sink_prose(setup, monkeypatch, boundary):
     servo = setup.create()

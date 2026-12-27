@@ -12,7 +12,7 @@ import math
 import threading
 import time
 
-from common.control import SCHEMA, ControlSink, parse_descriptor
+from common.control import SCHEMA, ControlSink, Outcome, Verdict, parse_descriptor
 from servo_ipc import next_stamp_ms, validated_input_topic, velocity_stream_problem
 from slamtec_velocity import (ChassisBusy, CommandLeaseExpired,
                               SlamtecVelocityBackend, StaleVelocityCommand)
@@ -645,27 +645,38 @@ class LocoServoPlugin:
         if self._inbox.put(message, generation, received_at):
             self._controller_wake.set()
 
-    def _old_session_frame(self, command):
+    def _old_session_diagnostic(self, command):
         # Diagnostic classification only. The sink checks the twist envelope
         # and TTL before its timestamp floor. Never hide those failures under
         # DROPPED or infer their type from a human-readable reason.
         if not isinstance(command, dict):
-            return False
+            return None
         stamp = command.get("stamp_ms")
         if type(stamp) not in (int, float) or not stamp < self._session_floor_ms:
-            return False
+            return None
         descriptor = self._parsed_descriptor
         values, ttl = command.get("values"), command.get("ttl_ms")
         if (command.get("schema") != SCHEMA or command.get("mode") != descriptor.mode
                 or command.get("dof") != descriptor.dof
                 or not isinstance(values, list) or len(values) != descriptor.dof
                 or not isinstance(command.get("source"), str) or not command["source"]):
-            return False
+            return None
         try:
-            return (all(type(v) in (int, float) and math.isfinite(v) for v in (stamp, ttl, *values))
-                    and 0 < ttl <= CANCEL_AFTER_MS)
+            if not (all(type(v) in (int, float) and math.isfinite(v) for v in (stamp, ttl, *values))
+                    and 0 < ttl <= CANCEL_AFTER_MS):
+                return None
         except OverflowError:
-            return False
+            return None
+
+        # The sink stops at the floor before checking bounds. Report both
+        # faults using the active descriptor, before any local turn cap.
+        reason = "command predates start/resume/config"
+        for i, value in enumerate(values):
+            lo, hi = descriptor.lower[i], descriptor.upper[i]
+            if not lo <= value <= hi:
+                return Outcome(Verdict.REJECTED,
+                               f"{descriptor.joint_names[i]} at {value} outside [{lo}, {hi}], {reason}")
+        return Outcome(Verdict.DROPPED, reason)
 
     def _process_message(self, message, generation=None, received_at=None):
         with self._lock:
@@ -675,14 +686,15 @@ class LocoServoPlugin:
             self._counts["received"] += 1
             try:
                 command = json.loads(message.data)
-                # Check the original yaw before the optional turn cap can hide
-                # a hard-limit violation. Only submit may claim the channel.
-                # Always validate the unmodified command. Tianyi accounts for
-                # old-session traffic locally, without a second sink rejection.
-                predates = self._old_session_frame(command)
-                refused = self._sink.validate(command, record_rejection=not predates)
+                # Always validate the original command. Only a plain old-frame
+                # drop is counted locally without a sink rejection.
+                diagnostic = self._old_session_diagnostic(command)
+                old_only = diagnostic is not None and diagnostic.verdict is Verdict.DROPPED
+                refused = self._sink.validate(command, record_rejection=not old_only)
                 if refused is not None:
-                    self._record_refusal(refused, predates=predates)
+                    if diagnostic is not None and refused.verdict is Verdict.REJECTED:
+                        refused = diagnostic
+                    self._record_refusal(refused)
                     return
                 problem = self._velocity_stream_problem(command)
                 if problem:
@@ -815,12 +827,9 @@ class LocoServoPlugin:
                 self._hold()
                 self._record("ERROR", str(exc))
 
-    def _record_refusal(self, outcome, *, predates=False):
+    def _record_refusal(self, outcome):
         verdict = outcome.verdict.name
         reason = outcome.reason
-        # The sink already refused the message. Its wording may change.
-        if verdict == "REJECTED" and predates:
-            verdict, reason = "DROPPED", "command predates start/resume/config"
         self._counts["dropped" if verdict == "DROPPED" else "rejected"] += 1
         # Preserve the axis index in existing diagnostics alongside the sink's
         # named velocity and limits. No limit decisions depend on this text.
