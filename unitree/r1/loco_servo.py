@@ -348,6 +348,8 @@ class LocoServoPlugin:
         self._lock = getattr(loco_plugin, "base_lock", None) or threading.RLock()
         self._shutdown = False
         self._stop_fault = False
+        # A nonzero servo write was acknowledged and has no confirmed brake.
+        # This is command ownership, never a measurement of chassis motion.
         self._active = False
         self._since_ms = 0
         self._lease_end_ms = 0
@@ -508,9 +510,11 @@ class LocoServoPlugin:
         changed = {k: args[k] for k in self._TOGGLES
                    if k in args and args[k] != getattr(self, "_" + k)}
         if changed:
-            if self._running and not self._paused and not self._dry_run:
-                if not self._hold():
-                    return self._fault_reply()
+            # dispatch and _on_message share the chassis lock. A pending write
+            # finishes first, and an unconfirmed write already requests a brake
+            # in _apply. _toggle_error rejects any resulting brake fault.
+            if self._active and not self._hold():
+                return self._fault_reply()
             for key, value in changed.items():
                 setattr(self, "_" + key, value)
             self._rearm(strict_after=True)

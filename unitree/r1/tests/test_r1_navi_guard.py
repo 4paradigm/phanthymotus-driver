@@ -196,6 +196,60 @@ def test_sdk_failure_is_not_an_applied_velocity():
     assert card._info()["last"]["verdict"] == "REFUSED"
 
 
+@pytest.mark.parametrize("history", ["unused", "rejected", "zero", "write_timeout"])
+def test_config_without_an_outstanding_velocity_never_writes(history, clock):
+    card, client = open_card()
+    if history == "rejected":
+        card._on_message(frame(vx=9.))
+    elif history == "zero":
+        card._on_message(frame())
+        card._on_message(frame(2, vx=0.))
+    elif history == "write_timeout":
+        client.SetVelocity.side_effect = TimeoutError()
+        card._on_message(frame())
+    expected = int(history in ("zero", "write_timeout"))
+    assert client.SetVelocity.call_count == client.StopMove.call_count == expected
+    client.StopMove.return_value = 9
+    queued = frame(3, vx=0., wz=.6)
+    assert card.dispatch("config", {"rotate_only": True, "require_standing": False})["ok"]
+    card._on_message(queued)
+    assert card._info()["last"]["verdict"] == "REFUSED"
+    assert not card._info()["stop_fault"]
+    assert client.SetVelocity.call_count == client.StopMove.call_count == expected
+    # A manual stop remains a real brake request even before the first motion.
+    assert card.dispatch("stop", {})["code"] == "STOP_UNCONFIRMED"
+    assert client.StopMove.call_count == expected + 1
+    assert not card.dispatch("config", {"rotate_only": False})["ok"]
+
+
+@pytest.mark.parametrize("ret", [0, 3104])
+def test_config_waits_for_first_live_write_and_brake_result(ret, clock):
+    card, client = open_card()
+    waiting = threading.Event()
+    replies = []
+
+    def change_config():
+        waiting.set()
+        replies.append(card.dispatch("config", {"dry_run": True}))
+
+    edit = threading.Thread(target=change_config)
+
+    def write(*args):
+        edit.start()
+        assert waiting.wait(timeout=2)
+        return ret
+
+    client.SetVelocity.side_effect = write
+    client.StopMove.return_value = 9
+    card._on_message(frame())
+    edit.join(timeout=2)
+    assert not edit.is_alive()
+    assert replies[0]["code"] == "STOP_UNCONFIRMED"
+    assert card._info()["last_ret"] == ret
+    assert not card._info()["dry_run"]
+    client.StopMove.assert_called_once()
+
+
 def test_live_dry_handoff_brakes_and_discards_pre_resume_frames(clock):
     card, client = open_card()
     card._on_message(frame())
@@ -658,6 +712,18 @@ def test_observation_lease_also_has_a_floor(clock):
     card._on_message(frame(obs_stamp_ms=int(time.time()*1000)-400))
     client.SetVelocity.assert_not_called()
     assert "有效期" in card._info()["last"]["reason"]
+
+
+@pytest.mark.parametrize("age, allowed", [(349, True), (350, True), (351, False)])
+def test_observation_must_cover_the_full_minimum_velocity_lease(age, allowed, clock):
+    card, client = open_card()
+    assert card._interface()["rate"]["max_obs_age_ms"] == 500
+    card._on_message(frame(obs_stamp_ms=int(time.time() * 1000) - age))
+    if allowed:
+        assert client.SetVelocity.call_args.args[-1] == pytest.approx((500-age) / 1000)
+    else:
+        client.SetVelocity.assert_not_called()
+        assert "149.0 ms" in card._info()["last"]["reason"]
 
 
 @pytest.mark.parametrize("busy", [True, False])
