@@ -981,10 +981,41 @@ class ObstaclesAvoidPlugin:
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy):
         self._proxy = rpc_proxy
         self._claimed = False
+        self._takeover_lock = threading.Lock()
+        self._last_take_control = None
 
     def motion_busy(self):
         # No release acknowledgment is provided by this plugin.
         return self._claimed
+
+    def motion_blocker(self):
+        if not self._claimed:
+            return None
+        receipt = self._last_take_control
+        return receipt["message"] if receipt else "已请求避障移动，尚无控制权释放回执"
+
+    def _take_control(self):
+        # Serialize receipts, but keep diagnostics and manual brakes off this
+        # lock. A lost reply cannot establish who holds control.
+        with self._takeover_lock:
+            self._claimed = True
+            self._last_take_control = {"api_control": None, "ret": None,
+                                       "message": "正在等待避障接管回执，控制权未知"}
+            try:
+                code = self._proxy.OA_UseRemoteCommandFromApi(True)
+            except Exception as exc:
+                code = None
+                detail = f"接口异常 {type(exc).__name__}"
+            else:
+                detail = f"返回 {code}" if type(code) is int else "返回码无效"
+            ret = code if type(code) is int else -1
+            if ret == 0:
+                message = "避障接管已确认，尚无控制权释放回执"
+            else:
+                message = f"避障接管未确认，OA_UseRemoteCommandFromApi {detail}，控制权未知"
+            self._last_take_control = {"ret": ret, "api_control": True if ret == 0 else None,
+                                       "message": message}
+            return self._last_take_control.copy()
 
     def get_tool(self) -> dict:
         return {
@@ -1037,11 +1068,12 @@ class ObstaclesAvoidPlugin:
             return {"ret": ret, "enabled": False}
         elif action == "get_status":
             code, enabled = self._proxy.OA_SwitchGet()
-            return {"ret": code, "enabled": enabled}
+            # The switch RPC does not query API ownership.
+            receipt = self._last_take_control
+            return {"ret": code, "enabled": enabled,
+                    "last_take_control": receipt.copy() if receipt else None}
         elif action == "take_control":
-            self._claimed = True
-            ret = self._proxy.OA_UseRemoteCommandFromApi(True)
-            return {"ret": ret, "api_control": True}
+            return self._take_control()
         elif action == "move":
             self._claimed = True
             vx   = max(-1.5,  min(1.5,  float(args.get("vx",   0))))

@@ -656,6 +656,81 @@ def test_manual_control_cannot_run_concurrently_with_live_start(rig):
     assert pending_call()["state"] == "error"
 
 
+@pytest.mark.parametrize("reply, code, confirmed, detail", [
+    (0, 0, True, "接管已确认"),
+    (3104, 3104, None, "3104"),
+    (3105, 3105, None, "3105"),
+    (False, -1, None, "无效"),
+    (None, -1, None, "无效"),
+    (OSError("transport"), -1, None, "OSError"),
+])
+def test_avoidance_take_control_receipt_and_servo_blocker(rig, reply, code, confirmed, detail):
+    r = rig
+    sample(r)
+    sample(r)
+    proxy = r.app._rpc_proxy
+    proxy.OA_UseRemoteCommandFromApi.side_effect = [reply]
+    proxy.OA_SwitchGet.return_value = (0, True)
+    assert "obstacles_avoid" not in r.info()["base_blockers"]
+    receipt = r.app.dispatch("obstacles_avoid", {"action": "take_control"})
+    assert receipt["api_control"] is confirmed and receipt["ret"] == code
+    assert detail in receipt["message"]
+    if confirmed is None:
+        assert "接管未确认" in receipt["message"]
+    else:
+        assert "释放" in receipt["message"]
+    # An enabled switch and a healthy status RPC do not confirm a takeover
+    # or release. Keep the two receipts distinct.
+    status = r.app.dispatch("obstacles_avoid", {"action": "get_status"})
+    assert status["ret"] == 0 and status["enabled"] is True
+    assert status["last_take_control"] == receipt
+    assert r.info()["base_blockers"]["obstacles_avoid"] == receipt["message"]
+    assert r.dispatch("stop")["state"] == "idle"
+    result = r.dispatch("start", input_topic=TOPIC, dry_run=False)
+    assert result["state"] == "error" and receipt["message"] in result["message"]
+    assert not r.module._clients.called and not r.sdk.mock_calls
+    assert proxy.mock_calls == [call.OA_UseRemoteCommandFromApi(True), call.OA_SwitchGet()]
+
+
+def test_avoidance_take_control_in_flight_is_unconfirmed(rig):
+    r = rig
+    started, finish = threading.Event(), threading.Event()
+    def request(flag):
+        started.set()
+        assert finish.wait(3)
+        return 3104
+    proxy = r.app._rpc_proxy
+    proxy.OA_UseRemoteCommandFromApi.side_effect = request
+    received = {}
+    def take_control():
+        received.update(r.app.dispatch("obstacles_avoid", {"action": "take_control"}))
+    worker = threading.Thread(target=take_control)
+    worker.start()
+    try:
+        assert started.wait(1)
+        assert "等待" in r.info()["base_blockers"]["obstacles_avoid"]
+        assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    finally:
+        finish.set()
+        worker.join(1)
+    assert not worker.is_alive() and received["api_control"] is None
+    assert "3104" in r.info()["base_blockers"]["obstacles_avoid"]
+    assert proxy.mock_calls == [call.OA_UseRemoteCommandFromApi(True)]
+
+
+def test_avoidance_move_does_not_confirm_takeover(rig):
+    r = rig
+    proxy = r.app._rpc_proxy
+    proxy.OA_Move.return_value = 0
+    proxy.OA_SwitchGet.return_value = (0, True)
+    assert r.app.dispatch("obstacles_avoid", {"action": "move", "vx": .1})["ret"] == 0
+    status = r.app.dispatch("obstacles_avoid", {"action": "get_status"})
+    assert status["last_take_control"] is None
+    assert "避障移动" in r.info()["base_blockers"]["obstacles_avoid"]
+    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    assert proxy.mock_calls == [call.OA_Move(.1, 0., 0.), call.OA_SwitchGet()]
+
+
 def test_bad_cancellation_before_check_and_existing_locks(rig):
     r = rig
     live(r)
