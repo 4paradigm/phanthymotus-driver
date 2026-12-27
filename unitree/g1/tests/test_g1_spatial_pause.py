@@ -162,6 +162,7 @@ def test_paused_target_has_one_final_notification(spatial, active_nav, action):
     smart.resume_nav.side_effect = [{"error": "ResumeNav failed"}, {"status": "resumed"}]
     smart.stop_nav.return_value = {"status": "stopped"}
     action_id = plugin.dispatch("navigate_to_pose", {"x": 5})["action_id"]
+    assert smart.navigate_to.call_args.kwargs["action_id"] == action_id
     def finish_wait():
         task = spatial.threading.Thread.call_args.kwargs
         task["target"](*task.get("args", ()))

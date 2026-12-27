@@ -1085,6 +1085,30 @@ def test_observation_reserves_minimum_duration_and_stale_feedback_brakes(wall):
     assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)
 
 
+@pytest.mark.parametrize("fields,allowed", [
+    ({"format": "control/velocity", "resource": "base"}, True),
+    ({"format": "control/velocity"}, False),
+    ({"resource": "base"}, False),
+    ({"format": "control/velocity", "resource": "base", "frame": "head_link"}, False),
+    ({"format": "control/velocity", "resource": "base", "control_interface": {"resource": "head"}}, False),
+    ({"format": "control/velocity", "resource": "head"}, False),
+    ({"format": "control/head_velocity", "resource": "base"}, False),
+])
+def test_unrelated_head_suffix_requires_both_base_markers_and_no_conflict(fields, allowed):
+    card, client = open_card()
+    card._on_message(frame(1, source="warehouse_head", **fields))
+    assert client.SetVelocity.call_count == int(allowed)
+    assert card._info()["source"] == ("warehouse_head" if allowed else "")
+
+
+def test_known_head_sender_remains_blocked_even_with_an_inconsistent_base_label():
+    card, client = open_card()
+    for sender in ("mcp__actucore__navi_head", "navi_head"):
+        card._on_message(frame(1, source=sender, format="control/velocity", resource="base"))
+        assert card._info()["source"] == ""
+    client.SetVelocity.assert_not_called()
+
+
 def test_navi_unmarked_head_port_fallback_and_chassis_names():
     # Pin the wire names produced by Core f8079402 when the payload and start
     # request do not carry port formats. Both ports publish six-axis twist.

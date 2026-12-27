@@ -181,11 +181,6 @@ def _wire_problem(command, source, descriptor):
     sender = command.get("source")
     if not isinstance(sender, str) or not sender.strip() or (source and sender != source):
         return "来源缺失或变化，请停止后重新接线"
-    # Compatibility fallback for unmarked Navi frames. The current producer
-    # uses mcp__actucore__navi_head, even between descriptor echoes. Neither
-    # this suffix nor the topic can identify a renamed, unmarked twist.
-    if sender.strip().casefold().rsplit("_", 1)[-1] == "head":
-        return "头部速度不能接到底盘"
     contract = command.get("control_interface", {})
     if not isinstance(contract, dict):
         return "无效的底盘控制描述"
@@ -214,6 +209,14 @@ def _wire_problem(command, source, descriptor):
                 key not in descriptor["units"] or unit != descriptor["units"][key]
                 for key, unit in units.items()):
             return "底盘速度单位必须为 m/s、rad/s，时间单位为 s"
+    # A legacy head port is always a conflict. For unrelated names, only
+    # explicit per-frame base markers can disambiguate a suffix. Descriptor
+    # echoes alone are intermittent, and contradictions were rejected above.
+    name = sender.strip().casefold()
+    marked_base = command.get("format") == VELOCITY_FORMAT and command.get("resource") == "base"
+    if name in ("mcp__actucore__navi_head", "navi_head") or (
+            name.rsplit("_", 1)[-1] == "head" and not marked_base):
+        return "头部速度不能接到底盘"
     seq = command.get("seq")
     if type(seq) is not int or seq < 0 or seq.bit_length() > MAX_SEQ_BITS:
         return "无效序号"

@@ -81,6 +81,25 @@ def run_commands(monkeypatch, commands, *, pause=(0, ""), resume=(0, ""), stop=0
     return replies, slam, loco
 
 
+@pytest.mark.parametrize("pause", [(0, ""), (3104, "timeout")])
+def test_stop_move_identifies_the_parked_action_without_completing_it(monkeypatch, pause):
+    replies, slam, loco = run_commands(monkeypatch, [
+        {"method": "navigate_to", "action_id": "g1_nav_task"},
+        "wait_nav_done", {"method": "stop", "pause_navigation": True}, "get_state",
+    ], pause=pause)
+    events = [event for event in loco.events if event["type"] == "nav_paused"]
+    if pause[0]:
+        assert replies[2]["nav_pause"]["status"] == "unconfirmed" and not events
+        return
+    assert len(events) == 1 and events[0]["reason"] == "stop_move"
+    for receipt in (events[0], replies[1], replies[2]["nav_pause"]):
+        assert receipt["action_id"] == "g1_nav_task"
+        assert receipt["status"] == "paused" and receipt["terminal"] is False
+    assert replies[3]["navigation"]["action_id"] == "g1_nav_task"
+    assert not replies[3]["base_available"]
+    slam.ResumeNav.assert_not_called()
+
+
 def test_stop_does_not_resume_a_manual_pause_on_clear_path(monkeypatch):
     replies, slam, loco = run_commands(
         monkeypatch, ["navigate_to", "pause_nav", "stop", "get_state"],

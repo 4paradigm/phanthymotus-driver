@@ -161,9 +161,9 @@ class SmartMotionProxy:
         return self._call("stop", reason="command", pause_navigation=True)
 
     def navigate_to(self, x: float, y: float, yaw: float, target_name: str = "",
-                    speed: float = 0.5, mode: int = 1) -> dict:
+                    speed: float = 0.5, mode: int = 1, *, action_id=None) -> dict:
         return self._call("navigate_to", x=x, y=y, yaw=yaw, target_name=target_name,
-                          speed=speed, mode=mode)
+                          speed=speed, mode=mode, action_id=action_id)
 
     def pause_nav(self, reason: str = "command") -> dict:
         return self._call("pause_nav", reason=reason)
@@ -737,7 +737,8 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
                                    "vyaw": clamped_vyaw, "duration": duration}})
         return result
 
-    def handle_navigate_to(x, y, yaw, target_name, speed=0.5, mode=1, stall_timeout=60, expires_at=None):
+    def handle_navigate_to(x, y, yaw, target_name, speed=0.5, mode=1, stall_timeout=60,
+                           expires_at=None, action_id=None):
         nonlocal state, nav_cmd, speed_zone, nav_arrived_flag, nav_arrived_error
 
         if state == MotionState.MOVING:
@@ -770,6 +771,8 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
         label = target_name or f"({x:.1f}, {y:.1f})"
         with motion.lock:
             nav_cmd = {"target_name": label, "target_pose": {"x": x, "y": y, "yaw": yaw}, "start_time": time.time()}
+            if action_id:
+                nav_cmd["action_id"] = action_id
             state = MotionState.NAVIGATING
             speed_zone = SpeedZone.NORMAL
 
@@ -786,6 +789,11 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
             nav_cmd = None
             speed_zone = SpeedZone.NORMAL
             return True
+
+    def pause_progress(target):
+        if target and target.get("action_id"):
+            return {"action_id": target["action_id"], "status": "paused", "terminal": False}
+        return {}
 
     def handle_wait_nav_done(stall_timeout=60):
         """Block until navigation completes or robot is stuck.
@@ -812,7 +820,7 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
             # Only this command loop can process resume or shutdown. Waiting
             # on an explicit pause here would block both indefinitely.
             if state == MotionState.NAV_PAUSED:
-                return {"status": "paused", "state": state.value}
+                return {"status": "paused", "state": state.value, **pause_progress(target)}
             elapsed = time.time() - wait_start
 
             with slam_info_lock:
@@ -901,12 +909,13 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
                     (target and target.get("safety_stop_pending"))):
                 return {"status": "unconfirmed", "error": "Navigation changed during PauseNav"}
             state = MotionState.NAV_PAUSED
-        event_data = {"reason": reason_str}
+        progress = pause_progress(target)
+        event_data = {"reason": reason_str, **progress}
         if reason_str == "obstacle":
             with obstacle_lock:
                 event_data["obstacle_distance"] = round(obstacle_dist, 2)
         publish_event("nav_paused", event_data)
-        return result
+        return {**result, **progress}
 
     def handle_resume_nav():
         nonlocal state
@@ -1052,7 +1061,7 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
                             and type(result.get("ret")) is int and result["ret"] == 0):
                         nav_cmd.pop("chassis_stop_failed", None)
                 if state == MotionState.NAVIGATING:
-                    result["nav_pause"] = handle_pause_nav(reason)
+                    result["nav_pause"] = handle_pause_nav("stop_move" if cmd.get("pause_navigation") else reason)
                 elif state == MotionState.NAV_PAUSED or cmd.get("pause_navigation"):
                     result["nav_pause"] = request_nav_pause()
             elif method == "navigate_to":
@@ -1061,7 +1070,7 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
                                             speed=cmd.get("speed", 0.5),
                                             mode=cmd.get("mode", 1),
                                             stall_timeout=cmd.get("stall_timeout", 60),
-                                            expires_at=expires_at)
+                                            expires_at=expires_at, action_id=cmd.get("action_id"))
             elif method == "pause_nav":
                 result = handle_pause_nav(cmd.get("reason", "command"))
             elif method == "resume_nav":

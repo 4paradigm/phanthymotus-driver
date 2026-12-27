@@ -39,7 +39,7 @@
 
 启动时若提示 `input_format` 不匹配，请核对上游声明的格式是否为 `control/velocity`。若提示仅接一路，请核对连线数量和所选端口。
 
-截至 2026 年 12 月 27 日，本次对照的旧版 Core 启动参数可缺少 `input_format`，Navi 的六轴消息也可能缺少逐帧端口格式。为防止把头部速度送到底盘，驱动暂时还会拒绝末段为 `head_cmd` 的话题和来源名以 `_head` 结尾的帧，例如 `mcp__actucore__navi_head`。这项兼容保护也会拒绝采用同类命名的底盘来源。若上游同时改名且不标格式，须在画布核对实际端口。
+旧版 Core 启动参数和逐帧声明可能缺项。拒绝末段为 `head_cmd` 的话题，已知头部来源 `mcp__actucore__navi_head` 和 `navi_head` 即使误标底盘也会拒绝。其他名称以 `_head` 结尾时，须在每一帧顶层同时带有 `format=control/velocity`、`resource=base`，且所有坐标系及其他回显均无冲突。单独的描述回显不满足条件。若上游同时改名且不标格式，须在画布核对实际端口。
 
 撤除命名保护前，需在同一组 Core 与驱动版本上复核 Core #562 和驱动 #1082 对应的格式、端口声明。确认启动和每一帧都能识别底盘与头部，且在来源改名、端口对调、声明缺失或冲突时均不会误发底盘速度。仍需兼容无标记旧帧的版本保留这项保护。
 
@@ -47,9 +47,13 @@
 
 收到 `STOP_UNCONFIRMED` 后，查看 `loco_servo.info.stop_fault` 和最近一次停车回执 `last_stop_ret`。驱动运行期间，每次单独发起 `pause` 或触发运动中断、全部中断钩子，锁止中的伺服最多再请求一次 `StopMove`。即使这次收到整数 0，锁止仍保留。定时器、后续速度帧、配置和其他动作的交接检查不会自动重试。确认现场安全后，单独执行本卡 `stop`，它必须收到整数 0 才能解除锁止。随后仍需重新启动卡片。
 
+停车故障锁止只在当前进程中保存。重启会丢失这段记录，不代表底盘已经停稳。请勿通过重启解除故障，必须先核实现场安全、实际速度和控制权。
+
 `loco.stop_move` 即使收到未确认的伺服暂停回执，仍会继续独立停车。在底盘停车结果之外，检查 `servo_pause_error` 是否存在。若伺服已锁止，另一路停车成功也不解除锁止。
 
 驱动传入 SLAM 客户端时，`loco.stop_move` 还会请求暂停导航。启用 SmartMotion 时，由持有导航状态的工作进程在同一停车请求内处理 `PauseNav`。未启用时由主进程直接请求。若明确未能入队，主进程会补发一次导航暂停。已入队但未收到回执时，导航暂停结果标为 `unconfirmed`，不重复发送。
+
+通过 `controlled_spatial` 使用 SmartMotion 导航时，`nav_paused` 运动事件和首次暂停回执带原 `action_id`、`status=paused`、`terminal=false`。暂停仍占用底盘。`resume_nav` 确认后继续等同一编号，`stop_nav` 确认后取消该编号。暂停本身不调用 `/api/acp/complete`，Core 收到该接口的任意状态都会结束等待。若不再恢复，请在确认安全后明确停止导航，避免原任务一直等待至 Core 超时。
 
 底盘的 `ret` 和 `state` 不能证明导航已暂停。请单独核对 `nav_pause.status=paused` 和整数 `nav_pause.ret=0`。`already_paused=true` 表示沿用当前目标已确认的暂停状态。若显示 `unconfirmed`，检查 `nav_pause.error`。缺少 `nav_pause` 时导航状态未知。超时后不要自动重发动作。
 

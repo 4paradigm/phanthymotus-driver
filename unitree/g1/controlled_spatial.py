@@ -572,10 +572,12 @@ class ControlledSpatialPlugin:
         speed = max(0.2, min(0.8, float(args.get("speed", 0.5))))
         stall_timeout = float(args.get("stall_timeout", 90))
         target = {"x": x, "y": y}
+        action_id = f"g1_nav_{uuid4().hex[:8]}"
         # Force stop-on-obstacle mode. A busy or failed handoff must not
         # cancel the current action, clear its arrival, or overwrite its pose.
         if self._smart_motion:
-            result = self._smart_motion.navigate_to(x, y, yaw, tag_name, speed=speed, mode=1)
+            result = self._smart_motion.navigate_to(x, y, yaw, tag_name, speed=speed, mode=1,
+                                                    action_id=action_id)
             if result.get("status") != "navigating":
                 return result
         else:
@@ -588,7 +590,6 @@ class ControlledSpatialPlugin:
             if tag_name:
                 result = {"status": "navigating", "target": tag_name, "pose": pose}
 
-        action_id = f"g1_nav_{uuid4().hex[:8]}"
         watch = _NavWatch(action_id, tag_name or f"pose({x},{y})", stall_timeout, target)
         with self._lock:
             previous = self._nav_action_id
@@ -655,6 +656,8 @@ class ControlledSpatialPlugin:
                 if self._nav_action_id != action_id or self._nav_watch is not watch:
                     return
                 if status == "paused":
+                    # Core's /api/acp/complete always releases the barrier.
+                    # The worker reports progress via nav_paused and stop_move.
                     return
                 self._nav_watch = self._nav_action_id = None
             if status == "stopped":
