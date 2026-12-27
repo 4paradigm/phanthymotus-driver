@@ -45,7 +45,7 @@ class BaseServoTests(unittest.TestCase):
         with patch.dict(sys.modules, {'std_msgs.msg': fixtures.std}):
             return self.call('base_servo', 'start', input_topic='/actucore/navi/cmd', **args)
 
-    def send(self, **changes):
+    def send(self, *, with_echo=True, **changes):
         self.seq += 1
         if 'stamp_ms' not in changes:
             # Simulate a new controller tick after the lifecycle millisecond.
@@ -56,6 +56,10 @@ class BaseServoTests(unittest.TestCase):
                    'source': 'test_navi', 'seq': self.seq, 'stamp_ms': now,
                    'obs_stamp_ms': now, 'ttl_ms': 300, 'priority': 50,
                    'values': [.1, 0., 0., 0., 0., .1]}
+        # Simulate an attached policy echoing the real downstream descriptor.
+        # The sparse-echo, unconnected and wrong-port cases opt out below.
+        if with_echo and not self.servo._dry_run:
+            message['control_interface'] = self.servo._descriptor()
         message.update(changes)
         self.servo._receive(types.SimpleNamespace(data=json.dumps(message)))
 
@@ -79,7 +83,7 @@ class BaseServoTests(unittest.TestCase):
         minimal = {k:desc[k] for k in ('control_interface', 'mode', 'dof', 'joint_names')}
         for echo in ({}, {'control_interface':minimal}, {'control_interface':head_descriptor()}):
             last = self.servo._last
-            self.send(source='mcp__actucore__navi_head', values=yaw, **echo)
+            self.send(source='mcp__actucore__navi_head', values=yaw, with_echo=False, **echo)
             self.assertTrue(wait_until(lambda:self.servo._last is not last))
             self.assertEqual(self.servo._last['verdict'], 'rejected')
             self.assertIn('head', self.servo._last['reason'])
@@ -90,6 +94,163 @@ class BaseServoTests(unittest.TestCase):
                             (source, self.servo._last, self.servo._error, self.ros.published))
             self.assertEqual(self.nonzero()[-1][2]['angular']['z'], .1)
 
+    def test_live_needs_current_units_before_sparse_navi_output(self):
+        self.stable_wall_clock()
+        descriptor = self.start()['control_interface']
+        old = dict(descriptor, groups=[dict(descriptor['groups'][0], unit='m/s')])
+
+        def frame(seq, **args):
+            last = self.servo._last
+            self.send(seq=seq, with_echo=False, source='mcp__actucore__navi', **args)
+            self.assertTrue(wait_until(lambda: self.servo._last is not last))
+            return self.servo._last
+
+        # Driver restarted between two periodic echoes from an old producer.
+        for seq, changes in ((2, {}), (51, {'control_interface': old}), (52, {})):
+            problem = frame(seq, **changes)
+            self.assertEqual(problem['verdict'], 'rejected')
+            self.assertIn('reconnect', problem['reason'])
+            if seq == 51:
+                self.assertIn('unit', problem['reason'])
+        self.assertFalse(self.ros.published or self.ros.sent_services)
+        self.assertIsNone(self.servo._lease)
+        # A fresh real descriptor then allows the ordinary non-echo frames.
+        frame(53, control_interface=descriptor)
+        frame(54)
+        self.assertEqual(len(self.nonzero()), 2)
+        self.assertEqual(frame(55, control_interface=old)['verdict'], 'rejected')
+        self.assertIsNone(self.servo._lease)
+        self.assertEqual(frame(56)['verdict'], 'rejected')
+        self.assertEqual(len(self.nonzero()), 2)
+        self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
+        self.call('base_servo', 'stop')
+        descriptor = self.start()['control_interface']
+        self.assertEqual(frame(1)['verdict'], 'rejected')
+        frame(1, control_interface=descriptor)
+        self.assertEqual(len(self.nonzero()), 3)
+
+    def test_echo_must_be_accepted_and_scoped_to_source_and_live_configuration(self):
+        self.stable_wall_clock()
+        self.start(dry_run=True)
+
+        def frame(**changes):
+            last = self.servo._last
+            self.send(with_echo=False, **changes)
+            self.assertTrue(wait_until(lambda: self.servo._last is not last))
+            return self.servo._last
+
+        frame()
+        self.assertEqual(self.servo._dry_run_applied, 1)
+        frame(control_interface=self.servo._descriptor())
+        self.assertEqual(self.call('base_servo', 'config', dry_run=False)['state'], 'paused')
+        self.assertEqual(self.call('base_servo', 'resume')['state'], 'running')
+        desc = self.servo._descriptor()
+        minimal = {k: desc[k] for k in ('control_interface', 'mode', 'dof', 'joint_names')}
+        for bad in ({}, {'control_interface': minimal}, {'control_interface': desc, 'stamp_ms': 1},
+                    {'control_interface': desc, 'values': [9., 0., 0., 0., 0., 0.]}, {}):
+            self.assertEqual(frame(**bad)['verdict'], 'rejected')
+        self.assertFalse(self.ros.published or self.ros.sent_services)
+        frame(control_interface=desc)
+        frame()
+        self.assertEqual(len(self.nonzero()), 2)
+        self.assertEqual(frame(source='other_policy')['verdict'], 'rejected')
+        self.assertIsNone(self.servo._lease)
+        frame(source='other_policy', control_interface=desc)
+        frame(source='other_policy', values=[0.] * 6)
+        self.assertEqual(len(self.nonzero()), 3)
+        self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
+
+    def test_bad_group_cannot_be_hidden_by_a_later_bare_frame_in_same_tick(self):
+        self.stable_wall_clock()
+        desc = self.start()['control_interface']
+        self.send()
+        self.assertTrue(wait_until(self.nonzero))
+        old = dict(desc, groups=[dict(desc['groups'][0], unit='m/s')])
+        with self.servo._lock:
+            previous = self.servo._last
+            self.send(control_interface=old)
+            self.send(with_echo=False)
+        self.assertTrue(wait_until(lambda: self.servo._last is not previous))
+        self.assertEqual(self.servo._last['verdict'], 'rejected')
+        self.assertIn('reconnect', self.servo._last['reason'])
+        self.assertIsNone(self.servo._lease)
+        self.assertEqual(len(self.nonzero()), 1)
+        self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
+
+    def test_future_wire_clock_reports_field_and_offset_without_tolerance(self):
+        now = [int(time.time() * 1000)]
+        with patch.object(time, 'time', side_effect=lambda: (now[0] + .25) / 1000):
+            self.start()
+            now[0] += 2
+            for key in ('stamp_ms', 'obs_stamp_ms'):
+                last = self.servo._last
+                self.send(stamp_ms=now[0] + (key == 'stamp_ms'),
+                          obs_stamp_ms=now[0] + (key == 'obs_stamp_ms'))
+                self.assertTrue(wait_until(lambda: self.servo._last is not last))
+                self.assertEqual(self.servo._last['verdict'], 'rejected')
+                reason = self.servo._last['reason']
+                for detail in (key, '1 ms', 'clock sync'):
+                    self.assertIn(detail, reason)
+            self.assertFalse(self.ros.published or self.ros.sent_services)
+            self.send(stamp_ms=now[0], obs_stamp_ms=now[0])
+            self.assertTrue(wait_until(self.nonzero))
+
+    def test_echo_conflict_during_submit_revokes_inflight_motion(self):
+        self.stable_wall_clock()
+        desc = self.start()['control_interface']
+        sink = self.servo._sink
+        entered, release = threading.Event(), threading.Event()
+        original = sink._apply
+        def delayed(*args):
+            entered.set()
+            release.wait(2)
+            return original(*args)
+        with patch.object(sink, '_apply', side_effect=delayed):
+            self.send(control_interface=desc)
+            try:
+                self.assertTrue(entered.wait(1))
+                self.send(control_interface=dict(desc, groups=[dict(desc['groups'][0], unit='m/s')]))
+            finally:
+                release.set()
+            self.assertTrue(wait_until(lambda: self.servo._last and self.servo._last['verdict'] == 'rejected'))
+        self.assertFalse(self.ros.published or self.ros.sent_services)
+        self.assertIsNone(self.servo.info()['confirmed_source'])
+        self.send()
+        self.assertTrue(wait_until(self.nonzero))
+
+    def test_previous_dry_or_speed_preset_echo_cannot_authorize_current_motion(self):
+        self.stable_wall_clock()
+        dry = self.start(dry_run=True, speed_preset='medium')['control_interface']
+        self.call('base_servo', 'config', dry_run=False, speed_preset='low')
+        low = self.call('base_servo', 'resume')['control_interface']
+        self.call('base_servo', 'config', speed_preset='medium')
+        current = self.call('base_servo', 'resume')['control_interface']
+        for descriptor in (dry, low):
+            with self.subTest(dry=descriptor.get('dry_run', False)):
+                last = self.servo._last
+                self.send(control_interface=descriptor)
+                self.assertTrue(wait_until(lambda: self.servo._last is not last))
+                self.assertEqual(self.servo._last['verdict'], 'rejected')
+                self.assertIn('reconnect', self.servo._last['reason'])
+                self.assertFalse(self.nonzero())
+        self.send(control_interface=current)
+        self.assertTrue(wait_until(self.nonzero))
+
+    def test_unknown_source_can_stop_but_not_inherit_base_negotiation(self):
+        self.stable_wall_clock()
+        self.start()
+        self.send()
+        self.assertTrue(wait_until(self.nonzero))
+        self.send(source='other', with_echo=False, values=[0.] * 6)
+        self.assertTrue(wait_until(lambda: self.servo._lease is None))
+        self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
+        for source in ('other', 'test_navi'):
+            previous = self.servo._last
+            self.send(source=source, with_echo=False)
+            self.assertTrue(wait_until(lambda: self.servo._last is not previous))
+            self.assertEqual(self.servo._last['verdict'], 'rejected')
+        self.assertEqual(len(self.nonzero()), 1)
+
     def test_top_and_echo_twist_metadata_must_agree(self):
         self.stable_wall_clock()
         desc = self.start()['control_interface']
@@ -97,7 +258,10 @@ class BaseServoTests(unittest.TestCase):
         self.assertEqual(desc['groups'], [{'name':'base','offset':0,'count':6,'resource':'base'}])
         for conflict in ({'frame_id':'map'}, {'frame':'head_link'}, {'mode':'joint_position'}, {'dof':7},
                          {'units':{'angular':'deg/s'}}, {'units':{'linear':'cm/s'}},
-                         {'units':{'time':'ms'}}, {'units':'m/s'},
+                         {'units':{'time':'ms'}}, {'units':'m/s'}, {'unit':'m/s'},
+                         {'format':'control/head_velocity'},
+                         {'groups':[dict(desc['groups'][0], unit=None)]},
+                         {'groups':[dict(desc['groups'][0], units='m/s')]},
                          {'groups':[{'name':'head','offset':0,'count':6}]},
                          {'joint_names':list(reversed(desc['joint_names']))}):
             for envelope in (conflict, {'control_interface': conflict}):
@@ -674,7 +838,9 @@ class BaseServoTests(unittest.TestCase):
                 patch.object(self.bundle.spatial, 'start_chassis') as start:
             for args in ({'input_topic':'/a', 'input_topics':['/a','/b']},
                          {'input_topic':'/a', 'input_topics':['/b']},
-                         {'input_topics':'/a'}, {'input_topics':[]}, {'input_topics':[' ']}):
+                         {'input_topics':'/a'}, {'input_topics':[]}, {'input_topics':[' ']},
+                         {'input_topic':'/actucore/navi/head_cmd'},
+                         {'input_topic':'/a', 'input_format':'control/head_velocity'}):
                 self.assertEqual(self.call('base_servo','start', **args)['state'], 'error')
                 self.assertIsNone(self.servo._subscription)
             start.assert_not_called()

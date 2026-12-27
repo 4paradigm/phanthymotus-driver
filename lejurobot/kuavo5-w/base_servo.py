@@ -20,6 +20,16 @@ DEFAULT_SPEED_PRESET = 'low'
 MAX_OBS_AGE_MS = 1000
 WATCHDOG_MS = 300
 INPUT_DEPTH = 8  # 20 Hz for the full 300 ms command lifetime plus two frames
+RECONNECT = 'reconnect base_servo and restart Navi with its current control_interface'
+
+
+def _future_error(command, now_ms):
+    for key in ('stamp_ms', 'obs_stamp_ms'):
+        value = command.get(key)
+        if type(value) in (int, float) and value > now_ms:
+            return (f'{key} is in the future by {value - now_ms} ms; '
+                    'check publisher and driver clock sync')
+    return None
 
 
 def _control_topic(args):
@@ -33,6 +43,9 @@ def _control_topic(args):
         topic = topics[0]
     if not isinstance(topic, str) or not topic.strip() or topic != topic.strip():
         raise ValueError('Connect a control/velocity source: input_topic is required')
+    if (topic.rsplit('/', 1)[-1].casefold() == 'head_cmd'
+            or args.get('input_format', 'control/velocity') != 'control/velocity'):
+        raise ValueError('Connect the base control/velocity output, not a head command')
     return topic
 
 
@@ -161,6 +174,8 @@ class BaseServo:
         self._last_dry_run = None
         self._epoch = None
         self._session = 0
+        self._confirmed_source = None
+        self._contract_generation = 0
 
     def tool(self):
         preset_desc = '、'.join(
@@ -250,6 +265,7 @@ class BaseServo:
                 raise RuntimeError('base servo changed while configuring; check info')
             self._speed_preset, self._linear_limit, self._angular_limit = preset, linear, angular
             self._dry_run = dry_run
+            self._confirmed_source = None
 
     def info(self):
         with self._lock:
@@ -261,6 +277,7 @@ class BaseServo:
                     'speed_preset': self._speed_preset,
                     'dry_run': self._dry_run,
                     'deployment_allows_live': self._deployment_allows_live,
+                    'confirmed_source': self._confirmed_source,
                     'control_interface': self._descriptor(),
                     'applied': self._applied,
                     'dry_run_applied': self._dry_run_applied,
@@ -330,6 +347,7 @@ class BaseServo:
                 raise RuntimeError('base servo subscription creation failed')
             self._subscription = created
             self._topic, self._paused, self._sink = topic, defer, sink
+            self._confirmed_source = None
             self._rearm = None
             self._epoch = b._stop_epoch
             reply = self._start_reply()
@@ -364,6 +382,7 @@ class BaseServo:
                         if self._subscription is not None:
                             self.node.destroy_subscription(self._subscription)
                             self._subscription = None
+                        self._confirmed_source = None
                         self._topic = ''
                     # Runtime diagnostics may retain a previous stream error.
                     # Returning info() here makes MCP mark this successful stop
@@ -427,22 +446,31 @@ class BaseServo:
                 # A stale or misrouted zero must not mask a later valid stop.
                 # On saturation keep the last zero as the latest frame: either
                 # it stops the base or its rejection triggers the same hold.
+                # An incompatible echo can be overwritten before the worker
+                # runs. Revoke immediately, but only confirm after submit.
+                if (not self._dry_run and ('control_interface' in command or 'groups' in command
+                                           or 'units' in command or 'unit' in command)
+                        and self._contract_error(command, self._sink.descriptor)):
+                    self._confirmed_source = None
+                    self._contract_generation += 1
                 if len(self._pending_zeros) >= INPUT_DEPTH:
                     return
-                self._latest = command, received_ms
+                self._latest = command, received_ms, self._contract_generation
                 if command.get('values') == [0.] * 6:
                     self._pending_zeros.append(self._latest)
 
-    @staticmethod
-    def _raw_error(command, received_ms, descriptor):
+    def _contract_error(self, command, descriptor):
         # Navi's independent head stream can be a pure yaw twist with no
         # descriptor echo. A valid chassis turn may come from other policies.
-        if command.get('source') == 'mcp__actucore__navi_head':
+        source = command.get('source')
+        if isinstance(source, str) and source.strip().casefold().endswith('_head'):
             return 'Navi head commands cannot control the base'
         echo = command.get('control_interface', {})
         if not isinstance(echo, dict) or echo.get('control_interface', 'motus.control/1') != 'motus.control/1':
             return 'expected motus.control/1 control_interface'
         for spec in (command, echo):
+            if spec.get('format', 'control/velocity') != 'control/velocity':
+                return 'expected control/velocity, not a head command'
             if any(spec.get(key, descriptor.frame) != descriptor.frame for key in ('frame', 'frame_id')):
                 return 'expected base_link frame'
             if spec.get('mode', descriptor.mode) != descriptor.mode:
@@ -453,51 +481,82 @@ class BaseServo:
             if 'joint_names' in spec and spec['joint_names'] != list(descriptor.joint_names):
                 return 'unexpected twist axis order'
             units = spec.get('units', {})
-            if not isinstance(units, dict) or any(
+            if 'unit' in spec or not isinstance(units, dict) or any(
                     key not in descriptor.units or value != descriptor.units[key]
                     for key, value in units.items()):
-                return 'expected linear m/s, angular rad/s, time s'
+                return 'expected linear m/s, angular rad/s, time s; ' + RECONNECT
             if 'groups' in spec:
                 groups = spec['groups']
                 if (not isinstance(groups, list) or len(groups) != 1 or not isinstance(groups[0], dict)
                         or groups[0].get('name') != 'base' or groups[0].get('resource', 'base') != 'base'
-                        or groups[0].get('offset') != 0 or groups[0].get('count') != descriptor.dof
-                        or groups[0].get('mode', 'twist') != 'twist' or groups[0].get('unit')):
-                    return 'expected one mixed-unit base twist group'
-        for key in ('stamp_ms', 'obs_stamp_ms'):
-            value = command.get(key)
-            if type(value) in (int, float) and value > received_ms:
-                return f'{key} is in the future'
+                        or type(groups[0].get('offset')) is not int or groups[0]['offset'] != 0
+                        or type(groups[0].get('count')) is not int or groups[0]['count'] != descriptor.dof
+                        or groups[0].get('mode', 'twist') != 'twist'
+                        or 'unit' in groups[0] or 'units' in groups[0]):
+                    return 'expected one mixed-unit base twist group without a group unit; ' + RECONNECT
+        if not self._dry_run and 'control_interface' in command:
+            # Navi echoes the negotiated descriptor on its first and periodic
+            # frames. Its unconnected, axes-only echo does not declare units.
+            required = ('control_interface', 'mode', 'dof', 'joint_names', 'frame', 'groups')
+            if not all(key in echo for key in required) or echo.get('units') != descriptor.units:
+                return 'incomplete base twist declaration or units; ' + RECONNECT
+            if echo.get('dry_run', False) is not False:
+                return 'dry-run declaration cannot authorize live output; ' + RECONNECT
+            if 'limits' in echo:
+                limits = echo['limits']
+                if (not isinstance(limits, dict)
+                        or limits.get('lower') != list(descriptor.lower)
+                        or limits.get('upper') != list(descriptor.upper)):
+                    return 'base speed limits changed; ' + RECONNECT
         return None
 
+    def _raw_error(self, command, received_ms, descriptor):
+        return self._contract_error(command, descriptor) or _future_error(command, received_ms)
+
     def _submit(self, pending, sink, session):
-        command, received_ms = pending
+        command, received_ms, generation = pending
         with self._lock:
             if self._session != session or self._sink is not sink or self._paused:
                 return
             error = self._raw_error(command, received_ms, sink.descriptor)
+            if (not error and not self._dry_run and command.get('values') != [0.] * 6
+                    and (generation != self._contract_generation or
+                         ('control_interface' not in command and command.get('source') != self._confirmed_source))):
+                # Preserve protocol diagnostics and leave sequence/priority
+                # untouched until the source proves which descriptor it uses.
+                rejected = sink.validate(command)
+                error = rejected.reason if rejected else 'unconfirmed base twist units; ' + RECONNECT
             if error:
                 self._last = {'verdict': 'rejected', 'reason': error}
                 self._watchdog(sink)
                 return
             self._command = command
             self._command_session = session
+            self._command_generation = generation
             self._executed = None
+            self._output_error = None
         outcome = sink.submit(command)
         with self._lock:
             if self._session != session or self._sink is not sink or self._paused:
                 return
             self._last = {'verdict': outcome.verdict.value, 'reason': outcome.reason}
             if not outcome.applied:
+                if 'future' in outcome.reason:
+                    self._last['reason'] += '; check publisher and driver clock sync'
                 self._watchdog(sink)
                 return
             if self._executed is None:
-                self._last = {'verdict': 'dropped', 'reason': 'expired before output'}
+                self._last = {'verdict': 'dropped', 'reason': self._output_error or 'expired before output'}
+            elif not self._dry_run and generation == self._contract_generation:
+                if 'control_interface' in command:
+                    self._confirmed_source = command['source']
+                elif command['source'] != self._confirmed_source:
+                    # A bare stop is always safe, but never transfers a contract.
+                    self._confirmed_source = None
             sink.rebase(self._executed or [0.] * 6)
 
     def _run(self):
         while not self._closed.wait(.05):
-            session = self._session
             try:
                 with self._lock:
                     if self._paused or self._subscription is None:
@@ -527,7 +586,7 @@ class BaseServo:
                     for stop in stops:
                         if stop is pending:
                             break  # submit checks the latest frame itself
-                        command, received = stop
+                        command, received, _ = stop
                         if (self._raw_error(command, received, sink.descriptor) is None
                                 and sink.validate(command) is None):
                             pending = stop
@@ -574,6 +633,13 @@ class BaseServo:
         if type(observation) not in (int, float):
             return False
         now = time.time()*1000
+        if (not self._dry_run and any(command['values'])
+                and self._command_generation != self._contract_generation):
+            self._output_error = 'base twist declaration changed before output; ' + RECONNECT
+            return False
+        self._output_error = _future_error(command, now)
+        if self._output_error:
+            return False
         return (0 <= now-command['stamp_ms'] < min(command['ttl_ms'], WATCHDOG_MS)
                 and 0 <= now-observation < MAX_OBS_AGE_MS)
 
