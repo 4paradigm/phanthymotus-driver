@@ -650,13 +650,13 @@ def test_measured_q20_and_missing_node_fail_closed_and_soft_bounds_never_widen()
         servo2.close()
 
 
-def test_partial_lease_failure_holds_and_pauses_bundle():
+def test_partial_lease_transient_conflict_drops_without_pausing():
     bundle = _FakeBundle(verified=True)
     orig_start = bundle.start_motion
 
     def _race_head_busy(channel, tool, modes, publish, validate=None, request_epoch=None, notify=True):
         res = orig_start(channel, tool, modes, publish, validate=validate, request_epoch=request_epoch, notify=notify)
-        # Simulate another card grabbing 'head' right after primary 'arms' lease published
+        # Simulate another card grabbing 'head' right after secondary 'lower_body' lease acquired
         bundle.tracker._active["head"] = (999, "head")
         return res
 
@@ -679,6 +679,35 @@ def test_partial_lease_failure_holds_and_pauses_bundle():
         assert bundle.ros1.published == []
         assert all(owner != "whole_body_servo" for _, owner in bundle.tracker._active.values())
         assert "arms" not in bundle.tracker._active
+    finally:
+        servo.close()
+
+
+def test_primary_nontransient_failure_after_secondaries_pauses_with_error():
+    """Own secondary leases must NOT disguise a non-transient primary error as transient."""
+    bundle = _FakeBundle(verified=True)
+    orig_start = bundle.start_motion
+
+    def _fail_primary_uncertain(channel, tool, modes, publish, validate=None, request_epoch=None, notify=True):
+        if channel == "arms":
+            raise RuntimeError("motion_send_uncertain: arm delivery unresolved")
+        return orig_start(channel, tool, modes, publish, validate=validate, request_epoch=request_epoch, notify=notify)
+
+    bundle.start_motion = _fail_primary_uncertain
+    servo = WholeBodyServo(bundle, node=_FakeNode())
+    try:
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
+        servo._on_ros_msg(_FakeMsg(_make_cmd([0.002] * DOF, seq=1)))
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if servo.dispatch("info")["paused"]:
+                break
+            time.sleep(0.01)
+        info = servo.dispatch("info")
+        assert info["paused"] is True
+        assert "motion_send_uncertain" in (info.get("error") or "")
+        assert bundle.ros1.published == []
+        assert bundle.tracker._active == {}
     finally:
         servo.close()
 

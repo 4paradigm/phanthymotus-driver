@@ -367,11 +367,12 @@ class WholeBodyServo:
                 return ""
         return ""
 
-    def _get_verified_bounds(self) -> tuple[list | None, list | None, list | None]:
+    def _get_verified_bounds(self, *, refresh: bool = False) -> tuple[list | None, list | None, list | None]:
         now = time.monotonic()
-        cached_at, leg_b, arm_b, head_b = self._bounds_cache
-        if leg_b and arm_b and head_b and (now - cached_at) < BOUNDS_CACHE_TTL_S:
-            return leg_b, arm_b, head_b
+        if not refresh:
+            cached_at, leg_b, arm_b, head_b = self._bounds_cache
+            if leg_b and arm_b and head_b and (now - cached_at) < BOUNDS_CACHE_TTL_S:
+                return leg_b, arm_b, head_b
         sensors = getattr(self.bundle, "sensors", None)
         if sensors is None or not hasattr(sensors, "joint_bounds"):
             return None, None, None
@@ -550,13 +551,13 @@ class WholeBodyServo:
             _finish_leases(secondary_leases, "cancelled")
             raise
         except Exception as exc:
-            busy_before_release = bool(self._tracker_busy_channels())
             _finish_leases(secondary_leases, "cancelled")
+            foreign_busy = bool(self._tracker_busy_channels())
             if not published_initial and isinstance(exc, RuntimeError):
                 ros1 = getattr(self.bundle, "ros1", None)
                 msg_low = str(exc).lower()
                 if (
-                    busy_before_release
+                    foreign_busy
                     or (ros1 is not None and not getattr(ros1, "motion_ready", True))
                     or "is busy" in msg_low
                     or "warming up" in msg_low
@@ -765,7 +766,7 @@ class WholeBodyServo:
                 except Exception as exc:
                     return {"state": "error", "error": _safe_err(exc)}
 
-        leg_b, arm_b, head_b = self._get_verified_bounds()
+        leg_b, arm_b, head_b = self._get_verified_bounds(refresh=True)
         if not (leg_b and arm_b and head_b) and not self._dry_run:
             return {
                 "state": "error",
@@ -877,6 +878,39 @@ class WholeBodyServo:
         with self._lock:
             self._error = err
 
+    def _stand_down(
+        self,
+        *,
+        was_live: bool,
+        primary_aid: str | None,
+        pause_reason: str,
+        lease_reason: str,
+        session: int | None,
+        skip_hold: bool = False,
+        always_pause_bundle: bool = False,
+    ) -> str | None:
+        """Hold (if live), pause bundle before releasing leases, then release tracker leases."""
+        hold_err = None
+        if was_live and not skip_hold:
+            try:
+                hold_err = self._hold(expected_session=session, allow_paused=True)
+            except InterruptedError:
+                hold_err = None
+        # Pause bundle BEFORE releasing leases so device.py's tracker.current(*expected)
+        # guard recognizes this card as the active primary owner.
+        if (always_pause_bundle or hold_err) and primary_aid is not None and hasattr(self.bundle, "pause"):
+            try:
+                self.bundle.pause(
+                    pause_reason,
+                    status="error",
+                    expected=(_PRIMARY_CHANNEL, primary_aid),
+                )
+            except Exception:
+                pass
+        if session is not None:
+            self._release_leases("error" if hold_err else lease_reason, expected_session=session)
+        return hold_err
+
     def _stop(self) -> dict:
         with self._lock:
             self._stop_gen += 1
@@ -897,23 +931,13 @@ class WholeBodyServo:
             self._pending_cmd = None
         if worker is not None and worker.is_alive():
             worker.join(timeout=2.0)
-        hold_err = None
-        if was_live:
-            try:
-                hold_err = self._hold(expected_session=stop_session, allow_paused=True)
-            except InterruptedError:
-                hold_err = None
-            if hold_err:
-                if primary_aid is not None and hasattr(self.bundle, "pause"):
-                    try:
-                        self.bundle.pause(
-                            "whole_body_servo_stop_hold_failed",
-                            status="error",
-                            expected=(_PRIMARY_CHANNEL, primary_aid),
-                        )
-                    except Exception:
-                        pass
-        self._release_leases("error" if hold_err else "stopped", expected_session=stop_session)
+        hold_err = self._stand_down(
+            was_live=was_live,
+            primary_aid=primary_aid,
+            pause_reason="whole_body_servo_stop_hold_failed",
+            lease_reason="stopped",
+            session=stop_session,
+        )
         if sub is not None and self.node is not None and hasattr(self.node, "destroy_subscription"):
             try:
                 self.node.destroy_subscription(sub)
@@ -939,23 +963,13 @@ class WholeBodyServo:
             self._pending_cmd = None
             self._session += 1
             pause_session = self._session
-        hold_err = None
-        if was_live:
-            try:
-                hold_err = self._hold(expected_session=pause_session, allow_paused=True)
-            except InterruptedError:
-                hold_err = None
-            if hold_err:
-                if primary_aid is not None and hasattr(self.bundle, "pause"):
-                    try:
-                        self.bundle.pause(
-                            "whole_body_servo_pause_hold_failed",
-                            status="error",
-                            expected=(_PRIMARY_CHANNEL, primary_aid),
-                        )
-                    except Exception:
-                        pass
-        self._release_leases("error" if hold_err else "paused", expected_session=pause_session)
+        hold_err = self._stand_down(
+            was_live=was_live,
+            primary_aid=primary_aid,
+            pause_reason="whole_body_servo_pause_hold_failed",
+            lease_reason="paused",
+            session=pause_session,
+        )
         if hold_err:
             state = getattr(self.bundle, "state", None)
             return {
@@ -987,7 +1001,7 @@ class WholeBodyServo:
                 "error": "measured 20-DoF joint baseline unavailable (fail-closed)",
             }
 
-        leg_b, arm_b, head_b = self._get_verified_bounds()
+        leg_b, arm_b, head_b = self._get_verified_bounds(refresh=True)
         if not self._dry_run and not (leg_b and arm_b and head_b):
             return {
                 "state": "error",
@@ -1051,23 +1065,13 @@ class WholeBodyServo:
             self._pending_cmd = None
             self._session += 1
             preempt_session = self._session
-        hold_err = None
-        if was_live:
-            try:
-                hold_err = self._hold(expected_session=preempt_session, allow_paused=True)
-            except InterruptedError:
-                hold_err = None
-            if hold_err:
-                if primary_aid is not None and hasattr(self.bundle, "pause"):
-                    try:
-                        self.bundle.pause(
-                            "whole_body_servo_preempt_hold_failed",
-                            status="error",
-                            expected=(_PRIMARY_CHANNEL, primary_aid),
-                        )
-                    except Exception:
-                        pass
-        self._release_leases("error" if hold_err else "preempted", expected_session=preempt_session)
+        hold_err = self._stand_down(
+            was_live=was_live,
+            primary_aid=primary_aid,
+            pause_reason="whole_body_servo_preempt_hold_failed",
+            lease_reason="preempted",
+            session=preempt_session,
+        )
         if hold_err:
             raise RuntimeError(f"whole_body_servo hold failed: {hold_err}")
 
@@ -1133,13 +1137,17 @@ class WholeBodyServo:
                     ):
                         self._acquire_leases(expected_session=session)
                     outcome = sink.submit(cmd)
+                    resumed = was_holding and outcome.applied
                     with self._lock:
                         if self._session == session:
-                            self._last_outcome = {
+                            rec = {
                                 "verdict": outcome.verdict.value,
                                 "reason": outcome.reason,
                             }
-                    if was_holding and outcome.applied:
+                            if resumed:
+                                rec["resumed_from_hold"] = True
+                            self._last_outcome = rec
+                    if resumed:
                         _log("resumed from watchdog hold")
                 with self._lock:
                     should_tick = self._sink is sink and not self._paused and self._session == session
@@ -1199,25 +1207,15 @@ class WholeBodyServo:
                         self._pending_cmd = None
                         self._session += 1
                         release_session = self._session
-                if had_leases and not getattr(exc, "_hold_attempted", False):
-                    try:
-                        self._hold(expected_session=release_session, allow_paused=True)
-                    except InterruptedError:
-                        pass
-                # Pause bundle BEFORE releasing leases so device.py's
-                # tracker.current(*expected) guard recognizes this worker.
-                aid = getattr(exc, "action_id", None) or primary_aid
-                if aid is not None and hasattr(self.bundle, "pause"):
-                    try:
-                        self.bundle.pause(
-                            "whole_body_servo_failure",
-                            status="error",
-                            expected=(_PRIMARY_CHANNEL, aid),
-                        )
-                    except Exception:
-                        pass
-                if release_session is not None:
-                    self._release_leases("error", expected_session=release_session)
+                self._stand_down(
+                    was_live=had_leases,
+                    primary_aid=getattr(exc, "action_id", None) or primary_aid,
+                    pause_reason="whole_body_servo_failure",
+                    lease_reason="error",
+                    session=release_session,
+                    skip_hold=bool(getattr(exc, "_hold_attempted", False)),
+                    always_pause_bundle=True,
+                )
 
     def _publish_atomic(
         self,
