@@ -365,6 +365,24 @@ def test_primary_port_head_yaw_is_not_a_chassis_command(echo, conflict):
     assert d.can.targets[-1][1] > 0
 
 
+@pytest.mark.parametrize("bad", [{"mode": "position"}, {"dof": 2}])
+def test_sink_counts_top_level_contract_errors(bad):
+    d = device()
+    start(d)
+    d.servo.on_command(command(**bad))
+    info = d.servo.dispatch("info", {})
+    assert not d.can.targets and info["sink"]["counters"] == {"rejected": 1}
+    assert next(iter(bad)) in info["last_error"]
+    # ControlSink only validates the outer fields. Preserve the card's
+    # independent check of the optional descriptor echoed by the publisher.
+    d.servo.on_command(command(control_interface=bad))
+    info = d.servo.dispatch("info", {})
+    assert not d.can.targets and info["last_error"] == "IncompatibleNaviFrame"
+    assert info["sink"]["counters"] == {"rejected": 1}
+    d.servo.on_command(command(control_interface=d.servo.descriptor))
+    assert len(d.can.targets) == 1 and d.servo.last_error == ""
+
+
 def test_missing_observation_time_never_borrows_the_command_time():
     d = device()
     start(d)
@@ -593,6 +611,47 @@ def test_exact_axis_zero_reaches_encoded_can_and_other_axis_keeps_slew(vx, wz):
     cb(command([vx, 0, 0, 0, 0, .1 if wz else 0.], seq=5))
     d.can._transmit_tick()
     assert bytes(d.can._bus.sent[-1][0].data) == protocol.encode_motion_command(vx, wz)
+
+
+@pytest.mark.parametrize("lost", ["stale", "control"])
+def test_relative_worker_skipped_can_zero_survives_later_no_target_receipt(monkeypatch, lost):
+    from test_loco_relative_move import SimCAN, make_device, move, run_to_end
+
+    runtime = bus_device().can
+    d = make_device(runtime)
+    monkeypatch.setattr(runtime, "snapshot", SimCAN().snapshot)
+    send = runtime.set_target
+
+    def cancel_after_first_frame(vx, wz, lease_s):
+        runtime._system_state_at = time.monotonic()
+        send(vx, wz, lease_s=lease_s)
+        if not (vx or wz):  # Controller settling before the first translation.
+            return
+        runtime._transmit_tick()
+        if lost == "stale":
+            runtime._system_state_at -= 10
+        else:
+            runtime._system_state["control_mode"] = protocol.CONTROL_RC
+        d._active_move_stop.set()
+
+    monkeypatch.setattr(runtime, "set_target", cancel_after_first_frame)
+    with patch("device._acp_notify") as notify:
+        started = move(d, x=.3)
+        action_id, status, result = run_to_end(d, notify)
+    assert action_id == started["action_id"] and status == "error"
+    assert result["stop_failed"] and result["stop_confirmed_by_feedback"]
+    assert result["stop_error"] == ("StopSkipped: feedback stale" if lost == "stale"
+                                    else "StopSkipped: not in CAN mode")
+    assert not runtime.target_status()["active"] and len(runtime._bus.sent) == 1
+    assert bytes(runtime._bus.sent[0][0].data) != bytes(8)
+    # A second explicit stop has no pending CAN target. It must not
+    # erase the failed receipt or certify the original brake.
+    again = d.dispatch("stop_move", {"_tool_name": "loco_relative_move"})
+    assert not again["zero_command_sent"] and again["stop_failed"] and again["faulted"]
+    assert again["stop_error"] == result["stop_error"]
+    assert "stop unconfirmed" in move(d, x=.3)["error"]
+    assert d.dispatch("info", {"_tool_name": "loco_relative_move"})["faulted"]
+    assert len(runtime._bus.sent) == 1
 
 
 def test_expiry_uses_remaining_observation_time_and_watchdog_rebases():

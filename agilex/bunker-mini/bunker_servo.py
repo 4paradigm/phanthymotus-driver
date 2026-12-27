@@ -121,7 +121,12 @@ class BunkerServo:
                     not isinstance(g, dict) or g.get("resource", "base") != "base"
                     or g.get("format", "control/velocity") != "control/velocity" for g in groups):
                 return False
-            for key in ("frame", "mode", "dof", "joint_names", "units"):
+            # ControlSink validates and counts top-level mode/dof errors.
+            # It does not inspect an optional descriptor echo.
+            keys = ("frame", "joint_names", "units")
+            if metadata is not command:
+                keys += ("mode", "dof")
+            for key in keys:
                 if key in metadata and metadata[key] != self.descriptor[key]:
                     return False
         return True

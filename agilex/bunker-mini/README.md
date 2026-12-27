@@ -107,6 +107,10 @@ permission defaults to enabled and can be disabled with
    默认只接受 `mcp__actucore__navi`。如需接入已核实的其他来源（包括简写 `navi`），
    须在 `config.yaml` 的 `bunker_servo_sources` 中列出其来源名，重启后核对
    `info.accepted_sources`。来源名仅用于路由，不代替设备授权。优先级较高的有效帧可接管。
+   只接底盘速度口。驱动检查逐帧声明的 `format`、`resource` 和回显元数据。
+   旧帧可能缺少端口标记，仍拒绝带 `head_cmd` 路径段的话题和以 `_head` 结尾的来源。
+   若发布者改名且省略标记，仅凭六维速度无法分辨头部与底盘。顶层 `mode` 或 `dof` 冲突
+   记入 `info.sink.counters.rejected`，嵌套描述冲突显示 `IncompatibleNaviFrame`。
    先拒绝坐标、单位冲突和原始越界，
    首帧从零限步，相邻帧的非零变化量上限为 0.1 m/s、0.2 rad/s。
    任一轴要求归零时该轴立即置零，另一轴仍限步。CAN 发送循环按 50 Hz 复查状态，
@@ -220,10 +224,11 @@ Actions:
   complete before Agent Core has registered it. On runtime versions without
   the mark/hook, the gate is skipped; a 5 s fallback still delivers the
   terminal if the reply never goes out.
-- `stop_move`: cancel and stop now. The outcome (`cancelled`) arrives through
-  ACP. If no move is running and a fault is latched, `stop_move` confirms
-  standstill from fresh feedback and then clears the fault. Interrupt hooks
-  map to `stop_move`.
+- `stop_move` 取消并停车，中断钩子使用同一入口。按动作编号核对 ACP 终态。
+  正常取消返回 `cancelled`。到达目标、取消或异常退出时若跳过零帧或发送失败，终态为
+  `error`，同时查看 `result.stop_failed` 和 `result.stop_error`。已有的安全原因仍记在
+  `safety_reason`。也可从相对移动卡的 `info.last_result` 查看。反馈确认停稳
+  `stop_confirmed_by_feedback=true` 不能证明 CAN 已发零，后续再次停车不会解除发送故障锁。
 
 The card reports `completed` only when all of these hold: position within
 0.02 m, heading within 5 degrees, and standstill confirmed by fresh counters
@@ -252,8 +257,9 @@ stops the base and latches a fault on any of these: stale or missing
 odometry, odometry counter jump/reset, position or heading jump, sustained
 overspeed, CAN watchdog cancellation (`feedback_stale`, `chassis_fault`,
 `estop`, `control_mode_lost`, `lease_expired`, `can_tx_error`), or a stop
-that cannot be confirmed. A latched card rejects `move` until `stop_move`
-clears it. Precision and progress failures (`position_residual`, `stalled`
+that cannot be confirmed. `stop_move` can clear a relative tracking fault
+after fresh standstill confirmation. A CAN stop failure blocks motion for the
+life of the driver process. Precision and progress failures (`position_residual`, `stalled`
 after 10 s without progress, `timeout` after 120 s) are reported but not
 latched. `BUNKER_MOTION_ENABLED=0`, a missing CAN mode and stale chassis
 state are all refused before any motion.
