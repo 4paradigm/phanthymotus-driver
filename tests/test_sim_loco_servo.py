@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -225,6 +227,191 @@ def test_hook_pause_clears_configuration_before_start(rig):
     rig.start(live=False)
     rig.send()
     assert not rig.commands()
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_start_retry_keeps_one_subscription_sequence_and_deadline(rig, subscription, live):
+    node, executor, constructor = subscription
+    rig.start(live=live)
+    rig.send(ttl_ms=150)
+    rig.advance(2)
+    original = rig.commands()
+    for args in (START, {"input_topics": [TOPIC], "instance_id": "base-card", "dry_run": not live}):
+        reply = rig.call("start", **args)
+        assert reply["state"] == "running" and reply["dry_run"] is (not live)
+        assert reply["topic_in"][0]["topic"] == TOPIC
+    constructor.assert_called_once()
+    executor.add_node.assert_called_once_with(node)
+    node.destroy_node.assert_not_called()
+    rig.send(seq=1, ttl_ms=300)
+    assert rig.call("info")["last"]["verdict"] == "dropped" and rig.commands() == original
+    assert rig.advance(3)["lin"] == 0
+    rig.send(seq=2)
+    assert rig.call("info")["last"]["submitted_to_world"] is live
+    assert len(rig.commands()) == (2 if live else 0)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"instance_id": "other-card"}, {"input_topic": "/other"}, {"input_topic": "/head_cmd"},
+    {"input_topics": [TOPIC, "/other"]}, {"dry_run": "false"}, {"dry_run": True},
+])
+def test_start_retry_conflict_never_replaces_a_live_owner(rig, overrides):
+    rig.start()
+    rig.send()
+    node = rig.card._node
+    reply = rig.call("start", **{**START, **overrides})
+    assert reply["state"] == "error" and reply["message"]
+    assert rig.call("info")["state"] == "running" and rig.card._node is node
+    rig.send(seq=2)
+    assert len(rig.commands()) == 2 and rig.commands()[-1]["lin"] == pytest.approx(.08)
+
+
+def test_start_retry_cannot_activate_dry_run_or_undo_pause(rig):
+    rig.start(live=False)
+    rig.call("config", dry_run=False, instance_id="base-card")
+    assert rig.call("start", **START, dry_run=False)["state"] == "error"
+    assert rig.call("start", **START)["dry_run"] is True
+    rig.send()
+    assert not rig.commands()
+    rig.call("stop")
+    rig.start()
+    rig.send()
+    rig.call("pause")
+    assert rig.call("start", **START)["state"] == "paused"
+    rig.send(seq=2)
+    assert len(rig.commands()) == 1
+    rig.call("resume")
+    rig.advance()
+    rig.send(seq=2)
+    assert len(rig.commands()) == 2
+
+
+def test_start_retry_cannot_reclaim_a_revoked_session(rig):
+    rig.start()
+    rig.send()
+    rig.world.set_velocity(-.1, 0.)
+    assert rig.call("start", **START)["state"] == "error"
+    assert rig.call("info")["state"] == "error"
+    rig.send(seq=2)
+    assert len(rig.commands()) == 1 and rig.advance(6)["lin"] < 0
+
+
+def test_start_retry_first_request_must_still_roll_back_if_info_fails(rig, monkeypatch, subscription):
+    node, executor, constructor = subscription
+    rig.call("config", dry_run=False, instance_id="base-card")
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.card, "info", Mock(side_effect=RuntimeError("inspection failed")))
+        result = rig.call("start", **START)
+        assert result["state"] == "error" and "inspection failed" in result["message"]
+    assert rig.call("info")["state"] == "idle"
+    executor.remove_node.assert_called_once_with(node)
+    node.destroy_node.assert_called_once()
+    constructor.return_value = Mock()
+    rig.start()
+    rig.send()
+    assert len(rig.commands()) == 1
+
+
+def test_start_retry_no_instance_id_keeps_legacy_dry_run(rig):
+    assert rig.call("start", input_topic=TOPIC)["dry_run"]
+    retry = rig.call("start", input_topics=[TOPIC])
+    assert retry["state"] == "running" and retry["dry_run"]
+    rig.send()
+    assert not rig.commands()
+
+
+def test_start_retry_pause_warns_when_arm_configuration_is_discarded(rig):
+    rig.call("config", dry_run=False, instance_id="base-card")
+    reply = rig.call("pause")
+    assert reply["state"] == "idle" and "配置已作废" in reply["message"]
+    assert "配置已作废" not in rig.call("pause")["message"]
+    rig.start(live=False)
+    rig.send()
+    assert not rig.commands()
+
+
+@pytest.mark.parametrize("layer", ["packet", "echo"])
+@pytest.mark.parametrize("units, accepted", [
+    ({"linear": "m/s", "angular": "rad/s"}, True), ({"angular": "rad/s"}, True),
+    ({"linear": "mm/s"}, False), ({"time": "ms"}, False), ({"angle": "rad"}, False),
+    ({"unknown": None}, False), ({}, False), ([], False),
+])
+def test_supplied_units_checked_individually(rig, layer, units, accepted):
+    rig.start()
+    descriptor = rig.call("info")["control_interface"]
+    frame = {"control_interface": descriptor}
+    (descriptor if layer == "echo" else frame)["units"] = units
+    rig.send(**frame)
+    last = rig.call("info")["last"]
+    if accepted:
+        assert last["submitted_to_world"] and len(rig.commands()) == 1
+    else:
+        assert last["verdict"] == "rejected" and not rig.commands()
+
+
+@pytest.mark.parametrize("case", ["ttl", "observation", "zero", "before_deadline", "takeover"])
+def test_world_wait_respects_original_deadline_and_owner(rig, monkeypatch, case):
+    rig.start()
+    rig.send()
+    rig.advance()
+    driving = threading.Event()
+    original = rig.world.drive_servo
+
+    def signal_drive(*args):
+        driving.set()
+        return original(*args)
+
+    monkeypatch.setattr(rig.world, "drive_servo", signal_drive)
+    args = {"obs_stamp_ms": rig.wall() - 450} if case == "observation" else {"ttl_ms": 50}
+    if case == "zero":
+        args.update(vx=0., wz=0.)
+    # The worker has passed sink.submit but cannot enter drive_servo's lock.
+    # Advance only the simulated clock, avoiding a scheduling-dependent sleep.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with rig.world._lock:
+            future = pool.submit(rig.send, seq=2, **args)
+            assert driving.wait(timeout=3)
+            if case == "takeover":
+                rig.world.set_velocity(-.1, 0.)
+            rig.clock.advance(.03 if case == "before_deadline" else .051)
+        future.result(timeout=3)
+
+    info = rig.call("info")
+    if case == "takeover":
+        assert info["state"] == "error"
+        rig.send(seq=3)
+        assert len(rig.commands()) == 1 and rig.advance(6)["lin"] < 0
+        return
+    assert info["state"] == "running"
+    if case == "before_deadline":
+        assert len(rig.commands()) == 2 and info["last"]["submitted_to_world"]
+        assert rig.commands()[-1]["expires_ms"] == pytest.approx(rig.world.servo_time_ms() + 20.)
+        rig.clock.advance(.021)
+        rig.world.step(.05)
+        assert rig.world.events()[-1]["event"] == "servo_stop"
+        return
+    assert info["last"]["verdict"] == "dropped" and not info["last"]["submitted_to_world"]
+    assert "过期" in info["last"]["reason"] and info["last"]["seq"] == 2
+    assert rig.world.events()[-1]["event"] == "servo_stop"
+    assert len(rig.commands()) == 1 and rig.advance(4)["lin"] == 0
+    rig.send(seq=2)
+    assert rig.call("info")["last"]["verdict"] == "dropped" and len(rig.commands()) == 1
+    rig.send(seq=3)
+    assert len(rig.commands()) == 2 and rig.commands()[-1]["lin"] == pytest.approx(.04)
+    assert rig.advance()["lin"] > 0
+
+
+@pytest.mark.parametrize("error", [ValueError("等待仿真锁时指令过期"), TimeoutError("backend"), RuntimeError()])
+def test_world_wait_unrelated_failures_still_latch(rig, monkeypatch, error):
+    rig.start()
+    rig.send()
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.world, "drive_servo", Mock(side_effect=error))
+        rig.send(seq=2)
+    info = rig.call("info")
+    assert info["state"] == "error" and info["message"]
+    rig.send(seq=3)
+    assert len(rig.commands()) == 1 and rig.advance(5)["lin"] == 0
 
 
 def test_info_when_local_backend_limits_unavailable(rig, monkeypatch):

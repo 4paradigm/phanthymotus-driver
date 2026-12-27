@@ -8,6 +8,7 @@ import time
 
 from common.control import ControlSink, SCHEMA, Verdict
 from simulator.generic.card_base import Card
+from simulator.generic.world import ServoLeaseExpired
 
 AXES = ("vx", "vy", "vz", "wx", "wy", "wz")
 ZERO = (0.0,) * 6
@@ -81,7 +82,7 @@ def _check_declarations(frame: dict, interface: dict) -> None:
         "mode": interface["mode"], "control_mode": interface["mode"],
         "frame": interface["frame"], "frame_id": interface["frame"],
         "joint_names": interface["joint_names"], "axes": interface["joint_names"],
-        "axis_names": interface["joint_names"], "units": interface["units"],
+        "axis_names": interface["joint_names"],
     }
     layers = [frame]
     if "control_interface" in frame:
@@ -92,6 +93,12 @@ def _check_declarations(frame: dict, interface: dict) -> None:
             raise ValueError("回传的动作空间不完整或不匹配")
         layers.append(echo)
     for layer in layers:
+        if "units" in layer:
+            units = layer["units"]
+            expected_units = interface["units"]
+            if (not isinstance(units, dict) or not units or any(
+                    key not in expected_units or value != expected_units[key] for key, value in units.items())):
+                raise ValueError("速度流的 units 与仿真底盘声明不一致")
         groups = layer.get("groups", [])
         if not isinstance(groups, list) or any(
                 not isinstance(g, dict) or g.get("resource", "base") != "base" for g in groups):
@@ -122,6 +129,7 @@ class LocoServoCard(Card):
         super().__init__(world, config, namespace, ros2)
         self._dry_run = True
         self._configured = None
+        self._instance_id = None
         self._topic = ""
         self._paused = False
         self._session = None
@@ -157,6 +165,7 @@ class LocoServoCard(Card):
         self._running = self._paused = False
         self._brake("停止伺服", release=True)
         self._session = self._sink = self._configured = None
+        self._instance_id = None
         self._dry_run = True
         self._topic = ""
         self._error = self._close_subscription()
@@ -187,6 +196,8 @@ class LocoServoCard(Card):
             if action in ("config", "start") and (self._pending_remove is not None
                                                   or self._pending_destroy is not None):
                 return {"state": "error", "message": self._error + "，请先重试停止", "adapter_ok": False}
+            retrying_start = action == "start" and self._running
+            note = ""
             try:
                 if action == "config":
                     value = args.get("dry_run", True)
@@ -207,6 +218,8 @@ class LocoServoCard(Card):
                     self._stop()
                 elif action == "pause":
                     if not self._running:
+                        if self._configured and not self._configured[1]:
+                            note = "本次关闭空跑的配置已作废，请重新配置后启动。"
                         self._configured = None
                     self._paused = self._running
                     self._brake("暂停伺服")
@@ -217,10 +230,16 @@ class LocoServoCard(Card):
                     self._paused = False
                 elif action != "info":
                     return super().dispatch(action, args)
-                return self.info()
+                result = self.info()
+                if note:
+                    result["message"] = note + result["message"]
+                return result
             except Exception as exc:
                 message = str(exc) or type(exc).__name__
-                if action in ("config", "start"):
+                if retrying_start:
+                    # A conflicting request never owned this subscription.
+                    message += "，现有订阅保持不变，请先停止再重新配置"
+                elif action in ("config", "start"):
                     self._stop()
                     if self._error:
                         message += "，" + self._error
@@ -229,7 +248,12 @@ class LocoServoCard(Card):
     def _start(self, args):
         topic = _topic(args)
         if self._running:
-            raise ValueError("请先停止旧的伺服订阅")
+            if topic != self._topic or args.get("instance_id") != self._instance_id:
+                raise ValueError("实例或话题与现有伺服订阅不匹配")
+            if args.get("dry_run", self._dry_run) is not self._dry_run:
+                raise ValueError("重复启动不能更改空跑模式")
+            # Retain the exact lease, sequence numbers and paused/fault state.
+            return
         if self._ros2 is None:
             raise ValueError("缺少 ROS 2 Core 上下文，无法接收速度流")
         motion = self.world.servo_limits()
@@ -253,6 +277,7 @@ class LocoServoCard(Card):
         if not self._dry_run:
             self._session = self.world.acquire_servo(motion)
         self._subscribe(topic)
+        self._instance_id = args.get("instance_id")
         self._topic = topic
         self._last = {}
         # Same-millisecond commands could have been queued before start.
@@ -339,8 +364,14 @@ class LocoServoCard(Card):
                     self.world.drive_servo(self._session, outcome.values[0], outcome.values[5],
                                            outcome.expires_at_ms)
                     self._last["submitted_to_world"] = True
+                except ServoLeaseExpired as exc:
+                    # The world has already zeroed the target. Consume the sink
+                    # deadline without clearing its replay or priority history.
+                    self._sink.tick()
+                    self._sink.rebase(ZERO)
+                    self._last.update(verdict=Verdict.DROPPED.value, reason=str(exc))
                 except Exception as exc:
-                    self._error = str(exc)
+                    self._error = str(exc) or type(exc).__name__
                     self._last.update(verdict="error", reason=self._error)
                     self._brake(self._error, release=True)
 

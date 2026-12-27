@@ -128,6 +128,10 @@ class Utterance:
                           "cancelled" if self.outcome == "interrupted" else "running"}
 
 
+class ServoLeaseExpired(TimeoutError):
+    """The world discarded a command that expired before it got the lock."""
+
+
 @dataclass
 class ServoSession:
     """Owned by one subscription. Only VirtualWorld mutates this under its lock."""
@@ -450,13 +454,16 @@ class VirtualWorld:
 
     def servo_limits(self) -> dict:
         with self._lock:
-            if not isinstance(self._backend, LocalBackend):
-                raise ValueError("仅支持 LocalBackend 本地仿真")
-            return dict(self._backend.motion_limits(), tick_hz=self._tick_hz)
+            return self._servo_limits_locked()
+
+    def _servo_limits_locked(self) -> dict:
+        if not isinstance(self._backend, LocalBackend):
+            raise ValueError("仅支持 LocalBackend 本地仿真")
+        return dict(self._backend.motion_limits(), tick_hz=self._tick_hz)
 
     def acquire_servo(self, limits: dict) -> ServoSession:
         with self._lock:
-            if self.servo_limits() != limits:
+            if self._servo_limits_locked() != limits:
                 raise ValueError("场景已改变，请重新启动项目协商限值")
             if self._stopping.is_set() or not self._backend.health():
                 raise ValueError("仿真后端不可用")
@@ -478,7 +485,7 @@ class VirtualWorld:
                 raise ValueError(session.revoked or "伺服控制权已释放")
             if self.servo_time_ms() >= expires_ms:
                 self._zero_servo_locked("速度或观测已过期")
-                raise ValueError("等待仿真锁时指令过期")
+                raise ServoLeaseExpired("等待仿真锁时指令或观测过期")
             if not (lin or ang):
                 self._zero_servo_locked("收到零速指令")
                 return
