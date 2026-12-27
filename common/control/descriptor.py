@@ -31,6 +31,8 @@ MODES = (
 
 RESPONSE_SOURCES = ("measured", "vendor-spec", "estimate")
 
+VELOCITY_FORMATS = {"base": "control/velocity", "head": "control/head_velocity"}
+
 # ── `eef_pose` 的布局 ───────────────────────────────────────────────────────
 #
 # 每个末端占 **7 维**：`[x, y, z, qx, qy, qz, qw]` —— 米，加一个**单位四元数**，
@@ -207,6 +209,8 @@ class Descriptor:
     def twist_targets(self) -> frozenset[str]:
         """Explicit receiver declarations, independent of resource arbitration.
 
+        A single base/head twist uses the driven link's own frame. See the
+        motus.control/1 Descriptor contract in README_dev.md.
         An empty set leaves routing to the driver. Two targets on a single
         resource are contradictory and must never select an actuator.
         """
@@ -220,10 +224,9 @@ class Descriptor:
         if self.resource:
             targets.add(self.resource)
         for part in (self, *self.groups):
-            if part.format == "control/velocity":
-                targets.add("base")
-            elif part.format == "control/head_velocity":
-                targets.add("head")
+            for target, fmt in VELOCITY_FORMATS.items():
+                if part.format == fmt:
+                    targets.add(target)
             for frame in (part.frame, part.frame_id):
                 if frame == "base_link":
                     targets.add("base")

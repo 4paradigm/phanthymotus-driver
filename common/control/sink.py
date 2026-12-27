@@ -84,7 +84,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from . import rotation
-from .descriptor import SCHEMA, Descriptor, parse_descriptor
+from .descriptor import SCHEMA, VELOCITY_FORMATS, Descriptor, parse_descriptor
 
 
 class Verdict(str, Enum):
@@ -549,7 +549,7 @@ class ControlSink:
         if len(self._twist_targets) != 1:
             return Outcome(Verdict.REJECTED, "twist receiver target declarations disagree")
         target = next(iter(self._twist_targets))
-        expected = "control/velocity" if target == "base" else "control/head_velocity"
+        expected = VELOCITY_FORMATS[target]
         if message.get("resource", target) != target:
             return Outcome(Verdict.REJECTED, f"twist receiver expects resource={target!r}")
         if message.get("format", expected) != expected:

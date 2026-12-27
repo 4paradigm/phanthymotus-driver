@@ -1652,7 +1652,7 @@ from it.
         "max_velocity": [...],                  # optional
         "max_delta_per_step": [...],            # optional
     },
-    "frame": "base_link",           # eef_pose / twist only
+    "frame": "base_link",           # eef_pose reference frame or driven link for a base twist
     "end_effector": {"type": "gripper_2f", "range": [0.0, 0.09], "units": "m"},
     "rate": {"max_hz": 100, "expected_hz": 30, "watchdog_ms": 200,
              "max_obs_age_ms": 300},
@@ -1664,6 +1664,32 @@ from it.
 `force_torque` must be present **even as `null`**. `parse_descriptor` rejects a
 descriptor that omits it, because omitting it is how a robot ends up assumed to
 have a protection it does not have.
+
+#### 单独控制底盘或头部时的 `twist` 描述
+
+在 `motus.control/1` 中，单独控制底盘或头部的 `twist` 速度必须用
+**被驱动部位自身的坐标系**表达。只要声明了 `frame` 或 `frame_id`，就必须填写该部位的坐标系。
+若上游速度在其他坐标系中表达，先将速度变换到被驱动部位的坐标系，再声明并发送。
+例如，头部速度必须用 `head_link` 表达，即使只发偏航速度也不能写成 `base_link`。
+接收端不做坐标变换。`eef_pose` 的 `frame` 仍表示末端绝对位姿的参考坐标系。
+
+下列字段在接口顶层和各分组中均可选。新驱动建议用顶层 `frame` 和
+`groups[].resource` 明确目标。若声明多项，各项必须一致。
+
+| 接口顶层 | 分组 | 底盘 | 头部 |
+|---|---|---|---|
+| `resource` | `groups[].resource` | `base` | `head` |
+| `format` | `groups[].format` | `control/velocity` | `control/head_velocity` |
+| `frame` | `groups[].frame` | `base_link` | `head_link` |
+| `frame_id` | `groups[].frame_id` | `base_link` | `head_link` |
+
+本表适用于接口和所有分组均为 `twist` 的单目标控制。分组声明多个不同的非空资源、
+包含其他执行器或混合控制模式时，不套用本表。部分分组省略 `resource` 时仍检查
+其余分组声明的单一资源。资源仲裁仍只看 `groups[].resource`。
+
+在上述范围内，表中任一声明都能识别目标。若声明同时指向底盘和头部，接收端拒绝
+带目标标记的速度帧。无法识别目标时沿用驱动原有检查，未列出的坐标系名称不用于
+推断目标。运行中不能通过更新限值改换目标。
 
 #### `groups` — 混合向量，以及 `advisory`
 
@@ -1741,16 +1767,14 @@ is about 30 KB/s, and the dashboard can render it directly.
 单独控制底盘或头部时，生产者按协商结果在每一帧的顶层添加下列两个字段，
 包括零速帧和两次接口回显之间的帧。转发器须原样保留这两个字段。
 
-| 目标 | `format` | `resource` | 典型接口坐标系 |
-|---|---|---|---|
-| 底盘 | `control/velocity` | `base` | `base_link` |
-| 头部 | `control/head_velocity` | `head` | `head_link` |
+| 目标 | `format` | `resource` |
+|---|---|---|
+| 底盘 | `control/velocity` | `base` |
+| 头部 | `control/head_velocity` | `head` |
 
 底盘和头部都可能只发偏航速度，且可以共用生产者和端口。不要通过话题名、端口号、
-向量维数或数值猜目标。接收端用接口及各分组的 `resource`、`format`、`frame` 和
-`frame_id` 核对明确的目标。部分分组未声明资源时仍检查其他分组的单一目标。
-资源仲裁仍用 `groups[].resource`，已启动的接口不能通过更新限值改换目标。
-若速度帧带有目标声明，接收端须在下发前核对各声明和本端目标。冲突时返回
+向量维数或数值猜目标。接收端按上文 Descriptor 的单目标规则确定本端目标。
+下发前，速度帧只带一项标记时核对该项，两项都带时逐项核对。冲突时返回
 `REJECTED`，不写入目标，不消耗该指令的序号，也不为上一条指令续期。
 
 这是 `motus.control/1` 的增量字段。旧生产者可能两项都不带，此时沿用原有检查。
