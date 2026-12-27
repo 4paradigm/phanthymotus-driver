@@ -255,6 +255,7 @@ def test_binding_failure_never_requests_can_mode_and_can_failure_unbinds():
     {"input_topic": "/a", "input_topics": ["/a", "/b"]},
     {"input_topic": "/a", "input_topics": ["/b"]},
     {"input_topics": "/a"}, {"input_topics": [" "]}, {"input_topics": []},
+    {"input_topic": "/actucore/navi/head_cmd"}, {"input_topics": ["/navi/HEAD_CMD"]},
 ])
 def test_core_ambiguous_wires_are_rejected_before_subscription_or_can(inputs):
     d = device()
@@ -340,6 +341,28 @@ def test_reject_incompatible_chassis_metadata(invalid):
     assert d.can.targets == [(0.1, 0.2, 0.3)]
     assert d.servo.dispatch("info", {})["topic_in"] == [
         {"format": "control/velocity", "topic": "/navi/control"}]
+
+
+@pytest.mark.parametrize("echo", [False, True])
+@pytest.mark.parametrize("conflict", [
+    {"format": "control/head_velocity"}, {"resource": "head"},
+    {"groups": [{"resource": "base"}, {"resource": "head"}]},
+    {"groups": [{"resource": "base", "format": "control/head_velocity"}]},
+    {"groups": ["head"]}, {"groups": None},
+])
+def test_primary_port_head_yaw_is_not_a_chassis_command(echo, conflict):
+    d = device()
+    start(d)
+    yaw = [0., 0., 0., 0., 0., .2]
+    base = {"format": "control/velocity", "resource": "base"}
+    frame = dict(base, control_interface=dict(base))
+    (frame["control_interface"] if echo else frame).update(conflict)
+    d.servo.on_command(command(yaw, **frame))
+    assert d.can.targets == []
+    assert d.servo.last_error == "IncompatibleNaviFrame"
+    d.servo.on_command(command(yaw, **base, control_interface=d.servo.descriptor))
+    assert len(d.can.targets) == 1
+    assert d.can.targets[-1][1] > 0
 
 
 def test_missing_observation_time_never_borrows_the_command_time():
@@ -434,6 +457,31 @@ def test_invalid_velocity_source_configuration(sources):
     d.config["bunker_servo_sources"] = sources
     with pytest.raises(ValueError, match="sources"):
         BunkerServo(d)
+
+
+@pytest.mark.parametrize("action,state", [("pause", "paused"), ("stop", "idle")])
+@pytest.mark.parametrize("sent", [False, True])
+def test_stop_receipt_reflects_zero_transmission(action, state, sent):
+    d = device()
+    start(d)
+    d.can.stop_motion = lambda: {"state": "stopped", "zero_command_required": sent,
+                                 "zero_command_sent": sent}
+    assert d.servo.dispatch(action, {}) == {
+        "state": state, "zero_command_required": sent, "zero_command_sent": sent}
+
+
+def test_stop_receipt_reports_current_failure_after_feedback_skip():
+    d = device()
+    start(d)
+    d.can.stop_motion = lambda: {"zero_skipped": "feedback stale"}
+    with pytest.raises(RuntimeError, match="feedback stale"):
+        d.servo.dispatch("pause", {})
+    assert d.servo.last_error == "StopSkipped: feedback stale"
+    d.can.stop_motion = lambda: {"zero_command_required": True, "zero_command_sent": False}
+    with pytest.raises(RuntimeError, match="transmission failed"):
+        d.servo.dispatch("pause", {})
+    assert d.servo.last_error == "StopFailed"
+    assert d.servo.stop_failed
 
 
 def test_skipped_stop_due_to_lost_feedback_has_a_distinct_reason_and_latches():

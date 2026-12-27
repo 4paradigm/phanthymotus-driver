@@ -4,7 +4,7 @@ import json
 import math
 import time
 
-from can_runtime import SERVO_GUARD_REASONS, TX_FAULT
+from can_runtime import SERVO_GUARD_REASONS, TX_FAULT, servo_tx_fault
 from common.control import ControlSink, Verdict, parse_descriptor
 from common.vendor_runtime import tool
 
@@ -23,6 +23,8 @@ def _control_topic(args):
         topic = topics[0]
     if not isinstance(topic, str) or not topic.strip() or topic != topic.strip():
         raise ValueError("input_topic is required")
+    if "head_cmd" in topic.lower().split("/"):
+        raise ValueError("connect a chassis velocity topic, not head_cmd")
     return topic
 
 
@@ -109,6 +111,16 @@ class BunkerServo:
             if (not isinstance(metadata, dict)
                     or metadata.get("frame_id", "base_link") != self.descriptor["frame"]):
                 return False
+            # A legacy Navi primary port can also target a head. The source
+            # and a pure yaw vector alone cannot distinguish that stream.
+            if (metadata.get("format", "control/velocity") != "control/velocity"
+                    or metadata.get("resource", "base") != "base"):
+                return False
+            groups = metadata.get("groups", [])
+            if not isinstance(groups, list) or any(
+                    not isinstance(g, dict) or g.get("resource", "base") != "base"
+                    or g.get("format", "control/velocity") != "control/velocity" for g in groups):
+                return False
             for key in ("frame", "mode", "dof", "joint_names", "units"):
                 if key in metadata and metadata[key] != self.descriptor[key]:
                     return False
@@ -120,11 +132,12 @@ class BunkerServo:
 
     def stop_locked(self):
         """Stop under _motion_lock, including a handoff to a reserved move."""
+        failure = "StopFailed"
         try:
             result = self.device.can.stop_motion()
             if result.get("zero_skipped"):
-                self.last_error = "StopSkipped: " + result["zero_skipped"]
-                raise RuntimeError(self.last_error)
+                failure = "StopSkipped: " + result["zero_skipped"]
+                raise RuntimeError(failure)
             if (result.get("zero_command_required") and not result.get("zero_command_sent")
                     or self.device.can.target_status()["last_tx_error"]):
                 raise RuntimeError("CAN zero velocity transmission failed")
@@ -132,14 +145,12 @@ class BunkerServo:
         except Exception:
             self.paused = self.running
             self.stop_failed = True
-            if not self.last_error.startswith("StopSkipped:"):
-                self.last_error = "StopFailed"
+            self.last_error = failure
             raise
 
     def _check_tx(self):
         status = self.device.can.target_status()
-        if status["last_tx_error"] or status["cancel_reason"] not in (
-                None, "motion lease expired", "motion stopped"):
+        if servo_tx_fault(status["last_tx_error"], status["cancel_reason"]):
             raise RuntimeError(TX_FAULT)
 
     def _fault(self, exc):
@@ -234,7 +245,7 @@ class BunkerServo:
                         "sink": self.sink.stats() if self.sink else {}}
             if action == "stop":
                 try:
-                    self.pause_locked()
+                    receipt = self.pause_locked() or {}
                 finally:
                     if self.subscription is not None:
                         self.device.bridge.unbind_control(self.subscription)
@@ -242,10 +253,10 @@ class BunkerServo:
                     self.running = self.paused = False
                     self.sink = None
                     self.topic = ""
-                return {"state": "idle"}
+                return {**receipt, "state": "idle"}
             if action == "pause":
-                self.pause_locked()
-                return {"state": "paused" if self.running else "idle"}
+                receipt = self.pause_locked() or {}
+                return {**receipt, "state": "paused" if self.running else "idle"}
             if action not in ("start", "resume"):
                 raise ValueError("unknown bunker_servo action")
             if not self.device._motion_enabled:

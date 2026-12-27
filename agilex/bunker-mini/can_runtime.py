@@ -24,8 +24,16 @@ SERVO_GUARD_REASONS = frozenset((
     TX_FAULT, TARGET_EXPIRED, STALE_FEEDBACK, ABNORMAL_STATE, CRITICAL_FAULT, NOT_IN_CAN_MODE,
 ))
 
+MOTION_STOPPED = "motion stopped"
+LEASE_EXPIRED = "motion lease expired"
+
 # Bound the shortest signed delta between consecutive motor position frames.
 ODOMETRY_PULSE_JUMP_LIMIT = 100_000
+
+
+def servo_tx_fault(last_tx_error, cancel_reason) -> bool:
+    """Only normal expiry and an explicit stop allow another servo target."""
+    return bool(last_tx_error) or cancel_reason not in (None, MOTION_STOPPED, LEASE_EXPIRED)
 
 
 def find_gs_usb_interface(sys_class_net: str = "/sys/class/net") -> str:
@@ -223,7 +231,7 @@ class BunkerCAN:
             was_active = self._tx_active
             if not active:
                 if target is not None and now >= self._target_deadline:
-                    self._target_cancel_reason = "motion lease expired"
+                    self._target_cancel_reason = LEASE_EXPIRED
                 self._target = None
                 self._tx_active = False
             elif status_fresh and system and no_critical_faults \
@@ -338,8 +346,7 @@ class BunkerCAN:
             # cancellation with the following Navi frame.
             with self._motion_tx_lock:
                 with self._lock:
-                    if self._last_tx_error or self._target_cancel_reason not in (
-                            None, "motion stopped", "motion lease expired"):
+                    if servo_tx_fault(self._last_tx_error, self._target_cancel_reason):
                         raise RuntimeError(TX_FAULT)
                     remaining = (servo_deadline_ms - time.time() * 1000) / 1000
                     if remaining <= 0:
@@ -377,7 +384,7 @@ class BunkerCAN:
                 was_active = self._tx_active or self._target is not None
                 self._target = None
                 self._target_deadline = 0.0
-                self._target_cancel_reason = "motion stopped"
+                self._target_cancel_reason = MOTION_STOPPED
                 self._tx_active = False
                 state = dict(self._system_state or {})
                 fresh = time.monotonic() - self._system_state_at <= STATUS_TIMEOUT_S

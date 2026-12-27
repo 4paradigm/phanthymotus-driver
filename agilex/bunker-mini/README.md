@@ -116,6 +116,9 @@ permission defaults to enabled and can be disabled with
    `last_drop` 单独记录最近一次被丢弃的帧及原因，例如重复序号。它只保留历史原因，
    后续合法帧仍可接收。判断故障时须另看当前状态、错误和停车回执。
    `pause` 停止输入并保留订阅及序号，`resume` 不接受已处理过的序号。
+   `pause` 和 `stop` 实际调用停车时，回执中 `zero_command_required` 表示是否需要发送零速，
+   `zero_command_sent` 表示是否已发送。未启动或由其他移动任务占用时不干预，回执不含这两项。
+   发送成功不代表已停稳。连续停车失败时，`last_error` 说明最近一次失败的原因。
    若上游 Navi 单独重启并从 1 重新编号，先确认底盘安全，再显式 `stop` 解除订阅，
    然后 `start` 新建连接。定时移动或相对移动抢占后，
    待动作完成、故障排除，再显式 `resume` 并发送新帧。若停车发送失败，须现场检查
@@ -135,7 +138,7 @@ permission defaults to enabled and can be disabled with
 成功重新启动或恢复接收时清除 `last_fault`。底盘自身的通信保护无法证明车辆已经停稳。
 短暂断流且停车发送成功时，新的有效帧会恢复输入，恢复事件见日志和 `info.last_activity`。
 默认部署仍执行原始 CAN 初始化与降权步骤。显式指定测试命令时只运行该命令，不启动硬件服务。
-   本次仅做离线模拟，真机未验证。
+本次仅做离线模拟，真机未验证。获得现场授权并安排有人监护的验收前，不在机器人上启动此卡。
 
 ## Wheel odometry source (`odometry_source`)
 
