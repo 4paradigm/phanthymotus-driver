@@ -36,6 +36,9 @@ def clock(monkeypatch):
         def monotonic(self):
             return self.ms / 1000
 
+        def monotonic_ns(self):
+            return self.ms * 1_000_000
+
         def advance(self, ms):
             self.ms += ms
 
@@ -197,9 +200,21 @@ def test_sdk_failure_is_not_an_applied_velocity():
     assert card._info()["last"]["verdict"] == "REFUSED"
 
 
-@pytest.mark.parametrize("history", ["unused", "rejected", "zero", "write_timeout"])
-def test_config_without_an_outstanding_velocity_never_writes(history, clock):
+@pytest.mark.parametrize("active", [False, True])
+def test_bare_submit_cannot_advance_next_live_velocity(active, clock):
     card, client = open_card()
+    if active:
+        card._on_message(frame())
+    card._sink.submit(json.loads(frame(2).data))
+    assert card._info()["last"]["verdict"] == "REFUSED"
+    assert client.SetVelocity.call_count == client.StopMove.call_count == int(active)
+    clock.advance(2)
+    card._on_message(frame(3))
+    assert client.SetVelocity.call_count == int(active) + 1
+    assert client.SetVelocity.call_args.args[0] == pytest.approx(.4)
+
+
+def _exercise_idle_history(card, client, history):
     if history == "rejected":
         card._on_message(frame(vx=9.))
     elif history == "zero":
@@ -210,6 +225,13 @@ def test_config_without_an_outstanding_velocity_never_writes(history, clock):
         card._on_message(frame())
     expected = int(history in ("zero", "write_timeout"))
     assert client.SetVelocity.call_count == client.StopMove.call_count == expected
+    return expected
+
+
+@pytest.mark.parametrize("history", ["unused", "rejected", "zero", "write_timeout"])
+def test_config_without_an_outstanding_velocity_never_writes(history, clock):
+    card, client = open_card()
+    expected = _exercise_idle_history(card, client, history)
     client.StopMove.return_value = 9
     queued = frame(3, vx=0., wz=.6)
     assert card.dispatch("config", {"rotate_only": True, "require_standing": False})["ok"]
@@ -217,10 +239,67 @@ def test_config_without_an_outstanding_velocity_never_writes(history, clock):
     assert card._info()["last"]["verdict"] == "REFUSED"
     assert not card._info()["stop_fault"]
     assert client.SetVelocity.call_count == client.StopMove.call_count == expected
-    # A manual stop remains a real brake request even before the first motion.
+    # A fresh turn after reconfiguration still needs a confirmed brake.
+    clock.advance(2)
+    client.SetVelocity.side_effect = None
+    card._on_message(frame(4, vx=0., wz=.6))
+    assert client.SetVelocity.call_count == expected + 1
     assert card.dispatch("stop", {})["code"] == "STOP_UNCONFIRMED"
     assert client.StopMove.call_count == expected + 1
     assert not card.dispatch("config", {"rotate_only": False})["ok"]
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+@pytest.mark.parametrize("history", ["unused", "rejected", "zero", "write_timeout"])
+def test_stop_without_an_outstanding_velocity_only_detaches(history, shutdown, clock):
+    card, client = open_card()
+    owner = card._sink
+    card._sub_node = node = Mock()
+    card._ticker = timer = object()
+
+    class Proxy:
+        GetFsmIdForServo = client.GetFsmId
+        SetVelocity = client.SetVelocity
+        StopMoveForServo = client.StopMove
+        StopMove = Mock()
+
+    card._client = Proxy()
+    expected = _exercise_idle_history(card, client, history)
+    client.StopMove.return_value = None if shutdown else 9
+    if shutdown:
+        card.stop()
+    else:
+        assert card.dispatch("stop", {})["state"] == "idle"
+    assert card._info()["state"] == "idle" and not card.stop_fault
+    assert card._sink is card._sub_node is card._ticker is None
+    node.destroy_timer.assert_called_once_with(timer)
+    card._executor.remove_node.assert_called_once_with(node)
+    node.destroy_node.assert_called_once()
+    state = card.dispatch("start", {"input_topic": TOPIC})["state"]
+    assert state == ("error" if shutdown else "running")
+    clock.advance(2)
+    card._on_message(frame(3), owner)
+    assert client.SetVelocity.call_count == client.StopMove.call_count == expected
+    card._client.StopMove.assert_not_called()
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_stop_retries_unconfirmed_brake_even_after_unknown_first_write(shutdown, clock):
+    card, client = open_card()
+    client.SetVelocity.side_effect = TimeoutError()
+    client.StopMove.side_effect = [None, 9, 0]
+    card._on_message(frame())
+    assert card.stop_fault and card._info()["applied"] == 0
+    client.StopMove.assert_called_once()
+    if shutdown:
+        card.stop()
+    else:
+        assert card.dispatch("stop", {})["code"] == "STOP_UNCONFIRMED"
+    assert card.stop_fault and client.StopMove.call_count == 2
+    assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "error"
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert not card.stop_fault and client.StopMove.call_count == 3
+    client.SetVelocity.assert_called_once()
 
 
 @pytest.mark.parametrize("ret", [0, 3104])
@@ -408,6 +487,24 @@ def test_late_fsm_read_cannot_revive_command(clock):
     card._on_message(frame())
     client.SetVelocity.assert_not_called()
     assert card._info()["last"]["verdict"] == "REFUSED"
+
+
+def test_active_stream_refreshes_posture_at_exact_cache_expiry(clock):
+    card, client = open_card()
+    client.GetFsmId.side_effect = [(0, 811), (0, 1)]
+    card._on_message(frame())
+    clock.advance(100)
+    card._on_message(frame(2))
+    clock.advance(99)
+    card._on_message(frame(3))
+    assert client.SetVelocity.call_count == 3
+    client.GetFsmId.assert_called_once()
+    clock.advance(1)
+    card._on_message(frame(4))
+    assert client.GetFsmId.call_count == 2
+    assert client.SetVelocity.call_count == 3
+    assert card._info()["last"]["verdict"] == "REFUSED"
+    client.StopMove.assert_called_once()
 
 
 @pytest.mark.parametrize("delay", [49, 50, 51])
@@ -1130,7 +1227,7 @@ def test_group_head_target_cannot_be_mistaken_for_base_yaw(echo, group, clock):
     client.SetVelocity.assert_called_once_with(0., 0., .25, .2)
 
 
-@pytest.mark.parametrize("reason", ["reject", "expire", "pause"])
+@pytest.mark.parametrize("reason", ["reject", "expire", "pause", "stop", "shutdown"])
 def test_dry_run_clears_a_stale_preview(reason, clock):
     card, client = open_card(True)
     card._on_message(frame())
@@ -1140,8 +1237,10 @@ def test_dry_run_clears_a_stale_preview(reason, clock):
     elif reason == "expire":
         clock.advance(201)
         card._tick()
+    elif reason == "shutdown":
+        card.stop()
     else:
-        card.dispatch("pause", {})
+        card.dispatch(reason, {})
     assert card._info()["last_twist"] == [0., 0., 0.]
     client.StopMove.assert_not_called()
     client.SetVelocity.assert_not_called()
@@ -1341,8 +1440,10 @@ def test_teardown_failure_preserves_brake_result_and_detaches_callbacks(stage, b
     assert client.SetVelocity.call_count == 1
 
 
-def test_shutdown_continues_past_servo_cleanup_failure():
+def test_shutdown_continues_past_servo_cleanup_failure(clock):
     card, client = open_card()
+    card._on_message(frame())
+    client.SetVelocity.assert_called_once()
     card._sub_node = node = Mock()
     card._ticker = Mock()
     node.destroy_timer.side_effect = RuntimeError("timer teardown")

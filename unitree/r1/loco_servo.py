@@ -378,6 +378,7 @@ class LocoServoPlugin:
         self._restart_pending = False
         self._command = None
         self._apply_error = ""
+        self._rebase_pending = False
         self._last_twist = None
         self._sink = None
         self._sub_node = None
@@ -640,13 +641,18 @@ class LocoServoPlugin:
     def _stop(self):
         if not self._running and not self._stop_fault:
             return {"state": "idle"}
-        must_brake = self._stop_fault or not self._paused
+        # A subscription alone does not own the chassis. An uncertain write
+        # already requested a brake in _apply. Retry if that brake failed,
+        # even if the first write was never acknowledged.
+        must_brake = self._active or self._stop_fault
         self._running = self._paused = False
         self._restart_pending = False
         self._sink = None
         self._epoch += 1
         if must_brake and self._hold(recover_fault=self._stop_fault):
             self._stop_fault = False
+        elif self._dry_run:
+            self._last_twist = [0., 0., 0.]
         cleanup_error = self._detach()
         result = self._fault_reply() if self._stop_fault else {"state": "idle"}
         if cleanup_error:
@@ -756,8 +762,10 @@ class LocoServoPlugin:
             self._fsm_problem = ""
             return ""
 
-        now = time.monotonic()
-        if now - self._fsm_checked_at < FSM_CACHE_S:
+        # A float subtraction can round exactly 200 ms down, reusing the
+        # previous posture for a third frame at 10 Hz.
+        now = time.monotonic_ns()
+        if now - self._fsm_checked_at < int(FSM_CACHE_S * 1_000_000_000):
             return self._fsm_problem
 
         self._fsm_checked_at = now
@@ -863,6 +871,7 @@ class LocoServoPlugin:
         if self._sink is not None:
             self._sink.rearm(min_stamp_ms=self._since_ms)
             self._sink.rebase((0.,) * DOF)
+            self._rebase_pending = False
 
     def _on_message(self, message, owner=None):
         epoch = self._epoch
@@ -899,6 +908,9 @@ class LocoServoPlugin:
                 else:
                     self._reject(rejected.reason if rejected else "无效重启帧")
                 return
+            if self._rebase_pending:
+                sink.rebase((0.,) * DOF)
+                self._rebase_pending = False
             self._apply_error = ""
             self._command = command
             try:
@@ -924,8 +936,10 @@ class LocoServoPlugin:
             self._last_twist = [0., 0., 0.]
         elif self._active and not self._stop_fault:
             self._hold()
-        if self._sink is not None:
-            self._sink.rebase((0.,) * DOF)
+        # A bare submit without command context can reject inside _apply.
+        # submit still records its requested values on return, so rebase
+        # outside it, before the next callback can use that slew baseline.
+        self._rebase_pending = True
 
     def _record_refusal(self, reason):
         self._refused += 1
