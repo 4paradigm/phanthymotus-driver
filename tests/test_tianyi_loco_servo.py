@@ -481,6 +481,40 @@ def test_navi_old_frame_keeps_contract_error_and_rejection_count(setup, invalid)
     assert servo._counts["accepted"] == 1 and any(servo._backend.messages[-1])
 
 
+@pytest.mark.parametrize("obs", ["missing", None, False, "not a number", float("nan"), float("inf"), "future"])
+def test_navi_old_frame_invalid_observation_rejected_once_without_submit(setup, monkeypatch, obs):
+    servo = setup.create()
+    assert servo.dispatch("start", {"input_topic": "/navi/cmd"})["state"] == "running"
+    msg = command(setup, seq=7, priority=99)
+    if obs == "missing":
+        del msg["obs_stamp_ms"]
+    elif obs == "future":
+        setup.clock.advance(.5)
+        msg["obs_stamp_ms"] = int(setup.clock.time() * 1000) + 101
+    else:
+        msg["obs_stamp_ms"] = obs
+    submitted = []
+    submit = servo._sink.submit
+
+    def record(command):
+        submitted.append(command)
+        return submit(command)
+
+    monkeypatch.setattr(servo._sink, "submit", record)
+    send(servo, msg)
+    assert servo._last["verdict"] == "REJECTED"
+    expected = "future" if obs == "future" else "obs_stamp_ms"
+    assert expected in servo._last["reason"] and "predates" in servo._last["reason"]
+    assert servo._counts["rejected"] == servo._sink.counters["rejected"] == 1
+    assert servo._counts["accepted"] == servo._counts["dropped"] == 0
+    assert servo._sink.stats()["holder"] is None and not submitted and not servo._backend.messages
+    setup.clock.advance()
+    fresh = command(setup, seq=7)
+    send(servo, fresh)
+    assert submitted == [fresh] and servo._counts["accepted"] == 1
+    assert len(servo._backend.messages) == 1 and any(servo._backend.messages[0])
+
+
 @pytest.mark.parametrize("boundary,axis,value", [
     ("start", 5, 5.0), ("resume", 5, -5.0), ("start", 1, .01),
     ("config", 0, .2), ("config", 0, -.2),

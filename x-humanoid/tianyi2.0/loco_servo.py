@@ -12,7 +12,7 @@ import math
 import threading
 import time
 
-from common.control import SCHEMA, ControlSink, Outcome, Verdict, parse_descriptor
+from common.control import ControlSink, Outcome, Verdict, parse_descriptor
 from servo_ipc import next_stamp_ms, validated_input_topic, velocity_stream_problem
 from slamtec_velocity import (ChassisBusy, CommandLeaseExpired,
                               SlamtecVelocityBackend, StaleVelocityCommand)
@@ -477,6 +477,11 @@ class LocoServoPlugin:
         self._sink.rearm(min_stamp_ms=floor)
         self._session_floor_ms = floor
 
+    def _velocity_sink(self, apply, **options):
+        return ControlSink(self._parsed_descriptor, apply, require_observation=True,
+                           max_ttl_ms=CANCEL_AFTER_MS, require_live_lease=True,
+                           future_tolerance_ms=100, reject_raw_bounds=True, **options)
+
     def _start(self, args):
         if self._closing:
             return {"state": "error", "error": "previous control worker is stopping; retry stop before restart"}
@@ -509,12 +514,9 @@ class LocoServoPlugin:
         # A producer's TTL is admission-only. Preserve 1 s frames supported by
         # this adapter, but never promise to accept beyond action cancellation.
         self._session_floor_ms = next_stamp_ms(time.time())
-        self._sink = ControlSink(self._parsed_descriptor, self._apply,
-                                 min_stamp_ms=self._session_floor_ms,
-                                 require_observation=True, max_ttl_ms=CANCEL_AFTER_MS,
-                                 require_live_lease=True, future_tolerance_ms=100,
-                                 reject_raw_bounds=True,
-                                 on_watchdog=self._soft_hold, on_abort=self._soft_hold)
+        self._sink = self._velocity_sink(
+            self._apply, min_stamp_ms=self._session_floor_ms,
+            on_watchdog=self._soft_hold, on_abort=self._soft_hold)
         self._sink.rebase([0.0] * 6)
         try:
             self._open(self._input_topic, generation)
@@ -646,37 +648,16 @@ class LocoServoPlugin:
             self._controller_wake.set()
 
     def _old_session_diagnostic(self, command):
-        # Diagnostic classification only. The sink checks the twist envelope
-        # and TTL before its timestamp floor. Never hide those failures under
-        # DROPPED or infer their type from a human-readable reason.
-        if not isinstance(command, dict):
+        stamp = command.get("stamp_ms") if isinstance(command, dict) else None
+        if type(stamp) not in (int, float) or not 0 <= stamp < self._session_floor_ms:
             return None
-        stamp = command.get("stamp_ms")
-        if type(stamp) not in (int, float) or not stamp < self._session_floor_ms:
-            return None
-        descriptor = self._parsed_descriptor
-        values, ttl = command.get("values"), command.get("ttl_ms")
-        if (command.get("schema") != SCHEMA or command.get("mode") != descriptor.mode
-                or command.get("dof") != descriptor.dof
-                or not isinstance(values, list) or len(values) != descriptor.dof
-                or not isinstance(command.get("source"), str) or not command["source"]):
-            return None
-        try:
-            if not (all(type(v) in (int, float) and math.isfinite(v) for v in (stamp, ttl, *values))
-                    and 0 < ttl <= CANCEL_AFTER_MS):
-                return None
-        except OverflowError:
-            return None
-
-        # The sink stops at the floor before checking bounds. Report both
-        # faults using the active descriptor, before any local turn cap.
-        reason = "command predates start/resume/config"
-        for i, value in enumerate(values):
-            lo, hi = descriptor.lower[i], descriptor.upper[i]
-            if not lo <= value <= hi:
-                return Outcome(Verdict.REJECTED,
-                               f"{descriptor.joint_names[i]} at {value} outside [{lo}, {hi}], {reason}")
-        return Outcome(Verdict.DROPPED, reason)
+        # Preserve the frame and the live wall clock for observation checks.
+        # Only the live sink has a session floor, callbacks and sequence state.
+        probe = self._velocity_sink(apply=None)
+        check = probe.validate(command)
+        if check is None or check.verdict is Verdict.DROPPED:
+            return Outcome(Verdict.DROPPED, "command predates start/resume/config")
+        return check
 
     def _process_message(self, message, generation=None, received_at=None):
         with self._lock:
@@ -693,7 +674,13 @@ class LocoServoPlugin:
                 refused = self._sink.validate(command, record_rejection=not old_only)
                 if refused is not None:
                     if diagnostic is not None and refused.verdict is Verdict.REJECTED:
-                        refused = diagnostic
+                        if old_only:
+                            refused = diagnostic
+                        elif diagnostic.reason != refused.reason:
+                            # Keep an identical contract error verbatim. Only
+                            # supplement diagnostics the session floor masked.
+                            refused = Outcome(Verdict.REJECTED,
+                                              f"{diagnostic.reason}, command predates start/resume/config")
                     self._record_refusal(refused)
                     return
                 problem = self._velocity_stream_problem(command)
