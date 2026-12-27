@@ -1872,6 +1872,53 @@ def test_s10_new_subscription_keeps_wall_floor_without_inheriting_sequence(servo
     assert p._last["verdict"] == "CLAMPED" and len(servo.native.calls) == count + 1
 
 
+@pytest.mark.parametrize("field, invalid, expected", [
+    ("ttl_ms", None, "ttl_ms"), ("ttl_ms", 0, "ttl_ms"), ("ttl_ms", False, "ttl_ms"),
+    ("source", None, "source"), ("source", 7, "source"), ("mode", "position", "mode"),
+    ("dof", 2, "dof"), ("values", [0.] * 5, "values"), ("seq", None, "seq"),
+    ("obs_stamp_ms", None, "obs_stamp_ms"),
+])
+def test_s10_old_frame_preserves_contract_error_and_sequence(servo, monkeypatch, field, invalid, expected):
+    clock, info = start_posture_stream(servo, monkeypatch)
+    p = servo.plugin
+    twist = [.01, 0, 0, 0, 0, .1]
+    old = command(p, twist, seq=7, stamp=p._barrier_ms)
+    if invalid is None:
+        del old[field]
+    else:
+        old[field] = invalid
+    submit(p, old)
+    last = info()["last_command"]
+    assert last["verdict"] == "REJECTED" and expected in last["reason"]
+    assert info()["refused"] == p._sink.stats()["counters"]["rejected"] == 1
+    assert not info()["applied"] and not servo.native.calls
+    assert p._sink.stats()["holder"] is None and not p._sink.stats()["active"]
+    submit(p, command(p, twist, seq=7, stamp=clock.wall))
+    assert info()["last_command"]["verdict"] == "APPLIED"
+    assert len(servo.native.calls) == 1 and servo.native.calls[0][2]["X"] == pytest.approx(.01)
+
+
+@pytest.mark.parametrize("axis, value", [(0, .7), (1, .01), (5, -1.1)])
+def test_s10_old_frame_reports_raw_limit_before_step_clamping(servo, monkeypatch, axis, value):
+    clock, info = start_posture_stream(servo, monkeypatch)
+    p = servo.plugin
+    values = [0.] * 6
+    values[axis] = value
+    submit(p, command(p, values, seq=7, stamp=p._barrier_ms - 2000))
+    last = info()["last_command"]
+    assert last["verdict"] == "REJECTED"
+    assert p._descriptor.joint_names[axis] in last["reason"] and "outside" in last["reason"]
+    assert "predates start/resume/config" in last["reason"]
+    assert info()["refused"] == p._sink.stats()["counters"]["rejected"] == 1
+    values[axis] = p._descriptor.upper[axis]
+    submit(p, command(p, values, seq=7, stamp=p._barrier_ms - 2000))
+    assert info()["last_command"]["verdict"] == "DROPPED"
+    assert info()["refused"] == p._sink.stats()["counters"]["rejected"] == 2
+    assert p._sink.stats()["holder"] is None and not servo.native.calls
+    submit(p, command(p, [.01, 0, 0, 0, 0, 0], seq=7, stamp=clock.wall))
+    assert info()["applied"] == 1 and len(servo.native.calls) == 1
+
+
 def test_s10_pre_arm_diagnostic_is_independent_of_shared_error_wording(servo, monkeypatch):
     from dataclasses import replace
     p = servo.plugin

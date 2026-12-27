@@ -123,7 +123,10 @@ Dry-run loco_servo skips this transport handshake.
    - `queued before start/resume/config` 表示订阅进程收到帧的单调时钟时间不晚于启用时刻。
      驱动在解析之前丢弃该帧，末帧记录没有 `source` 和 `seq`，不增加 `info.refused` 或公共控制器计数。
    - `command predates start/resume/config` 表示帧在启用后收到，但指令时间戳早于允许的首个毫秒。
-     公共控制器记一次 `rejected`，`info.refused` 增加一次，末帧记录保留有效的 `source` 和 `seq`。
+     普通旧帧显示 `DROPPED`。若还缺少 `ttl_ms`、`source` 等必填字段或原始速度越界，
+     则显示 `REJECTED` 并说明具体原因。仅为诊断，驱动按原指令时刻 `stamp_ms` 只读复核，
+     观测时间仍取自原帧的 `obs_stamp_ms`。进入公共控制器的上述旧帧各计一次 `rejected`
+     和一次 `info.refused`，保留可用的来源和序号，不占用该序号。
 4. Core 与驱动在同一主机，Unix 毫秒时间戳只允许 1 ms 取整差。所有来源均须携带实际
    观测时间 `obs_stamp_ms`，旧策略缺项也会拒绝，不能用发送时间掩盖过期观测。
    启动、恢复或修改配置后从下一毫秒接收新指令。此前已经到达订阅进程的排队帧会被丢弃，

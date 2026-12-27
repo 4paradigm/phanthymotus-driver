@@ -369,14 +369,14 @@ class S10LocoServoPlugin:
         # Independently reject payloads queued with a rounded-up timestamp.
         self._armed_ns = time.monotonic_ns()
 
-    def _velocity_sink(self, *, apply, wall_clock, on_watchdog=None):
+    def _velocity_sink(self, *, apply, wall_clock, on_watchdog=None, old_frame_diagnostic=False):
         # Admission and pre-write checks share policy, never sequence history.
         return ControlSink(
             self._descriptor, apply, on_watchdog=on_watchdog, on_abort=on_watchdog,
             clock=lambda: self._monotonic_ms(), wall_clock=wall_clock,
             hold_on_command_expiry=True, require_live_lease=True, require_observation=True,
             reject_raw_bounds=True, future_tolerance_ms=FUTURE_TOLERANCE_MS,
-            min_stamp_ms=self._min_stamp_ms,
+            min_stamp_ms=None if old_frame_diagnostic else self._min_stamp_ms,
         )
 
     def _new_sink(self):
@@ -708,16 +708,25 @@ class S10LocoServoPlugin:
         if self._sink is sink:
             sink.rebase(self._last_output)
         verdict = outcome.verdict.name
+        reason = outcome.reason
         if verdict == "REJECTED":
             self._refused += 1
             # Count every rejection. Only translate the diagnostic after the
             # sink has made its decision, independent of its error wording.
             stamp = command.get("stamp_ms") if isinstance(command, dict) else None
             if type(stamp) in (int, float) and 0 <= stamp < self._min_stamp_ms:
-                self._last = {"verdict": "DROPPED", "reason": "command predates start/resume/config"}
-                return
+                # The floor follows contract/TTL checks but precedes raw bounds.
+                # Inspect the rejected frame at its own timestamp without a
+                # session floor, callback, arbitration or second counter update.
+                check = self._velocity_sink(apply=None, wall_clock=lambda: stamp,
+                                            old_frame_diagnostic=True).validate(command)
+                old = "command predates start/resume/config"
+                if check is None or check.verdict.name == "DROPPED":
+                    self._last = {"verdict": "DROPPED", "reason": old}
+                    return
+                reason = f"{check.reason}, {old}"
         self._last = {"verdict": verdict,
-                      "reason": outcome.reason, "output": list(self._last_output),
+                      "reason": reason, "output": list(self._last_output),
                       "dry_run": self._dry_run}
 
     def _read_loop(self):
