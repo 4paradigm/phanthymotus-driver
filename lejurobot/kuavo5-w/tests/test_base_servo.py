@@ -61,6 +61,18 @@ class BaseServoTests(unittest.TestCase):
         self.assertEqual(self.call('base_servo','stop')['state'], 'idle')
         self.assertEqual(self.start()['state'], 'ready')
 
+    def test_forwarded_head_yaw_cannot_turn_the_base(self):
+        self.assertEqual(self.start()['stream_state'], 'running')
+        yaw = [0., 0., 0., 0., 0., .1]
+        self.send(values=yaw, format='control/head_velocity', resource='head')
+        self.assertTrue(wait_until(lambda: self.servo._last is not None))
+        self.assertFalse(self.nonzero())
+        self.assertIsNone(self.servo._lease)
+        self.assertEqual(self.servo._last['verdict'], 'rejected')
+        self.send(values=yaw, seq=1, format='control/velocity', resource='base')
+        self.assertTrue(wait_until(lambda: self.servo._applied == 1))
+        self.assertTrue(self.nonzero())
+
     def test_stream_relay_watchdog_and_recovery(self):
         self.start();self.send()
         self.assertTrue(wait_until(lambda:self.servo._applied == 1))

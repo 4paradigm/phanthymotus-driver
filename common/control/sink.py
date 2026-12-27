@@ -537,6 +537,29 @@ class ControlSink:
 
         if not isinstance(message.get("source"), str) or not message["source"]:
             return Outcome(Verdict.REJECTED, "source is required and must be a string")
+        if mode == "twist" and ("resource" in message or "format" in message):
+            return self._check_twist_target(message)
+        return None
+
+    def _check_twist_target(self, message: dict) -> Outcome | None:
+        """A forwarded yaw can fit either actuator. Only route unambiguous twists."""
+        desc = self.descriptor
+        if any((group.mode or desc.mode) != "twist" for group in desc.groups):
+            return None
+        resources = desc.resources
+        if resources and resources not in (("base",), ("head",)):
+            return None  # Other and mixed action spaces keep their own contracts.
+        frame_target = {"base_link": "base", "head_link": "head"}.get(desc.frame)
+        target = resources[0] if resources else frame_target
+        if target is None:
+            return None
+        if frame_target and frame_target != target:
+            return Outcome(Verdict.REJECTED, "twist receiver frame and resource disagree")
+        expected = "control/velocity" if target == "base" else "control/head_velocity"
+        if message.get("resource", target) != target:
+            return Outcome(Verdict.REJECTED, f"twist receiver expects resource={target!r}")
+        if message.get("format", expected) != expected:
+            return Outcome(Verdict.REJECTED, f"twist receiver expects format={expected!r}")
         return None
 
     def _check_freshness(self, message: dict, now: float, *, hold_on_expiry: bool) -> Outcome | float:

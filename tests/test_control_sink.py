@@ -1337,3 +1337,105 @@ def test_a_non_boolean_advisory_is_refused():
     raw["groups"][1]["advisory"] = "false"
     with pytest.raises(DescriptorError, match="advisory"):
         parse_descriptor(raw)
+
+
+def _velocity_receiver(*resources, frame=""):
+    raw = _twist_descriptor()
+    raw["frame"] = frame
+    if resources:
+        raw["groups"] = [
+            {"name": f"axis{i}", "offset": i, "count": 1, "resource": resource}
+            for i, resource in enumerate(resources)
+        ]
+    return raw
+
+
+@pytest.mark.parametrize("target, fmt, other_fmt", [
+    ("base", "control/velocity", "control/head_velocity"),
+    ("head", "control/head_velocity", "control/velocity"),
+])
+@pytest.mark.parametrize("declared_by", ["groups", "frame", "both"])
+def test_twist_target_checks_each_supplied_field_before_arbitration(
+        target, fmt, other_fmt, declared_by):
+    clock, apply = FakeClock(), Recorder()
+    groups = (target, target) if declared_by != "frame" else ()
+    frame = target + "_link" if declared_by != "groups" else ""
+    sink = make_sink(clock, apply, _velocity_receiver(*groups, frame=frame))
+    cmd = message(clock, [0., .1], mode="twist")
+    other = "head" if target == "base" else "base"
+    for tags in [
+        {"resource": other}, {"format": other_fmt},
+        {"format": other_fmt, "resource": other},
+        {"format": fmt, "resource": other}, {"format": other_fmt, "resource": target},
+        {"format": None}, {"resource": ["base"]}, {"format": "unknown"},
+    ]:
+        refused = sink.submit({**cmd, **tags})
+        assert refused.verdict is Verdict.REJECTED and "twist" in refused.reason
+    assert not apply.calls and sink.stats()["holder"] is None
+    assert not sink.stats()["active"]
+    # Reuse the rejected sequence, then exercise both partial and legacy frames.
+    for seq, tags in enumerate([
+        {"format": fmt, "resource": target}, {"format": fmt}, {"resource": target}, {},
+    ], 1):
+        assert sink.submit({**cmd, "seq": seq, **tags}).applied
+    assert len(apply.calls) == 4
+
+
+@pytest.mark.parametrize("target, other", [("base", "head"), ("head", "base")])
+def test_inherited_twist_group_mode_also_checks_the_target(target, other):
+    from dataclasses import replace
+
+    # Descriptor objects may be passed directly. A Group with the default
+    # empty mode inherits the parent, just like an omitted mode in a dict.
+    desc = parse_descriptor(_velocity_receiver(target, target))
+    desc = replace(desc, groups=tuple(replace(g, mode="") for g in desc.groups))
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, desc)
+    cmd = message(clock, [0., .1], mode="twist")
+    assert sink.submit({**cmd, "resource": other}).verdict is Verdict.REJECTED
+    assert not apply.calls
+    assert sink.submit({**cmd, "resource": target}).applied
+    assert len(apply.calls) == 1
+
+
+def test_wrong_twist_target_cannot_renew_a_lease_or_take_over_a_live_source():
+    clock, apply, holds = FakeClock(), Recorder(), []
+    sink = make_sink(clock, apply, _velocity_receiver("base", "base"),
+                     hold_on_command_expiry=True, on_watchdog=lambda: holds.append(clock()))
+    first = sink.submit(message(clock, [0., .1], mode="twist", source="original"))
+    assert first.applied and first.expires_at_ms == clock() + 100
+    clock.advance(90)
+    late = message(clock, [0., -.1], mode="twist", source="relay", priority=99,
+                   resource="head", format="control/head_velocity")
+    assert sink.submit(late).verdict is Verdict.REJECTED
+    assert sink.stats()["holder"] == "original" and len(apply.calls) == 1
+    clock.advance(9)
+    assert sink.tick() is None
+    clock.advance(1)
+    assert sink.tick().verdict is Verdict.DROPPED and holds == [first.expires_at_ms]
+    assert sink.submit({**late, "resource": "base", "format": "control/velocity"}).applied
+
+
+def test_conflicting_receiver_frame_and_resource_cannot_route_a_tagged_twist():
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, _velocity_receiver("base", "base", frame="head_link"))
+    cmd = message(clock, [0., .1], mode="twist")
+    for target in ("base", "head"):
+        assert sink.submit({**cmd, "resource": target}).verdict is Verdict.REJECTED
+    assert not apply.calls
+    assert sink.submit(cmd).applied
+
+
+def test_twist_target_check_does_not_infer_a_route_for_other_contracts():
+    mixed = _velocity_receiver("base", "base", frame="base_link")
+    mixed["groups"][0]["mode"] = "joint_position"
+    for raw in (
+        descriptor_dict(frame="base_link"), mixed, _velocity_receiver(),
+        _velocity_receiver("base", "head", frame="base_link"),
+        _velocity_receiver("arm", "arm", frame="head_link"),
+    ):
+        clock, apply = FakeClock(), Recorder()
+        sink = make_sink(clock, apply, raw)
+        assert sink.submit(message(clock, [0., .1], mode=raw["mode"],
+                                   resource="head", format="control/velocity")).applied
+        assert len(apply.calls) == 1

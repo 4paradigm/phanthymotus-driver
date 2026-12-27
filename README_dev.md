@@ -1736,6 +1736,25 @@ to that is to refuse — not to apply the first `dof` values and hope.
 Payload is JSON in a `std_msgs/String`, like the perception cards: 30 Hz x 14 DOF
 is about 30 KB/s, and the dashboard can render it directly.
 
+#### 速度帧的目标（`twist`）
+
+单独控制底盘或头部时，生产者按协商结果在每一帧的顶层添加下列两个字段，
+包括零速帧和两次接口回显之间的帧。转发器须原样保留这两个字段。
+
+| 目标 | `format` | `resource` | 典型接口坐标系 |
+|---|---|---|---|
+| 底盘 | `control/velocity` | `base` | `base_link` |
+| 头部 | `control/head_velocity` | `head` | `head_link` |
+
+底盘和头部都可能只发偏航速度，且可以共用生产者和端口。不要通过话题名、端口号、
+向量维数或数值猜目标。先用接收端描述的 `groups[].resource` 和明确的坐标系核对目标。
+若速度帧带有目标声明，接收端须在下发前核对各声明和本端目标。冲突时返回
+`REJECTED`，不写入目标，不消耗该指令的序号，也不为上一条指令续期。
+
+这是 `motus.control/1` 的增量字段。旧生产者可能两项都不带，此时沿用原有检查。
+旧连接和移除全部标记的转发仍须人工核对接线。其他控制模式以及多资源接口不套用
+这个单一目标的映射。目标标记不能证明发送者身份、控制权或机器人已经停稳。
+
 ### `twist` — the limit fields mean something different here
 
 Every other mode carries **positions**; `twist` carries **velocities**. The
