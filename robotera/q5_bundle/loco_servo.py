@@ -210,8 +210,8 @@ class Plugin:
             return {
                 "name": CARD, "type": "actuator", "multiInstance": False,
                 "description": "Q5 底盘速度伺服，接一路 Navi。只支持前后 m/s 和偏航 rad/s，默认空跑。",
-                "topic_in": [{"format": "control/velocity", "default_topic": DEFAULT_TOPIC,
-                              "desc": "Navi 差速底盘速度"}],
+                "topic_in": [{"format": "control/velocity",
+                              "desc": f"Navi 差速底盘速度，默认输出 {DEFAULT_TOPIC}，请按画布实际接线"}],
                 "control_interface": self.interface(),
                 "inputSchema": {"type": "object", "required": ["action"],
                     "properties": {"action": {"type": "string",

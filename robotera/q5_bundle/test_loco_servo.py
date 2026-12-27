@@ -1159,6 +1159,10 @@ def test_chassis_only_and_observation_precedes_command(rig, extra):
 def test_angular_units_and_single_binding_lifecycle(rig):
     p = rig.plugin
     assert p.dispatch("info", {})["topic_in"] == []
+    port, = p.get_tool()["topic_in"]
+    assert port["format"] == "control/velocity"
+    assert "topic" not in port and "default_topic" not in port
+    assert "/actucore/navi/cmd" in port["desc"]
     groups = p.get_tool()["control_interface"]["groups"]
     assert [(g["offset"], g["count"], g["unit"]) for g in groups] == [
         (0, 3, "m/s"), (3, 3, "rad/s")]
