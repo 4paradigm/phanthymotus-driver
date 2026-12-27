@@ -298,8 +298,8 @@ class BaseServoPlugin:
         return values
 
     def _screen(self, raw):
-        # Each caller returns immediately on rejection. A pure preview never
-        # increments counters or overwrites the latest command outcome.
+        # _check_input is read-only. Record each discarded frame here once,
+        # then let the caller return without submitting it to the sink.
         try:
             values = self._check_input(raw)
         except (ValueError, OverflowError, TypeError) as exc:

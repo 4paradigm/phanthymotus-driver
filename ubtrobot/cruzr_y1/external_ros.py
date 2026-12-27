@@ -124,14 +124,14 @@ class SnapshotBackend:
             if source == 'odom':
                 self.odom_ready.notify_all()
 
-    def servo_snapshot(self, after=None):
+    def servo_snapshot(self, after=None, *, wait=True):
         """Read the same /odom cache as loco_state, never command echoes."""
         with self.odom_ready:
             if after is not None:
                 if not self.odom_ready.wait_for(
                         lambda: self.odom_conflict is not None or (
                             'odom' in self.samples and self.samples['odom'][0] > after),
-                        timeout=min(self.max_age_s, .5)):
+                        timeout=min(self.max_age_s, .5) if wait else 0):
                     raise RuntimeError('base_servo_missing_post_stop_odometry')
             if 'odom' not in self.samples:
                 raise RuntimeError('base_servo_missing_odometry vx=unknown vy=unknown wz=unknown age_ms=unknown')

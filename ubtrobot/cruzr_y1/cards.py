@@ -193,9 +193,10 @@ class MotionGate:
 
 
 class BaseDrivePlugin:
-    def __init__(self, config, worker, gate, notify=None):
+    def __init__(self, config, worker, gate, notify=None, *, servo=None):
         self._worker = worker.clone(timeout_s=1.) if isinstance(worker, WorkerClient) else worker
-        self.servo = self._pending = self._session = self._inflight = None
+        self._servo = servo
+        self._pending = self._session = self._inflight = None
         self._write_seq = 0
         self._brake_failed = self._braked = self._session_wrote = False
         self._io_lock = threading.Lock()
@@ -356,7 +357,7 @@ class BaseDrivePlugin:
                 inflight = self._inflight
                 self._brake_failed = False  # Explicit retry only.
         if inflight:
-            self.servo.cancel_write(*inflight)
+            self._servo.cancel_write(*inflight)
         try:
             result, stationary = self._stop_hardware(owner)
         except Exception as exc:
@@ -426,8 +427,8 @@ class BaseDrivePlugin:
         try:
             # Never hold _lock across a brake, admission RPC or odometry read.
             # stop_move must be able to invalidate this exact pending request.
-            if self.servo is not None:
-                session = self.servo.claim_for_move(ident,cancelled,args)
+            if self._servo is not None:
+                session = self._servo.claim_for_move(ident,cancelled,args)
             else:
                 if args.get('takeover_servo') is True:
                     raise ValueError('no_active_servo_to_take_over')

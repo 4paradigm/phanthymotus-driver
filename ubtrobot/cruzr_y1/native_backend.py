@@ -73,6 +73,7 @@ class NativeBackend:
         self._servo_id = self._servo_seq = 0
         self._servo_stop_seq = self._servo_stop_basis = None
         self._servo_limits = self._braked_at = None
+        self._feedback_wait = None
         self._chest_lock = threading.RLock()
         self._chest_owned = False
 
@@ -202,10 +203,29 @@ class NativeBackend:
             return self._camera(method, params)
         raise RuntimeError('native_method_not_yet_available: '+method)
 
+    def _wait_for_feedback(self, after):
+        # Called under the chassis lock, after any actual Stop has returned.
+        # A newer stop can supersede this wait. Never let the old waiter
+        # finalize a brake or handoff against a different write or session.
+        ticket = object()
+        self._feedback_wait = ticket
+        self._chassis_lock.release()
+        try:
+            self.snapshots.servo_snapshot(after[0])
+        finally:
+            self._chassis_lock.acquire()
+            current = self._feedback_wait is ticket
+            if current:
+                self._feedback_wait = None
+        if not current:
+            raise RuntimeError('base_servo_feedback_superseded')
+
     def _servo_speed(self, limits, stationary, after=None):
         # /odom is nav_msgs/Odometry. Its twist is SI in child_frame_id, not
         # the pose frame in header.frame_id. Require both receipt and source.
-        sample, receipt_age, max_age = self.snapshots.servo_snapshot(after[0] if after else None)
+        # Re-read after reacquiring the lock. A sample seen while waiting may
+        # have expired, conflicted or been replaced before we can commit.
+        sample, receipt_age, max_age = self.snapshots.servo_snapshot(after[0] if after else None,wait=False)
         motion = odom_motion(sample)
         if motion['frame'] not in ('base_link', 'base_footprint'):
             raise RuntimeError('base_servo_unknown_odometry_body_frame')
@@ -215,19 +235,21 @@ class NativeBackend:
         # A source timestamp alone does not establish a common time base.
         # Only a deployment with verified synchronized clocks may declare a
         # residual error bound. Never infer an offset from packet arrivals.
+        now = time.time_ns()
         bound = self.odom_clock_error_bound_ms
         if type(bound) not in (float,int) or not 0 <= bound < max_age:
             raise RuntimeError('base_servo_odom_clock_unverified age_ms=unknown '
-                               f'receive_age_ms={receipt_age:.2f} stamp_ns={stamp} '
+                               f'receive_age_ms={receipt_age:.2f} stamp_ns={stamp} reader_unix_ns={now} '
                                f'require external_ros.odom_clock_error_bound_ms in [0,{max_age})')
         if after and stamp - after[1] <= bound*1e6:
             raise RuntimeError(f'base_servo_pre_stop_odometry stamp_ns={stamp} '
                                f'brake_ns={after[1]} clock_error_bound_ms={bound}')
-        age = (time.time_ns() - stamp) / 1e6
+        age = (now - stamp) / 1e6
         vx, vy, wz = motion['vx'], motion['vy'], motion['wz']
         speed, angular = (0.,0.) if stationary else limits
         detail = (f'vx={vx} vy={vy} m/s wz={wz} rad/s age_ms={age:.2f} receive_age_ms={receipt_age:.2f} '
-                  f'clock_error_bound_ms={bound} linear_limit={speed} angular_limit={angular}')
+                  f'stamp_ns={stamp} reader_unix_ns={now} clock_error_bound_ms={bound} '
+                  f'linear_limit={speed} angular_limit={angular}')
         if any(v is None for v in (vx,vy,wz)):
             raise RuntimeError('base_servo_missing_speed ' + detail)
         if any(type(v) not in (float,int) or not math.isfinite(v) for v in (vx,vy,wz)):
@@ -264,6 +286,8 @@ class NativeBackend:
             raise RuntimeError('base_servo_battery_unknown_empty_or_charging')
         if timing:
             timing.enter('odometry')
+        if after:
+            self._wait_for_feedback(after)
         measured = self._servo_speed(limits, not status['moving'], after)
         return dict(measured, soc_percent=level)
 
@@ -272,6 +296,8 @@ class NativeBackend:
         servo = 'servo_id' in params
         if servo and (type(ident) is not int or ident <= 0):
             raise ValueError('base_servo_invalid_session')
+        if self._feedback_wait is not None and method != 'chassis.stop':
+            raise RuntimeError('base_servo_feedback_pending')
         if method == 'chassis.servo_admit':
             if params.get('confirm_motion') is not True:
                 raise ValueError('confirm_motion=true required for base_servo admission')
@@ -325,6 +351,9 @@ class NativeBackend:
             self._servo_limits = None  # base_drive taking over a stopped chassis
 
         if method == 'chassis.stop':
+            # Only a stop that passed the ownership and sequence checks may
+            # supersede the earlier wait. Keep its physical brake receipt.
+            self._feedback_wait = None
             result = {'accepted': True}
             if self._drive_active or not (servo or params.get('if_driver_owned')):
                 self._drive_checked_at = float('-inf')
@@ -335,9 +364,11 @@ class NativeBackend:
             elif not servo:
                 result['not_driver_owned'] = True
             if servo:
-                result['measured'] = self._servo_speed(self._servo_limits, True, self._braked_at)
+                if self._braked_at is not None:
+                    self._wait_for_feedback(self._braked_at)
                 if self.call('chassis.status',{}).get('moving') is not False:
                     raise RuntimeError('base_servo_stop_status_unconfirmed')
+                result['measured'] = self._servo_speed(self._servo_limits, True, self._braked_at)
                 # A cancelled preflight advances the ordering fence but never
                 # reaches firmware. A previously sent brake, including one
                 # awaiting feedback on explicit retry, must keep its own basis.

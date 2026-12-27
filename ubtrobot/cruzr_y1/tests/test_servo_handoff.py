@@ -7,11 +7,25 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from cards import BaseDrivePlugin
 from device import build_plugins
 from external_ros import SnapshotBackend
 from native_backend import NativeBackend
 from spatial_backend import SpatialBackend
 from test_navi_servo import command
+
+
+class DriveWiringTests(unittest.TestCase):
+    def test_drive_receives_the_configured_servo_at_construction(self):
+        ros = SimpleNamespace(ctx_core=None,executor_core=Mock())
+        for enabled in (True,False):
+            cfg = {'plugins':{'base_drive':{'enabled':True},'base_servo':{'enabled':enabled}}}
+            with patch('cards.BaseDrivePlugin',wraps=BaseDrivePlugin) as build:
+                cards = build_plugins(cfg,'test',ros)
+                self.assertIs(build.call_args.kwargs['servo'],cards[1] if enabled else None)
+                self.assertIsInstance(cards[0],BaseDrivePlugin)
+                if enabled:
+                    self.assertIs(cards[0].gate,cards[1].gate)
 
 
 class _ReaderFixture(unittest.TestCase):
@@ -26,14 +40,14 @@ class _ReaderFixture(unittest.TestCase):
         self.snapshots = SnapshotBackend(max_age_s=.2)
         self.post_brake_sample = False
         read_snapshot = self.snapshots.servo_snapshot
-        def read_after_stop(after=None):
+        def read_after_stop(after=None, **kwargs):
             # Provide the successful fixture's sample after the fake Stop
             # has returned. A timer can fire before the brake receipt.
             if self.post_brake_sample:
                 self.assertIsNotNone(after)
                 self.post_brake_sample = False
                 self.sample()
-            return read_snapshot(after)
+            return read_snapshot(after, **kwargs)
         self.snapshots.servo_snapshot = read_after_stop
         self.backend = NativeBackend(self.snapshots,Mock(),Mock(),odom_clock_error_bound_ms=0)
         self.backend.spatial.idle = Mock()

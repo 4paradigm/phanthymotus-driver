@@ -1,4 +1,6 @@
 """Cruzr Y1, original base_servo entry point. No ROS or hardware required."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import sys
@@ -550,7 +552,7 @@ class ReaderTests(unittest.TestCase):
         self.sample(age_ms=10)
         for bound in (None, '0', False, float('nan'), float('inf'), -1, 500):
             self.backend.odom_clock_error_bound_ms = bound
-            with self.assertRaisesRegex(RuntimeError,'clock_unverified.*age_ms=unknown'):
+            with self.assertRaisesRegex(RuntimeError,'clock_unverified.*age_ms=unknown.*stamp_ns=.*reader_unix_ns='):
                 self.backend.call('chassis.servo_admit',self.admit)
         self.backend.odom_clock_error_bound_ms = 11
         with self.assertRaisesRegex(RuntimeError,'clock_conflict'):
@@ -560,7 +562,7 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(3,result['measured']['clock_error_bound_ms'])
         self.assertEqual(13,result['measured']['max_sample_age_ms'])
         self.source_clock.return_value += 487_000_000
-        with self.assertRaisesRegex(RuntimeError,'stale_speed'):
+        with self.assertRaisesRegex(RuntimeError,'stale_speed.*stamp_ns=.*reader_unix_ns='):
             self.backend.call('chassis.drive',self.target)
         self.assertFalse(self.actions)
 
@@ -808,6 +810,94 @@ class ReaderTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'stale'):
             self.backend.call('chassis.drive',dict(self.target,write_seq=3))
         self.assertEqual([],self.actions)
+
+    @contextmanager
+    def delayed_feedback(self, method, params):
+        # Hold the first reader after it sees post-barrier odometry. A second
+        # request must not be queued behind this wait or reuse its verdict.
+        ready, release = threading.Event(), threading.Event()
+        read = self.snapshots.servo_snapshot
+        def delay(after=None, **kwargs):
+            if after is None or ready.is_set():
+                return read(after, **kwargs)
+            self.sample()
+            result = read(after, **kwargs)
+            ready.set()
+            if not release.wait(2):
+                raise TimeoutError('test feedback release')
+            return result
+        with patch.object(self.snapshots,'servo_snapshot',delay), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.backend.call,method,params)
+            try:
+                self.assertTrue(ready.wait(1))
+                yield pool
+            finally:
+                release.set()
+            with self.assertRaisesRegex(RuntimeError,'feedback_superseded'):
+                first.result(timeout=1)
+
+    def test_stop_supersedes_waiting_handoff_without_sending_an_unowned_brake(self):
+        self.sample()
+        self.backend.call('chassis.servo_admit',self.admit)
+        handoff = dict(self.admit,servo_id=16,handoff_from=15,handoff_seq=0,takeover_servo=True)
+        with self.delayed_feedback('chassis.servo_admit',handoff) as pool:
+            stop = pool.submit(self.backend.call,'chassis.stop',dict(servo_id=15,write_seq=1))
+            self.assertEqual('no_write',stop.result(timeout=.25)['stop_basis'])
+        self.assertEqual((15,1),(self.backend._servo_id,self.backend._servo_stop_seq))
+        self.assertFalse(self.actions)
+
+    def test_retry_can_confirm_one_brake_while_old_wait_cannot_clear_a_later_drive(self):
+        self.sample()
+        self.backend.call('chassis.servo_admit',self.admit)
+        self.backend.call('chassis.drive',self.target)
+        with self.delayed_feedback('chassis.stop',dict(servo_id=15,write_seq=2)) as pool:
+            with self.assertRaisesRegex(RuntimeError,'stale_or_unadmitted_write'):
+                pool.submit(self.backend.call,'chassis.stop',dict(servo_id=15,write_seq=2)).result(timeout=.25)
+            with self.assertRaisesRegex(RuntimeError,'feedback_pending'):
+                self.backend.call('chassis.drive',dict(self.target,write_seq=3))
+            stop = pool.submit(self.backend.call,'chassis.stop',dict(servo_id=15,write_seq=3))
+            self.assertEqual('confirmed_stop',stop.result(timeout=.25)['stop_basis'])
+            fresh = dict(self.target,write_seq=4,expires_wall_ms=time.time()*1000+200,
+                         expires_mono_ms=time.monotonic()*1000+200)
+            self.assertTrue(self.backend.call('chassis.drive',fresh)['accepted'])
+        self.assertTrue(self.backend._drive_active)
+        self.assertEqual((4,3),(self.backend._servo_seq,self.backend._servo_stop_seq))
+        self.assertEqual(['Drive','Stop','Drive'],[verb for verb,_ in self.actions])
+
+    def test_waiting_handoff_blocks_new_drives_and_admissions_without_advancing_sequence(self):
+        self.sample()
+        self.backend.call('chassis.servo_admit',self.admit)
+        handoff = dict(self.admit,servo_id=16,handoff_from=15,handoff_seq=0,takeover_servo=True)
+        with self.delayed_feedback('chassis.servo_admit',handoff) as pool:
+            for method,params in (('chassis.drive',self.target),
+                                  ('chassis.servo_admit',dict(self.admit,servo_id=17))):
+                with self.assertRaisesRegex(RuntimeError,'feedback_pending'):
+                    pool.submit(self.backend.call,method,params).result(timeout=.25)
+            self.assertEqual((15,0),(self.backend._servo_id,self.backend._servo_seq))
+            self.backend.call('chassis.stop',dict(servo_id=15,write_seq=1))
+        self.assertFalse(self.actions)
+
+    def test_post_brake_receipt_aging_out_during_wait_requires_fresh_feedback(self):
+        self.sample()
+        self.backend.call('chassis.servo_admit',self.admit)
+        self.backend.call('chassis.drive',self.target)
+        read,clock = self.snapshots.servo_snapshot,self.snapshots.clock
+        def expire(after=None, **kwargs):
+            if after is not None and self.snapshots.clock is clock:
+                self.sample()
+                result = read(after, **kwargs)
+                self.snapshots.clock = lambda: clock()+.501
+                return result
+            return read(after, **kwargs)
+        with patch.object(self.snapshots,'servo_snapshot',expire):
+            with self.assertRaisesRegex(RuntimeError,'stale_speed.*receive_age_ms='):
+                self.backend.call('chassis.stop',dict(servo_id=15,write_seq=2))
+        with self.assertRaisesRegex(RuntimeError,'stop_feedback_unconfirmed'):
+            self.backend.call('chassis.drive',dict(self.target,write_seq=3))
+        self.sample()
+        proof = self.backend.call('chassis.stop',dict(servo_id=15,write_seq=4))
+        self.assertEqual('confirmed_stop',proof['stop_basis'])
+        self.assertEqual(['Drive','Stop'],[verb for verb,_ in self.actions])
 
     def test_reader_refuses_expired_lease_and_requires_new_post_stop_feedback(self):
         self.sample()
