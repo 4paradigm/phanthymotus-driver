@@ -594,7 +594,7 @@ class PiperDriver:
             self._gripper_command(grip.width_mm, torque)
         return self.get_gripper()
 
-    def move_gripper(self, width, torque=.5, *, require_permission=None, contact_samples=0):
+    def move_gripper(self, width, torque=.5, *, require_permission=None, guard_closing=False):
         self._gripper_command(width, torque, require_permission=require_permission)
         last_stamp = time.time()
         contact_count = 0
@@ -605,19 +605,17 @@ class PiperDriver:
             while time.monotonic() < deadline:
                 self._check_cancelled()
                 grip = self.get_gripper()
-                if contact_samples and grip.feedback_time > last_stamp:
+                if guard_closing and grip.feedback_time > last_stamp:
                     last_stamp = grip.feedback_time
-                    # Count only distinct post-command frames at the requested
-                    # torque with an opening stable within the arrival tolerance.
-                    if (grip.enabled and not grip.error_code and grip.width_mm > width + .5
-                            and math.isfinite(grip.effort_nm) and abs(grip.effort_nm) >= torque):
-                        if contact_width is None or abs(grip.width_mm - contact_width) > .5:
+                    # Firmware can echo commanded effort. Three distinct
+                    # frames is an estimated stall guard, independent of
+                    # user trigger settings. Any closing progress resets it.
+                    if grip.width_mm > width + .5:
+                        if contact_width is None or grip.width_mm < contact_width:
                             contact_width = grip.width_mm
                             contact_count = 0
                         contact_count += 1
-                        if contact_count >= contact_samples:
-                            # Firmware may echo the requested torque. Stop via the
-                            # measured-width hold below, never infer a successful grasp.
+                        if contact_count >= 3:
                             raise RuntimeError("Gripper stopped short of target; contact unverified")
                     else:
                         contact_width = None
@@ -637,8 +635,7 @@ class PiperDriver:
                 with self._send_lock:
                     # The handover still owns the operation gate. Revocation
                     # blocks new targets but permits one measured-width hold.
-                    permission = (None if require_permission is not None else
-                                  getattr(self, 'require_control_permission', None))
+                    permission = getattr(self, 'require_control_permission', None)
                     if permission is not None:
                         permission()
                     from agilex.piper.control import ready_to_move

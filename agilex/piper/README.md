@@ -52,13 +52,21 @@ existing CAN connection. Joint and gripper effort are estimates from motor
 feedback, not wrist force measurements. Verify SDK units, idle noise, a
 deliberate pull and stop behavior on the installed firmware before deployment.
 
+Enabling the card alone permits telemetry only. Under force_interact,
+configure each direction separately (handover_give and handover_receive).
+Each mapping requires a measured threshold_nm floor, confirm_samples
+minimum (2–20) and torque_nm cap. Requests may tighten these bounds only.
+Record machine, firmware, payload, pose, idle noise, trigger traces and
+stop latency for both stop actions before deployment. Recalibrate when
+the setup changes. Timing and travel defaults remain estimates.
+
 Start the card with the arm pre-positioned. Each `handover_give` (open) or
 `handover_receive` (close) requires manual motion permission and explicit
 `workspace_clear=true`. Confirm that fingers are clear of the gripper.
 The card samples a baseline and waits for consecutive fresh effort changes.
-For receive, sustained torque at a stable opening more than 0.5 mm above
-target triggers a measured-width hold attempt and an error. Firmware may
-echo the commanded limit. Only reaching the target returns `target_width`,
+For receive, three distinct observations without closing progress more than
+0.5 mm above target trigger a measured-width hold attempt and an error.
+This estimated stall check ignores echoed torque. Only reaching the target returns `target_width`,
 which does not verify object retention.
 Stale feedback aborts the attempt. The shared PiPER completion path reports
 fast outcomes directly and delivers longer tasks via ACP with a 120 s timeout

@@ -237,7 +237,7 @@ def build_plugins(config, namespace, ros2):
     plugins = add_intent_monitor([runtime], config, ros2, joints_card=True)
     plugins = [*add_camera_live(plugins, config, ros2, sensor_card=True), PiperCameraDepth(runtime, ros2)]
     force_cfg = config.get('force_interact') or {}
-    if force_cfg.get('enabled', False):
+    if force_cfg.get('enabled') is True:
         from agilex.piper.force_interact import PiperForceInteractPlugin
 
         plugins.append(PiperForceInteractPlugin(runtime, config))

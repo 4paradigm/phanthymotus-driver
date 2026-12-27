@@ -11,8 +11,8 @@ releases motor torque):
 
 PiPER does not carry an independent 6-axis wrist F/T sensor; all force/contact
 thresholds are expressed in measured joint/gripper torque (N·m) from
-``GetArmHighSpdInfoMsgs()`` and ``GetArmGripperMsgs()``. Default thresholds
-are initial conservative estimates pending on-robot baseline calibration.
+``GetArmHighSpdInfoMsgs()`` and ``GetArmGripperMsgs()``. Handover requires
+per-direction deployment calibration. No trigger threshold is shipped.
 """
 
 from __future__ import annotations
@@ -34,13 +34,10 @@ MOTION_ACTIONS = ("handover_give", "handover_receive")
 FEEDBACK_MAX_AGE_S = 0.5
 POLL_INTERVAL_S = 0.02
 BASELINE_SAMPLES = 5
-# Initial conservative estimates (N·m) pending physical PiPER CAN baseline check.
-DEFAULT_THRESHOLD_NM = 0.4
+# Estimated timing and travel defaults for supervised testing only.
 DEFAULT_TIMEOUT_S = 15.0
-DEFAULT_CONFIRM_SAMPLES = 3
 DEFAULT_GIVE_OPEN_WIDTH_MM = 65.0
 DEFAULT_RECEIVE_CLOSE_WIDTH_MM = 5.0
-DEFAULT_GRIPPER_TORQUE_NM = 0.5
 HIGH_SPD_CAN_IDS = tuple(range(0x251, 0x257))
 
 
@@ -84,7 +81,7 @@ def read_effort_snapshot(driver, *, now: float | None = None) -> dict:
     for i in range(1, 7):
         hi_m = getattr(high_spd, f"motor_{i}")
         lo_m = getattr(low_spd, f"motor_{i}")
-        if getattr(hi_m, "can_id", 1) == 0 or getattr(lo_m, "can_id", 1) == 0:
+        if not getattr(hi_m, "can_id", 0):
             raise RuntimeError(f"Motor {i} telemetry has not been received yet")
         effort = float(hi_m.effort) / 1000.0
         current = float(hi_m.current) / 1000.0
@@ -174,8 +171,7 @@ class PiperForceInteractPlugin:
                 "title": "Contact torque threshold (N·m)",
                 "minimum": 0.05,
                 "maximum": 5.0,
-                "default": DEFAULT_THRESHOLD_NM,
-                "description": "Minimum sustained joint or gripper torque change (N·m) above baseline to trigger handover.",
+                "description": "Optional trigger threshold (N·m). Cannot lower the direction-specific calibrated minimum.",
             },
             "timeout_s": {
                 "type": "number",
@@ -188,10 +184,9 @@ class PiperForceInteractPlugin:
             "confirm_samples": {
                 "type": "integer",
                 "title": "Consecutive confirm samples",
-                "minimum": 1,
+                "minimum": 2,
                 "maximum": 20,
-                "default": DEFAULT_CONFIRM_SAMPLES,
-                "description": "Consecutive fresh samples above threshold_nm required to reject transient noise.",
+                "description": "Optional consecutive samples. Cannot lower the calibrated minimum.",
             },
             "open_width_mm": {
                 "type": "number",
@@ -214,7 +209,6 @@ class PiperForceInteractPlugin:
                 "title": "Gripper torque limit (N·m)",
                 "minimum": 0.05,
                 "maximum": 1.0,
-                "default": DEFAULT_GRIPPER_TORQUE_NM,
                 "description": "Gripper torque limit (N·m) passed to move_gripper.",
             },
         }
@@ -240,7 +234,6 @@ class PiperForceInteractPlugin:
         schema["x-completion"] = {"actions": list(MOTION_ACTIONS), "timeout": 120}
         schema["x-resource"] = "arm"
         schema["x-manual-execution"] = True
-        schema["x-stop"] = {"pending_states": ["running", "stopping"]}
         schema["x-is-dangerous"] = True
         schema["x-hooks"] = {
             key: {"action": "stopmotion"}
@@ -284,8 +277,6 @@ class PiperForceInteractPlugin:
                 "effort_error": effort_error,
                 "motion_enabled": self.runtime.motion_enabled,
                 "motor_torque_released": False,
-                "topic_in": [],
-                "topic_out": [],
             }
 
     def _cancel_active(self, *, stop_card: bool) -> dict:
@@ -303,12 +294,18 @@ class PiperForceInteractPlugin:
         return self._cancel_active(stop_card=True)
 
     def _validate_handover_args(self, action: str, args: dict) -> dict:
-        threshold_nm = number(args, "threshold_nm", DEFAULT_THRESHOLD_NM, 0.05, 5.0)
+        profile = self.config.get("force_interact", {}).get(action)
+        if not isinstance(profile, dict):
+            raise ValueError(f"Missing deployment calibration for {action}")
+        floor = number(profile, "threshold_nm", None, 0.05, 5.0)
+        samples = number(profile, "confirm_samples", None, 2, 20, integer=True)
+        limit = number(profile, "torque_nm", None, 0.05, 1.0)
+        threshold_nm = number(args, "threshold_nm", floor, floor, 5.0)
         timeout_s = number(args, "timeout_s", DEFAULT_TIMEOUT_S, 1.0, 90.0)
         confirm_samples = number(
-            args, "confirm_samples", DEFAULT_CONFIRM_SAMPLES, 1, 20, integer=True
+            args, "confirm_samples", samples, samples, 20, integer=True
         )
-        torque_nm = number(args, "torque_nm", DEFAULT_GRIPPER_TORQUE_NM, 0.05, 1.0)
+        torque_nm = number(args, "torque_nm", limit, 0.05, limit)
         if action == "handover_give":
             target_width_mm = number(
                 args, "open_width_mm", DEFAULT_GIVE_OPEN_WIDTH_MM, 0.0, 70.0
@@ -386,7 +383,7 @@ class PiperForceInteractPlugin:
         self._check_motion()
         actual = driver.move_gripper(
             target, params["torque_nm"], require_permission=self._check_motion,
-            contact_samples=params["confirm_samples"] if action == "handover_receive" else 0,
+            guard_closing=action == "handover_receive",
         )
         self._check_motion()
         return {"state": "completed", "action": action, "triggered": True,
@@ -406,7 +403,7 @@ class PiperForceInteractPlugin:
             raise RuntimeError(message) from exc
 
     def _dispatch(self, action, args):
-        if args.get("_tool_name", action) != PREFIX:
+        if args.get("_tool_name", PREFIX) != PREFIX:
             return None
         if action == "start":
             with self._lock:

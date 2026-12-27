@@ -147,6 +147,11 @@ class _FakeRuntime(UnifiedControlPlugin):
         self.driver = driver
         self.motion_enabled = motion_enabled
         self.receipts = []
+        self.config["force_interact"] = {
+            action: dict(threshold_nm=.3, confirm_samples=3 if action == "handover_give" else 2,
+                         torque_nm=.5)
+            for action in ("handover_give", "handover_receive")
+        }
 
     def connected(self, **kwargs):
         return self.driver
@@ -177,9 +182,43 @@ class PiperForceInteractTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         driver_yaml = yaml.safe_load((root / "agilex/piper/driver.yaml").read_text(encoding="utf-8"))
         card_names = [c["name"] for c in driver_yaml["cards"]]
-        self.assertIn("force_interact", card_names)
+        self.assertNotIn("force_interact", card_names)
         dockerfile = (root / "agilex/piper/Dockerfile").read_text(encoding="utf-8")
         self.assertIn("force_interact.py", dockerfile)
+
+    def test_direct_calls_and_aggregate_freshness(self):
+        driver = _FakeDriver()
+        del driver.arm.frame_times
+        card = PiperForceInteractPlugin(_FakeRuntime(driver))
+        self.assertEqual(card.dispatch("start", {})["state"], "ready")
+        self.assertIsNotNone(card.dispatch("read_effort", {})["effort"])
+        driver.arm.time_stamp -= 1
+        with self.assertRaisesRegex(RuntimeError, "stale"):
+            card.dispatch("read_effort", {})
+
+    def test_calibration_cannot_be_bypassed(self):
+        runtime = _FakeRuntime(_FakeDriver())
+        card = PiperForceInteractPlugin(runtime)
+        card.dispatch("start", {})
+        for overrides in (dict(threshold_nm=.1), dict(confirm_samples=2), dict(torque_nm=.6)):
+            with self.assertRaises(ValueError):
+                card.dispatch("handover_give", dict(workspace_clear=True, **overrides))
+        del runtime.config["force_interact"]
+        with self.assertRaisesRegex(ValueError, "calibration"):
+            card.dispatch("handover_give", dict(workspace_clear=True, threshold_nm=.5))
+        self.assertFalse(runtime.driver.gripper_moves)
+
+    def test_wrong_direction_after_trigger(self):
+        driver = _FakeDriver()
+        driver.gripper_width_mm = 66.
+        def tug(dt):
+            driver.refresh_timestamps()
+            driver.arm.efforts_milli[2] += 500
+        card = PiperForceInteractPlugin(_FakeRuntime(driver), sleeper=tug)
+        card.dispatch("start", {})
+        with self.assertRaisesRegex(ValueError, "direction"):
+            card.dispatch("handover_give", dict(workspace_clear=True))
+        self.assertFalse(driver.gripper_moves)
 
     def test_read_effort_passive_snapshot_and_stale_rejection(self):
         driver = _FakeDriver()
@@ -442,6 +481,24 @@ class PiperForceInteractTests(unittest.TestCase):
         self.assertEqual(driver.now, .03)
         self.assertEqual(driver.arm.GripperCtrl.call_args.args[0], 28000)
         self.assertFalse(hasattr(driver, "require_control_permission"))
+
+    def test_slow_closing_progress_ignores_echoed_and_negative_effort(self):
+        driver = PiperDriver()
+        driver.arm = Mock()
+        driver.get_state = _FakeDriver().get_state
+        driver.gripper_range = lambda: (0., 70.)
+        clock = [0.]
+        def advance(dt):
+            clock[0] += dt
+        def feedback():
+            width = max(5., 7. - clock[0] * 2)
+            effort = .5 if clock[0] < .4 else -.5
+            return GripperState(width, effort, True, 0, clock[0])
+        driver.get_gripper = feedback
+        with patch("time.time", new=lambda: clock[0]), patch("time.monotonic", new=lambda: clock[0]), patch(
+                "time.sleep", new=advance):
+            grip = driver.move_gripper(5., require_permission=lambda: None, guard_closing=True)
+        self.assertEqual(grip.width_mm, 5.)
 
     def test_revocation_prevents_followup_and_sends_only_measured_hold(self):
         driver = PiperDriver()

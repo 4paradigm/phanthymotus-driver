@@ -60,6 +60,9 @@ three_view:
 # default until on-robot effort thresholds have been verified on the host.
 force_interact:
   enabled: false
+  # Each direction requires a measured profile before it can move.
+  handover_give: null
+  handover_receive: null
 ros:
   robot_domain_id: 42
   core_domain_id: 42
