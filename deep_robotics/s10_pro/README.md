@@ -111,7 +111,9 @@ Dry-run loco_servo skips this transport handshake.
 3. 启动结果中的 `topic_in` 应与 `info.topic_in` 一致。查看 `control_interface`，核对 `motus.control/1` 速度帧
    `[vx, vy, vz, wx, wy, wz]`。仅前后 m/s 和偏航 rad/s 可动。先验证合法帧、单轴归零、
    全零，再检查超限、未来时间戳、过期与断流。空跑应只更新计数，不发送原厂速度。
-   头部端口、Core 的 `_head` 来源、非 `base_link` 坐标系和不一致的接线均拒绝。
+   端口 0 也能接头部执行器。只接底盘，声明目标时须为 `format=control/velocity` 和
+   `resource=base`。接线、帧、接口描述和分组中的头部声明均会被拒绝，即使来源与底盘相同。
+   Core 的 `_head` 来源、非 `base_link` 坐标系和不一致的接线也会被拒绝。
    仅连接可信的底盘速度源。没有附带端口信息、且伪装成底盘的直接 ROS 发布者无法靠名称识别。
    接线绑定、帧中或回显的接口描述中写明的
    单位、模式和轴序须与底盘接口一致。用 `info.last_command` 的 `source`、`seq`
@@ -122,7 +124,11 @@ Dry-run loco_servo skips this transport handshake.
    启动、恢复或修改配置后从下一毫秒接收新指令。此前已经到达订阅进程的排队帧会被丢弃，
    即使二者在同一毫秒发生。先检查原始限值再限步，
    过期后的新帧也要先发零。姿态读取后与 TCP 写入前复核指令和观测期限，
-   超过任一期限只请求停车。读取异常暂停输出并请求停车，
+   超过任一期限只请求停车。姿态不满足时，`last_command.verdict` 为 `REFUSED`，
+   `reason` 保留具体原因。该帧不增加应用计数，不延长上次指令期限或重置看门狗。
+   确认零速发送后，下一条合法帧从零限步。非零发送必须由原厂客户端在获锁、连接和
+   封帧后执行 `send_checked` 写前复检，缺少该接口时拒绝运动并请求零速。
+   读取异常暂停输出并请求停车，
    发送失败检查 `stop_pending`、`stop_error`。TCP 发送成功不代表设备已停稳。
    本次仅离线验证，未在真机测量制动时延和距离。
 

@@ -49,6 +49,10 @@ def _load_device(monkeypatch):
 
 
 class NavigationFeedback:
+    def send_checked(self, message_type, command, items, *, before_send):
+        before_send()
+        return self.send(message_type, command, items)
+
     def report_navigation(self, mode, gait):
         self.report_time = time.monotonic()
         basic = {"Gait": gait, "MotionState": 17}
@@ -2001,6 +2005,16 @@ def test_s10_motion_posture_gate_requires_fresh_standing_state(monkeypatch, stat
     assert expected in plugin.standing_problem()
 
 
+def _receive_servo_frame(plugin, values, seq=1):
+    with plugin._lock:
+        stamp = max(plugin._wall_ms(), plugin._barrier_ms + 1)
+        plugin._receive(json.dumps({
+            "schema": "motus.control/1", "mode": "twist", "dof": 6, "source": "test-policy",
+            "seq": seq, "priority": 1, "stamp_ms": stamp, "obs_stamp_ms": stamp,
+            "ttl_ms": 500, "values": values,
+        }), time.monotonic_ns())
+
+
 def test_loco_servo_holds_and_refuses_velocity_when_robot_is_not_standing(monkeypatch):
     monkeypatch.syspath_prepend(str(DRIVER))
     from loco_servo import S10LocoServoPlugin
@@ -2010,7 +2024,9 @@ def test_loco_servo_holds_and_refuses_velocity_when_robot_is_not_standing(monkey
     plugin = S10LocoServoPlugin(native, ros2=object(), motion=motion)
     plugin._dry_run = False
 
-    plugin._apply((0.5, 0.0, 0.0, 0.0, 0.0, 0.2))
+    plugin._running = True
+    plugin._new_sink()
+    _receive_servo_frame(plugin, [0.5, 0.0, 0.0, 0.0, 0.0, 0.2])
 
     assert plugin._refused == 1
     assert plugin._applied == 0
@@ -2079,7 +2095,8 @@ def test_loco_servo_holds_if_core_subscriber_dies(monkeypatch):
     try:
         assert plugin.dispatch("config", {"dry_run": False, "confirm": True})["ok"]
         assert plugin.dispatch("start", {"input_topic": "/policy/velocity", "confirm": True})["state"] == "ready"
-        plugin._apply([0.2, 0.0, 0.0, 0.0, 0.0, 0.1])
+        for seq in range(1, 8):
+            _receive_servo_frame(plugin, [0.2, 0.0, 0.0, 0.0, 0.0, 0.1], seq)
         assert native.calls[-1][0][2]["X"] == 0.2
 
         subscriber._process.alive = False
@@ -2200,9 +2217,11 @@ def test_loco_servo_native_send_failure_holds_and_disarms(monkeypatch, failure):
     plugin = S10LocoServoPlugin(Native({}), ros2=object())
     plugin._dry_run = False
     plugin._running = True
-    plugin._sink = SimpleNamespace(rebase=lambda values: None)
-    with pytest.raises((RuntimeError, Exception)):
-        plugin._apply([0.2, 0, 0, 0, 0, 0.1])
+    plugin._new_sink()
+    with pytest.raises(RuntimeError, match="send failed|native velocity command rejected"):
+        _receive_servo_frame(plugin, [0.2, 0, 0, 0, 0, 0.1])
+    assert len(plugin.native.calls) == 2
+    assert plugin.native.calls[0][0][2]["X"] == pytest.approx(.03)
     assert plugin._running is False
     assert plugin._paused is True
     assert plugin._sink is None

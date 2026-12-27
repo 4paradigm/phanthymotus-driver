@@ -88,7 +88,11 @@ def build_descriptor(expected_hz=10.0, settings=None):
     }
 
 
-class _ExpiredVelocity(RuntimeError):
+class _RefusedVelocity(RuntimeError):
+    """Abort submit before it can record an output that was never applied."""
+
+
+class _ExpiredVelocity(_RefusedVelocity):
     """The command passed admission but expired before the write."""
 
 
@@ -629,9 +633,19 @@ class S10LocoServoPlugin:
                     return f"expected {key}={expected}"
         for fields in (command, interface):
             for key, expected in (("joint_names", AXES), ("frame", self._descriptor.frame),
-                                  ("frame_id", self._descriptor.frame), ("format", "control/velocity")):
+                                  ("frame_id", self._descriptor.frame)):
                 if key in fields and fields[key] != expected:
                     return f"expected {key}={expected}"
+            # Navi can put a head on port 0 with the same source name as the
+            # base. Check every explicit target, including descriptor echoes.
+            groups = fields.get("groups", [])
+            if not isinstance(groups, list) or not all(isinstance(g, dict) for g in groups):
+                return "expected a list of control groups"
+            for target in (fields, *groups):
+                if target.get("format", "control/velocity") != "control/velocity":
+                    return "expected format=control/velocity"
+                if target.get("resource", "base") != "base":
+                    return "expected resource=base"
             units = fields.get("units", UNITS)
             if (not isinstance(units, dict) or not units
                     or any(key not in UNITS or value != UNITS[key] for key, value in units.items())):
@@ -670,16 +684,19 @@ class S10LocoServoPlugin:
                     self._refused += 1
                     return
                 command = {**command, "values": [0., *values[1:]]}
-        sink, refused = self._sink, self._refused
+        sink = self._sink
         # ControlSink invokes _apply synchronously and only returns its expiry
         # after _apply. Capture the same clocks before admission, under _lock.
         self._pending_frame = (command, self._monotonic_ms(), self._wall_ms())
         try:
             outcome = sink.submit(command)
-        except _ExpiredVelocity as exc:
+        except _RefusedVelocity as exc:
             self._refused += 1
-            stopped = self._hold()
-            self._last = {"verdict": "DROPPED" if stopped else "REFUSED",
+            # Leave submit before rebasing on zero. A revoked permission has
+            # already disarmed the sink and requested its own stop.
+            stopped = self._sink is sink and self._hold()
+            expired = isinstance(exc, _ExpiredVelocity)
+            self._last = {"verdict": "DROPPED" if expired and stopped else "REFUSED",
                           "reason": str(exc), "output": list(self._last_output),
                           "dry_run": self._dry_run}
             return
@@ -687,7 +704,7 @@ class S10LocoServoPlugin:
             self._pending_frame = None
         if self._sink is sink:
             sink.rebase(self._last_output)
-        verdict = outcome.verdict.name if self._refused == refused else "REFUSED"
+        verdict = outcome.verdict.name
         if verdict == "REJECTED":
             self._refused += 1
             # Count every rejection. Only translate the diagnostic after the
@@ -801,18 +818,19 @@ class S10LocoServoPlugin:
         if self._settings["rotate_only"]:
             values[0] = values[1] = 0.
         values[5] = max(-self._settings["wz_limit"], min(self._settings["wz_limit"], values[5]))
-        check = self._velocity_guard() if self._pending_frame is not None and any(values) else None
+        moving = any(values)
+        if moving and self._pending_frame is None:
+            raise _RefusedVelocity("missing S10 velocity frame for deadline check")
+        check = self._velocity_guard() if moving else None
         standing_problem = getattr(self.motion, "standing_problem", None)
         if standing_problem is not None:
             problem = standing_problem()
             if problem:
-                self._refused += 1
                 self._posture_refused += 1
                 if self._posture_refused == 1 or self._posture_refused % 100 == 0:
                     print(f"[loco_servo] 拒绝速度命令（第 {self._posture_refused} 条）：{problem}",
                           flush=True)
-                self._hold()
-                return
+                raise _RefusedVelocity(str(problem))
         self._posture_refused = 0
         if check is not None:
             check()
@@ -823,17 +841,18 @@ class S10LocoServoPlugin:
             return
         enabled, valid = self._refresh_motion_permission()
         if not valid or not enabled:
-            self._refused += 1
             self._disarm()
-            return
+            raise _RefusedVelocity("S10_MOTION_ENABLED must be 1")
+        if check is not None:
+            send_checked = getattr(self.native, "send_checked", None)
+            if not callable(send_checked):
+                raise _RefusedVelocity("non-zero S10 velocity requires send_checked")
         try:
             items = {"X": float(values[0]), "Y": float(values[1]), "Z": 0.0,
                      "Roll": 0.0, "Pitch": 0.0, "Yaw": float(values[5])}
-            if check is not None and hasattr(self.native, "send_checked"):
-                ret = self.native.send_checked(0x00100001, 0x00110002, items, before_send=check)
+            if check is not None:
+                ret = send_checked(0x00100001, 0x00110002, items, before_send=check)
             else:
-                if check is not None:
-                    check()
                 ret = self.native.send(0x00100001, 0x00110002, items)
             if isinstance(ret, dict) and (ret.get("ErrorCode", 0) not in (0, "0")
                                           or ret.get("state") == "disabled"):

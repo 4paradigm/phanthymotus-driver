@@ -66,6 +66,152 @@ def submit(plugin, payload):
         plugin._receive(json.dumps(payload), received_ns)
 
 
+def start_posture_stream(servo, monkeypatch, *, dry_run=False):
+    """Drive the real card entry point with a fake transport and deterministic ticks."""
+    from common.vendor_runtime import DriverBundle
+
+    p = servo.plugin
+    clock = SimpleNamespace(wall=10_000, mono=1000, posture=None)
+    monkeypatch.setattr(p, "_read_loop", lambda: None)
+    monkeypatch.setattr(p, "_wall_ms", lambda: clock.wall)
+    monkeypatch.setattr(p, "_monotonic_ms", lambda: clock.mono)
+    bundle = DriverBundle([p])
+    assert bundle.dispatch("loco_servo", {"action": "start", "input_topic": "/nav/cmd",
+                                          "dry_run": dry_run})["state"] == "ready"
+    clock.wall += 1
+    p.motion = SimpleNamespace(standing_problem=lambda: clock.posture, is_moving=lambda: False)
+    servo.native.calls.clear()
+    return clock, lambda: bundle.dispatch("loco_servo", {"action": "info"})
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_posture_refusal_does_not_activate_watchdog_or_book_a_send(servo, monkeypatch, dry_run):
+    clock, info = start_posture_stream(servo, monkeypatch, dry_run=dry_run)
+    p = servo.plugin
+    clock.posture = "机器人当前 MotionState=4"
+    submit(p, command(p, [.6, 0, 0, 0, 0, .6], seq=7))
+    result = info()
+    assert result["refused"] == 1 and result["applied"] == result["dry_run_commands"] == 0
+    assert len(servo.native.calls) == (0 if dry_run else 1)
+    assert all(not any(call[2].values()) for call in servo.native.calls)
+    assert not p._sink.stats()["active"] and not p._sink.stats()["counters"]
+    assert result["last_command"] == {
+        "source": "test-policy", "seq": 7, "verdict": "REFUSED", "reason": clock.posture,
+        "output": [0.] * 6, "dry_run": dry_run,
+    }
+    clock.mono += 1000
+    p._tick()
+    assert not p._sink.stats()["watchdog_strikes"]
+    assert len(servo.native.calls) == (0 if dry_run else 1)
+
+
+def test_posture_refusal_preserves_prior_lease_and_watchdog(servo, monkeypatch):
+    clock, info = start_posture_stream(servo, monkeypatch)
+    p = servo.plugin
+    request = [.6, 0, 0, 0, 0, .6]
+    submit(p, {**command(p, request, seq=1), "ttl_ms": 200})
+    assert servo.native.calls[-1][2]["X"] == pytest.approx(.03)
+    clock.mono += 100
+    clock.wall += 100
+    clock.posture = "站立状态不可用"
+    submit(p, command(p, request, seq=2, stamp=clock.wall))
+    assert len(servo.native.calls) == 2 and not any(servo.native.calls[-1][2].values())
+    assert info()["last_command"]["verdict"] == "REFUSED"
+    # A backwards wall clock must not defer the previous monotonic deadline.
+    clock.wall -= 500
+    clock.mono = 1199
+    p._tick()
+    assert len(servo.native.calls) == 2
+    clock.mono = 1200
+    p._tick()
+    assert len(servo.native.calls) == 3 and not any(servo.native.calls[-1][2].values())
+    assert p._sink.stats()["holding"] and not p._sink.stats()["watchdog_strikes"]
+    clock.mono = 2000
+    p._tick()
+    assert p._sink.stats()["watchdog_strikes"] == 1
+    assert len(servo.native.calls) == 4 and not any(servo.native.calls[-1][2].values())
+    assert info()["applied"] == info()["refused"] == 1
+
+
+def test_posture_recovery_slews_from_confirmed_zero_and_rejects_replay(servo, monkeypatch):
+    clock, info = start_posture_stream(servo, monkeypatch)
+    p = servo.plugin
+    request = [.6, 0, 0, 0, 0, .6]
+    for seq in range(1, 21):
+        submit(p, command(p, request, seq=seq))
+    assert servo.native.calls[-1][2]["X"] == pytest.approx(.6)
+    clock.posture = "姿态异常"
+    blocked = command(p, request, seq=21)
+    submit(p, blocked)
+    assert len(servo.native.calls) == 21 and not any(servo.native.calls[-1][2].values())
+    clock.posture = None
+    submit(p, blocked)
+    assert info()["last_command"]["verdict"] == "DROPPED"
+    assert len(servo.native.calls) == 21
+    submit(p, command(p, request, seq=22))
+    packet = servo.native.calls[-1][2]
+    assert (packet["X"], packet["Yaw"]) == pytest.approx((.03, .2))
+    assert info()["last_command"]["seq"] == 22
+    assert info()["applied"] == 21 and info()["refused"] == 1
+    counters = p._sink.stats()["counters"]
+    assert counters.get("applied", 0) + counters.get("clamped", 0) == 21
+
+
+def test_posture_failed_stop_stays_pending_until_confirmed_and_resumed(servo, monkeypatch):
+    clock, info = start_posture_stream(servo, monkeypatch)
+    p = servo.plugin
+    request = [.6, 0, 0, 0, 0, .6]
+    submit(p, command(p, request))
+    counters = p._sink.stats()["counters"]
+    clock.posture = "姿态异常"
+
+    def disabled(*args):
+        servo.native.calls.append(args)
+        return {"state": "disabled"}
+
+    with monkeypatch.context() as mp:
+        mp.setattr(servo.native, "send", disabled)
+        submit(p, command(p, request, seq=2))
+        status = info()
+        assert status["state"] == "paused" and status["stop_pending"] and "disabled" in status["stop_error"]
+        assert status["last_command"]["verdict"] == "REFUSED" and status["last_command"]["seq"] == 2
+        assert status["last_command"]["output"][0] == pytest.approx(.03)
+        assert not any(servo.native.calls[-1][2].values())
+        clock.posture = None
+        submit(p, command(p, request, seq=3))
+        assert len(servo.native.calls) == 2
+    p._tick()
+    assert not info()["stop_pending"] and info()["state"] == "paused"
+    assert len(servo.native.calls) == 3 and not any(servo.native.calls[-1][2].values())
+    assert p._sink.stats()["counters"] == counters
+    assert p.dispatch("resume", {})["state"] == "running"
+    clock.wall += 1
+    submit(p, command(p, request, seq=4, stamp=clock.wall))
+    assert servo.native.calls[-1][2]["X"] == pytest.approx(.03)
+
+
+def test_unchecked_transport_only_receives_zero_when_velocity_guard_is_missing(servo, monkeypatch):
+    clock, info = start_posture_stream(servo, monkeypatch)
+    p = servo.plugin
+    submit(p, command(p, [.3, 0, 0, 0, 0, .1]))
+    assert servo.native.calls[-1][2]["X"] == pytest.approx(.03)
+    initial = p._sink.stats()["counters"]
+    # A transport with send() but no checked write cannot carry motion.
+    monkeypatch.setattr(p, "native", SimpleNamespace(send=servo.native.send))
+    clock.wall += 5
+    clock.mono += 5
+    submit(p, command(p, [.3, 0, 0, 0, 0, .1], seq=2, stamp=clock.wall))
+    assert len(servo.native.calls) == 2 and not any(servo.native.calls[-1][2].values())
+    last = info()["last_command"]
+    assert last["verdict"] == "REFUSED" and "send_checked" in last["reason"]
+    assert last["seq"] == 2 and last["source"] == "test-policy"
+    assert info()["applied"] == info()["refused"] == 1
+    assert p._sink.stats()["counters"] == initial
+    submit(p, command(p, [0.] * 6, seq=3, stamp=clock.wall))
+    assert info()["last_command"]["verdict"] == "APPLIED"
+    assert len(servo.native.calls) == 3 and not any(servo.native.calls[-1][2].values())
+
+
 def test_default_start_and_restart_preserve_dry_run_without_native_calls(servo, monkeypatch):
     monkeypatch.setenv('S10_MOTION_ENABLED', '0')
     for _ in range(2):
@@ -572,10 +718,17 @@ def test_revoked_motion_permission_stops_and_disarms_an_active_stream(servo, mon
     p = servo.plugin
     p.dispatch('start', {'input_topic': '/policy/cmd', 'dry_run': False, 'confirm': True})
     submit(p, command(p, [.2, 0, 0, 0, 0, 0]))
+    sink, sent = p._sink, len(servo.native.calls)
+    counters = sink.stats()["counters"]
     monkeypatch.setenv('S10_MOTION_ENABLED', '0')
     submit(p, command(p, [.2, 0, 0, 0, 0, 0], seq=2))
     assert all(value == 0 for value in servo.native.calls[-1][2].values())
     assert not p._running and p._paused
+    assert len(servo.native.calls) == sent + 1 and sink.stats()["counters"] == counters
+    status = p.dispatch("info", {})
+    assert status["last_command"]["verdict"] == "REFUSED"
+    assert "S10_MOTION_ENABLED" in status["last_command"]["reason"]
+    assert status["applied"] == status["refused"] == 1
 
 
 def test_enabling_dry_run_does_not_hide_a_failed_native_stop(servo, monkeypatch):
@@ -1522,6 +1675,11 @@ def test_navi_cancelled_live_start_does_not_leak_into_a_new_config(servo, monkey
     {"control_interface": {"mode": "position"}}, {"control_interface": {"dof": 3}},
     {"control_interface": {"joint_names": ["wz"] * 6}},
     {"source": "mcp__actucore__other_head"}, {"source": "mcp__actucore__other", "obs_stamp_ms": None},
+    {"resource": "head"}, {"format": "control/velocity", "resource": "head"},
+    {"control_interface": {"resource": "head"}},
+    {"control_interface": {"groups": [{"resource": "head"}]}},
+    {"groups": [{"format": "control/head_velocity"}]},
+    {"resource": None}, {"control_interface": {"groups": ["base"]}},
 ])
 def test_s10_declared_control_fields_must_match_body_twist(servo, fields):
     p = servo.plugin
@@ -1535,6 +1693,30 @@ def test_s10_declared_control_fields_must_match_body_twist(servo, fields):
     submit(p, {**msg, "units": descriptor["units"], "control_interface": descriptor})
     assert p._last["verdict"] == "APPLIED" and servo.native.calls[-1][2]["Yaw"] == .1
     assert p._last["source"] == msg["source"] and p._last["seq"] == 1
+
+
+@pytest.mark.parametrize("field", ["topic_in", "input_bindings"])
+def test_s10_port_zero_head_declaration_rejected_before_activation(servo, field):
+    p = servo.plugin
+    binding = {"topic": "/nav/cmd", "format": "control/velocity", "resource": "base"}
+    for invalid in ({"resource": "head"}, {"control_interface": {"resource": "head"}},
+                    {"groups": [{"format": "control/head_velocity"}]}):
+        result = p.dispatch("start", {"input_topic": "/nav/cmd", field: [{**binding, **invalid}],
+                                      "dry_run": False})
+        assert result["state"] == "error"
+        assert not servo.native.calls and not servo.native.transport_checks and p._subscriber is None
+    assert p.dispatch("start", {"input_topic": "/nav/cmd", field: [binding]})["state"] == "ready"
+    for seq in (1, 2):
+        frame = dict(command(p, [0, 0, 0, 0, 0, .1], seq=seq), source="mcp__actucore__navi",
+                     resource="head", format="control/head_velocity")
+        if seq == 1:
+            frame["control_interface"] = {"groups": [{"resource": "head"}]}
+        submit(p, frame)
+        assert p._last["verdict"] == "REJECTED" and p._last["seq"] == seq
+    assert not p._applied and not servo.native.calls
+    submit(p, dict(command(p, [0, 0, 0, 0, 0, .1], seq=3), source="mcp__actucore__navi",
+                   resource="base", format="control/velocity", groups=[{"resource": "base"}]))
+    assert p._last["verdict"] == "APPLIED" and not servo.native.calls
 
 
 @pytest.mark.parametrize("vx", [2., -.601, True, float("nan")])
