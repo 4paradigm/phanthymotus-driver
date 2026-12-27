@@ -194,6 +194,18 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(13, self.info()["rejected"])
         self.assertFalse(any(self.info()["preview"]))
 
+    def test_advertised_ttl_covers_the_core_watchdog_and_rejects_overruns(self):
+        self.start()
+        rate = self.info()["control_interface"]["rate"]
+        self.assertEqual(300, rate["watchdog_ms"])
+        self.assertEqual(rate["watchdog_ms"], rate["max_command_ttl_ms"])
+        self.receive(self.frame(ttl_ms=rate["max_command_ttl_ms"]))
+        self.assertEqual(1, self.info()["accepted"])
+        self.receive(self.frame(2, ttl_ms=rate["max_command_ttl_ms"] + 1))
+        self.assertEqual(1, self.info()["rejected"])
+        self.assertFalse(any(self.info()["preview"]))
+        self.assertFalse(self.info()["physical_output"])
+
     def test_conflicting_metadata_and_explicit_single_base_group(self):
         self.start()
         desc = self.info()["control_interface"]
@@ -209,6 +221,51 @@ class PreviewTests(unittest.TestCase):
                          desc["groups"])
         self.receive(self.frame(1, control_interface=desc))
         self.assertEqual(1, self.info()["accepted"])
+
+    def test_primary_head_yaw_cannot_replace_a_base_preview(self):
+        self.start()
+        yaw = [0, 0, 0, 0, 0, .25]
+        self.receive(self.frame(1, values=yaw))  # Untagged legacy base.
+        self.assertEqual(.15, self.info()["preview"][5])
+        # Port 0 can carry head-only yaw on /cmd with the regular Navi source.
+        self.receive(self.frame(2, values=yaw, format="control/head_velocity", resource="head"))
+        rejected = self.info()
+        self.assertEqual((1, 1), (rejected["accepted"], rejected["rejected"]))
+        self.assertFalse(any(rejected["preview"]))
+        self.assertFalse(rejected["physical_output"])
+        # Rejected targets must not advance the base sequence.
+        self.receive(self.frame(2, values=yaw, format="control/velocity", resource="base"))
+        self.assertEqual(2, self.info()["accepted"])
+        self.assertEqual(.15, self.info()["preview"][5])
+
+    def test_resource_and_format_must_agree_on_message_echo_and_group(self):
+        self.start()
+        base = {"resource": "base", "format": "control/velocity"}
+        desc = self.info()["control_interface"]
+        group = {**desc["groups"][0], "unit": "m/s", "mode": "twist"}
+        conflicts = (
+            {"resource": "head"}, {"format": "control/head_velocity"},
+            {"resource": "arm"}, {"format": None},
+            {"groups": [{**group, "resource": "head"}]},
+            {"groups": [{**group, "name": "head"}]},
+            {"groups": [{**group, "format": "control/head_velocity"}]},
+            {"groups": [{**group, "count": 5}]},
+            {"groups": [group, {"resource": "head"}]},
+            {"groups": ["head"]},
+        )
+        for conflict in conflicts:
+            for location in ("message", "echo"):
+                with self.subTest(conflict=conflict, location=location):
+                    message, echo = dict(base), {**desc, **base}
+                    (message if location == "message" else echo).update(conflict)
+                    self.receive(self.frame(1, control_interface=echo, **message))
+                    self.assertFalse(any(self.info()["preview"]))
+        self.assertEqual(2 * len(conflicts), self.info()["rejected"])
+        self.assertEqual(0, self.info()["accepted"])
+        self.receive(self.frame(1, **base, control_interface={**desc, **base, "groups": [group]}))
+        self.receive(self.frame(2, resource="base"))
+        self.receive(self.frame(3, format="control/velocity"))
+        self.assertEqual(3, self.info()["accepted"])
 
     def test_expiry_before_successor_and_watchdog_escalation(self):
         self.start()

@@ -6,7 +6,7 @@ hardware_model: tron2
 image_name: limx-tron2
 port: 15791
 mcp_url: "http://localhost:15791/mcp"
-description: "TRON2 configuration detection, battery telemetry, skeleton, wheel-foot locomotion, arm and head servo, cameras, presets, grippers, and person following."
+description: "TRON2 configuration detection, battery telemetry, skeleton, wheel-foot locomotion, arm and head servo, cameras, presets, grippers, and person following. 只读底盘预览 loco_servo 仅在启用 loco_leg 且已连接并识别为 WF_TRON2A_* 轮足构型（wheel_foot）时显示。"
 build_context_extras:
   - ../../common
 cards:

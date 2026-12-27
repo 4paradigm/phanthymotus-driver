@@ -101,6 +101,7 @@ def ros_subscription(executor, context=None):
 
 def _interface(lateral, footprint):
     # Fixed diagnostic policy envelope, deliberately not hardware ratings.
+    watchdog_ms = 300  # Core caps its negotiated command lifetime at this value.
     upper = [0.5, 0.3 if lateral else 0.0, 0.0, 0.0, 0.0, 0.75]
     interface = {
         "control_interface": SCHEMA, "mode": "twist", "dof": 6,
@@ -111,7 +112,8 @@ def _interface(lateral, footprint):
                    "zero_immediate": True},
         "groups": [{"name": "base", "offset": 0, "count": 6, "resource": "base"}],
         "frame": "base_link", "force_torque": None,
-        "rate": {"max_hz": 20, "expected_hz": 10, "watchdog_ms": 300, "max_obs_age_ms": 500},
+        "rate": {"max_hz": 20, "expected_hz": 10, "watchdog_ms": watchdog_ms,
+                 "max_command_ttl_ms": watchdog_ms, "max_obs_age_ms": 500},
         "dry_run": True, "physical_output": False, "limits_source": "preview_policy",
     }
     if footprint:
@@ -136,6 +138,30 @@ def _topic(args):
 def _error(message):
     return {"ok": False, "state": "error", "message": message,
             "dry_run": True, "physical_output": False}
+
+
+def _matches_base(metadata, interface):
+    # Port 0 can carry head-only yaw with the same source and topic as a base.
+    # Older base messages have no target tags. Check every explicit declaration.
+    declarations = [metadata]
+    if "groups" in metadata:
+        groups = metadata["groups"]
+        if not isinstance(groups, list) or len(groups) != 1 or not isinstance(groups[0], dict):
+            return False
+        group = groups[0]
+        for key, expected in interface["groups"][0].items():
+            if key in group and (type(group[key]) is not type(expected) or group[key] != expected):
+                return False
+        declarations.append(group)
+    for item in declarations:
+        if (item.get("format", "control/velocity") != "control/velocity"
+                or item.get("resource", "base") != "base"
+                or item.get("frame_id", "base_link") != "base_link"
+                or any(item[key] != interface[key]
+                       for key in ("mode", "dof", "joint_names", "frame", "units")
+                       if key in item)):
+            return False
+    return True
 
 
 class NaviPreview:
@@ -284,9 +310,9 @@ class NaviPreview:
             self._close = close
             self._lost = True
             self._close_attempts += 1
-            hint = ("请再次执行停止预览（stop）" if self._close_attempts < _MAX_CLOSE_ATTEMPTS
+            hint = ("请先停止并清理订阅（stop）" if self._close_attempts < _MAX_CLOSE_ATTEMPTS
                     else "已停止重试并禁止重新接线，请确认安全且获授权后重启驱动")
-            self._reason = (f"订阅清理未确认（{type(exc).__name__}，"
+            self._reason = (f"订阅清理失败，未确认释放（{type(exc).__name__}，"
                             f"{self._close_attempts}/{_MAX_CLOSE_ATTEMPTS}），{hint}")
             return _error(self._reason)
 
@@ -318,7 +344,8 @@ class NaviPreview:
     def _reset(self):
         self._sink = ControlSink(
             self._interface, apply=self._show, on_watchdog=lambda: self._clear("expired"),
-            on_abort=lambda: self._clear("watchdog"), hold_on_command_expiry=True, max_ttl_ms=300,
+            on_abort=lambda: self._clear("watchdog"), hold_on_command_expiry=True,
+            max_ttl_ms=self._interface["rate"]["max_command_ttl_ms"],
             future_tolerance_ms=0, require_observation=True, require_live_lease=True,
             reject_raw_bounds=True,
             min_stamp_ms=time.time_ns() // 1_000_000,
@@ -358,12 +385,8 @@ class NaviPreview:
                 echo = message.get("control_interface", {})
                 if not isinstance(echo, dict) or echo.get("control_interface", SCHEMA) != SCHEMA:
                     raise ValueError
-                for metadata in (message, echo):
-                    if (metadata.get("frame_id", "base_link") != "base_link" or any(
-                            metadata[key] != self._interface[key]
-                            for key in ("mode", "dof", "joint_names", "frame", "units")
-                            if key in metadata)):
-                        raise ValueError
+                if not _matches_base(message, self._interface) or not _matches_base(echo, self._interface):
+                    raise ValueError
                 if (type(message.get("seq")) is not int or message["seq"] < 0
                         or message.get("obs_stamp_ms") > message.get("stamp_ms")):
                     raise ValueError

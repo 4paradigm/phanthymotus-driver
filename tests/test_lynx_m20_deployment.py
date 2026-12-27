@@ -107,6 +107,24 @@ class DeploymentTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             bridge.CoreBridge("/nonexistent/dds-local.xml")
 
+    def test_spawned_preview_installs_logsafe_before_core_ros(self):
+        from deep_robotics.lynx_m20.loco_servo import _listen
+
+        calls = Mock()
+        ros = Mock(init=calls.init)
+        modules = {"domain_bridge": bridge, "rclpy": ros, "rclpy.qos": Mock(), "std_msgs.msg": Mock()}
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=True), \
+                patch("common.logsafe.install", calls.install):
+            _listen("/test/loopback.xml", "/navi/cmd", calls.writer, Mock(is_set=lambda: True))
+            self.assertEqual("42", os.environ["ROS_DOMAIN_ID"])
+            self.assertEqual("/test/loopback.xml", os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"])
+        calls.install.assert_called_once_with(check_fd=False)
+        calls.init.assert_called_once_with(domain_id=42)
+        self.assertEqual("install", calls.mock_calls[0][0])
+        calls.writer.send.assert_called_once_with(None)
+        calls.writer.close.assert_called_once_with()
+        ros.create_node.return_value.destroy_node.assert_called_once_with()
+
     def test_core_queue_does_not_replace_accepted_ordered_events(self):
         pending = queue.Queue(maxsize=2)
         self.assertTrue(bridge.enqueue_sample(pending, b"a", latest_only=False))

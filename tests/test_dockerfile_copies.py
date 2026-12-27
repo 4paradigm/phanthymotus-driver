@@ -29,12 +29,14 @@ DOCKERFILES = sorted(
 )
 
 
-def _copied_sources(dockerfile: Path):
+def _copied_sources(dockerfile: Path, *, runtime_only=False):
     """The source operands of each COPY, minus flags and the destination."""
     out = []
     text = dockerfile.read_text(errors='ignore')
     # Join escaped line continuations so a wrapped COPY is read as one line.
     text = re.sub(r'\\\n\s*', ' ', text)
+    if runtime_only:
+        text = re.split(r'(?im)^\s*FROM\s+', text)[-1]
     for line in text.splitlines():
         line = line.strip()
         if not line.upper().startswith('COPY '):
@@ -49,6 +51,34 @@ def _copied_sources(dockerfile: Path):
         for src in parts[:-1]:          # last operand is the destination
             out.append((line, src))
     return out
+
+
+@pytest.mark.parametrize('bundle, location, modules', [
+    ('agibot/A3', '/work/agibot/A3', ('loco_servo.py',)),
+    ('agibot/AimDK_X2', '/work/agibot/AimDK_X2', ('x2_feedback.py',)),
+    ('booster/k1', '/work', ('k1_feedback.py',)),
+    ('deep_robotics/lynx_m20', '/work/deep_robotics/lynx_m20', ('loco_servo.py', 'domain_bridge.py')),
+    ('engineai/t800', '/work', ('main.py', 'device.py')),
+    ('limx/tron2', '/work', ('loco_servo.py', 'wf_odom.py')),
+    ('pndbotics/adam', '/work', ('loco_feedback.py',)),
+    ('rokae/helios', '/driver/rokae/helios', ('odometry.py',)),
+    ('unitree/go1', '/work', ('controllers.py',)),
+])
+def test_navi_preview_modules_reach_the_runtime_image(bundle, location, modules):
+    """Include dynamic imports and common/control even for selective COPYs."""
+    context = ROOT / bundle
+    copied = set()
+    for line, source in _copied_sources(context / 'Dockerfile', runtime_only=True):
+        target = line.split()[-1]
+        if target.endswith('/') and not source.endswith('/'):
+            target += Path(source).name
+        copied.add((source.rstrip('/'), target.rstrip('/')))
+    for filename in modules:
+        assert (context / filename).is_file()
+        assert (filename, f'{location}/{filename}') in copied
+    common = '/driver/common' if location.startswith('/driver/') else '/work/common'
+    assert (ROOT / 'common/control/navi_preview.py').is_file()
+    assert ('common', common) in copied or ('common/control', common + '/control') in copied
 
 
 @pytest.mark.parametrize('dockerfile', DOCKERFILES, ids=lambda p: str(p.relative_to(ROOT)))

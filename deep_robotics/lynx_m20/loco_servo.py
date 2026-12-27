@@ -13,7 +13,7 @@ def _listen(profile, topic, writer, stop):
     # Use the same isolated loopback profile as the sensor bridge. Do not
     # create a second participant in the parent's robot-facing domain.
     from domain_bridge import configure_core, CORE_DOMAIN
-    configure_core(profile, CORE_DOMAIN)
+    configure_core(profile, CORE_DOMAIN)  # Installs logsafe in this spawned child before importing ROS.
     import rclpy
     from rclpy.qos import QoSProfile, ReliabilityPolicy
     from std_msgs.msg import String

@@ -101,6 +101,16 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(entry=entry), self.assertRaises(ValueError):
                 settings(loco_servo=entry)
 
+    def test_non_mapping_preview_settings_identify_the_config_path(self):
+        for entry in (True, False, [], ['enabled'], 1, 'yes'):
+            with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, r'plugins\.loco_servo.*enabled'):
+                settings(loco_servo=entry)
+
+    def test_manifest_explains_the_wheel_foot_preview_gate(self):
+        description = yaml.safe_load((ROOT/'driver.yaml').read_text())['description']
+        for marker in ('loco_servo', 'loco_leg', 'WF_TRON2A_', 'wheel_foot', '只读'):
+            self.assertIn(marker, description)
+
     async def test_packaged_defaults_and_old_mount(self):
         manifest = yaml.safe_load((ROOT/'driver.yaml').read_text())
         self.assertIn({'name':'loco_servo', 'type':'actuator'}, manifest['cards'])

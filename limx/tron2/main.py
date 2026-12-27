@@ -66,6 +66,10 @@ def load_settings():
     allowed = {'loco_servo', 'loco_servo_arm', 'loco_leg', 'battery','joints','joint_state', 'arm_control', 'move_head', 'pose', 'gripper', 'gripper_left', 'gripper_right','head_visual_follow'} | set(CAMERA_SOURCES)
     if not isinstance(plugins, dict) or set(plugins) - allowed:
         raise ValueError('Only TRON2 sensor, arm_control and gripper plugins may be configured')
+    preview = plugins.get('loco_servo', {})
+    if (not isinstance(preview, dict) or set(preview) - {'enabled', 'subscribe_odom'}
+            or type(preview.get('subscribe_odom', False)) is not bool):
+        raise ValueError('plugins.loco_servo 必须是配置对象，只允许布尔字段 enabled、subscribe_odom，固定空跑')
     enabled = []
     for name, value in plugins.items():
         if not isinstance(value, dict) or type(value.get('enabled')) is not bool:
@@ -77,9 +81,6 @@ def load_settings():
     if 'head_visual_follow' in enabled and (not {'camera','move_head'} <= set(enabled) or not {'joint_state','joints'} & set(enabled)):
         raise ValueError('头部跟随需要joint_state、camera和move_head')
     settings['loco_servo_arm'] = plugins.get('loco_servo_arm', {})
-    preview = plugins.get('loco_servo', {})
-    if set(preview) - {'enabled', 'subscribe_odom'} or type(preview.get('subscribe_odom', False)) is not bool:
-        raise ValueError('loco_servo 只允许布尔字段 enabled、subscribe_odom，固定空跑')
     # Old lower-body deployments gain a preview without new robot requests.
     if 'loco_leg' in enabled and 'loco_servo' not in plugins:
         enabled.append('loco_servo')
