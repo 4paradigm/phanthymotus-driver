@@ -11,13 +11,15 @@ import time
 
 from common.control import ControlSink, Verdict, parse_descriptor
 from base_drive import TOPIC as OUTPUT
+from control_contract import DEFAULT_SERVO_SOURCE
 import servo_guard as guard
 from servo_input import Input
 
 CARD = "loco_servo"
 ZERO = (0.,) * 6
-PERIOD_MS = 100  # Q5 publisher and Navi are both configured at 10 Hz.
+RATE_HZ = 10  # Q5 publisher and Navi must agree.
 DEFAULT_TOPIC = "/actucore/navi/cmd"
+SOURCE_ERROR = "部署配置 expected_source 须为单一来源标识"
 
 
 def _topic(args):
@@ -44,8 +46,13 @@ def _wall():
 
 
 class Plugin:
+    OPTIONAL_SIBLINGS = ("base_drive", "odom", "teleop_state")
+
     def __init__(self, config, namespace, executor, client):
         self.client = client
+        source = config.get("expected_source", DEFAULT_SERVO_SOURCE)
+        self.expected_source = (source if isinstance(source, str)
+                                and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", source) else None)
         self.allow_live = config.get("allow_live") is True and config.get("enabled") is True
         self.calibration = config.get("calibration", {})
         self.dry = True
@@ -71,11 +78,13 @@ class Plugin:
         self.lock = base.motion_lock if base else threading.RLock()
         self.vx, self.wz = .50, math.radians(45)
         blockers = []
+        if self.expected_source is None:
+            blockers.append(SOURCE_ERROR)
         if not self.allow_live:
             blockers.append("部署配置仅允许空跑")
         if base:
             vx, wz, frame, rate = base.servo_limits()
-            if not all(guard.finite(x) and x > 0 for x in (vx, wz)) or frame or rate != 10:
+            if not all(guard.finite(x) and x > 0 for x in (vx, wz)) or frame or rate != RATE_HZ:
                 blockers.append("base_drive 必须有有效限速、空 frame_id 和 10 Hz")
             else:
                 self.vx, self.wz = min(self.vx, vx), min(self.wz, wz)
@@ -98,7 +107,7 @@ class Plugin:
         c = self.calibration
         # With no verified steps, use a one-second software ramp only for
         # offline dry runs. No measured dead band is implied.
-        dv, dw = ((self.vx / 10, self.wz / 10) if self.calibration_error
+        dv, dw = ((self.vx / RATE_HZ, self.wz / RATE_HZ) if self.calibration_error
                   else (c["step_vx_mps"], c["step_wz_radps"]))
         upper = [self.vx, 0., 0., 0., 0., self.wz]
         interface = {
@@ -111,7 +120,7 @@ class Plugin:
                 {"name": "base_linear", "offset": 0, "count": 3, "resource": "base", "unit": "m/s"},
                 {"name": "base_angular", "offset": 3, "count": 3, "resource": "base", "unit": "rad/s"},
             ],
-            "rate": {"max_hz": 10, "expected_hz": 10, "watchdog_ms": self.watchdog_ms,
+            "rate": {"max_hz": RATE_HZ, "expected_hz": RATE_HZ, "watchdog_ms": self.watchdog_ms,
                      "max_obs_age_ms": self.max_obs_age_ms, "max_command_ttl_ms": self.watchdog_ms},
             "force_torque": None, "dry_run": self.dry, "rotate_only": self.rotate,
         }
@@ -177,6 +186,7 @@ class Plugin:
         with self.lock:
             if action == "info":
                 return {"state": self.state, "input": self.topic, "control_interface": self.interface(),
+                        "expected_source": self.expected_source,
                         "topic_in": ([{"topic": self.topic, "format": "control/velocity"}]
                                      if self.topic else []),
                         "reason": self.reason, "live_blocker": self.blocker, "fault": self.fault,
@@ -211,7 +221,7 @@ class Plugin:
                 self.config_error = ""
                 return {"ok": True, "state": self.state, "dry_run": dry, "rotate_only": rotate,
                         "control_interface": self.interface()}
-            return None
+            return _error("未知的伺服动作")
 
     def _invalid_config(self, reason):
         # Core can still send start after receiving an ordinary ok=false.
@@ -239,6 +249,8 @@ class Plugin:
 
     def _start_input(self, action, args):
         with self.lock:
+            if self.expected_source is None:
+                return _error(SOURCE_ERROR)
             if self.fault or self._opening is not None:
                 return _error(self.fault or "已有伺服订阅正在建立")
             if self.stop_pending:
@@ -323,6 +335,7 @@ class Plugin:
                                         hold_on_command_expiry=True, max_ttl_ms=self.watchdog_ms,
                                         require_observation=True, require_live_lease=True,
                                         reject_raw_bounds=True, future_tolerance_ms=0)
+            self.period_ms = 1000 / self.sink.descriptor.max_hz
             self.sink.rebase(ZERO)
             self.last_step = None
             self.last_velocity = (0., 0.)
@@ -446,28 +459,33 @@ class Plugin:
         previous = self.motion_deadline_ms
         if previous is not None and _ms() >= previous:
             return self._reject("上一帧已过期，先停车", pause=True)
-        if not isinstance(msg, dict) or msg.get("source") != "mcp__actucore__navi":
-            return self._reject("只接受 Navi 来源")
-        if type(msg.get("seq")) is not int or msg["seq"] < 0:
+        if not isinstance(msg, dict) or not self.expected_source or msg.get("source") != self.expected_source:
+            return self._reject("指令来源与部署配置 expected_source 不符")
+        if type(msg.get("seq")) is int and msg["seq"] >= 0:
+            self.last["seq"] = msg["seq"]
+        # Preflight never consumes a sequence or advances the ramp. The sink
+        # can report expiry before checking seq, so still reject malformed or
+        # negative sequence numbers even for an expired packet.
+        failure = self.sink.validate(msg, record_rejection=True)
+        if failure and failure.verdict != Verdict.DROPPED:
+            return self._not_applied(msg, failure)
+        if self.last["seq"] is None:
             return self._reject("序号必须为非负整数")
-        self.last["seq"] = msg["seq"]
         echo = msg.get("control_interface", {})
         if (msg.get("frame", "base_link") != "base_link" or not isinstance(echo, dict)
                 or echo.get("frame", "base_link") != "base_link"):
             return self._reject("只接受 base_link 机身坐标系")
         if "gripper" in msg:
             return self._reject("底盘不接受 gripper")
-        stamp, obs = msg.get("stamp_ms"), msg.get("obs_stamp_ms")
-        if guard.finite(stamp) and guard.finite(obs) and obs > stamp:
+        if msg["obs_stamp_ms"] > msg["stamp_ms"]:
             return self._reject("观测时间晚于指令时间")
+        if failure:
+            return self._not_applied(msg, failure)
         # Reject bad data even in a burst. Dropping *after* submit would
         # consume a sequence, advance the ramp and renew the previous lease.
         now = _ms()
         packet = msg
-        if self.last_step is not None and now < self.last_step + PERIOD_MS * 3 // 4:
-            failure = self.sink.validate(msg, record_rejection=True)
-            if failure:
-                return self._not_applied(msg, failure)
+        if self.last_step is not None and now < self.last_step + self.period_ms * .75:
             request = (0. if self.rotate else msg["values"][0], msg["values"][5])
             if any(request):
                 if not any(old and not new for old, new in zip(self.last_velocity, request)):
@@ -499,7 +517,7 @@ class Plugin:
             return
         # At most one quarter-period early, keeping a 10 Hz average even
         # under sustained bursts. Dropped frames never advance this clock.
-        self.last_step = now if self.last_step is None else max(now, self.last_step + PERIOD_MS)
+        self.last_step = now if self.last_step is None else max(now, self.last_step + self.period_ms)
         self.last_velocity = (vx, wz)
         if self.dry:
             self.simulated += 1

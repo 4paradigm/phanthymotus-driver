@@ -113,9 +113,79 @@ def test_manifest_mounted_missing_disabled_and_no_boot_action():
         if expected:
             info = bundle.dispatch("loco_servo", {"action": "info"})
             assert info["state"] == "idle" and info["dry_run"]
+            assert info["expected_source"] == message(0)["source"]
             assert "footprint" not in info["control_interface"]
             assert not bundle.dispatch("loco_servo", {"action": "config", "dry_run": False})["ok"]
             assert "resume" not in bundle.get_all_tools()[0]["inputSchema"]["x-action-params"]
+
+
+def test_bundle_binds_declared_siblings_independently_of_card_name_and_order(monkeypatch):
+    class Consumer:
+        OPTIONAL_SIBLINGS = ("disabled", "provider")
+
+        def bind(self, *args):
+            self.bound = args
+
+    provider, consumer = object(), Consumer()
+    imported = []
+
+    def load(name):
+        imported.append(name)
+        plugin = {"provider": provider, "consumer": consumer}[name]
+        return NS(make_plugin=lambda *_: plugin)
+
+    monkeypatch.setattr(main.importlib, "import_module", load)
+    plugins = {"consumer": {"enabled": True}, "disabled": {"enabled": False},
+               "provider": {"enabled": True}, "loco_servo": {"enabled": False}}
+    bundle = main.Q5Bundle({"plugins": plugins}, "test", None, None)
+    assert imported == ["consumer", "provider"]
+    assert bundle._plugins == [provider, consumer]
+    assert consumer.bound == (None, provider)
+
+
+def test_servo_first_in_config_binds_available_providers_and_reports_unknown_action():
+    plugins = {key: {"enabled": True}
+               for key in ("loco_servo", "teleop_state", "base_drive", "odom")}
+    bundle = main.Q5Bundle({"plugins": plugins}, "test", None, Mock())
+    teleop, base, provider, p = bundle._plugins
+    assert (p.base, p.odom, p.teleop) == (base, provider, teleop)
+    assert p.lock is base.motion_lock
+    result = bundle.dispatch("loco_servo", {"action": "unknown"})
+    assert result["ok"] is False and "未知" in result["message"]
+    assert p.state == "idle" and p.receiver is None and base.servo_owner is None
+    assert bundle.dispatch("unknown", {}) is None
+
+
+@pytest.mark.parametrize("source", ["", None, "*", "  ", "navi?", "navi|other", ["navi"], True])
+def test_invalid_source_config_never_falls_back_or_subscribes(rig, source):
+    p = servo.Plugin(dict(enabled=True, allow_live=True, calibration=calibration(),
+                          expected_source=source), "test", None, rig.client)
+    p.bind(rig.base, rig.odom, rig.teleop)
+    assert "expected_source" in p.dispatch("info", {})["live_blocker"]
+    assert not p.dispatch("config", {"dry_run": False})["ok"]
+    assert p.dispatch("config", {"dry_run": True})["ok"]
+    assert not p.dispatch("start", {"input_topic": "/one"})["ok"]
+    assert p.receiver is None and not rig.writes and rig.base.servo_owner is None
+
+
+def test_exact_deployment_source_cannot_be_overridden_by_action_or_priority(rig):
+    source = "mcp__actucore__renamed"
+    rig.plugin = p = servo.Plugin(dict(enabled=True, allow_live=True, calibration=calibration(),
+                                       expected_source=source), "test", None, rig.client)
+    p.bind(rig.base, rig.odom, rig.teleop)
+    assert p.dispatch("info", {})["expected_source"] == source
+    override = {"expected_source": message(0)["source"]}
+    assert not p.dispatch("config", override)["ok"]
+    assert p.dispatch("config", {"dry_run": True})["ok"]
+    assert not p.dispatch("start", {"input_topic": "/one", **override})["ok"]
+    assert p.receiver is None
+    start(rig)
+    p._accept(message(rig.time, priority=100))
+    assert p.sink.stats()["holder"] is None and not rig.writes
+    p._accept(message(rig.time, source=source))
+    assert p.sink.stats()["holder"] == source and len(rig.writes) == 1
+    p._accept(message(rig.time, seq=2, source=source + "_other", priority=999))
+    assert p.state == "paused" and rig.writes[-1][:2] == (0., 0.)
 
 
 @pytest.mark.parametrize("extra,allowed", [({}, False), ({"enabled": True}, True)])
@@ -161,6 +231,9 @@ def test_step_cancel_each_axis_expiry_and_new_session(rig):
     assert rig.base.servo_owner is p
     rig.client.snapshot.return_value.update(received_at_ms=rig.time, message_timestamp_ms=rig.time)
     rig.odom._on_msg(odometry(rig.time))
+    assert "FSM" in p.dispatch("pause", {})["message"]  # first FSM sample is now 501 ms old
+    assert rig.base.servo_owner is p
+    rig.fsm.update(received_at_ms=rig.time, message_timestamp_ms=rig.time)
     assert p.dispatch("pause", {})["state"] == "paused"
     assert rig.base.servo_owner is None
     assert p.dispatch("resume", {})["state"] == "running"
@@ -213,6 +286,60 @@ def test_existing_manual_owner_and_pause_from_base_cancel(rig):
     p._accept(message(rig.time))
     rig.base.dispatch("cancel", {})
     assert p.state == "paused" and rig.writes[-1][:2] == (0., 0.)
+
+
+@pytest.mark.parametrize("end", ["duration", "cancel", "shutdown"])
+def test_manual_timed_move_with_dry_servo_keeps_matching_receipt(rig, monkeypatch, end):
+    notify = Mock()
+    monkeypatch.setattr(base_drive, "_acp_notify", notify)
+    rig.client.get_lifecycle_state.return_value = "active"
+    assert rig.plugin.dispatch("start", {"input_topic": "/one"})["dry_run"]
+    assert rig.base.servo_owner is None
+    driver = rig.base._driver = base_drive._SubprocDriver(10, 3, "", enabled=False)
+    driver.start = Mock(return_value=True)
+    driver._cmd_q = queue.Queue()
+    scheduler = base_drive._CommandScheduler(10, 3)
+    result = rig.base.dispatch("forward", {"speed_mps": .1, "duration_s": .2, "action_id": "timed"})
+    assert result["state"] == "queued" and result["action_id"] == "timed"
+    scheduler.accept(driver._cmd_q.get_nowait(), 1.)
+    assert scheduler.next_output(1.) == (.1, 0.) and rig.base.busy()
+    notify.assert_not_called()
+    if end == "duration":
+        assert scheduler.next_output(1.2) == (0., 0.)
+        event = rig.base._active_action["stop_event"]
+        event.wait = Mock(return_value=False)
+        rig.base._complete_after_duration("timed", .2)
+        event.wait.assert_called_once_with(.5)
+    else:
+        if end == "cancel":
+            assert rig.base.dispatch("cancel", {})["action_id"] == "timed"
+        else:
+            assert rig.base.stop()["state"] == "idle"
+        scheduler.accept(driver._cmd_q.get_nowait(), 1.05)
+        assert scheduler.next_output(1.05) == (0., 0.)
+        rig.base._complete_after_duration("timed", .2)
+    assert notify.call_count == 1 and not rig.base.busy()
+    assert notify.call_args.args[:2] == ("timed", "completed" if end == "duration" else "cancelled")
+    assert driver._cmd_q.empty() and not rig.writes
+
+
+def test_dead_publisher_does_not_replay_old_commands_or_acks(monkeypatch):
+    monkeypatch.setattr(base_drive, "_HAS_RCLPY", True)
+    driver = base_drive._SubprocDriver(10, 3, "")
+    driver._ctx = Mock()
+    driver._ctx.Queue.side_effect = queue.Queue
+    driver._ctx.Process.return_value.start.side_effect = driver._ready.set
+    driver._proc = Mock()
+    driver._proc.is_alive.return_value = False
+    driver._servo_expiry = 100.
+    commands = driver._cmd_q = queue.Queue()
+    acks = driver._servo_ack = queue.Queue()
+    commands.put_nowait({"kind": "move", "linear_x": .1})
+    acks.put_nowait((1, True))
+    assert driver.start()
+    assert driver._cmd_q is not commands and driver._cmd_q.empty()
+    assert driver._servo_ack is not acks and driver._servo_ack.empty()
+    assert driver._servo_expiry is None
 
 
 @pytest.mark.parametrize("action", ["cancel", "stop", "shutdown"])
@@ -401,6 +528,24 @@ def test_humble_fsm_without_metadata_is_dry_only_even_if_authorized(rig):
     assert p.dispatch("config", {"dry_run": True})["ok"]
     assert p.dispatch("start", {"input_topic": "/one"})["dry_run"]
     assert not rig.writes and rig.base.servo_owner is None
+
+
+@pytest.mark.parametrize("clock", ["message_timestamp_ms", "received_at_ms"])
+def test_commissioned_fsm_window_at_start_and_during_motion(rig, clock):
+    p = rig.plugin
+    p.calibration["max_feedback_age_ms"] = 140
+    rig.fsm[clock] = rig.time - 140
+    assert p.dispatch("config", {"dry_run": False})["ok"]
+    error = p.dispatch("start", {"input_topic": "/one"})
+    assert "FSM" in error["message"] and "140" in error["message"]
+    assert not rig.writes and rig.base.servo_owner is None
+    rig.fsm[clock] = rig.time - 138
+    start(rig)
+    p._accept(message(rig.time))  # 139 ms old
+    rig.time += 1
+    p._tick()
+    assert p.state == "paused" and "FSM" in p.reason
+    assert [w[:2] for w in rig.writes] == [(.03, .05), (0., 0.)]
 
 
 @pytest.mark.parametrize("source_age", [None, 5000, -1, 1])
@@ -869,6 +1014,18 @@ def test_routine_drop_leaves_motion_and_original_lease_intact(rig, kind):
     rig.time += 1
     p._tick()
     assert p.state == "paused" and rig.writes[-1][:2] == (0., 0.)
+
+
+@pytest.mark.parametrize("bad", [{"seq": True}, {"seq": -1}, {"obs_stamp_ms": 1_000_002}])
+def test_expired_packet_cannot_mask_invalid_sequence_or_time_order(rig, bad):
+    p = start(rig)
+    p._accept(message(rig.time))
+    malformed = message(rig.time, seq=2, ttl_ms=1)
+    malformed.update(bad)
+    rig.time += 10
+    p._accept(malformed)
+    assert p.state == "paused" and p.last["verdict"] == "rejected"
+    assert [w[:2] for w in rig.writes] == [(.03, .05), (0., 0.)]
 
 
 def test_burst_never_accumulates_steps_or_hides_invalid_raw_value(rig):

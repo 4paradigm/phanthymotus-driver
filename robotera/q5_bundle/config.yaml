@@ -8,6 +8,8 @@ joint_state_position_unit: "radians"
 plugins:
   loco_servo:
     enabled: true
+    # 仅在驱动启动时读取，须精确匹配单一速度来源。
+    expected_source: "mcp__actucore__navi"
     # 只允许空跑。核实 README 中的现场标定并获得授权后，才可在部署配置中允许实发。
     allow_live: false
     calibration: {}

@@ -5,7 +5,7 @@ import math
 import re
 import time
 
-from control_contract import q5_is_control_ready
+from control_contract import Q5_CONTROL_READY_STATES
 from joint_limits import JOINT_LIMITS
 
 # The measured envelope must cover the trunk, both arms and any carried load
@@ -130,15 +130,15 @@ def check(client, odom, teleop, c, vx, wz, moving, now_ms):
             return f"{topic} 来源缺失或冲突，发布者 {count}", report
     if not client.servo_lifecycle_active():
         return "motion_manager 未确认 active 或查询结果过期", report
-    if not q5_is_control_ready(client)[0]:
-        return "Q5 FSM 不可用或未处于 READY/ACTIVE", report
+    # Evaluate state and both clocks on one snapshot. A retained state can
+    # have a new local arrival but an old DDS source time.
     fsm = client.sensor_snapshot("robot_status")
-    # Q5SdkClient.STALE_THRESHOLD_MS is a software limit for FSM and battery,
-    # not a measured transport delay. Retained samples need DDS source time.
+    if not isinstance(fsm, dict) or fsm.get("state") not in Q5_CONTROL_READY_STATES:
+        return "Q5 FSM 不可用或未处于 READY/ACTIVE", report
     if fsm.get("message_timestamp_ms") is None:
         return "Q5 FSM 缺少 /xbot_state DDS 源时间，不能确认状态时效", report
-    if fsm.get("state") not in (3, 4) or not _fresh(fsm, now_ms, 5000):
-        return "Q5 FSM 急停、状态异常或源时间无效", report
+    if not _fresh(fsm, now_ms, max_age):
+        return f"Q5 FSM 状态或时间无效，源时间和接收时间均须新于 {max_age} ms", report
     battery = client.sensor_snapshot("battery")
     # The 30% floor follows battery.py's low-charge warning, not a measured
     # driving allowance. Q5 reports 0..100. Fractions are ambiguous at

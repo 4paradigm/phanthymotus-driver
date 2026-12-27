@@ -281,6 +281,7 @@ def _subproc_main(cmd_q: mp.Queue, ready: mp.Event, publish_rate: float, stop_re
         pub.publish(msg)
 
     scheduler = _CommandScheduler(publish_rate, stop_repetitions)
+    servo_write_failures = 0
 
     while running:
         # Apply every queued command in arrival order before publishing. This
@@ -297,7 +298,9 @@ def _subproc_main(cmd_q: mp.Queue, ready: mp.Event, publish_rate: float, stop_re
                     written = _servo_write(cmd, scheduler, _publish, exclusive, time.monotonic())
                 except Exception as exc:
                     scheduler.accept({"kind": "stop"}, time.monotonic())
-                    node.get_logger().error(f"servo write failed: {exc}")
+                    servo_write_failures += 1
+                    if servo_write_failures == 1 or servo_write_failures % 100 == 0:
+                        node.get_logger().error(f"servo write failed ({servo_write_failures}): {exc}")
                 if not _ack_servo(servo_ack, cmd["token"], written, scheduler):
                     # Run the scheduled zero before draining any more commands.
                     break
