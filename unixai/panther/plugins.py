@@ -404,7 +404,6 @@ def build_plugins(config, namespace, device):
         # Runtime config cannot opt a legacy mount into robot output.
         servo_cfg = dict(servo_cfg)
         dry_run_only = "enabled" not in servo_cfg
-        servo_cfg.setdefault("dry_run", True)
         # Old YAML mounts used a blank value or an empty mapping for an
         # unspecified footprint. Leave Navi's conservative defaults intact.
         if servo_cfg.get("footprint") in (None, {}):
@@ -417,7 +416,7 @@ def build_plugins(config, namespace, device):
         else:
             if dry_run_only and servo_cfg.get("dry_run") is False:
                 print("[bundle] base_servo ignores dry_run: false without enabled: true. "
-                      "Dry run only until explicitly enabled in the deployment and restarted.")
+                      "Dry run only until explicitly enabled in the deployment and restarted.", flush=True)
             device._base_servo = servo
             plugins.append(servo)
 

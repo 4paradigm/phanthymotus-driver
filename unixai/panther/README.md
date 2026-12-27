@@ -169,7 +169,7 @@ SLAM accuracy. The source's numeric data remains available with that provenance.
 
 **实动必须另获授权。** 当前 Core 画布自动接线和项目启动支持空跑，不提供当次实动确认。保存设置、重连和模型的拆分工具均不提供 `confirm` 参数。需实测时，由已获授权的操作员使用 Agent Core 的 `POST /api/mcp/{mcp_id}/call`，请求体选择 `tool: base_servo`，下列参数逐次放在 `arguments` 中。也可使用受控的 MCP `tools/call`，指定 `name: base_servo`。确认值只接受布尔 `true`。它表达调用者本次确认，不能核验操作者身份，须限制调用端权限。
 
-**自动接线时先读回 `info`。** 若当前设置为实动，已停止的卡片经 MCP 收到 `action: start`、非空 `instance_id` 和一路有效输入，且未传 `dry_run`、`rotate_only` 或 `confirm`，会将本进程的设置切换到空跑。Core 附加的描述信息不影响此判断，也不授予权限。日志与 `info.warning` 提示缺少当次确认，`info.dry_run` 为真。暂停恢复、重放设置或停止再启动不会自动切回实动。挂载文件不变，重启容器后按部署配置和当次确认重新判断。接线错误或对已有实动会话的未确认重复启动可能导致 Core 回滚整个项目。
+**启动后读回 `info`。** `configured_dry_run` 表示当前配置，`dry_run` 表示实际生效模式。画布配置只提供 `dry_run: true`。若卡片已配置实动，新会话启动时省略 `dry_run` 和 `confirm`，任何调用方都只会开启本次空跑。此时日志与 `warning` 会给出提示。无论是否提供 `instance_id`，原配置都保持不变。暂停后直接恢复仍为空跑。停止并释放底盘后，`dry_run` 再次显示原配置。再次普通启动仍为空跑，显式请求 `dry_run: false` 又缺少确认则报错。接线错误或未确认的实动重复启动可能导致 Core 回滚项目。
 
 - 先用 `action: info` 核对当前话题和设置。停止或暂停并确认零速后，关闭空跑时在同一次调用传 `action: config`、`dry_run: false` 和 `confirm: true`。核对返回的 `dry_run` 和 `rotate_only`。此步不启动底盘。
 - 实动启动每次都需 `action: start`、实际接线的 `input_topic` 和新的 `confirm: true`。实动恢复每次都需 `action: resume` 和新的 `confirm: true`。建议两种调用同时传预期的 `dry_run`、`rotate_only`，防止 Core 在调用前恢复旧设置引起不一致。若保存的 `dry_run: true` 被恢复，显式要求实动的请求会因冲突被拒绝。核对已保存设置及 `info`，勿反复启动。检查卡片自身的 `state`、`error` 和 `dry_run`，HTTP 成功或 `ready` 均不能证明已开启实动。
@@ -183,89 +183,18 @@ SLAM accuracy. The source's numeric data remains available with that provenance.
 
 Core 的标准 `twist` 命令不带顶层 `frame` 或 `frame_id`。Navi 周期回显的 `control_interface.frame` 应为 `base_link`，普通命令无需携带回显。若发送端附加坐标系字段，卡片会逐一核对顶层与 `control_interface` 内的 `frame` 和 `frame_id`，任何显式声明均须为 `base_link`。使用里程计标识 `body` 或地图坐标系 `map` 的命令会被拒绝。
 
-头部 `head_cmd`（端口 2）也可能只发送偏航。卡片会拒绝以 `/head_cmd` 结尾的话题，以及改用自定义话题的 `mcp__actucore__navi_head` 消息。若上游同时改名话题和来源，标准回显无法区分两种纯偏航。显式单位应为 `m/s`、`rad/s` 和 `s`，描述回显中的协议、模式、轴数与轴序需和底盘一致。启动或恢复后，命令时间必须晚于切换所在毫秒。暂停期间保留各来源的序号，空跑切换到实动后也需发送新序号。重新启动整个上游使序号归零时，应先停止再重新启动伺服会话。
+命令顶层及 `control_interface` 回显内的 `resource` 和 `groups[].resource` 若有声明都必须为 `base`。旧版头部 `head_cmd`（端口 2）的纯偏航帧可能完全没有目标信息。为防误接，卡片还会拒绝以 `/head_cmd` 结尾的话题和来自 `mcp__actucore__navi_head` 的消息。若上游同时改写话题和来源，并省略目标声明，无法仅凭六轴数值辨别。显式单位应为 `m/s`、`rad/s` 和 `s`，回显中的协议、模式、轴数与轴序需和底盘一致。启动或恢复后只接收时间戳晚于切换毫秒的新帧。暂停期间保留各来源序号，空跑切换到实动也需新序号。如果上游重启并将序号归零，先停止再重新启动伺服会话。
 
-查看 `info.sink.counters.rejected` 可核对本会话的拒绝总数，其中 `info.sink.adapter_rejected` 是提交给共享库之前被卡片拒绝的数量。旧序号等丢弃另记为 `dropped`。周期写入失败也会占用当前 50 毫秒输出时段。连续三次零速确认后，如果旧输出线程还未退出，`start` 会明确报错。等该线程退出后再启动。
+`info.rejected` 累计卡片未采纳的帧，包括序号过旧等丢弃。`info.adapter_rejected` 单列当前会话在进入共享库前的拒绝数。`info.sink` 原样返回共享库统计，`counters.rejected` 和 `counters.dropped` 分别记录库内拒绝和丢弃。周期写入失败也会占用当前 50 毫秒输出时段。连续三次零速确认后，如果旧输出线程还未退出，`start` 会明确报错。等该线程退出后再启动。
 
 本次复用 AS2-W [#1062 的 8cd503a2](https://github.com/4paradigm/phanthymotus-driver/pull/1062/commits/8cd503a2122c62a2f77a9bf337e60dc55fbb343e) 中的 `common/control/sink.py` 和 `tests/test_control_sink.py`，两文件内容一致。Panther 显式启用 `reject_raw_bounds=True`，在仲裁和限步前拒绝原始速度越界。暂停后执行 `ControlSink.rearm` 推进最早可接受时间，保留原来源和序号记录。共享库默认行为不变。该项离线回归不能代替目标机器在 20 Hz 下的订阅稳定性与实际制动测试。
 
-Wire ActuCore `navi`'s `control/velocity` output to `base_servo`. Its
-`control_interface` declares `motus.control/1`, six body-frame SI values in
-`[vx, vy, vz, wx, wy, wz]` order. Default input is `/actucore/navi/cmd`;
-`start(input_topic)` selects another canvas connection. Only vx/vy/wz are
-actuated; nonzero vz/wx/wy are rejected. Output uses the existing matched
-Panther `/cmd_vel` route (or its configured fallback) on robot domain 0.
-Angular values here are **rad/s**, unlike the call-shaped `base_drive` form.
+### 底盘接口和联锁
 
-The card's bundle `start()` is inert. Canvas project startup supports dry-run.
-If live output was configured, a stopped card receiving `action: start`,
-a nonempty `instance_id` and one valid input over MCP switches to dry-run
-when `dry_run`, `rotate_only` and `confirm` are absent. Additional Core
-metadata does not authorize output.
-Check `info.dry_run`, `info.warning` and the log. This change persists across
-pause, config replay and stop/start within the process. It leaves the deployment
-file untouched. To enable live output again, confirm both the configuration
-change and the next start or resume. Explicit requests for live output without
-confirmation still fail. A startup error can roll back the entire Core project.
-An accepted `start` reserves the chassis and attaches an isolated FastDDS
-domain-42 receiver. Use `info` to read the current state. A matching repeat
-`start` on an unpaused session returns the current state only in dry-run or
-with fresh live confirmation. An unconfirmed live repeat fails without
-stopping or changing the session and can trigger a Core project rollback.
-`pause` zeros the output and
-releases ownership after three matched zero writes. `resume`
-requires fresh readiness, ownership and newly generated commands. `stop`
-also tears down the receiver. Configure `dry_run` and `rotate_only` only after
-a confirmed pause or stop. Dry-run validates commands without robot output.
-
-**Live output requires separate authorization.** An authorized operator must
-pass boolean `confirm: true` on the individual `config` call disabling dry-run
-and again on each live `start` or `resume`. Use the `base_servo` tool through
-`POST /api/mcp/{mcp_id}/call` or MCP `tools/call`, with the action and approval
-in `arguments`. Pass the wired `input_topic` on start. Include the expected
-`dry_run` and `rotate_only` on start or resume to reject conflicting settings
-replayed by Core. Check the card's `state`, `error` and `dry_run` in the reply.
-Approval is absent from saved settings and split model tools. It is a caller
-assertion, so restrict access to the operator endpoint. Pausing, stopping,
-reading status and restoring dry-run do not require approval. Legacy mounts
-missing `base_servo.enabled` remain dry-run only until explicitly enabled in
-the deployment and restarted. An explicit `enabled: false` hides the card.
-
-Both cards require positive finite `base_drive.max_linear_mps` and
-`base_drive.max_angular_deg_s` on the mount. Only finite moves also require
-`base_drive.max_duration_s`. Invalid limits skip the affected cards at startup.
-The packaged ceilings are 0.50 m/s per linear axis and 45°/s
-(0.785 rad/s) in yaw. The servo config can lower either ceiling. Acceleration
-step bounds use configured acceleration divided by the expected input rate
-(10 Hz by default). The maximum input rate is 20 Hz.
-The sink is rebased to zero for the first command and after each watchdog hold.
-Explicit zero axes stop immediately. Navi uses the bundled chassis half-width
-of 0.33 m. An omitted, null or empty mapping for `footprint` leaves Navi's
-conservative default in effect. An invalid nonempty declaration logs
-`Skipping base_servo` and keeps the other cards available.
-The vendor CAD main `base_link` mesh spans about 0.454 m laterally;
-0.33 m includes margin for the chassis. The separate turning radius of 0.37 m
-comes from vendor Nav2. The footprint describes the chassis with its arms stowed.
-
-Commands require finite generation and observation timestamps, source/sequence,
-matching mode/width, and TTL in `(0, 500]` ms. Expired, old-session, regressed,
-unsupported-axis and future-dated commands are rejected. A single latest-value
-inbox bounds backlog and input application is capped at 20 Hz. The output
-lease expires at the earliest command TTL, observation expiry or 300 ms of
-silence. An independent thread emits zeros, including after receiver exit;
-stop status remains unconfirmed if its output has no matched subscriber.
-Confirmed here means zero commands reached a matched ROS reader, not measured
-physical standstill. The vendor's own `cmd_vel_timeout` must be in `(0, 0.5]` s
-before real stream start; it provides the controller-side process-death backstop.
-No timeout parameter is changed by the card.
-
-`base_drive`, `controlled_spatial` Nav2 goals and `base_servo` share an explicit
-chassis gate. Stream start/resume refuses an existing call motion, pending
-stop or Nav2 goal. A new explicit `base_drive` motion or Nav2 goal pauses the
-stream first and refuses handover if zero output is unconfirmed. Once paused,
-old queued commands cannot resume the stream. A Nav2 cancellation retains
-ownership until its terminal result. This arbitration covers this driver's
-cards; external vendor/remote-control publishers remain separate authorities.
+- 接收器使用独立的 FastDDS 进程，默认域 42。输入为 `motus.control/1` 的 `[vx, vy, vz, wx, wy, wz]`。仅支持 `vx`、`vy` 和 `wz`，其余三轴必须为零。实动输出沿用机器人域 0 已匹配的 `/cmd_vel` 或配置的备用通道。
+- 随包线速度单轴上限为 0.50 米/秒，偏航上限为 45 度/秒（约 0.785 弧度/秒）。伺服可降低上限。每步限幅为配置加速度除以预期输入频率，默认 10 Hz，最高 20 Hz。首帧和看门狗停车后从零限步，明确归零的轴直接归零。原厂 `base_link` 主体模型横向约 0.454 米，半宽声明含余量，转弯半径取自原厂 Nav2。
+- 指令必须有有效的生成时间、观测时间、来源、序号和模式，`ttl_ms` 大于 0 且不超过 500。只缓存最新一帧。命令有效期、观测有效期或 300 毫秒断流期限中任一先到，独立输出线程就会归零，接收进程退出也会触发停车。实动前检查控制器的 `cmd_vel_timeout` 大于 0 且不超过 0.5 秒，卡片不修改该参数。
+- 本驱动的 `base_drive`、`controlled_spatial` 和 `base_servo` 共用底盘互斥锁。定时移动、停车或 Nav2 任务未结束时，伺服不可启动或恢复。发起定时移动或导航目标会先暂停伺服，确认零速后才交接。取消 Nav2 目标须等到终态才释放。暂停保留订阅，停止才关闭接收器。外部原厂程序和遥控器不受此锁约束。
 
 ## Controlled mapping and navigation
 

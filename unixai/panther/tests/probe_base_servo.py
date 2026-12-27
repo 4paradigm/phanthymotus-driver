@@ -80,7 +80,8 @@ def main():
             rclpy.spin_once(node, timeout_sec=.02)
     thread = threading.Thread(target=spin); thread.start()
     device = PrivateDevice(node)
-    servo = BaseServoPlugin(device, {})
+    # Only this private Twist recorder exercises the output path.
+    servo = BaseServoPlugin(device, {"dry_run": False})
     source = None
     try:
         started = servo.dispatch('start', {'input_topic': INPUT, 'confirm': True})
