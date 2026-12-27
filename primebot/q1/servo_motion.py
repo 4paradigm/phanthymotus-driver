@@ -38,11 +38,24 @@ def age(sample, name, maximum, report=None):
             f"{name} 源时间戳无效")
     elapsed = time.monotonic() - received
     source_age = time.time() - stamp.sec - stamp.nanosec * 1e-9
-    require(min(elapsed, source_age) >= 0, f"{name} 时间戳超前")
-    seconds = max(elapsed, source_age)
+    require(math.isfinite(elapsed) and math.isfinite(source_age), f"{name} 时间戳无效")
+    # Wall-clock age includes transport delay and clock offset. It cannot
+    # calibrate either. Round only for display, never for a safety decision.
     if report is not None:
+        report.setdefault("timestamps", {})[name] = {
+            "source_age_ms": round(source_age * 1000, 6),
+            "received_age_ms": round(elapsed * 1000, 6),
+            "max_age_ms": maximum * 1000}
+    if elapsed < 0:
+        raise ValueError(f"{name} 接收时间戳超前 {-elapsed * 1000:g} ms，请核对主机单调时钟")
+    if source_age < 0:
+        raise ValueError(f"{name} 源时间戳超前 {-source_age * 1000:g} ms，允许超前 0 ms，请核对设备与主机时钟同步")
+    seconds = max(elapsed, source_age)
+    if report is not None and name == "/odom":
         report["age_ms"] = round(seconds * 1000, 2)
-    require(seconds <= maximum, f"{name} 已过期，采样距今 {seconds:.3f} s，限值 {maximum:g} s")
+    if seconds > maximum:
+        raise ValueError(f"{name} 已过期，源时间距今 {source_age * 1000:g} ms，接收距今 {elapsed * 1000:g} ms，"
+                         f"限值 {maximum * 1000:g} ms，请核对时钟同步及传输延迟")
     return msg, seconds
 
 
@@ -214,7 +227,7 @@ class ServoMotion:
                 if abs(value) > item["limit"]:
                     issues.append(f"/odom {axis} 实测 {value:g} {item['unit']} 超限 {item['limit']:g}，采样距今 {elapsed:.3f} s")
         require(not issues, "，".join(issues))
-        state, _ = age(self.motion.sample, "运控状态", .5)
+        state, _ = age(self.motion.sample, "运控状态", .5, self.feedback)
         check_mode(state.action_info)
         require(state.form_state.current_form == 2 and not state.is_fallen and not state.lift_state.is_lifted,
                 "非双足、跌倒或被提起")
@@ -227,7 +240,7 @@ class ServoMotion:
         require(not stationary or not state.is_moving, "机器人仍在移动")
         if owner is not None:
             check_owner(state.input_source, owner)
-        battery, _ = age(self.battery, "电池", BATTERY_MAX_AGE_S)
+        battery, _ = age(self.battery, "电池", BATTERY_MAX_AGE_S, self.feedback)
         pct, bits = battery.remaining_capacity_percentage, battery.status
         require(type(pct) is int and 0 <= pct <= 100 and type(bits) is int and bits >= 0, "电池反馈无效")
         warnings, known = warnings_for((self.battery[0], {"percentage": pct, "status_bits": bits}), time.monotonic())
@@ -269,7 +282,10 @@ class ServoMotion:
         for name, (received, message) in (("运控", self.motion.sample), ("/odom", self.odom)):
             stamp = message.header.stamp
             ns = stamp.sec * 1_000_000_000 + stamp.nanosec
-            require(ns > self.brake_stamp_ns and received > self.braking, f"{name} 尚未收到停车后的样本")
+            if ns <= self.brake_stamp_ns:
+                lag_ms = (self.brake_stamp_ns - ns) / 1_000_000
+                raise ValueError(f"{name} 源时间未晚于停车时刻，相差 {lag_ms:g} ms，请核对时钟同步及传输延迟")
+            require(received > self.braking, f"{name} 尚未收到停车后的新样本")
             if name in self.quiet:
                 first, first_rx, previous, previous_rx = self.quiet[name]
                 require(ns >= previous and received >= previous_rx, f"{name} 时间戳倒退")

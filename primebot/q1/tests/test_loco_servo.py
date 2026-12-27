@@ -606,6 +606,64 @@ def test_unconfirmed_stop_latches_after_time_budget(clock):
     assert not send(engine, "open", token="two")["ok"]
 
 
+@pytest.mark.parametrize("stream,name", [("odom", "/odom"), ("motion", "运控状态"), ("battery", "电池")])
+@pytest.mark.parametrize("ahead_ns", [1, 1_000_000])
+def test_clock_diagnostic_future_feedback_never_arms(clock, stream, name, ahead_ns):
+    engine, _, _ = sample()
+    obj, attr = (engine.motion, "sample") if stream == "motion" else (engine, stream)
+    received, msg = deepcopy(getattr(obj, attr))
+    msg.header.stamp.nanosec = ahead_ns
+    setattr(obj, attr, (received, msg))
+    result = send(engine, "open")
+    assert not result["ok"] and name in result["message"] and "超前" in result["message"]
+    assert "时钟同步" in result["message"] and "允许超前 0 ms" in result["message"]
+    timing = result["feedback"]["timestamps"][name]
+    assert timing["source_age_ms"] == -ahead_ns / 1e6 and timing["received_age_ms"] == 0
+    engine.io.register.assert_not_called()
+    engine.io.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("received,source", [(99.499, 100.), (100., 99.499), (100., 96.6)])
+def test_clock_diagnostic_distinguishes_stale_receipt_and_source(clock, received, source):
+    engine, _, _ = sample()
+    odom = deepcopy(engine.odom[1])
+    stamp = odom.header.stamp
+    stamp.sec, stamp.nanosec = divmod(round(source * 1e9), 1_000_000_000)
+    engine.odom = received, odom
+    rejected = send(engine, "open")
+    assert not rejected["ok"] and "过期" in rejected["message"]
+    timing = rejected["feedback"]["timestamps"]["/odom"]
+    assert timing["received_age_ms"] == pytest.approx((100.-received)*1000)
+    assert timing["source_age_ms"] == pytest.approx((100.-source)*1000)
+    assert timing["max_age_ms"] == 500 and "500 ms" in rejected["message"]
+    engine.io.register.assert_not_called()
+    engine.io.publish.assert_not_called()
+
+
+def test_clock_diagnostic_after_brake_requires_a_new_source_stamp(clock):
+    engine, state, owner = run_live()
+    send(engine, "close")
+    owner.name = ""
+    clock[0] += .1
+    state.header.stamp.sec, state.header.stamp.nanosec = 99, 990_000_000
+    engine.motion.sample = clock[0], state
+    engine.observe_odom(engine.odom[1])
+    report = send(engine, "info")
+    assert report["state"] == "stopping" and not report["standstill_confirmed"]
+    assert "运控" in report["brake_error"] and "停车" in report["brake_error"]
+    assert "10 ms" in report["brake_error"] and "时钟同步" in report["brake_error"]
+
+
+def test_clock_diagnostic_in_motion_preserves_immediate_braking(clock):
+    engine, _, _ = run_live()
+    engine.odom[1].header.stamp.nanosec = 1_000_000
+    engine.io.publish.reset_mock()
+    engine.tick()
+    engine.io.publish.assert_called_once_with((0., 0., 0.))
+    assert not engine.registered and "时钟同步" in engine.fault
+    assert engine.status()["feedback"]["timestamps"]["/odom"]["source_age_ms"] == -1
+
+
 def test_failed_registration_is_not_automatically_retried(clock):
     engine, _, _ = sample()
     send(engine, "open")
@@ -814,6 +872,86 @@ def test_timeout_and_late_reply_preserve_interlock():
     assert not link.request("servo", ("two", "open", {}), .2)["ok"]
     assert not link.request("locomotion", ("move", {}), .2)["accepted"]
     link._conn.send.assert_called_once()
+
+
+@pytest.mark.parametrize("case", ["refused_open", "accepted_open", "unused_close", "confirmed_info"])
+@pytest.mark.parametrize("late", [False, True])
+def test_servo_waiter_and_router_agree_at_deadline(clock, case, late):
+    link = VendorLink(93)
+    engine, state, _ = sample()
+    card = LocoServoCard(Mock(), link, True)
+    card._subscribe = Mock()
+    state.is_fallen = case == "refused_open"
+    target = case.split("_")[1]
+    started, expired = threading.Event(), threading.Event()
+    traces = []
+
+    class CrossDeadline(threading.Event):
+        # Force the real reader to hold the link lock across the waiter
+        # timeout. No sleeps or dependence on thread scheduling jitter.
+        def set(self):
+            started.set()
+            assert expired.wait(1)
+            super().set()
+
+        def wait(self, timeout=None):
+            assert started.wait(1)
+            clock[0] = deadline + .000001
+            expired.set()
+            return False
+
+    def route(event):
+        if event[1] == crossing:
+            clock[0] = deadline if late else deadline - .000001
+        link._route(event)
+        if event[1] == crossing:
+            started.set()  # A truly late reply never sets its slot event.
+
+    session = LinkSession(Mock(), route, engine.motion, servo=engine)
+    deadline = crossing = None
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        def transmit(packet):
+            nonlocal deadline, crossing
+            _, rid, (identity, action, _), _ = packet
+            traces.append((identity, action))
+            if action == target and crossing is None:
+                crossing = rid
+                slot = link._pending[rid]
+                deadline = slot["servo"][2]
+                slot["done"] = CrossDeadline()
+            worker.submit(session.handle, *packet)
+
+        link._conn, link._ready = Mock(send=transmit), True
+        result = start_live(card)
+        if target == "open":
+            assert result["state"] == "error" and result["dry_run"] and card.gate is None
+            engine.io.register.assert_not_called()
+            engine.io.publish.assert_not_called()
+        else:
+            assert result["state"] == "ready"
+            if target == "info":
+                frame = dict(values=(.2, 0., 0., 0., 0., 0.), expires=100.2, source="navi", seq=1)
+                assert link.request("servo", (card.token, "frame", frame), .3)["state"] == "priming"
+                assert card.dispatch("stop", {})["state"] == "stopping"
+                for delta in (.1, .3, .5, .72):
+                    clock[0] = 100. + delta
+                    state.header.stamp.nanosec = int(delta * 1e9) - 10
+                    engine.motion.sample = clock[0], state
+                    engine.observe_odom(engine.odom[1])
+                    engine.tick()
+                assert engine.standstill is True
+            result = card.dispatch("info" if target == "info" else "stop", {})
+            if late:
+                assert result["state"] == "error" and result["live_session_reserved"]
+                assert card.token == link._servo_session and link._servo_fault
+                assert not link.reserve_teaching("unproven")
+                result = card.dispatch("stop", {})
+            assert result["state"] == "idle"
+        assert started.is_set() and expired.is_set()
+        assert card.token is link._servo_session is link._servo_open_id is link._servo_fault is None
+        assert not result["live_session_reserved"] and len({identity for identity, _ in traces}) == 1
+        assert card.dispatch("start", {"input_topic": TOPIC})["dry_run"]
+        card.stop()
 
 
 @pytest.mark.parametrize("cause", ["expired", "preflight", "busy", "tracker", "missing"])

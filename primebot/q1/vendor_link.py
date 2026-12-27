@@ -516,6 +516,12 @@ class VendorLink:
                 return {"state": "unavailable", **none_sent, "message": "状态查询超时，机身状态暂不可用"}
             if kind == "servo":
                 with self._lock:
+                    # _route may have accepted the reply before its deadline
+                    # and finished updating the reservation as wait expired.
+                    # Return that exact decision or retire the slot atomically.
+                    if slot["done"].is_set():
+                        return slot["result"]
+                    self._pending.pop(rid, None)
                     if self._servo_session == token:
                         self._cancel.set()
                         self._servo_output_possible |= action == "frame"
