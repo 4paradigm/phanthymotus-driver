@@ -470,6 +470,34 @@ def test_stop_receipt_reflects_zero_transmission(action, state, sent):
         "state": state, "zero_command_required": sent, "zero_command_sent": sent}
 
 
+@pytest.mark.parametrize("relative", [True, False])
+def test_cancel_precedes_pause_failure(relative):
+    d = device()
+    d._active_move_stop = threading.Event()
+    d._direct_until = time.monotonic() + 1
+    with patch.object(d.servo, "pause_locked", side_effect=RuntimeError("pause failed")):
+        with pytest.raises(RuntimeError, match="pause failed"):
+            if relative:
+                BunkerMiniDevice._stop_relative(d)
+            else:
+                BunkerMiniDevice.dispatch(d, "stop", {})
+    assert d._active_move_stop.is_set()
+    assert d._direct_until == 0
+
+
+def test_relative_stop_reports_servo_zero_without_second_stop():
+    d = bus_device()
+    d._relative_worker = None
+    start(d)
+    d.servo.on_command(command())
+    d.can._transmit_tick()
+    with patch.object(d.can, "stop_motion", wraps=d.can.stop_motion) as stop:
+        result = BunkerMiniDevice._stop_relative(d)
+    assert result["zero_command_sent"] is True
+    stop.assert_called_once()
+    assert d.servo.paused
+
+
 def test_stop_receipt_reports_current_failure_after_feedback_skip():
     d = device()
     start(d)
@@ -482,6 +510,22 @@ def test_stop_receipt_reports_current_failure_after_feedback_skip():
         d.servo.dispatch("pause", {})
     assert d.servo.last_error == "StopFailed"
     assert d.servo.stop_failed
+
+
+@pytest.mark.parametrize("again", ["stop", "pause"])
+def test_idle_receipt_preserves_failed_stop_latch(again):
+    d = bus_device()
+    start(d)
+    d.servo.on_command(command())
+    d.can._transmit_tick()
+    d.can._system_state_at -= 10
+    with pytest.raises(RuntimeError, match="feedback stale"):
+        d.servo.dispatch("stop", {})
+    assert d.servo.dispatch(again, {}) == {
+        "state": "idle", "stop_failed": True, "last_error": "StopSkipped: feedback stale"}
+    with pytest.raises(RuntimeError, match="stop unconfirmed"):
+        start(d)
+    assert len(d.can._bus.sent) == 1
 
 
 def test_skipped_stop_due_to_lost_feedback_has_a_distinct_reason_and_latches():

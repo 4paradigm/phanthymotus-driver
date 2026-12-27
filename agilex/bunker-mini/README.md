@@ -93,8 +93,11 @@ permission defaults to enabled and can be disabled with
 
 1. 在画布搜索 `bunker_servo`。将 `odom` 的 `state/odom` 接入 Navi，再将 Navi 的
    `control/velocity` 单独接到本卡。多路速度输入会在订阅和 CAN 操作前被拒绝。
-   随包及旧挂载缺项均注册，配置文件 `config.yaml` 设 `bunker_servo_enabled: false`
-   后重启驱动可关闭。保留 `BUNKER_MOTION_ENABLED=0` 的禁动限制。
+   随包及旧挂载缺项均注册。默认部署读取镜像内的 `/work/agilex/bunker-mini/config.yaml`。
+   若需关闭，设 `bunker_servo_enabled: false` 后重建镜像。已有外部配置时，也可以在部署配置中
+   将完整 YAML 只读挂载至容器内，例如 `/etc/bunker/config.yaml`，并设置环境变量
+   `CONFIG_PATH=/etc/bunker/config.yaml`。重新创建容器后核对工具列表。
+   已挂载文件的内容更新在驱动重启时生效。保留 `BUNKER_MOTION_ENABLED=0` 的禁动限制。
 2. 先查 `info.control_interface`。机身坐标的 `motus.control/1` 速度顺序为
    `[vx, vy, vz, wx, wy, wz]`，仅前进 `vx`（m/s）与偏航 `wz`（rad/s）可非零。
    直接移动卡 `base_drive.move.vyaw` 仍用度/秒。里程计只提供实测前向速度。
@@ -125,6 +128,7 @@ permission defaults to enabled and can be disabled with
    和确认安全，重发 `resume`、重新连线或改用定时与相对移动均不会解锁。
 
 如果 `info.stop_failed` 为真，`bunker_servo`、`base_drive.move` 和相对移动都会拒绝新运动。
+此后即使再次暂停或停止时订阅已处于 `idle`，返回值也会保留 `stop_failed` 和 `last_error`。
 该锁只保存在当前驱动进程内，`stop` 不负责解锁。部署文件设置了 `restart: always`，
 进程异常退出后的容器自动重启、手动重启或重建容器都会丢失这条故障记录。
 即使重新启动后 `stop_failed` 为假，也不能据此确认上次停车成功。

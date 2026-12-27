@@ -654,14 +654,15 @@ class BunkerMiniDevice:
     def _stop_relative(self, lifecycle: bool = False, confirm: bool = True) -> dict:
         """Stop the base. Any active move (relative or timed) is cancelled."""
         with self._motion_lock:
-            self.servo.pause_locked()
             active_id = self._active_move_id
             if self._active_move_stop is not None:
                 # The worker re-checks this under the same lock before every
                 # set_target, so no velocity can follow this point.
                 self._active_move_stop.set()
             self._direct_until = 0.0
-            zero = self.can.stop_motion()
+            zero = self.servo.pause_locked()
+            if zero is None:
+                zero = self.can.stop_motion()
             worker = self._relative_worker
         result = {"zero_command_sent": bool(zero.get("zero_command_sent", False))}
 
@@ -1010,10 +1011,10 @@ class BunkerMiniDevice:
             return {"state": "ready"}
         if tool_name == "base_drive" and action == "stop":
             with self._motion_lock:
-                result = self.servo.pause_locked()
                 if self._active_move_stop is not None:
                     self._active_move_stop.set()
                 self._direct_until = 0.0
+                result = self.servo.pause_locked()
                 if result is None:
                     result = self.servo.stop_locked()
                 return {**result, "state": "idle"}

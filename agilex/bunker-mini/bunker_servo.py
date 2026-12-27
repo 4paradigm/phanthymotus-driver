@@ -243,19 +243,20 @@ class BunkerServo:
                         "last_fault": self.last_fault,
                         "last_activity": self.last_activity,
                         "sink": self.sink.stats() if self.sink else {}}
-            if action == "stop":
+            if action in ("stop", "pause"):
                 try:
                     receipt = self.pause_locked() or {}
                 finally:
-                    if self.subscription is not None:
-                        self.device.bridge.unbind_control(self.subscription)
-                    self.subscription = None
-                    self.running = self.paused = False
-                    self.sink = None
-                    self.topic = ""
-                return {**receipt, "state": "idle"}
-            if action == "pause":
-                receipt = self.pause_locked() or {}
+                    if action == "stop":
+                        if self.subscription is not None:
+                            self.device.bridge.unbind_control(self.subscription)
+                        self.subscription = None
+                        self.running = self.paused = False
+                        self.sink = None
+                        self.topic = ""
+                # An idle subscription never certifies a failed chassis stop.
+                if self.stop_failed:
+                    receipt = {**receipt, "stop_failed": True, "last_error": self.last_error}
                 return {**receipt, "state": "paused" if self.running else "idle"}
             if action not in ("start", "resume"):
                 raise ValueError("unknown bunker_servo action")
@@ -291,8 +292,6 @@ class BunkerServo:
                     # A pause keeps the subscription and the Navi sequence.
                     # Only a new subscription can start a new source session.
                     sink = self.sink
-                    if sink.aborted:
-                        raise RuntimeError("servo aborted; inspect the chassis before reconnecting")
                     sink.rearm(min_stamp_ms=int(time.time() * 1000) + 1)
                     sink.rebase([0.0] * 6)
             except Exception:
