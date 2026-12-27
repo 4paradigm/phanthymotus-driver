@@ -83,6 +83,8 @@ class Plugin:
             blockers.append("实发需要 base_drive、odom 和 teleop_state")
         if os.environ.get("ROS_DOMAIN_ID") != "211":
             blockers.append("底盘反馈和发布须同在 Q5 域 211")
+        if getattr(self.client, "robot_status_has_info", None) is False:
+            blockers.append("当前 rclpy 未提供 /xbot_state 的 DDS 源时间，仅允许空跑")
         self.calibration_error = guard.calibration_problem(self.calibration, self.vx, self.wz)
         self.watchdog_ms = (guard.WATCHDOG_CAP_MS if self.calibration_error
                             else self.calibration["watchdog_ms"])
@@ -152,8 +154,15 @@ class Plugin:
         # Bundle boot advertises the card. Only the wired start opens DDS.
         return {"state": self.state}
 
+    def request_pause(self):
+        """Bound base owner API for manual interruption."""
+        with self.lock:
+            return self._close(False)
+
     def stop(self):
-        return self.dispatch("stop", {})
+        """Shared shutdown path for the bundle, the base and explicit stop."""
+        with self.lock:
+            return self._close(True)
 
     def dispatch(self, action, args):
         # Core can attach transport metadata. It grants no control permissions.
@@ -161,6 +170,10 @@ class Plugin:
             args = {key: value for key, value in args.items() if key != "_trace_id"}
         if action in ("start", "resume"):
             return self._start_input(action, args)
+        if action == "pause":
+            return self.request_pause()
+        if action == "stop":
+            return self.stop()
         with self.lock:
             if action == "info":
                 return {"state": self.state, "input": self.topic, "control_interface": self.interface(),
@@ -175,8 +188,6 @@ class Plugin:
                         "stats": self.sink.stats() if self.sink else {},
                         "awaiting_stop_feedback": self.braked_ms is not None,
                         "stop_pending": self.stop_pending}
-            if action in ("stop", "pause"):
-                return self._close(action == "stop")
             if self.fault:
                 return _error(self.fault)
             if action == "config":

@@ -133,10 +133,15 @@ def check(client, odom, teleop, c, vx, wz, moving, now_ms):
     if not q5_is_control_ready(client)[0]:
         return "Q5 FSM 不可用或未处于 READY/ACTIVE", report
     fsm = client.sensor_snapshot("robot_status")
+    # Q5SdkClient.STALE_THRESHOLD_MS is a software limit for FSM and battery,
+    # not a measured transport delay. Retained samples need DDS source time.
+    if fsm.get("message_timestamp_ms") is None:
+        return "Q5 FSM 缺少 /xbot_state DDS 源时间，不能确认状态时效", report
     if fsm.get("state") not in (3, 4) or not _fresh(fsm, now_ms, 5000):
         return "Q5 FSM 急停、状态异常或源时间无效", report
     battery = client.sensor_snapshot("battery")
-    # Q5 publishes percentage on a 0..100 scale. Fractions are ambiguous at
+    # The 30% floor follows battery.py's low-charge warning, not a measured
+    # driving allowance. Q5 reports 0..100. Fractions are ambiguous at
     # low charge and must not be multiplied into a plausible high percentage.
     level = battery.get("percentage")
     if not (_fresh(battery, now_ms, 5000) and battery.get("present") is True

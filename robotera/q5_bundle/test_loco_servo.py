@@ -215,6 +215,36 @@ def test_existing_manual_owner_and_pause_from_base_cancel(rig):
     assert p.state == "paused" and rig.writes[-1][:2] == (0., 0.)
 
 
+@pytest.mark.parametrize("action", ["cancel", "stop", "shutdown"])
+def test_base_uses_bound_owner_interface_without_sibling_dispatch(rig, action):
+    p = start(rig)
+    p._accept(message(rig.time))
+    p.dispatch = Mock(side_effect=AssertionError("must use the bound owner API"))
+
+    def interrupt():
+        return rig.base.stop() if action == "shutdown" else rig.base.dispatch(action, {})
+
+    assert not interrupt()["ok"]
+    assert rig.base.servo_owner is p and p.state == "paused"
+    assert p.stop_pending == (action == "shutdown")
+    assert [w[:2] for w in rig.writes] == [(.03, .05), (0., 0.)]
+    rig.time += 1
+    rig.odom._on_msg(odometry(rig.time))
+    assert interrupt()["state"] == ("idle" if action == "shutdown" else "paused")
+    assert rig.base.servo_owner is None and len(rig.writes) == 2
+    p.dispatch.assert_not_called()
+
+
+def test_bound_owner_failed_stop_retains_the_fault_and_exclusive_lock(rig):
+    p = start(rig)
+    p._accept(message(rig.time))
+    rig.base._driver.servo.side_effect = [False]
+    assert not rig.base.dispatch("cancel", {})["ok"]
+    assert p.fault and p.state == "paused" and rig.base.servo_owner is p
+    assert rig.base.dispatch("forward", {})["code"] == "BASE_IN_USE"
+    assert not p.dispatch("resume", {})["ok"]
+
+
 def test_rotate_and_replay_never_revive_translation(rig):
     p = start(rig, rotate_only=True)
     p._accept(message(rig.time))
@@ -360,6 +390,36 @@ def test_sdk_stale_service_and_retained_fsm():
     assert not client.servo_lifecycle_active()
     client._lifecycle_verified = time.monotonic()
     assert client.servo_lifecycle_active()
+
+
+def test_humble_fsm_without_metadata_is_dry_only_even_if_authorized(rig):
+    rig.client.robot_status_has_info = False
+    p = rig.plugin
+    p.bind(rig.base, rig.odom, rig.teleop)
+    assert "/xbot_state" in p.dispatch("info", {})["live_blocker"]
+    assert not p.dispatch("config", {"dry_run": False})["ok"]
+    assert p.dispatch("config", {"dry_run": True})["ok"]
+    assert p.dispatch("start", {"input_topic": "/one"})["dry_run"]
+    assert not rig.writes and rig.base.servo_owner is None
+
+
+@pytest.mark.parametrize("source_age", [None, 5000, -1, 1])
+def test_servo_requires_actual_source_time_even_on_fresh_local_fsm(rig, source_age):
+    rig.fsm["message_timestamp_ms"] = None if source_age is None else rig.time - source_age
+    p = rig.plugin
+    assert p.dispatch("config", {"dry_run": False})["ok"]
+    result = p.dispatch("start", {"input_topic": "/one"})
+    if source_age != 1:
+        assert result["state"] == "error" and "FSM" in result["message"]
+        assert rig.base.servo_owner is None and not rig.writes
+        return
+    assert result["state"] == "running"
+    rig.time += 1
+    p._accept(message(rig.time))
+    rig.fsm["message_timestamp_ms"] = None
+    p._tick()
+    assert p.state == "paused" and "源时间" in p.reason
+    assert [w[:2] for w in rig.writes] == [(.03, .05), (0., 0.)]
 
 
 @pytest.mark.parametrize("old_first", [True, False])

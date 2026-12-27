@@ -108,6 +108,7 @@ class Q5SdkClient:
         self._snapshot: dict = {"fresh": False}
         self._last_joint_stamp = 0.0
         self._sensor_snapshots = {}
+        self.robot_status_has_info = None
         self._last_sensor_received = {}
         self._imu_streams = {}
         self._lifecycle_state = "unknown"
@@ -157,6 +158,7 @@ class Q5SdkClient:
             # durability, so it must be imported separately from the standard
             # state subscriptions above.
             try:
+                from rclpy.subscription import Subscription
                 from xbot_common_interfaces.msg import RobotStatus
 
                 status_qos = QoSProfile(
@@ -165,8 +167,13 @@ class Q5SdkClient:
                     depth=1,
                     durability=DurabilityPolicy.TRANSIENT_LOCAL,
                 )
-                self._node.create_subscription(
-                    RobotStatus, "/xbot_state", self._on_robot_status_ros, status_qos)
+                # Humble delivers msg only. Newer rclpy first checks whether
+                # callback(msg) binds, so an optional info would lose the DDS
+                # timestamp even on a runtime that can supply it.
+                self.robot_status_has_info = hasattr(
+                    getattr(Subscription, "CallbackType", None), "WithMessageInfo")
+                callback = self._on_robot_status_ros if self.robot_status_has_info else self._on_robot_status
+                self._node.create_subscription(RobotStatus, "/xbot_state", callback, status_qos)
                 print("[Q5SdkClient] RobotStatus subscription ready (/xbot_state)", flush=True)
             except Exception as e:
                 print(f"[Q5SdkClient] RobotStatus unavailable: {e}", flush=True)
@@ -307,13 +314,14 @@ class Q5SdkClient:
             self._sensor_snapshots["battery"] = snapshot
             self._last_sensor_received["battery"] = time.time()
 
+    def _on_robot_status(self, msg):
+        self._on_robot_status_ros(msg, None)
+
     def _on_robot_status_ros(self, msg, info):
         # A retained TRANSIENT_LOCAL sample can arrive now but date from before
-        # this process started. Preserve its DDS source time for the servo gate.
+        # this process started. Receipt time must never replace source time.
         ns = info.get("source_timestamp") if isinstance(info, dict) else getattr(info, "source_timestamp", 0)
-        self._on_robot_status(msg, ns // 1_000_000 if ns else None)
-
-    def _on_robot_status(self, msg, source_ms=None):
+        source_ms = ns // 1_000_000 if type(ns) is int and ns > 0 else None
         received_at_ms = int(time.time() * 1000)
         snapshot = {
             "available": True,
@@ -425,6 +433,8 @@ class Q5SdkClient:
 
     def servo_lifecycle_active(self) -> bool:
         """Check age since the query, not when a delayed reply reached us."""
+        # Software freshness ceiling, two one-second poll periods. Not a
+        # measured response time or a guarantee of the controller state.
         with self._lock:
             return (self._lifecycle_state == "active" and
                     self._lifecycle_source == "/motion_manager/get_state" and

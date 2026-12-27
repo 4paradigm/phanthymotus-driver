@@ -169,6 +169,8 @@ class _SubprocDriver:
             return False
         with self._lock:
             self._token += 1
+            # Serialize ownership through the local publish acknowledgement.
+            # An info call may wait here for up to one 10 Hz command period.
             timeout = time.monotonic() + 0.1
             if vx or wz:
                 timeout = min(timeout, deadline)
@@ -496,7 +498,7 @@ class Plugin:
     def stop(self):
         with self.motion_lock:
             if self.servo_owner is not None:
-                return self.servo_owner.dispatch("stop", {})
+                return self.servo_owner.stop()
             self._driver.stop()
             self._finish_active("cancelled", {"reason": "plugin_stopped"})
             return {"state": "idle"}
@@ -598,7 +600,7 @@ class Plugin:
         with self.motion_lock:
             if self.servo_owner is not None:
                 if action in ("cancel", "stop"):
-                    return self.servo_owner.dispatch("pause", {})
+                    return self.servo_owner.request_pause()
                 if action == "info":
                     return {"state": "owned_by_loco_servo", "safety": self._control_status()}
                 return _failure("BASE_IN_USE", "底盘由 loco_servo 占用，先暂停并确认停稳")
