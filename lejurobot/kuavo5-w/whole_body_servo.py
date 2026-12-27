@@ -73,9 +73,11 @@ HEAD_DOF = len(HEAD_JOINT_NAMES)    # 2
 DOF = len(WHOLE_BODY_JOINT_NAMES)   # 20
 
 # Kuavo 5-W v63 head mechanical/firmware limits imported from head_servo.py (single source
-# of truth, matching HeadPlugin): +/-30 deg yaw / +/-25 deg pitch. Descriptor bounds intersect
-# these with runtime URDF <limit> so ControlSink enforces the true reachable hardware bounds
-# without rejecting a resting head pose (e.g. +24.8 deg) on rebase.
+# of truth, matching HeadPlugin at device.py:1119): +/-30 deg yaw / +/-25 deg pitch.
+# Note: head_servo's operator-configurable soft-limit narrowing applies only to head_servo's
+# velocity-integration path; this absolute position-streaming path uses the hardware/firmware
+# envelope intersected with runtime URDF <limit> so ControlSink admits resting poses up to
+# +/-25 deg (e.g. +24.8 deg measured on #026) without deadlocking on rebase.
 HEAD_BOUNDS_RAD = (
     (math.radians(_HEAD_HARD_YAW_MIN_DEG), math.radians(_HEAD_HARD_YAW_MAX_DEG)),
     (math.radians(_HEAD_HARD_PITCH_MIN_DEG), math.radians(_HEAD_HARD_PITCH_MAX_DEG)),
@@ -548,16 +550,18 @@ class WholeBodyServo:
             _finish_leases(secondary_leases, "cancelled")
             raise
         except Exception as exc:
+            busy_before_release = bool(self._tracker_busy_channels())
             _finish_leases(secondary_leases, "cancelled")
             if not published_initial and isinstance(exc, RuntimeError):
                 ros1 = getattr(self.bundle, "ros1", None)
                 msg_low = str(exc).lower()
                 if (
-                    self._tracker_busy_channels()
+                    busy_before_release
                     or (ros1 is not None and not getattr(ros1, "motion_ready", True))
                     or "is busy" in msg_low
                     or "warming up" in msg_low
                     or "transition is busy" in msg_low
+                    or "needs an idle robot" in msg_low
                 ):
                     raise _TransientLeaseError(str(exc)) from exc
             raise
