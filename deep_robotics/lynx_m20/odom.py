@@ -25,7 +25,10 @@ class M20OdomPlugin:
         self.stream = dict(self.topic_out[0], robot_topic=nodes.streams["motion_info"]["robot_topic"])
         nodes.derived_streams[self.PREFIX] = self.stream
         self.publisher = nodes.core.create_publisher(String, topic, 10)
-        self._odom_interface = build_interface(provides=["vx", "vy", "wz"], rate_hz=self.RATE_HZ)
+        # Declare the receipt-time fallback once. Each sample reports its actual clock.
+        self._odom_interface = build_interface(
+            provides=["vx", "vy", "wz"], rate_hz=self.RATE_HZ, timing={"stamp_source": "received"},
+        )
         # The timer and motion subscription share the node's mutually exclusive callback group.
         self._twists = []
         nodes.robot.create_timer(1 / self.RATE_HZ, self._publish_window)

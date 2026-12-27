@@ -234,12 +234,12 @@ class LynxM20ContractTests(unittest.TestCase):
 
                 self.assertEqual({"state": "ready", "stream_state": "idle"}, dispatch("info"))
                 remember_report(nodes.native, 5, {"DevEnable": {"Video": {"Front": 1, "Back": 0}}})
-                loading = {"state": "loading", "stream_state": "waiting", "message": "等待相机首帧"}
+                started = {"state": "running", "stream_state": "waiting", "message": "等待相机首帧"}
                 worker.return_value.is_alive.return_value = True
-                self.assertEqual(loading, dispatch("start"))
+                self.assertEqual(started, dispatch("start"))
                 clock.return_value = 2
-                self.assertEqual(loading, dispatch("info", power=powered))
-                self.assertEqual(loading, dispatch("start"))
+                self.assertEqual(dict(started, state="loading"), dispatch("info", power=powered))
+                self.assertEqual(started, dispatch("start"))
                 clock.return_value = 1 + camera.STARTUP_SECONDS
                 timeout = dispatch("info")
                 self.assertEqual("error", timeout["state"])
@@ -266,7 +266,7 @@ class LynxM20ContractTests(unittest.TestCase):
                 worker.assert_called_once()
                 worker.return_value.is_alive.return_value = False
                 self.assertEqual({"state": "idle"}, dispatch("stop"))
-                self.assertEqual(loading, dispatch("start"))
+                self.assertEqual(started, dispatch("start"))
                 self.assertEqual(2, worker.call_count)
 
     def test_json_state_stream_publishes_string_payload_and_keeps_snapshot_value(self):
@@ -585,7 +585,7 @@ class LynxM20OdomTests(unittest.TestCase):
                 flush()
             sample = nodes.values["odom"]
             self.assertEqual((now + offset, origin), (sample["stamp_ms"], sample["vendor"]["stamp_source"]))
-            self.assertEqual({}, nodes.odom.dispatch("info", {})["odom_interface"].get("timing", {}))
+            self.assertEqual({"stamp_source": "received"}, nodes.odom.dispatch("info", {})["odom_interface"]["timing"])
             self.assertTrue(is_fresh(sample, now, 3000))
             self.assertFalse(is_fresh(sample, now + 4500, 3000))
             if sec * 1000 > now:

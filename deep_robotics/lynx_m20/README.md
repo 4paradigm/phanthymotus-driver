@@ -48,10 +48,11 @@ Agent Core 收到注册后会立即探测 MCP，所以共享运行时先绑定 H
 - **Standard 和 Pro** 的 `joints` 在 `/<ns>/lynx_m20/state/joints` 输出 `sensor/skeleton`，画布通过 `model` 加载骨架。原始关节 JSON 请从聚合状态 `state.joints` 读取。
 - 关节优先按名称匹配。仅当 `data_id` 完整覆盖 0–15 或 1–16 时按编号补全。仅对 16 个名称均为四空格、编号均为 0 的 SDK 占位帧按数组顺序映射。无法确认的角度输出 `null`。`stream_status.joints` 的 `age_s` 是原始关节数据接收时长，转换失败标记 `invalid`，发布失败标记 `publish_error`。
 - 三张原生状态卡只读心跳缓存的 `1002/4`、`1002/5`、`1002/6` 原协议报文，无独立输出端口。满 3 秒后查询返回 `stale`。聚合快照 `state.basic_server.reports` 保留最后一次有效报文，`stale_reports` 列出过期的上报键。错误或全空上报立即清除对应报文，并记入 `report_errors`。单次响应超时保留缓存，连续两次超时或 TCP 断开时清空缓存，下一次请求重连并等待新上报。
-- 前后相机默认启用，可通过 `config.yaml` 的 `camera_front.enabled` 和 `camera_rear.enabled` 分别关闭。禁用后不注册该卡及其发布器。启用的相机在卡片启动时才拉取 H.265 RTSP `video1`/`video2`，等比缩小并按需补边，输出 480×360 JPEG。编码上限为 30 FPS，低帧率输入不补帧。等首帧时返回 `loading`，重复启动不延长等待时间。断流后自动重连。停止时工作线程尚未退出会返回 `state=stopping` 和 `stream_state=stopping`。
+- 前后相机默认启用，可通过 `config.yaml` 的 `camera_front.enabled` 和 `camera_rear.enabled` 分别关闭。禁用后不注册该卡及其发布器。启用的相机在卡片启动时才拉取 H.265 RTSP `video1`/`video2`，等比缩小并按需补边，输出 480×360 JPEG。编码上限为 30 FPS，低帧率输入不补帧。
+- 相机 `start` 返回 `state=running` 表示取流线程已启动。等待首帧时 `stream_state=waiting`，此时查询 `info` 返回 `state=loading`。收到首帧后 `stream_state=running`。重复启动不延长等待时间。断流后自动重连。停止时工作线程尚未退出会返回 `state=stopping` 和 `stream_state=stopping`。
 - 相机 `info` 在启动前即可返回 `motus.camera/1` 声明。视场角未标定，`half_fov_rad` 为 `null`，`source` 为 `unknown`。`info.power_on` 表示电源状态，缺少有效上报时为 `null`。
 - **Standard 和 Pro** 均提供 `odom` 速度卡，复用 `/MOTION_INFO` 订阅（[官方标称 20 Hz](https://developer.deeprobotics.cn/docs/m20/guide/communication/ros2-dds/)），按 10 Hz 输出 `/<ns>/lynx_m20/state/odom`（`motus.odom/1`）。每 100 ms 对前向、侧向速度（m/s）和偏航角速度（rad/s）分别取均值，未测轴为 `null`，空窗口不发消息。`vendor.samples` 记录有效帧数。速度流独立于 `/ODOM`，状态见 `state.stream_status.odom`。
-- 速度流使用窗口内最后一条有效帧的时间。机器人时间超出偏差范围、晚于接收时间或缺失时，回退到该帧的接收时间。`vendor.stamp_source` 在每个样本中记录实际采用的 `robot` 或 `received` 来源。由于来源可能逐帧回退，`info.odom_interface` 不声明固定的 `timing.stamp_source`。
+- 速度流使用窗口内最后一条有效帧的时间。机器人时间超出偏差范围、晚于接收时间或缺失时，回退到该帧的接收时间。`info.odom_interface.timing.stamp_source` 固定声明回退来源 `received`。每帧的实际时间来源见 `vendor.stamp_source`（`robot` 或 `received`）。
 - **仅 Pro** 注册原始位姿卡 `odometry` 和导航卡 `navigation`。后者支持定位初始化、单点导航、取消和状态查询。`odometry` 将本体 `/ODOM` 转发到 Core 域 42 的 `/<ns>/lynx_m20/odometry`（`data/odometry`），状态见 `state.stream_status.odometry`。仅 Pro 的速度样本附带 `vendor.localization`。定位上报异常时，`report_state` 标明原因，定位码和置信度置空，速度照常发布。
 
 ### 原生状态与 ROS 数据来源

@@ -48,7 +48,7 @@ class M20CameraPlugin:
         self.topic_out = [{"topic": self.topic, "format": "image/jpeg"}]
         self.camera_info = declare_camera(name, self.topic, self.topic_out[0]["format"])
         self.publisher = self.core.create_publisher(CompressedImage, self.topic, 2)
-        self._lifecycle, self._lock = threading.Lock(), threading.Lock()
+        self._lock = threading.Lock()
         self._stop = threading.Event()
         self._stop.set()
         self._thread = self._process = None
@@ -61,28 +61,28 @@ class M20CameraPlugin:
     def start(self):
         """Bundle startup is idle. Only the canvas starts a stream."""
 
-    def _start_stream(self):
-        with self._lifecycle, self._lock:
-            if self._thread and self._thread.is_alive():
-                return
-            self._startup_deadline = time.monotonic() + self.STARTUP_SECONDS
-            self._last_frame_at = self._last_error = self._publish_failure = None
-            self._stop.clear()
-            self._thread = threading.Thread(target=self._run, name=f"m20-camera-{self.name}", daemon=True)
-            self._thread.start()
+    def _start_stream_locked(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._startup_deadline = time.monotonic() + self.STARTUP_SECONDS
+        self._last_frame_at = self._last_error = self._publish_failure = None
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name=f"m20-camera-{self.name}", daemon=True)
+        self._thread.start()
 
     def stop(self):
-        with self._lifecycle:
+        with self._lock:
             self._stop.set()
-            if self._thread:
-                self._thread.join(timeout=3)
+            worker = self._thread
+        if worker:
+            worker.join(timeout=3)
 
     def dispatch(self, action, args):
-        if action == "start":
-            self._start_stream()
-        elif action == "stop":
+        if action == "stop":
             self.stop()
         with self._lock:
+            if action == "start":
+                self._start_stream_locked()
             result = self._status(action)
         result["topic_out"] = self.topic_out
         if action == "info":
@@ -167,11 +167,12 @@ class M20CameraPlugin:
                 self._publish_failure = failure
 
     def _status(self, action):
-        if self._stop.is_set():
-            if self._thread and self._thread.is_alive():
-                if action == "start":
-                    return dict(state="error", stream_state="stopping", error="相机仍在停止")
-                return dict(state="stopping", stream_state="stopping")
+        if self._stop.is_set() and self._thread and self._thread.is_alive():
+            if action == "start":
+                return dict(state="error", stream_state="stopping", error="相机仍在停止")
+            return dict(state="stopping", stream_state="stopping")
+        # A concurrent restart after join belongs to the next session.
+        if action == "stop" or self._stop.is_set():
             return dict(state="ready", stream_state="idle") if action == "info" else dict(state="idle")
         if failure := self.core.errors().get(self.topic) or self._publish_failure:
             return dict(state="error", stream_state="publish_error", error=failure)
@@ -193,5 +194,5 @@ class M20CameraPlugin:
         if result["state"] == "running":
             return result
         if now < self._startup_deadline:
-            return dict(result, state="loading", message="等待相机首帧")
+            return dict(result, state="running" if action == "start" else "loading", message="等待相机首帧")
         return dict(result, state="error", error=error or "相机未收到有效帧")
