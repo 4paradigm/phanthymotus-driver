@@ -364,6 +364,16 @@ def test_conflicting_declaration_blocks_yaw_before_first_write_and_brakes_in_mot
     assert rig.base.servo_owner is p and p.receiver is None
 
 
+@pytest.mark.parametrize("invalid", ["motus.control/1", None, []])
+def test_invalid_interface_echo_names_the_field_without_claiming_sequence(rig, invalid):
+    p = start(rig)
+    p._accept(message(rig.time, control_interface=invalid))
+    assert p.last["verdict"] == "rejected" and "control_interface" in p.reason
+    assert not rig.writes and p.sink.stats()["holder"] is None
+    p._accept(message(rig.time, control_interface=p.interface()))
+    assert len(rig.writes) == 1
+
+
 def test_core_minimal_descriptor_and_legacy_frames_remain_compatible(rig):
     p = start(rig)
     echo = {k: p.interface()[k] for k in ("control_interface", "mode", "dof", "joint_names")}

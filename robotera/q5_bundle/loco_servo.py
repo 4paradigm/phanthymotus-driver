@@ -62,6 +62,8 @@ def _declaration_error(msg, descriptor):
         return ""
 
     echo = msg.get("control_interface", {})
+    if not isinstance(echo, dict):
+        return "速度帧 control_interface 须为接口描述对象或省略，协议名请填在 schema"
     for block in (msg, echo):
         error = check(block)
         if error:
