@@ -367,9 +367,9 @@ class WeighPlugin:
         except ValueError:
             duration = DEFAULT_MOTION_SECONDS
         schema["x-completion"] = {"actions": [ACTION], "timeout": int(duration) + 30}
-        schema["x-resource"] = ["arm"]
-        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"},
-                             "on_interrupt_all": {"action": "stop"}}
+        schema["x-resource"] = "arm"
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stopmotion"},
+                             "on_interrupt_all": {"action": "stopmotion"}}
         schema["x-is-dangerous"] = True
         return tool(
             self.PREFIX, "actuator",
@@ -511,15 +511,19 @@ class WeighPlugin:
         with self._lock:
             self._running = True
 
+    def _interrupt_locked(self):
+        cycle = self._active
+        if cycle:
+            cycle.cancel.set()
+            cycle.request_stop()
+        return cycle
+
     def stop(self):
         with self._lock:
             self._stopping = True
             if self._starting is not None:
                 self._starting.set()
-            cycle = self._active
-            if cycle:
-                cycle.cancel.set()
-                cycle.request_stop()
+            cycle = self._interrupt_locked()
         try:
             if cycle:
                 cycle.done.wait()
@@ -563,6 +567,13 @@ class WeighPlugin:
             extra = {key for key in args if not key.startswith("_") and key != "instance_id"} - set(ACTION_PARAMS[action])
             if extra:
                 return error_result("bad_arguments", "称重动作不支持这些参数：" + ", ".join(sorted(extra)))
+        if action == "stopmotion":
+            with self._lock:
+                cycle = self._interrupt_locked()
+            if cycle:
+                cycle.done.wait()
+            with self._lock:
+                return {"state": "ready" if self._running else "idle", "recovery_required": self._recovery}
         if action == "stop":
             self.stop()
             return {"state": "idle", "recovery_required": self._recovery}

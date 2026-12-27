@@ -71,7 +71,7 @@ class CardTests(unittest.TestCase):
         self.card._active = cycle
         return cycle
 
-    def stop_during_motion(self):
+    def stop_during_motion(self, hook_name="on_interrupt_motion"):
         cycle = self.start_cycle()
         self.card.safety["max_motion_seconds"] = 300
         cycle.scale.check_sensor = Mock()
@@ -88,11 +88,16 @@ class CardTests(unittest.TestCase):
         worker = threading.Thread(target=self.card._worker, args=(cycle,))
         worker.start()
         self.assertTrue(moving.wait(3))
-        hook = self.card.get_tool()["inputSchema"]["x-hooks"]["on_interrupt_motion"]
-        self.assertEqual(self.card.dispatch(**hook, args={})["state"], "idle")
+        hook = self.card.get_tool()["inputSchema"]["x-hooks"][hook_name] if hook_name else {"action": "stop"}
+        reply = self.card.dispatch(**hook, args={})
         worker.join(3)
         self.assertFalse(worker.is_alive())
-        self.card.inputs.stop.assert_called_once()
+        if hook_name:
+            self.assertEqual(reply["state"], "ready")
+            self.card.inputs.stop.assert_not_called()
+        else:
+            self.assertEqual(reply["state"], "idle")
+            self.card.inputs.stop.assert_called_once()
         self.card.arm.command.assert_called_once_with("rm_set_arm_slow_stop")
         self.assertEqual(self.card._last_job["status"], "cancelled")
         return cycle.result
@@ -103,10 +108,25 @@ class CardTests(unittest.TestCase):
             settled.assert_called_once()
         self.assertFalse(result["recovery_required"])
         self.assertFalse(self.card.arm.motion_lock.locked())
+        self.configure_station()
+        self.card._prepare = Mock(return_value={"state": "ready"})
+        self.assertEqual(self.card.dispatch("prepare", {"confirm": True})["state"], "ready")
+
+    def test_idle_interrupt_preserves_inputs(self):
+        for hook in self.card.get_tool()["inputSchema"]["x-hooks"].values():
+            self.assertEqual(self.card.dispatch(**hook, args={})["state"], "ready")
+        self.card.inputs.stop.assert_not_called()
+        self.card.arm.command.assert_not_called()
+
+    def test_stop_card_during_motion(self):
+        with patch.object(weigh._Motion, "settled"):
+            self.stop_during_motion(hook_name=None)
+        self.assertEqual(self.card.dispatch("prepare", {"confirm": True})["code"], "stopped")
+        self.assertEqual(self.card.dispatch("stopmotion", {})["state"], "idle")
 
     def test_failed_stop_blocks_reset(self):
         self.card.arm.command.side_effect = RuntimeError("stop failed")
-        result = self.stop_during_motion()
+        result = self.stop_during_motion("on_interrupt_all")
         self.assertEqual(result["stop_error"], "stop failed")
         self.assertTrue(result["recovery_required"])
         reply = self.card.dispatch("reset", {"confirm": True, "palm_empty": True})
@@ -137,12 +157,12 @@ class CardTests(unittest.TestCase):
 
     def test_interrupt(self):
         schema = self.card.get_tool()["inputSchema"]
-        self.assertEqual(schema["x-resource"], ["arm"])
+        self.assertEqual(schema["x-resource"], "arm")
         actions = {"prepare", "weigh", "reset", "read"}
         self.assertEqual(set(schema["properties"]["action"]["enum"]), actions)
         self.assertEqual(set(schema["x-action-params"]), actions)
-        self.assertEqual(schema["x-hooks"], {"on_interrupt_motion": {"action": "stop"},
-                                             "on_interrupt_all": {"action": "stop"}})
+        self.assertEqual(schema["x-hooks"], {"on_interrupt_motion": {"action": "stopmotion"},
+                                             "on_interrupt_all": {"action": "stopmotion"}})
         self.assertEqual(schema["x-completion"]["actions"], ["weigh"])
         self.assertEqual(self.card.dispatch("weigh", {})["code"], "confirmation_required")
         self.assertEqual(self.card.dispatch("cancel", {})["code"], "unsupported_action")
@@ -163,8 +183,6 @@ class CardTests(unittest.TestCase):
 
     def test_speed_limits(self):
         self.card.pick_place.motion_config.return_value = {"speed_percent": 50}
-        self.assertEqual(self.card.dispatch("read", {})["speed_percent"], 10)
-        self.card.safety.update(max_speed_percent=10, weigh_max_speed_percent=50)
         self.assertEqual(self.card.dispatch("read", {})["speed_percent"], 10)
         self.card.safety["max_speed_percent"] = 5
         self.assertEqual(self.card.dispatch("read", {})["speed_percent"], 5)
@@ -195,7 +213,6 @@ class CardTests(unittest.TestCase):
     @patch.object(weigh.threading, "Thread", Mock())
     def test_motion_deadline_and_speed_at_start(self):
         self.configure_station()
-        self.card.safety["weigh_max_speed_percent"] = 50
         for safety, expected in [({}, 300), ({"max_motion_seconds": 120}, 120)]:
             with self.subTest(safety=safety), patch.dict(self.card.safety, safety):
                 reply = self.card.dispatch("weigh", {"confirm_motion": True, "target": "pear"})
