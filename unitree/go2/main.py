@@ -32,6 +32,7 @@ import socket
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -69,12 +70,61 @@ def _resolve_namespace(cfg: dict) -> str:
 
 # ── Bundle ────────────────────────────────────────────────────────────────────
 
+class _BaseControl:
+    """One reservation and feedback stream per bundle, independent of Navi."""
+
+    def __init__(self, loco, blockers):
+        from servo_feedback import Feedback
+        self.feedback = Feedback()
+        self.loco = loco
+        self.blockers = blockers
+        self.lock = threading.RLock()
+        self.generation = 0
+        self.pending = 0
+        self.closed = False
+        self._handoff = None
+
+    @contextmanager
+    def _handoff_guard(self):
+        # Check at enqueue and receipt. Never hold the lock across the RPC.
+        with self.lock:
+            if self.closed or self._handoff != self.generation:
+                raise ValueError("交接已中断")
+            yield
+
+    def call(self, call, *, prepare, emergency, handoff, exclusive=False):
+        reserve = handoff or exclusive
+        with self.lock:
+            if emergency:
+                self.generation += 1
+            elif self._handoff is not None:
+                return {"ret": -1, "state": "error", "message": "避障或原生导航请求进行中"}
+            elif self.closed or (reserve and (self.pending or self.loco is not None and self.loco.motion_busy())):
+                return {"ret": -1, "state": "error", "message": "底盘占用或驱动正在关闭"}
+            elif self.loco is not None and self.loco.stop_failed:
+                return {"ret": -1, "state": "error", "message": "上一段移动停车未确认"}
+            result = prepare(bool(self.pending))
+            if result is not None:
+                return result
+            self.pending += 1
+            if reserve:
+                self._handoff = self.generation
+        try:
+            return call(guard=self._handoff_guard) if handoff else call()
+        finally:
+            with self.lock:
+                self.pending -= 1
+                if reserve:
+                    self._handoff = None
+
+
 class Go2DeviceBundle:
     def __init__(self, cfg: dict, namespace: str, executor, rpc_proxy: RpcProxy, network_iface: str = "eth0"):
         self._plugins: list = []
         self._rpc_proxy = rpc_proxy
         self._servo = None
         plugins_cfg = cfg.get("plugins", {})
+        loco = loco_state = state = None
 
         if plugins_cfg.get("mic", {}).get("enabled", False):
             from device import MicPlugin
@@ -121,17 +171,23 @@ class Go2DeviceBundle:
             self._plugins.append(MotionSwitcherPlugin(plugins_cfg["motion_switcher"], namespace, executor, rpc_proxy))
             print("[bundle] MotionSwitcherPlugin loaded")
 
+        # Attach only to existing producers and actuators. A missing state
+        # source stays missing and cannot authorise an OA release.
+        self._base = None
+        if any(plugins_cfg.get(k, {}).get("enabled", False) for k in
+               ("loco", "obstacles_avoid", "motion_switcher", "spatial", "controlled_spatial")):
+            self._base = _BaseControl(loco, self._base_busy)
+            for consumer in (loco_state, state, loco, self._avoidance):
+                if consumer is not None:
+                    consumer.attach_feedback(self._base.feedback)
+
         servo_cfg = plugins_cfg.get("loco_servo", {})
         if (isinstance(servo_cfg, dict) and servo_cfg.get("enabled", True) is True
                 and all(plugins_cfg.get(k, {}).get("enabled") is True
                         for k in ("loco", "state", "motion_switcher"))
                 and not plugins_cfg.get("controlled_spatial", {}).get("enabled", False)):
             from loco_servo import LocoServo
-            self._servo = LocoServo(servo_cfg, executor, loco, self._base_busy)
-            for consumer in (loco_state, state, loco):
-                consumer.attach_feedback(self._servo.feedback)
-            if self._avoidance is not None:
-                self._avoidance.attach_feedback(self._servo.feedback)
+            self._servo = LocoServo(servo_cfg, executor, self._base)
             self._plugins.insert(0, self._servo)
             if self._servo.config_error:
                 print(f"[bundle] Go2 伺服禁止启动，{self._servo.config_error}", flush=True)
@@ -155,7 +211,7 @@ class Go2DeviceBundle:
             spatial_cfg = dict(plugins_cfg["spatial"])
             spatial_cfg["network_iface"] = network_iface
             spatial = SpatialPlugin(spatial_cfg, namespace, executor, rpc_proxy,
-                                    servo_feedback=self._servo.feedback if self._servo else None)
+                                    servo_feedback=self._base.feedback)
             self._plugins.append(spatial)
             print("[bundle] SpatialPlugin loaded")
 
@@ -193,6 +249,9 @@ class Go2DeviceBundle:
         print(f"[bundle] All {len(self._plugins)} plugins started", flush=True)
 
     def stop_all(self) -> None:
+        if self._base is not None:
+            with self._base.lock:
+                self._base.closed = True
         for p in self._plugins:
             p.stop()
         print("[bundle] All plugins stopped")
@@ -233,9 +292,13 @@ class Go2DeviceBundle:
             return plugin.USES_BASE
         return any(t["type"] == "actuator" for t in tools)
 
-    def _prepare_base(self, plugin, navigating, emergency, other_pending):
+    def _prepare_base(self, plugin, action, navigating, emergency, other_pending):
         # Called under the same reservation as a live servo start. Planning
         # runs outside that lock, so a manual brake can cancel it immediately.
+        if self._servo is not None:
+            result = self._servo.prepare_base_action(action, emergency)
+            if result is not None:
+                return result
         if emergency:
             for owner in self._plugins:
                 if hasattr(owner, "cancel_navigation"):
@@ -268,16 +331,19 @@ class Go2DeviceBundle:
                     args['_tool_name'] = tool_name
                     # An actuator plugin owns the base by default. Check all
                     # aliases because they share the same dispatch function.
-                    if (self._servo is not None and p is not self._servo
+                    if (self._base is not None and p is not self._servo
                             and self._uses_base(p, plugin_tools)
                             and action not in getattr(p, "BASE_SAFE_ACTIONS", ())):
                         emergency = hasattr(p, "base_interrupt") and p.base_interrupt(action, args)
+                        if emergency and self._servo is not None:
+                            self._servo.interrupt()
                         navigating = action in getattr(p, "NAV_ACTIONS", ())
                         call = p.run_reserved_navigation if navigating else p.dispatch
-                        result = self._servo.call_other(
-                            action, lambda **kw: call(action, args, **kw), emergency=emergency,
+                        result = self._base.call(
+                            lambda **kw: call(action, args, **kw), emergency=emergency,
                             handoff=p is self._avoidance,
-                            prepare=lambda busy: self._prepare_base(p, navigating, emergency, busy))
+                            exclusive=action in getattr(p, "BASE_EXCLUSIVE_ACTIONS", ()),
+                            prepare=lambda busy: self._prepare_base(p, action, navigating, emergency, busy))
                     else:
                         result = p.dispatch(action, args)
                     # A plugin that only knows its own verbs declines these

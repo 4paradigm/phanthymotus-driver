@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 from types import ModuleType, SimpleNamespace as NS
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import pytest
 import yaml
@@ -553,7 +553,7 @@ def test_late_mode_and_move_failure(rig):
     assert r.info()["state"] == "error"
 
 
-def test_other_owners_and_manual_stop(rig):
+def test_other_owners_and_manual_stop(rig, navigation):
     r = rig
     r.app.dispatch("loco", {"action": "move", "vx": .3})
     sample(r)
@@ -565,7 +565,7 @@ def test_other_owners_and_manual_stop(rig):
     for name, action in (("motion_switcher", "select_mode"), ("obstacles_avoid", "move"),
                          ("gesture", "sit"), ("loco", "move"), ("switch_gait", "free_walk")):
         assert r.app.dispatch(name, {"action": action})["state"] == "error"
-    assert r.card.call_other("navigate_to_tag", lambda: None)["state"] == "error"
+    assert r.app.dispatch("spatial", {"action": "navigate_to_tag", "tag_name": "home"})["state"] == "error"
     assert r.app.dispatch("loco", {"action": "stop_move"}) == {"ret": 0}
     send(r)
     assert r.sdk.Move.call_count == 1
@@ -647,10 +647,10 @@ def test_manual_stop_cannot_be_overtaken_by_a_move(rig, duration):
     sender.join(timeout=3)
     timer.join(timeout=3)
     deadline = time.monotonic() + 1
-    while r.card._loco.motion_busy() and time.monotonic() < deadline:
+    while r.app._base.loco.motion_busy() and time.monotonic() < deadline:
         time.sleep(.001)
     assert order == ["Move", "StopMove"]
-    assert not r.card._loco.motion_busy()
+    assert not r.app._base.loco.motion_busy()
 
 
 def test_timed_move_propagates_failed_final_stop(rig):
@@ -658,7 +658,7 @@ def test_timed_move_propagates_failed_final_stop(rig):
     r.device.time = time
     r.app._rpc_proxy.StopMove.return_value = 3104
     result = r.app.dispatch("loco", {"action": "move", "duration": .001, "vx": .1})
-    assert result["ret"] == 3104 and r.card._loco.motion_busy()
+    assert result["ret"] == 3104 and r.app._base.loco.motion_busy()
     assert r.app.dispatch("loco", {"action": "move", "vx": .2})["ret"] != 0
     assert r.app.dispatch("gesture", {"action": "sit"})["ret"] != 0
     assert r.app._rpc_proxy.mock_calls == [call.Move(.1, 0., 0.), call.StopMove()]
@@ -672,7 +672,7 @@ def test_failed_continuous_thread_start_cancels_reservation(rig, monkeypatch):
     monkeypatch.setattr(threading.Thread, "start", Mock(side_effect=RuntimeError("spawn failed")))
     with pytest.raises(RuntimeError):
         r.app.dispatch("loco", {"action": "move", "duration": -1, "vx": .2})
-    assert not r.card._loco.motion_busy()
+    assert not r.app._base.loco.motion_busy()
     assert not r.app._rpc_proxy.mock_calls
 
 
@@ -769,7 +769,7 @@ def test_manual_control_cannot_run_concurrently_with_live_start(rig):
     sample(r)
     def pending_call():
         return activate_live(r, "start", input_topic=TOPIC)
-    result = r.card.call_other("move", pending_call)
+    result = r.app._base.call(pending_call, prepare=lambda _: None, emergency=False, handoff=False)
     assert result["state"] == "error" and not r.sdk.mock_calls
     r.app.dispatch("obstacles_avoid", {"action": "take_control"})
     assert pending_call()["state"] == "error"
@@ -1077,6 +1077,136 @@ def test_oa_release_no_feedback_interlock_if_servo_disabled(rig):
     result = app.dispatch("obstacles_avoid", {"action":"release_control","claim_id":key})
     assert result["ret"] == -1 and "反馈" in result["message"]
     assert proxy.mock_calls == [call.OA_UseRemoteCommandFromApi(True)]
+
+
+def base_only(r, monkeypatch, missing="loco_servo", nav=None):
+    options = {missing: {"enabled": False}}
+    native = None
+    if missing == "controlled_spatial":
+        options[missing]["enabled"] = True
+        spec = importlib.util.spec_from_file_location("controlled_spatial", ROOT / "controlled_spatial.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        native = object.__new__(module.ControlledSpatialPlugin)
+        native._client = Mock()
+        native._client.NavigateTo.return_value = (0, {})
+        native._client.PauseNav.return_value = (0, {})
+        native._client.ResumeNav.return_value = (0, {})
+        native._active_map = "offline"
+        native._db = Mock()
+        native._db.find_poi.return_value = {"x": 0., "y": 0., "yaw": 0.}
+        native._nav_arrived = threading.Event()
+        monkeypatch.setitem(sys.modules, "controlled_spatial", NS(ControlledSpatialPlugin=lambda *a: native))
+    if nav is not None:
+        def attach(cfg, ns, executor, proxy, *, servo_feedback=None):
+            nav.servo_feedback, nav._rpc_proxy = servo_feedback, proxy
+            return nav
+        options["spatial"] = {"enabled": True}
+        monkeypatch.setitem(sys.modules, "spatial", NS(SpatialPlugin=attach))
+    with patch.object(r.module, "LocoServo", side_effect=AssertionError("servo must remain disabled")):
+        app = bundle(r.main, **options)
+    assert app._servo is None and "loco_servo" not in {t["name"] for t in app.get_all_tools()}
+    assert not r.module._clients.called
+    nodes = {p._node.name: p._node for p in app._plugins if isinstance(getattr(p, "_node", None), Node)}
+    proxy = app._rpc_proxy
+    proxy.Move.return_value = proxy.Damp.return_value = proxy.StopMove.return_value = 0
+    return NS(app=app, clock=r.clock, nodes=nodes, stamp=0, proxy=proxy, native=native)
+
+
+@pytest.mark.parametrize("missing", ["loco_servo", "motion_switcher", "controlled_spatial"])
+def test_bundle_without_servo_holds_and_releases_oa(rig, monkeypatch, missing):
+    r = base_only(rig, monkeypatch, missing)
+    key = claim_oa(r, instance_id="owner")
+    result = oa(r, "release_control", instance_id="owner", claim_id=key)
+    assert result["ret"] == 0 and result["api_control"] is False
+    assert [c.args for c in r.proxy.OA_UseRemoteCommandFromApi.mock_calls] == [(True,), (False,)]
+    assert r.app.dispatch("loco", {"action": "move", "vx": .1})["ret"] == 0
+    assert oa(r, "take_control")["ret"] == -1
+    assert r.app.dispatch("loco", {"action": "stop_move"})["ret"] == 0
+    assert r.proxy.OA_UseRemoteCommandFromApi.call_count == 2
+
+
+@pytest.mark.parametrize("missing", ["loco_servo", "state", "motion_switcher", "controlled_spatial"])
+def test_bundle_without_servo_respects_damp(rig, monkeypatch, missing):
+    r = base_only(rig, monkeypatch, missing)
+    if missing != "state":
+        sample(r)
+        sample(r)
+    assert r.app.dispatch("loco", {"action": "damp"})["ret"] == 0
+    for action in ("stop_move", "move"):
+        assert r.app.dispatch("loco", {"action": action, "vx": .1})["ret"] == -1
+    assert r.proxy.mock_calls == [call.Damp()]
+
+
+@pytest.mark.parametrize("missing", ["loco_servo", "state", "motion_switcher", "controlled_spatial"])
+def test_bundle_without_servo_blocks_competing_motion(rig, monkeypatch, missing):
+    r = base_only(rig, monkeypatch, missing)
+    r.proxy.OA_UseRemoteCommandFromApi.return_value = 0
+    key = oa(r, "take_control")["claim_id"]
+    assert r.app.dispatch("loco", {"action": "move", "vx": .1})["ret"] == -1
+    assert oa(r, "release_control", claim_id=key)["ret"] == -1
+    if missing == "state":
+        assert "go2_low_state" not in r.nodes
+    if r.native is not None:
+        assert r.app.dispatch("controlled_spatial", {"action": "navigate_to_pose"})["ret"] == -1
+        assert r.app.dispatch("controlled_spatial", {"action": "stop_nav"})["status"] == "stopped"
+        assert r.native._client.mock_calls == [call.PauseNav()]
+    assert r.app.dispatch("loco", {"action": "stop_move"})["ret"] == 0
+    assert r.proxy.mock_calls == [call.OA_UseRemoteCommandFromApi(True), call.StopMove()]
+
+
+def test_bundle_without_servo_shares_spatial_reservation(rig, monkeypatch, navigation):
+    nav = navigation
+    r = base_only(rig, monkeypatch, nav=nav)
+    r.app.dispatch("loco", {"action": "move", "vx": .1})
+    result = r.app.dispatch("spatial", {"action": "navigate_to_map_coordinate", "x": 0., "y": 0.})
+    assert "error" in result and not r.proxy.OA_SwitchSet.called
+    assert r.app.dispatch("loco", {"action": "stop_move"})["ret"] == 0
+    nav._nav_release_error = "navigation release timeout 3104"
+    assert r.app.dispatch("loco", {"action": "move", "vx": .1})["ret"] == -1
+    assert oa(r, "take_control")["ret"] == -1 and not r.proxy.OA_UseRemoteCommandFromApi.called
+    assert r.proxy.Move.call_count == 1
+
+
+def test_bundle_without_servo_missing_sport_keeps_oa_locked(rig, monkeypatch):
+    r = base_only(rig, monkeypatch, "loco")
+    assert "go2_loco_state" not in r.nodes
+    r.proxy.OA_UseRemoteCommandFromApi.return_value = 0
+    key = oa(r, "take_control")["claim_id"]
+    result = oa(r, "release_control", claim_id=key)
+    assert result["ret"] == -1 and "sport" in result["message"]
+    assert r.proxy.mock_calls == [call.OA_UseRemoteCommandFromApi(True)]
+
+
+@pytest.mark.parametrize("action", ["navigate_to_pose", "navigate_to_tag", "resume_nav"])
+def test_bundle_without_servo_native_start_respects_manual_move(rig, monkeypatch, action):
+    r = base_only(rig, monkeypatch, "controlled_spatial")
+    r.app.dispatch("loco", {"action": "move", "vx": .1})
+    result = r.app.dispatch("controlled_spatial", {"action": action, "tag_name": "home"})
+    assert result.get("ret") == -1 and not r.native._client.mock_calls
+
+
+def test_bundle_without_servo_native_request_in_flight(rig, monkeypatch):
+    r = base_only(rig, monkeypatch, "controlled_spatial")
+    entered, release = threading.Event(), threading.Event()
+    def navigate(*args, **kwargs):
+        entered.set()
+        assert release.wait(2)
+        return 0, {}
+    r.native._client.NavigateTo.side_effect = navigate
+    result = {}
+    worker = threading.Thread(target=lambda: result.update(
+        r.app.dispatch("controlled_spatial", {"action": "navigate_to_pose"})))
+    worker.start()
+    try:
+        assert entered.wait(1)
+        assert r.app.dispatch("loco", {"action": "move", "vx": .1})["ret"] == -1
+        assert r.app.dispatch("loco", {"action": "stop_move"})["ret"] == 0
+        assert r.proxy.mock_calls == [call.StopMove()]
+    finally:
+        release.set()
+        worker.join(2)
+    assert result["status"] == "navigating"
 
 
 def test_oa_release_cannot_race_an_older_pending_motion(rig):
@@ -1642,7 +1772,7 @@ def test_locked_raw_motion_path_refuses_live_start_without_waiting(rig):
     answer = []
     def start():
         answer.append(activate_live(r, "start", input_topic=TOPIC))
-    with r.card._loco._move_lock:
+    with r.app._base.loco._move_lock:
         runner = threading.Thread(target=start)
         runner.start()
         runner.join(.5)
@@ -2044,7 +2174,7 @@ def test_malformed_mount_disarms_only_the_servo(rig, config):
         with pytest.raises(ValueError):
             app.dispatch("loco_servo", {"action": "config", "dry_run": False})
         assert app._servo._node is None and not r.module._clients.called
-        assert app._servo._loco.servo_feedback is app._servo.feedback
+        assert app._base.loco.servo_feedback is app._servo.feedback
     finally:
         app.stop_all()
 
@@ -2075,7 +2205,7 @@ def test_manual_repeat_honors_new_stand_lock(rig):
     r = rig
     sample(r)
     sample(r, error_code=1002)
-    loco = r.card._loco
+    loco = r.app._base.loco
     token = loco._move_token = threading.Event()
     assert loco._repeat_move(token, (.2, 0., 0.), .01) == -1
     assert token.is_set() and loco.stop_failed and not r.app._rpc_proxy.mock_calls

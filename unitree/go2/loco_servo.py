@@ -5,10 +5,8 @@ import json
 import threading
 import time
 import uuid
-from contextlib import contextmanager
 
 from common.control import ControlSink, parse_descriptor
-from servo_feedback import Feedback
 
 
 ZERO = (0.,) * 6
@@ -97,8 +95,9 @@ def _clients():
 
 
 class LocoServo:
-    def __init__(self, config, executor, loco, base_busy):
-        self.feedback = Feedback()
+    def __init__(self, config, executor, base):
+        self._base = base
+        self.feedback = base.feedback
         self.config_error = None
         try:
             fields = {k: v for k, v in config.items() if k != "enabled"}
@@ -115,15 +114,10 @@ class LocoServo:
         self._confirmation = None
         self._control_generation = None
         self._executor = executor
-        self._loco = loco
-        self._base_busy = base_busy
         self._sdk = None
-        self._lock = threading.RLock()
+        self._lock = base.lock
         self._mode_lock = threading.Lock()
         self._interrupt = threading.Event()
-        self._other_calls = 0
-        self._handoff = None
-        self._generation = 0
         self._retry = None
         self._stop_ret = None
         self._retries = 0
@@ -177,61 +171,28 @@ class LocoServo:
         if result["state"] == "error":
             print(f"[go2] {result['message']}", flush=True)
 
-    @contextmanager
-    def _handoff_guard(self):
-        # Held only for checking/enqueuing a release or recording its
-        # acknowledgment. Never exclude manual brakes during an RPC wait.
-        with self._lock:
-            if self._closed or self._handoff != self._generation:
-                raise ValueError("交接已中断")
-            yield
+    def interrupt(self):
+        self._interrupt.set()
 
-    def call_other(self, action, call, *, emergency=False, prepare=None, handoff=False):
-        """Reserve ownership across a competing MCP call, including timed moves."""
-        if emergency:
-            self._interrupt.set()
-        with self._lock:
-            if emergency:
-                self._generation += 1
-            elif self._handoff is not None:
-                return {"ret": -1, "state": "error", "message": "独立避障操作进行中"}
-            elif handoff and (self._closed or self._other_calls or self._loco.motion_busy()):
-                return {"ret": -1, "state": "error", "message": "底盘占用或驱动正在关闭，拒绝避障操作"}
-            elif self._starting:
-                return {"ret": -1, "state": "error", "message": "正在检查伺服启动条件"}
-            if not emergency and self._loco.stop_failed:
-                return {"ret": -1, "state": "error", "message": "上一段移动停车未确认"}
-            if not self._settings["dry_run"] and self._state in ("running", "error"):
-                if not emergency:
-                    return {"state": "error", "message": "伺服尚未释放底盘，请先停止伺服"}
-                # This servo holds the only live writer. Never queue a manual
-                # emergency behind video IPC, or send StopMove before Damp.
-                self._state, self._fault = "error", f"已被 {action} 中断，请停止伺服"
-                reason = self.feedback.stop_block_reason
-                if action != "damp" and reason:
-                    return {"ret": -1, "state": "error", "message": reason}
-                self._stop_due = True
-                if not self._brake(damp=action == "damp"):
-                    return {"ret": self._stop_ret, "state": "error", "message": self._fault}
-                return {"ret": 0, "status": "stopped", "duration": 0} if action == "move" else {"ret": 0}
-            elif emergency and self._settings["dry_run"] and self._state == "running":
-                self._interrupt.clear()
-            if prepare is not None:
-                refusal = prepare(bool(self._other_calls))
-                if refusal:
-                    return refusal
-            self._other_calls += 1
-            if handoff:
-                self._handoff = self._generation
-        try:
-            if handoff:
-                return call(guard=self._handoff_guard)
-            return call()
-        finally:
-            with self._lock:
-                self._other_calls -= 1
-                if handoff:
-                    self._handoff = None
+    def prepare_base_action(self, action, emergency):
+        """Only arbitrate this card's own state, under the bundle lock."""
+        if self._starting and not emergency:
+            return {"ret": -1, "state": "error", "message": "正在检查伺服启动条件"}
+        if not self._settings["dry_run"] and self._state in ("running", "error"):
+            if not emergency:
+                return {"state": "error", "message": "伺服尚未释放底盘，请先停止伺服"}
+            # This servo holds the only live writer. Never queue a manual
+            # emergency behind video IPC, or send StopMove before Damp.
+            self._state, self._fault = "error", f"已被 {action} 中断，请停止伺服"
+            reason = self.feedback.stop_block_reason
+            if action != "damp" and reason:
+                return {"ret": -1, "state": "error", "message": reason}
+            self._stop_due = True
+            if not self._brake(damp=action == "damp"):
+                return {"ret": self._stop_ret, "state": "error", "message": self._fault}
+            return {"ret": 0, "status": "stopped", "duration": 0} if action == "move" else {"ret": 0}
+        if emergency and self._settings["dry_run"] and self._state == "running":
+            self._interrupt.clear()
 
     def _info(self, instance=None):
         settings = self._settings
@@ -239,7 +200,7 @@ class LocoServo:
             settings = self._instances.get(instance, self._configured)
         return {"state": self._state, "message": self._fault, "input": self._topic,
                 "instance_id": self._instance,
-                "base_blockers": self._base_busy(),
+                "base_blockers": self._base.blockers(),
                 "topic_in": [{"topic": self._topic, "format": "control/velocity"}],
                 "stop_pending": self._stop_due and self._state == "error",
                 "stop_retries": self._retries,
@@ -251,11 +212,11 @@ class LocoServo:
                 "control_interface": descriptor(settings), **settings}
 
     def _check_ownership(self):
-        blockers = self._base_busy()
+        blockers = self._base.blockers()
         if blockers:
             details = "，".join(f"{name} {reason}" for name, reason in blockers.items())
             raise ValueError(f"其他底盘控制尚未释放，{details}")
-        if self._other_calls:
+        if self._base.pending:
             raise ValueError("其他底盘操作尚未结束")
 
     def _activate(self, action, args):
@@ -268,7 +229,7 @@ class LocoServo:
             if requesting:
                 action = "resume" if self._state == "paused" else "start"
             required = "idle" if action == "start" else "paused"
-            if self._closed or self._starting or self._state != required:
+            if self._closed or self._base.closed or self._starting or self._state != required:
                 raise ValueError(self._fault or "请先确认当前伺服状态")
             if instance is not None and not isinstance(instance, str):
                 raise ValueError("instance_id 必须是字符串")
@@ -291,7 +252,7 @@ class LocoServo:
                 if requesting or supplied:
                     raise ValueError("空跑不接受实动确认")
             else:
-                binding = (self._generation, action, instance, topic, settings, control)
+                binding = (self._base.generation, action, instance, topic, settings, control)
                 if requesting:
                     if supplied or args.get("dry_run") is not False:
                         raise ValueError("申请时须明确 dry_run=false，不能附带旧确认")
@@ -308,7 +269,7 @@ class LocoServo:
                 self._check_ownership()
             self._starting = True
             self._interrupt.clear()
-            generation = self._generation
+            generation = self._base.generation
             sdk = self._sdk
 
         # Reserve activation without holding the emergency path across DDS
@@ -321,8 +282,8 @@ class LocoServo:
                     raise ValueError("启动或恢复已被中断")
                 self._check_mode(sdk)
             with self._lock:
-                if (self._closed or self._state != required or self._interrupt.is_set()
-                        or generation != self._generation):
+                if (self._closed or self._base.closed or self._state != required or self._interrupt.is_set()
+                        or generation != self._base.generation):
                     raise ValueError("启动或恢复已被中断")
                 if not settings["dry_run"]:
                     if time.monotonic() >= offer[1]:
@@ -334,7 +295,7 @@ class LocoServo:
                     self._subscribe(topic, settings)
                     self._instance = instance
                     self._control_generation = control
-                self._generation += 1
+                self._base.generation += 1
                 self._discard_queued()
                 self._state = "running"
                 return {"state": "ready" if action == "start" else "running",
@@ -375,7 +336,7 @@ class LocoServo:
                 return {"ok": True, **candidate}
             if action not in ("stop", "pause"):
                 return None
-            self._generation += 1
+            self._base.generation += 1
             self._interrupt.set()
             if self._state == "idle" or (action == "pause" and self._state != "running"):
                 return self._info()
@@ -461,7 +422,7 @@ class LocoServo:
             return
         self._retry = None
         if (elapsed > 2 * SDK_TIMEOUT_MS or self._interrupt.is_set() or self._closed
-                or self._other_calls or not self._stop_due
+                or self._base.pending or not self._stop_due
                 or not self.feedback.still_moving(since, self._output, generation)):
             return
         if self._brake(retry_generation=generation):
@@ -494,7 +455,7 @@ class LocoServo:
 
     def _brake(self, *, damp=False, retry_generation=None):
         self._retry = None
-        self._generation += 1
+        self._base.generation += 1
         was_moving = self._stop_due or any(self._output)
         if self._stop_due:
             try:
@@ -562,7 +523,7 @@ class LocoServo:
                 if moving:
                     self._require_send_window(frame)
                 check_mode = moving and not self._settings["dry_run"]
-                generation = self._generation
+                generation = self._base.generation
             except (ValueError, TypeError, OverflowError, RecursionError) as exc:
                 self._refused += 1
                 self._last = {"verdict": "REJECTED", "reason": str(exc)}
@@ -578,7 +539,7 @@ class LocoServo:
                 mode_error = exc
         with self._lock:
             if (node is not self._node or self._state != "running" or self._interrupt.is_set()
-                    or generation != self._generation):
+                    or generation != self._base.generation):
                 return
             try:
                 if self._tick() or self._state != "running":
@@ -615,7 +576,7 @@ class LocoServo:
     def receive_fault(self, error):
         self._interrupt.set()
         with self._lock:
-            self._generation += 1
+            self._base.generation += 1
             if self._state == "running":
                 self._fail(f"ROS 收取指令失败，{type(error).__name__}")
 
