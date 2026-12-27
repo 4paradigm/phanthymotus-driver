@@ -342,7 +342,13 @@ def test_navi_mount_without_enabled_cannot_opt_into_motion_at_runtime(
             assert not servo._nodes and servo._backend is None
         info = servo.dispatch("start", topic)
         assert info["state"] == "running" and info["dry_run"] and info["dry_run_only"]
-        assert servo.get_tool()["configSchema"]["properties"]["dry_run"]["const"] is True
+        tool = servo.get_tool()
+        for key in ("configSchema", "inputSchema"):
+            option = tool[key]["properties"]["dry_run"]
+            assert option["const"] is True
+            assert option["enum"] == [True] and option["enum"][0] is True
+        assert tool["configSchema"]["properties"]["dry_run"]["default"] is True
+        assert "default" not in tool["inputSchema"]["properties"]["dry_run"]
         assert info["rotate_only"] is bool(section)
         if section:
             assert section["dry_run"] is False
@@ -2071,6 +2077,11 @@ def test_min_vx_change_keeps_previous_configuration_when_readonly_connect_fails(
 def test_new_card_defaults_to_dry_run_without_connecting_to_sdk(setup):
     plugin = setup.module.LocoServoPlugin({}, "ubuntu", setup.ros)
     try:
+        tool = plugin.get_tool()
+        for key in ("configSchema", "inputSchema"):
+            option = tool[key]["properties"]["dry_run"]
+            assert option["type"] == "boolean"
+            assert "const" not in option and "enum" not in option
         assert plugin.dispatch("start", {"input_topic": "/actucore/navi/cmd"})["dry_run"] is True
         assert not plugin._backend.connected
         setup.clock.advance()

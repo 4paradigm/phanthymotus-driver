@@ -17,8 +17,9 @@ from pathlib import Path
 MAX_RPC = 262144
 VELOCITY_FORMATS = {"base": "control/velocity", "head": "control/head_velocity"}
 
-# Retire these vetoes only when Core #562 per-frame targets are mandatory
-# across supported producers/relays and the canvas rejects mismatched wires.
+# Retire only after Core #562 and driver #1082 are deployed together,
+# every supported producer and relay preserves mandatory per-frame targets,
+# and the canvas rejects mismatched wires even after a topic/source rename.
 LEGACY_NAVI_PRIMARY = "mcp__actucore__navi"
 LEGACY_NAVI_HEAD = "mcp__actucore__navi_head"
 LEGACY_WRONG_SUFFIX = {"base": "/head_cmd", "head": "/navi/cmd"}

@@ -391,8 +391,10 @@ class LocoServoPlugin:
         # (notably dry_run=true from deployment YAML) would otherwise be filled
         # into start and overwrite the value the user just saved in the gear.
         if self._dry_run_only:
+            # Both Core config forms render enum before the generic boolean
+            # selector. Keep const for schema validators and the runtime veto.
             tool["configSchema"]["properties"]["dry_run"].update(
-                const=True, description="仅允许空跑。实动需在部署配置中明确 enabled: true 并重启。")
+                const=True, enum=[True], description="仅允许空跑。实动需在部署配置中明确 enabled: true 并重启。")
         action_settings = copy.deepcopy(tool["configSchema"]["properties"])
         for field in action_settings.values():
             field.pop("default", None)
