@@ -660,21 +660,29 @@ class BunkerMiniDevice:
                 # set_target, so no velocity can follow this point.
                 self._active_move_stop.set()
             self._direct_until = 0.0
-            zero = self.servo.pause_locked()
-            if zero is None:
-                zero = self.can.stop_motion()
             worker = self._relative_worker
+            failure = None
+            try:
+                zero = self.servo.pause_locked()
+                if zero is None:
+                    zero = self.servo.stop_locked()
+            except Exception as exc:
+                # A failed brake must still allow shutdown to join the worker.
+                failure = exc
+        pending = worker is not None and worker is not threading.current_thread() and worker.is_alive()
+        if lifecycle and pending:
+            # Join outside _motion_lock: the worker takes it to clear its id.
+            worker.join(timeout=RELATIVE_JOIN_TIMEOUT_S)
+            pending = worker.is_alive()
+        if failure is not None:
+            raise failure
         result = {"zero_command_sent": bool(zero.get("zero_command_sent", False))}
 
-        if worker is not None and worker.is_alive() \
-                and worker is not threading.current_thread():
+        if pending:
             if not lifecycle:
                 # Final outcome (cancelled + stop confirmation) arrives via ACP.
                 return {**result, "state": "stopping", "action_id": active_id}
-            # Join outside _motion_lock: the worker takes it to clear its id.
-            worker.join(timeout=RELATIVE_JOIN_TIMEOUT_S)
-            if worker.is_alive():
-                return {**result, "state": "idle", "warning": "relative worker still exiting"}
+            return {**result, "state": "idle", "warning": "relative worker still exiting"}
 
         if self._relative_faulted and confirm:
             confirmed = self._confirm_stopped()

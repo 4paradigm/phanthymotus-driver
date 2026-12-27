@@ -473,6 +473,7 @@ def test_stop_receipt_reflects_zero_transmission(action, state, sent):
 @pytest.mark.parametrize("relative", [True, False])
 def test_cancel_precedes_pause_failure(relative):
     d = device()
+    d._relative_worker = None
     d._active_move_stop = threading.Event()
     d._direct_until = time.monotonic() + 1
     with patch.object(d.servo, "pause_locked", side_effect=RuntimeError("pause failed")):
@@ -483,6 +484,31 @@ def test_cancel_precedes_pause_failure(relative):
                 BunkerMiniDevice.dispatch(d, "stop", {})
     assert d._active_move_stop.is_set()
     assert d._direct_until == 0
+
+
+@pytest.mark.parametrize("lifecycle", [True, False])
+@pytest.mark.parametrize("failure", ["stale", "tx"])
+def test_active_move_failed_interruption_latches_even_without_servo(lifecycle, failure):
+    d = bus_device()
+    cancel, error = d._reserve_move("timed", "busy")
+    assert error is None
+    d.can.set_target(.2, 0., lease_s=1.)
+    d.can._transmit_tick()
+    joined = []
+    d._relative_worker = SimpleNamespace(is_alive=lambda: not joined,
+                                        join=lambda timeout: joined.append(timeout))
+    if failure == "stale":
+        d.can._system_state_at -= 10
+    else:
+        d.can._send_motion = lambda vx, wz: False
+    with pytest.raises(RuntimeError, match="feedback stale|transmission failed"):
+        BunkerMiniDevice._stop_relative(d, lifecycle=lifecycle)
+    assert cancel.is_set() and d.servo.stop_failed
+    assert bool(joined) == lifecycle
+    d._release_move("timed")
+    stop, reason = d._reserve_move("next", "busy")
+    assert stop is None and "stop unconfirmed" in reason
+    assert len(d.can._bus.sent) == 1
 
 
 def test_relative_stop_reports_servo_zero_without_second_stop():
