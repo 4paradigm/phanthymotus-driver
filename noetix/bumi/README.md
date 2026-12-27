@@ -368,17 +368,17 @@ position to report, which is a different statement from a position that drifts.
    头部速度端口和 `_head` 来源。Core 的常规帧无需补齐可选声明。若直接在 ROS 帧顶层或
    在 `control_interface` 回显里声明 `frame`、`frame_id`，均须为 `base_link`。
    格式、模式、轴序及线速度、角速度、时间单位不得相互冲突或与本卡不符。
-   容器有 HighController 时默认注册，旧挂载缺
-   `plugins.loco_servo.enabled` 时强制使用 `dry_run=true` 和 `require_standing=true`，
-   启动日志会显示这项覆盖。显式 `enabled: false` 继续关闭。开关只接受布尔值。
-   配置段格式或生效的开关类型有误时会告警并禁用本卡，其他卡片继续加载。
+   容器有 HighController 时默认注册，旧挂载缺 `plugins.loco_servo.enabled` 时同样注册。
+   每次进程启动都使用 `dry_run=true` 和 `require_standing=true`，不会把旧挂载中的
+   `false` 或 `confirm` 当作实控授权。显式 `enabled: false` 继续关闭。开关只接受布尔值。
+   配置段、开关、频率或标定值无效时会告警并禁用本卡，其他卡片继续加载。
    注册和启动容器不会执行移动。
 2. 先保持卡片配置 `dry_run=true`。启动后查看 `info` 的 `topic_in`、`control_interface`
    和 `last`。车身半宽 0.21 m，半长沿用原有前后各 0.12 m 的包络，手臂自然下垂。
    空跑时合法帧增加 `applied`，`published` 应为 0。运行时改开关立即清除旧目标，
    启动、恢复和配置变化同一毫秒内的帧均拒绝，需收到下一毫秒或之后的新帧才重新输出。
-   关闭空跑或姿态保护需显式 `confirm=true`，
-   实机使用应保留姿态保护，事先取得动作授权并核实现场安全。
+   关闭空跑或姿态保护需要操作员单次确认，见下文。实机使用应保留姿态保护，
+   事先取得动作授权并核实现场安全。
    模型只可查询和暂停，恢复、启动、停止和设置由操作员在画布执行。
    Core 在启动或暂停前可能自动下发保存的配置。若被拒绝，MCP 会返回配置错误，
    已运行的速度流会先暂停。若制动也失败，错误同时包含配置拒绝原因和制动异常。
@@ -455,8 +455,46 @@ m/s 与 rad/s）驱动底盘。六轴属于同一个 `base` 组，两类单位�
 姿态门槛是 `workmode == 2`（walking），**每条非零指令都检查**。速度标定仅覆盖腿部行走，
 因此全身行走 `workmode 3` 同样会被拒绝。接线启动时不要求机器人已经站起。
 
-`dry_run` / `rotate_only` / `require_standing` 三个开关在卡片上就能改（`configSchema`），
-**并且立即生效**，不用重新部署。
+#### 保存设置与单次确认
+
+画布保存项 `configSchema` 允许切换 `rotate_only`，只允许开启 `dry_run` 和
+`require_standing`。设置提交后立即生效。Core 可能在启动、暂停、恢复前重放已保存的行，
+因此 `confirm`、`confirmation_id` 和单次设置对象 `config` 只出现在请求定义 `inputSchema` 中。
+模型只可查询和暂停，不能申请标识、放宽保护或恢复运动。
+
+旧版若保存了 `dry_run=false` 或 `require_standing=false`，先在旧共享行和实例设置中
+将两项恢复为 `true` 并保存。旧扁平请求和只带 `confirm=true` 的嵌套请求均不能解除保护。
+先在画布启动空跑，用 `info` 确认输入、方向、速度和姿态。已有实控订阅须先暂停。
+取得当次实控授权后，操作员通过受信任的 MCP 入口向 `loco_servo` 分两次发送
+`tools/call` 请求。以下是请求中的 `arguments`，请勿将它们保存为卡片设置。
+
+第一步，为当前订阅申请一次性确认标识。核对响应中的话题 `input`、开关 `config` 和
+有效期 `expires_in_ms`，此时开关未改变，`info` 也不会返回标识。
+
+```json
+{"action":"request_confirmation","config":{"dry_run":false,"require_standing":true}}
+```
+
+第二步，核对无误后在 30 秒内用返回的 `confirmation_id` 替换占位符，原样提交相同的
+`config`，并在顶层填写布尔值 `confirm:true`。不要混用顶层和嵌套开关。
+
+```json
+{"action":"config","config":{"dry_run":false,"require_standing":true},"confirm":true,"confirmation_id":"<本次响应中的标识>"}
+```
+
+检查回执 `ok=true` 和 `info.dry_run=false`。暂停中的订阅仍须由操作员恢复，只有后续新帧才有资格执行。
+提交一次即作废，失败也须重新申请。再次申请、其他配置请求、启动、暂停、恢复、显式接管、
+故障或停止都会撤销待用标识。标识只防止旧请求被重复使用，不能代替入口身份验证和动作授权。
+恢复空跑可直接发送 `{"action":"config","dry_run":true}`。停止、启动失败或驱动重启后
+恢复空跑和姿态保护。暂停与恢复仍属于同一订阅，若 Core 重放了安全设置，则按重放结果执行。
+
+#### 公共控制器依赖
+
+Bumi 依赖 [#1062](https://github.com/4paradigm/phanthymotus-driver/pull/1062) 中的
+`ControlSink.validate()`、`rearm()`、`reject_raw_bounds=True` 和单调时钟截止时间
+`Outcome.expires_at_ms`。先合入 #1062，再对照主线核对公共控制器、测试与开发文档并复测。
+本卡使用只读预检筛除无效请求，重新接收时保留序号及仲裁历史，按限步前原始速度执行硬限，
+并在发送锁内复核同一次仲裁的截止时间。
 
 #### 标定 `loco_servo`
 

@@ -32,6 +32,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -92,12 +93,37 @@ class FakeLoco:
         self.published.append((round(x, 6), round(y, 6), round(z, 6)))
 
 
+def _offer(card, **settings):
+    result = card.dispatch("request_confirmation", {"config": settings})
+    assert result["ok"] and result["config"] == settings
+    assert result["input"] == card._input_topic and result["expires_in_ms"] == 30_000
+    return {"config": settings, "confirm": True, "confirmation_id": result["confirmation_id"]}
+
+
+def _authorize(card, **settings):
+    return card.dispatch("config", _offer(card, **settings))
+
+
+def _start_manual(card, topic="/nav/cmd"):
+    card._executor = object()
+    with patch.object(card, "_open", return_value=object()), patch.object(card, "_start_repeat"):
+        result = card.dispatch("start", {"input_topic": topic})
+        assert result["state"] == "running" and result["dry_run"]
+
+
 def _card(high_ctrl=None, loco=None, **config):
     config.setdefault("dry_run", False)
-    return loco_servo.LocoServoPlugin(
+    # Live tests explicitly opt in. A mounted YAML file can no longer do so.
+    live = {key: config.pop(key) for key in ("dry_run", "require_standing")
+            if config.get(key) is False}
+    card = loco_servo.LocoServoPlugin(
         config, "bumi", executor=None,
         high_ctrl=high_ctrl if high_ctrl is not None else FakeHighCtrl(),
         loco_plugin=loco)
+    if live:
+        _start_manual(card)
+        assert _authorize(card, **live)["ok"]
+    return card
 
 
 def _command(values, seq=1, stamp_ms=None, ttl_ms=200):
@@ -431,7 +457,7 @@ def test_starting_does_not_depend_on_posture():
     """Starting is a wiring event, not a motion one. Refusing while the robot
     happens to be lying down blocks the whole canvas over a fact that says
     nothing about whether the wiring is right."""
-    card = _card(high_ctrl=FakeHighCtrl(mode=30))
+    card = _card(high_ctrl=FakeHighCtrl(mode=30), dry_run=True)
     result = card.dispatch("start", {"input_topic": "/nav/cmd"})
     assert "workmode" not in (result.get("message") or "")
 
@@ -525,7 +551,7 @@ def test_require_standing_off_skips_the_check_entirely():
 # ── arbitration with the call-shaped cards ───────────────────────────────────
 
 def test_starting_is_refused_while_loco_is_driving():
-    card = _card(loco=FakeLoco(moving=True))
+    card = _card(loco=FakeLoco(moving=True), dry_run=True)
     result = card.dispatch("start", {"input_topic": "/nav/cmd"})
     assert result["state"] == "error"
     assert "stop_move" in result["message"]
@@ -578,7 +604,7 @@ def test_explicit_preemption_refreshes_zero_until_loco_owns_velocity():
 def test_pause_for_explicit_command_reports_whether_it_did_anything():
     """The caller uses the return value to say it preempted something; a card
     that was already idle must not claim it was interrupted."""
-    card = _card(loco=FakeLoco())
+    card = _card(loco=FakeLoco(), dry_run=True)
     assert card.pause_for_explicit_command("x") is False
     card._running = True
     assert card.pause_for_explicit_command("x") is True
@@ -588,8 +614,18 @@ def test_pause_for_explicit_command_reports_whether_it_did_anything():
 # ── the operator's switches, settable at runtime ─────────────────────────────
 
 def test_the_three_toggles_are_declared_in_the_config_schema():
-    schema = _card().get_tool()["configSchema"]["properties"]
-    assert set(schema) == {"dry_run", "rotate_only", "require_standing", "confirm"}
+    tool = _card().get_tool()
+    schema = tool["configSchema"]["properties"]
+    assert set(schema) == {"dry_run", "rotate_only", "require_standing"}
+    for key in ("dry_run", "require_standing"):
+        assert schema[key]["enum"] == [True] and schema[key]["default"] is True
+    request = tool["inputSchema"]
+    assert "request_confirmation" in request["properties"]["action"]["enum"]
+    assert request["properties"]["confirmation_id"]["type"] == "string"
+    assert request["properties"]["confirm"]["type"] == "boolean"
+    assert set(request["properties"]["config"]["properties"]) == set(schema)
+    assert set(request["x-action-params"]) == {"info", "pause"}
+    assert all(not item["params"] for item in request["x-action-params"].values())
     assert all(field["type"] == "boolean" for field in schema.values())
 
 
@@ -610,14 +646,16 @@ def test_dangerous_config_transitions_require_explicit_confirmation():
     assert result["ok"] is False
     assert card._dry_run is True
 
-    result = card.dispatch("config", {"require_standing": False, "confirm": 1})
+    result = card.dispatch("config", {"config": {"require_standing": False}, "confirm": 1})
     assert result["ok"] is False
     assert card._require_standing is True
 
     result = card.dispatch("config", {
-        "dry_run": False, "require_standing": False, "confirm": True,
+        "config": {"dry_run": False, "require_standing": False}, "confirm": True,
     })
-    assert result["ok"] is True
+    assert not result["ok"] and card._dry_run and card._require_standing
+    _start_manual(card)
+    assert _authorize(card, dry_run=False, require_standing=False)["ok"]
     assert card._dry_run is False
     assert card._require_standing is False
 
@@ -628,10 +666,187 @@ def test_clearing_dry_run_hands_a_live_stream_to_the_motors():
     operator's act is the authorisation."""
     loco = FakeLoco()
     card = _card(loco=loco, dry_run=True)
-    card.dispatch("config", {"dry_run": False, "confirm": True})
+    _start_manual(card)
+    assert _authorize(card, dry_run=False)["ok"]
     _sink(card).submit(_command([0.1, 0.0, 0.0, 0.0, 0.0, 0.0]))
     assert len(loco.published) == 1
 
+
+@pytest.mark.parametrize("saved", [
+    {"dry_run": False, "confirm": True},
+    {"dry_run": False, "require_standing": False, "confirm": True},
+    {"require_standing": False},
+    {"dry_run": False},
+    {"config": {"dry_run": False}},
+    {"config": {"dry_run": False, "confirm": True}},
+    {"config": {"dry_run": False}, "confirm": 1},
+    {"config": {"dry_run": False}, "confirm": True, "rotate_only": True},
+    {"config": {"dry_run": "false"}, "confirm": True},
+    {"config": [], "confirm": True},
+])
+def test_bumi_replayed_or_ambiguous_config_cannot_enable_motion(saved, monkeypatch):
+    out = FakeLoco()
+    card = loco_servo.LocoServoPlugin({"dry_run": False, "require_standing": False,
+                                      "confirm": True}, "bumi", object(), FakeHighCtrl(), out)
+    card._open = lambda _: object()
+    card._start_repeat = lambda: None
+    clock = [10000]
+    monkeypatch.setattr(time, "time", lambda: clock[0] / 1000)
+    assert card.dispatch("config", {"confirm": True})["ok"]  # Never remembered.
+    assert not card.dispatch("config", saved)["ok"]
+    assert card.dispatch("start", {"input_topic": "/nav/cmd"})["dry_run"]
+    try:
+        clock[0] += 10
+        assert _deliver(card, [.1, 0, 0, 0, 0, 0])["verdict"] == "APPLIED"
+        info = card._info()
+        assert info["require_standing"] and not info["rotate_only"] and not info["published"]
+    finally:
+        card.stop()
+    assert not out.published
+
+
+@pytest.mark.parametrize("end", ["invalid_start", "open_error", "refused_replay", "stop"])
+def test_bumi_abandoned_authorization_is_not_reused(end):
+    card = _card(loco=FakeLoco(), dry_run=True)
+    card._executor = object()
+    card._start_repeat = lambda: None
+    settings = {"dry_run": False, "require_standing": False}
+    assert not card.dispatch("request_confirmation", {"config": settings})["ok"]
+    assert not card.dispatch("config", {"config": settings, "confirm": True})["ok"]
+    if end == "invalid_start":
+        assert card.dispatch("start", {})["state"] == "error"
+    elif end == "open_error":
+        def fail_open(_topic):
+            raise RuntimeError("subscription failed")
+        card._open = fail_open
+        assert card.dispatch("start", {"input_topic": "/nav/cmd"})["state"] == "error"
+    elif end == "refused_replay":
+        assert not card.dispatch("config", {"confirm": True, "dry_run": False})["ok"]
+    else:
+        assert card.dispatch("stop", {})["state"] == "idle"
+    card._open = lambda _: object()
+    assert card.dispatch("start", {"input_topic": "/nav/cmd"})["dry_run"]
+    assert card._info()["require_standing"]
+    card.stop()
+    assert not card._loco.published
+
+
+
+@pytest.mark.parametrize("age_ms", [29_999, 30_000, 30_001])
+def test_bumi_confirmation_monotonic_expiry_and_consumption(monkeypatch, age_ms, capsys):
+    card = _card(loco=FakeLoco(), dry_run=True)
+    _start_manual(card)
+    now = [1000]
+    monkeypatch.setattr(card, "_clock_ms", lambda: now[0])
+    request = _offer(card, dry_run=False, require_standing=False)
+    assert request["confirmation_id"] not in json.dumps(card.dispatch("info", {}))
+    assert card._dry_run and card._require_standing
+    now[0] += age_ms
+    monkeypatch.setattr(time, "time", lambda: 0.)  # Wall clock rollback cannot extend the offer.
+    result = card.dispatch("config", request)
+    assert result["ok"] is (age_ms < 30_000)
+    assert card._dry_run is card._require_standing is (age_ms >= 30_000)
+    assert not card.dispatch("config", request)["ok"]
+    assert request["confirmation_id"] not in capsys.readouterr().out
+    assert not any(any(v) for v in card._loco.published)
+
+
+@pytest.mark.parametrize("bad", [
+    {"confirm": False}, {"confirm": 1}, {"confirmation_id": None},
+    {"confirmation_id": "old"}, {"confirmation_id": "无效"},
+    {"config": {"dry_run": False, "require_standing": False}},
+    {"config": {"dry_run": False, "rotate_only": False}},
+    {"config": {"dry_run": 0}}, {"dry_run": False},
+])
+def test_bumi_confirmation_mismatch_consumes_offer(bad):
+    card = _card(loco=FakeLoco(), dry_run=True)
+    _start_manual(card)
+    request = _offer(card, dry_run=False)
+    assert not card.dispatch("config", {**request, **bad})["ok"]
+    assert not card.dispatch("config", request)["ok"]
+    assert card._dry_run and card._require_standing and not card._loco.published
+
+
+@pytest.mark.parametrize("event", [
+    "pause", "resume", "preemption", "safe_config", "new_request", "failed_request", "mixed_request",
+    "failed_start", "restart", "different_topic", "new_plugin",
+])
+def test_bumi_confirmation_rejects_unused_offer_after_change(event):
+    card = _card(loco=FakeLoco(), dry_run=True)
+    _start_manual(card)
+    if event == "resume":
+        assert card.dispatch("pause", {})["state"] == "paused"
+    request = _offer(card, dry_run=False, require_standing=False)
+    if event in ("pause", "resume"):
+        card.dispatch(event, {})
+    elif event == "preemption":
+        assert card.pause_for_explicit_command()
+    elif event == "safe_config":
+        assert card.dispatch("config", {"dry_run": True})["ok"]
+    elif event == "new_request":
+        other = _offer(card, **request["config"])
+        assert other["confirmation_id"] != request["confirmation_id"]
+    elif event == "failed_request":
+        assert not card.dispatch("request_confirmation", {"config": {}})["ok"]
+    elif event == "mixed_request":
+        assert not card.dispatch("request_confirmation", request)["ok"]
+    elif event == "failed_start":
+        assert card.dispatch("start", {})["state"] == "error"
+    else:
+        assert card.dispatch("stop", {})["state"] == "idle"
+        if event == "new_plugin":
+            card = _card(loco=FakeLoco(), dry_run=True)
+        _start_manual(card, "/nav/other" if event == "different_topic" else "/nav/cmd")
+    assert not card.dispatch("config", request)["ok"]
+    assert card._dry_run and card._require_standing and not card._loco.published
+
+
+def test_bumi_confirmation_exact_replay_stays_safe_after_stop():
+    card = _card(loco=FakeLoco(), dry_run=True)
+    _start_manual(card)
+    request = _offer(card, dry_run=False, require_standing=False)
+    assert card.dispatch("config", request)["ok"]
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert not card.dispatch("config", request)["ok"]
+    _start_manual(card, "/nav/other")
+    assert not card.dispatch("config", request)["ok"]
+    assert card._dry_run and card._require_standing
+    assert not any(any(v) for v in card._loco.published)
+
+
+def test_bumi_confirmation_live_stream_needs_pause_and_fresh_frame(navi_stream):
+    card, clock = navi_stream
+    assert not card.dispatch("request_confirmation", {"config": {"require_standing": False}})["ok"]
+    assert card.dispatch("pause", {})["state"] == "paused"
+    assert _authorize(card, require_standing=False)["state"] == "paused"
+    assert not card._require_standing and card._paused
+    assert card.dispatch("resume", {})["state"] == "running"
+    assert _deliver(card, [.1, 0, 0, 0, 0, 0])["verdict"] == "REJECTED"
+    assert not any(any(v) for v in card._loco.published)
+    clock[0] += 1
+    _deliver(card, [.1, 0, 0, 0, 0, 0], seq=2)
+    assert card._loco.published[-1][0] > 0
+
+
+def test_bumi_confirmation_only_one_concurrent_commit_while_paused():
+    card = _card(loco=FakeLoco(), dry_run=True)
+    _start_manual(card)
+    assert card.dispatch("pause", {})["state"] == "paused"
+    request = _offer(card, dry_run=False)
+    ready = threading.Barrier(2)
+    commits = []
+
+    def submit():
+        ready.wait(timeout=1)
+        commits.append(card.dispatch("config", request)["ok"])
+
+    workers = [threading.Thread(target=submit) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(1)
+    assert sorted(commits) == [False, True]
+    assert card._paused and not any(any(v) for v in card._loco.published)
 
 
 def test_enabling_dry_run_stops_the_chassis_before_disabling_output():
@@ -649,7 +864,7 @@ def test_enabling_dry_run_stops_the_chassis_before_disabling_output():
 
 def test_resume_refuses_while_explicit_loco_move_owns_the_chassis():
     loco = FakeLoco(moving=True)
-    card = _card(loco=loco)
+    card = _card(loco=loco, dry_run=True)
     card._running = True
     assert card.pause_for_explicit_command("loco.move") is True
     assert card.set_explicit_velocity_owner(True) is True
@@ -674,7 +889,7 @@ def test_stop_cancels_a_start_blocked_while_opening():
         def destroy_node(self):
             self.destroyed = True
 
-    card = _card(loco=FakeLoco())
+    card = _card(loco=FakeLoco(), dry_run=True)
     card._executor = Executor()
     opened, release = threading.Event(), threading.Event()
     node = Node()
@@ -690,6 +905,7 @@ def test_stop_cancels_a_start_blocked_while_opening():
         target=lambda: result.append(card.dispatch("start", {"input_topic": "/nav/cmd"})))
     worker.start()
     assert opened.wait(timeout=1)
+    assert not card.dispatch("request_confirmation", {"config": {"dry_run": False}})["ok"]
     assert card.dispatch("stop", {}) == {"state": "idle"}
     release.set()
     worker.join(timeout=1)
@@ -728,7 +944,7 @@ def test_config_only_touches_keys_that_were_sent():
 def test_config_ignores_keys_that_are_not_toggles():
     """`config` and `start` share an argument dict, so an unfiltered assignment
     would turn a stray `input_topic` into an attribute."""
-    card = _card()
+    card = _card(dry_run=True)
     card.dispatch("config", {"input_topic": "/x", "action": "config",
                              "dry_run": True})
     assert card._dry_run is True and card._input_topic == ""
@@ -908,7 +1124,7 @@ def test_repeat_publish_cannot_outlive_explicit_pause():
 @pytest.fixture
 def navi_stream(monkeypatch):
     """Use the production start, sink and callback with a manual 50 Hz clock."""
-    card = _card(loco=FakeLoco())
+    card = _card(loco=FakeLoco(), dry_run=True)
     clock = [10000]
     monkeypatch.setattr(time, "time", lambda: clock[0] / 1000)
     monkeypatch.setattr(card, "_clock_ms", lambda: clock[0])
@@ -917,6 +1133,7 @@ def navi_stream(monkeypatch):
     card._start_repeat = lambda: None
     result = card.dispatch("start", {"input_topics": ["/nav/cmd"]})
     assert result["state"] == "running"
+    assert _authorize(card, dry_run=False)["ok"]
     assert result["topic_in"] == card._info()["topic_in"] == [
         {"topic": "/nav/cmd", "format": "control/velocity"}]
     clock[0] += 10
@@ -938,7 +1155,7 @@ def _deliver(card, values, seq=1, **overrides):
     {"input_topic": 5},
 ])
 def test_navi_bad_wiring_has_no_side_effects(args):
-    card = _card(loco=FakeLoco())
+    card = _card(loco=FakeLoco(), dry_run=True)
     card._executor = object()
     card._open = lambda _topic: pytest.fail("unexpected subscription")
     assert card.dispatch("start", args)["state"] == "error"
@@ -998,7 +1215,7 @@ def test_navi_dry_run_config_and_resume_do_not_replay_queued_frames(navi_stream)
     clock[0] += 10
     _deliver(card, twist)
     assert any(card._target) and not card._loco.published
-    assert card.dispatch("config", {"dry_run": False, "confirm": True})["ok"]
+    assert _authorize(card, dry_run=False)["ok"]
     assert not any(card._target)
     assert _deliver(card, twist, 2)["verdict"] == "REJECTED"
     clock[0] += 10
@@ -1030,7 +1247,8 @@ def test_navi_no_late_callback_or_stop_output_during_explicit_ownership(navi_str
 
 def test_navi_send_failure_is_latched_until_successful_stop(navi_stream, monkeypatch):
     card, clock = navi_stream
-    assert card.dispatch("config", {"require_standing": False, "confirm": True})["ok"]
+    assert card.dispatch("config", {"dry_run": True})["ok"]
+    assert _authorize(card, dry_run=False, require_standing=False)["ok"]
     clock[0] += 10
     publish = card._loco.publish_velocity
     def fail(*args):
@@ -1045,6 +1263,7 @@ def test_navi_send_failure_is_latched_until_successful_stop(navi_stream, monkeyp
     assert "offline" in result["output_fault"] and result["state"] == "error"
     for key in ("dry_run", "require_standing", "rotate_only"):
         assert not card.dispatch("config", {key: False, "confirm": True})["ok"]
+        assert not card.dispatch("config", {"config": {key: False}, "confirm": True})["ok"]
     assert card.dispatch("start", {"input_topic": "/nav/cmd"})["state"] == "error"
     monkeypatch.setattr(card._loco, "publish_velocity", publish)
     assert card.dispatch("resume", {})["state"] == "error"
@@ -1100,7 +1319,7 @@ def test_navi_failed_preemption_cannot_transfer_or_forget_fault(navi_stream, mon
 
 
 def test_navi_failed_repeater_start_removes_subscription(monkeypatch):
-    card = _card(loco=FakeLoco())
+    card = _card(loco=FakeLoco(), dry_run=True)
     destroyed = []
     card._executor = SimpleNamespace(remove_node=lambda n: destroyed.append("removed"))
     node = SimpleNamespace(destroy_node=lambda: destroyed.append("destroyed"))
@@ -1179,7 +1398,7 @@ def test_navi_repeat_brakes_once_before_an_unsafe_refresh(navi_stream, cause, re
 
 
 def test_navi_failed_stop_releases_ros_and_running_worker(monkeypatch):
-    card = _card(loco=FakeLoco())
+    card = _card(loco=FakeLoco(), dry_run=True)
     removed, destroyed, attempts = [], [], []
     def remove(node):
         removed.append(node)
@@ -1188,6 +1407,7 @@ def test_navi_failed_stop_releases_ros_and_running_worker(monkeypatch):
     card._executor = SimpleNamespace(remove_node=remove)
     card._open = lambda topic: node
     assert card.dispatch("start", {"input_topic": "/nav/cmd"})["state"] == "running"
+    assert _authorize(card, dry_run=False)["ok"]
     thread = card._repeat_thread
     def fail(*target):
         if threading.current_thread() is not thread:
@@ -1332,7 +1552,7 @@ def test_bumi_rearm_same_ms_rollback_and_replay(navi_stream):
 
 
 def test_bumi_stop_retires_real_repeat_worker_during_blocked_mode_read(monkeypatch):
-    card = _card(loco=FakeLoco())
+    card = _card(loco=FakeLoco(), dry_run=True)
     card._executor = object()
     card._open = lambda _: object()
     reading, release, stopped = (threading.Event() for _ in range(3))
@@ -1343,6 +1563,7 @@ def test_bumi_stop_retires_real_repeat_worker_during_blocked_mode_read(monkeypat
         return loco_servo.WALKING_MODE
     monkeypatch.setattr(card._high_ctrl, "get_mode", slow_repeat_mode)
     assert card.dispatch("start", {"input_topic": "/nav/cmd"})["state"] == "running"
+    assert _authorize(card, dry_run=False)["ok"]
     worker = card._repeat_thread
     reader = card._mode_thread
     result = []
@@ -1377,7 +1598,7 @@ def test_bumi_stop_retires_real_repeat_worker_during_blocked_mode_read(monkeypat
 
 
 def test_bumi_watchdog_brakes_during_hung_refresh_without_another_frame(monkeypatch):
-    card = _card(loco=FakeLoco())
+    card = _card(loco=FakeLoco(), dry_run=True)
     card._executor = object()
     card._open = lambda _: object()
     reading, release, returned, braked = (threading.Event() for _ in range(4))
@@ -1398,6 +1619,7 @@ def test_bumi_watchdog_brakes_during_hung_refresh_without_another_frame(monkeypa
     monkeypatch.setattr(card._high_ctrl, "get_mode", mode)
     monkeypatch.setattr(card._loco, "publish_velocity", record)
     assert card.dispatch("start", {"input_topic": "/nav/cmd"})["state"] == "running"
+    assert _authorize(card, dry_run=False)["ok"]
     try:
         time.sleep(.005)
         _deliver(card, [.1, 0, 0, 0, 0, 0], ttl_ms=200)
@@ -1416,7 +1638,7 @@ def test_bumi_watchdog_brakes_during_hung_refresh_without_another_frame(monkeypa
 
 
 def test_bumi_serial_ros_callbacks_do_not_queue_zero_behind_slow_mode(monkeypatch):
-    card = _card(loco=FakeLoco())
+    card = _card(loco=FakeLoco(), dry_run=True)
     card._executor = object()
     card._open = lambda _: object()
     reading, release, zero_done = (threading.Event() for _ in range(3))
@@ -1436,6 +1658,7 @@ def test_bumi_serial_ros_callbacks_do_not_queue_zero_behind_slow_mode(monkeypatc
         _deliver(card, [0] * 6, 32)
         zero_done.set()
     assert card.dispatch("start", {"input_topic": "/nav/cmd"})["state"] == "running"
+    assert _authorize(card, dry_run=False)["ok"]
     time.sleep(.005)
     executor = threading.Thread(target=serial_callbacks)
     executor.start()
@@ -1458,7 +1681,7 @@ def test_bumi_serial_ros_callbacks_do_not_queue_zero_behind_slow_mode(monkeypatc
 
 
 def test_bumi_watchdog_start_failure_does_not_orphan_mode_worker(monkeypatch):
-    card = _card(loco=FakeLoco())
+    card = _card(loco=FakeLoco(), dry_run=True)
     card._executor = object()
     card._open = lambda _: object()
     start = threading.Thread.start

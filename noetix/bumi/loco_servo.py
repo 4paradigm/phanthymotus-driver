@@ -52,6 +52,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import secrets
 import threading
 import time
 
@@ -137,6 +138,7 @@ MAX_OBS_AGE_MS = 500
 # Producers must share Unix time. No measured positive skew budget exists
 # for this chassis; accepting a future stamp would extend its motion lease.
 FUTURE_TOLERANCE_MS = 0
+CONFIRMATION_TTL_MS = 30_000
 
 # Scheduling target from the vendor example, not a guaranteed publish rate.
 # Every live refresh with posture protection needs a new workmode sample.
@@ -149,10 +151,6 @@ PROTECTION_MODE = 26
 
 # The largest normalised value the SDK takes on any axis.
 FULL_SCALE = 1.0
-
-
-class ServoSwitchError(ValueError):
-    """A malformed on/off setting should disable only the streaming card."""
 
 
 class CalibrationError(ValueError):
@@ -174,8 +172,10 @@ class Calibration:
         for key, default in DEFAULTS.items():
             raw = config.get(key, default)
             try:
+                if isinstance(raw, bool):
+                    raise TypeError
                 value = float(raw)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 raise CalibrationError(f"loco_servo.{key} must be a number, got {raw!r}")
             if not math.isfinite(value):
                 raise CalibrationError(
@@ -359,23 +359,25 @@ class LocoServoPlugin:
         self._loco = loco_plugin
         config = plugin_config or {}
 
-        self._expected_hz = float(config.get("expected_hz", DEFAULT_EXPECTED_HZ))
+        rate = config.get("expected_hz", DEFAULT_EXPECTED_HZ)
+        try:
+            if isinstance(rate, bool):
+                raise TypeError
+            self._expected_hz = float(rate)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("loco_servo.expected_hz must be a number") from exc
         if not 0 < self._expected_hz <= MAX_HZ:
             raise ValueError(f"loco_servo.expected_hz must be in (0, {MAX_HZ}]")
 
-        # **Defaults to on, unlike R1's.** Bumi's velocity conversion has been
-        # measured, but a newly wired visual-policy pipeline can still have a
-        # reversed axis or an unexpected target. The first connection therefore
-        # observes the metric-to-stick commands before enabling hardware output.
-        # Flip it off at runtime once directions and magnitudes are verified.
+        # Neither settings from disk nor an old saved confirmation authorize
+        # live control. Validate old switches before forcing safe boot values.
         for key in self._TOGGLES:
             if key in config and type(config[key]) is not bool:
-                raise ServoSwitchError(f"loco_servo.{key} must be a boolean")
-        self._dry_run = config.get("dry_run", True)
-        # Whether a command requires the robot to be walking. Checked per
-        # command rather than at start — see `_posture_problem`. Configurable
-        # only because a bench with no legs attached cannot reach workmode 2.
-        self._require_standing = bool(config.get("require_standing", True))
+                raise ValueError(f"loco_servo.{key} must be a boolean")
+        if (any(k in config for k in ("confirm", "confirmation_id", "config"))
+                or any(config.get(k) is False for k in self._PROTECTIONS)):
+            print("[loco_servo] 忽略持久化实控授权，启动使用 dry_run=true、require_standing=true")
+        self._restore_protections()
         # Turn in place only: vx and vy are zeroed before they reach the SDK.
         #
         # A deliberate restriction of the robot, not a rejection of the policy —
@@ -477,11 +479,21 @@ class LocoServoPlugin:
                 "type": "object",
                 "properties": {
                     "action": {"type": "string",
-                               "enum": ["start", "stop", "pause", "resume", "info", "config"]},
+                               "enum": ["start", "stop", "pause", "resume", "info", "config",
+                                        "request_confirmation"]},
                     "input_topic": {"type": "string",
                                     "description": "control/velocity 指令流话题"},
                     "input_topics": {"type": "array", "items": {"type": "string"},
                                      "minItems": 1, "maxItems": 1},
+                    "config": {
+                        "type": "object", "additionalProperties": False,
+                        "properties": {key: {"type": "boolean"} for key in self._TOGGLES},
+                        "description": "操作员本次 config 调用的设置，不写入卡片保存项。",
+                    },
+                    "confirm": {"type": "boolean",
+                                "description": "仅本次 config 请求可确认关闭空跑或姿态保护。"},
+                    "confirmation_id": {"type": "string",
+                                        "description": "操作员在本次订阅中为相同 config 取得的一次性标识。"},
                 },
                 "required": ["action"],
                 # Core expands these into model-callable functions. Only the
@@ -498,23 +510,14 @@ class LocoServoPlugin:
             },
             "topic_in": [{"format": "control/velocity",
                           "desc": "motus.control/1 twist，6 维 [vx,vy,vz,wx,wy,wz]"}],
-            # Three switches deciding **how much of a command reaches the
-            # motors**. They are settable at runtime rather than only in
-            # `config.yaml`, because `dry_run` is what an operator reaches for in
-            # the second before a new policy is tried on a real robot, not after
-            # a redeploy.
+            # Core persists and automatically replays these fields. Keep
+            # operator-only settings and confirmation out of this object.
             "configSchema": {
                 "type": "object",
                 "properties": {
                     "dry_run": {
-                        "type": "boolean",
-                        # On for the first visual-policy connection. See
-                        # `__init__` — a form may submit this default even when
-                        # an operator did not touch the field.
-                        "default": True,
-                        "description": "空跑：照常接收、检查、计数，但不调用 SDK —— "
-                                       "机器人不会动。Bumi 的速度已完成标定；首次连接"
-                                       "视觉策略时仍先核对它想发什么",
+                        "type": "boolean", "enum": [True], "default": True,
+                        "description": "保存项只能开启空跑。检查并计数，不发送底盘速度。",
                     },
                     "rotate_only": {
                         "type": "boolean",
@@ -523,24 +526,21 @@ class LocoServoPlugin:
                                        "保留 vyaw。场地窄或只想验转向时用",
                     },
                     "require_standing": {
-                        "type": "boolean",
-                        "default": True,
-                        "description": "要求机器人处于 workmode=2（walking）才执行"
-                                       "指令。关掉它只在没有接腿的台架上有意义",
-                    },
-                    "confirm": {
-                        "type": "boolean",
-                        "description": "仅在关闭空跑或关闭姿态保护时传 true，确认允许"
-                                       "真实底盘输出或移除姿态门",
+                        "type": "boolean", "enum": [True], "default": True,
+                        "description": "保存项只能开启姿态保护，每次非零输出要求 workmode=2。",
                     },
                 },
             },
         }
 
     def dispatch(self, action: str, args: dict):
+        if action == "request_confirmation":
+            return self._config(args, request_confirmation=True)
         if action == "config":
             with self._lock:
                 result = self._config(args)
+                if not result["ok"] and not self._running:
+                    self._restore_protections()
                 # Core replays saved config before pause too. If that fails,
                 # the following pause won't reach this driver.
                 if not result["ok"] and self._running and not self._paused:
@@ -552,7 +552,14 @@ class LocoServoPlugin:
                     result["state"] = brake["state"]
                 return result
         if action == "start":
-            return self._start(args)
+            with self._lock:
+                self._confirmation = None
+            result = self._start(args)
+            if result["state"] == "error":
+                with self._lock:
+                    if not self._running:
+                        self._restore_protections()
+            return result
         if action == "stop":
             return self._stop()
         if action == "pause":
@@ -567,9 +574,15 @@ class LocoServoPlugin:
     # Named rather than "whatever arrived": `config` and `start` share an
     # argument dict on this card, so an unfiltered assignment would let a stray
     # `input_topic` or `action` become an attribute.
-    _TOGGLES = ("dry_run", "rotate_only", "require_standing")
+    _PROTECTIONS = ("dry_run", "require_standing")
+    _TOGGLES = (*_PROTECTIONS, "rotate_only")
 
-    def _config(self, args: dict) -> dict:
+    def _restore_protections(self):
+        """A stopped or failed stream cannot authorize a subsequent start."""
+        self._dry_run = self._require_standing = True
+        self._confirmation = None
+
+    def _config(self, args: dict, *, request_confirmation=False) -> dict:
         """Apply the operator's switches, **including while streaming**.
 
         Taking effect only at the next `start` is the tempting implementation
@@ -590,28 +603,52 @@ class LocoServoPlugin:
         """
         changed = {}
         with self._lock:
+            # Every attempt consumes the previous offer, even on malformed
+            # input or a failed brake. Never expose the ID in info or logs.
+            offer, self._confirmation = self._confirmation, None
             if self._stopping:
                 return {"ok": False, "state": "error", "error": "正在停止"}
-            if any(key in args and type(args[key]) is not bool for key in self._TOGGLES):
+            # Old tool caches can replay confirm=true or an entire nested
+            # request. Require a new, session-bound offer for each relaxation.
+            transient = "config" in args
+            settings = args.get("config", args)
+            if transient and (not isinstance(settings, dict)
+                              or any(k not in self._TOGGLES for k in settings)
+                              or any(k in args for k in self._TOGGLES)):
+                return {"ok": False, "state": "error",
+                        "error": "config 必须为开关对象，不可与顶层开关混用"}
+            if any(key in settings and type(settings[key]) is not bool for key in self._TOGGLES):
                 return {"ok": False, "state": "error", "error": "开关必须为布尔值"}
             # Tightening protection cannot clear a brake failure. No switch
             # may be relaxed, even with confirm, until stop reaches the SDK.
             if self._output_fault and any(
-                    args.get(key) is False and getattr(self, f"_{key}")
+                    settings.get(key) is False and getattr(self, f"_{key}")
                     for key in self._TOGGLES):
                 return {"ok": False, "state": "error", "error": self._output_fault}
-            dangerous_transition = (
-                ("dry_run" in args and self._dry_run and not bool(args["dry_run"]))
-                or ("require_standing" in args and self._require_standing
-                    and not bool(args["require_standing"]))
-            )
-            if dangerous_transition and args.get("confirm") is not True:
-                return {"ok": False, "state": self._stream_state(),
-                        "error": "关闭空跑或姿态保护需要 confirm=true"}
+            relax = any(settings.get(key) is False for key in self._PROTECTIONS)
+            if request_confirmation or relax:
+                if (not transient or not relax or not self._running or self._sub_node is None
+                        or self._sink is None or self._output_fault or self._explicit_velocity_owner
+                        or not (self._dry_run or self._paused) or self._chassis_conflict()):
+                    return {"ok": False, "state": self._stream_state(),
+                            "error": "请先启动空跑或暂停当前订阅，使用 request_confirmation 为本次 config 申请确认"}
+                if request_confirmation:
+                    if "confirmation_id" in args or "confirm" in args:
+                        return {"ok": False, "state": self._stream_state(),
+                                "error": "申请确认时只提供本次 config，核对后再单独确认"}
+                    identifier = secrets.token_urlsafe(24)
+                    self._confirmation = (identifier, self._clock_ms() + CONFIRMATION_TTL_MS,
+                                          self._lifecycle_token, dict(settings))
+                    return {"ok": True, "state": self._stream_state(), "input": self._input_topic,
+                            "confirmation_id": identifier, "expires_in_ms": CONFIRMATION_TTL_MS,
+                            "config": dict(settings)}
+                if not self._valid_confirmation(offer, args, settings):
+                    return {"ok": False, "state": self._stream_state(),
+                            "error": "需要本订阅相同 config 的有效一次性 confirmation_id 和 confirm=true"}
             for key in self._TOGGLES:
-                if key not in args:
+                if key not in settings:
                     continue
-                new = args[key]
+                new = settings[key]
                 attr = f"_{key}"
                 old = getattr(self, attr)
                 if old != new:
@@ -632,6 +669,15 @@ class LocoServoPlugin:
             print(f"[loco_servo] config changed while {state}: "
                   + ", ".join(f"{k}={v}" for k, v in changed.items()), flush=True)
         return result
+
+    def _valid_confirmation(self, offer, args, settings):
+        if offer is None or args.get("confirm") is not True:
+            return False
+        expected_id, expires_at_ms, session, requested = offer
+        supplied = args.get("confirmation_id")
+        return (session == self._lifecycle_token and self._clock_ms() < expires_at_ms
+                and requested == settings and isinstance(supplied, str)
+                and supplied.isascii() and secrets.compare_digest(supplied, expected_id))
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -766,6 +812,7 @@ class LocoServoPlugin:
         pause here has to command zero, and keep commanding it.
         """
         with self._lock:
+            self._confirmation = None
             if self._output_fault and (not halted or not self._running):
                 return {"state": "error", "message": self._output_fault}
             if not self._running:
@@ -800,6 +847,7 @@ class LocoServoPlugin:
             if self._stopping:
                 return {"state": "error", "message": "正在停止，请等待当前操作完成"}
             if not self._running and not self._output_fault:
+                self._restore_protections()
                 return {"state": "idle"}
             self._paused = True
             self._stopping = True
@@ -807,6 +855,7 @@ class LocoServoPlugin:
             # Disconnect even if braking fails. Only a successful explicit
             # stop clears the fault and lets a new stream take ownership.
             stopped = self._hold(retry_fault=True)
+            self._restore_protections()
             self._running = False
             self._lifecycle_token += 1
             node = self._sub_node
@@ -980,6 +1029,7 @@ class LocoServoPlugin:
         Returns whether this card was actually running, so the caller can say so.
         """
         with self._lock:
+            self._confirmation = None
             if not self._running or self._paused or self._output_fault:
                 return False
             self._paused = True
@@ -1002,6 +1052,7 @@ class LocoServoPlugin:
         and motion commands from interleaving on the shared controller.
         """
         with self._lock:
+            self._confirmation = None
             if not self._paused or (owned and self.handoff_problem()):
                 return False
             self._explicit_velocity_owner = bool(owned)
@@ -1129,6 +1180,7 @@ class LocoServoPlugin:
     def _contract_problem(self, command):
         # A ROS String publisher can bypass the canvas format negotiation.
         # Core's head channel uses the same twist schema as a chassis command.
+        # Its suffix is a wiring convention, supplementary to the field checks.
         if command["source"].strip().casefold().endswith("_head"):
             return Outcome(Verdict.REJECTED, "头部指令不能接到底盘，请连接底盘速度输出")
         interface = command.get("control_interface", {})
@@ -1319,6 +1371,7 @@ class LocoServoPlugin:
                 # Do not leave a live subscription with a dead mode worker.
                 with self._lock:
                     if generation == self._motion_generation and sink is self._sink:
+                        self._confirmation = None
                         self._paused = True
                         self._hold()
                         self._last_command = {"verdict": "REJECTED", "reason": str(exc), "at": time.time()}
@@ -1432,6 +1485,7 @@ class LocoServoPlugin:
             self._sdk_errors += 1
             self._target = (0., 0., 0.)
             self._paused = True
+            self._confirmation = None
             self._output_fault = f"底盘发送失败，请检查并停止后重新启动: {exc}"
             # Logged on the transition and every hundredth after: at 50 Hz a
             # line per command buries every other log the robot produces, and

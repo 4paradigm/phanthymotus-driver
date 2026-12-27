@@ -154,18 +154,16 @@ class BumiDeviceBundle:
         elif type(servo_cfg.get("enabled", True)) is not bool:
             print("[bundle] loco_servo.enabled 必须为布尔值，已禁用该卡片")
         elif servo_cfg.get("enabled", True) and high_ctrl is not None:
-            from loco_servo import LocoServoPlugin, ServoSwitchError
+            from loco_servo import LocoServoPlugin
             if "enabled" not in servo_cfg:
-                # Legacy mounts without enabled never registered this card.
-                # Deliberately override even explicit false values on first
-                # registration, so migration cannot silently enable motion.
-                servo_cfg = {**servo_cfg, "dry_run": True, "require_standing": True}
+                # The constructor enforces both protections for every mount.
                 print("[bundle] 缺少 loco_servo.enabled，使用 dry_run=true、require_standing=true")
             try:
                 # Both paths share the loco lock/rate limiter when enabled.
                 servo = LocoServoPlugin(servo_cfg, namespace, executor, high_ctrl,
                                         loco_plugin=loco_plugin)
-            except ServoSwitchError as exc:
+            except ValueError as exc:
+                # Includes rate, calibration and descriptor validation errors.
                 print(f"[bundle] {exc}，已禁用该卡片")
             else:
                 self._plugins.append(servo)
@@ -366,7 +364,7 @@ def make_handler():
                 elif method == "tools/call":
                     name   = params.get("name", "")
                     args   = params.get("arguments") or {}
-                    servo_config = name == "loco_servo" and args.get("action") == "config"
+                    servo_config = name == "loco_servo" and args.get("action") in ("config", "request_confirmation")
                     result = _bundle.dispatch(name, args)
                     if result is None:
                         err(-32601, f"Unknown tool: {name}")

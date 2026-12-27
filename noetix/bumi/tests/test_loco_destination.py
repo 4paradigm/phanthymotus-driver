@@ -1681,8 +1681,14 @@ def test_failed_servo_zero_blocks_explicit_move_but_not_manual_stop(monkeypatch)
 
     ctrl = FakeHighCtrl()
     loco = device.LocoPlugin({}, 'robot', None, ctrl)
-    servo = LocoServoPlugin({"dry_run": False}, '', None, ctrl, loco)
-    servo._running = True
+    servo = LocoServoPlugin({}, '', object(), ctrl, loco)
+    servo._open = lambda _: object()
+    servo._start_repeat = lambda: None
+    assert servo.dispatch("start", {"input_topic": "/nav/cmd"})["dry_run"]
+    settings = {"dry_run": False}
+    offer = servo.dispatch("request_confirmation", {"config": settings})
+    assert servo.dispatch("config", {"config": settings, "confirm": True,
+                                     "confirmation_id": offer["confirmation_id"]})["ok"]
     calls = []
     def fail_zero(*args):
         calls.append(args)
