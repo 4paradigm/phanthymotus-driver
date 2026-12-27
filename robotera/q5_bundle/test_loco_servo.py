@@ -385,6 +385,21 @@ def test_head_stream_failed_brake_retains_lock_and_fault(rig):
     assert not p.dispatch("resume", {})["ok"]
 
 
+def test_dry_run_expiry_keeps_subscription_without_braking(rig):
+    p = start(rig, dry_run=True)
+    receiver = p.receiver
+    p._accept(message(rig.time))
+    assert p.simulated == 1
+    rig.time += 200
+    p._tick()
+    assert p.refused == 1 and "超过有效期" in p.reason
+    assert p.dispatch("info", {})["state"] == "running"
+    assert p.receiver is receiver and receiver is not None
+    assert not rig.writes and rig.base.servo_owner is None
+    assert p.dispatch("pause", {})["state"] == "paused"
+    assert p.receiver is None and not rig.writes
+
+
 def test_dry_run_and_disallowed_live_switch(rig):
     p = rig.plugin
     assert p.dispatch("start", {"input_topic": "/one"})["dry_run"]
