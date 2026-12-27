@@ -585,14 +585,19 @@ class LocoPlugin:
         self.servo_feedback = feedback
 
     def _stop_locked(self, *, damp=False):
+        pending = self.stop_failed or self._unconfirmed_move or self._move_token is not None
         if self._move_token is not None:
             self._move_token.set()
             self._move_token = None
-        self.stop_failed = self._unconfirmed_move = True
         self._stop_blocked = (self.servo_feedback.stop_block_reason
                               if not damp and self.servo_feedback is not None else None)
         if self._stop_blocked:
+            # A refused idle stop sent no RPC. Preserve an outstanding move
+            # or earlier failed brake, but do not invent a new pending stop.
+            if pending:
+                self.stop_failed = self._unconfirmed_move = True
             return -1  # StopMove can itself release a stand lock.
+        self.stop_failed = self._unconfirmed_move = True
         if damp and self.servo_feedback is not None:
             self.servo_feedback.begin_damp()
         ret = self._proxy.Damp() if damp else self._proxy.StopMove()
@@ -979,6 +984,9 @@ class ObstaclesAvoidPlugin:
     """Go2 dedicated obstacle avoidance — velocity/incremental/absolute position control with auto-avoidance."""
     PREFIX = "obstacles_avoid"
     BASE_SAFE_ACTIONS = ("start", "stop", "info", "get_status")
+    HANDOFF = ("交还前其他底盘操作受限。确认停稳且两路新反馈有效后，"
+               "仅由原实例操作员用最新 claim_id 明确调用 release_control，模型不得代为交还。")
+    UNKNOWN = "接管未确认，禁止补发接管或代为交还，请由操作员现场核实控制权。"
 
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy):
         self._proxy = rpc_proxy
@@ -999,7 +1007,7 @@ class ObstaclesAvoidPlugin:
         if not self._claimed:
             return None
         receipt = self._last_release_control or self._last_take_control
-        return receipt["message"] if receipt else "已请求避障移动，尚无控制权释放回执"
+        return receipt["message"] if receipt else "已请求避障移动，" + self.UNKNOWN
 
     @staticmethod
     def _refuse(reason):
@@ -1018,9 +1026,9 @@ class ObstaclesAvoidPlugin:
             detail = f"返回 {code}" if type(code) is int else "返回码无效"
         ret = code if type(code) is int else -1
         if ret == 0:
-            message = "避障接管已确认，尚无控制权释放回执"
+            message = "避障接管已确认，尚无控制权释放回执。" + self.HANDOFF
         else:
-            message = f"避障接管未确认，OA_UseRemoteCommandFromApi {detail}，控制权未知"
+            message = f"OA_UseRemoteCommandFromApi {detail}，控制权未知。避障" + self.UNKNOWN
         self._last_take_control = {"ret": ret, "api_control": True if ret == 0 else None,
                                    "claim_id": self._claim_id, "message": message}
         return self._last_take_control.copy()
@@ -1081,7 +1089,9 @@ class ObstaclesAvoidPlugin:
             "name": "obstacles_avoid",
             "type": "actuator",
             "multiInstance": False,
-            "description": "Go2 obstacle avoidance — move with intelligent collision avoidance. Supports velocity, incremental position, and absolute position control. Must call take_control before API movement.",
+            "description": ("Go2 避障。未安排操作员交还时禁止接管或移动。"
+                            "移动前须核实 take_control 返回 ret=0 且 api_control=true。"
+                            + self.HANDOFF),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1156,7 +1166,10 @@ class ObstaclesAvoidPlugin:
             try:
                 if action == "take_control":
                     return self._take_control()
-                return {**self._move(action, args), "claim_id": self._claim_id}
+                result = self._move(action, args)
+                confirmed = self._last_take_control and self._last_take_control["api_control"] is True
+                return {**result, "claim_id": self._claim_id,
+                        "message": "移动回执不证明已停稳。" + (self.HANDOFF if confirmed else self.UNKNOWN)}
             finally:
                 self._activity = time.monotonic()
         finally:

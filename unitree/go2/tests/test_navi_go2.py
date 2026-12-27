@@ -82,7 +82,9 @@ def rig(monkeypatch, request):
     mode.CheckMode.return_value = (0, {"form": "0", "name": "mcf"})
     monkeypatch.setattr(servo, "_clients", Mock(return_value=(sdk, mode)))
     watch = servo.LocoServo._watch
-    app = bundle(main)
+    # This fixture exercises the explicitly authorised simulation, including
+    # all live-path rejection tests. Default and old mounts are tested below.
+    app = bundle(main, loco_servo={"allow_live": True})
     app._rpc_proxy.StopMove.return_value = app._rpc_proxy.Move.return_value = 0
     card = app._servo
     if getattr(request, "param", None) != "watchdog":
@@ -145,10 +147,11 @@ def send(r, vx=.3, wz=0., node=None, **changes):
 def test_registration_defaults_and_disabled(rig):
     r = rig
     cfg = yaml.safe_load((ROOT / "config.yaml").read_text())["plugins"]
-    assert cfg["loco_servo"] == {"enabled": True, "dry_run": True, "rotate_only": False}
+    assert cfg["loco_servo"] == {"enabled": True, "allow_live": False,
+                                 "dry_run": True, "rotate_only": False}
     assert "loco_servo" in {t["name"] for t in yaml.safe_load((ROOT / "driver.yaml").read_text())["cards"]}
     assert "COPY loco_servo.py servo_feedback.py /work/" in (ROOT / "Dockerfile").read_text()
-    for app in (r.app, bundle(r.main, loco_servo=cfg["loco_servo"])):
+    for app in (r.app, bundle(r.main), bundle(r.main, loco_servo=cfg["loco_servo"])):
         tools = [t for t in app.get_all_tools() if t["name"] == "loco_servo"]
         assert len(tools) == 1
         tool = tools[0]
@@ -158,6 +161,7 @@ def test_registration_defaults_and_disabled(rig):
         assert tool["configSchema"]["properties"]["dry_run"]["enum"] == [True]
         assert set(tool["configSchema"]["properties"]) == {"dry_run", "rotate_only"}
         assert "request_confirmation" in tool["inputSchema"]["properties"]["action"]["enum"]
+        assert "allow_live" not in tool["inputSchema"]["properties"]
     for key in ("loco_servo", "loco", "state", "motion_switcher"):
         assert bundle(r.main, **{key: {"enabled": False}})._servo is None
     r.app.start_all()
@@ -1012,6 +1016,45 @@ def test_oa_control_reserves_before_dispatch(rig):
     assert not worker.is_alive() and r.app._rpc_proxy.OA_UseRemoteCommandFromApi.call_count == 1
 
 
+def test_oa_operator_handoff_visible_without_new_model_actions(rig):
+    r = rig
+    tool = next(t for t in r.app.get_all_tools() if t["name"] == "obstacles_avoid")
+    actions = tool["inputSchema"]["x-action-params"]
+    assert set(actions) == {"enable", "disable", "get_status", "take_control", "move",
+                            "move_to_increment", "move_to_absolute"}
+    for key in ("操作员", "claim_id", "release_control", "take_control", "停稳"):
+        assert key in tool["description"]
+    assert "release_control" not in actions
+    assert not r.app._rpc_proxy.mock_calls
+
+
+@pytest.mark.parametrize("action", ["take_control", "move", "move_to_increment", "move_to_absolute"])
+def test_oa_operator_handoff_in_reply(rig, action):
+    r = rig
+    proxy = r.app._rpc_proxy
+    proxy.OA_Move.return_value = proxy.OA_MoveToIncrementPosition.return_value = 0
+    proxy.OA_MoveToAbsolutePosition.return_value = proxy.OA_UseRemoteCommandFromApi.return_value = 0
+    if action != "take_control":
+        claim_oa(r, instance_id="operator")
+    result = oa(r, action, instance_id="operator")
+    assert result["ret"] == 0 and result["claim_id"]
+    for field in ("操作员", "release_control", "claim_id", "停稳"):
+        assert field in result.get("message", "")
+    assert r.app._avoidance.motion_busy()
+    assert proxy.OA_UseRemoteCommandFromApi.mock_calls == [call(True)]
+
+
+@pytest.mark.parametrize("action", ["move", "take_control"])
+def test_oa_operator_must_not_retry_unknown_ownership(rig, action):
+    r = rig
+    r.app._rpc_proxy.OA_Move.return_value = 0
+    r.app._rpc_proxy.OA_UseRemoteCommandFromApi.return_value = 3104
+    result = oa(r, action)
+    assert "操作员" in result.get("message", "") and "未确认" in result["message"]
+    assert "禁止" in result["message"] and r.app._avoidance.motion_busy()
+    assert len(r.app._rpc_proxy.mock_calls) == 1
+
+
 def test_oa_release_is_explicit_and_bound_to_original_instance(rig):
     r = rig
     schema = next(t for t in r.app.get_all_tools() if t["name"] == "obstacles_avoid")["inputSchema"]
@@ -1355,6 +1398,55 @@ def test_config_replay_cannot_enable_motion(rig, args):
     assert r.dispatch("start", instance_id="saved", input_topic=TOPIC)["control_interface"]["dry_run"]
     send(r)
     assert not r.module._clients.called and not r.sdk.mock_calls
+
+
+@pytest.mark.parametrize("setting", [None, {}, {"enabled": True}, {"allow_live": False}])
+def test_deployment_gate_defaults_to_visible_dry_run(rig, setting):
+    r = rig
+    app = bundle(r.main, **({} if setting is None else {"loco_servo": setting}))
+    def dispatch(action, **kw):
+        return app.dispatch("loco_servo", {"action": action, **kw})
+    try:
+        args = {"input_topic": TOPIC, "dry_run": False}
+        offer = dispatch("request_confirmation", **args)
+        assert offer["state"] == "error" and "allow_live" in offer["message"]
+        assert "confirmation_id" not in offer
+        assert dispatch("start", **args, confirm=True, confirmation_id="old")["state"] == "error"
+        assert dispatch("info")["allow_live"] is False
+        with pytest.raises(ValueError, match="allow_live"):
+            dispatch("config", allow_live=True)
+        with pytest.raises(ValueError, match="allow_live"):
+            dispatch("config", config={"allow_live": True})
+        assert dispatch("start", allow_live=True, input_topic=TOPIC)["state"] == "error"
+        assert dispatch("start", input_topic=TOPIC)["control_interface"]["dry_run"] is True
+        assert dispatch("info")["allow_live"] is False
+        assert not r.module._clients.called and not r.sdk.mock_calls
+    finally:
+        app.stop_all()
+
+
+@pytest.mark.parametrize("value", ["true", 1, None, [], {}])
+def test_deployment_gate_requires_boolean(rig, value):
+    app = bundle(rig.main, loco_servo={"allow_live": value})
+    try:
+        info = app.dispatch("loco_servo", {"action": "info"})
+        assert info["allow_live"] is False and info["state"] == "error"
+        assert "allow_live" in info["message"] and not rig.module._clients.called
+    finally:
+        app.stop_all()
+
+
+def test_deployment_gate_enabled_requires_fresh_confirmation(rig):
+    r = rig
+    sample(r)
+    sample(r)
+    assert r.info()["allow_live"] is True and r.info()["dry_run"] is True
+    assert r.dispatch("start", dry_run=False, input_topic=TOPIC)["state"] == "error"
+    assert not r.module._clients.called
+    live(r)
+    send(r)
+    assert r.sdk.Move.call_count == 1 and r.dispatch("stop")["state"] == "idle"
+    assert r.dispatch("start", input_topic=TOPIC)["control_interface"]["dry_run"] is True
 
 
 def test_mounted_live_setting_cannot_enable_motion(rig):
@@ -2199,6 +2291,52 @@ def test_stale_manual_lock_remains_visible_and_rejects_old_clear(rig, stop):
     sample(r, stamp=4)
     assert r.app.dispatch("loco", stop.copy())["ret"] == 0
     assert r.app._rpc_proxy.StopMove.call_count == 1
+
+
+@pytest.mark.parametrize("stop", [{"action": "stop_move"}, {"action": "move", "duration": 0}])
+@pytest.mark.parametrize("lock", [1001, 1002, "damp"])
+def test_idle_refused_stop_does_not_latch_failed_brake(rig, lock, stop):
+    r = rig
+    sample(r)
+    sample(r)
+    loco = r.app._base.loco
+    if lock == "damp":
+        r.app._rpc_proxy.Damp.return_value = 0
+        assert r.app.dispatch("loco", {"action": "damp"}) == {"ret": 0}
+    else:
+        sample(r, error_code=lock)
+    assert not loco.motion_busy() and not loco.stop_failed
+    result = r.app.dispatch("loco", stop.copy())
+    assert result["ret"] == -1 and not r.app._rpc_proxy.StopMove.called
+    assert not loco.motion_busy() and not loco.stop_failed
+    assert r.app.dispatch("loco", {"action": "move", "vx": .1})["ret"] == -1
+    assert not r.app._rpc_proxy.Move.called
+    r.clock.t += 1
+    sample(r)
+    assert r.app.dispatch("loco", {"action": "move", "vx": .1})["ret"] == 0
+    assert r.app.dispatch("loco", {"action": "stop_move"})["ret"] == 0
+    assert r.app._rpc_proxy.StopMove.call_count == 1
+
+
+@pytest.mark.parametrize("cause", ["motion", "timeout"])
+def test_idle_refusal_retains_unconfirmed_motion_or_prior_failure(rig, cause):
+    r = rig
+    sample(r)
+    sample(r)
+    loco, proxy = r.app._base.loco, r.app._rpc_proxy
+    if cause == "motion":
+        assert r.app.dispatch("loco", {"action": "move", "vx": .1})["ret"] == 0
+    else:
+        proxy.StopMove.return_value = 3104
+        assert r.app.dispatch("loco", {"action": "stop_move"})["ret"] == 3104
+    sample(r, error_code=1002)
+    assert r.app.dispatch("loco", {"action": "stop_move"})["ret"] == -1
+    assert loco.stop_failed and loco.motion_busy()
+    sample(r)
+    assert r.app.dispatch("loco", {"action": "move", "vx": .2})["ret"] == -1
+    assert proxy.StopMove.call_count == int(cause == "timeout")
+    proxy.StopMove.return_value = 0
+    assert r.app.dispatch("loco", {"action": "stop_move"})["ret"] == 0
 
 
 def test_manual_repeat_honors_new_stand_lock(rig):

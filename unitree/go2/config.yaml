@@ -14,6 +14,7 @@ plugins:
   # Navi 底盘速度流。要求启用 loco、state、motion_switcher，且不启用 controlled_spatial。
   loco_servo:
     enabled: true
+    allow_live: false  # 仅限部署配置。打开后仍需操作员逐次确认实动启动或恢复。
     dry_run: true
     rotate_only: false
   obstacles_avoid:

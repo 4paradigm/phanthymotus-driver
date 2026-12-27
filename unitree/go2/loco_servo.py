@@ -99,9 +99,16 @@ class LocoServo:
         self._base = base
         self.feedback = base.feedback
         self.config_error = None
+        self._allow_live = False
         try:
-            fields = {k: v for k, v in config.items() if k != "enabled"}
+            # Only the deployment may allow a live session. Never accept the
+            # switch from an instance, canvas config, or confirmation request.
+            allow_live = config.get("allow_live", False)
+            if type(allow_live) is not bool:
+                raise ValueError("allow_live 仅接受部署配置中的布尔值")
+            fields = {k: v for k, v in config.items() if k not in ("enabled", "allow_live")}
             self._configured = _settings(OPTIONS, {"config": fields})
+            self._allow_live = allow_live
         except ValueError as exc:
             # Keep the feedback interlock and other tools available. An
             # invalid mount cannot be made live through start/config overrides.
@@ -135,7 +142,7 @@ class LocoServo:
     def get_tool(self):
         return {
             "name": "loco_servo", "type": "actuator", "multiInstance": False,
-            "description": "Go2 底盘伺服，接 Navi 速度流，默认空跑。实走限标准四足 mcf。",
+            "description": "Go2 底盘伺服，接 Navi 速度流，默认仅空跑。实动需部署许可和操作员逐次确认，限标准四足 mcf。",
             "topic_in": [{"format": "control/velocity", "desc": "Navi 底盘 twist，前后 m/s，转向 rad/s"}],
             "inputSchema": {"type": "object", "required": ["action"],
                             "properties": {"action": {"type": "string", "enum": [
@@ -199,7 +206,7 @@ class LocoServo:
         if self._state == "idle" and isinstance(instance, str) and instance:
             settings = self._instances.get(instance, self._configured)
         return {"state": self._state, "message": self._fault, "input": self._topic,
-                "instance_id": self._instance,
+                "instance_id": self._instance, "allow_live": self._allow_live,
                 "base_blockers": self._base.blockers(),
                 "topic_in": [{"topic": self._topic, "format": "control/velocity"}],
                 "stop_pending": self._stop_due and self._state == "error",
@@ -252,6 +259,8 @@ class LocoServo:
                 if requesting or supplied:
                     raise ValueError("空跑不接受实动确认")
             else:
+                if not self._allow_live:
+                    raise ValueError("部署未允许实动，plugins.loco_servo.allow_live 默认关闭，仅可空跑")
                 binding = (self._base.generation, action, instance, topic, settings, control)
                 if requesting:
                     if supplied or args.get("dry_run") is not False:
