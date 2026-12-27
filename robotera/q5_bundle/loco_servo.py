@@ -19,7 +19,7 @@ CARD = "loco_servo"
 ZERO = (0.,) * 6
 RATE_HZ = 10  # Q5 publisher and Navi must agree.
 DEFAULT_TOPIC = "/actucore/navi/cmd"
-SOURCE_ERROR = "部署配置 expected_source 须为单一来源标识"
+SOURCE_ERROR = "部署配置 expected_source 须为单一底盘来源，不能使用头部输出"
 
 
 def _topic(args):
@@ -30,7 +30,68 @@ def _topic(args):
     if (topics and name != topics[0]) or not isinstance(name, str) or not re.fullmatch(
             r"(/[A-Za-z_][A-Za-z0-9_]*)+", name):
         raise ValueError("须接一路有效且唯一的绝对 ROS 话题")
+    if "head_cmd" in name.lower().split("/"):
+        raise ValueError("底盘不能连接头部话题 head_cmd")
     return name
+
+
+def _declaration_error(msg, descriptor):
+    # Navi may emit a head twist on its primary source. A legal yaw value
+    # alone cannot distinguish that stream from a chassis turn. Old senders
+    # can omit the optional declarations, but every supplied one must agree.
+    expected = {"format": "control/velocity", "resource": "base", "source": msg["source"],
+                "frame": descriptor.frame, "frame_id": descriptor.frame, "mode": descriptor.mode}
+
+    def check(block):
+        if not isinstance(block, dict):
+            return "底盘速度声明须为对象"
+        for key, value in expected.items():
+            if key in block and block[key] != value:
+                return f"底盘速度 {key} 不符"
+        if "x-resource" in block and block["x-resource"] not in ("base", ["base"]):
+            return "底盘速度 x-resource 不符"
+        header = block.get("header", {})
+        if not isinstance(header, dict) or header.get("frame_id", descriptor.frame) != descriptor.frame:
+            return "底盘速度 header.frame_id 不符"
+        if "gripper" in block:
+            return "底盘不接受 gripper"
+        if "units" in block:
+            units = block["units"]
+            if not isinstance(units, dict) or not units or not units.items() <= descriptor.units.items():
+                return "底盘速度 units 不符"
+        return ""
+
+    echo = msg.get("control_interface", {})
+    for block in (msg, echo):
+        error = check(block)
+        if error:
+            return error
+        if ("joint_names" in block and block["joint_names"] != list(descriptor.joint_names)
+                or "unit" in block):
+            return "底盘速度轴顺序或单位不符"
+        if "groups" not in block:
+            continue
+        groups = block["groups"]
+        if not isinstance(groups, list) or not 0 < len(groups) <= descriptor.dof:
+            return "底盘速度 groups 无效"
+        for group in groups:
+            error = check(group)
+            if error:
+                return error
+            if "unit" in group or "offset" in group or "count" in group:
+                offset, count = group.get("offset"), group.get("count")
+                if (type(offset) is not int or type(count) is not int or offset < 0
+                        or count <= 0 or offset + count > descriptor.dof):
+                    return "底盘速度分组范围无效"
+                if "unit" in group and not any(
+                        g.offset <= offset and offset + count <= g.offset + g.count
+                        and group["unit"] == g.unit for g in descriptor.groups):
+                    return "底盘速度分组 unit 与轴不符"
+    if (echo.get("control_interface", msg["schema"]) != msg["schema"]
+            or echo.get("schema", msg["schema"]) != msg["schema"]
+            or echo.get("dof", descriptor.dof) != descriptor.dof):
+        return "底盘控制接口声明不符"
+    return ""
 
 
 def _error(reason):
@@ -52,12 +113,13 @@ class Plugin:
         self.client = client
         source = config.get("expected_source", DEFAULT_SERVO_SOURCE)
         self.expected_source = (source if isinstance(source, str)
-                                and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", source) else None)
+                                and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", source)
+                                and source.lower().rsplit("_", 1)[-1] != "head" else None)
         self.allow_live = config.get("allow_live") is True and config.get("enabled") is True
         self.calibration = config.get("calibration", {})
-        self.dry = True
+        self._tool_lock = threading.Lock()
+        self._set_modes(True, False)
         self.config_error = ""
-        self.rotate = False
         self.state = "idle"
         self.topic = ""
         self.receiver = self.sink = None
@@ -130,8 +192,18 @@ class Plugin:
                                       "turn_radius_m": math.hypot(c["half_width_m"], c["half_length_m"])}
         return interface
 
+    def _set_modes(self, dry, rotate=None):
+        # Binding finishes before registration. These are the only two
+        # advertised settings that can change afterwards.
+        with self._tool_lock:
+            self.dry = dry
+            if rotate is not None:
+                self.rotate = rotate
+
     def get_tool(self):
-        with self.lock:
+        # Bundle discovery and dispatch must not wait for motion I/O. This
+        # lock covers only local values, never DDS or the base motion lock.
+        with self._tool_lock:
             return {
                 "name": CARD, "type": "actuator", "multiInstance": False,
                 "description": "Q5 底盘速度伺服，接一路 Navi。只支持前后 m/s 和偏航 rad/s，默认空跑。",
@@ -217,7 +289,7 @@ class Plugin:
                     result = self._close(True)
                     if result.get("state") != "idle":
                         return result
-                self.dry, self.rotate = dry, rotate
+                self._set_modes(dry, rotate)
                 self.config_error = ""
                 return {"ok": True, "state": self.state, "dry_run": dry, "rotate_only": rotate,
                         "control_interface": self.interface()}
@@ -228,7 +300,7 @@ class Plugin:
         # Never reuse earlier live settings after a rejected config.
         if self.state == "idle":
             self.config_error = reason
-            self.dry = True
+            self._set_modes(True)
         return _error(reason)
 
     def _check(self):
@@ -264,7 +336,7 @@ class Plugin:
                     topic = _topic(args)
                 except ValueError as exc:
                     if self.state == "idle":
-                        self.dry = True
+                        self._set_modes(True)
                     return _error(str(exc))
                 if self.state != "idle":
                     return ({"state": self.state, "input": self.topic} if topic == self.topic
@@ -277,7 +349,7 @@ class Plugin:
                 topic = self.topic
             if self.base and self.base.busy():
                 if action == "start":
-                    self.dry = True
+                    self._set_modes(True)
                 return _error("base_drive 正在执行，请先显式取消并确认停稳")
             if not self.dry:
                 if self.blocker:
@@ -305,7 +377,7 @@ class Plugin:
                 if self._opening is token:
                     self._opening = None
                     if self.state == "idle":
-                        self.dry = True
+                        self._set_modes(True)
             if channel is not None:
                 channel.close()
 
@@ -397,7 +469,7 @@ class Plugin:
         # pause. It must finish as a stop and revoke the live session.
         self.stop_pending = self.stop_pending or stop
         if self._opening is not None and self.state == "idle":
-            self.dry = True
+            self._set_modes(True)
         self._opening = self.receiver = None
         if brake:
             self._brake()
@@ -416,7 +488,7 @@ class Plugin:
             self.base.release_servo(self)
         if self.stop_pending:
             self.state, self.topic = "idle", ""
-            self.dry = True
+            self._set_modes(True)
             self.stop_pending = False
             self.config_error = ""
             self.sink = None
@@ -471,12 +543,9 @@ class Plugin:
             return self._not_applied(msg, failure)
         if self.last["seq"] is None:
             return self._reject("序号必须为非负整数")
-        echo = msg.get("control_interface", {})
-        if (msg.get("frame", "base_link") != "base_link" or not isinstance(echo, dict)
-                or echo.get("frame", "base_link") != "base_link"):
-            return self._reject("只接受 base_link 机身坐标系")
-        if "gripper" in msg:
-            return self._reject("底盘不接受 gripper")
+        error = _declaration_error(msg, self.sink.descriptor)
+        if error:
+            return self._reject(error)
         if msg["obs_stamp_ms"] > msg["stamp_ms"]:
             return self._reject("观测时间晚于指令时间")
         if failure:

@@ -156,6 +156,85 @@ def test_servo_first_in_config_binds_available_providers_and_reports_unknown_act
     assert bundle.dispatch("unknown", {}) is None
 
 
+@pytest.mark.parametrize("waiting", ["graph", "ack"])
+def test_tool_lookup_does_not_wait_for_motion_io(rig, waiting):
+    p = start(rig, rotate_only=True)
+    bundle = main.Q5Bundle.__new__(main.Q5Bundle)
+    probe = NS(get_tool=lambda: {"name": "probe"}, dispatch=lambda *_: "ok")
+    bundle._plugins = [p, probe]  # dispatch must traverse the servo first
+    entered, release, finished = Event(), Event(), Event()
+    result = {}
+
+    def stall(*_):
+        entered.set()
+        return release.wait(5)
+
+    if waiting == "graph":
+        rig.client.servo_controller.side_effect = stall
+    else:
+        rig.base._driver.servo.side_effect = stall
+
+    def receive():
+        with p.lock:  # same locking as the input reader
+            p._accept(message(rig.time))
+
+    def lookup():
+        result["tool"] = bundle.get_all_tools()[0]
+        result["other"] = bundle.dispatch("probe", {})
+        finished.set()
+
+    reader, listing = Thread(target=receive), Thread(target=lookup)
+    reader.start()
+    try:
+        assert entered.wait(2)
+        listing.start()
+        assert finished.wait(2)
+        assert not rig.base.motion_lock.acquire(blocking=False)
+        assert result["other"] == "ok"
+        interface = result["tool"]["control_interface"]
+        assert not interface["dry_run"] and interface["rotate_only"]
+    finally:
+        release.set()
+        reader.join(2)
+        if listing.ident is not None:
+            listing.join(2)
+    assert not reader.is_alive() and not listing.is_alive()
+
+
+def test_tool_defaults_match_interface_during_concurrent_config(rig, monkeypatch):
+    p = rig.plugin
+    captured, updating = Event(), Event()
+    interface, set_modes = p.interface, p._set_modes
+
+    def read():
+        snapshot = interface()
+        captured.set()
+        assert updating.wait(2)
+        return snapshot
+
+    def update(dry, rotate=None):
+        updating.set()
+        set_modes(dry, rotate)
+
+    monkeypatch.setattr(p, "interface", read)
+    monkeypatch.setattr(p, "_set_modes", update)
+    old = {}
+    reader = Thread(target=lambda: old.update(p.get_tool()))
+    reader.start()
+    assert captured.wait(2)
+    assert p.dispatch("config", {"dry_run": False, "rotate_only": True})["ok"]
+    reader.join(2)
+    assert not reader.is_alive()
+    for tool, dry, rotate in ((old, True, False), (p.get_tool(), False, True)):
+        for key, value in (("dry_run", dry), ("rotate_only", rotate)):
+            assert tool["control_interface"][key] is value
+            assert tool["configSchema"]["properties"][key]["default"] is value
+    old["control_interface"]["limits"]["upper"][0] = 999.
+    assert p.get_tool()["control_interface"]["limits"]["upper"][0] == .5
+    assert p.stop()["state"] == "idle"
+    assert p.get_tool()["configSchema"]["properties"]["dry_run"]["default"] is True
+
+
 @pytest.mark.parametrize("source", ["", None, "*", "  ", "navi?", "navi|other", ["navi"], True])
 def test_invalid_source_config_never_falls_back_or_subscribes(rig, source):
     p = servo.Plugin(dict(enabled=True, allow_live=True, calibration=calibration(),
@@ -204,6 +283,79 @@ def test_default_visibility_does_not_create_deployment_permission(extra, allowed
 def test_reject_bad_wiring(rig, args):
     assert rig.plugin.dispatch("start", args)["state"] == "error"
     assert not rig.writes
+
+
+@pytest.mark.parametrize("source", ["mcp__actucore__navi_head", "mcp__actucore__renamed_head"])
+def test_head_source_never_subscribes_even_when_deployment_requests_it(rig, source):
+    p = servo.Plugin(dict(enabled=True, allow_live=True, calibration=calibration(),
+                          expected_source=source), "test", None, rig.client)
+    p.bind(rig.base, rig.odom, rig.teleop)
+    assert not p.dispatch("config", {"dry_run": False})["ok"]
+    assert "头部" in p.dispatch("start", {"input_topic": "/one"})["message"]
+    assert p.receiver is None and rig.base.servo_owner is None and not rig.writes
+
+
+@pytest.mark.parametrize("args", [{"input_topic": "/actucore/navi/head_cmd"},
+                                  {"input_topics": ["/custom/head_cmd"]}])
+def test_head_topic_rejected_before_opening_subscription(rig, monkeypatch, args):
+    p = rig.plugin
+    channel = Mock()
+    monkeypatch.setattr(servo, "Input", channel)
+    assert p.dispatch("config", {"dry_run": False})["ok"]
+    assert "head_cmd" in p.dispatch("start", args)["message"]
+    channel.assert_not_called()
+    assert p.dry and p.state == "idle" and rig.base.servo_owner is None and not rig.writes
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("conflict", [
+    {"resource": "head"}, {"format": "control/head_velocity"}, {"frame_id": "map"},
+    {"format": "control/head_velocity", "resource": "head"}, {"x-resource": ["base", "head"]},
+    {"header": {"frame_id": "camera"}}, {"source": "mcp__actucore__navi_head"},
+    {"units": {"angular": "deg/s"}}, {"units": {"linear": "mm/s"}}, {"units": ["m/s"]},
+    {"joint_names": ["wz", "vy", "vz", "wx", "wy", "vx"]},
+    {"groups": [{"resource": "base"}, {"resource": "head"}]},
+    {"groups": [{"resource": "base", "offset": 3, "count": 3, "unit": "m/s"}]},
+    {"groups": [{"frame_id": "head_link"}]}, {"groups": [{"format": "control/head_velocity"}]},
+    {"groups": [None]}, {"groups": None}, {"resource": None}, {"frame_id": None},
+])
+def test_conflicting_declaration_blocks_yaw_before_first_write_and_brakes_in_motion(rig, nested, conflict):
+    p = start(rig)
+    valid = dict(resource="base", format="control/velocity", frame_id="base_link")
+    bad = dict(valid, control_interface=conflict) if nested else dict(valid, **conflict)
+    p._accept(message(rig.time, vx=0., **bad))
+    assert p.last["verdict"] == "rejected" and p.sink.stats()["holder"] is None
+    assert not rig.writes
+    # The rejected packet must not consume the sequence. Core periodically
+    # echoes the actual Q5 descriptor, including separate linear/angular units.
+    p._accept(message(rig.time, vx=0., control_interface=p.interface(), **valid))
+    assert [w[:2] for w in rig.writes] == [(0., .05)]
+    rig.time += 10  # An early conflicting frame must still stop the base.
+    p._accept(message(rig.time, seq=2, vx=0., **bad))
+    assert rig.writes[1:] == [(0., 0., None)]
+    assert p.state == "paused" and p.last["verdict"] == "rejected"
+    assert rig.base.servo_owner is p and p.receiver is None
+
+
+def test_core_minimal_descriptor_and_legacy_frames_remain_compatible(rig):
+    p = start(rig)
+    echo = {k: p.interface()[k] for k in ("control_interface", "mode", "dof", "joint_names")}
+    p._accept(message(rig.time, format="control/velocity", resource="base", control_interface=echo))
+    rig.time += 100
+    p._accept(message(rig.time, seq=2))
+    assert [w[:2] for w in rig.writes] == [(.03, .05), (.06, .1)]
+
+
+def test_head_stream_failed_brake_retains_lock_and_fault(rig):
+    p = start(rig)
+    p._accept(message(rig.time))
+    rig.base._driver.servo.side_effect = [False]
+    rig.time += 100
+    p._accept(message(rig.time, seq=2, vx=0., format="control/head_velocity", resource="head"))
+    assert rig.base._driver.servo.call_count == 2
+    rig.base._driver.servo.assert_called_with(0., 0., None)
+    assert p.fault and p.last["verdict"] == "stop_failed" and rig.base.servo_owner is p
+    assert not p.dispatch("resume", {})["ok"]
 
 
 def test_dry_run_and_disallowed_live_switch(rig):
