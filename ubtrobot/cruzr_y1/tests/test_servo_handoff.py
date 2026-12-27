@@ -106,6 +106,120 @@ class _ReaderFixture(unittest.TestCase):
         return result
 
 
+class ReaderRestartTests(_ReaderFixture):
+    def restart_reader(self):
+        # The parent, its ownership gate and pending work survive the child.
+        # The new child even has a fresh zero-speed sample and healthy status.
+        self.snapshots = SnapshotBackend(max_age_s=.2)
+        self.backend = NativeBackend(self.snapshots,Mock(),Mock(),odom_clock_error_bound_ms=0)
+        self.backend.spatial.idle = Mock()
+        self.backend.rpc.call.side_effect = self.firmware
+        self.sample()
+
+    def test_restarted_reader_rejects_old_admission_and_every_old_write(self):
+        admission = next(p for method,p in self.calls if method=='chassis.servo_admit')
+        write = dict(servo_id=self.initial,write_seq=1)
+        self.restart_reader()
+        for method,params in [('chassis.servo_admit',admission),
+                              ('chassis.servo_admit',dict(admission,servo_id=time.monotonic_ns(),
+                                  takeover_servo=True,handoff_from=self.initial,handoff_seq=0)),
+                              ('chassis.cancel_pending',write),('chassis.status',write),
+                              ('chassis.drive',write),('chassis.stop',write)]:
+            with self.subTest(method=method), self.assertRaisesRegex(RuntimeError,'reader_session_lost'):
+                self.backend.call(method,params)
+        self.backend.rpc.call.assert_not_called()
+        self.assertEqual((0,0),(self.backend._servo_id,self.backend._servo_seq))
+        fresh = dict(admission,servo_id=time.monotonic_ns())
+        self.assertTrue(self.backend.call('chassis.servo_admit',fresh)['admitted'])
+        self.assertFalse(self.writes)
+
+    def assert_stream_locked(self,reply):
+        self.assertEqual('error',reply['state'])
+        self.assertIn('reader_session_lost',reply['error'])
+        self.assertIn('现场',reply['error'])
+        count = len(self.calls)
+        for action in ('stop','pause','resume','start'):
+            again = self.servo.dispatch(action,dict(confirm_motion=True))
+            self.assertIn('reader_session_lost',again['error'])
+            self.assertFalse(again['terminal_confirmed'])
+        self.assertIn('reader_session_lost',self.drive.dispatch('move',self.args)['error'])
+        self.assertEqual(count,len(self.calls))
+        info = self.servo.dispatch('info',{})
+        self.assertFalse(info['stop_confirmed'])
+        self.assertEqual('cruzr_servo',self.gate.owner)
+        self.assertEqual(self.initial,self.servo.servo_id)
+
+    def test_restart_during_motion_locks_gate_and_does_not_retry_an_unowned_brake(self):
+        self.callback(command(1))
+        self.servo._tick()
+        self.restart_reader()
+        self.assert_stream_locked(self.servo.dispatch('stop',{}))
+        self.assertEqual(['Drive'],self.writes)
+
+    def test_pre_restart_pending_frame_cannot_reach_the_new_reader(self):
+        self.callback(command(1))
+        self.restart_reader()
+        with patch.object(self.servo.event,'wait',side_effect=[False,True]):
+            self.servo._run()
+        self.assert_stream_locked(self.servo.dispatch('info',{}))
+        self.assertFalse(self.writes)
+
+    def test_plain_stationary_status_cannot_confirm_a_specific_stop(self):
+        self.callback(command(1))
+        self.servo._tick()
+        self.worker.call.side_effect = lambda method,**p: (
+            {'moving':False} if method=='chassis.status' else self.call(method,**p))
+        report = self.servo.dispatch('stop',{})
+        self.assertFalse(report['terminal_confirmed'])
+        self.assertEqual('cruzr_servo',self.gate.owner)
+        self.worker.call.side_effect = self.call
+        self.sample()
+        self.assertTrue(self.servo.dispatch('stop',{})['terminal_confirmed'])
+        self.assertEqual(['Drive','Stop'],self.writes)
+
+    def test_restart_after_stop_before_status_cannot_confirm_old_session(self):
+        self.callback(command(1))
+        self.servo._tick()
+        def restart_after_brake(method,**params):
+            result=self.call(method,**params)
+            if method=='chassis.stop':
+                self.restart_reader()
+            return result
+        self.worker.call.side_effect = restart_after_brake
+        self.assert_stream_locked(self.servo.dispatch('stop',{}))
+        self.assertEqual(['Drive','Stop'],self.writes)
+
+    def test_restart_before_handoff_cannot_transfer_a_stale_session(self):
+        self.restart_reader()
+        self.assert_stream_locked(self.drive.dispatch('move',self.args))
+        self.assertFalse(self.writes)
+
+    def test_restart_after_explicit_drive_preserves_the_action_and_unknown_stop(self):
+        done = threading.Event()
+        self.drive.notify.side_effect = lambda *a:done.set()
+        def restart_after_drive(method,**params):
+            result=self.call(method,**params)
+            if method=='chassis.drive':
+                self.restart_reader()
+            return result
+        self.worker.call.side_effect = restart_after_drive
+        out=self.drive.dispatch('move',self.args)
+        self.assertEqual('moving',out['state'],out)
+        self.assertTrue(done.wait(2))
+        ident,status,payload,_=self.drive.notify.call_args.args
+        self.assertEqual((out['action_id'],'error','unknown'),(ident,status,payload['physical_outcome']))
+        self.assertIn('reader_session_lost',payload['error'])
+        count = len(self.calls)
+        for action in ('stop_move','info','stop_move'):
+            report=self.drive.dispatch(action,{})
+            self.assertIn('reader_session_lost',report['error'])
+            self.assertEqual((ident,False,'unknown'),(report['action_id'],report['terminal_confirmed'],
+                                                     report['physical_state']))
+        self.assertEqual(count,len(self.calls))
+        self.assertEqual(ident,self.gate.owner)
+        self.assertEqual(['Drive'],self.writes)
+
+
 class StopFeedbackTests(_ReaderFixture):
     def test_legacy_move_and_relative_wait_for_stationary_after_transient_motion(self):
         self.assertEqual('idle',self.servo.stop()['state'])
@@ -323,7 +437,7 @@ class FactoryIdleTests(_ReaderFixture):
 
 
 class PreflightTests(_ReaderFixture):
-    def cancel_in_preflight(self):
+    def cancel_in_preflight(self, *, valid_receipt=True):
         # Deliver the next zero frame through the actual subscription while
         # the real reader is waiting for a battery reply, before firmware Drive.
         def cancel(board,service,method,*a,**kw):
@@ -336,8 +450,10 @@ class PreflightTests(_ReaderFixture):
             self.servo._run()
         self.backend.rpc.call.side_effect=self.firmware
         self.assertTrue(self.servo.last_drive['cancelled'])
-        self.assertEqual([('chassis.drive',1),('chassis.cancel_pending',1),('chassis.stop',2)],
-                         [(method,p['write_seq']) for method,p in self.calls if 'write_seq' in p])
+        expected = [('chassis.drive',1),('chassis.cancel_pending',1),('chassis.stop',2)]
+        if valid_receipt:
+            expected.append(('chassis.status',2))
+        self.assertEqual(expected,[(method,p['write_seq']) for method,p in self.calls if 'write_seq' in p])
         self.assertEqual([],self.writes)
 
     def test_zero_before_first_send_then_takeover_without_braking_unowned_chassis(self):
@@ -362,7 +478,7 @@ class PreflightTests(_ReaderFixture):
                 out.pop('stop_basis',None)
             return out
         self.worker.call.side_effect=ambiguous
-        self.cancel_in_preflight()
+        self.cancel_in_preflight(valid_receipt=False)
         self.assertFalse(self.servo.stop_confirmed)
         self.assertIn('receipt_mismatch',self.servo.error)
         self.assertEqual('error',self.drive.dispatch('move',self.args)['state'])

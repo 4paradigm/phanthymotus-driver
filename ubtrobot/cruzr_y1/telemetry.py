@@ -8,6 +8,10 @@ from __future__ import annotations
 import time
 
 
+class ReaderSessionLost(RuntimeError):
+    """The originating reader cannot attest to this chassis session anymore."""
+
+
 def header_stamp_ns(header):
     stamp = (header or {}).get('stamp') or {}
     sec, nano = stamp.get('sec'), stamp.get('nanosec')

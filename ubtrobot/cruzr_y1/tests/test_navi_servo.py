@@ -30,9 +30,11 @@ def command(seq, x=.1, y=0., w=.1, **kwargs):
 
 def accepted_motion(method, **p):
     result=dict(admitted=True,servo_id=p.get('servo_id'),moving=False,accepted=True)
-    if method=='chassis.stop':
-        result.update(write_seq=p['write_seq'],stop_basis='confirmed_stop',not_driver_owned=False,
+    if method in ('chassis.stop','chassis.status'):
+        result.update(write_seq=p.get('write_seq'),
                       measured=dict(source='/odom',vx=0.,vy=0.,wz=0.))
+    if method=='chassis.stop':
+        result.update(stop_basis='confirmed_stop',not_driver_owned=False)
     return result
 
 
@@ -409,7 +411,7 @@ class CanvasTests(unittest.TestCase):
             'chassis.cancel_pending',servo_id=self.card.servo_id,write_seq=1)
         expected = [('chassis.drive',1),('chassis.stop',2)]
         if not brake_failed:
-            expected.append(('chassis.status',None))
+            expected.append(('chassis.status',2))
         self.assertEqual(expected,calls)
         info = self.card.dispatch('info',{})
         self.assertEqual(not brake_failed,info['stop_confirmed'])
@@ -557,7 +559,9 @@ class ReaderTests(unittest.TestCase):
             return {'ObserveStatus':{'current':self.chassis}, 'GetStatus':{'value':self.emergency},
                     'GetBatteryStatus':{'value':self.battery}}[method]
         self.rpc.call.side_effect = call
-        self.backend = NativeBackend(self.snapshots,self.rpc,Mock())
+        # Synthetic session IDs in this fixture start at monotonic ns 15.
+        with patch('native_backend.time.monotonic_ns',return_value=10):
+            self.backend = NativeBackend(self.snapshots,self.rpc,Mock())
         self.backend.odom_clock_error_bound_ms = 0  # Both ends share the test clock.
         self.backend.spatial.idle = Mock()
         self.admit = dict(servo_id=15, confirm_motion=True,linear_limit=.8,angular_limit=1.)
@@ -569,6 +573,16 @@ class ReaderTests(unittest.TestCase):
         sec,nsec = divmod(time.time_ns() - age_ms*1000000,10**9)
         self.snapshots.receive('odom',dict(header=dict(stamp=dict(sec=sec,nanosec=nsec)),
                  child_frame_id=frame,twist=dict(twist=dict(linear=dict(x=x,y=y),angular=dict(z=w)))))
+
+    def test_session_id_must_be_newer_than_reader_start_and_not_in_the_future(self):
+        self.sample()
+        with patch('native_backend.time.monotonic_ns',return_value=20):
+            with self.assertRaisesRegex(RuntimeError,'reader_session_lost'):
+                self.backend.call('chassis.servo_admit',dict(self.admit,servo_id=10))
+            with self.assertRaisesRegex(ValueError,'invalid_session'):
+                self.backend.call('chassis.servo_admit',dict(self.admit,servo_id=21))
+            self.assertTrue(self.backend.call('chassis.servo_admit',self.admit)['admitted'])
+        self.assertFalse(self.actions)
 
     def test_unknown_or_impossible_clock_mapping_prevents_motion(self):
         self.sample(age_ms=10)

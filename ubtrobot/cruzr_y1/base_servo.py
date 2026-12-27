@@ -8,6 +8,7 @@ import time
 from common.control import ControlSink, Outcome, Verdict, parse_descriptor
 from common.vendor_runtime import action_schema, tool
 from device import WorkerClient, finite_number
+from telemetry import ReaderSessionLost
 
 ZERO = (0.,)*6
 DEFAULT_TOPIC = '/actucore/navi/cmd'
@@ -18,19 +19,27 @@ class _BrakeFailed(RuntimeError):
     """A stop has already been attempted. Retain ownership for explicit retry."""
 
 
+def _matches_stationary_sample(result,servo_id,write_seq):
+    measured = result.get('measured')
+    return (type(result.get('servo_id')) is int and type(result.get('write_seq')) is int
+            and result['servo_id'] == servo_id and result['write_seq'] == write_seq
+            and isinstance(measured,dict) and measured.get('source') == '/odom'
+            and all(type(measured.get(k)) in (int,float) and measured[k] == 0 for k in ('vx','vy','wz')))
+
+
+def matches_servo_status(result,servo_id,write_seq):
+    """A bare moving=false reply cannot corroborate a different reader's brake."""
+    return result.get('moving') is False and _matches_stationary_sample(result,servo_id,write_seq)
+
+
 def matches_servo_stop(result, servo_id, write_seq, *, wrote):
     """Verify the reader's ordered stop receipt for either chassis card."""
-    measured = result.get('measured')
     basis = result.get('stop_basis')
     # Only the reader can prove a pre-send cancellation under its write
     # lock. A bare not_driver_owned flag is never a stop receipt.
     consistent = (basis == 'no_write' and not wrote and result.get('not_driver_owned') is True
                   or basis == 'confirmed_stop' and result.get('not_driver_owned') is False)
-    return (result.get('accepted') is True and consistent
-            and type(result.get('servo_id')) is int and type(result.get('write_seq')) is int
-            and result['servo_id'] == servo_id and result['write_seq'] == write_seq
-            and isinstance(measured,dict) and measured.get('source') == '/odom'
-            and all(type(measured.get(k)) in (int,float) and measured[k] == 0 for k in ('vx','vy','wz')))
+    return result.get('accepted') is True and consistent and _matches_stationary_sample(result,servo_id,write_seq)
 
 
 def _input_topic(args, default):
@@ -91,6 +100,7 @@ class BaseServoPlugin:
         self.io_lock = threading.Lock()
         self.hold_pending = False
         self.brake_error = None
+        self._reader_error = None
         self.transferring = False
         self.stop_receipt = None
         self._session_wrote = False
@@ -194,6 +204,13 @@ class BaseServoPlugin:
         finally:
             self.io_lock.release()
 
+    def _lost_reader(self, exc):
+        # Called under the control lock for an already owned session only.
+        # There is no brake receipt the replacement process can recover.
+        self._reader_error = self.brake_error = self.error = str(exc)
+        self.stop_confirmed = False
+        self.stop_receipt = self.measured = None
+
     def _brake_while_owned(self):
         """Caller owns io_lock. A waiter must not retry a failed first brake."""
         with self.lock:
@@ -207,7 +224,8 @@ class BaseServoPlugin:
             result=self._write('chassis.stop',if_driver_owned=True)
             if not matches_servo_stop(result,self.servo_id,self.write_seq,wrote=self._session_wrote):
                 raise RuntimeError('base_servo_stop_receipt_mismatch')
-            confirmed=self.worker.call('chassis.status').get('moving') is False
+            status=self.worker.call('chassis.status',servo_id=self.servo_id,write_seq=self.write_seq)
+            confirmed=matches_servo_status(status,self.servo_id,self.write_seq)
             with self.lock:
                 self.stop_confirmed=confirmed
                 if confirmed:
@@ -221,6 +239,8 @@ class BaseServoPlugin:
         except Exception as exc:
             with self.lock:
                 self.brake_error = str(exc)
+                if isinstance(exc,ReaderSessionLost):
+                    self._lost_reader(exc)
             raise _BrakeFailed(str(exc)) from exc
 
     def _admit(self,args):
@@ -505,6 +525,9 @@ class BaseServoPlugin:
                 self.error=str(exc)
                 self.paused=True
                 self._hold()
+                if isinstance(exc,ReaderSessionLost):
+                    self._lost_reader(exc)
+                    return
             if isinstance(exc, _BrakeFailed):
                 return
             try:self._flush_hold()
@@ -576,6 +599,8 @@ class BaseServoPlugin:
             raise RuntimeError('base_servo_lifecycle_busy')
         try:
             with self.lock:
+                if self._reader_error:
+                    raise ReaderSessionLost(self._reader_error)
                 if self.stopping or cancelled.is_set():
                     raise RuntimeError('base_move_cancelled')
                 if not self.running or self.paused:
@@ -614,6 +639,8 @@ class BaseServoPlugin:
             except Exception as exc:
                 with self.lock:
                     self.error = str(exc)
+                    if isinstance(exc,ReaderSessionLost):
+                        self._lost_reader(exc)
                 raise
         finally:
             with self.lock:
@@ -710,6 +737,9 @@ class BaseServoPlugin:
             return self._info()
         halt = action in ('stop','pause')
         with self.lock:
+            if self._reader_error:
+                return {'state':'error','error':self._reader_error,'terminal_confirmed':False,
+                        'physical_state':'unknown'}
             if self.transferring:
                 if halt:
                     # The transfer is already braking. Invalidate its pending
@@ -754,6 +784,9 @@ class BaseServoPlugin:
                 return self._activate(action, args, generation)
             except Exception as exc:
                 with self.lock:
+                    if self._reader_error:
+                        return {'state':'error','error':self._reader_error,'terminal_confirmed':False,
+                                'physical_state':'unknown'}
                     # Keep the original brake fault until an explicit stop succeeds.
                     if halt or not (self.error and self.hardware_active and self.paused):
                         self.error = str(exc)

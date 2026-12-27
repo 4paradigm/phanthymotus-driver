@@ -134,7 +134,7 @@ class ServoTests(unittest.TestCase):
                 self.assertFalse(thread.is_alive())
                 expected=[('chassis.drive',1),('chassis.stop',2)]
                 if not fail:
-                    expected.append(('chassis.status',None))
+                    expected.append(('chassis.status',2))
                 self.assertEqual(expected,calls)
                 self.assertEqual(not fail,c.stop_confirmed)
                 self.assertEqual(fail,c.hardware_active)
@@ -146,7 +146,7 @@ class ServoTests(unittest.TestCase):
                     self.assertEqual('error',c.dispatch('pause',{})['state'])
                     self.assertEqual(expected,calls)
                     fail=False
-                    expected.extend([('chassis.stop',3),('chassis.status',None)])
+                    expected.extend([('chassis.stop',3),('chassis.status',3)])
                 self.assertEqual('idle',c.dispatch('stop',{})['state'])
                 self.assertEqual(expected,calls)
                 self.assertIsNone(g.owner)

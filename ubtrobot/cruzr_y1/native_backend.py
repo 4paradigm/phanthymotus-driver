@@ -11,7 +11,7 @@ from firmware_rpc import FirmwareRpc, rpc_options
 from native_skills import NativeSkills
 from joint_contract import LIFT_NATIVE_ID, lift_limits, lift_identity
 from spatial_backend import SpatialBackend,MapTags
-from telemetry import header_stamp_ns, odom_motion, source_timing
+from telemetry import ReaderSessionLost, header_stamp_ns, odom_motion, source_timing
 
 CHASSIS = 'rosa.hardware.grpc.Chassis'
 CAMERA = 'rosa.hardware.grpc.CameraService'
@@ -70,6 +70,9 @@ class NativeBackend:
         self._chassis_lock = threading.RLock()
         self._cancel_lock = threading.Lock()
         self._cancel_through = 0
+        # The supervisor and its loopback reader share the same monotonic
+        # clock. The parent issues each servo_id from that clock in ns.
+        self._reader_started_ns = time.monotonic_ns()
         self._servo_id = self._servo_seq = 0
         self._servo_stop_seq = self._servo_stop_basis = None
         self._servo_limits = self._braked_at = None
@@ -144,6 +147,19 @@ class NativeBackend:
             return self._estop_status()
         if method == 'chassis.info':
             return self.rpc.call('navigation', CHASSIS, 'GetDeviceInfo')['ok']
+        if method in ('chassis.servo_admit','chassis.drive','chassis.stop',
+                      'chassis.cancel_pending','chassis.status'):
+            # Check before cancellation, admission or consulting firmware.
+            # A fresh handoff ID cannot legitimize a previous reader's owner.
+            for ident in (params.get('servo_id'),params.get('handoff_from')):
+                if type(ident) is int and 0 < ident <= self._reader_started_ns:
+                    raise ReaderSessionLost(
+                        f'base_servo_reader_session_lost servo_id={ident} reader_started_ns={self._reader_started_ns} '
+                        '原会话早于当前 reader，停车状态未知。请立即按现场安全流程停车并核实，'
+                        '禁止续动。旧会话无法重试，须经授权人工恢复。')
+            if (method == 'chassis.servo_admit' and type(params.get('servo_id')) is int
+                    and params['servo_id'] > time.monotonic_ns()):
+                raise ValueError('base_servo_invalid_session')
         if method == 'chassis.status' and 'servo_id' in params:
             # Checking a completed brake never issues a second Stop. Recheck
             # both live status and odometry for this exact session and write.

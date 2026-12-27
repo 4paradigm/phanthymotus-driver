@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen, build_opener, HTTPSHandler, HTTPRedirectHandler
 
 from common.vendor_runtime import tool
-from telemetry import source_timing, camera_timing, set_message_stamp, display_fields
+from telemetry import ReaderSessionLost, source_timing, camera_timing, set_message_stamp, display_fields
 
 
 class WorkerError(RuntimeError):
@@ -89,6 +89,8 @@ class WorkerClient:
             raise WorkerError("worker_protocol_error: mismatched response id")
         if response.get("error"):
             error = response["error"]
+            if error.get('code') == ReaderSessionLost.__name__:
+                raise ReaderSessionLost(error['message'])
             exc = WorkerError(f"{error.get('code', 'worker_error')}: {error.get('message', '')}")
             if method == 'chassis.drive' and isinstance(error.get('drive_timing'), dict):
                 exc.drive_timing = error['drive_timing']

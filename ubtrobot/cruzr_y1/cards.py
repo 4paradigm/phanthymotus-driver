@@ -9,8 +9,8 @@ import xml.etree.ElementTree as ET
 from uuid import uuid4
 
 from common.odom import build_interface, build_sample
-from base_servo import matches_servo_stop
-from telemetry import source_timing, display_fields
+from base_servo import matches_servo_status, matches_servo_stop
+from telemetry import ReaderSessionLost, source_timing, display_fields
 from joint_contract import model_path, lift_identity
 from common.vendor_runtime import action_schema, tool
 from device import (_JsonSensorPlugin, WorkerClient, WorkerError, finite_number,
@@ -196,6 +196,7 @@ class BaseDrivePlugin:
     def __init__(self, config, worker, gate, notify=None, *, servo=None):
         self._worker = worker.clone(timeout_s=1.) if isinstance(worker, WorkerClient) else worker
         self._servo = servo
+        self._reader_error = None
         self._pending = self._session = self._inflight = None
         self._write_seq = 0
         self._brake_failed = self._braked = self._session_wrote = False
@@ -255,10 +256,7 @@ class BaseDrivePlugin:
         # An ordered brake already proved a stop. Any later disagreement
         # or missing axis invalidates it and needs an explicit operator check.
         status = self._worker.call('chassis.status',servo_id=self._session,write_seq=self._write_seq)
-        measured = status.get('measured')
-        if (status.get('moving') is not False or status.get('servo_id') != self._session
-                or status.get('write_seq') != self._write_seq or not isinstance(measured,dict)
-                or any(type(measured.get(k)) not in (int,float) or measured[k] != 0 for k in ('vx','vy','wz'))):
+        if not matches_servo_status(status,self._session,self._write_seq):
             raise WorkerError('base_stop_unconfirmed')
         return True
 
@@ -286,6 +284,8 @@ class BaseDrivePlugin:
             with self.gate.lock:
                 if self.gate.owner != owner:
                     raise WorkerError('base_ownership_changed')
+            if self._reader_error:
+                raise ReaderSessionLost(self._reader_error)
             if self._session is None:
                 result = self._worker.call('chassis.stop', if_driver_owned=True)
                 return result, self._worker.call('chassis.status').get('moving') is False
@@ -306,6 +306,9 @@ class BaseDrivePlugin:
                 raise
             self._braked = True
             return result,self._verify_servo_stop()
+        except ReaderSessionLost as exc:
+            self._reader_error = str(exc)
+            raise
         finally:
             self._io_lock.release()
 
@@ -337,6 +340,9 @@ class BaseDrivePlugin:
                         exc.drive_timing = reply.get('drive_timing')
                         raise exc
                     return reply.get('drive_timing')
+            except ReaderSessionLost as exc:
+                self._reader_error = str(exc)
+                raise
             finally:
                 with self._lock:
                     self._inflight = None
@@ -372,6 +378,9 @@ class BaseDrivePlugin:
                 'physical_state': 'stopped' if stationary else 'stopping'}
 
     def dispatch(self, action, args):
+        if self._reader_error:
+            return {'state':'error','error':self._reader_error,'action_id':self.gate.owner,
+                    'terminal_confirmed':False,'physical_state':'unknown'}
         if action in ('stop', 'stop_move'):
             return self._stop_action(action)
         if action == 'info':
@@ -475,6 +484,8 @@ class BaseDrivePlugin:
             timing = getattr(exc,'drive_timing',None)
             try:
                 self._stop_hardware(ident)
+            except ReaderSessionLost as lost:
+                result['stop_error'] = str(lost)
             except Exception:
                 pass
         finally:
@@ -553,6 +564,7 @@ class BaseDrivePlugin:
             result={'error':str(exc),'physical_outcome':'unknown'}
             timing=getattr(exc,'drive_timing',None)
             try:self._stop_hardware(ident)
+            except ReaderSessionLost as lost:result['stop_error']=str(lost)
             except Exception:pass
         finally:
             with self._lock:
