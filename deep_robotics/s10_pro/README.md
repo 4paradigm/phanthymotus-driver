@@ -837,8 +837,8 @@ mode, basic gait before mapping starts. `controlled_spatial` exposes `map_disk`,
 `drmap map activate MAP_NAME` after mapping and `drmap map apply MAP_NAME`
 followed by a localization restart when switching an existing map; the card
 preserves those two workflows separately. The canvas exposes an optional map
-name and the safety-preserving `no_activate` option for `start_mapping`;
-execution is the operator's acknowledgement of
+name for `start_mapping`. Direct calls also accept `no_activate`.
+Execution is the operator's acknowledgement of
 the documented stationary posture, sensor, and route preconditions. Mapping
 starts with the normal activation and RViz defaults. `stop_mapping` has no
 extra confirmation field; execute it only when intentionally ending the
@@ -868,12 +868,19 @@ expose a tag API.
 
 ### Using controlled_spatial
 
+**Upgrade notice.** Previously preview-only builds of `navigate_to_tag` now
+send real native goals when executed. Review saved canvases before starting
+the project. `S10_MOTION_ENABLED=0` only disables the separate velocity servo.
+Use `list_tags` for a read-only inspection.
+
 The canvas follows the [Tianyi 2.0 spatial card](../../x-humanoid/tianyi2.0/controlled_spatial.py)
-for shared operations. The S10 uses `confirm=true` for changes to maps, tag
-deletion, localization reset, navigation and cancellation. The S10 firmware
+for shared operations. Canvas execution supplies confirmation for public
+actions including navigation and cancellation. An explicit `confirm` value
+must be the boolean `true`. Hidden actions such as `localize` require
+explicit confirmation. The S10 firmware
 does not expose Tianyi's map unloading, virtual tracks, walls, areas or
 artifact POIs through this integration. Existing clients can still dispatch
-`mapping_start`, `mapping_stop`, `map_list`, `map_apply`, `map_delete`, `cancel`
+`mapping_start`, `mapping_stop`, `map_list`, `map_delete`, `cancel`
 and the raw `pose` query. Use the following names for new workflows.
 
 - Check `list_maps` and `mapping_status` first. The active NOS entry must be valid
@@ -903,17 +910,57 @@ and the raw `pose` query. Use the following names for new workflows.
   `localize` action with a known map pose. Do not infer the pose from a lost fix.
 - Use `tag_place` at a known localized location. The canvas does not expose an
   overwrite control; a duplicate name returns `TAG_EXISTS` and leaves the old
-  point unchanged. Check `list_tags` after switching maps. Tagging during
-  mapping remains blocked because the driver has no verified map-frame SLAM
-  pose source for that session; stop mapping and wait for valid localization
-  before saving points.
+  point unchanged. Check `list_tags` after switching maps. During mapping,
+  a synchronized SLAM pose is required to stage a pending tag. Verify the
+  resulting map and saved tags after stopping mapping.
   `list_tags` includes yaw in radians and, when localized, distance in meters
   and bearing relative to the robot. `untag_place` removes one tag by name.
-- `navigate_to_tag` takes `tag_name`. Both `navigate_to_*` actions use free
-  navigation (mode 0) with obstacle avoidance enabled. Modes 1 and 2 require
-  virtual tracks on Tianyi and are rejected before dispatch on S10.
-  The driver maps speed ratios 0.1–0.5 (default 0.5) to low, above 0.5 and
-  below 0.7 to normal, and 0.7–1.0 to high. Native `goal` and `route` retain
+- `navigate_to_tag` starts **real native navigation** to the saved position
+  and heading for `tag_name`. The canvas Execute button can move the robot
+  even with `S10_MOTION_ENABLED=0`, which controls the separate velocity servo.
+  The driver checks three localization samples 250 ms apart before sending
+  one goal. A position change over 5 cm or heading change over 4° rejects
+  the start. The optional `speed` ratio (0.1–1.0) is accepted for compatibility.
+  Named goals always use the low gear (`native_speed=1`). Actual translation
+  and turn rates depend on the robot's planner settings. The goal protocol
+  has no per-task acceleration or yaw-rate field.
+- By default, the driver uses the final stable pose
+  to select `native_navigation` in the acceptance response. It selects
+  `straight_reverse` only for a point 0.5–1.3 m away in the horizontal plane,
+  within 10° of directly behind the robot, with lateral offset at most 12 cm
+  and a saved heading within 15° of the starting heading. All limits are
+  inclusive. This native mode (`Manner=1, NavMode=0, ObsMode=0`) stops for
+  obstacles without detouring. The planner may still correct position or
+  heading near the target. Check rear clearance before starting. A failed or
+  cancelled goal is never resubmitted by the driver.
+  Other valid named goals use `autonomous` with obstacle avoidance.
+- To opt one map into straight travel in both directions, set
+  `S10_TAG_LINE_MAP` to the exact active inventory name at deployment.
+  Empty or unmatched names leave default selection in effect. On the selected
+  map, `list_tags` returns a read-only `line_preview` per localized tag.
+  The preview compares total absolute heading change for nose-first and
+  tail-first travel, including the saved final heading. Positive turns are
+  counterclockwise. This is a geometric estimate only. Check the actual
+  path, the body's turning clearance and the space past the target.
+- On that map, each of three stable samples must allow the same line.
+  Before execution, select flat navigation gait in navigation mode and wait
+  for standstill. The driver requires distinct fresh motion reports, checks
+  the active map again, and verifies native idle status and pose before dispatch.
+  Trial limits are 0.50–1.90 m and at most 40° of alignment at each end.
+  Out-of-range geometry returns `LINE_NOT_ELIGIBLE`. A missing, busy or
+  unrecognized navigation status returns `NAV_NOT_IDLE`. Neither sends a goal.
+  An accepted call reports `line_plan` and `native_navigation` as
+  `straight_forward` or `straight_reverse`. The driver sends **one** low-speed
+  native goal with obstacle stopping enabled and no autonomous retry.
+  The native controller can combine translation, yaw and sideways correction.
+  The estimated turns are not separate commands. Verify standstill after
+  arrival before starting another task.
+- Both `navigate_to_*` actions accept canvas mode 0, independent of the
+  vendor's `NavMode`. Modes 1 and 2 require virtual tracks on Tianyi and
+  are rejected before dispatch on S10. For `navigate_to_pose`, navigation
+  remains autonomous with obstacle avoidance enabled. Speed ratios
+  0.1–0.5 (default 0.5) select low, above 0.5 and below 0.7 select normal,
+  and 0.7–1.0 select high. Native `goal` and `route` retain
   the [vendor speed codes](https://developer.deeprobotics.cn/docs/s10/interfaces/navigation/task/)
   (0 normal, 1 low, 2 high). `stop_nav` cancels an active task.
 - `navigate_to_pose` takes yaw in radians. Native `goal`, `route` and `localize`

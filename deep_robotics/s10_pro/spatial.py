@@ -55,7 +55,7 @@ class S10ControlledSpatialPlugin:
         "list_tags": ([], "List current map tags with relative positions when localized."),
         "list_maps": ([], "Show map storage, saved maps and the verified active map."),
         "delete_map": (["map_name"], "Delete an inactive map and its associated tags."),
-        "navigate_to_tag": (["tag_name", "speed"], "Preview only: local route and first simulated velocity. Robot stays stationary."),
+        "navigate_to_tag": (["tag_name", "speed"], "执行后机器人将以原厂平地低速移动到当前地图的点位。距离 0.5–1.3 米、偏离正后方不超过 10°、横向偏差不超过 12 厘米且朝向差不超过 15° 时直线倒退，遇障停车，不绕行。其余情况自主避障。"),
         "navigate_to_pose": (["x", "y", "yaw", "speed", "mode"], "Navigate autonomously to a pose with obstacle avoidance. Yaw is in radians."),
         "stop_nav": ([], "Cancel the current navigation task."),
         "get_pose": ([], "Get current map pose in meters and radians."),
@@ -71,6 +71,15 @@ class S10ControlledSpatialPlugin:
     def __init__(self, config, navigation=None):
         self.navigation = navigation
         spatial = config.get("controlled_spatial", {})
+        # Explicit opt-in for one exact inventory name. Never take a per-call
+        # override from a canvas or change the policy on an unrelated map.
+        self.line_map = os.environ.get("S10_TAG_LINE_MAP", "").strip()
+        if self.line_map:
+            self.ACTIONS = dict(self.ACTIONS)
+            self.ACTIONS["navigate_to_tag"] = (["tag_name", "speed"],
+                f"地图 {self.line_map} 按当前位姿选择低速直行或倒退，遇障停车。"
+                "距离限 0.5–1.9 米，起终点对齐各限 40°。超限不执行，不自动绕行。"
+                "先用 list_tags 预览方向并确认前后及转身净空。其他地图沿用原有选路。")
         self.requested_mode = os.environ.get("S10_DRMAP_MODE", spatial.get("mode", "auto"))
         self.control_host = str(os.environ.get("S10_BASIC_SERVER_HOST") or
                                 config.get("basic_server", {}).get("host", "10.21.33.103"))
@@ -141,7 +150,7 @@ class S10ControlledSpatialPlugin:
                           "yaw_degrees": {"type": "number", "description": "Map-frame target yaw in degrees."},
                           "point_type": {"type": "integer", "enum": [0, 1, 2, 3, 4], "description": "Native goal only (default 1)."},
                           "gait": {"type": "string", "enum": ["navigation_flat", "navigation_stairs"], "description": "Native goal/route only (default navigation_flat)."},
-                          "speed": {"type": "number", "description": "navigate_to_* ratio 0.1–1.0 (default 0.5). Native goal/route use 0=normal, 1=low, 2=high."},
+                          "speed": {"type": "number", "description": "navigate_to_tag 固定原厂低速，兼容 0.1–1.0 输入。navigate_to_pose uses a 0.1–1.0 ratio (default 0.5). Native goal/route use 0=normal, 1=low, 2=high."},
                           "reverse": {"type": "boolean", "default": False},
                           "avoid_obstacles": {"type": "boolean", "default": True},
                           "autonomous": {"type": "boolean", "default": False},
@@ -166,7 +175,7 @@ class S10ControlledSpatialPlugin:
                 "timeout": self._navigation_timeout,
             }
             result["inputSchema"]["x-hooks"] = {
-                "on_interrupt_motion": {"action": "stop_nav"},
+                "on_interrupt_motion": {"action": "stop_nav", "params": {"confirm": True}},
             }
         return result
 
@@ -633,6 +642,9 @@ class S10ControlledSpatialPlugin:
             if tags and self.navigation and self._mapping_before is None:
                 pose, _ = self._localization()
             entries = [self._tag_entry(name, tag, pose) for name, tag in sorted(tags.items())]
+            if active == self.line_map and pose:
+                for entry in entries:
+                    entry["line_preview"] = self._tag_line_plan(pose, entry)
             summary = [{key: entry[key] for key in ("name", "distance", "bearing") if key in entry}
                        for entry in entries]
             return {"ok": True, "tag_count": len(entries), "tag_names": sorted(tags),
@@ -666,21 +678,135 @@ class S10ControlledSpatialPlugin:
                     "pose": self._public_pose(pose), "map": active, "tag": {"name": name, **updated[name]}}
         return self._send_navigation(action, args, epoch, tags.get(name), active)
 
-    def _stable_tag_start(self):
+    def _line_rest_stamp(self):
+        """Return the receive time of a fresh stationary report, or fail closed."""
+        try:
+            snapshot = self.navigation.native.snapshot()
+            times = snapshot["report_received_at"]
+            reports = snapshot["reports"]
+            motion_key, basic_key = "1048577:15728640", "1048676:15728640"
+            motion = reports[motion_key]["PatrolDevice"]["Items"]["MotionStatus"]
+            basic = reports[basic_key]["PatrolDevice"]["Items"]["BasicStatus"]
+            now = time.monotonic()
+            if (snapshot["connected"] is not True or not 0 <= now - times[motion_key] < .35
+                    or not 0 <= now - times[basic_key] < 1.5):
+                return None
+            required = {"MotionState": 17, "Gait": 12290, "ControlUsageMode": 1,
+                        "HES": 0, "Charge": 0, "OTAStatus": 0}
+            if any(basic[k] != v for k, v in required.items()):
+                return None
+            vx, vy, w = (motion[k] for k in ("LinearX", "LinearY", "AngularZ"))
+            if (all(type(v) in (int, float) and math.isfinite(v) for v in (vx, vy, w))
+                    and math.hypot(vx, vy) < .07 and abs(w) < .07):
+                return times[motion_key]
+        except (AttributeError, KeyError, TypeError, ValueError, OSError, RuntimeError):
+            return None
+        return None
+
+    def _stable_tag_samples(self, *, check_line=False):
         samples = []
+        last_report = None
         for index in range(3):
             if index:
                 time.sleep(.25)
+            requested = time.monotonic()
             pose, _ = self._localization()
             if not pose or self.navigation.is_moving():
                 return None
+            if check_line:
+                stamp = self._line_rest_stamp()
+                if (stamp is None or (last_report is not None and stamp <= last_report)
+                        or time.monotonic() - requested >= .5):
+                    return None
+                last_report = stamp
             for prev in samples:
                 distance = math.hypot(pose["x"] - prev["x"], pose["y"] - prev["y"])
                 turn = math.remainder(pose["yaw_degrees"] - prev["yaw_degrees"], 360)
                 if distance > .05 or abs(turn) > 4:
                     return None
             samples.append(pose)
-        return samples[-1]
+        return samples
+
+    @staticmethod
+    def _tag_line_plan(start, goal):
+        """Preview heading changes for a single line, without asserting clearance."""
+        if not all(type(goal.get(k)) in (int, float) and math.isfinite(goal[k])
+                   for k in ("x", "y", "yaw_degrees")):
+            return {"eligible": False, "reason": "INVALID_TAG"}
+        dx, dy = goal["x"] - start["x"], goal["y"] - start["y"]
+        distance = math.hypot(dx, dy)
+        if not math.isfinite(distance) or not .5 - 1e-10 <= distance <= 1.9 + 1e-10:
+            return {"eligible": False, "reason": "DISTANCE_OUT_OF_RANGE"}
+        bearing = math.degrees(math.atan2(dy, dx))
+        # A reverse leg points the nose away from the direction of travel.
+        # Heading differences must wrap even when crossing +/-180 degrees.
+        options = []
+        for mode, heading in (("straight_forward", bearing), ("straight_reverse", bearing + 180)):
+            entry = math.remainder(heading - start["yaw_degrees"], 360)
+            exit_turn = math.remainder(goal["yaw_degrees"] - heading, 360)
+            options.append((abs(entry) + abs(exit_turn), abs(entry), mode, entry, exit_turn))
+        _, _, mode, entry, exit_turn = min(options)
+        geometry = {"distance_m": round(distance, 4), "entry_turn_deg": round(entry, 3),
+                    "exit_turn_deg": round(exit_turn, 3), "native_navigation": mode}
+        # Test the raw values, not the rounded preview. A line with a large
+        # initial or final correction is outside this single-leg trial.
+        if max(abs(entry), abs(exit_turn)) > 40 + 1e-10:
+            return {**geometry, "eligible": False, "reason": "TURN_OUT_OF_RANGE"}
+        return {**geometry, "eligible": True}
+
+    def _line_navigation_idle(self):
+        """The local worker does not see tasks launched by another client."""
+        try:
+            state = self.navigation.dispatch("status", {})["PatrolDevice"]["Items"]
+            return (type(state["Status"]) is int and state["Status"] == 0
+                    and type(state["RemainingCnt"]) is int and state["RemainingCnt"] == 0
+                    and type(state["ErrorCode"]) is int and state["ErrorCode"] in (0, 0x2300, 0x2302))
+        except (KeyError, TypeError, ValueError, OSError, RuntimeError):
+            return False
+
+    def _prepare_tag_line(self, active, goal, samples):
+        line_plan = None
+        # Recompute on execution. A prior list_tags preview is never authorization.
+        for sample in samples:
+            candidate = self._tag_line_plan(sample, goal)
+            if not candidate["eligible"]:
+                return {"ok": False, "code": "LINE_NOT_ELIGIBLE", "line_plan": candidate,
+                        "error": "目标超出直线试验范围，未发送导航任务。"}
+            if line_plan and candidate["native_navigation"] != line_plan["native_navigation"]:
+                return {"ok": False, "code": "UNSTABLE_START", "error": "Travel direction changed."}
+            line_plan = candidate
+        # A map lookup may take seconds. Compare the pose again
+        # after it, and keep the cancellation epoch until dispatch.
+        if self._active_map(self._map_inventory()) != active:
+            return {"ok": False, "code": "MAP_CHANGED", "error": "Active map changed or unavailable."}
+        checked = time.monotonic()
+        if not self._line_navigation_idle():
+            return {"ok": False, "code": "NAV_NOT_IDLE",
+                    "error": "Cannot confirm that native navigation is idle."}
+        latest, _ = self._localization()
+        if (not latest or self._line_rest_stamp() is None or time.monotonic() - checked >= .5
+                or any(math.hypot(latest["x"] - p["x"], latest["y"] - p["y"]) > .05
+                       or abs(math.remainder(latest["yaw_degrees"] - p["yaw_degrees"], 360)) > 4
+                       for p in samples)):
+            return {"ok": False, "code": "UNSTABLE_START", "error": "Start changed before dispatch."}
+        final = self._tag_line_plan(latest, goal)
+        if not final["eligible"] or final["native_navigation"] != line_plan["native_navigation"]:
+            return {"ok": False, "code": "UNSTABLE_START", "error": "Line changed before dispatch."}
+        return final
+
+    @staticmethod
+    def _use_straight_reverse(start, goal):
+        dx, dy = goal["x"] - start["x"], goal["y"] - start["y"]
+        yaw = math.radians(start["yaw_degrees"])
+        # Project the target onto the robot's rear and left axes.
+        rear = -dx * math.cos(yaw) - dy * math.sin(yaw)
+        lateral = abs(dy * math.cos(yaw) - dx * math.sin(yaw))
+        off_rear = math.degrees(math.atan2(lateral, rear))
+        turn = abs(math.remainder(goal["yaw_degrees"] - start["yaw_degrees"], 360))
+        # Allow only floating-point roundoff at the inclusive boundaries.
+        eps = 1e-10
+        return (.5 - eps <= math.hypot(dx, dy) <= 1.3 + eps and
+                off_rear <= 10 + eps and lateral <= .12 + eps and turn <= 15 + eps)
 
     def _send_navigation(self, action, args, epoch, tag, active):
         public_goal = action in {"navigate_to_tag", "navigate_to_pose"}
@@ -697,8 +823,9 @@ class S10ControlledSpatialPlugin:
                                               canvas_name.strip() != args["tag_name"].strip()))):
                 return {"ok": False, "code": "INVALID_ARGUMENT",
                         "error": "navigation name must be empty or match tag_name"}
+            # Older canvases send the free-mode selector for tag goals too.
             unsupported = set(args) - set(self.ACTIONS[action][0]) - {"confirm",
-                "_tool_name", "point_type", "map_name", "name"}
+                "_tool_name", "point_type", "map_name", "name", "mode"}
             if args.get("gait") == "navigation_flat":
                 unsupported.discard("gait")
             if unsupported:
@@ -723,32 +850,36 @@ class S10ControlledSpatialPlugin:
             if not ((type(mode) in (int, float) and mode == 0) or mode in ("0", "0.0")):
                 return {"ok": False, "code": "INVALID_ARGUMENT", "error": "S10 supports free mode 0 only"}
             # Vendor Speed is not ordinal: 1=low, 0=normal, 2=high.
-            level = 1 if speed <= 0.5 else 0 if speed < 0.7 else 2
+            native_mode = "autonomous"
+            line_plan = None
             if action == "navigate_to_tag":
+                use_line = active == self.line_map
+                samples = self._stable_tag_samples(check_line=use_line)
+                if not samples:
+                    return {"ok": False, "code": "UNSTABLE_START",
+                            "error": ("Check fresh localization and standstill in flat navigation mode."
+                                      if use_line else "Check localization and wait for a stable pose.")}
+                if use_line:
+                    line_plan = self._prepare_tag_line(active, goal, samples)
+                    if line_plan.get("ok") is False:
+                        return line_plan
+                    native_mode = line_plan["native_navigation"]
+                elif self._use_straight_reverse(samples[-1], goal):
+                    native_mode = "straight_reverse"
+                # Keep named goals on low even when a saved canvas sends speed=1.
                 level = 1
+            else:
+                level = 1 if speed <= 0.5 else 0 if speed < 0.7 else 2
             command = dict(goal, speed=level, autonomous=True, avoid_obstacles=True, confirm=args["confirm"])
+            if native_mode != "autonomous":
+                # One vendor goal, with stop-on-obstacle. Estimated turns are
+                # not extra waypoints and are never retried in autonomous mode.
+                command.update(reverse=native_mode == "straight_reverse", autonomous=False)
         else:
             speed = args.get("speed", 0)
             if type(speed) not in (int, float) or speed not in (0, 1, 2):
                 return {"ok": False, "code": "INVALID_ARGUMENT", "error": "native speed must be 0, 1 or 2"}
             command = args
-        if action == "navigate_to_tag":
-            start = self._stable_tag_start()
-            if not start:
-                return dict(ok=False, code="UNSTABLE_START", error="Wait for a stable stationary pose.")
-            from deep_robotics.s10_pro.tag_planner import follow
-            io = getattr(self.navigation, "tag_navigation_io", None)
-            if io is None:
-                import os
-                if os.environ.get("S10_MOTION_ENABLED") == "0":
-                    from deep_robotics.s10_pro.tag_route_preview import preview
-                    try:
-                        return preview(self, active, tag, speed)
-                    except Exception as exc:
-                        return dict(ok=False, code="PREVIEW_UNAVAILABLE", error=type(exc).__name__)
-                return dict(ok=False, code="LOCAL_NAV_IO_UNAVAILABLE")
-            target = goal["x"], goal["y"], math.radians(goal["yaw_degrees"])
-            return follow(io, active, target, speed, lambda: self._cancel_epoch != epoch)
         # A stop during map lookup or pose polling must invalidate the pending goal.
         with self._dispatch_lock:
             if self._cancel_epoch != epoch:
@@ -760,5 +891,8 @@ class S10ControlledSpatialPlugin:
         target = self._public_pose(goal)
         result = {**result, "action": action, "status": "navigating"}
         if action == "navigate_to_tag":
-            return {**result, "target": args["tag_name"].strip(), "pose": target}
+            return {**result, "target": args["tag_name"].strip(), "pose": target,
+                    "native_speed": command["speed"],
+                    "native_navigation": native_mode,
+                    **({"line_plan": line_plan} if line_plan else {})}
         return {**result, "target_pose": target}
