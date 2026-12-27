@@ -365,8 +365,10 @@ position to report, which is a different statement from a position that drifts.
 
 1. 在画布搜索 `loco_servo`，把 Navi 的 `cmd`（端口 0，`control/velocity`）接到本卡。
    只接一路，不能接头部端口。启动返回的 `topic_in` 应与 `info` 一致。卡片会拒绝
-   头部速度端口和 `_head` 来源。帧或回显接口的 `frame`、`frame_id` 必须为 `base_link`，
-   模式、轴序及线速度、角速度、时间单位须与本卡一致。容器有 HighController 时默认注册，旧挂载缺
+   头部速度端口和 `_head` 来源。Core 的常规帧无需补齐可选声明。若直接在 ROS 帧顶层或
+   在 `control_interface` 回显里声明 `frame`、`frame_id`，均须为 `base_link`。
+   格式、模式、轴序及线速度、角速度、时间单位不得相互冲突或与本卡不符。
+   容器有 HighController 时默认注册，旧挂载缺
    `plugins.loco_servo.enabled` 时强制使用 `dry_run=true` 和 `require_standing=true`，
    启动日志会显示这项覆盖。显式 `enabled: false` 继续关闭。开关只接受布尔值。
    配置段格式或生效的开关类型有误时会告警并禁用本卡，其他卡片继续加载。
@@ -379,7 +381,8 @@ position to report, which is a different statement from a position that drifts.
    实机使用应保留姿态保护，事先取得动作授权并核实现场安全。
    模型只可查询和暂停，恢复、启动、停止和设置由操作员在画布执行。
    Core 在启动或暂停前可能自动下发保存的配置。若被拒绝，MCP 会返回配置错误，
-   已运行的速度流会先暂停。先核对 `info` 和故障信息，再修正卡片设置。
+   已运行的速度流会先暂停。若制动也失败，错误同时包含配置拒绝原因和制动异常。
+   先核对 `info` 和故障信息，再修正卡片设置。
 3. 核对 Navi、观测源和驱动的 Unix 毫秒时钟。指令或观测时间超前 1 ms 就会拒绝。
    本机型尚无实测时钟偏差上限，允许未来时间戳会延长速度指令的有效期，因此
    `future_tolerance_ms` 保持为 0。看 `info.clock_rejections` 和 `last_clock_rejection`
@@ -388,6 +391,7 @@ position to report, which is a different statement from a position that drifts.
    若驱动系统时间回拨，回拨前发出的帧可能显示时间超前，正在输出的速度会归零。
    先核对三方时钟，等时间一致且收到新的有效帧再观察。指令时限取上游 `ttl_ms`
    与本卡 `max_command_ttl_ms`（300 ms）的较小值，观测有效期还可能进一步缩短它。
+   300 ms 沿用本卡的断流看门狗周期，不代表真机已验证此时限的停车性能。
 4. 验证顺序为单轴、分轴归零、全零、断流、暂停和恢复。按原始速度限值检查，
    非零从零限步，零轴立即归零。50 Hz 是重发线程的调度目标。开启姿态保护时，
    每次非零输出前都读取工作模式。查询慢会降低实际发送频率，甚至使整帧过期。
@@ -396,6 +400,9 @@ position to report, which is a different statement from a position that drifts.
    操作员暂停、上游断流到期时，都无需等待查询返回就会请求制动。
    已失效的查询晚返回不会恢复旧速度。若 SDK 一直不返回，停卡再启动仍会等待
    原来的查询退出才可重新检查非零运动，避免创建更多阻塞线程。
+   等待模式检查时已过期的输入会在读取前丢弃。实控输出沿用仲裁结果的单调时钟截止时间，
+   取得发布锁并完成限频等待后若已到期，禁止发出非零指令并请求制动。已进入 SDK 的
+   同步发送不能被本卡撤销，若返回时已到期，会立即请求发零并报告 `DROPPED`。
    通过 `info.last.source` 及 `info.last.seq` 核对帧来源和序号。
 5. 发送异常看 `output_fault`。故障期间可以开启空跑、姿态保护和仅旋转，不能关闭保护。
    运行中的实控流收到 `pause` 仍会尝试制动。即使此次发零成功，故障未解除时
@@ -403,6 +410,13 @@ position to report, which is a different statement from a position that drifts.
    `stop` 即使发零失败也会断开订阅和重发线程。排查后再次 `stop` 会重试先前失败的
    零速，即使期间已切到空跑。只有成功停止后才能重新启动，`resume` 不能解除故障。
    发送计数仅说明 SDK 调用返回，不能证明底盘已停稳。本次改动只做离线验证。
+
+**区分订阅与当前输出**。原有 `start` 和 `resume` 回执中的 `running` 表示订阅已启用。
+查询 `info.state` 时，只有实控存在有效非零目标才显示 `running`。空跑、等待模式检查且
+没有有效目标、零速或租约到期时显示 `ready`，结合 `message` 和 `activity` 判断原因。
+`last` 是上次帧处理或看门狗事件的记录。即使上次帧曾获准输出，查询时也可能已到期。
+查询本身不发送指令，`ready` 不能确认已停稳。故障、暂停和停止分别显示 `error`、
+`paused` 和 `idle`。
 
 **检查模式读取和重发延迟**。从 `info.mode_refresh` 读取以下统计。开始新订阅时重置，
 若旧查询仍阻塞，`busy_ms` 继续显示该线程的占用时长。没有样本的时间值为 `null`。

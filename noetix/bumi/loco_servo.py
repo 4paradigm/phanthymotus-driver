@@ -339,7 +339,11 @@ def build_descriptor(calibration: Calibration,
 
 
 class _OutputError(RuntimeError):
-    """Prevent a failed SDK send from committing a ControlSink command."""
+    """Report an SDK failure to the streaming callback."""
+
+
+class _LeaseExpired(RuntimeError):
+    """A nonzero output missed the deadline while waiting to publish."""
 
 
 class LocoServoPlugin:
@@ -386,6 +390,12 @@ class LocoServoPlugin:
         self._calibration = Calibration(config)
         self._descriptor_raw = build_descriptor(self._calibration, self._expected_hz)
         self._descriptor = parse_descriptor(self._descriptor_raw)
+        # ControlSink already checks the command's schema, mode and dof.
+        self._wire_fields = {"frame": self._descriptor.frame, "frame_id": self._descriptor.frame,
+                             "joint_names": self._descriptor_raw["joint_names"], "format": "control/velocity"}
+        self._echo_fields = {**self._wire_fields, "mode": self._descriptor.mode, "dof": self._descriptor.dof,
+                             "control_interface": self._descriptor_raw["control_interface"],
+                             "schema": self._descriptor_raw["control_interface"]}
 
         self._lock = threading.RLock()
         # One controller reader per card, even across a stop/restart while
@@ -397,6 +407,8 @@ class LocoServoPlugin:
         self._reset_refresh_stats()
         self._motion_generation = 0
         self._sink = None
+        self._staged_values = None
+        self._expires_at_ms = None
         self._sub_node = None
         self._input_topic = ""
         self._running = False
@@ -534,7 +546,9 @@ class LocoServoPlugin:
                 if not result["ok"] and self._running and not self._paused:
                     brake = self._halt(True)
                     if brake["state"] == "error":
-                        return {"ok": False, "state": "error", "error": brake["message"]}
+                        return {"ok": False, "state": "error",
+                                "error": f"{result['error']}。制动失败，{brake['message']}",
+                                "output_fault": self._output_fault}
                     result["state"] = brake["state"]
                 return result
         if action == "start":
@@ -664,7 +678,7 @@ class LocoServoPlugin:
         if self._executor is None:
             return {"state": "error", "message": "没有 ROS 上下文，无法订阅"}
 
-        sink = ControlSink(self._descriptor, self._apply,
+        sink = ControlSink(self._descriptor, self._stage_values, clock=self._clock_ms,
                            on_watchdog=self._hold, on_abort=self._hold,
                            hold_on_command_expiry=True, require_live_lease=True,
                            require_observation=True, reject_raw_bounds=True,
@@ -690,6 +704,7 @@ class LocoServoPlugin:
             self._applied = 0
             self._holds = 0
             self._published = 0
+            self._expires_at_ms = None
             self._reset_refresh_stats()
             self._target = (0.0, 0.0, 0.0)
             self._lifecycle_token += 1
@@ -818,13 +833,36 @@ class LocoServoPlugin:
             return "error"
         if not self._running:
             return "idle"
-        return "paused" if self._paused else "running"
+        if self._paused:
+            return "paused"
+        if self._dry_run or not any(self._target) or self._expired():
+            return "ready"
+        return "running"
 
     def _info(self):
         with self._lock:
             busy = self._mode_busy_since
+            state = self._stream_state()
+            activity = dict(self._activity)
+            message = self._output_fault or activity["reason"]
+            if state == "idle":
+                message = "卡片未在运行"
+            elif state == "paused":
+                message = "速度流已暂停"
+            if state == "ready":
+                if self._expired():
+                    # A read-only query can observe expiry before the next tick.
+                    message = "速度指令已到期，等待看门狗制动"
+                    activity.update(state="holding", event="expired", reason=message)
+                elif busy is not None or self._mode_request is not None:
+                    message = "等待工作模式检查，尚无有效非零输出"
+                elif self._dry_run:
+                    message = "空跑，不向底盘输出速度"
+                elif activity["state"] == "running":
+                    message = "非零目标已清除，等待新指令"
+                    activity.update(state="waiting", event="zero", reason=message)
             return {
-                "state": self._stream_state(),
+                "state": state, "message": message,
                 "mode_refresh": {
                     **self._refresh_stats, "target_hz": REPEAT_HZ,
                     "busy_ms": None if busy is None else round((time.monotonic() - busy) * 1000, 1),
@@ -855,7 +893,7 @@ class LocoServoPlugin:
                 # canvas to one that is working, and this is the difference.
                 "posture_problem": self._posture_problem_text,
                 "last": self._last_command,
-                "activity": dict(self._activity),
+                "activity": activity,
                 "control_interface": self._interface(),
             }
 
@@ -1061,6 +1099,7 @@ class LocoServoPlugin:
         self._check_mode(generation, sink, command)
 
     def _record_outcome(self, outcome, command):
+        prior_clock_rejections = self._clock_rejections
         if outcome.verdict is Verdict.REJECTED:
             if any(self._target):
                 self._hold()
@@ -1070,6 +1109,10 @@ class LocoServoPlugin:
                 self._motion_generation += 1
             self._report_clock_skew(command)
         event = None
+        if (not any(self._target) and not self._output_fault and not outcome.applied
+                and self._clock_rejections == prior_clock_rejections):
+            event = "command_dropped" if outcome.verdict is Verdict.DROPPED else "command_refused"
+            self._set_activity("holding", event, outcome.reason)
         if outcome.applied:
             resumed = self._activity["state"] in ("holding", "stood_down")
             event = "resumed" if resumed else "command"
@@ -1091,22 +1134,17 @@ class LocoServoPlugin:
         interface = command.get("control_interface", {})
         if not isinstance(interface, dict):
             return Outcome(Verdict.REJECTED, "control_interface 必须为接口描述")
-        # ControlSink checks the top-level schema, mode and dof. The optional
-        # echo must agree as well. Never infer an axis conversion or rescale.
-        for key, expected in (("mode", self._descriptor.mode), ("dof", DOF),
-                              ("control_interface", "motus.control/1"), ("schema", "motus.control/1")):
-            if key in interface and interface[key] != expected:
-                return Outcome(Verdict.REJECTED, f"接口描述要求 {key}={expected}")
-        units = self._descriptor_raw["units"]
-        for fields in (command, interface):
-            for key, expected in (("frame", self._descriptor.frame), ("frame_id", self._descriptor.frame),
-                                  ("joint_names", AXIS_NAMES), ("format", "control/velocity")):
+        # Core emits these optional declarations in its echo. A direct ROS
+        # publisher may supply them separately. Check only explicit claims.
+        for fields, declarations in ((command, self._wire_fields), (interface, self._echo_fields)):
+            for key, expected in declarations.items():
                 if key in fields and fields[key] != expected:
                     return Outcome(Verdict.REJECTED, f"底盘速度要求 {key}={expected}")
-            supplied = fields.get("units", units)
-            if (not isinstance(supplied, dict) or not supplied
-                    or any(key not in units or value != units[key] for key, value in supplied.items())):
-                return Outcome(Verdict.REJECTED, "底盘速度单位必须为 m/s、rad/s 和 s")
+            if "units" in fields:
+                supplied, units = fields["units"], self._descriptor_raw["units"]
+                if (not isinstance(supplied, dict) or not supplied
+                        or any(key not in units or value != units[key] for key, value in supplied.items())):
+                    return Outcome(Verdict.REJECTED, "底盘速度单位必须为 m/s、rad/s 和 s")
         return None
 
     def _invalidate_mode_cache(self):
@@ -1129,6 +1167,22 @@ class LocoServoPlugin:
         self._hold()
         return Outcome(Verdict.REJECTED, posture)
 
+    @staticmethod
+    def _clock_ms():
+        return int(time.monotonic() * 1000)
+
+    def _stage_values(self, values, _gripper=None):
+        # Wait for submit's monotonic lease before crossing the SDK boundary.
+        self._staged_values = values
+
+    def _expired(self):
+        return self._expires_at_ms is not None and self._clock_ms() >= self._expires_at_ms
+
+    def check_velocity_lease(self):
+        """Called under the shared velocity lock after its rate-limit wait."""
+        if self._expired():
+            raise _LeaseExpired("速度指令到期，禁止非零输出")
+
     def _submit(self, sink: ControlSink, command: dict) -> Outcome:
         """Recheck expiry after any posture read and before accepting new motion."""
         if isinstance(sink, ControlSink):
@@ -1137,6 +1191,12 @@ class LocoServoPlugin:
                 return Outcome(Verdict.REJECTED, self._output_fault)
         try:
             outcome = sink.submit(command)
+            if outcome.applied and self._staged_values is not None:
+                values, self._staged_values = self._staged_values, None
+                self._expires_at_ms = outcome.expires_at_ms if any(values) else None
+                self._apply(values)
+        except _LeaseExpired as exc:
+            return Outcome(Verdict.DROPPED, str(exc))
         except _OutputError as exc:
             self._hold()
             return Outcome(Verdict.REJECTED, str(exc))
@@ -1248,16 +1308,17 @@ class LocoServoPlugin:
                 if self._repeat_stop.is_set():
                     self._mode_thread = None
                     return
-                request, self._mode_request = self._mode_request, None
-                if request[0] != self._motion_generation or self._paused or self._output_fault:
+                generation, sink, command = self._mode_request
+                self._mode_request = None
+                if generation != self._motion_generation or self._paused or self._output_fault:
                     continue
                 self._mode_busy_since = time.monotonic()
             try:
-                self._check_mode(*request)
+                self._check_mode(generation, sink, command)
             except Exception as exc:
                 # Do not leave a live subscription with a dead mode worker.
                 with self._lock:
-                    if request[0] == self._motion_generation and request[1] is self._sink:
+                    if generation == self._motion_generation and sink is self._sink:
                         self._paused = True
                         self._hold()
                         self._last_command = {"verdict": "REJECTED", "reason": str(exc), "at": time.time()}
@@ -1266,6 +1327,16 @@ class LocoServoPlugin:
                     self._mode_busy_since = None
 
     def _check_mode(self, generation, sink, command):
+        # A queued input may already have expired behind a slow mode read.
+        if command is not None and isinstance(sink, ControlSink):
+            with self._lock:
+                if generation != self._motion_generation or sink is not self._sink:
+                    return
+                invalid = sink.validate(command, record_rejection=True)
+                if invalid is not None:
+                    self._tick_watchdog(sink)
+                    self._record_outcome(invalid, command)
+                    return
         started = time.monotonic()
         posture = self._posture_problem()
         duration = time.monotonic() - started
@@ -1341,12 +1412,22 @@ class LocoServoPlugin:
         has no way to tell us that happened.
         """
         try:
+            if nx or ny or nz:
+                self.check_velocity_lease()
             if self._loco is not None and hasattr(self._loco, "publish_velocity"):
                 self._loco.publish_velocity(nx, ny, nz)
             elif self._high_ctrl is not None:
-                self._high_ctrl.publish_cmd(nx, ny, nz, _default_cmd(), 0)
+                action = _default_cmd()
+                if nx or ny or nz:
+                    self.check_velocity_lease()
+                self._high_ctrl.publish_cmd(nx, ny, nz, action, 0)
             else:
                 raise RuntimeError("无可用的底盘控制接口")
+        except _LeaseExpired:
+            # The publish lock has now been released. Reuse the watchdog's
+            # brake and rebase path, including its SDK fault reporting.
+            self._tick_watchdog(self._sink)
+            return False
         except Exception as exc:                              # noqa: BLE001
             self._sdk_errors += 1
             self._target = (0., 0., 0.)
@@ -1365,6 +1446,11 @@ class LocoServoPlugin:
             self._sdk_errors = 0
         self._published += 1
         if nx or ny or nz:
+            # The SDK may return after the lease even if it began on time.
+            # Count the actual call but brake before reporting any success.
+            if self._expired():
+                self._tick_watchdog(self._sink)
+                return False
             now = time.monotonic()
             if self._last_nonzero_at is not None:
                 self._note_duration("nonzero_gap", now - self._last_nonzero_at)
@@ -1403,6 +1489,8 @@ class LocoServoPlugin:
             self._refused = 0
             target = self._calibration.to_normalised(vx, vy, wz)
             self._target = target
+            if not any(target):
+                self._expires_at_ms = None
 
             if self._dry_run:
                 self._applied += 1
@@ -1420,6 +1508,8 @@ class LocoServoPlugin:
                 return
 
             if not self._publish(*target):
+                if not self._output_fault:
+                    raise _LeaseExpired("速度指令已到期，已请求制动")
                 raise _OutputError(self._output_fault)
             self._applied += 1
 
@@ -1430,6 +1520,7 @@ class LocoServoPlugin:
             self._mode_request = None
             self._holds += 1
             self._target = (0.0, 0.0, 0.0)
+            self._expires_at_ms = None
             self._last_dry_run_target = None
             self._dry_run_log_count = 0
 

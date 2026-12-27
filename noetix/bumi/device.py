@@ -472,7 +472,8 @@ class LocoPlugin:
         with separate limiters can interleave inside a single publish, and the
         SDK has no way to tell us that happened.
         """
-        self._publish_cmd(x, y, z, _get_default_cmd(), 0)
+        guard = self._servo.check_velocity_lease if self._servo and (x or y or z) else None
+        self._publish_cmd(x, y, z, _get_default_cmd(), 0, before_send=guard)
 
     def _preempt_servo(self, reason: str, *, stop: bool = False) -> bool:
         """An explicit action outranks a streaming policy.
@@ -814,7 +815,7 @@ class LocoPlugin:
                     self._body_action = None
 
     def _publish_cmd(self, x: float, y: float, z: float, action_cmd, index: int = 0,
-                     *, cancel_event: threading.Event | None = None):
+                     *, cancel_event: threading.Event | None = None, before_send=None):
         """Send command with rate limiting (≥2ms between calls). action_cmd is ControlCmd enum."""
         with self._lock:
             now = time.monotonic()
@@ -825,6 +826,8 @@ class LocoPlugin:
             # rate-limit wait: a cancelled rotation must not restart motion.
             if cancel_event is not None and cancel_event.is_set():
                 return
+            if before_send is not None:
+                before_send()
             self._high_ctrl.publish_cmd(x, y, z, action_cmd, index)
             self._last_cmd_time = time.monotonic()
 

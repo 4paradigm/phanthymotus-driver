@@ -911,6 +911,7 @@ def navi_stream(monkeypatch):
     card = _card(loco=FakeLoco())
     clock = [10000]
     monkeypatch.setattr(time, "time", lambda: clock[0] / 1000)
+    monkeypatch.setattr(card, "_clock_ms", lambda: clock[0])
     card._executor = object()
     card._open = lambda _topic: object()
     card._start_repeat = lambda: None
@@ -918,7 +919,6 @@ def navi_stream(monkeypatch):
     assert result["state"] == "running"
     assert result["topic_in"] == card._info()["topic_in"] == [
         {"topic": "/nav/cmd", "format": "control/velocity"}]
-    card._sink._clock = lambda: clock[0]
     clock[0] += 10
     yield card, clock
     card.stop()
@@ -1228,7 +1228,7 @@ def test_navi_head_or_wrong_frame_never_drives_chassis(navi_stream, fields):
     {"frame_id": "map"}, {"format": "control/head_velocity"}, {"mode": "position"},
     {"joint_names": ["wz"] * 6}, {"units": {"linear": "mm/s"}},
     {"units": {"angular": "degrees/s"}}, {"units": {"time": "ms"}},
-    {"units": ["m/s"]}, {"units": None}, {"dof": 2},
+    {"units": ["m/s"]}, {"units": None}, {"dof": 2}, {"schema": "motus.control/2"},
 ])
 @pytest.mark.parametrize("echo", [False, True])
 def test_bumi_rejects_conflicting_metadata_before_mode_read(navi_stream, field, echo):
@@ -1621,6 +1621,132 @@ def test_bumi_superseded_inputs_are_visible_even_before_first_motion(navi_stream
         assert info["applied"] == 1 and info["last"]["seq"] == 3
         assert card._high_ctrl.mode_reads == 2
         assert card._loco.published == [(0, 0, round(.1 / .83, 6))]
+    finally:
+        release.set()
+        card.stop()
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_bumi_rate_limit_must_not_send_an_expired_frame(navi_stream, monkeypatch, repeat):
+    import runpy
+
+    card, clock = navi_stream
+    loader = ROOT / "noetix/bumi/tests/test_loco_destination.py"
+    device, _ = runpy.run_path(str(loader))["_load_device"](monkeypatch)
+    sent = []
+    ctrl = SimpleNamespace(publish_cmd=lambda *args: sent.append((clock[0], args[:3])))
+    plugin = device.LocoPlugin({}, "robot", None, ctrl)
+    monkeypatch.setattr(device, "_get_default_cmd", lambda: "walk")
+    monkeypatch.setattr(device, "time", SimpleNamespace(
+        monotonic=lambda: clock[0] / 1000, sleep=lambda _: clock.__setitem__(0, clock[0] + 2)))
+    card._loco = plugin
+    plugin.attach_servo(card)
+    plugin._last_cmd_time = clock[0] / 1000
+    start = clock[0]
+    if repeat:
+        assert _deliver(card, [.1, 0, 0, 0, 0, 0], ttl_ms=3)["verdict"] == "APPLIED"
+        assert len(sent) == 1 and sent[0][1][0] > 0
+        sent.clear()
+        card._repeat_once(card._repeat_stop)
+    else:
+        _deliver(card, [.1, 0, 0, 0, 0, 0], ttl_ms=1)
+    assert [v for _, v in sent] == [(0, 0, 0)] and sent[0][0] >= start + 2
+    assert card._info()["last"]["verdict"] == "DROPPED"
+    assert card._info()["applied"] == int(repeat)
+    assert card._info()["state"] == "ready" and not card._info()["output_fault"]
+    assert _deliver(card, [.1, 0, 0, 0, 0, 0], 2)["verdict"] == "APPLIED"
+    assert sent[-1][1][0] > 0
+
+
+def test_bumi_info_does_not_report_an_expired_target_as_running(navi_stream):
+    card, clock = navi_stream
+    assert _deliver(card, [.1, 0, 0, 0, 0, 0])["verdict"] == "APPLIED"
+    assert card._info()["state"] == "running"
+    clock[0] += 200
+    info = card.dispatch("info", {})
+    assert info["state"] == "ready" and "到期" in info["message"]
+    assert info["activity"]["state"] == "holding"
+    assert len(card._loco.published) == 1  # info must never write
+    card._repeat_once(card._repeat_stop)
+    assert card._loco.published[-1] == (0, 0, 0)
+    assert card._info()["state"] == "ready"
+    assert _deliver(card, [.1, 0, 0, 0, 0, 0], 2)["verdict"] == "APPLIED"
+    assert card._info()["state"] == "running"
+
+
+@pytest.mark.parametrize("conflict", [{"format": "control/head_velocity"}, {"units": {"time": "ms"}},
+                                      {"frame_id": "odom"}, {"joint_names": ["wz"] * 6}])
+@pytest.mark.parametrize("echo", [False, True])
+def test_bumi_conflicting_optional_declarations_cannot_mask_each_other(navi_stream, conflict, echo):
+    card, _ = navi_stream
+    frame = {"format": "control/velocity", "frame_id": "base_link",
+             "joint_names": loco_servo.AXIS_NAMES, "units": {"time": "s"}}
+    top = {**frame, "control_interface": dict(frame)}
+    (top["control_interface"] if echo else top).update(conflict)
+    assert _deliver(card, [.1, 0, 0, 0, 0, 0], **top)["verdict"] == "REJECTED"
+    assert not card._loco.published and not card._high_ctrl.mode_reads
+
+
+def test_bumi_rejected_config_reports_brake_and_refusal(navi_stream, monkeypatch):
+    card, _ = navi_stream
+    assert _deliver(card, [.1, 0, 0, 0, 0, 0])["verdict"] == "APPLIED"
+
+    def fail_zero(*values):
+        assert not any(values)
+        raise RuntimeError("zero failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(card._loco, "publish_velocity", fail_zero)
+        result = card.dispatch("config", {"require_standing": False})
+        assert result["state"] == "error" and not result["ok"]
+        assert "confirm" in result["error"] and "zero failed" in result["error"]
+        assert card.dispatch("config", {"dry_run": True})["dry_run"]
+        assert card.dispatch("stop", {})["state"] == "error"
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert len(card._loco.published) == 2 and card._loco.published[-1] == (0, 0, 0)
+
+
+def test_bumi_expiry_during_sdk_call_brakes_before_reporting(navi_stream, monkeypatch):
+    card, clock = navi_stream
+    publish = card._loco.publish_velocity
+
+    def late_return(*values):
+        publish(*values)
+        if any(values):
+            clock[0] += 200
+
+    monkeypatch.setattr(card._loco, "publish_velocity", late_return)
+    outcome = _deliver(card, [.1, 0, 0, 0, 0, 0])
+    assert outcome["verdict"] == "DROPPED"
+    assert len(card._loco.published) == 2 and card._loco.published[-1] == (0, 0, 0)
+    assert card._info()["applied"] == 0 and card._info()["published"] == 2
+    assert card._info()["state"] == "ready" and not card._info()["output_fault"]
+
+
+def test_bumi_expired_waiter_does_not_start_another_read(navi_stream, monkeypatch):
+    card, clock = navi_stream
+    reading, release, sent = _delay_mode_reader(card, monkeypatch)
+    ended = threading.Event()
+    record = card._record_outcome
+
+    def observed(outcome, command):
+        record(outcome, command)
+        ended.set()
+
+    monkeypatch.setattr(card, "_record_outcome", observed)
+    try:
+        _deliver(card, [.1, 0, 0, 0, 0, 0])
+        assert reading.wait(1)
+        _deliver(card, [.2, 0, 0, 0, 0, 0], 2, ttl_ms=20)
+        assert card._info()["state"] == "ready" and "工作模式" in card._info()["message"]
+        clock[0] += 20
+        release.set()
+        assert ended.wait(1) and not sent.is_set()
+        info = card._info()
+        assert info["last"]["verdict"] == "DROPPED" and info["last"]["seq"] == 2
+        assert info["state"] == "ready" and info["activity"]["event"] == "command_dropped"
+        assert info["last"]["reason"] == info["message"] and "expired" in info["message"]
+        assert card._high_ctrl.mode_reads == 1 and info["applied"] == 0
     finally:
         release.set()
         card.stop()
