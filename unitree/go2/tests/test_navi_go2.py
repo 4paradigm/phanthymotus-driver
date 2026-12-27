@@ -117,10 +117,16 @@ def sample(r, *, soc=90, remote=None, stamp=None, **changes):
                      wireless_remote=bytearray(40) if remote is None else remote))
 
 
+def activate_live(r, action, **args):
+    args["dry_run"] = False
+    offer = r.dispatch("request_confirmation", **args)
+    return r.dispatch(action, confirm=True, confirmation_id=offer.get("confirmation_id"), **args)
+
+
 def live(r, **args):
     sample(r)
     sample(r)
-    result = r.dispatch("start", dry_run=False, input_topic=TOPIC, **args)
+    result = activate_live(r, "start", input_topic=TOPIC, **args)
     assert result["state"] == "ready", result
 
 
@@ -149,6 +155,9 @@ def test_registration_defaults_and_disabled(rig):
         assert tool["topic_in"][0]["format"] == "control/velocity"
         assert list(tool["inputSchema"]["x-action-params"]) == ["pause"]
         assert tool["configSchema"]["properties"]["dry_run"]["default"] is True
+        assert tool["configSchema"]["properties"]["dry_run"]["enum"] == [True]
+        assert set(tool["configSchema"]["properties"]) == {"dry_run", "rotate_only"}
+        assert "request_confirmation" in tool["inputSchema"]["properties"]["action"]["enum"]
     for key in ("loco_servo", "loco", "state", "motion_switcher"):
         assert bundle(r.main, **{key: {"enabled": False}})._servo is None
     r.app.start_all()
@@ -228,6 +237,71 @@ def test_core_full_minimal_and_no_echo(rig):
     assert r.sdk.Move.call_count == 4 and r.info()["refused"] == 0
 
 
+@pytest.mark.parametrize("target", [
+    {"format": "control/head_velocity", "resource": "head"},
+    {"format": "control/head_velocity"}, {"resource": "head"},
+    {"format": "control/velocity", "resource": "head"},
+    {"format": "control/head_velocity", "resource": "base"},
+    {"resource": None}, {"format": ["control/velocity"]},
+    {"control_interface": {"resource": "head"}},
+    {"resource": "base", "control_interface": {"format": "control/head_velocity"}},
+    {"groups": [{"resource": "head"}]},
+    {"format": "control/velocity", "resource": "base", "control_interface": {
+        "resource": "base", "groups": [{"resource": "base"}, {"resource": "head"}]}},
+    {"control_interface": {"groups": [{"format": "control/head_velocity"}]}},
+    {"control_interface": {"groups": {"resource": "head"}}},
+    {"control_interface": {"groups": ["head"]}},
+    {"groups": [{"frame": "head_link"}]},
+    {"groups": [{"frame_id": "head_link"}]},
+    {"groups": [{"format": "control/head_velocity"}]},
+    {"control_interface": {"frame": "base_link", "groups": [{"frame": "head_link"}]}},
+    {"control_interface": {"groups": [{"frame": "base_link", "frame_id": "head_link"}]}},
+    {"x-resource": ["head"]},
+    {"resource": "base", "x-resource": ["base", "head"]},
+    {"groups": [{"x-resource": "head"}]},
+    {"control_interface": {"x-resource": ["head"]}},
+    {"control_interface": {"groups": [{"resource": "base", "x-resource": ["head"]}]}},
+])
+def test_primary_port_rejects_conflicting_velocity_target(rig, target):
+    r = rig
+    live(r)
+    # A head bound to port 0 uses the same topic and source as the chassis.
+    # Most commands (including seq 2) have no descriptor echo.
+    send(r, vx=0., wz=.25, seq=2, **target)
+    assert not r.sdk.mock_calls and r.mode.CheckMode.call_count == 1
+    assert r.info()["last_command"]["verdict"] == "REJECTED"
+
+
+@pytest.mark.parametrize("target", [
+    {}, {"resource": "base"}, {"format": "control/velocity"},
+    {"format": "control/velocity", "resource": "base", "control_interface": {
+        "groups": [{"name": "base", "offset": 0, "count": 6, "unit": "m/s", "resource": "base"}]}},
+    {"x-resource": "base"}, {"x-resource": ["base"]},
+    {"control_interface": {"x-resource": ["base"], "groups": [
+        {"frame": "base_link", "frame_id": "base_link", "x-resource": "base"}]}},
+])
+def test_primary_port_base_yaw_and_zero_keep_legacy_compatibility(rig, target):
+    r = rig
+    live(r)
+    send(r, vx=0., wz=.25, **target)
+    send(r, vx=0., wz=0., format="control/head_velocity", resource="head", seq=2)
+    assert r.sdk.mock_calls == [call.Move(0., 0., .2)]
+    assert r.info()["refused"] == 1
+    send(r, vx=0., wz=0., seq=2, **target)
+    assert r.sdk.mock_calls == [call.Move(0., 0., .2), call.StopMove()]
+
+
+def test_primary_port_head_yaw_cannot_extend_base_lease(rig):
+    r = rig
+    live(r, rotate_only=True)
+    send(r, vx=0., wz=.25, ttl_ms=200, format="control/velocity", resource="base")
+    r.clock.t += 100
+    send(r, vx=0., wz=.25, ttl_ms=300, format="control/head_velocity", resource="head")
+    r.clock.t += 96
+    r.card._tick()
+    assert r.sdk.mock_calls == [call.Move(0., 0., .2), call.StopMove()]
+
+
 @pytest.mark.parametrize("ttl,late,stop_ret", [(200, 0, 0), (200, 1, 0), (200, 1, 3104), (300, 25, 3104)])
 def test_expired_previous_lease_before_next_timer(rig, ttl, late, stop_ret):
     r = rig
@@ -257,6 +331,51 @@ def test_previous_lease_expires_inside_mode_check(rig):
     assert r.info()["last_command"]["verdict"] == "DROPPED"
     send(r, vx=.6)
     assert r.sdk.mock_calls[-1] == call.Move(.25, 0., 0.)
+
+
+@pytest.mark.parametrize("ret", [0, 3104])
+def test_previous_lease_expires_in_final_feedback_check(rig, ret):
+    r = rig
+    live(r)
+    send(r, ttl_ms=100)
+    check = r.card._check_feedback
+    def last_check(control):
+        check(control)
+        r.clock.t += 96
+    r.card._check_feedback = last_check
+    r.sdk.StopMove.return_value = ret
+    send(r, ttl_ms=300)
+    assert r.sdk.mock_calls == [call.Move(.25, 0., 0.), call.StopMove()]
+    assert r.info()["stop_pending"] is bool(ret)
+    assert r.info()["last_command"]["verdict"] == ("ERROR" if ret else "DROPPED")
+
+
+@pytest.mark.parametrize("elapsed", [49, 50, 96])
+@pytest.mark.parametrize("activation", ["start", "resume", "moving"])
+def test_sdk_success_after_mode_timeout_cannot_enable_motion(rig, activation, elapsed):
+    r = rig
+    sample(r)
+    sample(r)
+    if activation != "start":
+        live(r)
+        if activation == "resume":
+            assert r.dispatch("pause")["state"] == "paused"
+        else:
+            send(r)
+    def late_success():
+        r.clock.t += elapsed
+        return 0, {"form": "0", "name": "mcf"}
+    r.mode.CheckMode.side_effect = late_success
+    if activation == "moving":
+        send(r)
+        assert r.sdk.Move.call_count == (2 if elapsed < 50 else 1)
+        assert r.sdk.StopMove.call_count == int(elapsed >= 50)
+        assert r.info()["state"] == ("running" if elapsed < 50 else "error")
+    else:
+        result = activate_live(r, activation, input_topic=TOPIC)
+        good = "ready" if activation == "start" else "running"
+        assert result["state"] == (good if elapsed < 50 else "error")
+        assert not r.sdk.mock_calls
 
 
 def test_step_and_zero_axes_and_full_stop(rig):
@@ -320,7 +439,7 @@ def test_pause_sequence_replay_control_plane_and_old_callback(rig):
     send(r, seq=1)
     send(r, seq=1, source="mcp__actucore__navi_head")
     assert r.dispatch("pause")["state"] == "paused"
-    assert r.dispatch("resume")["state"] == "running"
+    assert activate_live(r, "resume")["state"] == "running"
     send(r, stamp_ms=r.clock.t)
     send(r, seq=1)
     assert r.sdk.Move.call_count == 1
@@ -374,20 +493,20 @@ def test_bad_feedback_never_sends_rpc(rig, change):
     r = rig
     sample(r)
     sample(r, **change)
-    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    assert activate_live(r, "start", input_topic=TOPIC)["state"] == "error"
     assert not r.sdk.mock_calls and r.info()["feedback"]["issues"]
     json.dumps(r.info(), allow_nan=False)
 
 
 def test_missing_nonprogressing_and_stale_feedback(rig):
     r = rig
-    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    assert activate_live(r, "start", input_topic=TOPIC)["state"] == "error"
     sample(r)
     sample(r, stamp=1)
-    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    assert activate_live(r, "start", input_topic=TOPIC)["state"] == "error"
     sample(r)
     r.clock.t += 501
-    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    assert activate_live(r, "start", input_topic=TOPIC)["state"] == "error"
     assert not r.sdk.mock_calls
 
 
@@ -411,7 +530,7 @@ def test_stale_leg_lock_never_released_by_stop(rig, code):
                                   (0, {"name": "mcf", "form": "1"}), (3104, None)])
 def test_wrong_or_unavailable_mode(rig, mode):
     rig.mode.CheckMode.return_value = mode
-    assert rig.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    assert activate_live(rig, "start", input_topic=TOPIC)["state"] == "error"
     assert not rig.sdk.mock_calls
 
 
@@ -439,7 +558,7 @@ def test_other_owners_and_manual_stop(rig):
     r.app.dispatch("loco", {"action": "move", "vx": .3})
     sample(r)
     sample(r)
-    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    assert activate_live(r, "start", input_topic=TOPIC)["state"] == "error"
     r.app.dispatch("loco", {"action": "stop_move"})
     live(r)
     send(r)
@@ -452,7 +571,7 @@ def test_other_owners_and_manual_stop(rig):
     assert r.sdk.Move.call_count == 1
     assert r.dispatch("stop")["state"] == "idle"
     r.app._plugins.append(NS(motion_busy=lambda: True))
-    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    assert activate_live(r, "start", input_topic=TOPIC)["state"] == "error"
 
 
 def test_timeout_reply_cannot_confirm_manual_stop(rig):
@@ -649,7 +768,7 @@ def test_manual_control_cannot_run_concurrently_with_live_start(rig):
     sample(r)
     sample(r)
     def pending_call():
-        return r.dispatch("start", input_topic=TOPIC, dry_run=False)
+        return activate_live(r, "start", input_topic=TOPIC)
     result = r.card.call_other("move", pending_call)
     assert result["state"] == "error" and not r.sdk.mock_calls
     r.app.dispatch("obstacles_avoid", {"action": "take_control"})
@@ -686,7 +805,7 @@ def test_avoidance_take_control_receipt_and_servo_blocker(rig, reply, code, conf
     assert status["last_take_control"] == receipt
     assert r.info()["base_blockers"]["obstacles_avoid"] == receipt["message"]
     assert r.dispatch("stop")["state"] == "idle"
-    result = r.dispatch("start", input_topic=TOPIC, dry_run=False)
+    result = activate_live(r, "start", input_topic=TOPIC)
     assert result["state"] == "error" and receipt["message"] in result["message"]
     assert not r.module._clients.called and not r.sdk.mock_calls
     assert proxy.mock_calls == [call.OA_UseRemoteCommandFromApi(True), call.OA_SwitchGet()]
@@ -709,7 +828,7 @@ def test_avoidance_take_control_in_flight_is_unconfirmed(rig):
     try:
         assert started.wait(1)
         assert "等待" in r.info()["base_blockers"]["obstacles_avoid"]
-        assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+        assert activate_live(r, "start", input_topic=TOPIC)["state"] == "error"
     finally:
         finish.set()
         worker.join(1)
@@ -727,7 +846,7 @@ def test_avoidance_move_does_not_confirm_takeover(rig):
     status = r.app.dispatch("obstacles_avoid", {"action": "get_status"})
     assert status["last_take_control"] is None
     assert "避障移动" in r.info()["base_blockers"]["obstacles_avoid"]
-    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    assert activate_live(r, "start", input_topic=TOPIC)["state"] == "error"
     assert proxy.mock_calls == [call.OA_Move(.1, 0., 0.), call.OA_SwitchGet()]
 
 
@@ -764,7 +883,7 @@ def test_oa_release_only_current_claim_and_new_stopped_feedback(rig, motion):
         sample(r)
     oa(r, "stop")
     assert "obstacles_avoid" in r.info()["base_blockers"]
-    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    assert activate_live(r, "start", input_topic=TOPIC)["state"] == "error"
     assert proxy.OA_UseRemoteCommandFromApi.call_args_list == [call(True)]
     prior = proxy.mock_calls.copy()
     receipt = oa(r, "release_control", instance_id="oa-1", claim_id=key)
@@ -775,13 +894,13 @@ def test_oa_release_only_current_claim_and_new_stopped_feedback(rig, motion):
     assert oa(r, "get_status")["last_release_control"] == receipt
     assert oa(r, "release_control", instance_id="oa-1", claim_id=key)["ret"] == -1
     assert proxy.OA_UseRemoteCommandFromApi.call_count == 2
-    stale = r.dispatch("start", input_topic=TOPIC, dry_run=False)
+    stale = activate_live(r, "start", input_topic=TOPIC)
     assert stale["state"] == "error" and "避障" in stale["message"]
     r.clock.t += 1
     sample(r, velocity=[.2, 0., 0.])
-    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    assert activate_live(r, "start", input_topic=TOPIC)["state"] == "error"
     sample(r)
-    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "ready"
+    assert activate_live(r, "start", input_topic=TOPIC)["state"] == "ready"
     assert not r.sdk.mock_calls
 
 
@@ -799,7 +918,7 @@ def test_oa_release_failure_locks_and_cannot_use_other_receipts(rig, reply):
     r.clock.t += 1
     sample(r)
     assert result["message"] in r.info()["base_blockers"]["obstacles_avoid"]
-    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    assert activate_live(r, "start", input_topic=TOPIC)["state"] == "error"
     assert oa(r, "release_control", claim_id=key)["ret"] == -1
     for action in ("move", "take_control", "disable"):
         assert oa(r, action)["ret"] == -1
@@ -1007,7 +1126,7 @@ def test_oa_release_in_flight_excludes_motion_but_not_braking(rig, interrupt):
         assert oa(r, "release_control", claim_id=key)["ret"] == -1
         assert oa(r, "move", vx=.1)["ret"] == -1
         assert r.app.dispatch("loco", {"action":"move","vx":.1})["ret"] == -1
-        assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+        assert activate_live(r, "start", input_topic=TOPIC)["state"] == "error"
         if interrupt == "stop_move":
             assert r.app.dispatch("loco", {"action":"stop_move"})["ret"] == 0
         elif interrupt == "remote":
@@ -1079,14 +1198,55 @@ def test_bad_cancellation_before_check_and_existing_locks(rig):
     assert not r.sdk.StopMove.called and not r.app._rpc_proxy.mock_calls
 
 
+@pytest.mark.parametrize("args", [
+    {"dry_run": False}, {"config": {"dry_run": False}},
+    {"dry_run": False, "confirm": True},
+    {"dry_run": False, "confirm": True, "confirmation_id": "replay"},
+])
+def test_live_requires_operator_confirmation_on_start(rig, args):
+    r = rig
+    sample(r)
+    sample(r)
+    assert r.dispatch("start", input_topic=TOPIC, **args)["state"] == "error"
+    assert r.info()["state"] == "idle"
+    assert not r.module._clients.called and r.card._node is None
+
+
+@pytest.mark.parametrize("args", [
+    {"dry_run": False}, {"config": {"dry_run": False}},
+    {"dry_run": False, "confirm": True}, {"confirm": True}, {"confirmation_id": "old"},
+])
+def test_config_replay_cannot_enable_motion(rig, args):
+    r = rig
+    sample(r)
+    sample(r)
+    with pytest.raises(ValueError):
+        r.dispatch("config", instance_id="saved", **args)
+    assert r.dispatch("start", instance_id="saved", input_topic=TOPIC)["control_interface"]["dry_run"]
+    send(r)
+    assert not r.module._clients.called and not r.sdk.mock_calls
+
+
+def test_mounted_live_setting_cannot_enable_motion(rig):
+    r = rig
+    app = bundle(r.main, loco_servo={"enabled": True, "dry_run": False})
+    try:
+        info = app.dispatch("loco_servo", {"action": "info"})
+        assert info["dry_run"] is True and info["state"] == "error"
+        assert app.dispatch("loco_servo", {"action": "start", "input_topic": TOPIC})["state"] == "error"
+        assert not r.module._clients.called and app._servo._node is None
+    finally:
+        app.stop_all()
+
+
 def test_core_instance_config_precedes_start_and_never_leaks(rig):
     r = rig
     sample(r)
     sample(r)
-    cfg = r.dispatch("config", instance_id="live", dry_run=False, rotate_only=True)
-    assert cfg == {"ok": True, "dry_run": False, "rotate_only": True}
+    cfg = r.dispatch("config", instance_id="live", dry_run=True, rotate_only=True)
+    assert cfg == {"ok": True, "dry_run": True, "rotate_only": True}
     assert not r.module._clients.called
-    assert r.dispatch("start", input_topics=[TOPIC], instance_id="live")["state"] == "ready"
+    assert activate_live(r, "start", input_topics=[TOPIC], instance_id="live")["state"] == "ready"
     send(r, .3, .2)
     assert r.sdk.mock_calls == [call.Move(0., 0., .2)]
     assert r.dispatch("stop")["state"] == "idle"
@@ -1094,6 +1254,129 @@ def test_core_instance_config_precedes_start_and_never_leaks(rig):
     assert result["control_interface"]["dry_run"] is True
     send(r)
     assert r.info()["dry_run_commands"] == 1 and r.sdk.Move.call_count == 1
+
+
+def offer_for(r, **args):
+    params = {"dry_run": False, "instance_id": "operator", "input_topic": TOPIC, **args}
+    offer = r.dispatch("request_confirmation", **params)
+    assert offer["state"] == "confirmation_required" and offer["expires_in_ms"] == 30000
+    assert offer["operation"] == ("start" if r.info()["state"] == "idle" else "resume")
+    return {**params, "confirm": True, "confirmation_id": offer["confirmation_id"]}
+
+
+@pytest.mark.parametrize("change", [
+    {"instance_id": "other"}, {"input_topic": "/other"}, {"rotate_only": True},
+    {"confirmation_id": None}, {"confirmation_id": "old"}, {"confirm": 1},
+    {"confirm": False}, {"confirm": "true"}, {"config": {"dry_run": False}},
+    {"config": {"confirm": True}}, {"dry_run": True},
+])
+def test_confirmation_bound_and_consumed_on_mismatch(rig, change):
+    r = rig
+    sample(r)
+    sample(r)
+    args = offer_for(r)
+    assert r.dispatch("start", **{**args, **change})["state"] == "error"
+    assert r.dispatch("start", **args)["state"] == "error"
+    assert not r.module._clients.called and r.info()["state"] == "idle"
+
+
+@pytest.mark.parametrize("cancel", ["elapsed", "stop", "pause", "new", "override", "config"])
+def test_confirmation_invalidated_before_start(rig, cancel):
+    r = rig
+    sample(r)
+    sample(r)
+    args = offer_for(r)
+    if cancel == "elapsed":
+        r.clock.t += 30000
+        sample(r)
+        sample(r)
+    elif cancel == "new":
+        assert offer_for(r)["confirmation_id"] != args["confirmation_id"]
+    elif cancel == "override":
+        override_pulse(r, elapsed=0)
+    elif cancel == "config":
+        r.dispatch("config", instance_id="operator", rotate_only=True)
+    else:
+        r.dispatch(cancel)
+    assert r.dispatch("start", **args)["state"] == "error"
+    assert not r.module._clients.called
+
+
+def test_confirmation_not_logged_reissued_or_persisted(rig, capsys):
+    r = rig
+    sample(r)
+    sample(r)
+    first = offer_for(r)
+    for _ in range(3):
+        assert first["confirmation_id"] not in json.dumps(r.info())
+    assert not r.sdk.mock_calls and not r.module._clients.called
+    assert r.dispatch("start", **first)["state"] == "ready"
+    send(r)
+    assert r.dispatch("pause")["state"] == "paused"
+    assert r.dispatch("resume", instance_id="operator")["state"] == "error"
+    assert r.dispatch("resume", **first)["state"] == "error"
+    assert r.info()["state"] == "paused"
+    second = offer_for(r)
+    assert second["confirmation_id"] != first["confirmation_id"]
+    assert r.dispatch("resume", **second)["state"] == "running"
+    assert r.dispatch("stop")["state"] == "idle"
+    assert r.dispatch("start", **second)["state"] == "error"
+    assert r.dispatch("start", input_topic=TOPIC, instance_id="operator")["control_interface"]["dry_run"]
+    send(r)
+    assert r.sdk.mock_calls == [call.Move(.25, 0., 0.), call.StopMove()]
+    captured = str(capsys.readouterr())
+    assert all(x["confirmation_id"] not in captured for x in (first, second))
+
+
+def test_failed_mode_check_consumes_confirmation(rig):
+    r = rig
+    sample(r)
+    sample(r)
+    args = offer_for(r)
+    r.mode.CheckMode.return_value = (3104, {})
+    assert r.dispatch("start", **args)["state"] == "error"
+    r.mode.CheckMode.return_value = (0, {"form": "0", "name": "mcf"})
+    assert r.dispatch("start", **args)["state"] == "error"
+    assert r.mode.CheckMode.call_count == 1 and not r.sdk.mock_calls
+    assert r.dispatch("start", **offer_for(r))["state"] == "ready"
+
+
+def test_client_setup_cannot_outlive_operator_confirmation(rig):
+    r = rig
+    sample(r)
+    sample(r)
+    args = offer_for(r)
+    def slow_setup():
+        r.clock.t += 30000
+        sample(r)
+        sample(r)
+        return r.sdk, r.mode
+    r.module._clients.side_effect = slow_setup
+    result = r.dispatch("start", **args)
+    assert result["state"] == "error" and "确认" in result["message"]
+    assert r.card._node is None and not r.sdk.mock_calls
+
+
+def test_wall_clock_jump_after_query_cannot_mask_expiry(rig):
+    r = rig
+    live(r)
+    send(r)
+    def jump():
+        r.clock.time = lambda: (r.clock.t + 400) / 1000
+        return 0, {"form": "0", "name": "mcf"}
+    r.mode.CheckMode.side_effect = jump
+    send(r)
+    assert r.info()["state"] == "error"
+    assert r.sdk.mock_calls == [call.Move(.25, 0., 0.), call.StopMove()]
+
+
+def test_dry_run_can_resume_without_motion_confirmation(rig):
+    r = rig
+    assert r.dispatch("start", input_topic=TOPIC)["state"] == "ready"
+    assert r.dispatch("pause")["state"] == "paused"
+    assert r.dispatch("resume")["state"] == "running"
+    send(r)
+    assert r.info()["dry_run_commands"] == 1 and not r.module._clients.called
 
 
 @pytest.mark.parametrize("boundary", ["start", "resume", "restart"])
@@ -1104,7 +1387,7 @@ def test_same_millisecond_queue_and_stream_sequence(rig, boundary):
         send(r, seq=21)
         if boundary == "resume":
             r.dispatch("pause")
-            assert r.dispatch("resume")["state"] == "running"
+            assert activate_live(r, "resume")["state"] == "running"
         else:
             r.dispatch("stop")
             live(r)
@@ -1358,7 +1641,7 @@ def test_locked_raw_motion_path_refuses_live_start_without_waiting(rig):
     sample(r)
     answer = []
     def start():
-        answer.append(r.dispatch("start", input_topic=TOPIC, dry_run=False))
+        answer.append(activate_live(r, "start", input_topic=TOPIC))
     with r.card._loco._move_lock:
         runner = threading.Thread(target=start)
         runner.start()
@@ -1401,7 +1684,7 @@ def test_watchdog_expiry_retries_timeout_once_and_stays_disarmed(rig):
         time.sleep(.01)
     assert r.info()["stop_ret"] == 0 and r.info()["stop_retries"] == 1
     assert r.info()["state"] == "error"
-    assert r.dispatch("resume")["state"] == "error"
+    assert activate_live(r, "resume")["state"] == "error"
     send(r)
     assert r.sdk.mock_calls == [call.Move(.25, 0., 0.), call.StopMove(), call.StopMove()]
     assert r.dispatch("stop")["state"] == "idle" and done.wait(.5)
@@ -1421,7 +1704,7 @@ def test_resume_requires_original_instance_and_unchanged_intent(rig, changes):
     send(r)
     assert result["state"] == "error" and r.info()["state"] == "paused"
     assert r.sdk.mock_calls == [call.Move(.25, 0., 0.), call.StopMove()]
-    assert r.dispatch("resume", instance_id="A", dry_run=False, input_topic=TOPIC)["state"] == "running"
+    assert activate_live(r, "resume", instance_id="A", input_topic=TOPIC)["state"] == "running"
     send(r)
     assert r.sdk.Move.call_count == 2
     assert r.dispatch("pause")["state"] == "paused"  # Global safety hook.
@@ -1465,7 +1748,7 @@ def test_brief_takeover_invalidates_control_session(rig, phase):
         sample(r)
         sample(r)
         r.mode.CheckMode.side_effect = query
-        assert r.dispatch("start", dry_run=False, input_topic=TOPIC)["state"] == "error"
+        assert activate_live(r, "start", input_topic=TOPIC)["state"] == "error"
         assert not r.sdk.mock_calls
         return
     live(r)
@@ -1478,7 +1761,7 @@ def test_brief_takeover_invalidates_control_session(rig, phase):
     else:
         r.mode.CheckMode.side_effect = query
     if phase in ("resume", "paused"):
-        assert r.dispatch("resume")["state"] == "error"
+        assert activate_live(r, "resume")["state"] == "error"
     send(r)
     send(r)
     assert r.info()["state"] in ("error", "paused")
@@ -1507,7 +1790,7 @@ def test_damp_can_interrupt_pending_activation(rig, activation):
     r.app._rpc_proxy.Damp.side_effect = r.sdk.Damp.side_effect = lambda: damp.set() or 0
     result = []
     def activate():
-        result.append(r.dispatch(activation, dry_run=False, input_topic=TOPIC))
+        result.append(activate_live(r, activation, input_topic=TOPIC))
     worker = threading.Thread(target=activate)
     worker.start()
     assert entered.wait(1)
@@ -1571,7 +1854,7 @@ def test_recheck_ownership_after_mode_query(rig, activation):
         r.app._plugins.append(NS(motion_busy=lambda: True))
         return 0, {"form": "0", "name": "mcf"}
     r.mode.CheckMode.side_effect = claim_during_query
-    result = r.dispatch(activation, dry_run=False, input_topic=TOPIC)
+    result = activate_live(r, activation, input_topic=TOPIC)
     assert result["state"] == "error" and not r.sdk.mock_calls
     assert r.info()["state"] == ("idle" if activation == "start" else "paused")
 
@@ -1588,7 +1871,7 @@ def test_stop_and_config_during_client_setup(rig):
     r.module._clients.side_effect = blocked_setup
     answer = []
     def activate():
-        answer.append(r.dispatch("start", input_topic=TOPIC, dry_run=False))
+        answer.append(activate_live(r, "start", input_topic=TOPIC))
     worker = threading.Thread(target=activate)
     worker.start()
     assert entered.wait(1)
@@ -1611,7 +1894,7 @@ def test_only_a_new_session_can_recover_from_takeover(rig):
     assert r.dispatch("pause")["state"] == "paused"
     override_pulse(r, elapsed=0)
     for _ in range(2):
-        assert r.dispatch("resume", instance_id="one")["state"] == "error"
+        assert activate_live(r, "resume", instance_id="one")["state"] == "error"
     assert r.dispatch("stop")["state"] == "idle"
     live(r, instance_id="two")
     send(r)
@@ -1660,7 +1943,7 @@ def test_camera_waiting_for_a_photo_does_not_reserve_base(rig, vision):
     try:
         live(r)
         assert r.dispatch("pause")["state"] == "paused"
-        assert r.dispatch("resume")["state"] == "running"
+        assert activate_live(r, "resume")["state"] == "running"
     finally:
         release.set()
         worker.join(1)
@@ -1857,14 +2140,14 @@ def test_nav_terminal_paths_release_and_require_new_feedback(rig, navigation, fa
     assert nav.dispatch("wait_navigation_done", {})["status"] == end["status"]
     # OA_Move uses the no-reply API. Even a successful control release cannot
     # make an old stationary sample proof of the current velocity.
-    result = r.dispatch("start", input_topic=TOPIC, dry_run=False)
+    result = activate_live(r, "start", input_topic=TOPIC)
     assert result["state"] == "error" and "导航" in result["message"]
     assert not r.sdk.mock_calls
     r.clock.t += 1
     sample(r, velocity=[.2, 0., 0.])
-    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    assert activate_live(r, "start", input_topic=TOPIC)["state"] == "error"
     sample(r)
-    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "ready"
+    assert activate_live(r, "start", input_topic=TOPIC)["state"] == "ready"
 
 
 @pytest.mark.parametrize("zero, release, stage", [
@@ -1881,7 +2164,7 @@ def test_nav_cleanup_failure_latches_named_owner(rig, navigation, zero, release,
     assert stage in r.info()["base_blockers"]["spatial"]
     r.clock.t += 100
     sample(r)
-    result = r.dispatch("start", input_topic=TOPIC, dry_run=False)
+    result = activate_live(r, "start", input_topic=TOPIC)
     assert result["state"] == "error" and "spatial" in result["message"] and stage in result["message"]
     assert "error" in nav.dispatch("navigate_to_map_coordinate", {"x": 0., "y": 0.})
     assert nav.motion_busy() and nav._rpc_proxy.OA_Move.call_count == 1 and not r.sdk.mock_calls
@@ -1907,7 +2190,7 @@ def test_nav_release_in_flight_blocks_next_navigation_and_servo(rig, navigation)
         assert r.app.dispatch("spatial", {"action": "stop_nav"})["release_pending"]
         assert nav.motion_busy() and "spatial" in r.info()["base_blockers"]
         assert "error" in r.app.dispatch("spatial", args.copy())
-        assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+        assert activate_live(r, "start", input_topic=TOPIC)["state"] == "error"
         r.clock.t += 1
         sample(r)
     finally:
@@ -1920,10 +2203,10 @@ def test_nav_release_in_flight_blocks_next_navigation_and_servo(rig, navigation)
              mode=0, gait_type=0, progress=0., error_code=100,
              imu_state=NS(gyroscope=[0., 0., 0.]))
     r.card.feedback.sport(msg, r.clock.monotonic())
-    result = r.dispatch("start", input_topic=TOPIC, dry_run=False)
+    result = activate_live(r, "start", input_topic=TOPIC)
     assert result["state"] == "error" and "low" in result["message"] and not r.sdk.mock_calls
     sample(r, stamp=5)
-    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "ready"
+    assert activate_live(r, "start", input_topic=TOPIC)["state"] == "ready"
 
 
 @pytest.mark.parametrize("step", ["switch", "control"])

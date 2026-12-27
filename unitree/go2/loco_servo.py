@@ -4,6 +4,7 @@ import copy
 import json
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 
 from common.control import ControlSink, parse_descriptor
@@ -15,6 +16,7 @@ NAVI = "mcp__actucore__navi"
 LEASE_MS = 500
 SDK_TIMEOUT_MS = 50
 WATCH_PERIOD = .02
+CONFIRMATION_TTL_MS = 30_000
 OPTIONS = {"dry_run": True, "rotate_only": False}
 META = {"instance_id", "input_topic", "input_topics", "_tool_name", "config"}
 
@@ -52,15 +54,19 @@ def descriptor(settings):
             "rotate_only": settings["rotate_only"]}
 
 
-def _settings(current, args):
+def _settings(current, args, *, activation=False):
     nested = args.get("config", {})
     if not isinstance(nested, dict):
         raise ValueError("config 必须是对象")
     result = current.copy()
     for fields in (nested, {key: v for key, v in args.items() if key not in META}):
         for key, value in fields.items():
+            if activation and fields is not nested and key in ("confirm", "confirmation_id"):
+                continue
             if key not in OPTIONS or type(value) is not bool:
                 raise ValueError(f"无效设置 {key}，仅支持布尔 dry_run 和 rotate_only")
+            if key == "dry_run" and not value and (not activation or fields is nested):
+                raise ValueError("持久配置及嵌套 config 仅允许 dry_run=true，实动需操作员当次确认")
             if key in nested and value is not nested[key]:
                 raise ValueError(f"设置冲突 {key}")
             result[key] = value
@@ -106,6 +112,7 @@ class LocoServo:
         self._instances = {}
         self._instance = None
         self._starting = False
+        self._confirmation = None
         self._control_generation = None
         self._executor = executor
         self._loco = loco
@@ -128,7 +135,6 @@ class LocoServo:
         self._last = None
         self._sent = self._simulated = self._refused = 0
         self._output = ZERO
-        self._expires_ms = None
         self._barrier = 0
         self._closed = False
 
@@ -139,7 +145,11 @@ class LocoServo:
             "topic_in": [{"format": "control/velocity", "desc": "Navi 底盘 twist，前后 m/s，转向 rad/s"}],
             "inputSchema": {"type": "object", "required": ["action"],
                             "properties": {"action": {"type": "string", "enum": [
-                                "start", "pause", "resume", "stop", "info"]},
+                                "start", "pause", "resume", "stop", "info", "request_confirmation"]},
+                                "dry_run": {"type": "boolean"},
+                                "rotate_only": {"type": "boolean"},
+                                "confirm": {"type": "boolean", "description": "仅操作员当次确认实动"},
+                                "confirmation_id": {"type": "string", "description": "仅限本次启动或恢复"},
                                 "input_topic": {"type": "string"},
                                 "input_topics": {"type": "array", "items": {"type": "string"}}},
                             "x-resource": "base", "x-is-dangerous": True,
@@ -148,8 +158,8 @@ class LocoServo:
                                         ("on_interrupt_motion", "on_interrupt_all")}},
             "configSchema": {"type": "object", "properties": {
                 key: {"type": "boolean", "scope": "instance", "description": text,
-                      "default": self._configured[key]}
-                for key, text in (("dry_run", "空跑，仅校验并计数。停止后设置，下次启动生效。"),
+                      "default": self._configured[key], **({"enum": [True]} if key == "dry_run" else {})}
+                for key, text in (("dry_run", "保存设置仅允许空跑。实动需操作员当次确认。"),
                                   ("rotate_only", "仅转向，忽略合规前进速度，保留转向。停止后设置。"))}},
         }
 
@@ -250,26 +260,51 @@ class LocoServo:
 
     def _activate(self, action, args):
         instance = args.get("instance_id")
-        required = "idle" if action == "start" else "paused"
         with self._lock:
+            # A single pending offer, consumed on any attempt, including one
+            # that subsequently fails a hardware check. Polling info is inert.
+            offer, self._confirmation = self._confirmation, None
+            requesting = action == "request_confirmation"
+            if requesting:
+                action = "resume" if self._state == "paused" else "start"
+            required = "idle" if action == "start" else "paused"
             if self._closed or self._starting or self._state != required:
                 raise ValueError(self._fault or "请先确认当前伺服状态")
             if instance is not None and not isinstance(instance, str):
                 raise ValueError("instance_id 必须是字符串")
             if action == "start":
                 topic = _topic(args)
-                settings = _settings(self._instances.get(instance, self._configured), args)
+                settings = _settings(self._instances.get(instance, self._configured), args, activation=True)
                 control = None if settings["dry_run"] else self.feedback.override_generation
             else:
                 if instance != self._instance:
                     raise ValueError("只能恢复原伺服实例")
-                if _settings(self._settings, args) != self._settings:
+                if _settings(self._settings, args, activation=True) != self._settings:
                     raise ValueError("恢复不能修改空跑或转向设置，请先停止伺服")
                 if ("input_topic" in args or "input_topics" in args) and _topic(args) != self._topic:
                     raise ValueError("恢复不能更换速度输入")
                 settings = self._settings
+                topic = self._topic
                 control = self._control_generation
-            if not settings["dry_run"]:
+            supplied = "confirm" in args or "confirmation_id" in args
+            if settings["dry_run"]:
+                if requesting or supplied:
+                    raise ValueError("空跑不接受实动确认")
+            else:
+                binding = (self._generation, action, instance, topic, settings, control)
+                if requesting:
+                    if supplied or args.get("dry_run") is not False:
+                        raise ValueError("申请时须明确 dry_run=false，不能附带旧确认")
+                    identifier = uuid.uuid4().hex
+                    self._confirmation = (identifier, time.monotonic() + CONFIRMATION_TTL_MS / 1000, binding)
+                    return {"state": "confirmation_required", "operation": action, "instance_id": instance,
+                            "input": topic, **settings, "confirmation_id": identifier,
+                            "expires_in_ms": CONFIRMATION_TTL_MS}
+                if (args.get("dry_run") is not False or args.get("confirm") is not True
+                        or offer is None or args.get("confirmation_id") != offer[0]
+                        or time.monotonic() >= offer[1] or binding != offer[2]):
+                    raise ValueError("实动需先 request_confirmation，再以相同设置和当次 confirmation_id、"
+                                     "dry_run=false、confirm=true 明确启动或恢复")
                 self._check_ownership()
             self._starting = True
             self._interrupt.clear()
@@ -290,6 +325,8 @@ class LocoServo:
                         or generation != self._generation):
                     raise ValueError("启动或恢复已被中断")
                 if not settings["dry_run"]:
+                    if time.monotonic() >= offer[1]:
+                        raise ValueError("运控检查期间实动确认已过期")
                     self._check_ownership()
                     self._check_feedback(control)
                     self._sdk = sdk
@@ -307,7 +344,7 @@ class LocoServo:
                 self._starting = False
 
     def dispatch(self, action, args):
-        if action in ("start", "resume"):
+        if action in ("start", "resume", "request_confirmation"):
             try:
                 return self._activate(action, args)
             except Exception as exc:
@@ -384,7 +421,12 @@ class LocoServo:
         if not self._mode_lock.acquire(blocking=False):
             raise ValueError("前一次运控查询尚未返回")
         try:
+            # SDK timeout applies to waits, not total elapsed time. A Python
+            # callback delayed by the GIL can still return a late success.
+            deadline = time.monotonic() + SDK_TIMEOUT_MS / 1000
             code, mode = sdk[1].CheckMode()
+            if time.monotonic() >= deadline:
+                raise ValueError(f"CheckMode 超过 {SDK_TIMEOUT_MS} ms 有效窗口")
         finally:
             self._mode_lock.release()
         if (type(code) is not int or code != 0 or not isinstance(mode, dict)
@@ -435,7 +477,10 @@ class LocoServo:
             if issues:
                 self._fail("，".join(issues))
                 return
-        was_active = self._expires_ms is not None
+        return self._tick_sink()
+
+    def _tick_sink(self):
+        was_active = any(self._output)
         result = self._sink.tick()
         if result:
             self._last = {"verdict": result.verdict.name, "reason": result.reason}
@@ -481,7 +526,6 @@ class LocoServo:
                 return False
             self._stop_due = False
         self._output = ZERO
-        self._expires_ms = None
         self._sink.rebase(ZERO)
         if was_moving:
             self._discard_queued()
@@ -515,8 +559,8 @@ class LocoServo:
                 if self._settings["rotate_only"]:
                     frame["values"][0] = 0.
                 moving = any(frame["values"])
-                if moving and self._remaining_ms(frame) < SDK_TIMEOUT_MS:
-                    raise ValueError("指令或观测剩余时间不足一次 SDK 超时窗口")
+                if moving:
+                    self._require_send_window(frame)
                 check_mode = moving and not self._settings["dry_run"]
                 generation = self._generation
             except (ValueError, TypeError, OverflowError, RecursionError) as exc:
@@ -542,6 +586,8 @@ class LocoServo:
                     return
                 if mode_error is not None:
                     raise mode_error
+                # A wall-clock step can invalidate the request even when
+                # the monotonic mode query and previous lease are on time.
                 if check_mode and self._remaining_ms(frame) <= 0:
                     raise RuntimeError("运控检查后指令或观测已过期")
                 self._frame = frame
@@ -552,9 +598,8 @@ class LocoServo:
                     self._refused += 1
                 else:
                     self._barrier = max(self._barrier, frame["stamp_ms"])
-                    self._expires_ms = outcome.expires_at_ms if any(self._output) else None
-                    if self._expires_ms is not None and time.monotonic() * 1000 >= self._expires_ms:
-                        self._tick()
+                    if any(self._output):
+                        self._tick_sink()
             except _Cancelled as exc:
                 self._refused += 1
                 self._last = {"verdict": "DROPPED", "reason": str(exc)}
@@ -584,8 +629,27 @@ class LocoServo:
         if not isinstance(echo, dict):
             raise ValueError("control_interface 回显必须为对象")
         for fields in (frame, echo):
-            if any(fields.get(k, limits.frame) != limits.frame for k in ("frame", "frame_id")):
-                raise ValueError("仅支持 base_link 车身坐标系")
+            # A primary head on port 0 shares Navi's source and topic. Check
+            # every declared target, even between periodic descriptor echoes.
+            groups = fields.get("groups")
+            if groups is None:
+                groups = []
+            if not isinstance(groups, list) or any(not isinstance(g, dict) for g in groups):
+                raise ValueError("速度分组必须是对象列表")
+            for target in (fields, *groups):
+                if target.get("format", "control/velocity") != "control/velocity":
+                    raise ValueError("底盘只接受 format=control/velocity")
+                if target.get("resource", "base") != "base":
+                    raise ValueError("底盘只接受 resource=base")
+                if "x-resource" in target:
+                    resources = target["x-resource"]
+                    if isinstance(resources, str):
+                        resources = [resources]
+                    if (not isinstance(resources, list) or not resources
+                            or any(name != "base" for name in resources)):
+                        raise ValueError("底盘的 x-resource 只能声明 base")
+                if any(target.get(k, limits.frame) != limits.frame for k in ("frame", "frame_id")):
+                    raise ValueError("仅支持 base_link 车身坐标系")
             if (fields.get("control_mode", limits.mode) != limits.mode
                     or fields.get("schema", "motus.control/1") != "motus.control/1"):
                 raise ValueError("速度协议或模式不匹配")
@@ -613,8 +677,14 @@ class LocoServo:
 
     @staticmethod
     def _remaining_ms(frame):
-        return min(frame["stamp_ms"] + frame["ttl_ms"],
-                   frame["obs_stamp_ms"] + LEASE_MS) - int(time.time() * 1000)
+        deadline = min(frame["stamp_ms"] + frame["ttl_ms"], frame["obs_stamp_ms"] + LEASE_MS)
+        return deadline - int(time.time() * 1000)
+
+    def _require_send_window(self, frame, error=ValueError):
+        # ControlSink owns the applied lease. Before an SDK operation reserve
+        # one wait window within both bounds, without extending either one.
+        if self._remaining_ms(frame) < SDK_TIMEOUT_MS:
+            raise error("指令或观测剩余时间不足一次 SDK 超时窗口")
 
     def _accept(self, values, gripper):
         if self._settings["dry_run"]:
@@ -624,13 +694,13 @@ class LocoServo:
                 raise _BrakeFailed(self._fault)
         else:
             self._check_feedback(self._control_generation)
-            # The previous lease may expire between tick() and apply().
-            if self._expires_ms is not None and time.monotonic() * 1000 >= self._expires_ms:
-                if not self._brake():
+            # submit() commits the new lease only after apply() returns. The
+            # sink still holds the previous lease during this final check.
+            if any(self._output) and self._tick_sink():
+                if self._state == "error":
                     raise _BrakeFailed(self._fault)
                 raise _Cancelled("运控检查期间上一帧已过期，先停车")
-            if self._remaining_ms(self._frame) < SDK_TIMEOUT_MS:
-                raise _Cancelled("运控检查后剩余时间不足一次 SDK 超时窗口")
+            self._require_send_window(self._frame, _Cancelled)
             if self._interrupt.is_set():
                 raise _Cancelled("运控检查期间被中断")
             if self.feedback.override_generation != self._control_generation:
