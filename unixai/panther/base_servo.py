@@ -26,7 +26,7 @@ MAX_TTL_MS = 500
 FUTURE_TOLERANCE_MS = 50
 RESUME_LOG_INTERVAL_S = 2.0
 ZERO = (0.,) * 6
-DRY_SESSION_WARNING = ("No operator confirmation. Dry run for this session only. "
+DRY_SESSION_WARNING = ("Dry run for this session only. The live setting is unchanged. "
                        "Robot output requires confirm=true on each live start or resume.")
 
 
@@ -246,6 +246,8 @@ class BaseServoPlugin:
                         raise RuntimeError("pause base_servo before resume")
                     if not self._stop_confirmed:
                         raise RuntimeError("previous zero-output stop is unconfirmed")
+                    if ("input_topic" in args or "input_topics" in args) and _input_topic(args) != self._input:
+                        raise RuntimeError("stop before changing the input topic")
                     dry_run = self._check_run_settings(args)
                     self.device.base_check_available("base_servo")
                     self.device.servo_prepare(dry_run)
@@ -310,6 +312,10 @@ class BaseServoPlugin:
 
     def _check_run_settings(self, args, *, new_session=False):
         dry_run = self._effective_dry_run
+        # Allow a safer session choice only before taking ownership. A repeat
+        # or resume must match the current mode and cannot silently switch it.
+        if new_session and args.get("dry_run") is True:
+            dry_run = True
         for key, value in (("dry_run", dry_run), ("rotate_only", self._rotate_only)):
             if key in args and args[key] is not value:
                 raise ValueError(f"{key} conflicts with the current setting. Pause or stop before config.")
@@ -481,6 +487,12 @@ class BaseServoPlugin:
                 self._reserved = False
                 self._stopped.set()
 
+    def _check_velocity_target(self, fields, prefix):
+        for key, target in (("format", "control/velocity"), ("resource", "base"),
+                            ("frame", self._descriptor.frame), ("frame_id", self._descriptor.frame)):
+            if key in fields and fields[key] != target:
+                raise ValueError(f"{prefix}{key} must match Panther {target}")
+
     def _check_velocity_stream(self, command):
         # Legacy head twists may lack a resource, including between echoes.
         # The legacy source is only a veto, never a grant to any other sender.
@@ -495,23 +507,20 @@ class BaseServoPlugin:
         # Ordinary Core commands have no top-level frame or units. An optional
         # extension must agree with every other explicit declaration.
         for prefix, fields in (("control_interface.", echo), ("", command)):
-            if "resource" in fields and fields["resource"] != "base":
-                raise ValueError(f"{prefix}resource must target the base")
+            self._check_velocity_target(fields, prefix)
             groups = fields.get("groups", [])
-            if not isinstance(groups, list) or any(
-                    not isinstance(group, dict) or group.get("resource", "base") != "base"
-                    for group in groups):
-                raise ValueError(f"{prefix}groups must target the base")
+            if not isinstance(groups, list):
+                raise ValueError(f"{prefix}groups must be an array")
+            for i, group in enumerate(groups):
+                if not isinstance(group, dict):
+                    raise ValueError(f"{prefix}groups[{i}] must be an object")
+                self._check_velocity_target(group, f"{prefix}groups[{i}].")
             units = fields.get("units", {})
             if not isinstance(units, dict):
                 raise ValueError(f"{prefix}units must be an object")
             for key, expected in self._raw["units"].items():
                 if key in units and units[key] != expected:
                     raise ValueError(f"{prefix}units.{key} must be {expected}")
-            for key in ("frame", "frame_id"):
-                if key not in fields or fields[key] == self._descriptor.frame:
-                    continue
-                raise ValueError(f"{prefix}{key} must match Panther base_link")
 
     def _accept(self, command, received):
         try:

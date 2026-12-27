@@ -162,14 +162,16 @@ SLAM accuracy. The source's numeric data remains available with that provenance.
 ### 用 Navi 控制 Panther 底盘
 
 1. 在画布搜索 `base_servo`，把 Navi 的 `cmd`（端口 0，`control/velocity`）单独接到这张卡。不要接头部速度或多个来源。单路 `input_topics` 和 `input_topic` 指定同一话题时可以并存。画布未接线而传入空字符串时会报错。完全省略两个参数的旧 MCP 调用仍用 `/actucore/navi/cmd`。
-2. 镜像的 `plugins.base_servo` 默认可见并空跑，启动容器不占底盘。明确设置 `enabled: false` 会隐藏卡片。挂载的 `enabled: true, dry_run: false` 保留原设置，仍需当次确认才能启动实动。部署配置重启生效。在停止或确认暂停后用 `config` 设置空跑和仅转向，再启动或恢复。与现有设置冲突的 `start` 或 `resume` 参数会被拒绝。
+2. 镜像的 `plugins.base_servo` 默认可见并空跑，启动容器不占底盘。明确设置 `enabled: false` 会隐藏卡片。挂载的 `enabled: true, dry_run: false` 保留原设置，仍需当次确认才能启动实动。部署配置重启生效。停止或确认暂停后可用 `config` 设置空跑和仅转向。若只需本次空跑，启动新会话时传 `dry_run: true`，无需更改配置。
 3. 先保持空跑，核对 `info` 的 `input_topic`、`dry_run`、`rotate_only` 和车身声明。按现有收臂配置，Navi 读取半宽 0.33 米和转弯半径 0.37 米，未推算车长。显式启动后先显示 `ready`，新鲜且有效的非零速度帧到达才显示 `running`。检查前后、横向速度的单位为米/秒，偏航为弧度/秒。超限、错坐标系和过期数据不会产生新的动作。
 4. 在空跑下验证分轴归零、全零、断流、暂停、停止和重启。读取当前状态用 `info`。未暂停时，空跑或已给出当次实动确认的同话题重复启动才会返回当前状态，不重建会话。实动中重复 `start` 仍须当次 `confirm: true`，缺少确认会报错，不会将既有会话切到空跑，也不会代替 `pause` 或 `stop`。
 5. 即使空闲时只发零速，实际输出通路短暂失去订阅者也会触发暂停。出现 `stop_unconfirmed` 时卡片仍保留底盘，连续三次零速写入有匹配订阅者后才释放。确认现场安全后，暂停中的会话需显式恢复，已停止的会话需重新启动，两者都只接收新帧。`stop_confirmed` 只描述空跑或零速写入结果，物理停稳、制动距离和本次版本真机效果待测。
 
 **实动必须另获授权。** 当前 Core 画布自动接线和项目启动支持空跑，不提供当次实动确认。保存设置、重连和模型的拆分工具均不提供 `confirm` 参数。需实测时，由已获授权的操作员使用 Agent Core 的 `POST /api/mcp/{mcp_id}/call`，请求体选择 `tool: base_servo`，下列参数逐次放在 `arguments` 中。也可使用受控的 MCP `tools/call`，指定 `name: base_servo`。确认值只接受布尔 `true`。它表达调用者本次确认，不能核验操作者身份，须限制调用端权限。
 
-**启动后读回 `info`。** `configured_dry_run` 表示当前配置，`dry_run` 表示实际生效模式。画布配置只提供 `dry_run: true`。若卡片已配置实动，新会话启动时省略 `dry_run` 和 `confirm`，任何调用方都只会开启本次空跑。此时日志与 `warning` 会给出提示。无论是否提供 `instance_id`，原配置都保持不变。暂停后直接恢复仍为空跑。停止并释放底盘后，`dry_run` 再次显示原配置。再次普通启动仍为空跑，显式请求 `dry_run: false` 又缺少确认则报错。接线错误或未确认的实动重复启动可能导致 Core 回滚项目。
+**启动后读回 `info`。** `configured_dry_run` 表示当前配置，`dry_run` 表示实际生效模式。画布配置只提供 `dry_run: true`。若卡片已配置实动，新会话启动时显式传 `dry_run: true`（即使同时传入 `confirm: true`），或同时省略 `dry_run` 和 `confirm`，都只开启本次空跑。日志与 `warning` 会提示，原配置保持不变。暂停后直接恢复仍为空跑，停止并释放底盘后 `dry_run` 再次显示原配置。再次普通启动仍为空跑，显式请求 `dry_run: false` 又缺少确认则报错。
+
+重复 `start` 和 `resume` 均不能更改当前模式或接线。恢复可省略话题，提供时须与原订阅一致。换线前先停止。切换模式前先暂停或停止并确认零速，再按下列步骤配置。接线错误或未确认的实动重复启动可能导致 Core 回滚项目。
 
 - 先用 `action: info` 核对当前话题和设置。停止或暂停并确认零速后，关闭空跑时在同一次调用传 `action: config`、`dry_run: false` 和 `confirm: true`。核对返回的 `dry_run` 和 `rotate_only`。此步不启动底盘。
 - 实动启动每次都需 `action: start`、实际接线的 `input_topic` 和新的 `confirm: true`。实动恢复每次都需 `action: resume` 和新的 `confirm: true`。建议两种调用同时传预期的 `dry_run`、`rotate_only`，防止 Core 在调用前恢复旧设置引起不一致。若保存的 `dry_run: true` 被恢复，显式要求实动的请求会因冲突被拒绝。核对已保存设置及 `info`，勿反复启动。检查卡片自身的 `state`、`error` 和 `dry_run`，HTTP 成功或 `ready` 均不能证明已开启实动。
@@ -183,7 +185,7 @@ SLAM accuracy. The source's numeric data remains available with that provenance.
 
 Core 的标准 `twist` 命令不带顶层 `frame` 或 `frame_id`。Navi 周期回显的 `control_interface.frame` 应为 `base_link`，普通命令无需携带回显。若发送端附加坐标系字段，卡片会逐一核对顶层与 `control_interface` 内的 `frame` 和 `frame_id`，任何显式声明均须为 `base_link`。使用里程计标识 `body` 或地图坐标系 `map` 的命令会被拒绝。
 
-命令顶层及 `control_interface` 回显内的 `resource` 和 `groups[].resource` 若有声明都必须为 `base`。旧版头部 `head_cmd`（端口 2）的纯偏航帧可能完全没有目标信息。为防误接，卡片还会拒绝以 `/head_cmd` 结尾的话题和来自 `mcp__actucore__navi_head` 的消息。若上游同时改写话题和来源，并省略目标声明，无法仅凭六轴数值辨别。显式单位应为 `m/s`、`rad/s` 和 `s`，回显中的协议、模式、轴数与轴序需和底盘一致。启动或恢复后只接收时间戳晚于切换毫秒的新帧。暂停期间保留各来源序号，空跑切换到实动也需新序号。如果上游重启并将序号归零，先停止再重新启动伺服会话。
+命令顶层、`control_interface` 回显以及两处的 `groups` 各分组若有声明，`format` 须为 `control/velocity`，`resource` 须为 `base`，`frame` 和 `frame_id` 须为 `base_link`。端口 0 也可能承载头部纯偏航，任一处冲突都会拒绝。旧版缺目标声明时仍拒绝以 `/head_cmd` 结尾的话题和来自 `mcp__actucore__navi_head` 的消息。若话题和来源也无法区分，单凭六轴偏航数值不能辨别目标。显式单位应为 `m/s`、`rad/s` 和 `s`，回显中的协议、模式、轴数与轴序需和底盘一致。启动或恢复后只接收时间戳晚于切换毫秒的新帧。暂停期间保留各来源序号，空跑切换到实动也需新序号。如果上游重启并将序号归零，先停止再重新启动伺服会话。
 
 `info.rejected` 累计卡片未采纳的帧，包括序号过旧等丢弃。`info.adapter_rejected` 单列当前会话在进入共享库前的拒绝数。`info.sink` 原样返回共享库统计，`counters.rejected` 和 `counters.dropped` 分别记录库内拒绝和丢弃。周期写入失败也会占用当前 50 毫秒输出时段。连续三次零速确认后，如果旧输出线程还未退出，`start` 会明确报错。等该线程退出后再启动。
 

@@ -18,6 +18,11 @@ from plugins import build_plugins
 from common.vendor_runtime import DriverBundle
 
 
+def mock_output_thread():
+    # Keep threading.Thread intact for other code in this interpreter.
+    return patch("base_servo.threading", wraps=threading, Thread=Mock())
+
+
 class Device:
     base_check_available = PantherDevice.base_check_available
     drive = PantherDevice.drive
@@ -215,6 +220,37 @@ class StreamTest(unittest.TestCase):
         self.send(command(self.clock, values=yaw, resource="base", control_interface=interface))
         self.assertEqual(self.device.output[-1], (0., 0., 0., 0., 0., .06))
 
+    def test_primary_port_yaw_checks_format_and_each_group_before_arbitration(self):
+        yaw = [0, 0, 0, 0, 0, .2]
+        base = {"format": "control/velocity", "resource": "base"}
+        self.servo._step()  # Account for the idle zero tick before the inputs.
+        self.assertEqual(self.device.output, [ZERO])
+        for target in (
+            {"format": "control/head_velocity"}, {"format": None},
+            {"format": "control/head_velocity", "resource": "head"},
+            {"format": "control/head_velocity", "control_interface": base},
+            {**base, "control_interface": {"format": "control/head_velocity"}},
+            {**base, "groups": [{"format": "control/head_velocity"}]},
+            {"control_interface": {"groups": [base, {"frame_id": "head_link"}]}},
+            {"control_interface": {"groups": [{"frame": "head_link", "resource": "base"}]}},
+            {"groups": [{"frame": "base_link", "frame_id": "head_link"}]},
+            {**base, "source": "mcp__actucore__navi_head"},
+        ):
+            with self.subTest(target=target):
+                msg = command(self.clock, values=yaw, priority=99)
+                msg.update({"source": "mcp__actucore__navi", **target})
+                self.send(msg)
+                self.assertEqual(self.servo.info()["last_command"]["verdict"], "rejected")
+                self.assertIsNone(self.servo.info()["sink"]["holder"])
+                self.assertEqual(self.device.output, [ZERO])
+        for seq, target in enumerate(({**base, "control_interface": {**base, "groups": [base]}}, {}), 1):
+            self.clock.advance(.1)
+            msg = command(self.clock, values=yaw, seq=seq, **target)
+            msg["source"] = "mcp__actucore__navi"
+            self.send(msg)
+            self.assertEqual(self.servo.info()["applied"], seq)
+            self.assertGreater(self.device.output[-1][-1], 0)
+
     def test_start_rejects_a_command_from_the_same_millisecond(self):
         self.clock.now = 11.
         before_start = command(self.clock)
@@ -285,6 +321,10 @@ class StreamTest(unittest.TestCase):
         sink = self.servo._sink
         again = self.servo.dispatch("start", {"input_topic": "/navi/chassis", "confirm": True})
         self.assertEqual(again, self.servo.info())
+        for action in ("start", "resume"):
+            conflict = self.servo.dispatch(action, {"input_topic": "/navi/chassis", "confirm": True, "dry_run": True})
+            self.assertEqual(conflict["state"], "error")
+            self.assertEqual(self.servo.info(), again)
         self.assertIs(self.servo._sink, sink)
         self.device.servo_prepare.assert_not_called()
         self.assertEqual(len(self.device.output), 1)
@@ -301,6 +341,23 @@ class StreamTest(unittest.TestCase):
             self.device.servo_prepare.assert_not_called()
         self.assertEqual(self.device.output, [ZERO] * 3)
         result = self.servo.dispatch("resume", {"confirm": True, "dry_run": False})
+        self.assertEqual(result["state"], "ready")
+        self.device.servo_prepare.assert_called_once_with(False)
+
+    def test_resume_does_not_rewire_or_prepare_a_different_topic(self):
+        self.servo._input = "/navi/chassis"
+        with patch("base_servo.time.sleep", self.clock.advance):
+            self.servo.pause_for_explicit_command()
+        self.servo._process = NS(is_alive=lambda: True)
+        paused = self.servo.info()
+        for wrong in ({"input_topic": "/different"}, {"input_topics": ["/navi/head_cmd"]},
+                      {"input_topic": self.servo._input, "input_topics": ["/different"]},
+                      {"input_topics": [self.servo._input, "/different"]}):
+            result = self.servo.dispatch("resume", {**wrong, "confirm": True})
+            self.assertEqual(result["state"], "error")
+            self.assertEqual(self.servo.info(), paused)
+            self.device.servo_prepare.assert_not_called()
+        result = self.servo.dispatch("resume", {"confirm": True, "input_topics": [self.servo._input]})
         self.assertEqual(result["state"], "ready")
         self.device.servo_prepare.assert_called_once_with(False)
 
@@ -349,6 +406,9 @@ class StreamTest(unittest.TestCase):
         with patch.object(self.servo._stopped, "wait", return_value=False):
             self.assertEqual(self.servo.dispatch("stop", {})["state"], "stop_unconfirmed")
         self.assertIn("unconfirmed", self.servo.dispatch("start", {})["error"])
+        self.assertIn("unconfirmed", self.servo.dispatch("start", {"dry_run": True})["error"])
+        self.assertEqual(self.servo.info()["state"], "stop_unconfirmed")
+        self.assertFalse(self.servo.info()["dry_run"])
         self.device.servo_prepare.assert_not_called()
         self.device.servo_publish.return_value = True
         for confirmed in (False, False, True):
@@ -430,7 +490,7 @@ class StreamTest(unittest.TestCase):
                 self.assertTrue(self.servo._stopped.is_set())
                 self.assertEqual(self.device.output[-3:], [ZERO] * 3)
                 self.assertFalse(self.servo.info()["reserved"])
-                with patch.object(self.servo, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+                with patch.object(self.servo, "_ctx") as ctx, mock_output_thread():
                     result = self.servo.dispatch("start", {"confirm": True})
                 self.assertEqual(result["state"], "error")
                 self.assertIn("thread", result["error"])
@@ -444,10 +504,10 @@ class StreamTest(unittest.TestCase):
                     self.servo._thread_end.set()
                     worker.join(timeout=1)
         self.assertFalse(worker.is_alive())
-        with patch.object(self.servo, "_ctx") as ctx, patch("base_servo.threading.Thread") as thread:
+        with patch.object(self.servo, "_ctx") as ctx, mock_output_thread() as thread:
             result = self.servo.dispatch("start", {"confirm": True})
             self.assertEqual(result["state"], "ready")
-            thread.return_value.start.assert_called_once()
+            thread.Thread.return_value.start.assert_called_once()
             ctx.Process.return_value.start.assert_called_once()
         self.assertEqual(self.servo.info()["sink"]["counters"], {})
 
@@ -679,7 +739,7 @@ class LifecycleTest(unittest.TestCase):
         bundle = DriverBundle([card])
         wire = {"action": "start", "instance_id": "servo", "input_topic": "/navi/chassis",
                 "control_interface": card.get_tool()["control_interface"]}
-        with patch.object(card, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+        with patch.object(card, "_ctx") as ctx, mock_output_thread():
             for extra in ({"dry_run": False}, {"confirm": False}, {"rotate_only": True},
                           {"input_topics": ["/navi/chassis", "/navi/b"]}):
                 self.assertEqual(bundle.dispatch("base_servo", {**wire, **extra})["state"], "error")
@@ -696,7 +756,7 @@ class LifecycleTest(unittest.TestCase):
         device = Device()
         cfg = yaml.safe_load((ROOT / "config.yaml").read_text())["plugins"]["base_servo"]
         card = BaseServoPlugin(device, cfg)
-        with patch.object(card, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+        with patch.object(card, "_ctx") as ctx, mock_output_thread():
             result = card.dispatch("start", {})
         self.assertEqual(result["state"], "ready")
         self.assertEqual(result["input_topic"], "/actucore/navi/cmd")
@@ -744,7 +804,7 @@ class LifecycleTest(unittest.TestCase):
         bundle = DriverBundle(build_plugins(device._cfg, "lab", device))
         card = device._base_servo
         wire = {"action": "start", "instance_id": "servo", "input_topic": "/navi/chassis"}
-        with patch.object(card, "_ctx"), patch("base_servo.threading.Thread"), patch("builtins.print") as log:
+        with patch.object(card, "_ctx"), mock_output_thread(), patch("builtins.print") as log:
             result = bundle.dispatch("base_servo", wire)
             self.assertEqual(result["state"], "ready")
             self.assertTrue(result["dry_run"] and result["rotate_only"])
@@ -778,7 +838,7 @@ class LifecycleTest(unittest.TestCase):
                     device = Device()
                     card = BaseServoPlugin(device, {"dry_run": False})
                     bundle = DriverBundle([card])
-                    with patch.object(card, "_ctx"), patch("base_servo.threading.Thread"):
+                    with patch.object(card, "_ctx"), mock_output_thread():
                         result = (bundle.dispatch("base_servo", {"action": "start", **meta})
                                   if via_bundle else card.dispatch("start", meta))
                         self.assertEqual(result["state"], "ready")
@@ -805,12 +865,49 @@ class LifecycleTest(unittest.TestCase):
                         self.assertFalse(card.dispatch("start", {"confirm": True})["dry_run"])
                         device.servo_prepare.assert_called_with(False)
 
+    def test_explicit_dry_start_is_a_session_choice_even_with_live_confirmation(self):
+        for extra in ({}, {"confirm": True}, {"confirm": False}):
+            device = Device()
+            card = BaseServoPlugin(device, {"dry_run": False, "rotate_only": True})
+            bundle = DriverBundle([card])
+            wire = {"input_topic": "/lab/chassis"}
+            with self.subTest(extra=extra), patch.object(card, "_ctx"), mock_output_thread():
+                result = bundle.dispatch("base_servo", {"action": "start", **wire, "dry_run": True, **extra})
+                self.assertEqual(result["state"], "ready")
+                self.assertTrue(result["dry_run"] and result["rotate_only"] and result["reserved"])
+                self.assertFalse(result["configured_dry_run"])
+                device.servo_prepare.assert_called_once_with(True)
+                card._apply([0., 0., 0., 0., 0., .2])
+                running = card.info()
+                self.assertEqual(running["state"], "running")
+                for wrong in ({"dry_run": False, "confirm": True}, {"input_topic": "/other"},
+                              {"input_topics": ["/other"]}):
+                    self.assertEqual(card.dispatch("start", {**wire, **wrong})["state"], "error")
+                    self.assertEqual(card.info(), running)
+                self.assertEqual(card.dispatch("start", {**wire, "confirm": True}), running)
+                device.servo_prepare.assert_called_once_with(True)
+                with patch("base_servo.time.sleep"):
+                    card.pause_for_explicit_command()
+                self.assertFalse(card.info()["reserved"])
+                self.assertEqual(card.dispatch("resume", {"confirm": True, "dry_run": False})["state"], "error")
+                self.assertEqual(card.dispatch("resume", {"confirm": True, "input_topic": "/other"})["state"], "error")
+                device.servo_prepare.assert_called_once_with(True)
+                self.assertTrue(card.dispatch("resume", {**wire, "confirm": True})["dry_run"])
+                with patch.object(card._stopped, "wait", side_effect=lambda _: [card._zero() for _ in range(3)]):
+                    stopped = card.stop()
+                self.assertTrue(stopped["stop_confirmed"])
+                self.assertFalse(stopped["reserved"] or stopped["dry_run"] or device.output)
+                card._thread.is_alive.return_value = False
+                self.assertEqual(card.dispatch("start", {"dry_run": False})["state"], "error")
+                self.assertTrue(card.dispatch("start", wire)["dry_run"])
+                self.assertTrue(all(c.args == (True,) for c in device.servo_prepare.call_args_list))
+
     def test_project_fallback_never_masks_explicit_or_invalid_requests(self):
         device = Device()
         card = BaseServoPlugin(device, {"dry_run": False})
         bundle = DriverBundle([card])
         wire = {"action": "start", "instance_id": "servo", "input_topic": "/navi/chassis"}
-        with patch.object(card, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+        with patch.object(card, "_ctx") as ctx, mock_output_thread():
             for args in ({"action": "start", "dry_run": False}, {**wire, "dry_run": False},
                          {**wire, "rotate_only": True},
                          {**wire, "confirm": False}, {**wire, "confirm": "true"},
@@ -879,7 +976,7 @@ class LifecycleTest(unittest.TestCase):
             if card.info()["dry_run"]:
                 self.assertFalse(card.dispatch("config", {"dry_run": False, "confirm": True})["dry_run"])
             wire = {"instance_id": "servo", "input_topic": "/navi/chassis"}
-            with patch.object(card, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+            with patch.object(card, "_ctx") as ctx, mock_output_thread():
                 for extra in ({"dry_run": False}, {"confirm": False}, {"confirm": "true"},
                               {"confirm": 1}, {"confirm": None}):
                     result = card.dispatch("start", {**wire, **extra})
@@ -908,7 +1005,7 @@ class LifecycleTest(unittest.TestCase):
         saved = card.dispatch("config", {"dry_run": True, "rotate_only": True})
         self.assertTrue(saved["dry_run"] and saved["rotate_only"])
         wire = {"instance_id": "servo", "input_topic": "/navi/chassis"}
-        with patch.object(card, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+        with patch.object(card, "_ctx") as ctx, mock_output_thread():
             result = card.dispatch("start", wire)
             self.assertEqual(result["state"], "ready")
             self.assertEqual(ctx.Process.call_args.kwargs["args"][0], wire["input_topic"])
@@ -949,7 +1046,7 @@ class LifecycleTest(unittest.TestCase):
                      {"input_topic": "/navi/a", "input_topics": ["/navi/a"]}):
             d = Device()
             servo = BaseServoPlugin(d, {"dry_run": True})
-            with patch.object(servo, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+            with patch.object(servo, "_ctx") as ctx, mock_output_thread():
                 result = servo.dispatch("start", args)
                 self.assertEqual(result["state"], "ready")
                 self.assertEqual(ctx.Process.call_args.kwargs["args"][0], "/navi/a")
@@ -994,7 +1091,7 @@ class LifecycleTest(unittest.TestCase):
                      {"input_topics": ["/custom/navi/head_cmd"]}):
             d = Device()
             servo = BaseServoPlugin(d, {"dry_run": False})
-            with patch.object(servo, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+            with patch.object(servo, "_ctx") as ctx, mock_output_thread():
                 result = servo.dispatch("start", args)
             self.assertEqual(result["state"], "error")
             self.assertIn("head_cmd", result["error"])
@@ -1007,10 +1104,11 @@ class LifecycleTest(unittest.TestCase):
                      {"input_topics": ["/navi/a", "/navi/a"]}, {"input_topics": "/navi/a"},
                      {"input_topics": []}, {"input_topic": ""}, {"input_topic": None},
                      {"input_topic": "/navi/1bad"}, {"input_topic": "/navi//a"},
-                     {"dry_run": True}, {"dry_run": 0}, {"rotate_only": True}):
+                     {"dry_run": True, "rotate_only": True}, {"dry_run": 1},
+                     {"dry_run": 0}, {"rotate_only": True}):
             d = Device()
             servo = BaseServoPlugin(d, {"dry_run": False})
-            with patch.object(servo, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+            with patch.object(servo, "_ctx") as ctx, mock_output_thread():
                 result = servo.dispatch("start", args)
             self.assertEqual(result["state"], "error", args)
             self.assertFalse(servo._reserved)
@@ -1066,7 +1164,7 @@ class LifecycleTest(unittest.TestCase):
         def failed_idle_write(_timeout):
             servo._zero()
             return True
-        with patch.object(servo, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+        with patch.object(servo, "_ctx") as ctx, mock_output_thread():
             ctx.Event.return_value.wait.side_effect = failed_idle_write
             ctx.Process.return_value.is_alive.return_value = True
             result = servo.dispatch("start", {"confirm": True})
@@ -1090,7 +1188,7 @@ class LifecycleTest(unittest.TestCase):
     def test_explicit_start_arms_and_reports_ready(self):
         device = Device()
         servo = BaseServoPlugin(device, {})
-        with patch.object(servo, "_ctx") as ctx, patch("base_servo.threading.Thread"):
+        with patch.object(servo, "_ctx") as ctx, mock_output_thread():
             ctx.Event.return_value.wait.return_value = True
             ctx.Process.return_value.is_alive.return_value = True
             result = servo.dispatch("start", {"confirm": True})
