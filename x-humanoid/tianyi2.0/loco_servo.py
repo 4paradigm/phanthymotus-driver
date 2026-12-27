@@ -12,7 +12,7 @@ import math
 import threading
 import time
 
-from common.control import ControlSink, parse_descriptor
+from common.control import SCHEMA, ControlSink, parse_descriptor
 from servo_ipc import next_stamp_ms, validated_input_topic, velocity_stream_problem
 from slamtec_velocity import (ChassisBusy, CommandLeaseExpired,
                               SlamtecVelocityBackend, StaleVelocityCommand)
@@ -295,6 +295,7 @@ class LocoServoPlugin:
         self._closing = False
         self._backend = None
         self._sink = None
+        self._session_floor_ms = 0
         self._running = self._paused = False
         self._yielded = False
         self._generation = 0
@@ -644,6 +645,28 @@ class LocoServoPlugin:
         if self._inbox.put(message, generation, received_at):
             self._controller_wake.set()
 
+    def _old_session_frame(self, command):
+        # Diagnostic classification only. The sink checks the twist envelope
+        # and TTL before its timestamp floor. Never hide those failures under
+        # DROPPED or infer their type from a human-readable reason.
+        if not isinstance(command, dict):
+            return False
+        stamp = command.get("stamp_ms")
+        if type(stamp) not in (int, float) or not stamp < self._session_floor_ms:
+            return False
+        descriptor = self._parsed_descriptor
+        values, ttl = command.get("values"), command.get("ttl_ms")
+        if (command.get("schema") != SCHEMA or command.get("mode") != descriptor.mode
+                or command.get("dof") != descriptor.dof
+                or not isinstance(values, list) or len(values) != descriptor.dof
+                or not isinstance(command.get("source"), str) or not command["source"]):
+            return False
+        try:
+            return (all(type(v) in (int, float) and math.isfinite(v) for v in (stamp, ttl, *values))
+                    and 0 < ttl <= CANCEL_AFTER_MS)
+        except OverflowError:
+            return False
+
     def _process_message(self, message, generation=None, received_at=None):
         with self._lock:
             if not self._running or self._paused or (
@@ -656,8 +679,7 @@ class LocoServoPlugin:
                 # a hard-limit violation. Only submit may claim the channel.
                 # Always validate the unmodified command. Tianyi accounts for
                 # old-session traffic locally, without a second sink rejection.
-                stamp = command.get("stamp_ms") if isinstance(command, dict) else None
-                predates = type(stamp) in (int, float) and -math.inf < stamp < self._session_floor_ms
+                predates = self._old_session_frame(command)
                 refused = self._sink.validate(command, record_rejection=not predates)
                 if refused is not None:
                     self._record_refusal(refused, predates=predates)

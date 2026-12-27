@@ -549,6 +549,8 @@ class TianyiDeviceBundle:
             print("[bundle] plugins.head_servo 必须是配置对象，跳过头部伺服卡", flush=True)
         elif not isinstance(head_cfg.get("enabled", False), bool):
             print("[bundle] plugins.head_servo.enabled 必须为布尔值，跳过头部伺服卡", flush=True)
+        elif ros2 is None and head_cfg.get("enabled", False):
+            print("[bundle] plugins.head_servo 缺少 ROS 接收端，跳过头部伺服卡", flush=True)
         elif head_cfg.get("enabled", False):
             from head_servo_process import HeadServoPlugin
             try:

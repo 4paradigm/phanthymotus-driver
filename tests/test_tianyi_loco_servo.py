@@ -236,6 +236,7 @@ def send_received_earlier(setup, plugin, cmd, seconds):
 
 def test_startup_is_inert_and_domain_routing_is_correct(setup):
     plugin = setup.create()
+    assert plugin._session_floor_ms == 0
     plugin.start()
     assert not setup.ros.executor_core.nodes
     assert not setup.ros.executor_tianyi.nodes
@@ -451,6 +452,33 @@ def test_navi_resume_preserves_seq_and_drops_older_timestamps(setup):
     send(servo, command(setup, seq=9))
     assert servo._counts["accepted"] == 2
     assert servo._backend.messages[-1] == pytest.approx([.03, 0, 0, 0, 0, .2])
+
+
+@pytest.mark.parametrize("invalid", [
+    {"schema": "wrong"}, {"mode": "joint_position"}, {"dof": 3}, {"source": ""},
+    {"values": "invalid"}, {"values": [0] * 5}, {"values": [0] * 5 + [float("nan")]},
+    {"values": [0] * 5 + [True]}, {"values": [0] * 5 + [10 ** 400]},
+    {"ttl_ms": False}, {"ttl_ms": 0}, {"ttl_ms": 1001}, {"ttl_ms": float("inf")},
+    {"stamp_ms": -(10 ** 400)}, None,
+])
+def test_navi_old_frame_keeps_contract_error_and_rejection_count(setup, invalid):
+    servo = setup.create()
+    assert servo.dispatch("start", {"input_topic": "/navi/cmd"})["state"] == "running"
+    msg = command(setup, seq=7)
+    if invalid is None:
+        del msg["ttl_ms"]
+    else:
+        msg.update(invalid)
+    original = servo._sink.validate(msg)
+    assert original.verdict.name == "REJECTED"
+    send(servo, msg)
+    assert servo._last == {"verdict": "REJECTED", "reason": original.reason}
+    assert servo._counts["rejected"] == servo._sink.counters["rejected"] == 1
+    assert servo._counts["dropped"] == servo._counts["accepted"] == 0
+    assert not servo._backend.messages and servo._sink.stats()["holder"] is None
+    setup.clock.advance()
+    send(servo, command(setup, seq=7))
+    assert servo._counts["accepted"] == 1 and any(servo._backend.messages[-1])
 
 
 @pytest.mark.parametrize("boundary", ["start", "resume", "config"])

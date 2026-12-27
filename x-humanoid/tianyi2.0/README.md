@@ -187,6 +187,18 @@ can be used as a precision target. This follows the upstream
 
 ## Locomotion servo card
 
+### 升级前核对 Navi 及转发端
+
+**先核对速度消息，再切换驱动版本。** 旧版生产端若省略 `obs_stamp_ms` 或使用
+超过 1000 毫秒的 `ttl_ms`，升级后底盘会拒绝这些消息。请先升级或修正上游，
+保证每帧保留实际观测时间 `obs_stamp_ms`（Unix 毫秒），并使用正数且不超过
+1000 毫秒的有效期。转发时不要用接收时间覆盖观测时间。
+
+保持空跑并查看 `info`。若 `counts.received` 增加但 `counts.accepted` 不增长，
+查看 `last.reason`。缺观测时间或有效期过长会被拒绝，观测达到 600 毫秒会被丢弃。
+核实传入消息的两个时间字段、时钟同步和传输延迟。确认新帧可连续接收，
+且首次空跑的 `counts.published` 保持 0。实动验证另需授权。
+
 ### 在画布连接天轶 2.0 与 Navi
 
 1. 搜索 `loco_servo`，只把 Navi 的 `cmd`（端口 0，`control/velocity`）接到它。必须给出绝对话题名，`input_topics` 只能含一个话题，同时传 `input_topic` 时两者必须一致。多路、话题冲突和头部 `/head_cmd` 接线会在创建控制进程或更改原会话前被拒绝。更换话题前先停止。
@@ -204,7 +216,7 @@ can be used as a precision target. This follows the upstream
 
 普通 `twist` 命令无需携带顶层坐标系或描述回显。若显式声明，顶层和周期回显中的 `frame`、`frame_id` 需符合 `base_link`，仅顶层 `frame` 兼容旧值 `body`。单位应为米/秒、弧度/秒、秒。与底盘协议、模式、轴数、轴序或单位冲突的回显会被拒绝。
 
-共享库沿用 [AS2-W #1062 的 8cd503a2](https://github.com/4paradigm/phanthymotus-driver/pull/1062/commits/8cd503a2122c62a2f77a9bf337e60dc55fbb343e) 中的 `common/control/sink.py` 和 `tests/test_control_sink.py`，两文件内容一致，默认行为未变。天轶显式启用 `reject_raw_bounds=True`，用 `validate` 先核对原始速度，再应用本机型 `wz_limit` 和仅转向设置。暂停、恢复及需要停车的配置变更通过 `rearm` 更新命令时间下限。若 `counts.accepted` 不增长，先查 `last.reason`。切换前的帧或已满 600 毫秒的观测均记为 `DROPPED`，缺少 `obs_stamp_ms` 或 `ttl_ms` 超过 1000 毫秒会被拒绝。无效帧不会触发动作或续期。
+共享库沿用 [AS2-W #1062 的 8cd503a2](https://github.com/4paradigm/phanthymotus-driver/pull/1062/commits/8cd503a2122c62a2f77a9bf337e60dc55fbb343e) 中的 `common/control/sink.py` 和 `tests/test_control_sink.py`，两文件内容一致，默认行为未变。天轶显式启用 `reject_raw_bounds=True`，用 `validate` 先核对原始速度，再应用本机型 `wz_limit` 和仅转向设置。暂停、恢复及需要停车的配置变更通过 `rearm` 更新命令时间下限。协议结构、数值类型或有效期错误优先报告为 `REJECTED`，即使消息同时早于切换时间。通过这些检查的旧会话帧记为 `DROPPED`。无效帧不会触发动作或续期。
 
 `loco_servo` is a separate actuator for an incoming `control/velocity` stream.
 Its `start` action requires an explicit `input_topic` (or `input_topics`) wired
@@ -602,6 +614,14 @@ not establish that another controller took over; inspect the recorded details.
 
 ### First deployment checks
 
+Before upgrading, check Navi and any relay. The chassis now refuses messages
+with missing `obs_stamp_ms` or `ttl_ms` above 1000. Upgrade or correct the
+producer first. Preserve the actual observation time in Unix milliseconds
+and use a positive TTL no greater than 1000 ms. An observation aged 600 ms
+or more is stale. If `counts.received` increases while `counts.accepted`
+stays flat, inspect `last.reason`, the timestamps, clock sync and transport
+delay in dry-run before any separately authorized hardware test.
+
 1. Keep **空跑 = Yes**, start the canvas and issue a navi goal. `received`,
    `accepted` and `dry_run_commands` should increase; `published` stays zero.
    Navi's blocked detector can fire because dry-run intentionally causes no motion.
@@ -635,7 +655,8 @@ Official references: [platform and heartbeat API](https://developer.slamtec.com/
 单凭纯偏航数值无法判断它要控制哪个部位。
 
 随包 `plugins.head_servo` 默认启用且空跑。旧挂载缺少 `enabled` 或明确关闭时
-保留关闭。配置段类型错误、开关非布尔值或限值错误时，启动日志会提示并跳过
+保留关闭。启用后若缺少 ROS 接收端，启动日志会提示 `plugins.head_servo 缺少 ROS 接收端`。
+缺接收端、配置段类型错误、开关非布尔值或限值错误时，工具包会跳过
 头部卡。启动、暂停恢复和切换空跑状态后，须等待时间戳严格晚于切换毫秒的新帧。
 恢复或切换空跑状态保留各来源已接受的序号，系统时钟回拨也不会降低会话时间下限。
 
@@ -679,8 +700,9 @@ position increments). It accepts `motus.control/1` `twist` messages using `wy`
   sequence and priority history and restart the velocity ramp from zero.
   Clock rollback cannot lower the session's minimum timestamp.
 - The bundled head card is enabled in dry-run. An omitted or false
-  `plugins.head_servo.enabled` keeps the head card off. A malformed section,
-  toggle or limit generates a startup warning and skips only this card.
+  `plugins.head_servo.enabled` keeps the head card off. If enabled without a
+  ROS receiver, the head card is skipped with a startup warning. A malformed
+  section, toggle or limit also generates a warning and skips only this card.
 
 ## Head camera snapshot card
 

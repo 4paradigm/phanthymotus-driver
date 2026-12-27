@@ -552,11 +552,27 @@ def _load_bundle_module(monkeypatch):
 ])
 def test_bundle_isolates_bad_head_mount(monkeypatch, capsys, section, registered, warn):
     main = _load_bundle_module(monkeypatch)
-    cfg = {"plugins": {"head_servo": section}}
-    bundle = main.TianyiDeviceBundle(cfg, "lab", None, None)
+    cfg = {"plugins": {"head_servo": section, "loco_servo": {"enabled": False}}}
+    bundle = main.TianyiDeviceBundle(cfg, "lab", types.SimpleNamespace(), None)
     try:
         assert (bundle._head_servo is not None) is registered
         assert ("plugins.head_servo" in capsys.readouterr().out) is warn
+    finally:
+        bundle.stop_all()
+
+
+@pytest.mark.parametrize("section,warn", [({"enabled": True}, True), ({"enabled": False}, False), ({}, False)])
+def test_bundle_missing_ros_skips_head_and_respects_explicit_disable(monkeypatch, capsys, section, warn):
+    main = _load_bundle_module(monkeypatch)
+    cfg = {"plugins": {"head_servo": section, "loco_servo": {"enabled": False}}}
+    bundle = main.TianyiDeviceBundle(cfg, "lab", None, None)
+    try:
+        assert bundle._head_servo is None
+        assert all(t["name"] != "head_servo" for t in bundle.get_all_tools())
+        log = capsys.readouterr().out
+        assert ("plugins.head_servo" in log) is warn
+        if warn:
+            assert "ROS" in log and "跳过" in log
     finally:
         bundle.stop_all()
 
