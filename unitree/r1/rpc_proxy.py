@@ -19,6 +19,8 @@ from types import SimpleNamespace
 
 # Finite walls for the active servo's IPC and SDK response waits. The worker
 # checks queue admission independently so a timed-out request cannot start late.
+# 100 ms includes waiting for a reply. A fresh 200 ms velocity lease leaves
+# at most 50 ms *before* sending, since at least 150 ms must still remain.
 SERVO_RPC_S = .1
 SERVO_SDK_S = .05
 
@@ -79,6 +81,7 @@ def _status_reader(loco):
 
 
 def _serve(cmd_queue, result_queue, clients):
+    servo_client = None
     while True:
         try:
             cmd = cmd_queue.get()
@@ -173,23 +176,28 @@ def _serve(cmd_queue, result_queue, clients):
                         "elapsed_s": round(time.monotonic() - t_seq, 2)}})
                 continue  # next cmd
 
-            fn = getattr(client, method)
             if cmd.get("servo"):
-                client.SetTimeout(SERVO_SDK_S)
-            try:
-                now = time.monotonic()
-                if now >= cmd.get("admit_by", float("inf")):
-                    raise TimeoutError("servo command expired in RPC queue")
-                deadline = cmd.get("deadline")
-                if deadline is not None:
-                    remaining = min(args[3], deadline - now)
-                    if not 0 < cmd.get("minimum", 0.) <= remaining:
-                        raise TimeoutError("servo lease expired or too short in RPC queue")
-                    args = (*args[:3], remaining)
-                result = fn(*args, **kwargs)
-            finally:
-                if cmd.get("servo"):
-                    client.SetTimeout(10.)
+                # Keep the ordinary timeout intact even on failure. Reuse one
+                # servo view so its SDK failure counters survive between calls.
+                # Both use the same DDS stub and serialized chassis queue.
+                if client_name != "loco":
+                    raise ValueError("servo calls require the chassis queue")
+                if servo_client is None:
+                    stream = copy(client)
+                    stream.SetTimeout(SERVO_SDK_S)
+                    servo_client = stream
+                client = servo_client
+            fn = getattr(client, method)
+            now = time.monotonic()
+            if now >= cmd.get("admit_by", float("inf")):
+                raise TimeoutError("command expired in RPC queue")
+            deadline = cmd.get("deadline")
+            if deadline is not None:
+                remaining = min(args[3], deadline - now)
+                if not 0 < cmd.get("minimum", 0.) <= remaining:
+                    raise TimeoutError("servo lease expired or too short in RPC queue")
+                args = (*args[:3], remaining)
+            result = fn(*args, **kwargs)
             result_queue.put({"seq": seq, "result": result})
         except Exception as e:
             print(f"[RpcWorker] {client_name}.{method} raised: {e}", flush=True)
@@ -197,30 +205,33 @@ def _serve(cmd_queue, result_queue, clients):
 
 
 
-class RpcProxy:
-    """Proxy that forwards RPC calls to a subprocess, avoiding GIL contention."""
+class _Channel:
+    def __init__(self, commands, results):
+        self._cmd_q, self._result_q = commands, results
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._full_count = self._timeout_count = self._stale_count = 0
 
-    _aux = None
-    _closed = False
+
+class RpcProxy(_Channel):
+    """Proxy that forwards RPC calls to a subprocess, avoiding GIL contention."""
 
     def __init__(self, network_iface: str = "eth0", *, isolate_chassis=False):
         ctx = multiprocessing.get_context("spawn")
         # A disarmed or stalled SDK must not accumulate a backlog of retries.
         # Calls are serial, with room for a stop behind a timed-out request.
-        self._cmd_q = ctx.Queue(maxsize=2)
-        self._result_q = ctx.Queue()
+        super().__init__(ctx.Queue(maxsize=2), ctx.Queue())
+        self._aux = None
+        self._closed = False
         auxiliary = None
         if isolate_chassis:
             auxiliary = ctx.Queue(maxsize=2), ctx.Queue()
-            self._aux = SimpleNamespace(_cmd_q=auxiliary[0], _result_q=auxiliary[1],
-                                        _seq=0, _lock=threading.Lock())
+            self._aux = _Channel(*auxiliary)
         self._proc = ctx.Process(
             target=_rpc_worker,
             args=(self._cmd_q, self._result_q, network_iface, auxiliary),
             daemon=True,
         )
-        self._lock = threading.Lock()
-        self._seq = 0
         try:
             self._proc.start()
         except Exception:
@@ -231,10 +242,11 @@ class RpcProxy:
               deadline: float | None = None, minimum=None, servo=False, **kwargs):
         channel = self._aux if self._aux is not None and client != "loco" else self
         t_want = time.monotonic()
-        # An explicit fault-recovery stop uses the regular SDK timeout, but
-        # queue/lock wait must fit in the same RPC budget as its response.
+        # Ordinary moves and explicit stops keep their regular SDK timeout.
+        # The worker must not start them once the caller's wait has expired.
         budget = SERVO_RPC_S if servo else None
-        if not servo and ((client == "loco" and method == "StopMove") or client == "status"):
+        ordinary_motion = client == "loco" and method in ("Move", "SetVelocity", "StopMove")
+        if not servo and (ordinary_motion or client == "status"):
             budget = timeout
         if not channel._lock.acquire(timeout=budget if budget is not None else -1):
             return None
@@ -259,7 +271,8 @@ class RpcProxy:
                     "minimum": minimum, "servo": servo, "admit_by": admit_by,
                 })
             except Full:
-                count = channel._full_count = getattr(channel, "_full_count", 0) + 1
+                channel._full_count += 1
+                count = channel._full_count
                 if count == 1 or count % 100 == 0:
                     print(f"[RpcProxy] queue full: {client}.{method} not enqueued "
                           f"(seq={seq}, occurrence={count})", flush=True)
@@ -277,7 +290,8 @@ class RpcProxy:
                     # subsequent call by one -- which silently corrupts GetFsmId() and
                     # therefore the "don't damp while standing" guard. The seq tag lets
                     # the next caller drop it instead.
-                    count = channel._timeout_count = getattr(channel, "_timeout_count", 0) + 1
+                    channel._timeout_count += 1
+                    count = channel._timeout_count
                     if count == 1 or count % 100 == 0:
                         print(f"[RpcProxy] {client}.{method} TIMEOUT after {timeout:.1f}s "
                               f"(seq={seq}, occurrence={count}); its late reply will be discarded",
@@ -290,7 +304,8 @@ class RpcProxy:
                 r_seq = r.get("seq")
                 if r_seq != seq:
                     saw_stale = True
-                    count = channel._stale_count = getattr(channel, "_stale_count", 0) + 1
+                    channel._stale_count += 1
+                    count = channel._stale_count
                     if count == 1 or count % 100 == 0:
                         print(f"[RpcProxy] discarding stale reply seq={r_seq} "
                               f"while waiting for seq={seq} (occurrence={count})", flush=True)

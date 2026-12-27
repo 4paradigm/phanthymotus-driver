@@ -1,7 +1,7 @@
 """Offline Navi stream regressions. No ROS graph or hardware SDK."""
 from __future__ import annotations
 
-import ast
+from functools import partial
 import importlib.util
 import json
 from pathlib import Path
@@ -10,13 +10,12 @@ import time
 import threading
 from queue import Queue
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import yaml
 
-from common import lifecycle
-from common.control import sink as control_sink
+import common
 
 BASE = Path(__file__).resolve().parents[1]
 TOPIC = "/actucore/navi/cmd"
@@ -46,7 +45,9 @@ def clock(monkeypatch):
     clock = Clock()
     # No process-global time patch: pytest and IPC keep their own real clocks.
     monkeypatch.setitem(globals(), "time", clock)
-    monkeypatch.setattr(control_sink, "time", clock)
+    monkeypatch.setattr(servo, "ControlSink", partial(
+        servo.ControlSink, clock=lambda: int(clock.monotonic() * 1000),
+        wall_clock=lambda: int(clock.time() * 1000)))
     monkeypatch.setattr(servo, "time", clock)
     return clock
 
@@ -282,41 +283,50 @@ def test_timer_checks_expiry_and_ignores_previous_subscription(clock):
     assert client.SetVelocity.call_count == 2
 
 
-def bundle_class():
-    # Load the real bundle without importing ROS and hardware modules.
-    src = (BASE / "main.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    tree.body = [node for node in tree.body if isinstance(node, ast.ClassDef)
-                 and node.name == "R1DeviceBundle"]
-    env = {"_lifecycle": lifecycle}
-    exec(compile(tree, "main.py", "exec"), env)
-    return env["R1DeviceBundle"]
+def driver_module(name):
+    """Load the complete driver with only its external dependencies stubbed."""
+    spec = importlib.util.spec_from_file_location("r1_test_" + name, BASE / (name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    ros = SimpleNamespace(executors=Mock())
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(common, "logsafe", Mock(), raising=False)
+        for key, value in {
+            spec.name: module,
+            "rclpy": ros, "rclpy.executors": ros.executors,
+            "rclpy.node": SimpleNamespace(Node=object), "rclpy.qos": Mock(),
+            "std_msgs.msg": Mock(), "audio_msgs.msg": Mock(),
+            "unitree_sdk2py.core.channel": Mock(),
+            "unitree_sdk2py.g1.audio.g1_audio_client": Mock(),
+            "unitree_sdk2py.h2.loco.h2_loco_client": Mock(),
+            "rpc_proxy": rpc_module(),
+        }.items():
+            mp.setitem(sys.modules, key, value)
+        spec.loader.exec_module(module)
+    return module
 
 
 @pytest.mark.parametrize("port, occupied", [(15702, True), (15702, False), (28124, False)])
-def test_port_must_bind_before_plugins_and_registration(port, occupied):
-    tree = ast.parse((BASE / "main.py").read_text(encoding="utf-8"))
-    tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                 and node.name in ("_run_bundle", "_serve_bundle")]
+def test_port_must_bind_before_plugins_and_registration(port, occupied, capsys):
+    main = driver_module("main")
     server = Mock()
     server.__enter__ = Mock(return_value=server)
     server.__exit__ = Mock(return_value=False)
     bind = Mock(return_value=server)
     register, bundle, ros = Mock(), Mock(), Mock()
-    env = dict(ThreadingHTTPServer=bind, make_handler=Mock(), rclpy=ros,
-               threading=Mock(), signal=Mock(), R1DeviceBundle=bundle,
-               _start_registration=register)
-    exec(compile(tree, "main.py", "exec"), env)
+    main.ThreadingHTTPServer, main.rclpy = bind, ros
+    main.threading, main.signal = Mock(), Mock()
+    main.R1DeviceBundle, main._start_registration = bundle, register
     args = ({"mcp_port": port}, "offline", port, Mock())
     if occupied:
         bind.side_effect = OSError("address already in use")
         with pytest.raises(OSError, match="already in use"):
-            env["_run_bundle"](*args)
+            main._run_bundle(*args)
+        assert f"0.0.0.0:{port}" in capsys.readouterr().out
         register.assert_not_called()
         bundle.assert_not_called()
         ros.init.assert_not_called()
     else:
-        env["_run_bundle"](*args)
+        main._run_bundle(*args)
         register.assert_called_once_with(port, "Unitree R1", "driver")
         server.serve_forever.assert_called_once()
         server.__exit__.assert_called_once()
@@ -325,7 +335,7 @@ def test_port_must_bind_before_plugins_and_registration(port, occupied):
 
 
 def test_bundle_registration_and_dispatch(monkeypatch):
-    bundle = bundle_class()
+    bundle = driver_module("main").R1DeviceBundle
     fake = Mock()
     fake.get_tools.return_value = []
     fake.is_moving.return_value = False
@@ -419,13 +429,9 @@ def test_posture_read_consumes_the_frame_budget(delay, clock):
 
 
 def loco_plugin(client):
-    src = (BASE / "device.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    tree.body = [node for node in tree.body if isinstance(node, ast.ClassDef)
-                 and node.name == "LocoPlugin"]
-    env = {"threading": threading, "time": time}
-    exec(compile(tree, "device.py", "exec"), env)
-    return env["LocoPlugin"]({}, "test", Mock(), client)
+    device = driver_module("device")
+    device.time = time
+    return device.LocoPlugin({}, "test", Mock(), client)
 
 
 @pytest.mark.parametrize("attached", [False, True])
@@ -512,6 +518,12 @@ def rpc_module():
     return rpc
 
 
+def offline_proxy(rpc, *, isolated=False):
+    with patch.object(rpc.multiprocessing, "get_context") as context:
+        context.return_value.Queue.side_effect = Queue
+        return rpc.RpcProxy("offline", isolate_chassis=isolated)
+
+
 def test_pending_mode_query_does_not_occupy_the_chassis_or_change_the_servo_timeout():
     rpc = rpc_module()
     reading, release = threading.Event(), threading.Event()
@@ -537,12 +549,10 @@ def test_pending_mode_query_does_not_occupy_the_chassis_or_change_the_servo_time
     sdk = Client()
     status = rpc._status_reader(sdk)
     assert not hasattr(status, "StopMove") and not hasattr(status, "SetVelocity")
-    proxy = rpc.RpcProxy.__new__(rpc.RpcProxy)
-    proxy._aux = SimpleNamespace()
+    proxy = offline_proxy(rpc, isolated=True)
     workers = []
     for channel, clients in ((proxy, {"loco": sdk}), (proxy._aux, {"status": status})):
-        channel._cmd_q, channel._result_q = Queue(), Queue()
-        channel._seq, channel._lock = 0, threading.Lock()
+        assert channel._full_count == channel._timeout_count == channel._stale_count == 0
         workers.append(threading.Thread(target=rpc._serve, daemon=True,
                        args=(channel._cmd_q, channel._result_q, clients)))
     loco = loco_plugin(proxy)
@@ -574,8 +584,7 @@ def test_pending_mode_query_does_not_occupy_the_chassis_or_change_the_servo_time
 def test_rpc_throttles_stale_replies_and_timeouts_until_clean_recovery(clock, capsys):
     rpc = rpc_module()
     rpc.time = clock
-    proxy = rpc.RpcProxy.__new__(rpc.RpcProxy)
-    proxy._seq, proxy._lock = 0, threading.Lock()
+    proxy = offline_proxy(rpc)
     proxy._cmd_q, proxy._result_q = Mock(), Mock()
 
     def replies(timeout):
@@ -605,9 +614,7 @@ def test_rpc_throttles_stale_replies_and_timeouts_until_clean_recovery(clock, ca
 def test_rpc_checks_lease_before_enqueue_and_again_in_worker(monkeypatch, clock):
     rpc = rpc_module()
     monkeypatch.setattr(rpc, "time", clock)
-    proxy = rpc.RpcProxy.__new__(rpc.RpcProxy)
-    proxy._cmd_q, proxy._result_q = Queue(), Queue()
-    proxy._seq, proxy._lock = 0, threading.Lock()
+    proxy = offline_proxy(rpc)
     expired = time.monotonic() - 1.
     minimum = servo.MIN_SERVO_LEASE_S
     assert proxy.SetVelocityBefore(.4, 0., 0., 1., deadline=expired, minimum=minimum) != 0
@@ -619,13 +626,22 @@ def test_rpc_checks_lease_before_enqueue_and_again_in_worker(monkeypatch, clock)
                                    minimum=minimum) == 0
     command = proxy._cmd_q.get_nowait()
     assert "deadline" in command
-    proxy._cmd_q.put({**command, "deadline": expired})
-    proxy._cmd_q.put({**command, "seq": 3, "deadline": time.monotonic()+.01})
-    proxy._cmd_q.put({**command, "seq": 4, "admit_by": expired})
-    proxy._cmd_q.put({**command, "seq": 2, "admit_by": clock.monotonic() + rpc.SERVO_RPC_S})
-    proxy._cmd_q.put(None)
-    sdk = Mock()
-    sdk.SetVelocity.return_value = 0
+    # Feed independent worker scenarios after checking the real enqueue path.
+    commands = Queue()
+    commands.put({**command, "deadline": expired})
+    commands.put({**command, "seq": 3, "deadline": time.monotonic()+.01})
+    commands.put({**command, "seq": 4, "admit_by": expired})
+    commands.put({**command, "seq": 2, "admit_by": clock.monotonic() + rpc.SERVO_RPC_S})
+    commands.put(None)
+    class SDK:
+        timeout = 1.
+        Init = Mock()
+        SetVelocity = Mock(return_value=0)
+
+        def SetTimeout(self, seconds):
+            self.timeout = seconds
+
+    sdk = SDK()
     for key, mock in [
         ("unitree_sdk2py.core.channel", SimpleNamespace(ChannelFactoryInitialize=Mock())),
         ("unitree_sdk2py.h2.loco.h2_loco_client", SimpleNamespace(LocoClient=lambda: sdk)),
@@ -633,16 +649,50 @@ def test_rpc_checks_lease_before_enqueue_and_again_in_worker(monkeypatch, clock)
         ("unitree_sdk2py.g1.audio.g1_audio_client", SimpleNamespace(AudioClient=Mock())),
     ]:
         monkeypatch.setitem(sys.modules, key, mock)
-    import common
     monkeypatch.setattr(common, "logsafe", Mock(), raising=False)
     monkeypatch.setattr(rpc.time, "sleep", Mock())
-    rpc._rpc_worker(proxy._cmd_q, proxy._result_q, "offline")
+    rpc._rpc_worker(commands, proxy._result_q, "offline")
     assert "expired" in proxy._result_q.get_nowait()["error"]
     assert "too short" in proxy._result_q.get_nowait()["error"]
     assert "expired" in proxy._result_q.get_nowait()["error"]
     assert proxy._result_q.get_nowait() == {"seq": 2, "result": 0}
     sdk.SetVelocity.assert_called_once_with(.4, 0., 0., 1.)
-    assert sdk.SetTimeout.call_args.args == (10.,)
+    assert sdk.timeout == 10.
+
+
+@pytest.mark.parametrize("ordinary", [1., 3.25, 10.])
+def test_servo_timeout_never_changes_ordinary_calls_even_after_failure(ordinary):
+    rpc = rpc_module()
+    calls = []
+
+    class SDK:
+        timeout = ordinary
+
+        def SetTimeout(self, value):
+            self.timeout = value
+
+        def GetFsmId(self):
+            calls.append(self.timeout)
+            return 0, 811
+
+        def StopMove(self):
+            calls.append(self.timeout)
+            raise TimeoutError("mock stop")
+
+    sdk = SDK()
+    commands, results = Queue(), Queue()
+    for seq, (method, streaming) in enumerate([
+        ("GetFsmId", False), ("GetFsmId", True), ("GetFsmId", False),
+        ("StopMove", True), ("GetFsmId", False),
+    ]):
+        commands.put(dict(seq=seq, client="loco", method=method, servo=streaming))
+    commands.put(None)
+    rpc._serve(commands, results, {"loco": sdk})
+    assert calls == [ordinary, .05, ordinary, .05, ordinary]
+    assert sdk.timeout == ordinary
+    replies = [results.get_nowait() for _ in calls]
+    assert replies[3] == {"seq": 3, "error": "mock stop"}
+    assert replies[4] == {"seq": 4, "result": (0, 811)}
 
 
 def test_auxiliary_rpc_does_not_block_stop_and_only_one_queue_writes_chassis(monkeypatch):
@@ -953,6 +1003,43 @@ def test_explicit_producer_and_frame_contract():
     assert client.SetVelocity.call_count == 1
 
 
+@pytest.mark.parametrize("source, wiring", [
+    ("mcp__actucore__navi_head", {"input_topic": "/actucore/navi/head_cmd"}),
+    ("mcp__actucore__navi_head", {"input_topic": TOPIC}),
+    ("mcp__actucore__renamed_HEAD", {"input_topic": "/custom/cmd"}),
+    ("mcp__actucore__navi", {"input_topic": "/actucore/navi/head_cmd"}),
+    ("base_policy", {"input_topics": ["/custom/HEAD_CMD/stream"]}),
+])
+def test_legacy_head_wiring_cannot_arm_untagged_yaw(source, wiring, clock):
+    client = Mock()
+    card = servo.LocoServoPlugin({"dry_run": False, "velocity_source": source},
+                                 "r1", Mock(), client)
+    card._open = Mock()
+    result = card.dispatch("start", wiring)
+    assert result["state"] == "error" and "头部" in result["message"]
+    card._open.assert_not_called()
+    assert card._sink is None and card._info()["state"] == "idle"
+    clock.advance(2)
+    card._on_message(frame(vx=0., wz=.25, source=source))
+    assert not client.method_calls
+
+
+@pytest.mark.parametrize("source, topic", [
+    ("mcp__actucore__navi", TOPIC), ("base_policy", "/custom/cmd"),
+])
+def test_legacy_chassis_yaw_without_optional_tags_still_works(source, topic, clock):
+    client = Mock()
+    client.GetFsmId.return_value = (0, 811)
+    client.SetVelocity.return_value = 0
+    card = servo.LocoServoPlugin({"dry_run": False, "velocity_source": source},
+                                 "r1", Mock(), client)
+    card._open = Mock()
+    assert card.dispatch("start", {"input_topics": [topic]})["state"] == "running"
+    clock.advance(2)
+    card._on_message(frame(vx=0., wz=.25, source=source))
+    client.SetVelocity.assert_called_once_with(0., 0., .25, .2)
+
+
 @pytest.mark.parametrize("bad", [None, "", "  ", " navi", 42, False])
 def test_invalid_explicit_source_cannot_fall_back_to_navi(bad):
     with pytest.raises(ValueError, match="velocity_source"):
@@ -1000,6 +1087,15 @@ def test_same_millisecond_packets_cannot_cross_handover(change, clock):
 
 
 @pytest.mark.parametrize("fields", [
+    {"format": "control/head_velocity", "resource": "head"},
+    {"format": "control/velocity", "resource": "head"},
+    {"resource": "head"},
+    {"control_interface": {"resource": "head"}},
+    {"control_interface": {"source": "mcp__actucore__navi_head"}},
+    {"x-resource": ["head"]},
+    {"groups": [{"x-resource": "head"}]},
+    {"control_interface": {"groups": [{"resource": "head"}]}},
+    {"groups": [{"format": "control/head_velocity"}]},
     {"units": {"linear": "cm/s", "angular": "deg/s"}},
     {"units": {"time": "ms"}},
     {"control_interface": {"mode": "pose", "dof": 3, "units": {"time": "ms"}}},
@@ -1014,6 +1110,24 @@ def test_conflicting_wire_metadata_brakes(fields):
     card._on_message(frame(2, **fields))
     assert client.SetVelocity.call_count == 1
     client.StopMove.assert_called_once()
+
+
+@pytest.mark.parametrize("echo", [True, False])
+@pytest.mark.parametrize("group", [
+    {"frame": "head"}, {"frame_id": "head"}, {"header": {"frame_id": "head"}},
+    {"format": "control/head_velocity"},
+])
+def test_group_head_target_cannot_be_mistaken_for_base_yaw(echo, group, clock):
+    card, client = open_card()
+    fields = {"groups": [group]}
+    if echo:
+        fields = {"control_interface": fields}
+    card._on_message(frame(vx=0., wz=.25, **fields))
+    assert card._info()["last"]["verdict"] == "REFUSED" and not client.method_calls
+    base = {"groups": [{"frame": "base_link", "frame_id": "base_link",
+                        "resource": "base", "format": "control/velocity"}]}
+    card._on_message(frame(2, vx=0., wz=.25, control_interface=base, **base))
+    client.SetVelocity.assert_called_once_with(0., 0., .25, .2)
 
 
 @pytest.mark.parametrize("reason", ["reject", "expire", "pause"])
@@ -1136,11 +1250,47 @@ def test_only_explicit_recovery_after_failed_streaming_stop_gets_ordinary_budget
         assert card.stop_fault
 
 
+@pytest.mark.parametrize("method, duration", [("Move", 0.), ("SetVelocity", 3.)])
+@pytest.mark.parametrize("delay_ms", [14999, 15000, 15001])
+def test_ordinary_move_cannot_start_after_the_caller_times_out(method, duration, delay_ms, clock):
+    rpc = rpc_module()
+    rpc.time = clock
+    proxy = offline_proxy(rpc, isolated=True)
+    loco = loco_plugin(proxy)
+    sdk = Mock()
+    getattr(sdk, method).return_value = 0
+    results = Queue()
+
+    def run_worker():
+        proxy._cmd_q.put_nowait(None)
+        rpc._serve(proxy._cmd_q, results, {"loco": sdk})
+
+    def wait_for_result(timeout):
+        assert timeout == pytest.approx(15.)
+        clock.advance(delay_ms)
+        if delay_ms >= 15000:
+            raise TimeoutError
+        run_worker()
+        return results.get_nowait()
+
+    proxy._result_q = Mock()
+    proxy._result_q.get.side_effect = wait_for_result
+    reply = loco.dispatch("move", {"vx": .35, "duration": duration})
+    if delay_ms < 15000:
+        assert reply["ret"] == 0 and not loco.stop_unconfirmed
+        getattr(sdk, method).assert_called_once_with(.35, 0., 0., duration or True)
+    else:
+        assert reply["ret"] == 3104 and loco.stop_unconfirmed
+        run_worker()
+        assert "expired" in results.get_nowait()["error"]
+        assert not sdk.method_calls
+        assert "error" in loco.dispatch("move", {"vx": .35, "duration": duration})
+    sdk.SetTimeout.assert_not_called()
+
+
 def test_ordinary_stop_budget_bounds_lock_wait_and_late_delivery(clock, monkeypatch):
     rpc = rpc_module()
-    proxy = rpc.RpcProxy.__new__(rpc.RpcProxy)
-    proxy._cmd_q, proxy._result_q = Queue(), Queue()
-    proxy._seq, proxy._lock = 0, threading.Lock()
+    proxy = offline_proxy(rpc)
     with proxy._lock:
         assert proxy._call("loco", "StopMove", timeout=.005) is None
     assert proxy._cmd_q.empty()
@@ -1197,7 +1347,7 @@ def test_shutdown_continues_past_servo_cleanup_failure():
     card._ticker = Mock()
     node.destroy_timer.side_effect = RuntimeError("timer teardown")
     plugin = Mock()
-    bundle_type = bundle_class()
+    bundle_type = driver_module("main").R1DeviceBundle
     bundle = bundle_type.__new__(bundle_type)
     bundle._plugins = [card, plugin]
     bundle.stop_all()

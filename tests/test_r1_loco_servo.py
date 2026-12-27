@@ -23,9 +23,11 @@ Run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_r1_loco_servo
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -159,9 +161,27 @@ def test_force_torque_is_declared_null_rather_than_omitted():
 # ── what the sink does with this descriptor ──────────────────────────────────
 
 def _sink(card):
+    """Exercise the same command context as the subscription, with no ROS."""
     from common.control import ControlSink
-    return ControlSink(card._descriptor, card._apply,
-                       on_watchdog=card._hold, on_abort=card._hold)
+
+    class RecordingSink(ControlSink):
+        def submit(self, command):
+            self.outcome = super().submit(command)
+            return self.outcome
+
+    card._sink = sink = RecordingSink(
+        card._descriptor, card._apply, on_watchdog=card._hold, on_abort=card._hold,
+        require_observation=True, require_live_lease=True, hold_on_command_expiry=True,
+        reject_raw_bounds=True)
+    card._running = True
+    card._expected_source = "test"
+
+    def send(command):
+        sink.outcome = None
+        card._on_message(SimpleNamespace(data=json.dumps(command)))
+        return sink.outcome
+
+    return SimpleNamespace(submit=send)
 
 
 def test_a_command_on_a_pinned_axis_is_rejected_not_ignored():
@@ -218,10 +238,36 @@ def test_every_velocity_carries_a_bounded_duration():
     client = FakeClient()
     card = _card(client)
     _sink(card).submit(_command([0.2, 0.0, 0.0, 0.0, 0.0, 0.0]))
-    assert client.durations == [loco_servo.COMMAND_LEASE_S]
-    # Past the watchdog, or a live stream would stutter between commands; and
-    # short — seconds, not the SDK's "continuous".
+    assert len(client.durations) == 1
+    assert loco_servo.MIN_SERVO_LEASE_S <= client.durations[0] <= .2
+    # The SDK ceiling still applies even if a future producer has a longer TTL.
     assert loco_servo.WATCHDOG_MS / 1000 < loco_servo.COMMAND_LEASE_S <= 2.0
+
+
+def test_direct_apply_and_bare_sink_cannot_fall_back_to_one_second():
+    from common.control import ControlSink
+    client = FakeClient()
+    card = _card(client)
+    values = [0.2, 0.0, 0.0, 0.0, 0.0, 0.0]
+    card._apply(values)
+    ControlSink(card._descriptor, card._apply).submit(_command(values))
+    assert card._info()["refused"] == 2
+    assert client.moves == [] and client.durations == []
+    assert client.fsm_reads == client.stops == 0
+
+
+def test_live_command_context_expires_after_submit_and_zero_cancels_motion():
+    client = FakeClient()
+    card = _card(client)
+    sink = _sink(card)
+    sink.submit(_command([.2, 0., 0., 0., 0., 0.]))
+    sink.submit(_command([1., 0., 0., 0., 0., 0.], seq=2))
+    assert client.moves[1][0] == pytest.approx(.2 + loco_servo.build_descriptor()["limits"]["max_delta_per_step"][0])
+    assert len(client.durations) == 2 and all(.15 <= d <= .2 for d in client.durations)
+    sink.submit(_command([0.] * 6, seq=3))
+    assert client.stops == 1 and card._command is None
+    card._apply([.2, 0., 0., 0., 0., 0.])
+    assert len(client.moves) == 2 and client.stops == 1
 
 
 @pytest.mark.parametrize("stop_ret", [3104, None, RuntimeError("rpc gone")])

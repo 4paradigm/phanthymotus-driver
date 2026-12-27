@@ -411,7 +411,13 @@ def main():
 def _run_bundle(cfg, namespace, mcp_port, rpc_proxy):
     # A failed bind must not register another driver's localhost URL or
     # start plugins. The caller still shuts down the proxy on any failure.
-    with ThreadingHTTPServer(("", mcp_port), make_handler()) as server:
+    try:
+        server = ThreadingHTTPServer(("", mcp_port), make_handler())
+    except OSError as exc:
+        print(f"[bundle] 无法绑定 MCP 0.0.0.0:{mcp_port}，请检查 mcp_port 和端口占用。{exc}",
+              flush=True)
+        raise
+    with server:
         _serve_bundle(cfg, namespace, mcp_port, rpc_proxy, server)
 
 

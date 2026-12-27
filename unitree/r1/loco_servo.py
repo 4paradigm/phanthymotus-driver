@@ -229,6 +229,7 @@ def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ) -> dict:
         "footprint": {
             "shape": "box",
             "half_width": FOOTPRINT_HALF_WIDTH,
+            # Derived envelope, not another measurement on the datasheet.
             "half_length": max(FOOTPRINT_FRONT, FOOTPRINT_REAR),
             "front": FOOTPRINT_FRONT,
             "rear": FOOTPRINT_REAR,
@@ -261,6 +262,21 @@ def _lease_end_ms(command):
                command["obs_stamp_ms"] + MAX_OBS_AGE_MS)
 
 
+def _base_target(block, source):
+    """A group or descriptor echo may also declare its own target."""
+    if not isinstance(block, dict):
+        return False
+    header = block.get("header", {})
+    return (block.get("source", source) == source
+            and block.get("format", "control/velocity") == "control/velocity"
+            and block.get("resource", "base") == "base"
+            and block.get("x-resource", "base") in ("base", ["base"])
+            and block.get("frame", "base_link") == "base_link"
+            and block.get("frame_id", "base_link") == "base_link"
+            and isinstance(header, dict)
+            and header.get("frame_id", "base_link") == "base_link")
+
+
 def _wire_problem(command, source):
     """Check the configured producer and any explicit coordinate metadata."""
     if not isinstance(command, dict) or command.get("gripper") is not None:
@@ -271,15 +287,17 @@ def _wire_problem(command, source):
     contract = command.get("control_interface", {})
     if (not isinstance(contract, dict)
             or contract.get("control_interface", "motus.control/1") != "motus.control/1"
-            or any(spec.get("frame", "base_link") != "base_link"
-                   or spec.get("frame_id", "base_link") != "base_link"
-                   or spec.get("joint_names", AXIS_NAMES) != AXIS_NAMES
+            or any(spec.get("joint_names", AXIS_NAMES) != AXIS_NAMES
                    or spec.get("mode", "twist") != "twist"
                    or spec.get("dof", DOF) != DOF
-                   or spec.get("format", "control/velocity") != "control/velocity"
                    for spec in (command, contract))):
         return "底盘只接受 base_link 坐标系的标准 twist 轴序"
     for spec in (command, contract):
+        groups = spec.get("groups", [])
+        if (not _base_target(spec, source)
+                or not isinstance(groups, list)
+                or any(not _base_target(group, source) for group in groups)):
+            return "底盘只接受 base 资源、base_link 坐标系的 control/velocity 指令"
         units = spec.get("units", {})
         if (not isinstance(units, dict) or units.get("linear", "m/s") != "m/s"
                 or units.get("angular", "rad/s") != "rad/s" or units.get("time", "s") != "s"):
@@ -537,6 +555,12 @@ class LocoServoPlugin:
         topic = _single_topic(args)
         if not topic:
             return {"state": "error", "message": "请在画布上仅连接一路 control/velocity"}
+        # Old Navi head frames can be untagged, with a perfectly legal yaw.
+        # Neither an explicit mount nor a remapped topic can make them safe.
+        if self._expected_source.lower().rsplit("_", 1)[-1] == "head":
+            return {"state": "error", "message": "底盘 velocity_source 不能指定头部来源"}
+        if "head_cmd" in topic.lower().split("/"):
+            return {"state": "error", "message": "底盘不能连接头部话题 head_cmd"}
         if self._shutdown:
             return {"state": "error", "message": "驱动正在关闭"}
         if self._stop_fault:
@@ -900,7 +924,8 @@ class LocoServoPlugin:
             self._last_twist = [0., 0., 0.]
         elif self._active and not self._stop_fault:
             self._hold()
-        self._sink.rebase((0.,) * DOF)
+        if self._sink is not None:
+            self._sink.rebase((0.,) * DOF)
 
     def _record_refusal(self, reason):
         self._refused += 1
@@ -923,6 +948,11 @@ class LocoServoPlugin:
         if self._stop_fault or self._paused or self._shutdown:
             self._apply_error = "底盘已暂停或停车未确认"
             return
+        cmd = self._command
+        if cmd is None:
+            self._apply_error = "缺少已校验的速度指令和有效期"
+            self._reject(self._apply_error)
+            return
         vx, vy, wz = values[0], values[1], values[5]
         if self._rotate_only and (vx or vy):
             self._suppressed += 1
@@ -933,37 +963,32 @@ class LocoServoPlugin:
         check_started = time.monotonic()
         problem = self._chassis_conflict() or self._posture_problem()
         if problem:
-            if self._command is None:
-                self._record_refusal(problem)
             self._apply_error = problem
             return
 
         # Reading FSM and waiting on the shared RPC queue both cost time. Carry
         # the remaining command/observation lease through to the SDK process.
-        deadline = None
-        if self._command is not None:
-            cmd = self._command
-            now = time.time() * 1000
-            left = _lease_end_ms(cmd) - now
-            if now < max(cmd["stamp_ms"], cmd["obs_stamp_ms"]):
-                self._apply_error = "检查期间时钟回退，拒绝下发"
-                return
-            if left < MIN_SERVO_LEASE_S * 1000:
-                check_ms = (time.monotonic() - check_started) * 1000
-                self._apply_error = (f"指令或观测剩余有效期 {left:.1f} ms，"
-                                     f"要求至少 {MIN_SERVO_LEASE_S * 1000:g} ms，"
-                                     f"控制权及姿态检查耗时 {check_ms:.1f} ms")
-                return
-            deadline = time.monotonic() + left / 1000
+        now = time.time() * 1000
+        left = _lease_end_ms(cmd) - now
+        if now < max(cmd["stamp_ms"], cmd["obs_stamp_ms"]):
+            self._apply_error = "检查期间时钟回退，拒绝下发"
+            return
+        if left < MIN_SERVO_LEASE_S * 1000:
+            check_ms = (time.monotonic() - check_started) * 1000
+            self._apply_error = (f"指令或观测剩余有效期 {left:.1f} ms，"
+                                 f"要求至少 {MIN_SERVO_LEASE_S * 1000:g} ms，"
+                                 f"控制权及姿态检查耗时 {check_ms:.1f} ms")
+            return
+        deadline = time.monotonic() + left / 1000
         if self._dry_run:
             self._refused = 0
             self._applied += 1
             self._last_twist = [vx, vy, wz]
             return
-        duration = COMMAND_LEASE_S if deadline is None else min(COMMAND_LEASE_S, left / 1000)
+        duration = min(COMMAND_LEASE_S, left / 1000)
         args = (vx, vy, wz, duration)
         try:
-            if deadline is not None and hasattr(type(self._client), "SetVelocityBefore"):
+            if hasattr(type(self._client), "SetVelocityBefore"):
                 ret = self._client.SetVelocityBefore(
                     *args, deadline=deadline, minimum=MIN_SERVO_LEASE_S)
             else:
