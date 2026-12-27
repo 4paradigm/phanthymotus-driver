@@ -145,7 +145,10 @@ permission defaults to enabled and can be disabled with
 底盘拒绝原因，再检查 `last_error` 与 `stop_failed`。未知异常的原因留空。
 成功重新启动或恢复接收时清除 `last_fault`。底盘自身的通信保护无法证明车辆已经停稳。
 短暂断流且停车发送成功时，新的有效帧会恢复输入，恢复事件见日志和 `info.last_activity`。
-默认部署仍执行原始 CAN 初始化与降权步骤。显式指定测试命令时只运行该命令，不启动硬件服务。
+随包服务不覆盖镜像命令。默认 `CMD` 执行 `/deploy/entrypoint.sh`，先初始化宿主 CAN，
+再加载 ROS 环境并通过 `setpriv` 降权启动驱动。显式设置 Compose `command` 或在
+`docker run` 镜像名后指定命令会替换该默认命令，跳过这些步骤。生产服务不要覆盖命令。
+离线测试只使用隔离环境和模拟总线，不运行初始化脚本，不带宿主挂载或初始化权限。
 本次仅做离线模拟，真机未验证。获得现场授权并安排有人监护的验收前，不在机器人上启动此卡。
 
 ## Wheel odometry source (`odometry_source`)

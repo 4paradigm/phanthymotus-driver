@@ -305,18 +305,13 @@ class BunkerCAN:
         angular = self._limit(angular, angular_limit, "angular")
         return linear, angular
 
-    def request_control_mode(self, mode: int | None = protocol.CONTROL_CAN,
+    def request_control_mode(self, mode: int = protocol.CONTROL_CAN,
                              timeout_s: float = 2.0) -> dict:
-        """None checks existing CAN ownership without requesting a switch."""
         state = self._fresh_system_state()
         if state["vehicle_state"] != protocol.VEHICLE_NORMAL:
             raise RuntimeError("底盘状态异常或急停；拒绝切换控制模式")
         if state.get("error_flags", 0) & 0xB5:
             raise RuntimeError("底盘故障位指示遥控器失联、电机通讯故障或急停；拒绝切换模式")
-        if mode is None:
-            if state["control_mode"] != protocol.CONTROL_CAN:
-                raise RuntimeError("底盘不在 CAN 控制模式，导航伺服不会切换控制权")
-            return {"changed": False, "control_mode": protocol.CONTROL_CAN}
         if state["control_mode"] == mode:
             return {"changed": False, "control_mode": mode}
         result = self.stop_motion()

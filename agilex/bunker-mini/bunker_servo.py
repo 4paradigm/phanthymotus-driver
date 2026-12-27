@@ -287,7 +287,6 @@ class BunkerServo:
                 topic, lambda message: self.on_command(message, generation))
                 if action == "start" else None)
             try:
-                self.device.can.request_control_mode(None)
                 self.device.can.validate_target(0.0, 0.0)
                 self.stop_locked()
                 if action == "start":

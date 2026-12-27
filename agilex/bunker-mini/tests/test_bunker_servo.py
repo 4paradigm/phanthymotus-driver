@@ -244,9 +244,11 @@ def test_binding_failure_never_requests_can_mode_and_can_failure_unbinds():
         with pytest.raises(ValueError):
             start(d)
     assert d.can.modes == 0
-    with patch.object(d.can, "request_control_mode", side_effect=RuntimeError("stale state")):
-        with pytest.raises(RuntimeError):
+    with patch.object(d.can, "validate_target", side_effect=RuntimeError("stale state")) as validate:
+        with pytest.raises(RuntimeError, match="stale state"):
             start(d)
+        validate.assert_called_once_with(0., 0.)
+    assert d.can.modes == 0
     assert len(d.removed) == 1
     assert not d.servo.running
 
@@ -675,6 +677,71 @@ def test_wrong_control_mode_causes_no_mode_request_or_motion():
         start(d)
     assert not d.can._bus.sent
     assert len(d.removed) == 1
+
+
+@pytest.mark.parametrize("action", ["start", "resume"])
+@pytest.mark.parametrize("state, reason", [
+    ({}, None),
+    ({"vehicle_state": protocol.VEHICLE_ESTOP}, "急停"),
+    ({"vehicle_state": protocol.VEHICLE_EXCEPTION}, "异常"),
+    *[({"error_flags": bit}, "故障位") for bit in (0x01, 0x04, 0x10, 0x20, 0x80, 0xB5)],
+    ({"control_mode": protocol.CONTROL_RC}, "CAN"),
+    ({"control_mode": protocol.CONTROL_STANDBY}, "CAN"),
+    (None, "stale"),
+])
+def test_servo_admission_validates_once_without_requesting_mode(action, state, reason):
+    d = bus_device()
+    if action == "resume":
+        start(d)
+        d.servo.dispatch("pause", {})
+    previous = d.servo.subscription
+    if state is None:
+        d.can._system_state_at -= 10
+    else:
+        d.can._system_state.update(state)
+    admit = start if action == "start" else resume
+    with patch.object(d.can, "request_control_mode", wraps=d.can.request_control_mode) as mode, \
+            patch.object(d.can, "validate_target", wraps=d.can.validate_target) as validate, \
+            patch.object(d.can, "_fresh_system_state", wraps=d.can._fresh_system_state) as read:
+        if reason:
+            with pytest.raises(RuntimeError, match=reason):
+                admit(d)
+            assert d.servo.subscription is previous
+            assert len(d.removed) == int(action == "start")
+            assert not d.servo.running if action == "start" else d.servo.paused
+        else:
+            admit(d)
+            assert d.servo.running and not d.servo.paused
+        mode.assert_not_called()
+        validate.assert_called_once_with(0., 0.)
+        read.assert_called_once_with()
+    assert d.can._target is None and not d.can._bus.sent
+
+
+def test_explicit_mode_request_still_requires_stop_before_switch(monkeypatch):
+    runtime = bus_device().can
+    assert runtime.request_control_mode() == {"changed": False, "control_mode": protocol.CONTROL_CAN}
+    assert not runtime._bus.sent
+    runtime.set_target(.1, 0.)
+    with patch.object(runtime, "_send_motion", return_value=False), \
+            pytest.raises(RuntimeError, match="stop unconfirmed"):
+        runtime.request_control_mode(protocol.CONTROL_STANDBY)
+    assert not runtime._bus.sent
+
+    runtime = bus_device().can
+    runtime._system_state["control_mode"] = protocol.CONTROL_STANDBY
+    send = runtime._bus.send
+
+    def acknowledge(frame, timeout=None):
+        send(frame, timeout=timeout)
+        assert frame.arbitration_id == protocol.CONTROL_MODE_CONFIG_ID
+        assert bytes(frame.data) == protocol.encode_control_mode(protocol.CONTROL_CAN)
+        runtime._system_state["control_mode"] = protocol.CONTROL_CAN
+
+    monkeypatch.setattr(runtime._bus, "send", acknowledge)
+    assert runtime.request_control_mode(protocol.CONTROL_CAN) == {
+        "changed": True, "control_mode": protocol.CONTROL_CAN}
+    assert len(runtime._bus.sent) == 1
 
 
 def test_can_safety_cancellation_latches_even_if_feedback_recovers():
