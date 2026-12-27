@@ -11,7 +11,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
-from common.control import ControlSink
+from common.control import ControlSink, Verdict
 from base_limits import LINEAR_LIMIT, ANGULAR_LIMIT, SPEED_FRACTIONS
 
 DEFAULT_SPEED_PRESET = 'low'
@@ -171,6 +171,7 @@ class BaseServo:
         self._lease = None
         self._error = None
         self._last = None
+        self._counters = {verdict.value: 0 for verdict in Verdict}
         self._applied = 0
         self._dry_run_applied = 0
         self._last_dry_run = None
@@ -181,13 +182,14 @@ class BaseServo:
         self._contract_generation = 0
 
     def tool(self):
+        permission = '部署允许实控' if self._deployment_allows_live else '当前部署仅允许空跑'
         preset_desc = '、'.join(
             f'{name}={LINEAR_LIMIT * frac:g} m/s / {ANGULAR_LIMIT * frac:g} rad/s'
             for name, frac in SPEED_FRACTIONS.items()
         )
         tool = {'name': self.PREFIX, 'type': 'actuator', 'multiInstance': False,
                 'description': (f'≤{LINEAR_LIMIT:g} m/s、{ANGULAR_LIMIT:g} rad/s；断流300ms发零速。'
-                                'ActuCore Navi 底盘速度流，随包只允许空跑，与其他底盘动作互斥。'
+                                f'ActuCore Navi 底盘速度流，{permission}，与其他底盘动作互斥。'
                                 '实控要求 BaseArm 和上位机速度桥已就绪。通道失效须先由现场确认恢复，本卡不使能或解除急停。'),
                 'topic_in': [{'format': 'control/velocity', 'desc': '6维机身速度[vx,vy,vz,wx,wy,wz]；m/s、rad/s'}],
                 'inputSchema': {'type': 'object', 'required': ['action'],
@@ -208,6 +210,8 @@ class BaseServo:
                                 'description': ('空跑时仅校验、限幅与计数。切换后伺服暂停，恢复须重新确认控制权并发送新帧。'
                                                 if self._deployment_allows_live else
                                                 '当前部署仅允许空跑。画布配置与启动参数均不能开启实控。')}}}}
+        if not self._deployment_allows_live:
+            tool['configSchema']['properties']['dry_run']['enum'] = [True]
         action_settings = copy.deepcopy(tool['configSchema']['properties'])
         for field in action_settings.values():
             field.pop('default', None)
@@ -227,6 +231,7 @@ class BaseServo:
         return sink
 
     def _watchdog(self, sink):
+        """Hold and rebase after either a timeout or a rejected command."""
         with self._lock:
             if self._sink is not sink or self._paused:
                 return
@@ -284,6 +289,7 @@ class BaseServo:
                     'control_interface': self._descriptor(),
                     'applied': self._applied,
                     'dry_run_applied': self._dry_run_applied,
+                    'counters': dict(self._counters),
                     'last_dry_run': list(self._last_dry_run) if self._last_dry_run is not None else None,
                     'last': self._last, 'error': self._error,
                     'startup': startup, 'control_ownership': self.bundle.control_ownership()}
@@ -518,12 +524,19 @@ class BaseServo:
     def _raw_error(self, command, received_ms, descriptor):
         return self._contract_error(command, descriptor) or _future_error(command, received_ms)
 
+    def _record_frame(self, verdict, reason):
+        # Under _lock. Count the final decision for each selected frame,
+        # independently of sink prechecks, timeouts and provisional outcomes.
+        self._last = {'verdict': verdict, 'reason': reason}
+        self._counters[verdict] += 1
+
     def _submit(self, pending, sink, session):
         command, received_ms, generation = pending
         with self._lock:
             if self._session != session or self._sink is not sink or self._paused:
                 return
             error = self._raw_error(command, received_ms, sink.descriptor)
+            verdict = 'rejected'
             if not error and not self._dry_run and command.get('values') != [0.] * 6:
                 no_echo = 'control_interface' not in command
                 if (generation != self._contract_generation or
@@ -535,11 +548,12 @@ class BaseServo:
                     error = 'missing base target format or resource; ' + RECONNECT
                 if error:
                     # Preserve protocol diagnostics without consuming sequence or priority.
-                    rejected = sink.validate(command)
+                    rejected = sink.validate(command, record_rejection=True)
                     if rejected:
+                        verdict = rejected.verdict.value
                         error = rejected.reason
             if error:
-                self._last = {'verdict': 'rejected', 'reason': error}
+                self._record_frame(verdict, error)
                 self._watchdog(sink)
                 return
             self._command = command
@@ -551,14 +565,15 @@ class BaseServo:
         with self._lock:
             if self._session != session or self._sink is not sink or self._paused:
                 return
-            self._last = {'verdict': outcome.verdict.value, 'reason': outcome.reason}
+            verdict, reason = outcome.verdict.value, outcome.reason
             if not outcome.applied:
-                if 'future' in outcome.reason:
-                    self._last['reason'] += '; check publisher and driver clock sync'
+                if 'future' in reason:
+                    reason += '; check publisher and driver clock sync'
+                self._record_frame(verdict, reason)
                 self._watchdog(sink)
                 return
             if self._executed is None:
-                self._last = {'verdict': 'dropped', 'reason': self._output_error or 'expired before output'}
+                verdict, reason = 'dropped', self._output_error or 'expired before output'
             elif not self._dry_run and generation == self._contract_generation:
                 if 'control_interface' in command:
                     self._confirmed_source = command['source']
@@ -566,6 +581,7 @@ class BaseServo:
                 elif command['source'] != self._confirmed_source:
                     # A bare stop is always safe, but never transfers a contract.
                     self._confirmed_source = None
+            self._record_frame(verdict, reason)
             sink.rebase(self._executed or [0.] * 6)
 
     def _run(self):
@@ -583,7 +599,7 @@ class BaseServo:
                         startup = self.bundle.spatial.startup_status()
                         if startup['state'] == 'loading':
                             if pending is not None:
-                                self._last = {'verdict': 'dropped', 'reason': 'chassis startup in progress'}
+                                self._record_frame('dropped', 'chassis startup in progress')
                             continue
                         if startup['state'] == 'error':
                             raise RuntimeError(startup.get('error') or 'chassis startup failed')

@@ -415,7 +415,15 @@ class BaseServoTests(unittest.TestCase):
         for config, dry in ((package['plugins']['base_servo'], True), ({}, True),
                             ({'enabled': True}, True), ({'dry_run': False}, False)):
             servo = BaseServo(self.bundle, self.node, config)
-            self.assertIs(servo.tool()['configSchema']['properties']['dry_run']['default'], dry)
+            tool = servo.tool()
+            self.assertIs(tool['configSchema']['properties']['dry_run']['default'], dry)
+            for schema in ('configSchema', 'inputSchema'):
+                field = tool[schema]['properties']['dry_run']
+                if dry:
+                    self.assertEqual(field['enum'], [True])
+                else:
+                    self.assertNotIn('enum', field)
+            self.assertEqual('仅允许空跑' in tool['description'], dry)
             self.assertIs(servo.info()['dry_run'], dry)
             self.assertIs(servo.info()['deployment_allows_live'], not dry)
         self.bundle.state.motion_enabled = False
@@ -530,6 +538,87 @@ class BaseServoTests(unittest.TestCase):
         self.assertEqual(len(self.nonzero()), 1)
         self.assertTrue(wait_until(lambda:any(
             p[0]=='/cmd_vel' and p[2]['linear']['x']==0. for p in self.ros.published[2:])))
+
+    def test_info_counts_local_and_sink_outcomes_once_without_claiming_priority(self):
+        self.stable_wall_clock()
+        self.start()
+        sink = self.servo._sink
+        expected = {}
+
+        def frame(seq, verdict, **changes):
+            last = self.servo._last
+            self.send(seq=seq, **changes)
+            self.assertTrue(wait_until(lambda: self.servo._last is not last))
+            info = self.call('base_servo', 'info')
+            self.assertEqual(info['last']['verdict'], verdict)
+            expected[verdict] = expected.get(verdict, 0) + 1
+            self.assertEqual({k:v for k,v in info['counters'].items() if v}, expected)
+
+        # This frame fails both local confirmation and the sink bounds check.
+        frame(1, 'rejected', with_echo=False, priority=99, values=[1.,0.,0.,0.,0.,0.])
+        self.assertEqual(sink.stats()['counters'], {'rejected': 1})
+        frame(1, 'rejected', with_echo=False, priority=99)
+        frame(1, 'rejected', with_echo=False, priority=99, resource='head')
+        self.assertIsNone(sink.stats()['holder'])
+        self.assertFalse(self.ros.published or self.ros.sent_services)
+        frame(1, 'clamped', format='control/velocity', resource='base')
+        frame(2, 'rejected', with_echo=False)
+        self.assertEqual(len(self.nonzero()), 1)
+        self.assertIsNone(self.servo._lease)
+        frame(2, 'clamped', with_echo=False, resource='base')
+        frame(2, 'dropped', with_echo=False, resource='base')
+        frame(3, 'rejected', values=[1.,0.,0.,0.,0.,0.])
+        self.assertEqual(sink.stats()['counters']['rejected'], 2)
+        frame(3, 'applied', values=[0.]*6)
+        self.assertEqual(len(self.nonzero()), 2)
+        self.servo.info()['counters'].clear()
+        self.assertEqual(sum(self.servo.info()['counters'].values()), 9)
+
+    def test_info_counts_expiry_at_screening_or_output_as_one_drop_per_frame(self):
+        now = [int(time.time() * 1000)]
+        with patch.object(time, 'time', side_effect=lambda: (now[0] + .25) / 1000):
+            self.start()
+            now[0] += 2
+            sink = self.servo._sink
+            self.send(seq=1, with_echo=False, stamp_ms=now[0], obs_stamp_ms=1)
+            self.assertTrue(wait_until(lambda: self.servo._last is not None))
+            self.assertEqual(self.servo.info()['last']['verdict'], 'dropped')
+            self.assertEqual(sink.stats()['counters'], {'dropped': 1})
+            self.assertIsNone(sink.stats()['holder'])
+            previous = self.servo._last
+            apply = sink._apply
+
+            def after_expiry(*args):
+                now[0] += 201
+                return apply(*args)
+
+            with patch.object(sink, '_apply', side_effect=after_expiry):
+                self.send(seq=1, ttl_ms=200, stamp_ms=now[0], obs_stamp_ms=now[0])
+                self.assertTrue(wait_until(lambda: self.servo._last is not previous))
+            info = self.servo.info()
+            self.assertEqual(info['last']['reason'], 'expired before output')
+            self.assertEqual(info['counters']['dropped'], 2)
+            self.assertEqual(sum(info['counters'].values()), 2)
+            self.assertEqual(info['applied'], 0)
+            self.assertFalse(self.ros.published or self.ros.sent_services)
+
+    def test_info_does_not_count_zero_prescreen_or_watchdog_as_submitted_frames(self):
+        self.stable_wall_clock()
+        self.start()
+        with self.servo._lock:
+            self.send(seq=100, stamp_ms=1, values=[0.]*6)
+            self.send(seq=1, values=[0.]*6)
+            self.send(seq=2)
+        self.assertTrue(wait_until(lambda: self.servo._last is not None))
+        self.assertEqual(self.servo.info()['last']['verdict'], 'applied')
+        self.assertEqual(sum(self.servo.info()['counters'].values()), 1)
+        self.assertEqual(self.servo._sink.stats()['counters'], {'applied': 1})
+        self.assertFalse(self.ros.published or self.ros.sent_services)
+        self.send(seq=2, ttl_ms=180)
+        self.assertTrue(wait_until(self.nonzero))
+        self.assertTrue(wait_until(lambda: self.servo._lease is None))
+        self.assertEqual(sum(self.servo.info()['counters'].values()), 2)
+        self.assertEqual(self.servo.info()['counters']['clamped'], 1)
 
     def test_stale_zero_does_not_hide_a_new_command_or_consume_sequence(self):
         self.start()
@@ -1249,6 +1338,7 @@ class BaseServoTests(unittest.TestCase):
             self.assertTrue(wait_until(lambda: self.servo._latest is None))
             self.assertEqual(self.servo.info()['last'],
                              {'verdict': 'dropped', 'reason': 'chassis startup in progress'})
+            self.assertEqual(self.servo.info()['counters']['dropped'], 1)
         self.assertIsNone(self.servo.info()['confirmed_source'])
         self.assertFalse(self.ros.published or self.ros.sent_services)
         self.send(seq=1, with_echo=False)
@@ -1258,6 +1348,7 @@ class BaseServoTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda: self.servo.info()['last']['verdict'] == 'clamped'))
         self.assertEqual(len(self.nonzero()), 1)
         self.assertEqual(self.nonzero()[0][2]['linear']['x'], .05)
+        self.assertEqual(sum(self.servo.info()['counters'].values()), 3)
 
     def test_start_and_resume_join_live_shared_chassis_preparation(self):
         from controlled_spatial import ControlledSpatialPlugin, SpatialStore

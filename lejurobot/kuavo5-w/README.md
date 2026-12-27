@@ -430,6 +430,11 @@ Core #562 的 Navi 底盘帧标注 `format=control/velocity` 与 `resource=base`
 同周期的非零目标直接丢弃，运动从后续周期的新帧开始。没有有效零帧时只取最新命令。
 每周期最多暂存 8 条零帧，达到上限后本周期不再收帧。拒绝时向自己占有的底盘发零速，丢弃旧目标。
 
+`info.last` 显示最近一次判定，`info.counters` 在本次驱动进程中按最终判定累计。
+每个选中处理的帧只记一次，可区分正常接受 `applied`、限步 `clamped`、丢弃 `dropped`、
+拒绝 `rejected` 和中止 `aborted`。加载期丢弃、目标错接、缺少确认或标记均有记录。
+未被选中的候选帧、零速预筛和定时器检查不单独计数。空跑也计入，不能据此认定底盘已移动。
+
 `pause`及全局中断锁存暂停，需`resume`才接收后续帧；普通`base_drive.move/move_relative`优先暂停伺服。与厂商导航/建图共用内部base通道互斥。速度流不创建ACP pending，视觉导航到达由ActuCore navi负责ACP。容器启动不会自动订阅速度流。`info`返回输入话题、描述符、底盘准备状态、最近校验结果和执行次数。厂商控制器的速度超时机制保留。
 
 `base_servo.start` 成功接受输入订阅统一返回执行器生命周期 `state: ready`；
@@ -452,6 +457,7 @@ ready 仅表示卡片生命周期已接受，无法证明底盘已完成准备�
 1. 随包 `config.yaml` 中 `plugins.base_servo` 默认启用，低速档 `low`，`dry_run: true`。
    驱动启动时从部署 YAML（可由 `CONFIG_PATH` 指定）读取实控许可。随包配置和缺少
    `dry_run` 的旧挂载均只允许空跑。此时 `info.deployment_allows_live` 为 `false`，
+   配置和动作字段 `dry_run` 都限定为 `enum: [true]`，
    画布、直接调用或重放的 `config`、`start` 请求若携带 `dry_run: false`，会报错并保留原配置。
    暂停和停车仍可用。旧挂载若同时启用 `base_drive` 和 `loco_state`、未配置本卡，
    升级后默认显示且只空跑。没有 `base_drive` 时沿用旧键 `loco`，两键并存时以
