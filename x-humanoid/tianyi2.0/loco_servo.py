@@ -9,11 +9,11 @@ from __future__ import annotations
 import copy
 import json
 import math
-import re
 import threading
 import time
 
 from common.control import ControlSink, parse_descriptor
+from servo_ipc import next_stamp_ms, validated_input_topic, velocity_stream_problem
 from slamtec_velocity import (ChassisBusy, CommandLeaseExpired,
                               SlamtecVelocityBackend, StaleVelocityCommand)
 
@@ -32,30 +32,8 @@ CONFIG_KEYS = (*TOGGLES, "speed_preset", "min_vx", "min_wz",
                "linear_acceleration", "angular_acceleration", *FOLLOW_KEYS)
 
 
-def _next_stamp_ms():
-    # Core publishes integer Unix milliseconds. ControlSink's minimum is
-    # inclusive, so exclude the entire millisecond of a lifecycle change.
-    return int(time.time() * 1000) + 1
-
-
 def _validated_input_topic(args):
-    """Core sends both the first topic and the full list for multiple wires."""
-    topic = args.get("input_topic")
-    if "input_topics" in args:
-        topics = args["input_topics"]
-        if not isinstance(topics, list) or len(topics) != 1:
-            raise ValueError("input_topics 必须只包含一路 control/velocity")
-        if "input_topic" in args and topic != topics[0]:
-            raise ValueError("input_topic 与 input_topics 不一致")
-        topic = topics[0]
-    if not isinstance(topic, str) or not topic.strip():
-        raise ValueError("input_topic 必填，请连接一路 control/velocity")
-    topic = topic.strip()
-    if not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", topic):
-        raise ValueError("input_topic 必须是绝对 ROS 话题名")
-    if topic.endswith("/head_cmd"):
-        raise ValueError("input_topic 不能接头部 head_cmd，请连接 Navi 底盘 cmd")
-    return topic
+    return validated_input_topic(args, resource="base")
 
 
 class _PostureRefused(ValueError):
@@ -486,11 +464,17 @@ class LocoServoPlugin:
                     except Exception as exc:
                         self._paused = True
                         return {"state": "error", "error": str(exc)}
-                self._sink.rearm(min_stamp_ms=_next_stamp_ms())
+                self._rearm()
                 self._inbox.activate(self._generation, not self._paused)
                 self._controller_wake.set()
                 return self._info()
         return None
+
+    def _rearm(self):
+        # Keep the exact inclusive floor supplied to the sink for diagnostics.
+        floor = max(self._session_floor_ms, next_stamp_ms(time.time()))
+        self._sink.rearm(min_stamp_ms=floor)
+        self._session_floor_ms = floor
 
     def _start(self, args):
         if self._closing:
@@ -523,8 +507,9 @@ class LocoServoPlugin:
         self._input_topic = topic
         # A producer's TTL is admission-only. Preserve 1 s frames supported by
         # this adapter, but never promise to accept beyond action cancellation.
+        self._session_floor_ms = next_stamp_ms(time.time())
         self._sink = ControlSink(self._parsed_descriptor, self._apply,
-                                 min_stamp_ms=_next_stamp_ms(),
+                                 min_stamp_ms=self._session_floor_ms,
                                  require_observation=True, max_ttl_ms=CANCEL_AFTER_MS,
                                  require_live_lease=True, future_tolerance_ms=100,
                                  reject_raw_bounds=True,
@@ -669,9 +654,13 @@ class LocoServoPlugin:
                 command = json.loads(message.data)
                 # Check the original yaw before the optional turn cap can hide
                 # a hard-limit violation. Only submit may claim the channel.
-                refused = self._sink.validate(command, record_rejection=True)
+                # Always validate the unmodified command. Tianyi accounts for
+                # old-session traffic locally, without a second sink rejection.
+                stamp = command.get("stamp_ms") if isinstance(command, dict) else None
+                predates = type(stamp) in (int, float) and -math.inf < stamp < self._session_floor_ms
+                refused = self._sink.validate(command, record_rejection=not predates)
                 if refused is not None:
-                    self._record_refusal(refused)
+                    self._record_refusal(refused, predates=predates)
                     return
                 problem = self._velocity_stream_problem(command)
                 if problem:
@@ -804,13 +793,11 @@ class LocoServoPlugin:
                 self._hold()
                 self._record("ERROR", str(exc))
 
-    def _record_refusal(self, outcome):
+    def _record_refusal(self, outcome, *, predates=False):
         verdict = outcome.verdict.name
         reason = outcome.reason
-        # Preserve Tianyi's public counters and last.verdict for old-session
-        # traffic. The shared sink has already refused this frame. Its reason
-        # only selects diagnostics and can never grant admission.
-        if verdict == "REJECTED" and reason == "command predates the current start/resume":
+        # The sink already refused the message. Its wording may change.
+        if verdict == "REJECTED" and predates:
             verdict, reason = "DROPPED", "command predates start/resume/config"
         self._counts["dropped" if verdict == "DROPPED" else "rejected"] += 1
         # Preserve the axis index in existing diagnostics alongside the sink's
@@ -822,47 +809,7 @@ class LocoServoPlugin:
         self._record(verdict, reason)
 
     def _velocity_stream_problem(self, command):
-        # Legacy head frames may lack target metadata between echoes. This
-        # source is a veto, never evidence that other sources target the base.
-        if command["source"] == "mcp__actucore__navi_head":
-            return "Navi head_cmd cannot drive the chassis"
-        echo = command.get("control_interface", {})
-        if not isinstance(echo, dict):
-            return "control_interface must be an object"
-        # The sink validates the message itself. A periodic descriptor echo
-        # must not contradict it. Older producers may omit the echo entirely.
-        for key in ("control_interface", "mode", "dof", "joint_names"):
-            if key in echo and echo[key] != self._descriptor[key]:
-                return f"control_interface.{key} conflicts with chassis twist"
-        # Port 0 can also carry head yaw. Validate every explicit target
-        # independently without requiring new fields from legacy producers.
-        for prefix, fields in (("control_interface.", echo), ("", command)):
-            if "format" in fields and fields["format"] != "control/velocity":
-                return f"{prefix}format must be control/velocity"
-            if "resource" in fields and fields["resource"] != "base":
-                return f"{prefix}resource must target the base"
-            groups = fields.get("groups", [])
-            if not isinstance(groups, list):
-                return f"{prefix}groups must target the base"
-            for index, group in enumerate(groups):
-                if (not isinstance(group, dict) or group.get("resource", "base") != "base"
-                        or group.get("format", "control/velocity") != "control/velocity"
-                        or group.get("frame", "base_link") != "base_link"
-                        or group.get("frame_id", "base_link") != "base_link"):
-                    return f"{prefix}groups[{index}] must target the base"
-            units = fields.get("units", {})
-            if not isinstance(units, dict):
-                return f"{prefix}units must be an object"
-            for key, expected in self._descriptor["units"].items():
-                if key in units and units[key] != expected:
-                    return f"{prefix}units.{key} must be {expected}"
-            for key in ("frame", "frame_id"):
-                if key not in fields or fields[key] == self._descriptor["frame"]:
-                    continue
-                if not prefix and key == "frame" and fields[key] == "body":
-                    continue  # Legacy top-level body-frame alias.
-                return f"{prefix}{key} must match base_link"
-        return ""
+        return velocity_stream_problem(command, self._descriptor, resource="base")
 
     def _native_expiry_update(self):
         return (not self._settings["dry_run"] and
@@ -1107,7 +1054,7 @@ class LocoServoPlugin:
                         return {"state": "error", "error": str(exc), "dry_run": self._settings["dry_run"]}
             if self._sink is not None:
                 self._sink.reconfigure(parsed_descriptor)
-                self._sink.rearm(min_stamp_ms=_next_stamp_ms())
+                self._rearm()
             self._settings.update(updates)
             self._speed_preset = speed_preset
             self._vx_limit = vx_limit

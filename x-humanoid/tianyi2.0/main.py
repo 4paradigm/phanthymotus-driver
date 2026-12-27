@@ -519,7 +519,9 @@ class TianyiDeviceBundle:
             print("[bundle] plugins.loco_servo 必须为配置映射，跳过底盘伺服卡", flush=True)
         elif not isinstance(servo_cfg.get("enabled", True), bool):
             print("[bundle] plugins.loco_servo.enabled 必须为布尔值，跳过底盘伺服卡", flush=True)
-        elif ros2 is not None and servo_cfg.get("enabled", True):
+        elif ros2 is None and servo_cfg.get("enabled", True):
+            print("[bundle] plugins.loco_servo 缺少 ROS 接收端，跳过底盘伺服卡", flush=True)
+        elif servo_cfg.get("enabled", True):
             from loco_servo_process import LocoServoPlugin
             # Missing deployment opt-in permits inspection and dry runs only.
             dry_run_only = "enabled" not in servo_cfg

@@ -158,6 +158,7 @@ class Executor:
 
 @pytest.fixture
 def setup(monkeypatch):
+    monkeypatch.syspath_prepend(str(DRIVER))
     modules = {name: types.ModuleType(name) for name in
                ("rclpy", "rclpy.node", "rclpy.qos", "std_msgs", "std_msgs.msg",
                 "geometry_msgs", "geometry_msgs.msg")}
@@ -288,10 +289,21 @@ def test_navi_matching_aliases_subscribe_once(setup):
     assert len(setup.ros.executor_core.nodes[0].subscriptions) == 1
 
 
-def test_navi_legacy_mount_requires_ros_receiver():
+def test_navi_legacy_mount_requires_ros_receiver(capsys):
     bundle = load_bundle()({"plugins": {}}, "lab", None, None)
     assert bundle._loco_servo is None
     assert all(t["name"] != "loco_servo" for t in bundle.get_all_tools())
+    log = capsys.readouterr().out
+    assert "plugins.loco_servo" in log and "ROS" in log and "跳过" in log
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_navi_missing_ros_warning_respects_explicit_toggle(capsys, enabled):
+    cfg = {"plugins": {"loco_servo": {"enabled": enabled}}}
+    bundle = load_bundle()(cfg, "lab", None, None)
+    assert bundle._loco_servo is None
+    log = capsys.readouterr().out
+    assert ("plugins.loco_servo" in log and "ROS" in log and "跳过" in log) is enabled
 
 
 @pytest.mark.parametrize("section,visible", [
@@ -439,6 +451,45 @@ def test_navi_resume_preserves_seq_and_drops_older_timestamps(setup):
     send(servo, command(setup, seq=9))
     assert servo._counts["accepted"] == 2
     assert servo._backend.messages[-1] == pytest.approx([.03, 0, 0, 0, 0, .2])
+
+
+@pytest.mark.parametrize("boundary", ["start", "resume", "config"])
+def test_navi_old_frame_verdict_does_not_depend_on_sink_prose(setup, monkeypatch, boundary):
+    servo = setup.create()
+    assert servo.dispatch("start", {"input_topic": "/navi/cmd"})["state"] == "running"
+    if boundary != "start":
+        setup.clock.advance()
+        if boundary == "resume":
+            assert servo.dispatch("pause", {})["state"] == "paused"
+            assert servo.dispatch("resume", {})["state"] == "running"
+        else:
+            assert servo.dispatch("config", {"rotate_only": True})["ok"]
+    before = list(servo._backend.messages)
+    checked = []
+    validate = servo._sink.validate
+
+    def reword(message, **kwargs):
+        checked.append(message)
+        outcome = validate(message, **kwargs)
+        if outcome is not None:
+            outcome.reason = "upstream changed its diagnostic"
+        return outcome
+
+    monkeypatch.setattr(servo._sink, "validate", reword)
+    old = command(setup, seq=7)
+    send(servo, old)
+    assert checked == [old]
+    assert servo._last == {"verdict": "DROPPED", "reason": "command predates start/resume/config"}
+    assert servo._counts["dropped"] == 1 and servo._counts["rejected"] == 0
+    assert servo._sink.counters.get("rejected", 0) == 0
+    setup.clock.advance()
+    for invalid in ({"stamp_ms": False}, {"ttl_ms": 1001}, {"dof": 2}):
+        send(servo, command(setup, seq=7, **invalid))
+        assert servo._last == {"verdict": "REJECTED", "reason": "upstream changed its diagnostic"}
+    assert servo._counts["rejected"] == servo._sink.counters["rejected"] == 3
+    assert servo._backend.messages == before and servo._sink.stats()["holder"] is None
+    send(servo, command(setup, seq=7))
+    assert servo._counts["accepted"] == 1 and any(servo._backend.messages[-1])
 
 
 @pytest.mark.parametrize("boundary", ["start", "resume", "config"])

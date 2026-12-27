@@ -19,12 +19,12 @@ from __future__ import annotations
 import copy
 import json
 import math
-import re
 import threading
 import time
 
 from common.control import ControlSink, parse_descriptor
 from device import _RATED_MOTOR_CURRENT_A
+from servo_ipc import next_stamp_ms, validated_input_topic, velocity_stream_problem
 
 HEAD_CMD_TOPIC = "/head/cmd_pos"
 HEAD_STATUS_TOPIC = "/head/status"
@@ -140,69 +140,12 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
-def _next_stamp_ms() -> int:
-    # The sink's lower bound is inclusive. Exclude the transition millisecond.
-    return int(time.time() * 1000) + 1
-
-
 def _validated_input_topic(args: dict) -> str:
-    """Validate the same wiring before spawning a worker and before subscribing."""
-    topic = args.get("input_topic")
-    if "input_topics" in args:
-        topics = args["input_topics"]
-        if not isinstance(topics, list) or len(topics) != 1:
-            raise ValueError("input_topics must contain one control/head_velocity topic")
-        if "input_topic" in args and topic != topics[0]:
-            raise ValueError("input_topic and input_topics disagree")
-        topic = topics[0]
-    if not isinstance(topic, str) or not topic.strip():
-        raise ValueError("input_topic is required; connect a control/head_velocity source")
-    topic = topic.strip()
-    if not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", topic):
-        raise ValueError("input_topic must be an absolute ROS topic")
-    if topic.endswith("/navi/cmd"):
-        raise ValueError("input_topic must use Navi head_cmd, not the chassis cmd port")
-    return topic
+    return validated_input_topic(args, resource="head")
 
 
 def _head_stream_problem(payload, descriptor) -> str | None:
-    if not isinstance(payload, dict):
-        return "head command must be an object"
-    # Legacy port 0 yaw is ambiguous between descriptor echoes. A remapped
-    # port 0 needs both per-frame head tags, regardless of earlier messages.
-    if payload.get("source") == "mcp__actucore__navi" and (
-            payload.get("format") != "control/head_velocity" or payload.get("resource") != "head"):
-        return "ambiguous or chassis Navi cmd cannot drive the head; connect head_cmd"
-    echo = payload.get("control_interface", {})
-    if not isinstance(echo, dict):
-        return "control_interface must be an object"
-    for key in ("control_interface", "mode", "dof", "joint_names"):
-        if key in echo and echo[key] != descriptor[key]:
-            return f"control_interface.{key} conflicts with head twist"
-    for prefix, fields in (("", payload), ("control_interface.", echo)):
-        units = fields.get("units", {})
-        if not isinstance(units, dict):
-            return f"{prefix}units must be an object"
-        for key, expected in descriptor["units"].items():
-            if key in units and units[key] != expected:
-                return f"{prefix}units.{key} must be {expected}"
-        if "format" in fields and fields["format"] != "control/head_velocity":
-            return f"{prefix}format must be control/head_velocity"
-        for key in ("frame", "frame_id"):
-            if key in fields and fields[key] != "head_link":
-                return f"{prefix}{key} must match head_link"
-        if "resource" in fields and fields["resource"] != "head":
-            return f"{prefix}resource must target the head"
-        groups = fields.get("groups", [])
-        if not isinstance(groups, list):
-            return f"{prefix}groups must target the head"
-        for index, group in enumerate(groups):
-            if (not isinstance(group, dict) or group.get("resource", "head") != "head"
-                    or group.get("format", "control/head_velocity") != "control/head_velocity"
-                    or group.get("frame", "head_link") != "head_link"
-                    or group.get("frame_id", "head_link") != "head_link"):
-                return f"{prefix}groups[{index}] must target the head"
-    return None
+    return velocity_stream_problem(payload, descriptor, resource="head")
 
 
 class HeadServoPlugin:
@@ -496,7 +439,7 @@ class HeadServoPlugin:
 
     def _rearm(self):
         if self._sink is not None:
-            self._sink.rearm(min_stamp_ms=_next_stamp_ms())
+            self._sink.rearm(min_stamp_ms=next_stamp_ms(time.time()))
             self._sink.rebase([0.0] * 6)
             # Keep arbitration and sequence history. A dry or already braked
             # command must not generate a new watchdog hold after resume.
@@ -512,7 +455,7 @@ class HeadServoPlugin:
             require_observation=True,
             max_ttl_ms=WATCHDOG_MS,
             future_tolerance_ms=50,
-            min_stamp_ms=_next_stamp_ms(),
+            min_stamp_ms=next_stamp_ms(time.time()),
         )
         sink.rebase([0.0] * 6)
         return sink
