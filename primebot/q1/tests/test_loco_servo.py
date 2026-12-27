@@ -1059,6 +1059,93 @@ def test_vendor_stall_skips_missed_periods_and_close_preempts_repeat(clock):
     assert [c.args[0] for c in engine.io.publish.call_args_list] == [(.2, 0., 0.), (0., 0., 0.)]
 
 
+def test_publish_timing_reports_blocked_period_and_persists_in_card_info(clock):
+    engine, _, _ = run_live()
+    card = LocoServoCard(Mock(), Mock(), True)
+    card.token, card.state = "one", "running"
+    card.link.request.side_effect = lambda kind, args, timeout: engine.handle(*args, time.monotonic() + timeout)
+    first = card.dispatch("info", {})["vendor"]["vendor_timing"]
+    assert first["stream"] == "first" and first["interval_count"] == 0
+    assert first["last_ms"] is first["max_ms"] is first["warning"] is None
+    for offset in (.017, .090, .107):
+        clock[0] = 100 + offset
+        engine.tick()
+    info = card.dispatch("info", {})
+    timing = info["vendor"]["vendor_timing"]
+    assert timing["stream"] == "measured" and timing["interval_count"] == 3
+    assert timing["last_ms"] == 17 and timing["max_ms"] == 73 and timing["over_20ms"] == 1
+    assert "50 Hz" in timing["warning"] and "73" in timing["warning"]
+    assert info["message"] == timing["warning"] and info["state"] == "ready"
+    assert timing["warning"] in info["description"]  # Canvas details display only this field.
+    assert first["stream"] == "first" and first["interval_count"] == 0
+    assert engine.expires == 100.2
+    clock[0] = engine.expires
+    expired = card.dispatch("info", {})
+    assert expired["state"] == "error" and "过期" in expired["message"]
+    assert timing["warning"] in expired["description"]
+    assert expired["vendor"]["vendor_timing"] == {**timing, "stream": "inactive"}
+    assert expired["vendor"]["published"] == [0., 0., 0.]
+
+
+def test_publish_timing_zero_splits_stream_and_new_session_resets_history(clock):
+    engine, state, owner = sample()
+    assert send(engine, "open")["ok"]
+    assert send(engine)["vendor_timing"]["stream"] == "inactive"
+    owner.name, owner.priority, owner.timeout = SOURCE, PRIORITY, 300
+    clock[0] += .05
+    assert send(engine, seq=2)["vendor_timing"]["stream"] == "first"
+    clock[0] += .04
+    assert send(engine, values=ZERO, seq=3)["vendor_timing"]["stream"] == "inactive"
+    clock[0] += .025
+    engine.tick()  # periodic zero
+    clock[0] += .025
+    result = send(engine, seq=4)["vendor_timing"]
+    assert result["stream"] == "first" and result["interval_count"] == result["over_20ms"] == 0
+    clock[0] += .020
+    engine.tick()
+    result = engine.status()["vendor_timing"]
+    assert result["last_ms"] == 20 and result["over_20ms"] == 0 and result["warning"] is None
+    for _ in range(2):
+        clock[0] += .020001
+        engine.tick()
+    result = send(engine, "close")["vendor_timing"]
+    assert result["max_ms"] == 20.001 and result["over_20ms"] == 2 and result["warning"]
+    owner.name = ""
+    for offset in (.23, .43, .63, .85):
+        clock[0] = 100 + offset
+        state.header.stamp.nanosec = int(offset * 1e9) - 10
+        engine.motion.sample = clock[0], state
+        engine.observe_odom(engine.odom[1])
+        engine.tick()
+    assert send(engine, "info")["standstill_confirmed"] is True
+    new = send(engine, "open", token="two")["vendor_timing"]
+    assert new["stream"] == "inactive" and new["interval_count"] == new["over_20ms"] == 0
+    assert new["last_ms"] is new["max_ms"] is new["warning"] is None
+
+
+@pytest.mark.parametrize("fault", ["stalled", "expired", "exception", "loss"])
+def test_publish_timing_measures_completions_only_during_valid_lease(clock, fault):
+    engine, _, owner = run_live()
+    def publish(velocity):
+        if velocity != (0., 0., 0.):
+            clock[0] += .010
+            if fault == "expired":
+                clock[0] = engine.expires
+            if fault == "exception":
+                raise RuntimeError("no output")
+    engine.io.publish.side_effect = publish
+    clock[0] += .017
+    if fault == "loss":
+        owner.name = "rc"
+    engine.tick()
+    timing = engine.status()["vendor_timing"]
+    if fault == "stalled":
+        assert timing["last_ms"] == 27 and timing["over_20ms"] == 1 and timing["warning"]
+    else:
+        assert timing["stream"] == "inactive" and timing["interval_count"] == timing["over_20ms"] == 0
+        assert timing["warning"] is None and engine.fault and not engine.registered
+
+
 @pytest.mark.parametrize("fault", ["owner", "odom", "battery", "held", "cancel", "lease_during_check"])
 def test_vendor_repeat_rechecks_safety_after_wait(clock, fault):
     engine, state, owner = run_live()

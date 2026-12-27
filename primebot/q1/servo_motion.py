@@ -13,6 +13,7 @@ ZERO = (0., 0., 0.)
 # A 60 Hz target leaves scheduling margin. Never extrapolate past a lease.
 VENDOR_HZ = 60
 PERIOD = 1 / VENDOR_HZ
+MAX_INTERVAL_NS = 1_000_000_000 // 50  # SDK publisher floor. Diagnostic only.
 # Bundled motion_msgs/McHandHeldState.msg and McFsmState.msg.
 BOTH_NOT_HELD, STABLE, MOVING = 1, 2, 3
 # Constant velocities at these limits would accumulate 5 mm per axis / 1°
@@ -139,6 +140,35 @@ class ServoMotion:
         self.quiet = {}
         self.standstill = self.brake_error = None
         self.transport_error = None
+        self._reset_timing()
+
+    def _reset_timing(self):
+        self._previous_nonzero_ns = None
+        self._timing = {"stream": "inactive", "interval_count": 0, "last_ms": None,
+                        "max_ms": None, "over_20ms": 0, "warning": None}
+
+    def _record_publish(self, completed):
+        # Measure consecutive valid nonzero publish returns, not requests or
+        # receipt by the robot. A full zero breaks the pair, not the history.
+        timing = self._timing
+        previous = self._previous_nonzero_ns
+        if self.velocity == ZERO:
+            self._previous_nonzero_ns = None
+            timing["stream"] = "inactive"
+            return
+        self._previous_nonzero_ns = round(completed * 1_000_000_000)
+        if previous is None:
+            timing["stream"] = "first"
+            return
+        interval = self._previous_nonzero_ns - previous
+        timing["stream"] = "measured"
+        timing["interval_count"] += 1
+        timing["last_ms"] = interval / 1_000_000
+        timing["max_ms"] = max(timing["last_ms"], timing["max_ms"] or 0)
+        if interval > MAX_INTERVAL_NS:
+            timing["over_20ms"] += 1
+            timing["warning"] = (f"厂家非零速度发布间隔超过 20 ms，未持续达到 SDK 的 50 Hz 下限，"
+                                 f"本会话共 {timing['over_20ms']} 次，最长 {timing['max_ms']} ms")
 
     @property
     def busy(self):
@@ -202,6 +232,8 @@ class ServoMotion:
 
     def stop(self, reason=None):
         self.target = self.next_publish = None
+        self._previous_nonzero_ns = None
+        self._timing["stream"] = "inactive"
         self.fault = self.fault or reason
         if self.registered:
             errors = []
@@ -264,8 +296,10 @@ class ServoMotion:
         # Only an incoming frame can change expires, never this local timer.
         self.guard()
         self.publish(self.target)
+        completed = time.monotonic()
         self.published_command = self.last
         self.guard()
+        self._record_publish(completed)
         # Schedule from completion. Missed periods are discarded, not batched.
         self.next_publish = time.monotonic() + PERIOD
 
@@ -359,7 +393,8 @@ class ServoMotion:
         reason = self.stop_fault or self.fault
         state = ("error" if reason else "stopping" if self.braking is not None else
                  "priming" if self.priming else "running" if self.session else "idle")
-        return {"ok": not reason, "state": state, "message": reason,
+        return {"ok": not reason, "state": state, "message": reason or self._timing["warning"],
+                "vendor_timing": self._timing.copy(),
                 "feedback": self.feedback, "published": list(self.velocity) if self.velocity and not self.stop_fault else None,
                 "standstill_confirmed": self.standstill, "brake_error": self.brake_error,
                 "execution_confirmed": False, "command": self.last, "stop_fault": self.stop_fault,
@@ -377,6 +412,7 @@ class ServoMotion:
             self.velocity = self.published_command = self.standstill = self.brake_error = None
             try:
                 self.check(True, False, deadline)
+                self._reset_timing()
             except Exception as exc:
                 self.fault = str(exc)
                 self.session = None

@@ -275,6 +275,10 @@ class LocoServoCard:
     def _snapshot(self, instance):
         live = self.token is not None and self.state == "running"
         description = "启元 Q1 探索版底盘速度伺服，默认空跑。"
+        # Canvas details display the description, not the nested vendor status.
+        warning = self.vendor.get("vendor_timing", {}).get("warning")
+        if warning:
+            description += f" 最近一次伺服会话告警。{warning}。"
         code = None
         if self.allow_live and instance and not self.shutdown and not self.gate and not self.token:
             now = time.monotonic()

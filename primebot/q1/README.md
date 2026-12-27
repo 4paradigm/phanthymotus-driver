@@ -114,17 +114,20 @@ with `loco_state` and reconnect its display stream.
    画布从这条线填写 `input_topic`。配置和启动应使用同一卡片的非空 `instance_id`，
    不要把实例编号写成空字符串。未提供实例的旧调用只支持无实机配置的空跑。
    本机头部单目视频本身不提供深度。未接深度时，Navi 会报告只支持转向。
-2. 在本卡画布配置中保留 `dry_run=true`、`confirm=false` 并启动。检查 `info` 的
+2. 在本卡的“实例配置”中保留 `dry_run=true`、`confirm=false`，保存并核对项目中的其他卡片。
+   点击画布的“开启智能控制”启动整个项目。检查本卡 `info` 的
    `input_topic`、`control_interface`、`last_command`、`target` 和 `sink`。
    `state=ready` 表示已就绪。先验证前进、转向，再仅转向、全零、断流。目标应逐步变化，取消某轴时该轴立即为零，
    断流后回零。空跑只检查指令，不访问运控接口，不验证机器人可移动。
 3. 部署配置由 `CONFIG_PATH` 指定，缺省取随包 `config.yaml`。驱动启动时读取
    `loco_servo.enabled` 和 `loco_servo.allow_live`，旧配置缺项分别按 true 和 false。
    明确关闭注册后不提供该工具。仅在现场另行授权、完成安全检查的部署中才可允许实机。
-   获得本次现场运动授权后，停止空跑，点击画布中本卡的详情按钮，从“描述”复制本次实机
+   获得本次现场运动授权后，点击“停止智能控制”结束空跑。点击本卡的“详情”，从“描述”复制本次实机
    确认编号（`info.confirmation_id`）。仅在部署允许实机、会话已退出时提供。
    在同一卡片的实例配置中设置 `dry_run=false`、`confirm=true`，填入 `confirmation_id`，
-   保存并在编号有效期内启动。编号自显示时所示剩余时间倒计时，最长两分钟。
+   保存，核对本项目中将一同启动的卡片，在编号有效期内点击画布的**“开启智能控制”**。
+   项目启动会传入这张卡的 `instance_id`。单卡的“执行”不会自动补此编号，不能用来开启实控。
+   缺少匹配的实例或本次确认编号都不能实控。确认编号自显示时所示剩余时间倒计时，最长两分钟。
    画布保存及启动前重发 `config` 都不会触发运动，`start` 才使用该实例的设置。
    一次启动尝试、暂停、停止或驱动重启后编号作废，原设置自动重放不能再次开启实机。
    编号仅用于防止重复使用设置，不能替代现场授权和物理检查。退回空跑时将前两项还原并清空编号。
@@ -140,7 +143,9 @@ with `loco_state` and reconnect its display stream.
    如果 `ADD` 结果不明或同名信源 `phanthymotus_q1_navi` 活动，停止测试。保存
    `message`、`vendor.stop_fault` 中的信源名和服务回执，交由现场授权人员核实原会话是否
    仍活动、是否残留注册及物理停稳状态。卡片不会抢占或自动删除无法证明归属的信源。
-5. 检查 `info.vendor` 的 `command`、`published_command`、`published` 和 `feedback.axes`。
+5. 实控正常启动后应看到 `state=ready` 且 `dry_run=false`。首条有效非零指令只会触发
+   `vendor.state=priming` 和零速握手。待新指令及控制权确认后，检查 `vendor.state=running`、
+   `vendor.published_command.seq`、`vendor.published` 和 `vendor.feedback.axes`。
    `command` 记录最近交给厂家进程的指令，`published_command` 标识实际发布所用的指令，
    `published` 是发布值。新目标等待下个周期时，两条指令的序号可能不同。
    实测速度来自 `/odom`。控制权丢失、状态异常或租期耗尽时请求零速并释放信源。
@@ -156,6 +161,20 @@ with `loco_state` and reconnect its display stream.
    `dry_run=true` 表示当前不会接收实控指令。若 `live_session_reserved=true`，原会话仍占用底盘，
    这时需继续看 `vendor` 的停车反馈，不能把退出实控当作已停稳。出现 `stop_fault` 时停止测试，
    由现场人员核实状态，不能以重复启动、连续试发或发布成功代替停稳确认。
+
+### 核对厂家发布间隔
+
+在本卡“详情”的“描述”中查看最近会话的频率告警。完整数据见 `info.vendor.vendor_timing`。
+每次成功打开会话后重新统计。只比较连续两次有效非零发布成功返回时的单调时钟。
+`stream=first` 表示本段只有第一条，`measured` 表示已有相邻样本，`inactive` 表示没有持续非零发布。
+全零、停止和过期都会中断配对，保留本次会话的历史。首条、跨零速的间隔及过期返回不计入样本。
+
+- `interval_count` 是有效间隔数，`last_ms` 和 `max_ms` 分别记录最近一次与最长间隔。无样本时为 `null`。
+- `over_20ms` 统计严格超过 20 ms 的次数，对应 SDK 50 Hz 下限。出现一次即保留 `warning`，
+  之后间隔恢复也能查看。遇到控制权、期限或停车故障时，`message` 优先显示故障。
+  发现频率告警时请停止并核对调度与通信记录。告警不会放宽保护、补发或延长指令有效期。
+- `info.vendor.vendor_target_hz=60` 是调度目标。以上测量仅反映发布调用返回的间隔，
+  无样本或无告警不能证明实际到达控制器的频率、机器人速度或制动性能。
 
 ### 协议与适用范围
 
