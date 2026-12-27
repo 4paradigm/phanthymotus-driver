@@ -29,6 +29,8 @@ IDENTITY_REFRESH_S = 1.0
 IDENTITY_LEASE_S = 3.0
 JOINT_MAX_AGE_S = 0.5
 JOINT_FUTURE_TOLERANCE_S = 0.05
+# Software estimate based on the existing loco_state snapshot window.
+# Both capture and receipt ages must pass it. Hardware latency remains unmeasured.
 SERVO_ODOM_MAX_AGE_S = 0.5
 
 

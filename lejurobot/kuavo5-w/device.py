@@ -1216,7 +1216,7 @@ class KuavoBundle:
         # No inherited movement consent for a card absent from the old mount.
         add_servo = ('base_servo' not in plugins_cfg
                      and all(name in plugins_cfg and plugins_cfg[name].get('enabled', True) is True
-                             for name in ('base_drive', 'loco_state')))
+                             for name in (drive_key, 'loco_state')))
         if add_servo:
             servo_config = {'enabled': True, 'dry_run': True}
         capture_config = plugins_cfg.get('vision_capture', {})
