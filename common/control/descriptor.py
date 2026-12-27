@@ -102,6 +102,11 @@ class Group:
     # advisory 而生产者没标 optional → 拒绝协商**。两个名字故意不同，语义不对称，
     # 同名会让一次复制粘贴把「可以不执行」变成「已经没执行」。
     advisory: bool = False
+    # Optional routing metadata. Reconfiguration compares the resolved
+    # twist targets separately from the physical group layout.
+    format: str = field(default="", compare=False)
+    frame: str = field(default="", compare=False)
+    frame_id: str = field(default="", compare=False)
 
     @property
     def slice(self) -> slice:
@@ -148,6 +153,9 @@ class Descriptor:
     response: dict = field(default_factory=dict)
     raw: dict = field(default_factory=dict, repr=False)
     max_command_ttl_ms: float | None = None
+    resource: str = ""
+    format: str = ""
+    frame_id: str = ""
 
     @property
     def has_force_torque(self) -> bool:
@@ -194,6 +202,34 @@ class Descriptor:
             if group.resource and group.resource not in seen:
                 seen.append(group.resource)
         return tuple(seen)
+
+    @property
+    def twist_targets(self) -> frozenset[str]:
+        """Explicit receiver declarations, independent of resource arbitration.
+
+        An empty set leaves routing to the driver. Two targets on a single
+        resource are contradictory and must never select an actuator.
+        """
+        if self.mode != "twist" or any((g.mode or self.mode) != "twist" for g in self.groups):
+            return frozenset()
+        resources = self.resources
+        if (resources not in ((), ("base",), ("head",))
+                or self.resource not in ("", "base", "head")):
+            return frozenset()  # Mixed vectors and other actuators have their own contracts.
+        targets = set(resources)
+        if self.resource:
+            targets.add(self.resource)
+        for part in (self, *self.groups):
+            if part.format == "control/velocity":
+                targets.add("base")
+            elif part.format == "control/head_velocity":
+                targets.add("head")
+            for frame in (part.frame, part.frame_id):
+                if frame == "base_link":
+                    targets.add("base")
+                elif frame == "head_link":
+                    targets.add("head")
+        return frozenset(targets)
 
 
 def _require(source: dict, key: str, where: str):
@@ -437,6 +473,9 @@ def parse_descriptor(raw: dict) -> Descriptor:
         max_delta_per_step=max_delta,
         max_obs_age_ms=max_obs_age,
         frame=str(raw.get("frame", "") or ""),
+        frame_id=str(raw.get("frame_id") or ""),
+        resource=str(raw.get("resource") or ""),
+        format=str(raw.get("format") or ""),
         end_effector=end_effector,
         force_torque=force_torque,
         groups=groups,
@@ -508,6 +547,9 @@ def _parse_groups(raw, *, dof: int, default_mode: str = "") -> tuple:
         groups.append(Group(name=name, offset=offset, count=count,
                             unit=str(entry.get("unit") or ""),
                             resource=str(entry.get("resource") or ""),
+                            format=str(entry.get("format") or ""),
+                            frame=str(entry.get("frame") or ""),
+                            frame_id=str(entry.get("frame_id") or ""),
                             mode=mode, advisory=advisory))
 
     if expected != dof:

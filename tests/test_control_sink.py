@@ -1433,9 +1433,87 @@ def test_twist_target_check_does_not_infer_a_route_for_other_contracts():
         descriptor_dict(frame="base_link"), mixed, _velocity_receiver(),
         _velocity_receiver("base", "head", frame="base_link"),
         _velocity_receiver("arm", "arm", frame="head_link"),
+        dict(_twist_descriptor(), resource="arm", frame_id="base_link"),
     ):
         clock, apply = FakeClock(), Recorder()
         sink = make_sink(clock, apply, raw)
         assert sink.submit(message(clock, [0., .1], mode=raw["mode"],
                                    resource="head", format="control/velocity")).applied
         assert len(apply.calls) == 1
+
+
+@pytest.mark.parametrize("in_group", [False, True])
+@pytest.mark.parametrize("key, base, head", [
+    ("resource", "base", "head"),
+    ("format", "control/velocity", "control/head_velocity"),
+    ("frame", "base_link", "head_link"),
+    ("frame_id", "base_link", "head_link"),
+])
+def test_single_twist_declaration_routes_without_changing_ownership(in_group, key, base, head):
+    for target, tag, other in (("base", base, "head"), ("head", head, "base")):
+        raw = _twist_descriptor()
+        if in_group:
+            raw["groups"] = [{"name": "axes", "offset": 0, "count": 2, key: tag}]
+        else:
+            raw[key] = tag
+        desc = parse_descriptor(raw)
+        assert desc.resources == ((target,) if in_group and key == "resource" else ())
+        # A later mutation of the original dict must not retarget this sink.
+        (raw["groups"][0] if in_group else raw)[key] = head if target == "base" else base
+        clock, apply = FakeClock(), Recorder()
+        sink = make_sink(clock, apply, desc)
+        cmd = message(clock, [0., .1], mode="twist")
+        wrong = {**cmd, "resource": other,
+                 "format": "control/head_velocity" if other == "head" else "control/velocity"}
+        assert sink.submit(wrong).verdict is Verdict.REJECTED
+        assert not apply.calls and sink.stats()["holder"] is None
+        assert sink.submit({**cmd, "resource": target}).applied
+        assert len(apply.calls) == 1
+
+
+@pytest.mark.parametrize("top, group", [
+    ({"resource": "base"}, {"frame_id": "head_link"}),
+    ({"frame_id": "base_link"}, {"format": "control/head_velocity"}),
+    ({"format": "control/velocity"}, {"resource": "head"}),
+    ({"resource": "base", "format": "control/head_velocity"}, {}),
+    ({}, {"frame": "head_link", "frame_id": "base_link"}),
+])
+def test_conflicting_twist_declarations_reject_marked_frames_only(top, group):
+    raw = dict(_twist_descriptor(), **top)
+    raw["groups"] = [{"name": "axes", "offset": 0, "count": 2, **group}]
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, raw)
+    cmd = message(clock, [0., .1], mode="twist")
+    for target in ("base", "head"):
+        assert sink.submit({**cmd, "resource": target}).verdict is Verdict.REJECTED
+    assert not apply.calls
+    assert sink.submit(cmd).applied
+
+
+def test_twist_declaration_cannot_retarget_a_running_sink():
+    raw = dict(_twist_descriptor(), resource="base")
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, raw)
+    sink.reconfigure(dict(_twist_descriptor(), format="control/velocity"))
+    with pytest.raises(ValueError, match="twist_targets"):
+        sink.reconfigure({**raw, "resource": "head"})
+    cmd = message(clock, [0., .1], mode="twist")
+    assert sink.submit({**cmd, "resource": "head"}).verdict is Verdict.REJECTED
+    assert sink.submit({**cmd, "resource": "base"}).applied
+
+
+def test_partial_twist_declarations_still_check_every_group():
+    raw = _velocity_receiver("base", "base")
+    del raw["groups"][1]["resource"]
+    raw["groups"][1]["frame_id"] = "base_link"
+    clock, apply = FakeClock(), Recorder()
+    sink = make_sink(clock, apply, raw)
+    cmd = message(clock, [0., .1], mode="twist")
+    assert sink.submit({**cmd, "resource": "head"}).verdict is Verdict.REJECTED
+    assert not apply.calls
+    assert sink.submit({**cmd, "resource": "base"}).applied
+    raw["groups"][1]["frame_id"] = "head_link"
+    sink = make_sink(clock, apply, raw)
+    for target in ("head", "base"):
+        assert sink.submit({**cmd, "resource": target}).verdict is Verdict.REJECTED
+    assert len(apply.calls) == 1

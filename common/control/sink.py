@@ -218,6 +218,7 @@ class ControlSink:
         # 了这个轴」而卡死的限位会把**整条**指令拒掉，连同那些本可以执行的维。
         # G1 的 1 自由度腰上就是这样：25 步全数在 waist_roll 的 ±0.02 处被拒。
         self._advisory_indices = self.descriptor.advisory_indices
+        self._twist_targets = self.descriptor.twist_targets
 
         self._apply = apply
         self._on_watchdog = on_watchdog
@@ -419,7 +420,7 @@ class ControlSink:
         candidate = descriptor if isinstance(descriptor, Descriptor) else parse_descriptor(descriptor)
         for name in (
             "mode", "dof", "joint_names", "units", "groups", "frame",
-            "end_effector", "force_torque", "zero_immediate",
+            "end_effector", "force_torque", "zero_immediate", "twist_targets",
         ):
             if getattr(candidate, name) != getattr(self.descriptor, name):
                 raise ValueError(f"reconfigure cannot change descriptor.{name}")
@@ -543,18 +544,11 @@ class ControlSink:
 
     def _check_twist_target(self, message: dict) -> Outcome | None:
         """A forwarded yaw can fit either actuator. Only route unambiguous twists."""
-        desc = self.descriptor
-        if any((group.mode or desc.mode) != "twist" for group in desc.groups):
+        if not self._twist_targets:
             return None
-        resources = desc.resources
-        if resources and resources not in (("base",), ("head",)):
-            return None  # Other and mixed action spaces keep their own contracts.
-        frame_target = {"base_link": "base", "head_link": "head"}.get(desc.frame)
-        target = resources[0] if resources else frame_target
-        if target is None:
-            return None
-        if frame_target and frame_target != target:
-            return Outcome(Verdict.REJECTED, "twist receiver frame and resource disagree")
+        if len(self._twist_targets) != 1:
+            return Outcome(Verdict.REJECTED, "twist receiver target declarations disagree")
+        target = next(iter(self._twist_targets))
         expected = "control/velocity" if target == "base" else "control/head_velocity"
         if message.get("resource", target) != target:
             return Outcome(Verdict.REJECTED, f"twist receiver expects resource={target!r}")

@@ -61,6 +61,16 @@ class BaseServoTests(unittest.TestCase):
         self.assertEqual(self.call('base_servo','stop')['state'], 'idle')
         self.assertEqual(self.start()['state'], 'ready')
 
+    def test_stream_relay_watchdog_and_recovery(self):
+        self.start();self.send()
+        self.assertTrue(wait_until(lambda:self.servo._applied == 1))
+        self.assertTrue(self.nonzero())
+        self.assertTrue(wait_until(lambda:self.servo._lease is None))
+        self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
+        self.assertFalse(self.callbacks)  # stream sessions have no pending ACP
+        self.send()
+        self.assertTrue(wait_until(lambda:self.servo._applied == 2))
+
     def test_forwarded_head_yaw_cannot_turn_the_base(self):
         self.assertEqual(self.start()['stream_state'], 'running')
         yaw = [0., 0., 0., 0., 0., .1]
@@ -72,16 +82,6 @@ class BaseServoTests(unittest.TestCase):
         self.send(values=yaw, seq=1, format='control/velocity', resource='base')
         self.assertTrue(wait_until(lambda: self.servo._applied == 1))
         self.assertTrue(self.nonzero())
-
-    def test_stream_relay_watchdog_and_recovery(self):
-        self.start();self.send()
-        self.assertTrue(wait_until(lambda:self.servo._applied == 1))
-        self.assertTrue(self.nonzero())
-        self.assertTrue(wait_until(lambda:self.servo._lease is None))
-        self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
-        self.assertFalse(self.callbacks)  # stream sessions have no pending ACP
-        self.send()
-        self.assertTrue(wait_until(lambda:self.servo._applied == 2))
 
     def test_stop_confirms_idle_without_replaying_a_historical_stream_error(self):
         self.start()

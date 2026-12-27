@@ -1747,7 +1747,9 @@ is about 30 KB/s, and the dashboard can render it directly.
 | 头部 | `control/head_velocity` | `head` | `head_link` |
 
 底盘和头部都可能只发偏航速度，且可以共用生产者和端口。不要通过话题名、端口号、
-向量维数或数值猜目标。先用接收端描述的 `groups[].resource` 和明确的坐标系核对目标。
+向量维数或数值猜目标。接收端用接口及各分组的 `resource`、`format`、`frame` 和
+`frame_id` 核对明确的目标。部分分组未声明资源时仍检查其他分组的单一目标。
+资源仲裁仍用 `groups[].resource`，已启动的接口不能通过更新限值改换目标。
 若速度帧带有目标声明，接收端须在下发前核对各声明和本端目标。冲突时返回
 `REJECTED`，不写入目标，不消耗该指令的序号，也不为上一条指令续期。
 
