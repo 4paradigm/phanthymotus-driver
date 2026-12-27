@@ -1,5 +1,7 @@
 """Q1 Navi regression: run without ROS, devices or a vendor SDK."""
 import json
+import math
+import runpy
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -17,6 +19,7 @@ HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1]))
 from common.vendor_runtime import DriverBundle
+import loco
 from loco_servo import INTERFACE, LocoServoCard, TwistGate, ZERO
 from servo_motion import NativeIO, PRIORITY, SOURCE, ServoMotion
 from vendor_link import LinkSession, VendorLink
@@ -886,6 +889,79 @@ def test_deadband_counts_as_rejection_without_reserving_source(clock):
     assert gate.sink.stats()["counters"]["rejected"] == 1
     assert gate.sink.stats()["holder"] is None
     assert gate.submit(command(1, .2))
+
+
+@pytest.mark.parametrize("idx,axis,key,unit,maximum", [
+    (0, "vx", "vx", "m/s", .5), (1, "vy", "vy", "m/s", .5), (5, "wz", "vyaw", "rad/s", 1.)])
+def test_axis_software_limits_and_reversal(clock, idx, axis, key, unit, maximum):
+    limits = INTERFACE["limits"]
+    assert limits["min_magnitude"][idx] == limits["max_delta_per_step"][idx] == .2
+    gate = TwistGate()
+    for seq, value in enumerate([maximum] * 5 + [-maximum, -maximum, 0.]):
+        vector = list(ZERO)
+        vector[idx] = value
+        assert gate.submit(command(seq, values=vector)) is not None
+        expected = min((seq + 1) * .2, maximum) if seq < 5 else (-.2 if seq == 6 else 0.)
+        assert gate.values[idx] == pytest.approx(expected)
+        clock[0] += .1
+    for sign in (-1, 1):
+        convert = math.degrees if key == "vyaw" else float
+        assert loco.move_parameters({key: convert(sign * .2)})[key] == convert(sign * .2)
+        with pytest.raises(ValueError):
+            loco.move_parameters({key: convert(sign * .199999)})
+        vector[idx] = sign * .199999
+        with pytest.raises(ValueError, match=f"{axis}.*0.2 {unit}"):
+            gate.submit(command(8, values=vector))
+        assert gate.values == ZERO
+    assert gate.sink.stats()["counters"]["rejected"] == 2
+
+
+def test_axis_software_limits_are_independent(clock, monkeypatch):
+    # Perturb just the degree-valued input in a private copy of this module.
+    monkeypatch.setattr(loco, "MIN_YAW_DEG_S", math.degrees(.3))
+    variant = runpy.run_path(str(HERE / "loco_servo.py"))
+    limits = variant["INTERFACE"]["limits"]
+    assert limits["min_magnitude"] == [.2, .2, 0, 0, 0, .3]
+    assert limits["max_delta_per_step"] == [.2] * 3 + [.3] * 3
+    gate = variant["TwistGate"]()
+    assert gate.submit(command(1, .5, -.5, 1.))
+    assert gate.values == (.2, -.2, 0., 0., 0., .3)
+    with pytest.raises(ValueError, match="wz.*0.3 rad/s"):
+        gate.submit(command(2, .2, .2, .2))
+
+
+@pytest.mark.parametrize("end,accepted", [(4., True), (4.001, False)])
+def test_standstill_confirmation_budget(clock, end, accepted):
+    engine, state, owner = run_live()
+    assert send(engine, "close")["state"] == "stopping"
+    owner.name = ""
+    for elapsed in (3.25, 3.52, 3.8, end):
+        clock[0] = 100. + elapsed
+        stamp = state.header.stamp
+        stamp.sec, stamp.nanosec = divmod(round(clock[0] * 1e9) - 10, 1_000_000_000)
+        engine.motion.sample = clock[0], state
+        engine.observe_odom(engine.odom[1])
+        engine.tick()
+    assert engine.status()["standstill_confirmed"] is accepted
+    if not accepted:
+        assert "停车后 4 秒未确认停稳" in engine.stop_fault
+    assert send(engine, "open", token="two")["ok"] is accepted
+
+
+def test_late_servo_evidence_does_not_mutate_slot_or_tracking(clock):
+    link = VendorLink(93)
+    slot = {"servo": ("one", "open", clock[0]), "done": threading.Event(), "result": None}
+    link._pending["late"] = slot
+    link._route(("reply", "late", {"ok": True, "tracking": "stale"}))
+    assert slot["result"] is None and not slot["done"].is_set() and not link._tracked
+
+
+def test_axis_software_limits_in_details():
+    card = LocoServoCard(Mock(), Mock(), False)
+    info = card.dispatch("info", {})
+    assert "0.2 m/s" in info["description"] and "0.2 rad/s" in info["description"]
+    assert "实际步态死区未标定" in info["description"]
+    card.link.request.assert_not_called()
 
 
 @pytest.mark.parametrize("blocked", ["frame", "close"])

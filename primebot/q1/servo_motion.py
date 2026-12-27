@@ -19,6 +19,9 @@ BOTH_NOT_HELD, STABLE, MOVING = 1, 2, 3
 # Constant velocities at these limits would accumulate 5 mm per axis / 1°
 # during the quiet window. This is a software tolerance, not a sensor floor.
 QUIET_S = .6
+# Match MotionController.wait_for_standstill: allow the controller to
+# settle and then prove 0.6 s quiet. Software wait budget, not measured braking.
+STANDSTILL_TIMEOUT_S = 4.
 STILL = (.005 / QUIET_S, .005 / QUIET_S, math.radians(1) / QUIET_S)
 
 
@@ -318,14 +321,14 @@ class ServoMotion:
             try:
                 self.check(True, False)
                 self.brake_error = None
-                if self._confirmed_still() and time.monotonic() - self.braking <= 4:
+                if self._confirmed_still() and time.monotonic() - self.braking <= STANDSTILL_TIMEOUT_S:
                     self.braking = None
                     self.standstill = True
             except Exception as exc:
                 self.quiet.clear()
                 self.brake_error = str(exc)
-            if self.braking is not None and time.monotonic() - self.braking > 4:
-                self.stop_fault = "停车后 4 秒未确认停稳 " + (self.brake_error or "静止反馈不足")
+            if self.braking is not None and time.monotonic() - self.braking > STANDSTILL_TIMEOUT_S:
+                self.stop_fault = f"停车后 {STANDSTILL_TIMEOUT_S:g} 秒未确认停稳 " + (self.brake_error or "静止反馈不足")
                 if self.brake_error and "超限" in self.brake_error:
                     self.stop_fault += "。请现场核实残余运动与静止反馈噪声，不能据此判定已停稳"
 

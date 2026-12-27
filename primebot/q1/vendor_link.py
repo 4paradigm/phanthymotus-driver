@@ -565,13 +565,14 @@ class VendorLink:
                 if kind == "progress":
                     slot["progress"].update(event[2])
                 else:
+                    if "servo" in slot:
+                        token, action, deadline = slot["servo"]
+                        if time.monotonic() >= deadline:
+                            return  # Leave no late evidence or tracking record, even before slot cleanup.
                     if event[2].get("tracking"):
                         self._tracked.add(event[2]["tracking"])
                     slot["result"] = event[2]
                     if "servo" in slot:
-                        token, action, deadline = slot["servo"]
-                        if time.monotonic() >= deadline:
-                            return  # Never use late evidence, even if the waiter hasn't removed its slot yet.
                         result = event[2]
                         if token == self._servo_session and self._conn is self._servo_conn:
                             self._servo_fault = self._servo_fault or result.get("stop_fault")

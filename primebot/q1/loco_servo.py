@@ -9,12 +9,16 @@ from uuid import uuid4
 
 from common.control import ControlSink, parse_descriptor
 from common.vendor_runtime import action_schema, tool
-from loco import FIELDS, MAX_YAW_DEG_S, MIN_YAW_DEG_S
+from loco import FIELDS, MAX_YAW_DEG_S, MIN_LINEAR_M_S, MIN_YAW_DEG_S
 
 # Q1 Explorer manual §2.3, standing dimensions 88 × 39 × 18 cm.
 # The static rectangle does not account for sway, swing or accessories.
 X, Y, W = FIELDS["vx"][2], FIELDS["vy"][2], math.radians(MAX_YAW_DEG_S)
-MIN = round(math.radians(MIN_YAW_DEG_S), 12)
+# loco.move_parameters uses m/s and degrees/s. Only yaw needs converting.
+# MIN_YAW_DEG_S is degrees(0.2), so the native yaw floor is 0.2 rad/s.
+MIN_YAW_RAD_S = round(math.radians(MIN_YAW_DEG_S), 12)
+MIN_BY_AXIS = (MIN_LINEAR_M_S, MIN_LINEAR_M_S, 0, 0, 0, MIN_YAW_RAD_S)
+AXIS_UNITS = ("m/s",) * 3 + ("rad/s",) * 3
 ZERO = (0.,) * 6
 WATCHDOG_MS = 300
 # Read-only preflight. No source is claimed until the first eligible frame.
@@ -28,10 +32,12 @@ INTERFACE = {
     "frame": "base_link", "joint_names": ["vx", "vy", "vz", "wx", "wy", "wz"],
     "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
     "limits": {"lower": [-X, -Y, 0, 0, 0, -W], "upper": [X, Y, 0, 0, 0, W],
-               # Inherited loco software thresholds, not a measured gait deadband.
-               "min_magnitude": [MIN, MIN, 0, 0, 0, MIN],
-               # One minimum increment per update, a software policy, not measured acceleration.
-               "max_delta_per_step": [MIN] * 6, "zero_immediate": True},
+               # Driver rejection floors for Navi, not measured gait thresholds.
+               "min_magnitude": list(MIN_BY_AXIS),
+               # One minimum per step in the axis unit. The parser requires
+               # positive steps even for vz/wx/wy, whose bounds stay zero.
+               "max_delta_per_step": [MIN_LINEAR_M_S] * 3 + [MIN_YAW_RAD_S] * 3,
+               "zero_immediate": True},
     "rate": {"max_hz": 20, "expected_hz": 10, "watchdog_ms": WATCHDOG_MS,
              "max_command_ttl_ms": WATCHDOG_MS, "max_obs_age_ms": 500},
     "footprint": {"half_width": .195, "half_length": .09, "source": "estimate"},
@@ -54,9 +60,9 @@ def input_topic(args):
 
 
 def check_deadband(values):
-    for axis, value in zip(CONTRACT.joint_names, values):
-        if 0 < abs(value) < MIN:
-            raise ValueError(f"{axis} 非零幅度不得小于 {MIN:g}")
+    for axis, value, minimum, unit in zip(CONTRACT.joint_names, values, MIN_BY_AXIS, AXIS_UNITS):
+        if 0 < abs(value) < minimum:
+            raise ValueError(f"{axis} 非零幅度不得小于驱动下限 {minimum:g} {unit}")
 
 
 class TwistGate:
@@ -85,6 +91,11 @@ class TwistGate:
             self.rebase()
             self.last = {"verdict": outcome.verdict.value, "reason": outcome.reason}
 
+    def _count_rejected(self):
+        # Only for a Q1 rejection after successful shared validation.
+        counters = self.sink.counters
+        counters["rejected"] = counters.get("rejected", 0) + 1
+
     def validate(self, message):
         if not isinstance(message, dict) or "gripper" in message:
             raise ValueError("需要底盘控制对象")
@@ -95,8 +106,7 @@ class TwistGate:
         try:
             check_deadband(message["values"])
         except ValueError:
-            counters = self.sink.counters
-            counters["rejected"] = counters.get("rejected", 0) + 1
+            self._count_rejected()
             raise
         echo = message.get("control_interface", {})
         if not isinstance(echo, dict) or echo.get("control_interface", INTERFACE["control_interface"]) != INTERFACE["control_interface"]:
@@ -169,11 +179,11 @@ class TwistGate:
             return None
         # A reversal may clamp to a small residual of the *old* sign. Brake
         # that axis before reversing and rebase to the actual outgoing vector.
-        values = tuple(0. if v * desired <= 0 or abs(v) < MIN else v
-                       for v, desired in zip(result.values, message["values"]))
+        values = tuple(0. if v * desired <= 0 or abs(v) < minimum else v
+                       for v, desired, minimum in zip(result.values, message["values"], MIN_BY_AXIS))
         self.next_step = now + 1 / INTERFACE["rate"]["max_hz"]
         if values != result.values:
-            self.last.update(verdict="clamped", reason="反向或小于机型死区的残差归零")
+            self.last.update(verdict="clamped", reason="反向或小于驱动下限的残差归零")
         self.rebase(values)
         return result.expires_at_ms / 1000
 
@@ -277,10 +287,13 @@ class LocoServoCard:
     def _snapshot(self, instance):
         live = self.token is not None and self.state == "running"
         description = "启元 Q1 探索版底盘速度伺服，默认空跑。"
+        description += (f" 驱动非零指令下限为前后、横移各 {MIN_LINEAR_M_S:g} m/s，"
+                        f"偏航 {MIN_YAW_RAD_S:g} rad/s。实际步态死区未标定。")
         # Canvas details display the description, not the nested vendor status.
         warning = self.vendor.get("vendor_timing", {}).get("warning")
         if warning:
             description += f" 最近一次伺服会话告警。{warning}。"
+        # Canvas details need the number before config. Reading it never extends its expiry.
         code = None
         if self.allow_live and instance and not self.shutdown and not self.gate and not self.token:
             now = time.monotonic()

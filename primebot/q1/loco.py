@@ -12,6 +12,8 @@ from common.vendor_runtime import action_schema, tool
 from acp import LocoAction, WaistAction
 import waist
 
+# Per-axis software input floors. The timed card takes yaw in degrees/s.
+MIN_LINEAR_M_S = 0.2
 MIN_YAW_DEG_S = math.degrees(0.2)
 MAX_YAW_DEG_S = math.degrees(1.0)
 MIN_FORWARD_M = 0.30
@@ -76,7 +78,7 @@ def move_parameters(args):
         if type(value) not in (int, float) or not minimum <= value <= maximum:
             raise ValueError(f"{label}应在 {minimum} 到 {maximum} 之间")
         if key != "duration":
-            threshold = MIN_YAW_DEG_S if key == "vyaw" else 0.2
+            threshold = MIN_YAW_DEG_S if key == "vyaw" else MIN_LINEAR_M_S
             if 0 < abs(value) < threshold:
                 raise ValueError(f"{label}应为 0 或绝对值至少 {threshold}")
         values[key] = float(value)
