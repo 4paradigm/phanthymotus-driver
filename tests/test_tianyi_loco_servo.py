@@ -340,6 +340,11 @@ def test_navi_mount_without_enabled_cannot_opt_into_motion_at_runtime(
         send(servo, command(setup))
         assert servo._counts["dry_run_commands"] == 1
         assert not servo._backend.connected and not servo._backend.messages
+        setup.clock.advance()
+        send(servo, command(setup, [0, 0, 0, 0, 0, .2], seq=2,
+                            format="control/velocity", resource="base"))
+        assert servo._counts["dry_run_commands"] == 2
+        assert not servo._backend.connected and not servo._backend.messages
     finally:
         bundle.stop_all()
 
@@ -503,6 +508,37 @@ def test_navi_head_resource_cannot_masquerade_as_base_with_a_different_source(se
     assert servo._sink.stats()["holder"] is None
     send(servo, command(setup, yaw, source="mcp__actucore__navi", control_interface=servo._descriptor))
     assert servo._backend.messages == [yaw]
+
+
+@pytest.mark.parametrize("target", [
+    {"format": "control/head_velocity", "resource": "head"},
+    {"format": "control/head_velocity"},
+    {"resource": "head"},
+    {"format": "control/velocity", "resource": "head"},
+    {"format": "control/head_velocity", "resource": "base"},
+    {"format": None}, {"resource": None},
+    {"format": "control/velocity", "control_interface": {"format": "control/head_velocity"}},
+    {"resource": "base", "control_interface": {"resource": "head"}},
+    {"resource": "head", "control_interface": {"resource": "base"}},
+    {"format": "control/head_velocity", "control_interface": {"format": "control/velocity"}},
+    {"groups": [{"resource": "base"}, {"resource": "head"}]},
+    {"resource": "base", "control_interface": {"groups": [{"resource": "head"}]}},
+    {"source": "mcp__actucore__navi_head", "format": "control/velocity", "resource": "base"},
+])
+def test_navi_port_zero_yaw_rejects_conflicts_before_claiming_sequence(setup, target):
+    servo = start(setup)
+    yaw = [0, 0, 0, 0, 0, .2]
+    msg = command(setup, yaw, source="mcp__actucore__navi", seq=2)
+    send(servo, dict(msg, **target, priority=99))
+    assert servo._last["verdict"] == "REJECTED" and servo._counts["rejected"] == 1
+    assert servo._counts["accepted"] == 0 and not servo._backend.messages
+    assert servo._sink.stats()["holder"] is None
+    base = {"format": "control/velocity", "resource": "base"}
+    send(servo, dict(msg, **base, control_interface={**servo._descriptor, **base}))
+    assert servo._backend.messages == [yaw]
+    setup.clock.advance()
+    send(servo, dict(command(setup, yaw, seq=3), source=msg["source"]))
+    assert servo._backend.messages == [yaw, yaw]
 
 
 def test_navi_enabled_mount_separates_config_start_and_drops_same_ms_motion(setup, monkeypatch):

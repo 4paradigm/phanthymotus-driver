@@ -198,7 +198,9 @@ can be used as a precision target. This follows the upstream
 
 若 `plugins.loco_servo` 明确写成 `null` 或列表，开关值不是布尔值，或速度参数校验失败，启动日志会指出配置问题并只跳过这张卡。其他工具仍可注册。检查日志中的 `plugins.loco_servo`，修正挂载并重启。例如 `speed_preset: slow` 的前向上限为 0.15 米/秒，`min_vx: 0.2` 会与之冲突。系统不会擅自调整限值。
 
-Navi 的 `head_cmd`（端口 2）可能只含偏航，卡片会拒绝来源 `mcp__actucore__navi_head`，改用自定义话题也会拒绝。回显分组显式指定的 `resource` 必须为 `base`。如果同时更改头部话题和来源标识，缺少回显的纯偏航帧无法仅靠六轴数值辨别，升级生产端时需复核两端接线和标识。普通 `twist` 命令无需携带顶层坐标系或描述回显。若显式声明，顶层和周期回显中的 `frame`、`frame_id` 需符合 `base_link`，仅顶层 `frame` 兼容旧值 `body`。单位应为米/秒、弧度/秒、秒。与底盘协议、模式、轴数、轴序或单位冲突的回显会被拒绝。
+端口 0 的 `cmd` 也可能承载头部纯偏航。若命令顶层或 `control_interface` 回显中有 `format`，须为 `control/velocity`。每一处 `resource` 和 `groups[].resource` 均须指向 `base`。任一声明冲突都会在仲裁前拒绝，原因见 `last.reason`。无这些字段的旧底盘帧仍可接收。保留对头部端口 2 的 `/head_cmd` 话题和 `mcp__actucore__navi_head` 来源的拒绝。旧生产端若没有任何目标声明，仅凭六轴偏航无法区分同一端口上的头部与底盘。接线前须核对输出用途，头部只接端口 2。
+
+普通 `twist` 命令无需携带顶层坐标系或描述回显。若显式声明，顶层和周期回显中的 `frame`、`frame_id` 需符合 `base_link`，仅顶层 `frame` 兼容旧值 `body`。单位应为米/秒、弧度/秒、秒。与底盘协议、模式、轴数、轴序或单位冲突的回显会被拒绝。
 
 共享库沿用 [AS2-W #1062 的 8cd503a2](https://github.com/4paradigm/phanthymotus-driver/pull/1062/commits/8cd503a2122c62a2f77a9bf337e60dc55fbb343e) 中的 `common/control/sink.py` 和 `tests/test_control_sink.py`，两文件内容一致，默认行为未变。天轶显式启用 `reject_raw_bounds=True`，用 `validate` 先核对原始速度，再应用本机型 `wz_limit` 和仅转向设置。暂停、恢复及需要停车的配置变更通过 `rearm` 更新命令时间下限。若 `counts.accepted` 不增长，先查 `last.reason`。切换前的帧或已满 600 毫秒的观测均记为 `DROPPED`，缺少 `obs_stamp_ms` 或 `ttl_ms` 超过 1000 毫秒会被拒绝。无效帧不会触发动作或续期。
 
@@ -265,10 +267,12 @@ Bundle startup is inert. MCP/canvas `start` requires exactly one explicit
 velocity topic. If supplied together, `input_topic` and the sole entry in
 `input_topics` must agree. There is no fallback topic. Connect only Navi's
 chassis `cmd` port. The head port can send a pure yaw with the same six axes.
-The card refuses `/head_cmd` topics, the current `mcp__actucore__navi_head`
-source, and echoed groups that explicitly target a different resource.
-If both the head topic and source change, a yaw frame without a descriptor
-echo can be indistinguishable from a chassis command.
+Check that port 0 actually targets the chassis. When supplied at the top
+level or in `control_interface`, `format` must be `control/velocity`, and
+`resource` and all explicit group resources must be `base`. Legacy base
+frames may omit these fields. The card also refuses `/head_cmd` topics and
+the current `mcp__actucore__navi_head` source. Without a declared target,
+pure yaw on the same port can be indistinguishable. Wire the head to port 2.
 
 **The shipped configuration already sets `enabled: true` and `dry_run: true`.**
 Once authorized for hardware testing, an enabled installation can switch to

@@ -822,10 +822,8 @@ class LocoServoPlugin:
         self._record(verdict, reason)
 
     def _velocity_stream_problem(self, command):
-        # Navi._step_head uses the same six-axis twist as the chassis. On a
-        # renamed topic between descriptor echoes, only the current producer
-        # ID identifies its pure yaw. Keep this guard until the wire contract
-        # distinguishes head and chassis on every frame.
+        # Legacy head frames may lack target metadata between echoes. This
+        # source is a veto, never evidence that other sources target the base.
         if command["source"] == "mcp__actucore__navi_head":
             return "Navi head_cmd cannot drive the chassis"
         echo = command.get("control_interface", {})
@@ -836,12 +834,18 @@ class LocoServoPlugin:
         for key in ("control_interface", "mode", "dof", "joint_names"):
             if key in echo and echo[key] != self._descriptor[key]:
                 return f"control_interface.{key} conflicts with chassis twist"
-        groups = echo.get("groups", [])
-        if not isinstance(groups, list) or any(
-                not isinstance(group, dict) or group.get("resource", "base") != "base"
-                for group in groups):
-            return "control_interface.groups must target the base"
+        # Port 0 can also carry head yaw. Validate every explicit target
+        # independently without requiring new fields from legacy producers.
         for prefix, fields in (("control_interface.", echo), ("", command)):
+            if "format" in fields and fields["format"] != "control/velocity":
+                return f"{prefix}format must be control/velocity"
+            if "resource" in fields and fields["resource"] != "base":
+                return f"{prefix}resource must target the base"
+            groups = fields.get("groups", [])
+            if not isinstance(groups, list) or any(
+                    not isinstance(group, dict) or group.get("resource", "base") != "base"
+                    for group in groups):
+                return f"{prefix}groups must target the base"
             units = fields.get("units", {})
             if not isinstance(units, dict):
                 return f"{prefix}units must be an object"
