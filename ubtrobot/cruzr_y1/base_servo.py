@@ -315,15 +315,17 @@ class BaseServoPlugin:
         self.source = raw['source']
         self.last_seq = raw['seq']
         self.last_submit = time.monotonic()*1000
+        # The sink consumed this sequence even if the intermediate step
+        # exceeds the chassis envelope. An early cancellation only holds.
+        if not early_cancel and math.hypot(*out.values[:2]) > self.raw['limits']['upper'][0]:
+            self._reject('intermediate_linear_speed_outside_limits')
+            self._hold()
+            return
         self.applied += 1
         self.output = out.values
         # Zero must never wait behind the input decimator. Early axis
         # cancellation stops the chassis instead of granting an extra step.
         if early_cancel or not any(out.values):
-            self._hold()
-            return
-        if math.hypot(*out.values[:2]) > self.raw['limits']['upper'][0]:
-            self._reject('intermediate_linear_speed_outside_limits')
             self._hold()
             return
         received = time.time()*1000 if receipt_wall is None else receipt_wall
@@ -356,9 +358,9 @@ class BaseServoPlugin:
                 if cancel:
                     # Only committed sequence numbers can bar a cancellation.
                     # An unprocessed high seq must never mask a subsequent stop.
-                    passed = self.applied
+                    previous_seq = self.last_seq
                     self._submit(raw, receipt, receipt_wall, early_cancel=not self._due())
-                    if self.applied > passed:
+                    if self.last_seq != previous_seq:
                         self.inbox = None
                         if self.hold_pending and self.inflight and not self.zero_during_drive:
                             self.zero_during_drive = True

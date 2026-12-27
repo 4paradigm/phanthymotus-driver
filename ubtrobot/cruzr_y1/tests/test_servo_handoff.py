@@ -36,10 +36,10 @@ class _ReaderFixture(unittest.TestCase):
         self.fail_brake = self.tamper = False
         self.x = 0.
         self.sample()
-        modules = {'rclpy.node':SimpleNamespace(Node=Mock(return_value=self.node)),
+        self.modules = {'rclpy.node':SimpleNamespace(Node=Mock(return_value=self.node)),
                    'rclpy.qos':SimpleNamespace(qos_profile_sensor_data=object()),
                    'std_msgs.msg':SimpleNamespace(String=object())}
-        with patch.dict(sys.modules,modules), patch('threading.Thread') as thread:
+        with patch.dict(sys.modules,self.modules), patch('threading.Thread') as thread:
             thread.return_value.is_alive.return_value=False
             out = self.servo.dispatch('start',dict(dry_run=False,confirm_motion=True))
         self.assertEqual('ready',out['state'],out)
@@ -355,6 +355,53 @@ class HandoffTests(_ReaderFixture):
         self.assertEqual(out['action_id'],self.gate.owner)
         self.assertEqual('error',self.servo.dispatch('resume',{'confirm_motion':True})['state'])
         self.assertEqual(out['action_id'],self.gate.owner)
+
+    def test_missing_initial_pose_after_transfer_releases_only_unused_claim(self):
+        args=dict(x=.1,y=0,yaw=0,confirm_motion=True,takeover_servo=True)
+        claims=[]
+        def worker(method,**p):
+            if method=='chassis.odometry' and not claims:
+                claims.append((self.gate.owner,self.backend._servo_id))
+                raise RuntimeError('relative_initial_pose_missing')
+            result=self.call(method,**p)
+            if method=='chassis.odometry' and self.writes.count('Drive')>=2:
+                result['pose']['pose']['position']['x']=.1
+            return result
+        self.worker.call.side_effect=worker
+        out=self.drive.dispatch('move_relative',args)
+        self.assertEqual('relative_initial_pose_missing',out['error'])
+        owner,unused=claims[0]
+        self.assertTrue(owner.startswith('cruzr_move_'))
+        self.assertGreater(unused,self.initial)
+        self.assertEqual(0,self.backend._servo_seq)
+        self.assertEqual(['Drive','Stop'],self.writes)
+        self.drive.notify.assert_not_called()
+        self.assertTrue(self.servo.paused)
+        self.assertIsNone(self.gate.owner)
+        self.assertIsNone(self.drive._pending)
+        self.assertIsNone(self.drive._active)
+        self.assertIsNone(self.drive._session)
+        self.assertEqual('error',self.drive.dispatch('move_relative',args)['state'])
+        self.assertEqual(['Drive','Stop'],self.writes)
+        with patch.dict(sys.modules,self.modules),patch('threading.Thread') as thread:
+            thread.return_value.is_alive.return_value=False
+            resumed=self.servo.dispatch('resume',dict(confirm_motion=True))
+        self.assertEqual('ready',resumed['state'],resumed)
+        self.assertGreater(self.servo.servo_id,unused)
+        with self.assertRaisesRegex(RuntimeError,'stale_or_unadmitted'):
+            self.backend.call('chassis.drive',dict(servo_id=unused,write_seq=1))
+        self.assertEqual(['Drive','Stop'],self.writes)
+        done=threading.Event()
+        self.drive.notify.side_effect=lambda *a:done.set()
+        retry=self.drive.dispatch('move_relative',args)
+        self.assertEqual('moving',retry['state'],retry)
+        self.assertNotEqual(owner,retry['action_id'])
+        self.assertTrue(done.wait(2))
+        self.assertEqual((retry['action_id'],'completed'),self.drive.notify.call_args.args[:2])
+        self.assertEqual('Drive',self.writes[2])
+        self.assertEqual('Stop',self.writes[-1])
+        self.assertTrue(self.servo.paused)
+        self.assertIsNone(self.gate.owner)
 
     def test_failed_brake_latches_and_does_not_auto_retry(self):
         self.fail_brake=True

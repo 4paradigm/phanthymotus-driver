@@ -209,11 +209,44 @@ class CanvasTests(unittest.TestCase):
         # (.63, .499), which lies outside Y1's circular velocity envelope.
         self.card.sink.rebase((.6,.529,0,0,0,0))
         self.worker.reset_mock()
-        callback(command(1,x=.63,y=.492,w=0))
+        invalid_step=command(1,x=.63,y=.492,w=0)
+        callback(invalid_step)
         self.card._tick()
         self.assertEqual('intermediate_linear_speed_outside_limits',self.card.last['reason'])
         self.assertEqual(ZERO,self.card.output)
         self.worker.call.assert_not_called()
+        self.assertEqual((0,1,1),(self.card.applied,self.card.rejected,self.card.last_seq))
+        callback(invalid_step)
+        self.assertEqual('non_increasing_seq',self.card.last['reason'])
+        self.assertEqual((0,2),(self.card.applied,self.card.rejected))
+        callback(command(2,x=0,w=0))
+        self.assertEqual((1,2,2),(self.card.applied,self.card.rejected,self.card.last_seq))
+        self.assertEqual(ZERO,self.card.output)
+        self.worker.call.assert_not_called()
+        self.card.last_submit=0
+        callback(command(3))
+        self.card._tick()
+        self.assertEqual((2,2,3),(self.card.applied,self.card.rejected,self.card.last_seq))
+        self.assertEqual(['chassis.drive'],[c.args[0] for c in self.worker.call.call_args_list])
+
+    def test_axis_cancel_holds_and_invalidates_pending_even_if_slew_is_rejected(self):
+        callback=self.activate(dry_run=False,confirm_motion=True)
+        self.card.output=(.6,.529,0,0,0,.1)
+        self.card.sink.rebase(self.card.output)
+        self.card.hardware_active=True
+        self.card.inflight=(self.card.servo_id,1)
+        self.card.cancel_worker=Mock()
+        self.card.cancel_worker.call.return_value={'cancelled_through':1}
+        callback(command(7,x=.63,y=.492,w=.1))
+        self.assertIsNotNone(self.card.inbox)
+        callback(command(1,x=.63,y=.492,w=0))
+        self.assertEqual('intermediate_linear_speed_outside_limits',self.card.last['reason'])
+        self.assertTrue(self.card.hold_pending)
+        self.assertEqual(ZERO,self.card.output)
+        self.assertIsNone(self.card.inbox)
+        self.card.cancel_worker.call.assert_called_once_with(
+            'chassis.cancel_pending',servo_id=self.card.servo_id,write_seq=1)
+        self.assertEqual((0,1,1),(self.card.applied,self.card.rejected,self.card.last_seq))
 
     def test_minimum_watchdog_is_not_the_preflight_time_budget(self):
         self.card.watchdog_ms = 20
