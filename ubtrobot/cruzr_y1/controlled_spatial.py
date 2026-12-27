@@ -2,7 +2,7 @@
 import hmac
 import threading
 from cards import BuiltinSkillPlugin
-from device import _finite_number, _require_confirmation, _motion_schema
+from device import finite_number, _require_confirmation, _motion_schema
 from common.vendor_runtime import action_schema,tool
 
 
@@ -10,8 +10,8 @@ class LocalizationWorkflow(BuiltinSkillPlugin):
     def _instruction(self,args):
         out={}
         if any(k in args for k in ('x','y','yaw')):
-            out['pose']={'position':{'x':_finite_number(args.get('x'),'x'),'y':_finite_number(args.get('y'),'y')},
-                         'rotation':_finite_number(args.get('yaw'),'yaw')}
+            out['pose']={'position':{'x':finite_number(args.get('x'),'x'),'y':finite_number(args.get('y'),'y')},
+                         'rotation':finite_number(args.get('yaw'),'yaw')}
         timeout=args.get('timeout_ms',30000)
         if type(timeout) is not int or not 1000<=timeout<=120000:
             raise ValueError('timeout_ms_out_of_range')
@@ -64,7 +64,7 @@ class ControlledSpatial:
             'timeout_ms':{'type':'integer','minimum':1000,'maximum':120000,'description':'重定位等待时间，1000–120000毫秒，默认30000。'}}
         schema=action_schema(actions,props)
         _motion_schema(schema, self.MOTION_ACTIONS)
-        schema.update({'x-resource':'base','x-is-dangerous':True,
+        schema.update({'x-resource':['base'],'x-is-dangerous':True,
                        'x-completion':{'actions':['navigate_to_tag','navigate_to_pose','relocalize'],'timeout':310},
                        'x-hooks':{'on_interrupt_motion':{'action':'stop_nav'},'on_interrupt_all':{'action':'stop_nav'}}})
         result=tool('controlled_spatial','actuator','Y1建图、打点、地图选择、重定位和导航；共享功能接口遵循天轶。Y1未验证的墙线/路网操作不暴露。',schema)
@@ -147,7 +147,7 @@ class ControlledSpatial:
                 if action in ('start_mapping','stop_mapping','load_map','delete_map','tag_place','untag_place'):
                     args['confirm'] = True
                 if action in ('navigate_to_pose','navigate_to_tag'):
-                    ratio=_finite_number(args.get('speed',.5),'speed')
+                    ratio=finite_number(args.get('speed',.5),'speed')
                     if not .1<=ratio<=1:
                         raise ValueError('speed_ratio_must_be_0.1_to_1')
                     args['speed']=ratio*float(self.navigation.config.get('max_speed_mps',.5))
@@ -206,8 +206,8 @@ class ControlledSpatial:
                     try:
                         params=dict(args)
                         if action=='tag_place' and any(k in args for k in ('x','y','yaw')):
-                            params['pose']={'position':{'x':_finite_number(args.get('x'),'x'),'y':_finite_number(args.get('y'),'y')},
-                                            'rotation':_finite_number(args.get('yaw'),'yaw')}
+                            params['pose']={'position':{'x':finite_number(args.get('x'),'x'),'y':finite_number(args.get('y'),'y')},
+                                            'rotation':finite_number(args.get('yaw'),'yaw')}
                         return self.worker.call('spatial.'+action,**params)
                     finally:self.gate.release(owner)
                 if action in ('list_maps','list_tags','get_pose'):

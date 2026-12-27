@@ -260,6 +260,24 @@ class CanvasTests(unittest.TestCase):
         self.assertIn('expired',info['last']['reason'])
         self.worker.call.assert_not_called()
 
+    def test_rejection_identity_comes_only_from_this_frame(self):
+        callback = self.activate()
+        callback(command(3,x=0,w=0))
+        self.assertEqual(3,self.card.dispatch('info',{})['last']['seq'])
+        callback(command(4,frame_id='map'))
+        last = self.card.dispatch('info',{})['last']
+        self.assertEqual(('rejected',4,'mcp__actucore__navi'),
+                         (last['verdict'],last.get('seq'),last.get('source')))
+        for invalid in (SimpleNamespace(data='{'),command(False),command(-1),
+                        command(5,source='mcp__actucore__navi_head')):
+            callback(invalid)
+            last = self.card.dispatch('info',{})['last']
+            self.assertEqual('rejected',last['verdict'])
+            self.assertNotIn('seq',last)
+            self.assertNotIn('source',last)
+        self.assertEqual((1,5,3),(self.card.applied,self.card.rejected,self.card.last_seq))
+        self.worker.call.assert_not_called()
+
     def test_slew_between_valid_vectors_can_exceed_circular_limit(self):
         callback = self.activate(dry_run=False,confirm_motion=True)
         # Both endpoints have norm < .8. Independent .03 steps visit
@@ -270,6 +288,9 @@ class CanvasTests(unittest.TestCase):
         callback(invalid_step)
         self.card._tick()
         self.assertEqual('intermediate_linear_speed_outside_limits',self.card.last['reason'])
+        last = self.card.dispatch('info',{})['last']
+        self.assertEqual(('rejected',1,'mcp__actucore__navi'),
+                         (last['verdict'],last.get('seq'),last.get('source')))
         self.assertEqual(ZERO,self.card.output)
         self.worker.call.assert_not_called()
         self.assertEqual((0,1,1),(self.card.applied,self.card.rejected,self.card.last_seq))
@@ -298,6 +319,7 @@ class CanvasTests(unittest.TestCase):
         self.assertIsNotNone(self.card.inbox)
         callback(command(1,x=.63,y=.492,w=0))
         self.assertEqual('intermediate_linear_speed_outside_limits',self.card.last['reason'])
+        self.assertEqual(1,self.card.dispatch('info',{})['last'].get('seq'))
         self.assertTrue(self.card.hold_pending)
         self.assertEqual(ZERO,self.card.output)
         self.assertIsNone(self.card.inbox)

@@ -13,7 +13,7 @@ from base_servo import matches_servo_stop
 from telemetry import source_timing, display_fields
 from joint_contract import model_path, lift_identity
 from common.vendor_runtime import action_schema, tool
-from device import (_JsonSensorPlugin, WorkerClient, WorkerError, _finite_number,
+from device import (_JsonSensorPlugin, WorkerClient, WorkerError, finite_number,
                     _require_confirmation, _motion_schema, _acp_notify)
 
 
@@ -240,7 +240,7 @@ class BaseDrivePlugin:
         # Never persist it or expose it as an automatically filled action field.
         schema['properties']['takeover_servo'] = {
             'type':'boolean','description':'接管正在实控的底盘伺服时，本次还须明确填 true。先暂停、核验停车，完成后不自动恢复。'}
-        schema.update({'x-resource':'base','x-is-dangerous':True,
+        schema.update({'x-resource':['base'],'x-is-dangerous':True,
                        'x-completion':{'actions':['move','move_relative'],'timeout':180},
                        'x-hooks':{'on_interrupt_motion':{'action':'stop_move'},'on_interrupt_all':{'action':'stop_move'}}})
         return tool('base_drive','actuator','Y1全向底盘；角度制，速度/相对位移接口与Kuavo 5-W一致，无避障。',schema)
@@ -392,18 +392,18 @@ class BaseDrivePlugin:
         try:
             _require_confirmation(args)
             if action == 'move':
-                duration = _finite_number(args.get("duration"), "duration")
+                duration = finite_number(args.get("duration"), "duration")
                 if duration != -1 and not .1 <= duration <= 10:
                     raise ValueError("duration must be -1 or in [0.1,10] seconds")
-                velocity = {k: _finite_number(args.get(k,0), k) for k in ("vx", "vy")}
-                yaw_deg_s = _finite_number(args.get("vyaw",0), "vyaw")
+                velocity = {k: finite_number(args.get(k,0), k) for k in ("vx", "vy")}
+                yaw_deg_s = finite_number(args.get("vyaw",0), "vyaw")
                 if abs(yaw_deg_s) > math.degrees(self._max_angular):
                     raise ValueError("vyaw exceeds configured driver cap (deg/s)")
                 velocity["wz"] = math.radians(yaw_deg_s)
                 if math.hypot(velocity["vx"],velocity["vy"]) > self._max_linear + 1e-9 or abs(velocity["wz"]) > self._max_angular + 1e-9:
                     raise ValueError("velocity exceeds configured driver cap")
                 return self._begin_move(args,duration,velocity)
-            x,y,yaw = [_finite_number(args.get(k),k) for k in ('x','y','yaw')]
+            x,y,yaw = [finite_number(args.get(k),k) for k in ('x','y','yaw')]
             if math.hypot(x,y)>5 or abs(yaw)>180:
                 raise ValueError('relative_target_exceeds_5m_or_180deg')
             speed=args.get('speed','low')
@@ -502,8 +502,8 @@ class BaseDrivePlugin:
         self._relative_frame=frame
         pose=(raw.get('pose') or {}).get('pose') or {}
         p,q=pose.get('position') or {},pose.get('orientation') or {}
-        x,y=[_finite_number(p.get(k),k) for k in ('x','y')]
-        qx,qy,qz,qw=[_finite_number(q.get(k),k) for k in ('x','y','z','w')]
+        x,y=[finite_number(p.get(k),k) for k in ('x','y')]
+        qx,qy,qz,qw=[finite_number(q.get(k),k) for k in ('x','y','z','w')]
         if abs(qx*qx+qy*qy+qz*qz+qw*qw-1)>.05:
             raise ValueError('invalid_odometry_orientation')
         return x,y,math.atan2(2*(qw*qz+qx*qy),1-2*(qy*qy+qz*qz))
@@ -587,8 +587,8 @@ class BuiltinSkillPlugin:
     def _instruction(self, args):
         if self.skill == "Localization":
             return {}
-        x, y, yaw = [_finite_number(args.get(k), k) for k in ("x", "y", "yaw")]
-        speed = _finite_number(args.get("speed", 0.1), "speed")
+        x, y, yaw = [finite_number(args.get(k), k) for k in ("x", "y", "yaw")]
+        speed = finite_number(args.get("speed", 0.1), "speed")
         if not 0 < speed <= float(self.config.get("max_speed_mps", 0.1)):
             raise ValueError("navigation speed exceeds driver cap")
         instruction = {"operation": "navigateTo", "destination": {"position": {"x": x, "y": y}, "rotation": yaw},

@@ -7,10 +7,11 @@ import threading
 import time
 from common.control import ControlSink, Outcome, Verdict, parse_descriptor
 from common.vendor_runtime import action_schema, tool
-from device import WorkerClient, _finite_number
+from device import WorkerClient, finite_number
 
 ZERO = (0.,)*6
 DEFAULT_TOPIC = '/actucore/navi/cmd'
+NAVI_SOURCE = 'mcp__actucore__navi'
 
 
 class _BrakeFailed(RuntimeError):
@@ -48,9 +49,9 @@ def _input_topic(args, default):
 
 
 def descriptor(config, drive):
-    hz = _finite_number(config.get('expected_hz',10), 'expected_hz')
-    vx = _finite_number(drive.get('max_linear_speed_mps',.1), 'max_linear_speed_mps')
-    wz = _finite_number(drive.get('max_angular_speed_rad_s',.2), 'max_angular_speed_rad_s')
+    hz = finite_number(config.get('expected_hz',10), 'expected_hz')
+    vx = finite_number(drive.get('max_linear_speed_mps',.1), 'max_linear_speed_mps')
+    wz = finite_number(drive.get('max_angular_speed_rad_s',.2), 'max_angular_speed_rad_s')
     if not all(math.isfinite(v) and v>0 for v in (hz,vx,wz)) or hz>20:
         raise ValueError('invalid_base_servo_rate_or_limits')
     result = {'control_interface':'motus.control/1','mode':'twist','dof':6,
@@ -66,7 +67,7 @@ def descriptor(config, drive):
     if footprint is not None:
         if not isinstance(footprint, dict) or footprint.get('source') not in ('vendor-spec','measured'):
             raise ValueError('base_servo_footprint_source_required')
-        dimensions = {k: _finite_number(footprint.get(k), k)
+        dimensions = {k: finite_number(footprint.get(k), k)
                       for k in ('half_width', 'half_length', 'turn_radius_m')}
         if min(dimensions.values()) <= 0 or dimensions['turn_radius_m'] < max(
                 dimensions['half_width'], dimensions['half_length']):
@@ -236,13 +237,12 @@ class BaseServoPlugin:
         self._session_wrote = False
         self.measured = result.get('measured')
 
-    def _reject(self, reason):
-        self.rejected += 1
-        self.last = {'verdict': 'rejected', 'reason': reason}
-
     def _record_input(self, raw, outcome):
-        self.last = {'verdict':outcome.verdict.value,'reason':outcome.reason,
-                     'seq':raw['seq'],'source':raw['source']}
+        # Never inherit an earlier frame's identity when parsing fails.
+        self.last = {'verdict':outcome.verdict.value,'reason':outcome.reason}
+        if (isinstance(raw,dict) and raw.get('source') == NAVI_SOURCE
+                and type(raw.get('seq')) is int and raw['seq'] >= 0):
+            self.last.update(seq=raw['seq'],source=raw['source'])
         if outcome.verdict == Verdict.DROPPED:
             self.dropped += 1
         elif not outcome.applied:
@@ -259,13 +259,13 @@ class BaseServoPlugin:
             raise ValueError('navi_message_object_required')
         source = raw.get('source')
         # Priority arbitration alone would admit head_cmd on a rewired topic.
-        if source != 'mcp__actucore__navi':
+        if source != NAVI_SOURCE:
             raise ValueError('unexpected_navi_source')
         if type(raw.get('seq')) is not int or raw['seq'] < 0:
             raise ValueError('invalid_navi_seq')
         if self.last_seq is not None and raw['seq'] <= self.last_seq:
             return None
-        _finite_number(raw.get('priority',0),'priority')
+        finite_number(raw.get('priority',0),'priority')
         echo = raw.get('control_interface', {})
         if not isinstance(echo, dict) or echo.get('control_interface','motus.control/1') != 'motus.control/1':
             raise ValueError('invalid_navi_interface')
@@ -303,7 +303,7 @@ class BaseServoPlugin:
         try:
             values = self._check_input(raw)
         except (ValueError, OverflowError, TypeError) as exc:
-            self._reject(str(exc))
+            self._record_input(raw,Outcome(Verdict.REJECTED,str(exc)))
             return None
         if values is None:
             self._record_input(raw,Outcome(Verdict.DROPPED,'non_increasing_seq'))
@@ -328,10 +328,10 @@ class BaseServoPlugin:
         try:
             out = self.sink.submit(raw)
         except (ValueError, OverflowError, TypeError) as exc:
-            self._reject(str(exc))
+            self._record_input(raw,Outcome(Verdict.REJECTED,str(exc)))
             return
-        self._record_input(raw,out)
         if not out.applied:
+            self._record_input(raw,out)
             return
         self.source = raw['source']
         self.last_seq = raw['seq']
@@ -339,9 +339,10 @@ class BaseServoPlugin:
         # The sink consumed this sequence even if the intermediate step
         # exceeds the chassis envelope. An early cancellation only holds.
         if not early_cancel and math.hypot(*out.values[:2]) > self.raw['limits']['upper'][0]:
-            self._reject('intermediate_linear_speed_outside_limits')
+            self._record_input(raw,Outcome(Verdict.REJECTED,'intermediate_linear_speed_outside_limits'))
             self._hold()
             return
+        self._record_input(raw,out)
         self.applied += 1
         self.output = out.values
         # Zero must never wait behind the input decimator. Early axis
@@ -394,6 +395,8 @@ class BaseServoPlugin:
                             return
                     self.inbox = (raw, receipt, receipt_wall)
         if pending:
+            # Sole callback I/O: on braking, cancel a pending write via the
+            # local reader (50 ms timeout) outside both locks. No firmware RPC.
             self.cancel_write(*pending)
 
     def _tick(self):

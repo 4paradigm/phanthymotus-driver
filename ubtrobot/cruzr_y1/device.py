@@ -108,7 +108,7 @@ def _failure(exc: Exception) -> dict:
     return {"state": "error", "error": str(exc)}
 
 
-def _finite_number(value, name: str) -> float:
+def finite_number(value, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite number")
     value = float(value)

@@ -26,6 +26,8 @@ class DriveWiringTests(unittest.TestCase):
                 self.assertIsInstance(cards[0],BaseDrivePlugin)
                 if enabled:
                     self.assertIs(cards[0].gate,cards[1].gate)
+                    for card in cards[:2]:
+                        self.assertEqual(['base'],card.get_tool()['inputSchema']['x-resource'])
 
 
 class _ReaderFixture(unittest.TestCase):
