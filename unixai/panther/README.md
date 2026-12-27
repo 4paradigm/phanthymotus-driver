@@ -18,7 +18,7 @@ required for discovery.
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
 - Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, `head`, and `head_gesture`.
 - Teleoperation: `teleop_control` for PICO dual-arm control and trajectory teaching.
-- Off by default: `base_move` (set-distance moves and turns; measured on hardware, see below).
+- Off by default: `base_move` (set-distance moves, sideways moves and turns; measured on hardware, see below).
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
 - Media: `vision_capture` takes JPEG photos, records silent MP4 clips, and lists or deletes saved files.
@@ -364,15 +364,17 @@ New captures are refused with `STORAGE_FULL` once saved media reach
 
 `base_move` drives a set distance or turns a set angle, for example to close
 the last half metre to a table, back out of a narrow spot, or square up the
-base before a pick. Each command is one goal to the vendor Nav2 behavior
-server already running on the robot, followed by a slow fine correction the
-card drives itself (below). It does not launch Nav2, change its parameters, or
+base before a pick. `move_by` and `rotate` are one goal to the vendor Nav2
+behavior server already running on the robot; `strafe` is the card's own
+velocity loop. Each is followed by a slow fine correction the card drives
+itself (below). It does not launch Nav2, change its parameters, or
 need a loaded map.
 
 - `move_by(distance_m, speed_mps)`: `+` forward via `/drive_on_heading`, `-`
   backward via `/backup`. 0.02–2.0 m; speed defaults to 0.15 m/s and is at most
-  0.3 m/s and never above `base_drive.max_linear_mps`. No sideways moves:
-  Humble `DriveOnHeading` accepts x only.
+  0.3 m/s and never above `base_drive.max_linear_mps`.
+- `strafe(distance_m, speed_mps)`: slide sideways without turning, `+` left,
+  `-` right; same bounds as `move_by`. See "Sideways moves" below.
 - `rotate(angle_deg)`: `+` left (counter-clockwise), `-` right, 1–360° via
   `/spin`. Humble `Spin` takes no speed; the vendor `behavior_server`
   `max_rotational_vel` sets it (1.0 rad/s ≈ 57°/s on the robot checked; vendor
@@ -407,13 +409,35 @@ passes of at most 8 + 3 + 0.5 s, 5 s margin = 111 s). Nav2's terminal status is 
 Agent Core: succeeded → `completed`, cancelled → `cancelled`, aborted →
 `error` (obstacle ahead, time allowance exceeded or lost odometry; Humble
 gives no reason, see the `behavior_server` log). Each result reports Nav2's
-own distance or angle travelled at its terminal status and the `/odom`
+own distance or angle travelled at its terminal status (not for `strafe`) and the `/odom`
 displacement (along/lateral in metres, or heading change in degrees within
 ±180°) from the start to where the base stopped. The base keeps coasting after
 Nav2 ends the goal, so the card holds the chassis (`active.state: settling`;
 `cancel` then answers `settling`) until `/odom` has been still for
 `settle_still_s` (0.3 s), at most `settle_timeout_s` (3 s), and reports
 `settled: true` or `false`.
+
+Sideways moves: the Panther swerve base can translate sideways, but Humble's
+`DriveOnHeading`/`BackUp` accept x only, so the card streams the velocity
+itself through `servo_prepare`/`servo_publish` (the fine correction's route,
+below) at 20 Hz, closed loop on `/odom`. It holds the start line and heading
+with corrections of at most `trim_speed_mps` / `trim_speed_deg_s` and releases
+the command `trim_lead_s` of measured motion early. Obstacles are checked with
+Nav2's own rule on Nav2's own data (`costmap_guard.py`): the outline of
+`/local_costmap/published_footprint`, moved up to `strafe_lookahead_s` (2 s)
+ahead but never past the target, must not touch a lethal or unknown cell of
+`/local_costmap/costmap_raw` or leave the map. If the first stretch is not
+clear, the move is refused without moving. The vendor `behavior_server` is not
+used. The result's `strafe.reason` is `done`, `cancelled`, `obstacle` (with
+`obstacle_m`), `costmap_unavailable` (missing, older than `costmap_max_age_s`,
+or not in the `/odom` frame), `odom_unavailable`, `stalled` (under 25% of the
+commanded speed over 1.5 s), `timeout`, `base_not_ready`,
+`base_command_refused` or `failed`; `strafe.stop_confirmed` tells whether a
+trailing zero reached the base controller. Distance is `odom_lateral_m`
+(+ left); `odom_distance_m` and `odom_turn_deg` are the drift. The check covers
+the chassis footprint at lidar height only, as for the Nav2 moves: arms held
+out to the side, tables above the scan plane and low objects are not seen. Stow
+the arms first. Not yet measured on hardware.
 
 Coast lead: Nav2 commands full speed until the goal and the base then coasts
 on for about 0.34 s straight and 0.40 s in a spin (measured 2026-12-21: 5.0–5.2
@@ -547,7 +571,7 @@ for these concrete runtime paths:
 | Package | Runtime reason | Image impact policy |
 |---|---|---|
 | `ros-humble-nav-msgs` | `nav_msgs/msg/Odometry` on `/odom` | Required for measured body velocity and pose |
-| `ros-humble-nav2-msgs` | `NavigateToPose` for `controlled_spatial`; `DriveOnHeading`/`BackUp`/`Spin` for `base_move` | Panther navigation runtime dependency |
+| `ros-humble-nav2-msgs` | `NavigateToPose` for `controlled_spatial`; `DriveOnHeading`/`BackUp`/`Spin` and the `Costmap` message for `base_move` | Panther navigation runtime dependency |
 | `ros-humble-lifecycle-msgs` | Check that the host Nav2 navigator and behavior server are active | Explicit dependency already present in the tested driver image |
 | `ros-humble-std-srvs` | Vendor SLAM `Trigger` / `SetBool` services | Panther mapping/localization runtime dependency |
 | `ros-humble-tf2-ros` | Capture-time camera/IMU transforms and map-frame localization | Panther TF runtime dependency |

@@ -7,7 +7,13 @@ running on the robot:
 - ``move_by`` backward -> ``/backup`` (nav2_msgs/BackUp)
 - ``rotate``           -> ``/spin`` (nav2_msgs/Spin)
 
-Nav2 stops on distance/angle reached, its own collision check of the local
+``strafe`` (sideways) is driven by the card itself: Humble's behaviors accept x
+only, while the Panther swerve base can translate sideways. It streams velocity
+through the same device route as the fine correction below, closed loop on
+``/odom``, and stops on the vendor local costmap by Nav2's own collision rule
+(``costmap_guard``).
+
+For the other moves Nav2 stops on distance/angle reached, its own collision check of the local
 costmap, or the goal's time allowance. The base then coasts past the target
 (about 5 cm / 20 deg on Panther). After a goal Nav2 reports as reached, the
 card waits for the base to stop and creeps back toward the target at low speed
@@ -25,9 +31,10 @@ import time
 import uuid
 
 from contracts import fresh
+from costmap_guard import CostmapGuard
 from device import _notify_completion
 
-ACTIONS = ("start", "info", "move_by", "rotate", "cancel", "stop")
+ACTIONS = ("start", "info", "move_by", "strafe", "rotate", "cancel", "stop")
 STATUS = {4: "completed", 5: "cancelled", 6: "error"}
 CANCEL_AFTER_S = 10.0       # driver cancels this long after Nav2's own time allowance
 COMPLETION_MARGIN_S = 5.0   # watchdog tick + completion POST
@@ -37,8 +44,22 @@ SETTLE_RATE_DEG_S = 1.0
 TRIM_RATE_WINDOW_S = 0.15   # /odom span used to estimate the creep speed
 # Inside the 1 cm / 1.5 deg loop: at the 0.03 m/s creep 0.2 s is 6 mm unobserved.
 LOOP_ODOM_MAX_AGE_S = 0.2
+STALL_WINDOW_S = 1.5        # strafe: progress is judged over this span ...
+STALL_FRACTION = 0.25       # ... and below this share of the commanded speed the base is stuck
+DATA_WAIT_S = 3.0           # longest strafe waits for the first local costmap and footprint
 RESPONSE_WAIT_S = 2.0       # longest a completion waits for its MCP response
 ZERO = (0.0,) * 6
+STRAFE_END = {
+    "done": ("completed", "reached"),
+    "cancelled": ("cancelled", "cancelled"),
+    "obstacle": ("error", "stopped: obstacle or unknown space in the way"),
+    "costmap_unavailable": ("error", "stopped: the vendor local costmap is unavailable"),
+    "odom_unavailable": ("error", "stopped: /odom is stale"),
+    "stalled": ("error", "stopped: the base is not moving; something may be blocking it"),
+    "timeout": ("error", "stopped: time allowance exceeded"),
+    "base_not_ready": ("error", "not started: the base controller is not ready"),
+    "base_command_refused": ("error", "stopped: the base refused the velocity command"),
+}
 
 
 class ActionId(str):
@@ -119,6 +140,10 @@ class BaseMovePlugin:
         self.trim_passes = int(config.get("trim_passes", 2))
         self.trim_pass_timeout = float(config.get("trim_pass_timeout_s", 8.0))
         self.trim_stop_repeats = max(1, int(drive.get("stop_repetitions", 5)))
+        # Sideways moves: the card's own velocity loop, checked against the
+        # vendor local costmap strafe_lookahead_s ahead (Nav2's simulate_ahead_time).
+        self.lookahead = float(config.get("strafe_lookahead_s", 2.0))
+        self.guard = CostmapGuard(float(config.get("costmap_max_age_s", 1.5)))
         trim_budget = (self.trim_passes * (self.trim_pass_timeout + self.settle_timeout + 0.5)
                        if self.trim_enabled else 0.0)
         # Agent Core must wait at least as long as the slowest terminal path:
@@ -137,6 +162,7 @@ class BaseMovePlugin:
                 and self.trim_speed_rad > 0 and self.trim_lead >= 0 and self.trim_passes >= 0
                 and self.trim_max_m > self.trim_tol_m and self.trim_max_rad > self.trim_tol_rad
                 and self.trim_pass_timeout > 0 and self.drive_lead >= 0 and self.spin_lead >= 0
+                and self.lookahead > self.trim_lead and self.guard.max_age_s > 0
                 and self.max_time > self.allowance_margin):
             raise ValueError("base_move bounds are inconsistent")
         self.lock = threading.RLock()
@@ -163,6 +189,9 @@ class BaseMovePlugin:
         params = {
             "move_by": {"params": ["distance_m", "speed_mps"],
                         "description": "Drive straight a set distance; +forward, -backward. Stops early on an obstacle"},
+            "strafe": {"params": ["distance_m", "speed_mps"],
+                       "description": "Slide sideways a set distance without turning; +left, -right. "
+                                      "Stops early on an obstacle at lidar height; does not see raised arms or tabletops"},
             "rotate": {"params": ["angle_deg"],
                        "description": "Turn in place by a set angle; +left (counter-clockwise), -right"},
             "cancel": {"params": [], "description": "Cancel the active move and stop"},
@@ -172,13 +201,14 @@ class BaseMovePlugin:
         }
         return {
             "name": self.name, "type": "actuator", "multiInstance": False,
-            "description": "Panther base: drive a set distance or turn a set angle (vendor Nav2 behaviors, odometry-based)",
+            "description": "Panther base: drive or slide sideways a set distance, or turn a set angle (odometry-based)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": list(ACTIONS)},
                     "distance_m": {"type": "number", "minimum": -d, "maximum": d,
-                                   "description": f"[-{d:g}, {d:g}] m; +forward, -backward; |value| >= {self.min_distance:g}"},
+                                   "description": f"[-{d:g}, {d:g}] m; move_by: +forward, -backward; "
+                                                  f"strafe: +left, -right; |value| >= {self.min_distance:g}"},
                     "speed_mps": {"type": "number", "exclusiveMinimum": 0, "maximum": v,
                                   "default": self.default_speed,
                                   "description": f"(0, {v:g}] m/s; default {self.default_speed:g}"},
@@ -189,7 +219,7 @@ class BaseMovePlugin:
                 "additionalProperties": False,
                 "x-resource": "base",
                 "x-action-params": params,
-                "x-completion": {"actions": ["move_by", "rotate"], "timeout": self.completion_timeout},
+                "x-completion": {"actions": ["move_by", "strafe", "rotate"], "timeout": self.completion_timeout},
                 "x-hooks": {"on_interrupt_motion": {"action": "cancel"},
                             "on_interrupt_all": {"action": "cancel"}},
             },
@@ -207,7 +237,10 @@ class BaseMovePlugin:
             from rclpy.action import ActionClient
             from rclpy.callback_groups import ReentrantCallbackGroup
             from rclpy.node import Node
+            from rclpy.qos import QoSProfile
+            from geometry_msgs.msg import PolygonStamped
             from nav2_msgs.action import BackUp, DriveOnHeading, Spin
+            from nav2_msgs.msg import Costmap
 
             node = Node("panther_base_move")
             group = ReentrantCallbackGroup()
@@ -227,6 +260,13 @@ class BaseMovePlugin:
                                                            callback_group=group)
                 else:
                     self.state_client = self.param_client = None
+                # Volatile matches either durability on the vendor side; both
+                # topics are republished periodically.
+                node.create_subscription(Costmap, self.cfg.get("costmap_topic", "/local_costmap/costmap_raw"),
+                                         self.guard.on_costmap, QoSProfile(depth=1), callback_group=group)
+                node.create_subscription(PolygonStamped,
+                                         self.cfg.get("footprint_topic", "/local_costmap/published_footprint"),
+                                         self.guard.on_footprint, QoSProfile(depth=1), callback_group=group)
                 node.create_timer(0.5, self._watchdog, callback_group=group)
                 self.executor.add_node(node)
             except Exception:
@@ -279,7 +319,7 @@ class BaseMovePlugin:
                 self._ensure_node()
                 self._check_server()
                 return {**self.info(), "state": "ready"}
-            if action in ("move_by", "rotate"):
+            if action in ("move_by", "strafe", "rotate"):
                 return self._move(action, args)
             raise ValueError(f"unsupported base_move action: {action}")
         except Exception as exc:
@@ -298,6 +338,8 @@ class BaseMovePlugin:
             info["nav2"] = {"checked": True, "ok": False, "error": f"{exc}"}
             if info["state"] == "ready":
                 info["state"] = "unavailable"
+        problem = self._costmap_problem()
+        info["costmap"] = {"ok": problem is None, **({"error": problem} if problem else {})}  # strafe only
         return info
 
     def info(self) -> dict:
@@ -365,9 +407,13 @@ class BaseMovePlugin:
             return None
         return self._pose(msg)
 
+    def _costmap_problem(self):
+        msg, _received = self.device._get("odom")
+        return "no /odom" if msg is None else self.guard.problem(msg.header.frame_id)
+
     # ── motion ──────────────────────────────────────────────────────────
     def _validate(self, action, args):
-        if action == "move_by":
+        if action in ("move_by", "strafe"):
             distance = _number(args, "distance_m")
             speed = _number(args, "speed_mps", self.default_speed)
             if not self.min_distance <= abs(distance) <= self.max_distance:
@@ -376,7 +422,7 @@ class BaseMovePlugin:
                 raise ValueError(f"speed_mps must be in (0, {self.max_speed:g}]")
             expected = abs(distance) / speed
             target = {"distance_m": distance, "speed_mps": speed}
-            kind = "drive_on_heading" if distance > 0 else "backup"
+            kind = "strafe" if action == "strafe" else "drive_on_heading" if distance > 0 else "backup"
         else:
             angle = _number(args, "angle_deg")
             if not self.min_angle <= abs(angle) <= self.max_angle:
@@ -400,19 +446,142 @@ class BaseMovePlugin:
         self._ensure_node()
         self.device._ensure_motion_ready()
         self.device._require_controller("movebase3_drive_controller")
-        self._check_server(kind)
+        if kind != "strafe":
+            self._check_server(kind)
         if kind == "spin":
             self._check_spin_speed()
             allowance = self._allowance(math.radians(abs(target["angle_deg"])) / self.spin_speed)
         lead = self._lead(kind, target)
         start_pose = self._odom_pose()
         if start_pose is None:
-            raise RuntimeError("fresh /odom is required; Nav2 behaviors measure motion by odometry")
+            raise RuntimeError("fresh /odom is required; moves are measured by odometry")
+        outline = self._strafe_outline(target, start_pose) if kind == "strafe" else None
         with self.device._base_gate:
             if self.device._base_servo is not None:
                 self.device._base_servo.pause_for_explicit_command()
             self.device.base_check_available("base_move")
+            if kind == "strafe":
+                return self._start_strafe(target, allowance, start_pose, generation, outline)
             return self._send(action, kind, target, allowance, start_pose, generation, lead)
+
+    # ── sideways moves (the card's own loop) ────────────────────────────
+    def _strafe_outline(self, target, start_pose):
+        """Body-frame footprint, once the vendor data is usable and the first stretch is clear."""
+        for _ in range(math.ceil(DATA_WAIT_S / SETTLE_TICK_S)):
+            problem = self._costmap_problem()
+            if problem is None:
+                break
+            self._sleep(SETTLE_TICK_S)
+        else:
+            raise RuntimeError(f"cannot check for obstacles: {problem}; strafe refused")
+        outline = self.guard.outline(start_pose)
+        distance = target["distance_m"]
+        clear = self.guard.blocked(outline, start_pose, start_pose[2] + math.copysign(math.pi / 2, distance),
+                                   min(abs(distance), target["speed_mps"] * self.lookahead))
+        if clear is not None:
+            raise RuntimeError(f"obstacle or unknown space {clear:.2f} m to the "
+                               f"{'left' if distance > 0 else 'right'}; strafe refused")
+        return outline
+
+    def _start_strafe(self, target, allowance, start_pose, generation, outline):
+        now = time.monotonic()
+        with self.lock:
+            self._check_idle()
+            if generation != self.generation:
+                raise RuntimeError("cancelled before the move started")
+            # "lead" bounds the shortfall the fine correction may close: ground
+            # the costmap check has already covered (lookahead > trim_lead).
+            record = {"action_id": f"panther_base_move_{uuid.uuid4().hex[:12]}", "action": "strafe",
+                      "kind": "strafe", "target": target, "state": "strafing", "handle": None,
+                      "started": now, "start_pose": start_pose, "feedback": None,
+                      "lead": target["speed_mps"] * self.trim_lead, "outline": outline}
+            self.goal = record
+            self._responses[record["action_id"]] = threading.Event()
+        print(f"[base_move] {record['action_id']} strafe {target}, allowance {allowance:.1f} s", flush=True)
+        try:
+            self._spawn(lambda: self._run_strafe(record, allowance))
+        except Exception:
+            with self.lock:
+                self.goal = None
+                self._responses.pop(record["action_id"], None)
+            raise
+        return {"state": "accepted", "action_id": ActionId(record["action_id"]), "action": "strafe",
+                "target": target, "time_allowance_s": round(allowance, 1)}
+
+    def _run_strafe(self, record, allowance):
+        """Drive, then settle and correct like the Nav2 moves. Always ends in _finish."""
+        report = record["strafe"] = {}
+        try:
+            report["reason"] = self._strafe(record, allowance, report)
+            status, message = STRAFE_END[report["reason"]]
+        except Exception as exc:
+            report.update(reason="failed", detail=f"{exc}")
+            status, message = "error", f"strafe failed: {exc}; check the base"
+        print(f"[base_move] {record['action_id']} strafe ended: {report}", flush=True)
+        self._settle_then_finish(record, status, message)
+
+    def _strafe(self, record, allowance, report) -> str:
+        """Slide along the start pose's y axis, holding heading and line; always ends with zeros.
+
+        Releases the command trim_lead_s of measured motion early, like the
+        fine correction, because the base coasts on for that long.
+        """
+        device, start = self.device, record["start_pose"]
+        try:
+            device.servo_prepare()
+        except Exception as exc:
+            report["detail"] = f"{exc}"
+            return "base_not_ready"
+        speed = record["target"]["speed_mps"]
+        direction = math.copysign(1.0, record["target"]["distance_m"])
+        heading = start[2] + direction * math.pi / 2
+        history = []
+        try:
+            for _ in range(max(1, math.ceil(allowance / SETTLE_TICK_S))):
+                if record.get("stop_requested"):
+                    return "cancelled"
+                msg, received = device._get("odom")
+                if msg is None or not fresh(received, LOOP_ODOM_MAX_AGE_S):
+                    return "odom_unavailable"
+                pose = self._pose(msg)
+                remaining = self._remaining(record, pose) * direction
+                if not history or received > history[-1][0]:
+                    history.append((received, remaining))
+                older = [h for h in history if received - h[0] >= TRIM_RATE_WINDOW_S]
+                closing = (older[-1][1] - remaining) / (received - older[-1][0]) if older else 0.0
+                if remaining <= max(closing, 0.0) * self.trim_lead:
+                    return "done"
+                past = [h for h in history if received - h[0] >= STALL_WINDOW_S]
+                if past and past[-1][1] - remaining < STALL_FRACTION * speed * (received - past[-1][0]):
+                    return "stalled"
+                problem = self.guard.problem(msg.header.frame_id)
+                if problem is not None:
+                    report["detail"] = problem
+                    return "costmap_unavailable"
+                clear = self.guard.blocked(record["outline"], pose, heading,
+                                           min(remaining, speed * self.lookahead))
+                if clear is not None:
+                    report["obstacle_m"] = round(clear, 2)
+                    return "obstacle"
+                # Hold the line and the heading at no more than the creep speeds.
+                turned = _wrap(pose[2] - start[2])
+                dx, dy = pose[0] - start[0], pose[1] - start[1]
+                drift = dx * math.cos(start[2]) + dy * math.sin(start[2])
+                back = max(-self.trim_speed_mps, min(self.trim_speed_mps, -drift))
+                side = direction * speed
+                values = list(ZERO)
+                values[0] = back * math.cos(turned) + side * math.sin(turned)
+                values[1] = -back * math.sin(turned) + side * math.cos(turned)
+                values[5] = max(-self.trim_speed_rad, min(self.trim_speed_rad, -turned))
+                try:
+                    device.servo_publish(values)
+                except Exception as exc:
+                    report["detail"] = f"{exc}"
+                    return "base_command_refused"
+                self._sleep(SETTLE_TICK_S)
+            return "timeout"
+        finally:
+            report["stop_confirmed"] = self._zero_burst()
 
     def _check_idle(self):
         with self.lock:
@@ -584,6 +753,8 @@ class BaseMovePlugin:
         if record["kind"] == "spin":
             return _wrap(start[2] + math.radians(record["target"]["angle_deg"]) - pose[2])
         dx, dy = pose[0] - start[0], pose[1] - start[1]
+        if record["kind"] == "strafe":
+            return record["target"]["distance_m"] - (-dx * math.sin(start[2]) + dy * math.cos(start[2]))
         return record["target"]["distance_m"] - (dx * math.cos(start[2]) + dy * math.sin(start[2]))
 
     def _trim(self, record) -> dict:
@@ -591,8 +762,8 @@ class BaseMovePlugin:
 
         An overshoot is corrected back over ground the base has just covered. A
         shortfall is corrected only within the coast lead taken off the Nav2
-        goal: Nav2 checked the costmap ahead of the base while it drove toward
-        that goal. A larger shortfall is left to the caller.
+        goal: Nav2 (or the strafe loop) checked the costmap ahead of the base
+        while it drove toward that goal. A larger shortfall is left to the caller.
         """
         spin = record["kind"] == "spin"
         tol, limit = (self.trim_tol_rad, self.trim_max_rad) if spin else (self.trim_tol_m, self.trim_max_m)
@@ -686,7 +857,7 @@ class BaseMovePlugin:
                     outcome = "done"
                     break
                 values = list(ZERO)
-                values[5 if spin else 0] = direction * speed
+                values[5 if spin else 1 if record["kind"] == "strafe" else 0] = direction * speed
                 try:
                     device.servo_publish(values)
                 except Exception as exc:
@@ -720,8 +891,11 @@ class BaseMovePlugin:
             return {"odom_available": True, "odom_turn_deg": round(math.degrees(_wrap(end[2] - start[2])), 2)}
         dx, dy = end[0] - start[0], end[1] - start[1]
         along = dx * math.cos(start[2]) + dy * math.sin(start[2])
-        return {"odom_available": True, "odom_distance_m": round(along, 3),
-                "odom_lateral_m": round(-dx * math.sin(start[2]) + dy * math.cos(start[2]), 3)}
+        measured = {"odom_available": True, "odom_distance_m": round(along, 3),
+                    "odom_lateral_m": round(-dx * math.sin(start[2]) + dy * math.cos(start[2]), 3)}
+        if record["kind"] == "strafe":  # +left in odom_lateral_m; odom_distance_m is the forward drift
+            measured["odom_turn_deg"] = round(math.degrees(_wrap(end[2] - start[2])), 2)
+        return measured
 
     def _release(self, record, why):
         with self.lock:
@@ -748,7 +922,9 @@ class BaseMovePlugin:
             result["settled"] = record["settled"]
         if "fine_correction" in record:
             result["fine_correction"] = record["fine_correction"]
-        if record.get("lead"):
+        if "strafe" in record:
+            result["strafe"] = record["strafe"]
+        elif record.get("lead"):
             spin = record["kind"] == "spin"
             result["nav2_lead_deg" if spin else "nav2_lead_m"] = round(
                 math.degrees(record["lead"]) if spin else record["lead"], 3)
@@ -805,9 +981,9 @@ class BaseMovePlugin:
                                  "reserved; check the base and the vendor behavior_server, or restart the driver"}
             if record is None:
                 return {"state": "idle"}
-            if record["state"] in ("settling", "trimming"):
-                # Nav2 has already ended the goal. Skip or end the fine
-                # correction; the card sends zero velocity and waits for the stop.
+            if record["state"] in ("strafing", "settling", "trimming"):
+                # No Nav2 goal is running. End the card's own motion; it sends
+                # zero velocity and waits for the stop.
                 record["stop_requested"] = True
                 print(f"[base_move] {record['action_id']} cancel during {record['state']}", flush=True)
                 return {"state": record["state"], "action_id": record["action_id"]}
@@ -825,7 +1001,7 @@ class BaseMovePlugin:
         now = time.monotonic()
         with self.lock:
             record = self.goal
-            if record is None or record["state"] in ("settling", "trimming"):
+            if record is None or record["state"] in ("strafing", "settling", "trimming"):
                 return
             handle = record.get("handle")
             if handle is None and now > record["accept_deadline"]:

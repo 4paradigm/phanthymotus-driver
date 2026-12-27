@@ -105,6 +105,9 @@ def fake_ros(spin_speed=0.5, active=True):
         def create_client(self, kind, name, callback_group=None):
             return Service(state if name.endswith("get_state") else param)
 
+        def create_subscription(self, kind, topic, cb, qos, callback_group=None):
+            self.subscriptions = {**getattr(self, "subscriptions", {}), topic: cb}
+
         def create_timer(self, period, cb, callback_group=None):
             self.timers.append(cb)
 
@@ -116,7 +119,11 @@ def fake_ros(spin_speed=0.5, active=True):
         "rclpy.action": SimpleNamespace(ActionClient=Client),
         "rclpy.node": SimpleNamespace(Node=Node),
         "rclpy.callback_groups": SimpleNamespace(ReentrantCallbackGroup=lambda: None),
+        "rclpy.qos": SimpleNamespace(QoSProfile=lambda depth: depth),
+        "geometry_msgs": ModuleType("geometry_msgs"),
+        "geometry_msgs.msg": SimpleNamespace(PolygonStamped=object),
         "nav2_msgs": ModuleType("nav2_msgs"),
+        "nav2_msgs.msg": SimpleNamespace(Costmap=object),
         "nav2_msgs.action": nav2,
         "builtin_interfaces": ModuleType("builtin_interfaces"),
         "builtin_interfaces.msg": SimpleNamespace(Duration=lambda sec, nanosec: (sec, nanosec)),
@@ -132,8 +139,28 @@ def fake_ros(spin_speed=0.5, active=True):
 
 def odom(x=0.0, y=0.0, yaw=0.0):
     q = SimpleNamespace(x=0.0, y=0.0, z=math.sin(yaw / 2), w=math.cos(yaw / 2))
-    return SimpleNamespace(pose=SimpleNamespace(pose=SimpleNamespace(
+    return SimpleNamespace(header=SimpleNamespace(frame_id="odom"), pose=SimpleNamespace(pose=SimpleNamespace(
         position=SimpleNamespace(x=x, y=y), orientation=q)))
+
+
+def costmap(lethal=(), unknown=(), size=80, res=0.05, frame="odom"):
+    """A 4 m x 4 m local costmap centred on the origin; cells given as (x, y) metres."""
+    data = [0] * (size * size)
+    half = size * res / 2
+    for cells, cost in ((lethal, 254), (unknown, 255)):
+        for x, y in cells:
+            data[math.floor((y + half) / res) * size + math.floor((x + half) / res)] = cost
+    return SimpleNamespace(header=SimpleNamespace(frame_id=frame), data=data, metadata=SimpleNamespace(
+        resolution=res, size_x=size, size_y=size,
+        origin=SimpleNamespace(position=SimpleNamespace(x=-half, y=-half))))
+
+
+def footprint(x=0.0, y=0.0, yaw=0.0, frame="odom"):
+    """The 0.45 m x 0.65 m vendor rectangle at a pose."""
+    c, s = math.cos(yaw), math.sin(yaw)
+    points = [SimpleNamespace(x=x + a * c - b * s, y=y + a * s + b * c)
+              for a, b in ((0.225, 0.325), (0.225, -0.325), (-0.225, -0.325), (-0.225, 0.325))]
+    return SimpleNamespace(header=SimpleNamespace(frame_id=frame), polygon=SimpleNamespace(points=points))
 
 
 class Twist:
@@ -144,10 +171,11 @@ class Twist:
 
 class Publisher:
     def __init__(self):
-        self.sent, self.matched = [], True
+        self.sent, self.sideways, self.matched = [], [], True
 
     def publish(self, msg):
         self.sent.append((msg.linear.x, msg.angular.z))
+        self.sideways.append(msg.linear.y)
 
     def get_subscription_count(self):
         return 1 if self.matched else 0
@@ -197,7 +225,7 @@ class FakeDevice:
             if not matched:
                 raise RuntimeError("base command subscriber disappeared or device is closing")
         msg = Twist()
-        msg.linear.x, msg.angular.z = values[0], values[5]
+        msg.linear.x, msg.linear.y, msg.angular.z = values[0], values[1], values[5]
         self._drive_pub.publish(msg)
         return matched
 
@@ -276,11 +304,11 @@ class BaseMoveTest(unittest.TestCase):
     def test_schema_bounds_completion_and_hooks(self):
         schema = self.card.get_tool()["inputSchema"]
         self.assertEqual(schema["properties"]["action"]["enum"],
-                         ["start", "info", "move_by", "rotate", "cancel", "stop"])
+                         ["start", "info", "move_by", "strafe", "rotate", "cancel", "stop"])
         self.assertEqual(schema["properties"]["distance_m"]["maximum"], 2.0)
         self.assertEqual(schema["properties"]["speed_mps"]["maximum"], 0.3)
         self.assertEqual(schema["x-resource"], "base")
-        self.assertEqual(schema["x-completion"]["actions"], ["move_by", "rotate"])
+        self.assertEqual(schema["x-completion"]["actions"], ["move_by", "strafe", "rotate"])
         self.assertEqual(schema["x-hooks"]["on_interrupt_motion"], {"action": "cancel"})
         self.assertEqual(schema["x-action-params"]["move_by"]["params"], ["distance_m", "speed_mps"])
         text = json.dumps(self.card.get_tool(), ensure_ascii=False)
@@ -842,6 +870,215 @@ class BaseMoveTest(unittest.TestCase):
             timer.join(5)
         self.assertIsNone(self.card.node)
         self.assertEqual(self.notes[0][1], "cancelled")
+
+
+class StrafeTest(unittest.TestCase):
+    """Sideways moves: the card's own loop against a simulated base and vendor costmap."""
+
+    def setUp(self):
+        BaseMoveTest.setUp(self)
+        self.pose = [0.0, 0.0, 0.0]
+        self.drift = (0.0, 0.0)      # forward m/s and rad/s the base adds by itself
+        self.moving = True
+        self.commands = [(0.0, 0.0, 0.0)] * 7  # 0.35 s lag, as measured on Panther
+        self.done = 0
+        self.at = []                 # (|sideways metres|, hook), run once each
+        self.live = True             # keep the vendor topics fresh
+        self.map = costmap()
+
+    sent = BaseMoveTest.sent
+
+    def feed(self):
+        self.card.guard.on_costmap(self.map)
+        self.card.guard.on_footprint(footprint(*self.start))
+
+    def _tick(self, _seconds):
+        pub = self.device._drive_pub
+        new = len(pub.sent) > self.done
+        self.done = len(pub.sent)
+        self.commands.append((pub.sent[-1][0], pub.sideways[-1], pub.sent[-1][1]) if new else (0.0,) * 3)
+        vx, vy, wz = self.commands.pop(0)
+        dt, (x, y, yaw) = base_move.SETTLE_TICK_S, self.pose
+        if self.moving and any((vx, vy, wz)):
+            vx, wz = vx + self.drift[0], wz + self.drift[1]
+            self.pose = [x + (vx * math.cos(yaw) - vy * math.sin(yaw)) * dt,
+                         y + (vx * math.sin(yaw) + vy * math.cos(yaw)) * dt, yaw + wz * dt]
+        self.device.odom = odom(*self.pose)
+        self.device.odom_time += dt
+        slid = math.hypot(self.pose[0] - self.start[0], self.pose[1] - self.start[1])
+        while self.at and slid >= self.at[0][0]:
+            self.at.pop(0)[1]()
+        if self.live:
+            self.feed()
+
+    def strafe(self, start=(0.0, 0.0, 0.0), **args):
+        self.start, self.pose = start, list(start)
+        self.device.odom = odom(*start)
+        with fake_ros():
+            self.card.dispatch("start", {})
+            if self.live:
+                self.feed()
+            # The worker threads run once the reply is out, as on the robot.
+            pending = []
+            self.card._spawn = pending.append
+            reply = self.card.dispatch("strafe", args)
+            while pending:
+                pending.pop(0)()
+            return reply
+
+    def outcome(self):
+        (_id, status, result, tool), = self.notes
+        self.assertEqual(tool, "base_move")
+        self.assertIsNone(self.card.goal)
+        self.assertEqual((self.device._drive_pub.sent[-1], self.device._drive_pub.sideways[-1]), ((0.0, 0.0), 0.0))
+        return status, result
+
+    def test_strafe_reaches_the_target_on_either_side(self):
+        for distance in (0.5, -0.5):
+            with self.subTest(distance=distance):
+                self.setUp()
+                r = self.strafe(distance_m=distance)
+                self.assertEqual(r["state"], "accepted", r)
+                self.assertNotIn("vendor_action", r)
+                status, result = self.outcome()
+                self.assertEqual(status, "completed", result)
+                self.assertAlmostEqual(result["odom_lateral_m"], distance, delta=0.012)
+                self.assertEqual(result["strafe"], {"reason": "done", "stop_confirmed": True})
+                self.assertNotIn("nav2_lead_m", result)
+                self.assertEqual(max(map(abs, self.device._drive_pub.sideways)), 0.15)
+                self.assertFalse(any(self.sent(kind) for kind in self.card.clients))  # no Nav2 goal
+
+    def test_strafe_follows_the_body_axis_at_any_heading(self):
+        status, result = self.strafe(start=(0.3, -0.2, 2.0), distance_m=0.4) and self.outcome()
+        self.assertEqual(status, "completed", result)
+        self.assertAlmostEqual(self.pose[0], 0.3 - 0.4 * math.sin(2.0), delta=0.015)
+        self.assertAlmostEqual(self.pose[1], -0.2 + 0.4 * math.cos(2.0), delta=0.015)
+
+    def test_strafe_holds_the_line_and_the_heading(self):
+        self.drift = (0.015, math.radians(3.0))
+        self.strafe(distance_m=1.0)
+        status, result = self.outcome()
+        self.assertEqual(status, "completed", result)
+        self.assertLess(abs(result["odom_distance_m"]), 0.04)   # 0.10 m uncorrected
+        self.assertLess(abs(result["odom_turn_deg"]), 5.0)      # 20 deg uncorrected
+
+    def test_obstacle_beside_the_base_refuses_only_that_side(self):
+        self.map = costmap(lethal=[(0.0, 0.425)])
+        r = self.strafe(distance_m=0.5)
+        self.assertEqual(r["state"], "error")
+        self.assertIn("to the left", r["error"])
+        self.assertEqual((self.device._drive_pub.sent, self.device.checked, self.notes), ([], [], []))
+        self.assertEqual(self.strafe(distance_m=-0.5)["state"], "accepted")
+        self.assertEqual(self.outcome()[0], "completed")
+
+    def test_unknown_space_counts_as_an_obstacle(self):
+        self.map = costmap(unknown=[(0.1, -0.425)])
+        self.assertIn("strafe refused", self.strafe(distance_m=-0.3)["error"])
+
+    def test_an_obstacle_past_the_target_does_not_stop_the_move(self):
+        self.map = costmap(lethal=[(0.0, 0.325 + 0.45)])
+        self.strafe(distance_m=0.3)
+        self.assertEqual(self.outcome()[0], "completed")
+
+    def test_an_obstacle_appearing_on_the_way_stops_the_base_before_it(self):
+        def appear():
+            self.map = costmap(lethal=[(0.0, 0.825)])  # touched after 0.5 m
+        self.at = [(0.3, appear)]
+        self.strafe(distance_m=1.0)
+        status, result = self.outcome()
+        self.assertEqual((status, result["strafe"]["reason"]), ("error", "obstacle"))
+        self.assertIn("obstacle", result["message"])
+        self.assertLess(result["odom_lateral_m"], 0.45)
+        self.assertTrue(result["strafe"]["stop_confirmed"])
+        self.assertNotIn("fine_correction", result)
+
+    def test_missing_or_mismatched_costmap_refuses_the_move(self):
+        self.live = False
+        self.assertIn("no local costmap", self.strafe(distance_m=0.3)["error"])
+        self.live, self.map = True, costmap(frame="map")
+        self.assertIn("frame 'map'", self.strafe(distance_m=0.3)["error"])
+        self.assertEqual(self.device._drive_pub.sent, [])
+
+    def test_a_costmap_that_stops_updating_stops_the_base(self):
+        def freeze():
+            self.live = False
+            self.card.guard._costmap = (self.map, time.monotonic() - 2.0)
+        self.at = [(0.1, freeze)]
+        self.strafe(distance_m=1.0)
+        status, result = self.outcome()
+        self.assertEqual((status, result["strafe"]["reason"]), ("error", "costmap_unavailable"))
+        self.assertIn("older than", result["strafe"]["detail"])
+        self.assertLess(result["odom_lateral_m"], 0.2)
+
+    def test_cancel_stops_the_strafe(self):
+        replies = []
+        self.at = [(0.1, lambda: replies.append(self.card.dispatch("cancel", {})))]
+        self.strafe(distance_m=1.0)
+        status, result = self.outcome()
+        self.assertEqual(replies[0]["state"], "strafing")
+        self.assertEqual((status, result["strafe"]["reason"]), ("cancelled", "cancelled"))
+        self.assertLess(result["odom_lateral_m"], 0.2)
+
+    def test_the_watchdog_leaves_a_strafe_alone(self):
+        self.at = [(0.1, lambda: self.card._watchdog())]
+        self.strafe(distance_m=0.3)
+        self.assertEqual(self.outcome()[0], "completed")
+
+    def test_a_blocked_base_is_reported_as_stalled(self):
+        self.moving = False
+        self.strafe(distance_m=0.5)
+        status, result = self.outcome()
+        self.assertEqual((status, result["strafe"]["reason"]), ("error", "stalled"))
+        self.assertLess(len(self.device._drive_pub.sent) * base_move.SETTLE_TICK_S, 2.5)
+
+    def test_an_unready_controller_ends_the_strafe_without_motion(self):
+        self.device.servo_ready = False
+        self.assertEqual(self.strafe(distance_m=0.5)["state"], "accepted")
+        status, result = self.outcome_without_zeros()
+        self.assertEqual((status, result["strafe"]["reason"]), ("error", "base_not_ready"))
+        self.assertIn("inactive", result["strafe"]["detail"])
+
+    def outcome_without_zeros(self):
+        (_id, status, result, _tool), = self.notes
+        self.assertEqual(self.device._drive_pub.sent, [])
+        self.assertIsNone(self.card.goal)
+        return status, result
+
+    def test_a_refused_command_or_an_unexpected_error_frees_the_chassis(self):
+        self.at = [(0.1, lambda: setattr(self.device, "ready", False))]
+        self.strafe(distance_m=0.5)
+        self.assertEqual(self.outcome()[1]["strafe"]["reason"], "base_command_refused")
+        self.setUp()
+        def explode(*_a):
+            raise RuntimeError("boom")
+        self.at = [(0.1, lambda: setattr(self.card.guard, "blocked", explode))]
+        self.strafe(distance_m=0.5)
+        status, result = self.outcome()
+        self.assertEqual((status, result["strafe"]["reason"]), ("error", "failed"))
+
+    def test_strafe_bounds(self):
+        for args in ({}, {"distance_m": 0.0}, {"distance_m": 2.1}, {"distance_m": 0.5, "speed_mps": 0.31}):
+            self.assertEqual(self.strafe(**args)["state"], "error", args)
+        self.assertEqual(self.device._drive_pub.sent, [])
+
+
+class CostmapGuardTest(unittest.TestCase):
+    def test_distance_to_the_collision_and_the_edge_of_the_map(self):
+        guard = base_move.CostmapGuard(1.5)
+        guard.on_footprint(footprint(0.5, 0.2, 1.0))
+        pose = (0.5, 0.2, 1.0)
+        outline = guard.outline(pose)
+        self.assertAlmostEqual(outline[0][0], 0.225)
+        self.assertAlmostEqual(outline[0][1], 0.325)
+        guard.on_costmap(costmap())
+        self.assertIsNone(guard.blocked(outline, pose, 0.0, 0.5))
+        self.assertIsNotNone(guard.blocked(outline, pose, 0.0, 3.0))  # leaves the map
+        origin = (0.0, 0.0, 0.0)
+        guard.on_costmap(costmap(lethal=[(0.0, -0.325 - 0.225)]))
+        self.assertAlmostEqual(guard.blocked(outline, origin, -math.pi / 2, 1.0), 0.2, delta=0.051)
+        # A return on the trailing edge does not hold the base there.
+        guard.on_costmap(costmap(lethal=[(0.0, 0.33)]))
+        self.assertIsNone(guard.blocked(outline, origin, -math.pi / 2, 0.5))
 
 
 class ChassisSharingTest(unittest.TestCase):

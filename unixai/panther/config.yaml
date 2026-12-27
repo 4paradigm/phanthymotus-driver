@@ -146,6 +146,14 @@ plugins:
     # base_drive. Measured 2026-12-17: 90 deg turn 114.8 -> 90.7 deg, 0.3 m
     # move 0.351 -> 0.303 m, one pass each.
     trim_enabled: true
+    # strafe (sideways): Humble's behaviors accept x only, so the card streams
+    # the velocity itself and applies Nav2's collision rule to the vendor local
+    # costmap, this far ahead (vendor simulate_ahead_time is 2 s). Older data
+    # stops the move. Not yet measured on hardware.
+    costmap_topic: "/local_costmap/costmap_raw"
+    footprint_topic: "/local_costmap/published_footprint"
+    strafe_lookahead_s: 2.0
+    costmap_max_age_s: 1.5
     # Nav2 stops commanding at full speed and the base then coasts on for
     # about 0.34 s (straight) / 0.40 s (spin): 2026-12-21, 5.0-5.2 cm at
     # 0.15 m/s and 20.9-25.6 deg at 57.3 deg/s. With the fine correction on,
