@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from device import build_plugins
 from external_ros import SnapshotBackend
 from native_backend import NativeBackend
+from spatial_backend import SpatialBackend
 from test_navi_servo import command
 
 
@@ -77,6 +78,84 @@ class _ReaderFixture(unittest.TestCase):
         if self.tamper and method=='chassis.servo_admit':
             result.pop('measured',None)
         return result
+
+
+class FactoryIdleTests(_ReaderFixture):
+    def setUp(self):
+        super().setUp()
+        self.backend.spatial=SpatialBackend(self.backend.rpc,self.backend.skills)
+        self.backend.rpc.call.side_effect=self.factory
+        self.workflow={'current_none':{}}
+        self.navigation={'value':{'state':'NAVIGATION_STATE_IDLE'}}
+        self.checks=[]
+
+    def factory(self,board,service,method,*args,**kw):
+        if method=='InFlightWorkflowStatus' or board=='navigator':
+            self.checks.append((method,kw.get('timeout')))
+            return self.workflow if method=='InFlightWorkflowStatus' else self.navigation
+        return self.firmware(board,service,method,*args,**kw)
+
+    def second_frame(self,reason,*,takeover=False):
+        if takeover:
+            # Dispatch through the real handoff, manually clock two iterations
+            # of the explicit mover rather than racing its background thread.
+            with patch('cards.threading.Thread.start',autospec=True):
+                out=self.drive.dispatch('move',self.args)
+            self.assertEqual('moving',out['state'],out)
+            self.assertNotEqual(self.initial,self.drive._session)
+            self.checks.clear()
+            def write():
+                self.drive._drive(*self.drive._active,dict(vx=.03,vy=0,wz=.06))
+        else:
+            self.callback(command(1))
+            write=self.servo._tick
+        with patch('native_backend.time.monotonic',return_value=time.monotonic()) as clock:
+            write()
+            self.assertEqual(['Drive'],self.writes)
+            self.assertEqual(['InFlightWorkflowStatus','GetStatus'],[name for name,_ in self.checks])
+            self.checks.clear()
+            clock.return_value+=.06
+            if reason=='workflow':
+                self.workflow={'current':{'state':'WORKFLOW_STATE_RUNNING'}}
+            elif reason=='navigator':
+                self.navigation={'value':{'state':'NAVIGATION_STATE_NAVIGATING'}}
+            elif reason=='unknown':
+                self.navigation={}
+            else:
+                def slow(board,service,method,*a,**kw):
+                    if method=='InFlightWorkflowStatus':
+                        clock.return_value+=.082
+                    return self.factory(board,service,method,*a,**kw)
+                self.backend.rpc.call.side_effect=slow
+            error={'workflow':'factory_workflow_busy','navigator':'factory_navigator_busy',
+                   'unknown':'factory_navigator_busy','slow':'drive_expired'}[reason]
+            try:
+                write()
+            except RuntimeError as exc:
+                self.assertIn(error,str(exc))
+            else:
+                self.fail(f'expected {error} at 60 ms, checks={self.checks}, writes={self.writes}')
+        self.assertEqual(['Drive'],self.writes)
+        expected=['InFlightWorkflowStatus']
+        if reason in ('navigator','unknown'):
+            expected.append('GetStatus')
+        self.assertEqual(expected,[name for name,_ in self.checks])
+        self.assertTrue(all(0<timeout<=.1 for _,timeout in self.checks))
+
+    def test_stream_rechecks_navigation_at_60_ms(self):
+        self.second_frame('navigator')
+
+    def test_takeover_rechecks_navigation_at_60_ms(self):
+        self.second_frame('navigator',takeover=True)
+
+    def test_second_frame_blocks_busy_workflow_before_navigation(self):
+        self.second_frame('workflow')
+
+    def test_second_frame_rejects_missing_navigation_state(self):
+        self.second_frame('unknown',takeover=True)
+
+    def test_second_frame_evaluates_idle_within_existing_deadline(self):
+        self.second_frame('slow')
 
 
 class PreflightTests(_ReaderFixture):

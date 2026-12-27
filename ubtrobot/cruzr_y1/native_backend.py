@@ -333,11 +333,11 @@ class NativeBackend:
                 return left/1000
 
             budget()
-        if time.monotonic()-self._drive_checked_at > .3:
-            if servo:
-                self.spatial.idle(budget=budget)
-            else:
-                self.spatial.idle()
+            # A workflow or navigation task can start between servo writes,
+            # including after handoff. Only legacy drives reuse an idle check.
+            self.spatial.idle(budget=budget)
+        elif time.monotonic()-self._drive_checked_at > .3:
+            self.spatial.idle()
             self._drive_checked_at = time.monotonic()
         if servo:
             status = self.call('chassis.status',{},budget=budget)

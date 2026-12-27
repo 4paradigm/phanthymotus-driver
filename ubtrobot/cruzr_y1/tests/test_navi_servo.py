@@ -649,6 +649,15 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual([{'accepted':False,'cancelled':True}],result)
         self.assertTrue(self.backend.call('chassis.drive',dict(self.target,write_seq=3))['accepted'])
 
+    def test_legacy_drive_retains_its_existing_idle_check_interval(self):
+        params=dict(vx=.05,vy=0,wz=0,watchdog_ms=100)
+        with patch('native_backend.time.monotonic',return_value=100.) as clock:
+            for offset in (0.,.06,.31):
+                clock.return_value=100.+offset
+                self.assertTrue(self.backend.call('chassis.drive',params)['accepted'])
+        self.assertEqual(2,self.backend.spatial.idle.call_count)
+        self.assertEqual(['Drive']*3,[method for method,_ in self.actions])
+
     def test_each_drive_refreshes_health_with_a_decreasing_timeout(self):
         self.sample()
         self.backend.call('chassis.servo_admit',self.admit)
