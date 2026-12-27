@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 
-from common.control import ControlSink, parse_descriptor
+from common.control import ControlSink, Verdict, parse_descriptor
 
 AXIS_NAMES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 DEFAULT_EXPECTED_HZ = 10.0
@@ -298,6 +298,7 @@ class G1LocoServoPlugin:
         self._applied = 0
         self._holds = 0
         self._refused = 0
+        self._dropped = 0
         self._sdk_errors = 0
         self._suppressed_translations = 0
         self._last_ret: int | None = None
@@ -506,6 +507,7 @@ class G1LocoServoPlugin:
                 "applied": self._applied,
                 "holds": self._holds,
                 "refused": self._refused,
+                "dropped": self._dropped,
                 "sdk_errors": self._sdk_errors,
                 "stop_fault": self._stop_fault,
                 "source": self._source,
@@ -735,7 +737,7 @@ class G1LocoServoPlugin:
             # request must not acquire ownership, even during a dry run.
             rejected = sink.validate(command, record_rejection=True)
             if rejected:
-                self._refuse(rejected.reason)
+                self._refuse(rejected.reason, verdict=rejected.verdict)
                 return
             if any(command["values"]) and _remaining_ms(command) < MIN_CMD_DURATION_MS:
                 self._refuse(f"指令或观测剩余不足 {MIN_CMD_DURATION_MS} ms")
@@ -749,18 +751,26 @@ class G1LocoServoPlugin:
                 self._command = None
             with self._lock:
                 apply_error = self._apply_error
-            if not outcome.applied or apply_error:
-                self._refuse(apply_error or outcome.reason)
+            if apply_error:
+                self._refuse(apply_error)
+                return
+            if not outcome.applied:
+                self._refuse(outcome.reason, verdict=outcome.verdict)
                 return
             with self._lock:
                 self._source = command["source"]
                 self._last_command = {"verdict": outcome.verdict.name, "reason": outcome.reason,
                                       "at": time.time(), "seq": command["seq"]}
 
-    def _refuse(self, reason):
+    def _refuse(self, reason, *, verdict: Verdict | None = None):
         with self._lock:
-            self._refused += 1
-            self._last_command = {"verdict": "REFUSED", "reason": reason, "at": time.time()}
+            # Routine drops still brake and rebase, but are not wiring faults.
+            if verdict is Verdict.DROPPED:
+                self._dropped += 1
+            else:
+                self._refused += 1
+            self._last_command = {"verdict": verdict.name if verdict else "REFUSED",
+                                  "reason": reason, "at": time.time()}
             need_brake = self._active_motion and not self._stop_fault
         if need_brake:
             self._hold()

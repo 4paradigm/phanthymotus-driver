@@ -47,6 +47,10 @@ RUN python3 -m pip install --no-cache-dir --no-deps "${PIN_WHEEL_URL}#sha256=${P
 ENV ROS_DOMAIN_ID=42
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 
+# Small 10-joint solves share an IPOPT process CPU budget. Start the
+# numerical libraries with one worker before Python loads either BLAS.
+ENV OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+
 COPY unitree_sdk2py/ /work/unitree_sdk2py/
 COPY resource/       /work/resource/
 COPY common/ /work/common/

@@ -13,6 +13,7 @@ def test_slow_decode_cannot_block_another_reader_or_hide_source_age():
     result = subprocess.run([sys.executable, __file__, 'reader'], capture_output=True,
                             text=True, timeout=15)
     assert result.returncode == 0, result.stdout + result.stderr
+    print(result.stdout, end='')
 
 
 def initialize():
@@ -26,26 +27,53 @@ def initialize():
     return sdk
 
 
+def tick_only_low_state():
+    """Prepare the constant motor data once for this publisher's one LowState."""
+    from unitree_sdk2py.idl.default import unitree_hg_msg_dds__LowState_
+    msg = unitree_hg_msg_dds__LowState_()
+    templates = {}
+
+    def serialize(*, use_version_2=None):
+        prefix, suffix = templates[use_version_2]
+        return prefix + msg.tick.to_bytes(4, sys.byteorder) + suffix
+
+    # CycloneDDS chooses the representation in DataWriter.write. Locate tick
+    # from the real IDL bytes, then check the whole frame with all four bytes
+    # changed. Never assume a CDR offset or share a layout between encodings.
+    for version in (None, False, True):
+        msg.tick = 0x01020304
+        packet = msg.serialize(use_version_2=version)
+        marker = msg.tick.to_bytes(4, sys.byteorder)
+        assert packet.count(marker) == 1
+        templates[version] = packet.split(marker, 1)
+        msg.tick = 0xFEFDFCFB
+        assert serialize(use_version_2=version) == msg.serialize(use_version_2=version)
+    # Only this instance has a fixed payload apart from the live tick.
+    msg.serialize = serialize
+    return msg
+
+
 def writer():
     from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowState_
-    from unitree_sdk2py.idl.default import unitree_hg_msg_dds__LowState_
     from unitree_sdk2py.idl.std_msgs.msg.dds_ import String_
     sdk = initialize()
     publisher = sdk.ChannelPublisher('rt/lowstate', LowState_)
     publisher.Init()
     callbacks = sdk.ChannelPublisher('test/sdk_callback', String_)
     callbacks.Init()
+    msg = tick_only_low_state()
     time.sleep(1)
     start = time.monotonic()
-    msg = unitree_hg_msg_dds__LowState_()
     count = 0
-    while time.monotonic()-start < 3:
+    per_second = [0, 0, 0]
+    while (elapsed := time.monotonic()-start) < 3:
         msg.tick = (time.monotonic_ns()//1_000_000) & 0xffffffff
         assert publisher.Write(msg)
         assert callbacks.Write(String_(str(msg.tick)))
         count += 1
+        per_second[int(elapsed)] += 1
         time.sleep(max(0., start+count*.001-time.monotonic()))
-    print(json.dumps({'count':count, 'last_tick':msg.tick}), flush=True)
+    print(json.dumps({'count': count, 'per_second': per_second, 'last_tick': msg.tick}), flush=True)
     time.sleep(.5)
     publisher.Close()
     callbacks.Close()
@@ -113,7 +141,14 @@ def reader():
             time.sleep(.01)
         stdout, stderr = producer.communicate(timeout=2)
         assert producer.returncode == 0, stderr
-        assert json.loads(stdout)['count'] > 2000
+        sent = json.loads(stdout)
+        print(json.dumps({'writer': sent, 'callbacks': len(callback_ages),
+                          'sdk_callbacks': len(sdk_callback_ages), 'samples': len(samples),
+                          'max_callback_ms': max(callback_ages, default=None),
+                          'max_sdk_ms': max(sdk_callback_ages, default=None),
+                          'max_source_ms': max((age for age, _ in samples), default=None),
+                          'max_arm_ms': max((age for _, age in samples), default=None)}), flush=True)
+        assert sent['count'] > 2000
         assert len(callback_ages) > 2000 and len(samples) > 100
         assert max(callback_ages) < 100, callback_ages
         assert decode_threads == {source._thread}

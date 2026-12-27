@@ -43,6 +43,14 @@
 
 `loco.stop_move` 即使收到未确认的伺服暂停回执，仍会继续独立停车。在底盘停车结果之外，检查 `servo_pause_error` 是否存在。若伺服已锁止，另一路停车成功也不解除锁止。
 
+`emergency_stop` 和旧版 `switch_mode` 选择同一急停模式时，暂停失败或抛错后仍调用
+`Damp`。分别检查 `servo_pause_error`、阻尼返回值 `ret` 和 `error`。阻尼请求成功不能证明
+伺服流已经停发或机器人已停稳。
+
+检查 `loco_servo.info` 时，`last.verdict=DROPPED` 表示过期、乱序等丢弃，单独累加
+`dropped`。`REJECTED` 是控制器明确拒绝，`REFUSED` 是本卡联锁等拒绝，后两者计入
+`refused`。先读 `last.reason` 定位原因。已有运动时，丢弃和拒绝仍执行原有制动保护。
+
 在 200 ms 指令和 500 ms 观测有效期下，非零帧的指令年龄最多 50 ms、观测年龄最多 350 ms。两项都按下发时刻判断。感知迟滞时可能反复制动，请通过 `info` 检查拒绝原因和状态。查询可能等候当前制动 RPC 返回，50 ms 为 SDK 配置超时，不能当成实际停稳时间。
 
 SDK 回执不能证明实际停稳。当前仅有离线结果，真实画布、传感器、首帧动作、制动时延、停车距离和底盘交接均待现场核实。
@@ -87,6 +95,11 @@ docker build --platform linux/arm64 \
 非 Docker 环境安装 requirements 前，也须先安装 CycloneDDS 0.10.5 库并设置 `CYCLONEDDS_HOME`；之后仍须按下一节安装带校验的定制 Pinocchio wheel。
 
 `ROS_BASE_IMAGE` 可指定 ROS 基础镜像，`PYPI_MIRROR` 可指定 Python 包索引。原有 `./build.sh unitree/g1` 入口保持可用，但该脚本会按 `.env` 配置推送镜像。
+
+镜像默认设置 `OPENBLAS_NUM_THREADS=1` 和 `OMP_NUM_THREADS=1`，在 Python 启动前生效。
+十关节逆运动学求解期间，多个数值计算线程会共同消耗进程 CPU 时间。单线程设置适用于
+容器内主进程及其子进程，不改宿主机的线程、功耗或调度配置。IPOPT 仍限制为 65 毫秒
+CPU 时间和 30 次迭代，超时或不收敛仍拒绝动作。部署时若覆盖这两个变量，需重新验证数值自检。
 
 ### 重新生成 Pinocchio wheel
 

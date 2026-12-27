@@ -83,19 +83,51 @@ def test_slew_from_rest_valid_zero_axis_then_stop():
     client.StopMove.assert_called_once()
 
 
-@pytest.mark.parametrize("fields", [
-    {"vx": 4.}, {"vx": True}, {"vx": float("nan")}, {"source": "another"},
-    {"seq": 1}, {"seq": -1}, {"ttl_ms": 301}, {"obs_stamp_ms": None},
-    {"obs_stamp_ms": 1}, {"stamp_ms": 10**15}, {"gripper": "bad"},
-    {"values": [0., 0., 1., 0., 0., 0.]},
+@pytest.mark.parametrize("fields, verdict", [
+    ({"vx": 4.}, "REJECTED"), ({"vx": True}, "REJECTED"), ({"vx": float("nan")}, "REJECTED"),
+    ({"source": "another"}, "REFUSED"), ({"seq": 1}, "DROPPED"), ({"seq": 0}, "DROPPED"),
+    ({"seq": -1}, "REFUSED"), ({"ttl_ms": 301}, "REJECTED"), ({"obs_stamp_ms": None}, "REJECTED"),
+    ({"obs_stamp_ms": 1}, "DROPPED"), ({"stamp_ms": 10**15}, "REJECTED"),
+    ({"gripper": "bad"}, "REFUSED"), ({"values": [0., 0., 1., 0., 0., 0.]}, "REJECTED"),
+    ({"priority": float("nan")}, "REJECTED"),
 ])
-def test_rejected_command_cannot_be_slew_clamped_into_motion(fields):
+def test_rejected_command_cannot_be_slew_clamped_into_motion(fields, verdict):
     card, client = open_card()
     card._on_message(frame())
     card._on_message(frame(**{"seq": 2, **fields}))
     assert client.SetVelocity.call_count == 1
     client.StopMove.assert_called_once()
-    assert card._info()["last"]["verdict"] == "REFUSED"
+    info = card.dispatch("info", {})
+    assert info["last"]["verdict"] == verdict and info["last"]["reason"]
+    assert info["refused"] == int(verdict != "DROPPED")
+    assert info["dropped"] == int(verdict == "DROPPED")
+
+
+def test_expiry_during_submit_keeps_drop_distinct_from_limit_rejection(wall, monkeypatch):
+    card, client = open_card()
+    card._on_message(frame(1))
+    submit = card._sink.submit
+
+    def delayed_submit(command):
+        wall.ms += 200
+        return submit(command)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(card._sink, "submit", delayed_submit)
+        card._on_message(frame(2))
+    info = card.dispatch("info", {})
+    assert info["last"]["verdict"] == "DROPPED" and "expired" in info["last"]["reason"]
+    assert (info["dropped"], info["refused"]) == (1, 0)
+    client.SetVelocity.assert_called_once()
+    client.StopMove.assert_called_once()
+    card._on_message(frame(2, vx=4.))
+    info = card.dispatch("info", {})
+    assert info["last"]["verdict"] == "REJECTED"
+    assert (info["dropped"], info["refused"]) == (1, 1)
+    client.SetVelocity.assert_called_once()
+    card._on_message(frame(2))
+    assert client.SetVelocity.call_count == 2
+    assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)
 
 
 @pytest.mark.parametrize("ret", [9, False, None, TimeoutError()])
@@ -365,6 +397,48 @@ def test_stop_move_reports_unconfirmed_servo_and_still_stops_backend(monkeypatch
     sdk.SetVelocity.assert_called_once()
 
 
+@pytest.mark.parametrize("action", ["emergency_stop", "switch_mode"])
+@pytest.mark.parametrize("ret", [0, 7, None, False, TimeoutError("damp timeout")])
+def test_emergency_reports_both_unconfirmed_pause_and_damp(monkeypatch, action, ret):
+    card, sdk = open_card()
+    card._on_message(frame())
+    sdk.StopMove.return_value = 9
+    client = Mock()
+    client.Damp.side_effect = [ret]
+    loco = attached_loco(monkeypatch, card, client)
+    args = {"mode": "emergency_stop"} if action == "switch_mode" else {}
+    result = loco.dispatch(action, args)
+    sdk.StopMove.assert_called_once()
+    client.Damp.assert_called_once_with()
+    assert result["mode"] == "emergency_stop"
+    assert result["servo_pause_error"]["servo"]["code"] == "STOP_UNCONFIRMED"
+    if isinstance(ret, Exception):
+        assert result["ret"] is None and "damp timeout" in result["error"]
+    elif type(ret) is int and ret == 0:
+        assert result["ret"] == 0 and "warning" in result and "error" not in result
+    else:
+        assert result["ret"] is ret and "Damp" in result["error"]
+    assert card.dispatch("resume", {})["code"] == "STOP_UNCONFIRMED"
+    card._on_message(frame(2))
+    sdk.SetVelocity.assert_called_once()
+
+
+@pytest.mark.parametrize("pause", [{"state": "paused"}, TimeoutError("pause timeout")])
+def test_emergency_damp_even_if_pause_raises(monkeypatch, pause):
+    card, client = Mock(), Mock()
+    card.dispatch.side_effect = [pause]
+    client.Damp.return_value = 0
+    loco = attached_loco(monkeypatch, card, client)
+    result = loco.dispatch("emergency_stop", {})
+    card.dispatch.assert_called_once_with("pause", {})
+    client.Damp.assert_called_once_with()
+    assert result["ret"] == 0 and result["mode"] == "emergency_stop"
+    if isinstance(pause, Exception):
+        assert "pause timeout" in result["servo_pause_error"]["error"]
+    else:
+        assert "servo_pause_error" not in result
+
+
 @pytest.mark.parametrize("ret", [False, None])
 def test_direct_stop_requires_integer_zero_after_confirmed_pause(monkeypatch, ret):
     card, _ = open_card()
@@ -516,7 +590,7 @@ def test_rejection_and_pause_preserve_sequence_until_explicit_restart(wall):
     owner = card._sink
     card._on_message(frame(10))
     card._on_message(frame(999, vx=4.))
-    assert card._info()["last"]["verdict"] == "REFUSED"
+    assert card._info()["last"]["verdict"] == "REJECTED"
     assert owner.stats()["counters"]["rejected"] == 1
     card._on_message(frame(11))
     assert client.SetVelocity.call_count == 2
@@ -572,7 +646,7 @@ def test_delayed_higher_sequence_in_transition_millisecond_is_rejected(wall, tra
         assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "ready"
     calls = list(client.method_calls)
     card._on_message(delayed)
-    assert card._info()["last"]["verdict"] == "REFUSED"
+    assert card._info()["last"]["verdict"] == "REJECTED"
     assert client.method_calls == calls
     wall.ms = int(wall.ms) + 1
     card._on_message(frame(2))
@@ -650,7 +724,7 @@ def test_huge_wire_integer_brakes_without_consuming_next_sequence(field):
     card, client = open_card()
     card._on_message(frame())
     card._on_message(frame(**{"seq": 2, field: 10 ** 350}))
-    assert card._info()["last"]["verdict"] == "REFUSED"
+    assert card._info()["last"]["verdict"] == ("REFUSED" if field == "seq" else "REJECTED")
     client.SetVelocity.assert_called_once()
     client.StopMove.assert_called_once()
     card._on_message(frame(2))
@@ -663,9 +737,10 @@ def test_observation_reserves_minimum_duration_and_stale_feedback_brakes(wall):
     card._on_message(frame(1, obs_stamp_ms=wall.ms - 350))
     assert client.SetVelocity.call_args.args[3] == .15
     card._on_message(frame(2, obs_stamp_ms=wall.ms - 351))
+    assert card._info()["last"]["verdict"] == "REFUSED"
     for age in (600, 900):
         card._on_message(frame(2, obs_stamp_ms=wall.ms - age))
-        assert card._info()["last"]["verdict"] == "REFUSED"
+        assert card._info()["last"]["verdict"] == "DROPPED"
     client.SetVelocity.assert_called_once()
     client.StopMove.assert_called_once()
     card._on_message(frame(2))
@@ -696,7 +771,7 @@ def test_wrong_protocol_neither_binds_source_nor_consumes_sequence(wrong):
     card, client = open_card()
     card._on_message(frame(100, source="other", **wrong))
     assert card._info()["source"] == ""
-    assert card._info()["last"]["verdict"] == "REFUSED"
+    assert card._info()["last"]["verdict"] == ("REJECTED" if "schema" in wrong else "REFUSED")
     client.SetVelocity.assert_not_called()
     card._on_message(frame(1))
     card._on_message(frame(2, **wrong))

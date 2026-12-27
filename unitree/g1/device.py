@@ -1614,6 +1614,27 @@ class LocoPlugin:
         from loco_servo import pause_loco_servo
         return pause_loco_servo(servo)
 
+    def _emergency_stop(self) -> dict:
+        # Damp is independent of both the current FSM and the servo handoff.
+        try:
+            pause_error = self._pause_loco_servo()
+        except Exception as exc:
+            pause_error = {"error": f"loco_servo 暂停失败：{exc}"}
+        result = {"mode": "emergency_stop", "ret": None}
+        try:
+            ret = self._client.Damp()
+        except Exception as exc:
+            result["error"] = f"Damp failed: {exc}"
+        else:
+            result["ret"] = ret
+            if type(ret) is int and ret == 0:
+                result["warning"] = "Emergency damp executed regardless of state"
+            else:
+                result["error"] = f"Damp failed or unconfirmed: code={ret}"
+        if pause_error:
+            result["servo_pause_error"] = pause_error
+        return result
+
     def is_base_available(self) -> dict:
         """Whether explicit loco is idle so loco_servo may safely own the base."""
         smart_motion = getattr(self, "_smart_motion", None)
@@ -1904,17 +1925,13 @@ class LocoPlugin:
             # Legacy: action == "switch_mode" with mode in args
             mode = action if action != "switch_mode" else args.get("mode", "")
 
+            if mode == "emergency_stop":
+                return self._emergency_stop()
+
             if mode != "get_current_mode":
                 error = self._pause_loco_servo()
-                if error and mode != "emergency_stop":
+                if error:
                     return error
-
-            # 阻尼 is the guaranteed fallback mode — the vendor doc states it can
-            # always be entered, so emergency_stop must not be gated on anything.
-            if mode == "emergency_stop":
-                ret = self._client.Damp()
-                return {"ret": ret, "mode": "emergency_stop",
-                        "warning": "Emergency damp executed regardless of state"}
 
             current_fsm, fsm_mode, src = self._read_fsm()
             if current_fsm < 0:
