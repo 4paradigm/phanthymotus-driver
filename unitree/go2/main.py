@@ -79,16 +79,21 @@ class _BaseControl:
         self.loco = loco
         self.blockers = blockers
         self.lock = threading.RLock()
-        self.generation = 0
         self.pending = 0
         self.closed = False
         self._handoff = None
 
+    def interrupt_handoff(self):
+        # Under the bundle lock. A cancelled transfer stays reserved until
+        # the caller returns, even if a brake finishes before the RPC does.
+        if self._handoff is not None:
+            self._handoff.set()
+
     @contextmanager
-    def _handoff_guard(self):
+    def _handoff_guard(self, token):
         # Check at enqueue and receipt. Never hold the lock across the RPC.
         with self.lock:
-            if self.closed or self._handoff != self.generation:
+            if self.closed or self._handoff is not token or token.is_set():
                 raise ValueError("交接已中断")
             yield
 
@@ -96,7 +101,7 @@ class _BaseControl:
         reserve = handoff or exclusive
         with self.lock:
             if emergency:
-                self.generation += 1
+                self.interrupt_handoff()
             elif self._handoff is not None:
                 return {"ret": -1, "state": "error", "message": "避障或原生导航请求进行中"}
             elif self.closed or (reserve and (self.pending or self.loco is not None and self.loco.motion_busy())):
@@ -108,9 +113,9 @@ class _BaseControl:
                 return result
             self.pending += 1
             if reserve:
-                self._handoff = self.generation
+                token = self._handoff = threading.Event()
         try:
-            return call(guard=self._handoff_guard) if handoff else call()
+            return call(guard=lambda: self._handoff_guard(token)) if handoff else call()
         finally:
             with self.lock:
                 self.pending -= 1

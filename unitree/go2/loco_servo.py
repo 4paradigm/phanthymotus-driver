@@ -119,6 +119,9 @@ class LocoServo:
         self._instance = None
         self._starting = False
         self._confirmation = None
+        # Invalidate in-flight checks and confirmations for this card only.
+        # Dry-run transitions must not cancel another owner's base transfer.
+        self._generation = 0
         self._control_generation = None
         self._executor = executor
         self._sdk = None
@@ -183,6 +186,8 @@ class LocoServo:
 
     def prepare_base_action(self, action, emergency):
         """Only arbitrate this card's own state, under the bundle lock."""
+        if emergency:
+            self._generation += 1
         if self._starting and not emergency:
             return {"ret": -1, "state": "error", "message": "正在检查伺服启动条件"}
         if not self._settings["dry_run"] and self._state in ("running", "error"):
@@ -261,7 +266,7 @@ class LocoServo:
             else:
                 if not self._allow_live:
                     raise ValueError("部署未允许实动，plugins.loco_servo.allow_live 默认关闭，仅可空跑")
-                binding = (self._base.generation, action, instance, topic, settings, control)
+                binding = (self._generation, action, instance, topic, settings, control)
                 if requesting:
                     if supplied or args.get("dry_run") is not False:
                         raise ValueError("申请时须明确 dry_run=false，不能附带旧确认")
@@ -278,7 +283,7 @@ class LocoServo:
                 self._check_ownership()
             self._starting = True
             self._interrupt.clear()
-            generation = self._base.generation
+            generation = self._generation
             sdk = self._sdk
 
         # Reserve activation without holding the emergency path across DDS
@@ -292,7 +297,7 @@ class LocoServo:
                 self._check_mode(sdk)
             with self._lock:
                 if (self._closed or self._base.closed or self._state != required or self._interrupt.is_set()
-                        or generation != self._base.generation):
+                        or generation != self._generation):
                     raise ValueError("启动或恢复已被中断")
                 if not settings["dry_run"]:
                     if time.monotonic() >= offer[1]:
@@ -304,7 +309,7 @@ class LocoServo:
                     self._subscribe(topic, settings)
                     self._instance = instance
                     self._control_generation = control
-                self._base.generation += 1
+                self._generation += 1
                 self._discard_queued()
                 self._state = "running"
                 return {"state": "ready" if action == "start" else "running",
@@ -345,7 +350,7 @@ class LocoServo:
                 return {"ok": True, **candidate}
             if action not in ("stop", "pause"):
                 return None
-            self._base.generation += 1
+            self._generation += 1
             self._interrupt.set()
             if self._state == "idle" or (action == "pause" and self._state != "running"):
                 return self._info()
@@ -464,9 +469,10 @@ class LocoServo:
 
     def _brake(self, *, damp=False, retry_generation=None):
         self._retry = None
-        self._base.generation += 1
+        self._generation += 1
         was_moving = self._stop_due or any(self._output)
         if self._stop_due:
+            self._base.interrupt_handoff()
             try:
                 reason = self.feedback.stop_block_reason
                 if not damp and reason:
@@ -532,7 +538,7 @@ class LocoServo:
                 if moving:
                     self._require_send_window(frame)
                 check_mode = moving and not self._settings["dry_run"]
-                generation = self._base.generation
+                generation = self._generation
             except (ValueError, TypeError, OverflowError, RecursionError) as exc:
                 self._refused += 1
                 self._last = {"verdict": "REJECTED", "reason": str(exc)}
@@ -548,7 +554,7 @@ class LocoServo:
                 mode_error = exc
         with self._lock:
             if (node is not self._node or self._state != "running" or self._interrupt.is_set()
-                    or generation != self._base.generation):
+                    or generation != self._generation):
                 return
             try:
                 if self._tick() or self._state != "running":
@@ -585,7 +591,7 @@ class LocoServo:
     def receive_fault(self, error):
         self._interrupt.set()
         with self._lock:
-            self._base.generation += 1
+            self._generation += 1
             if self._state == "running":
                 self._fail(f"ROS 收取指令失败，{type(error).__name__}")
 

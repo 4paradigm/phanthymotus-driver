@@ -1274,9 +1274,104 @@ def test_oa_release_cannot_race_an_older_pending_motion(rig):
     assert "obstacles_avoid" in r.info()["base_blockers"]
 
 
-@pytest.mark.parametrize("interrupt", ["stop_move", "remote", "none"])
-def test_oa_release_in_flight_excludes_motion_but_not_braking(rig, interrupt):
+@pytest.mark.parametrize("rig", ["watchdog"], indirect=True)
+@pytest.mark.parametrize("ttl", [200, 500])
+def test_oa_release_during_dry_run_watchdog(rig, ttl):
     r = rig
+    assert r.dispatch("start", input_topic=TOPIC)["state"] == "ready"
+    send(r, ttl_ms=ttl)
+    assert r.info()["dry_run_commands"] == 1 and any(r.info()["last_output"])
+    key = claim_oa(r)
+    proxy = r.app._rpc_proxy
+
+    def release(flag, *, guard):
+        with guard():
+            assert flag is False
+        # Hold the successful reply until the real watchdog thread handles
+        # the simulated lease expiry. Keep both independent samples fresh.
+        with r.card._lock:
+            r.clock.t += ttl
+            sample(r)
+        deadline = time.monotonic() + 1
+        while any(r.info()["last_output"]) and time.monotonic() < deadline:
+            time.sleep(.005)
+        return 0
+
+    proxy.OA_UseRemoteCommandFromApi.side_effect = release
+    result = oa(r, "release_control", claim_id=key)
+    status = r.info()
+    assert status["last_command"]["verdict"] == "DROPPED" and not any(status["last_output"])
+    assert result["ret"] == 0 and result["api_control"] is False, result
+    assert "obstacles_avoid" not in status["base_blockers"]
+    assert proxy.OA_UseRemoteCommandFromApi.call_count == 2
+    assert not r.module._clients.called and not proxy.StopMove.called and not proxy.Damp.called
+
+
+@pytest.mark.parametrize("event", ["start", "pause", "resume", "stop", "receive_fault"])
+@pytest.mark.parametrize("before_enqueue", [True, False])
+def test_oa_release_ignores_dry_run_lifecycle(rig, event, before_enqueue):
+    r = rig
+    if event != "start":
+        assert r.dispatch("start", input_topic=TOPIC)["state"] == "ready"
+        send(r)
+        if event == "resume":
+            assert r.dispatch("pause")["state"] == "paused"
+    key = claim_oa(r)
+    proxy = r.app._rpc_proxy
+    states = {"start": "running", "pause": "paused", "resume": "running",
+              "stop": "idle", "receive_fault": "error"}
+
+    def release(flag, *, guard):
+        if not before_enqueue:
+            with guard():
+                assert flag is False
+        if event == "receive_fault":
+            r.card.receive_fault(RuntimeError())
+        else:
+            r.dispatch(event, **({"input_topic": TOPIC} if event == "start" else {}))
+        if before_enqueue:
+            with guard():
+                assert flag is False
+        return 0
+
+    proxy.OA_UseRemoteCommandFromApi.side_effect = release
+    result = oa(r, "release_control", claim_id=key)
+    assert r.info()["state"] == states[event]
+    assert result["ret"] == 0 and result["api_control"] is False, result
+    assert proxy.OA_UseRemoteCommandFromApi.call_count == 2
+    assert not r.module._clients.called and not proxy.StopMove.called and not proxy.Damp.called
+
+
+def test_oa_release_interrupted_before_enqueue_keeps_reservation(rig):
+    r = rig
+    key = claim_oa(r)
+    proxy = r.app._rpc_proxy
+    enqueued = []
+
+    def release(flag, *, guard):
+        assert r.app.dispatch("loco", {"action": "stop_move"})["ret"] == 0
+        assert oa(r, "move", vx=.1)["ret"] == -1
+        with guard():
+            enqueued.append(flag)
+        return 0
+
+    proxy.OA_UseRemoteCommandFromApi.side_effect = release
+    result = oa(r, "release_control", claim_id=key)
+    assert not enqueued and proxy.StopMove.call_count == 1 and not proxy.OA_Move.called
+    assert result["ret"] == -1 and result["rpc_ret"] is None and "交接已中断" in result["message"]
+    assert "obstacles_avoid" in r.info()["base_blockers"]
+
+
+@pytest.mark.parametrize("interrupt,simulate", [
+    pytest.param(event, dry, id=("dry_" if dry else "") + event)
+    for dry in (False, True)
+    for event in ("stop_move", "duration_zero", "damp", "remote", "shutdown", "none")
+])
+def test_oa_release_in_flight_excludes_motion_but_not_braking(rig, interrupt, simulate):
+    r = rig
+    if simulate:
+        assert r.dispatch("start", input_topic=TOPIC)["state"] == "ready"
+        send(r)
     key = claim_oa(r)
     proxy = r.app._rpc_proxy
     entered, finish = threading.Event(), threading.Event()
@@ -1302,6 +1397,13 @@ def test_oa_release_in_flight_excludes_motion_but_not_braking(rig, interrupt):
         assert activate_live(r, "start", input_topic=TOPIC)["state"] == "error"
         if interrupt == "stop_move":
             assert r.app.dispatch("loco", {"action":"stop_move"})["ret"] == 0
+        elif interrupt == "duration_zero":
+            assert r.app.dispatch("loco", {"action":"move", "duration":0})["ret"] == 0
+        elif interrupt == "damp":
+            proxy.Damp.return_value = 0
+            assert r.app.dispatch("loco", {"action":"damp"})["ret"] == 0
+        elif interrupt == "shutdown":
+            r.app.stop_all()
         elif interrupt == "remote":
             sample(r, remote=bytearray([0,0,0,1] + [0]*36))
             sample(r)
@@ -1310,7 +1412,8 @@ def test_oa_release_in_flight_excludes_motion_but_not_braking(rig, interrupt):
         worker.join(1)
     assert not worker.is_alive() and not proxy.OA_Move.called and not proxy.Move.called
     assert proxy.OA_UseRemoteCommandFromApi.call_count == 2
-    assert proxy.StopMove.call_count == int(interrupt == "stop_move")
+    assert proxy.StopMove.call_count == int(interrupt in ("stop_move", "duration_zero"))
+    assert proxy.Damp.call_count == int(interrupt == "damp")
     if interrupt == "none":
         assert receipt["ret"] == 0 and receipt["api_control"] is False
     else:
@@ -1502,7 +1605,7 @@ def test_confirmation_bound_and_consumed_on_mismatch(rig, change):
     assert not r.module._clients.called and r.info()["state"] == "idle"
 
 
-@pytest.mark.parametrize("cancel", ["elapsed", "stop", "pause", "new", "override", "config"])
+@pytest.mark.parametrize("cancel", ["elapsed", "stop", "pause", "new", "override", "config", "stop_move"])
 def test_confirmation_invalidated_before_start(rig, cancel):
     r = rig
     sample(r)
@@ -1518,6 +1621,8 @@ def test_confirmation_invalidated_before_start(rig, cancel):
         override_pulse(r, elapsed=0)
     elif cancel == "config":
         r.dispatch("config", instance_id="operator", rotate_only=True)
+    elif cancel == "stop_move":
+        assert r.app.dispatch("loco", {"action": "stop_move"})["ret"] == 0
     else:
         r.dispatch(cancel)
     assert r.dispatch("start", **args)["state"] == "error"
