@@ -113,6 +113,8 @@ class TwistGate:
             raise ValueError("优先级无效")
         if message["seq"] < 0 or not source:
             raise ValueError("缺少来源或有效序号")
+        # Navi's _step_head uses the same six-axis twist schema and can
+        # omit format/descriptor. The producer then identifies it by _head.
         if source.endswith("_head"):
             raise ValueError("不能使用 Navi 头部速度帧")
         return True
@@ -185,6 +187,7 @@ class LocoServoCard:
         # config before the interrupt hook, even with a frame in flight.
         self.quick = threading.RLock()
         self.pausing = False
+        self.interrupt_epoch = 0
         self.worker_error = None
         self.topic = self.node = self.gate = self.token = None
         self.state = "idle"
@@ -198,6 +201,9 @@ class LocoServoCard:
         schema = action_schema({"info": ([], "查看空跑、控制源、限速、反馈与停车状态"),
                                 "pause": ([], "停车并暂停消费速度帧")}, {})
         schema["properties"]["action"]["enum"] += ["config", "start", "stop", "resume"]
+        schema["properties"]["input_topic"] = {
+            "type": "string", "pattern": "^(/[A-Za-z_][A-Za-z0-9_]*)+$",
+            "description": "由画布在启动时注入的唯一 control/velocity 绝对话题"}
         schema.update({"x-resource": list(CONTRACT.resources), "x-is-dangerous": True,
                        "x-hooks": {"on_interrupt_motion": {"action": "pause"},
                                    "on_interrupt_all": {"action": "pause"}}})
@@ -315,6 +321,7 @@ class LocoServoCard:
         if self.vendor.get("ok") is not True:
             self.state = "error"
             if self.gate:
+                self._cancel_frames()
                 with self.gate.condition:
                     self.gate.rebase()
                     self.gate.pending = None
@@ -405,9 +412,15 @@ class LocoServoCard:
     def _cancel_frames(self):
         # A pause can arrive while a frame is waiting for the shared vendor
         # pipe. Invalidate it before waiting for the dispatch lock.
-        gate = self.gate
-        if gate:
-            gate.cancelled.set()
+        with self.quick:
+            # A start blocked in subscribe/open does not have a gate yet.
+            self.interrupt_epoch += 1
+            gate = self.gate
+            if gate:
+                gate.cancelled.set()
+                if self.token:
+                    # The child may be publishing while its IPC call is pending.
+                    self.link.cancel()
 
     def _close(self, state):
         with self.quick:
@@ -445,7 +458,15 @@ class LocoServoCard:
             self._cancel_frames()
         instance = args.get("instance_id", "")
         with self.quick:
+            start_epoch = self.interrupt_epoch
             if not isinstance(instance, str) and action != "stop":
+                return {"state": "error", "message": "实例编号无效"}
+            if action in ("config", "start") and (action == "config" or "instance_id" in args):
+                if not instance or instance != instance.strip():
+                    return {"state": "error", "message": "请在画布上配置并启动同一卡片，实例编号不能为空或带首尾空格"}
+            if action == "start" and not instance and any(s and not s[0] for s in self.settings.values()):
+                return {"state": "error", "message": "有实机配置待启动，请使用同一卡片的实例编号"}
+            if action in ("info", self.PREFIX) and instance and instance != instance.strip():
                 return {"state": "error", "message": "实例编号无效"}
             if action == "config":
                 return self._config(instance, args)
@@ -495,16 +516,18 @@ class LocoServoCard:
                 self.token = uuid4().hex
                 if not self._request("open"):
                     failure = self.vendor
-                    if failure.get("state") != "unknown":
+                    if failure.get("state") != "unknown" and not failure.get("close_required"):
                         self.token = None
                     self._close("error")
                     return {**self._status(), "state": "error", "message": failure.get("message", "厂家连接未就绪"),
                             "vendor": failure}
             # Include the entire activation millisecond in the discarded window.
-            if self.pausing:
-                return {"state": "error", "message": "启动已被暂停请求中断"}
-            gate.sink.rearm(min_stamp_ms=int(time.time() * 1000) + 1)
-            self.gate, self.topic, self.state = gate, topic, "running"
+            with self.quick:
+                if self.pausing or self.interrupt_epoch != start_epoch:
+                    # The interrupting stop/pause owns cleanup as soon as we release self.lock.
+                    return {"state": "error", "message": "启动已被停车请求中断"}
+                gate.sink.rearm(min_stamp_ms=int(time.time() * 1000) + 1)
+                self.gate, self.topic, self.state = gate, topic, "running"
             if self.token:
                 try:
                     threading.Thread(target=self._forward, args=(gate,), name="q1_servo_ipc", daemon=True).start()

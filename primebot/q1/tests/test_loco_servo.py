@@ -1024,3 +1024,276 @@ def test_unproven_close_keeps_interlock(clock, invalid):
         result = link.request("servo", ("one", "close", {}), .02)
         assert not result.get("ok") and not link.reserve_teaching("early")
         assert link._servo_fault and not link.request("servo", ("two", "open", {}), .3)["ok"]
+
+
+def test_vendor_cadence_preserves_absolute_lease(clock):
+    engine, _, _ = run_live()
+    original = engine.expires
+    output = []
+    engine.io.publish.side_effect = lambda v: output.append((clock[0], v))
+    for ms in range(1, 200):
+        clock[0] = 100 + ms / 1000
+        engine.tick()
+    assert 9 <= len(output) <= 19
+    assert all(v == (.2, 0., 0.) for t, v in output)
+    assert all(.010 <= b[0] - a[0] <= .020 for a, b in zip(output, output[1:]))
+    assert engine.expires == original
+    clock[0] = original
+    engine.tick()
+    assert output[-1] == (original, (0., 0., 0.))
+    assert not engine.registered
+    clock[0] += .05
+    engine.tick()
+    assert output[-1][0] == original
+
+
+def test_vendor_stall_skips_missed_periods_and_close_preempts_repeat(clock):
+    engine, _, _ = run_live()
+    engine.io.publish.reset_mock()
+    clock[0] += .105
+    for _ in range(4):
+        engine.tick()
+    engine.io.publish.assert_called_once_with((.2, 0., 0.))
+    clock[0] += .032
+    assert send(engine, "close")["state"] == "stopping"
+    assert [c.args[0] for c in engine.io.publish.call_args_list] == [(.2, 0., 0.), (0., 0., 0.)]
+
+
+@pytest.mark.parametrize("fault", ["owner", "odom", "battery", "held", "cancel", "lease_during_check"])
+def test_vendor_repeat_rechecks_safety_after_wait(clock, fault):
+    engine, state, owner = run_live()
+    engine.io.publish.reset_mock()
+    clock[0] += .025
+    if fault == "owner":
+        owner.name = "rc"
+    if fault == "odom":
+        engine.odom = None
+    if fault == "battery":
+        engine.battery = None
+    if fault == "held":
+        state.held_state.hand_held = 0
+    if fault == "cancel":
+        engine.cancelled = threading.Event()
+        engine.cancelled.set()
+    if fault == "lease_during_check":
+        check = engine.check
+        def delayed(*args):
+            check(*args)
+            clock[0] = engine.expires
+        engine.check = delayed
+    engine.tick()
+    engine.io.publish.assert_called_once_with((0., 0., 0.))
+    assert not engine.registered and not send(engine, seq=3)["ok"]
+
+
+def test_vendor_no_reissue_before_claim_or_after_partial_stop(clock):
+    engine, _, owner = sample()
+    assert send(engine, "open")["ok"]
+    assert send(engine)["state"] == "priming"
+    clock[0] += .05
+    engine.tick()
+    assert all(not any(c.args[0]) for c in engine.io.publish.call_args_list)
+    owner.name, owner.priority, owner.timeout = SOURCE, PRIORITY, 300
+    assert send(engine, seq=2)["ok"]
+    clock[0] += .001
+    assert send(engine, seq=3, values=(0., 0., 0., 0., 0., .2))["published"] == [0., 0., .2]
+    engine.io.publish.reset_mock()
+    clock[0] += .025
+    engine.tick()
+    engine.io.publish.assert_called_once_with((0., 0., .2))
+
+
+def test_vendor_rechecks_lease_after_blocked_publish(clock):
+    engine, _, _ = run_live()
+    def blocked(velocity):
+        if any(velocity):
+            clock[0] = engine.expires
+    engine.io.publish = Mock(side_effect=blocked)
+    clock[0] += .02
+    engine.tick()
+    assert [c.args[0] for c in engine.io.publish.call_args_list] == [(.2, 0., 0.), (0., 0., 0.)]
+    assert not engine.registered and engine.fault
+
+
+def test_unknown_add_does_not_delete_or_obscure_input_name(clock):
+    engine, _, _ = sample()
+    assert send(engine, "open")["ok"]
+    engine.io.register.side_effect = ValueError("state=UNKNOWN(0)")
+    result = send(engine)
+    assert SOURCE in result["stop_fault"] and "UNKNOWN" in result["stop_fault"]
+    assert "DELETE" in result["stop_fault"] and "核实" in result["stop_fault"]
+    assert not send(engine, "close")["ok"]
+    engine.io.register.assert_called_once()
+    engine.io.publish.assert_not_called()
+
+
+def test_wired_topic_schema_and_empty_instance_are_explicit(clock):
+    card = LocoServoCard(Mock(), Mock(), True)
+    card._subscribe = Mock()
+    schema = card.get_tool()["inputSchema"]
+    assert schema["properties"]["input_topic"]["type"] == "string"
+    assert set(schema["x-action-params"]) == {"info", "pause"}
+    for instance in ("", "  ", " one"):
+        assert card.dispatch("config", {"instance_id": instance, "dry_run": False})["state"] == "error"
+        assert card.dispatch("start", {"instance_id": instance, "input_topic": TOPIC})["state"] == "error"
+    prepare_live(card)
+    assert card.dispatch("start", {"input_topic": TOPIC})["state"] == "error"
+    card._subscribe.assert_not_called()
+    card.link.request.assert_not_called()
+
+
+def test_queued_vendor_target_and_published_sequence_are_separate(clock):
+    engine, _, _ = run_live()
+    engine.io.publish.reset_mock()
+    clock[0] += .001
+    result = send(engine, seq=3, values=(.4, 0., 0., 0., 0., 0.))
+    assert result["command"]["seq"] == 3 and result["published_command"]["seq"] == 2
+    assert result["published"] == [.2, 0., 0.] and 0 < engine.poll_timeout(.02) < .02
+    clock[0] += .02
+    engine.tick(allow_publish=False)
+    engine.io.publish.assert_not_called()
+    assert engine.poll_timeout(.02) == 0
+    engine.tick()
+    engine.io.publish.assert_called_once_with((.4, 0., 0.))
+    assert engine.status()["published_command"]["seq"] == 3
+
+
+def test_link_cancel_stops_vendor_before_next_ipc_and_survives_rejected_open(clock):
+    link = VendorLink(93)
+    engine, _, owner = sample()
+    engine.cancelled = link._cancel
+    session = LinkSession(Mock(), link._route, engine.motion, servo=engine)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        link._conn = Mock(send=lambda packet: worker.submit(session.handle, *packet))
+        link._ready = True
+        link.cancel()
+        owner.name = "rc"
+        assert not link.request("servo", ("one", "open", {}), .3)["ok"]
+        assert link._cancel.is_set()
+        owner.name = ""
+        assert link.request("servo", ("one", "open", {}), .3)["ok"]
+        assert not link._cancel.is_set()
+        frame = dict(values=(.2, 0., 0., 0., 0., 0.), expires=100.2, source="navi")
+        assert link.request("servo", ("one", "frame", dict(frame, seq=1)), .3)["state"] == "priming"
+        owner.name, owner.priority, owner.timeout = SOURCE, PRIORITY, 300
+        assert link.request("servo", ("one", "frame", dict(frame, seq=2)), .3)["ok"]
+        link.cancel()
+        clock[0] += .025
+        session.tick()
+        assert [c.args[0] for c in engine.io.publish.call_args_list] == [(0., 0., 0.), (.2, 0., 0.), (0., 0., 0.)]
+        assert not engine.registered and not link.reserve_teaching("not-still")
+        assert link.request("servo", ("one", "close", {}), .3)["state"] == "stopping"
+
+
+def test_close_preempts_due_emit_and_no_reissue_on_stale_feedback(clock):
+    engine, _, _ = run_live()
+    engine.io.publish.reset_mock()
+    clock[0] += .025
+    engine.motion.sample = (clock[0] - .501, engine.motion.sample[1])
+    engine.tick()
+    engine.io.publish.assert_called_once_with((0., 0., 0.))
+    assert engine.fault and "过期" in engine.fault
+
+
+def test_interrupt_while_vendor_open_in_flight_prevents_add(clock):
+    link = VendorLink(93)
+    engine, _, _ = sample()
+    engine.cancelled = link._cancel
+    session = LinkSession(Mock(), link._route, engine.motion, servo=engine)
+    entered, release = threading.Event(), threading.Event()
+    with ThreadPoolExecutor(max_workers=2) as worker:
+        def transmit(packet):
+            if packet[2][1] == "open":
+                entered.set()
+                assert release.wait(1)
+            worker.submit(session.handle, *packet)
+        link._conn, link._ready = Mock(send=transmit), True
+        link.cancel()  # Stale interrupt and new interrupt share the same event.
+        opening = worker.submit(link.request, "servo", ("one", "open", {}), .5)
+        try:
+            assert entered.wait(1)
+            link.cancel()
+        finally:
+            release.set()
+        reply = opening.result(timeout=1)
+        frame = dict(values=(.2, 0., 0., 0., 0., 0.), expires=100.2, source="navi", seq=1)
+        result = link.request("servo", ("one", "frame", frame), .3)
+        engine.io.register.assert_not_called()
+        engine.io.publish.assert_not_called()
+        assert reply["ok"] is False and reply["close_required"] and not result.get("ok")
+        assert link._cancel.is_set() and not link.reserve_teaching("during-open")
+        assert link.request("servo", ("one", "close", {}), .3)["state"] == "idle"
+
+
+def test_other_body_interrupt_during_open_releases_unused_child(clock):
+    link = VendorLink(93)
+    engine, _, _ = sample()
+    engine.cancelled = link._cancel
+    session = LinkSession(Mock(), link._route, engine.motion, servo=engine)
+    card = LocoServoCard(Mock(), link, True)
+    card._subscribe = Mock()
+    calls = []
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        def transmit(packet):
+            calls.append(packet[2][1])
+            if packet[2][1] == "open":
+                link.cancel()
+            worker.submit(session.handle, *packet)
+        link._conn, link._ready = Mock(send=transmit), True
+        reply = start_live(card)
+        assert reply["state"] == "error" and not reply["live_session_reserved"]
+        assert calls == ["open", "close"] and link._cancel.is_set()
+        assert not engine.busy and link._servo_session is None
+        engine.io.register.assert_not_called()
+        engine.io.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["stop", "shutdown", "pause"])
+def test_interrupt_during_card_open_never_activates_subscription(clock, action):
+    card = LocoServoCard(Mock(), Mock(), True)
+    node = Mock()
+    card._subscribe = lambda *_: setattr(card, "node", node)
+    entered, release, interrupted = threading.Event(), threading.Event(), threading.Event()
+    cancel = card._cancel_frames
+
+    def interrupt():
+        cancel()
+        interrupted.set()
+
+    def request(kind, packet, timeout, **options):
+        if packet[1] == "open":
+            entered.set()
+            assert release.wait(1)
+            return {"ok": True, "state": "running"}
+        return {"ok": True, "state": "idle"}
+
+    card._cancel_frames = interrupt
+    card.link.request.side_effect = request
+    card._forward = Mock()
+    with ThreadPoolExecutor(max_workers=2) as worker:
+        opening = worker.submit(start_live, card)
+        try:
+            assert entered.wait(1)
+            stopping = worker.submit(card.stop) if action == "shutdown" else worker.submit(card.dispatch, action, {})
+            assert interrupted.wait(1)
+        finally:
+            release.set()
+        result = opening.result(timeout=1)
+        stopping.result(timeout=1)
+    assert result["state"] == "error"
+    assert wait_status(card, "idle")["live_session_reserved"] is False
+    assert [c.args[1][1] for c in card.link.request.call_args_list] == ["open", "close"]
+    card._forward.assert_not_called()
+    node.destroy_node.assert_called_once()
+
+
+def test_cancel_or_expiry_during_add_only_releases_acknowledged_claim(clock):
+    engine, _, _ = sample()
+    assert send(engine, "open")["ok"]
+    def register(add, deadline):
+        if add:
+            clock[0] = deadline
+    engine.io.register.side_effect = register
+    assert not send(engine)["ok"]
+    assert [c.args[0] for c in engine.io.register.call_args_list] == [True, False]
+    engine.io.publish.assert_called_once_with((0., 0., 0.))

@@ -18,7 +18,7 @@ sys.path.insert(0, str(HERE.parents[1]))
 from common.vendor_runtime import DriverBundle, DualDomainROS2
 from loco_servo import LocoServoCard
 from motion import MotionController
-from servo_motion import ServoMotion, SOURCE
+from servo_motion import BOTH_NOT_HELD, MOVING, STABLE, ServoMotion, SOURCE
 
 
 def wait_until(predicate):
@@ -49,13 +49,17 @@ def test_core_subscriber_and_vendor_commands():
     state.action_info.action_desc = "BIPED_WALK_RUN"
     state.action_info.status.value = 100
     state.form_state.current_form = 2
-    state.held_state.hand_held = 1
-    state.fsm_state.current_state = 2
+    assert state.held_state.BOTH_NOT_HELD == BOTH_NOT_HELD == 1
+    assert state.fsm_state.STABLE == STABLE == 2 and state.fsm_state.MOVING == MOVING == 3
+    state.held_state.hand_held = BOTH_NOT_HELD
+    state.fsm_state.current_state = STABLE
     odom = Odometry()
     odom.header.frame_id, odom.child_frame_id = "odom", "base_link"
     odom.pose.pose.orientation.w = 1.
     battery = Bms(remaining_capacity_percentage=75, status=4)
     records = []
+    writes = []
+    unknown_add = False
 
     def on_call(request, response):
         if isinstance(request, GetMcAction.Request):
@@ -65,9 +69,14 @@ def test_core_subscriber_and_vendor_commands():
             if isinstance(request, GetCurrentInputSource.Request):
                 response.input_source = state.input_source
             elif request.action.value == McInputAction.INPUTACTION_ADD:
+                writes.append("ADD")
+                if unknown_add:
+                    response.response.state.value = CommonState.UNKNOWN
+                    return response
                 state.input_source = request.input_source
             else:
                 assert request.action.value == McInputAction.INPUTACTION_DELETE
+                writes.append("DELETE")
                 time.sleep(.18)  # A successful release can take more than 100 ms.
                 state.input_source.name = ""
         return response
@@ -113,9 +122,42 @@ def test_core_subscriber_and_vendor_commands():
             wait_until(lambda: len(records) >= seq)
         assert records == [(SOURCE, 0., 0., 0.), (SOURCE, .2, 0., -.2),
                            (SOURCE, 0., 0., -.2), (SOURCE, 0., 0., 0.)]
+        # A new Core frame, then four real DDS publications from the vendor clock
+        # without any further Core command. The original absolute expiry survives.
+        time.sleep(.06)
+        now = int(time.time() * 1000)
+        pub.publish(String(data=json.dumps(dict(schema="motus.control/1", mode="twist", dof=6,
+                                                stamp_ms=now, obs_stamp_ms=now, ttl_ms=300,
+                                                source="mcp__actucore__navi", seq=5,
+                                                values=[.2, 0., 0., 0., 0., 0.]))))
+        wait_until(lambda: len(records) >= 5)
+        assert call("info")["vendor"]["published_command"]["seq"] == 5
+        expiry = engine.expires
+        for _ in range(4):
+            time.sleep(engine.poll_timeout(.02))
+            engine.tick()
+        wait_until(lambda: len(records) >= 9)
+        assert records[4:] == [(SOURCE, .2, 0., 0.)] * 5 and expiry == engine.expires
         result = call("stop")
         assert result["state"] == "stopping" and result["dry_run"] and result["live_session_reserved"]
         assert not result["vendor"]["stop_fault"] and state.input_source.name == ""
+        wait_until(lambda: len(records) >= 10)
+        assert records[-1] == (SOURCE, 0., 0., 0.) and writes == ["ADD", "DELETE"]
+        # Exercise an ambiguous ADD with the concrete generated service type.
+        # A separate test lease starts without a source or any motor command.
+        unknown_add = True
+        probe = ServoMotion(controller, engine.io)
+        stamp = robot.get_clock().now().to_msg()
+        odom.header.stamp = state.header.stamp = battery.header.stamp = stamp
+        controller.observe(state)
+        probe.observe_battery(battery)
+        probe.observe_odom(odom)
+        assert probe.handle("probe", "open", {}, time.monotonic() + 1)["ok"]
+        payload = {"values": (.2, 0., 0., 0., 0., 0.), "expires": time.monotonic() + .3}
+        denied = probe.handle("probe", "frame", payload, time.monotonic() + 1)
+        assert not denied["ok"] and "UNKNOWN(0)" in denied["stop_fault"] and SOURCE in denied["stop_fault"]
+        assert not probe.handle("probe", "close", {}, time.monotonic() + 1)["ok"]
+        assert writes == ["ADD", "DELETE", "ADD"] and len(records) == 10
     finally:
         bundle.stop_all()
         controller.close()

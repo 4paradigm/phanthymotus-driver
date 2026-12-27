@@ -111,6 +111,8 @@ with `loco_state` and reconnect its display stream.
 1. 在主驱动的画布中添加 `loco_state`、Navi 和 `loco_servo`。将 `loco_state` 的
    `state/odom` 接到 Navi，将 Navi 的 **cmd（端口 0，control/velocity）** 单独接到
    本卡。不要接摄像头、head_cmd 或第二路速度。按 Navi 要求另接视觉检测与深度数据。
+   画布从这条线填写 `input_topic`。配置和启动应使用同一卡片的非空 `instance_id`，
+   不要把实例编号写成空字符串。未提供实例的旧调用只支持无实机配置的空跑。
    本机头部单目视频本身不提供深度。未接深度时，Navi 会报告只支持转向。
 2. 在本卡画布配置中保留 `dry_run=true`、`confirm=false` 并启动。检查 `info` 的
    `input_topic`、`control_interface`、`last_command`、`target` 和 `sink`。
@@ -134,7 +136,13 @@ with `loco_state` and reconnect its display stream.
    不切模式、不起立、不解急停。首次有效非零帧只用来注册独立低优先级信源并发零握手，
    不缓存该目标。下一帧还需原厂服务与运控反馈一致确认控制权，才能发非零速度。
    运行期间与定时移动、相对移动、腰部、预设动作、录制回放互斥。
-5. 检查 `info.vendor` 的 `command`、`published` 和 `feedback.axes`。前两项记录指令及发布值，
+   只有 `CommonState.SUCCESS` 且响应码为零才算厂家确认。`UNKNOWN(0)` 不能证明注册成功。
+   如果 `ADD` 结果不明或同名信源 `phanthymotus_q1_navi` 活动，停止测试。保存
+   `message`、`vendor.stop_fault` 中的信源名和服务回执，交由现场授权人员核实原会话是否
+   仍活动、是否残留注册及物理停稳状态。卡片不会抢占或自动删除无法证明归属的信源。
+5. 检查 `info.vendor` 的 `command`、`published_command`、`published` 和 `feedback.axes`。
+   `command` 记录最近交给厂家进程的指令，`published_command` 标识实际发布所用的指令，
+   `published` 是发布值。新目标等待下个周期时，两条指令的序号可能不同。
    实测速度来自 `/odom`。控制权丢失、状态异常或租期耗尽时请求零速并释放信源。
    先看 `stopping`，再查 `info.vendor.standstill_confirmed`。运控与里程计各自的源时间和接收时间
    必须在停车后都覆盖连续 0.6 秒静止。重复样本不延长静止时长，乱序或过期会打断计时。
@@ -155,7 +163,7 @@ with `loco_state` and reconnect its display stream.
   `base_link` 六轴 `[vx, vy, vz, wx, wy, wz]`。前进、左移各限 ±0.5 m/s，
   左转限 ±1 rad/s，另外三轴固定为零。沿用 `loco` 的最小非零指令 0.2 和轴向上限，
   每步至多增加一个最小指令，反转先消除旧方向残余。这些是软件限制，实际步态死区尚未标定。
-  建议 10 Hz，最大步进频率 20 Hz，指令最长 300 ms、观测最长 500 ms，跨进程不续期。
+  Navi 输入建议 10 Hz，最大步进频率 20 Hz，指令最长 300 ms、观测最长 500 ms，跨进程不续期。
   启动或恢复就绪后的下一毫秒起才接收新指令。拒收 Navi 头部帧、显式冲突的轴序、坐标系或单位。
   实控帧由独立线程转交厂家进程。最多保留一条待转交指令，优先保留停车，发送前重新校验。
   跨来源竞争待发位置时，用不连接设备的共享控制库快照试算，不占用真实序号或控制权。
@@ -163,6 +171,18 @@ with `loco_state` and reconnect its display stream.
   清理订阅并请求关闭会话，检查 `message` 和 `vendor` 判断错误原因及停车状态。
   请求停车时先尝试发布零速，再释放信源。释放最多等待 1 秒服务发现和 2 秒响应，
   这段等待不会延长非零指令的有效期。
+- [锁定版 Q1 SDK 1.1.8.0](https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/agibot/q1-sdk-v1.1.8.0.zip)
+  的 `docs/zh/接口说明.md` 第 2.1.1.3 节要求向 `/aima/mc/locomotion/velocity` 发布
+  50–100 Hz 的连续速度。握手及控制权确认后，厂家进程按标称 60 Hz 调度，
+  给 50 Hz 下限留出调度余量。每次重发都要核实最新有效运控状态中的控制权、模式、
+  姿态、里程计、电池、取消信号和原指令期限。到期或失权即请求停车。全停和分轴归零
+  优先处理，错过的周期不追发。实际发包间隔和丢帧时的制动行为仍需在真机测量。
+  第 2.1.1.4 节列出的 1000 ms 是内置信源默认脱锁超时。卡片自定义信源请求 300 ms，
+  与最长指令期限一致，约为 10 Hz 的三个周期。会核实厂家回显。实际可用时长还受
+  Navi 帧的 `ttl_ms` 和观测剩余期限约束，取更短者。周期发布不会重置这些期限。
+- 随包消息 `motion_msgs/McHandHeldState.msg` 定义 `BOTH_NOT_HELD=1`，
+  同时要求 `is_held=false`。`motion_msgs/McFsmState.msg` 定义 `STABLE=2`、
+  `MOVING=3`。申请控制和确认停稳只接受前者。尚未实测固件是否按这些定义上报。
 - [《启元 Q1 探索版用户手册》](https://www.qyro.com/download-file.html?id=18) 第 18 页给出
   站立尺寸 88 × 39 × 18 cm。按静态外接矩形声明半宽 0.195 m、半长 0.09 m，
   标为 `estimate`。步态摆动、转身范围与外设仍需现场核对。手册第 14、44 页与

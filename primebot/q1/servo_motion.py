@@ -9,6 +9,12 @@ SOURCE = "phanthymotus_q1_navi"
 PRIORITY = 20  # SDK secondary development range 20–39, below rc/vr/app_proxy.
 RELEASE_TIMEOUT = 3.  # As in motion.call: up to 1 s discovery and 2 s for a response.
 ZERO = (0., 0., 0.)
+# SDK v1.1.8.0 §2.1.1.3 specifies 50–100 Hz for the vendor publisher.
+# A 60 Hz target leaves scheduling margin. Never extrapolate past a lease.
+VENDOR_HZ = 60
+PERIOD = 1 / VENDOR_HZ
+# Bundled motion_msgs/McHandHeldState.msg and McFsmState.msg.
+BOTH_NOT_HELD, STABLE, MOVING = 1, 2, 3
 # Constant velocities at these limits would accumulate 5 mm per axis / 1°
 # during the quiet window. This is a software tolerance, not a sensor floor.
 QUIET_S = .6
@@ -38,8 +44,9 @@ def age(sample, name, maximum, report=None):
 
 class NativeIO:
     """A bounded read/claim/release path on the existing idle motion controller."""
-    def __init__(self, motion):
+    def __init__(self, motion, guard):
         from aimdk_msgs.srv import GetCurrentInputSource, GetMcAction, SetMcInputSource
+        self.guard = guard
         self.motion = motion
         self.action, self.owner, self.source = GetMcAction, GetCurrentInputSource, SetMcInputSource
         self.current = motion.node.create_client(GetCurrentInputSource, "/aimdk_5Fmsgs/srv/GetCurrentInputSource")
@@ -57,8 +64,10 @@ class NativeIO:
             else:
                 from aimdk_msgs.msg import CommonState
                 status = reply.response
+                value = status.state.value
+                label = "UNKNOWN(0)" if value == CommonState.UNKNOWN else str(value)
                 require(status.header.code == 0 and status.state.value == CommonState.SUCCESS,
-                        f"{client.srv_name} 未确认成功，状态 {status.state.value}")
+                        f"{client.srv_name} 未确认成功 code={status.header.code} state={label} reason={status.state.reason}")
             return reply
         finally:
             if not future.done():
@@ -92,6 +101,8 @@ class NativeIO:
 
     def publish(self, velocity):
         self.require_subscriber()
+        if velocity != ZERO:
+            self.guard()
         self.motion.publish(velocity, source=SOURCE)
 
 
@@ -107,18 +118,21 @@ def check_owner(owner, active):
         require((owner.name, owner.priority, owner.timeout) == (SOURCE, PRIORITY, WATCHDOG_MS),
                 f"未确认本次控制权，当前输入源 {owner.name!r}")
     else:
+        require(owner.name != SOURCE, f"信源 {SOURCE} 仍在活动，须现场核实控制权和原会话，禁止自动 DELETE")
         require(owner.name == "", f"其他输入源 {owner.name!r} 仍持有底盘")
 
 
 class ServoMotion:
-    def __init__(self, motion, io=None):
+    def __init__(self, motion, io=None, *, cancelled=None):
         self.motion = motion
-        self.io = io or NativeIO(motion)
+        self.io = io or NativeIO(motion, self.guard)
+        self.cancelled = cancelled
         self.odom = self.battery = None
         self.session = self.fault = self.stop_fault = None
         self.registered = self.priming = False
         self.velocity = None
         self.expires = 0.
+        self.target = self.next_publish = self.published_command = None
         self.feedback = {}
         self.last = {}
         self.braking = self.brake_stamp_ns = self.last_closed = None
@@ -173,9 +187,9 @@ class ServoMotion:
         roll, pitch = state.posture.roll, state.posture.pitch
         require(math.isfinite(roll) and math.isfinite(pitch) and math.cos(roll) * math.cos(pitch) > .85,
                 "机身未直立")
-        require(state.motion_status.player_state.value == 0 and state.held_state.hand_held == 1
+        require(state.motion_status.player_state.value == 0 and state.held_state.hand_held == BOTH_NOT_HELD
                 and not state.held_state.is_held, "姿态动作、牵手或牵手状态未知")
-        require(state.fsm_state.current_state in ((2,) if stationary else (2, 3)), "运控状态机未就绪")
+        require(state.fsm_state.current_state in ((STABLE,) if stationary else (STABLE, MOVING)), "运控状态机未就绪")
         require(not stationary or not state.is_moving, "机器人仍在移动")
         if owner is not None:
             check_owner(state.input_source, owner)
@@ -187,6 +201,7 @@ class ServoMotion:
         require(known and not warnings, "电池状态不允许移动 " + "、".join(warnings))
 
     def stop(self, reason=None):
+        self.target = self.next_publish = None
         self.fault = self.fault or reason
         if self.registered:
             errors = []
@@ -194,6 +209,7 @@ class ServoMotion:
                 try:
                     self.io.publish(ZERO)
                     self.velocity = ZERO
+                    self.published_command = None
                 except Exception as exc:
                     if isinstance(exc, ConnectionError):
                         self.transport_error = str(exc)
@@ -232,11 +248,36 @@ class ServoMotion:
         return (min(ends) - max(starts) >= int(QUIET_S * 1e9)
                 and min(latest) - max(arrivals) >= QUIET_S)
 
-    def tick(self):
+    def guard(self):
+        require(self.session and self.registered and not self.fault and not self.stop_fault, "速度会话已关闭或故障")
+        require(self.cancelled is None or not self.cancelled.is_set(), "速度发送已取消")
+        require(time.monotonic() < self.expires, "速度或观测过期，已请求停车，须停止后重新启动")
+
+    def poll_timeout(self, maximum):
+        if not self.registered:
+            return maximum
+        wake = min(self.expires, self.next_publish) if self.next_publish is not None else self.expires
+        return min(maximum, max(0., wake - time.monotonic()))
+
+    def emit(self):
+        # Caller has just checked battery, odometry, mode and MC ownership.
+        # Only an incoming frame can change expires, never this local timer.
+        self.guard()
+        self.publish(self.target)
+        self.published_command = self.last
+        self.guard()
+        # Schedule from completion. Missed periods are discarded, not batched.
+        self.next_publish = time.monotonic() + PERIOD
+
+    def tick(self, *, allow_publish=True):
         if self.registered:
             try:
-                require(time.monotonic() < self.expires, "速度或观测过期，已请求停车，须停止后重新启动")
+                self.guard()
                 self.check(False, None if self.priming else True)
+                self.guard()
+                if (allow_publish and not self.priming and self.next_publish is not None
+                        and time.monotonic() >= self.next_publish):
+                    self.emit()
             except Exception as exc:
                 self.stop(str(exc))
         elif self.braking is not None and not self.stop_fault:
@@ -251,6 +292,8 @@ class ServoMotion:
                 self.brake_error = str(exc)
             if self.braking is not None and time.monotonic() - self.braking > 4:
                 self.stop_fault = "停车后 4 秒未确认停稳 " + (self.brake_error or "静止反馈不足")
+                if self.brake_error and "超限" in self.brake_error:
+                    self.stop_fault += "。请现场核实残余运动与静止反馈噪声，不能据此判定已停稳"
 
     def frame(self, payload, deadline):
         values = payload["values"]
@@ -272,25 +315,34 @@ class ServoMotion:
             # queued while the firmware is assigning ownership.
             self.check(True, False, deadline)
             require(time.monotonic() < deadline, "申请输入源前速度帧已过期")
+            require(self.cancelled is None or not self.cancelled.is_set(), "申请信源前已取消")
             try:
                 self.io.register(True, deadline)
             except Exception as exc:
                 # ADD can finish after its RPC deadline. Never delete a
                 # possibly pre-existing source or retry an ambiguous claim.
-                self.stop_fault = f"输入源注册结果未确认 {exc}"
+                self.stop_fault = (f"输入源 {SOURCE} 注册结果未确认 ADD {exc}。可能存在同名残留注册，"
+                                   "请现场核实原会话、控制权和停稳状态。禁止自动重试或 DELETE")
                 raise
             self.registered = self.priming = True
+            self.expires = deadline
+            self.guard()
             self.publish(ZERO)
-            self.expires = expires
+            self.guard()
             return
         if self.priming:
-            self.check(True, True, deadline)
+            self.check(True, True, min(self.expires, deadline))
         else:
             self.check(False, True)
         require(time.monotonic() < min(self.expires, deadline), "发送前速度帧或前一租期已过期")
-        self.publish(velocity)
+        self.guard()
+        # A new target replaces the pending one, never adds a catch-up send.
+        # Braking an axis must not have to wait for a periodic dispatch.
+        brake = velocity == ZERO or any(old and not new for old, new in zip(self.velocity, velocity))
+        self.target, self.expires = velocity, deadline
         self.priming = False
-        self.expires = expires
+        if brake or self.next_publish is None or time.monotonic() >= self.next_publish:
+            self.emit()
 
     def publish(self, velocity):
         try:
@@ -311,16 +363,18 @@ class ServoMotion:
                 "feedback": self.feedback, "published": list(self.velocity) if self.velocity and not self.stop_fault else None,
                 "standstill_confirmed": self.standstill, "brake_error": self.brake_error,
                 "execution_confirmed": False, "command": self.last, "stop_fault": self.stop_fault,
+                "vendor_target_hz": VENDOR_HZ, "published_command": self.published_command,
                 "transport_error": self.transport_error}
 
     def handle(self, token, action, payload, deadline):
-        self.tick()
+        # A close or new target must never first replay the preceding frame.
+        self.tick(allow_publish=False)
         if action == "open":
             if self.busy or not token or time.monotonic() >= deadline:
                 return {"ok": False, "message": self.stop_fault or "底盘忙、停车未确认或会话无效"}
             self.session, self.fault, self.last = token, None, {}
             self.transport_error = None
-            self.velocity = self.standstill = self.brake_error = None
+            self.velocity = self.published_command = self.standstill = self.brake_error = None
             try:
                 self.check(True, False, deadline)
             except Exception as exc:
