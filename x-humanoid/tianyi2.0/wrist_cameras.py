@@ -240,6 +240,7 @@ class WristCameraSession:
         self._proc = self._control = self._queue = self._quit = None
         self._route_ready = None
         self._startup_deadline = 0.
+        self.shutdown_event = None  # Parent plugin's stop signal, independent of the worker.
         self._revision = 0
 
     def _drain(self):
@@ -286,6 +287,8 @@ class WristCameraSession:
             # Process.start() can return before the child imports this module.
             # A second card shares the original worker's remaining startup time.
             while not self._route_ready.is_set():
+                if self.shutdown_event is not None and self.shutdown_event.is_set():
+                    raise RuntimeError('Camera route update cancelled during shutdown')
                 if not self._proc.is_alive():
                     raise RuntimeError(f'Camera capture worker exited during startup (exitcode {self._proc.exitcode})')
                 remaining = self._startup_deadline - time.monotonic()
@@ -526,6 +529,8 @@ class WristCameraPlugin:
                     del self._sessions[device_id]
                     self._bindings = {key: value for key, value in self._bindings.items() if value != device_id}
             for key, cfg in self._configs.items():
+                if self._quit.is_set():
+                    return
                 if cfg['enabled']:
                     try:
                         self._activate(key)
@@ -555,6 +560,7 @@ class WristCameraPlugin:
             self._release(instance_id)
         if existing is None:
             existing = self._sessions[device_id] = WristCameraSession(self._namespace, device, profiles, self._quality)
+            existing.shutdown_event = self._quit
         existing.add(instance_id, cfg['side'])
         self._bindings[instance_id] = device_id
         self._errors.pop(instance_id, None)

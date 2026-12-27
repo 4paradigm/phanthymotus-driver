@@ -272,6 +272,65 @@ def _no_listener(namespace, device, selected, quality, routes, control, stop, st
         pass
 
 
+def test_plugin_stop_cancels_route_listener_startup(monkeypatch, tmp_path):
+    plugin = wrist.WristCameraPlugin({'state_file': str(tmp_path / 'wrist.json')}, 'robot')
+    device = descriptor()
+    device['profiles'] = {k: [v] for k, v in profiles().items()}
+    monkeypatch.setattr(wrist, 'discover_devices', lambda: {'devices': [device], 'errors': []})
+    ctx = mp.get_context('spawn')
+    entered, exit_now = ctx.Event(), ctx.Event()
+    monkeypatch.setattr(wrist, '_capture_worker', partial(_no_listener, entered=entered, exit_now=exit_now))
+    for key in ('card-a', 'card-b', 'card-c'):
+        plugin._configs[key] = dict(device_id=device['id'], side='left', enabled=True,
+                                    fps='auto', resolution='auto')
+    syncing = threading.Event()
+    sync = wrist.WristCameraSession._sync
+
+    def mark_sync(session):
+        syncing.set()
+        sync(session)
+
+    monkeypatch.setattr(wrist.WristCameraSession, '_sync', mark_sync)
+    plugin.start()
+    try:
+        assert entered.wait(wrist.STARTUP_SECONDS) and syncing.wait(wrist.STARTUP_SECONDS)
+        session = plugin._sessions[device['id']]
+        pid = session._proc.pid
+        assert not session._route_ready.is_set()
+    finally:
+        started = time.monotonic()
+        plugin.stop()
+    assert time.monotonic() - started < 3.
+    assert not plugin._thread.is_alive() and not plugin._sessions and not plugin._bindings
+    assert session._proc is None and pid not in {p.pid for p in mp.active_children()}
+    assert set(session.routes) == {'card-a', 'card-b'}  # No retry or third activation on shutdown.
+
+
+def _exit_before_ack(namespace, device, selected, quality, routes, control, stop, statuses, route_ready,
+                     *, error):
+    route_ready.set()
+    control.recv()
+    if error:
+        statuses.put({'error': error})
+        statuses.close()
+        statuses.join_thread()
+    control.close()
+
+
+@pytest.mark.parametrize('error', [None, 'capture setup failed'])
+def test_empty_route_eof_preserves_worker_status(monkeypatch, error):
+    s = wrist.WristCameraSession('robot', descriptor(), profiles())
+    monkeypatch.setattr(wrist, '_capture_worker', partial(_exit_before_ack, error=error))
+    try:
+        s.add('card-a', 'left')
+        s.add('card-b', 'right')
+        assert s._proc is None
+        expected = error or 'Camera capture worker exited during route update'
+        assert s.info('card-a', 'left')['streams']['rgb']['error'] == expected
+    finally:
+        s.close()
+
+
 @pytest.mark.parametrize('exit_during_wait', [False, True])
 def test_route_listener_startup_uses_remaining_budget_or_fails_on_exit(monkeypatch, exit_during_wait):
     s = wrist.WristCameraSession('robot', descriptor(), profiles())
