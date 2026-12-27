@@ -712,6 +712,55 @@ def test_primary_nontransient_failure_after_secondaries_pauses_with_error():
         servo.close()
 
 
+def test_initial_publish_uncertain_motion_send_pauses_bundle_and_clears_primary_lease():
+    """_UncertainMotionSend leaves primary 'arms' active; must pause bundle & clear all leases."""
+    class _FakeUncertainMotionSend(RuntimeError):
+        def __init__(self, channel, action_id, msg):
+            super().__init__(msg)
+            self.channel = channel
+            self.action_id = action_id
+
+    bundle = _FakeBundle(verified=True)
+    orig_start = bundle.start_motion
+    pause_calls = []
+
+    def _record_pause(reason, status="paused", expected=None):
+        # Primary 'arms' lease must still be active when bundle.pause(expected=...) is called.
+        assert expected is not None
+        ch, aid = expected
+        assert bundle.tracker.current(ch, aid) is True
+        pause_calls.append((reason, status, expected))
+        bundle.tracker._active.pop(ch, None)
+        return {"state": "paused"}
+
+    def _fail_with_uncertain_send(channel, tool, modes, publish, validate=None, request_epoch=None, notify=True):
+        if channel == "arms":
+            aid, _ = bundle.tracker.begin(channel, tool, notify=notify)
+            raise _FakeUncertainMotionSend(channel, aid, "ros1 bridge dropped mid-initial-publish")
+        return orig_start(channel, tool, modes, publish, validate=validate, request_epoch=request_epoch, notify=notify)
+
+    bundle.pause = _record_pause
+    bundle.start_motion = _fail_with_uncertain_send
+    servo = WholeBodyServo(bundle, node=_FakeNode())
+    try:
+        assert servo.dispatch("start", {"input_topic": "/a/cmd"})["state"] == "ready"
+        servo._on_ros_msg(_FakeMsg(_make_cmd([0.002] * DOF, seq=1)))
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if servo.dispatch("info")["paused"]:
+                break
+            time.sleep(0.01)
+        info = servo.dispatch("info")
+        assert info["paused"] is True
+        assert "ros1 bridge dropped" in (info.get("error") or "")
+        assert len(pause_calls) == 1
+        assert pause_calls[0][1] == "error"
+        assert pause_calls[0][2][0] == "arms"
+        assert bundle.tracker._active == {}
+    finally:
+        servo.close()
+
+
 def test_preempt_between_primary_and_secondary_lease_leaves_no_stale_lease():
     bundle = _FakeBundle(verified=True)
     orig_begin = bundle.tracker.begin

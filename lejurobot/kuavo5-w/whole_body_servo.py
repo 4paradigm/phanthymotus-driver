@@ -484,7 +484,9 @@ class WholeBodyServo:
                 q_now = self._measured_q20()
                 if q_now is None:
                     return
-                # Cancel residual /cmd_head_vel integration before absolute /robot_head_motion_data
+                # Cancel residual /cmd_head_vel integration before absolute /robot_head_motion_data.
+                # Safe here because the secondary 'head' lease is already held (acquired below before
+                # start_motion(_PRIMARY_CHANNEL) invokes _publish_initial).
                 zero_head = getattr(self.bundle, "zero_head", None)
                 if callable(zero_head):
                     zero_head()
@@ -551,6 +553,26 @@ class WholeBodyServo:
             _finish_leases(secondary_leases, "cancelled")
             raise
         except Exception as exc:
+            # Mirror device.py _UncertainMotionSend handling: start_motion() leaves the
+            # primary tracker entry active with (exc.channel, exc.action_id) when publish()
+            # fails mid-send. Pause the bundle BEFORE finishing leases so tracker.current()
+            # recognizes this card, release all leases, and NEVER downgrade to transient drop.
+            exc_channel = getattr(exc, "channel", None)
+            exc_aid = getattr(exc, "action_id", None)
+            if exc_channel is not None and exc_aid is not None:
+                if hasattr(self.bundle, "pause"):
+                    try:
+                        self.bundle.pause(
+                            str(exc),
+                            status="error",
+                            expected=(exc_channel, exc_aid),
+                        )
+                        exc._bundle_paused = True  # type: ignore[attr-defined]
+                    except Exception:
+                        pass
+                _finish_leases(secondary_leases, "error")
+                _finish_leases({exc_channel: exc_aid}, "error")
+                raise
             _finish_leases(secondary_leases, "cancelled")
             foreign_busy = bool(self._tracker_busy_channels())
             if not published_initial and isinstance(exc, RuntimeError):
@@ -1207,14 +1229,15 @@ class WholeBodyServo:
                         self._pending_cmd = None
                         self._session += 1
                         release_session = self._session
+                already_paused = bool(getattr(exc, "_bundle_paused", False))
                 self._stand_down(
                     was_live=had_leases,
-                    primary_aid=getattr(exc, "action_id", None) or primary_aid,
+                    primary_aid=None if already_paused else (getattr(exc, "action_id", None) or primary_aid),
                     pause_reason="whole_body_servo_failure",
                     lease_reason="error",
                     session=release_session,
                     skip_hold=bool(getattr(exc, "_hold_attempted", False)),
-                    always_pause_bundle=True,
+                    always_pause_bundle=not already_paused,
                 )
 
     def _publish_atomic(
