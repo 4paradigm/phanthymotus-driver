@@ -4,6 +4,7 @@ import copy
 import json
 import threading
 import time
+from contextlib import contextmanager
 
 from common.control import ControlSink, parse_descriptor
 from servo_feedback import Feedback
@@ -114,6 +115,7 @@ class LocoServo:
         self._mode_lock = threading.Lock()
         self._interrupt = threading.Event()
         self._other_calls = 0
+        self._handoff = None
         self._generation = 0
         self._retry = None
         self._stop_ret = None
@@ -165,13 +167,26 @@ class LocoServo:
         if result["state"] == "error":
             print(f"[go2] {result['message']}", flush=True)
 
-    def call_other(self, action, call, *, emergency=False, prepare=None):
+    @contextmanager
+    def _handoff_guard(self):
+        # Held only for checking/enqueuing a release or recording its
+        # acknowledgment. Never exclude manual brakes during an RPC wait.
+        with self._lock:
+            if self._closed or self._handoff != self._generation:
+                raise ValueError("交接已中断")
+            yield
+
+    def call_other(self, action, call, *, emergency=False, prepare=None, handoff=False):
         """Reserve ownership across a competing MCP call, including timed moves."""
         if emergency:
             self._interrupt.set()
         with self._lock:
             if emergency:
                 self._generation += 1
+            elif self._handoff is not None:
+                return {"ret": -1, "state": "error", "message": "独立避障操作进行中"}
+            elif handoff and (self._closed or self._other_calls or self._loco.motion_busy()):
+                return {"ret": -1, "state": "error", "message": "底盘占用或驱动正在关闭，拒绝避障操作"}
             elif self._starting:
                 return {"ret": -1, "state": "error", "message": "正在检查伺服启动条件"}
             if not emergency and self._loco.stop_failed:
@@ -196,11 +211,17 @@ class LocoServo:
                 if refusal:
                     return refusal
             self._other_calls += 1
+            if handoff:
+                self._handoff = self._generation
         try:
+            if handoff:
+                return call(guard=self._handoff_guard)
             return call()
         finally:
             with self._lock:
                 self._other_calls -= 1
+                if handoff:
+                    self._handoff = None
 
     def _info(self, instance=None):
         settings = self._settings

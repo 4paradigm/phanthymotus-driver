@@ -98,9 +98,11 @@ class Go2DeviceBundle:
             self._plugins.extend((loco_state, loco))
             print("[bundle] LocoStatePlugin + LocoPlugin loaded")
 
+        self._avoidance = None
         if plugins_cfg.get("obstacles_avoid", {}).get("enabled", False):
             from device import ObstaclesAvoidPlugin
-            self._plugins.append(ObstaclesAvoidPlugin(plugins_cfg["obstacles_avoid"], namespace, executor, rpc_proxy))
+            self._avoidance = ObstaclesAvoidPlugin(plugins_cfg["obstacles_avoid"], namespace, executor, rpc_proxy)
+            self._plugins.append(self._avoidance)
             print("[bundle] ObstaclesAvoidPlugin loaded")
 
         if plugins_cfg.get("camera", {}).get("enabled", False):
@@ -128,6 +130,8 @@ class Go2DeviceBundle:
             self._servo = LocoServo(servo_cfg, executor, loco, self._base_busy)
             for consumer in (loco_state, state, loco):
                 consumer.attach_feedback(self._servo.feedback)
+            if self._avoidance is not None:
+                self._avoidance.attach_feedback(self._servo.feedback)
             self._plugins.insert(0, self._servo)
             if self._servo.config_error:
                 print(f"[bundle] Go2 伺服禁止启动，{self._servo.config_error}", flush=True)
@@ -240,10 +244,15 @@ class Go2DeviceBundle:
         blockers = self._base_busy()
         if navigating:
             if blockers or other_pending:
-                return {"error": blockers.get("spatial") or "其他底盘操作尚未结束"}
+                return {"error": blockers.get("spatial") or blockers.get("obstacles_avoid")
+                        or "其他底盘操作尚未结束"}
             return plugin.reserve_navigation()
         if "spatial" in blockers:
             return {"ret": -1, "state": "error", "message": blockers["spatial"]}
+        # Only the actual OA owner may process its own claim. All other
+        # writers, including aliases, must respect even an uncertain release.
+        if "obstacles_avoid" in blockers and plugin is not self._avoidance:
+            return {"ret": -1, "state": "error", "message": blockers["obstacles_avoid"]}
 
     def dispatch(self, tool_name: str, args: dict) -> dict | None:
         if tool_name == "model":
@@ -266,7 +275,8 @@ class Go2DeviceBundle:
                         navigating = action in getattr(p, "NAV_ACTIONS", ())
                         call = p.run_reserved_navigation if navigating else p.dispatch
                         result = self._servo.call_other(
-                            action, lambda: call(action, args), emergency=emergency,
+                            action, lambda **kw: call(action, args, **kw), emergency=emergency,
+                            handoff=p is self._avoidance,
                             prepare=lambda busy: self._prepare_base(p, navigating, emergency, busy))
                     else:
                         result = p.dispatch(action, args)

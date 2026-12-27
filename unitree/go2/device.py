@@ -31,6 +31,8 @@ import struct
 import subprocess
 import threading
 import time
+import uuid
+from contextlib import contextmanager
 
 import rclpy
 from rclpy.node import Node
@@ -981,41 +983,98 @@ class ObstaclesAvoidPlugin:
     def __init__(self, plugin_config: dict, namespace: str, executor, rpc_proxy):
         self._proxy = rpc_proxy
         self._claimed = False
-        self._takeover_lock = threading.Lock()
+        self._writer = threading.Lock()
+        self._feedback = self._control_generation = None
+        self._owner = self._claim_id = self._activity = None
         self._last_take_control = None
+        self._last_release_control = None
+
+    def attach_feedback(self, feedback):
+        self._feedback = feedback
 
     def motion_busy(self):
-        # No release acknowledgment is provided by this plugin.
         return self._claimed
 
     def motion_blocker(self):
         if not self._claimed:
             return None
-        receipt = self._last_take_control
+        receipt = self._last_release_control or self._last_take_control
         return receipt["message"] if receipt else "已请求避障移动，尚无控制权释放回执"
 
+    @staticmethod
+    def _refuse(reason):
+        return {"ret": -1, "state": "error", "message": reason}
+
     def _take_control(self):
-        # Serialize receipts, but keep diagnostics and manual brakes off this
-        # lock. A lost reply cannot establish who holds control.
-        with self._takeover_lock:
-            self._claimed = True
-            self._last_take_control = {"api_control": None, "ret": None,
-                                       "message": "正在等待避障接管回执，控制权未知"}
-            try:
-                code = self._proxy.OA_UseRemoteCommandFromApi(True)
-            except Exception as exc:
-                code = None
-                detail = f"接口异常 {type(exc).__name__}"
-            else:
+        self._control_generation = self._feedback.override_generation if self._feedback else None
+        self._last_take_control = {"api_control": None, "ret": None,
+                                   "message": "正在等待避障接管回执，控制权未知"}
+        try:
+            code = self._proxy.OA_UseRemoteCommandFromApi(True)
+        except Exception as exc:
+            code = None
+            detail = f"接口异常 {type(exc).__name__}"
+        else:
+            detail = f"返回 {code}" if type(code) is int else "返回码无效"
+        ret = code if type(code) is int else -1
+        if ret == 0:
+            message = "避障接管已确认，尚无控制权释放回执"
+        else:
+            message = f"避障接管未确认，OA_UseRemoteCommandFromApi {detail}，控制权未知"
+        self._last_take_control = {"ret": ret, "api_control": True if ret == 0 else None,
+                                   "claim_id": self._claim_id, "message": message}
+        return self._last_take_control.copy()
+
+    def _release_control(self, args, guard):
+        # This RPC is global to the avoidance service. Neither the switch
+        # status nor a move receipt establishes ownership for this plugin.
+        if not self._claimed or args.get("claim_id") != self._claim_id:
+            return self._refuse("缺少当前避障请求编号或编号不匹配")
+        if not self._last_take_control or self._last_take_control["api_control"] is not True:
+            return self._refuse("本卡避障接管未确认，不能代为交还控制权")
+        feedback = self._feedback
+        generation = self._control_generation
+        if feedback is None or generation is None or guard is None:
+            return self._refuse("缺少独立反馈或底盘互斥保护，拒绝交还")
+
+        @contextmanager
+        def check():
+            with guard():
+                issues = feedback.inspect(False, after=self._activity, generation=generation)["issues"]
+                if issues:
+                    raise ValueError("避障交接反馈异常，" + "，".join(issues))
+                yield
+
+        try:
+            with check():
+                self._last_release_control = {"ret": None, "api_control": None,
+                                              "message": "正在等待避障交还回执"}
+        except ValueError as exc:
+            return self._refuse(str(exc))
+        # Recheck again at IPC enqueue, after waiting behind other clients.
+        # A failed or interrupted transfer cannot be retried automatically.
+        code = None
+        try:
+            code = self._proxy.OA_UseRemoteCommandFromApi(False, guard=check)
+            if type(code) is not int or code != 0:
                 detail = f"返回 {code}" if type(code) is int else "返回码无效"
-            ret = code if type(code) is int else -1
-            if ret == 0:
-                message = "避障接管已确认，尚无控制权释放回执"
             else:
-                message = f"避障接管未确认，OA_UseRemoteCommandFromApi {detail}，控制权未知"
-            self._last_take_control = {"ret": ret, "api_control": True if ret == 0 else None,
-                                       "message": message}
-            return self._last_take_control.copy()
+                with check():
+                    feedback.control_released("独立避障", generation=generation)
+                    self._last_release_control = {
+                        "ret": 0, "api_control": False, "claim_id": self._claim_id,
+                        "message": "避障交还已确认，实动伺服启动还需两路新静止反馈"}
+                    self._claimed = False
+                    self._owner = self._claim_id = None
+                    return self._last_release_control.copy()
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, ValueError) else f"接口异常 {type(exc).__name__}"
+        rpc_ret = code if type(code) is int else None
+        self._last_release_control = {
+            "ret": rpc_ret or -1, "rpc_ret": rpc_ret, "api_control": None,
+            "claim_id": self._claim_id, "state": "error",
+            "message": f"避障交还未确认，OA_UseRemoteCommandFromApi {detail}，保留锁定"}
+        return self._last_release_control.copy()
 
     def get_tool(self) -> dict:
         return {
@@ -1028,10 +1087,12 @@ class ObstaclesAvoidPlugin:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["enable", "disable", "get_status", "take_control",
+                        "enum": ["enable", "disable", "get_status", "take_control", "release_control",
                                  "move", "move_to_increment", "move_to_absolute"],
                         "description": "Action to perform",
                     },
+                    "claim_id": {"type": "string", "description": "显式交还时传本卡最近一次接管或移动返回的编号"},
+                    "instance_id": {"type": "string", "description": "使用接管时的原实例编号"},
                     "vx":  {"type": "number", "description": "X velocity m/s [-1.5, 1.5] or X position m [-2.0, 2.0]"},
                     "vy":  {"type": "number", "description": "Y velocity m/s [-1.0, 1.0] or Y position m [-2.0, 2.0]"},
                     "vyaw": {"type": "number", "description": "Yaw velocity rad/s [-1.57, 1.57] or Yaw angle rad"},
@@ -1055,41 +1116,66 @@ class ObstaclesAvoidPlugin:
     def stop(self) -> None:
         pass
 
-    def dispatch(self, action: str, args: dict) -> dict | None:
+    def dispatch(self, action: str, args: dict, *, guard=None) -> dict | None:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
             return {"state": "idle"}
-        if action == "enable":
-            ret = self._proxy.OA_SwitchSet(True)
-            return {"ret": ret, "enabled": True}
-        elif action == "disable":
-            ret = self._proxy.OA_SwitchSet(False)
-            return {"ret": ret, "enabled": False}
-        elif action == "get_status":
+        if action == "get_status":
             code, enabled = self._proxy.OA_SwitchGet()
-            # The switch RPC does not query API ownership.
-            receipt = self._last_take_control
-            return {"ret": code, "enabled": enabled,
-                    "last_take_control": receipt.copy() if receipt else None}
-        elif action == "take_control":
-            return self._take_control()
-        elif action == "move":
+            take, release = self._last_take_control, self._last_release_control
+            return {"ret": code, "enabled": enabled, "base_blocker": self.motion_blocker(),
+                    "last_take_control": take.copy() if take else None,
+                    "last_release_control": release.copy() if release else None}
+        if action not in ("enable", "disable", "take_control", "release_control",
+                          "move", "move_to_increment", "move_to_absolute"):
+            return None
+        if not self._writer.acquire(blocking=False):
+            return self._refuse("避障操作正在进行，拒绝排队")
+        try:
+            if self._claimed and self._last_release_control:
+                return self._refuse(self._last_release_control["message"])
+            if action in ("enable", "disable"):
+                enabled = action == "enable"
+                return {"ret": self._proxy.OA_SwitchSet(enabled), "enabled": enabled}
+            owner = args.get("instance_id")
+            if owner == "":
+                owner = None  # Core uses an empty string for an unnamed instance.
+            if owner is not None and (not isinstance(owner, str) or not owner.strip()):
+                return self._refuse("instance_id 必须是非空字符串")
+            if self._claimed and owner != self._owner:
+                return self._refuse("避障实例不匹配")
+            if action == "release_control":
+                return self._release_control(args, guard)
+            # Rotate the ID on every motion, including an unconfirmed write.
+            # An older release must never clear a newer claim.
+            if not self._claimed:
+                self._last_take_control = self._last_release_control = None
+            self._owner, self._claim_id = owner, uuid.uuid4().hex
             self._claimed = True
+            try:
+                if action == "take_control":
+                    return self._take_control()
+                return {**self._move(action, args), "claim_id": self._claim_id}
+            finally:
+                self._activity = time.monotonic()
+        finally:
+            self._writer.release()
+
+    def _move(self, action, args):
+        if action == "move":
             vx   = max(-1.5,  min(1.5,  float(args.get("vx",   0))))
             vy   = max(-1.0,  min(1.0,  float(args.get("vy",   0))))
             vyaw = max(-1.57, min(1.57, float(args.get("vyaw", 0))))
             ret = self._proxy.OA_Move(vx, vy, vyaw)
             return {"ret": ret, "vx": vx, "vy": vy, "vyaw": vyaw, "mode": "velocity"}
         elif action == "move_to_increment":
-            self._claimed = True
             x    = max(-2.0,  min(2.0,  float(args.get("vx",   0))))
             y    = max(-2.0,  min(2.0,  float(args.get("vy",   0))))
             yaw  = max(-1.57, min(1.57, float(args.get("vyaw", 0))))
             ret = self._proxy.OA_MoveToIncrementPosition(x, y, yaw)
             return {"ret": ret, "x": x, "y": y, "yaw": yaw, "mode": "increment"}
         elif action == "move_to_absolute":
-            self._claimed = True
             x   = float(args.get("vx",   0))
             y   = float(args.get("vy",   0))
             yaw = float(args.get("vyaw", 0))

@@ -27,13 +27,19 @@ class Feedback:
         self._locked = False
         self._override_generation = 0
         self._damp_after = None
-        self._nav_release = None
+        self._release = None
 
     def navigation_released(self):
         # The OA zero uses a no-reply writer. Pre-release telemetry cannot
         # demonstrate that this handover ended at rest.
+        self.control_released("导航")
+
+    def control_released(self, source, *, generation=None):
+        # Only a freshness barrier. This never clears an owner's own latch.
         with self._lock:
-            self._nav_release = time.monotonic()
+            if generation is not None and self._override_generation != generation:
+                raise ValueError("交接期间出现接管或反馈异常")
+            self._release = (time.monotonic(), source)
             self._override_generation += 1
 
     @property
@@ -133,7 +139,7 @@ class Feedback:
             locked = self._locked
             damp = self._damp_after is not None
             override = self._override_generation
-            nav_release = self._nav_release
+            release = self._release
         now = time.monotonic()
         issues = []
         if generation is not None and override != generation:
@@ -149,11 +155,11 @@ class Feedback:
             elif data is None:
                 issues.append(f"{key} 时间戳无效或尚未递增")
             elif after is not None and arrival <= after:
-                issues.append(f"{key} 停车后没有新反馈")
+                issues.append(f"{key} 上次请求后没有新反馈")
             elif not 0 <= now - arrival < MAX_AGE:
                 issues.append(f"{key} 过期 {ages[key]} ms")
-            elif nav_release is not None and arrival <= nav_release:
-                issues.append(f"导航释放控制权后还没有新的 {key} 反馈")
+            elif release is not None and arrival <= release[0]:
+                issues.append(f"{release[1]}释放控制权后还没有新的 {key} 反馈")
         sport = samples.get("sport", (None, None, None))[2] or {}
         low = samples.get("low", (None, None, None))[2] or {}
         if locked:

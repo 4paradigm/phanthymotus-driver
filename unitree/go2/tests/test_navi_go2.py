@@ -731,6 +731,342 @@ def test_avoidance_move_does_not_confirm_takeover(rig):
     assert proxy.mock_calls == [call.OA_Move(.1, 0., 0.), call.OA_SwitchGet()]
 
 
+def oa(r, action, **args):
+    return r.app.dispatch("obstacles_avoid", {"action": action, **args})
+
+
+def claim_oa(r, **args):
+    sample(r)
+    sample(r)
+    proxy = r.app._rpc_proxy
+    proxy.OA_UseRemoteCommandFromApi.return_value = 0
+    proxy.OA_SwitchGet.return_value = (0, True)
+    receipt = oa(r, "take_control", **args)
+    assert receipt["api_control"] is True
+    r.clock.t += 1
+    sample(r)
+    return receipt.get("claim_id")
+
+
+@pytest.mark.parametrize("motion", [None, "move", "move_to_increment", "move_to_absolute"])
+def test_oa_release_only_current_claim_and_new_stopped_feedback(rig, motion):
+    r = rig
+    key = claim_oa(r, instance_id="oa-1")
+    proxy = r.app._rpc_proxy
+    if motion:
+        proxy.OA_Move.return_value = proxy.OA_MoveToIncrementPosition.return_value = 0
+        proxy.OA_MoveToAbsolutePosition.return_value = 0
+        request = oa(r, motion, instance_id="oa-1", vx=.1)
+        assert request["ret"] == 0
+        assert oa(r, "release_control", instance_id="oa-1", claim_id=key)["ret"] == -1
+        key = request["claim_id"]
+        r.clock.t += 1
+        sample(r)
+    oa(r, "stop")
+    assert "obstacles_avoid" in r.info()["base_blockers"]
+    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    assert proxy.OA_UseRemoteCommandFromApi.call_args_list == [call(True)]
+    prior = proxy.mock_calls.copy()
+    receipt = oa(r, "release_control", instance_id="oa-1", claim_id=key)
+    assert receipt["ret"] == 0 and receipt["api_control"] is False and receipt["claim_id"] == key
+    assert proxy.mock_calls[:-1] == prior and proxy.mock_calls[-1].args == (False,)
+    assert proxy.OA_UseRemoteCommandFromApi.call_count == 2
+    assert "obstacles_avoid" not in r.info()["base_blockers"]
+    assert oa(r, "get_status")["last_release_control"] == receipt
+    assert oa(r, "release_control", instance_id="oa-1", claim_id=key)["ret"] == -1
+    assert proxy.OA_UseRemoteCommandFromApi.call_count == 2
+    stale = r.dispatch("start", input_topic=TOPIC, dry_run=False)
+    assert stale["state"] == "error" and "避障" in stale["message"]
+    r.clock.t += 1
+    sample(r, velocity=[.2, 0., 0.])
+    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    sample(r)
+    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "ready"
+    assert not r.sdk.mock_calls
+
+
+@pytest.mark.parametrize("reply", [3104, 3105, False, None, RuntimeError("broken")])
+def test_oa_release_failure_locks_and_cannot_use_other_receipts(rig, reply):
+    r = rig
+    key = claim_oa(r)
+    proxy = r.app._rpc_proxy
+    proxy.OA_UseRemoteCommandFromApi.side_effect = [reply]
+    result = oa(r, "release_control", claim_id=key)
+    assert result["api_control"] is None and result["ret"] == (reply if type(reply) is int else -1)
+    assert "未确认" in result["message"]
+    assert oa(r, "get_status")["last_release_control"] == result
+    r.card.feedback.navigation_released()  # Unrelated source, no OA receipt.
+    r.clock.t += 1
+    sample(r)
+    assert result["message"] in r.info()["base_blockers"]["obstacles_avoid"]
+    assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+    assert oa(r, "release_control", claim_id=key)["ret"] == -1
+    for action in ("move", "take_control", "disable"):
+        assert oa(r, action)["ret"] == -1
+    assert not proxy.OA_Move.called and not proxy.OA_SwitchSet.called
+    assert proxy.OA_UseRemoteCommandFromApi.call_count == 2 and not r.sdk.mock_calls
+
+
+@pytest.mark.parametrize("tool, action", [
+    ("loco", "move"), ("gesture", "move"), ("gesture", "sit"),
+    ("switch_gait", "free_walk"), ("acrobatics", "front_flip"),
+    ("motion_switcher", "select_mode"), ("motion_switcher", "release_mode"),
+])
+def test_oa_release_timeout_denies_all_competing_writers(rig, tool, action):
+    r = rig
+    key = claim_oa(r)
+    proxy = r.app._rpc_proxy
+    proxy.OA_UseRemoteCommandFromApi.return_value = 3104
+    proxy.MSC_SelectMode.return_value = proxy.MSC_ReleaseMode.return_value = (0, {})
+    assert oa(r, "release_control", claim_id=key)["ret"] == 3104
+    r.clock.t += 1
+    sample(r)
+    before = proxy.mock_calls.copy()
+    request = {"action": action}
+    if action == "move":
+        request["vx"] = .2
+    result = r.app.dispatch(tool, request)
+    assert proxy.mock_calls == before and not proxy.Move.called
+    assert result["ret"] == -1 and "3104" in result["message"]
+
+
+def test_oa_release_timeout_preserves_brakes_and_read_only_access(rig):
+    r = rig
+    key = claim_oa(r)
+    proxy = r.app._rpc_proxy
+    proxy.OA_UseRemoteCommandFromApi.return_value = 3104
+    proxy.MSC_CheckMode.return_value = (0, {"name":"mcf"})
+    proxy.Damp.return_value = 0
+    assert oa(r, "release_control", claim_id=key)["ret"] == 3104
+    before = len(proxy.mock_calls)
+    assert r.app.dispatch("motion_switcher", {"action":"check_mode"})["ret"] == 0
+    assert r.app.dispatch("loco", {"action":"stop_move"})["ret"] == 0
+    assert r.app.dispatch("loco", {"action":"move", "duration":0})["ret"] == 0
+    assert r.app.dispatch("loco", {"action":"damp"})["ret"] == 0
+    assert proxy.mock_calls[before:] == [call.MSC_CheckMode(), call.StopMove(), call.StopMove(), call.Damp()]
+    assert "3104" in r.info()["base_blockers"]["obstacles_avoid"]
+
+
+def test_oa_control_denies_manual_movement_until_released(rig):
+    r = rig
+    key = claim_oa(r)
+    assert r.app.dispatch("loco", {"action":"move", "vx":.2})["ret"] == -1
+    assert not r.app._rpc_proxy.Move.called
+    assert oa(r, "release_control", claim_id=key)["ret"] == 0
+    r.clock.t += 1
+    sample(r)
+    assert r.app.dispatch("loco", {"action":"move", "vx":.2})["ret"] == 0
+    assert r.app._rpc_proxy.Move.call_args_list == [call(.2, 0., 0.)]
+    assert r.app.dispatch("loco", {"action":"stop_move"})["ret"] == 0
+
+
+def test_oa_control_cannot_take_over_manual_motion(rig):
+    r = rig
+    assert r.app.dispatch("loco", {"action":"move", "vx":.2})["ret"] == 0
+    try:
+        assert oa(r, "take_control")["ret"] == -1
+        assert not r.app._rpc_proxy.OA_UseRemoteCommandFromApi.called
+    finally:
+        assert r.app.dispatch("loco", {"action":"stop_move"})["ret"] == 0
+
+
+def test_oa_control_reserves_before_dispatch(rig):
+    r = rig
+    plugin = next(p for p in r.app._plugins if isinstance(p, r.device.ObstaclesAvoidPlugin))
+    r.app._rpc_proxy.OA_UseRemoteCommandFromApi.return_value = 0
+    entered, finish = threading.Event(), threading.Event()
+    original = plugin.dispatch
+    def pending(*args, **kwargs):
+        entered.set()
+        assert finish.wait(3)
+        return original(*args, **kwargs)
+    plugin.dispatch = pending
+    worker = threading.Thread(target=oa, args=(r, "take_control"))
+    worker.start()
+    try:
+        assert entered.wait(1)
+        assert r.app.dispatch("loco", {"action":"move", "vx":.2})["ret"] == -1
+        assert not r.app._rpc_proxy.Move.called
+    finally:
+        finish.set()
+        worker.join(1)
+    assert not worker.is_alive() and r.app._rpc_proxy.OA_UseRemoteCommandFromApi.call_count == 1
+
+
+def test_oa_release_is_explicit_and_bound_to_original_instance(rig):
+    r = rig
+    schema = next(t for t in r.app.get_all_tools() if t["name"] == "obstacles_avoid")["inputSchema"]
+    assert "release_control" in schema["properties"]["action"]["enum"]
+    assert "release_control" not in schema["x-action-params"]
+    assert oa(r, "release_control", claim_id="invalid")["ret"] == -1
+    key = claim_oa(r, instance_id="A")
+    for args in ({}, {"instance_id": "B", "claim_id": key}, {"claim_id": key},
+                 {"instance_id":"A"}, {"instance_id":"A", "claim_id":"old"}):
+        assert oa(r, "release_control", **args)["ret"] == -1
+    assert oa(r, "move", instance_id="B", vx=.1)["ret"] == -1
+    assert oa(r, "take_control", instance_id="B")["ret"] == -1
+    assert "obstacles_avoid" in r.info()["base_blockers"]
+    assert r.app._rpc_proxy.mock_calls == [call.OA_UseRemoteCommandFromApi(True)]
+
+
+@pytest.mark.parametrize("bad", ["missing", "old", "stale", "motion", "handheld", "pulse", "lock"])
+def test_oa_release_requires_new_resting_feedback(rig, bad):
+    r = rig
+    r.app._rpc_proxy.OA_UseRemoteCommandFromApi.return_value = 0
+    if bad != "missing":
+        sample(r)
+        sample(r)
+    key = oa(r, "take_control").get("claim_id")
+    r.clock.t += 1
+    if bad == "stale":
+        sample(r)
+        r.clock.t += 501
+    elif bad == "motion":
+        sample(r, velocity=[0., -.02, 0.])
+    elif bad in ("handheld", "pulse"):
+        sample(r, remote=bytearray([0, 0, 0, 1] + [0]*36))
+        if bad == "pulse":
+            sample(r)
+    elif bad == "lock":
+        sample(r, error_code=1002)
+    result = oa(r, "release_control", claim_id=key)
+    assert result["ret"] == -1 and "反馈" in result["message"]
+    assert "obstacles_avoid" in r.info()["base_blockers"]
+    assert r.app._rpc_proxy.mock_calls == [call.OA_UseRemoteCommandFromApi(True)]
+
+
+@pytest.mark.parametrize("source", ["move", "take_control"])
+def test_oa_release_cannot_use_unknown_takeover(rig, source):
+    r = rig
+    proxy = r.app._rpc_proxy
+    proxy.OA_UseRemoteCommandFromApi.return_value = 3104
+    proxy.OA_Move.return_value = 0
+    key = oa(r, source)["claim_id"]
+    r.card.feedback.navigation_released()
+    r.clock.t += 1
+    sample(r)
+    sample(r)
+    assert oa(r, "release_control", claim_id=key)["ret"] == -1
+    assert len(proxy.mock_calls) == 1 and "obstacles_avoid" in r.info()["base_blockers"]
+
+
+def test_oa_release_no_feedback_interlock_if_servo_disabled(rig):
+    app = bundle(rig.main, loco_servo={"enabled": False})
+    proxy = app._rpc_proxy
+    proxy.OA_UseRemoteCommandFromApi.return_value = 0
+    key = app.dispatch("obstacles_avoid", {"action":"take_control"})["claim_id"]
+    result = app.dispatch("obstacles_avoid", {"action":"release_control","claim_id":key})
+    assert result["ret"] == -1 and "反馈" in result["message"]
+    assert proxy.mock_calls == [call.OA_UseRemoteCommandFromApi(True)]
+
+
+def test_oa_release_cannot_race_an_older_pending_motion(rig):
+    r = rig
+    key = claim_oa(r)
+    proxy = r.app._rpc_proxy
+    entered, finish = threading.Event(), threading.Event()
+    def move(*args):
+        entered.set()
+        assert finish.wait(3)
+        return 0
+    proxy.OA_Move.side_effect = move
+    worker = threading.Thread(target=oa, args=(r, "move"), kwargs={"vx":.1})
+    worker.start()
+    try:
+        assert entered.wait(1)
+        assert oa(r, "release_control", claim_id=key)["ret"] == -1
+    finally:
+        finish.set()
+        worker.join(1)
+    assert not worker.is_alive() and proxy.OA_UseRemoteCommandFromApi.call_count == 1
+    assert "obstacles_avoid" in r.info()["base_blockers"]
+
+
+@pytest.mark.parametrize("interrupt", ["stop_move", "remote", "none"])
+def test_oa_release_in_flight_excludes_motion_but_not_braking(rig, interrupt):
+    r = rig
+    key = claim_oa(r)
+    proxy = r.app._rpc_proxy
+    entered, finish = threading.Event(), threading.Event()
+    def release(flag, *, guard):
+        with guard():
+            assert flag is False
+            entered.set()
+        assert finish.wait(3)
+        return 0
+    proxy.OA_UseRemoteCommandFromApi.side_effect = release
+    receipt = {}
+    def request():
+        receipt.update(oa(r, "release_control", claim_id=key))
+    worker = threading.Thread(target=request)
+    worker.start()
+    try:
+        assert entered.wait(1)
+        assert "等待" in r.info()["base_blockers"]["obstacles_avoid"]
+        assert oa(r, "take_control")["ret"] == -1
+        assert oa(r, "release_control", claim_id=key)["ret"] == -1
+        assert oa(r, "move", vx=.1)["ret"] == -1
+        assert r.app.dispatch("loco", {"action":"move","vx":.1})["ret"] == -1
+        assert r.dispatch("start", input_topic=TOPIC, dry_run=False)["state"] == "error"
+        if interrupt == "stop_move":
+            assert r.app.dispatch("loco", {"action":"stop_move"})["ret"] == 0
+        elif interrupt == "remote":
+            sample(r, remote=bytearray([0,0,0,1] + [0]*36))
+            sample(r)
+    finally:
+        finish.set()
+        worker.join(1)
+    assert not worker.is_alive() and not proxy.OA_Move.called and not proxy.Move.called
+    assert proxy.OA_UseRemoteCommandFromApi.call_count == 2
+    assert proxy.StopMove.call_count == int(interrupt == "stop_move")
+    if interrupt == "none":
+        assert receipt["ret"] == 0 and receipt["api_control"] is False
+    else:
+        assert receipt["ret"] == -1 and receipt["rpc_ret"] == 0
+        assert "obstacles_avoid" in r.info()["base_blockers"]
+
+
+@pytest.mark.parametrize("late", [True, False])
+def test_oa_release_ipc_matches_reply_and_rechecks_freshness(rig, late):
+    r = rig
+    key = claim_oa(r)
+    proxy = object.__new__(r.proxy.RpcProxy)
+    proxy._serial = 1
+    proxy._lock = threading.Lock()
+    proxy._cmd_q, proxy._result_q = queue.Queue(), queue.Queue()
+    proxy._result_q.put({"request":1, "result":0})
+    proxy._result_q.put({"request":2, "result":3104})
+    original = proxy.OA_UseRemoteCommandFromApi
+    def wait_before_call(*args, **kwargs):
+        if late:
+            r.clock.t += 501
+        return original(*args, **kwargs)
+    proxy.OA_UseRemoteCommandFromApi = wait_before_call
+    plugin = next(p for p in r.app._plugins if isinstance(p, r.device.ObstaclesAvoidPlugin))
+    plugin._proxy = proxy
+    result = oa(r, "release_control", claim_id=key)
+    if late:
+        assert result["ret"] == -1 and "过期" in result["message"]
+    else:
+        assert result["ret"] == 3104
+        assert proxy._cmd_q.get_nowait() == {"request":2,"client":"obstacles_avoid",
+            "method":"UseRemoteCommandFromApi","args":(False,),"kwargs":{}}
+    assert proxy._cmd_q.empty() and "obstacles_avoid" in r.info()["base_blockers"]
+
+
+@pytest.mark.parametrize("action", ["stop", "pause"])
+def test_explicit_pause_stop_timeout_never_schedule_retry(rig, action):
+    r = rig
+    live(r)
+    send(r)
+    r.sdk.StopMove.return_value = 3104
+    result = r.dispatch(action)
+    assert result["state"] == "error" and result["stop_pending"] and r.card._retry is None
+    assert r.sdk.StopMove.call_count == 1
+    r.sdk.StopMove.return_value = 0
+    assert r.dispatch("stop")["state"] == "idle"
+
+
 def test_bad_cancellation_before_check_and_existing_locks(rig):
     r = rig
     live(r)
