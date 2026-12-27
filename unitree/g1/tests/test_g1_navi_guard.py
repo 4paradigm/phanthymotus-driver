@@ -42,10 +42,18 @@ def open_card(dry=False):
     return card, client
 
 
+def _mock_wall(monkeypatch, now):
+    # Keep unrelated ROS, logging and worker threads on the real clock.
+    clock = SimpleNamespace(time=now)
+    monkeypatch.setattr(sys.modules[__name__], "time", clock)
+    monkeypatch.setattr(servo, "time", clock)
+    monkeypatch.setattr("common.control.sink._wall_ms", lambda: int(now() * 1000))
+
+
 @pytest.fixture
 def wall(monkeypatch):
     clock = SimpleNamespace(ms=1000000)
-    monkeypatch.setattr(time, "time", lambda: clock.ms / 1000)
+    _mock_wall(monkeypatch, lambda: clock.ms / 1000)
     return clock
 
 
@@ -187,6 +195,7 @@ def test_bundle_registration_and_dispatch(monkeypatch, capsys):
         assert set(tools[0]["inputSchema"]["x-action-params"]) == {"pause", "resume"}
         start = driver.dispatch("loco_servo", {"action": "start", "input_topic": TOPIC})
         assert start["dry_run"] is dry_run
+        assert start["cmd_duration_s"] == start["cmd_duration_cap_s"] == .3
         assert driver.dispatch("loco_servo", {"action": "config", "dry_run": not dry_run})["ok"]
         assert driver.dispatch("loco_servo", {"action": "info"})["dry_run"] is not dry_run
 
@@ -375,7 +384,7 @@ def test_direct_stop_requires_integer_zero_after_confirmed_pause(monkeypatch, re
     {"ttl_ms": 5}, {"ttl_ms": 100}, {"ttl_ms": 149.9}, {"obs_stamp_ms": 999649},
 ])
 def test_short_lease_refuses_without_claiming_seq_or_extending_motion(monkeypatch, dry, fields):
-    monkeypatch.setattr(time, "time", lambda: 1000.)
+    _mock_wall(monkeypatch, lambda: 1000.)
     card, client = open_card(dry)
     card._on_message(frame())
     card._on_message(frame(999, **fields))
@@ -394,7 +403,7 @@ def test_short_lease_refuses_without_claiming_seq_or_extending_motion(monkeypatc
 
 def test_lease_rechecked_after_sdk_lock_and_brake_failure_latches(monkeypatch):
     now = [1000.]
-    monkeypatch.setattr(time, "time", lambda: now[0])
+    _mock_wall(monkeypatch, lambda: now[0])
     card, client = open_card()
     card._on_message(frame())
     client.StopMove.return_value = 9
@@ -692,6 +701,63 @@ def test_wrong_protocol_neither_binds_source_nor_consumes_sequence(wrong):
     card._on_message(frame(2))
     assert client.SetVelocity.call_count == 2
     assert client.SetVelocity.call_args.args[0] == .15
+
+
+@pytest.mark.parametrize("shipped", [True, False])
+def test_duration_default_matches_the_watchdog(wall, shipped):
+    config = {}
+    if shipped:
+        config = yaml.safe_load((BASE / "config.yaml").read_text(encoding="utf-8"))["plugins"]["loco_servo"]
+        assert config["cmd_duration_s"] == .3
+    client = Mock()
+    client.SetVelocity.return_value = 0
+    card = servo.G1LocoServoPlugin(config, "g1", Mock(), client, lambda: {"ts": time.time(), "fsm_id": 500})
+    card._open = Mock()
+    start = card.dispatch("start", {"input_topic": TOPIC})
+    for reply in (start, card.dispatch("info", {})):
+        assert reply["dry_run"] is True
+        assert reply["cmd_duration_s"] == reply["cmd_duration_cap_s"] == .3
+    card._on_message(frame(1, ttl_ms=300))
+    client.SetVelocity.assert_not_called()
+    assert card.dispatch("config", {"dry_run": False})["ok"]
+    wall.ms += 1
+    card._on_message(frame(2, ttl_ms=300))
+    assert client.SetVelocity.call_args.args[3] == .3
+    card._on_message(frame(3, ttl_ms=200))
+    assert client.SetVelocity.call_args.args[3] == .2
+
+
+@pytest.mark.parametrize("delay", ["lock", "log"])
+def test_recovery_checks_remaining_lease_before_and_after_logging(wall, monkeypatch, delay):
+    card, client = open_card()
+    card._on_message(frame(1))
+    card._on_watchdog()
+    client.StopMove.assert_called_once()
+    assert card._watchdog_held
+
+    class SlowLock:
+        def __enter__(self):
+            wall.ms += 51
+
+        def __exit__(self, *_):
+            pass
+
+    def slow_log(*args, **kwargs):
+        wall.ms += 51
+
+    with monkeypatch.context() as delayed:
+        if delay == "lock":
+            delayed.setattr(card, "_sdk_lock", SlowLock())
+        announce = Mock(side_effect=slow_log if delay == "log" else None)
+        delayed.setattr(servo, "print", announce, raising=False)
+        card._on_message(frame(2))
+        assert announce.call_count == (0 if delay == "lock" else 1)
+    assert card._info()["last"]["verdict"] == "REFUSED"
+    client.SetVelocity.assert_called_once()
+    assert card._watchdog_held
+    card._on_message(frame(3))
+    assert client.SetVelocity.call_count == 2
+    assert not card._watchdog_held
 
 
 @pytest.mark.parametrize("configured", [.15, .3, .5, 1.])

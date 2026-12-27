@@ -318,7 +318,7 @@ class _TestableServo(loco_servo.G1LocoServoPlugin):
 class TestG1LocoServo(unittest.TestCase):
     def _make_cmd(self, seq: int, vx: float = 0.0, vy: float = 0.0, wz: float = 0.0,
                   age_ms: int = 10) -> types.SimpleNamespace:
-        now_ms = int(time.time() * 1000)
+        now_ms = int(loco_servo.time.time() * 1000)
         payload = {
             "schema": "motus.control/1",
             "mode": "twist",
@@ -357,12 +357,14 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertAlmostEqual(raw_5hz["limits"]["max_delta_per_step"][5], loco_servo.WZ_ACCEL_RADPS2 / 5.0)
         self.assertAlmostEqual(raw_10hz["limits"]["max_delta_per_step"][5], loco_servo.WZ_ACCEL_RADPS2 / 10.0)
 
-    def test_dry_run_default_and_live_safety_gates(self):
-        wall = patch.object(time, "time", return_value=1000.)
-        now = wall.start()
-        self.addCleanup(wall.stop)
+    @patch("common.control.sink._wall_ms")
+    @patch.object(loco_servo, "time")
+    def test_dry_run_default_and_live_safety_gates(self, clock, wall_ms):
+        now = clock.time
+        now.return_value = 1000.
+        wall_ms.side_effect = lambda: int(now() * 1000)
         client = _FakeLocoClient()
-        fsm = {"fsm_id": 500, "ts": time.time()}
+        fsm = {"fsm_id": 500, "ts": now()}
         servo = _TestableServo(
             {"dry_run": True, "cmd_duration_s": 0.5},
             "ubuntu", _FakeExecutor(), client, lambda: fsm,
@@ -378,7 +380,7 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertEqual(len(client.vel_calls), 0)
         self.assertEqual(servo._info()["applied"], 1)
 
-        # Switch to live + FSM 500: the 300 ms frame expires before the 0.5 s SDK cap.
+        # The legacy explicit 0.5 s setting stays visible, capped by the 300 ms watchdog.
         res_live = servo.dispatch("config", {"dry_run": False})
         self.assertTrue(res_live["ok"])
         now.return_value = 1000.001
@@ -388,6 +390,7 @@ class TestG1LocoServo(unittest.TestCase):
         self.assertAlmostEqual(vx, 0.15)
         self.assertAlmostEqual(wz, 0.20)
         self.assertEqual(servo._info()["cmd_duration_s"], 0.5)
+        self.assertEqual(servo._info()["cmd_duration_cap_s"], 0.3)
         self.assertGreater(dur, 0)
         self.assertLessEqual(dur, 0.3)
 

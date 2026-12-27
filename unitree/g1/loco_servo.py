@@ -33,7 +33,7 @@ DEFAULT_EXPECTED_HZ = 10.0
 MAX_HZ = 20.0
 WATCHDOG_MS = 300
 MAX_OBS_AGE_MS = 500
-DEFAULT_CMD_DURATION_S = 0.5
+DEFAULT_CMD_DURATION_S = WATCHDOG_MS / 1000
 MIN_CMD_DURATION_MS = 150  # G1 card policy, not a measured firmware limit.
 VELOCITY_FORMAT = "control/velocity"
 # G1 echoes seq in JSON status. Conservatively cap its magnitude at the
@@ -822,6 +822,14 @@ class G1LocoServoPlugin:
         except Exception as exc:
             return f"读取 FSM 状态失败：{exc}"
 
+    def _lease_duration(self, cap_s):
+        left_ms = _remaining_ms(self._command) if self._command is not None else 0.
+        if left_ms < MIN_CMD_DURATION_MS:
+            with self._lock:
+                self._apply_error = f"等待 SDK 后指令或观测剩余不足 {MIN_CMD_DURATION_MS} ms"
+            return None
+        return min(cap_s, left_ms / 1000)
+
     def _apply(self, values, _gripper=None):
         with self._lock:
             if self._shutdown or not self._running or self._paused:
@@ -859,6 +867,9 @@ class G1LocoServoPlugin:
             if not (vx or vy or wz):
                 self._brake()
                 return
+            duration_s = self._lease_duration(duration_s)
+            if duration_s is None:
+                return
             if resuming_from_hold:
                 # Continuous-control contract: announce recovery from a watchdog/abort hold
                 # before the first subsequent live velocity command moves the chassis.
@@ -867,13 +878,10 @@ class G1LocoServoPlugin:
                     f"(vx={vx:+.2f}, vy={vy:+.2f}, wz={wz:+.2f})",
                     flush=True,
                 )
-            # Recheck after any wait or recovery log, immediately before RPC.
-            left_ms = _remaining_ms(self._command) if self._command is not None else 0.
-            if left_ms < MIN_CMD_DURATION_MS:
-                with self._lock:
-                    self._apply_error = f"等待 SDK 后指令或观测剩余不足 {MIN_CMD_DURATION_MS} ms"
-                return
-            duration_s = min(duration_s, left_ms / 1000)
+                # Logging can block. Never send with the pre-log lease.
+                duration_s = self._lease_duration(duration_s)
+                if duration_s is None:
+                    return
             try:
                 ret = self._client.SetVelocity(vx, vy, wz, duration_s)
             except Exception:
