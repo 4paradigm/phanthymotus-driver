@@ -40,7 +40,10 @@ INTERFACE = {
                "zero_immediate": True},
     "rate": {"max_hz": 20, "expected_hz": 10, "watchdog_ms": WATCHDOG_MS,
              "max_command_ttl_ms": WATCHDOG_MS, "max_obs_age_ms": 500},
-    "footprint": {"half_width": .195, "half_length": .09, "source": "estimate"},
+    # Standing envelope only. Approximate the pivot by the box midpoint.
+    # NaviPlugin._start uses 2 * half_length for its rear clearance check.
+    "footprint": {"shape": "box", "half_width": .195, "height": .88, "front": .09,
+                  "rear": .09, "half_length": .09, "source": "estimate"},
     "force_torque": None,
     "groups": [{"name": "base", "offset": 0, "count": 6, "resource": "base"}],
 }
@@ -212,7 +215,8 @@ class LocoServoCard:
     def get_tool(self):
         schema = action_schema({"info": ([], "查看空跑、控制源、限速、反馈与停车状态"),
                                 "pause": ([], "停车并暂停消费速度帧")}, {})
-        schema["properties"]["action"]["enum"] += ["config", "start", "stop", "resume"]
+        # Core dispatches project lifecycle separately. Instance settings
+        # belong to configSchema, never to a callable action's parameters.
         schema["properties"]["input_topic"] = {
             "type": "string", "pattern": "^(/[A-Za-z_][A-Za-z0-9_]*)+$",
             "description": "由画布在启动时注入的唯一 control/velocity 绝对话题"}
@@ -499,16 +503,26 @@ class LocoServoCard:
                 if action in ("info", self.PREFIX):
                     return self._stopping()
                 return {"state": "error", "message": "尚在请求停车，请先核实停稳"}
-        with self.lock:
-            if action == "stop":
-                return self._close("idle")
-            if action in ("info", self.PREFIX):
+        if action in ("info", self.PREFIX):
+            # Wait at most one input period behind a frame. Do not shorten
+            # its independent brake/release budget or report stale feedback.
+            if not self.lock.acquire(timeout=1 / INTERFACE["rate"]["max_hz"]):
+                message = "伺服请求处理中，当前厂家状态未确认，请稍后查询"
+                return {"state": "busy", "message": message, "description": message,
+                        "live_session_reserved": self.token is not None,
+                        "input_topic": self.topic, "control_interface": deepcopy(INTERFACE)}
+            try:
                 if self.token:
                     if self._request("info") and not self.gate and self.vendor.get("state") == "idle":
                         self.token, self.state = None, self.after_stop
                         if self.state == "idle":
                             self.topic = None
                 return self._status(instance)
+            finally:
+                self.lock.release()
+        with self.lock:
+            if action == "stop":
+                return self._close("idle")
             if action == "resume":
                 if self.state != "paused":
                     return {"state": "error", "message": "未暂停"}

@@ -140,6 +140,7 @@ class ServoMotion:
         self.feedback = {}
         self.last = {}
         self.braking = self.brake_stamp_ns = self.last_closed = None
+        self.last_refused = None
         self.quiet = {}
         self.standstill = self.brake_error = None
         self.transport_error = None
@@ -404,12 +405,21 @@ class ServoMotion:
                 "vendor_target_hz": VENDOR_HZ, "published_command": self.published_command,
                 "transport_error": self.transport_error}
 
+    def record_refused_open(self, token):
+        # Only an actual decision by this child can prove a read-only open
+        # never armed. Do not manufacture evidence from a missing session.
+        self.last_refused = None
+        if token and not self.busy and not self.registered and not self.priming:
+            self.last_closed, self.last_refused = None, token
+
     def handle(self, token, action, payload, deadline):
         # A close or new target must never first replay the preceding frame.
         self.tick(allow_publish=False)
         if action == "open":
             if self.busy or not token or time.monotonic() >= deadline:
+                self.record_refused_open(token)
                 return {"ok": False, "message": self.stop_fault or "底盘忙、停车未确认或会话无效"}
+            self.last_closed = self.last_refused = None
             self.session, self.fault, self.last = token, None, {}
             self.transport_error = None
             self.velocity = self.published_command = self.standstill = self.brake_error = None
@@ -417,8 +427,16 @@ class ServoMotion:
                 self.check(True, False, deadline)
                 self._reset_timing()
             except Exception as exc:
-                self.fault = str(exc)
+                self.fault = str(exc) or type(exc).__name__
                 self.session = None
+                self.record_refused_open(token)
+        elif token and token == self.last_refused and action == "close":
+            if self.busy or self.registered or self.priming or time.monotonic() >= deadline:
+                return {"ok": False, "message": "无法确认本次启动未发令"}
+            # Retain the decision until the next open in case this close reply
+            # is lost. Never report a physical standstill for an unused token.
+            return {"ok": True, "state": "idle", "open_refused": True, "published": None,
+                    "standstill_confirmed": None, "execution_confirmed": False}
         elif token == self.last_closed and token and action in ("info", "close") and not self.session:
             return self.status()
         elif not token or token != self.session:

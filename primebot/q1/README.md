@@ -133,11 +133,16 @@ with `loco_state` and reconnect its display stream.
    编号仅用于防止重复使用设置，不能替代现场授权和物理检查。退回空跑时将前两项还原并清空编号。
    停止、暂停和中断都会关闭订阅。暂停或中断会立即停用速度输入，返回 `stopping` 时，
    厂家会话仍在后台关闭。通过 `info` 核对，确认关闭并按需停稳后才返回 `paused`。
-   暂停后的 `resume` 仅重新空跑。模型只能查看和暂停。
+   暂停后的 `resume` 仅重新空跑。模型只能查看和暂停。实例设置由画布的
+   `configSchema` 声明，项目配置、启动、停止和恢复由 Core 直接调用。
 4. 实机启动前，容器读取电池、原始运控状态及里程计，并经原厂服务核对走跑模式和当前输入源。
    `open` 仅做只读预检，厂家进程通信预算为 1.9 秒。链路正忙时拒绝启动，迟到的成功回执不能激活速度输入。
    超时且结果未知时，驱动会另行关闭原会话。关闭保留独立的 4 秒通信预算，整个启动请求可能因此超过
    1.9 秒。请核对 `live_session_reserved` 和 `info`，未确认释放前禁止重新启动或尝试其他动作。
+   如果原厂家进程已明确拒绝这次启动，它可在关闭时返回 `vendor.open_refused=true`。
+   该证明只适用于原会话和原启动请求，表示没有发令。此时 `published` 和 `standstill_confirmed`
+   均为 `null`，没有确认物理停稳。若关闭回执也丢失，在现场安全条件允许下显式停止原会话，
+   再核对占用。查询、其他会话、重启后的进程或从未收到启动请求的进程都不能补出拒绝证明。
    只接受已处于双足走跑、直立静止、未跌倒、未提起、未牵手、播放器空闲且没有其他控制源的状态。
    不切模式、不起立、不解急停。首次有效非零帧只用来注册独立低优先级信源并发零握手，
    不缓存该目标。下一帧还需原厂服务与运控反馈一致确认控制权，才能发非零速度。
@@ -149,6 +154,8 @@ with `loco_state` and reconnect its display stream.
 5. 实控正常启动后应看到 `state=ready` 且 `dry_run=false`。首条有效非零指令只会触发
    `vendor.state=priming` 和零速握手。待新指令及控制权确认后，检查 `vendor.state=running`、
    `vendor.published_command.seq`、`vendor.published` 和 `vendor.feedback.axes`。
+   若 `info` 等待其他请求占用的卡片锁超过一个最快输入周期（50 ms），会返回 `busy`，
+   当前反馈未确认，稍后再查询。该等待限制不影响正在进行的停车和信源释放。
    `command` 记录最近交给厂家进程的指令，`published_command` 标识实际发布所用的指令，
    `published` 是发布值。新目标等待下个周期时，两条指令的序号可能不同。
    实测速度来自 `/odom`。控制权丢失、状态异常或租期耗尽时请求零速并释放信源。
@@ -213,8 +220,10 @@ with `loco_state` and reconnect its display stream.
   同时要求 `is_held=false`。`motion_msgs/McFsmState.msg` 定义 `STABLE=2`、
   `MOVING=3`。申请控制和确认停稳只接受前者。尚未实测固件是否按这些定义上报。
 - [《启元 Q1 探索版用户手册》](https://www.qyro.com/download-file.html?id=18) 第 18 页给出
-  站立尺寸 88 × 39 × 18 cm。按静态外接矩形声明半宽 0.195 m、半长 0.09 m，
-  标为 `estimate`。步态摆动、转身范围与外设仍需现场核对。手册第 14、44 页与
+  站立尺寸 88 × 39 × 18 cm。用静态长方体估算 `footprint`，高 0.88 m、半宽 0.195 m。
+  暂以几何中点估计转动中心，前后各 0.09 m，标为 `estimate`。保留 `half_length=0.09`，
+  因为 Navi 启动时按其两倍计算后方避障长度。未声明实测转动半径或手臂位置。
+  步态摆动、实际转动中心、转身范围与外设仍需现场核对。手册第 14、44 页与
   [SDK](https://github.com/PrimebotTech/primebot-q1-sdk) 的 `McAction` 区分急停阻尼、
   零力矩和正常走跑。容器只接受模式号 1002、名称 `BIPED_WALK_RUN`、运行值 100 一致的响应，
   不推断独立硬件急停开关读数。

@@ -135,8 +135,9 @@ def test_canvas_instance_config_and_replay(clock):
         "ok": True, "state": "idle" if packet[1] == "close" else "running"}
     bundle = DriverBundle([card])
     tool, = bundle.get_all_tools()
-    assert "config" in tool["inputSchema"]["properties"]["action"]["enum"]
+    assert set(tool["inputSchema"]["properties"]["action"]["enum"]) == {"info", "pause"}
     assert set(tool["inputSchema"]["x-action-params"]) == {"info", "pause"}
+    assert set(tool["configSchema"]["properties"]) == {"dry_run", "confirm", "confirmation_id"}
     assert all(field["scope"] == "instance" for field in tool["configSchema"]["properties"].values())
     call = lambda action, **args: bundle.dispatch("loco_servo", dict(instance_id="one", action=action, **args))
     code = call("info")["confirmation_id"]
@@ -222,6 +223,10 @@ def test_core_callbacks_and_tick_do_not_wait_for_blocked_vendor(clock):
         try:
             push(1, .5)
             assert entered.wait(1)
+            info = executor.submit(card.dispatch, "info", {}).result(timeout=.5)
+            assert info["state"] == "busy" and info["live_session_reserved"]
+            assert "vendor" not in info and "未确认" in info["message"]
+            assert [c.args[1][1] for c in card.link.request.call_args_list] == ["open", "frame"]
             clock[0] += .201
             assert gate.condition.acquire(timeout=1)
             try:
@@ -811,6 +816,146 @@ def test_timeout_and_late_reply_preserve_interlock():
     link._conn.send.assert_called_once()
 
 
+@pytest.mark.parametrize("cause", ["expired", "preflight", "busy", "tracker", "missing"])
+def test_refused_open_timeout_only_matching_close_proves_no_output(clock, cause):
+    link = VendorLink(93)
+    engine, state, _ = sample()
+    late = []
+    def reply(event):
+        if not late:
+            late.append(event)
+        else:
+            link._route(event)
+    session = LinkSession(Mock(), reply, engine.motion, servo=engine)
+    if cause == "preflight":
+        state.is_fallen = True
+    elif cause == "busy":
+        engine.motion.state["busy"] = True
+    elif cause == "tracker":
+        session.tracker = Mock()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        def transmit(packet):
+            if packet[2][1] == "open" and cause == "expired":
+                packet = (*packet[:3], time.monotonic())
+            if packet[2][1] == "open" and cause == "missing":
+                late.append(("reply", packet[1], {"ok": False, "message": "伺服会话不匹配或厂家进程已重启"}))
+                return
+            worker.submit(session.handle, *packet)
+        link._ready, link._conn = True, Mock(send=transmit)
+        def call(action, token="one"):
+            return link.request("servo", (token, action, {}), .03 if action == "open" else .5)
+        assert call("open")["state"] == "unknown"
+        worker.submit(lambda: None).result(timeout=1)
+        assert late[0][2]["ok"] is False and engine.session is None
+        link._route(late[0])
+        assert link._servo_fault and not call("info")["ok"]
+        assert not call("close", "another")["ok"] and not link.reserve_teaching("before")
+        assert not call("open", "new")["ok"]
+        if cause in ("tracker", "busy"):
+            assert not call("close")["ok"] and link._servo_session == "one"
+            session.tracker = None
+            engine.motion.state["busy"] = False
+        result = call("close")
+        if cause == "missing":
+            assert not result["ok"] and link._servo_fault and not link.reserve_teaching("never")
+        else:
+            assert result["ok"] and result["state"] == "idle" and result["open_refused"] is True
+            assert result["published"] is result["standstill_confirmed"] is None
+            assert link._servo_session is link._servo_fault is None and link.reserve_teaching("after")
+        engine.io.register.assert_not_called()
+        engine.io.publish.assert_not_called()
+
+
+def test_refused_open_record_is_local_and_cannot_override_motion(clock):
+    engine, _, owner = sample()
+    assert not engine.handle("old", "open", {}, clock[0])["ok"]
+    assert not send(engine, "info", token="old")["ok"]
+    assert not send(engine, "close", token="other")["ok"]
+    assert not engine.handle("old", "close", {}, clock[0])["ok"]
+    for _ in range(2):  # A lost close reply may be checked again explicitly.
+        assert send(engine, "close", token="old")["open_refused"]
+        assert not send(engine, "info", token="old")["ok"]
+    replacement, _, _ = sample()
+    assert not send(replacement, "close", token="old")["ok"]
+    assert send(engine, "open")["ok"]
+    assert send(engine)["state"] == "priming"
+    owner.name, owner.priority, owner.timeout = SOURCE, PRIORITY, 300
+    assert send(engine, seq=2)["ok"]
+    assert not send(engine, "open", token="old")["ok"]
+    assert not send(engine, "close", token="old")["ok"]
+    assert engine.registered and engine.velocity == (.2, 0., 0.)
+    assert send(engine, "close")["state"] == "stopping"
+    assert not send(engine, "close", token="old")["ok"]
+    assert not send(engine, "open", token="old")["ok"]
+    assert not send(engine, "close", token="old")["ok"]
+
+
+@pytest.mark.parametrize("refused", [True, False])
+def test_refused_open_token_reuse_does_not_prove_an_unseen_attempt(clock, refused):
+    link = VendorLink(93)
+    engine, state, _ = sample()
+    session = LinkSession(Mock(), link._route, engine.motion, servo=engine)
+    state.is_fallen = refused
+    sent = []
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        def transmit(packet):
+            action = packet[2][1]
+            sent.append(action)
+            if action == "open" and sent.count(action) == 2:
+                return  # New open never reaches this child.
+            worker.submit(session.handle, *packet)
+        link._conn, link._ready = Mock(send=transmit), True
+        def call(action, timeout=.3):
+            return link.request("servo", ("same", action, {}), timeout)
+        assert call("open")["ok"] is not refused
+        if not refused:
+            assert call("close")["ok"]
+        assert call("open", .02)["state"] == "unknown"
+        assert not call("close")["ok"] and link._servo_fault
+        assert not link.reserve_teaching("blocked")
+        engine.io.register.assert_not_called()
+        engine.io.publish.assert_not_called()
+
+
+def test_refused_open_unacknowledged_close_requires_explicit_stop(clock, monkeypatch):
+    link = VendorLink(93)
+    engine, state, _ = sample()
+    state.is_fallen = True
+    card = LocoServoCard(Mock(), link, True)
+    card._subscribe = Mock()
+    card._forward = Mock()
+    monkeypatch.setattr("loco_servo.OPEN_TIMEOUT", .03)
+    calls = []
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        session = LinkSession(Mock(), lambda event: link._route(event) if len(calls) > 1 else None,
+                              engine.motion, servo=engine)
+        def transmit(packet):
+            calls.append(packet[2][:2])
+            if len(calls) == 2:
+                raise BrokenPipeError("close not delivered")
+            worker.submit(session.handle, *packet)
+        link._conn, link._ready = Mock(send=transmit), True
+        result = start_live(card)
+        assert result["state"] == "error" and result["live_session_reserved"]
+        assert card.dispatch("info", {})["live_session_reserved"] and link._servo_fault
+        stopped = card.dispatch("stop", {})
+        assert stopped["state"] == "idle" and not stopped["live_session_reserved"]
+        assert stopped["vendor"]["open_refused"] is True and not link._servo_fault
+        assert [a for _, a in calls] == ["open", "close", "info", "close"]
+        assert len({token for token, _ in calls}) == 1
+        card._forward.assert_not_called()
+        engine.io.register.assert_not_called()
+        engine.io.publish.assert_not_called()
+
+
+def test_static_footprint_keeps_navi_length_and_marks_estimate():
+    footprint = INTERFACE["footprint"]
+    assert footprint["shape"] == "box" and footprint["source"] == "estimate"
+    assert footprint["height"] == .88 and footprint["half_width"] == .195
+    assert footprint["front"] == footprint["rear"] == footprint["half_length"] == .09
+    assert "turn_radius_m" not in footprint
+
+
 def test_open_budget_separate_from_close_and_info(clock):
     link = VendorLink(93)
     engine, _, _ = sample()
@@ -1146,7 +1291,8 @@ def test_unmatched_publisher_before_claim_and_during_stop(clock, after_claim):
     native.motion.publish.assert_not_called()
 
 
-@pytest.mark.parametrize("invalid", ["late", "incomplete", "unused_after_publish", "standstill_false"])
+@pytest.mark.parametrize("invalid", ["late", "incomplete", "unused_after_publish", "standstill_false",
+                                     "refused_after_frame_timeout"])
 def test_unproven_close_keeps_interlock(clock, invalid):
     link = VendorLink(93)
     with ThreadPoolExecutor(max_workers=1) as worker:
@@ -1154,6 +1300,8 @@ def test_unproven_close_keeps_interlock(clock, invalid):
             action = packet[2][1]
             result = {"ok": True, "state": "running"}
             if action == "frame":
+                if invalid == "refused_after_frame_timeout":
+                    return  # Cannot exclude a publish before this reply was lost.
                 result["published"] = [.2, 0., 0.]
             elif action == "close":
                 result["state"] = "idle"
@@ -1162,12 +1310,17 @@ def test_unproven_close_keeps_interlock(clock, invalid):
                     result["standstill_confirmed"] = True
                 if invalid == "unused_after_publish":
                     result.update(standstill_confirmed=None, published=None)
+                if invalid == "refused_after_frame_timeout":
+                    result.update(open_refused=True, standstill_confirmed=None, published=None)
                 if invalid == "standstill_false":
                     result["standstill_confirmed"] = False
             worker.submit(link._route, ("reply", packet[1], result))
         link._conn, link._ready = Mock(send=deliver), True
         assert link.request("servo", ("one", "open", {}), .3)["ok"]
-        assert link.request("servo", ("one", "frame", {}), .3)["ok"]
+        if invalid == "refused_after_frame_timeout":
+            assert link.request("servo", ("one", "frame", {}), .02)["state"] == "unknown"
+        else:
+            assert link.request("servo", ("one", "frame", {}), .3)["ok"]
         result = link.request("servo", ("one", "close", {}), .02)
         assert not result.get("ok") and not link.reserve_teaching("early")
         assert link._servo_fault and not link.request("servo", ("two", "open", {}), .3)["ok"]

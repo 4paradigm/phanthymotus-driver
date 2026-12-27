@@ -54,6 +54,8 @@ class LinkSession:
             if self.servo is None:
                 result = {"ok": False, "message": "未授权实机伺服"}
             elif self.tracker is not None or self.motion.state.get("busy") is not False:
+                if action == "open":
+                    self.servo.record_refused_open(token)
                 result = {"ok": False, "message": "移动、腰部或姿态动作正在执行"}
             else:
                 result = self.servo.handle(token, action, data, deadline)
@@ -303,6 +305,7 @@ class VendorLink:
         # The child can lose the only remaining proof of a physical stop.
         # Keep the reservation in the parent until the same session releases it.
         self._servo_session = self._servo_fault = None
+        self._servo_open_id = None
         self._servo_conn = None
         self._servo_closing = False
         self._servo_output_possible = False
@@ -474,6 +477,12 @@ class VendorLink:
                     # On IPC failure we cannot tell whether call_async reached the controller.
                     slot["progress"].update(accepted=None, command_sent=None)
                 rid = uuid4().hex
+                if kind == "servo":
+                    # Bind child evidence to this exact open, even if a caller
+                    # reuses its token and the next open never reaches the pipe.
+                    if action == "open":
+                        self._servo_open_id = rid
+                    payload = ((token, self._servo_open_id), action, payload[2])
                 self._pending[rid] = slot
                 if exclusive and not reserving and kind != "servo" and self._servo_session is None:
                     self._cancel.clear()
@@ -585,6 +594,7 @@ class VendorLink:
                             if (closing and result.get("state") == "idle"
                                     and (result.get("standstill_confirmed") is True or unused)):
                                 self._servo_session = self._servo_fault = self._servo_conn = None
+                                self._servo_open_id = None
                                 self._servo_closing = False
                             elif closing and result.get("state") == "stopping":
                                 pass  # Waiting for evidence. Do not unlock or obscure the in-progress reply.
@@ -603,6 +613,7 @@ class VendorLink:
                                         self._cancel.clear()
                             elif action == "open" and result.get("ok") is False:
                                 self._servo_session = self._servo_conn = None  # No claim made.
+                                self._servo_open_id = None
                     slot["done"].set()
         elif kind == "done":
             _, action_id, status, result = event
