@@ -145,6 +145,67 @@ def test_unconfirmed_brake_needs_explicit_confirmed_stop(ret):
     assert card.dispatch("start", {"input_topics": [TOPIC]})["state"] == "ready"
 
 
+@pytest.mark.parametrize("hook, ret", [
+    (None, 0), ("on_interrupt_motion", TimeoutError()), ("on_interrupt_all", False),
+])
+def test_latched_pause_brakes_once_without_unlocking_or_retrying_handoff(monkeypatch, hook, ret):
+    card, sdk = open_card()
+    card._on_message(frame())
+    sdk.StopMove.side_effect = [TimeoutError(), ret, 9, 0]
+    assert card.dispatch("pause", {})["code"] == "STOP_UNCONFIRMED"
+    check_blocked_handoff(monkeypatch, card, Mock())
+    sdk.StopMove.assert_called_once()
+
+    from unitree.g1.loco_relative_move import LocoRelativeMovePlugin
+    point = LocoRelativeMovePlugin({}, Mock(), Mock())
+    point.set_loco_servo(card)
+    action = card.get_tool()["inputSchema"]["x-hooks"][hook]["action"] if hook else "pause"
+    result = point.dispatch_base(card, action, {})
+    assert sdk.StopMove.call_count == 2
+    assert result["code"] == "STOP_UNCONFIRMED" and result["ok"] is False
+    assert result["last_stop_ret"] is (None if isinstance(ret, Exception) else ret)
+    assert card.dispatch("info", {})["stop_fault"]
+    for action, args in (("resume", {}), ("start", {"input_topic": TOPIC}),
+                         ("config", {"dry_run": True})):
+        assert card.dispatch(action, args)["code"] == "STOP_UNCONFIRMED"
+    check_blocked_handoff(monkeypatch, card, Mock())
+    card._tick()
+    card._on_message(frame(2))
+    sdk.SetVelocity.assert_called_once()
+    assert sdk.StopMove.call_count == 2
+    assert card.dispatch("stop", {})["code"] == "STOP_UNCONFIRMED"
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert sdk.StopMove.call_count == 4 and not card.dispatch("info", {})["stop_fault"]
+
+
+def test_explicit_pause_after_unconfirmed_stop_does_not_restart_or_unlock():
+    card, client = open_card()
+    card._on_message(frame())
+    client.StopMove.side_effect = [9, 0, 0]
+    assert card.dispatch("stop", {})["code"] == "STOP_UNCONFIRMED"
+    assert card.dispatch("pause", {})["code"] == "STOP_UNCONFIRMED"
+    assert client.StopMove.call_count == 2 and card._sink is None
+    assert card.dispatch("start", {"input_topic": TOPIC})["code"] == "STOP_UNCONFIRMED"
+    assert card.dispatch("stop", {})["state"] == "idle"
+    assert client.StopMove.call_count == 3
+    client.SetVelocity.assert_called_once()
+
+
+@pytest.mark.parametrize("ret", [0, 9])
+def test_dropped_brake_requests_distinguish_idle_frames_and_unconfirmed_stops(wall, ret):
+    card, client = open_card()
+    stale = frame(1, obs_stamp_ms=wall.ms - 501)
+    card._on_message(stale)
+    card._on_message(frame(1))
+    client.StopMove.return_value = ret
+    card._on_message(stale)
+    info = card.dispatch("info", {})
+    assert info["dropped"] == 2 and info["dropped_brake_requests"] == 1
+    assert info["stop_fault"] is bool(ret)
+    client.SetVelocity.assert_called_once()
+    client.StopMove.assert_called_once()
+
+
 def test_sdk_failure_is_not_an_applied_velocity():
     card, client = open_card()
     client.SetVelocity.side_effect = TimeoutError()
@@ -305,6 +366,29 @@ def test_rejected_config_cannot_persist_disabled_standing_check(wall):
     wall.ms += 1
     card._on_message(frame())
     assert client.SetVelocity.call_count == 1
+
+
+def test_same_topic_start_never_holds_state_lock_during_brake():
+    card, client = open_card()
+    card._on_message(frame())
+    observed = threading.Event()
+
+    def read_state():
+        with card._lock:
+            observed.set()
+
+    observer = threading.Thread(target=read_state)
+
+    def brake():
+        observer.start()
+        return 0 if observed.wait(1.) else 9
+
+    client.StopMove.side_effect = brake
+    result = card.dispatch("start", {"input_topic": TOPIC, "rotate_only": True})
+    observer.join(2.)
+    assert result["state"] == "ready" and result["rotate_only"]
+    client.StopMove.assert_called_once()
+    assert not observer.is_alive()
 
 
 @pytest.mark.parametrize("stop_code", [0, 9])
@@ -577,7 +661,10 @@ def test_wrong_port_or_descriptor_cannot_bind_first_sender(fields):
 ])
 def test_miswired_start_preserves_dry_subscription(args):
     card, client = open_card(True)
-    assert card.dispatch("start", dict(args, dry_run=False))["state"] == "error"
+    result = card.dispatch("start", dict(args, dry_run=False))
+    assert result["state"] == "error"
+    if "input_format" in args:
+        assert "input_format" in result["message"] and "control/velocity" in result["message"]
     card._on_message(frame())
     assert card._info()["dry_run"]
     client.SetVelocity.assert_not_called()
@@ -837,6 +924,24 @@ def test_huge_wire_integer_brakes_without_consuming_next_sequence(field):
     card._on_message(frame(2))
     assert card._info()["last"]["seq"] == 2
     assert client.SetVelocity.call_args.args[0] == pytest.approx(.15)
+
+
+def test_observation_budget_matches_the_parsed_descriptor(wall, monkeypatch):
+    build = servo.build_descriptor
+
+    def stricter_descriptor(*args, **kwargs):
+        descriptor = build(*args, **kwargs)
+        descriptor["rate"]["max_obs_age_ms"] = 400
+        return descriptor
+
+    monkeypatch.setattr(servo, "build_descriptor", stricter_descriptor)
+    card, client = open_card()
+    card._on_message(frame(1, obs_stamp_ms=wall.ms - 251))
+    client.SetVelocity.assert_not_called()
+    assert card.dispatch("info", {})["last"]["verdict"] == "REFUSED"
+    card._on_message(frame(1, obs_stamp_ms=wall.ms - 250))
+    client.SetVelocity.assert_called_once()
+    assert client.SetVelocity.call_args.args[3] == .15
 
 
 def test_observation_reserves_minimum_duration_and_stale_feedback_brakes(wall):

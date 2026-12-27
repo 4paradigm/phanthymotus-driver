@@ -31,7 +31,7 @@ from common.control import ControlSink, Verdict, parse_descriptor
 AXIS_NAMES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 DEFAULT_EXPECTED_HZ = 10.0
 MAX_HZ = 20.0
-WATCHDOG_MS = 300
+WATCHDOG_MS = 300  # Card deadline and duration cap. Physical brake latency is unverified.
 MAX_OBS_AGE_MS = 500
 DEFAULT_CMD_DURATION_S = WATCHDOG_MS / 1000
 MIN_CMD_DURATION_MS = 150  # G1 card policy, not a measured firmware limit.
@@ -146,7 +146,12 @@ def pause_loco_servo(servo) -> dict | None:
     if servo is None:
         return None
     try:
-        reply = servo.dispatch("pause", {})
+        # A motion handoff is not an operator interrupt. Keep the original
+        # dispatch contract for peers that do not declare a handoff method.
+        if callable(getattr(type(servo), "pause_for_handoff", None)):
+            reply = servo.pause_for_handoff()
+        else:
+            reply = servo.dispatch("pause", {})
     except Exception as exc:
         return {"error": f"loco_servo 暂停失败：{exc}"}
     if (not isinstance(reply, dict) or reply.get("state") not in ("paused", "idle")
@@ -156,8 +161,6 @@ def pause_loco_servo(servo) -> dict | None:
 
 
 def _single_topic(args):
-    if args.get("input_format", VELOCITY_FORMAT) != VELOCITY_FORMAT:
-        return ""
     topics = args.get("input_topics", [])
     if not isinstance(topics, list) or len(topics) > 1:
         return ""
@@ -215,15 +218,6 @@ def _wire_problem(command, source, descriptor):
     if type(seq) is not int or seq < 0 or seq.bit_length() > MAX_SEQ_BITS:
         return "无效序号"
     return ""
-
-
-def _remaining_ms(command):
-    """Use unrounded wall time at the SDK boundary. Never extend a lease."""
-    now = time.time() * 1000
-    if now < max(command["stamp_ms"], command["obs_stamp_ms"]):
-        return 0.
-    return min(command["ttl_ms"] - (now - command["stamp_ms"]),
-               MAX_OBS_AGE_MS - (now - command["obs_stamp_ms"]))
 
 
 class _ApplyRefused(Exception):
@@ -303,6 +297,7 @@ class G1LocoServoPlugin:
         self._holds = 0
         self._refused = 0
         self._dropped = 0
+        self._dropped_brake_requests = 0
         self._sdk_errors = 0
         self._suppressed_translations = 0
         self._last_ret: int | None = None
@@ -378,7 +373,7 @@ class G1LocoServoPlugin:
                 # because it only ever brakes — it is what the `x-hooks` below
                 # fire on an interrupt.
                 "x-action-params": {
-                    "pause": {"params": [], "description": "立即停稳底盘并暂停消费指令流"},
+                    "pause": {"params": [], "description": "请求底盘停车并暂停指令流，不能解除停车故障锁止"},
                     "resume": {"params": [], "description": "恢复消费指令流"},
                 },
                 "x-hooks": {
@@ -435,6 +430,8 @@ class G1LocoServoPlugin:
                 if not (enabling_live and self._running and not self._paused):
                     return self._config(args)
             if action == "start":
+                if args.get("input_format", VELOCITY_FORMAT) != VELOCITY_FORMAT:
+                    return {"state": "error", "message": "输入格式 input_format 不匹配，底盘只接受 control/velocity"}
                 topic = _single_topic(args)
                 if not topic:
                     return {"state": "error", "message": "请在画布上仅接一路 control/velocity 到 loco_servo"}
@@ -484,7 +481,7 @@ class G1LocoServoPlugin:
 
     def _fault_reply(self):
         return {"state": "error", "ok": False, "code": "STOP_UNCONFIRMED",
-                "message": "停车未确认，禁止恢复。请检查现场并手动执行 stop。",
+                "message": "此前停车未确认，恢复仍锁止。请检查现场并手动执行 stop。",
                 "last_stop_ret": self._last_stop_ret}
 
     def _status_summary(self) -> dict:
@@ -512,6 +509,7 @@ class G1LocoServoPlugin:
                 "holds": self._holds,
                 "refused": self._refused,
                 "dropped": self._dropped,
+                "dropped_brake_requests": self._dropped_brake_requests,
                 "sdk_errors": self._sdk_errors,
                 "stop_fault": self._stop_fault,
                 "source": self._source,
@@ -532,19 +530,20 @@ class G1LocoServoPlugin:
         with self._lock:
             if self._shutdown:
                 return {"state": "error", "message": "驱动正在关闭"}
-            rewiring = self._running
+            same_topic = self._running and topic == self._input_topic
+            rewiring = self._running and not same_topic
             if rewiring:
-                if topic == self._input_topic:
-                    self._apply_toggles(args)
-                    return self._fault_reply() if self._stop_fault else self._start_reply()
                 # Rewiring to a new topic: tear down old subscription first.
                 old_node, old_ticker = self._sub_node, self._ticker
                 self._sub_node = self._ticker = self._sink = None
                 self._running = self._paused = False
                 self._epoch += 1
-            else:
-                old_node = old_ticker = None
 
+        # dispatch still owns _stream_lock. Never hold _lock while waiting
+        # for SDK braking, which publishes its acknowledgement under _lock.
+        if same_topic:
+            self._apply_toggles(args)
+            return self._fault_reply() if self._stop_fault else self._start_reply()
         if rewiring:
             self._hold()
             self._close_node(old_node, old_ticker)
@@ -603,8 +602,17 @@ class G1LocoServoPlugin:
             return f"无法启动 loco_servo：{reason}"
         return ""
 
-    def _halt(self, halted: bool) -> dict:
+    def pause_for_handoff(self) -> dict:
+        """Pause for a peer without turning repeated ownership probes into brake retries."""
+        with self._stream_lock:
+            return self._halt(True, handoff=True)
+
+    def _halt(self, halted: bool, *, handoff=False) -> dict:
         if self._stop_fault:
+            if halted and not handoff and not self._shutdown:
+                # Exactly one attempt for this explicit pause/interrupt.
+                # A successful reply still cannot release the stop latch.
+                self._hold()
             return self._fault_reply()
         resumed = False
         with self._lock:
@@ -743,7 +751,7 @@ class G1LocoServoPlugin:
             if rejected:
                 self._refuse(rejected.reason, verdict=rejected.verdict)
                 return
-            if any(command["values"]) and _remaining_ms(command) < MIN_CMD_DURATION_MS:
+            if any(command["values"]) and self._remaining_ms(command) < MIN_CMD_DURATION_MS:
                 self._refuse(f"指令或观测剩余不足 {MIN_CMD_DURATION_MS} ms")
                 return
             with self._lock:
@@ -767,14 +775,16 @@ class G1LocoServoPlugin:
 
     def _refuse(self, reason, *, verdict: Verdict | None = None):
         with self._lock:
+            need_brake = self._active_motion and not self._stop_fault
             # Routine drops still brake and rebase, but are not wiring faults.
             if verdict is Verdict.DROPPED:
                 self._dropped += 1
+                if need_brake:
+                    self._dropped_brake_requests += 1
             else:
                 self._refused += 1
             self._last_command = {"verdict": verdict.name if verdict else "REFUSED",
                                   "reason": reason, "at": time.time()}
-            need_brake = self._active_motion and not self._stop_fault
         if need_brake:
             self._hold()
         # Resume from rest after a hold, never from the previous velocity.
@@ -811,8 +821,9 @@ class G1LocoServoPlugin:
             if need_brake:
                 self._watchdog_held = True
             elif abort or self._stop_fault or self._command is not None:
-                # Fence pending writes and aborts, but an idle strike alone
-                # does not invalidate a concurrent base availability query.
+                # Normal ticks serialize with submit. A direct watchdog call
+                # must also fence a first _apply waiting for _sdk_lock, before
+                # _active_motion is true (test_watchdog_invalidates_queued_apply_before_sdk_lock).
                 self._epoch += 1
         if need_brake:
             self._hold()
@@ -842,8 +853,17 @@ class G1LocoServoPlugin:
         except Exception as exc:
             return f"读取 FSM 状态失败：{exc}"
 
+    def _remaining_ms(self, command):
+        """Use unrounded wall time at the SDK boundary. Never extend a lease."""
+        now = time.time() * 1000
+        max_age = self._descriptor.max_obs_age_ms
+        if max_age is None or now < max(command["stamp_ms"], command["obs_stamp_ms"]):
+            return 0.
+        return min(command["ttl_ms"] - (now - command["stamp_ms"]),
+                   max_age - (now - command["obs_stamp_ms"]))
+
     def _lease_duration(self, cap_s):
-        left_ms = _remaining_ms(self._command) if self._command is not None else 0.
+        left_ms = self._remaining_ms(self._command) if self._command is not None else 0.
         if left_ms < MIN_CMD_DURATION_MS:
             with self._lock:
                 self._apply_error = f"等待 SDK 后指令或观测剩余不足 {MIN_CMD_DURATION_MS} ms"
