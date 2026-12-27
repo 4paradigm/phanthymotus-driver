@@ -43,6 +43,8 @@ def _control_topic(args):
         topic = topics[0]
     if not isinstance(topic, str) or not topic.strip() or topic != topic.strip():
         raise ValueError('Connect a control/velocity source: input_topic is required')
+    # Agent Core supplies topic names. A direct caller may also supply
+    # input_format. Neither replaces validation of each incoming frame.
     if (topic.rsplit('/', 1)[-1].casefold() == 'head_cmd'
             or args.get('input_format', 'control/velocity') != 'control/velocity'):
         raise ValueError('Connect the base control/velocity output, not a head command')
@@ -175,6 +177,7 @@ class BaseServo:
         self._epoch = None
         self._session = 0
         self._confirmed_source = None
+        self._confirmed_with_target = False
         self._contract_generation = 0
 
     def tool(self):
@@ -446,10 +449,10 @@ class BaseServo:
                 # A stale or misrouted zero must not mask a later valid stop.
                 # On saturation keep the last zero as the latest frame: either
                 # it stops the base or its rejection triggers the same hold.
-                # An incompatible echo can be overwritten before the worker
-                # runs. Revoke immediately, but only confirm after submit.
-                if (not self._dry_run and ('control_interface' in command or 'groups' in command
-                                           or 'units' in command or 'unit' in command)
+                # A conflicting target or echo can be overwritten before the
+                # worker runs. Revoke immediately, but only confirm after submit.
+                if (not self._dry_run and any(key in command for key in
+                        ('control_interface', 'groups', 'units', 'unit', 'format', 'resource'))
                         and self._contract_error(command, self._sink.descriptor)):
                     self._confirmed_source = None
                     self._contract_generation += 1
@@ -460,8 +463,8 @@ class BaseServo:
                     self._pending_zeros.append(self._latest)
 
     def _contract_error(self, command, descriptor):
-        # Navi's independent head stream can be a pure yaw twist with no
-        # descriptor echo. A valid chassis turn may come from other policies.
+        # Core #562 marks both outputs per frame. Keep the suffix and topic
+        # guards for legacy head streams without format, resource or echo.
         source = command.get('source')
         if isinstance(source, str) and source.strip().casefold().endswith('_head'):
             return 'Navi head commands cannot control the base'
@@ -471,6 +474,8 @@ class BaseServo:
         for spec in (command, echo):
             if spec.get('format', 'control/velocity') != 'control/velocity':
                 return 'expected control/velocity, not a head command'
+            if spec.get('resource', 'base') != 'base':
+                return 'expected resource=base, not a head command'
             if any(spec.get(key, descriptor.frame) != descriptor.frame for key in ('frame', 'frame_id')):
                 return 'expected base_link frame'
             if spec.get('mode', descriptor.mode) != descriptor.mode:
@@ -519,13 +524,20 @@ class BaseServo:
             if self._session != session or self._sink is not sink or self._paused:
                 return
             error = self._raw_error(command, received_ms, sink.descriptor)
-            if (not error and not self._dry_run and command.get('values') != [0.] * 6
-                    and (generation != self._contract_generation or
-                         ('control_interface' not in command and command.get('source') != self._confirmed_source))):
-                # Preserve protocol diagnostics and leave sequence/priority
-                # untouched until the source proves which descriptor it uses.
-                rejected = sink.validate(command)
-                error = rejected.reason if rejected else 'unconfirmed base twist units; ' + RECONNECT
+            if not error and not self._dry_run and command.get('values') != [0.] * 6:
+                no_echo = 'control_interface' not in command
+                if (generation != self._contract_generation or
+                        (no_echo and command.get('source') != self._confirmed_source)):
+                    error = 'unconfirmed base twist units; ' + RECONNECT
+                elif (no_echo and self._confirmed_with_target
+                      and 'format' not in command and 'resource' not in command):
+                    # A primary port may carry head yaw under the same source.
+                    error = 'missing base target format or resource; ' + RECONNECT
+                if error:
+                    # Preserve protocol diagnostics without consuming sequence or priority.
+                    rejected = sink.validate(command)
+                    if rejected:
+                        error = rejected.reason
             if error:
                 self._last = {'verdict': 'rejected', 'reason': error}
                 self._watchdog(sink)
@@ -550,6 +562,7 @@ class BaseServo:
             elif not self._dry_run and generation == self._contract_generation:
                 if 'control_interface' in command:
                     self._confirmed_source = command['source']
+                    self._confirmed_with_target = 'format' in command or 'resource' in command
                 elif command['source'] != self._confirmed_source:
                     # A bare stop is always safe, but never transfers a contract.
                     self._confirmed_source = None
@@ -569,7 +582,9 @@ class BaseServo:
                     if not self._dry_run and self._lease is None:
                         startup = self.bundle.spatial.startup_status()
                         if startup['state'] == 'loading':
-                            continue  # discard frames issued during another card's startup
+                            if pending is not None:
+                                self._last = {'verdict': 'dropped', 'reason': 'chassis startup in progress'}
+                            continue
                         if startup['state'] == 'error':
                             raise RuntimeError(startup.get('error') or 'chassis startup failed')
                     sink = self._sink

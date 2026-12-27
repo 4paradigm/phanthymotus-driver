@@ -94,6 +94,86 @@ class BaseServoTests(unittest.TestCase):
                             (source, self.servo._last, self.servo._error, self.ros.published))
             self.assertEqual(self.nonzero()[-1][2]['angular']['z'], .1)
 
+    def test_primary_head_markers_revoke_the_shared_navi_source_until_a_new_echo(self):
+        self.stable_wall_clock()
+        from head_servo import build_descriptor as head_descriptor
+        desc = self.start()['control_interface']
+        base = {'format': 'control/velocity', 'resource': 'base'}
+        head = {'format': 'control/head_velocity', 'resource': 'head'}
+
+        def frame(seq, **changes):
+            last = self.servo._last
+            self.send(seq=seq, with_echo=False, source='mcp__actucore__navi',
+                      values=[0., 0., 0., 0., 0., .1], **changes)
+            self.assertTrue(wait_until(lambda: self.servo._last is not last))
+            return self.servo._last['verdict']
+
+        # Navi's single-port head uses the same source as a base. A relay
+        # might keep just one marker or only the periodic descriptor.
+        for i, conflict in enumerate((head, {'resource': 'head'}, {'format': head['format']},
+                                      dict(base, resource='head'),
+                                      {'control_interface': head_descriptor()},
+                                      {'control_interface': dict(desc, resource='head')})):
+            with self.subTest(conflict=conflict):
+                seq = i * 3 + 1
+                self.assertEqual(frame(seq, **base, control_interface=desc), 'applied')
+                self.assertEqual(frame(seq + 1, **conflict), 'rejected')
+                self.assertIsNone(self.servo.info()['confirmed_source'])
+                self.assertIsNone(self.servo._lease)
+                self.assertEqual(self.ros.published[-1][2]['angular']['z'], 0.)
+                self.assertEqual(frame(seq + 1), 'rejected')
+                self.assertEqual(len(self.nonzero()), i * 3 + 1)
+                # Rejected frames do not consume the sequence.
+                self.assertEqual(frame(seq + 1, **base, control_interface=desc), 'applied')
+                self.assertEqual(frame(seq + 2, **base), 'applied')
+                self.assertEqual(len(self.nonzero()), (i + 1) * 3)
+        self.assertFalse(self.ros.sent_services)
+
+    def test_marked_navi_contract_does_not_authorize_unmarked_motion_but_still_stops(self):
+        self.stable_wall_clock()
+        self.start()
+        target = {'format': 'control/velocity', 'resource': 'base'}
+
+        def frame(seq, **changes):
+            last = self.servo._last
+            self.send(seq=seq, source='mcp__actucore__navi', **changes)
+            self.assertTrue(wait_until(lambda: self.servo._last is not last))
+            return self.servo._last
+
+        frame(1, **target)
+        self.assertEqual(len(self.nonzero()), 1)
+        result = frame(2, with_echo=False, values=[0., 0., 0., 0., 0., .1])
+        self.assertEqual(result['verdict'], 'rejected')
+        self.assertIn('target', result['reason'])
+        self.assertIsNone(self.servo._lease)
+        self.assertEqual(len(self.nonzero()), 1)
+        frame(2, with_echo=False, resource='base')
+        frame(3, with_echo=False, format='control/velocity')
+        self.assertEqual(len(self.nonzero()), 3)
+        frame(4, with_echo=False, values=[0.] * 6)
+        self.assertEqual(self.ros.published[-1][2]['linear']['x'], 0.)
+        self.assertEqual(frame(5, with_echo=False)['verdict'], 'rejected')
+        self.assertEqual(len(self.nonzero()), 3)
+        # A valid full base descriptor is sufficient on its own.
+        frame(5)
+        self.assertEqual(len(self.nonzero()), 4)
+
+    def test_head_target_cannot_be_hidden_by_a_bare_frame_in_the_same_tick(self):
+        self.stable_wall_clock()
+        self.start()
+        self.send()
+        self.assertTrue(wait_until(self.nonzero))
+        with self.servo._lock:
+            previous = self.servo._last
+            self.send(with_echo=False, resource='head')
+            self.send(with_echo=False)
+        self.assertTrue(wait_until(lambda: self.servo._last is not previous))
+        self.assertEqual(self.servo._last['verdict'], 'rejected')
+        self.assertEqual(len(self.nonzero()), 1)
+        self.assertIsNone(self.servo._lease)
+        self.assertIsNone(self.servo.info()['confirmed_source'])
+        self.assertFalse(self.ros.sent_services)
+
     def test_live_needs_current_units_before_sparse_navi_output(self):
         self.stable_wall_clock()
         descriptor = self.start()['control_interface']
@@ -259,7 +339,7 @@ class BaseServoTests(unittest.TestCase):
         for conflict in ({'frame_id':'map'}, {'frame':'head_link'}, {'mode':'joint_position'}, {'dof':7},
                          {'units':{'angular':'deg/s'}}, {'units':{'linear':'cm/s'}},
                          {'units':{'time':'ms'}}, {'units':'m/s'}, {'unit':'m/s'},
-                         {'format':'control/head_velocity'},
+                         {'format':'control/head_velocity'}, {'resource':'head'}, {'resource':None},
                          {'groups':[dict(desc['groups'][0], unit=None)]},
                          {'groups':[dict(desc['groups'][0], units='m/s')]},
                          {'groups':[{'name':'head','offset':0,'count':6}]},
@@ -1159,6 +1239,25 @@ class BaseServoTests(unittest.TestCase):
             self.assertEqual(self.call('base_servo', 'resume')['state'], 'error')
         self.assertFalse(self.ros.published)
         self.assertFalse(self.ros.sent_services)
+
+    def test_loading_explains_discarded_input_and_does_not_replay_it_on_ready(self):
+        self.stable_wall_clock()
+        with patch.object(self.bundle.spatial, 'startup_status', return_value={'state': 'loading'}):
+            self.assertEqual(self.start()['stream_state'], 'loading')
+            self.assertIsNone(self.servo.info()['last'])
+            self.send(seq=1)
+            self.assertTrue(wait_until(lambda: self.servo._latest is None))
+            self.assertEqual(self.servo.info()['last'],
+                             {'verdict': 'dropped', 'reason': 'chassis startup in progress'})
+        self.assertIsNone(self.servo.info()['confirmed_source'])
+        self.assertFalse(self.ros.published or self.ros.sent_services)
+        self.send(seq=1, with_echo=False)
+        self.assertTrue(wait_until(lambda: self.servo.info()['last']['verdict'] == 'rejected'))
+        self.assertFalse(self.ros.published or self.ros.sent_services)
+        self.send(seq=1)
+        self.assertTrue(wait_until(lambda: self.servo.info()['last']['verdict'] == 'clamped'))
+        self.assertEqual(len(self.nonzero()), 1)
+        self.assertEqual(self.nonzero()[0][2]['linear']['x'], .05)
 
     def test_start_and_resume_join_live_shared_chassis_preparation(self):
         from controlled_spatial import ControlledSpatialPlugin, SpatialStore
