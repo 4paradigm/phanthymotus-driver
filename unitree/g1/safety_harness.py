@@ -355,7 +355,9 @@ def _run_smart_motion_process(namespace: str, config: dict, network_iface: str,
                 if nav_cmd.get("safety_stop_pending"):
                     return {"status": "unconfirmed", "error": "Navigation safety stop pending"}
                 if state == MotionState.NAV_PAUSED and not nav_cmd.get("safety_stop_failed"):
-                    return {"status": "paused", "ret": 0, "already_paused": True}
+                    # Reuse the target state without claiming a fresh RPC.
+                    return {"status": "paused", "ret": None, "already_paused": True,
+                            **pause_progress(nav_cmd)}
         try:
             code, _ = slam_client.PauseNav()
         except Exception as exc:

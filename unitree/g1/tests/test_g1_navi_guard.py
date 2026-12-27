@@ -729,6 +729,7 @@ def test_lease_rechecked_after_sdk_lock_and_brake_failure_latches(monkeypatch):
     card._on_message(frame(2))
     client.StopMove.assert_called_once()
     assert card._info()["stop_fault"]
+    assert card._info()["dropped_brake_requests"] == 0
     card._on_message(frame(3))
     client.SetVelocity.assert_called_once()
 

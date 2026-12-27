@@ -32,6 +32,9 @@ AXIS_NAMES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 DEFAULT_EXPECTED_HZ = 10.0
 MAX_HZ = 20.0
 WATCHDOG_MS = 300  # Card deadline and duration cap. Physical brake latency is unverified.
+# Check short command and observation leases independently of the watchdog
+# ceiling. This is a polling period, not a guarantee of physical stop time.
+LEASE_POLL_SECONDS = 0.020
 MAX_OBS_AGE_MS = 500
 DEFAULT_CMD_DURATION_S = WATCHDOG_MS / 1000
 MIN_CMD_DURATION_MS = 150  # G1 card policy, not a measured firmware limit.
@@ -709,7 +712,7 @@ class G1LocoServoPlugin:
         ticker = None
         try:
             node.create_subscription(String, topic, lambda m: self._on_message(m, owner), qos)
-            ticker = node.create_timer(0.02, lambda: self._tick(owner))
+            ticker = node.create_timer(LEASE_POLL_SECONDS, lambda: self._tick(owner))
             self._executor.add_node(node)
         except Exception:
             self._close_node(node, ticker)
@@ -769,6 +772,8 @@ class G1LocoServoPlugin:
             try:
                 outcome = sink.submit(command)
             except _ApplyRefused as exc:
+                # submit already arbitrated. Preserve the consumed sequence
+                # and priority even if a late device-side gate refused output.
                 self._refuse(str(exc))
                 return
             finally:

@@ -152,6 +152,8 @@ def test_worker_stop_keeps_navigation_paused_until_explicit_resume(monkeypatch, 
     assert replies[1]["nav_pause"] == {"status": "paused", "ret": 0}
     assert replies[2]["state"] == "nav_paused" and not replies[2]["base_available"]
     assert replies[3]["nav_pause"]["already_paused"]
+    assert replies[3]["nav_pause"]["ret"] is None
+    assert replies[3]["nav_pause"]["status"] == "paused"
     assert replies[4]["status"] == "resumed" and replies[5]["state"] == "navigating"
     assert slam.PauseNav.call_count == 2  # stop and final shutdown of resumed navigation
     slam.ResumeNav.assert_called_once()  # explicit resume

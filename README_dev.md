@@ -1972,6 +1972,12 @@ self._sink.tick()
 self._sink.force_torque(readings)
 ```
 
+> **G1 and AS2-W.** G1 enables `reject_raw_bounds` in
+> [loco_servo.py](unitree/g1/loco_servo.py). The AS2-W examples below refer to
+> [driver PR #1062](https://github.com/4paradigm/phanthymotus-driver/pull/1062).
+> Only the preflight check is read-only. A refusal in the device callback
+> after successful arbitration does not roll back the sequence or priority.
+
 The chain, in order:
 
 | # | Check | Failure |

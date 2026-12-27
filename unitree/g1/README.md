@@ -55,7 +55,9 @@
 
 通过 `controlled_spatial` 使用 SmartMotion 导航时，`nav_paused` 运动事件和首次暂停回执带原 `action_id`、`status=paused`、`terminal=false`。暂停仍占用底盘。`resume_nav` 确认后继续等同一编号，`stop_nav` 确认后取消该编号。暂停本身不调用 `/api/acp/complete`，Core 收到该接口的任意状态都会结束等待。若不再恢复，请在确认安全后明确停止导航，避免原任务一直等待至 Core 超时。
 
-底盘的 `ret` 和 `state` 不能证明导航已暂停。请单独核对 `nav_pause.status=paused` 和整数 `nav_pause.ret=0`。`already_paused=true` 表示沿用当前目标已确认的暂停状态。若显示 `unconfirmed`，检查 `nav_pause.error`。缺少 `nav_pause` 时导航状态未知。超时后不要自动重发动作。
+底盘的 `ret` 和 `state` 不能证明导航已暂停。请单独核对 `nav_pause`。首次请求成功会同时返回 `status=paused` 和整数 `ret=0`。若 `already_paused=true` 则沿用当前目标先前确认的状态，本次没有发送暂停请求，`ret=null`。若显示 `unconfirmed`，检查 `nav_pause.error`。缺少 `nav_pause` 时导航状态未知。超时后不要自动重发动作。
+
+只读预检失败不占用序号或优先级。进入 `submit` 并完成仲裁后，即使等待 SDK 期间指令过期导致本地拒绝，已使用的序号和优先级仍保留。排障时检查 `last.verdict`、拒绝原因和实际停车回执，不要重放相同序号。
 
 SmartMotion 仅在收到整数 0 后确认暂停或恢复导航。障碍消失和替换目标均不会隐式调用 `ResumeNav`，恢复原目标需显式执行 `resume_nav`。等待导航完成时允许暂停、停车、查询和关闭，重复等待及其他新动作会返回 `busy`。暂停后等待返回 `paused`，不表示已到达。运动中的避障停车和原厂 SLAM 的停障处理保持有效。
 
