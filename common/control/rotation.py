@@ -2,8 +2,7 @@
 
 `common/control` is imported by every bundle in this repo and stays free of
 ROS, of any vendor SDK and of numpy — the whole point is that the safety chain
-is testable on a laptop with nothing installed. Four functions over 4-tuples is
-not worth a dependency.
+is testable on a laptop with nothing installed.
 
 **Order is xyzw**, matching `geometry_msgs/Quaternion`, scipy and the
 `motus.vla/1` standard layout. pinocchio and Eigen constructors take wxyz, so
@@ -83,3 +82,69 @@ def slerp_limit(previous, want, max_angle: float):
     scale_b = math.sin(t * half) / sin_half
     blended = tuple(scale_a * p + scale_b * q for p, q in zip(a, b))
     return normalize(blended), True
+
+
+def rot_to_quat_xyzw(rot) -> list[float]:
+    """Convert 3x3 rotation matrix to unit quaternion [x, y, z, w]."""
+    tr = float(rot[0][0] + rot[1][1] + rot[2][2])
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        w = 0.25 * s
+        x = (rot[2][1] - rot[1][2]) / s
+        y = (rot[0][2] - rot[2][0]) / s
+        z = (rot[1][0] - rot[0][1]) / s
+    elif rot[0][0] > rot[1][1] and rot[0][0] > rot[2][2]:
+        s = math.sqrt(1.0 + rot[0][0] - rot[1][1] - rot[2][2]) * 2.0
+        w = (rot[2][1] - rot[1][2]) / s
+        x = 0.25 * s
+        y = (rot[0][1] + rot[1][0]) / s
+        z = (rot[0][2] + rot[2][0]) / s
+    elif rot[1][1] > rot[2][2]:
+        s = math.sqrt(1.0 + rot[1][1] - rot[0][0] - rot[2][2]) * 2.0
+        w = (rot[0][2] - rot[2][0]) / s
+        x = (rot[0][1] + rot[1][0]) / s
+        y = 0.25 * s
+        z = (rot[1][2] + rot[2][1]) / s
+    else:
+        s = math.sqrt(1.0 + rot[2][2] - rot[0][0] - rot[1][1]) * 2.0
+        w = (rot[1][0] - rot[0][1]) / s
+        x = (rot[0][2] + rot[2][0]) / s
+        y = (rot[1][2] + rot[2][1]) / s
+        z = 0.25 * s
+    magnitude = math.sqrt(x * x + y * y + z * z + w * w)
+    if magnitude < 1e-12:
+        return [0.0, 0.0, 0.0, 1.0]
+    return [float(v) / magnitude for v in (x, y, z, w)]
+
+
+def quat_xyzw_to_rot(q: list[float] | tuple[float, ...]) -> list[list[float]]:
+    x, y, z, w = (float(v) for v in q)
+    n = math.sqrt(x * x + y * y + z * z + w * w)
+    if n < 1e-12:
+        return [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
+    x, y, z, w = x / n, y / n, z / n, w / n
+    return [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+    ]
+
+
+def quat_mul(a: list[float], b: list[float]) -> list[float]:
+    x, y, z, w = a
+    X, Y, Z, W = b
+    return [
+        w * X + x * W + y * Z - z * Y,
+        w * Y - x * Z + y * W + z * X,
+        w * Z + x * Y - y * X + z * W,
+        w * W - x * X - y * Y - z * Z,
+    ]
+
+
+def quat_inverse(q: list[float]) -> list[float]:
+    """Inverse of a unit quaternion in xyzw order."""
+    return [-q[0], -q[1], -q[2], q[3]]
+
+
+def quat_rotate(q: list[float], p: list[float]) -> list[float]:
+    return quat_mul(quat_mul(q, [p[0], p[1], p[2], 0.0]), quat_inverse(q))[:3]
