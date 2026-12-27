@@ -497,7 +497,12 @@ class VirtualWorld:
         # Even a stream alternating zero and nonzero every tick must not grow
         # the report indefinitely or evict arrivals used by scenario injections.
         if len(self._servo_events) == SERVO_EVENT_LIMIT:
-            self._events.remove(self._servo_events.pop(0))
+            oldest = self._servo_events.pop(0)
+            # A scenario may have logged an equal dict at the same tick.
+            for index, record in enumerate(self._events):
+                if record is oldest:
+                    del self._events[index]
+                    break
         self._servo_events.append(self._log_locked(event, **payload))
 
     def stop_servo(self, session: ServoSession, reason: str, *, release: bool) -> None:

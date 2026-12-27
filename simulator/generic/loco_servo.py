@@ -47,7 +47,8 @@ def descriptor(motion: dict) -> dict:
         "footprint": {"shape": "circle", "radius": radius, "half_width": radius,
                       "half_length": radius, "front": radius, "rear": radius,
                       "turn_radius_m": radius, "source": "estimate"},
-        "rate": {"expected_hz": expected_hz, "max_hz": motion["tick_hz"], "watchdog_ms": WATCHDOG_MS,
+        "rate": {"source": "simulation_defaults", "expected_hz": expected_hz,
+                 "max_hz": motion["tick_hz"], "watchdog_ms": WATCHDOG_MS,
                  "max_command_ttl_ms": WATCHDOG_MS, "max_obs_age_ms": MAX_OBS_AGE_MS},
         "force_torque": None,
     }
@@ -78,7 +79,7 @@ def _check_declarations(frame: dict, interface: dict) -> None:
     if source.casefold() == "head" or source.casefold().endswith("_head"):
         raise ValueError("头部速度指令不能驱动仿真底盘")
     expected = {
-        "format": "control/velocity", "schema": SCHEMA, "resource": "base", "source": source,
+        "format": "control/velocity", "schema": SCHEMA, "resource": "base",
         "mode": interface["mode"], "control_mode": interface["mode"],
         "frame": interface["frame"], "frame_id": interface["frame"],
         "joint_names": interface["joint_names"], "axes": interface["joint_names"],
@@ -91,6 +92,8 @@ def _check_declarations(frame: dict, interface: dict) -> None:
                 or type(echo.get("dof")) is not int or echo["dof"] != interface["dof"]
                 or "mode" not in echo or "joint_names" not in echo):
             raise ValueError("回传的动作空间不完整或不匹配")
+        if "source" in echo and echo["source"] != source:
+            raise ValueError("回传的 source 与速度帧来源不一致")
         layers.append(echo)
     for layer in layers:
         if "units" in layer:
@@ -134,6 +137,7 @@ class LocoServoCard(Card):
         self._paused = False
         self._session = None
         self._sink = None
+        self._motion = None
         self._error = ""
         self._last = {}
         self._pending_remove = self._pending_destroy = None
@@ -165,6 +169,7 @@ class LocoServoCard(Card):
         self._running = self._paused = False
         self._brake("停止伺服", release=True)
         self._session = self._sink = self._configured = None
+        self._motion = None
         self._instance_id = None
         self._dry_run = True
         self._topic = ""
@@ -202,7 +207,12 @@ class LocoServoCard(Card):
                 if action == "config":
                     value = args.get("dry_run", True)
                     if not isinstance(value, bool):
-                        raise ValueError("dry_run 只能填写布尔值")
+                        # Reject before mutating a live session or its lease.
+                        # Never reuse an idle instance's stale arming permission.
+                        if not self._running:
+                            self._configured = None
+                        return {"state": "error", "message": "dry_run 只能填写布尔值，配置未生效",
+                                "adapter_ok": False, "dry_run": self._dry_run}
                     if value and not self._dry_run:
                         self._brake("切回空跑", release=True)
                         self._session = None

@@ -229,6 +229,110 @@ def test_hook_pause_clears_configuration_before_start(rig):
     assert not rig.commands()
 
 
+@pytest.mark.parametrize("bad", ["false", "true", 0, 1, None, {}, []])
+def test_config_replay_invalid_boolean_keeps_live_owner_and_original_expiry(rig, bad):
+    rig.start()
+    node = rig.card._node
+    rig.send(ttl_ms=150)
+    rig.advance()
+    for instance in ("base-card", "base-card", "other-card"):
+        result = rig.call("config", dry_run=bad, instance_id=instance)
+        assert result["state"] == "error" and "dry_run" in result["message"]
+        info = rig.call("info")
+        assert info["state"] == "running" and info["dry_run"] is False
+        assert rig.card._node is node and len(rig.commands()) == 1
+    node.destroy_node.assert_not_called()
+    assert rig.advance()["lin"] == pytest.approx(.04)
+    rig.send(seq=1, ttl_ms=300)
+    assert rig.call("info")["last"]["verdict"] == "dropped"
+    assert rig.advance(2)["lin"] == 0 and len(rig.commands()) == 1
+    rig.send(seq=2)
+    assert len(rig.commands()) == 2 and rig.commands()[-1]["lin"] == pytest.approx(.04)
+
+
+def test_config_replay_invalid_clears_idle_permission_and_cannot_arm_dry_run(rig):
+    rig.call("config", dry_run=False, instance_id="base-card")
+    assert rig.call("config", dry_run="false", instance_id="base-card")["state"] == "error"
+    rig.start(live=False)
+    assert rig.call("config", dry_run=0)["state"] == "error"
+    assert rig.call("info")["state"] == "running" and rig.call("info")["dry_run"]
+    rig.send()
+    assert not rig.commands()
+
+
+def test_config_replay_cannot_resume_or_cancel_a_fault(rig):
+    rig.start()
+    rig.send()
+    rig.call("pause")
+    assert rig.call("config", dry_run=None)["state"] == "error"
+    assert rig.call("info")["state"] == "paused"
+    rig.send(seq=2)
+    assert len(rig.commands()) == 1
+    rig.world.set_velocity(-.1, 0.)
+    assert rig.call("config", dry_run=0)["state"] == "error"
+    assert rig.call("info")["state"] == "error"
+    rig.send(seq=3)
+    assert len(rig.commands()) == 1 and rig.advance(6)["lin"] < 0
+
+
+def test_config_replay_valid_dry_run_still_brakes_and_disarms(rig):
+    rig.start()
+    rig.send()
+    rig.advance()
+    assert rig.call("config", dry_run="true")["state"] == "error"
+    assert rig.call("config", dry_run=True)["dry_run"]
+    assert rig.call("info")["state"] == "running"
+    rig.send(seq=2)
+    assert rig.advance(3)["lin"] == 0 and len(rig.commands()) == 1
+    rig.call("config", dry_run=False, instance_id="base-card")
+    rig.send(seq=3)
+    assert len(rig.commands()) == 1
+
+
+def test_servo_simulation_limits_lifetime_and_origin(rig):
+    assert rig.card._motion is None
+    rig.start()
+    assert rig.card._motion == rig.world.servo_limits()
+    interface = rig.call("info")["control_interface"]
+    assert interface["rate"]["source"] == "simulation_defaults"
+    parsed = parse_descriptor(interface)
+    assert parsed.watchdog_ms == 300 and parsed.max_obs_age_ms == 500
+    rig.call("stop")
+    assert rig.card._motion is None
+
+
+@pytest.mark.parametrize("echo_source", ["policy", "other", "policy_head", None])
+def test_source_echo_only_matches_the_frame_producer(rig, echo_source):
+    rig.start()
+    descriptor = rig.call("info")["control_interface"]
+    rig.send(source="policy")
+    rig.send(seq=2, source="policy", control_interface=dict(descriptor, source=echo_source))
+    if echo_source == "policy":
+        assert len(rig.commands()) == 2 and rig.call("info")["last"]["submitted_to_world"]
+    else:
+        assert len(rig.commands()) == 1 and rig.call("info")["last"]["verdict"] == "rejected"
+        assert rig.world.events()[-1]["event"] == "servo_stop"
+
+
+def test_source_echo_low_priority_raw_violation_still_brakes(rig):
+    rig.start()
+    rig.send()
+    rig.advance()
+    rig.send(source="policy", priority=1, vx=5.)
+    info = rig.call("info")
+    assert info["last"]["verdict"] == "rejected" and info["sink"]["holder"] == "mcp__actucore__navi"
+    assert len(rig.commands()) == 1 and rig.advance(2)["lin"] == 0
+
+
+def test_servo_transition_identity_preserves_an_equal_scenario_record(rig):
+    rig.start()
+    scenario = rig.world.log("servo_velocity", lin=.04, ang=.12)
+    marker = rig.world.log("injection", text="unrelated")
+    for seq in range(1, 34):
+        rig.send(seq=seq, vx=.3 if seq % 2 else 0., wz=.45 if seq % 2 else 0.)
+    assert rig.world.events()[:2] == [scenario, marker]
+
+
 @pytest.mark.parametrize("live", [False, True])
 def test_start_retry_keeps_one_subscription_sequence_and_deadline(rig, subscription, live):
     node, executor, constructor = subscription
