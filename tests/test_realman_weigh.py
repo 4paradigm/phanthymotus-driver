@@ -162,21 +162,26 @@ class CardTests(unittest.TestCase):
         self.assertEqual(WristScale(None, self.card.settings).scale, 1.05)
 
     def test_speed_limits(self):
-        self.card.safety["max_speed_percent"] = 10
         self.card.pick_place.motion_config.return_value = {"speed_percent": 50}
         self.assertEqual(self.card.dispatch("read", {})["speed_percent"], 10)
-        self.card.safety["weigh_max_speed_percent"] = 50
-        self.assertEqual(self.card.dispatch("read", {})["speed_percent"], 50)
+        self.card.safety.update(max_speed_percent=10, weigh_max_speed_percent=50)
+        self.assertEqual(self.card.dispatch("read", {})["speed_percent"], 10)
+        self.card.safety["max_speed_percent"] = 5
+        self.assertEqual(self.card.dispatch("read", {})["speed_percent"], 5)
+        self.card.safety["max_speed_percent"] = 50
+        self.assertEqual(self.card.dispatch("read", {})["speed_percent"], 10)
         self.card.pick_place.motion_config.return_value = {"speed_percent": 8}
         self.assertEqual(self.card.dispatch("read", {})["speed_percent"], 8)
 
-    def test_device_bindings(self):
+    def configure_station(self):
         self.card.vision["enabled"] = True
         self.card.arm.status.return_value = {"endpoint": "arm:8080"}
         self.card.inputs.identity.return_value = {"serial_number": "camera"}
         self.card.inputs.info.return_value = {"fresh": True}
-        self.card.safety["max_motion_seconds"] = 300
-        self.card.pick_place.motion_config.return_value = {"speed_percent": 10}
+        self.card.pick_place.motion_config.side_effect = lambda: {"speed_percent": 50}
+
+    def test_device_bindings(self):
+        self.configure_station()
         self.card._prepare = Mock(return_value={"state": "ready"})
         for value in ("", None, "  "):
             self.card.vision.update(endpoint=value, camera_serial=value)
@@ -185,6 +190,59 @@ class CardTests(unittest.TestCase):
             with patch.dict(self.card.vision, {key: "another"}):
                 self.assertEqual(self.card.dispatch("prepare", {"confirm": True})["code"], code)
         self.card.arm.command.assert_not_called()
+
+    @patch.object(weigh, "Completion", Mock())
+    @patch.object(weigh.threading, "Thread", Mock())
+    def test_motion_deadline_and_speed_at_start(self):
+        self.configure_station()
+        self.card.safety["weigh_max_speed_percent"] = 50
+        for safety, expected in [({}, 300), ({"max_motion_seconds": 120}, 120)]:
+            with self.subTest(safety=safety), patch.dict(self.card.safety, safety):
+                reply = self.card.dispatch("weigh", {"confirm_motion": True, "target": "pear"})
+                self.assertEqual(reply["state"], "running")
+                self.assertEqual(self.card._active.config["speed_percent"], 10)
+                self.assertEqual(self.card._active.motion_seconds, expected)
+                schema = self.card.get_tool()["inputSchema"]
+                self.assertEqual(schema["x-completion"]["timeout"], expected + 30)
+                self.card._active = None
+        self.card.arm.command.assert_not_called()
+
+    def test_invalid_motion_deadline(self):
+        self.configure_station()
+        for value in (0, -1, True, "300", None, float("nan"), float("inf")):
+            with self.subTest(value=value):
+                self.card.safety["max_motion_seconds"] = value
+                self.card.get_tool()
+                for action, args in [("prepare", {"confirm": True}), ("weigh", {"target": "pear", "confirm_motion": True})]:
+                    reply = self.card.dispatch(action, args)
+                    self.assertEqual(reply["code"], "preflight_failed")
+                    self.assertIn("max_motion_seconds", reply["error"])
+        self.card.arm.motion_lock.acquire.assert_not_called()
+
+    def test_prepare_unstable_tare(self):
+        self.configure_station()
+        noisy = replace(window(2), force_span_n=.31)
+        with patch.object(WristScale, "sample", side_effect=[window(2), noisy]):
+            reply = self.card.dispatch("prepare", {"confirm": True, "_trace_id": "test"})
+        self.assertEqual(reply["code"], "unstable_tare")
+        self.assertFalse(reply["moved"])
+        self.card.arm.command.assert_not_called()
+        self.card.arm.motion_lock.release.assert_called_once()
+
+    def test_label_conflict(self):
+        pear = dict(name="pear", position=[0, 0], confidence=.9)
+        with self.assertRaises(weigh.MeasurementError) as error:
+            weigh._select([pear, dict(pear, name="orange")], "pear")
+        self.assertEqual(error.exception.code, "label_conflict")
+        self.assertEqual(error.exception.details["conflicting_labels"], ["orange"])
+
+    def test_unknown_parameters_do_not_reset_or_prepare(self):
+        self.card._last_job = {"action_id": "saved"}
+        for action in ("prepare", "reset"):
+            result = self.card.dispatch(action, {"confirm": True, "target": "pear"})
+            self.assertEqual(result["code"], "bad_arguments")
+        self.assertEqual(self.card._last_job["action_id"], "saved")
+        self.card.arm.motion_lock.acquire.assert_not_called()
 
     def observation_cycle(self):
         cycle = self.start_cycle()

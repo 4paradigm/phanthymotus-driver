@@ -56,7 +56,13 @@ class RealManRM75ImageContractTests(unittest.TestCase):
         self.assertIn("numpy==1.23.5", dockerfile)
         self.assertIn("opencv-python-headless==4.11.0.86", dockerfile)
         self.assertIn("--only-binary=:all:", dockerfile)
-        self.assertIn("COPY *.py config.yaml driver.yaml /work/realman/rm75_6f_v/", dockerfile)
+        sources = [source for line in dockerfile.splitlines()
+                   if line.startswith("COPY ") and line.endswith(" /work/realman/rm75_6f_v/")
+                   for source in line.split()[1:-1]]
+        copied = {path.name for pattern in sources for path in DRIVER.glob(pattern)}
+        required = {"config.yaml", "driver.yaml", "main.py", "device.py", "hardware.py", "servo.py",
+                    "camera.py", "realsense.py", "vision_capture.py", "rm75_weigh.py", "wrist_scale.py", "numeric.py"}
+        self.assertEqual(copied, required)
         camera = (DRIVER / "camera.py").read_text()
         self.assertNotIn("v4l2-ctl", camera)
         self.assertNotIn("import subprocess", camera)
@@ -176,10 +182,6 @@ class RealManRM75ImageContractTests(unittest.TestCase):
         self.assertIn(f"output_dir: {directory}", (DRIVER / "config.yaml").read_text())
         dockerfile = (DRIVER / "Dockerfile").read_text()
         self.assertIn("ros-humble-rmw-fastrtps-cpp ffmpeg", dockerfile)
-        sources = next(line.split()[1:-1] for line in dockerfile.splitlines()
-                       if line.startswith("COPY ") and line.endswith(" /work/realman/rm75_6f_v/"))
-        copied = {path.name for pattern in sources for path in DRIVER.glob(pattern)}
-        self.assertTrue({"realsense.py", "vision_capture.py", "config.yaml"} <= copied)
 
     def test_pick_place_needs_no_storage_configuration_or_mount(self):
         service = (DRIVER / "deploy/service.yml").read_text()

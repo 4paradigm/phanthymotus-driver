@@ -16,6 +16,13 @@ from pick_place.transfer import Transfer
 from wrist_scale import MAX_SPAN_N, SAMPLE_INTERVAL_S, WINDOW, MeasurementError, WristScale, error_result
 
 ACTION = "weigh"
+ACTION_PARAMS = {
+    "read": ["action_id"],
+    "prepare": ["confirm"],
+    ACTION: ["wait_s", "target", "confirm_motion"],
+    "reset": ["confirm", "palm_empty"],
+}
+DEFAULT_MOTION_SECONDS = 300
 MAX_WAIT_S = 30
 STOP_SETTLE_S = 5
 SETTLE_S = {"tare": 0.5, "loaded": 0.5, "release": 1.0}
@@ -28,10 +35,17 @@ def build_weigh(client, config, ros2, *, pick_place):
 
 
 def _speed(config, safety):
-    limit = safety.get("weigh_max_speed_percent", safety.get("max_speed_percent", 10))
+    limit = safety.get("max_speed_percent", 10)
     if not is_finite_number(limit) or not 1 <= limit <= 100:
-        raise ValueError("Invalid weigh speed limit")
-    return min(config["speed_percent"], int(limit))
+        raise ValueError("Invalid safety.max_speed_percent")
+    return min(config["speed_percent"], int(limit), 10)
+
+
+def _motion_seconds(safety):
+    seconds = safety.get("max_motion_seconds", DEFAULT_MOTION_SECONDS)
+    if not is_finite_number(seconds) or seconds <= 0:
+        raise ValueError("Invalid safety.max_motion_seconds")
+    return seconds
 
 
 def _grip_confirmed(before, after):
@@ -60,8 +74,6 @@ def _profile(vision, target, safety, pick_place):
             raise ValueError(f"Missing weigh.vision.{key}")
     config = pick_place.motion_config()
     config["speed_percent"] = _speed(config, safety)
-    if not is_finite_number(safety["max_motion_seconds"]) or safety["max_motion_seconds"] <= 0:
-        raise ValueError("Missing action time limit")
     return config, item
 
 
@@ -102,6 +114,7 @@ class _Cycle:
     def __init__(self, card, target, config, item, station, wait_s=0):
         self.card, self.target, self.config, self.item = card, target, config, item
         self.wait_s = wait_s
+        self.motion_seconds = _motion_seconds(card.safety)
         self.arm, self.inputs, self.station = card.arm, card.inputs, station
         self.cancel = threading.Event()
         self.done = threading.Event()
@@ -239,7 +252,7 @@ class _Cycle:
         self.result["gripper_closed"] = True
 
     def run(self):
-        self.motion = _Motion(self.arm, self.cancel, self.card.safety["max_motion_seconds"])
+        self.motion = _Motion(self.arm, self.cancel, self.motion_seconds)
         self.scale.check_sensor()
         self._observe()
         t = self.transfer
@@ -325,11 +338,11 @@ class WeighPlugin:
 
     def get_tool(self):
         schema = action_schema({
-            "read": (["action_id"], "传本次 action_id 核对终态。成功时将返回的 summary 原样传给 task_done。省略编号查看设备状态和历史记录。不会运动。"),
-            "prepare": (["confirm"], "可选。检查配置、视觉和六维力状态，不运动。"),
-            ACTION: (["wait_s", "target", "confirm_motion"],
+            "read": (ACTION_PARAMS["read"], "传本次 action_id 核对终态。成功时将返回的 summary 原样传给 task_done。省略编号查看设备状态和历史记录。不会运动。"),
+            "prepare": (ACTION_PARAMS["prepare"], "可选。检查配置、视觉和六维力状态，不运动。"),
+            ACTION: (ACTION_PARAMS[ACTION],
                      "先移动到观察位拍照，再识别、去皮、抓取、称重，回到抓取位姿松爪。称重有效且回程后合爪。即使目标不存在也会先移动。"),
-            "reset": (["confirm", "palm_empty"], "清除记录。持物异常经现场人员处理并确认空爪后，核验静止并解除称重锁。"),
+            "reset": (ACTION_PARAMS["reset"], "清除记录。持物异常经现场人员处理并确认空爪后，核验静止并解除称重锁。"),
         }, {
             "target": {"type": "string", "minLength": 1,
                        "description": "read 返回 vision.target_mode=vop_label 时填 VOP 标签，如 orange。configured 时从 vision.targets 选取。"},
@@ -349,8 +362,11 @@ class WeighPlugin:
             {"if": {"properties": {"action": {"const": key}}}, "then": {"required": fields}}
             for key, fields in required.items()
         ]
-        schema["x-completion"] = {"actions": [ACTION],
-                                  "timeout": int(self.safety.get("max_motion_seconds", 300)) + 30}
+        try:
+            duration = _motion_seconds(self.safety)
+        except ValueError:
+            duration = DEFAULT_MOTION_SECONDS
+        schema["x-completion"] = {"actions": [ACTION], "timeout": int(duration) + 30}
         schema["x-resource"] = ["arm"]
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop"},
                              "on_interrupt_all": {"action": "stop"}}
@@ -398,10 +414,6 @@ class WeighPlugin:
         else:
             if args.get("confirm_motion") is not True:
                 return error_result("confirmation_required", "每次运动须显式传 confirm_motion=true")
-            allowed = {"target", "wait_s", "confirm_motion", "instance_id"}
-            extra = {key for key in args if not key.startswith("_")} - allowed
-            if extra:
-                return error_result("bad_arguments", "称重动作不支持这些参数：" + ", ".join(sorted(extra)))
             target = args.get("target")
             if not isinstance(target, str) or not target.strip():
                 return error_result("bad_arguments", "请指定目标物品")
@@ -420,6 +432,8 @@ class WeighPlugin:
         if not self.arm.motion_enabled:
             return error_result("motion_disabled", "机械臂驱动为只读模式")
         try:
+            if action == "prepare":
+                _motion_seconds(self.safety)
             if not self.inputs.info()["fresh"]:
                 if action == "prepare":
                     return self._prepare(None)
@@ -545,6 +559,10 @@ class WeighPlugin:
 
     def dispatch(self, action, args):
         args = args or {}
+        if action in ACTION_PARAMS:
+            extra = {key for key in args if not key.startswith("_") and key != "instance_id"} - set(ACTION_PARAMS[action])
+            if extra:
+                return error_result("bad_arguments", "称重动作不支持这些参数：" + ", ".join(sorted(extra)))
         if action == "stop":
             self.stop()
             return {"state": "idle", "recovery_required": self._recovery}

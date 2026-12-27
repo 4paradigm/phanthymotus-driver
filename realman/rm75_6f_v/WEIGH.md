@@ -30,13 +30,30 @@
 
 回程后只发送一次收爪命令，连续 4 次反馈符合位置、速度和状态要求才确认闭合。若收爪失败，`read(action_id)` 返回错误，不提供播报克数。无参 `read` 仍在 `last_measurement` 保存此次测量供排查，`vision.last.result` 中保留最后一次可用的 `closed_position`、`closed_speed` 和 `closed_dof_state`。若 `recovery_required=true`，停止自动流程并由现场人员处理。
 
-## 实机测试记录
+## 测试记录
 
-2026-12-27 在 Jetson 和睿尔曼 RM75-6F-V 上测试，基础镜像为 `rm75-weigh-teach:review-v5`。本次称重模块对应提交 `647224f97` 的源码。部署时将夹爪、搬运和 `make_observation()` 合入 `weigh.py`，部署文件 `weigh.py` 和 `wrist_scale.py` 的 SHA-256 前缀分别为 `69fbece86480` 和 `efd4a707f72c`。
+### 本地自动化测试
 
-工位配置为 `weigh.vision.enabled=true`，按 VOP 标签选择目标（`target_mode=vop_label`）。本次工位运行速度为 50%。仓库默认速度上限为 10%，工位可用 `safety.weigh_max_speed_percent` 单独设置称重上限。
+RM75 驱动和公共运行时回归测试通过 383 项，其中称重专项 26 项全部通过。因本地缺少 RealSense SDK 和 FFmpeg，跳过 13 项。
 
-17:04:34，在 PhanthyMotus 画布执行 `weigh`，目标为橘子（`target=orange`）。17:05:22，平台收到任务完成通知，耗时 48 秒。17:06:06，`read` 按同一任务编号返回有效读数 **68.2 克**，摘要显示约 68 克。机械臂已回程，夹爪已合上。
+以下 SHA-256 按本次测试所用的 `realman/rm75_6f_v/` 目录下各文件的 Git 原始内容计算。
+
+| 源文件 | SHA-256 |
+|---|---|
+| `rm75_weigh.py` | `bc36bd2ffb7882c0b4a413bed9458a31388f5855b469ad3f0def8b364671bdae` |
+| `wrist_scale.py` | `fcbd7cfbc44f899c3fb0bc2d95bdcede892325486541c0e0d4f7b494decf207e` |
+| `numeric.py` | `090821f1eb47b1cbd8d9e45f4cff3f7b50cb69485fbcc61e25fd0cd3e5abde30` |
+| `pick_place/transfer.py` | `e5a1e20c4749ac591c344a5b235283526e26ead0d07e4f47fa4772efa53b7b6c` |
+| `pick_place/gripper.py` | `1135eab43e14a05709ee9a58d15736c40c865abfb605a4d3afcc6a304ad53f1c` |
+| `pick_place/motion.py` | `931fa12862bcfc07d40d7dc69800a0f64842451210ba7eb4b3ebad3da5e9373f` |
+| `pick_place/inputs.py` | `ed7f50ac294aeaef5fc4987f38c081ca3e44aa23906399052bb6492005f13266` |
+| `pick_place/__init__.py` | `08d6350583fa73130a1b9f01dddaada82deb0d33dd9753c3179c4d09b9398bd8` |
+
+### Jetson 实机称重（`647224f97`）
+
+2026-12-27，在 Jetson 和睿尔曼 RM75-6F-V 上使用 `rm75-weigh-teach:review-v5` 基础镜像测试。工位启用视觉称重，按 VOP 标签选择目标，运行速度为 50%。
+
+17:04:34 在 PhanthyMotus 画布执行 `weigh`（`target=orange`），17:05:22 完成，耗时 48 秒。17:06:06 调用 `read`，返回 **68.2 克**。机械臂已回程，夹爪已合上。
 
 PhanthyMotus 活动日志节选（`read` 返回字段）
 
@@ -64,7 +81,7 @@ PhanthyMotus 活动日志节选（`read` 返回字段）
 
 放回时，实测抓取位姿与规划位置的 XY 坐标可能有偏差。放回下探和松爪上抬前，机械臂须在起点 1 mm 内停稳，同时与目标竖直路径的 XY 偏差不得超过 2 mm。这里的 2 mm 是沿用抓取卡运动中横向偏差上限的工程估计。到位时 XY 偏差仍须在 1 mm 内。
 
-调速使用抓取卡齿轮中的「本卡片运行速度」。观察、水平、升降和回程共用一个速度。上限读取工位的 `safety.weigh_max_speed_percent`，未单独设置时沿用 `safety.max_speed_percent`。`read` 返回 `speed_percent` 和 `return_to_pick`，可在不运动的情况下检查配置。
+在抓取卡齿轮中设置「本卡片运行速度」。当前称重卡取该设置、工位上限 `safety.max_speed_percent` 和驱动上限 10% 中的最小值，观察、水平、升降和回程共用这一速度。工位上限默认为 10%。无参 `read` 返回实际采用的 `speed_percent`。
 
 在 `config.yaml` 的 `weigh.vision` 中按实测值配置以下项目，默认关闭。不得用示例位置或臆测开度代替现场验证。
 
@@ -81,7 +98,7 @@ PhanthyMotus 活动日志节选（`read` 返回字段）
 
 `read(action_id)` 返回 `mass_g`、`calibrated`、`scale_source` 和 `warnings`。未校准时摘要用“约”并取整到克，数值字段保留原读数。
 
-1° 姿态容差、下表的静置时间和采样间隔为工程估计。0.30 N 是复采阈值，实际分辨能力随当轮波动和漂移变化。整轮运动时限为 `max_motion_seconds`。慢停后和 `reset` 解锁前各用 5 秒核验静止状态，时限为工程估计。
+1° 姿态容差、下表的静置时间和采样间隔为工程估计。0.30 N 是复采阈值，实际分辨能力随当轮波动和漂移变化。整轮运动时限由 `safety.max_motion_seconds` 设置，默认 300 秒。慢停后和 `reset` 解锁前各用 5 秒核验静止状态，时限为工程估计。
 
 | 阶段 | 到位后额外等待 | 每组样本 | 两次仍不稳定时 |
 |---|---:|---:|---|

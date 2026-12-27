@@ -24,7 +24,6 @@ vision_capture:
   max_duration_s: 30
 safety:
   max_speed_percent: 10
-  # A commissioned site may set weigh_max_speed_percent for the weigh card only.
   default_speed_percent: 5
   target_tolerance_deg: 0.5
   poll_interval_seconds: 0.2
